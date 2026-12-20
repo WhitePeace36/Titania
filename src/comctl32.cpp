@@ -580,6 +580,7 @@ struct rebar_band {
 };
 
 struct rebar_state : tt::ctl_base {
+    HWND notify_hwnd = nullptr;
     COLORREF clrText = 0xffffffffu /* CLR_NONE */;
     COLORREF clrBk = 0xffffffffu /* CLR_NONE */;
     COLORREF clrBtnHighlight = 0xff000000u /* CLR_DEFAULT */;
@@ -601,6 +602,12 @@ struct rebar_state : tt::ctl_base {
 static constexpr UINT kRbBandV3Size = (UINT)(offsetof(REBARBANDINFO_RAW_, wID) + sizeof(UINT));
 static constexpr UINT kRbBandV6Size = (UINT)(offsetof(REBARBANDINFO_RAW_, cxHeader) + sizeof(UINT));
 static constexpr UINT kRbFixedHeaderStyle = 0x40000000u;
+
+static HWND rebar_notify_target(HWND h, rebar_state *rs, HWND (WINAPI *pGp)(HWND))
+{
+    if (rs && rs->notify_hwnd) return rs->notify_hwnd;
+    return pGp ? pGp(h) : nullptr;
+}
 
 static UINT rebar_measure_text(HWND h, rebar_state *rs, const std::u16string &s)
 {
@@ -771,9 +778,10 @@ static void rebar_sync_window_size(HWND h, rebar_state *rs, DWORD style, int tot
         rs->in_layout = false;
         if (rs->dead) return;
     }
-    if (notify_hc && prev_h >= 0 && prev_h != total_h && par && pSm) {
+    HWND npar = rebar_notify_target(h, rs, pGp);
+    if (notify_hc && prev_h >= 0 && prev_h != total_h && npar && pSm) {
         NMHDR_RB_ nm = { h, pGwlp ? (UINT_PTR)pGwlp(h, -12 /* GWLP_ID */) : 0, (UINT)-831 /* RBN_HEIGHTCHANGE */ };
-        pSm(par, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm);
+        pSm(npar, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm);
         if (rs->dead) return;
     }
     rs->last_notified_h = total_h;
@@ -1192,7 +1200,7 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x042B /* RB_PUSHCHEVRON */: {
         if (!rs || (size_t)wp >= rs->bands.size()) return 0;
         const auto &b = rs->bands[(size_t)wp];
-        HWND par = pGp ? pGp(h) : nullptr;
+        HWND par = rebar_notify_target(h, rs, pGp);
         if (par && pSm) {
             NMREBARCHEVRON_RAW_ nm = {};
             nm.hdr.hwndFrom = h;
@@ -1311,6 +1319,12 @@ static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         else b.fStyle |= 0x0008u;
         if (b.hwndChild && pSw) pSw(b.hwndChild, lp ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
         return TRUE;
+    }
+    case 0x0407 /* RB_SETPARENT */:
+    case 0x2009 /* CCM_SETNOTIFYWINDOW */: {
+        HWND prev = rebar_notify_target(h, rs, pGp);
+        if (rs) rs->notify_hwnd = (HWND)wp;
+        return (LRESULT)prev;
     }
     case 0x2007 /* CCM_SETVERSION */: {
         if (!rs) return -1;
@@ -1940,7 +1954,7 @@ struct comboex_item {
     LPARAM lparam = 0;
 };
 struct comboex_state : tt::ctl_base {
-    HWND hwnd = nullptr, parent = nullptr, combo = nullptr, edit = nullptr;
+    HWND hwnd = nullptr, parent = nullptr, notify_hwnd = nullptr, combo = nullptr, edit = nullptr;
     HANDLE himl = nullptr;
     DWORD style = 0, ex_style = 0;
     bool unicode = false, edit_changed = false;
@@ -1966,9 +1980,19 @@ static LRESULT WINAPI comboex_child_sub(HWND h, UINT m, WPARAM wp, LPARAM lp, UI
     auto dsp = (dsp_t)tt_cached_builtin(&slot_, "comctl32", "DefSubclassProc");
     return dsp ? dsp(h, m, wp, lp) : 0;
 }
+static HWND comboex_notify_target(comboex_state *s)
+{
+    if (!s) return nullptr;
+    if (s->notify_hwnd) return s->notify_hwnd;
+    typedef HWND (WINAPI *gp_t)(HWND);
+    auto pGp = u32<gp_t>("GetParent");
+    HWND gp = pGp ? pGp(s->hwnd) : nullptr;
+    return gp ? gp : s->parent;
+}
 static void comboex_send_endedit(comboex_state *s, int sel, int why)
 {
-    if (!s->parent) return;
+    HWND par = comboex_notify_target(s);
+    if (!par) return;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef int (WINAPI *gci_t)(HWND);
     auto pSm = u32<sm_t>("SendMessageW");
@@ -1990,7 +2014,7 @@ static void comboex_send_endedit(comboex_state *s, int sel, int why)
         size_t n = std::min<size_t>(txt.size(), 259);
         if (n) memcpy(nm.szText, txt.data(), n * sizeof(WCHAR));
         nm.szText[n] = 0;
-        pSm(s->parent, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
+        pSm(par, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
     } else {
         NMCBEENDEDITA_ nm = {};
         nm.hdr = { s->hwnd, id, (UINT)-805 /* CBEN_ENDEDITA */ };
@@ -2001,7 +2025,7 @@ static void comboex_send_endedit(comboex_state *s, int sel, int why)
             memcpy(nm.szText, a.c_str(), n);
             nm.szText[n] = 0;
         }
-        pSm(s->parent, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
+        pSm(par, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
     }
 }
 static std::u16string cbe_text_in(const void *p, bool ansi, bool *is_cb, bool *has)
@@ -2155,9 +2179,9 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     if (s->dead) return 0;
                 }
             }
-            if (s->parent && pSm) {
+            if (HWND par = comboex_notify_target(s); par && pSm) {
                 UINT_PTR id = pId ? (UINT_PTR)pId(h) : 0;
-                pSm(s->parent, 0x0111, (WPARAM)((id & 0xFFFF) | ((DWORD)code << 16)), (LPARAM)h);
+                pSm(par, 0x0111, (WPARAM)((id & 0xFFFF) | ((DWORD)code << 16)), (LPARAM)h);
             }
         }
         return 0;
@@ -2205,7 +2229,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((ci.mask & CBEIF_SELECTEDIMAGE_) && it->sel_image == -1) cb_mask |= CBEIF_SELECTEDIMAGE_;
         if ((ci.mask & CBEIF_OVERLAY_) && it->overlay == -1) cb_mask |= CBEIF_OVERLAY_;
         if ((ci.mask & CBEIF_INDENT_) && it->indent == -1) cb_mask |= CBEIF_INDENT_;
-        if (cb_mask && s->parent && pSm) {
+        if (HWND par = comboex_notify_target(s); cb_mask && par && pSm) {
             NMCOMBOBOXEX_ nm = {};
             UINT_PTR id = pId ? (UINT_PTR)pId(h) : 0;
             nm.hdr = { h, id, (UINT)(s->unicode ? -807 /* CBEN_GETDISPINFOW */ : -800 /* CBEN_GETDISPINFOA */) };
@@ -2221,7 +2245,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 nm.ceItem.pszText = s->unicode ? (void *)tbufW : (void *)tbufA;
                 nm.ceItem.cchTextMax = std::clamp(ci.cchTextMax, 0, 260);
             }
-            pSm(s->parent, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
+            pSm(par, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
             if (s->dead) return FALSE;
             it = get_it();
             bool store = (nm.ceItem.mask & CBEIF_DI_SETITEM_) != 0;
@@ -2307,6 +2331,7 @@ static LRESULT WINAPI comboex_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x040A /* CBEM_HASEDITCHANGED */: return s->edit_changed;
     case 0x2005 /* CBEM_SETUNICODEFORMAT */: { bool o = s->unicode; s->unicode = wp != 0; return o; }
     case 0x2006 /* CBEM_GETUNICODEFORMAT */: return s->unicode;
+    case 0x2009 /* CCM_SETNOTIFYWINDOW */: { HWND o = comboex_notify_target(s); s->notify_hwnd = (HWND)wp; return (LRESULT)o; }
     case 0x0148 /* CB_GETLBTEXT */: {
         int idx = (int)wp;
         if (idx < 0 || idx >= (int)s->items.size() || !lp) return -1;
@@ -4068,39 +4093,43 @@ static void td_layout(HWND dlg, td_state *st)
         pSw(hw, 5 /* SW_SHOW */);
         y += th + gap;
     };
+    uint32_t gen = st->nav_gen;
     place_static(st->main_hwnd, st->main_text);
     place_static(st->content_hwnd, st->content_text);
     place_static(st->expanded_hwnd, st->expanded_text);
 
-    for (auto &r : st->radios) {
-        if (!r.hwnd) continue;
-        pSwp(r.hwnd, nullptr, margin + 8, y, inner_w - 8, bh, 0x14);
+    for (size_t i = 0; i < st->radios.size() && !st->ended && st->nav_gen == gen; i++) {
+        HWND rh = st->radios[i].hwnd;
+        if (!rh) continue;
+        pSwp(rh, nullptr, margin + 8, y, inner_w - 8, bh, 0x14);
         y += bh + 4;
     }
     if (!st->radios.empty()) y += 4;
 
     if (n_cmd) {
-        for (auto &b : st->btns) {
-            if (!b.cmdlink || !b.hwnd) continue;
+        for (size_t i = 0; i < st->btns.size() && !st->ended && st->nav_gen == gen; i++) {
+            if (!st->btns[i].cmdlink || !st->btns[i].hwnd) continue;
+            HWND bhw = st->btns[i].hwnd;
             int tw = 0, th = 0;
-            measure(b.text, inner_w - 20, tw, th);
+            measure(st->btns[i].text, inner_w - 20, tw, th);
             int ch_btn = std::max(th + 14, bh + 8);
-            pSwp(b.hwnd, nullptr, margin, y, inner_w, ch_btn, 0x14);
+            pSwp(bhw, nullptr, margin, y, inner_w, ch_btn, 0x14);
             y += ch_btn + 6;
         }
         y += 4;
     }
 
-    if (st->has_verify && st->verify_hwnd) {
+    if (!st->ended && st->nav_gen == gen && st->has_verify && st->verify_hwnd) {
         pSwp(st->verify_hwnd, nullptr, margin, y, inner_w, bh, 0x14);
         y += bh + gap;
     }
 
     if (n_std) {
         int bx = cw - margin - std_row_w;
-        for (auto &b : st->btns) {
-            if (b.cmdlink || !b.hwnd) continue;
-            pSwp(b.hwnd, nullptr, bx, y, std_bw, std_bh, 0x14);
+        for (size_t i = 0; i < st->btns.size() && !st->ended && st->nav_gen == gen; i++) {
+            if (st->btns[i].cmdlink || !st->btns[i].hwnd) continue;
+            HWND bhw = st->btns[i].hwnd;
+            pSwp(bhw, nullptr, bx, y, std_bw, std_bh, 0x14);
             bx += std_bw + gap;
         }
         y += std_bh + margin;
@@ -4108,11 +4137,14 @@ static void td_layout(HWND dlg, td_state *st)
         y += margin - gap;
     }
 
-    place_static(st->footer_hwnd, st->footer_text);
-    if (!st->footer_text.empty()) y += margin - gap;
+    if (!st->ended && st->nav_gen == gen) {
+        place_static(st->footer_hwnd, st->footer_text);
+        if (!st->footer_text.empty()) y += margin - gap;
+    }
 
     if (oldf && pSo) pSo(dc, oldf);
     pRdc(dlg, dc);
+    if (st->ended || st->nav_gen != gen) return;
 
     RECT wr = { 0, 0, cw, std::max(y, 80) };
     tt_window *w = tt_window_get(dlg);
@@ -4273,11 +4305,15 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         static void *cwe_slot_; auto pCwe = (cwe_t)tt_cached_builtin(&cwe_slot_, "user32", "CreateWindowExW");
         static void *swt_slot_; auto pSwt = (swt_t)tt_cached_builtin(&swt_slot_, "user32", "SetWindowTextW");
         static void *sf_slot_; auto pSf = (sf_t)tt_cached_builtin(&sf_slot_, "user32", "SetFocus");
+        uint32_t gen = ++st->nav_gen;
+        std::vector<HWND> old_hwnds;
+        if (st->verify_hwnd) { old_hwnds.push_back(st->verify_hwnd); st->verify_hwnd = nullptr; }
+        for (auto &b : st->btns) if (b.hwnd) { old_hwnds.push_back(b.hwnd); b.hwnd = nullptr; }
+        for (auto &r : st->radios) if (r.hwnd) { old_hwnds.push_back(r.hwnd); r.hwnd = nullptr; }
         if (pDw) {
-            if (st->verify_hwnd) { pDw(st->verify_hwnd); st->verify_hwnd = nullptr; }
-            for (auto &b : st->btns) if (b.hwnd) pDw(b.hwnd);
-            for (auto &r : st->radios) if (r.hwnd) pDw(r.hwnd);
+            for (HWND oh : old_hwnds) pDw(oh);
         }
+        if (st->ended || st->nav_gen != gen) return TRUE;
         st->cfg = next.cfg;
         st->title = std::move(next.title);
         st->main_text = std::move(next.main_text);
@@ -4340,7 +4376,7 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (def_hw) td_send(def_hw, 0x00F4 /* BM_SETSTYLE */, 1 /* BS_DEFPUSHBUTTON */, TRUE);
         }
         td_layout(h, st);
-        uint32_t gen = ++st->nav_gen;
+        if (st->ended || st->nav_gen != gen) return TRUE;
         td_notify(st, h, TD_TDN_DIALOG_CONSTRUCTED, 0, 0);
         if (!st->ended && st->nav_gen == gen && st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size())
             td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)st->radios[(size_t)st->selected_radio_idx].td_id, 0);
@@ -6925,14 +6961,18 @@ static WINAPI BOOL tt_SmoothScrollWindow(const SMOOTHSCROLLSTRUCT_ *s)
     RECT local;
     RECT *upd = ss.update ? ss.update : &local;
     if (!tt_mem_writable(upd, sizeof *upd)) return FALSE;
+    bool use_cb = (ss.x2 & 1) && ss.scrollfun;
+    static auto sw = u32<int (WINAPI *)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT)>("ScrollWindowEx");
+    if (ss.dwSize == sizeof ss && !use_cb) {
+        if (!sw || (ss.scroll && !tt_mem_readable(ss.scroll, sizeof(RECT))) ||
+            (ss.clip && !tt_mem_readable(ss.clip, sizeof(RECT))))
+            return FALSE;
+    }
     memset(upd, 0, sizeof *upd);
     if (ss.dwSize != sizeof ss) return FALSE;
     UINT fl = ss.flags & 0xFFFF;   /* the SW_* flags; the high word selects animation */
-    if ((ss.x2 & 1) && ss.scrollfun) return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
-    if ((ss.scroll && !tt_mem_readable(ss.scroll, sizeof(RECT))) || (ss.clip && !tt_mem_readable(ss.clip, sizeof(RECT))))
-        return FALSE;
-    static auto sw = u32<int (WINAPI *)(HWND, int, int, const RECT *, const RECT *, HANDLE, RECT *, UINT)>("ScrollWindowEx");
-    return sw ? sw(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl) : FALSE;
+    if (use_cb) return ss.scrollfun(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
+    return sw(ss.hwnd, ss.dx, ss.dy, ss.scroll, ss.clip, ss.hrgnupdate, upd, fl);
 }
 
 /* MirrorIcon (#414): each icon given is replaced by its left-right mirror image (for a mirrored, RTL DC) and the

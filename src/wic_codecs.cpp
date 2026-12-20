@@ -563,7 +563,7 @@ struct png_src { const BYTE *p; size_t n, pos; };
 void png_read_mem(png_structp png, png_bytep out, png_size_t len)
 {
     png_src *s = (png_src *)png_get_io_ptr(png);
-    if (s->pos + len > s->n) png_error(png, "truncated");
+    if (s->pos > s->n || len > s->n - s->pos) png_error(png, "truncated");
     memcpy(out, s->p + s->pos, len);
     s->pos += len;
 }

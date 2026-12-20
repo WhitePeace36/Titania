@@ -363,16 +363,17 @@ static bool actctx_redirect_class(const WCHAR *base, WCHAR *ver_out, size_t ver_
     DWORD saved = tt_get_last_error();
     BOOL ok = pFind(0, nullptr, 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */, base, &kd);
     tt_set_last_error(saved);
-    if (!ok || !kd.lpData || kd.ulLength < 24) return false;
+    if (!ok || !kd.lpData || kd.ulLength < 24 || !ver_out || !ver_cap) return false;
     struct wc_redir { ULONG cbSize, res, name_len, name_off, mod_len, mod_off; };
     const wc_redir *rec = (const wc_redir *)kd.lpData;
-    if (!rec->name_len || rec->name_off + rec->name_len > kd.ulLength) return false;
+    if (!rec->name_len || (uint64_t)rec->name_off + (uint64_t)rec->name_len > (uint64_t)kd.ulLength) return false;
     const WCHAR *vn = (const WCHAR *)((const BYTE *)kd.lpData + rec->name_off);
     size_t n = rec->name_len / sizeof(WCHAR);
     if (n >= ver_cap) n = ver_cap - 1;
     memcpy(ver_out, vn, n * sizeof(WCHAR));
     ver_out[n] = 0;
-    if (mod_out && mod_cap && rec->mod_len && kd.lpSectionBase && rec->mod_off + rec->mod_len <= kd.ulSectionTotalLength) {
+    if (mod_out && mod_cap && rec->mod_len && kd.lpSectionBase &&
+        (uint64_t)rec->mod_off + (uint64_t)rec->mod_len <= (uint64_t)kd.ulSectionTotalLength) {
         const WCHAR *mn = (const WCHAR *)((const BYTE *)kd.lpSectionBase + rec->mod_off);
         size_t m = rec->mod_len / sizeof(WCHAR);
         if (m >= mod_cap) m = mod_cap - 1;

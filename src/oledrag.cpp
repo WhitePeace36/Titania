@@ -211,11 +211,17 @@ std::string global_bytes(HANDLE h)
 }
 HANDLE global_from(const std::string &b)
 {
-    HANDLE g = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(2 /* GMEM_MOVEABLE */, b.size() ? b.size() : 1);
-    void *p = g ? api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(g) : nullptr;
-    if (!p) return g;
-    memcpy(p, b.data(), b.size());
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(g);
+    HANDLE g = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, b.size() ? b.size() : 1);
+    if (!g) return nullptr;
+    if (!b.empty()) {
+        void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(g);
+        if (!p) {
+            api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(g);
+            return nullptr;
+        }
+        memcpy(p, b.data(), b.size());
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(g);
+    }
     return g;
 }
 /* a format's bytes from a data object (HGLOBAL) */

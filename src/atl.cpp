@@ -1513,14 +1513,16 @@ static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, 
 
 static WINAPI HRESULT tt_AtlModuleTerm(ATL_MODULEW_ *pM)
 {
-    if (!pM || !tt_mem_readable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) return E_INVALIDARG;
+    if (!pM || !tt_mem_writable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) return E_INVALIDARG;
+    UINT cb = pM->cbSize;
+    if (cb >= sizeof(ATL_MODULEW_) && !tt_mem_writable(pM, sizeof(ATL_MODULEW_))) return E_INVALIDARG;
     if (pM->m_pObjMap) {
         for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
             if (e->pCF) { e->pCF->Release(); e->pCF = nullptr; }
             if (e->pfnObjectMain) e->pfnObjectMain(FALSE);
         }
     }
-    if (pM->cbSize >= sizeof(ATL_MODULEW_)) {
+    if (cb >= sizeof(ATL_MODULEW_)) {
         ATL_TERMFUNC_ELEM_ *cur = pM->m_pTermFuncs;
         pM->m_pTermFuncs = nullptr;
         while (cur) {

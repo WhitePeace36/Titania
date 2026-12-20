@@ -1222,7 +1222,7 @@ static bool timer_proc_known(void *proc)
     pthread_mutex_unlock(&q->lock);
     return k;
 }
-static __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const MSG *m)
+static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const MSG *m)
 {
     /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
      * another process too, must not make DispatchMessage call any address). Wrap in tt_seh_guard to match
@@ -1242,6 +1242,16 @@ static __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const MSG *m)
     }, &tc, nullptr, nullptr, &code);
     return 0;
 }
+static WINAPI __attribute__((noinline, cold)) tt_thread *dispatch_ensure_thread_slow(void) { return tt_ensure_thread(); }
+static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_xlate_slow(tt_window *w, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
+{
+    return call_wndproc_from_nohook(w, msg, wp, lp, unicode, MAP_DISPATCH);
+}
+static WINAPI __attribute__((noinline, cold)) void dispatch_paint_validate_slow(HWND hwnd)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (w) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
+}
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
 {
@@ -1250,26 +1260,48 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    if (__builtin_expect(m->message == WM_TIMER && m->lParam, 0)) return dispatch_timer_slow(m);
-    tt_window *w = tt_window_get(m->hwnd);
-    if (!w) { if (m->hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (w->thread != tt_ensure_thread()) {
-        if (pointer_message(m->message, m->wParam, m->lParam)) tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
+    UINT msg = m->message;
+    WPARAM wp = m->wParam;
+    LPARAM lp = m->lParam;
+    if (__builtin_expect(msg == WM_TIMER && lp, 0)) return dispatch_timer_slow(m);
+    HWND hwnd = m->hwnd;
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) { if (hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    tt_thread *me = tt_current();
+    if (__builtin_expect(!me, 0)) me = dispatch_ensure_thread_slow();
+    if (w->thread != me) {
+        if (msg < 0x0400u && pointer_message_winapi(msg, wp, lp)) tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
         return 0;
     }
-    if (m->message != WM_PAINT) {
+    if (msg != WM_PAINT) {
         uint16_t src = msg_src_take(m);
         uint32_t prev_dev = cur_input_src_device, prev_org = cur_input_src_origin;
         cur_input_src_device = src & 0xFFu;
         cur_input_src_origin = (src >> 8) & 0xFFu;
-        LRESULT r = call_wndproc_from(w, m->message, m->wParam, m->lParam, unicode, MAP_DISPATCH);
+        LRESULT r = 0;
+        if (WNDPROC p = w->proc) {
+            if (__builtin_expect(xlate_msg(msg), 0)) {
+                r = dispatch_xlate_slow(w, msg, wp, lp, unicode);
+            } else {
+                uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
+                thread_dpi_ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
+                r = p(w->hwnd, msg, wp, lp);
+                thread_dpi_ctx = saved;
+            }
+        }
         cur_input_src_device = prev_dev;
         cur_input_src_origin = prev_org;
         return r;
     }
     uint32_t seq = paint_seq;
-    LRESULT r = w->proc ? call_proc_in_ctx(w, w->proc, w->hwnd, m->message, m->wParam, m->lParam) : 0;
-    if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
+    LRESULT r = 0;
+    if (WNDPROC p = w->proc) {
+        uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
+        thread_dpi_ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
+        r = p(w->hwnd, msg, wp, lp);
+        thread_dpi_ctx = saved;
+    }
+    if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);
     return r;
 }
 WINAPI TT_NOSP LRESULT tt_user32::tt_DispatchMessageW(const MSG *m) { return dispatch_message(m, true); }

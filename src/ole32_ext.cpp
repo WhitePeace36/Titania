@@ -1031,18 +1031,26 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         }
         switch (src.tymed) {
         case 1: /* TYMED_HGLOBAL */
-            dst.tymed = 1;
             if (src.u.hGlobal) {
                 SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(src.u.hGlobal);
                 HANDLE h = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, sz ? sz : 1);
                 if (!h) return false;
-                void *sp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(src.u.hGlobal);
-                void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h);
-                if (sp && dp && sz) memcpy(dp, sp, sz);
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(src.u.hGlobal);
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h);
+                if (sz) {
+                    void *sp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(src.u.hGlobal);
+                    void *dp = sp ? api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h) : nullptr;
+                    if (!sp || !dp) {
+                        if (dp) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h);
+                        if (sp) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(src.u.hGlobal);
+                        api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(h);
+                        return false;
+                    }
+                    memcpy(dp, sp, sz);
+                    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(src.u.hGlobal);
+                    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h);
+                }
                 dst.u.hGlobal = h;
             }
+            dst.tymed = 1;
             return true;
         case 2: /* TYMED_FILE */
             dst.tymed = 2;
@@ -1180,11 +1188,16 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 uint64_t off = (uint64_t)hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + 4ull * ncol;
                 /* the bits must lie inside the block: rows for BI_RGB/BITFIELDS, biSizeImage for RLE */
                 uint32_t img = 0; memcpy(&img, p + 20, 4);
-                uint64_t rows = (uint64_t)((((uint64_t)(bw > 0 ? bw : 0) * bpp + 31) / 32) * 4) * (uint64_t)(bh < 0 ? -(int64_t)bh : bh);
-                uint64_t bits = comp == 0 || comp == 3 ? rows : img;
-                if (hsz >= 40 && hsz <= sz && ncol <= 256 && bw > 0 && bits && off + bits <= sz &&
+                int64_t abs_bh = bh < 0 ? -(int64_t)bh : (int64_t)bh;
+                uint64_t stride = ((((uint64_t)(bw > 0 ? bw : 0) * bpp + 31ull) / 32ull) * 4ull);
+                uint64_t rows = 0;
+                bool rows_ok = bw > 0 && abs_bh > 0 && abs_bh <= INT32_MAX &&
+                               tt::checked_mul(stride, (uint64_t)abs_bh, &rows);
+                uint64_t bits = (comp == 0 || comp == 3) ? rows : (uint64_t)img;
+                if (hsz >= 40 && hsz <= sz && ncol <= 256 && bw > 0 && abs_bh > 0 && abs_bh <= INT32_MAX &&
+                    ((comp != 0 && comp != 3) || rows_ok) && bits && off <= sz && bits <= sz - off &&
                     api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD)>
-                        ("gdi32", "StretchDIBits")(hdc, rc->left, rc->top, w, h, 0, 0, bw, bh < 0 ? -bh : bh, p + off, p,
+                        ("gdi32", "StretchDIBits")(hdc, rc->left, rc->top, w, h, 0, 0, bw, (int)abs_bh, p + off, p,
                                                    0 /* DIB_RGB_COLORS */, 0x00CC0020 /* SRCCOPY */) != 0)
                     hr = S_OK;
             }
@@ -4471,33 +4484,66 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
                                                    DWORD pid, BOOLEAN reserved, ULONG *pcIndirect)
 {
     (void)pid; (void)reserved; (void)pcIndirect;
-    if (!pvar || !pcb) return nullptr;
+    if (!pvar || !pcb || !tt_mem_readable(pvar, sizeof *pvar) || !tt_mem_writable(pcb, sizeof *pcb)) return nullptr;
+    PV_ var;
+    memcpy(&var, pvar, sizeof var);
     uint64_t need = 4; /* dwType */
+    BYTE clsid_snap[16] = {};
+    bool have_clsid = false;
+    std::vector<char> lpstr_snap;
+    std::vector<WCHAR> lpwstr_snap;
+    std::vector<WCHAR> bstr_w;
     std::vector<char> bstr_mb;
+    std::vector<BYTE> blob_snap;
     UINT bstr_wlen = 0;
-    switch (pvar->vt) {
+    switch (var.vt) {
     case VT_EMPTY: case VT_NULL: break;
     case VT_I1: case VT_UI1: need += 4; break;
     case VT_I2: case VT_UI2: case VT_BOOL: need += 4; break;
     case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: need += 4; break;
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64: need += 8; break;
-    case VT_CLSID: need += 16; break;
+    case VT_CLSID:
+        if (var.puuid) {
+            if (!tt_mem_readable(var.puuid, 16)) return nullptr;
+            memcpy(clsid_snap, var.puuid, 16);
+            have_clsid = true;
+        }
+        need += 16;
+        break;
     case VT_LPSTR: {
-        uint64_t n = pvar->pszVal ? (uint64_t)strlen(pvar->pszVal) + 1ull : 0ull;
-        if (n > (16u << 20)) return nullptr;
+        uint64_t n = 0;
+        if (var.pszVal) {
+            size_t len = 0;
+            if (!tt_safe_cstrnlen(var.pszVal, (16u << 20) - 1u, &len)) return nullptr;
+            lpstr_snap.assign(len + 1, 0);
+            if (len) memcpy(lpstr_snap.data(), var.pszVal, len);
+            n = (uint64_t)lpstr_snap.size();
+        }
         need += 4ull + ((n + 3ull) & ~3ull);
         break;
     }
     case VT_LPWSTR: {
-        uint64_t n = pvar->pwszVal ? (uint64_t)tt_wcslen(pvar->pwszVal) + 1ull : 0ull;
-        if (n > (8u << 20)) return nullptr;
+        uint64_t n = 0;
+        if (var.pwszVal) {
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(var.pwszVal, (8u << 20) - 1u, &len)) return nullptr;
+            lpwstr_snap.assign(len + 1, 0);
+            if (len) memcpy(lpwstr_snap.data(), var.pwszVal, len * sizeof(WCHAR));
+            n = (uint64_t)lpwstr_snap.size();
+        }
         need += 4ull + (((n * 2ull) + 3ull) & ~3ull);
         break;
     }
     case VT_BSTR: {
-        if (pvar->pwszVal) {
-            bstr_wlen = api<UINT (WINAPI *)(const WCHAR *)>("oleaut32", "SysStringLen")(pvar->pwszVal);
+        if (var.pwszVal) {
+            if ((uintptr_t)var.pwszVal < 4 || !tt_mem_readable((const BYTE *)var.pwszVal - 4, 4)) return nullptr;
+            bstr_wlen = api<UINT (WINAPI *)(const WCHAR *)>("oleaut32", "SysStringLen")(var.pwszVal);
             if (bstr_wlen > (8u << 20)) return nullptr;
+            if (bstr_wlen) {
+                if (!tt_mem_readable(var.pwszVal, (size_t)bstr_wlen * sizeof(WCHAR))) return nullptr;
+                bstr_w.resize(bstr_wlen);
+                memcpy(bstr_w.data(), var.pwszVal, (size_t)bstr_wlen * sizeof(WCHAR));
+            }
             if (codepage == 1200) {
                 uint64_t bytes = ((uint64_t)bstr_wlen + 1ull) * 2ull;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
@@ -4505,10 +4551,10 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
                 UINT cp = codepage ? (UINT)codepage : 0u /* CP_ACP */;
                 typedef int (WINAPI *wc2mb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
                 wc2mb_t wc2mb = api<wc2mb_t>("kernel32", "WideCharToMultiByte");
-                int mb = bstr_wlen ? wc2mb(cp, 0, pvar->pwszVal, (int)bstr_wlen, nullptr, 0, nullptr, nullptr) : 0;
+                int mb = bstr_wlen ? wc2mb(cp, 0, bstr_w.data(), (int)bstr_wlen, nullptr, 0, nullptr, nullptr) : 0;
                 if (bstr_wlen && mb <= 0) return nullptr;
                 bstr_mb.assign((size_t)mb + 1, 0);
-                if (mb > 0) wc2mb(cp, 0, pvar->pwszVal, (int)bstr_wlen, bstr_mb.data(), mb, nullptr, nullptr);
+                if (mb > 0) wc2mb(cp, 0, bstr_w.data(), (int)bstr_wlen, bstr_mb.data(), mb, nullptr, nullptr);
                 uint64_t bytes = (uint64_t)bstr_mb.size();
                 if (bytes > (16u << 20)) return nullptr;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
@@ -4519,8 +4565,13 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
         break;
     }
     case VT_BLOB: {
-        uint64_t cb = pvar->blob.cb;
+        uint64_t cb = var.blob.cb;
         if (cb > (16u << 20)) return nullptr;
+        if (cb && var.blob.p) {
+            if (!tt_mem_readable(var.blob.p, (size_t)cb)) return nullptr;
+            blob_snap.resize((size_t)cb);
+            memcpy(blob_snap.data(), var.blob.p, (size_t)cb);
+        }
         need += 4ull + ((cb + 3ull) & ~3ull);
         break;
     }
@@ -4532,36 +4583,37 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
         *pcb = (ULONG)need;
         return nullptr;
     }
+    if (!tt_mem_writable(pprop, (size_t)need)) return nullptr;
     *pcb = (ULONG)need;
     memset(pprop, 0, (size_t)need);
-    pprop->dwType = pvar->vt;
+    pprop->dwType = var.vt;
     BYTE *d = pprop->rgb;
-    switch (pvar->vt) {
+    switch (var.vt) {
     case VT_EMPTY: case VT_NULL: break;
-    case VT_I1: case VT_UI1: d[0] = pvar->bVal; break;
-    case VT_I2: case VT_UI2: case VT_BOOL: memcpy(d, &pvar->iVal, 2); break;
-    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: memcpy(d, &pvar->lVal, 4); break;
-    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64: memcpy(d, &pvar->hVal, 8); break;
-    case VT_CLSID: if (pvar->puuid) memcpy(d, pvar->puuid, 16); break;
+    case VT_I1: case VT_UI1: d[0] = var.bVal; break;
+    case VT_I2: case VT_UI2: case VT_BOOL: memcpy(d, &var.iVal, 2); break;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: memcpy(d, &var.lVal, 4); break;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64: memcpy(d, &var.hVal, 8); break;
+    case VT_CLSID: if (have_clsid) memcpy(d, clsid_snap, 16); break;
     case VT_LPSTR: {
-        DWORD n = pvar->pszVal ? (DWORD)strlen(pvar->pszVal) + 1 : 0;
+        DWORD n = (DWORD)lpstr_snap.size();
         memcpy(d, &n, 4);
-        if (n) memcpy(d + 4, pvar->pszVal, n);
+        if (n) memcpy(d + 4, lpstr_snap.data(), n);
         break;
     }
     case VT_LPWSTR: {
-        DWORD n = pvar->pwszVal ? (DWORD)tt_wcslen(pvar->pwszVal) + 1 : 0;
+        DWORD n = (DWORD)lpwstr_snap.size();
         memcpy(d, &n, 4);
-        if (n) memcpy(d + 4, pvar->pwszVal, (size_t)n * 2);
+        if (n) memcpy(d + 4, lpwstr_snap.data(), (size_t)n * 2);
         break;
     }
     case VT_BSTR: {
-        if (!pvar->pwszVal) {
+        if (!var.pwszVal) {
             DWORD n = 0; memcpy(d, &n, 4);
         } else if (codepage == 1200) {
             DWORD bytes = (bstr_wlen + 1u) * 2u;
             memcpy(d, &bytes, 4);
-            if (bstr_wlen) memcpy(d + 4, pvar->pwszVal, (size_t)bstr_wlen * 2);
+            if (bstr_wlen) memcpy(d + 4, bstr_w.data(), (size_t)bstr_wlen * 2);
             WCHAR nul = 0;
             memcpy(d + 4 + (size_t)bstr_wlen * 2, &nul, 2);
         } else {
@@ -4572,9 +4624,9 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
         break;
     }
     case VT_BLOB: {
-        DWORD n = pvar->blob.cb;
+        DWORD n = var.blob.cb;
         memcpy(d, &n, 4);
-        if (n && pvar->blob.p) memcpy(d + 4, pvar->blob.p, n);
+        if (!blob_snap.empty()) memcpy(d + 4, blob_snap.data(), blob_snap.size());
         break;
     }
     default: break;

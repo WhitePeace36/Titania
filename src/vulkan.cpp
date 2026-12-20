@@ -3874,11 +3874,13 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
     uint32_t ns = sems_waited ? 0 : pi_copy.waitSemaphoreCount;
     std::vector<VkSemaphore> wait_sems;
     if (ns) {
-        if (!pi_copy.pWaitSemaphores || !tt_probe_read_range(pi_copy.pWaitSemaphores, (size_t)ns * sizeof(VkSemaphore), &pst)) {
+        size_t sem_bytes = 0;
+        if (!pi_copy.pWaitSemaphores || !tt::checked_mul((size_t)ns, sizeof(VkSemaphore), &sem_bytes) ||
+            !tt_probe_read_range(pi_copy.pWaitSemaphores, sem_bytes, &pst)) {
             ns = 0;
         } else {
             wait_sems.resize(ns);
-            memcpy(wait_sems.data(), pi_copy.pWaitSemaphores, (size_t)ns * sizeof(VkSemaphore));
+            memcpy(wait_sems.data(), pi_copy.pWaitSemaphores, sem_bytes);
         }
     }
     std::vector<VkPipelineStageFlags> stages(ns, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -3886,8 +3888,10 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
     uint32_t nf = 0;
     if (have_pf && pf_copy.pFences && pf_copy.swapchainCount) {
         uint32_t want_nf = pf_copy.swapchainCount <= 64u ? pf_copy.swapchainCount : 64u;
-        if (tt_probe_read_range(pf_copy.pFences, (size_t)want_nf * sizeof(VkFence), &pst)) {
-            memcpy(fences, pf_copy.pFences, (size_t)want_nf * sizeof(VkFence));
+        size_t fence_bytes = 0;
+        if (tt::checked_mul((size_t)want_nf, sizeof(VkFence), &fence_bytes) &&
+            tt_probe_read_range(pf_copy.pFences, fence_bytes, &pst)) {
+            memcpy(fences, pf_copy.pFences, fence_bytes);
             nf = want_nf;
         }
     }
@@ -3899,8 +3903,10 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
             submit(q, 1, &si, j < nf ? fences[j] : VK_NULL_HANDLE);
         }
     }
+    size_t res_bytes = 0;
     if (pi_copy.pResults && pi_copy.swapchainCount &&
-        tt_probe_write_range(pi_copy.pResults, (size_t)pi_copy.swapchainCount * sizeof(VkResult), &pst)) {
+        tt::checked_mul((size_t)pi_copy.swapchainCount, sizeof(VkResult), &res_bytes) &&
+        tt_probe_write_range(pi_copy.pResults, res_bytes, &pst)) {
         for (uint32_t i = 0; i < pi_copy.swapchainCount; i++) pi_copy.pResults[i] = r;
     }
     VkSwapchainKHR first_sc = VK_NULL_HANDLE;
@@ -4135,11 +4141,18 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
     if ((res == VK_SUCCESS || (pi_copy.pResults && (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_ERROR_SURFACE_LOST_KHR))) &&
         pi_copy.swapchainCount && pi_copy.pSwapchains) {
         uint32_t cnt = pi_copy.swapchainCount <= 64u ? pi_copy.swapchainCount : 64u;
-        for (uint32_t i = 0; i < cnt; i++) {
-            if (pi_copy.pResults && pi_copy.pResults[i] != VK_SUCCESS) continue;
-            if (wsi_extent_suboptimal(pi_copy.pSwapchains[i])) {
-                if (pi_copy.pResults) pi_copy.pResults[i] = VK_SUBOPTIMAL_KHR;
-                if (res == VK_SUCCESS) res = VK_SUBOPTIMAL_KHR;
+        size_t sc_bytes = 0, res_bytes = 0;
+        if (tt::checked_mul((size_t)cnt, sizeof(VkSwapchainKHR), &sc_bytes) &&
+            tt_probe_read_range(pi_copy.pSwapchains, sc_bytes, &pst) &&
+            (!pi_copy.pResults ||
+             (tt::checked_mul((size_t)cnt, sizeof(VkResult), &res_bytes) &&
+              tt_probe_write_range(pi_copy.pResults, res_bytes, &pst)))) {
+            for (uint32_t i = 0; i < cnt; i++) {
+                if (pi_copy.pResults && pi_copy.pResults[i] != VK_SUCCESS) continue;
+                if (wsi_extent_suboptimal(pi_copy.pSwapchains[i])) {
+                    if (pi_copy.pResults) pi_copy.pResults[i] = VK_SUBOPTIMAL_KHR;
+                    if (res == VK_SUCCESS) res = VK_SUBOPTIMAL_KHR;
+                }
             }
         }
     }
@@ -5062,7 +5075,22 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 }
 static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
 {
-    if (!pi || pi->swapchainCount > 64u || pi->waitSemaphoreCount > 65536u) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    NTSTATUS pst = 0;
+    VkPresentInfoKHR pi_copy = {};
+    if (!pi || !tt_probe_read_val(pi, &pi_copy, &pst) || pi_copy.swapchainCount > 64u || pi_copy.waitSemaphoreCount > 65536u)
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    size_t sc_bytes = 0, idx_bytes = 0, res_bytes = 0;
+    if (pi_copy.swapchainCount) {
+        if (!pi_copy.pSwapchains || !tt::checked_mul((size_t)pi_copy.swapchainCount, sizeof(VkSwapchainKHR), &sc_bytes) ||
+            !tt_probe_read_range(pi_copy.pSwapchains, sc_bytes, &pst) ||
+            !pi_copy.pImageIndices || !tt::checked_mul((size_t)pi_copy.swapchainCount, sizeof(uint32_t), &idx_bytes) ||
+            !tt_probe_read_range(pi_copy.pImageIndices, idx_bytes, &pst))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (pi_copy.pResults && (!tt::checked_mul((size_t)pi_copy.swapchainCount, sizeof(VkResult), &res_bytes) ||
+                                 !tt_probe_write_range(pi_copy.pResults, res_bytes, &pst)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    pi = &pi_copy;
     rswap_ref rs_stack[4];
     std::vector<rswap_ref> rs_heap;
     rswap_ref *rs = rs_stack;

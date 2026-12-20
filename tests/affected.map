@@ -6350,3 +6350,12 @@ src/p2_web_ifaces.cpp          ^wave_1383_p4_net_com_media\b
 src/oleclip.cpp                ^wave_1383_p4_net_com_media\b
 src/msi_package.cpp            ^wave_1383_p4_net_com_media\b
 src/p3_nobuiltin_a.cpp         ^wave_1383_p4_net_com_media\b
+src/vulkan.cpp                 ^wave_1384_p4_gfx_ole_ui2\b
+src/ole32_ext.cpp              ^wave_1384_p4_gfx_ole_ui2\b
+src/oledrag.cpp                ^wave_1384_p4_gfx_ole_ui2\b
+src/atl.cpp                    ^wave_1384_p4_gfx_ole_ui2\b
+src/wic_codecs.cpp             ^wave_1384_p4_gfx_ole_ui2\b
+src/user32.cpp                 ^wave_1384_p4_gfx_ole_ui2\b
+src/user32_msg.cpp             ^wave_1384_p4_gfx_ole_ui2\b
+src/user32_xproc.cpp           ^wave_1384_p4_gfx_ole_ui2\b
+src/comctl32.cpp               ^wave_1384_p4_gfx_ole_ui2\b

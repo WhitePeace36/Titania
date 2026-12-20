@@ -79,14 +79,6 @@ static void wpos_in(const xm_wpos *o, WINDOWPOS *p)
     p->x = o->x; p->y = o->y; p->cx = o->cx; p->cy = o->cy; p->flags = o->flags;
 }
 void tt_user32::put(std::vector<uint8_t> &v, const void *p, size_t n) { v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n); }
-static void put_wstr(std::vector<uint8_t> &v, const void *str, bool ansi)
-{
-    WCHAR *t = ansi ? tt_acp2w((const char *)str, -1) : NULL;
-    if (ansi && !t) return;
-    const WCHAR *w = ansi ? t : (const WCHAR *)str;
-    put(v, w, (tt_wcslen(w) + 1) * 2);
-    free(t);
-}
 static bool put_wstr_probed(std::vector<uint8_t> &v, const void *str, bool ansi)
 {
     size_t len = 0;
@@ -109,14 +101,28 @@ static bool put_wstr_probed(std::vector<uint8_t> &v, const void *str, bool ansi)
 int tt_user32::text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi, bool term)
 {
     if (cap <= 0 || !buf) return 0;
+    if (n < 0) n = 0;
     int room = term ? cap - 1 : cap;
-    if (!ansi) { if (n > room) n = room; if (n > 0) memcpy(buf, src, (size_t)n * 2); if (term) ((WCHAR *)buf)[n] = 0; return n; }
+    if (!ansi) {
+        if (n > room) n = room;
+        size_t units = (size_t)n + (term ? 1u : 0u);
+        size_t wbytes = 0;
+        if (!tt::checked_mul(units, sizeof(WCHAR), &wbytes) || wbytes > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        if (wbytes && !tt_mem_writable(buf, wbytes)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        if (n > 0) memcpy(buf, src, (size_t)n * sizeof(WCHAR));
+        if (term) ((WCHAR *)buf)[n] = 0;
+        return n;
+    }
     int k = n < room ? n : room;   /* every unit takes a byte at least */
     while (k > 0 && tt_utf16_to_acp(src, k, NULL, 0) > room) k--;   /* never half a double-byte character */
     char *a = tt_w2acp(src, k);
+    if (!a) return 0;
     int l = (int)strlen(a);
     if (l > room) l = room;
-    memcpy(buf, a, (size_t)l); if (term) ((char *)buf)[l] = 0;
+    size_t abytes = (size_t)(l + (term ? 1 : 0));
+    if (abytes && !tt_mem_writable(buf, abytes)) { free(a); tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    if (l > 0) memcpy(buf, a, (size_t)l);
+    if (term) ((char *)buf)[l] = 0;
     free(a);
     return l;
 }
@@ -208,10 +214,18 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
     std::vector<uint8_t> data, out;
     switch (kind) {
-    case MK_STR_IN: case MK_STR_OPT: put_wstr(data, (const void *)lp, ansi); break;
+    case MK_STR_IN: case MK_STR_OPT:
+        if (!put_wstr_probed(data, (const void *)lp, ansi)) return false;
+        break;
     case MK_TEXT_OUT: if ((int)wp <= 0) { *res = 0; return true; } req.arg[0] = (uint32_t)wp; break;
     case MK_LBTEXT_OUT: break;   /* the receiver asks the length itself, on the window's thread (H2) */
-    case MK_EMLINE: req.arg[0] = *(const uint16_t *)lp; break;   /* the buffer's size, in its first word */
+    case MK_EMLINE: {
+        if (!tt_mem_readable((const void *)lp, sizeof(uint16_t))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        uint16_t em_cap = 0;
+        memcpy(&em_cap, (const void *)lp, sizeof em_cap);
+        req.arg[0] = em_cap;
+        break;   /* the buffer's size, in its first word */
+    }
     case MK_COPYDATA: {
         if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { tt_set_last_error(ERROR_NOACCESS); return false; }
         COPYDATASTRUCT_ cds;
@@ -224,27 +238,61 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         if (cb) put(data, cds.lpData, cb);
         break;
     }
-    case MK_WINDOWPOS: { xm_wpos o; wpos_out((const WINDOWPOS *)lp, &o); put(data, &o, sizeof o); break; }
-    case MK_FIXED: put(data, (const void *)lp, fixed & 0xFFFF); break;
+    case MK_WINDOWPOS: {
+        if (!tt_mem_readable((const void *)lp, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        WINDOWPOS wp_local;
+        memcpy(&wp_local, (const void *)lp, sizeof wp_local);
+        xm_wpos o; wpos_out(&wp_local, &o); put(data, &o, sizeof o);
+        break;
+    }
+    case MK_FIXED: {
+        size_t fsz = fixed & 0xFFFFu;
+        if (fsz && !tt_mem_readable((const void *)lp, fsz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        if (fsz) put(data, (const void *)lp, fsz);
+        break;
+    }
     case MK_NCCALC:
-        if (wp) { const NCCALCSIZE_PARAMS_ *p = (const NCCALCSIZE_PARAMS_ *)lp; put(data, p->rgrc, 48); xm_wpos o = {}; if (((WINDOWPOS *)p->lppos_)) wpos_out((const WINDOWPOS *)p->lppos_, &o); put(data, &o, sizeof o); }
-        else put(data, (const void *)lp, 16);
+        if (wp) {
+            if (!tt_mem_readable((const void *)lp, sizeof(NCCALCSIZE_PARAMS_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            NCCALCSIZE_PARAMS_ ncp;
+            memcpy(&ncp, (const void *)lp, sizeof ncp);
+            put(data, ncp.rgrc, 48);
+            xm_wpos o = {};
+            if (ncp.lppos_) {
+                if (!tt_mem_readable((const void *)ncp.lppos_, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+                WINDOWPOS wp_local;
+                memcpy(&wp_local, (const void *)ncp.lppos_, sizeof wp_local);
+                wpos_out(&wp_local, &o);
+            }
+            put(data, &o, sizeof o);
+        } else {
+            if (!tt_mem_readable((const void *)lp, 16)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            put(data, (const void *)lp, 16);
+        }
         break;
-    case MK_ARRAY_IN:
+    case MK_ARRAY_IN: {
         if ((size_t)(UINT)wp > XM_MAX_CHARS / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-        put(data, (const void *)lp, (size_t)(UINT)wp * 4);
+        size_t abytes = (size_t)(UINT)wp * 4;
+        if (abytes && !tt_mem_readable((const void *)lp, abytes)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        if (abytes) put(data, (const void *)lp, abytes);
         break;
+    }
     case MK_ARRAY_OUT: break;
     case MK_MSG_IN: {
-        const MSG *g = (const MSG *)lp;
-        xm_msgw x = { (uint32_t)(uintptr_t)g->hwnd, g->message, (uint64_t)g->wParam, (uint64_t)(int64_t)g->lParam, g->time, g->pt.x, g->pt.y, 0 };
+        if (!tt_mem_readable((const void *)lp, sizeof(MSG))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        MSG g;
+        memcpy(&g, (const void *)lp, sizeof g);
+        xm_msgw x = { (uint32_t)(uintptr_t)g.hwnd, g.message, (uint64_t)g.wParam, (uint64_t)(int64_t)g.lParam, g.time, g.pt.x, g.pt.y, 0 };
         put(data, &x, sizeof x);
         break;
     }
     case MK_DEVBCAST: {
+        if (!tt_mem_readable((const void *)lp, 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         uint32_t size; memcpy(&size, (const void *)lp, 4);
         if (size < 12 || size > 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if (!tt_mem_readable((const void *)lp, size)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         put(data, (const void *)lp, size);
+        memcpy(data.data(), &size, 4);   /* keep snapshotted dbch_size consistent */
         break;
     }
     case MK_MDICREATE: {
@@ -281,8 +329,10 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         if (r < 0) break;
         if (rep.flags & XMF_ITEMDATA) {   /* a box without strings: its item data, as wide as our pointers */
             if (out.size() != 8) { r = -1; break; }
+            if (!tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             uint64_t v; memcpy(&v, out.data(), 8);
-            *(ULONG_PTR *)lp = (ULONG_PTR)v; r = (LRESULT)sizeof(ULONG_PTR);
+            ULONG_PTR pv = (ULONG_PTR)v;
+            memcpy((void *)lp, &pv, sizeof pv); r = (LRESULT)sizeof(ULONG_PTR);
             break;
         }
         /* never more than the receiver said it wrote: the buffer holds the item (GETTEXTLEN + 1, the caller's
@@ -291,17 +341,55 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         r = text_back(txt, nt, (void *)lp, nt + 1 + (ansi ? nt * 2 : 0), ansi, true);
         break;
     case MK_EMLINE: r = text_back(txt, nt, (void *)lp, (int)req.arg[0], ansi, false); break;
-    case MK_WINDOWPOS: if (out.size() == sizeof(xm_wpos)) wpos_in((const xm_wpos *)out.data(), (WINDOWPOS *)lp); break;
-    case MK_FIXED: if ((fixed & XF_OUT) && out.size() == (fixed & 0xFFFF)) memcpy((void *)lp, out.data(), fixed & 0xFFFF); break;
+    case MK_WINDOWPOS:
+        if (out.size() == sizeof(xm_wpos)) {
+            if (!tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            WINDOWPOS wp_out;
+            wpos_in((const xm_wpos *)out.data(), &wp_out);
+            memcpy((void *)lp, &wp_out, sizeof wp_out);
+        }
+        break;
+    case MK_FIXED:
+        if ((fixed & XF_OUT) && out.size() == (fixed & 0xFFFF)) {
+            size_t fsz = fixed & 0xFFFFu;
+            if (fsz && !tt_mem_writable((void *)lp, fsz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            if (fsz) memcpy((void *)lp, out.data(), fsz);
+        }
+        break;
     case MK_NCCALC:
-        if (wp && out.size() == 48 + sizeof(xm_wpos)) { NCCALCSIZE_PARAMS_ *p = (NCCALCSIZE_PARAMS_ *)lp; memcpy(p->rgrc, out.data(), 48); if (((WINDOWPOS *)p->lppos_)) wpos_in((const xm_wpos *)(out.data() + 48), ((WINDOWPOS *)p->lppos_)); }
-        else if (!wp && out.size() == 16) memcpy((void *)lp, out.data(), 16);
+        if (wp && out.size() == 48 + sizeof(xm_wpos)) {
+            if (!tt_mem_writable((void *)lp, sizeof(NCCALCSIZE_PARAMS_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            NCCALCSIZE_PARAMS_ ncp;
+            memcpy(&ncp, (const void *)lp, sizeof ncp);
+            memcpy(ncp.rgrc, out.data(), 48);
+            memcpy((void *)lp, ncp.rgrc, 48);
+            if (ncp.lppos_) {
+                if (!tt_mem_writable((void *)ncp.lppos_, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+                WINDOWPOS wp_out;
+                wpos_in((const xm_wpos *)(out.data() + 48), &wp_out);
+                memcpy((void *)ncp.lppos_, &wp_out, sizeof wp_out);
+            }
+        } else if (!wp && out.size() == 16) {
+            if (!tt_mem_writable((void *)lp, 16)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            memcpy((void *)lp, out.data(), 16);
+        }
         break;
     case MK_GETSEL:
-        if (out.size() == 8) { if (wp) memcpy((void *)wp, out.data(), 4); if (lp) memcpy((void *)lp, out.data() + 4, 4); }
+        if (out.size() == 8) {
+            if (wp && !tt_mem_writable((void *)wp, 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            if (lp && !tt_mem_writable((void *)lp, 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            if (wp) memcpy((void *)wp, out.data(), 4);
+            if (lp) memcpy((void *)lp, out.data() + 4, 4);
+        }
         break;
     case MK_ARRAY_OUT:
-        if (r > 0 && out.size() % 4 == 0) { size_t k = out.size() / 4; if (k > (size_t)(UINT)wp) k = (UINT)wp; if (k > (size_t)r) k = (size_t)r; memcpy((void *)lp, out.data(), k * 4); }
+        if (r > 0 && out.size() % 4 == 0) {
+            size_t k = out.size() / 4;
+            if (k > (size_t)(UINT)wp) k = (UINT)wp;
+            if (k > (size_t)r) k = (size_t)r;
+            if (k && !tt_mem_writable((void *)lp, k * 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            if (k) memcpy((void *)lp, out.data(), k * 4);
+        }
         break;
     }
     *res = r;
