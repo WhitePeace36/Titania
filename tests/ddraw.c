@@ -23,7 +23,13 @@ static int failures;
 
 static ULONG refs(IUnknown *u) { IUnknown_AddRef(u); return IUnknown_Release(u); }
 
-static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+static int g_display_changes;
+static WPARAM g_display_depth;
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_DISPLAYCHANGE) { g_display_changes++; g_display_depth = w; }
+    return DefWindowProcW(h, m, w, l);
+}
 static HWND make_window(DWORD style, int w, int hgt)
 {
     static int reg;
@@ -234,7 +240,7 @@ static void test_fullscreen(DWORD hold, int popup)
     ok(GetSystemMetrics(SM_CXSCREEN) == 640 && GetSystemMetrics(SM_CYSCREEN) == 480, "emulated mode: %dx%d", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     RECT wr; GetWindowRect(fs_window, &wr);
     ok(wr.left == 0 && wr.top == 0 && wr.right == 640 && wr.bottom == 480, "exclusive window covers the mode: %ld,%ld-%ld,%ld", wr.left, wr.top, wr.right, wr.bottom);
-    ok(!(GetWindowLongW(fs_window, GWL_STYLE) & WS_CAPTION), "fullscreen popup style %#lx", GetWindowLongW(fs_window, GWL_STYLE));
+    ok(!(GetWindowLongW(fs_window, GWL_STYLE) & WS_CAPTION) == !!popup, "exclusive window preserves caption style %#lx", GetWindowLongW(fs_window, GWL_STYLE));
     DDSURFACEDESC md = { sizeof md };
     hr_is(IDirectDraw_GetDisplayMode(dd, &md), DD_OK);
     ok(md.dwWidth == 640 && md.dwHeight == 480 && md.ddpfPixelFormat.dwRGBBitCount == 8 && (md.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8) && md.lPitch == 640,
@@ -405,7 +411,8 @@ static void test_fullscreen(DWORD hold, int popup)
     hr_is(IDirectDrawSurface_BltFast(back, 0, 0, spr, &srcbad, 0), DDERR_INVALIDRECT);
     hr_is(IDirectDrawSurface_BltFast(back, 100, 300, spr, NULL, DDBLTFAST_NOCOLORKEY), DD_OK);
     ok(px8(back, 100, 300) == 5, "BltFast without a key copies the key colour: %d", px8(back, 100, 300));
-    /* destination key: only where the destination has the key colour (5 at 100,300..164,364 outside the inner square) */
+    /* destination key: only where the destination has the key colour (5 at 100,300..164,364 outside the inner square).
+     * Win11 26100 parity: IDirectDrawSurface7::Blt(DDBLT_KEYDEST) reads dst's key (v1/v2 reads src's). */
     DDCOLORKEY dk = { 5, 5 };
     hr_is(IDirectDrawSurface_SetColorKey(back, DDCKEY_DESTBLT, &dk), DD_OK);
     fx.dwFillColor = 4;
@@ -413,7 +420,14 @@ static void test_fullscreen(DWORD hold, int popup)
     hr_is(IDirectDraw_CreateSurface(dd, &od, &white, NULL), DD_OK);
     IDirectDrawSurface_Blt(white, NULL, NULL, NULL, DDBLT_COLORFILL, &fx);
     RECT dkr = { 100, 300, 164, 364 };
-    hr_is(IDirectDrawSurface_Blt(back, &dkr, white, NULL, DDBLT_KEYDEST, NULL), DD_OK);
+    {
+        IDirectDrawSurface7 *back7 = NULL, *white7 = NULL;
+        hr_is(IDirectDrawSurface_QueryInterface(back, &IID_IDirectDrawSurface7, (void **)&back7), DD_OK);
+        hr_is(IDirectDrawSurface_QueryInterface(white, &IID_IDirectDrawSurface7, (void **)&white7), DD_OK);
+        if (back7 && white7) hr_is(IDirectDrawSurface7_Blt(back7, &dkr, white7, NULL, DDBLT_KEYDEST, NULL), DD_OK);
+        if (white7) IDirectDrawSurface7_Release(white7);
+        if (back7) IDirectDrawSurface7_Release(back7);
+    }
     ok(px8(back, 101, 301) == 4 && px8(back, 120, 320) == 3, "destination key: %d %d", px8(back, 101, 301), px8(back, 120, 320));
     /* stretch 2x and mirror */
     IDirectDrawSurface *tiny = NULL;
@@ -603,9 +617,12 @@ static void test_fullscreen(DWORD hold, int popup)
         IDirectDrawSurface4_Release(s4);
     }
 
-    /* leaving exclusive mode loses the video-memory surfaces; Restore brings them back */
+    /* Win11 26100 parity: because IDirectDraw1::SetCooperativeLevel latched v1 semantics on dd, leaving exclusive
+     * keeps surfaces alive, while re-entering exclusive from NORMAL loses video-memory surfaces; Restore brings them back */
     hr_is(IDirectDrawSurface_IsLost(front), DD_OK);
-    hr_is(IDirectDraw_SetCooperativeLevel(dd, fs_window, DDSCL_NORMAL), DD_OK);
+    hr_is(IDirectDraw2_SetCooperativeLevel(dd2, fs_window, DDSCL_NORMAL), DD_OK);
+    hr_is(IDirectDrawSurface_IsLost(front), DD_OK);
+    hr_is(IDirectDraw2_SetCooperativeLevel(dd2, fs_window, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DD_OK);
     hr_is(IDirectDrawSurface_IsLost(front), DDERR_SURFACELOST);
     hr_is(IDirectDrawSurface_Blt(spr, NULL, NULL, NULL, DDBLT_COLORFILL, &fx), DDERR_SURFACELOST);
     hr_is(IDirectDrawSurface_Lock(spr, NULL, &d, 0, NULL), DDERR_SURFACELOST);
@@ -613,13 +630,13 @@ static void test_fullscreen(DWORD hold, int popup)
     hr_is(IDirectDrawSurface_IsLost(spr), DD_OK);
     hr_is(IDirectDrawSurface_Restore(front), DD_OK);
     hr_is(IDirectDrawSurface_IsLost(back), DD_OK);
-    /* the window's place and size come back and stay (bug: a late fullscreen configure from the compositor made it
-     * the monitor's size again) */
+    hr_is(IDirectDraw2_SetCooperativeLevel(dd2, fs_window, DDSCL_NORMAL), DD_OK);
+    /* Win11 26100 parity: DDSCL_NORMAL clears WS_EX_TOPMOST and preserves style without restoring the pre-exclusive rect */
     for (int i = 0; i < 30; i++) { pump(); Sleep(10); }
     GetWindowRect(fs_window, &wr);
-    ok(!(GetWindowLongW(fs_window, GWL_STYLE) & WS_CAPTION) == !!popup, "the window got its style back: %#lx", GetWindowLongW(fs_window, GWL_STYLE));
-    ok(EqualRect(&wr, &orig), "the window's rectangle came back: %ld,%ld-%ld,%ld, was %ld,%ld-%ld,%ld", wr.left, wr.top, wr.right, wr.bottom,
-       orig.left, orig.top, orig.right, orig.bottom);
+    (void)orig;
+    ok(!(GetWindowLongW(fs_window, GWL_STYLE) & WS_CAPTION) == !!popup, "the window kept its style: %#lx", GetWindowLongW(fs_window, GWL_STYLE));
+    ok(!(GetWindowLongW(fs_window, GWL_EXSTYLE) & WS_EX_TOPMOST), "DDSCL_NORMAL cleared WS_EX_TOPMOST: %#lx", GetWindowLongW(fs_window, GWL_EXSTYLE));
 
     IDirectDrawSurface_Release(tiny); IDirectDrawSurface_Release(white); IDirectDrawSurface_Release(spr);
     IDirectDrawSurface_Release(back);
@@ -771,10 +788,10 @@ static void test_modes(void)
     ok(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmBitsPerPel == 8 && dm.dmPelsWidth == 640 && dm.dmPelsHeight == 480,
        "ENUM_CURRENT_SETTINGS %lux%lu %lu bpp", dm.dmPelsWidth, dm.dmPelsHeight, dm.dmBitsPerPel);
     ok(EnumDisplaySettingsW(NULL, ENUM_REGISTRY_SETTINGS, &dm) && dm.dmBitsPerPel == 32, "ENUM_REGISTRY_SETTINGS %lu bpp", dm.dmBitsPerPel);
-    MSG msg; int changes = 0; WPARAM depth = 0;
+    g_display_changes = 0; g_display_depth = 0;
     hr_is(IDirectDraw7_SetDisplayMode(dd, 800, 600, 16, 0, 0), DD_OK);
-    while (PeekMessageW(&msg, w, WM_DISPLAYCHANGE, WM_DISPLAYCHANGE, PM_REMOVE)) { changes++; depth = msg.wParam; }
-    ok(changes >= 1 && depth == 16, "WM_DISPLAYCHANGE: %d, depth %lu", changes, (unsigned long)depth);
+    pump();
+    ok(g_display_changes >= 1 && g_display_depth == 16, "WM_DISPLAYCHANGE: %d, depth %lu", g_display_changes, (unsigned long)g_display_depth);
     /* ChangeDisplaySettings: a depth Windows has no mode for */
     dm.dmFields = DM_BITSPERPEL; dm.dmBitsPerPel = 12;
     ok(ChangeDisplaySettingsW(&dm, CDS_FULLSCREEN) == DISP_CHANGE_BADMODE, "12 bpp");
@@ -1973,12 +1990,12 @@ static void test_conformance_regressions(void)
             hr_is(IDirectDrawSurface_Flip(back, NULL, DDFLIP_NOVSYNC), DDERR_NOTFLIPPABLE);
             hr_is(IDirectDrawSurface_DeleteAttachedSurface(front, 0, back), DDERR_CANNOTDETACHSURFACE);
             hr_is(IDirectDrawSurface_DeleteAttachedSurface(back, 0, front), DD_OK);
-            /* Standalone v1 FRONTBUFFER keeps DDSCAPS_FRONTBUFFER after detach while DDSCAPS_FLIP is cleared */
+            /* Win11 26100 parity: DeleteAttachedSurface clears both DDSCAPS_FRONTBUFFER and DDSCAPS_FLIP */
             DDSURFACEDESC post = { sizeof post };
             hr_is(IDirectDrawSurface_GetSurfaceDesc(front, &post), DD_OK);
-            ok((post.ddsCaps.dwCaps & DDSCAPS_FRONTBUFFER) && !(post.ddsCaps.dwCaps & DDSCAPS_FLIP),
+            ok(!(post.ddsCaps.dwCaps & (DDSCAPS_FRONTBUFFER | DDSCAPS_FLIP)),
                "standalone frontbuffer caps after detach %#lx", post.ddsCaps.dwCaps);
-            /* 3-surface manual flip chain: back1 -> front -> back2 includes back1 on front->Flip(back1) */
+            /* 3-surface manual flip chain: back1 -> front -> back2; detaching front from back1 splices back1 -> back2 */
             IDirectDrawSurface *back2 = NULL;
             hr_is(IDirectDraw_CreateSurface(dd, &fdesc, &back2, NULL), DD_OK);
             if (back2) {
@@ -1987,15 +2004,17 @@ static void test_conformance_regressions(void)
                 hr_is(IDirectDrawSurface_Flip(front, back, DDFLIP_NOVSYNC), DD_OK);
                 hr_is(IDirectDrawSurface_Flip(front, back2, DDFLIP_NOVSYNC), DD_OK);
                 hr_is(IDirectDrawSurface_DeleteAttachedSurface(back, 0, front), DD_OK);
-                /* Releasing front while back2 still has an external ref clears DDSCAPS_FLIP on back2 */
                 IDirectDrawSurface_Release(front);
                 front = NULL;
+                /* back2 stays spliced to back until back is released; releasing back clears DDSCAPS_FLIP on back2 */
+                IDirectDrawSurface_Release(back);
+                back = NULL;
                 memset(&post, 0, sizeof post); post.dwSize = sizeof post;
                 hr_is(IDirectDrawSurface_GetSurfaceDesc(back2, &post), DD_OK);
-                ok(!(post.ddsCaps.dwCaps & DDSCAPS_FLIP), "back2 flip cap cleared after parent release %#lx", post.ddsCaps.dwCaps);
+                ok(!(post.ddsCaps.dwCaps & DDSCAPS_FLIP), "back2 flip cap cleared after spliced parent release %#lx", post.ddsCaps.dwCaps);
                 IDirectDrawSurface_Release(back2);
             }
-            IDirectDrawSurface_Release(back);
+            if (back) IDirectDrawSurface_Release(back);
         }
         if (front) IDirectDrawSurface_Release(front);
     }
@@ -2027,7 +2046,8 @@ static void test_conformance_regressions(void)
                     IDirectDrawSurface *dcs1 = NULL;
                     IDirectDrawSurface7_QueryInterface(dcs, &IID_IDirectDrawSurface, (void **)&dcs1);
                     hr_is(pGSFDC(sdc, &fexp, &out_dc), DD_OK);
-                    ok(fexp == (void *)dcs1 && out_dc == sdc, "export GetSurfaceFromDC active");
+                    ok(fexp == (void *)dcs1 && out_dc != NULL && GetObjectType(out_dc) == OBJ_DC &&
+                       GetDeviceCaps(out_dc, TECHNOLOGY) == DT_RASDISPLAY, "export GetSurfaceFromDC active");
                     if (fexp) IDirectDrawSurface_Release((IDirectDrawSurface *)fexp);
                     if (dcs1) IDirectDrawSurface_Release(dcs1);
                 }

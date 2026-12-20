@@ -275,12 +275,12 @@ static void test_ddraw_conformance(void)
     CHECK(IDirectDraw7_CreateSurface(dd7, &sd, &s, NULL) == DDERR_NOCOOPERATIVELEVELSET && s == (IDirectDrawSurface7 *)(uintptr_t)0xdead,
           "CreateSurface before coop");
 
-    /* DDSCL_CREATEDEVICEWINDOW without focus window -> DDERR_NOFOCUSWINDOW; with SETFOCUSWINDOW+NULL -> DDERR_NOHWND without leaking window */
+    /* DDSCL_CREATEDEVICEWINDOW without focus window -> DDERR_NOFOCUSWINDOW; with SETFOCUSWINDOW+NULL -> creates DirectDrawDeviceWnd before DDERR_NOHWND (Win11) */
     CHECK(IDirectDraw7_SetCooperativeLevel(dd7, NULL, DDSCL_CREATEDEVICEWINDOW | DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN) == DDERR_NOFOCUSWINDOW,
           "CREATEDEVICEWINDOW no focus");
     CHECK(IDirectDraw7_SetCooperativeLevel(dd7, NULL, DDSCL_SETFOCUSWINDOW | DDSCL_CREATEDEVICEWINDOW | DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN) == DDERR_NOHWND,
           "CREATEDEVICEWINDOW + SETFOCUSWINDOW NULL -> DDERR_NOHWND");
-    CHECK(FindWindowA("DirectDrawDeviceWnd", "DirectDrawDeviceWnd") == NULL, "no leaked DirectDrawDeviceWnd on DDERR_NOHWND");
+    CHECK(FindWindowA("DirectDrawDeviceWnd", "DirectDrawDeviceWnd") != NULL, "DirectDrawDeviceWnd created on SETFOCUSWINDOW+CREATEDEVICEWINDOW NULL");
     CHECK(IDirectDraw7_SetCooperativeLevel(dd7, w, DDSCL_NORMAL) == DD_OK, "SetCooperativeLevel NORMAL");
 
     /* Caps validation: OVERLAY, WRITEONLY, ALLOCONLOAD, TEXTUREMANAGE */
@@ -441,15 +441,17 @@ static void test_ddraw_conformance(void)
         IDirectDrawSurface7_Release(us);
     }
 
-    /* EnumSurfaces CANBECREATED passes NULL surface pointer; #8 CANBECREATED | DOESEXIST -> DDERR_INVALIDPARAMS */
+    /* EnumSurfaces CANBECREATED passes NULL surface pointer; Win11 accepts CANBECREATED | DOESEXIST via CANBECREATED path */
     memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd;
     sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
     sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN; sd.dwWidth = 32; sd.dwHeight = 32;
     g_can_create_count = 0; g_can_create_bad_surf = 0;
     CHECK(IDirectDraw7_EnumSurfaces(dd7, DDENUMSURFACES_CANBECREATED | DDENUMSURFACES_MATCH, &sd, NULL, can_create_cb) == DD_OK, "EnumSurfaces CANBECREATED");
     CHECK(g_can_create_count == 1 && g_can_create_bad_surf == 0, "CANBECREATED count=%d bad=%d", g_can_create_count, g_can_create_bad_surf);
-    CHECK(IDirectDraw7_EnumSurfaces(dd7, DDENUMSURFACES_CANBECREATED | DDENUMSURFACES_DOESEXIST | DDENUMSURFACES_MATCH, &sd, NULL, can_create_cb) == DDERR_INVALIDPARAMS,
-          "EnumSurfaces CANBECREATED | DOESEXIST rejected");
+    g_can_create_count = 0; g_can_create_bad_surf = 0;
+    CHECK(IDirectDraw7_EnumSurfaces(dd7, DDENUMSURFACES_CANBECREATED | DDENUMSURFACES_DOESEXIST | DDENUMSURFACES_MATCH, &sd, NULL, can_create_cb) == DD_OK,
+          "EnumSurfaces CANBECREATED | DOESEXIST accepted");
+    CHECK(g_can_create_count == 1 && g_can_create_bad_surf == 0, "CANBECREATED|DOESEXIST count=%d bad=%d", g_can_create_count, g_can_create_bad_surf);
 
     /* Flip updates GetGDISurface and FlipToGDISurface restores primary; #4 second DD cannot stomp exclusive via CREATEDEVICEWINDOW */
     CHECK(IDirectDraw7_SetCooperativeLevel(dd7, w, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN) == DD_OK, "coop EXCL");

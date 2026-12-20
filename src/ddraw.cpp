@@ -425,6 +425,25 @@ struct W32 {
     BOOL (WINAPI *IsWindow)(HWND);
     LONG (WINAPI *GetWindowLongW)(HWND, int);
     LONG (WINAPI *SetWindowLongW)(HWND, int, LONG);
+    LONG_PTR (WINAPI *GetWindowLongPtrW)(HWND, int);
+    LONG_PTR (WINAPI *SetWindowLongPtrW)(HWND, int, LONG_PTR);
+    LONG_PTR (WINAPI *GetWindowLongPtrA)(HWND, int);
+    LONG_PTR (WINAPI *SetWindowLongPtrA)(HWND, int, LONG_PTR);
+    BOOL (WINAPI *IsWindowUnicode)(HWND);
+    LRESULT (WINAPI *CallWindowProcW)(void *, HWND, UINT, WPARAM, LPARAM);
+    LRESULT (WINAPI *CallWindowProcA)(void *, HWND, UINT, WPARAM, LPARAM);
+    LRESULT (WINAPI *SendMessageW)(HWND, UINT, WPARAM, LPARAM);
+    BOOL (WINAPI *PostMessageW)(HWND, UINT, WPARAM, LPARAM);
+    BOOL (WINAPI *ShowWindow)(HWND, int);
+    BOOL (WINAPI *IsIconic)(HWND);
+    BOOL (WINAPI *InvalidateRect)(HWND, const RECT *, BOOL);
+    BOOL (WINAPI *ClipCursor)(const RECT *);
+    UINT_PTR (WINAPI *SetTimer)(HWND, UINT_PTR, UINT, void *);
+    BOOL (WINAPI *KillTimer)(HWND, UINT_PTR);
+    BOOL (WINAPI *PeekMessageW)(void *, HWND, UINT, UINT, UINT);
+    DWORD (WINAPI *GetWindowThreadProcessId)(HWND, DWORD *);
+    DWORD (WINAPI *GetCurrentThreadId)(void);
+    ULONG (WINAPI *GdiEntry13)(void);
     BOOL (WINAPI *GetWindowRect)(HWND, RECT *);
     BOOL (WINAPI *SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
     BOOL (WINAPI *SetForegroundWindow)(HWND);
@@ -459,11 +478,15 @@ void w32_load()
 #define G(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("gdi32", #fn)
 #define K(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("kernel32", #fn)
     U(GetDC); U(ReleaseDC); U(GetClientRect); U(ClientToScreen); U(IsWindow); U(GetWindowLongW); U(SetWindowLongW); U(GetWindowRect);
+    U(GetWindowLongPtrW); U(SetWindowLongPtrW); U(GetWindowLongPtrA); U(SetWindowLongPtrA); U(IsWindowUnicode);
+    U(CallWindowProcW); U(CallWindowProcA); U(SendMessageW); U(PostMessageW); U(ShowWindow); U(IsIconic); U(InvalidateRect);
+    U(ClipCursor); U(SetTimer); U(KillTimer); U(PeekMessageW); U(GetWindowThreadProcessId);
     U(SetWindowPos); U(SetForegroundWindow); U(GetForegroundWindow); U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow);
     w32.DefWindowProcW = tt_builtin_lookup("user32", "DefWindowProcW");
     U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
     G(CreateDIBSection); G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);
-    K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle); K(VirtualQuery);
+    G(GdiEntry13);
+    K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle); K(VirtualQuery); K(GetCurrentThreadId);
 #undef U
 #undef G
 #undef K
@@ -644,8 +667,7 @@ HGDIOBJ make_dib(const Fmt &f, DWORD w, DWORD h, void **out_bits)
     w32_load();
     BMI bi = {};
     bi.h.biSize = sizeof(BIH); bi.h.biWidth = (LONG)w; bi.h.biHeight = -(LONG)h; bi.h.biPlanes = 1; bi.h.biBitCount = (WORD)f.bpp;
-    bool std32 = f.bpp == 32 && f.masks[0] == 0xFF0000 && f.masks[1] == 0xFF00 && f.masks[2] == 0xFF;
-    if (f.kind == K_RGB && (f.bpp == 16 || (f.bpp == 32 && !std32))) {
+    if (f.kind == K_RGB && f.bpp == 16) {
         bi.h.biCompression = 3 /* BI_BITFIELDS */;
         bi.colors[0] = f.masks[0]; bi.colors[1] = f.masks[1]; bi.colors[2] = f.masks[2];
     } else if (f.kind == K_PAL8 || f.kind == K_PAL4) {
@@ -798,6 +820,7 @@ struct Surface {
     Clipper *clip = nullptr;
     bool locked = false, dc_out = false, lost = false, client_mem = false;
     bool created_frontbuffer = false;       /* standalone v1 surface created with DDSCAPS_FRONTBUFFER */
+    bool created_backbuffer = false;        /* standalone v1 surface created with DDSCAPS_BACKBUFFER */
     DWORD lock_flags = 0;
     RECT lock_rect = {};
     DWORD uniq = 1, priority = 0, lod = 0;
@@ -921,11 +944,11 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Initialize(A) override { return DDERR_ALREADYINITIALIZED; }
-    HRESULT WINAPI EnumDevices(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI EnumDevices(A cb, A ctx) override;
     HRESULT WINAPI CreateLight(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
-    HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI FindDevice(A search, A result) override;
 };
 class D3D2Iface final : public ID3D2 {
 public:
@@ -933,11 +956,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI EnumDevices(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI EnumDevices(A cb, A ctx) override;
     HRESULT WINAPI CreateLight(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
-    HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI FindDevice(A search, A result) override;
     HRESULT WINAPI CreateDevice(A, A, void **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_NOINTERFACE; }
 };
 /* both share the DirectDraw object's reference count (as Windows' IDirect3D7 shares IDirectDraw7's) */
@@ -989,9 +1012,14 @@ struct DirectDraw {
     HWND hwnd = nullptr;            /* SetCooperativeLevel's window */
     HWND focus_hwnd = nullptr;      /* DDSCL_SETFOCUSWINDOW window */
     HWND device_hwnd = nullptr;     /* DirectDrawDeviceWnd created by DDSCL_CREATEDEVICEWINDOW */
+    HDC device_dc = nullptr;        /* cached screen DC returned by export GetSurfaceFromDC */
     DWORD coop = 0;
-    bool mode_set = false;          /* this object's SetDisplayMode set the process's mode (g_mode) */
-    bool win_saved = false;         /* the window's style before exclusive mode made it a fullscreen popup */
+    bool mode_set = false;          /* this object called SetDisplayMode */
+    bool mode_suspended = false;    /* mode temporarily restored to desktop on focus loss */
+    bool ddraw1_coop = false;       /* IDirectDraw1::SetCooperativeLevel succeeded -> don't restore mode on NORMAL */
+    bool in_set_coop = false;       /* recursion guard for WM_ACTIVATEAPP during SetCooperativeLevel */
+    DWORD saved_w = 0, saved_h = 0, saved_bpp = 0, saved_rate = 0;
+    bool win_saved = false;         /* exclusive window was configured (subclass / topmost / clip) */
     LONG saved_style = 0, saved_exstyle = 0;
     RECT saved_rect = {};
     Surface *primary = nullptr;
@@ -1041,11 +1069,34 @@ std::vector<Mode> mode_list()
 /* the display mode SetDisplayMode set: one per process, as the mode is the display's on Windows (every DirectDraw
  * object sees it; user32 reports it, colour depth included, to this process only) */
 struct { bool set; DWORD w, h, bpp, rate; } g_mode;
+ULONG g_disp_uniq = 0;
+extern std::vector<DirectDraw *> g_ddraws;
+void lose_all_surfaces();
+/* detect an external ChangeDisplaySettings (via GdiEntry13 display uniqueness); returns true if mode changed */
+bool sync_display_mode_locked()
+{
+    w32_load();
+    ULONG u = w32.GdiEntry13 ? w32.GdiEntry13() : 0;
+    if (!u) return false;
+    if (!g_disp_uniq) { g_disp_uniq = u; return false; }
+    if (u == g_disp_uniq) return false;
+    g_disp_uniq = u;
+    g_mode.set = false;
+    lose_all_surfaces();
+    return true;
+}
 /* the mode the application sees now */
 void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
 {
     w32_load();
+    sync_display_mode_locked();
     if (g_mode.set) { *w = g_mode.w; *h = g_mode.h; *bpp = g_mode.bpp; return; }
+    DEVMODEW_ dm = {};
+    dm.dmSize = sizeof dm;
+    if (w32.EnumDisplaySettingsW && w32.EnumDisplaySettingsW(nullptr, (DWORD)-1 /* ENUM_CURRENT_SETTINGS */, &dm) && dm.dmPelsWidth && dm.dmPelsHeight) {
+        *w = dm.dmPelsWidth; *h = dm.dmPelsHeight; *bpp = dm.dmBitsPerPel ? dm.dmBitsPerPel : 32;
+        return;
+    }
     *w = (DWORD)w32.GetSystemMetrics(0 /* SM_CXSCREEN */); *h = (DWORD)w32.GetSystemMetrics(1 /* SM_CYSCREEN */);
     *bpp = 32;
 }
@@ -1055,79 +1106,473 @@ bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: t
     dm.dmSize = sizeof dm;
     dm.dmFields = 0x40000 | 0x80000 | 0x100000;   /* DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT */
     dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmBitsPerPel = bpp;
-    return w32.ChangeDisplaySettingsExW(nullptr, w ? &dm : nullptr, nullptr, w ? 4 /* CDS_FULLSCREEN */ : 0, nullptr) == 0;
+    bool ok = w32.ChangeDisplaySettingsExW(nullptr, w ? &dm : nullptr, nullptr, w ? 4 /* CDS_FULLSCREEN */ : 0, nullptr) == 0;
+    if (ok && w32.GdiEntry13) g_disp_uniq = w32.GdiEntry13();
+    return ok;
 }
-/* a mode change loses every video-memory surface of every DirectDraw object, as on Windows (a primary of the old
- * mode then fails Restore with DDERR_WRONGMODE and the program creates a new one) */
-extern std::vector<DirectDraw *> g_ddraws;
-void lose_all_surfaces();
-/* back to the desktop's mode, if d set the mode */
-void restore_mode(DirectDraw *d)
+/* drain a queued WM_DISPLAYCHANGE on h (optionally delivering it synchronously) -- call OUTSIDE g_lock */
+void deliver_or_drain_display_change(HWND h, bool send_sync, DWORD w, DWORD h_px, DWORD bpp)
 {
-    if (!d->mode_set) return;
+    if (!h || !w32.IsWindow || !w32.IsWindow(h)) return;
+    struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; } msg{};
+    if (w32.PeekMessageW && w32.GetWindowThreadProcessId && w32.GetCurrentThreadId &&
+        w32.GetWindowThreadProcessId(h, nullptr) == w32.GetCurrentThreadId()) {
+        while (w32.PeekMessageW(&msg, h, 0x7E /* WM_DISPLAYCHANGE */, 0x7E, 1 /* PM_REMOVE */)) {}
+    }
+    if (send_sync && w32.SendMessageW)
+        w32.SendMessageW(h, 0x7E /* WM_DISPLAYCHANGE */, (WPARAM)bpp, (LPARAM)((h_px << 16) | (w & 0xFFFF)));
+}
+/* back to the desktop's mode, if d set the mode; returns true if mode actually changed */
+bool restore_mode(DirectDraw *d, DWORD *out_w = nullptr, DWORD *out_h = nullptr, DWORD *out_bpp = nullptr)
+{
+    if (!d->mode_set) return false;
     d->mode_set = false;
+    d->mode_suspended = false;
     DWORD ow, oh, obpp, nw, nh, nbpp;
     current_mode(d, &ow, &oh, &obpp);
     g_mode.set = false;
     apply_mode(0, 0, 0);
     current_mode(d, &nw, &nh, &nbpp);
-    if (ow != nw || oh != nh || obpp != nbpp) lose_all_surfaces();   /* only a real change (the native mode set: none) */
+    if (out_w) *out_w = nw;
+    if (out_h) *out_h = nh;
+    if (out_bpp) *out_bpp = nbpp;
+    bool changed = (ow != nw || oh != nh || obpp != nbpp);
+    if (changed) lose_all_surfaces();   /* only a real change (the native mode set: none) */
+    return changed;
 }
 
-/* exclusive mode: the window becomes a topmost popup over the whole (emulated) screen, as Windows' DirectDraw
- * and wined3d make it; Titania's heuristic then shows a borderless window covering a monitor fullscreen */
-enum { GWL_STYLE_ = -16, GWL_EXSTYLE_ = -20, WS_CAPTION_ = 0xC00000, WS_THICKFRAME_ = 0x40000, WS_POPUP_ = (LONG)0x80000000,
-       WS_SYSMENU_ = 0x80000, WS_EX_DLGMODALFRAME_ = 0x1, WS_EX_WINDOWEDGE_ = 0x100, WS_EX_CLIENTEDGE_ = 0x200,
-       SWP_NOSIZE_ = 0x1, SWP_NOMOVE_ = 0x2, SWP_NOZORDER_ = 0x4, SWP_NOACTIVATE_ = 0x10, SWP_FRAMECHANGED_ = 0x20, SWP_SHOWWINDOW_ = 0x40 };
-/* A window change decided under g_lock and made after it: SetWindowLong/SetWindowPos send messages to the window's
- * thread, which may be in a DirectDraw call waiting for g_lock (a deadlock with the lock held) */
+/* exclusive mode window subclassing & sizing (Windows 11 parity):
+ * DirectDraw subclasses the exclusive window (GWLP_WNDPROC), never strips WS_CAPTION/WS_THICKFRAME
+ * or WS_EX_WINDOWEDGE, resizes to the fullscreen rect, sets WS_EX_TOPMOST/WS_VISIBLE when foreground,
+ * restores the display mode & minimizes on focus loss, and re-applies topmost via a 1.5s timer. */
+enum { GWL_STYLE_ = -16, GWL_EXSTYLE_ = -20, GWLP_WNDPROC_ = -4,
+       WS_VISIBLE_ = 0x10000000, WS_MINIMIZE_ = 0x20000000, WS_EX_TOPMOST_ = 0x8,
+       SWP_NOSIZE_ = 0x1, SWP_NOMOVE_ = 0x2, SWP_NOZORDER_ = 0x4, SWP_NOACTIVATE_ = 0x10,
+       SWP_FRAMECHANGED_ = 0x20, SWP_SHOWWINDOW_ = 0x40,
+       DDRAW_TOPMOST_TIMER_ = 0x44445257u };
+
+struct SubclassEntry {
+    HWND hwnd = nullptr;
+    LONG_PTR orig = 0;
+    bool ansi = false;
+    DirectDraw *dd = nullptr;
+    bool active = false;
+    bool timer_on = false;
+    bool in_focus_change = false;
+};
+std::vector<SubclassEntry> g_subclasses;
+
+static SubclassEntry *find_subclass_locked(HWND h)
+{
+    for (auto &e : g_subclasses) if (e.hwnd == h) return &e;
+    return nullptr;
+}
+
+static void subclass_scrub_dd_locked(DirectDraw *d)
+{
+    for (auto &e : g_subclasses)
+        if (e.dd == d) { e.dd = nullptr; e.active = false; }
+}
+
+static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LONG_PTR orig = 0;
+    bool found = false;
+    bool ansi = false;
+    bool active = false;
+    bool no_win_chg = false;
+    {
+        Guard g;
+        SubclassEntry *e = find_subclass_locked(h);
+        if (e) {
+            found = true;
+            orig = e->orig;
+            ansi = e->ansi;
+            active = e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE);
+            no_win_chg = e->dd && (e->dd->coop & DDSCL_NOWINDOWCHANGES);
+            if (msg == 0x82 /* WM_NCDESTROY */) {
+                g_subclasses.erase(g_subclasses.begin() + (e - g_subclasses.data()));
+            }
+        }
+    }
+    if (!found)
+        return w32.DefWindowProcW ? ((LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))w32.DefWindowProcW)(h, msg, wp, lp) : 0;
+    auto call_orig = [&](UINT m, WPARAM w, LPARAM l) -> LRESULT {
+        if (!orig) return 0;
+        return ansi ? (w32.CallWindowProcA ? w32.CallWindowProcA((void *)orig, h, m, w, l) : 0)
+                    : (w32.CallWindowProcW ? w32.CallWindowProcW((void *)orig, h, m, w, l) : 0);
+    };
+
+    if (msg == 0x113 /* WM_TIMER */ && wp == DDRAW_TOPMOST_TIMER_) {
+        if (active && !no_win_chg && w32.GetWindowLongW && w32.SetWindowPos) {
+            LONG ex = w32.GetWindowLongW(h, GWL_EXSTYLE_);
+            if (!(ex & WS_EX_TOPMOST_))
+                w32.SetWindowPos(h, (HWND)(intptr_t)-1 /* HWND_TOPMOST */, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOACTIVATE_);
+        }
+        return 0;
+    }
+
+    if (msg == 0x7E /* WM_DISPLAYCHANGE */) {
+        if (active && !no_win_chg && w32.SetWindowPos) {
+            int nw = (int)(uint16_t)(lp & 0xFFFF), nh = (int)(uint16_t)((lp >> 16) & 0xFFFF);
+            if (nw > 0 && nh > 0)
+                w32.SetWindowPos(h, nullptr, 0, 0, nw, nh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
+        }
+        return call_orig(msg, wp, lp);
+    }
+
+    if (msg == 0x06 /* WM_ACTIVATE */) {
+        LRESULT res = call_orig(msg, wp, lp);
+        if (active && !no_win_chg) {
+            WORD state = (WORD)(wp & 0xFFFF);
+            if (state == 0 /* WA_INACTIVE */) {
+                bool restore_now = false;
+                DWORD dw = 0, dh = 0, dbpp = 32;
+                {
+                    Guard g;
+                    SubclassEntry *e = find_subclass_locked(h);
+                    if (e && e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE)) {
+                        DirectDraw *dd = e->dd;
+                        for (Surface *s : dd->surfaces)
+                            if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
+                        if (dd->mode_set && !dd->mode_suspended) {
+                            dd->mode_suspended = true;
+                            g_mode.set = false;
+                            apply_mode(0, 0, 0);
+                            current_mode(dd, &dw, &dh, &dbpp);
+                            restore_now = true;
+                        }
+                    }
+                }
+                if (restore_now) {
+                    if (w32.SetWindowPos) w32.SetWindowPos(h, nullptr, 0, 0, (int)dw, (int)dh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
+                    deliver_or_drain_display_change(h, true, dw, dh, dbpp);
+                }
+            }
+        }
+        return res;
+    }
+
+    if (msg == 0x08 /* WM_KILLFOCUS */) {
+        LRESULT res = call_orig(msg, wp, lp);
+        if (active && !no_win_chg) {
+            bool do_min = false;
+            {
+                Guard g;
+                if (SubclassEntry *e = find_subclass_locked(h)) {
+                    if (e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE) && !e->in_focus_change &&
+                        w32.GetWindowLongW && (w32.GetWindowLongW(h, GWL_STYLE_) & WS_VISIBLE_) &&
+                        (!w32.IsIconic || !w32.IsIconic(h))) {
+                        e->in_focus_change = true;
+                        do_min = true;
+                    }
+                }
+            }
+            if (do_min) {
+                if (w32.ShowWindow) w32.ShowWindow(h, 2 /* SW_SHOWMINIMIZED */);
+                call_orig(0x1C /* WM_ACTIVATEAPP */, 0, 0);
+                Guard g;
+                if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
+            }
+        }
+        return res;
+    }
+
+    if (msg == 0x1C /* WM_ACTIVATEAPP */) {
+        if (active && !no_win_chg) {
+            if (!wp) {
+                /* Focus lost: minimize visible exclusive window if not already minimized by WM_KILLFOCUS */
+                bool do_min = false;
+                {
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) {
+                        if (e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE) && !e->in_focus_change &&
+                            w32.GetWindowLongW && (w32.GetWindowLongW(h, GWL_STYLE_) & WS_VISIBLE_) &&
+                            (!w32.IsIconic || !w32.IsIconic(h))) {
+                            e->in_focus_change = true;
+                            do_min = true;
+                        }
+                    }
+                }
+                if (do_min) {
+                    if (w32.ShowWindow) w32.ShowWindow(h, 2 /* SW_SHOWMINIMIZED */);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
+                }
+                return call_orig(msg, wp, lp);
+            } else {
+                /* Focus gained: resize to fullscreen (and re-apply suspended mode if any) without forcing topmost */
+                bool do_act = false, reapply = false;
+                DWORD sw = 0, sh = 0, sbpp = 32;
+                {
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) {
+                        if (e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE) && !e->in_focus_change) {
+                            DirectDraw *dd = e->dd;
+                            e->in_focus_change = true;
+                            do_act = true;
+                            if (dd->mode_set && (dd->mode_suspended || !g_mode.set)) {
+                                dd->mode_suspended = false;
+                                bool native = dd->saved_w == native_w() && dd->saved_h == native_h() && dd->saved_bpp == 32;
+                                apply_mode(native ? 0 : dd->saved_w, native ? 0 : dd->saved_h, dd->saved_bpp);
+                                g_mode = { true, dd->saved_w, dd->saved_h, dd->saved_bpp, dd->saved_rate };
+                                sw = dd->saved_w; sh = dd->saved_h; sbpp = dd->saved_bpp;
+                                reapply = true;
+                            } else {
+                                current_mode(dd, &sw, &sh, &sbpp);
+                            }
+                        }
+                    }
+                }
+                if (do_act) {
+                    if (w32.SetWindowPos && sw && sh)
+                        w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
+                    if (reapply) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
+                }
+                return call_orig(msg, wp, lp);
+            }
+        }
+        return call_orig(msg, wp, lp);
+    }
+
+    if (msg == 0x46 /* WM_WINDOWPOSCHANGING */) {
+        LRESULT res = call_orig(msg, wp, lp);
+        /* Restoring an exclusive window whose mode was suspended or externally changed: re-apply saved mode */
+        if (active && !no_win_chg) {
+            struct WinPos_ { HWND hwnd, after; int x, y, cx, cy; UINT flags; };
+            auto *wp_s = (WinPos_ *)lp;
+            if (wp_s && tt_mem_readable(wp_s, sizeof(*wp_s))) {
+                WinPos_ wp_copy = *wp_s;
+                bool is_restore = (w32.IsIconic && w32.IsIconic(h) && !(wp_copy.flags & SWP_NOSIZE_) && wp_copy.cx > 0 && wp_copy.cy > 0) ||
+                                  ((wp_copy.flags & SWP_SHOWWINDOW_) != 0);
+                if (is_restore) {
+                    bool reapply = false;
+                    DWORD sw = 0, sh = 0, sbpp = 32;
+                    {
+                        Guard g;
+                        SubclassEntry *e = find_subclass_locked(h);
+                        if (e && e->active && e->dd && (e->dd->coop & DDSCL_EXCLUSIVE) && !e->in_focus_change &&
+                            e->dd->mode_set && (e->dd->mode_suspended || !g_mode.set)) {
+                            DirectDraw *dd = e->dd;
+                            e->in_focus_change = true;
+                            dd->mode_suspended = false;
+                            bool native = dd->saved_w == native_w() && dd->saved_h == native_h() && dd->saved_bpp == 32;
+                            apply_mode(native ? 0 : dd->saved_w, native ? 0 : dd->saved_h, dd->saved_bpp);
+                            g_mode = { true, dd->saved_w, dd->saved_h, dd->saved_bpp, dd->saved_rate };
+                            sw = dd->saved_w; sh = dd->saved_h; sbpp = dd->saved_bpp;
+                            reapply = true;
+                        }
+                    }
+                    if (reapply) {
+                        if (w32.SetWindowPos)
+                            w32.SetWindowPos(h, (HWND)(intptr_t)-1 /* HWND_TOPMOST */, 0, 0, (int)sw, (int)sh, SWP_NOACTIVATE_);
+                        deliver_or_drain_display_change(h, true, sw, sh, sbpp);
+                        call_orig(0x1C /* WM_ACTIVATEAPP */, 1, 0);
+                        if (tt_mem_writable(wp_s, sizeof(*wp_s))) {
+                            wp_s->x = 0; wp_s->y = 0; wp_s->cx = (int)sw; wp_s->cy = (int)sh;
+                            wp_s->flags &= ~(UINT)(SWP_NOMOVE_ | SWP_NOSIZE_);
+                        }
+                        Guard g;
+                        if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    return call_orig(msg, wp, lp);
+}
+TT_IMAGE_PROCS("ddraw", wndproc_ddraw, (void *)ddraw_wndproc)
+
+static void subclass_install(DirectDraw *d, HWND h)
+{
+    if (!h || !w32.IsWindow || !w32.IsWindow(h)) return;
+    {
+        Guard g;
+        if (SubclassEntry *e = find_subclass_locked(h)) {
+            e->dd = d;
+            e->active = true;
+            return;
+        }
+    }
+    bool ansi = w32.IsWindowUnicode ? !w32.IsWindowUnicode(h) : false;
+    auto swlp = ansi ? w32.SetWindowLongPtrA : w32.SetWindowLongPtrW;
+    if (!swlp) return;
+    LONG_PTR prev = swlp(h, GWLP_WNDPROC_, (LONG_PTR)ddraw_wndproc);
+    if (!prev) return;
+    bool self = tt_builtin_thunk_target((const void *)prev) == (const void *)ddraw_wndproc;
+    Guard g;
+    if (SubclassEntry *e = find_subclass_locked(h)) {
+        e->dd = d; e->active = true;
+    } else if (!self) {
+        g_subclasses.push_back({ h, prev, ansi, d, true, false, false });
+    }
+}
+
+static void subclass_remove(DirectDraw *d, HWND h, bool destroying_dd)
+{
+    if (!h) return;
+    LONG_PTR orig = 0;
+    bool ansi = false, had_timer = false, found = false;
+    {
+        Guard g;
+        SubclassEntry *e = find_subclass_locked(h);
+        if (e && (!d || e->dd == d)) {
+            orig = e->orig; ansi = e->ansi; had_timer = e->timer_on;
+            e->timer_on = false;
+            e->active = false;
+            if (destroying_dd) e->dd = nullptr;
+            found = true;
+        }
+    }
+    if (!found) return;
+    if (had_timer && w32.KillTimer && w32.IsWindow && w32.IsWindow(h))
+        w32.KillTimer(h, DDRAW_TOPMOST_TIMER_);
+    if (!w32.IsWindow || !w32.IsWindow(h)) {
+        Guard g;
+        if (SubclassEntry *e = find_subclass_locked(h))
+            g_subclasses.erase(g_subclasses.begin() + (e - g_subclasses.data()));
+        return;
+    }
+    auto gwlp = ansi ? w32.GetWindowLongPtrA : w32.GetWindowLongPtrW;
+    auto swlp = ansi ? w32.SetWindowLongPtrA : w32.SetWindowLongPtrW;
+    if (!gwlp || !swlp) return;
+    LONG_PTR cur = gwlp(h, GWLP_WNDPROC_);
+    if (tt_builtin_thunk_target((const void *)cur) == (const void *)ddraw_wndproc) {
+        swlp(h, GWLP_WNDPROC_, orig);
+        Guard g;
+        if (SubclassEntry *e = find_subclass_locked(h))
+            g_subclasses.erase(g_subclasses.begin() + (e - g_subclasses.data()));
+    }
+}
+
+/* A window change decided under g_lock and made after it: SetWindowPos/SendMessage send messages to the window's
+ * thread, which may re-enter DirectDraw (a deadlock with g_lock held). */
 struct WinOp {
-    HWND h = nullptr; LONG st = 0, ex = 0; HWND after = nullptr; RECT r = {}; UINT swp = 0; bool fg = false;
+    enum Kind { NONE, COVER, UNCOVER, RESIZE_ONLY, DISPLAY_CHANGE } kind = NONE;
+    DirectDraw *dd = nullptr;
+    HWND h = nullptr;
+    RECT r = {};
+    DWORD disp_w = 0, disp_h = 0, disp_bpp = 0;
+    bool sub_install = false, sub_remove = false, sub_destroying = false;
+    bool no_win_changes = false;
+    bool clip_set = false, clip_clear = false;
+    bool send_disp = false;
+    bool check_activateapp = false;
     void run() const
     {
-        if (!h || !w32.IsWindow(h)) return;
-        w32.SetWindowLongW(h, GWL_STYLE_, st);
-        w32.SetWindowLongW(h, GWL_EXSTYLE_, ex);
-        w32.SetWindowPos(h, after, r.left, r.top, r.right - r.left, r.bottom - r.top, swp);
-        if (fg && w32.SetForegroundWindow) w32.SetForegroundWindow(h);
+        if (kind == NONE) return;
+        if (sub_install && h) subclass_install(dd, h);
+        if (kind == COVER && h && w32.IsWindow && w32.IsWindow(h)) {
+            if (!no_win_changes) {
+                HWND fg = w32.GetForegroundWindow ? w32.GetForegroundWindow() : nullptr;
+                bool make_topmost = (fg == h || fg == nullptr);
+                bool was_fg = (fg == h);
+                if (w32.SetWindowPos) {
+                    UINT swp = make_topmost ? ((UINT)SWP_SHOWWINDOW_ | (was_fg ? (UINT)SWP_NOACTIVATE_ : 0u)) : 0u;
+                    w32.SetWindowPos(h, make_topmost ? (HWND)(intptr_t)-1 /* HWND_TOPMOST */ : (HWND)0 /* HWND_TOP */,
+                                     r.left, r.top, r.right - r.left, r.bottom - r.top, swp);
+                }
+                if (!was_fg && w32.SetForegroundWindow)
+                    w32.SetForegroundWindow(h);
+                if (make_topmost && w32.SetTimer) {
+                    w32.SetTimer(h, DDRAW_TOPMOST_TIMER_, 1500, nullptr);
+                    Guard g;
+                    if (SubclassEntry *e = find_subclass_locked(h)) e->timer_on = true;
+                }
+                if (check_activateapp && !was_fg && w32.SendMessageW) {
+                    bool in_coop = false;
+                    { Guard g; in_coop = dd && dd->in_set_coop; }
+                    if (!in_coop) {
+                        { Guard g; if (dd) dd->in_set_coop = true; }
+                        w32.SendMessageW(h, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
+                        { Guard g; if (dd) dd->in_set_coop = false; }
+                    }
+                }
+            }
+            if (clip_set && w32.ClipCursor) w32.ClipCursor(&r);
+        } else if (kind == UNCOVER) {
+            if (clip_clear && w32.ClipCursor) w32.ClipCursor(nullptr);
+            if (h && w32.IsWindow && w32.IsWindow(h)) {
+                if (!no_win_changes && w32.SetWindowPos)
+                    w32.SetWindowPos(h, (HWND)(intptr_t)-2 /* HWND_NOTOPMOST */, 0, 0, 0, 0,
+                                     SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOACTIVATE_);
+                if (sub_remove) subclass_remove(dd, h, sub_destroying);
+            } else if (sub_remove && h) {
+                subclass_remove(dd, h, sub_destroying);
+            }
+        } else if (kind == RESIZE_ONLY && h && w32.IsWindow && w32.IsWindow(h)) {
+            if (!no_win_changes && w32.SetWindowPos)
+                w32.SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                 SWP_NOZORDER_ | SWP_NOACTIVATE_);
+            if (clip_set && w32.ClipCursor) w32.ClipCursor(&r);
+        }
+        if (send_disp && h)
+            deliver_or_drain_display_change(h, true, disp_w, disp_h, disp_bpp);
     }
 };
 struct WinOps {
-    WinOp op[2]; int n = 0;
-    void add(const WinOp &o) { if (o.h && n < 2) op[n++] = o; }
+    WinOp op[3]; int n = 0;
+    void add(const WinOp &o) { if (o.kind != WinOp::NONE && n < 3) op[n++] = o; }
     void run() const { for (int i = 0; i < n; i++) op[i].run(); }   /* called without g_lock */
 };
-WinOp cover_screen(DirectDraw *d)
+WinOp cover_screen(DirectDraw *d, bool check_activateapp = false)
 {
     WinOp op;
-    if (!d->hwnd || (d->coop & DDSCL_NOWINDOWCHANGES) || !w32.IsWindow(d->hwnd)) return op;
+    if (!d->hwnd || !w32.IsWindow(d->hwnd)) return op;
     DWORD w, h, bpp;
     current_mode(d, &w, &h, &bpp);
-    if (!d->win_saved) {
-        d->saved_style = w32.GetWindowLongW(d->hwnd, GWL_STYLE_);
-        d->saved_exstyle = w32.GetWindowLongW(d->hwnd, GWL_EXSTYLE_);
-        w32.GetWindowRect(d->hwnd, &d->saved_rect);
-        d->win_saved = true;
-    }
+    d->win_saved = true;
+    op.kind = WinOp::COVER;
+    op.dd = d;
     op.h = d->hwnd;
-    op.st = (d->saved_style | WS_POPUP_ | WS_SYSMENU_) & ~(WS_CAPTION_ | WS_THICKFRAME_);
-    op.ex = d->saved_exstyle & ~(WS_EX_DLGMODALFRAME_ | WS_EX_WINDOWEDGE_ | WS_EX_CLIENTEDGE_);
-    op.after = (HWND)(intptr_t)-1 /* HWND_TOPMOST */;
     op.r = { 0, 0, (LONG)w, (LONG)h };
-    op.swp = SWP_FRAMECHANGED_ | SWP_SHOWWINDOW_;
-    op.fg = true;
+    op.sub_install = true;
+    op.no_win_changes = (d->coop & DDSCL_NOWINDOWCHANGES) != 0;
+    op.clip_set = true;
+    op.check_activateapp = check_activateapp;
     return op;
 }
-WinOp uncover_screen(DirectDraw *d)
+WinOp resize_screen(DirectDraw *d, HWND h, bool send_disp, DWORD w, DWORD h_px, DWORD bpp, bool clip)
+{
+    WinOp op;
+    if (!h || !w32.IsWindow(h)) return op;
+    op.kind = WinOp::RESIZE_ONLY;
+    op.dd = d;
+    op.h = h;
+    op.r = { 0, 0, (LONG)w, (LONG)h_px };
+    op.no_win_changes = (d->coop & DDSCL_NOWINDOWCHANGES) != 0;
+    op.clip_set = clip;
+    op.send_disp = send_disp;
+    op.disp_w = w; op.disp_h = h_px; op.disp_bpp = bpp;
+    return op;
+}
+WinOp notify_display_change(HWND h, DWORD w, DWORD h_px, DWORD bpp)
+{
+    WinOp op;
+    if (!h || !w32.IsWindow(h)) return op;
+    op.kind = WinOp::DISPLAY_CHANGE;
+    op.h = h;
+    op.send_disp = true;
+    op.disp_w = w; op.disp_h = h_px; op.disp_bpp = bpp;
+    return op;
+}
+WinOp uncover_screen(DirectDraw *d, bool no_win_changes = false, bool destroying_dd = false)
 {
     WinOp op;
     if (!d->win_saved) return op;
     d->win_saved = false;
-    if (!d->hwnd || !w32.IsWindow(d->hwnd)) return op;
-    op.h = d->hwnd; op.st = d->saved_style; op.ex = d->saved_exstyle;
-    op.after = (HWND)(intptr_t)-2 /* HWND_NOTOPMOST */;
-    op.r = d->saved_rect;
-    op.swp = SWP_FRAMECHANGED_ | SWP_NOACTIVATE_;
+    if (!d->hwnd) return op;
+    op.kind = WinOp::UNCOVER;
+    op.dd = d;
+    op.h = d->hwnd;
+    op.sub_remove = true;
+    op.sub_destroying = destroying_dd;
+    op.no_win_changes = no_win_changes;
+    op.clip_clear = true;
     return op;
 }
 
@@ -1299,25 +1744,44 @@ void dd_internal_addref(DirectDraw *d) { __atomic_add_fetch(&d->internal, 1, __A
 void dd_internal_release(DirectDraw *d)
 {
     if (__atomic_sub_fetch(&d->internal, 1, __ATOMIC_ACQ_REL)) return;
-    Guard g;
-    g_ddraws.erase(std::remove(g_ddraws.begin(), g_ddraws.end(), d), g_ddraws.end());
-    delete d;
+    HDC dev_dc = nullptr;
+    {
+        Guard g;
+        subclass_scrub_dd_locked(d);
+        dev_dc = d->device_dc; d->device_dc = nullptr;
+        g_ddraws.erase(std::remove(g_ddraws.begin(), g_ddraws.end(), d), g_ddraws.end());
+        delete d;
+    }
+    if (dev_dc && w32.ReleaseDC) w32.ReleaseDC(nullptr, dev_dc);
 }
+struct DdPin {
+    DirectDraw *d;
+    explicit DdPin(DirectDraw *x) : d(x) { dd_internal_addref(d); }
+    ~DdPin() { dd_internal_release(d); }
+};
 /* the application released its last reference: as Windows, the display mode and the window come back */
 void dd_last_release(DirectDraw *d)
 {
     WinOps ops;
     HWND dev_h = nullptr;
+    HDC dev_dc = nullptr;
     {
         Guard g;
-        restore_mode(d);
-        ops.add(uncover_screen(d));
+        if (!g_exclusive || g_exclusive == d) restore_mode(d);
+        ops.add(uncover_screen(d, (d->coop & DDSCL_NOWINDOWCHANGES) != 0, true));
+        for (auto &e : g_subclasses) if (e.dd == d) e.active = false;
         dev_h = d->device_hwnd; d->device_hwnd = nullptr;
+        dev_dc = d->device_dc; d->device_dc = nullptr;
         d->focus_hwnd = nullptr;
         if (g_exclusive == d) g_exclusive = nullptr;
         d->coop = 0;
     }
     ops.run();
+    {
+        Guard g;
+        subclass_scrub_dd_locked(d);
+    }
+    if (dev_dc && w32.ReleaseDC) w32.ReleaseDC(nullptr, dev_dc);
     if (dev_h && w32.DestroyWindow) w32.DestroyWindow(dev_h);
     dd_internal_release(d);
 }
@@ -1384,6 +1848,7 @@ ULONG surf_release_impl(Surface *s, int iface_ver)
     if (!n) {
         DirectDraw *d = nullptr;
         int rv = 0;
+        HWND paint_h = nullptr;
         std::vector<std::pair<Surface *, int>> out_children;
         std::vector<Palette *> out_pals;
         std::vector<tt::IUnknown *> out_unks;
@@ -1392,8 +1857,12 @@ ULONG surf_release_impl(Surface *s, int iface_ver)
             d = r->dd;
             rv = r->dd_ref_ver;
             r->dd_ref_ver = 0;
+            if (d->primary == r && d->mode_set && d->hwnd && w32.IsWindow && w32.IsWindow(d->hwnd))
+                paint_h = d->hwnd;
             surface_destroy(r, out_children, out_pals, out_unks);
         }
+        if (paint_h && w32.PostMessageW)
+            w32.PostMessageW(paint_h, 0x0F /* WM_PAINT */, 0, 0);
         for (const auto &c : out_children) surf_release_impl(c.first, c.second);
         for (Palette *p : out_pals) palette_release(p);
         for (tt::IUnknown *u : out_unks) u->Release();
@@ -1441,8 +1910,8 @@ static bool has_flip_link(Surface *s)
 static void clear_manual_flip_caps_if_unlinked(Surface *s)
 {
     if (!s->chain.empty() || has_flip_link(s)) return;
-    s->desc.caps.dwCaps &= ~DDSCAPS_FLIP;
-    if (!s->created_frontbuffer) s->desc.caps.dwCaps &= ~DDSCAPS_FRONTBUFFER;
+    s->desc.caps.dwCaps &= ~(DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER);
+    if (!s->created_backbuffer) s->desc.caps.dwCaps &= ~DDSCAPS_BACKBUFFER;
 }
 void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_children = nullptr,
                       std::vector<Palette *> *out_pals = nullptr,
@@ -1531,9 +2000,11 @@ Surface *surface_new(DirectDraw *d, int ver)
 /* desc as the caller passed it: dwSize must be one of the two (or exactly the version's when strict) */
 bool desc_size_ok(const DDSD2 *d, int ver, bool strict)
 {
-    if (!d) return false;
-    if (strict) return d->dwSize == (ver >= 4 ? SD2_SIZE : SD1_SIZE);
-    return d->dwSize == SD1_SIZE || d->dwSize == SD2_SIZE;
+    if (!d || !tt_mem_readable(d, sizeof(DWORD))) return false;
+    DWORD sz = 0;
+    memcpy(&sz, d, sizeof(DWORD));
+    if (strict) return sz == (ver >= 4 ? SD2_SIZE : SD1_SIZE);
+    return sz == SD1_SIZE || sz == SD2_SIZE;
 }
 size_t desc_out_bytes(DWORD size, bool v2)
 {
@@ -1613,6 +2084,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     DWORD backs = (req.dwFlags & DDSD_BACKBUFFERCOUNT) ? req.dwBackBufferCount : 0;
     if (flip) {
         if (!(caps & DDSCAPS_COMPLEX) || !backs) return DDERR_INVALIDCAPS;
+        if (primary && (caps & DDSCAPS_FRONTBUFFER)) return DDERR_INVALIDCAPS;
         if (backs > 16) return DDERR_INVALIDPARAMS;
         if (primary && !(d->coop & DDSCL_EXCLUSIVE)) return DDERR_NOEXCLUSIVEMODE;
     } else if (backs) return DDERR_INVALIDCAPS;
@@ -1642,6 +2114,8 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
             pf = req.pf;
             /* a z-buffer has a depth format, and a depth format is only for a z-buffer */
             if (((caps & DDSCAPS_ZBUFFER) != 0) != ((pf.dwFlags & DDPF_ZBUFFER) != 0)) return DDERR_INVALIDPIXELFORMAT;
+            if ((caps & DDSCAPS_ZBUFFER) && d->emulation_only && pf.dwRGBBitCount != 16 && pf.dwRGBBitCount != 32)
+                return DDERR_INVALIDPIXELFORMAT;
         } else if (caps & DDSCAPS_ZBUFFER) {
             if (!(req.dwFlags & DDSD_ZBUFFERBITDEPTH)) return DDERR_INVALIDPARAMS;
             DWORD z = req.dwMipMapCount;   /* dwZBufferBitDepth */
@@ -1663,7 +2137,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     bool use_client = (req.dwFlags & DDSD_LPSURFACE) != 0;
     if (use_client) {
         if ((caps & DDSCAPS_VIDEOMEMORY) || primary || flip || mip) return DDERR_INVALIDCAPS;
-        if (ver < 4 || (caps & DDSCAPS_ALLOCONLOAD)) return DDERR_INVALIDPARAMS;
+        if (ver < 4) return DDERR_INVALIDPARAMS;
         if (!(req.dwFlags & DDSD_PITCH) || !req.lpSurface) return DDERR_INVALIDPARAMS;
         if (req.lPitch < fmt_pitch(f, w) || (req.lPitch & 3) || (uint64_t)req.lPitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
     }
@@ -1702,6 +2176,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         }
         s->desc.caps.dwCaps = c;
         s->created_frontbuffer = !flip && (caps & DDSCAPS_FRONTBUFFER) != 0;
+        s->created_backbuffer = !flip && (caps & DDSCAPS_BACKBUFFER) != 0;
         if (req.dwFlags & DDSD_CKSRCBLT) { s->desc.dwFlags |= DDSD_CKSRCBLT; s->desc.ckSrcBlt = req.ckSrcBlt; }
         if (req.dwFlags & DDSD_CKDESTBLT) { s->desc.dwFlags |= DDSD_CKDESTBLT; s->desc.ckDestBlt = req.ckDestBlt; }
         if ((req.dwFlags & DDSD_ZBUFFERBITDEPTH) && (caps & DDSCAPS_ZBUFFER)) { s->desc.dwFlags |= DDSD_ZBUFFERBITDEPTH; s->desc.dwMipMapCount = pf.dwRGBBitCount; }
@@ -1923,10 +2398,10 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
             sk = { true, src->desc.ckSrcBlt.lo, src->desc.ckSrcBlt.hi };
         } else if (flags & DDBLT_KEYSRCOVERRIDE) sk = { true, fx->ckSrc.lo, fx->ckSrc.hi };
         if (flags & DDBLT_KEYDEST) {
-            if (blt_ver < 4 && (src->desc.dwFlags & DDSD_CKDESTBLT)) {
+            if (!(dst->desc.dwFlags & DDSD_CKDESTBLT)) return DDERR_INVALIDPARAMS;
+            if (blt_ver < 4) {
                 dk = { true, src->desc.ckDestBlt.lo, src->desc.ckDestBlt.hi };
             } else {
-                if (!(dst->desc.dwFlags & DDSD_CKDESTBLT)) return DDERR_INVALIDPARAMS;
                 dk = { true, dst->desc.ckDestBlt.lo, dst->desc.ckDestBlt.hi };
             }
         } else if (flags & DDBLT_KEYDESTOVERRIDE) dk = { true, fx->ckDest.lo, fx->ckDest.hi };
@@ -1942,7 +2417,12 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
         const uint8_t *sbits = src->st->bits;
         if (src->st == dst->st) {
             LONG sp = src->st->pitch;
-            tmp.assign(src->st->bits + (size_t)sr.top * sp, src->st->bits + (size_t)sr.bottom * sp);
+            size_t last_row_off = (size_t)(sr.bottom - 1 - sr.top) * (size_t)sp;
+            size_t row_need = std::max((size_t)sp, (size_t)fmt_pitch(src->fmt, (DWORD)sr.right));
+            size_t span = last_row_off + row_need;
+            const uint8_t *base = src->st->bits + (size_t)sr.top * (size_t)sp;
+            if (src->st->client && !tt_mem_readable(base, span)) return DDERR_INVALIDPARAMS;
+            tmp.assign(base, base + span);
             sbits = tmp.data() - (ptrdiff_t)sr.top * sp;
         }
         for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) blit(dst, dr, src, sr, r, sk, dk, mx, my, sbits); }
@@ -2027,6 +2507,9 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
     for (size_t i = 0; i < s->attached.size(); i++)
         if (s->attached[i] == a) return s->attached_ver[i] == ver ? DDERR_SURFACEALREADYATTACHED : DDERR_CANNOTATTACHSURFACE;
     if (a->root != a || !a->chain.empty()) return DDERR_CANNOTATTACHSURFACE;   /* part of a complex surface */
+    if (!(a->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) &&
+        std::find(s->parents.begin(), s->parents.end(), a) != s->parents.end())
+        return DDERR_SURFACEALREADYATTACHED;
     if (a->desc.dwWidth != s->desc.dwWidth || a->desc.dwHeight != s->desc.dwHeight) return DDERR_CANNOTATTACHSURFACE;
     if (a->desc.caps.dwCaps & DDSCAPS_ZBUFFER) {
         if (s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) return DDERR_CANNOTATTACHSURFACE;
@@ -2035,6 +2518,7 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
         surf_iface_addref(a, ver);
         return DD_OK;
     }
+    if (ver >= 7) return DDERR_CANNOTATTACHSURFACE;
     /* Attaching a standalone surface into an existing complex flip chain (DirectDraw 1: inserts after s). */
     if (!(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && !s->root->chain.empty()) {
         if (a->fmt.kind != s->fmt.kind || a->fmt.bpp != s->fmt.bpp) return DDERR_CANNOTATTACHSURFACE;
@@ -2051,16 +2535,16 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
         a->attached_ver.push_back(0);
         auto it = std::find(s->root->chain.begin(), s->root->chain.end(), s);
         if (it != s->root->chain.end()) s->root->chain.insert(it + 1, a);
+        s->root->desc.dwBackBufferCount++;
         a->desc.caps.dwCaps |= DDSCAPS_FLIP;
-        if (!(a->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER)))
+        if ((s->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER)) &&
+            !(a->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER)))
             a->desc.caps.dwCaps |= DDSCAPS_BACKBUFFER;
         surf_iface_addref(a, ver);
         return DD_OK;
     }
-    /* Manual flip chain (DirectDraw 1: attaching standalone primary/frontbuffer/backbuffer surfaces). */
+    /* Manual flip chain (DirectDraw 1-4: attaching standalone same-size surfaces). */
     if ((s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) || s->root != s || !s->chain.empty()) return DDERR_CANNOTATTACHSURFACE;
-    const DWORD flip_roles = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER;
-    if (!((s->desc.caps.dwCaps | a->desc.caps.dwCaps) & flip_roles)) return DDERR_CANNOTATTACHSURFACE;
     if (a->fmt.kind != s->fmt.kind || a->fmt.bpp != s->fmt.bpp) return DDERR_CANNOTATTACHSURFACE;
     if (((s->desc.caps.dwCaps | a->desc.caps.dwCaps) & DDSCAPS_PRIMARYSURFACE) && !(s->dd->coop & DDSCL_EXCLUSIVE))
         return DDERR_NOEXCLUSIVEMODE;
@@ -2071,62 +2555,96 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
     s->attached.push_back(a); s->attached_ver.push_back(ver);
     a->parents.push_back(s);
     surf_iface_addref(a, ver);
-    s->desc.caps.dwCaps |= DDSCAPS_FLIP;
-    a->desc.caps.dwCaps |= DDSCAPS_FLIP;
-    if (s->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) s->desc.caps.dwCaps |= DDSCAPS_FRONTBUFFER;
-    if (a->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) a->desc.caps.dwCaps |= DDSCAPS_FRONTBUFFER;
-    if (s_had_flip && !(a->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE)) a->desc.caps.dwCaps &= ~DDSCAPS_FRONTBUFFER;
+    const DWORD flip_roles = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER;
+    if ((s->desc.caps.dwCaps | a->desc.caps.dwCaps) & flip_roles) {
+        s->desc.caps.dwCaps |= DDSCAPS_FLIP;
+        a->desc.caps.dwCaps |= DDSCAPS_FLIP;
+        if (s->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) s->desc.caps.dwCaps |= DDSCAPS_FRONTBUFFER;
+        if (a->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) a->desc.caps.dwCaps |= DDSCAPS_FRONTBUFFER;
+        if (s_had_flip && !(a->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE)) a->desc.caps.dwCaps &= ~DDSCAPS_FRONTBUFFER;
+    }
     return DD_OK;
 }
 HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
 {
-    Guard g;
-    if (flags) return DDERR_INVALIDPARAMS;
-    if (!p) return DDERR_CANNOTDETACHSURFACE;   /* NULL detaches nothing (Wine's answer, the testable reference) */
-    Surface *a = to_surface(p);
-    if (!a) return DDERR_INVALIDPARAMS;   /* bug: an invalid pointer was taken for NULL and detached the first surface */
-    for (size_t i = 0; i < s->attached.size(); i++) {
-        if (s->attached[i] != a) continue;
-        if (!s->attached_ver[i]) return DDERR_CANNOTDETACHSURFACE;   /* part of the complex surface */
-        if (s->attached_ver[i] != ver) return DDERR_SURFACENOTATTACHED;
-        Surface *x = s->attached[i];
-        bool was_flip_link = !(x->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
-        if (was_flip_link && !s->root->chain.empty()) {
-            Surface *nxt = nullptr;
-            for (size_t k = 0; k < x->attached.size(); k++)
-                if (!x->attached_ver[k] && !(x->attached[k]->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) {
-                    nxt = x->attached[k];
-                    x->attached.erase(x->attached.begin() + (long)k);
-                    x->attached_ver.erase(x->attached_ver.begin() + (long)k);
+    Surface *rel = nullptr;
+    HRESULT hr = DDERR_SURFACENOTATTACHED;
+    {
+        Guard g;
+        if (flags) return DDERR_INVALIDPARAMS;
+        if (!p) return DDERR_CANNOTDETACHSURFACE;   /* NULL detaches nothing (Wine's answer, the testable reference) */
+        Surface *a = to_surface(p);
+        if (!a) return DDERR_INVALIDPARAMS;   /* bug: an invalid pointer was taken for NULL and detached the first surface */
+        for (size_t i = 0; i < s->attached.size(); i++) {
+            if (s->attached[i] != a) continue;
+            if (!s->attached_ver[i]) return DDERR_CANNOTDETACHSURFACE;   /* part of the complex surface */
+            if (s->attached_ver[i] != ver) return DDERR_SURFACENOTATTACHED;
+            Surface *x = s->attached[i];
+            bool was_flip_link = !(x->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
+            if (was_flip_link && !s->root->chain.empty()) {
+                Surface *nxt = nullptr;
+                for (size_t k = 0; k < x->attached.size(); k++)
+                    if (!x->attached_ver[k] && !(x->attached[k]->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) {
+                        nxt = x->attached[k];
+                        x->attached.erase(x->attached.begin() + (long)k);
+                        x->attached_ver.erase(x->attached_ver.begin() + (long)k);
+                        break;
+                    }
+                if (nxt) {
+                    s->attached[i] = nxt;
+                    s->attached_ver[i] = 0;
+                } else {
+                    s->attached.erase(s->attached.begin() + (long)i);
+                    s->attached_ver.erase(s->attached_ver.begin() + (long)i);
+                }
+                s->root->chain.erase(std::remove(s->root->chain.begin(), s->root->chain.end(), x), s->root->chain.end());
+                if (s->root->desc.dwBackBufferCount > 0) s->root->desc.dwBackBufferCount--;
+                x->parents.erase(std::remove(x->parents.begin(), x->parents.end(), s), x->parents.end());
+                clear_manual_flip_caps_if_unlinked(x);
+                rel = x; hr = DD_OK;
+                break;
+            }
+            /* Manual flip ring (s -> x -> nxt): splice nxt onto s so the ring stays intact (Win11). */
+            if (was_flip_link) {
+                Surface *nxt = nullptr;
+                int nxt_ver = 0;
+                for (size_t k = 0; k < x->attached.size(); k++)
+                    if (!(x->attached[k]->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && x->attached[k] != s) {
+                        nxt = x->attached[k];
+                        nxt_ver = x->attached_ver[k];
+                        x->attached.erase(x->attached.begin() + (long)k);
+                        x->attached_ver.erase(x->attached_ver.begin() + (long)k);
+                        break;
+                    }
+                if (nxt) {
+                    s->attached[i] = nxt;
+                    s->attached_ver[i] = nxt_ver ? nxt_ver : ver;
+                    nxt->parents.erase(std::remove(nxt->parents.begin(), nxt->parents.end(), x), nxt->parents.end());
+                    nxt->parents.push_back(s);
+                    x->parents.erase(std::remove(x->parents.begin(), x->parents.end(), s), x->parents.end());
+                    if (s->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER))
+                        nxt->desc.caps.dwCaps |= DDSCAPS_BACKBUFFER;
+                    clear_manual_flip_caps_if_unlinked(x);
+                    rel = x; hr = DD_OK;
                     break;
                 }
-            if (nxt) {
-                s->attached[i] = nxt;
-                s->attached_ver[i] = 0;
-            } else {
-                s->attached.erase(s->attached.begin() + (long)i);
-                s->attached_ver.erase(s->attached_ver.begin() + (long)i);
             }
-            s->root->chain.erase(std::remove(s->root->chain.begin(), s->root->chain.end(), x), s->root->chain.end());
-            x->parents.erase(std::remove(x->parents.begin(), x->parents.end(), s), x->parents.end());
-            clear_manual_flip_caps_if_unlinked(x);
-            surf_iface_release(x, ver);
-            return DD_OK;
+            s->attached.erase(s->attached.begin() + (long)i); s->attached_ver.erase(s->attached_ver.begin() + (long)i);
+            x->parents.erase(std::find(x->parents.begin(), x->parents.end(), s));
+            if (was_flip_link) {
+                clear_manual_flip_caps_if_unlinked(s);
+                clear_manual_flip_caps_if_unlinked(x);
+            }
+            rel = x; hr = DD_OK;
+            break;
         }
-        s->attached.erase(s->attached.begin() + (long)i); s->attached_ver.erase(s->attached_ver.begin() + (long)i);
-        x->parents.erase(std::find(x->parents.begin(), x->parents.end(), s));
-        if (was_flip_link) {
-            clear_manual_flip_caps_if_unlinked(s);
-            clear_manual_flip_caps_if_unlinked(x);
-        }
-        surf_iface_release(x, ver);
-        return DD_OK;
+        /* Implicit reverse/wrap-around link of a manual flip attachment cannot be detached from the attached side. */
+        if (!rel && !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) &&
+            (std::find(s->parents.begin(), s->parents.end(), a) != s->parents.end() || manual_flip_head(s) == a))
+            return DDERR_CANNOTDETACHSURFACE;
     }
-    /* Implicit reverse/wrap-around link of a manual flip attachment cannot be detached from the attached side. */
-    if (!(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) &&
-        (std::find(s->parents.begin(), s->parents.end(), a) != s->parents.end() || manual_flip_head(s) == a))
-        return DDERR_CANNOTDETACHSURFACE;
-    return DDERR_SURFACENOTATTACHED;
+    if (rel) surf_iface_release(rel, ver);
+    return hr;
 }
 HRESULT SurfIface::EnumAttachedSurfaces(void *ctx, ENUMSURF cb)
 {
@@ -2162,6 +2680,8 @@ HRESULT SurfIface::GetAttachedSurface(DDSCAPS2 *caps, void **out)
             hit = wrap;
         }
     if (!hit) return DDERR_NOTFOUND;
+    sync_display_mode_locked();
+    if (s->lost || hit->lost) return DDERR_SURFACELOST;
     *out = surf_iface(hit, ver);
     surf_iface_addref(hit, ver);
     return DD_OK;
@@ -2357,8 +2877,14 @@ HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
     if (!f) return DDERR_INVALIDPARAMS;
     if (ver == 7 && (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;   /* DD7: top level only */
     if (f == DDSD_CKSRCOVERLAY || f == DDSD_CKDESTOVERLAY) return DDERR_NOTAOVERLAYSURFACE;
-    if (!key) { s->desc.dwFlags &= ~f; return DD_OK; }
-    DDCOLORKEY k = *key;
+    if (!key) {
+        s->desc.dwFlags &= ~f;
+        if (f == DDSD_CKSRCBLT) s->desc.ckSrcBlt = {};
+        return DD_OK;
+    }
+    if (!tt_mem_readable(key, sizeof(DDCOLORKEY))) return DDERR_INVALIDPARAMS;
+    DDCOLORKEY k;
+    memcpy(&k, key, sizeof(DDCOLORKEY));
     if (!(flags & DDCKEY_COLORSPACE)) k.hi = k.lo;   /* one colour: the high value is the low one */
     else if (k.lo != k.hi) return DDERR_NOCOLORKEYHW;
     if (f == DDSD_CKSRCBLT) s->desc.ckSrcBlt = k; else s->desc.ckDestBlt = k;
@@ -2367,7 +2893,7 @@ HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
 }
 HRESULT SurfIface::GetDC(HDC *out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
+    if (!out || !tt_mem_writable(out, sizeof(HDC))) return DDERR_INVALIDPARAMS;
     Guard g;
     if (s->dc_out) {
         if (is_dataexchange(s) && s->st->dc) { *out = s->st->dc; return DD_OK; }
@@ -2477,6 +3003,7 @@ static bool excl_fg_lost(DirectDraw *d)
 HRESULT SurfIface::IsLost()
 {
     Guard g;
+    sync_display_mode_locked();
     excl_fg_lost(s->dd);
     return s->lost ? DDERR_SURFACELOST : DD_OK;
 }
@@ -2577,7 +3104,8 @@ HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
     DDSD2 req = {};
     memcpy(&req, d, copy_sz);
     Guard g;
-    if (s->root != s || !s->root->chain.empty() || (s->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) ||
+    bool sys_mip = (s->desc.caps.dwCaps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_MIPMAP)) == (DDSCAPS_SYSTEMMEMORY | DDSCAPS_MIPMAP);
+    if ((!sys_mip && (s->root != s || !s->root->chain.empty())) || (s->desc.caps.dwCaps & DDSCAPS_PRIMARYSURFACE) ||
         !(s->desc.caps.dwCaps & DDSCAPS_SYSTEMMEMORY) ||
         (s->desc.caps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE)))
         return DDERR_INVALIDSURFACETYPE;
@@ -2592,7 +3120,7 @@ HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
     DDPIXELFORMAT pf = s->desc.pf;
     if (req.dwFlags & DDSD_PIXELFORMAT) { if (!fmt_from_pf(req.pf, &f)) return DDERR_INVALIDPIXELFORMAT; pf = req.pf; }
     LONG pitch = req.dwFlags & DDSD_PITCH ? req.lPitch : s->st->pitch;
-    if (pitch < fmt_pitch(f, w) || (pitch & 3) || (uint64_t)pitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
+    if (pitch <= 0 || (pitch & 3) || (uint64_t)pitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
     Storage *st = new (std::nothrow) Storage();
     if (!st) return E_OUTOFMEMORY;
     st->bits = (uint8_t *)req.lpSurface; st->pitch = pitch; st->size = (size_t)pitch * fmt_rows(f, h); st->client = true;
@@ -2909,6 +3437,116 @@ HRESULT D3D1Iface::QueryInterface(const GUID &iid, void **out)
 }
 ULONG D3D1Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 1)); }
 ULONG D3D1Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 1)); }
+
+/* Direct3D 1/2 device descriptors (Win11 26100 ABI: V1=172B, V2=204B, V3=252B; Search=92B; Result=364/428/524B). */
+static const GUID IID_IDirect3DRampDevice_ = { 0xF2086B20, 0x259F, 0x11CF, { 0xA3, 0x1A, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56 } };
+static const GUID IID_IDirect3DRGBDevice_  = { 0xA4665C60, 0x2673, 0x11CF, { 0xA3, 0x1A, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56 } };
+static const GUID IID_IDirect3DMMXDevice_  = { 0x881949A1, 0xD6F3, 0x11D0, { 0x89, 0xAB, 0x00, 0xA0, 0xC9, 0x05, 0x41, 0x29 } };
+
+struct D3DPrimCaps_ { DWORD dwSize, misc, raster, zcmp, srcb, dstb, acmp, shade, texcaps, texflt, texbld, texaddr, sw, sh; };
+struct D3DTransCaps_ { DWORD dwSize, dwCaps; };
+struct D3DLightCaps_ { DWORD dwSize, dwCaps, dwLightingModel, dwNumLights; };
+struct D3DDevDesc_ {
+    DWORD dwSize, dwFlags, dcmColorModel, dwDevCaps;
+    D3DTransCaps_ dtc;
+    BOOL bClipping;
+    D3DLightCaps_ dlc;
+    D3DPrimCaps_ line, tri;
+    DWORD rbd, zbd, maxb, maxv;
+    DWORD extra_v2[8];
+    DWORD extra_v3[12];
+};
+static_assert(sizeof(D3DPrimCaps_) == 56 && sizeof(D3DDevDesc_) == 252);
+
+static void fill_d3d_sw_desc(D3DDevDesc_ &hal, D3DDevDesc_ &hel, DWORD desc_sz, int kind)
+{
+    memset(&hal, 0, sizeof hal);
+    memset(&hel, 0, sizeof hel);
+    hal.dwSize = desc_sz;
+    hal.dtc.dwSize = sizeof(D3DTransCaps_);
+    hal.dlc.dwSize = sizeof(D3DLightCaps_);
+    hal.line.dwSize = sizeof(D3DPrimCaps_);
+    hal.tri.dwSize = sizeof(D3DPrimCaps_);
+
+    hel.dwSize = desc_sz;
+    hel.dwFlags = 0x7DFu; /* D3DDD_COLORMODEL|DEVCAPS|TRANSFORMCAPS|LIGHTINGCAPS|BCLIPPING|TRICAPS|DEVICERENDERBITDEPTH|DEVICEZBUFFERBITDEPTH|MAXBUFFERSIZE|MAXVERTEXCOUNT */
+    hel.dcmColorModel = (kind == 0) ? 1u /* D3DCOLOR_MONO */ : 2u /* D3DCOLOR_RGB */;
+    hel.dwDevCaps = 0x55Bu; /* FLOATTLVERTEX|SORTINCREASINGZ|SORTEXACT|EXECUTESYSTEMMEMORY|TLVERTEXSYSTEMMEMORY|TEXTURESYSTEMMEMORY|DRAWPRIMTLVERTEX */
+    hel.dtc.dwSize = sizeof(D3DTransCaps_);
+    hel.dtc.dwCaps = 1u /* D3DTRANSFORMCAPS_CLIP */;
+    hel.bClipping = TRUE;
+    hel.dlc.dwSize = sizeof(D3DLightCaps_);
+    hel.dlc.dwCaps = 0xFu; /* POINT|SPOT|DIRECTIONAL|PARALLELPOINT */
+    hel.dlc.dwLightingModel = (kind == 0) ? 2u /* D3DLIGHTINGMODEL_MONO */ : 1u /* D3DLIGHTINGMODEL_RGB */;
+    hel.line.dwSize = sizeof(D3DPrimCaps_);
+    hel.line.texcaps = 3u; /* D3DPTEXTURECAPS_POW2 | D3DPTEXTURECAPS_PERSPECTIVE */
+    hel.tri.dwSize = sizeof(D3DPrimCaps_);
+    hel.tri.texcaps = 3u;
+    hel.rbd = 0xF00u; /* 8|16|24|32 */
+    hel.zbd = 0x400u; /* DDBD_16 */
+    hel.maxv = 65535;
+}
+
+static HRESULT d3d_enum_devices_impl(int ver, void *cb_p, void *ctx)
+{
+    if (!cb_p) return DDERR_INVALIDPARAMS;
+    typedef HRESULT (WINAPI *enum_cb_t)(GUID *, char *, char *, void *, void *, void *);
+    enum_cb_t cb = (enum_cb_t)cb_p;
+    DWORD desc_sz = (ver >= 2) ? 204u : 172u;
+    static const struct { const GUID *guid; const char *desc, *name; int kind; } devs[] = {
+        { &IID_IDirect3DRampDevice_, "Microsoft Direct3D Mono(Ramp) Software Emulation", "Ramp Emulation", 0 },
+        { &IID_IDirect3DRGBDevice_,  "Microsoft Direct3D RGB Software Emulation",        "RGB Emulation",  1 },
+    };
+    for (const auto &dv : devs) {
+        GUID g = *dv.guid;
+        char dstr[80], nstr[32];
+        snprintf(dstr, sizeof dstr, "%s", dv.desc);
+        snprintf(nstr, sizeof nstr, "%s", dv.name);
+        D3DDevDesc_ hal, hel;
+        fill_d3d_sw_desc(hal, hel, desc_sz, dv.kind);
+        if (cb(&g, dstr, nstr, &hal, &hel, ctx) == 0 /* D3DENUMRET_CANCEL */) break;
+    }
+    return DD_OK;
+}
+
+static HRESULT d3d_find_device_impl(int ver, void *search_p, void *result_p)
+{
+    if (!search_p || !result_p) return DDERR_INVALIDPARAMS;
+    if (!tt_mem_readable(search_p, 92) || !tt_mem_readable(result_p, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    DWORD s_sz = 0, r_sz = 0, s_flags = 0;
+    memcpy(&s_sz, search_p, sizeof(DWORD));
+    memcpy(&r_sz, result_p, sizeof(DWORD));
+    if (s_sz != 92) return DDERR_INVALIDPARAMS;
+    DWORD slot_sz = (r_sz == 364) ? 172u : (r_sz == 428) ? 204u : (r_sz == 524) ? 252u : 0u;
+    if (!slot_sz || !tt_mem_writable(result_p, r_sz)) return DDERR_INVALIDPARAMS;
+    memcpy(&s_flags, (const uint8_t *)search_p + 4, sizeof(DWORD));
+    GUID s_guid;
+    memcpy(&s_guid, (const uint8_t *)search_p + 16, sizeof(GUID));
+
+    int kind = 1;
+    GUID match = IID_IDirect3DRGBDevice_;
+    if (s_flags & 2u /* D3DFDS_GUID */) {
+        if (s_guid == IID_IDirect3DRampDevice_) { kind = 0; match = IID_IDirect3DRampDevice_; }
+        else if (s_guid == IID_IDirect3DRGBDevice_) { kind = 1; match = IID_IDirect3DRGBDevice_; }
+        else if (ver >= 2 && s_guid == IID_IDirect3DMMXDevice_) { kind = 2; match = IID_IDirect3DMMXDevice_; }
+        else return DDERR_NOTFOUND;
+    }
+    DWORD desc_sz = (ver >= 2) ? 204u : 172u;
+    DWORD copy_n = std::min(desc_sz, slot_sz);
+    D3DDevDesc_ hal, hel;
+    /* Win11 26100 parity (ddraw2.c:14849-14852): dwSize reports interface desc_sz (204 on D3D2) even for 364B v1 results,
+     * while clamping the copy to copy_n = min(desc_sz, slot_sz) so the caller's result buffer is never overrun. */
+    fill_d3d_sw_desc(hal, hel, desc_sz, kind);
+    uint8_t *out = (uint8_t *)result_p;
+    memset(out + 4, 0, r_sz - 4);
+    memcpy(out + 4, &match, sizeof(GUID));
+    memcpy(out + 20, &hal, copy_n);
+    memcpy(out + 20 + slot_sz, &hel, copy_n);
+    return DD_OK;
+}
+
+HRESULT D3D1Iface::EnumDevices(A cb, A ctx) { return d3d_enum_devices_impl(1, (void *)cb, (void *)ctx); }
+HRESULT D3D1Iface::FindDevice(A search, A result) { return d3d_find_device_impl(1, (void *)search, (void *)result); }
 HRESULT D3D2Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -2919,6 +3557,8 @@ HRESULT D3D2Iface::QueryInterface(const GUID &iid, void **out)
 }
 ULONG D3D2Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 2)); }
 ULONG D3D2Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 2)); }
+HRESULT D3D2Iface::EnumDevices(A cb, A ctx) { return d3d_enum_devices_impl(2, (void *)cb, (void *)ctx); }
+HRESULT D3D2Iface::FindDevice(A search, A result) { return d3d_find_device_impl(2, (void *)search, (void *)result); }
 HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -3316,7 +3956,7 @@ template <class B> HRESULT DDImpl<B>::EnumSurfaces(DWORD flags, DDSD2 *filter, v
     DWORD how = flags & (DDENUMSURFACES_ALL | DDENUMSURFACES_MATCH | DDENUMSURFACES_NOMATCH);
     if (how && (how & (how - 1))) return DDERR_INVALIDPARAMS;
     if (flags & DDENUMSURFACES_CANBECREATED) {
-        if ((flags & DDENUMSURFACES_DOESEXIST) || how != DDENUMSURFACES_MATCH || !filter || !desc_size_ok(filter, ver, true)) return DDERR_INVALIDPARAMS;
+        if (how != DDENUMSURFACES_MATCH || !filter || !desc_size_ok(filter, ver, true)) return DDERR_INVALIDPARAMS;
         DDSD2 req = {};
         memcpy(&req, filter, ver >= 4 ? SD2_SIZE : offsetof(DDSD2, caps) + 4);
         bool has_size = (req.dwFlags & (DDSD_WIDTH | DDSD_HEIGHT)) == (DDSD_WIDTH | DDSD_HEIGHT);
@@ -3389,13 +4029,12 @@ size_t dd_used_vidmem(DirectDraw *d)
     for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) used += s->st->size;
     return used;
 }
-void fill_caps(DDCAPS *c, bool is_hel, DirectDraw *d)
+void fill_caps(DDCAPS *c, bool is_hel, DirectDraw *d, int ver)
 {
     DWORD size = c->dwSize;
     DDCAPS x = {};
     x.dwSize = size;
-    /* Win8+ / Win11 26100: DDCREATE_HARDWAREONLY still populates HEL caps */
-    if (!is_hel && d->emulation_only) {
+    if ((!is_hel && d->emulation_only) || (is_hel && d->hardware_only && ver >= 4)) {
         memcpy(c, &x, size);
         return;
     }
@@ -3433,17 +4072,21 @@ template <class B> HRESULT DDImpl<B>::GetCaps(DDCAPS *hal, DDCAPS *hel)
     for (DDCAPS *c : { hal, hel })
         if (c && c->dwSize != 316 && c->dwSize != 364 && c->dwSize != 380) return DDERR_INVALIDPARAMS;
     Guard g;
-    if (hal) fill_caps(hal, false, d);
-    if (hel) fill_caps(hel, true, d);
+    if (hal) fill_caps(hal, false, d, ver);
+    if (hel) fill_caps(hel, true, d, ver);
     return DD_OK;
 }
 template <class B> HRESULT DDImpl<B>::GetDisplayMode(DDSD2 *o)
 {
     if (!desc_size_ok(o, ver, false)) return DDERR_INVALIDPARAMS;
+    DWORD in_sz = 0;
+    memcpy(&in_sz, o, sizeof(DWORD));
+    if (!tt_mem_writable(o, in_sz)) return DDERR_INVALIDPARAMS;
     Guard g;
     DWORD w, h, bpp;
     current_mode(d, &w, &h, &bpp);
-    fill_mode_desc(o, o->dwSize, w, h, bpp, g_mode.set && g_mode.rate ? g_mode.rate : refresh_hz());
+    fill_mode_desc(o, in_sz, w, h, bpp, g_mode.set && g_mode.rate ? g_mode.rate : refresh_hz());
+    o->dwSize = ver >= 4 ? SD2_SIZE : SD1_SIZE;
     return DD_OK;
 }
 template <class B> HRESULT DDImpl<B>::GetFourCCCodes(DWORD *n, DWORD *codes)
@@ -3519,14 +4162,18 @@ template <class B> HRESULT DDImpl<B>::Initialize(GUID *gd)
 }
 template <class B> HRESULT DDImpl<B>::RestoreDisplayMode()
 {
+    DdPin pin(d);
     WinOps ops;
     {
         Guard g;
         if (!d->initialized) return DDERR_NOTINITIALIZED;
         prune_dead_exclusive();
         if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
-        restore_mode(d);
-        if (d->coop & DDSCL_EXCLUSIVE) ops.add(cover_screen(d));
+        DWORD nw = 0, nh = 0, nbpp = 32;
+        if (restore_mode(d, &nw, &nh, &nbpp)) {
+            if (d->coop & DDSCL_EXCLUSIVE) ops.add(resize_screen(d, d->hwnd, true, nw, nh, nbpp, true));
+            else ops.add(notify_display_change(d->hwnd, nw, nh, nbpp));
+        }
     }
     ops.run();
     return DD_OK;
@@ -3543,9 +4190,30 @@ static HWND create_device_window()
 }
 template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
 {
+    DdPin pin(d);
     WinOps ops;
     HWND destroy_dev = nullptr;
     bool need_dev = false;
+    bool dev_nohwnd = false;
+    if ((flags & DDSCL_CREATEDEVICEWINDOW) && (flags & DDSCL_SETFOCUSWINDOW) && !h &&
+        (flags & DDSCL_EXCLUSIVE) && (flags & DDSCL_FULLSCREEN) && !(flags & DDSCL_NORMAL)) {
+        dev_nohwnd = true;
+    }
+    if (dev_nohwnd) {
+        HWND dev = create_device_window();
+        bool init = false;
+        {
+            Guard g;
+            init = d->initialized;
+            if (!init) { destroy_dev = dev; }
+            else {
+                if (d->device_hwnd) destroy_dev = d->device_hwnd;
+                d->device_hwnd = dev;
+            }
+        }
+        if (destroy_dev && w32.DestroyWindow) w32.DestroyWindow(destroy_dev);
+        return init ? DDERR_NOHWND : DDERR_NOTINITIALIZED;
+    }
     HRESULT hr = set_coop(h, flags, ops, need_dev);
     if (need_dev) {
         HWND dev = create_device_window();
@@ -3555,21 +4223,36 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
             destroy_dev = dev;
             hr = DDERR_EXCLUSIVEMODEALREADYSET;
         } else {
-            if (d->coop & DDSCL_EXCLUSIVE) ops.add(uncover_screen(d));
+            if (d->coop & DDSCL_EXCLUSIVE) ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
             if (d->device_hwnd) destroy_dev = d->device_hwnd;
             d->device_hwnd = dev;
             d->hwnd = dev ? dev : h;
             if (flags & DDSCL_SETFOCUSWINDOW) d->focus_hwnd = h;
             d->coop = flags;
+            if (ver == 1) d->ddraw1_coop = true;
             g_exclusive = d;
-            ops.add(cover_screen(d));
+            ops.add(cover_screen(d, true));
         }
     } else if (hr >= 0 && !(flags & (DDSCL_EXCLUSIVE | DDSCL_SETFOCUSWINDOW))) {
         Guard g;
         destroy_dev = d->device_hwnd; d->device_hwnd = nullptr;
         d->focus_hwnd = nullptr;
     }
+    bool outer_excl = false;
+    if (hr == DD_OK && (flags & DDSCL_EXCLUSIVE)) {
+        Guard g;
+        outer_excl = !d->in_set_coop;
+    }
     ops.run();
+    if (outer_excl) {
+        Guard g;
+        if (__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE) > 0 && !(d->coop & DDSCL_EXCLUSIVE) &&
+            (!g_exclusive || g_exclusive == d)) {
+            d->hwnd = need_dev && d->device_hwnd ? d->device_hwnd : h;
+            d->coop = flags;
+            g_exclusive = d;
+        }
+    }
     if (destroy_dev && w32.DestroyWindow) w32.DestroyWindow(destroy_dev);
     return hr;
 }
@@ -3601,6 +4284,7 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
         if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
         d->focus_hwnd = h;
         if (!d->hwnd) d->hwnd = h;
+        if (ver == 1) d->ddraw1_coop = true;
         return DD_OK;
     }
     if (!excl && !norm) return DDERR_INVALIDPARAMS;
@@ -3609,26 +4293,36 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
     if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
     prune_dead_exclusive();
     if (excl && g_exclusive && g_exclusive != d) return DDERR_EXCLUSIVEMODEALREADYSET;
+    if (ver == 1) d->ddraw1_coop = true;
     bool was_excl = d->coop & DDSCL_EXCLUSIVE;
-    bool was_fs_norm = !was_excl && (d->coop & (DDSCL_NORMAL | DDSCL_FULLSCREEN)) == (DDSCL_NORMAL | DDSCL_FULLSCREEN);
-    if (was_excl && h != d->hwnd && excl) ops.add(uncover_screen(d));
+    if (was_excl && h != d->hwnd && excl) ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
     if (was_excl && !excl) {
-        ops.add(uncover_screen(d));
+        ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
         if (g_exclusive == d) g_exclusive = nullptr;
-        /* leaving exclusive to plain NORMAL loses vidmem surfaces; NORMAL|FULLSCREEN keeps them until re-entering EXCLUSIVE */
-        if (!(flags & DDSCL_FULLSCREEN))
+        if (!d->ddraw1_coop && !(flags & DDSCL_FULLSCREEN))
             for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
+        if (!d->ddraw1_coop && d->mode_set) {
+            DWORD nw = 0, nh = 0, nbpp = 32;
+            if (restore_mode(d, &nw, &nh, &nbpp)) {
+                HWND target = h ? h : d->hwnd;
+                if (target && !(flags & DDSCL_NOWINDOWCHANGES))
+                    ops.add(resize_screen(d, target, true, nw, nh, nbpp, false));
+                else if (target)
+                    ops.add(notify_display_change(target, nw, nh, nbpp));
+            }
+        }
     }
-    if (was_fs_norm && excl)
+    if (!was_excl && excl)
         for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
     d->hwnd = h;
     d->coop = flags;
-    if (excl) { g_exclusive = d; ops.add(cover_screen(d)); }
+    if (excl) { g_exclusive = d; ops.add(cover_screen(d, !was_excl)); }
     return DD_OK;
 }
 HRESULT set_mode_locked(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags, WinOps &ops);
 HRESULT set_display_mode(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags)
 {
+    DdPin pin(d);
     WinOps ops;
     HRESULT hr = set_mode_locked(d, w, h, bpp, rate, flags, ops);
     ops.run();
@@ -3651,11 +4345,17 @@ HRESULT set_mode_locked(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, 
     DWORD ow, oh, obpp;
     current_mode(d, &ow, &oh, &obpp);
     if (!apply_mode(native ? 0 : w, native ? 0 : h, bpp)) return DDERR_INVALIDMODE;
-    for (DirectDraw *o : g_ddraws) o->mode_set = false;   /* the process's mode is this object's now */
     g_mode = { true, w, h, bpp, rate };
     d->mode_set = true;
-    if (ow != w || oh != h || obpp != bpp) lose_all_surfaces();
-    if (d->coop & DDSCL_EXCLUSIVE) ops.add(cover_screen(d));
+    d->mode_suspended = false;
+    d->saved_w = w; d->saved_h = h; d->saved_bpp = bpp; d->saved_rate = rate;
+    if (ow != w || oh != h || obpp != bpp) {
+        lose_all_surfaces();
+        if (d->coop & DDSCL_EXCLUSIVE) ops.add(resize_screen(d, d->hwnd, true, w, h, bpp, true));
+        else ops.add(notify_display_change(d->hwnd, w, h, bpp));
+    } else if (d->coop & DDSCL_EXCLUSIVE) {
+        ops.add(resize_screen(d, d->hwnd, false, w, h, bpp, true));
+    }
     return DD_OK;
 }
 HRESULT DD1Iface::SetDisplayMode(DWORD w, DWORD h, DWORD bpp) { return set_display_mode(d, w, h, bpp, 0, 0); }
@@ -3693,7 +4393,7 @@ HRESULT DD7Iface::GetSurfaceFromDC(HDC dc, void **out)
     *out = nullptr;
     for (Surface *s : d->surfaces)
         if (s->dc_out && s->st->dc && s->st->dc == dc) {
-            int sv = ver == 3 ? 1 : ver;
+            int sv = (ver == 7) ? 7 : 1;
             if (d->ex && ver == 4) { *out = static_cast<ISurf *>(&s->ex_inner_ifs[0]); surf_iface_addref(s, 1); }
             else { *out = surf_iface(s, sv); surf_iface_addref(s, sv); }
             return DD_OK;
@@ -3894,16 +4594,45 @@ HRESULT WINAPI tt_ddraw_GetSurfaceFromDC(HDC dc, void **out, HDC *hdc)
     if (!hdc || !tt_mem_writable(hdc, sizeof(HDC))) return DDERR_INVALIDPARAMS;
     *hdc = nullptr;
     if (!dc) return DDERR_NOTFOUND;
-    Guard g;
-    for (DirectDraw *d : g_ddraws)
-        for (Surface *s : d->surfaces)
-            if (s->dc_out && s->st->dc && s->st->dc == dc) {
-                *out = surf_iface(s, 1);
-                surf_iface_addref(s, 1);
-                *hdc = dc;
-                return DD_OK;
+    DirectDraw *found_dd = nullptr;
+    void *found_surf = nullptr;
+    HDC cached_dc = nullptr;
+    {
+        Guard g;
+        for (DirectDraw *d : g_ddraws) {
+            for (Surface *s : d->surfaces) {
+                if (s->dc_out && s->st->dc && s->st->dc == dc) {
+                    found_dd = d;
+                    found_surf = surf_iface(s, 1);
+                    surf_iface_addref(s, 1);
+                    cached_dc = d->device_dc;
+                    if (!cached_dc) dd_internal_addref(d);
+                    break;
+                }
             }
-    return DDERR_NOTFOUND;
+            if (found_surf) break;
+        }
+    }
+    if (!found_surf) return DDERR_NOTFOUND;
+    if (!cached_dc) {
+        HDC gdc = w32.GetDC ? w32.GetDC(nullptr) : dc;
+        HDC extra = nullptr;
+        {
+            Guard g;
+            if (found_dd->device_dc) {
+                extra = (gdc != dc) ? gdc : nullptr;
+                cached_dc = found_dd->device_dc;
+            } else {
+                if (gdc != dc) found_dd->device_dc = gdc;
+                cached_dc = gdc;
+            }
+        }
+        if (extra && w32.ReleaseDC) w32.ReleaseDC(nullptr, extra);
+        dd_internal_release(found_dd);
+    }
+    *out = found_surf;
+    *hdc = cached_dc;
+    return DD_OK;
 }
 /* Called by ddrawex!IDirectDrawFactory::CreateDirectDraw (p123_com_classes.cpp) so DirectDraw
  * objects created through ddrawex answer IID_IDirectDraw3, while plain ddraw keeps E_NOINTERFACE. */

@@ -106,7 +106,7 @@ static void test_ddraw(void *noaccess, void *readonly)
     CHECK(hr == DD_OK && s != NULL, "CreateSurface 32bpp hr=0x%08lx", (unsigned long)hr);
     if (!s) { IDirectDraw7_Release(dd); return; }
 
-    /* 1a. SetSurfaceDesc tiny lPitch (4 < 64) rejected */
+    /* 1a. Win11 26100 parity: SetSurfaceDesc accepts any positive 4-byte-aligned lPitch, rejects unaligned / <= 0 */
     DWORD pix[16 * 16];
     memset(pix, 0x5A, sizeof pix);
     DDSURFACEDESC2 sd;
@@ -118,9 +118,15 @@ static void test_ddraw(void *noaccess, void *readonly)
     sd.lPitch = 4;
     sd.lpSurface = pix;
     hr = IDirectDrawSurface7_SetSurfaceDesc(s, &sd, 0);
-    CHECK(hr == DDERR_INVALIDPARAMS, "SetSurfaceDesc tiny lPitch=4 rejected: hr=0x%08lx", (unsigned long)hr);
+    CHECK(hr == DD_OK, "SetSurfaceDesc 4-byte-aligned lPitch=4 accepted: hr=0x%08lx", (unsigned long)hr);
+    sd.lPitch = 65;
+    hr = IDirectDrawSurface7_SetSurfaceDesc(s, &sd, 0);
+    CHECK(hr == DDERR_INVALIDPARAMS, "SetSurfaceDesc unaligned lPitch=65 rejected: hr=0x%08lx", (unsigned long)hr);
+    sd.lPitch = -4;
+    hr = IDirectDrawSurface7_SetSurfaceDesc(s, &sd, 0);
+    CHECK(hr == DDERR_INVALIDPARAMS, "SetSurfaceDesc negative lPitch=-4 rejected: hr=0x%08lx", (unsigned long)hr);
 
-    /* 1b. 8bpp surface upgraded to 32bpp via DDSD_PIXELFORMAT without updating lPitch (16 < 64) rejected */
+    /* 1b. Win11 26100 parity: 8bpp surface upgraded to 32bpp via DDSD_PIXELFORMAT|DDSD_LPSURFACE succeeds */
     DDSURFACEDESC2 d8;
     memset(&d8, 0, sizeof d8);
     d8.dwSize = sizeof d8;
@@ -142,7 +148,7 @@ static void test_ddraw(void *noaccess, void *readonly)
         up.lpSurface = pix;
         up.ddpfPixelFormat = d.ddpfPixelFormat;
         hr = IDirectDrawSurface7_SetSurfaceDesc(s8, &up, 0);
-        CHECK(hr == DDERR_INVALIDPARAMS, "SetSurfaceDesc 8bpp->32bpp without pitch update rejected: hr=0x%08lx", (unsigned long)hr);
+        CHECK(hr == DD_OK, "SetSurfaceDesc 8bpp->32bpp accepted: hr=0x%08lx", (unsigned long)hr);
         IDirectDrawSurface7_Release(s8);
     }
 
