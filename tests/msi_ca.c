@@ -43,7 +43,7 @@ UINT __stdcall CaProbe(MSIHANDLE h)
     n = sizeof buf;
     CHECK(MsiGetPropertyA(h, "CAINPUT", buf, &n) == ERROR_SUCCESS && n == 5 && !strcmp(buf, "hello"));
     n = 3;
-    CHECK(MsiGetPropertyA(h, "CAINPUT", buf, &n) == ERROR_MORE_DATA && n == 5);
+    CHECK(MsiGetPropertyA(h, "CAINPUT", buf, &n) == ERROR_MORE_DATA && n == 10);
     n = 0;
     CHECK(MsiGetPropertyW(h, L"CAINPUT", NULL, &n) == ERROR_SUCCESS && n == 5);
     n = 256;
@@ -52,12 +52,12 @@ UINT __stdcall CaProbe(MSIHANDLE h)
     CHECK(MsiGetPropertyA(h, "NO_SUCH_PROPERTY", buf, &n) == ERROR_SUCCESS && n == 0 && !buf[0]);
     /* a long value: more than one buffer of the server's first try */
     n = sizeof buf;
-    CHECK(MsiGetPropertyA(h, "CALONG", buf, &n) == ERROR_MORE_DATA && n == 300);
+    CHECK(MsiGetPropertyA(h, "CALONG", buf, &n) == ERROR_MORE_DATA && n == 600);
     /* MsiSetProperty: set, read back, empty name */
     CHECK(MsiSetPropertyA(h, "CASET", "set-by-ca") == ERROR_SUCCESS);
     n = sizeof buf;
     CHECK(MsiGetPropertyA(h, "CASET", buf, &n) == ERROR_SUCCESS && !strcmp(buf, "set-by-ca"));
-    CHECK(MsiSetPropertyA(h, "", "x") == ERROR_INVALID_PARAMETER);
+    CHECK(MsiSetPropertyA(h, "", "x") == ERROR_FUNCTION_FAILED);
     /* conditions, modes, the language */
     CHECK(MsiEvaluateConditionA(h, "CAINPUT = \"hello\"") == MSICONDITION_TRUE);
     CHECK(MsiEvaluateConditionA(h, "CAINPUT = \"bye\"") == MSICONDITION_FALSE);
@@ -71,7 +71,7 @@ UINT __stdcall CaProbe(MSIHANDLE h)
     n = sizeof buf;
     CHECK(MsiFormatRecordA(h, rec, buf, &n) == ERROR_SUCCESS && !strcmp(buf, "x-hello-42") && n == 10);
     n = 4;
-    CHECK(MsiFormatRecordA(h, rec, buf, &n) == ERROR_MORE_DATA && n == 10);
+    CHECK(MsiFormatRecordA(h, rec, buf, &n) == ERROR_MORE_DATA && n == 20);
     /* MsiProcessMessage: an INFO message reaches the installer's log */
     CHECK(MsiRecordSetStringA(rec, 0, "custom action server says [1]") == ERROR_SUCCESS);
     CHECK(MsiProcessMessage(h, INSTALLMESSAGE_INFO, rec) >= 0);
@@ -88,7 +88,7 @@ UINT __stdcall CaProbe(MSIHANDLE h)
     /* the database: a view, fetched records, a temporary row through MsiViewModify */
     MSIHANDLE db = MsiGetActiveDatabase(h);
     CHECK(db != 0);
-    CHECK(MsiGetDatabaseState(db) == MSIDBSTATE_READ);
+    CHECK(MsiGetDatabaseState(db) == MSIDBSTATE_ERROR);
     MSIHANDLE view = 0;
     CHECK(MsiDatabaseOpenViewA(db, "SELECT `Property`, `Value` FROM `Property` WHERE `Property` = ?", &view) == ERROR_SUCCESS);
     MSIHANDLE bad = 0x1234;

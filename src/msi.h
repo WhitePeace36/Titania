@@ -242,6 +242,7 @@ struct Database : Obj {
     /* a summary stream persisted without properties: Windows cannot read its own stream back (MsiGetSummaryInformation
      * on the database: ERROR_INSTALL_PACKAGE_INVALID, Win11 26100) */
     bool suminfo_unreadable = false;
+    bool memory_only = false;   /* synthetic database from MsiOpenPackage("") */
     const Package *pkg_props_owner = nullptr;
     std::function<void(std::vector<std::pair<ustr, ustr>> &)> pkg_props_cb;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
@@ -256,7 +257,7 @@ struct Database : Obj {
     /* table() builds these anew on each call (freeing the last build); system tables never enter table_order,
        a stored _Property is shadowed (and not committed) while a package is attached */
     static bool system_table(const ustr &n) { return n == u"_Tables" || n == u"_Columns" || n == u"_Streams" || n == u"_Storages"; }
-    bool virtual_table(const ustr &n) const { return system_table(n) || (n == u"_Property" && pkg_props_cb); }
+    bool virtual_table(const ustr &n) const { return system_table(n) || (n == u"_Property" && pkg_props_cb) || (n == u"#_FolderCache" && memory_only); }
     bool has_table(const ustr &name) { return table(name) != nullptr; }
     std::shared_ptr<Blob> stream(const ustr &name);    /* decoded name */
     bool stream_exists(const ustr &name);
@@ -333,6 +334,7 @@ std::string cp_encode(const ustr &s, UINT cp);
 /* copy out with MSI buffer semantics (count in characters, without the terminator) */
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len);
 UINT copy_out_a(const ustr &s, char *buf, DWORD *len);
+UINT copy_out_a_rpc(const ustr &s, char *buf, DWORD *len, bool dbl);
 /* bounded NUL-terminated guest string probes */
 bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = 32768);
 bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768);
@@ -476,6 +478,7 @@ extern pthread_mutex_t ui_lock;
 /* product registration */
 ustr squash_guid(const ustr &guid);              /* {12345678-...} -> packed form; "" when invalid */
 ustr unsquash_guid(const ustr &packed);
+ustr encode_base85_guid(const ustr &guid);       /* {12345678-...} -> 20-char MSI Darwin Base85; "" when invalid */
 bool valid_guid(const ustr &g);
 void register_product(Package *p);
 void register_user(Package *p);
@@ -559,6 +562,7 @@ UINT r_view_colinfo(DWORD rh, int kind, DWORD *phrec);
 UINT r_view_modify(DWORD rh, int mode, Record *rec);
 /* custom action server (src/msi_remote.cpp) */
 bool remote_client_active();
+bool in_custom_action();
 extern thread_local int ca_depth;   /* in-process DLL custom action nesting depth (src/msi_package.cpp) */
 int r_view_error(DWORD rh, ustr &col);
 UINT r_primary_keys(DWORD rh, const ustr &table, DWORD *phrec);

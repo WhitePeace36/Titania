@@ -138,9 +138,9 @@ static WINAPI UINT tt_MsiDatabaseCommit(DWORD h)
 }
 static WINAPI int tt_MsiGetDatabaseState(DWORD h)
 {
-    if (DWORD rh = remote_of(h, O_DB)) return r_db_state(rh);
+    if (remote_of(h, O_DB)) return -1;   /* MSIDBSTATE_ERROR over custom action RPC (Win11) */
     Ptr<Database> db = get<Database>(h, O_DB);
-    if (!db) return -1;   /* MSIDBSTATE_ERROR */
+    if (!db || (in_custom_action() && db->pkg_props_cb)) return -1;   /* MSIDBSTATE_ERROR */
     return db->read_only ? 0 : 1;
 }
 
@@ -448,7 +448,7 @@ static WINAPI UINT tt_MsiDatabaseApplyTransformW(DWORD hdb, const WCHAR *path, i
 {
     if (cond & ~0x13F) return ERROR_INVALID_PARAMETER;
     Ptr<Database> db = db_of(hdb);
-    if (!db) return ERROR_INVALID_HANDLE;
+    if (!db || (in_custom_action() && db->pkg_props_cb)) return ERROR_INVALID_HANDLE;
     if (!path || !*path) return ERROR_INVALID_PARAMETER;
     return transform_apply_file(db.get(), wz(path), cond);
 }
@@ -679,14 +679,14 @@ static WINAPI UINT tt_MsiFormatRecordA(DWORD hinst, DWORD hrec, char *buf, DWORD
         UINT e = r_format_record(rh, &copy, s);
         if (e) return e;
         if (buf && !len) return ERROR_INVALID_PARAMETER;
-        return copy_out_a(s, buf, len);
+        return copy_out_a_rpc(s, buf, len, true);
     }
     Package *p = hinst ? package_of(hinst) : nullptr;
     if (hinst && !p) return ERROR_INVALID_HANDLE;
     ustr s = format_record(p, copy);
     if (p) package_release(p);
     if (buf && !len) return ERROR_INVALID_PARAMETER;
-    return copy_out_a(s, buf, len);
+    return copy_out_a_rpc(s, buf, len, hinst != 0 && in_custom_action());
 }
 
 /* ------------------------------------------------------------------ summary information */
@@ -757,19 +757,31 @@ static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UI
 static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph) { return get_suminfo(hdb, ansi_to_u16(path), updates, ph); }
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyCount(DWORD h, UINT *count)
 {
-    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_count(rh, count);
+    if (DWORD rh = remote_of(h, O_SUMINFO)) {
+        if (!count) return 1780 /* RPC_X_NULL_REF_POINTER */;
+        return r_si_count(rh, count);
+    }
     Ptr<SumInfoObj> s = get<SumInfoObj>(h, O_SUMINFO);
     if (!s) return ERROR_INVALID_HANDLE;
-    if (count) *count = (UINT)s->si->props.size();
+    if (!count) return (in_custom_action() && s->db && s->db->pkg_props_cb) ? 1780 : ERROR_SUCCESS;
+    *count = (UINT)s->si->props.size();
     return ERROR_SUCCESS;
 }
 struct FILETIME_ { DWORD lo, hi; };
-static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, ustr *s, bool &is_str)
+static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, ustr *s, bool &is_str, bool *is_ca_out = nullptr)
 {
     is_str = false;
-    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_get(rh, pid, type, iv, (DWORD *)ft, s, is_str);
+    if (is_ca_out) *is_ca_out = false;
+    if (DWORD rh = remote_of(h, O_SUMINFO)) {
+        if (!type) return 1780 /* RPC_X_NULL_REF_POINTER */;
+        if (is_ca_out) *is_ca_out = true;
+        return r_si_get(rh, pid, type, iv, (DWORD *)ft, s, is_str);
+    }
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
+    bool ca = in_custom_action() && si->db && si->db->pkg_props_cb;
+    if (is_ca_out) *is_ca_out = ca;
+    if (ca && !type) return 1780 /* RPC_X_NULL_REF_POINTER */;
     if (pid > 19 /* PID_SECURITY */) return E_UNKNOWN_PROPERTY;
     auto it = si->si->props.find(pid);
     UINT t = it == si->si->props.end() ? 0 : it->second.type;
@@ -781,6 +793,7 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
         UINT want = suminfo_type(pid);
         *s = (want && want != 30) ? ustr() : si->si->str(pid);
     }
+    if (ca && iv && !(t == 2 || t == 3 || t == 19)) *iv = 0;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyW(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, WCHAR *buf, DWORD *len)
@@ -792,16 +805,17 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyW(DWORD h, UINT pid, UINT *type, 
 }
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyA(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, char *buf, DWORD *len)
 {
-    ustr s; bool str;
-    UINT r = suminfo_get(h, pid, type, iv, ft, &s, str);
+    ustr s; bool str, ca = false;
+    UINT r = suminfo_get(h, pid, type, iv, ft, &s, str, &ca);
     if (r || !str) return r;
-    return copy_out_a(s, buf, len);
+    return copy_out_a_rpc(s, buf, len, ca);
 }
 static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *ft, const ustr *s)
 {
-    if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_set(rh, pid, type, iv, (const DWORD *)ft, s);
+    if (DWORD rh = remote_of(h, O_SUMINFO)) return E_FUNCTION_FAILED;
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
+    if (in_custom_action() && si->db && si->db->pkg_props_cb) return E_FUNCTION_FAILED;
     if (!si->updates) return E_FUNCTION_FAILED;
     if (pid == 0) return E_DATATYPE_MISMATCH;
     if (type == 0 /* VT_EMPTY */) return E_FUNCTION_FAILED;   /* Win11 26100 (not a type mismatch) */

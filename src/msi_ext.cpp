@@ -1330,9 +1330,16 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
 
 /* ------------------------------------------------------------------ Win32 exports */
 
+static bool restricted_ca_db(DWORD h)
+{
+    if (!in_custom_action()) return false;
+    Ptr<Database> db = get_obj<Database>(h, O_DB);
+    return db && db->pkg_props_cb;
+}
+
 static WINAPI UINT tt_MsiDatabaseExportW(DWORD hdb, const WCHAR *table, const WCHAR *folder, const WCHAR *file)
 {
-    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || restricted_ca_db(hdb)) return ERROR_INVALID_HANDLE;
     ustr t, f, fn;
     if (!probe_wstr(table, t) || !probe_wstr(folder, f) || !probe_wstr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1340,7 +1347,7 @@ static WINAPI UINT tt_MsiDatabaseExportW(DWORD hdb, const WCHAR *table, const WC
 }
 static WINAPI UINT tt_MsiDatabaseExportA(DWORD hdb, const char *table, const char *folder, const char *file)
 {
-    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || restricted_ca_db(hdb)) return ERROR_INVALID_HANDLE;
     std::string t, f, fn;
     if (!probe_astr(table, t) || !probe_astr(folder, f) || !probe_astr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1349,7 +1356,7 @@ static WINAPI UINT tt_MsiDatabaseExportA(DWORD hdb, const char *table, const cha
 
 static WINAPI UINT tt_MsiDatabaseImportW(DWORD hdb, const WCHAR *folder, const WCHAR *file)
 {
-    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || restricted_ca_db(hdb)) return ERROR_INVALID_HANDLE;
     ustr f, fn;
     if (!probe_wstr(folder, f) || !probe_wstr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1357,7 +1364,7 @@ static WINAPI UINT tt_MsiDatabaseImportW(DWORD hdb, const WCHAR *folder, const W
 }
 static WINAPI UINT tt_MsiDatabaseImportA(DWORD hdb, const char *folder, const char *file)
 {
-    if (!get_obj<Database>(hdb, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || restricted_ca_db(hdb)) return ERROR_INVALID_HANDLE;
     std::string f, fn;
     if (!probe_astr(folder, f) || !probe_astr(file, fn))
         return ERROR_INVALID_PARAMETER;
@@ -1366,14 +1373,14 @@ static WINAPI UINT tt_MsiDatabaseImportA(DWORD hdb, const char *folder, const ch
 
 static WINAPI UINT tt_MsiDatabaseMergeW(DWORD hdb, DWORD hmerge, const WCHAR *err_table)
 {
-    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(hmerge, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(hmerge, O_DB) || restricted_ca_db(hdb) || restricted_ca_db(hmerge)) return ERROR_INVALID_HANDLE;
     ustr et;
     if (err_table && !probe_wstr(err_table, et)) return ERROR_INVALID_PARAMETER;
     return db_merge_impl(hdb, hmerge, err_table ? &et : nullptr);
 }
 static WINAPI UINT tt_MsiDatabaseMergeA(DWORD hdb, DWORD hmerge, const char *err_table)
 {
-    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(hmerge, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(hmerge, O_DB) || restricted_ca_db(hdb) || restricted_ca_db(hmerge)) return ERROR_INVALID_HANDLE;
     std::string et;
     if (err_table && !probe_astr(err_table, et)) return ERROR_INVALID_PARAMETER;
     ustr etw = err_table ? ansi_to_u16(et.c_str()) : ustr();
@@ -1382,14 +1389,14 @@ static WINAPI UINT tt_MsiDatabaseMergeA(DWORD hdb, DWORD hmerge, const char *err
 
 static WINAPI UINT tt_MsiDatabaseGenerateTransformW(DWORD hdb, DWORD href, const WCHAR *xform, int r1, int r2)
 {
-    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(href, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(href, O_DB) || restricted_ca_db(hdb) || restricted_ca_db(href)) return ERROR_INVALID_HANDLE;
     ustr x;
     if (xform && !probe_wstr(xform, x)) return ERROR_INVALID_PARAMETER;
     return db_generate_transform_impl(hdb, href, xform ? &x : nullptr, r1, r2);
 }
 static WINAPI UINT tt_MsiDatabaseGenerateTransformA(DWORD hdb, DWORD href, const char *xform, int r1, int r2)
 {
-    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(href, O_DB)) return ERROR_INVALID_HANDLE;
+    if (!get_obj<Database>(hdb, O_DB) || !get_obj<Database>(href, O_DB) || restricted_ca_db(hdb) || restricted_ca_db(href)) return ERROR_INVALID_HANDLE;
     std::string xa;
     if (xform && !probe_astr(xform, xa)) return ERROR_INVALID_PARAMETER;
     ustr x = xform ? ansi_to_u16(xa.c_str()) : ustr();
@@ -1399,14 +1406,21 @@ static WINAPI UINT tt_MsiDatabaseGenerateTransformA(DWORD hdb, DWORD href, const
 static WINAPI UINT tt_MsiCreateTransformSummaryInfoW(DWORD hdb, DWORD href, const WCHAR *xform, int err_conds, int val)
 {
     ustr x;
-    if (!probe_wstr(xform, x)) return ERROR_INVALID_PARAMETER;
+    if (!probe_wstr(xform, x) || x.empty()) return ERROR_INVALID_PARAMETER;
+    if (restricted_ca_db(hdb) || restricted_ca_db(href)) {
+        std::string up = unix_path(x);
+        struct stat st;
+        if (up.empty() || stat(up.c_str(), &st) != 0) return E_INSTALL_PACKAGE_OPEN_FAILED;
+        return ERROR_INVALID_HANDLE;
+    }
     return create_transform_suminfo_impl(hdb, href, x, err_conds, val);
 }
 static WINAPI UINT tt_MsiCreateTransformSummaryInfoA(DWORD hdb, DWORD href, const char *xform, int err_conds, int val)
 {
     std::string xa;
     if (!probe_astr(xform, xa)) return ERROR_INVALID_PARAMETER;
-    return create_transform_suminfo_impl(hdb, href, ansi_to_u16(xa.c_str()), err_conds, val);
+    ustr x = ansi_to_u16(xa.c_str());
+    return tt_MsiCreateTransformSummaryInfoW(hdb, href, wc(x), err_conds, val);
 }
 
 static WINAPI UINT tt_MsiEnableUIPreview(DWORD hdb, DWORD *ph_preview)
@@ -1414,7 +1428,7 @@ static WINAPI UINT tt_MsiEnableUIPreview(DWORD hdb, DWORD *ph_preview)
     if (!ph_preview || !tt_mem_writable(ph_preview, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     *ph_preview = 0;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
-    if (!db) return ERROR_INVALID_HANDLE;
+    if (!db || (in_custom_action() && db->pkg_props_cb)) return ERROR_INVALID_HANDLE;
     Ptr<Preview> pv(new (std::nothrow) Preview());
     if (!pv) return 14 /* ERROR_OUTOFMEMORY */;
     pv->db = db;

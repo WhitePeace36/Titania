@@ -139,6 +139,13 @@ UINT copy_out_a(const ustr &s, char *buf, DWORD *len)
     *len = n;
     return r;
 }
+UINT copy_out_a_rpc(const ustr &s, char *buf, DWORD *len, bool dbl)
+{
+    UINT r = copy_out_a(s, buf, len);
+    if (dbl && len && ((r == ERROR_SUCCESS && !buf) || r == ERROR_MORE_DATA))
+        *len = s.size() > 0x7FFFFFFFu ? 0xFFFFFFFFu : (DWORD)(s.size() * 2);
+    return r;
+}
 
 ustr Field::str() const
 {
@@ -614,7 +621,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     read_only = m == 0;
     if (m == 3 || m == 4) {   /* MSIDBOPEN_CREATE / CREATEDIRECT */
         codepage = 0;
-        strings.assign(1, ustr());
+        strings.assign(5, ustr());   /* 0: header; 1..4: reserved bootstrap slots (Win11 _StringPool layout) */
         str_ids.clear();
         suminfo = std::make_shared<SummaryInfo>();
         /* {000C1084-0000-0000-C000-000000000046}: an installer package */
@@ -700,12 +707,18 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
 
 Table *Database::table(const ustr &name)
 {
+    if (memory_only && (name == u"_Streams" || name == u"_Storages")) return nullptr;
     if (virtual_table(name)) {
         /* virtual tables, rebuilt on each use */
         auto t = std::make_unique<Table>();
         t->name = name;
         t->temporary = true;
-        if (name == u"_Property") {
+        if (name == u"#_FolderCache") {
+            t->cols = { { u"FolderId", T_VALID | T_STRING | T_KEY | 72 }, { u"FolderPath", T_VALID | T_STRING | 0 } };
+            auto r = std::make_shared<Row>();
+            r->v = { Field::of(ustr(u"WindowsFolder")), Field::of(ustr(u"C:\\windows\\")) };
+            t->rows.push_back(r);
+        } else if (name == u"_Property") {
             t->cols = { { u"Property", T_VALID | T_STRING | T_KEY | 72 }, { u"Value", T_VALID | T_STRING | T_LOCALIZABLE | 0 } };
             std::vector<std::pair<ustr, ustr>> kv;
             pkg_props_cb(kv);
@@ -728,6 +741,9 @@ Table *Database::table(const ustr &name)
             for (auto &n : names) { auto r = std::make_shared<Row>(); r->v = { Field::of(n) }; t->rows.push_back(r); }
             if (pkg_props_cb && std::find(names.begin(), names.end(), u"_Property") == names.end()) {
                 auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"_Property")) }; t->rows.push_back(r);
+            }
+            if (memory_only && std::find(names.begin(), names.end(), u"#_FolderCache") == names.end()) {
+                auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"#_FolderCache")) }; t->rows.push_back(r);
             }
         } else if (name == u"_Columns") {
             t->cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | 64 }, { u"Type", T_VALID | 2 } };
@@ -949,23 +965,12 @@ void Database::delete_storage(const ustr &name)
 
 UINT Database::commit()
 {
-    if (read_only) return ERROR_SUCCESS;
-    /* load every persistent table so its strings join the new pool; a virtual table (_Property
+    if (read_only || memory_only) return ERROR_SUCCESS;
+    /* load every persistent table so its strings join the live pool; a virtual table (_Property
        while a package is attached) is the package's live state, never persisted, and rebuilding
        it frees the build an earlier outs entry points at */
     for (auto &n : table_order) if (!virtual_table(n)) table(n);
-    std::unordered_map<ustr, uint32_t> ids;
-    ids.reserve(256);
-    std::vector<ustr> pool(1);
-    std::vector<uint32_t> refs(1);
-    auto sid = [&](const ustr &s) -> uint32_t {
-        if (s.empty()) return 0;
-        auto it = ids.find(s);
-        if (it != ids.end()) { refs[it->second]++; return it->second; }
-        uint32_t id = (uint32_t)pool.size();
-        ids[s] = id; pool.push_back(s); refs.push_back(1);
-        return id;
-    };
+    if (strings.empty()) strings.push_back(ustr());
     /* the persistent shape of each table */
     struct Out { ustr name; Table *t; std::vector<size_t> cols; };
     std::vector<Out> outs;
@@ -977,7 +982,15 @@ UINT Database::commit()
         for (size_t c = 0; c < t->cols.size(); c++) if (!(t->cols[c].type & T_TEMPORARY)) o.cols.push_back(c);
         outs.push_back(o);
     }
-    /* first pass: string ids (table names, column names, string values) */
+    /* first pass: persistent refcounts in the live string pool (preserving allocation order & temp holes) */
+    std::vector<uint32_t> refs(strings.size(), 0);
+    auto sid = [&](const ustr &s) -> uint32_t {
+        if (s.empty()) return 0;
+        uint32_t id = intern(s);
+        if (id >= refs.size()) refs.resize(id + 1, 0);
+        refs[id]++;
+        return id;
+    };
     for (auto &o : outs) sid(o.name);
     for (auto &o : outs) for (size_t c : o.cols) { sid(o.name); sid(o.t->cols[c].name); }
     for (auto &o : outs)
@@ -985,12 +998,14 @@ UINT Database::commit()
             if (r->temporary) continue;
             for (size_t c : o.cols) if (is_string(o.t->cols[c].type) && !is_binary(o.t->cols[c].type)) sid(r->v[c].str());
         }
-    bool lr = pool.size() > 0xFFFF;
+    size_t pool_end = strings.size();
+    while (pool_end > 1 && refs[pool_end - 1] == 0) pool_end--;
+    bool lr = pool_end > 0x10000;
     size_t ref = lr ? 3 : 2;
     auto put_ref = [&](std::vector<uint8_t> &b, uint32_t id) { b.push_back((uint8_t)id); b.push_back((uint8_t)(id >> 8)); if (ref == 3) b.push_back((uint8_t)(id >> 16)); };
     auto put16 = [](std::vector<uint8_t> &b, uint32_t v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); };
     auto put32 = [](std::vector<uint8_t> &b, uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (i * 8))); };
-    auto look = [&](const ustr &s) -> uint32_t { if (s.empty()) return 0; auto it = ids.find(s); return it == ids.end() ? 0 : it->second; };
+    auto look = [&](const ustr &s) -> uint32_t { if (s.empty()) return 0; auto it = str_ids.find(s); return it == str_ids.end() ? 0 : it->second; };
     std::vector<std::pair<ustr, std::vector<uint8_t>>> out;
     /* _Tables */
     { std::vector<uint8_t> b; for (auto &o : outs) put_ref(b, look(o.name)); out.push_back({ stream_encode(u"_Tables", true), b }); }
@@ -1009,7 +1024,8 @@ UINT Database::commit()
     }
     for (auto &o : outs) {
         std::vector<Row *> rows;
-        for (auto &r : o.t->rows) if (!r->temporary) rows.push_back(r.get());
+        /* Windows MSI stops writing a table's persistent rows at the first temporary row. */
+        for (auto &r : o.t->rows) { if (r->temporary) break; rows.push_back(r.get()); }
         if (rows.empty()) continue;
         std::vector<uint8_t> b;
         for (size_t c : o.cols) {
@@ -1028,8 +1044,9 @@ UINT Database::commit()
     {
         std::vector<uint8_t> p, d;
         put32(p, codepage | (lr ? 0x80000000u : 0));
-        for (size_t i = 1; i < pool.size(); i++) {
-            std::string e = cp_encode(pool[i], codepage);
+        for (size_t i = 1; i < pool_end; i++) {
+            if (refs[i] == 0) { put16(p, 0); put16(p, 0); continue; }
+            std::string e = cp_encode(strings[i], codepage);
             if (e.size() > 0xFFFF) { put16(p, 0); put16(p, refs[i] & 0xFFFF); put16(p, (uint32_t)e.size() & 0xFFFF); put16(p, (uint32_t)(e.size() >> 16)); }
             else { put16(p, (uint32_t)e.size()); put16(p, refs[i] & 0xFFFF); }
             d.insert(d.end(), e.begin(), e.end());

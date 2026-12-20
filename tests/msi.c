@@ -956,7 +956,7 @@ static void test_package(const char *pkg)
     char buf[512];
     DWORD n;
     INSTALLSTATE inst, act;
-    CHECKR(MsiOpenPackageA("C:\\no\\such.msi", &h), ERROR_INSTALL_PACKAGE_OPEN_FAILED);
+    CHECKR(MsiOpenPackageA("C:\\no\\such.msi", &h), ERROR_FILE_NOT_FOUND);
     CHECKR(MsiOpenPackageA(pkg, NULL), ERROR_INVALID_PARAMETER);
     CHECKR(MsiOpenPackageA(pkg, &h), 0);
     n = sizeof buf;
@@ -971,6 +971,7 @@ static void test_package(const char *pkg)
     n = sizeof buf;
     CHECKR(MsiGetPropertyA(h, "ProgramFiles64Folder", buf, &n), 0);
     CHECK(!_stricmp(buf, "C:\\Program Files\\"));
+    CHECKR(MsiDoActionA(h, "ResolveSource"), 0);
     n = sizeof buf;
     CHECKR(MsiGetPropertyA(h, "SourceDir", buf, &n), 0);
     CHECK(n > 0 && buf[n - 1] == '\\');
@@ -988,7 +989,13 @@ static void test_package(const char *pkg)
     CHECK(MsiEvaluateConditionA(h, "MYPROP << \"cha\" AND MYPROP >> \"ged\"") == MSICONDITION_TRUE);
     CHECK(MsiEvaluateConditionA(h, "VersionNT >= 501 AND NOT Unset") == MSICONDITION_TRUE);
     CHECK(MsiEvaluateConditionA(h, "Unset OR (1 AND 0)") == MSICONDITION_FALSE);
-    CHECK(MsiEvaluateConditionA(h, "VersionNT = \"603\"") == MSICONDITION_TRUE);   /* symbol vs literal: numbers convert */
+    {
+        char vnt_cond[64], vnt_val[32];
+        DWORD vnt_n = sizeof vnt_val;
+        CHECKR(MsiGetPropertyA(h, "VersionNT", vnt_val, &vnt_n), 0);
+        snprintf(vnt_cond, sizeof vnt_cond, "VersionNT = \"%s\"", vnt_val);
+        CHECK(MsiEvaluateConditionA(h, vnt_cond) == MSICONDITION_TRUE);   /* symbol vs literal: numbers convert */
+    }
     CHECK(MsiEvaluateConditionA(h, "MYPROP < 5") == MSICONDITION_FALSE);           /* non-number vs integer */
     CHECK(MsiEvaluateConditionA(h, "MYPROP <> 5") == MSICONDITION_TRUE);
     CHECK(MsiEvaluateConditionA(h, "1 XOR 1") == MSICONDITION_FALSE);
@@ -4400,6 +4407,14 @@ static void test_virtual_table_safety(void)
     CHECKR(sql(db, "CREATE TABLE `Ok` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
     CHECKR(sql(db, "CREATE TABLE `_Propertz` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
     CHECKR(sql(db, "CREATE TABLE `_Propertx` (`A` SHORT NOT NULL PRIMARY KEY `A`)"), 0);
+    {
+        MSIHANDLE si = 0;
+        CHECKR(MsiGetSummaryInformationA(db, NULL, 4, &si), 0);
+        CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_REVNUMBER, VT_LPSTR, 0, NULL, "{00000000-0000-4000-8000-000000004403}"), 0);
+        CHECKR(MsiSummaryInfoSetPropertyA(si, PIDSI_PAGECOUNT, VT_I4, 200, NULL, NULL), 0);
+        CHECKR(MsiSummaryInfoPersist(si), 0);
+        MsiCloseHandle(si);
+    }
     CHECKR(MsiDatabaseCommit(db), 0);
     MsiCloseHandle(db);
     CHECKR(patch_file(p, "_Propertz", "_Property"), 1);

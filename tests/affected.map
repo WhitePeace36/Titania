@@ -5089,3 +5089,12 @@ src/p3_nobuiltin_a.cpp    ^wave_1302_track1_safety_abi\b
 src/wevtapi.cpp           ^wave_1302_track1_safety_abi\b
 src/wer.cpp               ^wave_1302_track1_safety_abi\b
 src/console_output.cpp    ^wave_1302_track1_safety_abi\b
+
+# wave_1304: Win11 26100 MSI conformance burn-down
+tests/wave_1304_msi_conformance.c ^wave_1304_msi_conformance\b
+src/msi.h                 ^(msi|msi_patch|wave_1304_msi_conformance)\b
+src/msi_db.cpp            ^(msi|msi_patch|wave_1304_msi_conformance)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_1304_msi_conformance)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_1304_msi_conformance)\b
+src/msi_product.cpp       ^(msi|msi_patch|wave_1304_msi_conformance)\b
+src/msi_ext.cpp           ^(msi|msi_patch|wave_1304_msi_conformance)\b
