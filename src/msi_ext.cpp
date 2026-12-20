@@ -201,8 +201,8 @@ bool parse_idt_type(const std::string &spec, int &out_type)
     case 'l': t |= T_SHORT | T_STRING | T_LOCALIZABLE | (int)(w & 0xFF); break;
     case 'I': case 'J': t |= T_NULLABLE; /* fallthrough */
     case 'i': case 'j':
-        if (w != 2 && w != 4) return false;
-        t |= (w == 2 ? (T_SHORT | 2) : 4);
+        if (w != 0 && w != 1 && w != 2 && w != 4) return false;
+        t |= (w <= 2 ? (T_SHORT | 2) : 4);
         break;
     case 'V': case 'O': t |= T_NULLABLE; /* fallthrough */
     case 'v': case 'o':
@@ -1204,7 +1204,7 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
     std::string upath = unix_path(path);
     struct stat st;
     if (upath.empty() || stat(upath.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
-        return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+        return (HRESULT)0x80092003u; /* CRYPT_E_FILE_ERROR */
 
     typedef LONG (WINAPI *wvt_t)(HWND, const GUID *, void *);
     typedef void *(WINAPI *pd_t)(HANDLE);
@@ -1236,6 +1236,8 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
     wtd.dwStateAction = 1;       /* WTD_STATEACTION_VERIFY */
 
     LONG vr = pWVT(nullptr, &WVT_ACTION_GENERIC_VERIFY_V2, &wtd);
+    if (vr == (LONG)0x800B0003u /* TRUST_E_SUBJECT_FORM_UNKNOWN */)
+        vr = (LONG)0x8007065Bu /* HRESULT_FROM_WIN32(ERROR_FUNCTION_FAILED) */;
     const void *signer_cert = nullptr;
 
     if (wtd.hWVTStateData && pPD && pSgnr && pPCert) {

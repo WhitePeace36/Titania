@@ -357,6 +357,7 @@ static void test_patch_at_install(void)
         CHECK(!strcmp(code, PATCH1) && !strcmp(target, PRODUCT) && ctx == MSIINSTALLCONTEXT_MACHINE && sl == 0 && !sid[0]);
         CHECKR(MsiEnumPatchesExA(NULL, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_ALL, 0, code, target, &ctx, NULL, NULL), 0);
         CHECK(!strcmp(code, PATCH1));
+        CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_APPLIED, 0, code, target, &ctx, NULL, NULL), 0);
         CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_APPLIED, 1, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
         CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_USERUNMANAGED, MSIPATCHSTATE_APPLIED, 0, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
         CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_SUPERSEDED, 0, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
@@ -392,6 +393,8 @@ static void test_patch_at_install(void)
         CHECK(!strcmp(code, PATCH1));
         n = sizeof tr;
         CHECKR(MsiEnumPatchesA(PRODUCT, 1, code, tr, &n), ERROR_NO_MORE_ITEMS);
+        CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_ALL, 0, code, NULL, NULL, NULL, NULL), 0);
+        CHECK(!strcmp(code, PATCH1));
         CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_ALL, 1, code, NULL, NULL, NULL, NULL), ERROR_NO_MORE_ITEMS);
         n = sizeof local;
         CHECKR(MsiGetPatchInfoA(PATCH1, "LocalPackage", local, &n), 0);
@@ -632,6 +635,8 @@ static void test_patch_sequence(void)
     check_state(PATCH1, "4");
     check_state(PATCH5, "1");
     CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_OBSOLETED, 0, code, target, &ctx, NULL, NULL), 0);
+    CHECK(!strcmp(code, PATCH1));
+    CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_OBSOLETED | MSIPATCHSTATE_SUPERSEDED, 0, code, target, &ctx, NULL, NULL), 0);
     CHECK(!strcmp(code, PATCH1));
     CHECKR(MsiEnumPatchesExA(PRODUCT, NULL, MSIINSTALLCONTEXT_MACHINE, MSIPATCHSTATE_OBSOLETED | MSIPATCHSTATE_SUPERSEDED, 1, code, target, &ctx, NULL, NULL), ERROR_NO_MORE_ITEMS);
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);

@@ -5415,3 +5415,16 @@ src/dwrite_layout.cpp     ^(wave_1329_d2d1_dwrite_conformance|dwrite|dwrite2|dwr
 # wave_1322_vbscript_conformance: vbscript Win11 26100 conformance closure
 tests/wave_1322_vbscript_conformance.c ^wave_1322_vbscript_conformance\b
 src/p2_web_script_classes.cpp ^wave_1322_vbscript_conformance\b
+# wave_1331_msi_closure_conformance: Win11 26100 msi 298->0 closure + services Spooler STOP + FCI split
+tests/wave_1331_msi_closure_conformance.c ^wave_1331_msi_closure_conformance\b
+src/msi.h                 ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi_api.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi_db.cpp            ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi_ext.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi_package.cpp       ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi_product.cpp       ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/msi_rollback.cpp      ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/cab.h                 ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/cab.cpp               ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/cabinet.cpp           ^(msi|msi_patch|wave_1331_msi_closure_conformance)\b
+src/services.cpp          ^(services|wave_1331_msi_closure_conformance)\b

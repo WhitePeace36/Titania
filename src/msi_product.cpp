@@ -212,6 +212,51 @@ ustr encode_base85_guid(const ustr &gin)
     return o;
 }
 
+static const uint8_t MSI_DEC85[128] = {
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0x00,0xff,0xff,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0xff,
+    0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0xff,0xff,0xff,0x16,0xff,0x17,
+    0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,
+    0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0xff,0x34,0x35,0x36,
+    0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40,0x41,0x42,0x43,0x44,0x45,0x46,
+    0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,0x4f,0x50,0x51,0x52,0xff,0x53,0x54,0xff,
+};
+
+static bool decode_base85_guid_u16(const char16_t *s, ustr &out_guid)
+{
+    uint32_t words[4] = {};
+    for (int g = 0; g < 4; g++) {
+        uint64_t val = 0, base = 1;
+        for (int j = 0; j < 5; j++) {
+            char16_t ch = s[g * 5 + j];
+            if (ch >= 128) return false;
+            uint8_t d = MSI_DEC85[(uint8_t)ch];
+            if (d == 0xff) return false;
+            val += (uint64_t)d * base;
+            base *= 85;
+        }
+        if (val > 0xFFFFFFFFull) return false;
+        words[g] = (uint32_t)val;
+    }
+    uint8_t raw[16];
+    for (int g = 0; g < 4; g++) {
+        raw[g * 4 + 0] = (uint8_t)(words[g] & 0xFF);
+        raw[g * 4 + 1] = (uint8_t)((words[g] >> 8) & 0xFF);
+        raw[g * 4 + 2] = (uint8_t)((words[g] >> 16) & 0xFF);
+        raw[g * 4 + 3] = (uint8_t)((words[g] >> 24) & 0xFF);
+    }
+    uint32_t d1 = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+    uint16_t d2 = (uint16_t)(raw[4] | (raw[5] << 8));
+    uint16_t d3 = (uint16_t)(raw[6] | (raw[7] << 8));
+    char buf[48];
+    snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             d1, (unsigned)d2, (unsigned)d3,
+             raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
+    out_guid = S(buf);
+    return true;
+}
+
 /* canonical user SID from fingerprint.cpp (shared across security/WTS/ntdll/MSI) */
 ustr user_sid()
 {
@@ -251,6 +296,18 @@ bool product_registered(const ustr &code, bool *machine)
     if (sq.empty()) return false;
     for (bool m : { true, false })
         if (reg_key_exists(userdata_root(), props_key(m, sq))) { if (machine) *machine = m; return true; }
+    return false;
+}
+bool product_installed(const ustr &code, bool *machine)
+{
+    ustr sq = squash_guid(code);
+    if (sq.empty()) return false;
+    for (bool m : { true, false }) {
+        if (!reg_key_exists(userdata_root(), props_key(m, sq))) continue;
+        bool pub = reg_key_exists(root_of(m), products_key(m) + sq) ||
+                   (!m && reg_key_exists(reg_root(2), managed_products_key() + sq));
+        if (pub) { if (machine) *machine = m; return true; }
+    }
     return false;
 }
 /* a copy of a package under a new name in C:\\windows\\Installer ("" when it cannot be copied). Bug: the name
@@ -526,13 +583,49 @@ void register_component(Package *p, const Comp &c, const ustr &keypath, bool add
         if (reg_values(userdata_root(), key).empty()) reg_delete_tree(userdata_root(), key);
     }
 }
+static int query_feature_in_ctx(const ustr &sq, const ustr &sid, int ctx, const ustr &feature, bool *found_out = nullptr)
+{
+    if (found_out) *found_out = false;
+    bool machine = (ctx == 4);
+    HKEY_ proot = (ctx == 2) ? reg_root(1) : reg_root(2);
+    ustr fkey = (ctx == 1) ? managed_features_key(sid) + sq : features_key(machine) + sq;
+    ustr fv;
+    if (!reg_get_str(proot, fkey, feature, fv)) return IS_UNKNOWN;
+    if (found_out) *found_out = true;
+    if (!fv.empty() && (fv[0] == u'\x06' || fv[0] == u'\x02')) return IS_ABSENT;
+    ustr ud = userdata_for(sid, machine);
+    ustr udf;
+    if (!reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\Features", feature, udf))
+        return IS_ADVERTISED;
+    size_t sep = udf.find(u'\x02');
+    ustr comps_s = (sep == ustr::npos) ? udf : udf.substr(0, sep);
+    if (comps_s.empty()) {
+        ustr dummy;
+        bool has_pkg = reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\InstallProperties", u"LocalPackage", dummy) ||
+                       (!machine && reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\InstallProperties", u"ManagedLocalPackage", dummy));
+        return has_pkg ? IS_LOCAL : IS_ADVERTISED;
+    }
+    if (comps_s.size() < 20) return IS_BADCONFIG;
+    bool any_source = false;
+    for (size_t pos = 0; pos + 20 <= comps_s.size(); pos += 20) {
+        ustr cguid;
+        if (!decode_base85_guid_u16(comps_s.data() + pos, cguid)) return IS_ADVERTISED;
+        ustr csq = squash_guid(cguid);
+        ustr cval;
+        if (csq.empty() || !reg_get_str(userdata_root(), ud + u"Components\\" + csq, sq, cval) || cval.empty())
+            return IS_ADVERTISED;
+        if (is_source_comp_path(cval)) any_source = true;
+    }
+    return any_source ? IS_SOURCE : IS_LOCAL;
+}
 int feature_registered_state(const ustr &product, const ustr &feature)
 {
     bool m;
     if (!product_registered(product, &m)) return IS_UNKNOWN;
-    ustr v;
-    if (!reg_get_str(userdata_root(), userdata(m) + u"Products\\" + squash_guid(product) + u"\\Features", feature, v)) return IS_ABSENT;
-    return (!v.empty() && v[0] == u'\x02') ? IS_SOURCE : IS_LOCAL;
+    ustr sq = squash_guid(product);
+    int st = query_feature_in_ctx(sq, ustr(), m ? 4 : 2, feature);
+    if (!m && st == IS_UNKNOWN) st = query_feature_in_ctx(sq, ustr(), 1, feature);
+    return st == IS_UNKNOWN ? IS_ABSENT : st;
 }
 
 static DWORD version_dword(const ustr &v)
@@ -549,14 +642,29 @@ void register_user(Package *p)
     if (!valid_guid(pc)) return;
     ustr sq = squash_guid(pc);
     bool m = p->per_machine();
-    HKEY_ hklm = reg_root(2);
+    HKEY_ hklm = reg_root(2), hkcu = reg_root(1);
     MachineWrites mw(true);
     ustr key = props_key(m, sq);
-    static const char *const fields[][2] = { { "USERNAME", "RegOwner" }, { "COMPANYNAME", "RegCompany" }, { "ProductID", "ProductID" } };
-    for (auto &f : fields) {
-        ustr v = p->prop(S(f[0]));
-        if (!v.empty()) reg_set_str(hklm, key, S(f[1]), v, REG_VIEW64);
+    ustr owner = p->prop(u"USERNAME"), company = p->prop(u"COMPANYNAME"), pid = p->prop(u"ProductID");
+    bool have_owner = !owner.empty(), have_company = !company.empty();
+    if (!have_owner || !have_company) {
+        ustr uo, uc;
+        if (!have_owner && reg_get_str(hkcu, u"Software\\Microsoft\\MS Setup (ACME)\\User Info", u"DefName", uo)) { owner = uo; have_owner = true; }
+        if (!have_company && reg_get_str(hkcu, u"Software\\Microsoft\\MS Setup (ACME)\\User Info", u"DefCompany", uc)) { company = uc; have_company = true; }
     }
+    if (!have_owner || !have_company) {
+        ustr uo, uc;
+        if (!have_owner && reg_get_str(hklm, u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"RegisteredOwner", uo, REG_VIEW64)) { owner = uo; have_owner = true; }
+        if (!have_company && reg_get_str(hklm, u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"RegisteredOrganization", uc, REG_VIEW64)) { company = uc; have_company = true; }
+    }
+    if (!have_owner || !have_company) {
+        ustr uo, uc;
+        if (!have_owner && reg_get_str(hklm, u"Software\\Microsoft\\Windows\\CurrentVersion", u"RegisteredOwner", uo, REG_VIEW64)) { owner = uo; have_owner = true; }
+        if (!have_company && reg_get_str(hklm, u"Software\\Microsoft\\Windows\\CurrentVersion", u"RegisteredOrganization", uc, REG_VIEW64)) { company = uc; have_company = true; }
+    }
+    if (have_owner) reg_set_str(hklm, key, u"RegOwner", owner, REG_VIEW64);
+    if (have_company) reg_set_str(hklm, key, u"RegCompany", company, REG_VIEW64);
+    if (!pid.empty()) reg_set_str(hklm, key, u"ProductID", pid, REG_VIEW64);
 }
 
 void register_product(Package *p)
@@ -649,9 +757,14 @@ void publish_features(Package *p)
     ustr fk = features_key(m) + sq, ufk = userdata(m) + u"Products\\" + sq + u"\\Features";
     for (auto &kv : p->features) {
         const Feature &f = kv.second;
-        int st = (f.action == IS_LOCAL || f.action == IS_SOURCE) ? f.action
-            : (f.action == IS_UNKNOWN && (f.installed == IS_LOCAL || f.installed == IS_SOURCE)) ? f.installed : IS_ABSENT;
-        if (st == IS_LOCAL || st == IS_SOURCE) {
+        if (f.level <= 0) {
+            reg_delete_value(root, fk, kv.first);
+            reg_delete_value(hklm, ufk, kv.first);
+            continue;
+        }
+        int st = (f.action == IS_LOCAL || f.action == IS_SOURCE || f.action == IS_ADVERTISED) ? f.action
+            : (f.action == IS_UNKNOWN && (f.installed == IS_LOCAL || f.installed == IS_SOURCE || f.installed == IS_ADVERTISED)) ? f.installed : IS_ABSENT;
+        if (st == IS_LOCAL || st == IS_SOURCE || st == IS_ADVERTISED) {
             reg_set_str(root, fk, kv.first, f.parent);
             ustr enc;
             for (const auto &ckv : p->comps) {
@@ -660,12 +773,17 @@ void publish_features(Package *p)
                 bool in_f = false;
                 for (const auto &fn : c.features) if (fn == kv.first) { in_f = true; break; }
                 if (!in_f) continue;
+                if (st != IS_ADVERTISED && c.action != IS_LOCAL && c.action != IS_SOURCE &&
+                    !(c.action == IS_UNKNOWN && (c.installed == IS_LOCAL || c.installed == IS_SOURCE)))
+                    continue;
                 ustr b85 = encode_base85_guid(c.id);
                 if (!b85.empty()) enc += b85;
             }
-            if (st == IS_SOURCE) enc = ustr(u"\x02") + enc;
             reg_set_str(hklm, ufk, kv.first, enc);
-        } else { reg_delete_value(root, fk, kv.first); reg_delete_value(hklm, ufk, kv.first); }
+        } else {
+            reg_set_str(root, fk, kv.first, ustr(u"\x06") + f.parent);
+            reg_delete_value(hklm, ufk, kv.first);
+        }
     }
 }
 
@@ -691,6 +809,47 @@ void publish_product(Package *p)
     reg_set_dword(root, pk, u"AuthorizedLUAApp", 0);
     { const char16_t cl[] = u":\0"; reg_set(root, pk, u"Clients", 7, cl, sizeof cl); }
     if (!p->prop(u"ARPPRODUCTICON").empty()) reg_set_str(root, pk, u"ProductIcon", u"C:\\windows\\Installer\\" + pc + u"\\" + p->prop(u"ARPPRODUCTICON"));
+    /* extract Icon table rows to %APPDATA%\Microsoft\Installer\<ProductCode>\ (per-user) or %WINDIR%\Installer\<ProductCode>\ (machine) */
+    if (p->db && p->db->has_table(u"Icon")) {
+        std::vector<Ptr<Record>> irows;
+        if (!p->db->run(u"SELECT `Name` FROM `Icon`", nullptr, &irows) && !irows.empty()) {
+            auto add_bs = [](ustr s) { if (!s.empty() && s.back() != u'\\' && s.back() != u'/') s += u'\\'; return s; };
+            ustr root_dir = m ? p->prop(u"WindowsFolder") : p->prop(u"AppDataFolder");
+            if (m && root_dir.empty()) root_dir = u"C:\\windows\\";
+            ustr base = root_dir.empty() ? ustr() : (add_bs(root_dir) + (m ? u"Installer\\" : u"Microsoft\\Installer\\") + pc + u"\\");
+            if (base.size() >= 3 && (base[0] == u'C' || base[0] == u'c') && base[1] == u':' && base[2] == u'\\') {
+                for (size_t pos = 3; pos < base.size(); pos++) {
+                    if (base[pos] == u'\\') {
+                        ustr sub = base.substr(0, pos);
+                        api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(sub), nullptr);
+                    }
+                }
+                for (auto &ir : irows) {
+                    ustr iname = ir->str(1);
+                    if (iname.empty() || iname == u"." || iname == u".." || iname.find_first_of(u"\\/:*?\"<>|") != ustr::npos) continue;
+                    std::shared_ptr<Blob> blob;
+                    {
+                        tt::ScopedLock dl(p->db->lock);
+                        blob = p->db->stream(u"Icon." + iname);
+                    }
+                    if (!blob) continue;
+                    std::string up = unix_path(base + iname);
+                    if (up.empty()) continue;
+                    int fd = open(up.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+                    if (fd >= 0) {
+                        size_t done = 0;
+                        while (done < blob->data.size()) {
+                            ssize_t w = write(fd, blob->data.data() + done, blob->data.size() - done);
+                            if (w < 0 && errno == EINTR) continue;
+                            if (w <= 0) break;
+                            done += (size_t)w;
+                        }
+                        close(fd);
+                    }
+                }
+            }
+        }
+    }
     ustr srcdir = p->prop(u"SourceDir"), pkgname;
     if (srcdir.empty() && !p->package_path.empty()) {
         size_t s = p->package_path.find_last_of(u'\\');
@@ -917,6 +1076,25 @@ void unregister_product(Package *p)
     /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
     if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false) && !rb_file(local))
         api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+    /* remove published Icon cache directory for this ProductCode */
+    {
+        auto add_bs = [](ustr s) { if (!s.empty() && s.back() != u'\\' && s.back() != u'/') s += u'\\'; return s; };
+        ustr root_dir = m ? p->prop(u"WindowsFolder") : p->prop(u"AppDataFolder");
+        if (m && root_dir.empty()) root_dir = u"C:\\windows\\";
+        ustr base = root_dir.empty() ? ustr() : (add_bs(root_dir) + (m ? u"Installer\\" : u"Microsoft\\Installer\\") + pc);
+        std::string ub = base.empty() ? std::string() : unix_path(base);
+        if (!ub.empty()) {
+            if (DIR *dh = opendir(ub.c_str())) {
+                while (struct dirent *de = readdir(dh)) {
+                    if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+                    std::string cf = ub + "/" + de->d_name;
+                    unlink(cf.c_str());
+                }
+                closedir(dh);
+                rmdir(ub.c_str());
+            }
+        }
+    }
     std::string icons = unix_path(u"C:\\windows\\Installer\\" + pc);
     if (!icons.empty()) {
         if (DIR *d = opendir(icons.c_str())) {
@@ -966,7 +1144,11 @@ static bool product_in_ctx(const ustr &sq, const ustr &sid, int ctx, bool *has_p
     bool key_exists = reg_key_exists(userdata_root(), pkey);
     bool hp = key_exists && has_installed_props(pkey);
     if (has_props_out) *has_props_out = key_exists;
-    if (ctx == 1) return hp || reg_key_exists(reg_root(2), managed_products_key(sid) + sq);
+    if (ctx == 1) {
+        ustr mlp;
+        bool has_mlp = key_exists && reg_get_str(userdata_root(), pkey, u"ManagedLocalPackage", mlp);
+        return has_mlp || reg_key_exists(reg_root(2), managed_products_key(sid) + sq);
+    }
     if (ctx == 2) {
         bool foreign_sid = !sid.empty() && !ieq(sid, user_sid());
         bool hk = !foreign_sid && reg_key_exists(reg_root(1), products_key(false) + sq);
@@ -976,10 +1158,10 @@ static bool product_in_ctx(const ustr &sq, const ustr &sid, int ctx, bool *has_p
 }
 
 /* MsiGetProductInfo attributes */
-static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_ctx = 0, const ustr &sid = ustr())
+static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_ctx = 0, const ustr &sid = ustr(), ustr *raw_bad_out = nullptr)
 {
     if (!valid_guid(code)) return ERROR_INVALID_PARAMETER;
-    if (attr.empty()) return ERROR_INVALID_PARAMETER;
+    if (attr.empty()) return force_ctx ? ERROR_INVALID_PARAMETER : (UINT)E_UNKNOWN_PROPERTY;
     ustr sq = squash_guid(code);
     bool found = false, has_props = false;
     int matched_ctx = 0;
@@ -1026,12 +1208,45 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
     for (auto &a : from_products)
         if (attr == S(a[0])) {
             if (!reg_key_exists(prod_root, prod_key)) return E_UNKNOWN_PRODUCT;
+            if (attr == u"PackageCode") {
+                HKEY_ hk = nullptr;
+                if (!api<open_t>("advapi32", "RegOpenKeyExW")(prod_root, wc(prod_key), 0, 0x20019 | REG_VIEW64, &hk)) {
+                    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+                    DWORD tp = 0, sz = 0;
+                    if (!api<q_t>("advapi32", "RegQueryValueExW")(hk, wc(u"PackageCode"), nullptr, &tp, nullptr, &sz)) {
+                        if (tp == 4 /* REG_DWORD */ && sz == 4) {
+                            DWORD dv = 0;
+                            api<q_t>("advapi32", "RegQueryValueExW")(hk, wc(u"PackageCode"), nullptr, &tp, (BYTE *)&dv, &sz);
+                            v = itos((long long)dv);
+                            close_key(hk);
+                            return ERROR_SUCCESS;
+                        }
+                        if (tp == 1 || tp == 2) {
+                            std::vector<uint8_t> d(sz + 4, 0);
+                            if (!api<q_t>("advapi32", "RegQueryValueExW")(hk, wc(u"PackageCode"), nullptr, &tp, d.data(), &sz)) {
+                                ustr raw = wz((const WCHAR *)d.data());
+                                close_key(hk);
+                                if (raw.empty()) { v.clear(); return ERROR_SUCCESS; }
+                                ustr u = unsquash_guid(raw);
+                                if (u.empty()) {
+                                    if (raw_bad_out) *raw_bad_out = raw;
+                                    return E_BAD_CONFIGURATION;
+                                }
+                                v = u;
+                                return ERROR_SUCCESS;
+                            }
+                        }
+                    }
+                    close_key(hk);
+                }
+                v.clear();
+                return ERROR_SUCCESS;
+            }
             reg_get_str(prod_root, prod_key, S(a[1]), v);
-            if (attr == u"PackageCode") v = unsquash_guid(v);
             return ERROR_SUCCESS;
         }
     if (attr == u"PackageName") {
-        if (!reg_key_exists(prod_root, prod_key)) return E_UNKNOWN_PRODUCT;
+        if (!reg_key_exists(prod_root, prod_key + u"\\SourceList")) return E_UNKNOWN_PRODUCT;
         reg_get_str(prod_root, prod_key + u"\\SourceList", u"PackageName", v);
         return ERROR_SUCCESS;
     }
@@ -1132,7 +1347,19 @@ static WINAPI UINT tt_MsiEnableLogA(DWORD mode, const char *path, DWORD attrs) {
 
 static UINT install_product(const ustr &path, const ustr &cmdline)
 {
-    if (path.empty()) return ERROR_INVALID_PARAMETER;
+    if (path.empty()) return 3 /* ERROR_PATH_NOT_FOUND */;
+    /* Windows MSI rejects relative package paths containing parent traversal ("..\\...") */
+    bool is_abs = (path.size() >= 2 && path[1] == u':') || (!path.empty() && (path[0] == u'\\' || path[0] == u'/'));
+    if (!is_abs) {
+        size_t pos = 0;
+        while (pos < path.size()) {
+            size_t sep = path.find_first_of(u"\\/", pos);
+            ustr seg = (sep == ustr::npos) ? path.substr(pos) : path.substr(pos, sep - pos);
+            if (seg == u"..") return 2 /* ERROR_FILE_NOT_FOUND */;
+            if (sep == ustr::npos) break;
+            pos = sep + 1;
+        }
+    }
     return install_package(path, cmdline);
 }
 static WINAPI UINT tt_MsiInstallProductW(const WCHAR *path, const WCHAR *cl) { if (!path) return ERROR_INVALID_PARAMETER; return install_product(wz(path), wz(cl)); }
@@ -1140,7 +1367,7 @@ static WINAPI UINT tt_MsiInstallProductA(const char *path, const char *cl) { if 
 
 static UINT configure_product(const ustr &code, int level, int state, const ustr &cl)
 {
-    if (!valid_guid(code)) return ERROR_INVALID_PARAMETER;
+    if (!valid_guid(code)) return code.size() == 38 ? (UINT)E_UNKNOWN_PRODUCT : ERROR_INVALID_PARAMETER;
     UINT err;
     ustr pkg = product_maintenance_package(code, err);
     if (pkg.empty()) return log_failure(err, code);
@@ -1203,7 +1430,7 @@ static WINAPI UINT tt_MsiOpenProductW(const WCHAR *code, DWORD *ph)
     if (!probe_wstr(code, cw) || !ph || !tt_mem_writable(ph, sizeof(DWORD)) || !valid_guid(cw)) return ERROR_INVALID_PARAMETER;
     UINT err;
     ustr pkg = product_maintenance_package(cw, err);
-    if (pkg.empty()) return err;
+    if (pkg.empty()) return err == E_INSTALL_SOURCE_ABSENT ? (UINT)E_UNKNOWN_PRODUCT : err;
     return api<UINT (WINAPI *)(const WCHAR *, DWORD *)>("msi", "MsiOpenPackageW")(wc(pkg), ph);
 }
 static WINAPI UINT tt_MsiOpenProductA(const char *code, DWORD *ph)
@@ -1232,8 +1459,10 @@ static WINAPI UINT tt_MsiGetProductInfoW(const WCHAR *code, const WCHAR *attr, W
     if (!probe_wstr(code, cw) || !probe_wstr(attr, aw)) return ERROR_INVALID_PARAMETER;
     if (buf && !len) return ERROR_INVALID_PARAMETER;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    ustr v;
-    UINT r = product_info(cw, aw, v);
+    ustr v, raw_bad;
+    UINT r = product_info(cw, aw, v, 0, ustr(), &raw_bad);
+    if (r == E_BAD_CONFIGURATION && !raw_bad.empty() && buf && len && *len > raw_bad.size() && tt_mem_writable(buf, (raw_bad.size() + 1) * 2))
+        memcpy(buf, raw_bad.c_str(), (raw_bad.size() + 1) * 2);
     if (r) return r;
     if (buf && len && *len <= v.size()) { *len = (DWORD)v.size(); return ERROR_MORE_DATA; }
     return copy_out_w(v, buf, len);
@@ -1244,8 +1473,12 @@ static WINAPI UINT tt_MsiGetProductInfoA(const char *code, const char *attr, cha
     if (!probe_astr(code, ca) || !probe_astr(attr, aa)) return ERROR_INVALID_PARAMETER;
     if (buf && !len) return ERROR_INVALID_PARAMETER;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    ustr v;
-    UINT r = product_info(ansi_to_u16(ca.c_str()), ansi_to_u16(aa.c_str()), v);
+    ustr v, raw_bad;
+    UINT r = product_info(ansi_to_u16(ca.c_str()), ansi_to_u16(aa.c_str()), v, 0, ustr(), &raw_bad);
+    if (r == E_BAD_CONFIGURATION && !raw_bad.empty() && buf && len) {
+        std::string rb = u16_to_ansi(raw_bad);
+        if (*len > rb.size() && tt_mem_writable(buf, rb.size() + 1)) memcpy(buf, rb.c_str(), rb.size() + 1);
+    }
     if (r) return r;
     std::string a = u16_to_ansi(v);
     if (buf && len && *len <= a.size()) { *len = (DWORD)a.size(); return ERROR_MORE_DATA; }
@@ -1305,37 +1538,65 @@ static WINAPI UINT tt_MsiEnumProductsA(DWORD idx, char *buf)
 }
 static WINAPI UINT tt_MsiEnumProductsExW(const WCHAR *code, const WCHAR *sid, DWORD ctx, DWORD idx, WCHAR *out, int *octx, WCHAR *osid, DWORD *sidlen)
 {
+    ustr cw, sw;
+    if (code && !probe_wstr(code, cw)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_wstr(sid, sw)) return ERROR_INVALID_PARAMETER;
     if (!ctx || (ctx & ~7u) || (osid && !sidlen)) return ERROR_INVALID_PARAMETER;
-    if (code && !valid_guid(wz(code))) return ERROR_INVALID_PARAMETER;
-    ustr cw = code ? wz(code) : ustr();
+    if (code && !valid_guid(cw)) return ERROR_INVALID_PARAMETER;
+    if (out && !tt_mem_writable(out, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256) * sizeof(WCHAR)))
+        return ERROR_INVALID_PARAMETER;
+    bool all_users = ieq(sw, u"S-1-1-0");
+    ustr target_sid = (sw.empty() || all_users) ? user_sid() : sw;
+    struct ProdEx { ustr code, sid; int ctx; };
     thread_local uint64_t cache_gen = 0;
     thread_local DWORD cache_ctx = 0;
-    thread_local ustr cache_code;
-    thread_local std::vector<std::pair<ustr, bool>> list;
+    thread_local ustr cache_code, cache_sid;
+    thread_local std::vector<ProdEx> list;
     uint64_t g1 = tt_reg_generation();
-    if (!cache_gen || cache_gen != g1 || cache_ctx != ctx || cache_code != cw) {
-        std::vector<std::pair<ustr, bool>> fresh;
-        for (const auto &p : all_products_cached()) {
-            if (code && !ieq(p.first, cw)) continue;
-            if (p.second ? !(ctx & 4) : !(ctx & 2)) continue;
-            fresh.push_back(p);
+    if (!cache_gen || cache_gen != g1 || cache_ctx != ctx || cache_code != cw || cache_sid != sw) {
+        std::vector<ProdEx> fresh;
+        auto add_from = [&](HKEY_ root, const ustr &base, int c, const ustr &psid) {
+            for (auto &sq : reg_subkeys(root, base)) {
+                ustr pc = unsquash_guid(sq);
+                if (pc.empty()) continue;
+                if (!cw.empty() && !ieq(pc, cw)) continue;
+                fresh.push_back({ std::move(pc), psid, c });
+            }
+        };
+        if (ctx & 4 /* MACHINE */) add_from(reg_root(2), products_key(true), 4, ustr());
+        if (ctx & 1 /* USERMANAGED */) add_from(reg_root(2), managed_products_key(target_sid), 1, target_sid);
+        if (ctx & 2 /* USERUNMANAGED */) {
+            if (ieq(target_sid, user_sid()))
+                add_from(reg_root(1), products_key(false), 2, target_sid);
         }
         uint64_t g2 = tt_reg_generation();
         list = std::move(fresh);
-        cache_ctx = ctx; cache_code = cw;
+        cache_ctx = ctx; cache_code = cw; cache_sid = sw;
         cache_gen = (g1 == g2) ? g1 : 0;
     }
     if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
-    if (out) memcpy(out, list[idx].first.c_str(), 39 * 2);
-    if (octx) *octx = list[idx].second ? 4 : 2;
-    if (sidlen) return copy_out_w(list[idx].second ? ustr() : user_sid(), osid, sidlen);
+    if (out) memcpy(out, list[idx].code.c_str(), 39 * 2);
+    if (octx) *octx = list[idx].ctx;
+    if (sidlen) return copy_out_w(list[idx].sid, osid, sidlen);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumProductsExA(const char *code, const char *sid, DWORD ctx, DWORD idx, char *out, int *octx, char *osid, DWORD *sidlen)
 {
-    ustr c = ansi_to_u16(code);
-    WCHAR o[39]; WCHAR s[256]; DWORD sl = 256;
-    UINT r = tt_MsiEnumProductsExW(code ? wc(c) : nullptr, nullptr, ctx, idx, o, octx, s, &sl);
+    std::string ca, sa;
+    if (code && !probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_astr(sid, sa)) return ERROR_INVALID_PARAMETER;
+    if (osid && !sidlen) return ERROR_INVALID_PARAMETER;
+    if (out && !tt_mem_writable(out, 39)) return ERROR_INVALID_PARAMETER;
+    if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256)))
+        return ERROR_INVALID_PARAMETER;
+    ustr c = code ? ansi_to_u16(ca.c_str()) : ustr(), s_in = sid ? ansi_to_u16(sa.c_str()) : ustr();
+    WCHAR o[39] = {}; WCHAR s[256] = {}; DWORD sl = 256;
+    UINT r = tt_MsiEnumProductsExW(code ? wc(c) : nullptr, sid ? wc(s_in) : nullptr, ctx, idx, o, octx, sidlen ? s : nullptr, sidlen ? &sl : nullptr);
     if (r) return r;
     if (out) { std::string a = u8(wz(o)); memcpy(out, a.c_str(), 39); }
     if (sidlen) return copy_out_a(wz(s), osid, sidlen);
@@ -1442,16 +1703,22 @@ static int component_path_ctx(const ustr &product, const ustr &comp, const ustr 
 }
 static WINAPI int tt_MsiGetComponentPathExW(const WCHAR *product, const WCHAR *comp, const WCHAR *sid, int ctx, WCHAR *buf, DWORD *len)
 {
-    ustr pw, cw, sw;
-    if (!probe_wstr(comp, cw) || !valid_guid(cw)) return IS_INVALIDARG;
-    if (product && (!probe_wstr(product, pw) || !valid_guid(pw))) return IS_INVALIDARG;
-    if (sid && !probe_wstr(sid, sw)) return IS_INVALIDARG;
-    if (!ctx || (ctx & ~7) || (ctx == 4 && !sw.empty())) return IS_INVALIDARG;
     if (buf && !len) return IS_INVALIDARG;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return IS_INVALIDARG;
+    ustr pw, cw, sw;
+    if (!product || !probe_wstr(product, pw) || !valid_guid(pw) || !probe_wstr(comp, cw) || !valid_guid(cw)) {
+        if (len && buf) *len = 0;
+        return IS_INVALIDARG;
+    }
+    if (sid && !probe_wstr(sid, sw)) { if (len && buf) *len = 0; return IS_INVALIDARG; }
+    if (!ctx || (ctx & ~7) || (ctx == 4 && !sw.empty())) { if (len && buf) *len = 0; return IS_INVALIDARG; }
     ustr p;
     int s = component_path_ctx(pw, cw, sw, ctx, p);
     if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) {
+        if (!buf && len) {
+            *len = (DWORD)p.size();
+            return -3 /* INSTALLSTATE_MOREDATA */;
+        }
         UINT cr = copy_out_w(p, buf, len);
         if (cr == ERROR_MORE_DATA) return -3;
         if (cr != ERROR_SUCCESS) return IS_INVALIDARG;
@@ -1462,25 +1729,40 @@ static WINAPI int tt_MsiGetComponentPathExW(const WCHAR *product, const WCHAR *c
 }
 static WINAPI int tt_MsiGetComponentPathExA(const char *product, const char *comp, const char *sid, int ctx, char *buf, DWORD *len)
 {
-    std::string pa, ca, sa;
-    if (!probe_astr(comp, ca)) return IS_INVALIDARG;
-    if (product && !probe_astr(product, pa)) return IS_INVALIDARG;
-    if (sid && !probe_astr(sid, sa)) return IS_INVALIDARG;
-    ustr pw = product ? ansi_to_u16(pa.c_str()) : ustr();
-    ustr cw = ansi_to_u16(ca.c_str());
-    ustr sw = sid ? ansi_to_u16(sa.c_str()) : ustr();
-    if ((product && !valid_guid(pw)) || !valid_guid(cw)) return IS_INVALIDARG;
-    if (!ctx || (ctx & ~7) || (ctx == 4 && !sw.empty())) return IS_INVALIDARG;
     if (buf && !len) return IS_INVALIDARG;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return IS_INVALIDARG;
+    std::string pa, ca, sa;
+    if (!product || !probe_astr(product, pa) || !probe_astr(comp, ca)) {
+        if (len && buf) *len = 0;
+        return IS_INVALIDARG;
+    }
+    if (sid && !probe_astr(sid, sa)) { if (len && buf) *len = 0; return IS_INVALIDARG; }
+    ustr pw = ansi_to_u16(pa.c_str());
+    ustr cw = ansi_to_u16(ca.c_str());
+    ustr sw = sid ? ansi_to_u16(sa.c_str()) : ustr();
+    if (!valid_guid(pw) || !valid_guid(cw) || !ctx || (ctx & ~7) || (ctx == 4 && !sw.empty())) {
+        if (len && buf) *len = 0;
+        return IS_INVALIDARG;
+    }
     ustr p;
     int s = component_path_ctx(pw, cw, sw, ctx, p);
     if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) {
+        if (!buf && len) {
+            *len = (DWORD)(p.size() * 2);
+            return -3 /* INSTALLSTATE_MOREDATA */;
+        }
+        if (buf && len) {
+            std::string a = u16_to_ansi(p);
+            if (*len <= a.size()) {
+                *len = (DWORD)(p.size() * 2);
+                return -3 /* INSTALLSTATE_MOREDATA */;
+            }
+        }
         UINT cr = copy_out_a(p, buf, len);
         if (cr == ERROR_MORE_DATA) return -3;
         if (cr != ERROR_SUCCESS) return IS_INVALIDARG;
     } else if (len) {
-        *len = 0;
+        *len = buf ? 0 : (*len * 2);
     }
     return s;
 }
@@ -1516,26 +1798,11 @@ static int feature_state(const ustr &product, const ustr &feature)
     tt_set_last_error(ERROR_SUCCESS);
     if (feature.empty()) return IS_UNKNOWN;
     ustr sq = squash_guid(product);
-    bool m = false;
-    bool reg = product_registered(product, &m);
-    ustr v;
-    if (reg) {
-        ustr dummy;
-        bool has_pkg = reg_get_str(userdata_root(), props_key(m, sq), u"LocalPackage", dummy) ||
-                       (!m && reg_get_str(userdata_root(), props_key(m, sq), u"ManagedLocalPackage", dummy));
-        if (has_pkg && (reg_get_str(root_of(m), features_key(m) + sq, feature, v) ||
-                        (!m && reg_get_str(userdata_root(), managed_features_key() + sq, feature, v))))
-            return IS_LOCAL;
+    for (int ctx : { 2, 1, 4 }) {
+        bool found = false;
+        int st = query_feature_in_ctx(sq, ustr(), ctx, feature, &found);
+        if (found) return st;
     }
-    for (bool mm : { false, true }) {
-        ustr udf;
-        if (reg_get_str(userdata_root(), userdata(mm) + u"Products\\" + sq + u"\\Features", feature, udf)) {
-            if (!udf.empty() && udf.size() < 20) return -6 /* INSTALLSTATE_BADCONFIG */;
-            return IS_ADVERTISED;
-        }
-        if (reg_get_str(root_of(mm), features_key(mm) + sq, feature, v)) return IS_ADVERTISED;
-    }
-    if (reg_get_str(userdata_root(), managed_features_key() + sq, feature, v)) return IS_ADVERTISED;
     return IS_UNKNOWN;
 }
 static WINAPI int tt_MsiQueryFeatureStateW(const WCHAR *product, const WCHAR *feature)
@@ -1616,20 +1883,15 @@ static UINT query_feature_state_ex_impl(const ustr &product, const ustr &sid, in
     if (ctx != 1 && ctx != 2 && ctx != 4) return ERROR_INVALID_PARAMETER;
     if (ctx == 4 && !sid.empty()) return ERROR_INVALID_PARAMETER;
     if (state && !tt_mem_writable(state, sizeof(int))) return ERROR_INVALID_PARAMETER;
-    bool machine = (ctx == 4);
+    if (ctx == 1 || ctx == 2) tt_set_last_error(ERROR_SUCCESS);
     ustr sq = squash_guid(product);
-    HKEY_ proot = (ctx == 2) ? reg_root(1) : reg_root(2);
-    ustr fkey = (ctx == 1) ? managed_features_key(sid) + sq : features_key(machine) + sq;
-    ustr ud = userdata_for(sid, machine);
     if (!product_in_ctx(sq, sid, ctx)) return E_UNKNOWN_PRODUCT;
-    ustr fv;
-    if (!reg_get_str(proot, fkey, feature, fv)) {
+    bool found = false;
+    int st = query_feature_in_ctx(sq, sid, ctx, feature, &found);
+    if (!found) {
         if (state) *state = IS_UNKNOWN;
         return E_UNKNOWN_FEATURE;
     }
-    int st = IS_ADVERTISED;
-    if (reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\Features", feature, fv))
-        st = (!fv.empty() && fv[0] == u'\x02') ? IS_SOURCE : IS_LOCAL;
     if (state) *state = st;
     return ERROR_SUCCESS;
 }
@@ -1658,6 +1920,11 @@ static UINT query_component_state_impl(const ustr &product, const ustr &sid, int
     ustr ud = userdata_for(sid, machine);
     if (!product_in_ctx(sq, sid, ctx)) return E_UNKNOWN_PRODUCT;
     *state = IS_UNKNOWN;
+    if (ctx == 1) {
+        ustr mlp;
+        if (!reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\InstallProperties", u"ManagedLocalPackage", mlp))
+            return E_UNKNOWN_COMPONENT;
+    }
     ustr val;
     if (!reg_get_str(userdata_root(), ud + u"Components\\" + sc, sq, val))
         return E_UNKNOWN_COMPONENT;
@@ -1717,15 +1984,29 @@ static WINAPI UINT tt_MsiEnumFeaturesW(const WCHAR *product, DWORD idx, WCHAR *f
     if (!probe_wstr(product, pw) || !feature || !valid_guid(pw)) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(feature, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     if (parent && !tt_mem_writable(parent, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
-    bool m;
-    if (!product_registered(pw, &m)) return E_UNKNOWN_PRODUCT;
-    auto vals = reg_values(root_of(m), features_key(m) + squash_guid(pw));
+    ustr sq = squash_guid(pw);
+    HKEY_ froot = nullptr;
+    ustr fkey;
+    if (reg_key_exists(reg_root(1), features_key(false) + sq)) { froot = reg_root(1); fkey = features_key(false) + sq; }
+    else if (reg_key_exists(reg_root(2), managed_features_key() + sq)) { froot = reg_root(2); fkey = managed_features_key() + sq; }
+    else if (reg_key_exists(reg_root(2), features_key(true) + sq)) { froot = reg_root(2); fkey = features_key(true) + sq; }
+    else {
+        bool m = false;
+        if (!product_registered(pw, &m) &&
+            !reg_key_exists(reg_root(1), products_key(false) + sq) &&
+            !reg_key_exists(reg_root(2), managed_products_key() + sq) &&
+            !reg_key_exists(reg_root(2), products_key(true) + sq))
+            return E_UNKNOWN_PRODUCT;
+        return ERROR_NO_MORE_ITEMS;
+    }
+    auto vals = reg_values(froot, fkey);
     if (idx >= vals.size()) return ERROR_NO_MORE_ITEMS;
     ustr f = vals[idx].substr(0, 38);
     memcpy(feature, f.c_str(), (f.size() + 1) * 2);
     if (parent) {
         ustr pv;
-        reg_get_str(root_of(m), features_key(m) + squash_guid(pw), vals[idx], pv);
+        reg_get_str(froot, fkey, vals[idx], pv);
+        if (!pv.empty() && pv[0] == u'\x02') pv.erase(pv.begin());
         pv = pv.substr(0, 38);
         memcpy(parent, pv.c_str(), (pv.size() + 1) * 2);
     }
@@ -1844,14 +2125,20 @@ static WINAPI UINT tt_MsiEnumClientsW(const WCHAR *comp, DWORD idx, WCHAR *buf)
     ustr cw;
     if (!probe_wstr(comp, cw) || !buf || !valid_guid(cw) || !tt_mem_writable(buf, 39 * sizeof(WCHAR)))
         return ERROR_INVALID_PARAMETER;
-    std::vector<ustr> all;
     ustr sc = squash_guid(cw);
+    thread_local int64_t last_idx = -1;
+    thread_local ustr last_sc;
+    if (idx > 0 && (last_idx < 0 || last_sc != sc || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
+    std::vector<ustr> all;
     for (bool m : { true, false }) {
         ustr key = userdata(m) + u"Components\\" + sc;
         for (auto &v : reg_values(userdata_root(), key)) { ustr p = unsquash_guid(v); if (!p.empty()) all.push_back(p); }
     }
-    if (all.empty()) return idx == 0 ? E_UNKNOWN_COMPONENT : ERROR_INVALID_PARAMETER;
-    if (idx >= all.size()) return ERROR_NO_MORE_ITEMS;
+    if (all.empty()) { last_idx = -1; return idx == 0 ? E_UNKNOWN_COMPONENT : ERROR_INVALID_PARAMETER; }
+    if (idx > all.size()) { last_idx = -1; return ERROR_INVALID_PARAMETER; }
+    if (idx == all.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
+    last_idx = (int64_t)idx;
+    last_sc = sc;
     memcpy(buf, all[idx].c_str(), 39 * 2);
     return ERROR_SUCCESS;
 }
@@ -1983,8 +2270,28 @@ static WINAPI UINT tt_MsiGetProductCodeW(const WCHAR *comp, WCHAR *buf)
     ustr cw;
     if (!probe_wstr(comp, cw) || !buf || !valid_guid(cw)) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(buf, 39 * 2)) return ERROR_INVALID_PARAMETER;
-    UINT r = tt_MsiEnumClientsW(wc(cw), 0, buf);
-    return r == ERROR_NO_MORE_ITEMS ? E_UNKNOWN_COMPONENT : r;
+    ustr sc = squash_guid(cw);
+    std::vector<ustr> clients;
+    for (bool m : { false, true }) {
+        ustr key = userdata(m) + u"Components\\" + sc;
+        for (auto &v : reg_values(userdata_root(), key)) {
+            ustr p = unsquash_guid(v);
+            if (!p.empty()) clients.push_back(p);
+        }
+    }
+    if (clients.empty()) return E_UNKNOWN_COMPONENT;
+    auto is_prod_key = [](const ustr &pc) {
+        ustr sq = squash_guid(pc);
+        return reg_key_exists(reg_root(2), managed_products_key() + sq) ||
+               reg_key_exists(reg_root(1), products_key(false) + sq) ||
+               reg_key_exists(reg_root(2), products_key(true) + sq);
+    };
+    const ustr *best = &clients[0];
+    for (const auto &pc : clients) {
+        if (is_prod_key(pc)) { best = &pc; break; }
+    }
+    memcpy(buf, best->c_str(), 39 * 2);
+    return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetProductCodeA(const char *comp, char *buf)
 {
@@ -2020,15 +2327,31 @@ static WINAPI UINT tt_MsiIsProductElevatedA(const char *code, BOOL *elevated)
 static int get_user_info_impl(const ustr &code, bool wide, void *user, DWORD *ulen, void *org, DWORD *olen, void *serial, DWORD *slen)
 {
     if (!valid_guid(code)) return -2;   /* USERINFOSTATE_INVALIDARG */
+    ustr sq = squash_guid(code);
     bool m = false;
-    if (!product_registered(code, &m)) return -1;   /* USERINFOSTATE_UNKNOWN */
-    ustr pk = props_key(m, squash_guid(code));
+    bool reg = product_registered(code, &m);
+    if (!reg) {
+        if (reg_key_exists(reg_root(2), managed_products_key() + sq) ||
+            reg_key_exists(reg_root(1), products_key(false) + sq)) {
+            m = false;
+        } else if (reg_key_exists(reg_root(2), products_key(true) + sq)) {
+            m = true;
+        } else {
+            return -1;   /* USERINFOSTATE_UNKNOWN */
+        }
+    }
+    ustr pk = props_key(m, sq);
+    if (!reg_key_exists(userdata_root(), pk)) return 0;   /* USERINFOSTATE_ABSENT */
     ustr u, o, s;
     bool has_u = reg_get_str(userdata_root(), pk, u"RegOwner", u);
     bool has_o = reg_get_str(userdata_root(), pk, u"RegCompany", o);
     bool has_s = reg_get_str(userdata_root(), pk, u"ProductID", s);
     (void)has_o;
     auto put = [&](const ustr &val, void *buf, DWORD *len) -> UINT {
+        if (buf && len) {
+            size_t need = wide ? val.size() : u16_to_ansi(val).size();
+            if (*len <= need) { *len = (DWORD)need; return ERROR_MORE_DATA; }
+        }
         return wide ? copy_out_w(val, (WCHAR *)buf, len) : copy_out_a(val, (char *)buf, len);
     };
     if (user && ulen && !has_u) {
@@ -2093,10 +2416,12 @@ static WINAPI UINT tt_MsiCollectUserInfoA(const char *code)
 
 static UINT file_version(const ustr &path, ustr *ver, ustr *lang)
 {
+    DWORD attrs = api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(wc(path));
+    if (attrs == 0xFFFFFFFF && path.find_first_of(u"\\/:") == ustr::npos) return ERROR_FILE_NOT_FOUND;
     DWORD h = 0;
     /* builtin system DLLs (no file in the prefix) have synthesised version resources */
     DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD *)>("version", "GetFileVersionInfoSizeW")(wc(path), &h);
-    if (!n && api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(wc(path)) == 0xFFFFFFFF) return ERROR_FILE_NOT_FOUND;
+    if (!n && attrs == 0xFFFFFFFF) return ERROR_FILE_NOT_FOUND;
     if (!n) return 1006;   /* ERROR_FILE_INVALID: no version resource */
     std::vector<uint8_t> b(n);
     if (!api<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, void *)>("version", "GetFileVersionInfoW")(wc(path), 0, n, b.data())) return 1006;
@@ -2163,6 +2488,14 @@ static WINAPI UINT tt_MsiGetFileHashW(const WCHAR *path, DWORD opts, MSIFILEHASH
     if (total == 0) memset(h->data, 0, 16);
     else memcpy(h->data, md, 16);
     return ERROR_SUCCESS;
+}
+bool msi::file_md5_words(const ustr &path, DWORD out[4])
+{
+    MSIFILEHASHINFO_ h = {};
+    h.size = sizeof(h);
+    if (tt_MsiGetFileHashW(wc(path), 0, &h) != ERROR_SUCCESS) return false;
+    memcpy(out, h.data, sizeof(h.data));
+    return true;
 }
 static WINAPI UINT tt_MsiGetFileHashA(const char *path, DWORD opts, MSIFILEHASHINFO_ *h)
 {
@@ -3119,7 +3452,10 @@ static UINT patch_info_ex(const ustr &patch, const ustr &code, const ustr *sid, 
     ustr key = ud + u"Products\\" + sq + u"\\Patches\\" + sp;
     ustr pkey = ud + u"Patches\\" + sp;
     if (!reg_key_exists(userdata_root(), key) || !reg_key_exists(userdata_root(), pkey)) return E_UNKNOWN_PATCH;
-    if (prop == u"Transforms") reg_get_str(ctx == 1 ? reg_root(2) : root_of(m), (ctx == 1 ? managed_products_key(sid ? *sid : ustr()) : products_key(m)) + sq + u"\\Patches", sp, v);
+    if (prop == u"Transforms") {
+        if (!reg_get_str(ctx == 1 ? reg_root(2) : root_of(m), (ctx == 1 ? managed_products_key(sid ? *sid : ustr()) : products_key(m)) + sq + u"\\Patches", sp, v))
+            return E_UNKNOWN_PATCH;
+    }
     else if (prop == u"LocalPackage") {
         reg_get_str(userdata_root(), pkey, ctx == 1 ? u"ManagedLocalPackage" : u"LocalPackage", v);
     } else if (prop == u"InstallDate") reg_get_str(userdata_root(), key, u"Installed", v);
@@ -3203,6 +3539,17 @@ static UINT enum_patches_ex(const ustr *code, const ustr *sid, DWORD ctx, DWORD 
     if (!ctx || ctx > 7 || ((ctx & 4) && sid) || (sid && ieq(*sid, u"S-1-5-18"))) return ERROR_INVALID_PARAMETER;
     if (!filter || filter > 15) return ERROR_INVALID_PARAMETER;
     ustr target_sid = (!sid || ieq(*sid, u"S-1-1-0")) ? user_sid() : *sid;
+    struct PatchEnumKey {
+        ustr code, sid;
+        DWORD ctx = 0, filter = 0;
+        bool operator!=(const PatchEnumKey &o) const {
+            return ctx != o.ctx || filter != o.filter || !ieq(code, o.code) || !ieq(sid, o.sid);
+        }
+    };
+    PatchEnumKey key{ code ? *code : ustr(), target_sid, ctx, filter };
+    thread_local int64_t last_idx = -1;
+    thread_local PatchEnumKey last_key;
+    if (idx > 0 && (last_idx < 0 || key != last_key || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
     std::vector<PatchRef> all;
     auto collect_prod = [&](HKEY_ prod_root, const ustr &prod_base, HKEY_ ud_root, const ustr &ud_base, int c, const ustr &psid) -> UINT {
         std::vector<ustr> prods;
@@ -3224,7 +3571,12 @@ static UINT enum_patches_ex(const ustr *code, const ustr *sid, DWORD ctx, DWORD 
                 if (reg_key_exists(ud_root, pkey)) {
                     ustr st;
                     state = 0;
-                    if (reg_get_str(ud_root, pkey, u"State", st)) stoi_strict(st, state);
+                    if (!reg_get_str(ud_root, pkey, u"State", st) || !stoi_strict(st, state)) {
+                        if (filter == 1) continue;
+                        return E_BAD_CONFIGURATION;
+                    }
+                } else if (c == 2 && !reg_key_exists(ud_root, ud_base + u"Patches\\" + sp)) {
+                    continue;
                 }
                 if (!(state & (int)filter)) continue;
                 all.push_back({ unsquash_guid(sp), pcode, psid, c });
@@ -3246,14 +3598,25 @@ static UINT enum_patches_ex(const ustr *code, const ustr *sid, DWORD ctx, DWORD 
         UINT r = collect_prod(root_of(true), products_key(true), root_of(true), userdata(true), 4, ustr());
         if (r) return r;
     }
-    if (idx >= all.size()) return ERROR_NO_MORE_ITEMS;
+    if (idx > all.size()) { last_idx = -1; return ERROR_INVALID_PARAMETER; }
+    if (idx == all.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
+    last_idx = (int64_t)idx;
+    last_key = std::move(key);
     out = all[idx];
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumPatchesExW(const WCHAR *code, const WCHAR *sid, DWORD ctx, DWORD filter, DWORD idx, WCHAR *patch, WCHAR *target, int *octx, WCHAR *osid, DWORD *sidlen)
 {
+    ustr c, s;
+    if (code && !probe_wstr(code, c)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_wstr(sid, s)) return ERROR_INVALID_PARAMETER;
     if (osid && !sidlen) return ERROR_INVALID_PARAMETER;
-    ustr c = wz(code), s = wz(sid);
+    if (patch && !tt_mem_writable(patch, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    if (target && !tt_mem_writable(target, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256) * sizeof(WCHAR)))
+        return ERROR_INVALID_PARAMETER;
     PatchRef pr;
     UINT r = enum_patches_ex(code ? &c : nullptr, sid ? &s : nullptr, ctx, filter, idx, pr);
     if (r) return r;
@@ -3265,8 +3628,17 @@ static WINAPI UINT tt_MsiEnumPatchesExW(const WCHAR *code, const WCHAR *sid, DWO
 }
 static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD ctx, DWORD filter, DWORD idx, char *patch, char *target, int *octx, char *osid, DWORD *sidlen)
 {
+    std::string ca, sa;
+    if (code && !probe_astr(code, ca)) return ERROR_INVALID_PARAMETER;
+    if (sid && !probe_astr(sid, sa)) return ERROR_INVALID_PARAMETER;
     if (osid && !sidlen) return ERROR_INVALID_PARAMETER;
-    ustr c = ansi_to_u16(code), s = ansi_to_u16(sid);
+    if (patch && !tt_mem_writable(patch, 39)) return ERROR_INVALID_PARAMETER;
+    if (target && !tt_mem_writable(target, 39)) return ERROR_INVALID_PARAMETER;
+    if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256)))
+        return ERROR_INVALID_PARAMETER;
+    ustr c = code ? ansi_to_u16(ca.c_str()) : ustr(), s = sid ? ansi_to_u16(sa.c_str()) : ustr();
     PatchRef pr;
     UINT r = enum_patches_ex(code ? &c : nullptr, sid ? &s : nullptr, ctx, filter, idx, pr);
     if (r) return r;
@@ -3277,10 +3649,15 @@ static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD
         std::string s8 = u8(pr.sid);
         if (!osid) { *sidlen = (DWORD)(s8.size() * 2); return ERROR_SUCCESS; }
         if (*sidlen <= s8.size()) {
-            if (*sidlen > 0) { memcpy(osid, s8.data(), *sidlen - 1); osid[*sidlen - 1] = 0; }
+            if (*sidlen > 0) {
+                if (!tt_mem_writable(osid, *sidlen)) return ERROR_INVALID_PARAMETER;
+                memcpy(osid, s8.data(), *sidlen - 1);
+                osid[*sidlen - 1] = 0;
+            }
             *sidlen = (DWORD)(s8.size() * 2);
             return ERROR_MORE_DATA;
         }
+        if (!tt_mem_writable(osid, s8.size() + 1)) return ERROR_INVALID_PARAMETER;
         memcpy(osid, s8.c_str(), s8.size() + 1);
         *sidlen = (DWORD)s8.size();
     }
@@ -3304,9 +3681,22 @@ static UINT enum_patches(const ustr &code, DWORD idx, ustr &patch, ustr &transfo
         proot = reg_root(2);
         pbase = managed_products_key() + sq;
     }
-    std::vector<ustr> list;
-    if (UINT r = read_patches_multi_sz(proot, pbase + u"\\Patches", list)) return r;
-    if (list.empty()) list = registered_patch_list(m, sq);
+    std::vector<ustr> raw_list, list;
+    if (UINT r = read_patches_multi_sz(proot, pbase + u"\\Patches", raw_list)) return r;
+    bool is_user_unmanaged = (!m && proot == reg_root(1));
+    ustr ud = userdata(m);
+    for (const auto &sp : raw_list) {
+        ustr pkey = ud + u"Products\\" + sq + u"\\Patches\\" + sp;
+        if (reg_key_exists(userdata_root(), pkey)) {
+            ustr st;
+            int sv = 0;
+            if (!reg_get_str(userdata_root(), pkey, u"State", st) || !stoi_strict(st, sv) || sv != 1)
+                continue;
+        } else if (is_user_unmanaged && !reg_key_exists(userdata_root(), ud + u"Patches\\" + sp)) {
+            continue;
+        }
+        list.push_back(sp);
+    }
     if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
     patch = unsquash_guid(list[idx]);
     if (patch.empty()) return E_BAD_CONFIGURATION;
@@ -3457,51 +3847,6 @@ static WINAPI UINT tt_MsiRemovePatchesA(const char *list, const char *product, i
     return remove_patches(list ? &l : nullptr, product ? &p : nullptr, type, ansi_to_u16(props));
 }
 /* ------------------------------------------------------------------ Darwin descriptor / .lnk shortcut target */
-
-static const uint8_t MSI_DEC85[128] = {
-    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
-    0xff,0x00,0xff,0xff,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0xff,
-    0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0xff,0xff,0xff,0x16,0xff,0x17,
-    0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,
-    0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0xff,0x34,0x35,0x36,
-    0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40,0x41,0x42,0x43,0x44,0x45,0x46,
-    0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,0x4f,0x50,0x51,0x52,0xff,0x53,0x54,0xff,
-};
-
-static bool decode_base85_guid_u16(const char16_t *s, ustr &out_guid)
-{
-    uint32_t words[4] = {};
-    for (int g = 0; g < 4; g++) {
-        uint64_t val = 0, base = 1;
-        for (int j = 0; j < 5; j++) {
-            char16_t ch = s[g * 5 + j];
-            if (ch >= 128) return false;
-            uint8_t d = MSI_DEC85[(uint8_t)ch];
-            if (d == 0xff) return false;
-            val += (uint64_t)d * base;
-            base *= 85;
-        }
-        if (val > 0xFFFFFFFFull) return false;
-        words[g] = (uint32_t)val;
-    }
-    uint8_t raw[16];
-    for (int g = 0; g < 4; g++) {
-        raw[g * 4 + 0] = (uint8_t)(words[g] & 0xFF);
-        raw[g * 4 + 1] = (uint8_t)((words[g] >> 8) & 0xFF);
-        raw[g * 4 + 2] = (uint8_t)((words[g] >> 16) & 0xFF);
-        raw[g * 4 + 3] = (uint8_t)((words[g] >> 24) & 0xFF);
-    }
-    uint32_t d1 = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
-    uint16_t d2 = (uint16_t)(raw[4] | (raw[5] << 8));
-    uint16_t d3 = (uint16_t)(raw[6] | (raw[7] << 8));
-    char buf[48];
-    snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             d1, (unsigned)d2, (unsigned)d3,
-             raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
-    out_guid = S(buf);
-    return true;
-}
 
 static bool decompose_darwin_descriptor(const ustr &desc, ustr &prod, ustr &feat, ustr &comp)
 {
@@ -3940,7 +4285,8 @@ static UINT provide_qualified_component_impl(const ustr &comp, const ustr &qual,
             }
         }
     }
-    if (!key_found || descriptors.empty()) return E_INDEX_ABSENT;
+    if (!key_found) return E_UNKNOWN_COMPONENT;
+    if (descriptors.empty()) return E_INDEX_ABSENT;
     bool matched_prod = false;
     UINT last_err = E_INDEX_ABSENT;
     for (const ustr &d : descriptors) {
@@ -3949,11 +4295,22 @@ static UINT provide_qualified_component_impl(const ustr &comp, const ustr &qual,
         if (!decompose_darwin_descriptor_ex(d, p, f, c, ulen)) continue;
         if (!product.empty() && !ieq(p, product)) continue;
         matched_prod = true;
-        ustr target_comp = c.empty() ? comp : c;
         if (f.empty()) {
             WCHAR first_f[39] = {};
             if (tt_MsiEnumFeaturesW(wc(p), 0, first_f, nullptr) == ERROR_SUCCESS) f = wz(first_f);
         }
+        ustr target_comp = c;
+        if (target_comp.empty() && !f.empty()) {
+            ustr psq = squash_guid(p);
+            for (bool m : { true, false }) {
+                ustr udf;
+                if (reg_get_str(userdata_root(), userdata(m) + u"Products\\" + psq + u"\\Features", f, udf) && udf.size() >= 20) {
+                    ustr decoded;
+                    if (decode_base85_guid_u16(udf.data(), decoded)) { target_comp = decoded; break; }
+                }
+            }
+        }
+        if (target_comp.empty()) target_comp = comp;
         if (!f.empty()) {
             UINT r = provide_component_impl(p, f, target_comp, mode, out_path);
             if (r == ERROR_SUCCESS) return ERROR_SUCCESS;

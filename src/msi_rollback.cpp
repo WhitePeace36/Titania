@@ -344,12 +344,15 @@ void rb_commit(Journal &j, Package *owner)
 
 Package::~Package()
 {
+    for (void *th : async_threads) api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")(th);
+    async_threads.clear();
     if (db) {
         tt::ScopedLock l(db->lock);
         if (db->pkg_props_owner == this) { db->pkg_props_owner = nullptr; db->pkg_props_cb = nullptr; }
     }
     rb.parent = nullptr;
     clear(rb);
+    if (ui_initialized) send_ui_terminate();
 }
 
 }  // namespace msi

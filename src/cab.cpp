@@ -103,6 +103,92 @@ bool tt_cab::open()
         if (!read_sz(*this, off, f.name)) { error = "truncated file name"; return false; }
         if (!(f.attribs & 0x80 /* _A_NAME_IS_UTF */)) f.name = latin1_to_utf8(f.name);
     }
+    folder_segs.clear();
+    folder_segs.resize(folders.size());
+    for (size_t i = 0; i < folders.size(); i++)
+        folder_segs[i].push_back({ this, folders[i].data_off, folders[i].ndata });
+    return true;
+}
+
+bool tt_cab::open_chain(const std::function<bool(const std::string &, tt_cab &)> &open_next)
+{
+    if (!(flags & 2 /* cfhdrNEXT_CABINET */)) return true;
+    /* remap CONTINUED_TO_NEXT files in the head cabinet to its last folder */
+    if (!folders.empty()) {
+        uint16_t last_f = (uint16_t)(folders.size() - 1);
+        for (auto &f : files)
+            if (f.folder == 0xFFFE) f.folder = last_f;
+    }
+    const tt_cab *prev = this;
+    for (int hops = 0; hops < 64 && (prev->flags & 2 /* cfhdrNEXT_CABINET */); hops++) {
+        std::unique_ptr<tt_cab> nc(new (std::nothrow) tt_cab());
+        if (!nc) { error = "out of memory"; return false; }
+        if (!open_next(prev->next_cab, *nc)) {
+            error = nc->error.empty() ? ("cannot open continuation cabinet " + prev->next_cab) : nc->error;
+            return false;
+        }
+        if (!nc->open()) { error = nc->error; return false; }
+        if (!(nc->flags & 1 /* cfhdrPREV_CABINET */) || nc->set_id != prev->set_id ||
+            nc->index != (uint16_t)(prev->index + 1) || nc->folders.empty()) {
+            error = "invalid continuation cabinet " + prev->next_cab;
+            return false;
+        }
+        bool cont_folder = false;
+        for (const auto &nf : nc->files) {
+            if (nf.folder == 0xFFFD || nf.folder == 0xFFFF ||
+                ((nf.folder == 0 || nf.folder == 0xFFFE) && nf.offset > 0)) {
+                cont_folder = true;
+                break;
+            }
+        }
+        size_t base_folder = folders.size();
+        if (cont_folder && !folders.empty()) {
+            if (nc->folders[0].comp != folders.back().comp) {
+                error = "continuation folder compression mismatch";
+                return false;
+            }
+            if (folders.size() + (nc->folders.size() - 1) > 0xFFFCu) {
+                error = "too many cabinet folders";
+                return false;
+            }
+            base_folder = folders.size() - 1;
+            folder_segs.back().push_back({ nc.get(), nc->folders[0].data_off, nc->folders[0].ndata });
+            for (size_t j = 1; j < nc->folders.size(); j++) {
+                folders.push_back(nc->folders[j]);
+                folder_segs.push_back({ { nc.get(), nc->folders[j].data_off, nc->folders[j].ndata } });
+            }
+        } else {
+            if (folders.size() + nc->folders.size() > 0xFFFCu) {
+                error = "too many cabinet folders";
+                return false;
+            }
+            for (size_t j = 0; j < nc->folders.size(); j++) {
+                folders.push_back(nc->folders[j]);
+                folder_segs.push_back({ { nc.get(), nc->folders[j].data_off, nc->folders[j].ndata } });
+            }
+        }
+        for (const auto &nf : nc->files) {
+            if (nf.folder == 0xFFFD || nf.folder == 0xFFFF) continue;   /* already present in prev */
+            tt_cab_file copy = nf;
+            if (copy.folder == 0xFFFE) {
+                if (folders.empty()) { error = "invalid continuation folder"; return false; }
+                copy.folder = (uint16_t)(folders.size() - 1);
+            } else {
+                if (copy.folder >= nc->folders.size() || base_folder + copy.folder > 0xFFFCu) {
+                    error = "invalid file folder index in continuation cabinet";
+                    return false;
+                }
+                copy.folder = (uint16_t)(base_folder + copy.folder);
+            }
+            files.push_back(std::move(copy));
+        }
+        prev = nc.get();
+        chain.push_back(std::move(nc));
+    }
+    if (prev->flags & 2 /* cfhdrNEXT_CABINET */) {
+        error = "cabinet chain too long";
+        return false;
+    }
     return true;
 }
 
@@ -137,55 +223,74 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
         z_stream zs = {};
         bool zinit = false;
         std::vector<uint8_t> hist;   /* MSZIP history: the last 32 KiB of output */
-        std::vector<uint8_t> in, outb(32768 + 6144);
-        uint64_t off = fo.data_off, pos = 0;   /* pos: folder offset of the next output byte */
-        size_t next = 0;                         /* first file of list not yet finished */
+        std::vector<uint8_t> in, split_in, outb(32768 + 6144);
+        uint64_t pos = 0;            /* pos: folder offset of the next output byte */
+        size_t next = 0;             /* first file of list not yet finished */
         std::vector<bool> done(list.size());
-        for (uint16_t b = 0; b < fo.ndata && ok && next < list.size() && pos < need_end; b++) {
-            uint8_t dh[8];
-            if (!this->read(off, dh, 8)) { error = "truncated data block"; ok = false; break; }
-            uint16_t clen = rd16(dh + 4), ulen = rd16(dh + 6);
-            off += 8 + res_data;
-            if (!ulen) { error = "data block continues in the next cabinet (not supported)"; ok = false; break; }
-            in.resize(clen);
-            if (!this->read(off, in.data(), clen)) { error = "truncated data block"; ok = false; break; }
-            off += clen;
-            const uint8_t *data;
-            if (type == 0) {
-                if (clen != ulen) { error = "bad stored block"; ok = false; break; }
-                data = in.data();
-            } else if (type == 3) {
-                if (ulen > 32768 || !lzx.frame(in.data(), clen, outb.data(), ulen)) { error = "corrupt LZX block"; ok = false; break; }
-                data = outb.data();
-            } else {
-                if (clen < 2 || in[0] != 'C' || in[1] != 'K') { error = "bad MSZIP block signature"; ok = false; break; }
-                if (!zinit) { if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { error = "zlib"; ok = false; break; } zinit = true; }
-                else inflateReset(&zs);
-                if (!hist.empty()) inflateSetDictionary(&zs, hist.data(), (uInt)hist.size());
-                zs.next_in = in.data() + 2; zs.avail_in = clen - 2;
-                zs.next_out = outb.data(); zs.avail_out = (uInt)outb.size();
-                int r = inflate(&zs, Z_FINISH);
-                if ((r != Z_STREAM_END && r != Z_OK && r != Z_BUF_ERROR) || outb.size() - zs.avail_out != ulen) { error = "corrupt MSZIP block"; ok = false; break; }
-                data = outb.data();
-                if (ulen >= 32768) hist.assign(data + ulen - 32768, data + ulen);
-                else {
-                    hist.insert(hist.end(), data, data + ulen);
-                    if (hist.size() > 32768) hist.erase(hist.begin(), hist.end() - 32768);
+        const auto &segs = fi < folder_segs.size() ? folder_segs[fi] : std::vector<segment>{ { this, fo.data_off, fo.ndata } };
+        for (size_t si = 0; si < segs.size() && ok && next < list.size() && pos < need_end; si++) {
+            const tt_cab *scab = segs[si].cab;
+            uint64_t off = segs[si].data_off;
+            for (uint16_t b = 0; b < segs[si].ndata && ok && next < list.size() && pos < need_end; b++) {
+                uint8_t dh[8];
+                if (!scab->read(off, dh, 8)) { error = "truncated data block"; ok = false; break; }
+                uint16_t clen = rd16(dh + 4), ulen = rd16(dh + 6);
+                off += 8 + scab->res_data;
+                in.resize(clen);
+                if (clen && !scab->read(off, in.data(), clen)) { error = "truncated data block"; ok = false; break; }
+                off += clen;
+                if (!ulen) {
+                    if (si + 1 >= segs.size()) { error = "data block continues in the next cabinet (not supported)"; ok = false; break; }
+                    if (split_in.size() + clen > 65535u) { error = "split data block too large"; ok = false; break; }
+                    split_in.insert(split_in.end(), in.begin(), in.end());
+                    continue;
                 }
+                const uint8_t *in_ptr = in.data();
+                size_t in_len = clen;
+                if (!split_in.empty()) {
+                    if (split_in.size() + clen > 65535u) { error = "split data block too large"; ok = false; break; }
+                    split_in.insert(split_in.end(), in.begin(), in.end());
+                    in_ptr = split_in.data();
+                    in_len = split_in.size();
+                }
+                const uint8_t *data;
+                if (type == 0) {
+                    if (in_len != ulen) { error = "bad stored block"; ok = false; break; }
+                    data = in_ptr;
+                } else if (type == 3) {
+                    if (ulen > 32768 || !lzx.frame(in_ptr, in_len, outb.data(), ulen)) { error = "corrupt LZX block"; ok = false; break; }
+                    data = outb.data();
+                } else {
+                    if (in_len < 2 || in_ptr[0] != 'C' || in_ptr[1] != 'K') { error = "bad MSZIP block signature"; ok = false; break; }
+                    if (!zinit) { if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { error = "zlib"; ok = false; break; } zinit = true; }
+                    else inflateReset(&zs);
+                    if (!hist.empty()) inflateSetDictionary(&zs, hist.data(), (uInt)hist.size());
+                    zs.next_in = const_cast<Bytef *>(in_ptr + 2); zs.avail_in = (uInt)(in_len - 2);
+                    zs.next_out = outb.data(); zs.avail_out = (uInt)outb.size();
+                    int r = inflate(&zs, Z_FINISH);
+                    if ((r != Z_STREAM_END && r != Z_OK && r != Z_BUF_ERROR) || outb.size() - zs.avail_out != ulen) { error = "corrupt MSZIP block"; ok = false; break; }
+                    data = outb.data();
+                    if (ulen >= 32768) hist.assign(data + ulen - 32768, data + ulen);
+                    else {
+                        hist.insert(hist.end(), data, data + ulen);
+                        if (hist.size() > 32768) hist.erase(hist.begin(), hist.end() - 32768);
+                    }
+                }
+                split_in.clear();
+                /* route [pos, pos + ulen) to the files that overlap it */
+                uint64_t bend = pos + ulen;
+                for (size_t k = next; k < list.size() && ok; k++) {
+                    if (done[k]) continue;
+                    const tt_cab_file &f = files[list[k]];
+                    uint64_t fs = f.offset, fe = fs + f.size;
+                    if (fs > bend || (fs == bend && f.size)) break;
+                    uint64_t a = std::max(fs, pos), e = std::min(fe, bend);
+                    if (e > a) ok = out(list[k], data + (a - pos), (size_t)(e - a), false);
+                    if (ok && fe <= bend) { ok = out(list[k], nullptr, 0, true); done[k] = true; }
+                }
+                while (next < list.size() && done[next]) next++;
+                pos = bend;
             }
-            /* route [pos, pos + ulen) to the files that overlap it */
-            uint64_t bend = pos + ulen;
-            for (size_t k = next; k < list.size() && ok; k++) {
-                if (done[k]) continue;
-                const tt_cab_file &f = files[list[k]];
-                uint64_t fs = f.offset, fe = fs + f.size;
-                if (fs > bend || (fs == bend && f.size)) break;
-                uint64_t a = std::max(fs, pos), e = std::min(fe, bend);
-                if (e > a) ok = out(list[k], data + (a - pos), (size_t)(e - a), false);
-                if (ok && fe <= bend) { ok = out(list[k], nullptr, 0, true); done[k] = true; }
-            }
-            while (next < list.size() && done[next]) next++;
-            pos = bend;
         }
         if (zinit) inflateEnd(&zs);
         /* zero-length files at the end, or a folder shorter than its files claim */

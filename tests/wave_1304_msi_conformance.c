@@ -536,7 +536,7 @@ static void test_actions_and_product_info(void)
     {
         /* Locate UserData\<SID>\Products\<sq_lower> by enumerating UserData */
         HKEY hUD = NULL;
-        CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData", 0, KEY_READ, &hUD), ERROR_SUCCESS);
+        CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData", 0, KEY_READ | KEY_WOW64_64KEY, &hUD), ERROR_SUCCESS);
         int found_feat = 0, found_est = 0, found_allp = 0;
         for (DWORD i = 0; ; i++) {
             char sid[128];

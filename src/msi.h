@@ -243,6 +243,7 @@ struct Database : Obj {
      * on the database: ERROR_INSTALL_PACKAGE_INVALID, Win11 26100) */
     bool suminfo_unreadable = false;
     bool memory_only = false;   /* synthetic database from MsiOpenPackage("") */
+    bool pkg_attached = false;  /* opened as a package (#hdb): closing does not auto-commit MSIDBOPEN_DIRECT edits */
     const Package *pkg_props_owner = nullptr;
     std::function<void(std::vector<std::pair<ustr, ustr>> &)> pkg_props_cb;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
@@ -355,7 +356,7 @@ enum : int { IS_UNKNOWN = -1, IS_INVALIDARG = -2, IS_BADCONFIG = -6, IS_ADVERTIS
 
 struct Dir { ustr parent, target_name, source_name; ustr target, source; bool resolved = false, busy = false; };
 struct Feature { ustr parent, directory, title, description; int level = 1, attrs = 0, installed = IS_UNKNOWN, action = IS_UNKNOWN, request = IS_UNKNOWN; };
-struct Comp { ustr id, dir, condition, keypath; int attrs = 0, installed = IS_UNKNOWN, action = IS_UNKNOWN, request = IS_UNKNOWN; std::vector<ustr> features; bool enabled = true; };
+struct Comp { ustr id, dir, condition, keypath; int attrs = 0, installed = IS_UNKNOWN, action = IS_UNKNOWN, request = IS_UNKNOWN; std::vector<ustr> features; bool enabled = true, unregister = false; };
 struct File { ustr key, comp, name, version, lang; int size = 0, attrs = 0, seq = 0; ustr target; };
 
 /* a patch applied to a package (this run's or registered with the product) */
@@ -428,6 +429,10 @@ struct Package : Obj {
     std::map<ustr, bool> dir_set;            /* directories whose property was set explicitly (command line, CA, MsiSetTargetPath) */
     int reboot = 0;                          /* 1: at end, 2: now */
     int ui_level = 5;
+    bool ui_initialized = false;             /* INSTALLMESSAGE_INITIALIZE was sent; ~Package sends TERMINATE */
+    ustr action_name, action_template;       /* cached from INSTALLMESSAGE_ACTIONSTART for ACTIONDATA */
+    ustr last_action_rc;                     /* reused field 2 for action start/end INSTALLMESSAGE_INFO */
+    std::vector<void *> async_threads;       /* async DLL custom action thread handles */
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     struct LogFile {                         /* Package::log's open log (no open/close per line) */
         FILE *fp = nullptr;
@@ -463,6 +468,7 @@ bool parse_properties(const ustr &cmdline, std::vector<std::pair<ustr, ustr>> &o
 UINT install_package(const ustr &path, const ustr &cmdline);
 /* a run that fails before a package is open, in the log (MsiEnableLog, msiexec /l): returns e */
 UINT log_failure(UINT e, const ustr &what);
+void send_ui_terminate();
 
 /* UI and logging state (process-wide, as in msi.dll) */
 struct UIState {
@@ -486,6 +492,8 @@ void publish_features(Package *p);
 void publish_product(Package *p);
 void unregister_product(Package *p);
 bool product_registered(const ustr &code, bool *machine = nullptr);
+bool product_installed(const ustr &code, bool *machine = nullptr);
+bool file_md5_words(const ustr &path, DWORD out[4]);
 ustr product_local_package(const ustr &code);
 bool package_of_product(const ustr &path, const ustr &code, const ustr &packed_pkgcode, bool strict);
 ustr cache_package(const ustr &src);                                 /* a copy under a new name in C:\\windows\\Installer */

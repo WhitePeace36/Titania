@@ -685,7 +685,7 @@ bool view_of(const svc_handle &h, view &v)
         v.type = b.type; v.start = b.start; v.error = 1;
         v.st = status{};
         v.st.type = b.type;
-        bool run = b.running || builtin_started[h.builtin];
+        bool run = b.running || __atomic_load_n(&builtin_started[h.builtin], __ATOMIC_ACQUIRE);
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? b.controls : 0;
         v.shared = run && (b.type & 0x20u) != 0;
         if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; v.shared = false; } }
@@ -1731,7 +1731,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         return FALSE;
     }
     if (v.st.state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
-    if (s.builtin >= 0) { builtin_started[s.builtin] = true; return TRUE; }
+    if (s.builtin >= 0) { __atomic_store_n(&builtin_started[s.builtin], true, __ATOMIC_RELEASE); return TRUE; }
     if (v.start == 4 /* SERVICE_DISABLED */) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }
     if (is_driver_type(v.type)) {
         std::string unix_path;
@@ -1846,6 +1846,14 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out, bool *filled = nullptr, bo
     if (!need) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!service_has(s, need)) return FALSE;
     if (s.builtin >= 0) {
+        if (code == 1 /* SERVICE_CONTROL_STOP */ && !builtins[s.builtin].running && (builtins[s.builtin].controls & 1)) {
+            if (v.st.state == SVC_STOPPED) { emit(v.st); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
+            __atomic_store_n(&builtin_started[s.builtin], false, __ATOMIC_RELEASE);
+            v.st.state = SVC_STOPPED;
+            v.st.controls = 0;
+            emit(v.st);
+            return TRUE;
+        }
         emit(v.st);
         if (code == 4 /* INTERROGATE */) return TRUE;
         tt_set_last_error(ERROR_ACCESS_DENIED);   /* system services: not ours to stop */

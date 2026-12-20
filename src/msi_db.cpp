@@ -142,8 +142,18 @@ UINT copy_out_a(const ustr &s, char *buf, DWORD *len)
 UINT copy_out_a_rpc(const ustr &s, char *buf, DWORD *len, bool dbl)
 {
     UINT r = copy_out_a(s, buf, len);
-    if (dbl && len && ((r == ERROR_SUCCESS && !buf) || r == ERROR_MORE_DATA))
-        *len = s.size() > 0x7FFFFFFFu ? 0xFFFFFFFFu : (DWORD)(s.size() * 2);
+    if (dbl && len) {
+        if ((r == ERROR_SUCCESS && !buf) || r == ERROR_MORE_DATA)
+            *len = s.size() > 0x7FFFFFFFu ? 0xFFFFFFFFu : (DWORD)(s.size() * 2);
+        else if (r == ERROR_SUCCESS && buf && *len > 0) {
+            /* Win11 RPC ANSI conversion truncates at the first embedded NUL and zero-fills the rest */
+            char *nul = (char *)memchr(buf, 0, *len);
+            if (nul) {
+                size_t pos = (size_t)(nul - buf);
+                if (pos < *len) memset(buf + pos, 0, *len - pos + 1);
+            }
+        }
+    }
     return r;
 }
 
@@ -181,15 +191,19 @@ Storage::~Storage() { if (map) munmap((void *)map, map_size); if (fd >= 0) close
 
 bool Storage::open(const char *path)
 {
+    mem.reset();
+    if (map) { munmap((void *)map, map_size); map = nullptr; map_size = 0; }
+    if (fd >= 0) { close(fd); fd = -1; }
     fd = ::open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || st.st_size < 512) return false;
+    if (fstat(fd, &st) || st.st_size < 512) { close(fd); fd = -1; return false; }
     map_size = (size_t)st.st_size;
     void *m = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (m == MAP_FAILED) return false;
+    if (m == MAP_FAILED) { close(fd); fd = -1; map_size = 0; return false; }
     map = (const uint8_t *)m;
-    mem.reset(new cfb::MemBacking(map, map_size));
+    mem.reset(new (std::nothrow) cfb::MemBacking(map, map_size));
+    if (!mem) { munmap((void *)map, map_size); map = nullptr; map_size = 0; close(fd); fd = -1; return false; }
     return cfb::File::open(mem.get(), false) >= 0;
 }
 bool Storage::open_mem(const uint8_t *data, size_t size)
@@ -589,8 +603,8 @@ bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint
 
 Database::~Database()
 {
-    /* MSIDBOPEN_DIRECT / CREATEDIRECT write through on Windows: closing keeps the changes (sweep 63) */
-    if (!read_only && (mode == 2 || mode == 4) && (dirty || (created_new && !committed))) commit();
+    /* MSIDBOPEN_DIRECT / CREATEDIRECT write through on Windows unless attached to a package (#hdb) */
+    if (!read_only && !pkg_attached && (mode == 2 || mode == 4) && (dirty || (created_new && !committed))) commit();
     if (created_new && !committed) {
         const std::string &dest = out_path.empty() ? unix_path : out_path;
         if (!dest.empty()) unlink(dest.c_str());

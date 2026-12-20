@@ -6,6 +6,7 @@
 #pragma once
 #include "titania.h"
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,10 @@ struct tt_cab {
     /* reads exactly n bytes at off (relative to the start of the cabinet); false on a short read */
     std::function<bool(uint64_t off, void *buf, size_t n)> read;
     struct folder { uint32_t data_off = 0; uint16_t ndata = 0, comp = 0; };
+    struct segment { const tt_cab *cab = nullptr; uint32_t data_off = 0; uint16_t ndata = 0; };
     std::vector<folder> folders;
+    std::vector<std::vector<segment>> folder_segs;
+    std::vector<std::unique_ptr<tt_cab>> chain;
     std::vector<tt_cab_file> files;
     uint32_t size = 0;
     uint16_t flags = 0, set_id = 0, index = 0;
@@ -28,6 +32,9 @@ struct tt_cab {
 
     /* parse the header, folders and files; false (error set) when it is not a cabinet */
     bool open();
+    /* follow cfhdrNEXT_CABINET continuation cabinets using open_next(next_cab_name, next_cab),
+     * merging continued folders and new files into this cabinet; false (error set) on failure */
+    bool open_chain(const std::function<bool(const std::string &next_name, tt_cab &next_out)> &open_next);
     /* decompress every folder that holds a wanted file (want: by index into files; empty = all) and
      * hand the bytes to out(file index, data, n, last): chunks in order, a final call with
      * last = true (n may be 0). out returning false stops. Files continued from or into another

@@ -525,11 +525,8 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
     return true;
 }
 
-static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
+static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
 {
-    if (!fci_flush_folder_impl(st, pfnfcignc, pfnfcis))
-        return false;
-
     if (st->folders.size() > 65535u || st->files.size() > 65535u) {
         fci_set_erf(st, FCIERR_CAB_FILE, 0);
         return false;
@@ -630,7 +627,7 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
     /* CFDATA blocks */
     std::vector<uint8_t> csum_tmp;
     for (size_t fi = 0; fi < st->folders.size(); fi++) {
-        if (cab.size() > 0x7FFFFFFFull) {
+        if (cab.size() > 0x7FFFFFFFull || st->folders[fi].blocks.size() > 65535u) {
             fci_set_erf(st, FCIERR_CAB_FILE, 0);
             return false;
         }
@@ -723,6 +720,66 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
         st->ccab.iCab++;
     }
     return true;
+}
+
+static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
+{
+    if (!fci_flush_folder_impl(st, pfnfcignc, pfnfcis))
+        return false;
+
+    /* Split across multiple cabinets when CCAB.cb is exceeded on a multi-block folder */
+    if (st->ccab.cb > 0 && st->folders.size() == 1 && st->folders[0].blocks.size() > 1) {
+        uint64_t est = 64u + st->ccab.cbReserveCFHeader + 8u + st->ccab.cbReserveCFFolder;
+        for (const auto &fe : st->files) est += 17u + fe.name.size();
+        for (const auto &blk : st->folders[0].blocks) est += 8u + st->ccab.cbReserveCFData + blk.comp.size();
+        if (est > (uint64_t)st->ccab.cb) {
+            FciFolder all_folder = std::move(st->folders[0]);
+            std::vector<FciFileEntry> all_files = std::move(st->files);
+            st->folders.clear();
+            st->files.clear();
+            size_t blk_i = 0;
+            uint64_t uoff_cur = 0;
+            while (blk_i < all_folder.blocks.size()) {
+                uint64_t budget = st->ccab.cb > 0 ? (uint64_t)st->ccab.cb : 0x7FFFFFFFull;
+                uint64_t overhead = 128u + st->ccab.cbReserveCFHeader + 8u + st->ccab.cbReserveCFFolder;
+                for (const auto &fe : all_files) overhead += 17u + fe.name.size();
+                uint64_t used = overhead;
+                size_t blk_end = blk_i;
+                uint64_t uoff_next = uoff_cur;
+                while (blk_end < all_folder.blocks.size()) {
+                    uint64_t bsz = 8u + st->ccab.cbReserveCFData + all_folder.blocks[blk_end].comp.size();
+                    if (blk_end > blk_i && (used + bsz > budget || (blk_end - blk_i) >= 65535u)) break;
+                    used += bsz;
+                    uoff_next += all_folder.blocks[blk_end].uncomp_len;
+                    blk_end++;
+                }
+                bool more = (blk_end < all_folder.blocks.size());
+                FciFolder part;
+                part.comp_type = all_folder.comp_type;
+                part.blocks.assign(all_folder.blocks.begin() + (ptrdiff_t)blk_i, all_folder.blocks.begin() + (ptrdiff_t)blk_end);
+                st->folders.clear();
+                st->folders.push_back(std::move(part));
+                st->files.clear();
+                for (const auto &fe : all_files) {
+                    uint64_t fs = fe.uoff, fend = fs + fe.size;
+                    bool in_slice = (fe.size == 0) ? (fs >= uoff_cur && (fs < uoff_next || (!more && fs == uoff_next)))
+                                                   : (fs < uoff_next && fend > uoff_cur);
+                    if (!in_slice) continue;
+                    FciFileEntry copy = fe;
+                    bool from_prev = (fs < uoff_cur);
+                    bool to_next = more && (fend > uoff_next);
+                    copy.folder = (from_prev && to_next) ? 0xFFFFu : from_prev ? 0xFFFDu : to_next ? 0xFFFEu : 0u;
+                    st->files.push_back(std::move(copy));
+                }
+                if (!fci_emit_one_cabinet(st, more ? TRUE : fGetNextCab, pfnfcignc, pfnfcis))
+                    return false;
+                blk_i = blk_end;
+                uoff_cur = uoff_next;
+            }
+            return true;
+        }
+    }
+    return fci_emit_one_cabinet(st, fGetNextCab, pfnfcignc, pfnfcis);
 }
 
 } // namespace

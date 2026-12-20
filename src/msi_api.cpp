@@ -744,7 +744,27 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         if (path.empty()) return 1619 /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */;
         Ptr<Database> db(new Database());
         UINT r = db->open(path, updates ? 1 : 0, ustr());
-        if (r) return r;
+        if (r) {
+            /* MsiGetSummaryInformation(0, path, ...) also works on raw CFB files (.mst/.msp) without _StringPool */
+            std::string up = unix_path(path);
+            if (!up.empty() && db->stg.open(up.c_str())) {
+                db->unix_path = up;
+                db->read_only = (updates == 0);
+                memcpy(db->clsid, db->stg.root_clsid(), 16);
+                db->suminfo = std::make_shared<SummaryInfo>();
+                for (uint32_t ci : db->stg.root_children()) {
+                    if (db->stg.dir[ci].type == 2 && db->stg.dir[ci].name == u"\x0005SummaryInformation") {
+                        std::vector<uint8_t> sd;
+                        if (db->stg.read_stream(ci, sd) && !db->suminfo->load(sd))
+                            return E_INSTALL_PACKAGE_INVALID;
+                        break;
+                    }
+                }
+                r = ERROR_SUCCESS;
+            } else {
+                return r;
+            }
+        }
         s->db = db;
         s->si = make_tracked_suminfo(*db->suminfo);
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
@@ -812,7 +832,7 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyA(DWORD h, UINT pid, UINT *type, 
 }
 static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *ft, const ustr *s)
 {
-    if (DWORD rh = remote_of(h, O_SUMINFO)) return E_FUNCTION_FAILED;
+    if (remote_of(h, O_SUMINFO)) return E_FUNCTION_FAILED;
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
     if (in_custom_action() && si->db && si->db->pkg_props_cb) return E_FUNCTION_FAILED;
@@ -872,7 +892,34 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     *db->suminfo = *si->si;
     db->suminfo_unreadable = si->si->props.empty();
     db->dirty = true;
-    if (!si->path.empty() || db->mode == 2 || db->mode == 4) return db->commit();   /* path or DIRECT/CREATEDIRECT: write now */
+    if (!si->path.empty()) {
+        /* preserve all existing CFB streams, substorages, and root CLSID (e.g. .mst transforms) */
+        const ustr sum_name = u"\x0005SummaryInformation";
+        std::vector<std::pair<ustr, std::vector<uint8_t>>> out;
+        std::vector<SubStorageSpec> subs;
+        if (!db->stg.dir.empty()) {
+            for (uint32_t i : db->stg.root_children()) {
+                if (i >= db->stg.dir.size()) continue;
+                const auto &e = db->stg.dir[i];
+                if (e.type == 2) {
+                    if (e.name == sum_name) continue;
+                    std::vector<uint8_t> d;
+                    if (!db->stg.read_stream(i, d)) return E_FUNCTION_FAILED;
+                    out.push_back({ e.name, std::move(d) });
+                } else if (e.type == 1) {
+                    subs.push_back({ e.name, &db->stg, i });
+                }
+            }
+        }
+        if (db->suminfo && !db->suminfo->props.empty()) out.push_back({ sum_name, db->suminfo->save() });
+        std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
+        for (auto &o : out) list.push_back({ o.first, &o.second });
+        const uint8_t *clsid = db->stg.dir.empty() ? db->clsid : db->stg.root_clsid();
+        if (!storage_write(si->path.c_str(), list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
+        db->dirty = false;
+        return ERROR_SUCCESS;
+    }
+    if (db->mode == 2 || db->mode == 4) return db->commit();   /* DIRECT/CREATEDIRECT: write now */
     return ERROR_SUCCESS;
 }
 

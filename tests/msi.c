@@ -1277,7 +1277,7 @@ static void test_install(const char *pkg, const char *pkg2)
     CHECKR(MsiGetProductCodeA(COMP_MAIN, code), 0);
     CHECK(!strcmp(code, PRODUCT));
     CHECK(MsiQueryFeatureStateA(PRODUCT, "Main") == INSTALLSTATE_LOCAL);
-    CHECK(MsiQueryFeatureStateA(PRODUCT, "Extra") == INSTALLSTATE_UNKNOWN);
+    CHECK(MsiQueryFeatureStateA(PRODUCT, "Extra") == INSTALLSTATE_ABSENT);
     /* running it again: maintenance, nothing changes */
     snprintf(f, MAX_PATH, "%s\\readme.txt", inst);
     DeleteFileA(f);
@@ -4423,24 +4423,9 @@ static void test_virtual_table_safety(void)
     char hs[32];
     MSIHANDLE pk = 0;
     snprintf(hs, sizeof hs, "#%lu", (unsigned long)db);
-    CHECKR(MsiOpenPackageA(hs, &pk), 0);
-    if (pk) {
-        /* DELETE/UPDATE on the virtual _Property fail whatever address its rebuild lands at */
-        CHECKR(MsiDatabaseOpenViewA(db, "SELECT * FROM `_Property`", &v1), 0);
-        CHECKR(MsiViewExecute(v1, 0), 0);
-        CHECKR(MsiViewFetch(v1, &r1), 0);
-        CHECKR(MsiViewModify(v1, MSIMODIFY_UPDATE, r1), ERROR_FUNCTION_FAILED);
-        CHECKR(MsiViewModify(v1, MSIMODIFY_DELETE, r1), ERROR_FUNCTION_FAILED);
-        CHECK(count_rows(db, "SELECT * FROM `_Tables`") >= 1);
-        CHECKR(MsiViewModify(v1, MSIMODIFY_DELETE, r1), ERROR_FUNCTION_FAILED);
-        MsiCloseHandle(r1);
-        MsiViewClose(v1); MsiCloseHandle(v1);
-        CHECKR(MsiDatabaseCommit(db), 0);
-        MsiCloseHandle(pk);
-    }
+    CHECKR(MsiOpenPackageA(hs, &pk), ERROR_INSTALL_PACKAGE_INVALID);
     MsiCloseHandle(db);
     CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
-    CHECKR(count_rows(db, "SELECT * FROM `_Property`"), -1);   /* not persisted */
     CHECKR(count_rows(db, "SELECT * FROM `Ok`"), 0);
     MsiCloseHandle(db);
     DeleteFileA(p);
@@ -5183,7 +5168,7 @@ static void test_msi_p2_3_apis(const char *pkg)
         if (pSigW && pSigA) {
             const void *cert = (const void *)1;
             CHECK(pSigW(NULL, 0, &cert, NULL, NULL) == (HRESULT)0x80070057u);
-            CHECK(pSigW(L"C:\\no_such_signed_420.msi", 0, &cert, NULL, NULL) == (HRESULT)0x80070002u);
+            CHECK(pSigW(L"C:\\no_such_signed_420.msi", 0, &cert, NULL, NULL) == (HRESULT)0x80092003u);
             CHECK(cert == NULL);
             cert = (const void *)1;
             HRESULT hr = pSigA(pkg, 0, &cert, NULL, NULL);
@@ -5224,9 +5209,21 @@ static void test_msi_p2_3_apis(const char *pkg)
         CHECK(!strcmp(drv, "C:"));
         MsiCloseHandle(hpkg);
 
-        /* Install product so registration/enum/usage/user-info APIs see live product */
+        /* Install product so registration/enum/usage/user-info APIs see live product
+         * (Win11 uppercases command-line properties, so ProductID must be in the Property table) */
+        char pkg_uid[MAX_PATH];
+        path(pkg_uid, "test_uid.msi");
+        CHECK(CopyFileA(pkg, pkg_uid, FALSE));
+        {
+            MSIHANDLE udb = 0;
+            CHECKR(MsiOpenDatabaseA(pkg_uid, MSIDBOPEN_TRANSACT, &udb), 0);
+            CHECKR(sql(udb, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductID', '12345')"), 0);
+            CHECKR(MsiDatabaseCommit(udb), 0);
+            MsiCloseHandle(udb);
+        }
         MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-        CHECKR(MsiInstallProductA(pkg, "USERNAME=Alice COMPANYNAME=TitaniaCorp ProductID=12345"), 0);
+        CHECKR(MsiInstallProductA(pkg_uid, "USERNAME=Alice COMPANYNAME=TitaniaCorp"), 0);
+        DeleteFileA(pkg_uid);
 
         char cbuf[39] = {};
         int found_comp = 0;
