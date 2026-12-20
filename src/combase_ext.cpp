@@ -179,7 +179,6 @@ bool in_charset(WCHAR c, const WCHAR *set, uint32_t len)
 static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, ServerInformation_ *info)
 {
     if (!info || !proxy_addr || !tt_mem_writable(info, sizeof *info)) return E_INVALIDARG;
-    memset(info, 0, sizeof *info);
 #if !TT_64
     if (proxy_addr >> 32) return E_INVALIDARG;
 #endif
@@ -191,6 +190,7 @@ static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, Se
     DWORD pid = 0;
     uint64_t oid = 0;
     if (!orpc::is_proxy(u, &pid, &oid)) return (HRESULT)0x80010113u /* RPC_E_INVALID_IPID */;
+    memset(info, 0, sizeof *info);
     info->dwServerPid = pid;
     info->dwServerTid = 0;
     info->ui64ServerAddress = oid;

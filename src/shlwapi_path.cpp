@@ -716,7 +716,10 @@ static BOOL compact_path(HDC dc, WCHAR *p, UINT dx)
     if (!dc && !p) return TRUE;
     if (!p) return FALSE;
     size_t n = 0;
-    if (!tt_safe_cwcsnlen(p, MAXP * 4, &n) || !tt_mem_writable(p, (n + 1) * sizeof(WCHAR))) return TRUE;
+    if (!tt_safe_cwcsnlen(p, MAXP * 4, &n) || !tt_mem_writable(p, (n + 1) * sizeof(WCHAR))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (!n) return TRUE;
     DWORD saved_gle = tt_get_last_error();
     HDC own = nullptr;
@@ -983,7 +986,10 @@ static WINAPI BOOL tt_PathCompactPathA(HDC dc, char *p, UINT dx)
     if (!dc && !p) return TRUE;
     if (!p) return FALSE;
     size_t alen = 0;
-    if (!tt_safe_cstrnlen(p, MAXP * 4, &alen) || !tt_mem_writable(p, alen + 1)) return TRUE;
+    if (!tt_safe_cstrnlen(p, MAXP * 4, &alen) || !tt_mem_writable(p, alen + 1)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (!alen) return TRUE;
     WCHAR w[MAXP]; wstr s = to_w(p); put(w, s.c_str(), s.size(), MAXP);
     wstr before(w);

@@ -8140,7 +8140,9 @@ public:
     HRESULT WINAPI ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done) override
     {
         if (done) { if (!tt_mem_writable(done, sizeof(*done))) return E_POINTER; *done = 0; }
-        if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n * sizeof(*s)))) return E_POINTER;
+        size_t bytes = 0;
+        if (n > 0 && (!s || __builtin_mul_overflow((size_t)n, sizeof(*s), &bytes) || !tt_mem_readable(s, bytes)))
+            return E_POINTER;
         HRESULT hr = S_OK;
         LONG i = 0;
         for (; i < n && hr == S_OK; i++) hr = Receive(s[i]);
@@ -13425,7 +13427,10 @@ class DmoInPin final : public ds::InputPin {
         }
         HRESULT WINAPI ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done) override
         {
-            if (!s || !done) return E_POINTER;
+            if (!done || !tt_mem_writable(done, sizeof(*done))) return E_POINTER;
+            size_t bytes = 0;
+            if (!s || (n > 0 && (__builtin_mul_overflow((size_t)n, sizeof(*s), &bytes) || !tt_mem_readable(s, bytes))))
+                return E_POINTER;
             HRESULT hr = S_OK;
             *done = 0;
             for (LONG i = 0; i < n && hr == S_OK; ++i) {

@@ -68,7 +68,9 @@ int engine_connect(void)
     if (!engine_addr(&a, &l)) return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (connect(fd, (sockaddr *)&a, l) || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
+    int cr;
+    do { cr = connect(fd, (sockaddr *)&a, l); } while (cr < 0 && errno == EINTR);
+    if (cr < 0 || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
     return fd;
 }
 bool engine_running(void) { int fd = engine_connect(); if (fd < 0) return false; close(fd); return true; }
@@ -412,7 +414,19 @@ time_t random_delay(Node *k)
     const char *h = getenv("TITANIA_TEST_HOOKS");
     if (h && !strcmp(h, "1")) return (time_t)d;
     uint64_t r = 0;
-    if (getrandom(&r, sizeof r, 0) != (ssize_t)sizeof r) r = (uint64_t)time(nullptr) * 2654435761u;
+    {
+        uint8_t *rp = (uint8_t *)&r;
+        size_t rem = sizeof r;
+        bool ok = true;
+        while (rem) {
+            ssize_t gn = getrandom(rp, rem, 0);
+            if (gn < 0) { if (errno == EINTR) continue; ok = false; break; }
+            if (gn == 0) { ok = false; break; }
+            rp += (size_t)gn;
+            rem -= (size_t)gn;
+        }
+        if (!ok) r = (uint64_t)time(nullptr) * 2654435761u;
+    }
     return (time_t)(r % (uint64_t)(d + 1));
 }
 void fire_due(time_t now)

@@ -723,7 +723,7 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
             fd = s;
             break;
         }
-        if (errno == EINPROGRESS) {
+        if (errno == EINPROGRESS || errno == EINTR) {
             struct timespec t0 = {}, now = {};
             clock_gettime(CLOCK_MONOTONIC, &t0);
             int pr = 0;
@@ -8009,9 +8009,9 @@ static WINAPI DWORD tt_AppCacheLookup(const WCHAR *url, DWORD flags, void **out_
 static WINAPI DWORD tt_AppCacheGetDownloadList(void *h, AppCacheDownloadList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
-    list->count = 0; list->entries = nullptr;
     AppCacheHandleObj *obj = ac_get(h);
     if (!obj) return ERROR_INVALID_HANDLE;
+    list->count = 0; list->entries = nullptr;
     ac_release(obj);
     return 0;
 }
@@ -8029,9 +8029,9 @@ static WINAPI void tt_AppCacheFreeDownloadList(AppCacheDownloadList_ *list)
 static WINAPI DWORD tt_AppCacheGetInfo(void *h, AppCacheGroupInfo_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
-    memset(info, 0, sizeof *info);
     AppCacheHandleObj *obj = ac_get(h);
     if (!obj) return ERROR_INVALID_HANDLE;
+    memset(info, 0, sizeof *info);
     pthread_mutex_lock(&g_ac_mu);
     std::string man = obj->manifest_url;
     info->last_access_lo = (DWORD)(obj->last_access & 0xFFFFFFFFu);
@@ -8045,9 +8045,9 @@ static WINAPI DWORD tt_AppCacheGetInfo(void *h, AppCacheGroupInfo_ *info)
 static WINAPI DWORD tt_AppCacheGetManifestUrl(void *h, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    *out = nullptr;
     AppCacheHandleObj *obj = ac_get(h);
     if (!obj) return ERROR_INVALID_HANDLE;
+    *out = nullptr;
     pthread_mutex_lock(&g_ac_mu);
     std::string man = obj->manifest_url;
     pthread_mutex_unlock(&g_ac_mu);
@@ -8058,7 +8058,6 @@ static WINAPI DWORD tt_AppCacheGetManifestUrl(void *h, WCHAR **out)
 static WINAPI DWORD tt_AppCacheGetFallbackUrl(void *h, const WCHAR *url, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    *out = nullptr;
     AppCacheHandleObj *obj = ac_get(h);
     if (!obj) return ERROR_INVALID_HANDLE;
     std::string u;

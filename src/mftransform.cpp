@@ -2956,7 +2956,7 @@ public:
         if (hr < 0) return hr == MF_E_NO_MORE_TYPES ? (HRESULT)0x80040206 : (hr == MF_E_TRANSFORM_TYPE_NOT_SET ? (HRESULT)0x80040203 : hr);
         BOOL saved_fixed = 0, saved_temp = 0;
         ULONG saved_size = 0;
-        bool preserve = t_->is_mp3dec() && pmt && tt_mem_readable(pmt, sizeof(*pmt));
+        bool preserve = t_->is_mp3dec() && pmt && tt_mem_writable(pmt, sizeof(*pmt));
         if (preserve) {
             saved_fixed = pmt->bFixedSizeSamples;
             saved_temp = pmt->bTemporalCompression;

@@ -4600,14 +4600,14 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
     if (!upath) return BCP_FAIL;
     LONG rows = 0;
     if (dir == BCP_DB_IN) {
-        FILE *f = fopen(upath, "rb");
+        FILE *f = fopen(upath, "rbe");
         free(upath);
         if (!f) return BCP_FAIL;
         char line[4096];
         while (fgets(line, sizeof(line), f)) rows++;
         fclose(f);
     } else {
-        FILE *f = fopen(upath, "wb");
+        FILE *f = fopen(upath, "wbe");
         free(upath);
         if (!f) return BCP_FAIL;
         fclose(f);
@@ -4635,7 +4635,7 @@ static WINAPI INT tt_bcp_writefmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
-    FILE *f = fopen(upath, "wb");
+    FILE *f = fopen(upath, "wbe");
     free(upath);
     if (!f) return BCP_FAIL;
     fprintf(f, "10.0\n%zu\n", fmts.size());
@@ -4666,7 +4666,7 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
-    FILE *f = fopen(upath, "rb");
+    FILE *f = fopen(upath, "rbe");
     free(upath);
     if (!f) return BCP_FAIL;
     char ver[64] = {};

@@ -1001,7 +1001,10 @@ HRESULT MemInput::Receive(IMediaSample_ *s)
 }
 HRESULT MemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
 {
-    if (!s || !done) return E_POINTER;
+    if (!done || !tt_mem_writable(done, sizeof(*done))) return E_POINTER;
+    size_t bytes = 0;
+    if (!s || (n > 0 && (__builtin_mul_overflow((size_t)n, sizeof(*s), &bytes) || !tt_mem_readable(s, bytes))))
+        return E_POINTER;
     HRESULT hr = S_OK;
     *done = 0;
     for (LONG i = 0; i < n && hr == S_OK; i++) {
@@ -1278,6 +1281,7 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
 
 IMediaSeeking_ *PassThruSeeking::up()
 {
+    if (!pin_) return nullptr;
     IPin_ *peer = nullptr;
     pin_->ConnectedTo(&peer);
     if (!peer) return nullptr;
@@ -1370,8 +1374,8 @@ HRESULT PassThruPosition::CanSeekBackward(LONG *v)
 HRESULT RendererQualityControl::QueryInterface(const GUID &iid, void **out) { return r_->QueryInterface(iid, out); }
 ULONG RendererQualityControl::AddRef() { return r_->AddRef(); }
 ULONG RendererQualityControl::Release() { return r_->Release(); }
-HRESULT RendererQualityControl::Notify(IBaseFilter_ *pSelf, Quality_ q) { return r_->in_->qc_.Notify(pSelf, q); }
-HRESULT RendererQualityControl::SetSink(IQualityControl_ *piqc) { return r_->in_->qc_.SetSink(piqc); }
+HRESULT RendererQualityControl::Notify(IBaseFilter_ *pSelf, Quality_ q) { return r_->in_ ? r_->in_->qc_.Notify(pSelf, q) : E_OUTOFMEMORY; }
+HRESULT RendererQualityControl::SetSink(IQualityControl_ *piqc) { return r_->in_ ? r_->in_->qc_.SetSink(piqc) : E_OUTOFMEMORY; }
 
 /* ================================================================== renderer base */
 
@@ -1394,7 +1398,7 @@ Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name, const WCHAR *pin_id
     if (in_) pins_.push_back(in_);
 }
 HRESULT Renderer::create_allocator(IMemAllocator_ **out) { return create_mem_allocator(out); }
-HRESULT Renderer::notify_allocator(IMemAllocator_ *alloc, BOOL readonly) { return in_->InputPin::notify_allocator(alloc, readonly); }
+HRESULT Renderer::notify_allocator(IMemAllocator_ *alloc, BOOL readonly) { return in_ ? in_->InputPin::notify_allocator(alloc, readonly) : E_OUTOFMEMORY; }
 Renderer::~Renderer() { stop_eos_thread(); }
 void Renderer::destroy() { stop_eos_thread(); }
 void Renderer::stop_eos_thread()
@@ -1452,7 +1456,7 @@ void Renderer::wait_render()
 }
 HRESULT Renderer::on_stop()
 {
-    if (decommit_on_stop() && in_->alloc_) in_->alloc_->Decommit();
+    if (decommit_on_stop() && in_ && in_->alloc_) in_->alloc_->Decommit();
     ready_ = false; eos_ = false; complete_sent_ = false;
     eos_gen_++;
     HANDLE th = eos_thread_; eos_thread_ = nullptr;
@@ -1466,12 +1470,12 @@ HRESULT Renderer::on_stop()
 HRESULT Renderer::on_pause()
 {
     if (state_ == State_Stopped) {
-        if (decommit_on_stop() && in_->alloc_ && in_->peer_) in_->alloc_->Commit();
-        ready_ = !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false;
+        if (decommit_on_stop() && in_ && in_->alloc_ && in_->peer_) in_->alloc_->Commit();
+        ready_ = !in_ || !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false;
         last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     } else {
-        if (block_in_pause()) ready_ = !in_->connected();
-        if (!in_->connected()) complete_sent_ = false;
+        if (block_in_pause()) ready_ = !in_ || !in_->connected();
+        if (!in_ || !in_->connected()) complete_sent_ = false;
         paused();
     }
     cond_broadcast();
@@ -1488,7 +1492,7 @@ HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
     HRESULT hr = BaseFilter::Run(start);
     if (hr < 0) return hr;
     pthread_mutex_lock(&lock_);
-    if (in_->connected() || state_ != State_Running || complete_sent_) {
+    if ((in_ && in_->connected()) || state_ != State_Running || complete_sent_) {
         /* an end of stream received while paused: at its time like one while running (bug: at once, so a clip
          * the audio renderer took whole while the graph cued completed 1 ms after Run) */
         deliver_eos();
@@ -1501,7 +1505,7 @@ HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
 }
 HRESULT Renderer::intermediate()
 {
-    return (state_ == State_Paused || state_ == State_Running) && in_->connected() && !ready_ && !eos_ && !flushing_ ? VFW_S_STATE_INTERMEDIATE : S_OK;
+    return (state_ == State_Paused || state_ == State_Running) && in_ && in_->connected() && !ready_ && !eos_ && !flushing_ ? VFW_S_STATE_INTERMEDIATE : S_OK;
 }
 REFERENCE_TIME Renderer::stream_now()
 {

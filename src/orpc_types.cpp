@@ -159,8 +159,8 @@ static tt::IUnknown *get_iface(Rd &r, const GUID &iid)
 /* the element type of a SAFEARRAY / scalar size of a variant type; null: not marshallable */
 static const Type *vt_type(USHORT vt)
 {
-    static Type unk = mk(K_IFACE, PTR), disp = mk(K_IFACE, PTR);
-    unk.iid = &IID_IUnknown; disp.iid = &IID_IDispatch_;
+    static const Type unk = [] { Type t = mk(K_IFACE, PTR); t.iid = &IID_IUnknown; return t; }();
+    static const Type disp = [] { Type t = mk(K_IFACE, PTR); t.iid = &IID_IDispatch_; return t; }();
     switch (vt) {
     case VT_I1: case VT_UI1: return &T_I1;
     case VT_I2: case VT_UI2: case VT_BOOL: return &T_I2;
@@ -603,22 +603,25 @@ TT_GUID(IID_ISequentialStream_o, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0
 TT_GUID(IID_IPersist_o, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStream_o, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
-const Type *refiid() { static const Type *t; if (!t) t = ptr_to(&T_GUID); return t; }
-const Type *out_i4() { static const Type *t; if (!t) t = ptr_to(&T_I4); return t; }
+const Type *refiid() { static const Type *const t = ptr_to(&T_GUID); return t; }
+const Type *out_i4() { static const Type *const t = ptr_to(&T_I4); return t; }
 
 /* IDispatch's four methods at 3-6 (also the start of every dual interface) */
 void dispatch_methods(Iface *f)
 {
-    static Type ei; static Field eif[9];
-    if (!ei.kind) {
-        eif[0] = { &T_I2, 0 }; eif[1] = { &T_I2, 2 };
-        eif[2] = { &T_BSTR, offsetof(EXCEPINFO_, bstrSource) }; eif[3] = { &T_BSTR, offsetof(EXCEPINFO_, bstrDescription) };
-        eif[4] = { &T_BSTR, offsetof(EXCEPINFO_, bstrHelpFile) }; eif[5] = { &T_I4, offsetof(EXCEPINFO_, dwHelpContext) };
-        eif[6] = { &T_SKIP, offsetof(EXCEPINFO_, pvReserved) }; eif[7] = { &T_SKIP, offsetof(EXCEPINFO_, pfnDeferredFillIn) };
-        eif[8] = { &T_I4, offsetof(EXCEPINFO_, scode) };
-        ei.kind = K_STRUCT; ei.mem = sizeof(EXCEPINFO_); ei.align = PTR; ei.count = 9; ei.fields = eif;
-    }
-    static Type dp = mk(K_DISPPARAMS, PTR);
+    static const Field eif[9] = {
+        { &T_I2, 0 }, { &T_I2, 2 },
+        { &T_BSTR, offsetof(EXCEPINFO_, bstrSource) }, { &T_BSTR, offsetof(EXCEPINFO_, bstrDescription) },
+        { &T_BSTR, offsetof(EXCEPINFO_, bstrHelpFile) }, { &T_I4, offsetof(EXCEPINFO_, dwHelpContext) },
+        { &T_SKIP, offsetof(EXCEPINFO_, pvReserved) }, { &T_SKIP, offsetof(EXCEPINFO_, pfnDeferredFillIn) },
+        { &T_I4, offsetof(EXCEPINFO_, scode) },
+    };
+    static const Type ei = [] {
+        Type t;
+        t.kind = K_STRUCT; t.mem = sizeof(EXCEPINFO_); t.align = PTR; t.count = 9; t.fields = eif;
+        return t;
+    }();
+    static const Type dp = mk(K_DISPPARAMS, PTR);
     f->m[3] = method({ { out_i4(), 0, O } });
     f->m[4] = method({ { &T_I4, I, 0 }, { &T_I4, I, 0 }, { ptr_to(iface(&IID_ITypeInfo_)), 0, O } });
     f->m[5] = method({ { refiid(), I, 0 }, { carray(&T_WSTR, 2), I, 0 }, { &T_I4, I, 0 }, { &T_I4, I, 0 }, { carray(&T_I4, 2), 0, O } });

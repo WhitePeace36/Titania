@@ -3624,8 +3624,9 @@ public:
     HRESULT WINAPI get_schema(ISchema **schema) override
     {
         if (!schema || !tt_mem_writable(schema, sizeof(void *))) return E_POINTER_;
-        *schema = wrap_schema(model_);
-        return S_OK;
+        auto *s = wrap_schema(model_);
+        *schema = s;
+        return s ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_id(BSTR *id) override { return out_bstr_optional(id, base_.id, !base_.id.empty()); }
     HRESULT WINAPI get_itemType(int32_t *itemType) override
@@ -3876,8 +3877,10 @@ public:
     HRESULT WINAPI get_anyAttribute(ISchemaAny **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = d_->any_attr ? static_cast<ISchemaAny *>(wrap_any(model_, d_->any_attr)) : nullptr;
-        return S_OK;
+        if (!d_->any_attr) { *out = nullptr; return S_OK; }
+        auto *a = static_cast<ISchemaAny *>(wrap_any(model_, d_->any_attr));
+        *out = a;
+        return a ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
     {
@@ -3892,8 +3895,10 @@ public:
     HRESULT WINAPI get_contentModel(ISchemaModelGroup **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = d_->content_model ? static_cast<ISchemaModelGroup *>(wrap_model_group(model_, d_->content_model)) : nullptr;
-        return S_OK;
+        if (!d_->content_model) { *out = nullptr; return S_OK; }
+        auto *mg = static_cast<ISchemaModelGroup *>(wrap_model_group(model_, d_->content_model));
+        *out = mg;
+        return mg ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_prohibitedSubstitutions(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->prohibited_subs; return S_OK; }
 };
@@ -3923,8 +3928,10 @@ public:
     HRESULT WINAPI get_type(ISchemaType **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = d_->type ? static_cast<ISchemaType *>(wrap_type(model_, d_->type)) : nullptr;
-        return S_OK;
+        if (!d_->type) { *out = nullptr; return S_OK; }
+        auto *t = static_cast<ISchemaType *>(wrap_type(model_, d_->type));
+        *out = t;
+        return t ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_scope(ISchemaComplexType **out) override
     {
@@ -3951,8 +3958,10 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
         auto sg = d_->subst_group.lock();
-        *out = sg ? static_cast<ISchemaElement *>(wrap_element(model_, sg)) : nullptr;
-        return S_OK;
+        if (!sg) { *out = nullptr; return S_OK; }
+        auto *e = static_cast<ISchemaElement *>(wrap_element(model_, sg));
+        *out = e;
+        return e ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_substitutionGroupExclusions(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->subst_exclusions; return S_OK; }
     HRESULT WINAPI get_disallowedSubstitutions(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->disallowed_subs; return S_OK; }
@@ -3982,8 +3991,10 @@ public:
     HRESULT WINAPI get_type(ISchemaType **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = d_->type ? static_cast<ISchemaType *>(wrap_type(model_, d_->type)) : nullptr;
-        return S_OK;
+        if (!d_->type) { *out = nullptr; return S_OK; }
+        auto *t = static_cast<ISchemaType *>(wrap_type(model_, d_->type));
+        *out = t;
+        return t ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_scope(ISchemaComplexType **out) override
     {
@@ -4022,8 +4033,10 @@ public:
     HRESULT WINAPI get_anyAttribute(ISchemaAny **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = d_->any_attr ? static_cast<ISchemaAny *>(wrap_any(model_, d_->any_attr)) : nullptr;
-        return S_OK;
+        if (!d_->any_attr) { *out = nullptr; return S_OK; }
+        auto *a = static_cast<ISchemaAny *>(wrap_any(model_, d_->any_attr));
+        *out = a;
+        return a ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
     {
@@ -4161,20 +4174,22 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
         auto rk = d_->ref_key.lock();
-        *out = rk ? static_cast<ISchemaIdentityConstraint *>(wrap_id_constraint(model_, rk)) : nullptr;
-        return S_OK;
+        if (!rk) { *out = nullptr; return S_OK; }
+        auto *ic = static_cast<ISchemaIdentityConstraint *>(wrap_id_constraint(model_, rk));
+        *out = ic;
+        return ic ? S_OK : E_OUTOFMEMORY_;
     }
 };
 
-static ISchema *wrap_schema(const std::shared_ptr<SomModel> &m) { return new SchemaObj(m); }
+static ISchema *wrap_schema(const std::shared_ptr<SomModel> &m) { return new (std::nothrow) SchemaObj(m); }
 static ISchemaItem *wrap_type(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomTypeData> &d) { return new (std::nothrow) SchemaComplexTypeObj(m, d); }
-static ISchemaItem *wrap_element(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomElementData> &d) { return new SchemaElementObj(m, d); }
-static ISchemaItem *wrap_attr(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrData> &d) { return new SchemaAttributeObj(m, d); }
-static ISchemaItem *wrap_attr_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrGroupData> &d) { return new SchemaAttributeGroupObj(m, d); }
-static ISchemaItem *wrap_model_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomModelGroupData> &d) { return new SchemaModelGroupObj(m, d); }
-static ISchemaItem *wrap_any(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAnyData> &d) { return new SchemaAnyObj(m, d); }
-static ISchemaItem *wrap_notation(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomNotationData> &d) { return new SchemaNotationObj(m, d); }
-static ISchemaItem *wrap_id_constraint(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomIdConstraintData> &d) { return new SchemaIdentityConstraintObj(m, d); }
+static ISchemaItem *wrap_element(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomElementData> &d) { return new (std::nothrow) SchemaElementObj(m, d); }
+static ISchemaItem *wrap_attr(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrData> &d) { return new (std::nothrow) SchemaAttributeObj(m, d); }
+static ISchemaItem *wrap_attr_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrGroupData> &d) { return new (std::nothrow) SchemaAttributeGroupObj(m, d); }
+static ISchemaItem *wrap_model_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomModelGroupData> &d) { return new (std::nothrow) SchemaModelGroupObj(m, d); }
+static ISchemaItem *wrap_any(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAnyData> &d) { return new (std::nothrow) SchemaAnyObj(m, d); }
+static ISchemaItem *wrap_notation(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomNotationData> &d) { return new (std::nothrow) SchemaNotationObj(m, d); }
+static ISchemaItem *wrap_id_constraint(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomIdConstraintData> &d) { return new (std::nothrow) SchemaIdentityConstraintObj(m, d); }
 
 /* --- XSD libxml2 -> SomModel builder --- */
 static std::string xsd_attr(xmlNodePtr n, const char *name, bool *present = nullptr)

@@ -155,13 +155,17 @@ HANDLE copy_global(HANDLE h)
     K32(GlobalLock, void *(WINAPI *)(HANDLE));
     K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
     K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+    K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
     SIZE_T n = GlobalSize_(h);
+    void *s = GlobalLock_(h);
+    if (!s) return nullptr;
     HANDLE r = GlobalAlloc_(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n ? n : 1);
-    if (!r) return nullptr;
-    void *s = GlobalLock_(h), *d = GlobalLock_(r);
-    if (s && d) memcpy(d, s, n);
-    if (s) GlobalUnlock_(h);
-    if (d) GlobalUnlock_(r);
+    if (!r) { GlobalUnlock_(h); return nullptr; }
+    void *d = GlobalLock_(r);
+    if (!d) { GlobalUnlock_(h); GlobalFree_(r); return nullptr; }
+    if (n) memcpy(d, s, n);
+    GlobalUnlock_(h);
+    GlobalUnlock_(r);
     return r;
 }
 /* a CF_METAFILEPICT block holds a metafile handle: a copy gets its own metafile (bug: copy_global shared it between
@@ -210,8 +214,16 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
         K32(GlobalLock, void *(WINAPI *)(HANDLE));
         K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+        K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
         h = GlobalAlloc_(0x0042, buf.size() ? buf.size() : 1);
-        if (h) { void *d = GlobalLock_(h); if (d && buf.size()) memcpy(d, buf.data(), buf.size()); GlobalUnlock_(h); }
+        if (h) {
+            void *d = GlobalLock_(h);
+            if (!d) { GlobalFree_(h); h = nullptr; }
+            else {
+                if (!buf.empty()) memcpy(d, buf.data(), buf.size());
+                GlobalUnlock_(h);
+            }
+        }
         break;
     }
     case TYMED_ISTORAGE_: {

@@ -752,7 +752,9 @@ TConn *conn_to(DWORD pid)
     if (!sock_addr(pid, &sa)) return nullptr;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return nullptr;
-    if (connect(fd, (sockaddr *)&sa, sizeof sa)) { close(fd); return nullptr; }
+    int cr_conn;
+    do { cr_conn = connect(fd, (sockaddr *)&sa, sizeof sa); } while (cr_conn < 0 && errno == EINTR);
+    if (cr_conn < 0) { close(fd); return nullptr; }
     struct ucred cr; socklen_t cl = sizeof cr;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) { close(fd); return nullptr; }
     TConn *c = new TConn{ pid, {} };
@@ -1624,7 +1626,19 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     if (!exports) {
         exports = new std::unordered_map<uint64_t, Export *>; by_identity = new std::unordered_map<tt::IUnknown *, uint64_t>;
         uint64_t r = 0;
-        if (getrandom(&r, sizeof r, 0) != sizeof r) r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
+        {
+            uint8_t *rp = (uint8_t *)&r;
+            size_t rem = sizeof r;
+            bool ok = true;
+            while (rem) {
+                ssize_t gn = getrandom(rp, rem, 0);
+                if (gn < 0) { if (errno == EINTR) continue; ok = false; break; }
+                if (gn == 0) { ok = false; break; }
+                rp += (size_t)gn;
+                rem -= (size_t)gn;
+            }
+            if (!ok) r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
+        }
         next_oid = (r & ~(1ull << 63)) | 1;   /* bug (review 103 F11): 1 in every process */
     }
     Export *e = nullptr;

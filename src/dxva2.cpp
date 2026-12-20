@@ -1242,11 +1242,10 @@ public:
     HRESULT WINAPI CreateVideoSurface(UINT w, UINT h, UINT fmt, UINT pool, DWORD, UINT type, UINT num_surfaces,
                                       void **surfaces, HANDLE *shared) override
     {
-        if (!num_surfaces || num_surfaces > 0xFFFF) return E_INVALIDARG;
+        if (!num_surfaces || num_surfaces > 0xFFFF || type > 2 || !w || !h) return E_INVALIDARG;
+        if (shared && num_surfaces > 1) return E_INVALIDARG;
         if (!surfaces || !tt_mem_writable(surfaces, (size_t)num_surfaces * sizeof(*surfaces))) return E_POINTER;
         memset(surfaces, 0, (size_t)num_surfaces * sizeof(*surfaces));
-        if (type > 2 || !w || !h) return E_INVALIDARG;
-        if (shared && num_surfaces > 1) return E_INVALIDARG;
         if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
             HRESULT hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt);
             if (hr < 0) return hr;
@@ -1265,7 +1264,7 @@ public:
     }
     HRESULT WINAPI GetVideoProcessorDeviceCaps(DXVAHD_VPDEVCAPS_ *caps) override
     {
-        if (!caps) return E_POINTER;
+        if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         if (has_plugin_) return cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, caps);
         memset(caps, 0, sizeof *caps);
         caps->DeviceType = 1 /* DXVAHD_DEVICE_TYPE_SOFTWARE */;
@@ -1284,6 +1283,8 @@ public:
     {
         if (!formats) return E_POINTER;
         if (!count) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(*formats), &bytes) || !tt_mem_writable(formats, bytes)) return E_POINTER;
         if (has_plugin_) return cbs_.GetVideoProcessorOutputFormats(sw_dev_, &desc_, usage_, count, formats);
         constexpr UINT n = (UINT)(sizeof(dxvahd_output_formats) / sizeof(dxvahd_output_formats[0]));
         if (count != n) return E_INVALIDARG;
@@ -1294,6 +1295,8 @@ public:
     {
         if (!formats) return E_POINTER;
         if (!count) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(*formats), &bytes) || !tt_mem_writable(formats, bytes)) return E_POINTER;
         if (has_plugin_) return cbs_.GetVideoProcessorInputFormats(sw_dev_, &desc_, usage_, count, formats);
         constexpr UINT n = (UINT)(sizeof(dxvahd_input_formats) / sizeof(dxvahd_input_formats[0]));
         if (count != n) return E_INVALIDARG;
@@ -1304,6 +1307,8 @@ public:
     {
         if (!caps) return E_POINTER;
         if (!count) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(*caps), &bytes) || !tt_mem_writable(caps, bytes)) return E_POINTER;
         if (has_plugin_) return cbs_.GetVideoProcessorCaps(sw_dev_, &desc_, usage_, count, caps);
         if (count != 1) return E_INVALIDARG;
         memset(caps, 0, sizeof *caps);
@@ -1313,21 +1318,26 @@ public:
     }
     HRESULT WINAPI GetVideoProcessorCustomRates(const GUID *vp_guid, UINT count, DXVAHD_CUSTOM_RATE_DATA_ *rates) override
     {
-        if (!vp_guid || !rates) return E_POINTER;
+        if (!vp_guid || !rates || !tt_mem_readable(vp_guid, sizeof(*vp_guid))) return E_POINTER;
         if (!count) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(*rates), &bytes) || !tt_mem_writable(rates, bytes)) return E_POINTER;
         if (has_plugin_) return cbs_.GetVideoProcessorCustomRates(sw_dev_, vp_guid, count, rates);
         return E_INVALIDARG;   /* CustomRateCount is 0 */
     }
     HRESULT WINAPI GetVideoProcessorFilterRange(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *range) override
     {
-        if (!range) return E_POINTER;
+        if (!range || !tt_mem_writable(range, sizeof(*range))) return E_POINTER;
         if (has_plugin_) return cbs_.GetVideoProcessorFilterRange(sw_dev_, filter, range);
         return dxvahd_builtin_filter_range(filter, range) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CreateVideoProcessor(const GUID *vp_guid, IDXVAHD_VideoProcessor_ **vp) override
     {
-        if (vp) *vp = nullptr;
-        if (!vp_guid || !vp) return E_POINTER;
+        if (vp) {
+            if (!tt_mem_writable(vp, sizeof(*vp))) return E_POINTER;
+            *vp = nullptr;
+        }
+        if (!vp_guid || !vp || !tt_mem_readable(vp_guid, sizeof(*vp_guid))) return E_POINTER;
         HANDLE sw_vp = nullptr;
         UINT max_streams = DXVAHD_MAX_STREAMS_;
         if (has_plugin_) {

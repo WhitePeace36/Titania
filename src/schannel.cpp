@@ -362,11 +362,11 @@ static int schannel_verify_cb(int ok, X509_STORE_CTX *xctx)
     return 1;
 }
 
-static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_gen, unsigned *out_eff_gen)
+static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_gen, unsigned *out_eff_gen, bool is_dtls = false)
 {
     pthread_once(&ssl_ex_once, init_ssl_ex);
     unsigned cur_raw = tt_tls_trust_generation();
-    uint64_t key = ((uint64_t)(uint32_t)min_ver << 32) | (uint32_t)max_ver;
+    uint64_t key = ((uint64_t)(is_dtls ? 1u : 0u) << 48) | ((uint64_t)(uint16_t)min_ver << 16) | (uint16_t)max_ver;
     {
         tt::ScopedLock l(ctx_cache_lock);
         if (ctx_cache_raw_gen == cur_raw && shared_root_store) {
@@ -406,22 +406,29 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_g
             SSL_CTX_up_ref(it->second);
             ret = it->second;
         } else {
-            SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+            SSL_CTX *ctx = SSL_CTX_new(is_dtls ? DTLS_client_method() : TLS_client_method());
             if (ctx) {
                 SSL_CTX_set_min_proto_version(ctx, min_ver);
                 SSL_CTX_set_max_proto_version(ctx, max_ver);
-                if (max_ver < TLS1_2_VERSION) {
-                    SSL_CTX_set_security_level(ctx, 0);
-                    SSL_CTX_set_cipher_list(ctx, "DEFAULT:@SECLEVEL=0");
+                if (is_dtls) {
+                    if (min_ver == DTLS1_VERSION) SSL_CTX_set_security_level(ctx, 0);
+                    SSL_CTX_set_options(ctx, SSL_OP_NO_QUERY_MTU);
+                    X509_STORE_up_ref(shared_root_store);
+                    SSL_CTX_set_cert_store(ctx, shared_root_store);
                 } else {
-                    SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
+                    if (max_ver < TLS1_2_VERSION) {
+                        SSL_CTX_set_security_level(ctx, 0);
+                        SSL_CTX_set_cipher_list(ctx, "DEFAULT:@SECLEVEL=0");
+                    } else {
+                        SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20:RSA+AESGCM:@SECLEVEL=1");
+                    }
+                    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
+                    X509_STORE_up_ref(shared_root_store);
+                    SSL_CTX_set_cert_store(ctx, shared_root_store);
+                    SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
+                    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
+                    SSL_CTX_sess_set_new_cb(ctx, on_new_session);
                 }
-                SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION | SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
-                X509_STORE_up_ref(shared_root_store);
-                SSL_CTX_set_cert_store(ctx, shared_root_store);
-                SSL_CTX_set_mode(ctx, SSL_MODE_RELEASE_BUFFERS);
-                SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
-                SSL_CTX_sess_set_new_cb(ctx, on_new_session);
                 ctx_cache[key] = ctx;
                 SSL_CTX_up_ref(ctx);   /* caller's ref in addition to cache's ref */
                 ret = ctx;
@@ -1096,28 +1103,31 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     c->min_ver = TLS1_2_VERSION; c->max_ver = is_v5 ? TLS1_3_VERSION : TLS1_2_VERSION;
     c->cert = cred_cert; c->pkey = cred_pkey;
     if (c->is_dtls) {
-        if (c->is_server) pthread_once(&ssl_ex_once, init_ssl_ex);
-        c->ssl_ctx = SSL_CTX_new(c->cred_use == 3u ? DTLS_method() : (c->is_server ? DTLS_server_method() : DTLS_client_method()));
-        if (c->ssl_ctx) {
-            int dmin = (protocols & (SP_PROT_DTLS_CLIENT | SP_PROT_DTLS_SERVER)) ? DTLS1_VERSION : DTLS1_2_VERSION;
-            int dmax = (protocols & (SP_PROT_DTLS1_2_CLIENT | SP_PROT_DTLS1_2_SERVER)) ? DTLS1_2_VERSION : DTLS1_VERSION;
-            SSL_CTX_set_min_proto_version(c->ssl_ctx, dmin);
-            SSL_CTX_set_max_proto_version(c->ssl_ctx, dmax);
-            if (dmin == DTLS1_VERSION) SSL_CTX_set_security_level(c->ssl_ctx, 0);
-            SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_QUERY_MTU);
-            if (c->is_server) {
+        int dmin = (protocols & (SP_PROT_DTLS_CLIENT | SP_PROT_DTLS_SERVER)) ? DTLS1_VERSION : DTLS1_2_VERSION;
+        int dmax = (protocols & (SP_PROT_DTLS1_2_CLIENT | SP_PROT_DTLS1_2_SERVER)) ? DTLS1_2_VERSION : DTLS1_VERSION;
+        c->min_ver = dmin; c->max_ver = dmax;
+        if (!c->is_server) {
+            c->ssl_ctx = get_shared_ssl_ctx(dmin, dmax, &c->raw_gen, &c->eff_gen, true);
+        } else {
+            pthread_once(&ssl_ex_once, init_ssl_ex);
+            c->ssl_ctx = SSL_CTX_new(c->cred_use == 3u ? DTLS_method() : DTLS_server_method());
+            if (c->ssl_ctx) {
+                SSL_CTX_set_min_proto_version(c->ssl_ctx, dmin);
+                SSL_CTX_set_max_proto_version(c->ssl_ctx, dmax);
+                if (dmin == DTLS1_VERSION) SSL_CTX_set_security_level(c->ssl_ctx, 0);
+                SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_QUERY_MTU);
                 SSL_CTX_set_alpn_select_cb(c->ssl_ctx, alpn_select_cb, nullptr);
                 if ((c->cert && SSL_CTX_use_certificate(c->ssl_ctx, c->cert) != 1) ||
                     (c->pkey && SSL_CTX_use_PrivateKey(c->ssl_ctx, c->pkey) != 1)) {
                     cred_destroy(c);
                     return SEC_E_UNKNOWN_CREDENTIALS;
                 }
+                if (c->cred_use & 2u /* SECPKG_CRED_OUTBOUND */) {
+                    c->raw_gen = tt_tls_trust_generation();
+                    if (X509_STORE *st = (X509_STORE *)tt_tls_get_x509_store(&c->eff_gen))
+                        SSL_CTX_set_cert_store(c->ssl_ctx, st);
+                }
             }
-            if (c->cred_use & 2u /* SECPKG_CRED_OUTBOUND */) {
-                if (X509_STORE *st = (X509_STORE *)tt_tls_get_x509_store(&c->eff_gen))
-                    SSL_CTX_set_cert_store(c->ssl_ctx, st);
-            }
-            c->min_ver = dmin; c->max_ver = dmax;
         }
     } else if (c->is_server) {
         if (protocols) {
@@ -2077,11 +2087,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
-        if (nc->is_dtls || (!cr->is_server && cr->raw_gen == tt_tls_trust_generation())) {
+        if (!cr->is_server && cr->raw_gen == tt_tls_trust_generation()) {
             nc->trust_gen = cr->eff_gen;
             nc->ssl = SSL_new(cr->ssl_ctx);
         } else {
-            SSL_CTX *fresh = get_shared_ssl_ctx(cr->min_ver, cr->max_ver, nullptr, &nc->trust_gen);
+            SSL_CTX *fresh = get_shared_ssl_ctx(cr->min_ver, cr->max_ver, nullptr, &nc->trust_gen, nc->is_dtls);
             nc->ssl = fresh ? SSL_new(fresh) : nullptr;
             if (fresh) SSL_CTX_free(fresh);
         }

@@ -3892,12 +3892,17 @@ static WINAPI HRESULT tt_ADSIGetObjectAttributes(void *hDSObject, WCHAR **pAttri
     if (!sess) return E_INVALIDARG_;
 
     std::set<std::u16string> want;
-    if (pAttributeNames && dwNumberAttributes != (DWORD)-1) {
+    if (pAttributeNames && dwNumberAttributes != (DWORD)-1 && dwNumberAttributes > 0) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)dwNumberAttributes, sizeof(WCHAR *), &bytes) ||
+            !tt_mem_readable(pAttributeNames, bytes))
+            return E_POINTER_;
         for (DWORD i = 0; i < dwNumberAttributes; i++) {
-            if (!tt_mem_readable(pAttributeNames + i, sizeof(WCHAR *))) break;
+            WCHAR *nm = pAttributeNames[i];
+            if (!nm) continue;
             std::u16string a;
-            if (pAttributeNames[i] && read_wstr(pAttributeNames[i], a, 256))
-                want.insert(u16_lower(a));
+            if (!read_wstr(nm, a, 256)) return E_POINTER_;
+            want.insert(u16_lower(a));
         }
     }
 
@@ -4010,9 +4015,18 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
 
     std::vector<WCHAR *> attr_ptrs;
     if (pAttributeNames && dwNumberAttributes != (DWORD)-1) {
-        for (DWORD i = 0; i < dwNumberAttributes; i++) {
-            if (!tt_mem_readable(pAttributeNames + i, sizeof(WCHAR *))) break;
-            if (pAttributeNames[i]) attr_ptrs.push_back(pAttributeNames[i]);
+        if (dwNumberAttributes > 0) {
+            size_t bytes = 0;
+            if (__builtin_mul_overflow((size_t)dwNumberAttributes, sizeof(WCHAR *), &bytes) ||
+                !tt_mem_readable(pAttributeNames, bytes))
+                return E_POINTER_;
+            for (DWORD i = 0; i < dwNumberAttributes; i++) {
+                WCHAR *nm = pAttributeNames[i];
+                if (!nm) continue;
+                std::u16string tmp;
+                if (!read_wstr(nm, tmp, 256)) return E_POINTER_;
+                attr_ptrs.push_back(nm);
+            }
         }
         attr_ptrs.push_back(nullptr);
     }
@@ -4309,11 +4323,17 @@ static WINAPI HRESULT tt_ADsGetObjectAttributes(void *hLdap, const WCHAR *szServ
     if (!sp || !szDn || !read_wstr(szDn, d, 16384)) return E_INVALIDARG_;
 
     std::set<std::u16string> want;
-    if (pAttrNames && dwNumAttrs != (DWORD)-1) {
+    if (pAttrNames && dwNumAttrs != (DWORD)-1 && dwNumAttrs > 0) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)dwNumAttrs, sizeof(WCHAR *), &bytes) ||
+            !tt_mem_readable(pAttrNames, bytes))
+            return E_POINTER_;
         for (DWORD i = 0; i < dwNumAttrs; i++) {
-            if (!tt_mem_readable(pAttrNames + i, sizeof(WCHAR *))) break;
+            WCHAR *nm = pAttrNames[i];
+            if (!nm) continue;
             std::u16string a;
-            if (pAttrNames[i] && read_wstr(pAttrNames[i], a, 256)) want.insert(u16_lower(a));
+            if (!read_wstr(nm, a, 256)) return E_POINTER_;
+            want.insert(u16_lower(a));
         }
     }
     std::vector<std::pair<std::u16string, std::vector<std::u16string>>> found;
@@ -4390,9 +4410,18 @@ static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, cons
     if (szFilter) read_wstr(szFilter, filt, 16384);
     std::vector<WCHAR *> attr_ptrs;
     if (pAttrNames && dwNumAttrs != (DWORD)-1) {
-        for (DWORD i = 0; i < dwNumAttrs; i++) {
-            if (!tt_mem_readable(pAttrNames + i, sizeof(WCHAR *))) break;
-            if (pAttrNames[i]) attr_ptrs.push_back(pAttrNames[i]);
+        if (dwNumAttrs > 0) {
+            size_t bytes = 0;
+            if (__builtin_mul_overflow((size_t)dwNumAttrs, sizeof(WCHAR *), &bytes) ||
+                !tt_mem_readable(pAttrNames, bytes))
+                return E_POINTER_;
+            for (DWORD i = 0; i < dwNumAttrs; i++) {
+                WCHAR *nm = pAttrNames[i];
+                if (!nm) continue;
+                std::u16string tmp;
+                if (!read_wstr(nm, tmp, 256)) return E_POINTER_;
+                attr_ptrs.push_back(nm);
+            }
         }
         attr_ptrs.push_back(nullptr);
     }

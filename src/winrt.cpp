@@ -640,9 +640,9 @@ struct ParamExtra { std::string sig; };
 
 static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR **el, const RoLocator *loc, GUID *iid, HANDLE *extra)
 {
-    if (extra) *extra = nullptr;
     if (!iid) return E_INVALIDARG;
-    memset(iid, 0, sizeof *iid);
+    if (!tt_mem_writable(iid, sizeof *iid)) return E_POINTER;
+    if (extra && !tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
     if (!n || !el || !loc) return E_INVALIDARG;
     std::string sig;
     HRESULT hr = elements_sig(loc, n, el, 0, sig);
@@ -653,15 +653,19 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     std::string data((const char *)ns, sizeof ns);
     data += sig;
     if (!EVP_Digest(data.data(), data.size(), h, nullptr, EVP_sha1(), nullptr)) return E_OUTOFMEMORY;
-    iid->d1 = (DWORD)h[0] << 24 | (DWORD)h[1] << 16 | (DWORD)h[2] << 8 | h[3];
-    iid->d2 = (WORD)(h[4] << 8 | h[5]);
-    iid->d3 = (WORD)(((h[6] << 8 | h[7]) & 0x0FFF) | 0x5000);
-    memcpy(iid->d4, h + 8, 8);
-    iid->d4[0] = (unsigned char)((iid->d4[0] & 0x3F) | 0x80);
+    ParamExtra *ex = nullptr;
     if (extra) {
-        *extra = (HANDLE)new (std::nothrow) ParamExtra{ sig };
-        if (!*extra) return E_OUTOFMEMORY;
+        ex = new (std::nothrow) ParamExtra{ sig };
+        if (!ex) return E_OUTOFMEMORY;
     }
+    GUID res = {};
+    res.d1 = (DWORD)h[0] << 24 | (DWORD)h[1] << 16 | (DWORD)h[2] << 8 | h[3];
+    res.d2 = (WORD)(h[4] << 8 | h[5]);
+    res.d3 = (WORD)(((h[6] << 8 | h[7]) & 0x0FFF) | 0x5000);
+    memcpy(res.d4, h + 8, 8);
+    res.d4[0] = (unsigned char)((res.d4[0] & 0x3F) | 0x80);
+    *iid = res;
+    if (extra) *extra = (HANDLE)ex;
     return S_OK;
 }
 static WINAPI void tt_RoFreeParameterizedTypeExtra(HANDLE extra) { delete (ParamExtra *)extra; }

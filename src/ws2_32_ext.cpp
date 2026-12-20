@@ -1073,7 +1073,8 @@ void tt_ws2::notify_removed(tt_sock *s, sock_notify *n)
 void tt_ws2::notify_drain()
 {
     epoll_event evs[64];
-    int k = epoll_wait(nt_fd, evs, 64, 0);
+    int k;
+    do { k = epoll_wait(nt_fd, evs, 64, 0); } while (k < 0 && errno == EINTR);
     for (int i = 0; i < k; i++) {
         tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: a removed registration's reference goes after this batch */
         uint32_t e = evs[i].events, ev = 0;

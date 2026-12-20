@@ -1268,7 +1268,9 @@ static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int t
         if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return false;
         if (ssl) {
             ERR_clear_error();
+            errno = 0;
             int n = SSL_write(ssl, data + sent, (int)std::min<size_t>(len - sent, 65536));
+            int saved_errno = errno;
             if (n > 0) { sent += (size_t)n; continue; }
             int err = SSL_get_error(ssl, n);
             ERR_clear_error();
@@ -1277,6 +1279,7 @@ static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int t
                 continue;
             }
             if (err == SSL_ERROR_WANT_WRITE) continue;
+            if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
             return false;
         } else {
             ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
@@ -1295,7 +1298,9 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
                 if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2; /* timeout */
             }
             ERR_clear_error();
+            errno = 0;
             int n = SSL_read(ssl, buf, (int)std::min<size_t>(maxLen, 65536));
+            int saved_errno = errno;
             if (n > 0) return n;
             int err = SSL_get_error(ssl, n);
             ERR_clear_error();
@@ -1307,6 +1312,7 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
                 if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return -2;
                 continue;
             }
+            if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
             if (err == SSL_ERROR_ZERO_RETURN) return 0;
             return -1;
         }
@@ -1328,12 +1334,15 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
 static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
     for (;;) {
         ERR_clear_error();
+        errno = 0;
         int r = SSL_connect(ssl);
+        int saved_errno = errno;
         if (r == 1) return true;
         int err = SSL_get_error(ssl, r);
         ERR_clear_error();
         if (err == SSL_ERROR_WANT_READ) { if (!sock_wait_io(fd, POLLIN, timeoutMs)) return false; }
         else if (err == SSL_ERROR_WANT_WRITE) { if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return false; }
+        else if (err == SSL_ERROR_SYSCALL && r < 0 && saved_errno == EINTR) continue;
         else return false;
     }
 }
@@ -1375,7 +1384,7 @@ static int tcp_connect_host(WS_CHANNEL *ch, const std::string &host, USHORT port
             fd = s;
             break;
         }
-        if (errno == EINPROGRESS) {
+        if (errno == EINPROGRESS || errno == EINTR) {
             if (sock_wait_io(s, POLLOUT, timeoutMs)) {
                 int soErr = 0; socklen_t slen = sizeof(soErr);
                 if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &slen) == 0 && soErr == 0) {
@@ -2068,10 +2077,14 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         struct in6_addr a6{};
         if (inet_pton(AF_INET, cleanHost.c_str(), &a4) == 1 ||
             inet_pton(AF_INET6, cleanHost.c_str(), &a6) == 1) {
-            X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), cleanHost.c_str());
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), cleanHost.c_str()) != 1) {
+                ERR_clear_error(); cleanup_local(); return WS_E_SECURITY_SYSTEM_FAILURE;
+            }
         } else {
             SSL_set_tlsext_host_name(ssl, cleanHost.c_str());
-            X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cleanHost.c_str(), cleanHost.size());
+            if (X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cleanHost.c_str(), cleanHost.size()) != 1) {
+                ERR_clear_error(); cleanup_local(); return WS_E_SECURITY_SYSTEM_FAILURE;
+            }
         }
         SSL_set_fd(ssl, fd);
         if (!ssl_connect_nb(fd, ssl, timeout)) {
@@ -2482,6 +2495,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
             resp += clbuf;
             if (!sock_write_all(channel->sockFd, channel->ssl, (const BYTE *)resp.data(), resp.size(), timeout) ||
                 (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->ssl, payload, payloadLen, timeout))) {
+                io.closeAfter = true;
                 return WS_E_ENDPOINT_DISCONNECTED;
             }
             return S_OK;
@@ -2497,8 +2511,10 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
         if (hasSessionDictHdr) frame.push_back(0x00); /* 0 new session dictionary bytes */
         if (payloadLen > 0 && payload)
             frame.insert(frame.end(), payload, payload + payloadLen);
-        if (!sock_write_all(channel->sockFd, channel->ssl, frame.data(), frame.size(), timeout))
+        if (!sock_write_all(channel->sockFd, channel->ssl, frame.data(), frame.size(), timeout)) {
+            io.closeAfter = true;
             return WS_E_ENDPOINT_DISCONNECTED;
+        }
         return S_OK;
     }
 

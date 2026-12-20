@@ -2724,7 +2724,7 @@ static UINT act_ini(Package *p, bool remove)
         if (stat(up.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
         if (st.st_size == 0) { unlink(up.c_str()); return; }
         if (st.st_size > 4096) return;
-        FILE *f = fopen(up.c_str(), "rb");
+        FILE *f = fopen(up.c_str(), "rbe");
         if (!f) return;
         std::string data((size_t)st.st_size, '\0');
         size_t n = fread(data.data(), 1, data.size(), f);

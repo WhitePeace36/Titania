@@ -5802,15 +5802,30 @@ static WINAPI DWORD tt_DnsDisableIdnEncoding(DWORD flags, const WCHAR *name)
     if (name && !dns26_wstr(name, s, 1024)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
+static bool dns_getrandom_full(void *buf, size_t len)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (len) {
+        ssize_t n = getrandom(p, len, 0);
+        if (n < 0) { if (errno == EINTR) continue; return false; }
+        if (n == 0) return false;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
 static WINAPI DWORD tt_DnsUnicodeToUtf8(const WCHAR *in, DWORD in_len)
 {
-    if (!in || !in_len || !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR))) return 0;
+    size_t bytes = 0;
+    if (!in || !in_len || in_len > (DWORD)INT32_MAX ||
+        __builtin_mul_overflow((size_t)in_len, sizeof(WCHAR), &bytes) ||
+        !tt_mem_readable(in, bytes)) return 0;
     int need = tt_utf16_to_utf8(in, (int)in_len, nullptr, 0);
     return need > 0 ? (DWORD)need : 0;
 }
 static WINAPI DWORD tt_DnsUtf8ToUnicode(const char *in, DWORD in_len)
 {
-    if (!in || !in_len || !tt_mem_readable(in, in_len)) return 0;
+    if (!in || !in_len || in_len > (DWORD)INT32_MAX || !tt_mem_readable(in, in_len)) return 0;
     int need = tt_utf8_to_utf16(in, (int)in_len, nullptr, 0);
     return need > 0 ? (DWORD)need : 0;
 }
@@ -6094,7 +6109,7 @@ static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *quer
     BYTE q[1472];
     DWORD qlen = sizeof q;
     WORD xid = 0;
-    if (getrandom(&xid, sizeof xid, 0) != (ssize_t)sizeof xid) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
+    if (!dns_getrandom_full(&xid, sizeof xid)) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
     if (!st) {
         DWORD keep = tt_get_last_error();   /* write_question's failures are a status here, not the caller's last error */
         std::string name = to8(query, CS_UNICODE);
@@ -6116,7 +6131,9 @@ static WINAPI DWORD tt_DnsValidateServer_A(const DWORD *ip, const char *query, D
 static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
 {
     (void)query;
-    if (cnt && (!ips || !tt_mem_readable(ips, (size_t)cnt * 4))) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (cnt && (!ips || __builtin_mul_overflow((size_t)cnt, sizeof(DWORD), &bytes) || !tt_mem_readable(ips, bytes)))
+        return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query)
@@ -6810,7 +6827,7 @@ static WINAPI WORD tt_Dns_GetRandomXid(void *arg)
 {
     (void)arg;
     WORD x = 0;
-    return getrandom(&x, sizeof x, 0) == (ssize_t)sizeof x ? x : g_dns_xid_seq.fetch_add(0x9E37u, std::memory_order_relaxed);
+    return dns_getrandom_full(&x, sizeof x) ? x : g_dns_xid_seq.fetch_add(0x9E37u, std::memory_order_relaxed);
 }
 static WINAPI BYTE *tt_Dns_SkipPacketName(const BYTE *p, const BYTE *end)
 {

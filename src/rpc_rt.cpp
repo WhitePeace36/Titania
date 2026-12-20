@@ -694,7 +694,9 @@ bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
         if (!endpoint_addr(dir, endpoint_file(ps, b), &sa)) continue;
         int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (s < 0) continue;
-        bool live = !connect(s, (sockaddr *)&sa, sizeof sa);
+        int cr;
+        do { cr = connect(s, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
+        bool live = (cr == 0);
         int why = errno;
         close(s);
         if (!live) { if (why == ECONNREFUSED || why == ENOENT) unlink(path.c_str()); continue; }
@@ -737,7 +739,9 @@ int connect_endpoint(const std::string &protseq, const std::string &endpoint, ui
     if (!endpoint_addr(dir, endpoint_file(ps, endpoint), &sa)) return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (connect(fd, (sockaddr *)&sa, sizeof sa) || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
+    int cr;
+    do { cr = connect(fd, (sockaddr *)&sa, sizeof sa); } while (cr < 0 && errno == EINTR);
+    if (cr < 0 || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
     Hello h = { T_HELLO, (uint32_t)getpid(), assoc };
     if (!write_all(fd, &h, sizeof h)) { close(fd); return -1; }
     return fd;

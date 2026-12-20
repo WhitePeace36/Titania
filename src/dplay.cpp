@@ -3373,7 +3373,7 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
     dst.sin_port = cs.host_port;
     dst.sin_addr.s_addr = cs.host_addr ? cs.host_addr : htonl(INADDR_LOOPBACK);
     int cr = connect(csock, (struct sockaddr *)&dst, sizeof(dst));
-    if (cr < 0 && errno != EINPROGRESS) return fail_cleanup(DPERR_NOSESSIONS_);
+    if (cr < 0 && errno != EINPROGRESS && errno != EINTR) return fail_cleanup(DPERR_NOSESSIONS_);
     if (cr < 0) {
         if (dp4_poll_wait(csock, POLLOUT, 1000) <= 0) return fail_cleanup(DPERR_NOSESSIONS_);
         int so_err = 0;

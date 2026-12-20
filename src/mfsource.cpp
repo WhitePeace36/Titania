@@ -564,8 +564,8 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
         delete j;
     }
 public:
-    explicit StreamByteStream(IStream_ *s) : s_(s) { s->AddRef(); s->Seek(0, 0, nullptr); }
-    ~StreamByteStream() { s_->Release(); tt_mf_ifaces::delete_bytestream_ext_state(ext_); }
+    explicit StreamByteStream(IStream_ *s) : s_(s) { s->AddRef(); tt::AppCall app; s->Seek(0, 0, nullptr); }
+    ~StreamByteStream() { s_->Release(); tt_mf_ifaces::delete_bytestream_ext_state(ext_); pthread_mutex_destroy(&io_); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -589,10 +589,11 @@ public:
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
-        if (!caps) return E_POINTER;
+        if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         AddRef();
         STATSTG_ st = {};
-        HRESULT hr = s_->Stat(&st, 1 /* STATFLAG_NONAME */);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Stat(&st, 1 /* STATFLAG_NONAME */); }
         Release();
         if (hr < 0) return hr;
         *caps = 1 /* READABLE */ | 4 /* SEEKABLE */ | ((st.grfMode & 3) ? 2 /* WRITABLE: STGM_WRITE or STGM_READWRITE */ : 0);
@@ -601,9 +602,11 @@ public:
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len) return E_INVALIDARG;
+        if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
         AddRef();
         STATSTG_ st = {};
-        HRESULT hr = s_->Stat(&st, 1);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->Stat(&st, 1); }
         Release();
         if (hr >= 0) *len = st.cbSize;
         return hr;
@@ -611,7 +614,8 @@ public:
     HRESULT WINAPI SetLength(QWORD len) override
     {
         AddRef();
-        HRESULT hr = s_->SetSize(len);
+        HRESULT hr;
+        { tt::AppCall app; hr = s_->SetSize(len); }
         if (hr >= 0) {
             tt::ScopedLock l(lock_);
             if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
@@ -640,18 +644,22 @@ public:
         if (!buf || (n && !tt_mem_writable(buf, n))) return E_INVALIDARG;
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         AddRef();
-        pthread_mutex_lock(&io_);
+        tt_mutex_lock_plain(&io_);
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
-        HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
-        if (hr >= 0) hr = s_->Read(buf, n, &done);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
+            if (hr >= 0) hr = s_->Read(buf, n, &done);
+        }
         if (hr >= 0) {
             if (done > n) done = n;
             tt::ScopedLock l(lock_);
             if (pos_ == pos) pos_ = pos + done;
         }
-        pthread_mutex_unlock(&io_);
+        tt_mutex_unlock_plain(&io_);
         if (hr < 0) {
             Release();
             if (got) *got = 0;
@@ -678,18 +686,22 @@ public:
         if (!buf || (n && !tt_mem_readable(buf, n))) return E_INVALIDARG;
         if (written && !tt_mem_writable(written, sizeof(*written))) return E_POINTER;
         AddRef();
-        pthread_mutex_lock(&io_);
+        tt_mutex_lock_plain(&io_);
         QWORD pos = 0;
         { tt::ScopedLock l(lock_); pos = pos_; }
         ULONG done = 0;
-        HRESULT hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
-        if (hr >= 0) hr = s_->Write(buf, n, &done);
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = s_->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, nullptr);
+            if (hr >= 0) hr = s_->Write(buf, n, &done);
+        }
         if (hr >= 0) {
             if (done > n) done = n;
             tt::ScopedLock l(lock_);
             if (pos_ == pos) pos_ = pos + done;
         }
-        pthread_mutex_unlock(&io_);
+        tt_mutex_unlock_plain(&io_);
         if (hr < 0) {
             Release();
             if (written) *written = 0;
