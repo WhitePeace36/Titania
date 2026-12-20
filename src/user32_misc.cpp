@@ -90,14 +90,14 @@ static WINAPI BOOL tt_LockSetForegroundWindow(UINT code)
  * (handles are small pseudo values 0x4E00 + slot recognized by security_objects.cpp & ntdll.cpp). */
 namespace {
 struct user_object { char name[128]; bool desktop; bool used; bool builtin; bool interactive; int winsta_id; int refs; };
-struct user_handle { bool used; int obj; BOOL inherit; DWORD access; };
+struct user_handle { bool used; int obj; uint8_t flags; DWORD access; };
 user_object user_objects[128] = {
     { "WinSta0", false, true, true, true, -1, 1 },
     { "Default", true, true, true, false, 0, 1 },
 };
 user_handle user_handles[64] = {
-    { true, 0, FALSE, 0x000F037Fu },
-    { true, 1, FALSE, 0x000F01FFu },
+    { true, 0, 0, 0x000F037Fu },
+    { true, 1, 0, 0x000F01FFu },
 };
 pthread_mutex_t user_objects_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_once_t user_objects_once = PTHREAD_ONCE_INIT;
@@ -188,13 +188,13 @@ user_object *user_obj_locked(HANDLE h)
     user_handle *uh = user_handle_locked(h);
     return uh ? &user_objects[uh->obj] : NULL;
 }
-HANDLE alloc_user_handle_locked(int obj_idx, BOOL inherit, DWORD access)
+HANDLE alloc_user_handle_locked(int obj_idx, uint8_t flags, DWORD access)
 {
     for (int i = 0; i < 64; i++) {
         if (!user_handles[i].used) {
             user_handles[i].used = true;
             user_handles[i].obj = obj_idx;
-            user_handles[i].inherit = inherit != FALSE;
+            user_handles[i].flags = (uint8_t)(flags & 3u);
             user_handles[i].access = access;
             user_objects[obj_idx].refs++;
             return (HANDLE)(uintptr_t)(0x4E00 + i);
@@ -262,7 +262,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             (desktop || user_objects[i].refs > 0 || user_objects[i].builtin) &&
             (!desktop || user_objects[i].winsta_id == cur_ws) &&
             !strcasecmp(user_objects[i].name, n)) {
-            HANDLE h = alloc_user_handle_locked(i, inherit, mapped);
+            HANDLE h = alloc_user_handle_locked(i, (uint8_t)(inherit ? 1u : 0u), mapped);
             free(n);
             if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
             return h;
@@ -278,7 +278,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     user_objects[free_obj].winsta_id = desktop ? cur_ws : -1;
     user_objects[free_obj].refs = 0;
     free(n);
-    HANDLE h = alloc_user_handle_locked(free_obj, inherit, mapped);
+    HANDLE h = alloc_user_handle_locked(free_obj, (uint8_t)(inherit ? 1u : 0u), mapped);
     if (!h) { user_objects[free_obj].used = false; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return h;
 }
@@ -496,18 +496,43 @@ static bool winsta_has_desktops_locked(int ws)
     }
     return false;
 }
+/* Release a validated user handle slot; returns 0 on success, 1 if busy, 2 if protected from close. */
+int release_user_handle_locked(HANDLE h, user_handle *uh, bool honor_protect)
+{
+    int oi = uh->obj;
+    bool desk = user_objects[oi].desktop;
+    if (honor_protect && (uh->flags & 2u)) return 2;
+    if (desk) {
+        if (h == (HANDLE)(uintptr_t)0x4E01) return 1;
+        for (const auto &e : thread_desktops) if (e.second == h) return 1;
+    } else if (h == process_winsta) {
+        return 1;
+    }
+    uh->used = false;
+    uh->flags = 0;
+    if (user_objects[oi].refs > 0) user_objects[oi].refs--;
+    if (desk) {
+        if (user_objects[oi].refs == 0 && !user_objects[oi].builtin) {
+            int ws = user_objects[oi].winsta_id;
+            user_objects[oi].used = false;
+            if (input_desktop_obj == oi) { input_desktop_obj = 1; input_desktop_handle = (HANDLE)(uintptr_t)0x4E01; }
+            if (ws >= 0 && ws < 128 && user_objects[ws].used && !user_objects[ws].desktop &&
+                !user_objects[ws].builtin && user_objects[ws].refs == 0 && !winsta_has_desktops_locked(ws))
+                user_objects[ws].used = false;
+        }
+        if (input_desktop_handle == h) input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
+    } else if (user_objects[oi].refs == 0 && !user_objects[oi].builtin && !winsta_has_desktops_locked(oi)) {
+        user_objects[oi].used = false;
+    }
+    return 0;
+}
 static WINAPI BOOL tt_CloseWindowStation(HANDLE h)
 {
     ensure_user_objects_init();
     tt::ScopedLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh || user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (h == process_winsta) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
-    int oi = uh->obj;
-    uh->used = false;
-    if (user_objects[oi].refs > 0) user_objects[oi].refs--;
-    if (user_objects[oi].refs == 0 && !user_objects[oi].builtin && !winsta_has_desktops_locked(oi))
-        user_objects[oi].used = false;
+    if (release_user_handle_locked(h, uh, false) == 1) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_CloseDesktop(HANDLE h)
@@ -516,23 +541,7 @@ static WINAPI BOOL tt_CloseDesktop(HANDLE h)
     tt::ScopedLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh || !user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    bool in_use = (h == (HANDLE)(uintptr_t)0x4E01);
-    if (!in_use) {
-        for (const auto &e : thread_desktops) if (e.second == h) { in_use = true; break; }
-    }
-    if (in_use) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
-    int oi = uh->obj;
-    uh->used = false;
-    if (user_objects[oi].refs > 0) user_objects[oi].refs--;
-    if (user_objects[oi].refs == 0 && !user_objects[oi].builtin) {
-        int ws = user_objects[oi].winsta_id;
-        user_objects[oi].used = false;
-        if (input_desktop_obj == oi) { input_desktop_obj = 1; input_desktop_handle = (HANDLE)(uintptr_t)0x4E01; }
-        if (ws >= 0 && ws < 128 && user_objects[ws].used && !user_objects[ws].desktop &&
-            !user_objects[ws].builtin && user_objects[ws].refs == 0 && !winsta_has_desktops_locked(ws))
-            user_objects[ws].used = false;
-    }
-    if (input_desktop_handle == h) input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
+    if (release_user_handle_locked(h, uh, false) == 1) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
     return TRUE;
 }
 typedef BOOL (WINAPI *name_enum_w)(WCHAR *, LPARAM);
@@ -618,7 +627,7 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
         user_handle *uh = user_handle_locked(h);
         if (!uh) return FALSE;   /* Windows 11: last error and *needed untouched */
         obj_idx = uh->obj;
-        h_inherit = uh->inherit;
+        h_inherit = (uh->flags & 1u) != 0;
         copy = user_objects[obj_idx];
         cur_input = input_desktop_obj;
     }
@@ -663,10 +672,82 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
 }
 static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
 {
-    (void)index; (void)buf; (void)len;
+    ensure_user_objects_init();
     tt::ScopedLock l(user_objects_lock);
-    if (!user_obj_locked(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    user_handle *uh = user_handle_locked(h);
+    if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (index == 1 /* UOI_FLAGS */ && buf && len >= 12 && tt_mem_readable(buf, 12)) {
+        DWORD f[3];
+        memcpy(f, buf, 12);
+        uh->flags = (uint8_t)((uh->flags & ~1u) | (f[0] ? 1u : 0u));
+    }
     return TRUE;
+}
+/* Direct sync.cpp / ntdll.cpp bridges for 0x4E00..0x4E3F user object handles (zero name round-trips). */
+bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out)
+{
+    ensure_user_objects_init();
+    tt::ScopedLock l(user_objects_lock);
+    user_handle *uh = user_handle_locked(h);
+    if (!uh) return false;
+    *flags_out = uh->flags & 3u;
+    return true;
+}
+bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value)
+{
+    ensure_user_objects_init();
+    tt::ScopedLock l(user_objects_lock);
+    user_handle *uh = user_handle_locked(h);
+    if (!uh) return false;
+    mask &= 3u;
+    uh->flags = (uint8_t)((uh->flags & ~mask) | (value & mask));
+    return true;
+}
+NTSTATUS tt_user_object_close_handle(HANDLE h)
+{
+    ensure_user_objects_init();
+    tt::ScopedLock l(user_objects_lock);
+    user_handle *uh = user_handle_locked(h);
+    if (!uh) return (NTSTATUS)0xC0000008;
+    int r = release_user_handle_locked(h, uh, true);
+    if (r == 2) return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
+    return r == 0 ? 0 : (NTSTATUS)0xC0000008;
+}
+bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
+{
+    ensure_user_objects_init();
+    tt::ScopedLock l(user_objects_lock);
+    user_handle *uh = user_handle_locked(src);
+    if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    bool close_src = (opts & 1 /* DUPLICATE_CLOSE_SOURCE */) != 0;
+    if (!has_target) {
+        if (close_src && release_user_handle_locked(src, uh, true) != 0) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        return true;
+    }
+    if (!same_proc) { tt_set_last_error(ERROR_NOT_SUPPORTED); return false; }
+    HANDLE nh = NULL;
+    if (dst) {
+        int oi = uh->obj;
+        DWORD want_acc = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? uh->access
+                       : (user_objects[oi].desktop ? map_desktop_access(access) : map_winsta_access(access));
+        uint8_t fl = (opts & 4 /* DUPLICATE_SAME_ATTRIBUTES */) ? (uint8_t)(uh->flags & 3u) : (uint8_t)(inherit ? 1u : 0u);
+        nh = alloc_user_handle_locked(oi, fl, want_acc);
+        if (!nh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        memcpy(dst, &nh, sizeof nh);
+    }
+    if (close_src && release_user_handle_locked(src, uh, true) != 0) {
+        if (nh) {
+            if (user_handle *nuh = user_handle_locked(nh)) release_user_handle_locked(nh, nuh, false);
+            HANDLE zero = NULL;
+            memcpy(dst, &zero, sizeof zero);
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    return true;
 }
 static WINAPI BOOL tt_SetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len) { return tt_SetUserObjectInformationW(h, index, buf, len); }
 static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWORD len, DWORD *needed)

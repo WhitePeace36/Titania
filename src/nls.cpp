@@ -96,23 +96,20 @@ void widen(const char *s, WCHAR *w, size_t cap) { size_t i = 0; for (; s[i] && i
 ustr widen(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
 
 static constexpr int NAME_CACHE_SZ = 8;
-__thread struct { WCHAR name[86]; tt_nls_locale *l; } name_cache[NAME_CACHE_SZ];
+__thread tt_nls_locale *name_cache[NAME_CACHE_SZ];
 __thread unsigned name_cache_next;
 
 tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false)
 {
     for (int i = 0; i < NAME_CACHE_SZ; i++)
-        if (name_cache[i].l && (allow_transient || !name_cache[i].l->transient) && ieq(name_cache[i].name, name))
-            return name_cache[i].l;
+        if (name_cache[i] && (allow_transient || !name_cache[i]->transient) && ieq(name_cache[i]->name, name))
+            return name_cache[i];
     int n = nlocs.load(std::memory_order_acquire);
     for (int i = 0; i < n; i++) {
         if ((allow_transient || !locs[i]->transient) && ieq(locs[i]->name, name)) {
             tt_nls_locale *r = locs[i];
             unsigned slot = name_cache_next++ & (NAME_CACHE_SZ - 1);
-            size_t k = 0;
-            for (; k + 1 < 86 && r->name[k]; k++) name_cache[slot].name[k] = r->name[k];
-            name_cache[slot].name[k] = 0;
-            name_cache[slot].l = r;
+            name_cache[slot] = r;
             return r;
         }
     }

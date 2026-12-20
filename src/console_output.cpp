@@ -100,22 +100,25 @@ void sgr(std::string &out, WORD a)
     out += b;
 }
 void move(std::string &out, Buffer *b, int x, int y) { char s[32]; snprintf(s, sizeof s, "\033[%d;%dH", y - b->window.Top + 1, x + 1); out += s; }
-void flush(Buffer *b, const std::string &out)
+void flush_fd(int fd, const std::string &out)
 {
-    if (b != active || b->fd < 0 || out.empty()) return;
+    if (fd < 0 || out.empty()) return;
     size_t off = 0;
     while (off < out.size()) {
-        ssize_t r = write(b->fd, out.data() + off, out.size() - off);
+        ssize_t r = write(fd, out.data() + off, out.size() - off);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         off += (size_t)r;
     }
 }
-/* redraw cells (x0..x1 on rows y0..y1, inclusive) and put the cursor back */
-void draw(Buffer *b, int x0, int y0, int x1, int y1)
+void flush(Buffer *b, const std::string &out)
 {
-    if (b != active || b->fd < 0) return;
-    std::string out;
+    if (b != active || b->fd < 0 || out.empty()) return;
+    flush_fd(b->fd, out);
+}
+/* build redraw bytes for cells (x0..x1 on rows y0..y1, inclusive) and cursor */
+void build_draw(std::string &out, Buffer *b, int x0, int y0, int x1, int y1)
+{
     int top = b->window.Top, bottom = b->window.Bottom;
     WORD cur = 0xFFFF;
     std::u16string run;
@@ -135,15 +138,28 @@ void draw(Buffer *b, int x0, int y0, int x1, int y1)
     }
     sgr(out, b->attr);
     move(out, b, b->cx, b->cy);
+}
+/* redraw cells (x0..x1 on rows y0..y1, inclusive) and put the cursor back */
+void draw(Buffer *b, int x0, int y0, int x1, int y1)
+{
+    if (b != active || b->fd < 0) return;
+    std::string out;
+    build_draw(out, b, x0, y0, x1, y1);
     flush(b, out);
+}
+void build_draw_all(std::string &out, Buffer *b)
+{
+    if (b != active || b->fd < 0) return;
+    out += "\033[2J";
+    build_draw(out, b, 0, b->window.Top, b->w - 1, b->window.Bottom);
+    out += b->cursor_visible ? "\033[?25h" : "\033[?25l";
 }
 void draw_all(Buffer *b)
 {
     if (b != active || b->fd < 0) return;
-    std::string out = "\033[2J";
+    std::string out;
+    build_draw_all(out, b);
     flush(b, out);
-    draw(b, 0, b->window.Top, b->w - 1, b->window.Bottom);
-    flush(b, b->cursor_visible ? std::string("\033[?25h") : std::string("\033[?25l"));
 }
 
 /* the cursor position the terminal reports, when stdin is the same terminal */
@@ -286,12 +302,17 @@ void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, in
 
 /* back from an off-screen buffer: leaving the alternate screen restores what the terminal showed
  * (the model does not know what was there before the program started), then the cursor */
-void show_primary(Buffer *b)
+void build_show_primary(std::string &out, Buffer *b)
 {
-    std::string out = "\033[?1049l";
+    out += "\033[?1049l";
     sgr(out, b->attr);
     move(out, b, b->cx, b->cy);
     out += b->cursor_visible ? "\033[?25h" : "\033[?25l";
+}
+void show_primary(Buffer *b)
+{
+    std::string out;
+    build_show_primary(out, b);
     flush(b, out);
 }
 void destroy(void *p)
@@ -914,20 +935,24 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
 }
 static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
 {
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    if (b == active) return TRUE;
-    Buffer *was = active;
-    active = b;
-    if (b->primary) show_primary(b);
-    else {
-        if ((!was || was->primary) && b->fd >= 0) {
-            ssize_t w;
-            do { w = write(b->fd, "\033[?1049h", 8); } while (w < 0 && errno == EINTR);
+    std::string out;
+    int wfd = -1;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        if (b == active) return TRUE;
+        Buffer *was = active;
+        active = b;
+        wfd = b->fd;
+        if (b->primary) {
+            if (wfd >= 0) build_show_primary(out, b);
+        } else {
+            if ((!was || was->primary) && wfd >= 0) out += "\033[?1049h";
+            build_draw_all(out, b);
         }
-        draw_all(b);
     }
+    flush_fd(wfd, out);
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleScreenBufferSize(HANDLE h, COORD_ size)
@@ -949,18 +974,23 @@ static WINAPI BOOL tt_SetConsoleWindowInfo(HANDLE h, BOOL absolute, const SMALL_
         if (!tt_mem_readable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         in = *r;
     }
-    tt::ScopedLock l(lock);
-    Buffer *b = get(h);
-    if (!b) return FALSE;
-    if (!r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
-    SMALL_RECT_ n = absolute ? in : SMALL_RECT_{ (short)(b->window.Left + in.Left), (short)(b->window.Top + in.Top), (short)(b->window.Right + in.Right), (short)(b->window.Bottom + in.Bottom) };
-    if (n.Left < 0 || n.Top < 0 || n.Right >= b->w || n.Bottom >= b->h || n.Right < n.Left || n.Bottom < n.Top) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* a terminal's size is the user's: the window may move, not grow */
-    if (b->fd >= 0 && (n.Right - n.Left != b->window.Right - b->window.Left || n.Bottom - n.Top != b->window.Bottom - b->window.Top) && b->primary) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    std::string out;
+    int wfd = -1;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) return FALSE;
+        if (!r) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }
+        SMALL_RECT_ n = absolute ? in : SMALL_RECT_{ (short)(b->window.Left + in.Left), (short)(b->window.Top + in.Top), (short)(b->window.Right + in.Right), (short)(b->window.Bottom + in.Bottom) };
+        if (n.Left < 0 || n.Top < 0 || n.Right >= b->w || n.Bottom >= b->h || n.Right < n.Left || n.Bottom < n.Top) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        /* a terminal's size is the user's: the window may move, not grow */
+        if (b->fd >= 0 && (n.Right - n.Left != b->window.Right - b->window.Left || n.Bottom - n.Top != b->window.Bottom - b->window.Top) && b->primary) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        b->window = n;
+        if (b == active && b->fd >= 0) { wfd = b->fd; build_draw_all(out, b); }
     }
-    b->window = n;
-    draw_all(b);
+    flush_fd(wfd, out);
     return TRUE;
 }
 static WINAPI DWORD tt_GetLargestConsoleWindowSize(HANDLE h)

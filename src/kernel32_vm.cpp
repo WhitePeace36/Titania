@@ -5263,9 +5263,9 @@ void tt_address_space_init(const char *exe, char **argv)
     fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
-    if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
-        pread_full(fd, nt, sizeof nt, (off_t)pe) == (int64_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && *(uint16_t *)(nt + 24) == 0x20B &&
-        (*(uint16_t *)(nt + 24 + 70) & 0x20)) {
+    if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
+        pread_full(fd, nt, sizeof nt, (off_t)pe) == (int64_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && tt_rd16_le(nt + 24) == 0x20B &&
+        (tt_rd16_le(nt + 24 + 70) & 0x20)) {
         uint32_t rnd = 0;
         if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) rnd = (uint32_t)getpid() * 2654435761u;
         vm_start = (uintptr_t)0x10000000000ull + ((uintptr_t)(rnd & 0xFFFFFF) << 16);
@@ -5345,8 +5345,9 @@ static bool imports_graphics(int fd)
     for (uint32_t i = 0; i < 512 && (i + 1) * 20 <= (imp_size ? imp_size : 512 * 20); i++) {
         uint8_t d[20]; char name[32] = "";
         off_t o = off(imp_rva + i * 20);
-        if (o < 0 || pread_full(fd, d, 20, o) != 20 || !*(uint32_t *)(d + 12)) break;
-        off_t no = off(*(uint32_t *)(d + 12));
+        uint32_t name_rva = 0;
+        if (o < 0 || pread_full(fd, d, 20, o) != 20 || !(name_rva = tt_rd32_le(d + 12))) break;
+        off_t no = off(name_rva);
         if (no < 0 || pread_full(fd, name, sizeof name - 1, no) <= 0) continue;
         for (const char *g : gfx) if (!strncasecmp(name, g, strlen(g))) return true;
     }
@@ -5360,9 +5361,9 @@ void tt_address_space_init(const char *exe, char **argv)
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
-        if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
+        if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
             pread_full(fd, fh, sizeof fh, (off_t)pe) == (int64_t)sizeof fh && !memcmp(fh, "PE\0\0", 4)) {
-            laa = laa || (*(uint16_t *)(fh + 4 + 18) & 0x20);   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+            laa = laa || (tt_rd16_le(fh + 4 + 18) & 0x20);   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
             uint32_t base = 0, size = 0;   /* ImageBase, SizeOfImage (PE32 optional header +28, +56) */
             if (pread_full(fd, &base, 4, (off_t)pe + 24 + 28) == 4 && pread_full(fd, &size, 4, (off_t)pe + 24 + 56) == 4 &&
                 base >= 0x10000u && size && size <= 0x80000000u - base) {

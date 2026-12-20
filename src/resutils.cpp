@@ -2,6 +2,7 @@
  * resutils.dll: Windows Failover Cluster Resource Utility API (71 exports).
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include <atomic>
 #include <ctype.h>
 #include <set>
@@ -112,7 +113,7 @@ static bool wstr_ieq_n(const WCHAR *a, size_t alen, const WCHAR *b, size_t blen)
     for (size_t i = 0; i < alen; i++) {
         WCHAR ca = a[i], cb = b[i];
         if (ca < 128 && cb < 128) {
-            if (tolower((int)ca) != tolower((int)cb)) return false;
+            if (tt_ascii_tolower((uint32_t)ca) != tt_ascii_tolower((uint32_t)cb)) return false;
         } else if (ca != cb) return false;
     }
     return true;

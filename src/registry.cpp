@@ -224,7 +224,7 @@ struct Key {
 };
 
 struct Registry {
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Key machine, users;
     Key *current_user = nullptr;
     Key *default_user = nullptr;
@@ -256,8 +256,15 @@ struct Registry {
 } reg;
 uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so caches invalidate immediately */
 bool have_links;   /* some key is a link: lookups have to watch for them */
-/* recursive for the registry's own nesting, never held across the program's code: a no-suspend region (a thread
- * stopped by SuspendThread inside it blocked every registry call of the suspender) */
+/* Non-recursive mutex with thread-local ownership flag so tt_reg_key_closed() invoked from ~tt::Ref()
+ * while reg.lock is already held on the current thread never self-deadlocks; never held across guest code. */
+static thread_local bool reg_lock_held;
+struct RegLock {
+    RegLock() { pthread_mutex_lock(&reg.lock); reg_lock_held = true; }
+    ~RegLock() { reg_lock_held = false; pthread_mutex_unlock(&reg.lock); }
+    RegLock(const RegLock &) = delete;
+    RegLock &operator=(const RegLock &) = delete;
+};
 __attribute__((constructor)) static void reg_lock_region(void) { tt_mutex_region(&reg.lock); }
 
 uint64_t now_ft() { return tt_now_ft100(); }
@@ -911,7 +918,7 @@ int lock_fd(int hive)
 void hive_lock(int hive, bool exclusive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (exclusive) while (h.compacting) pthread_cond_wait(&h.compact_cv, &reg.lock);
+    if (exclusive) while (h.compacting) { reg_lock_held = false; pthread_cond_wait(&h.compact_cv, &reg.lock); reg_lock_held = true; }
     if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; return; }
     if (!exclusive && h.sh_depth) { h.sh_depth++; return; }
     int fd = lock_fd(hive);
@@ -1176,10 +1183,12 @@ void compact(int hive)
         /* Drop reg.lock across the blocking write+fsync+rename so concurrent readers never stall;
          * h.compacting serializes any in-process writer while flock(LOCK_EX) holds cross-process exclusion. */
         h.compacting = true;
+        reg_lock_held = false;
         pthread_mutex_unlock(&reg.lock);
         ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
         if (ok) log_ok = tt_write_file_atomic(lpath.c_str(), body.data(), body.size(), 0644, false);
         pthread_mutex_lock(&reg.lock);
+        reg_lock_held = true;
         h.compacting = false;
         pthread_cond_broadcast(&h.compact_cv);
     }
@@ -3388,7 +3397,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) { *out = nullptr; return ERROR_INVALID_PARAMETER; }
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     int pview;
     Cr cr;
     Key *p = key_of(parent, &pview, &cr, true);
@@ -3566,7 +3575,7 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
     }
     std::sort(files.begin(), files.end());
     if (!files.empty()) {
-        tt::ScopedLock l(reg.lock);
+        RegLock l;
         refresh_all();
         if (!reg.no_seed) {
             Txn t0(0);
@@ -3815,7 +3824,7 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     if (is_performance(h)) {
         ULONG_PTR ph = (ULONG_PTR)predefined(h);
         if (ph == 0x80000050u || ph == 0x80000060u) {
-            tt::ScopedLock l(reg.lock);
+            RegLock l;
             Key *k = nullptr; bool cr_unused = false;
             if (find_key(&reg.machine, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", 0, false, 0, &k, &cr_unused, false) == ERROR_SUCCESS && k) {
                 if (const Value *found = find_value(k, Cr{}, name)) {
@@ -3827,7 +3836,7 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
         }
         return query_performance(name, type, data, len, ansi);
     }
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr;
     /* a failed query of a non-NULL handle: REG_NONE (W) and, without a buffer, size 0 (Win11 26100) */
     auto none = [&](LONG e) { if (!ansi) put_u32(type, 0); if (!data) put_u32(len, 0); return e; };
@@ -3851,7 +3860,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     if (ansi && is_string_type(type)) v.data = from_ansi(data, len);
     else if (len) v.data.assign(data, data + len);
     u16 ln = lower(v.name);
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(h, nullptr, nullptr, false, KEY_SET);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_SET)) return e;
@@ -3994,7 +4003,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
 {
     if (!nlen) return ERROR_INVALID_PARAMETER;
     if (is_performance(h)) return performance_key(h, ERROR_NO_MORE_ITEMS);
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr;
     Key *k = key_of(h, nullptr, &cr, true, KEY_ENUM);
     if (!k) return no_key();
@@ -4038,7 +4047,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
         bool ok = ansi ? copy_user(aname, pa[idx], 7) : copy_user(name, pn[idx], 14);
         return ok && put_u32(nlen, 6) ? ERROR_SUCCESS : ERROR_NOACCESS;
     }
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr;
     Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
@@ -4080,7 +4089,7 @@ void clear_key(Key *k);
 LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 {
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     int view;
     Cr cr;
     DWORD del_want = (sub && (!tree || *sub)) ? 0u : (tree ? (KEY_ENUM | KEY_SET) : DELETE_);
@@ -4303,7 +4312,7 @@ void save_mounts()
 
 LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     int view;
     Cr cr;
     Key *s = key_of(hsrc, &view, &cr);
@@ -4333,7 +4342,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
 LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
 {
     if (!h && !sub && !to) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     int view;
     Cr cr;
     Key *p = key_of(h, &view, &cr, false, (sub && *sub) ? 0u : 0x20006u);
@@ -4369,7 +4378,7 @@ LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(h);
     if (!k) return ERROR_INVALID_HANDLE;
     if (LONG e = need_privilege(17 /* SeBackupPrivilege */)) return e;
@@ -4391,7 +4400,7 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
     /* SeRestorePrivilege, then a handle that may write (one opened KEY_READ restores nothing), before the file is read */
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     {
-        tt::ScopedLock l(reg.lock);
+        RegLock l;
         Key *k = key_of(h);
         if (!k) return ERROR_INVALID_HANDLE;
         if (LONG e = need(h, k, KEY_SET)) return e;
@@ -4399,7 +4408,7 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
     Key tree;
     LONG r = load_tree(host_path(file), &tree);
     if (r) return r;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(h);
     if (!k) { destroy_children(&tree); return ERROR_INVALID_HANDLE; }
     bool ok = true;
@@ -4426,7 +4435,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     Key tree;
     LONG r = load_tree(path, &tree);
     if (r) return r;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *parent = key_of(h);
     Txn t(parent->hive);
     if (walk(parent, sub, false)) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
@@ -4449,7 +4458,7 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         sub = sub_copy.c_str();
     }
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *p = key_of(h);
     if (!p) return ERROR_INVALID_HANDLE;
     Txn t(p->hive);
@@ -4494,7 +4503,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
     if (!file || !*file || reserved || (options & ~1u /* REG_PROCESS_APPKEY */)) return ERROR_INVALID_PARAMETER;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     ensure_loaded();
     for (auto &m : mounts) if (!m.root->parent && m.file == path && !m.root->deleted) { *out = new_handle(m.root); return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES; }
     Key *root = new Key;
@@ -4522,7 +4531,7 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     LONG r = load_tree(np, &tree);
     destroy_children(&tree);
     if (r) return r;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *p = key_of(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (closed(p, sub)) return ERROR_ACCESS_DENIED;
@@ -4550,7 +4559,7 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
     if (!h || (!buf && bytes) || (bytes % 2) || ((flags & 1 /* REG_MUI_STRING_TRUNCATE */) && needed) || (flags & ~1u)) return ERROR_INVALID_PARAMETER;
     std::vector<uint8_t> raw;
     {
-        tt::ScopedLock l(reg.lock);
+        RegLock l;
         Cr cr;
         Key *k = key_of(h, nullptr, &cr);
         if (k) if (LONG e = need(h, k, KEY_QUERY)) return e;
@@ -4618,7 +4627,7 @@ uint64_t tt_reg_generation(void)
  * which the registry API does not open for programs */
 bool tt_reg_private_get(const char16_t *sub, const char16_t *name, uint32_t *dword, std::string *sz)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     refresh_all();
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
     return k && (dword ? get_dword(k, name, dword) : get_sz(k, name, sz));
@@ -4627,7 +4636,7 @@ bool tt_reg_private_get(const char16_t *sub, const char16_t *name, uint32_t *dwo
  * written); true when its skeleton stamp is current */
 bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, const std::string &have))
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     reg.no_seed = true;
     ensure_loaded();
     size_t n;
@@ -4677,7 +4686,7 @@ bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, con
  * (src/rasapi32_pbk.cpp: DPAPI-protected RAS credentials); set with data NULL deletes the value; false: not stored */
 bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::string *out)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     refresh_all();
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
     if (!k) return false;
@@ -4688,7 +4697,7 @@ bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::str
 }
 bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     refresh_all();
     Txn t(0);
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), data != nullptr);
@@ -4701,7 +4710,7 @@ bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const vo
 /* deletes every value of the private key <sub> whose name ends with suffix (case-insensitive) */
 void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     refresh_all();
     Txn t(0);
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
@@ -4719,7 +4728,7 @@ void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix
 /* stores v unless the value exists (another process stored it first); returns what is stored */
 uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, uint32_t v)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     refresh_all();
     Txn t(0);
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), true);
@@ -4734,7 +4743,7 @@ uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, ui
  * whether each inherits live, and the key's kind (key_kind); false: not an open key */
 bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn, int *kind)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *key = key_of(k);
     if (!key) return false;
     for (Key *a = key; a; a = a->parent) { sds->push_back(a->sd); dyn->push_back(a->sd_dyn); }
@@ -4744,7 +4753,7 @@ bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<
 /* stored with the key in its hive (shared by the prefix's processes, as Windows keeps it in the hive) */
 bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *key = key_of(k);
     if (!key) return false;
     Txn t(key->hive);
@@ -4759,7 +4768,7 @@ bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
 /* the handle k grants `rights` (RegGetKeySecurity, RegSetKeySecurity, Get/SetSecurityInfo) */
 DWORD tt_key_need(HANDLE k, DWORD rights)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *key = key_of(k, nullptr, nullptr, false, rights);
     if (!key) return (DWORD)no_key();
     return (DWORD)need(k, key, rights);
@@ -4767,7 +4776,7 @@ DWORD tt_key_need(HANDLE k, DWORD rights)
 /* NtQueryKey (ntdll.cpp): the key's name, its class, its time and its path below hive 0 HKLM, 1 the user's hive, 2 HKEY_USERS, 3 an application hive, 4 \REGISTRY */
 LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint64_t *time)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(h, nullptr, nullptr, true, time ? KEY_QUERY : 0u);
     if (!k) return no_key();
     if (time) { if (LONG e = need(h, k, KEY_QUERY)) return e; *time = k->write_time; }
@@ -4781,7 +4790,7 @@ LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint6
 /* NtQueryKey KeyFlagsInformation (ntdll.cpp): Wow64Flags/UserFlags in *user_flags, KeyFlags returned (REG_FLAG_VOLATILE 1, REG_FLAG_LINK 2) */
 uint32_t tt_reg_key_flags(HANDLE h, uint32_t *user_flags)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(h, nullptr, nullptr, true, 0u);
     if (user_flags) *user_flags = k ? k->user_flags : 0u;
     return k ? (k->vol && !k->mounted ? 1u : 0u) | (k->link ? 2u : 0u) : 0u;   /* (a loaded hive is vol only for system.reg) */
@@ -4790,7 +4799,7 @@ uint32_t tt_reg_key_flags(HANDLE h, uint32_t *user_flags)
 LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
 {
     TT_REG_CALL;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     int view;
     Cr cr;
     Key *k = key_of(h, &view, &cr, true, KEY_ENUM);
@@ -4806,7 +4815,7 @@ void tt_reg_counted_name(u16 *n) { *n = path_of(*n); }
 LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<uint8_t> *data, u16 *stored_name)
 {
     TT_REG_CALL;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr;
     Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
@@ -4823,7 +4832,7 @@ LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<u
 LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data)
 {
     TT_REG_CALL;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr;
     Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
@@ -4841,7 +4850,7 @@ LONG tt_reg_rename(HANDLE h, const char16_t *to) { TT_REG_CALL; return rename_ke
 LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len)
 {
     TT_REG_CALL;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(h, nullptr, nullptr, false, (cls == 0 || cls == 1) ? KEY_SET : 0u);
     if (!k) return no_key();
     if (cls == 0 || cls == 1) {
@@ -4877,7 +4886,7 @@ LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len)
  * such path (RegLoadAppKey's) or is deleted */
 bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     *flags = (o->u.key.cr ? 1 : 0) | (o->u.key.cr_user ? 2 : 0);
     *view = o->u.key.view;
     if (o->u.key.pend) { *path = o->u.key.pend; return true; }
@@ -4925,7 +4934,7 @@ LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *hk = key_of(high, nullptr, nullptr, false, KEY_QUERY | KEY_ENUM);
     if (!hk) return no_key();
     Key *lk = key_of(low, nullptr, nullptr, false, KEY_QUERY | KEY_ENUM);
@@ -4980,7 +4989,7 @@ bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWOR
     DWORD m = access & 0x02000000 ? granted & ~KEY_TRACKED : tt_key_map(access);
     if (!(m & ~granted)) { *want = m | KEY_TRACKED; return true; }
     if (!src) return false;   /* another process's handle: what it has */
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *k = key_of(src);
     DWORD g;
     if (!k || key_check(k, access, &g)) return false;
@@ -5047,7 +5056,7 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
         }
         return true;
     };
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     ensure_loaded();
     refresh(0);
     std::vector<ent> es;
@@ -5109,7 +5118,7 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
 void tt_registry_flush(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     save_mounts();
     for (int h = 0; h < 2; h++) {
         if (!reg.hv[h].pending.empty() || reg.hv[h].log_off >= COMPACT_AT) {
@@ -5125,7 +5134,7 @@ void tt_registry_flush(void)
 void tt_registry_save(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     if (!mounts.empty()) refresh_all();   /* other processes' last writes under a loaded hive (apply marks it dirty) */
     save_mounts();
     for (int h = 0; h < 2; h++) {
@@ -5148,7 +5157,7 @@ void tt_registry_save(void)
 std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
 {
     if (data.size() != 24) return "";   /* new_mounted_device()'s "DMIO:ID:" + GUID */
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     ensure_loaded();
     Txn t(0);
     Key *md = walk(&reg.machine, u"SYSTEM\\MountedDevices", true);
@@ -5249,7 +5258,7 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
 {
     TT_REG_CALL;
     if ((tt_key_map(sam) & ~0x02020019u /* MAXIMUM_ALLOWED, KEY_READ */)) return ERROR_ACCESS_DENIED;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     refresh_all();
     if (top_key.children.empty()) make_top();
     return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
@@ -5287,7 +5296,7 @@ static WINAPI LONG tt_RegFlushKey(HANDLE k)
     TT_REG_CALL;
     int fd = -1;
     {
-        tt::ScopedLock l(reg.lock);
+        RegLock l;
         Key *key = key_of(k);
         if (!key) return no_key();
         if (reg.hv[key->hive].log_fd >= 0) fd = fcntl(reg.hv[key->hive].log_fd, F_DUPFD_CLOEXEC, 0);
@@ -5306,7 +5315,7 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
     TT_REG_CALL;
     ULONG_PTR v = (ULONG_PTR)predefined(k);
     if (v < 0x80000000u || v > 0x80000005u || v == 0x80000004u /* HKEY_PERFORMANCE_DATA */) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     ensure_loaded();
     Key *to = nullptr;
     if (n) {
@@ -5350,7 +5359,7 @@ static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l,
         LONG check = (sub && *sub) ? open_key(k, sub, false, &opened, nullptr, false, KEY_QUERY) : ERROR_SUCCESS;
         if (opened) tt_handle_close(opened);
         if (!check && (!sub || !*sub)) {
-            tt::ScopedLock lk(reg.lock);
+            RegLock lk;
             if (!key_of(k)) check = no_key();
         }
         if (!check) {
@@ -5411,7 +5420,7 @@ static WINAPI LONG tt_RegSetKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n, DWORD t,
 static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
     Str sn(n); TT_REG_CALL_ARGS(sn.ok);
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Key *key = key_of(k, nullptr, nullptr, false, KEY_SET); if (!key) return no_key();
     if (LONG e = need(k, key, KEY_SET)) return e;
     Txn t(key->hive);
@@ -5469,7 +5478,7 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
     else {
         extern std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err);   /* security_objects.cpp */
         if (sd) sd_len = (DWORD)tt_key_sd(k, 7, &sd_err).size();
-        tt::ScopedLock l(reg.lock);
+        RegLock l;
         Cr cr;
         Key *key = key_of(k, nullptr, &cr, true, KEY_QUERY); if (!key) return no_key();
         if (LONG e = need(k, key, KEY_QUERY)) return e;
@@ -5531,7 +5540,7 @@ static void *registry_watcher(void *)
     for (;;) {
         uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
         {
-            tt::ScopedLock l(reg.lock);
+            RegLock l;
             if (!watches.empty()) { refresh(0); refresh(1); }
         }
         __atomic_add_fetch(w + 1, 1, __ATOMIC_ACQ_REL);   /* writers wake only when someone waits */
@@ -5555,7 +5564,7 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
 {
     bool agnostic = filter & 0x10000000u;
     tt_thread *thread = agnostic && !done.apc ? nullptr : tt_current();
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr, cr2;
     Key *second = sub ? key_of(sub, nullptr, &cr2) : nullptr;
     if (sub && !second) return no_key();
@@ -5578,8 +5587,10 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
 /* object_destroy (sync.cpp): a watched key's last handle closed */
 void tt_reg_key_closed(tt_object *o)
 {
-    tt::ScopedLock l(reg.lock);
+    bool locked = !reg_lock_held;
+    if (locked) { pthread_mutex_lock(&reg.lock); reg_lock_held = true; }
     for (size_t i = 0; i < watches.size();) if (watches[i].handle == o) fire(i, NOTIFY_CLEANUP); else i++;
+    if (locked) { reg_lock_held = false; pthread_mutex_unlock(&reg.lock); }
 }
 static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
 {
@@ -5597,7 +5608,7 @@ static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
  * agnostic ones stay armed without the ended thread's APC, dropping IO_STATUS_BLOCK only if it lay on its stack */
 void tt_reg_thread_exit(tt_thread *t)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     for (size_t i = 0; i < watches.size();)
         if (watches[i].thread == t) {
             watches[i].thread = nullptr;
@@ -5740,7 +5751,7 @@ struct VALENTA_ { char *name; DWORD len; ULONG_PTR ptr; DWORD type; };
 template <class V>
 static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, bool ansi)
 {
-    tt::ScopedLock l(reg.lock);
+    RegLock l;
     Cr cr;
     Key *k = key_of(h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
@@ -5842,7 +5853,7 @@ static WINAPI LONG tt_RegOpenUserClassesRoot(HANDLE token, DWORD opt, DWORD sam,
 }
 /* registry reflection between the 32- and 64-bit views ended with Windows 7: the views are kept apart (see
  * "WOW64 registry views"), nothing is reflected */
-static LONG reflection_key(HANDLE k) { tt::ScopedLock l(reg.lock); return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
+static LONG reflection_key(HANDLE k) { RegLock l; return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
 static WINAPI LONG tt_RegDisableReflectionKey(HANDLE k) { TT_REG_CALL; (void)k; return ERROR_SUCCESS; }
 static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { TT_REG_CALL; (void)k; return ERROR_SUCCESS; }
 static WINAPI LONG tt_RegQueryReflectionKey(HANDLE k, BOOL *disabled)

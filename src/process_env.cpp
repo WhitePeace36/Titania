@@ -1,6 +1,7 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
 #include "nls.h"
+#include "util/ascii.h"
 #include <list>
 #include <unordered_map>
 #include <sys/file.h>
@@ -106,13 +107,13 @@ static bool dos_short_parts(const char *name, char base6[7], char ext3[4])
     for (const char *p = s; p < bend && bi < 6; p++) {
         unsigned char c = (unsigned char)*p;
         if (c == '.' || c == ' ') continue;
-        if (is_valid_8dot3_char(c)) base6[bi++] = (char)toupper(c);
+        if (is_valid_8dot3_char(c)) base6[bi++] = (char)tt_ascii_toupper(c);
     }
     if (edot && edot[1]) {
         for (const char *p = edot + 1; *p && ei < 3; p++) {
             unsigned char c = (unsigned char)*p;
             if (c == '.' || c == ' ') continue;
-            if (is_valid_8dot3_char(c)) ext3[ei++] = (char)toupper(c);
+            if (is_valid_8dot3_char(c)) ext3[ei++] = (char)tt_ascii_toupper(c);
         }
     }
     if (bi == 0 || (bi < 6 && (name[0] == '.' || name[0] == ' '))) {

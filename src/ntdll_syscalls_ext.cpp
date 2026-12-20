@@ -2860,7 +2860,45 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
 {
     NTSTATUS st = 0;
     if (ret && !probe_wr(ret, sizeof *ret, &st)) return st;
-    /* shortcut: ProcessBasicInformation only (the class programs want the PEB64 from); widen others when one is needed */
+    if (cls == 27 /* ProcessImageFileName */ || cls == 43 /* ProcessImageFileNameWin32 */ || cls == 60 /* ProcessCommandLineInformation */) {
+        std::vector<uint8_t> tmp(512, 0);
+        ULONG r32 = 0;
+        NTSTATUS e = 0;
+        auto qip32 = [&](void *b, ULONG l, ULONG *r) -> NTSTATUS {
+            NTSTATUS res = 0;
+            if (!::tt_ntdll_hooked_qip(h, cls, b, l, r, &res))
+                res = tt_nt_query_info_process_internal(h, cls, b, l, r);
+            return res;
+        };
+        e = qip32(tmp.data(), (ULONG)tmp.size(), &r32);
+        if ((e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL) && r32 > tmp.size() && r32 <= (1u << 20)) {
+            tmp.assign(r32, 0);
+            e = qip32(tmp.data(), r32, &r32);
+        }
+        if (e) {
+            if ((e == ST_INFO_LENGTH_MISMATCH || e == ST_BUFFER_TOO_SMALL) && ret && r32 >= 8u) {
+                ULONG need = r32 + 8u;
+                memcpy(ret, &need, sizeof need);
+            }
+            return e;
+        }
+        if (r32 < 8u || r32 > tmp.size()) return ST_INFO_LENGTH_MISMATCH;
+        ULONG str_bytes = r32 - 8u;
+        ULONG need = 16u + str_bytes;
+        if (ret) memcpy(ret, &need, sizeof need);
+        if (len < need) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_wr(buf, need, &st)) return st;
+        struct { uint16_t Length, MaximumLength; uint32_t Buffer; } us32 = {};
+        memcpy(&us32, tmp.data(), sizeof us32);
+        struct { uint16_t Length, MaximumLength; uint32_t Pad; ULONG64 Buffer; } us64 = {};
+        us64.Length = us32.Length;
+        us64.MaximumLength = us32.MaximumLength;
+        us64.Buffer = str_bytes ? (ULONG64)(uintptr_t)((uint8_t *)buf + 16) : 0ull;
+        memcpy(buf, &us64, sizeof us64);
+        if (str_bytes) memcpy((uint8_t *)buf + 16, tmp.data() + 8, str_bytes);
+        return ST_OK;
+    }
+    /* shortcut: ProcessBasicInformation + string classes above; widen others when one is needed */
     if (cls != 0) return ST_NOT_IMPLEMENTED;
     ULONG need = sizeof(PBI64_);
     if (ret) memcpy(ret, &need, sizeof need);

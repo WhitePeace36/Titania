@@ -43,6 +43,7 @@
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
 #include "titania.h"
+#include "util/secureboot.h"
 #include "util/filetime.h"
 #include "fingerprint.h"
 #include <sys/mman.h>
@@ -304,6 +305,8 @@ static void update_clocks(void)
         time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
         ks_write(0x020, (uint64_t)(-(int64_t)lt.tm_gmtoff * 10000000));   /* TimeZoneBias: UTC - local */
         __atomic_store_n((uint32_t *)(rw + 0x240), lt.tm_isdst > 0 ? 2u : 1u, __ATOMIC_RELEASE);   /* TimeZoneId */
+        uint32_t stamp = __atomic_load_n((uint32_t *)(rw + 0x25C), __ATOMIC_RELAXED);
+        if (!stamp) __atomic_store_n((uint32_t *)(rw + 0x25C), 1u, __ATOMIC_RELEASE);   /* TimeZoneBiasStamp */
         tz_updated = it;
     }
 }
@@ -468,7 +471,7 @@ void tt_kuser_init(void)
     put<uint16_t>(0x2D6, 1);                        /* CyclesPerYield */
     put<uint32_t>(0x2D8, 1);                        /* ActiveConsoleId */
     put<uint32_t>(0x2E8, (uint32_t)(tt_phys_total() / 4096));   /* NumberOfPhysicalPages */
-    put<uint32_t>(0x2F0, 0x6F);                     /* SharedDataFlags: ErrorPort, Elevation, Virt, InstallerDetect, DynProcessor, ConsoleBroker */
+    put<uint32_t>(0x2F0, 0x6Fu | ((tt_efi_is_uefi() && tt_efi_secureboot_enabled()) ? 0x80u : 0u));   /* SharedDataFlags (+DbgSecureBootEnabled when host Secure Boot is active) */
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
     { extern void tt_xstate_config_to(uint8_t *); tt_xstate_config_to(rw + 0x3D8); }   /* XState (824 bytes, to 0x710) */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */

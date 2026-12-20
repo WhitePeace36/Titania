@@ -146,7 +146,7 @@ static const char *syscall_name_by_num(uint32_t num)
     return "unknown";
 }
 const char *tt_syscall_name_by_num(uint32_t num) { return syscall_name_by_num(num); }
-static constexpr uint32_t DIAG_SC_SLOT_MAX = 128;
+static constexpr uint32_t DIAG_SC_SLOT_MAX = 256;
 struct sc_ring_state {
     uint32_t tid;
     volatile sig_atomic_t writing;
@@ -156,17 +156,15 @@ struct sc_ring_state {
 static sc_ring_state sc_ring_slots[DIAG_SC_SLOT_MAX];
 static uint32_t sc_ring_next;
 static __thread int sc_ring_slot = -1;
-static __thread sc_ring_state sc_ring_overflow;
 static sc_ring_state *sc_ring_cur()
 {
     if (sc_ring_slot >= 0) return &sc_ring_slots[sc_ring_slot];
-    if (sc_ring_slot == -2) return &sc_ring_overflow;
     return nullptr;
 }
 static sc_ring_state *sc_ring_claim()
 {
     if (__builtin_expect(sc_ring_slot >= 0, 1)) return &sc_ring_slots[sc_ring_slot];
-    if (sc_ring_slot == -2) return &sc_ring_overflow;
+    if (sc_ring_slot == -2) return nullptr;
     uint32_t idx = __atomic_load_n(&sc_ring_next, __ATOMIC_RELAXED);
     if (idx < DIAG_SC_SLOT_MAX) idx = __atomic_fetch_add(&sc_ring_next, 1u, __ATOMIC_RELAXED);
     if (idx < DIAG_SC_SLOT_MAX) {
@@ -176,7 +174,7 @@ static sc_ring_state *sc_ring_claim()
         return r;
     }
     sc_ring_slot = -2;
-    return &sc_ring_overflow;
+    return nullptr;
 }
 const tt_diag_sc_rec *tt_diag_syscall_ring_peek(uint32_t *start, uint32_t *count)
 {
@@ -217,13 +215,14 @@ static void syscall_trace_emit(uint32_t num, unsigned long a0, unsigned long a1,
                                unsigned ret, const void *caller)
 {
     if (__builtin_expect(tt_debug, 0)) {
-        sc_ring_state *r = sc_ring_claim();
-        uint32_t seq = r->seq;
-        __atomic_store_n(&r->writing, 1, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        r->ent[seq & 63u] = { seq, num, (uintptr_t)a0, (uintptr_t)a1, (uintptr_t)a2, (uintptr_t)ret, (uintptr_t)caller };
-        __atomic_store_n(&r->seq, seq + 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&r->writing, 0, __ATOMIC_RELEASE);
+        if (sc_ring_state *r = sc_ring_claim()) {
+            uint32_t seq = r->seq;
+            __atomic_store_n(&r->writing, 1, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            r->ent[seq & 63u] = { seq, num, (uintptr_t)a0, (uintptr_t)a1, (uintptr_t)a2, (uintptr_t)ret, (uintptr_t)caller };
+            __atomic_store_n(&r->seq, seq + 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&r->writing, 0, __ATOMIC_RELEASE);
+        }
     }
     if (!tt_trace_syscalls) return;
     thread_local uint32_t count;
@@ -1811,7 +1810,8 @@ bool tt_syscall_dispatch_active(void) { return sud_on; }
 /* ---- WOW64's transition (i386): "call dword ptr fs:[0xC0]" with eax = the number, [esp] the return into the
  * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. The builtins are stdcall: the arguments
  * are pushed again, the builtin pops them, and the transition returns into the stub (which pops the originals). */
-extern "C" char tt_wow64_transition[];
+extern "C" char tt_wow64_transition[], tt_wow64_transition_end[];
+extern "C" __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec")));
 __asm__(".pushsection .text\n"
         ".globl tt_wow64_transition\n.hidden tt_wow64_transition\n.type tt_wow64_transition,@function\n"
         "tt_wow64_transition:\n"
@@ -1823,7 +1823,7 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa_register %ebp\n"
         "    pushl %ebx\n"
         "    .cfi_offset %ebx, -12\n"
-        "    subl $8, %esp\n"                    /* -8(%ebp): num, -12(%ebp): ret */
+        "    subl $16, %esp\n"                   /* -8(%ebp): num, -12(%ebp): ret, -16(%ebp): prev_ebp */
         "    call 6f\n"
         "6:  popl %ebx\n"
         "    addl $_GLOBAL_OFFSET_TABLE_+(.-6b), %ebx\n"
@@ -1848,7 +1848,14 @@ __asm__(".pushsection .text\n"
         "    movl %eax, -4(%esp,%ecx,4)\n"
         "    decl %ecx\n"
         "    jnz 1b\n"
-        "5:  call *%edx\n"
+        "5:  movl tt_wow64_last_ebp@GOTNTPOFF(%ebx), %eax\n"
+        "    movl %gs:(%eax), %ecx\n"
+        "    movl %ecx, -16(%ebp)\n"
+        "    movl %ebp, %gs:(%eax)\n"
+        "    call *%edx\n"
+        "    movl tt_wow64_last_ebp@GOTNTPOFF(%ebx), %edx\n"
+        "    movl -16(%ebp), %ecx\n"
+        "    movl %ecx, %gs:(%edx)\n"
         "    jmp 7f\n"
         "8:  cmpl tt_w32_syscall_end@GOTOFF(%ebx), %eax\n"
         "    jae 3f\n"
@@ -1880,9 +1887,24 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa %esp, 4\n"
         "    ret\n"
         "    .cfi_endproc\n"
+        ".globl tt_wow64_transition_end\n.hidden tt_wow64_transition_end\n"
+        "tt_wow64_transition_end:\n"
         ".size tt_wow64_transition, .-tt_wow64_transition\n"
         ".popsection\n");
-void *tt_syscall_wow64_transition(void) { return tt_wow64_transition; }
+void *tt_syscall_wow64_transition_raw(void) { return tt_wow64_transition; }
+void *tt_syscall_wow64_transition(void)
+{
+    extern void *tt_ntdll_wow64_transition(void);
+    void *tr = tt_ntdll_wow64_transition();
+    return tr ? tr : (void *)tt_wow64_transition;
+}
+int tt_syscall_stub_info32(const char *name, int *nargs_out)
+{
+    int idx = tt_syscall_stub_index(TT_STUBS_NTDLL, name);
+    if (idx < 0 || !sc_list[idx].stub || sc_list[idx].nargs < 0 || !tt_nt_syscall_fn[idx]) return -1;
+    if (nargs_out) *nargs_out = sc_list[idx].nargs;
+    return idx;
+}
 /* ntdll!Wow64Transition & i386 KiFastSystemCall / KiFastSystemCallRet / KiIntSystemCall:
  * 32-bit Windows programs and anti-cheats inspect or invoke KiFastSystemCall (eax = syscall #,
  * [esp] = stub return, [esp+4] = caller return, [esp+8..] = args), KiFastSystemCallRet (ret),
@@ -1926,7 +1948,25 @@ bool tt_syscall_dispatch_active(void) { return false; }
 bool tt_syscall_stubs_native(void) { return false; }
 bool tt_syscall_stub_unchanged(const void *, const char *) { return false; }
 bool tt_syscall_instrument(bool) { return false; }
-const void *tt_sud_unwrap_caller(const void *ra) { return ra; }
+extern "C" __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec"))) = 0;
+const void *tt_sud_unwrap_caller(const void *ra)
+{
+    uintptr_t pc = (uintptr_t)ra;
+    if (pc >= (uintptr_t)tt_wow64_transition && pc < (uintptr_t)tt_wow64_transition_end) {
+        uintptr_t fp = tt_wow64_last_ebp;
+        if (fp) {
+            const void *const *frame = (const void *const *)fp;
+            void *r1 = nullptr, *r2 = nullptr;
+            if (tt_peek_ptr(&frame[1], &r1) && r1) {
+                extern bool tt_addr_in_builtin_stub32(const void *p);
+                if (tt_addr_in_builtin_stub32(r1) && tt_peek_ptr(&frame[2], &r2) && r2)
+                    return r2;
+                return r1;
+            }
+        }
+    }
+    return ra;
+}
 /* (no longjmp of the executable's own on i386: libc's) */
 extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
 #endif

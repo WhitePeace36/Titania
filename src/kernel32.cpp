@@ -956,7 +956,7 @@ static WINAPI void tt_OutputDebugStringA(LPCSTR s)
     size_t n = 0;
     while (p[n]) n++;
     ods_skip_guard g;
-    if (tt_dbg_on && ods_debugger(s, nullptr)) { if (tt_debug) debug_string(tt::AU(s)); return; }
+    if (tt_dbg_on && ods_debugger(s, nullptr)) { if (__builtin_expect(tt_debug, 0)) debug_string(tt::AU(s)); return; }
     ods_ansi(s, n, nullptr);
 }
 static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
@@ -967,7 +967,7 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
     size_t n = 0;
     while (p[n]) n++;
     ods_skip_guard g;
-    if (tt_dbg_on && ods_debugger(nullptr, s)) { if (tt_debug) { char *u = tt_w2u(s, -1); debug_string(u); free(u); } return; }
+    if (tt_dbg_on && ods_debugger(nullptr, s)) { if (__builtin_expect(tt_debug, 0)) { char *u = tt_w2u(s, -1); debug_string(u); free(u); } return; }
     char *a = tt_w2acp(s, -1);
     if (!a) return;
     size_t an = strlen(a);

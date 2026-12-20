@@ -8,7 +8,24 @@
 
 /* ------------------------------------------------------------------ narrow strings */
 
-static CDECL size_t tt_strlen(const char *s) { return strlen(s); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strlen(const char *s)
+{
+    const char *p = s;
+#ifdef __x86_64__
+    while ((uintptr_t)p & 7u) { if (!*p) return (size_t)(p - s); p++; }
+    for (;;) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        if ((w - 0x0101010101010101ull) & ~w & 0x8080808080808080ull) {
+            for (int i = 0; i < 8; i++) if (!p[i]) return (size_t)(p - s) + (size_t)i;
+        }
+        p += 8;
+    }
+#else
+    while (*p) p++;
+    return (size_t)(p - s);
+#endif
+}
 static CDECL size_t tt_strnlen(const char *s, size_t n) { return strnlen(s, n); }
 /* _stricmp/_strnicmp: every byte through the locale's tolower, as the CRT's _stricmp_l. In the "C" and UTF-8 locales
  * that is A-Z only, which is glibc's strcasecmp in the host's "C" locale.
@@ -41,7 +58,15 @@ static CDECL char *tt_strcpy(char *d, const char *s) { return strcpy(d, s); }
 static CDECL char *tt_strncpy(char *d, const char *s, size_t n) { return strncpy(d, s, n); }
 static CDECL char *tt_strcat(char *d, const char *s) { return strcat(d, s); }
 static CDECL char *tt_strncat(char *d, const char *s, size_t n) { return strncat(d, s, n); }
-static CDECL char *tt_strchr(const char *s, int c) { return ((char*)strchr(s, c)); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strchr(const char *s, int c)
+{
+    unsigned char ch = (unsigned char)c;
+    for (;; s++) {
+        unsigned char b = (unsigned char)*s;
+        if (b == ch) return (char *)s;
+        if (!b) return nullptr;
+    }
+}
 static CDECL char *tt_strrchr(const char *s, int c) { return ((char*)strrchr(s, c)); }
 static CDECL char *tt_strstr(const char *s, const char *n) { return ((char*)strstr(s, n)); }
 static CDECL char *tt_strpbrk(const char *s, const char *a) { return ((char*)strpbrk(s, a)); }
@@ -110,12 +135,21 @@ static CDECL int tt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b,
 /* ucrtbase's: also the POSIX supplement's texts (100-140) */
 static CDECL char *ucrt_strerror(int e) { return (char *)crt_strerror(e, true); }
 static CDECL int ucrt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b, n, e, true); }
+static pthread_key_t strerror_key;
+static pthread_once_t strerror_key_once = PTHREAD_ONCE_INIT;
+static void strerror_key_init(void) { pthread_key_create(&strerror_key, free); }
 static char *crt__strerror_impl(const char *prefix, bool ucrt)
 {
-    static __thread char buf[256];
+    pthread_once(&strerror_key_once, strerror_key_init);
+    char *buf = (char *)pthread_getspecific(strerror_key);
+    if (!buf) {
+        buf = (char *)calloc(1, 256);
+        if (!buf) return nullptr;
+        if (pthread_setspecific(strerror_key, buf) != 0) { free(buf); return nullptr; }
+    }
     const char *m = crt_strerror(errno, ucrt);
-    if (prefix && *prefix) snprintf(buf, sizeof buf, "%s: %s\n", prefix, m);
-    else snprintf(buf, sizeof buf, "%s\n", m);
+    if (prefix && *prefix) snprintf(buf, 256, "%s: %s\n", prefix, m);
+    else snprintf(buf, 256, "%s\n", m);
     return buf;
 }
 static CDECL char *tt__strerror(const char *s) { return crt__strerror_impl(s, false); }
@@ -418,16 +452,22 @@ template <class C> static C *env_value(CrtEnv<C> &t, const C *name, bool dup)
     if (i < 0) return nullptr;
     return dup ? env_dup(t.v[i] + l + 1) : t.v[i] + l + 1;
 }
+static __attribute__((noinline, cold)) void trace_env_w(const char *fn, const WCHAR *n, void *ra, const void *v)
+{
+    char *a = tt_w2u(n, -1);
+    tt_trace_env(fn, a ? a : "", ra, v);
+    free(a);
+}
 char *tt_crt::env_dup_a(const char *n)
 {
     char *v = n ? env_value(env_a, n, true) : nullptr;
-    if (tt_debug && n) tt_trace_env("getenv_s", n, __builtin_return_address(0), v);
+    if (__builtin_expect(tt_debug && n, 0)) tt_trace_env("getenv_s", n, __builtin_return_address(0), v);
     return v;
 }
 WCHAR *tt_crt::env_dup_w(const WCHAR *n)
 {
     WCHAR *v = n ? env_value(env_w, n, true) : nullptr;
-    if (tt_debug && n) { char *a = tt_w2u(n, -1); tt_trace_env("_wgetenv_s", a ? a : "", __builtin_return_address(0), v); free(a); }
+    if (__builtin_expect(tt_debug && n, 0)) trace_env_w("_wgetenv_s", n, __builtin_return_address(0), v);
     return v;
 }
 /* the runtime's own readers (PATH, ComSpec, TMP, TZ): a copy, so another thread's _putenv cannot free it, and from
@@ -444,14 +484,14 @@ static CDECL char *tt_getenv(const char *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     char *v = env_value(env_a, n, false);
-    if (tt_debug) tt_trace_env("getenv", n, __builtin_return_address(0), v);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_env("getenv", n, __builtin_return_address(0), v);
     return v;
 }
 CDECL WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     WCHAR *v = env_value(env_w, n, false);
-    if (tt_debug) { char *a = tt_w2u(n, -1); tt_trace_env("_wgetenv", a ? a : "", __builtin_return_address(0), v); free(a); }
+    if (__builtin_expect(tt_debug, 0)) trace_env_w("_wgetenv", n, __builtin_return_address(0), v);
     return v;
 }
 /* getenv_s (UCRT common_getenv_s): a NULL length, or a buffer/size pair that disagrees, is an invalid parameter;

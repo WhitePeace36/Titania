@@ -412,25 +412,51 @@ HOST unsigned char __wine_dbg_get_channel_flags(wine_debug_channel *ch)
     }
     return ch->flags;
 }
-static __thread char dbg_ring[4096];
-static __thread size_t dbg_pos;
+struct wine_dbg_tls {
+    char ring[4096];
+    size_t pos;
+    char line[1024];
+    size_t len;
+};
+static pthread_key_t wine_dbg_key;
+static pthread_once_t wine_dbg_key_once = PTHREAD_ONCE_INIT;
+static int wine_dbg_key_ready;
+static void wine_dbg_key_init(void)
+{
+    if (pthread_key_create(&wine_dbg_key, free) == 0)
+        __atomic_store_n(&wine_dbg_key_ready, 1, __ATOMIC_RELEASE);
+}
+static wine_dbg_tls *wine_dbg_get(bool create)
+{
+    if (!__atomic_load_n(&wine_dbg_key_ready, __ATOMIC_ACQUIRE)) {
+        if (!create) return nullptr;
+        pthread_once(&wine_dbg_key_once, wine_dbg_key_init);
+        if (!__atomic_load_n(&wine_dbg_key_ready, __ATOMIC_ACQUIRE)) return nullptr;
+    }
+    wine_dbg_tls *t = (wine_dbg_tls *)pthread_getspecific(wine_dbg_key);
+    if (!t && create) {
+        t = (wine_dbg_tls *)calloc(1, sizeof *t);
+        if (t && pthread_setspecific(wine_dbg_key, t) != 0) { free(t); return nullptr; }
+    }
+    return t;
+}
 HOST const char *__wine_dbg_strdup(const char *str)
 {
     if (!str) return "(null)";
+    wine_dbg_tls *t = wine_dbg_get(true);
+    if (!t) return str;
     size_t n = strlen(str) + 1;
-    if (n > sizeof dbg_ring) { str += n - sizeof dbg_ring; n = sizeof dbg_ring; }
-    if (dbg_pos + n > sizeof dbg_ring) dbg_pos = 0;
-    char *r = dbg_ring + dbg_pos;
+    if (n > sizeof t->ring) { str += n - sizeof t->ring; n = sizeof t->ring; }
+    if (t->pos + n > sizeof t->ring) t->pos = 0;
+    char *r = t->ring + t->pos;
     memcpy(r, str, n);
-    dbg_pos += n;
+    t->pos += n;
     return r;
 }
 /* Wine's output is line-buffered per thread, so a header and its message reach the log in one write and lines of
  * threads do not mix; a line longer than the buffer goes out in pieces (Wine hangs on one, DXVK splits for it).
  * The log is TITANIA_LOG when set (as tt_log's: a redirected stderr would lose it), else stderr */
 namespace tt_process { int tt_log_fd(void); }
-static __thread char dbg_line[1024];
-static __thread size_t dbg_len;
 static int dbg_fd(void) { int fd = tt_process::tt_log_fd(); return fd >= 0 ? fd : 2; }
 static void dbg_write(const char *s, size_t n)
 {
@@ -444,22 +470,26 @@ static void dbg_write(const char *s, size_t n)
 }
 static void dbg_append(const char *s, size_t n)
 {
-    size_t len = dbg_len;   /* read once: a handler logging on this thread meanwhile loses a fragment, never overflows */
-    if (len + n > sizeof dbg_line) { dbg_write(dbg_line, len); dbg_len = len = 0; }
-    if (n > sizeof dbg_line) { dbg_write(s, n); return; }
-    memcpy(dbg_line + len, s, n);
-    dbg_len = len + n;
+    wine_dbg_tls *t = wine_dbg_get(true);
+    if (!t) { dbg_write(s, n); return; }
+    size_t len = t->len;   /* read once: a handler logging on this thread meanwhile loses a fragment, never overflows */
+    if (len + n > sizeof t->line) { dbg_write(t->line, len); t->len = len = 0; }
+    if (n > sizeof t->line) { dbg_write(s, n); return; }
+    memcpy(t->line + len, s, n);
+    t->len = len + n;
 }
 /* the thread's unfinished line, ended, before an event the log reports (a message box): a program that fails
  * right after an err: without its '\n' would lose the text that explains why */
 void tt_wine_dbg_flush(void)
 {
-    size_t len = dbg_len;
+    wine_dbg_tls *t = wine_dbg_get(false);
+    if (!t) return;
+    size_t len = t->len;
     if (!len) return;
-    dbg_len = 0;
-    if (len == sizeof dbg_line) { dbg_write(dbg_line, len); len = 0; }
-    dbg_line[len++] = '\n';
-    dbg_write(dbg_line, len);
+    t->len = 0;
+    if (len == sizeof t->line) { dbg_write(t->line, len); len = 0; }
+    t->line[len++] = '\n';
+    dbg_write(t->line, len);
 }
 HOST int __wine_dbg_output(const char *str)
 {
@@ -469,7 +499,11 @@ HOST int __wine_dbg_output(const char *str)
     if (end) {
         size_t l = (size_t)(end + 1 - str);
         dbg_append(str, l);
-        dbg_write(dbg_line, dbg_len); dbg_len = 0;
+        if (wine_dbg_tls *t = wine_dbg_get(false); t && t->len) {
+            size_t fl = t->len;
+            t->len = 0;
+            dbg_write(t->line, fl);
+        }
         str += l; n -= l;
     }
     if (n) dbg_append(str, n);
@@ -480,7 +514,7 @@ HOST int __wine_dbg_header(int cls, wine_debug_channel *ch, const char *function
     static const char *const names[] = { "fixme", "err", "warn", "trace" };
     if ((unsigned)cls >= 4) return -1;
     if (!(__wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
-    if (dbg_len) return 0;   /* the thread is inside a line: no header, as in Wine */
+    if (wine_dbg_tls *t = wine_dbg_get(false); t && t->len) return 0;   /* the thread is inside a line: no header, as in Wine */
     char buf[160];
     char name[16] = { 0 };
     if (ch) memcpy(name, ch->name, 15);
@@ -546,7 +580,7 @@ static CDECL int tt___wine_dbg_header(int cls, wine_debug_channel *ch, const cha
     static const char *const names[] = { "fixme", "err", "warn", "trace" };
     if ((unsigned)cls >= 4) return -1;
     if (!(tt___wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
-    if (dbg_len) return 0;
+    if (wine_dbg_tls *t = wine_dbg_get(false); t && t->len) return 0;
     const char *fn = (function && tt_safe_cstrnlen(function, 4096, nullptr)) ? function : "";
     char buf[160];
     char name[16] = { 0 };

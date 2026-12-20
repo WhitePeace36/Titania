@@ -15,6 +15,8 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/str_conv.h"
+#include "util/endian.h"
+#include "util/ascii.h"
 #include "module_lookup.h"
 #include "proclist.h"
 #include "nt_io.h"
@@ -2291,12 +2293,12 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             ULONG used = 0, last_end = 0, prev = (ULONG)-1;
             auto fill_dir_entry = [&](uint8_t *e, size_t idx, const std::string &name, const std::u16string &wn, ULONG nbytes) {
                 if (is_pipe_dir) {
-                    if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+                    if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn.data(), nbytes); return; }
                     auto inst = idx < c.pipe_inst.size() ? c.pipe_inst[idx] : std::pair<uint32_t, uint32_t>{ 1, 1 };
-                    *(int64_t *)(e + 40) = (int64_t)inst.first;     /* EndOfFile: current instances */
-                    *(int64_t *)(e + 48) = (int64_t)inst.second;    /* AllocationSize: maximum instances */
-                    *(ULONG *)(e + 56) = 0x80u;                     /* FILE_ATTRIBUTE_NORMAL */
-                    *(ULONG *)(e + 60) = nbytes;
+                    tt_wr64_le(e + 40, (uint64_t)inst.first);      /* EndOfFile: current instances */
+                    tt_wr64_le(e + 48, (uint64_t)inst.second);     /* AllocationSize: maximum instances */
+                    tt_wr32_le(e + 56, 0x80u);                     /* FILE_ATTRIBUTE_NORMAL */
+                    tt_wr32_le(e + 60, nbytes);
                     memcpy(e + fixed, wn.data(), nbytes);
                     return;
                 }
@@ -2308,32 +2310,31 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
                 else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
                 else if (tt_reparse_custom_get(st.st_dev, st.st_ino, &tag)) { rp = 0x400u; }
-                if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+                if (cls == 12) { tt_wr32_le(e + 4, 0); tt_wr32_le(e + 8, nbytes); memcpy(e + 12, wn.data(), nbytes); return; }
                 FBASIC bi; fill_basic(st, birth, full, &bi);
-                *(ULONG *)(e + 4) = 0;
+                tt_wr32_le(e + 4, 0);
                 memcpy(e + 8, &bi, 32);
-                *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
-                *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
-                *(ULONG *)(e + 56) = bi.Attributes | rp;
-                *(ULONG *)(e + 60) = nbytes;
+                tt_wr64_le(e + 40, S_ISDIR(st.st_mode) ? 0u : (uint64_t)st.st_size);
+                tt_wr64_le(e + 48, (uint64_t)((int64_t)st.st_blocks * 512));
+                tt_wr32_le(e + 56, bi.Attributes | rp);
+                tt_wr32_le(e + 60, nbytes);
                 if (cls != 1) {
-                    if (rp) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = tag;   /* EaSize (60: ReparsePointTag): the reparse tag */
+                    if (rp) tt_wr32_le(e + (cls == 60 ? 68 : 64), tag);   /* EaSize (60: ReparsePointTag): the reparse tag */
                     if (!rp || cls == 60) {
                         extern ULONG tt_ea_size_for_path(const char *path, const struct stat &st);
                         ULONG ea_sz = tt_ea_size_for_path(full.c_str(), st);
-                        if (ea_sz) *(ULONG *)(e + 64) = ea_sz;
+                        if (ea_sz) tt_wr32_le(e + 64, ea_sz);
                     }
                 }
                 if (cls == 3 || cls == 37) {
                     std::string sn = make_short_name(name);
                     if (!sn.empty() && sn.size() <= 12) {
                         e[68] = (uint8_t)(sn.size() * 2);
-                        WCHAR *sw = (WCHAR *)(e + 70);
-                        for (size_t k = 0; k < sn.size(); k++) sw[k] = (WCHAR)(unsigned char)sn[k];
+                        for (size_t k = 0; k < sn.size(); k++) tt_wr16_le(e + 70 + 2 * k, (WCHAR)(unsigned char)sn[k]);
                     }
                 }
-                if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
-                if (cls == 38 || cls == 60) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
+                if (cls == 37) tt_wr64_le(e + 96, (uint64_t)st.st_ino);    /* FileId after ShortName[12] */
+                if (cls == 38 || cls == 60) tt_wr64_le(e + 72, (uint64_t)st.st_ino);
                 memcpy(e + fixed, wn.data(), nbytes);
             };
             out_buf.reserve(len < 65536u ? len : 65536u);
@@ -2361,7 +2362,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 out_buf.resize(used + size, 0);
                 uint8_t *e = out_buf.data() + used;
                 fill_dir_entry(e, c.pos, name, wn, nbytes);
-                if (prev != (ULONG)-1) *(ULONG *)(out_buf.data() + prev) = used - prev;
+                if (prev != (ULONG)-1) tt_wr32_le(out_buf.data() + prev, used - prev);
                 prev = used;
                 last_end = used + size;
                 used += aligned > len - used ? size : aligned;
@@ -6993,7 +6994,7 @@ static NTSTATUS_ nt_query_license_value_impl(const UNICODE_STRING *name, ULONG *
         if (uname.size() != n) return false;
         for (size_t i = 0; i < n; i++) {
             char16_t a = uname[i], b = (unsigned char)lit[i];
-            if ((a < 128 ? tolower((int)a) : (int)a) != tolower((int)b)) return false;
+            if (tt_ascii_tolower((uint32_t)a) != tt_ascii_tolower((uint32_t)b)) return false;
         }
         return true;
     };
@@ -7017,7 +7018,7 @@ static NTSTATUS_ nt_query_license_value_impl(const UNICODE_STRING *name, ULONG *
                     bool eq = true;
                     for (ULONG i = 0; i < nl / 2 && eq; i++) {
                         char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = uname[i];
-                        if (a < 128 && b < 128) eq = tolower(a) == tolower(b); else eq = a == b;
+                        eq = tt_ascii_tolower((uint32_t)a) == tt_ascii_tolower((uint32_t)b);
                     }
                     if (eq) return answer_val(vt, n + cbn, cbd);
                 }

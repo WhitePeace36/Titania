@@ -10,6 +10,7 @@
  *  - wofutil.dll  (11/11 exports)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "fingerprint.h"
 #include "util/tpm.h"
 #include "com.h"
@@ -141,7 +142,7 @@ bool wstr_ieq_ascii(const WCHAR *ws, const char *asc)
         WCHAR wc = ws[i];
         unsigned char ac = (unsigned char)asc[i];
         if (wc == 0 && ac == 0) return true;
-        if (wc > 127 || tolower((int)(unsigned char)wc) != tolower((int)ac)) return false;
+        if (wc > 127 || tt_ascii_tolower((uint32_t)wc) != tt_ascii_tolower((uint32_t)ac)) return false;
     }
     return false;
 }
@@ -154,7 +155,7 @@ bool astr_ieq_ascii(const char *s, const char *asc)
         unsigned char sc = (unsigned char)s[i];
         unsigned char ac = (unsigned char)asc[i];
         if (sc == 0 && ac == 0) return true;
-        if (tolower((int)sc) != tolower((int)ac)) return false;
+        if (tt_ascii_tolower((uint32_t)sc) != tt_ascii_tolower((uint32_t)ac)) return false;
     }
     return false;
 }
@@ -438,7 +439,7 @@ static bool winsta_is_local_server_nameW(const WCHAR *pServerName)
         if (!tt_mem_readable(pServerName + i, sizeof(WCHAR))) return false;
         WCHAR a = pServerName[i], b = comp[i];
         if (a < 128 && b < 128) {
-            if (tolower((int)a) != tolower((int)b)) return false;
+            if (tt_ascii_tolower((uint32_t)a) != tt_ascii_tolower((uint32_t)b)) return false;
         } else if (a != b) return false;
         if (a == 0) return true;
     }
@@ -1796,7 +1797,7 @@ static WINAPI bool vss_writer_is_path_affected(const void *self, const WCHAR *pa
         for (size_t i = 0; i < v.size(); i++) {
             WCHAR a = (WCHAR)pcopy[i], b = (WCHAR)v[i];
             if (a < 128 && b < 128) {
-                if (tolower((int)a) != tolower((int)b)) { match = false; break; }
+                if (tt_ascii_tolower((uint32_t)a) != tt_ascii_tolower((uint32_t)b)) { match = false; break; }
             } else if (a != b) { match = false; break; }
         }
         if (match) return true;
@@ -3731,13 +3732,13 @@ DWORD sr_validate_drive(const WCHAR *pszDrive, char *out_drive)
         return 15u /* ERROR_INVALID_DRIVE */;
     if (len > 3 || (len == 3 && pszDrive[2] != '\\' && pszDrive[2] != '/'))
         return 15u /* ERROR_INVALID_DRIVE */;
-    WCHAR root[4] = { (WCHAR)toupper((int)c), ':', '\\', 0 };
+    WCHAR root[4] = { (WCHAR)tt_ascii_toupper((uint32_t)c), ':', '\\', 0 };
     typedef UINT (WINAPI *gdt_t)(const WCHAR *);
     static void *s_;
     auto gdt = (gdt_t)tt_cached_builtin(&s_, "kernel32", "GetDriveTypeW");
     if (gdt && gdt(root) <= 1u /* DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR */)
         return 15u /* ERROR_INVALID_DRIVE */;
-    *out_drive = (char)toupper((int)c);
+    *out_drive = (char)tt_ascii_toupper((uint32_t)c);
     return ERROR_SUCCESS;
 }
 

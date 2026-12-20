@@ -363,13 +363,32 @@ template <class C> static void put_name(C *d, const std::string &n)
     else { int w = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0); tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, w); }
 }
 template <class C> static size_t name_len(const std::string &n) { return sizeof(C) == 1 ? strlen(tt::UA(n.c_str())) : (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1; }
+struct extra_crt_tls { char tn_a[2][262]; WCHAR tn_w[2][262]; WCHAR werr[128]; WCHAR pwerr[256]; };
+static pthread_key_t extra_crt_key;
+static pthread_once_t extra_crt_key_once = PTHREAD_ONCE_INIT;
+static void extra_crt_key_init(void) { pthread_key_create(&extra_crt_key, free); }
+static extra_crt_tls *extra_crt_get(void)
+{
+    pthread_once(&extra_crt_key_once, extra_crt_key_init);
+    extra_crt_tls *t = (extra_crt_tls *)pthread_getspecific(extra_crt_key);
+    if (!t) {
+        t = (extra_crt_tls *)calloc(1, sizeof *t);
+        if (t && pthread_setspecific(extra_crt_key, t) != 0) { free(t); return nullptr; }
+    }
+    return t;
+}
 template <class C> static C *tmpnam_impl(C *buf, int kind)
 {
-    static __thread C tls[2][262];
     std::string n;
     if (!tmpnam_next(kind | (sizeof(C) == 1 ? 0 : TN_WIDE), n)) return nullptr;
-    C *d = buf ? buf : tls[kind >= TN_UCRT];
-    if (!buf && name_len<C>(n) >= 262) return nullptr;
+    C *d = buf;
+    if (!d) {
+        extra_crt_tls *t = extra_crt_get();
+        if (!t) return nullptr;
+        if constexpr (sizeof(C) == 1) d = (C *)t->tn_a[kind >= TN_UCRT];
+        else d = (C *)t->tn_w[kind >= TN_UCRT];
+        if (name_len<C>(n) >= 262) return nullptr;
+    }
     put_name(d, n);
     return d;
 }
@@ -596,24 +615,26 @@ static CDECL WCHAR *tt__wcsrev(WCHAR *s)
 }
 static WCHAR *wcserror_(int e, bool ucrt)
 {
-    static __thread WCHAR buf[128];
-    tt_utf8_to_utf16(crt_strerror(e, ucrt), -1, buf, 128);
-    buf[127] = 0;
-    return buf;
+    extra_crt_tls *t = extra_crt_get();
+    if (!t) return nullptr;
+    tt_utf8_to_utf16(crt_strerror(e, ucrt), -1, t->werr, 128);
+    t->werr[127] = 0;
+    return t->werr;
 }
 static CDECL WCHAR *tt__wcserror(int e) { return wcserror_(e, false); }
 static CDECL WCHAR *ucrt__wcserror(int e) { return wcserror_(e, true); }   /* + the POSIX supplement's texts */
 static WCHAR *p_wcserror_(const WCHAR *prefix, bool ucrt)
 {
-    static __thread WCHAR buf[256];
+    extra_crt_tls *t = extra_crt_get();
+    if (!t) return nullptr;
     const WCHAR *m = wcserror_(*crt_errno(), ucrt);
     size_t o = 0;
-    auto put = [&](const WCHAR *s) { for (; s && *s && o + 1 < 256; s++) buf[o++] = *s; };
+    auto put = [&](const WCHAR *s) { for (; s && *s && o + 1 < 256; s++) t->pwerr[o++] = *s; };
     static const WCHAR sep[] = { ':', ' ', 0 }, nl[] = { '\n', 0 };
     if (prefix && *prefix) { put(prefix); put(sep); }
     put(m); put(nl);
-    buf[o] = 0;
-    return buf;
+    t->pwerr[o] = 0;
+    return t->pwerr;
 }
 static CDECL WCHAR *tt___wcserror(const WCHAR *prefix) { return p_wcserror_(prefix, false); }
 static CDECL WCHAR *ucrt___wcserror(const WCHAR *prefix) { return p_wcserror_(prefix, true); }

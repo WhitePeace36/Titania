@@ -75,6 +75,8 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
 bool tt_registry_environment(bool path_only);   /* process.cpp: the registry environment (Path only: re-read after an install) */
 
 bool tt_dotnet_netcore_major(const char *prefix, bool x86, long major);   /* src/redist_dotnet.cpp */
+bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);              /* src/version.cpp */
+bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out); /* src/version.cpp */
 namespace {
 
 constexpr time_t RECHECK_SECS = 7 * 86400;   /* an unpinned cached installer is compared with Microsoft's link after a week */
@@ -343,122 +345,22 @@ std::string sha256_file(const std::string &path)
 
 /* a PE file's VS_VERSIONINFO block (from its VS_FIXEDFILEINFO signature back to the block's start, to its
  * end), empty when it has none */
-std::vector<uint8_t> pe_version_info(const std::string &path)
-{
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return {};
-    std::vector<uint8_t> r;
-    uint8_t h[4096];
-    ssize_t n = pread_all(fd, h, sizeof h, 0);
-    auto u16 = [&](size_t o) { return (uint32_t)(h[o] | h[o + 1] << 8); };
-    auto u32 = [&](size_t o) { return u16(o) | u16(o + 2) << 16; };
-    if (n >= 0x40 && h[0] == 'M' && h[1] == 'Z') {
-        uint32_t pe = u32(0x3c);
-        if ((uint64_t)pe + 28 <= (uint64_t)n && !memcmp(h + pe, "PE\0\0", 4)) {   /* review 73a F10: no 32-bit wrap */
-            uint64_t nsec = u16(pe + 6), opt = u16(pe + 20), sec = (uint64_t)pe + 24 + opt;
-            for (uint64_t i = 0; i < nsec && sec + 40 * (i + 1) <= (uint64_t)n; i++) {
-                const uint8_t *s = h + sec + 40 * i;
-                if (memcmp(s, ".rsrc", 6)) continue;
-                uint32_t raw = (uint32_t)(s[16] | s[17] << 8 | s[18] << 16 | (uint32_t)s[19] << 24);
-                uint32_t off = (uint32_t)(s[20] | s[21] << 8 | s[22] << 16 | (uint32_t)s[23] << 24);
-                uint32_t va = (uint32_t)(s[12] | s[13] << 8 | s[14] << 16 | (uint32_t)s[15] << 24);
-                /* the resource directory first: RT_VERSION's data, wherever it is in the section (an EdgeUpdate
-                 * metainstaller keeps it behind a 280 MiB payload); else the first 16 MiB are scanned */
-                std::vector<uint8_t> d;
-                {
-                    uint32_t dn = raw < 65536 ? raw : 65536;
-                    std::vector<uint8_t> dir(dn);
-                    if (dn >= 16 && pread_all(fd, dir.data(), dn, off) == (ssize_t)dn) {
-                        auto d16 = [&](uint32_t o) { return (uint32_t)(dir[o] | dir[o + 1] << 8); };
-                        auto d32 = [&](uint32_t o) { return d16(o) | d16(o + 2) << 16; };
-                        /* the first entry of a directory matching id (or any when id is ~0), its offset word */
-                        auto first = [&](uint32_t at, uint32_t id, uint32_t *to) {
-                            if ((uint64_t)at + 16 > dn) return false;
-                            uint32_t cnt = d16(at + 12) + d16(at + 14);
-                            for (uint32_t k = 0; k < cnt && (uint64_t)at + 16 + 8 * (k + 1) <= dn; k++) {
-                                uint32_t nm = d32(at + 16 + 8 * k);
-                                if (id == ~0u || nm == id) { *to = d32(at + 16 + 8 * k + 4); return true; }
-                            }
-                            return false;
-                        };
-                        uint32_t t1, t2, t3;
-                        if (first(0, 16, &t1) && (t1 >> 31) && first(t1 & 0x7fffffff, ~0u, &t2) && (t2 >> 31) && first(t2 & 0x7fffffff, ~0u, &t3) &&
-                            !(t3 >> 31) && (uint64_t)t3 + 8 <= dn) {
-                            uint32_t drva = d32(t3), dlen = d32(t3 + 4);
-                            if (drva >= va && drva - va < raw && dlen >= 52 && dlen <= 65536 && (uint64_t)drva - va + dlen <= raw) {
-                                d.resize(dlen);
-                                if (pread_all(fd, d.data(), dlen, (off_t)off + (drva - va)) != (ssize_t)dlen) d.clear();
-                            }
-                        }
-                    }
-                }
-                if (d.empty()) {
-                    if (raw > (16u << 20)) raw = 16u << 20;
-                    d.resize(raw);
-                    if (pread_all(fd, d.data(), raw, off) != (ssize_t)raw) break;
-                }
-                /* VS_VERSIONINFO: wLength, wValueLength, wType, L"VS_VERSION_INFO" padded to 40 bytes, then the
-                 * VS_FIXEDFILEINFO (signature 0xFEEF04BD) */
-                for (size_t o = 40; o + 52 <= d.size(); o += 4) {
-                    if (d[o] != 0xBD || d[o + 1] != 0x04 || d[o + 2] != 0xEF || d[o + 3] != 0xFE) continue;
-                    size_t len = d[o - 40] | d[o - 39] << 8;
-                    if (len < 92 || o - 40 + len > d.size()) len = d.size() - (o - 40);
-                    r.assign(d.begin() + (ptrdiff_t)(o - 40), d.begin() + (ptrdiff_t)(o - 40 + len));
-                    break;
-                }
-                break;
-            }
-        }
-    }
-    close(fd);
-    return r;
-}
 /* the FileVersion of a PE file's VS_FIXEDFILEINFO ("14.44.35211.0"); "" when it has none */
 std::string pe_version(const std::string &path)
 {
-    std::vector<uint8_t> d = pe_version_info(path);
-    if (d.size() < 92) return "";
-    auto w = [&](size_t q) { return (unsigned)(d[q] | d[q + 1] << 8); };
-    return std::to_string(w(50)) + "." + std::to_string(w(48)) + "." + std::to_string(w(54)) + "." + std::to_string(w(52));
+    uint32_t ms = 0, ls = 0;
+    if (!tt_pe_file_version(path.c_str(), &ms, &ls)) return "";
+    return std::to_string(ms >> 16) + "." + std::to_string(ms & 0xFFFFu) + "." +
+           std::to_string(ls >> 16) + "." + std::to_string(ls & 0xFFFFu);
 }
-/* a string of a PE file's version resource ("ProductName"), from any of its string tables, as UTF-8 (ASCII
- * only; others become '?'); "" when it has none. Every length is checked against its parent block. */
+/* a string of a PE file's version resource ("ProductName"), as UTF-8; "" when it has none */
 std::string pe_version_string(const std::string &path, const char *key)
 {
-    std::vector<uint8_t> d = pe_version_info(path);
-    auto w = [&](size_t q) { return (size_t)(d[q] | d[q + 1] << 8); };
-    struct Node { size_t at, end, value, vlen, kids; bool text; };
-    /* the block at `at` inside [at, lim): its key compared with k (ASCII, case-insensitive) */
-    auto node = [&](size_t at, size_t lim, Node &n, const char *k) {
-        if (at + 6 > lim) return false;
-        size_t len = w(at);
-        if (len < 6 || at + len > lim) return false;
-        n.at = at; n.end = at + len; n.vlen = w(at + 2); n.text = w(at + 4) == 1;
-        bool eq = true; size_t q = at + 6, i = 0;
-        for (; q + 1 < n.end && w(q); q += 2) {
-            if (!k || !k[i] || w(q) >= 0x80 || tolower((int)w(q)) != tolower((unsigned char)k[i])) eq = false;
-            if (k && k[i]) i++;   /* never past k's end */
-        }
-        if (k && k[i]) eq = false;
-        q += 2;
-        n.value = at + ((q - at + 3) & ~(size_t)3);
-        size_t vb = n.text ? n.vlen * 2 : n.vlen;
-        n.kids = std::min(n.end, at + ((n.value + vb - at + 3) & ~(size_t)3));
-        return !k || eq;
-    };
-    Node root, sfi, tab, str;
-    if (d.size() < 92 || !node(0, d.size(), root, nullptr)) return "";
-    for (size_t a = root.kids; a < root.end && node(a, root.end, sfi, nullptr); a += (w(a) + 3) & ~(size_t)3) {
-        if (!node(a, root.end, sfi, "StringFileInfo")) continue;
-        for (size_t b = sfi.kids; b < sfi.end && node(b, sfi.end, tab, nullptr); b += (w(b) + 3) & ~(size_t)3)
-            for (size_t c = tab.kids; c < tab.end && node(c, tab.end, str, nullptr); c += (w(c) + 3) & ~(size_t)3) {
-                if (!node(c, tab.end, str, key)) continue;
-                std::string r;
-                for (size_t q = str.value; q + 1 < str.end && w(q) && r.size() < str.vlen; q += 2) r += w(q) < 0x80 ? (char)w(q) : '?';
-                return r;
-            }
-    }
-    return "";
+    if (!key || !*key) return "";
+    std::u16string wk;
+    for (const char *p = key; *p; p++) wk.push_back((char16_t)(unsigned char)*p);
+    std::string out;
+    return tt_pe_version_string(path.c_str(), wk.c_str(), out) ? out : "";
 }
 /* "14.44.35211.0" vs "v14.40.33810.00": <0, 0, >0 */
 int version_cmp(const std::string &a, const std::string &b)

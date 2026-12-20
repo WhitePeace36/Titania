@@ -638,23 +638,45 @@ static __attribute__((noinline)) CDECL void *alloc_failed(void *old, size_t n, b
     errno = ENOMEM;
     return NULL;
 }
-static CDECL void *tt_malloc(size_t n) { void *p = tt_heap_alloc(n ? n : 1, false); return p ? p : alloc_failed(NULL, n, false); }
-static CDECL void *tt_calloc(size_t a, size_t b)
+extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
+extern WINAPI void tt_heap_free_ms(void *p);
+extern WINAPI void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new);
+static WINAPI __attribute__((noinline, cold)) void *alloc_failed_ms(void *old, size_t n, bool zero)
+{
+    return alloc_failed(old, n, zero);
+}
+static WINAPI __attribute__((noinline, cold)) void *alloc_enomem_ms(void)
+{
+    errno = ENOMEM;
+    return NULL;
+}
+static CDECL __attribute__((no_stack_protector)) void *tt_malloc(size_t n)
+{
+    void *p = tt_heap_alloc_ms(n ? n : 1, false);
+    return __builtin_expect(p != NULL, 1) ? p : alloc_failed_ms(NULL, n, false);
+}
+static CDECL __attribute__((no_stack_protector)) void *tt_calloc(size_t a, size_t b)
 {
     size_t n;
-    if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; }
-    void *p = tt_heap_alloc(n ? n : 1, true); return p ? p : alloc_failed(NULL, n, true);
+    if (__builtin_expect(__builtin_mul_overflow(a, b, &n), 0)) return alloc_enomem_ms();
+    void *p = tt_heap_alloc_ms(n ? n : 1, true);
+    return __builtin_expect(p != NULL, 1) ? p : alloc_failed_ms(NULL, n, true);
 }
-static CDECL void *tt_realloc(void *p, size_t n) { if (!n && p) { tt_heap_free(p); return NULL; } void *q = tt_heap_realloc(p, n, false); return q ? q : alloc_failed(p, n, false); }
-static CDECL void tt_free(void *p) { tt_heap_free(p); }
+static CDECL __attribute__((no_stack_protector)) void *tt_realloc(void *p, size_t n)
+{
+    if (__builtin_expect(!n && p, 0)) { tt_heap_free_ms(p); return NULL; }
+    void *q = tt_heap_realloc_ms(p, n, false);
+    return __builtin_expect(q != NULL, 1) ? q : alloc_failed_ms(p, n, false);
+}
+static CDECL __attribute__((no_stack_protector)) void tt_free(void *p) { tt_heap_free_ms(p); }
 static CDECL size_t tt__msize(void *p) { return tt_heap_size(p); }
 static CDECL void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
 static CDECL void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size(p); return s != (size_t)-1 && n <= s ? p : NULL; }
-static CDECL void *tt__malloc_base(size_t n) { return tt_malloc(n); }
+static CDECL __attribute__((no_stack_protector)) void *tt__malloc_base(size_t n) { return tt_malloc(n); }
 /* _free_base is free: the block is the Titania heap's (bug: host free() on it aborted in glibc, audit 9.2) */
-static CDECL void tt__free_base(void *p) { tt_heap_free(p); }
-static CDECL void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
-static CDECL void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
+static CDECL __attribute__((no_stack_protector)) void tt__free_base(void *p) { tt_heap_free_ms(p); }
+static CDECL __attribute__((no_stack_protector)) void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
+static CDECL __attribute__((no_stack_protector)) void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
 static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
 /* _resetstkoflw: puts the stack's guard back after a handled stack overflow (kernel32.cpp); 0 while still too deep */
 extern int tt_stack_guard_reset(void);

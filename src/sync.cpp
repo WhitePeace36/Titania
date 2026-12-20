@@ -204,6 +204,12 @@ tt_object *tt_handle_get(HANDLE h, int type)
     }
 }
 
+/* User object handles (0x4E00..0x4E3F, user32_misc.cpp): window stations & desktops */
+extern NTSTATUS tt_user_object_close_handle(HANDLE h);
+extern bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts);
+extern bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out);
+extern bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value);
+
 /* expect: close h only while it still refers to that object (a sweep that found it earlier).
  * Returns 0 on close, STATUS_HANDLE_NOT_CLOSABLE (0xC0000235) if HANDLE_FLAG_PROTECT_FROM_CLOSE
  * is set on a live handle, or STATUS_INVALID_HANDLE (0xC0000008) otherwise. */
@@ -215,6 +221,7 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
     tt_object *o = handles[v / 4];
     if (!o || (expect && o != expect)) {
         pthread_mutex_unlock(&handle_lock);
+        if (!expect && !o && v - 0x4E00u < 64u) return tt_user_object_close_handle(h);
         return (NTSTATUS)0xC0000008;
     }
     if (handle_flags[v / 4] & 2) {   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
@@ -732,7 +739,12 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             return true;
         }
         o = tt_handle_get(src, 0);
-        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }   /* (nothing to close) */
+        if (!o) {
+            if ((uintptr_t)src - 0x4E00u < 64u)
+                return tt_user_object_dup_handle(src, tpid == me, tpid != 0, dst, access, inherit, opts);
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return false;
+        }   /* (nothing to close) */
         if (close_src) {
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             src_hold = tt::Ref(o);
@@ -851,7 +863,11 @@ static WINAPI BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
     if (!f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (is_pseudo_handle(h)) { *f = 0; return TRUE; }
     tt::Ref o = tt::handle(h, 0);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!o) {
+        if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_get_flags(h, f)) return TRUE;
+        tt_set_last_nt_error((NTSTATUS)0xC0000008);
+        return FALSE;
+    }
     *f = tt_handle_flags(h);
     return TRUE;
 }
@@ -859,7 +875,11 @@ static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
 {
     if (is_pseudo_handle(h)) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
     tt::Ref o = tt::handle(h, 0);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!o) {
+        if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
+        tt_set_last_nt_error((NTSTATUS)0xC0000008);
+        return FALSE;
+    }
     tt_handle_set_flags(h, (uint8_t)(m & 3), (uint8_t)(f & 3));
     return TRUE;
 }

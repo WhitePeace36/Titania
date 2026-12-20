@@ -104,6 +104,15 @@ bool tp_valid(const void *p, uint8_t kind)
     return tp_valid_locked(p, kind);
 }
 
+struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; };
+static thread_local disassoc_frame *tp_disassoc_head = nullptr;
+static int self_disassoc_count(const struct cleanup_group *g)
+{
+    int n = 0;
+    for (const disassoc_frame *f = tp_disassoc_head; f; f = f->prev)
+        if (f->g == g) n++;
+    return n;
+}
 /* ---- callback instances: actions run after the callback returns ---- */
 struct instance {
     HANDLE set_event = nullptr, release_mutex = nullptr, release_sem = nullptr; LONG sem_count = 0;
@@ -111,6 +120,7 @@ struct instance {
     struct item_owner *owner = nullptr;   /* for DisassociateCurrentThreadFromCallback */
     struct tp_pool *pool = nullptr;       /* the pool running it (CallbackMayRunLong) */
     struct cleanup_group *disassoc_group = nullptr;
+    disassoc_frame *disassoc_node = nullptr;
     void *finalization_cb = nullptr;
     void *finalization_ctx = nullptr;
     bool disassociated = false;
@@ -348,6 +358,8 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
     if (prev & ST_DROP) { if (o->free_arg) o->free_arg(arg); owner_done(o, DONE_RUNNING); return false; }   /* (may free o) */
     instance in; in.owner = o; in.pool = p;
+    disassoc_frame df{ nullptr, nullptr };
+    in.disassoc_node = &df;
     in.finalization_cb = o->finalization_cb;
     in.finalization_ctx = o->ctx;
     tp_current = o;
@@ -356,6 +368,11 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     run_instance_actions(in);
     if (in.finalization_cb) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
     if (in.disassociated) {
+        if (df.g) {
+            for (disassoc_frame **pp = &tp_disassoc_head; *pp; pp = &(*pp)->prev)
+                if (*pp == &df) { *pp = df.prev; break; }
+            df.g = nullptr;
+        }
         if (in.disassoc_group) group_disassoc_done(in.disassoc_group);
     } else {
         owner_done(o, DONE_RUNNING);
@@ -628,7 +645,8 @@ static inline void group_unref(cleanup_group *g)
 static void group_disassoc_done(cleanup_group *g)
 {
     pthread_mutex_lock(&g->lock);
-    if (--g->active_disassoc == 0) pthread_cond_broadcast(&g->disassoc_cv);
+    --g->active_disassoc;
+    pthread_cond_broadcast(&g->disassoc_cv);
     pthread_mutex_unlock(&g->lock);
     group_unref(g);
 }
@@ -1279,6 +1297,11 @@ static WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
         g->active_disassoc++;
         pthread_mutex_unlock(&g->lock);
         in->disassoc_group = g;
+        if (in->disassoc_node) {
+            in->disassoc_node->g = g;
+            in->disassoc_node->prev = tp_disassoc_head;
+            tp_disassoc_head = in->disassoc_node;
+        }
     }
     owner_done(o, DONE_RUNNING);
 }
@@ -1645,7 +1668,11 @@ static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
     if (!o) return;
     bool drop_op_ref = false;
     pthread_mutex_lock(&io_lock);
-    if (io->pending_ops > 0) { io->pending_ops--; drop_op_ref = true; }
+    if (io->pending_ops > 0) {
+        io->pending_ops--;
+        drop_op_ref = true;
+        if (io->destroyed && io->pending_ops == 0) io_bindings->erase(io->id);
+    }
     pthread_mutex_unlock(&io_lock);
     owner_done(o, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
     if (drop_op_ref) owner_unref(o);
@@ -1855,9 +1882,21 @@ static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
     tp_reg(g, TP_KIND_GROUP);
     return g;
 }
+static cleanup_group *tp_pin_group(cleanup_group *g)
+{
+    if (!tp_valid(g, TP_KIND_GROUP)) return nullptr;
+    pthread_mutex_lock(&tp_reg_lock);
+    cleanup_group *res = nullptr;
+    if (tp_valid_locked(g, TP_KIND_GROUP)) {
+        res = g;
+        group_ref(res);
+    }
+    pthread_mutex_unlock(&tp_reg_lock);
+    return res;
+}
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
-    if (!tp_valid(g, TP_KIND_GROUP)) return;
+    if (!tp_pin_group(g)) return;
     struct batch_item { item_owner *o; int claim; void *cancel_cb; void *obj_ctx; };
     std::vector<batch_item> batch;
     for (;;) {
@@ -1911,8 +1950,9 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         if (retry) sched_yield();
     }
     pthread_mutex_lock(&g->lock);
-    while (g->active_disassoc > 0) pthread_cond_wait(&g->disassoc_cv, &g->lock);
+    while (g->active_disassoc > self_disassoc_count(g)) pthread_cond_wait(&g->disassoc_cv, &g->lock);
     pthread_mutex_unlock(&g->lock);
+    group_unref(g);
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)
 {

@@ -910,6 +910,7 @@ static void thread_bind(tt_thread *t)
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
     { extern void tt_syscall_thread_init(void); tt_syscall_thread_init(); }
+    { extern void tt_relay_thread_init(void); tt_relay_thread_init(); }
 #ifndef __x86_64__
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
 #endif
@@ -924,9 +925,12 @@ static void thread_bind(tt_thread *t)
     }
     tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);   /* tt_thread_id() callers waiting for a new thread to start */
     t->pthread = pthread_self();
-    *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)getpid();
-    *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)t->tid;
+    DWORD cur_pid = (DWORD)getpid(), cur_tid = (DWORD)t->tid;
+    *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)cur_pid;
+    *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)cur_tid;
     memcpy(t->teb + (TT_64 ? 0x7D8 : 0x6B4) /* RealClientId: the same ids (Windows) */, t->teb + TEB_ClientId, 2 * sizeof(ULONG_PTR));
+    *(DWORD *)(t->teb + (TT_64 ? 0x7F0 : 0x6C0)) = cur_pid;   /* GdiClientPID */
+    *(DWORD *)(t->teb + (TT_64 ? 0x7F4 : 0x6C4)) = cur_tid;   /* GdiClientTID */
     pthread_attr_t a;
     if (pthread_getattr_np(pthread_self(), &a) == 0) {
         void *lo; size_t sz;
@@ -974,6 +978,17 @@ tt_thread *tt_thread_setup(void *sb, void *sl)
     tt_fls_thread_init(t);
     return t;
 }
+#ifndef __x86_64__
+/* loader.cpp: once ntdll maps its in-image Wow64Transition stub, update TEB.WOW32Reserved on already-bound threads. */
+void tt_process_update_wow64_transition(void *fn)
+{
+    if (!fn) return;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (t->teb) __atomic_store_n((void **)(t->teb + 0xC0), fn, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+#endif
 
 /* Foreign host threads (driver/audio threads) that call into PE code get a TEB on demand. */
 tt_thread *tt_ensure_thread(void)

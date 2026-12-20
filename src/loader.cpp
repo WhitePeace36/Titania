@@ -1166,6 +1166,13 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
         return nullptr;
 #else
     const uint8_t *b = (const uint8_t *)fn;
+    if (b[0] == 0xB8 && b[5] == 0xBA && b[10] == 0xFF && b[11] == 0xD2 && (b[12] == 0xC2 || b[12] == 0xC3)) {
+        extern void *tt_ntdll_wow64_syscall(void);
+        void *sc = tt_ntdll_wow64_syscall();
+        uint32_t target = 0;
+        memcpy(&target, b + 6, 4);
+        if (!sc || target == (uint32_t)(uintptr_t)sc) return nullptr;
+    }
     if (is_builtin_thunk_head(b) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25)
         return nullptr;
 #endif
@@ -1235,6 +1242,8 @@ enum : uint32_t {
     NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
     NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (27 bytes) */
     NT_BODY_CALL5_OFF   = 0x240,  /* in-image 5-arg call trampoline into ntdll exports (x64: .pdata/.xdata; i386: stdcall) */
+    NT_BODY_WOW64_TRANS_OFF   = 0x280, /* i386 in-image Wow64Transition stub (jmp [ptrs+0x10]) */
+    NT_BODY_WOW64_SYSCALL_OFF = 0x2A0, /* i386 in-image Wow64SystemServiceCall (jmp [ntdll!Wow64Transition]) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
@@ -1562,6 +1571,11 @@ extern "C" void tt_guest_thread_return(void);
 extern WINAPI DWORD tt_tp_worker_main(void *arg);
 extern WINAPI DWORD tt_tp_waiter_main(void *arg);
 static uint8_t *nt_body, *nt_body_base, *nt_body_ptrs;   /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread, TppWaiterpThread) */
+#ifndef __x86_64__
+static void *tt_ntdll_wow64_tr;
+void *tt_ntdll_wow64_transition(void) { return __atomic_load_n(&tt_ntdll_wow64_tr, __ATOMIC_ACQUIRE); }
+void *tt_ntdll_wow64_syscall(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_WOW64_SYSCALL_OFF : nullptr; }
+#endif
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
@@ -2038,7 +2052,7 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     uint32_t rs = 0;
     if (non_fwd > 0) {
         uint32_t pages = ts / 0x1000u;
-        size_t rb = (size_t)pages * 12u + non_fwd * 2u;
+        size_t rb = (size_t)pages * 12u + non_fwd * 2u + 32u;
         rs = (uint32_t)((rb + 0xFFFu) & ~(size_t)0xFFFu);
     }
 #endif
@@ -2317,23 +2331,45 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             }
             pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + (direct ? 6u : 5u), thunk_uw);
 #else
+            bool wow64_stub = false;
+            int w64_ssn = -1, w64_nargs = 0;
+            if (is_ntdll && en && !relay && L.nt_body) {
+                extern int tt_syscall_stub_info32(const char *name, int *nargs_out);
+                w64_ssn = tt_syscall_stub_info32(en, &w64_nargs);
+                wow64_stub = w64_ssn >= 0;
+            }
             if (thunks || disk_sum) {
                 memset(jmp, 0xCC, sizeof jmp);
-                memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);
-                if (is_ntdll && en) {
-                    int ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, en);
-                    if (ssn >= 0) {
-                        uint32_t ssn32 = (uint32_t)ssn;
-                        jmp[0] = 0xB8;                  /* mov eax, imm32 (Windows WOW64 SSN prologue) */
-                        memcpy(jmp + 1, &ssn32, 4);
-                        memset(jmp + 5, 0x90, NT_BODY_JMP - 5);
+                if (wow64_stub) {
+                    /* Win11 WOW64 syscall stub: mov eax, ssn; mov edx, Wow64SystemServiceCall; call edx; ret nargs*4 */
+                    uint32_t ssn32 = (uint32_t)w64_ssn;
+                    uint32_t sc_va = image_base + L.nt_body_rva + NT_BODY_WOW64_SYSCALL_OFF;
+                    jmp[0] = 0xB8; memcpy(jmp + 1, &ssn32, 4);
+                    jmp[5] = 0xBA; memcpy(jmp + 6, &sc_va, 4);
+                    jmp[10] = 0xFF; jmp[11] = 0xD2;
+                    if (w64_nargs == 0) {
+                        jmp[12] = 0xC3;
+                    } else {
+                        uint16_t pop = (uint16_t)(w64_nargs * 4);
+                        jmp[12] = 0xC2; memcpy(jmp + 13, &pop, 2);
                     }
+                } else {
+                    memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);
+                    if (is_ntdll && en) {
+                        int ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, en);
+                        if (ssn >= 0) {
+                            uint32_t ssn32 = (uint32_t)ssn;
+                            jmp[0] = 0xB8;                  /* mov eax, imm32 (Windows WOW64 SSN prologue) */
+                            memcpy(jmp + 1, &ssn32, 4);
+                            memset(jmp + 5, 0x90, NT_BODY_JMP - 5);
+                        }
+                    }
+                    jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
+                    uint32_t abs_slot = image_base + L.table_rva + 4u * (uint32_t)ti;
+                    memcpy(jmp + NT_BODY_JMP + 2, &abs_slot, 4);
                 }
-                jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
-                uint32_t abs_slot = image_base + L.table_rva + 4u * (uint32_t)ti;
-                memcpy(jmp + NT_BODY_JMP + 2, &abs_slot, 4);
             }
-            reloc_add(thunk_rva + NT_BODY_JMP + 2);
+            reloc_add(thunk_rva + (wow64_stub ? 6u : (NT_BODY_JMP + 2u)));
 #endif
             if (thunks) memcpy(thunks + ti * LAZY_THUNK, jmp, LAZY_THUNK);
             if (disk_sum) pe_sum_at(sum, thunk_rva, jmp, LAZY_THUNK);
@@ -2633,6 +2669,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             reloc_add(ntb_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 2);
             reloc_add(ntb_rva + NT_BODY_TPWAIT_OFF + NT_BODY_JMP + 2);
             reloc_add(ntb_rva + NT_BODY_KUED_OFF + NT_BODY_JMP + 2);
+            reloc_add(ntb_rva + NT_BODY_WOW64_TRANS_OFF + 2);
+            reloc_add(ntb_rva + NT_BODY_WOW64_SYSCALL_OFF + 2);
         }
         reloc_flush();
         if (!reloc_ok) ok = false;
@@ -2822,11 +2860,28 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         if (tlb && tlb_len) items.push_back({ "TYPELIB", 0, 1, std::vector<uint8_t>(tlb, tlb + tlb_len) });
     }
     if (!strcmp(lname, "user32")) {
+        /* Minimal valid 16x16 32bpp DIB RT_ICON (id 1) + RT_GROUP_ICON (id 100) for EnumResourceNames/LookupIconIdFromDirectory */
+        std::vector<uint8_t> ico(40 + 16 * 16 * 4 + 16 * 4, 0);
+        auto p16 = [](uint8_t *p, uint16_t v) { memcpy(p, &v, 2); };
+        auto p32 = [](uint8_t *p, uint32_t v) { memcpy(p, &v, 4); };
+        p32(&ico[0], 40); p32(&ico[4], 16); p32(&ico[8], 32);
+        p16(&ico[12], 1); p16(&ico[14], 32); p32(&ico[20], 16 * 16 * 4 + 16 * 4);
+        items.push_back({ nullptr, 3 /* RT_ICON */, 1, std::move(ico) });
         items.push_back({ nullptr, 6 /* RT_STRING */, 1, user32_core_strings() });
         items.push_back({ nullptr, 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
     }
     std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
     if (!mt.empty()) items.push_back({ nullptr, 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
+    if (!strcmp(lname, "user32")) {
+        std::vector<uint8_t> grp(6 + 14, 0);
+        uint16_t one = 1, bpp = 32;
+        uint32_t sz = 40 + 16 * 16 * 4 + 16 * 4;
+        memcpy(&grp[2], &one, 2); memcpy(&grp[4], &one, 2);
+        grp[6] = 16; grp[7] = 16;
+        memcpy(&grp[10], &one, 2); memcpy(&grp[12], &bpp, 2);
+        memcpy(&grp[14], &sz, 4); memcpy(&grp[18], &one, 2);
+        items.push_back({ nullptr, 14 /* RT_GROUP_ICON */, 100, std::move(grp) });
+    }
     std::string dll = std::string(lname) + (lname_has_ext(lname) ? "" : ".dll");
     std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
     if (!ver.empty()) items.push_back({ nullptr, 16 /* RT_VERSION */, 1, std::move(ver) });
@@ -3186,7 +3241,7 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
-static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
+static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva, uint32_t data_rva)
 {
     memset(at, 0xCC, 0x1000);
     auto emit = [&](uint32_t off, uint32_t slot_off) {
@@ -3218,14 +3273,35 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
         0xC9,                               /* leave */
         0xC2, 0x08, 0x00,                   /* ret 8 */
     };
-    static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap32 <= 0x1000, "call5_wrap32 fits page");
+    static_assert(NT_BODY_CALL5_OFF + sizeof call5_wrap32 <= NT_BODY_WOW64_TRANS_OFF, "call5_wrap32 fits slot");
     memcpy(at + NT_BODY_CALL5_OFF, call5_wrap32, sizeof call5_wrap32);
+    /* In-image Wow64Transition stub (MEM_IMAGE | PAGE_EXECUTE_READ): tail-jump to host tt_wow64_transition */
+    at[NT_BODY_WOW64_TRANS_OFF] = 0xFF; at[NT_BODY_WOW64_TRANS_OFF + 1] = 0x25;
+    uint32_t w64_slot = image_base + ptr_rva + 0x10u;
+    memcpy(at + NT_BODY_WOW64_TRANS_OFF + 2, &w64_slot, 4);
+    /* In-image Wow64SystemServiceCall: jmp dword ptr [ntdll!Wow64Transition] */
+    at[NT_BODY_WOW64_SYSCALL_OFF] = 0xFF; at[NT_BODY_WOW64_SYSCALL_OFF + 1] = 0x25;
+    uint32_t sc_slot = image_base + data_rva + NT_DATA_WOW64_OFF;
+    memcpy(at + NT_BODY_WOW64_SYSCALL_OFF + 2, &sc_slot, 4);
 }
 #endif
 /* Lock-free (when relay is off) unwrap of any in-image builtin .text thunk (both x64 and i386:
  * regular lazy_dir export thunks, ntdll nt_body thunks, and x64 kernel32 GetProcAddress body) and
  * TITANIA_RELAY trampolines back to the host ELF function pointer. Returns p unchanged if p is NULL,
  * hooked, or not an in-image builtin thunk / relay trampoline. */
+#ifndef __x86_64__
+bool tt_addr_in_builtin_stub32(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) {
+        const lazy_dir &d = lazy_dirs[i];
+        if (a >= (uintptr_t)d.base + d.layout.thunk_rva && a < (uintptr_t)d.base + d.layout.thunk_end)
+            return true;
+    }
+    return false;
+}
+#endif
 extern "C" const void *tt_builtin_thunk_target(const void *p)
 {
     if (!p) return p;
@@ -3244,9 +3320,9 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
         if ((a - lo) % LAZY_THUNK != 0 || hi - a < NT_BODY_JMP + 6) return p;
         if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) lazy_dir_ensure(d, relay_enabled());
         const uint8_t *b = (const uint8_t *)p;
-        if (!is_builtin_thunk_head(b)) return p;
         uintptr_t slot = 0;
 #ifdef __x86_64__
+        if (!is_builtin_thunk_head(b)) return p;
         if (b[NT_BODY_JMP] == 0xE8) {
             int32_t rel = 0;
             memcpy(&rel, b + NT_BODY_JMP + 1, 4);
@@ -3260,10 +3336,14 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
             return p;
         }
 #else
-        if (b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25) return p;
-        uint32_t abs_slot;
-        memcpy(&abs_slot, b + NT_BODY_JMP + 2, 4);
-        slot = (uintptr_t)abs_slot;
+        if (b[0] == 0xB8 && b[5] == 0xBA && b[10] == 0xFF && b[11] == 0xD2 && (b[12] == 0xC2 || b[12] == 0xC3)) {
+            slot = (uintptr_t)d.table + ((a - lo) / LAZY_THUNK) * sizeof(void *);
+        } else {
+            if (!is_builtin_thunk_head(b) || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25) return p;
+            uint32_t abs_slot;
+            memcpy(&abs_slot, b + NT_BODY_JMP + 2, 4);
+            slot = (uintptr_t)abs_slot;
+        }
 #endif
         uintptr_t tbl_lo = (uintptr_t)d.table, tbl_hi = tbl_lo + d.layout.table_span;
         if (slot < tbl_lo || slot >= tbl_hi || tbl_hi - slot < sizeof(void *) || (slot - tbl_lo) % sizeof(void *) != 0)
@@ -3555,7 +3635,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 #else
         (void)pdata_bytes;
         if (L.reloc_rva) patch_reloc_header(b, reloc_bytes);
-        if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF);
+        if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF, L.data_rva);
 #endif
 #ifdef __x86_64__
         if (L.raise) {
@@ -4258,19 +4338,21 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_instr_kuad, (void *)(at + NT_BODY_KUAD_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_ldr, (void *)(at + NT_BODY_LDR_OFF), __ATOMIC_RELEASE);
 #else
-            extern void *tt_syscall_wow64_transition(void);
+            extern void *tt_syscall_wow64_transition_raw(void);
             void *fn_uts = (void *)tt_RtlUserThreadStart, *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
-            void *fn_kued = (void *)tt_KiUserExceptionDispatcher, *fn_w64 = tt_syscall_wow64_transition();
+            void *fn_kued = (void *)tt_KiUserExceptionDispatcher, *fn_w64_raw = tt_syscall_wow64_transition_raw();
+            void *fn_w64 = (void *)(at + NT_BODY_WOW64_TRANS_OFF);
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
             mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
-            nt_body_code32(at, (uint32_t)(uintptr_t)m->base, L.data_rva + NT_DATA_PTRS_OFF);
+            nt_body_code32(at, (uint32_t)(uintptr_t)m->base, L.data_rva + NT_DATA_PTRS_OFF, L.data_rva);
             uint8_t ntb_disk[0x1000];
-            nt_body_code32(ntb_disk, (uint32_t)preferred_base, L.data_rva + NT_DATA_PTRS_OFF);
+            nt_body_code32(ntb_disk, (uint32_t)preferred_base, L.data_rva + NT_DATA_PTRS_OFF, L.data_rva);
             pe_sum_at(disk_sum, L.nt_body_rva, ntb_disk, sizeof ntb_disk);
             memcpy(ptrs + 0x00, &fn_uts, sizeof fn_uts);
             memcpy(ptrs + 0x04, &fn_tpw, sizeof fn_tpw);
             memcpy(ptrs + 0x08, &fn_tpwait, sizeof fn_tpwait);
             memcpy(ptrs + 0x0C, &fn_kued, sizeof fn_kued);
+            memcpy(ptrs + 0x10, &fn_w64_raw, sizeof fn_w64_raw);
             extern void *tt_unix_call_dispatcher_fn(void);
             void *fn_ucall = tt_unix_call_dispatcher_fn();
             memcpy(data_pg + NT_DATA_WOW64_OFF, &fn_w64, sizeof fn_w64);
@@ -4278,6 +4360,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            __atomic_store_n(&tt_ntdll_wow64_tr, fn_w64, __ATOMIC_RELEASE);
+            { extern void tt_process_update_wow64_transition(void *fn); tt_process_update_wow64_transition(fn_w64); }
             /* .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000080 & PAGE_READWRITE */
             extern uintptr_t tt_ntdll_fault_pc32;   /* src/seh32.cpp */
             __atomic_store_n(&tt_ntdll_fault_pc32, (uintptr_t)(at + NT_BODY_RET_OFF + 3), __ATOMIC_RELEASE);
@@ -5368,10 +5452,25 @@ relay_ring *relay;
  * the trampolines reach it at a fixed offset from the host thread pointer (%fs x64, %gs i386), no call, no lock. */
 /* 1024: AoE3:DE's D3D11 teardown pushed the cause of its "Initialization Failed" out of 128. A call that repeats the
  * newest entry only counts it up (reps: further calls), so a loop (anti-tamper's NtReadVirtualMemory) takes one slot */
-enum { RELAY_MINE = 1024, RELAY_TRAMP = 160 /* relay_wrap's trampoline: x64 151 bytes, i386 132 */ };
+enum { RELAY_MINE = 1024, RELAY_TRAMP = 176 /* relay_wrap's trampoline: x64 <= 165 B, i386 <= 145 B */ };
 struct relay_tring { uint32_t idx; const char *names[RELAY_MINE]; uint32_t reps[RELAY_MINE]; };
-thread_local relay_tring relay_mine __attribute__((tls_model("initial-exec")));
-intptr_t relay_mine_off()
+thread_local relay_tring *relay_mine_ptr __attribute__((tls_model("initial-exec")));
+pthread_key_t relay_mine_key;
+pthread_once_t relay_mine_key_once = PTHREAD_ONCE_INIT;
+static void relay_mine_dtor(void *p) { __atomic_store_n(&relay_mine_ptr, nullptr, __ATOMIC_RELEASE); free(p); }
+void relay_mine_key_init(void) { pthread_key_create(&relay_mine_key, relay_mine_dtor); }
+relay_tring *relay_mine_ensure(void)
+{
+    relay_tring *rm = relay_mine_ptr;
+    if (__builtin_expect(rm != nullptr, 1)) return rm;
+    pthread_once(&relay_mine_key_once, relay_mine_key_init);
+    rm = (relay_tring *)calloc(1, sizeof *rm);
+    if (!rm) return nullptr;
+    pthread_setspecific(relay_mine_key, rm);
+    relay_mine_ptr = rm;
+    return rm;
+}
+intptr_t relay_mine_ptr_off()
 {
     uintptr_t tp;
 #ifdef __x86_64__
@@ -5379,7 +5478,7 @@ intptr_t relay_mine_off()
 #else
     __asm__("mov %%gs:0, %0" : "=r"(tp));
 #endif
-    return (intptr_t)((uintptr_t)&relay_mine - tp);
+    return (intptr_t)((uintptr_t)&relay_mine_ptr - tp);
 }
 int relay_on = -1;
 /* a DLL name for relay_entry, kept for the process: one copy per name */
@@ -5643,8 +5742,9 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     relay_slot sl;
     if (!relay_alloc_slot(RELAY_TRAMP, &sl)) return target;
     const char *n = strdup(label);
-    const int32_t mine = (int32_t)relay_mine_off();   /* thread-pointer relative: a small negative offset */
-    const int32_t mine_names = mine + (int32_t)offsetof(relay_tring, names), mine_reps = mine + (int32_t)offsetof(relay_tring, reps);
+    relay_mine_ensure();
+    const int32_t mine_ptr = (int32_t)relay_mine_ptr_off();
+    const int32_t mine_names = (int32_t)offsetof(relay_tring, names), mine_reps = (int32_t)offsetof(relay_tring, reps);
     uint8_t *t = sl.rx;
     uint8_t *c = sl.w;
 #ifndef __x86_64__   /* x86: ring { u64 idx; names[4096] at 8; tids[4096] at 0x4008 } */
@@ -5659,19 +5759,23 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
     *c++ = 0x65; *c++ = 0x8B; *c++ = 0x0D; imm32(0);                            /* mov ecx, gs:[0] (thread pointer) */
-    *c++ = 0x8B; *c++ = 0x81; imm32((uint32_t)mine);                            /* mov eax, [ecx+mine.idx] */
+    *c++ = 0x8B; *c++ = 0x89; imm32((uint32_t)mine_ptr);                        /* mov ecx, [ecx+mine_ptr] */
+    *c++ = 0x85; *c++ = 0xC9;                                                    /* test ecx, ecx */
+    *c++ = 0x74; uint8_t *jnull32 = c++;                                         /* jz done */
+    *c++ = 0x8B; *c++ = 0x01;                                                    /* mov eax, [ecx] (idx) */
     *c++ = 0x48;                                                                 /* dec eax */
     *c++ = 0x25; imm32(RELAY_MINE - 1);                                          /* and eax, RELAY_MINE - 1 (the newest) */
-    *c++ = 0x81; *c++ = 0xBC; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* cmp [ecx+eax*4+mine.names], name */
+    *c++ = 0x81; *c++ = 0xBC; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* cmp [ecx+eax*4+names], name */
     *c++ = 0x75; uint8_t *jnew32 = c++;                                          /* jne new */
-    *c++ = 0xFF; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_reps);          /* inc dword [ecx+eax*4+mine.reps] */
+    *c++ = 0xFF; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_reps);          /* inc dword [ecx+eax*4+reps] */
     *c++ = 0xEB; uint8_t *jdone32 = c++;                                         /* jmp done */
     *jnew32 = (uint8_t)(c - jnew32 - 1);
     *c++ = 0xB8; imm32(1);                                                       /* new: mov eax, 1 */
-    *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x81; imm32((uint32_t)mine);               /* xadd [ecx+mine.idx], eax */
+    *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x01;                                      /* xadd [ecx], eax */
     *c++ = 0x25; imm32(RELAY_MINE - 1);                                          /* and eax, RELAY_MINE - 1 */
-    *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_reps); imm32(0);   /* mov dword [ecx+eax*4+mine.reps], 0 */
-    *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* mov [ecx+eax*4+mine.names], name */
+    *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_reps); imm32(0);   /* mov dword [ecx+eax*4+reps], 0 */
+    *c++ = 0xC7; *c++ = 0x84; *c++ = 0x81; imm32((uint32_t)mine_names); imm32((uint32_t)(uintptr_t)n);   /* mov [ecx+eax*4+names], name */
+    *jnull32 = (uint8_t)(c - jnull32 - 1);
     *jdone32 = (uint8_t)(c - jdone32 - 1);
     *c++ = 0x59; *c++ = 0x58;                                                   /* done: pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)t + (size_t)(c - sl.w) + 4))); /* jmp target */
@@ -5691,25 +5795,34 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     auto disp32 = [&](int32_t v) { memcpy(c, &v, 4); c += 4; };
     *c++ = 0x64; *c++ = 0x4C; *c++ = 0x8B; *c++ = 0x1C; *c++ = 0x25; disp32(0);  /* mov r11, fs:[0] (thread pointer) */
-    *c++ = 0x41; *c++ = 0x8B; *c++ = 0x83; disp32(mine);                         /* mov eax, [r11+mine.idx] */
+    *c++ = 0x4D; *c++ = 0x8B; *c++ = 0x9B; disp32(mine_ptr);                     /* mov r11, [r11+mine_ptr] */
+    *c++ = 0x4D; *c++ = 0x85; *c++ = 0xDB;                                       /* test r11, r11 */
+    *c++ = 0x74; uint8_t *jnull = c++;                                           /* jz done */
+    *c++ = 0x41; *c++ = 0x8B; *c++ = 0x03;                                       /* mov eax, [r11] (idx) */
     *c++ = 0xFF; *c++ = 0xC8;                                                    /* dec eax */
     *c++ = 0x25; disp32(RELAY_MINE - 1);                                         /* and eax, RELAY_MINE - 1 (the newest) */
-    *c++ = 0x4D; *c++ = 0x39; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* cmp [r11 + rax*8 + mine.names], r10 */
+    *c++ = 0x4D; *c++ = 0x39; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* cmp [r11 + rax*8 + names], r10 */
     *c++ = 0x75; uint8_t *jnew = c++;                                            /* jne new */
-    *c++ = 0x41; *c++ = 0xFF; *c++ = 0x84; *c++ = 0x83; disp32(mine_reps);        /* inc dword [r11 + rax*4 + mine.reps] */
+    *c++ = 0x41; *c++ = 0xFF; *c++ = 0x84; *c++ = 0x83; disp32(mine_reps);        /* inc dword [r11 + rax*4 + reps] */
     *c++ = 0xEB; uint8_t *jdone = c++;                                           /* jmp done */
     *jnew = (uint8_t)(c - jnew - 1);
     *c++ = 0xB8; *c++ = 1; *c++ = 0; *c++ = 0; *c++ = 0;                         /* new: mov eax, 1 */
-    *c++ = 0x41; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x83; disp32(mine);             /* xadd [r11+mine.idx], eax */
+    *c++ = 0x41; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x03;                          /* xadd [r11], eax */
     *c++ = 0x25; disp32(RELAY_MINE - 1);                                         /* and eax, RELAY_MINE - 1 */
-    *c++ = 0x41; *c++ = 0xC7; *c++ = 0x84; *c++ = 0x83; disp32(mine_reps); disp32(0);   /* mov dword [r11 + rax*4 + mine.reps], 0 */
-    *c++ = 0x4D; *c++ = 0x89; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* mov [r11 + rax*8 + mine.names], r10 */
+    *c++ = 0x41; *c++ = 0xC7; *c++ = 0x84; *c++ = 0x83; disp32(mine_reps); disp32(0);   /* mov dword [r11 + rax*4 + reps], 0 */
+    *c++ = 0x4D; *c++ = 0x89; *c++ = 0x94; *c++ = 0xC3; disp32(mine_names);       /* mov [r11 + rax*8 + names], r10 */
+    *jnull = (uint8_t)(c - jnull - 1);
     *jdone = (uint8_t)(c - jdone - 1);
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
     if (!relay_commit_slot(sl)) return target;
     relay_cache_add(relay_entry{ target, t, relay_intern(dll), RELAY_TRAMP });
     return t;
+}
+/* Allocate per-thread relay_mine only when TITANIA_RELAY=1 (called from process.cpp thread_bind). */
+void tt_relay_thread_init(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_ACQUIRE), 0)) relay_mine_ensure();
 }
 /* TITANIA_RELAY=1 for ntdll's system call table (syscall.cpp stubs_init): the stubs' builtins through the relay */
 void *tt_relay_wrap_export(void *fn, const char *dll, const char *name)
@@ -5723,11 +5836,13 @@ int tt_relay_ring_on;   /* the ring exists: syscall.cpp tests it inline before c
 /* name into this thread's ring as relay_wrap's trampolines put it: a repeat of the newest entry counts it up */
 static void relay_mine_add(const char *name)
 {
-    uint32_t last = (__atomic_load_n(&relay_mine.idx, __ATOMIC_RELAXED) - 1) & (RELAY_MINE - 1);
-    if (__atomic_load_n(&relay_mine.names[last], __ATOMIC_RELAXED) == name) { __atomic_fetch_add(&relay_mine.reps[last], 1, __ATOMIC_RELAXED); return; }
-    uint32_t j = __atomic_fetch_add(&relay_mine.idx, 1, __ATOMIC_RELAXED) & (RELAY_MINE - 1);
-    __atomic_store_n(&relay_mine.reps[j], 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&relay_mine.names[j], name, __ATOMIC_RELAXED);
+    relay_tring *rm = relay_mine_ptr;
+    if (!rm) return;
+    uint32_t last = (__atomic_load_n(&rm->idx, __ATOMIC_RELAXED) - 1) & (RELAY_MINE - 1);
+    if (__atomic_load_n(&rm->names[last], __ATOMIC_RELAXED) == name) { __atomic_fetch_add(&rm->reps[last], 1, __ATOMIC_RELAXED); return; }
+    uint32_t j = __atomic_fetch_add(&rm->idx, 1, __ATOMIC_RELAXED) & (RELAY_MINE - 1);
+    __atomic_store_n(&rm->reps[j], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&rm->names[j], name, __ATOMIC_RELAXED);
 }
 void tt_relay_note(const char *name)
 {
@@ -5829,11 +5944,13 @@ void tt_relay_dump(int n)
     const char *picked[RELAY_MAX_PICK];
     uint32_t reps[RELAY_MAX_PICK];
     int npicked = 0;
-    uint32_t end = __atomic_load_n(&relay_mine.idx, __ATOMIC_RELAXED);
+    relay_tring *rm = relay_mine_ptr;
+    if (!rm) return;
+    uint32_t end = __atomic_load_n(&rm->idx, __ATOMIC_RELAXED);
     for (uint32_t k = 1; k <= RELAY_MINE && npicked < n; k++) {   /* never-written slots are null */
         uint32_t j = (end - k) & (RELAY_MINE - 1);
-        const char *nm = __atomic_load_n(&relay_mine.names[j], __ATOMIC_RELAXED);
-        if (nm && !relay_noise(nm)) { reps[npicked] = __atomic_load_n(&relay_mine.reps[j], __ATOMIC_RELAXED); picked[npicked++] = nm; }
+        const char *nm = __atomic_load_n(&rm->names[j], __ATOMIC_RELAXED);
+        if (nm && !relay_noise(nm)) { reps[npicked] = __atomic_load_n(&rm->reps[j], __ATOMIC_RELAXED); picked[npicked++] = nm; }
     }
     relay_print(picked, reps, npicked, "relay, this thread (oldest first):");
 }
@@ -6179,7 +6296,7 @@ extern uint32_t tt_diag_syscall_slot_count(void);
 extern const tt_diag_sc_rec *tt_diag_syscall_slot_peek(uint32_t idx, uint32_t *tid_out,
     uint32_t *start, uint32_t *count, uint32_t *snap_total,
     const volatile sig_atomic_t **writing_ptr, const uint32_t **seq_ptr);
-static constexpr uint32_t DIAG_SLOT_MAX = 128;
+static constexpr uint32_t DIAG_SLOT_MAX = 256;
 struct diag_fail_rec {
     uint32_t seq;
     uint32_t status;
@@ -6195,17 +6312,15 @@ struct diag_fail_ring {
 static diag_fail_ring diag_fail_slots[DIAG_SLOT_MAX];
 static uint32_t diag_fail_next;
 static __thread int diag_fail_slot = -1;
-static __thread diag_fail_ring diag_fail_overflow;
 static diag_fail_ring *diag_fail_cur()
 {
     if (diag_fail_slot >= 0) return &diag_fail_slots[diag_fail_slot];
-    if (diag_fail_slot == -2) return &diag_fail_overflow;
     return nullptr;
 }
 static diag_fail_ring *diag_fail_claim()
 {
     if (__builtin_expect(diag_fail_slot >= 0, 1)) return &diag_fail_slots[diag_fail_slot];
-    if (diag_fail_slot == -2) return &diag_fail_overflow;
+    if (diag_fail_slot == -2) return nullptr;
     uint32_t idx = __atomic_load_n(&diag_fail_next, __ATOMIC_RELAXED);
     if (idx < DIAG_SLOT_MAX) idx = __atomic_fetch_add(&diag_fail_next, 1u, __ATOMIC_RELAXED);
     if (idx < DIAG_SLOT_MAX) {
@@ -6215,7 +6330,7 @@ static diag_fail_ring *diag_fail_claim()
         return r;
     }
     diag_fail_slot = -2;
-    return &diag_fail_overflow;
+    return nullptr;
 }
 
 WINAPI __attribute__((noinline, cold))
@@ -6223,6 +6338,7 @@ void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t statu
 {
     if (__builtin_expect(!tt_debug, 1)) return;
     diag_fail_ring *r = diag_fail_claim();
+    if (!r) return;
     uint32_t seq = r->seq;
     diag_fail_rec &e = r->ent[seq & 31u];
     __atomic_store_n(&r->writing, 1, __ATOMIC_RELAXED);

@@ -1,6 +1,7 @@
 /* kernel32_sysinfo.cpp: system information, versions, computer and user names, processor topology (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "util/filetime.h"
+#include "util/endian.h"
 #include "nt_hook_call.h"
 #include <limits.h>
 #include <sys/auxv.h>
@@ -498,31 +499,40 @@ static topo *topo_detail(const std::vector<int> &ids)
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
 static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 {
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!len || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const topo &t = get_topo_full();
     const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
     size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
     DWORD need = (DWORD)(count * esz);
-    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    DWORD cur_len = tt_rd32_le(len);
+    if (!buf || cur_len < need) { tt_wr32_le(len, need); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(buf, 0, need);
     uint8_t *e = (uint8_t *)buf;
-    auto rec = [&](uint64_t mask, DWORD rel) { *(ULONG_PTR *)e = (ULONG_PTR)mask; *(DWORD *)(e + sizeof(ULONG_PTR)) = rel; uint8_t *u = e + uoff; e += esz; return u; };
+    auto rec = [&](uint64_t mask, DWORD rel) {
+        ULONG_PTR m = (ULONG_PTR)mask;
+        memcpy(e, &m, sizeof m);
+        tt_wr32_le(e + sizeof(ULONG_PTR), rel);
+        uint8_t *u = e + uoff;
+        e += esz;
+        return u;
+    };
     for (size_t i = 0; i < t.cores.size(); i++) { uint8_t *u = rec(t.cores[i], 0); u[0] = t.smt[i] ? 1 : 0; }   /* RelationProcessorCore, Flags LTP_PC_SMT */
     for (auto &c : t.caches) {                                                                               /* RelationCache: CACHE_DESCRIPTOR */
         uint8_t *u = rec(c.mask, 2);
-        u[0] = (BYTE)c.level; u[1] = (BYTE)(c.ways > 255 ? 255 : c.ways); *(WORD *)(u + 2) = (WORD)c.line; *(DWORD *)(u + 4) = c.size; *(DWORD *)(u + 8) = (DWORD)c.type;
+        u[0] = (BYTE)c.level; u[1] = (BYTE)(c.ways > 255 ? 255 : c.ways); tt_wr16_le(u + 2, (WORD)c.line); tt_wr32_le(u + 4, c.size); tt_wr32_le(u + 8, (DWORD)c.type);
     }
     for (auto m : t.packages) rec(m, 3);                                                                     /* RelationProcessorPackage */
-    for (size_t i = 0; i < t.nodes.size(); i++) { uint8_t *u = rec(t.nodes[i], 1); *(DWORD *)u = (DWORD)i; } /* RelationNumaNode */
-    *len = need;
+    for (size_t i = 0; i < t.nodes.size(); i++) { uint8_t *u = rec(t.nodes[i], 1); tt_wr32_le(u, (DWORD)i); } /* RelationNumaNode */
+    tt_wr32_le(len, need);
     return TRUE;
 }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records; GROUP_AFFINITY is { KAFFINITY Mask; WORD Group; WORD Reserved[3]; } */
 static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
 {
-    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!len || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((unsigned)rel > 7 && rel != 0xFFFF) {   /* past RelationProcessorModule: ERROR_GEN_FAILURE, an empty length (32-bit: kept) */
-        if (TT_64) *len = 0;
+        if (TT_64) tt_wr32_le(len, 0);
         tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
         return FALSE;
     }
@@ -531,48 +541,51 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
     const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
     bool all = rel == 0xFFFF;
     std::vector<uint8_t> out;
-    auto add = [&](DWORD r, DWORD size) { size_t o = out.size(); out.resize(o + size); *(DWORD *)&out[o] = r; *(DWORD *)&out[o + 4] = size; return o; };
-    auto put_group_affinity = [&](size_t at, uint64_t mask) { *(ULONG_PTR *)&out[at] = (ULONG_PTR)mask; *(WORD *)&out[at + sizeof(ULONG_PTR)] = 0; };
+    auto add = [&](DWORD r, DWORD size) { size_t o = out.size(); out.resize(o + size); tt_wr32_le(&out[o], r); tt_wr32_le(&out[o + 4], size); return o; };
+    auto put_group_affinity = [&](size_t at, uint64_t mask) { ULONG_PTR m = (ULONG_PTR)mask; memcpy(&out[at], &m, sizeof m); tt_wr16_le(&out[at + sizeof(ULONG_PTR)], 0); };
     if (all || rel == 0) for (size_t i = 0; i < t.cores.size(); i++) {             /* RelationProcessorCore: PROCESSOR_RELATIONSHIP */
         size_t o = add(0, proc_sz);
         out[o + 8] = t.smt[i] ? 1 : 0;                                                /* Flags: LTP_PC_SMT */
         out[o + 9] = t.eff[i];                                                        /* EfficiencyClass */
-        *(WORD *)&out[o + 30] = 1;                                                    /* GroupCount */
+        tt_wr16_le(&out[o + 30], 1);                                                  /* GroupCount */
         put_group_affinity(o + 32, t.cores[i]);
     }
     if (all || rel == 7) for (auto m : t.modules) {                                 /* RelationProcessorModule (Win11: included in RelationAll) */
         size_t o = add(7, proc_sz);
-        *(WORD *)&out[o + 30] = 1;
+        tt_wr16_le(&out[o + 30], 1);
         put_group_affinity(o + 32, m);
     }
     if (all || rel == 1 || rel == 6) for (size_t i = 0; i < t.nodes.size(); i++) {  /* RelationNumaNode(Ex): NUMA_NODE_RELATIONSHIP */
         size_t o = add((DWORD)(rel == 6 ? 6 : 1), proc_sz);
-        *(DWORD *)&out[o + 8] = (DWORD)i;
-        *(WORD *)&out[o + 30] = 1;
+        tt_wr32_le(&out[o + 8], (DWORD)i);
+        tt_wr16_le(&out[o + 30], 1);
         put_group_affinity(o + 32, t.nodes[i]);
     }
     if (all || rel == 2) for (auto &c : t.caches) {                                  /* RelationCache: CACHE_RELATIONSHIP */
         size_t o = add(2, cache_sz);
         out[o + 8] = (BYTE)c.level; out[o + 9] = (BYTE)(c.ways > 255 ? 255 : c.ways);
-        *(WORD *)&out[o + 10] = (WORD)c.line; *(DWORD *)&out[o + 12] = c.size; *(DWORD *)&out[o + 16] = (DWORD)c.type;
-        *(WORD *)&out[o + 38] = 1;
+        tt_wr16_le(&out[o + 10], (WORD)c.line); tt_wr32_le(&out[o + 12], c.size); tt_wr32_le(&out[o + 16], (DWORD)c.type);
+        tt_wr16_le(&out[o + 38], 1);
         put_group_affinity(o + 40, c.mask);
     }
     if (all || rel == 3 || rel == 5) for (auto m : t.packages) {                     /* RelationProcessorPackage / -Die */
         size_t o = add((DWORD)(rel == 5 ? 5 : 3), proc_sz);
-        *(WORD *)&out[o + 30] = 1;
+        tt_wr16_le(&out[o + 30], 1);
         put_group_affinity(o + 32, m);
     }
     if (all || rel == 4) {                                                           /* RelationGroup: GROUP_RELATIONSHIP */
         size_t o = add(4, group_sz);
-        *(WORD *)&out[o + 8] = 1; *(WORD *)&out[o + 10] = 1;                          /* Maximum/ActiveGroupCount */
+        tt_wr16_le(&out[o + 8], 1); tt_wr16_le(&out[o + 10], 1);                      /* Maximum/ActiveGroupCount */
         out[o + 32] = (BYTE)t.n; out[o + 33] = (BYTE)t.n;                             /* Maximum/ActiveProcessorCount */
-        *(ULONG_PTR *)&out[o + 32 + 40] = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
+        ULONG_PTR m = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
+        memcpy(&out[o + 32 + 40], &m, sizeof m);
     }
     DWORD need = (DWORD)out.size();
-    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    DWORD cur_len = tt_rd32_le(len);
+    if (!buf || cur_len < need) { tt_wr32_le(len, need); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memcpy(buf, out.data(), need);
-    *len = need;
+    tt_wr32_le(len, need);
     return TRUE;
 }
 /* the Linux CPU behind a logical processor index (-1: none) */

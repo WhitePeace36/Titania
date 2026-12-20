@@ -236,18 +236,33 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
 
 } // namespace
 
+struct efcvt_tls { char e[EFCVT_TLS_CAP]; char f[EFCVT_TLS_CAP]; };
+static pthread_key_t efcvt_key;
+static pthread_once_t efcvt_key_once = PTHREAD_ONCE_INIT;
+static void efcvt_key_init(void) { pthread_key_create(&efcvt_key, free); }
+static efcvt_tls *efcvt_get(void)
+{
+    pthread_once(&efcvt_key_once, efcvt_key_init);
+    efcvt_tls *t = (efcvt_tls *)pthread_getspecific(efcvt_key);
+    if (!t) {
+        t = (efcvt_tls *)calloc(1, sizeof *t);
+        if (t && pthread_setspecific(efcvt_key, t) != 0) { free(t); return nullptr; }
+    }
+    return t;
+}
 static CDECL int tt__ecvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
 {
     return ecvt_impl(buf, size, number, ndigits, decpt, sign);
 }
 static CDECL char *tt__ecvt(double number, int ndigits, int *decpt, int *sign)
 {
-    static __thread char tls_buf[EFCVT_TLS_CAP];
     if (!decpt || !sign) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    efcvt_tls *t = efcvt_get();
+    if (!t) { errno = ENOMEM; return nullptr; }
     int clamped = ndigits;
     if (clamped > (int)EFCVT_TLS_CAP - 2) clamped = (int)EFCVT_TLS_CAP - 2;
-    if (ecvt_impl(tls_buf, sizeof tls_buf, number, clamped, decpt, sign) != 0) return nullptr;
-    return tls_buf;
+    if (ecvt_impl(t->e, sizeof t->e, number, clamped, decpt, sign) != 0) return nullptr;
+    return t->e;
 }
 static CDECL int tt__fcvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
 {
@@ -255,10 +270,11 @@ static CDECL int tt__fcvt_s(char *buf, size_t size, double number, int ndigits, 
 }
 static CDECL char *tt__fcvt(double number, int ndigits, int *decpt, int *sign)
 {
-    static __thread char tls_buf[EFCVT_TLS_CAP];
     if (!decpt || !sign) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
-    if (fcvt_impl(tls_buf, sizeof tls_buf, number, ndigits, decpt, sign, false) != 0) return nullptr;
-    return tls_buf;
+    efcvt_tls *t = efcvt_get();
+    if (!t) { errno = ENOMEM; return nullptr; }
+    if (fcvt_impl(t->f, sizeof t->f, number, ndigits, decpt, sign, false) != 0) return nullptr;
+    return t->f;
 }
 static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
 {

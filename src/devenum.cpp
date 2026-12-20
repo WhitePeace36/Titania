@@ -161,7 +161,11 @@ static const struct { const char *name; GUID guid; const char *desc; } classes[]
 namespace {
 enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB, K_DISK, K_NET, K_CUSTOM };
 /* K_DISK, K_NET: what the device is, as of the last scan */
-struct HwInfo { std::string desc, mfg, service, friendly; GUID cls{}, bus{}; std::vector<std::string> hwids, compat; };
+struct HwInfo { std::string desc, mfg, service, friendly; GUID cls{}, bus{}; std::vector<std::string> hwids, compat; bool has_pci = false; ULONG pci_bus = 0, pci_addr = 0; };
+static const char *adapter_service(uint16_t ven)
+{
+    return ven == 0x1002 ? "amdkmdag" : ven == 0x10DE ? "nvlddmkm" : ven == 0x8086 ? "igdkmd64" : "BasicDisplay";
+}
 struct Node {
     std::string id; int parent; Kind kind; int dev, coll; bool present; bool notified;   /* notified: what the watcher last reported */
     std::shared_ptr<const tt_display_mon> mon;          /* K_MONITOR: immutable snapshot as of the last scan (kept for phantoms) */
@@ -321,11 +325,25 @@ HwInfo disk_hw(const tt_fp::disk &d)
     return h;
 }
 /* a physical network adapter (tt_devenum_nic): its bus IDs without the instance part, without and with the revision */
-HwInfo nic_hw(const tt_devenum_nic_info &n)
+HwInfo nic_hw(const tt_devenum_nic_info &n, const char *ifname = nullptr)
 {
     HwInfo h;
     h.desc = n.desc; h.mfg = n.mfg; h.service = n.service; h.cls = GUID_NETCLASS;
     h.bus = n.instance_id.compare(0, 4, "USB\\") ? GUID_BUS_PCI : GUID_BUS_USB;
+    if (ifname && tt_guid_eq(h.bus, GUID_BUS_PCI)) {
+        std::string dp = tt_fp::host_path(("/sys/class/net/" + std::string(ifname) + "/device").c_str());
+        if (char *rp = realpath(dp.c_str(), nullptr)) {
+            const char *bn = strrchr(rp, '/');
+            bn = bn ? bn + 1 : rp;
+            unsigned dom = 0, bus = 0, dev = 0, fn = 0;
+            if (sscanf(bn, "%x:%x:%x.%x", &dom, &bus, &dev, &fn) == 4) {
+                h.has_pci = true;
+                h.pci_bus = (ULONG)bus;
+                h.pci_addr = (ULONG)((dev << 16) | (fn & 0xFFFFu));
+            }
+            free(rp);
+        }
+    }
     std::string hw = n.instance_id.substr(0, n.instance_id.rfind('\\'));
     size_t rev = hw.find("&REV_");
     h.hwids = { hw };
@@ -370,7 +388,7 @@ void sync_nodes(bool force = false)
     if (DIR *nd = opendir(tt_fp::host_path("/sys/class/net").c_str())) {
         tt_devenum_nic_info ni;
         while (dirent *e = readdir(nd))
-            if (e->d_name[0] != '.' && tt_devenum_nic(e->d_name, ni)) hw_nodes[1].push_back({ ni.instance_id, nic_hw(ni) });
+            if (e->d_name[0] != '.' && tt_devenum_nic(e->d_name, ni)) hw_nodes[1].push_back({ ni.instance_id, nic_hw(ni, e->d_name) });
         closedir(nd);
         /* driver key ordinals (0000, 0001) by instance ID, not readdir order */
         std::sort(hw_nodes[1].begin(), hw_nodes[1].end(), [](const auto &x, const auto &y) { return x.first < y.first; });
@@ -817,7 +835,7 @@ void node_info(const Node &n, Info &i)
     if (n.kind == K_ADAPTER && n.adapter) {
         const tt_display_adapter &a = *n.adapter;
         std::string v = fmt("PCI\\VEN_%04X", a.ven), vd = v + fmt("&DEV_%04X", a.dev), cc = fmt("&CC_%06X", a.cls), cc4 = fmt("&CC_%04X", a.cls >> 8);
-        i.desc = a.name; i.mfg = tt_display_driver_of(a).mfg; i.bus_desc = a.name; i.bus = GUID_BUS_PCI;
+        i.desc = a.name; i.mfg = tt_display_driver_of(a).mfg; i.service = adapter_service(a.ven); i.bus_desc = a.name; i.bus = GUID_BUS_PCI;
         i.cls = GUID_DISPLAYCLASS; i.cls_name = "Display";
         i.hwids = { tt_display_adapter_hwid(a), vd + fmt("&SUBSYS_%04X%04X", a.sdev, a.sven), vd + cc, vd + cc4 };
         i.compat = { vd + fmt("&REV_%02X", a.rev), vd, v + cc, v + cc4, v, fmt("PCI\\CC_%06X", a.cls), fmt("PCI\\CC_%04X", a.cls >> 8) };
@@ -1221,10 +1239,22 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 16: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_wstr(p, fmt("\\Device\\%08x", ni + 1)); return true;
         case 17: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 21: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_GUID, i.bus); return true;
-        case 22: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)15 /* PNPBus */); return true;
-        case 23: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
+        case 22: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, tt_guid_eq(i.bus, GUID_BUS_PCI) ? (ULONG)5 /* PCIBus */ : (ULONG)15 /* PNPBus */); return true;
+        case 23: {
+            if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false;
+            ULONG bn = (n.kind == K_ADAPTER && n.adapter && n.adapter->pci) ? (ULONG)n.adapter->pci_bus
+                     : (n.kind == K_NET && n.hw && n.hw->has_pci) ? n.hw->pci_bus : 0u;
+            prop_val(p, DEVPROP_TYPE_UINT32, bn);
+            return true;
+        }
         case 24: prop_wstr(p, n.id.substr(0, n.id.find('\\'))); return true;
-        case 30: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
+        case 30: {
+            if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false;
+            ULONG addr = (n.kind == K_ADAPTER && n.adapter && n.adapter->pci) ? (ULONG)((n.adapter->pci_dev << 16) | (n.adapter->pci_func & 0xFFFFu))
+                       : (n.kind == K_NET && n.hw && n.hw->has_pci) ? n.hw->pci_addr : 0u;
+            prop_val(p, DEVPROP_TYPE_UINT32, addr);
+            return true;
+        }
         case 32: {
             if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false;
             DWORD pd[14] = {};
@@ -1267,7 +1297,18 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         return false;
     }
     if (tt_guid_eq(g, DEVPKEY_MONITOR) && n.kind == K_MONITOR) {
-        if (k.pid == 1) { struct { DWORD lo; LONG hi; } luid = { 0x54540001, 0 }; prop_val(p, DEVPROP_TYPE_UINT64, luid); return true; }   /* the D3DKMT/DISPLAYCONFIG adapter */
+        if (k.pid == 1) {
+            struct { DWORD lo; LONG hi; } luid = { 0x54540001u, 0 };
+            if (n.parent >= 0) {
+                Node pa = node_copy(n.parent);
+                if (pa.kind == K_ADAPTER && pa.adapter && (pa.adapter->luid_low || pa.adapter->luid_high)) {
+                    luid.lo = pa.adapter->luid_low;
+                    luid.hi = pa.adapter->luid_high;
+                }
+            }
+            prop_val(p, DEVPROP_TYPE_UINT64, luid);
+            return true;
+        }   /* the D3DKMT/DISPLAYCONFIG adapter */
         if (k.pid == 2) { prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)n.dev); return true; }   /* DISPLAYCONFIG target ID */
         return false;
     }
@@ -1951,8 +1992,8 @@ bool tt_devenum_ensure_pnp_registry()
             tt_pci_names(a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
             if (!a.name[0]) snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
             if (!a.vendor[0]) snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
-            const char *svc = a.ven == 0x1002 ? "amdkmdag" : a.ven == 0x10DE ? "nvlddmkm" : a.ven == 0x8086 ? "igdkmd64" : "BasicDisplay";
-            seed_node(tt_display_adapter_id(a), "Display", disp_guid, a.name, a.vendor, svc, { tt_display_adapter_hwid(a) });
+            const char *svc = adapter_service(a.ven);
+            seed_node(tt_display_adapter_id(a), "Display", disp_guid, a.name, tt_display_driver_of(a).mfg, svc, { tt_display_adapter_hwid(a) });
             seeded_pci_gpu = true;
         }
         if (!seeded_pci_gpu) {

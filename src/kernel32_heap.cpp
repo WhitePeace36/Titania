@@ -1760,6 +1760,14 @@ static inline heap_kind heap_classify(const void *p)
     return glibc_chunk(p, w);
 }
 static DWORD heap_kind_error(heap_kind k) { return k == HEAP_NOACCESS ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER; }
+static WINAPI __attribute__((noinline, cold)) void *ms_heap_alloc_init(size_t n, bool zero) { return heap_alloc(n, zero); }
+static WINAPI __attribute__((noinline, cold)) void *ms_xh_alloc(xheap *h, size_t n, bool zero) { return xh_alloc(h, n, zero); }
+WINAPI TT_NOSP void *tt_heap_alloc_ms(size_t n, bool zero)
+{
+    xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!ph, 0)) return ms_heap_alloc_init(n, zero);
+    return n <= LFH_MAX_SIZE ? lfh_alloc(ph, n, zero) : ms_xh_alloc(ph, n, zero);
+}
 void *tt_heap_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 /* free a block: 0, or the error (ERROR_INVALID_PARAMETER, ERROR_NOACCESS) for a pointer that is no
  * live block (Unity calls LocalFree(argv + 1) on the CommandLineToArgvW result; double frees) */
@@ -1773,7 +1781,6 @@ static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, hea
 }
 static WINAPI __attribute__((noinline, cold)) DWORD ms_xh_free(void *p) { return xh_free(p); }
 static WINAPI __attribute__((noinline, cold)) DWORD ms_heap_free_fallback(void *p, size_t w) { return heap_free_other(p, glibc_chunk(p, w)); }
-static WINAPI __attribute__((noinline, cold)) void *ms_xh_alloc(xheap *h, size_t n, bool zero) { return xh_alloc(h, n, zero); }
 static uint32_t g_heap_user_info_count = 0;
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p);
@@ -1800,6 +1807,7 @@ static TT_AI DWORD heap_free_status(void *p)
     return ms_heap_free_fallback(p, w);
 }
 bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }
+WINAPI TT_NOSP void tt_heap_free_ms(void *p) { heap_free_status(p); }
 void tt_heap_free(void *p) { heap_free_status(p); }
 /* the block's size; (size_t)-1 for a pointer that is no block */
 size_t tt_heap_size(const void *p)
@@ -1887,6 +1895,11 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
     heap_user_info_moved(p, q);
     lfh_free(p, s);
     return q;
+}
+WINAPI TT_NOSP void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new)
+{
+    DWORD e;
+    return heap_realloc_status(p, n, zero_new, &e);
 }
 void *tt_heap_realloc(void *p, size_t n, bool zero_new)
 {
