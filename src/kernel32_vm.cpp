@@ -40,6 +40,17 @@ static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers 
  * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
 static unsigned vm_seq;
 static uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
+static tt_thread *mem_stack_defer_t;     /* (mem_lock) deferred stack growth while mem_owner == self */
+static uintptr_t mem_stack_defer_page;
+static uintptr_t mem_stack_defer_sp;
+static uint8_t mem_warn_kind;            /* (mem_lock) deferred vm warning emitted after unlock */
+static uintptr_t mem_warn_lo, mem_warn_hi;
+static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void);
+static void __attribute__((noinline, cold)) mem_warn_emit(uint8_t kind, uintptr_t lo, uintptr_t hi)
+{
+    if (kind == 1) tt_log("vm: %#lx-%#lx freed twice\n", (unsigned long)lo, (unsigned long)hi);
+    else if (kind == 2) tt_log("vm: %#lx-%#lx could not be reserved again: the range stays unused\n", (unsigned long)lo, (unsigned long)hi);
+}
 static inline void mem_lock_enter(void)
 {
     tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
@@ -49,9 +60,15 @@ static inline void mem_lock_enter(void)
 }
 static inline void mem_lock_leave(void)
 {
+    if (__builtin_expect(__atomic_load_n(&mem_stack_defer_page, __ATOMIC_ACQUIRE) != 0, 0))
+        mem_stack_defer_reconcile_locked();
+    uint8_t wk = mem_warn_kind;
+    uintptr_t wlo = mem_warn_lo, whi = mem_warn_hi;
+    if (__builtin_expect(wk != 0, 0)) mem_warn_kind = 0;
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave();
+    if (__builtin_expect(wk != 0, 0)) mem_warn_emit(wk, wlo, whi);
 }
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
  * change may see stale nodes, but nodes live in slabs that are never unmapped (and the walks are bounded), and the
@@ -860,7 +877,11 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     uintptr_t page = a & ~(uintptr_t)0xFFF, next = page - 0x1000;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
-    if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) { *(uintptr_t *)(t->teb + TEB_StackLimit) = page; return 1; }
+    if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) {
+        *(uintptr_t *)(t->teb + TEB_StackLimit) = page;
+        __atomic_store_n(&t->stack_limit, (void *)page, __ATOMIC_RELEASE);
+        return 1;
+    }
     if (page < lo + 0x1000 + stack_room(t, lo, hi, sp)) {
         for (uintptr_t p = lo + 0x1000; p < page; p += 0x1000) {
             region_node *r = region_find((void *)p);
@@ -869,6 +890,7 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
             if (mprotect((void *)p, 4096, win_to_prot(pr)) == 0) region_set((uint8_t *)p, 4096, pr, MEM_COMMIT);
         }
         *(uintptr_t *)(t->teb + TEB_StackLimit) = lo + 0x1000;
+        __atomic_store_n(&t->stack_limit, (void *)(lo + 0x1000), __ATOMIC_RELEASE);
         return 2;
     }
     region_node *n = region_find((void *)next);
@@ -877,7 +899,37 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     if (mprotect((void *)next, 4096, win_to_prot(prot)) != 0) return 0;
     region_set((uint8_t *)next, 4096, prot, MEM_COMMIT);
     *(uintptr_t *)(t->teb + TEB_StackLimit) = page;
+    __atomic_store_n(&t->stack_limit, (void *)page, __ATOMIC_RELEASE);
     return 1;
+}
+extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
+static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void)
+{
+    while (uintptr_t page = __atomic_exchange_n(&mem_stack_defer_page, 0, __ATOMIC_ACQ_REL)) {
+        tt_thread *t = __atomic_load_n(&mem_stack_defer_t, __ATOMIC_RELAXED);
+        uintptr_t sp = __atomic_load_n(&mem_stack_defer_sp, __ATOMIC_RELAXED);
+        if (!t || !t->teb) continue;
+        uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+        uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+        uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
+        if (!lo || lo >= hi || limit > hi) continue;
+        /* Keep at least 8 KiB writable below our own frame before placing the new PAGE_GUARD. */
+        uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
+        if (cur_sp >= lo + 0x1000 && cur_sp < hi) {
+            uintptr_t need = cur_sp > lo + 0x2000u ? ((cur_sp - 0x2000u) & ~(uintptr_t)0xFFF) : (lo + 0x1000u);
+            if (need < lo + 0x1000) need = lo + 0x1000;
+            if (need < page) page = need;
+        }
+        if (page < lo + 0x1000 || page >= limit) continue;
+        region_node *n = region_find((void *)page), *g = region_find((void *)(limit - 1));
+        if (n && g && g->r.state == MEM_COMMIT && (g->r.prot & 0x100) &&
+            n->r.alloc_base == g->r.alloc_base &&
+            (n->r.state == MEM_RESERVE || n->r.state == MEM_COMMIT) &&
+            mprotect((void *)page, limit - page, PROT_READ | PROT_WRITE) == 0) {
+            region_set((uint8_t *)page, limit - page, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
+            stack_grow_locked(t, page, sp);
+        }
+    }
 }
 /* Host code touched the reserved part of a stack the program made itself, below its guard page: the frame of a host
  * function may be larger than a page and then skips the guard, which no Windows API does (bug: a fatal host fault,
@@ -886,10 +938,27 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
  * gets the access violation, as on Windows. 0: not that; 1: go on; 2: go on, and the stack is at its end. */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
 {
-    if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return 0;
+    if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return 0;
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF, limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
-    if (page < lo + 0x1000 || page >= limit || limit > hi) return 0;
+    if (!lo || lo >= hi || page < lo + 0x1000 || page >= limit || limit > hi) return 0;
+    if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) {
+        /* Host stack growth while this thread holds mem_lock: open pages with async-signal-safe mprotect
+         * and defer regions[] + PAGE_GUARD + TEB.StackLimit reconciliation to mem_lock_leave(). */
+        if (t->stack_guard && (uintptr_t)t->stack_guard >= lo && (uintptr_t)t->stack_guard < hi) return 0;
+        if (tt_fiber_owns_stack(t, lo)) return 0;
+        if (sp < lo || sp > hi) return 0;
+        uintptr_t sp_page = sp & ~(uintptr_t)0xFFF;
+        if (page < sp_page && sp_page - page > 0x10000u) return 0;
+        uintptr_t cur_def = __atomic_load_n(&mem_stack_defer_page, __ATOMIC_RELAXED);
+        uintptr_t top_to_open = cur_def ? cur_def : limit;
+        if (page >= top_to_open) return 0;
+        if (mprotect((void *)page, top_to_open - page, PROT_READ | PROT_WRITE) != 0) return 0;
+        __atomic_store_n(&mem_stack_defer_t, t, __ATOMIC_RELAXED);
+        __atomic_store_n(&mem_stack_defer_sp, sp, __ATOMIC_RELAXED);
+        __atomic_store_n(&mem_stack_defer_page, page, __ATOMIC_RELEASE);
+        return page < lo + 0x1000 + stack_room(t, lo, hi, sp) ? 2 : 1;
+    }
     auto below_guard = [&](region_node *n, region_node *g) {
         return n && g && rget(n->r.state) == MEM_RESERVE && rget(g->r.state) == MEM_COMMIT && (rget(g->r.prot) & 0x100) && rget(n->r.alloc_base) == rget(g->r.alloc_base);
     };
@@ -1009,7 +1078,6 @@ void tt_stack_guard_disarm(tt_thread *t)
     }
 }
 /* The stack of a fiber CreateFiber made (fiber.cpp): TT_FIBER_GUARD bytes without access at its low end. */
-extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
 static bool on_fiber_stack(tt_thread *t, uintptr_t *lo)
 {
     if (!t || !t->teb) return false;
@@ -1059,6 +1127,7 @@ static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi)
     DWORD old;
     if (tt_virtual_protect_nt((void *)guard, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, &old) != 0) return 0;
     *limit = guard + 0x1000;
+    __atomic_store_n(&t->stack_limit, (void *)(guard + 0x1000), __ATOMIC_RELEASE);
     return 1;
 }
 /* _resetstkoflw: 1 when the guard is (again) in place; 0 while the stack pointer is still inside the zone */
@@ -1786,7 +1855,10 @@ static bool vm_cut(int i, uintptr_t a, uintptr_t e)
 static void vm_give(uintptr_t a, uintptr_t e)
 {
     int i = vm_free_at(a);
-    if (i < vm_nfree && vm_free[i].lo < e) { tt_log("vm: %#lx-%#lx freed twice\n", (unsigned long)a, (unsigned long)e); return; }
+    if (i < vm_nfree && vm_free[i].lo < e) {
+        if (!mem_warn_kind) { mem_warn_kind = 1; mem_warn_lo = a; mem_warn_hi = e; }
+        return;
+    }
     bool prev = i > 0 && vm_free[i - 1].hi == a, next = i < vm_nfree && vm_free[i].lo == e;
     if (prev && next) { vm_free[i - 1].hi = vm_free[i].hi; memmove(&vm_free[i], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1)); vm_nfree--; }
     else if (prev) vm_free[i - 1].hi = e;
@@ -2068,7 +2140,9 @@ static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
             if (!ok) {   /* neither: the range is never handed out again (the address space is lost, not the program's data integrity) */
                 mprotect(addr, e - a, PROT_NONE);
                 static int said;
-                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4) tt_log("vm: %#lx-%#lx could not be reserved again: the range stays unused\n", (unsigned long)a, (unsigned long)e);
+                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 4 && !mem_warn_kind) {
+                    mem_warn_kind = 2; mem_warn_lo = a; mem_warn_hi = e;
+                }
                 return;
             }
         }
@@ -2527,8 +2601,10 @@ static inline void maybe_shrink_stack_limit(uintptr_t a, size_t len, DWORD prot)
     uintptr_t hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     uintptr_t lim = *(uintptr_t *)(t->teb + TEB_StackLimit);
     uintptr_t end = a + len;
-    if (lo && hi > lo && end > a && a >= lo && end <= hi && end > lim)
+    if (lo && hi > lo && end > a && a >= lo && end <= hi && end > lim) {
         *(uintptr_t *)(t->teb + TEB_StackLimit) = end;
+        __atomic_store_n(&t->stack_limit, (void *)end, __ATOMIC_RELEASE);
+    }
 }
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
@@ -2809,6 +2885,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
     size_t awe_released_size = 0;
     uint64_t awe_released_gen = 0;
     void *wb_base = NULL; SIZE_T wb_size = 0;
+    uint8_t vf_tr_kind = 0;
+    void *vf_tr_ab = nullptr, *vf_tr_rbase = nullptr;
+    size_t vf_tr_total = 0, vf_tr_rsize = 0, vf_tr_req = 0;
+    DWORD vf_tr_rtype = 0;
     if (type == (MEM_RELEASE | MEM_PRESERVE_PH)) {
         if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) {
             mem_lock_leave(); return (NTSTATUS)0xC0000018;
@@ -2872,7 +2952,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = n->r.awe_gen; }
-            if (__builtin_expect(tt_debug > 1, 0) && tt_trace_budget(&vfree_traces, "VirtualFree")) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
+            if (__builtin_expect(tt_debug > 1, 0)) {
+                vf_tr_kind = 1; vf_tr_ab = ab; vf_tr_total = total;
+                vf_tr_rbase = n->r.base; vf_tr_rsize = n->r.size; vf_tr_rtype = n->r.type;
+            }
             extern void tt_write_watch_remove(void *base);
             tt_write_watch_remove(ab);
             for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
@@ -2947,10 +3030,18 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         extern void tt_write_watch_rearm(void *addr, size_t size);
         tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
-        if (__builtin_expect(tt_debug >= 2, 0) && tt_trace_budget(&vfree_traces, "VirtualFree")) TT_TRACE("VirtualFree(%p): decommit %p+%#zx (req %#zx)\n", addr, a, (size_t)size, (size_t)req_size);
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            vf_tr_kind = 2; vf_tr_ab = a; vf_tr_total = (size_t)size; vf_tr_req = (size_t)req_size;
+        }
         wb_base = a; wb_size = size;
     }
     mem_lock_leave();
+    if (__builtin_expect(vf_tr_kind != 0, 0) && tt_trace_budget(&vfree_traces, "VirtualFree")) {
+        if (vf_tr_kind == 1)
+            TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, vf_tr_ab, vf_tr_total, vf_tr_rbase, vf_tr_rsize, vf_tr_rtype);
+        else
+            TT_TRACE("VirtualFree(%p): decommit %p+%#zx (req %#zx)\n", addr, vf_tr_ab, vf_tr_total, vf_tr_req);
+    }
     if (awe_released_base) {
         extern void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen);
         tt_awe_on_virtual_free(awe_released_base, awe_released_size, awe_released_gen);
@@ -4094,10 +4185,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
     DWORD old_prot = n->r.prot, rtype = n->r.type;   /* (written to the caller's pointer once mem_lock is dropped) */
+    bool want_vp_trace = false;
+    uint8_t *vp_tr_base = nullptr; size_t vp_tr_size = 0; DWORD vp_tr_state = 0;
     if (__builtin_expect(tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08, 0)) {
-        static unsigned vp_reg_n;
-        if (tt_trace_budget(&vp_reg_n, "VirtualProtect"))
-            TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
+        want_vp_trace = true;
+        vp_tr_base = n->r.base; vp_tr_size = n->r.size; vp_tr_state = n->r.state;
     }
     /* under the lock: apply per sub-region so spanning COW-dirty + clean pages uses each slice's own flags */
     auto slice_prot = [&](region_node *rn, bool *cow_ro_out) -> DWORD {
@@ -4136,6 +4228,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     region_ensure_slack_locked();
     mem_lock_leave();
+    if (__builtin_expect(want_vp_trace, 0)) {
+        static unsigned vp_reg_n;
+        if (tt_trace_budget(&vp_reg_n, "VirtualProtect"))
+            TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, old_prot, vp_tr_base, vp_tr_size, vp_tr_state, rtype);
+    }
     if (rtype == MEM_PRIVATE) {
         maybe_shrink_stack_limit((uintptr_t)a, len, prot);
         extern void tt_write_watch_on_protect(void *addr, size_t size);

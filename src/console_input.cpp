@@ -221,7 +221,7 @@ void ensure_winch()
     if (__atomic_exchange_n(&done, true, __ATOMIC_RELAXED)) return;
     struct sigaction sa = {};
     sa.sa_handler = on_winch;
-    sa.sa_flags = SA_RESTART;
+    sa.sa_flags = SA_RESTART | SA_ONSTACK;
     sigaction(SIGWINCH, &sa, nullptr);
 }
 void window_event_if_resized()

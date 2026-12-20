@@ -447,8 +447,12 @@ static __attribute__((noinline)) LONG invoke_top_filter(EXCEPTION_POINTERS *ep, 
     int prev_depth = top_filter_depth;
     bool prev_unh = top_filter_unhandled;
     /* a guard outside this stack belongs to another fiber of the thread: not a call from inside the filter
-     * (bug: compared across fiber stacks, the filter was skipped on a fiber whose stack lies lower) */
-    bool other_stack = prev_frame && !on_this_stack(prev_frame);
+     * (bug: compared across fiber stacks, the filter was skipped on a fiber whose stack lies lower; also
+     * handle off-TEB stacks where both frames are off-TEB within 16 MiB so self-recursion is still blocked) */
+    bool here_on = on_this_stack(here);
+    bool prev_on = prev_frame && on_this_stack(prev_frame);
+    uintptr_t dist = here < prev_frame ? prev_frame - here : here - prev_frame;
+    bool other_stack = prev_frame && (here_on != prev_on || (!here_on && dist >= (16u << 20)));
     bool nested = prev_frame && !other_stack && here < prev_frame;
     if (nested) {
         if (from_unhandled) return 0;   /* dispatcher fault inside active filter */
@@ -1167,20 +1171,24 @@ static bool fault_frame_writable32(uintptr_t addr, size_t len, tt_thread *t, uin
     if (!addr || !len) return false;
     uintptr_t last = addr + len - 1;
     if (last < addr) return false;
-    uintptr_t cur = addr;
+    uintptr_t first = addr & ~(uintptr_t)4095u;
+    uintptr_t cur = last & ~(uintptr_t)4095u;
     for (;;) {
+        /* Probe top-down so a frame spanning PAGE_GUARD hits the guard page before MEM_RESERVE below it. */
+        uintptr_t probe = cur < addr ? addr : cur;
         tt_peek_fault_vm = 0;
-        if (!tt_touch_write_byte((void *)cur)) {
+        if (!tt_touch_write_byte((void *)probe)) {
             int fvm = tt_peek_fault_vm;
             bool retry = false;
             if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
             else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
-            else if (fvm == 0 && t && tt_stack_guard_on_stack(t, (void *)cur, fault_sp) && tt_stack_zone_open(t)) retry = true;
-            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)cur, 1, fault_sp)) retry = true;
-            if (!retry || !tt_touch_write_byte((void *)cur)) return false;
+            else if (fvm == 0 && t && tt_stack_guard_on_stack(t, (void *)probe, fault_sp) && tt_stack_zone_open(t)) retry = true;
+            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)probe, 1, fault_sp)) retry = true;
+            else if (fvm == 0 && t && tt_vm_stack_host(t, (void *)probe, fault_sp) != 0) retry = true;
+            if (!retry || !tt_touch_write_byte((void *)probe)) return false;
         }
-        if ((cur | (uintptr_t)4095u) >= last) return true;
-        cur = (cur | (uintptr_t)4095u) + 1;
+        if (cur == first) return true;
+        cur -= 4096u;
     }
 }
 

@@ -1347,7 +1347,7 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
             set_hact(sig, act);
             struct sigaction a = *act;
             a.sa_sigaction = host_sig_entry;
-            a.sa_flags |= SA_SIGINFO;
+            a.sa_flags |= SA_SIGINFO | SA_ONSTACK;
             sigdelset(&a.sa_mask, SIGSYS);   /* (a host system call in it would kill the process: kernel's forced SIGSYS) */
             r = real_sigaction(sig, &a, NULL);
             if (r) set_hact(sig, &prev);
@@ -1360,7 +1360,7 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
             if (act_fn(&k) == (void *)host_sig_entry) {
                 old->sa_sigaction = prev.sa_sigaction;
                 old->sa_mask = prev.sa_mask;
-                old->sa_flags = (k.sa_flags & ~SA_SIGINFO) | (prev.sa_flags & SA_SIGINFO);
+                old->sa_flags = (k.sa_flags & ~(SA_SIGINFO | SA_ONSTACK)) | (prev.sa_flags & (SA_SIGINFO | SA_ONSTACK));
             }
         }
     }

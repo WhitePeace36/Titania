@@ -924,6 +924,7 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     shutdown_in_detach = detach;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_handler = shutdown_watchdog;
+    sa.sa_flags = SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGALRM, &sa, NULL);
     sigset_t alrm; sigemptyset(&alrm); sigaddset(&alrm, SIGALRM);

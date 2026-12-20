@@ -1420,6 +1420,66 @@ static inline void reset_win_fpu(void)
     __asm__ __volatile__("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
 }
 
+#ifdef __x86_64__
+extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
+static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallback)
+{
+    extern SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    uint8_t *cur = sb;
+    while (cur > lo) {
+        MBI_ mbi{};
+        DWORD err = 0;
+        if (!tt_virtual_query(cur - 0x1000u, &mbi, sizeof mbi, &err)) break;
+        if (mbi.State != 0x1000u /* MEM_COMMIT */ || (mbi.Protect & 0x100u /* PAGE_GUARD */)) break;
+        uint8_t *base = (uint8_t *)mbi.Base;
+        if (base >= cur) break;
+        cur = base < lo ? lo : base;
+    }
+    return (cur >= lo && cur <= sb - 0x1000u) ? cur : fallback;
+}
+static void win_stack_restore_teb(tt_thread *t)
+{
+    uint8_t *lo = (uint8_t *)t->win_stack;
+    uint8_t *sb = lo + t->win_stack_size;
+    uint8_t *sl = *(uint8_t **)(t->teb + TEB_StackLimit);
+    bool switched = *(void **)(t->teb + TEB_DeallocationStack) != lo || *(void **)(t->teb + TEB_StackBase) != sb;
+    if (switched || sl < lo || sl > sb - 0x1000u) {
+        if (switched) {
+            *(void **)(t->teb + TEB_DeallocationStack) = lo;
+            *(void **)(t->teb + TEB_StackBase) = sb;
+            __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
+        }
+        sl = win_stack_query_limit(lo, sb, sb - t->win_stack_commit);
+        *(void **)(t->teb + TEB_StackLimit) = sl;
+        __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
+    }
+}
+static void win_stack_call(tt_thread *t, void (*fn)(void *))
+{
+    if (t->win_stack) {
+        win_stack_restore_teb(t);
+        tt_call_at_sp(fn, t, (t->init_sp - 0x80u) & ~(uintptr_t)15u);
+    } else {
+        fn(t);
+    }
+}
+static void win_stack_free(tt_thread *t)
+{
+    if (t->win_stack) {
+        void *ws = t->win_stack;
+        size_t sz = t->win_stack_size;
+        t->win_stack = NULL;
+        t->win_stack_size = 0;
+        t->win_stack_commit = 0;
+        tt_pe_stack_gone(ws, (uint8_t *)ws + sz);
+        __atomic_store_n(&t->stack_limit, (void *)NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->stack_base, (void *)NULL, __ATOMIC_RELEASE);
+        tt_virtual_free(ws, 0, 0x8000 /* MEM_RELEASE */);
+    }
+}
+#endif
+
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -1499,15 +1559,22 @@ static void *thread_trampoline(void *p)
                     }
                 }
 #ifdef __x86_64__
-                if (!is_host_titania_code((const void *)start)) {
-                    if (void *ew = tt_ntdll_rtl_user_thread_start()) {
-                        memset((void *)t->init_sp, 0, 0x100);
-                        start_ymm(t);
-                        code = tt_call_guest_thread_x64(ew, (void *)start, arg, nullptr, t->init_sp, &guest_entry_host_rsp);
-                    } else {
-                        start_ymm(t);
-                        code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
-                    }
+                if (!is_host_titania_code((const void *)start) && tt_ntdll_rtl_user_thread_start()) {
+                    void *ew = tt_ntdll_rtl_user_thread_start();
+                    memset((void *)t->init_sp, 0, 0x100);
+                    start_ymm(t);
+                    code = tt_call_guest_thread_x64(ew, (void *)start, arg, nullptr, t->init_sp, &guest_entry_host_rsp);
+                } else if (t->win_stack) {
+                    struct win_entry_arg { DWORD (WINAPI *start)(void *); void *arg; unsigned kind; DWORD code; } ea = {
+                        start, arg, t->crt_kind ? (unsigned)TT_ENTRY_BEGINTHREAD : (unsigned)TT_ENTRY_THREAD, 0
+                    };
+                    win_stack_restore_teb(t);
+                    start_ymm(t);
+                    tt_call_at_sp([](void *p) {
+                        auto *a = (win_entry_arg *)p;
+                        a->code = tt_call_entry(a->start, a->arg, a->kind);
+                    }, &ea, (t->init_sp - 0x80u) & ~(uintptr_t)15u);
+                    code = ea.code;
                 } else {
                     start_ymm(t);
                     code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
@@ -1517,7 +1584,11 @@ static void *thread_trampoline(void *p)
                 tt_call_entry_noreturn((const void *)start, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD, arg, tt_thread_entry_ret);
 #endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
+#ifdef __x86_64__
+                win_stack_call(t, [](void *p) { tt_crt_thread_module_release((tt_thread *)p); });
+#else
                 tt_crt_thread_module_release(t);
+#endif
             }
         } else if (jret == 2) {
 #ifdef __x86_64__
@@ -1527,11 +1598,18 @@ static void *thread_trampoline(void *p)
              * fiber; cleanup already ran on the scratch stack and DeleteFiber/borrower exit has released S1. */
             free(ef.off_stack_buf);
             ef.off_stack_buf = nullptr;
-            if (orig_stack_base) {
-                __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
-                __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+            if (t->win_stack) {
+                win_stack_free(t);
+            } else
+#endif
+            {
+                if (orig_stack_base) {
+                    __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+                    __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+                }
+                tt_stack_guard_disarm(t);
             }
-            tt_stack_guard_disarm(t);
             reap_threads(t);
             return NULL;
         } else {
@@ -1563,27 +1641,36 @@ static void *thread_trampoline(void *p)
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
-        if (orig_stack_base) {
-            __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
-            __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
-        }
-        tt_stack_guard_disarm(t);
 #ifdef __x86_64__
         if (t->win_stack) {
-            void *ws = t->win_stack;
-            t->win_stack = NULL;
-            t->win_stack_size = 0;
-            tt_virtual_free(ws, 0, 0x8000 /* MEM_RELEASE */);
-        }
+            win_stack_free(t);
+        } else
 #endif
+        {
+            if (orig_stack_base) {
+                __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+                __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+            }
+            tt_stack_guard_disarm(t);
+        }
         tt_thread_finished(t);
         reap_threads(t);
         return NULL;
     }
     t->exit_code = code;
+#ifdef __x86_64__
+    /* Run guest-invoking teardown on t->win_stack so TEB stack bounds match RSP for SEH/unwinding. */
+    win_stack_call(t, [](void *p) {
+        tt_thread *th = (tt_thread *)p;
+        drop_live(th, th->exit_code);
+        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+        { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(th); }
+    });
+#else
     drop_live(t, code);
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
+#endif
     if (tt_dbg_on) tt_dbg_thread_exit(t, code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
     tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
@@ -1591,7 +1678,11 @@ static void *thread_trampoline(void *p)
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
     { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }   /* (hid.cpp) */
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
+#ifdef __x86_64__
+    win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); });
+#else
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
+#endif
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
@@ -1602,19 +1693,18 @@ static void *thread_trampoline(void *p)
      * the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-    if (orig_stack_base) {
-        __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
-        __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
-    }
-    tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
 #ifdef __x86_64__
     if (t->win_stack) {
-        void *ws = t->win_stack;
-        t->win_stack = NULL;
-        t->win_stack_size = 0;
-        tt_virtual_free(ws, 0, 0x8000 /* MEM_RELEASE */);
-    }
+        win_stack_free(t);
+    } else
 #endif
+    {
+        if (orig_stack_base) {
+            __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
+            __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+        }
+        tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
+    }
     tt_loader_unlock_for_thread_exit();
     tt_thread_finished(t);
     /* a SuspendThread that signalled after the mask waits for an answer that will not come */
@@ -1800,9 +1890,14 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
             if (com < 0x1000u) com = 0x1000u;
             rsv = (rsv + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
             if (rsv < 0x100000u) rsv = 0x100000u;
-            if (rsv < com) {
-                if (com > SIZE_MAX - 0xFFFFu) { stack_ntst = (NTSTATUS)0xC000000Du; r = EINVAL; }
-                else rsv = (com + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
+            /* Always leave >= 2 pages below lim (bottom MEM_RESERVE page + PAGE_GUARD). */
+            if (com > rsv - 0x2000u) {
+                if (!reserve_req || (commit_req && com > rsv)) {
+                    if (com > SIZE_MAX - 0x11FFFu) { stack_ntst = (NTSTATUS)0xC000000Du; r = EINVAL; }
+                    else rsv = (com + 0x2000u + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
+                } else {
+                    com = rsv - 0x2000u;
+                }
             }
         }
         if (!r) {

@@ -211,7 +211,9 @@ bool Eng::stack_ok(void)
 {
     if (!stack_floor && !tt_thread_has_teb()) stack_floor = 1;   /* (a native thread: unchecked) */
     if (!stack_floor) {
-        uintptr_t lim = TEB_FIELD(uintptr_t, TEB_StackLimit), base = TEB_FIELD(uintptr_t, TEB_StackBase);
+        uintptr_t lim = TEB_FIELD(uintptr_t, TEB_DeallocationStack);
+        if (!lim) lim = TEB_FIELD(uintptr_t, TEB_StackLimit);
+        uintptr_t base = TEB_FIELD(uintptr_t, TEB_StackBase);
         uintptr_t room = base > lim ? (base - lim) / 4 : 0;   /* 64 KB headroom, less on a small (fiber) stack */
         stack_floor = lim ? lim + (room < (64u << 10) ? room : (64u << 10)) : 1;
     }

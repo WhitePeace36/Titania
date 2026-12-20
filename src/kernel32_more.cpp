@@ -1075,7 +1075,7 @@ __attribute__((constructor)) void ctrl_signals_init(void)
 {
     struct sigaction sa = {};
     sa.sa_sigaction = ctrl_signal;
-    sa.sa_flags = SA_RESTART | SA_SIGINFO;
+    sa.sa_flags = SA_RESTART | SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     struct sigaction old;
     /* a signal the parent ignored (nohup, background jobs) stays ignored */
