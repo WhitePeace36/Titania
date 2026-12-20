@@ -26,8 +26,10 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/display_guid.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "display.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"
@@ -922,7 +924,11 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     gpu0->add_str("szSubSysId", "0x00000000");
     gpu0->add_str("szRevisionId", "0x0000");
     gpu0->add_str("szKeyDeviceID", "Enum\\PCI\\VEN_1414&DEV_008C&SUBSYS_00000000&REV_00");
-    gpu0->add_str("szKeyDeviceKey", "System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000000}\\0000");
+    tt_display_adapter ad = {};
+    tt_display_adapter_info(&ad);
+    std::string vid_key = "System\\CurrentControlSet\\Control\\Video\\"
+        + tt_display_video_guid_str(ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev) + "\\0000";
+    gpu0->add_str("szKeyDeviceKey", vid_key.c_str());
     gpu0->add_str("szDeviceIdentifier", "{D7B71E3E-58C0-11CF-0000-000000000000}");
     gpu0->add_str("szDriverName", "BasicDisplay.sys");
     gpu0->add_str("szDriverVersion", "10.00." TT_WIN_BUILD_STR ".0001");

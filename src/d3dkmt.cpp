@@ -6,6 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
+#include "util/display_guid.h"
 #include "util/filetime.h"
 #include "xwindow.h"
 #include "com.h"
@@ -2236,8 +2237,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
         if (d.PrivateDriverDataSize < 40 * sizeof(WCHAR)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, 40 * sizeof(WCHAR))) return KMT_STATUS_INVALID_PARAMETER;
         char buf[40];
-        snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%04X-%04X%08X}",
-                 ad.hash, ad.ven, ad.dev, 0x5454u, ad.sven, (unsigned)ad.sdev << 16 | ad.rev);
+        tt_display_video_guid_fmt(buf, sizeof buf, ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev);
         WCHAR wbuf[40] = {};
         kmt_utf8_to_wbuf(wbuf, 40, buf);
         memcpy(d.pPrivateDriverData, wbuf, sizeof wbuf);

@@ -2880,6 +2880,34 @@ run "wave_1291_comctl32_conformance (Wave 1291: Win11 26100 comctl32 static v5/v
 run "wave_1292_reg_hku_regf (Wave 1292: real HKEY_USERS SID enumeration, Windows binary regf hive codec, NtQueryKey KeyFlagsInformation user_flags)" "WAVE_1292_REG_HKU_REGF OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1292_reg_hku_regf.exe
 run "wave_1290_kernelbase_conformance (Wave 1290: Win11 26100 kernelbase:process VM/FromApp + kernelbase:path PathCch/shlwapi root parity)" "WAVE_1290_KERNELBASE_CONFORMANCE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1290_kernelbase_conformance.exe
 run "wave_1293_wic_gdiplus_conformance (Wave 1293: Win11 26100 WIC CLSID_WICWmpEncoder pre-init metadata + GDI+ GetPathWorldBounds spectral norm/anchor cap, MeasureString mid-word wrap, EMF EMR_FILLPATH)" "WAVE_1293 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1293_wic_gdiplus_conformance.exe
+run "wave_1294_display_guid_tname (Wave 1294: unified Control\\Video display GUID across EnumDisplayDevices/DEVICEMAP/Control\\Video/D3DKMT/DxDiag + SetThreadDescription trace_thread_name zero-cost gating)" "WAVE_1294_ALL OK" sh -c '
+    rm -f w1294_0_$$.log w1294_1_$$.log
+    td=$(mktemp -d)
+    trap "rm -rf \"$td\" w1294_0_$$.log w1294_1_$$.log" EXIT
+    ok=1
+    # 1. Default/fallback adapter path with TITANIA_DEBUG unset -> zero thread-name debug trace
+    o0=$(env -u TITANIA_DEBUG -u TITANIA_TRACE_SYSCALLS TITANIA_LOG=w1294_0_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1294_display_guid_tname.exe 2>/dev/null | tr -d "\015")
+    echo "$o0" | grep -q "^WAVE_1294_DISPLAY_GUID_TNAME OK$" || ok=0
+    ! grep -q "thread name" w1294_0_$$.log || ok=0
+    # 2. Synthetic PCI GPU under TITANIA_DRM_ROOT with TITANIA_DEBUG=1 -> GUID matches + thread names logged once
+    mkdir -p "$td/card0/device"
+    printf "0x030000\n" > "$td/card0/device/class"
+    printf "0x10de\n" > "$td/card0/device/vendor"
+    printf "0x2684\n" > "$td/card0/device/device"
+    printf "0x1043\n" > "$td/card0/device/subsystem_vendor"
+    printf "0x889d\n" > "$td/card0/device/subsystem_device"
+    printf "0xa1\n" > "$td/card0/device/revision"
+    o1=$(env TITANIA_DRM_ROOT="$td" TITANIA_DEBUG=1 TITANIA_LOG=w1294_1_$$.log WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1294_display_guid_tname.exe 2>/dev/null | tr -d "\015")
+    echo "$o1" | grep -q "^WAVE_1294_DISPLAY_GUID_TNAME OK$" || ok=0
+    tids=$(echo "$o1" | awk "/^TIDS /{print \$2, \$3}")
+    tm=$(echo "$tids" | awk "{print \$1}")
+    tw=$(echo "$tids" | awk "{print \$2}")
+    [ -n "$tm" ] && [ -n "$tw" ] || ok=0
+    [ "$(grep -cE "thread name tid=${tm}: Wave1294MainDesc$" w1294_1_$$.log)" = 1 ] || ok=0
+    [ "$(grep -cE "thread name tid=${tw}: Wave1294WorkerDesc$" w1294_1_$$.log)" = 1 ] || ok=0
+    if [ "$ok" = 1 ]; then echo "WAVE_1294_ALL OK"; else echo "o0=$o0 o1=$o1"; cat w1294_0_$$.log w1294_1_$$.log 2>/dev/null; fi
+'
+run_serial "wave_1294_sleep_monotonic (Wave 1294: BO4 Sleep(1000) GetTickCount64 monotonicity, short sleeps, alertable APC wakeup, NtDelayExecution, WaitForSingleObject/WaitOnAddress/SleepConditionVariableSRW)" "WAVE_1294_SLEEP_MONOTONIC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1294_sleep_monotonic.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

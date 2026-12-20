@@ -991,6 +991,45 @@ static TT_AI bool deadline_passed(const struct timespec &deadline)
     ms_now(&now);
     return now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec);
 }
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC QPC (0 XMM spills) */
+struct tt_wait_deadline {
+    struct timespec mono;
+    uint64_t qpc_target;
+    bool armed;
+    bool has_qpc;
+};
+static WINAPI __attribute__((noinline, cold)) void deadline_rearm_qpc(struct timespec *mono, uint64_t rem_100ns)
+{
+    uint64_t rem_ns = rem_100ns * 100ull;
+    ms_now(mono);
+    mono->tv_sec += (time_t)(rem_ns / 1000000000ull);
+    mono->tv_nsec += (long)(rem_ns % 1000000000ull);
+    if (mono->tv_nsec >= 1000000000L) { mono->tv_sec++; mono->tv_nsec -= 1000000000L; }
+}
+/* Anchor a relative wait deadline on BOTH CLOCK_MONOTONIC (for FUTEX_WAIT_BITSET) and QPC/GetTickCount64
+ * so disciplined-TSC rate slew (-ppm) or clock skew can never let Sleep(ms) or timed waits return while
+ * GetTickCount64() - t0 < ms. */
+static TT_AI void wait_deadline_init(tt_wait_deadline *d, const struct timespec *rel)
+{
+    uint64_t rel_100ns = (uint64_t)rel->tv_sec * 10000000ull + (uint64_t)((uint32_t)(rel->tv_nsec + 99) / 100u);
+    uint64_t q0 = tt_qpc_fast_100ns();
+    d->qpc_target = q0 + rel_100ns;
+    d->has_qpc = d->qpc_target >= q0;
+    ms_now(&d->mono);
+    d->mono.tv_sec += rel->tv_sec;
+    d->mono.tv_nsec += rel->tv_nsec;
+    if (d->mono.tv_nsec >= 1000000000L) { d->mono.tv_sec++; d->mono.tv_nsec -= 1000000000L; }
+    d->armed = true;
+}
+static TT_AI bool wait_deadline_expired(tt_wait_deadline *d, bool mono_expired)
+{
+    if (!mono_expired && !deadline_passed(d->mono)) return false;
+    if (!d->has_qpc) return true;
+    uint64_t qnow = tt_qpc_fast_100ns();
+    if (__builtin_expect(qnow >= d->qpc_target, 1)) return true;
+    deadline_rearm_qpc(&d->mono, d->qpc_target - qnow);
+    return false;
+}
 
 /* 0 free, 1 locked, 2 locked with sleepers (Drepper) */
 static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
@@ -1747,8 +1786,9 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                     ms_sock_ev_flush(objs[i]);
             }
         }
-        bool spun = false, have_deadline = false, timed_out = false;
-        struct timespec deadline;
+        bool spun = false, timed_out = false;
+        tt_wait_deadline dl;
+        dl.armed = false;
         for (;;) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) != Q_PENDING) break;
@@ -1783,17 +1823,13 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             struct timespec slice_abs, *pabs = NULL;
             bool slice = false;
             if (has_timeout) {
-                if (!have_deadline) {
-                    ms_now(&deadline);
-                    deadline.tv_sec += timeout_rel->tv_sec;
-                    deadline.tv_nsec += timeout_rel->tv_nsec;
-                    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                    have_deadline = true;
-                } else if (deadline_passed(deadline)) {
+                if (!dl.armed) {
+                    wait_deadline_init(&dl, timeout_rel);
+                } else if (wait_deadline_expired(&dl, false)) {
                     q_claim(&q, Q_TIMEOUT);
                     continue;
                 }
-                pabs = &deadline;
+                pabs = &dl.mono;
             }
             if (poll) {
                 ms_now(&slice_abs);
@@ -1809,7 +1845,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
                 r = pabs ? ms_futex_wait_abs(&me->wake_seq, seq, pabs) : ms_futex_wait(&me->wake_seq, seq, NULL);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
-            if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT) timed_out = true;
+            if (has_timeout && !slice && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) timed_out = true;
             if (slice && !all) for (DWORD i = 0; i < count && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING; i++) any_try(&q, i);
         }
         /* a signaller that claimed us is still publishing: a few instructions */
@@ -4694,8 +4730,9 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool cv_sleep_slow(CONDITION_VAR
 
     cv_unlock(lock, kind);
 
-    bool spun = false, have_deadline = false, woke = false;
-    struct timespec deadline;
+    bool spun = false, woke = false;
+    tt_wait_deadline dl;
+    dl.armed = false;
     for (;;) {
         uint32_t seq = me ? __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) : 0;
         if (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
@@ -4715,15 +4752,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool cv_sleep_slow(CONDITION_VAR
         }
         const struct timespec *pabs = NULL;
         if (rel) {
-            if (!have_deadline) {
-                ms_now(&deadline);
-                deadline.tv_sec += rel->tv_sec; deadline.tv_nsec += rel->tv_nsec;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                have_deadline = true;
-            } else if (deadline_passed(deadline)) {
+            if (!dl.armed) {
+                wait_deadline_init(&dl, rel);
+            } else if (wait_deadline_expired(&dl, false)) {
                 break;
             }
-            pabs = &deadline;
+            pabs = &dl.mono;
         }
         int r = 0;
         if (me) {
@@ -4741,7 +4775,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool cv_sleep_slow(CONDITION_VAR
             woke = true;
             goto relock;
         }
-        if (rel && r != 0 && ms_errno() == ETIMEDOUT) break;
+        if (rel && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) break;
     }
     ablock(b);
     woke = !w.linked;
@@ -4856,8 +4890,9 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
     if (me) __atomic_store_n(&me->wait_q, (void *)((uintptr_t)&w | 1), __ATOMIC_RELEASE);
     abunlock(b);
 
-    bool spun = false, have_deadline = false;
-    struct timespec deadline;
+    bool spun = false;
+    tt_wait_deadline dl;
+    dl.armed = false;
     for (;;) {
         uint32_t seq = me ? __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) : 0;
         if (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
@@ -4875,15 +4910,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
         }
         const struct timespec *pabs = NULL;
         if (rel) {
-            if (!have_deadline) {
-                ms_now(&deadline);
-                deadline.tv_sec += rel->tv_sec; deadline.tv_nsec += rel->tv_nsec;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                have_deadline = true;
-            } else if (deadline_passed(deadline)) {
+            if (!dl.armed) {
+                wait_deadline_init(&dl, rel);
+            } else if (wait_deadline_expired(&dl, false)) {
                 break;
             }
-            pabs = &deadline;
+            pabs = &dl.mono;
         }
         int r = 0;
         if (me) {
@@ -4900,7 +4932,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
             else while (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) == 1) __builtin_ia32_pause();
             return true;
         }
-        if (rel && r != 0 && ms_errno() == ETIMEDOUT) break;
+        if (rel && r != 0 && ms_errno() == ETIMEDOUT && wait_deadline_expired(&dl, true)) break;
     }
     ablock(b);
     bool woke = !w.linked;

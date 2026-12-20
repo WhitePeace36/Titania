@@ -4911,3 +4911,13 @@ tests/wave_1293_wic_gdiplus_conformance.c ^wave_1293_wic_gdiplus_conformance\b
 src/wic_codecs.cpp        ^wave_1293_wic_gdiplus_conformance\b
 src/gdiplus_path.cpp      ^wave_1293_wic_gdiplus_conformance\b
 src/gdiplus_draw.cpp      ^wave_1293_wic_gdiplus_conformance\b
+# wave_1294: unified display Video GUID, SetThreadDescription trace_thread_name, Sleep/GetTickCount64 monotonicity
+tests/wave_1294_display_guid_tname.c ^wave_1294_display_guid_tname\b
+src/util/display_guid.h   ^(wave_1294_display_guid_tname|display|wave_1286_sib_reg_video)\b
+src/user32_display.cpp    ^wave_1294_display_guid_tname\b
+src/d3dkmt.cpp            ^wave_1294_display_guid_tname\b
+src/registry.cpp          ^wave_1294_display_guid_tname\b
+src/p4_com_classes.cpp    ^wave_1294_display_guid_tname\b
+src/process_thread.cpp    ^wave_1294_display_guid_tname\b
+tests/wave_1294_sleep_monotonic.c ^wave_1294_sleep_monotonic\b
+src/sync.cpp              ^wave_1294_sleep_monotonic\b

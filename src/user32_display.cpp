@@ -1,5 +1,6 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/display_guid.h"
 #include "nls.h"
 extern int tt_mouse_buttons_swapped;
 
@@ -286,12 +287,6 @@ static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f) { if (dm) dm
 typedef struct { DWORD cb; WCHAR DeviceName[32]; WCHAR DeviceString[128]; DWORD StateFlags; WCHAR DeviceID[128]; WCHAR DeviceKey[128]; } DISPLAY_DEVICEW;
 static void put_w(WCHAR *dst, int cap, const char *s) { int n = tt_utf8_to_utf16(s, -1, dst, cap); if (n <= 0 || n > cap) dst[cap - 1] = 0; }
 static const char kMonitorClass[] = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
-static std::string adapter_video_guid(const tt_display_adapter &a)
-{
-    char b[64];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%04X-%04X%08X}", a.hash, a.ven, a.dev, 0x5454, a.sven, (unsigned)a.sdev << 16 | a.rev);
-    return b;
-}
 static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW *dd, DWORD flags)
 {
     if (!dd || dd->cb < offsetof(DISPLAY_DEVICEW, DeviceID)) return FALSE;
@@ -326,7 +321,8 @@ static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICE
     dd->StateFlags = 1 /* ATTACHED_TO_DESKTOP */ | (idx == 0 ? 4 /* PRIMARY_DEVICE */ : 0);
     if (full) {
         put_w(dd->DeviceID, 128, tt_display_adapter_hwid(a).c_str());
-        snprintf(b, sizeof b, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\%s\\%04u", adapter_video_guid(a).c_str(), idx);
+        snprintf(b, sizeof b, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\%s\\%04u",
+                 tt_display_video_guid_str(a.hash, a.ven, a.dev, a.sven, a.sdev, a.rev).c_str(), idx);
         put_w(dd->DeviceKey, 128, b);
     }
     return TRUE;

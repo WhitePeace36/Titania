@@ -1,6 +1,7 @@
 /* process_thread.cpp: priorities and affinity, thread descriptions, ExitProcess/TerminateProcess/TerminateThread,
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
+#include "util/str_conv.h"
 #include "proclist.h"
 #include "nt_hook_call.h"
 #include <unordered_map>
@@ -488,8 +489,13 @@ static tt_thread *desc_thread(HANDLE h, tt::Ref &o, LONG *hr)
 }
 /* both return HRESULT_FROM_NT(NtSetInformationThread's status): success is 0x10000000 (FACILITY_NT_BIT), not S_OK */
 constexpr LONG S_OK_NT = 0x10000000;
+static __attribute__((noinline, cold)) void trace_thread_name(tt_thread *t, const WCHAR *d, size_t n)
+{
+    std::string u8 = tt_u16_to_utf8(d, n);
+    TT_TRACE("thread name tid=%u: %s\n", t ? (unsigned)tt_thread_id(t) : 0u, u8.c_str());
+}
 /* a NULL description clears it (Windows) */
-LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
+static LONG set_thread_description_impl(HANDLE h, LPCWSTR d, bool trace)
 {
     tt::Ref o; LONG hr = 0;
     tt_thread *t = desc_thread(h, o, &hr);
@@ -500,6 +506,8 @@ LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
     WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
     if (!copy) return (LONG)0xD0000017;   /* HRESULT_FROM_NT(STATUS_NO_MEMORY) */
     memcpy(copy, d, (n + 1) * 2);
+    if (trace && __builtin_expect(tt_debug, 0))
+        trace_thread_name(t, copy, n);
     pthread_mutex_lock(&desc_lock);
     WCHAR *old = t->description; t->description = copy;
     pthread_mutex_unlock(&desc_lock);
@@ -530,6 +538,11 @@ LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
     }
     return S_OK_NT;
 }
+/* External entry point for ntdll.cpp NtSetInformationThread(ThreadNameInformation), which logs trace_thread_name itself. */
+LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
+{
+    return set_thread_description_impl(h, d, false);
+}
 static __attribute__((noinline)) LONG set_thread_desc_via_nt(void *fn, HANDLE h, LPCWSTR d)
 {
     tt::GuestScratch<UNICODE_STRING> sc;
@@ -551,7 +564,7 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
 {
     static void *s_sit;
     if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_desc_via_nt(fn, h, d);
-    return tt_set_thread_description_local(h, d);
+    return set_thread_description_impl(h, d, true);
 }
 static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h, WCHAR **out)
 {
