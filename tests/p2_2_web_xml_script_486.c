@@ -1564,7 +1564,7 @@ static void test_rev486_regressions(void)
         }
     }
 
-    /* M1 & L3: WshShell::RegWrite omitted Type (VT_ERROR) -> REG_DWORD, unreadable Type -> E_INVALIDARG, RegDelete("HKCU\\") -> E_INVALIDARG */
+    /* M1 & L3: WshShell::RegWrite omitted Type (VT_ERROR) -> REG_SZ (Win11 26100), unreadable Type -> E_INVALIDARG, RegDelete("HKCU\\") -> E_INVALIDARG */
     {
         IWshShell3_c *sh = NULL;
         CHECK(CoCreateInstance(&kAll59[14].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IWshShell3_, (void **)&sh) == S_OK && sh != NULL);
@@ -1577,7 +1577,7 @@ static void test_rev486_regressions(void)
             CHECK(sh->lpVtbl->RegWrite(sh, rpath, &val, (VARIANT *)(uintptr_t)0x1234) == E_INVALIDARG);
             CHECK(sh->lpVtbl->RegWrite(sh, rpath, &val, &omitted) == S_OK);
             VariantInit(&out);
-            CHECK(sh->lpVtbl->RegRead(sh, rpath, &out) == S_OK && out.vt == VT_I4 && out.lVal == 999);
+            CHECK(sh->lpVtbl->RegRead(sh, rpath, &out) == S_OK && out.vt == VT_BSTR && out.bstrVal && wcscmp(out.bstrVal, L"999") == 0);
             VariantClear(&out);
             CHECK(sh->lpVtbl->RegDelete(sh, rpath) == S_OK);
             CHECK(sh->lpVtbl->RegDelete(sh, rkey) == S_OK);

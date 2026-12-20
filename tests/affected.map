@@ -6373,3 +6373,5 @@ src/console_output.cpp         ^wave_1380_p4_sec_pipe_sync\b
 src/comm.cpp                   ^wave_1380_p4_sec_pipe_sync\b
 src/ws2_32.cpp                 ^wave_1380_p4_sec_pipe_sync\b
 src/kuser.cpp                  ^wave_1380_p4_sec_pipe_sync\b
+src/p2_web_script_classes.cpp  ^wave_1385_conf_script_xml\b
+src/ddraw.cpp                  ^wave_1385_conf_script_xml\b

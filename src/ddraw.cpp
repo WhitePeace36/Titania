@@ -448,6 +448,8 @@ struct W32 {
     BOOL (WINAPI *GetWindowRect)(HWND, RECT *);
     BOOL (WINAPI *SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
     BOOL (WINAPI *SetForegroundWindow)(HWND);
+    HWND (WINAPI *SetActiveWindow)(HWND);
+    HWND (WINAPI *SetFocus)(HWND);
     HWND (WINAPI *GetForegroundWindow)(void);
     WORD (WINAPI *RegisterClassW)(const void *);
     HWND (WINAPI *CreateWindowExW)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *);
@@ -485,7 +487,7 @@ void w32_load()
     U(GetWindowLongPtrW); U(SetWindowLongPtrW); U(GetWindowLongPtrA); U(SetWindowLongPtrA); U(IsWindowUnicode);
     U(CallWindowProcW); U(CallWindowProcA); U(SendMessageW); U(PostMessageW); U(ShowWindow); U(IsIconic); U(InvalidateRect);
     U(ClipCursor); U(SetTimer); U(KillTimer); U(PeekMessageW); U(GetWindowThreadProcessId);
-    U(SetWindowPos); U(SetForegroundWindow); U(GetForegroundWindow); U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow);
+    U(SetWindowPos); U(SetForegroundWindow); U(SetActiveWindow); U(SetFocus); U(GetForegroundWindow); U(RegisterClassW); U(CreateWindowExW); U(DestroyWindow);
     w32.DefWindowProcW = tt_builtin_lookup("user32", "DefWindowProcW");
     U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
     G(CreateDIBSection); G(D3DKMTCreateDCFromMemory); G(D3DKMTDestroyDCFromMemory);
@@ -1205,9 +1207,9 @@ void deliver_or_drain_display_change(HWND h, bool send_sync, DWORD w, DWORD h_px
  * or WS_EX_WINDOWEDGE, resizes to the fullscreen rect, sets WS_EX_TOPMOST/WS_VISIBLE when foreground,
  * restores the display mode & minimizes on focus loss, and re-applies topmost via a 1.5s timer. */
 enum { GWL_STYLE_ = -16, GWL_EXSTYLE_ = -20, GWLP_WNDPROC_ = -4,
-       WS_VISIBLE_ = 0x10000000, WS_MINIMIZE_ = 0x20000000, WS_EX_TOPMOST_ = 0x8,
+       WS_MAXIMIZE_ = 0x01000000, WS_VISIBLE_ = 0x10000000, WS_MINIMIZE_ = 0x20000000, WS_EX_TOPMOST_ = 0x8,
        SWP_NOSIZE_ = 0x1, SWP_NOMOVE_ = 0x2, SWP_NOZORDER_ = 0x4, SWP_NOACTIVATE_ = 0x10,
-       SWP_FRAMECHANGED_ = 0x20, SWP_SHOWWINDOW_ = 0x40,
+       SWP_FRAMECHANGED_ = 0x20, SWP_SHOWWINDOW_ = 0x40, SWP_STATECHANGED_ = 0x8000,
        DDRAW_TOPMOST_TIMER_ = 0x44445257u };
 
 struct SubclassEntry {
@@ -1218,6 +1220,7 @@ struct SubclassEntry {
     bool active = false;
     bool timer_on = false;
     bool in_focus_change = false;
+    uint32_t wp_changing_seq = 0;
 };
 std::vector<SubclassEntry> g_subclasses;
 
@@ -1426,7 +1429,37 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return call_orig(msg, wp, lp);
     }
 
+    if (msg == 0x112 /* WM_SYSCOMMAND */ && (wp & 0xFFF0) == 0xF030 /* SC_MAXIMIZE */) {
+        uint32_t seq_before = 0;
+        {
+            Guard g;
+            if (SubclassEntry *e = find_subclass_locked(h)) seq_before = e->wp_changing_seq;
+        }
+        LRESULT res = call_orig(msg, wp, lp);
+        if (active && !no_win_chg && w32.SetWindowPos) {
+            uint32_t seq_after = 0;
+            DWORD sw = 0, sh = 0, sbpp = 32;
+            {
+                Guard g;
+                if (SubclassEntry *e = find_subclass_locked(h)) {
+                    seq_after = e->wp_changing_seq;
+                    if (e->dd) current_mode(e->dd, &sw, &sh, &sbpp);
+                }
+            }
+            /* On a mapped Wayland surface ShowWindow(SW_SHOWMAXIMIZED) waits for an async compositor configure
+             * instead of emitting WM_WINDOWPOSCHANGING/CHANGED + WM_SIZE(SIZE_MAXIMIZED) synchronously (Win11). */
+            if (seq_after == seq_before && sw && sh)
+                w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh,
+                                 SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_ | SWP_STATECHANGED_);
+        }
+        return res;
+    }
+
     if (msg == 0x46 /* WM_WINDOWPOSCHANGING */) {
+        {
+            Guard g;
+            if (SubclassEntry *e = find_subclass_locked(h)) e->wp_changing_seq++;
+        }
         LRESULT res = call_orig(msg, wp, lp);
         /* Restoring an exclusive window whose mode was suspended or externally changed: re-apply saved mode */
         if (active && !no_win_chg) {
@@ -1463,7 +1496,8 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                             else if (SubclassEntry *e = find_subclass_locked(h)) if (e->dd) e->dd->mode_suspended = true;
                         }
                         if (w32.SetWindowPos)
-                            w32.SetWindowPos(h, (HWND)(intptr_t)-1 /* HWND_TOPMOST */, 0, 0, (int)sw, (int)sh, SWP_NOACTIVATE_);
+                            w32.SetWindowPos(h, (HWND)(intptr_t)-1 /* HWND_TOPMOST */, 0, 0, (int)sw, (int)sh,
+                                             SWP_NOACTIVATE_ | SWP_FRAMECHANGED_ | SWP_STATECHANGED_);
                         if (applied) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
                         call_orig(0x1C /* WM_ACTIVATEAPP */, 1, 0);
                         if (tt_mem_writable(wp_s, sizeof(*wp_s))) {
@@ -1571,6 +1605,16 @@ struct WinOp {
                 HWND fg = w32.GetForegroundWindow ? w32.GetForegroundWindow() : nullptr;
                 bool make_topmost = (fg == h || fg == nullptr);
                 bool was_fg = (fg == h);
+                bool unmaxed = false;
+                if (w32.GetWindowLongW && w32.ShowWindow && (w32.GetWindowLongW(h, GWL_STYLE_) & WS_MAXIMIZE_)) {
+                    w32.ShowWindow(h, 4 /* SW_SHOWNOACTIVATE */);
+                    unmaxed = true;
+                    /* Resize before activating so WM_MOVE + WM_SIZE precede the activating SetWindowPos
+                     * (WM_WINDOWPOSCHANGING -> WM_ACTIVATE -> WM_SETFOCUS), matching Win11 order. */
+                    if (w32.SetWindowPos)
+                        w32.SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                         SWP_NOZORDER_ | SWP_NOACTIVATE_);
+                }
                 if (w32.SetWindowPos) {
                     UINT swp = make_topmost ? ((UINT)SWP_SHOWWINDOW_ | (was_fg ? (UINT)SWP_NOACTIVATE_ : 0u)) : 0u;
                     w32.SetWindowPos(h, make_topmost ? (HWND)(intptr_t)-1 /* HWND_TOPMOST */ : (HWND)0 /* HWND_TOP */,
@@ -1578,6 +1622,10 @@ struct WinOp {
                 }
                 if (!was_fg && w32.SetForegroundWindow)
                     w32.SetForegroundWindow(h);
+                if (unmaxed && !was_fg && (!w32.GetForegroundWindow || w32.GetForegroundWindow() != h)) {
+                    if (w32.SetActiveWindow) w32.SetActiveWindow(h);
+                    if (w32.SetFocus) w32.SetFocus(h);
+                }
                 if (make_topmost && w32.SetTimer) {
                     w32.SetTimer(h, DDRAW_TOPMOST_TIMER_, 1500, nullptr);
                     Guard g;
@@ -2733,6 +2781,7 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
                 if (nxt) {
                     s->attached[i] = nxt;
                     s->attached_ver[i] = 0;
+                    if (ver == 1 && s == s->root) surf_iface_addref(nxt, ver);
                 } else {
                     s->attached.erase(s->attached.begin() + (long)i);
                     s->attached_ver.erase(s->attached_ver.begin() + (long)i);
@@ -2767,6 +2816,11 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
                     clear_manual_flip_caps_if_unlinked(x);
                     rel = x; hr = DD_OK;
                     break;
+                } else if (ver == 1) {
+                    /* Win11 ddraw1 re-attach quirk: deleting the tail of a 3+ surface manual flip ring
+                     * adds an extra ref to the ring head when closing the ring. */
+                    if (Surface *wrap = manual_flip_head(x); wrap && wrap != s)
+                        surf_iface_addref(wrap, ver);
                 }
             }
             s->attached.erase(s->attached.begin() + (long)i); s->attached_ver.erase(s->attached_ver.begin() + (long)i);
