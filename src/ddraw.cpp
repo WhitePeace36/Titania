@@ -1437,18 +1437,21 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         LRESULT res = call_orig(msg, wp, lp);
         if (active && !no_win_chg && w32.SetWindowPos) {
+            bool still_active = false;
             uint32_t seq_after = 0;
             DWORD sw = 0, sh = 0, sbpp = 32;
             {
                 Guard g;
-                if (SubclassEntry *e = find_subclass_locked(h)) {
+                if (SubclassEntry *e = find_subclass_locked(h); e && e->active && e->dd) {
+                    still_active = true;
                     seq_after = e->wp_changing_seq;
-                    if (e->dd) current_mode(e->dd, &sw, &sh, &sbpp);
+                    current_mode(e->dd, &sw, &sh, &sbpp);
                 }
             }
             /* On a mapped Wayland surface ShowWindow(SW_SHOWMAXIMIZED) waits for an async compositor configure
              * instead of emitting WM_WINDOWPOSCHANGING/CHANGED + WM_SIZE(SIZE_MAXIMIZED) synchronously (Win11). */
-            if (seq_after == seq_before && sw && sh)
+            if (still_active && seq_after == seq_before && sw && sh &&
+                w32.GetWindowLongW && (w32.GetWindowLongW(h, GWL_STYLE_) & WS_MAXIMIZE_))
                 w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh,
                                  SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_ | SWP_STATECHANGED_);
         }

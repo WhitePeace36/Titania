@@ -332,6 +332,98 @@ static BOOL write_test_chm(const WCHAR *path)
     return ok;
 }
 
+/* Build a real 2-frame LZXC section-1 CHM (frame_len=4096, reset_interval=2 frames=8192 bytes,
+ * frame 0 = 4096 'A's with E8=0 + btype=3, frame 1 = 13-byte "<html></html>" continuing LZX state
+ * with no E8 bit) — or a malformed CHM (frame_len=16) when malformed != 0. */
+static BOOL write_lzx_test_chm(const WCHAR *path, BOOL malformed)
+{
+    const uint64_t sec0_off = 96, sec0_len = 24;
+    const uint64_t sec1_off = 120, sec1_len = 84 + 4096;
+    const uint64_t content_off = sec1_off + sec1_len;
+    const size_t ctrl_off = 0, ctrl_sz = 28;
+    const size_t rt_off = 32, rt_sz = 40 + 16; /* 2 ResetTable entries */
+    const size_t f0_sz = 4 + 12 + 4096;        /* 4112 bytes */
+    const size_t f1_sz = 4 + 12 + 13 + 1;      /* 30 bytes (odd block_size=13 + 1 pad byte) */
+    const size_t ct_off = 96, ct_sz = f0_sz + f1_sz;
+    const size_t total = (size_t)content_off + ct_off + ct_sz;
+    uint8_t *buf = (uint8_t *)calloc(1, total);
+    if (!buf) return FALSE;
+
+    memcpy(buf, "ITSF", 4);
+    put_u32(buf + 4, 3);
+    put_u32(buf + 8, 96);
+    put_u64(buf + 56, sec0_off);
+    put_u64(buf + 64, sec0_len);
+    put_u64(buf + 72, sec1_off);
+    put_u64(buf + 80, sec1_len);
+    put_u64(buf + 88, content_off);
+
+    uint8_t *dir = buf + sec1_off;
+    memcpy(dir, "ITSP", 4);
+    put_u32(dir + 4, 1);
+    put_u32(dir + 8, 84);
+    put_u32(dir + 16, 4096);
+
+    uint8_t *pmgl = dir + 84;
+    memcpy(pmgl, "PMGL", 4);
+    uint8_t *q = pmgl + 20;
+    struct { const char *name; uint64_t sec, off, sz; } ents[] = {
+        { "/lzx.html", 1, 4096, 13 },
+        { "::DataSpace/Storage/MSCompressed/Content", 0, ct_off, ct_sz },
+        { "::DataSpace/Storage/MSCompressed/ControlData", 0, ctrl_off, ctrl_sz },
+        { "::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable", 0, rt_off, rt_sz },
+    };
+    for (size_t i = 0; i < sizeof(ents) / sizeof(ents[0]); i++) {
+        size_t nl = strlen(ents[i].name);
+        q += put_encint(q, nl);
+        memcpy(q, ents[i].name, nl); q += nl;
+        q += put_encint(q, ents[i].sec);
+        q += put_encint(q, ents[i].off);
+        q += put_encint(q, ents[i].sz);
+    }
+    put_u32(pmgl + 4, (uint32_t)(4096 - (q - pmgl)));
+
+    /* ControlData: ver=1, reset_interval=8192 bytes (2 frames of 4096), window=32768 */
+    uint8_t *cd = buf + content_off + ctrl_off;
+    put_u32(cd + 0, 6);
+    memcpy(cd + 4, "LZXC", 4);
+    put_u32(cd + 8, 1);
+    put_u32(cd + 12, 8192);
+    put_u32(cd + 16, 32768);
+    put_u32(cd + 20, 1);
+
+    /* ResetTable: 2 entries, uncomp_len=4109, frame_len=4096 (or 16 when malformed) */
+    uint8_t *rt = buf + content_off + rt_off;
+    put_u32(rt + 0, 2);
+    put_u32(rt + 4, 2);
+    put_u32(rt + 8, 8);
+    put_u32(rt + 12, 40);
+    put_u64(rt + 16, 4096 + 13);
+    put_u64(rt + 24, ct_sz);
+    put_u64(rt + 32, malformed ? 16 : 4096);
+    put_u64(rt + 40, 0);
+    put_u64(rt + 48, f0_sz);
+
+    /* LZX Frame 0: e8=0 (1b) | btype=3 (3b) | size=4096 (24b) -> 0x3001, 0x0000; R0..R2=1; 4096 'A's */
+    uint8_t *f0 = buf + content_off + ct_off;
+    f0[0] = 0x01; f0[1] = 0x30; f0[2] = 0x00; f0[3] = 0x00;
+    put_u32(f0 + 4, 1); put_u32(f0 + 8, 1); put_u32(f0 + 12, 1);
+    memset(f0 + 16, 'A', 4096);
+
+    /* LZX Frame 1 (no E8 bit; continues frame 0 state): btype=3 (3b) | size=13 (24b) -> 0x6000, 0x01A0; R0..R2=1; payload */
+    uint8_t *f1 = f0 + f0_sz;
+    f1[0] = 0x00; f1[1] = 0x60; f1[2] = 0xA0; f1[3] = 0x01;
+    put_u32(f1 + 4, 1); put_u32(f1 + 8, 1); put_u32(f1 + 12, 1);
+    memcpy(f1 + 16, "<html></html>", 13);
+
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD wr = 0;
+    BOOL ok = hf != INVALID_HANDLE_VALUE && WriteFile(hf, buf, (DWORD)total, &wr, NULL) && wr == (DWORD)total;
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    free(buf);
+    return ok;
+}
+
 typedef struct {
     IInternetProtocolSink iface;
     IInternetProtocol *proto_for_sync_read;
@@ -490,6 +582,29 @@ static void test_itss(void)
     hr = IInternetProtocol_Start(proto, url, &sink.iface, &bi.iface, 0, 0);
     CHECK(hr == S_OK && sink.sync_cb == 13, "Start sync Read hr=0x%08lx sync_cb=%lu", (unsigned long)hr, (unsigned long)sink.sync_cb);
 
+    /* Multi-frame LZX section-1 extraction (reset_interval=2 frames, entry in frame 1) + malformed CHM rejection */
+    WCHAR lzxchm[MAX_PATH], badchm[MAX_PATH], lzxurl[MAX_PATH + 64], badurl[MAX_PATH + 64];
+    wsprintfW(lzxchm, L"%sw1385_lzx.chm", tmpdir);
+    wsprintfW(badchm, L"%sw1385_bad.chm", tmpdir);
+    CHECK(write_lzx_test_chm(lzxchm, FALSE), "write_lzx_test_chm valid");
+    CHECK(write_lzx_test_chm(badchm, TRUE), "write_lzx_test_chm malformed");
+    wsprintfW(lzxurl, L"its:%s::/lzx.html", lzxchm);
+    wsprintfW(badurl, L"its:%s::/lzx.html", badchm);
+
+    memset(&sink, 0, sizeof(sink)); sink.iface.lpVtbl = &g_sink_vtbl;
+    hr = IInternetProtocol_Start(proto, lzxurl, &sink.iface, &bi.iface, 0, 0);
+    CHECK(hr == S_OK && sink.got_result == 1 && sink.last_hr == S_OK, "Start LZX multi-frame hr=0x%08lx", (unsigned long)hr);
+    cb = 0;
+    CHECK(IInternetProtocol_Read(proto, rbuf, sizeof(rbuf), &cb) == S_OK && cb == 13 &&
+          memcmp(rbuf, "<html></html>", 13) == 0, "Read LZX multi-frame cb=%lu", (unsigned long)cb);
+
+    memset(&sink, 0, sizeof(sink)); sink.iface.lpVtbl = &g_sink_vtbl;
+    hr = IInternetProtocol_Start(proto, badurl, &sink.iface, &bi.iface, 0, 0);
+    CHECK(hr == STG_E_FILENOTFOUND && sink.got_result == 1 && sink.last_hr == STG_E_FILENOTFOUND,
+          "Start malformed CHM hr=0x%08lx", (unsigned long)hr);
+
+    DeleteFileW(lzxchm);
+    DeleteFileW(badchm);
     DeleteFileW(chmpath);
     IInternetProtocol_Release(proto);
 }

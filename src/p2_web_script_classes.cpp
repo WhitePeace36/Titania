@@ -4247,17 +4247,18 @@ public:
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
-        if (p->cArgs > 0) {
+        DISPPARAMS dp = *p;
+        if (dp.cArgs > 0) {
             size_t ab = 0;
-            if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
+            if (!dp.rgvarg || !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(dp.rgvarg, ab))
                 return E_INVALIDARG;
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         if (id == 0) {
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             VARIANT tmp; tt_VariantInit(&tmp);
-            HRESULT hr = Item(&p->rgvarg[0], res ? res : &tmp);
+            HRESULT hr = Item(&dp.rgvarg[0], res ? res : &tmp);
             if (!res) tt_VariantClear(&tmp);
             return hr;
         }
@@ -5153,7 +5154,7 @@ public:
 
         LONG show_style = 1;
         VARIANT sv;
-        if (deref_variant(WindowStyle, &sv) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(WindowStyle, &sv) < 0) return E_INVALIDARG;
         if (sv.vt == VT_ERROR) {
             if ((DWORD)sv.scode != 0x80020004u) return (HRESULT)0x80020005u /* DISP_E_TYPEMISMATCH */;
         } else if (sv.vt != VT_EMPTY) {
@@ -5162,13 +5163,19 @@ public:
 
         bool wait = false;
         VARIANT wv;
-        if (deref_variant(WaitOnReturn, &wv) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(WaitOnReturn, &wv) < 0) return E_INVALIDARG;
         if (wv.vt == VT_ERROR) {
             if ((DWORD)wv.scode != 0x80020004u) return (HRESULT)0x80020005u /* DISP_E_TYPEMISMATCH */;
         } else if (wv.vt != VT_EMPTY) {
             if (wv.vt == VT_BOOL) {
                 wait = (wv.boolVal != 0);
             } else {
+                if (wv.vt == VT_BSTR) {
+                    std::u16string tmp_w;
+                    if (!safe_read_wstr(wv.bstrVal, &tmp_w, true)) return E_INVALIDARG;
+                } else if (wv.vt == VT_DISPATCH && wv.pdispVal && !probe_com_vtable(wv.pdispVal, 7)) {
+                    return E_INVALIDARG;
+                }
                 VARIANT bv; tt_VariantInit(&bv);
                 if (tt_VariantChangeType(&bv, &wv, 0, VT_BOOL) < 0) return (HRESULT)0x80020005u;
                 wait = (bv.boolVal != 0);
@@ -5205,7 +5212,7 @@ public:
 
         LONG seconds = 0;
         VARIANT sv;
-        if (deref_variant(SecondsToWait, &sv) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(SecondsToWait, &sv) < 0) return E_INVALIDARG;
         if (sv.vt == VT_ERROR) {
             if ((DWORD)sv.scode != 0x80020004u) return (HRESULT)0x80020005u;
         } else if (sv.vt != VT_EMPTY) {
@@ -5214,7 +5221,7 @@ public:
 
         std::u16string title = u"Windows Script Host";
         VARIANT tv;
-        if (deref_variant(Title, &tv) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(Title, &tv) < 0) return E_INVALIDARG;
         if (tv.vt == VT_ERROR) {
             if ((DWORD)tv.scode != 0x80020004u) return (HRESULT)0x80020005u;
         } else if (tv.vt != VT_EMPTY) {
@@ -5223,7 +5230,7 @@ public:
 
         LONG mb_type = 0;
         VARIANT mv;
-        if (deref_variant(Type, &mv) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(Type, &mv) < 0) return E_INVALIDARG;
         if (mv.vt == VT_ERROR) {
             if ((DWORD)mv.scode != 0x80020004u) return (HRESULT)0x80020005u;
         } else if (mv.vt != VT_EMPTY) {
@@ -5389,7 +5396,7 @@ public:
 
         DWORD reg_type = 1; /* REG_SZ (Win11 default even for numeric Value) */
         VARIANT tv;
-        if (deref_variant(Type, &tv) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(Type, &tv) < 0) return E_INVALIDARG;
         if (tv.vt == VT_ERROR && (DWORD)tv.scode == 0x80020004u) {
             reg_type = 1;
         } else if (tv.vt == VT_BSTR) {
@@ -32997,8 +33004,21 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     uint32_t chunk_sz = u32((size_t)sec1_off + 16);
     if (dir_hdr_len < 84 || dir_hdr_len > sec1_len || chunk_sz < 64 || chunk_sz > 65536) return false;
 
-    struct ChmEntry { std::string name; uint64_t sec, off, sz; };
-    std::vector<ChmEntry> entries;
+    struct ChmEntry { bool found = false; uint64_t sec = 0, off = 0, sz = 0; };
+    ChmEntry ent, cd_e, ct_e, rt_e;
+    static const char kCtrlName[] = "::DataSpace/Storage/MSCompressed/ControlData";
+    static const char kContName[] = "::DataSpace/Storage/MSCompressed/Content";
+    static const char kRstName[]  = "::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable";
+    auto ieq_bytes = [](const uint8_t *p, size_t n, const char *s, size_t sn) -> bool {
+        if (n != sn) return false;
+        for (size_t k = 0; k < n; k++) {
+            unsigned char a = p[k], b = (unsigned char)s[k];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) return false;
+        }
+        return true;
+    };
     uint64_t chunks_avail = (sec1_len - dir_hdr_len) / chunk_sz;
     auto encint = [](const uint8_t *p, const uint8_t *end, uint64_t *val) -> const uint8_t * {
         uint64_t v = 0;
@@ -33021,49 +33041,36 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
             uint64_t nlen = 0, sec = 0, off = 0, sz = 0;
             p = encint(p, end, &nlen);
             if (!p || nlen > (uint64_t)(end - p)) break;
-            std::string nm(reinterpret_cast<const char *>(p), (size_t)nlen);
+            const uint8_t *np = p;
             p += (size_t)nlen;
             p = encint(p, end, &sec); if (!p) break;
             p = encint(p, end, &off); if (!p) break;
             p = encint(p, end, &sz);  if (!p) break;
-            entries.push_back({ std::move(nm), sec, off, sz });
+            if (!ent.found && ieq_bytes(np, (size_t)nlen, norm_obj.data(), norm_obj.size()))
+                ent = { true, sec, off, sz };
+            else if (!cd_e.found && ieq_bytes(np, (size_t)nlen, kCtrlName, sizeof(kCtrlName) - 1))
+                cd_e = { true, sec, off, sz };
+            else if (!ct_e.found && ieq_bytes(np, (size_t)nlen, kContName, sizeof(kContName) - 1))
+                ct_e = { true, sec, off, sz };
+            else if (!rt_e.found && ieq_bytes(np, (size_t)nlen, kRstName, sizeof(kRstName) - 1))
+                rt_e = { true, sec, off, sz };
         }
     }
 
-    auto find_entry = [&](const std::string &target) -> const ChmEntry * {
-        for (const auto &e : entries) {
-            if (e.name.size() != target.size()) continue;
-            bool eq = true;
-            for (size_t k = 0; k < target.size(); k++) {
-                char a = e.name[k], b = target[k];
-                if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-                if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-                if (a != b) { eq = false; break; }
-            }
-            if (eq) return &e;
-        }
-        return nullptr;
-    };
-
-    const ChmEntry *ent = find_entry(norm_obj);
-    if (!ent) return false;
-    if (ent->sz > kMaxXmlBytes) return false;
-    if (ent->sec == 0) {
-        if (ent->off > file.size() - content_off || ent->sz > file.size() - content_off - ent->off) return false;
-        const uint8_t *src = file.data() + content_off + ent->off;
-        out->assign(src, src + ent->sz);
+    if (!ent.found || ent.sz > kMaxXmlBytes) return false;
+    if (ent.sec == 0) {
+        if (ent.off > file.size() - content_off || ent.sz > file.size() - content_off - ent.off) return false;
+        const uint8_t *src = file.data() + content_off + ent.off;
+        out->assign(src, src + ent.sz);
         return true;
     }
-    if (ent->sec != 1) return false;
+    if (ent.sec != 1) return false;
 
-    const ChmEntry *cd_e = find_entry("::DataSpace/Storage/MSCompressed/ControlData");
-    const ChmEntry *ct_e = find_entry("::DataSpace/Storage/MSCompressed/Content");
-    const ChmEntry *rt_e = find_entry("::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable");
-    if (!cd_e || !ct_e || !rt_e || cd_e->sec != 0 || ct_e->sec != 0 || rt_e->sec != 0) return false;
-    auto sec0_slice = [&](const ChmEntry *e, const uint8_t **ptr, size_t *len) -> bool {
-        if (e->off > file.size() - content_off || e->sz > file.size() - content_off - e->off) return false;
-        *ptr = file.data() + content_off + e->off;
-        *len = (size_t)e->sz;
+    if (!cd_e.found || !ct_e.found || !rt_e.found || cd_e.sec != 0 || ct_e.sec != 0 || rt_e.sec != 0) return false;
+    auto sec0_slice = [&](const ChmEntry &e, const uint8_t **ptr, size_t *len) -> bool {
+        if (e.off > file.size() - content_off || e.sz > file.size() - content_off - e.off) return false;
+        *ptr = file.data() + content_off + e.off;
+        *len = (size_t)e.sz;
         return true;
     };
     const uint8_t *cd_p = nullptr, *ct_p = nullptr, *rt_p = nullptr;
@@ -33072,10 +33079,12 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
         return false;
     if (cd_n < 24 || memcmp(cd_p + 4, "LZXC", 4) != 0 || rt_n < 40) return false;
 
-    uint32_t lzx_ver = 0, win_sz = 0;
+    uint32_t lzx_ver = 0, reset_int = 0, win_sz = 0;
     memcpy(&lzx_ver, cd_p + 8, 4);
+    memcpy(&reset_int, cd_p + 12, 4);
     memcpy(&win_sz, cd_p + 16, 4);
     uint64_t win_bytes = (lzx_ver == 2) ? (uint64_t)win_sz * 32768u : (uint64_t)win_sz;
+    uint64_t reset_bytes = (lzx_ver == 2) ? (uint64_t)reset_int * 32768u : (uint64_t)reset_int;
     int win_bits = 15;
     while (win_bits < 21 && (1ull << win_bits) < win_bytes) win_bits++;
 
@@ -33086,22 +33095,27 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     memcpy(&rt_off, rt_p + 12, 4);
     memcpy(&uncomp_len, rt_p + 16, 8);
     memcpy(&frame_len, rt_p + 32, 8);
-    if (rt_esz != 8 || frame_len == 0 || frame_len > 32768 || rt_off > rt_n) return false;
-    if (ent->off > uncomp_len || ent->sz > uncomp_len - ent->off) return false;
-    if (ent->sz == 0) { out->clear(); return true; }
+    if (rt_esz != 8 || frame_len < 4096 || frame_len > 32768 || rt_off > rt_n) return false;
+    if (reset_bytes < frame_len || (reset_bytes % frame_len) != 0) return false;
+    if (ent.off > uncomp_len || ent.sz > uncomp_len - ent.off) return false;
+    if (ent.sz == 0) { out->clear(); return true; }
 
-    /* Decompress reset-aligned frame(s) covering [ent->off, ent->off + ent->sz) via tt_lzx */
-    uint64_t start_frame = ent->off / frame_len;
-    uint64_t end_frame = (ent->off + ent->sz - 1) / frame_len;
+    /* Decode from reset-interval boundary, preserving tt_lzx state across frames within each interval */
+    uint64_t reset_frames = reset_bytes / frame_len;
+    uint64_t start_frame = ent.off / frame_len;
+    uint64_t end_frame = (ent.off + ent.sz - 1) / frame_len;
+    uint64_t aligned_start = start_frame - (start_frame % reset_frames);
     if (rt_cnt == 0 || end_frame >= rt_cnt || rt_off + (uint64_t)rt_cnt * 8 > rt_n) return false;
+    if (end_frame - aligned_start >= 4096) return false;
     out->clear();
-    out->reserve((size_t)ent->sz);
+    out->reserve((size_t)ent.sz);
     uint8_t fbuf[32768];
-    for (uint64_t fi = start_frame; fi <= end_frame; fi++) {
+    tt_lzx lzx;
+    for (uint64_t fi = aligned_start; fi <= end_frame; fi++) {
         uint64_t comp_off = 0;
         memcpy(&comp_off, rt_p + rt_off + fi * 8, 8);
         if (comp_off >= ct_n) return false;
-        size_t comp_len = (fi + 1 < rt_cnt) ? 0 : (ct_n - (size_t)comp_off);
+        size_t comp_len = ct_n - (size_t)comp_off;
         if (fi + 1 < rt_cnt) {
             uint64_t next_off = 0;
             memcpy(&next_off, rt_p + rt_off + (fi + 1) * 8, 8);
@@ -33110,13 +33124,15 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
         }
         uint64_t frame_pos = fi * frame_len;
         size_t ulen = (size_t)std::min<uint64_t>(frame_len, uncomp_len - frame_pos);
-        tt_lzx lzx;
-        if (!lzx.init(win_bits) || !lzx.frame(ct_p + comp_off, comp_len, fbuf, ulen)) return false;
-        size_t slice_lo = (ent->off > frame_pos) ? (size_t)(ent->off - frame_pos) : 0;
-        size_t slice_hi = (size_t)std::min<uint64_t>(ulen, ent->off + ent->sz - frame_pos);
-        out->insert(out->end(), fbuf + slice_lo, fbuf + slice_hi);
+        if ((fi % reset_frames) == 0 && !lzx.init(win_bits)) return false;
+        if (!lzx.frame(ct_p + comp_off, comp_len, fbuf, ulen)) return false;
+        if (fi >= start_frame) {
+            size_t slice_lo = (ent.off > frame_pos) ? (size_t)(ent.off - frame_pos) : 0;
+            size_t slice_hi = (size_t)std::min<uint64_t>(ulen, ent.off + ent.sz - frame_pos);
+            out->insert(out->end(), fbuf + slice_lo, fbuf + slice_hi);
+        }
     }
-    return out->size() == (size_t)ent->sz;
+    return out->size() == (size_t)ent.sz;
 }
 
 class ITSProtocolObj final : public IInternetProtocol_ {
@@ -33218,16 +33234,19 @@ public:
         size_t after = 0;
         if (its_skip_schema(url, &after) < 0) return INET_E_DEFAULT_ACTION_;
 
-        if (pOIBindInfo && probe_com_ptr(pOIBindInfo)) {
+        if (pOIBindInfo && probe_com_vtable(pOIBindInfo, 4)) {
             auto *bi = static_cast<IInternetBindInfo_ITSS_ *>(pOIBindInfo);
             DWORD bindf = 0;
-            uint8_t info_buf[128] = {};
+            alignas(8) uint8_t info_buf[128] = {};
             ULONG cb = TT_64 ? 128 : 84;
             memcpy(info_buf, &cb, sizeof(cb));
-            bi->GetBindInfo(&bindf, info_buf);
+            if (bi->GetBindInfo(&bindf, info_buf) >= 0) {
+                if (auto rbi = lookup_fn<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                    rbi(info_buf);
+            }
         }
 
-        IInternetProtocolSink_ITSS_ *sink = (pOIProtSink && probe_com_ptr(pOIProtSink))
+        IInternetProtocolSink_ITSS_ *sink = (pOIProtSink && probe_com_vtable(pOIProtSink, 7))
             ? static_cast<IInternetProtocolSink_ITSS_ *>(pOIProtSink) : nullptr;
         size_t sep = url.find(u"::", after);
         if (sep == std::u16string::npos) {
