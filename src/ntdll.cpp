@@ -19,6 +19,7 @@
 #include "proclist.h"
 #include "nt_io.h"
 #include "nt_internal.h"
+#include "util/dos_wild.h"
 #include "fingerprint.h"
 #include "hid.h"
 #include "nls.h"
@@ -66,6 +67,7 @@ extern bool tt_pipe_dir_no_slash_has(const tt_object *o);
 extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
 extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *is_dir);
+namespace tt_k32 { extern uint64_t vm_free_bytes; }
 namespace {
 
 typedef LONG NTSTATUS_;
@@ -334,6 +336,8 @@ file_info stat_handle(HANDLE h)
     if (o->u.file.fd >= 0 ? tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &fi.st, &fi.birth) == 0
                           : (fp && tt_stat_birth(AT_FDCWD, fp, 0, &fi.st, &fi.birth) == 0)) fi.ok = true;
     fi.reparse = fi.ok && o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &fi.st) : 0;   /* the link itself */
+    if (fi.ok && !fi.reparse && ::tt_reparse_custom_get(fi.st.st_dev, fi.st.st_ino, nullptr))
+        fi.reparse = 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
     if (fp) fi.path = fp.get();
     return fi;
 }
@@ -386,67 +390,7 @@ bool wild_match(const std::u16string &mask, const std::string &name)
 {
     if (mask.empty() || mask == u"*") return true;
     std::u16string wn = wide(name);
-    size_t n = wn.size();
-    /* Windows special-cases ".." as "." for DOS wildcard matching */
-    if (n == 2 && wn[0] == u'.' && wn[1] == u'.') n = 1;
-    int last_dot = -1;
-    for (size_t i = 0; i < n; i++) if (wn[i] == u'.') last_dot = (int)i;
-    bool leading_dots_only = (last_dot >= 0);
-    for (int k = 0; k < last_dot; k++) if (wn[(size_t)k] != u'.') { leading_dots_only = false; break; }
-    /* O(N*M) iterative DP for Windows FsRtlIsNameInExpression DOS wildcards (*, ?, <, >, ") */
-    size_t last_non_gt = mask.size();
-    while (last_non_gt > 0 && mask[last_non_gt - 1] == u'>') last_non_gt--;
-    std::vector<uint8_t> cur(n + 1, 0), nxt(n + 1, 0);
-    cur[0] = 1;
-    for (size_t j = 0; j < mask.size(); j++) {
-        char16_t mc = mask[j];
-        std::fill(nxt.begin(), nxt.end(), 0);
-        if (mc == u'*') {
-            bool seen = false;
-            for (size_t i = 0; i <= n; i++) {
-                if (cur[i]) seen = true;
-                if (seen) nxt[i] = 1;
-            }
-        } else if (mc == u'<') {
-            bool trailing_dos_dot = true;
-            for (size_t k = j + 1; k < mask.size(); k++) if (mask[k] != u'"') { trailing_dos_dot = false; break; }
-            bool match_all = (j == 0) && leading_dots_only && trailing_dos_dot;
-            bool seen = false;
-            for (size_t i = 0; i <= n; i++) {
-                if (cur[i]) seen = true;
-                if (seen) nxt[i] = 1;
-                if (!match_all && last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
-            }
-        } else if (mc == u'?') {
-            for (size_t i = 0; i < n; i++) if (cur[i]) nxt[i + 1] = 1;
-        } else if (mc == u'>') {
-            for (size_t i = 0; i <= n; i++) {
-                if (!cur[i]) continue;
-                if (i == n) nxt[n] = 1;
-                else if (wn[i] == u'.') {
-                    if (j >= last_non_gt) {
-                        if (i + 1 == n) nxt[n] = 1;
-                    } else {
-                        nxt[i] = 1;
-                    }
-                } else {
-                    nxt[i + 1] = 1;
-                }
-            }
-        } else if (mc == u'"') {
-            for (size_t i = 0; i <= n; i++) {
-                if (!cur[i]) continue;
-                if (i == n) nxt[n] = 1;
-                else if (wn[i] == u'.') nxt[i + 1] = 1;
-            }
-        } else {
-            WCHAR cu = tt_upcase16_hot((WCHAR)mc);
-            for (size_t i = 0; i < n; i++)
-                if (cur[i] && tt_upcase16_hot((WCHAR)wn[i]) == cu) nxt[i + 1] = 1;
-        }
-        cur.swap(nxt);
-    }
-    return cur[n] != 0;
+    return tt_dos_wild_match((const WCHAR *)mask.data(), mask.size(), (const WCHAR *)wn.data(), wn.size(), true, true);
 }
 
 /* ---- registry paths ---- */
@@ -1447,7 +1391,12 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     case 4: if (!need(40)) return io->Status; if (is_pipe) fill_pipe_basic((FBASIC *)b); else { fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; } break;
     case 5: if (!need(24)) return io->Status; if (is_pipe) fill_pipe_std((FSTANDARD *)b); else fill_standard(fi.st, tt_share_delete_pending(o.get(), fi.st.st_nlink), (FSTANDARD *)b); break;
     case 6: if (!need(8)) return io->Status; *(uint64_t *)b = is_pipe ? 0 : fi.st.st_ino; break;        /* FileInternalInformation */
-    case 7: if (!need(4)) return io->Status; *(ULONG *)b = 0; break;                                    /* FileEaInformation */
+    case 7: {                                                                                           /* FileEaInformation */
+        if (!need(4)) return io->Status;
+        extern ULONG tt_ea_size_for_fd(int fd);
+        *(ULONG *)b = (!is_pipe && o->u.file.fd >= 0) ? tt_ea_size_for_fd(o->u.file.fd) : 0;
+        break;
+    }
     case 8: if (!need(4)) return io->Status; *(ULONG *)b = handle_granted_access(h, o.get()); break;    /* FileAccessInformation */
     case 9: case 48: {                                                                                  /* FileNameInformation / NormalizedName */
         ULONG w; NTSTATUS_ s = put_name(rel, b + 4, len - 4, (ULONG *)b, &w);
@@ -1598,7 +1547,9 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         *(int64_t *)(b + 40) = (int64_t)((fi.st.st_size + 4095) & ~4095LL);
         *(int64_t *)(b + 48) = (int64_t)fi.st.st_size;
         *(ULONG *)(b + 56) = bi.Attributes | fi.reparse;
-        *(ULONG *)(b + 60) = fi.reparse ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0;
+        ULONG stag = fi.reparse ? tt_file_link_tag(o.get()) : S_ISSOCK(fi.st.st_mode) ? 0x80000023u : 0;
+        if (!stag) ::tt_reparse_custom_get(fi.st.st_dev, fi.st.st_ino, &stag);
+        *(ULONG *)(b + 60) = stag;
         *(ULONG *)(b + 64) = fi.st.st_nlink ? nt_links(fi.st) : 1u;
         *(ULONG *)(b + 68) = handle_granted_access(h, o.get());
         break;
@@ -2193,8 +2144,10 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 struct stat st; struct timespec birth;
                 if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
                 ULONG rp = 0, tag = 0;   /* a directory, dangling or Windows-made symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
+                extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
                 if (S_ISLNK(st.st_mode)) { struct stat ls = st; struct timespec lbirth = birth; rp = tt_link_reparse(full.c_str(), &ls, tt_link_kind(full.c_str(), &st, &birth), &st, &tag); if (rp) birth = lbirth; }
                 else if (S_ISSOCK(st.st_mode)) { rp = 0x400u; tag = 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */; }
+                else if (tt_reparse_custom_get(st.st_dev, st.st_ino, &tag)) { rp = 0x400u; }
                 if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
                 FBASIC bi; fill_basic(st, birth, full, &bi);
                 *(ULONG *)(e + 4) = 0;
@@ -2203,7 +2156,14 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
                 *(ULONG *)(e + 56) = bi.Attributes | rp;
                 *(ULONG *)(e + 60) = nbytes;
-                if (rp && cls != 1) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = tag;   /* EaSize (60: ReparsePointTag): the reparse tag */
+                if (cls != 1) {
+                    if (rp) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = tag;   /* EaSize (60: ReparsePointTag): the reparse tag */
+                    if (!rp || cls == 60) {
+                        extern ULONG tt_ea_size_for_path(const char *path, const struct stat &st);
+                        ULONG ea_sz = tt_ea_size_for_path(full.c_str(), st);
+                        if (ea_sz) *(ULONG *)(e + 64) = ea_sz;
+                    }
+                }
                 if (cls == 3 || cls == 37) {
                     std::string sn = make_short_name(name);
                     if (!sn.empty() && sn.size() <= 12) {
@@ -2527,15 +2487,15 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         /*  64 */  1,  8,  5,  0,  0, 17,  9,  0, 14,  1,  0,  0,  1,  1,  0, 31,
         /*  80 */  3,  6,  0,  1,  0,  0,  6,  3,  1,  0,  1, 24,  3,  0,  0, 16,
         /*  96 */ 12,  0, 10, 10,  3, 31,  1,  1,  0,  1, 31,  2, 10, 31,  0,  0,
-        /* 112 */ 10, 31,  6,  6, 10,  3,  3,  6,  6,  2,  3,  3, 31,  0,  3,  0,
+        /* 112 */ 10, 31,  1,  6, 10,  3,  3,  6,  6,  2,  3,  3, 31,  0,  3,  0,
         /* 128 */ 20,  0,  0,  0,  0, 18,  3,  6,  3,  3, 11, 31,  1,  3,  0, 23,
-        /* 144 */  5,  1,  0,  3,  3,  1, 31,  8,  0,  6,  6,  0,  3,  6,  8,  1,
+        /* 144 */  5,  1,  0,  3,  3,  1, 31,  8,  0,  6,  1,  0,  3,  6,  8,  1,
         /* 160 */ 14,  0, 15,  1,  1,  1,  6, 15,  0, 31,  0, 23,  3, 30, 31, 14,
         /* 176 */  0,  0, 14, 31,  2, 14,  3, 21,  3, 29, 31,  0, 21,  3, 31,  0,
         /* 192 */  6, 10, 21,  6, 27,  6, 16, 31, 10,  8,  1,  0,  0,  0,  1,  9,
         /* 208 */ 31, 15,  2,  2,  0,  8, 18, 19,  3,  0,  0,  0,  0,  9,  2,  0,
         /* 224 */  0,  0,  0,  3, 22, 22, 14,  2, 17,  0,  3, 15, 17, 17,  2,  2,
-        /* 240 */  2,  3,  0,  6, 20,  0,  0, 19,  0,  0,  6,  0,  5,  6,  2,  0,
+        /* 240 */  2,  3,  0,  6, 20,  0,  0, 19,  0,  0,  1,  0,  5,  6,  2,  0,
     };
 #else
     static const uint8_t qsi_tbl[256] = {
@@ -2548,7 +2508,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         /*  96 */ 12,  2, 31, 31,  3, 31,  1,  1,  2,  1,  2,  2, 10,  2,  2,  2,
         /* 112 */  2, 31,  2,  6,  2,  2,  2,  6,  6,  2,  3,  4, 31,  2,  2,  2,
         /* 128 */  2,  2,  2,  2,  2,  2, 31,  2,  2,  2, 11, 31,  1,  4,  2,  2,
-        /* 144 */  2,  1,  2,  2,  2,  1,  2,  2,  2,  2,  6,  2,  2,  7,  2,  1,
+        /* 144 */  2,  1,  2,  2,  2,  1,  2,  2,  2,  2,  1,  2,  2,  7,  2,  1,
         /* 160 */  2,  2,  2,  1,  1,  2,  6,  2,  2,  2,  2,  2,  3,  2, 31,  2,
         /* 176 */  2,  2,  2,  2,  2,  2,  3,  2,  3, 29,  2,  2, 31,  3,  2,  2,
         /* 192 */  6,  2,  2,  2, 27,  8, 16,  2,  2,  8,  2,  2,  2,  2,  1,  9,
@@ -2651,7 +2611,6 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (buf && len >= 16u) memset(buf, 0, 16);
             set_rl(128u); return ST_INFO_LENGTH_MISMATCH;
         case 6: case 7:
-            if (TT_64 && cls == 114 && len > 64u) { set_rl(64u); return ST_INFO_LENGTH_MISMATCH; }
             if (len < 16u || !buf) { set_rl(16u); return ST_INFO_LENGTH_MISMATCH; }
             memset(buf, 0, 16); set_rl(16u); return ST_SUCCESS;
         case 8: if (len < 4u || !buf) { set_rl(4u); return ST_INFO_LENGTH_MISMATCH; } memset(buf, 0, 4); set_rl(4u); return ST_SUCCESS;
@@ -2734,7 +2693,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
     switch (cls) {
-    case 0: {   /* SystemBasicInformation */
+    case 0: case 114: {   /* SystemBasicInformation / SystemNativeBasicInformation (x64) */
         struct SBI { ULONG Reserved, TimerResolution, PageSize, NumberOfPhysicalPages, LowestPhysicalPageNumber,
                      HighestPhysicalPageNumber, AllocationGranularity; ULONG_PTR MinimumUserModeAddress, MaximumUserModeAddress,
                      ActiveProcessorsAffinityMask; char NumberOfProcessors; };
@@ -3440,6 +3399,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         if (expect) pre = ST_INFO_LENGTH_MISMATCH;
     }
+    /* Win11 x64 checks ProcessDebugObjectHandle 4-byte alignment on non-zero length before probing ReturnLength. */
+    if (TT_64 && cls == 30 && len > 0 && buf && ((uintptr_t)buf & 3u)) return (NTSTATUS_)0x80000002u;
     /* ReturnLength is probed first, but a 32-bit process's WoW64 refuses the wrong size of the PROCESS_BASIC_INFORMATION
      * it converts before it (Windows 26100 x86: STATUS_INFO_LENGTH_MISMATCH, also with bad pointers) */
     if (probe_guest && ret && (TT_64 || cls != 0 || pre != ST_INFO_LENGTH_MISMATCH)) {
@@ -3616,7 +3577,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             int n = tt_ncpus();
             o.AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         }
-        o.BasePriority = 8;
+        extern LONG tt_process_get_base_priority(void);
+        o.BasePriority = tt_process_get_base_priority();
         o.UniqueProcessId = (ULONG_PTR)getpid(); o.InheritedFromUniqueProcessId = (ULONG_PTR)tt_parent_pid();
         if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
             DWORD pid, ppid, status;
@@ -3721,6 +3683,14 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                 else if (sscanf(line, "VmData: %llu kB", &kb) == 1) vm_data = kb * 1024ull;
             }
             fclose(f);
+        }
+        if (pid == (DWORD)getpid()) {
+            uint64_t pool_free = __atomic_load_n(&tt_k32::vm_free_bytes, __ATOMIC_RELAXED);
+            if (vm_size > pool_free) vm_size -= pool_free;
+            static unsigned long long self_vm_peak = 0;
+            unsigned long long cur_peak = __atomic_load_n(&self_vm_peak, __ATOMIC_RELAXED);
+            while (vm_size > cur_peak && !__atomic_compare_exchange_n(&self_vm_peak, &cur_peak, vm_size, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            vm_peak = vm_size > cur_peak ? vm_size : cur_peak;
         }
         VMC_EX2 o = {};
         o.VirtualSize = (SIZE_T)vm_size;
@@ -4242,7 +4212,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
      * 15=HND_48(42), 16=CLS15, 17=CLS67, 18=OK_ALL(53x86), 19=SPECIAL. */
 #if TT_64
     static const uint8_t sip_tbl[121] = {
-        /*   0 */  0,  2,  0,  0,  0,  4,  3,  0,  2,  2,  7,  7,  1,  7,  0, 16,
+        /*   0 */  0,  2,  0,  0,  0,  1,  3,  0,  2,  1,  7,  7,  1,  7,  0, 16,
         /*  16 */  8,  6,  1,  5,  0,  1,  1,  2,  5,  6,  0,  0,  0,  1,  0,  1,
         /*  32 */ 13,  1,  1,  4,  0,  0,  0,  1,  1,  1, 15,  0,  0,  4,  3,  0,
         /*  48 */  3,  2,  0,  0,  1,  4,  3,  0, 19,  2,  0,  3,  0,  0,  2,  2,
@@ -4253,7 +4223,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     };
 #else
     static const uint8_t sip_tbl[121] = {
-        /*   0 */  0,  2,  0,  0,  0,  4,  3,  0,  5,  2,  7,  7,  1,  7,  0, 16,
+        /*   0 */  0,  2,  0,  0,  0,  1,  3,  0,  5,  1,  7,  7,  1,  7,  0, 16,
         /*  16 */  8, 19,  1,  5,  0,  1,  1,  2,  5,  6,  0,  0,  0,  1,  0,  1,
         /*  32 */ 13,  1,  1, 19,  0,  0,  0,  1,  1,  1, 15,  0,  0,  4,  3,  0,
         /*  48 */  3,  4,  0,  0,  1, 18,  3,  0,  0,  0,  0,  3,  0,  0,  2,  2,
@@ -4315,6 +4285,8 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     }
     extern bool tt_privilege_enabled(DWORD luid);
     switch (cls) {
+    case 5: if (len != 4) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
+    case 9: if (len != 2u * sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
     case 18: if (len != 2) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
     case 21:
         if (!TT_64 && !buf && len == 0) return ST_ACCESS_VIOLATION;
@@ -4342,7 +4314,8 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
         if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
-    /* Win11 checks privilege / value / self-only before handle resolution on cls 21(x86), 29, 34, 39 */
+    /* Win11 checks privilege / value / self-only before handle resolution on cls 5, 21(x86), 29, 34, 39 */
+    if (cls == 5) { LONG bp = 0; memcpy(&bp, buf, 4); if (bp <= 0 || bp > 31) return ST_INVALID_PARAMETER; }
     if (cls == 29 && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     if (cls == 34 && (TT_64 || h != (HANDLE)(LONG_PTR)-1)) return ST_INVALID_PARAMETER;
     if (cls == 39) { ULONG pv = 0; memcpy(&pv, buf, 4); if (pv == 0 || pv > 5) return ST_INVALID_PARAMETER; }
@@ -4368,6 +4341,18 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     };
     ULONG v;
     switch (cls) {
+    case 5: {   /* ProcessBasePriority: 1..31; realtime band (>= 16) requires SeIncreaseBasePriorityPrivilege */
+        LONG bp = 0; memcpy(&bp, buf, 4);
+        if (bp >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+        extern void tt_process_set_base_priority(LONG bp);
+        if (self_process(h)) tt_process_set_base_priority(bp);
+        return ST_SUCCESS;
+    }
+    case 9: {   /* ProcessAccessToken: PROCESS_ACCESS_TOKEN { HANDLE Token; HANDLE Thread; } */
+        HANDLE tok = NULL; memcpy(&tok, buf, sizeof tok);
+        extern NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h);
+        return (NTSTATUS_)tt_sec_set_process_token(h, tok);
+    }
     case 18: case 21: case 22: case 33:   /* priority class, affinity, priority boost, I/O priority (process_thread.cpp) */
         return tt_process_sched_info(true, h, cls, buf, len, NULL);
     case 12: {   /* ProcessDefaultHardErrorMode: the process's error mode (SetErrorMode), SEM_FAILCRITICALERRORS inverted as
@@ -4758,13 +4743,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (!remote) {
             int inc = t->priority;
             o->BasePriority = inc == 15 ? 16 : inc == -15 ? -16 : inc;
-            FN(gti, "kernel32", GetThreadInformation, BOOL (WINAPI *GetThreadInformation_t)(HANDLE, int, void *, DWORD));
-            ULONG abs_prio = 0;
-            if (gti && probe_guest) {   /* (internal callers may run on a thread without a TEB: no last error there) */
-                DWORD saved = tt_get_last_error();
-                if (gti(h, 1 /* ThreadAbsoluteCpuPriority */, &abs_prio, 4)) o->Priority = (LONG)abs_prio;
-                tt_set_last_error(saved);
-            }
+            extern LONG tt_thread_get_nt_priority(tt_thread *t);
+            o->Priority = tt_thread_get_nt_priority(t);
         }
         return ST_SUCCESS;
     }
@@ -5096,7 +5076,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     if (cls == 18) { extern bool tt_privilege_enabled(DWORD luid); if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; }
     if (cls == 24) { ULONG v = 0; memcpy(&v, buf, 4); if (v == 0 || v > 5) return ST_INVALID_PARAMETER; }
     if (cls == 25) { LONG v = 0; memcpy(&v, buf, 4); if (v <= 0 || v > 31) return ST_INVALID_PARAMETER; }
-    if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); if (!m || ((uint32_t)m != ~0u && tt_ncpus() < 32 && (m & ~(((ULONG_PTR)1 << tt_ncpus()) - 1)))) return ST_INVALID_PARAMETER; }
+    if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); ULONG_PTR sysm = tt_ncpus() < 32 ? (((ULONG_PTR)1 << tt_ncpus()) - 1) : ~(ULONG_PTR)0; if (!(m & sysm)) return ST_INVALID_PARAMETER; }
     tt::Ref href;
     tt_thread *t = NULL;
     if (h == (HANDLE)(LONG_PTR)-2) {
@@ -5174,6 +5154,8 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (p <= 0 || p > 31) return ST_INVALID_PARAMETER;
         extern bool tt_privilege_enabled(DWORD luid);
         if (p >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+        extern void tt_thread_set_nt_priority(tt_thread *t, LONG p);
+        tt_thread_set_nt_priority(t, p);
         return ST_SUCCESS;
     }
     case 18: {   /* ThreadBreakOnTermination: requires SeDebugPrivilege */

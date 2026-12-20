@@ -5119,3 +5119,16 @@ src/marshal.cpp           ^wave_1306_urlmon_closure\b
 # wave_1308: Win11 26100 DirectDraw conformance burn-down
 tests/wave_1308_ddraw_conformance.c ^wave_1308_ddraw_conformance\b
 src/ddraw.cpp             ^(ddraw|wave_909|wave_996|wave_1164_p1_p2_final_tail|wave_1180_s98_winrt_storage_d3d|wave_1223_wineism_ui_com|wave_1300_track4_audit|wave_1308_ddraw_conformance)\b
+src/util/dos_wild.h       ^(ntdll|files|rtl|wave_1307_ntdll_conformance)\b
+tests/wave_1307_ntdll_conformance.c ^wave_1307_ntdll_conformance\b
+src/formatmsg.cpp         ^wave_1307_ntdll_conformance\b
+src/threadpool.cpp        ^wave_1307_ntdll_conformance\b
+src/rtl_env.cpp           ^wave_1307_ntdll_conformance\b
+src/process_env.cpp       ^wave_1307_ntdll_conformance\b
+src/registry.cpp          ^wave_1307_ntdll_conformance\b
+src/ntdll_rtl_ext.cpp     ^wave_1307_ntdll_conformance\b
+src/ntdll_syscalls_ext.cpp ^wave_1307_ntdll_conformance\b
+src/security.cpp          ^wave_1307_ntdll_conformance\b
+src/debugapi.cpp          ^wave_1307_ntdll_conformance\b
+src/powrprof.cpp          ^wave_1307_ntdll_conformance\b
+src/kernel32_sysinfo.cpp  ^wave_1307_ntdll_conformance\b

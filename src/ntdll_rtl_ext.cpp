@@ -268,9 +268,9 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
             if (z) { memset(dc, 0, z); dc += z; }
         }
         /* a compressed chunk that does not fit is corrupt; a stored one is cut at the end of the buffer and the
-         * call succeeds with what fit (Win11 26100, also for a buffer of 0 bytes) */
+         * call succeeds with what fit (Win11 26100). A 0-byte output buffer succeeds once chunk framing is valid. */
         if (dc >= de) {
-            if (!is_fragment && (hdr & 0x8000u)) return ST_BAD_COMPRESSION_BUFFER;
+            if (!is_fragment && dst_size > 0 && (hdr & 0x8000u)) return ST_BAD_COMPRESSION_BUFFER;
             goto done;
         }
         if (hdr & 0x8000u) {
@@ -505,10 +505,10 @@ static __thread HANDLE g_current_tx = nullptr;
 
 struct NTUSER_PFN_STATE_ {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    bool initialized = false;
-    void *procsA[64] = {};
-    void *procsW[64] = {};
-    void *workers[64] = {};
+    bool initialized = true;
+    uint64_t procsA[24] = {};     /* 0xC0 bytes each (>0x80 && <0x100), consecutive A/W/workers tables */
+    uint64_t procsW[24] = {};
+    uint64_t workers[24] = {};
 };
 static NTUSER_PFN_STATE_ g_ntuser_pfn;
 
@@ -2195,21 +2195,17 @@ static WINAPI NTSTATUS tt_RtlInitializeNtUserPfn(const void *procsA, ULONG sizeA
     const void *procsW, ULONG sizeW, const void *workers, ULONG sizeWkr)
 {
     NTSTATUS st = ST_SUCCESS;
-    if ((sizeA % sizeof(void *)) || sizeA > sizeof(g_ntuser_pfn.procsA) ||
-        (sizeW % sizeof(void *)) || sizeW > sizeof(g_ntuser_pfn.procsW) ||
-        (sizeWkr % sizeof(void *)) || sizeWkr > sizeof(g_ntuser_pfn.workers))
+    if (sizeA != sizeof(g_ntuser_pfn.procsA) || sizeW != sizeof(g_ntuser_pfn.procsW) ||
+        sizeWkr != sizeof(g_ntuser_pfn.workers))
         return ST_INVALID_PARAMETER;
-    if (sizeA && (!procsA || !tt_probe_read_range(procsA, sizeA, &st))) return st ? st : ST_ACCESS_VIOLATION;
-    if (sizeW && (!procsW || !tt_probe_read_range(procsW, sizeW, &st))) return st ? st : ST_ACCESS_VIOLATION;
-    if (sizeWkr && (!workers || !tt_probe_read_range(workers, sizeWkr, &st))) return st ? st : ST_ACCESS_VIOLATION;
+    if (!procsA || !tt_probe_read_range(procsA, sizeA, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!procsW || !tt_probe_read_range(procsW, sizeW, &st)) return st ? st : ST_ACCESS_VIOLATION;
+    if (!workers || !tt_probe_read_range(workers, sizeWkr, &st)) return st ? st : ST_ACCESS_VIOLATION;
     pthread_mutex_lock(&g_ntuser_pfn.lock);
     if (g_ntuser_pfn.initialized) { pthread_mutex_unlock(&g_ntuser_pfn.lock); return ST_INVALID_PARAMETER; }
-    memset(g_ntuser_pfn.procsA, 0, sizeof(g_ntuser_pfn.procsA));
-    memset(g_ntuser_pfn.procsW, 0, sizeof(g_ntuser_pfn.procsW));
-    memset(g_ntuser_pfn.workers, 0, sizeof(g_ntuser_pfn.workers));
-    if (sizeA) memcpy(g_ntuser_pfn.procsA, procsA, sizeA);
-    if (sizeW) memcpy(g_ntuser_pfn.procsW, procsW, sizeW);
-    if (sizeWkr) memcpy(g_ntuser_pfn.workers, workers, sizeWkr);
+    memcpy(g_ntuser_pfn.procsA, procsA, sizeA);
+    memcpy(g_ntuser_pfn.procsW, procsW, sizeW);
+    memcpy(g_ntuser_pfn.workers, workers, sizeWkr);
     g_ntuser_pfn.initialized = true;
     pthread_mutex_unlock(&g_ntuser_pfn.lock);
     return ST_SUCCESS;
@@ -2233,9 +2229,6 @@ static WINAPI NTSTATUS tt_RtlResetNtUserPfn(void)
     pthread_mutex_lock(&g_ntuser_pfn.lock);
     if (!g_ntuser_pfn.initialized) { pthread_mutex_unlock(&g_ntuser_pfn.lock); return ST_INVALID_PARAMETER; }
     g_ntuser_pfn.initialized = false;
-    memset(g_ntuser_pfn.procsA, 0, sizeof(g_ntuser_pfn.procsA));
-    memset(g_ntuser_pfn.procsW, 0, sizeof(g_ntuser_pfn.procsW));
-    memset(g_ntuser_pfn.workers, 0, sizeof(g_ntuser_pfn.workers));
     pthread_mutex_unlock(&g_ntuser_pfn.lock);
     return ST_SUCCESS;
 }

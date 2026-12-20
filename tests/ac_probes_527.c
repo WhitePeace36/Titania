@@ -168,8 +168,8 @@ static void test_power_information(HMODULE nt)
     CHECK(pNtPI(4, NULL, 0, pg, 4) == ST_BUFFER_TOO_SMALL);
     CHECK(pNtPI(5, NULL, 0, NULL, 0) == ST_INVALID_PARAMETER);
 
-    /* Bad output pointers (NULL+nonzero, unmapped, read-only) -> STATUS_ACCESS_VIOLATION */
-    CHECK(pNtPI(11, NULL, 0, NULL, 4096) == ST_ACCESS_VIOLATION);
+    /* Bad output pointers: Win11 rejects NULL+nonzero on level 11 with STATUS_INVALID_PARAMETER; unmapped/ro -> STATUS_ACCESS_VIOLATION */
+    CHECK(pNtPI(11, NULL, 0, NULL, 4096) == ST_INVALID_PARAMETER);
     CHECK(pNtPI(11, NULL, 0, (void *)(ULONG_PTR)0x1000, 4096) == ST_ACCESS_VIOLATION);
     CHECK(pNtPI(11, NULL, 0, ro, 4096) == ST_ACCESS_VIOLATION);
     CHECK(pNtPI(14, NULL, 0, ro, 8) == ST_ACCESS_VIOLATION);

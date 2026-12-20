@@ -90,11 +90,8 @@ bool read_line(const char *path, char *out, size_t n)
     return ok;
 }
 
-/* SYSTEM_PROCESSOR_INFORMATION { USHORT Architecture, Level, Revision, MaximumProcessors; ULONG FeatureBits; } */
-NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
+static ULONG cpu_feature_bits(unsigned *out_family, unsigned *out_model, unsigned *out_stepping)
 {
-    if (ret) *ret = 12;
-    if (len < 12 || !buf) return ST_INFO_LENGTH_MISMATCH;
     unsigned a, b, c, d, family = 0, model = 0, stepping = 0;
     ULONG feat = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) {
@@ -118,6 +115,19 @@ NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
         if (c & (1u << 26)) feat |= 0x800000;    /* KF_XSTATE */
     }
     if (__get_cpuid(0x80000001, &a, &b, &c, &d) && (d & (1u << 20))) feat |= 0x20000000;   /* KF_NX_BIT */
+    if (out_family) *out_family = family;
+    if (out_model) *out_model = model;
+    if (out_stepping) *out_stepping = stepping;
+    return feat;
+}
+
+/* SYSTEM_PROCESSOR_INFORMATION { USHORT Architecture, Level, Revision, MaximumProcessors; ULONG FeatureBits; } */
+NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
+{
+    if (ret) *ret = 12;
+    if (len < 12 || !buf) return ST_INFO_LENGTH_MISMATCH;
+    unsigned family = 0, model = 0, stepping = 0;
+    ULONG feat = cpu_feature_bits(&family, &model, &stepping);
     uint8_t *o = (uint8_t *)buf;
     tt_wr16_le(o, arch);
     tt_wr16_le(o + 2, (uint16_t)family);
@@ -773,6 +783,14 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         memcpy(buf, z, sizeof z);
         return ST_SUCCESS;
     }
+    case 154: {   /* SystemProcessorFeaturesInformation: 32-byte SYSTEM_PROCESSOR_FEATURES_INFORMATION */
+        ULONG sz = 32;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len != sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        uint64_t out[4] = { (uint64_t)cpu_feature_bits(nullptr, nullptr, nullptr), 0, 0, 0 };
+        memcpy(buf, out, sizeof out);
+        return ST_SUCCESS;
+    }
     case 159: {   /* SystemHypervisorDetailInformation: 7 x HV_DETAILS (112 bytes); bare-metal Windows without Hyper-V returns STATUS_NOT_IMPLEMENTED */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         if (len != 112) {
@@ -822,7 +840,22 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         if (len != sz) { if (ret) memcpy(ret, &sz, sizeof sz); return ST_INFO_LENGTH_MISMATCH; }
         if (!buf) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
         memset(buf, 0, sz);
+        ((BYTE *)buf)[0] = 1;   /* Win10 1809+ / Win11 26100: leap second support enabled by default */
         if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_SUCCESS;
+    }
+    case 250: {   /* SystemProcessorFeaturesBitMapInformation: 16-byte bitmap for features 64..191 */
+        if (!TT_64) return ST_INVALID_INFO_CLASS;
+        ULONG sz = 16;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len != sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        uint64_t bits[2] = { 0, 0 };
+        API(pfp, "ntdll", RtlIsProcessorFeaturePresent, BOOLEAN (WINAPI *RtlIsProcessorFeaturePresent_t)(UINT));
+        if (pfp) {
+            for (UINT i = 0; i < 128; i++)
+                if (pfp(i + 64u)) bits[i / 64] |= 1ull << (i % 64);
+        }
+        memcpy(buf, bits, sizeof bits);
         return ST_SUCCESS;
     }
     /* (classes 53 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
@@ -837,6 +870,9 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+#if TT_64
+    if (!query || qlen == 0) return ST_INVALID_PARAMETER;
+#endif
     if (qlen && !tt_probe_read_range(query, qlen, &pst)) return pst;
 #if !TT_64
     /* Win11 26100 WoW64 (wow64.dll!whNtQuerySystemInformationEx) only thunks a fixed set of classes;

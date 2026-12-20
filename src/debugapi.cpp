@@ -1488,6 +1488,8 @@ NTSTATUS convert_state_change(const DBGUI_WAIT_STATE_CHANGE_ *state, DEBUG_EVENT
         out.u.UnloadDll.lpBaseOfDll = s.StateInfo.UnloadDll.BaseAddress;
         break;
     default:
+        ev->dwProcessId = out.dwProcessId;
+        ev->dwThreadId = out.dwThreadId;
         return DBG_ST_UNSUCCESSFUL;
     }
     memcpy(ev, &out, sizeof out);

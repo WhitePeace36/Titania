@@ -166,6 +166,7 @@ struct token {
                                   * has the console's from WTSQueryUserToken: CreateProcessAsUser with it starts a session-1 child,
                                   * with any other token a session-0 one */
     bool label_explicit;         /* SetKernelObjectSecurity(LABEL) cleared SE_SACL_AUTO_INHERITED */
+    bool primary_in_use;         /* token is already assigned as a process primary token */
 };
 inline DWORD token_session(const token *tk) { return tk->other_session ? !tt_session_id() : tt_session_id(); }
 struct out_buf { uint8_t *p; DWORD cap, len; };

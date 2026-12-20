@@ -540,7 +540,7 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
         *(WORD *)&out[o + 30] = 1;                                                    /* GroupCount */
         put_group_affinity(o + 32, t.cores[i]);
     }
-    if (rel == 7) for (auto m : t.modules) {                                        /* RelationProcessorModule (not in RelationAll) */
+    if (all || rel == 7) for (auto m : t.modules) {                                 /* RelationProcessorModule (Win11: included in RelationAll) */
         size_t o = add(7, proc_sz);
         *(WORD *)&out[o + 30] = 1;
         put_group_affinity(o + 32, m);

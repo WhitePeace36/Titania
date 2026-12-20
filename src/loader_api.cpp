@@ -35,6 +35,19 @@ static void ldr_set_last_err(DWORD err)
     if (st) tt_set_last_nt_error(st);
     else tt_set_last_error(err);
 }
+static std::vector<tt_module *> hooked_builtin_attached;
+static bool hooked_builtin_claim(tt_module *m)
+{
+    for (tt_module *x : hooked_builtin_attached) if (x == m) return false;
+    hooked_builtin_attached.push_back(m);
+    return true;
+}
+static bool hooked_builtin_drop(tt_module *m)
+{
+    for (auto it = hooked_builtin_attached.begin(); it != hooked_builtin_attached.end(); ++it)
+        if (*it == m) { hooked_builtin_attached.erase(it); return true; }
+    return false;
+}
 static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
@@ -63,6 +76,32 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     } exp_clear;
     if (m->builtin) {
         if (m->nfwd_deps) tt_process_attach_module(m);
+        typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
+        dllmain_t fn = nullptr;
+        pthread_mutex_lock(&tt_loader_lock);
+        if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && hooked_builtin_claim(m))
+            fn = (dllmain_t)m->ldr->EntryPoint;
+        pthread_mutex_unlock(&tt_loader_lock);
+        if (fn) {
+            BOOL ok;
+            { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
+            if (!ok) {
+                { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
+                pthread_mutex_lock(&tt_loader_lock);
+                hooked_builtin_drop(m);
+                if (m->refcount > 0 && --m->refcount == 0) {
+                    tt_module_sync_loadcount(m);
+                    notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+                    if (m->ldr) m->ldr->EntryPoint = m->entry;
+                } else {
+                    tt_module_sync_loadcount(m);
+                }
+                pthread_mutex_unlock(&tt_loader_lock);
+                load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
+                tt_set_last_nt_error((NTSTATUS)0xC0000142);
+                return NULL;
+            }
+        }
         return m->base;
     }
     tt_process_attach_module(m);
@@ -564,7 +603,14 @@ void tt_loader::release_module(tt_module *m)
     if (m->builtin) {
         if (m->refcount > 0 && --m->refcount == 0) {
             tt_module_sync_loadcount(m);
+            bool was_hooked = hooked_builtin_drop(m);
+            if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && was_hooked) {
+                typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
+                dllmain_t fn = (dllmain_t)m->ldr->EntryPoint;
+                { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
+            }
             notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+            if (m->ldr) m->ldr->EntryPoint = m->entry;
             return;
         }
         tt_module_sync_loadcount(m);

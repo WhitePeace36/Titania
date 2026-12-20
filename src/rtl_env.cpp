@@ -90,43 +90,13 @@ static WINAPI NTSTATUS tt_RtlCreateEnvironment(BOOLEAN inherit, WCHAR **env)
 }
 static WINAPI NTSTATUS tt_RtlDestroyEnvironment(WCHAR *env) { return free_block(env); }
 
-/* the process environment becomes a copy of env; old: a block with the previous environment, the caller's from then
- * on. On Windows env itself becomes the process's block and stays valid, and callers go on reading it, so it stays
- * until the next set, which hands it back through old or, without old, frees it (bug: freed in both cases, so a
- * caller that destroyed the block it had set before freed it twice).
- * shortcut: the PEB's Environment is a copy, not env itself; upgrade when PEB blocks live on the process heap. */
-static pthread_mutex_t adopted_lock = PTHREAD_MUTEX_INITIALIZER;
-static WCHAR *adopted;
+extern bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out);   /* process_env.cpp */
+
 static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
 {
     if (!env) return ST_INVALID_PARAMETER;
-    if (old) *old = NULL;   /* (the program's memory is touched before the lock: a fault there goes to its handler) */
-    std::vector<ustring> next = entries(env);
-    tt::ScopedLock l(adopted_lock);   /* two sets do not interleave */
-    /* (its owner moved or freed it: not ours any more; checked before anything here is allocated in its place) */
-    WCHAR *last = adopted && tt_heap_size(adopted) != (size_t)-1 ? adopted : NULL;
-    std::vector<ustring> prev = entries(NULL);
-    /* what old gets: the adopted block itself with today's variables, or a copy if they no longer fit in it */
-    bool back = old && last && (last == env || block_bytes(prev) <= tt_heap_size(last));
-    WCHAR *copy = NULL;
-    if (old && !back && !(copy = alloc_block(prev))) return ST_NO_MEMORY;
-    std::vector<WCHAR> block;
-    for (const ustring &e : next) {
-        size_t eq = e.find(u'=', 1);
-        if (eq == ustring::npos) continue;
-        block.insert(block.end(), (const WCHAR *)e.data(), (const WCHAR *)e.data() + e.size());
-        block.push_back(0);
-    }
-    block.push_back(0);
-    if (block.size() == 1) block.push_back(0);
-    API(ses, "kernel32", SetEnvironmentStringsW, BOOL (WINAPI *SetEnvironmentStringsW_t)(LPWSTR));
-    KeepLastError keep;
-    if (!ses || !ses(block.data())) { free_block(copy); return ST_NO_MEMORY; }
-    adopted = env;
-    if (back && last != env) write_block(last, prev);
-    if (old) *old = back ? last : copy;
-    if (!back && last != env) free_block(last);
-    return ST_SUCCESS;
+    if (old) *old = NULL;   /* touch caller memory before taking tt_env_lock */
+    return tt_env_adopt_peb_block(env, old) ? ST_SUCCESS : ST_NO_MEMORY;
 }
 
 /* value too small: Length is the size needed (no NUL), STATUS_BUFFER_TOO_SMALL */

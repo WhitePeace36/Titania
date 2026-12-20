@@ -5,6 +5,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/filetime.h"
+#include "util/dos_wild.h"
 #include "nt_internal.h"
 #include "codepage.h"
 #include "nls.h"
@@ -885,61 +886,10 @@ void nls_heap_free(void *p)
     if (gph && hf) hf(gph(), 0, p);
 }
 
-WCHAR upcase_if(WCHAR c, BOOLEAN ignore_case)
-{
-    return ignore_case ? tt_upcase16_hot(c) : c;
-}
-
 /* Windows NT/DOS wildcard match (*, ?, <, >, ") */
 bool wildcard_match(const WCHAR *expr, size_t elen, const WCHAR *name, size_t nlen, BOOLEAN icase)
 {
-    /* Windows RtlIsNameInExpression / FsRtlIsNameInExpression DOS wildcards (*, ?, <, >, "). */
-    int last_dot = -1;
-    for (size_t i = 0; i < nlen; i++) if (name[i] == u'.') last_dot = (int)i;
-    std::vector<uint8_t> cur(nlen + 1, 0), nxt(nlen + 1, 0);
-    cur[0] = 1;
-    for (size_t j = 0; j < elen; j++) {
-        WCHAR ec = expr[j];
-        std::fill(nxt.begin(), nxt.end(), 0);
-        if (ec == u'*') {
-            bool seen = false;
-            for (size_t i = 0; i <= nlen; i++) {
-                if (cur[i]) seen = true;
-                if (seen) nxt[i] = 1;
-            }
-        } else if (ec == u'<') {
-            /* DOS_STAR: 0+ chars up to and including the last '.' in name (cannot consume past last '.') */
-            bool seen = false;
-            for (size_t i = 0; i <= nlen; i++) {
-                if (cur[i]) seen = true;
-                if (seen) nxt[i] = 1;
-                if (last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
-            }
-        } else if (ec == u'?') {
-            for (size_t i = 0; i < nlen; i++) if (cur[i]) nxt[i + 1] = 1;
-        } else if (ec == u'>') {
-            /* DOS_QM: 0 chars before '.' or end, else 1 non-dot char (or '.' if not last dot) */
-            for (size_t i = 0; i <= nlen; i++) {
-                if (!cur[i]) continue;
-                if (i == nlen) nxt[nlen] = 1;
-                else if (name[i] == u'.' && (int)i == last_dot) nxt[i] = 1;
-                else nxt[i + 1] = 1;
-            }
-        } else if (ec == u'"') {
-            /* DOS_DOT: '.' or end of string */
-            for (size_t i = 0; i <= nlen; i++) {
-                if (!cur[i]) continue;
-                if (i == nlen) nxt[nlen] = 1;
-                else if (name[i] == u'.') nxt[i + 1] = 1;
-            }
-        } else {
-            WCHAR eu = upcase_if(ec, icase);
-            for (size_t i = 0; i < nlen; i++)
-                if (cur[i] && upcase_if(name[i], icase) == eu) nxt[i + 1] = 1;
-        }
-        cur.swap(nxt);
-    }
-    return cur[nlen] != 0;
+    return tt_dos_wild_match(expr, elen, name, nlen, icase != 0, false);
 }
 
 std::u16string read_u16_copy(const UNICODE_STRING *u)
@@ -1073,6 +1023,8 @@ static WINAPI BOOLEAN tt_RtlIsNameInUnUpcasedExpression(const UNICODE_STRING *ex
 {
     return tt_RtlIsNameInExpression(expr, name, ignore_case, upcase_table);
 }
+
+static inline WCHAR upcase_if(WCHAR c, BOOLEAN icase) { return icase ? tt_upcase16(c) : c; }
 
 static WINAPI WCHAR *tt_RtlFindUnicodeSubstring(const UNICODE_STRING *full, const UNICODE_STRING *sub, BOOLEAN icase)
 {

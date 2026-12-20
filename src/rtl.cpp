@@ -1115,31 +1115,31 @@ static WINAPI BOOLEAN tt_RtlIsTextUnicode(const void *buf, INT len, INT *flags)
     if (!buf || len < 2) { if (flags) *flags = 0; return FALSE; }
     const BYTE *b = (const BYTE *)buf;
     if (len & 1) got |= TU_ODD_LENGTH;
-    int bytes = len;
-    if (bytes <= 512 && tt_mem_readable(b + bytes - 1, 1) && !b[bytes - 1]) bytes--;   /* a trailing terminator byte is not a NUL inside the text */
-    int n = bytes / 2 < 256 ? bytes / 2 : 256;                   /* Windows looks at the first 256 characters */
+    int n = len / 2 < 256 ? len / 2 : 256;                       /* Windows looks at the first 256 WCHARs */
     if (n && !tt_mem_readable(b, (size_t)n * 2)) { if (flags) *flags = 0; return FALSE; }
     auto ch = [&](int i) { return (WCHAR)(b[2 * i] | b[2 * i + 1] << 8); };
     auto rch = [&](int i) { return (WCHAR)(b[2 * i] << 8 | b[2 * i + 1]); };
     if (n && ch(0) == 0xFEFF) got |= TU_SIGNATURE;
     if (n && ch(0) == 0xFFFE) got |= TU_REVERSE_SIGNATURE;
-    int ascii = 0, rascii = 0, low = 0, rlow = 0;
+    int ascii = 0, rascii = 0, lo_diff = 0, hi_diff = 0, prev_lo = 0, prev_hi = 0;
     bool controls = false, rcontrols = false, nulls = false, illegal = false;
     for (int i = 0; i < n; i++) {
         WCHAR c = ch(i), r = rch(i);
-        if (c < 0x80) ascii++;
+        int lo = b[2 * i], hi = b[2 * i + 1];
+        if (c > 0 && c < 0x80) ascii++;
         if (r < 0x80) rascii++;
-        if (c <= 0xFF) low++;
-        if (r <= 0xFF) rlow++;
+        lo_diff += lo >= prev_lo ? lo - prev_lo : prev_lo - lo;
+        hi_diff += hi >= prev_hi ? hi - prev_hi : prev_hi - hi;
+        prev_lo = lo; prev_hi = hi;
         if (c == '\r' || c == '\n' || c == '\t' || c == ' ' || c == 0x3000) controls = true;
         if (r == '\r' || r == '\n' || r == '\t' || r == ' ' || r == 0x3000) rcontrols = true;
-        if (!(c & 0xFF) || !(c >> 8)) nulls = true;
+        if (!lo || (!hi && i < n - 1)) nulls = true;
         if (c == 0xFFFF || c == 0x0A0D || c == 0xFFFE) illegal = true;
     }
     if (n && ascii == n) got |= TU_ASCII16;
     if (n && rascii == n) got |= TU_REVERSE_ASCII16;
-    if (n && low > n / 2) got |= TU_STATISTICS;
-    if (n && rlow > n / 2 && low <= n / 2) got |= TU_REVERSE_STATISTICS;
+    if (n && lo_diff > 3 * hi_diff) got |= TU_STATISTICS;
+    if (n && hi_diff > 3 * lo_diff) got |= TU_REVERSE_STATISTICS;
     if (controls) got |= TU_CONTROLS;
     if (rcontrols) got |= TU_REVERSE_CONTROLS;
     if (nulls) got |= TU_NULL_BYTES;

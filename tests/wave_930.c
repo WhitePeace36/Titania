@@ -257,7 +257,7 @@ int main(int argc, char **argv)
 #endif
         rl = 0xDEADu; CHECKX(pQSI(164, unmapped, 32, &rl), ST_ACCESS_VIOLATION); CHECKX(rl, 0xDEADu);
         rl = 0; CHECKX(pQSI(206, ls, 8, &rl), ST_OK); CHECKX(rl, 8u);
-        CHECK(ls[0] == 0 && ls[7] == 0);
+        CHECK(ls[0] == 1 && ls[7] == 0);
         rl = 0; CHECKX(pQSI(206, ls, 4, &rl), ST_INFO_LENGTH_MISMATCH); CHECKX(rl, 8u);
     }
     /* wscapi.dll builtin parity */

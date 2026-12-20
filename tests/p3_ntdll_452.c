@@ -715,8 +715,10 @@ static void test_time_context_heap_tp_actctx_misc(void)
     NTSTATUS (WINAPI *pInitPfn)(const void *, ULONG, const void *, ULONG, const void *, ULONG) = (void *)GET_PROC(g_ntdll, RtlInitializeNtUserPfn);
     NTSTATUS (WINAPI *pRetPfn)(const void **, const void **, const void **) = (void *)GET_PROC(g_ntdll, RtlRetrieveNtUserPfn);
     NTSTATUS (WINAPI *pRstPfn)(void) = (void *)GET_PROC(g_ntdll, RtlResetNtUserPfn);
-    void *pa[2] = { (void *)1, (void *)2 }, *pw[2] = { (void *)3, (void *)4 }, *pk[2] = { (void *)5, (void *)6 };
+    uint64_t pa[24] = { 1, 2 }, pw[24] = { 3, 4 }, pk[24] = { 5, 6 };
     const void *ra = NULL, *rw2 = NULL, *rk = NULL;
+    CHECK(pRetPfn(&ra, &rw2, &rk) == 0 && ra && rw2 && rk, "RtlRetrieveNtUserPfn pre-init");
+    CHECK(pRstPfn() == 0, "RtlResetNtUserPfn pre-init");
     CHECK(pInitPfn(pa, sizeof(pa), pw, sizeof(pw), pk, sizeof(pk)) == 0, "RtlInitializeNtUserPfn");
     CHECK(pRetPfn(&ra, &rw2, &rk) == 0 && ra && rw2 && rk, "RtlRetrieveNtUserPfn");
     CHECK(pRstPfn() == 0, "RtlResetNtUserPfn");

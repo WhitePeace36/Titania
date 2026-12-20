@@ -73,6 +73,63 @@ static LONG class_base(DWORD c)
 {
     switch (c) { case 0x40: return 4; case 0x4000: return 6; case 0x8000: return 10; case 0x80: return 13; case 0x100: return 24; default: return 8; }
 }
+/* Process base priority (NtSetInformationProcess(ProcessBasePriority) & SetPriorityClass) and per-thread custom
+ * NT dynamic priority (NtSetInformationThread(ThreadPriority)); bumped generation supersedes custom overrides. */
+static LONG proc_base_prio = 8;
+static uint32_t proc_prio_gen = 1;
+static pthread_mutex_t nt_prio_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<DWORD, std::pair<LONG, uint32_t>> nt_thread_prio;
+static uint32_t nt_thread_prio_cnt = 0;
+
+LONG tt_process_get_base_priority(void) { return __atomic_load_n(&proc_base_prio, __ATOMIC_RELAXED); }
+void tt_process_set_base_priority(LONG bp)
+{
+    __atomic_store_n(&proc_base_prio, bp, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&proc_prio_gen, 1u, __ATOMIC_RELEASE);
+}
+void tt_thread_clear_nt_priority(tt_thread *t)
+{
+    if (!t || !__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE)) return;
+    DWORD id = tt_thread_id(t);
+    pthread_mutex_lock(&nt_prio_lock);
+    if (nt_thread_prio.erase(id)) __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&nt_prio_lock);
+}
+void tt_thread_set_nt_priority(tt_thread *t, LONG p)
+{
+    if (!t) return;
+    DWORD id = tt_thread_id(t);
+    uint32_t gen = __atomic_load_n(&proc_prio_gen, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&nt_prio_lock);
+    nt_thread_prio[id] = { p, gen };
+    __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&nt_prio_lock);
+}
+LONG tt_thread_get_nt_priority(tt_thread *t)
+{
+    if (!t) return 8;
+    if (__builtin_expect(__atomic_load_n(&nt_thread_prio_cnt, __ATOMIC_ACQUIRE) != 0, 0)) {
+        DWORD id = tt_thread_id(t);
+        uint32_t gen = __atomic_load_n(&proc_prio_gen, __ATOMIC_ACQUIRE);
+        pthread_mutex_lock(&nt_prio_lock);
+        auto it = nt_thread_prio.find(id);
+        if (it != nt_thread_prio.end()) {
+            if (it->second.second == gen) {
+                LONG r = it->second.first;
+                pthread_mutex_unlock(&nt_prio_lock);
+                return r;
+            }
+            nt_thread_prio.erase(it);
+            __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&nt_prio_lock);
+    }
+    DWORD c = __atomic_load_n(&prio_class, __ATOMIC_RELAXED);
+    LONG bp = __atomic_load_n(&proc_base_prio, __ATOMIC_RELAXED);
+    LONG lo = (c == 0x100 || bp >= 16) ? 16 : 1, hi = (c == 0x100 || bp >= 16) ? 31 : 15;
+    LONG p = bp + t->priority;
+    return t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p;
+}
 /* CPU sets (SetProcessDefaultCpuSets as logical indexes, 0: none; ntdll_sysinfo.cpp) are soft: they narrow the
  * hard affinity (thread mask within the process mask) but never widen it, and when they share no CPU with it
  * the hard affinity wins, as on Windows */
@@ -192,6 +249,7 @@ BOOL tt_set_thread_priority_local(HANDLE h, int p)
     }
     if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     t->priority = p;
+    tt_thread_clear_nt_priority(t);
     return TRUE;
 }
 static __attribute__((noinline)) BOOL set_thread_priority_via_nt(void *fn, HANDLE h, int p)
@@ -258,6 +316,7 @@ static BOOL set_priority_class_local(HANDLE h, DWORD c)
             dc = tt_privilege_held(14) ? 0x100u : 0x80u;
         }
         __atomic_store_n(&prio_class, dc, __ATOMIC_RELAXED);   /* (the broker's thread sets it too) */
+        tt_process_set_base_priority(class_base(dc));
     } else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
@@ -314,9 +373,9 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
 LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
 {
     ULONG_PTR pm = process_mask();
-    if ((m & ~pm) && (uint32_t)m == ~0u) m = pm;   /* Vista+: low 32 bits all-ones requests all process CPUs */
-    if (!m || (m & ~pm)) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
-    t->affinity = m;
+    ULONG_PTR eff = m & pm;
+    if (!eff) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    t->affinity = eff;
     apply_thread(t);
     return 0;
 }
@@ -1401,6 +1460,7 @@ LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il)
         if (!class_ok(v)) return (LONG)0xC000000D;
         if (v == 0x100 && il < high) return no_priv;
         __atomic_store_n(&prio_class, v, __ATOMIC_RELAXED);
+        tt_process_set_base_priority(class_base(v));
         return 0;
     case 21: {
         uint64_t m[2]; memcpy(m, d, sizeof m);
@@ -1451,6 +1511,7 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
         LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15;
         p = p < lo ? lo : p > hi ? hi : p;
         t->priority = p == lo ? -15 : p == hi ? 15 : p - class_base(c);   /* the ends are IDLE / TIME_CRITICAL */
+        tt_thread_clear_nt_priority(t);
         return TRUE;
     }
     case 2: {   /* ThreadDynamicCodePolicy: opting out of ACG needs ProcessDynamicCodePolicy with AllowThreadOptOut

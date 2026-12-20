@@ -39,24 +39,43 @@ struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
-/* ---- UTF-8 with Windows' rules: each maximal invalid subpart becomes one U+FFFD ---- */
+/* ---- UTF-8 with Windows' exact rules (matching kernel32 utf8_decode / Win11 RtlUTF8ToUnicodeN) ---- */
 size_t utf8_decode(const unsigned char *s, size_t n, size_t *i, bool *bad)
 {
-    unsigned char c = s[*i];
-    if (c < 0x80) { (*i)++; return c; }
-    int len; unsigned cp, lo = 0x80, hi = 0xBF;
-    if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
-    else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
-    else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
-    else { (*i)++; *bad = true; return 0xFFFD; }
-    size_t j = *i + 1;
-    for (int k = 1; k < len; k++, j++) {
-        if (j >= n || s[j] < lo || s[j] > hi) { *i = j; *bad = true; return 0xFFFD; }
-        cp = cp << 6 | (s[j] & 0x3F);
-        lo = 0x80; hi = 0xBF;
+    unsigned char ch = s[(*i)++];
+    if (ch < 0x80) return ch;
+    int len; unsigned res;
+    if (ch >= 0xC2 && ch <= 0xDF) { len = 1; res = ch & 0x1F; }
+    else if (ch >= 0xE0 && ch <= 0xEF) { len = 2; res = ch & 0x0F; }
+    else if (ch >= 0xF0 && ch <= 0xF4) { len = 3; res = ch & 0x07; }
+    else { *bad = true; return 0xFFFD; }
+    size_t j = *i;
+    unsigned c = 0;
+    auto next = [&]() { return j < n && (c = s[j] ^ 0x80u) < 0x40; };
+    switch (len) {
+    case 3:
+        if (!next()) break;
+        res = (res << 6) | c; j++;
+        if (res < 0x10) break;                         /* overlong (consumes lead + 1st cont) */
+        [[fallthrough]];
+    case 2:
+        if (!next()) break;
+        res = (res << 6) | c;
+        if (res >= (0x110000u >> 6)) break;            /* > U+10FFFF: byte starts anew */
+        j++;
+        if (res < 0x20) break;                         /* overlong */
+        if (res >= (0xD800u >> 6) && res <= (0xDFFFu >> 6)) break;   /* encoded surrogate */
+        [[fallthrough]];
+    case 1:
+        if (!next()) break;
+        res = (res << 6) | c; j++;
+        if (res < 0x80) break;                         /* overlong */
+        *i = j;
+        return res;
     }
     *i = j;
-    return cp;
+    *bad = true;
+    return 0xFFFD;
 }
 
 NTSTATUS utf8_to_utf16(WCHAR *dst, ULONG dst_bytes, ULONG *res, const char *src, ULONG srclen)
@@ -71,7 +90,14 @@ NTSTATUS utf8_to_utf16(WCHAR *dst, ULONG dst_bytes, ULONG *res, const char *src,
         bool b = false;
         size_t cp = utf8_decode(s, srclen, &i, &b);
         size_t units = cp >= 0x10000 ? 2 : 1;
-        if (out + units > cap) { small = true; i = before; break; }
+        if (out + units > cap) {
+            /* Win11 writes the high surrogate if 1 WCHAR fits before returning STATUS_BUFFER_TOO_SMALL */
+            if (dst && units == 2 && out < cap)
+                dst[out++] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10));
+            small = true;
+            i = before;
+            break;
+        }
         if (b) bad = true;
         if (dst) {
             if (units == 2) { dst[out] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10)); dst[out + 1] = (WCHAR)(0xDC00 + ((cp - 0x10000) & 0x3FF)); }

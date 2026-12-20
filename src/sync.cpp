@@ -4064,7 +4064,7 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
     if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return TRUE; }
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return FALSE;
-    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = 0;
+    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
     return TRUE;
 }
 
@@ -4123,7 +4123,7 @@ static WINAPI NTSTATUS tt_EnterCriticalSection(CRITICAL_SECTION *cs)
     if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return 0; }
     uint32_t c = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) TT_COLD_CALL(cs_enter_slow, cs, 0);
-    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = 0;
+    __atomic_store_n(&cs->OwningThread, (HANDLE)(uintptr_t)tid, __ATOMIC_RELAXED); __atomic_store_n(&cs->RecursionCount, 1, __ATOMIC_RELAXED); cs->LockCount = -2;
     return 0;
 }
 

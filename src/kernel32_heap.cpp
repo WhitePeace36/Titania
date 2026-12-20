@@ -203,9 +203,12 @@ struct xheap {
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
     size_t keep;
     size_t next_grow;
+    typedef NTSTATUS (WINAPI *commit_routine_t)(void *base, void **addr, SIZE_T *size);
+    commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     DWORD flags;
     bool fixed;
     bool is_process;
+    bool external_base;                /* caller supplied HeapBase: do not VirtualFree on destroy */
     bool lfh_on;                       /* private heap: HeapQueryInformation says LFH (asked for, or lfh_auto_note) */
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
     unsigned nfast;                    /* chunks in the fast lists */
@@ -391,8 +394,8 @@ static xchunk *xh_format(xheap *h, xseg *s, size_t hdr, size_t area)
     return c;
 }
 static inline DWORD xh_prot(DWORD flags) { return flags & HEAP_CREATE_ENABLE_EXECUTE_ ? 0x40 /* PAGE_EXECUTE_READWRITE */ : 0x04 /* PAGE_READWRITE */; }
-/* Extend committed pages of an existing lazily-committed private segment (lock held). */
-static xchunk *xh_grow_commit(xheap *h, size_t need)
+/* Extend committed pages of an existing lazily-committed private segment (lock held via *held). */
+static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
 {
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
     for (xseg *s = &h->seg0; s; s = s->next) {
@@ -414,8 +417,39 @@ static xchunk *xh_grow_commit(xheap *h, size_t need)
         if (!min_delta || min_delta > avail) continue;
         size_t delta = (need + 0xFFFu) & ~(size_t)0xFFFu;
         if (delta > avail) delta = min_delta;
-        DWORD err = 0;
-        if (!tt_virtual_alloc(xh_seg_base(s, h) + s->size, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
+        if (s == &h->seg0 && h->commit_routine) {
+            size_t old_size = s->size;
+            void *addr = xh_seg_base(s, h) + old_size;
+            SIZE_T csz = delta;
+            xheap::commit_routine_t fn = h->commit_routine;
+            xh_leave(h, held);
+            NTSTATUS cst;
+            { tt::AppCall app; cst = fn((void *)h, &addr, &csz); }
+            held = xh_enter(h);
+            if (cst < 0) continue;
+            if (s->size != old_size) {
+                /* Another thread committed while h->lock was dropped: re-check seg0 from scratch. */
+                continue;
+            }
+            avail = s->reserved - s->size;
+            size_t got = (csz > avail ? avail : (size_t)csz) & ~(size_t)0xFFFu;
+            if (got < delta) continue;
+            delta = got;
+            /* Re-derive tail chunk under the re-acquired lock in case chunks changed while unlocked. */
+            old_fence = xh_fence(s, h);
+            tail = NULL; tail_sz = 0;
+            if (!(old_fence->size & XH_PINUSE)) {
+                size_t psz = ((size_t *)old_fence)[-1];
+                uintptr_t lo = (uintptr_t)xh_first(s, h);
+                if (psz >= XMIN && (psz & 15) == 0 && psz <= (uintptr_t)old_fence - lo) {
+                    xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
+                    if (xh_csize(pv) == psz && !(pv->size & XH_INUSE)) { tail = pv; tail_sz = psz; }
+                }
+            }
+        } else {
+            DWORD err = 0;
+            if (!tt_virtual_alloc(xh_seg_base(s, h) + s->size, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
+        }
         bool merged = tail && xh_unlink(h, tail);
         s->size += delta;
         if (s == &h->seg0)
@@ -430,14 +464,14 @@ static xchunk *xh_grow_commit(xheap *h, size_t need)
         }
         xh_set_size(xh_fence(s, h), XH_INUSE);
         xh_link(h, c);
-        return c;
+        if (xh_csize(c) >= need) return c;
     }
     return NULL;
 }
 /* a new segment with room for a chunk of `need` bytes: its one free chunk (lock held) */
 static xchunk *xh_grow(xheap *h, size_t need)
 {
-    if (need > (size_t)-1 / 2 || h->fixed) return NULL;
+    if (need > (size_t)-1 / 2 || h->fixed || (h->external_base && !(h->flags & HEAP_GROWABLE_))) return NULL;
     static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
     /* Allocations above the virtual-memory threshold get a dedicated segment aligned to 8*sizeof(void*)
      * (0x40 on x64, 0x20 on x86) with that bit set, matching Windows HEAP_VIRTUAL_ALLOC_ENTRY alignment. */
@@ -605,7 +639,7 @@ search:
         } else c = h->bins[b];   /* one size */
         if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
         if (!c && h->nfast) { xh_consolidate(h); goto search; }
-        if (!c) { c = xh_grow_commit(h, need); from_bin = XNBINS; }
+        if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
         if (!c) { c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL); }
     }
     if (!c) { xh_leave(h, taken); return NULL; }
@@ -1382,17 +1416,23 @@ static void xheap_hdr_init(xheap *h, DWORD eff_flags, DWORD force_flags, bool lf
     hdr.RequestedFrontEndHeapType = hdr.FrontEndHeapType;
 }
 
-static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum, bool is_process)
+static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum, bool is_process,
+                                    void *ext_base = nullptr, xheap::commit_routine_t commit_fn = nullptr)
 {
     if (maximum && maximum < initial) maximum = initial;   /* as Windows (RtlCreateHeap) */
-    if (is_process || !maximum) flags |= HEAP_GROWABLE_;
-    else flags &= ~HEAP_GROWABLE_;
+    if (is_process || (!maximum && !ext_base)) flags |= HEAP_GROWABLE_;
+    else if (maximum) flags &= ~HEAP_GROWABLE_;
     bool dbg = tt_peb && (*(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) & 0x70u);
     DWORD dbg_flags = dbg ? HEAP_DEBUG_FLAGS_ : 0u;
     size_t first = maximum ? maximum : initial;
     if (first > tt_max_app_address() / 2) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size_t area, sz, init_commit = 0;
-    if (maximum) {   /* a fixed heap: rounded to 0x2000 (x64) / 0x1000 (i386), matching Windows */
+    if (ext_base) {
+        init_commit = initial >= 0x1000 ? ((initial + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000;
+        sz = maximum >= init_commit ? ((maximum + 0xFFFu) & ~(size_t)0xFFFu) : init_commit;
+        if (init_commit <= XHEAP_HDR + XFENCE + XMIN) return NULL;
+        area = (init_commit - XHEAP_HDR - XFENCE) & ~(size_t)15;
+    } else if (maximum) {   /* a fixed heap: rounded to 0x2000 (x64) / 0x1000 (i386), matching Windows */
         const size_t fix_align = 0x400 * sizeof(void *);
         size_t m = (maximum + fix_align - 1) & ~(fix_align - 1);
         area = m > XHEAP_HDR + XFENCE + XMIN ? (m - XHEAP_HDR - XFENCE) & ~(size_t)15 : XMIN;
@@ -1414,7 +1454,20 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     }
     DWORD err = 0;
     xheap *h = NULL;
-    if (init_commit == sz) {
+    if (ext_base) {
+        if (commit_fn) {
+            void *addr = ext_base;
+            SIZE_T csz = init_commit;
+            NTSTATUS cst;
+            { tt::AppCall app; cst = commit_fn(ext_base, &addr, &csz); }
+            if (cst < 0) return NULL;
+        } else {
+            DWORD cerr = 0;
+            if (!tt_virtual_alloc(ext_base, init_commit, MEM_COMMIT, xh_prot(flags), &cerr)) return NULL;
+        }
+        h = (xheap *)ext_base;
+        memset(h, 0, XHEAP_HDR);
+    } else if (init_commit == sz) {
         h = (xheap *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(flags), &err);
     } else {
         h = (xheap *)tt_virtual_alloc(NULL, sz, MEM_RESERVE, xh_prot(flags), &err);
@@ -1427,9 +1480,13 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     /* (fresh memory: every field is zero) */
     pthread_mutex_init(&h->lock, NULL);
     pthread_mutex_init(&h->inner, NULL);
-    h->flags = flags | dbg_flags; h->fixed = maximum != 0; h->is_process = is_process;
+    h->flags = flags | dbg_flags;
+    h->fixed = maximum != 0 && !ext_base;
+    h->is_process = is_process;
+    h->external_base = ext_base != nullptr;
+    h->commit_routine = commit_fn;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
-    h->seg0.reserved = (maximum || is_process) ? h->seg0.size : sz;
+    h->seg0.reserved = (h->fixed || is_process) ? h->seg0.size : sz;
     h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
     h->next_grow = XSEG_MIN;
     if (is_process) {
@@ -1560,7 +1617,7 @@ static bool xheap_destroy(HANDLE hh)
     }
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
     heap_meta_purge_heap(hh, &tag_ptrs_to_free);
-    tt_virtual_free(h, 0, MEM_RELEASE);   /* the heap itself */
+    if (!h->external_base) tt_virtual_free(h, 0, MEM_RELEASE);   /* caller owns external_base */
     pthread_mutex_unlock(&heaps_lock);
     for (void *p : tag_ptrs_to_free) tt_heap_free(p);
     if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; }
@@ -2451,19 +2508,60 @@ static void __attribute__((noinline, cold)) heap_compat_set(HANDLE h, ULONG val)
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
+struct RTL_HEAP_PARAMETERS_ {
+    ULONG Length;
+    TT_PAD64(pad0)
+    SIZE_T SegmentReserve;
+    SIZE_T SegmentCommit;
+    SIZE_T DeCommitFreeBlockThreshold;
+    SIZE_T DeCommitTotalFreeThreshold;
+    SIZE_T MaximumAllocationSize;
+    SIZE_T VirtualMemoryThreshold;
+    SIZE_T InitialCommit;
+    SIZE_T InitialReserve;
+    xheap::commit_routine_t CommitRoutine;
+    SIZE_T Reserved[2];
+};
+
 static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, SIZE_T commit, void *lock, void *params)
 {
-    (void)base; (void)lock; (void)params;
+    (void)lock;
+    xheap::commit_routine_t commit_fn = nullptr;
+    if (params) {
+        ULONG plen = 0;
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(params, sizeof(ULONG), &pst)) return nullptr;
+        memcpy(&plen, params, sizeof(ULONG));
+        static constexpr size_t need_p = offsetof(RTL_HEAP_PARAMETERS_, CommitRoutine) + sizeof(((RTL_HEAP_PARAMETERS_ *)0)->CommitRoutine);
+        if (plen >= need_p) {
+            if (!tt_probe_read_range(params, need_p, &pst)) return nullptr;
+            RTL_HEAP_PARAMETERS_ p = {};
+            memcpy(&p, params, need_p);
+            commit_fn = p.CommitRoutine;
+            if (!commit && p.InitialCommit) commit = p.InitialCommit;
+            if (!reserve && p.InitialReserve) reserve = p.InitialReserve;
+        }
+    }
+    if (commit_fn && !base) return nullptr;   /* Win11: CommitRoutine requires caller-supplied HeapBase */
     /* HEAP_GROWABLE (or no ReserveSize): ReserveSize is only the first reservation, the heap grows past it.
      * HeapCreate(i, m) is RtlCreateHeap(m ? 0 : HEAP_GROWABLE, NULL, m, i). Bug: a growable heap with a
      * ReserveSize was made fixed, so its allocations failed once it was full (AoE3DE crashed at start). */
+    if (base) return (HANDLE)xheap_create_internal(flags, commit, reserve, false, base, commit_fn);
     return xheap_create(flags, commit, (flags & HEAP_GROWABLE_) ? 0 : reserve);
 }
+extern "C" void WINAPI tt_DbgBreakPoint(void);
 static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
 {
     if (!h) return nullptr;
     if (is_process_heap_handle(h)) return h;
-    if (!tt_HeapDestroy(h)) return h;
+    if (!tt_HeapDestroy(h)) {
+        if (tt_peb && *(volatile BYTE *)(tt_peb + PEB_BeingDebugged)) {
+            auto ods = (void (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "OutputDebugStringA");
+            if (ods) ods("HEAP: Invalid heap handle\n");
+            tt_DbgBreakPoint();
+        }
+        return h;
+    }
     return nullptr;
 }
 static WINAPI BOOLEAN tt_RtlLockHeap(HANDLE h) { return (BOOLEAN)tt_HeapLock(h); }

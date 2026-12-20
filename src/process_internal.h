@@ -41,6 +41,7 @@
 extern char *tt_dll_path;
 extern void tt_fls_thread_init(tt_thread *t);
 extern void tt_fls_thread_exit(tt_thread *t);
+extern void tt_thread_clear_nt_priority(tt_thread *t);
 /* A CreateThread thread's way to its start routine, in tt_thread.resume_futex: created suspended, released
  * to start, in its start routine, or terminated before it got there. TerminateThread ends a thread that has
  * not reached its start routine by taking it to START_KILLED instead of stopping it where it is: on its way
@@ -66,6 +67,7 @@ extern int create_fail_ms;
 void drop_live(tt_thread *t, DWORD code);
 int env_find(const char *name, size_t nl);
 void *env_set_locked(const char *name, size_t nl, const char *value);
+void env_free_evict(void *evict);
 void peb_env_sync(void);
 void freeze_gate(tt_thread *t);
 void initial_context(const tt_thread *t, CONTEXT *c);

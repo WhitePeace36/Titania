@@ -1353,7 +1353,17 @@ pthread_mutex_t g_ea_lock = PTHREAD_MUTEX_INITIALIZER;
 struct EaKey { dev_t dev; ino_t ino; bool operator<(const EaKey &o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); } };
 struct EaEntry { BYTE flags; std::string name; std::vector<BYTE> value; };
 std::map<EaKey, std::vector<EaEntry>> g_ea_fallback;
+std::atomic<uint32_t> g_ea_fallback_cnt{ 0 };
+std::atomic<uint32_t> g_ea_xattr_any{ 0 };
 constexpr const char *EA_XATTR_PREFIX = "user.ntea.";
+
+ULONG ea_entries_size(const std::vector<EaEntry> &all)
+{
+    if (all.empty()) return 0;
+    size_t sz = 4;
+    for (const auto &e : all) sz += 5u + e.name.size() + e.value.size();
+    return (ULONG)sz;
+}
 
 bool ea_load(int fd, std::vector<EaEntry> &out)
 {
@@ -1412,7 +1422,7 @@ bool ea_store_one(int fd, const EaEntry &e)
         raw[0] = e.flags;
         memcpy(raw.data() + 1, e.value.data(), e.value.size());
         rc = fsetxattr(fd, xname.c_str(), raw.data(), raw.size(), 0);
-        if (rc == 0) return true;
+        if (rc == 0) { g_ea_xattr_any.store(1, std::memory_order_release); return true; }
     }
     if (errno == EOPNOTSUPP || errno == ENOTSUP) {
         tt::ScopedLock l(g_ea_lock);
@@ -1426,6 +1436,8 @@ bool ea_store_one(int fd, const EaEntry &e)
         if (e.value.empty()) { if (it != vec.end()) vec.erase(it); }
         else if (it != vec.end()) *it = e;
         else vec.push_back(e);
+        if (vec.empty()) g_ea_fallback.erase({ st.st_dev, st.st_ino });
+        g_ea_fallback_cnt.store((uint32_t)g_ea_fallback.size(), std::memory_order_release);
         return true;
     }
     return false;
@@ -1635,6 +1647,40 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
     IOSB_ io = { { ST_OK }, (ULONG_PTR)pos };
     memcpy(iosb, &io, sizeof io);
     return ST_OK;
+}
+
+ULONG tt_ea_size_for_fd(int fd)
+{
+    if (fd < 0) return 0;
+    std::vector<EaEntry> all;
+    return ea_load(fd, all) ? ea_entries_size(all) : 0;
+}
+
+ULONG tt_ea_size_for_path(const char *path, const struct stat &st)
+{
+    if (g_ea_fallback_cnt.load(std::memory_order_acquire)) {
+        tt::ScopedLock l(g_ea_lock);
+        auto it = g_ea_fallback.find({ st.st_dev, st.st_ino });
+        if (it != g_ea_fallback.end()) return ea_entries_size(it->second);
+    }
+    if (!path || !g_ea_xattr_any.load(std::memory_order_acquire)) return 0;
+    ssize_t n = llistxattr(path, nullptr, 0);
+    if (n <= 0) return 0;
+    std::vector<char> list((size_t)n);
+    n = llistxattr(path, list.data(), list.size());
+    if (n <= 0) return 0;
+    size_t pfx_len = strlen(EA_XATTR_PREFIX), total = 0;
+    for (size_t off = 0; off < (size_t)n; ) {
+        const char *k = list.data() + off;
+        size_t klen = strnlen(k, (size_t)n - off);
+        off += klen + 1;
+        if (klen > pfx_len && memcmp(k, EA_XATTR_PREFIX, pfx_len) == 0) {
+            ssize_t vn = lgetxattr(path, k, nullptr, 0);
+            if (vn >= 1 && (size_t)vn <= 65536u && (klen - pfx_len) <= 255u)
+                total += 5u + (klen - pfx_len) + (size_t)(vn - 1);
+        }
+    }
+    return total ? (ULONG)(4u + total) : 0;
 }
 
 namespace {

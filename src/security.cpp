@@ -12,6 +12,7 @@
 #include "util/filetime.h"
 #include "proclist.h"
 #include <sys/random.h>
+#include <unordered_map>
 #include <time.h>
 #include <new>
 
@@ -289,6 +290,7 @@ void proc_init(void)
     t->nprivs = tt_elevated ? MAX_PRIVS : STANDARD_PRIVS;
     for (int i = 0; i < t->nprivs; i++) { t->p[i].luid = privs[i].luid; t->p[i].attrs = privs[i].attrs; }
     t->group = none_group_sid();
+    t->primary_in_use = true;
     __atomic_store_n(&proc_tok, t, __ATOMIC_RELEASE);
 }
 token *process_token(void)
@@ -466,10 +468,63 @@ void *put_sid(out_buf &o, const sid_buf &s)
 /* a thread ends: its impersonation token goes (sync.cpp tt_thread_finished) */
 void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_token(t, nullptr); }
 
+/* Per-child-PID primary tokens assigned via NtSetInformationProcess(ProcessAccessToken = 9). */
+static pthread_mutex_t proc_tok_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<DWORD, token *> proc_tok_map;
+
+static void prune_dead_proc_tokens_locked(std::vector<token *> &evict)
+{
+    DWORD self_pid = (DWORD)getpid();
+    for (auto it = proc_tok_map.begin(); it != proc_tok_map.end(); ) {
+        if (it->first != self_pid && kill((pid_t)it->first, 0) < 0 && errno == ESRCH) {
+            evict.push_back(it->second);
+            it = proc_tok_map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
+{
+    DWORD pid = (DWORD)getpid();
+    if (proc_h != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref pr = tt::handle(proc_h, TT_OBJ_PROCESS);
+        if (!pr) return (NTSTATUS)0xC0000008u;   /* STATUS_INVALID_HANDLE */
+        pid = (DWORD)pr->u.process.pid;
+    }
+    if (!tok_h || (LONG_PTR)tok_h < 0) return (NTSTATUS)0xC0000008u;
+    tt::Ref tr = tt::handle(tok_h, 0);
+    if (!tr) return (NTSTATUS)0xC0000008u;       /* STATUS_INVALID_HANDLE */
+    if (tr->type != TT_OBJ_CUSTOM || tr->u.custom.kind != 'K') return (NTSTATUS)0xC0000024u; /* STATUS_OBJECT_TYPE_MISMATCH */
+    token *tk = (token *)tr->u.custom.data;
+    if (!tk) return (NTSTATUS)0xC0000008u;
+    DWORD granted = tt_handle_access(tok_h);
+    std::vector<token *> evict;
+    NTSTATUS st = 0;
+    {
+        tt::ScopedLock l(proc_tok_map_lock);
+        prune_dead_proc_tokens_locked(evict);
+        if (tk->primary_in_use) { st = (NTSTATUS)0xC000012Bu; }             /* STATUS_TOKEN_ALREADY_IN_USE */
+        else if ((tk->kind >> 8 & 0xFF) != 1) { st = (NTSTATUS)0xC00000A5u; } /* STATUS_BAD_IMPERSONATION_LEVEL */
+        else if (granted && !(granted & 0x0001u /* TOKEN_ASSIGN_PRIMARY */)) { st = (NTSTATUS)0xC0000022u; }
+        else {
+            token_ref(tk);
+            tk->primary_in_use = true;
+            auto it = proc_tok_map.find(pid);
+            if (it != proc_tok_map.end()) { evict.push_back(it->second); it->second = tk; }
+            else proc_tok_map.emplace(pid, tk);
+        }
+    }
+    for (token *e : evict) token_unref(e);
+    return st;
+}
+
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
     if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     token *tk = process_token();
+    bool owned = false;
     if (p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref r = tt::handle(p, TT_OBJ_PROCESS);
         if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -477,14 +532,23 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
+        DWORD pid = (DWORD)r->u.process.pid;
+        std::vector<token *> evict;
+        {
+            tt::ScopedLock l(proc_tok_map_lock);
+            prune_dead_proc_tokens_locked(evict);
+            auto it = proc_tok_map.find(pid);
+            if (it != proc_tok_map.end()) { tk = it->second; token_ref(tk); owned = true; }
+        }
+        for (token *e : evict) token_unref(e);
         /* a service's view of a program, or a program's of a service: the other session's, as ProcessIdToSessionId says (a
          * launcher service checks the token's session before CreateProcessAsUser) */
-        if (tt_process_session((DWORD)r->u.process.pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; }
+        if (!owned && tt_process_session(pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; owned = true; }
     }
     /* no access asked: the token open is refused (Win11 26100), after the process handle checks */
-    if (!access) { if (tk != process_token()) token_unref(tk); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!access) { if (owned) token_unref(tk); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     *t = token_handle(tk, access);
-    if (tk != process_token()) token_unref(tk);
+    if (owned) token_unref(tk);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }

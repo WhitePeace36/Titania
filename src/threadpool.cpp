@@ -110,6 +110,9 @@ struct instance {
     void *leave_cs = nullptr; HMODULE free_lib = nullptr;
     struct item_owner *owner = nullptr;   /* for DisassociateCurrentThreadFromCallback */
     struct tp_pool *pool = nullptr;       /* the pool running it (CallbackMayRunLong) */
+    struct cleanup_group *disassoc_group = nullptr;
+    void *finalization_cb = nullptr;
+    void *finalization_ctx = nullptr;
     bool disassociated = false;
     bool may_run_long = false;            /* CallbackMayRunLong ran: later calls succeed (Windows, Wine) */
 };
@@ -168,10 +171,13 @@ struct item_owner {
     uint32_t idle_waiters = 0;       /* under lock; mirrors ST_WAITERS bit in state */
     void (*free_arg)(void *) = nullptr;   /* frees a dropped job's argument (thread-pool I/O: its completion) */
     struct cleanup_group *group = nullptr;
+    struct cleanup_group *owner_group = nullptr;   /* refcounted group for disassociated-callback wait */
     HMODULE race_dll = nullptr;
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
-    void *cb = nullptr, *ctx = nullptr, *cancel_cb = nullptr;
-    int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple */
+    void *cb = nullptr, *ctx = nullptr, *cancel_cb = nullptr, *finalization_cb = nullptr;
+    int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple, 'P'osted */
+    bool auto_close = false;                                  /* 'P': reap on completion when not claimed by group */
+    bool simple_ran = false;                                  /* 'P': callback actually ran (do not fire cancel_cb) */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
     void (*destroy)(item_owner *) = nullptr;                  /* unregisters + cleans up (Close*) */
     void (*free_mem)(item_owner *) = nullptr;                 /* deletes memory when refs hits 0 */
@@ -206,7 +212,7 @@ void owner_done(item_owner *o, int what)
         /* Fast lockless path: when neither closed, drop, nor any waiter is present at the moment
          * of decrement, nobody can be waiting or about to reap o -> single CAS and never touch o again.
          * If any ST_SLOW bit appears before CAS succeeds, leave count intact (pinning o) and finish under o->lock. */
-        while ((cur & ST_SLOW) == 0) {
+        while (!o->auto_close && (cur & ST_SLOW) == 0) {
             if (__atomic_compare_exchange_n(&o->state, &cur, cur - dec, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
                 return;
         }
@@ -216,7 +222,8 @@ void owner_done(item_owner *o, int what)
         /* A thread waiting for idle (wait_idle) is woken and frees a closed object itself (bug: a callback that
          * closed its own object while CloseThreadpoolCleanupGroupMembers waited for it freed the object here,
          * without a wake: the waiter slept for good on freed memory). */
-        bool reap = idle && (after & ST_CLOSED) && !o->idle_waiters;
+        bool reap = idle && ((after & ST_CLOSED) || o->auto_close) && !o->idle_waiters;
+        if (reap) __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
         /* (drop: an unregister from the object's own callback waits for the others to return, not for idle) */
         if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
             pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
@@ -332,6 +339,8 @@ void run_instance_actions(instance &in)
     if (in.free_lib) { static FreeLibrary_fn fl = k32<FreeLibrary_fn>("FreeLibrary"); fl(in.free_lib); }
 }
 
+static void group_disassoc_done(struct cleanup_group *g);
+
 /* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
  * -> CallbackMayRunLong ran in it */
 bool run_counted(item_owner *o, void *arg, tp_pool *p)
@@ -339,11 +348,18 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
     uint64_t prev = __atomic_fetch_add(&o->state, ST_R_ONE - ST_Q_ONE, __ATOMIC_SEQ_CST);
     if (prev & ST_DROP) { if (o->free_arg) o->free_arg(arg); owner_done(o, DONE_RUNNING); return false; }   /* (may free o) */
     instance in; in.owner = o; in.pool = p;
+    in.finalization_cb = o->finalization_cb;
+    in.finalization_ctx = o->ctx;
     tp_current = o;
     o->run(o, &in, arg);
     tp_current = nullptr;
     run_instance_actions(in);
-    if (!in.disassociated) owner_done(o, DONE_RUNNING);
+    if (in.finalization_cb) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+    if (in.disassociated) {
+        if (in.disassoc_group) group_disassoc_done(in.disassoc_group);
+    } else {
+        owner_done(o, DONE_RUNNING);
+    }
     return in.may_run_long;
 }
 
@@ -389,6 +405,7 @@ DWORD WINAPI worker_main(void *arg)
     idle_worker *self = new (std::nothrow) idle_worker(local);
     if (!self) self = &local;   /* (out of memory: on the stack, as long as no APC ends the thread) */
     tp_idle_self = self;
+    item_owner *last_owner = nullptr;
     pthread_mutex_lock(&p->lock);
     for (;;) {
         bool leave = (DWORD)p->workers > p->max;   /* the maximum was lowered */
@@ -396,6 +413,7 @@ DWORD WINAPI worker_main(void *arg)
             /* closed, or the maximum lowered while waiting (bug: rechecked only after a callback, so surplus idle
              * workers stayed 30 s) */
             if (p->closed || (DWORD)p->workers > p->max) { leave = true; break; }
+            last_owner = nullptr;
             bool woken = idle_wait_locked(p, self);
             if (int d = tp_wake_delay_ms()) { pthread_mutex_unlock(&p->lock); usleep(d * 1000); pthread_mutex_lock(&p->lock); }
             /* a submit that counted on an idle worker took it off `idle` already (bug: `idle` dropped only here, so a
@@ -410,7 +428,24 @@ DWORD WINAPI worker_main(void *arg)
             if (self != &local) delete self;
             return 0;
         }
-        job j = p->jobs.front(); p->jobs.pop_front();
+        job j = p->jobs.front();
+        if (last_owner && j.owner == last_owner && p->jobs.size() > 1 && p->jobs.back().owner != last_owner) {
+            /* Fair round-robin across work objects (Win11: one TP_WORK burst cannot starve another on 1-thread pool) */
+            size_t lim = p->jobs.size() < 64 ? p->jobs.size() : 64;
+            size_t pick = 0;
+            for (size_t k = 1; k < lim; k++) {
+                if (p->jobs[k].owner != last_owner) { pick = k; break; }
+            }
+            if (pick) {
+                j = p->jobs[pick];
+                p->jobs.erase(p->jobs.begin() + (ptrdiff_t)pick);
+            } else {
+                p->jobs.pop_front();
+            }
+        } else {
+            p->jobs.pop_front();
+        }
+        last_owner = j.owner;
         pthread_mutex_unlock(&p->lock);
         bool long_run = run_counted(j.owner, j.arg, p);
         pthread_mutex_lock(&p->lock);
@@ -573,36 +608,87 @@ bool wait_idle_keep(item_owner *o, bool cancel)
 void wait_idle(item_owner *o, bool cancel) { if (wait_idle_keep(o, cancel)) o->destroy(o); }
 
 /* ---- cleanup groups ---- */
-struct cleanup_group { alignas(8) uint64_t magic = 0; pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; std::deque<item_owner *> members; };
+struct cleanup_group {
+    alignas(8) uint64_t magic = 0;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t disassoc_cv = PTHREAD_COND_INITIALIZER;
+    std::deque<item_owner *> members;
+    int active_disassoc = 0;
+    int refs = 1;
+};
+static inline void group_ref(cleanup_group *g) { if (g) __atomic_add_fetch(&g->refs, 1, __ATOMIC_ACQ_REL); }
+static inline void group_unref(cleanup_group *g)
+{
+    if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_cond_destroy(&g->disassoc_cv);
+        pthread_mutex_destroy(&g->lock);
+        delete g;
+    }
+}
+static void group_disassoc_done(cleanup_group *g)
+{
+    pthread_mutex_lock(&g->lock);
+    if (--g->active_disassoc == 0) pthread_cond_broadcast(&g->disassoc_cv);
+    pthread_mutex_unlock(&g->lock);
+    group_unref(g);
+}
 void group_add(item_owner *o)
 {
     if (!o->group) return;
+    o->owner_group = o->group;
+    group_ref(o->owner_group);
     pthread_mutex_lock(&o->group->lock); o->group->members.push_back(o); pthread_mutex_unlock(&o->group->lock);
 }
 void group_remove(item_owner *o)
 {
-    if (!o->group) return;
-    pthread_mutex_lock(&o->group->lock);
-    for (auto it = o->group->members.begin(); it != o->group->members.end(); ++it) if (*it == o) { o->group->members.erase(it); break; }
-    pthread_mutex_unlock(&o->group->lock);
+    if (o->group) {
+        pthread_mutex_lock(&o->group->lock);
+        for (auto it = o->group->members.begin(); it != o->group->members.end(); ++it) if (*it == o) { o->group->members.erase(it); break; }
+        pthread_mutex_unlock(&o->group->lock);
+        o->group = nullptr;
+    }
+    if (o->owner_group) { cleanup_group *g = o->owner_group; o->owner_group = nullptr; group_unref(g); }
 }
 
-/* TP_CALLBACK_ENVIRON v3: Version, Pool, CleanupGroup, CleanupGroupCancelCallback, RaceDll, ... */
-struct callback_env { DWORD Version; tp_pool *Pool; cleanup_group *CleanupGroup; void *CancelCallback; HMODULE RaceDll; };
+/* TP_CALLBACK_ENVIRON v1 / v3 */
+struct callback_env {
+    DWORD Version;
+    TT_PAD64(pad0)
+    tp_pool *Pool;
+    cleanup_group *CleanupGroup;
+    void *CancelCallback;
+    HMODULE RaceDll;
+    void *ActivationContext;
+    void *FinalizationCallback;
+    DWORD Flags;
+    DWORD CallbackPriority;   /* v3 only */
+    DWORD Size;               /* v3 only */
+};
+static bool env_valid_priority(const callback_env *env)
+{
+    if (!env || !tt_mem_readable(env, sizeof(DWORD))) return true;
+    if (env->Version == 3 && tt_mem_readable(env, sizeof(callback_env))) {
+        if (env->CallbackPriority > 2u /* TP_CALLBACK_PRIORITY_LOW */) return false;
+    }
+    return true;
+}
 void apply_env(item_owner *o, const callback_env *env)
 {
-    if (!env || !tt_mem_readable(env, sizeof(callback_env))) return;
+    static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
+    static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
+    if (!env || !tt_mem_readable(env, ENV_V1_CORE)) return;
     if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) { o->pool = env->Pool; pool_ref(o->pool); }
     if (env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) o->group = env->CleanupGroup;
     o->cancel_cb = env->CancelCallback;
     o->race_dll = env->RaceDll;
+    if (tt_mem_readable(env, ENV_V1_FIN)) o->finalization_cb = env->FinalizationCallback;
     group_add(o);
 }
 
 /* ---- timers (host thread; queues callbacks) ---- */
 /* due_ns: CLOCK_MONOTONIC, INT64_MAX never; due_ft: an absolute timer's next expiry (UTC FILETIME, 0: relative), which
  * a wall-clock set re-converts (timer_clock_set) */
-struct timer_entry { item_owner *owner; int64_t due_ns; DWORD period_ms; bool armed; int64_t due_ft; bool dead; };
+struct timer_entry { item_owner *owner; int64_t due_ns; DWORD period_ms; bool armed; bool is_set; int64_t due_ft; bool dead; };
 pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t t_cond = PTHREAD_COND_INITIALIZER;
 std::deque<timer_entry *> *timers;
@@ -653,7 +739,7 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
 {
     pthread_mutex_lock(&t_lock);
     if (!armed || t->dead) {
-        t->armed = false; t->due_ft = 0;
+        t->armed = false; t->is_set = false; t->due_ft = 0;
         pthread_mutex_unlock(&t_lock);
         return;
     }
@@ -661,7 +747,7 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
     bool known = false;
     for (timer_entry *x : *timers) if (x == t) known = true;
     if (!known) timers->push_back(t);
-    t->due_ns = due_ns; t->period_ms = period; t->armed = armed; t->due_ft = armed ? due_ft : 0;
+    t->due_ns = due_ns; t->period_ms = period; t->armed = armed; t->is_set = true; t->due_ft = armed ? due_ft : 0;
     /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
      * conversion and here) */
     if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, tt_timer_ft_now()), mono_ns());
@@ -1102,12 +1188,36 @@ static void run_legacy(item_owner *, instance *in, void *arg)
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);
+static void run_simple_owned(item_owner *o, instance *in, void *)
+{
+    __atomic_store_n(&o->simple_ran, true, __ATOMIC_RELEASE);
+    ((TP_SIMPLE_CALLBACK)o->cb)(in, o->ctx);
+}
+static void free_simple_owned(item_owner *o) { delete o; }
+static void destroy_simple_owned(item_owner *o) { destroy_common(o); owner_unref(o); }
+
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !tt_mem_readable((const void *)cb, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cb || !tt_mem_readable((const void *)cb, 1) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
+    static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
+    bool need_owned = false;
     tp_pool *pool = nullptr;
-    if (env && tt_mem_readable(env, sizeof(callback_env)) && env->Pool && tp_valid(env->Pool, TP_KIND_POOL))
-        pool = env->Pool;
+    if (env && tt_mem_readable(env, ENV_V1_CORE)) {
+        if (env->Pool && tp_valid(env->Pool, TP_KIND_POOL)) pool = env->Pool;
+        if ((env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) || env->RaceDll) need_owned = true;
+        if (!need_owned && tt_mem_readable(env, ENV_V1_FIN) && env->FinalizationCallback) need_owned = true;
+    }
+    if (need_owned) {
+        item_owner *o = new (std::nothrow) item_owner();
+        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        o->kind = 'P'; o->auto_close = true; o->cb = (void *)cb; o->ctx = ctx;
+        o->run = run_simple_owned; o->destroy = destroy_simple_owned; o->free_mem = free_simple_owned;
+        o->state = ST_Q_ONE;
+        apply_env(o, env);
+        submit(o, nullptr, nullptr, true);
+        return TRUE;
+    }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *p = { (void *)cb, ctx, 0 };
@@ -1160,6 +1270,16 @@ static WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
     item_owner *o = in->owner;
     in->owner = nullptr;
     if (tp_current == o) tp_current = nullptr;
+    /* Win11: TpReleaseCleanupGroupMembers still waits for active disassociated callbacks,
+     * while WaitForThreadpool*Callbacks returns immediately on owner_done(DONE_RUNNING). */
+    if (o->owner_group) {
+        cleanup_group *g = o->owner_group;
+        group_ref(g);
+        pthread_mutex_lock(&g->lock);
+        g->active_disassoc++;
+        pthread_mutex_unlock(&g->lock);
+        in->disassoc_group = g;
+    }
     owner_done(o, DONE_RUNNING);
 }
 
@@ -1205,7 +1325,7 @@ static WINAPI BOOL tt_SetThreadpoolTimerEx(tp_timer *t, const int64_t *due, DWOR
     if (!t) return FALSE;
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
     if (!o) return FALSE;
-    pthread_mutex_lock(&t_lock); bool was = t->entry.armed; pthread_mutex_unlock(&t_lock);
+    pthread_mutex_lock(&t_lock); bool was = t->entry.is_set; pthread_mutex_unlock(&t_lock);
     tt_SetThreadpoolTimer(t, due, period, window);
     owner_unref(o);
     return was;
@@ -1215,7 +1335,7 @@ static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t)
     if (!t) return FALSE;
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
     if (!o) return FALSE;
-    pthread_mutex_lock(&t_lock); bool a = t->entry.armed; pthread_mutex_unlock(&t_lock);
+    pthread_mutex_lock(&t_lock); bool a = t->entry.is_set; pthread_mutex_unlock(&t_lock);
     owner_unref(o);
     return a;
 }
@@ -1336,7 +1456,7 @@ static WINAPI void tt_CloseThreadpoolWait(wait_state *w)
  * them (their callbacks still run); WaitForThreadpoolIoCallbacks(TRUE) cancels the queued callbacks and the started
  * operations (their completions are dropped when they come). */
 
-struct tp_io { item_owner owner; uint64_t id = 0; bool native = false; };   /* native: TpAllocIoCompletion's callback */
+struct tp_io { item_owner owner; uint64_t id = 0; bool native = false; int pending_ops = 0; bool destroyed = false; };   /* native: TpAllocIoCompletion's callback */
 struct io_packet { void *ov; DWORD status; ULONG_PTR bytes; };
 struct io_binding { tp_io *io; void *legacy_fn; };   /* one of them */
 typedef void (WINAPI *TP_IO_CALLBACK)(instance *, void *, void *, ULONG, ULONG_PTR, tp_io *);
@@ -1393,7 +1513,8 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
         return;
     }
     /* the TP_IO lives while io_lock is held: its destroy takes it off the map first */
-    item_owner *o = &b.io->owner;
+    tp_io *io = b.io;
+    item_owner *o = &io->owner;
     pthread_mutex_lock(&o->lock);
     bool run = false;
     /* a started operation takes the completion, with none started it is dropped: an operation started after a cancelling wait calls
@@ -1406,18 +1527,37 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
         }
     }
     pthread_mutex_unlock(&o->lock);
+    bool drop_op_ref = false;
+    if (io->pending_ops > 0) {
+        io->pending_ops--;
+        drop_op_ref = true;
+        if (io->destroyed && io->pending_ops == 0) io_bindings->erase(it);
+    }
     pthread_mutex_unlock(&io_lock);
     if (run) submit(o, new io_packet{ ov, status, bytes }, nullptr, true);
+    if (drop_op_ref) owner_unref(o);
 }
 /* a bound file object was destroyed (its last reference went). A BindIoCompletionCallback binding has no object to close, so it goes
  * now (review 251 L2: they stayed in the map for good, one node per socket a server ever accepted). A TP_IO's stays
  * until CloseThreadpoolIo frees the TP_IO (destroy_io); no completion of the file can come any more either way */
 static void io_unbind(ULONG_PTR key)
 {
+    tp_io *unref_io = nullptr;
+    int unref_n = 0;
     pthread_mutex_lock(&io_lock);
     auto it = io_bindings->find((uint64_t)key);
-    if (it != io_bindings->end() && it->second.legacy_fn) io_bindings->erase(it);
+    if (it != io_bindings->end()) {
+        if (it->second.legacy_fn) {
+            io_bindings->erase(it);
+        } else if (it->second.io && it->second.io->destroyed) {
+            unref_io = it->second.io;
+            unref_n = unref_io->pending_ops;
+            unref_io->pending_ops = 0;
+            io_bindings->erase(it);
+        }
+    }
     pthread_mutex_unlock(&io_lock);
+    while (unref_n-- > 0) owner_unref(&unref_io->owner);
 }
 /* test hook (TITANIA_TEST_HOOKS=1): the number of thread-pool I/O bindings; -1 without the hook */
 static WINAPI LONG tt_TitaniaTestIoBindings(void)
@@ -1446,25 +1586,32 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
 }
 static void free_io(item_owner *o)
 {
-    delete (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
+    tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
+    io->~tp_io();
+    tt_heap_free(io);
 }
 static void destroy_io(item_owner *o)
 {
     tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
     tp_unreg(io, TP_KIND_IO);
-    pthread_mutex_lock(&io_lock); io_bindings->erase(io->id); pthread_mutex_unlock(&io_lock);
+    pthread_mutex_lock(&io_lock);
+    if (io->pending_ops > 0) io->destroyed = true;
+    else io_bindings->erase(io->id);
+    pthread_mutex_unlock(&io_lock);
     destroy_common(o);
     owner_unref(o);
 }
 /* the TP_IO of h, or null with the Win32 error in *err (no SetLastError: ntdll's TpAllocIoCompletion shares it) */
 static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callback_env *env, DWORD *err)
 {
-    if (!cb) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
-    tp_io *io = new tp_io();
+    if (!cb || !env_valid_priority(env)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
+    void *mem = tt_heap_alloc(sizeof(tp_io), true);
+    if (!mem) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+    tp_io *io = new (mem) tp_io();
     io->native = native;
     io->owner.kind = 'I'; io->owner.cb = (void *)cb; io->owner.ctx = ctx; io->owner.run = run_io;
     io->owner.destroy = destroy_io; io->owner.free_mem = free_io; io->owner.free_arg = io_free_packet;
-    if ((*err = io_bind(h, { io, nullptr }, &io->id))) { delete io; return nullptr; }
+    if ((*err = io_bind(h, { io, nullptr }, &io->id))) { io->~tp_io(); tt_heap_free(io); return nullptr; }
     tp_reg(io, TP_KIND_IO);
     apply_env(&io->owner, env);
     return io;
@@ -1478,8 +1625,13 @@ static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ct
 }
 static WINAPI void tt_StartThreadpoolIo(tp_io *io)
 {
+    if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
+    pthread_mutex_lock(&io_lock);
+    io->pending_ops++;
+    owner_ref(o);
+    pthread_mutex_unlock(&io_lock);
     __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
     owner_unref(o);
 }
@@ -1488,9 +1640,15 @@ static WINAPI void tt_StartThreadpoolIo(tp_io *io)
  * between the Start and this Cancel): nothing (no count below 0) */
 static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
 {
+    if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
+    bool drop_op_ref = false;
+    pthread_mutex_lock(&io_lock);
+    if (io->pending_ops > 0) { io->pending_ops--; drop_op_ref = true; }
+    pthread_mutex_unlock(&io_lock);
     owner_done(o, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
+    if (drop_op_ref) owner_unref(o);
     owner_unref(o);
 }
 /* the started operations' completions are dropped when they come (o->lock taken here) */
@@ -1658,7 +1816,7 @@ static WINAPI BOOL tt_QueryThreadpoolStackInformation(tp_pool *p, SIZE_T *info)
 enum { CLAIM_NONE, CLAIM_SELF, CLAIM_WAIT, CLAIM_RETRY };
 static int group_claim(item_owner *o)
 {
-    if (o->kind != 'W' && o->kind != 'T' && o->kind != 'I' && o->kind != 'A') return CLAIM_NONE;
+    if (o->kind != 'W' && o->kind != 'T' && o->kind != 'I' && o->kind != 'A' && o->kind != 'P') return CLAIM_NONE;
     if (tp_current == o) return CLAIM_SELF;   /* from its own callback: cannot wait for itself */
     pthread_mutex_lock(&o->lock);
     uint64_t s = __atomic_load_n(&o->state, __ATOMIC_SEQ_CST);
@@ -1676,17 +1834,19 @@ static bool close_claimed(item_owner *o, int claim)
 {
     if (claim != CLAIM_WAIT) {
         bool first = false;
+        bool ran = o->kind == 'P' && __atomic_load_n(&o->simple_ran, __ATOMIC_ACQUIRE);
         close_async(o, nullptr, &first);
-        return first;
+        return first && !ran;
     }
     pthread_mutex_lock(&o->lock);
     while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
     bool last = --o->idle_waiters == 0;
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+    bool ran = o->kind == 'P' && __atomic_load_n(&o->simple_ran, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&o->lock);
     if (last) o->destroy(o);
-    return !(prev & ST_CLOSED);
+    return !(prev & ST_CLOSED) && !ran;
 }
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
 {
@@ -1698,35 +1858,66 @@ static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
     if (!tp_valid(g, TP_KIND_GROUP)) return;
+    struct batch_item { item_owner *o; int claim; void *cancel_cb; void *obj_ctx; };
+    std::vector<batch_item> batch;
     for (;;) {
+        batch.clear();
+        bool retry = false;
         pthread_mutex_lock(&g->lock);
-        if (g->members.empty()) { pthread_mutex_unlock(&g->lock); break; }
-        item_owner *o = g->members.front();
-        int claim = group_claim(o);
-        if (claim == CLAIM_RETRY) { pthread_mutex_unlock(&g->lock); sched_yield(); continue; }
-        g->members.pop_front();
-        o->group = nullptr;
-        void *cancel_cb = o->cancel_cb;
-        void *obj_ctx = o->ctx;
-        pthread_mutex_unlock(&g->lock);
-        bool closed_by_group = false;
-        switch (o->kind) {
-        /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
-        /* cancel: owner_drop too (review 235 L3: a fire the waiter or the timer thread had counted but not yet queued
-         * was invisible to cancel_queued and ran after the call) */
-        case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } closed_by_group = close_claimed(o, claim); break;
-        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } closed_by_group = close_claimed(o, claim); break; }
-        case 'I': if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); } closed_by_group = close_claimed(o, claim); break;
-        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } closed_by_group = close_claimed(o, claim); break; }
-        default: break;
+        while (!g->members.empty()) {
+            item_owner *o = g->members.front();
+            int claim = group_claim(o);
+            if (claim == CLAIM_RETRY) { retry = true; break; }
+            g->members.pop_front();
+            o->group = nullptr;
+            batch.push_back({ o, claim, o->cancel_cb, o->ctx });
         }
-        if (cancel && cancel_cb && closed_by_group) ((void (WINAPI *)(void *, void *))cancel_cb)(obj_ctx, ctx);
+        pthread_mutex_unlock(&g->lock);
+        if (batch.empty()) {
+            if (retry) { sched_yield(); continue; }
+            break;
+        }
+        /* Pass 1: when cancelling, drop & cancel ALL queued members before waiting on any running one */
+        for (const batch_item &bi : batch) {
+            item_owner *o = bi.o;
+            switch (o->kind) {
+            case 'W': case 'P':
+                if (cancel) { owner_drop(o); cancel_queued(o); }
+                break;
+            case 'T': {
+                tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
+                timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry);
+                if (cancel) { owner_drop(o); cancel_queued(o); }
+                break;
+            }
+            case 'I':
+                if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); }
+                break;
+            case 'A': {
+                wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
+                wait_shutdown(w);
+                if (cancel) { owner_drop(o); cancel_queued(o); }
+                break;
+            }
+            default: break;
+            }
+        }
+        /* Pass 2: wait for running callbacks, close/reap each member, invoke cancel callbacks */
+        for (const batch_item &bi : batch) {
+            bool closed_by_group = close_claimed(bi.o, bi.claim);
+            if (cancel && bi.cancel_cb && closed_by_group)
+                ((void (WINAPI *)(void *, void *))bi.cancel_cb)(bi.obj_ctx, ctx);
+        }
+        if (retry) sched_yield();
     }
+    pthread_mutex_lock(&g->lock);
+    while (g->active_disassoc > 0) pthread_cond_wait(&g->disassoc_cv, &g->lock);
+    pthread_mutex_unlock(&g->lock);
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)
 {
     if (!tp_unreg(g, TP_KIND_GROUP)) return;
-    delete g;
+    group_unref(g);
 }
 
 /* ------------------------------------------------------------------ ntdll's Tp* functions
@@ -1777,9 +1968,8 @@ static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_I
 }
 static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb) return STATUS_INVALID_PARAMETER;
-    tt_TrySubmitThreadpoolCallback(cb, ctx, env);
-    return 0;
+    if (!cb || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    return tt_TrySubmitThreadpoolCallback(cb, ctx, env) ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in)
 {

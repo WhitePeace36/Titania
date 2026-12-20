@@ -353,39 +353,59 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
     std::string fl, len; int width = 0, prec = -1; bool have_w = false, have_p = false, star_w = false, star_p = false;
     char conv = 's';
     char16_t raw_conv = u's';
+    bool have_spec = false;
+    std::u16string tail;
     if (*p == u'!') {
+        have_spec = true;
         const char16_t *q = p + 1;
+        const char16_t *q_end = q;
+        unsigned stars = 0;
+        while (*q_end && *q_end != u'!') {
+            if (*q_end == u'*') stars++;
+            q_end++;
+        }
+        if (!*q_end) return false;
+        size_t spec_len = (size_t)(q_end - q);
+        if (spec_len > 30 || stars > 2) return false;   /* Win11: 32-WCHAR internal spec buffer ("%" + spec + NUL) and <= 2 '*' */
+        p = q_end + 1;
+        if (spec_len == 0) return true;                 /* "%1!!" prints nothing */
         unsigned nflags = 0;
-        while (*q == u'-' || *q == u'+' || *q == u' ' || *q == u'#' || *q == u'0') {
+        while (q < q_end && (*q == u'-' || *q == u'+' || *q == u' ' || *q == u'#' || *q == u'0')) {
             if (++nflags > 16) return false;
             char ch = (char)*q++;
             if (fl.find(ch) == std::string::npos) fl += ch;
         }
-        if (*q == u'*') { star_w = have_w = true; q++; }
-        else while (*q >= u'0' && *q <= u'9') {
-            if (width > 1000000) return false;
-            width = width * 10 + (*q++ - u'0'); have_w = true;
+        if (q < q_end && *q == u'*') { star_w = have_w = true; q++; }
+        else while (q < q_end && *q >= u'0' && *q <= u'9') {
+            if (width <= 1000000) width = width * 10 + (*q - u'0');
+            q++; have_w = true;
         }
-        if (*q == u'.') {
+        if (q < q_end && *q == u'.') {
             q++; have_p = true; prec = 0;
-            if (*q == u'*') { star_p = true; q++; }
-            else while (*q >= u'0' && *q <= u'9') {
-                if (prec > 1000000) return false;
-                prec = prec * 10 + (*q++ - u'0');
+            if (q < q_end && *q == u'*') { star_p = true; q++; }
+            else while (q < q_end && *q >= u'0' && *q <= u'9') {
+                if (prec <= 1000000) prec = prec * 10 + (*q - u'0');
+                q++;
             }
         }
         /* size prefixes */
-        if (q[0] == u'I' && q[1] == u'6' && q[2] == u'4') { len = "ll"; q += 3; }
-        else if (q[0] == u'I' && q[1] == u'3' && q[2] == u'2') { len = ""; q += 3; }
-        else if (q[0] == u'I') { len = sizeof(void *) == 8 ? "ll" : ""; q++; }
-        else if (q[0] == u'l' && q[1] == u'l') { len = "ll"; q += 2; }
-        else if (q[0] == u'h' || q[0] == u'l' || q[0] == u'w' || q[0] == u'L') len = (char)*q++;
-        raw_conv = *q;
-        conv = *q < 0x80 ? (char)*q : '\x7f';   /* no truncation into a known conversion */
-        if (!*q) return false;
-        q++;
-        if (*q != u'!') return false;
-        p = q + 1;
+        if (q + 3 <= q_end && q[0] == u'I' && q[1] == u'6' && q[2] == u'4') { len = "ll"; q += 3; }
+        else if (q + 3 <= q_end && q[0] == u'I' && q[1] == u'3' && q[2] == u'2') { len = ""; q += 3; }
+        else if (q < q_end && q[0] == u'I') { len = sizeof(void *) == 8 ? "ll" : ""; q++; }
+        else if (q + 2 <= q_end && q[0] == u'l' && q[1] == u'l') { len = "ll"; q += 2; }
+        else if (q < q_end && (q[0] == u'h' || q[0] == u'l' || q[0] == u'w' || q[0] == u'L')) len = (char)*q++;
+        if (q >= q_end) return true;
+        raw_conv = *q++;
+        conv = raw_conv < 0x80 ? (char)raw_conv : '\x7f';   /* no truncation into a known conversion */
+        if (q < q_end) tail.assign(q, q_end);
+    }
+    bool known_conv = conv == 's' || conv == 'S' || conv == 'c' || conv == 'C' ||
+                      conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o' ||
+                      conv == 'p' || conv == 'e' || conv == 'E' || conv == 'f' || conv == 'g' || conv == 'G';
+    if (have_spec && !known_conv) {
+        o->push_back(raw_conv);
+        if (!tail.empty()) *o += tail;
+        return true;
     }
     if (a.is_array ? !a.slots : (!a.va_ptr || !*a.va_ptr)) return false;
     bool is_float = conv == 'e' || conv == 'E' || conv == 'f' || conv == 'g' || conv == 'G';
@@ -467,63 +487,112 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
         for (int i = 0; i < k && i < (int)sizeof buf - 1; i++) o->push_back((unsigned char)buf[i]);
         break;
     }
-    default: o->push_back(raw_conv); break;   /* Win11: an unknown conversion prints its letter ("%1!z!" -> "z") */
+    default: break;
     }
+    if (!tail.empty()) *o += tail;
     return true;
 }
 
 /* line output with wrapping at `width` (0: none) */
 struct emitter {
     std::u16string out, line;
+    std::vector<uint8_t> brk;   /* 1 where line[i] is an unescaped breakable space */
     unsigned width;
-    void ch(char16_t c)
+    bool pending_wrap = false;
+    void flush_pending()
     {
+        if (pending_wrap) { out += line; out += u"\r\n"; line.clear(); brk.clear(); pending_wrap = false; }
+    }
+    void ch(char16_t c, bool breakable = true)
+    {
+        if (pending_wrap) {
+            flush_pending();
+            if (breakable && c == u' ') return;   /* consume the space immediately following an overflowing insert */
+        }
         line.push_back(c);
+        brk.push_back((breakable && c == u' ') ? 1u : 0u);
         if (width && line.size() >= width) wrap();
+    }
+    size_t last_break(size_t limit) const
+    {
+        for (size_t i = limit; i > 0; i--) if (brk[i - 1]) return i - 1;
+        return std::u16string::npos;
     }
     void wrap()
     {
-        size_t k = line.rfind(u' ');
-        if (k == std::u16string::npos) { out += line; out += u"\r\n"; line.clear(); return; }
-        size_t e = k; while (e > 0 && line[e - 1] == u' ') e--;
+        size_t k = last_break(line.size());
+        if (k == std::u16string::npos) { out += line; out += u"\r\n"; line.clear(); brk.clear(); return; }
+        bool only_tabs = true;
+        for (size_t j = k + 1; j < line.size(); j++) if (line[j] != u'\t') { only_tabs = false; break; }
+        if (only_tabs) k = line.size() - 1;
+        size_t e = k;
+        while (e > 0 && (line[e - 1] == u' ' || line[e - 1] == u'\t')) e--;
         out.append(line, 0, e); out += u"\r\n";
         line.erase(0, k + 1);
+        brk.erase(brk.begin(), brk.begin() + (ptrdiff_t)(k + 1));
     }
-    /* Win11: an insert is never split or broken at its own spaces; a line it fills ends right after it */
+    /* Win11: an insert is never split or broken at its own spaces, but wraps at a space before it if needed */
     void insert(const std::u16string &s)
     {
+        flush_pending();
+        size_t pre = line.size();
         line += s;
-        if (width && line.size() >= width) { out += line; out += u"\r\n"; line.clear(); }
+        brk.resize(line.size(), 0u);
+        if (width && line.size() >= width) {
+            if (pre > 0) {
+                size_t k = last_break(pre);
+                if (k != std::u16string::npos) {
+                    size_t e = k;
+                    while (e > 0 && (line[e - 1] == u' ' || line[e - 1] == u'\t')) e--;
+                    out.append(line, 0, e); out += u"\r\n";
+                    line.erase(0, k + 1);
+                    brk.erase(brk.begin(), brk.begin() + (ptrdiff_t)(k + 1));
+                }
+            }
+            if (line.size() >= width) pending_wrap = true;
+        }
     }
-    void hard(const char16_t *brk) { out += line; line.clear(); out += brk; }
-    std::u16string done() { out += line; line.clear(); return out; }
+    void hard(const char16_t *b) { flush_pending(); out += line; line.clear(); brk.clear(); out += b; }
+    std::u16string done() { flush_pending(); out += line; line.clear(); brk.clear(); return out; }
 };
 
 /* returns false with *err; stop_limit > 0 stops once emitted chars >= stop_limit (so FormatMessageW
  * does not consume further va_list args past an overflowing caller buffer) and still fills *res. */
-bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std::u16string *res, DWORD *err, bool has_width_override = false, ULONG width_override = 0, size_t stop_limit = 0)
+bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std::u16string *res, DWORD *err, bool has_width_override = false, ULONG width_override = 0, size_t stop_limit = 0, bool *overflow_from_insert = nullptr)
 {
     unsigned w = has_width_override ? width_override : (flags & F_WIDTH);
     bool ignore_breaks = has_width_override ? (w == 0xFFFFFFFFu) : (w == F_WIDTH);
     emitter em; em.width = ignore_breaks ? 0 : w;
     unsigned last = 0;
     const char16_t *p = msg.c_str();
+    if (overflow_from_insert) *overflow_from_insert = false;
     while (*p) {
         if (stop_limit && em.out.size() + em.line.size() >= stop_limit) { *res = em.done(); *err = ERROR_INSUFFICIENT_BUFFER; return false; }
         char16_t c = *p;
         if (c == u'\r' || c == u'\n') {   /* a regular line break */
             if (c == u'\r' && p[1] == u'\n') p++;
             p++;
-            if (w) em.ch(u' '); else em.hard(u"\r\n");
+            if (w) em.ch(u' ');
+            else {
+                if (stop_limit && em.out.size() + em.line.size() + 2 > stop_limit) { *res = em.done(); *err = ERROR_INSUFFICIENT_BUFFER; return false; }
+                em.hard(u"\r\n");
+            }
             continue;
         }
         if (c != u'%') { em.ch(c); p++; continue; }
         char16_t d = p[1];
         if (!d) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
         if (d == u'0') break;
-        if (d == u'n') { em.hard(u"\r\n"); p += 2; continue; }
+        if (d == u'n') {
+            if (stop_limit && em.out.size() + em.line.size() + 2 > stop_limit) { *res = em.done(); *err = ERROR_INSUFFICIENT_BUFFER; return false; }
+            em.hard(u"\r\n"); p += 2; continue;
+        }
         if (d == u'r') { em.hard(u"\r"); p += 2; continue; }
-        if (d == u't') { em.ch(u'\t'); p += 2; continue; }
+        if (d == u't') {
+            if (em.width && ((em.line.size() + 8u) & ~7u) >= em.width) em.hard(u"\r\n");
+            else em.ch(u'\t');
+            p += 2; continue;
+        }
         if (flags & F_IGNORE) {
             em.ch(u'%'); em.ch(d); p += 2;
             /* Win11 still parses an insert's !format!: one left open fails ("%1!" -> ERROR_INVALID_PARAMETER) */
@@ -550,9 +619,13 @@ bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std:
             std::u16string ins;
             if (!format_insert(p, n, *a, &last, narrow, &ins)) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
             em.insert(ins);
+            if (stop_limit && em.out.size() + em.line.size() >= stop_limit) {
+                if (overflow_from_insert) *overflow_from_insert = true;
+                *res = em.done(); *err = ERROR_INSUFFICIENT_BUFFER; return false;
+            }
             continue;
         }
-        em.ch(d);   /* %% %. %! %space and any other character */
+        em.ch(d, false);   /* %% %. %! %space and any other escaped character (non-breaking) */
         p += 2;
     }
     *res = em.done();
@@ -789,18 +862,32 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     DWORD err = 0;
     size_t cap_w = size / sizeof(WCHAR);
     size_t stop_limit = cap_w ? cap_w : 1;
-    bool overflow = false;
-    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width, stop_limit)) {
-        if (err == ERROR_INSUFFICIENT_BUFFER) overflow = true;
-        else return (NTSTATUS)0xC000000D;
+    bool overflow = false, from_insert = false;
+    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err, true, max_width, stop_limit, &from_insert)) {
+        if (err == ERROR_INSUFFICIENT_BUFFER) {
+            overflow = true;
+        } else {
+            if (buf && cap_w >= 1 && !res.empty()) {
+                size_t copy_w = std::min<size_t>(res.size(), cap_w);
+                if (!tt_probe_write_range(buf, copy_w * sizeof(WCHAR), &pst)) return pst;
+                memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+            }
+            return (NTSTATUS)0xC000000D;
+        }
     }
     ULONG need_bytes = (ULONG)((res.size() + 1) * sizeof(WCHAR));
     if (overflow || size < need_bytes) {
         if (buf && cap_w >= 1) {
-            size_t copy_w = std::min<size_t>(res.size(), cap_w - 1);
-            if (!tt_probe_write_range(buf, (copy_w + 1) * sizeof(WCHAR), &pst)) return pst;
-            if (copy_w) memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
-            buf[copy_w] = 0;
+            if (from_insert) {
+                size_t copy_w = std::min<size_t>(res.size(), cap_w - 1);
+                if (!tt_probe_write_range(buf, (copy_w + 1) * sizeof(WCHAR), &pst)) return pst;
+                if (copy_w) memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+                buf[copy_w] = 0;
+            } else if (!res.empty()) {
+                size_t copy_w = std::min<size_t>(res.size(), cap_w);
+                if (!tt_probe_write_range(buf, copy_w * sizeof(WCHAR), &pst)) return pst;
+                memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+            }
         }
         return (NTSTATUS)0x80000005; /* STATUS_BUFFER_OVERFLOW */
     }

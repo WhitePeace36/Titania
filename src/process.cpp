@@ -420,7 +420,7 @@ static bool env_path_merge(const std::string &dirs)
     }
     void *evict = changed ? env_set_locked("PATH", 4, path.c_str()) : NULL;
     pthread_mutex_unlock(&tt_env_lock);
-    if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
+    env_free_evict(evict);
     return changed;
 }
 
@@ -990,6 +990,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code);
  * it (a thread terminated while on its way out must not be dropped twice) */
 void tt_process::drop_live(tt_thread *t, DWORD code)
 {
+    ::tt_thread_clear_nt_priority(t);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0)
         tt_process_shutdown(code);   /* the last thread */
 }
@@ -1179,10 +1180,10 @@ static void thread_attach_calls(void *p)
     uint16_t sf = thread_same_teb_flags(t);
     /* Win11 26100: SKIP_THREAD_ATTACH skips both static .tls allocation (TEB->ThreadLocalStoragePointer stays NULL)
      * and DLL_THREAD_ATTACH notifications. */
-    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))
+    if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT))) {
         tt_tls_alloc_for_thread(t);
-    if (!(sf & TEB_STF_SKIP_LOADER_INIT))
         tt_fls_thread_init(t);
+    }
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
     if (!(sf & (TEB_STF_SKIP_THREAD_ATTACH | TEB_STF_SKIP_LOADER_INIT)))

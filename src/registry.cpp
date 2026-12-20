@@ -249,6 +249,8 @@ struct Registry {
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
         bool wrote = false;              /* this process appended to the log since the last compaction */
         dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
+        bool compacting = false;         /* true while compact() drops reg.lock for blocking fsync */
+        pthread_cond_t compact_cv = PTHREAD_COND_INITIALIZER;
         std::string pending;             /* records of the current write, appended when it ends */
     } hv[2];
     char boot_id[40] = "";
@@ -910,6 +912,7 @@ int lock_fd(int hive)
 void hive_lock(int hive, bool exclusive)
 {
     Registry::Hive &h = reg.hv[hive];
+    if (exclusive) while (h.compacting) pthread_cond_wait(&h.compact_cv, &reg.lock);
     if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; return; }
     if (!exclusive && h.sh_depth) { h.sh_depth++; return; }
     int fd = lock_fd(hive);
@@ -1028,7 +1031,7 @@ void refresh(int hive)
         g = __atomic_load_n(&reg.gen[hive], __ATOMIC_ACQUIRE);
         if (g == h.seen_gen) return;
     }
-    if (h.ex_depth) return;   /* a write caught up when it started, and nobody else writes now */
+    if (h.ex_depth || h.compacting) return;   /* a write/compaction caught up when it started, and nobody else writes now */
     hive_lock(hive, false);
     catch_up(hive);
     hive_unlock(hive, false);
@@ -1111,9 +1114,8 @@ struct Txn {
     int hive;
     explicit Txn(int h) : hive(h)
     {
-        bool outer = !reg.hv[h].ex_depth;
         hive_lock(h, true);
-        if (outer) catch_up(h);
+        if (reg.hv[h].ex_depth == 1) catch_up(h);
     }
     ~Txn()
     {
@@ -1161,17 +1163,32 @@ void compact(int hive)
         ok = !ferror(f) && !fflush(f);
         ok = !fclose(f) && ok;
     }
-    if (ok) ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
-    free(sbuf);
-    if (!ok) { tt_log("registry: cannot write %s\n", path.c_str()); destroy_children(&fresh); return; }
-    /* the new log: this epoch, and the volatile keys */
-    std::string body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + reg.boot_id + "\n";
-    volatile_records(&fresh, u16(), body);
-    body += "#\n";   /* changes start after this line */
+    /* the new log: this epoch, and the volatile keys (serialized before dropping reg.lock for fsync) */
+    std::string body;
+    if (ok) {
+        body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + reg.boot_id + "\n";
+        volatile_records(&fresh, u16(), body);
+        body += "#\n";   /* changes start after this line */
+    }
     destroy_children(&fresh);
-    if (tt_write_file_atomic(log_path(hive).c_str(), body.data(), body.size(), 0644, false)) {
+    std::string lpath = log_path(hive);
+    bool log_ok = false;
+    if (ok) {
+        /* Drop reg.lock across the blocking write+fsync+rename so concurrent readers never stall;
+         * h.compacting serializes any in-process writer while flock(LOCK_EX) holds cross-process exclusion. */
+        h.compacting = true;
+        pthread_mutex_unlock(&reg.lock);
+        ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
+        if (ok) log_ok = tt_write_file_atomic(lpath.c_str(), body.data(), body.size(), 0644, false);
+        pthread_mutex_lock(&reg.lock);
+        h.compacting = false;
+        pthread_cond_broadcast(&h.compact_cv);
+    }
+    free(sbuf);
+    if (!ok) { tt_log("registry: cannot write %s\n", path.c_str()); return; }
+    if (log_ok) {
         if (h.log_fd >= 0) close(h.log_fd);
-        h.log_fd = open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
+        h.log_fd = open(lpath.c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
         struct stat st;
         if (h.log_fd >= 0 && !fstat(h.log_fd, &st)) { h.log_dev = st.st_dev; h.log_ino = st.st_ino; h.log_off = st.st_size; h.checked_ino = st.st_ino; }
     } else {

@@ -565,6 +565,7 @@ static WINAPI LONG tt_NtPowerInformation(int level, void *in, ULONG inl, void *o
     /* these levels only answer: an input buffer is STATUS_INVALID_PARAMETER (Windows 10.0.26100: SystemPowerCapabilities) */
     if (in && (level == 4 || level == 5 || level == 11)) return (LONG)0xC000000Du;
     if ((level == 4 || level == 5) && (!out || outl == 0)) return (LONG)0xC000000Du;
+    if (level == 11 && !out && outl > 0) return (LONG)0xC000000Du;
     if (outl > 0 && !tt_probe_write_range(out, outl, &pst)) return (LONG)pst;
     switch (level) {
     case 11: { /* ProcessorInformation */
