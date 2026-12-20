@@ -714,6 +714,20 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
     if (!o) { if (granted_out) *granted_out = 0; return 0; }
     return tt_sd_buf_access_check(kobj_read_sd(o), o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0, desired, granted_out);
 }
+/* SIB-SD-11: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
+DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
+{
+    if (granted_out) *granted_out = 0;
+    if (!upath || !desired) return 0;
+    if (getxattr(upath, "user.wine.sd", nullptr, 0) < 0) return 0;
+    DWORD err = 0;
+    std::vector<BYTE> sd = file_sd(-1, upath, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
+    if (err || sd.size() < 20) return 0;
+    DWORD g = 0;
+    DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g);
+    if (!e && granted_out) *granted_out = g;
+    return e;
+}
 /* a Windows path's file: the Unix path, or the error */
 static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
 {
@@ -949,7 +963,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
         return tt_key_sd(h, what, err);
     }
     tt::Ref r = tt::handle(h);
-    if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (!r && (!known_handle(h) || ((h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) && type != 0 && type != 6 /* SE_KERNEL_OBJECT */))) { *err = ERROR_INVALID_HANDLE; return {}; }
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) { *err = 233 /* ERROR_PIPE_NOT_CONNECTED */; return {}; }
@@ -1075,7 +1089,7 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     if (!h) return ERROR_INVALID_HANDLE;
     if (is_registry_type(type)) return tt_key_store(h, what, sd, autoinh);
     tt::Ref r = tt::handle(h);
-    if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
+    if (!r && (!known_handle(h) || ((h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) && type != 0 && type != 6 /* SE_KERNEL_OBJECT */))) return ERROR_INVALID_HANDLE;
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) return 233 /* ERROR_PIPE_NOT_CONNECTED */;

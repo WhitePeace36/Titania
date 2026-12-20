@@ -921,18 +921,27 @@ static void test_object_security(void)
         CHECK(GetNamedSecurityInfoA(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &dacl, NULL, &nsd) == ERROR_SUCCESS);
         CHECK(owner && !strcmp(sid_str(owner), uac ? me : "S-1-5-32-544") && dacl && dacl->AceCount == 2);
         LocalFree(nsd);
-        f = CreateFileA(path, GENERIC_READ | WRITE_DAC | WRITE_OWNER | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        /* DACL only grants SYSTEM; Win11 denies GENERIC_READ but grants owner implicit READ_CONTROL|WRITE_DAC.
+         * Also verify INVALID_HANDLE_VALUE ((HANDLE)-1) is rejected for SE_FILE_OBJECT (never aliases GetCurrentProcess). */
+        SetLastError(0xdeadbeef);
+        CHECK(CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(GetSecurityInfo(INVALID_HANDLE_VALUE, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &nsd) == ERROR_INVALID_HANDLE);
+        CHECK(SetSecurityInfo(INVALID_HANDLE_VALUE, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_INVALID_HANDLE);
+        f = CreateFileA(path, READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(f != INVALID_HANDLE_VALUE);
         nsd = NULL; dacl = NULL;
         CHECK(GetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &nsd) == ERROR_SUCCESS && dacl && dacl->AceCount == 2);
         LocalFree(nsd);
         CHECK(GetKernelObjectSecurity(f, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && !strcmp(sd_str(buf, DACL_SECURITY_INFORMATION), "D:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
-        /* SetSecurityInfo on the handle: the group, and an unprotected DACL from parts */
+        /* SetSecurityInfo on the handle: clear to NULL DACL first (so WRITE_OWNER can be opened under Win11 DACL enforcement), then group & protected/unprotected DACLs */
+        CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
+        CloseHandle(f);
+        f = CreateFileA(path, GENERIC_READ | WRITE_DAC | WRITE_OWNER | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
         PSID ba = NULL; CHECK(ConvertStringSidToSidA("BA", &ba));
         CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, GROUP_SECURITY_INFORMATION, NULL, ba, NULL, NULL) == ERROR_SUCCESS);
         CHECK(!strcmp(file_sd_str(path, GROUP_SECURITY_INFORMATION), "G:BA"));
-        CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
-        CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
         CHECK((sd = sddl_sd("D:(A;;FR;;;WD)")) != NULL);
         PACL d2 = NULL; BOOL pr, df; GetSecurityDescriptorDacl(sd, &pr, &d2, &df);
         CHECK(SetSecurityInfo(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, d2, NULL) == ERROR_SUCCESS);
@@ -1879,9 +1888,11 @@ static void test_creation_sd_r2(void)
         CHECK(SDDL_IS(handle_sd_str(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION), "D:"));
         CloseHandle(h);
         CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:"));
-        /* an existing file ignores the descriptor (CREATE_ALWAYS, OPEN_ALWAYS) */
+        /* empty DACL denies GENERIC_WRITE on reopen; an existing file ignores the descriptor on OPEN_ALWAYS / CREATE_ALWAYS */
         LocalFree(sd); sd = sddl_sd("D:(A;;GA;;;WD)"); sa.lpSecurityDescriptor = sd;
-        h = CreateFileA(f, GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE && GetLastError() == ERROR_ALREADY_EXISTS); CloseHandle(h);
+        SetLastError(0xdeadbeef);
+        CHECK(CreateFileA(f, GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        h = CreateFileA(f, READ_CONTROL, 0, &sa, OPEN_ALWAYS, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE && GetLastError() == ERROR_ALREADY_EXISTS); CloseHandle(h);
         CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:"));
         LocalFree(sd);
         /* an owner the token may not give: ERROR_INVALID_OWNER, nothing made; an invalid descriptor too */

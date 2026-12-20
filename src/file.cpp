@@ -733,88 +733,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             }
         }
     }
-    /* SIB-SD-11: enforce explicit user.wine.sd xattr DACL on existing file/dir opens (zero cost when xattr absent). */
-    auto file_xattr_sd_check = [](const char *path, DWORD desired, DWORD *granted_out) -> DWORD {
-        if (granted_out) *granted_out = 0;
-        if (!path || !desired) return 0;
-        uint8_t stack_buf[512];
-        const uint8_t *raw = stack_buf;
-        std::vector<uint8_t> heap_buf;
-        ssize_t r = getxattr(path, "user.wine.sd", stack_buf, sizeof stack_buf);
-        if (r < 0 && errno == ERANGE) {
-            ssize_t sz = getxattr(path, "user.wine.sd", nullptr, 0);
-            if (sz >= 22 && sz <= 65536) {
-                heap_buf.resize((size_t)sz);
-                r = getxattr(path, "user.wine.sd", heap_buf.data(), heap_buf.size());
-                raw = heap_buf.data();
-            }
-        }
-        if (r < 22 || raw[0] != 1 || raw[1] != 0) return 0;
-        DWORD hdr[5];
-        memcpy(hdr, raw + 2, sizeof hdr);
-        /* TT_SD_DYNAMIC (0x10000) relies on parent DACL inheritance; allow inline (full inheritance wired in Wave 1374). */
-        if (hdr[0] & 0x10000u) return 0;
-        uint64_t total = 22;
-        for (int i = 1; i < 5; i++) total += hdr[i];
-        if (total > (uint64_t)r) return 0;
-        WORD ctrl = (WORD)((hdr[0] & 0x7FFFu) | 0x8000u /* SE_SELF_RELATIVE */);
-        if (!(ctrl & 0x0004u) && !(desired & 0x01000000u)) return 0;
-        auto sid_ok = [](const uint8_t *q, DWORD l) -> bool {
-            return l >= 8 && q[0] == 1 && q[1] <= 15 && (DWORD)(8u + 4u * q[1]) <= l;
-        };
-        auto acl_ok = [](const uint8_t *q, DWORD l) -> bool {
-            if (l < 8 || (q[0] != 2 && q[0] != 4)) return false;
-            WORD asz = tt_rd16_le(q + 2);
-            if (asz < 8 || asz > l) return false;
-            WORD cnt = tt_rd16_le(q + 4);
-            size_t pos = 8;
-            for (WORD i = 0; i < cnt; i++) {
-                if (pos + 4 > asz) return false;
-                WORD esz = tt_rd16_le(q + pos + 2);
-                if (esz < 4 || pos + esz > asz) return false;
-                pos += esz;
-            }
-            return true;
-        };
-        static const uint8_t def_sid[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0 };
-        const uint8_t *p = raw + 22;
-        if (hdr[1] && !sid_ok(p, hdr[1])) return 0;
-        const uint8_t *own = hdr[1] ? p : def_sid; DWORD own_l = hdr[1] ? hdr[1] : (DWORD)sizeof def_sid; p += hdr[1];
-        if (hdr[2] && !sid_ok(p, hdr[2])) return 0;
-        const uint8_t *grp = hdr[2] ? p : def_sid; DWORD grp_l = hdr[2] ? hdr[2] : (DWORD)sizeof def_sid; p += hdr[2];
-        if ((ctrl & 0x0010u) && hdr[3] && !acl_ok(p, hdr[3])) return 0;
-        const uint8_t *sacl = (ctrl & 0x0010u) && hdr[3] ? p : nullptr; DWORD sacl_l = sacl ? hdr[3] : 0; p += hdr[3];
-        if ((ctrl & 0x0004u) && hdr[4] && !acl_ok(p, hdr[4])) return 0;
-        const uint8_t *dacl = (ctrl & 0x0004u) && hdr[4] ? p : nullptr; DWORD dacl_l = dacl ? hdr[4] : 0;
-        auto a4 = [](DWORD v) -> DWORD { return (v + 3u) & ~3u; };
-        DWORD off_own = 20u;
-        DWORD off_grp = off_own + a4(own_l);
-        DWORD off_sacl = sacl ? off_grp + a4(grp_l) : 0u;
-        DWORD cur_off = sacl ? off_sacl + a4(sacl_l) : off_grp + a4(grp_l);
-        DWORD off_dacl = dacl ? cur_off : 0u;
-        DWORD sd_sz = dacl ? off_dacl + a4(dacl_l) : cur_off;
-        std::vector<uint8_t> sd(sd_sz, 0);
-        sd[0] = 1; sd[1] = 0;
-        tt_wr16_le(&sd[2], ctrl);
-        tt_wr32_le(&sd[4], off_own);
-        tt_wr32_le(&sd[8], off_grp);
-        tt_wr32_le(&sd[12], off_sacl);
-        tt_wr32_le(&sd[16], off_dacl);
-        memcpy(&sd[off_own], own, own_l);
-        memcpy(&sd[off_grp], grp, grp_l);
-        if (sacl) memcpy(&sd[off_sacl], sacl, sacl_l);
-        if (dacl) memcpy(&sd[off_dacl], dacl, dacl_l);
-        static const DWORD file_map[4] = { 0x00120089u, 0x00120116u, 0x001200A0u, 0x001F01FFu };
-        extern DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted);
-        DWORD g = 0;
-        DWORD err = tt_access_check_host(sd.data(), desired, file_map, &g);
-        if (err == 1338 /* ERROR_INVALID_SECURITY_DESCR */) return 0;
-        if (!err && granted_out) *granted_out = g;
-        return err;
-    };
+    /* SIB-SD-11: enforce user.wine.sd xattr DACL (including real owner defaults & TT_SD_DYNAMIC inheritance) on existing opens. */
     if (existed && !created_dir && acc) {
+        extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
         DWORD sd_g = 0;
-        if (DWORD se = file_xattr_sd_check(up, acc, &sd_g)) {
+        if (DWORD se = tt_file_xattr_access_check(up, S_ISDIR(st.st_mode), acc, &sd_g)) {
             free(up);
             set_file_err(se, se == 1314 ? (NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */ : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
             return INVALID_HANDLE_VALUE;
