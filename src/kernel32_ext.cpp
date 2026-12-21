@@ -1601,6 +1601,31 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
     return true;
 }
 
+extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out)
+{
+    tt::Ref pr = tt::handle(p, TT_OBJ_PROCESS);
+    if (!pr) {
+        if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */;
+        return false;
+    }
+    if (!tt_process_access_ok(p, 0x0400 | 0x0010 /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */)) {
+        if (err_out) *err_out = ERROR_ACCESS_DENIED;
+        return false;
+    }
+    DWORD pid = (DWORD)pr->u.process.pid;
+    std::vector<remote_mod> raw;
+    DWORD err = ERROR_PARTIAL_COPY;
+    if (!collect_remote_modules_h(p, pid, raw, &err)) {
+        if (err_out) *err_out = err;
+        return false;
+    }
+    for (const auto &rm : raw) {
+        if (!rm.me.modBaseAddr) continue;
+        cb(ctx, (DWORD64)(uintptr_t)rm.me.modBaseAddr, rm.me.modBaseSize, rm.me.szExePath);
+    }
+    return true;
+}
+
 static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
 {
     int scope = tt_process_scope(pid);
@@ -2359,22 +2384,28 @@ struct WsWatchEntry_ { void *pc, *va; ULONG_PTR tid; };
 static WsWatchEntry_ g_ws_watch_ring[4096];
 static size_t g_ws_watch_count = 0;
 
-void tt_ws_watch_record(void *pc, void *va)
+void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
 {
+    if (!pages) return;
     ULONG_PTR tid = tt_thread_has_teb() ? (ULONG_PTR)tt_thread_id(tt_current()) : 0;
+    uintptr_t a = (uintptr_t)base;
     tt::ScopedLock l(g_ws_watch_lk);
-    if (g_ws_watch_count < 4096) {
-        g_ws_watch_ring[g_ws_watch_count++] = WsWatchEntry_{ pc, va, tid };
+    for (size_t i = 0; i < pages && g_ws_watch_count < 4096; i++) {
+        g_ws_watch_ring[g_ws_watch_count++] = WsWatchEntry_{ pc, (void *)(a + (i << 12)), tid };
     }
 }
 
 static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
 {
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
-    if (!tt_process_access_ok(p, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-    if (p == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(tt::handle(p, TT_OBJ_PROCESS).get())) {
-        __atomic_store_n(&tt_ws_watch_enabled, true, __ATOMIC_RELEASE);
+    bool is_self = (p == (HANDLE)(LONG_PTR)-1);
+    tt::Ref pr;
+    if (!is_self) {
+        pr = tt::handle(p, TT_OBJ_PROCESS);
+        if (!pr) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
+        is_self = tt_process_is_self(pr.get());
     }
+    if (!tt_process_access_ok(p, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (is_self) __atomic_store_n(&tt_ws_watch_enabled, true, __ATOMIC_RELEASE);
     return TRUE;
 }
 struct ENUM_PAGE_FILE_INFORMATION_ { DWORD cb, Reserved; SIZE_T TotalSize, TotalInUse, PeakUsage; };
@@ -2523,10 +2554,17 @@ static WINAPI BOOL tt_K32EnumPageFilesA(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
 }
 static WINAPI BOOL tt_K32GetWsChanges(HANDLE p, PSAPI_WS_WATCH_INFORMATION_ *info, DWORD cb)
 {
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
+    bool is_self = (p == (HANDLE)(LONG_PTR)-1);
+    tt::Ref pr;
+    if (!is_self) {
+        pr = tt::handle(p, TT_OBJ_PROCESS);
+        if (!pr) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
+        is_self = tt_process_is_self(pr.get());
+    }
     if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!info || cb < sizeof *info) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     if (!tt_mem_writable(info, cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (!is_self) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
     std::vector<WsWatchEntry_> drained;
     {
         tt::ScopedLock l(g_ws_watch_lk);
@@ -2556,11 +2594,44 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
         tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */);
         return FALSE;
     }
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
+    bool is_self = (p == (HANDLE)(LONG_PTR)-1);
+    tt::Ref pr;
+    if (!is_self) {
+        pr = tt::handle(p, TT_OBJ_PROCESS);
+        if (!pr) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
+        is_self = tt_process_is_self(pr.get());
+    }
     if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (!info || *cb < sizeof *info) { *cb = sizeof *info; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
+    DWORD buf_sz = *cb;
+    if (!info || buf_sz < sizeof *info) { *cb = sizeof *info; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    if (!tt_mem_writable(info, buf_sz)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    if (!is_self) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
+    std::vector<WsWatchEntry_> drained;
+    {
+        tt::ScopedLock l(g_ws_watch_lk);
+        if (g_ws_watch_count) {
+            size_t cap = buf_sz / sizeof *info;
+            size_t take = std::min<size_t>(g_ws_watch_count, cap > 1 ? cap - 1 : 0);
+            if (!take) {
+                *cb = (DWORD)((g_ws_watch_count + 1) * sizeof *info);
+                return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+            }
+            drained.assign(g_ws_watch_ring, g_ws_watch_ring + take);
+            memmove(g_ws_watch_ring, g_ws_watch_ring + take, (g_ws_watch_count - take) * sizeof(WsWatchEntry_));
+            g_ws_watch_count -= take;
+        }
+    }
+    if (drained.empty()) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
+    for (size_t i = 0; i < drained.size(); i++) {
+        info[i].BasicInfo.FaultingPc = drained[i].pc;
+        info[i].BasicInfo.FaultingVa = drained[i].va;
+        info[i].FaultingThreadId = drained[i].tid;
+        info[i].Flags = 0;
+    }
+    memset(&info[drained.size()], 0, sizeof info[drained.size()]);
+    *cb = (DWORD)((drained.size() + 1) * sizeof *info);
+    return TRUE;
 }
 
 /* process memory through process_vm_readv/writev: faults are reported instead of crashing, and

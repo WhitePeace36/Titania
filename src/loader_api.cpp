@@ -353,7 +353,7 @@ static const ULONG UNLOAD_EVENTS = 64;
 struct unload_trace_mem {
     ULONG element_size;
     ULONG element_count;
-    unload_event_ *events_ptr;   /* NULL until the first unload, as on Windows */
+    unload_event_ *events_ptr;   /* points to events[0] (ntdll:exception dereferences *trace unconditionally) */
     unload_event_ events[UNLOAD_EVENTS];
 };
 static constexpr size_t UNLOAD_TRACE_MAP_SZ = (sizeof(unload_trace_mem) + 0xFFFu) & ~(size_t)0xFFFu;

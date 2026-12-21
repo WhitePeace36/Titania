@@ -941,7 +941,7 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
     uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
-    region_node *below = region_find((void *)next);
+    region_node *below = next >= lo ? region_find((void *)next) : nullptr;
     bool below_guard_or_res = below && (below->r.state == MEM_RESERVE ||
                                         (below->r.state == MEM_COMMIT && (below->r.prot & 0x100u)));
     /* Committed stack PAGE_GUARD above StackLimit whose lower neighbor is already plain RW is a user

@@ -714,9 +714,13 @@ struct callback_env {
 static bool env_valid_priority(const callback_env *env)
 {
     if (!env || !tt_mem_readable(env, sizeof(DWORD))) return true;
-    if (env->Version != 1u && env->Version != 3u) return false;
-    if (env->Version == 3 && tt_mem_readable(env, sizeof(callback_env))) {
-        if (env->CallbackPriority > 2u /* TP_CALLBACK_PRIORITY_LOW */) return false;
+    DWORD ver = 0;
+    memcpy(&ver, &env->Version, sizeof ver);
+    if (ver != 1u && ver != 3u) return false;
+    if (ver == 3u && tt_mem_readable(env, sizeof(callback_env))) {
+        DWORD prio = 0;
+        memcpy(&prio, &env->CallbackPriority, sizeof prio);
+        if (prio > 2u /* TP_CALLBACK_PRIORITY_LOW */) return false;
     }
     return true;
 }

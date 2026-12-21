@@ -295,55 +295,31 @@ struct remote_mod_dbg {
     DWORD checksum = 0;
     WORD machine = 0;
 };
+extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out);
+
 bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out, DWORD *err_out)
 {
     out.clear();
     if (!process) { if (err_out) *err_out = 0xC0000008u /* STATUS_INVALID_HANDLE */; return false; }
     auto gpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId");
     if (!gpid || !gpid(process)) { if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */; return false; }
-    typedef BOOL (WINAPI *epm_t)(HANDLE, HMODULE *, DWORD, DWORD *, DWORD);
-    typedef DWORD (WINAPI *gmfn_t)(HANDLE, HMODULE, WCHAR *, DWORD);
-    struct MINF_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
-    typedef BOOL (WINAPI *gmi_t)(HANDLE, HMODULE, MINF_ *, DWORD);
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
-    auto epm = api<epm_t>("kernel32", "K32EnumProcessModulesEx");
-    auto gmfn = api<gmfn_t>("kernel32", "K32GetModuleFileNameExW");
-    auto gmi = api<gmi_t>("kernel32", "K32GetModuleInformation");
-    auto rpm = api<rpm_t>("kernel32", "ReadProcessMemory");
-    if (!epm || !gmfn || !gmi) { if (err_out) *err_out = 0xC000000Bu; return false; }
-    DWORD needed = 0;
-    std::vector<HMODULE> mods(256);
-    if (!epm(process, mods.data(), (DWORD)(mods.size() * sizeof(HMODULE)), &needed, 3 /* LIST_MODULES_ALL */)) {
-        if (err_out) *err_out = tt_get_last_error();
-        return false;
-    }
-    if (needed > mods.size() * sizeof(HMODULE)) {
-        mods.resize(std::min<size_t>(needed / sizeof(HMODULE), 4096));
-        if (!epm(process, mods.data(), (DWORD)(mods.size() * sizeof(HMODULE)), &needed, 3)) {
-            if (err_out) *err_out = tt_get_last_error();
-            return false;
-        }
-    }
-    size_t count = std::min<size_t>(needed / sizeof(HMODULE), mods.size());
-    out.reserve(count);
-    for (size_t i = 0; i < count; i++) {
-        HMODULE hm = mods[i];
-        if (!hm) continue;
+    struct Ctx { HANDLE proc; rpm_t rpm; std::vector<remote_mod_dbg> *out; };
+    Ctx ctx = { process, api<rpm_t>("kernel32", "ReadProcessMemory"), &out };
+    auto on_mod = [](void *c, DWORD64 base, DWORD size, const WCHAR *wpath) {
+        Ctx *x = (Ctx *)c;
         remote_mod_dbg r;
-        r.base = (DWORD64)(uintptr_t)hm;
-        WCHAR wb[1024] = {};
-        DWORD wl = gmfn(process, hm, wb, 1024);
-        if (wl && wl < 1024) {
-            r.wpath.assign(wb, wl);
-            char *u = tt_w2u(wb, (int)wl);
+        r.base = base;
+        r.size = size;
+        if (wpath && wpath[0]) {
+            r.wpath.assign(wpath);
+            char *u = tt_w2u(r.wpath.c_str(), (int)r.wpath.size());
             if (u) { r.path = u; free(u); }
         }
-        MINF_ mi = {};
-        if (gmi(process, hm, &mi, sizeof mi)) r.size = mi.SizeOfImage;
-        if (rpm) {
+        if (x->rpm) {
             uint8_t hdr[1024];
             SIZE_T got = 0;
-            if (rpm(process, hm, hdr, sizeof hdr, &got) && got >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
+            if (x->rpm(x->proc, (const void *)(uintptr_t)base, hdr, sizeof hdr, &got) && got >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
                 uint32_t pe = 0;
                 memcpy(&pe, hdr + 0x3C, 4);
                 if (pe <= got && got - pe >= 24 && memcmp(hdr + pe, "PE\0\0", 4) == 0) {
@@ -360,7 +336,12 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
                 }
             }
         }
-        out.push_back(std::move(r));
+        x->out->push_back(std::move(r));
+    };
+    DWORD err = 0;
+    if (!tt_k32_enum_remote_modules(process, on_mod, &ctx, &err)) {
+        if (err_out) *err_out = err;
+        return false;
     }
     return true;
 }

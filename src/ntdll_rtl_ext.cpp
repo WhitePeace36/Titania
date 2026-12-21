@@ -1852,13 +1852,14 @@ TT_EXPORTS("kernel32", ntdll_rtl_xstate_k32, TT_X(GetEnabledXStateFeatures), TT_
 
 /* the switch kernel32's Wow64DisableWow64FsRedirection sets too (bug: a variable of its own, no path followed it);
  * a 64-bit process is not a WOW64 process */
-static inline void sync_wow64_fsredir_tls64(DWORD val)
+void tt_sync_wow64_fsredir_tls64(DWORD val)
 {
 #if !TT_64
-    uint8_t *teb32 = tt_teb();
-    if (teb32) {
-        uint32_t teb64_u = *(uint32_t *)(teb32 + 0xF70 /* TEB32.GdiBatchCount */);
-        if (teb64_u) *(uint64_t *)((uintptr_t)teb64_u + 0x1480 + 8 * 8 /* TEB64.TlsSlots[WOW64_TLS_FILESYSREDIR] */) = (uint64_t)val;
+    /* Write directly to our owned TEB64 companion (TEB32 - 0x2000) rather than dereferencing
+     * guest-writable TEB32.GdiBatchCount (+0xF70). */
+    if (tt_thread_has_teb()) {
+        uint8_t *teb64 = tt_teb() - 0x2000;
+        *(uint64_t *)(teb64 + 0x1480 + 8 * 8 /* TEB64.TlsSlots[WOW64_TLS_FILESYSREDIR] */) = (uint64_t)val;
     }
 #else
     (void)val;
@@ -1869,7 +1870,7 @@ static WINAPI NTSTATUS tt_RtlWow64EnableFsRedirection(BOOLEAN enable)
 {
     if (TT_64) return (NTSTATUS)0xC0000002;   /* STATUS_NOT_IMPLEMENTED */
     tt_wow64_fsredir_off = !enable;
-    sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
+    tt_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return ST_SUCCESS;
 }
 
@@ -1880,7 +1881,7 @@ static WINAPI NTSTATUS tt_RtlWow64EnableFsRedirectionEx(ULONG disable, ULONG *ol
     if (!old_val) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_val(old_val, (ULONG)tt_wow64_fsredir_off, &st)) return st;
     tt_wow64_fsredir_off = disable;
-    sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
+    tt_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return ST_SUCCESS;
 }
 

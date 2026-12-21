@@ -130,6 +130,12 @@ typedef struct {
     void *FaultingVa;
 } WS_WATCH_INFO_;
 
+typedef struct {
+    WS_WATCH_INFO_ BasicInfo;
+    ULONG_PTR FaultingThreadId;
+    ULONG_PTR Flags;
+} WS_WATCH_INFO_EX_;
+
 static void test_psapi_sysinfo(void)
 {
     HMODULE hps = LoadLibraryA("psapi.dll");
@@ -293,6 +299,42 @@ static void test_dbghelp_remote(const char *self_exe)
     CHECK(ok, "spawn dbghelp child gle=%lu", (unsigned long)GetLastError());
     if (ok) {
         CHECK(WaitForSingleObject(ev_ready, 10000) == WAIT_OBJECT_0, "dbghelp child ready");
+        /* Review #3/#5: remote process handle must NOT drain self's WsWatch ring, and GetWsChangesEx drains with tid */
+        {
+            HMODULE hps = LoadLibraryA("psapi.dll");
+            typedef BOOL (WINAPI *GetWs_t)(HANDLE, WS_WATCH_INFO_ *, DWORD);
+            typedef BOOL (WINAPI *GetWsEx_t)(HANDLE, WS_WATCH_INFO_EX_ *, DWORD *);
+            GetWs_t pGetWs = hps ? (GetWs_t)(void *)GetProcAddress(hps, "GetWsChanges") : NULL;
+            GetWsEx_t pGetWsEx = hps ? (GetWsEx_t)(void *)GetProcAddress(hps, "GetWsChangesEx") : NULL;
+            void *p = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (pGetWs && pGetWsEx && p) {
+                *(volatile BYTE *)p = 0x11;
+                *((volatile BYTE *)p + 0x1000) = 0x22;
+                VirtualLock(p, 0x2000);
+                WS_WATCH_INFO_ rem[8];
+                SetLastError(0);
+                CHECK(!pGetWs(pi.hProcess, rem, sizeof(rem)) && GetLastError() == ERROR_NO_MORE_ITEMS,
+                      "remote GetWsChanges must not drain self ring gle=%lu", (unsigned long)GetLastError());
+                WS_WATCH_INFO_EX_ ex[16];
+                DWORD ex_cb = sizeof(ex);
+                SetLastError(0);
+                CHECK(!pGetWsEx(pi.hProcess, ex, &ex_cb) && GetLastError() == ERROR_NO_MORE_ITEMS,
+                      "remote GetWsChangesEx must not drain self ring gle=%lu", (unsigned long)GetLastError());
+                ex_cb = sizeof(ex);
+                memset(ex, 0xCC, sizeof(ex));
+                CHECK(pGetWsEx(GetCurrentProcess(), ex, &ex_cb), "self GetWsChangesEx intact after remote call");
+                int hit0 = 0, hit1 = 0;
+                DWORD my_tid = GetCurrentThreadId();
+                for (int i = 0; i < 16 && (ex[i].BasicInfo.FaultingPc || ex[i].BasicInfo.FaultingVa); i++) {
+                    if (ex[i].BasicInfo.FaultingVa == p && ex[i].FaultingThreadId == my_tid) hit0 = 1;
+                    if (ex[i].BasicInfo.FaultingVa == (BYTE *)p + 0x1000 && ex[i].FaultingThreadId == my_tid) hit1 = 1;
+                }
+                CHECK(hit0 && hit1, "GetWsChangesEx recorded both pages with tid=%lu (%d,%d)", (unsigned long)my_tid, hit0, hit1);
+                VirtualUnlock(p, 0x2000);
+                VirtualFree(p, 0, MEM_RELEASE);
+            }
+            if (hps) FreeLibrary(hps);
+        }
         if (pEnumModW) {
             g_dbg_mod_count = 0;
             CHECK(pEnumModW(pi.hProcess, dbg_enum_cb_w, NULL) && g_dbg_mod_count >= 2,
@@ -351,6 +393,29 @@ static DWORD WINAPI veh_raise_thr(void *arg)
     (void)arg;
     RaiseException(0xE0141401u, 0, 0, NULL);
     return 1;
+}
+
+/* Review #1: concurrent double-remove of a live VEH while handler is blocked must not UAF */
+static HANDLE g_veh_entered_ev = NULL, g_veh_release_ev = NULL;
+static volatile LONG g_veh_dbl_hits = 0;
+static LONG CALLBACK veh_dbl_remove_cb(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == 0xE0141402u) {
+        InterlockedIncrement(&g_veh_dbl_hits);
+        SetEvent(g_veh_entered_ev);
+        WaitForSingleObject(g_veh_release_ev, 5000);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD WINAPI veh_dbl_remove_thr(void *vh)
+{
+    if (WaitForSingleObject(g_veh_entered_ev, 5000) == WAIT_OBJECT_0) {
+        RemoveVectoredExceptionHandler(vh);
+        RemoveVectoredExceptionHandler(vh);
+        SetEvent(g_veh_release_ev);
+    }
+    return 0;
 }
 
 #ifdef __x86_64__
@@ -473,6 +538,20 @@ static void test_ntdll_and_seh(const char *self_exe)
         CHECK(RemoveVectoredExceptionHandler(vh) == 0, "extra RemoveVEH returns 0");
     }
 
+    /* 4f2. Review #1: concurrent double-remove while VEH is live must not UAF on return */
+    {
+        g_veh_dbl_hits = 0;
+        g_veh_entered_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        g_veh_release_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        void *vh = AddVectoredExceptionHandler(1, veh_dbl_remove_cb);
+        HANDLE rm_th = CreateThread(NULL, 0, veh_dbl_remove_thr, vh, 0, NULL);
+        RaiseException(0xE0141402u, 0, 0, NULL);
+        if (rm_th) { WaitForSingleObject(rm_th, 5000); CloseHandle(rm_th); }
+        CHECK(g_veh_dbl_hits == 1, "VEH double-remove during live handler survived cleanly (%ld)", (long)g_veh_dbl_hits);
+        CloseHandle(g_veh_entered_ev);
+        CloseHandle(g_veh_release_ev);
+    }
+
     /* 4g. ContinueDebugEvent accepts DBG_EXCEPTION_HANDLED (0x00010001) */
     {
         char cmd[1024];
@@ -565,6 +644,30 @@ static void test_ntdll_and_seh(const char *self_exe)
         }
         if (vh) RemoveVectoredExceptionHandler(vh);
     }
+
+    /* 4j2. Review #4: guard fault at DeallocationStack with MEM_RESERVE immediately below must NOT grow/corrupt StackLimit */
+    {
+        void *vh = AddVectoredExceptionHandler(1, guard_veh_cb);
+        BYTE *teb = (BYTE *)NtCurrentTeb();
+        BYTE *orig_limit = *(BYTE **)(teb + 0x10);
+        BYTE *dealloc = *(BYTE **)(teb + 0x1478);
+        if (orig_limit && dealloc && dealloc > (BYTE *)0x20000) {
+            void *below = VirtualAlloc(dealloc - 0x10000, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+            if (below && VirtualAlloc(dealloc, 0x1000, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD)) {
+                *(BYTE **)(teb + 0x10) = dealloc;
+                g_guard_hits = 0;
+                volatile BYTE v = *dealloc;
+                (void)v;
+                BYTE *after_limit = *(BYTE **)(teb + 0x10);
+                CHECK(g_guard_hits == 1 && after_limit == dealloc,
+                      "DeallocationStack guard raised VEH (%d) and kept StackLimit=%p (expected %p)",
+                      g_guard_hits, after_limit, dealloc);
+                *(BYTE **)(teb + 0x10) = orig_limit;
+            }
+            if (below) VirtualFree(below, 0, MEM_RELEASE);
+        }
+        if (vh) RemoveVectoredExceptionHandler(vh);
+    }
 #else
     /* 4k. i386: RtlFormatMessage %1!#llx! is 32-bit (1 slot) */
     {
@@ -597,6 +700,15 @@ static void test_ntdll_and_seh(const char *self_exe)
                       "TEB64.TlsSlots[8] synced: 0x%llx", (unsigned long long)*tls8);
                 pRedir(oldv, &cur);
                 CHECK(*tls8 == (uint64_t)oldv, "TEB64.TlsSlots[8] restored");
+                /* Review #2: guest write to TEB32+0xF70 must NOT crash Wow64Disable/RevertWow64FsRedirection */
+                DWORD saved_gdi = *(DWORD *)(teb32 + 0xF70);
+                *(DWORD *)(teb32 + 0xF70) = 0xDEADBEEFu;
+                void *oldp = NULL;
+                CHECK(Wow64DisableWow64FsRedirection(&oldp) && *tls8 == 1ull,
+                      "Wow64DisableWow64FsRedirection immune to guest TEB32.GdiBatchCount");
+                CHECK(Wow64RevertWow64FsRedirection(oldp) && *tls8 == (uint64_t)(uintptr_t)oldp,
+                      "Wow64RevertWow64FsRedirection immune to guest TEB32.GdiBatchCount");
+                *(DWORD *)(teb32 + 0xF70) = saved_gdi;
             }
         }
     }

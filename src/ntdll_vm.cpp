@@ -1544,10 +1544,9 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     }
     if (mlock((void *)a, e - a)) return errno == ENOMEM || errno == EPERM || errno == EAGAIN ? ST_WORKING_SET_QUOTA : ST_INVALID_PARAMETER;
     extern bool tt_ws_watch_enabled;
-    extern void tt_ws_watch_record(void *pc, void *va);
+    extern void tt_ws_watch_record_range(void *pc, void *base, size_t pages);
     if (__builtin_expect(__atomic_load_n(&tt_ws_watch_enabled, __ATOMIC_RELAXED), 0)) {
-        void *pc = __builtin_return_address(0);
-        for (uintptr_t p = a; p < e; p += 0x1000u) tt_ws_watch_record(pc, (void *)p);
+        tt_ws_watch_record_range(__builtin_return_address(0), (void *)a, (size_t)((e - a) >> 12));
     }
     void *ab = (void *)a; SIZE_T len = e - a;
     memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
