@@ -211,12 +211,16 @@ static void test_vm_free_avl_and_writewatch(void)
 static jmp_buf g_exc_jmp;
 static volatile DWORD g_exc_code;
 static volatile int g_exc_use_jmp;
+static volatile DWORD g_exc_seq[4];
+static volatile int g_exc_seq_n;
 
 static LONG CALLBACK exc_veh(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == STATUS_GUARD_PAGE_VIOLATION || code == STATUS_ACCESS_VIOLATION) {
         g_exc_code = code;
+        if (g_exc_seq_n < 4) g_exc_seq[g_exc_seq_n++] = code;
+        if (g_exc_use_jmp == 2 && code == STATUS_GUARD_PAGE_VIOLATION) return EXCEPTION_CONTINUE_EXECUTION;
         if (g_exc_use_jmp) longjmp(g_exc_jmp, 1);
         if (code == STATUS_GUARD_PAGE_VIOLATION) return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -249,9 +253,76 @@ static void test_proc_number_and_duphandle(void)
         g_exc_use_jmp = 0;
         CHECK(g_exc_code == STATUS_ACCESS_VIOLATION, "GetCurrentProcessorNumberEx(NULL) exc=%#lx", (unsigned long)g_exc_code);
 
-        /* DuplicateHandle: invalid src/sp/tp MUST NOT lift PAGE_GUARD on dst */
+        /* Straddling PAGE_GUARD + PAGE_NOACCESS at base+0xFFE: delivers GUARD then AV without fatal host fault */
+        uint8_t *strad = (uint8_t *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(strad != NULL, "straddle 2-page alloc");
+        if (strad) {
+            CHECK(VirtualProtect(strad, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "strad guard p0");
+            CHECK(VirtualProtect(strad + 4096, 4096, PAGE_NOACCESS, &oldp), "strad noaccess p1");
+            g_exc_code = 0;
+            g_exc_seq_n = 0;
+            g_exc_use_jmp = 2;
+            if (!setjmp(g_exc_jmp)) {
+                GetCurrentProcessorNumberEx((PROCESSOR_NUMBER *)(strad + 0xFFE));
+            }
+            g_exc_use_jmp = 0;
+            CHECK(g_exc_seq_n == 2 &&
+                  g_exc_seq[0] == STATUS_GUARD_PAGE_VIOLATION &&
+                  g_exc_seq[1] == STATUS_ACCESS_VIOLATION,
+                  "straddle exc seq n=%d [0]=%#lx [1]=%#lx", g_exc_seq_n, (unsigned long)g_exc_seq[0], (unsigned long)g_exc_seq[1]);
+            VirtualFree(strad, 0, MEM_RELEASE);
+        }
+
+        /* DuplicateHandle: restricted sp/tp (no PROCESS_DUP_HANDLE) precedence & PAGE_GUARD preservation */
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         CHECK(ev != NULL, "CreateEventW");
+        HANDLE restricted = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        CHECK(restricted != NULL, "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)");
+        if (restricted) {
+            CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "rearm PAGE_GUARD for restricted");
+            HANDLE sentinel = (HANDLE)(uintptr_t)0x1234u;
+            /* Restricted sp + invalid src + PAGE_GUARD dst -> ERROR_ACCESS_DENIED, guard intact */
+            BOOL rok = DuplicateHandle(restricted, (HANDLE)(uintptr_t)0xDEADBEEFu, GetCurrentProcess(),
+                                       (HANDLE *)gp, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            CHECK(!rok && GetLastError() == ERROR_ACCESS_DENIED && (DWORD)last_ntstatus() == 0xC0000022u,
+                  "Dup(restricted sp, bad src) ok=%d err=%lu nt=%#lx", rok, GetLastError(), (unsigned long)last_ntstatus());
+            CHECK(page_has_guard(gp), "Dup(restricted sp, bad src) lifted PAGE_GUARD!");
+
+            /* Restricted sp + NULL tp + DUPLICATE_CLOSE_SOURCE + PAGE_GUARD dst -> ERROR_ACCESS_DENIED, guard intact, ev NOT closed */
+            rok = DuplicateHandle(restricted, ev, NULL, (HANDLE *)gp, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            CHECK(!rok && GetLastError() == ERROR_ACCESS_DENIED && (DWORD)last_ntstatus() == 0xC0000022u,
+                  "Dup(restricted sp, NULL tp, CLOSE_SOURCE) ok=%d err=%lu nt=%#lx", rok, GetLastError(), (unsigned long)last_ntstatus());
+            CHECK(page_has_guard(gp), "Dup(restricted sp, NULL tp, CLOSE_SOURCE) lifted PAGE_GUARD!");
+            CHECK(SetEvent(ev), "ev must stay open when restricted sp denied DUPLICATE_CLOSE_SOURCE");
+
+            /* Restricted tp + invalid src + normal dst -> ERROR_ACCESS_DENIED and dst NOT zeroed */
+            rok = DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)0xDEADBEEFu, restricted,
+                                  &sentinel, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            CHECK(!rok && GetLastError() == ERROR_ACCESS_DENIED && (DWORD)last_ntstatus() == 0xC0000022u &&
+                  sentinel == (HANDLE)(uintptr_t)0x1234u,
+                  "Dup(restricted tp, bad src) ok=%d err=%lu nt=%#lx dst=%p", rok, GetLastError(), (unsigned long)last_ntstatus(), sentinel);
+
+            /* Restricted tp + invalid src + PAGE_GUARD dst -> ERROR_ACCESS_DENIED, guard intact */
+            rok = DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)0xDEADBEEFu, restricted,
+                                  (HANDLE *)gp, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            CHECK(!rok && GetLastError() == ERROR_ACCESS_DENIED && (DWORD)last_ntstatus() == 0xC0000022u,
+                  "Dup(restricted tp, guard dst) ok=%d err=%lu nt=%#lx", rok, GetLastError(), (unsigned long)last_ntstatus());
+            CHECK(page_has_guard(gp), "Dup(restricted tp, guard dst) lifted PAGE_GUARD!");
+
+            /* Restricted tp + DUPLICATE_CLOSE_SOURCE on temp event -> ERROR_ACCESS_DENIED, guard intact, temp closed */
+            HANDLE ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(ev2 != NULL, "CreateEventW ev2");
+            if (ev2) {
+                rok = DuplicateHandle(GetCurrentProcess(), ev2, restricted, (HANDLE *)gp, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+                CHECK(!rok && GetLastError() == ERROR_ACCESS_DENIED && (DWORD)last_ntstatus() == 0xC0000022u,
+                      "Dup(restricted tp, CLOSE_SOURCE) ok=%d err=%lu nt=%#lx", rok, GetLastError(), (unsigned long)last_ntstatus());
+                CHECK(page_has_guard(gp), "Dup(restricted tp, CLOSE_SOURCE) lifted PAGE_GUARD!");
+                CHECK(!CloseHandle(ev2) && GetLastError() == ERROR_INVALID_HANDLE, "ev2 closed by DUPLICATE_CLOSE_SOURCE");
+            }
+            CloseHandle(restricted);
+        }
+
+        /* DuplicateHandle: invalid src/sp/tp MUST NOT lift PAGE_GUARD on dst */
 
         CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "rearm PAGE_GUARD");
         BOOL ok = DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)0xDEADBEEFu, GetCurrentProcess(),

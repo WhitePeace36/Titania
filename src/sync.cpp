@@ -985,20 +985,41 @@ static inline bool dst_has_guard(const void *p, size_t n)
 }
 static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
-    /* Validate sp / tp / src BEFORE probing dst so invalid-handle calls never lift PAGE_GUARD on dst. */
+    /* Validate sp / tp / src (and process rights / rundown) BEFORE probing dst so invalid/denied calls never lift PAGE_GUARD on dst. */
     extern DWORD tt_spawn_pid(HANDLE h);
+    extern bool tt_spawn_ended(HANDLE h);
+    extern void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying);
     auto pid_of = [](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)tt_spawn_pid(p); };
     pid_t spid = pid_of(sp), tpid = pid_of(tp), me = getpid();
     if (!spid) { tt_set_last_nt_error((NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */); return FALSE; }
+    if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+        return FALSE;
+    }
+    if (sp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(sp)) {
+        tt_spawn_sync_exited(sp, false);
+        tt_set_last_nt_error((NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */);
+        return FALSE;
+    }
     if (!tpid && (tp || dst || !(opts & 1))) {
         if (opts & 1) {
             /* DUPLICATE_CLOSE_SOURCE still closes src on bad target process without touching dst */
-            bool cok = tt_duplicate_handle_internal(sp, src, tp ? tp : (HANDLE)(LONG_PTR)-4, NULL, access, inherit, opts);
-            if (!cok) set_last_ntstatus(tp ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC000000D);
-            if (!tp) tt_set_last_nt_error((NTSTATUS)0xC000000D);
+            (void)tt_duplicate_handle_internal(sp, src, tp ? tp : (HANDLE)(LONG_PTR)-4, NULL, access, inherit, opts);
+            DWORD err = tt_get_last_error();
+            if (!tp && err == ERROR_INVALID_HANDLE) tt_set_last_nt_error((NTSTATUS)0xC000000D);
+            else set_last_ntstatus(tt_dup_error_status(err));
             return FALSE;
         }
         tt_set_last_nt_error(tp ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC000000D);
+        return FALSE;
+    }
+    if (tpid && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40 /* PROCESS_DUP_HANDLE */)) {
+        if (opts & 1) {
+            (void)tt_duplicate_handle_internal(sp, src, tp, NULL, access, inherit, opts);
+            set_last_ntstatus(tt_dup_error_status(tt_get_last_error()));
+        } else {
+            tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+        }
         return FALSE;
     }
     if (spid == me) {

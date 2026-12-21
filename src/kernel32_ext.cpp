@@ -162,18 +162,25 @@ static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 |
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp: 0-XMM rdtscp/sched_getcpu */
-static WINAPI __attribute__((noinline, cold)) void proc_num_fault_ms(void *p, NTSTATUS st)
+extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
+static WINAPI __attribute__((noinline, cold)) bool proc_num_fault_ms(void *p, NTSTATUS st)
 {
-    ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
-    tt_RaiseException((DWORD)st, 0, 2, info);
+    for (;;) {
+        uintptr_t base = (uintptr_t)p;
+        uintptr_t fa = base && tt_peek_fault_addr >= base && tt_peek_fault_addr < base + sizeof(PROCESSOR_NUMBER_)
+                       ? tt_peek_fault_addr : base;
+        ULONG_PTR info[2] = { 1, (ULONG_PTR)fa };
+        tt_RaiseException((DWORD)st, 0, 2, info);
+        if (st != (NTSTATUS)0x80000001) return false;
+        st = (NTSTATUS)0xC0000005;
+        if (tt_probe_write_range(p, sizeof(PROCESSOR_NUMBER_), &st)) return true;
+    }
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p)
 {
     NTSTATUS pst = (NTSTATUS)0xC0000005;
-    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) {
-        proc_num_fault_ms(p, pst);
-        if (pst != (NTSTATUS)0x80000001) return;
-    }
+    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0))
+        if (!proc_num_fault_ms(p, pst)) return;
     DWORD cpu = tt_current_cpu_rdtscp_ms();
     p->Group = 0;
     p->Number = (BYTE)cpu;
