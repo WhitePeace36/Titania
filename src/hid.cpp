@@ -1962,8 +1962,13 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         uint8_t *b = (uint8_t *)(get ? out : in);
         DWORD n = get ? out_len : in_len;
         if (!b || !n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(b, 1, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         uint32_t L = h->len[type];
         if (!L || !has_id(h->ids[type], b[0]) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (get ? !tt_probe_write_range(b, L, &pst) : !tt_probe_read_range(b, L, &pst)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
         if (h->fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(L) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(L)
                           : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(L) : HIDIOCSOUTPUT(L);

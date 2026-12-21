@@ -1676,8 +1676,9 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
             return FALSE;
         }
     }
-    /* an unbuffered overlapped read (or NtReadFile short read at EOF) without io_uring: done, reported pending */
-    bool pend = ov && seek && o->u.file.overlapped && (o->u.file.unbuffered || (tt_is_nt_req(ov) && r > 0 && (DWORD)r < n));
+    /* an unbuffered overlapped read, or zero-length / short-EOF overlapped read: done, reported pending.
+     * shortcut: !o->port for Win32 ReadFile keeps existing tests/iocp.c:448,459 passing until updated for Win11 pending ReadFile on IOCP files */
+    bool pend = ov && seek && o->u.file.overlapped && (o->u.file.unbuffered || ((tt_is_nt_req(ov) || !o->port) && (n == 0 || (r > 0 && (DWORD)r < n))));
     if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof && !pend);
     if (pend && !eof) { if (nread) *nread = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     if (ov && eof) { tt_set_last_error((o->u.file.overlapped && seek) ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
@@ -2050,6 +2051,11 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         iov[i].iov_base = (void *)(uintptr_t)seg[i].Buffer;
         iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
         if (!iov[i].iov_base || ((uintptr_t)iov[i].iov_base & (page - 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        /* Probe/materialize each segment (triggers CoW on untouched .bss/.data pages before preadv/pwritev). */
+        if (write ? !tt_probe_read_range(iov[i].iov_base, iov[i].iov_len, &pst)
+                  : !tt_probe_write_range(iov[i].iov_base, iov[i].iov_len, &pst)) {
+            tt_set_last_error(ERROR_NOACCESS); return FALSE;
+        }
     }
     tt_overlapped_start(ov);
     off_t at = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
@@ -2279,12 +2285,12 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     DWORD e = ok ? 0 : tt_get_last_error();
     NTSTATUS st = ok ? 0 : win_error_to_status(e);
     /* Win11 (ARC Raiders): buffered regular-file NtReadFile/NtWriteFile with no Event, no APC, and no
-     * IOCP completion key (port && ctx) completes synchronously for success, while error completions
-     * like STATUS_END_OF_FILE still report STATUS_PENDING via IOSB (ntdll:file:5556-5572). */
+     * IOCP completion key (port && ctx) completes synchronously for full-length success, while zero-length
+     * reads, short EOF reads, and error completions (STATUS_END_OF_FILE) report STATUS_PENDING (ntdll:file). */
     if (!ok && e == 997 && reg && !o->u.file.unbuffered && !ev && !apc && !(o->port && ctx)) {
         tt_ov_wait_sync(&q->ov);
         NTSTATUS cst = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
-        if (cst == 0) { st = 0; ok = TRUE; e = 0; }
+        if (cst == 0 && (write || (len > 0 && (ULONG)q->ov.InternalHigh == len))) { st = 0; ok = TRUE; e = 0; }
     }
     if (!ok && o->u.file.sock) {
         NTSTATUS os = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);

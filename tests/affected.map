@@ -7897,3 +7897,12 @@ src/d2d1.h                     ^(d2d1|d2d1_geom|test_wave_v_conf_tail_1439)\b
 src/d2d1_geom.cpp              ^(d2d1|d2d1_geom|test_wave_v_conf_tail_1439)\b
 src/d2d1_target.cpp            ^(d2d1|test_wave_v_conf_tail_1439)\b
 tests/test_wave_v_conf_tail_1439.c ^test_wave_v_conf_tail_1439\b
+src/util/random.h              ^test_wave_x_cow_ntdll_1439\b
+src/kernel32_ext.cpp           ^test_wave_x_cow_ntdll_1439\b
+src/file.cpp                   ^test_wave_x_cow_ntdll_1439\b
+src/hid.cpp                    ^test_wave_x_cow_ntdll_1439\b
+src/uring.cpp                  ^test_wave_x_cow_ntdll_1439\b
+src/iocp.cpp                   ^test_wave_x_cow_ntdll_1439\b
+src/ntdll.cpp                  ^test_wave_x_cow_ntdll_1439\b
+src/atom.cpp                   ^test_wave_x_cow_ntdll_1439\b
+tests/test_wave_x_cow_ntdll_1439.c ^test_wave_x_cow_ntdll_1439\b

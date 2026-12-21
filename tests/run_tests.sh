@@ -3186,6 +3186,7 @@ if have_dll d3d11.dll && have_dll dxgi.dll; then
 else
     run "test_wave_v_conf_tail_1439 (Wave V Phase 1 tail without DXVK: d2d1 geometry + prntvpt/localui/odbc32 parity)" "TEST_WAVE_V_CONF_TAIL_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_v_conf_tail_1439.exe nogpu
 fi
+run "test_wave_x_cow_ntdll_1439 (Wave X 1439: CoW EFAULT siblings, pipe alertable NtCreateFile, i386 PE32+ NtQuerySection, pinned global atoms, overlapped read & QVM parity)" "TEST_WAVE_X_COW_NTDLL_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_x_cow_ntdll_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

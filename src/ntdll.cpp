@@ -938,7 +938,13 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 DWORD eff = tt_file_access(access) | (access & 0x01000000u);
                 po->u.file.access = eff;
                 tt_handle_set_access(h, eff | 0x00800000u);
-                if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) tt_file_set_mode_extra(po.get(), 0x10u);
+                if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) {
+                    tt_file_set_mode_extra(po.get(), 0x10u);
+                    if (po->u.file.pipe) {
+                        extern void tt_pipe_set_alertable(tt_pipe *p, bool on);
+                        tt_pipe_set_alertable(po->u.file.pipe, true);
+                    }
+                }
             }
             memcpy(out, &h, sizeof h);
             io->Information = 1;   /* FILE_OPENED */
@@ -6809,6 +6815,8 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     auto vq = [](const void *a, MBI_ *m) { DWORD e = 0; return tt_virtual_query(a, m, sizeof *m, &e); };
     switch (cls) {
     case 0: case 8: {   /* MemoryBasicInformation / MemoryPrivilegedBasicInformation */
+        extern uintptr_t tt_max_app_address(void);
+        if ((uintptr_t)base > tt_max_app_address()) return ST_INVALID_PARAMETER;
         MBI_ m;
         SIZE_T n = vq(base, &m);
         if (!n) return ST_INVALID_PARAMETER;
@@ -8090,9 +8098,16 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
             }
         }
         SII sii = {};
-        sii.TransferAddress = (void *)(uintptr_t)(image_base + entry_rva);
-        sii.MaximumStackSize = (SIZE_T)stk_res;
-        sii.CommittedStackSize = (SIZE_T)stk_com;
+        if (!TT_64 && magic == 0x20Bu) {
+            /* WoW64 NtQuerySection(SectionImageInformation) reports fixed 32-bit thunk sentinels for PE32+ images. */
+            sii.TransferAddress = (void *)(uintptr_t)0x81231234u;
+            sii.MaximumStackSize = 0x100000u;
+            sii.CommittedStackSize = 0x10000u;
+        } else {
+            sii.TransferAddress = (void *)(uintptr_t)(image_base + entry_rva);
+            sii.MaximumStackSize = (SIZE_T)stk_res;
+            sii.CommittedStackSize = (SIZE_T)stk_com;
+        }
         sii.SubSystemType = subsys;
         sii.MinorSubsystemVersion = sub_min; sii.MajorSubsystemVersion = sub_maj;
         sii.MajorOperatingSystemVersion = os_maj; sii.MinorOperatingSystemVersion = os_min;

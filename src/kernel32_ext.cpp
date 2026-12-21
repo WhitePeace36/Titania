@@ -2756,12 +2756,27 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     } else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got != (ssize_t)n && self) {
+    if (got != (ssize_t)n) {
+        int saved_errno = errno;
         extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
-        bool retry = tt_lazy_export_dir(addr, n);
-        if (tt_vm_ws_materialize(addr, n)) retry = true;
-        if (tt_vm_ws_materialize(buf, n)) retry = true;
-        if (retry) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+        extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* kernel32_vm.cpp */
+        size_t off = got > 0 ? (size_t)got : 0;
+        size_t rem = n - off;
+        bool retry = false;
+        if (self) {
+            if (tt_lazy_export_dir((const char *)addr + off, rem)) retry = true;
+            if (tt_vm_ws_materialize((const char *)addr + off, rem)) retry = true;
+        }
+        if (tt_vm_ws_materialize((char *)buf + off, rem)) retry = true;
+        if (tt_vm_cow_materialize((char *)buf + off, rem)) retry = true;
+        if (retry) {
+            struct iovec l2 = { (char *)buf + off, rem }, r2 = { (char *)addr + off, rem };
+            ssize_t got2 = process_vm_readv(pid, &l2, 1, &r2, 1, 0);
+            if (got2 > 0) got = (ssize_t)off + got2;
+            else if (got <= 0) got = got2;
+        } else {
+            errno = saved_errno;
+        }
     }
     if (got < 0 && errno == EPERM) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }

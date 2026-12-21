@@ -43,6 +43,8 @@
 #include <vector>
 #include <new>
 
+extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
+
 #define TT_NOSP __attribute__((no_stack_protector))
 #define TT_AI inline __attribute__((always_inline))
 extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);
@@ -918,6 +920,9 @@ bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
 {
     ssize_t r;
     do r = p->write ? write(fd, p->buf, p->n) : read(fd, p->buf, p->n); while (r < 0 && errno == EINTR);
+    if (r < 0 && !p->write && errno == EFAULT && tt_vm_cow_materialize(p->buf, p->n)) {
+        do r = read(fd, p->buf, p->n); while (r < 0 && errno == EINTR);
+    }
     if (r < 0 && errno == EAGAIN) return false;
     if (r < 0) { *status = errno_status(errno); *bytes = 0; return true; }
     if (r == 0 && !p->write && p->n) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }   /* the writer closed: ERROR_BROKEN_PIPE */
@@ -942,6 +947,9 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     if (fd_is_socket(p->o, fd)) {
         ssize_t r;
         do r = p->write ? send(fd, p->buf, p->n, MSG_DONTWAIT | MSG_NOSIGNAL) : recv(fd, p->buf, p->n, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        if (r < 0 && !p->write && errno == EFAULT && tt_vm_cow_materialize(p->buf, p->n)) {
+            do r = recv(fd, p->buf, p->n, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        }
         if (r < 0 && errno == EAGAIN) return false;
         if (r < 0) { *status = errno_status(errno); *bytes = 0; return true; }
         if (r == 0 && !p->write && p->n) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
@@ -952,6 +960,9 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
         struct iovec v = { p->buf, p->n };
         ssize_t r;
         do r = p->write ? pwritev2(fd, &v, 1, -1, RWF_NOWAIT) : preadv2(fd, &v, 1, -1, RWF_NOWAIT); while (r < 0 && errno == EINTR);
+        if (r < 0 && !p->write && errno == EFAULT && tt_vm_cow_materialize(p->buf, p->n)) {
+            do r = preadv2(fd, &v, 1, -1, RWF_NOWAIT); while (r < 0 && errno == EINTR);
+        }
         if (r >= 0) {
             if (r == 0 && !p->write && p->n) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
             *status = 0; *bytes = (DWORD)r;
@@ -1721,6 +1732,7 @@ static ssize_t sio_nb_rw(int fd, void *buf, size_t n, bool write)
 ssize_t tt::SyncIo::read(int fd, void *buf, size_t n, uint8_t *hint)
 {
     bool nowait = !hint || !(__atomic_load_n(hint, __ATOMIC_RELAXED) & NO_NOWAIT);
+    bool cow_retried = false;
     for (;;) {
         ssize_t r;
         if (nowait) { iovec v = { buf, n }; r = preadv2(fd, &v, 1, -1, RWF_NOWAIT); }
@@ -1731,6 +1743,10 @@ ssize_t tt::SyncIo::read(int fd, void *buf, size_t n, uint8_t *hint)
         }
         if (r >= 0) return r;
         if (errno == EINTR) continue;
+        if (errno == EFAULT && !cow_retried) {
+            cow_retried = true;
+            if (tt_vm_cow_materialize(buf, n)) continue;
+        }
         if (errno == EAGAIN && !nowait) continue;   /* ready, but another reader drained it first: poll again */
         if ((errno == EOPNOTSUPP || errno == EINVAL || errno == ENOSYS) && nowait) {
             nowait = false; if (hint) __atomic_or_fetch(hint, NO_NOWAIT, __ATOMIC_RELAXED); continue;

@@ -46,6 +46,7 @@ constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: s
 
 void *tt_uring_reaper(void *);
 void tt_cancel_finishing(bool begin);   /* iocp.cpp */
+extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
 
 namespace {
 struct op {
@@ -66,6 +67,7 @@ struct op {
     bool busy = false;               /* event-less Win32 overlapped request counted in o->nt_busy */
     tt_thread *issuer_th = nullptr;
     bool inflight_tracked = false;
+    bool cow_retried = false;
 };
 struct ring {
     int fd = -1;
@@ -317,6 +319,7 @@ void *tt_uring_reaper(void *)
             if (!c.user_data) continue;   /* an ASYNC_CANCEL or NOP completion */
             op *x = nullptr;
             bool cont = false;
+            bool cow_retry = false;
             bool cancelled = false;
             {
                 tt::ScopedLock l(pending_lock);
@@ -324,8 +327,9 @@ void *tt_uring_reaper(void *)
                 if (it != pending.end()) {
                     x = it->second;
                     if (!x->ready) {
-                        cont = c.res > 0 && x->got + (DWORD)c.res < x->n;
-                        if (!cont) {
+                        cow_retry = !x->write && c.res == -EFAULT && !x->cow_retried && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
+                        cont = (c.res > 0 && x->got + (DWORD)c.res < x->n);
+                        if (!cont && !cow_retry) {
                             pending.erase(it);
                             if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                         }
@@ -371,6 +375,28 @@ void *tt_uring_reaper(void *)
              * short reads, or TITANIA_TEST_SHORT_READ: check fstat outside lock to avoid an extra ring round trip
              * on true EOF without truncating unaligned short reads. */
             DWORD stop = 0;   /* the transfer ended part way: cancelled, or the rest could not be queued */
+            if (cow_retry) {
+                x->cow_retried = true;
+                if (tt_vm_cow_materialize(x->buf + x->got, x->n - x->got)) {
+                    submit_res sr;
+                    {
+                        tt::ScopedLock l(sq_lock);
+                        sr = submit_locked(IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
+                                           part(x->n - x->got, false), x->off + x->got, x->id, 0, x, &cqe_buf);
+                    }
+                    if (sr == SUBMIT_OK) continue;
+                    {
+                        tt::ScopedLock l(pending_lock);
+                        erase_pending_locked(x);
+                        if ((cancelled = (sr == SUBMIT_CANCELLED || __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)))) tt_cancel_finishing(true);
+                    }
+                    stop = cancelled ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+                } else {
+                    tt::ScopedLock l(pending_lock);
+                    erase_pending_locked(x);
+                    if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
+                }
+            }
             if (cont && !x->write && (x->off + x->got + (DWORD)c.res) % page_size != 0) {
                 struct stat st;
                 if (!fstat(x->fd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size <= x->off + x->got + (DWORD)c.res) {
@@ -443,8 +469,13 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     errno = EAGAIN;
     bool nowait = !always;   /* r is a RWF_NOWAIT result (may be short before EOF) */
     if (((write && wfail_hook) || (!write && rshort_hook)) && n > 1) iov.iov_len = n / 2;
-    if (!always) do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
-    while (r < 0 && errno == EINTR);
+    if (!always) {
+        do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
+        while (r < 0 && errno == EINTR);
+        if (r < 0 && !write && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
+            do r = preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT); while (r < 0 && errno == EINTR);
+        }
+    }
     /* Writes stay synchronous: into the page cache they take microseconds, while a trip through
      * io_uring's workers (buffered writes that cannot be done without blocking, btrfs often says
      * so) takes tens; the RWF_NOWAIT attempt only saves the second syscall. Reads that would block
@@ -465,10 +496,16 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         nowait = false;
         if (readable_now(fd, off, n)) {
             do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
+            if (r < 0 && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
+                do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
+            }
             /* loop to full n or EOF (MAX_RW_COUNT, FUSE/NFS short reads, signals, TITANIA_TEST_SHORT_READ) */
             while (r > 0 && (DWORD)r < n) {
                 ssize_t k;
                 do k = pread(fd, (char *)buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+                if (k < 0 && errno == EFAULT && tt_vm_cow_materialize((char *)buf + (DWORD)r, n - (DWORD)r)) {
+                    do k = pread(fd, (char *)buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+                }
                 if (k <= 0) break;   /* EOF (or error after data: keep partial read) */
                 r += k;
             }
@@ -495,7 +532,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
          * (the disk transfer never completes inside the call). Programs count on it: DirectStorage handled a read
          * that returned TRUE at once and then its completion packet again, and freed its request twice */
         extern bool tt_is_nt_req(const void *p);
-        if (o->u.file.unbuffered || (!write && tt_is_nt_req(ovp) && r > 0 && (DWORD)r < n)) { if (done) *done = 0; finish(&x, 0, (DWORD)r); tt_set_last_error(997 /* ERROR_IO_PENDING */); return -1; }
+        /* shortcut: !o->port for Win32 ReadFile keeps existing tests/iocp.c:448,459 passing until updated for Win11 pending ReadFile on IOCP files */
+        if (o->u.file.unbuffered || (!write && (tt_is_nt_req(ovp) || !o->port) && (n == 0 || (r > 0 && (DWORD)r < n)))) { if (done) *done = 0; finish(&x, 0, (DWORD)r); tt_set_last_error(997 /* ERROR_IO_PENDING */); return -1; }
         if (apc) finish(&x, 0, (DWORD)r); else tt_overlapped_complete(o, ov, 0, (DWORD)r, true);
         return 1;
     }

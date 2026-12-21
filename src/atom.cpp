@@ -55,6 +55,7 @@ typedef LONG NTST;
 #define ST_MORE_ENTRIES          ((NTST)0x00000105)   /* internal: a string atom */
 
 #define MAXINTATOM_ 0xC000
+#define GLOBAL_ATOM_FIRST 1u    /* 0xC000 is invalid; 0xC001..0xC017 are Win11's pinned global atoms */
 #define USER_ATOM_FIRST 0x28u   /* the user table starts at 0xC028: 0xC001..0xC027 are the formats and classes user32 registers at boot */
 #define MAX_ATOM_LEN 255
 #define MAX_ATOMS 0x4000
@@ -295,7 +296,7 @@ static local_table *get_local_table()
 
 namespace {
 /* one layout for 32- and 64-bit processes */
-static constexpr uint32_t SHARED_VERSION = 2u;
+static constexpr uint32_t SHARED_VERSION = 3u;
 static constexpr uint32_t SHARED_HASH_BUCKETS = 32768u;   /* power of 2, 2x MAX_ATOMS */
 static constexpr uint16_t SHARED_NONE = 0xFFFFu;
 struct shared_entry { uint32_t refs; uint16_t len; uint16_t pinned; char16_t name[256]; };
@@ -472,6 +473,34 @@ void shared_idx_unlink(shared_index *idx, uint32_t h, uint16_t slot)
     idx->slot_prev[slot] = SHARED_NONE;
     idx->slot_next[slot] = SHARED_NONE;
 }
+void shared_seed_global(shared_file *f)
+{
+    shared_table *t = &f->t[0];
+    if (__builtin_expect(t->e[1].pinned != 0, 1)) return;
+    static const char16_t *const pinned[] = {
+        u"StdExit", u"StdNewDocument", u"StdOpenDocument", u"StdEditDocument",
+        u"StdNewfromTemplate", u"StdCloseDocument", u"StdShowItem", u"StdDoVerbItem",
+        u"System", u"OLEsystem", u"StdDocumentName", u"Protocols", u"Topics",
+        u"Formats", u"Status", u"EditEnvItems", u"True", u"False", u"Change",
+        u"Save", u"Close", u"MSDraw", u"CC32SubclassInfo",
+    };
+    static_assert(sizeof(pinned) / sizeof(*pinned) == 0x17u, "0xC001..0xC017");
+    for (uint32_t i = 0; i < 0x17u; i++) {
+        uint32_t slot = i + 1u;
+        const char16_t *s = pinned[i];
+        size_t len = 0;
+        while (s[len]) len++;
+        shared_entry &e = t->e[slot];
+        memcpy(e.name, s, (len + 1) * 2);
+        e.len = (uint16_t)len;
+        e.pinned = 1;
+        t->hash[slot] = name_hash(s, len);
+        __atomic_store_n(&e.refs, 1, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&t->used, __ATOMIC_ACQUIRE) < 0x18u)
+        __atomic_store_n(&t->used, 0x18u, __ATOMIC_RELEASE);
+    f->idx[0].built = 0;
+}
 void shared_idx_ensure(shared_file *f, int which)
 {
     if (f->version != SHARED_VERSION) {
@@ -479,10 +508,11 @@ void shared_idx_ensure(shared_file *f, int which)
         f->idx[1].built = 0;
         f->version = SHARED_VERSION;
     }
+    if (which == 0) shared_seed_global(f);
     shared_index *idx = &f->idx[which];
     if (idx->built) return;
     shared_table *t = &f->t[which];
-    uint32_t first = which == 1 ? USER_ATOM_FIRST : 0u;
+    uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
     uint32_t limit = which == 1 ? 0x2000u : (uint32_t)MAX_ATOMS;
     uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
     if (used > limit) used = limit;
@@ -558,7 +588,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     const char16_t *n = (const char16_t *)name;
     uint32_t h = name_hash(n, len);
     shared_lock l(f);
-    uint32_t first = which == 1 ? USER_ATOM_FIRST : 0u;
+    uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
     int i = shared_lookup(f, which, first, n, len, h);
     if (i >= 0) {
         shared_entry &e = t->e[i];
@@ -598,7 +628,7 @@ static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     if (!f) return ST_OBJECT_NAME_NOT_FOUND;
     const char16_t *n = (const char16_t *)name;
     shared_lock l(f);
-    int i = shared_lookup(f, which, which == 1 ? USER_ATOM_FIRST : 0u, n, len, name_hash(n, len));
+    int i = shared_lookup(f, which, which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, n, len, name_hash(n, len));
     if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
     *atom = (ATOM_)(MAXINTATOM_ + i);
     return ST_SUCCESS;
@@ -611,7 +641,7 @@ static NTST shared_delete(int which, ATOM_ a)
     if (!f) return ST_INVALID_HANDLE;
     shared_lock l(f);
     shared_idx_ensure(f, which);
-    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, a);
+    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
     uint32_t next_refs = e->refs - 1;
@@ -631,7 +661,8 @@ static bool shared_info(int which, ATOM_ a, char16_t *name, size_t *len, ULONG *
     shared_file *f = shared_map();
     if (!f) return false;
     shared_lock l(f);
-    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : 0u, a);
+    if (which == 0) shared_seed_global(f);
+    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, a);
     if (!e) return false;
     *len = e->len < 256 ? e->len : 255;
     memcpy(name, e->name, *len * 2);
@@ -837,8 +868,9 @@ static WINAPI NTST tt_NtQueryInformationAtom(ATOM_ a, int cls, void *buf, ULONG 
         ULONG n = 0, room = (size - 4) / 2;
         if (f) {
             shared_lock l(f);
+            shared_seed_global(f);
             shared_table *t = &f->t[0];
-            for (uint32_t i = 0; i < t->used && i < MAX_ATOMS; i++)
+            for (uint32_t i = GLOBAL_ATOM_FIRST; i < t->used && i < MAX_ATOMS; i++)
                 if (t->e[i].refs) {
                     if (n < room) { ATOM_ v = (ATOM_)(MAXINTATOM_ + i); memcpy((char *)buf + 4 + n * 2, &v, 2); }
                     n++;
