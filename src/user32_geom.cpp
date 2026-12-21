@@ -1427,7 +1427,7 @@ static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_missing(H
         switch (idx) {
         case GWL_STYLE: return (DWORD)xi.style;
         case GWL_EXSTYLE: return (DWORD)xi.exstyle;
-        case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent ? xi.parent : xi.owner);
+        case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent && xi.parent != (uint32_t)(uintptr_t)tt_GetDesktopWindow() ? xi.parent : xi.owner);
         case GWL_ID: return (LONG_PTR)xi.id;
         case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
         case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
@@ -1465,7 +1465,8 @@ static WINAPI LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicod
     switch (idx) {
     case GWL_WNDPROC: return get_window_long_proc(w, idx, size, unicode);
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
-    case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
+    /* the parent, but the owner for a child of the desktop (user32:win:154) */
+    case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent && w->parent != tt_GetDesktopWindow() ? w->parent : w->owner);
     case GWL_ID: return w->id;
     case GWL_STYLE:
         if (__builtin_expect(w->wl_popup != 0, 0)) return get_window_long_proc(w, idx, size, unicode);
@@ -1517,7 +1518,8 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
     }
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
     case GWLP_HWNDPARENT:
-        if (tt_is_child(w)) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
+        /* SetParent for a window with a parent other than the desktop, else the owner changes (user32:win:154) */
+        if (w->parent && w->parent != tt_GetDesktopWindow()) return (LONG_PTR)tt_SetParent(h, (HWND)v);
         if (v && !tt_window_get((HWND)v)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
         /* the new owner must not be owned by the window, nor be it (Windows and Wine's server walk the
          * owner chain): such an owner is refused and the old one stays */
@@ -1581,7 +1583,8 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
             }
         }
         if (vis_changed) {
-            if (w->visible && !prev_vis) redraw_tree(w);
+            /* Windows invalidates nothing here (comctl32:syslink:281); only a surface of our own needs a first frame */
+            if (w->visible && !prev_vis && w->wl && !w->wl_parked) redraw_tree(w);
             else if (!w->visible && prev_vis && tt_is_child(w)) redraw_parent_area(w, w->rect);
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         }

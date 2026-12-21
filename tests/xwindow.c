@@ -335,7 +335,8 @@ static void review_child(HWND h)
     ERR(SendNotifyMessageW(lb, LB_GETITEMRECT, 0, (LPARAM)&ir), FALSE, 1159);
     ERR(PostMessageW(sb, SBM_GETRANGE, (WPARAM)&mn, (LPARAM)&mx), FALSE, 1159);
     ERR(SendMessageCallbackW(lb, LB_GETTEXT, 0, (LPARAM)w, send_cb, 0), FALSE, 1159);
-    ERR(SendMessageTimeoutW(h, WM_MDICREATE, 0, (LPARAM)&ir, SMTO_NORMAL, 1000, &r), 0, 1159);
+    /* WM_MDICREATE is marshaled (Win11 thunks MDICREATESTRUCT and its strings): an unreadable struct is refused */
+    ERR(SendMessageTimeoutW(h, WM_MDICREATE, 0, 1, SMTO_NORMAL, 1000, &r), 0, ERROR_NOACCESS);
     CHECK(PostMessageW(h, WM_SETTINGCHANGE, 0, 0));   /* without a string: no pointer */
 
     /* M3: a client that sends requests and never reads the replies does not block the window's thread */

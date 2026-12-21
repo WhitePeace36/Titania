@@ -255,10 +255,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (tips) DestroyWindow_(tips);
         return defproc(h, m, wp, lp);
     }
-    case 0x0014: {   /* WM_ERASEBKGND */
-        if (is_visible(h)) { paint(t, (HDC)wp); return 1; }
-        return 0;
-    }
+    case 0x0014: return 1;   /* WM_ERASEBKGND: WM_PAINT fills it (one WM_CTLCOLORSTATIC, comctl32:misc:1027) */
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(t, dc); }); return 0;
     case 0x031A: { /* WM_THEMECHANGED: repaint without erase (comctl32:misc:677) */
         typedef BOOL (WINAPI *ir_t)(HWND, const RECT *, BOOL);
@@ -267,7 +264,13 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0005: init_thumb(t); paint_now(h); return 0;   /* WM_SIZE */
-    case 0x007D: init_thumb(t); if (tb_style(t) & TBS_AUTOTICKS) recalc_tics(t); invalidate(h); return 0;   /* WM_STYLECHANGED */
+    case 0x007D: {   /* WM_STYLECHANGED: Windows paints at once, then again without erasing (comctl32:misc:1250) */
+        init_thumb(t); if (tb_style(t) & TBS_AUTOTICKS) recalc_tics(t);
+        send(h, 0x000F /* WM_PAINT */, 0, 0);
+        UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
+        if (win_alive(h)) InvalidateRect_(h, nullptr, FALSE);
+        return 0;
+    }
     case 0x000A: invalidate(h); return 0;   /* WM_ENABLE */
     case 0x0087: return 1;   /* WM_GETDLGCODE: DLGC_WANTARROWS */
     case 0x0007: t->focused = true; invalidate(h); return 0;

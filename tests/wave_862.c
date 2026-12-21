@@ -252,7 +252,8 @@ static void test_user32(void)
     SetLastError(SENTINEL); CHECK(!IsIconic(desk) && GetLastError() == SENTINEL, "IsIconic(desktop) -> FALSE, GLE unchanged");
     SetLastError(SENTINEL); CHECK(!IsZoomed(desk) && GetLastError() == SENTINEL, "IsZoomed(desktop) -> FALSE, GLE unchanged");
     SetLastError(SENTINEL); CHECK(IsWindowUnicode(desk) && GetLastError() == SENTINEL, "IsWindowUnicode(desktop) -> TRUE");
-    SetLastError(SENTINEL); CHECK(ArrangeIconicWindows(desk) != 0 && GetLastError() == SENTINEL, "ArrangeIconicWindows(desktop) ok");
+    /* Win11 returns how many it arranged: none minimized here (user32:win:13358) */
+    SetLastError(SENTINEL); CHECK(ArrangeIconicWindows(desk) == 0 && GetLastError() == SENTINEL, "ArrangeIconicWindows(desktop) ok");
     SetLastError(SENTINEL); CascadeWindows(desk, 0, NULL, 0, NULL);
     CHECK(GetLastError() == SENTINEL, "CascadeWindows(desktop) GLE unchanged");
     SetLastError(SENTINEL); TileWindows(desk, 0, NULL, 0, NULL);

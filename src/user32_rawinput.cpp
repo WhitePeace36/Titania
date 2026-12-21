@@ -955,6 +955,9 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     }
     if (__builtin_expect(__atomic_load_n(&tt_user32::has_custom_desktop, __ATOMIC_ACQUIRE), 0) &&
         !tt_user32::thread_on_input_desktop()) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    /* Win11 refuses the whole batch when any entry is INPUT_HARDWARE, before injecting (user32:input:5753) */
+    for (UINT i = 0; i < n; i++)
+        if (in[i].type == 2 /* INPUT_HARDWARE */) { tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */); return 0; }
     note_input();
     bool prev_in = in_send_input;
     ULONG_PTR prev_extra = injected_extra;
@@ -962,7 +965,6 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     for (UINT i = 0; i < n; i++) {
         if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
         else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
-        /* INPUT_HARDWARE: no device-specific messages to deliver */
     }
     in_send_input = prev_in;
     injected_extra = prev_extra;

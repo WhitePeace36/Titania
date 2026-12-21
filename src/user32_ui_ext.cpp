@@ -178,6 +178,15 @@ static WINAPI BOOL tt_AnyPopup(void)
     return found;
 }
 
+/* w is a child of parent; a top-level window (parent NULL) is the desktop's */
+static bool arrange_parent_is(const tt_window *w, HWND parent)
+{
+    HWND desk = tt_user32::tt_GetDesktopWindow();
+    return parent == desk ? (!w->parent || w->parent == desk) && !w->message_only : w->parent == parent;
+}
+
+/* minimized children from the corner and in the direction SPI_GETMINIMIZEDMETRICS names, top of the
+ * Z order first (a minimized window went to its bottom); returns how many it placed (user32:win:13437) */
 static WINAPI UINT tt_ArrangeIconicWindows(HWND hWnd)
 {
     typedef HWND (WINAPI *gdw_t)(void);
@@ -185,130 +194,133 @@ static WINAPI UINT tt_ArrangeIconicWindows(HWND hWnd)
     typedef BOOL (WINAPI *ecw_t)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef int (WINAPI *gsm_t)(int);
-    static void *s1, *s2, *s3, *s4, *s5;
+    typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
+    static void *s1, *s2, *s3, *s4, *s5, *s6;
     auto pGdw = u_fn<gdw_t>(&s1, "user32", "GetDesktopWindow");
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
     auto pEcw = u_fn<ecw_t>(&s3, "user32", "EnumChildWindows");
     auto pSwp = u_fn<swp_t>(&s4, "user32", "SetWindowPos");
     auto pGsm = u_fn<gsm_t>(&s5, "user32", "GetSystemMetrics");
+    auto pSpi = u_fn<spi_t>(&s6, "user32", "SystemParametersInfoW");
     if (!hWnd || (!tt_window_get(hWnd) && (!pGdw || hWnd != pGdw()))) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (!pGcr || !pEcw || !pSwp) return 0;
-    RECT cr = {};
-    pGcr(hWnd, &cr);
-    int cw = pGsm ? pGsm(47 /* SM_CXMINSPACING */) : 160;
-    int ch = pGsm ? pGsm(48 /* SM_CYMINSPACING */) : 28;
-    if (cw <= 0) cw = 160;
-    if (ch <= 0) ch = 28;
+    if (!pGcr || !pEcw || !pSwp || !pGsm) return 0;
     struct collect_t { HWND parent; std::vector<HWND> list; } col{ hWnd, {} };
     pEcw(hWnd, [](HWND child, LPARAM lp) WINAPI -> BOOL {
         auto *c = (collect_t *)lp;
         tt_window *w = tt_window_get(child);
-        if (w && w->parent == c->parent && w->visible && w->minimized) c->list.push_back(child);
+        if (w && arrange_parent_is(w, c->parent) && w->visible && w->minimized) c->list.push_back(child);
         return TRUE;
     }, (LPARAM)&col);
-    int x = cr.left, y = cr.bottom - ch;
-    for (HWND child : col.list) {
-        pSwp(child, nullptr, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
-        x += cw;
-        if (x + cw > cr.right) { x = cr.left; y -= ch; }
+    if (col.list.empty()) return 0;
+    struct { UINT cb; int w, hgap, vgap, arrange; } mm = { sizeof mm, 0, 0, 0, 0 };
+    if (!pSpi || !pSpi(0x2B /* SPI_GETMINIMIZEDMETRICS */, sizeof mm, &mm, 0)) mm = { sizeof mm, 0, 0, 0, 0 };
+    RECT cr = {};
+    pGcr(hWnd, &cr);
+    int cx = pGsm(57 /* SM_CXMINIMIZED */), cy = pGsm(58 /* SM_CYMINIMIZED */);
+    bool right = mm.arrange & 1 /* ARW_*RIGHT */, top = mm.arrange & 2 /* ARW_TOP* */, vert = mm.arrange & 4 /* ARW_UP/DOWN */;
+    int dx = right ? -(cx + mm.hgap) : cx + mm.hgap, dy = top ? cy + mm.vgap : -(cy + mm.vgap);
+    int x0 = right ? cr.right - mm.hgap - cx : cr.left + mm.hgap, y0 = top ? cr.top + mm.vgap : cr.bottom - mm.vgap - cy;
+    int x = x0, y = y0;
+    for (HWND h : col.list) {
+        if (!vert && (x < cr.left || x + cx > cr.right)) { x = x0; y += dy; }
+        if (vert && (y < cr.top || y + cy > cr.bottom)) { y = y0; x += dx; }
+        pSwp(h, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (vert) y += dy; else x += dx;
     }
-    return (UINT)ch;
+    return (UINT)col.list.size();
 }
 
 namespace {
+/* the children Cascade/TileWindows move: the parent's own, visible, with a whole caption, enabled with
+ * MDITILE_SKIPDISABLED, not minimized; top of the Z order first (user32:win:14300, 14494) */
 std::vector<HWND> collect_arrange_kids(HWND parent, UINT wHow, UINT cKids, const HWND *lpKids)
 {
     std::vector<HWND> res;
+    auto take = [&](HWND h) {
+        tt_window *w = tt_window_get(h);
+        if (!w || !arrange_parent_is(w, parent) || !w->visible || w->minimized || (w->style & WS_CAPTION) != WS_CAPTION) return;
+        if ((wHow & 2 /* MDITILE_SKIPDISABLED */) && !w->enabled) return;
+        res.push_back(h);
+    };
     if (lpKids && cKids > 0) {
         if ((size_t)cKids > SIZE_MAX / sizeof(HWND) || !tt_mem_readable(lpKids, (size_t)cKids * sizeof(HWND))) return res;
-        for (UINT i = 0; i < cKids; i++) {
-            tt_window *w = tt_window_get(lpKids[i]);
-            if (!w || !w->visible) continue;
-            if ((wHow & 2 /* MDITILE_SKIPDISABLED */) && !w->enabled) continue;
-            if (w->minimized) continue;
-            res.push_back(lpKids[i]);
-        }
+        std::vector<HWND> kids(lpKids, lpKids + cKids);   /* one snapshot of the caller's array */
+        for (HWND h : kids) take(h);
         return res;
     }
     typedef BOOL (WINAPI *ecw_t)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     static void *slot_;
     auto pEcw = u_fn<ecw_t>(&slot_, "user32", "EnumChildWindows");
     if (!pEcw) return res;
-    struct ctx_t { HWND parent; UINT how; std::vector<HWND> *out; } ctx{ parent, wHow, &res };
-    pEcw(parent, [](HWND h, LPARAM lp) WINAPI -> BOOL {
-        auto *c = (ctx_t *)lp;
-        tt_window *w = tt_window_get(h);
-        if (!w || w->parent != c->parent || !w->visible || w->minimized) return TRUE;
-        if ((c->how & 2) && !w->enabled) return TRUE;
-        c->out->push_back(h);
-        return TRUE;
-    }, (LPARAM)&ctx);
+    std::vector<HWND> all;
+    pEcw(parent, [](HWND h, LPARAM lp) WINAPI -> BOOL { ((std::vector<HWND> *)lp)->push_back(h); return TRUE; }, (LPARAM)&all);
+    for (HWND h : all) take(h);
     return res;
 }
-} // namespace
-
-static WINAPI WORD tt_CascadeWindows(HWND hwndParent, UINT wHow, const RECT *lpRect, UINT cKids, const HWND *lpKids)
+bool arrange_target(HWND &parent, const RECT *lpRect, RECT *rc)
 {
     typedef HWND (WINAPI *gdw_t)(void);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
-    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
-    typedef int (WINAPI *gsm_t)(int);
-    static void *s1, *s2, *s3, *s4;
+    static void *s1, *s2;
     auto pGdw = u_fn<gdw_t>(&s1, "user32", "GetDesktopWindow");
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
+    HWND desk = pGdw ? pGdw() : nullptr;
+    if (!parent) parent = desk;
+    else if (parent != desk && !tt_window_get(parent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    *rc = { 0, 0, 800, 600 };
+    if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) *rc = *lpRect;
+    else if (pGcr) pGcr(parent, rc);
+    return true;
+}
+/* a window without a sizing border keeps its size */
+UINT arrange_size_flags(HWND h) { tt_window *w = tt_window_get(h); return w && !(w->style & WS_THICKFRAME) ? SWP_NOSIZE : 0; }
+} // namespace
+
+/* bottom of the Z order at the corner, each next one a caption plus a dialog frame further, back to the
+ * edge when the cascade size would cross it (user32:win:14300) */
+static WINAPI WORD tt_CascadeWindows(HWND hwndParent, UINT wHow, const RECT *lpRect, UINT cKids, const HWND *lpKids)
+{
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+    typedef int (WINAPI *gsm_t)(int);
+    static void *s3, *s4;
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
     auto pGsm = u_fn<gsm_t>(&s4, "user32", "GetSystemMetrics");
-    HWND desk = pGdw ? pGdw() : nullptr;
-    if (!hwndParent) hwndParent = desk;
-    else if (hwndParent != desk && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    RECT rc = { 0, 0, 800, 600 };
-    if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) rc = *lpRect;
-    else if (pGcr) pGcr(hwndParent, &rc);
+    RECT rc;
+    if (!arrange_target(hwndParent, lpRect, &rc)) return 0;
     std::vector<HWND> kids = collect_arrange_kids(hwndParent, wHow, cKids, lpKids);
-    if (kids.empty() || !pSwp) return 0;
-    int step = pGsm ? (pGsm(4 /* SM_CYCAPTION */) + pGsm(33 /* SM_CYSIZEFRAME */)) : 26;
-    if (step < 16) step = 26;
-    int rw = std::max<int>(100, rc.right - rc.left);
-    int rh = std::max<int>(100, rc.bottom - rc.top);
-    int ww = std::max<int>(100, rw * 3 / 4);
-    int wh = std::max<int>(100, rh * 3 / 4);
+    if (kids.empty() || !pSwp || !pGsm) return 0;
+    int step = pGsm(4 /* SM_CYCAPTION */) + pGsm(8 /* SM_CYDLGFRAME */);
+    int ww = std::max<int>(100, (rc.right - rc.left) * 3 / 4), wh = std::max<int>(100, (rc.bottom - rc.top) * 3 / 4);
     int x = rc.left, y = rc.top;
-    for (HWND h : kids) {
-        pSwp(h, nullptr, x, y, ww, wh, SWP_NOACTIVATE);
+    for (auto it = kids.rbegin(); it != kids.rend(); ++it) {
+        pSwp(*it, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | arrange_size_flags(*it));
         x += step; y += step;
-        if (x + ww > rc.right || y + wh > rc.bottom) { x = rc.left; y = rc.top; }
+        if (x + ww > rc.right) x = rc.left;
+        if (y + wh > rc.bottom) y = rc.top;
     }
     return (WORD)kids.size();
 }
 
+/* columns filled top to bottom, top of the Z order first: floor(sqrt(n)) columns (MDITILE_HORIZONTAL) or
+ * that many rows; the last n % columns columns get one more (user32:win:14494, 14535, 14584) */
 static WINAPI WORD tt_TileWindows(HWND hwndParent, UINT wHow, const RECT *lpRect, UINT cKids, const HWND *lpKids)
 {
-    typedef HWND (WINAPI *gdw_t)(void);
-    typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
-    static void *s1, *s2, *s3;
-    auto pGdw = u_fn<gdw_t>(&s1, "user32", "GetDesktopWindow");
-    auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
+    static void *s3;
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
-    HWND desk = pGdw ? pGdw() : nullptr;
-    if (!hwndParent) hwndParent = desk;
-    else if (hwndParent != desk && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    RECT rc = { 0, 0, 800, 600 };
-    if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) rc = *lpRect;
-    else if (pGcr) pGcr(hwndParent, &rc);
+    RECT rc;
+    if (!arrange_target(hwndParent, lpRect, &rc)) return 0;
     std::vector<HWND> kids = collect_arrange_kids(hwndParent, wHow, cKids, lpKids);
     if (kids.empty() || !pSwp) return 0;
-    size_t n = kids.size();
-    int cols = (int)std::ceil(std::sqrt((double)n));
-    int rows = (int)((n + (size_t)cols - 1) / (size_t)cols);
-    if (wHow & 1 /* MDITILE_HORIZONTAL */) std::swap(cols, rows);
-    int rw = std::max<int>(1, rc.right - rc.left);
-    int rh = std::max<int>(1, rc.bottom - rc.top);
-    int cw = std::max<int>(1, rw / cols);
-    int ch = std::max<int>(1, rh / rows);
-    for (size_t i = 0; i < n; i++) {
-        int r = (int)(i / (size_t)cols), c = (int)(i % (size_t)cols);
-        pSwp(kids[i], nullptr, rc.left + c * cw, rc.top + r * ch, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+    int n = (int)kids.size(), k = std::max(1, (int)std::sqrt((double)n));
+    while ((k + 1) * (k + 1) <= n) k++;
+    while (k * k > n) k--;
+    int cols = (wHow & 1 /* MDITILE_HORIZONTAL */) ? k : n / k, base = n / cols, extra = n % cols;
+    int cw = (rc.right - rc.left) / cols, i = 0;
+    for (int c = 0; c < cols; c++) {
+        int rows = base + (c >= cols - extra ? 1 : 0), ch = (rc.bottom - rc.top) / rows;
+        for (int r = 0; r < rows; r++, i++)
+            pSwp(kids[i], nullptr, rc.left + c * cw, rc.top + r * ch, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | arrange_size_flags(kids[i]));
     }
     return (WORD)n;
 }

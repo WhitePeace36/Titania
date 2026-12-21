@@ -1415,15 +1415,15 @@ static int scale_hires_coord(int coord, LONG origin, int64_t extent)
 
 static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MOUSEMOVEPOINT_ *lpptBuf, int nBufPoints, DWORD resolution)
 {
-    if (cbSize != sizeof(MOUSEMOVEPOINT_) || nBufPoints <= 0 || nBufPoints > MMOVE_RING) {
+    if (cbSize != sizeof(MOUSEMOVEPOINT_) || nBufPoints < 0 || nBufPoints > MMOVE_RING) {   /* 0: just the lookup (user32:input:1755) */
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
     NTSTATUS pst = 0;
     size_t buf_bytes = 0;
-    if (!lppt || !lpptBuf || !tt_probe_read_range(lppt, sizeof *lppt, &pst) ||
+    if (!lppt || (!lpptBuf && nBufPoints) || !tt_probe_read_range(lppt, sizeof *lppt, &pst) ||
         !tt::checked_mul((size_t)nBufPoints, sizeof *lpptBuf, &buf_bytes) ||
-        !tt_probe_write_range(lpptBuf, buf_bytes, &pst)) {
+        (nBufPoints && !tt_probe_write_range(lpptBuf, buf_bytes, &pst))) {
         tt_set_last_error(ERROR_NOACCESS);
         return -1;
     }

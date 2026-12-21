@@ -160,7 +160,7 @@ void hd_paint(header *d, HDC dc)
                 struct { UINT CtlType, CtlID, itemID, itemAction, itemState; HWND hwndItem; HDC hDC; RECT rcItem; ULONG_PTR itemData; } dis = {};
                 dis.CtlType = 100 /* ODT_HEADER */; dis.CtlID = GetDlgCtrlID_ ? (UINT)GetDlgCtrlID_(d->hwnd) : 0u; dis.itemID = (UINT)i;
                 dis.itemAction = 1 /* ODA_DRAWENTIRE */; dis.hwndItem = d->hwnd; dis.hDC = dc; dis.rcItem = r; dis.itemData = (ULONG_PTR)d->items[i].lparam;
-                send(parent_of(d->hwnd), 0x002B /* WM_DRAWITEM */, dis.CtlID, (LPARAM)&dis);
+                send(notify_target(d->hwnd), 0x002B /* WM_DRAWITEM */, dis.CtlID, (LPARAM)&dis);
                 if (d->dead) { g.mode(om); g.select(of); return; }
             }
             continue;
@@ -2371,7 +2371,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0318: { flush_scroll(v); if (wp && !v->dead) paint(v, (HDC)wp, false); return 0; }   /* WM_PRINTCLIENT */
     case 0x0014: {   /* WM_ERASEBKGND */
         if (v->bk == CLR_NONE_) {
-            HWND p = parent_of(h);
+            HWND p = notify_target(h);
             return p ? send(p, 0x0014, wp, lp) : 1;
         }
         return 1;

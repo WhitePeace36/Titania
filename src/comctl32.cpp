@@ -3419,14 +3419,15 @@ static WINAPI int tt_ImageList_SetColorTable(void *h, int start, int len, const 
                 if (im.s && im.s->bmp && im.s->bmp != prev_bmp) {
                     prev_bmp = im.s->bmp;
                     HANDLE old = so(dc, im.s->bmp);
-                    sdct(dc, (UINT)start, (UINT)count, prgb);
+                    sdct(dc, (UINT)start, (UINT)count, p->palette + start);
                     so(dc, old);
                 }
             }
+            /* in place: hbmImage handed out by ImageList_GetImageInfo stays valid and sees the new table */
+            if (p->atlas_bmp) { HANDLE old = so(dc, p->atlas_bmp); sdct(dc, (UINT)start, (UINT)count, p->palette + start); so(dc, old); }
             dd(dc);
         }
     }
-    p->atlas_dirty = true;
     return count;
 }
 

@@ -539,7 +539,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     else {
         tt_window *ow = tt_window_get(parent);
         for (int d = 0; ow && d < 64 && tt_is_child_style(ow->style) && ow->parent; d++) { tt_window *up = tt_window_get(ow->parent); if (!up) break; ow = up; }
-        w->owner = ow ? ow->hwnd : parent;
+        w->owner = ow ? ow->hwnd : parent == tt_GetDesktopWindow() ? nullptr : parent;   /* owned by the desktop: not owned (user32:win:154) */
     }
     {   /* DPI context: a child takes its parent's, anything else the creating thread's */
         tt_window *pw = (tt_is_child_style(style)) ? tt_window_get(parent) : nullptr;
@@ -1049,7 +1049,9 @@ static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true)
     std::vector<HWND> cross_queued;
     for (bool again = true; again; ) {
         again = false;
-        FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && ((destroy_owned && c->owner == h) || (!owned_only && c->parent == h))) {
+        /* an owned window that has a parent of its own now (SetParent) outlives its owner (user32:win:360) */
+        FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && ((destroy_owned && c->owner == h && (!c->parent || c->parent == tt_GetDesktopWindow())) ||
+                                                              (!owned_only && c->parent == h))) {
             if (c->thread && c->thread != me) {
                 bool seen = false;
                 for (HWND q : cross_queued) if (q == c->hwnd) { seen = true; break; }
@@ -1086,7 +1088,9 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (messages && how != DESTROY_NCCREATE_FAILED && w->visible && !w->destroy_sent) {
         call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
-        WINDOWPOS wp = { h, nullptr, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER };
+        /* the window's place, as Windows reports it even with SWP_NOMOVE | SWP_NOSIZE (user32:win:1064) */
+        WINDOWPOS wp = { h, nullptr, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                         SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER };
         call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
         w->visible = false; w->style &= ~WS_VISIBLE;
@@ -1142,7 +1146,9 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     bool top_owner = !w->parent && !tt_is_child(w);
     if (messages) { if (top_owner) destroy_children(h, true, true); }   /* owned windows of top-level first */
-    else FOR_WINDOWS(c) if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->thread != w->thread && (c->parent == h || (top_owner && c->owner == h))) destroy_on_thread(c->thread, c->hwnd);
+    else FOR_WINDOWS(c) if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->thread != w->thread &&
+                            (c->parent == h || (top_owner && c->owner == h && (!c->parent || c->parent == tt_GetDesktopWindow()))))
+        destroy_on_thread(c->thread, c->hwnd);
     w->in_create = false;
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
         if (was_vis) window_event(EVENT_OBJECT_HIDE_, w);
@@ -1770,10 +1776,10 @@ WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
     if (f != 2 /* GA_ROOT */ && f != 3 /* GA_ROOTOWNER */) return NULL;
     HWND r = h;
     if (f == 3) {
-        HWND desk = tt_GetDesktopWindow(), msgw = message_window();
-        for (int d = 0; d < 1024; d++) {
+        HWND msgw = message_window();
+        for (int d = 0; d < 1024; d++) {   /* up to the desktop for a child of it (user32:win:162) */
             HWND o = tt_GetParent(r);
-            if (!o || o == r || o == desk) break;
+            if (!o || o == r) break;
             r = o;
             if (!any_window(r) || r == msgw) break;
         }
@@ -2360,6 +2366,7 @@ static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
         std::vector<xm_win> sub; foreign_descendants(p, sub);
         for (const xm_win &w : sub) list.push_back(w.hwnd);
     } else { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (list.empty()) return FALSE;   /* no children: FALSE, as Windows (user32:win:401) */
     for (HWND h : list) if ((tt_window_get(h) || tt_xwin_owner(h, NULL)) && !fn(h, lp)) return FALSE;
     return TRUE;
 }

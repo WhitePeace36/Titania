@@ -6404,3 +6404,14 @@ src/http.cpp                   ^wave_1391_h3b_core_locks\b
 src/rpc_rt.cpp                 ^wave_1391_h3b_core_locks\b
 src/util/rwlock.h              ^wave_1391_h3b_core_locks\b
 src/crypto.cpp                 ^wave_1391_h3b_core_locks\b
+tests/wave_1389_conf_user32_comctl.c ^wave_1389_conf_user32_comctl\b
+src/comctl32.cpp               ^wave_1389_conf_user32_comctl\b
+src/tab.cpp                    ^wave_1389_conf_user32_comctl\b
+src/trackbar.cpp               ^wave_1389_conf_user32_comctl\b
+src/listview.cpp               ^wave_1389_conf_user32_comctl\b
+src/imm.cpp                    ^wave_1389_conf_user32_comctl\b
+src/user32_geom.cpp            ^wave_1389_conf_user32_comctl\b
+src/user32_window.cpp          ^wave_1389_conf_user32_comctl\b
+src/user32_ui_ext.cpp          ^wave_1389_conf_user32_comctl\b
+src/user32_input.cpp           ^wave_1389_conf_user32_comctl\b
+src/user32_rawinput.cpp        ^wave_1389_conf_user32_comctl\b

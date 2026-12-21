@@ -3158,8 +3158,9 @@ static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC)
 static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return FALSE;
-    auto gunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    return gunlock ? gunlock(hIMCC) : FALSE;
+    /* LocalUnlock as Windows: a destroyed IMCC is FALSE (GlobalUnlock says TRUE, imm32:imm32:2480) */
+    auto lunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "LocalUnlock");
+    return lunlock ? lunlock(hIMCC) : FALSE;
 }
 
 static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)

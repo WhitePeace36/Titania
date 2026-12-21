@@ -371,9 +371,17 @@ void paint(tabctl *t, HDC dc)
     DWORD st = tc_style(t);
     RECT c; client_rect(t->hwnd, &c);
     HWND p = t->notify;
-    HANDLE br = p ? (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)t->hwnd) : nullptr;
-    if (t->dead) return;
-    g.fill(c, br ? br : sysbrush(COLOR_BTNFACE));
+    /* themed (v6): the parent paints under it (WM_ERASEBKGND + WM_PRINTCLIENT, comctl32:misc:1027) */
+    UI("uxtheme", IsThemeActive, BOOL (WINAPI *)(void));
+    UI("uxtheme", DrawThemeParentBackground, LONG (WINAPI *)(HWND, HDC, const RECT *));
+    if (IsThemeActive_ && DrawThemeParentBackground_ && IsThemeActive_()) {
+        DrawThemeParentBackground_(t->hwnd, dc, &c);
+        if (t->dead) return;
+    } else {
+        HANDLE br = p ? (HANDLE)send(p, 0x0138 /* WM_CTLCOLORSTATIC */, (WPARAM)dc, (LPARAM)t->hwnd) : nullptr;
+        if (t->dead) return;
+        g.fill(c, br ? br : sysbrush(COLOR_BTNFACE));
+    }
     if (!(st & TCS_BUTTONS)) {   /* the display area's frame */
         RECT a = c;
         int band = t->rows * (t->tab_h - 2) + (t->rows ? 2 : 0);
