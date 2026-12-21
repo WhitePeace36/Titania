@@ -36,7 +36,10 @@ static const GUID IID_IEnumWIA_DEV_INFO_t = { 0x5e38b83c, 0x8cf1, 0x11d1, { 0xbf
 static const GUID IID_Bogus_t             = { 0x12345678, 0x9abc, 0xdef0, { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
 
 #define WIA_DEVINFO_ENUM_LOCAL_T    0x00000010L
+#define WIA_ERROR_OFFLINE_T         ((HRESULT)0x80210005L)
 #define WIA_S_NO_DEVICE_AVAILABLE_T ((HRESULT)0x80210015L)
+
+static void WINAPI dummy_wia_cb_fn(void) {}
 
 typedef struct IEnumWIA_DEV_INFO_v {
     HRESULT (WINAPI *QueryInterface)(void *This, const GUID *riid, void **ppv);
@@ -161,6 +164,33 @@ static void test_wia_devmgr(void)
         hr = mgr->lpVtbl->RegisterEventCallbackInterface(mgr, 0, NULL, NULL, NULL, &evobj);
         CHECK(hr == E_INVALIDARG && evobj == NULL, "RegisterEventCallbackInterface(NULL) hr=%#lx", (unsigned long)hr);
 
+        /* Truncated 3-slot IWiaEventCallback (4th slot on guard page) and NULL 4th slot must return E_INVALIDARG */
+        void *guard = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(guard != NULL && VirtualAlloc(guard, 4096, MEM_COMMIT, PAGE_READWRITE) == guard, "alloc guard vtable");
+        if (guard) {
+            void **vtbl3 = (void **)((char *)guard + 4096 - 3 * sizeof(void *));
+            vtbl3[0] = (void *)dummy_wia_cb_fn;
+            vtbl3[1] = (void *)dummy_wia_cb_fn;
+            vtbl3[2] = (void *)dummy_wia_cb_fn;
+            void *cb3_obj = (void *)vtbl3;
+            evobj = (void *)0xdeadbeef;
+            hr = mgr->lpVtbl->RegisterEventCallbackInterface(mgr, 0, NULL, &IID_Bogus_t, &cb3_obj, &evobj);
+            CHECK(hr == E_INVALIDARG && evobj == NULL, "WiaDevMgr 3-slot truncated cb want E_INVALIDARG got %#lx", (unsigned long)hr);
+
+            void *vtbl4_null[4] = { (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn, NULL };
+            void *cb4n_obj = (void *)vtbl4_null;
+            evobj = (void *)0xdeadbeef;
+            hr = mgr->lpVtbl->RegisterEventCallbackInterface(mgr, 0, NULL, &IID_Bogus_t, &cb4n_obj, &evobj);
+            CHECK(hr == E_INVALIDARG && evobj == NULL, "WiaDevMgr NULL 4th slot cb want E_INVALIDARG got %#lx", (unsigned long)hr);
+
+            void *vtbl4_ok[4] = { (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn };
+            void *cb4ok_obj = (void *)vtbl4_ok;
+            evobj = (void *)0xdeadbeef;
+            hr = mgr->lpVtbl->RegisterEventCallbackInterface(mgr, 0, NULL, &IID_Bogus_t, &cb4ok_obj, &evobj);
+            CHECK(hr == WIA_ERROR_OFFLINE_T && evobj == NULL, "WiaDevMgr valid 4-slot cb want WIA_ERROR_OFFLINE got %#lx", (unsigned long)hr);
+            VirtualFree(guard, 0, MEM_RELEASE);
+        }
+
         mgr->lpVtbl->Release(mgr);
     }
 
@@ -183,6 +213,25 @@ static void test_wia_devmgr(void)
         hr = mgr2->lpVtbl->SelectDeviceDlg(mgr2, NULL, 0, 0, NULL, &root);
         CHECK(hr == WIA_S_NO_DEVICE_AVAILABLE_T && root == NULL, "WiaDevMgr2::SelectDeviceDlg hr=%#lx", (unsigned long)hr);
 
+        void *guard2 = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        if (guard2 && VirtualAlloc(guard2, 4096, MEM_COMMIT, PAGE_READWRITE) == guard2) {
+            void **vtbl3 = (void **)((char *)guard2 + 4096 - 3 * sizeof(void *));
+            vtbl3[0] = (void *)dummy_wia_cb_fn;
+            vtbl3[1] = (void *)dummy_wia_cb_fn;
+            vtbl3[2] = (void *)dummy_wia_cb_fn;
+            void *cb3_obj = (void *)vtbl3;
+            void *evobj = (void *)0xdeadbeef;
+            hr = mgr2->lpVtbl->RegisterEventCallbackInterface(mgr2, 0, NULL, &IID_Bogus_t, &cb3_obj, &evobj);
+            CHECK(hr == E_INVALIDARG && evobj == NULL, "WiaDevMgr2 3-slot truncated cb want E_INVALIDARG got %#lx", (unsigned long)hr);
+
+            void *vtbl4_ok[4] = { (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn, (void *)dummy_wia_cb_fn };
+            void *cb4ok_obj = (void *)vtbl4_ok;
+            evobj = (void *)0xdeadbeef;
+            hr = mgr2->lpVtbl->RegisterEventCallbackInterface(mgr2, 0, NULL, &IID_Bogus_t, &cb4ok_obj, &evobj);
+            CHECK(hr == WIA_ERROR_OFFLINE_T && evobj == NULL, "WiaDevMgr2 valid 4-slot cb want WIA_ERROR_OFFLINE got %#lx", (unsigned long)hr);
+            VirtualFree(guard2, 0, MEM_RELEASE);
+        }
+
         LONG nf = 7;
         BSTR *paths = (BSTR *)0xdeadbeef;
         void *item = (void *)0xdeadbeef;
@@ -194,7 +243,7 @@ static void test_wia_devmgr(void)
     }
 
 #ifdef _WIN64
-    /* wiaservc.dll is x64-only on Win11; calling ServiceMain outside SCM must return cleanly */
+    /* wiaservc.dll is x64-only on Win11; calling ServiceMain outside SCM must return cleanly for all arg shapes */
     HMODULE hwia = LoadLibraryA("wiaservc.dll");
     CHECK(hwia != NULL, "LoadLibraryA(wiaservc.dll)");
     if (hwia) {
@@ -202,7 +251,16 @@ static void test_wia_devmgr(void)
         svc_main_t sm = (svc_main_t)(void *)GetProcAddress(hwia, "ServiceMain");
         CHECK(sm != NULL, "wiaservc!ServiceMain export");
         if (sm) {
+            WCHAR svc_name[] = L"stisvc";
+            LPWSTR argv_ok[1] = { svc_name };
+            LPWSTR argv_null[1] = { NULL };
+            LPWSTR argv_bad[1] = { (LPWSTR)(uintptr_t)0x1000 };
             sm(0, NULL);
+            sm(1, argv_ok);
+            sm(1, NULL);
+            sm(1, argv_null);
+            sm(1, argv_bad);
+            sm(0, NULL); /* repeated call verifies clean state reset */
             g_pass++;
         }
         FreeLibrary(hwia);

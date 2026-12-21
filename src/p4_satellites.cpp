@@ -16,6 +16,7 @@
 #include "util/base64.h"
 #include "util/crc32.h"
 #include "util/file_url.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
 #include "com_moniker.h"
@@ -2832,7 +2833,7 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
             if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
         }
-        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !cb || !sat_unk_vtable_ok(cb)) return E_INVALIDARG;
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !tt_probe_com_iface(cb, 4, true)) return E_INVALIDARG;
         return WIA_ERROR_OFFLINE_;
     }
     HRESULT WINAPI RegisterEventCallbackCLSID(LONG, BSTR, const GUID *ev, const GUID *clsid, BSTR, BSTR, BSTR) override {
@@ -2896,7 +2897,7 @@ struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
             if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
         }
-        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !cb || !sat_unk_vtable_ok(cb)) return E_INVALIDARG;
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !tt_probe_com_iface(cb, 4, true)) return E_INVALIDARG;
         return WIA_ERROR_OFFLINE_;
     }
     HRESULT WINAPI RegisterEventCallbackProgram(LONG, BSTR, const GUID *ev, BSTR, BSTR, BSTR, BSTR, BSTR) override {
@@ -5140,15 +5141,15 @@ static WINAPI LPWSTR tt_BrandingFormatString(LPCWSTR format)
 }
 
 /* wiaservc (1) & srvsvc (1) */
+static pthread_mutex_t g_wia_svc_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *g_wia_svc_status = nullptr;
 static HANDLE g_wia_stop_event = nullptr;
 static DWORD g_wia_svc_state = 1; /* SERVICE_STOPPED */
+static bool g_wia_stop_requested = false;
 
-static void wia_svc_report(DWORD state, DWORD exit_code, DWORD wait_hint)
+static void wia_svc_send_status(void *h, DWORD state, DWORD exit_code, DWORD wait_hint)
 {
     auto set_stat = sat_api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus");
-    void *h = __atomic_load_n(&g_wia_svc_status, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&g_wia_svc_state, state, __ATOMIC_RELEASE);
     DWORD accepted = (state == 4 /* SERVICE_RUNNING */) ? (1u /* STOP */ | 4u /* SHUTDOWN */) : 0u;
     DWORD st[7] = { 0x20u /* SERVICE_WIN32_SHARE_PROCESS */, state, accepted, exit_code, 0u, 0u, wait_hint };
     if (set_stat && h) set_stat(h, st);
@@ -5157,14 +5158,27 @@ static void wia_svc_report(DWORD state, DWORD exit_code, DWORD wait_hint)
 static WINAPI DWORD wia_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
 {
     if (ctrl == 1 /* STOP */ || ctrl == 5 /* SHUTDOWN */) {
-        wia_svc_report(3 /* SERVICE_STOP_PENDING */, 0, 0);
-        HANDLE ev = __atomic_load_n(&g_wia_stop_event, __ATOMIC_ACQUIRE);
+        void *h = nullptr;
         auto set_ev = sat_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent");
-        if (set_ev && ev) set_ev(ev);
+        {
+            tt::ScopedLock l(g_wia_svc_mu);
+            g_wia_stop_requested = true;
+            g_wia_svc_state = 3 /* SERVICE_STOP_PENDING */;
+            h = g_wia_svc_status;
+            if (set_ev && g_wia_stop_event) set_ev(g_wia_stop_event);
+        }
+        wia_svc_send_status(h, 3 /* SERVICE_STOP_PENDING */, 0, 0);
         return 0;
     }
     if (ctrl == 4 /* INTERROGATE */) {
-        wia_svc_report(__atomic_load_n(&g_wia_svc_state, __ATOMIC_ACQUIRE), 0, 0);
+        void *h = nullptr;
+        DWORD state = 1;
+        {
+            tt::ScopedLock l(g_wia_svc_mu);
+            h = g_wia_svc_status;
+            state = g_wia_svc_state;
+        }
+        wia_svc_send_status(h, state, 0, 0);
         return 0;
     }
     return 120; /* ERROR_CALL_NOT_IMPLEMENTED */
@@ -5185,47 +5199,83 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
             return;
         name = argv[0];
     }
+    {
+        tt::ScopedLock l(g_wia_svc_mu);
+        g_wia_stop_requested = false;
+        g_wia_stop_event = nullptr;
+    }
     auto reg_ctrl = sat_api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
         "advapi32", "RegisterServiceCtrlHandlerExW");
     void *h = reg_ctrl ? reg_ctrl(name, wia_svc_ctrl, nullptr) : nullptr;
     if (!h) return; /* Not started by the SCM */
-    __atomic_store_n(&g_wia_svc_status, h, __ATOMIC_RELEASE);
-    wia_svc_report(2 /* SERVICE_START_PENDING */, 0, 3000);
 
     auto create_ev = sat_api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
     auto wait_one = sat_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     auto close_h = sat_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     HANDLE ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) {
-        wia_svc_report(1 /* SERVICE_STOPPED */, tt_get_last_error(), 0);
+        DWORD err = tt_get_last_error();
+        {
+            tt::ScopedLock l(g_wia_svc_mu);
+            g_wia_svc_state = 1 /* SERVICE_STOPPED */;
+            g_wia_svc_status = nullptr;
+        }
+        wia_svc_send_status(h, 1 /* SERVICE_STOPPED */, err, 0);
         return;
+    }
+
+    bool stop_now = false;
+    {
+        tt::ScopedLock l(g_wia_svc_mu);
+        g_wia_svc_status = h;
+        g_wia_stop_event = ev;
+        stop_now = g_wia_stop_requested;
+        if (!stop_now) g_wia_svc_state = 2 /* SERVICE_START_PENDING */;
     }
 
     auto co_init = sat_api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
     auto co_uninit = sat_api<void (WINAPI *)(void)>("ole32", "CoUninitialize");
     auto co_reg = sat_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *)>("ole32", "CoRegisterClassObject");
     auto co_rev = sat_api<HRESULT (WINAPI *)(DWORD)>("ole32", "CoRevokeClassObject");
-    bool com_inited = co_init && SUCCEEDED(co_init(nullptr, 0 /* COINIT_MULTITHREADED */));
+    bool com_inited = false;
     DWORD cookie1 = 0, cookie2 = 0;
-    if (com_inited && co_reg) {
-        auto *cf1 = new (std::nothrow) GenericClassFactory(CLSID_WiaDevMgr_, create_wia_dispatch);
-        if (cf1) { co_reg(&CLSID_WiaDevMgr_, cf1, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie1); cf1->Release(); }
-        auto *cf2 = new (std::nothrow) GenericClassFactory(CLSID_WiaDevMgr2_, create_wia_dispatch);
-        if (cf2) { co_reg(&CLSID_WiaDevMgr2_, cf2, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie2); cf2->Release(); }
+
+    if (!stop_now) {
+        wia_svc_send_status(h, 2 /* SERVICE_START_PENDING */, 0, 3000);
+        com_inited = co_init && SUCCEEDED(co_init(nullptr, 0 /* COINIT_MULTITHREADED */));
+        if (com_inited && co_reg) {
+            auto *cf1 = new (std::nothrow) GenericClassFactory(CLSID_WiaDevMgr_, create_wia_dispatch);
+            if (cf1) { co_reg(&CLSID_WiaDevMgr_, cf1, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie1); cf1->Release(); }
+            auto *cf2 = new (std::nothrow) GenericClassFactory(CLSID_WiaDevMgr2_, create_wia_dispatch);
+            if (cf2) { co_reg(&CLSID_WiaDevMgr2_, cf2, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie2); cf2->Release(); }
+        }
+        {
+            tt::ScopedLock l(g_wia_svc_mu);
+            stop_now = g_wia_stop_requested;
+            if (!stop_now) g_wia_svc_state = 4 /* SERVICE_RUNNING */;
+        }
+        if (!stop_now) {
+            wia_svc_send_status(h, 4 /* SERVICE_RUNNING */, 0, 0);
+            if (wait_one) wait_one(ev, 0xFFFFFFFFu /* INFINITE */);
+        }
     }
 
-    __atomic_store_n(&g_wia_stop_event, ev, __ATOMIC_RELEASE);
-    wia_svc_report(4 /* SERVICE_RUNNING */, 0, 0);
-    if (wait_one) wait_one(ev, 0xFFFFFFFFu /* INFINITE */);
-
-    __atomic_store_n(&g_wia_stop_event, nullptr, __ATOMIC_RELEASE);
+    {
+        tt::ScopedLock l(g_wia_svc_mu);
+        g_wia_stop_event = nullptr;
+    }
     if (co_rev) {
         if (cookie1) co_rev(cookie1);
         if (cookie2) co_rev(cookie2);
     }
     if (com_inited && co_uninit) co_uninit();
     if (close_h) close_h(ev);
-    wia_svc_report(1 /* SERVICE_STOPPED */, 0, 0);
+    {
+        tt::ScopedLock l(g_wia_svc_mu);
+        g_wia_svc_state = 1 /* SERVICE_STOPPED */;
+        g_wia_svc_status = nullptr;
+    }
+    wia_svc_send_status(h, 1 /* SERVICE_STOPPED */, 0, 0);
 }
 static WINAPI void tt_srvsvc_ServiceMain(DWORD argc, LPWSTR *argv)
 {
