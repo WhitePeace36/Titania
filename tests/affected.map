@@ -7248,3 +7248,6 @@ src/p3_com_sat.cpp             ^test_conf_net_ldap_meta_1434\b
 src/iphlpapi.cpp               ^test_conf_net_ldap_meta_1434\b
 src/wldap32.cpp                ^test_conf_net_ldap_meta_1434\b
 tests/test_conf_net_ldap_meta_1434.c ^test_conf_net_ldap_meta_1434\b
+# Wave 1434: Vulkan WSI conformance fixes (supportedUsageFlags, dead-window unpresented acquire, dead Wayland caps/swapchain, 0x0 minimized clamp)
+src/vulkan.cpp                 ^(vkinfo|vkclear|vkwsi|conf_d3d_vk_1434)\b
+tests/test_conf_d3d_vk_1434.c  ^conf_d3d_vk_1434\b

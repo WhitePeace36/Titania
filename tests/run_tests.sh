@@ -1300,6 +1300,8 @@ wayland_tests() {  # compositor-label
         sh -c "out=\$(TITANIA_STRICT=1 ../titania wave_1234_vk_resize_suboptimal.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'WAVE_1234 OK\|WAVE_1234 SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo WAVE_1234 DONE"
     run "wave_1390_vk_child_wsi on Wayland (WS_CHILD Vulkan subsurface WSI, IMMEDIATE+tearing, resize, minimize, reparent, child/parent DestroyWindow before vkDestroySurfaceKHR)" "WAVE_1390_WL DONE" \
         sh -c "out=\$(TITANIA_ALLOW_TEARING=1 TITANIA_DEBUG=1 TITANIA_STRICT=1 ../titania wave_1390_vk_child_wsi.exe wl 2>&1); printf '%s\n' \"\$out\"; if printf '%s\n' \"\$out\" | grep -q 'WAVE_1390_VK_CHILD_WSI SKIP'; then echo WAVE_1390_WL DONE; else printf '%s\n' \"\$out\" | grep -q 'WAVE_1390_VK_CHILD_WSI OK' && printf '%s\n' \"\$out\" | grep -q 'wayland child surface' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|tearing controller\|protocol error' && echo WAVE_1390_WL DONE; fi"
+    run "conf_d3d_vk_1434 on Wayland (Wave 1434: Vulkan WSI supportedUsageFlags parity, DestroyWindow before first present acquire/fence, dead Wayland caps/CreateSwapchain, minimized 0x0 swapchain clamp)" "CONF_D3D_VK_1434_WL DONE" \
+        sh -c "out=\$(TITANIA_STRICT=1 ../titania test_conf_d3d_vk_1434.exe wl 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'CONF_D3D_VK_1434 OK\|CONF_D3D_VK_1434 SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|protocol error' && echo CONF_D3D_VK_1434_WL DONE"
     run "wave_1271_zero_cost_logging on Wayland (TITANIA_MILESTONES=1 emits window/GDI milestones; TITANIA_MILESTONES=0/unset emits none)" "WAVE_1271_WL OK" sh -c '
         ok=1
         o_on=$(env -u TITANIA_DEBUG TITANIA_MILESTONES=1 ../titania wave_1271_zero_cost_logging.exe milestone 2>&1 | tr -d "\r")
@@ -3124,6 +3126,7 @@ run "cli_tools_1433 (Wave 1433: builtin Windows CLIs — xcopy, find, findstr, f
 run "test_missing_dlls_1433 (Wave 1433: builtin comcat, mlang, opcservices, windows.gaming.ui.gamebar)" "MISSING_DLLS_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_missing_dlls_1433.exe
 run "test_dplayx_ws2_1434 (Wave 1434: TIME_WAIT TCP re-listen, Win11 MEM_WRITE_WATCH no-trigger socket recv, offline DNS WSAHOST_NOT_FOUND)" "TEST_DPLAYX_WS2_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dplayx_ws2_1434.exe
 run "test_conf_net_ldap_meta_1434 (Wave 1434: rometadata Win11 IMetaDataImport/Import2/AssemblyImport/Tables + Windows.Foundation.winmd, iphlpapi probes/routes, wldap32 loopback)" "TEST_CONF_NET_LDAP_META_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_net_ldap_meta_1434.exe
+run "conf_d3d_vk_1434 (Wave 1434: Vulkan WSI supportedUsageFlags parity, DestroyWindow before first present, dead surface caps/CreateSwapchain, minimized 0x0 swapchain clamp)" "CONF_D3D_VK_1434 OK\|CONF_D3D_VK_1434 SKIP" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_d3d_vk_1434.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
