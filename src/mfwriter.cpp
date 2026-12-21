@@ -1518,12 +1518,15 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
+        const GUID *ps = tt_refiid_ptr(service);
+        if (!ps || !tt_mem_readable(ps, sizeof(GUID))) return E_POINTER;
+        GUID svc = *ps;
         IMFMediaSink_ *sk = sink_;   /* immutable after open_sink() */
         bool use_file_sink = false;
         if (index == MEDIASINK) {
             if (!sk) {
                 tt::ScopedLock l(lock_);
-                if (fmt_ && state_ >= WRITING && tt_guid_eq(service, GUID_NULL_)) use_file_sink = true;
+                if (fmt_ && state_ >= WRITING && tt_guid_eq(svc, GUID_NULL_)) use_file_sink = true;
                 else return MF_E_UNSUPPORTED_SERVICE;
             }
         } else {
@@ -1532,7 +1535,7 @@ public:
                 tt::ScopedLock l(lock_);
                 Stream *s = stream(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
-                if (tt_guid_eq(service, GUID_NULL_) && !s->mfts.empty()) {
+                if (tt_guid_eq(svc, GUID_NULL_) && !s->mfts.empty()) {
                     box = s->mfts.back().box;
                     if (box) box->grab();
                 }
@@ -1546,13 +1549,13 @@ public:
         }
         if (use_file_sink) return file_sink_.QueryInterface(iid, out);
         HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
-        if (tt_guid_eq(service, GUID_NULL_)) {
+        if (tt_guid_eq(svc, GUID_NULL_)) {
             hr = sk->QueryInterface(iid, out);
         } else {
             IMFGetService_ *gs = nullptr;
             hr = sk->QueryInterface(IID_IMFGetService, (void **)&gs);
             if (hr >= 0 && gs) {
-                hr = gs->GetService(service, iid, out);
+                hr = gs->GetService(svc, iid, out);
                 gs->Release();
             }
         }

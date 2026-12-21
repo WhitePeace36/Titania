@@ -759,14 +759,24 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
+    static bool read_refguid(const GUID &r, GUID *out)
+    {
+        const GUID *p = tt_refiid_ptr(r);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return false;
+        *out = *p;
+        return true;
+    }
+
     HRESULT advise(const GUID &riid, IUnknown *punk, DWORD *pdwCookie)
     {
         if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_INVALIDARG;
         *pdwCookie = TF_INVALID_COOKIE_;
         if (!punk) return E_INVALIDARG;
+        GUID iid;
+        if (!read_refguid(riid, &iid)) return E_INVALIDARG;
 
         void *queried = nullptr;
-        HRESULT hr = punk->QueryInterface(riid, &queried);
+        HRESULT hr = punk->QueryInterface(iid, &queried);
         if (hr != S_OK || !queried) return CONNECT_E_NOCONNECTION_;
 
         ComBox<IUnknown> box = adopt_com((IUnknown *)queried);
@@ -774,7 +784,7 @@ public:
         pthread_mutex_lock(&lock_);
         DWORD c = next_cookie_++;
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
-        sinks_.push_back({ c, riid, std::move(box) });
+        sinks_.push_back({ c, iid, std::move(box) });
         pthread_mutex_unlock(&lock_);
 
         *pdwCookie = c;
@@ -800,10 +810,12 @@ public:
 
     std::vector<IUnknown *> snapshot(const GUID &riid)
     {
+        GUID iid;
+        if (!read_refguid(riid, &iid)) return {};
         std::vector<ComBox<IUnknown>> boxes;
         pthread_mutex_lock(&lock_);
         for (auto &e : sinks_) {
-            if (e.iid == riid && e.unk) boxes.push_back(e.unk);
+            if (e.iid == iid && e.unk) boxes.push_back(e.unk);
         }
         pthread_mutex_unlock(&lock_);
         std::vector<IUnknown *> out;
@@ -1114,18 +1126,20 @@ public:
     {
         if (!ppcomp || !tt_mem_writable(ppcomp, sizeof(void *))) return E_POINTER;
         *ppcomp = nullptr;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         ComBox<CompartmentImpl> box;
         pthread_mutex_lock(&lock_);
-        auto it = comps_.find(rguid);
+        auto it = comps_.find(g);
         if (it != comps_.end()) box = it->second;
         pthread_mutex_unlock(&lock_);
         if (!box) {
-            auto *fresh = new (std::nothrow) CompartmentImpl(rguid, global_singleton_);
+            auto *fresh = new (std::nothrow) CompartmentImpl(g, global_singleton_);
             if (!fresh) return E_OUTOFMEMORY;
             ComBox<CompartmentImpl> cand = adopt_com(fresh);
             if (!cand) return E_OUTOFMEMORY;
             pthread_mutex_lock(&lock_);
-            auto res = comps_.emplace(rguid, cand);
+            auto res = comps_.emplace(g, cand);
             box = res.first->second;
             pthread_mutex_unlock(&lock_);
         }
@@ -1137,9 +1151,11 @@ public:
     HRESULT WINAPI ClearCompartment(TfClientId tid, const GUID &rguid) override
     {
         (void)tid;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         ComBox<CompartmentImpl> box;
         pthread_mutex_lock(&lock_);
-        auto it = comps_.find(rguid);
+        auto it = comps_.find(g);
         if (it != comps_.end()) box = it->second;
         pthread_mutex_unlock(&lock_);
         if (!box) return S_OK;
@@ -1760,12 +1776,14 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         HRESULT WINAPI AdviseSingleSink(TfClientId tid, const GUID &riid, IUnknown *punk) override
         {
             if (!punk) return E_INVALIDARG;
+            GUID iid;
+            if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
             void *q = nullptr;
-            if (punk->QueryInterface(riid, &q) != S_OK || !q) return CONNECT_E_NOCONNECTION_;
+            if (punk->QueryInterface(iid, &q) != S_OK || !q) return CONNECT_E_NOCONNECTION_;
             IUnknown *old = nullptr;
             pthread_mutex_lock(&o_->lock_);
             for (auto &e : o_->single_sinks_) {
-                if (e.first.first == tid && e.first.second == riid) {
+                if (e.first.first == tid && e.first.second == iid) {
                     old = e.second;
                     e.second = (IUnknown *)q;
                     pthread_mutex_unlock(&o_->lock_);
@@ -1773,16 +1791,18 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                     return S_OK;
                 }
             }
-            o_->single_sinks_.push_back({ { tid, riid }, (IUnknown *)q });
+            o_->single_sinks_.push_back({ { tid, iid }, (IUnknown *)q });
             pthread_mutex_unlock(&o_->lock_);
             return S_OK;
         }
         HRESULT WINAPI UnadviseSingleSink(TfClientId tid, const GUID &riid) override
         {
+            GUID iid;
+            if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
             IUnknown *old = nullptr;
             pthread_mutex_lock(&o_->lock_);
             for (auto it = o_->single_sinks_.begin(); it != o_->single_sinks_.end(); ++it) {
-                if (it->first.first == tid && it->first.second == riid) {
+                if (it->first.first == tid && it->first.second == iid) {
                     old = it->second;
                     o_->single_sinks_.erase(it);
                     break;
@@ -1881,54 +1901,67 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             if (!pprekey || !tt_mem_readable(pprekey, sizeof(TF_PRESERVEDKEY_)) ||
                 !pguid || !tt_mem_writable(pguid, sizeof(GUID)))
                 return E_INVALIDARG;
+            TF_PRESERVEDKEY_ pk = *pprekey;
+            GUID found = GUID_NULL_;
+            bool ok = false;
             pthread_mutex_lock(&o_->lock_);
             for (const auto &k : o_->preserved_keys_) {
-                if (k.key.uVKey == pprekey->uVKey && k.key.uModifiers == pprekey->uModifiers) {
-                    *pguid = k.guid;
-                    pthread_mutex_unlock(&o_->lock_);
-                    return S_OK;
+                if (k.key.uVKey == pk.uVKey && k.key.uModifiers == pk.uModifiers) {
+                    found = k.guid;
+                    ok = true;
+                    break;
                 }
             }
             pthread_mutex_unlock(&o_->lock_);
-            *pguid = GUID_NULL_;
-            return S_FALSE;
+            *pguid = found;
+            return ok ? S_OK : S_FALSE;
         }
         HRESULT WINAPI IsPreservedKey(const GUID &rguid, const TF_PRESERVEDKEY_ *pprekey, BOOL *pfRegistered) override
         {
             if (!pprekey || !tt_mem_readable(pprekey, sizeof(TF_PRESERVEDKEY_)) ||
                 !pfRegistered || !tt_mem_writable(pfRegistered, sizeof(BOOL)))
                 return E_INVALIDARG;
-            *pfRegistered = FALSE;
+            GUID g;
+            if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+            TF_PRESERVEDKEY_ pk = *pprekey;
+            BOOL reg = FALSE;
             pthread_mutex_lock(&o_->lock_);
             for (const auto &k : o_->preserved_keys_) {
-                if (k.guid == rguid && k.key.uVKey == pprekey->uVKey && k.key.uModifiers == pprekey->uModifiers) {
-                    *pfRegistered = TRUE;
+                if (k.guid == g && k.key.uVKey == pk.uVKey && k.key.uModifiers == pk.uModifiers) {
+                    reg = TRUE;
                     break;
                 }
             }
             pthread_mutex_unlock(&o_->lock_);
-            return *pfRegistered ? S_OK : S_FALSE;
+            *pfRegistered = reg;
+            return reg ? S_OK : S_FALSE;
         }
         HRESULT WINAPI PreserveKey(TfClientId tid, const GUID &rguid, const TF_PRESERVEDKEY_ *prekey,
                                    const WCHAR *pchDesc, ULONG cchDesc) override
         {
             if (!prekey || !tt_mem_readable(prekey, sizeof(TF_PRESERVEDKEY_))) return E_INVALIDARG;
+            GUID g;
+            if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+            TF_PRESERVEDKEY_ pk = *prekey;
             if (cchDesc > 1024) return E_INVALIDARG;
             if (cchDesc > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cchDesc * sizeof(WCHAR))))
                 return E_INVALIDARG;
             std::u16string desc;
             if (pchDesc && cchDesc > 0) desc.assign((const char16_t *)pchDesc, cchDesc);
             pthread_mutex_lock(&o_->lock_);
-            o_->preserved_keys_.push_back({ tid, rguid, *prekey, std::move(desc) });
+            o_->preserved_keys_.push_back({ tid, g, pk, std::move(desc) });
             pthread_mutex_unlock(&o_->lock_);
             return S_OK;
         }
         HRESULT WINAPI UnpreserveKey(const GUID &rguid, const TF_PRESERVEDKEY_ *pprekey) override
         {
             if (!pprekey || !tt_mem_readable(pprekey, sizeof(TF_PRESERVEDKEY_))) return E_INVALIDARG;
+            GUID g;
+            if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+            TF_PRESERVEDKEY_ pk = *pprekey;
             pthread_mutex_lock(&o_->lock_);
             for (auto it = o_->preserved_keys_.begin(); it != o_->preserved_keys_.end(); ++it) {
-                if (it->guid == rguid && it->key.uVKey == pprekey->uVKey && it->key.uModifiers == pprekey->uModifiers) {
+                if (it->guid == g && it->key.uVKey == pk.uVKey && it->key.uModifiers == pk.uModifiers) {
                     o_->preserved_keys_.erase(it);
                     pthread_mutex_unlock(&o_->lock_);
                     return S_OK;
@@ -1939,6 +1972,8 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         }
         HRESULT WINAPI SetPreservedKeyDescription(const GUID &rguid, const WCHAR *pchDesc, ULONG cchDesc) override
         {
+            GUID g;
+            if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
             if (cchDesc > 1024) return E_INVALIDARG;
             if (cchDesc > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cchDesc * sizeof(WCHAR))))
                 return E_INVALIDARG;
@@ -1946,7 +1981,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             if (pchDesc && cchDesc > 0) desc.assign((const char16_t *)pchDesc, cchDesc);
             pthread_mutex_lock(&o_->lock_);
             for (auto &k : o_->preserved_keys_) {
-                if (k.guid == rguid) {
+                if (k.guid == g) {
                     k.desc = std::move(desc);
                     pthread_mutex_unlock(&o_->lock_);
                     return S_OK;
@@ -1959,11 +1994,13 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         {
             if (!pbstrDesc || !tt_mem_writable(pbstrDesc, sizeof(BSTR))) return E_INVALIDARG;
             *pbstrDesc = nullptr;
+            GUID g;
+            if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
             std::u16string desc;
             bool found = false;
             pthread_mutex_lock(&o_->lock_);
             for (const auto &k : o_->preserved_keys_) {
-                if (k.guid == rguid) { desc = k.desc; found = true; break; }
+                if (k.guid == g) { desc = k.desc; found = true; break; }
             }
             pthread_mutex_unlock(&o_->lock_);
             if (!found) return E_FAIL;
@@ -1974,10 +2011,12 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         {
             if (!pfEaten || !tt_mem_writable(pfEaten, sizeof(BOOL))) return E_INVALIDARG;
             *pfEaten = FALSE;
+            GUID g;
+            if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
             ComBox<ITfKeyEventSink_> sink;
             pthread_mutex_lock(&o_->lock_);
             for (const auto &k : o_->preserved_keys_) {
-                if (k.guid == rguid) {
+                if (k.guid == g) {
                     for (const auto &s : o_->key_sinks_) {
                         if (s.tid == k.tid && s.sink) {
                             sink = s.sink;
@@ -1989,7 +2028,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             }
             pthread_mutex_unlock(&o_->lock_);
             if (!sink) return S_OK;
-            return sink->ptr->OnPreservedKey(pic, rguid, pfEaten);
+            return sink->ptr->OnPreservedKey(pic, g, pfEaten);
         }
     } keystroke_tearoff_;
 
@@ -2775,22 +2814,28 @@ class InputProcessorProfilesImpl final : public tt::Com<InputProcessorProfilesIm
                 pProfile->dwFlags = TF_IPP_FLAG_ACTIVE_ | TF_IPP_FLAG_ENABLED_;
                 return S_OK;
             }
+            GUID c, gp;
+            if (!SinkTable::read_refguid(clsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
+            TF_INPUTPROCESSORPROFILE_ res{};
+            bool found = false;
             pthread_mutex_lock(&g_ipp_lock);
             for (const auto &p : g_profiles) {
-                if (p.clsid == clsid && p.langid == langid && p.guidProfile == guidProfile) {
-                    pProfile->dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR_;
-                    pProfile->langid = p.langid;
-                    pProfile->clsid = p.clsid;
-                    pProfile->guidProfile = p.guidProfile;
-                    pProfile->catid = p.catid;
-                    pProfile->hklSubstitute = p.hkl_sub;
-                    pProfile->dwFlags = (p.active ? TF_IPP_FLAG_ACTIVE_ : 0) | (p.enabled ? TF_IPP_FLAG_ENABLED_ : 0);
-                    pthread_mutex_unlock(&g_ipp_lock);
-                    return S_OK;
+                if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
+                    res.dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR_;
+                    res.langid = p.langid;
+                    res.clsid = p.clsid;
+                    res.guidProfile = p.guidProfile;
+                    res.catid = p.catid;
+                    res.hklSubstitute = p.hkl_sub;
+                    res.dwFlags = (p.active ? TF_IPP_FLAG_ACTIVE_ : 0) | (p.enabled ? TF_IPP_FLAG_ENABLED_ : 0);
+                    found = true;
+                    break;
                 }
             }
             pthread_mutex_unlock(&g_ipp_lock);
-            return E_FAIL;
+            if (!found) return E_FAIL;
+            *pProfile = res;
+            return S_OK;
         }
         HRESULT WINAPI EnumProfiles(LANGID langid, IEnumTfInputProcessorProfiles_ **ppEnum) override
         {
@@ -2855,23 +2900,31 @@ class InputProcessorProfilesImpl final : public tt::Com<InputProcessorProfilesIm
         {
             if (!pProfile || !tt_mem_writable(pProfile, sizeof(TF_INPUTPROCESSORPROFILE_))) return E_INVALIDARG;
             memset(pProfile, 0, sizeof(*pProfile));
+            GUID cat;
+            if (!SinkTable::read_refguid(catid, &cat)) return E_INVALIDARG;
+            TF_INPUTPROCESSORPROFILE_ res{};
+            bool found = false;
             pthread_mutex_lock(&g_ipp_lock);
             for (const auto &sp : g_profiles) {
-                if (sp.active && sp.catid == catid) {
-                    pProfile->dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR_;
-                    pProfile->langid = sp.langid;
-                    pProfile->clsid = sp.clsid;
-                    pProfile->guidProfile = sp.guidProfile;
-                    pProfile->catid = sp.catid;
-                    pProfile->hklSubstitute = sp.hkl_sub;
-                    pProfile->dwFlags = TF_IPP_FLAG_ACTIVE_ | TF_IPP_FLAG_ENABLED_;
-                    pthread_mutex_unlock(&g_ipp_lock);
-                    return S_OK;
+                if (sp.active && sp.catid == cat) {
+                    res.dwProfileType = TF_PROFILETYPE_INPUTPROCESSOR_;
+                    res.langid = sp.langid;
+                    res.clsid = sp.clsid;
+                    res.guidProfile = sp.guidProfile;
+                    res.catid = sp.catid;
+                    res.hklSubstitute = sp.hkl_sub;
+                    res.dwFlags = TF_IPP_FLAG_ACTIVE_ | TF_IPP_FLAG_ENABLED_;
+                    found = true;
+                    break;
                 }
             }
             LANGID ov = g_override_lang;
             pthread_mutex_unlock(&g_ipp_lock);
-            if (catid == GUID_TFCAT_TIP_KEYBOARD_) {
+            if (found) {
+                *pProfile = res;
+                return S_OK;
+            }
+            if (cat == GUID_TFCAT_TIP_KEYBOARD_) {
                 pProfile->dwProfileType = TF_PROFILETYPE_KEYBOARDLAYOUT_;
                 pProfile->langid = ov ? ov : current_langid();
                 pProfile->catid = GUID_TFCAT_TIP_KEYBOARD_;
@@ -2912,19 +2965,23 @@ public:
 
     HRESULT WINAPI Register(const GUID &rclsid) override
     {
+        GUID c;
+        if (!SinkTable::read_refguid(rclsid, &c)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
-        if (std::find(g_registered_tips.begin(), g_registered_tips.end(), rclsid) == g_registered_tips.end())
-            g_registered_tips.push_back(rclsid);
+        if (std::find(g_registered_tips.begin(), g_registered_tips.end(), c) == g_registered_tips.end())
+            g_registered_tips.push_back(c);
         pthread_mutex_unlock(&g_ipp_lock);
         return S_OK;
     }
 
     HRESULT WINAPI Unregister(const GUID &rclsid) override
     {
+        GUID c;
+        if (!SinkTable::read_refguid(rclsid, &c)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
-        g_registered_tips.erase(std::remove(g_registered_tips.begin(), g_registered_tips.end(), rclsid), g_registered_tips.end());
+        g_registered_tips.erase(std::remove(g_registered_tips.begin(), g_registered_tips.end(), c), g_registered_tips.end());
         g_profiles.erase(std::remove_if(g_profiles.begin(), g_profiles.end(),
-                         [&](const StoredProfile &p) { return p.clsid == rclsid; }), g_profiles.end());
+                         [&](const StoredProfile &p) { return p.clsid == c; }), g_profiles.end());
         pthread_mutex_unlock(&g_ipp_lock);
         return S_OK;
     }
@@ -2933,21 +2990,23 @@ public:
                                       const WCHAR *pchDesc, ULONG cchDesc, const WCHAR *pchIconFile,
                                       ULONG cchFile, ULONG uIconIndex) override
     {
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
         if (cchDesc > 1024 || cchFile > 1024) return E_INVALIDARG;
         if (cchDesc > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cchDesc * sizeof(WCHAR)))) return E_INVALIDARG;
         if (cchFile > 0 && (!pchIconFile || !tt_mem_readable(pchIconFile, (size_t)cchFile * sizeof(WCHAR)))) return E_INVALIDARG;
 
         StoredProfile sp;
-        sp.clsid = rclsid;
+        sp.clsid = c;
         sp.langid = langid;
-        sp.guidProfile = guidProfile;
+        sp.guidProfile = gp;
         if (pchDesc && cchDesc > 0) sp.desc.assign((const char16_t *)pchDesc, cchDesc);
         if (pchIconFile && cchFile > 0) sp.icon_file.assign((const char16_t *)pchIconFile, cchFile);
         sp.icon_index = uIconIndex;
 
         pthread_mutex_lock(&g_ipp_lock);
         for (auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile) {
+            if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
                 p = std::move(sp);
                 pthread_mutex_unlock(&g_ipp_lock);
                 return S_OK;
@@ -2960,10 +3019,12 @@ public:
 
     HRESULT WINAPI RemoveLanguageProfile(const GUID &rclsid, LANGID langid, const GUID &guidProfile) override
     {
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
         g_profiles.erase(std::remove_if(g_profiles.begin(), g_profiles.end(),
                          [&](const StoredProfile &p) {
-                             return p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile;
+                             return p.clsid == c && p.langid == langid && p.guidProfile == gp;
                          }), g_profiles.end());
         pthread_mutex_unlock(&g_ipp_lock);
         return S_OK;
@@ -2986,19 +3047,23 @@ public:
         if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID)) ||
             !pguidProfile || !tt_mem_writable(pguidProfile, sizeof(GUID)))
             return E_INVALIDARG;
+        GUID cat;
+        if (!SinkTable::read_refguid(catid, &cat)) return E_INVALIDARG;
+        GUID out_clsid = GUID_NULL_, out_gp = GUID_NULL_;
+        bool found = false;
         pthread_mutex_lock(&g_ipp_lock);
         for (const auto &p : g_profiles) {
-            if (p.langid == langid && p.catid == catid && p.enabled) {
-                *pclsid = p.clsid;
-                *pguidProfile = p.guidProfile;
-                pthread_mutex_unlock(&g_ipp_lock);
-                return S_OK;
+            if (p.langid == langid && p.catid == cat && p.enabled) {
+                out_clsid = p.clsid;
+                out_gp = p.guidProfile;
+                found = true;
+                break;
             }
         }
         pthread_mutex_unlock(&g_ipp_lock);
-        *pclsid = GUID_NULL_;
-        *pguidProfile = GUID_NULL_;
-        return S_FALSE;
+        *pclsid = out_clsid;
+        *pguidProfile = out_gp;
+        return found ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI SetDefaultLanguageProfile(LANGID langid, const GUID &rclsid, const GUID &guidProfiles) override
@@ -3009,10 +3074,12 @@ public:
 
     HRESULT WINAPI ActivateLanguageProfile(const GUID &rclsid, LANGID langid, const GUID &guidProfiles) override
     {
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfiles, &gp)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
         bool exists = false;
         for (const auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfiles) {
+            if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
                 exists = true;
                 break;
             }
@@ -3022,8 +3089,8 @@ public:
             return E_INVALIDARG;
         }
         for (auto &p : g_profiles) {
-            if (p.clsid == rclsid)
-                p.active = (p.langid == langid && p.guidProfile == guidProfiles);
+            if (p.clsid == c)
+                p.active = (p.langid == langid && p.guidProfile == gp);
         }
         pthread_mutex_unlock(&g_ipp_lock);
         return S_OK;
@@ -3034,19 +3101,24 @@ public:
         if (!plangid || !tt_mem_writable(plangid, sizeof(LANGID)) ||
             !pguidProfile || !tt_mem_writable(pguidProfile, sizeof(GUID)))
             return E_INVALIDARG;
+        GUID c;
+        if (!SinkTable::read_refguid(rclsid, &c)) return E_INVALIDARG;
+        LANGID out_lang = 0;
+        GUID out_gp = GUID_NULL_;
+        bool found = false;
         pthread_mutex_lock(&g_ipp_lock);
         for (const auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.active) {
-                *plangid = p.langid;
-                *pguidProfile = p.guidProfile;
-                pthread_mutex_unlock(&g_ipp_lock);
-                return S_OK;
+            if (p.clsid == c && p.active) {
+                out_lang = p.langid;
+                out_gp = p.guidProfile;
+                found = true;
+                break;
             }
         }
         pthread_mutex_unlock(&g_ipp_lock);
-        *plangid = 0;
-        *pguidProfile = GUID_NULL_;
-        return S_FALSE;
+        *plangid = out_lang;
+        *pguidProfile = out_gp;
+        return found ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI GetLanguageProfileDescription(const GUID &rclsid, LANGID langid,
@@ -3054,11 +3126,13 @@ public:
     {
         if (!pbstrProfile || !tt_mem_writable(pbstrProfile, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrProfile = nullptr;
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
         std::u16string desc;
         bool found = false;
         pthread_mutex_lock(&g_ipp_lock);
         for (const auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile) {
+            if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
                 desc = p.desc;
                 found = true;
                 break;
@@ -3133,9 +3207,11 @@ public:
 
     HRESULT WINAPI EnableLanguageProfile(const GUID &rclsid, LANGID langid, const GUID &guidProfile, BOOL fEnable) override
     {
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
         for (auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile) {
+            if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
                 p.enabled = (fEnable != 0);
                 pthread_mutex_unlock(&g_ipp_lock);
                 return S_OK;
@@ -3148,16 +3224,18 @@ public:
     HRESULT WINAPI IsEnabledLanguageProfile(const GUID &rclsid, LANGID langid, const GUID &guidProfile, BOOL *pfEnable) override
     {
         if (!pfEnable || !tt_mem_writable(pfEnable, sizeof(BOOL))) return E_INVALIDARG;
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
+        BOOL en = TRUE;
         pthread_mutex_lock(&g_ipp_lock);
         for (const auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile) {
-                *pfEnable = p.enabled ? TRUE : FALSE;
-                pthread_mutex_unlock(&g_ipp_lock);
-                return S_OK;
+            if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
+                en = p.enabled ? TRUE : FALSE;
+                break;
             }
         }
         pthread_mutex_unlock(&g_ipp_lock);
-        *pfEnable = TRUE;
+        *pfEnable = en;
         return S_OK;
     }
 
@@ -3168,9 +3246,11 @@ public:
 
     HRESULT WINAPI SubstituteKeyboardLayout(const GUID &rclsid, LANGID langid, const GUID &guidProfile, HKL_ hKL) override
     {
+        GUID c, gp;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(guidProfile, &gp)) return E_INVALIDARG;
         pthread_mutex_lock(&g_ipp_lock);
         for (auto &p : g_profiles) {
-            if (p.clsid == rclsid && p.langid == langid && p.guidProfile == guidProfile) {
+            if (p.clsid == c && p.langid == langid && p.guidProfile == gp) {
                 p.hkl_sub = hKL;
                 pthread_mutex_unlock(&g_ipp_lock);
                 return S_OK;
@@ -3209,23 +3289,29 @@ public:
 
     HRESULT WINAPI RegisterCategory(const GUID &rclsid, const GUID &rcatid, const GUID &rguid) override
     {
+        GUID c, cat, g;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(rcatid, &cat) || !SinkTable::read_refguid(rguid, &g))
+            return E_INVALIDARG;
         pthread_mutex_lock(&g_cat_lock);
         for (const auto &t : g_cat_triples) {
-            if (t.clsid == rclsid && t.catid == rcatid && t.item == rguid) {
+            if (t.clsid == c && t.catid == cat && t.item == g) {
                 pthread_mutex_unlock(&g_cat_lock);
                 return S_OK;
             }
         }
-        g_cat_triples.push_back({ rclsid, rcatid, rguid });
+        g_cat_triples.push_back({ c, cat, g });
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
     }
 
     HRESULT WINAPI UnregisterCategory(const GUID &rclsid, const GUID &rcatid, const GUID &rguid) override
     {
+        GUID c, cat, g;
+        if (!SinkTable::read_refguid(rclsid, &c) || !SinkTable::read_refguid(rcatid, &cat) || !SinkTable::read_refguid(rguid, &g))
+            return E_INVALIDARG;
         pthread_mutex_lock(&g_cat_lock);
         g_cat_triples.erase(std::remove_if(g_cat_triples.begin(), g_cat_triples.end(),
-            [&](const CatTriple &t) { return t.clsid == rclsid && t.catid == rcatid && t.item == rguid; }),
+            [&](const CatTriple &t) { return t.clsid == c && t.catid == cat && t.item == g; }),
             g_cat_triples.end());
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
@@ -3234,10 +3320,12 @@ public:
     HRESULT WINAPI EnumCategoriesInItem(const GUID &rguid, IEnumGUID_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         std::vector<GUID> res;
         pthread_mutex_lock(&g_cat_lock);
         for (const auto &t : g_cat_triples) {
-            if (t.item == rguid && std::find(res.begin(), res.end(), t.catid) == res.end())
+            if (t.item == g && std::find(res.begin(), res.end(), t.catid) == res.end())
                 res.push_back(t.catid);
         }
         pthread_mutex_unlock(&g_cat_lock);
@@ -3250,10 +3338,12 @@ public:
     HRESULT WINAPI EnumItemsInCategory(const GUID &rcatid, IEnumGUID_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        GUID cat;
+        if (!SinkTable::read_refguid(rcatid, &cat)) return E_INVALIDARG;
         std::vector<GUID> res;
         pthread_mutex_lock(&g_cat_lock);
         for (const auto &t : g_cat_triples) {
-            if (t.catid == rcatid && std::find(res.begin(), res.end(), t.item) == res.end())
+            if (t.catid == cat && std::find(res.begin(), res.end(), t.item) == res.end())
                 res.push_back(t.item);
         }
         pthread_mutex_unlock(&g_cat_lock);
@@ -3267,41 +3357,55 @@ public:
     {
         if (!pcatid || !tt_mem_writable(pcatid, sizeof(GUID))) return E_INVALIDARG;
         *pcatid = GUID_NULL_;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+        std::vector<GUID> list;
         if (ulCount > 0) {
             size_t bytes = 0;
             if (!ppcatidList || __builtin_mul_overflow((size_t)ulCount, sizeof(const GUID *), &bytes) ||
                 !tt_mem_readable(ppcatidList, bytes))
                 return E_INVALIDARG;
+            list.reserve(ulCount);
+            for (ULONG i = 0; i < ulCount; i++) {
+                if (ppcatidList[i] && tt_mem_readable(ppcatidList[i], sizeof(GUID)))
+                    list.push_back(*ppcatidList[i]);
+            }
         }
+        GUID found = GUID_NULL_;
+        bool matched = false;
         pthread_mutex_lock(&g_cat_lock);
         for (const auto &t : g_cat_triples) {
-            if (!(t.item == rguid)) continue;
+            if (!(t.item == g)) continue;
             if (ulCount == 0) {
-                *pcatid = t.catid;
-                pthread_mutex_unlock(&g_cat_lock);
-                return S_OK;
+                found = t.catid;
+                matched = true;
+                break;
             }
-            for (ULONG i = 0; i < ulCount; i++) {
-                if (ppcatidList[i] && tt_mem_readable(ppcatidList[i], sizeof(GUID)) && t.catid == *ppcatidList[i]) {
-                    *pcatid = t.catid;
-                    pthread_mutex_unlock(&g_cat_lock);
-                    return S_OK;
+            for (const GUID &cand : list) {
+                if (t.catid == cand) {
+                    found = t.catid;
+                    matched = true;
+                    break;
                 }
             }
+            if (matched) break;
         }
         pthread_mutex_unlock(&g_cat_lock);
+        if (matched) { *pcatid = found; return S_OK; }
         return ulCount == 0 ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI RegisterGUIDDescription(const GUID &rclsid, const GUID &rguid, const WCHAR *pchDesc, ULONG cch) override
     {
         (void)rclsid;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         if (cch > 4096) return E_INVALIDARG;
         if (cch > 0 && (!pchDesc || !tt_mem_readable(pchDesc, (size_t)cch * sizeof(WCHAR)))) return E_INVALIDARG;
         std::u16string s;
         if (pchDesc && cch > 0) s.assign((const char16_t *)pchDesc, cch);
         pthread_mutex_lock(&g_cat_lock);
-        g_guid_descs[rguid] = std::move(s);
+        g_guid_descs[g] = std::move(s);
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
     }
@@ -3309,8 +3413,10 @@ public:
     HRESULT WINAPI UnregisterGUIDDescription(const GUID &rclsid, const GUID &rguid) override
     {
         (void)rclsid;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         pthread_mutex_lock(&g_cat_lock);
-        g_guid_descs.erase(rguid);
+        g_guid_descs.erase(g);
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
     }
@@ -3319,10 +3425,12 @@ public:
     {
         if (!pbstrDesc || !tt_mem_writable(pbstrDesc, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrDesc = nullptr;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         std::u16string s;
         bool found = false;
         pthread_mutex_lock(&g_cat_lock);
-        auto it = g_guid_descs.find(rguid);
+        auto it = g_guid_descs.find(g);
         if (it != g_guid_descs.end()) { s = it->second; found = true; }
         pthread_mutex_unlock(&g_cat_lock);
         if (!found) return E_FAIL;
@@ -3333,8 +3441,10 @@ public:
     HRESULT WINAPI RegisterGUIDDWORD(const GUID &rclsid, const GUID &rguid, DWORD dw) override
     {
         (void)rclsid;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         pthread_mutex_lock(&g_cat_lock);
-        g_guid_dwords[rguid] = dw;
+        g_guid_dwords[g] = dw;
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
     }
@@ -3342,8 +3452,10 @@ public:
     HRESULT WINAPI UnregisterGUIDDWORD(const GUID &rclsid, const GUID &rguid) override
     {
         (void)rclsid;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         pthread_mutex_lock(&g_cat_lock);
-        g_guid_dwords.erase(rguid);
+        g_guid_dwords.erase(g);
         pthread_mutex_unlock(&g_cat_lock);
         return S_OK;
     }
@@ -3351,57 +3463,62 @@ public:
     HRESULT WINAPI GetGUIDDWORD(const GUID &rguid, DWORD *pdw) override
     {
         if (!pdw || !tt_mem_writable(pdw, sizeof(DWORD))) return E_INVALIDARG;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+        DWORD val = 0;
+        bool found = false;
         pthread_mutex_lock(&g_cat_lock);
-        auto it = g_guid_dwords.find(rguid);
-        if (it == g_guid_dwords.end()) {
-            pthread_mutex_unlock(&g_cat_lock);
-            *pdw = 0;
-            return E_FAIL;
-        }
-        *pdw = it->second;
+        auto it = g_guid_dwords.find(g);
+        if (it != g_guid_dwords.end()) { val = it->second; found = true; }
         pthread_mutex_unlock(&g_cat_lock);
-        return S_OK;
+        *pdw = val;
+        return found ? S_OK : E_FAIL;
     }
 
     HRESULT WINAPI RegisterGUID(const GUID &rguid, TfGuidAtom *pguidatom) override
     {
         if (!pguidatom || !tt_mem_writable(pguidatom, sizeof(TfGuidAtom))) return E_INVALIDARG;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+        TfGuidAtom a = 0;
         pthread_mutex_lock(&g_cat_lock);
-        auto it = g_guid_to_atom.find(rguid);
+        auto it = g_guid_to_atom.find(g);
         if (it != g_guid_to_atom.end()) {
-            *pguidatom = it->second;
+            a = it->second;
         } else {
-            TfGuidAtom a = g_next_guid_atom++;
-            g_guid_to_atom[rguid] = a;
-            g_atom_to_guid[a] = rguid;
-            *pguidatom = a;
+            a = g_next_guid_atom++;
+            g_guid_to_atom[g] = a;
+            g_atom_to_guid[a] = g;
         }
         pthread_mutex_unlock(&g_cat_lock);
+        *pguidatom = a;
         return S_OK;
     }
 
     HRESULT WINAPI GetGUID(TfGuidAtom guidatom, GUID *pguid) override
     {
         if (!pguid || !tt_mem_writable(pguid, sizeof(GUID))) return E_INVALIDARG;
+        GUID out = GUID_NULL_;
+        bool found = false;
         pthread_mutex_lock(&g_cat_lock);
         auto it = g_atom_to_guid.find(guidatom);
-        if (it == g_atom_to_guid.end()) {
-            pthread_mutex_unlock(&g_cat_lock);
-            *pguid = GUID_NULL_;
-            return E_FAIL;
-        }
-        *pguid = it->second;
+        if (it != g_atom_to_guid.end()) { out = it->second; found = true; }
         pthread_mutex_unlock(&g_cat_lock);
-        return S_OK;
+        *pguid = out;
+        return found ? S_OK : E_FAIL;
     }
 
     HRESULT WINAPI IsEqualTfGuidAtom(TfGuidAtom guidatom, const GUID &rguid, BOOL *pfEqual) override
     {
         if (!pfEqual || !tt_mem_writable(pfEqual, sizeof(BOOL))) return E_INVALIDARG;
+        GUID g;
+        if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
+        BOOL eq = FALSE;
         pthread_mutex_lock(&g_cat_lock);
         auto it = g_atom_to_guid.find(guidatom);
-        *pfEqual = (it != g_atom_to_guid.end() && it->second == rguid) ? TRUE : FALSE;
+        eq = (it != g_atom_to_guid.end() && it->second == g) ? TRUE : FALSE;
         pthread_mutex_unlock(&g_cat_lock);
+        *pfEqual = eq;
         return S_OK;
     }
 };
@@ -3599,11 +3716,13 @@ public:
     HRESULT WINAPI AdviseItemSink(ITfLangBarItemSink_ *punk, DWORD *pdwCookie, const GUID &rguidItem) override
     {
         if (!punk || !pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_INVALIDARG;
+        GUID g;
+        if (!SinkTable::read_refguid(rguidItem, &g)) return E_INVALIDARG;
         punk->AddRef();
         pthread_mutex_lock(&lock_);
         DWORD c = next_cookie_++;
         if (c == TF_INVALID_COOKIE_) c = next_cookie_++;
-        item_sinks_.push_back({ c, rguidItem, punk });
+        item_sinks_.push_back({ c, g, punk });
         pthread_mutex_unlock(&lock_);
         *pdwCookie = c;
         return S_OK;
@@ -3647,8 +3766,9 @@ public:
     {
         if (!pulCount || !tt_mem_writable(pulCount, sizeof(ULONG))) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
-        *pulCount = (ULONG)items_.size();
+        ULONG n = (ULONG)items_.size();
         pthread_mutex_unlock(&lock_);
+        *pulCount = n;
         return S_OK;
     }
 

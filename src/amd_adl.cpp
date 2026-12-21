@@ -160,10 +160,20 @@ static ADLContextImpl *enter(void *handle, int *err)
 static void leave(void) { pthread_mutex_unlock(&adl_lock); }
 
 static int adl_depth;   /* ADL calls in progress (under adl_lock: on this thread) */
-struct Held {   /* enter() .. leave() */
+struct HeldCore {
     ADLContextImpl *c; int err;
-    explicit Held(void *h) : c(enter(h, &err)) { if (c) adl_depth++; }
-    ~Held() { if (c) { adl_depth--; leave(); } }
+    explicit HeldCore(void *h) : c(enter(h, &err)) { if (c) adl_depth++; }
+    ~HeldCore() { if (c) { adl_depth--; leave(); } }
+};
+struct Held {   /* enter() .. leave() */
+    HeldCore core;
+    tt_unwind_entry on_unwind;
+    ADLContextImpl *&c;
+    int &err;
+    __attribute__((always_inline)) explicit Held(void *h)
+        : core(h), on_unwind(core.c, [](void *p) { if (p) { adl_depth--; leave(); } }), c(core.c), err(core.err) {}
+    Held(const Held &) = delete;
+    Held &operator=(const Held &) = delete;
 };
 
 static const tt_gpu &gpu_of(ADLContextImpl *c, int adapter)
@@ -181,8 +191,10 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
     if (!alloc) return ADL_ERR_INVALID_CALLBACK;
     if (!out) return ADL_ERR_NULL_POINTER;
     ADLContextImpl *c = build(alloc);
-    tt::ScopedLock l(adl_lock);
-    c->next = adl_contexts; adl_contexts = c;
+    {
+        tt::ScopedLock l(adl_lock);
+        c->next = adl_contexts; adl_contexts = c;
+    }
     *out = c;
     return ADL_OK;
 }

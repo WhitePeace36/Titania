@@ -18,6 +18,7 @@
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
 #include "com_server.h"
+#include "util/mpeg_audio.h"
 #include <deque>
 #include <new>
 
@@ -825,23 +826,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 size_t pos = mp3_pos_;
                 size_t chunk = len - pos;
                 auto mp3_frame_len = [](const BYTE *h, size_t avail) -> size_t {
-                    if (avail < 4 || h[0] != 0xff || (h[1] & 0xe0) != 0xe0) return 0;
-                    int ver = (h[1] >> 3) & 3;
-                    int layer = (h[1] >> 1) & 3;
-                    int br_idx = (h[2] >> 4) & 0xf;
-                    int sr_idx = (h[2] >> 2) & 3;
-                    int pad = (h[2] >> 1) & 1;
-                    if (ver == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3) return 0;
-                    static const int br_v1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
-                    static const int br_v2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
-                    static const int sr_v1[4] = { 44100, 48000, 32000, 0 };
-                    static const int sr_v2[4] = { 22050, 24000, 16000, 0 };
-                    static const int sr_v25[4] = { 11025, 12000, 8000, 0 };
-                    int br = (ver == 3 ? br_v1[br_idx] : br_v2[br_idx]) * 1000;
-                    int sr = (ver == 3 ? sr_v1[sr_idx] : ver == 2 ? sr_v2[sr_idx] : sr_v25[sr_idx]);
-                    if (!br || !sr) return 0;
-                    size_t flen = (size_t)((ver == 3 ? 144 : 72) * br / sr + pad);
-                    return (flen >= 4 && flen <= avail) ? flen : 0;
+                    tt_mpeg_audio_hdr hdr;
+                    return (tt_mpeg_audio_parse_hdr(h, avail, &hdr) && hdr.layer == 1 && hdr.frame_bytes >= 4 && hdr.frame_bytes <= avail)
+                        ? (size_t)hdr.frame_bytes : 0u;
                 };
                 while (pos + 4 <= len && mp3_frame_len(p + pos, len - pos) == 0) pos++;
                 size_t flen = (pos + 4 <= len) ? mp3_frame_len(p + pos, len - pos) : 0;
@@ -1698,7 +1685,7 @@ public:
         std::vector<IMFMediaType_ *> drop;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
                     close_decoder();
@@ -1897,7 +1884,7 @@ public:
         std::vector<IMFMediaType_ *> drop;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
                     if (out_) { drop.push_back(out_); out_ = nullptr; }
@@ -2186,7 +2173,7 @@ public:
         IMFMediaBuffer_ *b = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             if (!in_ || !out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             else if ((!is_h264dec() && output_ready()) || draining_) hr = MF_E_NOTACCEPTING;
             else {

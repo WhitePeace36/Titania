@@ -4121,17 +4121,84 @@ public:
 };
 
 class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQualityManager_> {
-    pthread_mutex_t clock_op_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* serializes clock attach/detach and Shutdown */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t clock_sync_cv_ = PTHREAD_COND_INITIALIZER;
     QualityClockSink sink_{ this };
     IMFTopology_ *topology_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
+    IMFPresentationClock_ *sink_clock_ = nullptr;
+    std::vector<IMFPresentationClock_ *> deferred_releases_;
+    pthread_t clock_sync_owner_{};
+    bool clock_syncing_ = false;
     bool shutdown_ = false;
+
+    static void unwind_clock_sync(void *p)
+    {
+        auto *self = (StandardQualityManager *)p;
+        std::vector<IMFPresentationClock_ *> rel;
+        {
+            tt::ScopedLock l(self->lock_);
+            self->clock_syncing_ = false;
+            rel.swap(self->deferred_releases_);
+            pthread_cond_broadcast(&self->clock_sync_cv_);
+        }
+        for (auto *c : rel) if (c) c->Release();
+    }
+    void sync_clock_sink()
+    {
+        pthread_t me = pthread_self();
+        std::vector<IMFPresentationClock_ *> rel;
+        bool entered = false;
+        {
+            tt::ScopedLock l(lock_);
+            while (clock_syncing_) {
+                if (pthread_equal(clock_sync_owner_, me)) return;
+                pthread_cond_wait(&clock_sync_cv_, &lock_);
+            }
+            if (sink_clock_ == clock_) {
+                rel.swap(deferred_releases_);
+            } else {
+                clock_syncing_ = true;
+                clock_sync_owner_ = me;
+                entered = true;
+            }
+        }
+        if (!entered) {
+            for (auto *c : rel) if (c) c->Release();
+            return;
+        }
+        tt_unwind_entry on_unwind(this, unwind_clock_sync);
+        for (;;) {
+            IMFPresentationClock_ *detach = nullptr, *attach = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (sink_clock_ == clock_) {
+                    clock_syncing_ = false;
+                    rel.swap(deferred_releases_);
+                    pthread_cond_broadcast(&clock_sync_cv_);
+                    break;
+                }
+                if (sink_clock_) {
+                    detach = sink_clock_;
+                    sink_clock_ = nullptr;
+                } else {
+                    attach = clock_;
+                    sink_clock_ = attach;
+                }
+            }
+            if (detach) detach->RemoveClockStateSink(&sink_);
+            else if (attach) attach->AddClockStateSink(&sink_);
+        }
+        for (auto *c : rel) if (c) c->Release();
+    }
 public:
     ~StandardQualityManager()
     {
+        for (auto *c : deferred_releases_) if (c) c->Release();
         if (clock_) clock_->Release();
         if (topology_) topology_->Release();
+        pthread_cond_destroy(&clock_sync_cv_);
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4162,29 +4229,26 @@ public:
     HRESULT WINAPI NotifyPresentationClock(IMFPresentationClock_ *clock) override
     {
         if (clock) clock->AddRef();
-        IMFPresentationClock_ *old = nullptr;
         HRESULT hr = S_OK;
         bool release_new = false;
+        bool need_sync = false;
         {
-            tt::ScopedLock op(clock_op_lock_);
-            {
-                tt::ScopedLock l(lock_);
-                if (shutdown_) hr = MF_E_SHUTDOWN;
-                else if (!clock) hr = E_POINTER;
-            }
-            if (hr < 0) {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) {
+                hr = MF_E_SHUTDOWN;
                 release_new = (clock != nullptr);
+            } else if (!clock) {
+                hr = E_POINTER;
             } else if (clock_ == clock) {
                 release_new = true;
             } else {
-                old = clock_;
+                if (clock_) deferred_releases_.push_back(clock_);
                 clock_ = clock;
-                if (old) old->RemoveClockStateSink(&sink_);
-                clock->AddClockStateSink(&sink_);
+                need_sync = true;
             }
         }
+        if (need_sync) sync_clock_sink();
         if (release_new) clock->Release();
-        if (old) old->Release();
         return hr;
     }
     HRESULT WINAPI NotifyProcessInput(IMFTopologyNode_ *, LONG, IMFSample_ *) override
@@ -4205,22 +4269,19 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        IMFPresentationClock_ *old_clock = nullptr;
         IMFTopology_ *old_topo = nullptr;
         {
-            tt::ScopedLock op(clock_op_lock_);
-            {
-                tt::ScopedLock l(lock_);
-                if (shutdown_) return S_OK;
-                shutdown_ = true;
-                old_topo = topology_;
-                topology_ = nullptr;
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return S_OK;
+            shutdown_ = true;
+            old_topo = topology_;
+            topology_ = nullptr;
+            if (clock_) {
+                deferred_releases_.push_back(clock_);
+                clock_ = nullptr;
             }
-            old_clock = clock_;
-            clock_ = nullptr;
-            if (old_clock) old_clock->RemoveClockStateSink(&sink_);
         }
-        if (old_clock) old_clock->Release();
+        sync_clock_sink();
         if (old_topo) old_topo->Release();
         return S_OK;
     }
@@ -4991,11 +5052,17 @@ class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedProper
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> entries_;
 
-    Entry *find_locked(const WCHAR *name)
+    Entry *find_locked(const std::u16string &key)
     {
-        std::u16string key((const char16_t *)name, tt_wcslen(name));
         for (auto &e : entries_) if (mf_u16_ieq(e.name, key)) return &e;
         return nullptr;
+    }
+    static bool copy_name(const WCHAR *pszName, std::u16string *out)
+    {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(pszName, 32768, &len)) return false;
+        out->assign((const char16_t *)pszName, len);
+        return true;
     }
 public:
     ~NamedPropertyStore()
@@ -5010,13 +5077,15 @@ public:
     }
     HRESULT WINAPI GetNamedValue(const WCHAR *pszName, PROPVARIANT *ppropvar) override
     {
-        if (!ppropvar) return E_POINTER;
+        if (!ppropvar || !tt_mem_writable(ppropvar, sizeof *ppropvar)) return E_POINTER;
         memset(ppropvar, 0, sizeof *ppropvar);
         if (!pszName) return E_INVALIDARG;
+        std::u16string key;
+        if (!copy_name(pszName, &key)) return E_POINTER;
         PropBox *box = nullptr;
         {
             tt::ScopedLock l(lock_);
-            Entry *e = find_locked(pszName);
+            Entry *e = find_locked(key);
             if (!e) return S_OK;   /* missing property returns S_OK + VT_EMPTY */
             box = e->val;
             if (box) box->pin();
@@ -5031,8 +5100,10 @@ public:
     }
     HRESULT WINAPI SetNamedValue(const WCHAR *pszName, const PROPVARIANT *propvar) override
     {
-        if (!propvar) return E_POINTER;
+        if (!propvar || !tt_mem_readable(propvar, sizeof *propvar)) return E_POINTER;
         if (!pszName) return E_INVALIDARG;
+        std::u16string key;
+        if (!copy_name(pszName, &key)) return E_POINTER;
         PROPVARIANT src = {};
         memcpy(&src, propvar, sizeof src);
         PropBox *nb = nullptr;
@@ -5045,7 +5116,7 @@ public:
         PropBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
-            Entry *e = find_locked(pszName);
+            Entry *e = find_locked(key);
             if (src.vt == VT_EMPTY) {
                 if (e) {
                     old = e->val;
@@ -5055,7 +5126,7 @@ public:
                 old = e->val;
                 e->val = nb;
             } else {
-                entries_.push_back({ std::u16string((const char16_t *)pszName, tt_wcslen(pszName)), nb });
+                entries_.push_back({ std::move(key), nb });
             }
         }
         if (old) old->unpin();
@@ -5064,8 +5135,12 @@ public:
     HRESULT WINAPI GetNameCount(DWORD *pdwCount) override
     {
         if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(*pdwCount))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *pdwCount = (DWORD)entries_.size();
+        DWORD count = 0;
+        {
+            tt::ScopedLock l(lock_);
+            count = (DWORD)entries_.size();
+        }
+        *pdwCount = count;
         return S_OK;
     }
     HRESULT WINAPI GetNameAt(DWORD iProp, WCHAR **pbstrName) override

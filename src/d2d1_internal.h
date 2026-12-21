@@ -707,10 +707,16 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     HRESULT shared_device(struct Device **out);
 };
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
-struct FLock {
+struct FLockHold {
     Factory *f;
-    explicit FLock(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr) { if (f) pthread_mutex_lock(&f->lock); }
-    ~FLock() { if (f) pthread_mutex_unlock(&f->lock); }
+    explicit FLockHold(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr) { if (f) pthread_mutex_lock(&f->lock); }
+    ~FLockHold() { if (f) pthread_mutex_unlock(&f->lock); }
+};
+struct FLock {
+    FLockHold hold;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) explicit FLock(Factory *f_)
+        : hold(f_), on_unwind(hold.f, [](void *p) { if (p) pthread_mutex_unlock(&((Factory *)p)->lock); }) {}
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };

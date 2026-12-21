@@ -30,6 +30,7 @@
  */
 #include "dwrite.h"
 #include <math.h>
+#include <map>
 #include <string>
 #include <algorithm>
 #include <unicode/ubrk.h>
@@ -108,10 +109,16 @@ struct LayoutLock {
         if (state.exchange(0, std::memory_order_release) == 2) tt_futex_wake((uint32_t *)&state, 1);
     }
 };
-struct LockGuard {
+struct LayoutHold {
     LayoutLock &l;
-    explicit LockGuard(LayoutLock &x) : l(x) { l.lock(); }
-    ~LockGuard() { l.unlock(); }
+    explicit LayoutHold(LayoutLock &x) : l(x) { l.lock(); }
+    ~LayoutHold() { l.unlock(); }
+};
+struct LockGuard {
+    LayoutHold hold;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) explicit LockGuard(LayoutLock &x)
+        : hold(x), on_unwind(&x, [](void *p) { ((LayoutLock *)p)->unlock(); }) {}
     LockGuard(const LockGuard &) = delete;
     LockGuard &operator=(const LockGuard &) = delete;
 };
@@ -129,9 +136,16 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI SetFlowDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.flow = d; dirty = true; return S_OK; }
     HRESULT WINAPI SetIncrementalTabStop(FLOAT t) override { LockGuard g(mu); if (!(t > 0)) return E_INVALIDARG; fd.tab = t; relayout = true; return S_OK; }
     HRESULT WINAPI SetTrimming(const DWRITE_TRIMMING_ *t, IDWriteInlineObject *sign) override
-    { LockGuard g(mu);
-        if (!t || t->granularity < 0 || t->granularity > 2) return E_INVALIDARG;
-        fd.trim = *t; fd.sign = ref(sign); relayout = true;
+    {
+        if (!t) return E_INVALIDARG;
+        DWRITE_TRIMMING_ tv = *t;
+        if (tv.granularity < 0 || tv.granularity > 2) return E_INVALIDARG;
+        tt::ComPtr<IDWriteInlineObject> s = ref(sign);
+        tt::ComPtr<IDWriteInlineObject> old;
+        {
+            LockGuard g(mu);
+            fd.trim = tv; old = std::move(fd.sign); fd.sign = std::move(s); relayout = true;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetLineSpacing(int method, FLOAT spacing, FLOAT baseline) override
@@ -147,38 +161,62 @@ template <class I> struct FormatImpl : I {
     int WINAPI GetFlowDirection() override { LockGuard g(mu); return fd.flow; }
     FLOAT WINAPI GetIncrementalTabStop() override { LockGuard g(mu); return fd.tab; }
     HRESULT WINAPI GetTrimming(DWRITE_TRIMMING_ *t, IDWriteInlineObject **sign) override
-    { LockGuard g(mu);
+    {
         if (!t || !sign) return E_INVALIDARG;
-        *t = fd.trim; *sign = fd.sign.get();
-        if (*sign) (*sign)->AddRef();
+        DWRITE_TRIMMING_ tv;
+        IDWriteInlineObject *s = nullptr;
+        {
+            LockGuard g(mu);
+            tv = fd.trim; s = fd.sign.get();
+        }
+        if (s) s->AddRef();
+        *t = tv; *sign = s;
         return S_OK;
     }
     HRESULT WINAPI GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) override
-    { LockGuard g(mu);
+    {
         if (!method || !spacing || !baseline) return E_INVALIDARG;
-        *method = fd.spacing_method; *spacing = fd.spacing; *baseline = fd.baseline;
+        int m; FLOAT sp, bl;
+        {
+            LockGuard g(mu);
+            m = fd.spacing_method; sp = fd.spacing; bl = fd.baseline;
+        }
+        *method = m; *spacing = sp; *baseline = bl;
         return S_OK;
     }
     /* IDWriteTextFormat2, IDWriteTextLayout3 (the three-value form above keeps leadingBefore and the gap usage) */
     HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) override
-    { LockGuard g(mu);
-        if (!s || s->method < 0 || s->method > 2 || !(s->height >= 0) || isnan(s->baseline) || !(s->leadingBefore >= 0 && s->leadingBefore <= 1))
+    {
+        if (!s) return E_INVALIDARG;
+        DWRITE_LINE_SPACING_ sv = *s;
+        if (sv.method < 0 || sv.method > 2 || !(sv.height >= 0) || isnan(sv.baseline) || !(sv.leadingBefore >= 0 && sv.leadingBefore <= 1))
             return E_INVALIDARG;
-        fd.spacing_method = s->method; fd.spacing = s->height; fd.baseline = s->baseline;
-        fd.leading_before = s->leadingBefore; fd.gap_usage = s->fontLineGapUsage; relayout = true;
+        LockGuard g(mu);
+        fd.spacing_method = sv.method; fd.spacing = sv.height; fd.baseline = sv.baseline;
+        fd.leading_before = sv.leadingBefore; fd.gap_usage = sv.fontLineGapUsage; relayout = true;
         return S_OK;
     }
     HRESULT WINAPI GetLineSpacing(DWRITE_LINE_SPACING_ *s) override
-    { LockGuard g(mu);
+    {
         if (!s) return E_INVALIDARG;
-        *s = { fd.spacing_method, fd.spacing, fd.baseline, fd.leading_before, fd.gap_usage };
+        DWRITE_LINE_SPACING_ sv;
+        {
+            LockGuard g(mu);
+            sv = { fd.spacing_method, fd.spacing, fd.baseline, fd.leading_before, fd.gap_usage };
+        }
+        *s = sv;
         return S_OK;
     }
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
-    { LockGuard g(mu);
+    {
         if (!c) return E_INVALIDARG;
-        *c = fd.coll ? fd.coll.get() : dwrite_system_collection();
-        (*c)->AddRef();
+        IDWriteFontCollection *fc = nullptr;
+        {
+            LockGuard g(mu);
+            fc = fd.coll ? fd.coll.get() : dwrite_system_collection();
+        }
+        fc->AddRef();
+        *c = fc;
         return S_OK;
     }
     UINT32 WINAPI GetFontFamilyNameLength() override { LockGuard g(mu); return (UINT32)fd.family.size(); }
@@ -529,7 +567,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     ws text;                           /* never changes */
     FLOAT maxw = 0, maxh = 0;
     int mode = 0; FLOAT ppd = 1; DWRITE_MATRIX_ xform = { 1, 0, 0, 1, 0, 0 }; bool has_xform = false;
-    std::vector<Span> spans;
+    std::map<UINT32, Props> spans;
     LaidRef L;                         /* the analysis (under mu) */
     bool analyzing = false;
 
@@ -552,20 +590,22 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
 
     /* ---------------- ranges */
     UINT32 len() const { return (UINT32)text.size(); }
-    size_t span_at(UINT32 pos) const
+    std::map<UINT32, Props>::iterator span_at(UINT32 pos)
     {
-        auto it = std::upper_bound(spans.begin(), spans.end(), pos,
-            [](UINT32 p, const Span &s) { return p < s.start; });
-        return it == spans.begin() ? 0 : (size_t)(it - spans.begin()) - 1;
+        auto it = spans.upper_bound(pos);
+        return it == spans.begin() ? spans.begin() : std::prev(it);
     }
-    size_t split(UINT32 pos)
+    std::map<UINT32, Props>::const_iterator span_at(UINT32 pos) const
     {
-        if (pos == UINT32_MAX) return spans.size();
-        size_t i = span_at(pos);
-        if (spans[i].start == pos) return i;
-        Span s = spans[i]; s.start = pos;
-        spans.insert(spans.begin() + (ptrdiff_t)i + 1, std::move(s));
-        return i + 1;
+        auto it = spans.upper_bound(pos);
+        return it == spans.begin() ? spans.begin() : std::prev(it);
+    }
+    std::map<UINT32, Props>::iterator split(UINT32 pos)
+    {
+        if (pos == UINT32_MAX) return spans.end();
+        auto it = span_at(pos);
+        if (it->first == pos) return it;
+        return spans.emplace_hint(std::next(it), pos, it->second);
     }
     /* the spans cover [0, ~0u): formatting set past the end of the text is kept (the getters return it),
      * the rest of that is the format's */
@@ -575,29 +615,28 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (r.length > UINT32_MAX - r.startPosition) return E_INVALIDARG;
         if (!r.length) return S_OK;
         UINT32 end = r.startPosition + r.length;
-        size_t i0 = split(r.startPosition);
-        size_t i1 = split(end);
-        for (size_t i = i0; i < i1; i++) apply(spans[i].p);
+        auto i0 = split(r.startPosition);
+        auto i1 = split(end);
+        for (auto it = i0; it != i1; ++it) apply(it->second);
         /* coalesce adjacent identical spans across the modified range and its boundaries */
-        size_t lo = i0 > 0 ? i0 : 1;
-        size_t hi = std::min(i1 + 1, spans.size());
-        size_t w = lo;
-        for (size_t i = lo; i < hi; i++) {
-            if (!spans[i].p.same_font(spans[w - 1].p)) {
-                if (w != i) spans[w] = std::move(spans[i]);
-                w++;
-            }
+        auto cur = (i0 != spans.begin()) ? std::prev(i0) : i0;
+        auto lim = (i1 != spans.end()) ? std::next(i1) : spans.end();
+        while (cur != lim) {
+            auto nxt = std::next(cur);
+            if (nxt == lim) break;
+            if (nxt->second.same_font(cur->second)) spans.erase(nxt);
+            else cur = nxt;
         }
-        if (w < hi) spans.erase(spans.begin() + (ptrdiff_t)w, spans.begin() + (ptrdiff_t)hi);
         if (r.startPosition < len() || (len() == 0 && r.startPosition == 0)) dirty = true;
         return S_OK;
     }
     /* the value at pos and the unified formatting run containing it (to ~0u when it runs to the end, as on Windows) */
     const Props &get_range(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
     {
-        size_t i = span_at(pos);
-        if (r) *r = { spans[i].start, (i + 1 < spans.size() ? spans[i + 1].start : UINT32_MAX) - spans[i].start };
-        return spans[i].p;
+        auto it = span_at(pos);
+        auto nxt = std::next(it);
+        if (r) *r = { it->first, (nxt != spans.end() ? nxt->first : UINT32_MAX) - it->first };
+        return it->second;
     }
 
     /* ---------------- IDWriteTextLayout: formatting */
@@ -797,7 +836,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     {
         if (L.shared()) L.reset(new Laid());   /* being drawn: analyse into a new one */
         L->runs.clear(); L->cl.clear(); L->lines.clear(); L->max_level = 0;
-        L->spans = spans;
+        L->spans.clear();
+        L->spans.reserve(spans.size());
+        for (const auto &kv : spans) L->spans.push_back({ kv.first, kv.second });
         UINT32 n = len();
         Analysis a; AnalysisSink sink; sink.a = &a;
         /* the analyzer's bidi takes BOTTOM_TO_TOP as RTL; a layout's bottom-to-top lines are LTR text turned (rtl_para) */
@@ -986,7 +1027,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     void empty_line_metrics(FLOAT *asc, FLOAT *desc, FLOAT *gap)
     {
         *asc = *desc = *gap = 0;
-        const Props &p = spans[span_at(len() ? len() - 1 : 0)].p;
+        const Props &p = span_at(len() ? len() - 1 : 0)->second;
         IDWriteFontCollection *coll = p.coll ? p.coll.get() : dwrite_system_collection();
         IDWriteFontFace *f = face_for(coll, p.family, p.weight, p.style, p.stretch, 0);
         if (!f) return;
@@ -1585,7 +1626,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
     UINT32 WINAPI GetFontAxisValueCount(UINT32 pos) override
     { LockGuard g(mu);
-        return (UINT32)spans[span_at(pos)].p.axes.size();
+        return (UINT32)span_at(pos)->second.axes.size();
     }
     HRESULT WINAPI GetFontAxisValues(UINT32 pos, DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ *r) override
     {
@@ -1950,7 +1991,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
     p.coll = l->fd.coll; p.family = l->fd.family; p.locale = l->fd.locale;
     p.weight = l->fd.weight; p.style = l->fd.style; p.stretch = l->fd.stretch; p.size = l->fd.size;
     p.axes = l->fd.axes;
-    l->spans.push_back({ 0, p });
+    l->spans.emplace(0, std::move(p));
     *out = static_cast<IDWriteTextLayout *>(l);
     return S_OK;
 }

@@ -9059,24 +9059,28 @@ public:
     HRESULT WINAPI SetFormat(const WAVEFORMATEX_DS *lpWaveFormat) override
     {
         if (!lpWaveFormat || !tt_mem_readable(lpWaveFormat, sizeof(WAVEFORMATEX_DS))) return E_POINTER;
-        if (lpWaveFormat->wFormatTag != 1 || (lpWaveFormat->nChannels != 1 && lpWaveFormat->nChannels != 2) ||
-            lpWaveFormat->nSamplesPerSec == 0 ||
-            (lpWaveFormat->wBitsPerSample != 8 && lpWaveFormat->wBitsPerSample != 16) ||
-            lpWaveFormat->cbSize != 0)
+        WAVEFORMATEX_DS w = {};
+        memcpy(&w, lpWaveFormat, sizeof(w));
+        asm volatile("" : "+m"(w));
+        if (w.wFormatTag != 1 || (w.nChannels != 1 && w.nChannels != 2) ||
+            w.nSamplesPerSec == 0 ||
+            (w.wBitsPerSample != 8 && w.wBitsPerSample != 16) ||
+            w.cbSize != 0)
             return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
+        tt_unwind_entry on_unwind(&lock_, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); });
         if (pin_.peer_ || has_fmt_) {
-            bool same = (lpWaveFormat->wFormatTag == fmt_.wFormatTag &&
-                         lpWaveFormat->nChannels == fmt_.nChannels &&
-                         lpWaveFormat->nSamplesPerSec == fmt_.nSamplesPerSec &&
-                         lpWaveFormat->nAvgBytesPerSec == fmt_.nAvgBytesPerSec &&
-                         lpWaveFormat->nBlockAlign == fmt_.nBlockAlign &&
-                         lpWaveFormat->wBitsPerSample == fmt_.wBitsPerSample &&
-                         lpWaveFormat->cbSize == fmt_.cbSize);
+            bool same = (w.wFormatTag == fmt_.wFormatTag &&
+                         w.nChannels == fmt_.nChannels &&
+                         w.nSamplesPerSec == fmt_.nSamplesPerSec &&
+                         w.nAvgBytesPerSec == fmt_.nAvgBytesPerSec &&
+                         w.nBlockAlign == fmt_.nBlockAlign &&
+                         w.wBitsPerSample == fmt_.wBitsPerSample &&
+                         w.cbSize == fmt_.cbSize);
             pthread_mutex_unlock(&lock_);
             return same ? S_OK : E_INVALIDARG;
         }
-        fmt_ = *lpWaveFormat;
+        fmt_ = w;
         has_fmt_ = true;
         pthread_mutex_unlock(&lock_);
         return S_OK;

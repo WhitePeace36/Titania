@@ -1570,7 +1570,7 @@ public:
         }
         std::vector<IMFStreamDescriptor_ *> sds;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             if (has_pos && start < 0) return E_INVALIDARG;
             State was = state_;

@@ -12,6 +12,7 @@
 #include "rtworkq.h"
 #include "istream.h"
 #include <pthread.h>
+#include <deque>
 #include <math.h>
 #include <memory>
 #include <new>
@@ -761,8 +762,8 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
     static constexpr HRESULT MF_E_MULTIPLE_SUBSCRIBERS_ = (HRESULT)0xC00D36DA;
     pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c_ = PTHREAD_COND_INITIALIZER;
-    std::vector<IMFMediaEvent_ *> events_;
-    std::vector<std::pair<IMFAsyncResult_ *, IMFMediaEvent_ *>> completed_;
+    std::deque<IMFMediaEvent_ *> events_;
+    std::deque<std::pair<IMFAsyncResult_ *, IMFMediaEvent_ *>> completed_;
     IMFAsyncResult_ *waiting_ = nullptr;   /* a BeginGetEvent that has no event yet */
     IMFAsyncCallback_ *waiting_cb_ = nullptr;
     tt::IUnknown *waiting_state_ = nullptr;
@@ -782,7 +783,7 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
         waiting_cb_ = nullptr;
         waiting_state_ = nullptr;
         IMFMediaEvent_ *ev = events_.front();
-        events_.erase(events_.begin());
+        events_.pop_front();
         for (auto &entry : completed_) {
             if (entry.first == r) {
                 if (overflow_drop) *overflow_drop = entry.second;
@@ -792,7 +793,7 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
         }
         if (completed_.size() >= 256) {
             if (overflow_drop) *overflow_drop = completed_.front().second;
-            completed_.erase(completed_.begin());
+            completed_.pop_front();
         }
         completed_.push_back({ r, ev });   /* keep result->GetObject() == E_POINTER as on Windows */
         return r;
@@ -818,7 +819,7 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
         }
         *ev = events_.front();
-        events_.erase(events_.begin());
+        events_.pop_front();
         return S_OK;
     }
     HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -913,7 +914,7 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         IMFAsyncResult_ *r = nullptr;
-        std::vector<IMFMediaEvent_ *> drop;
+        std::deque<IMFMediaEvent_ *> drop;
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return S_OK;
@@ -1078,33 +1079,41 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
 {
     if (!type) return E_POINTER;
     /* a whole WAVEFORMATEX (no 16-byte PCMWAVEFORMAT) whose cbSize fits in size (Win11 26100) */
-    if (!wfx || size < sizeof(WAVEFORMATEX_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)) || wfx->cbSize > size - sizeof(WAVEFORMATEX_))
+    if (!wfx || size < sizeof(WAVEFORMATEX_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)))
+        return E_INVALIDARG;
+    WAVEFORMATEX_ wfx_s = {};
+    memcpy(&wfx_s, wfx, sizeof(wfx_s));
+    asm volatile("" : "+m"(wfx_s));
+    WORD cb_extra = wfx_s.cbSize;
+    if (cb_extra > size - sizeof(WAVEFORMATEX_))
         return E_INVALIDARG;
     if (!tt_mem_readable(type, sizeof(void *)) || !tt_mem_readable(*(void *const *)type, 36 * sizeof(void *))) return E_INVALIDARG;
     GUID sub = media_subtype_base;
-    sub.d1 = wfx->wFormatTag;
-    bool ext = wfx->wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
+    sub.d1 = wfx_s.wFormatTag;
+    bool ext = wfx_s.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
+    WAVEFORMATEXTENSIBLE_ ext_s = {};
     if (ext) {
         if (size < sizeof(WAVEFORMATEXTENSIBLE_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEXTENSIBLE_))) return E_INVALIDARG;
-        memcpy(&sub, (const BYTE *)wfx + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), sizeof sub);
+        memcpy(&ext_s, wfx, sizeof(ext_s));
+        asm volatile("" : "+m"(ext_s));
+        sub = ext_s.SubFormat;
     }
     type->DeleteAllItems();
     type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     type->SetGUID(MF_MT_SUBTYPE, sub);
-    type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, wfx->nChannels);
-    type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx->nSamplesPerSec);
+    type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, wfx_s.nChannels);
+    type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, wfx_s.nSamplesPerSec);
     /* zero rates, alignments and sizes and valid bits equal to the sample size are left out (Win11 26100) */
-    if (wfx->nAvgBytesPerSec) type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx->nAvgBytesPerSec);
-    if (wfx->nBlockAlign) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx->nBlockAlign);
-    if (wfx->wBitsPerSample) type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, wfx->wBitsPerSample);
+    if (wfx_s.nAvgBytesPerSec) type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, wfx_s.nAvgBytesPerSec);
+    if (wfx_s.nBlockAlign) type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, wfx_s.nBlockAlign);
+    if (wfx_s.wBitsPerSample) type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, wfx_s.wBitsPerSample);
     if (ext) {
-        const WAVEFORMATEXTENSIBLE_ *x = (const WAVEFORMATEXTENSIBLE_ *)wfx;
-        if (x->wValidBitsPerSample && x->wValidBitsPerSample != wfx->wBitsPerSample)
-            type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, x->wValidBitsPerSample);
-        type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, x->dwChannelMask);
+        if (ext_s.wValidBitsPerSample && ext_s.wValidBitsPerSample != wfx_s.wBitsPerSample)
+            type->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, ext_s.wValidBitsPerSample);
+        type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ext_s.dwChannelMask);
     } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
     if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-    size_t extra = ext ? 0 : wfx->cbSize;
+    size_t extra = ext ? 0 : cb_extra;
     if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra)) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
     return S_OK;
 }

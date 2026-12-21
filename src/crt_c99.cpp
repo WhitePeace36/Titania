@@ -206,7 +206,8 @@ static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
     aligned_meta_put(r, base, n);
     return r;
 }
-static CDECL void tt__aligned_free(void *p) { if (p) tt_heap_free(aligned_meta_base(p)); }
+extern WINAPI void tt_heap_free_ms(void *p);
+static CDECL __attribute__((no_stack_protector)) void tt__aligned_free(void *p) { if (p) tt_heap_free_ms(aligned_meta_base(p)); }
 /* a failed realloc (EINVAL, ENOMEM) leaves the old block as it was; size 0 frees it */
 static CDECL void *tt__aligned_offset_realloc(void *p, size_t n, size_t al, size_t off)
 {

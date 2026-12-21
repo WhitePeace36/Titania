@@ -884,22 +884,51 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         };
         std::unordered_set<PathKey, PathKeyHash> seen_paths;
         seen_paths.reserve(entries.size());
-        std::vector<const FontSetEntry *> mem_seen;
+        struct MemKey {
+            void *loader;
+            UINT32 index;
+            std::string key;
+            bool operator==(const MemKey &o) const { return loader == o.loader && index == o.index && key == o.key; }
+        };
+        struct MemKeyHash {
+            size_t operator()(const MemKey &k) const
+            {
+                return std::hash<void *>{}(k.loader) ^ ((size_t)k.index * 0x9e3779b9u) ^ (std::hash<std::string>{}(k.key) << 1);
+            }
+        };
+        std::unordered_set<MemKey, MemKeyHash> mem_seen_set;
+        std::vector<const FontSetEntry *> mem_seen_fallback;
         for (const auto &e : entries) {
             if (!e->unix_path.empty()) {
                 if (!seen_paths.insert(PathKey{ &e->unix_path, e->index }).second) continue;
                 fs->entries.push_back(e);
             } else {
-                bool dup = false;
-                for (const FontSetEntry *k : mem_seen) {
-                    if (k->index == e->index && k->file && e->file && dwrite_font_files_equal(k->file.get(), e->file.get())) {
-                        dup = true;
-                        break;
+                bool handled = false;
+                if (e->file) {
+                    IDWriteFontFileLoader *ldr = NULL;
+                    const void *rk = NULL; UINT32 rs = 0;
+                    if (!FAILED(e->file->GetLoader(&ldr)) && ldr) {
+                        bool ok_rk = !FAILED(e->file->GetReferenceKey(&rk, &rs)) && (rs == 0 || rk != NULL);
+                        ldr->Release();
+                        if (ok_rk) {
+                            handled = true;
+                            MemKey mk{ (void *)ldr, e->index, rs ? std::string((const char *)rk, rs) : std::string() };
+                            if (mem_seen_set.insert(std::move(mk)).second) fs->entries.push_back(e);
+                        }
                     }
                 }
-                if (!dup) {
-                    if (e->file) mem_seen.push_back(e.get());
-                    fs->entries.push_back(e);
+                if (!handled) {
+                    bool dup = false;
+                    for (const FontSetEntry *k : mem_seen_fallback) {
+                        if (k->index == e->index && k->file && e->file && dwrite_font_files_equal(k->file.get(), e->file.get())) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        if (e->file) mem_seen_fallback.push_back(e.get());
+                        fs->entries.push_back(e);
+                    }
                 }
             }
         }

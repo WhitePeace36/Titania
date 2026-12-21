@@ -1988,11 +1988,22 @@ struct FtmData { DWORD flags; uint64_t object; GUID secret; };
 #pragma pack(pop)
 static_assert(sizeof(FtmData) == 28, "FtmData wire layout must be 28 bytes");
 
-struct FtmEntry { tt::IUnknown *itf; DWORD flags; size_t count; size_t in_use; size_t pending_releases; };
+struct FtmKey {
+    tt::IUnknown *itf;
+    DWORD flags;
+    bool operator==(const FtmKey &o) const { return itf == o.itf && flags == o.flags; }
+};
+struct FtmKeyHash {
+    size_t operator()(const FtmKey &k) const
+    {
+        return std::hash<void *>{}(k.itf) ^ ((size_t)k.flags * 0x9e3779b9u);
+    }
+};
+struct FtmEntry { size_t count; size_t in_use; size_t pending_releases; };
 pthread_mutex_t ftm_lock = PTHREAD_MUTEX_INITIALIZER;
 bool ftm_secret_ready = false;
 GUID ftm_secret = {};
-std::vector<FtmEntry> ftm_entries;
+std::unordered_map<FtmKey, FtmEntry, FtmKeyHash> ftm_entries;
 
 GUID ftm_get_secret_locked()
 {
@@ -2046,11 +2057,8 @@ HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx
     if (hr < 0) { itf->Release(); return hr; }
     {
         tt::ScopedLock l(ftm_lock);
-        bool found = false;
-        for (FtmEntry &e : ftm_entries) {
-            if (e.itf == itf && e.flags == flags) { e.count++; found = true; break; }
-        }
-        if (!found) ftm_entries.push_back({ itf, flags, 1, 0, 0 });
+        auto &e = ftm_entries[{ itf, flags }];
+        e.count++;
     }
     if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();   /* the data holds a reference, except weak */
     return S_OK;
@@ -2073,17 +2081,16 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     {
         tt::ScopedLock l(ftm_lock);
         if (!ftm_secret_ready || !(d.secret == ftm_secret)) return CO_E_OBJNOTCONNECTED;
-        for (size_t i = 0; i < ftm_entries.size(); i++) {
-            FtmEntry &e = ftm_entries[i];
-            if (e.itf != itf || e.flags != d.flags || e.count == 0) continue;
+        auto it = ftm_entries.find({ itf, d.flags });
+        if (it != ftm_entries.end() && it->second.count > 0) {
+            FtmEntry &e = it->second;
             if (normal) {
                 e.count--;
-                if (e.count == 0 && e.in_use == 0) ftm_entries.erase(ftm_entries.begin() + (long)i);
+                if (e.count == 0 && e.in_use == 0) ftm_entries.erase(it);
             } else {
                 e.in_use++;
             }
             found = true;
-            break;
         }
         if (!found && !normal) return CO_E_OBJNOTCONNECTED;
     }
@@ -2102,15 +2109,14 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
         size_t rels = 0;
         {
             tt::ScopedLock l(ftm_lock);
-            for (size_t i = 0; i < ftm_entries.size(); i++) {
-                FtmEntry &e = ftm_entries[i];
-                if (e.itf != itf || e.flags != d.flags) continue;
+            auto it = ftm_entries.find({ itf, d.flags });
+            if (it != ftm_entries.end()) {
+                FtmEntry &e = it->second;
                 if (--e.in_use == 0) {
                     rels = e.pending_releases;
                     e.pending_releases = 0;
-                    if (e.count == 0) ftm_entries.erase(ftm_entries.begin() + (long)i);
+                    if (e.count == 0) ftm_entries.erase(it);
                 }
-                break;
             }
         }
         while (rels--) itf->Release();
@@ -2129,20 +2135,15 @@ HRESULT ftm_release_marshal_data(IStream_ *st)
     {
         tt::ScopedLock l(ftm_lock);
         if (!ftm_secret_ready || !(d.secret == ftm_secret)) return CO_E_OBJNOTCONNECTED;
-        bool found = false;
-        for (size_t i = 0; i < ftm_entries.size(); i++) {
-            FtmEntry &e = ftm_entries[i];
-            if (e.itf != itf || e.flags != d.flags || e.count == 0) continue;
-            e.count--;
-            if (e.in_use > 0) {
-                if (need_rel) { e.pending_releases++; need_rel = false; }
-            } else if (e.count == 0) {
-                ftm_entries.erase(ftm_entries.begin() + (long)i);
-            }
-            found = true;
-            break;
+        auto it = ftm_entries.find({ itf, d.flags });
+        if (it == ftm_entries.end() || it->second.count == 0) return CO_E_OBJNOTCONNECTED;
+        FtmEntry &e = it->second;
+        e.count--;
+        if (e.in_use > 0) {
+            if (need_rel) { e.pending_releases++; need_rel = false; }
+        } else if (e.count == 0) {
+            ftm_entries.erase(it);
         }
-        if (!found) return CO_E_OBJNOTCONNECTED;
     }
     if (need_rel) itf->Release();
     return S_OK;
@@ -2598,10 +2599,12 @@ public:
     HRESULT WINAPI DebugServerQueryInterface(void **ppv) override
     {
         if (!ppv) return E_POINTER;
+        void *p = nullptr;
         pthread_mutex_lock(&mu_);
-        *ppv = server_.get();
+        p = server_.get();
         pthread_mutex_unlock(&mu_);
-        return *ppv ? S_OK : (HRESULT)0x8000FFFF;
+        *ppv = p;
+        return p ? S_OK : (HRESULT)0x8000FFFF;
     }
     void WINAPI DebugServerRelease(void *) override {}
 };

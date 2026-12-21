@@ -297,14 +297,24 @@ public:
     void locked() { tt::ScopedLock l(lock_); static_cast<D *>(this)->reset_state(); static_cast<D *>(this)->tune(); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (!in || !out || !this->locked_ || !in->pBuffer || !out->pBuffer) return;
-        UINT32 n = in->ValidFrameCount, ch = this->in_ch_;
-        if (out->pBuffer != in->pBuffer) memcpy(out->pBuffer, in->pBuffer, (size_t)n * ch * sizeof(float));
+        if (!in || !out || !this->locked_) return;
+        if (!tt_mem_readable(in, sizeof(*in)) || !tt_mem_writable(out, sizeof(*out))) return;
+        XAPO_PROCESS_BUFFER_PARAMETERS in_s = *in;
+        XAPO_PROCESS_BUFFER_PARAMETERS out_s = *out;
+        if (!in_s.pBuffer || !out_s.pBuffer) return;
+        UINT32 n = in_s.ValidFrameCount, ch = this->in_ch_;
+        uint64_t bytes64 = (uint64_t)n * (uint64_t)ch * sizeof(float);
+        if (bytes64 > SIZE_MAX) return;
+        size_t bytes = (size_t)bytes64;
+        if (bytes) {
+            if (!tt_mem_readable(in_s.pBuffer, bytes) || !tt_mem_writable(out_s.pBuffer, bytes)) return;
+            if (out_s.pBuffer != in_s.pBuffer) memcpy(out_s.pBuffer, in_s.pBuffer, bytes);
+        }
         out->ValidFrameCount = n;
-        out->BufferFlags = in->BufferFlags;
+        out->BufferFlags = in_s.BufferFlags;
         if (!enabled) return;
         tt::ScopedLock l(lock_);
-        static_cast<D *>(this)->run((float *)out->pBuffer, n, ch, in->BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+        static_cast<D *>(this)->run((float *)out_s.pBuffer, n, ch, in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
     }
 };
 

@@ -412,6 +412,14 @@ public:
 class Graph final : public tt::AggCom<Graph, IFilterGraph2_> {
 public:
     pthread_mutex_t lock_;
+    struct UnwindLock {
+        tt::ScopedLock hold;
+        tt_unwind_entry on_unwind;
+        __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &m)
+            : hold(m), on_unwind(&m, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); }) {}
+        UnwindLock(const UnwindLock &) = delete;
+        UnwindLock &operator=(const UnwindLock &) = delete;
+    };
     pthread_mutex_t ev_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t ev_cond_ = PTHREAD_COND_INITIALIZER;
     MediaControl mc_{ this, this };
@@ -1303,7 +1311,7 @@ public:
     HRESULT WINAPI Render(IPin_ *out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);
         if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         PIN_DIRECTION d;
         if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
@@ -1320,7 +1328,7 @@ public:
         if (flags & ~1u) return E_INVALIDARG;
         if (!(flags & 1 /* AM_RENDEREX_RENDERTOEXISTINGRENDERERS */)) return Render(pin);
         if (!pin) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
         /* by index: a pin's Connect may add filters (filters_ reallocated) */
         for (size_t i = 0; i < filters_.size(); i++)

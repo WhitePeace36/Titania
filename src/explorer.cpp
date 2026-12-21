@@ -598,8 +598,12 @@ public:
     HRESULT WINAPI get_Count(LONG *n) override
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(g_sw_lock);
-        *n = (LONG)g_sw_entries.size();
+        LONG cnt = 0;
+        {
+            tt::ScopedLock l(g_sw_lock);
+            cnt = (LONG)g_sw_entries.size();
+        }
+        *n = cnt;
         return S_OK;
     }
     HRESULT WINAPI Item(VAR idx, IDispatch_ **o) override

@@ -17,7 +17,8 @@
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include <limits.h>
-#include <unordered_set>
+#include <sys/syscall.h>
+#include <unordered_map>
 /* ------------------------------------------------------------------ errno / locks / startup */
 
 /* errno is the host's thread-local errno: Titania's CRT functions report through it, and the program's
@@ -76,33 +77,91 @@ int tt_crt::crt_host_errno(int e)
     return 5 /* EIO */;
 }
 
-struct alignas(64) crt_lock_slot { pthread_mutex_t m; };
+struct alignas(64) crt_lock_slot {
+    uint32_t state;   /* 0 free, 1 held, 2 held with waiters */
+    pid_t owner;
+    uint32_t depth;
+};
 static crt_lock_slot crt_locks[64];
-__attribute__((constructor)) static void locks_init(void)
+static __thread pid_t crt_self_tid __attribute__((tls_model("local-exec")));
+static CDECL __attribute__((noinline, cold)) void crt_lock_slow(int idx)
 {
-    pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    for (int i = 0; i < 64; i++) pthread_mutex_init(&crt_locks[i].m, &a);
-    pthread_mutexattr_destroy(&a);
+    pid_t self = crt_self_tid;
+    if (!self) { self = (pid_t)syscall(SYS_gettid); crt_self_tid = self; }
+    crt_lock_slot *s = &crt_locks[idx];
+    if (__atomic_load_n(&s->owner, __ATOMIC_RELAXED) == self) {
+        s->depth++;
+        return;
+    }
+    uint32_t c = 0;
+    if (!__atomic_compare_exchange_n(&s->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (c != 2u) c = __atomic_exchange_n(&s->state, 2u, __ATOMIC_ACQUIRE);
+        while (c != 0u) {
+            tt_futex_wait(&s->state, 2u, NULL);
+            c = __atomic_exchange_n(&s->state, 2u, __ATOMIC_ACQUIRE);
+        }
+    }
+    __atomic_store_n(&s->owner, self, __ATOMIC_RELAXED);
+    s->depth = 1u;
 }
-static CDECL void tt__lock(int n) { pthread_mutex_lock(&crt_locks[n & 63].m); }
-static CDECL void tt__unlock(int n) { pthread_mutex_unlock(&crt_locks[n & 63].m); }
+static CDECL __attribute__((noinline, cold)) void crt_unlock_wake(int idx)
+{
+    tt_futex_wake(&crt_locks[idx].state, 1);
+}
+static CDECL __attribute__((no_stack_protector)) void tt__lock(int n)
+{
+    int idx = n & 63;
+    pid_t self = crt_self_tid;
+    if (__builtin_expect(self != 0, 1)) {
+        crt_lock_slot *s = &crt_locks[idx];
+        if (__atomic_load_n(&s->owner, __ATOMIC_RELAXED) == self) {
+            s->depth++;
+            return;
+        }
+        uint32_t c = 0;
+        if (__builtin_expect(__atomic_compare_exchange_n(&s->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
+            __atomic_store_n(&s->owner, self, __ATOMIC_RELAXED);
+            s->depth = 1u;
+            return;
+        }
+    }
+    crt_lock_slow(idx);
+}
+static CDECL __attribute__((no_stack_protector)) void tt__unlock(int n)
+{
+    int idx = n & 63;
+    crt_lock_slot *s = &crt_locks[idx];
+    pid_t self = crt_self_tid;
+    if (__builtin_expect(!self || __atomic_load_n(&s->owner, __ATOMIC_RELAXED) != self || s->depth == 0, 0)) return;
+    if (--s->depth != 0) return;
+    __atomic_store_n(&s->owner, 0, __ATOMIC_RELAXED);
+    if (__builtin_expect(__atomic_exchange_n(&s->state, 0u, __ATOMIC_RELEASE) == 2u, 0))
+        crt_unlock_wake(idx);
+}
 extern "C" void tt_crt_lock(int n) { tt__lock(n); }
 extern "C" void tt_crt_unlock(int n) { tt__unlock(n); }
-/* for the flush at process exit: no waiting; *owner: the Linux thread that holds it (0: none seen). The owner is
- * read from glibc's mutex layout (__data.__owner, the holder's tid for every mutex kind since NPTL), like the
- * mutex kinds process.cpp's region filter reads: fine on glibc, the only libc Titania builds against. */
+/* for the flush at process exit: no waiting; *owner: the Linux thread that holds it (0: none seen). */
 extern "C" bool tt_crt_trylock(int n, pid_t *owner)
 {
-    pthread_mutex_t *m = &crt_locks[n & 63].m;
-    if (pthread_mutex_trylock(m) == 0) return true;
-    *owner = (pid_t)__atomic_load_n(&m->__data.__owner, __ATOMIC_RELAXED);
+    pid_t self = crt_self_tid;
+    if (!self) { self = (pid_t)syscall(SYS_gettid); crt_self_tid = self; }
+    crt_lock_slot *s = &crt_locks[n & 63];
+    if (__atomic_load_n(&s->owner, __ATOMIC_RELAXED) == self) { s->depth++; return true; }
+    uint32_t c = 0;
+    if (__atomic_compare_exchange_n(&s->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&s->owner, self, __ATOMIC_RELAXED);
+        s->depth = 1u;
+        return true;
+    }
+    *owner = __atomic_load_n(&s->owner, __ATOMIC_RELAXED);
     return false;
 }
 /* another thread holds lock n (it may be stopped there); the calling thread does not wait */
 extern "C" bool tt_crt_lock_busy(int n)
 {
-    if (pthread_mutex_trylock(&crt_locks[n & 63].m)) return true;
-    pthread_mutex_unlock(&crt_locks[n & 63].m);
+    pid_t dummy = 0;
+    if (!tt_crt_trylock(n, &dummy)) return true;
+    tt__unlock(n);
     return false;
 }
 
@@ -427,60 +486,91 @@ static CDECL void __attribute__((noreturn)) tt_terminate(void) { crt_terminate(f
 static CDECL void __attribute__((noreturn)) ucrt_terminate(void) { crt_terminate(true); }
 typedef struct { vfn *first, *last, *end; } onexit_table;
 static pthread_mutex_t onexit_table_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<uintptr_t> onexit_table_bufs;
+static std::unordered_map<uintptr_t, size_t> onexit_table_bufs;
+static bool onexit_table_bounds_ok(const onexit_table &tab, size_t cap)
+{
+    uintptr_t f = (uintptr_t)tab.first, l = (uintptr_t)tab.last, e = (uintptr_t)tab.end;
+    if (!f) return !l && !e;
+    if (l < f || l > e) return false;
+    if (((l - f) % sizeof(vfn)) != 0 || ((e - f) % sizeof(vfn)) != 0) return false;
+    size_t max_bytes = cap * sizeof(vfn);
+    if (e - f > max_bytes) return false;
+    return true;
+}
 static CDECL int tt__initialize_onexit_table(onexit_table *t)
 {
-    if (!t) return -1;
+    if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
     if (t->first != t->end) return 0;
     t->first = t->last = t->end = NULL;
     return 0;
 }
 static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 {
-    if (!t) return -1;
-    (void)*(vfn *volatile *)&t->last;   /* a bad table faults here, not with the lock held */
+    if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
     pthread_mutex_lock(&onexit_table_lock);
-    if (t->first && !onexit_table_bufs.count((uintptr_t)t->first)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
-    if (t->last == t->end) {
-        size_t used = t->first ? (size_t)(t->last - t->first) : 0;
-        size_t cap = t->first ? (size_t)(t->end - t->first) : 0;
+    onexit_table tab = *t;
+    size_t alloc_cap = 0;
+    if (tab.first) {
+        auto it = onexit_table_bufs.find((uintptr_t)tab.first);
+        if (it == onexit_table_bufs.end()) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        alloc_cap = it->second;
+    }
+    if (!onexit_table_bounds_ok(tab, alloc_cap)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+    if (tab.last == tab.end) {
+        size_t used = tab.first ? (size_t)(tab.last - tab.first) : 0;
+        size_t cap = tab.first ? (size_t)(tab.end - tab.first) : 0;
         if (cap > SIZE_MAX / (2 * sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
         size_t ncap = cap ? cap * 2 : 32;
-        vfn *old = t->first;
+        vfn *old = tab.first;
         uintptr_t old_key = (uintptr_t)old;
         vfn *b = (vfn *)realloc(old, ncap * sizeof(vfn));
         if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
         uintptr_t new_key = (uintptr_t)b;
-        if (old_key != new_key) {
-            if (old_key) onexit_table_bufs.erase(old_key);
-            onexit_table_bufs.insert(new_key);
-        }
-        t->first = b; t->last = b + used; t->end = b + ncap;
+        if (old_key != new_key && old_key) onexit_table_bufs.erase(old_key);
+        onexit_table_bufs[new_key] = ncap;
+        tab.first = b; tab.last = b + used; tab.end = b + ncap;
     }
-    *t->last++ = f;
+    if (!tt_mem_writable(tab.last, sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+    *tab.last++ = f;
+    *t = tab;
     pthread_mutex_unlock(&onexit_table_lock);
     return 0;
 }
 static CDECL int tt__execute_onexit_table(onexit_table *t)
 {
-    if (!t) return -1;
-    (void)*(vfn *volatile *)&t->last;
+    if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
     for (;;) {
         pthread_mutex_lock(&onexit_table_lock);
-        if (t->first && !onexit_table_bufs.count((uintptr_t)t->first)) {
-            bool sentinel = (t->first == (vfn *)(uintptr_t)-1 && t->last == t->first && t->end == t->first);
-            pthread_mutex_unlock(&onexit_table_lock);
-            return sentinel ? 0 : -1;
+        onexit_table tab = *t;
+        size_t alloc_cap = 0;
+        if (tab.first) {
+            auto it = onexit_table_bufs.find((uintptr_t)tab.first);
+            if (it == onexit_table_bufs.end()) {
+                bool sentinel = (tab.first == (vfn *)(uintptr_t)-1 && tab.last == tab.first && tab.end == tab.first);
+                pthread_mutex_unlock(&onexit_table_lock);
+                return sentinel ? 0 : -1;
+            }
+            alloc_cap = it->second;
         }
-        if (!t->first || t->last <= t->first) {
-            vfn *buf = t->first;
+        if (!onexit_table_bounds_ok(tab, alloc_cap)) {
+            pthread_mutex_unlock(&onexit_table_lock);
+            return -1;
+        }
+        if (!tab.first || tab.last == tab.first) {
+            vfn *buf = tab.first;
             if (buf) onexit_table_bufs.erase((uintptr_t)buf);
             t->first = t->last = t->end = NULL;
             pthread_mutex_unlock(&onexit_table_lock);
             free(buf);
             return 0;
         }
-        vfn f = *--t->last;
+        vfn *slot = tab.last - 1;
+        if (!tt_mem_readable(slot, sizeof(vfn))) {
+            pthread_mutex_unlock(&onexit_table_lock);
+            return -1;
+        }
+        vfn f = *slot;
+        t->last = slot;
         pthread_mutex_unlock(&onexit_table_lock);
         if (f) f();
     }

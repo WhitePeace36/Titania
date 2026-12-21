@@ -2830,15 +2830,16 @@ struct HwndRTObj final : tt::Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     }
     HRESULT WINAPI Resize(const D2D1_SIZE_U *size) override
     {
-        FLock l(core.factory);
         if (!size) return E_INVALIDARG;
+        D2D1_SIZE_U sz = *size;
+        FLock l(core.factory);
         if (core.gdi_dc) core.gdi_free();
         if (core.drawing) core.leave();
         D2D1_PIXEL_FORMAT pf = core.target ? core.target->pf : core.pf;
         core.set_target(nullptr);
         d3d::release(core.staging);
         core.staging = nullptr;
-        D2D1_SIZE_U px = { std::max(size->width, 1u), std::max(size->height, 1u) };
+        D2D1_SIZE_U px = { std::max(sz.width, 1u), std::max(sz.height, 1u) };
         HRESULT hr = d3d::sc_resize(core.swapchain, px.width, px.height);
         if (FAILED(hr)) return hr;
         Bitmap *b = nullptr;
@@ -2981,16 +2982,17 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
 
 HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
 {
-    FLock l(core.factory);
     if (!dc || !rc) return E_INVALIDARG;
+    RECT r = *rc;
+    FLock l(core.factory);
     typedef DWORD (WINAPI *got_t)(void *);
     auto got = (got_t)tt_builtin_lookup("gdi32", "GetObjectType");
     if (got) { DWORD ot = got(dc); if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */ && ot != 12 /* OBJ_ENHMETADC */) return E_INVALIDARG; }
     if (core.drawing) return D2DERR_WRONG_STATE;
-    LONG w = rc->right - rc->left, h = rc->bottom - rc->top;
+    LONG w = r.right - r.left, h = r.bottom - r.top;
     if (w < 0 || h < 0 || w > MAX_BITMAP || h > MAX_BITMAP) return E_INVALIDARG;
     core.hdc = dc;
-    core.dc_rect = *rc;
+    core.dc_rect = r;
     if ((UINT32)w == core.dib_w && (UINT32)h == core.dib_h && core.memdc) return S_OK;
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef void *(WINAPI *cds_t)(HDC, const BMIH *, UINT, void **, HANDLE, DWORD);

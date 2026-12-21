@@ -582,8 +582,9 @@ public:
     {
         if (!value) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        value->Duration = interval_100ns_;
+        int64_t dur = interval_100ns_;
         pthread_mutex_unlock(&lock_);
+        value->Duration = dur;
         return S_OK;
     }
     HRESULT WINAPI put_Interval(TimeSpan_ value) override
@@ -601,16 +602,18 @@ public:
     {
         if (!value) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        *value = running_ ? 1 : 0;
+        BYTE r = running_ ? 1 : 0;
         pthread_mutex_unlock(&lock_);
+        *value = r;
         return S_OK;
     }
     HRESULT WINAPI get_IsRepeating(BYTE *value) override
     {
         if (!value) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        *value = repeating_ ? 1 : 0;
+        BYTE rep = repeating_ ? 1 : 0;
         pthread_mutex_unlock(&lock_);
+        *value = rep;
         return S_OK;
     }
     HRESULT WINAPI put_IsRepeating(BYTE value) override

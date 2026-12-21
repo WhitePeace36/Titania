@@ -805,23 +805,35 @@ HRESULT WINAPI StrIterator::get_Current(HSTRING *v)
 {
     if (!v) return E_POINTER;
     *v = nullptr;
-    tt::ScopedLock l(lock_);
-    if (i_ >= v_->items.size()) return E_BOUNDS;
-    return u16_to_hstr(v_->items[i_], v);
+    std::u16string cur;
+    {
+        tt::ScopedLock l(lock_);
+        if (i_ >= v_->items.size()) return E_BOUNDS;
+        cur = v_->items[i_];
+    }
+    return u16_to_hstr(cur, v);
 }
 HRESULT WINAPI StrIterator::get_HasCurrent(BYTE *v)
 {
     if (!v) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    *v = i_ < v_->items.size() ? 1 : 0;
+    BYTE has = 0;
+    {
+        tt::ScopedLock l(lock_);
+        has = i_ < v_->items.size() ? 1 : 0;
+    }
+    *v = has;
     return S_OK;
 }
 HRESULT WINAPI StrIterator::MoveNext(BYTE *v)
 {
     if (!v) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    if (i_ < v_->items.size()) i_++;
-    *v = i_ < v_->items.size() ? 1 : 0;
+    BYTE has = 0;
+    {
+        tt::ScopedLock l(lock_);
+        if (i_ < v_->items.size()) i_++;
+        has = i_ < v_->items.size() ? 1 : 0;
+    }
+    *v = has;
     return S_OK;
 }
 HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
@@ -829,17 +841,25 @@ HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
     if (!n) return E_POINTER;
     *n = 0;
     if (cap && !out) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    UINT32 start = i_, k = 0;
-    for (; k < cap && start + k < v_->items.size(); k++) {
-        HRESULT hr = u16_to_hstr(v_->items[start + k], &out[k]);
+    std::vector<std::u16string> batch;
+    {
+        tt::ScopedLock l(lock_);
+        UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
+        UINT32 count = cap < avail ? cap : avail;
+        batch.reserve(count);
+        for (UINT32 k = 0; k < count; k++) batch.push_back(v_->items[i_ + k]);
+        i_ += count;
+    }
+    std::vector<HSTRING> hs(batch.size(), nullptr);
+    for (size_t k = 0; k < batch.size(); k++) {
+        HRESULT hr = u16_to_hstr(batch[k], &hs[k]);
         if (hr < 0) {
-            for (UINT32 j = 0; j < k; j++) { tt_hstring_delete(out[j]); out[j] = nullptr; }
+            for (size_t j = 0; j < k; j++) tt_hstring_delete(hs[j]);
             return hr;
         }
     }
-    i_ = start + k;
-    *n = k;
+    for (size_t k = 0; k < hs.size(); k++) out[k] = hs[k];
+    *n = (UINT32)hs.size();
     return S_OK;
 }
 

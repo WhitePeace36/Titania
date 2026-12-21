@@ -262,14 +262,22 @@ HRESULT WINAPI DSound::GetCaps(DSCAPS *c)
 HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer)
 {
     if (!dev) return DSERR_UNINITIALIZED;
-    if (!desc || (desc->dwSize != sizeof(DSBUFFERDESC) && desc->dwSize != sizeof(DSBUFFERDESC1)) || !out) return DSERR_INVALIDPARAM;
+    if (!desc || !out) return DSERR_INVALIDPARAM;
+    if (!tt_mem_readable(desc, sizeof(DWORD))) return DSERR_INVALIDPARAM;
+    DWORD dsz = desc->dwSize;
+    if (dsz != sizeof(DSBUFFERDESC) && dsz != sizeof(DSBUFFERDESC1)) return DSERR_INVALIDPARAM;
+    if (!tt_mem_readable(desc, dsz)) return DSERR_INVALIDPARAM;
+    DSBUFFERDESC d = {};
+    memcpy(&d, desc, dsz);
+    asm volatile("" : "+m"(d));
+    d.dwSize = dsz;
     *out = nullptr;
     if (outer) return DSERR_NOAGGREGATION;
-    DWORD fl = desc->dwFlags;
+    DWORD fl = d.dwFlags;
     if ((fl & DSBCAPS_LOCHARDWARE) && (fl & DSBCAPS_LOCSOFTWARE)) return DSERR_INVALIDPARAM;
     if ((fl & DSBCAPS_LOCDEFER) && (fl & (DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE))) return DSERR_INVALIDPARAM;
     if (fl & DSBCAPS_PRIMARYBUFFER) {
-        if (desc->lpwfxFormat || (fl & DSBCAPS_CTRLFX)) return DSERR_INVALIDPARAM;
+        if (d.lpwfxFormat || (fl & DSBCAPS_CTRLFX)) return DSERR_INVALIDPARAM;
         tt::ScopedLock l(dev->lock);
         if (!dev->primary) {
             Buffer *p = new (std::nothrow) Buffer(dev, true);
@@ -289,23 +297,23 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         return DS_OK_;
     }
     if (fl & DSBCAPS_LOCHARDWARE) return DSERR_UNSUPPORTED;   /* no hardware mixing since Vista */
-    const WAVEFORMATEX *w = desc->lpwfxFormat;
+    const WAVEFORMATEX *w = d.lpwfxFormat;
     if (!w) return DSERR_INVALIDPARAM;
     Fmt f;
     HRESULT hr = parse_format(w, &f);
     if (hr != DS_OK_) return hr;
-    if (desc->dwBufferBytes < DSBSIZE_MIN || desc->dwBufferBytes > DSBSIZE_MAX) return DSERR_INVALIDPARAM;
-    if (ds8 && (fl & DSBCAPS_CTRL3D) && w->nChannels != 1) return DSERR_INVALIDPARAM;
+    if (d.dwBufferBytes < DSBSIZE_MIN || d.dwBufferBytes > DSBSIZE_MAX) return DSERR_INVALIDPARAM;
+    if (ds8 && (fl & DSBCAPS_CTRL3D) && f.ch != 1) return DSERR_INVALIDPARAM;
     if (ds8 && (fl & DSBCAPS_CTRL3D) && (fl & DSBCAPS_CTRLPAN)) return DSERR_INVALIDPARAM;
     if (fl & DSBCAPS_CTRLFX) {
         if (!ds8) return DSERR_DS8_REQUIRED;
-        if ((uint64_t)desc->dwBufferBytes * 1000 < (uint64_t)w->nAvgBytesPerSec * 150 /* DSBSIZE_FX_MIN ms */) return DSERR_BUFFERTOOSMALL;
+        if ((uint64_t)d.dwBufferBytes * 1000 < (uint64_t)w->nAvgBytesPerSec * 150 /* DSBSIZE_FX_MIN ms */) return DSERR_BUFFERTOOSMALL;
     }
     HRESULT ok = DS_OK_;
-    if ((fl & DSBCAPS_CTRL3D) && desc->dwSize == sizeof(DSBUFFERDESC) &&
-        (desc->guid3DAlgorithm == DS3DALG_HRTF_FULL || desc->guid3DAlgorithm == DS3DALG_HRTF_LIGHT))
+    if ((fl & DSBCAPS_CTRL3D) && d.dwSize == sizeof(DSBUFFERDESC) &&
+        (d.guid3DAlgorithm == DS3DALG_HRTF_FULL || d.guid3DAlgorithm == DS3DALG_HRTF_LIGHT))
         ok = DS_NO_VIRTUALIZATION;   /* the HRTF algorithms are gone since Vista: plain panning instead */
-    DWORD len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
+    DWORD len = (d.dwBufferBytes + f.block - 1) / f.block * f.block;
     BYTE *mem = (BYTE *)calloc(1, len);
     if (!mem) return DSERR_OUTOFMEMORY;
     if (f.kind == K_U8) memset(mem, 0x80, len);

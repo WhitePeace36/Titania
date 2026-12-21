@@ -142,6 +142,15 @@ inline HRESULT to_prop(const Value &v, PROPVARIANT *p)
     return S_OK;
 }
 
+struct UnwindLock {
+    tt::ScopedLock hold;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &m)
+        : hold(m), on_unwind(&m, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); }) {}
+    UnwindLock(const UnwindLock &) = delete;
+    UnwindLock &operator=(const UnwindLock &) = delete;
+};
+
 /* the attribute store behind every IMFAttributes-derived object */
 template <class Derived, class I> class Attributes : public tt::Com<Derived, I> {
 protected:
@@ -149,17 +158,22 @@ protected:
     std::vector<std::pair<GUID, Value>> items_;
     Value *find(const GUID &k)
     {
-        const GUID *pk = tt_refiid_ptr(k);
-        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return nullptr;
-        for (auto &i : items_) if (guid_eq(i.first, *pk)) return &i.second;
+        for (auto &i : items_) if (guid_eq(i.first, k)) return &i.second;
         return nullptr;
+    }
+    static bool copy_key(const GUID &k, GUID *out)
+    {
+        const GUID *pk = tt_refiid_ptr(k);
+        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return false;
+        *out = *pk;
+        return true;
     }
     HRESULT get(const GUID &k, DWORD vt, Value *out)
     {
-        const GUID *pk = tt_refiid_ptr(k);
-        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        Value *v = find(*pk);
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
+        UnwindLock l(lock_);
+        Value *v = find(key);
         if (!v) return MF_E_ATTRIBUTENOTFOUND;
         if (v->vt != vt) return MF_E_INVALIDTYPE;
         *out = *v;
@@ -167,23 +181,25 @@ protected:
     }
     HRESULT set(const GUID &k, const Value &v)
     {
-        const GUID *pk = tt_refiid_ptr(k);
-        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
         Value dropped;
         {
-            tt::ScopedLock l(lock_);
-            if (Value *e = find(*pk)) { dropped = std::move(*e); *e = v; }
-            else items_.push_back({ *pk, v });
+            UnwindLock l(lock_);
+            if (Value *e = find(key)) { dropped = std::move(*e); *e = v; }
+            else items_.push_back({ key, v });
         }
         return S_OK;
     }
 public:
     HRESULT WINAPI GetItem(const GUID &k, PROPVARIANT *value) override
     {
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
         Value copy;
         {
-            tt::ScopedLock l(lock_);
-            Value *v = find(k);
+            UnwindLock l(lock_);
+            Value *v = find(key);
             if (!v) return MF_E_ATTRIBUTENOTFOUND;
             if (!value) return S_OK;
             copy = *v;
@@ -193,20 +209,32 @@ public:
     HRESULT WINAPI GetItemType(const GUID &k, DWORD *type) override
     {
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        if (!v) return MF_E_ATTRIBUTENOTFOUND;
-        *type = v->vt;
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
+        DWORD vt = 0;
+        {
+            UnwindLock l(lock_);
+            Value *v = find(key);
+            if (!v) return MF_E_ATTRIBUTENOTFOUND;
+            vt = v->vt;
+        }
+        *type = vt;
         return S_OK;
     }
     HRESULT WINAPI CompareItem(const GUID &k, const PROPVARIANT &value, BOOL *result) override
     {
         if (!result) return E_POINTER;
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
         Value want;
         if (!from_prop(value, &want)) { *result = FALSE; return S_OK; }
-        tt::ScopedLock l(lock_);
-        Value *v = find(k);
-        *result = v && *v == want;
+        BOOL eq = FALSE;
+        {
+            UnwindLock l(lock_);
+            Value *v = find(key);
+            eq = (v && *v == want) ? TRUE : FALSE;
+        }
+        *result = eq;
         return S_OK;
     }
     HRESULT WINAPI Compare(IMFAttributes_ *theirs, int match, BOOL *result) override
@@ -312,13 +340,13 @@ public:
     HRESULT WINAPI SetItem(const GUID &k, const PROPVARIANT &value) override { Value v; if (!from_prop(value, &v)) return MF_E_INVALIDTYPE; return set(k, v); }
     HRESULT WINAPI DeleteItem(const GUID &k) override
     {
-        const GUID *pk = tt_refiid_ptr(k);
-        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
+        GUID key;
+        if (!copy_key(k, &key)) return E_POINTER;
         Value dropped;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             for (size_t i = 0; i < items_.size(); i++) {
-                if (guid_eq(items_[i].first, *pk)) {
+                if (guid_eq(items_[i].first, key)) {
                     dropped = std::move(items_[i].second);
                     items_.erase(items_.begin() + (long)i);
                     break;
@@ -331,7 +359,7 @@ public:
     {
         std::vector<std::pair<GUID, Value>> dropped;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             dropped.swap(items_);
         }
         return S_OK;
@@ -375,17 +403,29 @@ public:
     }
     HRESULT WINAPI LockStore() override { return tt_mf_attr_lock(&lock_); }
     HRESULT WINAPI UnlockStore() override { return tt_mf_attr_unlock(&lock_); }
-    HRESULT WINAPI GetCount(UINT *count) override { if (!count) return E_POINTER; tt::ScopedLock l(lock_); *count = (UINT)items_.size(); return S_OK; }
+    HRESULT WINAPI GetCount(UINT *count) override
+    {
+        if (!count) return E_POINTER;
+        UINT n = 0;
+        {
+            UnwindLock l(lock_);
+            n = (UINT)items_.size();
+        }
+        *count = n;
+        return S_OK;
+    }
     HRESULT WINAPI GetItemByIndex(UINT index, GUID *key, PROPVARIANT *value) override
     {
+        GUID k_out = {};
         Value copy;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             if (index >= items_.size()) return E_INVALIDARG;
-            if (key) *key = items_[index].first;
-            if (!value) return S_OK;
-            copy = items_[index].second;
+            k_out = items_[index].first;
+            if (value) copy = items_[index].second;
         }
+        if (key) *key = k_out;
+        if (!value) return S_OK;
         return to_prop(copy, value);
     }
     HRESULT WINAPI CopyAllItems(IMFAttributes_ *dest) override
@@ -394,7 +434,7 @@ public:
         if (dest == static_cast<IMFAttributes_ *>(this)) return S_OK;
         std::vector<std::pair<GUID, Value>> snap;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             snap = items_;
         }
         dest->DeleteAllItems();

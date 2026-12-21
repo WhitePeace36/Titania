@@ -15,6 +15,7 @@
  * winmm's wave mapper decodes with the same code (winmm_wave.cpp).
  */
 #include "acm.h"
+#include "util/mpeg_audio.h"
 #include <cmath>
 #include <set>
 #include <vector>
@@ -347,22 +348,8 @@ void mp3_dec_reset(Mp3Dec *m)
 }
 size_t mp3_frame_bytes(const BYTE *h, size_t avail)
 {
-    if (avail < 4 || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) return 0;
-    int ver = (h[1] >> 3) & 3;
-    int layer = (h[1] >> 1) & 3;
-    int br_idx = (h[2] >> 4) & 0xF;
-    int sr_idx = (h[2] >> 2) & 3;
-    int pad = (h[2] >> 1) & 1;
-    if (ver == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3) return 0;
-    static const int br_v1[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
-    static const int br_v2[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
-    static const int sr_v1[4] = { 44100, 48000, 32000, 0 };
-    static const int sr_v2[4] = { 22050, 24000, 16000, 0 };
-    static const int sr_v25[4] = { 11025, 12000, 8000, 0 };
-    int br = (ver == 3 ? br_v1[br_idx] : br_v2[br_idx]) * 1000;
-    int sr = (ver == 3 ? sr_v1[sr_idx] : ver == 2 ? sr_v2[sr_idx] : sr_v25[sr_idx]);
-    if (!br || !sr) return 0;
-    return (size_t)((ver == 3 ? 144 : 72) * br / sr + pad);
+    tt_mpeg_audio_hdr hdr;
+    return (tt_mpeg_audio_parse_hdr(h, avail, &hdr) && hdr.layer == 1) ? (size_t)hdr.frame_bytes : 0u;
 }
 void mp3_receive_pcm(Mp3Dec *m, WORD dst_ch)
 {
@@ -936,15 +923,26 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     StreamUse use(has);
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
-    if (!h || h->cbStruct < sizeof *h) return MMSYSERR_INVALPARAM;
+    if (!h || !tt_mem_writable(h, sizeof *h)) return MMSYSERR_INVALPARAM;
+    ACMSTREAMHEADER_ hdr = {};
+    memcpy(&hdr, h, sizeof hdr);
+    asm volatile("" : "+m"(hdr));
+    if (hdr.cbStruct < sizeof hdr) return MMSYSERR_INVALPARAM;
     if (flags & ~(CONVERT_BLOCKALIGN | CONVERT_START | CONVERT_END)) return MMSYSERR_INVALFLAG;
-    if (!(h->fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
-    if (h->fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
-    if (h->cbSrcLength > h->dwReservedDriver[0] || h->cbDstLength > h->dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
+    if (!(hdr.fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
+    if (hdr.fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
+    if (hdr.cbSrcLength > hdr.dwReservedDriver[0] || hdr.cbDstLength > hdr.dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
     Converting busy(st);
-    tt::ScopedLock cl(st->convert_lock);
+    if ((hdr.cbSrcLength && (!hdr.pbSrc || !tt_mem_readable(hdr.pbSrc, hdr.cbSrcLength))) ||
+        (hdr.cbDstLength && (!hdr.pbDst || !tt_mem_writable(hdr.pbDst, hdr.cbDstLength))))
+        return MMSYSERR_INVALPARAM;
     h->fdwStatus &= ~STATUS_DONE;
-    convert(st, h, flags);
+    {
+        tt::ScopedLock cl(st->convert_lock);
+        convert(st, &hdr, flags);
+    }
+    h->cbSrcLengthUsed = hdr.cbSrcLengthUsed;
+    h->cbDstLengthUsed = hdr.cbDstLengthUsed;
     h->fdwStatus |= STATUS_DONE;
     return MMSYSERR_NOERROR;
 }

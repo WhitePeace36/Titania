@@ -3117,8 +3117,12 @@ public:
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(a, l, td, sz) == S_OK) return S_OK;
         if (!IsRunning()) { sz->cx = 0; sz->cy = 0; return OLE_E_BLANK_; }
-        tt::ScopedLock lk(lock_);
-        *sz = extent_;
+        SIZE_ ex;
+        {
+            tt::ScopedLock lk(lock_);
+            ex = extent_;
+        }
+        *sz = ex;
         return S_OK;
     }
     HRESULT WINAPI Cache(FORMATETC_ *f, DWORD a, DWORD *c) override { return cache_->Cache(f, a, c); }

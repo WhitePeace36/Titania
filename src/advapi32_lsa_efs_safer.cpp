@@ -697,6 +697,22 @@ static WINAPI LONG tt_LsaOpenPolicySce(LSA_US_ *system, LSA_OBJ_ATTRS_ *attrs, D
     return ST_SUCCESS_;
 }
 
+static bool copy_lsa_sid_param(const void *account_sid, sid_buf *out, DWORD *len_out, LONG *st_out)
+{
+    if (!account_sid) { *st_out = ST_INVALID_PARAMETER_; return false; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(account_sid, 8, &pst)) { *st_out = (LONG)pst; return false; }
+    memset(out, 0, sizeof(*out));
+    memcpy(out->b, account_sid, 8);
+    asm volatile("" : "+m"(*out));
+    if (out->b[0] != 1u || out->b[1] > 15u) { *st_out = ST_INVALID_PARAMETER_; return false; }
+    DWORD slen = 8u + (DWORD)out->b[1] * 4u;
+    if (!tt_probe_read_range(account_sid, slen, &pst)) { *st_out = (LONG)pst; return false; }
+    if (slen > 8u) memcpy(out->b + 8, (const BYTE *)account_sid + 8, slen - 8u);
+    *len_out = slen;
+    return true;
+}
+
 static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desired_access, HANDLE *acct_out)
 {
     SaveLastError save_le;
@@ -707,24 +723,27 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
 
     LONG st = lsa_check_policy_ext(pol, LSA_POL_CREATE_ACCOUNT_);
     if (st) return st;
-    if (!account_sid) return ST_INVALID_PARAMETER_;
-    if (!probe_sid_read(account_sid, &pst)) return (LONG)pst;
-    if (!sid_valid(account_sid)) return ST_INVALID_PARAMETER_;
+    sid_buf local_sid{};
+    DWORD local_sid_size = 0;
+    if (!copy_lsa_sid_param(account_sid, &local_sid, &local_sid_size, &st)) return st;
 
-    tt::ScopedLock lk(g_lsa3_lock);
-    for (const auto &a : g_lsa_accounts) {
-        if (sid_eq(a->sid.b, account_sid)) return ST_OBJECT_NAME_COLLISION_;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        for (const auto &a : g_lsa_accounts) {
+            if (sid_eq(a->sid.b, local_sid.b)) return ST_OBJECT_NAME_COLLISION_;
+        }
+        auto rec = std::make_shared<lsa_account_record>();
+        rec->sid = local_sid;
+        rec->sid_size = local_sid_size;
+        rec->quotas = default_quotas();
+
+        auto *hobj = new (std::nothrow) lsa_account_handle_obj{ rec, map_account_access(desired_access) };
+        if (!hobj) return ST_NO_MEMORY_;
+        h = lsa_alloc_custom_handle(LSA_KIND_ACCOUNT, (intptr_t)hobj, lsa_account_destroy);
+        if (!h) { delete hobj; return ST_NO_MEMORY_; }
+        g_lsa_accounts.push_back(std::move(rec));
     }
-    auto rec = std::make_shared<lsa_account_record>();
-    rec->sid_size = sid_len(account_sid);
-    memcpy(rec->sid.b, account_sid, rec->sid_size);
-    rec->quotas = default_quotas();
-
-    auto *hobj = new (std::nothrow) lsa_account_handle_obj{ rec, map_account_access(desired_access) };
-    if (!hobj) return ST_NO_MEMORY_;
-    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_ACCOUNT, (intptr_t)hobj, lsa_account_destroy);
-    if (!h) { delete hobj; return ST_NO_MEMORY_; }
-    g_lsa_accounts.push_back(std::move(rec));
     *acct_out = h;
     return ST_SUCCESS_;
 }
@@ -739,15 +758,15 @@ static WINAPI LONG tt_LsaOpenAccount(HANDLE pol, void *account_sid, DWORD desire
 
     LONG st = lsa_check_policy_ext(pol, 0);
     if (st) return st;
-    if (!account_sid) return ST_INVALID_PARAMETER_;
-    if (!probe_sid_read(account_sid, &pst)) return (LONG)pst;
-    if (!sid_valid(account_sid)) return ST_INVALID_PARAMETER_;
+    sid_buf local_sid{};
+    DWORD local_sid_size = 0;
+    if (!copy_lsa_sid_param(account_sid, &local_sid, &local_sid_size, &st)) return st;
 
     std::shared_ptr<lsa_account_record> found;
     {
         tt::ScopedLock lk(g_lsa3_lock);
         for (const auto &a : g_lsa_accounts) {
-            if (sid_eq(a->sid.b, account_sid)) { found = a; break; }
+            if (sid_eq(a->sid.b, local_sid.b)) { found = a; break; }
         }
     }
     if (!found) return ST_OBJECT_NAME_NOT_FOUND_;

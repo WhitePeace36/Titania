@@ -103,6 +103,14 @@ static const GUID *decoder_mft_clsid(const GUID &sub)
 
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    struct UnwindLock {
+        tt::ScopedLock hold;
+        tt_unwind_entry on_unwind;
+        __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &m)
+            : hold(m), on_unwind(&m, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); }) {}
+        UnwindLock(const UnwindLock &) = delete;
+        UnwindLock &operator=(const UnwindLock &) = delete;
+    };
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     IMFByteStream_ *bytes_ = nullptr;
@@ -456,7 +464,7 @@ public:
         bool want_dec_mft = false;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            UnwindLock l(lock_);
             Stream *s = stream(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             GUID major, sub, nmajor, nsub;
