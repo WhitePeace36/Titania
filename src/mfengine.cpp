@@ -481,7 +481,7 @@ public:
                 while (cmds_.empty()) {
                     r = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
                     if (r == EINTR) continue;
-                    if (r == ETIMEDOUT) break;
+                    if (r != 0) break;
                 }
                 if (r == ETIMEDOUT && cmds_.empty() && playing_ && !shutdown_) {
                     double now = current_time_locked();

@@ -326,9 +326,13 @@ static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRp
     IPSFactoryBuffer_ *f = nullptr;
     hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, IID_IPSFactoryBuffer_, (void **)&f);
     if (hr < 0) return hr;
-    if (!f || !rpc_probe_slot(f, 4) || !rpc_probe_slot(f, 2)) return E_FAIL;
+    if (!f) return E_FAIL;
+    if (!rpc_probe_slot(f, 4)) {
+        if (rpc_probe_slot(f, 2)) { tt::AppCall app; f->lpVtbl->Release(f); }
+        return E_FAIL;
+    }
     { tt::AppCall app; hr = f->lpVtbl->CreateStub(f, iid, server, out); }
-    { tt::AppCall app; f->lpVtbl->Release(f); }
+    if (rpc_probe_slot(f, 2)) { tt::AppCall app; f->lpVtbl->Release(f); }
     return hr;
 }
 
@@ -702,9 +706,14 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         const GUID &base = *info->pDelegatedIIDs[index];
         HRESULT hr = ((psclsid_t)tt_builtin_lookup("ole32", "CoGetPSClsid"))(base, &clsid);
         if (hr >= 0) hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&bf);
-        if (hr >= 0 && bf && rpc_probe_slot(bf, 3) && rpc_probe_slot(bf, 2)) {
-            { tt::AppCall app; hr = bf->lpVtbl->CreateProxy(bf, nullptr, base, &p->base_proxy, (void **)&p->base_object); }
-            { tt::AppCall app; bf->lpVtbl->Release(bf); }
+        if (hr >= 0 && bf) {
+            if (rpc_probe_slot(bf, 3)) {
+                tt::AppCall app;
+                hr = bf->lpVtbl->CreateProxy(bf, nullptr, base, &p->base_proxy, (void **)&p->base_object);
+            } else {
+                hr = E_FAIL;
+            }
+            if (rpc_probe_slot(bf, 2)) { tt::AppCall app; bf->lpVtbl->Release(bf); }
         } else if (hr >= 0) {
             hr = E_FAIL;
         }

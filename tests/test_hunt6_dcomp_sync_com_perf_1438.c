@@ -21,6 +21,51 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
+#include <rpc.h>
+#include <rpcndr.h>
+
+static volatile LONG g_rpc_exc_armed = 0;
+static volatile DWORD g_rpc_exc_code = 0;
+static DWORD g_rpc_exc_tid = 0;
+static jmp_buf g_rpc_exc_jb;
+
+static LONG CALLBACK rpc_exc_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_rpc_exc_armed || GetCurrentThreadId() != g_rpc_exc_tid) return EXCEPTION_CONTINUE_SEARCH;
+    g_rpc_exc_armed = 0;
+    g_rpc_exc_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_rpc_exc_jb, 1);
+}
+
+static volatile LONG g_mes_alloc_calls = 0;
+static void *WINAPI mes_counting_alloc(size_t sz)
+{
+    InterlockedIncrement(&g_mes_alloc_calls);
+    return HeapAlloc(GetProcessHeap(), 0, sz);
+}
+static void WINAPI mes_counting_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
+static void WINAPI mes_inc_alloc(void *state, char **pbuf, unsigned int *psize)
+{
+    (void)state; (void)psize;
+    InterlockedIncrement(&g_mes_alloc_calls);
+    *pbuf = NULL;
+}
+
+typedef struct { const void *pInfo; const GUID *piid; void *Vtbl[5]; } MiniProxyVtbl;
+typedef struct { const GUID *piid; const void *pServerInfo; ULONG DispatchTableCount; const void *pDispatchTable; } MiniStubHdr;
+typedef struct { MiniStubHdr header; IRpcStubBufferVtbl Vtbl; } MiniStubVtbl;
+typedef struct {
+    void *const *pProxyVtblList;
+    MiniStubVtbl *const *pStubVtblList;
+    const char *const *pNamesArray;
+    const GUID **pDelegatedIIDs;
+    void *pIIDLookupRtn;
+    USHORT TableSize, TableVersion;
+    const GUID **pAsyncIIDLookup;
+    LONG_PTR Filler2, Filler3, Filler4;
+} MiniProxyFileInfo;
+typedef struct { const void *lpVtbl; LONG RefCount; const MiniProxyFileInfo **pProxyFileList; LONG Filler1; } MiniPSFactory;
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -411,13 +456,101 @@ static void test_com_probes_and_dtors(void *unmapped)
     }
     g_pass++;
 
-    /* 3e. rpcproxy: NdrCStdStubBuffer_Release with unmapped factory does not crash */
+    /* 3e. rpcproxy + ndr_ext: live CStdStubBuffer RefCount=1 release with unmapped factory (#8)
+     *     and mes_encode_one bad *dyn_buf / bad write_fn without alloc leak or header_done corruption (#1) */
     HMODULE rpc = LoadLibraryA("rpcrt4.dll");
     if (rpc) {
         typedef ULONG (WINAPI *pNdrCStdRel)(void *, void *);
+        typedef HRESULT (WINAPI *pNdrDllGco)(REFCLSID, REFIID, void **, const MiniProxyFileInfo **, const GUID *, MiniPSFactory *);
         pNdrCStdRel fRel = (pNdrCStdRel)GetProcAddress(rpc, "NdrCStdStubBuffer_Release");
+        pNdrDllGco fGco = (pNdrDllGco)GetProcAddress(rpc, "NdrDllGetClassObject");
         if (fRel) {
             CHECK(fRel(NULL, unmapped) == 0, "NdrCStdStubBuffer_Release(NULL, unmapped) safe");
+        }
+        if (fRel && fGco) {
+            static const GUID IID_Hunt6Stub = { 0x61a01438, 0x2233, 0x4455, { 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01 } };
+            static MiniProxyVtbl pv = { NULL, &IID_Hunt6Stub, { NULL, NULL, NULL, (void *)(LONG_PTR)-1, NULL } };
+            static MiniStubVtbl sv = { { &IID_Hunt6Stub, NULL, 5, NULL }, { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL } };
+            static void *const pvl[1] = { &pv };
+            static MiniStubVtbl *const svl[1] = { &sv };
+            static const char *const names[1] = { "IHunt6Stub" };
+            static const MiniProxyFileInfo pfi = { pvl, svl, names, NULL, NULL, 1, 2, NULL, 0, 0, 0 };
+            static const MiniProxyFileInfo *pf_list[2] = { &pfi, NULL };
+            static MiniPSFactory psf_obj;
+            memset(&psf_obj, 0, sizeof psf_obj);
+            IPSFactoryBuffer *psf = NULL;
+            if (SUCCEEDED(fGco(&IID_Hunt6Stub, &IID_IPSFactoryBuffer, (void **)&psf, pf_list, &IID_Hunt6Stub, &psf_obj)) && psf) {
+                IRpcStubBuffer *stub = NULL;
+                HRESULT shr = IPSFactoryBuffer_CreateStub(psf, &IID_Hunt6Stub, NULL, &stub);
+                CHECK(SUCCEEDED(shr) && stub != NULL, "CreateStub for NdrCStdStubBuffer_Release probe");
+                if (stub) {
+                    /* RefCount is 1 -> decrements to 0, exercises rpc_probe_slot(unmapped, 2) without crashing */
+                    CHECK(fRel(stub, unmapped) == 0, "NdrCStdStubBuffer_Release(live RefCount=1, unmapped factory) == 0");
+                }
+                IPSFactoryBuffer_Release(psf);
+            }
+        }
+
+        typedef RPC_STATUS (WINAPI *pMesDynCreate)(char **, ULONG *, void **);
+        typedef RPC_STATUS (WINAPI *pMesIncCreate)(void *, void *, void *, void **);
+        typedef RPC_STATUS (WINAPI *pMesFree)(void *);
+        typedef void (WINAPI *pMesSimpleEnc)(void *, const MIDL_STUB_DESC *, const void *, short);
+        typedef SIZE_T (WINAPI *pMesSimpleAlign)(void *);
+        pMesDynCreate fDynCreate = (pMesDynCreate)GetProcAddress(rpc, "MesEncodeDynBufferHandleCreate");
+        pMesIncCreate fIncCreate = (pMesIncCreate)GetProcAddress(rpc, "MesEncodeIncrementalHandleCreate");
+        pMesFree fMesFree = (pMesFree)GetProcAddress(rpc, "MesHandleFree");
+        pMesSimpleEnc fSimpleEnc = (pMesSimpleEnc)GetProcAddress(rpc, "NdrMesSimpleTypeEncode");
+        pMesSimpleAlign fSimpleAlign = (pMesSimpleAlign)GetProcAddress(rpc, "NdrMesSimpleTypeAlignSize");
+        if (fDynCreate && fIncCreate && fMesFree && fSimpleEnc && fSimpleAlign) {
+            PVOID veh = AddVectoredExceptionHandler(1, rpc_exc_veh);
+            MIDL_STUB_DESC desc;
+            memset(&desc, 0, sizeof desc);
+            desc.pfnAllocate = mes_counting_alloc;
+            desc.pfnFree = mes_counting_free;
+            DWORD sample_val = 0x12345678u;
+
+            /* 1a. Dynamic buffer handle with used > 0 and unreadable *dyn_buf:
+             *     must fail with RPC_S_INVALID_ARG BEFORE calling pfnAllocate (zero leak). */
+            char *bad_dyn = NULL;
+            ULONG enc_sz = 0;
+            void *mh = NULL;
+            CHECK(fDynCreate(&bad_dyn, &enc_sz, &mh) == RPC_S_OK && mh != NULL, "MesEncodeDynBufferHandleCreate");
+            if (mh) {
+                /* Mutate caller-owned buffer pointer & size after create (handle stores pointers to both) */
+                bad_dyn = (char *)unmapped;
+                enc_sz = 16;
+                g_mes_alloc_calls = 0;
+                g_rpc_exc_tid = GetCurrentThreadId();
+                g_rpc_exc_code = 0;
+                g_rpc_exc_armed = 1;
+                if (setjmp(g_rpc_exc_jb) == 0) {
+                    fSimpleEnc(mh, &desc, &sample_val, 4);
+                    g_rpc_exc_armed = 0;
+                }
+                CHECK(g_rpc_exc_code == RPC_S_INVALID_ARG, "mes_encode_one(bad *dyn_buf) raises RPC_S_INVALID_ARG");
+                CHECK(g_mes_alloc_calls == 0, "mes_encode_one(bad *dyn_buf) did not allocate/leak new_dyn");
+                fMesFree(mh);
+            }
+
+            /* 1b. Incremental handle with valid alloc_fn and unreadable write_fn:
+             *     must fail BEFORE calling alloc_fn and BEFORE flipping header_done (align size stays 24). */
+            mh = NULL;
+            CHECK(fIncCreate(NULL, (void *)mes_inc_alloc, unmapped, &mh) == RPC_S_OK && mh != NULL, "MesEncodeIncrementalHandleCreate");
+            if (mh) {
+                g_mes_alloc_calls = 0;
+                g_rpc_exc_tid = GetCurrentThreadId();
+                g_rpc_exc_code = 0;
+                g_rpc_exc_armed = 1;
+                if (setjmp(g_rpc_exc_jb) == 0) {
+                    fSimpleEnc(mh, &desc, &sample_val, 4);
+                    g_rpc_exc_armed = 0;
+                }
+                CHECK(g_rpc_exc_code == RPC_S_INVALID_ARG, "mes_encode_one(bad write_fn) raises RPC_S_INVALID_ARG");
+                CHECK(g_mes_alloc_calls == 0, "mes_encode_one(bad write_fn) did not invoke alloc_fn");
+                CHECK(fSimpleAlign(mh) == 24, "mes_encode_one(bad write_fn) preserved header_done == false");
+                fMesFree(mh);
+            }
+            if (veh) RemoveVectoredExceptionHandler(veh);
         }
     }
 

@@ -833,17 +833,18 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         ret |= 1u /* VFF_CURNEDEST */;
 
     auto copy_out = [&](const std::string &src, LPWSTR dst, UINT *plen) {
+        UINT in_len = *plen;
         WCHAR *w = tt_a2w(src.c_str(), -1, 65001);
         UINT need = (UINT)(w ? tt_wcslen(w) + 1 : 1);
         size_t need_bytes = 0, plen_bytes = 0;
-        if (!dst || *plen < need || !tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes) ||
+        if (!dst || in_len < need || !tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes) ||
             !tt_mem_writable(dst, need_bytes)) {
             ret |= 4u /* VFF_BUFFTOOSMALL */;
-            if (dst && *plen > 0 && *plen < need && w &&
-                tt::checked_mul((size_t)*plen, sizeof(WCHAR), &plen_bytes) &&
+            if (dst && in_len > 0 && in_len < need && w &&
+                tt::checked_mul((size_t)in_len, sizeof(WCHAR), &plen_bytes) &&
                 tt_mem_writable(dst, plen_bytes)) {
-                memcpy(dst, w, (*plen - 1) * sizeof(WCHAR));
-                dst[*plen - 1] = 0;
+                memcpy(dst, w, (in_len - 1) * sizeof(WCHAR));
+                dst[in_len - 1] = 0;
             }
             *plen = need;
         } else {
@@ -881,13 +882,14 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
     }
     ret &= ~4u;
     auto copy_a = [&](const WCHAR *wsrc, LPSTR dst, UINT *plen) {
+        UINT in_len = *plen;
         int need = tt_utf16_to_acp(wsrc, -1, nullptr, 0);
         if (need <= 0) need = 1;
-        if (!dst || *plen < (UINT)need || !tt_mem_writable(dst, (size_t)need)) {
+        if (!dst || in_len < (UINT)need || !tt_mem_writable(dst, (size_t)need)) {
             ret |= 4u /* VFF_BUFFTOOSMALL */;
             *plen = (UINT)need;
         } else {
-            tt_utf16_to_acp(wsrc, -1, dst, (int)*plen);
+            tt_utf16_to_acp(wsrc, -1, dst, need);
             *plen = (UINT)need;
         }
     };
@@ -942,15 +944,24 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
 
     int sfd = tt_open_regular_ro(src_u);
     if (sfd < 0) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
-    std::string tmp_name = dst_fn_u8 + ".tmp";
-    std::string tmp_win = join_utf8(dst_dir_u8, tmp_name);
-    char *tmp_u = tt_win_to_unix(tmp_win.c_str());
-    if (!tmp_u) { close(sfd); free(src_u); free(dst_u); return VIF_CANNOTCREATE_; }
 
-    int tfd;
-    do { tfd = open(tmp_u, O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666); } while (tfd < 0 && errno == EINTR);
-    struct stat tst;
-    if (tfd < 0 || fstat(tfd, &tst) != 0 || !S_ISREG(tst.st_mode) || ftruncate(tfd, 0) != 0) {
+    static uint32_t ver_tmp_seq = 0;
+    std::string tmp_name;
+    char *tmp_u = nullptr;
+    int tfd = -1;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint32_t seq = __atomic_add_fetch(&ver_tmp_seq, 1, __ATOMIC_RELAXED);
+        tmp_name = dst_fn_u8 + "." + std::to_string((unsigned)getpid()) + "." + std::to_string(seq) + ".tmp";
+        std::string tmp_win = join_utf8(dst_dir_u8, tmp_name);
+        tmp_u = tt_win_to_unix(tmp_win.c_str());
+        if (!tmp_u) break;
+        do { tfd = open(tmp_u, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666); } while (tfd < 0 && errno == EINTR);
+        if (tfd >= 0) break;
+        int e = errno;
+        free(tmp_u); tmp_u = nullptr;
+        if (e != EEXIST) break;
+    }
+    if (tfd < 0 || !tmp_u) {
         if (tfd >= 0) close(tfd);
         close(sfd); free(src_u); free(dst_u); free(tmp_u); return VIF_CANNOTCREATE_;
     }
@@ -984,9 +995,10 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     if (ret != 0) {
         ret |= VIF_TEMPFILE_;
         if (puTmpFileLen) {
+            UINT in_len = *puTmpFileLen;
             WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
             UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
-            if (!szTmpFile || *puTmpFileLen < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
+            if (!szTmpFile || in_len < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
                 ret |= VIF_BUFFTOOSMALL_;
             } else if (wt) {
                 memcpy(szTmpFile, wt, need * sizeof(WCHAR));
@@ -998,14 +1010,23 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         return ret;
     }
 
+    struct stat dst_lst;
+    if (lstat(dst_u, &dst_lst) == 0 && !S_ISREG(dst_lst.st_mode)) {
+        unlink(tmp_u);
+        free(src_u); free(dst_u); free(tmp_u);
+        return VIF_CANNOTRENAME_;
+    }
     if (rename(tmp_u, dst_u) != 0) {
         unlink(tmp_u);
         free(src_u); free(dst_u); free(tmp_u);
         return VIF_CANNOTRENAME_;
     }
-    if (szTmpFile && puTmpFileLen && *puTmpFileLen > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
-        szTmpFile[0] = 0;
-        *puTmpFileLen = 1;
+    if (szTmpFile && puTmpFileLen) {
+        UINT in_len = *puTmpFileLen;
+        if (in_len > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
+            szTmpFile[0] = 0;
+            *puTmpFileLen = 1;
+        }
     }
     free(src_u); free(dst_u); free(tmp_u);
     return 0;
@@ -1024,12 +1045,13 @@ static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCST
     DWORD r = tt_VerInstallFileW(uFlags, ws.c_str(), wd.c_str(), wsd.c_str(), wdd.c_str(),
                                  szCurDir ? wcd.c_str() : nullptr, wtmp, &wlen);
     if (puTmpFileLen) {
+        UINT in_len = *puTmpFileLen;
         int need = tt_utf16_to_acp(wtmp, -1, nullptr, 0);
         if (need <= 0) need = 1;
-        if (!szTmpFile || *puTmpFileLen < (UINT)need || !tt_mem_writable(szTmpFile, (size_t)need)) {
+        if (!szTmpFile || in_len < (UINT)need || !tt_mem_writable(szTmpFile, (size_t)need)) {
             if (r & 1u /* VIF_TEMPFILE */) r |= 0x00040000u /* VIF_BUFFTOOSMALL */;
         } else {
-            tt_utf16_to_acp(wtmp, -1, szTmpFile, (int)*puTmpFileLen);
+            tt_utf16_to_acp(wtmp, -1, szTmpFile, need);
         }
         *puTmpFileLen = (UINT)need;
     }

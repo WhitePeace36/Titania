@@ -977,7 +977,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
     if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_OBJECT_NAME_COLLISION); }
     if (existed && !access) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
-    if (!existed && (attrs & SEC_NO_CHANGE)) if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) mo->u.mapping.prot |= SEC_NO_CHANGE;
+    if (!existed && (attrs & SEC_NO_CHANGE) && mo) mo->u.mapping.prot |= SEC_NO_CHANGE;
     memcpy(out, &h, sizeof h);
     return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
 }

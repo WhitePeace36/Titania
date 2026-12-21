@@ -2439,7 +2439,7 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_ani
             t->presenting = false;
             t->by_animator = false;
             wake_idle();
-            if (frame) t->scene.next = frame + 2500000;
+            if (frame && t->scene_gen == snap_gen) t->scene.next = frame + 2500000;
         }
         return out;
     }
