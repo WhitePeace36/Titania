@@ -199,6 +199,34 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
         }
         return false;
     }
+    if (ieq(cls, "__SystemSecurity")) {
+        if (ieq(method, "GetSD")) {
+            out_obj = object{};
+            out_obj.cls = "__PARAMETERS";
+            out_obj.genus = WBEM_GENUS_CLASS;
+            add_null(out_obj, "SD", CIM_UINT8 | CIM_FLAG_ARRAY); add_id_qual(out_obj.props.back(), 0);
+            add_null(out_obj, "ReturnValue", CIM_UINT32);
+            has_out = true;
+            return true;
+        }
+        return false;
+    }
+    if (ieq(cls, "SystemRestore")) {
+        if (ieq(method, "Enable") || ieq(method, "Disable")) {
+            in_obj = object{};
+            in_obj.cls = "__PARAMETERS";
+            in_obj.genus = WBEM_GENUS_CLASS;
+            add_null(in_obj, "Drive", CIM_STRING); add_id_qual(in_obj.props.back(), 0);
+            has_in = true;
+            out_obj = object{};
+            out_obj.cls = "__PARAMETERS";
+            out_obj.genus = WBEM_GENUS_CLASS;
+            add_null(out_obj, "ReturnValue", CIM_UINT32);
+            has_out = true;
+            return true;
+        }
+        return false;
+    }
     if (!ieq(cls, "Win32_Process")) return false;
     out_obj = object{};
     out_obj.cls = "__PARAMETERS";
@@ -4174,7 +4202,12 @@ class Services final : public tt::Com<Services, IWbemServices> {
     {
         if (q.is_assoc) return run_assoc(q, out);
         std::vector<object> all;
-        if (cimv2_) {
+        if (ieq(q.cls, "__SystemSecurity")) {
+            object o;
+            o.cls = "__SystemSecurity";
+            o.genus = WBEM_GENUS_INSTANCE;
+            all.push_back(std::move(o));
+        } else if (cimv2_) {
             collect(q.cls, all);
         } else if (ieq(ns_, "root\\SecurityCenter") || ieq(ns_, "root\\SecurityCenter2")) {
             if (!ieq(q.cls, "AntiVirusProduct") && !ieq(q.cls, "FirewallProduct") && !ieq(q.cls, "AntiSpywareProduct"))
@@ -4197,6 +4230,16 @@ class Services final : public tt::Com<Services, IWbemServices> {
                 object o;
                 o.cls = "StdRegProv";
                 o.genus = WBEM_GENUS_CLASS;
+                all.push_back(std::move(o));
+            } else if (ieq(q.cls, "SystemRestore")) {
+                object o;
+                o.cls = "SystemRestore";
+                o.genus = WBEM_GENUS_CLASS;
+                add_null(o, "CreationTime", CIM_STRING);
+                add_null(o, "Description", CIM_STRING);
+                add_null(o, "EventType", CIM_UINT32);
+                add_null(o, "RestorePointType", CIM_UINT32);
+                add_null(o, "SequenceNumber", CIM_UINT32);
                 all.push_back(std::move(o));
             } else {
                 return WBEM_E_INVALID_CLASS;
@@ -5058,6 +5101,65 @@ public:
                         add_null(out, "sValue", CIM_STRING | CIM_FLAG_ARRAY);
                     }
                 }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            return WBEM_E_METHOD_NOT_IMPLEMENTED;
+        }
+        if (ieq(cls, "__SystemSecurity")) {
+            target->Release();
+            if (ieq(m, "GetSD")) {
+                /* Self-relative SECURITY_DESCRIPTOR_RELATIVE: Owner=Group=BUILTIN\Administrators (S-1-5-32-544),
+                 * DACL with 1 ACCESS_ALLOWED_ACE granting BUILTIN\Administrators full WMI namespace access. */
+                static const uint8_t kAdminSd[84] = {
+                    0x01, 0x00, 0x04, 0x80,
+                    20, 0, 0, 0,
+                    36, 0, 0, 0,
+                    0, 0, 0, 0,
+                    52, 0, 0, 0,
+                    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+                    0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
+                    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+                    0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
+                    0x02, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00,
+                    0x00, 0x02, 0x18, 0x00, 0x3F, 0x00, 0x06, 0x00,
+                    0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+                    0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
+                };
+                std::vector<uint8_t> sd_bytes(kAdminSd, kAdminSd + sizeof(kAdminSd));
+                add_u8_arr(out, "SD", std::move(sd_bytes));
+                add_id_qual(out.props.back(), 0);
+                add_i(out, "ReturnValue", 0, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            return WBEM_E_METHOD_NOT_IMPLEMENTED;
+        }
+        if (ieq(cls, "SystemRestore")) {
+            target->Release();
+            if (ieq(m, "Enable") || ieq(m, "Disable")) {
+                if (!in_params) return (HRESULT)0x8004102F /* WBEM_E_INVALID_METHOD_PARAMETERS */;
+                LONG rc = 0;
+                VARIANT v;
+                tt_VariantInit(&v);
+                HRESULT ghr;
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"Drive", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr) && v.vt != VT_NULL && v.vt != VT_EMPTY) {
+                    size_t dlen = 0;
+                    if (v.vt != VT_BSTR) {
+                        rc = 87; /* ERROR_INVALID_PARAMETER */
+                    } else if (v.bstrVal) {
+                        if (!tt_safe_cwcsnlen(v.bstrVal, 4096, &dlen)) {
+                            rc = 87;
+                        } else if (dlen > 0) {
+                            WCHAR c0 = v.bstrVal[0];
+                            bool letter = (c0 >= u'A' && c0 <= u'Z') || (c0 >= u'a' && c0 <= u'z');
+                            if (dlen < 2 || !letter || v.bstrVal[1] != u':') rc = 15; /* ERROR_INVALID_DRIVE */
+                        }
+                    }
+                }
+                tt_VariantClear(&v);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
                 *out_co = new (std::nothrow) ClassObject(std::move(out));
                 return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
