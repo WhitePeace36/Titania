@@ -1,11 +1,15 @@
 /* loader_builtin.cpp: the builtin registry (export tables, DLL groups, API sets), unimplemented-import stubs (split from loader.cpp) */
 #include "loader_internal.h"
 #include "nls.h"
+#include <algorithm>
+#include <deque>
+#include <new>
+#include <unordered_set>
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* ------------------------------------------------------------------ builtin registry */
 
-void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_tables = t; }
+void tt_register_exports(tt_export_table *t) { t->next = __atomic_load_n(&export_tables, __ATOMIC_RELAXED); __atomic_store_n(&export_tables, t, __ATOMIC_RELEASE); }
 tt_image_proc_table *tt_loader::image_proc_tables;
 void tt_register_image_procs(tt_image_proc_table *t) { t->next = image_proc_tables; image_proc_tables = t; }
 /* The test hooks (the Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp; msvcrt on i386) exist only with
@@ -47,23 +51,64 @@ bool tt_loader::msvcrt_debug_name(const char *n)
     return l && (!strncmp(n, "_Crt", 4) || !strcmp(n, "_crtAssertBusy") || !strcmp(n, "_crtBreakAlloc") ||
                  !strcmp(n, "_crtDbgFlag") || (l > 4 && !strcmp(n + l - 4, "_dbg")));
 }
+/* Lazy sorted reverse export-address map for O(log N) lock-free tt_builtin_symbol lookups. */
+struct BuiltinSymEntry { const void *fn; const char *name; const char *dll; bool core; uint32_t order; };
+struct BuiltinSymIndex {
+    tt_export_table *head;
+    std::vector<BuiltinSymEntry> entries;
+};
+static BuiltinSymIndex *g_builtin_sym_idx;
+static pthread_mutex_t g_builtin_sym_idx_lock = PTHREAD_MUTEX_INITIALIZER;
+static const BuiltinSymIndex *builtin_sym_index_get()
+{
+    tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
+    BuiltinSymIndex *idx = __atomic_load_n(&g_builtin_sym_idx, __ATOMIC_ACQUIRE);
+    if (idx && idx->head == head) return idx;
+    tt::ScopedLock l(g_builtin_sym_idx_lock);
+    head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
+    idx = __atomic_load_n(&g_builtin_sym_idx, __ATOMIC_RELAXED);
+    if (idx && idx->head == head) return idx;
+    auto *ni = new (std::nothrow) BuiltinSymIndex{ head, {} };
+    if (!ni) return idx;
+    uint32_t order = 0;
+    for (tt_export_table *t = head; t; t = t->next) {
+        if (!strcmp(t->dll, "win32u")) continue;   /* its exports stand for user32's and gdi32's functions: their names */
+        bool core = !strcmp(t->dll, "kernel32") || !strcmp(t->dll, "ntdll") || !strcmp(t->dll, "user32") || !strcmp(t->dll, "gdi32") || !strcmp(t->dll, "msvcrt");
+        for (size_t i = 0; i < t->count; i++, order++) {
+            const void *fn = t->exports[i].fn;
+            const char *name = t->exports[i].name;
+            if (fn && name && name[0] != '#' && !hidden_export(name))
+                ni->entries.push_back({ fn, name, t->dll, core, order });
+        }
+    }
+    std::sort(ni->entries.begin(), ni->entries.end(), [](const BuiltinSymEntry &a, const BuiltinSymEntry &b) {
+        if (a.fn != b.fn) return (uintptr_t)a.fn < (uintptr_t)b.fn;
+        if (a.core != b.core) return a.core > b.core;
+        return a.order < b.order;
+    });
+    size_t w = 0;
+    for (size_t r = 0; r < ni->entries.size(); r++) {
+        if (w && ni->entries[w - 1].fn == ni->entries[r].fn) continue;
+        ni->entries[w++] = ni->entries[r];
+    }
+    ni->entries.resize(w);
+    __atomic_store_n(&g_builtin_sym_idx, ni, __ATOMIC_RELEASE);
+    return ni;
+}
 /* the builtin export at exactly this address (dbghelp symbols for builtin functions); prefer canonical core
  * DLLs over secondary alias tables (e.g. kernel32!CreateFileW over crypt32!CreateFileU regardless of init order) */
 const char *tt_builtin_symbol(const void *addr, const char **dll)
 {
     if (!addr) return nullptr;
-    const char *fallback = nullptr, *fallback_dll = nullptr;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (!strcmp(t->dll, "win32u")) continue;   /* its exports stand for user32's and gdi32's functions: their names */
-        bool core = !strcmp(t->dll, "kernel32") || !strcmp(t->dll, "ntdll") || !strcmp(t->dll, "user32") || !strcmp(t->dll, "gdi32") || !strcmp(t->dll, "msvcrt");
-        for (size_t i = 0; i < t->count; i++)
-            if (t->exports[i].fn == addr && t->exports[i].name[0] != '#' && !hidden_export(t->exports[i].name)) {
-                if (core) { if (dll) *dll = t->dll; return t->exports[i].name; }
-                if (!fallback) { fallback = t->exports[i].name; fallback_dll = t->dll; }
-            }
-    }
-    if (fallback && dll) *dll = fallback_dll;
-    return fallback;
+    const BuiltinSymIndex *idx = builtin_sym_index_get();
+    if (!idx) return nullptr;
+    const auto &v = idx->entries;
+    auto it = std::lower_bound(v.begin(), v.end(), addr, [](const BuiltinSymEntry &e, const void *p) {
+        return (uintptr_t)e.fn < (uintptr_t)p;
+    });
+    if (it == v.end() || it->fn != addr) return nullptr;
+    if (dll) *dll = it->dll;
+    return it->name;
 }
 
 /* Builtin DLLs: always provided by Titania, never loaded from disk. Others (d3d11, dxgi, d3d12,
@@ -1082,18 +1127,34 @@ void *tt_builtin_lookup(const char *dll, const char *func)
  * and games call it per frame (Godot probes hid.dll every other frame). */
 static void *builtin_lookup_scan(const char *dll, const char *func);
 static std::unordered_map<std::string, void *> builtin_memo;
+static std::unordered_set<std::string> builtin_miss_set;
+static std::deque<std::string> builtin_miss_fifo;
+static constexpr size_t BUILTIN_MISS_MAX = LOOKUP_MAX;
 static pthread_mutex_t builtin_memo_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *builtin_lookup_name(const char *dll, const char *func)
 {
-    std::string key = dll; key += '!'; key += func;
-    pthread_mutex_lock(&builtin_memo_lock);
-    auto it = builtin_memo.find(key);
-    if (it != builtin_memo.end()) { void *fn = it->second; pthread_mutex_unlock(&builtin_memo_lock); return fn; }
-    pthread_mutex_unlock(&builtin_memo_lock);
+    std::string key;
+    key.reserve(strlen(dll) + 1 + strlen(func));
+    key.append(dll); key.push_back('!'); key.append(func);
+    {
+        tt::ScopedLock l(builtin_memo_lock);
+        auto it = builtin_memo.find(key);
+        if (it != builtin_memo.end()) return it->second;
+        if (key.size() <= 512 && builtin_miss_set.find(key) != builtin_miss_set.end()) return nullptr;
+    }
     void *fn = builtin_lookup_scan(dll, func);
-    pthread_mutex_lock(&builtin_memo_lock);
-    builtin_memo.emplace(std::move(key), fn);
-    pthread_mutex_unlock(&builtin_memo_lock);
+    tt::ScopedLock l(builtin_memo_lock);
+    if (fn) {
+        builtin_memo.emplace(std::move(key), fn);
+    } else if (key.size() <= 512) {
+        if (builtin_miss_set.insert(key).second) {
+            builtin_miss_fifo.push_back(std::move(key));
+            if (builtin_miss_fifo.size() > BUILTIN_MISS_MAX) {
+                builtin_miss_set.erase(builtin_miss_fifo.front());
+                builtin_miss_fifo.pop_front();
+            }
+        }
+    }
     return fn;
 }
 extern "C" void *tt_crtdll_data_lookup(const char *func);

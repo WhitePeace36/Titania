@@ -489,7 +489,9 @@ public:
         bs_ = bs; own_bs_ = own;
         if (av.avformat_alloc_output_context2(&fmt_, nullptr, muxer, nullptr) < 0 || !fmt_) { fmt_ = nullptr; return MF_E_TOPO_CODEC_NOT_FOUND; }
         unsigned char *buf = (unsigned char *)av.av_malloc(65536);
+        if (!buf) { av.avformat_free_context(fmt_); fmt_ = nullptr; return E_OUTOFMEMORY; }
         io_ = av.avio_alloc_context(buf, 65536, 1, bs, nullptr, (decltype(AVIOContext::write_packet))io_write, io_seek);
+        if (!io_) { av.av_free(buf); av.avformat_free_context(fmt_); fmt_ = nullptr; return E_OUTOFMEMORY; }
         fmt_->pb = io_;
         fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
         if (tt_guid_eq(container, MFTranscodeContainerType_FMPEG4)) av.av_opt_set(fmt_->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);

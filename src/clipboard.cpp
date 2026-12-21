@@ -1547,7 +1547,13 @@ void tt_user_on_clip_send(const char *mime, int fd)
     for (export_item &x : exports) {
         if (x.mime != mime) continue;
         if (!x.delayed) { start_writer(fd, x); return; }
-        if (clip_owner_thread && tt_post_thread_call(clip_owner_thread, render_delayed, new delayed_job{ fd, mime, export_gen })) return;
+        if (clip_owner_thread) {
+            auto *j = new (std::nothrow) delayed_job{ fd, mime, export_gen };
+            if (j) {
+                if (tt_post_thread_call(clip_owner_thread, render_delayed, j)) return;
+                delete j;
+            }
+        }
         break;
     }
     close(fd);

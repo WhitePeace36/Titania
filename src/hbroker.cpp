@@ -1130,10 +1130,11 @@ void tt_hbroker_start(void)
     if ((!listen_pidfd && errno != ENOPROTOOPT) || setsockopt(s, SOL_SOCKET, SO_PASSCRED, &one, sizeof one)) {
         tt_log("handle broker: SO_PASSCRED/SO_PASSPIDFD: %s\n", strerror(errno)); close(s); return;
     }
-    if (bind(s, (sockaddr *)&a, al) || listen(s, 64)) { tt_log("handle broker: %s: %s\n", a.sun_path, strerror(errno)); close(s); return; }
+    bool bound = !bind(s, (sockaddr *)&a, al);
+    if (!bound || listen(s, 64)) { tt_log("handle broker: %s: %s\n", a.sun_path, strerror(errno)); close(s); if (bound) unlink(a.sun_path); return; }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
-    if (pthread_create(&t, &at, listener, (void *)(intptr_t)s)) close(s);
+    if (pthread_create(&t, &at, listener, (void *)(intptr_t)s)) { close(s); unlink(a.sun_path); }
     pthread_attr_destroy(&at);
 }
 /* the broker's socket goes with the process (a normal exit; others are swept by the next start) */

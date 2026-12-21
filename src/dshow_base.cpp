@@ -1100,6 +1100,8 @@ BaseFilter::~BaseFilter()
     auto old_clk = slot_take(&clock_);
     clock_ = nullptr;
     old_clk.reset();
+    pthread_mutex_destroy(&stream_lock_);
+    pthread_mutex_destroy(&lock_);
 }
 ULONG BaseFilter::inner_release()
 {

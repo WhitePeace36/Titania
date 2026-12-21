@@ -1466,7 +1466,7 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
     mkdir(spl.substr(0, spl.rfind('/')).c_str(), 0755);   /* spool, then PRINTERS: either may exist */
     mkdir(dir, 0755);
     spl += "/XXXXXX.SPL";
-    int fd = mkstemps(&spl[0], 4);
+    int fd = mkostemps(&spl[0], 4, O_CLOEXEC);
     if (fd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
     close(fd);
     char *win = tt_unix_to_win(spl.c_str());

@@ -1566,17 +1566,14 @@ static ULONG g_ws_ulNextID = 1;
 static void ensure_ws_critical_sections()
 {
     if (g_ws_cs_init.load(std::memory_order_acquire) == 2) return;
-    int expected = 0;
-    if (g_ws_cs_init.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-        auto init_cs = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "InitializeCriticalSection");
-        if (init_cs) {
-            init_cs(g_ws_csIconCache);
-            init_cs(g_ws_csSCN);
-        }
-        g_ws_cs_init.store(2, std::memory_order_release);
-    } else {
-        while (g_ws_cs_init.load(std::memory_order_acquire) != 2) sched_yield();
+    tt::ScopedLock lk(g_ws_state_mu);
+    if (g_ws_cs_init.load(std::memory_order_relaxed) == 2) return;
+    auto init_cs = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "InitializeCriticalSection");
+    if (init_cs) {
+        init_cs(g_ws_csIconCache);
+        init_cs(g_ws_csSCN);
     }
+    g_ws_cs_init.store(2, std::memory_order_release);
 }
 
 static DWORD *ensure_ws_tls_slot(DWORD &slot)

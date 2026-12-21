@@ -502,39 +502,79 @@ static int builtin_dll_priority(const char *dll)
     if (!strcmp(dll, "win32u")) return 1;
     return 2;
 }
+/* Lazy sorted reverse export-address index (built once outside ModListRead, rebuilt only if
+ * export_tables or win32u's lazily filled count changes) for O(log N) builtin_base_by_addr. */
+struct BuiltinAddrEntry { const void *fn; const char *dll; int pri; uint32_t order; };
+struct BuiltinAddrIndex {
+    tt_export_table *head;
+    tt_export_table *w32_tab;
+    size_t w32_count;
+    std::vector<BuiltinAddrEntry> entries;
+};
+static BuiltinAddrIndex *g_builtin_addr_idx;
+static pthread_mutex_t g_builtin_addr_idx_lock = PTHREAD_MUTEX_INITIALIZER;
+static const BuiltinAddrIndex *builtin_addr_index_get()
+{
+    tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
+    BuiltinAddrIndex *idx = __atomic_load_n(&g_builtin_addr_idx, __ATOMIC_ACQUIRE);
+    if (idx && idx->head == head &&
+        (!idx->w32_tab || __atomic_load_n(&idx->w32_tab->count, __ATOMIC_ACQUIRE) == idx->w32_count))
+        return idx;
+    tt::ScopedLock l(g_builtin_addr_idx_lock);
+    head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
+    idx = __atomic_load_n(&g_builtin_addr_idx, __ATOMIC_RELAXED);
+    if (idx && idx->head == head &&
+        (!idx->w32_tab || __atomic_load_n(&idx->w32_tab->count, __ATOMIC_ACQUIRE) == idx->w32_count))
+        return idx;
+    auto *ni = new (std::nothrow) BuiltinAddrIndex{ head, nullptr, 0, {} };
+    if (!ni) return idx;
+    uint32_t order = 0;
+    for (tt_export_table *t = head; t; t = t->next, order++) {
+        bool is_w32 = !strcmp(t->dll, "win32u");
+        size_t count = is_w32 ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
+        if (is_w32) { ni->w32_tab = t; ni->w32_count = count; }
+        int pri = builtin_dll_priority(t->dll);
+        for (size_t i = 0; i < count; i++) {
+            const void *fn = t->exports[i].fn;
+            if (fn && !hidden_export(t->exports[i].name))
+                ni->entries.push_back({ fn, t->dll, pri, order });
+        }
+    }
+    std::sort(ni->entries.begin(), ni->entries.end(), [](const BuiltinAddrEntry &a, const BuiltinAddrEntry &b) {
+        if (a.fn != b.fn) return (uintptr_t)a.fn < (uintptr_t)b.fn;
+        if (a.pri != b.pri) return a.pri > b.pri;
+        return a.order < b.order;
+    });
+    size_t w = 0;
+    for (size_t r = 0; r < ni->entries.size(); r++) {
+        if (w && ni->entries[w - 1].fn == ni->entries[r].fn && !strcmp(ni->entries[w - 1].dll, ni->entries[r].dll))
+            continue;
+        ni->entries[w++] = ni->entries[r];
+    }
+    ni->entries.resize(w);
+    __atomic_store_n(&g_builtin_addr_idx, ni, __ATOMIC_RELEASE);
+    return ni;
+}
 /* Resolve a Titania builtin export address against currently loaded builtin modules under ModListRead:
  * prefer any matching export table whose exact module (or family/group-name table like d3dcompiler)
  * is loaded, ordered ntdll > core > other > win32u; otherwise fall back to group resolution. */
 static void *builtin_base_by_addr(const void *addr)
 {
     if (!addr) return NULL;
+    const BuiltinAddrIndex *idx = builtin_addr_index_get();
+    if (!idx) return NULL;
+    const auto &v = idx->entries;
+    auto it = std::lower_bound(v.begin(), v.end(), addr, [](const BuiltinAddrEntry &e, const void *p) {
+        return (uintptr_t)e.fn < (uintptr_t)p;
+    });
+    if (it == v.end() || it->fn != addr) return NULL;
     tt::ModListRead rd;
-    void *loaded_base = NULL;
-    int loaded_pri = 0;
-    const char *unloaded_dll = NULL;
-    int unloaded_pri = 0;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (loaded_pri == 3 && strcmp(t->dll, "ntdll")) continue;
-        bool is_w32 = !strcmp(t->dll, "win32u");
-        int pri = builtin_dll_priority(t->dll);
-        if (loaded_pri && pri <= loaded_pri) continue;
-        size_t count = is_w32 ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
-        bool matched = false;
-        for (size_t i = 0; i < count; i++) {
-            if (t->exports[i].fn == addr && !hidden_export(t->exports[i].name)) { matched = true; break; }
-        }
-        if (!matched) continue;
-        if (tt_module *m = builtin_exact_or_family_locked(t->dll)) {
-            loaded_base = m->base;
-            loaded_pri = pri;
-            if (pri == 4) return loaded_base;
-        } else if (pri > unloaded_pri) {
-            unloaded_dll = t->dll;
-            unloaded_pri = pri;
-        }
+    const char *unloaded_dll = it->dll;
+    for (; it != v.end() && it->fn == addr; ++it) {
+        if (tt_module *m = builtin_exact_or_family_locked(it->dll))
+            return m->base;
     }
-    if (loaded_base) return loaded_base;
-    return unloaded_dll ? builtin_module_base_by_dll_locked(unloaded_dll) : NULL;
+    return builtin_module_base_by_dll_locked(unloaded_dll);
 }
 void *tt_loader::module_base_by_addr(const void *addr)
 {

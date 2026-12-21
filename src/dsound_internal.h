@@ -360,10 +360,45 @@ struct Shared {   /* sound data shared by a buffer and its duplicates */
     std::vector<std::pair<DWORD, DWORD>> regions;   /* locked pieces (offset, bytes): Lock/Unlock track them like Windows */
     ~Shared() { free(mem); }
 };
+/* Host-refcounted COM owner for an effect slot: pinned under dev->lock so GetObjectInPath / Play
+ * can drop dev->lock before calling guest COM AddRef/QI/Discontinuity without a spin-barrier. */
+struct FxBox {
+    LONG refs = 1;
+    tt::IUnknown *obj = nullptr;
+    FxCore *core = nullptr;
+    tt::IUnknown *inplace = nullptr;
+    FxBox(tt::IUnknown *o, FxCore *c, tt::IUnknown *ip) : obj(o), core(c), inplace(ip) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (core && core->dmo) dmo_detach(core->dmo);
+            if (inplace) inplace->Release();
+            if (obj) obj->Release();
+            delete this;
+        }
+    }
+};
+struct FxRef {
+    FxBox *b = nullptr;
+    FxRef() = default;
+    explicit FxRef(FxBox *p) : b(p) {}
+    FxRef(const FxRef &o) : b(o.b) { if (b) b->pin(); }
+    FxRef(FxRef &&o) noexcept : b(o.b) { o.b = nullptr; }
+    FxRef &operator=(const FxRef &o) { if (this != &o) { if (o.b) o.b->pin(); reset(); b = o.b; } return *this; }
+    FxRef &operator=(FxRef &&o) noexcept { if (this != &o) { reset(); b = o.b; o.b = nullptr; } return *this; }
+    ~FxRef() { reset(); }
+    void reset() { FxBox *old = b; b = nullptr; if (old) old->unpin(); }
+    explicit operator bool() const { return b != nullptr; }
+    FxBox *operator->() const { return b; }
+};
 /* a standard effect (core) or an application's DMO (inplace: its IMediaObjectInPlace, obj its IMediaObject) */
 struct FxSlot {
-    GUID clsid; tt::IUnknown *obj; FxCore *core; tt::IUnknown *inplace;
-    void release() { if (core && core->dmo) dmo_detach(core->dmo); if (inplace) inplace->Release(); obj->Release(); }
+    GUID clsid;
+    FxRef box;
+    tt::IUnknown *obj() const { return box ? box->obj : nullptr; }
+    FxCore *core() const { return box ? box->core : nullptr; }
+    tt::IUnknown *inplace() const { return box ? box->inplace : nullptr; }
 };
 struct Listener { DS3DLISTENER cur, pend; bool dirty = false; };
 class Buffer;
@@ -586,9 +621,9 @@ public:
     {
         if (!fx.empty()) {   /* under the device lock: a parameter change in progress on another thread ends first */
             tt::ScopedLock l(dev->lock);
-            for (FxSlot &s : fx) if (s.core) s.core->set_lock(nullptr);
+            for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
         }
-        for (FxSlot &s : fx) s.release();
+        fx.clear();
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
         pthread_mutex_destroy(&fx_lock);
         dev->release();

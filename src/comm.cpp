@@ -589,6 +589,7 @@ void tt_comm_release(tt_object *o)
     if (c->wake >= 0) close(c->wake);
     ioctl(c->fd, TIOCNXCL);   /* the flag belongs to the tty, which outlives this open when others hold it */
     pthread_cond_destroy(&c->c);
+    pthread_mutex_destroy(&c->m);
     delete c;
     o->u.file.comm = NULL;
 }

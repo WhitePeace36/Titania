@@ -13119,6 +13119,8 @@ public:
         }
         return S_OK;
     }
+    /* Called without stream_lock_; acquires stream_lock_ strictly around DMO calls so downstream
+     * GetBuffer() / Receive() never run under stream_lock_ (avoiding AB-BA deadlock with Stop()). */
     HRESULT drain_outputs(const std::vector<OutPinSnap> &outs, DWORD nout)
     {
         if (nout == 0) return S_OK;
@@ -13128,6 +13130,11 @@ public:
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_ = 0x00000004u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_ = 0x01000000u;
         for (int iter = 0; iter < 64; ++iter) {
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
+                if (flushing_) return S_FALSE;
+            }
             std::vector<IMediaSample_ *> samples(nout, nullptr);
             std::vector<DmoSampleBuffer *> wrappers(nout, nullptr);
             std::vector<DMO_OUTPUT_DATA_BUFFER_> bufs(nout);
@@ -13143,10 +13150,19 @@ public:
                     }
                     AM_MEDIA_TYPE *dyn_mt = nullptr;
                     if (samples[i]->GetMediaType(&dyn_mt) == S_OK && dyn_mt) {
-                        HRESULT st_hr = with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(i, dyn_mt, 0); });
+                        HRESULT st_hr = S_OK;
+                        pthread_mutex_lock(&stream_lock_);
+                        {
+                            tt::ScopedLock l(lock_);
+                            if (state_ == State_Stopped || stopping_) st_hr = VFW_E_WRONG_STATE;
+                            else if (flushing_) st_hr = S_FALSE;
+                        }
+                        if (st_hr == S_OK)
+                            st_hr = with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(i, dyn_mt, 0); });
+                        pthread_mutex_unlock(&stream_lock_);
                         ds::mt_delete(dyn_mt);
                         if (st_hr != S_OK) {
-                            alloc_hr = st_hr < 0 ? st_hr : VFW_E_TYPE_NOT_ACCEPTED;
+                            alloc_hr = (st_hr < 0 || st_hr == S_FALSE) ? st_hr : VFW_E_TYPE_NOT_ACCEPTED;
                             break;
                         }
                     }
@@ -13155,16 +13171,32 @@ public:
                     bufs[i].pBuffer = wrappers[i];
                 }
             }
-            if (alloc_hr < 0) {
+            if (alloc_hr != S_OK) {
                 for (auto *w : wrappers) if (w) w->Release();
                 for (auto *s : samples) if (s) s->Release();
                 return alloc_hr;
             }
 
             DWORD status = 0;
-            HRESULT po_hr = with_dmo([&](IMediaObject_ *mo) {
-                return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
-            });
+            HRESULT po_hr = S_OK;
+            bool aborted = false;
+            pthread_mutex_lock(&stream_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ == State_Stopped || stopping_) { po_hr = VFW_E_WRONG_STATE; aborted = true; }
+                else if (flushing_) { po_hr = S_FALSE; aborted = true; }
+            }
+            if (!aborted) {
+                po_hr = with_dmo([&](IMediaObject_ *mo) {
+                    return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
+                });
+            }
+            pthread_mutex_unlock(&stream_lock_);
+            if (aborted) {
+                for (auto *w : wrappers) if (w) w->Release();
+                for (auto *s : samples) if (s) s->Release();
+                return po_hr;
+            }
 
             bool more = false;
             HRESULT deliver_hr = S_OK;
@@ -13199,14 +13231,13 @@ public:
     HRESULT receive(ds::InputPin *pin, IMediaSample_ *sample) override
     {
         if (!pin || !sample) return E_POINTER;
-        pthread_mutex_lock(&stream_lock_);
         DWORD in_idx = 0;
         DWORD nout = 0;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped || stopping_) { pthread_mutex_unlock(&stream_lock_); return VFW_E_WRONG_STATE; }
-            if (flushing_) { pthread_mutex_unlock(&stream_lock_); return S_FALSE; }
-            if (eos_) { pthread_mutex_unlock(&stream_lock_); return VFW_E_SAMPLE_REJECTED_EOS; }
+            if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
+            if (flushing_) return S_FALSE;
+            if (eos_) return VFW_E_SAMPLE_REJECTED_EOS;
             for (ds::BasePin *p : pins_) {
                 if (p == pin) break;
                 if (p->dir_ == PINDIR_INPUT) in_idx++;
@@ -13217,10 +13248,19 @@ public:
         HRESULT hr = S_OK;
         DmoSampleBuffer *in_buf = nullptr;
         if (sample->IsDiscontinuity() == S_OK) {
-            with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
+            bool aborted = false;
+            pthread_mutex_lock(&stream_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ == State_Stopped || stopping_) { hr = VFW_E_WRONG_STATE; aborted = true; }
+                else if (flushing_) { hr = S_FALSE; aborted = true; }
+                else if (eos_) { hr = VFW_E_SAMPLE_REJECTED_EOS; aborted = true; }
+            }
+            if (!aborted) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
+            pthread_mutex_unlock(&stream_lock_);
+            if (aborted) { release_snaps(outs); return hr; }
             hr = drain_outputs(outs, nout);
             if (hr != S_OK) {
-                pthread_mutex_unlock(&stream_lock_);
                 release_snaps(outs);
                 return hr;
             }
@@ -13230,7 +13270,6 @@ public:
         if (actual < 0) actual = 0;
         in_buf = new (std::nothrow) DmoSampleBuffer(sample, (DWORD)actual);
         if (!in_buf) {
-            pthread_mutex_unlock(&stream_lock_);
             release_snaps(outs);
             return E_OUTOFMEMORY;
         }
@@ -13246,13 +13285,23 @@ public:
             tlen = t1 - t0;
         }
 
-        hr = with_dmo([&](IMediaObject_ *mo) {
-            return mo->ProcessInput(in_idx, in_buf, in_flags, t0, tlen);
-        });
-
-        if (hr >= 0) hr = drain_outputs(outs, nout);
+        bool ran_input = false;
+        pthread_mutex_lock(&stream_lock_);
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped || stopping_) hr = VFW_E_WRONG_STATE;
+            else if (flushing_) hr = S_FALSE;
+            else if (eos_) hr = VFW_E_SAMPLE_REJECTED_EOS;
+            else ran_input = true;
+        }
+        if (ran_input) {
+            hr = with_dmo([&](IMediaObject_ *mo) {
+                return mo->ProcessInput(in_idx, in_buf, in_flags, t0, tlen);
+            });
+        }
         pthread_mutex_unlock(&stream_lock_);
         in_buf->Release();
+        if (ran_input && hr >= 0) hr = drain_outputs(outs, nout);
         release_snaps(outs);
         return hr;
     }
@@ -13291,13 +13340,12 @@ public:
     }
     HRESULT end_of_stream(ds::InputPin *pin) override
     {
-        pthread_mutex_lock(&stream_lock_);
         DWORD in_idx = 0, nout = 0;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped || stopping_) { pthread_mutex_unlock(&stream_lock_); return VFW_E_WRONG_STATE; }
-            if (flushing_) { pthread_mutex_unlock(&stream_lock_); return S_FALSE; }
-            if (eos_) { pthread_mutex_unlock(&stream_lock_); return S_OK; }
+            if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
+            if (flushing_) return S_FALSE;
+            if (eos_) return S_OK;
             eos_ = true;
             for (ds::BasePin *p : pins_) {
                 if (p == pin) break;
@@ -13305,11 +13353,23 @@ public:
             }
         }
         std::vector<OutPinSnap> outs = snap_outputs(&nout);
-        with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
-        drain_outputs(outs, nout);
-        with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
-        for (auto &s : outs) if (s.peer) s.peer->EndOfStream();
+        bool active = false;
+        pthread_mutex_lock(&stream_lock_);
+        {
+            tt::ScopedLock l(lock_);
+            active = (state_ != State_Stopped && !stopping_ && !flushing_);
+        }
+        if (active) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
         pthread_mutex_unlock(&stream_lock_);
+        if (active) drain_outputs(outs, nout);
+        pthread_mutex_lock(&stream_lock_);
+        {
+            tt::ScopedLock l(lock_);
+            active = (state_ != State_Stopped && !stopping_ && !flushing_);
+        }
+        if (active) with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
+        pthread_mutex_unlock(&stream_lock_);
+        if (active) for (auto &s : outs) if (s.peer) s.peer->EndOfStream();
         release_snaps(outs);
         return S_OK;
     }

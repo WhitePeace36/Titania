@@ -2245,9 +2245,11 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
         }
         struct stat st;
-        if (b || listen(ls, 8)) {
+        bool bound = !b;
+        if (!bound || listen(ls, 8)) {
             tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno));
             close(ls);
+            if (bound) unlink(a.sun_path);
             ls = -1;
         } else if (!lstat(a.sun_path, &st)) bound_ino = st.st_ino;
         if (lockf_ >= 0) flock(lockf_, LOCK_UN);

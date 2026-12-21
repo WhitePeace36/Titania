@@ -6406,7 +6406,7 @@ static HRESULT xslt_transform(xsltStylesheetPtr st, xmlNodePtr input, const Xslt
             const char *e = enc ? (const char *)enc : "UTF-16";   /* MSXML's default output encoding */
             xmlCharEncodingHandlerPtr h = xmlFindCharEncodingHandler(e);
             xmlOutputBufferPtr out = xmlOutputBufferCreateIO(xslt_mem_write, xslt_mem_close, stream_bytes, h);
-            if (!out) hr = E_OUTOFMEMORY;
+            if (!out) { if (h) xmlCharEncCloseFunc(h); hr = E_OUTOFMEMORY; }
             else { hr = xslt_write(st, result, false, e, out); if (xmlOutputBufferClose(out) < 0 && hr == S_OK) hr = E_FAIL; }
         }
     } else if (empty) *str = tt_SysAllocStringLen(NULL, 0);

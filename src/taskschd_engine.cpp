@@ -738,7 +738,11 @@ int tt_svchost_main(void)
     mode_t um = umask(077);
     bool bound = listen_fd >= 0 && !bind(listen_fd, (sockaddr *)&a, l);
     umask(um);
-    if (!bound || listen(listen_fd, 16)) return 1;
+    if (!bound || listen(listen_fd, 16)) {
+        if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+        if (bound) unlink(a.sun_path);
+        return 1;
+    }
     if (start_lock >= 0) close(start_lock);   /* it serves: starters waiting for the lock find it */
     /* a service has no console: its tasks do not write into the terminal of whoever started it */
     int nul = open("/dev/null", O_RDWR | O_CLOEXEC);

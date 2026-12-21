@@ -53,8 +53,6 @@
 #include <new>
 namespace tt_ds {
 namespace {
-LONG g_fx_getobj_inflight[64] = {};
-inline size_t fx_inflight_slot(const void *p) { return ((uintptr_t)p >> 4) & 63u; }
 thread_local Device *t_mixer_dev;   /* this thread's device if it is a mixer thread (application effects run on it) */
 }
 
@@ -642,7 +640,7 @@ void Device::run_app_fx(UINT32 frames)
     pthread_mutex_unlock(&lock);
     for (FxJob &j : fx_jobs)
         for (int k = 0; k < 2 && j.bytes[k]; k++)
-            for (FxSlot &s : j.b->fx) if (s.inplace) app_dmo_process(s.inplace, j.p[k], j.bytes[k]);
+            for (FxSlot &s : j.b->fx) if (s.inplace()) app_dmo_process(s.inplace(), j.p[k], j.bytes[k]);
     pthread_mutex_lock(&lock);
     for (FxJob &j : fx_jobs) {
         if (j.gen == j.b->fx_gen) j.b->fx_count += j.frames;
@@ -721,7 +719,7 @@ void Buffer::mix(float *acc, UINT32 frames)
         }
     }
     if (produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
-    for (FxSlot &s : fx) if (s.core) s.core->process(t, frames);
+    for (FxSlot &s : fx) if (s.core()) s.core()->process(t, frames);
     for (unsigned o = 0; o < dev->ch; o++) {
         const float *row = mat[o];
         bool any = false;
@@ -987,9 +985,7 @@ HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 {
     (void)r1;
-    std::vector<tt::IUnknown *> dmos;
-    size_t slot = fx_inflight_slot(this);
-    __atomic_add_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
+    std::vector<FxRef> dmos;
     HRESULT hr = DS_OK_;
     {
         tt::ScopedLock fl(fx_lock);
@@ -1012,16 +1008,11 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
         }
         if (hr == DS_OK_ && started) {
             for (FxSlot &s : fx)
-                if (s.inplace && s.obj) dmos.push_back(s.obj);
+                if (s.inplace() && s.obj()) dmos.push_back(s.box);
         }
     }
-    for (tt::IUnknown *u : dmos) u->AddRef();
-    __atomic_sub_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
     /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
-    for (tt::IUnknown *u : dmos) {
-        app_dmo_discontinuity(u);
-        u->Release();
-    }
+    for (FxRef &b : dmos) app_dmo_discontinuity(b->obj);
     return hr;
 }
 
@@ -1126,31 +1117,38 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     std::vector<FxSlot> slots;
     HRESULT hr = DS_OK_;
     for (DWORD i = 0; i < count; i++) {
-        FxSlot s = { desc[i].guidDSFXClass, nullptr, nullptr, nullptr };
-        HRESULT r = create_fx(desc[i].guidDSFXClass, &s.obj, &s.core);
-        if (r == REGDB_E_CLASSNOTREG) r = app_dmo_create(desc[i].guidDSFXClass, wfx.data(), wfx.size(), &s.obj, &s.inplace);
-        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { s.release(); r = DSERR_FXUNAVAILABLE; }
+        tt::IUnknown *obj = nullptr, *inplace = nullptr;
+        FxCore *core = nullptr;
+        HRESULT r = create_fx(desc[i].guidDSFXClass, &obj, &core);
+        if (r == REGDB_E_CLASSNOTREG) r = app_dmo_create(desc[i].guidDSFXClass, wfx.data(), wfx.size(), &obj, &inplace);
+        FxRef box(r == S_OK && obj ? new (std::nothrow) FxBox(obj, core, inplace) : nullptr);
+        if (r == S_OK && !box) {
+            if (core && core->dmo) dmo_detach(core->dmo);
+            if (inplace) inplace->Release();
+            if (obj) obj->Release();
+            r = DSERR_OUTOFMEMORY;
+        }
+        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { box.reset(); r = DSERR_FXUNAVAILABLE; }
         if (r != S_OK) {
             if (hr == DS_OK_) hr = r;
             if (results) results[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
             continue;
         }
-        if (s.core) s.core->configure(dev->rate, fmt.ch);
+        if (core) core->configure(dev->rate, fmt.ch);
         if (results) results[i] = DSFXR_LOCSOFTWARE;
-        slots.push_back(s);
+        slots.push_back(FxSlot{ desc[i].guidDSFXClass, std::move(box) });
     }
     if (hr != DS_OK_) {
         /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; results && i < count; i++) if (results[i] == DSFXR_LOCSOFTWARE) results[i] = DSFXR_PRESENT;
-        for (FxSlot &s : slots) s.release();
         slots.clear();
     }
     std::vector<FxSlot> old;
     std::vector<BYTE> copy;
     for (FxSlot &s : slots) {
-        if (s.core && s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
-        if (s.inplace && copy.empty()) copy.resize(data->len);
+        if (s.core() && s.core()->dmo) dmo_attach(s.core()->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
+        if (s.inplace() && copy.empty()) copy.resize(data->len);
     }
     /* fx, fxdata and fx_jobs change only while the mixer runs no effects unlocked. fx_lock keeps Play out until the
      * effects are set (it would start the buffer with them half set); not held while waiting: an effect's Process
@@ -1162,7 +1160,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         pthread_mutex_unlock(&dev->lock);
         pthread_mutex_unlock(&fx_lock);
         if (t_mixer_dev == dev) {   /* from an effect's own code on the mixer thread: waiting would never end */
-            for (FxSlot &s : slots) s.release();
+            slots.clear();
             return DSERR_INVALIDCALL;
         }
         sched_yield();
@@ -1170,31 +1168,27 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         pthread_mutex_unlock(&dev->lock);
         pthread_mutex_unlock(&fx_lock);
-        for (FxSlot &s : slots) s.release();
+        slots.clear();
         return DSERR_INVALIDCALL;
     }
     {
         for (FxSlot &s : slots) {
-            if (!s.core) continue;
-            if (!s.core->pin) { dev->addref(); s.core->pin = dev; }   /* the device outlives every lock read of the core */
-            s.core->set_lock(&dev->lock);
+            if (!s.core()) continue;
+            if (!s.core()->pin) { dev->addref(); s.core()->pin = dev; }   /* the device outlives every lock read of the core */
+            s.core()->set_lock(&dev->lock);
         }
         old.swap(fx);
         fx.swap(slots);
         fxdata.swap(copy);
         fx_count = 0;
-        for (FxSlot &s : old) if (s.core) s.core->set_lock(nullptr);
+        for (FxSlot &s : old) if (s.core()) s.core()->set_lock(nullptr);
         size_t k = 0;   /* a job per buffer with application effects */
         for (Buffer *b : dev->buffers) k += !b->fxdata.empty();
         if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);
         pthread_mutex_unlock(&dev->lock);
     }
     pthread_mutex_unlock(&fx_lock);
-    if (!old.empty()) {
-        size_t slot = fx_inflight_slot(this);
-        while (__atomic_load_n(&g_fx_getobj_inflight[slot], __ATOMIC_ACQUIRE) != 0) sched_yield();
-    }
-    for (FxSlot &s : old) s.release();
+    old.clear();   /* unpins outside all locks; concurrent GetObjectInPath/Play keep their own FxRef */
     return hr;
 }
 
@@ -1217,21 +1211,15 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     const GUID *pobj = tt_refiid_ptr(obj);
     const GUID *piid = tt_refiid_ptr(iid);
     if (!pobj || !piid) { *out = nullptr; return DSERR_INVALIDPARAM; }
-    size_t slot = fx_inflight_slot(this);
-    __atomic_add_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
-    tt::IUnknown *found = nullptr;
+    FxRef found;
     {
         tt::ScopedLock l(dev->lock);
         DWORD k = 0;
         for (FxSlot &s : fx)
-            if ((*pobj == GUID_All_Objects || s.clsid == *pobj) && k++ == index) { found = s.obj; break; }
+            if ((*pobj == GUID_All_Objects || s.clsid == *pobj) && k++ == index) { found = s.box; break; }
     }
-    if (found) found->AddRef();
-    __atomic_sub_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
-    if (!found) return DSERR_OBJECTNOTFOUND;
-    HRESULT hr = found->QueryInterface(*piid, out);
-    found->Release();
-    return hr;
+    if (!found || !found->obj) return DSERR_OBJECTNOTFOUND;
+    return found->obj->QueryInterface(*piid, out);
 }
 
 /* ------------------------------------------------------------------ DirectSoundBufferConfig */

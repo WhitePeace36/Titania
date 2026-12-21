@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <unordered_map>
 #include <unordered_set>
 #include <new>
 #include <errno.h>
@@ -70,6 +71,23 @@ struct cprops {
     std::vector<prop> list;
     ULONG_PTR key_handle = 0; DWORD key_spec = 0; bool has_key_ctx = false, key_ncrypt = false, key_release = false;   /* CERT_KEY_CONTEXT */
 };
+struct Sha1Key {
+    BYTE b[20];
+    bool operator==(const Sha1Key &o) const { return memcmp(b, o.b, 20) == 0; }
+};
+struct Sha1Hash {
+    size_t operator()(const Sha1Key &k) const noexcept
+    {
+        uint64_t h1, h2;
+        uint32_t h3;
+        memcpy(&h1, k.b, 8);
+        memcpy(&h2, k.b + 8, 8);
+        memcpy(&h3, k.b + 16, 4);
+        uint64_t x = h1 ^ (h2 * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)h3 * 0xbf58476d1ce4e5b9ull);
+        x ^= x >> 30;
+        return (size_t)x;
+    }
+};
 struct store;
 struct context {
     union { CERT_CONTEXT cert; CRL_CONTEXT crl; CTL_CONTEXT ctl; } pub;   /* first: PCCERT_CONTEXT etc. point here */
@@ -79,13 +97,47 @@ struct context {
     cprops *p;
     store *st = nullptr;
     bool in_store = false;
+    bool indexed = false;
+    Sha1Key idx_hash{};
     uint64_t seq = 0;                      /* position in its store */
     context *link = nullptr;               /* links: the context this one points to (holds a reference) */
 };
 
 enum skind { SK_MEMORY, SK_COLLECTION, SK_REG, SK_FILE };
 struct sibling { struct store *s; DWORD flags, prio; };
-pthread_mutex_t store_table_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t store_table_lock = PTHREAD_RWLOCK_INITIALIZER;
+struct StoreRdLock {
+    pthread_rwlock_t &l;
+    explicit StoreRdLock(pthread_rwlock_t &m) : l(m)
+    {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_tryrdlock(&l) != 0, 0)) {
+            tt_ns_blocked++;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_rdlock(&l);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked--;
+        }
+    }
+    ~StoreRdLock() { pthread_rwlock_unlock(&l); tt_nosuspend_leave(); }
+    StoreRdLock(const StoreRdLock &) = delete; StoreRdLock &operator=(const StoreRdLock &) = delete;
+};
+struct StoreWrLock {
+    pthread_rwlock_t &l;
+    explicit StoreWrLock(pthread_rwlock_t &m) : l(m)
+    {
+        tt_nosuspend_enter();
+        if (__builtin_expect(pthread_rwlock_trywrlock(&l) != 0, 0)) {
+            tt_ns_blocked++;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            pthread_rwlock_wrlock(&l);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked--;
+        }
+    }
+    ~StoreWrLock() { pthread_rwlock_unlock(&l); tt_nosuspend_leave(); }
+    StoreWrLock(const StoreWrLock &) = delete; StoreWrLock &operator=(const StoreWrLock &) = delete;
+};
 std::unordered_set<void *> *live_stores;
 struct store {
     DWORD magic = STORE_MAGIC;
@@ -94,6 +146,7 @@ struct store {
     DWORD flags = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<context *> items;
+    std::unordered_map<Sha1Key, std::vector<context *>, Sha1Hash> cert_idx;
     uint64_t next_seq = 1;
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
@@ -104,7 +157,7 @@ struct store {
     std::vector<prop> props;               /* CertSetStoreProperty */
     store()
     {
-        tt::ScopedLock l(store_table_lock);
+        StoreWrLock l(store_table_lock);
         if (!live_stores) live_stores = new std::unordered_set<void *>();
         live_stores->insert(this);
     }
@@ -115,9 +168,14 @@ void store_free(store *s);
 void store_release(store *s)
 {
     if (!s || s->permanent) return;
+    LONG r = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
+    while (r > 1) {
+        if (__atomic_compare_exchange_n(&s->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
     bool drop = false;
     {
-        tt::ScopedLock l(store_table_lock);
+        StoreWrLock l(store_table_lock);
         if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
             if (live_stores) live_stores->erase(s);
             drop = true;
@@ -128,8 +186,8 @@ void store_release(store *s)
 store *store_grant_handle(store *s)
 {
     if (s && !s->permanent) {
-        tt::ScopedLock l(store_table_lock);
-        s->handles++;
+        StoreRdLock l(store_table_lock);
+        __atomic_add_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
     }
     return s;
 }
@@ -147,7 +205,7 @@ struct store_ref {
 store_ref as_store(const void *h)
 {
     if (!h) return store_ref{};
-    tt::ScopedLock l(store_table_lock);
+    StoreRdLock l(store_table_lock);
     if (!live_stores || !live_stores->count((void *)h)) return store_ref{};
     store *s = (store *)h;
     if (!s->permanent) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
@@ -417,6 +475,40 @@ store *add_target(store *s)
     }
     return found;
 }
+void cert_idx_insert_locked(store *s, context *c)
+{
+    if (c->d->type != CT_CERT) return;
+    ctx_hash_20(c, c->idx_hash.b, false);
+    auto &vec = s->cert_idx[c->idx_hash];
+    if (vec.empty() || vec.back()->seq < c->seq) {
+        vec.push_back(c);
+    } else {
+        auto it = std::lower_bound(vec.begin(), vec.end(), c->seq,
+                                   [](const context *x, uint64_t v) { return x->seq < v; });
+        vec.insert(it, c);
+    }
+    c->indexed = true;
+}
+void cert_idx_erase_locked(store *s, context *c)
+{
+    if (!c->indexed) return;
+    c->indexed = false;
+    auto it = s->cert_idx.find(c->idx_hash);
+    if (it == s->cert_idx.end()) return;
+    auto &vec = it->second;
+    for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+        if (*vit == c) { vec.erase(vit); break; }
+    }
+    if (vec.empty()) s->cert_idx.erase(it);
+}
+void cert_idx_reindex(context *c)
+{
+    if (!c || !c->st || c->d->type != CT_CERT) return;
+    tt::ScopedLock l(c->st->lock);
+    if (!c->in_store) return;
+    cert_idx_erase_locked(c->st, c);
+    cert_idx_insert_locked(c->st, c);
+}
 context *coll_wrap(store *coll, context *child);
 /* find an existing matching context across a store or sibling(s) of a collection; when writable_only
  * is set, skip read-only stores (and read-only sub-collections) so read-only stores are never mutated */
@@ -424,6 +516,21 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
 {
     if (writable_only && s->readonly) return nullptr;
     if (s->kind != SK_COLLECTION) {
+        if (probe->d->type == CT_CERT) {
+            Sha1Key pk;
+            ctx_hash_20(probe, pk.b, false);
+            tt::ScopedLock l(s->lock);
+            auto it = s->cert_idx.find(pk);
+            if (it != s->cert_idx.end() && !it->second.empty()) {
+                context *c = it->second.front();
+                BYTE ha[20];
+                ctx_hash_20(c, ha, true);
+                if (owner_out) { store_addref(s); *owner_out = s; }
+                if (add_ok_out) *add_ok_out = !s->readonly;
+                return ctx_addref(c);
+            }
+            return nullptr;
+        }
         tt::ScopedLock l(s->lock);
         for (context *c : s->items)
             if (matches_for_add(c, probe)) {
@@ -511,25 +618,55 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
     memset(&c->pub, 0, sizeof c->pub);
     fill_pub(c);
     c->ext = 0;
+    Sha1Key pk{};
+    if (d->type == CT_CERT) {
+        data_sha1(d);   /* precompute outside s->lock */
+        ctx_hash_20(&probe, pk.b, false);
+    }
     std::vector<context *> removed;
     {
         tt::ScopedLock l(s->lock);
         if (existing && disp != ADD_ALWAYS) {
             bool replace_all = (disp == ADD_REPLACE || disp == ADD_REPLACE_INHERIT);
-            for (auto it = s->items.begin(); it != s->items.end(); ) {
-                context *x = *it;
-                if (x == existing || (replace_all && matches_for_add(x, &probe))) {
+            if (d->type == CT_CERT) {
+                auto erase_one = [&](context *x) {
+                    auto it = std::lower_bound(s->items.begin(), s->items.end(), x->seq,
+                                               [](const context *y, uint64_t v) { return y->seq < v; });
+                    if (it != s->items.end() && *it == x) s->items.erase(it);
+                    cert_idx_erase_locked(s, x);
                     x->in_store = false;
-                    if (x != existing) { ctx_addref(x); removed.push_back(x); }
-                    it = s->items.erase(it);
+                };
+                if (replace_all) {
+                    std::vector<context *> targets;
+                    auto it = s->cert_idx.find(pk);
+                    if (it != s->cert_idx.end()) targets = it->second;
+                    bool saw_existing = false;
+                    for (context *x : targets) {
+                        if (x == existing) saw_existing = true;
+                        else { ctx_addref(x); removed.push_back(x); }
+                        erase_one(x);
+                    }
+                    if (!saw_existing) erase_one(existing);
                 } else {
-                    ++it;
+                    erase_one(existing);
+                }
+            } else {
+                for (auto it = s->items.begin(); it != s->items.end(); ) {
+                    context *x = *it;
+                    if (x == existing || (replace_all && matches_for_add(x, &probe))) {
+                        x->in_store = false;
+                        if (x != existing) { ctx_addref(x); removed.push_back(x); }
+                        it = s->items.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
             }
             existing->in_store = false;
         }
         c->in_store = true; c->seq = s->next_seq++;
         s->items.push_back(c);
+        cert_idx_insert_locked(s, c);
         ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c during persist_change */
     }
     if (!loading && existing && disp != ADD_ALWAYS) persist_change(s, existing, true);
@@ -561,6 +698,7 @@ BOOL store_remove(context *c)
         auto it = std::lower_bound(s->items.begin(), s->items.end(), c->seq,
                                    [](const context *x, uint64_t v) { return x->seq < v; });
         if (it != s->items.end() && *it == c) s->items.erase(it);
+        cert_idx_erase_locked(s, c);
         c->in_store = false;
     }
     persist_change(s, c, true);
@@ -650,10 +788,10 @@ void store_free(store *s)
         __atomic_store_n(&s->refs, 0, __ATOMIC_RELEASE);
     }
     std::vector<context *> items;
-    { tt::ScopedLock l(s->lock); items.swap(s->items); }
+    { tt::ScopedLock l(s->lock); items.swap(s->items); s->cert_idx.clear(); }
     for (context *c : items) {
         bool free_it;
-        { tt::ScopedLock l(s->lock); c->in_store = false; free_it = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); }
+        { tt::ScopedLock l(s->lock); c->in_store = false; c->indexed = false; free_it = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); }
         if (free_it) ctx_free(c);
     }
     for (auto &sb : s->sibs) store_release(sb.s);
@@ -1368,11 +1506,11 @@ static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name)
 static WINAPI void *tt_CertDuplicateStore(void *h)
 {
     if (!h) return nullptr;
-    tt::ScopedLock l(store_table_lock);
+    StoreRdLock l(store_table_lock);
     if (!live_stores || !live_stores->count(h)) return h;
     store *s = (store *)h;
     if (!s->permanent) {
-        s->handles++;
+        __atomic_add_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
     }
     return h;
@@ -1384,13 +1522,13 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
     store *s = nullptr;
     LONG left = 0;
     {
-        tt::ScopedLock l(store_table_lock);
+        StoreWrLock l(store_table_lock);
         if (!live_stores || !live_stores->count(h)) return fail(E_INVALIDARG_);
         s = (store *)h;
         if (s == w) return fail(0x8000FFFFu /* E_UNEXPECTED */);
         if (s->permanent) return TRUE;
-        if (s->handles <= 0) return fail(E_INVALIDARG_);
-        s->handles--;
+        if (__atomic_load_n(&s->handles, __ATOMIC_RELAXED) <= 0) return fail(E_INVALIDARG_);
+        __atomic_sub_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
         left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
         if (left == 0) live_stores->erase(s);
     }
@@ -1409,8 +1547,8 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     case 1: /* CERT_STORE_CTRL_RESYNC */
         if (s->kind == SK_REG) {
             std::vector<context *> old;
-            { tt::ScopedLock l(s->lock); old.swap(s->items); }
-            for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; f = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); } if (f) ctx_free(c); }
+            { tt::ScopedLock l(s->lock); old.swap(s->items); s->cert_idx.clear(); }
+            for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; c->indexed = false; f = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); } if (f) ctx_free(c); }
             reg_load(s.get());
             trust_changed();
             if (s->tls_trust) tls_trust_changed();
@@ -2102,6 +2240,10 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         set_prop_raw(p, id, b.pbData, b.cbData);
     }
     context *t = ctx_target(c);
+    if (id == 3) {
+        cert_idx_reindex(t);
+        if (c != t) cert_idx_reindex(c);
+    }
     /* bug: 0x80000000 (IGNORE_PERSIST_ERROR) was taken for INHIBIT_PERSIST (0x40000000) */
     if (t->st && t->in_store && !inhibit) persist_change(t->st, t, false);
     return TRUE;
