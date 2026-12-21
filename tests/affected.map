@@ -7497,3 +7497,8 @@ src/taskschd_engine.cpp        ^services_schedsvc_asn1_1437\b
 src/rpc_rt.cpp                 ^services_schedsvc_asn1_1437\b
 src/crypt_asn1.cpp             ^services_schedsvc_asn1_1437\b
 tests/test_services_schedsvc_asn1_1437.c ^services_schedsvc_asn1_1437\b
+src/nls.cpp                    ^conf_nls_comctl_gl_1437\b
+src/rtl.cpp                    ^conf_nls_comctl_gl_1437\b
+src/propsheet.cpp              ^conf_nls_comctl_gl_1437\b
+src/treeview.cpp               ^conf_nls_comctl_gl_1437\b
+tests/test_conf_nls_comctl_gl_1437.c ^conf_nls_comctl_gl_1437\b

@@ -1300,7 +1300,18 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0087: return 0x1 | 0x80;   /* DLGC_WANTARROWS | DLGC_WANTCHARS */
     case 0x0007: { t->focused = true; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_SETFOCUS); return 0; }
-    case 0x0008: { t->focused = false; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_KILLFOCUS); return 0; }
+    case 0x0008: {
+        t->focused = false;
+        redraw(t);
+        if (t->redraw && t->sel) {
+            UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+            UI("user32", UpdateWindow, BOOL (WINAPI *)(HWND));
+            if (IsWindowVisible_(t->hwnd)) UpdateWindow_(t->hwnd);
+        }
+        NMHDR_ nm = {};
+        if (!t->dead) tv_notify(t, &nm, NM_KILLFOCUS);
+        return 0;
+    }
     case 0x0100: key(t, wp); return 0;
     case 0x0102: type_ahead(t, (WCHAR)wp); return 0;
     case 0x0201: case 0x0204: {   /* WM_LBUTTONDOWN, WM_RBUTTONDOWN */

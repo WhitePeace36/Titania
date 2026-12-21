@@ -348,9 +348,7 @@ ustr num_symbol(const char *loc, UNumberFormatStyle style, UNumberFormatSymbol s
     UChar b[64]; int32_t n = unum_getSymbol(f, sym, b, 64, &e);
     unum_close(f);
     if (U_FAILURE(e)) return ustr();
-    ustr r((const char16_t *)b, (size_t)std::min(n, 63));
-    for (auto &c : r) if (c == 0x202F) c = 0x00A0;   /* Windows uses NBSP (U+00A0) where ICU 78 emits narrow NBSP (U+202F) */
-    return r;
+    return ustr((const char16_t *)b, (size_t)std::min(n, 63));
 }
 ustr num_pattern(const char *loc, UNumberFormatStyle style)
 {
@@ -1015,7 +1013,7 @@ pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
  * characters made completely ignorable, so CompareString can hand both strings to ICU as they are.
  * shortcut: NULL (ICU's own punctuation order) when the locale's rules are too large to recompile at first use (ja, zh, ko);
  * a tailoring compiled at build time if their punctuation order matters. */
-UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic)
+UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bool expand_ae)
 {
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
@@ -1029,13 +1027,25 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic)
     put(u"&[before 1]\\ ", u"'-");
     put(u"&\\ ", u"!\"#$%&()*,./:;?@[\\]^_`{|}~");
     r += u"&ss=\u00DF";
+    if (expand_ae) r += u"&AE=\u00C6&ae=\u00E6";
     if (word) r += ignored;
-    /* Win11 orders dotless-i (U+0131) before dotted-I (U+0130) in Turkic locales without NORM_LINGUISTIC_CASING. */
-    if (non_ling_turkic) r += u"&\u0131<<\u0130";
+    /* Win11 keeps Turkish Ö/Ü tailoring without NORM_LINGUISTIC_CASING, but orders Latin i/I normally before ı << İ. */
+    if (non_ling_turkic) r += u"&i<<<I<<\u0131<<\u0130";
     UParseError pe; UErrorCode e = U_ZERO_ERROR;
     UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
     if (U_FAILURE(e)) return nullptr;
     return c;
+}
+inline bool is_nordic_ae(const tt_nls_locale *l)
+{
+    WCHAR a = l->name[0], b = l->name[1], c = l->name[2];
+    if (c && c != '-') return false;
+    return (a == 'd' && b == 'a') || (a == 'n' && (b == 'b' || b == 'n' || b == 'o')) ||
+           (a == 'i' && b == 's') || (a == 'f' && b == 'o') || (a == 'k' && b == 'l');
+}
+inline bool is_french(const tt_nls_locale *l)
+{
+    return l->name[0] == 'f' && l->name[1] == 'r' && (!l->name[2] || l->name[2] == '-');
 }
 UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
 {
@@ -1047,15 +1057,16 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     n = L->ncoll.load(std::memory_order_relaxed);
     for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = L->coll[i].key & NATIVE_WS; return L->coll[i].c; }
     UErrorCode e = U_ZERO_ERROR;
-    /* Turkic dotted/dotless-I collation applies on Windows only with NORM_LINGUISTIC_CASING */
+    /* Turkic dotted/dotless-I collation applies on Windows only with NORM_LINGUISTIC_CASING, while Ö/Ü stay tailored. */
     bool non_ling_turkic = turkic(L) && !(key & 32);
-    const char *icu_id = (L->invariant || non_ling_turkic) ? "" : L->icu;
+    const char *icu_id = L->invariant ? "" : L->icu;
     UCollator *c = ucol_open(icu_id, &e);
     if (U_FAILURE(e)) return nullptr;
     *native_ws = false;
-    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic)) { ucol_close(c); c = w; *native_ws = key & 16; }
+    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic, !is_nordic_ae(L))) { ucol_close(c); c = w; *native_ws = key & 16; }
     e = U_ZERO_ERROR;
     ucol_setAttribute(c, UCOL_NORMALIZATION_MODE, UCOL_ON, &e);
+    if (is_french(L)) ucol_setAttribute(c, UCOL_FRENCH_COLLATION, UCOL_ON, &e);
     UColAttributeValue strength = (key & 2) ? UCOL_PRIMARY : (key & 1) ? UCOL_SECONDARY : UCOL_TERTIARY;
     ucol_setAttribute(c, UCOL_STRENGTH, strength, &e);
     if ((key & 3) == 2) ucol_setAttribute(c, UCOL_CASE_LEVEL, UCOL_ON, &e);
@@ -1067,6 +1078,36 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     return c;
 }
 
+/* Fold half-width katakana/Hangul and full-width katakana -> canonical form so Windows' kana/width tie-breakers
+ * (katakana < hiragana, half-width < full-width) win over ICU's reversed tertiary weights. */
+inline WCHAR fold_hw_hangul(WCHAR c)
+{
+    if (c == 0xFFA0) return 0x3164;
+    if (c >= 0xFFA1 && c <= 0xFFBE) return (WCHAR)(c - 0xFFA1 + 0x3131);
+    if (c >= 0xFFC2 && c <= 0xFFC7) return (WCHAR)(c - 0xFFC2 + 0x314F);
+    if (c >= 0xFFCA && c <= 0xFFCF) return (WCHAR)(c - 0xFFCA + 0x3155);
+    if (c >= 0xFFD2 && c <= 0xFFD7) return (WCHAR)(c - 0xFFD2 + 0x315B);
+    if (c >= 0xFFDA && c <= 0xFFDC) return (WCHAR)(c - 0xFFDA + 0x3161);
+    return c;
+}
+inline WCHAR fold_hw_kana(WCHAR c)
+{
+    if (c < 0xFF66 || c > 0xFF9D) return c;
+    static const WCHAR hwk[56] = {
+        0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5,
+        0x30E7, 0x30C3, 0x30FC, 0x30A2, 0x30A4, 0x30A6, 0x30A8, 0x30AA,
+        0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9,
+        0x30BB, 0x30BD, 0x30BF, 0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CA,
+        0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8,
+        0x30DB, 0x30DE, 0x30DF, 0x30E0, 0x30E1, 0x30E2, 0x30E4, 0x30E6,
+        0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F3
+    };
+    return hwk[c - 0xFF66];
+}
+inline bool is_kana_or_hw_cjk(WCHAR c)
+{
+    return (c >= 0x3041 && c <= 0x3096) || (c >= 0xFF66 && c <= 0xFF9D) || (c >= 0xFFA0 && c <= 0xFFDC);
+}
 /* NORM_IGNOREWIDTH / NORM_IGNOREKANATYPE folding where ICU's strength keeps them apart */
 bool needs_fold(DWORD flags) { return (flags & (NORM_IGNOREWIDTH | NORM_IGNOREKANATYPE)) && !(coll_key(flags) & 3); }
 WCHAR fold_char(DWORD flags, WCHAR c)
@@ -1077,20 +1118,16 @@ WCHAR fold_char(DWORD flags, WCHAR c)
         else if (c >= 0xFFE0 && c <= 0xFFE6) {
             static const WCHAR ffe[7] = { 0x00A2, 0x00A3, 0x00AC, 0x00AF, 0x00A6, 0x00A5, 0x20A9 };
             c = ffe[c - 0xFFE0];
-        } else if (c >= 0xFF66 && c <= 0xFF9D) {
-            static const WCHAR hwk[56] = {
-                0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5,
-                0x30E7, 0x30C3, 0x30FC, 0x30A2, 0x30A4, 0x30A6, 0x30A8, 0x30AA,
-                0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9,
-                0x30BB, 0x30BD, 0x30BF, 0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CA,
-                0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8,
-                0x30DB, 0x30DE, 0x30DF, 0x30E0, 0x30E1, 0x30E2, 0x30E4, 0x30E6,
-                0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F3
-            };
-            c = hwk[c - 0xFF66];
+        } else {
+            c = fold_hw_kana(c);
+            c = fold_hw_hangul(c);
         }
+    } else {
+        c = fold_hw_kana(c);
+        c = fold_hw_hangul(c);
     }
-    if ((flags & NORM_IGNOREKANATYPE) && c >= 0x30A1 && c <= 0x30F6) c = (WCHAR)(c - 0x60);
+    /* Map hiragana -> katakana (keeping small katakana 0x31F0..0x31FF < full katakana in ICU). */
+    if (c >= 0x3041 && c <= 0x3096) c = (WCHAR)(c + 0x60);
     return c;
 }
 
@@ -1112,18 +1149,23 @@ struct specials {
     }
     /* control char tie-breaker (C0/C1 ignored by ICU primary/secondary/tertiary): non-zero bytes ordered by codepoint */
     void add_ctrl(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add(6); add((BYTE)((c >> 4) + 1)); add((BYTE)((c & 0xF) + 1)); }
-    /* a kept character's width (2: the usual one, left out at the end) */
+    /* a kept character's extra weight (2: the usual one, left out at the end) */
     void add_width(int pos, BYTE w) { if (w == 2) return; while (n < pos) add(2); add(w); }
     int cmp(const specials &o) const { int m = std::min(n, o.n), d = memcmp(data(), o.data(), (size_t)m); return d ? d : n - o.n; }
 };
-/* Full-width forms and the kinds of kana, which Windows keeps apart (sortdefault.nls: half-width < full-width, katakana < hiragana)
- * unless NORM_IGNOREWIDTH / NORM_IGNOREKANATYPE is given, while ICU drops them with the case */
+/* Kana type (katakana < hiragana, priority over width) and width (half-width < full-width) per sortdefault.nls. */
+BYTE kana_of(DWORD flags, WCHAR c)
+{
+    if (flags & NORM_IGNOREKANATYPE) return 2;
+    return (c >= 0x3041 && c <= 0x3096) ? 3 : 2;
+}
 BYTE width_of(DWORD flags, WCHAR c)
 {
-    if (c < 0x3000) return 2;
-    bool hira = c >= 0x3041 && c <= 0x3096;
-    bool wide = hira || c <= 0x3002 || c == 0x300C || c == 0x300D || (c >= 0x30A1 && c <= 0x30FC) || (c >= 0xFF01 && c <= 0xFF5E) || (c >= 0xFFE0 && c <= 0xFFE6);
-    return (BYTE)(2 + (wide && !(flags & NORM_IGNOREWIDTH) ? 1 : 0) + (hira && !(flags & NORM_IGNOREKANATYPE) ? 2 : 0));
+    if (c < 0x3000 || (flags & NORM_IGNOREWIDTH)) return 2;
+    bool wide = (c <= 0x3002) || c == 0x300C || c == 0x300D || (c >= 0x3041 && c <= 0x3096) ||
+                (c >= 0x30A1 && c <= 0x30FC) || (c >= 0x3131 && c <= 0x3164) ||
+                (c >= 0xFF01 && c <= 0xFF5E) || (c >= 0xFFE0 && c <= 0xFFE6);
+    return wide ? 3 : 2;
 }
 /* NORM_IGNOREWIDTH: a Latin ligature is its letters (Win11 26100: U+FB01 == "fi"); nullptr for any other character */
 const char16_t *width_ligature(DWORD flags, WCHAR c)
@@ -1131,17 +1173,20 @@ const char16_t *width_ligature(DWORD flags, WCHAR c)
     static const char16_t lig[7][4] = { u"ff", u"fi", u"fl", u"ffi", u"ffl", u"\u017Ft", u"st" };
     return (flags & NORM_IGNOREWIDTH) && c >= 0xFB00 && c <= 0xFB06 ? lig[c - 0xFB00] : nullptr;
 }
-/* width: those; sp: the word sort's characters */
-void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, specials &sp)
+/* kana: katakana < hiragana; width: half-width < full-width; sp: word-sort & ctrl specials */
+void collect_specials(DWORD flags, const WCHAR *s, int n, specials &kana, specials &width, specials &sp)
 {
-    bool word = word_sort(flags), widths = !(flags & NORM_IGNOREWIDTH) || !(flags & NORM_IGNOREKANATYPE), fold = needs_fold(flags);
+    bool word = word_sort(flags), ign_sym = (flags & NORM_IGNORESYMBOLS) != 0, fold = needs_fold(flags);
+    bool want_kana = !(flags & NORM_IGNOREKANATYPE), want_width = !(flags & NORM_IGNOREWIDTH);
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
-        WCHAR c = fold ? fold_char(flags, s[i]) : s[i];
+        WCHAR orig = s[i];
+        WCHAR c = fold ? fold_char(flags, orig) : orig;
         if (word && is_special(c)) { sp.add_char(kept, c, (flags & NORM_IGNOREWIDTH) != 0); continue; }
-        if (is_ctrl_tie(c)) { sp.add_ctrl(kept, c); continue; }
-        if (widths) width.add_width(kept, width_of(flags, c));
-        const char16_t *lig = fold ? width_ligature(flags, c) : nullptr;
+        if (!ign_sym && is_ctrl_tie(orig)) { sp.add_ctrl(kept, orig); continue; }
+        if (want_kana) kana.add_width(kept, kana_of(flags, orig));
+        if (want_width) width.add_width(kept, width_of(flags, orig));
+        const char16_t *lig = fold ? width_ligature(flags, orig) : nullptr;
         kept += lig ? (lig[2] ? 3 : 2) : 1;   /* positions in the folded text prepare() hands the collator */
     }
 }
@@ -1159,20 +1204,22 @@ struct prepared {
 void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
 {
     bool fold = needs_fold(flags), strip = word_sort(flags) && !native_ws, any = fold;
-    if (strip && !any) for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (is_special(s[i])) { any = true; break; }
+    if (!any) {
+        for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
+            if ((strip && is_special(s[i])) || is_kana_or_hw_cjk(s[i])) { any = true; break; }
+        }
+    }
     if (!any) { p.s = s; p.n = n; return; }
     if (n < 0) n = (int)tt_wcslen(s);
     size_t cap = (size_t)n * (fold && (flags & NORM_IGNOREWIDTH) ? 3 : 1);   /* a ligature becomes up to 3 letters */
     WCHAR *out = cap <= 256 ? p.sbuf : (p.heap.resize(cap), p.heap.data());
     int o = 0;
     for (int i = 0; i < n; i++) {
-        WCHAR c = fold ? fold_char(flags, s[i]) : s[i];
+        WCHAR orig = s[i];
+        WCHAR c = fold_char(fold ? flags : 0, orig);
         if (strip && is_special(c)) continue;
         if (fold) {
-            /* the kind of kana is left to the width weights (katakana first, as Windows), not ICU's tertiary order
-             * (Win11 26100: U+30AB < U+304B with NORM_IGNOREWIDTH) */
-            if (c >= 0x30A1 && c <= 0x30F6) c = (WCHAR)(c - 0x60);
-            if (const char16_t *lig = width_ligature(flags, c)) {
+            if (const char16_t *lig = width_ligature(flags, orig)) {
                 for (; *lig; lig++) out[o++] = (WCHAR)*lig;
                 continue;
             }
@@ -1291,7 +1338,7 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
             UCollator *c = collator(l, flags, &native);
             if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
             UCollationResult r;
-            if (native && !needs_fold(flags)) r = ucol_strcoll(c, U(a), m, U(b), m);
+            if (native && !needs_fold(flags) && plain(a, m) && plain(b, m)) r = ucol_strcoll(c, U(a), m, U(b), m);
             else {
                 prepared pa, pb;
                 prepare(flags, native, a, m, pa);
@@ -1312,8 +1359,9 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
     bool native;
     UCollator *c = collator(l, flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bool both_plain = plain(a, la) && plain(b, lb);
     UCollationResult r;
-    if (native && !needs_fold(flags)) r = ucol_strcoll(c, U(a), la, U(b), lb);
+    if (native && !needs_fold(flags) && both_plain) r = ucol_strcoll(c, U(a), la, U(b), lb);
     else {
         prepared pa, pb;
         prepare(flags, native, a, la, pa);
@@ -1333,11 +1381,12 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
             if (i - ia != j - jb) { r = (i - ia) > (j - jb) ? UCOL_LESS : UCOL_GREATER; break; }
         }
     }
-    if (r == UCOL_EQUAL && !(plain(a, la) && plain(b, lb))) {
-        specials wa, wb, sa, sb;
-        collect_specials(flags, a, la, wa, sa);
-        collect_specials(flags, b, lb, wb, sb);
-        int d = wa.cmp(wb);
+    if (r == UCOL_EQUAL && !both_plain) {
+        specials ka, kb, wa, wb, sa, sb;
+        collect_specials(flags, a, la, ka, wa, sa);
+        collect_specials(flags, b, lb, kb, wb, sb);
+        int d = ka.cmp(kb);
+        if (!d) d = wa.cmp(wb);
         if (!d) d = sa.cmp(sb);
         r = d < 0 ? UCOL_LESS : d > 0 ? UCOL_GREATER : UCOL_EQUAL;
     }
@@ -1385,22 +1434,25 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     prepared p;
     prepare(eff_flags, native, s, len, p);
-    specials w, sp;
-    collect_specials(eff_flags, s, len, w, sp);
+    specials ka, w, sp;
+    collect_specials(eff_flags, s, len, ka, w, sp);
     uint8_t kbuf[512];
     int32_t kn = ucol_getSortKey(c, U(p.s), p.n, kbuf, sizeof kbuf);
     std::vector<uint8_t> big;
     const uint8_t *k = kbuf;
     if (kn > (int32_t)sizeof kbuf) { big.resize((size_t)kn); ucol_getSortKey(c, U(p.s), p.n, big.data(), kn); k = big.data(); }
-    /* ICU's key, then 1 and widths, then 1 and word-sort specials (whenever sp.n, write both 1s so sp never reads as widths) */
-    int need = kn + (w.n || sp.n ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
+    /* ICU's key, then 1+kana, 1+widths, 1+word-sort specials (emit earlier 1s so later tiers never shift levels). */
+    bool has_w = w.n || sp.n;
+    bool has_k = ka.n || has_w;
+    int need = kn + (has_k ? ka.n + 1 : 0) + (has_w ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
     if (!outlen) return need;
     if (outlen < need) {
         /* Win11 fills the short buffer with the prefix of the sort key capped by a 0x01 sentinel. */
         std::vector<BYTE> full((size_t)need);
         memcpy(full.data(), k, (size_t)kn);
         BYTE *fo = full.data() + kn - 1;
-        if (w.n || sp.n) { *fo++ = 1; if (w.n) { memcpy(fo, w.data(), (size_t)w.n); fo += w.n; } }
+        if (has_k) { *fo++ = 1; if (ka.n) { memcpy(fo, ka.data(), (size_t)ka.n); fo += ka.n; } }
+        if (has_w) { *fo++ = 1; if (w.n) { memcpy(fo, w.data(), (size_t)w.n); fo += w.n; } }
         if (sp.n) { *fo++ = 1; memcpy(fo, sp.data(), (size_t)sp.n); fo += sp.n; }
         *fo = 0;
         if (outlen > 1) memcpy(out, full.data(), (size_t)(outlen - 1));
@@ -1410,7 +1462,8 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     }
     memcpy(out, k, (size_t)kn);
     BYTE *o = out + kn - 1;
-    if (w.n || sp.n) { *o++ = 1; if (w.n) { memcpy(o, w.data(), (size_t)w.n); o += w.n; } }
+    if (has_k) { *o++ = 1; if (ka.n) { memcpy(o, ka.data(), (size_t)ka.n); o += ka.n; } }
+    if (has_w) { *o++ = 1; if (w.n) { memcpy(o, w.data(), (size_t)w.n); o += w.n; } }
     if (sp.n) { *o++ = 1; memcpy(o, sp.data(), (size_t)sp.n); o += sp.n; }
     *o = 0;
     return need;
@@ -1849,8 +1902,11 @@ static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
     if (!wn) return 0;
     std::vector<WCHAR> w((size_t)wn);
     tt_nls_info(l, type, w.data(), wn);
+    unsigned cp = locale_acp(l, type);
+    if (tt_cp_resolve(cp) != 65001)
+        for (WCHAR &c : w) if (c == 0x202F) c = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
     char tmp[1024];
-    int an = tt_utf16_to_mb(locale_acp(l, type), w.data(), wn, tmp, sizeof tmp);
+    int an = tt_utf16_to_mb(cp, w.data(), wn, tmp, sizeof tmp);
     if (an <= 0) return 0;
     if (!n) return an;
     if (n < an) {

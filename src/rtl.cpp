@@ -1385,6 +1385,15 @@ extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
 int narrow_result(const WCHAR *w, int wn, char *out, int n, unsigned cp)
 {
     if (!wn) return 0;
+    std::vector<WCHAR> nbsp;
+    if (tt_cp_resolve(cp) != 65001) {
+        for (int i = 0; i < wn; i++) if (w[i] == 0x202F) {
+            nbsp.assign(w, w + wn);
+            for (WCHAR &c : nbsp) if (c == 0x202F) c = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
+            w = nbsp.data();
+            break;
+        }
+    }
     int an = tt_utf16_to_mb(cp, w, wn, nullptr, 0);
     if (an <= 0) return 0;
     if (!n) return an;
