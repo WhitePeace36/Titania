@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -237,6 +238,98 @@ static void test_write_watch_recv(void)
     CloseHandle(uov.hEvent);
     closesocket(us);
     closesocket(uc);
+
+    /* 6. Unwritable (PAGE_READONLY) MEM_WRITE_WATCH page must fail WSAEFAULT WITHOUT consuming
+     *    queued TCP bytes (subsequent recv into a writable page must still read the intact payload). */
+    DWORD old_prot = 0;
+    CHECK(VirtualProtect(base + 0x5000, 0x1000, PAGE_READONLY, &old_prot), "VirtualProtect PAGE_READONLY");
+    cnt = 64;
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0, "reset before RO recv");
+
+    CHECK(send(src, "keepdata", 8, 0) == 8, "send keepdata");
+    Sleep(20);
+    int rro = recv(dst, base + 0x5000, 8, 0);
+    CHECK(rro == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT,
+          "recv into PAGE_READONLY watched page expected WSAEFAULT, got rc=%d err=%d", rro, WSAGetLastError());
+    WSABUF robuf = { 8, base + 0x5000 };
+    DWORD rflags = 0, rgot = 0;
+    int wro = WSARecv(dst, &robuf, 1, &rgot, &rflags, NULL, NULL);
+    CHECK(wro == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT,
+          "WSARecv into PAGE_READONLY watched page expected WSAEFAULT, got rc=%d err=%d", wro, WSAGetLastError());
+    CHECK(recv(dst, base + 0x6000, 8, 0) == 8 && memcmp(base + 0x6000, "keepdata", 8) == 0,
+          "queued TCP payload must remain intact after WSAEFAULT");
+    cnt = 64;
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+          "post-RO-fault intact recv dirty cnt=%Iu", cnt);
+    CHECK(VirtualProtect(base + 0x5000, 0x1000, PAGE_READWRITE, &old_prot), "restore PAGE_READWRITE");
+
+    /* 7. Idle overlapped WSARecv with a >4 KiB (64 KiB) clean MEM_WRITE_WATCH buffer must return
+     *    WSA_IO_PENDING cleanly (poll EAGAIN fast path) and complete without dirtying pages. */
+    WSAOVERLAPPED lov;
+    memset(&lov, 0, sizeof(lov));
+    lov.hEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    WSABUF lbuf = { (ULONG)sz, base };
+    flags = 0;
+    rc = WSARecv(dst, &lbuf, 1, NULL, &flags, &lov, NULL);
+    CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING,
+          "large idle WSARecv pending rc=%d err=%d", rc, WSAGetLastError());
+    CHECK(send(src, "largebuf", 8, 0) == 8, "send largebuf");
+    CHECK(GetOverlappedResult((HANDLE)dst, &lov, &got, TRUE) && got == 8, "large GetOverlappedResult");
+    CHECK(memcmp(base, "largebuf", 8) == 0, "largebuf data mismatch");
+    cnt = 64;
+    CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+          "large WSARecv dirty cnt=%Iu", cnt);
+    CloseHandle(lov.hEvent);
+
+    /* 8. AcceptEx (initial payload + local/remote addr blocks via put_addr_block) into clean
+     *    MEM_WRITE_WATCH memory must leave the buffer pages clean in GetWriteWatch. */
+    SOCKET al = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET aa = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET ac = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in ala = {0};
+    int alal = sizeof(ala);
+    ala.sin_family = AF_INET;
+    ala.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(al, (struct sockaddr *)&ala, sizeof(ala)) == 0 && listen(al, 4) == 0, "AcceptEx listen");
+    CHECK(getsockname(al, (struct sockaddr *)&ala, &alal) == 0, "AcceptEx getsockname");
+
+    GUID g_accex = WSAID_ACCEPTEX;
+    GUID g_getaddrs = WSAID_GETACCEPTEXSOCKADDRS;
+    LPFN_ACCEPTEX pAcceptEx = NULL;
+    LPFN_GETACCEPTEXSOCKADDRS pGetAddrs = NULL;
+    DWORD cb = 0;
+    CHECK(WSAIoctl(al, SIO_GET_EXTENSION_FUNCTION_POINTER, &g_accex, sizeof(g_accex),
+                   &pAcceptEx, sizeof(pAcceptEx), &cb, NULL, NULL) == 0 && pAcceptEx != NULL, "get AcceptEx");
+    CHECK(WSAIoctl(al, SIO_GET_EXTENSION_FUNCTION_POINTER, &g_getaddrs, sizeof(g_getaddrs),
+                   &pGetAddrs, sizeof(pGetAddrs), &cb, NULL, NULL) == 0 && pGetAddrs != NULL, "get GetAcceptExSockaddrs");
+
+    if (pAcceptEx && pGetAddrs) {
+        const DWORD addr_sz = sizeof(struct sockaddr_in) + 16;
+        WSAOVERLAPPED aov;
+        memset(&aov, 0, sizeof(aov));
+        aov.hEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+        DWORD a_recv = 0;
+        BOOL aok = pAcceptEx(al, aa, base, 16, addr_sz, addr_sz, &a_recv, &aov);
+        CHECK(!aok && WSAGetLastError() == WSA_IO_PENDING, "AcceptEx pending ok=%d err=%d", aok, WSAGetLastError());
+        CHECK(connect(ac, (struct sockaddr *)&ala, sizeof(ala)) == 0, "AcceptEx client connect");
+        CHECK(send(ac, "acceptex_hi!", 12, 0) == 12, "AcceptEx client send");
+        CHECK(GetOverlappedResult((HANDLE)al, &aov, &got, TRUE) && got == 12,
+              "AcceptEx GetOverlappedResult got=%lu err=%lu", got, GetLastError());
+        CHECK(memcmp(base, "acceptex_hi!", 12) == 0, "AcceptEx payload mismatch");
+        struct sockaddr *loc_sa = NULL, *rem_sa = NULL;
+        int loc_len = 0, rem_len = 0;
+        pGetAddrs(base, 16, addr_sz, addr_sz, &loc_sa, &loc_len, &rem_sa, &rem_len);
+        CHECK(loc_sa && loc_len == (int)sizeof(struct sockaddr_in) && loc_sa->sa_family == AF_INET, "AcceptEx local addr");
+        CHECK(rem_sa && rem_len == (int)sizeof(struct sockaddr_in) && rem_sa->sa_family == AF_INET, "AcceptEx remote addr");
+        cnt = 64;
+        CHECK(GetWriteWatch(WRITE_WATCH_FLAG_RESET, base, sz, pages, &cnt, &gran) == 0 && cnt == 0,
+              "AcceptEx dirty cnt=%Iu", cnt);
+        CloseHandle(aov.hEvent);
+    }
+    closesocket(ac);
+    closesocket(aa);
+    closesocket(al);
+
     closesocket(src);
     closesocket(dst);
     VirtualFree(base, 0, MEM_FREE);

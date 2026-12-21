@@ -17,9 +17,37 @@
 #include "nt_io.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
+extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
 extern size_t tt_write_watch_count;                    /* writewatch.cpp */
 extern bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n);
 extern bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len);
+
+/* Verify writability page-by-page without touching MEM_WRITE_WATCH pages so we never consume
+ * queued socket bytes into a bounce buffer before discovering a PAGE_READONLY/unmapped guest page. */
+static bool ww_range_writable(const void *p, size_t len)
+{
+    if (!len) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, end = a + (len - 1);
+    if (end < a) return false;
+    for (;;) {
+        int prot = tt_vm_program_prot((const void *)a);
+        if (prot >= 0) {
+            if (!(prot & 0xCC) || (prot & 0x100)) return false;
+        } else {
+            if (!tt_ws2::user_writable((void *)a, 1)) return false;
+        }
+        uintptr_t next = (a | 4095) + 1;
+        if (!next || next > end) return true;
+        a = next;
+    }
+}
+bool tt_ws2::user_writable_noww(const void *p, size_t n)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1))
+        return user_writable((void *)p, n);
+    return ww_range_writable(p, n);
+}
 
 static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags)
 {
@@ -39,12 +67,26 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
         do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
         return r;
     }
+    size_t check_rem = total;
+    for (size_t i = 0; i < m->msg_iovlen && check_rem > 0; i++) {
+        size_t chunk = std::min(check_rem, m->msg_iov[i].iov_len);
+        if (!chunk) continue;
+        if (!ww_range_writable(m->msg_iov[i].iov_base, chunk)) { errno = EFAULT; return -1; }
+        check_rem -= chunk;
+    }
     char stk[4096];
-    std::vector<char> heap;
+    if (total > sizeof stk && (flags & MSG_DONTWAIT)) {
+        pollfd pf = { fd, (short)(POLLIN | ((flags & MSG_OOB) ? POLLPRI : 0)), 0 };
+        int pr;
+        do pr = poll(&pf, 1, 0); while (pr < 0 && errno == EINTR);
+        if (pr == 0) { errno = EAGAIN; return -1; }
+    }
+    struct FreeGuard { char *p; ~FreeGuard() { free(p); } } fg{ nullptr };
     char *buf = stk;
     if (total > sizeof stk) {
-        heap.resize(total);
-        buf = heap.data();
+        buf = (char *)malloc(total);
+        if (!buf) { errno = ENOMEM; return -1; }
+        fg.p = buf;
     }
     msghdr bm = *m;
     iovec biov = { buf, total };
@@ -62,7 +104,7 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
         size_t chunk = std::min(rem, m->msg_iov[i].iov_len);
         if (!chunk) continue;
         if (!tt_write_watch_copy_no_trigger(m->msg_iov[i].iov_base, buf + off, chunk)) {
-            errno = EFAULT;
+            if (!errno) errno = EFAULT;
             return -1;
         }
         off += chunk;
@@ -850,6 +892,16 @@ int tt_ws2::update_interest(tt_sock *s)
 static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, socklen_t l, const std::string *un_own = nullptr)
 {
     if (space < 4) return;
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        int cap = (int)std::min<DWORD>(space - 4, (DWORD)sizeof(sockaddr_storage));
+        char tmp[4 + sizeof(sockaddr_storage)];
+        int wl = cap;
+        addr_out(a, l, tmp + 4, &wl, un_own);
+        memcpy(tmp, &wl, 4);
+        size_t written = (wl > 0) ? (size_t)std::min(wl, cap) : 0;
+        tt_write_watch_copy_no_trigger(p, tmp, 4 + written);
+        return;
+    }
     int wl = (int)space - 4;
     addr_out(a, l, p + 4, &wl, un_own);
     tt_poke_copy(p, &wl, 4);   /* GetAcceptExSockaddrs reads the length back */

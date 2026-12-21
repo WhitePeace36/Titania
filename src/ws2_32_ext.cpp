@@ -36,9 +36,9 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     if (!rmlen) { set_wsa(WSAEFAULT); return FALSE; }   /* Windows takes any local size and any remote size but 0; an address that does not fit is cut */
     uint64_t total = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
     if (total > UINT32_MAX || total > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)total < (uintptr_t)buf ||
-        (rlen && !user_writable(buf, rlen)) ||
-        (llen && !user_writable((char *)buf + rlen, llen)) ||
-        !user_writable((char *)buf + rlen + llen, rmlen)) {
+        (rlen && !user_writable_noww(buf, rlen)) ||
+        (llen && !user_writable_noww((char *)buf + rlen, llen)) ||
+        !user_writable_noww((char *)buf + rlen + llen, rmlen)) {
         set_wsa(WSAEFAULT); return FALSE;
     }
     pthread_mutex_lock(&a.s->m);

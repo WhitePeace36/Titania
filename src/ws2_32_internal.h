@@ -396,6 +396,7 @@ void udp_recverr(int fd, int family, bool on);
 int update_interest(tt_sock *s);   /* 0, or the host error arming failed with (arm_failed_locked) */
 bool user_readable(const void *p, size_t n);
 bool user_writable(void *p, size_t n);
+bool user_writable_noww(const void *p, size_t n);
 bool bufs_ok(const WSABUF *b, DWORD n, const tt_sock *s);
 /* Linux takes IOV_MAX (1024) iovecs per call, Windows any number: a stream transfer offers the first 1024 and goes on
  * with the rest as after any short transfer (bug: WSASend with 1025 buffers failed with WSAENOBUFS; Go's net.Buffers) */
