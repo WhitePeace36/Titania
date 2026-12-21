@@ -1145,7 +1145,7 @@ int b_rd(const ws &rest, const IO &io)
     for (const ws &a : dirs) {
         /* one full path for every step; nothing but blanks and dots ("%UNSET%", " ", "...") would be the current directory */
         ws d = a == u"." || a == u".." || a.find_first_not_of(u" .") != ws::npos ? full_path(a) : ws();
-        if (!is_dir(d)) { fail(io, exists(d) ? u"The directory name is invalid.\n" : u"The system cannot find the file specified.\n"); rc = 2; continue; }
+        if (!is_dir(d)) { bool ex = exists(d); fail(io, ex ? u"The directory name is invalid.\n" : u"The system cannot find the file specified.\n"); rc = ex ? 267 : 2; continue; }
         if (s) {
             if (!q && !confirm(io, a + u", Are you sure (Y/N)? ")) continue;
             bool link = attrs(d) & 0x400;   /* rd /s on a directory symlink: the link only, as Windows */
@@ -1657,7 +1657,8 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
         if (name == u"chcp") return b_chcp(rest, io);
         if (name == u"call") return b_call(rest, io);
         if (name == u"ver") { say(io, u"\n" + version_text() + u"\n"); return 0; }
-        if (name == u"cls" || name == u"color" || name == u"verify" || name == u"break") return 0;
+        if (name == u"cls") { DWORD cm = 0; if (!GetConsoleMode_()(io.out, &cm)) say(io, u"\f"); return 0; }
+        if (name == u"color" || name == u"verify" || name == u"break") return 0;
         if (name == u"title") { ws t = trim(rest); SetConsoleTitleW_()(W(t)); return 0; }
         if (name == u"vol") { say(io, u" Volume in drive " + cwd().substr(0, 1) + u" has no label.\n"); return 0; }
         if (name == u"pause") {

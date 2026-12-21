@@ -2287,6 +2287,7 @@ class NetCfgImpl final : public tt::Com<NetCfgImpl, INetCfg_> {
             std::u16string holder_copy;
             {
                 tt::ScopedLock lk(owner_->mu_);
+                if (owner_->initialized_) return NETCFG_E_ALREADY_INIT_;
                 if (owner_->write_locked_) {
                     already = true;
                     holder_copy = owner_->lock_desc_;

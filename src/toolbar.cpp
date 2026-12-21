@@ -193,7 +193,7 @@ SIZE measure(toolbar *t, SIZE str, bool has_bitmap, bool valid)
     if (tb_style(t) & TBSTYLE_LIST) {
         s.cy = std::max(has_bitmap ? t->bmp_h : 0, (int)str.cy);
         s.cy += valid ? (has_bitmap ? DEFPAD_CY : LISTPAD_CY) : t->pad.cy;
-        s.cx = 2 * t->pad.cx + t->bmp_w + t->list_gap + (int)str.cx;
+        s.cx = t->bmp_w + t->pad.cx + t->list_gap + std::max(t->bmp_w, (int)str.cx + t->pad.cx);
     } else if (has_bitmap) {
         s.cy = t->bmp_h + t->pad.cy;
         if (str.cy > 0) s.cy += 1 + str.cy;

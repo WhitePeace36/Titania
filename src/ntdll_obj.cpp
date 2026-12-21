@@ -787,6 +787,7 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == 'R') return u"TmRm";
         if (custom_kind == 'E') return u"TmEn";
         if (custom_kind == 0x52545831) return u"RegistryTransaction";
+        if (custom_kind == 0x4B4D5453 /* TT_KMT_NT_KIND */) return u"DxgkSharedResource";
         return u"Object";
     default: return u"Object";
     }
@@ -1052,7 +1053,18 @@ static std::vector<ns_entry> dir_entries(int dir)
             bool is_global = name.size() > 7 && !name.compare(0, 7, "Global\\");
             if (is_global != want_global) continue;
             std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
-            if (!nm.empty() && nm.find(DIR_SEP) == nm.npos) out.push_back({ std::move(nm), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });   /* (a link seen this way has no known target: not followed) */
+            if (!nm.empty() && nm.find(DIR_SEP) == nm.npos) {
+                const char16_t *tname = obj_type_u16(std::get<1>(ent), std::get<2>(ent));
+                if (std::get<1>(ent) == TT_OBJ_CUSTOM && std::get<2>(ent) == 0x4B4D5453) {
+                    if (tt_object *ko = tt_named_lookup(name.c_str())) {
+                        void *res = nullptr;
+                        if (ko->u.custom.data) memcpy(&res, ko->u.custom.data, sizeof res);
+                        tname = res ? u"DxgkSharedResource" : u"DxgkSharedSyncObject";
+                        tt_object_release(ko);
+                    }
+                }
+                out.push_back({ std::move(nm), tname, {}, -99 });   /* (a link seen this way has no known target: not followed) */
+            }
         }
         break;
     }
@@ -1066,8 +1078,18 @@ static std::vector<ns_entry> dir_entries(int dir)
             bool is_global = name.size() > 7 && !name.compare(0, 7, "Global\\");
             if (is_global != (root != DIR_BNO_SESS1)) continue;
             std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
-            if (nm.size() > path.size() && !nm.compare(0, path.size(), path) && nm.find(DIR_SEP, path.size()) == nm.npos)
-                out.push_back({ nm.substr(path.size()), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });
+            if (nm.size() > path.size() && !nm.compare(0, path.size(), path) && nm.find(DIR_SEP, path.size()) == nm.npos) {
+                const char16_t *tname = obj_type_u16(std::get<1>(ent), std::get<2>(ent));
+                if (std::get<1>(ent) == TT_OBJ_CUSTOM && std::get<2>(ent) == 0x4B4D5453) {
+                    if (tt_object *ko = tt_named_lookup(name.c_str())) {
+                        void *res = nullptr;
+                        if (ko->u.custom.data) memcpy(&res, ko->u.custom.data, sizeof res);
+                        tname = res ? u"DxgkSharedResource" : u"DxgkSharedSyncObject";
+                        tt_object_release(ko);
+                    }
+                }
+                out.push_back({ nm.substr(path.size()), tname, {}, -99 });
+            }
         }
         break;
     }

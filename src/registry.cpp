@@ -31,6 +31,7 @@
 #include "util/rwlock.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
+#include "iphlpapi_shared.h"
 #include "display.h"
 #include "skeleton.h"
 #include "nls.h"
@@ -2009,6 +2010,23 @@ void seed_volatile(Key *m)
     }
     Key *os_nx = walk(osldr, u"Elements\\25000020", true, nullptr, true, false);
     if (!has(os_nx, u"Element")) set_binary(os_nx, u"Element", &bcd_nx_alwayson, 8);
+    /* NetworkCards (HKLM\Software\Microsoft\Windows NT\CurrentVersion\NetworkCards): populated from live interfaces.
+     * Walk parent keys as non-volatile so Software\...\CurrentVersion never gets marked volatile (STATUS_CHILD_MUST_BE_VOLATILE). */
+    Key *nt_cv = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion", true, nullptr, false, false);
+    Key *nc = nt_cv ? walk(nt_cv, u"NetworkCards", true, nullptr, true, false) : nullptr;
+    if (nc) {
+        auto ifcs = tt_net::interfaces();
+        bool has_non_lo = false;
+        for (const auto &ifc : ifcs) if (ifc.iftype != 24) { has_non_lo = true; break; }
+        int idx = 1;
+        for (const auto &ifc : ifcs) {
+            if (has_non_lo && ifc.iftype == 24) continue;
+            char sub[16]; snprintf(sub, sizeof sub, "%d", idx++);
+            Key *ck = walk(nc, utf16(sub).c_str(), true, nullptr, true, false);
+            set_sz(ck, u"ServiceName", tt_net::guid_str(tt_net::guid_of(ifc.name)));
+            set_sz(ck, u"Description", ifc.desc.empty() ? "Ethernet Adapter" : ifc.desc);
+        }
+    }
     reg.loading = was;
 }
 /* volatile user environment (HKCU\Volatile Environment): built per session from user/prefix, never stored */

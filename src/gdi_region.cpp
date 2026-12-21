@@ -348,7 +348,7 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
 
 static int clip_type(gdi_dc *dc)
 {
-    pixman_region32_t c; gdi_clip_region(dc, &c);
+    pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     int t = region_type(&c);
     pixman_region32_fini(&c);
     return t;
@@ -484,7 +484,7 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
     if (!out || dc->type == G_METADC) return 0;
-    pixman_region32_t c; gdi_clip_region(dc, &c);
+    pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     int t = region_type(&c);
     pixman_box32_t *e = pixman_region32_extents(&c);
     if (t == 1) *out = { 0, 0, 0, 0 };
@@ -585,7 +585,7 @@ static WINAPI BOOL tt_PtVisible(HDC h, int x, int y)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return -1;
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
-    pixman_region32_t c; gdi_clip_region(dc, &c);
+    pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     BOOL in = pixman_region32_contains_point(&c, (int)rnd(dx) + dc->origin.x, (int)rnd(dy) + dc->origin.y, nullptr);
     pixman_region32_fini(&c);
     return in;
@@ -597,7 +597,7 @@ static WINAPI BOOL tt_RectVisible(HDC h, const RECT *lr)
     if (!dc) return FALSE;
     RECT d = gdi_rect_to_dev(dc, lr);
     pixman_box32_t b = { d.left + dc->origin.x, d.top + dc->origin.y, d.right + dc->origin.x, d.bottom + dc->origin.y };
-    pixman_region32_t c; gdi_clip_region(dc, &c);
+    pixman_region32_t c; gdi_clip_region(dc, &c, !dc->whole_window);
     BOOL in = b.x2 > b.x1 && b.y2 > b.y1 && pixman_region32_contains_rectangle(&c, &b) != PIXMAN_REGION_OUT;
     pixman_region32_fini(&c);
     return in;

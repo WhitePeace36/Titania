@@ -2220,6 +2220,17 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             tt_set_last_error(ERROR_INVALID_FUNCTION);
             return FALSE;
         }
+        extern bool tt_ndis_ioctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, ULONG *info_out);
+        NTSTATUS nst = 0; ULONG ninfo = 0;
+        if (f->type == TT_OBJ_FILE && tt_ndis_ioctl(f.get(), c, i, in, o, on, &nst, &ninfo)) {
+            if (!nst) {
+                if (r) *r = ninfo;
+                if (ov) tt_overlapped_complete(f.get(), ov, 0, ninfo, true);
+                return TRUE;
+            }
+            tt_set_last_nt_error(nst);
+            return FALSE;
+        }
     }
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */

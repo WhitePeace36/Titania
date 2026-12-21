@@ -495,7 +495,7 @@ const char *generic_for(int pitch)
  * Georgia), so text laid out for Windows fits. The first installed one wins. */
 const char *const metric_sans[] = { "Liberation Sans", "Arimo", nullptr }, *const metric_serif[] = { "Liberation Serif", "Tinos", nullptr },
     *const metric_mono[] = { "Liberation Mono", "Cousine", nullptr }, *const carlito[] = { "Carlito", nullptr },
-    *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
+    *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", "Carlito", "Liberation Sans", "DejaVu Sans", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
     *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr },
     *const metric_tahoma[] = { "Adwaita Sans", "Carlito", "DejaVu Sans", nullptr };
 const char *const *metric_family(const std::string &lface)   /* constant tables: no function-local statics to construct */
@@ -3307,6 +3307,20 @@ void build_enum_list(bool allow_unlock = false)
         if (!bp.empty()) {
             add("Marlett", "", "Regular", "Marlett", bp, bi, 400, false, false);
             enum_families[by_name["marlett"]].faces[0].symbol_only = true;
+        }
+    }
+    /* Segoe UI is the Windows 11 system UI font (SPI_GETNONCLIENTMETRICS); alias it in EnumFontFamilies when not installed. */
+    if (by_name.find("segoe ui") == by_name.end()) {
+        const enum_family *src_fam = nullptr;
+        for (const char *cand : { "selawik", "carlito", "liberation sans", "dejavu sans" }) {
+            auto it = by_name.find(cand);
+            if (it != by_name.end() && !enum_families[it->second].faces.empty()) { src_fam = &enum_families[it->second]; break; }
+        }
+        if (!src_fam) for (const enum_family &fam : enum_families) if (!fam.faces.empty()) { src_fam = &fam; break; }
+        if (src_fam) {
+            std::vector<enum_face> copy_faces = src_fam->faces;
+            for (const enum_face &ef : copy_faces)
+                add("Segoe UI", "", ef.style, ef.style == "Regular" ? "Segoe UI" : ("Segoe UI " + ef.style), ef.path, ef.index, ef.weight, ef.italic, false);
         }
     }
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });

@@ -9036,10 +9036,293 @@ public:
     HRESULT WINAPI GetItemsAsync(tt::IInspectable **op) override { if (!tt_probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
 };
 
+TT_GUID(IID_IPackageId_pm_,               0x1adb665e, 0x37c7, 0x4790, 0x99,0x80, 0xdd,0x7a,0xe7,0x4e,0x8b,0xb2);
+TT_GUID(IID_IPackage3_pm_,                0x5f738b61, 0xf86a, 0x4917, 0x93,0xd1, 0xf1,0xee,0x9d,0x3b,0x35,0xd9);
+TT_GUID(IID_IAppListEntry_pm_,            0xef00f07f, 0x2108, 0x490a, 0x87,0x7a, 0x8a,0x9f,0x17,0xc2,0x5f,0xad);
+TT_GUID(IID_IVectorView_AppListEntry_pm_, 0x920c8b92, 0xd5ef, 0x5899, 0x87,0x76, 0x2a,0xd9,0x7a,0xca,0x6e,0x1d);
+TT_GUID(IID_IAsyncOp_AppListEntries_pm_,  0xd3bcf8a0, 0x3538, 0x5dae, 0x98,0xd7, 0x1f,0x2a,0xb8,0x8c,0x3f,0x01);
+TT_GUID(IID_IUriRuntimeClass_pm_,         0x9e365e57, 0x48b2, 0x4160, 0x95,0x6f, 0xc7,0x38,0x51,0x20,0xbb,0xfc);
+
+struct PackageVersion_pm_ { uint16_t major, minor, build, revision; };
+
+struct IPackageId_pm_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Name(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Version(PackageVersion_pm_ *v) = 0;
+    virtual HRESULT WINAPI get_Architecture(int32_t *v) = 0;
+    virtual HRESULT WINAPI get_ResourceId(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Publisher(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_PublisherId(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_FullName(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_FamilyName(HSTRING *v) = 0;
+};
+
+struct IPackage3_pm_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Status(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_InstalledDate(int64_t *v) = 0;
+    virtual HRESULT WINAPI GetAppListEntriesAsync(IAsyncOperation_<tt::IInspectable *> **op) = 0;
+};
+
+struct IAppListEntry_pm_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_DisplayInfo(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI LaunchAsync(IAsyncOperation_<uint8_t> **op) = 0;
+};
+
+struct IUriRuntimeClass_pm_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_AbsoluteUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_DisplayUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Domain(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Extension(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Fragment(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Host(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Password(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Path(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Query(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) = 0;
+    virtual HRESULT WINAPI get_RawUri(HSTRING *v) = 0;
+};
+
+struct RegisteredPkgInfo {
+    std::u16string name;
+    std::u16string publisher;
+    std::u16string full_name;
+    std::u16string family_name;
+    std::u16string dir_path;
+    std::u16string dir_name;
+    std::u16string exe_path;
+    PackageVersion_pm_ version{ 1, 0, 0, 0 };
+};
+
+static pthread_mutex_t g_reg_pkgs_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<RegisteredPkgInfo> &reg_pkgs()
+{
+    static std::vector<RegisteredPkgInfo> v;
+    return v;
+}
+
+static bool u16_ieq_ascii(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static std::string xml_attr_val(const std::string &xml, const char *tag, const char *attr)
+{
+    size_t tp = xml.find(tag);
+    if (tp == std::string::npos) return {};
+    size_t te = xml.find('>', tp);
+    if (te == std::string::npos) return {};
+    std::string needle = std::string(attr) + "=\"";
+    size_t ap = xml.find(needle, tp);
+    if (ap == std::string::npos || ap >= te) return {};
+    ap += needle.size();
+    size_t ae = xml.find('"', ap);
+    if (ae == std::string::npos || ae >= te) return {};
+    return xml.substr(ap, ae - ap);
+}
+
+static bool parse_dev_manifest(const std::u16string &uri_raw, RegisteredPkgInfo *out)
+{
+    std::u16string p = uri_raw;
+    if (p.size() >= 7 && u16_ieq_ascii(p.substr(0, 7), u"file://")) p.erase(0, 7);
+    if (p.size() >= 3 && p[0] == u'/' && p[2] == u':') p.erase(0, 1);
+    for (char16_t &c : p) if (c == u'/') c = u'\\';
+    std::string u8p;
+    u8p.reserve(p.size());
+    for (char16_t c : p) {
+        if (c < 0x80) u8p.push_back((char)c);
+        else if (c < 0x800) { u8p.push_back((char)(0xC0 | (c >> 6))); u8p.push_back((char)(0x80 | (c & 0x3F))); }
+        else { u8p.push_back((char)(0xE0 | (c >> 12))); u8p.push_back((char)(0x80 | ((c >> 6) & 0x3F))); u8p.push_back((char)(0x80 | (c & 0x3F))); }
+    }
+    char *unix_path = tt_win_to_unix(u8p.c_str());
+    if (!unix_path) return false;
+    FILE *fp = fopen(unix_path, "rbe");
+    free(unix_path);
+    if (!fp) return false;
+    std::string xml;
+    char buf[4096];
+    size_t n;
+    while (xml.size() < (1u << 20) && (n = fread(buf, 1, sizeof buf, fp)) > 0) xml.append(buf, n);
+    fclose(fp);
+    std::string name = xml_attr_val(xml, "<Identity", "Name");
+    std::string pub = xml_attr_val(xml, "<Identity", "Publisher");
+    std::string ver = xml_attr_val(xml, "<Identity", "Version");
+    std::string exe = xml_attr_val(xml, "<Application", "Executable");
+    if (name.empty() || pub.empty()) return false;
+    auto to_u16 = [](const std::string &s) {
+        std::u16string r; r.reserve(s.size());
+        for (unsigned char c : s) r.push_back((char16_t)c);
+        return r;
+    };
+    out->name = to_u16(name);
+    out->publisher = to_u16(pub);
+    unsigned v0 = 1, v1 = 0, v2 = 0, v3 = 0;
+    sscanf(ver.c_str(), "%u.%u.%u.%u", &v0, &v1, &v2, &v3);
+    out->version = { (uint16_t)v0, (uint16_t)v1, (uint16_t)v2, (uint16_t)v3 };
+    if (ver.empty()) ver = "1.0.0.0";
+    out->family_name = out->name + u"_devmode";
+    out->full_name = out->name + u"_" + to_u16(ver) + u"_neutral__devmode";
+    size_t sl = p.find_last_of(u'\\');
+    out->dir_path = (sl != std::u16string::npos) ? p.substr(0, sl) : p;
+    size_t dsl = out->dir_path.find_last_of(u'\\');
+    out->dir_name = (dsl != std::u16string::npos) ? out->dir_path.substr(dsl + 1) : out->dir_path;
+    out->exe_path = exe.empty() ? std::u16string() : (out->dir_path + u"\\" + to_u16(exe));
+    return true;
+}
+
+class PackageIdImpl final : public IPackageId_pm_ {
+    LONG refs_ = 1;
+    RegisteredPkgInfo info_;
+    ~PackageIdImpl() = default;
+public:
+    explicit PackageIdImpl(RegisteredPkgInfo info) : info_(std::move(info)) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPackageId_pm_) {
+            AddRef(); *ppv = static_cast<IPackageId_pm_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPackageId_pm_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.ApplicationModel.PackageId", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Name(HSTRING *v) override { return make_hstring_u16_out(info_.name, v); }
+    HRESULT WINAPI get_Version(PackageVersion_pm_ *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = info_.version; return S_OK; }
+    HRESULT WINAPI get_Architecture(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 11 /* Neutral */; return S_OK; }
+    HRESULT WINAPI get_ResourceId(HSTRING *v) override { return make_hstring_out(u"", v); }
+    HRESULT WINAPI get_Publisher(HSTRING *v) override { return make_hstring_u16_out(info_.publisher, v); }
+    HRESULT WINAPI get_PublisherId(HSTRING *v) override { return make_hstring_out(u"devmode", v); }
+    HRESULT WINAPI get_FullName(HSTRING *v) override { return make_hstring_u16_out(info_.full_name, v); }
+    HRESULT WINAPI get_FamilyName(HSTRING *v) override { return make_hstring_u16_out(info_.family_name, v); }
+};
+
+class AppListEntryImpl final : public IAppListEntry_pm_ {
+    LONG refs_ = 1;
+    std::u16string exe_path_;
+    ~AppListEntryImpl() = default;
+public:
+    explicit AppListEntryImpl(std::u16string exe) : exe_path_(std::move(exe)) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAppListEntry_pm_) {
+            AddRef(); *ppv = static_cast<IAppListEntry_pm_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IAppListEntry_pm_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.ApplicationModel.Core.AppListEntry", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_DisplayInfo(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI LaunchAsync(IAsyncOperation_<uint8_t> **op) override
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        /* Packaged activation broker is unavailable in headless sessions (matches Win11 CI behavior). */
+        *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, 0, E_ACCESSDENIED_);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+class SingleAppListEntryView final : public IVectorView_<tt::IInspectable *> {
+    LONG refs_ = 1;
+    tt::IInspectable *item_;
+    ~SingleAppListEntryView() { if (item_) item_->Release(); }
+public:
+    explicit SingleAppListEntryView(tt::IInspectable *item) : item_(item) { if (item_) item_->AddRef(); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVectorView_AppListEntry_pm_) {
+            AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IVectorView_AppListEntry_pm_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVectorView", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetAt(uint32_t idx, tt::IInspectable **val) override
+    {
+        if (!tt_probe_out_ptr((void **)val)) return E_POINTER;
+        if (idx != 0 || !item_) return E_BOUNDS;
+        item_->AddRef();
+        *val = item_;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Size(uint32_t *val) override { if (!tt_probe_write_obj(val)) return E_POINTER; *val = item_ ? 1u : 0u; return S_OK; }
+    HRESULT WINAPI IndexOf(tt::IInspectable *v, uint32_t *idx, uint8_t *found) override
+    {
+        if (!tt_probe_write_obj(idx) || !tt_probe_write_obj(found)) return E_POINTER;
+        *idx = 0; *found = (item_ && v == item_) ? 1 : 0; return S_OK;
+    }
+    HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **items, uint32_t *actual) override
+    {
+        if (!tt_probe_write_obj(actual)) return E_POINTER;
+        *actual = 0;
+        if (start > 0 || cap == 0 || !item_) return S_OK;
+        size_t bytes = 0;
+        if (!items || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(items, bytes)) return E_POINTER;
+        item_->AddRef();
+        items[0] = item_;
+        *actual = 1;
+        return S_OK;
+    }
+};
+
 class PackageObjImpl final : public IPackage_pm_ {
     LONG refs_ = 1;
+    RegisteredPkgInfo info_;
+    struct Pkg3TearOff final : IPackage3_pm_ {
+        PackageObjImpl *outer;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI get_Status(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI get_InstalledDate(int64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+        HRESULT WINAPI GetAppListEntriesAsync(IAsyncOperation_<tt::IInspectable *> **op) override
+        {
+            if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+            auto *entry = new (std::nothrow) AppListEntryImpl(outer->info_.exe_path);
+            if (!entry) return E_OUTOFMEMORY;
+            auto *view = new (std::nothrow) SingleAppListEntryView(entry);
+            entry->Release();
+            if (!view) return E_OUTOFMEMORY;
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_AppListEntries_pm_, view, S_OK, true);
+            view->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
+    };
+    Pkg3TearOff pkg3_;
     ~PackageObjImpl() = default;
 public:
+    PackageObjImpl()
+    {
+        info_.name = u"TitaniaDefault";
+        info_.publisher = u"CN=Titania";
+        info_.family_name = u"TitaniaDefault_system";
+        info_.full_name = u"TitaniaDefault_1.0.0.0_neutral__system";
+        info_.dir_path = u"C:\\Windows\\System32";
+        info_.dir_name = u"System32";
+        pkg3_.outer = this;
+    }
+    explicit PackageObjImpl(RegisteredPkgInfo info) : info_(std::move(info)) { pkg3_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -9047,18 +9330,26 @@ public:
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPackage_pm_) {
             AddRef(); *ppv = static_cast<IPackage_pm_ *>(this); return S_OK;
         }
+        if (id == IID_IPackage3_pm_) {
+            AddRef(); *ppv = static_cast<IPackage3_pm_ *>(&pkg3_); return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPackage_pm_ }); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPackage_pm_, &IID_IPackage3_pm_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.ApplicationModel.Package", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Id(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI get_Id(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) PackageIdImpl(info_);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI get_InstalledLocation(IStorageFolder_pm_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        *v = new (std::nothrow) StorageFolderItemImpl(u"C:\\Windows\\System32", u"System32");
+        *v = new (std::nothrow) StorageFolderItemImpl(info_.dir_path, info_.dir_name);
         return *v ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_IsFramework(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
@@ -9195,10 +9486,7 @@ class PackageManagerImpl final : public IPackageManager_ {
         HRESULT WINAPI FindPackagesByUserSecurityIdWithPackageTypes(HSTRING, uint32_t, IIterable_<tt::IInspectable *> **pkgs) override { return make_empty_pkgs(pkgs); }
         HRESULT WINAPI FindPackagesByNamePublisherWithPackageTypes(HSTRING name, HSTRING pub, uint32_t, IIterable_<tt::IInspectable *> **pkgs) override
         {
-            if (!tt_probe_out_ptr((void **)pkgs)) return E_POINTER;
-            std::u16string n, p;
-            if (!name || !pub || !read_hstring_u16(name, n) || !read_hstring_u16(pub, p) || n.empty() || p.empty()) return E_INVALIDARG;
-            return make_empty_pkgs(pkgs);
+            return outer->FindPackagesByNamePublisher(name, pub, pkgs);
         }
         HRESULT WINAPI FindPackagesByUserSecurityIdNamePublisherWithPackageTypes(HSTRING, HSTRING name, HSTRING pub, uint32_t, IIterable_<tt::IInspectable *> **pkgs) override
         {
@@ -9241,13 +9529,58 @@ public:
         return S_OK;
     }
     HRESULT WINAPI UpdatePackageAsync(tt::IInspectable *, tt::IInspectable *, uint32_t, tt::IInspectable **op) override { if (!tt_probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
-    HRESULT WINAPI RemovePackageAsync(HSTRING, tt::IInspectable **op) override { if (!tt_probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI RemovePackageAsync(HSTRING full_name, tt::IInspectable **op) override
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        std::u16string fn;
+        if (!full_name || !read_hstring_u16(full_name, fn) || fn.empty()) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(g_reg_pkgs_mu);
+            auto &v = reg_pkgs();
+            for (auto it = v.begin(); it != v.end(); ++it) {
+                if (u16_ieq_ascii(it->full_name, fn)) { v.erase(it); break; }
+            }
+        }
+        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(S_OK);
+        if (!o) return E_OUTOFMEMORY;
+        *op = o;
+        return S_OK;
+    }
     HRESULT WINAPI StagePackageAsync(tt::IInspectable *, tt::IInspectable *, tt::IInspectable **op) override { if (!tt_probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
     HRESULT WINAPI RegisterPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t, tt::IInspectable **op) override
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-        if (!uri) return E_INVALIDARG;
-        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(E_NOTIMPL);
+        if (!uri || !tt_probe_com_iface(uri, 1)) return E_INVALIDARG;
+        IUriRuntimeClass_pm_ *u = nullptr;
+        HRESULT qhr = uri->QueryInterface(IID_IUriRuntimeClass_pm_, (void **)&u);
+        HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
+        if (qhr >= 0 && u && tt_probe_com_iface(u, 17)) {
+            HSTRING raw = nullptr;
+            if (u->get_RawUri(&raw) >= 0 && raw) {
+                std::u16string rs;
+                bool ok = read_hstring_u16(raw, rs);
+                tt_hstring_delete(raw);
+                RegisteredPkgInfo info;
+                if (ok && parse_dev_manifest(rs, &info)) {
+                    {
+                        tt::ScopedLock l(g_reg_pkgs_mu);
+                        auto &v = reg_pkgs();
+                        bool replaced = false;
+                        for (auto &e : v) {
+                            if (u16_ieq_ascii(e.name, info.name) && u16_ieq_ascii(e.publisher, info.publisher)) {
+                                e = info;
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) v.push_back(std::move(info));
+                    }
+                    ext_hr = S_OK;
+                }
+            }
+            u->Release();
+        }
+        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
         *op = o;
         return S_OK;
@@ -9259,6 +9592,27 @@ public:
         if (!tt_probe_out_ptr((void **)pkgs)) return E_POINTER;
         std::u16string n, p;
         if (!name || !pub || !read_hstring_u16(name, n) || !read_hstring_u16(pub, p) || n.empty() || p.empty()) return E_INVALIDARG;
+        RegisteredPkgInfo found;
+        bool has_found = false;
+        {
+            tt::ScopedLock l(g_reg_pkgs_mu);
+            for (const auto &e : reg_pkgs()) {
+                if (u16_ieq_ascii(e.name, n) && u16_ieq_ascii(e.publisher, p)) {
+                    found = e;
+                    has_found = true;
+                    break;
+                }
+            }
+        }
+        if (has_found) {
+            auto *pkg = new (std::nothrow) PackageObjImpl(std::move(found));
+            if (!pkg) return E_OUTOFMEMORY;
+            auto *it = new (std::nothrow) SinglePackageIterable(pkg);
+            pkg->Release();
+            if (!it) return E_OUTOFMEMORY;
+            *pkgs = it;
+            return S_OK;
+        }
         return make_empty_pkgs(pkgs);
     }
     HRESULT WINAPI FindPackagesByUserSecurityIdNamePublisher(HSTRING, HSTRING, HSTRING, IIterable_<tt::IInspectable *> **pkgs) override { return make_empty_pkgs(pkgs); }

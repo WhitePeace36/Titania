@@ -3026,6 +3026,18 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         items.push_back({ nullptr, 6 /* RT_STRING */, 1, user32_core_strings() });
         items.push_back({ nullptr, 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
     }
+    if (!strcmp(lname, "comctl32")) {
+        /* IDD_PROPSHEET (1006) RT_DIALOG resource (propsheet.c:87, 92; <= 512 bytes so 2*size <= HeapSize(1024)) */
+        static const uint16_t idd_propsheet[] = {
+            0x00C8, 0x80C8, /* style: WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT|DS_3DLOOK */
+            0x0000, 0x0001, /* exstyle: WS_EX_CONTROLPARENT */
+            0, 0, 0, 200, 150, /* cdit, x, y, cx, cy */
+            0, 0, 0,        /* menu, class, title */
+            8, 'M','S',' ','S','h','e','l','l',' ','D','l','g', 0, /* pointsize, font */
+        };
+        const uint8_t *p = (const uint8_t *)idd_propsheet;
+        items.push_back({ nullptr, 5 /* RT_DIALOG */, 1006, std::vector<uint8_t>(p, p + sizeof idd_propsheet) });
+    }
     std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
     if (!mt.empty()) items.push_back({ nullptr, 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
     if (!strcmp(lname, "user32")) {

@@ -241,7 +241,7 @@ double gdi_scale_y(const gdi_dc *dc);
 RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr);   /* normalised device rect (axis-aligned transforms) */
 
 /* ---- clipping: the effective clip region in surface pixels */
-void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out);
+void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out, bool clip_to_surface = true);
 
 /* ---- the span painter (surface pixel coordinates, inside the clip) */
 struct gdi_paint {

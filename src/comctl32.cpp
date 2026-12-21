@@ -655,7 +655,8 @@ static UINT rebar_calc_header(HWND h, rebar_state *rs, const rebar_band &b)
     bool gripper = (rs->bands.size() > 1 || (b.fStyle & 0x0080u /* RBBS_GRIPPERALWAYS */)) &&
                    !(b.fStyle & 0x0100u /* RBBS_NOGRIPPER */);
     if (b.text.empty()) return gripper ? 9u : 0u;
-    return (gripper ? 8u : 3u) + rebar_measure_text(h, rs, b.text);
+    /* Win11 comctl32 includes pre/post text padding (+4 after text, +5 extra for gripper). */
+    return (gripper ? 13u : 8u) + rebar_measure_text(h, rs, b.text);
 }
 
 static int rebar_font_height(HWND h, rebar_state *rs)

@@ -1079,12 +1079,13 @@ void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
     dc->dirty.left = std::min<LONG>(dc->dirty.left, x0); dc->dirty.top = std::min<LONG>(dc->dirty.top, y0);
     dc->dirty.right = std::max<LONG>(dc->dirty.right, x1); dc->dirty.bottom = std::max<LONG>(dc->dirty.bottom, y1);
 }
-void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out)
+void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out, bool clip_to_surface)
 {
-    bool virtual_vis = dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page);
+    bool virtual_vis = !clip_to_surface || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page);
     int sw = virtual_vis ? dc->origin.x + dc->vis.right : (dc->surface ? dc->surface->w : 0);
     int sh = virtual_vis ? dc->origin.y + dc->vis.bottom : (dc->surface ? dc->surface->h : 0);
-    int x0 = std::max<int>(0, dc->origin.x + dc->vis.left), y0 = std::max<int>(0, dc->origin.y + dc->vis.top);
+    int x0 = virtual_vis ? dc->origin.x + dc->vis.left : std::max<int>(0, dc->origin.x + dc->vis.left);
+    int y0 = virtual_vis ? dc->origin.y + dc->vis.top : std::max<int>(0, dc->origin.y + dc->vis.top);
     int x1 = std::min<int>(sw, dc->origin.x + dc->vis.right), y1 = std::min<int>(sh, dc->origin.y + dc->vis.bottom);
     pixman_region32_init_rect(out, x0, y0, (unsigned)std::max(0, x1 - x0), (unsigned)std::max(0, y1 - y0));
     if (dc->visrgn) pixman_region32_intersect(out, out, dc->visrgn);   /* window DCs: children, siblings, the update region */

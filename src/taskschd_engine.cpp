@@ -953,8 +953,8 @@ int sch_create(std::map<std::string, std::string> &o)
         if (n < 0) return fail_hr(SCHED_E_MALFORMEDXML);
         if (HRESULT hr = parse_task(utf16_file_to_utf8(b), &t)) return fail_hr(hr);
     } else {
-        if (!o.count("/tr")) return fail("Invalid syntax. Mandatory option '/tr' is missing.");
-        if (!o.count("/sc")) return fail("Invalid syntax. Mandatory option '/sc' is missing.");
+        if (!o.count("/tr")) { fail("Invalid syntax. Mandatory option '/tr' is missing."); return (int)0x80004005u /* E_FAIL */; }
+        if (!o.count("/sc")) { fail("Invalid syntax. Mandatory option '/sc' is missing."); return (int)0x80004005u /* E_FAIL */; }
         t = node_new("Task");
         set_attr(t, "version", "1.2"); set_attr(t, "xmlns", TASK_NS);
         set_text(t, "RegistrationInfo/Author", std::string(tt_user_name()));

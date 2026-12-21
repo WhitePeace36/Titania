@@ -857,7 +857,9 @@ struct PositionedOutputStream final : IOutputStream_ {
         if (hr >= 0) {
             if (cur_pos > (uint64_t)INT64_MAX) {
                 hr = E_INVALIDARG;
-            } else if (len > 0 && (!src || !tt_mem_readable(src, len))) {
+            } else if (len == 0) {
+                /* 0-byte write must not extend stream size past EOF (Win11 InMemoryRandomAccessStream). */
+            } else if (!src || !tt_mem_readable(src, len)) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
                 tt::UnwindLock ig(shared_io_mu->mu);
@@ -1223,7 +1225,9 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
         ULONG written = 0;
         if (hr >= 0) {
-            if (len > 0 && (!src || !tt_mem_readable(src, len))) hr = E_POINTER;
+            if (len == 0) {
+                /* 0-byte write must not extend stream size past EOF (Win11 InMemoryRandomAccessStream). */
+            } else if (!src || !tt_mem_readable(src, len)) hr = E_POINTER;
             else {
                 tt::UnwindLock ig(io_mu->mu);
                 hr = s->Write(src, len, &written);

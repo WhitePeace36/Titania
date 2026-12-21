@@ -26,6 +26,7 @@
 #include "nt_internal.h"
 #include "util/dos_wild.h"
 #include "fingerprint.h"
+#include "iphlpapi_shared.h"
 #include "hid.h"
 #include "nls.h"
 #include <dirent.h>
@@ -385,6 +386,75 @@ __attribute__((noinline, cold)) void trace_cmapi_ioctl(ULONG code, ULONG inl, UL
 {
     TT_TRACE("NtDeviceIoControlFile(\\Device\\DeviceApi\\CMApi, ioctl=0x%lx, in=%lu, out=%lu) -> STATUS_INVALID_DEVICE_REQUEST\n",
              (unsigned long)code, (unsigned long)inl, (unsigned long)outl);
+}
+
+/* \Device\{GUID} NDIS adapter file objects (freed on TT_OBJ_FILE destroy) */
+struct ndis_dev_entry {
+    uint32_t media_type;
+    uint8_t mac[8];
+    uint8_t maclen;
+    std::u16string guid;
+};
+pthread_mutex_t ndis_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<tt_object *, ndis_dev_entry> *ndis_objs;
+uint32_t ndis_count = 0;
+void ndis_add(tt_object *o, ndis_dev_entry e)
+{
+    tt::ScopedLock l(ndis_lock);
+    if (!ndis_objs) ndis_objs = new (std::nothrow) std::unordered_map<tt_object *, ndis_dev_entry>();
+    if (ndis_objs && ndis_objs->emplace(o, std::move(e)).second) __atomic_add_fetch(&ndis_count, 1, __ATOMIC_RELEASE);
+}
+bool ndis_has(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&ndis_count, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock l(ndis_lock);
+    return ndis_objs && ndis_objs->count(o) != 0;
+}
+bool ndis_find(tt_object *o, ndis_dev_entry *out)
+{
+    if (!o || !__atomic_load_n(&ndis_count, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock l(ndis_lock);
+    if (!ndis_objs) return false;
+    auto it = ndis_objs->find(o);
+    if (it == ndis_objs->end()) return false;
+    if (out) *out = it->second;
+    return true;
+}
+static bool ndis_handle_ioctl(const ndis_dev_entry &nd, ULONG code, const void *in, ULONG inl, void *out, ULONG outl,
+                              NTSTATUS_ *st_out, ULONG *info_out, bool *touch_iosb_out)
+{
+    *touch_iosb_out = true;
+    *info_out = 0;
+    if (code != 0x00170002u /* IOCTL_NDIS_QUERY_GLOBAL_STATS */) {
+        *st_out = ST_INVALID_DEVICE_REQUEST;
+        return true;
+    }
+    if (!in || inl < 4) {
+        *touch_iosb_out = false;
+        *st_out = ST_INVALID_PARAMETER;
+        return true;
+    }
+    DWORD oid = 0;
+    memcpy(&oid, in, sizeof oid);
+    if (oid == 0x00010103u /* OID_GEN_MEDIA_SUPPORTED */ || oid == 0x00010104u /* OID_GEN_MEDIA_IN_USE */) {
+        if (!out || outl < sizeof(DWORD)) { *st_out = (NTSTATUS_)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */; return true; }
+        DWORD m = nd.media_type;
+        memcpy(out, &m, sizeof m);
+        *info_out = sizeof(DWORD);
+        *st_out = ST_SUCCESS;
+        return true;
+    }
+    if (oid == 0x01010101u /* OID_802_3_PERMANENT_ADDRESS */ || oid == 0x01010102u /* OID_802_3_CURRENT_ADDRESS */) {
+        if (nd.maclen > outl || (nd.maclen && !out)) { *st_out = (NTSTATUS_)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */; return true; }
+        if (nd.maclen) memcpy(out, nd.mac, nd.maclen);
+        *info_out = nd.maclen;
+        *st_out = ST_SUCCESS;
+        return true;
+    }
+    /* Win11 ndis.sys leaves IOSB untouched for unsupported OIDs (ndis.c:66-68). */
+    *touch_iosb_out = false;
+    *st_out = ST_INVALID_PARAMETER;
+    return true;
 }
 
 bool wild_match(const std::u16string &mask, const std::string &name)
@@ -926,6 +996,33 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         io->Information = 1;   /* FILE_OPENED */
         return io->Status = ST_SUCCESS;
     }
+    if (!oac.RootDirectory && istarts(oac.name, "\\Device\\{") && oac.name.size() == 46 && oac.name.back() == u'}') {
+        std::string want;
+        want.reserve(38);
+        for (size_t k = 8; k < oac.name.size(); k++) want.push_back((char)oac.name[k]);
+        auto list = tt_net::interfaces();
+        for (const auto &ifc : list) {
+            std::string gs = tt_net::guid_str(tt_net::guid_of(ifc.name));
+            if (strcasecmp(gs.c_str(), want.c_str()) != 0) continue;
+            tt_object *o = tt_object_new(TT_OBJ_FILE);
+            if (!o) return io->Status = (NTSTATUS_)0xC000009A;
+            o->u.file.fd = -1;
+            o->u.file.access = tt_file_access(access) | (access & 0x01000000u);
+            o->u.file.overlapped = !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */);
+            ndis_dev_entry nd = {};
+            nd.media_type = ifc.wireless ? 16u /* NdisMediumNative802_11 */ : 0u /* NdisMedium802_3 */;
+            nd.maclen = (uint8_t)std::min(ifc.maclen, 8);
+            if (nd.maclen) memcpy(nd.mac, ifc.mac, nd.maclen);
+            nd.guid = wide(gs);
+            ndis_add(o, std::move(nd));
+            HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
+            if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
+            if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+            memcpy(out, &h, sizeof h);
+            io->Information = 1;   /* FILE_OPENED */
+            return io->Status = ST_SUCCESS;
+        }
+    }
     if (oac.RootDirectory && oac.has_name && oac.name.empty() && !(opts & 0x200000u /* FILE_OPEN_REPARSE_POINT */)) {
         if (tt::Ref rr = tt::handle(oac.RootDirectory, TT_OBJ_FILE); rr && rr->u.file.link == TT_FILE_LINK)
             return io->Status = (NTSTATUS_)0xC0000278 /* STATUS_IO_REPARSE_DATA_INVALID */;
@@ -1111,8 +1208,24 @@ void tt_nt_dir_object_destroyed(tt_object *o)
         tt::ScopedLock l(cmapi_lock);
         if (cmapi_objs && cmapi_objs->erase(o)) __atomic_sub_fetch(&cmapi_count, 1, __ATOMIC_RELEASE);
     }
+    if (__atomic_load_n(&ndis_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(ndis_lock);
+        if (ndis_objs && ndis_objs->erase(o)) __atomic_sub_fetch(&ndis_count, 1, __ATOMIC_RELEASE);
+    }
 }
 bool tt_cmapi_has(tt_object *o) { return cmapi_has(o); }
+bool tt_ndis_ioctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st_out, ULONG *info_out)
+{
+    ndis_dev_entry nd;
+    if (!ndis_find(o, &nd)) return false;
+    NTSTATUS_ st = 0;
+    ULONG info = 0;
+    bool touch_iosb = true;
+    ndis_handle_ioctl(nd, code, in, inl, out, outl, &st, &info, &touch_iosb);
+    if (st_out) *st_out = (NTSTATUS)st;
+    if (info_out) *info_out = info;
+    return true;
+}
 
 /* FILE_BASIC/STANDARD/... layouts (x64) */
 struct FBASIC { int64_t Creation, Access, Write, Change; ULONG Attributes; ULONG pad; };
@@ -2593,6 +2706,15 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
     if (o->type == TT_OBJ_FILE && cmapi_has(o.get())) {
         if (__builtin_expect(tt_debug >= 2, 0)) trace_cmapi_ioctl(code, inl, outl);
         return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, ST_INVALID_DEVICE_REQUEST, 0);
+    }
+    if (o->type == TT_OBJ_FILE) {
+        ndis_dev_entry nd;
+        if (ndis_find(o.get(), &nd)) {
+            NTSTATUS_ st = 0; ULONG info = 0; bool touch_iosb = true;
+            ndis_handle_ioctl(nd, code, in, inl, out, outl, &st, &info, &touch_iosb);
+            if (!touch_iosb) return st;
+            return nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, st, info);
+        }
     }
     if (o->type == TT_OBJ_FILE && o->u.file.disk) {   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
         extern BOOL tt_disk_ioctl_access(tt_object *o, DWORD access, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov);
@@ -5591,6 +5713,12 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 'R') return "TmRm";
         if (o->u.custom.kind == 'E') return "TmEn";
         if (o->u.custom.kind == 0x52545831) return "RegistryTransaction";
+        if (o->u.custom.kind == 0x4B4D5453 /* TT_KMT_NT_KIND */) {
+            /* kmt_nt_bundle's first member is std::shared_ptr<kmt_resource_obj>; libstdc++ stores _M_ptr at offset 0. */
+            void *res = nullptr;
+            if (o->u.custom.data) memcpy(&res, o->u.custom.data, sizeof res);
+            return res ? "DxgkSharedResource" : "DxgkSharedSyncObject";
+        }
         return "Unknown";
     default: return "Unknown";
     }
@@ -5660,6 +5788,8 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "Profile",       0x00020001, 0x00020001, 0x00020001, 0x000F0001, 0x000F0001 },
     { "Session",       0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x000F0003 },
     { "ActivityReference", 0x00020001, 0x00020001, 0x00020001, 0x001F0001, 0x001F0001 },
+    { "DxgkSharedResource",   0x00020000, 0x00020000, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "DxgkSharedSyncObject", 0x00020000, 0x00020000, 0x00020000, 0x001F0003, 0x001F0003 },
 };
 static constexpr size_t NT_OBJECT_TYPE_COUNT = sizeof nt_object_types / sizeof nt_object_types[0];
 static int find_obj_type_index(const char *name)
@@ -5963,6 +6093,10 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         else if (o && o->type == TT_OBJ_FILE && o->u.file.nsi) s = u"\\Device\\Nsi";
         else if (o && o->type == TT_OBJ_FILE && o->u.file.ksecdd) s = u"\\Device\\KsecDD";
         else if (o && o->type == TT_OBJ_FILE && cmapi_has(o.get())) s = u"\\Device\\DeviceApi\\CMApi";
+        else if (o && o->type == TT_OBJ_FILE && ndis_has(o.get())) {
+            ndis_dev_entry nd;
+            if (ndis_find(o.get(), &nd)) s = u"\\Device\\" + nd.guid;
+        }
         else if (o && o->type == TT_OBJ_FILE && o->u.file.disk) {
             if (o->u.file.disk < 0x100u) {
                 s = wide(tt_fp::nt_volume((char)o->u.file.disk));
