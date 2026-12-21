@@ -494,17 +494,21 @@ static void test_oleacc_lresult_roundtrip(void)
         if (pLfo && pOfl) {
             IStream *stm = NULL;
             if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) && stm) {
-                LRESULT lr = pLfo(&IID_IUnknown, 0, (IUnknown *)stm);
-                CHECK(lr > 0, "LresultFromObject lr=%ld", (long)lr);
-                if (lr > 0) {
-                    IUnknown *out = NULL;
-                    HRESULT r1 = pOfl(lr, &IID_IUnknown, 0, (void **)&out);
-                    CHECK(SUCCEEDED(r1) && out != NULL, "ObjectFromLresult roundtrip hr=0x%lx", (unsigned long)r1);
-                    if (out) out->lpVtbl->Release(out);
-                    /* Second lookup on same token must fail (consumed) */
-                    IUnknown *out2 = NULL;
-                    HRESULT r2 = pOfl(lr, &IID_IUnknown, 0, (void **)&out2);
-                    CHECK(FAILED(r2) && out2 == NULL, "ObjectFromLresult consumed token rejected");
+                /* Churn 32 LresultFromObject / ObjectFromLresult cycles verifying exact cleanup */
+                for (int i = 0; i < 32; i++) {
+                    LRESULT lr = pLfo(&IID_IUnknown, 0, (IUnknown *)stm);
+                    CHECK(lr > 0, "LresultFromObject #%d lr=%ld", i, (long)lr);
+                    if (lr > 0) {
+                        IUnknown *out = NULL;
+                        HRESULT r1 = pOfl(lr, &IID_IUnknown, 0, (void **)&out);
+                        CHECK(SUCCEEDED(r1) && out != NULL, "ObjectFromLresult #%d hr=0x%lx", i, (unsigned long)r1);
+                        if (out) out->lpVtbl->Release(out);
+                        if (i == 0 || i == 31) {
+                            IUnknown *out2 = NULL;
+                            HRESULT r2 = pOfl(lr, &IID_IUnknown, 0, (void **)&out2);
+                            CHECK(FAILED(r2) && out2 == NULL, "ObjectFromLresult consumed token rejected #%d", i);
+                        }
+                    }
                 }
                 stm->lpVtbl->Release(stm);
             }
@@ -707,6 +711,29 @@ static void test_slots_cfgmgr32_http(void)
             CHECK(pSet(L"root\\hunt5_dev\\0001", 1, 0, 0) == 0, "CM_Set_HW_Prof_FlagsW clear to 0");
             v = 99;
             CHECK(pGet(L"ROOT\\HUNT5_DEV\\0001", 1, &v, 0) == 0 && v == 0, "CM_Get_HW_Prof_FlagsW cleared=%lu", (unsigned long)v);
+
+            /* Review regression: set A -> set B -> clear A -> re-set A must NOT leave a stale entry
+             * ahead of B that prematurely evicts A instead of B when the 4096-entry cap is reached */
+            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 1, 0) == 0, "HW_Prof ABA set A #1");
+            CHECK(pSet(L"root\\hunt5_aba\\keyB", 1, 1, 0) == 0, "HW_Prof ABA set B");
+            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 0, 0) == 0, "HW_Prof ABA clear A");
+            CHECK(pSet(L"root\\hunt5_aba\\keyA", 1, 2, 0) == 0, "HW_Prof ABA re-set A");
+            WCHAR kbuf[64];
+            for (int i = 0; i < 4095; i++) {
+                swprintf(kbuf, 64, L"root\\hunt5_fill\\%04d", i);
+                pSet(kbuf, 1, 1, 0);
+            }
+            v = 0;
+            CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYA", 1, &v, 0) == 0 && v == 2,
+                  "HW_Prof re-set keyA NOT prematurely evicted after 4095 inserts (v=%lu)", (unsigned long)v);
+            v = 99;
+            CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYB", 1, &v, 0) == 0 && v == 0,
+                  "HW_Prof older keyB evicted before re-set keyA (v=%lu)", (unsigned long)v);
+            /* One more insert evicts keyA (now oldest in 4096-entry LRU) cleanly */
+            CHECK(pSet(L"root\\hunt5_fill\\4095", 1, 1, 0) == 0, "HW_Prof 4096th filler");
+            v = 99;
+            CHECK(pGet(L"ROOT\\HUNT5_ABA\\KEYA", 1, &v, 0) == 0 && v == 0,
+                  "HW_Prof LRU evicted keyA on next overflow (v=%lu)", (unsigned long)v);
         }
         FreeLibrary(hCfg);
     }

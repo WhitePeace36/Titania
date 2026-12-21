@@ -34,7 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
+#include <list>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -1439,11 +1439,12 @@ static WINAPI CONFIGRET tt_CM_Get_Hardware_Profile_InfoA(ULONG ulIndex, HWPROFIL
 
 /* Per-(profile, instance_id) CSCONFIGFLAG storage */
 pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
-std::map<std::pair<ULONG, std::u16string>, ULONG> g_hwprof_flags;
-std::deque<std::pair<ULONG, std::u16string>> g_hwprof_flags_fifo;
+using HwProfKey_ = std::pair<ULONG, std::u16string>;
+std::list<HwProfKey_> g_hwprof_flags_lru;
+std::map<HwProfKey_, std::pair<ULONG, std::list<HwProfKey_>::iterator>> g_hwprof_flags;
 std::unordered_map<DEVINST, ULONG> g_dev_problems;
-std::unordered_map<DEVINST, bool> g_dev_disabled;
-std::deque<DEVINST> g_dev_disabled_fifo;
+std::list<DEVINST> g_dev_disabled_lru;
+std::unordered_map<DEVINST, std::list<DEVINST>::iterator> g_dev_disabled;
 
 CONFIGRET get_hw_prof_flags_impl(const std::u16string &inst_id, ULONG profile, ULONG *pulValue, ULONG ulFlags, HMACHINE hMachine)
 {
@@ -1455,7 +1456,7 @@ CONFIGRET get_hw_prof_flags_impl(const std::u16string &inst_id, ULONG profile, U
     ULONG eff_prof = profile ? profile : 1;
     tt::ScopedLock l(g_state_lock);
     auto it = g_hwprof_flags.find({ eff_prof, upper_u16(inst_id) });
-    ULONG val = (it != g_hwprof_flags.end()) ? it->second : 0;
+    ULONG val = (it != g_hwprof_flags.end()) ? it->second.first : 0;
     l.unlock();
     *pulValue = val;
     return CR_SUCCESS;
@@ -1470,20 +1471,23 @@ CONFIGRET set_hw_prof_flags_impl(const std::u16string &inst_id, ULONG config, UL
     if (ulValue & ~CSCONFIGFLAG_BITS) return CR_INVALID_DATA;
     ULONG eff_prof = config ? config : 1;
     tt::ScopedLock l(g_state_lock);
-    std::pair<ULONG, std::u16string> key{ eff_prof, upper_u16(inst_id) };
+    HwProfKey_ key{ eff_prof, upper_u16(inst_id) };
+    auto it = g_hwprof_flags.find(key);
     if (ulValue == 0) {
-        g_hwprof_flags.erase(key);
-    } else if (auto it = g_hwprof_flags.find(key); it != g_hwprof_flags.end()) {
-        it->second = ulValue;
-    } else {
-        while (g_hwprof_flags.size() >= 4096 && !g_hwprof_flags_fifo.empty()) {
-            g_hwprof_flags.erase(g_hwprof_flags_fifo.front());
-            g_hwprof_flags_fifo.pop_front();
+        if (it != g_hwprof_flags.end()) {
+            g_hwprof_flags_lru.erase(it->second.second);
+            g_hwprof_flags.erase(it);
         }
-        while (g_hwprof_flags_fifo.size() >= 8192 && !g_hwprof_flags.count(g_hwprof_flags_fifo.front()))
-            g_hwprof_flags_fifo.pop_front();
-        g_hwprof_flags_fifo.push_back(key);
-        g_hwprof_flags.emplace(std::move(key), ulValue);
+    } else if (it != g_hwprof_flags.end()) {
+        it->second.first = ulValue;
+        g_hwprof_flags_lru.splice(g_hwprof_flags_lru.end(), g_hwprof_flags_lru, it->second.second);
+    } else {
+        if (g_hwprof_flags.size() >= 4096 && !g_hwprof_flags_lru.empty()) {
+            g_hwprof_flags.erase(g_hwprof_flags_lru.front());
+            g_hwprof_flags_lru.pop_front();
+        }
+        g_hwprof_flags_lru.push_back(key);
+        g_hwprof_flags.emplace(std::move(key), std::make_pair(ulValue, std::prev(g_hwprof_flags_lru.end())));
     }
     return CR_SUCCESS;
 }
@@ -1595,7 +1599,10 @@ static WINAPI CONFIGRET tt_CM_Enable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlags
     if (ulFlags) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     tt::ScopedLock l(g_state_lock);
-    g_dev_disabled.erase(dnDevInst);
+    if (auto it = g_dev_disabled.find(dnDevInst); it != g_dev_disabled.end()) {
+        g_dev_disabled_lru.erase(it->second);
+        g_dev_disabled.erase(it);
+    }
     g_dev_problems.erase(dnDevInst);
     return CR_SUCCESS;
 }
@@ -1608,16 +1615,17 @@ static WINAPI CONFIGRET tt_CM_Disable_DevNode_Ex(DEVINST dnDevInst, ULONG ulFlag
     if (ulFlags & ~CM_DISABLE_VALID_BITS) return CR_INVALID_FLAG;
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     tt::ScopedLock l(g_state_lock);
-    if (!g_dev_disabled.count(dnDevInst)) {
-        while (g_dev_disabled.size() >= 4096 && !g_dev_disabled_fifo.empty()) {
-            g_dev_disabled.erase(g_dev_disabled_fifo.front());
-            g_dev_disabled_fifo.pop_front();
+    auto it = g_dev_disabled.find(dnDevInst);
+    if (it != g_dev_disabled.end()) {
+        g_dev_disabled_lru.splice(g_dev_disabled_lru.end(), g_dev_disabled_lru, it->second);
+    } else {
+        if (g_dev_disabled.size() >= 4096 && !g_dev_disabled_lru.empty()) {
+            g_dev_disabled.erase(g_dev_disabled_lru.front());
+            g_dev_disabled_lru.pop_front();
         }
-        while (g_dev_disabled_fifo.size() >= 8192 && !g_dev_disabled.count(g_dev_disabled_fifo.front()))
-            g_dev_disabled_fifo.pop_front();
-        g_dev_disabled_fifo.push_back(dnDevInst);
+        g_dev_disabled_lru.push_back(dnDevInst);
+        g_dev_disabled.emplace(dnDevInst, std::prev(g_dev_disabled_lru.end()));
     }
-    g_dev_disabled[dnDevInst] = true;
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Disable_DevNode(DEVINST dnDevInst, ULONG ulFlags)
@@ -2091,8 +2099,9 @@ struct RegisteredDevIface {
 };
 
 static pthread_mutex_t g_dq_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::map<std::pair<DWORD, std::u16string>, std::vector<StoredDevProp>> g_custom_obj_props;
-static std::deque<std::pair<DWORD, std::u16string>> g_custom_obj_props_fifo;
+using CustomPropKey_ = std::pair<DWORD, std::u16string>;
+static std::list<CustomPropKey_> g_custom_obj_props_lru;
+static std::map<CustomPropKey_, std::pair<std::vector<StoredDevProp>, std::list<CustomPropKey_>::iterator>> g_custom_obj_props;
 static std::map<std::u16string, RegisteredDevIface> g_reg_interfaces;
 static std::unordered_map<const DEV_OBJECT_ *, ULONG> g_dq_alloc_objs;
 static std::unordered_map<const DEVPROPERTY_ *, ULONG> g_dq_alloc_props;
@@ -2150,19 +2159,23 @@ static std::u16string devinst_to_id_u16(DEVINST dn)
 static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low, const DEVPROPKEY_ &key,
                                    DWORD store, const std::u16string &locale, DWORD type, const BYTE *buf, ULONG sz)
 {
-    std::pair<DWORD, std::u16string> map_key{ obj_type, id_low };
+    CustomPropKey_ map_key{ obj_type, id_low };
     auto mit = g_custom_obj_props.find(map_key);
     if (mit != g_custom_obj_props.end()) {
-        auto &vec = mit->second;
+        auto &vec = mit->second.first;
         for (auto it = vec.begin(); it != vec.end(); ++it) {
             if (devpropkey_eq(it->key, key) && it->store == store && u16_lower_ascii(it->locale) == u16_lower_ascii(locale)) {
                 if (type == 0 /* DEVPROP_TYPE_EMPTY */) {
                     vec.erase(it);
-                    if (vec.empty()) g_custom_obj_props.erase(mit);
+                    if (vec.empty()) {
+                        g_custom_obj_props_lru.erase(mit->second.second);
+                        g_custom_obj_props.erase(mit);
+                    }
                     return;
                 }
                 it->type = type;
                 it->data.assign(buf, buf + sz);
+                g_custom_obj_props_lru.splice(g_custom_obj_props_lru.end(), g_custom_obj_props_lru, mit->second.second);
                 return;
             }
         }
@@ -2175,23 +2188,24 @@ static void set_custom_prop_locked(DWORD obj_type, const std::u16string &id_low,
         sp.type = type;
         if (sz && buf) sp.data.assign(buf, buf + sz);
         vec.push_back(std::move(sp));
+        g_custom_obj_props_lru.splice(g_custom_obj_props_lru.end(), g_custom_obj_props_lru, mit->second.second);
         return;
     }
     if (type == 0) return;
-    while (g_custom_obj_props.size() >= 4096 && !g_custom_obj_props_fifo.empty()) {
-        g_custom_obj_props.erase(g_custom_obj_props_fifo.front());
-        g_custom_obj_props_fifo.pop_front();
+    if (g_custom_obj_props.size() >= 4096 && !g_custom_obj_props_lru.empty()) {
+        g_custom_obj_props.erase(g_custom_obj_props_lru.front());
+        g_custom_obj_props_lru.pop_front();
     }
-    while (g_custom_obj_props_fifo.size() >= 8192 && !g_custom_obj_props.count(g_custom_obj_props_fifo.front()))
-        g_custom_obj_props_fifo.pop_front();
-    g_custom_obj_props_fifo.push_back(map_key);
+    g_custom_obj_props_lru.push_back(map_key);
     StoredDevProp sp;
     sp.key = key;
     sp.store = store;
     sp.locale = locale;
     sp.type = type;
     if (sz && buf) sp.data.assign(buf, buf + sz);
-    g_custom_obj_props[std::move(map_key)].push_back(std::move(sp));
+    std::vector<StoredDevProp> v;
+    v.push_back(std::move(sp));
+    g_custom_obj_props.emplace(std::move(map_key), std::make_pair(std::move(v), std::prev(g_custom_obj_props_lru.end())));
 }
 
 static WINAPI CONFIGRET tt_CM_Set_DevNode_Property_ExW(DEVINST dnDevInst, const DEVPROPKEY_ *PropertyKey,
@@ -3037,7 +3051,7 @@ static void fetch_object_props(DWORD obj_type, const std::u16string &id, bool al
     {
         tt::ScopedLock l(g_dq_lock);
         auto it = g_custom_obj_props.find({ obj_type, id_low });
-        if (it != g_custom_obj_props.end()) custom = it->second;
+        if (it != g_custom_obj_props.end()) custom = it->second.first;
     }
 
     auto read_cm_prop = [&](const DEVPROPKEY_ &key, DWORD store, bool has_locale, const std::u16string &locale,

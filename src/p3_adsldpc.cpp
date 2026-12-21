@@ -28,7 +28,7 @@
 #include <string.h>
 #include <algorithm>
 #include <atomic>
-#include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <new>
@@ -2082,8 +2082,8 @@ static pthread_mutex_t g_ldap_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<void *, std::shared_ptr<AdsLdpSession>> g_sessions;
 static std::unordered_map<void *, std::unique_ptr<AdsLdapMsg>> g_msgs;
 static std::unordered_map<void *, std::unique_ptr<AdsLdapEntryCursor>> g_entry_cursors;
-static std::unordered_map<void *, std::unique_ptr<AdsAttrIter>> g_attr_iters;
-static std::deque<void *> g_attr_iter_fifo;
+static std::list<void *> g_attr_iter_lru;
+static std::unordered_map<void *, std::pair<std::unique_ptr<AdsAttrIter>, std::list<void *>::iterator>> g_attr_iters;
 static std::unordered_map<void *, std::unique_ptr<AdsPageSearch>> g_pages;
 static std::unordered_map<void *, std::unique_ptr<AdsSearchHandle>> g_searches;
 static std::unordered_map<std::u16string, std::u16string> g_sticky_servers;
@@ -2827,14 +2827,12 @@ static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **pp
     std::u16string first = iter->names[0];
     iter->next_idx = 1;
     void *key = iter.get();
-    while (g_attr_iters.size() >= 4096 && !g_attr_iter_fifo.empty()) {
-        g_attr_iters.erase(g_attr_iter_fifo.front());
-        g_attr_iter_fifo.pop_front();
+    if (g_attr_iters.size() >= 4096 && !g_attr_iter_lru.empty()) {
+        g_attr_iters.erase(g_attr_iter_lru.front());
+        g_attr_iter_lru.pop_front();
     }
-    while (g_attr_iter_fifo.size() >= 8192 && !g_attr_iters.count(g_attr_iter_fifo.front()))
-        g_attr_iter_fifo.pop_front();
-    g_attr_iters[key] = std::move(iter);
-    g_attr_iter_fifo.push_back(key);
+    g_attr_iter_lru.push_back(key);
+    g_attr_iters.emplace(key, std::make_pair(std::move(iter), std::prev(g_attr_iter_lru.end())));
     pthread_mutex_unlock(&g_ldap_mu);
     if (ppIter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = key;
     *ppszAttr = alloc_ads_u16(first);
@@ -2852,14 +2850,17 @@ static WINAPI HRESULT tt_LdapNextAttribute(void *hLdap, void *pEntry, void *pIte
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    if (it->second->next_idx >= it->second->names.size()) {
+    if (it->second.first->next_idx >= it->second.first->names.size()) {
+        g_attr_iter_lru.erase(it->second.second);
         g_attr_iters.erase(it);
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    std::u16string next = it->second->names[it->second->next_idx++];
-    if (it->second->next_idx >= it->second->names.size())
+    std::u16string next = it->second.first->names[it->second.first->next_idx++];
+    if (it->second.first->next_idx >= it->second.first->names.size()) {
+        g_attr_iter_lru.erase(it->second.second);
         g_attr_iters.erase(it);
+    }
     pthread_mutex_unlock(&g_ldap_mu);
     *ppszAttr = alloc_ads_u16(next);
     return S_OK_;

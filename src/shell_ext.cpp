@@ -25,7 +25,7 @@
 #include <time.h>
 #include <wctype.h>
 #include <new>
-#include <deque>
+#include <list>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -4418,12 +4418,11 @@ const AccTextEntry *state_entry_for_bit(DWORD bit)
  * with in-process fallback when runtime dir is unavailable). */
 struct AccLresEntry {
     std::vector<uint8_t> data;
-    uint64_t seq;
+    std::list<LRESULT>::iterator lru_it;
 };
 pthread_mutex_t acc_lres_lock = PTHREAD_MUTEX_INITIALIZER;
+std::list<LRESULT> acc_lres_lru;
 std::unordered_map<LRESULT, AccLresEntry> acc_lres_table;
-std::deque<std::pair<LRESULT, uint64_t>> acc_lres_fifo;
-uint64_t acc_lres_seq = 0;
 uint32_t acc_lres_next = 0;
 
 std::string acc_lres_dir()
@@ -5109,22 +5108,12 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
         }
         if (dir.empty()) {
             if (!acc_lres_table.count((LRESULT)cand)) {
-                while (acc_lres_table.size() >= 4096 && !acc_lres_fifo.empty()) {
-                    auto front = acc_lres_fifo.front();
-                    acc_lres_fifo.pop_front();
-                    auto eit = acc_lres_table.find(front.first);
-                    if (eit != acc_lres_table.end() && eit->second.seq == front.second)
-                        acc_lres_table.erase(eit);
+                if (acc_lres_table.size() >= 4096 && !acc_lres_lru.empty()) {
+                    acc_lres_table.erase(acc_lres_lru.front());
+                    acc_lres_lru.pop_front();
                 }
-                while (acc_lres_fifo.size() >= 8192) {
-                    auto front = acc_lres_fifo.front();
-                    auto eit = acc_lres_table.find(front.first);
-                    if (eit != acc_lres_table.end() && eit->second.seq == front.second) break;
-                    acc_lres_fifo.pop_front();
-                }
-                uint64_t seq = ++acc_lres_seq;
-                acc_lres_table.emplace((LRESULT)cand, AccLresEntry{ std::move(bytes), seq });
-                acc_lres_fifo.push_back({ (LRESULT)cand, seq });
+                acc_lres_lru.push_back((LRESULT)cand);
+                acc_lres_table.emplace((LRESULT)cand, AccLresEntry{ std::move(bytes), std::prev(acc_lres_lru.end()) });
                 tok = cand;
                 break;
             }
@@ -5149,6 +5138,7 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     auto it = acc_lres_table.find(lResult);
     if (it != acc_lres_table.end()) {
         bytes = std::move(it->second.data);
+        acc_lres_lru.erase(it->second.lru_it);
         acc_lres_table.erase(it);
         found = true;
     }

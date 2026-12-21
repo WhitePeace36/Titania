@@ -9,7 +9,6 @@
  * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
  */
 #include "http.h"
-#include "util/ascii.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
