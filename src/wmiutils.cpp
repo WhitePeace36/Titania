@@ -656,9 +656,10 @@ public:
 
     HRESULT WINAPI CreateClassPart(LONG flags, LPCWSTR name) override
     {
-        if (flags != 0 || !name || !*name) return WBEM_E_INVALID_PARAMETER;
+        std::u16string s;
+        if (flags != 0 || !name || !tt_read_guest_wstr(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
-        cls_ = (const char16_t *)name;
+        cls_ = std::move(s);
         keys_.clear();
         singleton_ = false;
         pthread_mutex_unlock(&lock_);
@@ -678,16 +679,18 @@ public:
 
     BOOL WINAPI IsRelative(LPWSTR machine, LPWSTR ns) override
     {
+        std::u16string mach_s, ns_s;
+        if (machine && !tt_read_guest_wstr(machine, mach_s)) return FALSE;
+        if (ns && !tt_read_guest_wstr(ns, ns_s)) return FALSE;
+        for (char16_t &c : ns_s) if (c == u'/') c = u'\\';
         pthread_mutex_lock(&lock_);
         bool ok = true;
         if (has_server_ && !server_.empty() && server_ != u".") {
-            if (!machine || !ieq_u16(server_, (const char16_t *)machine)) ok = false;
+            if (!machine || !ieq_u16(server_, mach_s)) ok = false;
         }
         if (ok && !namespaces_.empty()) {
             std::u16string mine = ns_text_locked();
-            std::u16string arg = ns ? std::u16string((const char16_t *)ns) : u"";
-            for (char16_t &c : arg) if (c == u'/') c = u'\\';
-            if (!ieq_u16(mine, arg)) ok = false;
+            if (!ieq_u16(mine, ns_s)) ok = false;
         }
         pthread_mutex_unlock(&lock_);
         return ok ? TRUE : FALSE;
@@ -696,18 +699,20 @@ public:
     BOOL WINAPI IsRelativeOrChild(LPWSTR machine, LPWSTR ns, LONG flags) override
     {
         (void)flags;
+        std::u16string mach_s, ns_s;
+        if (machine && !tt_read_guest_wstr(machine, mach_s)) return FALSE;
+        if (ns && !tt_read_guest_wstr(ns, ns_s)) return FALSE;
+        for (char16_t &c : ns_s) if (c == u'/') c = u'\\';
         pthread_mutex_lock(&lock_);
         bool ok = true;
         if (has_server_ && !server_.empty() && server_ != u".") {
-            if (!machine || !ieq_u16(server_, (const char16_t *)machine)) ok = false;
+            if (!machine || !ieq_u16(server_, mach_s)) ok = false;
         }
         if (ok && !namespaces_.empty()) {
             std::u16string mine = ns_text_locked();
-            std::u16string arg = ns ? std::u16string((const char16_t *)ns) : u"";
-            for (char16_t &c : arg) if (c == u'/') c = u'\\';
-            if (arg.empty()) ok = false;
-            else if (!ieq_u16(mine, arg)) {
-                if (mine.size() <= arg.size() || mine[arg.size()] != u'\\' || !ieq_u16(mine.substr(0, arg.size()), arg))
+            if (ns_s.empty()) ok = false;
+            else if (!ieq_u16(mine, ns_s)) {
+                if (mine.size() <= ns_s.size() || mine[ns_s.size()] != u'\\' || !ieq_u16(mine.substr(0, ns_s.size()), ns_s))
                     ok = false;
             }
         }
@@ -726,9 +731,10 @@ public:
 
     BOOL WINAPI IsSameClassName(LPCWSTR cls) override
     {
-        if (!cls) return FALSE;
+        std::u16string s;
+        if (!cls || !tt_read_guest_wstr(cls, s)) return FALSE;
         pthread_mutex_lock(&lock_);
-        bool same = !cls_.empty() && ieq_u16(cls_, (const char16_t *)cls);
+        bool same = !cls_.empty() && ieq_u16(cls_, s);
         pthread_mutex_unlock(&lock_);
         return same ? TRUE : FALSE;
     }
@@ -753,11 +759,12 @@ bool *PathKeyList::singleton_locked()
 
 HRESULT WINAPI PathKeyList::GetCount(ULONG *count)
 {
-    if (!count) return WBEM_E_INVALID_PARAMETER;
+    if (!count || !tt_mem_writable(count, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
-    *count = ks ? (ULONG)ks->size() : 0;
+    ULONG n = ks ? (ULONG)ks->size() : 0;
     unlock();
+    *count = n;
     return S_OK;
 }
 

@@ -890,39 +890,45 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
         return lpAllocMore(cb, lpObject, out);
     };
     switch (pt) {
-    case PT_CLSID:
-        if (lpSrc->Value.lpguid) {
-            if (!tt_mem_readable(lpSrc->Value.lpguid, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
+    case PT_CLSID: {
+        const GUID *g = src.Value.lpguid;
+        if (g) {
+            if (!tt_mem_readable(g, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
             SCODE sc = alloc(sizeof(GUID), &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, lpSrc->Value.lpguid, sizeof(GUID));
+            memcpy(mem, g, sizeof(GUID));
             lpDest->Value.lpguid = (GUID *)mem;
         }
         break;
-    case PT_STRING8:
-        if (lpSrc->Value.lpszA) {
+    }
+    case PT_STRING8: {
+        const char *s = src.Value.lpszA;
+        if (s) {
             size_t l = 0;
-            if (!tt_safe_cstrnlen(lpSrc->Value.lpszA, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cstrnlen(s, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)(l + 1), &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, lpSrc->Value.lpszA, l + 1);
+            memcpy(mem, s, l + 1);
             lpDest->Value.lpszA = (LPSTR)mem;
         }
         break;
-    case PT_UNICODE:
-        if (lpSrc->Value.lpszW) {
+    }
+    case PT_UNICODE: {
+        const WCHAR *w = src.Value.lpszW;
+        if (w) {
             size_t l = 0;
-            if (!tt_safe_cwcsnlen(lpSrc->Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cwcsnlen(w, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
             size_t bytes = (l + 1) * sizeof(WCHAR);
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)bytes, &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, lpSrc->Value.lpszW, bytes);
+            memcpy(mem, w, bytes);
             lpDest->Value.lpszW = (LPWSTR)mem;
         }
         break;
+    }
     case PT_BINARY: {
         ULONG cb = src.Value.bin.cb;
         const BYTE *lpb = src.Value.bin.lpb;
@@ -941,18 +947,19 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     }
     default:
         if (pt & MV_FLAG) {
-            ULONG c = lpSrc->Value.MVl.cValues;
+            ULONG c = src.Value.MVl.cValues;
             if (!c) { lpDest->Value.MVl.lpl = nullptr; break; }
             USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
             auto copy_arr = [&](size_t elem) -> SCODE {
+                const void *src_arr = src.Value.MVl.lpl;
                 size_t bytes = 0;
-                if (!lpSrc->Value.MVl.lpl || !checked_mul_sz(c, elem, &bytes) || bytes > UINT32_MAX ||
-                    !tt_mem_readable(lpSrc->Value.MVl.lpl, bytes))
+                if (!src_arr || !checked_mul_sz(c, elem, &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(src_arr, bytes))
                     return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
                 SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
-                memcpy(mem, lpSrc->Value.MVl.lpl, bytes);
+                memcpy(mem, src_arr, bytes);
                 lpDest->Value.MVl.lpl = (LONG *)mem;
                 return S_OK;
             };
@@ -965,23 +972,27 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
             case PT_SYSTIME: return copy_arr(sizeof(MapiFileTime));
             case PT_CLSID: return copy_arr(sizeof(GUID));
             case PT_BINARY: {
+                const SBinary *src_bin = src.Value.MVbin.lpbin;
                 size_t bytes = 0;
-                if (!lpSrc->Value.MVbin.lpbin || !checked_mul_sz(c, sizeof(SBinary), &bytes) || bytes > UINT32_MAX ||
-                    !tt_mem_readable(lpSrc->Value.MVbin.lpbin, bytes))
+                if (!src_bin || !checked_mul_sz(c, sizeof(SBinary), &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(src_bin, bytes))
                     return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
                 SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
                 SBinary *arr = (SBinary *)mem;
                 for (ULONG i = 0; i < c; i++) {
-                    arr[i].cb = lpSrc->Value.MVbin.lpbin[i].cb;
-                    if (arr[i].cb) {
-                        if (!lpSrc->Value.MVbin.lpbin[i].lpb || !tt_mem_readable(lpSrc->Value.MVbin.lpbin[i].lpb, arr[i].cb))
+                    if (!tt_mem_readable(&src_bin[i], sizeof(SBinary)))
+                        return MAPI_E_INVALID_PARAMETER;
+                    SBinary elem = src_bin[i];
+                    arr[i].cb = elem.cb;
+                    if (elem.cb) {
+                        if (!elem.lpb || !tt_mem_readable(elem.lpb, elem.cb))
                             return MAPI_E_INVALID_PARAMETER;
                         LPVOID b = nullptr;
-                        sc = alloc(arr[i].cb, &b);
+                        sc = alloc(elem.cb, &b);
                         if (sc != S_OK) return sc;
-                        memcpy(b, lpSrc->Value.MVbin.lpbin[i].lpb, arr[i].cb);
+                        memcpy(b, elem.lpb, elem.cb);
                         arr[i].lpb = (BYTE *)b;
                     } else arr[i].lpb = nullptr;
                 }
@@ -989,22 +1000,26 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 break;
             }
             case PT_STRING8: {
+                const LPSTR *src_a = src.Value.MVszA.lppszA;
                 size_t bytes = 0;
-                if (!lpSrc->Value.MVszA.lppszA || !checked_mul_sz(c, sizeof(LPSTR), &bytes) || bytes > UINT32_MAX ||
-                    !tt_mem_readable(lpSrc->Value.MVszA.lppszA, bytes))
+                if (!src_a || !checked_mul_sz(c, sizeof(LPSTR), &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(src_a, bytes))
                     return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
                 SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
                 LPSTR *arr = (LPSTR *)mem;
                 for (ULONG i = 0; i < c; i++) {
-                    if (lpSrc->Value.MVszA.lppszA[i]) {
+                    if (!tt_mem_readable(&src_a[i], sizeof(LPSTR)))
+                        return MAPI_E_INVALID_PARAMETER;
+                    const char *sp = src_a[i];
+                    if (sp) {
                         size_t l = 0;
-                        if (!tt_safe_cstrnlen(lpSrc->Value.MVszA.lppszA[i], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (!tt_safe_cstrnlen(sp, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)(l + 1), &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, lpSrc->Value.MVszA.lppszA[i], l + 1);
+                        memcpy(s, sp, l + 1);
                         arr[i] = (LPSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -1012,23 +1027,27 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 break;
             }
             case PT_UNICODE: {
+                const LPWSTR *src_w = src.Value.MVszW.lppszW;
                 size_t bytes = 0;
-                if (!lpSrc->Value.MVszW.lppszW || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || bytes > UINT32_MAX ||
-                    !tt_mem_readable(lpSrc->Value.MVszW.lppszW, bytes))
+                if (!src_w || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(src_w, bytes))
                     return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
                 SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
                 LPWSTR *arr = (LPWSTR *)mem;
                 for (ULONG i = 0; i < c; i++) {
-                    if (lpSrc->Value.MVszW.lppszW[i]) {
+                    if (!tt_mem_readable(&src_w[i], sizeof(LPWSTR)))
+                        return MAPI_E_INVALID_PARAMETER;
+                    const WCHAR *wp = src_w[i];
+                    if (wp) {
                         size_t l = 0;
-                        if (!tt_safe_cwcsnlen(lpSrc->Value.MVszW.lppszW[i], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (!tt_safe_cwcsnlen(wp, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                         size_t sb = (l + 1) * sizeof(WCHAR);
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)sb, &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, lpSrc->Value.MVszW.lppszW[i], sb);
+                        memcpy(s, wp, sb);
                         arr[i] = (LPWSTR)s;
                     } else arr[i] = nullptr;
                 }

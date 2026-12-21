@@ -248,7 +248,8 @@ static void test_msxml_boundary(void)
     }
 
     /* DOMDocument60: IXMLDOMDocument slots:
-     * 55=getElementsByTagName, 60=get_parseError, 65=loadXML */
+     * 55=getElementsByTagName, 60=get_parseError, 65=loadXML,
+     * IXMLDOMDocument2: 80=setProperty, IXMLDOMDocument3: 83=importNode */
     RawCom *doc = NULL;
     hr = CoCreateInstance(&CLSID_DOMDoc60_t, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDoc2_t, (void **)&doc);
     CHECK(hr == S_OK && doc != NULL, "CoCreateInstance DOMDoc60 hr=%#lx", (unsigned long)hr);
@@ -290,6 +291,125 @@ static void test_msxml_boundary(void)
     }
 }
 
+/* ---- 3b. MSXML SEH unwind + cross-thread lock + SuspendThread check ---- */
+#define EXC_MSXML_UNWIND 0xE0051421u
+static jmp_buf g_msx_jmp;
+static volatile LONG g_msx_caught = 0;
+
+static LONG CALLBACK msx_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXC_MSXML_UNWIND) {
+        InterlockedIncrement(&g_msx_caught);
+        longjmp(g_msx_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct { IDispatch iface; LONG refs; } ThrowDisp;
+static HRESULT WINAPI td_qi(IDispatch *This, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch)) {
+        InterlockedIncrement(&((ThrowDisp *)This)->refs); *ppv = This; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI td_addref(IDispatch *This) { return InterlockedIncrement(&((ThrowDisp *)This)->refs); }
+static ULONG WINAPI td_release(IDispatch *This) { return InterlockedDecrement(&((ThrowDisp *)This)->refs); }
+static HRESULT WINAPI td_gtic(IDispatch *This, UINT *n) { (void)This; if (n) *n = 0; return S_OK; }
+static HRESULT WINAPI td_gti(IDispatch *This, UINT i, LCID l, ITypeInfo **t) { (void)This; (void)i; (void)l; if (t) *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI td_gid(IDispatch *This, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)This; (void)r; (void)n; (void)c; (void)l; (void)d; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI td_invoke(IDispatch *This, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae)
+{
+    (void)This; (void)id; (void)r; (void)l; (void)f; (void)p; (void)res; (void)e; (void)ae;
+    RaiseException(EXC_MSXML_UNWIND, 0, 0, NULL);
+    return E_FAIL;
+}
+static IDispatchVtbl g_td_vtbl = { td_qi, td_addref, td_release, td_gtic, td_gti, td_gid, td_invoke };
+
+typedef struct { RawCom *doc; RawCom *tpl; HANDLE ready_ev; volatile LONG stop; int ok; } MsxWorkerCtx;
+
+static DWORD WINAPI msx_unwind_worker(LPVOID arg)
+{
+    MsxWorkerCtx *ctx = (MsxWorkerCtx *)arg;
+    typedef HRESULT (WINAPI *setprop_fn)(void *, BSTR, VARIANT);
+    void **vt = (void **)ctx->doc->vtbl;
+    ThrowDisp disp = { { &g_td_vtbl }, 1 };
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_DISPATCH;
+    v.pdispVal = &disp.iface;
+    BSTR pname = SysAllocString(L"SelectionLanguage");
+    void *vh = AddVectoredExceptionHandler(1, msx_veh);
+    if (!setjmp(g_msx_jmp)) {
+        ((setprop_fn)vt[80])(ctx->doc, pname, v);
+    }
+    RemoveVectoredExceptionHandler(vh);
+    SysFreeString(pname);
+
+    /* Signal ready, then loop NodeDocLock + MiscLock while main thread tests SuspendThread/ResumeThread */
+    SetEvent(ctx->ready_ev);
+    typedef HRESULT (WINAPI *getbytag_fn)(void *, BSTR, void **);
+    typedef HRESULT (WINAPI *getsheet_fn)(void *, void **);
+    BSTR tag = SysAllocString(L"item");
+    void **tvt = (void **)ctx->tpl->vtbl;
+    while (!ctx->stop) {
+        void *nl = NULL;
+        if (((getbytag_fn)vt[55])(ctx->doc, tag, &nl) != S_OK || !nl) { ctx->ok = 0; break; }
+        IUnknown_Release((IUnknown *)nl);
+        void *sh = (void *)1;
+        if (((getsheet_fn)tvt[8])(ctx->tpl, &sh) != S_OK) { ctx->ok = 0; break; }
+        if (sh) IUnknown_Release((IUnknown *)sh);
+    }
+    SysFreeString(tag);
+    return 0;
+}
+
+static void test_msxml_unwind_and_suspend(void)
+{
+    RawCom *doc = NULL, *tpl = NULL;
+    HRESULT hr1 = CoCreateInstance(&CLSID_DOMDoc60_t, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDoc2_t, (void **)&doc);
+    HRESULT hr2 = CoCreateInstance(&CLSID_XSLTemplate_t, NULL, CLSCTX_INPROC_SERVER, &IID_IXSLTemplate_t, (void **)&tpl);
+    CHECK(hr1 == S_OK && doc && hr2 == S_OK && tpl, "MSXML unwind setup");
+    if (!doc || !tpl) { if (doc) IUnknown_Release((IUnknown *)doc); if (tpl) IUnknown_Release((IUnknown *)tpl); return; }
+
+    typedef HRESULT (WINAPI *loadxml_fn)(void *, BSTR, VARIANT_BOOL *);
+    typedef HRESULT (WINAPI *getbytag_fn)(void *, BSTR, void **);
+    void **vt = (void **)doc->vtbl;
+    BSTR xml = SysAllocString(L"<root><item/></root>");
+    VARIANT_BOOL ok = VARIANT_FALSE;
+    CHECK(((loadxml_fn)vt[65])(doc, xml, &ok) == S_OK && ok == VARIANT_TRUE, "MSXML unwind loadXML");
+    SysFreeString(xml);
+
+    MsxWorkerCtx ctx = { doc, tpl, CreateEventW(NULL, TRUE, FALSE, NULL), 0, 1 };
+    HANDLE ht = CreateThread(NULL, 0, msx_unwind_worker, &ctx, 0, NULL);
+    CHECK(ht != NULL, "CreateThread msx_unwind_worker");
+    if (ht) {
+        CHECK(WaitForSingleObject(ctx.ready_ev, 5000) == WAIT_OBJECT_0, "msx_unwind_worker completed SEH unwind");
+        CHECK(g_msx_caught == 1, "MSXML SEH exception caught (%ld)", (long)g_msx_caught);
+
+        /* Cross-thread acquisition of same DOMDocument + SuspendThread/ResumeThread must not deadlock */
+        BSTR tag = SysAllocString(L"item");
+        for (int i = 0; i < 20; i++) {
+            DWORD sc = SuspendThread(ht);
+            CHECK(sc != (DWORD)-1, "SuspendThread(msx worker) iter=%d", i);
+            void *nl = NULL;
+            HRESULT hr = ((getbytag_fn)vt[55])(doc, tag, &nl);
+            CHECK(hr == S_OK && nl != NULL, "cross-thread DOM access while worker suspended");
+            if (nl) IUnknown_Release((IUnknown *)nl);
+            CHECK(ResumeThread(ht) != (DWORD)-1, "ResumeThread(msx worker) iter=%d", i);
+            Sleep(1);
+        }
+        SysFreeString(tag);
+        InterlockedExchange(&ctx.stop, 1);
+        CHECK(WaitForSingleObject(ht, 5000) == WAIT_OBJECT_0, "msx_unwind_worker exited cleanly");
+        CHECK(ctx.ok == 1, "msx_unwind_worker loop ok");
+        CloseHandle(ht);
+    }
+    CloseHandle(ctx.ready_ev);
+    IUnknown_Release((IUnknown *)tpl);
+    IUnknown_Release((IUnknown *)doc);
+}
+
 /* ================================================================ 4. IWbemPath */
 static const CLSID CLSID_WbemDefPath_t = { 0xcf4cc405, 0xe2c5, 0x4ddd, { 0xb3, 0xce, 0x5e, 0x75, 0x82, 0xd8, 0xc9, 0xfa } };
 static const IID   IID_IWbemPath_t     = { 0x3bc15af2, 0x736c, 0x477e, { 0x9e, 0x51, 0x23, 0x8a, 0xf8, 0x66, 0x7d, 0xcc } };
@@ -298,7 +418,9 @@ static void test_wmiutils_boundary(void)
 {
     /* IWbemPath slots: 3=SetText, 4=GetText, 5=GetInfo, 6=SetServer, 7=GetServer,
      * 8=GetNamespaceCount, 9=SetNamespaceAt, 10=GetNamespaceAt, 11=RemoveNamespaceAt, 12=RemoveAllNamespaces,
-     * 13=GetScopeCount, 14=SetScope, 15=SetScopeFromText, ..., 20=SetClassName */
+     * 13=GetScopeCount, 14=SetScope, 15=SetScopeFromText, ..., 20=SetClassName, 21=GetClassName,
+     * 22=GetKeyList, 23=CreateClassPart, 24=DeleteClassPart, 25=IsRelative, 26=IsRelativeOrChild,
+     * 27=IsLocal, 28=IsSameClassName */
     RawCom *wp = NULL;
     HRESULT hr = CoCreateInstance(&CLSID_WbemDefPath_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemPath_t, (void **)&wp);
     CHECK(hr == S_OK && wp != NULL, "CoCreateInstance WbemDefPath hr=%#lx", (unsigned long)hr);
@@ -307,6 +429,11 @@ static void test_wmiutils_boundary(void)
     typedef HRESULT (WINAPI *set_str_fn)(void *, LPCWSTR);
     typedef HRESULT (WINAPI *get_cnt_fn)(void *, ULONG *);
     typedef HRESULT (WINAPI *set_idx_str_fn)(void *, ULONG, LPCWSTR);
+    typedef HRESULT (WINAPI *get_kl_fn)(void *, RawCom **);
+    typedef HRESULT (WINAPI *create_cp_fn)(void *, LONG, LPCWSTR);
+    typedef BOOL    (WINAPI *is_rel_fn)(void *, LPWSTR, LPWSTR);
+    typedef BOOL    (WINAPI *is_relc_fn)(void *, LPWSTR, LPWSTR, LONG);
+    typedef BOOL    (WINAPI *is_same_fn)(void *, LPCWSTR);
 
     CHECK(FAILED(((set_str_fn)vt[6])(wp, (LPCWSTR)g_noaccess)), "WbemDefPath::SetServer(noaccess)");
     CHECK(FAILED(((get_cnt_fn)vt[8])(wp, (ULONG *)g_readonly)), "WbemDefPath::GetNamespaceCount(ro)");
@@ -314,9 +441,33 @@ static void test_wmiutils_boundary(void)
     CHECK(FAILED(((get_cnt_fn)vt[13])(wp, (ULONG *)g_readonly)), "WbemDefPath::GetScopeCount(ro)");
     CHECK(FAILED(((set_idx_str_fn)vt[14])(wp, 0, (LPCWSTR)g_noaccess)), "WbemDefPath::SetScope(noaccess)");
     CHECK(FAILED(((set_str_fn)vt[20])(wp, (LPCWSTR)g_noaccess)), "WbemDefPath::SetClassName(noaccess)");
+    CHECK(FAILED(((create_cp_fn)vt[23])(wp, 0, (LPCWSTR)g_noaccess)), "WbemDefPath::CreateClassPart(noaccess)");
 
+    CHECK(((set_str_fn)vt[6])(wp, L"SRV1") == S_OK, "WbemDefPath::SetServer valid");
     CHECK(((set_idx_str_fn)vt[9])(wp, 0, L"root") == S_OK, "WbemDefPath::SetNamespaceAt valid");
     CHECK(((set_idx_str_fn)vt[14])(wp, 0, L"Win32_Process") == S_OK, "WbemDefPath::SetScope valid");
+    CHECK(((create_cp_fn)vt[23])(wp, 0, L"Win32_Service") == S_OK, "WbemDefPath::CreateClassPart valid");
+
+    CHECK(((is_rel_fn)vt[25])(wp, (LPWSTR)g_noaccess, L"root") == FALSE, "WbemDefPath::IsRelative(noaccess machine)");
+    CHECK(((is_rel_fn)vt[25])(wp, L"SRV1", (LPWSTR)g_noaccess) == FALSE, "WbemDefPath::IsRelative(noaccess ns)");
+    CHECK(((is_rel_fn)vt[25])(wp, L"SRV1", L"root") == TRUE, "WbemDefPath::IsRelative valid");
+    CHECK(((is_relc_fn)vt[26])(wp, (LPWSTR)g_noaccess, L"root", 0) == FALSE, "WbemDefPath::IsRelativeOrChild(noaccess machine)");
+    CHECK(((is_relc_fn)vt[26])(wp, L"SRV1", (LPWSTR)g_noaccess, 0) == FALSE, "WbemDefPath::IsRelativeOrChild(noaccess ns)");
+    CHECK(((is_relc_fn)vt[26])(wp, L"SRV1", L"root", 0) == TRUE, "WbemDefPath::IsRelativeOrChild valid");
+    CHECK(((is_same_fn)vt[28])(wp, (LPCWSTR)g_noaccess) == FALSE, "WbemDefPath::IsSameClassName(noaccess)");
+    CHECK(((is_same_fn)vt[28])(wp, L"win32_service") == TRUE, "WbemDefPath::IsSameClassName valid");
+
+    RawCom *kl = NULL;
+    CHECK(((get_kl_fn)vt[22])(wp, &kl) == S_OK && kl != NULL, "WbemDefPath::GetKeyList");
+    if (kl) {
+        void **kvt = (void **)kl->vtbl;
+        CHECK(FAILED(((get_cnt_fn)kvt[3])(kl, (ULONG *)g_readonly)), "PathKeyList::GetCount(ro)");
+        CHECK(FAILED(((get_cnt_fn)kvt[3])(kl, (ULONG *)g_noaccess)), "PathKeyList::GetCount(noaccess)");
+        ULONG kc = 99;
+        CHECK(((get_cnt_fn)kvt[3])(kl, &kc) == S_OK && kc == 0, "PathKeyList::GetCount valid");
+        IUnknown_Release((IUnknown *)kl);
+    }
+
     ULONG nsc = 0, scc = 0;
     CHECK(((get_cnt_fn)vt[8])(wp, &nsc) == S_OK && nsc == 1, "GetNamespaceCount == 1");
     CHECK(((get_cnt_fn)vt[13])(wp, &scc) == S_OK && scc == 1, "GetScopeCount == 1");
@@ -874,6 +1025,178 @@ static void test_rpc_ep_boundary(void)
     CHECK(st == RPC_S_INVALID_ARG, "RpcEpUnregister(noaccess spec) st=%ld", (long)st);
 }
 
+/* ---- 8. mapi32 PropCopyMore mid-call lpAllocMore mutation (all types + MV elements) ---- */
+typedef struct { ULONG cb; BYTE *lpb; } MapiSBinary_t;
+typedef struct { ULONG cValues; LONG *lpl; } MapiSLongArray_t;
+typedef struct { ULONG cValues; MapiSBinary_t *lpbin; } MapiSBinArray_t;
+typedef struct { ULONG cValues; LPSTR *lppszA; } MapiSAArray_t;
+typedef struct { ULONG cValues; LPWSTR *lppszW; } MapiSWArray_t;
+typedef union {
+    LPSTR lpszA;
+    LPWSTR lpszW;
+    GUID *lpguid;
+    MapiSBinary_t bin;
+    MapiSLongArray_t MVl;
+    MapiSBinArray_t MVbin;
+    MapiSAArray_t MVszA;
+    MapiSWArray_t MVszW;
+    LONGLONG pad;
+} MapiPV_t;
+typedef struct { ULONG ulPropTag; ULONG dwAlignPad; MapiPV_t Value; } MapiSPropValue_t;
+typedef SCODE (WINAPI *pfn_AllocMore)(ULONG, LPVOID, LPVOID *);
+typedef SCODE (WINAPI *pfn_PropCopyMore)(MapiSPropValue_t *, const MapiSPropValue_t *, pfn_AllocMore, LPVOID);
+
+typedef struct {
+    MapiSPropValue_t *src;
+    MapiSBinary_t *mv_bin;
+    LPSTR *mv_a;
+    LPWSTR *mv_w;
+    int calls;
+    void *allocs[16];
+    int nallocs;
+} MapiMutCtx;
+
+static SCODE WINAPI mapi_mutating_alloc_more(ULONG cb, LPVOID obj, LPVOID *out)
+{
+    MapiMutCtx *ctx = (MapiMutCtx *)obj;
+    ctx->calls++;
+    /* Poison *lpSrc on the first alloc callback to catch any re-read of lpSrc->Value.* */
+    if (ctx->src) {
+        USHORT pt = (USHORT)(ctx->src->ulPropTag & 0xFFFFu);
+        if (pt == 0x0048u /* PT_CLSID */) ctx->src->Value.lpguid = (GUID *)g_noaccess;
+        else if (pt == 0x001Eu /* PT_STRING8 */) ctx->src->Value.lpszA = (LPSTR)g_noaccess;
+        else if (pt == 0x001Fu /* PT_UNICODE */) ctx->src->Value.lpszW = (LPWSTR)g_noaccess;
+        else if (pt == 0x0102u /* PT_BINARY */) { ctx->src->Value.bin.cb = 0x7FFFFFFFu; ctx->src->Value.bin.lpb = (BYTE *)g_noaccess; }
+        else if (pt & 0x1000u /* MV_FLAG */) { ctx->src->Value.MVl.cValues = 0x7FFFFFFFu; ctx->src->Value.MVl.lpl = (LONG *)g_noaccess; }
+    }
+    /* Poison MV element descriptor on element alloc (call >= 2) to catch re-read of lpbin[i]/lppszA[i]/lppszW[i] */
+    if (ctx->calls >= 2) {
+        if (ctx->mv_bin) { ctx->mv_bin[0].cb = 0x7FFFFFFFu; ctx->mv_bin[0].lpb = (BYTE *)g_noaccess; }
+        if (ctx->mv_a) ctx->mv_a[0] = (LPSTR)g_noaccess;
+        if (ctx->mv_w) ctx->mv_w[0] = (LPWSTR)g_noaccess;
+    }
+    void *p = calloc(1, cb ? cb : 1);
+    if (!p) return E_OUTOFMEMORY;
+    if (ctx->nallocs < 16) ctx->allocs[ctx->nallocs++] = p;
+    *out = p;
+    return S_OK;
+}
+
+static void mapi_free_ctx(MapiMutCtx *ctx)
+{
+    for (int i = 0; i < ctx->nallocs; i++) free(ctx->allocs[i]);
+    ctx->nallocs = 0;
+    ctx->calls = 0;
+}
+
+static void test_mapi_prop_copy_more(void)
+{
+    HMODULE mapi = LoadLibraryW(L"mapi32.dll");
+    CHECK(mapi != NULL, "LoadLibrary mapi32.dll");
+    if (!mapi) return;
+    pfn_PropCopyMore pCopy = (pfn_PropCopyMore)GetProcAddress(mapi, "PropCopyMore");
+    if (!pCopy) pCopy = (pfn_PropCopyMore)GetProcAddress(mapi, "PropCopyMore@16");
+    CHECK(pCopy != NULL, "PropCopyMore export");
+    if (!pCopy) return;
+
+    MapiSPropValue_t src, dst;
+    MapiMutCtx ctx;
+
+    /* PT_CLSID */
+    GUID g_in = { 0x1420AAAAu, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } };
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x00010048u; src.Value.lpguid = &g_in; ctx.src = &src;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.lpguid &&
+          memcmp(dst.Value.lpguid, &g_in, sizeof(g_in)) == 0, "PropCopyMore PT_CLSID mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_STRING8 */
+    char sa_in[] = "hunt5-ansi";
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x0002001Eu; src.Value.lpszA = sa_in; ctx.src = &src;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.lpszA &&
+          strcmp(dst.Value.lpszA, sa_in) == 0, "PropCopyMore PT_STRING8 mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_UNICODE */
+    WCHAR sw_in[] = L"hunt5-wide";
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x0003001Fu; src.Value.lpszW = sw_in; ctx.src = &src;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.lpszW &&
+          wcscmp(dst.Value.lpszW, sw_in) == 0, "PropCopyMore PT_UNICODE mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_BINARY */
+    BYTE bin_in[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60 };
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x00040102u; src.Value.bin.cb = 6; src.Value.bin.lpb = bin_in; ctx.src = &src;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.bin.cb == 6 &&
+          dst.Value.bin.lpb && memcmp(dst.Value.bin.lpb, bin_in, 6) == 0, "PropCopyMore PT_BINARY mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_MV_LONG */
+    LONG mvl_in[2] = { 42, 99 };
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x00051003u; src.Value.MVl.cValues = 2; src.Value.MVl.lpl = mvl_in; ctx.src = &src;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.MVl.cValues == 2 &&
+          dst.Value.MVl.lpl && dst.Value.MVl.lpl[1] == 99, "PropCopyMore PT_MV_LONG mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_MV_BINARY (mutates both *lpSrc and mv_bin[0] mid-call) */
+    MapiSBinary_t mvb_in[1] = { { 6, bin_in } };
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x00061102u; src.Value.MVbin.cValues = 1; src.Value.MVbin.lpbin = mvb_in;
+    ctx.src = &src; ctx.mv_bin = mvb_in;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.MVbin.lpbin &&
+          dst.Value.MVbin.lpbin[0].cb == 6 && memcmp(dst.Value.MVbin.lpbin[0].lpb, bin_in, 6) == 0,
+          "PropCopyMore PT_MV_BINARY element mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_MV_STRING8 (mutates both *lpSrc and mv_a[0] mid-call) */
+    LPSTR mva_in[1] = { sa_in };
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x0007101Eu; src.Value.MVszA.cValues = 1; src.Value.MVszA.lppszA = mva_in;
+    ctx.src = &src; ctx.mv_a = mva_in;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.MVszA.lppszA &&
+          strcmp(dst.Value.MVszA.lppszA[0], sa_in) == 0, "PropCopyMore PT_MV_STRING8 element mid-call mutation");
+    mapi_free_ctx(&ctx);
+
+    /* PT_MV_UNICODE (mutates both *lpSrc and mv_w[0] mid-call) */
+    LPWSTR mvw_in[1] = { sw_in };
+    memset(&src, 0, sizeof(src)); memset(&dst, 0, sizeof(dst)); memset(&ctx, 0, sizeof(ctx));
+    src.ulPropTag = 0x0008101Fu; src.Value.MVszW.cValues = 1; src.Value.MVszW.lppszW = mvw_in;
+    ctx.src = &src; ctx.mv_w = mvw_in;
+    CHECK(pCopy(&dst, &src, mapi_mutating_alloc_more, &ctx) == S_OK && dst.Value.MVszW.lppszW &&
+          wcscmp(dst.Value.MVszW.lppszW[0], sw_in) == 0, "PropCopyMore PT_MV_UNICODE element mid-call mutation");
+    mapi_free_ctx(&ctx);
+}
+
+/* ---- 9. NtUserSetClipboardData boundary & snapshot ---- */
+typedef struct { void *data; size_t size; BOOL cache_only; UINT seqno; } W32SetClipParams_t;
+typedef LONG (WINAPI *pfn_NtUserSetClipboardData)(UINT, HANDLE, W32SetClipParams_t *);
+
+static void test_ntuser_set_clipboard_data(void)
+{
+    HMODULE w32 = LoadLibraryW(L"win32u.dll");
+    CHECK(w32 != NULL, "LoadLibrary win32u.dll");
+    if (!w32) return;
+    pfn_NtUserSetClipboardData pSet = (pfn_NtUserSetClipboardData)GetProcAddress(w32, "NtUserSetClipboardData");
+    CHECK(pSet != NULL, "NtUserSetClipboardData export");
+    if (!pSet) return;
+
+    CHECK(pSet(CF_TEXT, NULL, (W32SetClipParams_t *)g_readonly) == (LONG)0xC0000005u, "NtUserSetClipboardData(ro params)");
+    W32SetClipParams_t bad_p = { g_noaccess, 16, FALSE, 0 };
+    CHECK(pSet(CF_TEXT, NULL, &bad_p) == (LONG)0xC0000005u, "NtUserSetClipboardData(noaccess data)");
+
+    if (OpenClipboard(NULL)) {
+        EmptyClipboard();
+        char buf[32] = "hunt5-clip";
+        W32SetClipParams_t ok_p = { buf, sizeof(buf), FALSE, 0 };
+        CHECK(pSet(CF_TEXT, NULL, &ok_p) == 0, "NtUserSetClipboardData valid");
+        CloseClipboard();
+    }
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -883,6 +1206,7 @@ int main(void)
     test_crypt_find_oid_info();
     test_propsys_boundary_and_spy();
     test_msxml_boundary();
+    test_msxml_unwind_and_suspend();
     test_wmiutils_boundary();
     test_urlmon_continue_unwind();
     test_msctf_and_fastpath_hooks();
@@ -893,6 +1217,8 @@ int main(void)
     test_reg_install_boundary();
     test_pfx_table();
     test_rpc_ep_boundary();
+    test_mapi_prop_copy_more();
+    test_ntuser_set_clipboard_data();
 
     CoUninitialize();
     if (g_fail) {
