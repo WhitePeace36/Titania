@@ -48,6 +48,35 @@ typedef struct {
     LMON_VTBL Monitor;
 } LMON_EX;
 
+typedef struct {
+    LMON_EX *pm;
+    PVOID volatile hp;
+    LONG volatile stop;
+    LONG writes_ok;
+    LONG writes_bad_err;
+} LmonStressCtx;
+
+static DWORD WINAPI lmon_writer_thread(LPVOID param)
+{
+    LmonStressCtx *c = (LmonStressCtx *)param;
+    BYTE payload[32];
+    memset(payload, 'A', sizeof(payload));
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        HANDLE h = (HANDLE)InterlockedCompareExchangePointer(&c->hp, NULL, NULL);
+        if (!h) { Sleep(0); continue; }
+        DWORD wr = 0;
+        SetLastError(0);
+        if (c->pm->Monitor.pfnWritePort(h, payload, sizeof(payload), &wr)) {
+            if (wr == sizeof(payload)) InterlockedIncrement(&c->writes_ok);
+            else InterlockedIncrement(&c->writes_bad_err);
+        } else {
+            DWORD gle = GetLastError();
+            if (gle != ERROR_INVALID_HANDLE) InterlockedIncrement(&c->writes_bad_err);
+        }
+    }
+    return 0;
+}
+
 static void test_localspl(void)
 {
     HMODULE hm = LoadLibraryW(L"localspl.dll");
@@ -121,13 +150,18 @@ static void test_localspl(void)
     }
     DeleteFileW(tfile);
 
-    /* 4. XcvDataPort: MonitorUI ignores hXcv & is case-sensitive; DeletePort returns ERROR_FILE_NOT_FOUND; PortIsValid ignores cbIn */
+    /* 4. XcvDataPort vs XcvDataW: MonitorUI, DeletePort, PortIsValid page-boundary & huge cbIn */
     HANDLE hx = NULL;
     CHECK(pm->Monitor.pfnXcvOpenPort(L"", SERVER_ACCESS_ADMINISTER, &hx) && hx != NULL, "XcvOpenPort failed");
     DWORD need = 0;
     WCHAR uibuf[64] = { 0 };
     DWORD r = pm->Monitor.pfnXcvDataPort(NULL, L"MonitorUI", NULL, 0, (BYTE *)uibuf, sizeof(uibuf), &need);
     CHECK(r == ERROR_SUCCESS && wcscmp(uibuf, L"localui.dll") == 0, "MonitorUI(NULL) r=%lu", r);
+    /* XcvDataW (winspool) validates hXcv BEFORE MonitorUI, unlike localspl!XcvDataPort */
+    DWORD xstatus = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    BOOL xok = XcvDataW(NULL, L"MonitorUI", NULL, 0, (BYTE *)uibuf, sizeof(uibuf), &need, &xstatus);
+    CHECK(!xok && GetLastError() == ERROR_INVALID_HANDLE, "XcvDataW(NULL, MonitorUI) ok=%d gle=%lu", xok, GetLastError());
     r = pm->Monitor.pfnXcvDataPort(hx, L"monitorui", NULL, 0, (BYTE *)uibuf, sizeof(uibuf), &need);
     CHECK(r == ERROR_INVALID_PARAMETER, "lowercase monitorui r=%lu", r);
     r = pm->Monitor.pfnXcvDataPort(hx, L"DeletePort", (BYTE *)L"no_such_port_1429",
@@ -137,17 +171,93 @@ static void test_localspl(void)
     CHECK(r == ERROR_SUCCESS, "PortIsValid cbIn=0 r=%lu", r);
     r = pm->Monitor.pfnXcvDataPort(hx, L"PortIsValid", (BYTE *)L"LPT1:", 1, NULL, 0, &need);
     CHECK(r == ERROR_SUCCESS, "PortIsValid cbIn=1 r=%lu", r);
+    /* PortIsValid with string at end of page before PAGE_NOACCESS and huge cbInputData */
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pg != NULL, "VirtualAlloc for PortIsValid page-boundary test failed");
+    if (pg) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp), "VirtualProtect PAGE_NOACCESS");
+        WCHAR *near_end = (WCHAR *)(pg + 0x1000 - 6 * sizeof(WCHAR));
+        memcpy(near_end, L"LPT1:", 6 * sizeof(WCHAR));
+        r = pm->Monitor.pfnXcvDataPort(hx, L"PortIsValid", (BYTE *)near_end, 0x100000u, NULL, 0, &need);
+        CHECK(r == ERROR_SUCCESS, "XcvDataPort PortIsValid page-boundary huge cbIn r=%lu", r);
+        xstatus = 0xdeadbeef;
+        xok = XcvDataW(hx, L"PortIsValid", (BYTE *)near_end, 0x100000u, NULL, 0, &need, &xstatus);
+        CHECK(xok && xstatus == ERROR_SUCCESS, "XcvDataW PortIsValid page-boundary huge cbIn ok=%d st=%lu", xok, xstatus);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
     pm->Monitor.pfnXcvClosePort(hx);
+
+    /* 5. Concurrent WritePort + EndDocPort / ClosePort stress without handle corruption */
+    WCHAR tfile2[MAX_PATH];
+    GetTempFileNameW(tdir, L"w14", 0, tfile2);
+    DOC_INFO_1W di2 = { 0 };
+    di2.pOutputFile = tfile2;
+
+    HANDLE hp2 = NULL;
+    CHECK(pm->Monitor.pfnOpenPort((LPWSTR)L"FILE:", &hp2) && hp2 != NULL, "stress OpenPort failed");
+    if (hp2) {
+        LmonStressCtx ctx = { pm, hp2, 0, 0, 0 };
+        HANDLE th[2] = {
+            CreateThread(NULL, 0, lmon_writer_thread, &ctx, 0, NULL),
+            CreateThread(NULL, 0, lmon_writer_thread, &ctx, 0, NULL)
+        };
+        CHECK(th[0] != NULL && th[1] != NULL, "stress CreateThread failed");
+        for (int i = 0; i < 48; i++) {
+            CHECK(pm->Monitor.pfnStartDocPort(hp2, (LPWSTR)L"prn", 1, 1, (BYTE *)&di2), "stress StartDocPort %d", i);
+            Sleep(0);
+            CHECK(pm->Monitor.pfnEndDocPort(hp2), "stress EndDocPort %d", i);
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(ev != NULL && SetEvent(ev) && CloseHandle(ev), "EndDocPort race canary handle %d", i);
+        }
+        InterlockedExchange(&ctx.stop, 1);
+        for (int i = 0; i < 2; i++) {
+            if (th[i]) { WaitForSingleObject(th[i], 5000); CloseHandle(th[i]); }
+        }
+        CHECK(pm->Monitor.pfnClosePort(hp2), "stress ClosePort failed");
+        CHECK(ctx.writes_bad_err == 0, "WritePort+EndDocPort unexpected errors=%ld", ctx.writes_bad_err);
+    }
+    {
+        LmonStressCtx ctx = { pm, NULL, 0, 0, 0 };
+        HANDLE th[2] = {
+            CreateThread(NULL, 0, lmon_writer_thread, &ctx, 0, NULL),
+            CreateThread(NULL, 0, lmon_writer_thread, &ctx, 0, NULL)
+        };
+        CHECK(th[0] != NULL && th[1] != NULL, "close-stress CreateThread failed");
+        for (int i = 0; i < 32; i++) {
+            HANDLE hcur = NULL;
+            CHECK(pm->Monitor.pfnOpenPort((LPWSTR)L"FILE:", &hcur) && hcur != NULL, "close-stress OpenPort %d", i);
+            if (!hcur) continue;
+            CHECK(pm->Monitor.pfnStartDocPort(hcur, (LPWSTR)L"prn", 1, 1, (BYTE *)&di2), "close-stress StartDocPort %d", i);
+            InterlockedExchangePointer(&ctx.hp, hcur);
+            Sleep(0);
+            CHECK(pm->Monitor.pfnClosePort(hcur), "close-stress ClosePort %d", i);
+            InterlockedExchangePointer(&ctx.hp, NULL);
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CHECK(ev != NULL && SetEvent(ev) && CloseHandle(ev), "ClosePort race canary handle %d", i);
+        }
+        InterlockedExchange(&ctx.stop, 1);
+        for (int i = 0; i < 2; i++) {
+            if (th[i]) { WaitForSingleObject(th[i], 5000); CloseHandle(th[i]); }
+        }
+        CHECK(ctx.writes_bad_err == 0, "WritePort+ClosePort unexpected errors=%ld", ctx.writes_bad_err);
+    }
+    DeleteFileW(tfile2);
     FreeLibrary(hm);
 }
 
 /* ---- oleacc ---- */
 static const GUID kSID_AccFromDAWrapper =
     { 0x33f139ee, 0xe509, 0x47f7, { 0xbf, 0x39, 0x83, 0x76, 0x44, 0xf7, 0x45, 0x76 } };
+static const GUID kIIS_IsOleaccProxy =
+    { 0x902697fa, 0x80e4, 0x4560, { 0x80, 0x2a, 0xa1, 0x3f, 0x22, 0xa6, 0x47, 0x09 } };
+static const GUID kSID_UnknownTest =
+    { 0x14291429, 0x1429, 0x4429, { 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 } };
 
 typedef struct TestAcc {
     IAccessible IAccessible_iface;
     IOleWindow IOleWindow_iface;
+    IServiceProvider IServiceProvider_iface;
     LONG ref;
     struct TestAcc *parent;
     struct TestAcc *child;
@@ -158,6 +268,7 @@ typedef struct TestAcc {
     int parent_calls;
     int nav_calls;
     int name_calls;
+    int sp_calls;
 } TestAcc;
 
 static TestAcc g_acc_parent, g_acc_child;
@@ -172,6 +283,11 @@ static HRESULT WINAPI tacc_QI(IAccessible *iface, REFIID riid, void **out)
     }
     if (IsEqualIID(riid, &IID_IOleWindow)) {
         *out = &t->IOleWindow_iface;
+        InterlockedIncrement(&t->ref);
+        return S_OK;
+    }
+    if (IsEqualIID(riid, &IID_IServiceProvider)) {
+        *out = &t->IServiceProvider_iface;
         InterlockedIncrement(&t->ref);
         return S_OK;
     }
@@ -275,6 +391,24 @@ static HRESULT WINAPI tow_GetWindow(IOleWindow *ow, HWND *ph)
 static HRESULT WINAPI tow_CSH(IOleWindow *ow, BOOL b) { (void)ow; (void)b; return E_NOTIMPL; }
 static IOleWindowVtbl g_tow_vtbl = { tow_QI, tow_AddRef, tow_Release, tow_GetWindow, tow_CSH };
 
+static TestAcc *from_sp(IServiceProvider *sp) { return (TestAcc *)((BYTE *)sp - offsetof(TestAcc, IServiceProvider_iface)); }
+static HRESULT WINAPI tsp_QI(IServiceProvider *sp, REFIID r, void **o) { return tacc_QI(&from_sp(sp)->IAccessible_iface, r, o); }
+static ULONG WINAPI tsp_AddRef(IServiceProvider *sp) { return tacc_AddRef(&from_sp(sp)->IAccessible_iface); }
+static ULONG WINAPI tsp_Release(IServiceProvider *sp) { return tacc_Release(&from_sp(sp)->IAccessible_iface); }
+static HRESULT WINAPI tsp_QueryService(IServiceProvider *sp, REFGUID svc, REFIID riid, void **out)
+{
+    TestAcc *t = from_sp(sp);
+    t->sp_calls++;
+    if (IsEqualGUID(svc, &kIIS_IsOleaccProxy) && IsEqualIID(riid, &IID_IUnknown)) {
+        *out = &t->IAccessible_iface;
+        InterlockedIncrement(&t->ref);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static IServiceProviderVtbl g_tsp_vtbl = { tsp_QI, tsp_AddRef, tsp_Release, tsp_QueryService };
+
 static int g_qidx_hits;
 static LRESULT WINAPI acc_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -305,10 +439,12 @@ static void test_oleacc(void)
     memset(&g_acc_child, 0, sizeof(g_acc_child));
     g_acc_parent.IAccessible_iface.lpVtbl = &g_tacc_vtbl;
     g_acc_parent.IOleWindow_iface.lpVtbl = &g_tow_vtbl;
+    g_acc_parent.IServiceProvider_iface.lpVtbl = &g_tsp_vtbl;
     g_acc_parent.ref = 1;
     g_acc_parent.child = &g_acc_child;
     g_acc_child.IAccessible_iface.lpVtbl = &g_tacc_vtbl;
     g_acc_child.IOleWindow_iface.lpVtbl = &g_tow_vtbl;
+    g_acc_child.IServiceProvider_iface.lpVtbl = &g_tsp_vtbl;
     g_acc_child.ref = 1;
     g_acc_child.parent = &g_acc_parent;
 
@@ -338,6 +474,19 @@ static void test_oleacc(void)
             CHECK(IServiceProvider_QueryService(sp, &kSID_AccFromDAWrapper, &IID_IAccessible, (void **)&unw) == S_OK &&
                   unw == &g_acc_child.IAccessible_iface, "SID_AccFromDAWrapper unwrap");
             if (unw) IAccessible_Release(unw);
+
+            /* Non-SID_AccFromDAWrapper services forward to inner IServiceProvider */
+            IUnknown *fwd = NULL;
+            g_acc_child.sp_calls = 0;
+            hr = IServiceProvider_QueryService(sp, &kIIS_IsOleaccProxy, &IID_IUnknown, (void **)&fwd);
+            CHECK(hr == S_OK && fwd == (IUnknown *)&g_acc_child.IAccessible_iface && g_acc_child.sp_calls == 1,
+                  "DA QueryService forward IIS_IsOleaccProxy hr=%#lx calls=%d", hr, g_acc_child.sp_calls);
+            if (fwd) IUnknown_Release(fwd);
+            fwd = (IUnknown *)(ULONG_PTR)0xdeadbeef;
+            hr = IServiceProvider_QueryService(sp, &kSID_UnknownTest, &IID_IUnknown, (void **)&fwd);
+            CHECK(hr == E_NOINTERFACE && fwd == NULL && g_acc_child.sp_calls == 2,
+                  "DA QueryService forward unknown hr=%#lx calls=%d", hr, g_acc_child.sp_calls);
+
             IServiceProvider_Release(sp);
         }
         g_acc_child.parent_calls = 0;
@@ -434,7 +583,8 @@ static void test_oleacc(void)
         IAccessible_Release(acc);
     }
 
-    /* accHitTest on visible child + destroyed-window parity */
+    /* accHitTest on visible child + child extending past parent bounds + destroyed-window parity */
+    HWND ovf = CreateWindowW(L"STATIC", L"overflow", WS_VISIBLE | WS_CHILD, 180, 10, 120, 40, host, NULL, NULL, NULL);
     ShowWindow(host, SW_SHOW);
     CHECK(CreateStdAccessibleObject(host, OBJID_CLIENT, &IID_IAccessible, (void **)&acc) == S_OK, "CSAO host");
     if (acc) {
@@ -444,6 +594,17 @@ static void test_oleacc(void)
         VariantInit(&hit);
         CHECK(IAccessible_accHitTest(acc, pt.x, pt.y, &hit) == S_OK && V_VT(&hit) == VT_DISPATCH && V_DISPATCH(&hit) != NULL,
               "accHitTest child vt=%d", V_VT(&hit));
+        VariantClear(&hit);
+
+        RECT hrc = { 0 }, orc = { 0 };
+        CHECK(GetWindowRect(host, &hrc) && GetWindowRect(ovf, &orc), "GetWindowRect host/ovf");
+        CHECK(orc.right > hrc.right, "overflow child should extend past host (%ld <= %ld)", orc.right, hrc.right);
+        LONG out_x = hrc.right + 10, out_y = orc.top + 5;
+        CHECK(out_x >= orc.left && out_x < orc.right && out_y >= orc.top && out_y < orc.bottom,
+              "out point not inside overflow child");
+        VariantInit(&hit);
+        hr = IAccessible_accHitTest(acc, out_x, out_y, &hit);
+        CHECK(hr == S_FALSE && V_VT(&hit) == VT_EMPTY, "accHitTest outside parent hr=%#lx vt=%d", hr, V_VT(&hit));
         VariantClear(&hit);
 
         DestroyWindow(host);

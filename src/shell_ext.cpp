@@ -4932,7 +4932,12 @@ public:
         static void *slot_, *s_vis_;
         auto pGwr = (gwr_t)tt_cached_builtin(&slot_, "user32", "GetWindowRect");
         auto pVis = (vis_t)tt_cached_builtin(&s_vis_, "user32", "IsWindowVisible");
-        if (objid_ == OBJID_CLIENT_ && pVis && pVis(hwnd_) && pGwr) {
+        RECT rc = {};
+        if (!pGwr || !pGwr(hwnd_, &rc) || xLeft < rc.left || xLeft >= rc.right || yTop < rc.top || yTop >= rc.bottom) {
+            memcpy(pvarID, &v, sizeof v);
+            return S_FALSE;
+        }
+        if (objid_ == OBJID_CLIENT_ && pVis && pVis(hwnd_)) {
             std::vector<HWND> kids = acc_direct_children(hwnd_);
             for (HWND c : kids) {
                 RECT crc = {};
@@ -4947,15 +4952,10 @@ public:
                 }
             }
         }
-        RECT rc = {};
-        if (pGwr && pGwr(hwnd_, &rc) && xLeft >= rc.left && xLeft < rc.right && yTop >= rc.top && yTop < rc.bottom) {
-            v.vt = VT_I4;
-            v.lVal = CHILDID_SELF_;
-            memcpy(pvarID, &v, sizeof v);
-            return S_OK;
-        }
+        v.vt = VT_I4;
+        v.lVal = CHILDID_SELF_;
         memcpy(pvarID, &v, sizeof v);
-        return S_FALSE;
+        return S_OK;
     }
     HRESULT WINAPI accDoDefaultAction(AccVar_ varID) override { return is_self(varID) ? S_FALSE : E_INVALIDARG_; }   /* none to do */
     HRESULT WINAPI put_accName(AccVar_, WCHAR *) override { return E_NOTIMPL_; }
@@ -5064,6 +5064,14 @@ HRESULT WINAPI AccDAServiceProviderTearOff::QueryService(const GUID &guidService
     if (!psvc || !piid || !tt_mem_readable(psvc, sizeof(GUID)) || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
     if (*psvc == SID_AccFromDAWrapper_acc && owner->inner())
         return owner->inner()->QueryInterface(*piid, ppvObject);
+    if (owner->inner()) {
+        IServiceProvider_acc *isp = nullptr;
+        if (owner->inner()->QueryInterface(IID_IServiceProvider_acc, (void **)&isp) == S_OK && isp) {
+            HRESULT hr = isp->QueryService(*psvc, *piid, ppvObject);
+            isp->Release();
+            return hr;
+        }
+    }
     return E_INVALIDARG_;
 }
 
