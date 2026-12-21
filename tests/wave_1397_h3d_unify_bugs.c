@@ -488,6 +488,53 @@ static void test_vbscript_regexp(void)
     const LONG idx_utf[] = { 1, 4 };
     check_vbs_matches(re, L"x", VARIANT_TRUE, VARIANT_FALSE, VARIANT_FALSE, utf_src, 2, idx_utf, "VBS UTF-16 FirstIndex");
 
+    /* Review #546-1: VBScript '.' across multi-byte UTF-8 ("€a", "éa") must not drift FirstIndex of 'a' */
+    {
+        const WCHAR euro_a[] = { 0x20AC, L'a', 0 }; /* 3-byte UTF-8 + 'a' at UTF-16 index 1 */
+        const WCHAR eac_a[]  = { 0x00E9, L'a', 0 }; /* 2-byte UTF-8 + 'a' at UTF-16 index 1 */
+        const WCHAR *cases[2] = { euro_a, eac_a };
+        for (int ci = 0; ci < 2; ci++) {
+            BSTR bp = SysAllocString(L".");
+            BSTR bs = SysAllocString(cases[ci]);
+            re->lpVtbl->put_Pattern(re, bp);
+            re->lpVtbl->put_Global(re, VARIANT_TRUE);
+            re->lpVtbl->put_IgnoreCase(re, VARIANT_FALSE);
+            re->lpVtbl->put_Multiline(re, VARIANT_FALSE);
+            IDispatch *mcd = NULL;
+            CHECK(re->lpVtbl->Execute(re, bs, &mcd) == S_OK && mcd != NULL, "VBS UTF-8 '.' Execute[%d]", ci);
+            if (mcd) {
+                IMatchColl2_c *mc = NULL;
+                if (IDispatch_QueryInterface(mcd, &kIID_IMatchColl2, (void **)&mc) == S_OK && mc) {
+                    LONG cnt = 0;
+                    mc->lpVtbl->get_Count(mc, &cnt);
+                    CHECK(cnt >= 2, "VBS UTF-8 '.' count[%d]=%ld", ci, (long)cnt);
+                    if (cnt >= 2) {
+                        IDispatch *md = NULL;
+                        if (mc->lpVtbl->get_Item(mc, cnt - 1, &md) == S_OK && md) {
+                            IMatch2_c *m = NULL;
+                            if (IDispatch_QueryInterface(md, &kIID_IMatch2, (void **)&m) == S_OK && m) {
+                                BSTR mv = NULL;
+                                LONG fi = -1;
+                                m->lpVtbl->get_Value(m, &mv);
+                                m->lpVtbl->get_FirstIndex(m, &fi);
+                                CHECK(mv && wcscmp(mv, L"a") == 0 && fi == 1,
+                                      "VBS UTF-8 '.' last match[%d]: val=%ls FirstIndex=%ld (want 'a' @ 1)",
+                                      ci, mv ? mv : L"(null)", (long)fi);
+                                if (mv) SysFreeString(mv);
+                                m->lpVtbl->Release(m);
+                            }
+                            IDispatch_Release(md);
+                        }
+                    }
+                    mc->lpVtbl->Release(mc);
+                }
+                IDispatch_Release(mcd);
+            }
+            SysFreeString(bp);
+            SysFreeString(bs);
+        }
+    }
+
     /* Scaling test: 100,000-char string (50,000 matches) — O(N) must complete quickly (< 5s) */
     const int PAIRS = 50000;
     WCHAR *big = (WCHAR *)malloc(((size_t)PAIRS * 2 + 1) * sizeof(WCHAR));
@@ -615,6 +662,13 @@ static void test_jscript_regexp(void)
             L"  var r3 = 'ab'.match(/a|ab/g); if (!r3 || r3.length !== 1 || r3[0] !== 'a') ok = 0;\n"
             L"  var r4 = 'foo bar foo bar'.replace(/foo|bar/g, 'Z'); if (r4 !== 'Z Z Z Z') ok = 0;\n"
             L"  var s1 = 'a,b,,c'.split(/,/); if (!s1 || s1.length !== 3 || s1[0] !== 'a' || s1[2] !== 'c') ok = 0;\n"
+            L"  /* Review #546-2: split UTF-8 continuation-byte matches must not delete 'x' or push lastIndex > len */\n"
+            L"  var u1 = '\\u00e9xy'.replace(/[\\u00a9]|y/g, 'X'); if (u1.indexOf('x') < 0) ok = 0;\n"
+            L"  var re1 = /[\\u00a9]x/g; var ex1 = re1.exec('\\u00e9x');\n"
+            L"  if (re1.lastIndex > 2) ok = 0;\n"
+            L"  var u2 = '\\u00e9x'.replace(/[\\u00a9]x/g, 'X'); if (u2.length > 2) ok = 0;\n"
+            L"  var re2 = /[\\u00a9]|y/g; var ex2 = re2.exec('\\u00e9xy');\n"
+            L"  if (re2.lastIndex > 3) ok = 0;\n"
             L"  return ok;\n"
             L"})()";
         VARIANT res;

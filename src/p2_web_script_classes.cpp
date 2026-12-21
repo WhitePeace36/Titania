@@ -6088,21 +6088,6 @@ static std::string js_regex_to_posix_ere(const std::string &pat)
     return out;
 }
 
-static size_t utf8_to_u16_len(const char *s, size_t nbytes)
-{
-    size_t u16 = 0;
-    size_t i = 0;
-    while (i < nbytes) {
-        unsigned char b = (unsigned char)s[i];
-        if (b < 0x80) { i += 1; u16 += 1; }
-        else if ((b & 0xE0) == 0xC0) { i += 2; u16 += 1; }
-        else if ((b & 0xF0) == 0xE0) { i += 3; u16 += 1; }
-        else if ((b & 0xF8) == 0xF0) { i += 4; u16 += 2; }
-        else { i += 1; u16 += 1; }
-    }
-    return u16;
-}
-
 class RegExpObj final : public IRegExp2_ {
     class RegExp1TearOff final : public IRegExp_ {
         RegExpObj *parent_;
@@ -6181,8 +6166,15 @@ class RegExpObj final : public IRegExp2_ {
             size_t m_start = (size_t)pmatch[0].rm_so;
             size_t m_end   = (size_t)pmatch[0].rm_eo;
 
-            u16_pos += utf8_to_u16_len(src.data() + u16_byte, m_start - u16_byte);
-            u16_byte = m_start;
+            while (u16_byte < m_start && u16_byte < src.size()) {
+                unsigned char b = (unsigned char)src[u16_byte];
+                if (b < 0x80u) { u16_byte += 1; u16_pos += 1; }
+                else if ((b & 0xE0u) == 0xC0u) { u16_byte += 2; u16_pos += 1; }
+                else if ((b & 0xF0u) == 0xE0u) { u16_byte += 3; u16_pos += 1; }
+                else if ((b & 0xF8u) == 0xF0u) { u16_byte += 4; u16_pos += 2; }
+                else { u16_byte += 1; u16_pos += 1; }
+            }
+            if (u16_byte > src.size()) u16_byte = src.size();
 
             MatchRecord rec;
             rec.value = tt_utf8_to_u16(src.data() + m_start, m_end - m_start);
@@ -11952,14 +11944,16 @@ struct JsReCursor {
     std::string u8;
     size_t cur_u16 = 0;
     size_t cur_b = 0;
+    size_t prev_b = 0;
 
     explicit JsReCursor(const std::u16string &s) : u16(s), u8(tt_u16_to_utf8(s)) {}
 
     size_t u16_to_byte(size_t target_u16)
     {
         if (target_u16 > u16.size()) target_u16 = u16.size();
-        if (target_u16 < cur_u16) { cur_u16 = 0; cur_b = 0; }
+        if (target_u16 < cur_u16) { cur_u16 = 0; cur_b = 0; prev_b = 0; }
         while (cur_u16 < target_u16) {
+            prev_b = cur_b;
             char16_t c = u16[cur_u16];
             if (c < 0x80u) { cur_u16 += 1; cur_b += 1; }
             else if (c < 0x800u) { cur_u16 += 1; cur_b += 2; }
@@ -11976,8 +11970,12 @@ struct JsReCursor {
     size_t byte_to_u16(size_t target_b)
     {
         if (target_b > u8.size()) target_b = u8.size();
-        if (target_b < cur_b) { cur_u16 = 0; cur_b = 0; }
+        if (target_b < cur_b) {
+            if (target_b > prev_b) return cur_u16;
+            cur_u16 = 0; cur_b = 0; prev_b = 0;
+        }
         while (cur_b < target_b) {
+            prev_b = cur_b;
             unsigned char b = (unsigned char)u8[cur_b];
             if (b < 0x80u) { cur_b += 1; cur_u16 += 1; }
             else if ((b & 0xE0u) == 0xC0u) { cur_b += 2; cur_u16 += 1; }
@@ -12024,15 +12022,13 @@ struct JsCompiledRe {
         /* Split top-level '|' branches when no capturing groups exist (JS ordered alternation beats POSIX leftmost-longest) */
         std::vector<std::u16string> alts;
         if (pat.find('(') == std::u16string::npos) {
-            int par = 0; bool in_cls = false; size_t seg = 0;
+            bool in_cls = false; size_t seg = 0;
             for (size_t k = 0; k < pat.size(); k++) {
                 char16_t c = pat[k];
                 if (c == '\\' && k + 1 < pat.size()) { k++; continue; }
                 if (in_cls) { if (c == ']') in_cls = false; continue; }
                 if (c == '[') { in_cls = true; continue; }
-                if (c == '(') par++;
-                else if (c == ')' && par > 0) par--;
-                else if (c == '|' && par == 0) { alts.push_back(pat.substr(seg, k - seg)); seg = k + 1; }
+                if (c == '|') { alts.push_back(pat.substr(seg, k - seg)); seg = k + 1; }
             }
             if (!alts.empty()) alts.push_back(pat.substr(seg));
         }
@@ -12076,7 +12072,7 @@ struct JsCompiledRe {
                 size_t ms = (size_t)pm_[0].rm_so, me = (size_t)pm_[0].rm_eo;
                 out.matched = true;
                 out.start_u16 = cur.byte_to_u16(ms);
-                out.end_u16 = out.start_u16 + utf8_to_u16_len(cur.u8.data() + ms, me - ms);
+                out.end_u16 = cur.byte_to_u16(me);
                 out.groups.reserve(nsub_ + 1);
                 for (size_t k = 0; k <= nsub_; k++) {
                     if (pm_[k].rm_so >= 0 && pm_[k].rm_eo >= pm_[k].rm_so) {
@@ -12118,7 +12114,7 @@ struct JsCompiledRe {
         if (best_m) {
             out.matched = true;
             out.start_u16 = cur.byte_to_u16(best_so);
-            out.end_u16 = out.start_u16 + utf8_to_u16_len(cur.u8.data() + best_so, best_eo - best_so);
+            out.end_u16 = cur.byte_to_u16(best_eo);
             out.groups.push_back({ true, tt_utf8_to_u16(cur.u8.data() + best_so, best_eo - best_so) });
         }
         return S_OK;
