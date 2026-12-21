@@ -765,7 +765,7 @@ void endlocal()
 void make_inheritable(HANDLE h) { if (h && h != BAD) SetHandleInformation_()(h, 1, 1); }
 
 /* starts cmdline (app: the program, or null) with io; the process handle, or null */
-HANDLE spawn(const WCHAR *app, const ws &cmdline, const IO &io, DWORD *err_out = nullptr)
+HANDLE spawn(const WCHAR *app, const ws &cmdline, const IO &io, DWORD *err_out = nullptr, const WCHAR *cwd = nullptr)
 {
     StartupInfo si = {};
     si.cb = sizeof si;
@@ -774,7 +774,7 @@ HANDLE spawn(const WCHAR *app, const ws &cmdline, const IO &io, DWORD *err_out =
     make_inheritable(io.in); make_inheritable(io.out); make_inheritable(io.err);
     ProcInfo pi = {};
     ws cl = cmdline;
-    if (!CreateProcessW_()(app, (WCHAR *)&cl[0], nullptr, nullptr, TRUE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW_()(app, (WCHAR *)&cl[0], nullptr, nullptr, TRUE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */, nullptr, cwd, &si, &pi)) {
         if (err_out) *err_out = GetLastError_()();
         return nullptr;
     }
@@ -1546,7 +1546,7 @@ int b_start(const ws &rest, const IO &io)
     ws found = find_program(prog);
     if (same_con) {
         ws cl = a[k] + (params.empty() ? ws() : u" " + params);
-        HANDLE p = spawn(found.empty() ? nullptr : W(found), cl, io);
+        HANDLE p = spawn(found.empty() ? nullptr : W(found), cl, io, nullptr, dir.empty() ? nullptr : W(dir));
         if (!p) {
             fail(io, u"The system cannot find the file " + prog + u".\n");
             return 9059;

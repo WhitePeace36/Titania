@@ -4263,7 +4263,11 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
     if (!tt_mem_writable(lpCC, need)) return ERROR_INVALID_PARAMETER;
     if (has_saved) memcpy(lpCC, snap.data(), need);
-    else fill_default_commconfig(lpCC);
+    else {
+        COMMCONFIG_SAT def;
+        fill_default_commconfig(&def);
+        memcpy(lpCC, &def, sizeof(def));
+    }
     memcpy(lpdwSize, &need, sizeof(need));
     return ERROR_SUCCESS;
 }

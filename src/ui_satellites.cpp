@@ -501,7 +501,7 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!tt_mem_readable((const void *)lp, total_sz)) return FALSE;
         CpsuiPageTrailer tr = {};
         memcpy(&tr, (const BYTE *)lp + total_sz - sizeof(tr), sizeof(tr));
-        if (tr.orig_sz + extra != total_sz) return FALSE;
+        if (tr.orig_sz != total_sz - extra) return FALSE;
         if (SetPropW_) SetPropW_(hwnd, CPSUI_ORIG_DLGPROC_PROP, (HANDLE)tr.orig_dlgproc);
         if (!tr.orig_dlgproc) return FALSE;
         std::vector<BYTE> view(tr.orig_sz + sizeof(PSPINFO_));
@@ -519,11 +519,16 @@ WINAPI INT_PTR cpsui_page_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return ((cpsui_dlgproc_t)orig)(hwnd, msg, wp, lp);
 }
 
+constexpr uint32_t CPSUI_NODE_MAGIC_ = 0x43505355u; /* "CPSU" */
+constexpr int CPSUI_MAX_INIT_DEPTH_ = 64;
+
 struct cpsui_ctx;
 struct cpsui_node {
+    uint32_t magic = CPSUI_NODE_MAGIC_;
     cpsui_ctx *ctx = nullptr;
     pfn_propsheetui_t cb = nullptr;
     PROPSHEETUI_INFO_ info = {};
+    ~cpsui_node() { tt::kill_magic(magic); }
 };
 
 struct cpsui_ctx {
@@ -532,14 +537,37 @@ struct cpsui_ctx {
     std::vector<HANDLE> hpages;
     std::vector<HANDLE> page_ids;
     uintptr_t next_id = 1;
+    int init_depth = 0;
     DWORD result = 0;
     bool result_set = false;
 };
 
+void cpsui_destroy_pages_from(cpsui_ctx *ctx, size_t start_idx)
+{
+    if (!ctx || start_idx >= ctx->hpages.size()) return;
+    UI("comctl32", DestroyPropertySheetPage, BOOL (WINAPI *)(HANDLE));
+    if (DestroyPropertySheetPage_) {
+        for (size_t i = start_idx; i < ctx->hpages.size(); i++) {
+            if (ctx->hpages[i]) DestroyPropertySheetPage_(ctx->hpages[i]);
+        }
+    }
+    ctx->hpages.resize(start_idx);
+    if (ctx->page_ids.size() > start_idx) ctx->page_ids.resize(start_idx);
+}
+
+void cpsui_write_result(DWORD *pResult, DWORD val)
+{
+    if (!pResult) return;
+    NTSTATUS st = 0;
+    if (tt_probe_write_range(pResult, sizeof(DWORD), &st))
+        memcpy(pResult, &val, sizeof(val));
+}
+
 WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPARAM lp2)
 {
     cpsui_node *node = (cpsui_node *)hComPropSheet;
-    if (!node || !node->ctx) return 0;
+    if (!node || !tt_mem_readable(node, sizeof(*node)) || node->magic != CPSUI_NODE_MAGIC_ || !node->ctx)
+        return 0;
     cpsui_ctx *ctx = node->ctx;
     switch (func) {
     case CPSFUNC_ADD_HPROPSHEETPAGE_: {
@@ -586,7 +614,10 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
     }
     case CPSFUNC_ADD_PFNPROPSHEETUIW_:
     case CPSFUNC_ADD_PFNPROPSHEETUIA_: {
-        if (!lp1) return 0;
+        if (!lp1 || ctx->init_depth >= CPSUI_MAX_INIT_DEPTH_) return 0;
+        size_t pages_before = ctx->hpages.size();
+        size_t ids_before = ctx->page_ids.size();
+        size_t children_before = ctx->children.size();
         auto child = std::make_unique<cpsui_node>();
         child->ctx = ctx;
         child->cb = (pfn_propsheetui_t)lp1;
@@ -597,11 +628,24 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         child->info.hComPropSheet = (HANDLE)child.get();
         child->info.pfnComPropSheet = (void *)cpsui_com_proc;
         child->info.lParamInit = lp2;
+        ctx->init_depth++;
         LONG r;
         { tt::AppCall app; r = child->cb(&child->info, lp2); }
+        ctx->init_depth--;
         if (r <= 0) {
+            while (ctx->children.size() > children_before) {
+                auto sub = std::move(ctx->children.back());
+                ctx->children.pop_back();
+                if (sub && sub->cb) {
+                    sub->info.Reason = PROPSHEETUI_REASON_DESTROY_;
+                    tt::AppCall app;
+                    sub->cb(&sub->info, FALSE);
+                }
+            }
             child->info.Reason = PROPSHEETUI_REASON_DESTROY_;
             { tt::AppCall app; child->cb(&child->info, FALSE); }
+            cpsui_destroy_pages_from(ctx, pages_before);
+            if (ctx->page_ids.size() > ids_before) ctx->page_ids.resize(ids_before);
             return 0;
         }
         cpsui_node *raw = child.get();
@@ -669,40 +713,10 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     root.cb = (pfn_propsheetui_t)cb_ptr;
     ctx.root = &root;
 
-    /* PROPSHEETUI_REASON_BEFORE_INIT: Windows passes zeroed Version/Flags/hComPropSheet/pfnComPropSheet */
-    root.info = {};
-    root.info.cbSize = sizeof(PROPSHEETUI_INFO_);
-    root.info.Reason = PROPSHEETUI_REASON_BEFORE_INIT_;
-    root.info.lParamInit = lparam;
-    LONG r;
-    { tt::AppCall app; r = root.cb(&root.info, lparam); }
-    if (r <= 0) {
-        if (pResult) *pResult = 0;
-        return r < 0 ? r : CPSUI_CANCEL_;
-    }
-
-    root.info.Version = PROPSHEETUI_INFO_VERSION_;
-    root.info.Flags = wide ? PSUIINFO_UNICODE_ : 0;
-    root.info.hComPropSheet = (HANDLE)&root;
-    root.info.pfnComPropSheet = (void *)cpsui_com_proc;
-    root.info.Reason = PROPSHEETUI_REASON_INIT_;
-    { tt::AppCall app; r = root.cb(&root.info, lparam); }
-    if (r <= 0) {
-        root.info.Reason = PROPSHEETUI_REASON_DESTROY_;
-        { tt::AppCall app; root.cb(&root.info, FALSE); }
-        if (pResult) *pResult = 0;
-        return r < 0 ? r : CPSUI_CANCEL_;
-    }
-
-    PROPSHEETUI_INFO_HEADER_ hdr = {};
-    hdr.cbSize = sizeof(hdr);
-    hdr.hWndParent = hwnd;
-    root.info.Reason = PROPSHEETUI_REASON_GET_INFO_HEADER_;
-    { tt::AppCall app; r = root.cb(&root.info, (LPARAM)&hdr); }
-
     auto destroy_all = [&](BOOL ok_flag) {
-        for (size_t i = ctx.children.size(); i > 0; i--) {
-            auto &ch = ctx.children[i - 1];
+        while (!ctx.children.empty()) {
+            auto ch = std::move(ctx.children.back());
+            ctx.children.pop_back();
             if (ch && ch->cb) {
                 ch->info.Reason = PROPSHEETUI_REASON_DESTROY_;
                 tt::AppCall app;
@@ -713,9 +727,46 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
         { tt::AppCall app; root.cb(&root.info, ok_flag); }
     };
 
+    /* PROPSHEETUI_REASON_BEFORE_INIT: Windows passes zeroed Version/Flags/hComPropSheet/pfnComPropSheet */
+    root.info = {};
+    root.info.cbSize = sizeof(PROPSHEETUI_INFO_);
+    root.info.Reason = PROPSHEETUI_REASON_BEFORE_INIT_;
+    root.info.lParamInit = lparam;
+    LONG r;
+    { tt::AppCall app; r = root.cb(&root.info, lparam); }
+    if (r <= 0) {
+        cpsui_write_result(pResult, 0);
+        return r < 0 ? r : CPSUI_CANCEL_;
+    }
+
+    root.info.Version = PROPSHEETUI_INFO_VERSION_;
+    root.info.Flags = wide ? PSUIINFO_UNICODE_ : 0;
+    root.info.hComPropSheet = (HANDLE)&root;
+    root.info.pfnComPropSheet = (void *)cpsui_com_proc;
+    root.info.Reason = PROPSHEETUI_REASON_INIT_;
+    { tt::AppCall app; r = root.cb(&root.info, lparam); }
+    if (r <= 0) {
+        destroy_all(FALSE);
+        cpsui_destroy_pages_from(&ctx, 0);
+        cpsui_write_result(pResult, 0);
+        return r < 0 ? r : CPSUI_CANCEL_;
+    }
+
+    PROPSHEETUI_INFO_HEADER_ hdr = {};
+    hdr.cbSize = sizeof(hdr);
+    hdr.hWndParent = hwnd;
+    root.info.Reason = PROPSHEETUI_REASON_GET_INFO_HEADER_;
+    { tt::AppCall app; r = root.cb(&root.info, (LPARAM)&hdr); }
+    if (r <= 0) {
+        destroy_all(FALSE);
+        cpsui_destroy_pages_from(&ctx, 0);
+        cpsui_write_result(pResult, 0);
+        return r < 0 ? r : CPSUI_CANCEL_;
+    }
+
     if (ctx.hpages.empty()) {
         destroy_all(FALSE);
-        if (pResult) *pResult = 0;
+        cpsui_write_result(pResult, 0);
         return ERR_CPSUI_NO_PROPSHEETPAGE_;
     }
 
@@ -729,17 +780,19 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     psh.ppsp = ctx.hpages.data();
 
     INT_PTR ps_ret = -1;
+    bool sheet_invoked = false;
     if (wide) {
         UI("comctl32", PropertySheetW, INT_PTR (WINAPI *)(const void *));
-        if (PropertySheetW_) ps_ret = PropertySheetW_(&psh);
+        if (PropertySheetW_) { sheet_invoked = true; ps_ret = PropertySheetW_(&psh); }
     } else {
         UI("comctl32", PropertySheetA, INT_PTR (WINAPI *)(const void *));
-        if (PropertySheetA_) ps_ret = PropertySheetA_(&psh);
+        if (PropertySheetA_) { sheet_invoked = true; ps_ret = PropertySheetA_(&psh); }
     }
+    if (!sheet_invoked) cpsui_destroy_pages_from(&ctx, 0);
 
     destroy_all(ps_ret >= 0 ? TRUE : FALSE);
     DWORD final_res = ctx.result_set ? ctx.result : (DWORD)root.info.Result;
-    if (pResult) *pResult = final_res;
+    cpsui_write_result(pResult, final_res);
     if (ps_ret < 0) return ERR_CPSUI_GETLASTERROR_;
     return (LONG)ps_ret;
 }

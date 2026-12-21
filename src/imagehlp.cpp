@@ -1062,7 +1062,9 @@ static bool stream_fd_range(int fd, uint64_t start, uint64_t end,
             return false;
         }
         /* Strictly unlocked guest callback */
-        if (!fn(handle, scratch.data(), (DWORD)chunk)) return false;
+        BOOL cb_ok = FALSE;
+        { tt::AppCall app; cb_ok = fn(handle, scratch.data(), (DWORD)chunk); }
+        if (!cb_ok) return false;
         pos += chunk;
     }
     return true;
@@ -1237,7 +1239,9 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
         if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_DEBUG_INFO_)) {
             zero_dir(DIR_DEBUG_);
         }
-        if (!DigestFunction(DigestHandle, nt_buf.data(), (DWORD)nt_buf.size()))
+        BOOL nt_ok = FALSE;
+        { tt::AppCall app; nt_ok = DigestFunction(DigestHandle, nt_buf.data(), (DWORD)nt_buf.size()); }
+        if (!nt_ok)
             return FALSE;
 
         if (sections_end > pe.sections_off && sections_end <= fsize) {
@@ -1311,7 +1315,9 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
         if ((!pe.has_sec_dir || pe.sec_table_size == 0) && (fsize & 7u) != 0) {
             BYTE pad[7] = {};
             DWORD pad_len = (DWORD)(8u - (fsize & 7u));
-            if (!DigestFunction(DigestHandle, pad, pad_len))
+            BOOL pad_ok = FALSE;
+            { tt::AppCall app; pad_ok = DigestFunction(DigestHandle, pad, pad_len); }
+            if (!pad_ok)
                 return FALSE;
         }
     }
@@ -1878,28 +1884,37 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                     continue;
 
                 /* BindImportModule = 5 */
-                StatusRoutine(5, li.ModuleName, dll_name.c_str(), 0, 0);
+                { tt::AppCall app; StatusRoutine(5, li.ModuleName, dll_name.c_str(), 0, 0); }
 
                 std::string resolved_dll;
                 if (!resolve_image_path(dll_name.c_str(), dll_path_c, true, resolved_dll))
                     resolved_dll = dll_name;
 
-                auto k32_gmh = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "GetModuleHandleA");
-                auto k32_ll  = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "LoadLibraryA");
-                auto k32_fl  = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
-                auto k32_gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
-                HMODULE dep_mod = k32_gmh ? k32_gmh(dll_name.c_str()) : nullptr;
+                auto k32_gmh  = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "GetModuleHandleA");
+                auto k32_llex = (HMODULE (WINAPI *)(const char *, HANDLE, DWORD))tt_builtin_lookup("kernel32", "LoadLibraryExA");
+                auto k32_fl   = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
+                auto k32_gpa  = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
+                HMODULE dep_mod = k32_gmh ? k32_gmh(resolved_dll.c_str()) : nullptr;
+                if (!dep_mod && k32_gmh && resolved_dll != dll_name) dep_mod = k32_gmh(dll_name.c_str());
                 bool dep_loaded = false;
-                if (!dep_mod && k32_ll) {
-                    dep_mod = k32_ll(dll_name.c_str());
+                if (!dep_mod && k32_llex) {
+                    dep_mod = k32_llex(resolved_dll.c_str(), nullptr, 0x1u /* DONT_RESOLVE_DLL_REFERENCES */);
+                    if (!dep_mod && resolved_dll != dll_name)
+                        dep_mod = k32_llex(dll_name.c_str(), nullptr, 0x1u /* DONT_RESOLVE_DLL_REFERENCES */);
                     dep_loaded = (dep_mod != nullptr);
                 }
                 DWORD exp_base = 1;
                 if (dep_mod) {
                     const uint8_t *nt_dep = (const uint8_t *)tt_pe_probe_nt((const void *)dep_mod);
                     uint32_t exp_rva = 0, exp_sz = 0;
-                    if (nt_dep && tt_pe_probe_dir(nt_dep, 0 /* EXPORT */, &exp_rva, &exp_sz) && exp_rva && exp_sz >= 20) {
-                        const uint8_t *exp_dir = (const uint8_t *)dep_mod + exp_rva;
+                    uintptr_t mod_addr = (uintptr_t)dep_mod;
+                    uintptr_t user_max = tt_probe_user_max();
+                    if (nt_dep && tt_pe_probe_dir(nt_dep, 0 /* EXPORT */, &exp_rva, &exp_sz) &&
+                        exp_rva && exp_sz >= 20u &&
+                        mod_addr < user_max &&
+                        (uintptr_t)exp_rva <= user_max - mod_addr &&
+                        user_max - (mod_addr + (uintptr_t)exp_rva) >= 20u) {
+                        const uint8_t *exp_dir = (const uint8_t *)(mod_addr + (uintptr_t)exp_rva);
                         if (tt_mem_readable(exp_dir + 16, 4))
                             exp_base = rd32(exp_dir + 16);
                     }
@@ -1938,7 +1953,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                         if (sym_name) {
                             if (!bound_va) bound_va = (ULONG_PTR)(pe.image_base + (d.FirstThunk ? d.FirstThunk : thunk_rva) + idx * thunk_size);
                             /* BindImportProcedure = 6 */
-                            StatusRoutine(6, li.ModuleName, resolved_dll.c_str(), bound_va, (ULONG_PTR)sym_name);
+                            { tt::AppCall app; StatusRoutine(6, li.ModuleName, resolved_dll.c_str(), bound_va, (ULONG_PTR)sym_name); }
                         }
                         idx++;
                     }

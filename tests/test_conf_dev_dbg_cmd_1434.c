@@ -142,6 +142,89 @@ static LONG WINAPI cps_root_cb(PROPSHEETUI_INFO_ *info, LPARAM lp)
     return 1;
 }
 
+static int g_cps_fail_child_init, g_cps_fail_child_destroy;
+static int g_cps_rec_depth, g_cps_rec_max_depth, g_cps_rec_capped;
+
+static LONG WINAPI cps_fail_child_cb(PROPSHEETUI_INFO_ *info, LPARAM lp)
+{
+    (void)lp;
+    if (info->Reason == 0 /* INIT */) {
+        g_cps_fail_child_init++;
+        PROPSHEETPAGEW psp;
+        memset(&psp, 0, sizeof(psp));
+        psp.dwSize = sizeof(psp);
+        psp.dwFlags = PSP_DLGINDIRECT;
+        psp.pResource = &g_empty_dlg_tmpl.dt;
+        psp.pfnDlgProc = cps_test_dlgproc;
+        LONG_PTR rp = info->pfnComPropSheet(info->hComPropSheet, 1 /* ADD_PROPSHEETPAGEW */, (LPARAM)&psp, 0);
+        CHECK(rp != 0);
+        return 0; /* fail INIT -> page must be rolled back and destroyed */
+    }
+    if (info->Reason == 2 /* DESTROY */) {
+        g_cps_fail_child_destroy++;
+        return 1;
+    }
+    return 1;
+}
+
+static LONG WINAPI cps_recursive_child_cb(PROPSHEETUI_INFO_ *info, LPARAM lp)
+{
+    (void)lp;
+    if (info->Reason == 0 /* INIT */) {
+        g_cps_rec_depth++;
+        if (g_cps_rec_depth > g_cps_rec_max_depth) g_cps_rec_max_depth = g_cps_rec_depth;
+        LONG_PTR r = info->pfnComPropSheet(info->hComPropSheet, 5 /* ADD_PFNPROPSHEETUIW */, (LPARAM)cps_recursive_child_cb, 0);
+        if (r == 0) g_cps_rec_capped = 1;
+        g_cps_rec_depth--;
+        return 1;
+    }
+    return 1;
+}
+
+static LONG WINAPI cps_fail_root_cb(PROPSHEETUI_INFO_ *info, LPARAM lp)
+{
+    (void)lp;
+    if (info->Reason == 5 /* BEFORE_INIT */) return 1;
+    if (info->Reason == 0 /* INIT */) {
+        /* 1. Invalid hComPropSheet handles must return 0 safely */
+        char bogus[128];
+        memset(bogus, 0x55, sizeof(bogus));
+        CHECK(info->pfnComPropSheet(NULL, 8 /* GET_PAGECOUNT */, 0, 0) == 0);
+        CHECK(info->pfnComPropSheet((HANDLE)(ULONG_PTR)0x1234, 8, 0, 0) == 0);
+        CHECK(info->pfnComPropSheet((HANDLE)bogus, 8, 0, 0) == 0);
+
+        /* 2. Failed child that added a page rolls back page count cleanly */
+        LONG_PTR before_cnt = info->pfnComPropSheet(info->hComPropSheet, 8 /* GET_PAGECOUNT */, 0, 0);
+        LONG_PTR rf = info->pfnComPropSheet(info->hComPropSheet, 5, (LPARAM)cps_fail_child_cb, 0);
+        CHECK(rf == 0);
+        LONG_PTR after_cnt = info->pfnComPropSheet(info->hComPropSheet, 8 /* GET_PAGECOUNT */, 0, 0);
+        CHECK(after_cnt == before_cnt);
+
+        /* 3. Recursive child depth cap stops cleanly at 64 */
+        g_cps_rec_depth = g_cps_rec_max_depth = g_cps_rec_capped = 0;
+        LONG_PTR rr = info->pfnComPropSheet(info->hComPropSheet, 5, (LPARAM)cps_recursive_child_cb, 0);
+        CHECK(rr != 0 && g_cps_rec_capped == 1 && g_cps_rec_max_depth == 64);
+
+        /* 4. Add a valid child + page then fail root INIT -> child DESTROY runs before root DESTROY */
+        LONG_PTR rc = info->pfnComPropSheet(info->hComPropSheet, 5, (LPARAM)cps_child_cb, 1);
+        CHECK(rc != 0);
+        PROPSHEETPAGEW psp;
+        memset(&psp, 0, sizeof(psp));
+        psp.dwSize = sizeof(psp);
+        psp.dwFlags = PSP_DLGINDIRECT;
+        psp.pResource = &g_empty_dlg_tmpl.dt;
+        psp.pfnDlgProc = cps_test_dlgproc;
+        CHECK(info->pfnComPropSheet(info->hComPropSheet, 1, (LPARAM)&psp, 0) != 0);
+        return 0; /* fail root INIT */
+    }
+    if (info->Reason == 2 /* DESTROY */) {
+        g_cps_destroy++;
+        g_cps_destroy_lparam = lp;
+        return 1;
+    }
+    return 1;
+}
+
 static void test_compstui(void)
 {
     HMODULE h = LoadLibraryA("compstui.dll");
@@ -176,6 +259,18 @@ static void test_compstui(void)
     CHECK(g_cps_child_init == 2 && g_cps_child_destroy == 2 && g_cps_child_destroy_before_root == 1);
     CHECK(g_cps_page_init == 1 && g_cps_page_pspinfo_ok == 1);
     CHECK(g_cps_destroy == 1 && g_cps_destroy_lparam != 0 && g_cps_set_res == 0);
+
+    /* Failed INIT cleanup + bad hComPropSheet + failed child rollback + recursion depth cap */
+    g_cps_child_init = g_cps_child_destroy = g_cps_child_destroy_before_root = 0;
+    g_cps_fail_child_init = g_cps_fail_child_destroy = 0;
+    g_cps_destroy = 0;
+    g_cps_destroy_lparam = 99;
+    res = 0xdeadbeef;
+    r = pUI(NULL, cps_fail_root_cb, 0, &res);
+    CHECK(r == 0 /* CPSUI_CANCEL */ && res == 0);
+    CHECK(g_cps_fail_child_init == 1 && g_cps_fail_child_destroy == 1);
+    CHECK(g_cps_child_init == 1 && g_cps_child_destroy == 1 && g_cps_child_destroy_before_root == 1);
+    CHECK(g_cps_destroy == 1 && g_cps_destroy_lparam == 0);
     FreeLibrary(h);
 }
 
@@ -267,6 +362,115 @@ struct min_pe64 {
 };
 #pragma pack(pop)
 
+typedef BOOL (WINAPI *PIMAGEHLP_STATUS_ROUTINE_)(UINT, LPCSTR, LPCSTR, ULONG_PTR, ULONG_PTR);
+typedef BOOL (WINAPI *pfn_BindImageEx)(DWORD, LPCSTR, LPCSTR, LPCSTR, PIMAGEHLP_STATUS_ROUTINE_);
+
+static int g_bind_k32_mod, g_bind_shlwapi_mod, g_bind_exitproc, g_bind_ord117;
+static ULONG_PTR g_bind_exitproc_va, g_bind_ord117_va;
+
+static BOOL WINAPI test_bind_cb(UINT reason, LPCSTR img, LPCSTR mod, ULONG_PTR va, ULONG_PTR param)
+{
+    (void)img;
+    if (reason == 5 /* BindImportModule */) {
+        if (mod && !_stricmp(mod, "KERNEL32.DLL")) g_bind_k32_mod++;
+        if (mod && !_stricmp(mod, "SHLWAPI.DLL")) g_bind_shlwapi_mod++;
+    } else if (reason == 6 /* BindImportProcedure */) {
+        const char *sym = (const char *)param;
+        if (sym && !strcmp(sym, "ExitProcess")) { g_bind_exitproc++; g_bind_exitproc_va = va; }
+        if (sym && !strcmp(sym, "Ordinal117")) { g_bind_ord117++; g_bind_ord117_va = va; }
+    }
+    return TRUE;
+}
+
+#pragma pack(push, 1)
+struct bind_imp64 {
+    IMAGE_IMPORT_DESCRIPTOR descs[3];
+    IMAGE_THUNK_DATA64 oft0[2];
+    IMAGE_THUNK_DATA64 ft0[2];
+    IMAGE_THUNK_DATA64 oft1[2];
+    IMAGE_THUNK_DATA64 ft1[2];
+    struct { WORD hint; char name[0x20]; } ibn;
+    char dll0[0x10];
+    char dll1[0x10];
+};
+struct bind_pe64 {
+    IMAGE_DOS_HEADER dos;
+    char pad1[0x50 - sizeof(IMAGE_DOS_HEADER)];
+    IMAGE_NT_HEADERS64 nt;
+    IMAGE_SECTION_HEADER sec[2];
+    char pad2[0x200 - 0x50 - sizeof(IMAGE_NT_HEADERS64) - 2 * sizeof(IMAGE_SECTION_HEADER)];
+    unsigned char text[0x200];
+    struct bind_imp64 idata;
+    char pad3[0x200 - sizeof(struct bind_imp64)];
+};
+#pragma pack(pop)
+
+static void test_imagehlp_bind(HMODULE h)
+{
+    pfn_BindImageEx pBind = (pfn_BindImageEx)GetProcAddress(h, "BindImageEx");
+    CHECK(pBind != NULL);
+    if (!pBind) return;
+
+    struct bind_pe64 pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dos.e_magic = IMAGE_DOS_SIGNATURE;
+    pe.dos.e_lfanew = 0x50;
+    pe.nt.Signature = IMAGE_NT_SIGNATURE;
+    pe.nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    pe.nt.FileHeader.NumberOfSections = 2;
+    pe.nt.FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    pe.nt.FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE;
+    pe.nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    pe.nt.OptionalHeader.ImageBase = 0x140000000ULL;
+    pe.nt.OptionalHeader.SizeOfImage = 0x4000;
+    pe.nt.OptionalHeader.SizeOfHeaders = 0x200;
+    pe.nt.OptionalHeader.NumberOfRvaAndSizes = 16;
+    pe.nt.OptionalHeader.DataDirectory[1].VirtualAddress = 0x3000;
+    pe.nt.OptionalHeader.DataDirectory[1].Size = sizeof(struct bind_imp64);
+    memcpy(pe.sec[0].Name, ".text", 5);
+    pe.sec[0].Misc.VirtualSize = 0x10;
+    pe.sec[0].VirtualAddress = 0x1000;
+    pe.sec[0].SizeOfRawData = 0x200;
+    pe.sec[0].PointerToRawData = 0x200;
+    memcpy(pe.sec[1].Name, ".idata", 6);
+    pe.sec[1].Misc.VirtualSize = sizeof(struct bind_imp64);
+    pe.sec[1].VirtualAddress = 0x3000;
+    pe.sec[1].SizeOfRawData = 0x200;
+    pe.sec[1].PointerToRawData = 0x400;
+    pe.idata.descs[0].OriginalFirstThunk = 0x3000 + offsetof(struct bind_imp64, oft0);
+    pe.idata.descs[0].Name = 0x3000 + offsetof(struct bind_imp64, dll0);
+    pe.idata.descs[0].FirstThunk = 0x3000 + offsetof(struct bind_imp64, ft0);
+    pe.idata.oft0[0].u1.AddressOfData = 0x3000 + offsetof(struct bind_imp64, ibn);
+    pe.idata.ft0[0].u1.AddressOfData = 0x3000 + offsetof(struct bind_imp64, ibn);
+    pe.idata.descs[1].OriginalFirstThunk = 0x3000 + offsetof(struct bind_imp64, oft1);
+    pe.idata.descs[1].Name = 0x3000 + offsetof(struct bind_imp64, dll1);
+    pe.idata.descs[1].FirstThunk = 0x3000 + offsetof(struct bind_imp64, ft1);
+    pe.idata.oft1[0].u1.Ordinal = IMAGE_ORDINAL_FLAG64 | 280;
+    pe.idata.ft1[0].u1.Ordinal = IMAGE_ORDINAL_FLAG64 | 280;
+    strcpy(pe.idata.ibn.name, "ExitProcess");
+    strcpy(pe.idata.dll0, "KERNEL32.DLL");
+    strcpy(pe.idata.dll1, "SHLWAPI.DLL");
+
+    char tmpdir[MAX_PATH], path[MAX_PATH], sysdir[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmpdir);
+    GetSystemDirectoryA(sysdir, MAX_PATH);
+    GetTempFileNameA(tmpdir, "ihb", 0, path);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD nw = 0;
+        WriteFile(f, &pe, sizeof(pe), &nw, NULL);
+        CloseHandle(f);
+        g_bind_k32_mod = g_bind_shlwapi_mod = g_bind_exitproc = g_bind_ord117 = 0;
+        g_bind_exitproc_va = g_bind_ord117_va = 0;
+        CHECK(pBind(3 /* BIND_NO_BOUND_IMPORTS | BIND_NO_UPDATE */, path, sysdir, NULL, test_bind_cb));
+        CHECK(g_bind_k32_mod == 1 && g_bind_shlwapi_mod == 1);
+        CHECK(g_bind_exitproc == 1 && g_bind_exitproc_va != 0);
+        CHECK(g_bind_ord117 == 1 && g_bind_ord117_va != 0);
+        DeleteFileA(path);
+    }
+}
+
 static void test_imagehlp(void)
 {
     HMODULE h = LoadLibraryA("imagehlp.dll");
@@ -329,6 +533,7 @@ static void test_imagehlp(void)
         CloseHandle(f);
         DeleteFileA(path);
     }
+    test_imagehlp_bind(h);
     FreeLibrary(h);
 }
 
@@ -526,10 +731,103 @@ static void test_cmd(void)
         CHECK(strstr(ob, "OK5") && strstr(ob, "OK9") && strstr(ob, "OK10") && !strstr(ob, "BAD"));
         DeleteFileA(bat);
     }
+
+    /* start /b /wait /d <dir> propagates working directory */
+    char subdir[MAX_PATH];
+    snprintf(subdir, sizeof(subdir), "%s\\w1434_startd", tmpdir);
+    CreateDirectoryA(subdir, NULL);
+    char dcmd[512];
+    snprintf(dcmd, sizeof(dcmd), "cmd.exe /c start /b /wait /d \"%s\" cmd.exe /c cd", subdir);
+    rc = run_cmd_capture(dcmd, ob, sizeof(ob), &ol, eb, sizeof(eb), &el);
+    CHECK(rc == 0 && strstr(ob, "w1434_startd") != NULL);
+    RemoveDirectoryA(subdir);
+
+    /* cmd.exe console output mode management: /c cls, external child, start /b /wait */
+    fflush(stdout);
+    HANDLE saved_in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE saved_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE saved_err = GetStdHandle(STD_ERROR_HANDLE);
+    FreeConsole();
+    if (AllocConsole()) {
+        HANDLE con = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
+        CHECK(con != INVALID_HANDLE_VALUE);
+        if (con != INVALID_HANDLE_VALUE) {
+            HANDLE con_dup = NULL;
+            DWORD mode = 0;
+            CHECK(DuplicateHandle(GetCurrentProcess(), con, GetCurrentProcess(), &con_dup, 0, TRUE, DUPLICATE_SAME_ACCESS));
+            if (con_dup) {
+                char self_exe[MAX_PATH];
+                GetModuleFileNameA(NULL, self_exe, MAX_PATH);
+                STARTUPINFOA si;
+                PROCESS_INFORMATION pi;
+                char cmd[512];
+                DWORD code = 0;
+
+                /* 1. cmd /c cls enables 0x7 */
+                CHECK(SetConsoleMode(con, ENABLE_PROCESSED_OUTPUT));
+                memset(&si, 0, sizeof(si));
+                si.cb = sizeof(si);
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+                si.hStdOutput = con_dup;
+                si.hStdError = saved_err;
+                strcpy(cmd, "cmd.exe /c cls");
+                CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+                if (pi.hProcess) {
+                    WaitForSingleObject(pi.hProcess, 10000);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                }
+                CHECK(GetConsoleMode(con, &mode) && mode == 0x7);
+
+                /* 2. External child receives original mode (0x1), sets 0x2, cmd restores 0x7 */
+                CHECK(SetConsoleMode(con, ENABLE_PROCESSED_OUTPUT));
+                memset(&pi, 0, sizeof(pi));
+                snprintf(cmd, sizeof(cmd), "cmd.exe /c \"%s\" con_child", self_exe);
+                CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+                if (pi.hProcess) {
+                    WaitForSingleObject(pi.hProcess, 10000);
+                    GetExitCodeProcess(pi.hProcess, &code);
+                    CHECK(code == 0);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                }
+                CHECK(GetConsoleMode(con, &mode) && mode == 0x7);
+
+                /* 3. start /b /wait child receives 0x7, sets 0x2, cmd restores 0x7 */
+                CHECK(SetConsoleMode(con, ENABLE_PROCESSED_OUTPUT));
+                memset(&pi, 0, sizeof(pi));
+                snprintf(cmd, sizeof(cmd), "cmd.exe /c start /b /wait \"%s\" con_start", self_exe);
+                CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+                if (pi.hProcess) {
+                    WaitForSingleObject(pi.hProcess, 10000);
+                    GetExitCodeProcess(pi.hProcess, &code);
+                    CHECK(code == 0);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                }
+                CHECK(GetConsoleMode(con, &mode) && mode == 0x7);
+                CloseHandle(con_dup);
+            }
+            CloseHandle(con);
+        }
+        FreeConsole();
+    }
+    SetStdHandle(STD_INPUT_HANDLE, saved_in);
+    SetStdHandle(STD_OUTPUT_HANDLE, saved_out);
+    SetStdHandle(STD_ERROR_HANDLE, saved_err);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc >= 2 && (!strcmp(argv[1], "con_child") || !strcmp(argv[1], "con_start"))) {
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD mode = 0;
+        DWORD want = !strcmp(argv[1], "con_start") ? 0x7u : 0x1u;
+        if (!GetConsoleMode(h, &mode) || mode != want) return 2;
+        if (!SetConsoleMode(h, ENABLE_WRAP_AT_EOL_OUTPUT)) return 3;
+        return 0;
+    }
     test_compstui();
     test_serialui();
     test_imagehlp();
