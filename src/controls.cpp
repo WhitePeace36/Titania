@@ -1124,9 +1124,13 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             LRESULT tr = send(b->parent, 0x0131 /* WM_LBTRACKPOINT */, (WPARAM)(idx >= 0 ? idx : 0), lp);
             if (!lb_alive(h, b) || tr == 2) return 0;
         }
-        if (SetCapture_) { SetCapture_(h); b->captured = true; }
+        if (SetCapture_) {
+            SetCapture_(h);
+            if (!lb_alive(h, b)) return 0;
+            b->captured = true;
+        }
         bool defer = !(b->style & 0x8000 /* LBS_COMBOBOX */);
-        if (idx >= 0) {
+        if (idx >= 0 && idx < count(b)) {
             if (!multi(b)) set_cur(b, idx, true, defer);
             else click(b, idx, wp, false, defer);
         }

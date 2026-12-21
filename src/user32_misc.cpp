@@ -1123,13 +1123,14 @@ static bool proc_is_console_image(HANDLE p)
         uint32_t lfanew = 0;
         memcpy(&lfanew, dos + 60, 4);
         uint8_t pe[24 + 70];
-        if (lfanew <= (uint32_t)st.st_size && (uint64_t)st.st_size - lfanew >= sizeof pe &&
+        if ((uint64_t)lfanew <= (uint64_t)st.st_size && (uint64_t)st.st_size - (uint64_t)lfanew >= sizeof pe &&
             tt_pread_all(fd, pe, sizeof pe, (uint64_t)lfanew) &&
             pe[0] == 'P' && pe[1] == 'E' && pe[2] == 0 && pe[3] == 0) {
-            uint16_t magic = 0, subsys = 0;
+            uint16_t opt_sz = 0, magic = 0, subsys = 0;
+            memcpy(&opt_sz, pe + 20, 2);
             memcpy(&magic, pe + 24, 2);
             memcpy(&subsys, pe + 24 + 68, 2);
-            if ((magic == 0x10bu || magic == 0x20bu) && subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */)
+            if (opt_sz >= 70 && (magic == 0x10bu || magic == 0x20bu) && subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */)
                 is_cui = true;
         }
     }

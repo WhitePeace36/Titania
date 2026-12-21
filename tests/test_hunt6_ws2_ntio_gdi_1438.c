@@ -748,9 +748,9 @@ static void test_user32_props_zorder_menu(void)
     }
 
     /* 6b: Z-order hit-testing */
-    HWND c1 = CreateWindowW(L"STATIC", L"c1", WS_CHILD | WS_VISIBLE, 10, 10, 80, 80, parent, NULL, wc.hInstance, NULL);
-    HWND c2 = CreateWindowW(L"STATIC", L"c2", WS_CHILD | WS_VISIBLE, 10, 10, 80, 80, parent, NULL, wc.hInstance, NULL);
-    HWND c3 = CreateWindowW(L"STATIC", L"c3", WS_CHILD, 10, 10, 80, 80, parent, NULL, wc.hInstance, NULL); /* hidden */
+    HWND c1 = CreateWindowW(L"STATIC", L"c1", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 10, 10, 80, 80, parent, NULL, wc.hInstance, NULL);
+    HWND c2 = CreateWindowW(L"STATIC", L"c2", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 10, 10, 80, 80, parent, NULL, wc.hInstance, NULL);
+    HWND c3 = CreateWindowW(L"STATIC", L"c3", WS_CHILD | SS_NOTIFY, 10, 10, 80, 80, parent, NULL, wc.hInstance, NULL); /* hidden */
     SetWindowPos(c1, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetWindowPos(c3, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); /* hidden c3 on top, then c1, then c2 */
 

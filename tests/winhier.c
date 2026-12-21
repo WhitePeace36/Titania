@@ -35,10 +35,10 @@ static void create(void)
     A = CreateWindowExA(0, "WinHierTest", "A", WS_POPUP | WS_VISIBLE, 100, 100, 300, 200, NULL, NULL, NULL, NULL);
     B = CreateWindowExA(0, "WinHierTest", "B", WS_POPUP | WS_VISIBLE, 350, 250, 200, 200, NULL, NULL, NULL, NULL);   /* overlaps A's corner, on top */
     M = CreateWindowExA(0, "WinHierMsgOnly", "M", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
-    C1 = CreateWindowExA(0, "static", "c1", WS_CHILD | WS_VISIBLE, 10, 10, 100, 80, A, (HMENU)1, NULL, NULL);
-    G = CreateWindowExA(0, "static", "g", WS_CHILD | WS_VISIBLE, 5, 5, 20, 20, C1, (HMENU)2, NULL, NULL);
-    C2 = CreateWindowExA(0, "static", "c2", WS_CHILD | WS_VISIBLE, 150, 10, 100, 80, A, (HMENU)3, NULL, NULL);
-    D = CreateWindowExA(0, "static", "d", WS_CHILD | WS_VISIBLE | WS_DISABLED, 10, 100, 50, 50, A, (HMENU)4, NULL, NULL);
+    C1 = CreateWindowExA(0, "static", "c1", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 10, 10, 100, 80, A, (HMENU)1, NULL, NULL);
+    G = CreateWindowExA(0, "static", "g", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 5, 5, 20, 20, C1, (HMENU)2, NULL, NULL);
+    C2 = CreateWindowExA(0, "static", "c2", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 150, 10, 100, 80, A, (HMENU)3, NULL, NULL);
+    D = CreateWindowExA(0, "static", "d", WS_CHILD | WS_VISIBLE | WS_DISABLED | SS_NOTIFY, 10, 100, 50, 50, A, (HMENU)4, NULL, NULL);
     GB = CreateWindowExA(0, "button", "group", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 100, 100, 80, 60, A, (HMENU)5, NULL, NULL);
     CHECK(A && B && M && C1 && G && C2 && D && GB);
     EnableWindow(D, FALSE);
@@ -102,7 +102,14 @@ static void test_points(void)
     CHECK(ChildWindowFromPointEx(A, p, CWP_ALL) == D);
     p.x = 120; p.y = 120;
     CHECK(ChildWindowFromPoint(A, p) == GB);
-    CHECK(RealChildWindowFromPoint(A, p) == A);                     /* group boxes are transparent */
+    CHECK(RealChildWindowFromPoint(A, p) == GB);                    /* Win11: lone group box is returned as fallback */
+    {
+        HWND behind = CreateWindowExA(0, "button", "ok", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 100, 100, 80, 60, A, (HMENU)6, NULL, NULL);
+        SetWindowPos(behind, GB, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        CHECK(RealChildWindowFromPoint(A, p) == behind);            /* Win11: group box looks through to child behind it */
+        DestroyWindow(behind);
+        CHECK(RealChildWindowFromPoint(A, p) == GB);
+    }
     p.x = 280; p.y = 150; CHECK(ChildWindowFromPoint(A, p) == A);   /* client area, no child */
     p.x = 400; p.y = 10; CHECK(ChildWindowFromPoint(A, p) == NULL); /* outside the client area */
     ShowWindow(C2, SW_HIDE);
@@ -272,7 +279,7 @@ static void test_window_table(void)
     /* 64 children: GW_HWNDNEXT visits them all in z-order (new children go to the bottom), and the walks
      * cost per window of the process, not per slot of the table */
     HWND top = CreateWindowExA(0, "static", "top", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, NULL, NULL, NULL, NULL), kids[64];
-    for (int i = 0; i < 64; i++) kids[i] = CreateWindowExA(0, "static", "", WS_CHILD | WS_VISIBLE, i * 8, 0, 8, 8, top, NULL, NULL, NULL);
+    for (int i = 0; i < 64; i++) kids[i] = CreateWindowExA(0, "static", "", WS_CHILD | WS_VISIBLE | SS_NOTIFY, i * 8, 0, 8, 8, top, NULL, NULL, NULL);
     int n = 0, inorder = 1;
     for (HWND c = GetWindow(top, GW_CHILD); c && n < 70; c = GetWindow(c, GW_HWNDNEXT), n++) if (n < 64 && c != kids[n]) inorder = 0;
     CHECK(n == 64 && inorder);
@@ -384,8 +391,8 @@ static void test_styles_parents(void)
      * WS_POPUP (the owner: none), as Windows does (Wine's test_parent_owner). The style-only child test made
      * it a top-level window that had a parent (screen coordinates, not IsChild). */
     {
-        HWND host = CreateWindowExA(0, "static", "host", WS_CHILD | WS_VISIBLE, 10, 20, 60, 60, main, NULL, NULL, NULL);
-        HWND emb = CreateWindowExA(0, "static", "emb", WS_POPUP, 0, 0, 20, 20, NULL, NULL, NULL, NULL);
+        HWND host = CreateWindowExA(0, "static", "host", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 10, 20, 60, 60, main, NULL, NULL, NULL);
+        HWND emb = CreateWindowExA(0, "static", "emb", WS_POPUP | SS_NOTIFY, 0, 0, 20, 20, NULL, NULL, NULL, NULL);
         POINT po = { 0, 0 }, ph = { 0, 0 };
         RECT r;
         SetWindowLongA(emb, GWL_STYLE, GetWindowLongA(emb, GWL_STYLE) | WS_CHILD);

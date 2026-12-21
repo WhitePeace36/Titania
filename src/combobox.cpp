@@ -742,7 +742,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     c->resizing = false;
                 }
             }
-            layout(c);
+            if (!c->dead) layout(c);
         }
         return 0;
     }

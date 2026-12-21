@@ -271,7 +271,7 @@ static void test_user32_misc(const char *argv0)
         CHECK(closed, "CloseDesktop after thread exit failed err=%lu", GetLastError());
     }
 
-    /* WaitForInputIdle: current process == 0, spawned CUI child == WAIT_FAILED */
+    /* WaitForInputIdle: current process == 0, spawned CUI child == WAIT_FAILED, truncated opt header != CUI */
     CHECK(WaitForInputIdle(GetCurrentProcess(), 0) == 0, "WaitForInputIdle(self)");
     char cmd[MAX_PATH + 32];
     snprintf(cmd, sizeof cmd, "\"%s\" child_cui", argv0);
@@ -285,6 +285,48 @@ static void test_user32_misc(const char *argv0)
         CloseHandle(pi.hProcess);
     } else {
         CHECK(0, "CreateProcess child_cui failed err=%lu", GetLastError());
+    }
+
+    /* Truncated SizeOfOptionalHeader (< 70) must not be classified as CUI by proc_is_console_image */
+    {
+        char tdir[MAX_PATH] = { 0 }, texe[MAX_PATH] = { 0 };
+        DWORD n = GetTempPathA(sizeof tdir, tdir);
+        CHECK(n > 0 && n < sizeof tdir, "GetTempPathA");
+        snprintf(texe, sizeof texe, "%swave_p_trunc_pe_%lu.exe", tdir, GetCurrentProcessId());
+        if (CopyFileA(argv0, texe, FALSE)) {
+            char tcmd[MAX_PATH + 32];
+            snprintf(tcmd, sizeof tcmd, "\"%s\" child_cui", texe);
+            STARTUPINFOA tsi = { sizeof tsi };
+            PROCESS_INFORMATION tpi = { 0 };
+            if (CreateProcessA(texe, tcmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &tsi, &tpi)) {
+                CHECK(WaitForInputIdle(tpi.hProcess, 50) == WAIT_FAILED, "WaitForInputIdle(suspended CUI) expected WAIT_FAILED");
+                HANDLE hf = CreateFileA(texe, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                CHECK(hf != INVALID_HANDLE_VALUE, "open temp exe for patch err=%lu", GetLastError());
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD lfanew = 0, nr = 0;
+                    SetFilePointer(hf, 60, NULL, FILE_BEGIN);
+                    if (ReadFile(hf, &lfanew, 4, &nr, NULL) && nr == 4) {
+                        WORD tiny_opt = 32; /* < 70: Subsystem at +68 lies past SizeOfOptionalHeader */
+                        SetFilePointer(hf, (LONG)(lfanew + 20), NULL, FILE_BEGIN);
+                        WriteFile(hf, &tiny_opt, 2, &nr, NULL);
+                        FlushFileBuffers(hf);
+                    }
+                    CloseHandle(hf);
+                    DWORD w2 = WaitForInputIdle(tpi.hProcess, 50);
+                    CHECK(w2 == 0, "WaitForInputIdle(truncated SizeOfOptionalHeader) got %#lx expected 0", w2);
+                }
+                TerminateProcess(tpi.hProcess, 0);
+                WaitForSingleObject(tpi.hProcess, 5000);
+                CloseHandle(tpi.hThread);
+                CloseHandle(tpi.hProcess);
+            } else {
+                CHECK(0, "CreateProcess suspended temp exe failed err=%lu", GetLastError());
+            }
+            DeleteFileA(texe);
+        } else {
+            CHECK(0, "CopyFileA temp exe failed err=%lu", GetLastError());
+        }
     }
 }
 
@@ -366,6 +408,9 @@ static void test_nonclient_ncpaint_clip(void)
 /* ------------------------------------------------------------------ 4. ListBox & 5. ComboBox */
 static int g_lb_ctlcolor = 0, g_lb_draw_select = 0, g_lb_draw_focus = 0, g_lb_trackpoint = 0, g_lb_selchange = 0;
 static int g_cb_ctlcoloredit = 0, g_cb_drawitem = 0;
+static HWND g_lb_reset_on_track = NULL;
+static HWND g_lb_destroy_on_capchg = NULL;
+static int g_capchg_destroyed = 0;
 
 static LRESULT CALLBACK ctrl_parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -391,6 +436,19 @@ static LRESULT CALLBACK ctrl_parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     }
     case 0x0131: /* WM_LBTRACKPOINT */
         g_lb_trackpoint++;
+        if (g_lb_reset_on_track) {
+            HWND target = g_lb_reset_on_track;
+            g_lb_reset_on_track = NULL;
+            SendMessageA(target, LB_RESETCONTENT, 0, 0);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (g_lb_destroy_on_capchg) {
+            HWND target = g_lb_destroy_on_capchg;
+            g_lb_destroy_on_capchg = NULL;
+            g_capchg_destroyed++;
+            DestroyWindow(target);
+        }
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == 501 && HIWORD(wp) == LBN_SELCHANGE) g_lb_selchange++;
@@ -400,10 +458,18 @@ static LRESULT CALLBACK ctrl_parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 }
 
 static int g_cb_poschanging = 0;
+static int g_cb_destroy_on_clamp = 0;
 static WNDPROC g_orig_cb_proc = NULL;
 static LRESULT CALLBACK cb_sub_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_WINDOWPOSCHANGING) g_cb_poschanging++;
+    if (msg == WM_WINDOWPOSCHANGING) {
+        g_cb_poschanging++;
+        if (g_cb_destroy_on_clamp && g_cb_poschanging == 2) {
+            g_cb_destroy_on_clamp = 0;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+    }
     return CallWindowProcA(g_orig_cb_proc, hwnd, msg, wp, lp);
 }
 
@@ -442,7 +508,22 @@ static void test_listbox_and_combobox(void)
     CHECK(g_lb_selchange == 0, "WM_LBUTTONDOWN must defer LBN_SELCHANGE until WM_LBUTTONUP, got %d", g_lb_selchange);
     SendMessageA(lb, WM_LBUTTONUP, 0, 0);
     CHECK(g_lb_selchange == 1, "WM_LBUTTONUP expected LBN_SELCHANGE=1 got %d", g_lb_selchange);
-    DestroyWindow(lb);
+
+    /* LB_RESETCONTENT inside WM_LBTRACKPOINT must guard idx < count(b) cleanly */
+    g_lb_reset_on_track = lb;
+    SendMessageA(lb, WM_LBUTTONDOWN, 0, MAKELPARAM(5, 2));
+    SendMessageA(lb, WM_LBUTTONUP, 0, 0);
+    CHECK(SendMessageA(lb, LB_GETCOUNT, 0, 0) == 0 && SendMessageA(lb, LB_GETCURSEL, 0, 0) == LB_ERR,
+          "LB_RESETCONTENT in WM_LBTRACKPOINT left bad count/cursel");
+
+    /* DestroyWindow(lb) inside WM_CAPTURECHANGED during SetCapture(lb) must not UAF */
+    SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)"x");
+    SetCapture(par);
+    g_capchg_destroyed = 0;
+    g_lb_destroy_on_capchg = lb;
+    SendMessageA(lb, WM_LBUTTONDOWN, 0, MAKELPARAM(5, 2));
+    CHECK(g_capchg_destroyed == 1 && !IsWindow(lb), "DestroyWindow in WM_CAPTURECHANGED failed (%d)", g_capchg_destroyed);
+    ReleaseCapture();
 
     /* ComboBox: CB_SETCURSEL clears edit on empty list */
     HWND cb1 = CreateWindowExA(0, "ComboBox", "init", WS_CHILD | WS_VISIBLE | CBS_DROPDOWN,
@@ -481,7 +562,11 @@ static void test_listbox_and_combobox(void)
           "SetWindowPos expected 2 WM_WINDOWPOSCHANGING & closed height, got %d & h=%ld",
           g_cb_poschanging, cr.bottom - cr.top);
 
-    DestroyWindow(cb2);
+    /* DestroyWindow inside ComboBox WM_SIZE closed-height clamp set_pos must not UAF in layout() */
+    g_cb_poschanging = 0;
+    g_cb_destroy_on_clamp = 1;
+    SetWindowPos(cb2, NULL, 10, 10, 120, 140, SWP_NOZORDER);
+    CHECK(!IsWindow(cb2), "cb2 should be destroyed during clamp");
     DestroyWindow(par);
     UnregisterClassA("WavePCtrlPar", wc.hInstance);
 }
