@@ -348,6 +348,19 @@ static int run_child_arg(const WCHAR *arg)
     return (w == WAIT_OBJECT_0) ? (int)code : -2;
 }
 
+static volatile LONG g_env_race_stop = 0;
+static DWORD WINAPI env_mutator_thread(void *p)
+{
+    (void)p;
+    const WCHAR *short_v = L"S1";
+    const WCHAR *long_v = L"LONG_VALUE_FOR_PEB_ENV_REALLOC_STRESS_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
+    for (int i = 0; !InterlockedCompareExchange(&g_env_race_stop, 0, 0); i++) {
+        SetEnvironmentVariableW(L"TITANIA_WAVEQ_RACE", (i & 1) ? long_v : short_v);
+        if ((i & 15) == 0) SetEnvironmentVariableW(L"TITANIA_WAVEQ_RACE2", (i & 16) ? long_v : NULL);
+    }
+    return 0;
+}
+
 static void test_spawn_peb_env_and_job(void)
 {
     /* 4a. Live PEB->ProcessParameters->Environment without touching host tt_env[] */
@@ -379,7 +392,23 @@ static void test_spawn_peb_env_and_job(void)
     CHECK(rc_fb == 0, "unreadable PEB Environment fell back cleanly (rc=%d)", rc_fb);
     SetEnvironmentVariableW(L"TITANIA_WAVEQ_FALLBACK", NULL);
 
-    /* 4c. CreateProcessW job assignment failure rollback (in child so our process stays unassigned) */
+    /* 4c. Concurrent SetEnvironmentVariableW + CreateProcessW (tt_env_lock serialization) */
+    g_env_race_stop = 0;
+    HANDLE mt = CreateThread(NULL, 0, env_mutator_thread, NULL, 0, NULL);
+    CHECK(mt != NULL, "spawn env_mutator_thread");
+    for (int i = 0; i < 6; i++) {
+        int rc_r = run_child_arg(L"--noop");
+        CHECK(rc_r == 0, "concurrent SetEnvironmentVariableW + CreateProcessW #%d (rc=%d)", i, rc_r);
+    }
+    InterlockedExchange(&g_env_race_stop, 1);
+    if (mt) {
+        CHECK(WaitForSingleObject(mt, 5000) == WAIT_OBJECT_0, "env_mutator_thread joined");
+        CloseHandle(mt);
+    }
+    SetEnvironmentVariableW(L"TITANIA_WAVEQ_RACE", NULL);
+    SetEnvironmentVariableW(L"TITANIA_WAVEQ_RACE2", NULL);
+
+    /* 4d. CreateProcessW job assignment failure rollback (in child so our process stays unassigned) */
     int rc_job = run_child_arg(L"--check-job-rollback");
     CHECK(rc_job == 0, "CreateProcessW job-limit rollback cleanly failed & closed handles (rc=%d)", rc_job);
 }
@@ -499,6 +528,45 @@ static void test_misc_cotaskmem_and_shdir(void)
     CHECK(SHCreateDirectoryExW(NULL, ok_sub, NULL) == ERROR_SUCCESS, "SHCreateDirectoryExW recursive create");
     CHECK(SHCreateDirectoryExW(NULL, ok_sub, NULL) == ERROR_ALREADY_EXISTS, "SHCreateDirectoryExW existing real dir");
 
+    /* 5d. Symlinked dosdevices/<letter>: drive root MUST allow SHCreateDirectoryExW inside the drive,
+     * while symlinks inside that drive MUST still be blocked! */
+    WCHAR pfx[MAX_PATH] = { 0 };
+    DWORD drives = GetLogicalDrives();
+    WCHAR drv = 0;
+    for (WCHAR l = L'Y'; l >= L'Q' && !drv; l--) if (!(drives & (1u << (l - L'A')))) drv = l;
+    if (GetEnvironmentVariableW(L"WAVEQ_PFX", pfx, MAX_PATH) && drv) {
+        for (WCHAR *q = pfx; *q; q++) if (*q == L'/') *q = L'\\';
+        WCHAR drv_tgt[MAX_PATH], dos_dir[MAX_PATH + 32], drv_lnk[MAX_PATH + 40];
+        swprintf(drv_tgt, MAX_PATH, L"%ls\\drv_root", base);
+        swprintf(dos_dir, MAX_PATH + 32, L"Z:%ls\\dosdevices", pfx);
+        swprintf(drv_lnk, MAX_PATH + 40, L"Z:%ls\\dosdevices\\%lc:", pfx, (WCHAR)(drv + 32));
+        CreateDirectoryW(drv_tgt, NULL);
+        CreateDirectoryW(dos_dir, NULL);
+        RemoveDirectoryW(drv_lnk);
+        CHECK(CreateSymbolicLinkW(drv_lnk, drv_tgt, SYMBOLIC_LINK_FLAG_DIRECTORY),
+              "CreateSymbolicLinkW dosdevices/%lc: err=%lu", (WCHAR)(drv + 32), GetLastError());
+        WCHAR d_sub[64], d_in_lnk[64], d_in_tgt[64], d_esc[64], d_esc_real[64];
+        swprintf(d_sub, 64, L"%lc:\\sub1\\sub2", drv);
+        swprintf(d_in_tgt, 64, L"%lc:\\sub1", drv);
+        swprintf(d_in_lnk, 64, L"%lc:\\inlink", drv);
+        swprintf(d_esc, 64, L"%lc:\\inlink\\escaped", drv);
+        swprintf(d_esc_real, 64, L"%lc:\\sub1\\escaped", drv);
+        CHECK(SHCreateDirectoryExW(NULL, d_sub, NULL) == ERROR_SUCCESS,
+              "SHCreateDirectoryExW under symlinked drive root %ls", d_sub);
+        CHECK(SHCreateDirectoryExW(NULL, d_sub, NULL) == ERROR_ALREADY_EXISTS,
+              "SHCreateDirectoryExW existing dir under symlinked drive root");
+        CHECK(CreateSymbolicLinkW(d_in_lnk, d_in_tgt, SYMBOLIC_LINK_FLAG_DIRECTORY), "create inner symlink in drive");
+        CHECK(SHCreateDirectoryExW(NULL, d_esc, NULL) == ERROR_PATH_NOT_FOUND,
+              "SHCreateDirectoryExW through inner symlink inside drive must fail");
+        CHECK(GetFileAttributesW(d_esc_real) == INVALID_FILE_ATTRIBUTES,
+              "inner symlink inside drive must not be traversed");
+        RemoveDirectoryW(d_in_lnk);
+        RemoveDirectoryW(d_sub);
+        RemoveDirectoryW(d_in_tgt);
+        RemoveDirectoryW(drv_lnk);
+        RemoveDirectoryW(drv_tgt);
+    }
+
     RemoveDirectoryW(ok_sub);
     swprintf(ok_sub, MAX_PATH, L"%ls\\a\\b", base); RemoveDirectoryW(ok_sub);
     swprintf(ok_sub, MAX_PATH, L"%ls\\a", base); RemoveDirectoryW(ok_sub);
@@ -577,7 +645,7 @@ static void test_ntdll_probes_and_aba(void)
 
 static void test_propvariant(void)
 {
-    /* 8a. Scalar fast paths */
+    /* 8a. Scalar fast paths (incl. self-copy & VT_HRESULT rejection) */
     PROPVARIANT s, d;
     PropVariantInit(&s);
     PropVariantInit(&d);
@@ -585,8 +653,22 @@ static void test_propvariant(void)
     s.uhVal.QuadPart = 0x1122334455667788ULL;
     CHECK(PropVariantCopy(&d, &s) == S_OK && d.vt == VT_UI8 && d.uhVal.QuadPart == 0x1122334455667788ULL,
           "PropVariantCopy VT_UI8 fast path");
+    CHECK(PropVariantCopy(&d, &d) == S_OK && d.vt == VT_UI8 && d.uhVal.QuadPart == 0x1122334455667788ULL,
+          "PropVariantCopy scalar self-copy");
     CHECK(PropVariantClear(&d) == S_OK && d.vt == VT_EMPTY && d.uhVal.QuadPart == 0,
           "PropVariantClear VT_UI8 fast path");
+
+    /* VT_HRESULT (25) is NOT a valid PROPVARIANT scalar on Win11 */
+    PROPVARIANT hrv;
+    PropVariantInit(&hrv);
+    hrv.vt = VT_HRESULT;
+    hrv.scode = E_FAIL;
+    PropVariantInit(&d);
+    CHECK(PropVariantCopy(&d, &hrv) == DISP_E_BADVARTYPE,
+          "PropVariantCopy VT_HRESULT must fail with DISP_E_BADVARTYPE (got %#lx)", (unsigned long)PropVariantCopy(&d, &hrv));
+    HRESULT hr_clr = PropVariantClear(&hrv);
+    CHECK(hr_clr == STG_E_INVALIDPARAMETER,
+          "PropVariantClear VT_HRESULT must fail with STG_E_INVALIDPARAMETER (got %#lx)", (unsigned long)hr_clr);
 
     s.vt = VT_FILETIME;
     s.filetime.dwLowDateTime = 0xAABBCCDD;
@@ -634,6 +716,55 @@ static void test_propvariant(void)
     PropVariantInit(&d);
     CHECK(PropVariantCopy(&d, &chain[16]) == S_OK, "PropVariantCopy depth 3 must succeed");
     CHECK(PropVariantClear(&d) == S_OK && d.vt == VT_EMPTY, "PropVariantClear depth 3 must succeed");
+
+    /* 8d. Depth-6 nested VT_VECTOR | VT_VARIANT WriteMultiple + ReadMultiple round-trip
+     * (verifies pv_probe_readable and put_value/put_elem do not double-increment depth or truncate). */
+    IStorage *stg = NULL;
+    HRESULT hr = StgCreateDocfile(NULL, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_DELETEONRELEASE, 0, &stg);
+    CHECK(hr == S_OK && stg != NULL, "StgCreateDocfile for depth-6 propset hr=%#lx", (unsigned long)hr);
+    if (stg) {
+        IPropertySetStorage *pss = NULL;
+        hr = StgCreatePropSetStg(stg, 0, &pss);
+        CHECK(hr == S_OK && pss != NULL, "StgCreatePropSetStg hr=%#lx", (unsigned long)hr);
+        if (pss) {
+            static const GUID fmtid = { 0x14391439, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA } };
+            IPropertyStorage *ps = NULL;
+            hr = IPropertySetStorage_Create(pss, &fmtid, NULL, PROPSETFLAG_DEFAULT,
+                                            STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, &ps);
+            CHECK(hr == S_OK && ps != NULL, "IPropertySetStorage_Create hr=%#lx", (unsigned long)hr);
+            if (ps) {
+                PROPSPEC spec;
+                spec.ulKind = PRSPEC_PROPID;
+                spec.propid = 2;
+                /* chain[13]..chain[19] is depth 6 (6 nested VT_VECTOR|VT_VARIANT layers around VT_I4=777) */
+                hr = IPropertyStorage_WriteMultiple(ps, 1, &spec, &chain[13], 2);
+                CHECK(hr == S_OK, "WriteMultiple depth-6 VT_VECTOR|VT_VARIANT hr=%#lx", (unsigned long)hr);
+                hr = IPropertyStorage_Commit(ps, STGC_DEFAULT);
+                CHECK(hr == S_OK, "Commit depth-6 propset hr=%#lx", (unsigned long)hr);
+                PROPVARIANT out;
+                PropVariantInit(&out);
+                hr = IPropertyStorage_ReadMultiple(ps, 1, &spec, &out);
+                CHECK(hr == S_OK, "ReadMultiple depth-6 VT_VECTOR|VT_VARIANT hr=%#lx", (unsigned long)hr);
+                if (hr == S_OK) {
+                    const PROPVARIANT *cur = &out;
+                    int ok_depth = 1;
+                    for (int lvl = 0; lvl < 6; lvl++) {
+                        if (cur->vt != (VT_VECTOR | VT_VARIANT) || cur->capropvar.cElems != 1 || !cur->capropvar.pElems) {
+                            ok_depth = 0;
+                            break;
+                        }
+                        cur = &cur->capropvar.pElems[0];
+                    }
+                    CHECK(ok_depth && cur->vt == VT_I4 && cur->lVal == 777,
+                          "depth-6 ReadMultiple round-trip intact (ok=%d vt=%u val=%ld)", ok_depth, cur->vt, cur->lVal);
+                    CHECK(PropVariantClear(&out) == S_OK, "PropVariantClear depth-6 ReadMultiple output");
+                }
+                IPropertyStorage_Release(ps);
+            }
+            IPropertySetStorage_Release(pss);
+        }
+        IStorage_Release(stg);
+    }
 }
 
 int main(void)

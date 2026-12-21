@@ -49,9 +49,20 @@ static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir
     size_t plen = tt_prefix ? strlen(tt_prefix) : 0;
     while (plen > 1 && tt_prefix[plen - 1] == '/') plen--;
     if (plen > 0 && strncmp(path, tt_prefix, plen) == 0 && (path[plen] == '/' || path[plen] == '\0')) {
-        std::string root(tt_prefix, plen);
+        /* Allow symlinked prefix drive roots (drive_c and dosdevices/<letter>:) as the walk anchor,
+         * then enforce O_NOFOLLOW on every component inside the drive. */
+        size_t rlen = plen;
+        const char *rest = path + plen;
+        if (strncmp(rest, "/drive_c", 8) == 0 && (rest[8] == '/' || rest[8] == '\0')) {
+            rlen = plen + 8;
+        } else if (strncmp(rest, "/dosdevices/", 12) == 0 &&
+                   ((rest[12] >= 'a' && rest[12] <= 'z') || (rest[12] >= 'A' && rest[12] <= 'Z')) &&
+                   rest[13] == ':' && (rest[14] == '/' || rest[14] == '\0')) {
+            rlen = plen + 14;
+        }
+        std::string root(path, rlen);
         do { cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
-        if (cur >= 0) p = path + plen;
+        if (cur >= 0) p = path + rlen;
     }
     if (cur < 0) {
         do { cur = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);

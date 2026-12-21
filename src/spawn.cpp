@@ -1607,8 +1607,10 @@ int fd_of(HANDLE h)
 }
 ws env_block_of_parent()
 {
-    /* Read the live guest PEB->ProcessParameters->Environment block (single source of truth on Win11);
+    /* Read the live guest PEB->ProcessParameters->Environment block (single source of truth on Win11)
+     * under tt_env_lock so concurrent SetEnvironmentVariableW updates cannot race or free it mid-scan;
      * fall back to host tt_env[] only pre-PEB or if the guest pointer/block is unreadable. */
+    tt::ScopedLock el(tt_env_lock);
     uint8_t *peb = tt_peb;
     if (tt_thread_has_teb()) {
         void *p = nullptr;
@@ -1643,9 +1645,7 @@ ws env_block_of_parent()
         }
     }
     ws b;
-    pthread_mutex_lock(&tt_env_lock);
     for (int i = 0; i < tt_env_n; i++) { b += Wu(tt_env[i]); b += u'\0'; }
-    pthread_mutex_unlock(&tt_env_lock);
     if (b.empty()) b += u'\0';
     b += u'\0';
     return b;

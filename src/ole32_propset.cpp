@@ -251,13 +251,13 @@ bool elem_probe_readable(USHORT vt, const void *s, int depth = 0)
         const CLIPDATA_ *c = (const CLIPDATA_ *)s;
         return !c->pClipData || c->cbSize <= 4 || tt_mem_readable(c->pClipData, c->cbSize - 4);
     }
-    case VT_VARIANT: return pv_probe_readable(*(const PV *)s, depth + 1);
+    case VT_VARIANT: return pv_probe_readable(*(const PV *)s, depth);
     default: return true;
     }
 }
 bool pv_probe_readable(const PV &s, int depth)
 {
-    if (depth > 8) return false;
+    if (depth > PV_MAX_DEPTH) return false;
     USHORT vt = s.vt;
     if (vt & VT_VECTOR) {
         USHORT b = vt & (USHORT)~VT_VECTOR;
@@ -520,7 +520,6 @@ void put_value(Out &o, const PV &v, UINT cp, int depth = 0)
 void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed, int depth)
 {
     (void)packed;
-    if (depth > PV_MAX_DEPTH) return;
     switch (vt) {
     case VT_I1: case VT_UI1: o.b.push_back(*(const uint8_t *)e); break;
     case VT_I2: case VT_UI2: case VT_BOOL: o.u16(*(const uint16_t *)e); break;
@@ -538,7 +537,7 @@ void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed, int depth)
         o.pad();
         break;
     }
-    case VT_VARIANT: put_value(o, *(const PV *)e, cp, depth + 1); break;
+    case VT_VARIANT: put_value(o, *(const PV *)e, cp, depth); break;
     }
 }
 
@@ -1627,8 +1626,7 @@ static inline bool pv_is_scalar_fast(USHORT vt)
         (1ull << VT_R4) | (1ull << VT_R8) | (1ull << VT_CY) | (1ull << VT_DATE) |
         (1ull << VT_ERROR) | (1ull << VT_BOOL) | (1ull << VT_DECIMAL) |
         (1ull << VT_I1) | (1ull << VT_UI1) | (1ull << VT_UI2) | (1ull << VT_UI4) |
-        (1ull << VT_I8) | (1ull << VT_UI8) | (1ull << VT_INT) | (1ull << VT_UINT) |
-        (1ull << VT_HRESULT);
+        (1ull << VT_I8) | (1ull << VT_UI8) | (1ull << VT_INT) | (1ull << VT_UINT);
     return (vt < 64u && ((mask >> vt) & 1ull)) || vt == VT_FILETIME_;
 }
 static WINAPI __attribute__((noinline, cold)) HRESULT pv_clear_slow(PV *p) { return pv_clear(p); }
@@ -1652,7 +1650,9 @@ extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_PropVariantCopy
     USHORT vt = 0;
     memcpy(&vt, s, sizeof vt);
     if (__builtin_expect(pv_is_scalar_fast(vt), 1)) {
-        memcpy(d, s, sizeof(PV));
+        PV t;
+        memcpy(&t, s, sizeof t);
+        memcpy(d, &t, sizeof t);
         return S_OK;
     }
     return pv_copy_slow((PV *)d, (const PV *)s);
