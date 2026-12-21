@@ -116,7 +116,7 @@ NTSTATUS capture_oa(const OA *oa, tt_oa &out, bool create)
 }
 
 /* the three-argument APC of NtQueueApcThread on kernel32's one-argument queue */
-struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; tt_object *reserve; };
+struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; tt_object *reserve; ULONG flags; };
 void WINAPI apc3_thunk(ULONG_PTR p)
 {
     apc3 a = *(apc3 *)p;
@@ -124,6 +124,16 @@ void WINAPI apc3_thunk(ULONG_PTR p)
     if (a.reserve) {
         __atomic_store_n(&a.reserve->nt_busy, 0u, __ATOMIC_RELEASE);
         tt_object_release(a.reserve);
+    }
+    if (a.flags & 0x00010000u /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT */) {
+        struct { ULONG_PTR Parameter; CONTEXT *ContextRecord; ULONG_PTR Reserved0, Reserved1; } cbd = {};
+        alignas(16) CONTEXT cap = {};
+        typedef void (WINAPI *cap_t)(CONTEXT *);
+        if (auto pCap = (cap_t)tt_builtin_lookup("ntdll", "RtlCaptureContext")) pCap(&cap);
+        cbd.Parameter = a.a2;
+        cbd.ContextRecord = &cap;
+        a.fn(a.a1, (ULONG_PTR)&cbd, a.a3);
+        return;
     }
     a.fn(a.a1, a.a2, a.a3);
 }
@@ -748,6 +758,61 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
     KeepLastError keep;
+#ifdef __x86_64__
+    /* 64-bit NtSetContextThread targeting a 32-bit WOW64 remote thread: narrow to WOW64_CONTEXT */
+    if (!r->u.thread.t && tt_thread_obj_remote(r.get()) &&
+        (r->u.thread.byid ? (r->u.thread.machine == 0x14Cu)
+                          : (r->u.thread.proc && __atomic_load_n(&r->u.thread.proc->u.process.wow64, __ATOMIC_ACQUIRE) == 2))) {
+        struct WOW64_FLOATING_SAVE_AREA_ { DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector; BYTE RegisterArea[80]; DWORD Cr0NpxState; };
+        struct WOW64_CONTEXT_ {
+            DWORD ContextFlags;
+            DWORD Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+            WOW64_FLOATING_SAVE_AREA_ FloatSave;
+            DWORD SegGs, SegFs, SegEs, SegDs;
+            DWORD Edi, Esi, Ebx, Edx, Ecx, Eax;
+            DWORD Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+            BYTE ExtendedRegisters[512];
+        };
+        static_assert(sizeof(WOW64_CONTEXT_) == 0x2CC, "WOW64_CONTEXT ABI");
+        DWORD f = local.ContextFlags;
+        DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
+        WOW64_CONTEXT_ w32 = {};
+        DWORD wf = 0x00010000u;
+        if (parts & 0x01u) wf |= 0x01u;
+        if (parts & 0x02u) wf |= 0x03u;
+        if (parts & 0x04u) wf |= 0x04u;
+        if (parts & 0x08u) wf |= 0x20u;
+        if (parts & 0x10u) wf |= 0x10u;
+        /* i386 CONTROL (0x01) holds both Eip/Esp/SegCs/EFlags/SegSs AND Ebp (AMD64 INTEGER): preserve the unrequested half. */
+        if (((parts & 0x01u) != 0) != ((parts & 0x02u) != 0)) {
+            w32.ContextFlags = 0x00010001u;
+            if (!tt_rthread_context_machine(r.get(), &w32, sizeof w32, 0x14Cu, false)) return last_status();
+        }
+        w32.ContextFlags = wf;
+        if (parts & 0x10u) {
+            w32.Dr0 = (DWORD)local.Dr0; w32.Dr1 = (DWORD)local.Dr1; w32.Dr2 = (DWORD)local.Dr2;
+            w32.Dr3 = (DWORD)local.Dr3; w32.Dr6 = (DWORD)local.Dr6; w32.Dr7 = (DWORD)local.Dr7;
+        }
+        if (parts & 0x01u) {
+            w32.Eip = (DWORD)local.Rip; w32.Esp = (DWORD)local.Rsp;
+            w32.SegCs = local.SegCs; w32.SegSs = local.SegSs; w32.EFlags = local.EFlags;
+        }
+        if (parts & 0x02u) {
+            w32.Eax = (DWORD)local.Rax; w32.Ebx = (DWORD)local.Rbx; w32.Ecx = (DWORD)local.Rcx;
+            w32.Edx = (DWORD)local.Rdx; w32.Ebp = (DWORD)local.Rbp; w32.Esi = (DWORD)local.Rsi; w32.Edi = (DWORD)local.Rdi;
+        }
+        if (parts & 0x04u) {
+            w32.SegDs = local.SegDs; w32.SegEs = local.SegEs; w32.SegFs = local.SegFs; w32.SegGs = local.SegGs;
+        }
+        if (parts & 0x08u) {
+            memcpy(w32.ExtendedRegisters, &local.FltSave, sizeof w32.ExtendedRegisters);
+        }
+        if (!tt_rthread_context_machine(r.get(), &w32, sizeof w32, 0x14Cu, true)) return last_status();
+        extern void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32);
+        tt_ntdll_sync_remote_wow64_cpu_area(r.get(), nullptr);
+        return ST_SUCCESS;
+    }
+#endif
     return tt_thread_context(h, &local, true, self, y.state ? &y : nullptr) ? ST_SUCCESS : last_status();
 }
 #ifdef __x86_64__
@@ -784,8 +849,9 @@ NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
     return nt_set_context_thread_impl(ht, ctx, false);
 }
-static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
+    const bool special = (flags & 1u) != 0;
     if (special) {
 #if !TT_64
         return ST_NOT_SUPPORTED;
@@ -812,13 +878,13 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
     if (special) {
         if (!r->u.thread.t) return ST_NOT_SUPPORTED;
     }
-    if (!special && !res && !r->u.thread.t) {   /* a child's primary thread before it starts: an early-bird APC (spawn.cpp) */
+    if (!special && !res && !(flags & 0x00010000u) && !r->u.thread.t) {   /* a child's primary thread before it starts: an early-bird APC (spawn.cpp) */
         extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
         DWORD e = tt_spawn_queue_start_apc(r.get(), fn, a1, a2, a3, false);
         return !e ? ST_SUCCESS : e == 31 ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : e == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY : ST_NOT_SUPPORTED;
     }
     /* a reserve object's apc3 lives in this process's heap and cannot travel to the child's early-bird slot */
-    if (res && !r->u.thread.t) return ST_NOT_SUPPORTED;
+    if (!r->u.thread.t) return ST_NOT_SUPPORTED;
     if (res && __atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
         return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
     apc3 *a = (apc3 *)malloc(sizeof *a);
@@ -829,6 +895,7 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
     a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn;
     a->a1 = a1; a->a2 = a2; a->a3 = a3;
     a->reserve = res.release(); /* ownership transferred to apc3_thunk or apc3_drop */
+    a->flags = flags;
     bool ok = special ? tt_queue_special_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop)
                       : tt_queue_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
     if (!ok)
@@ -837,18 +904,35 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
 }
 static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    return queue_apc_with_reserve(h, nullptr, false, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, nullptr, 0, fn, a1, a2, a3);
 }
 /* reserve: a UserApc reserve object or, in Ex on Windows 10 1809+, QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1) */
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if ((ULONG_PTR)reserve == 1) return queue_apc_with_reserve(h, nullptr, true, fn, a1, a2, a3);
-    return queue_apc_with_reserve(h, reserve, false, fn, a1, a2, a3);
+    if ((ULONG_PTR)reserve == 1) return queue_apc_with_reserve(h, nullptr, 1u, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, reserve, 0, fn, a1, a2, a3);
 }
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if (flags & ~1u) return ST_INVALID_PARAMETER;
-    return queue_apc_with_reserve(h, reserve, (flags & 1u) != 0, fn, a1, a2, a3);
+    if (flags & ~0x00010001u) return ST_INVALID_PARAMETER;
+    return queue_apc_with_reserve(h, reserve, flags, fn, a1, a2, a3);
+}
+bool tt_apc3_unwrap(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg,
+                    void **real_fn, ULONG_PTR *a1, ULONG_PTR *a2, ULONG_PTR *a3, ULONG *flags_out)
+{
+    if (fn != apc3_thunk) return false;
+    apc3 a = *(apc3 *)arg;
+    free((void *)arg);
+    if (a.reserve) {
+        __atomic_store_n(&a.reserve->nt_busy, 0u, __ATOMIC_RELEASE);
+        tt_object_release(a.reserve);
+    }
+    *real_fn = (void *)a.fn;
+    *a1 = a.a1;
+    *a2 = a.a2;
+    *a3 = a.a3;
+    *flags_out = a.flags;
+    return true;
 }
 /* delivers the calling thread's queued APCs and consumes its user-mode alert flag */
 static WINAPI __attribute__((noinline, cold)) void nt_test_alert_run_apcs_slow(void)

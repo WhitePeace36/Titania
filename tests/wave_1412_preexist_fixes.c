@@ -38,10 +38,15 @@ static void test_execute_flags(void)
     CHECK(qip != NULL, "NtQueryInformationProcess resolved");
     if (!qip) return;
     ULONG ef = 0, rl = 0;
+#ifdef _WIN64
+    const ULONG want_ef = 0x1u | 0x4u | 0x8u;
+#else
+    const ULONG want_ef = 0x1u | 0x8u;
+#endif
     NTSTATUS_ st = qip(GetCurrentProcess(), 34 /* ProcessExecuteFlags */, &ef, sizeof ef, &rl);
-    CHECK(st == 0 && ef == (0x1u | 0x8u),
-          "ProcessExecuteFlags st=%#lx ef=%#lx want=0x9 (MEM_EXECUTE_OPTION_DISABLE|PERMANENT)",
-          (unsigned long)st, (unsigned long)ef);
+    CHECK(st == 0 && ef == want_ef,
+          "ProcessExecuteFlags st=%#lx ef=%#lx want=%#lx",
+          (unsigned long)st, (unsigned long)ef, (unsigned long)want_ef);
     DWORD depf = 0; BOOL perm = FALSE;
     CHECK(GetProcessDEPPolicy(GetCurrentProcess(), &depf, &perm) && depf == PROCESS_DEP_ENABLE && perm == TRUE,
           "GetProcessDEPPolicy depf=%#lx perm=%d", (unsigned long)depf, perm);

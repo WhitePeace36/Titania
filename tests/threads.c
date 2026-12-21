@@ -787,8 +787,12 @@ static int process_info_tests(void)
     PCHECK(sip(self, 12, &v, 2) == (LONG)0xC0000004 && sip(self, 12, NULL, 4) == (LONG)0xC0000004);
     SetErrorMode(em);
     v = 7; PCHECK(qip(self, 12, &v, 4, NULL) == 0 && v == (em ^ SEM_FAILCRITICALERRORS));
-    /* ProcessExecuteFlags: DEP permanently on */
-    v = 0; PCHECK(qip(self, 34, &v, 4, NULL) == 0 && v == 9);
+    /* ProcessExecuteFlags: DEP permanently on (Win11 x64 also sets DISABLE_THUNK_EMULATION = 0x4 -> 0xD) */
+#ifdef _WIN64
+    v = 0; PCHECK(qip(self, 34, &v, 4, NULL) == 0 && v == 0xDu);
+#else
+    v = 0; PCHECK(qip(self, 34, &v, 4, NULL) == 0 && v == 0x9u);
+#endif
     v = 2;                                                                      /* MEM_EXECUTE_OPTION_ENABLE */
 #ifdef _WIN64
     PCHECK(sip(self, 34, &v, 4) == (LONG)0xC000000D);

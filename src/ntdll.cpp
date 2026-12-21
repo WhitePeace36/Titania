@@ -42,6 +42,7 @@
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <sys/times.h>
+#include <sys/uio.h>
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
@@ -4216,7 +4217,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (ret) memcpy(ret, &len, sizeof len);
         return ST_SUCCESS;
     }
-    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1u | 0x8u; return ST_SUCCESS; }   /* ProcessExecuteFlags: MEM_EXECUTE_OPTION_DISABLE (1; ENABLE is 2) | PERMANENT */
+    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = TT_64 ? (0x1u | 0x4u | 0x8u) : (0x1u | 0x8u); return ST_SUCCESS; }   /* ProcessExecuteFlags: DISABLE | (x64: DISABLE_THUNK_EMULATION) | PERMANENT */
     case 39: case 77: case 97: {   /* ProcessPagePriority, ProcessPowerThrottlingState, ProcessLeapSecondInformation: this
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
@@ -4967,6 +4968,58 @@ static NTSTATUS_ query_thread_selector(HANDLE h, void *buf, ULONG *ret, bool pro
     if (ret) { ULONG rl = sizeof e; memcpy(ret, &rl, sizeof rl); }
     return ST_SUCCESS;
 }
+#else
+/* Populate the 32-bit child's TEB64 WOW64 CPU area (teb64 + 0x1900, within the already-mapped
+ * 0x2000-byte WOW_TEB64_SIZE companion block) so 64-bit callers reading TEB64.TlsSlots[1]
+ * (WOW64_TLS_CPURESERVED) and passing it to RtlWow64GetCpuAreaInfo see the real WOW64_CONTEXT. */
+void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32_hint)
+{
+    if (!ro) return;
+    tt_object *p = ro->u.thread.proc;
+    bool is_wow = ro->u.thread.byid ? (ro->u.thread.machine == 0x14Cu)
+                                    : (p && __atomic_load_n(&p->u.process.wow64, __ATOMIC_ACQUIRE) == 2);
+    if (!is_wow || !p || p->u.process.pid <= 0) return;
+    void *teb32 = teb32_hint ? teb32_hint : tt_rthread_teb(ro);
+    if (!teb32 || (uintptr_t)teb32 < 0x2000u) return;
+    uintptr_t teb64 = (uintptr_t)teb32 - 0x2000u;
+    if ((teb64 & 0xfffu) != 0) return;
+    int32_t wow_off = 0;
+    struct iovec lv = { &wow_off, sizeof wow_off };
+    struct iovec rv = { (void *)(teb64 + 0x180Cu /* TEB64.WowTebOffset */), sizeof wow_off };
+    if (process_vm_readv(p->u.process.pid, &lv, 1, &rv, 1, 0) != (ssize_t)sizeof wow_off || wow_off != 0x2000)
+        return;
+    struct alignas(8) {
+        USHORT Flags, Machine;
+        uint8_t Context[0x2CC];
+        uint64_t ContextEx;
+    } area = {};
+    static_assert(sizeof(area) == 0x2D8, "WOW64 CPU area layout");
+    area.Machine = 0x014Cu;   /* IMAGE_FILE_MACHINE_I386 */
+    DWORD all_flags = 0x0001003Fu;   /* WOW64_CONTEXT_ALL */
+    memcpy(area.Context, &all_flags, sizeof all_flags);
+    DWORD saved = tt_get_last_error();
+    BOOL got = tt_rthread_context_machine(ro, area.Context, sizeof area.Context, 0x14Cu, false);
+    tt_set_last_error(saved);
+    if (!got) return;
+    memcpy(area.Context, &all_flags, sizeof all_flags);
+    { DWORD cw = 0; memcpy(&cw, area.Context + 0x1C, 4); cw &= 0xFFFFu; memcpy(area.Context + 0x1C, &cw, 4); }
+    uint64_t cpu_addr = (uint64_t)(teb64 + 0x1900u);
+    uint64_t stack_lim = (uint64_t)(teb64 + 0x1840u);
+    uint64_t tib_stack[2] = { cpu_addr /* Tib.StackBase */, stack_lim /* Tib.StackLimit */ };
+    struct iovec wl[4] = {
+        { &area, sizeof area },
+        { tib_stack, sizeof tib_stack },
+        { &stack_lim, sizeof stack_lim },
+        { &cpu_addr, sizeof cpu_addr },
+    };
+    struct iovec wr[4] = {
+        { (void *)(uintptr_t)cpu_addr, sizeof area },
+        { (void *)(teb64 + 0x08u /* Tib.StackBase/StackLimit */), sizeof tib_stack },
+        { (void *)(teb64 + 0x1478u /* DeallocationStack */), sizeof stack_lim },
+        { (void *)(teb64 + 0x1488u /* TlsSlots[WOW64_TLS_CPURESERVED] */), sizeof cpu_addr },
+    };
+    (void)process_vm_writev(p->u.process.pid, wl, 4, wr, 4, 0);
+}
 #endif
 static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
@@ -4983,7 +5036,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
 #if TT_64
     static const uint8_t qit_tbl[81] = {
         /*   0 */  1,  1,  0,  0,  0,  0,  6,  0,  0,  1,  0, 11,  1,  0,  3,  0,
-        /*  16 */  1,  1,  3,  0,  1,  4,  3,  1,  1,  3,  1,  0,  0,  4,  1,  0,
+        /*  16 */  1,  1,  3,  0,  1,  4,  3,  1,  1,  3,  1,  0,  0,  1,  1,  0,
         /*  32 */ 12,  1,  7,  1,  3,  2,  1,  8,  2,  1,  1,  3,  2,  3,  0,  0,
         /*  48 */  0,  1,  0,  0,  0,  0,  3,  3,  0,  2,  2,  2,  0,  0,  0,  0,
         /*  64 */  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -5079,6 +5132,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             return ST_INFO_LENGTH_MISMATCH;
         }
         break;   /* ThreadTebInformation */
+    case 29: break; /* ThreadWow64Context (x64 checks handle before length) */
     case 38: break; /* variable length */
     case 16: case 24: case 33: case 35: case 42: fixed_need = 4u; break;
     case 30: case 41: fixed_need = (ULONG)sizeof(ULONG_PTR) + 8u; break;   /* GROUP_AFFINITY */
@@ -5118,7 +5172,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle.
      * ThreadTebInformation (26) only reads buf (input descriptor) and writes to ti.TebInformation. */
-    if (len && cls != 38 && buf && probe_guest) {
+    if (len && cls != 38 && cls != 29 && buf && probe_guest) {
         NTSTATUS pst = 0;
         if (cls == 26) {
             if (!have_ti_snap) {
@@ -5149,6 +5203,8 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (cls == 26) {   /* ThreadTebInformation requires BOTH THREAD_GET_CONTEXT | THREAD_SET_CONTEXT */
             DWORD a = tt_handle_access(h);
             if (a && (a & 0x18u) != 0x18u) return ST_ACCESS_DENIED;
+        } else if (cls == 29) {   /* ThreadWow64Context requires THREAD_GET_CONTEXT */
+            if (!tt_process_access_ok(h, 0x0008u /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
         } else {
             DWORD want = (cls == 0 || cls == 1 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
                          ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
@@ -5156,7 +5212,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
         }
     }
-    if (len && cls != 38 && !buf) return ST_ACCESS_VIOLATION;
+    if (len && cls != 38 && cls != 29 && !buf) return ST_ACCESS_VIOLATION;
     if (len && cls == 38) {
         if (probe_guest) {
             NTSTATUS pst = 0;
@@ -5167,7 +5223,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
-    if (remote && cls != 0 && cls != 1 && cls != 9) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
+    if (remote && cls != 0 && cls != 1 && cls != 9 && !(TT_64 && cls == 29)) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
@@ -5178,7 +5234,17 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (remote) {
             tt_object *ro = href.get(), *p = ro->u.thread.proc;
             DWORD rc; o->ExitStatus = tt_rthread_ended(ro, &rc) ? (LONG)rc : 0x103;
-            o->TebBaseAddress = tt_rthread_teb(ro);   /* (the other runtime's: its low 32 bits) */
+            void *rteb = tt_rthread_teb(ro);
+#if TT_64
+            if (rteb && (uintptr_t)rteb >= 0x2000u &&
+                (ro->u.thread.byid ? ro->u.thread.machine == 0x14Cu
+                                   : (p && __atomic_load_n(&p->u.process.wow64, __ATOMIC_ACQUIRE) == 2))) {
+                extern void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32);
+                tt_ntdll_sync_remote_wow64_cpu_area(ro, rteb);
+                rteb = (uint8_t *)rteb - 0x2000u;   /* TEB64 companion immediately below TEB32 */
+            }
+#endif
+            o->TebBaseAddress = rteb;
             o->UniqueProcess = (ULONG_PTR)p->u.process.pid; o->UniqueThread = (ULONG_PTR)tt_rthread_tid(ro);
         } else {
             o->ExitStatus = t->finished ? (LONG)t->exit_code : 0x103;
@@ -5295,6 +5361,35 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             }
         }
         if (ret) { ULONG r = ti.BytesToRead; memcpy(ret, &r, sizeof r); }
+        return ST_SUCCESS;
+    }
+    case 29: {   /* ThreadWow64Context (x64 only; i386 rejected by qit_tbl[29]==0) */
+        if (len != 716u) return ST_INFO_LENGTH_MISMATCH;
+        if (!b) return ST_ACCESS_VIOLATION;
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(b, 716u, &pst)) return (NTSTATUS_)pst;
+        }
+        if (!remote) return ST_INVALID_PARAMETER;   /* native 64-bit thread has no WOW64 context */
+        uint8_t local_w32[716];
+        memcpy(local_w32, b, sizeof local_w32);
+        DWORD saved = tt_get_last_error();
+        BOOL ok = tt_rthread_context_machine(href.get(), local_w32, sizeof local_w32, 0x14Cu, false);
+        DWORD e = tt_get_last_error();
+        tt_set_last_error(saved);
+        if (!ok) {
+            if (e == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+            if (e == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
+            if (e == ERROR_PARTIAL_COPY || e == 998 /* ERROR_NOACCESS */) return (NTSTATUS_)0x8000000D;
+            return ST_UNSUCCESSFUL;
+        }
+        DWORD wf_out = 0;
+        memcpy(&wf_out, local_w32, 4);
+        if ((wf_out & 0x00010008u) == 0x00010008u) {   /* WOW64_CONTEXT_FLOATING_POINT: 16-bit FPU control word zero-extended */
+            DWORD cw = 0; memcpy(&cw, local_w32 + 0x1C, 4); cw &= 0xFFFFu; memcpy(local_w32 + 0x1C, &cw, 4);
+        }
+        memcpy(b, local_w32, sizeof local_w32);
+        if (ret) { ULONG rl = 716u; memcpy(ret, &rl, sizeof rl); }
         return ST_SUCCESS;
     }
     case 30: case 41: {   /* ThreadGroupInformation / ThreadActualGroupAffinity: GROUP_AFFINITY, all CPUs in group 0 */
@@ -5540,18 +5635,20 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     if (!TT_64 && cls == 4) { ULONG_PTR m = 0; memcpy(&m, buf, sizeof m); ULONG_PTR sysm = tt_ncpus() < 32 ? (((ULONG_PTR)1 << tt_ncpus()) - 1) : ~(ULONG_PTR)0; if (!(m & sysm)) return ST_INVALID_PARAMETER; }
     tt::Ref href;
     tt_thread *t = NULL;
+    bool remote = false;
     if (h == (HANDLE)(LONG_PTR)-2) {
         t = tt_current();
     } else {
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_THREAD, href)) return cls == 9 ? ST_INVALID_PARAMETER : st;
         t = href->u.thread.t;
-        bool remote = !t && tt_thread_obj_remote(href.get());
+        remote = !t && tt_thread_obj_remote(href.get());
         if (!t && !remote) return ST_INVALID_HANDLE;
         DWORD want = cls == 5 ? 0x0080u /* THREAD_SET_THREAD_TOKEN */
+                   : cls == 29 ? 0x0010u /* THREAD_SET_CONTEXT */
                    : (cls == 3 || cls == 38) ? 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */
                    : 0x0020u /* THREAD_SET_INFORMATION */;
         if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
-        if (remote) return ST_NOT_SUPPORTED;
+        if (remote && !(TT_64 && cls == 29)) return ST_NOT_SUPPORTED;
     }
     if (cls == 29) {
         if (len != 716) return ST_INFO_LENGTH_MISMATCH;
@@ -5626,9 +5723,38 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         return ST_SUCCESS;
     }
-    case 10: case 14: case 22:
+    case 14: case 22:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
+    case 10: {   /* ThreadZeroTlsCell: zero TLS slot idx across all threads without tripping user HWBP watchpoints */
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        ULONG idx = 0;
+        memcpy(&idx, buf, 4);
+        if (idx >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS) return ST_SUCCESS;
+        void *zero_val = nullptr;
+        pid_t me_pid = getpid();
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *th = tt_threads; th; th = th->next) {
+            uint8_t *teb = __atomic_load_n(&th->teb, __ATOMIC_ACQUIRE);
+            if (!teb) continue;
+            void *slot_addr = nullptr;
+            if (idx < TLS_MINIMUM_AVAILABLE) {
+                slot_addr = teb + TEB_TlsSlots + idx * sizeof(void *);
+            } else {
+                void *exp = nullptr;
+                if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
+                    slot_addr = (void **)exp + (idx - TLS_MINIMUM_AVAILABLE);
+            }
+            if (slot_addr) {
+                struct iovec lv = { &zero_val, sizeof zero_val };
+                struct iovec rv = { slot_addr, sizeof zero_val };
+                (void)process_vm_writev(me_pid, &lv, 1, &rv, 1, 0);
+            }
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+        return ST_SUCCESS;
+    }
     case 4: {   /* ThreadAffinityMask */
         if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
@@ -5647,9 +5773,29 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     }
     case 7:
         return ST_SUCCESS;
-    case 29:   /* ThreadWow64Context */
-        if (len != 716) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
+    case 29: {   /* ThreadWow64Context */
+        if (len != 716u) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+#if TT_64
+        if (!remote) return ST_INVALID_PARAMETER;
+        uint8_t local_w32[716];
+        memcpy(local_w32, buf, sizeof local_w32);
+        DWORD saved = tt_get_last_error();
+        BOOL ok = tt_rthread_context_machine(href.get(), local_w32, sizeof local_w32, 0x14Cu, true);
+        DWORD e = tt_get_last_error();
+        tt_set_last_error(saved);
+        if (!ok) {
+            if (e == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+            if (e == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
+            return ST_UNSUCCESSFUL;
+        }
+        extern void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32);
+        tt_ntdll_sync_remote_wow64_cpu_area(href.get(), nullptr);
+        return ST_SUCCESS;
+#else
+        return ST_SUCCESS;
+#endif
+    }
     case 39:   /* ThreadSelectedCpuSets */
         if (len & 3u) return ST_INFO_LENGTH_MISMATCH;
         return (!len || buf) ? ST_SUCCESS : ST_ACCESS_VIOLATION;

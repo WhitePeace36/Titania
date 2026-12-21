@@ -7952,3 +7952,7 @@ tests/test_wave_af_k32_ws2_1439.c ^test_wave_af_k32_ws2_1439\b
 src/dmusic.cpp                   ^wave_ab_clis_dm_1439\b
 src/p2_web_script_classes.cpp    ^wave_ab_clis_dm_1439\b
 tests/test_wave_ab_clis_dm_1439.c ^wave_ab_clis_dm_1439\b
+src/ntdll.cpp                  ^test_wave_ai_ntdll_exc64_1439\b
+src/ntdll_thread.cpp           ^test_wave_ai_ntdll_exc64_1439\b
+src/instrcb.cpp                ^test_wave_ai_ntdll_exc64_1439\b
+tests/test_wave_ai_ntdll_exc64_1439.c ^test_wave_ai_ntdll_exc64_1439\b

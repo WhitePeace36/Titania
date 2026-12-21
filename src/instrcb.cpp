@@ -75,6 +75,62 @@ void tt_instr_ldr_clear(void)
     tt_ldr_init_host = nullptr;
     ldr_init = {};
 }
+static __thread ULONG tl_apc_flags;
+extern "C" __attribute__((visibility("hidden"))) void tt_instr_apc_setup(uint8_t *base, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+{
+    /* Win11 10.0.26100 KiUserApcDispatcher stack layout (0x530 bytes before MACHINE_FRAME):
+     *   0x000 CONTEXT (0x4D0)
+     *   0x4D0 CONTEXT_EX (0x20)
+     *   0x4F0 KCONTINUE_ARGUMENT (0x18) + 0x08 pad
+     *   0x510 APC_CALLBACK_DATA (0x20)
+     *   0x530 MACHINE_FRAME (0x28) */
+    struct CONTEXT_CHUNK_ { LONG Offset; ULONG Length; };
+    struct CONTEXT_EX_ { CONTEXT_CHUNK_ All, Legacy, XState; ULONG64 Align; };
+    struct KCONTINUE_ARG_ { ULONG ContinueType, ContinueFlags; ULONG64 Reserved[2]; };
+    struct APC_CB_DATA_ { ULONG_PTR Parameter; CONTEXT *ContextRecord; ULONG_PTR Reserved0, Reserved1; };
+    struct MACH_FRAME_ { ULONG64 Rip, Cs, EFlags, Rsp, Ss; };
+    static_assert(sizeof(CONTEXT) == 0x4D0, "CONTEXT");
+    static_assert(sizeof(CONTEXT_EX_) == 0x20, "CONTEXT_EX");
+    static_assert(sizeof(KCONTINUE_ARG_) == 0x18, "KCONTINUE_ARGUMENT");
+    static_assert(sizeof(APC_CB_DATA_) == 0x20, "APC_CALLBACK_DATA");
+    static_assert(sizeof(MACH_FRAME_) == 0x28, "MACHINE_FRAME");
+
+    ULONG flags = tl_apc_flags;
+    tl_apc_flags = 0;
+
+    CONTEXT *ctx = (CONTEXT *)base;
+    CONTEXT_EX_ *xctx = (CONTEXT_EX_ *)(base + 0x4D0);
+    KCONTINUE_ARG_ *carg = (KCONTINUE_ARG_ *)(base + 0x4F0);
+    APC_CB_DATA_ *cbd = (APC_CB_DATA_ *)(base + 0x510);
+    MACH_FRAME_ *mf = (MACH_FRAME_ *)(base + 0x530);
+
+    memset(xctx, 0, 0x88);
+    xctx->All.Offset = -(LONG)sizeof(CONTEXT);
+    xctx->All.Length = sizeof(CONTEXT) + sizeof(CONTEXT_EX_);
+    xctx->Legacy.Offset = -(LONG)sizeof(CONTEXT);
+    xctx->Legacy.Length = sizeof(CONTEXT);
+
+    carg->ContinueType = 1 /* KCONTINUE_RESUME */;
+    carg->ContinueFlags = (flags & 1u /* SPECIAL_USER_APC */)
+                          ? 2u /* KCONTINUE_FLAG_DELIVER_APC */
+                          : 3u /* KCONTINUE_FLAG_TEST_ALERT | KCONTINUE_FLAG_DELIVER_APC */;
+
+    cbd->Parameter = a2;
+    cbd->ContextRecord = ctx;
+
+    ULONG_PTR eff_a2 = (flags & 0x00010000u /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT */)
+                       ? (ULONG_PTR)cbd : a2;
+    ctx->P1Home = ctx->Rcx = a1;
+    ctx->P2Home = ctx->Rdx = eff_a2;
+    ctx->P3Home = a3;
+    ctx->P4Home = (ULONG_PTR)fn;
+
+    mf->Rip = ctx->Rip;
+    mf->Cs = ctx->SegCs;
+    mf->EFlags = ctx->EFlags;
+    mf->Rsp = ctx->Rsp;
+    mf->Ss = ctx->SegSs;
+}
 extern "C" __attribute__((visibility("hidden"))) void tt_instr_ldr_setup(CONTEXT *guest_ctx, CONTEXT *host_ctx, ULONG_PTR *regs)
 {
     static_assert(sizeof(CONTEXT) == 0x4d0, "tt_instr_kiuser_call assumes sizeof(CONTEXT) == 0x4d0");
@@ -302,7 +358,7 @@ __asm__(".pushsection .text\n"
         "    movq %rax, -0x30(%rbp)\n"
         "    cmpq $0, 0x38(%rbp)\n"              /* regs: [entry rsp + 0x30] */
         "    jne 5f\n"
-        "    subq $0x500, %rsp\n"                /* CONTEXT, MACHINE_FRAME (0x28) + 8 */
+        "    subq $0x560, %rsp\n"                /* CONTEXT + CONTEXT_EX + KCONTINUE_ARG + APC_CALLBACK_DATA + MACHINE_FRAME */
         "    andq $-16, %rsp\n"
         "    movq %rsp, %rcx\n"
         "    jmp 6f\n"
@@ -318,27 +374,12 @@ __asm__(".pushsection .text\n"
         "    movq 0x38(%rbp), %rdx\n"            /* regs: [entry rsp + 0x30] */
         "    testq %rdx, %rdx\n"
         "    jnz 3f\n"
-        "    movq -0x20(%rbp), %rax\n"
-        "    movq %rax, 0x00(%rsp)\n"            /* P1Home */
-        "    movq %rax, 0x80(%rsp)\n"            /* Rcx */
-        "    movq -0x28(%rbp), %rax\n"
-        "    movq %rax, 0x08(%rsp)\n"            /* P2Home */
-        "    movq %rax, 0x88(%rsp)\n"            /* Rdx */
-        "    movq -0x30(%rbp), %rax\n"
-        "    movq %rax, 0x10(%rsp)\n"            /* P3Home */
-        "    movq -0x18(%rbp), %rax\n"
-        "    movq %rax, 0x18(%rsp)\n"            /* P4Home */
-        /* the MACHINE_FRAME behind the CONTEXT as Windows' KiUserApcDispatcher has it: Rip, Cs, EFlags, Rsp, Ss */
-        "    movq 0xf8(%rsp), %rax\n"
-        "    movq %rax, 0x4d0(%rsp)\n"
-        "    movzwl 0x38(%rsp), %eax\n"
-        "    movq %rax, 0x4d8(%rsp)\n"
-        "    movl 0x44(%rsp), %eax\n"
-        "    movq %rax, 0x4e0(%rsp)\n"
-        "    movq 0x98(%rsp), %rax\n"
-        "    movq %rax, 0x4e8(%rsp)\n"
-        "    movzwl 0x42(%rsp), %eax\n"
-        "    movq %rax, 0x4f0(%rsp)\n"
+        "    movq %rsp, %rdi\n"                  /* base (CONTEXT) */
+        "    movq -0x18(%rbp), %rsi\n"           /* fn */
+        "    movq -0x20(%rbp), %rdx\n"           /* a1 */
+        "    movq -0x28(%rbp), %rcx\n"           /* a2 */
+        "    movq -0x30(%rbp), %r8\n"            /* a3 */
+        "    call tt_instr_apc_setup\n"
         "    jmp 4f\n"
         "3:  movq %rsp, %rdi\n"                  /* guest_ctx */
         "    leaq 0x4d0(%rsp), %rsi\n"           /* host_ctx */
@@ -461,7 +502,16 @@ void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
         apc_guard.caller.ContextFlags &= ~0x40u;
         tt_seh_apc_push_lazy(&apc_guard);
     }
-    tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), (void *)fn, arg, 0, 0, NULL);
+    extern bool tt_apc3_unwrap(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg,
+                               void **real_fn, ULONG_PTR *a1, ULONG_PTR *a2, ULONG_PTR *a3, ULONG *flags_out);
+    void *real_fn = (void *)fn;
+    ULONG_PTR a1 = arg, a2 = 0, a3 = 0;
+    ULONG apc_flags = 0;
+    tt_apc3_unwrap(fn, arg, &real_fn, &a1, &a2, &a3, &apc_flags);
+    ULONG prev_apc_flags = tl_apc_flags;
+    tl_apc_flags = apc_flags;
+    tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), real_fn, a1, a2, a3, NULL);
+    tl_apc_flags = prev_apc_flags;
     tt_seh_apc_leave(&apc_guard);
     if (on_sys) {
         tt_sud_last_caller = prev_caller;
