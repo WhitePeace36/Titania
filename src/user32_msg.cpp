@@ -259,7 +259,7 @@ static WINAPI bool pointer_message_winapi(UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
     case 0x0001: case 0x000C: case 0x000D: case 0x0024: case 0x002B: case 0x002C: case 0x002D: case 0x0039:   /* CREATE, SET/GETTEXT, GETMINMAXINFO, DRAW/MEASURE/DELETE/COMPAREITEM */
-    case 0x0046: case 0x0047: case 0x004A: case 0x004E: case 0x0053: case 0x007C: case 0x007D:                /* WINDOWPOSCHANGING/ED, COPYDATA, NOTIFY, HELP, STYLECHANGING/ED */
+    case 0x0046: case 0x0047: case 0x004A: case 0x0053: case 0x007C: case 0x007D:                           /* WINDOWPOSCHANGING/ED, COPYDATA, HELP, STYLECHANGING/ED */
     case 0x0081: case 0x0083: case 0x0087:                                                                    /* NCCREATE, NCCALCSIZE, GETDLGCODE (a MSG) */
     case 0x00B0: case 0x00B2: case 0x00B3: case 0x00B4: case 0x00C2: case 0x00C4: case 0x00CB:                /* EM_GETSEL, GET/SETRECT(NP), REPLACESEL, GETLINE, SETTABSTOPS */
     case 0x00E3: case 0x00E9: case 0x00EA: case 0x00EB:                                                       /* SBM_GETRANGE, SET/GETSCROLLINFO, GETSCROLLBARINFO */
@@ -312,13 +312,13 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
         return xm_call(h, &req, NULL, 0, &rp, &out, SMTO_BLOCK_, 5000);
     }
     if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
+    if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
     if (win->thread == me) {
         LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
         if (cb) cb(h, m, data, r);
         return TRUE;
     }
-    if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
     if (!s) return FALSE;
     /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
@@ -628,6 +628,24 @@ static void remove_entry(struct tt_msgq *q, int i)
     }
     for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; q->input_src[j] = q->input_src[p]; j = p; }
     __atomic_store_n(&q->head, (q->head + 1) % QMAX, __ATOMIC_RELEASE);
+}
+extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
+{
+    if (!t || !h) return;
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
+    if (!q || q == &dead_queue) return;
+    msgq_lock(q);
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+        if ((q->qs[i] & QS_INTERNAL_) || q->ring[i].hwnd != h) continue;
+        if (q->ring[i].message == WM_QUIT && !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE)) {
+            q->quit_code = (int)q->ring[i].wParam;
+            __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);
+            __atomic_or_fetch(&q->changed, QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_, __ATOMIC_ACQ_REL);
+        }
+        remove_entry(q, i);
+    }
+    msgq_unlock(q);
 }
 /* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
  * unless another entry of that class is still there (bug: the bit outlived the entry, and a wait whose

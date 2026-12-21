@@ -215,14 +215,20 @@ void draw(HWND h, HDC dc, int bar)
     g.fctl(part_rect(ge, ge.len - ge.arrow, ge.len), 3, (vert ? 1 /* DFCS_SCROLLDOWN */ : 3 /* DFCS_SCROLLRIGHT */) | dis2 | push2);
     int a = ge.arrow, b = ge.len - ge.arrow;
     if (b <= a) return;
-    if (!ge.thumb_len) { g.fill(part_rect(ge, a, b), sysbrush(COLOR_SCROLLBAR)); return; }
+    HANDLE shaft = nullptr;
+    if (bar == SB_CTL) {
+        HWND owner = parent_of(h);
+        shaft = (HANDLE)send(owner ? owner : h, 0x0137 /* WM_CTLCOLORSCROLLBAR */, (WPARAM)dc, (LPARAM)h);
+    }
+    if (!shaft) shaft = sysbrush(COLOR_SCROLLBAR);
+    if (!ge.thumb_len) { g.fill(part_rect(ge, a, b), shaft); return; }
     int tp = ge.thumb_pos;
     if (tracked && track.hit == HIT_THUMB) {   /* the thumb follows the drag */
         int64_t range = (int64_t)max_pos(s) - (int64_t)s.min;
         int room = (b - a) - ge.thumb_len;
         tp = a + (range > 0 ? (int)muldiv64(room, (int64_t)track.val - (int64_t)s.min, range) : 0);
     }
-    HANDLE shaft = sysbrush(COLOR_SCROLLBAR), dark = sysbrush(COLOR_3DDKSHADOW);
+    HANDLE dark = sysbrush(COLOR_3DDKSHADOW);
     g.fill(part_rect(ge, a, tp), tracked && track.pressed && track.hit == HIT_TOP_RECT ? dark : shaft);
     g.fill(part_rect(ge, tp + ge.thumb_len, b), tracked && track.pressed && track.hit == HIT_BOTTOM_RECT ? dark : shaft);
     g.edge(part_rect(ge, tp, tp + ge.thumb_len), 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);

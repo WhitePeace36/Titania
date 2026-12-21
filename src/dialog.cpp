@@ -513,6 +513,7 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         if (d && !d->dead) set_default(h, d, (UINT)wp);
         return TRUE;
     case DM_GETDEFID: {
+        if (d && d->ended) return 0;
         if (d && d->defid) return MAKELONG_(d->defid, DC_HASDEFID);
         UINT id = find_default(h);
         return id ? MAKELONG_(id, DC_HASDEFID) : 0;
@@ -751,6 +752,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", void (WINAPI *)(int), PostQuitMessage);
     bool shown = visible(h);
     bool idle_sent = false;
+    bool quit_exit = false;
     while (!d->dead && is_window(h) && !d->ended) {
         MSG m;
         if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
@@ -764,6 +766,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
         if (m.message == WM_QUIT_) {
             if (!shown && !d->ended && is_window(h)) { shown = true; show_window(h, 5 /* SW_SHOW */); }
             PostQuitMessage_((int)m.wParam);
+            quit_exit = true;
             break;
         }
         if (!shown && (m.message == 0x000Fu /* WM_PAINT */ || m.message == 0x0113u /* WM_TIMER */) &&
@@ -773,7 +776,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
         }
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
-    INT_PTR r = d->ended ? d->result : 0;
+    INT_PTR r = d->ended ? d->result : (quit_exit ? 1 : 0);
     if (d->owner_disabled) {
         HWND reenable = d->owner;
         d->owner_disabled = false;

@@ -2231,12 +2231,29 @@ void tt_user32::attach_thread_exit(DWORD tid)
     pthread_mutex_unlock(&attach_lock);
 }
 void tt_user_attach_thread_exit(DWORD tid) { tt_user32::attach_thread_exit(tid); }
+static bool thread_has_queue(DWORD tid)
+{
+    if (!tid) return false;
+    pthread_mutex_lock(&tt_threads_lock);
+    bool found = false;
+    for (tt_thread *t = tt_threads; t && !found; t = t->next) {
+        if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid &&
+            !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+            found = (q != nullptr && q != &dead_queue);
+        }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return found;
+}
+extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach);
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
 {
     if (!from || !to || from == to) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)my_queue();   /* Win11: calling thread gets a message queue on any win32k call */
     DWORD lo = from < to ? from : to, hi = from < to ? to : from;
     pthread_mutex_lock(&attach_lock);
-    if (!thread_exists(from) || !thread_exists(to)) {
+    if (!thread_has_queue(from) || !thread_has_queue(to)) {
         pthread_mutex_unlock(&attach_lock);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2250,6 +2267,7 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         __atomic_add_fetch(&attach_count, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&attach_lock);
         cursor_on_attach(from, to);
+        tt_user32_on_attach_input(from, to, true);
         return TRUE;
     }
     for (size_t i = 0; i < attach_edges.size(); i++) {
@@ -2257,6 +2275,7 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
             if (--attach_edges[i].count == 0) attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
             __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&attach_lock);
+            tt_user32_on_attach_input(from, to, false);
             return TRUE;
         }
     }

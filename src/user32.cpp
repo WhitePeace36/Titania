@@ -1566,22 +1566,24 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
             w->custom_frame = custom;
         }
     }
-    RECT s = surface_of(w);
     w->client.left = r.left - w->rect.left; w->client.top = r.top - w->rect.top;
     w->client.right = r.right - w->rect.left; w->client.bottom = r.bottom - w->rect.top;
-    if (w->client.left < s.left) w->client.left = s.left;
-    if (w->client.top < s.top) w->client.top = s.top;
-    if (w->client.right > s.right) w->client.right = s.right;
-    if (w->client.bottom > s.bottom) w->client.bottom = s.bottom;
-    if (w->client.right < w->client.left) w->client.right = w->client.left;
-    if (w->client.bottom < w->client.top) w->client.bottom = w->client.top;
+    if (!ask) {
+        RECT s = surface_of(w);
+        if (w->client.left < s.left) w->client.left = s.left;
+        if (w->client.top < s.top) w->client.top = s.top;
+        if (w->client.right > s.right) w->client.right = s.right;
+        if (w->client.bottom > s.bottom) w->client.bottom = s.bottom;
+        if (w->client.right < w->client.left) w->client.right = w->client.left;
+        if (w->client.bottom < w->client.top) w->client.bottom = w->client.top;
+    }
 }
 
 /* A borderless window covering a whole monitor is treated as fullscreen (what Windows' DWM
  * calls fullscreen optimizations; DXVK/VKD3D's exclusive fullscreen ends up here too). */
 static bool covers_monitor(tt_window *w, int *mon)
 {
-    if (tt_is_child(w)) return false;
+    if (tt_is_child(w) || w->maximized) return false;
     if ((w->style & WS_CAPTION) == WS_CAPTION || (w->style & WS_THICKFRAME)) return false;
     int i = monitor_from_rect(&w->rect);
     RECT m = monitor_rect(i);
@@ -1611,7 +1613,7 @@ bool tt_user32::sync_backend(tt_window *w)
     tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
     RECT sr = surface_of(w);
     tt_wl_set_app_size(w->wl, sr.right - sr.left, sr.bottom - sr.top, (w->style & WS_THICKFRAME) || fs);
-    tt_wl_set_content_offset(w->wl, w->client.left - sr.left, w->client.top - sr.top);
+    tt_wl_set_content_offset(w->wl, std::max<LONG>(0, w->client.left - sr.left), std::max<LONG>(0, w->client.top - sr.top));
     return client_changed;
 }
 

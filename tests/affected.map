@@ -6819,3 +6819,17 @@ src/http.cpp                   ^wave_1413_conf_net_ws2\b
 src/winhttp.cpp                ^wave_1413_conf_net_ws2\b
 src/wininet.cpp                ^wave_1413_conf_net_ws2\b
 tests/wave_1413_conf_net_ws2.c ^wave_1413_conf_net_ws2\b
+src/dialog.cpp                 ^wave_1415_conf_user32\b
+src/menu.cpp                   ^wave_1415_conf_user32\b
+src/scrollbar.cpp              ^wave_1415_conf_user32\b
+src/trackbar.cpp               ^wave_1415_conf_user32\b
+src/user32.cpp                 ^wave_1415_conf_user32\b
+src/user32_display.cpp         ^wave_1415_conf_user32\b
+src/user32_events.cpp          ^wave_1415_conf_user32\b
+src/user32_geom.cpp            ^wave_1415_conf_user32\b
+src/user32_input.cpp           ^wave_1415_conf_user32\b
+src/user32_misc.cpp            ^wave_1415_conf_user32\b
+src/user32_msg.cpp             ^wave_1415_conf_user32\b
+src/user32_ui_ext.cpp          ^wave_1415_conf_user32\b
+src/user32_window.cpp          ^wave_1415_conf_user32\b
+tests/wave_1415_conf_user32.c  ^wave_1415_conf_user32\b

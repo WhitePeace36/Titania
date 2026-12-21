@@ -38,15 +38,17 @@ static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 HWND tt_user32::set_capture(HWND h)
 {
     HWND o = __atomic_exchange_n(&capture_hwnd, h, __ATOMIC_ACQ_REL);
-    if (o && o != h) {
-        if (tt_window *ow = tt_window_get(o)) {
+    if (o) {
+        if (tt_window *ow = tt_window_get(o))
             window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, ow);
-            send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
-        }
     }
-    if (h && h != o) {
+    if (h) {
         if (tt_window *hw = tt_window_get(h))
             window_event(0x0008 /* EVENT_SYSTEM_CAPTURESTART */, hw);
+    }
+    if (o) {
+        if (tt_window *ow = tt_window_get(o))
+            send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
     }
     return o;
 }
@@ -351,14 +353,15 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_SYSCOMMAND:
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SYSCOMMAND_, wp, lp == TT_SC_RESTORE_FOCUS ? 0 : lp)) return 0;
         switch (wp & 0xFFF0) {
-        case 0xF060: return tt_SendMessageW(h, WM_CLOSE, 0, 0);   /* SC_CLOSE: sent, as on Windows (Ctrl+F4 closes an MDI child at once) */
-        case 0xF020: tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
-        case 0xF030: tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
+        case 0xF060: if (w && (w->style & WS_DISABLED)) return 0; return tt_SendMessageW(h, WM_CLOSE, 0, 0);   /* SC_CLOSE: sent, as on Windows (Ctrl+F4 closes an MDI child at once) */
+        case 0xF020: if (w && (w->style & WS_DISABLED)) return 0; tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
+        case 0xF030: if (w && (w->style & WS_DISABLED)) return 0; tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
         case 0xF120:   /* SC_RESTORE; the one a compositor focus posted (lParam TT_SC_RESTORE_FOCUS) only while still minimized */
+            if (w && (w->style & WS_DISABLED)) return 0;
             if (lp != TT_SC_RESTORE_FOCUS || (w && w->minimized)) tt_ShowWindow(h, SW_RESTORE);
             return 0;
-        case 0xF010: move_size_loop(h, 0); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
-        case 0xF000: move_size_loop(h, (int)(wp & 0xF)); return 0;    /* SC_SIZE + WMSZ_* */
+        case 0xF010: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, 0); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
+        case 0xF000: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, (int)(wp & 0xF)); return 0;    /* SC_SIZE + WMSZ_* */
         }
         tt_nc_syscommand(h, wp, lp);   /* SC_VSCROLL, SC_HSCROLL, SC_MOUSEMENU, SC_KEYMENU */
         return 0;
@@ -475,7 +478,19 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                     if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; }
                     min_x = ins.left * 2; min_y = ins.top * 2;
                 }
-                MINMAXINFO mmi = { { 0, 0 }, { 32767, 32767 }, { 0, 0 }, { min_x, min_y },
+                DWORD adj_st = w->style;
+                if ((adj_st & WS_CAPTION) == WS_CAPTION) adj_st &= ~WS_BORDER;
+                RECT maxr = monitor_rect(window_monitor(w));
+                if (w->parent && tt_is_child(w)) {
+                    if (tt_window *pw = tt_window_get(w->parent))
+                        maxr = (RECT){ 0, 0, pw->client.right - pw->client.left, pw->client.bottom - pw->client.top };
+                    else
+                        maxr = (RECT){ 0, 0, 0, 0 };
+                }
+                RECT max_ins; frame_insets(adj_st, w->exstyle, &max_ins, false);
+                if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { max_ins.left += 2; max_ins.top += 2; max_ins.right += 2; max_ins.bottom += 2; }
+                maxr.left -= max_ins.left; maxr.top -= max_ins.top; maxr.right += max_ins.right; maxr.bottom += max_ins.bottom;
+                MINMAXINFO mmi = { { 0, 0 }, { maxr.right - maxr.left, maxr.bottom - maxr.top }, { maxr.left, maxr.top }, { min_x, min_y },
                                    { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) } };
                 send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
                 if (tt_window_get(h) && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
@@ -1561,12 +1576,10 @@ void tt_user32::set_pointer_locked(bool locked)
 void tt_user32::clamp_clip(void)
 {
     if (!clip_active) return;
-    double lo_x = (double)clip_rect.left, hi_x = (double)std::max((int64_t)clip_rect.left, (int64_t)clip_rect.right - 1);
-    double lo_y = (double)clip_rect.top, hi_y = (double)std::max((int64_t)clip_rect.top, (int64_t)clip_rect.bottom - 1);
-    if (vcur_x < lo_x) vcur_x = lo_x;
-    if (vcur_x > hi_x) vcur_x = hi_x;
-    if (vcur_y < lo_y) vcur_y = lo_y;
-    if (vcur_y > hi_y) vcur_y = hi_y;
+    if (vcur_x < (double)clip_rect.left) vcur_x = (double)clip_rect.left;
+    else if (vcur_x >= (double)clip_rect.right) vcur_x = (double)(clip_rect.right - 1);
+    if (vcur_y < (double)clip_rect.top) vcur_y = (double)clip_rect.top;
+    else if (vcur_y >= (double)clip_rect.bottom) vcur_y = (double)(clip_rect.bottom - 1);
 }
 
 /* Mouse input goes to the capture window, else to the deepest window under the pointer inside the

@@ -340,7 +340,7 @@ static WINAPI BOOL tt_DestroyMenu(HMENU h)
  * HBMMENU_MBAR_CLOSE_D 6 stay rightmost on Windows, whatever their ID: Wine user32:menu test_InsertMenu) */
 static size_t insert_at(const menu *m, size_t at)
 {
-    while (at > 0 && (INT_PTR)m->items[at - 1].bmp >= 1 && (INT_PTR)m->items[at - 1].bmp <= 6) at--;
+    while (at > 0 && (m->items[at - 1].type & 0x4000 /* MF_HELP */) && (INT_PTR)m->items[at - 1].bmp >= 1 && (INT_PTR)m->items[at - 1].bmp <= 7) at--;
     return at;
 }
 static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text);   /* below set_info */

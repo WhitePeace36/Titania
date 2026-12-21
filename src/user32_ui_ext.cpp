@@ -37,6 +37,7 @@ HWND g_progman_hwnd = nullptr;
 HWND g_taskman_hwnd = nullptr;
 HWND g_shell_hwnd = nullptr;
 HWND g_shell_lv_hwnd = nullptr;
+std::unordered_map<int, HWND> g_shell_hwnds;   /* per-desktop shell window */
 HWND g_logon_notify_hwnd = nullptr;
 DWORD g_logon_pid = 0;
 DWORD g_services_pid = 0;
@@ -79,6 +80,8 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
     if (g_progman_hwnd == h) g_progman_hwnd = nullptr;
     if (g_taskman_hwnd == h) g_taskman_hwnd = nullptr;
     if (g_shell_hwnd == h) g_shell_hwnd = nullptr;
+    for (auto it = g_shell_hwnds.begin(); it != g_shell_hwnds.end(); )
+        it = (it->second == h) ? g_shell_hwnds.erase(it) : std::next(it);
     if (g_shell_lv_hwnd == h) g_shell_lv_hwnd = nullptr;
     if (g_logon_notify_hwnd == h) g_logon_notify_hwnd = nullptr;
 }
@@ -1510,21 +1513,34 @@ static WINAPI HWND tt_GetProgmanWindow(void) { tt::ScopedLock l(uext_lock); retu
 static WINAPI HWND tt_SetProgmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_progman_hwnd = hwnd; return hwnd; }
 static WINAPI HWND tt_GetTaskmanWindow(void) { tt::ScopedLock l(uext_lock); return g_taskman_hwnd; }
 static WINAPI HWND tt_SetTaskmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_taskman_hwnd = hwnd; return hwnd; }
-static WINAPI BOOL tt_SetShellWindow(HWND hwnd)
+extern "C" HWND tt_get_shell_window_for_desk(int desk)
 {
-    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
-    g_shell_hwnd = hwnd;
+    auto it = g_shell_hwnds.find(desk);
+    if (it == g_shell_hwnds.end()) return nullptr;
+    HWND h = it->second;
+    if (!h || !tt_window_get(h)) { g_shell_hwnds.erase(it); return nullptr; }
+    return h;
+}
+static BOOL set_shell_window_common(HWND hwnd, HWND hwndListView, bool set_lv)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w || w->destroyed) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (w->exstyle & 0x8u /* WS_EX_TOPMOST */) return FALSE;
+    int desk = desktop_window_obj(hwnd);
+    {
+        tt::ScopedLock l(uext_lock);
+        auto it = g_shell_hwnds.find(desk);
+        if (it != g_shell_hwnds.end() && it->second && tt_window_get(it->second)) return FALSE;
+        g_shell_hwnds[desk] = hwnd;
+        g_shell_hwnd = hwnd;
+        if (set_lv) g_shell_lv_hwnd = hwndListView;
+    }
+    tt_SetWindowPos(hwnd, (HWND)1 /* HWND_BOTTOM */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     return TRUE;
 }
-static WINAPI BOOL tt_SetShellWindowEx(HWND hwndShell, HWND hwndListView)
-{
-    if (!tt_window_get(hwndShell)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    tt::ScopedLock l(uext_lock);
-    g_shell_hwnd = hwndShell;
-    g_shell_lv_hwnd = hwndListView;
-    return TRUE;
-}
+static WINAPI BOOL tt_SetShellWindow(HWND hwnd) { return set_shell_window_common(hwnd, nullptr, false); }
+static WINAPI BOOL tt_SetShellWindowEx(HWND hwndShell, HWND hwndListView) { return set_shell_window_common(hwndShell, hwndListView, true); }
 
 static WINAPI BOOL tt_IsWindowRedirectedForPrint(HWND hwnd)
 {

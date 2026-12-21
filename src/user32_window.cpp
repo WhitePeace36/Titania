@@ -3,6 +3,8 @@
 #include <unordered_map>
 #include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
+extern "C" const char *tt_lookup_real_class(HWND);
+extern "C" HWND tt_get_shell_window_for_desk(int desk);
 bool tt_menu_valid(HMENU h);                    /* menu.cpp */
 bool tt_trace_budget(unsigned *n, const char *what); /* process.cpp */
 extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessDefaultLayout */
@@ -15,6 +17,8 @@ extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessD
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
+extern "C" void tt_user32_focus_window_destroyed(HWND h);
+extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h);
 uint32_t tt_user32::win_live_count = 0;
 uint32_t tt_user32::win_peak_count = 0;
 static int free_slot_hint = 1;                     /* protected by win_lock */
@@ -416,7 +420,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (ex & 0x40 /* WS_EX_MDICHILD */) {   /* a child; a framed one unless the client has MDIS_ALLCHILDSTYLES */
         tt_window *client = tt_window_get(parent);
         if (!client && parent != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-        if (!client || wcscmp_ci(client->cls->name, (const WCHAR *)u"mdiclient")) return NULL;   /* only an MDI client has MDI children (Windows, Wine) */
+        const char *rc = client ? tt_lookup_real_class(parent) : nullptr;
+        bool is_mdiclient = client && (!wcscmp_ci(client->cls->name, (const WCHAR *)u"mdiclient") || (rc && !strcasecmp(rc, "MDIClient")));
+        if (!is_mdiclient) return NULL;   /* only an MDI client (or superclassed MDIClient) has MDI children (Windows, Wine) */
         if (client->style & 1 /* MDIS_ALLCHILDSTYLES */) {
             if (style & WS_POPUP) return NULL;
         } else style = (style & ~WS_POPUP) | WS_VISIBLE | WS_CAPTION | WS_THICKFRAME | 0x000B0000 /* WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX */;
@@ -569,7 +575,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     if (cx < 0) cx = 0;
     if (cy < 0) cy = 0;
-    w->rect = (RECT){ x, y, x + cx, y + cy };
+    int rx = x;
+    if (tt_is_child_style(style)) {
+        if (tt_window *pw = tt_window_get(parent); pw && (pw->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */))
+            rx = (pw->client.right - pw->client.left) - x - cx;
+    }
+    w->rect = (RECT){ rx, y, rx + cx, y + cy };
     w->normal_rect = w->rect;
     w->has_normal_rect = true;
     update_client(w);
@@ -709,7 +720,16 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup)
         __atomic_store_n(&w->wl, tt_wl_available() ? tt_wl_create_toplevel(w) : NULL, __ATOMIC_RELEASE);
-    if (style & WS_MINIMIZE) w->minimized = true;   /* created minimized (Windows), shown so below */
+    if (style & WS_MINIMIZE) {
+        w->minimized = true;   /* created minimized (Windows), shown so below */
+        if (!tt_is_child(w) && !w->message_only) {
+            int min_cx = tt_GetSystemMetrics(57 /* SM_CXMINIMIZED */), min_cy = tt_GetSystemMetrics(58 /* SM_CYMINIMIZED */);
+            w->normal_rect = w->rect;
+            w->has_normal_rect = true;
+            w->rect = (RECT){ -32000, -32000, -32000 + min_cx, -32000 + min_cy };
+            update_client(w);
+        }
+    }
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
     else w->need_size = true;
@@ -1115,6 +1135,20 @@ void tt_user32::windows_thread_exit(tt_thread *t)
             destroy_window(c, DESTROY_THREAD_END);
     }
 }
+static tt_window *next_active_zorder(tt_window *skip, bool allow_other_thread, bool skip_minimized)
+{
+    tt_window *next_w = nullptr, *fallback = nullptr;
+    pthread_mutex_lock(&win_lock);
+    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+        if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only) continue;
+        if (!tt_can_activate_window(c) || !c->visible || tt_imm_is_ime_window(c->hwnd)) continue;
+        if (skip_minimized && c->minimized) continue;
+        if (c->thread == skip->thread) { next_w = c; break; }
+        if (allow_other_thread && !fallback) fallback = c;
+    }
+    pthread_mutex_unlock(&win_lock);
+    return next_w ? next_w : fallback;
+}
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
@@ -1156,15 +1190,8 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                     if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && ow->thread == w->thread)
                         next_w = ow;
                 }
-                if (!next_w) {
-                    FOR_WINDOWS(c) {
-                        if (c != w && tt_can_activate_window(c) && c->visible &&
-                            c->thread == w->thread && !tt_imm_is_ime_window(c->hwnd)) {
-                            next_w = c;
-                            break;
-                        }
-                    }
-                }
+                if (!next_w) next_w = next_active_zorder(w, false, true);
+                if (!next_w) next_w = next_active_zorder(w, false, false);
                 activate_change(next_w);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
                 if (!__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
@@ -1226,7 +1253,9 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     { tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     placement_forget(h);
     tt_menu_window_destroyed(h, tt_is_child(w) ? NULL : w->menu);   /* a window takes its menu with it */
-    tt_shell_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
+    tt_shell_window_destroyed(h);
+    tt_user32_focus_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
+    tt_user32_purge_window_msgs(w->thread, h);
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     if (w->wrgn) {
         pthread_mutex_lock(&tt_wrgn_lock);
@@ -1432,9 +1461,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (!from_swp && tt_is_child(w)) {
         if (w->minimized && !was_min) {
             if (tt_window *pw = tt_window_get(w->parent)) {
-                POINT mp = { 0, (pw->client.bottom - pw->client.top) - 28 };
+                int min_cx = tt_GetSystemMetrics(57 /* SM_CXMINIMIZED */), min_cy = tt_GetSystemMetrics(58 /* SM_CYMINIMIZED */);
+                POINT mp = { 0, (pw->client.bottom - pw->client.top) - min_cy };
                 placement_get_min_pos(h, &mp);
-                tt_SetWindowPos(h, NULL, mp.x, mp.y, 160, 28, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                tt_SetWindowPos(h, NULL, mp.x, mp.y, min_cx, min_cy, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
                 size_needed = false;
             }
         } else if (!w->minimized && w->maximized && (!was_max || was_min)) {
@@ -1467,7 +1497,24 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
      * configured maximized), apply maximize/restore geometry locally and emit WM_WINDOWPOSCHANGING/CHANGED + WM_SIZE. */
     bool unmapped = !w->wl || w->wl_parked;
     if (!tt_is_child(w) && w->minimized && !was_min && !w->message_only) {
-        RECT target = { -32000, -32000, -32000 + 160, -32000 + 28 };
+        int min_cx = tt_GetSystemMetrics(57 /* SM_CXMINIMIZED */), min_cy = tt_GetSystemMetrics(58 /* SM_CYMINIMIZED */);
+        RECT target = { -32000, -32000, -32000 + min_cx, -32000 + min_cy };
+        if (w->owner) {
+            RECT mr = monitor_rect(window_monitor(w));
+            int sx = mr.left, sy = mr.bottom - min_cy;
+            for (int tries = 0; tries < 64; tries++) {
+                bool clash = false;
+                pthread_mutex_lock(&win_lock);
+                for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+                    if (c != w && !c->destroyed && c->minimized && c->owner && c->rect.left == sx && c->rect.top == sy) { clash = true; break; }
+                }
+                pthread_mutex_unlock(&win_lock);
+                if (!clash) break;
+                sx += min_cx;
+                if (sx + min_cx > mr.right) { sx = mr.left; sy -= min_cy; if (sy < mr.top) { sx = mr.left; sy = mr.bottom - min_cy; break; } }
+            }
+            target = (RECT){ sx, sy, sx + min_cx, sy + min_cy };
+        }
         if (!from_swp) {
             w->minimized = false; w->style &= ~WS_MINIMIZE;
             WINDOWPOS wp = { h, nullptr, target.left, target.top, target.right - target.left, target.bottom - target.top,
@@ -1491,35 +1538,33 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         }
     } else if (!tt_is_child(w) && !w->minimized && (w->maximized != was_max || was_min)) {
         if (w->maximized) {
-            if (unmapped) {
-                RECT target = w->rect;
-                if (!w->message_only) {
-                    RECT mr = monitor_rect(window_monitor(w));
-                    RECT ins; frame_insets(w->style & ~WS_BORDER, w->exstyle, &ins, false);
-                    if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
-                    target = (RECT){ mr.left - ins.left, mr.top - ins.top, mr.right + ins.right, mr.bottom + ins.bottom };
-                }
-                if (!from_swp && !w->message_only) {
-                    if (was_min) { w->minimized = true; w->style |= WS_MINIMIZE; }
-                    WINDOWPOS wp = { h, nullptr, target.left, target.top, target.right - target.left, target.bottom - target.top,
-                                     SWP_NOZORDER | SWP_FRAMECHANGED | (!was && show ? SWP_SHOWWINDOW : 0u) };
-                    send(WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
-                    if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
-                    w->minimized = false; w->style &= ~WS_MINIMIZE;
-                    target = (RECT){ wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy };
-                }
-                RECT old_r = w->rect, old_c = w->client;
-                w->rect = target;
-                update_client(w, true, true, &old_r, &old_c, nullptr);
-                if (!from_swp && !w->message_only) {
-                    WINDOWPOS wp = { h, nullptr, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
-                                     SWP_NOZORDER | SWP_FRAMECHANGED | (!was && show ? SWP_SHOWWINDOW : 0u) };
-                    send(WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
-                    if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
-                    size_needed = false;
-                } else {
-                    size_needed = true;
-                }
+            RECT target = w->rect;
+            if (!w->message_only) {
+                RECT mr = monitor_rect(window_monitor(w));
+                RECT ins; frame_insets(w->style & ~WS_BORDER, w->exstyle, &ins, false);
+                if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
+                target = (RECT){ mr.left - ins.left, mr.top - ins.top, mr.right + ins.right, mr.bottom + ins.bottom };
+            }
+            if (!from_swp && !w->message_only) {
+                if (was_min) { w->minimized = true; w->style |= WS_MINIMIZE; }
+                WINDOWPOS wp = { h, nullptr, target.left, target.top, target.right - target.left, target.bottom - target.top,
+                                 SWP_NOZORDER | SWP_FRAMECHANGED | (!was && show ? SWP_SHOWWINDOW : 0u) };
+                send(WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+                if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+                w->minimized = false; w->style &= ~WS_MINIMIZE;
+                target = (RECT){ wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy };
+            }
+            RECT old_r = w->rect, old_c = w->client;
+            w->rect = target;
+            update_client(w, true, true, &old_r, &old_c, nullptr);
+            if (!from_swp && !w->message_only) {
+                WINDOWPOS wp = { h, nullptr, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                                 SWP_NOZORDER | SWP_FRAMECHANGED | (!was && show ? SWP_SHOWWINDOW : 0u) };
+                send(WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
+                if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+                size_needed = false;
+            } else {
+                size_needed = true;
             }
         } else if (unmapped || !was || !w->cfg_maximized) {
             RECT target = w->has_normal_rect ? w->normal_rect : w->rect;
@@ -1582,21 +1627,30 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         tt_window *next_w = nullptr;
         if (w->owner) {
             tt_window *ow = tt_window_get(w->owner);
-            if (ow && ow != w && tt_can_activate_window(ow) && ow->visible)
+            if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && !ow->minimized)
                 next_w = ow;
         }
-        if (!next_w) {
-            tt_window *fallback = nullptr;
-            FOR_WINDOWS(c) {
-                if (c != w && tt_can_activate_window(c) && c->visible && !tt_imm_is_ime_window(c->hwnd)) {
-                    if (c->thread == w->thread) { next_w = c; break; }
-                    if (!fallback) fallback = c;
-                }
-            }
-            if (!next_w) next_w = fallback;
-        }
+        if (!next_w) next_w = next_active_zorder(w, true, true);
+        if (!next_w) next_w = next_active_zorder(w, true, false);
+        if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
         activate_change(next_w);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    } else if (show && w->minimized && !was_min && !from_swp && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+        if (cmd == SW_MINIMIZE || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */) {
+            tt_window *next_w = nullptr;
+            if (w->owner) {
+                tt_window *ow = tt_window_get(w->owner);
+                if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && !ow->minimized)
+                    next_w = ow;
+            }
+            if (!next_w) next_w = next_active_zorder(w, true, true);
+            if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
+            activate_change(next_w);
+            if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+        } else if (cmd == SW_SHOWMINIMIZED && focus_within(h)) {
+            tt_SetFocus(NULL);
+            if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+        }
     }
     bool want_act = show && !tt_is_child(w) && activate &&
                     (!was || was_min || (!w->minimized && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h));
@@ -1926,7 +1980,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     return o ? o : (was_msg ? message_window() : tt_GetDesktopWindow());   /* a top-level window's parent is the desktop or message root */
 }
 WINAPI HWND tt_user32::tt_GetDesktopWindow(void) { return HWND_FROM_INDEX(DESKTOP_INDEX); }
-static WINAPI HWND tt_GetShellWindow(void) { return NULL; }
+static WINAPI HWND tt_GetShellWindow(void) { return tt_get_shell_window_for_desk(get_thread_desktop_obj(tt_ensure_thread())); }
 /* siblings: windows with the same parent (top-level: parent NULL and matching message_only), ordered by zorder */
 static tt_window *sibling_edge(HWND parent, bool top, bool msg_only = false)
 {
@@ -2004,7 +2058,16 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
     case 3: r = sibling_step(w, false); break;                           /* GW_HWNDPREV */
     case 4: r = tt_window_get(w->owner); break;                          /* GW_OWNER */
     case 5: r = sibling_edge(h, true, false); break;                     /* GW_CHILD */
-    case 6: break;                                                       /* GW_ENABLEDPOPUP: none */
+    case 6:                                                          /* GW_ENABLEDPOPUP */
+        if (!w->parent && !tt_is_child(w) && !w->message_only) {
+            for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+                if (!c->destroyed && !c->parent && !tt_is_child(c) && !c->message_only && c->owner == h && c->visible && c->enabled) {
+                    r = c;
+                    break;
+                }
+            }
+        }
+        break;
     default: pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     pthread_mutex_unlock(&win_lock);
@@ -2185,6 +2248,8 @@ static tt_window *lowest_topmost_locked(tt_window *skip)
 }
 bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::vector<HWND> *owned_notified)
 {
+    bool toplevel0 = !w->parent && !tt_is_child(w) && !w->message_only;
+    HWND shell_h = toplevel0 ? tt_get_shell_window_for_desk(desktop_window_obj(w->hwnd)) : NULL;
     pthread_mutex_lock(&win_lock);
     zlist_sync_locked(w);
     tt_window *prev_a = sibling_step(w, false), *prev_b = sibling_step(w, true);
@@ -2199,6 +2264,15 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
         x->zorder = ++zorder_bottom;
         if (x->zlist_kind) zlist_insert_back_locked(x);
     };
+    if (toplevel && shell_h && w->hwnd == shell_h) {
+        w->exstyle &= ~0x8u;
+        place_bottom(w);
+        tt_window *new_a = sibling_step(w, false), *new_b = sibling_step(w, true);
+        HWND new_above = new_a ? new_a->hwnd : NULL, new_below = new_b ? new_b->hwnd : NULL;
+        bool new_tm = (w->exstyle & 0x8u) != 0;
+        pthread_mutex_unlock(&win_lock);
+        return new_above != prev_above || new_below != prev_below || new_tm != prev_tm;
+    }
     if (after == (HWND)(LONG_PTR)-1) {   /* HWND_TOPMOST */
         if (toplevel) {
             w->exstyle |= 0x8u;
@@ -2209,14 +2283,35 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (after == (HWND)(LONG_PTR)-2) {   /* HWND_NOTOPMOST */
         if (toplevel) {
-            /* HWND_NOTOPMOST is a no-op if the window is already non-topmost (Win11 26100). */
-            if (w->exstyle & 0x8u) {
+            /* Walk up to highest topmost owner and check if any window in the owner/owned tree is topmost. */
+            tt_window *root = w;
+            if (!no_owner_zorder) {
+                tt_window *cur = w;
+                for (int d = 0; d < 32 && cur->owner; d++) {
+                    tt_window *ow = tt_window_get(cur->owner);
+                    for (int k = 0; ow && ow->parent && k < 64; k++) ow = tt_window_get(ow->parent);
+                    if (!ow || ow == cur || ow->destroyed) break;
+                    if (ow->exstyle & 0x8u) root = ow;
+                    cur = ow;
+                }
+            }
+            bool any_tm = (root->exstyle & 0x8u) != 0;
+            if (!any_tm && !no_owner_zorder) {
+                std::vector<HWND> own_list;
+                collect_owned_locked(root, own_list);
+                for (HWND oh : own_list) {
+                    if (tt_window *ow = tt_window_get(oh); ow && (ow->exstyle & 0x8u)) { any_tm = true; break; }
+                }
+            }
+            if (any_tm) {
+                root->exstyle &= ~0x8u;
                 w->exstyle &= ~0x8u;
+                promoted_owners.erase(root->hwnd);
                 promoted_owners.erase(w->hwnd);
-                if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
-                if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
-                else place_top(w);
-                if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
+                if (!no_owner_zorder) set_owned_topmost_flags_locked(root->hwnd, false);
+                if (tt_window *lt = lowest_topmost_locked(root)) insert_below_locked(root, lt);
+                else place_top(root);
+                if (!no_owner_zorder) place_owned_above_locked(root, owned_notified);
             }
         } else {
             place_top(w);
@@ -2240,7 +2335,13 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
         if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
     } else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent && (w->parent || a->message_only == w->message_only)) {
         if (toplevel) {
-            bool tm = (a->exstyle & 0x8u) != 0;
+            bool a_tm = (a->exstyle & 0x8u) != 0;
+            bool tm = false;
+            if (a_tm) {
+                tt_window *below_a = sibling_step(a, true);
+                if (below_a == w) below_a = sibling_step(below_a, true);
+                tm = below_a && (below_a->exstyle & 0x8u) != 0;
+            }
             if (tm) w->exstyle |= 0x8u;
             else w->exstyle &= ~0x8u;
             promoted_owners.erase(w->hwnd);
@@ -2346,7 +2447,7 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
             if (!started) { started = h == after; continue; }
             tt_window *w = tt_window_get(h);
             bool cls_ok = !cls || (want_atom ? (w->cls->atom == want_atom) : (wcscmp_ci(w->cls->name, k.name) == 0));
-            if (w && cls_ok && (!has_title || (w->title && !wcscmp_ci(w->title, want_title.data())))) {
+            if (w && cls_ok && (!has_title || !wcscmp_ci(w->title ? w->title : (const WCHAR *)u"", want_title.data()))) {
                 matched = h;
                 break;
             }

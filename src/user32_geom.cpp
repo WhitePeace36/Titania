@@ -495,6 +495,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
                         == (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
                     return TRUE;
             } else {
+                if (after == tt_GetDesktopWindow()) {
+                    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+                    return FALSE;
+                }
                 tt_window *aw = tt_window_get(after);
                 if (!aw || aw->parent != w->parent || (!w->parent && aw->message_only != w->message_only))
                     return TRUE;
@@ -531,6 +535,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
             if (!tt_window_get(h) || w->destroyed) return TRUE;
         }
     }
+    x = std::clamp(x, -32768, 32767);
+    y = std::clamp(y, -32768, 32767);
+    cx = std::clamp(cx, 0, 32767);
+    cy = std::clamp(cy, 0, 32767);
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
     if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) {
         if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
@@ -540,8 +548,16 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
     if (!(flags & SWP_NOZORDER)) {
         bool no_own = (flags & 0x0200 /* SWP_NOOWNERZORDER */) != 0;
+        HWND eff_after = wp.hwndInsertAfter;
+        if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) && !w->parent && !tt_is_child(w) && !w->message_only &&
+            tt_can_activate_window(w) && (w->visible || (flags & SWP_SHOWWINDOW)) &&
+            __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h &&
+            eff_after != (HWND)0 && eff_after != (HWND)1 && eff_after != (HWND)(LONG_PTR)-1 && eff_after != (HWND)(LONG_PTR)-2) {
+            if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
+                eff_after = (HWND)0 /* HWND_TOP */;
+        }
         std::vector<HWND> late_owned;
-        z_changed = set_zorder(w, wp.hwndInsertAfter, no_own, (no_own || pre_notified_owned) ? nullptr : &late_owned);
+        z_changed = set_zorder(w, eff_after, no_own, (no_own || pre_notified_owned) ? nullptr : &late_owned);
         if (!late_owned.empty()) {
             notify_owned_changing(late_owned);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -553,8 +569,23 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         overlay_uncover(w);   /* the old place shows the owner again */
     if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
     if (w->minimized && !tt_is_child(w)) flags |= SWP_NOSIZE;   /* minimized top-level windows cannot be resized */
-    if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
-    if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
+    tt_window *rtl_pw = (tt_is_child(w) && w->parent) ? tt_window_get(w->parent) : nullptr;
+    bool parent_rtl = rtl_pw && (rtl_pw->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
+    if (parent_rtl) {
+        int new_w = (flags & SWP_NOSIZE) ? (w->rect.right - w->rect.left) : (cx < 0 ? 0 : cx);
+        int new_h = (flags & SWP_NOSIZE) ? (w->rect.bottom - w->rect.top) : (cy < 0 ? 0 : cy);
+        int pcw = rtl_pw->client.right - rtl_pw->client.left;
+        if (!(flags & SWP_NOMOVE)) {
+            int px = pcw - x - new_w;
+            w->rect = (RECT){ px, y, px + new_w, y + new_h };
+        } else if (!(flags & SWP_NOSIZE)) {
+            w->rect.left = w->rect.right - new_w;
+            w->rect.bottom = w->rect.top + new_h;
+        }
+    } else {
+        if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
+        if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
+    }
     if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     RECT old_client = w->client;
@@ -566,6 +597,19 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
                              w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
         update_client(w, true, true, &old, &old_client, &ncp_wp);
         if (w->destroyed) return TRUE;
+    }
+    if ((w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */)) {
+        LONG dw = (w->client.right - w->client.left) - (old_client.right - old_client.left);
+        if (dw != 0) {
+            pthread_mutex_lock(&win_lock);
+            for (tt_window *c = w->first_child; c; c = c->next_sib) {
+                if (!c->destroyed && tt_is_child(c) && c->parent == h) {
+                    c->rect.left += dw;
+                    c->rect.right += dw;
+                }
+            }
+            pthread_mutex_unlock(&win_lock);
+        }
     }
     bool custom_changed = w->custom_frame != old_custom;
     bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty || custom_changed;
@@ -584,7 +628,6 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     } else if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
                tt_can_activate_window(w) &&
-               (w->visible || !__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) &&
                __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) {
         foreground(w, false);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -912,14 +955,179 @@ static WINAPI TT_NOSP HWND tt_GetForegroundWindow(void)
         return get_foreground_window_cold();
     return __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
 }
+static pthread_mutex_t bg_focus_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<DWORD, HWND> bg_focus_map;
+static int bg_focus_nonempty = 0;
+
+static HWND bg_focus_get_queue(DWORD tid)
+{
+    if (!__atomic_load_n(&bg_focus_nonempty, __ATOMIC_ACQUIRE)) return NULL;
+    std::vector<DWORD> tids;
+    attached_queue_tids(tid, tids);
+    auto in_q = [&](tt_window *tw) {
+        if (!tw || tw->destroyed || !tw->thread) return false;
+        DWORD wtid = (DWORD)tw->thread->tid;
+        for (DWORD qt : tids) if (qt == wtid) return true;
+        return false;
+    };
+    pthread_mutex_lock(&bg_focus_lock);
+    HWND res = NULL;
+    for (DWORD t : tids) {
+        auto it = bg_focus_map.find(t);
+        if (it != bg_focus_map.end() && it->second) {
+            tt_window *tw = tt_window_get(it->second);
+            if (in_q(tw)) { res = it->second; break; }
+            bg_focus_map.erase(it);
+        }
+    }
+    if (bg_focus_map.empty()) __atomic_store_n(&bg_focus_nonempty, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&bg_focus_lock);
+    return res;
+}
+static HWND bg_focus_swap_queue(DWORD tid, HWND nh)
+{
+    std::vector<DWORD> tids;
+    attached_queue_tids(tid, tids);
+    auto in_q = [&](tt_window *tw) {
+        if (!tw || tw->destroyed || !tw->thread) return false;
+        DWORD wtid = (DWORD)tw->thread->tid;
+        for (DWORD qt : tids) if (qt == wtid) return true;
+        return false;
+    };
+    pthread_mutex_lock(&bg_focus_lock);
+    HWND prev = NULL;
+    for (DWORD t : tids) {
+        auto it = bg_focus_map.find(t);
+        if (it != bg_focus_map.end()) {
+            if (!prev && it->second) {
+                tt_window *tw = tt_window_get(it->second);
+                if (in_q(tw)) prev = it->second;
+            }
+            if (!nh) bg_focus_map.erase(it);
+            else it->second = nh;
+        } else if (nh) {
+            bg_focus_map[t] = nh;
+        }
+    }
+    __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&bg_focus_lock);
+    return prev;
+}
+extern "C" void tt_user32_focus_window_destroyed(HWND h)
+{
+    if (!h || !__atomic_load_n(&bg_focus_nonempty, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&bg_focus_lock);
+    for (auto it = bg_focus_map.begin(); it != bg_focus_map.end(); )
+        it = (it->second == h) ? bg_focus_map.erase(it) : std::next(it);
+    __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&bg_focus_lock);
+}
+static tt_thread *find_thread_by_tid(DWORD tid)
+{
+    tt_thread *found = nullptr;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            found = t;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return found;
+}
+static HWND thread_active_get(DWORD tid)
+{
+    HWND g = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    if (g) {
+        tt_window *gw = tt_window_get(g);
+        if (gw && !gw->destroyed && gw->thread && (DWORD)gw->thread->tid == tid) return g;
+    }
+    if (tt_thread *t = find_thread_by_tid(tid)) {
+        struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (q && q != &dead_queue) {
+            HWND th = __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE);
+            if (th) {
+                tt_window *tw = tt_window_get(th);
+                if (tw && !tw->destroyed) return th;
+            }
+        }
+    }
+    return NULL;
+}
+static void thread_active_set(DWORD tid, HWND h)
+{
+    if (tt_thread *t = find_thread_by_tid(tid)) {
+        struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (q && q != &dead_queue) __atomic_store_n(&q->active_hwnd, h, __ATOMIC_RELEASE);
+    }
+}
+extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach)
+{
+    if (attach) {
+        /* On Win11, AttachThreadInput(from, to, TRUE) adopts `to`'s active and focus windows. */
+        HWND to_act = thread_active_get(to);
+        HWND to_foc = NULL;
+        HWND gf = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (gf) {
+            tt_window *fw = tt_window_get(gf);
+            if (fw && !fw->destroyed && fw->thread && (DWORD)fw->thread->tid == to) to_foc = gf;
+        }
+        if (!to_foc) to_foc = bg_focus_get_queue(to);
+        if (to_act) {
+            tt_window *aw = tt_window_get(to_act);
+            if (aw && !aw->destroyed) set_active(aw);
+            thread_active_set(from, to_act);
+            thread_active_set(to, to_act);
+        }
+        if (to_foc) {
+            __atomic_store_n(&focus_hwnd, to_foc, __ATOMIC_RELEASE);
+            bg_focus_swap_queue(from, to_foc);
+        }
+    } else {
+        /* On detach, each thread keeps only active/focus windows belonging to its own (remaining) input queue. */
+        HWND ga = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *aw = ga ? tt_window_get(ga) : nullptr;
+        DWORD aw_tid = (aw && !aw->destroyed && aw->thread) ? (DWORD)aw->thread->tid : 0;
+        for (DWORD tid : { from, to }) {
+            HWND ta = thread_active_get(tid);
+            tt_window *taw = ta ? tt_window_get(ta) : nullptr;
+            DWORD taw_tid = (taw && !taw->destroyed && taw->thread) ? (DWORD)taw->thread->tid : 0;
+            if (ta && (!taw_tid || !same_input_queue(tid, taw_tid))) thread_active_set(tid, NULL);
+            if (aw_tid && same_input_queue(tid, aw_tid)) thread_active_set(tid, ga);
+        }
+        HWND gf = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *fw = gf ? tt_window_get(gf) : nullptr;
+        DWORD fw_tid = (fw && !fw->destroyed && fw->thread) ? (DWORD)fw->thread->tid : 0;
+        pthread_mutex_lock(&bg_focus_lock);
+        for (DWORD tid : { from, to }) {
+            auto it = bg_focus_map.find(tid);
+            if (it != bg_focus_map.end()) {
+                tt_window *bw = it->second ? tt_window_get(it->second) : nullptr;
+                DWORD bw_tid = (bw && !bw->destroyed && bw->thread) ? (DWORD)bw->thread->tid : 0;
+                if (!bw_tid || !same_input_queue(tid, bw_tid)) bg_focus_map.erase(it);
+            }
+            if (fw_tid && !same_input_queue(tid, fw_tid)) bg_focus_map.erase(tid);
+        }
+        __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&bg_focus_lock);
+    }
+}
 static WINAPI __attribute__((noinline, cold)) HWND get_active_window_slow(HWND h, tt_window *w)
 {
     if (own_input_queue(w)) return h;
-    struct tt_msgq *q = my_queue();
-    HWND th = q ? __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE) : NULL;
-    if (th) {
-        tt_window *tw = tt_window_get(th);
-        if (tw && !tw->destroyed && own_input_queue(tw)) return th;
+    std::vector<DWORD> tids;
+    attached_queue_tids((DWORD)tt_ensure_thread()->tid, tids);
+    for (DWORD tid : tids) {
+        if (tt_thread *t = find_thread_by_tid(tid)) {
+            struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+            if (q && q != &dead_queue) {
+                HWND th = __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE);
+                if (th) {
+                    tt_window *tw = tt_window_get(th);
+                    if (tw && !tw->destroyed && own_input_queue(tw)) return th;
+                }
+            }
+        }
     }
     return NULL;
 }
@@ -998,21 +1206,39 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
 }
 static WINAPI __attribute__((noinline, cold)) HWND get_focus_slow(HWND h, tt_window *w)
 {
-    if (w) return own_input_queue(w) ? h : NULL;
-    return tt_xembed_owns_child(h) ? h : NULL;
+    if (w && own_input_queue(w)) return h;
+    if (!w && h && tt_xembed_owns_child(h)) return h;
+    return bg_focus_get_queue((DWORD)tt_ensure_thread()->tid);
 }
 static WINAPI TT_NOSP HWND tt_GetFocus(void)
 {
     HWND h = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-    if (!h) return NULL;
-    tt_window *w = tt_window_get(h);
     tt_thread *me = tt_current();
-    if (__builtin_expect(w != NULL && me != NULL && w->thread == me, 1)) return h;
-    return get_focus_slow(h, w);
+    if (h) {
+        tt_window *w = tt_window_get(h);
+        if (__builtin_expect(w != NULL && me != NULL && w->thread == me, 1)) return h;
+        return get_focus_slow(h, w);
+    }
+    if (__builtin_expect(__atomic_load_n(&bg_focus_nonempty, __ATOMIC_ACQUIRE) != 0, 0))
+        return get_focus_slow(NULL, NULL);
+    return NULL;
 }
 WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
+    DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
     if (!h) {
+        HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
+        bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
+        if (!fg_mine) {
+            HWND o = bg_focus_get_queue(my_tid);
+            if (!o) return NULL;
+            if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
+            HWND prev = bg_focus_swap_queue(my_tid, NULL);
+            if (tt_window *ow = prev ? tt_window_get(prev) : nullptr; ow && !ow->destroyed)
+                send_notify(prev, WM_KILLFOCUS, 0, 0);
+            return prev;
+        }
         for (;;) {
             HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
             if (!o) return NULL;
@@ -1033,9 +1259,13 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     tt_window *nw = tt_window_get(h);
     if (nw) { if (!own_input_queue(nw)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; } }
     else if (!tt_xembed_owns_child(h)) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-    HWND cur = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    HWND cur_act0 = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    tt_window *act_w0 = cur_act0 ? tt_window_get(cur_act0) : nullptr;
+    bool fg_mine0 = !act_w0 || act_w0->destroyed || own_input_queue(act_w0);
+    HWND cur = fg_mine0 ? __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) : bg_focus_get_queue(my_tid);
     if (cur == h) return h;
     if (hooked(WH_CBT_) && nw && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
+    bool bg_mode = false;
     if (nw) {
         nw = tt_window_get(h);
         if (!nw || nw->destroyed) return NULL;
@@ -1059,11 +1289,8 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
         bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
-        if (!fg_mine) {
-            /* Background thread cannot steal foreground activation or global focus from another thread (DD3). */
-            return NULL;
-        }
-        bool can_fg = !tt_wl_available() || tt_wl_may_activate();
+        bg_mode = !fg_mine;
+        bool can_fg = fg_mine && (!tt_wl_available() || tt_wl_may_activate());
         HWND prev_act = can_fg ? cur_act : tt_GetActiveWindow();
         if (top && top->hwnd != prev_act && !tt_is_child(top) && !top->message_only && !top->minimized && own_input_queue(top)) {
             HWND orig_cur = cur;
@@ -1088,7 +1315,8 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                     send_notify(top_h, WM_ACTIVATE, tw->minimized ? 0x10001 : 1, (LPARAM)prev_act);
                 nw = tt_window_get(h);
                 if (!nw || nw->destroyed) return NULL;
-                if (__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h) {
+                HWND now_f = bg_mode ? bg_focus_get_queue(my_tid) : __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+                if (now_f == h) {
                     tt_window *ow = tt_window_get(orig_cur);
                     return ow ? (own_input_queue(ow) ? orig_cur : NULL) : (orig_cur && tt_xembed_owns_child(orig_cur) ? orig_cur : NULL);
                 }
@@ -1096,6 +1324,15 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
         }
         nw = tt_window_get(h);
         if (!nw || nw->destroyed) return NULL;
+        if (bg_mode) {
+            HWND o = bg_focus_swap_queue(my_tid, h);
+            if (o == h) return o;
+            if (tt_window *ow = o ? tt_window_get(o) : nullptr; ow && !ow->destroyed)
+                send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
+            client_event(EVENT_OBJECT_FOCUS_, nw);
+            send_notify(h, WM_SETFOCUS, (WPARAM)o, 0);
+            return o;
+        }
     }
     /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
      * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */
@@ -1274,9 +1511,9 @@ static WINAPI BOOL tt_UpdateWindow(HWND h)
 /* RedrawWindow: rect (client coordinates) or rgn (an HRGN, client coordinates) or the whole window */
 WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
 {
-    tt_window *w = h ? tt_window_get(h) : tt_window_get(tt_GetDesktopWindow());
-    if (!w) {
-        if (!h) return TRUE;   /* the desktop: nothing of ours to paint */
+    if (h == tt_GetDesktopWindow()) return TRUE;   /* Win11: explicit desktop handle succeeds without invalidating top-levels */
+    tt_window *w = h ? tt_window_get(h) : nullptr;
+    if (h && !w) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -1288,8 +1525,47 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
         have = true;
     } else if (r) {
         if (!tt_mem_readable(r, sizeof *r)) { pixman_region32_fini(&g); tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        if (r->right > r->left && r->bottom > r->top) pixman_region32_init_rect(&g, r->left, r->top, (unsigned)(r->right - r->left), (unsigned)(r->bottom - r->top));
+        RECT rc = *r;
+        if (rc.left > rc.right) std::swap(rc.left, rc.right);
+        if (rc.top > rc.bottom) std::swap(rc.top, rc.bottom);
+        if (rc.right > rc.left && rc.bottom > rc.top) pixman_region32_init_rect(&g, rc.left, rc.top, (unsigned)(rc.right - rc.left), (unsigned)(rc.bottom - rc.top));
         have = true;
+    }
+    if (!h) {
+        if ((f & RDW_ALLCHILDREN_) && (!have || pixman_region32_not_empty(&g))) {
+            std::vector<HWND> tops;
+            pthread_mutex_lock(&win_lock);
+            sorted_children(NULL, tops);
+            pthread_mutex_unlock(&win_lock);
+            for (HWND th : tops) {
+                tt_window *tw = tt_window_get(th);
+                if (!tw || tw->destroyed || !tw->visible) continue;
+                pixman_region32_t sub;
+                pixman_region32_init(&sub);
+                bool apply = !have;
+                if (have) {
+                    pixman_region32_t wr;
+                    pixman_region32_init_rect(&wr, tw->rect.left, tw->rect.top,
+                                              (unsigned)std::max(0L, (long)(tw->rect.right - tw->rect.left)),
+                                              (unsigned)std::max(0L, (long)(tw->rect.bottom - tw->rect.top)));
+                    pixman_region32_intersect(&sub, &g, &wr);
+                    pixman_region32_fini(&wr);
+                    if (pixman_region32_not_empty(&sub)) {
+                        LONG ox, oy; client_origin(tw, &ox, &oy);
+                        pixman_region32_translate(&sub, -ox, -oy);
+                        apply = true;
+                    }
+                }
+                if (apply) {
+                    if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))
+                        redraw_locked(tw, have ? &sub : nullptr, f);
+                    if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(tw, f);
+                }
+                pixman_region32_fini(&sub);
+            }
+        }
+        pixman_region32_fini(&g);
+        return TRUE;
     }
     if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_)) {
         if (!have || pixman_region32_not_empty(&g)) redraw_locked(w, have ? &g : nullptr, f);
@@ -1300,7 +1576,7 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
 }
 static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
 {
-    if (!h) return TRUE;   /* NULL: Windows repaints every window; nothing here draws on the desktop */
+    if (!h) return tt_RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_ | RDW_ERASENOW_ | RDW_FRAME_);
     return tt_RedrawWindow(h, r, NULL, RDW_INVALIDATE_ | (e ? RDW_ERASE_ : 0));
 }
 static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r)

@@ -291,7 +291,7 @@ static __attribute__((noinline, cold)) void log_to_unicode(UINT vk, UINT scan, U
 static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l)
 {
     HANDLE eff = l ? l : tt_user_thread_hkl();
-    UINT r = tt_kbd_map_vk(eff, c, t);
+    UINT r = (t == 3 /* MAPVK_VSC_TO_VK_EX */ && c == 0xE11Du) ? 0x13u /* VK_PAUSE */ : tt_kbd_map_vk(eff, c, t);
     if (!r && t == 2) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* MAPVK_VK_TO_CHAR without a character, as Windows */
     if (__builtin_expect(tt_debug >= 1, 0)) log_map_vk(c, t, eff, r);
     return r;
@@ -1028,6 +1028,7 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
 }
 static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
 {
+    (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     std::vector<DWORD> tids;
     attached_queue_tids(tid, tids);
@@ -1071,6 +1072,7 @@ static WINAPI HCURSOR tt_GetCursor(void)
 }
 static WINAPI int tt_ShowCursor(BOOL show)
 {
+    (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     std::vector<DWORD> tids;
     attached_queue_tids(tid, tids);

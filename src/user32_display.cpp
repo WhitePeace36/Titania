@@ -1708,7 +1708,13 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 84: return spi_load(spi_focus_border_h);          /* SM_CYFOCUSBORDER */
     case 85: return 1;                                 /* internal Win11 metric */
     case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
-    case 49: case 50: return 16;                       /* SM_CXSMICON, SM_CYSMICON */
+    case 49: case 50: {                                /* SM_CXSMICON, SM_CYSMICON */
+        if (tt_IsProcessDPIAware()) {
+            int cw = ncm_snapshot().iCaptionWidth;
+            return std::max(std::min(16, cw - 2), 4) & ~1;
+        }
+        return 16;
+    }
     case 59: return (p.right - p.left) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4;   /* SM_CXMAXTRACK */
     case 60: return (p.bottom - p.top) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4;   /* SM_CYMAXTRACK */
     case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */
@@ -1963,10 +1969,55 @@ static void spi_reg_set_twips(const WCHAR *valname, int px)
     snprintf(buf, sizeof buf, "%lld", -15LL * px);
     spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", valname, buf);
 }
+static int wm_reg_seeded = 0;
+static void ncm_seed_reg_once(const ncm_state &s)
+{
+    if (__atomic_load_n(&wm_reg_seeded, __ATOMIC_ACQUIRE)) return;
+    int z = 0;
+    if (!__atomic_compare_exchange_n(&wm_reg_seeded, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    DWORD saved_err = tt_get_last_error();
+    typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *rclose_t)(HANDLE);
+    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (rck && rqv && rsv && rclose) {
+        HANDLE hk = nullptr;
+        const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";
+        if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u, wm, 0, nullptr, 0, 0x2001Fu /* KEY_READ|KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+            auto seed_twips = [&](const WCHAR *name, int px) {
+                DWORD cb = 0;
+                if (rqv(hk, name, nullptr, nullptr, nullptr, &cb) == 0) return;
+                char buf[24];
+                int n = snprintf(buf, sizeof buf, "%lld", -15LL * px);
+                WCHAR wbuf[24];
+                for (int i = 0; i <= n && i < 23; i++) wbuf[i] = (WCHAR)(unsigned char)buf[i];
+                wbuf[23] = 0;
+                rsv(hk, name, 0, 1 /* REG_SZ */, (const BYTE *)wbuf, (DWORD)((n + 1) * sizeof(WCHAR)));
+            };
+            seed_twips((const WCHAR *)u"BorderWidth", s.iBorderWidth);
+            seed_twips((const WCHAR *)u"ScrollWidth", s.iScrollWidth);
+            seed_twips((const WCHAR *)u"ScrollHeight", s.iScrollHeight);
+            seed_twips((const WCHAR *)u"CaptionWidth", s.iCaptionWidth);
+            seed_twips((const WCHAR *)u"CaptionHeight", s.iCaptionHeight);
+            seed_twips((const WCHAR *)u"SmCaptionWidth", s.iSmCaptionWidth);
+            seed_twips((const WCHAR *)u"SmCaptionHeight", s.iSmCaptionHeight);
+            seed_twips((const WCHAR *)u"MenuWidth", s.iMenuWidth);
+            seed_twips((const WCHAR *)u"MenuHeight", s.iMenuHeight);
+            seed_twips((const WCHAR *)u"PaddedBorderWidth", s.iPaddedBorderWidth);
+            rclose(hk);
+        }
+    }
+    tt_set_last_error(saved_err);
+}
 /* NONCLIENTMETRICSW live state at 96 DPI, all 504 bytes (cbSize excluded) */
 static void fill_ncm_w(BYTE *o)
 {
     ncm_state s = ncm_snapshot();
+    ncm_seed_reg_once(s);
     memset(o, 0, 504);
     int *iv = (int *)(o + 4);
     iv[0] = s.iBorderWidth; iv[1] = s.iScrollWidth; iv[2] = s.iScrollHeight; iv[3] = s.iCaptionWidth; iv[4] = s.iCaptionHeight;
@@ -2144,16 +2195,16 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (sz >= 504) memcpy(&pad, in + 500, sizeof pad);
         if (f & 1) {
             const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";
-            spi_reg_set_twips((const WCHAR *)u"BorderWidth", iv[0]);
-            spi_reg_set_twips((const WCHAR *)u"ScrollWidth", iv[1]);
-            spi_reg_set_twips((const WCHAR *)u"ScrollHeight", iv[2]);
-            spi_reg_set_twips((const WCHAR *)u"CaptionWidth", iv[3]);
+            spi_reg_set_twips((const WCHAR *)u"BorderWidth", std::max(1, iv[0]));
+            spi_reg_set_twips((const WCHAR *)u"ScrollWidth", std::max(8, iv[1]));
+            spi_reg_set_twips((const WCHAR *)u"ScrollHeight", std::max(8, iv[2]));
+            spi_reg_set_twips((const WCHAR *)u"CaptionWidth", std::max(8, iv[3]));
             spi_reg_set_twips((const WCHAR *)u"CaptionHeight", iv[4]);
-            spi_reg_set_twips((const WCHAR *)u"SmCaptionWidth", sm[0]);
+            spi_reg_set_twips((const WCHAR *)u"SmCaptionWidth", std::max(8, sm[0]));
             spi_reg_set_twips((const WCHAR *)u"SmCaptionHeight", sm[1]);
-            spi_reg_set_twips((const WCHAR *)u"MenuWidth", mn[0]);
+            spi_reg_set_twips((const WCHAR *)u"MenuWidth", std::max(8, mn[0]));
             spi_reg_set_twips((const WCHAR *)u"MenuHeight", mn[1]);
-            if (sz >= 504) spi_reg_set_twips((const WCHAR *)u"PaddedBorderWidth", pad);
+            if (sz >= 504) spi_reg_set_twips((const WCHAR *)u"PaddedBorderWidth", std::max(0, pad));
             spi_reg_set_bin(wm, (const WCHAR *)u"CaptionFont", &lfCap, sizeof lfCap);
             spi_reg_set_bin(wm, (const WCHAR *)u"SmCaptionFont", &lfSm, sizeof lfSm);
             spi_reg_set_bin(wm, (const WCHAR *)u"MenuFont", &lfMn, sizeof lfMn);

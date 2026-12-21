@@ -454,7 +454,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             bool vert = tb_style(t) & TBS_VERT;
             if (vert) { x = self.left - o0.x + (t->channel.left + t->channel.right) / 2 - bw / 2; y = wp ? self.top - o0.y - bh : self.bottom - o0.y; }
             else { x = wp ? self.left - o0.x - bw : self.right - o0.x; y = self.top - o0.y + (t->channel.top + t->channel.bottom) / 2 - bh / 2; }
-            set_window_pos(b, nullptr, x, y, 0, 0, 0x0001 | 0x0004 /* SWP_NOSIZE | SWP_NOZORDER */);
+            set_window_pos(b, nullptr, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
             if (!ref.alive()) return (LRESULT)o;
         }
         paint_now(h);
