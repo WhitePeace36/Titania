@@ -587,6 +587,7 @@ typedef struct {
     void *GetProperty;
     void *SetProperty;
     void *WriteAttributes;
+    void *WriteAttributeString;
     void *WriteCData;
     void *WriteCharEntity;
     void *WriteChars;

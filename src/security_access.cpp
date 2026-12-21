@@ -76,7 +76,7 @@ struct token_snap {
 static token_snap snap_token(const token *tk)
 {
     token_snap s;
-    s.user = user_sid();
+    s.user = token_user_sid(tk);
     tt::ScopedLock l(const_cast<token *>(tk)->lock);
     s.kind = tk->kind;
     s.deny_only = tk->deny_only;
@@ -556,8 +556,8 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
         n->restrict_sids.push_back(b); n->nrestrict++;
     }
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
-    group_def g[MAX_GROUPS]; int ng = base_groups(g, n->elevated);
-    sid_buf usr = user_sid();
+    group_def g[MAX_GROUPS]; int ng = token_base_groups(n, g);
+    sid_buf usr = token_user_sid(n);
     for (DWORD i = 0; i < ndis; i++) {
         const void *sid = *(void *const *)((const BYTE *)dis + i * sa);
         if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -618,6 +618,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
 
     std::u16string uname = user_in;
     std::u16string dname = has_dom ? dom_in : std::u16string();
+    bool from_upn = false;
 
     /* Support DOMAIN\user and user@domain when domain is omitted */
     if (dname.empty()) {
@@ -628,32 +629,51 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         } else {
             size_t at = uname.find(u'@');
             if (at != std::u16string::npos) {
+                from_upn = true;
                 dname = uname.substr(at + 1);
                 uname = uname.substr(0, at);
             }
         }
     }
 
-    const char *cur_user = tt_user_name();
-    std::string comp = tt_fp::host_computer_name();
-    bool dom_ok = dname.empty() || dname == u"." || ascii_ieq_u16(dname, comp.c_str()) || ascii_ieq_u16(dname, "localhost");
-    if (!dom_ok) {
-        auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameW");
-        WCHAR *cbuf = (WCHAR *)tt_heap_alloc(64 * sizeof(WCHAR) + sizeof(DWORD), true);
-        if (cbuf) {
-            DWORD *clen = (DWORD *)(cbuf + 64);
-            *clen = 64;
-            if (get_comp && get_comp(cbuf, clen) && *clen == dname.size()) {
-                bool eq = true;
-                for (DWORD i = 0; i < *clen; i++) {
-                    if (tt_upcase16(cbuf[i]) != tt_upcase16(dname[i])) { eq = false; break; }
-                }
-                if (eq) dom_ok = true;
-            }
-            tt_heap_free(cbuf);
-        }
+    /* Built-in NT AUTHORITY service accounts (Win11 10.0.26100): require explicit NT AUTHORITY domain
+     * (no UPN/@, no "."/NULL), exact name System/LocalService/NetworkService, LOGON32_LOGON_SERVICE(5)
+     * or NEW_CREDENTIALS(9), and provider DEFAULT(0) or WINNT50(3); password is ignored. */
+    uint8_t svc_acct = TOK_ACCT_USER;
+    if (!from_upn && ascii_ieq_u16(dname, "NT AUTHORITY")) {
+        if (ascii_ieq_u16(uname, "System")) svc_acct = TOK_ACCT_SYSTEM;
+        else if (ascii_ieq_u16(uname, "LocalService")) svc_acct = TOK_ACCT_LOCAL_SERVICE;
+        else if (ascii_ieq_u16(uname, "NetworkService")) svc_acct = TOK_ACCT_NETWORK_SERVICE;
     }
-    bool user_ok = !uname.empty() && ascii_ieq_u16(uname, cur_user);
+
+    bool dom_ok = false, user_ok = false;
+    if (svc_acct != TOK_ACCT_USER) {
+        if ((type == 5 /* SERVICE */ || type == 9 /* NEW_CREDENTIALS */) &&
+            (prov == 0 /* DEFAULT */ || prov == 3 /* WINNT50 */)) {
+            dom_ok = user_ok = true;
+        }
+    } else {
+        const char *cur_user = tt_user_name();
+        std::string comp = tt_fp::host_computer_name();
+        dom_ok = dname.empty() || dname == u"." || ascii_ieq_u16(dname, comp.c_str()) || ascii_ieq_u16(dname, "localhost");
+        if (!dom_ok) {
+            auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameW");
+            WCHAR *cbuf = (WCHAR *)tt_heap_alloc(64 * sizeof(WCHAR) + sizeof(DWORD), true);
+            if (cbuf) {
+                DWORD *clen = (DWORD *)(cbuf + 64);
+                *clen = 64;
+                if (get_comp && get_comp(cbuf, clen) && *clen == dname.size()) {
+                    bool eq = true;
+                    for (DWORD i = 0; i < *clen; i++) {
+                        if (tt_upcase16(cbuf[i]) != tt_upcase16(dname[i])) { eq = false; break; }
+                    }
+                    if (eq) dom_ok = true;
+                }
+                tt_heap_free(cbuf);
+            }
+        }
+        user_ok = !uname.empty() && ascii_ieq_u16(uname, cur_user);
+    }
 
     if (!dom_ok || !user_ok) {
         tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
@@ -667,7 +687,44 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
 
     /* LOGON32_LOGON_NETWORK(3) yields an impersonation token; other logon types yield a primary token */
     DWORD kind = (type == 3) ? imp_kind(2 /* SecurityImpersonation */) : KIND_PRIMARY;
-    token *t = token_copy(process_token(), kind);
+    token *t = nullptr;
+    if (svc_acct != TOK_ACCT_USER) {
+        t = token_new(kind);
+        if (t) {
+            struct priv_pair { DWORD luid, attrs; };
+            static const priv_pair kSysPrivs[] = {
+                { 3, 0 }, { 4, 3 }, { 5, 0 }, { 7, 3 }, { 8, 0 }, { 9, 0 }, { 10, 0 }, { 11, 3 },
+                { 12, 0 }, { 13, 3 }, { 14, 3 }, { 15, 3 }, { 16, 3 }, { 17, 0 }, { 18, 0 }, { 19, 0 },
+                { 20, 3 }, { 21, 3 }, { 22, 0 }, { 23, 3 }, { 25, 0 }, { 28, 0 }, { 29, 3 }, { 30, 3 },
+                { 33, 3 }, { 34, 3 }, { 35, 3 }, { 36, 3 },
+            };
+            static const priv_pair kLocalSvcPrivs[] = {
+                { 3, 0 }, { 5, 0 }, { 12, 0 }, { 19, 0 }, { 21, 0 }, { 23, 3 },
+                { 25, 0 }, { 29, 3 }, { 30, 3 }, { 33, 0 }, { 34, 0 },
+            };
+            static const priv_pair kNetSvcPrivs[] = {
+                { 3, 0 }, { 5, 0 }, { 19, 0 }, { 21, 0 }, { 23, 3 },
+                { 25, 0 }, { 29, 3 }, { 30, 3 }, { 33, 0 }, { 34, 0 },
+            };
+            t->acct = svc_acct;
+            t->src_advapi = true;
+            t->elevated = (svc_acct == TOK_ACCT_SYSTEM);
+            t->owner_admins = false;
+            t->group = token_user_sid(t);
+            t->il = 16384;   /* SECURITY_MANDATORY_SYSTEM_RID */
+            t->other_session = (tt_session_id() != 0);
+            const auto *pl = svc_acct == TOK_ACCT_SYSTEM ? kSysPrivs
+                           : svc_acct == TOK_ACCT_LOCAL_SERVICE ? kLocalSvcPrivs : kNetSvcPrivs;
+            int np = svc_acct == TOK_ACCT_SYSTEM ? (int)(sizeof kSysPrivs / sizeof kSysPrivs[0])
+                   : svc_acct == TOK_ACCT_LOCAL_SERVICE ? (int)(sizeof kLocalSvcPrivs / sizeof kLocalSvcPrivs[0])
+                   : (int)(sizeof kNetSvcPrivs / sizeof kNetSvcPrivs[0]);
+            t->nprivs = np;
+            for (int i = 0; i < np; i++) { t->p[i].luid = pl[i].luid; t->p[i].attrs = pl[i].attrs; }
+        }
+    } else {
+        t = token_copy(process_token(), kind);
+        if (t) t->src_advapi = true;
+    }
     if (!t) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
@@ -790,7 +847,7 @@ constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
 static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36 &&
               offsetof(tok_blob, id_lo) == 104 && offsetof(tok_blob, sd_len) == 112 &&
               offsetof(tok_blob, id_hi) == 116 && offsetof(tok_blob, mod_hi) == 120, "one layout for 32- and 64-bit processes (the spawn page)");
-enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32 };
+enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
 static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
     tt::ScopedLock l(t->lock);
@@ -802,7 +859,8 @@ static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *bu
     b.magic = TOK_BLOB_MAGIC; b.size = size; b.kind = t->kind; b.deny_only = t->deny_only;
     b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) |
               (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0) |
-              (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0);
+              (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0) |
+              (t->src_advapi ? TB_SRC_ADVAPI : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
     b.nprivs = (uint32_t)t->nprivs; b.nrestrict = (uint32_t)t->nrestrict; b.dacl_len = dl; b.il = t->il; b.group = t->group;
     b.id_lo = t->id.lo; b.id_hi = t->id.hi; b.mod_lo = t->modified.lo; b.mod_hi = t->modified.hi; b.sd_len = sl;
     uint8_t *p = buf;
@@ -833,6 +891,9 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     t->elevated = (b.flags & TB_ELEVATED) != 0; t->filtered = (b.flags & TB_FILTERED) != 0;
     t->owner_admins = (b.flags & TB_OWNER_ADMINS) != 0;
     t->other_session = (b.flags & TB_OTHER_SESSION) != 0; t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
+    t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0;
+    t->acct = (uint8_t)((b.flags & TB_ACCT_MASK) >> TB_ACCT_SHIFT);
+    if (t->acct > TOK_ACCT_NETWORK_SERVICE) t->acct = TOK_ACCT_USER;
     if (b.id_lo || b.id_hi) t->id = { b.id_lo, b.id_hi };
     if (b.mod_lo || b.mod_hi) t->modified = { b.mod_lo, b.mod_hi };
     delete t->dacl; t->dacl = (b.flags & TB_DACL) ? new std::vector<BYTE>(p, p + b.dacl_len) : nullptr;

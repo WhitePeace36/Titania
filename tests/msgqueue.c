@@ -456,7 +456,17 @@ static void test_send_stress(void)
         MsgWaitForMultipleObjects(0, NULL, FALSE, INFINITE, QS_ALLINPUT);
     }
     st_stop = 1;
-    while (MsgWaitForMultipleObjects(5, t, TRUE, 10, QS_ALLINPUT) != WAIT_OBJECT_0) while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    /* Win11 MWMO_WAITALL requires all handles AND a queued message simultaneously, which deadlocks once
+     * all workers exit with an empty queue; pump messages while retiring each thread with bWaitAll=FALSE. */
+    HANDLE rem[5];
+    int nrem = 5;
+    memcpy(rem, t, sizeof rem);
+    while (nrem > 0) {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        DWORD w = MsgWaitForMultipleObjects((DWORD)nrem, rem, FALSE, 10, QS_ALLINPUT);
+        if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + (DWORD)nrem) rem[w - WAIT_OBJECT_0] = rem[--nrem];
+    }
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
     for (int i = 0; i < 5; i++) CloseHandle(t[i]);
     if (st_stalls) printf("send stress: %ld sends, %ld stalls\n", st_done, st_stalls);
     CHECK(st_stalls == 0 && st_done > 1000);

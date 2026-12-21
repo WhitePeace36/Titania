@@ -142,10 +142,11 @@ const priv privs[] = {   /* what a standard user's token holds, then what an ele
     { 29, "SeImpersonatePrivilege", 3 }, { 30, "SeCreateGlobalPrivilege", 3 }, { 35, "SeCreateSymbolicLinkPrivilege", 0 },
     { 36, "SeDelegateSessionUserImpersonatePrivilege", 0 },
 };
-constexpr int STANDARD_PRIVS = 5, MAX_PRIVS = (int)(sizeof privs / sizeof privs[0]);
+constexpr int STANDARD_PRIVS = 5, ADMIN_PRIVS = (int)(sizeof privs / sizeof privs[0]), MAX_PRIVS = 32;
 struct group_def { sid_buf sid; DWORD attrs; };
 constexpr int MAX_GROUPS = 16;
 constexpr DWORD KIND_PRIMARY = 1u << 8, IMP_ANONYMOUS = 0x10000;
+enum : uint8_t { TOK_ACCT_USER = 0, TOK_ACCT_SYSTEM = 1, TOK_ACCT_LOCAL_SERVICE = 2, TOK_ACCT_NETWORK_SERVICE = 3 };
 struct token {
     int refs;
     DWORD kind;
@@ -167,6 +168,8 @@ struct token {
                                   * with any other token a session-0 one */
     bool label_explicit;         /* SetKernelObjectSecurity(LABEL) cleared SE_SACL_AUTO_INHERITED */
     bool primary_in_use;         /* token is already assigned as a process primary token */
+    uint8_t acct;                /* TOK_ACCT_USER or NT AUTHORITY\{System,LocalService,NetworkService} */
+    bool src_advapi;             /* LogonUser token: TokenSource "Advapi  " instead of "User32 " */
 };
 inline DWORD token_session(const token *tk) { return tk->other_session ? !tt_session_id() : tt_session_id(); }
 struct out_buf { uint8_t *p; DWORD cap, len; };
@@ -237,6 +240,8 @@ BYTE acl_rev(const ACL_ *a);
 BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0);
 DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen, int64_t count_override = -1);
 int base_groups(group_def *out, bool elevated = tt_elevated);
+int token_base_groups(const token *t, group_def *out);
+sid_buf token_user_sid(const token *t);
 std::vector<BYTE> build_sd(const sd_view &v, DWORD what);
 eff_dacl compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dyn, const eff_dacl *parent, bool container,
                              const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map);

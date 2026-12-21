@@ -410,10 +410,12 @@ static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n)
     if (b && cap >= 1 && tt_get_last_error() == 234 && tt_mem_writable(b, sizeof(WCHAR))) b[0] = 0;
     return FALSE;
 }
+extern std::string tt_effective_user_name(void);
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::UA u(tt_user_name());   /* the ANSI code page */
+    std::string eff = tt_effective_user_name();
+    tt::UA u(eff.c_str());   /* the ANSI code page */
     DWORD l = (DWORD)strlen(u) + 1;
     if (*n < l) { *n = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -422,7 +424,8 @@ static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *w = tt_u2w(tt_user_name(), -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
+    std::string eff = tt_effective_user_name();
+    WCHAR *w = tt_u2w(eff.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
     if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!b) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(b, w, l * 2); *n = l; free(w); return TRUE;
