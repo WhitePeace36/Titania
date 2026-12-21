@@ -2664,27 +2664,12 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                         size_t pushed = 0;
                         int rc = conn_sock_push(p, fd, "", 0, true, &pushed);
                         if (rc == 0) { action = 1; out_st = 0; out_bytes = 0; pushed_to_sock = true; }
-                        else if (rc == EAGAIN && (transact_write || (ov && o->u.file.overlapped))) {
-                            NTSTATUS ast = 0;
-                            bool is_async = (ov && o->u.file.overlapped && !transact_write);
-                            tt_thread *ath = (is_async && apc) ? tt_current() : nullptr;
-                            pipe_pw *pw = pipe_pw_alloc(dq, is_async ? o : nullptr,
-                                                        is_async ? ov : nullptr,
-                                                        tt_current() ? tt_current()->serial : 0, "", 0, 0, true, &ast,
-                                                        is_async ? apc : nullptr,
-                                                        ath);
-                            if (!pw) { action = 1; out_st = ast; out_bytes = 0; }
-                            else if (transact_write) { dq.writes.push_back(pw); conn_wake_flush(dq); action = 1; out_st = 0; out_bytes = 0; }
-                            else {
-                                if (ath) tt_thread_pin(ath);
-                                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                                __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-                                tt_pipe_transfer_pends(o);
-                                dq.writes.push_back(pw);
-                                conn_wake_flush(dq);
-                                action = 2;
-                            }
-                        } else if (rc == EAGAIN && !p->nowait) {
+                    else if (rc == EAGAIN && (transact_write || (ov && o->u.file.overlapped))) {
+                        NTSTATUS ast = 0;
+                        pipe_pw *pw = pipe_pw_alloc(dq, nullptr, nullptr, 0, "", 0, 0, true, &ast);
+                        if (!pw) { action = 1; out_st = ast; out_bytes = 0; }
+                        else { dq.writes.push_back(pw); conn_wake_flush(dq); action = 1; out_st = 0; out_bytes = 0; }
+                    } else if (rc == EAGAIN && !p->nowait) {
                             if (!enqueue_sync_pw("", 0, 0, true)) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
                         } else if (rc == EAGAIN && p->nowait) {
                             action = 1; out_st = 0; out_bytes = 0;
@@ -2694,20 +2679,11 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                             out_bytes = 0;
                         }
                     } else if (ov && o->u.file.overlapped && !transact_write) {
+                        /* Win11 NPFS: a 0-byte message write needs 0 buffer quota and completes synchronously while keeping FIFO order. */
                         NTSTATUS ast = 0;
-                        tt_thread *ath = apc ? tt_current() : nullptr;
-                        pipe_pw *pw = pipe_pw_alloc(dq, o, ov, tt_current() ? tt_current()->serial : 0,
-                                                    "", 0, 0, true, &ast, apc, ath);
+                        pipe_pw *pw = pipe_pw_alloc(dq, nullptr, nullptr, 0, "", 0, 0, true, &ast);
                         if (!pw) { action = 1; out_st = ast; out_bytes = 0; }
-                        else {
-                            if (ath) tt_thread_pin(ath);
-                            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                            __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-                            tt_pipe_transfer_pends(o);
-                            dq.writes.push_back(pw);
-                            conn_wake_flush(dq);
-                            action = 2;
-                        }
+                        else { dq.writes.push_back(pw); conn_wake_flush(dq); action = 1; out_st = 0; out_bytes = 0; }
                     } else if (!p->nowait && !transact_write) {
                         if (!enqueue_sync_pw("", 0, 0, true)) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
                     } else {
@@ -4090,10 +4066,10 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
     DWORD hacc = tt_handle_access(h);
     if ((o->u.file.access && !(o->u.file.access & (write ? 6u : 1u))) ||
         (hacc && !(hacc & (write ? 6u : 1u)))) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
+    if (ov) { tt_overlapped_start(ov); __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     PipeFdPin pin;
     NTSTATUS st = end_fd_pin(o, p, pin);
     if (st) { tt_set_last_nt_error(st); return fail_trace(); }
-    if (ov) { tt_overlapped_start(ov); __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     BOOL r = pipe_io_on(h, o, pin.fd, buf, n, done, ov, write);
     return r ? TRUE : fail_trace();
 }

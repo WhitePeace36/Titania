@@ -769,14 +769,19 @@ static WINAPI void tt_SetFileApisToOEM(void) { tt_file_apis_oem = true; }
 /* the console's code pages start as the OEM code page; only valid code pages can be set. A process without a console
  * (DETACHED_PROCESS, a GUI program that allocated none) has none: 0, and setting one fails with ERROR_INVALID_HANDLE */
 bool tt_console_attached(void);   /* kernel32.cpp */
+bool tt_console_cp_io(bool output, UINT *get, const UINT *set);   /* console_output.cpp */
 static WINAPI UINT tt_GetConsoleCP(void)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    UINT cp = console_cp;
+    if (tt_console_cp_io(false, &cp, nullptr) && cp) return cp;
     return console_cp;
 }
 static WINAPI UINT tt_GetConsoleOutputCP(void)
 {
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    UINT cp = console_out_cp;
+    if (tt_console_cp_io(true, &cp, nullptr) && cp) return cp;
     return console_out_cp;
 }
 static WINAPI BOOL tt_SetConsoleCP(UINT cp)
@@ -784,6 +789,7 @@ static WINAPI BOOL tt_SetConsoleCP(UINT cp)
     if (cp != 65001 && !tt_cp_find(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     console_cp = cp;
+    tt_console_cp_io(false, nullptr, &cp);
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleOutputCP(UINT cp)
@@ -791,6 +797,7 @@ static WINAPI BOOL tt_SetConsoleOutputCP(UINT cp)
     if (cp != 65001 && !tt_cp_find(cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     console_out_cp = cp;
+    tt_console_cp_io(true, nullptr, &cp);
     return TRUE;
 }
 unsigned tt_console_cp(bool output) { return output ? console_out_cp : console_cp; }

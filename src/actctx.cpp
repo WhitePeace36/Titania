@@ -62,7 +62,7 @@ namespace {
 /* a resolved dependency: where its files are and which names it redirects */
 struct sxs_asm { std::string name, version, dir, manifest; std::vector<std::string> files; };
 /* registration-free COM/CLR/windowClass & assembly info: what FindActCtxSection* and QueryActCtxW hand out */
-struct sxs_class { GUID clsid, alias; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
+struct sxs_class { GUID clsid, alias; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::string dll_name; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
@@ -931,8 +931,8 @@ static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const s
         }
         memcpy(c.data.data(), &r, sizeof r);
     } else {
+        c.dll_name = dll;
         c.data = sxs_record<comclass_redirect>(r, {
-            { dll, &comclass_redirect::name_len, &comclass_redirect::name_offset },
             { c.info.progid, &comclass_redirect::progid_len, &comclass_redirect::progid_offset },
         });
     }
@@ -1221,8 +1221,11 @@ static void build_sxs_sections(sxs_set &set)
                         cr.mod_off = mscoree_lo_off;
                         memcpy(sec.data() + c.sec_off + hdr_c.clr_offset, &cr, sizeof cr);
                     }
-                } else if (hdr_c.name_len && hdr_c.name_offset) {
-                    hdr_c.name_offset += c.sec_off;
+                } else if (!c.dll_name.empty()) {
+                    ULONG nlen = 0;
+                    uint32_t noff = append_u16(sec, c.dll_name, &nlen);
+                    hdr_c.name_len = nlen;
+                    hdr_c.name_offset = noff;
                     memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
                 }
             }
@@ -1584,7 +1587,7 @@ static const sxs_set &process_sxs()
         size_t len = 0;
         const char *xml = default_manifest(&len);
         std::string mwin;
-        if (tt_main_module && tt_main_module->unix_path) {
+        if (xml && tt_main_module && tt_main_module->unix_path) {
             std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
             struct stat st;
             size_t mlen = 0;
@@ -1803,6 +1806,24 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         source = path;
     } else {
         if (!source[0]) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        std::u16string joined_src;
+        if (asm_dir && asm_dir[0]) {
+            bool is_abs = (source[0] == '\\' || source[0] == '/') ||
+                          (source[0] && source[1] == ':');
+            if (!is_abs) {
+                tt::U8 adu(asm_dir);
+                char *adp = tt_win_to_unix(adu.c_str());
+                struct stat adst;
+                bool ad_ok = adp && !stat(adp, &adst) && S_ISDIR(adst.st_mode);
+                free(adp);
+                if (!ad_ok) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+                joined_src.assign((const char16_t *)asm_dir, tt_wcslen(asm_dir));
+                if (!joined_src.empty() && joined_src.back() != '\\' && joined_src.back() != '/')
+                    joined_src.push_back('\\');
+                joined_src.append((const char16_t *)source, tt_wcslen(source));
+                source = (const WCHAR *)joined_src.c_str();
+            }
+        }
         tt::U8 u(source);
         char *p = tt_win_to_unix(u.c_str());
         struct stat st;
@@ -1842,6 +1863,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     else c->manifest = file_manifest(source, resname, &c->manifest_len, &why);
     if (!c->manifest) {
         free(c->asm_dir); free(c->source); free(c);
+        if (!resname && why == 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */) why = 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         tt_set_last_error(why ? why : (from_module ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */));
         return INVALID_HANDLE_VALUE;
     }
@@ -1930,6 +1952,7 @@ static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
     LPCWSTR adir = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXW_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
     if (adir && !tt_safe_cwcsnlen(adir, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR res = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXW_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
+    if ((snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && !res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (res && ((uintptr_t)res >> 16) && !tt_safe_cwcsnlen(res, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     return create(snap.lpSource, mod, mod ? snap.hModule : nullptr, res, adir, (snap.dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
 }
@@ -1952,6 +1975,7 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
     LPCSTR adira = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXA_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
     if (adira && !tt_safe_cstrnlen(adira, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR resa = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXA_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
+    if ((snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && !resa) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (resa && ((uintptr_t)resa >> 16) && !tt_safe_cstrnlen(resa, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     WCHAR *src = snap.lpSource ? tt_acp2w(snap.lpSource, -1) : nullptr;
     WCHAR *adir = adira ? tt_acp2w(adira, -1) : nullptr;
@@ -2113,9 +2137,10 @@ static bool parse_maxver_id(const std::string &s, uint64_t *out)
     return true;
 }
 
-static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len)
+static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len, bool *has_compat = nullptr)
 {
     std::vector<COMPAT_ELEM_> out;
+    if (has_compat) *has_compat = false;
     if (!xml || !len || len > INT32_MAX) return out;
     xmlDocPtr d = xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!d) return out;
@@ -2123,6 +2148,7 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
     for (xmlNode *c = root ? root->children : nullptr; c && out.size() < 4096; c = c->next) {
         if (c->type != XML_ELEMENT_NODE || strcmp((const char *)c->name, "compatibility")) continue;
         if (c->ns && c->ns->href && strcmp((const char *)c->ns->href, "urn:schemas-microsoft-com:compatibility.v1")) continue;
+        if (has_compat) *has_compat = true;
         for (xmlNode *app = c->children; app && out.size() < 4096; app = app->next) {
             if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application")) continue;
             for (xmlNode *e = app->children; e && out.size() < 4096; e = e->next) {
@@ -2149,6 +2175,40 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
     }
     xmlFreeDoc(d);
     return out;
+}
+
+/* Win11 PEB OS version from main EXE's <compatibility> manifest & PE Major/MinorOperatingSystemVersion.
+ * Applied only when the EXE ships a <compatibility> section so manifest-less builds keep native Win11 version. */
+void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
+{
+    if (!tt_peb) return;
+    size_t len = 0;
+    const char *xml = default_manifest(&len);
+    if (!xml || !len) return;
+    bool has_compat = false;
+    std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(xml, len, &has_compat);
+    if (!has_compat) return;
+    static const GUID g_win81 = { 0x1f676c76u, 0x80e1, 0x4239, { 0x95, 0xbb, 0x83, 0xd0, 0xf6, 0xd0, 0xda, 0x78 } };
+    static const GUID g_win10 = { 0x8e0f7a12u, 0xbfb3, 0x4fe8, { 0xb9, 0xa5, 0x48, 0xfd, 0x50, 0xa1, 0x5a, 0x9a } };
+    bool any_os = false, has_81 = false, has_10 = false;
+    for (const auto &e : elems) {
+        if (e.Type != 1) continue;
+        any_os = true;
+        if (!memcmp(&e.Id, &g_win10, sizeof(GUID))) has_10 = true;
+        else if (!memcmp(&e.Id, &g_win81, sizeof(GUID))) has_81 = true;
+    }
+    ULONG maj = 6, min = 2;
+    USHORT bld = 9200;
+    if (any_os) {
+        if (has_10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
+        else if (has_81) { maj = 6; min = 3; bld = 9600; }
+    } else {
+        if (pe_major >= 10) { maj = 10; min = 0; bld = *(USHORT *)(tt_peb + PEB_OSBuildNumber); }
+        else if (pe_major > 6 || (pe_major == 6 && pe_minor >= 3)) { maj = 6; min = 3; bld = 9600; }
+    }
+    *(ULONG *)(tt_peb + PEB_OSMajorVersion) = maj;
+    *(ULONG *)(tt_peb + PEB_OSMinorVersion) = min;
+    *(USHORT *)(tt_peb + PEB_OSBuildNumber) = bld;
 }
 
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)
@@ -2558,8 +2618,7 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     const size_t n = slen;
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
-    if (ext || (id != 1 /* ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION */ &&
-                id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
+    if (ext || (id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
                 id != 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */ &&
                 id != 7 /* ACTIVATION_CONTEXT_SECTION_COM_PROGID_REDIRECTION */)) {
         tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
@@ -2999,7 +3058,9 @@ static NTSTATUS rtl_find_actctx_section_string_impl(ULONG flags, const void *ext
         }
     }
     DWORD saved = tt_get_last_error();
-    BOOL ok = tt_FindActCtxSectionStringW(flags, ext, id, (LPCWSTR)s.c_str(), data);
+    KEYED_DATA dummy_kd = {};
+    dummy_kd.cbSize = sizeof dummy_kd;
+    BOOL ok = tt_FindActCtxSectionStringW(flags, ext, id, (LPCWSTR)s.c_str(), data ? data : &dummy_kd);
     DWORD err = tt_get_last_error();
     tt_set_last_error(saved);
     return ok ? 0 : actctx_err_to_nt(err);

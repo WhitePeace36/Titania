@@ -3711,7 +3711,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             }
             /* the classes that fail STATUS_UNSUCCESSFUL need PROCESS_QUERY_INFORMATION first (Win11: a limited handle is
              * denied) */
-            if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, qk == 9 || qk == 18 ? 0x0400 : 0x1400)) return ST_ACCESS_DENIED;
+            if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, qk == 9 || qk == 18 || cls == 19 || cls == 32 ? 0x0400 : 0x1400)) return ST_ACCESS_DENIED;
         }
         auto probe_out = [&](ULONG n) -> NTSTATUS_ {
             if (!n) return ST_SUCCESS;
@@ -7876,17 +7876,18 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
         uint8_t coff[24];
         if (pe > 0x10000000u || !pread_full(o->u.mapping.fd, coff, sizeof coff, (off_t)pe) || memcmp(coff, "PE\0\0", 4))
             return (NTSTATUS_)0xC000007B;
-        uint16_t machine = 0, ohsz = 0, chars = 0, magic = 0;
+        uint16_t machine = 0, nsec = 0, ohsz = 0, chars = 0, magic = 0;
         memcpy(&machine, coff + 4, 2);
+        memcpy(&nsec, coff + 6, 2);
         memcpy(&ohsz, coff + 20, 2);
         memcpy(&chars, coff + 22, 2);
-        uint8_t opt[112] = {};
+        uint8_t opt[240] = {};
         size_t want_opt = ohsz < sizeof opt ? ohsz : sizeof opt;
         if (want_opt < 96 || !pread_full(o->u.mapping.fd, opt, want_opt, (off_t)(pe + 24)))
             return (NTSTATUS_)0xC000007B;
         memcpy(&magic, opt, 2);
         if ((magic != 0x10Bu && magic != 0x20Bu) || ohsz < (magic == 0x20Bu ? 112 : 96)) return (NTSTATUS_)0xC000007B;
-        uint32_t size_of_code = 0, entry_rva = 0, sec_align = 0, checksum = 0, loader_flags = 0;
+        uint32_t size_of_code = 0, entry_rva = 0, sec_align = 0, checksum = 0, num_rva = 0;
         uint16_t os_maj = 0, os_min = 0, sub_maj = 0, sub_min = 0, subsys = 0, dll_chars = 0;
         uint64_t image_base = 0, stk_res = 0, stk_com = 0;
         memcpy(&size_of_code, opt + 4, 4);
@@ -7896,14 +7897,17 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
         memcpy(&sub_maj, opt + 48, 2); memcpy(&sub_min, opt + 50, 2);
         memcpy(&checksum, opt + 64, 4);
         memcpy(&subsys, opt + 68, 2); memcpy(&dll_chars, opt + 70, 2);
+        size_t dd_off = 0;
         if (magic == 0x10Bu) {
             uint32_t b32 = 0, r32 = 0, c32 = 0;
             memcpy(&b32, opt + 28, 4); memcpy(&r32, opt + 72, 4); memcpy(&c32, opt + 76, 4);
-            memcpy(&loader_flags, opt + 88, 4);
+            memcpy(&num_rva, opt + 92, 4);
+            dd_off = 96;
             image_base = b32; stk_res = r32; stk_com = c32;
         } else {
             memcpy(&image_base, opt + 24, 8); memcpy(&stk_res, opt + 72, 8); memcpy(&stk_com, opt + 80, 8);
-            memcpy(&loader_flags, opt + 104, 4);
+            memcpy(&num_rva, opt + 108, 4);
+            dd_off = 112;
         }
         if (cls == 3) {   /* SectionOriginalBaseInformation (x64) */
             ULONG_PTR orig = (ULONG_PTR)image_base;
@@ -7911,20 +7915,62 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
             if (ret) memcpy(ret, &need, sizeof need);
             return ST_SUCCESS;
         }
+        bool sec_has_exec = false;
+        uint32_t com_rva = 0, com_sz = 0;
+        if (num_rva > 14 && want_opt >= dd_off + 15 * 8) {
+            memcpy(&com_rva, opt + dd_off + 14 * 8, 4);
+            memcpy(&com_sz, opt + dd_off + 14 * 8 + 4, 4);
+        }
+        bool cor_present = (com_rva != 0 && com_sz != 0);
+        uint32_t cor_file_off = 0;
+        bool cor_in_sec = false;
+        for (uint16_t si = 0; si < nsec && si < 256; si++) {
+            uint8_t sh[40];
+            if (!pread_full(o->u.mapping.fd, sh, sizeof sh, (off_t)(pe + 24 + ohsz + si * 40u))) break;
+            uint32_t vs = 0, va = 0, raw = 0, ptr = 0, sch = 0;
+            memcpy(&vs, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&raw, sh + 16, 4);
+            memcpy(&ptr, sh + 20, 4); memcpy(&sch, sh + 36, 4);
+            if (sch & 0x20000000u /* IMAGE_SCN_MEM_EXECUTE */) sec_has_exec = true;
+            uint32_t span = vs ? vs : raw;
+            if (cor_present && !cor_in_sec && com_rva >= va && com_rva - va < span && (com_rva - va) < raw) {
+                cor_file_off = ptr + (com_rva - va);
+                cor_in_sec = true;
+            }
+        }
+        uint16_t cor_maj = 0, cor_min = 0;
+        uint32_t cor_flags = 0;
+        bool cor_hdr_ok = false;
+        if (cor_present && cor_in_sec) {
+            uint8_t cor[20] = {};
+            if (pread_full(o->u.mapping.fd, cor, sizeof cor, (off_t)cor_file_off)) {
+                memcpy(&cor_maj, cor + 4, 2);
+                memcpy(&cor_min, cor + 6, 2);
+                memcpy(&cor_flags, cor + 16, 4);
+                cor_hdr_ok = true;
+            }
+        }
         SII sii = {};
-        sii.TransferAddress = (void *)(uintptr_t)(entry_rva ? image_base + entry_rva : 0);
+        sii.TransferAddress = (void *)(uintptr_t)(image_base + entry_rva);
         sii.MaximumStackSize = (SIZE_T)stk_res;
         sii.CommittedStackSize = (SIZE_T)stk_com;
         sii.SubSystemType = subsys;
         sii.MinorSubsystemVersion = sub_min; sii.MajorSubsystemVersion = sub_maj;
         sii.MajorOperatingSystemVersion = os_maj; sii.MinorOperatingSystemVersion = os_min;
         sii.ImageCharacteristics = chars; sii.DllCharacteristics = dll_chars; sii.Machine = machine;
-        sii.ImageContainsCode = (size_of_code || entry_rva) ? 1 : 0;
         bool flat = sec_align && (sec_align % 4096u) != 0;
-        sii.ImageFlags = (image_base < 0x100000000ull ? 0x10u : 0u) |
+        sii.ImageContainsCode = (size_of_code || entry_rva || flat || sec_has_exec) ? 1 : 0;
+        bool il_only = cor_hdr_ok && (cor_flags & 1u /* COMIMAGE_FLAGS_ILONLY */) &&
+                       (cor_maj > 2 || (cor_maj == 2 && cor_min >= 5));
+        bool native_ready = il_only && magic == 0x10Bu && !(cor_flags & 2u /* COMIMAGE_FLAGS_32BITREQUIRED */);
+        bool prefer_32 = il_only && magic == 0x10Bu && (cor_flags & 0x20000u /* COMIMAGE_FLAGS_32BITPREFERRED */);
+        bool dyn_reloc = (dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */) &&
+                         !flat && !cor_present;
+        sii.ImageFlags = (native_ready ? 0x01u : 0u) |
+                         (il_only ? 0x02u : 0u) |
+                         (dyn_reloc ? 0x04u : 0u) |
                          (flat ? 0x08u : 0u) |
-                         ((!flat && (dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */)) ? 0x04u : 0u);
-        sii.LoaderFlags = loader_flags;
+                         (prefer_32 ? 0x20u : 0u);
+        sii.LoaderFlags = cor_present ? 1u : 0u;
         struct stat st;
         if (!fstat(o->u.mapping.fd, &st))
             sii.ImageFileSize = st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (ULONG)st.st_size;
@@ -7936,17 +7982,14 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     SBI sbi = {};
     sbi.BaseAddress = NULL;
     const DWORD mp = o->u.mapping.prot;
-    bool image = (mp & 0x1000000) != 0, pagefile = !(mp & 0x800000 /* SEC_FILE */);
+    bool image = (mp & 0x1000000) != 0, pagefile = !image && !(mp & 0x800000 /* SEC_FILE */);
     DWORD cache_attr = mp & (0x10000000u /* SEC_NOCACHE */ | 0x40000000u /* SEC_WRITECOMBINE */);
     sbi.AllocationAttributes = image ? 0x1800000u /* SEC_IMAGE | SEC_FILE */
                              : !pagefile ? (0x800000u /* SEC_FILE */ | cache_attr)
                              : ((mp & 0x4000000u ? 0x4000000u /* SEC_RESERVE */ : 0x8000000u /* SEC_COMMIT */) | cache_attr);
     sbi.MaximumSize = (LONGLONG)__atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
-    /* an image section is SizeOfImage in whole pages (Windows).
-     * shortcut: a smaller MaximumSize given to NtCreateSection is not what is reported; upgrade when the mapping
-     * object keeps it apart from the size its views use */
-    /* so is a pagefile-backed one (Win11 26100: 65537 bytes asked, 69632 reported) */
-    if (image || pagefile) sbi.MaximumSize = (sbi.MaximumSize + 0xFFF) & ~(LONGLONG)0xFFF;
+    /* pagefile-backed sections report page-aligned MaximumSize; SEC_IMAGE preserves explicit MaximumSize (file_map.cpp aligns when omitted). */
+    if (pagefile) sbi.MaximumSize = (sbi.MaximumSize + 0xFFF) & ~(LONGLONG)0xFFF;
     memcpy(buf, &sbi, sizeof sbi);
     if (ret) memcpy(ret, &need, sizeof need);
     return ST_SUCCESS;

@@ -133,7 +133,7 @@ const section *rva_section(const uint8_t *nt, DWORD rva)
 }
 
 /* ---- number formatting ---- */
-struct numfmt { UINT digits, leading, grouping; std::u16string dec, thou; UINT neg, pos; std::u16string sym; };
+struct numfmt { UINT digits, leading, grouping; std::u16string dec, thou; UINT neg, pos; std::u16string sym; std::u16string group_str; };
 
 bool parse_number(const WCHAR *s, bool *neg, std::string *ip, std::string *fp)
 {
@@ -167,12 +167,8 @@ void round_to(std::string &ip, std::string &fp, UINT n)
  * point outward (23 = 2, then 3s); the last size repeats unless the value ends in 0 (230 = 2, 3, then
  * none). A 0 between sizes is an empty group: another separator at the same place (203 = "1,234,567,,89").
  * (Bug: a 0 in the middle stopped the grouping.) */
-std::u16string group(const std::string &ip, UINT grouping, const std::u16string &sep)
+std::u16string group_sizes(const std::string &ip, const std::vector<int> &sizes, bool repeat, const std::u16string &sep)
 {
-    std::vector<int> sizes;
-    for (UINT v = grouping; v; v /= 10) sizes.insert(sizes.begin(), (int)(v % 10));
-    bool repeat = true;
-    if (!sizes.empty() && sizes.back() == 0) { sizes.pop_back(); repeat = false; }
     std::vector<int> cuts(ip.size() + 1, 0);
     int at = (int)ip.size();
     bool any = false;
@@ -189,13 +185,34 @@ std::u16string group(const std::string &ip, UINT grouping, const std::u16string 
     for (size_t i = 0; i < ip.size(); i++) { for (int k = 0; k < cuts[i]; k++) out += sep; out += (char16_t)ip[i]; }
     return out;
 }
+std::u16string group(const std::string &ip, UINT grouping, const std::u16string &sep)
+{
+    std::vector<int> sizes;
+    for (UINT v = grouping; v; v /= 10) sizes.insert(sizes.begin(), (int)(v % 10));
+    bool repeat = true;
+    if (!sizes.empty() && sizes.back() == 0) { sizes.pop_back(); repeat = false; }
+    return group_sizes(ip, sizes, repeat, sep);
+}
+std::u16string group_from_str(const std::string &ip, const std::u16string &gstr, const std::u16string &sep)
+{
+    std::vector<int> sizes;
+    for (char16_t c : gstr) if (c >= u'0' && c <= u'9') sizes.push_back((int)(c - u'0'));
+    while (!sizes.empty() && sizes.front() == 0) sizes.erase(sizes.begin());
+    bool repeat = false;
+    if (!sizes.empty() && sizes.back() == 0) {
+        sizes.pop_back();
+        if (!sizes.empty() && sizes.back() == 0) sizes.pop_back();
+        else repeat = !sizes.empty();
+    }
+    return group_sizes(ip, sizes, repeat, sep);
+}
 std::u16string body(const numfmt &f, std::string ip, std::string fp)
 {
     round_to(ip, fp, f.digits);
     while (ip.size() > 1 && ip[0] == '0') ip.erase(0, 1);
     if (ip == "0" && !f.leading && f.digits) ip.clear();
     if (ip.empty() && (f.leading || !f.digits)) ip = "0";
-    std::u16string s = group(ip, f.grouping, f.thou);
+    std::u16string s = f.group_str.empty() ? group(ip, f.grouping, f.thou) : group_from_str(ip, f.group_str, f.thou);
     if (f.digits) { s += f.dec; for (char c : fp) s += (char16_t)c; }
     return s;
 }
@@ -214,16 +231,19 @@ struct NUMBERFMTW_ { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep,
 struct CURRENCYFMTW_ { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder, PositiveOrder; WCHAR *lpCurrencySymbol; };
 constexpr DWORD LOCALE_NOUSEROVERRIDE_ = 0x80000000, ERROR_INVALID_FLAGS_ = 1004;
 
-/* the locale's NUMBERFMT/CURRENCYFMT defaults */
-UINT locale_uint(const tt_nls_locale *l, DWORD type) { char a[16]; tt_utf16_to_utf8(tt_nls_str(l, type), -1, a, sizeof a); return (UINT)strtoul(a, nullptr, 10); }
-UINT locale_grouping(const tt_nls_locale *l, DWORD type)
+/* the locale's NUMBERFMT/CURRENCYFMT defaults (honors SetLocaleInfo user overrides unless LOCALE_NOUSEROVERRIDE) */
+std::u16string locale_str_opt(const tt_nls_locale *l, DWORD type, DWORD flags)
 {
-    /* "3;0" -> 3, "3;2;0" -> 32, "3" -> 30 (no repeat) */
-    const WCHAR *g = tt_nls_str(l, type); UINT v = 0; bool zero_end = false;
-    for (; *g; g++) {
-        if (*g >= '0' && *g <= '9') { if (*g == '0' && (!g[1])) { zero_end = true; break; } v = v * 10 + (UINT)(*g - '0'); }
-    }
-    return zero_end ? v : v * 10;
+    WCHAR b[64];
+    int n = tt_nls_info(l, type | (flags & LOCALE_NOUSEROVERRIDE_), b, 64);
+    if (n > 0) return std::u16string((const char16_t *)b, (size_t)(n - 1));
+    return (const char16_t *)tt_nls_str(l, type);
+}
+UINT locale_uint(const tt_nls_locale *l, DWORD type, DWORD flags = 0)
+{
+    std::u16string ws = locale_str_opt(l, type, flags);
+    char a[16]; tt_utf16_to_utf8((const WCHAR *)ws.c_str(), -1, a, sizeof a);
+    return (UINT)strtoul(a, nullptr, 10);
 }
 
 int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR *out, int n)
@@ -239,13 +259,14 @@ int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, con
     }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
-    numfmt f = { locale_uint(loc, 0x11), locale_uint(loc, 0x12), locale_grouping(loc, 0x10), (const char16_t *)tt_nls_str(loc, 0x0E),
-                 (const char16_t *)tt_nls_str(loc, 0x0F), locale_uint(loc, 0x1010), 0, u"" };
+    numfmt f = { locale_uint(loc, 0x11, flags), locale_uint(loc, 0x12, flags), 0,
+                 locale_str_opt(loc, 0x0E, flags), locale_str_opt(loc, 0x0F, flags),
+                 locale_uint(loc, 0x1010, flags), 0, u"", locale_str_opt(loc, 0x10, flags) };
     if (fmt) {
         if (!fmt->lpDecimalSep || !fmt->lpThousandSep || fmt->NegativeOrder > 4 || fmt->NumDigits > 9 || fmt->LeadingZero > 1) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
         }
-        f = { fmt->NumDigits, fmt->LeadingZero, fmt->Grouping, (const char16_t *)fmt->lpDecimalSep, (const char16_t *)fmt->lpThousandSep, fmt->NegativeOrder, 0, u"" };
+        f = { fmt->NumDigits, fmt->LeadingZero, fmt->Grouping, (const char16_t *)fmt->lpDecimalSep, (const char16_t *)fmt->lpThousandSep, fmt->NegativeOrder, 0, u"", u"" };
     }
     bool neg; std::string ip, fp;
     if (!parse_number(value, &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -274,15 +295,17 @@ int currency_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, c
     }
     if (fmt && flags) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
     if (flags & ~LOCALE_NOUSEROVERRIDE_) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
-    numfmt f = { locale_uint(loc, 0x19), locale_uint(loc, 0x12), locale_grouping(loc, 0x18), (const char16_t *)tt_nls_str(loc, 0x16),
-                 (const char16_t *)tt_nls_str(loc, 0x17), locale_uint(loc, 0x1C), locale_uint(loc, 0x1B), (const char16_t *)tt_nls_str(loc, 0x14) };
+    numfmt f = { locale_uint(loc, 0x19, flags), locale_uint(loc, 0x12, flags), 0,
+                 locale_str_opt(loc, 0x16, flags), locale_str_opt(loc, 0x17, flags),
+                 locale_uint(loc, 0x1C, flags), locale_uint(loc, 0x1B, flags),
+                 locale_str_opt(loc, 0x14, flags), locale_str_opt(loc, 0x18, flags) };
     if (fmt) {
         if (!fmt->lpDecimalSep || !fmt->lpThousandSep || !fmt->lpCurrencySymbol || fmt->NegativeOrder > 15 || fmt->PositiveOrder > 3 ||
             fmt->NumDigits > 9 || fmt->LeadingZero > 1) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
         }
         f = { fmt->NumDigits, fmt->LeadingZero, fmt->Grouping, (const char16_t *)fmt->lpDecimalSep, (const char16_t *)fmt->lpThousandSep,
-              fmt->NegativeOrder, fmt->PositiveOrder, (const char16_t *)fmt->lpCurrencySymbol };
+              fmt->NegativeOrder, fmt->PositiveOrder, (const char16_t *)fmt->lpCurrencySymbol, u"" };
     }
     bool neg; std::string ip, fp;
     if (!parse_number(value, &neg, &ip, &fp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1233,8 +1256,11 @@ static void set_ft(FILETIME *f, uint64_t v) { f->dwLowDateTime = (DWORD)v; f->dw
 static WINAPI BOOL tt_FileTimeToDosDateTime(const FILETIME *ft, WORD *date, WORD *time_)
 {
     if (!ft || !date || !time_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t raw = ft64(ft);
+    if (raw > UINT64_MAX - 19999999ULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     TIME_FIELDS f;
-    time_to_fields((int64_t)ft64(ft), &f);
+    /* Windows rounds UP to the next even second (2 s - 100 ns) before converting to DOS time. */
+    time_to_fields((int64_t)(raw + 19999999ULL), &f);
     if (f.Year < 1980 || f.Year > 2107) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *date = (WORD)((f.Year - 1980) << 9 | f.Month << 5 | f.Day);
     *time_ = (WORD)(f.Hour << 11 | f.Minute << 5 | f.Second / 2);
@@ -1352,20 +1378,22 @@ static WINAPI int tt_GetCurrencyFormatEx(const WCHAR *loc, DWORD flags, const WC
 /* the A forms: UTF-8 in and out (the ANSI page), separators in the format converted too */
 struct NUMBERFMTA_ { UINT NumDigits, LeadingZero, Grouping; char *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
 struct CURRENCYFMTA_ { UINT NumDigits, LeadingZero, Grouping; char *lpDecimalSep, *lpThousandSep; UINT NegativeOrder, PositiveOrder; char *lpCurrencySymbol; };
-int narrow_result(const WCHAR *w, int wn, char *out, int n)
+extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
+int narrow_result(const WCHAR *w, int wn, char *out, int n, unsigned cp)
 {
     if (!wn) return 0;
-    int an = tt_utf16_to_utf8(w, wn, nullptr, 0);
+    int an = tt_utf16_to_mb(cp, w, wn, nullptr, 0);
+    if (an <= 0) return 0;
     if (!n) return an;
     if (!out || n < an) {
         if (out && n > 0 && tt_mem_writable(out, (size_t)n)) {
             std::vector<char> tmp((size_t)an);
-            if (tt_utf16_to_utf8(w, wn, tmp.data(), an) > 0) memcpy(out, tmp.data(), (size_t)n);
+            if (tt_utf16_to_mb(cp, w, wn, tmp.data(), an) > 0) memcpy(out, tmp.data(), (size_t)n);
         }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    return tt_utf16_to_utf8(w, wn, out, n);
+    return tt_utf16_to_mb(cp, w, wn, out, n);
 }
 static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, const NUMBERFMTA_ *f, char *out, int n)
 {
@@ -1383,7 +1411,7 @@ static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, co
     tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr);
     NUMBERFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder };
     WCHAR w[256];
-    return narrow_result(w, number_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
+    return narrow_result(w, number_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n, tt_nls_ansi_cp(loc, flags));
 }
 static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, const CURRENCYFMTA_ *f, char *out, int n)
 {
@@ -1402,7 +1430,7 @@ static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, 
     tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr), sym(f ? f->lpCurrencySymbol : nullptr);
     CURRENCYFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder, f->PositiveOrder, (WCHAR *)sym.c_str() };
     WCHAR w[256];
-    return narrow_result(w, currency_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n);
+    return narrow_result(w, currency_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n, tt_nls_ansi_cp(loc, flags));
 }
 
 TT_EXPORTS("ntdll", rtl,

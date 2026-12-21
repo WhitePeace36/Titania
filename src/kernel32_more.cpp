@@ -415,8 +415,13 @@ static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
     }
     if (!found) return (LONG)0xC0000135;
     size_t n = path.size() * 2;
+    if (out->MaximumLength < n + 2 || !out->Buffer) {
+        USHORT copy = out->Buffer ? (out->MaximumLength < n ? out->MaximumLength : (USHORT)n) : 0;
+        if (copy) memcpy(out->Buffer, path.c_str(), copy);
+        out->Length = copy;
+        return (LONG)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
+    }
     out->Length = (USHORT)n;
-    if (out->MaximumLength < n + 2 || !out->Buffer) return (LONG)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
     memcpy(out->Buffer, path.c_str(), n + 2);
     return 0;
 }

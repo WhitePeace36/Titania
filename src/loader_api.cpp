@@ -305,6 +305,7 @@ static dll_notif *dll_notifs;   /* loader lock */
 struct LDR_DLL_NOTIFICATION_DATA_ { ULONG Flags; const UNICODE_STRING *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; };
 void tt_loader::notify_dll(tt_module *m, ULONG reason)
 {
+    if (reason == 2 && m->ldr && !(tt_module_ldr_flags(m) & LDRP_LOAD_NOTIFICATIONS_SENT)) return;
     if (tt_dbg_on) tt_dbg_dll(m, reason == 1);   /* LOAD_DLL/UNLOAD_DLL_DEBUG_EVENT, under the loader lock as on Windows */
     if (dll_notifs && m->ldr) {
         LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
@@ -723,6 +724,13 @@ static void *module_base_by_path(const char *name)
                     if (!dying) dying = m->base;
                 }
             }
+            if (!b) {
+                if (const void *ib = ::tt_share_image_by_inode(rp)) {
+                    TT_FOR_EACH_MODULE(m) {
+                        if (!m->builtin && m->base == ib && !module_dying(m)) { b = m->base; break; }
+                    }
+                }
+            }
             if (!b) b = dying;
         }
         if (!b && sys) {
@@ -781,6 +789,7 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
     char lname[128];
     base_name_lower(name, lname, sizeof lname, true);
     bool by_path = strchr(name, '\\') || strchr(name, '/');
+    bool from_apiset = false;
     if (is_apiset_name(lname)) {
         const char *host_dll = apiset_resolve_host_dll(lname);
         if (!host_dll) {
@@ -791,10 +800,31 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
         }
         name = host_dll;
         by_path = false;
+        from_apiset = true;
         base_name_lower(name, lname, sizeof lname, true);
     }
     bool redirected = false;
-    HMODULE h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(lname, &redirected));
+    HMODULE h = NULL;
+    if (!by_path && !from_apiset) {
+        char sxs_p[4096];
+        if (tt_sxs_find_dll(nullptr, name, sxs_p, sizeof sxs_p)) {
+            h = (HMODULE)module_base_by_path(sxs_p);
+            if (!h) {
+                if (__builtin_expect((tt_trace_syscalls || tt_debug >= 2) && caller, 0))
+                    trace_gmh(api ? api : "GetModuleHandle", orig_name, NULL, caller);
+                tt_set_last_error(ERROR_MOD_NOT_FOUND);
+                return NULL;
+            }
+        }
+    }
+    if (!h) h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(lname, &redirected));
+    if (h && from_apiset) {
+        /* Win11: API-set redirects only match a host DLL loaded from system32 (or builtin), not a local copy. */
+        bool sys_ok = tt::with_module_by_addr(h, [](tt_module *m) {
+            return m && (m->builtin || (m->unix_path && in_system_dir(m->unix_path)));
+        });
+        if (!sys_ok) h = NULL;
+    }
     if (!h && redirected) {
         char bname[64];
         base_name_lower(name, bname, sizeof bname, false);
@@ -1251,7 +1281,8 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
                     TT_TRACE("GetProcAddress(%p, #%u) -> NULL\n", (void *)h, (unsigned)(uintptr_t)name);
                 }
             }
-            tt_set_last_nt_error(gpa_not_found_nt(name));
+            if (tt_fwd_loop_err) { tt_fwd_loop_err = false; tt_set_last_nt_error((NTSTATUS)0xC000007B /* STATUS_INVALID_IMAGE_FORMAT -> ERROR_BAD_EXE_FORMAT */); }
+        else tt_set_last_nt_error(gpa_not_found_nt(name));
         }
         return mp;
     }
@@ -1296,7 +1327,8 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
         if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, mod_name, name);
         else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, mod_name, (unsigned)(uintptr_t)name);
-        tt_set_last_nt_error(gpa_not_found_nt(name));
+        if (tt_fwd_loop_err) { tt_fwd_loop_err = false; tt_set_last_nt_error((NTSTATUS)0xC000007B /* STATUS_INVALID_IMAGE_FORMAT -> ERROR_BAD_EXE_FORMAT */); }
+        else tt_set_last_nt_error(gpa_not_found_nt(name));
     }
     return p;
 }

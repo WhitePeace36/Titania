@@ -167,11 +167,9 @@ LONG locale_nation()
 /* Nation or Region, and Name as Windows writes it: the ISO code, a region's (or a nation without one) UN number */
 BOOL set_geo(const geo &g)
 {
-    char v[16], name[8]; snprintf(v, sizeof v, "%ld", (long)g.id);
-    if (g.cls == GEOCLASS_NATION && alpha2(g)) snprintf(name, sizeof name, "%s", g.name);
-    else snprintf(name, sizeof name, "%03u", g.un);
+    char v[16]; snprintf(v, sizeof v, "%ld", (long)g.id);
     LONG r = reg_set(g.cls == GEOCLASS_NATION ? u"Nation" : u"Region", v);
-    if (!r) r = reg_set(u"Name", name);
+    if (!r && g.cls == GEOCLASS_NATION && alpha2(g)) r = reg_set(u"Name", g.name);
     if (r) { tt_set_last_error((DWORD)r); return FALSE; }
     return TRUE;
 }
@@ -254,7 +252,8 @@ WINAPI int tt_GetUserDefaultGeoName(WCHAR *buf, int len)
     if ((len && !buf) || len < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[16];
     if (!reg_get(u"Name", w, 16)) {
-        const geo *g = by_id(tt_GetUserGeoID(GEOCLASS_NATION));
+        LONG nid = reg_id(u"Nation");
+        const geo *g = nid ? by_id(nid) : nullptr;
         widen(g && g->id != WORLD && alpha2(*g) ? g->name : "001", w, 16);
     }
     int n = (int)tt_wcslen(w) + 1;

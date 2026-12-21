@@ -913,7 +913,8 @@ static BOOL idle_cycles(ULONG *len, ULONG64 *times)
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int n = tt_ncpus();
     ULONG need = (ULONG)n * 8;
-    if (!*len || !times) { *len = need; return TRUE; }
+    if (!*len) { *len = need; return TRUE; }
+    if (!times) return TRUE;
     if (*len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     std::vector<tt_cpu_time> c((size_t)n);
     tt_cpu_times(c.data(), n);

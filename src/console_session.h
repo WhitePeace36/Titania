@@ -28,6 +28,7 @@ struct tt_console_shm {
     int16_t  win_l, win_t, win_r, win_b;
     uint16_t attr, popup;
     uint32_t out_mode, in_mode;
+    uint32_t in_cp, out_cp;
     uint32_t colors[16];
     uint32_t pids[TT_CONSOLE_SHM_MAXPIDS];
     tt_console_cell cells[TT_CONSOLE_SHM_CELLS];
@@ -49,6 +50,8 @@ void tt_console_sess_detach(void);
 void tt_console_sess_set_input_count(uint32_t n);
 DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n);
 bool tt_console_sess_has_window(void);
+bool tt_console_input_mode_io(DWORD *get, const DWORD *set);
+bool tt_console_cp_io(bool output, UINT *get, const UINT *set);
 
 /* ConDrv + cross-process handle export/import (implemented in console_output.cpp) */
 HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access);

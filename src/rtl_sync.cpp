@@ -412,9 +412,14 @@ static WINAPI __attribute__((noinline, cold)) uint64_t ms_realtime_100ns_rtl(voi
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) return FALSE; *c = (LONGLONG)tt_qpc_fast_100ns(); return TRUE; }
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryPerformanceFrequency(LONGLONG *f) { if (f) *f = 10000000; return TRUE; }
 static WINAPI TT_NOSP LONGLONG tt_RtlGetSystemTimePrecise(void) { return (LONGLONG)ms_realtime_100ns_rtl(); }
+static WINAPI __attribute__((noinline, cold)) BOOLEAN unbiased_null_err(void)
+{
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
 static WINAPI TT_NOSP BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
 {
-    if (!t) return FALSE;
+    if (__builtin_expect(!t, 0)) return unbiased_null_err();
     *t = tt_kuser_mapped ? tt_kuser_unbiased_time() : ms_unbiased_100ns_rtl();   /* kernel32's QueryUnbiasedInterruptTime */
     return TRUE;
 }

@@ -3108,13 +3108,17 @@ static void now_local(SYSTEMTIME_ *st)
     st->wYear = (WORD)(tm.tm_year + 1900); st->wMonth = (WORD)(tm.tm_mon + 1); st->wDay = (WORD)tm.tm_mday; st->wDayOfWeek = (WORD)tm.tm_wday;
     st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec; st->wMilliseconds = (WORD)(ts.tv_nsec / 1000000);
 }
-/* a day number (d or dd) in the picture: then MMMM is the genitive month name, as on Windows */
-static bool has_day_number(const WCHAR *fmt)
+/* Check whether the next date format token (skipping non-token literals and quoted strings) is a day number (d or dd). */
+static bool next_tok_is_day_num(const WCHAR *p)
 {
-    for (const WCHAR *p = fmt; *p;) {
-        if (*p == '\'') { for (p++; *p && *p != '\''; p++) {} if (*p) p++; continue; }
-        int run = 0; while (p[run] == *p) run++;
-        if (*p == 'd' && run <= 2) return true;
+    while (*p) {
+        if (*p == '\'') {
+            for (p++; *p; p++) { if (*p == '\'') { if (p[1] == '\'') { p++; continue; } p++; break; } }
+            continue;
+        }
+        WCHAR c = *p;
+        int run = 0; while (p[run] == c) run++;
+        if (c == 'd' || c == 'M' || c == 'y' || c == 'g') return c == 'd' && run <= 2;
         p += run;
     }
     return false;
@@ -3122,7 +3126,7 @@ static bool has_day_number(const WCHAR *fmt)
 /* picture strings: runs of the same letter, quoted literals with '' for a quote; names from the locale */
 static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYSTEMTIME_ &st, bool date, wbuf &out)
 {
-    bool genitive = date && has_day_number(fmt);
+    bool prev_was_day_num = false;
     for (const WCHAR *p = fmt; *p;) {
         WCHAR c = *p;
         if (c == '\'') {
@@ -3133,14 +3137,17 @@ static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYS
         if (date && c == 'd') {
             if (run == 1) out.num(st.wDay, 1); else if (run == 2) out.num(st.wDay, 2);
             else out.adds(tt_nls_day(loc, dow(st.wYear, st.wMonth, st.wDay), run == 3));
+            prev_was_day_num = (run <= 2);
         } else if (date && c == 'M') {
             if (run == 1) out.num(st.wMonth, 1); else if (run == 2) out.num(st.wMonth, 2);
             else if (run == 3) out.adds(tt_nls_month(loc, st.wMonth - 1, true));
-            else if (genitive) { WCHAR g[80]; if (tt_nls_info(loc, 0x10000000 | (0x38 + st.wMonth - 1), g, 80)) out.adds(g); }
+            else if (prev_was_day_num || next_tok_is_day_num(p + run)) { WCHAR g[80]; if (tt_nls_info(loc, 0x10000000 | (0x38 + st.wMonth - 1), g, 80)) out.adds(g); }
             else out.adds(tt_nls_month(loc, st.wMonth - 1, false));
+            prev_was_day_num = false;
         } else if (date && c == 'y') {
             if (run == 1) out.num(st.wYear % 100, 1); else if (run == 2) out.num(st.wYear % 100, 2); else out.num(st.wYear, 4);
-        } else if (date && c == 'g') out.add("A.D.");
+            prev_was_day_num = false;
+        } else if (date && c == 'g') { out.add("A.D."); prev_was_day_num = false; }
         else if (!date && (c == 'h' || c == 'H')) { int h = c == 'h' ? (st.wHour % 12 ? st.wHour % 12 : 12) : st.wHour; out.num(h, run >= 2 ? 2 : 1); }
         else if (!date && c == 'm') out.num(st.wMinute, run >= 2 ? 2 : 1);
         else if (!date && c == 's') out.num(st.wSecond, run >= 2 ? 2 : 1);
@@ -3182,17 +3189,38 @@ static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
     if (!fmt) fmt = tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
     WCHAR trimmed[256];
     if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
-        /* flags trim the picture: drop the element and the separator before it */
-        size_t o = 0;
-        for (const WCHAR *p = fmt; *p && o < 255; p++) {
-            if (*p == '\'') { do trimmed[o++] = *p++; while (*p && *p != '\'' && o < 254); if (*p) trimmed[o++] = *p; else break; continue; }
-            bool drop = ((flags & 0x1) && (*p == 'm' || *p == 's')) || ((flags & 0x2) && *p == 's') || ((flags & 0x4) && *p == 't');
-            if (drop) {
-                while (o && trimmed[o - 1] != 'h' && trimmed[o - 1] != 'H' && trimmed[o - 1] != 'm' && trimmed[o - 1] != 's' && trimmed[o - 1] != 't' && trimmed[o - 1] != '\'') o--;
+        auto is_tspec = [](WCHAR c) { return c == 'h' || c == 'H' || c == 'm' || c == 's' || c == 't'; };
+        /* flags trim the picture: drop the element, any preceding separator/literal back to the last kept specifier,
+         * and any immediately following non-space separator characters before the next specifier */
+        size_t o = 0, last_spec_end = 0;
+        for (const WCHAR *p = fmt; *p && o < 255; ) {
+            if (*p == '\'') {
+                trimmed[o++] = *p++;
+                while (*p && o < 254) {
+                    WCHAR c = *p++;
+                    trimmed[o++] = c;
+                    if (c == '\'') {
+                        if (*p == '\'' && o < 254) { trimmed[o++] = *p++; continue; }
+                        break;
+                    }
+                }
                 continue;
             }
-            /* a marker or separator right after a dropped element at the start */
-            trimmed[o++] = (flags & 0x8) && *p == 'h' ? 'H' : *p;
+            WCHAR c = *p;
+            bool drop = ((flags & 0x1) && (c == 'm' || c == 's')) || ((flags & 0x2) && c == 's') || ((flags & 0x4) && c == 't');
+            if (drop) {
+                o = last_spec_end;
+                while (*p == c) p++;
+                while (*p && !is_tspec(*p) && *p != ' ' && *p != '\'') p++;
+                continue;
+            }
+            if (is_tspec(c)) {
+                WCHAR outc = (flags & 0x8) && c == 'h' ? 'H' : c;
+                while (*p == c && o < 255) { trimmed[o++] = outc; p++; }
+                last_spec_end = o;
+            } else {
+                trimmed[o++] = *p++;
+            }
         }
         while (o && (trimmed[o - 1] == ' ' || trimmed[o - 1] == ':')) o--;
         size_t start = 0; while (start < o && trimmed[start] == ' ') start++;
@@ -3217,20 +3245,49 @@ static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEM
     if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     return time_format(tt_nls_from_name_any(loc), flags, t, fmt, buf, len);
 }
+static int fmt_wide_to_cp(unsigned cp, const WCHAR *w, int wn, char *buf, int len)
+{
+    int an = tt_utf16_to_mb(cp, w, wn, nullptr, 0);
+    if (an <= 0) return 0;
+    if (!len) return an;
+    if (!buf || len < an) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    return tt_utf16_to_mb(cp, w, wn, buf, len);
+}
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
-    int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
-    return n ? wide_to_ansi(w, n - 1, buf, len, true) : 0;
+    const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
+    if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
+    unsigned cp = tt_nls_ansi_cp(loc, flags);
+    WCHAR wf[512], w[512];
+    const WCHAR *fp = nullptr;
+    if (fmt) {
+        int fn = tt_mb_to_utf16(cp, fmt, -1, wf, 512);
+        if (fn <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+        fp = wf;
+    }
+    int n = date_format(loc, flags, d, fp, w, 512);
+    return n ? fmt_wide_to_cp(cp, w, n, buf, len) : 0;
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
-    int n = tt_GetTimeFormatW(lcid, flags, t, f, w, 512); free(f);
-    return n ? wide_to_ansi(w, n - 1, buf, len, true) : 0;
+    if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    const tt_nls_locale *loc = tt_nls_from_lcid(lcid);
+    if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
+    unsigned cp = tt_nls_ansi_cp(loc, flags);
+    WCHAR wf[512], w[512];
+    const WCHAR *fp = nullptr;
+    if (fmt) {
+        int fn = tt_mb_to_utf16(cp, fmt, -1, wf, 512);
+        if (fn <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+        fp = wf;
+    }
+    int n = time_format(loc, flags, t, fp, w, 512);
+    return n ? fmt_wide_to_cp(cp, w, n, buf, len) : 0;
 }
 
 /* ------------------------------------------------------------------ time-zone conversion */

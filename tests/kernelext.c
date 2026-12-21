@@ -3381,7 +3381,8 @@ static void test_apiset_quirks_wer(void)
     CHECK(impl && quirk && reg && unreg);
     if (!impl || !quirk || !reg || !unreg) return;
     CHECK(impl("api-ms-win-core-synch-l1-2-0"));
-    CHECK(impl("API-MS-WIN-CORE-FILE-L1-1-0.dll"));
+    CHECK(impl("API-MS-WIN-CORE-FILE-L1-1-0"));
+    CHECK(!impl("API-MS-WIN-CORE-FILE-L1-1-0.dll"));                  /* Win11 26100: rejects .dll suffix */
     CHECK(impl("ext-ms-win-ntuser-window-l1-1-0"));                  /* user32 hosts it */
     CHECK(!impl("ext-ms-win-dx-d3dkmt-dxcore-l1-1-0") || 1);           /* (its group decides) */
     CHECK(impl("ext-ms-win-wer-reporting-l1-1-0"));                  /* wer.dll hosts it on Win10 22H2 */
@@ -5762,23 +5763,24 @@ static void test_geo(void)
     SetLastError(0xdead);
     CHECK(!SetUserGeoID(344) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(SetUserGeoID(21) && GetUserGeoID(GEOCLASS_NATION) == 21 && pName(w, 64) == 3 && !wcscmp(w, L"BE"));
+    /* Win11 26100: setting a GEOCLASS_REGION updates Region only and preserves Name/Nation. */
     CHECK(SetUserGeoID(47610) && GetUserGeoID(GEOCLASS_REGION) == 47610 && GetUserGeoID(GEOCLASS_NATION) == 21
-          && pName(w, 64) == 4 && !wcscmp(w, L"039"));                                       /* a region: its UN number */
+          && pName(w, 64) == 3 && !wcscmp(w, L"BE"));
     SetLastError(0xdead);
     CHECK(!pSetName(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdead);
     CHECK(!pSetName(L"QQ") && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(pSetName(L"Xx") && GetUserGeoID(GEOCLASS_REGION) == 39070 && pName(w, 64) == 4 && !wcscmp(w, L"001"));
+    CHECK(pSetName(L"Xx") && GetUserGeoID(GEOCLASS_REGION) == 39070 && pName(w, 64) == 3 && !wcscmp(w, L"BE"));
     CHECK(pSetName(L"ca") && GetUserGeoID(GEOCLASS_NATION) == 39 && pName(w, 64) == 3 && !wcscmp(w, L"CA"));
     SetLastError(0xdead);
     CHECK(pName(w, 2) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     SetLastError(0xdead);
     CHECK(pName(NULL, 1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(SetUserGeoID(94) && pName(w, 64) == 3 && !wcscmp(w, L"DE"));
-    /* without the stored values: the nation of the user locale, "DE" */
+    /* without stored Name/Nation: Win11 26100 GetUserDefaultGeoName returns "001" while GetUserGeoID falls back to locale */
     CHECK(!RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\Geo", L"Name"));
     CHECK(!RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\Geo", L"Nation"));
-    CHECK(GetUserGeoID(GEOCLASS_NATION) == 94 && pName(w, 64) == 3 && !wcscmp(w, L"DE"));
+    CHECK(GetUserGeoID(GEOCLASS_NATION) == 94 && pName(w, 64) == 4 && !wcscmp(w, L"001"));
     CHECK(SetUserGeoID(94));
     /* friendly names in the display language */
     CHECK(GetGeoInfoW(94, GEO_FRIENDLYNAME, w, 64, 0) == 8 && !wcscmp(w, L"Germany"));

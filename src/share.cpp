@@ -857,6 +857,26 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *c
 
 /* images the loader mapped (the process' EXE and its DLLs): held until FreeLibrary unloads them */
 namespace { struct image_hold { const void *key; entry *e; }; std::vector<image_hold> images; }
+bool tt_share_image_can_map(const char *path)
+{
+    struct stat st;
+    if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) return true;
+    entry *e = attach(st.st_dev, st.st_ino);
+    if (!e) return true;
+    bool ok = !conflict(e, 1 /* read/exec */, 2 /* deny write */);
+    release(e);
+    return ok;
+}
+const void *tt_share_image_by_inode(const char *path)
+{
+    struct stat st;
+    if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) return nullptr;
+    tt::ScopedRdLock rl(share_rwlock);
+    for (const auto &h : images) {
+        if (h.e && h.e->dev == st.st_dev && h.e->ino == st.st_ino) return h.key;
+    }
+    return nullptr;
+}
 void tt_share_image_add(const void *key, const char *path)
 {
     struct stat st;

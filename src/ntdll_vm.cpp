@@ -896,15 +896,37 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             if (e == ERROR_ALREADY_EXISTS) return finish(ST_OBJECT_NAME_COLLISION);
             if (!in.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
-            char mz[2] = {};
+            uint8_t dos[0x40] = {};
             size_t got = 0;
-            while (got < 2) {
-                ssize_t r = pread(f->u.file.fd, mz + got, 2 - got, (off_t)got);
+            while (got < sizeof dos) {
+                ssize_t r = pread(f->u.file.fd, dos + got, sizeof dos - got, (off_t)got);
                 if (r < 0) { if (errno == EINTR) continue; break; }
                 if (r == 0) break;
                 got += (size_t)r;
             }
-            return finish(got == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ);
+            if (got < 2 || dos[0] != 'M' || dos[1] != 'Z') return finish(ST_INVALID_IMAGE_NOT_MZ);
+            if (got < sizeof dos) return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
+            uint32_t lfanew = 0;
+            memcpy(&lfanew, dos + 0x3C, 4);
+            uint8_t sig[0x40] = {};
+            size_t sgot = 0;
+            if (lfanew <= (uint32_t)INT32_MAX) {
+                while (sgot < sizeof sig) {
+                    ssize_t r = pread(f->u.file.fd, sig + sgot, sizeof sig - sgot, (off_t)lfanew + (off_t)sgot);
+                    if (r < 0) { if (errno == EINTR) continue; break; }
+                    if (r == 0) break;
+                    sgot += (size_t)r;
+                }
+            }
+            if (sgot >= 2 && sig[0] == 'N' && sig[1] == 'E') {
+                uint8_t exetyp = sgot > 0x36 ? sig[0x36] : 0;
+                if (exetyp == 2) return finish((NTSTATUS)0xC0000130 /* STATUS_INVALID_IMAGE_WIN_16 */);
+                if (exetyp == 5) return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
+                return finish((NTSTATUS)0xC000011B /* STATUS_INVALID_IMAGE_NE_FORMAT */);
+            }
+            if (sgot < 4 || memcmp(sig, "PE\0\0", 4) != 0)
+                return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
+            return finish(ST_INVALID_IMAGE_FORMAT);
         }
         bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
         if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return finish(ST_OBJECT_NAME_COLLISION); }

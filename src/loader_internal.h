@@ -123,6 +123,7 @@ static inline tt_module *find_live_module_by_name_locked(const char *name)
     size_t wl = strlen(want);
     TT_FOR_EACH_MODULE(m) {
         if (module_dying(m) || (tt_module_ldr_flags(m) & LDRP_REDIRECTED)) continue;
+        if (m->builtin && !m->pinned && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
         if (strncmp(m->name, want, wl)) continue;
         if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
     }
@@ -134,6 +135,9 @@ extern bool tt_mscoree_present(void);
 extern bool tt_amd_gpu_installed(void);
 extern bool tt_gameinput_present(void);
 extern void tt_share_image_add(const void *key, const char *path);
+extern bool tt_share_image_can_map(const char *path);
+extern const void *tt_share_image_by_inode(const char *path);
+extern __thread bool tt_fwd_loop_err;
 extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked);
 
 namespace tt_loader {

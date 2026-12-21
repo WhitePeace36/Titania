@@ -3364,7 +3364,8 @@ int main(int argc, char **argv)
         FILETIME ft, back; WORD d = 0, t = 0; SYSTEMTIME st = { 2021, 7, 0, 15, 13, 45, 31, 0 };
         SystemTimeToFileTime(&st, &ft);
         CHECK(!pFileTimeToDosDateTime(&ft, NULL, &t) && GetLastError() == ERROR_INVALID_PARAMETER);
-        CHECK(pFileTimeToDosDateTime(&ft, &d, &t) && d == ((41 << 9) | (7 << 5) | 15) && t == ((13 << 11) | (45 << 5) | 15));
+        /* Win11 10.0.26100 rounds odd seconds UP to the next even second (31s -> 32s = 16). */
+        CHECK(pFileTimeToDosDateTime(&ft, &d, &t) && d == ((41 << 9) | (7 << 5) | 15) && t == ((13 << 11) | (45 << 5) | 16));
         SYSTEMTIME old = { 1979, 12, 0, 31, 0, 0, 0, 0 }; FILETIME oft; SystemTimeToFileTime(&old, &oft);
         SetLastError(0);
         CHECK(!pFileTimeToDosDateTime(&oft, &d, &t) && GetLastError() == ERROR_INVALID_PARAMETER);    /* before 1980 */

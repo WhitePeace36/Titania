@@ -260,6 +260,67 @@ static void make_ustr(UNICODE_STRING *u, const WCHAR *w)
     u->Buffer = (WCHAR *)w; u->Length = (USHORT)(n * 2); u->MaximumLength = (USHORT)(n * 2 + 2);
 }
 
+static RTL_BALANCED_NODE *ldr_addr_root;
+static inline RTL_BALANCED_NODE *ldr_node_parent(const RTL_BALANCED_NODE *n)
+{
+    return (RTL_BALANCED_NODE *)(n->ParentValue & ~(ULONG_PTR)3);
+}
+static inline void ldr_node_set_parent(RTL_BALANCED_NODE *n, RTL_BALANCED_NODE *p)
+{
+    n->ParentValue = (ULONG_PTR)p;
+}
+static inline LDR_DATA_TABLE_ENTRY *ldr_entry_of(RTL_BALANCED_NODE *n)
+{
+    return (LDR_DATA_TABLE_ENTRY *)((uint8_t *)n - offsetof(LDR_DATA_TABLE_ENTRY, BaseAddressIndexNode));
+}
+static void ldr_addr_insert(LDR_DATA_TABLE_ENTRY *e)
+{
+    RTL_BALANCED_NODE *n = &e->BaseAddressIndexNode;
+    n->Left = n->Right = nullptr;
+    n->ParentValue = 0;
+    if (!ldr_addr_root) { ldr_addr_root = n; return; }
+    RTL_BALANCED_NODE *cur = ldr_addr_root, *parent = nullptr;
+    uintptr_t key = (uintptr_t)e->DllBase;
+    bool left = false;
+    while (cur) {
+        parent = cur;
+        uintptr_t ck = (uintptr_t)ldr_entry_of(cur)->DllBase;
+        if (key < ck) { cur = cur->Left; left = true; }
+        else          { cur = cur->Right; left = false; }
+    }
+    ldr_node_set_parent(n, parent);
+    if (left) parent->Left = n; else parent->Right = n;
+}
+static void ldr_addr_remove(LDR_DATA_TABLE_ENTRY *e)
+{
+    RTL_BALANCED_NODE *n = &e->BaseAddressIndexNode;
+    if (!ldr_addr_root) return;
+    if (n != ldr_addr_root && !ldr_node_parent(n)) return;
+    auto transplant = [](RTL_BALANCED_NODE *u, RTL_BALANCED_NODE *v) {
+        RTL_BALANCED_NODE *up = ldr_node_parent(u);
+        if (!up) ldr_addr_root = v;
+        else if (u == up->Left) up->Left = v;
+        else up->Right = v;
+        if (v) ldr_node_set_parent(v, up);
+    };
+    if (!n->Left) transplant(n, n->Right);
+    else if (!n->Right) transplant(n, n->Left);
+    else {
+        RTL_BALANCED_NODE *s = n->Right;
+        while (s->Left) s = s->Left;
+        if (ldr_node_parent(s) != n) {
+            transplant(s, s->Right);
+            s->Right = n->Right;
+            if (s->Right) ldr_node_set_parent(s->Right, s);
+        }
+        transplant(n, s);
+        s->Left = n->Left;
+        if (s->Left) ldr_node_set_parent(s->Left, s);
+    }
+    n->Left = n->Right = nullptr;
+    n->ParentValue = 0;
+}
+
 static void module_link(tt_module *m)
 {
     m->next = NULL;
@@ -309,6 +370,7 @@ static void module_link(tt_module *m)
     list_append(&ldr_hash_table[e->BaseNameHashValue & 31u], &e->HashLinks);
     list_append(&ldr_data->InLoadOrderModuleList, &e->InLoadOrderLinks);
     list_append(&ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
+    ldr_addr_insert(e);
     m->ldr = e;
     tt_module_sync_loadcount(m);
 }
@@ -339,6 +401,7 @@ void tt_loader::module_unlink(tt_module *m)
 {
     for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { __atomic_store_n(pp, m->next, __ATOMIC_RELEASE); modtab_update(m, false); break; }
     if (m->ldr) {
+        ldr_addr_remove(m->ldr);
         LIST_ENTRY *ls[5] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks, &m->ldr->InInitializationOrderLinks,
                               &m->ldr->HashLinks, &m->ldr->NodeModuleLink };
         for (LIST_ENTRY *e : ls) list_unlink(e);
@@ -5181,10 +5244,32 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
+/* Win11 KnownDLLs: resolved from system32 regardless of LOAD_LIBRARY_SEARCH_* flags. */
+static bool is_known_dll(const char *lname)
+{
+    static const char *const known[] = {
+        "advapi32", "bcrypt", "cfgmgr32", "clbcatq", "combase", "comctl32", "comdlg32", "crypt32",
+        "difxapi", "gdi32", "gdiplus", "imagehlp", "imm32", "kernel32", "kernelbase", "msctf",
+        "msvcrt", "ncrypt", "normaliz", "nsi", "ntdll", "ntmarta", "ole32", "oleaut32", "profapi",
+        "psapi", "rpcrt4", "sechost", "setupapi", "shcore", "shell32", "shlwapi", "ucrtbase",
+        "user32", "win32u", "wldap32", "ws2_32",
+    };
+    for (const char *k : known) if (!strcmp(lname, k)) return true;
+    return false;
+}
+
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
+    /* Strip trailing ASCII spaces from DLL names (Win11: LoadLibraryA("kernel32   ") loads kernel32.dll). */
+    std::string trimmed_name;
+    size_t nlen = strlen(name);
+    if (nlen && name[nlen - 1] == ' ') {
+        while (nlen && name[nlen - 1] == ' ') nlen--;
+        trimmed_name.assign(name, nlen);
+        name = trimmed_name.c_str();
+    }
     /* LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES (1) and REQUIRE_SIGNED_TARGET (0x80): this DLL only, not the DLLs it
      * imports (the caller, u8_LoadLibrary, restores load_flags) */
     const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80;
@@ -5206,8 +5291,21 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
+    DWORD eff_lf = load_flags & 0x1f00;
+    if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
+    if (eff_lf & 0x1000) eff_lf |= 0xe00;
+    bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || is_known_dll(lname);
     bool only_builtin = false;
-    if (is_builtin_only(lname)) only_builtin = true;
+    if (is_builtin_only(lname)) {
+        if (by_path && !strcmp(lname, "psapi")) {
+            char *up = dll_unix_path(name);
+            bool local_real = up && !in_system_dir(up) && access(up, R_OK) == 0;
+            free(up);
+            if (!local_real) only_builtin = true;
+        } else if (by_path || allow_sys_builtin) {
+            only_builtin = true;
+        }
+    }
     char ovr = only_builtin ? 0 : dll_override(lname);
     /* =b: the builtin without a search, except AGS, whose builtin needs the game's file to know its interface version
      * (bug: amd_ags_x64=b, Proton's habit, made a 5.0-5.4.0 game run on the 5.4.1 layouts); the builtin wins below */
@@ -5250,8 +5348,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             if (have_file) {
                 if (char *rp = realpath(path, NULL)) {
                     tt_module *o = module_by_file(rp);
+                    if (!o) {
+                        if (const void *ib = ::tt_share_image_by_inode(rp))
+                            o = tt::find_module_by_addr_locked(ib);
+                    }
                     free(rp);
-                    if (o) { o->refcount++; tt_module_sync_loadcount(o); if (!keep_locked || o->builtin) pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -5324,10 +5426,14 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         }
     }
     if (have_file) {
-        if (char *rp = realpath(path, NULL)) {   /* this file is loaded already (under any name) */
+        if (char *rp = realpath(path, NULL)) {   /* this file is loaded already (under any name or hardlink/8.3 alias) */
             tt_module *o = module_by_file(rp);
+            if (!o) {
+                if (const void *ib = ::tt_share_image_by_inode(rp))
+                    o = tt::find_module_by_addr_locked(ib);
+            }
             free(rp);
-            if (o) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); if (!keep_locked || o->builtin) pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -5352,6 +5458,25 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
         free(stands_for);
+        if (m && by_path && !sxs_redirect && !stands_for && name[0] != '/') {
+            /* Preserve caller's 8.3 short name or hardlink name in FullDllName (Win11 GetModuleFileName parity). */
+            WCHAR *wn = tt_u2w(name, -1);
+            if (wn) {
+                typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+                auto gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+                WCHAR full[1024];
+                DWORD fn = gfpn ? gfpn(wn, 1024, full, nullptr) : 0;
+                if (fn > 0 && fn < 1024) {
+                    WCHAR *nw = (WCHAR *)tt_heap_alloc((fn + 1) * sizeof(WCHAR), false);
+                    if (nw) {
+                        memcpy(nw, full, (fn + 1) * sizeof(WCHAR));
+                        tt_heap_free(m->win_path);
+                        m->win_path = nw;
+                    }
+                }
+                free(wn);
+            }
+        }
         if (m) {
             /* a program file loaded as a library: as on Windows, decided once here from the header as mapped (a DLL may
              * wipe its header later, review 76 F1), its entry point is not the program's start (bug: LoadLibrary ran the
@@ -5410,12 +5535,37 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                 module_free(m);
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
+            /* Initialize MSVC /GS SecurityCookie from IMAGE_LOAD_CONFIG_DIRECTORY before sections become read-only. */
+            if (!no_resolve) {
+                const IMAGE_DATA_DIRECTORY *lcd = pe_dir(m->base, 10 /* IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG */);
+                constexpr size_t lc_off = TT_64 ? 0x58u : 0x3Cu;
+                if (lcd && lcd->VirtualAddress && lcd->Size >= lc_off + sizeof(uintptr_t) &&
+                    lcd->VirtualAddress <= m->size && lc_off + sizeof(uintptr_t) <= m->size - lcd->VirtualAddress) {
+                    uint32_t lc_sz = 0;
+                    memcpy(&lc_sz, m->base + lcd->VirtualAddress, 4);
+                    if (lc_sz >= lc_off + sizeof(uintptr_t)) {
+                        uintptr_t cva = 0;
+                        memcpy(&cva, m->base + lcd->VirtualAddress + lc_off, sizeof cva);
+                        uintptr_t b = (uintptr_t)m->base;
+                        if (cva >= b && cva - b <= m->size - sizeof(uintptr_t)) {
+                            uintptr_t cur = 0;
+                            memcpy(&cur, (const void *)cva, sizeof cur);
+                            constexpr uintptr_t def_cookie = TT_64 ? (uintptr_t)0x00002B992DDFA232ULL : (uintptr_t)0xBB40E64Eu;
+                            if (cur == def_cookie) {
+                                uintptr_t fresh = def_cookie ^ b ^ (uintptr_t)getpid() ^ ((uintptr_t)clock() << 12) ^ 0x5A3C9E17u;
+                                if (fresh == def_cookie || !fresh) fresh = def_cookie ^ 0x12345678u;
+                                memcpy((void *)cva, &fresh, sizeof fresh);
+                            }
+                        }
+                    }
+                }
+            }
             protect_sections(m);
             if (!m->initialized && m->ldr && m->ldr->DdagNode)
                 __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
-            notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (!no_resolve) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
-    } else if ((builtin_group(lname) && ovr != 'n') || only_builtin) {
+    } else if (((builtin_group(lname) && ovr != 'n') && (by_path || allow_sys_builtin)) || only_builtin) {
         if ((m = builtin_by_lname(lname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {
             m = builtin_module(lname, ags_file);
@@ -5514,9 +5664,10 @@ struct FwdAttachGuard {
 /* the module a chain of forwarders started at (a -> b.f -> c.g): it holds every target of the chain, b holds no
  * reference to c (Windows: freeing a unloads a, then c, then b; bug: b held c, so c went last) */
 static __thread tt_module *fwd_owner;
+__thread bool tt_fwd_loop_err;
 static void *resolve_forwarder_target(tt_module *m, const char *dll, const char *name, WORD ordinal, int depth)
 {
-    if (depth > 8) return NULL;
+    if (depth >= 32) { tt_fwd_loop_err = true; return NULL; }
     tt_module *const owner = depth && fwd_owner ? fwd_owner : m;
     char apiset_lname[128];
     base_name_lower(dll, apiset_lname, sizeof apiset_lname, true);
@@ -5560,7 +5711,8 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 {
     char dll[260]; const char *dot = strrchr(fwd, '.');
-    if (!dot || dot == fwd || depth > 8) return NULL;
+    if (!dot || dot == fwd) return NULL;
+    if (depth >= 32) { tt_fwd_loop_err = true; return NULL; }
     size_t dlen = (size_t)(dot - fwd);
     if (dlen >= sizeof dll - 5) return NULL;
     memcpy(dll, fwd, dlen);
@@ -7272,6 +7424,7 @@ static bool is_ntdll_only(const char *name)
 }
 void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 {
+    tt_fwd_loop_err = false;
     if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && (is_kernelbase_only(name) || is_ntdll_only(name))) return NULL;
     if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
     FwdAttachGuard fwd_guard;
@@ -7570,7 +7723,7 @@ bool tt_loader::tls_register(tt_module *m)
     if (slot >= tls_module_count) tls_module_count = slot + 1;
     m->tls_index = slot;
     dyn_tls_modules[m->tls_index] = m;
-    if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)m->tls_index, __ATOMIC_RELEASE);
+    if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0xFFFFu, __ATOMIC_RELEASE);
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
     /* Existing threads need a block for this module too. Never call tt_heap_alloc/tt_heap_free/STL alloc
      * while holding tt_threads_lock: LFH slab rehash can call munmap(), whose debug guard touches tt_threads_lock. */
@@ -8330,6 +8483,7 @@ tt_module *tt_load_exe(const char *unix_path)
     protect_sections(m);
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
+    { extern void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor); tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion); }
     { extern void tt_console_init_peb(void); tt_console_init_peb(); }
     return m;
 }

@@ -63,6 +63,7 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
         if (n < 0 || !tt_pe_parse(hdr.data(), (size_t)n, &pe, true)) return false;
     }
     l->pe64 = pe.is_pe64;
+    if (pe.is_pe64 ? (pe.machine != 0x8664u && pe.machine != 0xAA64u) : (pe.machine != 0x014Cu)) return false;
     l->align = pe.section_align;
     l->image_size = pe.size_of_image;
     l->headers = pe.size_of_headers;
@@ -70,14 +71,29 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
     if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
     return true;
 }
-int section_prot_of(uint32_t ch)
+/* Returns bitmask: bit0=R, bit1=W, bit2=X */
+uint8_t section_rwx_of(uint32_t ch)
 {
-    int p = (ch & 0x40000000) ? PROT_READ : 0;
-    if (ch & 0x80000000) p |= PROT_READ | PROT_WRITE;   /* copy-on-write: a private copy */
-    if (ch & 0x20000000) p |= PROT_READ | PROT_EXEC;
+    uint8_t m = 0;
+    if (ch & 0x40000000u) m |= 1u;
+    if (ch & 0x80000000u) m |= 2u;
+    if (ch & 0x20000000u) m |= 4u;
+    return m;
+}
+int linux_prot_of_rwx(uint8_t m)
+{
+    int p = 0;
+    if (m & 1u) p |= PROT_READ;
+    if (m & 2u) p |= PROT_READ | PROT_WRITE;
+    if (m & 4u) p |= PROT_READ | PROT_EXEC;
     return p;
 }
-DWORD win_prot_of(int p) { return (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x80 : 0x20) : (p & PROT_WRITE) ? 0x08 : p ? 0x02 : 0x01; }
+DWORD win_prot_of_rwx(uint8_t m)
+{
+    if (m & 4u) return (m & 2u) ? 0x80 : ((m & 1u) ? 0x20 : 0x10);
+    if (m & 2u) return 0x08;
+    return (m & 1u) ? 0x02 : 0x01;
+}
 struct image_view { uint8_t *base; size_t size; };
 std::vector<image_view> image_views;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -189,16 +205,17 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         mprotect(base, view_sz, PROT_READ);
         tt_memory_register_flags(base, view_sz, 0x02, 0x1000000 /* MEM_IMAGE */, base, 8);
         size_t v_lo = (size_t)off, v_hi = v_lo + view_sz;
-        auto apply_slice = [&](size_t s_lo, size_t s_hi, int p) {
+        auto apply_slice = [&](size_t s_lo, size_t s_hi, uint8_t m) {
             size_t a = std::max(s_lo, v_lo), b = std::min(s_hi, v_hi);
             if (b <= a) return;
-            if (no_exec) p &= ~PROT_EXEC;
-            mprotect(base + (a - v_lo), b - a, p ? p : PROT_NONE);
-            tt_memory_register_flags(base + (a - v_lo), b - a, win_prot_of(p), 0x1000000, base, 8);
+            if (no_exec) m &= ~4u;
+            int lp = linux_prot_of_rwx(m);
+            mprotect(base + (a - v_lo), b - a, lp ? lp : PROT_NONE);
+            tt_memory_register_flags(base + (a - v_lo), b - a, win_prot_of_rwx(m), 0x1000000, base, 8);
         };
         size_t hsize = ((size_t)l.headers + 0xFFF) & ~(size_t)0xFFF;
         if (!hsize) hsize = 0x1000;
-        apply_slice(0, std::min(hsize, img_size), PROT_READ);
+        apply_slice(0, std::min(hsize, img_size), 1u);
         const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, ch;
@@ -206,7 +223,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
             size_t len = ((size_t)(vsize ? vsize : rsize) + 0xFFF) & ~(size_t)0xFFF;
             if (va & 0xFFF || va >= img_size || !len) continue;
             if (len > img_size - va) len = img_size - va;
-            apply_slice(va, va + len, section_prot_of(ch));
+            apply_slice(va, va + len, section_rwx_of(ch));
         }
     }
     tt::ScopedLock lk(image_views_lock);
@@ -465,13 +482,13 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
             DWORD err = 0;
             char *pn = tt_pns_translate(name, &err);
             if (err) { close(ifd); tt_set_last_error(err); return NULL; }
-            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : l.image_size, prot, sa, access, from_cfm, raw_access);
+            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : img_aligned, prot, sa, access, from_cfm, raw_access);
             close(ifd);
             return h;
         }
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
         if (!o) { close(ifd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        o->u.mapping.fd = ifd; o->u.mapping.size = req_sz ? req_sz : l.image_size; o->u.mapping.prot = prot;
+        o->u.mapping.fd = ifd; o->u.mapping.size = req_sz ? req_sz : img_aligned; o->u.mapping.prot = prot;
         file_map_track(o, ifd, prot);
         tt_object_created(o, sa);
         tt_set_last_error(0);

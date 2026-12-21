@@ -5826,13 +5826,6 @@ static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
                 unsigned start = (c == 0) ? 1u : 0u;
                 for (unsigned j = start; j < sz; j++) {
                     if (!ch->callbacks[j].callback) {
-                        pthread_mutex_lock(&fls_list_lock);
-                        for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
-                            TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
-                            void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
-                            if (dc && dc[j + 1]) __atomic_store_n(&dc[j + 1], (void *)NULL, __ATOMIC_RELEASE);
-                        }
-                        pthread_mutex_unlock(&fls_list_lock);
                         ch->callbacks[j].unknown = NULL;
                         __atomic_store_n(&ch->callbacks[j].callback, cb ? (void *)cb : (void *)~(ULONG_PTR)0, __ATOMIC_RELEASE);
                         ch->count++;
@@ -5906,21 +5899,15 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
 }
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
-    if (__builtin_expect(!i || i >= FLS_MAX, 0)) {
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!i || i > hi || !d, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
     unsigned in_c = 0;
     unsigned c = fls_chunk_of(i, &in_c);
-    FLS_INFO_CHUNK_ *ch = __atomic_load_n(&g_fls_data.fls_callback_chunks[c], __ATOMIC_ACQUIRE);
-    void *cb = ch ? __atomic_load_n(&ch->callbacks[in_c].callback, __ATOMIC_ACQUIRE) : NULL;
-    if (__builtin_expect(!cb || cb == (void *)FLS_CB_FREEING_, 0)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
-    TEB_FLS_DATA_ *d = fls_cur_get();
     tt_set_last_error(0);
-    if (__builtin_expect(!d, 0)) return NULL;
     void **dc = d->fls_data_chunks[c];
     return dc ? dc[in_c + 1] : NULL;
 }
@@ -5928,7 +5915,8 @@ static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 {
     TEB_FLS_DATA_ *d = fls_cur_get();
-    if (__builtin_expect(!i || i >= FLS_MAX || !d, 0)) return NULL;
+    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!i || i > hi || !d, 0)) return NULL;
     unsigned in_c = 0;
     unsigned c = fls_chunk_of(i, &in_c);
     void **dc = d->fls_data_chunks[c];
@@ -5936,18 +5924,13 @@ static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 }
 static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    if (__builtin_expect(!i || i >= FLS_MAX, 0)) {
+    DWORD hi = __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!i || i > hi, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     unsigned in_c = 0;
     unsigned c = fls_chunk_of(i, &in_c);
-    FLS_INFO_CHUNK_ *ch = __atomic_load_n(&g_fls_data.fls_callback_chunks[c], __ATOMIC_ACQUIRE);
-    void *cb = ch ? __atomic_load_n(&ch->callbacks[in_c].callback, __ATOMIC_ACQUIRE) : NULL;
-    if (__builtin_expect(!cb || cb == (void *)FLS_CB_FREEING_, 0)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     TEB_FLS_DATA_ *d = fls_cur_get();
     if (__builtin_expect(!d, 0)) {
         d = ms_fls_block_new();

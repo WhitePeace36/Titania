@@ -3103,6 +3103,7 @@ run "wave_1412_preexist_fixes (Wave 1412: ProcessExecuteFlags 0x9, OleCreateLink
 run "wave_1415_conf_user32 (Wave 1415: Win11 26100 user32/win32u/comctl32 conformance burn-down)" "WAVE_1415_CONF_USER32 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1415_conf_user32.exe
 run "wave_1414_conf_nt_psapi (Wave 1414: Win11 26100 Wine conformance burn-down — ntdll, psapi, sxs, dbghelp)" "WAVE_1414_CONF_NT_PSAPI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1414_conf_nt_psapi.exe
 run "wave_1416_conf_user32_dinput (Wave 1416: Win11 26100 user32 + dinput conformance burn-down Pass 2)" "WAVE_1416_CONF_USER32_DINPUT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1416_conf_user32_dinput.exe
+run "wave_1417_conf_kernel32 (Wave 1417: Win11 26100 Wine conformance burn-down — kernel32)" "WAVE_1417_CONF_KERNEL32 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1417_conf_kernel32.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

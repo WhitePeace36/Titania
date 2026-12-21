@@ -1496,6 +1496,25 @@ bool tt_console_buffer_mode(HANDLE h, DWORD *get_mode, const DWORD *set_mode)
     if (get_mode) *get_mode = out;
     return true;
 }
+bool tt_console_input_mode_io(DWORD *get, const DWORD *set)
+{
+    tt_console_sess *s = tt_console_sess_current();
+    if (!s || !s->shm) { if (s) tt_console_sess_release(s); return false; }
+    if (get) *get = __atomic_load_n(&s->shm->in_mode, __ATOMIC_ACQUIRE);
+    if (set) __atomic_store_n(&s->shm->in_mode, *set, __ATOMIC_RELEASE);
+    tt_console_sess_release(s);
+    return true;
+}
+bool tt_console_cp_io(bool output, UINT *get, const UINT *set)
+{
+    tt_console_sess *s = tt_console_sess_current();
+    if (!s || !s->shm) { if (s) tt_console_sess_release(s); return false; }
+    uint32_t *slot = output ? &s->shm->out_cp : &s->shm->in_cp;
+    if (get) *get = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (set) __atomic_store_n(slot, *set, __ATOMIC_RELEASE);
+    tt_console_sess_release(s);
+    return true;
+}
 
 /* ---- shared console session & ConDrv helpers ---- */
 void tt_console_sess_release(tt_console_sess *s)

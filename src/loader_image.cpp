@@ -5,22 +5,6 @@ extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 
 /* ------------------------------------------------------------------ PE mapping */
 
-static int section_prot(DWORD ch)
-{
-    int p = 0;
-    if (ch & SCN_MEM_READ) p |= PROT_READ;
-    if (ch & SCN_MEM_WRITE) p |= PROT_READ | PROT_WRITE;
-    if (ch & SCN_MEM_EXECUTE) p |= PROT_READ | PROT_EXEC;
-    return p ? p : PROT_READ;
-}
-
-static DWORD prot_to_win(int p)
-{
-    if (p & PROT_EXEC) return (p & PROT_WRITE) ? 0x40 : 0x20;
-    if (p & PROT_WRITE) return 0x04;
-    return p ? 0x02 : 0x01;
-}
-
 bool tt_loader::export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd)
 {
     if (!rva_in(size, dd->VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) return false;
@@ -554,6 +538,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
+    if (!::tt_share_image_can_map(path)) { close(fd); *err = 32 /* ERROR_SHARING_VIOLATION */; return NULL; }
     struct stat st; fstat(fd, &st);
     /* only the headers and the sections' raw data are mapped, not data appended after them (an installer's
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
@@ -657,30 +642,47 @@ void tt_loader::protect_sections(tt_module *m)
     IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
     size_t npages = (m->size + 0xFFFul) >> 12;
-    std::vector<uint8_t> pp(npages, 0);   /* OR-ed PROT_* per page so sub-page SectionAlignment images stay valid */
+    /* per-page mask: bit0=R, bit1=W, bit2=X, bit3=touched by header/section (0=unmapped gap -> READONLY) */
+    std::vector<uint8_t> pp(npages, 0);
     size_t hdr_pages = (std::min<size_t>(nt->OptionalHeader.SizeOfHeaders, m->size) + 0xFFFul) >> 12;
-    for (size_t p = 0; p < hdr_pages; p++) pp[p] |= (uint8_t)PROT_READ;
+    for (size_t p = 0; p < hdr_pages; p++) pp[p] |= 0x09u;   /* touched + R */
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t vs = sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData;
         size_t va = sec[i].VirtualAddress;
         if (!vs || va >= m->size) continue;
         size_t hi = vs > m->size - va ? m->size : va + vs;
         size_t p0 = va >> 12, p1 = std::min<size_t>(npages, (hi + 0xFFFu) >> 12);
-        uint8_t prot = (uint8_t)section_prot(sec[i].Characteristics);
-        for (size_t p = p0; p < p1; p++) pp[p] |= prot;
+        DWORD ch = sec[i].Characteristics;
+        uint8_t mask = 0x08u;
+        if (ch & SCN_MEM_READ) mask |= 0x01u;
+        if (ch & SCN_MEM_WRITE) mask |= 0x02u;
+        if (ch & SCN_MEM_EXECUTE) mask |= 0x04u;
+        for (size_t p = p0; p < p1; p++) pp[p] |= mask;
     }
     tt_memory_register(m->base, m->size, 0x02, 0x1000000 /* MEM_IMAGE */, m->base);
     for (size_t p = 0; p < npages; ) {
-        uint8_t prot = pp[p];
+        uint8_t mask = pp[p];
         size_t q = p + 1;
-        while (q < npages && pp[q] == prot) q++;
+        while (q < npages && pp[q] == mask) q++;
         uint8_t *start = m->base + (p << 12);
         size_t len = (q - p) << 12;
-        if (prot) {
-            mprotect(start, len, prot);
-            tt_memory_register(start, len, prot_to_win(prot), 0x1000000, m->base);
-        } else {
+        if (!(mask & 0x08u)) {
             mprotect(start, len, PROT_READ);
+        } else {
+            int lp = 0;
+            DWORD wp = 0x01; /* PAGE_NOACCESS */
+            if (mask & 0x04u) {
+                lp = (mask & 0x02u) ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_EXEC);
+                wp = (mask & 0x02u) ? 0x40 : ((mask & 0x01u) ? 0x20 : 0x10);
+            } else if (mask & 0x02u) {
+                lp = PROT_READ | PROT_WRITE;
+                wp = 0x04;
+            } else if (mask & 0x01u) {
+                lp = PROT_READ;
+                wp = 0x02;
+            }
+            mprotect(start, len, lp ? lp : PROT_NONE);
+            tt_memory_register(start, len, wp, 0x1000000, m->base);
         }
         p = q;
     }

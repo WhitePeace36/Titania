@@ -292,8 +292,9 @@ bool tt_loader::is_apiset_name(const char *lname)
 
 /* a contract name's version suffix "-l<major>-<minor>(-<rev>)?$" (not the "-l" of "-libraryloader",
  * "-localization", "-legacy", and rejecting non-numeric or trailing garbage revisions). */
-static const char *contract_suffix(const char *lname)
+static const char *contract_suffix(const char *lname, bool *has_rev = nullptr)
 {
+    if (has_rev) *has_rev = false;
     for (const char *p = lname; (p = strstr(p, "-l")); p++) {
         if (!isdigit((unsigned char)p[2])) continue;
         const char *q = p + 2;
@@ -301,12 +302,14 @@ static const char *contract_suffix(const char *lname)
         if (*q != '-' || !isdigit((unsigned char)q[1])) continue;
         q++;
         while (isdigit((unsigned char)*q)) q++;
+        bool rev = false;
         if (*q == '-') {
             q++;
             if (!isdigit((unsigned char)*q)) continue;
             while (isdigit((unsigned char)*q)) q++;
+            rev = true;
         }
-        if (*q == '\0') return p;
+        if (*q == '\0') { if (has_rev) *has_rev = rev; return p; }
     }
     return nullptr;
 }
@@ -370,7 +373,8 @@ static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_h
 static bool apiset_lookup(const char *lname, const char **host, const char **host_dll)
 {
     if (!lname || !is_apiset_name(lname)) return false;
-    if (!contract_suffix(lname)) return false;
+    bool has_rev = false;
+    if (!contract_suffix(lname, &has_rev) || !has_rev) return false;
     bool rev_too_high = false;
     if (const apiset_entry *e = apiset_schema_find(lname, &rev_too_high)) {
         if (!e->host) return false;
@@ -991,12 +995,14 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     return fn || !shlwapi ? fn : shlwapi_wrap_alias(name);
 }
 /* IsApiSetImplemented: an API contract set Titania hosts. Delegates to apiset_resolve_host so
- * IsApiSetImplemented, ApiSetQueryApiSetPresence(Ex), LoadLibrary, and PEB->ApiSetMap stay consistent. */
+ * IsApiSetImplemented, ApiSetQueryApiSetPresence(Ex), LoadLibrary, and PEB->ApiSetMap stay consistent.
+ * Win11 rejects names with file extensions (".dll", ".fake") in IsApiSetImplemented and PresenceEx. */
 static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
 {
-    if (!name) return FALSE;
+    if (!name || strchr(name, '.')) return FALSE;
     char lname[128];
-    base_name_lower(name, lname, sizeof lname, true);
+    base_name_lower(name, lname, sizeof lname, false);
+    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return FALSE;
     return apiset_resolve_host(lname) != nullptr;
 }
 /* ntdll's API set queries (Windows 8.1+), IsApiSetImplemented's answer for a counted UTF-16 name. Ex also says
@@ -1030,7 +1036,21 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresence(const UNICODE_STRING *ns, BO
     if (!tt_mem_writable(present, sizeof *present)) return ST_ACCESS_VIOLATION;
     int rc = apiset_name(ns, name, sizeof name);
     if (rc == -2) return ST_ACCESS_VIOLATION;
-    BOOLEAN p = (rc == 0) && tt_IsApiSetImplemented(name);
+    BOOLEAN p = FALSE;
+    if (rc == 0) {
+        /* Plain ApiSetQueryApiSetPresence accepts any ".ext" suffix and checks contract base even if revision > schema. */
+        char lname[128];
+        if (char *dot = strchr(name, '.')) *dot = 0;
+        base_name_lower(name, lname, sizeof lname, false);
+        bool has_rev = false;
+        if ((!strncmp(lname, "api-", 4) || !strncmp(lname, "ext-", 4)) && contract_suffix(lname, &has_rev) && has_rev) {
+            bool rev_too_high = false;
+            const apiset_entry *e = apiset_schema_find(lname, &rev_too_high);
+            if (e) p = e->host != nullptr;
+            else if (rev_too_high) p = TRUE;
+            else p = apiset_resolve_host(lname) != nullptr;
+        }
+    }
     memcpy(present, &p, sizeof p);
     return STATUS_SUCCESS;
 }
@@ -1062,19 +1082,24 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, 
     }
     BOOLEAN ins = FALSE, pres = FALSE;
     NTSTATUS pst = STATUS_SUCCESS;
-    if (rc != 0) {
+    if (rc != 0 || strchr(name, '.')) {
         if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
         return ST_INVALID_PARAMETER;
     }
-    base_name_lower(name, lname, sizeof lname, true);
-    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) {
+    base_name_lower(name, lname, sizeof lname, false);
+    bool has_rev = false;
+    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname, &has_rev)) {
         if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
         return ST_INVALID_PARAMETER;
+    }
+    if (!has_rev) {
+        if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
+        return STATUS_SUCCESS;
     }
     bool rev_too_high = false;
     const apiset_entry *e = apiset_schema_find(lname, &rev_too_high);
     ins = e != nullptr;
-    pres = rev_too_high ? FALSE : (e ? (e->host != nullptr) : tt_IsApiSetImplemented(name));
+    pres = rev_too_high ? FALSE : (e ? (e->host != nullptr) : (apiset_resolve_host(lname) != nullptr));
     if (pres) ins = TRUE;
     if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
     return STATUS_SUCCESS;

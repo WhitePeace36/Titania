@@ -794,7 +794,26 @@ static WINAPI BOOLEAN tt_RtlIsValidLocaleName(const WCHAR *name, ULONG flags)
     if (!name) return FALSE;
     size_t len = 0;
     if (!tt_safe_wcsnlen(name, 256, &len)) return FALSE;
+    static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
+    if (len == 21) {
+        bool eq = true;
+        for (size_t i = 0; i < 21; i++) {
+            WCHAR a = name[i], b = sysdef[i];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (a != b) { eq = false; break; }
+        }
+        if (eq) return FALSE;
+    }
     const tt_nls_locale *loc = tt_nls_from_name(name);
+    if (!loc && len < 100) {
+        WCHAR norm[100]; bool had_us = false;
+        for (size_t i = 0; i < len; i++) {
+            WCHAR c = name[i];
+            if (c == '_') { c = '-'; had_us = true; }
+            norm[i] = c;
+        }
+        if (had_us) { norm[len] = 0; loc = tt_nls_from_name(norm); }
+    }
     if (!loc) return FALSE;
     if (!(flags & 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */) && locale_is_neutral(loc)) return FALSE;
     return TRUE;

@@ -50,11 +50,38 @@ static bool valid_form(int form) { return form == 1 || form == 2 || form == 5 ||
 static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, DWORD *err)
 {
     *err = 0;
-    /* an unpaired surrogate: ERROR_NO_UNICODE_TRANSLATION, the result its position (at the offending
-     * trail unit for a lone high surrogate with a following unit, at the surrogate itself otherwise) */
+    /* Find the first unpaired surrogate (if any). Windows streams output into dst, so if the valid
+     * prefix before the bad surrogate already overflows dstlen, it reports ERROR_INSUFFICIENT_BUFFER
+     * before ever hitting ERROR_NO_UNICODE_TRANSLATION. */
+    int bad_idx = -1, bad_ret = 0;
     for (int i = 0; i < n; i++) {
-        if (src[i] >= 0xD800 && src[i] < 0xDC00) { if (i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) { i++; continue; } *err = ERROR_NO_UNICODE_TRANSLATION_; return i + 1 < n ? i + 1 : i; }
-        if (src[i] >= 0xDC00 && src[i] < 0xE000) { *err = ERROR_NO_UNICODE_TRANSLATION_; return i; }
+        if (src[i] >= 0xD800 && src[i] < 0xDC00) {
+            if (i + 1 < n && src[i + 1] >= 0xDC00 && src[i + 1] < 0xE000) { i++; continue; }
+            bad_idx = i; bad_ret = i + 1 < n ? i + 1 : i; break;
+        }
+        if (src[i] >= 0xDC00 && src[i] < 0xE000) { bad_idx = i; bad_ret = i; break; }
+    }
+    if (bad_idx >= 0) {
+        const UNormalizer2 *norm = form_instance(form);
+        if (!norm) { *err = ERROR_NOT_SUPPORTED_; return 0; }
+        int pfx_out = bad_idx;
+        if (bad_idx > 0 && !ascii(src, bad_idx)) {
+            UErrorCode e = U_ZERO_ERROR;
+            pfx_out = unorm2_normalize(norm, (const UChar *)src, bad_idx, (UChar *)dst, dstlen, &e);
+        } else if (bad_idx > 0 && bad_idx <= dstlen) {
+            memmove(dst, src, (size_t)bad_idx * 2);
+        }
+        if (pfx_out > dstlen) {
+            int mult = (form == 1 || form == 2) ? 3 : 18;
+            int lo = std::min(dstlen, bad_idx);
+            if (lo > 0 && ascii(src, bad_idx)) memmove(dst, src, (size_t)lo * 2);
+            /* Windows estimates overflow on remaining units (excluding trailing NUL on C/D, or +1 on KC/KD). */
+            int rem = n - lo;
+            int est = (form == 1 || form == 2) ? (lo + 1 + rem * mult) : (lo + (rem > 1 ? rem - 1 : rem) * mult);
+            return est > pfx_out ? est : pfx_out;
+        }
+        *err = ERROR_NO_UNICODE_TRANSLATION_;
+        return bad_ret;
     }
     if (ascii(src, n)) { if (n <= dstlen) memmove(dst, src, (size_t)n * 2); return n; }
     const UNormalizer2 *norm = form_instance(form);
@@ -109,7 +136,7 @@ static WINAPI NTSTATUS tt_RtlNormalizeString(ULONG form, const WCHAR *src, int s
     if (!dst || !*dstlen) { *dstlen = estimate((int)form, n); return 0; }
     DWORD err;
     int out = normalize((int)form, src, n, dst, *dstlen, &err);
-    if (err == ERROR_NO_UNICODE_TRANSLATION_) { *dstlen = out; return (NTSTATUS)0xC0000512; }   /* STATUS_NO_UNICODE_TRANSLATION */
+    if (err == ERROR_NO_UNICODE_TRANSLATION_) { *dstlen = out; return (NTSTATUS)0xC0000717; }   /* STATUS_NO_UNICODE_TRANSLATION */
     if (err) return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
     if (out > *dstlen) { *dstlen = out; return (NTSTATUS)0xC0000023; }
     *dstlen = out;
@@ -143,7 +170,7 @@ static WINAPI NTSTATUS tt_RtlIsNormalizedString(ULONG form, const WCHAR *src, in
     BOOL r = tt_IsNormalizedString((int)form, src, srclen);
     DWORD e = tt_get_last_error();
     tt_set_last_error(old);
-    if (!r && e) return e == ERROR_NO_UNICODE_TRANSLATION_ ? (NTSTATUS)0xC0000512 : (NTSTATUS)0xC000000D;
+    if (!r && e) return e == ERROR_NO_UNICODE_TRANSLATION_ ? (NTSTATUS)0xC0000717 : (NTSTATUS)0xC000000D;
     *res = r ? 1 : 0;
     return 0;
 }
@@ -167,6 +194,7 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
      * "xn--test\0-jib"); a NUL inside the name is invalid */
     if (srclen > 0 && !src[n - 1]) { n--; term = 1; }
     for (int i = 0; i < n; i++) if (!src[i]) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
+    if (!to_ascii && !ascii(src, n)) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     std::vector<WCHAR> buf;
     if (ascii(src, n) && !(flags & 2)) {
         /* ASCII without STD3 checks: unchanged unless it holds xn-- labels to decode */

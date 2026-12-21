@@ -251,7 +251,16 @@ static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 
 BOOL tt_set_thread_priority_local(HANDLE h, int p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) {
+            if (!thread_access_ok(h, 0x420u /* THREAD_SET_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+            if (p == 0x10000 || p == 0x20000) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+            if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            return TRUE;
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (!thread_access_ok(h, 0x420u /* THREAD_SET_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (p == 0x10000 || p == 0x20000) {                                       /* THREAD_MODE_BACKGROUND_BEGIN/END: the current thread only */
         if (t != tt_current()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

@@ -30,7 +30,7 @@ struct PACKAGE_ID_ {
 };
 
 const struct { UINT32 code; const char16_t *name; } arches[] = {
-    { 0, u"x86" }, { 5, u"arm" }, { 9, u"x64" }, { 11, u"neutral" }, { 12, u"arm64" },
+    { 0, u"x86" }, { 5, u"arm" }, { 9, u"x64" }, { 11, u"neutral" }, { 12, u"arm64" }, { 0xFFFF, u"unknown" },
 };
 
 size_t wlen(const WCHAR *s) { size_t n = 0; if (s) while (s[n]) n++; return n; }

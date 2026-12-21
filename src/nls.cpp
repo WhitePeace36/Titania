@@ -300,14 +300,18 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
     for (; name[n]; n++) { if (name[n] > 0x7F || n + 1 >= sizeof tag) return nullptr; tag[n] = (char)name[n]; }
     tag[n] = 0;
     const char *coll = nullptr;
-    if (char *us = strchr(tag, '_')) {
-        for (const auto &s : sort_names) if (!strcasecmp(us, s.suffix)) coll = s.coll;
-        if (!coll) return nullptr;
-        *us = 0;
+    size_t len = n;
+    for (size_t k = len; k > 0; k--) {
+        if (tag[k - 1] == '_' || tag[k - 1] == '-') {
+            for (const auto &s : sort_names)
+                if (!strcasecmp(tag + k, s.suffix + 1)) { coll = s.coll; tag[k - 1] = 0; len = k - 1; break; }
+            break;
+        }
     }
+    if (strchr(tag, '_')) return nullptr;
     char icu[100]; int32_t parsed = 0; UErrorCode e = U_ZERO_ERROR;
     uloc_forLanguageTag(tag, icu, sizeof icu, &parsed, &e);
-    if (U_FAILURE(e) || parsed != (int32_t)strlen(tag) || !icu[0]) return nullptr;
+    if (U_FAILURE(e) || parsed != (int32_t)len || !icu[0]) return nullptr;
     char lang[16], script[16], region[16], base[64];
     e = U_ZERO_ERROR; uloc_getLanguage(icu, lang, sizeof lang, &e);
     e = U_ZERO_ERROR; uloc_getScript(icu, script, sizeof script, &e);
@@ -339,7 +343,10 @@ ustr num_symbol(const char *loc, UNumberFormatStyle style, UNumberFormatSymbol s
     if (U_FAILURE(e)) return ustr();
     UChar b[64]; int32_t n = unum_getSymbol(f, sym, b, 64, &e);
     unum_close(f);
-    return U_FAILURE(e) ? ustr() : ustr((const char16_t *)b, (size_t)std::min(n, 63));
+    if (U_FAILURE(e)) return ustr();
+    ustr r((const char16_t *)b, (size_t)std::min(n, 63));
+    for (auto &c : r) if (c == 0x202F) c = 0x00A0;   /* Windows uses NBSP (U+00A0) where ICU 78 emits narrow NBSP (U+202F) */
+    return r;
 }
 ustr num_pattern(const char *loc, UNumberFormatStyle style)
 {
@@ -1678,6 +1685,8 @@ static unsigned locale_acp(const tt_nls_locale *L, DWORD flags)
     unsigned cp = tt_locale_ansi_cp(n);
     return cp ? cp : tt_acp;
 }
+extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
+unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags) { return L ? locale_acp(L, flags) : tt_acp; }
 static WINAPI __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
 {
     const tt_nls_locale *L = tt_nls_from_lcid(lcid);
@@ -1715,10 +1724,21 @@ static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
     if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return TRUE;
     return tt_nls_from_lcid(lcid) != nullptr;
 }
-/* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE) */
+/* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE).
+ * IsValidLocaleName normalizes '_' separators to '-' (e.g. "DE_de_PHONEB", "DE_de-phoneb"). */
 static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name)
 {
-    return name && !ieq(name, (const WCHAR *)u"!x-sys-default-locale") && (tt_nls_from_name(name) || valid_tag(name));
+    if (!name || ieq(name, (const WCHAR *)u"!x-sys-default-locale")) return FALSE;
+    if (tt_nls_from_name(name) || valid_tag(name)) return TRUE;
+    WCHAR norm[100]; size_t i = 0; bool had_us = false;
+    for (; name[i] && i + 1 < 100; i++) {
+        WCHAR c = name[i];
+        if (c == '_') { c = '-'; had_us = true; }
+        norm[i] = c;
+    }
+    if (!had_us || name[i]) return FALSE;
+    norm[i] = 0;
+    return tt_nls_from_name(norm) != nullptr;
 }
 
 static const tt_nls_locale *specific(const tt_nls_locale *l);
@@ -1802,16 +1822,43 @@ static WINAPI int tt_LCIDToLocaleName(DWORD lcid, WCHAR *b, int n, DWORD flags)
 }
 static WINAPI int tt_ResolveLocaleName(const WCHAR *name, WCHAR *b, int n)
 {
+    if (name && name[0]) {
+        static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
+        if (!ieq(name, sysdef)) {
+            for (const WCHAR *p = name; *p; p++) {
+                WCHAR c = *p;
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+                if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            }
+        }
+    }
     const tt_nls_locale *l = tt_nls_from_name(name);
-    if (!l && name) {
-        /* the closest supported locale: the language with its likely region */
-        char tag[100]; size_t i = 0;
-        for (; name[i] && name[i] < 0x80 && i + 1 < sizeof tag; i++) tag[i] = (char)name[i];
-        tag[i] = 0;
-        char icu[100], full[100]; int32_t parsed; UErrorCode e = U_ZERO_ERROR;
-        uloc_forLanguageTag(tag, icu, sizeof icu, &parsed, &e);
-        if (U_SUCCESS(e)) { char lang[16]; e = U_ZERO_ERROR; uloc_getLanguage(icu, lang, sizeof lang, &e); e = U_ZERO_ERROR; uloc_addLikelySubtags(lang, full, sizeof full, &e);
-            WCHAR w[86]; if (U_SUCCESS(e) && windows_name(full, w, 86)) l = tt_nls_from_name(w); }
+    if (!l && name && name[0]) {
+        /* Try stripping trailing subtags separated by '_' or '-' (e.g. "fr-CH_XX" -> "fr-CH", "en-RR" -> "en") */
+        WCHAR tmp[100]; size_t tlen = 0;
+        for (; name[tlen] && tlen + 1 < 100; tlen++) tmp[tlen] = name[tlen];
+        tmp[tlen] = 0;
+        while (tlen > 0 && !l) {
+            size_t cut = tlen;
+            while (cut > 0 && tmp[cut - 1] != '-' && tmp[cut - 1] != '_') cut--;
+            if (cut == 0) break;
+            tmp[cut - 1] = 0;
+            tlen = cut - 1;
+            l = tt_nls_from_name(tmp);
+        }
+    }
+    if (l && l->name[0]) {
+        /* ResolveLocaleName strips alternate-sort suffixes ("de-DE_phoneb" -> "de-DE") */
+        const WCHAR *us = nullptr;
+        for (const WCHAR *p = l->name; *p; p++) if (*p == '_') { us = p; break; }
+        if (us) {
+            WCHAR base[100]; size_t bl = (size_t)(us - l->name);
+            if (bl < 100) {
+                memcpy(base, l->name, bl * sizeof(WCHAR));
+                base[bl] = 0;
+                if (const tt_nls_locale *bl_loc = tt_nls_from_name(base)) l = bl_loc;
+            }
+        }
     }
     if (!l) { WCHAR e[1] = { 0 }; if (n < 1 && b) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; } if (b && n) b[0] = e[0]; return 1; }
     return give_name(specific(l), b, b ? n : 0);
@@ -1904,6 +1951,8 @@ static WINAPI int tt_LCMapStringW(DWORD lcid, DWORD flags, const WCHAR *s, int s
 static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl, char *d, int dl)
 {
     if (!s || !sl || dl < 0 || (dl && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if ((flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+    if ((flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
     if (dl && s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -2044,7 +2093,9 @@ static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v
     UCollator *c = collator(l, 0, &native);
     UVersionInfo ver = { 0 };
     if (c) ucol_getVersion(c, ver);
-    DWORD packed = (DWORD)ver[0] << 24 | (DWORD)ver[1] << 16 | (DWORD)ver[2] << 8 | ver[3];
+    /* Put shared UCA/ICU version in upper 24 bits and locale tailoring byte ver[2] in the low byte
+     * so IsValidNLSVersion matches (dwNLSVersion & ~0xFFu) across locales (Win11 26100). */
+    DWORD packed = (DWORD)ver[0] << 24 | (DWORD)ver[1] << 16 | (DWORD)ver[3] << 8 | ver[2];
     v->dwNLSVersion = packed; v->dwDefinedVersion = packed;
     if (v->dwNLSVersionInfoSize >= sizeof *v) {
         v->dwEffectiveId = l->lcid;
@@ -2072,16 +2123,35 @@ static WINAPI BOOL tt_GetNLSVersion(DWORD func, DWORD lcid, NLSVERSIONINFOEX_ *v
 static WINAPI DWORD tt_IsValidNLSVersion(DWORD func, const WCHAR *loc, NLSVERSIONINFOEX_ *v)
 {
     const tt_nls_locale *l = tt_nls_from_name(loc);
-    if (!l || !v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!l || !v || func != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (v->dwNLSVersionInfoSize < 12 || v->dwNLSVersionInfoSize > sizeof(NLSVERSIONINFOEX_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     NLSVERSIONINFOEX_ mine = { sizeof mine };
     if (!nls_version(l, func, &mine)) return 0;
-    return v->dwNLSVersion == mine.dwNLSVersion;
+    if ((v->dwNLSVersion & ~0xFFu) != (mine.dwNLSVersion & ~0xFFu)) { tt_set_last_error(0); return 0; }
+    if (v->dwNLSVersionInfoSize >= sizeof(NLSVERSIONINFOEX_)) {
+        static const BYTE z[16] = {};
+        static const BYTE def[16] = { 1, 0, 0, 0, 0xEE, 0x57, 0x5C, 0x1E, 0x00, 0xB4, 0xD0, 0x00, 0x0B, 0xB1, 0xE1, 0x1E };
+        if (memcmp(v->guidCustomVersion, z, 16) != 0 &&
+            memcmp(v->guidCustomVersion, def, 16) != 0 &&
+            memcmp(v->guidCustomVersion, mine.guidCustomVersion, 16) != 0) {
+            tt_set_last_error(0);
+            return 0;
+        }
+    }
+    return 1;
 }
 /* every code point assigned, no unpaired surrogate */
 static WINAPI BOOL tt_IsNLSDefinedString(DWORD func, DWORD flags, void *ver, const WCHAR *s, int n)
 {
-    (void)ver;
     if (func != 1 || flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (ver) {
+        uint32_t sz = 0;
+        if (!tt_peek_u32(ver, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (sz < 12 || sz > sizeof(NLSVERSIONINFOEX_)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    }
     if (!s || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n < 0) n = (int)tt_wcslen(s);
     for (int i = 0; i < n; i++) {
@@ -2391,7 +2461,8 @@ bool valid_calid(DWORD c) { return c == CAL_GREGORIAN || c == CAL_GREGORIAN_US; 
 int calendar_info(const tt_nls_locale *L, DWORD calid, DWORD type, WCHAR *buf, int len, DWORD *value)
 {
     if (!L) return 0;
-    if (!valid_calid(calid) || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bool two_digit_any = calid >= 1 && calid <= 23 && (type & 0xFFFF) == 0x30 /* CAL_ITWODIGITYEARMAX */;
+    if ((!valid_calid(calid) && !two_digit_any) || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     ustr v; DWORD num = 0; bool numeric;
     if (!cal_value(L, calid, type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     if (type & RETURN_NUMBER) {
