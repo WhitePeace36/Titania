@@ -970,6 +970,7 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
 extern "C" {
 void tt_shm_cursor_publish(LONG x, LONG y);
 void tt_shm_cursor_sync(POINT *out);
+void tt_shm_clip_sync(void);
 }
 static void inject_mouse(const MOUSEINPUT_ &m)
 {
@@ -978,6 +979,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     if ((f & 0x1 /* MOUSEEVENTF_MOVE */) && ((f & 0x8000 /* ABSOLUTE */) || m.dx || m.dy)) {
         POINT cur;
         tt_shm_cursor_sync(&cur);
+        tt_shm_clip_sync();
         LONG nx, ny;
         if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
             RECT r;

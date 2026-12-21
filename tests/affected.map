@@ -7914,6 +7914,7 @@ src/kernel32.cpp               ^test_wave_ae_k32_vm_loader_1439\b
 src/file_map.cpp               ^test_wave_ae_k32_vm_loader_1439\b
 src/ntdll_sysadmin_syscalls.cpp ^test_wave_ae_k32_vm_loader_1439\b
 tests/test_wave_ae_k32_vm_loader_1439.c ^test_wave_ae_k32_vm_loader_1439\b
+src/kbdlayout.cpp                 ^wave_ac_u32_menu_sys_1439\b
 src/user32_input.cpp              ^wave_ac_u32_menu_sys_1439\b
 src/user32_misc.cpp               ^wave_ac_u32_menu_sys_1439\b
 src/user32_rawinput.cpp           ^wave_ac_u32_menu_sys_1439\b

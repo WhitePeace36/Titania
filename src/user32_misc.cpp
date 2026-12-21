@@ -2504,32 +2504,35 @@ size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DW
     return n;
 }
 }
-static void attached_queue_tids_locked(DWORD tid, std::vector<DWORD> &out)
+static size_t attached_queue_tids_locked(DWORD tid, DWORD *buf, size_t cap)
 {
-    out.clear();
-    if (!tid) return;
-    out.push_back(tid);
-    if (attach_edges.empty()) return;
+    if (!tid || !cap) return 0;
+    size_t n = 0;
+    buf[n++] = tid;
+    if (attach_edges.empty()) return n;
     size_t head = 0;
-    while (head < out.size() && out.size() < 64) {
-        DWORD cur = out[head++];
+    while (head < n && n < cap) {
+        DWORD cur = buf[head++];
         for (const attach_edge &e : attach_edges) {
             DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
             if (!nxt) continue;
             bool seen = false;
-            for (DWORD x : out) if (x == nxt) { seen = true; break; }
-            if (!seen && out.size() < 64) out.push_back(nxt);
+            for (size_t i = 0; i < n; i++) if (buf[i] == nxt) { seen = true; break; }
+            if (!seen && n < cap) buf[n++] = nxt;
         }
     }
+    return n;
 }
 void tt_user32::attached_queue_tids(DWORD tid, std::vector<DWORD> &out)
 {
     out.clear();
     if (!tid) return;
     if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) { out.push_back(tid); return; }
+    DWORD buf[64];
     pthread_mutex_lock(&attach_lock);
-    attached_queue_tids_locked(tid, out);
+    size_t n = attached_queue_tids_locked(tid, buf, 64);
     pthread_mutex_unlock(&attach_lock);
+    out.assign(buf, buf + n);
 }
 extern "C" void tt_user32_focus_thread_exit(DWORD tid);
 void tt_user32::attach_thread_exit(DWORD tid)
@@ -2577,10 +2580,11 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         return FALSE;
     }
     if (attach) {
-        std::vector<DWORD> from_tids, to_tids;
-        attached_queue_tids_locked(from, from_tids);
-        attached_queue_tids_locked(to, to_tids);
-        bool already = std::find(to_tids.begin(), to_tids.end(), from) != to_tids.end();
+        DWORD from_tids[64], to_tids[64];
+        size_t n_from = attached_queue_tids_locked(from, from_tids, 64);
+        size_t n_to = attached_queue_tids_locked(to, to_tids, 64);
+        bool already = false;
+        for (size_t i = 0; i < n_to; i++) if (to_tids[i] == from) { already = true; break; }
         bool inc = false;
         for (attach_edge &e : attach_edges) {
             if (e.a == lo && e.b == hi) { e.count++; inc = true; break; }
@@ -2590,26 +2594,27 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         pthread_mutex_unlock(&attach_lock);
         cursor_on_attach(from, to);
         if (!already) {
-            for (DWORD t : to_tids) if (t != to) tt_user32_on_attach_input(to, t, true);
+            for (size_t i = 0; i < n_to; i++) if (to_tids[i] != to) tt_user32_on_attach_input(to, to_tids[i], true);
         }
         tt_user32_on_attach_input(from, to, true);
         if (!already) {
-            for (DWORD t : from_tids) if (t != from) tt_user32_on_attach_input(t, to, true);
+            for (size_t i = 0; i < n_from; i++) if (from_tids[i] != from) tt_user32_on_attach_input(from_tids[i], to, true);
         }
         return TRUE;
     }
     for (size_t i = 0; i < attach_edges.size(); i++) {
         if (attach_edges[i].a == lo && attach_edges[i].b == hi) {
-            std::vector<DWORD> comp_tids;
+            DWORD comp_tids[64];
+            size_t n_comp = 0;
             bool dropped = (--attach_edges[i].count == 0);
             if (dropped) {
-                attached_queue_tids_locked(from, comp_tids);
+                n_comp = attached_queue_tids_locked(from, comp_tids, 64);
                 attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
             }
             __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&attach_lock);
             tt_user32_on_attach_input(from, to, false);
-            if (dropped) for (DWORD t : comp_tids) if (t != from && t != to) tt_user32_on_attach_input(t, t, false);
+            if (dropped) for (size_t j = 0; j < n_comp; j++) if (comp_tids[j] != from && comp_tids[j] != to) tt_user32_on_attach_input(comp_tids[j], comp_tids[j], false);
             return TRUE;
         }
     }

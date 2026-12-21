@@ -499,6 +499,7 @@ SHORT tt_kbd_vk_scan(HANDLE hkl, WCHAR ch)
             if (m & 2) st[0x11] = 0x80;
             if (m & 4) st[0x12] = 0x80;
             for (int e = 1; e < 256; e++) {
+                if (e == 86 && l->klid == 0x0409) continue; /* pc105 <LSGT> does not produce '<' on Windows kbdus */
                 UINT vk = l->vk[e];
                 if (!vk || vk == 0xE7) continue;
                 bool pad = (e >= 71 && e <= 83) || e == 55 || e == 96 || e == 98;

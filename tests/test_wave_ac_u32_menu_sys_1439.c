@@ -83,16 +83,21 @@ static void drain_msgs(void)
 
 static void test_vkkeyscan_us_less(void)
 {
-    HKL us = (HKL)(ULONG_PTR)0x04090409;
-    SHORT sw = VkKeyScanExW(L'<', us);
-    SHORT sa = VkKeyScanExA('<', us);
+    HKL us = LoadKeyboardLayoutA("00000409", 0);
+    SHORT sw, sa, bad;
     BYTE st[256];
     WCHAR buf[4] = { 0xcd, 0, 0, 0 };
     UINT scan;
     int r;
 
+    CHECK(us != NULL);
+    sw = VkKeyScanExW(L'<', us);
+    sa = VkKeyScanExA('<', us);
+    bad = VkKeyScanExW(L'<', (HKL)(ULONG_PTR)0x04099999);
+
     CHECK(sw == 0x01BC);
     CHECK(sa == 0x01BC);
+    CHECK(bad == -1);
 
     memset(st, 0, sizeof(st));
     st[VK_SHIFT] = st[VK_LSHIFT] = 0x80;
@@ -368,6 +373,25 @@ static void test_cross_process_clip_and_cursor(void)
     CHECK(run_self_child("--child-move") == 0);
     CHECK(GetCursorPos(&pt));
     CHECK(pt.x == 105 && pt.y == 100);
+
+    /* Cross-process ClipCursor in a child that has NOT called GetCursorPos must preserve parent's in-bounds cursor */
+    CHECK(ClipCursor(NULL));
+    CHECK(SetCursorPos(20, 30));
+    CHECK(run_self_child("--child-clip-no-getpos") == 0);
+    CHECK(GetCursorPos(&pt));
+    CHECK(pt.x == 20 && pt.y == 30);
+
+    /* Cross-process mouse_event must respect parent's active ClipCursor rect */
+    CHECK(ClipCursor(&clip1));
+    CHECK(SetCursorPos(20, 25));
+    CHECK(run_self_child("--child-move-clipped") == 0);
+    CHECK(GetCursorPos(&pt));
+    CHECK(pt.x == 29 && pt.y == 39);
+
+    /* Cross-process GetPhysicalCursorPos reflects parent's SetCursorPos */
+    CHECK(ClipCursor(NULL));
+    CHECK(SetCursorPos(25, 35));
+    CHECK(run_self_child("--child-phys") == 0);
 }
 
 int main(int argc, char **argv)
@@ -393,6 +417,27 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--child-move") == 0) {
         mouse_event(MOUSEEVENTF_MOVE, 5, 0, 0, 0);
         return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--child-clip-no-getpos") == 0) {
+        RECT r = { 10, 20, 30, 40 };
+        CHECK(ClipCursor(&r));
+        return g_fail ? 1 : 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--child-move-clipped") == 0) {
+        mouse_event(MOUSEEVENTF_MOVE, 200, 200, 0, 0);
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--child-phys") == 0) {
+        typedef BOOL (WINAPI *pGetPhysicalCursorPos_t)(LPPOINT);
+        pGetPhysicalCursorPos_t fn = (pGetPhysicalCursorPos_t)GetProcAddress(
+            GetModuleHandleA("user32.dll"), "GetPhysicalCursorPos");
+        POINT pt = { -1, -1 };
+        CHECK(fn != NULL);
+        if (fn) {
+            CHECK(fn(&pt));
+            CHECK(pt.x == 25 && pt.y == 35);
+        }
+        return g_fail ? 1 : 0;
     }
 
     test_vkkeyscan_us_less();
