@@ -22,7 +22,9 @@ bool tt_loader::lsteamclient_enabled(void) { const char *v = getenv("PROTON_DISA
 /* An IL-only PE32 image (AnyCPU .NET assembly) in a 64-bit process: like the Windows loader, map
  * its sections and rewrite the headers in memory as PE32+ (machine AMD64), without imports
  * (mscoree!_CorDllMain), TLS, relocations or entry point: the runtime only reads it. Images that
- * require 32 bits (COMIMAGE_FLAGS_32BITREQUIRED) or contain native code are refused. */
+ * require 32 bits (COMIMAGE_FLAGS_32BITREQUIRED) or contain native code are refused; a PE32 image
+ * without code (no SizeOfCode, entry point or executable section) maps the same way (Windows 26100:
+ * kernel32:loader 1437-1462). */
 #pragma pack(push, 1)
 struct OPT32 {
     WORD Magic; BYTE MajorLinker, MinorLinker; DWORD SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode, BaseOfData;
@@ -93,17 +95,24 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     const uint8_t *ntp = file + dos->e_lfanew;
     const IMAGE_FILE_HEADER *fh = (const IMAGE_FILE_HEADER *)(ntp + 4);
     const OPT32 *oh = (const OPT32 *)(ntp + 24);
-    if (fh->SizeOfOptionalHeader < sizeof(OPT32) || oh->NumberOfRvaAndSizes < 15) return NULL;
+    if (fh->SizeOfOptionalHeader < sizeof(OPT32)) return NULL;
     /* the checks map_pe makes: headers and every section inside the image, the section table inside the file */
     size_t sec_off = (size_t)dos->e_lfanew + 24 + fh->SizeOfOptionalHeader;
-    if (!oh->SizeOfImage || oh->SizeOfHeaders > oh->SizeOfImage || oh->SizeOfHeaders > fsize || sec_off + (size_t)fh->NumberOfSections * 40 > fsize)
+    size_t size = ((size_t)oh->SizeOfImage + 0xFFF) & ~(size_t)0xFFF;   /* page-rounded, as map_pe */
+    if (!size || oh->SizeOfHeaders > size || sec_off + (size_t)fh->NumberOfSections * 40 > fsize)
         return NULL;
+    /* the PE32+ headers are wider: they must not reach a section */
+    size_t new_hdr_end = (size_t)dos->e_lfanew + 24 + 240 + (size_t)fh->NumberOfSections * 40;
+    bool code = oh->SizeOfCode || oh->AddressOfEntryPoint || (oh->SectionAlignment & 0xFFF);
     const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(file + sec_off);
-    for (int i = 0; i < fh->NumberOfSections; i++)
-        if ((size_t)sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData) > oh->SizeOfImage) {
+    for (int i = 0; i < fh->NumberOfSections; i++) {
+        if ((size_t)sec[i].VirtualAddress + (sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData) > size) {
             tt_log("%s: section %d lies outside the image\n", path, i);
             return NULL;
         }
+        if (sec[i].VirtualAddress < new_hdr_end) return NULL;
+        code = code || (sec[i].Characteristics & 0x20000000 /* IMAGE_SCN_MEM_EXECUTE */);
+    }
     auto rva_to_file = [&](DWORD rva) -> const uint8_t * {
         for (int i = 0; i < fh->NumberOfSections; i++) {
             size_t vsz = sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData;
@@ -118,16 +127,13 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
         return NULL;
     };
     const IMAGE_DATA_DIRECTORY &clr = oh->DataDirectory[14];
-    const uint8_t *cor = clr.VirtualAddress ? rva_to_file(clr.VirtualAddress) : NULL;
-    if (!cor) return NULL;                                      /* not a .NET image */
-    DWORD cor_flags = tt_pe_rd32(cor + 16);
-    if (!(cor_flags & 1) || (cor_flags & 2)) {                  /* ILONLY required, 32BITREQUIRED refused */
-        tt_log("%s: 32-bit .NET image with native code or x86 requirement (flags %#x)\n", path, cor_flags);
+    const uint8_t *cor = oh->NumberOfRvaAndSizes > 14 && clr.VirtualAddress ? rva_to_file(clr.VirtualAddress) : NULL;
+    DWORD cor_flags = cor ? tt_pe_rd32(cor + 16) : 0;
+    if ((cor_flags & 1) ? (cor_flags & 2) : code) {            /* ILONLY without 32BITREQUIRED, or no code at all */
+        tt_log("%s: 32-bit image with native code or x86 requirement (COR flags %#x)\n", path, cor_flags);
         return NULL;
     }
-    size_t new_hdr_end = (size_t)dos->e_lfanew + 24 + 240 + (size_t)fh->NumberOfSections * 40;
-    if (new_hdr_end > oh->SizeOfHeaders) return NULL;           /* no room for the wider header */
-    size_t size = ((size_t)oh->SizeOfImage + 0xFFF) & ~(size_t)0xFFF;
+    if (new_hdr_end > size) return NULL;
     uint8_t *base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN | TT_VM_HEADROOM);
     if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     memcpy(base, file, dos->e_lfanew + 24);                     /* DOS header, stub, signature, file header */
@@ -155,7 +161,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     o->SizeOfStackReserve = oh->StackReserve; o->SizeOfStackCommit = oh->StackCommit;
     o->SizeOfHeapReserve = oh->HeapReserve; o->SizeOfHeapCommit = oh->HeapCommit;
     o->NumberOfRvaAndSizes = 16;
-    memcpy(o->DataDirectory, oh->DataDirectory, sizeof o->DataDirectory);
+    memcpy(o->DataDirectory, oh->DataDirectory, std::min<DWORD>(oh->NumberOfRvaAndSizes, 16) * sizeof(IMAGE_DATA_DIRECTORY));
     o->DataDirectory[DIR_IMPORT].VirtualAddress = o->DataDirectory[DIR_IMPORT].Size = 0;   /* mscoree!_CorDllMain is not needed */
     o->DataDirectory[DIR_BASERELOC].VirtualAddress = o->DataDirectory[DIR_BASERELOC].Size = 0;
     o->DataDirectory[9].VirtualAddress = o->DataDirectory[9].Size = 0;                      /* TLS */
@@ -450,7 +456,8 @@ bool tt_loader::tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DI
 }
 
 /* the image size of a file whose DOS and NT headers map_pe accepted (page-aligned SizeOfImage), 0 unless the headers
- * and every section lie inside the image and the section table inside the file (STATUS_INVALID_IMAGE_FORMAT);
+ * and every section lie inside the image and the section table inside the file (STATUS_INVALID_IMAGE_FORMAT); headers
+ * past the end of the file read as zeros (Windows: kernel32:loader 1118, upack-style images);
  * tests/fuzz/pe_fuzz.cpp runs it on any bytes */
 static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
 {
@@ -460,7 +467,7 @@ static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
     size_t size = (oh->SizeOfImage + 0xFFF) & ~0xFFFul;
     size_t sec_off = (size_t)dos->e_lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader;
     size_t sec_end = sec_off + (size_t)nt->FileHeader.NumberOfSections * 40;   /* the section table is read from the image too */
-    if (!size || oh->SizeOfHeaders > size || oh->SizeOfHeaders > fsize || sec_end > fsize || sec_end > size) return 0;
+    if (!size || oh->SizeOfHeaders > size || sec_end > fsize || sec_end > size) return 0;
     const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t vs = s[i].VirtualSize ? s[i].VirtualSize : s[i].SizeOfRawData;
@@ -519,6 +526,21 @@ static bool pe_headers_intact(const uint8_t *base, size_t size, const uint8_t *f
     return mn->OptionalHeader.SizeOfHeaders <= size;   /* protect_sections mprotects that many bytes */
 }
 
+/* NtCreateSection's status for a file without a PE signature, which LdrLoadDll returns (Windows 26100: kernel32:loader 710) */
+static NTSTATUS not_pe_status(const uint8_t *f, size_t n)
+{
+    if (n < 2 || f[0] != 'M' || f[1] != 'Z') return (NTSTATUS)0xC000012F;   /* STATUS_INVALID_IMAGE_NOT_MZ */
+    uint32_t lf = 0;
+    if (n >= 0x40) memcpy(&lf, f + 0x3C, 4);
+    if (n >= 0x40 && (uint64_t)lf + 2 <= n && f[lf] == 'N' && f[lf + 1] == 'E') {
+        uint8_t type = (uint64_t)lf + 0x36 < n ? f[lf + 0x36] : 0;   /* ne_exetyp */
+        return (NTSTATUS)(type == 2 ? 0xC0000131 /* WIN_16 */ : type == 5 ? 0xC0000130 /* PROTECT */ : 0xC000011B /* NE_FORMAT */);
+    }
+    if (n >= 0x40 && (uint64_t)lf + 4 <= n && !memcmp(f + lf, "PE\0\0", 4))
+        return (NTSTATUS)0xC000007B;   /* STATUS_INVALID_IMAGE_FORMAT: truncated PE headers */
+    return (NTSTATUS)0xC0000130;   /* STATUS_INVALID_IMAGE_PROTECT: a truncated MZ header or no "PE" there */
+}
+__thread NTSTATUS tt_loader::image_status;
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
@@ -530,17 +552,25 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
     st.st_size = pe_mapped_length(fd, st.st_size);
-    if (st.st_size < (off_t)sizeof(IMAGE_DOS_HEADER)) { close(fd); *err = 193; /* ERROR_BAD_EXE_FORMAT (minimal 0-section PE is 268-328 B) */ return NULL; }
+    if (st.st_size < (off_t)sizeof(IMAGE_DOS_HEADER)) {   /* ERROR_BAD_EXE_FORMAT (minimal 0-section PE is 268-328 B) */
+        uint8_t h[2] = {};
+        ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
+        close(fd); *err = 193; image_status = not_pe_status(h, n > 0 ? (size_t)n : 0);
+        return NULL;
+    }
     uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
     struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
     if (file == MAP_FAILED) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
     struct Unmap { uint8_t *p; size_t n; ~Unmap() { munmap(p, n); } } file_guard{ file, (size_t)st.st_size };
-    auto bad = [err]() -> tt_module * { *err = 193; /* ERROR_BAD_EXE_FORMAT */ return NULL; };
+    auto bad = [err](NTSTATUS s = (NTSTATUS)0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */) -> tt_module * {
+        *err = 193; /* ERROR_BAD_EXE_FORMAT */ image_status = s; return NULL;
+    };
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)file;
-    if (dos->e_magic != 0x5A4D) return bad();
-    if (dos->e_lfanew < 0 || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS_N) > (size_t)st.st_size) return bad();
+    if (dos->e_magic != 0x5A4D) return bad(not_pe_status(file, (size_t)st.st_size));
+    if (dos->e_lfanew < 0 || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS_N) > (size_t)st.st_size) return bad(not_pe_status(file, (size_t)st.st_size));
     IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(file + dos->e_lfanew));
-    if (nt->Signature != 0x4550 || !pe_image_ok(file, (size_t)st.st_size)) return bad();
+    if (nt->Signature != 0x4550) return bad(not_pe_status(file, (size_t)st.st_size));
+    if (!pe_image_ok(file, (size_t)st.st_size)) return bad();
     if (st.st_size < 0x200 && nt->OptionalHeader.SectionAlignment < 0x1000) return bad();
 #ifdef __x86_64__
     if (nt->FileHeader.Machine == 0x14C && nt->OptionalHeader.Magic == 0x10B) {   /* .NET IL-only images run as PE32+ */
@@ -587,11 +617,12 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
         if (raw_sz && (uint64_t)sec[i].PointerToRawData + raw_sz <= (uint64_t)st.st_size) secs.push_back({ sec[i].VirtualAddress, sec[i].PointerToRawData, raw_sz });
     }
-    if (!image_cache_map(path, &st, file, base, size, oh->SizeOfHeaders, secs.data(), (int)secs.size())) {
-        memcpy(base, file, oh->SizeOfHeaders);
+    size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
+    if (!image_cache_map(path, &st, file, base, size, hdr_len, secs.data(), (int)secs.size())) {
+        memcpy(base, file, hdr_len);
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
-    map_headers_from_file(fd, file, base, oh->SizeOfHeaders, sec, nt->FileHeader.NumberOfSections);
+    map_headers_from_file(fd, file, base, hdr_len, sec, nt->FileHeader.NumberOfSections);
     if (!pe_headers_intact(base, size, file)) {
         tt_log("%s: a section overwrites the headers\n", path);
         tt_vm_unmap(base, size);

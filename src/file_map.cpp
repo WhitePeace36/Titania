@@ -49,7 +49,8 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
         if (n < 0 || !tt_pe_parse(hdr.data(), (size_t)n, &pe, true)) return false;
     }
     l->pe64 = pe.is_pe64;
-    if (pe.is_pe64 ? (pe.machine != 0x8664u && pe.machine != 0xAA64u) : (pe.machine != 0x014Cu)) return false;
+    /* a 32-bit (WOW64) process maps PE32+ images of x86-64 only (Windows 26100: kernel32:loader 1295) */
+    if (pe.is_pe64 ? (pe.machine != 0x8664u && (pe.machine != 0xAA64u || !TT_64)) : (pe.machine != 0x014Cu)) return false;
     l->align = pe.section_align;
     l->image_size = pe.size_of_image;
     l->headers = pe.size_of_headers;

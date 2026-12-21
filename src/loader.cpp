@@ -4929,7 +4929,23 @@ const char *tt_loader_swap_explicit_path(const char *p) { const char *old = expl
 /* system: a path into the system directory; only where Titania keeps what Windows has there (TITANIA_DLL_PATH,
  * its own and Proton's DXVK etc., the prefix's system directory), never load_dir or the program's directories, and
  * whatever the LoadLibraryEx flags */
-bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system, bool skip_stub)
+/* an x86-64 image: a 32-bit (WOW64) process's search passes over it to the next directory (Windows 26100:
+ * kernel32:loader 710); found nowhere else, it still loads and fails as such (ERROR_BAD_EXE_FORMAT) */
+static bool amd64_image(const char *path)
+{
+    if (TT_64) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return false; }
+    uint8_t h[1024];
+    ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
+    close(fd);
+    uint32_t pe = 0; uint16_t mach = 0;
+    return n > 0 && tt_pe_parse_coff(h, (size_t)n, &pe, &mach) && mach == 0x8664 && (uint64_t)pe + 26 <= (uint64_t)n &&
+           tt_pe_rd16(h + pe + 24) == 0x20B;
+}
+static bool search_order(const char *name, char *out, size_t outsz, bool system, bool skip_stub, char (&amd64_hit)[4096])
 {
     char fname[4096];
     snprintf(fname, sizeof fname, "%s", name);
@@ -4937,13 +4953,20 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     for (const char *s = fname; *s; s++) if (*s == '\\' || *s == '/') base = s + 1;
     if (!strchr(base, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
     auto real_hit = [&](bool found) {
-        if (!found || !skip_stub) return found;
-        if (in_system_dir(out)) return !tt_builtin_stub_file(out);
-        if (out[0] != '/') {
-            char *rp = realpath(out, NULL);
-            bool stub = rp && in_system_dir(rp) && tt_builtin_stub_file(rp);
-            free(rp);
-            if (stub) return false;
+        if (!found) return false;
+        if (skip_stub) {
+            if (in_system_dir(out)) {
+                if (tt_builtin_stub_file(out)) return false;
+            } else if (out[0] != '/') {
+                char *rp = realpath(out, NULL);
+                bool stub = rp && in_system_dir(rp) && tt_builtin_stub_file(rp);
+                free(rp);
+                if (stub) return false;
+            }
+            if (amd64_image(out)) {
+                if (!*amd64_hit) snprintf(amd64_hit, sizeof amd64_hit, "%s", out);
+                return false;
+            }
         }
         return true;
     };
@@ -5025,6 +5048,14 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
         free(path);
     }
     return last(search_wine_dll(fname, out, outsz));
+}
+bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool system, bool skip_stub)
+{
+    char amd64_hit[4096] = "";
+    if (search_order(name, out, outsz, system, skip_stub, amd64_hit)) return true;
+    if (!*amd64_hit) return false;
+    snprintf(out, outsz, "%s", amd64_hit);
+    return true;
 }
 
 static bool find_dll(const char *name, char *out, size_t outsz)

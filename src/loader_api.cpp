@@ -11,8 +11,8 @@
 
 /* dir (malloc'd, taken over) and flags: load_dir and load_flags for this load (LoadLibraryEx); NULL and 0 for the
  * standard search, also when a DllMain loads another DLL after a load with flags */
-/* rtl.cpp's LdrLoadDll: STATUS_DLL_INIT_FAILED when this thread's last load failed in a DllMain (returned FALSE or
- * faulted), 0 when it did not fail there */
+/* rtl.cpp's LdrLoadDll: the NT status of this thread's last failed load where the error code does not tell it
+ * (STATUS_DLL_INIT_FAILED: a DllMain returned FALSE or faulted; an image's NtCreateSection status), 0 otherwise */
 static __thread DWORD load_init_status;
 DWORD tt_loader_init_status(void) { return load_init_status; }
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
@@ -54,6 +54,7 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     DWORD err = 0;
     load_init_status = 0;
+    image_status = 0;
     const char *prev_dir = load_dir;
     DWORD prev_flags = load_flags;
     load_dir = dir; load_flags = flags;
@@ -63,7 +64,8 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
     if (!m) {
         TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
         tt_diag_note_fail("dll", name, err, caller ? caller : __builtin_return_address(0));
-        ldr_set_last_err(err);
+        if (err == 193 && image_status) { load_init_status = (DWORD)image_status; tt_set_last_nt_error(image_status); }
+        else ldr_set_last_err(err);
         return NULL;
     }
     /* For native DLLs, load_library_impl kept tt_loader_lock held across notify_dll(LOADED) -> DllMain so
@@ -228,7 +230,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
          * where the resource lookups read it (review R1) */
         uint64_t sec_end = (uint64_t)pe + 24 + fh->SizeOfOptionalHeader + (uint64_t)fh->NumberOfSections * 40;
         bool hdr_ok = opt_in && sec_end <= fsize && sec_end <= size_headers && (uint64_t)pe + 24 + 240 <= size_headers &&
-                      size_headers <= size_image && size_headers <= fsize;
+                      size_headers <= size_image;
         uint8_t *img = size_image && hdr_ok ? (uint8_t *)tt_vm_mmap_user(size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
         if (img != MAP_FAILED) {
             for (int i = 0; i < fh->NumberOfSections; i++) {
@@ -240,7 +242,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             }
             /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
              * resource lookups read back (review 116 F1) */
-            memcpy(img, file, size_headers);
+            memcpy(img, file, std::min<size_t>(size_headers, fsize));   /* headers past the file's end: zeros, as map_pe */
             size_t map_size = ((size_t)size_image + 0xFFFu) & ~(size_t)0xFFFu;
             bool excl = (flags & 0x40 /* LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE */) != 0;
             if (excl && !tt_share_datafile_add_fd(img, fd)) {

@@ -173,6 +173,7 @@ void *make_stub(const char *dll, const char *func);
 void *make_delay_fail_stub(const char *dll, const char *func);
 #endif
 tt_module *map_pe(const char *path, DWORD *err);
+extern __thread NTSTATUS image_status;   /* map_pe's NtCreateSection status when it failed with ERROR_BAD_EXE_FORMAT */
 bool pe_image_ok(const uint8_t *file, size_t fsize);
 void modlist_synchronize(void);
 void *module_base_by_addr(const void *addr);

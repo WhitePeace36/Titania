@@ -1936,10 +1936,8 @@ static WINAPI HRESULT tt_RoResolveNamespace(HSTRING name, HSTRING windowsMetaDat
         const WCHAR *dbuf = tt_hstring_buffer(packageGraphDirs[i], &dlen);
         if (dbuf && dlen) { dirs.emplace_back(dbuf, dlen); explicit_dirs = true; }
     }
-    static const WCHAR kDefaultWinMdDir[] = {
-        'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\',
-        'W','i','n','M','e','t','a','d','a','t','a',0
-    };
+    /* WOW64: the metadata lives in the 64-bit system32 only (Windows 26100 answers through SysNative: wintypes.c:1217) */
+    const WCHAR *kDefaultWinMdDir = (const WCHAR *)(TT_64 ? u"C:\\Windows\\System32\\WinMetadata" : u"C:\\Windows\\SysNative\\WinMetadata");
     if (!explicit_dirs) dirs.emplace_back(kDefaultWinMdDir);
 
     /* Search for exact or prefix-matching <Namespace>.winmd files */
@@ -2114,7 +2112,7 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
     HSTRING h_ns = nullptr, h_dir = nullptr;
     HRESULT hr = tt_hstring_create((const char16_t *)ns.c_str(), &h_ns);
     if (hr < 0) return hr;
-    hr = tt_hstring_create(u"C:\\Windows\\System32\\WinMetadata", &h_dir);
+    hr = tt_hstring_create(TT_64 ? u"C:\\Windows\\System32\\WinMetadata" : u"C:\\Windows\\SysNative\\WinMetadata", &h_dir);   /* as RoResolveNamespace */
     if (hr < 0) { tt_hstring_delete(h_ns); return hr; }
     DWORD fcnt = 0;
     HSTRING *files = nullptr;

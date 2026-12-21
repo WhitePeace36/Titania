@@ -85,7 +85,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (!isize || isize > (64u << 20)) return 0;
     const IMAGE_OPTIONAL_HEADER_N *oh = &nt->OptionalHeader;
     uint8_t *base = (uint8_t *)calloc(1, isize);   /* exactly the image: ASan sees a read or write past it */
-    memcpy(base, file, oh->SizeOfHeaders);
+    memcpy(base, file, std::min<size_t>(oh->SizeOfHeaders, mapped));   /* as map_pe: headers past the file's end are zeros */
     const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)((const uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t raw = sec[i].SizeOfRawData;

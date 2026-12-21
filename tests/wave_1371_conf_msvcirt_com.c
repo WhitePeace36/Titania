@@ -197,17 +197,23 @@ static void test_wintypes(void)
     CHECK(pResolve(h_col, NULL, 0, NULL, &c1, &p1, NULL, NULL) == (HRESULT)0x8000000F, "RoResolveNamespace rejects colon");
     pWDS(h_bs); pWDS(h_sl); pWDS(h_col);
 
+#ifdef _WIN64
+#define W1371_WINMD_DIR L"c:\\windows\\system32\\winmetadata\\"
+#else
+#define W1371_WINMD_DIR L"c:\\windows\\sysnative\\winmetadata\\"
+#endif
     pWCS(L"Windows.Foundation.NonExistent", 30, &h_nf);
     CHECK(pResolve(h_nf, NULL, 0, NULL, &c1, &p1, NULL, NULL) == S_OK && c1 == 1 && p1 &&
-          _wcsicmp(pWGSRB(p1[0], NULL), L"c:\\windows\\system32\\winmetadata\\windows.foundation.winmd") == 0,
+          _wcsicmp(pWGSRB(p1[0], NULL), W1371_WINMD_DIR L"windows.foundation.winmd") == 0,
           "RoResolveNamespace(Windows.Foundation.NonExistent)");
     if (p1) { pWDS(p1[0]); CoTaskMemFree(p1); p1 = NULL; }
 
     pWCS(L"Windows.UI.Xaml", 15, &h_xaml);
     CHECK(pResolve(h_xaml, NULL, 0, NULL, &c1, &p1, NULL, NULL) == S_OK && c1 == 1 && p1 &&
-          _wcsicmp(pWGSRB(p1[0], NULL), L"c:\\windows\\system32\\winmetadata\\windows.ui.xaml.winmd") == 0,
+          _wcsicmp(pWGSRB(p1[0], NULL), W1371_WINMD_DIR L"windows.ui.xaml.winmd") == 0,
           "RoResolveNamespace(Windows.UI.Xaml)");
     if (p1) { pWDS(p1[0]); CoTaskMemFree(p1); p1 = NULL; }
+#undef W1371_WINMD_DIR
 
     pWDS(h_dd); pWDS(h_nf); pWDS(h_xaml);
     pRoUninit();

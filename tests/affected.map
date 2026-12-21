@@ -7771,3 +7771,10 @@ src/gdiplus_image.cpp          ^hunt6_wave_n_1439\b
 src/xaudio2.cpp                ^hunt6_wave_n_1439\b
 src/dwrite_layout.cpp          ^hunt6_wave_n_1439\b
 tests/test_hunt6_wave_n_1439.c ^hunt6_wave_n_1439\b
+src/loader.cpp                 ^test_conf_phase1_wave_o_1439\b
+src/loader_api.cpp             ^test_conf_phase1_wave_o_1439\b
+src/loader_image.cpp           ^test_conf_phase1_wave_o_1439\b
+src/loader_internal.h          ^test_conf_phase1_wave_o_1439\b
+src/p3_com_sat.cpp             ^test_conf_phase1_wave_o_1439\b
+tests/test_conf_phase1_wave_o_1439.c ^test_conf_phase1_wave_o_1439\b
+src/file_map.cpp               ^test_conf_phase1_wave_o_1439\b
