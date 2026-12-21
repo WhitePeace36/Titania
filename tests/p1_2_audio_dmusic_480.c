@@ -95,6 +95,15 @@ static void check_qi_rules(IUnknown *unk, const GUID *primary_iid, int has_dmobj
             CHECK((desc.dwValidData & DMUS_OBJ_CLASS) != 0, label);
             IDirectMusicObject_Release(dmo);
         }
+    } else {
+        /* Strict Win11 check (e.g. dmcompos.c:144-147, dmstyle.c:181-184): non-object classes reject IID_IDirectMusicObject */
+        p = (void *)(uintptr_t)0x5678;
+        CHECK(IUnknown_QueryInterface(unk, &IID_IDirectMusicObject, &p) == E_NOINTERFACE && p == NULL, label);
+    }
+    if (strcmp(label, "DirectMusicAudioPath") == 0) {
+        /* Strict Win11 dmime.c:1020-1023: CLSID_DirectMusicAudioPathConfig rejects IID_IDirectMusicAudioPath */
+        p = (void *)(uintptr_t)0x5678;
+        CHECK(IUnknown_QueryInterface(unk, &IID_IDirectMusicAudioPath, &p) == E_NOINTERFACE && p == NULL, label);
     }
 
     if (has_persist) {
@@ -107,7 +116,11 @@ static void check_qi_rules(IUnknown *unk, const GUID *primary_iid, int has_dmobj
             GUID cid;
             memset(&cid, 0, sizeof(cid));
             HRESULT gcid_hr = IPersistStream_GetClassID(ps, &cid);
-            CHECK(gcid_hr == S_OK || ((strcmp(label, "DirectMusicScript") == 0 || strcmp(label, "DirectMusicCollection") == 0) && gcid_hr == E_NOTIMPL), label);
+            /* Win11: dmband.c:165-166 (DirectMusicBand), dmscript.c / dmusic.c (Script/Collection) return E_NOTIMPL */
+            HRESULT exp_gcid = (strcmp(label, "DirectMusicScript") == 0 ||
+                                strcmp(label, "DirectMusicCollection") == 0 ||
+                                strcmp(label, "DirectMusicBand") == 0) ? E_NOTIMPL : S_OK;
+            CHECK(gcid_hr == exp_gcid, label);
             IPersistStream_Release(ps);
         }
     }
@@ -164,8 +177,8 @@ static void test_all_48_classes_and_9_dlls(void)
         /* dmusic (2) */
         { "DirectMusic",                     "dmusic.dll",   &CLSID_DirectMusic,                     &IID_IDirectMusic8,            0, 0 },
         { "DirectMusicCollection",           "dmusic.dll",   &CLSID_DirectMusicCollection,           &IID_IDirectMusicCollection,   1, 1 },
-        /* dmime (15) */
-        { "DirectMusicAudioPath",            "dmime.dll",    &CLSID_DirectMusicAudioPathConfig,      &IID_IDirectMusicAudioPath,    1, 1 },
+        /* dmime (15) — Win11 dmime.c:1020-1032: AudioPathConfig exposes IDirectMusicObject + IPersistStream (not IDirectMusicAudioPath) */
+        { "DirectMusicAudioPath",            "dmime.dll",    &CLSID_DirectMusicAudioPathConfig,      &IID_IDirectMusicObject,       1, 1 },
         { "DirectMusicGraph",                "dmime.dll",    &CLSID_DirectMusicGraph,                &IID_IDirectMusicGraph,        1, 1 },
         { "DirectMusicLyricsTrack",          "dmime.dll",    &CLSID_DirectMusicLyricsTrack,          &IID_IDirectMusicTrack8,       0, 1 },
         { "DirectMusicMarkerTrack",          "dmime.dll",    &CLSID_DirectMusicMarkerTrack,          &IID_IDirectMusicTrack,        0, 1 },
@@ -194,9 +207,10 @@ static void test_all_48_classes_and_9_dlls(void)
         { "DirectMusicChordMapTrack",        "dmcompos.dll", &CLSID_DirectMusicChordMapTrack,        &IID_IDirectMusicTrack8,       0, 1 },
         { "DirectMusicComposer",             "dmcompos.dll", &CLSID_DirectMusicComposer,             &IID_IDirectMusicComposer8,    0, 0 },
         { "DirectMusicSignPostTrack",        "dmcompos.dll", &CLSID_DirectMusicSignPostTrack,        &IID_IDirectMusicTrack8,       0, 1 },
-        { "DirectMusicTemplate",             "dmcompos.dll", &CLSID_DirectMusicTemplate,             &IID_IDirectMusicSegment8,     1, 1 },
-        /* dmstyle (9) */
-        { "DirectMusicAuditionTrack",        "dmstyle.dll",  &CLSID_DirectMusicAuditionTrack,        &IID_IDirectMusicPatternTrack, 1, 1 },
+        /* Win11 dmcompos.c:144-147: DirectMusicTemplate returns E_NOINTERFACE for IDirectMusicObject */
+        { "DirectMusicTemplate",             "dmcompos.dll", &CLSID_DirectMusicTemplate,             &IID_IDirectMusicSegment8,     0, 1 },
+        /* dmstyle (9) — Win11 dmstyle.c:181-184: DirectMusicAuditionTrack returns E_NOINTERFACE for IDirectMusicObject */
+        { "DirectMusicAuditionTrack",        "dmstyle.dll",  &CLSID_DirectMusicAuditionTrack,        &IID_IDirectMusicPatternTrack, 0, 1 },
         { "DirectMusicChordTrack",           "dmstyle.dll",  &CLSID_DirectMusicChordTrack,           &IID_IDirectMusicTrack8,       0, 1 },
         { "DirectMusicCommandTrack",         "dmstyle.dll",  &CLSID_DirectMusicCommandTrack,         &IID_IDirectMusicTrack8,       0, 1 },
         { "DirectMusicMelodyFormulationTrack","dmstyle.dll", &CLSID_DirectMusicMelodyFormulationTrack,&IID_IDirectMusicTrack8,      0, 1 },
@@ -479,11 +493,12 @@ static void test_performance_segment_loader_script(void)
     CHECK(IDirectMusicPerformance8_SetGlobalParam(perf, &GUID_PerfMasterTempo, &tempo, sizeof(tempo)) == S_OK, "SetGlobalParam MasterTempo");
     CHECK(IDirectMusicPerformance8_GetGlobalParam(perf, &GUID_PerfMasterTempo, &got_tempo, sizeof(got_tempo)) == S_OK && got_tempo == 1.5f, "GetGlobalParam MasterTempo");
 
-    /* Time conversion & rhythm */
-    REFERENCE_TIME rt = 0;
+    /* Time conversion & rhythm (Win11 dmime.c:3575-3578: mt=0 maps to master-clock base time, not 0) */
+    REFERENCE_TIME rt0 = 0, rt = 0;
     MUSIC_TIME mt = 0;
-    CHECK(IDirectMusicPerformance8_MusicToReferenceTime(perf, DMUS_PPQ, &rt) == S_OK && rt == 5000000, "MusicToReferenceTime 1 beat");
-    CHECK(IDirectMusicPerformance8_ReferenceToMusicTime(perf, 5000000, &mt) == S_OK && mt == DMUS_PPQ, "ReferenceToMusicTime 1 beat");
+    CHECK(IDirectMusicPerformance8_MusicToReferenceTime(perf, 0, &rt0) == S_OK && rt0 > 0, "MusicToReferenceTime base");
+    CHECK(IDirectMusicPerformance8_MusicToReferenceTime(perf, DMUS_PPQ, &rt) == S_OK && rt == rt0 + 5000000, "MusicToReferenceTime 1 beat");
+    CHECK(IDirectMusicPerformance8_ReferenceToMusicTime(perf, rt0 + 5000000, &mt) == S_OK && mt == DMUS_PPQ, "ReferenceToMusicTime 1 beat");
 
     /* PMsg alloc / clone / free */
     DMUS_PMSG *pmsg = NULL, *copy = NULL;
