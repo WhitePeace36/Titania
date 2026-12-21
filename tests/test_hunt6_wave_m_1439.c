@@ -117,7 +117,44 @@ static void test_peb_cwd_live(void)
                 FreeLibrary(crt);
             }
 
+            /* 1d. Unreadable PAGE_NOACCESS / invalid PEB DosPath.Buffer falls back cleanly to host cwd (dirA) without crashing */
+            WCHAR fileA[MAX_PATH];
+            swprintf(fileA, MAX_PATH, L"%ls\\peb_cwd_hostA.txt", dirA);
+            HANDLE ha = CreateFileW(fileA, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (ha != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(ha, "FROM_HOST_A", 11, &wr, NULL);
+                CloseHandle(ha);
+            }
+            void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(noacc != NULL, "VirtualAlloc PAGE_NOACCESS");
+            if (noacc) {
+                dos->Buffer = (WCHAR *)noacc;
+                dos->Length = 32;
+                dos->MaximumLength = 64;
+                memset(got, 0, sizeof got);
+                glen = GetCurrentDirectoryW(MAX_PATH, got);
+                CHECK(glen > 0 && _wcsicmp(got, dirA) == 0, "PAGE_NOACCESS PEB DosPath falls back to host dirA");
+                HANDLE hfb = CreateFileW(L"peb_cwd_hostA.txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                CHECK(hfb != INVALID_HANDLE_VALUE, "relative CreateFileW with PAGE_NOACCESS PEB DosPath falls back cleanly to dirA");
+                if (hfb != INVALID_HANDLE_VALUE) {
+                    char buf[32] = { 0 };
+                    DWORD rd = 0;
+                    CHECK(ReadFile(hfb, buf, sizeof(buf) - 1, &rd, NULL) && rd == 11 && memcmp(buf, "FROM_HOST_A", 11) == 0,
+                          "fallback relative CreateFileW read FROM_HOST_A");
+                    CloseHandle(hfb);
+                }
+                VirtualFree(noacc, 0, MEM_RELEASE);
+            }
+            dos->Buffer = (WCHAR *)(ULONG_PTR)0x1000;
+            dos->Length = 32;
+            dos->MaximumLength = 64;
+            HANDLE hfb2 = CreateFileW(L"peb_cwd_hostA.txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hfb2 != INVALID_HANDLE_VALUE, "relative CreateFileW with invalid PEB DosPath ptr falls back cleanly");
+            if (hfb2 != INVALID_HANDLE_VALUE) CloseHandle(hfb2);
+
             *dos = saved;
+            DeleteFileW(fileA);
         }
     }
 

@@ -672,36 +672,53 @@ static char *cwd_get_host(void)
     }
     return r ? r : tt_unix_to_win(cwd);
 }
-/* Live PEB->ProcessParameters->CurrentDirectory.DosPath is the single source of truth once PEB is initialized,
- * so direct guest edits to CurrentDirectory.DosPath are observed by relative path resolution and CRT getcwd. */
-char *tt_cwd_get(void)
+static bool peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_len)
 {
     void *peb_p = tt_peb;
     if (tt_thread_has_teb()) {
         void *tp = NULL;
         if (tt_peek_ptr(tt_teb() + TEB_Peb, &tp) && tp) peb_p = tp;
     }
-    uint8_t *peb = (uint8_t *)peb_p;
     void *pp_p = NULL;
-    if (peb && tt_peek_ptr(peb + PEB_ProcessParameters, &pp_p) && pp_p) {
-        auto *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_p;
-        if (tt_mem_readable(&pp->CurrentDirectoryPath, sizeof(pp->CurrentDirectoryPath))) {
-            const WCHAR *p = *(const WCHAR *const volatile *)&pp->CurrentDirectoryPath.Buffer;
-            USHORT bytes = *(const volatile USHORT *)&pp->CurrentDirectoryPath.Length;
-            size_t len = bytes / sizeof(WCHAR);
-            if (p && len && tt_mem_readable(p, len * sizeof(WCHAR))) {
-                WCHAR sbuf[512];
-                WCHAR *buf = len <= 512 ? sbuf : (WCHAR *)malloc(len * sizeof(WCHAR));
-                if (buf) {
-                    memcpy(buf, p, len * sizeof(WCHAR));
-                    while (len && buf[len - 1] == 0) len--;
-                    if (len > 3 && buf[len - 1] == '\\') len--;
-                    char *u = len ? tt_w2u(buf, (int)len) : NULL;
-                    if (buf != sbuf) free(buf);
-                    if (u) return u;
-                }
-            }
+    if (!peb_p || !tt_peek_ptr((uint8_t *)peb_p + PEB_ProcessParameters, &pp_p) || !pp_p) return false;
+    auto *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_p;
+    void *p_raw = NULL;
+    uint16_t bytes = 0;
+    if (!tt_peek_ptr(&pp->CurrentDirectoryPath.Buffer, &p_raw) || !p_raw) return false;
+    if (!tt_peek_u16(&pp->CurrentDirectoryPath.Length, &bytes)) return false;
+    size_t len = bytes / sizeof(WCHAR);
+    if (!len) return false;
+    WCHAR *buf = len <= scap ? sbuf : (WCHAR *)malloc(len * sizeof(WCHAR));
+    if (!buf) return false;
+    const WCHAR *src = (const WCHAR *)p_raw;
+    for (size_t i = 0; i < len; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(src + i, &ch)) {
+            if (buf != sbuf) free(buf);
+            return false;
         }
+        buf[i] = ch;
+    }
+    *out_buf = buf;
+    *out_len = len;
+    return true;
+}
+static char *cwd_snap_to_utf8(WCHAR *buf, size_t len)
+{
+    while (len && buf[len - 1] == 0) len--;
+    if (len > 3 && buf[len - 1] == '\\') len--;
+    return len ? tt_w2u(buf, (int)len) : NULL;
+}
+/* Live PEB->ProcessParameters->CurrentDirectory.DosPath is the single source of truth once PEB is initialized,
+ * so direct guest edits to CurrentDirectory.DosPath are observed by relative path resolution and CRT getcwd. */
+char *tt_cwd_get(void)
+{
+    WCHAR sbuf[512], *buf = NULL;
+    size_t len = 0;
+    if (peb_cwd_snapshot(sbuf, 512, &buf, &len)) {
+        char *u = cwd_snap_to_utf8(buf, len);
+        if (buf != sbuf) free(buf);
+        if (u) return u;
     }
     return cwd_get_host();
 }
@@ -963,32 +980,22 @@ char *tt_win_to_unix(const char *win)
         if (!map_drive(drive, rest)) { free_tmp(); return NULL; }
     } else {
         /* If guest directly edited PEB->ProcessParameters->CurrentDirectory.DosPath away from what we
-         * published, resolve relative paths against the live PEB DosPath instead of Linux's host cwd. */
+         * published, resolve relative paths against that single fault-safe snapshot instead of Linux's host cwd. */
         static __thread int peb_rel_depth = 0;
         if (!verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
-            void *peb_p = tt_peb;
-            if (tt_thread_has_teb()) {
-                void *tp = NULL;
-                if (tt_peek_ptr(tt_teb() + TEB_Peb, &tp) && tp) peb_p = tp;
-            }
-            void *pp_p = NULL;
-            bool diverged = false;
-            if (peb_p && tt_peek_ptr((uint8_t *)peb_p + PEB_ProcessParameters, &pp_p) && pp_p) {
-                auto *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_p;
-                if (tt_mem_readable(&pp->CurrentDirectoryPath, sizeof(pp->CurrentDirectoryPath))) {
-                    const WCHAR *p = *(const WCHAR *const volatile *)&pp->CurrentDirectoryPath.Buffer;
-                    USHORT bytes = *(const volatile USHORT *)&pp->CurrentDirectoryPath.Length;
-                    size_t nch = bytes / sizeof(WCHAR);
-                    if (p && nch && tt_mem_readable(p, nch * sizeof(WCHAR))) {
-                        tt::ScopedRdLock rl(cwd_lock);
-                        if (!cwd_published_w.empty() &&
-                            (nch != cwd_published_w.size() || memcmp(p, cwd_published_w.data(), nch * sizeof(WCHAR)) != 0))
-                            diverged = true;
-                    }
+            WCHAR sbuf[512], *buf = NULL;
+            size_t nch = 0;
+            if (peb_cwd_snapshot(sbuf, 512, &buf, &nch)) {
+                bool diverged = false;
+                {
+                    tt::ScopedRdLock rl(cwd_lock);
+                    if (!cwd_published_w.empty() &&
+                        (nch != cwd_published_w.size() || memcmp(buf, cwd_published_w.data(), nch * sizeof(WCHAR)) != 0))
+                        diverged = true;
                 }
-            }
-            if (diverged) {
-                if (char *cw = tt_cwd_get()) {
+                char *cw = diverged ? cwd_snap_to_utf8(buf, nch) : NULL;
+                if (buf != sbuf) free(buf);
+                if (cw) {
                     if (isalpha((unsigned char)cw[0]) && cw[1] == ':') {
                         std::string full = cw;
                         if (full.back() != '\\') full += '\\';
@@ -2436,11 +2443,6 @@ static WCHAR *peb_env_copy_w_locked(void)
     w[chars - 1] = 0;
     if (chars >= 2 && w[chars - 2] != 0) w[chars - 2] = 0;
     return w;
-}
-WCHAR *peb_env_copy_w(void)
-{
-    tt::ScopedRdLock rl(env_rwlock);
-    return peb_env_copy_w_locked();
 }
 /* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
 static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)

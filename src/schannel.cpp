@@ -2343,7 +2343,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     return st;
 }
 
-SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
+SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq, const SecBufSnap *pre_snap = nullptr)
 {
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
@@ -2351,8 +2351,16 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
     if (!c->done) return SEC_E_INVALID_HANDLE;
     if (c->ntlm) return ntlm_encrypt(c.get(), qop, d, seq);
     if (c->manual) accept_peer(c.get());
-    SecBufSnap s;
-    if (!snap_bufdesc(d, s, true)) return SEC_E_INVALID_TOKEN;
+    SecBufSnap local_s;
+    const SecBufSnap *sp = pre_snap;
+    if (sp) {
+        if (!sp->count || !sp->guest || !tt_mem_writable(sp->guest, (size_t)sp->count * sizeof(SecBuffer)))
+            return SEC_E_INVALID_TOKEN;
+    } else {
+        if (!snap_bufdesc(d, local_s, true)) return SEC_E_INVALID_TOKEN;
+        sp = &local_s;
+    }
+    const SecBufSnap &s = *sp;
     int hi = snap_find(s, SECBUFFER_STREAM_HEADER);
     int di = snap_find(s, SECBUFFER_DATA);
     int ti = snap_find(s, SECBUFFER_STREAM_TRAILER);
@@ -2396,7 +2404,7 @@ SECURITY_STATUS encrypt(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
     return SEC_E_OK;
 }
 
-SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
+SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop, const SecBufSnap *pre_snap = nullptr)
 {
     ctx_ref c = get_ctx(h);
     if (!c || !d) return SEC_E_INVALID_HANDLE;
@@ -2405,8 +2413,16 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d, ULONG seq, ULONG *qop)
         if (!c->done) return SEC_E_INVALID_HANDLE;
         return ntlm_decrypt(c.get(), d, seq, qop);
     }
-    SecBufSnap s;
-    if (!snap_bufdesc(d, s, true)) return SEC_E_INVALID_TOKEN;
+    SecBufSnap local_s;
+    const SecBufSnap *sp = pre_snap;
+    if (sp) {
+        if (!sp->count || !sp->guest || !tt_mem_writable(sp->guest, (size_t)sp->count * sizeof(SecBuffer)))
+            return SEC_E_INVALID_TOKEN;
+    } else {
+        if (!snap_bufdesc(d, local_s, true)) return SEC_E_INVALID_TOKEN;
+        sp = &local_s;
+    }
+    const SecBufSnap &s = *sp;
     int di = snap_find(s, SECBUFFER_DATA);
     if (di < 0 || !s.bufs[di].pvBuffer) return SEC_E_INVALID_TOKEN;
     uint8_t *p = (uint8_t *)s.bufs[di].pvBuffer;
@@ -3170,7 +3186,7 @@ static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBuff
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
     if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
     if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
-    SECURITY_STATUS st = encrypt(h, qop, d, seq);
+    SECURITY_STATUS st = encrypt(h, qop, d, seq, &s);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("EncryptMessage", d, st);
     return st;
 }
@@ -3187,7 +3203,7 @@ static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, 
     SecBufSnap s;
     if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage in", d, 0);
-    SECURITY_STATUS st = decrypt(h, d, seq, qop);
+    SECURITY_STATUS st = decrypt(h, d, seq, qop, &s);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage", d, st);
     return st;
 }
