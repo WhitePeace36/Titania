@@ -126,31 +126,51 @@ static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, P
     }
     out.back() = p3;
 }
-/* adaptive de Casteljau subdivision for ID2D1Geometry::Simplify / ComputeArea (matches Direct2D Linf flatness) */
-static void simplify_bezier_rec(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol, int depth)
-{
-    Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
-    float dd = fmaxf(fmaxf(fabsf(d1.x), fabsf(d1.y)), fmaxf(fabsf(d2.x), fabsf(d2.y)));
-    if (dd <= tol || depth >= 9) {
-        out.push_back(p3);
-        return;
-    }
-    Pt q0 = (p0 + p1) * 0.5f, q1 = (p1 + p2) * 0.5f, q2 = (p2 + p3) * 0.5f;
-    Pt r0 = (q0 + q1) * 0.5f, r1 = (q1 + q2) * 0.5f;
-    Pt m = (r0 + r1) * 0.5f;
-    simplify_bezier_rec(out, p0, q0, r0, m, tol, depth + 1);
-    simplify_bezier_rec(out, m, r1, q2, p3, tol, depth + 1);
-}
-static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
-{
-    simplify_bezier_rec(out, p0, p1, p2, p3, tol, 0);
-}
 static bool unit_dir(Pt d, Pt &out)
 {
     float l = len(d);
     if (!(l > 1e-7f) || !isfinite(l)) return false;
     out = { d.x / l, d.y / l };
     return true;
+}
+/* adaptive de Casteljau subdivision (matches Direct2D Linf flatness; when smooth/tan are
+ * given, emits exact curve tangents at interior vertices for stroke widening) */
+static void simplify_bezier_rec(std::vector<Pt> &out, std::vector<uint8_t> *smooth, std::vector<Pt> *tan,
+                                Pt p0, Pt p1, Pt p2, Pt p3, float tol, int depth, const Mat *metric, bool is_last)
+{
+    Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
+    if (metric) {
+        d1 = { metric->_11 * d1.x + metric->_21 * d1.y, metric->_12 * d1.x + metric->_22 * d1.y };
+        d2 = { metric->_11 * d2.x + metric->_21 * d2.y, metric->_12 * d2.x + metric->_22 * d2.y };
+    }
+    float dd = fmaxf(fmaxf(fabsf(d1.x), fabsf(d1.y)), fmaxf(fabsf(d2.x), fabsf(d2.y)));
+    if (!isfinite(dd) || (dd <= tol && (!smooth || depth >= 1)) || depth >= 9) {
+        out.push_back(p3);
+        if (smooth) {
+            if (is_last) {
+                smooth->push_back(0);
+                if (tan) tan->push_back({ 0, 0 });
+            } else {
+                Pt t = { 0, 0 };
+                bool ok = unit_dir(p3 - p2, t) || unit_dir(p3 - p1, t) || unit_dir(p3 - p0, t);
+                smooth->push_back(ok ? 1 : 0);
+                if (tan) tan->push_back(ok ? t : Pt{ 0, 0 });
+            }
+        }
+        return;
+    }
+    Pt q0 = (p0 + p1) * 0.5f, q1 = (p1 + p2) * 0.5f, q2 = (p2 + p3) * 0.5f;
+    Pt r0 = (q0 + q1) * 0.5f, r1 = (q1 + q2) * 0.5f;
+    Pt m = (r0 + r1) * 0.5f;
+    simplify_bezier_rec(out, smooth, tan, p0, q0, r0, m, tol, depth + 1, metric, false);
+    simplify_bezier_rec(out, smooth, tan, m, r1, q2, p3, tol, depth + 1, metric, is_last);
+}
+static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol,
+                            std::vector<uint8_t> *smooth = nullptr, std::vector<Pt> *tan = nullptr, const Mat *metric = nullptr)
+{
+    if (smooth && smooth->size() < out.size()) smooth->resize(out.size(), 0);
+    if (tan && tan->size() < out.size()) tan->resize(out.size(), { 0, 0 });
+    simplify_bezier_rec(out, smooth, tan, p0, p1, p2, p3, tol, 0, metric, true);
 }
 void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points, bool pow2, const Mat *metric)
 {
@@ -185,7 +205,7 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                     cur_has_tout = unit_dir(end - b, cur_tout) || unit_dir(end - a, cur_tout) || unit_dir(end - last, cur_tout);
                 }
                 if (unstroked) {}
-                else if (pow2) simplify_bezier(cur.p, last, a, b, end, tol);
+                else if (pow2) simplify_bezier(cur.p, last, a, b, end, tol, for_stroke ? &cur.smooth : nullptr, for_stroke ? &cur.tan : nullptr, metric);
                 else flatten_bezier(cur.p, for_stroke ? &cur.smooth : nullptr, last, a, b, end, tol, metric);
                 i += 3;
             } else {
@@ -196,13 +216,18 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                     cur_tout = cur_tin;
                     cur.p.push_back(end);
                     if (!cur.smooth.empty()) cur.smooth.push_back(0);
+                    if (!cur.tan.empty()) cur.tan.push_back({ 0, 0 });
                 }
                 i++;
             }
             if (!unstroked) {
-                if (for_stroke && !pow2 && prev_has_tan && cur_has_tin && (prev_curve || cur_curve) && dot(prev_tout, cur_tin) > 0.9999f) {
+                if (for_stroke && prev_has_tan && cur_has_tin && (prev_curve || cur_curve) && dot(prev_tout, cur_tin) > 0.9999f) {
                     if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
                     cur.smooth[jidx] = 1;
+                    if (pow2) {
+                        if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                        cur.tan[jidx] = prev_tout;
+                    }
                 }
                 if (!first_has_tan && cur_has_tin) { first_has_tan = true; first_tin = cur_tin; first_curve = cur_curve; }
                 if (cur_has_tout) { prev_has_tan = true; prev_tout = cur_tout; prev_curve = cur_curve; }
@@ -212,6 +237,7 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 if (cur.p.size() > 1) { cur.closed = false; out.push_back(cur); }
                 cur.p.clear();
                 cur.smooth.clear();
+                cur.tan.clear();
                 cur.p.push_back(end);
                 split = true;
                 prev_has_tan = false; prev_curve = false;
@@ -222,7 +248,7 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
         if (split) {
             cur.closed = false;
             if (f.closed) cur.p.push_back(start);   /* the implicit closing line */
-        } else if (for_stroke && !pow2 && f.closed && cur.p.size() > 1) {
+        } else if (for_stroke && f.closed && cur.p.size() > 1) {
             /* closing segment from last to start if not already closed at start */
             Pt close_tan = { 0, 0 };
             bool has_close = unit_dir(start - last, close_tan);
@@ -230,14 +256,26 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 if (prev_has_tan && prev_curve && dot(prev_tout, close_tan) > 0.9999f) {
                     if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
                     cur.smooth.back() = 1;
+                    if (pow2) {
+                        if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                        cur.tan.back() = prev_tout;
+                    }
                 }
                 if (first_has_tan && first_curve && dot(close_tan, first_tin) > 0.9999f) {
                     if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
                     cur.smooth[0] = 1;
+                    if (pow2) {
+                        if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                        cur.tan[0] = close_tan;
+                    }
                 }
             } else if (prev_has_tan && first_has_tan && (prev_curve || first_curve) && dot(prev_tout, first_tin) > 0.9999f) {
                 if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
                 cur.smooth[0] = 1;
+                if (pow2) {
+                    if (cur.tan.size() < cur.p.size()) cur.tan.resize(cur.p.size(), { 0, 0 });
+                    cur.tan[0] = prev_tout;
+                }
             }
         }
         total += cur.p.size();
@@ -305,21 +343,25 @@ static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const S
 /* one polyline (no dashes): a single outline (closed: one per side). Polygons per segment and join would overlap on
  * the inner side of every bend, and the rasterizer, which adds up areas, would count the pixels at the edge twice */
 static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool closed, float hw, const StrokeProps &s,
-                        UINT32 cap0, UINT32 cap1, float tol, const std::vector<uint8_t> *smooth_in = nullptr)
+                        UINT32 cap0, UINT32 cap1, float tol, const std::vector<uint8_t> *smooth_in = nullptr,
+                        const std::vector<Pt> *tan_in = nullptr)
 {
     auto add = [&](std::vector<Pt> &&p) { Poly q; q.p = std::move(p); q.closed = true; out.push_back(std::move(q)); };
     /* drop repeated points, and those that are not finite: their neighbours are joined */
     std::vector<Pt> p;
     std::vector<uint8_t> sm;
+    std::vector<Pt> tn;
     for (size_t idx = 0; idx < pts.size(); idx++) {
         Pt q = pts[idx];
         uint8_t is_sm = smooth_in && idx < smooth_in->size() ? (*smooth_in)[idx] : 0;
+        Pt is_tn = tan_in && idx < tan_in->size() ? (*tan_in)[idx] : Pt{ 0, 0 };
         if (isfinite(q.x) && isfinite(q.y) && (p.empty() || q.x != p.back().x || q.y != p.back().y)) {
             p.push_back(q);
             sm.push_back(is_sm);
+            tn.push_back(is_tn);
         }
     }
-    if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) { p.pop_back(); sm.pop_back(); }
+    if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) { p.pop_back(); sm.pop_back(); tn.pop_back(); }
     if (p.empty()) return;
     std::vector<Pt> side[2];   /* right (-perp) and left (+perp) edge, both along the line */
     if (p.size() == 1) {
@@ -360,6 +402,12 @@ static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool
         Pt v = p[i], o = perp(b.d) * hw;
         float cr = cross(a.d, b.d), dt = dot(a.d, b.d);
         if (fabsf(cr) < 1e-6f && dt > 0) { side[0].push_back(v - o); side[1].push_back(v + o); continue; }   /* straight on */
+        if (sm[i] && dt > 0.f && len(tn[i]) > 0.5f && dot(tn[i], a.d) > 0.f && dot(tn[i], b.d) > 0.f) {
+            Pt ot = perp(tn[i]) * hw;
+            side[0].push_back(v - ot);
+            side[1].push_back(v + ot);
+            continue;
+        }
         int in = cr > 0;
         add_join(side[!in], v, a.d, b.d, hw, s, tol, sm[i] != 0);
         /* inner side: where the two edges meet, if both are long enough (also for the corner that is cut off).
@@ -491,11 +539,11 @@ void stroke(const std::vector<Poly> &in, float width, const StrokeProps &s, floa
     double period = pat.size() & 1 ? 2 * total : total;   /* an odd pattern swaps on and off every time round */
     size_t steps = 0, start = out.size();
     for (const Poly &poly : in) {
-        if (pat.empty()) { stroke_line(out, poly.p, poly.closed, hw, s, s.start_cap, s.end_cap, tol, poly.smooth.empty() ? nullptr : &poly.smooth); continue; }
+        if (pat.empty()) { stroke_line(out, poly.p, poly.closed, hw, s, s.start_cap, s.end_cap, tol, poly.smooth.empty() ? nullptr : &poly.smooth, poly.tan.empty() ? nullptr : &poly.tan); continue; }
         if (!dash_line(out, poly, pat, period, hw, s, tol, vis, steps)) {
             TT_FIXME("d2d1: more than %u dash transitions: drawn as a solid stroke\n", (unsigned)MAX_DASH_STEPS);
             out.resize(start);
-            for (const Poly &p : in) stroke_line(out, p.p, p.closed, hw, s, s.start_cap, s.end_cap, tol, p.smooth.empty() ? nullptr : &p.smooth);
+            for (const Poly &p : in) stroke_line(out, p.p, p.closed, hw, s, s.start_cap, s.end_cap, tol, p.smooth.empty() ? nullptr : &p.smooth, p.tan.empty() ? nullptr : &p.tan);
             return;
         }
     }

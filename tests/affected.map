@@ -7893,3 +7893,7 @@ src/user32_msg.cpp             ^test_user32_clip_msg_p2_1438\b
 src/user32_window.cpp          ^test_user32_clip_msg_p2_1438\b
 src/user32_xlate.cpp           ^test_user32_clip_msg_p2_1438\b
 tests/test_user32_clip_msg_p2_1438.c ^test_user32_clip_msg_p2_1438\b
+src/d2d1.h                     ^(d2d1|d2d1_geom|test_wave_v_conf_tail_1439)\b
+src/d2d1_geom.cpp              ^(d2d1|d2d1_geom|test_wave_v_conf_tail_1439)\b
+src/d2d1_target.cpp            ^(d2d1|test_wave_v_conf_tail_1439)\b
+tests/test_wave_v_conf_tail_1439.c ^test_wave_v_conf_tail_1439\b

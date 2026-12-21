@@ -3181,6 +3181,11 @@ run "hunt6_dcomp_sync_com_perf_1438 (Hunt-6 Wave F: dcomp off-lock destroy/compo
 run "test_hunt6_wave_q_1439 (Hunt-6 Wave Q: reg sync-watch UAF/nosuspend/symlink, svc traversal, sync/spawn/misc/ntdll ABA, live PEB env, 0-XMM CoTaskMem/ErrorMode/PropVariant, PV depth cap)" "TEST_HUNT6_WAVE_Q_1439 OK" sh -c 'exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 WAVEQ_PFX="$TITANIA_PREFIX" ../titania test_hunt6_wave_q_1439.exe'
 run "wave_u_conf_shell_cmd_1439 (Wave U: SHAppBarMessage work-area ABN_POSCHANGED & hardening, lz32 OF_EXIST fallback, cmd dir switches, wbemprox parity, winhttp offline error parity)" "TEST_WAVE_U_CONF_SHELL_CMD_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_u_conf_shell_cmd_1439.exe
 run "test_user32_clip_msg_p2_1438 (Wave 1438: user32 clipboard/win/msg/dialog/stdctrls + explorer Shell_TrayWnd + DD3 bg focus)" "TEST_USER32_CLIP_MSG_P2_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_user32_clip_msg_p2_1438.exe
+if have_dll d3d11.dll && have_dll dxgi.dll; then
+    run "test_wave_v_conf_tail_1439 (Wave V Phase 1 tail: d2d1 adaptive Linf curve flattening & tangent widening under non-uniform DPI, plus prntvpt/localui/odbc32 parity)" "TEST_WAVE_V_CONF_TAIL_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_v_conf_tail_1439.exe
+else
+    run "test_wave_v_conf_tail_1439 (Wave V Phase 1 tail without DXVK: d2d1 geometry + prntvpt/localui/odbc32 parity)" "TEST_WAVE_V_CONF_TAIL_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_v_conf_tail_1439.exe nogpu
+fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
