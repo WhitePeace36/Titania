@@ -289,30 +289,48 @@ static void test_user32_misc(const char *argv0)
 
     /* Truncated SizeOfOptionalHeader (< 70) must not be classified as CUI by proc_is_console_image */
     {
-        char tdir[MAX_PATH] = { 0 }, texe[MAX_PATH] = { 0 };
+        char tdir[MAX_PATH] = { 0 }, texe[MAX_PATH] = { 0 }, texe_run[MAX_PATH] = { 0 }, texe_trunc[MAX_PATH] = { 0 };
         DWORD n = GetTempPathA(sizeof tdir, tdir);
         CHECK(n > 0 && n < sizeof tdir, "GetTempPathA");
-        snprintf(texe, sizeof texe, "%swave_p_trunc_pe_%lu.exe", tdir, GetCurrentProcessId());
-        if (CopyFileA(argv0, texe, FALSE)) {
-            char tcmd[MAX_PATH + 32];
-            snprintf(tcmd, sizeof tcmd, "\"%s\" child_cui", texe);
+        DWORD pid = GetCurrentProcessId();
+        snprintf(texe, sizeof texe, "%swave_p_trunc_pe_%lu.exe", tdir, pid);
+        snprintf(texe_run, sizeof texe_run, "%swave_p_trunc_pe_%lu.run.exe", tdir, pid);
+        snprintf(texe_trunc, sizeof texe_trunc, "%swave_p_trunc_pe_%lu.trunc.exe", tdir, pid);
+        if (CopyFileA(argv0, texe, FALSE) && CopyFileA(argv0, texe_trunc, FALSE)) {
+            HANDLE hf = CreateFileA(texe_trunc, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE, "open trunc temp exe for patch err=%lu", GetLastError());
+            BOOL patched = FALSE;
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD lfanew = 0, nr = 0;
+                SetFilePointer(hf, 60, NULL, FILE_BEGIN);
+                if (ReadFile(hf, &lfanew, 4, &nr, NULL) && nr == 4) {
+                    WORD tiny_opt = 32; /* < 70: Subsystem at +68 lies past SizeOfOptionalHeader */
+                    SetFilePointer(hf, (LONG)(lfanew + 20), NULL, FILE_BEGIN);
+                    patched = WriteFile(hf, &tiny_opt, 2, &nr, NULL) && nr == 2;
+                    FlushFileBuffers(hf);
+                }
+                CloseHandle(hf);
+            }
+            CHECK(patched, "patch SizeOfOptionalHeader in trunc temp exe");
+
+            char ev_name[64];
+            snprintf(ev_name, sizeof ev_name, "wave_p_trunc_pe_ready_%lu", pid);
+            HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ev_name);
+            CHECK(ev != NULL, "CreateEventA ready failed err=%lu", GetLastError());
+            char tcmd[MAX_PATH + 96];
+            snprintf(tcmd, sizeof tcmd, "\"%s\" child_cui %s", texe, ev_name);
             STARTUPINFOA tsi = { sizeof tsi };
             PROCESS_INFORMATION tpi = { 0 };
-            if (CreateProcessA(texe, tcmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &tsi, &tpi)) {
-                CHECK(WaitForInputIdle(tpi.hProcess, 50) == WAIT_FAILED, "WaitForInputIdle(suspended CUI) expected WAIT_FAILED");
-                HANDLE hf = CreateFileA(texe, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                CHECK(hf != INVALID_HANDLE_VALUE, "open temp exe for patch err=%lu", GetLastError());
-                if (hf != INVALID_HANDLE_VALUE) {
-                    DWORD lfanew = 0, nr = 0;
-                    SetFilePointer(hf, 60, NULL, FILE_BEGIN);
-                    if (ReadFile(hf, &lfanew, 4, &nr, NULL) && nr == 4) {
-                        WORD tiny_opt = 32; /* < 70: Subsystem at +68 lies past SizeOfOptionalHeader */
-                        SetFilePointer(hf, (LONG)(lfanew + 20), NULL, FILE_BEGIN);
-                        WriteFile(hf, &tiny_opt, 2, &nr, NULL);
-                        FlushFileBuffers(hf);
-                    }
-                    CloseHandle(hf);
+            if (ev && patched && CreateProcessA(texe, tcmd, NULL, NULL, FALSE, 0, NULL, NULL, &tsi, &tpi)) {
+                /* Wait until child finishes loading texe, then swap in the truncated PE at texe's path */
+                DWORD wr = WaitForSingleObject(ev, 5000);
+                CHECK(wr == WAIT_OBJECT_0, "child ready event wait got %#lx", wr);
+                CHECK(WaitForInputIdle(tpi.hProcess, 50) == WAIT_FAILED, "WaitForInputIdle(live CUI) expected WAIT_FAILED");
+                BOOL mv1 = MoveFileExA(texe, texe_run, MOVEFILE_REPLACE_EXISTING);
+                BOOL mv2 = mv1 && MoveFileExA(texe_trunc, texe, MOVEFILE_REPLACE_EXISTING);
+                CHECK(mv1 && mv2, "swap truncated PE into texe path failed (mv1=%d mv2=%d err=%lu)", mv1, mv2, GetLastError());
+                if (mv1 && mv2) {
                     DWORD w2 = WaitForInputIdle(tpi.hProcess, 50);
                     CHECK(w2 == 0, "WaitForInputIdle(truncated SizeOfOptionalHeader) got %#lx expected 0", w2);
                 }
@@ -320,11 +338,16 @@ static void test_user32_misc(const char *argv0)
                 WaitForSingleObject(tpi.hProcess, 5000);
                 CloseHandle(tpi.hThread);
                 CloseHandle(tpi.hProcess);
-            } else {
-                CHECK(0, "CreateProcess suspended temp exe failed err=%lu", GetLastError());
+            } else if (ev && patched) {
+                CHECK(0, "CreateProcess temp exe failed err=%lu", GetLastError());
             }
+            if (ev) CloseHandle(ev);
             DeleteFileA(texe);
+            DeleteFileA(texe_run);
+            DeleteFileA(texe_trunc);
         } else {
+            DeleteFileA(texe);
+            DeleteFileA(texe_trunc);
             CHECK(0, "CopyFileA temp exe failed err=%lu", GetLastError());
         }
     }
@@ -574,6 +597,15 @@ static void test_listbox_and_combobox(void)
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "child_cui") == 0) {
+        if (argc >= 3) {
+            HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]);
+            if (ev) {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+            Sleep(60000);
+            return 0;
+        }
         Sleep(100);
         return 0;
     }
