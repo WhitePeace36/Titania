@@ -26428,6 +26428,97 @@ public:
             old_site.reset();
             return S_OK;
         }
+        if (ss == 5 /* INITIALIZED */) {
+            ComBox<IActiveScriptSite_> notify;
+            ComBox<ScriptDispatchObj> old_gd;
+            ComBox<ScriptDispatchObj> next_gd;
+            std::vector<ScriptNamedItem> dropped_items;
+            std::vector<ComBox<ScriptDispatchObj>> dropped_cds;
+            auto reset_named_items_locked = [&]() {
+                std::vector<ScriptNamedItem> kept;
+                for (auto &ni : rt_->named_items) {
+                    if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
+                        if (ni.code_disp) { ComBox<ScriptDispatchObj> cd; cd.swap(ni.code_disp); dropped_cds.push_back(std::move(cd)); }
+                        ni.dispid_cache.clear();
+                        kept.push_back(std::move(ni));
+                    } else {
+                        dropped_items.push_back(std::move(ni));
+                    }
+                }
+                rt_->named_items.swap(kept);
+            };
+            LONG prev_state = 0;
+            pthread_mutex_lock(&mu_);
+            prev_state = state_;
+            if (prev_state == 4 /* CLOSED */ || prev_state == 0 /* UNINITIALIZED */) {
+                pthread_mutex_unlock(&mu_);
+                return E_UNEXPECTED_;
+            }
+            if (prev_state == 5 /* INITIALIZED */) {
+                pthread_mutex_lock(&rt_->mu);
+                bool has_site = (bool)rt_->site;
+                if (has_site) {
+                    pending_scripts_ = persistent_scripts_;
+                    __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
+                    rt_->interrupt_has_custom_ei = false;
+                    reset_named_items_locked();
+                }
+                pthread_mutex_unlock(&rt_->mu);
+                pthread_mutex_unlock(&mu_);
+                for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
+                for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
+                return has_site ? S_OK : E_UNEXPECTED_;
+            }
+            pthread_mutex_unlock(&mu_);
+
+            next_gd = build_global_builtins();
+            if (!next_gd) return E_OUTOFMEMORY;
+
+            pthread_mutex_lock(&mu_);
+            prev_state = state_;
+            if (prev_state == 4 /* CLOSED */ || prev_state == 0 /* UNINITIALIZED */) {
+                pthread_mutex_unlock(&mu_);
+                next_gd.reset();
+                return E_UNEXPECTED_;
+            }
+            pthread_mutex_lock(&rt_->mu);
+            notify = rt_->site;
+            if (!notify) {
+                pthread_mutex_unlock(&rt_->mu);
+                pthread_mutex_unlock(&mu_);
+                next_gd.reset();
+                return E_UNEXPECTED_;
+            }
+            state_ = 5; /* SCRIPTSTATE_INITIALIZED */
+            old_gd.swap(global_disp_);
+            global_disp_ = next_gd;
+            pending_scripts_ = persistent_scripts_;
+            rt_->global_scope = next_gd;
+            __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
+            rt_->interrupt_has_custom_ei = false;
+            rt_->option_explicit = false;
+            rt_->vbs_global_decls.clear();
+            rt_->vbs_classes.clear();
+            reset_named_items_locked();
+            pthread_mutex_unlock(&rt_->mu);
+            pthread_mutex_unlock(&mu_);
+
+            for (auto &cd : dropped_cds) if (cd) cd->ptr->clear_props();
+            dropped_cds.clear();
+            for (auto &it : dropped_items) if (it.code_disp) it.code_disp->ptr->clear_props();
+            dropped_items.clear();
+            old_gd.reset();
+            if (!rt_->is_vbscript) script_collect_garbage(rt_);
+            next_gd.reset();
+            if (prev_state != 5 && notify && probe_com_vtable(notify->ptr, 11)) {
+                tt::AppCall app;
+                if (prev_state == 2 /* CONNECTED */)
+                    notify->ptr->OnStateChange(3 /* DISCONNECTED */);
+                notify->ptr->OnStateChange(5 /* INITIALIZED */);
+            }
+            notify.reset();
+            return S_OK;
+        }
 
         ComBox<IActiveScriptSite_> notify;
         std::vector<QueuedScript> to_run;
@@ -26477,8 +26568,6 @@ public:
         }
         if (notify && probe_com_vtable(notify->ptr, 11)) {
             tt::AppCall app;
-            if (ss == 5 /* INITIALIZED */ && prev_state == 2 /* CONNECTED */)
-                notify->ptr->OnStateChange(3 /* DISCONNECTED */);
             notify->ptr->OnStateChange(ss);
         }
         for (const auto &qs : to_run) {

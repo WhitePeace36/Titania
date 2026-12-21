@@ -1582,10 +1582,11 @@ public:
                     size_t avail = copy.size() - pos;
                     pos += (clen < avail ? (size_t)clen : avail);
                 }
-                if ((uint64_t)pos <= (uint64_t)INT64_MAX && start_pos <= (uint64_t)INT64_MAX - (uint64_t)pos &&
+                uint64_t upos = pos;
+                if (upos <= (uint64_t)INT64_MAX && start_pos <= (uint64_t)INT64_MAX - upos &&
                     tt_probe_com_iface(pStm, 6, true)) {
                     tt::AppCall app;
-                    (void)pStm->Seek((int64_t)(start_pos + (uint64_t)pos), 0 /* STREAM_SEEK_SET */, nullptr);
+                    (void)pStm->Seek((int64_t)(start_pos + upos), 0 /* STREAM_SEEK_SET */, nullptr);
                 }
             }
             if (hook_) hook_(hook_ctx_, copy);
@@ -4384,6 +4385,7 @@ public:
     HRESULT WINAPI ConvertPChannel(DWORD dwPChannelIn, DWORD *pdwPChannelOut) override
     {
         if (!pdwPChannelOut || !tt_mem_writable(pdwPChannelOut, sizeof(DWORD))) return E_POINTER;
+        if (dwPChannelIn >= pchannel_count_) return DMUS_E_NOT_FOUND_;
         *pdwPChannelOut = dwPChannelIn;
         return S_OK;
     }

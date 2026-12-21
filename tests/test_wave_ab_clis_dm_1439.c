@@ -402,8 +402,8 @@ static void test_dmusic_i386(void)
             CHECK(IDirectMusicPerformance8_GetDefaultAudioPath(perf2, &ap) == S_OK && ap != NULL);
             if (ap) {
                 DWORD out_pc = 0xdeadbeef;
-                CHECK(IDirectMusicAudioPath_ConvertPChannel(ap, 15, &out_pc) == S_OK);
-                CHECK(FAILED(IDirectMusicAudioPath_ConvertPChannel(ap, 16, &out_pc)));
+                CHECK(IDirectMusicAudioPath_ConvertPChannel(ap, 15, &out_pc) == S_OK && out_pc == 15);
+                CHECK(IDirectMusicAudioPath_ConvertPChannel(ap, 16, &out_pc) == DMUS_E_NOT_FOUND && out_pc == 15);
                 IDirectMusicAudioPath_Release(ap);
             }
             IDirectMusicPerformance8_CloseDown(perf2);
