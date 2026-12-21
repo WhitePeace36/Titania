@@ -3095,6 +3095,7 @@ run "wave_1407_h4_unify_poll_riff (Wave 1407: Hunt-4D/4E/4B poll_eintr, signed-c
 run "wave_1405_h4_sibs_safety (Wave 1405: Hunt-4A sibling safety/TOCTOU/unwind-locks across 20 files + Hunt-4C/D/E cleanups)" "WAVE_1405_H4_SIBS_SAFETY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1405_h4_sibs_safety.exe
 run "wave_1406_h4_k32_crt_net (Wave 1406: Hunt-4B/C/D/E K32/NTDLL/CRT/Winsock/DInput 0-XMM, Audio atomic+LRU, MSXML per-doc locks, Crypto/GIT/DNS rwlocks, WinINet/HTTP/Script/USP10/VFW/Sync)" "WAVE_1406_H4_K32_CRT_NET OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1406_h4_k32_crt_net.exe
 run "wave_1408_h4_alloc_unify (Wave 1408: Hunt-4D dynamic allocator lookup elimination + Hunt-4E shell32_pidl/rpcrt4_ext side-table bounds + tt::UnwindLock)" "WAVE_1408_H4_ALLOC_UNIFY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1408_h4_alloc_unify.exe
+run "wave_1409_h4_tls_apc_iocp (Wave 1409: Hunt-4 Finale — local-exec TLS, APC payload drop on teardown/OOM, lock-free CloseHandle/ExitThread async_io_inflight & httpapi queue count, 0-XMM wmemcpy_s/wmemmove_s)" "WAVE_1409_H4_TLS_APC_IOCP OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1409_h4_tls_apc_iocp.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

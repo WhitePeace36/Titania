@@ -1283,7 +1283,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         }
     }
     pthread_mutex_unlock(&suspend_lock);
-    if (teardown_io) ::tt_io_thread_exit(t);
+    if (teardown_io) { ::tt_io_thread_exit(t); tt_apc_drain_free(t); }
     if (killed_running) tt_dbg_thread_teardown(t);
     if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }

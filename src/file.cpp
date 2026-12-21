@@ -1365,7 +1365,7 @@ tt::Ref tt_file::file_handle(HANDLE h)
  * FILE_FLAG_OVERLAPPED an OVERLAPPED only carries the offset and event: the call is synchronous. */
 /* uring.cpp: seekable files of overlapped handles; -2 when io_uring is unavailable */
 typedef void (WINAPI *io_completion_t)(DWORD, DWORD, void *);
-extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc = nullptr, bool already_pending = false, uint64_t issuer_override = 0, DWORD *err_out = nullptr);
+extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc = nullptr, bool already_pending = false, uint64_t issuer_override = 0, DWORD *err_out = nullptr, tt_thread *issuer_th_override = nullptr);
 extern int tt_uring_file_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, io_completion_t apc);
 extern void tt_ov_wait_sync(void *ovp);
 /* Cached seekability in o->u.file.waits bits 3..4 (bits 0..1: sync_waits, bit 2: NO_NOWAIT, bits 5..6: iocp fd_kind). */
@@ -1871,7 +1871,7 @@ static void queue_ex_apc(io_completion_t fn, DWORD err, DWORD bytes, void *ov)
     ex_apc *a = (ex_apc *)malloc(sizeof *a);
     if (!a) return;
     a->fn = fn; a->err = err; a->bytes = bytes; a->ov = ov;
-    tt_queue_apc(tt_current(), ex_apc_thunk, (ULONG_PTR)a);
+    tt_queue_apc(tt_current(), ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
 }
 static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion_t cb, bool write)
 {

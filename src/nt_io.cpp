@@ -103,7 +103,7 @@ void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb)
     nt_apc *a = (nt_apc *)malloc(sizeof *a);
     if (!a) return;
     *a = { (void (WINAPI *)(void *, void *, ULONG))fn, ctx, iosb };
-    if (!tt_queue_apc(t, nt_apc_thunk, (ULONG_PTR)a)) free(a);
+    tt_queue_apc(t, nt_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
 }
 
 static __attribute__((noinline, cold)) void trace_nt_io_done(const void *iosb, const void *ctx, DWORD status, ULONG_PTR bytes, const void *ev, const void *port)

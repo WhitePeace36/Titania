@@ -1140,6 +1140,7 @@ uint64_t g_next_id = 1;
 std::vector<HttpListener *> g_listeners;
 std::vector<HttpUrlReg *> g_all_urls;
 std::vector<HttpQueue *> g_queues;
+uint32_t g_http_queue_count = 0;
 std::vector<HttpServerSession *> g_sessions;
 std::vector<HttpUrlGroup *> g_groups;
 std::unordered_map<uint64_t, HttpConn *> g_conns;
@@ -2740,11 +2741,14 @@ void http_queue_last_close(void *data)
         destroy_conn_locked(c, done);
 
     q->queued_conns.clear();
+    size_t before_q = g_queues.size();
     g_queues.erase(std::remove(g_queues.begin(), g_queues.end(), q), g_queues.end());
+    uint32_t removed_q = (uint32_t)(before_q - g_queues.size());
     close_fds_sync_locked(fds_to_close);
     maybe_stop_io_thread_locked();
     wait_flush_barrier_locked();
     unlock_and_flush_done(done);
+    if (removed_q) __atomic_sub_fetch(&g_http_queue_count, removed_q, __ATOMIC_RELEASE);
 }
 
 void http_queue_destroy(void *data)
@@ -2882,6 +2886,7 @@ bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only)
 void tt_http_thread_gone(tt_thread *t)
 {
     if (!t || !t->serial) return;
+    if (__atomic_load_n(&g_http_queue_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<AsyncDone> done;
     bool any = false;
     pthread_mutex_lock(&g_mu);
@@ -3071,6 +3076,7 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
         return ERR_NOT_ENOUGH_MEMORY;
     }
     g_queues.push_back(q);
+    __atomic_add_fetch(&g_http_queue_count, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_mu);
     memcpy(out_handle, &h, sizeof h);
     return NO_ERROR;
@@ -3717,6 +3723,7 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
         return ERR_NOT_ENOUGH_MEMORY;
     }
     g_queues.push_back(q);
+    __atomic_add_fetch(&g_http_queue_count, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_mu);
     memcpy(out_handle, &h, sizeof h);
     return NO_ERROR;

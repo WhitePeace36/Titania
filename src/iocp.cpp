@@ -856,9 +856,32 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  DWORD done = 0; /* cumulative bytes transferred across EAGAIN resumptions (pipes) */
                  uint64_t pipe_rd_gen = 0;
                  bool pipe_rd_pend = false;
-                 bool skip_pipe_done = false; };
+                 bool skip_pipe_done = false;
+                 tt_thread *issuer_th = nullptr;
+                 bool inflight_tracked = false; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
+void inflight_begin(pending *p)
+{
+    p->inflight_tracked = true;
+    __atomic_add_fetch(&p->o->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
+    if (p->issuer_th) {
+        tt_thread_ref(p->issuer_th);
+        __atomic_add_fetch(&p->issuer_th->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
+    }
+}
+void inflight_end(pending *p)
+{
+    if (!p->inflight_tracked) return;
+    p->inflight_tracked = false;
+    __atomic_sub_fetch(&p->o->async_io_inflight, 1u, __ATOMIC_RELEASE);
+    if (p->issuer_th) {
+        tt_thread *th = p->issuer_th;
+        p->issuer_th = nullptr;
+        __atomic_sub_fetch(&th->async_io_inflight, 1u, __ATOMIC_RELEASE);
+        tt_thread_unref(th);
+    }
+}
 /* cancelled operations taken off the pending lists (both engines) whose completion is not posted yet; cancel_seq
  * (futex) moves when one is, for the waiters cancel_wait counts */
 uint32_t cancel_left, cancel_seq, cancel_waiters;
@@ -968,7 +991,7 @@ void complete_io_apc_impl(tt_thread *th, completion_t apc, void *ov, DWORD nt_st
     a->err = nt_status ? (nt_status == ST_END_OF_FILE ? 38u /* ERROR_HANDLE_EOF */ : ::tt_ntstatus_to_dos_error((NTSTATUS)nt_status)) : 0u;
     a->bytes = bytes;
     a->ov = ov;
-    if (!tt_queue_apc(th, ex_apc_thunk, (ULONG_PTR)a)) free(a);
+    tt_queue_apc(th, ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
 }
 /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC to the issuing thread; otherwise the usual completion */
 void complete_pending(pending *p, DWORD status, DWORD bytes)
@@ -1060,6 +1083,7 @@ void *worker(void *arg)
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
     if (cancelled) tt_cancel_finishing(false);
+    inflight_end(p);
     tt_object_release(p->o);
     delete p;
     return NULL;
@@ -1075,10 +1099,10 @@ void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *),
  * Returns 1 (completed now), 0 (failed now: error set), -1 (pending: ERROR_IO_PENDING set). */
 extern bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                           bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
-                          uint64_t issuer_override = 0);
+                          uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr);
 extern bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD status = ST_CANCELLED);
 /* apc: ReadFileEx/WriteFileEx's completion routine (queued to this thread instead of the event/port) */
-extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc, bool already_pending, uint64_t issuer_override, DWORD *err_out)
+extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc, bool already_pending, uint64_t issuer_override, DWORD *err_out, tt_thread *issuer_th_override)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     bool is_pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
@@ -1104,6 +1128,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     probe.skip_pipe_done = skip_pipe_done;
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it whenever the operation completes */
     probe.apc = apc; probe.thread = apc ? tt_current() : nullptr; probe.issuer = already_pending ? issuer_override : tt_issuer();
+    probe.issuer_th = already_pending ? issuer_th_override : (tt_thread_has_teb() ? tt_current() : nullptr);
     bool direct_nb = fd >= 0 && (write || n > 0) && (o->u.file.pipe || fd_is_socket(o, fd));
     bool try_now = direct_nb;
     if (!try_now) {
@@ -1182,7 +1207,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         pending *u = new (std::nothrow) pending(probe);
         if (u) {
             u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-            if (u->fd >= 0 && tt_uring_poll(h, o, ov, u->fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u, probe.issuer)) {
+            if (u->fd >= 0 && tt_uring_poll(h, o, ov, u->fd, (short)(write ? POLLOUT : POLLIN), apc, uring_ready, uring_done, u, probe.issuer, probe.issuer_th)) {
                 if (done) *done = 0;
                 set_err(997 /* ERROR_IO_PENDING */);
                 return -1;
@@ -1220,6 +1245,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     bool closed;
     {
         tt::ScopedLock l(pend_lock);
+        inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
         if (!closed) pend.push_back(p);
@@ -1231,6 +1257,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
         close(p->cancel); close(p->fd);
         tt_cancel_finishing(false);
+        inflight_end(p);
         tt_object_release(o); delete p;
         if (done) *done = 0;
         set_err(997 /* ERROR_IO_PENDING */);
@@ -1244,7 +1271,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
-        close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); tt_object_release(o); delete p;
+        close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         set_err(ERROR_NOT_ENOUGH_MEMORY);
@@ -1288,12 +1315,14 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         return false;
     }
     p->issuer = tt_issuer();
+    p->issuer_th = tt_thread_has_teb() ? tt_current() : nullptr;
     p->skip_pipe_done = skip_pipe_done;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     bool closed;
     {
         tt::ScopedLock l(pend_lock);
+        inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
         if (!closed) pend.push_back(p);
@@ -1305,6 +1334,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         tt_pipe_accept_done(o, -1);
         close(p->cancel);
         tt_cancel_finishing(false);
+        inflight_end(p);
         tt_object_release(o); delete p;
         return true;
     }
@@ -1317,7 +1347,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
-        close(p->cancel); tt_object_release(o); delete p;
+        close(p->cancel); inflight_end(p); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1413,9 +1443,11 @@ void tt_io_last_close(tt_object *o)
     bool pipe = o->type == TT_OBJ_FILE && o->u.file.pipe;
     bool shared_pipe = pipe && tt_pipe_is_shared(o);
     __atomic_or_fetch(&o->port_flags, (uint8_t)(TT_PORT_IO_CLOSED | (shared_pipe ? TT_PORT_IO_SHARED_CLOSE : 0u)), __ATOMIC_SEQ_CST);
-    DWORD st = (pipe && !shared_pipe) ? ST_PIPE_BROKEN : ST_CANCELLED;
-    bool any = cancel_matching(o, NULL, NULL, st);
-    if (tt_uring_cancel(NULL, o, NULL, NULL, st) || any || cancel_busy(o, NULL, NULL)) cancel_wait(o, NULL, NULL);
+    if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) != 0) {
+        DWORD st = (pipe && !shared_pipe) ? ST_PIPE_BROKEN : ST_CANCELLED;
+        bool any = cancel_matching(o, NULL, NULL, st);
+        if (tt_uring_cancel(NULL, o, NULL, NULL, st) || any || cancel_busy(o, NULL, NULL)) cancel_wait(o, NULL, NULL);
+    }
     if (o->type != TT_OBJ_FILE) return;
     if (o->u.file.sock) tt_sock_last_close(o);
     if (o->u.file.pipe) tt_pipe_last_close(o);
@@ -1437,10 +1469,12 @@ void tt_io_thread_exit(tt_thread *t)
     extern void tt_pipe_thread_gone(tt_thread *);
     extern void tt_dirwatch_thread_gone(tt_thread *);
     extern void tt_comm_thread_gone(tt_thread *);
-    bool any = cancel_matching(nullptr, nullptr, t, ST_CANCELLED);
-    if (tt_uring_cancel(NULL, nullptr, nullptr, t, ST_CANCELLED) || any || cancel_busy(nullptr, nullptr, t)) cancel_wait(nullptr, nullptr, t);
+    tt_pipe_thread_gone(t);   /* before async_io_inflight check so any op migrated onto tt_async_io is seen */
+    if (__atomic_load_n(&t->async_io_inflight, __ATOMIC_SEQ_CST) != 0) {
+        bool any = cancel_matching(nullptr, nullptr, t, ST_CANCELLED);
+        if (tt_uring_cancel(NULL, nullptr, nullptr, t, ST_CANCELLED) || any || cancel_busy(nullptr, nullptr, t)) cancel_wait(nullptr, nullptr, t);
+    }
     tt_sock_cancel_thread(t);
-    tt_pipe_thread_gone(t);
     tt_dirwatch_thread_gone(t);
     tt_comm_thread_gone(t);
     tt_flocks_cancel(nullptr, nullptr, t);

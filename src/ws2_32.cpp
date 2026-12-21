@@ -1803,7 +1803,7 @@ void tt_ws2::complete_sync_ov(tt_object *o, WSAOV *ov, void *cb, DWORD st, DWORD
         apc_args *a = (apc_args *)malloc(sizeof *a);
         if (a) {
             *a = { (ws_cb)cb, (DWORD)status_wsa(st), bytes, ov, file_ex };
-            tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a);
+            tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
         }
     }
 }
@@ -1896,7 +1896,7 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
         tt_ov_wake_if_needed(op->ov);
         if (!__atomic_load_n(&op->thread->u.thread.t->finished, __ATOMIC_ACQUIRE)) {
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { op->cb, (DWORD)status_wsa(status), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a); }
+            if (a) { *a = { op->cb, (DWORD)status_wsa(status), bytes, op->ov, op->cb_ex }; tt_queue_apc(op->thread->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
         }
     } else if (op->busy_owner && op->ov && !tt_is_nt_req(op->ov)) {
         void *hevp = nullptr;
@@ -1954,7 +1954,7 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
             __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { cb, (DWORD)status_wsa(status), bytes, ov, cb_ex }; tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a); }
+            if (a) { *a = { cb, (DWORD)status_wsa(status), bytes, ov, cb_ex }; tt_queue_apc(th->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
             return;
         }
     }

@@ -64,6 +64,8 @@ struct op {
     uint64_t issuer = tt_issuer();   /* CancelIo matches it (review 100 F3: the bare pointer matched a recycled thread) */
     uint64_t id = 0;                 /* monotonic 64-bit user_data id: eliminates raw-pointer ABA on cancel */
     bool busy = false;               /* event-less Win32 overlapped request counted in o->nt_busy */
+    tt_thread *issuer_th = nullptr;
+    bool inflight_tracked = false;
 };
 struct ring {
     int fd = -1;
@@ -86,6 +88,27 @@ uint64_t next_op_id;
 
 uint64_t alloc_op_id_locked(void) { if (!++next_op_id) ++next_op_id; return next_op_id; }
 void erase_pending_locked(op *x) { pending.erase(x->id); }
+void uring_inflight_begin(op *x)
+{
+    x->inflight_tracked = true;
+    __atomic_add_fetch(&x->o->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
+    if (x->issuer_th) {
+        tt_thread_ref(x->issuer_th);
+        __atomic_add_fetch(&x->issuer_th->async_io_inflight, 1u, __ATOMIC_SEQ_CST);
+    }
+}
+void uring_inflight_end(op *x)
+{
+    if (!x->inflight_tracked) return;
+    x->inflight_tracked = false;
+    __atomic_sub_fetch(&x->o->async_io_inflight, 1u, __ATOMIC_RELEASE);
+    if (x->issuer_th) {
+        tt_thread *th = x->issuer_th;
+        x->issuer_th = nullptr;
+        __atomic_sub_fetch(&th->async_io_inflight, 1u, __ATOMIC_RELEASE);
+        tt_thread_unref(th);
+    }
+}
 void drain_cqes(std::deque<io_uring_cqe> &out)
 {
     unsigned head = *R.cq_head, tail = __atomic_load_n(R.cq_tail, __ATOMIC_ACQUIRE);
@@ -260,7 +283,7 @@ void finish(op *x, DWORD status, DWORD bytes)
         apc_data *a = (apc_data *)malloc(sizeof *a);
         if (!a) return;   /* (the OVERLAPPED has the result) */
         a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
-        tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a);
+        tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
     } else {
         tt_overlapped_complete(x->o, x->ov, status, bytes, false);
         clear_busy(x);
@@ -335,6 +358,7 @@ void *tt_uring_reaper(void *)
                 finish(x, status, bytes);
                 if (x->done) x->done(x->ctx);
                 if (cancelled) tt_cancel_finishing(false);   /* (iocp.cpp's cancel_wait) */
+                uring_inflight_end(x);
                 tt_object_release(x->o);
                 delete x;
                 continue;
@@ -382,6 +406,7 @@ void *tt_uring_reaper(void *)
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
             finish(x, status, bytes);
             if (cancelled) tt_cancel_finishing(false);
+            uring_inflight_end(x);
             tt_object_release(x->o);
             delete x;
         }
@@ -471,6 +496,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) *done = 0; return 0; }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
     x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
+    x->issuer_th = tt_current_or_null();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     {
@@ -486,6 +512,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     submit_res sr;
     {
         tt::ScopedLock l(lock);
+        uring_inflight_begin(x);
         if ((__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) ||
             __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
             sr = SUBMIT_CANCELLED;
@@ -502,6 +529,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     if (sr == SUBMIT_CANCELLED) {
         finish(x, ST_CANCELLED, x->got);
         tt_cancel_finishing(false);
+        uring_inflight_end(x);
         tt_object_release(o); delete x;
     } else if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
@@ -509,6 +537,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         clear_busy(x);
+        uring_inflight_end(x);
         tt_object_release(o); delete x;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -524,7 +553,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
  * first; then it polls again. done(ctx) runs after the completion. false: no io_uring. */
 bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, completion_t apc,
                    bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
-                   uint64_t issuer_override = 0)
+                   uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr)
 {
     int st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
     if (st < 0) return false;
@@ -537,11 +566,13 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     if (!x) return false;
     x->fd = fd; x->events = events; x->ready = ready; x->done = done; x->ctx = ctx;
     if (issuer_override) x->issuer = issuer_override;
+    x->issuer_th = issuer_th ? issuer_th : (issuer_override ? nullptr : tt_current_or_null());
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     submit_res sr;
     {
         tt::ScopedLock l(lock);
+        uring_inflight_begin(x);
         if ((__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) ||
             __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
             extern bool tt_pipe_is_shared(const tt_object *o);
@@ -560,6 +591,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         finish(x, __atomic_load_n(&x->cancel_status, __ATOMIC_RELAXED), 0);
         if (x->done) x->done(x->ctx);
         tt_cancel_finishing(false);
+        uring_inflight_end(x);
         tt_object_release(o); delete x;
         return true;
     }
@@ -567,6 +599,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("uring: poll submit failed fd=%d -> fallback worker\n", fd);
         /* Leave ov untouched at ST_PENDING for the caller's fallback worker (avoids premature completion UAF) */
+        uring_inflight_end(x);
         tt_object_release(o); delete x;
         return false;
     }

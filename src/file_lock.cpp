@@ -674,7 +674,7 @@ static void nt_lock_complete(tt_object *o, const lk_nt &nt, NTSTATUS st, tt_thre
     if (nt.ev) tt_event_set(nt.ev);
     if (nt.apc) {
         nt_apc *a = issuer ? (nt_apc *)malloc(sizeof *a) : nullptr;
-        if (a) { *a = { (void (WINAPI *)(void *, IO_STATUS_BLOCK_ *, ULONG))nt.apc, nt.ctx, nt.io }; tt_queue_apc(issuer, nt_apc_thunk, (ULONG_PTR)a); }
+        if (a) { *a = { (void (WINAPI *)(void *, IO_STATUS_BLOCK_ *, ULONG))nt.apc, nt.ctx, nt.io }; tt_queue_apc(issuer, nt_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free); }
     } else if (port) tt_iocp_post(port, key, nt.ctx, (DWORD)st, 0);
 }
 static void *lock_waiter(void *arg)

@@ -2945,6 +2945,7 @@ WINAPI void echo_apc(ULONG_PTR p)
     ((void (WINAPI *)(void *, void *, ULONG))j->apc)(j->apc_ctx, &j->iosb, 0);
     delete j;
 }
+void echo_apc_drop(ULONG_PTR p) { delete (echo_job *)p; }
 void icmp_release(icmp_h *i)
 {
     if (!i) return;
@@ -2976,14 +2977,15 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     j->event = nullptr;
     j->thread_obj = nullptr;
     j->icmp = nullptr;
-    bool queued_apc = false;
+    bool apc_owns_job = false;
     if (ev) {
         tt_event_set(ev);
         tt_object_release(ev);
     } else if (j->apc && j->thread && !__atomic_load_n(&j->thread->finished, __ATOMIC_ACQUIRE)) {
-        queued_apc = tt_queue_apc(j->thread, echo_apc, (ULONG_PTR)j);
+        tt_queue_apc(j->thread, echo_apc, (ULONG_PTR)j, echo_apc_drop);
+        apc_owns_job = true; /* freed by echo_apc on delivery or echo_apc_drop on failure/teardown */
     }
-    if (!queued_apc) delete j;
+    if (!apc_owns_job) delete j;
     if (tobj) tt_object_release(tobj);
     if (ih) icmp_release(ih);
     return nullptr;

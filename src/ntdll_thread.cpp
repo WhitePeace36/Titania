@@ -125,6 +125,15 @@ void WINAPI apc3_thunk(ULONG_PTR p)
     }
     a.fn(a.a1, a.a2, a.a3);
 }
+void apc3_drop(ULONG_PTR p)
+{
+    apc3 *a = (apc3 *)p;
+    if (a->reserve) {
+        __atomic_store_n(&a->reserve->nt_busy, 0u, __ATOMIC_RELEASE);
+        tt_object_release(a->reserve);
+    }
+    free(a);
+}
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
                        ULONG nt_flags, bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack,
                        CLIENT_ID_ *cid_out, void **teb_out, ULONG zero_bits = 0)
@@ -815,25 +824,11 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
     }
     a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn;
     a->a1 = a1; a->a2 = a2; a->a3 = a3;
-    a->reserve = res.get();
-    if (special) {
-        if (!tt_queue_special_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a)) {
-            if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
-            free(a);
-            return ST_NO_MEMORY;
-        }
-        res.release();
-        return ST_SUCCESS;
-    }
-    API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
-    KeepLastError keep;
-    if (!qa((void *)apc3_thunk, h, (ULONG_PTR)a)) {
-        if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
-        free(a);
-        return last_status();
-    }
-    /* shortcut: pending apc3 reserve refs are not drained if the target thread exits without running APCs */
-    res.release(); /* ownership transferred to apc3_thunk */
+    a->reserve = res.release(); /* ownership transferred to apc3_thunk or apc3_drop */
+    bool ok = special ? tt_queue_special_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop)
+                      : tt_queue_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
+    if (!ok)
+        return __atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE) ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : ST_NO_MEMORY;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
@@ -876,7 +871,7 @@ static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int
         if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
         if (!tt_queue_special_apc(o->u.thread.t, (void (WINAPI *)(ULONG_PTR))fn, data)) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            tt_set_last_error(__atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         return TRUE;

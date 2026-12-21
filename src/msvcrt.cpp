@@ -1014,13 +1014,18 @@ static CDECL BOOL tt___crtIsPackagedApp(void)
 static CDECL void tt___crtCaptureCurrentContext(void *ctx) { tt_capture_context_self((CONTEXT *)ctx); }
 static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
-static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
+extern "C" CDECL int tt_memmove_s(void *d, size_t dn, const void *s, size_t n);
+static CDECL __attribute__((noinline, cold)) int wmemmove_s_overflow_ms(int e) { return crt_einval(e); }
+static CDECL __attribute__((no_stack_protector)) int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
-    if (!d || !s) return crt_einval();
-    if (n > dn) return crt_einval(ERANGE);
-    memmove(d, s, n * sizeof(WCHAR));
-    return 0;
+    constexpr size_t MAX_W = (size_t)-1 / sizeof(WCHAR);
+    if (__builtin_expect((dn | n) > MAX_W, 0)) {
+        if (!d || !s) return wmemmove_s_overflow_ms(EINVAL);
+        if (n > dn || n > MAX_W) return wmemmove_s_overflow_ms(ERANGE);
+        return tt_memmove_s(d, (size_t)-1, s, n * sizeof(WCHAR));
+    }
+    return tt_memmove_s(d, dn * sizeof(WCHAR), s, n * sizeof(WCHAR));
 }
 static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
 {

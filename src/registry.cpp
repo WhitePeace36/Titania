@@ -417,7 +417,7 @@ void fire_watch(const Watch &w, NTSTATUS st = NOTIFY_ENUM_DIR)
     if (w.done.apc && w.thread && !__atomic_load_n(&w.thread->finished, __ATOMIC_ACQUIRE))
         if (KeyApc *a = (KeyApc *)malloc(sizeof *a)) {
             *a = { (void (WINAPI *)(void *, void *, ULONG))w.done.apc, w.done.ctx, w.done.io };
-            if (!tt_queue_apc(w.thread, key_apc, (ULONG_PTR)a)) free(a);
+            tt_queue_apc(w.thread, key_apc, (ULONG_PTR)a, tt_apc_drop_free);
         }
 }
 void notify(Key *k, DWORD what)

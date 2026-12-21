@@ -395,7 +395,7 @@ static void complete_unlocked(dw_completion &c)
             nt_io_apc_args *a = (nt_io_apc_args *)malloc(sizeof *a);
             if (a) {
                 *a = { (void (WINAPI *)(void *, void *, ULONG))c.nt_apc, c.nt_apc_ctx, c.nt_iosb };
-                if (!tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a)) free(a);
+                tt_queue_apc(c.thread->u.thread.t, nt_io_apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
             }
         } else if (port) {
             tt_iocp_post(port, port_key, c.nt_apc_ctx, (DWORD)c.status, c.bytes);
@@ -410,7 +410,7 @@ static void complete_unlocked(dw_completion &c)
             apc_args *a = (apc_args *)malloc(sizeof *a);
             if (a) {
                 *a = { c.cb, (LONG)c.status < 0 ? tt_ntstatus_to_dos_error(c.status) : 0u, c.bytes, c.ov };
-                if (!tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a)) free(a);
+                tt_queue_apc(c.thread->u.thread.t, apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
             }
         }
     } else if (c.ov) {

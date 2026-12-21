@@ -428,7 +428,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { (ws_cb)cb, 0, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+            if (a) { *a = { (ws_cb)cb, 0, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
         } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, 0, true);
         return 0;
     };
@@ -508,7 +508,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
                 ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
                 apc_args *a = (apc_args *)malloc(sizeof *a);
-                if (a) { *a = { (ws_cb)cb, wsa_err, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+                if (a) { *a = { (ws_cb)cb, wsa_err, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
             } else tt_overlapped_complete(r.o.get(), ov, st, n, false);
             set_wsa(WSA_IO_PENDING);
             return SOCKET_ERROR;
@@ -738,7 +738,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC00000BB, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { (ws_cb)cb, WSAEOPNOTSUPP, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+            if (a) { *a = { (ws_cb)cb, WSAEOPNOTSUPP, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a, tt_apc_drop_free); }
         } else tt_overlapped_complete(r.o.get(), ov, 0xC00000BB /* STATUS_NOT_SUPPORTED */, 0, false);
         set_wsa(WSA_IO_PENDING);
         return SOCKET_ERROR;

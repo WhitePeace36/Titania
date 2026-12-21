@@ -811,7 +811,7 @@ static CDECL __attribute__((noinline, cold)) int memcpy_s_clear_fail_ms(void *d,
     return e;
 }
 /* memcpy_s clears the destination when it refuses; memmove_s leaves it */
-static CDECL TT_NOSP int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
+extern "C" CDECL TT_NOSP int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
 {
     if (!n) return 0;
     if (__builtin_expect(!d, 0)) return sec_einval_ms(EINVAL);
@@ -820,7 +820,7 @@ static CDECL TT_NOSP int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n
     else crt_memmove_large_ms(d, s, n);
     return 0;
 }
-static CDECL TT_NOSP int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
+extern "C" CDECL TT_NOSP int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
 {
     if (!n) return 0;
     if (__builtin_expect(!d || !s, 0)) return sec_einval_ms(EINVAL);

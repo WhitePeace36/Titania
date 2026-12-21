@@ -57,7 +57,7 @@
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
 extern void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
-extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, void (WINAPI *apc)(DWORD, DWORD, void *), bool already_pending = false, uint64_t issuer_override = 0, DWORD *err_out = nullptr);
+extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, bool write, DWORD *done, void (WINAPI *apc)(DWORD, DWORD, void *), bool already_pending = false, uint64_t issuer_override = 0, DWORD *err_out = nullptr, tt_thread *issuer_th_override = nullptr);
 extern void *tt_sec_capture_pipe_token(int level, bool effective_only);
 extern void tt_sec_ref_pipe_token(void *tok);
 extern void tt_sec_release_pipe_token(void *tok);
@@ -166,7 +166,9 @@ struct pipe_pr {
     DWORD n;
     pipe_apc_fn apc = nullptr;
     tt_thread *apc_thread = nullptr;
+    tt_thread *issuer_thread = nullptr;
     PipeIssuerTrack issuer_track;
+    ~pipe_pr() { if (issuer_thread) tt_thread_unref(issuer_thread); }
 };
 struct sync_rd_efd_ent {
     int fd;
@@ -566,7 +568,7 @@ static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_ap
     if (!a) return;
     DWORD err = st ? (write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)) : 0u;
     *a = { apc, err, bytes, ov };
-    tt_queue_apc(th, pipe_ex_apc_thunk, (ULONG_PTR)a);
+    tt_queue_apc(th, pipe_ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
 }
 }
 
@@ -3008,10 +3010,12 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & TT_PORT_IO_CLOSED)) {
             action = 1; out_st = ST_PIPE_BROKEN; out_bytes = 0;
         } else if (!p->nowait && ov && o->u.file.overlapped && !dq.reads.empty()) {
-            tt_thread *ath = apc ? tt_current() : nullptr;
-            pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, tt_current() ? tt_current()->serial : 0, buf, n, apc, ath };
+            tt_thread *cur = tt_current();
+            tt_thread *ath = apc ? cur : nullptr;
+            pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, cur };
             if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
             else {
+                if (cur) tt_thread_ref(cur);
                 if (pr->issuer) pr->issuer_track.set(pr->issuer);
                 if (ath) tt_thread_pin(ath);
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -3040,10 +3044,12 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 if (client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
                     action = 1; out_st = ST_PIPE_DISCONNECTED; out_bytes = 0;
                 } else {
-                    tt_thread *ath = apc ? tt_current() : nullptr;
-                    pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, tt_current() ? tt_current()->serial : 0, buf, n, apc, ath };
+                    tt_thread *cur = tt_current();
+                    tt_thread *ath = apc ? cur : nullptr;
+                    pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, cur };
                     if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
                     else {
+                        if (cur) tt_thread_ref(cur);
                         if (pr->issuer) pr->issuer_track.set(pr->issuer);
                         if (ath) tt_thread_pin(ath);
                         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
@@ -4919,7 +4925,7 @@ void tt_pipe_shared(tt_object *o)
                 continue;
             }
             DWORD mig_err = 0;
-            int r = tt_async_io(pr->h, pr->reader_obj, pr->ov, pr->buf, pr->n, false, nullptr, pr->apc, /*already_pending=*/true, pr->issuer, &mig_err);
+            int r = tt_async_io(pr->h, pr->reader_obj, pr->ov, pr->buf, pr->n, false, nullptr, pr->apc, /*already_pending=*/true, pr->issuer, &mig_err, pr->issuer_thread);
             if (r == 0) {
                 if (mig_err != ERROR_MORE_DATA && mig_err != ERROR_IO_PENDING) {
                     NTSTATUS est = mig_err == ERROR_PIPE_NOT_CONNECTED_ ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN;

@@ -666,6 +666,7 @@ typedef struct tt_thread {
     void *sock_waiters;             /* released when it is terminated or exits from inside one (tt_sock_thread_gone) */
     uint32_t sio;                   /* synchronous I/O (tt::SyncIo, iocp.cpp): generation << 2 | state (0 none, 1 blocked in one, 2 CancelSynchronousIo ended it) */
     uint32_t reg_watches;           /* 1: registry change notifications may be bound to this thread (registry.cpp add_watch) */
+    uint32_t async_io_inflight;     /* atomic count of in-flight iocp/uring ops issued by this thread (iocp.cpp, uring.cpp) */
     void *sio_iosb;                 /* the IO_STATUS_BLOCK of the NT call it is in (NtCancelSynchronousIoFile's filter), NULL: none */
     void *sio_frame;                /* the owning tt::SyncIo (its stack frame): one below a later wait's frame was unwound */
     void *sio_stack;                /* the stack_base sio_frame lives on (a fiber's stack: frames on others are not compared) */
@@ -1424,6 +1425,7 @@ typedef struct tt_object {
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2), ports retired by FileReplaceCompletionInformation (TT_PORT_RETIRED, iocp.cpp) */
 #define TT_PORT_RETIRED 4u
     uint32_t nt_busy;                         /* atomic count of pending event-less NT I/O requests on this file/socket (nt_io.cpp, sync.cpp) */
+    uint32_t async_io_inflight;               /* atomic count of in-flight iocp/uring ops on this object (iocp.cpp, uring.cpp) */
     uint32_t sock_ev_dirty;                   /* atomic count of WSAEventSelect sockets with deferred FD_READ/FD_OOB re-arm on this event */
     struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
     void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */
@@ -1530,8 +1532,9 @@ void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
-bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too; false: out of memory */
-bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
+void tt_apc_drop_free(ULONG_PTR p);                                             /* drop callback for malloc'd APC payloads */
+bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);   /* native threads too; false: out of memory or thread finished */
+bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);
 void tt_apc_drain_free(tt_thread *t);
 void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
 void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */

@@ -146,7 +146,7 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
         nt_apc *a = (nt_apc *)malloc(sizeof *a);
         if (a) {
             *a = { p.nt.apc, p.nt.apc_ctx, p.ov };
-            if (!tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a)) free(a);
+            tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
         }
     } else if (port) tt_iocp_post(port, key, p.nt.apc_ctx, status, n);
     if (p.thread) tt_object_release(p.thread);

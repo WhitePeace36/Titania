@@ -135,14 +135,24 @@ static CDECL unsigned long long tt_strtoumax(const char *s, char **e, int b)
 }
 static CDECL long long tt_wcstoimax(const WCHAR *s, WCHAR **e, int b) { return crt<long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoi64")(s, e, b); }
 static CDECL unsigned long long tt_wcstoumax(const WCHAR *s, WCHAR **e, int b) { return crt<unsigned long long (CDECL *)(const WCHAR *, WCHAR **, int)>("_wcstoui64")(s, e, b); }
-static CDECL int tt_wmemcpy_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
+extern "C" CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n);
+extern "C" void tt_crt_invalid_parameter(void);
+static CDECL __attribute__((noinline, cold)) int wmemcpy_s_overflow_ms(WCHAR *d, size_t dn, int e)
+{
+    if (d && dn && dn <= (size_t)-1 / sizeof(WCHAR)) memset(d, 0, dn * sizeof(WCHAR));
+    tt_crt_invalid_parameter();
+    return fail(e);
+}
+static CDECL __attribute__((no_stack_protector)) int tt_wmemcpy_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
-    if (!d) return fail(EINVAL_);
-    if (!s) { memset(d, 0, dn * sizeof(WCHAR)); return fail(EINVAL_); }
-    if (n > dn) { memset(d, 0, dn * sizeof(WCHAR)); return fail(ERANGE_); }
-    memcpy(d, s, n * sizeof(WCHAR));
-    return 0;
+    constexpr size_t MAX_W = (size_t)-1 / sizeof(WCHAR);
+    if (__builtin_expect((dn | n) > MAX_W, 0)) {
+        if (!d || !s) return wmemcpy_s_overflow_ms(d, dn, EINVAL_);
+        if (n > dn || n > MAX_W) return wmemcpy_s_overflow_ms(d, dn, ERANGE_);
+        return tt_memcpy_s(d, (size_t)-1, s, n * sizeof(WCHAR));
+    }
+    return tt_memcpy_s(d, dn * sizeof(WCHAR), s, n * sizeof(WCHAR));
 }
 
 /* ------------------------------------------------------------------ errors and time as text */
