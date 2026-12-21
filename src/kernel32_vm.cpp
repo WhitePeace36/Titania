@@ -1414,6 +1414,11 @@ static bool cow_fault_locked(void *addr)
     DWORD np = (n->r.prot & ~0xFFu) | (acc == 0x80 ? 0x40u : 0x04u);
     bool already_private = (n->r.type == MEM_IMAGE) ||
                            ((n->r.alloc_prot & 0xFF) == 0x08 || (n->r.alloc_prot & 0xFF) == 0x80);
+    if (__builtin_expect(__atomic_load_n(&vm_ws_evicted, __ATOMIC_RELAXED) != 0, 0) &&
+        ws_evict_find((uintptr_t)page) >= 0) {
+        ws_evict_remove_locked((uintptr_t)page, (uintptr_t)page + 4096);
+        if (!already_private) mprotect(page, 4096, PROT_READ);
+    }
     if (already_private) {
         if (mprotect(page, 4096, win_to_prot(np)) != 0) return false;
     } else {
@@ -1430,7 +1435,7 @@ static bool cow_fault_locked(void *addr)
     return true;
 }
 /* Materialize armed PAGE_WRITECOPY/PAGE_EXECUTE_WRITECOPY pages in [addr, addr+len) before
- * process_vm_writev (WriteProcessMemory/NtWriteVirtualMemory), which does not trigger SIGSEGV COW. */
+ * kernel copy_to_user / process_vm_writev, which returns EFAULT instead of delivering SIGSEGV COW. */
 bool tt_vm_cow_materialize(void *addr, size_t len)
 {
     if (!len || !__atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED)) return false;
@@ -1438,6 +1443,22 @@ bool tt_vm_cow_materialize(void *addr, size_t len)
     if (end < a) return false;
     uintptr_t lo = a & ~(uintptr_t)0xFFF, hi = (end + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi < lo) return false;
+    /* Lockless seqlock fast-path: skip mem_lock when no COW candidate lies in [lo, hi). */
+    bool no_cow = vm_read([&] {
+        for (uintptr_t p = lo; p < hi; ) {
+            region_node *n = region_find((void *)p);
+            if (!n) return true;
+            region r = rload(n->r);
+            if (cow_candidate(r)) return false;
+            DWORD acc = r.prot & 0xFF;
+            if (r.state != MEM_COMMIT || (r.prot & 0x100) || (acc != 0x04 && acc != 0x40)) return true;
+            uintptr_t next = (uintptr_t)(r.base + r.size);
+            if (next <= p) return true;
+            p = next;
+        }
+        return true;
+    });
+    if (no_cow) return false;
     bool any = false;
     mem_lock_enter();
     for (uintptr_t p = lo; p < hi; ) {

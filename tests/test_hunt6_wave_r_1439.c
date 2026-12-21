@@ -36,6 +36,12 @@ static int g_fails = 0;
 static unsigned char g_bss_recv[32768];
 static unsigned char g_bss_wsarecv[16384];
 static unsigned char g_bss_ovrecv[16384];
+static unsigned char g_bss_udp_recvfrom[16384];
+static unsigned char g_bss_udp_wsarecvfrom[16384];
+static unsigned char g_bss_mixed_ww[16384];
+static unsigned char g_bss_peek_msg[16384];
+static unsigned char g_bss_transact_msg[16384];
+static unsigned char g_bss_peek_anon[16384];
 
 static int make_tcp_pair(SOCKET *srv, SOCKET *cli)
 {
@@ -184,6 +190,110 @@ static void test_ws2_cow_bss_recv(void)
 
     closesocket(c);
     closesocket(s);
+
+    /* UDP recvfrom + overlapped WSARecvFrom into untouched .bss CoW pages (must NOT drop datagrams) */
+    SOCKET us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET uc = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(us != INVALID_SOCKET && uc != INVALID_SOCKET, "UDP sockets for CoW .bss test");
+    if (us != INVALID_SOCKET && uc != INVALID_SOCKET) {
+        struct sockaddr_in usa;
+        memset(&usa, 0, sizeof usa);
+        usa.sin_family = AF_INET;
+        usa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        usa.sin_port = 0;
+        int sl = sizeof usa;
+        CHECK(bind(us, (struct sockaddr *)&usa, sizeof usa) == 0 && getsockname(us, (struct sockaddr *)&usa, &sl) == 0,
+              "bind UDP receiver");
+
+        DWORD rto = 3000;
+        setsockopt(us, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rto, sizeof rto);
+
+        /* 1) Sync recvfrom into untouched g_bss_udp_recvfrom (8192 bytes across 2 untouched pages) */
+        int sent = sendto(uc, (const char *)pat, 8192, 0, (struct sockaddr *)&usa, sizeof usa);
+        CHECK(sent == 8192, "UDP sendto 8192 bytes (sent=%d)", sent);
+        struct sockaddr_in from;
+        int fromlen = sizeof from;
+        memset(&from, 0, sizeof from);
+        int ur = recvfrom(us, (char *)g_bss_udp_recvfrom, (int)sizeof g_bss_udp_recvfrom, 0,
+                          (struct sockaddr *)&from, &fromlen);
+        CHECK(ur == 8192 && memcmp(g_bss_udp_recvfrom, pat, 8192) == 0 && from.sin_family == AF_INET,
+              "UDP recvfrom() 8192B into untouched COW .bss without drop (ur=%d wsa=%d)", ur, WSAGetLastError());
+
+        /* 2) Overlapped WSARecvFrom into untouched g_bss_udp_wsarecvfrom */
+        sent = sendto(uc, (const char *)(pat + 4096), 8192, 0, (struct sockaddr *)&usa, sizeof usa);
+        CHECK(sent == 8192, "UDP sendto 8192B for overlapped WSARecvFrom (sent=%d)", sent);
+        HANDLE uev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        OVERLAPPED uov;
+        memset(&uov, 0, sizeof uov);
+        uov.hEvent = uev;
+        WSABUF uwb = { (ULONG)sizeof g_bss_udp_wsarecvfrom, (char *)g_bss_udp_wsarecvfrom };
+        DWORD urecvd = 0, uflags = 0;
+        int ufromlen = sizeof from;
+        memset(&from, 0, sizeof from);
+        int urc = WSARecvFrom(us, &uwb, 1, &urecvd, &uflags, (struct sockaddr *)&from, &ufromlen, &uov, NULL);
+        if (urc == SOCKET_ERROR) {
+            int ue = WSAGetLastError();
+            CHECK(ue == WSA_IO_PENDING, "overlapped WSARecvFrom pending (wsa=%d)", ue);
+            if (ue == WSA_IO_PENDING) {
+                CHECK(WaitForSingleObject(uev, 3000) == WAIT_OBJECT_0, "overlapped WSARecvFrom event");
+                CHECK(WSAGetOverlappedResult(us, &uov, &urecvd, FALSE, &uflags), "WSAGetOverlappedResult UDP");
+            }
+        }
+        CloseHandle(uev);
+        CHECK(urecvd == 8192 && memcmp(g_bss_udp_wsarecvfrom, pat + 4096, 8192) == 0,
+              "overlapped WSARecvFrom() 8192B into untouched COW .bss exact match (got=%lu)", (unsigned long)urecvd);
+
+        closesocket(uc);
+        closesocket(us);
+    }
+
+    /* Mixed MEM_WRITE_WATCH + untouched .bss PAGE_WRITECOPY scatter-gather WSARecv */
+    char *ww = (char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (ww) {
+        void *waddrs[4] = { 0 };
+        ULONG_PTR wcnt = 4;
+        DWORD wgran = 0;
+        GetWriteWatch(WRITE_WATCH_FLAG_RESET, ww, 8192, waddrs, &wcnt, &wgran);
+
+        SOCKET ms, mc;
+        CHECK(make_tcp_pair(&ms, &mc), "make_tcp_pair for mixed WriteWatch + .bss WSARecv");
+        if (ms != INVALID_SOCKET) {
+            CHECK(send_all_bytes(ms, pat, 12288), "send 12288B for mixed WW+.bss WSARecv");
+            int total = 0;
+            while (total < 12288) {
+                WSABUF wbs[2];
+                DWORD nwb = 0;
+                if (total < 4096) {
+                    wbs[nwb].buf = ww + total;
+                    wbs[nwb].len = (ULONG)(4096 - total);
+                    nwb++;
+                    wbs[nwb].buf = (char *)g_bss_mixed_ww;
+                    wbs[nwb].len = 8192;
+                    nwb++;
+                } else {
+                    wbs[nwb].buf = (char *)(g_bss_mixed_ww + (total - 4096));
+                    wbs[nwb].len = (ULONG)(12288 - total);
+                    nwb++;
+                }
+                DWORD recvd = 0, flags = 0;
+                int rc = WSARecv(mc, wbs, nwb, &recvd, &flags, NULL, NULL);
+                if (rc != 0 || recvd == 0) {
+                    CHECK(0, "mixed WW+.bss WSARecv failed at off=%d rc=%d wsa=%d", total, rc, WSAGetLastError());
+                    break;
+                }
+                total += (int)recvd;
+            }
+            wcnt = 4;
+            UINT wr = GetWriteWatch(0, ww, 8192, waddrs, &wcnt, &wgran);
+            CHECK(total == 12288 && memcmp(ww, pat, 4096) == 0 && memcmp(g_bss_mixed_ww, pat + 4096, 8192) == 0,
+                  "mixed WW+.bss WSARecv exact 12288B match (total=%d)", total);
+            CHECK(wr == 0 && wcnt == 0, "mixed WW+.bss WSARecv kept WriteWatch clean (wr=%u cnt=%lu)",
+                  wr, (unsigned long)wcnt);
+            closesocket(mc);
+            closesocket(ms);
+        }
+        VirtualFree(ww, 0, MEM_RELEASE);
+    }
 }
 
 /* ---- 2. getsockopt *len TOCTOU snapshot ---- */
@@ -393,6 +503,34 @@ static DWORD WINAPI apc_kicker_thread(LPVOID p)
     return 0;
 }
 
+struct transact_srv_arg {
+    HANDLE pipe;
+    unsigned char reply[8192];
+    int ok;
+};
+
+static DWORD WINAPI transact_srv_thread(LPVOID p)
+{
+    struct transact_srv_arg *a = (struct transact_srv_arg *)p;
+    unsigned char req[8192];
+    DWORD rd = 0, wr = 0;
+    if (ReadFile(a->pipe, req, sizeof req, &rd, NULL) && rd == sizeof req &&
+        WriteFile(a->pipe, a->reply, sizeof a->reply, &wr, NULL) && wr == sizeof a->reply) {
+        a->ok = 1;
+    }
+    return 0;
+}
+
+typedef struct _UNICODE_STRING_R { USHORT Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING_R;
+typedef struct _OBJECT_ATTRIBUTES_R {
+    ULONG Length; HANDLE RootDirectory; UNICODE_STRING_R *ObjectName;
+    ULONG Attributes; void *SecurityDescriptor; void *SecurityQualityOfService;
+} OBJECT_ATTRIBUTES_R;
+typedef struct _IO_STATUS_BLOCK_R {
+    union { LONG Status; void *Pointer; } u;
+    ULONG_PTR Information;
+} IO_STATUS_BLOCK_R;
+
 static void test_pipe_dekker_and_apc(void)
 {
     char pname[128];
@@ -451,32 +589,130 @@ static void test_pipe_dekker_and_apc(void)
     CloseHandle(ev);
     CloseHandle(srv);
 
-    /* Alertable wait / APC wakeup on synchronous pipe */
-    char apname[128];
-    sprintf(apname, "\\\\.\\pipe\\tt_wave_r_apc_%lu", (unsigned long)GetCurrentProcessId());
-    HANDLE asrv = CreateNamedPipeA(apname, PIPE_ACCESS_DUPLEX,
-                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                   1, 4096, 4096, 0, NULL);
-    CHECK(asrv != INVALID_HANDLE_VALUE, "CreateNamedPipeA sync for APC test");
-    if (asrv != INVALID_HANDLE_VALUE) {
-        HANDLE acli = CreateFileA(apname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        CHECK(acli != INVALID_HANDLE_VALUE, "client connect for APC test");
-        if (acli != INVALID_HANDLE_VALUE) {
-            HANDLE dup_self = NULL;
-            DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup_self,
-                            THREAD_ALL_ACCESS, FALSE, 0);
-            g_apc_ran = 0;
-            struct apc_kick_arg ka = { dup_self };
-            HANDLE kt = CreateThread(NULL, 0, apc_kicker_thread, &ka, 0, NULL);
-            DWORD wr = SleepEx(2000, TRUE);
-            WaitForSingleObject(kt, 5000);
-            CloseHandle(kt);
-            CloseHandle(dup_self);
-            CHECK(wr == WAIT_IO_COMPLETION && g_apc_ran == 1, "APC delivered cleanly (wr=%lu ran=%ld)",
-                  (unsigned long)wr, (long)g_apc_ran);
-            CloseHandle(acli);
+    /* Alertable blocking NtReadFile on FILE_SYNCHRONOUS_IO_ALERT pipe handle (exercises pipe_sio_poll_n disarm) */
+    WCHAR apname[128], nt_apname[160];
+    wsprintfW(apname, L"\\\\.\\pipe\\tt_wave_r_apc_%lu", (unsigned long)GetCurrentProcessId());
+    wsprintfW(nt_apname, L"\\??\\pipe\\tt_wave_r_apc_%lu", (unsigned long)GetCurrentProcessId());
+    {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        typedef LONG (WINAPI *NtCreateNamedPipeFile_t)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_R *, IO_STATUS_BLOCK_R *,
+                                                       ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, LARGE_INTEGER *);
+        typedef LONG (WINAPI *NtReadFile_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK_R *,
+                                            void *, ULONG, LARGE_INTEGER *, ULONG *);
+        NtCreateNamedPipeFile_t pNtCreatePipe = (NtCreateNamedPipeFile_t)GetProcAddress(ntdll, "NtCreateNamedPipeFile");
+        NtReadFile_t pNtReadFile = (NtReadFile_t)GetProcAddress(ntdll, "NtReadFile");
+        CHECK(pNtCreatePipe && pNtReadFile, "ntdll NtCreateNamedPipeFile/NtReadFile present");
+        if (pNtCreatePipe && pNtReadFile) {
+            UNICODE_STRING_R us = { (USHORT)(lstrlenW(nt_apname) * sizeof(WCHAR)),
+                                    (USHORT)((lstrlenW(nt_apname) + 1) * sizeof(WCHAR)), nt_apname };
+            OBJECT_ATTRIBUTES_R oa = { sizeof oa, NULL, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+            IO_STATUS_BLOCK_R iosb = { { 0 }, 0 };
+            LARGE_INTEGER tmo; tmo.QuadPart = -50000000LL;
+            HANDLE asrv = NULL;
+            LONG cst = pNtCreatePipe(&asrv, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, 2 /* FILE_CREATE */,
+                                     0x10 /* FILE_SYNCHRONOUS_IO_ALERT */, 0, 0, 0, 1, 4096, 4096, &tmo);
+            CHECK(cst == 0 && asrv != NULL, "NtCreateNamedPipeFile(FILE_SYNCHRONOUS_IO_ALERT) (st=%#lx)", (unsigned long)cst);
+            if (cst == 0 && asrv) {
+                HANDLE acli = CreateFileW(apname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+                CHECK(acli != INVALID_HANDLE_VALUE, "client connect for alertable NtReadFile APC test");
+                if (acli != INVALID_HANDLE_VALUE) {
+                    HANDLE dup_self = NULL;
+                    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup_self,
+                                    THREAD_ALL_ACCESS, FALSE, 0);
+                    g_apc_ran = 0;
+                    struct apc_kick_arg ka = { dup_self };
+                    HANDLE kt = CreateThread(NULL, 0, apc_kicker_thread, &ka, 0, NULL);
+                    char rbuf[16];
+                    IO_STATUS_BLOCK_R riosb = { { 0 }, 0 };
+                    LONG rst = pNtReadFile(asrv, NULL, NULL, NULL, &riosb, rbuf, sizeof rbuf, NULL, NULL);
+                    WaitForSingleObject(kt, 5000);
+                    CloseHandle(kt);
+                    CloseHandle(dup_self);
+                    CHECK((rst == (LONG)0xC0000120 || rst == (LONG)0x000000C0) && g_apc_ran == 1,
+                          "alertable NtReadFile woke on APC (st=%#lx ran=%ld)",
+                          (unsigned long)rst, (long)g_apc_ran);
+                    CloseHandle(acli);
+                }
+                CloseHandle(asrv);
+            }
         }
-        CloseHandle(asrv);
+    }
+
+    /* Message-mode PeekNamedPipe + TransactNamedPipe into untouched .bss CoW pages */
+    char mpname[128];
+    sprintf(mpname, "\\\\.\\pipe\\tt_wave_r_msg_%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE msrv = CreateNamedPipeA(mpname, PIPE_ACCESS_DUPLEX,
+                                   PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                   1, 32768, 32768, 0, NULL);
+    CHECK(msrv != INVALID_HANDLE_VALUE, "CreateNamedPipeA message-mode for CoW .bss test");
+    if (msrv != INVALID_HANDLE_VALUE) {
+        HANDLE mcli = CreateFileA(mpname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(mcli != INVALID_HANDLE_VALUE, "open message-mode pipe client");
+        if (mcli != INVALID_HANDLE_VALUE) {
+            DWORD mode = PIPE_READMODE_MESSAGE;
+            CHECK(SetNamedPipeHandleState(mcli, &mode, NULL, NULL), "SetNamedPipeHandleState(MESSAGE)");
+            unsigned char msg[8192];
+            for (int i = 0; i < (int)sizeof msg; i++) msg[i] = (unsigned char)((i * 73 + 9) & 0xFF);
+            DWORD wr = 0;
+            CHECK(WriteFile(mcli, msg, sizeof msg, &wr, NULL) && wr == sizeof msg, "write 8192B message");
+
+            /* PeekNamedPipe into untouched g_bss_peek_msg */
+            DWORD pgot = 0, pavail = 0, pleft = 0;
+            BOOL pr = PeekNamedPipe(msrv, g_bss_peek_msg, (DWORD)sizeof g_bss_peek_msg, &pgot, &pavail, &pleft);
+            CHECK(pr && pgot == 8192 && pavail == 8192 && pleft == 0 && memcmp(g_bss_peek_msg, msg, 8192) == 0,
+                  "PeekNamedPipe message-mode into untouched COW .bss (pr=%d got=%lu avail=%lu gle=%lu)",
+                  (int)pr, (unsigned long)pgot, (unsigned long)pavail, (unsigned long)GetLastError());
+
+            /* Negative: PeekNamedPipe into PAGE_READONLY still returns ERROR_NOACCESS */
+            char *ro = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (ro) {
+                DWORD oldp = 0;
+                VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
+                SetLastError(0);
+                BOOL rpr = PeekNamedPipe(msrv, ro, 64, &pgot, &pavail, &pleft);
+                CHECK(!rpr && GetLastError() == ERROR_NOACCESS,
+                      "PeekNamedPipe into PAGE_READONLY -> ERROR_NOACCESS (pr=%d gle=%lu)",
+                      (int)rpr, (unsigned long)GetLastError());
+                VirtualFree(ro, 0, MEM_RELEASE);
+            }
+
+            /* Drain the peeked message before TransactNamedPipe */
+            unsigned char drain[8192];
+            DWORD drd = 0;
+            CHECK(ReadFile(msrv, drain, sizeof drain, &drd, NULL) && drd == 8192, "drain peeked message");
+
+            /* TransactNamedPipe (message-mode!) into untouched g_bss_transact_msg */
+            struct transact_srv_arg targ;
+            targ.pipe = msrv;
+            targ.ok = 0;
+            for (int i = 0; i < (int)sizeof targ.reply; i++) targ.reply[i] = (unsigned char)((i * 29 + 5) & 0xFF);
+            HANDLE sth = CreateThread(NULL, 0, transact_srv_thread, &targ, 0, NULL);
+            DWORD tgot = 0;
+            BOOL tr = TransactNamedPipe(mcli, msg, sizeof msg, g_bss_transact_msg, (DWORD)sizeof g_bss_transact_msg, &tgot, NULL);
+            WaitForSingleObject(sth, 5000);
+            CloseHandle(sth);
+            CHECK(tr && targ.ok && tgot == 8192 && memcmp(g_bss_transact_msg, targ.reply, 8192) == 0,
+                  "TransactNamedPipe 8192B into untouched COW .bss (tr=%d ok=%d got=%lu gle=%lu)",
+                  (int)tr, targ.ok, (unsigned long)tgot, (unsigned long)GetLastError());
+            CloseHandle(mcli);
+        }
+        CloseHandle(msrv);
+    }
+
+    /* Anonymous pipe PeekNamedPipe (peek_fd tee+read) into untouched g_bss_peek_anon */
+    HANDLE hr = NULL, hw = NULL;
+    if (CreatePipe(&hr, &hw, NULL, 16384)) {
+        unsigned char apay[8192];
+        for (int i = 0; i < (int)sizeof apay; i++) apay[i] = (unsigned char)((i * 41 + 3) & 0xFF);
+        DWORD wr = 0, pgot = 0, pavail = 0;
+        CHECK(WriteFile(hw, apay, sizeof apay, &wr, NULL) && wr == sizeof apay, "write 8192B anonymous pipe");
+        BOOL pr = PeekNamedPipe(hr, g_bss_peek_anon, (DWORD)sizeof g_bss_peek_anon, &pgot, &pavail, NULL);
+        CHECK(pr && pgot == 8192 && pavail == 8192 && memcmp(g_bss_peek_anon, apay, 8192) == 0,
+              "PeekNamedPipe anonymous pipe into untouched COW .bss (pr=%d got=%lu gle=%lu)",
+              (int)pr, (unsigned long)pgot, (unsigned long)GetLastError());
+        CloseHandle(hr);
+        CloseHandle(hw);
     }
 }
 

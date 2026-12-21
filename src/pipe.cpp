@@ -48,6 +48,8 @@
 #include <linux/futex.h>
 #include <time.h>
 #include <dirent.h>
+
+extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.cpp */
 #include <limits.h>
 #include <unistd.h>
 #include <algorithm>
@@ -835,6 +837,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
                     return ioctl(fd, FIONREAD, &q) == 0 && q > 0 ? 0 : eof_status(p);
                 return ST_PENDING;
             }
+            tt_vm_cow_materialize(buf + *got, n - *got);
             ssize_t r;
             do r = recv(fd, buf + *got, n - *got, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
@@ -860,6 +863,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
                 return *got ? 0 : eof_status(p);
             }
             if ((size_t)sz <= (size_t)(n - *got)) {
+                tt_vm_cow_materialize(buf + *got, (size_t)sz);
                 ssize_t r;
                 do r = recv(fd, buf + *got, (size_t)sz, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
                 if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
@@ -927,6 +931,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         }
         if (n == 0) return msg_mode ? ST_BUFFER_OVERFLOW : 0;
         if (pkt_pay <= n - *got) {
+            if (pkt_pay) tt_vm_cow_materialize(buf + *got, pkt_pay);
             uint32_t dhdr = 0;
             struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { buf + *got, pkt_pay } };
             struct msghdr mh = {};
@@ -4179,6 +4184,7 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
         bool leftover = false;
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
         if (!leftover) {
+            if (!write && buf && n) tt_vm_cow_materialize(buf, n);
             int r = tt_async_io(h, o, ov, buf, n, write, done, nullptr);
             return r == 1;
         }
@@ -4541,11 +4547,13 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
                 DWORD k = want < lft ? want : lft;
                 if (tt_poke_copy(buf, p->left.data() + p->loff, k)) got = k; else bad = true;
             } else if (want && p->msg_rem) {
+                tt_vm_cow_materialize(buf, want);
                 ssize_t r;
                 do { r = recv(fd, buf, want, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
                 got = r > 0 ? (DWORD)r : 0;
                 if (r < 0 && errno == EFAULT) bad = true;
             } else if (want) {
+                tt_vm_cow_materialize(buf, want);
                 uint32_t dhdr = 0;
                 struct iovec iov[2] = { { &dhdr, sizeof dhdr }, { buf, want } };
                 struct msghdr mh = {};
@@ -4557,6 +4565,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
                 if (r < 0 && errno == EFAULT) bad = true;
             }
         } else if (buf && n && q) {
+            tt_vm_cow_materialize(buf, n);
             ssize_t r;
             do { r = recv(fd, buf, n, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
             got = r > 0 ? (DWORD)r : 0;
@@ -4629,7 +4638,7 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
             DWORD want = n < (DWORD)a ? n : (DWORD)a;
             fcntl(t[1], F_SETPIPE_SZ, (int)(want < (1u << 20) ? want : (1u << 20)));   /* best effort: room for all of it */
             ssize_t c = tee(fd, t[1], want, SPLICE_F_NONBLOCK);
-            if (c > 0) { ssize_t k = ::read(t[0], buf, (size_t)c); got = k > 0 ? (DWORD)k : 0; if (k < 0 && errno == EFAULT) bad = true; }
+            if (c > 0) { tt_vm_cow_materialize(buf, (size_t)c); ssize_t k = ::read(t[0], buf, (size_t)c); got = k > 0 ? (DWORD)k : 0; if (k < 0 && errno == EFAULT) bad = true; }
             close(t[0]); close(t[1]);
         }
     }

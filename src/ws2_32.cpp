@@ -75,20 +75,21 @@ static __attribute__((noinline, cold)) bool materialize_iov_cow(const msghdr *m)
     }
     return any;
 }
-static inline ssize_t recvmsg_eintr_cow(int fd, msghdr *m, int flags)
+static inline ssize_t recvmsg_eintr_cow(int fd, msghdr *m, int flags, bool pre_cow = false)
 {
+    if (pre_cow) materialize_iov_cow(m);
     ssize_t r;
     do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
-    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov_cow(m)) {
+    if (!pre_cow && __builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov_cow(m)) {
         do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
     }
     return r;
 }
 
-static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags)
+static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags, bool pre_cow = false)
 {
     if (!m || !m->msg_iov || !m->msg_iovlen || !tt_write_watch_overlaps_iov(m->msg_iov, m->msg_iovlen)) {
-        return recvmsg_eintr_cow(fd, m, flags);
+        return recvmsg_eintr_cow(fd, m, flags, pre_cow);
     }
     size_t total = 0;
     constexpr size_t MAX_BOUNCE = 4u << 20;
@@ -146,15 +147,15 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
     }
     return r;
 }
-static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags)
+static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags, bool pre_cow = false)
 {
     if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         if (!m || !m->msg_iov || !m->msg_iovlen || (m->msg_iovlen == 1 && !ww_may_overlap(m->msg_iov[0].iov_base, m->msg_iov[0].iov_len))) {
-            return recvmsg_eintr_cow(fd, m, flags);
+            return recvmsg_eintr_cow(fd, m, flags, pre_cow);
         }
-        return recvmsg_no_ww_slow(fd, m, flags);
+        return recvmsg_no_ww_slow(fd, m, flags, pre_cow);
     }
-    return recvmsg_eintr_cow(fd, m, flags);
+    return recvmsg_eintr_cow(fd, m, flags, pre_cow);
 }
 static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
 {
@@ -1654,8 +1655,10 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             *st = recv_status(s, pe);
             return 1;
         }
+        bool pre_cow = (s->type != SOCK_STREAM) && !(op->flags & MSG_PEEK);
         for (;;) {
-            do r = recvmsg_no_ww(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            do r = recvmsg_no_ww(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
+            pre_cow = false;
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -2320,8 +2323,10 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
+        bool pre_cow = !(flags & MSG_PEEK);
         for (;;) {
-            do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
+            pre_cow = false;
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -2508,8 +2513,10 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
             if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
             ssize_t r;
+            bool pre_cow = (s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
             for (;;) {
-                do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT, pre_cow); while (r < 0 && errno == EINTR);
+                pre_cow = false;
                 if (r >= 0) break;
                 int u = udp_icmp_recv(s, fd, errno);
                 if (u == 1) errno = ECONNRESET;
@@ -3500,8 +3507,10 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
             __atomic_sub_fetch(&r.s->rq_waiters, 1u, __ATOMIC_RELAXED);
         }
     }
+    bool pre_cow = (r.s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
     for (;;) {
-        n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT);
+        n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT, pre_cow);
+        pre_cow = false;
         if (n >= 0) break;
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }

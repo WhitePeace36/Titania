@@ -365,6 +365,8 @@ bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n)
     return false;
 }
 
+extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.cpp */
+
 /* Copy received I/O data into guest memory without marking clean MEM_WRITE_WATCH pages dirty
  * (Win11 AFD writes via kernel MDL mappings, bypassing user PTE write-watch tracking). */
 bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
@@ -372,6 +374,9 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     if (!len) return true;
     uintptr_t a = 0, e = 0;
     if (!ww_page_bounds(dst, len, &a, &e)) { errno = EFAULT; return false; }
+    /* Materialize any PAGE_WRITECOPY (.bss) pages before ww_lock (canonical order: mem_lock -> ww_lock)
+     * so process_vm_writev never returns EFAULT on mixed WriteWatch + .bss iovecs. */
+    tt_vm_cow_materialize(dst, len);
     size_t npages = (size_t)((e - a) >> 12);
     size_t nwords = (npages + 63) >> 6;
     uint64_t dirty_stk[32] = {};
