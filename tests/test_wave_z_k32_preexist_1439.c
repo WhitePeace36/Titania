@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_fail = 0;
@@ -95,14 +96,79 @@ static DWORD WINAPI remote_early_hold_fn(void *arg)
     PBI_ pbi = {};
     if (pNqip(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) != 0 || !pbi.PebBaseAddress) return 21;
     const BYTE *peb = (const BYTE *)pbi.PebBaseAddress;
-    /* Sample across 350ms to span the child's 200ms TT_TEST_START_DELAY_MS and suspended_peb_hide() */
-    for (int i = 0; i < 35; i++) {
+    /* Sample across 600ms to span the child's 400ms TT_TEST_START_DELAY_MS and suspended_peb_hide() */
+    for (int i = 0; i < 60; i++) {
         if (!read_ptr(peb, OFF_PEB_LDR)) return 22;
         if (!read_ptr(peb, OFF_PEB_PROCHEAP)) return 23;
         if (!GetProcessHeap()) return 24;
         Sleep(10);
     }
     return 77;
+}
+
+static int run_inject_helper(void)
+{
+    /* Signal parent that we are warm and blocked on ReadFile before parent spawns the delayed child */
+    DWORD wn = 0;
+    char ready = 'R';
+    if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), &ready, 1, &wn, NULL) || wn != 1) return 29;
+    DWORD pid = 0;
+    DWORD rd = 0;
+    if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), &pid, sizeof pid, &rd, NULL) || rd != sizeof pid) return 30;
+
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    typedef NTSTATUS (WINAPI *nqip_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    nqip_t pNqip = (nqip_t)(void *)GetProcAddress(nt, "NtQueryInformationProcess");
+    if (!pNqip) return 30;
+
+    HANDLE hp = NULL;
+    for (int tries = 0; tries < 50 && !hp; tries++) {
+        hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+        if (!hp) Sleep(5);
+    }
+    if (!hp) return 31;
+
+    /* Non-parent handle: NtQueryInformationProcess reads proclist PEB (published at tt_proclist_register,
+     * right BEFORE TT_TEST_START_DELAY_MS=400 and suspended_peb_hide()) without waiting on TT_MAIN_READY. */
+    PBI_ pbi = {};
+    for (int tries = 0; tries < 50 && !pbi.PebBaseAddress; tries++) {
+        if (pNqip(hp, 0, &pbi, sizeof pbi, NULL) != 0 || !pbi.PebBaseAddress) {
+            pbi.PebBaseAddress = NULL;
+            Sleep(5);
+        }
+    }
+    if (!pbi.PebBaseAddress) { CloseHandle(hp); return 32; }
+
+    BYTE peb_buf[0x300] = {};
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(hp, pbi.PebBaseAddress, peb_buf, sizeof peb_buf, &got) || got != sizeof peb_buf) {
+        CloseHandle(hp);
+        return 32;
+    }
+    /* Prove we arrived BEFORE suspended_peb_hide() ran (during TT_TEST_START_DELAY_MS=400) */
+    if (!read_ptr(peb_buf, OFF_PEB_LDR) || !read_ptr(peb_buf, OFF_PEB_PROCHEAP)) {
+        CloseHandle(hp);
+        return 33;
+    }
+
+    void *child_base = read_ptr(peb_buf, OFF_PEB_IMAGEBASE);
+    if (!child_base) { CloseHandle(hp); return 34; }
+    void *my_base = (void *)GetModuleHandleA(NULL);
+    LPTHREAD_START_ROUTINE rfn = (LPTHREAD_START_ROUTINE)((BYTE *)child_base + ((BYTE *)(void *)remote_early_hold_fn - (BYTE *)my_base));
+
+    HANDLE rt = NULL;
+    for (int tries = 0; tries < 50 && !rt; tries++) {
+        rt = CreateRemoteThread(hp, NULL, 0, rfn, NULL, 0, NULL);
+        if (!rt) Sleep(5);
+    }
+    if (!rt) { CloseHandle(hp); return 35; }
+    if (WaitForSingleObject(rt, 10000) != WAIT_OBJECT_0) { CloseHandle(rt); CloseHandle(hp); return 36; }
+    DWORD rec = 0;
+    BOOL ok = GetExitCodeThread(rt, &rec);
+    CloseHandle(rt);
+    CloseHandle(hp);
+    if (!ok || rec != 77) return rec ? (int)rec : 37;
+    return 0;
 }
 
 static int run_child_verify(ULONG expect_lcid)
@@ -271,53 +337,79 @@ static void test_suspended_peb_teb(const char *exe)
         }
     }
 
-    /* 3. Early remote thread started BEFORE TT_MAIN_READY (during TT_TEST_START_DELAY_MS=200) must latch
-     * state=2 so suspended_peb_hide() never zeroes PEB underneath the live remote thread. */
+    /* 3. Early remote thread started BEFORE TT_MAIN_READY (during TT_TEST_START_DELAY_MS=400) via a
+     * pre-warmed non-parent OpenProcess helper (so tt_spawn_wait_setup does not wait for TT_MAIN_READY)
+     * must latch state=2 so suspended_peb_hide() never zeroes PEB underneath the live remote thread. */
     {
-        SetEnvironmentVariableA("TT_TEST_START_DELAY_MS", "200");
-        STARTUPINFOA si = {};
-        si.cb = sizeof si;
-        PROCESS_INFORMATION pi = {};
-        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
-        SetEnvironmentVariableA("TT_TEST_START_DELAY_MS", NULL);
-        CHECK(ok, "CreateProcessA(early-rt) failed err=%lu", GetLastError());
-        if (ok) {
-            PBI_ pbi = {};
-            CHECK(pNqip(pi.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.PebBaseAddress != NULL, "nqip(early-rt) failed");
-            BYTE peb_buf[0x300] = {};
-            SIZE_T got = 0;
-            CHECK(ReadProcessMemory(pi.hProcess, pbi.PebBaseAddress, peb_buf, sizeof peb_buf, &got), "rpm(early-rt-base) failed");
-            void *child_base = read_ptr(peb_buf, OFF_PEB_IMAGEBASE);
-            void *my_base = (void *)GetModuleHandleA(NULL);
-            LPTHREAD_START_ROUTINE rfn = (LPTHREAD_START_ROUTINE)((BYTE *)child_base + ((BYTE *)(void *)remote_early_hold_fn - (BYTE *)my_base));
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE pr = NULL, pw = NULL, rr = NULL, rw = NULL;
+        CHECK(CreatePipe(&pr, &pw, &sa, 0) && CreatePipe(&rr, &rw, &sa, 0), "CreatePipe(inject) failed");
+        SetHandleInformation(pw, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(rr, HANDLE_FLAG_INHERIT, 0);
 
-            /* Do NOT call GetThreadContext first: inject immediately while child is in TT_TEST_START_DELAY_MS */
-            HANDLE rt = NULL;
-            for (int tries = 0; tries < 20 && !rt; tries++) {
-                rt = CreateRemoteThread(pi.hProcess, NULL, 0, rfn, NULL, 0, NULL);
-                if (!rt) Sleep(5);
-            }
-            CHECK(rt != NULL, "early CreateRemoteThread failed err=%lu", GetLastError());
-            if (rt) {
-                /* Wait for main thread to finish its 200ms delay and hit suspended_peb_hide() + TT_MAIN_READY */
+        char icmd[MAX_PATH + 32];
+        snprintf(icmd, sizeof icmd, "\"%s\" inject", exe);
+        STARTUPINFOA isi = {};
+        isi.cb = sizeof isi;
+        isi.dwFlags = STARTF_USESTDHANDLES;
+        isi.hStdInput = pr;
+        isi.hStdOutput = rw;
+        isi.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        PROCESS_INFORMATION ipi = {};
+        BOOL iok = CreateProcessA(NULL, icmd, NULL, NULL, TRUE, 0, NULL, NULL, &isi, &ipi);
+        CloseHandle(pr);
+        CloseHandle(rw);
+        CHECK(iok, "CreateProcessA(inject helper) failed err=%lu", GetLastError());
+        if (iok) {
+            /* Wait until helper process is warm and ready before starting the delayed child */
+            char rbyte = 0;
+            DWORD rrd = 0;
+            CHECK(ReadFile(rr, &rbyte, 1, &rrd, NULL) && rrd == 1 && rbyte == 'R', "inject helper ready handshake failed");
+            CloseHandle(rr); rr = NULL;
+
+            SetEnvironmentVariableA("TT_TEST_START_DELAY_MS", "400");
+            STARTUPINFOA si = {};
+            si.cb = sizeof si;
+            PROCESS_INFORMATION pi = {};
+            BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+            SetEnvironmentVariableA("TT_TEST_START_DELAY_MS", NULL);
+            CHECK(ok, "CreateProcessA(early-rt) failed err=%lu", GetLastError());
+            if (ok) {
+                /* Send child PID immediately without touching pi.hProcess (any call on pi.hProcess may wait
+                 * for TT_MAIN_READY via tt_spawn_wait_setup). */
+                DWORD wn = 0;
+                CHECK(WriteFile(pw, &pi.dwProcessId, sizeof pi.dwProcessId, &wn, NULL) && wn == sizeof pi.dwProcessId,
+                      "WriteFile(inject) failed");
+                CloseHandle(pw); pw = NULL;
+
+                CHECK(WaitForSingleObject(ipi.hProcess, 15000) == WAIT_OBJECT_0, "inject helper timeout");
+                DWORD iec = 999;
+                CHECK(GetExitCodeProcess(ipi.hProcess, &iec) && iec == 0,
+                      "inject helper failed ec=%lu (33=late, 22/23/24=PEB zeroed under live thread)", (unsigned long)iec);
+
+                /* Now verify child reached TT_MAIN_READY and PEB is still non-NULL */
                 CONTEXT ctx = {};
                 ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
                 CHECK(GetThreadContext(pi.hThread, &ctx), "GetThreadContext(early-rt) err=%lu", GetLastError());
-                CHECK(WaitForSingleObject(rt, 10000) == WAIT_OBJECT_0, "early remote thread timeout");
-                DWORD rec = 0;
-                CHECK(GetExitCodeThread(rt, &rec) && rec == 77, "early remote thread saw zeroed PEB rec=%lu want 77", (unsigned long)rec);
-                CloseHandle(rt);
-                memset(peb_buf, 0, sizeof peb_buf);
+                PBI_ pbi = {};
+                CHECK(pNqip(pi.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.PebBaseAddress != NULL, "nqip(early-rt) failed");
+                BYTE peb_buf[0x300] = {};
+                SIZE_T got = 0;
                 CHECK(ReadProcessMemory(pi.hProcess, pbi.PebBaseAddress, peb_buf, sizeof peb_buf, &got), "rpm(early-rt-post) failed");
                 CHECK(read_ptr(peb_buf, OFF_PEB_LDR) != NULL && read_ptr(peb_buf, OFF_PEB_PROCHEAP) != NULL,
                       "early-rt PEB zeroed after TT_MAIN_READY ldr=%p heap=%p",
                       read_ptr(peb_buf, OFF_PEB_LDR), read_ptr(peb_buf, OFF_PEB_PROCHEAP));
+
+                TerminateProcess(pi.hProcess, 0);
+                WaitForSingleObject(pi.hProcess, 10000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
             }
-            TerminateProcess(pi.hProcess, 0);
-            WaitForSingleObject(pi.hProcess, 10000);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+            CloseHandle(ipi.hThread);
+            CloseHandle(ipi.hProcess);
         }
+        if (pw) CloseHandle(pw);
+        if (rr) CloseHandle(rr);
     }
 
     /* 4. Custom non-zero write by parent to a hidden field (TEB.CurrentLocale) before ResumeThread is preserved */
@@ -459,6 +551,8 @@ int main(int argc, char **argv)
         return run_child_verify(0);
     if (argc >= 2 && strcmp(argv[1], "child-lcid") == 0)
         return run_child_verify(0x0407u);
+    if (argc >= 2 && strcmp(argv[1], "inject") == 0)
+        return run_inject_helper();
 
     char exe[MAX_PATH] = {};
     CHECK(GetModuleFileNameA(NULL, exe, MAX_PATH) > 0, "GetModuleFileNameA failed");
