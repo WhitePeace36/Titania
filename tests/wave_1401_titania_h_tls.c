@@ -17,6 +17,7 @@
 #include <wincrypt.h>
 #include <objbase.h>
 #include <strmif.h>
+#include <vfwmsgs.h>
 #include <mmreg.h>
 #include <uuids.h>
 #include <stdio.h>
@@ -379,7 +380,127 @@ static void test_clipboard_dib(void)
 /* ================================================================== 5. dshow MPEG audio (+ pad & v2_l1) */
 static const GUID kCLSID_AsyncReader = { 0xe436ebb5, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
 static const GUID kCLSID_MPEG1Splitter = { 0x336475d0, 0x942a, 0x11ce, { 0xa8, 0x70, 0x00, 0xaa, 0x00, 0x2f, 0xea, 0xb5 } };
+static const GUID kCLSID_Colour = { 0x1643e180, 0x90f5, 0x11ce, { 0x97, 0xd5, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
 static const GUID kIID_IFileSourceFilter = { 0x56a868a6, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+
+typedef struct {
+    RECT rcSource, rcTarget;
+    DWORD dwBitRate, dwBitErrorRate;
+    LONGLONG AvgTimePerFrame;
+    BITMAPINFOHEADER bmiHeader;
+} TEST_VIH;
+
+typedef struct {
+    IPinVtbl *lpVtbl;
+    LONG refs;
+} DummyPin;
+
+static HRESULT STDMETHODCALLTYPE dp_qi(IPin *iface, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IPin)) { *out = iface; IPin_AddRef(iface); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE dp_addref(IPin *iface) { return (ULONG)InterlockedIncrement(&((DummyPin *)iface)->refs); }
+static ULONG STDMETHODCALLTYPE dp_release(IPin *iface) { return (ULONG)InterlockedDecrement(&((DummyPin *)iface)->refs); }
+static HRESULT STDMETHODCALLTYPE dp_stub_p1(IPin *i, IPin *a, const AM_MEDIA_TYPE *b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE dp_stub_p2(IPin *i, IPin *a, const AM_MEDIA_TYPE *b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE dp_stub_0(IPin *i) { (void)i; return S_OK; }
+static HRESULT STDMETHODCALLTYPE dp_stub_ct(IPin *i, IPin **p) { (void)i; if (p) *p = NULL; return VFW_E_NOT_CONNECTED; }
+static HRESULT STDMETHODCALLTYPE dp_stub_cmt(IPin *i, AM_MEDIA_TYPE *m) { (void)i;(void)m; return VFW_E_NOT_CONNECTED; }
+static HRESULT STDMETHODCALLTYPE dp_stub_pi(IPin *i, PIN_INFO *p) { (void)i; memset(p, 0, sizeof(*p)); p->dir = PINDIR_OUTPUT; return S_OK; }
+static HRESULT STDMETHODCALLTYPE dp_stub_dir(IPin *i, PIN_DIRECTION *d) { (void)i; *d = PINDIR_OUTPUT; return S_OK; }
+static HRESULT STDMETHODCALLTYPE dp_stub_id(IPin *i, LPWSTR *id) { (void)i; *id = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE dp_stub_qa(IPin *i, const AM_MEDIA_TYPE *m) { (void)i;(void)m; return S_OK; }
+static HRESULT STDMETHODCALLTYPE dp_stub_emt(IPin *i, IEnumMediaTypes **e) { (void)i; *e = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE dp_stub_qic(IPin *i, IPin **a, ULONG *n) { (void)i;(void)a;(void)n; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE dp_stub_ns(IPin *i, REFERENCE_TIME a, REFERENCE_TIME b, double c) { (void)i;(void)a;(void)b;(void)c; return S_OK; }
+
+static IPinVtbl g_dp_vtbl = {
+    dp_qi, dp_addref, dp_release, dp_stub_p1, dp_stub_p2, dp_stub_0, dp_stub_ct, dp_stub_cmt,
+    dp_stub_pi, dp_stub_dir, dp_stub_id, dp_stub_qa, dp_stub_emt, dp_stub_qic, dp_stub_0, dp_stub_0, dp_stub_0, dp_stub_ns
+};
+
+static void test_dshow_colorconv_dib(void)
+{
+    IBaseFilter *flt = NULL;
+    HRESULT hr = CoCreateInstance(&kCLSID_Colour, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&flt);
+    CHECK(SUCCEEDED(hr) && flt, "CLSID_Colour CoCreateInstance hr=0x%08lx", (unsigned long)hr);
+    if (!flt) return;
+
+    IPin *in_pin = NULL, *out_pin = NULL;
+    IEnumPins *ep = NULL;
+    if (SUCCEEDED(IBaseFilter_EnumPins(flt, &ep)) && ep) {
+        IPin *p = NULL;
+        while (IEnumPins_Next(ep, 1, &p, NULL) == S_OK) {
+            PIN_DIRECTION d;
+            if (SUCCEEDED(IPin_QueryDirection(p, &d))) {
+                if (d == PINDIR_INPUT && !in_pin) { in_pin = p; continue; }
+                if (d == PINDIR_OUTPUT && !out_pin) { out_pin = p; continue; }
+            }
+            IPin_Release(p);
+        }
+        IEnumPins_Release(ep);
+    }
+    CHECK(in_pin && out_pin, "CLSID_Colour missing pins");
+    if (in_pin && out_pin) {
+        DummyPin peer = { &g_dp_vtbl, 1 };
+        TEST_VIH vih;
+        memset(&vih, 0, sizeof(vih));
+        vih.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        vih.bmiHeader.biWidth = 13;
+        vih.bmiHeader.biHeight = INT32_MIN;
+        vih.bmiHeader.biPlanes = 1;
+        vih.bmiHeader.biBitCount = 24;
+        vih.bmiHeader.biCompression = BI_RGB;
+
+        AM_MEDIA_TYPE mt;
+        memset(&mt, 0, sizeof(mt));
+        mt.majortype = MEDIATYPE_Video;
+        mt.subtype = MEDIASUBTYPE_RGB24;
+        mt.formattype = FORMAT_VideoInfo;
+        mt.cbFormat = sizeof(vih);
+        mt.pbFormat = (BYTE *)&vih;
+
+        /* biHeight == INT32_MIN must be rejected cleanly */
+        hr = IPin_ReceiveConnection(in_pin, (IPin *)&peer, &mt);
+        CHECK(FAILED(hr), "CLSID_Colour accepted biHeight==INT32_MIN hr=0x%08lx", (unsigned long)hr);
+
+        /* Valid odd-width top-down 13x-7 RGB24 input -> verify DWORD-aligned biSizeImage across output formats */
+        vih.bmiHeader.biHeight = -7;
+        hr = IPin_ReceiveConnection(in_pin, (IPin *)&peer, &mt);
+        CHECK(SUCCEEDED(hr), "CLSID_Colour ReceiveConnection 13x-7 hr=0x%08lx", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            IEnumMediaTypes *emt = NULL;
+            if (SUCCEEDED(IPin_EnumMediaTypes(out_pin, &emt)) && emt) {
+                AM_MEDIA_TYPE *pmt = NULL;
+                int cnt = 0;
+                while (IEnumMediaTypes_Next(emt, 1, &pmt, NULL) == S_OK) {
+                    if (pmt->pbFormat && pmt->cbFormat >= sizeof(TEST_VIH)) {
+                        const TEST_VIH *ov = (const TEST_VIH *)pmt->pbFormat;
+                        DWORD expect_stride = ((13u * ov->bmiHeader.biBitCount + 31u) / 32u) * 4u;
+                        DWORD expect_sz = expect_stride * 7u;
+                        CHECK(ov->bmiHeader.biWidth == 13 && ov->bmiHeader.biHeight == -7 &&
+                              ov->bmiHeader.biSizeImage == expect_sz,
+                              "CLSID_Colour out[%d] bpp=%u w=%ld h=%ld sz=%lu want=%lu",
+                              cnt, ov->bmiHeader.biBitCount, ov->bmiHeader.biWidth, ov->bmiHeader.biHeight,
+                              ov->bmiHeader.biSizeImage, expect_sz);
+                        cnt++;
+                    }
+                    if (pmt->pbFormat) CoTaskMemFree(pmt->pbFormat);
+                    if (pmt->pUnk) IUnknown_Release(pmt->pUnk);
+                    CoTaskMemFree(pmt);
+                }
+                CHECK(cnt == 6, "CLSID_Colour expected 6 output types, got %d", cnt);
+                IEnumMediaTypes_Release(emt);
+            }
+            IPin_Disconnect(in_pin);
+        }
+    }
+    if (out_pin) IPin_Release(out_pin);
+    if (in_pin) IPin_Release(in_pin);
+    IBaseFilter_Release(flt);
+}
 
 static void check_mpeg_splitter_hdr(const wchar_t *tag, const BYTE hdr4[4], DWORD frame_bytes,
                                     DWORD expect_br, WORD expect_align, BOOL expect_l3)
@@ -539,6 +660,7 @@ int main(void)
     test_ws2_no_teb_clobber();
     test_crypt32_rwlock();
     test_clipboard_dib();
+    test_dshow_colorconv_dib();
     test_dshow_mpeg_audio();
     test_orpc_shellwindows();
 

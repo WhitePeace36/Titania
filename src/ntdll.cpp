@@ -8092,7 +8092,6 @@ static void md5_transform(uint32_t state[4], const uint8_t block[64])
 }
 
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
-extern __thread int tt_peek_fault_vm;
 #ifdef __x86_64__
 extern "C" uintptr_t tt_ntdll_fault_pc;
 extern "C" WINAPI void tt_raise_exception_retriable(DWORD, DWORD, DWORD, const ULONG_PTR *, CONTEXT *, uintptr_t fault_pc);

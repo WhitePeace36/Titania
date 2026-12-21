@@ -3137,7 +3137,6 @@ static struct sigaction prev_actions[32];
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
 extern __thread uintptr_t tt_peek_fault_addr;
-extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */

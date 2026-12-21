@@ -3853,8 +3853,8 @@ public:
             }
             auto *vih = (VIDEOINFOHEADER_ *)pb;
             LONG w = vih->bmiHeader.biWidth > 0 ? vih->bmiHeader.biWidth : 320;
-            LONG h = vih->bmiHeader.biHeight != 0 ? vih->bmiHeader.biHeight : 240;
-            LONG ah = h == INT32_MIN ? 240 : (h < 0 ? -h : h);
+            LONG h = (vih->bmiHeader.biHeight != 0 && vih->bmiHeader.biHeight != INT32_MIN) ? vih->bmiHeader.biHeight : 240;
+            LONG ah = h < 0 ? -h : h;
             uint64_t row_stride = 0, img_sz64 = 0;
             if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bitcount, &row_stride, &img_sz64, UINT32_MAX)) {
                 tt_heap_free(pb);

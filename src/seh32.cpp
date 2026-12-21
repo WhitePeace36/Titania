@@ -1198,7 +1198,6 @@ extern "C" char tt_int64_begin[], tt_int64_end[];   /* src/msvcrt_math32.cpp: nt
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
 extern __thread uintptr_t tt_peek_fault_addr;
-extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first read */
 static uintptr_t titania_lo, titania_len, vdso_lo, vdso_len;
 static void host_ranges_init(void)

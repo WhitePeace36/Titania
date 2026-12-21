@@ -23,7 +23,6 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
-extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 #include "nt_internal.h"
 #include "nt_due.h"
 #include "nt_io.h"

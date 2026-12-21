@@ -1940,14 +1940,15 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
             continue;
         }
         std::string mine = cp + "." + std::to_string(pi.pid);
+        bool exited = false;
         for (int ms = 0; ms < 120000;) {   /* Windows waits two minutes for CoRegisterClassObject */
             if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
-            if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); break; }
+            if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); exited = true; break; }
             ms += ms < 100 ? 1 : 10;
         }
         close_h(pi.process);
         close_h(pi.thread);
-        if (hr != CO_E_SERVER_EXEC_FAILURE_) break;
+        if (!exited) break;
     }
     if (lfd >= 0) close(lfd);
     return hr;
