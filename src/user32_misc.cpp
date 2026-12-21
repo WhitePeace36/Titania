@@ -1161,7 +1161,27 @@ static bool prop_match(const tt_prop *p, LPCWSTR n)
     if (prop_is_atom(n)) return !p->name && p->atom == (uintptr_t)n;
     return p->name && !wcscmp_ci(p->name, n);
 }
-/* reads the name before prop_lock is taken: a fault under the lock would leave it locked for good */
+/* Copies a guest string property name into host storage before prop_lock is taken so neither a bad pointer nor a
+ * concurrent unmap can ever fault inside prop_lock. Atoms (< 0x10000) pass through unchanged. */
+struct prop_wcopy {
+    WCHAR buf[128];
+    WCHAR *heap = nullptr;
+    LPCWSTR p;
+    size_t len = 0;
+    bool oom = false;
+    explicit prop_wcopy(LPCWSTR n) : p(n)
+    {
+        if (!n || prop_is_atom(n)) return;
+        len = tt_wcslen(n);
+        WCHAR *dst = len < 128 ? buf : (heap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR)));
+        if (!dst) { oom = true; p = nullptr; return; }
+        memcpy(dst, n, (len + 1) * sizeof(WCHAR));
+        p = dst;
+    }
+    ~prop_wcopy() { free(heap); }
+    prop_wcopy(const prop_wcopy &) = delete;
+    prop_wcopy &operator=(const prop_wcopy &) = delete;
+};
 static void prop_name_touch(LPCWSTR n)
 {
     if (prop_is_atom(n)) return;
@@ -1178,14 +1198,15 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !n) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    prop_name_touch(n);
+    prop_wcopy key(n);
+    if (key.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ATOM str_atom = 0;
-    if (!prop_is_atom(n)) {
+    if (!prop_is_atom(key.p)) {
         /* Windows registers string property names in the global atom table (outside prop_lock) */
         static auto add = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalAddAtomW");
         if (add) {
             DWORD e = tt_get_last_error();
-            str_atom = add(n);
+            str_atom = add(key.p);
             if (!str_atom) return FALSE;
             tt_set_last_error(e);
         }
@@ -1197,20 +1218,24 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
             dead = true;
         } else {
-            tt_prop **pp = prop_find(w, n);
+            tt_prop **pp = prop_find(w, key.p);
             if (!*pp) {
                 tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
                 WCHAR *copy = nullptr;
-                if (p && !prop_is_atom(n)) {
-                    size_t len = tt_wcslen(n);
-                    copy = (WCHAR *)malloc((len + 1) * 2);
-                    if (copy) memcpy(copy, n, (len + 1) * 2);
+                if (p && !prop_is_atom(key.p)) {
+                    if (key.heap) {
+                        copy = key.heap;
+                        key.heap = nullptr;
+                    } else {
+                        copy = (WCHAR *)malloc((key.len + 1) * sizeof(WCHAR));
+                        if (copy) memcpy(copy, key.buf, (key.len + 1) * sizeof(WCHAR));
+                    }
                 }
-                if (!p || (!prop_is_atom(n) && !copy)) {
+                if (!p || (!prop_is_atom(key.p) && !copy)) {
                     free(copy); free(p);
                     oom = true;
                 } else {
-                    p->atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
+                    p->atom = prop_is_atom(key.p) ? (uintptr_t)key.p : (uintptr_t)str_atom;
                     p->name = copy;
                     p->atom_refs = str_atom ? 1u : 0u;
                     *pp = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
@@ -1260,16 +1285,17 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
         return NULL;
     }
     if (!n) return NULL;
-    prop_name_touch(n);
+    prop_wcopy key(n);
+    if (key.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE d = NULL;
     bool miss;
     {
         tt::ScopedRdLock l(prop_lock);
-        tt_prop *p = *prop_find(w, n);
+        tt_prop *p = *prop_find(w, key.p);
         miss = !p;
         if (p) d = p->data;
     }
-    if (miss) prop_missing(n);   /* outside prop_lock: it calls into the atom table */
+    if (miss) prop_missing(key.p);   /* outside prop_lock: it calls into the atom table */
     return d;
 }
 static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
@@ -1281,14 +1307,15 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
         return NULL;
     }
     if (!n) return NULL;
-    prop_name_touch(n);
+    prop_wcopy key(n);
+    if (key.oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE d = NULL;
     bool found = false;
     ATOM del_atom = 0;
     uint32_t del_count = 0;
     {
         tt::ScopedWrLock l(prop_lock);
-        tt_prop **pp = prop_find(w, n), *p = *pp;
+        tt_prop **pp = prop_find(w, key.p), *p = *pp;
         if (p) {
             d = p->data;
             found = true;
@@ -1306,7 +1333,7 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
         }
     }
     if (found) { while (del_count--) prop_delete_atom(del_atom); return d; }
-    prop_missing(n);   /* outside prop_lock: it calls into the atom table */
+    prop_missing(key.p);   /* outside prop_lock: it calls into the atom table */
     return NULL;
 }
 void tt_user32::props_free(tt_window *w)

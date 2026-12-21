@@ -17,6 +17,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <setjmp.h>
+
+static jmp_buf g_seh_jb;
+static volatile LONG g_seh_arm = 0;
+
+static LONG CALLBACK wave1404_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_seh_arm && ep && ep->ExceptionRecord &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        g_seh_arm = 0;
+        longjmp(g_seh_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -703,6 +717,172 @@ static void test_shell_and_slot_churn(void)
     }
 }
 
+/* ---- 10. Review follow-ups: PolylineTo/PolyBezierTo DeleteDC race, SetPropW bad-ptr SEH, GDI+ GraphicsLock unwind ---- */
+typedef struct {
+    volatile LONG stop;
+    volatile HDC target;
+} dc_del_race_t;
+
+static DWORD WINAPI dc_delete_racer(LPVOID arg)
+{
+    dc_del_race_t *r = (dc_del_race_t *)arg;
+    while (!InterlockedCompareExchange(&r->stop, 0, 0)) {
+        HDC h = (HDC)InterlockedExchangePointer((PVOID *)&r->target, NULL);
+        if (h) DeleteDC(h);
+        else Sleep(0);
+    }
+    return 0;
+}
+
+typedef struct {
+    void *gp;
+    int (__stdcall *get_dpi_x)(void *, float *);
+    int status;
+    float dpi;
+} gp_dpi_arg_t;
+
+static DWORD WINAPI gp_dpi_worker(LPVOID arg)
+{
+    gp_dpi_arg_t *a = (gp_dpi_arg_t *)arg;
+    a->status = a->get_dpi_x(a->gp, &a->dpi);
+    return 0;
+}
+
+static DWORD WINAPI prop_after_seh_worker(LPVOID arg)
+{
+    HWND hw = (HWND)arg;
+    CHECK(SetPropW(hw, L"AfterSehProp", (HANDLE)(uintptr_t)0xCAFEu), "SetPropW worker after bad-ptr SEH");
+    CHECK(GetPropW(hw, L"AfterSehProp") == (HANDLE)(uintptr_t)0xCAFEu, "GetPropW worker after bad-ptr SEH");
+    return 0;
+}
+
+static void test_review_followups(void)
+{
+    /* 1. PolylineTo / PolyBezierTo cur_x/cur_y semantics + concurrent DeleteDC race */
+    {
+        HDC mdc = CreateCompatibleDC(NULL);
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = 64;
+        bi.bmiHeader.biHeight = -64;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        void *bits = NULL;
+        HBITMAP dib = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        HGDIOBJ ob = SelectObject(mdc, dib);
+        CHECK(MoveToEx(mdc, 2, 3, NULL), "MoveToEx init");
+        POINT lp[3] = { { 10, 12 }, { 20, 24 }, { 33, 44 } };
+        CHECK(PolylineTo(mdc, lp, 3), "PolylineTo");
+        POINT cur = { 0, 0 };
+        CHECK(GetCurrentPositionEx(mdc, &cur) && cur.x == 33 && cur.y == 44, "PolylineTo cur pos");
+        POINT bp[3] = { { 35, 10 }, { 45, 50 }, { 55, 18 } };
+        CHECK(PolyBezierTo(mdc, bp, 3), "PolyBezierTo");
+        CHECK(GetCurrentPositionEx(mdc, &cur) && cur.x == 55 && cur.y == 18, "PolyBezierTo cur pos");
+        SelectObject(mdc, ob);
+        DeleteObject(dib);
+        DeleteDC(mdc);
+
+        /* Race DeleteDC against off-lock memory-DC PolylineTo / PolyBezierTo */
+        dc_del_race_t r = { 0, NULL };
+        HANDLE th = CreateThread(NULL, 0, dc_delete_racer, &r, 0, NULL);
+        CHECK(th != NULL, "dc_delete_racer thread");
+        POINT big_poly[64];
+        for (int i = 0; i < 64; i++) { big_poly[i].x = (i * 7) & 63; big_poly[i].y = (i * 11) & 63; }
+        POINT big_bez[30];
+        for (int i = 0; i < 30; i++) { big_bez[i].x = (i * 5) & 63; big_bez[i].y = (i * 9) & 63; }
+        for (int iter = 0; iter < 80; iter++) {
+            HDC d = CreateCompatibleDC(NULL);
+            HBITMAP b = CreateDIBSection(d, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+            SelectObject(d, b);
+            InterlockedExchangePointer((PVOID *)&r.target, d);
+            if (iter & 1) PolylineTo(d, big_poly, 64);
+            else PolyBezierTo(d, big_bez, 30);
+            HDC leftover = (HDC)InterlockedExchangePointer((PVOID *)&r.target, NULL);
+            if (leftover) DeleteDC(leftover);
+            DeleteObject(b);
+        }
+        InterlockedExchange(&r.stop, 1);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+
+    PVOID veh = AddVectoredExceptionHandler(1, wave1404_veh);
+    CHECK(veh != NULL, "AddVectoredExceptionHandler");
+    void *na = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(na != NULL && ro != NULL, "VirtualAlloc na/ro");
+
+    /* 2. Bad-pointer SetPropW / GetPropW / RemovePropW under VEH must not wedge prop_lock */
+    {
+        HWND hw = CreateWindowExW(0, L"STATIC", L"p_seh", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+        CHECK(hw != NULL, "prop SEH window");
+        int caught = 0;
+        if (setjmp(g_seh_jb) == 0) {
+            g_seh_arm = 1;
+            SetPropW(hw, (LPCWSTR)na, (HANDLE)(uintptr_t)1);
+            g_seh_arm = 0;
+        } else {
+            caught = 1;
+        }
+        CHECK(caught == 1, "SetPropW bad ptr raised AV cleanly");
+        HANDLE th = CreateThread(NULL, 0, prop_after_seh_worker, hw, 0, NULL);
+        CHECK(th != NULL && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "prop_lock usable cross-thread after SEH");
+        if (th) CloseHandle(th);
+        CHECK(RemovePropW(hw, L"AfterSehProp") == (HANDLE)(uintptr_t)0xCAFEu, "RemovePropW after SEH");
+        DestroyWindow(hw);
+    }
+
+    /* 3. GDI+ GraphicsLock unwind on SEH fault must not wedge Graphics as ObjectBusy */
+    {
+        HMODULE gp = LoadLibraryW(L"gdiplus.dll");
+        CHECK(gp != NULL, "LoadLibrary gdiplus for unwind");
+        if (gp) {
+            typedef int (__stdcall *fn_startup)(ULONG_PTR *, const void *, void *);
+            typedef void (__stdcall *fn_shutdown)(ULONG_PTR);
+            typedef int (__stdcall *fn_bmp)(int, int, int, int, void *, void **);
+            typedef int (__stdcall *fn_img_gfx)(void *, void **);
+            typedef int (__stdcall *fn_del_gfx)(void *);
+            typedef int (__stdcall *fn_disp_img)(void *);
+            typedef int (__stdcall *fn_get_dpix)(void *, float *);
+            fn_startup pStartup = (fn_startup)GetProcAddress(gp, "GdiplusStartup");
+            fn_shutdown pShutdown = (fn_shutdown)GetProcAddress(gp, "GdiplusShutdown");
+            fn_bmp pBmp = (fn_bmp)GetProcAddress(gp, "GdipCreateBitmapFromScan0");
+            fn_img_gfx pImgGfx = (fn_img_gfx)GetProcAddress(gp, "GdipGetImageGraphicsContext");
+            fn_del_gfx pDelGfx = (fn_del_gfx)GetProcAddress(gp, "GdipDeleteGraphics");
+            fn_disp_img pDispImg = (fn_disp_img)GetProcAddress(gp, "GdipDisposeImage");
+            fn_get_dpix pGetDpiX = (fn_get_dpix)GetProcAddress(gp, "GdipGetDpiX");
+            struct { UINT32 ver; void *cb; BOOL no_bg; BOOL no_ext; } in = { 1, NULL, FALSE, FALSE };
+            ULONG_PTR tok = 0;
+            CHECK(pStartup && pStartup(&tok, &in, NULL) == 0, "GdiplusStartup unwind");
+            void *bmp = NULL, *gfx = NULL;
+            CHECK(pBmp(16, 16, 0, 0x26200A, NULL, &bmp) == 0 && pImgGfx(bmp, &gfx) == 0, "Gdip Graphics for unwind");
+            int caught = 0;
+            if (setjmp(g_seh_jb) == 0) {
+                g_seh_arm = 1;
+                pGetDpiX(gfx, (float *)ro);
+                g_seh_arm = 0;
+            } else {
+                caught = 1;
+            }
+            CHECK(caught == 1, "GdipGetDpiX(RO) raised AV cleanly");
+            gp_dpi_arg_t a = { gfx, pGetDpiX, -1, 0.0f };
+            HANDLE th = CreateThread(NULL, 0, gp_dpi_worker, &a, 0, NULL);
+            CHECK(th != NULL && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "GDI+ cross-thread worker finished");
+            if (th) CloseHandle(th);
+            CHECK(a.status == 0 && a.dpi > 0.0f, "GraphicsLock released on SEH unwind (not ObjectBusy)");
+            pDelGfx(gfx);
+            pDispImg(bmp);
+            pShutdown(tok);
+            FreeLibrary(gp);
+        }
+    }
+
+    VirtualFree(na, 0, MEM_RELEASE);
+    VirtualFree(ro, 0, MEM_RELEASE);
+    RemoveVectoredExceptionHandler(veh);
+}
+
 int main(void)
 {
     test_gdi_win_dcs_and_getters();
@@ -714,6 +894,7 @@ int main(void)
     test_listbox_and_listview();
     test_props_and_classlong();
     test_shell_and_slot_churn();
+    test_review_followups();
 
     if (g_fail) {
         fprintf(stderr, "WAVE_1404_H4_UI_GDI_0XMM FAILED (%d failures)\n", g_fail);

@@ -642,14 +642,16 @@ static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
         tt_mf_poly(dc, MF_POLYLINETO, pts, (int)n);
         if (!recording(dc)) { if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; } return TRUE; }
     }
-    if (recording(dc)) { for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y); }
-    else {
+    if (recording(dc)) {
+        for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y);
+        if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
+    } else {
         figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
         figure rest = points_figure(dc, pts, (int)n);
         f.x.insert(f.x.end(), rest.x.begin(), rest.x.end()); f.y.insert(f.y.end(), rest.y.begin(), rest.y.end());
+        if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
         emit(dc, { f }, false);
     }
-    if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
     return TRUE;
 }
 static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts, DWORD n)
@@ -764,6 +766,7 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
             path_ensure_fig(dc);
             gdi_path &p = dc->path;
             for (DWORD i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); path_push(p, x, y, 4); }
+            dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y;
         }
     } else {
         figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
@@ -771,9 +774,9 @@ static WINAPI BOOL tt_PolyBezierTo(HDC h, const POINT *pts, DWORD n)
             double p[6]; for (int k = 0; k < 3; k++) dev(dc, pts[i + k].x, pts[i + k].y, &p[k * 2], &p[k * 2 + 1]);
             bezier(f.x, f.y, f.x.back(), f.y.back(), p[0], p[1], p[2], p[3], p[4], p[5]);
         }
+        if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
         emit(dc, { f }, false);
     }
-    if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
     return TRUE;
 }
 static WINAPI BOOL tt_PolyDraw(HDC h, const POINT *pts, const BYTE *types, int n)

@@ -236,23 +236,39 @@ typedef std::vector<GpPointF> Poly;
  * thread may nest (internal calls between the exports). */
 extern __thread long lock_tag;
 struct GraphicsLock {
-    GpGraphics *g;
-    bool ok, dc = false;
+    bool ok = false, dc = false;
     GpStatus err = Ok;
-    explicit GraphicsLock(GpGraphics *gr) : g(gr)
+    GpGraphics *g;
+    tt_unwind_entry on_unwind;
+    static GpGraphics *acquire(GpGraphics *gr, bool &ok, GpStatus &err)
     {
-        if (!g) { ok = true; return; }   /* an optional Graphics argument that was not passed */
-        if (!gp_obj_valid(g, GP_KIND_GRAPHICS)) { ok = false; err = InvalidParameter; return; }
-        uintptr_t self = (uintptr_t)&lock_tag, w = __atomic_load_n(&g->lockw, __ATOMIC_ACQUIRE);
-        if ((w & ~(uintptr_t)1) == self) { ok = !(w & 1); if (ok) g->lock_depth++; else err = ObjectBusy; return; }
+        if (!gr) { ok = true; return nullptr; }   /* an optional Graphics argument that was not passed */
+        if (!gp_obj_valid(gr, GP_KIND_GRAPHICS)) { ok = false; err = InvalidParameter; return nullptr; }
+        uintptr_t self = (uintptr_t)&lock_tag, w = __atomic_load_n(&gr->lockw, __ATOMIC_ACQUIRE);
+        if ((w & ~(uintptr_t)1) == self) { ok = !(w & 1); if (ok) { gr->lock_depth++; return gr; } err = ObjectBusy; return nullptr; }
         w = 0;
-        ok = __atomic_compare_exchange_n(&g->lockw, &w, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
-        if (ok) g->lock_depth = 1;
-        else err = ObjectBusy;
+        ok = __atomic_compare_exchange_n(&gr->lockw, &w, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        if (ok) { gr->lock_depth = 1; return gr; }
+        err = ObjectBusy;
+        return nullptr;
     }
+    static void unwind_drop(void *obj)
+    {
+        if (!obj) return;
+        auto *gr = (GpGraphics *)obj;
+        if (!gp_obj_valid(gr, GP_KIND_GRAPHICS)) return;
+        uintptr_t self = (uintptr_t)&lock_tag, w = __atomic_load_n(&gr->lockw, __ATOMIC_ACQUIRE);
+        if (w != self) return;
+        if (gr->lock_depth > 1) { gr->lock_depth--; return; }
+        gr->lock_depth = 0;
+        __atomic_compare_exchange_n(&gr->lockw, &self, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    __attribute__((always_inline)) explicit GraphicsLock(GpGraphics *gr)
+        : g(acquire(gr, ok, err)), on_unwind(g, unwind_drop) {}
     /* takes over a lock this thread has just won by CAS (GdipReleaseDC) */
     struct Adopt {};
-    GraphicsLock(GpGraphics *gr, Adopt) : g(gr), ok(true) { g->lock_depth = 1; }
+    __attribute__((always_inline)) GraphicsLock(GpGraphics *gr, Adopt)
+        : ok(true), g(gr), on_unwind((gr ? (gr->lock_depth = 1, gr) : nullptr), unwind_drop) {}
     /* the call ends with the HDC handed out: the lock stays held until GdipReleaseDC. Published only as the very last
      * action of the destructor: once self|1 is visible another thread's GdipReleaseDC may take the lock over, and
      * nothing here may touch lock_depth after that. */
