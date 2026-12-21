@@ -659,6 +659,25 @@ bool tt_flocks_cancel_sync(uint64_t serial)
     for (tt_flocks *l : to_wake) fl_wake_now(l);
     return any;
 }
+void tt_flocks_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial || !__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return;
+    uint64_t serial = t->serial;
+    {
+        FLock g;
+        bool removed = false;
+        for (size_t i = 0; i < flocks_sync_waits.size(); ) {
+            if (flocks_sync_waits[i]->issuer == serial) {
+                flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i);
+                removed = true;
+            } else {
+                i++;
+            }
+        }
+        if (removed) fl_update_nwaits();
+    }
+    tt_flocks_cancel(nullptr, nullptr, t);
+}
 /* NtLockFile's completion: the IO_STATUS_BLOCK, the event, then the APC (to the issuing thread) or, without one, a
  * packet with the APC context to the handle's completion port */
 struct nt_apc { void (WINAPI *fn)(void *, IO_STATUS_BLOCK_ *, ULONG); void *ctx; IO_STATUS_BLOCK_ *io; };
@@ -767,6 +786,10 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                     if (!l) {
                         fl_unlock();
                         if (kfd >= 0) close(kfd);
+                        if (ov_started) {
+                            __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                            tt_ov_wake_if_needed(ov);
+                        }
                         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                         return FALSE;
                     }
@@ -795,7 +818,16 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
         fl_update_nwaits();
     };
     for (;;) {
-        if (sw.cancelled || l->dead) { sw_unlist_locked(); fl_unlock(); tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+        if (sw.cancelled || l->dead) {
+            sw_unlist_locked();
+            fl_unlock();
+            if (ov_started) {
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
+            }
+            tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+            return FALSE;
+        }
         uint32_t sg = 0;
         int r = try_lock(l, o.get(), off, len, excl, key, &hint_retries, &sg);
         if (!r) break;
@@ -814,11 +846,13 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             }
             lk_wait *w = new (std::nothrow) lk_wait{ l, o.get(), ov, nt ? *nt : lk_nt{}, off, len, excl, key, me ? me->serial : 0, me_obj, false, false, evless };
             if (!w) {
-                if (evless) {
-                    __atomic_sub_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
-                }
                 fl_unlock();
+                fl_clear_busy(o.get(), evless);
                 if (me_obj) tt_object_release(me_obj);
+                if (ov_started) {
+                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                    tt_ov_wake_if_needed(ov);
+                }
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }

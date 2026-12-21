@@ -632,8 +632,10 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
 }
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err, const void *sa)
 {
-    NoSuspend region;
     *existed = false;
+    std::vector<BYTE> init_sd;
+    bool built_sd = create && sa && tt_sa_build_sd_for_type(type, 0, sa, &init_sd);
+    NoSuspend region;
     if (DWORD e = alive_token()) { *err = e; return NULL; }
     std::string path = ns_path("o.", name);
     bool fresh;
@@ -644,10 +646,9 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (fresh && !tt_fd_fill(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-    std::vector<BYTE> init_sd;
     if (fresh) {
         init_page(p, type, init);
-        if (sa && tt_sa_build_sd_for_type(type, 0, sa, &init_sd) && init_sd.size() <= SHOBJ_SD_MAX_) {
+        if (built_sd && init_sd.size() <= SHOBJ_SD_MAX_) {
             BYTE *slot = (BYTE *)p + SHOBJ_SD_OFF_;
             memcpy(slot + 4, init_sd.data(), init_sd.size());
             __atomic_store_n((uint32_t *)slot, (uint32_t)init_sd.size(), __ATOMIC_RELEASE);
@@ -668,7 +669,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     bool hooks = test_hooks();
     page_test_hooks = hooks;
     if (hooks && !create && !strncmp(name, "TitaniaDieLocked", 16)) o->sh->die_ms = atoi(name + 16) + 1;
-    if (fresh && !init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
+    if (fresh && built_sd && !init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     o->name = strdup(name);
     tt_named_register(o);
     return o;
@@ -759,8 +760,10 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
 }
 bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa)
 {
-    NoSuspend region;
     *out = { -1, -1, 0, 0, 0, false };
+    std::vector<BYTE> init_sd;
+    bool have_sd = create && sa && tt_sa_build_sd_for_type(TT_OBJ_MAPPING, 0, sa, &init_sd) && init_sd.size() <= XATTR_SD_MAX_;
+    NoSuspend region;
     std::string path = ns_path("s.", name);
     bool fresh;
     int fd = ns_open(path, create, &fresh, err, section_ready);
@@ -768,8 +771,6 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     if (fd < 0) return false;
     if (fresh) {
         if (ns_held(ns_path("o.", name))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
-        std::vector<BYTE> init_sd;
-        bool have_sd = sa && tt_sa_build_sd_for_type(TT_OBJ_MAPPING, 0, sa, &init_sd) && init_sd.size() <= XATTR_SD_MAX_;
         if (file_fd < 0) {
             if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return false; }
             DWORD p = prot;
@@ -944,7 +945,7 @@ bool sid_ok(const void *s)
 size_t sid_len(const void *s) { return 8 + 4 * (size_t)((const uint8_t *)s)[1]; }
 bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reject_dup_label = false)
 {
-    if (!bd || (size && (!data || !tt_mem_readable(data, size)))) return false;
+    if (!bd || !tt_mem_writable(bd, sizeof(*bd)) || (size && (!data || !tt_mem_readable(data, size)))) return false;
     uint64_t padded = ((uint64_t)size + 3u) & ~3ull;
     uint64_t add = (uint64_t)sizeof(bd_entry) + padded;
     if (add > BD_MAX_TOTAL) return false;
@@ -958,11 +959,13 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         bd_head *h = (bd_head *)cur;
         uintptr_t h_key = (uintptr_t)h;
         if (!g_bds.count(h_key) || !tt_mem_readable(h, sizeof(bd_head))) return false;
-        if (h->magic != BD_MAGIC || h->total < sizeof(bd_head) || h->total > BD_MAX_TOTAL ||
-            !tt_mem_readable(h, h->total)) return false;
-        if ((uint64_t)h->total + add > BD_MAX_TOTAL) return false;
+        const uint32_t cur_magic = __atomic_load_n(&h->magic, __ATOMIC_RELAXED);
+        const uint32_t cur_total = __atomic_load_n(&h->total, __ATOMIC_RELAXED);
+        if (cur_magic != BD_MAGIC || cur_total < sizeof(bd_head) || cur_total > BD_MAX_TOTAL ||
+            !tt_mem_readable(h, cur_total)) return false;
+        if ((uint64_t)cur_total + add > BD_MAX_TOTAL) return false;
         if (reject_dup_label) {
-            const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
+            const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + cur_total;
             while ((size_t)(end - p) >= sizeof(bd_entry)) {
                 bd_entry e;
                 memcpy(&e, p, sizeof e);
@@ -973,15 +976,15 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
                 p += sizeof(bd_entry) + (size_t)epad;
             }
         }
-        n = (bd_head *)realloc(h, (size_t)((uint64_t)h->total + add));
+        n = (bd_head *)realloc(h, (size_t)((uint64_t)cur_total + add));
         if (!n) return false;
         uintptr_t n_key = (uintptr_t)n;
         if (n_key != h_key) { g_bds.erase(h_key); g_bds.insert(n_key); }
-        bd_entry *e = (bd_entry *)((uint8_t *)n + n->total);
+        bd_entry *e = (bd_entry *)((uint8_t *)n + cur_total);
         e->type = type; e->size = size;
         if (padded) memset(e + 1, 0, (size_t)padded);
         if (size) memcpy(e + 1, copy.data(), size);
-        n->total = (uint32_t)((uint64_t)n->total + add);
+        n->total = cur_total + (uint32_t)add;
         n->items++;
     }
     *bd = n;

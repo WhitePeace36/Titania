@@ -3158,6 +3158,7 @@ else
     run "hostile_qi_d2d_ddraw_1436 (Wave 1436: D2D1 live-map pinning + DDraw live-set pinning without a GPU)" "HOSTILE_QI_D2D_DDRAW_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_d2d_ddraw_1436.exe nogpu
 fi
 run "winrt_cmd_comctl_1437 (Wave 1437: winrt_classes_ext lock/COM hardening, comctl32/shcore live-set lookup, user32_display bpp, combobox CBS_SIMPLE, cmd batch)" "TEST_WINRT_CMD_COMCTL_1437 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_winrt_cmd_comctl_1437.exe
+run "hunt6_p0_io_boundary_1438 (Wave 1438: Hunt-6 P0/P1/P2 I/O & boundary hardening — xpw ReadFileEx, mailslot/flocks thread_gone, NtCreateNamedPipeFile INT64_MIN, HID/shobj/MprInfo/ICMP/FatalExit)" "TEST_HUNT6_P0_IO_BOUNDARY_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_p0_io_boundary_1438.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -11,6 +11,7 @@
  * monitor that runs on a Windows thread, so it can call the applications' callbacks.
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "proclist.h"
@@ -2946,31 +2947,39 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
     close(s);
     return r;
 }
-/* writes ICMP_ECHO_REPLY + data; the number of replies */
-DWORD put_reply4(const echo_result &e, const sockaddr_storage &dst, void *reply, DWORD size)
+/* writes ICMP_ECHO_REPLY + data via local bounce buffer + tt_poke_copy; returns the number of replies */
+DWORD put_reply4(const echo_result &e, const sockaddr_storage &dst, void *reply, DWORD size, bool *poke_ok = nullptr)
 {
-    ICMP_REPLY_ *r = (ICMP_REPLY_ *)reply;
-    memset(r, 0, sizeof *r);
+    size_t room = size > sizeof(ICMP_REPLY_) ? size - sizeof(ICMP_REPLY_) : 0;
+    size_t n = e.data.size() < room ? e.data.size() : room;
+    size_t written = sizeof(ICMP_REPLY_) + n;
+    std::vector<uint8_t> tmp(written, 0);
+    ICMP_REPLY_ *r = (ICMP_REPLY_ *)tmp.data();
     r->Address = e.status == IP_SUCCESS_ || e.from.ss_family == AF_INET ? ((const sockaddr_in *)(e.from.ss_family ? &e.from : &dst))->sin_addr.s_addr : ((const sockaddr_in *)&dst)->sin_addr.s_addr;
     r->Status = e.status; r->RoundTripTime = e.rtt;
     DWORD cnt = (e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_) ? 1 : 0;
     r->Reserved = (USHORT)cnt;   /* IcmpParseReplies reads the count here */
-    size_t room = size > sizeof *r ? size - sizeof *r : 0, n = e.data.size() < room ? e.data.size() : room;
-    r->Data = (char *)reply + sizeof *r;
-    if (n) memcpy(r->Data, e.data.data(), n);
+    r->Data = (char *)reply + sizeof(ICMP_REPLY_);
+    if (n) memcpy(tmp.data() + sizeof(ICMP_REPLY_), e.data.data(), n);
     r->DataSize = (USHORT)n;
     r->Options.Ttl = (BYTE)e.ttl;
-    return cnt;
+    bool ok = size >= sizeof(ICMP_REPLY_) && tt_poke_copy(reply, tmp.data(), written);
+    if (poke_ok) *poke_ok = ok;
+    return ok ? cnt : 0;
 }
-DWORD put_reply6(const echo_result &e, void *reply, DWORD size)
+DWORD put_reply6(const echo_result &e, void *reply, DWORD size, bool *poke_ok = nullptr)
 {
-    ICMPV6_REPLY_ *r = (ICMPV6_REPLY_ *)reply;
-    memset(r, 0, sizeof *r);
+    size_t room = size > sizeof(ICMPV6_REPLY_) ? size - sizeof(ICMPV6_REPLY_) : 0;
+    size_t n = e.data.size() < room ? e.data.size() : room;
+    size_t written = sizeof(ICMPV6_REPLY_) + n;
+    std::vector<uint8_t> tmp(written, 0);
+    ICMPV6_REPLY_ *r = (ICMPV6_REPLY_ *)tmp.data();
     if (e.from.ss_family == AF_INET6) { const sockaddr_in6 *f = (const sockaddr_in6 *)&e.from; memcpy(r->Address.addr, &f->sin6_addr, 16); r->Address.scope = f->sin6_scope_id; }
     r->Status = e.status; r->RoundTripTime = e.rtt;
-    size_t room = size - sizeof *r, n = e.data.size() < room ? e.data.size() : room;
-    if (n) memcpy((char *)reply + sizeof *r, e.data.data(), n);
-    return e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_ ? 1 : 0;
+    if (n) memcpy(tmp.data() + sizeof(ICMPV6_REPLY_), e.data.data(), n);
+    bool ok = size >= sizeof(ICMPV6_REPLY_) && tt_poke_copy(reply, tmp.data(), written);
+    if (poke_ok) *poke_ok = ok;
+    return ok && (e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_) ? 1 : 0;
 }
 struct echo_job {
     int fam; sockaddr_storage src, dst; std::vector<uint8_t> req; IP_OPTION_INFO_ opt; bool has_opt;
@@ -2999,9 +3008,12 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     echo_job *j = (echo_job *)p;
     /* Win11: IcmpCloseHandle does not cancel already-submitted async IcmpSendEcho2 requests */
     echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout);
+    bool poke_ok = false;
     if (tt_mem_writable(j->reply, j->size)) {
-        DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
+        DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size, &poke_ok) : put_reply6(e, j->reply, j->size, &poke_ok);
         (void)n;
+    }
+    if (poke_ok) {
         j->iosb.status = v6_ttl_zero(j->fam, j->has_opt ? &j->opt : nullptr) ? 0xC000000Du /* STATUS_INVALID_PARAMETER */ : 0;
         size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
         size_t dcap = j->size > hdr ? j->size - hdr : 0;

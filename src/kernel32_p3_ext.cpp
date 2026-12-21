@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "nt_due.h"
 extern void tt_ov_wake_if_needed(void *ovp);
 extern void tt_complete_io_apc(tt_thread *th, void (WINAPI *apc)(DWORD, DWORD, void *), void *ov, DWORD nt_status, DWORD bytes);
 extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w, int *max_h);
@@ -2047,6 +2048,49 @@ bool tt_mailslot_cancel_sync(uint64_t serial)
     return any;
 }
 
+void tt_mailslot_thread_gone(tt_thread *t)
+{
+    if (!t || !t->serial || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
+    uint64_t serial = t->serial;
+    std::vector<mailslot_core *> cores;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        cores.reserve(g_mailslot_objs.size());
+        for (const auto &kv : g_mailslot_objs) {
+            if (kv.second && kv.second->is_server && kv.second->core) {
+                mailslot_core_ref(kv.second->core);
+                cores.push_back(kv.second->core);
+            }
+        }
+    }
+    for (mailslot_core *c : cores) {
+        std::vector<mailslot_pending> hit;
+        pthread_mutex_lock(&c->mu);
+        for (auto it = c->sync_waits.begin(); it != c->sync_waits.end(); ) {
+            if ((*it)->issuer == serial) it = c->sync_waits.erase(it);
+            else ++it;
+        }
+        for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
+            if (it->issuer == serial && (!it->slot_obj || !it->slot_obj->port)) {
+                hit.push_back(*it);
+                it = c->pending_reads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (c->completing > 0) pthread_cond_wait(&c->cv, &c->mu);
+        if (!hit.empty()) c->completing++;
+        pthread_mutex_unlock(&c->mu);
+        for (auto &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+        if (!hit.empty()) {
+            pthread_mutex_lock(&c->mu);
+            if (--c->completing == 0) pthread_cond_broadcast(&c->cv);
+            pthread_mutex_unlock(&c->mu);
+        }
+        mailslot_core_release(c);
+    }
+}
+
 void tt_mailslot_destroy_obj(tt_object *o)
 {
     if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
@@ -2305,23 +2349,25 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                 while (c->msgs.empty() && c->server_alive && !sw.cancelled)
                     pthread_cond_wait(&c->cv, &c->mu);
             } else {
-                uint64_t mag_100ns = (to < 0) ? (uint64_t)(-(to + 1)) + 1ull : (uint64_t)to;
-                uint64_t add_sec = mag_100ns / 10000000ull;
-                uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
-                struct timespec dl;
-                clock_gettime(CLOCK_MONOTONIC, &dl);
-                uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
-                add_sec += total_ns / 1000000000ull;
-                uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
-                if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
-                    while (c->msgs.empty() && c->server_alive && !sw.cancelled)
-                        pthread_cond_wait(&c->cv, &c->mu);
-                } else {
-                    dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
-                    dl.tv_nsec = (long)(total_ns % 1000000000ull);
-                    while (c->msgs.empty() && c->server_alive && !sw.cancelled) {
-                        int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
-                        if (rc != 0 && rc != EINTR) break;
+                uint64_t mag_100ns = tt_due_100ns(to, to > 0 ? tt_now_ft100() : 0ull);
+                if (mag_100ns > 0) {
+                    uint64_t add_sec = mag_100ns / 10000000ull;
+                    uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
+                    struct timespec dl;
+                    clock_gettime(CLOCK_MONOTONIC, &dl);
+                    uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
+                    add_sec += total_ns / 1000000000ull;
+                    uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
+                    if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
+                        while (c->msgs.empty() && c->server_alive && !sw.cancelled)
+                            pthread_cond_wait(&c->cv, &c->mu);
+                    } else {
+                        dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
+                        dl.tv_nsec = (long)(total_ns % 1000000000ull);
+                        while (c->msgs.empty() && c->server_alive && !sw.cancelled) {
+                            int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
+                            if (rc != 0 && rc != EINTR) break;
+                        }
                     }
                 }
             }
@@ -3771,6 +3817,7 @@ static WINAPI BOOL tt_CommConfigDialogA(const char *name, HWND hwnd, void *cc)
 static WINAPI void tt_FatalExit(int exit_code)
 {
     fprintf(stderr, "FatalExit(%d)\n", exit_code);
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_code);
     _exit(exit_code);
 }
 

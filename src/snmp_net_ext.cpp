@@ -13,6 +13,7 @@
  *   - traffic.dll : 21/21 Wine .spec (Traffic Control client/interface/flow/filter APIs)
  */
 #include "titania.h"
+#include "nt_io.h"
 #include "util/guid.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
@@ -7862,25 +7863,31 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
 {
     if (!src || !ppNew || !tt_mem_readable(src, MPR_INFO_HDR_MIN_) || !tt_mem_writable(ppNew, sizeof(*ppNew)))
         return ERROR_INVALID_PARAMETER;
-    DWORD src_sz = src->Size;
-    DWORD src_cnt = src->TocEntriesCount;
+    DWORD hdr_words[3];
+    if (!tt_poke_copy(hdr_words, src, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
+    const DWORD src_ver = hdr_words[0];
+    const DWORD src_sz = hdr_words[1];
+    const DWORD src_cnt = hdr_words[2];
     if (src_sz < MPR_INFO_HDR_MIN_ || src_sz > (1u << 20) || src_cnt > 1024u ||
         !tt_mem_readable(src, src_sz))
         return ERROR_INVALID_PARAMETER;
     size_t min_hdr = MPR_INFO_HDR_MIN_ + (size_t)src_cnt * sizeof(RTR_TOC_ENTRY_);
     if (src_cnt > 0 && min_hdr > src_sz) return ERROR_INVALID_PARAMETER;
+    std::vector<BYTE> snap(src_sz);
+    if (!tt_poke_copy(snap.data(), src, src_sz)) return ERROR_INVALID_PARAMETER;
 
     struct Block { DWORD type, item_sz, count; std::vector<BYTE> payload; };
     std::vector<Block> blocks;
     for (DWORD i = 0; i < src_cnt; i++) {
-        const RTR_TOC_ENTRY_ &e = src->TocEntry[i];
+        RTR_TOC_ENTRY_ e;
+        memcpy(&e, snap.data() + MPR_INFO_HDR_MIN_ + (size_t)i * sizeof(RTR_TOC_ENTRY_), sizeof e);
         if (has_skip && e.InfoType == skip_type) continue;
         size_t pbytes = 0, end_off = 0;
         if (!tt::checked_mul((size_t)e.InfoSize, (size_t)e.Count, &pbytes) ||
             (pbytes > 0 && (!tt::checked_add((size_t)e.Offset, pbytes, &end_off) || end_off > src_sz || e.Offset < min_hdr)))
             return ERROR_INVALID_PARAMETER;
         Block b{ e.InfoType, e.InfoSize, e.Count, {} };
-        if (pbytes > 0) b.payload.assign((const BYTE *)src + e.Offset, (const BYTE *)src + e.Offset + pbytes);
+        if (pbytes > 0) b.payload.assign(snap.data() + e.Offset, snap.data() + e.Offset + pbytes);
         blocks.push_back(std::move(b));
     }
     if (add_entry) {
@@ -7889,7 +7896,10 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
             return ERROR_INVALID_PARAMETER;
         if (abytes > 0 && (!add_data || !tt_mem_readable(add_data, abytes))) return ERROR_INVALID_PARAMETER;
         Block nb{ add_type, add_item_sz, add_count, {} };
-        if (abytes > 0) nb.payload.assign(add_data, add_data + abytes);
+        if (abytes > 0) {
+            nb.payload.resize(abytes);
+            if (!tt_poke_copy(nb.payload.data(), add_data, abytes)) return ERROR_INVALID_PARAMETER;
+        }
         blocks.push_back(std::move(nb));
     }
 
@@ -7909,7 +7919,7 @@ static DWORD mpr_info_rebuild(const RTR_INFO_BLOCK_HEADER_ *src, bool has_skip, 
     size_t total_sz = blocks.empty() ? MPR_INFO_HDR_MIN_ : cur_off;
     auto *out = (RTR_INFO_BLOCK_HEADER_ *)mpr_alloc_buf(total_sz);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
-    out->Version = src->Version;
+    out->Version = src_ver;
     out->Size = (DWORD)total_sz;
     out->TocEntriesCount = (DWORD)blocks.size();
     for (size_t i = 0; i < blocks.size(); i++) {
@@ -7976,18 +7986,24 @@ static WINAPI DWORD tt_MprInfoBlockFind(void *pHeader, DWORD dwInfoType, DWORD *
         (pdwItemCount && !tt_mem_writable(pdwItemCount, 4)) ||
         (ppItemData && !tt_mem_writable(ppItemData, sizeof(*ppItemData))))
         return ERROR_INVALID_PARAMETER;
-    const auto *h = (const RTR_INFO_BLOCK_HEADER_ *)pHeader;
-    if (h->Size < MPR_INFO_HDR_MIN_ || h->Size > (1u << 20) || h->TocEntriesCount > 1024u ||
-        !tt_mem_readable(h, h->Size))
+    DWORD hdr_words[3];
+    if (!tt_poke_copy(hdr_words, pHeader, MPR_INFO_HDR_MIN_)) return ERROR_INVALID_PARAMETER;
+    const DWORD src_sz = hdr_words[1];
+    const DWORD src_cnt = hdr_words[2];
+    if (src_sz < MPR_INFO_HDR_MIN_ || src_sz > (1u << 20) || src_cnt > 1024u ||
+        !tt_mem_readable(pHeader, src_sz))
         return ERROR_INVALID_PARAMETER;
-    size_t min_hdr = MPR_INFO_HDR_MIN_ + (size_t)h->TocEntriesCount * sizeof(RTR_TOC_ENTRY_);
-    if (h->TocEntriesCount > 0 && min_hdr > h->Size) return ERROR_INVALID_PARAMETER;
-    for (DWORD i = 0; i < h->TocEntriesCount; i++) {
-        const RTR_TOC_ENTRY_ &e = h->TocEntry[i];
+    size_t min_hdr = MPR_INFO_HDR_MIN_ + (size_t)src_cnt * sizeof(RTR_TOC_ENTRY_);
+    if (src_cnt > 0 && min_hdr > src_sz) return ERROR_INVALID_PARAMETER;
+    std::vector<BYTE> snap(src_sz);
+    if (!tt_poke_copy(snap.data(), pHeader, src_sz)) return ERROR_INVALID_PARAMETER;
+    for (DWORD i = 0; i < src_cnt; i++) {
+        RTR_TOC_ENTRY_ e;
+        memcpy(&e, snap.data() + MPR_INFO_HDR_MIN_ + (size_t)i * sizeof(RTR_TOC_ENTRY_), sizeof e);
         if (e.InfoType == dwInfoType) {
             if (pdwItemSize) *pdwItemSize = e.InfoSize;
             if (pdwItemCount) *pdwItemCount = e.Count;
-            if (ppItemData) *ppItemData = (e.Offset && e.Offset < h->Size) ? ((BYTE *)pHeader + e.Offset) : nullptr;
+            if (ppItemData) *ppItemData = (e.Offset && e.Offset < src_sz) ? ((BYTE *)pHeader + e.Offset) : nullptr;
             return ERROR_SUCCESS;
         }
     }

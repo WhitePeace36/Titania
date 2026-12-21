@@ -1915,7 +1915,8 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
     }
     case IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS: {
         if (!in || in_len != 4) { tt_set_last_error(234 /* ERROR_MORE_DATA: STATUS_BUFFER_OVERFLOW */); return FALSE; }
-        ULONG n = *(ULONG *)in;
+        ULONG n = 0;
+        memcpy(&n, in, 4);
         if (n < 2 || n > 512) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         uint32_t L = h->len[0] ? h->len[0] : 1;
         uint8_t *ring = (uint8_t *)calloc(n, L);
@@ -1945,11 +1946,13 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
     case IOCTL_HID_FLUSH_QUEUE:
         pthread_mutex_lock(&h->m); h->count = 0; h->head = 0; pthread_mutex_unlock(&h->m);
         return TRUE;
-    case IOCTL_HID_GET_POLL_FREQUENCY_MSEC:
+    case IOCTL_HID_GET_POLL_FREQUENCY_MSEC: {
         if (!out || out_len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        *(ULONG *)out = 0;   /* interrupt-driven, not polled */
+        ULONG z = 0;   /* interrupt-driven, not polled */
+        memcpy(out, &z, 4);
         *ret = 4;
         return TRUE;
+    }
     case IOCTL_HID_GET_MANUFACTURER_STRING: return put_string(d->manufacturer, out, out_len, ret);
     case IOCTL_HID_GET_PRODUCT_STRING: return put_string(d->product, out, out_len, ret);
     case IOCTL_HID_GET_SERIALNUMBER_STRING: return put_string(d->serial, out, out_len, ret);
@@ -2029,7 +2032,7 @@ static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *ou
 static WINAPI void tt_HidD_GetHidGuid(GUID *g)
 {
     static const GUID hid = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
-    if (g) *g = hid;
+    if (g) tt_poke_copy(g, &hid, sizeof hid);
 }
 struct HIDD_ATTRIBUTES { ULONG Size; USHORT VendorID, ProductID, VersionNumber; };
 static WINAPI BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
@@ -2104,7 +2107,13 @@ static WINAPI BOOLEAN tt_HidD_SetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, 
 static WINAPI ULONG tt_HidD_Hello(char *b, ULONG n)
 {
     static const char hello[] = "Hello\n";
-    if (b && n) { memcpy(b, hello, std::min<ULONG>(n, sizeof hello)); b[std::min<ULONG>(n, sizeof hello) - 1] = 0; }
+    if (b && n) {
+        ULONG k = std::min<ULONG>(n, (ULONG)sizeof hello);
+        char tmp[sizeof hello];
+        memcpy(tmp, hello, k);
+        tmp[k - 1] = 0;
+        tt_poke_copy(b, tmp, k);
+    }
     return sizeof hello;
 }
 

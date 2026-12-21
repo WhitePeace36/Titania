@@ -7525,3 +7525,12 @@ src/user32_display.cpp         ^winrt_cmd_comctl_1437\b
 src/combobox.cpp               ^winrt_cmd_comctl_1437\b
 src/cmd_exe.cpp                ^winrt_cmd_comctl_1437\b
 tests/test_winrt_cmd_comctl_1437.c ^winrt_cmd_comctl_1437\b
+src/iocp.cpp                   ^hunt6_p0_io_boundary_1438\b
+src/kernel32_p3_ext.cpp        ^hunt6_p0_io_boundary_1438\b
+src/file_lock.cpp              ^hunt6_p0_io_boundary_1438\b
+src/pipe.cpp                   ^hunt6_p0_io_boundary_1438\b
+src/hid.cpp                    ^hunt6_p0_io_boundary_1438\b
+src/shobj.cpp                  ^hunt6_p0_io_boundary_1438\b
+src/snmp_net_ext.cpp           ^hunt6_p0_io_boundary_1438\b
+src/iphlpapi.cpp               ^hunt6_p0_io_boundary_1438\b
+tests/test_hunt6_p0_io_boundary_1438.c ^hunt6_p0_io_boundary_1438\b

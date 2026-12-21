@@ -194,6 +194,7 @@ struct pipe_conn {
     pipe_dir_q dir[2];                           /* 0: server->client, 1: client->server */
     uint32_t shared = 0;                         /* atomic: exported cross-process */
     uint32_t completing = 0;                     /* atomic futex: in-flight flush_pipe_done count */
+    uint32_t finishing_waiters = 0;              /* atomic waiter count gating FUTEX_WAKE */
     int refs = 1;
 };
 static void conn_ref(pipe_conn *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED); }
@@ -242,19 +243,22 @@ static inline void pipe_conn_completing_add(pipe_conn *c)
 }
 static inline void pipe_conn_completing_done(pipe_conn *c)
 {
-    if (c && __atomic_sub_fetch(&c->completing, 1u, __ATOMIC_ACQ_REL) == 0)
+    if (c && __atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&c->finishing_waiters, __ATOMIC_SEQ_CST) != 0)
         syscall(SYS_futex, &c->completing, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
 static void pipe_conn_finishing(pipe_conn *c)
 {
-    if (!c) return;
+    if (!c || __atomic_load_n(&c->completing, __ATOMIC_ACQUIRE) == 0) return;
+    __atomic_add_fetch(&c->finishing_waiters, 1u, __ATOMIC_SEQ_CST);
     for (;;) {
-        uint32_t v = __atomic_load_n(&c->completing, __ATOMIC_ACQUIRE);
-        if (!v) return;
+        uint32_t v = __atomic_load_n(&c->completing, __ATOMIC_SEQ_CST);
+        if (!v) break;
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }
+    __atomic_sub_fetch(&c->finishing_waiters, 1u, __ATOMIC_RELAXED);
 }
 struct ConnDone {
     pipe_conn *c;
@@ -1883,10 +1887,12 @@ static inline void xpw_wake_cancel_fd(int cfd)
     (void)wr;
 }
 static uint32_t g_xpw_done_seq;
+static uint32_t g_xpw_done_waiters;
 static inline void xpw_signal_done_wake()
 {
     __atomic_add_fetch(&g_xpw_done_seq, 1u, __ATOMIC_SEQ_CST);
-    syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+    if (__atomic_load_n(&g_xpw_done_waiters, __ATOMIC_SEQ_CST) != 0)
+        syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
 }
 static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD status,
                               bool *did_any = nullptr, std::vector<PipeDone> *done_out = nullptr)
@@ -1939,6 +1945,7 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     if (wait_op) {
         /* Completion barrier: wait until xpw_watcher finishes writing the cancelled OVERLAPPED. */
         uint64_t end = tt_monotonic_100ns() + 5000000ull;   /* 500 ms bound */
+        __atomic_add_fetch(&g_xpw_done_waiters, 1u, __ATOMIC_SEQ_CST);
         for (;;) {
             uint32_t seq = __atomic_load_n(&g_xpw_done_seq, __ATOMIC_SEQ_CST);
             bool busy = false;
@@ -1951,6 +1958,7 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
             struct timespec ts = { 0, 10000000 };
             syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
         }
+        __atomic_sub_fetch(&g_xpw_done_waiters, 1u, __ATOMIC_RELAXED);
     }
     if (!done_out) flush_pipe_done(local_done);
 }
@@ -2122,10 +2130,16 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
         int rc = pthread_create(&th, &attr, xpw_watcher, spawn_op);
         pthread_attr_destroy(&attr);
         if (rc != 0) {
+            std::vector<PipeDone> orphan_done;
             {
                 tt::ScopedLock l(p->fd_lock);
-                for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ++it) {
-                    if (*it == d) { p->xpw_q.erase(it); break; }
+                for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
+                    xpw_deferred *qd = *it;
+                    it = p->xpw_q.erase(it);
+                    if (qd == d) continue;
+                    if (qd->ov) orphan_done.push_back({ qd->o, qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true });
+                    else if (qd->o) tt_object_release(qd->o);
+                    delete qd;
                 }
                 if (p->xpw == spawn_op) p->xpw = nullptr;
                 if (!p->xpw && p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
@@ -2133,6 +2147,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
             close(cfd);
             delete spawn_op;
             tt_object_release(o);
+            flush_pipe_done(orphan_done);
             return false;
         }
     }
@@ -2286,6 +2301,8 @@ static int xpw_defer_write_impl(tt_object *o, tt_pipe *p, const void *buf, DWORD
     if (!xpw_enqueue_deferred(o, p, d)) {
         bool skip_done = d->skip_done;
         delete d;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PIPE_BROKEN, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
         if (!skip_done) tt_pipe_transfer_done(o);
         tt_object_release(o);
         set_err(ERROR_BROKEN_PIPE_);
@@ -2434,7 +2451,12 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         close(cfd); close(fd); delete op;
         if (!skip_done) tt_pipe_transfer_done(o);
         tt_object_release(o);
-        if (already_read) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return -1; }
+        if (already_read) {
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+            tt_ov_wake_if_needed(ov);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return -1;
+        }
         return 0;
     }
     tt_set_last_error(ERROR_IO_PENDING);
@@ -5231,7 +5253,10 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     if (type > 1 || rmode > 1 || cmode > 1) return ST_INVALID_PARAMETER;
     DWORD mode = type << 2 | rmode << 1 | cmode;
     DWORD ms = 0;
-    if (timeout && *timeout < 0) ms = (DWORD)(-*timeout / 10000);
+    if (timeout && *timeout < 0) {
+        uint64_t m = (0ull - (uint64_t)*timeout) / 10000ull;
+        ms = m >= 0xFFFFFFFFull ? 0xFFFFFFFEu : (DWORD)m;
+    }
     std::string full = "\\\\.\\pipe\\" + n;
     tt::U16 w(full.c_str());
     SECURITY_ATTRIBUTES_ sa = { sizeof sa, sd, inherit };
