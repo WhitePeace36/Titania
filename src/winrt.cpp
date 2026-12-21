@@ -485,9 +485,11 @@ void tt_winrt_apartment_ended(long apt)
         if (shutdowns)
             for (size_t i = 0; i < shutdowns->size(); )
                 { if ((*shutdowns)[i].apt == apt) { run.push_back((*shutdowns)[i]); shutdowns->erase(shutdowns->begin() + (long)i); } else i++; }
-        if (registered)
+        if (registered) {
             for (size_t i = 0; i < registered->size(); )
                 { if ((*registered)[i].apt == apt) registered->erase(registered->begin() + (long)i); else i++; }
+            reg_count.store(registered->size(), std::memory_order_release);
+        }
     }
     for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); tt_com_safe_release(r.cb); }
 }

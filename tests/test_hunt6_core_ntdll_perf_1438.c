@@ -22,6 +22,8 @@
  * 11. ETW / Threadpool (work + periodic timer) / SetLastErrorEx / WinRT cold-map fast paths.
  */
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <stdint.h>
@@ -757,6 +759,160 @@ static void test_hotpath_functional(void)
     }
 }
 
+/* ---- 12. wldap32 concurrent ldap_unbind during unlocked connect / StartTLS (Review #2 & #3) ---- */
+typedef struct { LONG tv_sec; LONG tv_usec; } LDAP_TV_;
+typedef void *(__cdecl *ldap_initA_t)(char *, ULONG);
+typedef void *(__cdecl *ldap_sslinitA_t)(char *, ULONG, int);
+typedef ULONG (__cdecl *ldap_connect_t)(void *, LDAP_TV_ *);
+typedef ULONG (__cdecl *ldap_unbind_t)(void *);
+typedef ULONG (__cdecl *ldap_start_tls_sA_t)(void *, ULONG *, void **, void **, void **);
+
+struct ldap_conn_race_args {
+    ldap_connect_t pConnect;
+    void *ld;
+    ULONG rc;
+};
+
+static DWORD WINAPI ldap_connect_worker(void *p)
+{
+    struct ldap_conn_race_args *a = (struct ldap_conn_race_args *)p;
+    LDAP_TV_ tv = { 2, 0 };
+    a->rc = a->pConnect(a->ld, &tv);
+    return 0;
+}
+
+struct ldap_starttls_race_args {
+    ldap_start_tls_sA_t pStartTls;
+    void *ld;
+    ULONG srv_rc;
+    ULONG rc;
+};
+
+static DWORD WINAPI ldap_starttls_worker(void *p)
+{
+    struct ldap_starttls_race_args *a = (struct ldap_starttls_race_args *)p;
+    a->srv_rc = 999;
+    a->rc = a->pStartTls(a->ld, &a->srv_rc, NULL, NULL, NULL);
+    return 0;
+}
+
+static SOCKET make_loopback_listener(USHORT *out_port)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(s, 4) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    int len = (int)sizeof sa;
+    if (getsockname(s, (struct sockaddr *)&sa, &len) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    *out_port = ntohs(sa.sin_port);
+    return s;
+}
+
+static void test_wldap32_unbind_races(void)
+{
+    WSADATA wsa;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "WSAStartup for wldap32 race test");
+    HMODULE wldap = LoadLibraryA("wldap32.dll");
+    CHECK(wldap != NULL, "load wldap32.dll");
+    if (!wldap) { WSACleanup(); return; }
+
+    ldap_initA_t pInit = (ldap_initA_t)(void *)GetProcAddress(wldap, "ldap_initA");
+    ldap_sslinitA_t pSslInit = (ldap_sslinitA_t)(void *)GetProcAddress(wldap, "ldap_sslinitA");
+    ldap_connect_t pConnect = (ldap_connect_t)(void *)GetProcAddress(wldap, "ldap_connect");
+    ldap_unbind_t pUnbind = (ldap_unbind_t)(void *)GetProcAddress(wldap, "ldap_unbind");
+    ldap_start_tls_sA_t pStartTls = (ldap_start_tls_sA_t)(void *)GetProcAddress(wldap, "ldap_start_tls_sA");
+    CHECK(pInit && pSslInit && pConnect && pUnbind && pStartTls, "wldap32 exports present");
+    if (!pInit || !pSslInit || !pConnect || !pUnbind || !pStartTls) { WSACleanup(); return; }
+
+    /* Must-Fix #2: concurrent ldap_unbind while session_connect_locked is off-lock in SSL_connect */
+    {
+        USHORT port = 0;
+        SOCKET ls = make_loopback_listener(&port);
+        CHECK(ls != INVALID_SOCKET && port != 0, "ldaps race listener port=%u", (unsigned)port);
+        if (ls != INVALID_SOCKET) {
+            void *ld = pSslInit("127.0.0.1", port, 1);
+            CHECK(ld != NULL, "ldap_sslinitA");
+            struct ldap_conn_race_args a = { pConnect, ld, 0 };
+            HANDLE th = CreateThread(NULL, 0, ldap_connect_worker, &a, 0, NULL);
+            CHECK(th != NULL, "ldap_connect_worker thread");
+            SOCKET cs = accept(ls, NULL, NULL);
+            CHECK(cs != INVALID_SOCKET, "accepted ldaps client");
+            /* Client has connected TCP and is now inside off-lock SSL_connect; read ClientHello header */
+            char ch[8];
+            int rn = (cs != INVALID_SOCKET) ? recv(cs, ch, sizeof ch, 0) : -1;
+            CHECK(rn > 0 && (unsigned char)ch[0] == 0x16u, "received LDAPS ClientHello rn=%d b0=%#x", rn, rn > 0 ? (unsigned char)ch[0] : 0);
+            /* Concurrent ldap_unbind must succeed immediately without deadlocking on s->lock */
+            ULONG urc = pUnbind(ld);
+            CHECK(urc == 0, "concurrent ldap_unbind during SSL_connect rc=%lu", (unsigned long)urc);
+            if (cs != INVALID_SOCKET) closesocket(cs);
+            DWORD w = WaitForSingleObject(th, 4000);
+            CHECK(w == WAIT_OBJECT_0 && a.rc != 0, "ldap_connect failed cleanly after unbind w=%lu rc=%lu", (unsigned long)w, (unsigned long)a.rc);
+            CloseHandle(th);
+            closesocket(ls);
+        }
+    }
+
+    /* Must-Fix #3: concurrent ldap_unbind / sock_gen bump while do_start_tls is off-lock in SSL_connect */
+    {
+        USHORT port = 0;
+        SOCKET ls = make_loopback_listener(&port);
+        CHECK(ls != INVALID_SOCKET && port != 0, "starttls race listener port=%u", (unsigned)port);
+        if (ls != INVALID_SOCKET) {
+            void *ld = pInit("127.0.0.1", port);
+            CHECK(ld != NULL, "ldap_initA");
+            struct ldap_starttls_race_args a = { pStartTls, ld, 0, 0 };
+            HANDLE th = CreateThread(NULL, 0, ldap_starttls_worker, &a, 0, NULL);
+            CHECK(th != NULL, "ldap_starttls_worker thread");
+            SOCKET cs = accept(ls, NULL, NULL);
+            CHECK(cs != INVALID_SOCKET, "accepted StartTLS client");
+            if (cs != INVALID_SOCKET) {
+                /* Read LDAPv3 ExtendedRequest (StartTLS) and reply ExtendedResponse LDAP_SUCCESS */
+                unsigned char req[256];
+                int rn = recv(cs, (char *)req, sizeof req, 0);
+                CHECK(rn > 6 && req[0] == 0x30u, "received StartTLS ExtendedRequest rn=%d", rn);
+                /* Extract 1-byte messageID (tag 0x02, len 0x01, val) */
+                unsigned char mid = (rn > 5 && req[2] == 0x02u && req[3] == 0x01u) ? req[4] : 1u;
+                unsigned char resp[14] = {
+                    0x30, 0x0c,
+                    0x02, 0x01, mid,
+                    0x78, 0x07,
+                    0x0a, 0x01, 0x00, /* resultCode = success (0) */
+                    0x04, 0x00,       /* matchedDN = "" */
+                    0x04, 0x00        /* diagnosticMessage = "" */
+                };
+                int sn = send(cs, (const char *)resp, (int)sizeof resp, 0);
+                CHECK(sn == (int)sizeof resp, "sent StartTLS ExtendedResponse");
+                /* Now client is inside off-lock SSL_connect(dup_fd); wait for ClientHello */
+                unsigned char ch[8];
+                int cn = recv(cs, (char *)ch, sizeof ch, 0);
+                CHECK(cn > 0 && ch[0] == 0x16u, "received StartTLS ClientHello cn=%d b0=%#x", cn, cn > 0 ? ch[0] : 0);
+                /* Concurrent ldap_unbind marks s->unbound, closes s->sock, bumps s->sock_gen */
+                ULONG urc = pUnbind(ld);
+                CHECK(urc == 0, "concurrent ldap_unbind during StartTLS rc=%lu", (unsigned long)urc);
+                closesocket(cs);
+            }
+            DWORD w = WaitForSingleObject(th, 4000);
+            CHECK(w == WAIT_OBJECT_0 && a.rc == 0x52 /* LDAP_LOCAL_ERROR */,
+                  "ldap_start_tls_sA returned LDAP_LOCAL_ERROR after concurrent unbind w=%lu rc=%#lx",
+                  (unsigned long)w, (unsigned long)a.rc);
+            CloseHandle(th);
+            closesocket(ls);
+        }
+    }
+
+    WSACleanup();
+}
+
 int main(void)
 {
     test_stdcall_abi();
@@ -771,6 +927,7 @@ int main(void)
     test_mf_plane_size();
     test_updown_accel_overflow();
     test_hotpath_functional();
+    test_wldap32_unbind_races();
 
     if (g_fail) {
         fprintf(stderr, "TEST_HUNT6_CORE_NTDLL_PERF_1438 FAILED (%d failures)\n", g_fail);

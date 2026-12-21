@@ -590,17 +590,6 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     x->issuer_th = issuer_th ? issuer_th : (issuer_override ? nullptr : tt_current_or_null());
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-    /* Track event-less overlapped I/O on non-pipe handles so WaitForSingleObject(h) blocks until completion. */
-    if (!(o->type == TT_OBJ_FILE && o->u.file.pipe)) {
-        void *hev = nullptr;
-        bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
-                      !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
-        if (evless) {
-            __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
-            x->busy = true;
-        }
-    }
     submit_res sr = SUBMIT_OK;
     bool closed = false;
     {
@@ -644,7 +633,6 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("uring: poll submit failed fd=%d -> fallback worker\n", fd);
         /* Leave ov untouched at ST_PENDING for the caller's fallback worker (avoids premature completion UAF) */
-        clear_busy(x);
         uring_inflight_end(x);
         tt_object_release(o); delete x;
         return false;

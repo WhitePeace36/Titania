@@ -790,7 +790,9 @@ struct LdapSession {
     bool use_ssl = false;
     bool use_udp = false;
     bool connected = false;
+    bool unbound = false;
     int sock = -1;
+    uint64_t sock_gen = 0;
     SSL_CTX *ssl_ctx = nullptr;
     SSL *ssl = nullptr;
     ULONG next_msgid = 1;
@@ -835,6 +837,7 @@ static void session_close_transport_locked(LdapSession *s)
     if (s->sock >= 0) {
         close(s->sock);
         s->sock = -1;
+        s->sock_gen++;
     }
     s->pub.ld_sb.sb_sd = (UINT_PTR)-1;
     s->connected = false;
@@ -1185,6 +1188,7 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
 
 static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout)
 {
+    if (s->unbound) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
     if (s->connected && s->sock >= 0) return LDAP_SUCCESS;
     int ms = timeout_to_ms(timeout, 5000);
     if (ms <= 0) ms = 5000;
@@ -1275,6 +1279,13 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     }
 
     pthread_mutex_lock(&s->lock);
+    if (s->unbound) {
+        if (conn_ssl) SSL_free(conn_ssl);
+        if (conn_ctx) SSL_CTX_free(conn_ctx);
+        if (conn_fd >= 0) close(conn_fd);
+        set_ldap_err(&s->pub, LDAP_LOCAL_ERROR);
+        return LDAP_LOCAL_ERROR;
+    }
     if (conn_fd >= 0) {
         if (s->connected && s->sock >= 0) {
             /* Another thread connected first while lock was dropped. */
@@ -1285,6 +1296,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
             return LDAP_SUCCESS;
         }
         s->sock = conn_fd;
+        s->sock_gen++;
         s->pub.ld_sb.sb_sd = (UINT_PTR)conn_fd;
         s->connected_host = conn_host;
         s->ssl_ctx = conn_ctx;
@@ -3378,6 +3390,7 @@ static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
     }
     {
         tt::ScopedLock l(owned->lock);
+        owned->unbound = true;
         if (owned->connected && owned->sock >= 0) {
             ULONG msgid = owned->next_msgid++;
             std::vector<uint8_t> empty, wire;
@@ -4118,7 +4131,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     {
         tt::ScopedLock l(s->lock);
-        if (s->ssl) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
+        if (s->unbound || s->ssl) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
     }
     LDAPMessage_ *msg = nullptr;
     ULONG rc = do_extended_op(ld, OID_START_TLS, nullptr, ctrls, true, nullptr, nullptr, nullptr, result ? &msg : nullptr);
@@ -4130,11 +4143,13 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     std::string sni;
     void *cert_cb = nullptr;
     int dup_fd = -1;
+    uint64_t orig_gen = 0;
     {
         tt::ScopedLock l(s->lock);
-        if (s->ssl || s->sock < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
+        if (s->unbound || s->ssl || s->sock < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
         sni = s->connected_host.empty() ? s->host : s->connected_host;
         cert_cb = s->server_cert_cb;
+        orig_gen = s->sock_gen;
         dup_fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
     }
@@ -4142,8 +4157,8 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     SSL *new_ssl = nullptr;
     rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, sni, 5000, &new_ctx, &new_ssl);
     tt::ScopedLock l(s->lock);
-    if (rc == LDAP_SUCCESS && !s->ssl && s->sock >= 0) {
-        SSL_set_fd(new_ssl, s->sock);
+    if (rc == LDAP_SUCCESS && !s->unbound && !s->ssl && s->sock >= 0 &&
+        s->sock_gen == orig_gen && SSL_set_fd(new_ssl, s->sock) == 1) {
         s->ssl_ctx = new_ctx;
         s->ssl = new_ssl;
         s->use_ssl = true;
