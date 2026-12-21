@@ -1257,6 +1257,7 @@ public:
         if (paths().empty())   /* virtual items can only be linked to */
             extra_.push_back({ clip_format(u"Preferred DropEffect"), { 4 /* DROPEFFECT_LINK */, 0, 0, 0 } });
     }
+    ~CIDLDataObject() { pthread_mutex_destroy(&lock_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_s32 }); }
 

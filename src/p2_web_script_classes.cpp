@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
+#include "util/url_pct.h"
 #include "com.h"
 #include "oleauto.h"
 #include "oaidl.h"
@@ -12181,18 +12182,15 @@ static bool script_uri_encode(const std::u16string &in, bool is_comp, std::u16st
         }
     }
     std::string utf8 = tt_u16_to_utf8(in);
-    std::string out;
-    out.reserve(utf8.size() * 2);
-    static const char *hex = "0123456789ABCDEF";
-    for (unsigned char c : utf8) {
-        bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                    c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')';
+    std::string out = tt_pct_encode_pred(utf8, [is_comp](char ch) {
+        unsigned char c = (unsigned char)ch;
+        if (tt_pct_is_unreserved(c) || c == '!' || c == '*' || c == '\'' || c == '(' || c == ')')
+            return false;
         if (!is_comp && (c == ';' || c == ',' || c == '/' || c == '?' || c == ':' || c == '@' ||
                          c == '&' || c == '=' || c == '+' || c == '$' || c == '#'))
-            safe = true;
-        if (safe) out.push_back((char)c);
-        else { out.push_back('%'); out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
-    }
+            return false;
+        return true;
+    }, false, true);
     *res_out = tt_utf8_to_u16(out);
     return true;
 }
@@ -12202,43 +12200,18 @@ static bool script_uri_decode(const std::u16string &in, std::u16string *res_out)
     std::string utf8 = tt_u16_to_utf8(in);
     std::string out;
     out.reserve(utf8.size());
-    auto hv = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    auto read_pct = [&](size_t &idx, uint8_t &b) -> bool {
-        if (idx + 2 >= utf8.size() || utf8[idx] != '%') return false;
-        int h1 = hv(utf8[idx + 1]), h2 = hv(utf8[idx + 2]);
-        if (h1 < 0 || h2 < 0) return false;
-        b = (uint8_t)((h1 << 4) | h2);
-        idx += 3;
-        return true;
-    };
     for (size_t i = 0; i < utf8.size(); ) {
         if (utf8[i] == '%') {
-            uint8_t b0 = 0;
-            if (!read_pct(i, b0)) return false;
-            if (b0 < 0x80) {
-                out.push_back((char)b0);
-            } else {
-                int extra = 0;
-                uint32_t cp = 0;
-                if ((b0 & 0xE0) == 0xC0) { extra = 1; cp = b0 & 0x1F; }
-                else if ((b0 & 0xF0) == 0xE0) { extra = 2; cp = b0 & 0x0F; }
-                else if ((b0 & 0xF8) == 0xF0) { extra = 3; cp = b0 & 0x07; }
-                else return false;
-                uint8_t seq[4] = { b0, 0, 0, 0 };
-                for (int k = 1; k <= extra; k++) {
-                    if (!read_pct(i, seq[k]) || (seq[k] & 0xC0) != 0x80) return false;
-                    cp = (cp << 6) | (seq[k] & 0x3F);
-                }
-                if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) || (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) ||
-                    (cp >= 0xD800 && cp <= 0xDFFF))
-                    return false;
-                for (int k = 0; k <= extra; k++) out.push_back((char)seq[k]);
+            std::string run;
+            while (i < utf8.size() && utf8[i] == '%') {
+                uint8_t b = 0;
+                if (!tt_pct_decode_byte(utf8.data(), utf8.size(), i, &b)) return false;
+                run.push_back((char)b);
+                i += 3;
             }
+            std::u16string tmp;
+            if (!tt_utf8_to_u16_strict(run.data(), run.size(), tmp)) return false;
+            out.append(run);
         } else {
             out.push_back(utf8[i++]);
         }

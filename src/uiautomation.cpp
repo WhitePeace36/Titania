@@ -37,6 +37,7 @@ extern HWND tt_user_focus_window(void);
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <list>
 #include <unordered_set>
 #include <vector>
 
@@ -1078,11 +1079,12 @@ struct ProviderHolder {
 };
 
 struct UiaLresEntry {
-    LRESULT token;
     HWND hwnd;
     ProviderHolder *holder;
+    std::list<LRESULT>::iterator order_it;
 };
-std::vector<UiaLresEntry> g_lres_table;
+std::unordered_map<LRESULT, UiaLresEntry> g_lres_table;
+std::list<LRESULT> g_lres_order;
 uint32_t g_lres_next = 0x00100001u;
 UiaProviderCallback_ g_provider_callback = nullptr;
 
@@ -2314,12 +2316,11 @@ IRawElementProviderSimple_ *redeem_lres_token(LRESULT tok)
     if (tok <= 0) return nullptr;
     ProviderHolder *h = nullptr;
     pthread_mutex_lock(&g_uia_lock);
-    for (auto it = g_lres_table.begin(); it != g_lres_table.end(); ++it) {
-        if (it->token == tok) {
-            h = it->holder;
-            g_lres_table.erase(it);
-            break;
-        }
+    auto it = g_lres_table.find(tok);
+    if (it != g_lres_table.end()) {
+        h = it->second.holder;
+        g_lres_order.erase(it->second.order_it);
+        g_lres_table.erase(it);
     }
     pthread_mutex_unlock(&g_uia_lock);
     if (!h) return nullptr;
@@ -5414,8 +5415,9 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
         std::vector<ProviderHolder *> to_release;
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_lres_table.begin(); it != g_lres_table.end(); ) {
-            if (!hwnd || it->hwnd == hwnd) {
-                to_release.push_back(it->holder);
+            if (!hwnd || it->second.hwnd == hwnd) {
+                to_release.push_back(it->second.holder);
+                g_lres_order.erase(it->second.order_it);
                 it = g_lres_table.erase(it);
             } else ++it;
         }
@@ -5434,18 +5436,22 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
     ProviderHolder *evicted = nullptr;
     LRESULT tok = 0;
     pthread_mutex_lock(&g_uia_lock);
-    if (g_lres_table.size() >= 4096) {
-        evicted = g_lres_table.front().holder;
-        g_lres_table.erase(g_lres_table.begin());
+    if (g_lres_table.size() >= 4096 && !g_lres_order.empty()) {
+        LRESULT old_tok = g_lres_order.front();
+        g_lres_order.pop_front();
+        auto oit = g_lres_table.find(old_tok);
+        if (oit != g_lres_table.end()) {
+            evicted = oit->second.holder;
+            g_lres_table.erase(oit);
+        }
     }
     for (;;) {
         uint32_t cand = g_lres_next++;
         if (g_lres_next >= 0x7FFFFFFEu) g_lres_next = 0x00100001u;
-        bool used = false;
-        for (const auto &e : g_lres_table) if (e.token == (LRESULT)cand) { used = true; break; }
-        if (!used) { tok = (LRESULT)cand; break; }
+        if (!g_lres_table.count((LRESULT)cand)) { tok = (LRESULT)cand; break; }
     }
-    g_lres_table.push_back({ tok, hwnd, holder });
+    g_lres_order.push_back(tok);
+    g_lres_table.emplace(tok, UiaLresEntry{ hwnd, holder, std::prev(g_lres_order.end()) });
     pthread_mutex_unlock(&g_uia_lock);
 
     if (evicted) evicted->release();
@@ -6134,8 +6140,9 @@ static WINAPI HRESULT tt_UiaDisconnectProvider(IRawElementProviderSimple_ *elpro
     std::vector<ProviderHolder *> to_release;
     pthread_mutex_lock(&g_uia_lock);
     for (auto it = g_lres_table.begin(); it != g_lres_table.end(); ) {
-        if (it->holder && it->holder->prov == elprov) {
-            to_release.push_back(it->holder);
+        if (it->second.holder && it->second.holder->prov == elprov) {
+            to_release.push_back(it->second.holder);
+            g_lres_order.erase(it->second.order_it);
             it = g_lres_table.erase(it);
         } else ++it;
     }
@@ -6170,9 +6177,10 @@ static WINAPI HRESULT tt_UiaDisconnectAllProviders(void)
 {
     std::vector<ProviderHolder *> to_release;
     pthread_mutex_lock(&g_uia_lock);
-    for (auto &e : g_lres_table)
-        if (e.holder) to_release.push_back(e.holder);
+    for (auto &kv : g_lres_table)
+        if (kv.second.holder) to_release.push_back(kv.second.holder);
     g_lres_table.clear();
+    g_lres_order.clear();
     for (UiaNode *n : g_live_nodes) {
         if (n->prov_holder) { to_release.push_back(n->prov_holder); n->prov_holder = nullptr; }
         if (n->nc_holder) { to_release.push_back(n->nc_holder); n->nc_holder = nullptr; }

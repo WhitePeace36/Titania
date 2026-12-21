@@ -1242,6 +1242,8 @@ public:
         if (alloc7_box_) alloc7_box_->unpin();
         if (ddraw7_) ddraw7_->Release();
         pthread_mutex_destroy(&present_lock_);
+        pthread_mutex_destroy(&frame_lock_);
+        pthread_mutex_destroy(&wlock_);
     }
     bool windowed() const { return kind_ != KIND_EVR && mode_ == VMRMode_Windowed; }
     bool track_current_position() const override { return kind_ == KIND_VR; }
@@ -3571,7 +3573,7 @@ public:
     std::deque<WAVEHDR_ *> hdrs_;
     LONGLONG queued_ = 0;
     AudioRenderer(const GUID &clsid, bool ds) : Renderer(clsid, DSW("Audio Input pin (rendered)")), dsound_(ds) {}
-    ~AudioRenderer() { close(); }
+    ~AudioRenderer() { close(); pthread_mutex_destroy(&dev_lock_); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }

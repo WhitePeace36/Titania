@@ -1,6 +1,7 @@
 /* loader_image.cpp: PE headers, mapping images, the image cache, relocations, section protections (split from loader.cpp) */
 #include "loader_internal.h"
 #include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/pe_view.h"
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
@@ -277,8 +278,8 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
     if (!dir) return false;
     char real[4096];
     if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&h](const void *p, size_t n) { for (size_t i = 0; i < n; i++) { h ^= ((const uint8_t *)p)[i]; h *= 1099511628211ull; } };
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    auto mix = [&h](const void *p, size_t n) { h = tt_fnv1a_64_update(h, p, n); };
     static const char layout[] = "titania-image-v1";
     mix(layout, sizeof layout); mix(real, strlen(real));
     mix(&st->st_dev, sizeof st->st_dev); mix(&st->st_ino, sizeof st->st_ino); mix(&st->st_size, sizeof st->st_size);

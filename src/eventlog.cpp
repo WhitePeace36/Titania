@@ -412,7 +412,7 @@ struct EvHandle {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; /* the read position */
     bool started = false, last_fwd = true; DWORD next = 0, next_off = 0;
     tt_object *notify_evt = nullptr;               /* guarded by lock */
-    ~EvHandle() { if (notify_evt) tt_object_release(notify_evt); }
+    ~EvHandle() { if (notify_evt) tt_object_release(notify_evt); pthread_mutex_destroy(&m); }
 };
 bool open_handle_log(const EvHandle *e, LogFile &f, bool exclusive, bool writer)
 {

@@ -10,6 +10,7 @@
 #include "nls.h"
 #include "builtin_image.h"
 #include "util/fd_io.h"
+#include "util/fnv1a.h"
 #include "util/pe_view.h"
 #include "nt_hook_call.h"
 #include "util/random.h"
@@ -7574,10 +7575,10 @@ static bool unresolved_first(const char *dll, const char *name)
 {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t seen[2048];   /* 0: free */
-    uint64_t h = 1469598103934665603ULL;
-    for (const char *p = dll; *p; p++) { h ^= (unsigned char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p); h *= 1099511628211ULL; }
-    h ^= '!'; h *= 1099511628211ULL;
-    for (const char *p = name; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    for (const char *p = dll; *p; p++) { h ^= (unsigned char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p); h *= TT_FNV1A_64_PRIME; }
+    h = (h ^ (uint8_t)'!') * TT_FNV1A_64_PRIME;
+    h = tt_fnv1a_64_update(h, name, strlen(name));
     if (!h) h = 1;
     const size_t n = sizeof seen / sizeof *seen;
     tt::ScopedLock l(lk);

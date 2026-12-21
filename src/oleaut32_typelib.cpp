@@ -623,6 +623,7 @@ public:
             for (Func &f : t.funcs) for (Param &p : f.params) tt_VariantClear(&p.def);
             for (Var &v : t.vars) tt_VariantClear(&v.value);
         }
+        pthread_mutex_destroy(&lock);
     }
     void finish()
     {

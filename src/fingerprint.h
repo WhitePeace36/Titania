@@ -5,6 +5,7 @@
  * may depend on Titania's version, the process, the start or the kernel's device enumeration order.
  */
 #pragma once
+#include "util/fnv1a.h"
 #include <stdint.h>
 #include <sys/types.h>
 #include <string>
@@ -40,7 +41,7 @@ namespace tt_fp {
 /* a host path as the identity code reads it: TITANIA_FP_ROOT (tests: a fake /etc and /sys) in front */
 std::string host_path(const char *abs);
 std::string read_line(const std::string &abs);       /* first line, trimmed; "" when unreadable */
-uint64_t fnv(const std::string &s, uint64_t h = 1469598103934665603ull);   /* FNV-1a 64 */
+uint64_t fnv(const std::string &s, uint64_t h = TT_FNV1A_64_LEGACY_OFFSET);   /* persisted prefix identity hash; keep legacy offset */
 std::string hex(uint64_t v, int digits);             /* upper-case, zero-padded, cut to `digits` */
 
 std::string machine_id();                            /* /etc/machine-id (else D-Bus's, else "titania") */

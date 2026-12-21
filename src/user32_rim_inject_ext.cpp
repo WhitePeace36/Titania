@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "util/lru_map.h"
 
 extern uint64_t tt_cursoricon_gen(HCURSOR c); /* src/cursoricon.cpp */
 
@@ -243,7 +244,7 @@ struct InjDeviceObj {
     std::vector<BYTE> descriptor;
     std::vector<BYTE> last_input_report;
     std::vector<BYTE> last_output_report;
-    std::unordered_map<BYTE, std::vector<BYTE>> feature_reports;
+    tt::LruMap<BYTE, std::vector<BYTE>> feature_reports;
     uint64_t injected_count = 0;
 };
 
@@ -281,11 +282,11 @@ pthread_mutex_t g_rim_lock = PTHREAD_MUTEX_INITIALIZER;
 
 std::unordered_set<RimRegObj *> g_rim_regs;
 std::unordered_set<RimObserverObj *> g_rim_observers;
-std::unordered_map<ExtPropKey, std::vector<BYTE>, ExtPropKeyHash> g_ext_dev_props;
-std::unordered_map<uintptr_t, InputSpaceBinding> g_dev_input_spaces;
-std::unordered_map<uintptr_t, InertiaState> g_dev_inertia;
-std::unordered_map<uintptr_t, HCURSOR> g_cursor_contents;
-std::unordered_map<uint64_t, bool> g_thread_input_blocked;
+tt::LruMap<ExtPropKey, std::vector<BYTE>, ExtPropKeyHash> g_ext_dev_props;
+tt::LruMap<uintptr_t, InputSpaceBinding> g_dev_input_spaces;
+tt::LruMap<uintptr_t, InertiaState> g_dev_inertia;
+tt::LruMap<uintptr_t, HCURSOR> g_cursor_contents;
+tt::LruMap<uint64_t, bool> g_thread_input_blocked;
 
 /* Per-window state strictly keyed by live tt_window * with dead-window pruning */
 std::unordered_map<tt_window *, DWORD> g_delegated_windows;
@@ -468,10 +469,7 @@ static void destroy_inj_device(void *p)
     if (self_h) {
         g_dev_input_spaces.erase((uintptr_t)self_h);
         g_dev_inertia.erase((uintptr_t)self_h);
-        for (auto pit = g_ext_dev_props.begin(); pit != g_ext_dev_props.end(); ) {
-            if (pit->first.dev == (uintptr_t)self_h) pit = g_ext_dev_props.erase(pit);
-            else ++pit;
-        }
+        g_ext_dev_props.erase_if([&](const ExtPropKey &k, const auto &) { return k.dev == (uintptr_t)self_h; });
     }
     synth = obj->synth_pointer_handle;
     obj->synth_pointer_handle = nullptr;
@@ -1171,9 +1169,9 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
         if (inj_o) {
             auto *d = static_cast<InjDeviceObj *>(inj_o->u.custom.data);
             pthread_mutex_lock(&g_rim_lock);
-            auto it = d->feature_reports.find(report_id);
-            if (it != d->feature_reports.end()) {
-                feat = it->second;
+            auto *rep = d->feature_reports.find(report_id);
+            if (rep) {
+                feat = *rep;
                 found = true;
             }
             pthread_mutex_unlock(&g_rim_lock);
@@ -1202,8 +1200,7 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
         if (inj_o) {
             auto *d = static_cast<InjDeviceObj *>(inj_o->u.custom.data);
             pthread_mutex_lock(&g_rim_lock);
-            if (d->feature_reports.size() < MAX_INJ_FEATURE_REPORTS_ || d->feature_reports.count(report_id))
-                d->feature_reports[report_id] = std::move(in_copy);
+            d->feature_reports.put(report_id, std::move(in_copy), MAX_INJ_FEATURE_REPORTS_);
             pthread_mutex_unlock(&g_rim_lock);
             tt_object_release(inj_o);
         }
@@ -1477,10 +1474,7 @@ static WINAPI NTSTATUS tt_RIMSetExtendedDeviceProperty(HANDLE hDevice, const voi
 
     pthread_mutex_lock(&g_rim_lock);
     ExtPropKey key{ (uintptr_t)hDevice, prop_id };
-    if (g_ext_dev_props.size() >= MAX_EXT_DEV_PROPS_ && !g_ext_dev_props.count(key)) {
-        g_ext_dev_props.erase(g_ext_dev_props.begin());
-    }
-    g_ext_dev_props[key] = std::move(blob);
+    g_ext_dev_props.put(key, std::move(blob), MAX_EXT_DEV_PROPS_);
     pthread_mutex_unlock(&g_rim_lock);
     return RIM_STATUS_SUCCESS;
 }
@@ -2030,10 +2024,7 @@ static WINAPI BOOL tt_SetFeatureReportResponse(HANDLE hDevice, const void *pRepo
     BYTE report_id = rep[0];
 
     pthread_mutex_lock(&g_rim_lock);
-    if (d->feature_reports.size() >= MAX_INJ_FEATURE_REPORTS_ && !d->feature_reports.count(report_id)) {
-        d->feature_reports.erase(d->feature_reports.begin());
-    }
-    d->feature_reports[report_id] = std::move(rep);
+    d->feature_reports.put(report_id, std::move(rep), MAX_INJ_FEATURE_REPORTS_);
     pthread_mutex_unlock(&g_rim_lock);
 
     tt_object_release(o);
@@ -2067,9 +2058,9 @@ static WINAPI BOOL tt_GetExtendedPointerDeviceProperty(HANDLE hDevice, void *pPr
     bool found = false;
     pthread_mutex_lock(&g_rim_lock);
     ExtPropKey key{ (uintptr_t)hDevice, prop.dwPropertyId };
-    auto it = g_ext_dev_props.find(key);
-    if (it != g_ext_dev_props.end() && it->second.size() >= sizeof(EXT_PTR_PROP_)) {
-        memcpy(&prop, it->second.data(), sizeof prop);
+    auto *blob = g_ext_dev_props.find(key);
+    if (blob && blob->size() >= sizeof(EXT_PTR_PROP_)) {
+        memcpy(&prop, blob->data(), sizeof prop);
         found = true;
     }
     pthread_mutex_unlock(&g_rim_lock);
@@ -2371,10 +2362,7 @@ static WINAPI BOOL tt_ReportPointerDeviceInertia(
     st.payload = std::move(payload);
 
     pthread_mutex_lock(&g_rim_lock);
-    if (g_dev_inertia.size() >= MAX_DEV_INERTIA_ && !g_dev_inertia.count((uintptr_t)hDevice)) {
-        g_dev_inertia.erase(g_dev_inertia.begin());
-    }
-    g_dev_inertia[(uintptr_t)hDevice] = std::move(st);
+    g_dev_inertia.put((uintptr_t)hDevice, std::move(st), MAX_DEV_INERTIA_);
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2386,10 +2374,7 @@ static WINAPI BOOL tt_SetCursorContents(HCURSOR hCurDst, HCURSOR hCurSrc)
         return FALSE;
     }
     pthread_mutex_lock(&g_rim_lock);
-    if (g_cursor_contents.size() >= MAX_CURSOR_MAPPINGS_ && !g_cursor_contents.count((uintptr_t)hCurDst)) {
-        g_cursor_contents.erase(g_cursor_contents.begin());
-    }
-    g_cursor_contents[(uintptr_t)hCurDst] = hCurSrc;
+    g_cursor_contents.put((uintptr_t)hCurDst, hCurSrc, MAX_CURSOR_MAPPINGS_);
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2407,10 +2392,7 @@ static WINAPI BOOL tt_SetPointerDeviceInputSpace(HANDLE hDevice, DWORD dwInputSp
     }
 
     pthread_mutex_lock(&g_rim_lock);
-    if (g_dev_input_spaces.size() >= MAX_DEV_INPUT_SPACES_ && !g_dev_input_spaces.count((uintptr_t)hDevice)) {
-        g_dev_input_spaces.erase(g_dev_input_spaces.begin());
-    }
-    g_dev_input_spaces[(uintptr_t)hDevice] = { dwInputSpaceId, dwFlags };
+    g_dev_input_spaces.put((uintptr_t)hDevice, { dwInputSpaceId, dwFlags }, MAX_DEV_INPUT_SPACES_);
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2424,10 +2406,7 @@ static WINAPI BOOL tt_SetThreadInputBlocked(DWORD dwThreadId, BOOL bBlocked)
     }
     pthread_mutex_lock(&g_rim_lock);
     if (bBlocked) {
-        if (g_thread_input_blocked.size() >= MAX_THREAD_BLOCKED_ && !g_thread_input_blocked.count(ser)) {
-            g_thread_input_blocked.erase(g_thread_input_blocked.begin());
-        }
-        g_thread_input_blocked[ser] = true;
+        g_thread_input_blocked.put(ser, true, MAX_THREAD_BLOCKED_);
     } else {
         g_thread_input_blocked.erase(ser);
     }

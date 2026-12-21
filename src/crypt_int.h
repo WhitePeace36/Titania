@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include "util/ascii.h"
 
 namespace cr {
 
@@ -121,7 +122,7 @@ constexpr DWORD E_ASN1_EOD = 0x80093102, E_ASN1_CORRUPT = 0x80093103, E_ASN1_LAR
 /* ---- helpers ---- */
 std::string w2u(const WCHAR *w);
 std::vector<WCHAR> u2w(const std::string &s);   /* NUL-terminated */
-inline int wicmp(const WCHAR *a, const WCHAR *b) { for (;; a++, b++) { WCHAR x = *a < 128 ? (WCHAR)tolower(*a) : *a, y = *b < 128 ? (WCHAR)tolower(*b) : *b; if (x != y || !x) return (int)x - (int)y; } }
+inline int wicmp(const WCHAR *a, const WCHAR *b) { for (;; a++, b++) { WCHAR x = (WCHAR)tt_ascii_tolower(*a), y = (WCHAR)tt_ascii_tolower(*b); if (x != y || !x) return (int)x - (int)y; } }
 inline BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
 inline uint64_t ft64(const FT &f) { return (uint64_t)f.hi << 32 | f.lo; }
 inline FT ft_of(uint64_t v) { return FT{ (DWORD)v, (DWORD)(v >> 32) }; }

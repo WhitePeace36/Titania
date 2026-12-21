@@ -2096,6 +2096,7 @@ struct EmulatedDMusicPort {
             if (close_fn) close_fn(hmo);
             hmo = nullptr;
         }
+        pthread_mutex_destroy(&mtx);
     }
 };
 

@@ -38,6 +38,7 @@
 #include <unicode/ubrk.h>
 #include <unicode/ushape.h>
 #include "harfbuzz.h"
+#include "util/fnv1a.h"
 #include <new>
 #ifdef TT_HAVE_HARFBUZZ
 #define USP_HB 1
@@ -768,8 +769,8 @@ struct LOGFONT_RAW { BYTE b[92]; };
 struct place_run { std::vector<WORD> glyphs; std::vector<int> dadv, du, dv; bool rtl = false; };   /* font units */
 inline uint64_t run_key(const WORD *g, int n, bool rtl)
 {
-    uint64_t h = 1469598103934665603ull ^ (uint64_t)rtl;
-    for (int i = 0; i < n; i++) { h ^= g[i]; h *= 1099511628211ull; }
+    uint64_t h = TT_FNV1A_64_OFFSET ^ (uint64_t)rtl;
+    for (int i = 0; i < n; i++) { h ^= g[i]; h *= TT_FNV1A_64_PRIME; }
     return h ^ (uint64_t)n << 1;
 }
 struct usp_cache {

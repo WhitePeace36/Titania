@@ -9,6 +9,7 @@
 #include <list>
 #include <unordered_map>
 #include <pthread.h>
+#include "util/fnv1a.h"
 
 
 namespace d2d {
@@ -844,10 +845,7 @@ struct MaskSlot {
 template <class K> struct BytesHash {
     size_t operator()(const K &k) const
     {
-        const unsigned char *p = (const unsigned char *)&k;
-        uint64_t h = 1469598103934665603ull;
-        for (size_t i = 0; i < sizeof k; i++) h = (h ^ p[i]) * 1099511628211ull;
-        return (size_t)h;
+        return (size_t)tt_fnv1a_64(&k, sizeof k);
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };

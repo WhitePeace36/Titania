@@ -843,8 +843,14 @@ struct AvVfwInst {
         if (pkt) { av.av_packet_free(&pkt); pkt = nullptr; }
         if (ctx) { av.avcodec_free_context(&ctx); ctx = nullptr; }
     }
-    ~AvVfwInst() { reset(); }
 #endif
+    ~AvVfwInst()
+    {
+#ifdef TT_HAVE_FFMPEG
+        reset();
+#endif
+        pthread_mutex_destroy(&mtx);
+    }
 };
 
 static pthread_mutex_t g_av_vfw_mtx = PTHREAD_MUTEX_INITIALIZER;

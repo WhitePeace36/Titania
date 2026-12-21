@@ -41,6 +41,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "util/fnv1a.h"
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_NAME_ 123
@@ -522,15 +523,15 @@ bool control_addr(const std::string &name, sockaddr_un *a, socklen_t *len)
     struct stat st;
     const char *d = tt_rt_dir();
     if (!tt_prefix || !*d || stat(tt_prefix, &st)) return false;
-    uint64_t h = 1469598103934665603ull;
-    for (char c : lower(name)) h = (h ^ (unsigned char)c) * 1099511628211ull;
+    std::string ln = lower(name);
+    uint64_t h = tt_fnv1a_64(ln.data(), ln.size());
     memset(a, 0, sizeof *a);
     a->sun_family = AF_UNIX;
     int n = snprintf(a->sun_path, sizeof a->sun_path, "%s/svc-%llx-%llx-%016llx", d, (unsigned long long)st.st_dev,
                      (unsigned long long)st.st_ino, (unsigned long long)h);
     if (n >= (int)sizeof a->sun_path) {   /* a long runtime directory: the prefix's dev and inode hashed in too (review 162 L6) */
         for (uint64_t x : { (uint64_t)st.st_dev, (uint64_t)st.st_ino })
-            for (int i = 0; i < 8; i++) h = (h ^ ((x >> (8 * i)) & 0xFF)) * 1099511628211ull;
+            for (int i = 0; i < 8; i++) h = (h ^ ((x >> (8 * i)) & 0xFF)) * TT_FNV1A_64_PRIME;
         n = snprintf(a->sun_path, sizeof a->sun_path, "%s/svc-%016llx", d, (unsigned long long)h);
     }
     if (n <= 0 || n >= (int)sizeof a->sun_path) return false;

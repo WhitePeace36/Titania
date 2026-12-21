@@ -34,6 +34,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     uint64_t size;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     HGlobalLockBytes(void *h, bool d, uint64_t n);
+    ~HGlobalLockBytes() { pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;

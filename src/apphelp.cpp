@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "util/lru_map.h"
 
 namespace {
 
@@ -442,7 +443,7 @@ DWORD g_se_shim_count = 0;
 DWORD g_se_max_shim_count = 64;
 DWORD g_debug_level = 0;
 int g_se_init_phase = 0;
-std::unordered_set<void *> g_se_loaded_entries;
+tt::LruMap<void *, uint8_t> g_se_loaded_entries;
 std::unordered_set<void *> g_se_shim_dlls;
 std::unordered_map<std::u16string, DWORD> g_entry_flags;
 
@@ -4192,9 +4193,7 @@ static WINAPI void tt_SE_DllLoaded(void *pLdrEntry)
 {
     if (!pLdrEntry || !tt_mem_readable(pLdrEntry, sizeof(void *))) return;
     pthread_mutex_lock(&se_lock);
-    if (g_se_loaded_entries.size() >= 4096 && !g_se_loaded_entries.count(pLdrEntry))
-        g_se_loaded_entries.erase(g_se_loaded_entries.begin());
-    g_se_loaded_entries.insert(pLdrEntry);
+    g_se_loaded_entries.put(pLdrEntry, 1, 4096);
     pthread_mutex_unlock(&se_lock);
 }
 static WINAPI void tt_SE_DllUnloaded(void *pLdrEntry)

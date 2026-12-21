@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <climits>
+#include "util/fnv1a.h"
 
 namespace msi {
 
@@ -2001,8 +2002,8 @@ static UINT act_assemblies(Package *p, bool remove)
         }
         bool in_place = !key.empty();
         if (!in_place) {
-            uint64_t h = 1469598103934665603ull;
-            for (char16_t ch : stem) { h ^= ch; h *= 1099511628211ull; }
+            uint64_t h = TT_FNV1A_64_OFFSET;
+            for (char16_t ch : stem) { h ^= ch; h *= TT_FNV1A_64_PRIME; }
             char hex[20]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
             key = stem + S(hex);
         }

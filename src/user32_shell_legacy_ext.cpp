@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "util/lru_map.h"
 
 extern bool tt_dde_query_qos(HWND hwndClient, void *out_qos);          /* src/dde.cpp */
 extern bool tt_user_query_active_sent(MSG *out);                       /* src/user32_xlate.cpp */
@@ -189,12 +190,12 @@ uint32_t g_fg_activation_gen = 0;
 uint32_t g_network_capabilities = 0;
 tt_window *g_shell_change_notify_w = nullptr;
 HWND g_shell_change_notify_hwnd = nullptr;
-std::unordered_map<uintptr_t, DWORD> g_fg_redir_map;
-std::unordered_map<DWORD, DWORD> g_shell_fg_boost;
+tt::LruMap<uintptr_t, DWORD> g_fg_redir_map;
+tt::LruMap<DWORD, DWORD> g_shell_fg_boost;
 std::unordered_map<tt_window *, DWORD> g_wnd_obj_caps;
-std::unordered_map<std::u16string, DWORD> g_named_obj_caps;
-std::unordered_map<uintptr_t, DWORD> g_other_obj_caps;
-std::unordered_map<tt_window *, std::unordered_map<UINT, DWORD>> g_wnd_msg_caps;
+tt::LruMap<std::u16string, DWORD> g_named_obj_caps;
+tt::LruMap<uintptr_t, DWORD> g_other_obj_caps;
+std::unordered_map<tt_window *, tt::LruMap<UINT, DWORD>> g_wnd_msg_caps;
 std::unordered_map<tt_window *, MigrateState> g_migrated_windows;
 std::vector<ShellHotKeyEntry> g_shell_hotkeys;
 
@@ -590,11 +591,7 @@ static WINAPI BOOL tt_SetForegroundRedirectionForActivationObject(HANDLE hActiva
     if (dwTargetPid == 0) {
         g_fg_redir_map.erase((uintptr_t)hActivationObject);
     } else {
-        if (g_fg_redir_map.size() >= MAX_TRACKED_ENTRIES_ &&
-            g_fg_redir_map.find((uintptr_t)hActivationObject) == g_fg_redir_map.end()) {
-            g_fg_redir_map.erase(g_fg_redir_map.begin());
-        }
-        g_fg_redir_map[(uintptr_t)hActivationObject] = dwTargetPid;
+        g_fg_redir_map.put((uintptr_t)hActivationObject, dwTargetPid, MAX_TRACKED_ENTRIES_);
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;
@@ -626,17 +623,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
             }
         } else {
             if (bEnable) {
-                if (g_other_obj_caps.size() >= MAX_TRACKED_ENTRIES_ &&
-                    g_other_obj_caps.find((uintptr_t)hObject) == g_other_obj_caps.end()) {
-                    g_other_obj_caps.erase(g_other_obj_caps.begin());
-                }
-                g_other_obj_caps[(uintptr_t)hObject] |= dwCapability;
-            } else {
-                auto it = g_other_obj_caps.find((uintptr_t)hObject);
-                if (it != g_other_obj_caps.end()) {
-                    it->second &= ~dwCapability;
-                    if (it->second == 0) g_other_obj_caps.erase(it);
-                }
+                g_other_obj_caps.get_or_insert((uintptr_t)hObject, 0u, MAX_TRACKED_ENTRIES_) |= dwCapability;
+            } else if (DWORD *v = g_other_obj_caps.find((uintptr_t)hObject)) {
+                *v &= ~dwCapability;
+                if (*v == 0) g_other_obj_caps.erase((uintptr_t)hObject);
             }
         }
         pthread_mutex_unlock(&g_u32_sh_lock);
@@ -647,17 +637,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
     if (query_user_obj_name_lower(hObject, obj_name)) {
         pthread_mutex_lock(&g_u32_sh_lock);
         if (bEnable) {
-            if (g_named_obj_caps.size() >= MAX_TRACKED_ENTRIES_ &&
-                g_named_obj_caps.find(obj_name) == g_named_obj_caps.end()) {
-                g_named_obj_caps.erase(g_named_obj_caps.begin());
-            }
-            g_named_obj_caps[obj_name] |= dwCapability;
-        } else {
-            auto it = g_named_obj_caps.find(obj_name);
-            if (it != g_named_obj_caps.end()) {
-                it->second &= ~dwCapability;
-                if (it->second == 0) g_named_obj_caps.erase(it);
-            }
+            g_named_obj_caps.get_or_insert(obj_name, 0u, MAX_TRACKED_ENTRIES_) |= dwCapability;
+        } else if (DWORD *v = g_named_obj_caps.find(obj_name)) {
+            *v &= ~dwCapability;
+            if (*v == 0) g_named_obj_caps.erase(obj_name);
         }
         pthread_mutex_unlock(&g_u32_sh_lock);
         return TRUE;
@@ -666,17 +649,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
     if (valid_non_pseudo_kobj(hObject)) {
         pthread_mutex_lock(&g_u32_sh_lock);
         if (bEnable) {
-            if (g_other_obj_caps.size() >= MAX_TRACKED_ENTRIES_ &&
-                g_other_obj_caps.find((uintptr_t)hObject) == g_other_obj_caps.end()) {
-                g_other_obj_caps.erase(g_other_obj_caps.begin());
-            }
-            g_other_obj_caps[(uintptr_t)hObject] |= dwCapability;
-        } else {
-            auto it = g_other_obj_caps.find((uintptr_t)hObject);
-            if (it != g_other_obj_caps.end()) {
-                it->second &= ~dwCapability;
-                if (it->second == 0) g_other_obj_caps.erase(it);
-            }
+            g_other_obj_caps.get_or_insert((uintptr_t)hObject, 0u, MAX_TRACKED_ENTRIES_) |= dwCapability;
+        } else if (DWORD *v = g_other_obj_caps.find((uintptr_t)hObject)) {
+            *v &= ~dwCapability;
+            if (*v == 0) g_other_obj_caps.erase((uintptr_t)hObject);
         }
         pthread_mutex_unlock(&g_u32_sh_lock);
         return TRUE;
@@ -706,10 +682,7 @@ static WINAPI BOOL tt_SetWindowMessageCapability(HWND hwnd, UINT message, DWORD 
         msg_map.erase(message);
         if (msg_map.empty()) g_wnd_msg_caps.erase(w);
     } else {
-        if (msg_map.size() >= MAX_MSG_CAPS_PER_WND_ && msg_map.find(message) == msg_map.end()) {
-            msg_map.erase(msg_map.begin());
-        }
-        msg_map[message] = dwCapability;
+        msg_map.put(message, dwCapability, MAX_MSG_CAPS_PER_WND_);
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
     return TRUE;
@@ -742,11 +715,7 @@ static WINAPI BOOL tt_ShellForegroundBoostProcess(HANDLE hProcess, DWORD dwBoost
     if (pid == 0) pid = current_pid();
 
     pthread_mutex_lock(&g_u32_sh_lock);
-    if (g_shell_fg_boost.size() >= MAX_TRACKED_ENTRIES_ &&
-        g_shell_fg_boost.find(pid) == g_shell_fg_boost.end()) {
-        g_shell_fg_boost.erase(g_shell_fg_boost.begin());
-    }
-    g_shell_fg_boost[pid] = dwBoostFlags;
+    g_shell_fg_boost.put(pid, dwBoostFlags, MAX_TRACKED_ENTRIES_);
     pthread_mutex_unlock(&g_u32_sh_lock);
 
     __atomic_store_n(&g_fg_activation_allowed, 1u, __ATOMIC_RELEASE);

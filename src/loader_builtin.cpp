@@ -1,6 +1,7 @@
 /* loader_builtin.cpp: the builtin registry (export tables, DLL groups, API sets), unimplemented-import stubs (split from loader.cpp) */
 #include "loader_internal.h"
 #include "nls.h"
+#include "util/fnv1a.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -804,11 +805,9 @@ static int lookup_count;
 static pthread_mutex_t lookup_memo_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t lookup_hash(const char *lname, const char *func)
 {
-    uint64_t h = 1469598103934665603ull;
-    for (const char *c = lname; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
-    h ^= '!'; h *= 1099511628211ull;
-    for (const char *c = func; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
-    return h;
+    uint64_t h = tt_fnv1a_64(lname, strlen(lname));
+    h = (h ^ (uint8_t)'!') * TT_FNV1A_64_PRIME;
+    return tt_fnv1a_64_update(h, func, strlen(func));
 }
 static bool lookup_key_eq(const lookup_ent *e, const char *lname, size_t ln, const char *func)
 {

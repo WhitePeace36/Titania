@@ -68,8 +68,7 @@ std::string read_line(const std::string &abs)
 }
 uint64_t fnv(const std::string &s, uint64_t h)
 {
-    for (char c : s) { h ^= (unsigned char)c; h *= 1099511628211ull; }
-    return h;
+    return tt_fnv1a_64_update(h, s.data(), s.size());
 }
 std::string hex(uint64_t v, int digits)
 {
@@ -421,8 +420,9 @@ uint32_t sid_part(int i)
 {
     struct parts { uint32_t v[3]; };
     static const parts p = [] {
-        parts r; uint64_t h = 1469598103934665603ull;
-        for (int k = 0; k < 3; k++) { h = fnv(machine_id(), h); h = (h ^ (uint64_t)k) * 1099511628211ull; r.v[k] = (uint32_t)(h >> 16) | 0x10000000u; }
+        parts r;
+        uint64_t h = TT_FNV1A_64_LEGACY_OFFSET; /* persisted machine SID formula; keep legacy offset */
+        for (int k = 0; k < 3; k++) { h = fnv(machine_id(), h); h = (h ^ (uint64_t)k) * TT_FNV1A_64_PRIME; r.v[k] = (uint32_t)(h >> 16) | 0x10000000u; }
         return r;
     }();
     return p.v[i];

@@ -523,6 +523,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     {
         if (handler) handler->Release();
         if (result) result->Release();
+        pthread_mutex_destroy(&lock);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

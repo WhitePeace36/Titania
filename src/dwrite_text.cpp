@@ -43,6 +43,7 @@
 #include <unicode/unumsys.h>
 #include <unicode/utf16.h>
 #include "harfbuzz.h"
+#include "util/fnv1a.h"
 #ifdef TT_HAVE_HARFBUZZ
 #define DW_HB 1
 #endif
@@ -487,8 +488,8 @@ ThreadShapeCache *thread_shape_cache()
 }
 uint64_t shape_key(const ShapeArgs &a)
 {
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    auto mix = [&](uint64_t v) { h ^= v; h *= TT_FNV1A_64_PRIME; };
     for (UINT32 i = 0; i < a.len; i++) mix(a.text[i]);
     mix(a.len); mix(a.rtl); mix((uint64_t)a.script); mix(a.sideways);
     for (char c : a.lang) mix((uint8_t)c);

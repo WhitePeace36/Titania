@@ -51,6 +51,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "util/lru_map.h"
 
 extern int tt_console_kind(HANDLE h);
 extern bool tt_file_apis_oem;
@@ -226,8 +227,8 @@ struct ConsoleExtState {
     bool  ime_registered = false;
     HWND  ime_hwnd = nullptr;
     DWORD ime_tid = 0;
-    std::unordered_map<std::u16string, DWORD> exe_num_commands;
-    std::unordered_map<WORD, std::vector<BYTE>> eudc_glyphs;
+    tt::LruMap<std::u16string, DWORD> exe_num_commands;
+    tt::LruMap<WORD, std::vector<BYTE>> eudc_glyphs;
 };
 
 static pthread_mutex_t g_con_ext_state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -534,11 +535,7 @@ static WINAPI BOOL tt_SetConsoleLocalEUDC(HANDLE hConsoleHandle, WORD wCodePoint
     std::vector<BYTE> glyph(total_bytes);
     memcpy(glyph.data(), lpSB, total_bytes);
     tt::ScopedLock lk(g_con_ext_state_lock);
-    if (g_con_state.eudc_glyphs.size() >= kMaxConEudcEntries &&
-        !g_con_state.eudc_glyphs.count(wCodePoint)) {
-        g_con_state.eudc_glyphs.erase(g_con_state.eudc_glyphs.begin());
-    }
-    g_con_state.eudc_glyphs[wCodePoint] = std::move(glyph);
+    g_con_state.eudc_glyphs.put(wCodePoint, std::move(glyph), kMaxConEudcEntries);
     return TRUE;
 }
 
@@ -571,11 +568,7 @@ static BOOL set_console_num_commands_impl(DWORD dwNumber, const std::u16string &
     }
     std::u16string key = to_lower_ascii(exe);
     tt::ScopedLock lk(g_con_ext_state_lock);
-    if (g_con_state.exe_num_commands.size() >= kMaxConCmdExeEntries &&
-        !g_con_state.exe_num_commands.count(key)) {
-        g_con_state.exe_num_commands.erase(g_con_state.exe_num_commands.begin());
-    }
-    g_con_state.exe_num_commands[std::move(key)] = dwNumber;
+    g_con_state.exe_num_commands.put(key, dwNumber, kMaxConCmdExeEntries);
     return TRUE;
 }
 
@@ -1745,7 +1738,7 @@ struct WerStringEntry {
 };
 
 static pthread_mutex_t g_wer_str_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const void *, WerStringEntry> g_wer_strings;
+static tt::LruMap<const void *, WerStringEntry> g_wer_strings;
 
 /* 68. WerpCleanupMessageMapping (i386 @0) */
 static WINAPI void tt_WerpCleanupMessageMapping(void)
@@ -1791,10 +1784,7 @@ static WINAPI HRESULT tt_WerpNotifyLoadStringResourceEx(HMODULE hModule,
     }
 
     tt::ScopedLock lk(g_wer_str_lock);
-    if (g_wer_strings.size() >= kMaxWerStringEntries && !g_wer_strings.count(lpszString)) {
-        g_wer_strings.erase(g_wer_strings.begin());
-    }
-    g_wer_strings[lpszString] = { hModule, std::move(str) };
+    g_wer_strings.put(lpszString, { hModule, std::move(str) }, kMaxWerStringEntries);
     return S_OK;
 }
 
@@ -1810,11 +1800,11 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
     HMODULE found_mod = nullptr;
     {
         tt::ScopedLock lk(g_wer_str_lock);
-        auto it = g_wer_strings.find(pAddress);
-        if (it == g_wer_strings.end()) {
+        auto *ent = g_wer_strings.find(pAddress);
+        if (!ent) {
             return hr_from_win32_k32(ERR_NOT_FOUND_K32);
         }
-        found_mod = it->second.h_module;
+        found_mod = ent->h_module;
     }
     write_guest((HMODULE *)pOutInfo, found_mod);
     return S_OK;

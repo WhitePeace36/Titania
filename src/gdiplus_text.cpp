@@ -112,6 +112,7 @@ struct GpFontCollection {
     std::vector<std::u16string> files;      /* AddFontResourceExW(FR_PRIVATE) files */
     std::vector<GpFontFamily *> objs;       /* the family objects handed out, one per name, freed with the collection */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    ~GpFontCollection() { pthread_mutex_destroy(&mu); }
 };
 
 namespace {

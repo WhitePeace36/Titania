@@ -163,6 +163,7 @@ GpBitmap::~GpBitmap()
     if (enc) enc->Release();
     if (enc_stream) enc_stream->Release();
     gp_meta_free(meta);
+    pthread_mutex_destroy(&pbgra_mu);
 }
 
 /* ================================================================== pixel access */

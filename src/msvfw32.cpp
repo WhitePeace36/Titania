@@ -1492,7 +1492,7 @@ struct FfmpegState {
         if (pkt) { av.av_packet_free(&pkt); pkt = nullptr; }
         if (ctx) { av.avcodec_free_context(&ctx); ctx = nullptr; }
     }
-    ~FfmpegState() { reset_decoder(); }
+    ~FfmpegState() { reset_decoder(); pthread_mutex_destroy(&mtx); }
 };
 
 static bool ffmpeg_fcc_matches(const FfmpegCodecDesc *d, DWORD comp)

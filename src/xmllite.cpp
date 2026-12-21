@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <string>
 #include <vector>
+#include "util/str_conv.h"
 
 /* ================================================================== COM interfaces
  * (Outside anonymous namespace per CLAUDE.md: COM interfaces called on/by guest objects.) */
@@ -381,41 +382,7 @@ bool decode_bytes_to_u16(const uint8_t *data, size_t len, UINT cp, std::u16strin
     }
     if (cp == 65001) {
         if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) { data += 3; len -= 3; }
-        if (len == 0) return true;
-        out.reserve(len);
-        size_t i = 0;
-        while (i < len) {
-            uint8_t c = data[i];
-            if (c < 0x80) {
-                out.push_back((char16_t)c);
-                i++;
-            } else if ((c & 0xE0) == 0xC0) {
-                if (i + 1 >= len || (data[i + 1] & 0xC0) != 0x80) return false;
-                uint32_t cp32 = ((uint32_t)(c & 0x1F) << 6) | (data[i + 1] & 0x3F);
-                if (cp32 < 0x80) return false;
-                out.push_back((char16_t)cp32);
-                i += 2;
-            } else if ((c & 0xF0) == 0xE0) {
-                if (i + 2 >= len || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80) return false;
-                uint32_t cp32 = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(data[i + 1] & 0x3F) << 6) | (data[i + 2] & 0x3F);
-                if (cp32 < 0x800 || (cp32 >= 0xD800 && cp32 <= 0xDFFF)) return false;
-                out.push_back((char16_t)cp32);
-                i += 3;
-            } else if ((c & 0xF8) == 0xF0) {
-                if (i + 3 >= len || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) != 0x80)
-                    return false;
-                uint32_t cp32 = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(data[i + 1] & 0x3F) << 12) |
-                                ((uint32_t)(data[i + 2] & 0x3F) << 6) | (data[i + 3] & 0x3F);
-                if (cp32 < 0x10000 || cp32 > 0x10FFFF) return false;
-                cp32 -= 0x10000;
-                out.push_back((char16_t)(0xD800 + (cp32 >> 10)));
-                out.push_back((char16_t)(0xDC00 + (cp32 & 0x3FF)));
-                i += 4;
-            } else {
-                return false;
-            }
-        }
-        return true;
+        return tt_utf8_to_u16_strict(data, len, out);
     }
 
     auto mb2wc = api_xl<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
@@ -447,35 +414,9 @@ bool encode_u16_to_bytes(const std::u16string &in, UINT cp, std::vector<uint8_t>
         return true;
     }
     if (cp == 65001 || cp == 0) {
-        out.reserve(out.size() + in.size());
-        for (size_t i = 0; i < in.size(); i++) {
-            uint32_t c = in[i];
-            if (c >= 0xD800 && c <= 0xDBFF) {
-                if (i + 1 < in.size() && in[i + 1] >= 0xDC00 && in[i + 1] <= 0xDFFF) {
-                    c = 0x10000 + (((c - 0xD800) << 10) | (in[i + 1] - 0xDC00));
-                    i++;
-                } else {
-                    c = 0xFFFD;
-                }
-            } else if (c >= 0xDC00 && c <= 0xDFFF) {
-                c = 0xFFFD;
-            }
-            if (c < 0x80) {
-                out.push_back((uint8_t)c);
-            } else if (c < 0x800) {
-                out.push_back((uint8_t)(0xC0 | (c >> 6)));
-                out.push_back((uint8_t)(0x80 | (c & 0x3F)));
-            } else if (c < 0x10000) {
-                out.push_back((uint8_t)(0xE0 | (c >> 12)));
-                out.push_back((uint8_t)(0x80 | ((c >> 6) & 0x3F)));
-                out.push_back((uint8_t)(0x80 | (c & 0x3F)));
-            } else {
-                out.push_back((uint8_t)(0xF0 | (c >> 18)));
-                out.push_back((uint8_t)(0x80 | ((c >> 12) & 0x3F)));
-                out.push_back((uint8_t)(0x80 | ((c >> 6) & 0x3F)));
-                out.push_back((uint8_t)(0x80 | (c & 0x3F)));
-            }
-        }
+        std::string u8;
+        if (!tt_u16_to_utf8_strict(in, u8)) return false;
+        out.insert(out.end(), u8.begin(), u8.end());
         return true;
     }
 

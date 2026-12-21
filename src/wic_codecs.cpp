@@ -219,7 +219,7 @@ public:
     bool init = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b) {}
-    ~Decoder() { if (stream) stream->Release(); delete be; }
+    ~Decoder() { if (stream) stream->Release(); delete be; pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
     {
@@ -378,7 +378,7 @@ public:
 };
 
 Frame::Frame(Decoder *d, UINT i) : dec(d), index(i) { d->AddRef(); }
-Frame::~Frame() { free(cache); dec->Release(); }
+Frame::~Frame() { free(cache); dec->Release(); pthread_mutex_destroy(&lock); }
 const wic_frame_info &Frame::fi() const { return dec->be->frames[index]; }
 
 HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf)

@@ -40,6 +40,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include "util/fnv1a.h"
 
 extern void tt_obj_wake(tt_object *o);   /* sync.cpp: run the wake logic for this process's waiters */
 uint64_t tt_pidns_id(void);              /* hbroker.cpp */
@@ -240,8 +241,8 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
 std::string ns_dir(void)
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    uint64_t h = 1469598103934665603ull;
-    for (const char *c = tt_prefix ? tt_prefix : ""; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
+    const char *pfx = tt_prefix ? tt_prefix : "";
+    uint64_t h = tt_fnv1a_64(pfx, strlen(pfx));
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
     if (rt && *rt && tt_safe_parent_dir(rt)) {
         std::string d = std::string(rt) + "/" + b;
@@ -267,7 +268,7 @@ std::string ns_path(const char *kind, const char *name)
         else n += *p;
     }
     if (n.size() > 200) {
-        uint64_t h = 1469598103934665603ull; for (unsigned char c : n) { h ^= c; h *= 1099511628211ull; }
+        uint64_t h = tt_fnv1a_64(n.data(), n.size());
         char b[40]; snprintf(b, sizeof b, "%s#%016llx", kind, (unsigned long long)h); n = b;
     }
     return ns_dir() + "/" + n;
@@ -1010,8 +1011,8 @@ std::string bd_key(const bd_head *h)
     field('N', name);
     for (auto &s : sids) field('S', s);
     if (!label.empty()) field('L', label);
-    uint64_t a = 1469598103934665603ull, b = 0x9E3779B97F4A7C15ull;
-    for (unsigned char c : all) { a ^= c; a *= 1099511628211ull; b = (b ^ c) * 0x100000001B3ull + 0x2545F4914F6CDD1Dull; }
+    uint64_t a = TT_FNV1A_64_OFFSET, b = 0x9E3779B97F4A7C15ull;
+    for (unsigned char c : all) { a ^= c; a *= TT_FNV1A_64_PRIME; b = (b ^ c) * TT_FNV1A_64_PRIME + 0x2545F4914F6CDD1Dull; }
     char k[40]; snprintf(k, sizeof k, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
     return k;
 }

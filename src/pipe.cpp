@@ -56,6 +56,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "util/fnv1a.h"
 
 extern bool tt_async_accept(HANDLE h, tt_object *o, void *ov, int listen_fd);
 extern void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
@@ -364,8 +365,8 @@ std::string pipe_dir(void)
 /* <dir>/<hash of the lowercased name>: any name fits sun_path, "a/b" and "a\b" stay apart */
 std::string pipe_base(const char *name)
 {
-    uint64_t h = 1469598103934665603ull;
-    for (const char *p = name; *p; p++) { h ^= (unsigned char)tt_ascii_tolower((unsigned char)*p); h *= 1099511628211ull; }
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    for (const char *p = name; *p; p++) { h ^= (unsigned char)tt_ascii_tolower((unsigned char)*p); h *= TT_FNV1A_64_PRIME; }
     char b[32]; snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
     return pipe_dir() + b;
 }

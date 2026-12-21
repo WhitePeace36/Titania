@@ -54,6 +54,7 @@ struct USKey {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<BothEntry> both_keys, both_vals;
     bool both_keys_valid = false, both_vals_valid = false;
+    ~USKey() { pthread_mutex_destroy(&lock); }
 };
 void invalidate_both(USKey *k)
 {

@@ -1698,6 +1698,7 @@ public:
         for (auto &s : slots_) if (s.box) s.box->release();
         if (stg_) stg_->release();
         if (view_sink_) view_sink_->release();
+        pthread_mutex_destroy(&lock_);
     }
 
     tt::IUnknown *inner_unk() { return &inner_; }
@@ -2822,6 +2823,7 @@ public:
         if (advise_holder_) advise_holder_->release();
         if (data_holder_) data_holder_->Release();
         cache_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

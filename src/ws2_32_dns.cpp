@@ -1092,6 +1092,7 @@ struct gai_req {
     bool looked_up = false, cancelled = false, abandoned = false;
     int err = 0; ws_addrinfoexw *res = nullptr;
     int refs = 2;                             /* the lookup thread and the waiter */
+    ~gai_req() { pthread_cond_destroy(&c); pthread_mutex_destroy(&m); }
 };
 pthread_mutex_t gai_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<gai_req *> gai_pending;

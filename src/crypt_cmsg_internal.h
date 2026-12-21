@@ -178,6 +178,7 @@ struct msg_t {
         if (cx) EVP_CIPHER_CTX_free(cx);
         OPENSSL_cleanse(ce_key.data(), ce_key.size());
         OPENSSL_cleanse(pending_key.data(), pending_key.size());
+        pthread_mutex_destroy(&lazy_lock);
     }
 };
 

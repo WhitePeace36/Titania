@@ -20,6 +20,8 @@
 #include "ndr.h"
 #include "util/rwlock.h"
 #include "util/random.h"
+#include "util/fnv1a.h"
+#include "util/url_pct.h"
 #include "orpc.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -157,7 +159,7 @@ struct Binding {
     ULONG auth_level = 0, auth_svc = 0, authz_svc = 0;
     void *auth_identity = nullptr;
     ULONG qos_ver = 0, qos_caps = 0, qos_tracking = 0, qos_impersonation = 0;
-    ~Binding() { for (int fd : idle) close(fd); }
+    ~Binding() { for (int fd : idle) close(fd); pthread_mutex_destroy(&lock); }
 };
 /* the handles this process gave out (leaf lock): a handle is looked up here, never dereferenced unchecked */
 pthread_rwlock_t g_bind_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -317,14 +319,13 @@ std::string endpoint_file(Protseq ps, const std::string &ep)
 {
     std::string e = lower(ep), out = std::string(PROTSEQ_FILE[ps]) + "-";
     if (e.size() > 60) {
-        uint64_t h = 1469598103934665603ull;
-        for (char c : e) h = (h ^ (unsigned char)c) * 1099511628211ull;
+        uint64_t h = tt_fnv1a_64(e.data(), e.size());
         char b[24]; snprintf(b, sizeof b, "h%016llx", (unsigned long long)h);
         return out + b;
     }
     for (unsigned char c : e) {
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') out += (char)c;
-        else { char b[4]; snprintf(b, sizeof b, "%%%02x", c); out += b; }
+        else tt_pct_append_byte(out, c, false);
     }
     return out;
 }

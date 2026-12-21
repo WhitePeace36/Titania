@@ -43,6 +43,7 @@
 #include <openssl/evp.h>
 #include <string>
 #include <vector>
+#include "util/fnv1a.h"
 
 extern bool tt_dpapi_key(unsigned char key[32], bool reload = false);
 
@@ -325,11 +326,11 @@ std::string session_file()
         char t[PATH_MAX];
         dir = tt_tmp_private_dir("titania", t, sizeof t) ? t : "/nonexistent/titania";
     }
-    /* FNV-1a of the prefix root and its key: a prefix recreated at the same path gets a new file */
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char ch : prefix_root()) { h ^= ch; h *= 1099511628211ull; }
+    /* persisted session credential filename; keep legacy offset */
+    std::string root = prefix_root();
+    uint64_t h = tt_fnv1a_64_seed(root.data(), root.size(), TT_FNV1A_64_LEGACY_OFFSET);
     unsigned char key[32];
-    if (tt_dpapi_key(key)) for (unsigned char ch : key) { h ^= ch; h *= 1099511628211ull; }
+    if (tt_dpapi_key(key)) h = tt_fnv1a_64_update(h, key, sizeof key);
     OPENSSL_cleanse(key, sizeof key);
     char name[64]; snprintf(name, sizeof name, "/titania-credentials-%016llx", (unsigned long long)h);
     return dir + name;

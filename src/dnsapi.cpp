@@ -12,6 +12,7 @@
 #include "util/idn.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
+#include "util/str_conv.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <resolv.h>
@@ -453,35 +454,25 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     bool lit4 = inet_pton(AF_INET, nm.c_str(), &a4) == 1, lit6 = !lit4 && inet_pton(AF_INET6, nm.c_str(), &a6) == 1;
     bool has_non_ascii = false;
     if (!lit4 && !lit6) {
-        for (size_t i = 0; i < nm.size(); ) {
-            unsigned char c = (unsigned char)nm[i];
+        for (unsigned char c : nm) {
             if (c < 0x80) {
                 if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
                     return 9560 /* DNS_ERROR_INVALID_NAME_CHAR */;
-                i++;
             } else {
                 has_non_ascii = true;
-                /* Strict UTF-8 check: reject malformed bytes, C1 controls (U+0080..U+009F), and U+FFFD */
-                size_t rem = nm.size() - i;
-                uint32_t cp = 0;
-                size_t adv = 0;
-                if ((c & 0xE0) == 0xC0 && rem >= 2 && ((unsigned char)nm[i + 1] & 0xC0) == 0x80) {
-                    cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)nm[i + 1] & 0x3F);
-                    if (cp < 0x80) return 9560;
-                    adv = 2;
-                } else if ((c & 0xF0) == 0xE0 && rem >= 3 && ((unsigned char)nm[i + 1] & 0xC0) == 0x80 && ((unsigned char)nm[i + 2] & 0xC0) == 0x80) {
-                    cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((unsigned char)nm[i + 1] & 0x3F) << 6) | ((unsigned char)nm[i + 2] & 0x3F);
-                    if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return 9560;
-                    adv = 3;
-                } else if ((c & 0xF8) == 0xF0 && rem >= 4 && ((unsigned char)nm[i + 1] & 0xC0) == 0x80 && ((unsigned char)nm[i + 2] & 0xC0) == 0x80 && ((unsigned char)nm[i + 3] & 0xC0) == 0x80) {
-                    cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((unsigned char)nm[i + 1] & 0x3F) << 12) | ((uint32_t)((unsigned char)nm[i + 2] & 0x3F) << 6) | ((unsigned char)nm[i + 3] & 0x3F);
-                    if (cp < 0x10000 || cp > 0x10FFFF) return 9560;
-                    adv = 4;
-                } else {
+            }
+        }
+        if (has_non_ascii) {
+            /* Strict UTF-8 check: reject malformed bytes, C1 controls (U+0080..U+00A0), U+FFFD, and noncharacters */
+            std::u16string u16;
+            if (!tt_utf8_to_u16_strict(nm.data(), nm.size(), u16)) return 9560;
+            for (size_t i = 0; i < u16.size(); i++) {
+                uint32_t cp = u16[i];
+                if (cp < 0x80u) continue;
+                if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u16.size())
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | ((uint32_t)u16[++i] - 0xDC00u));
+                if ((cp >= 0x80u && cp <= 0xA0u) || cp == 0xFFFDu || (cp >= 0xFDD0u && cp <= 0xFDEFu) || (cp & 0xFFFFu) >= 0xFFFEu)
                     return 9560;
-                }
-                if ((cp >= 0x80 && cp <= 0xA0) || cp == 0xFFFD || (cp >= 0xFDD0 && cp <= 0xFDEF) || (cp & 0xFFFF) >= 0xFFFE) return 9560;
-                i += adv;
             }
         }
         if (has_non_ascii && !(opts & 0x00100000u /* DNS_QUERY_DISABLE_IDN_ENCODING */)) {

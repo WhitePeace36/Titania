@@ -62,6 +62,7 @@ template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_
 }
 
 #include "com_moniker.h"
+#include "util/fnv1a.h"
 using namespace ttcom;
 
 /* ------------------------------------------------------------------ registered class objects */
@@ -1090,8 +1091,8 @@ DWORD rot_next;
 
 uint64_t name_hash(const WCHAR *d)
 {
-    uint64_t h = 1469598103934665603ull;
-    for (; d && *d; d++) { WCHAR c = *d >= 'a' && *d <= 'z' ? *d - 32 : *d; h = (h ^ c) * 1099511628211ull; }
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    for (; d && *d; d++) { WCHAR c = *d >= 'a' && *d <= 'z' ? *d - 32 : *d; h = (h ^ c) * TT_FNV1A_64_PRIME; }
     return h;
 }
 void rot_erase_locked(std::unordered_map<DWORD, rot_entry>::iterator it)

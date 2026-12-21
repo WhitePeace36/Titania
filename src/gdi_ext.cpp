@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "util/lru_map.h"
 
 namespace {
 
@@ -95,7 +96,7 @@ std::unordered_map<HDC, std::u16string> dc_icm_profile;
 std::unordered_map<HANDLE, spool_handle_obj *> spool_table;
 std::unordered_map<HDC, virt_res> dc_virt_res;
 std::unordered_map<HDC, void *> g_dc_pldc;   /* vSetPldc / pldcGet */
-std::unordered_map<HGDIOBJ, HANDLE> g_obj_owners;
+tt::LruMap<HGDIOBJ, HANDLE> g_obj_owners;
 uint32_t g_gdi_ext_has_dc = 0;
 uint32_t g_gdi_ext_has_obj = 0;
 DWORD g_magic_colors[10] = {};
@@ -852,9 +853,7 @@ static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
     }
     tt::ScopedLock l(gdi_ext_lock);
     if (owner) {
-        if (g_obj_owners.size() >= 4096 && !g_obj_owners.count(obj))
-            g_obj_owners.erase(g_obj_owners.begin());
-        g_obj_owners[obj] = owner;
+        g_obj_owners.put(obj, owner, 4096);
         __atomic_store_n(&g_gdi_ext_has_obj, 1u, __ATOMIC_RELEASE);
     } else {
         g_obj_owners.erase(obj);

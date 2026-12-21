@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1057,81 +1058,6 @@ bool decode_oid_bytes(const uint8_t *p, size_t len, std::vector<uint32_t> &arcs)
         }
     }
     return arcs.size() >= 2;
-}
-
-/* ---- UTF-16 <-> UTF-8 helpers ---- */
-bool utf16_to_utf8(const WCHAR *in, size_t len, std::vector<uint8_t> &out)
-{
-    out.clear();
-    for (size_t i = 0; i < len; i++) {
-        uint32_t cp = in[i];
-        if (cp >= 0xD800u && cp <= 0xDBFFu) {
-            if (i + 1 >= len) return false;
-            uint32_t lo = in[++i];
-            if (lo < 0xDC00u || lo > 0xDFFFu) return false;
-            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-            return false;
-        }
-        if (cp <= 0x7Fu) {
-            out.push_back((uint8_t)cp);
-        } else if (cp <= 0x7FFu) {
-            out.push_back((uint8_t)(0xC0u | (cp >> 6)));
-            out.push_back((uint8_t)(0x80u | (cp & 0x3Fu)));
-        } else if (cp <= 0xFFFFu) {
-            out.push_back((uint8_t)(0xE0u | (cp >> 12)));
-            out.push_back((uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((uint8_t)(0x80u | (cp & 0x3Fu)));
-        } else {
-            out.push_back((uint8_t)(0xF0u | (cp >> 18)));
-            out.push_back((uint8_t)(0x80u | ((cp >> 12) & 0x3Fu)));
-            out.push_back((uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)));
-            out.push_back((uint8_t)(0x80u | (cp & 0x3Fu)));
-        }
-    }
-    return true;
-}
-
-bool utf8_to_utf16(const uint8_t *in, size_t len, std::vector<WCHAR> &out)
-{
-    out.clear();
-    size_t i = 0;
-    while (i < len) {
-        uint8_t b0 = in[i++];
-        uint32_t cp = 0;
-        if (b0 < 0x80u) {
-            cp = b0;
-        } else if ((b0 & 0xE0u) == 0xC0u) {
-            if (i >= len) return false;
-            uint8_t b1 = in[i++];
-            if ((b1 & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
-            if (cp < 0x80u) return false; /* overlong */
-        } else if ((b0 & 0xF0u) == 0xE0u) {
-            if (i + 1 >= len) return false;
-            uint8_t b1 = in[i++], b2 = in[i++];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-        } else if ((b0 & 0xF8u) == 0xF0u) {
-            if (i + 2 >= len) return false;
-            uint8_t b1 = in[i++], b2 = in[i++], b3 = in[i++];
-            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
-                 ((uint32_t)(b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
-        } else {
-            return false;
-        }
-        if (cp <= 0xFFFFu) {
-            out.push_back((WCHAR)cp);
-        } else {
-            cp -= 0x10000u;
-            out.push_back((WCHAR)(0xD800u + (cp >> 10)));
-            out.push_back((WCHAR)(0xDC00u + (cp & 0x3FFu)));
-        }
-    }
-    return true;
 }
 
 /* ---- Time helpers ---- */
@@ -2267,9 +2193,9 @@ static WINAPI int tt_ASN1BEREncUTF8String(ASN1encoding_t enc, ASN1uint32_t tag, 
     if (!tt::checked_mul<size_t>(length, sizeof(WCHAR), &wbytes) || wbytes > MAX_ASN1_BUF)
         return enc_fail(enc, ASN1_ERR_LARGE_);
     if (length && (!value || !tt_mem_readable(value, wbytes))) return enc_fail(enc, ASN1_ERR_BADARGS_);
-    std::vector<uint8_t> u8;
-    if (length && !utf16_to_utf8(value, length, u8)) return enc_fail(enc, ASN1_ERR_UTF8_);
-    return encode_string_ber_or_cer(enc, tag, 0x0Cu, u8.data(), u8.size(), false);
+    std::string u8;
+    if (length && !tt_u16_to_utf8_strict(value, length, u8)) return enc_fail(enc, ASN1_ERR_UTF8_);
+    return encode_string_ber_or_cer(enc, tag, 0x0Cu, (const uint8_t *)u8.data(), u8.size(), false);
 }
 
 static WINAPI int tt_ASN1BEREncObjectIdentifier(ASN1encoding_t enc, ASN1uint32_t tag, ASN1objectidentifier_t *val)
@@ -3142,8 +3068,8 @@ static WINAPI int tt_ASN1BERDecUTF8String(ASN1decoding_t dec, ASN1uint32_t tag, 
     val->value = nullptr;
     std::vector<uint8_t> u8;
     if (!read_string_content(dec, tag, 0x0Cu, u8, 0)) return 0;
-    std::vector<WCHAR> u16;
-    if (!utf8_to_utf16(u8.data(), u8.size(), u16)) return dec_fail(dec, ASN1_ERR_UTF8_);
+    std::u16string u16;
+    if (!tt_utf8_to_u16_strict(u8.data(), u8.size(), u16)) return dec_fail(dec, ASN1_ERR_UTF8_);
     size_t wbytes = 0;
     if (!tt::checked_mul<size_t>(u16.size() + 1u, sizeof(WCHAR), &wbytes))
         return dec_fail(dec, ASN1_ERR_LARGE_);

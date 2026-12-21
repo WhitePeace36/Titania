@@ -46,6 +46,7 @@
 #include <unordered_map>
 #include <deque>
 #include <vector>
+#include "util/fnv1a.h"
 
 using namespace orpc;
 extern "C" void tt_extconn_acquire(tt::IUnknown *identity, const GUID &iid);
@@ -110,9 +111,8 @@ static int run_state;   /* 0 not looked at, 1 usable, 2 refused */
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
 uint64_t tt_prefix_hash(void)
 {
-    uint64_t h = 1469598103934665603ull;
-    for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
-    return h;
+    const char *p = tt_prefix ? tt_prefix : "";
+    return tt_fnv1a_64(p, strlen(p));
 }
 /* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/<prefix hash>.
  * Every level we make must be a private directory: in a shared /tmp another user could have made the

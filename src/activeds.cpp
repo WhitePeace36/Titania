@@ -124,6 +124,9 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
             d = std::move(dacl_);
             s = std::move(sacl_);
         }
+        d.reset();
+        s.reset();
+        pthread_mutex_destroy(&mu_);
     }
 
     bool init_from_sd(const BYTE *sd, DWORD sd_len) {
