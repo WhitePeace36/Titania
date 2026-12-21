@@ -822,19 +822,25 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         fifo_.resize(rem + need);
         uint8_t *outp = fifo_.data() + rem;
         int got = av.swr_convert(conv_.swr, &outp, max, nullptr, 0);
-        if (got <= 0) { fifo_.resize(rem); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
+        if (is_resampler()) av.swr_free(&conv_.swr);
+        if (got <= 0) {
+            if (is_resampler()) { resampler_in_frames_ = 0; resampler_out_frames_ = 0; }
+            fifo_.resize(rem);
+            return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        }
         /* Windows Resampler MFT stops upsampling at the last input sample boundary rather than
          * extrapolating fractional frames past EOF. */
         if (is_resampler() && resampler_in_frames_ > 0 && resampler_in_rate_ > 0 && conv_.rate > resampler_in_rate_) {
             uint64_t max_out = ((resampler_in_frames_ - 1) * (uint64_t)conv_.rate) / (uint64_t)resampler_in_rate_ + 1;
             if (resampler_out_frames_ + (uint64_t)got > max_out)
                 got = max_out > resampler_out_frames_ ? (int)(max_out - resampler_out_frames_) : 0;
-            if (got <= 0) { fifo_.resize(rem); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
         }
         if (is_resampler()) {
-            resampler_out_frames_ += (uint64_t)got;
-            resampler_flushed_sample_ = true;
+            resampler_in_frames_ = 0;
+            resampler_out_frames_ = 0;
         }
+        if (got <= 0) { fifo_.resize(rem); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
+        if (is_resampler()) resampler_flushed_sample_ = true;
         fifo_.resize(rem + (size_t)got * (size_t)bps);
         LONGLONG ts = conv_.next_ts >= 0 ? conv_.next_ts : 0;
         LONGLONG dur = ((LONGLONG)got * 10000000 + conv_.rate / 2) / conv_.rate;
@@ -995,19 +1001,36 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                         out_->GetUINT64(MF_MT_FRAME_SIZE, &ofs) >= 0 && ifs == ofs &&
                         (uint64_t)conv_.w * (uint64_t)bpp <= 0x10000000ull &&
                         (uint64_t)conv_.w * (uint64_t)bpp * (uint64_t)conv_.h <= 0x40000000ull) {
-                        DWORD need = (DWORD)(conv_.w * bpp) * (DWORD)conv_.h;
+                        DWORD row_bytes = (DWORD)(conv_.w * bpp);
+                        DWORD need = row_bytes * (DWORD)conv_.h;
                         IMFMediaBuffer_ *ib = nullptr, *ob = nullptr;
+                        IMF2DBuffer_ *ib2 = nullptr;
                         IMFSample_ *ns = nullptr;
                         HRESULT hr = raw_->ConvertToContiguousBuffer(&ib);
                         if (hr >= 0 && ib) {
-                            BYTE *sp = nullptr; DWORD slen = 0, smax = 0;
-                            if (ib->Lock(&sp, &smax, &slen) >= 0 && sp) {
-                                DWORD avail = slen ? slen : smax;
-                                if (avail < need) hr = E_INVALIDARG;
-                                else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
+                            drop.push_back(ib);
+                            BYTE *sp = nullptr; LONG spitch = 0;
+                            bool use_2d = false;
+                            if (ib->QueryInterface(IID_IMF2DBuffer, (void **)&ib2) >= 0 && ib2) {
+                                drop.push_back(ib2);
+                                if (ib2->Lock2D(&sp, &spitch) >= 0) use_2d = true;
+                            }
+                            if (use_2d) {
+                                int64_t abs_sp = spitch >= 0 ? (int64_t)spitch : -(int64_t)spitch;
+                                DWORD bcap = 0;
+                                if (ib->GetMaxLength(&bcap) < 0 || !bcap) ib2->GetContiguousLength(&bcap);
+                                uint64_t need2d = (uint64_t)abs_sp * (uint64_t)conv_.h;
+                                uint64_t span = (uint64_t)(conv_.h - 1) * (uint64_t)abs_sp + (uint64_t)row_bytes;
+                                const BYTE *lo = (!sp || spitch >= 0) ? sp : (sp + (ptrdiff_t)(conv_.h - 1) * spitch);
+                                if (!sp || spitch == 0 || abs_sp < (int64_t)row_bytes || need2d > 0x40000000ull ||
+                                    (bcap && need2d > bcap) || span > 0x40000000ull || !tt_mem_readable(lo, (size_t)span)) {
+                                    hr = E_INVALIDARG;
+                                } else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
+                                    drop.push_back(ob);
                                     BYTE *dp = nullptr;
                                     if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
-                                        memcpy(dp, sp, need);
+                                        for (int y = 0; y < conv_.h; ++y)
+                                            memcpy(dp + (size_t)y * row_bytes, sp + (ptrdiff_t)y * spitch, row_bytes);
                                         ob->Unlock();
                                         ob->SetCurrentLength(need);
                                         ns->AddBuffer(ob);
@@ -1018,13 +1041,34 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                                         ns = nullptr;
                                     } else hr = E_FAIL;
                                 }
-                                ib->Unlock();
-                            } else hr = E_FAIL;
-                            ib->Release();
+                                ib2->Unlock2D();
+                            } else {
+                                DWORD slen = 0, smax = 0;
+                                if (ib->Lock(&sp, &smax, &slen) >= 0 && sp) {
+                                    DWORD avail = slen ? slen : smax;
+                                    if (avail < need || !tt_mem_readable(sp, need)) hr = E_INVALIDARG;
+                                    else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
+                                        drop.push_back(ob);
+                                        BYTE *dp = nullptr;
+                                        if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
+                                            memcpy(dp, sp, need);
+                                            ob->Unlock();
+                                            ob->SetCurrentLength(need);
+                                            ns->AddBuffer(ob);
+                                            ns->SetSampleTime(ts);
+                                            LONGLONG dur = 0;
+                                            if (raw_->GetSampleDuration(&dur) >= 0) ns->SetSampleDuration(dur);
+                                            *out = ns;
+                                            ns = nullptr;
+                                        } else hr = E_FAIL;
+                                    }
+                                    ib->Unlock();
+                                } else hr = E_FAIL;
+                            }
                         }
-                        if (ob) ob->Release();
-                        if (ns) ns->Release();
-                        raw_->Release(); raw_ = nullptr;
+                        if (ns) drop.push_back(ns);
+                        drop.push_back(raw_);
+                        raw_ = nullptr;
                         draining_ = false;
                         return hr;
                     }
@@ -2417,7 +2461,9 @@ public:
                                 int bpp = (conv_pix == AV_PIX_FMT_BGRA || conv_pix == AV_PIX_FMT_RGBA || conv_pix == AV_PIX_FMT_0RGB || conv_pix == AV_PIX_FMT_BGR0) ? 4
                                         : (conv_pix == AV_PIX_FMT_BGR24 || conv_pix == AV_PIX_FMT_RGB24) ? 3
                                         : (conv_pix == AV_PIX_FMT_RGB565LE || conv_pix == AV_PIX_FMT_RGB555LE || conv_pix == AV_PIX_FMT_YUYV422 || conv_pix == AV_PIX_FMT_UYVY422) ? 2 : 0;
-                                if (bpp > 0 && conv_w > 0 && conv_h > 0 && (uint64_t)conv_w * (uint64_t)bpp * (uint64_t)conv_h <= slen) {
+                                if (bpp > 0 && conv_w > 0 && conv_h > 0 &&
+                                    (uint64_t)conv_w * (uint64_t)bpp <= 0x10000000ull &&
+                                    (uint64_t)conv_w * (uint64_t)bpp * (uint64_t)conv_h <= slen) {
                                     splanes[0] = sp;
                                     slines[0] = conv_w * bpp;
                                 }

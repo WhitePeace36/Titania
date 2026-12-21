@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <math.h>
 
 static int g_pass = 0, g_fail = 0;
@@ -94,6 +95,22 @@ typedef struct {
 } SPEVENTSOURCEINFO_t;
 
 typedef struct {
+    ULONG ulCurrentStream;
+    ULONG ulLastStreamQueued;
+    HRESULT hrLastResult;
+    DWORD dwRunningState;
+    ULONG ulInputWordPos;
+    ULONG ulInputWordLen;
+    ULONG ulInputSentPos;
+    ULONG ulInputSentLen;
+    LONG lBookmarkId;
+    USHORT PhonemeId;
+    DWORD VisemeId;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+} SPVOICESTATUS_t;
+
+typedef struct {
     SPAUDIOSTATUS_t AudioStatus;
     ULONGLONG ullRecognitionStreamPos;
     ULONG ulStreamNumber;
@@ -171,6 +188,10 @@ typedef struct {
     HRESULT (WINAPI *Pause)(void *);
     HRESULT (WINAPI *Resume)(void *);
     HRESULT (WINAPI *SetVoice)(void *, void *);
+    HRESULT (WINAPI *GetVoice)(void *, void **);
+    HRESULT (WINAPI *Speak)(void *, const WCHAR *, DWORD, ULONG *);
+    HRESULT (WINAPI *SpeakStream)(void *, IStream *, DWORD, ULONG *);
+    HRESULT (WINAPI *GetStatus)(void *, SPVOICESTATUS_t *, WCHAR **);
 } ISpVoice_v;
 typedef struct { const ISpVoice_v *vt; } ISpVoice_t;
 
@@ -222,6 +243,22 @@ typedef struct {
     HRESULT (WINAPI *SetObject)(void *, const GUID *, IUnknown *);
 } ISpResMgr_v;
 typedef struct { const ISpResMgr_v *vt; } ISpResMgr_t;
+
+/* Fake IUnknown whose QI returns a broken COM pointer to verify SetInput probing */
+typedef struct {
+    const IUnknownVtbl *vt;
+    void *bad_target;
+} BadQiUnk_t;
+static HRESULT WINAPI bad_qi_fn(IUnknown *self, REFIID riid, void **ppv)
+{
+    BadQiUnk_t *b = (BadQiUnk_t *)self;
+    if (IsEqualGUID(riid, &kIID_IUnknown)) { *ppv = self; return S_OK; }
+    *ppv = b->bad_target;
+    return S_OK;
+}
+static ULONG WINAPI bad_addref_fn(IUnknown *self) { (void)self; return 2; }
+static ULONG WINAPI bad_rel_fn(IUnknown *self) { (void)self; return 1; }
+static const IUnknownVtbl kBadQiUnkVt = { bad_qi_fn, bad_addref_fn, bad_rel_fn };
 
 static void test_sapi_abi_and_hardening(void)
 {
@@ -307,11 +344,33 @@ static void test_sapi_abi_and_hardening(void)
 
         ISpVoice_t *voice = NULL;
         if (CoCreateInstance(&kCLSID_SpVoice, NULL, CLSCTX_INPROC_SERVER, &kIID_ISpVoice, (void **)&voice) == S_OK && voice) {
+            CHECK(voice->vt->SetInterest(voice, 0x1122334455667788ULL, 0x8877665544332211ULL) == S_OK,
+                  "SpVoice::SetInterest");
+            SPEVENTSOURCEINFO_t vei;
+            memset(&vei, 0x55, sizeof(vei));
+            CHECK(voice->vt->GetInfo(voice, &vei) == S_OK &&
+                  vei.ullEventInterest == 0x1122334455667788ULL &&
+                  vei.ullQueuedInterest == 0x8877665544332211ULL &&
+                  vei.ulCount == 0,
+                  "SpVoice::GetInfo does not deadlock and returns expected interests");
+            SPVOICESTATUS_t vst;
+            memset(&vst, 0xCC, sizeof(vst));
+            CHECK(voice->vt->GetStatus(voice, &vst, NULL) == S_OK &&
+                  vst.dwRunningState == 1 && vst.ulCurrentStream == 0,
+                  "SpVoice::GetStatus returns SPRS_DONE (state=%lu cur=%lu)",
+                  (unsigned long)vst.dwRunningState, (unsigned long)vst.ulCurrentStream);
             CHECK(voice->vt->SetOutput(voice, (IUnknown *)null_obj, FALSE) == E_INVALIDARG,
                   "SpVoice::SetOutput rejects NULL-slot vtable");
             CHECK(voice->vt->SetVoice(voice, trunc_obj) == E_INVALIDARG,
                   "SpVoice::SetVoice rejects truncated <19-slot vtable");
             voice->vt->Release(voice);
+        }
+        ISpRecognizer_t *reco2 = NULL;
+        if (CoCreateInstance(&kCLSID_SpSharedRecognizer, NULL, CLSCTX_INPROC_SERVER, &kIID_ISpRecognizer, (void **)&reco2) == S_OK && reco2) {
+            BadQiUnk_t bad_unk = { &kBadQiUnkVt, null_obj };
+            CHECK(reco2->vt->SetInput(reco2, (IUnknown *)&bad_unk, FALSE) == E_INVALIDARG,
+                  "SpSharedRecognizer::SetInput rejects bad QI target vtable");
+            reco2->vt->Release(reco2);
         }
         ISpResMgr_t *rm = NULL;
         if (CoCreateInstance(&kCLSID_SpResourceManager, NULL, CLSCTX_INPROC_SERVER, &kIID_ISpResourceManager, (void **)&rm) == S_OK && rm) {
@@ -383,8 +442,71 @@ typedef struct {
     ULONG   (WINAPI *Release)(void *);
     HRESULT (WINAPI *Lock2D)(void *, BYTE **, LONG *);
     HRESULT (WINAPI *Unlock2D)(void *);
+    HRESULT (WINAPI *GetScanline0AndPitch)(void *, BYTE **, LONG *);
+    HRESULT (WINAPI *IsContiguousFormat)(void *, BOOL *);
+    HRESULT (WINAPI *GetContiguousLength)(void *, DWORD *);
+    HRESULT (WINAPI *ContiguousCopyTo)(void *, BYTE *, DWORD);
+    HRESULT (WINAPI *ContiguousCopyFrom)(void *, const BYTE *, DWORD);
 } IMF2DBuffer_v;
 typedef struct { const IMF2DBuffer_v *vt; } IMF2DBuffer_t;
+
+static const GUID kIID_IMFMediaBuffer = {0x045fa593,0x8799,0x42b8,{0xbc,0x8d,0x89,0x68,0xc6,0x45,0x35,0x07}};
+
+typedef struct {
+    const IMFMediaBuffer_v *vt;
+    const IMF2DBuffer_v *vt2d;
+    LONG ref;
+    BYTE data[16 * 128];
+} Padded2DBuf_t;
+
+static HRESULT WINAPI pad1d_qi(void *self, const GUID *riid, void **ppv)
+{
+    Padded2DBuf_t *b = (Padded2DBuf_t *)self;
+    if (IsEqualGUID(riid, &kIID_IUnknown) || IsEqualGUID(riid, &kIID_IMFMediaBuffer)) {
+        b->ref++; *ppv = &b->vt; return S_OK;
+    }
+    if (IsEqualGUID(riid, &kIID_IMF2DBuffer)) {
+        b->ref++; *ppv = &b->vt2d; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI pad1d_addref(void *self) { return (ULONG)++((Padded2DBuf_t *)self)->ref; }
+static ULONG WINAPI pad1d_rel(void *self) { return (ULONG)--((Padded2DBuf_t *)self)->ref; }
+static HRESULT WINAPI pad1d_lock(void *self, BYTE **p, DWORD *maxl, DWORD *curl)
+{
+    Padded2DBuf_t *b = (Padded2DBuf_t *)self;
+    if (p) *p = b->data;
+    if (maxl) *maxl = sizeof(b->data);
+    if (curl) *curl = sizeof(b->data);
+    return S_OK;
+}
+static HRESULT WINAPI pad1d_unlock(void *self) { (void)self; return S_OK; }
+static HRESULT WINAPI pad1d_getlen(void *self, DWORD *l) { *l = sizeof(((Padded2DBuf_t *)self)->data); return S_OK; }
+static HRESULT WINAPI pad1d_setlen(void *self, DWORD l) { (void)self; (void)l; return S_OK; }
+static HRESULT WINAPI pad1d_getmax(void *self, DWORD *l) { *l = sizeof(((Padded2DBuf_t *)self)->data); return S_OK; }
+static const IMFMediaBuffer_v kPad1DVt = {
+    pad1d_qi, pad1d_addref, pad1d_rel, pad1d_lock, pad1d_unlock, pad1d_getlen, pad1d_setlen, pad1d_getmax
+};
+
+static Padded2DBuf_t *pad2d_owner(void *self) { return (Padded2DBuf_t *)((BYTE *)self - offsetof(Padded2DBuf_t, vt2d)); }
+static HRESULT WINAPI pad2d_qi(void *self, const GUID *riid, void **ppv) { return pad1d_qi(pad2d_owner(self), riid, ppv); }
+static ULONG WINAPI pad2d_addref(void *self) { return pad1d_addref(pad2d_owner(self)); }
+static ULONG WINAPI pad2d_rel(void *self) { return pad1d_rel(pad2d_owner(self)); }
+static HRESULT WINAPI pad2d_lock2d(void *self, BYTE **s0, LONG *pitch)
+{
+    Padded2DBuf_t *b = pad2d_owner(self);
+    *s0 = b->data; *pitch = 128; return S_OK;
+}
+static HRESULT WINAPI pad2d_unlock2d(void *self) { (void)self; return S_OK; }
+static HRESULT WINAPI pad2d_getsp(void *self, BYTE **s0, LONG *pitch) { return pad2d_lock2d(self, s0, pitch); }
+static HRESULT WINAPI pad2d_iscontig(void *self, BOOL *c) { (void)self; *c = FALSE; return S_OK; }
+static HRESULT WINAPI pad2d_contiglen(void *self, DWORD *l) { (void)self; *l = 16 * 64; return S_OK; }
+static HRESULT WINAPI pad2d_copyto(void *self, BYTE *d, DWORD cb) { (void)self; (void)d; (void)cb; return E_NOTIMPL; }
+static HRESULT WINAPI pad2d_copyfrom(void *self, const BYTE *s, DWORD cb) { (void)self; (void)s; (void)cb; return E_NOTIMPL; }
+static const IMF2DBuffer_v kPad2DVt = {
+    pad2d_qi, pad2d_addref, pad2d_rel, pad2d_lock2d, pad2d_unlock2d,
+    pad2d_getsp, pad2d_iscontig, pad2d_contiglen, pad2d_copyto, pad2d_copyfrom
+};
 
 typedef struct {
     IMFAttributes_v a;
@@ -461,7 +583,7 @@ static void test_mf_resampler_and_videoproc(void)
     typedef HRESULT (WINAPI *fn_create_mt)(void **);
     typedef HRESULT (WINAPI *fn_create_sample)(void **);
     typedef HRESULT (WINAPI *fn_create_buf)(DWORD, void **);
-    typedef HRESULT (WINAPI *fn_buf_from_mt)(void *, DWORD, DWORD, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_buf_from_mt)(DWORD, DWORD, DWORD, BOOL, void **);
     fn_startup pStartup = (fn_startup)GetProcAddress(hplat, "MFStartup");
     fn_shutdown pShutdown = (fn_shutdown)GetProcAddress(hplat, "MFShutdown");
     fn_create_mt pCreateMT = (fn_create_mt)GetProcAddress(hplat, "MFCreateMediaType");
@@ -489,8 +611,8 @@ static void test_mf_resampler_and_videoproc(void)
                   "VideoProcMFT SetInput/OutputType");
             IMFMediaBuffer_t *ib = NULL, *ob = NULL;
             IMFSample_t *is = NULL, *os = NULL;
-            pBufFromMT((void *)16, 16, 0x16, 0, (void **)&ib);
-            pBufFromMT((void *)16, 16, 0x16, 0, (void **)&ob);
+            pBufFromMT(16, 16, 0x16, FALSE, (void **)&ib);
+            pBufFromMT(16, 16, 0x16, FALSE, (void **)&ob);
             pCreateSample((void **)&is);
             pCreateSample((void **)&os);
             if (!ib) pCreateBuf(16 * 16 * 4, (void **)&ib);
@@ -529,6 +651,46 @@ static void test_mf_resampler_and_videoproc(void)
             if (os) os->vt->a.Release(os);
             if (ib) ib->vt->Release(ib);
             if (ob) ob->vt->Release(ob);
+
+            /* Padded non-packed IMF2DBuffer (stride 128 > row_bytes 64): verify row-by-row copy with zero padding bleed */
+            omt->vt->DeleteItem(omt, &kMF_MT_MIN_DISP_APERTURE);
+            CHECK(vp->vt->SetOutputType(vp, 0, omt, 0) == S_OK, "VideoProcMFT SetOutputType full-frame");
+            Padded2DBuf_t pad;
+            pad.vt = &kPad1DVt; pad.vt2d = &kPad2DVt; pad.ref = 1;
+            for (int y = 0; y < 16; y++) {
+                memset(pad.data + y * 128, 0x42, 64);
+                memset(pad.data + y * 128 + 64, 0x99, 64);
+            }
+            IMFSample_t *pis = NULL, *pos = NULL;
+            IMFMediaBuffer_t *pob = NULL;
+            pCreateSample((void **)&pis);
+            pCreateSample((void **)&pos);
+            pCreateBuf(16 * 16 * 4, (void **)&pob);
+            if (pis && pos && pob) {
+                BYTE *dp = NULL;
+                pob->vt->Lock(pob, &dp, NULL, NULL);
+                memset(dp, 0xCD, 16 * 16 * 4);
+                pob->vt->Unlock(pob);
+                pis->vt->AddBuffer(pis, (IMFMediaBuffer_t *)&pad);
+                pis->vt->SetSampleTime(pis, 10000000);
+                pis->vt->SetSampleDuration(pis, 10000000);
+                pos->vt->AddBuffer(pos, pob);
+                MFT_OUT_BUF_t obuf2 = { 0, pos, 0, NULL };
+                DWORD st2 = 0;
+                CHECK(vp->vt->ProcessInput(vp, 0, pis, 0) == S_OK &&
+                      vp->vt->ProcessOutput(vp, 0, 1, &obuf2, &st2) == S_OK,
+                      "VideoProcMFT padded IMF2DBuffer ProcessInput/Output");
+                DWORD curlen = 0;
+                pob->vt->Lock(pob, &dp, NULL, &curlen);
+                /* Check row 0 pixel 0 and row 1 pixel 0 (offset 64): must be 0x42, NOT 0x99 padding */
+                CHECK(curlen == 16 * 16 * 4 && dp[0] == 0x42 && dp[64] == 0x42 && dp[15 * 64 + 63] == 0x42,
+                      "VideoProcMFT padded 2D stride respected (len=%lu r0=0x%02x r1=0x%02x last=0x%02x)",
+                      (unsigned long)curlen, dp[0], dp[64], dp[15 * 64 + 63]);
+                pob->vt->Unlock(pob);
+            }
+            if (pis) pis->vt->a.Release(pis);
+            if (pos) pos->vt->a.Release(pos);
+            if (pob) pob->vt->Release(pob);
         }
         if (imt) imt->vt->Release(imt);
         if (omt) omt->vt->Release(omt);
@@ -631,6 +793,36 @@ static void test_mf_resampler_and_videoproc(void)
             CHECK(len11 == 252 && t11 == 10185486 && d11 == 14286 && st11 == 0x1000000u,
                   "Resampler sample 11 len=%lu t=%lld d=%lld st=0x%lx",
                   (unsigned long)len11, (long long)t11, (long long)d11, (unsigned long)st11);
+
+            /* Double-drain check: feed a second sample + DRAIN and confirm counters reset cleanly */
+            CHECK(rs->vt->ProcessInput(rs, 0, is, 0) == S_OK, "Resampler 2nd ProcessInput");
+            CHECK(rs->vt->ProcessMessage(rs, 1 /* MFT_MESSAGE_COMMAND_DRAIN */, 0) == S_OK, "Resampler 2nd DRAIN");
+            DWORD total_bytes2 = 0, count2 = 0;
+            for (;;) {
+                IMFMediaBuffer_t *ob = NULL;
+                IMFSample_t *os = NULL;
+                pCreateBuf(0x4000, (void **)&ob);
+                pCreateSample((void **)&os);
+                os->vt->AddBuffer(os, ob);
+                MFT_OUT_BUF_t obuf = { 0, os, 0, NULL };
+                DWORD st = 0;
+                hr = rs->vt->ProcessOutput(rs, 0, 1, &obuf, &st);
+                if (hr != S_OK) {
+                    os->vt->a.Release(os);
+                    ob->vt->Release(ob);
+                    break;
+                }
+                DWORD cur = 0;
+                os->vt->GetTotalLength(os, &cur);
+                total_bytes2 += cur;
+                count2++;
+                os->vt->a.Release(os);
+                ob->vt->Release(ob);
+                if (count2 > 20) break;
+            }
+            CHECK(count2 == 12 && total_bytes2 == 179924,
+                  "Resampler 2nd drain count=%lu bytes=%lu (expect 12 / 179924)",
+                  (unsigned long)count2, (unsigned long)total_bytes2);
 
             is->vt->a.Release(is);
             ib->vt->Release(ib);
