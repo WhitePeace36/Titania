@@ -40,6 +40,7 @@
 #include <array>
 #include <atomic>
 #include <new>
+#include <unordered_set>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -2815,10 +2816,61 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         }
     };
 
+    static pthread_mutex_t &live_lock()
+    {
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        return m;
+    }
+    static std::unordered_set<void *> &live_set()
+    {
+        static std::unordered_set<void *> s;
+        return s;
+    }
+
+    LONG live_refs_ = 1;
     std::shared_ptr<MsTaskRecord> rec_;
     PersistFileTearOff pf_{ this };
-    explicit MsTaskImpl(std::shared_ptr<MsTaskRecord> r) : rec_(std::move(r)) { mstask_dll_refs++; }
-    ~MsTaskImpl() { mstask_dll_refs--; }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static MsTaskImpl *try_acquire(IScheduledWorkItem_ *item)
+    {
+        if (!item) return nullptr;
+        tt::ScopedLock l(live_lock());
+        auto &s = live_set();
+        if (s.find(static_cast<void *>(item)) == s.end()) return nullptr;
+        auto *ti = static_cast<MsTaskImpl *>(item);
+        return ti->try_addref() ? ti : nullptr;
+    }
+
+    explicit MsTaskImpl(std::shared_ptr<MsTaskRecord> r) : rec_(std::move(r))
+    {
+        mstask_dll_refs++;
+        tt::ScopedLock l(live_lock());
+        live_set().insert(static_cast<void *>(static_cast<IScheduledWorkItem_ *>(this)));
+    }
+    ~MsTaskImpl()
+    {
+        {
+            tt::ScopedLock l(live_lock());
+            live_set().erase(static_cast<void *>(static_cast<IScheduledWorkItem_ *>(this)));
+        }
+        mstask_dll_refs--;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3267,11 +3319,9 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     HRESULT WINAPI AddWorkItem(const WCHAR *name, IScheduledWorkItem_ *item) override
     {
         u16str w;
-        if (!probe_wstr(name, w) || !mstask_valid_name(w) || !item) return E_INVALIDARG;
-        void *raw = nullptr;
-        if (failed_hr(item->QueryInterface(IID_TT_MsTaskInternal_, &raw)) || !raw)
-            return E_INVALIDARG;
-        auto *ti = static_cast<MsTaskImpl *>(raw);
+        if (!probe_wstr(name, w) || !mstask_valid_name(w) || !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
+        MsTaskImpl *ti = MsTaskImpl::try_acquire(item);
+        if (!ti) return E_INVALIDARG;
         std::shared_ptr<MsTaskRecord> rec = ti->rec_;
         ti->Release();
         u16str key = mstask_canonical_name(w);

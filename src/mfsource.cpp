@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include <deque>
 #include <new>
+#include <unordered_set>
 #include "istream.h"
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -211,22 +212,33 @@ class PresentationDescriptor final : public Attributes<PresentationDescriptor, I
     struct Entry { IMFStreamDescriptor_ *sd; bool selected; };
     std::vector<Entry> streams_;
 public:
-    PresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds) { for (DWORD i = 0; i < n; i++) { streams_.push_back({ sds[i], false }); sds[i]->AddRef(); } }
-    ~PresentationDescriptor() { for (auto &e : streams_) e.sd->Release(); }
+    PresentationDescriptor(DWORD n, IMFStreamDescriptor_ **sds)
+    {
+        for (DWORD i = 0; i < n; i++) {
+            streams_.push_back({ sds[i], false });
+            { tt::AppCall app; sds[i]->AddRef(); }
+        }
+    }
+    ~PresentationDescriptor()
+    {
+        for (auto &e : streams_) { tt::AppCall app; e.sd->Release(); }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFPresentationDescriptor }); }
-    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
+    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
     HRESULT WINAPI GetStreamDescriptorByIndex(DWORD i, BOOL *selected, IMFStreamDescriptor_ **out) override
     {
         if (!selected || !out || !tt_mem_writable(selected, sizeof(*selected)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        BOOL sel = FALSE;
         IMFStreamDescriptor_ *sd = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (i >= streams_.size()) return E_INVALIDARG;
-            *selected = streams_[i].selected;
+            sel = streams_[i].selected;
             sd = streams_[i].sd;   /* streams_ is immutable after construction */
         }
-        sd->AddRef();
+        { tt::AppCall app; sd->AddRef(); }
+        *selected = sel;
         *out = sd;
         return S_OK;
     }
@@ -235,12 +247,17 @@ public:
     HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        std::vector<Entry> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = streams_;
+        }
         std::vector<IMFStreamDescriptor_ *> sds;
-        for (auto &e : streams_) sds.push_back(e.sd);
+        sds.reserve(snap.size());
+        for (auto &e : snap) sds.push_back(e.sd);
         PresentationDescriptor *pd = new (std::nothrow) PresentationDescriptor((DWORD)sds.size(), sds.data());
         if (!pd) { *out = nullptr; return E_OUTOFMEMORY; }
-        for (size_t i = 0; i < streams_.size(); i++) pd->streams_[i].selected = streams_[i].selected;
+        for (size_t i = 0; i < snap.size(); i++) pd->streams_[i].selected = snap[i].selected;
         CopyAllItems(pd);
         *out = pd;
         return S_OK;
@@ -285,10 +302,49 @@ static WINAPI HRESULT tt_MFCreatePresentationDescriptor(DWORD n, IMFStreamDescri
 
 namespace {
 /* the result object of BeginRead/BeginWrite: the byte count */
+static pthread_mutex_t g_mfsrc_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_live_byte_counts;
+static std::unordered_set<void *> g_live_resolver_results;
+
 struct IByteCount : tt::IUnknown { ULONG n; };
 class ByteCount final : public tt::Com<ByteCount, IByteCount> {
+    LONG live_refs_ = 1;
 public:
-    explicit ByteCount(ULONG c) { n = c; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static ByteCount *try_acquire(tt::IUnknown *unk)
+    {
+        if (!unk) return nullptr;
+        tt::ScopedLock l(g_mfsrc_live_lock);
+        if (g_live_byte_counts.find(static_cast<void *>(unk)) == g_live_byte_counts.end()) return nullptr;
+        auto *bc = static_cast<ByteCount *>(static_cast<IByteCount *>(unk));
+        return bc->try_addref() ? bc : nullptr;
+    }
+    explicit ByteCount(ULONG c)
+    {
+        n = c;
+        tt::ScopedLock l(g_mfsrc_live_lock);
+        g_live_byte_counts.insert(static_cast<void *>(static_cast<IByteCount *>(this)));
+    }
+    ~ByteCount()
+    {
+        tt::ScopedLock l(g_mfsrc_live_lock);
+        g_live_byte_counts.erase(static_cast<void *>(static_cast<IByteCount *>(this)));
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtByteCount }); }
 };
 HRESULT end_count(IMFAsyncResult_ *r, ULONG *n)
@@ -299,15 +355,10 @@ HRESULT end_count(IMFAsyncResult_ *r, ULONG *n)
     tt::IUnknown *o = nullptr;
     HRESULT ghr;
     { tt::AppCall app; ghr = r->GetObject(&o); }
-    if (ghr < 0 || !tt_probe_com_iface(o, 3, true)) return E_INVALIDARG;
-    IByteCount *c = nullptr;
-    HRESULT hr;
-    {
-        tt::AppCall app;
-        hr = o->QueryInterface(IID_TtByteCount, (void **)&c);
-        o->Release();
-    }
-    if (hr < 0 || !c) return E_INVALIDARG;
+    if (ghr < 0 || !o) return E_INVALIDARG;
+    ByteCount *c = ByteCount::try_acquire(o);
+    if (tt_probe_com_iface(o, 3, true)) { tt::AppCall app; o->Release(); }
+    if (!c) return E_INVALIDARG;
     *n = c->n;
     c->Release();
     tt::AppCall app;
@@ -2548,9 +2599,46 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
 
 struct IResolverResult : tt::IUnknown { DWORD type; tt::IUnknown *object; bool cancelled; };
 class ResolverResult final : public tt::Com<ResolverResult, IResolverResult> {
+    LONG live_refs_ = 1;
 public:
-    ResolverResult() { type = OBJ_INVALID; object = nullptr; cancelled = false; }
-    ~ResolverResult() { if (object) object->Release(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static ResolverResult *try_acquire(tt::IUnknown *unk)
+    {
+        if (!unk) return nullptr;
+        tt::ScopedLock l(g_mfsrc_live_lock);
+        if (g_live_resolver_results.find(static_cast<void *>(unk)) == g_live_resolver_results.end()) return nullptr;
+        auto *rr = static_cast<ResolverResult *>(static_cast<IResolverResult *>(unk));
+        return rr->try_addref() ? rr : nullptr;
+    }
+    ResolverResult()
+    {
+        type = OBJ_INVALID; object = nullptr; cancelled = false;
+        tt::ScopedLock l(g_mfsrc_live_lock);
+        g_live_resolver_results.insert(static_cast<void *>(static_cast<IResolverResult *>(this)));
+    }
+    ~ResolverResult()
+    {
+        {
+            tt::ScopedLock l(g_mfsrc_live_lock);
+            g_live_resolver_results.erase(static_cast<void *>(static_cast<IResolverResult *>(this)));
+        }
+        if (object) { tt::AppCall app; object->Release(); }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtResolverResult }); }
 };
 
@@ -2688,15 +2776,11 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         tt::IUnknown *o = nullptr;
         HRESULT ghr;
         { tt::AppCall app; ghr = result->GetObject(&o); }
-        if (ghr < 0 || !tt_probe_com_iface(o, 3, true)) return E_INVALIDARG;
-        IResolverResult *r = nullptr;
+        if (ghr < 0 || !o) return E_INVALIDARG;
+        ResolverResult *r = ResolverResult::try_acquire(o);
+        if (tt_probe_com_iface(o, 3, true)) { tt::AppCall app; o->Release(); }
+        if (!r) return E_INVALIDARG;
         HRESULT hr;
-        {
-            tt::AppCall app;
-            hr = o->QueryInterface(IID_TtResolverResult, (void **)&r);
-            o->Release();
-        }
-        if (hr < 0 || !r) return E_INVALIDARG;
         { tt::AppCall app; hr = result->GetStatus(); }
         if (hr >= 0 && r->object) { *type = r->type; *out = r->object; r->object = nullptr; }
         r->Release();
@@ -2733,11 +2817,8 @@ public:
     HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) override
     {
         if (!cancel) return E_POINTER;
-        if (!tt_probe_com_iface(cancel, 3, true)) return E_INVALIDARG;
-        IResolverResult *r = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = cancel->QueryInterface(IID_TtResolverResult, (void **)&r); }
-        if (qhr < 0 || !r) return E_INVALIDARG;
+        ResolverResult *r = ResolverResult::try_acquire(cancel);
+        if (!r) return E_INVALIDARG;
         r->cancelled = true;
         r->Release();
         return S_OK;

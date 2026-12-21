@@ -72,6 +72,36 @@ static GenericObj g_null_qi_obj = { &g_null_qi_vt, 100 };
 static GenericVtbl g_hostile_qi_vt = { { (void *)ok_qi, (void *)ok_addref, (void *)ok_release } };
 static GenericObj g_hostile_qi_obj = { &g_hostile_qi_vt, 100 };
 
+/* Hostile COM wrapper whose QueryInterface returns a REAL live host COM object WITHOUT calling AddRef(). */
+typedef struct HostileForwardObj {
+    const GenericVtbl *vt;
+    LONG refs;
+    void *real_target;
+} HostileForwardObj;
+
+static HRESULT WINAPI hf_qi(void *self, const GUID *iid, void **out)
+{
+    (void)iid;
+    if (!out) return E_POINTER;
+    *out = ((HostileForwardObj *)self)->real_target;
+    return S_OK; /* Deliberately omits AddRef on real_target! */
+}
+static HRESULT WINAPI hf_asm_getprop(void *self, DWORD id, void *pv, DWORD *pcb)
+{
+    (void)self; (void)id; (void)pv;
+    if (!pcb) return E_INVALIDARG;
+    *pcb = 0;
+    return S_OK;
+}
+static GenericVtbl g_hf_vt = { { (void *)hf_qi, (void *)ok_addref, (void *)ok_release, NULL, (void *)hf_asm_getprop } };
+
+static ULONG refcount_of(void *unk)
+{
+    IUnknown *u = (IUnknown *)unk;
+    u->lpVtbl->AddRef(u);
+    return u->lpVtbl->Release(u);
+}
+
 /* ---- 1. Fusion: QI type confusion, ClearDownloadCache symlink, off-lock out-ptrs ---- */
 typedef struct IAssemblyName_t IAssemblyName_t;
 typedef struct IAssemblyNameVtbl_t {
@@ -182,7 +212,20 @@ static void test_fusion(void *ro_page)
     if (real_name) {
         hr = real_name->vt->IsEqual(real_name, (IAssemblyName_t *)&hostile, 0x01 /* ASM_CMPF_NAME */);
         CHECK(hr == S_OK, "IsEqual with hostile QI-all-S_OK IAssemblyName succeeds without type confusion (hr=0x%08lx)", (unsigned long)hr);
-        CHECK(hostile.qi_calls >= 1 && hostile.refs == 1, "hostile QI called (%lu) and refcount balanced (%ld)", (unsigned long)hostile.qi_calls, (long)hostile.refs);
+        CHECK(hostile.refs == 1, "hostile refcount balanced (%ld)", (long)hostile.refs);
+
+        /* 1a2. Hostile QI returning a REAL live IAssemblyName without AddRef() must not UAF/decrement its refcount */
+        IAssemblyName_t *real_victim = NULL;
+        CHECK(pCANO(&real_victim, L"VictimAsm", 2, NULL) == S_OK && real_victim != NULL, "CreateAssemblyNameObject(VictimAsm)");
+        if (real_victim) {
+            HostileForwardObj hf_asm = { &g_hf_vt, 1, real_victim };
+            (void)real_name->vt->IsEqual(real_name, (IAssemblyName_t *)&hf_asm, 0x01);
+            CHECK(refcount_of(real_victim) == 1, "real IAssemblyName refcount unchanged (1) after hostile-forward QI");
+            WCHAR vbuf[64] = {0}; DWORD vcb = sizeof(vbuf);
+            CHECK(real_victim->vt->GetProperty(real_victim, 3, vbuf, &vcb) == S_OK && wcscmp(vbuf, L"VictimAsm") == 0,
+                  "real IAssemblyName still alive and valid after hostile-forward QI");
+            real_victim->vt->Release(real_victim);
+        }
 
         /* 1b. Off-lock unwritable out-pointers on AssemblyName::GetProperty */
         DWORD cb = 64;
@@ -450,6 +493,13 @@ static void test_p2_inst_ext(void *ro_page)
             CHECK(task->vt->GetMaxRunTime(task, (DWORD *)ro_page) == E_INVALIDARG, "ITask::GetMaxRunTime(ro)");
             WORD cnt = 0;
             CHECK(task->vt->GetTriggerCount(task, &cnt) == S_OK && cnt == 1, "ITask::GetTriggerCount(valid) == 1");
+            /* Finding 2 pin: AddWorkItem rejects hostile QI and hostile-forward real ITask without decrementing refcount */
+            CHECK(sched->vt->AddWorkItem(sched, L"HostileTaskA", &g_hostile_qi_obj) == E_INVALIDARG,
+                  "ITaskScheduler::AddWorkItem(hostile QI) == E_INVALIDARG");
+            HostileForwardObj hf_task = { &g_hf_vt, 1, task };
+            CHECK(sched->vt->AddWorkItem(sched, L"HostileTaskB", &hf_task) == E_INVALIDARG,
+                  "ITaskScheduler::AddWorkItem(hostile-forward real ITask) == E_INVALIDARG");
+            CHECK(refcount_of(task) == 1, "real ITask refcount unchanged (1) after hostile-forward AddWorkItem");
             task->vt->Release(task);
         }
         sched->vt->Release(sched);
@@ -548,8 +598,37 @@ static void test_combase(void *noaccess_page)
     if (pRegSurr) CHECK(pRegSurr(&unread_fn_obj) == E_INVALIDARG, "InternalCoRegisterSurrogatedObject(unreadable fn)");
     if (pRegDisc) CHECK(pRegDisc(&kIID_IUnknown, 0, &unread_fn_obj, (void *)ok_qi, NULL, &cookie) == E_INVALIDARG, "InternalCoRegisterDisconnectCallback(unreadable fn)");
     if (pAggRel) CHECK(pAggRel(&unread_fn_obj) == 0, "InternalCAggIdRelease(unreadable fn) == 0");
-    if (pAggSetH) CHECK(pAggSetH(&g_hostile_qi_obj, NULL) == E_INVALIDARG, "InternalCAggIdSetHandler(hostile QI) rejected without type confusion");
-    if (pStdUpd) CHECK(pStdUpd(&g_hostile_qi_obj, 1) == E_INVALIDARG, "InternalCStdIdentityUpdateFlags(hostile QI) rejected without type confusion");
+    typedef HRESULT (WINAPI *fn_create_stdid)(void *, DWORD, void *, DWORD, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_create_aggid)(const GUID *, DWORD, void *, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_deactivate)(void *, void **);
+    fn_create_stdid pCreateStdId = (fn_create_stdid)GetProcAddress(h, "InternalCreateIdentityHandler");
+    fn_create_aggid pCreateAggId = (fn_create_aggid)GetProcAddress(h, "InternalCreateCAggId");
+    fn_deactivate pDeact = (fn_deactivate)GetProcAddress(h, "CoDeactivateObject");
+
+    if (pAggSetH) {
+        CHECK(pAggSetH(&g_hostile_qi_obj, NULL) == E_INVALIDARG, "InternalCAggIdSetHandler(hostile QI) rejected without type confusion");
+        if (pCreateAggId) {
+            void *real_agg = NULL;
+            if (pCreateAggId(&kCLSID_CTask, 0, NULL, &kIID_IUnknown, &real_agg) == S_OK && real_agg) {
+                HostileForwardObj hf_agg = { &g_hf_vt, 1, real_agg };
+                CHECK(pAggSetH(&hf_agg, NULL) == E_INVALIDARG, "InternalCAggIdSetHandler(hostile-forward real AggId) rejected");
+                CHECK(refcount_of(real_agg) == 1, "real AggIdHandler refcount unchanged (1) after hostile-forward QI");
+                ((IUnknown *)real_agg)->lpVtbl->Release((IUnknown *)real_agg);
+            }
+        }
+    }
+    if (pStdUpd) {
+        CHECK(pStdUpd(&g_hostile_qi_obj, 1) == E_INVALIDARG, "InternalCStdIdentityUpdateFlags(hostile QI) rejected without type confusion");
+        if (pCreateStdId) {
+            void *real_std = NULL;
+            if (pCreateStdId(NULL, 0, NULL, 0, &kIID_IUnknown, &real_std) == S_OK && real_std) {
+                HostileForwardObj hf_std = { &g_hf_vt, 1, real_std };
+                CHECK(pStdUpd(&hf_std, 1) == E_INVALIDARG, "InternalCStdIdentityUpdateFlags(hostile-forward real StdId) rejected");
+                CHECK(refcount_of(real_std) == 1, "real StdIdentityHandler refcount unchanged (1) after hostile-forward QI");
+                ((IUnknown *)real_std)->lpVtbl->Release((IUnknown *)real_std);
+            }
+        }
+    }
 
     fn_set_cancel pSetCancel = (fn_set_cancel)GetProcAddress(h, "CoSetCancelObject");
     fn_push_sd pPushSD = (fn_push_sd)GetProcAddress(h, "CoPushServiceDomain");
@@ -566,6 +645,16 @@ static void test_combase(void *noaccess_page)
     if (pReact) {
         CHECK(pReact(&unread_fn_obj, &g_hostile_qi_obj) == E_INVALIDARG, "CoReactivateObject(unreadable fn)");
         CHECK(pReact(&g_hostile_qi_obj, &g_hostile_qi_obj) == E_INVALIDARG, "CoReactivateObject(hostile cookie QI)");
+        if (pDeact) {
+            void *real_cookie = NULL;
+            if (pDeact(&g_hostile_qi_obj, &real_cookie) == S_OK && real_cookie) {
+                HostileForwardObj hf_ck = { &g_hf_vt, 1, real_cookie };
+                CHECK(pReact(&g_hostile_qi_obj, &hf_ck) == E_INVALIDARG, "CoReactivateObject(hostile-forward real cookie) rejected");
+                CHECK(refcount_of(real_cookie) == 1, "real DeactivationCookie refcount unchanged (1)");
+                CHECK(pReact(&g_hostile_qi_obj, real_cookie) == S_OK, "real CoReactivateObject still succeeds");
+                ((IUnknown *)real_cookie)->lpVtbl->Release((IUnknown *)real_cookie);
+            }
+        }
     }
 }
 
@@ -621,8 +710,64 @@ typedef struct IMFTopologyVtbl_t {
     void *attrs[33];
     HRESULT (WINAPI *GetTopologyID)(IMFTopology_t *, ULONGLONG *);
     HRESULT (WINAPI *AddNode)(IMFTopology_t *, void *);
+    HRESULT (WINAPI *RemoveNode)(IMFTopology_t *, void *);
+    HRESULT (WINAPI *GetNodeCount)(IMFTopology_t *, WORD *);
+    HRESULT (WINAPI *GetNode)(IMFTopology_t *, WORD, void **);
+    HRESULT (WINAPI *Clear)(IMFTopology_t *);
+    HRESULT (WINAPI *CloneFrom)(IMFTopology_t *, void *);
 } IMFTopologyVtbl_t;
 struct IMFTopology_t { const IMFTopologyVtbl_t *vt; };
+
+typedef struct IMFTopologyNode_t IMFTopologyNode_t;
+typedef struct IMFTopologyNodeVtbl_t {
+    HRESULT (WINAPI *QueryInterface)(IMFTopologyNode_t *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(IMFTopologyNode_t *);
+    ULONG   (WINAPI *Release)(IMFTopologyNode_t *);
+    void *attrs_rest[24];
+    HRESULT (WINAPI *SetUnknown)(IMFTopologyNode_t *, const GUID *, void *);
+    void *attrs_tail[5];
+    HRESULT (WINAPI *SetObject)(IMFTopologyNode_t *, void *);
+    HRESULT (WINAPI *GetObject)(IMFTopologyNode_t *, void **);
+    HRESULT (WINAPI *GetNodeType)(IMFTopologyNode_t *, DWORD *);
+    void *node_mid[4];
+    HRESULT (WINAPI *ConnectOutput)(IMFTopologyNode_t *, DWORD, void *, DWORD);
+} IMFTopologyNodeVtbl_t;
+struct IMFTopologyNode_t { const IMFTopologyNodeVtbl_t *vt; };
+
+typedef struct IMFPresentationDescriptor_t IMFPresentationDescriptor_t;
+typedef struct IMFPresentationDescriptorVtbl_t {
+    void *attrs[33];
+    HRESULT (WINAPI *GetStreamDescriptorCount)(IMFPresentationDescriptor_t *, DWORD *);
+    HRESULT (WINAPI *GetStreamDescriptorByIndex)(IMFPresentationDescriptor_t *, DWORD, BOOL *, void **);
+    HRESULT (WINAPI *SelectStream)(IMFPresentationDescriptor_t *, DWORD);
+    HRESULT (WINAPI *DeselectStream)(IMFPresentationDescriptor_t *, DWORD);
+    HRESULT (WINAPI *Clone)(IMFPresentationDescriptor_t *, IMFPresentationDescriptor_t **);
+} IMFPresentationDescriptorVtbl_t;
+struct IMFPresentationDescriptor_t { const IMFPresentationDescriptorVtbl_t *vt; };
+
+typedef struct IMFMediaSource_t IMFMediaSource_t;
+typedef struct IMFMediaSourceVtbl_t {
+    void *meg[7];
+    HRESULT (WINAPI *GetCharacteristics)(IMFMediaSource_t *, DWORD *);
+    HRESULT (WINAPI *CreatePresentationDescriptor)(IMFMediaSource_t *, IMFPresentationDescriptor_t **);
+    void *rest[3];
+    HRESULT (WINAPI *Shutdown)(IMFMediaSource_t *);
+} IMFMediaSourceVtbl_t;
+struct IMFMediaSource_t { const IMFMediaSourceVtbl_t *vt; };
+
+typedef struct IMFMediaSession_t IMFMediaSession_t;
+typedef struct IMFMediaSessionVtbl_t {
+    HRESULT (WINAPI *QueryInterface)(IMFMediaSession_t *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(IMFMediaSession_t *);
+    ULONG   (WINAPI *Release)(IMFMediaSession_t *);
+    HRESULT (WINAPI *GetEvent)(IMFMediaSession_t *, DWORD, void **);
+    void *meg_rest[3];
+    HRESULT (WINAPI *SetTopology)(IMFMediaSession_t *, DWORD, void *);
+    void *sess_mid[4];
+    HRESULT (WINAPI *Close)(IMFMediaSession_t *);
+    HRESULT (WINAPI *Shutdown)(IMFMediaSession_t *);
+} IMFMediaSessionVtbl_t;
+struct IMFMediaSession_t { const IMFMediaSessionVtbl_t *vt; };
 
 typedef struct IMFQualityManager_t IMFQualityManager_t;
 typedef struct IMFQualityManagerVtbl_t {
@@ -634,7 +779,40 @@ typedef struct IMFQualityManagerVtbl_t {
 } IMFQualityManagerVtbl_t;
 struct IMFQualityManager_t { const IMFQualityManagerVtbl_t *vt; };
 
-static void test_mf(void *noaccess_page)
+static HRESULT WINAPI dummy_cb_params(void *s, DWORD *f, DWORD *q) { (void)s; (void)f; (void)q; return E_NOTIMPL; }
+static HRESULT WINAPI dummy_cb_invoke(void *s, void *r) { (void)s; (void)r; return S_OK; }
+static GenericVtbl g_dummy_cb_vt = { { (void *)ok_qi, (void *)ok_addref, (void *)ok_release, (void *)dummy_cb_params, (void *)dummy_cb_invoke } };
+static GenericObj g_dummy_cb_obj = { &g_dummy_cb_vt, 100 };
+
+/* Finding 3 pin: Partial IMFActivate with valid slot 33 (ActivateObject) and NULL slot 34 (ShutdownObject). */
+typedef struct PartialActivateObj {
+    const GenericVtbl *vt;
+    LONG refs;
+    void *real_sink;
+    DWORD activate_calls;
+} PartialActivateObj;
+
+static HRESULT WINAPI pa_qi(void *self, const GUID *iid, void **out)
+{
+    static const GUID kIID_IMFActivate = {0x7fee9e9a,0x4a89,0x47a6,{0x89,0x9c,0xb6,0xa5,0x3a,0x70,0xfb,0x67}};
+    if (!out) return E_POINTER;
+    if (memcmp(iid, &kIID_IUnknown, 16) == 0 || memcmp(iid, &kIID_IMFActivate, 16) == 0) {
+        *out = self;
+        InterlockedIncrement(&((PartialActivateObj *)self)->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT WINAPI pa_activate(void *self, const GUID *iid, void **out)
+{
+    PartialActivateObj *p = (PartialActivateObj *)self;
+    p->activate_calls++;
+    IUnknown *s = (IUnknown *)p->real_sink;
+    return s->lpVtbl->QueryInterface(s, iid, out);
+}
+
+static void test_mf(void *ro_page, void *noaccess_page)
 {
     HMODULE hplat = LoadLibraryA("mfplat.dll");
     HMODULE hmf   = LoadLibraryA("mf.dll");
@@ -658,14 +836,16 @@ static void test_mf(void *noaccess_page)
     typedef HRESULT (WINAPI *fn_reg_sh)(const WCHAR *, void *);
     typedef HRESULT (WINAPI *fn_reg_bsh)(const WCHAR *, const WCHAR *, void *);
     typedef HRESULT (WINAPI *fn_create_sr)(IMFSourceResolver_t **);
+    typedef HRESULT (WINAPI *fn_create_pd)(DWORD, void **, IMFPresentationDescriptor_t **);
 
-    fn_bs_on_s pBsOnS     = (fn_bs_on_s)GetProcAddress(hplat, "MFCreateMFByteStreamOnStream");
-    fn_bs_on_s pBsOnSEx   = (fn_bs_on_s)GetProcAddress(hplat, "MFCreateMFByteStreamOnStreamEx");
-    fn_s_on_bs_ex pSOnBs  = (fn_s_on_bs_ex)GetProcAddress(hplat, "MFCreateStreamOnMFByteStreamEx");
-    fn_bs_wrap pWrap      = (fn_bs_wrap)GetProcAddress(hplat, "MFCreateMFByteStreamWrapper");
-    fn_reg_sh pRegSH      = (fn_reg_sh)GetProcAddress(hplat, "MFRegisterLocalSchemeHandler");
-    fn_reg_bsh pRegBSH    = (fn_reg_bsh)GetProcAddress(hplat, "MFRegisterLocalByteStreamHandler");
+    fn_bs_on_s pBsOnS      = (fn_bs_on_s)GetProcAddress(hplat, "MFCreateMFByteStreamOnStream");
+    fn_bs_on_s pBsOnSEx    = (fn_bs_on_s)GetProcAddress(hplat, "MFCreateMFByteStreamOnStreamEx");
+    fn_s_on_bs_ex pSOnBs   = (fn_s_on_bs_ex)GetProcAddress(hplat, "MFCreateStreamOnMFByteStreamEx");
+    fn_bs_wrap pWrap       = (fn_bs_wrap)GetProcAddress(hplat, "MFCreateMFByteStreamWrapper");
+    fn_reg_sh pRegSH       = (fn_reg_sh)GetProcAddress(hplat, "MFRegisterLocalSchemeHandler");
+    fn_reg_bsh pRegBSH     = (fn_reg_bsh)GetProcAddress(hplat, "MFRegisterLocalByteStreamHandler");
     fn_create_sr pCreateSR = (fn_create_sr)GetProcAddress(hplat, "MFCreateSourceResolver");
+    fn_create_pd pCreatePD = (fn_create_pd)GetProcAddress(hplat, "MFCreatePresentationDescriptor");
 
     void *out = NULL;
     if (pBsOnS) {
@@ -687,6 +867,19 @@ static void test_mf(void *noaccess_page)
     if (pRegSH) CHECK(pRegSH(L"xtest:", &g_null_slot3_obj) == E_INVALIDARG, "MFRegisterLocalSchemeHandler(null slot33) == E_INVALIDARG");
     if (pRegBSH) CHECK(pRegBSH(L".xtest", NULL, &g_null_slot3_obj) == E_INVALIDARG, "MFRegisterLocalByteStreamHandler(null slot33) == E_INVALIDARG");
 
+    /* Finding 4 pin: PresentationDescriptor::Clone with unwritable out */
+    if (pCreatePD) {
+        IMFPresentationDescriptor_t *pd = NULL, *pd2 = NULL;
+        CHECK(pCreatePD(0, NULL, &pd) == S_OK && pd != NULL, "MFCreatePresentationDescriptor(0) ok");
+        if (pd) {
+            CHECK(pd->vt->Clone(pd, (IMFPresentationDescriptor_t **)ro_page) == E_POINTER,
+                  "PresentationDescriptor::Clone(ro_page) == E_POINTER");
+            CHECK(pd->vt->Clone(pd, &pd2) == S_OK && pd2 != NULL, "PresentationDescriptor::Clone(valid) == S_OK");
+            if (pd2) ((IUnknown *)pd2)->lpVtbl->Release((IUnknown *)pd2);
+            ((IUnknown *)pd)->lpVtbl->Release((IUnknown *)pd);
+        }
+    }
+
     if (pCreateSR) {
         IMFSourceResolver_t *sr = NULL;
         HRESULT hr = pCreateSR(&sr);
@@ -699,6 +892,9 @@ static void test_mf(void *noaccess_page)
                   "SourceResolver::BeginCreateObjectFromURL(null slot3 cb) == E_INVALIDARG");
             CHECK(sr->vt->CancelObjectCreation(sr, &bad_vtbl_obj) == E_INVALIDARG,
                   "SourceResolver::CancelObjectCreation(bad vtbl) == E_INVALIDARG");
+            /* Finding 2 pin: hostile QI passed to CancelObjectCreation */
+            CHECK(sr->vt->CancelObjectCreation(sr, &g_hostile_qi_obj) == E_INVALIDARG,
+                  "SourceResolver::CancelObjectCreation(hostile QI) == E_INVALIDARG");
             sr->vt->Release(sr);
         }
     }
@@ -709,17 +905,30 @@ static void test_mf(void *noaccess_page)
     typedef HRESULT (WINAPI *fn_reqpe)(void *);
     typedef HRESULT (WINAPI *fn_node_ct)(void *, DWORD, BOOL, void **);
     typedef HRESULT (WINAPI *fn_clk)(IMFPresentationClock_t **);
+    typedef HRESULT (WINAPI *fn_ts)(void **);
     typedef HRESULT (WINAPI *fn_topo)(IMFTopology_t **);
+    typedef HRESULT (WINAPI *fn_node)(DWORD, IMFTopologyNode_t **);
     typedef HRESULT (WINAPI *fn_qm)(IMFQualityManager_t **);
+    typedef HRESULT (WINAPI *fn_sess)(void *, IMFMediaSession_t **);
+    typedef HRESULT (WINAPI *fn_audsink)(void *, void **);
 
-    fn_getsvc pGetSvc   = (fn_getsvc)GetProcAddress(hmf, "MFGetService");
-    fn_shutobj pShutObj = (fn_shutobj)GetProcAddress(hmf, "MFShutdownObject");
-    fn_reqpe pReqPE     = (fn_reqpe)GetProcAddress(hmf, "MFRequireProtectedEnvironment");
-    fn_node_ct pNodeCT  = (fn_node_ct)GetProcAddress(hmf, "MFGetTopoNodeCurrentType");
-    fn_clk pCreateClk   = (fn_clk)GetProcAddress(hmf, "MFCreatePresentationClock");
-    fn_topo pCreateTopo = (fn_topo)GetProcAddress(hmf, "MFCreateTopology");
-    fn_qm pCreateQM     = (fn_qm)GetProcAddress(hmf, "MFCreateStandardQualityManager");
+    fn_getsvc pGetSvc     = (fn_getsvc)GetProcAddress(hmf, "MFGetService");
+    fn_shutobj pShutObj   = (fn_shutobj)GetProcAddress(hmf, "MFShutdownObject");
+    fn_reqpe pReqPE       = (fn_reqpe)GetProcAddress(hmf, "MFRequireProtectedEnvironment");
+    fn_node_ct pNodeCT    = (fn_node_ct)GetProcAddress(hmf, "MFGetTopoNodeCurrentType");
+    fn_clk pCreateClk     = (fn_clk)GetProcAddress(hmf, "MFCreatePresentationClock");
+    fn_ts pCreateTS       = (fn_ts)GetProcAddress(hplat, "MFCreateSystemTimeSource");
+    fn_topo pCreateTopo   = (fn_topo)GetProcAddress(hmf, "MFCreateTopology");
+    fn_node pCreateNode   = (fn_node)GetProcAddress(hmf, "MFCreateTopologyNode");
+    fn_qm pCreateQM       = (fn_qm)GetProcAddress(hmf, "MFCreateStandardQualityManager");
+    fn_sess pCreateSess   = (fn_sess)GetProcAddress(hmf, "MFCreateMediaSession");
+    fn_audsink pAudSink   = (fn_audsink)GetProcAddress(hmf, "MFCreateAudioRenderer");
 
+    if (pCreateSess) {
+        IMFMediaSession_t *sess = NULL;
+        CHECK(pCreateSess(NULL, (IMFMediaSession_t **)ro_page) == E_POINTER, "MFCreateMediaSession(ro out) == E_POINTER");
+        CHECK(pCreateSess(&bad_vtbl_obj, &sess) == E_INVALIDARG && sess == NULL, "MFCreateMediaSession(bad config) == E_INVALIDARG");
+    }
     if (pGetSvc) {
         CHECK(FAILED(pGetSvc(&bad_vtbl_obj, &kIID_IMFGetService, &kIID_IUnknown, &out)), "MFGetService(bad vtbl) fails safely");
         CHECK(FAILED(pGetSvc(&unread_fn_obj, &kIID_IMFGetService, &kIID_IUnknown, &out)), "MFGetService(unreadable fn) fails safely");
@@ -742,23 +951,122 @@ static void test_mf(void *noaccess_page)
         if (pCreateClk(&clk) == S_OK && clk) {
             CHECK(clk->vt->SetTimeSource(clk, &g_null_slot3_obj) == E_INVALIDARG, "PresentationClock::SetTimeSource(null slot3)");
             CHECK(clk->vt->AddClockStateSink(clk, &g_null_slot3_obj) == E_INVALIDARG, "PresentationClock::AddClockStateSink(null slot3)");
+            if (pCreateTS) {
+                void *ts = NULL;
+                if (pCreateTS(&ts) == S_OK && ts) {
+                    clk->vt->SetTimeSource(clk, ts);
+                    ((IUnknown *)ts)->lpVtbl->Release((IUnknown *)ts);
+                }
+            }
             IMFTimer_t *tmr = NULL;
             if (clk->vt->QueryInterface(clk, &kIID_IMFTimer, (void **)&tmr) == S_OK && tmr) {
                 CHECK(tmr->vt->SetTimer(tmr, 1, 10000, &g_null_slot3_obj, NULL, NULL) == E_INVALIDARG, "IMFTimer::SetTimer(null slot3 cb)");
                 CHECK(tmr->vt->CancelTimer(tmr, &bad_vtbl_obj) == E_INVALIDARG, "IMFTimer::CancelTimer(bad vtbl)");
                 CHECK(FAILED(tmr->vt->CancelTimer(tmr, &g_hostile_qi_obj)), "IMFTimer::CancelTimer(hostile QI) fails without type confusion");
+                /* Finding 1 pin: hostile-forward real ClockTimerKey without AddRef */
+                void *real_key = NULL;
+                if (tmr->vt->SetTimer(tmr, 1 /* MFTIMER_RELATIVE */, 600000000LL, &g_dummy_cb_obj, NULL, &real_key) == S_OK && real_key) {
+                    ULONG rc_before = refcount_of(real_key);
+                    HostileForwardObj hf_key = { &g_hf_vt, 1, real_key };
+                    CHECK(FAILED(tmr->vt->CancelTimer(tmr, &hf_key)), "IMFTimer::CancelTimer(hostile-forward real key) fails safely");
+                    CHECK(refcount_of(real_key) == rc_before, "real ClockTimerKey refcount unchanged after hostile-forward CancelTimer");
+                    CHECK(tmr->vt->CancelTimer(tmr, real_key) == S_OK, "real ClockTimerKey CancelTimer still succeeds");
+                    ((IUnknown *)real_key)->lpVtbl->Release((IUnknown *)real_key);
+                }
                 tmr->vt->Release(tmr);
             }
             clk->vt->Release(clk);
         }
     }
-    if (pCreateTopo) {
-        IMFTopology_t *topo = NULL;
-        if (pCreateTopo(&topo) == S_OK && topo) {
+    if (pCreateTopo && pCreateNode) {
+        IMFTopology_t *topo = NULL, *topo2 = NULL;
+        IMFTopologyNode_t *real_node = NULL;
+        if (pCreateTopo(&topo) == S_OK && topo && pCreateTopo(&topo2) == S_OK && topo2 &&
+            pCreateNode(2 /* MF_TOPOLOGY_TRANSFORM_NODE */, &real_node) == S_OK && real_node) {
             CHECK(topo->vt->AddNode(topo, &bad_vtbl_obj) == E_INVALIDARG, "Topology::AddNode(bad vtbl)");
             CHECK(topo->vt->AddNode(topo, &g_hostile_qi_obj) == E_INVALIDARG, "Topology::AddNode(hostile QI) rejected without type confusion");
+            /* Finding 1 pin: hostile-forward real Node & real Topology without AddRef */
+            HostileForwardObj hf_node = { &g_hf_vt, 1, real_node };
+            CHECK(topo->vt->AddNode(topo, &hf_node) == E_INVALIDARG, "Topology::AddNode(hostile-forward real Node) == E_INVALIDARG");
+            CHECK(refcount_of(real_node) == 1, "real IMFTopologyNode refcount unchanged (1)");
+            HostileForwardObj hf_topo = { &g_hf_vt, 1, topo };
+            CHECK(FAILED(topo2->vt->CloneFrom(topo2, &hf_topo)), "Topology::CloneFrom(hostile-forward real Topo) fails safely");
+            CHECK(refcount_of(topo) == 1, "real IMFTopology refcount unchanged (1)");
+            real_node->vt->Release(real_node);
+            ((IUnknown *)topo2)->lpVtbl->Release((IUnknown *)topo2);
             ((IUnknown *)topo)->lpVtbl->Release((IUnknown *)topo);
         }
+    }
+    /* Finding 3 pin: partial IMFActivate with NULL slot 34 (ShutdownObject) through Session::SetTopology + Shutdown */
+    if (pCreateSess && pCreateSR && pCreateTopo && pCreateNode && pAudSink) {
+        WCHAR tmp[MAX_PATH] = {0}, wavpath[MAX_PATH] = {0};
+        GetTempPathW(MAX_PATH, tmp);
+        swprintf(wavpath, MAX_PATH, L"%ls\\hardening_d_s34_%lu.wav", tmp, (unsigned long)GetCurrentProcessId());
+        static const BYTE kWav[44 + 64] = {
+            'R','I','F','F', 100,0,0,0, 'W','A','V','E',
+            'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x80,0x3E,0,0, 0x00,0x7D,0,0, 2,0, 16,0,
+            'd','a','t','a', 64,0,0,0
+        };
+        HANDLE hf = CreateFileW(wavpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD nw = 0; WriteFile(hf, kWav, sizeof(kWav), &nw, NULL); CloseHandle(hf); }
+
+        IMFSourceResolver_t *sr = NULL;
+        IMFMediaSource_t *msrc = NULL;
+        void *aud_sink = NULL;
+        DWORD otype = 0;
+        if (pCreateSR(&sr) == S_OK && sr) {
+            sr->vt->CreateObjectFromURL(sr, wavpath, 1 /* MF_RESOLUTION_MEDIASOURCE */, NULL, &otype, (void **)&msrc);
+            sr->vt->Release(sr);
+        }
+        pAudSink(NULL, &aud_sink);
+        if (msrc && aud_sink) {
+            IMFPresentationDescriptor_t *pd = NULL;
+            void *sd = NULL;
+            BOOL sel = FALSE;
+            if (msrc->vt->CreatePresentationDescriptor(msrc, &pd) == S_OK && pd &&
+                pd->vt->GetStreamDescriptorByIndex(pd, 0, &sel, &sd) == S_OK && sd) {
+                static const GUID kMF_TOPONODE_SOURCE = {0x835c58ec,0xe075,0x4bc7,{0xbc,0xba,0x4d,0xe0,0x00,0xdf,0x9a,0xe6}};
+                static const GUID kMF_TOPONODE_PD     = {0x835c58ed,0xe075,0x4bc7,{0xbc,0xba,0x4d,0xe0,0x00,0xdf,0x9a,0xe6}};
+                static const GUID kMF_TOPONODE_SD     = {0x835c58ee,0xe075,0x4bc7,{0xbc,0xba,0x4d,0xe0,0x00,0xdf,0x9a,0xe6}};
+                GenericVtbl partial_act_vt;
+                memset(&partial_act_vt, 0, sizeof(partial_act_vt));
+                partial_act_vt.slots[0] = (void *)pa_qi;
+                partial_act_vt.slots[1] = (void *)ok_addref;
+                partial_act_vt.slots[2] = (void *)ok_release;
+                partial_act_vt.slots[33] = (void *)pa_activate; /* ActivateObject valid; slot 34 ShutdownObject == NULL */
+                PartialActivateObj pact = { &partial_act_vt, 1, aud_sink, 0 };
+
+                IMFTopology_t *topo = NULL;
+                IMFTopologyNode_t *sn = NULL, *on = NULL;
+                IMFMediaSession_t *sess = NULL;
+                if (pCreateTopo(&topo) == S_OK && pCreateNode(1 /* SOURCESTREAM */, &sn) == S_OK &&
+                    pCreateNode(0 /* OUTPUT */, &on) == S_OK && pCreateSess(NULL, &sess) == S_OK) {
+                    sn->vt->SetUnknown(sn, &kMF_TOPONODE_SOURCE, msrc);
+                    sn->vt->SetUnknown(sn, &kMF_TOPONODE_PD, pd);
+                    sn->vt->SetUnknown(sn, &kMF_TOPONODE_SD, sd);
+                    on->vt->SetObject(on, &pact);
+                    topo->vt->AddNode(topo, sn);
+                    topo->vt->AddNode(topo, on);
+                    sn->vt->ConnectOutput(sn, 0, on, 0);
+                    CHECK(sess->vt->SetTopology(sess, 0, topo) == S_OK, "Session::SetTopology(partial IMFActivate) == S_OK");
+                    void *ev = NULL;
+                    if (sess->vt->GetEvent(sess, 0, &ev) == S_OK && ev)
+                        ((IUnknown *)ev)->lpVtbl->Release((IUnknown *)ev);
+                    CHECK(pact.activate_calls >= 1, "partial IMFActivate::ActivateObject invoked (%lu)", (unsigned long)pact.activate_calls);
+                    CHECK(sess->vt->Close(sess) == S_OK, "Session::Close with NULL ShutdownObject slot 34 safe");
+                    CHECK(sess->vt->Shutdown(sess) == S_OK, "Session::Shutdown with NULL ShutdownObject slot 34 safe");
+                    sess->vt->Release(sess);
+                    on->vt->Release(on);
+                    sn->vt->Release(sn);
+                    ((IUnknown *)topo)->lpVtbl->Release((IUnknown *)topo);
+                }
+                ((IUnknown *)sd)->lpVtbl->Release((IUnknown *)sd);
+            }
+            if (pd) ((IUnknown *)pd)->lpVtbl->Release((IUnknown *)pd);
+        }
+        if (aud_sink) ((IUnknown *)aud_sink)->lpVtbl->Release((IUnknown *)aud_sink);
+        if (msrc) { msrc->vt->Shutdown(msrc); ((IUnknown *)msrc)->lpVtbl->Release((IUnknown *)msrc); }
+        DeleteFileW(wavpath);
     }
     if (pCreateQM) {
         IMFQualityManager_t *qm = NULL;
@@ -784,7 +1092,7 @@ int main(void)
         test_p2_inst_ext(ro_page);
         test_p3_adsldpc(ro_page);
         test_combase(na_page);
-        test_mf(na_page);
+        test_mf(ro_page, na_page);
     }
 
     if (ro_page) VirtualFree(ro_page, 0, MEM_RELEASE);

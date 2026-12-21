@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -575,20 +576,30 @@ static void remove_dir_contents_fd(int dirfd, int depth = 0)
     closedir(d); /* also closes dirfd */
 }
 
-static bool is_real_nonlink_dir(const std::string &win_path)
+static int openat_dir_ci_nofollow(int parent_fd, const char *name)
 {
-    char *u = tt_win_to_unix(win_path.c_str());
-    if (!u) return false;
-    struct stat st;
-    bool ok = (lstat(u, &st) == 0 && S_ISDIR(st.st_mode));
-    free(u);
-    return ok;
+    if (parent_fd < 0 || !name || !*name) return -1;
+    int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 || errno != ENOENT) return fd;
+    int dup_fd = fcntl(parent_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return -1;
+    DIR *d = fdopendir(dup_fd);
+    if (!d) { close(dup_fd); return -1; }
+    std::string matched;
+    struct dirent *de;
+    while ((de = readdir(d)) != nullptr) {
+        if (strcasecmp(de->d_name, name) == 0) {
+            matched = de->d_name;
+            break;
+        }
+    }
+    closedir(d);
+    if (matched.empty()) return -1;
+    return openat(parent_fd, matched.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
 static void remove_dir_contents(const std::string &dir)
 {
-    struct stat st;
-    if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
     int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) remove_dir_contents_fd(fd);
 }
@@ -1393,6 +1404,7 @@ static std::unordered_set<AssemblyNameImpl *> g_live_asm_names;
 class AssemblyNameImpl final : public tt::Com<AssemblyNameImpl, IAssemblyName_> {
 public:
     static constexpr uint64_t kMagic = 0x545441534D4E414DULL; /* "TTASMNAM" */
+    LONG live_refs_ = 1;
     uint64_t magic_ = kMagic;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool finalized_ = false;
@@ -1429,6 +1441,23 @@ public:
     ByteBuf extra_[ASM_NAME_MAX_PARAMS_];
     bool has_extra_[ASM_NAME_MAX_PARAMS_] = {};
 
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
     AssemblyNameImpl()
     {
         pthread_mutex_lock(&g_live_asm_names_lock);
@@ -1444,29 +1473,17 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
+    /* Returns an owning ref if iface is a live Titania AssemblyNameImpl (no untrusted guest QI). */
     static AssemblyNameImpl *try_cast(IAssemblyName_ *iface)
     {
-        if (!tt_probe_com_iface(iface, 3, true)) return nullptr;
-        void *raw = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = iface->QueryInterface(IID_TitaniaAsmNameInt_, &raw); }
-        if (hr == S_OK && raw) {
-            AssemblyNameImpl *impl = nullptr;
-            pthread_mutex_lock(&g_live_asm_names_lock);
-            auto it = g_live_asm_names.find(static_cast<AssemblyNameImpl *>(raw));
-            if (it != g_live_asm_names.end() && (*it)->magic_ == kMagic)
-                impl = *it;
-            pthread_mutex_unlock(&g_live_asm_names_lock);
-            if (impl) {
-                impl->Release(); /* drop QI ref; caller holds iface */
-                return impl;
-            }
-            if (tt_probe_com_iface(raw, 3, true)) {
-                tt::AppCall app;
-                static_cast<tt::IUnknown *>(raw)->Release();
-            }
-        }
-        return nullptr;
+        if (!iface) return nullptr;
+        AssemblyNameImpl *impl = nullptr;
+        pthread_mutex_lock(&g_live_asm_names_lock);
+        auto it = g_live_asm_names.find(static_cast<AssemblyNameImpl *>(iface));
+        if (it != g_live_asm_names.end() && (*it)->magic_ == kMagic && (*it)->try_addref())
+            impl = *it;
+        pthread_mutex_unlock(&g_live_asm_names_lock);
+        return impl;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2122,6 +2139,7 @@ public:
     {
         if (auto *impl = try_cast(iface)) {
             s = impl->snapshot();
+            impl->Release();
             return true;
         }
         if (!com_slot_readable(iface, 4)) return false;
@@ -3168,10 +3186,12 @@ public:
             return HR_UNEXPECTED;
         }
         if (qimpl->null_pubkey_token_) {
+            qimpl->Release();
             query->Release();
             return FUSION_E_PRIVATE_ASM_DISALLOWED_;
         }
         AssemblyNameImpl::Snapshot flt = qimpl->snapshot();
+        qimpl->Release();
         query->Release();
 
         struct TargetEntry {
@@ -3270,10 +3290,12 @@ public:
             return HR_UNEXPECTED;
         }
         if (qimpl->null_pubkey_token_) {
+            qimpl->Release();
             query->Release();
             return FUSION_E_PRIVATE_ASM_DISALLOWED_;
         }
         AssemblyNameImpl::Snapshot flt = qimpl->snapshot();
+        qimpl->Release();
         query->Release();
 
         std::vector<AssemblyNameImpl *> matches;
@@ -3708,24 +3730,29 @@ static WINAPI HRESULT tt_ClearDownloadCache(void)
 {
     TT_TRACE("fusion: ClearDownloadCache()\n");
     std::string dl = get_download_cache_win();
-    /* Refuse protected host directories and never follow symlinks on LOCALAPPDATA / assembly / dl3. */
+    /* Refuse protected host directories and step via O_NOFOLLOW openat FDs to avoid path TOCTOU. */
     std::u16string dl_w = tt_utf8_to_u16(dl);
     if (tt_host_protected((const WCHAR *)dl_w.c_str()))
         return S_OK;
     static constexpr const char kSuffix[] = "\\assembly\\dl3";
-    if (dl.size() > sizeof(kSuffix) - 1 &&
-        dl.compare(dl.size() - (sizeof(kSuffix) - 1), sizeof(kSuffix) - 1, kSuffix) == 0) {
-        std::string base = dl.substr(0, dl.size() - (sizeof(kSuffix) - 1));
-        std::u16string base_w = tt_utf8_to_u16(base);
-        if (tt_host_protected((const WCHAR *)base_w.c_str()))
-            return S_OK;
-        if (!is_real_nonlink_dir(base) || !is_real_nonlink_dir(base + "\\assembly"))
-            return S_OK;
-    }
-    char *u = tt_win_to_unix(dl.c_str());
-    if (!u) return S_OK;
-    remove_dir_contents(u);
-    free(u);
+    if (dl.size() <= sizeof(kSuffix) - 1 ||
+        dl.compare(dl.size() - (sizeof(kSuffix) - 1), sizeof(kSuffix) - 1, kSuffix) != 0)
+        return S_OK;
+    std::string base = dl.substr(0, dl.size() - (sizeof(kSuffix) - 1));
+    std::u16string base_w = tt_utf8_to_u16(base);
+    if (tt_host_protected((const WCHAR *)base_w.c_str()))
+        return S_OK;
+    char *u_base = tt_win_to_unix(base.c_str());
+    if (!u_base) return S_OK;
+    int base_fd = open(u_base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    free(u_base);
+    if (base_fd < 0) return S_OK;
+    int asm_fd = openat_dir_ci_nofollow(base_fd, "assembly");
+    close(base_fd);
+    if (asm_fd < 0) return S_OK;
+    int dl_fd = openat_dir_ci_nofollow(asm_fd, "dl3");
+    close(asm_fd);
+    if (dl_fd >= 0) remove_dir_contents_fd(dl_fd);
     return S_OK;
 }
 

@@ -322,6 +322,8 @@ struct AggIdHandler;
 static pthread_mutex_t g_live_id_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<StdIdentityHandler *> g_live_std_ids;
 static std::unordered_set<AggIdHandler *> g_live_agg_ids;
+static thread_local void *t_std_id_qi_token = nullptr;
+static thread_local void *t_agg_id_qi_token = nullptr;
 
 struct StdIdentityHandler final : tt::IUnknown {
     LONG refs = 1;
@@ -377,6 +379,8 @@ struct StdIdentityHandler final : tt::IUnknown {
         if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_) || *piid == IID_StdIdentityHandlerPriv_) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
+            if (*piid == IID_StdIdentityHandlerPriv_)
+                t_std_id_qi_token = static_cast<void *>(this);
             return S_OK;
         }
         if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
@@ -395,6 +399,16 @@ struct StdIdentityHandler final : tt::IUnknown {
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
 
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
@@ -402,6 +416,47 @@ struct StdIdentityHandler final : tt::IUnknown {
         return (ULONG)r;
     }
 };
+
+static StdIdentityHandler *acquire_std_id(tt::IUnknown *pStdId)
+{
+    if (!pStdId) return nullptr;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(pStdId));
+        if (it != g_live_std_ids.end() && (*it)->try_addref())
+            return *it;
+    }
+    void *priv = nullptr;
+    HRESULT qhr;
+    t_std_id_qi_token = nullptr;
+    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
+    void *tok = t_std_id_qi_token;
+    t_std_id_qi_token = nullptr;
+    if (qhr != S_OK || !priv) return nullptr;
+    StdIdentityHandler *h = nullptr;
+    bool in_host_live = false;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
+        if (it != g_live_std_ids.end()) {
+            in_host_live = true;
+            if (priv == tok && (*it)->try_addref())
+                h = *it;
+        } else if (g_live_agg_ids.find(static_cast<AggIdHandler *>(priv)) != g_live_agg_ids.end()) {
+            in_host_live = true;
+        }
+    }
+    if (h) {
+        h->Release(); /* drop QI ref; keep owning try_addref() ref */
+        return h;
+    }
+    /* Never call Release() on a rejected live host pointer (hostile QI may have returned it without AddRef). */
+    if (!in_host_live && probe_com_obj(priv, 3)) {
+        tt::AppCall app;
+        static_cast<tt::IUnknown *>(priv)->Release();
+    }
+    return nullptr;
+}
 
 HRESULT WINAPI StdIdentityMarshalTearOff::QueryInterface(const GUID &iid, void **out)
 {
@@ -547,6 +602,8 @@ struct AggIdHandler final : tt::IUnknown {
         if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_) || *piid == IID_AggIdHandlerPriv_) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
+            if (*piid == IID_AggIdHandlerPriv_)
+                t_agg_id_qi_token = static_cast<void *>(this);
             return S_OK;
         }
         if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
@@ -565,6 +622,16 @@ struct AggIdHandler final : tt::IUnknown {
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
 
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
@@ -572,6 +639,47 @@ struct AggIdHandler final : tt::IUnknown {
         return (ULONG)r;
     }
 };
+
+static AggIdHandler *acquire_agg_id(tt::IUnknown *pAggId)
+{
+    if (!pAggId) return nullptr;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_agg_ids.find(static_cast<AggIdHandler *>(pAggId));
+        if (it != g_live_agg_ids.end() && (*it)->try_addref())
+            return *it;
+    }
+    void *priv = nullptr;
+    HRESULT qhr;
+    t_agg_id_qi_token = nullptr;
+    { tt::AppCall app; qhr = pAggId->QueryInterface(IID_AggIdHandlerPriv_, &priv); }
+    void *tok = t_agg_id_qi_token;
+    t_agg_id_qi_token = nullptr;
+    if (qhr != S_OK || !priv) return nullptr;
+    AggIdHandler *agg = nullptr;
+    bool in_host_live = false;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_agg_ids.find(static_cast<AggIdHandler *>(priv));
+        if (it != g_live_agg_ids.end()) {
+            in_host_live = true;
+            if (priv == tok && (*it)->try_addref())
+                agg = *it;
+        } else if (g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv)) != g_live_std_ids.end()) {
+            in_host_live = true;
+        }
+    }
+    if (agg) {
+        agg->Release(); /* drop QI ref; keep owning try_addref() ref */
+        return agg;
+    }
+    /* Never call Release() on a rejected live host pointer (hostile QI may have returned it without AddRef). */
+    if (!in_host_live && probe_com_obj(priv, 3)) {
+        tt::AppCall app;
+        static_cast<tt::IUnknown *>(priv)->Release();
+    }
+    return nullptr;
+}
 
 HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
 {
@@ -1874,20 +1982,8 @@ static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnk
 {
     if (!pAggId || !probe_com_obj(pAggId, 3)) return E_INVALIDARG;
     if (pHandler && !probe_com_obj(pHandler, 3)) return E_INVALIDARG;
-    void *priv = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pAggId->QueryInterface(IID_AggIdHandlerPriv_, &priv); }
-    if (qhr < 0 || !priv) return E_INVALIDARG;
-    AggIdHandler *agg = nullptr;
-    {
-        tt::ScopedLock l(g_live_id_lock);
-        auto it = g_live_agg_ids.find(static_cast<AggIdHandler *>(priv));
-        if (it != g_live_agg_ids.end()) agg = *it;
-    }
-    if (!agg) {
-        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
-        return E_INVALIDARG;
-    }
+    AggIdHandler *agg = acquire_agg_id(pAggId);
+    if (!agg) return E_INVALIDARG;
     if (pHandler) { tt::AppCall app; pHandler->AddRef(); }
     tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
     if (old) { tt::AppCall app; old->Release(); }
@@ -1906,22 +2002,10 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetIProxyManager(tt::IUnknown *pStd
     if (!ppProxyMgr || !tt_probe_write_range(ppProxyMgr, sizeof(void *), &st)) return E_POINTER;
     *ppProxyMgr = nullptr;
     if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
-    void *priv = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
-    if (qhr == S_OK && priv) {
-        StdIdentityHandler *h = nullptr;
-        {
-            tt::ScopedLock l(g_live_id_lock);
-            auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
-            if (it != g_live_std_ids.end()) h = *it;
-        }
-        if (h) {
-            HRESULT hr = h->QueryInterface(IID_IMarshal_, ppProxyMgr);
-            h->Release();
-            return hr;
-        }
-        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
+    if (StdIdentityHandler *h = acquire_std_id(pStdId)) {
+        HRESULT hr = h->QueryInterface(IID_IMarshal_, ppProxyMgr);
+        h->Release();
+        return hr;
     }
     tt::AppCall app;
     return pStdId->QueryInterface(IID_IMarshal_, ppProxyMgr);
@@ -1933,21 +2017,9 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId
     if (!ppUnk || !tt_probe_write_range(ppUnk, sizeof(void *), &st)) return E_POINTER;
     *ppUnk = nullptr;
     if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
-    void *priv = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
-    if (qhr == S_OK && priv) {
-        StdIdentityHandler *h = nullptr;
-        {
-            tt::ScopedLock l(g_live_id_lock);
-            auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
-            if (it != g_live_std_ids.end()) h = *it;
-        }
-        if (h) {
-            *ppUnk = static_cast<tt::IUnknown *>(h);
-            return S_OK;
-        }
-        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
+    if (StdIdentityHandler *h = acquire_std_id(pStdId)) {
+        *ppUnk = static_cast<tt::IUnknown *>(h);
+        return S_OK;
     }
     tt::AppCall app;
     return pStdId->QueryInterface(IID_IUnknown, (void **)ppUnk);
@@ -1956,20 +2028,8 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId
 static WINAPI HRESULT tt_InternalCStdIdentityUpdateFlags(tt::IUnknown *pStdId, DWORD dwFlags)
 {
     if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
-    void *priv = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
-    if (qhr < 0 || !priv) return E_INVALIDARG;
-    StdIdentityHandler *h = nullptr;
-    {
-        tt::ScopedLock l(g_live_id_lock);
-        auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
-        if (it != g_live_std_ids.end()) h = *it;
-    }
-    if (!h) {
-        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
-        return E_INVALIDARG;
-    }
+    StdIdentityHandler *h = acquire_std_id(pStdId);
+    if (!h) return E_INVALIDARG;
     __atomic_fetch_or(&h->flags, dwFlags, __ATOMIC_ACQ_REL);
     h->Release();
     return S_OK;

@@ -167,6 +167,7 @@ ULONGLONG next_topo_id(void)
 class Node;
 class Topology;
 struct ClockTimerKey;
+template <class T> struct AutoRel { T *p; ~AutoRel() { if (p) p->Release(); } };
 static pthread_mutex_t g_mf_live_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_nodes;
 static std::unordered_set<void *> g_live_topos;
@@ -177,13 +178,30 @@ struct INode : IMFTopologyNode_ { Node *self; };
 class Node final : public Attributes<Node, INode> {
 public:
     struct Link { Node *node = nullptr; DWORD index = 0; };
+    LONG live_refs_ = 1;
     DWORD type_;
     ULONGLONG id_;
     ComRef<tt::IUnknown> object_;
     std::vector<Link> inputs_, outputs_;           /* both ends hold references (broken on disconnect/Clear/RemoveNode) */
     std::vector<ComRef<IMFMediaType_>> in_pref_, out_pref_;
 
-    void grab_ref() { tt::Com<Node, INode>::AddRef(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    void grab_ref() { AddRef(); }
     pthread_mutex_t &mutex() { return lock_; }
     explicit Node(DWORD type) : type_(type), id_(next_node_id())
     {
@@ -208,25 +226,14 @@ public:
         }
         object_.reset();
     }
+    /* Returns an owning ref if n is a live Titania Node (no untrusted guest QI). */
     static Node *from(IMFTopologyNode_ *n)
     {
-        if (!tt_probe_com_iface(n, 3, true)) return nullptr;
-        INode *i = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = n->QueryInterface(IID_TtTopologyNode, (void **)&i); }
-        if (hr < 0 || !i) return nullptr;
-        bool valid = false;
-        {
-            tt::ScopedLock l(g_mf_live_lock);
-            valid = g_live_nodes.find(i) != g_live_nodes.end();
-        }
-        if (!valid) {
-            if (tt_probe_com_iface(i, 3, true)) { tt::AppCall app; i->Release(); }
-            return nullptr;
-        }
-        Node *r = i->self;
-        i->Release();
-        return r;
+        if (!n) return nullptr;
+        tt::ScopedLock l(g_mf_live_lock);
+        if (g_live_nodes.find(static_cast<void *>(n)) == g_live_nodes.end()) return nullptr;
+        Node *r = static_cast<INode *>(n)->self;
+        return r->try_addref() ? r : nullptr;
     }
     void disconnect_output_impl(DWORD out, bool rel_self)
     {
@@ -310,6 +317,7 @@ public:
         if (!down) return E_POINTER;
         Node *d = from(down);
         if (!d) return E_INVALIDARG;
+        AutoRel<Node> d_guard{ d };
         if (type_ == MF_TOPOLOGY_OUTPUT_NODE || d->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_FAIL;
         if (d == this) return E_INVALIDARG;
         grab_ref();
@@ -409,6 +417,7 @@ public:
     {
         Node *n = from(node);
         if (!n) return E_POINTER;
+        AutoRel<Node> n_guard{ n };
         if (n->type_ != type_) return MF_E_INVALIDREQUEST;
         if (n == this) return S_OK;
         ComRef<tt::IUnknown> nobj, old_obj;
@@ -444,10 +453,27 @@ class Topology;
 struct ITopology : IMFTopology_ { Topology *self; };
 class Topology final : public Attributes<Topology, ITopology> {
 public:
+    LONG live_refs_ = 1;
     ULONGLONG id_ = next_topo_id();
     std::vector<Node *> nodes_;
     tt_mf_ifaces::TopoExtState *ext_ = nullptr;
-    void grab_ref() { tt::Com<Topology, ITopology>::AddRef(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    void grab_ref() { AddRef(); }
     Topology()
     {
         self = this;
@@ -464,25 +490,14 @@ public:
         for (auto *n : nodes_) n->disconnect_all();
         for (auto *n : nodes_) n->Release();
     }
+    /* Returns an owning ref if t is a live Titania Topology (no untrusted guest QI). */
     static Topology *from(IMFTopology_ *t)
     {
-        if (!tt_probe_com_iface(t, 3, true)) return nullptr;
-        ITopology *i = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = t->QueryInterface(IID_TtTopology, (void **)&i); }
-        if (hr < 0 || !i) return nullptr;
-        bool valid = false;
-        {
-            tt::ScopedLock l(g_mf_live_lock);
-            valid = g_live_topos.find(i) != g_live_topos.end();
-        }
-        if (!valid) {
-            if (tt_probe_com_iface(i, 3, true)) { tt::AppCall app; i->Release(); }
-            return nullptr;
-        }
-        Topology *r = i->self;
-        i->Release();
-        return r;
+        if (!t) return nullptr;
+        tt::ScopedLock l(g_mf_live_lock);
+        if (g_live_topos.find(static_cast<void *>(t)) == g_live_topos.end()) return nullptr;
+        Topology *r = static_cast<ITopology *>(t)->self;
+        return r->try_addref() ? r : nullptr;
     }
     Node *by_id(ULONGLONG id) { for (auto *n : nodes_) if (n->id_ == id) return n; return nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -508,6 +523,7 @@ public:
         if (!node) return E_POINTER;
         Node *n = Node::from(node);
         if (!n) return E_INVALIDARG;
+        AutoRel<Node> n_guard{ n };
         tt::ScopedLock l(lock_);
         for (auto *x : nodes_) if (x == n || x->id_ == n->id_) return E_INVALIDARG;
         n->grab_ref();
@@ -518,6 +534,7 @@ public:
     {
         if (!node) return E_POINTER;
         Node *n = Node::from(node);
+        AutoRel<Node> n_guard{ n };
         Node *drop = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -559,6 +576,7 @@ public:
     {
         Topology *t = from(topo);
         if (!t) return E_POINTER;
+        AutoRel<Topology> t_guard{ t };
         if (t == this) return S_OK;
         struct Edge { size_t from; DWORD out; size_t to; DWORD in; };
         std::vector<Node *> src_nodes;
@@ -1660,6 +1678,7 @@ public:
         *out = nullptr;
         Topology *src = Topology::from(in);
         if (!src) return E_INVALIDARG;
+        AutoRel<Topology> src_guard{ src };
         Topology *t = new (std::nothrow) Topology;
         if (!t) return E_OUTOFMEMORY;
         HRESULT hr_clone = t->CloneFrom(in);
@@ -2140,6 +2159,7 @@ public:
 TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6, 0xab, 0x9b, 0xf2);
 TT_GUID(IID_TtClockTimerKey_, 0x7a34b6c1, 0x42e9, 0x4891, 0x91, 0x5c, 0x20, 0xa1, 0x8e, 0x3b, 0x77, 0x11);
 struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
+    LONG live_refs_ = 1;
     ULONGLONG wk = 0;
     LONGLONG target = 0;
     uint32_t seq = 0;
@@ -2148,6 +2168,30 @@ struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
     bool relative = false;
     ComRef<IMFAsyncCallback_> cb;
     ComRef<tt::IUnknown> state;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&live_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&live_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static ClockTimerKey *try_acquire(tt::IUnknown *key)
+    {
+        if (!key) return nullptr;
+        tt::ScopedLock l(g_mf_live_lock);
+        if (g_live_timer_keys.find(static_cast<void *>(key)) == g_live_timer_keys.end()) return nullptr;
+        auto *k = static_cast<ClockTimerKey *>(key);
+        return k->try_addref() ? k : nullptr;
+    }
     ClockTimerKey()
     {
         tt::ScopedLock l(g_mf_live_lock);
@@ -2158,7 +2202,7 @@ struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
         tt::ScopedLock l(g_mf_live_lock);
         g_live_timer_keys.erase(static_cast<tt::IUnknown *>(this));
     }
-    void grab_ref() { tt::Com<ClockTimerKey, tt::IUnknown>::AddRef(); }
+    void grab_ref() { AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2371,20 +2415,8 @@ public:
     HRESULT WINAPI CancelTimer(tt::IUnknown *key) override
     {
         if (!tt_probe_com_iface(key, 3, true)) return E_INVALIDARG;
-        tt::IUnknown *raw = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = key->QueryInterface(IID_TtClockTimerKey_, (void **)&raw); }
-        if (qhr < 0 || !raw) return MF_E_NOT_FOUND;
-        bool valid = false;
-        {
-            tt::ScopedLock l(g_mf_live_lock);
-            valid = g_live_timer_keys.find(raw) != g_live_timer_keys.end();
-        }
-        if (!valid) {
-            if (tt_probe_com_iface(raw, 3, true)) { tt::AppCall app; raw->Release(); }
-            return MF_E_NOT_FOUND;
-        }
-        ClockTimerKey *k = static_cast<ClockTimerKey *>(raw);
+        ClockTimerKey *k = ClockTimerKey::try_acquire(key);
+        if (!k) return MF_E_NOT_FOUND;
         __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
         ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
         bool was = __atomic_exchange_n(&k->cancelled, true, __ATOMIC_ACQ_REL);
@@ -2582,8 +2614,15 @@ public:
         ts->Release();
         tt_mf_create_attributes(&attrs_);
         if (attrs) {
-            attrs->CopyAllItems(attrs_);
-            attrs->GetUnknown(MF_SESSION_TOPOLOADER, IID_IMFTopoLoader, (void **)&custom_loader_);
+            {
+                tt::AppCall app;
+                attrs->CopyAllItems(attrs_);
+                attrs->GetUnknown(MF_SESSION_TOPOLOADER, IID_IMFTopoLoader, (void **)&custom_loader_);
+            }
+            if (custom_loader_ && !tt_probe_com_iface(custom_loader_, 4, true)) {
+                if (tt_probe_com_iface(custom_loader_, 3, true)) { tt::AppCall app; custom_loader_->Release(); }
+                custom_loader_ = nullptr;
+            }
         }
     }
     ~Session()
@@ -2596,7 +2635,7 @@ public:
         anchor_->release();
         clock_->Release();
         attrs_->Release();
-        if (custom_loader_) custom_loader_->Release();
+        if (custom_loader_) { tt::AppCall app; custom_loader_->Release(); }
         for (auto &ev : pending_events_) { ev.e->Release(); ev.l->Release(); }
         for (auto &c : commands_) { if (c.topo) c.topo->Release(); prop_clear(&c.pos); }
         tt_mf_ifaces::delete_session_ext_state(ext_);
@@ -2731,7 +2770,11 @@ public:
             for (auto *p : drop) p->stopped = true;
         }
         for (auto *p : drop) p->Release();
-        for (auto *a : acts) { { tt::AppCall app; a->ShutdownObject(); a->Release(); } }
+        for (auto *a : acts) {
+            tt::AppCall app;
+            if (probe_com_slot(a, 34)) a->ShutdownObject();
+            a->Release();
+        }
         for (const auto &k : sinks) { tt::AppCall app; k.get()->Shutdown(); }
     }
     Branch *branch_of_stream(IMFMediaStream_ *s) { for (auto &b : branches_) if (b.stream.get() == s) return &b; return nullptr; }
@@ -3265,6 +3308,7 @@ public:
                 in->Release();
             }
             Topology *t = resolved ? Topology::from(resolved) : nullptr;
+            AutoRel<Topology> t_guard{ t };
             if (hr >= 0 && !t) hr = MF_E_TOPO_UNSUPPORTED;
             if (hr >= 0) {
                 if (exec_state_ == STARTED || exec_state_ == PAUSED) { clock_->Stop(); for (const auto &s : sources_) { tt::AppCall app; s.get()->Stop(); } }
@@ -3369,6 +3413,7 @@ public:
         }
         Topology *t = Topology::from(topo);
         if (!t) return E_INVALIDARG;
+        AutoRel<Topology> t_guard{ t };
         for (auto *n : t->nodes_) {   /* source nodes are checked at once */
             if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
             tt::IUnknown *u = nullptr;
@@ -3716,9 +3761,11 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
 
 static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSession_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (config && !tt_probe_com_iface(config, 33, true)) return E_INVALIDARG;
     Session *s = new (std::nothrow) Session(config);
-    if (!s) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!s) return E_OUTOFMEMORY;
     *out = s;
     return S_OK;
 }
