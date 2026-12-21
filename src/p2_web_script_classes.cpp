@@ -2002,8 +2002,9 @@ public:
         pthread_mutex_lock(&mu_);
         if (mode_ != 1) { pthread_mutex_unlock(&mu_); *EOS = VARIANT_TRUE; return CTL_E_BADFILEMODE_; }
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
-        *EOS = (peek_char_locked() < 0) ? VARIANT_TRUE : VARIANT_FALSE;
+        VARIANT_BOOL eos = (peek_char_locked() < 0) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
+        *EOS = eos;
         return S_OK;
     }
     HRESULT WINAPI get_AtEndOfLine(VARIANT_BOOL *EOL) override
@@ -2013,8 +2014,9 @@ public:
         if (mode_ != 1) { pthread_mutex_unlock(&mu_); *EOL = VARIANT_FALSE; return CTL_E_BADFILEMODE_; }
         if (closed_) { pthread_mutex_unlock(&mu_); return CTL_E_VAR_NOT_SET_; }
         int c = peek_char_locked();
-        *EOL = (c < 0 || c == '\r' || c == '\n') ? VARIANT_TRUE : VARIANT_FALSE;
+        VARIANT_BOOL eol = (c < 0 || c == '\r' || c == '\n') ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
+        *EOL = eol;
         return S_OK;
     }
     HRESULT WINAPI Read(LONG Characters, BSTR *Text) override
@@ -7434,12 +7436,12 @@ public:
     ScriptCallerSP(std::shared_ptr<ScriptRuntimeState> st, bool has_caller, IServiceProvider_ *ext_caller)
         : st_(std::move(st)), has_caller_(has_caller), ext_caller_(ext_caller)
     {
-        if (ext_caller_ && probe_com_ptr(ext_caller_)) ext_caller_->AddRef();
+        if (ext_caller_ && probe_com_ptr(ext_caller_)) guest_addref(ext_caller_);
         else ext_caller_ = nullptr;
     }
     ~ScriptCallerSP()
     {
-        if (ext_caller_) ext_caller_->Release();
+        guest_release(ext_caller_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7484,12 +7486,12 @@ public:
             s = st_->site;
             pthread_mutex_unlock(&st_->mu);
             if (!s) return E_NOINTERFACE;
-            return s->ptr->QueryInterface(iid, ppvObject);
+            return guest_qi(s->ptr, iid, ppvObject);
         }
         if (svc == SID_GetCaller_) {
             if (!has_caller_) return E_NOINTERFACE;
             if (!ext_caller_) { *ppvObject = nullptr; return S_OK; }
-            return ext_caller_->QueryInterface(iid, ppvObject);
+            return guest_qi(ext_caller_, iid, ppvObject);
         }
         return E_NOINTERFACE;
     }
@@ -10529,19 +10531,21 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
         } else {
             { tt::AppCall app; shr = ows->SetSite(site_box ? static_cast<IUnknown *>(site_box->ptr) : nullptr); }
         }
-        ows->Release();
+        guest_release(ows);
         if (FAILED(shr)) {
-            unk->Release();
+            guest_release(unk);
             return (HRESULT)0x800A01ADu;
         }
+    } else if (ows) {
+        guest_release(ows);
     }
 
     IDispatch *disp = nullptr;
-    HRESULT dhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp);
-    unk->Release();
+    HRESULT dhr = guest_qi(unk, IID_IDispatch_, (void **)&disp);
+    guest_release(unk);
     if (SUCCEEDED(dhr) && disp) {
         if (out) { out->vt = VT_DISPATCH; out->pdispVal = disp; }
-        else disp->Release();
+        else guest_release(disp);
         return S_OK;
     }
     return (HRESULT)0x800A01ADu;
@@ -15048,28 +15052,32 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
             }
             ITypeInfo *ti = nullptr;
             IProvideClassInfo_ *pci = nullptr;
-            if (SUCCEEDED(v.pdispVal->QueryInterface(IID_IProvideClassInfo_, (void **)&pci)) && pci && probe_com_vtable(pci, 4)) {
-                pci->GetClassInfo(&ti);
-                pci->Release();
+            if (SUCCEEDED(guest_qi(v.pdispVal, IID_IProvideClassInfo_, (void **)&pci)) && pci && probe_com_vtable(pci, 4)) {
+                { tt::AppCall app; pci->GetClassInfo(&ti); }
+                guest_release(pci);
             } else {
-                if (pci && probe_com_ptr(pci)) pci->Release();
+                guest_release(pci);
                 if (probe_com_vtable(v.pdispVal, 7)) {
                     LCID l = 0x0409;
                     if (st) { pthread_mutex_lock(&st->mu); l = st->lcid; pthread_mutex_unlock(&st->mu); }
-                    v.pdispVal->GetTypeInfo(0, l, &ti);
+                    { tt::AppCall app; v.pdispVal->GetTypeInfo(0, l, &ti); }
                 }
             }
             if (ti && probe_com_vtable(ti, 13)) {
                 BSTR bname = nullptr;
-                if (SUCCEEDED(ti->GetDocumentation(-1 /* MEMBERID_NIL */, &bname, nullptr, nullptr, nullptr)) && bname) {
+                HRESULT dhr;
+                { tt::AppCall app; dhr = ti->GetDocumentation(-1 /* MEMBERID_NIL */, &bname, nullptr, nullptr, nullptr); }
+                if (SUCCEEDED(dhr) && bname) {
                     std::u16string tn;
                     safe_read_wstr(bname, &tn, true);
                     tt_SysFreeString(bname);
-                    ti->Release();
+                    guest_release(ti);
                     if (!tn.empty()) return ret_bstr(tn);
                     return ret_bstr(u"Object");
                 }
-                ti->Release();
+                guest_release(ti);
+            } else if (ti) {
+                guest_release(ti);
             }
             return ret_bstr(u"Object");
         }
@@ -22520,23 +22528,26 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                 sd->Release();
                             } else {
                                 IDispatchEx_ *dex = nullptr;
-                                if (SUCCEEDED(obj.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 12)) {
+                                if (SUCCEEDED(guest_qi(obj.pdispVal, IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 14)) {
                                     DISPID cur_id = -1 /* DISPID_STARTENUM */;
                                     for (size_t guard = 0; guard < 10000; guard++) {
                                         DISPID next_id = -1;
-                                        HRESULT nhr = dex->GetNextDispID(script_host_grfdex(st, 1u /* fdexEnumDefault */), cur_id, &next_id);
+                                        HRESULT nhr;
+                                        { tt::AppCall app; nhr = dex->GetNextDispID(script_host_grfdex(st, 1u /* fdexEnumDefault */), cur_id, &next_id); }
                                         if (nhr != S_OK) break;
                                         BSTR bname = nullptr;
-                                        if (SUCCEEDED(dex->GetMemberName(next_id, &bname)) && bname) {
+                                        HRESULT mhr;
+                                        { tt::AppCall app; mhr = dex->GetMemberName(next_id, &bname); }
+                                        if (SUCCEEDED(mhr) && bname) {
                                             std::u16string kn;
                                             if (safe_read_wstr(bname, &kn, true)) keys.push_back(std::move(kn));
                                             tt_SysFreeString(bname);
                                         }
                                         cur_id = next_id;
                                     }
-                                    dex->Release();
-                                } else if (dex && probe_com_ptr(dex)) {
-                                    dex->Release();
+                                    guest_release(dex);
+                                } else if (dex) {
+                                    guest_release(dex);
                                 }
                             }
                         }
@@ -31890,8 +31901,11 @@ class MXWriterObj final : public IMXWriter_ {
     {
         if (out_is_dom_ && out_unk_) tt_msxml_sax_end_doc(out_unk_->ptr);
         if (out_stream_ && stream_started_ && !is_utf16_enc(active_encoding_.empty() ? encoding_ : active_encoding_)) {
-            ULONG wr = 0;
-            out_stream_->ptr->Write("", 0, &wr);
+            if (probe_com_vtable(out_stream_->ptr, 5)) {
+                ULONG wr = 0;
+                tt::AppCall app;
+                out_stream_->ptr->Write("", 0, &wr);
+            }
         }
         ComBox<ISequentialStream_> s; s.swap(out_stream_);
         ComBox<IUnknown> u; u.swap(out_unk_);
@@ -32114,7 +32128,7 @@ class MXWriterObj final : public IMXWriter_ {
 
         /* Read attributes from guest ISAXAttributes OUTSIDE mu_! */
         std::vector<std::pair<std::u16string, std::u16string>> attrs;
-        if (probe_com_vtable(pAttr, 13)) {
+        if (probe_com_vtable(pAttr, 14)) {
             int32_t count = 0;
             HRESULT lhr;
             { tt::AppCall app; lhr = pAttr->getLength(&count); }

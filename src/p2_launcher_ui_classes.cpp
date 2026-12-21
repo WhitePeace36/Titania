@@ -10081,7 +10081,7 @@ public:
                 any_aborted = TRUE;
                 notify_post_move(post_tsf, src_it, dst_it, post_name, HRESULT_ERROR_FILE_NOT_FOUND_, nullptr, item_sink);
                 if (src_it) src_it->Release();
-                if (dst_it) dst_it->Release();
+                guest_release(dst_it);
                 return S_OK;
             }
             DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)target.c_str()) : 0xFFFFFFFFu;
@@ -10092,7 +10092,7 @@ public:
                 any_aborted = TRUE;
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineFldIsFileDest, nullptr, item_sink);
                 if (src_it) src_it->Release();
-                if (dst_it) dst_it->Release();
+                guest_release(dst_it);
                 return S_OK;
             }
             if (src_dir && tgt_dir) {
@@ -10112,7 +10112,7 @@ public:
                     any_aborted = TRUE;
                     notify_post_move(post_tsf, src_it, dst_it, post_name, (HRESULT)0x80070005u /* E_ACCESSDENIED */, nullptr, item_sink);
                     if (src_it) src_it->Release();
-                    if (dst_it) dst_it->Release();
+                    guest_release(dst_it);
                     return S_OK;
                 }
                 /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
@@ -10144,7 +10144,7 @@ public:
                 if (fn_rmd) fn_rmd((const WCHAR *)sp.c_str());
                 if (tgt_it) tgt_it->Release();
                 if (src_it) src_it->Release();
-                if (dst_it) dst_it->Release();
+                guest_release(dst_it);
                 return S_OK;
             }
             HRESULT hr = run_shfo(1u /* FO_MOVE */, sp, &target);
@@ -10157,7 +10157,7 @@ public:
                 if (created) created->Release();
             }
             if (src_it) src_it->Release();
-            if (dst_it) dst_it->Release();
+            guest_release(dst_it);
             return S_OK;
         };
 

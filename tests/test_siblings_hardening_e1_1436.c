@@ -59,6 +59,12 @@ static const GUID kIID_ISAXContentHandler   = { 0x1545cdfa, 0x9e4e, 0x4497, { 0x
 static const GUID kIID_IMXWriter            = { 0x4d7ff4ba, 0x1565, 0x4ea8, { 0x94, 0xe1, 0x6e, 0x72, 0x4a, 0x46, 0xf9, 0x8d } };
 
 static const GUID kCLSID_JScript            = { 0xf414c260, 0x6ac0, 0x11cf, { 0xb6, 0xd1, 0x00, 0xaa, 0x00, 0xbb, 0xbb, 0x58 } };
+static const GUID kCLSID_VBScript           = { 0xb54f3741, 0x5b07, 0x11cf, { 0xa4, 0xb0, 0x00, 0xaa, 0x00, 0x4a, 0x55, 0xe8 } };
+static const GUID kCLSID_FileSystemObject   = { 0x0d43fe01, 0xf093, 0x11cf, { 0x89, 0x40, 0x00, 0xa0, 0xc9, 0x05, 0x42, 0x28 } };
+static const GUID kIID_IFileSystem          = { 0x0ab5a3d0, 0xe5b6, 0x11d0, { 0xab, 0xf5, 0x00, 0xa0, 0xc9, 0x0f, 0xff, 0xc0 } };
+static const GUID kIID_IDispatchEx          = { 0xa6ef9860, 0xc720, 0x11d0, { 0x93, 0x37, 0x00, 0xa0, 0xc9, 0x0d, 0xca, 0xa9 } };
+static const GUID kIID_ISequentialStream    = { 0x0c733a30, 0x2a1c, 0x11ce, { 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d } };
+static const GUID kIID_IShellItem           = { 0x43826d1e, 0xe718, 0x42ee, { 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe } };
 static const GUID kIID_IActiveScript        = { 0xbb1a2ae1, 0xa4f9, 0x11cf, { 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64 } };
 static const GUID kIID_IActiveScriptSite    = { 0xdb01a1e3, 0xa42b, 0x11cf, { 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64 } };
 #ifdef _WIN64
@@ -188,7 +194,9 @@ typedef struct {
     HRESULT (WINAPI *SetProgressMessage)(void *, LPCWSTR);
     HRESULT (WINAPI *SetProgressDialog)(void *, IUnknown *);
     HRESULT (WINAPI *SetProperties)(void *, IUnknown *);
-    void *pad[12];
+    void *pad_a[5];
+    HRESULT (WINAPI *MoveItem)(void *, void *, void *, LPCWSTR, IUnknown *);
+    void *pad_b[6];
     HRESULT (WINAPI *PerformOperations)(void *);
     HRESULT (WINAPI *GetAnyOperationsAborted)(void *, BOOL *);
 } IFileOpVtbl_;
@@ -376,6 +384,52 @@ typedef struct {
     HRESULT (WINAPI *GetScriptDispatch)(void *, LPCWSTR, IDispatch **);
 } IActiveScriptVtbl_;
 typedef struct { IActiveScriptVtbl_ *lpVtbl; } IActiveScript_;
+
+typedef struct {
+    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *putDocumentLocator)(void *, IUnknown *);
+    HRESULT (WINAPI *startDocument)(void *);
+    HRESULT (WINAPI *endDocument)(void *);
+    HRESULT (WINAPI *startPrefixMapping)(void *, const WCHAR *, int32_t, const WCHAR *, int32_t);
+    HRESULT (WINAPI *endPrefixMapping)(void *, const WCHAR *, int32_t);
+    HRESULT (WINAPI *startElement)(void *, const WCHAR *, int32_t, const WCHAR *, int32_t, const WCHAR *, int32_t, void *);
+    HRESULT (WINAPI *endElement)(void *, const WCHAR *, int32_t, const WCHAR *, int32_t, const WCHAR *, int32_t);
+} ISAXContentHandlerVtbl_;
+typedef struct { ISAXContentHandlerVtbl_ *lpVtbl; } ISAXContentHandler_;
+
+typedef struct {
+    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    void *disp[4];
+    HRESULT (WINAPI *get_Line)(void *, LONG *);
+    HRESULT (WINAPI *get_Column)(void *, LONG *);
+    HRESULT (WINAPI *get_AtEndOfStream)(void *, VARIANT_BOOL *);
+    HRESULT (WINAPI *get_AtEndOfLine)(void *, VARIANT_BOOL *);
+    HRESULT (WINAPI *Read)(void *, LONG, BSTR *);
+    HRESULT (WINAPI *ReadLine)(void *, BSTR *);
+    HRESULT (WINAPI *ReadAll)(void *, BSTR *);
+    HRESULT (WINAPI *Write)(void *, BSTR);
+    HRESULT (WINAPI *WriteLine)(void *, BSTR);
+    HRESULT (WINAPI *WriteBlankLines)(void *, LONG);
+    HRESULT (WINAPI *Skip)(void *, LONG);
+    HRESULT (WINAPI *SkipLine)(void *);
+    HRESULT (WINAPI *Close)(void *);
+} ITextStreamVtbl_;
+typedef struct { ITextStreamVtbl_ *lpVtbl; } ITextStream_;
+
+typedef struct {
+    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    void *disp[4];
+    void *pad[23];
+    HRESULT (WINAPI *CreateTextFile)(void *, BSTR, VARIANT_BOOL, VARIANT_BOOL, ITextStream_ **);
+    HRESULT (WINAPI *OpenTextFile)(void *, BSTR, LONG, VARIANT_BOOL, LONG, ITextStream_ **);
+} IFileSystemVtbl_;
+typedef struct { IFileSystemVtbl_ *lpVtbl; } IFileSystem_;
 
 typedef struct {
     HRESULT (WINAPI *QI)(void *, REFIID, void **);
@@ -794,6 +848,7 @@ static void test_web_script_classes(void)
 
     IOleObject *hh_ole = NULL;
     hr = CoCreateInstance(&kCLSID_HHCtrl, NULL, CLSCTX_INPROC_SERVER, &IID_IOleObject, (void **)&hh_ole);
+    CHECK(SUCCEEDED(hr) && hh_ole != NULL);
     if (SUCCEEDED(hr) && hh_ole) {
         CHECK(IOleObject_SetClientSite(hh_ole, (IOleClientSite *)g_noaccess) == E_INVALIDARG);
         CHECK(IOleObject_SetClientSite(hh_ole, (IOleClientSite *)&g_bad_null_slot_com) == E_INVALIDARG);
@@ -855,6 +910,276 @@ static void test_web_script_classes(void)
     }
 }
 
+/* ================================================================ 2f. Review findings 1-5 pins */
+
+/* Finding 1a: 13-slot ISAXAttributes (slot 13 = getValue is NULL) */
+typedef struct { void **lpVtbl; LONG refs; int get_len_hits; } Short13SaxAttrs;
+static HRESULT WINAPI s13_qi(void *i, REFIID r, void **p) { (void)i; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI s13_ar(void *i) { return (ULONG)InterlockedIncrement(&((Short13SaxAttrs *)i)->refs); }
+static ULONG WINAPI s13_rl(void *i) { return (ULONG)InterlockedDecrement(&((Short13SaxAttrs *)i)->refs); }
+static HRESULT WINAPI s13_gl(void *i, int32_t *n) { ((Short13SaxAttrs *)i)->get_len_hits++; if (n) *n = 1; return S_OK; }
+static void *g_short13_sax_vtbl[14] = {
+    (void *)s13_qi, (void *)s13_ar, (void *)s13_rl, (void *)s13_gl,
+    (void *)dummy_slot, (void *)dummy_slot, (void *)dummy_slot, (void *)dummy_slot,
+    (void *)dummy_slot, (void *)dummy_slot, (void *)dummy_slot, (void *)dummy_slot,
+    (void *)dummy_slot, NULL /* slot 13 getValue missing */
+};
+
+/* Finding 1b: 12-slot IDispatchEx (slots 12..13 = GetMemberName/GetNextDispID are NULL) */
+typedef struct { void **lpVtbl; LONG refs; int release_hits; } Short12DispEx;
+static HRESULT WINAPI s12_qi(void *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IDispatch) || IsEqualGUID(r, &kIID_IDispatchEx)) {
+        InterlockedIncrement(&((Short12DispEx *)i)->refs);
+        *p = i;
+        return S_OK;
+    }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI s12_ar(void *i) { return (ULONG)InterlockedIncrement(&((Short12DispEx *)i)->refs); }
+static ULONG WINAPI s12_rl(void *i) { Short12DispEx *s = (Short12DispEx *)i; s->release_hits++; return (ULONG)InterlockedDecrement(&s->refs); }
+static void *g_short12_dex_vtbl[14] = {
+    (void *)s12_qi, (void *)s12_ar, (void *)s12_rl,
+    (void *)hsd_gtic, (void *)hsd_gti, (void *)hsd_gidon, (void *)hsd_invoke,
+    (void *)dummy_slot, (void *)dummy_slot, (void *)dummy_slot, (void *)dummy_slot,
+    (void *)dummy_slot, NULL, NULL /* slots 12..13 missing */
+};
+
+/* Finding 3: Guest ISequentialStream for ~MXWriterObj() 0-byte trailing flush */
+typedef struct { void **lpVtbl; LONG refs; int write_hits; int zero_write_hits; } GuestSeqStream;
+static HRESULT WINAPI gss_qi(void *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &kIID_ISequentialStream)) {
+        InterlockedIncrement(&((GuestSeqStream *)i)->refs);
+        *p = i;
+        return S_OK;
+    }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI gss_ar(void *i) { return (ULONG)InterlockedIncrement(&((GuestSeqStream *)i)->refs); }
+static ULONG WINAPI gss_rl(void *i) { return (ULONG)InterlockedDecrement(&((GuestSeqStream *)i)->refs); }
+static HRESULT WINAPI gss_read(void *i, void *pv, ULONG cb, ULONG *r) { (void)i; (void)pv; (void)cb; if (r) *r = 0; return S_FALSE; }
+static HRESULT WINAPI gss_write(void *i, const void *pv, ULONG cb, ULONG *w)
+{
+    GuestSeqStream *s = (GuestSeqStream *)i;
+    (void)pv;
+    s->write_hits++;
+    if (cb == 0) s->zero_write_hits++;
+    if (w) *w = cb;
+    return S_OK;
+}
+static void *g_gss_vtbl[5] = { (void *)gss_qi, (void *)gss_ar, (void *)gss_rl, (void *)gss_read, (void *)gss_write };
+
+/* Finding 4: Guest IShellItem for FileOperation::MoveItem -> PerformOperations dst_it guest_release */
+typedef struct { void **lpVtbl; LONG refs; int release_hits; const WCHAR *path; } GuestShellItem;
+static HRESULT WINAPI gsi_qi(void *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &kIID_IShellItem)) {
+        InterlockedIncrement(&((GuestShellItem *)i)->refs);
+        *p = i;
+        return S_OK;
+    }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI gsi_ar(void *i) { return (ULONG)InterlockedIncrement(&((GuestShellItem *)i)->refs); }
+static ULONG WINAPI gsi_rl(void *i) { GuestShellItem *g = (GuestShellItem *)i; g->release_hits++; return (ULONG)InterlockedDecrement(&g->refs); }
+static HRESULT WINAPI gsi_bind(void *i, void *b, REFGUID g, REFIID r, void **p) { (void)i; (void)b; (void)g; (void)r; if (p) *p = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI gsi_parent(void *i, void **p) { (void)i; if (p) *p = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI gsi_getname(void *i, DWORD sigdn, LPWSTR *out)
+{
+    GuestShellItem *g = (GuestShellItem *)i;
+    (void)sigdn;
+    if (!out) return E_POINTER;
+    size_t len = wcslen(g->path);
+    LPWSTR cp = (LPWSTR)CoTaskMemAlloc((len + 1) * sizeof(WCHAR));
+    if (!cp) return E_OUTOFMEMORY;
+    memcpy(cp, g->path, (len + 1) * sizeof(WCHAR));
+    *out = cp;
+    return S_OK;
+}
+static HRESULT WINAPI gsi_getattrs(void *i, DWORD m, DWORD *o) { (void)i; (void)m; if (o) *o = 0; return S_OK; }
+static HRESULT WINAPI gsi_cmp(void *i, void *o, DWORD h, int *r) { (void)i; (void)o; (void)h; if (r) *r = 0; return S_OK; }
+static void *g_gsi_vtbl[8] = {
+    (void *)gsi_qi, (void *)gsi_ar, (void *)gsi_rl,
+    (void *)gsi_bind, (void *)gsi_parent, (void *)gsi_getname, (void *)gsi_getattrs, (void *)gsi_cmp
+};
+
+/* Finding 5: Partial 3-slot ITypeInfo (fails 13-slot probe) -> must be released with 0 ref leak */
+typedef struct { void **lpVtbl; LONG refs; int release_hits; } Short3TypeInfo;
+static HRESULT WINAPI s3ti_qi(void *i, REFIID r, void **p) { (void)i; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI s3ti_ar(void *i) { return (ULONG)InterlockedIncrement(&((Short3TypeInfo *)i)->refs); }
+static ULONG WINAPI s3ti_rl(void *i) { Short3TypeInfo *t = (Short3TypeInfo *)i; t->release_hits++; return (ULONG)InterlockedDecrement(&t->refs); }
+static void *g_short3_ti_vtbl[13] = { (void *)s3ti_qi, (void *)s3ti_ar, (void *)s3ti_rl, NULL };
+
+typedef struct { void **lpVtbl; LONG refs; Short3TypeInfo *ti; } ShortTiDisp;
+static HRESULT WINAPI stid_qi(void *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IDispatch)) {
+        InterlockedIncrement(&((ShortTiDisp *)i)->refs);
+        *p = i;
+        return S_OK;
+    }
+    *p = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI stid_ar(void *i) { return (ULONG)InterlockedIncrement(&((ShortTiDisp *)i)->refs); }
+static ULONG WINAPI stid_rl(void *i) { return (ULONG)InterlockedDecrement(&((ShortTiDisp *)i)->refs); }
+static HRESULT WINAPI stid_gti(void *i, UINT idx, LCID l, ITypeInfo **out)
+{
+    ShortTiDisp *d = (ShortTiDisp *)i;
+    (void)idx; (void)l;
+    if (!out) return E_POINTER;
+    InterlockedIncrement(&d->ti->refs);
+    *out = (ITypeInfo *)d->ti;
+    return S_OK;
+}
+static void *g_stid_vtbl[7] = {
+    (void *)stid_qi, (void *)stid_ar, (void *)stid_rl,
+    (void *)hsd_gtic, (void *)stid_gti, (void *)hsd_gidon, (void *)hsd_invoke
+};
+
+static void test_review_findings_1_to_5(void)
+{
+    /* Finding 1a + 3: 13-slot ISAXAttributes rejected + ~MXWriterObj() 0-byte flush in AppCall */
+    IMXWriter_ *wrt = NULL;
+    HRESULT hr = CoCreateInstance(&kCLSID_MXXMLWriter60, NULL, CLSCTX_INPROC_SERVER, &kIID_IMXWriter, (void **)&wrt);
+    CHECK(SUCCEEDED(hr) && wrt != NULL);
+    if (wrt) {
+        BSTR utf8 = SysAllocString(L"UTF-8");
+        CHECK(wrt->lpVtbl->put_encoding(wrt, utf8) == S_OK);
+        SysFreeString(utf8);
+        GuestSeqStream gss = { g_gss_vtbl, 1, 0, 0 };
+        VARIANT outv; VariantInit(&outv);
+        outv.vt = VT_UNKNOWN; outv.punkVal = (IUnknown *)&gss;
+        CHECK(wrt->lpVtbl->put_output(wrt, outv) == S_OK);
+        CHECK(gss.refs >= 2);
+
+        ISAXContentHandler_ *ch = NULL;
+        CHECK(wrt->lpVtbl->QI(wrt, &kIID_ISAXContentHandler, (void **)&ch) == S_OK && ch != NULL);
+        if (ch) {
+            Short13SaxAttrs s13 = { g_short13_sax_vtbl, 1, 0 };
+            CHECK(ch->lpVtbl->startDocument(ch) == S_OK);
+            CHECK(ch->lpVtbl->startElement(ch, L"", 0, L"e", 1, L"e", 1, &s13) == S_OK);
+            CHECK(s13.get_len_hits == 0); /* rejected by 14-slot probe before touching getLength/getValue */
+            CHECK(ch->lpVtbl->endElement(ch, L"", 0, L"e", 1, L"e", 1) == S_OK);
+            ch->lpVtbl->Release(ch);
+        }
+        wrt->lpVtbl->Release(wrt); /* triggers ~MXWriterObj() trailing 0-byte Write inside AppCall */
+        CHECK(gss.refs == 1 && gss.write_hits >= 1 && gss.zero_write_hits >= 1);
+    }
+
+    /* Finding 1b: 12-slot IDispatchEx rejected by 14-slot probe during JScript for..in with 0 ref leak */
+    IActiveScript_ *js = NULL;
+    hr = CoCreateInstance(&kCLSID_JScript, NULL, CLSCTX_INPROC_SERVER, &kIID_IActiveScript, (void **)&js);
+    CHECK(SUCCEEDED(hr) && js != NULL);
+    if (js) {
+        IActiveScriptParse_ *jsp = NULL;
+        CHECK(js->lpVtbl->QI(js, &kIID_IActiveScriptParse, (void **)&jsp) == S_OK && jsp != NULL);
+        if (jsp) {
+            CHECK(jsp->lpVtbl->InitNew(jsp) == S_OK);
+            Short12DispEx s12 = { g_short12_dex_vtbl, 1, 0 };
+            TestScriptSite site = { g_site_vtbl, 1, (IUnknown *)&s12, NULL };
+            CHECK(js->lpVtbl->SetScriptSite(js, &site) == S_OK);
+            CHECK(js->lpVtbl->AddNamedItem(js, L"hostileFake", 2) == S_OK);
+            CHECK(js->lpVtbl->SetScriptState(js, 1) == S_OK);
+            VARIANT res; VariantInit(&res);
+            EXCEPINFO ei; memset(&ei, 0, sizeof(ei));
+            hr = jsp->lpVtbl->ParseScriptText(jsp, L"var c = 0; for (var k in hostileFake) c++; c;", NULL, NULL, NULL, 0, 0, 0, &res, &ei);
+            CHECK(SUCCEEDED(hr));
+            VariantClear(&res);
+            CHECK(js->lpVtbl->Close(js) == S_OK);
+            CHECK(s12.refs == 1 && s12.release_hits >= 1);
+            jsp->lpVtbl->Release(jsp);
+        }
+        js->lpVtbl->Release(js);
+    }
+
+    /* Finding 2: TextStream get_AtEndOfStream / get_AtEndOfLine off-lock bad out-ptrs + valid reads */
+    IFileSystem_ *fso = NULL;
+    hr = CoCreateInstance(&kCLSID_FileSystemObject, NULL, CLSCTX_INPROC_SERVER, &kIID_IFileSystem, (void **)&fso);
+    CHECK(SUCCEEDED(hr) && fso != NULL);
+    if (fso) {
+        WCHAR tmpdir[MAX_PATH], tmpfile[MAX_PATH];
+        CHECK(GetTempPathW(MAX_PATH, tmpdir) > 0);
+        CHECK(GetTempFileNameW(tmpdir, L"t14", 0, tmpfile) != 0);
+        BSTR bpath = SysAllocString(tmpfile);
+        ITextStream_ *ts = NULL;
+        CHECK(fso->lpVtbl->CreateTextFile(fso, bpath, VARIANT_TRUE, VARIANT_FALSE, &ts) == S_OK && ts != NULL);
+        if (ts) {
+            BSTR line = SysAllocString(L"ab\r\n");
+            CHECK(ts->lpVtbl->Write(ts, line) == S_OK);
+            SysFreeString(line);
+            CHECK(ts->lpVtbl->Close(ts) == S_OK);
+            ts->lpVtbl->Release(ts);
+            ts = NULL;
+        }
+        CHECK(fso->lpVtbl->OpenTextFile(fso, bpath, 1 /* ForReading */, VARIANT_FALSE, 0, &ts) == S_OK && ts != NULL);
+        if (ts) {
+            CHECK(ts->lpVtbl->get_AtEndOfStream(ts, (VARIANT_BOOL *)g_noaccess) == E_POINTER);
+            CHECK(ts->lpVtbl->get_AtEndOfLine(ts, (VARIANT_BOOL *)g_noaccess) == E_POINTER);
+            VARIANT_BOOL eos = VARIANT_TRUE, eol = VARIANT_TRUE;
+            CHECK(ts->lpVtbl->get_AtEndOfStream(ts, &eos) == S_OK && eos == VARIANT_FALSE);
+            CHECK(ts->lpVtbl->get_AtEndOfLine(ts, &eol) == S_OK && eol == VARIANT_FALSE);
+            CHECK(ts->lpVtbl->Close(ts) == S_OK);
+            ts->lpVtbl->Release(ts);
+        }
+        DeleteFileW(tmpfile);
+        SysFreeString(bpath);
+        fso->lpVtbl->Release(fso);
+    }
+
+    /* Finding 4: FileOperation::MoveItem guest IShellItem dst_it released via guest_release */
+    IFileOp_ *fop = NULL;
+    hr = CoCreateInstance(&kCLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER, &kIID_IFileOperation, (void **)&fop);
+    CHECK(SUCCEEDED(hr) && fop != NULL);
+    if (fop) {
+        WCHAR tmpdir[MAX_PATH], nosrc[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmpdir);
+        swprintf(nosrc, MAX_PATH, L"%stt1436_no_such_src_file.tmp", tmpdir);
+        GuestShellItem src_si = { g_gsi_vtbl, 1, 0, nosrc };
+        GuestShellItem dst_si = { g_gsi_vtbl, 1, 0, tmpdir };
+        CHECK(fop->lpVtbl->MoveItem(fop, &src_si, &dst_si, NULL, NULL) == S_OK);
+        (void)fop->lpVtbl->PerformOperations(fop);
+        fop->lpVtbl->Release(fop);
+        CHECK(dst_si.refs == 1 && dst_si.release_hits >= 1);
+        CHECK(src_si.refs == 1);
+    }
+
+    /* Finding 5: VBScript TypeName() partial-vtable 3-slot ITypeInfo zero ref leak */
+    IActiveScript_ *vbs = NULL;
+    hr = CoCreateInstance(&kCLSID_VBScript, NULL, CLSCTX_INPROC_SERVER, &kIID_IActiveScript, (void **)&vbs);
+    CHECK(SUCCEEDED(hr) && vbs != NULL);
+    if (vbs) {
+        IActiveScriptParse_ *vbsp = NULL;
+        CHECK(vbs->lpVtbl->QI(vbs, &kIID_IActiveScriptParse, (void **)&vbsp) == S_OK && vbsp != NULL);
+        if (vbsp) {
+            CHECK(vbsp->lpVtbl->InitNew(vbsp) == S_OK);
+            Short3TypeInfo s3ti = { g_short3_ti_vtbl, 1, 0 };
+            ShortTiDisp stid = { g_stid_vtbl, 1, &s3ti };
+            TestScriptSite site = { g_site_vtbl, 1, (IUnknown *)&stid, NULL };
+            CHECK(vbs->lpVtbl->SetScriptSite(vbs, &site) == S_OK);
+            CHECK(vbs->lpVtbl->AddNamedItem(vbs, L"hostileFake", 2) == S_OK);
+            CHECK(vbs->lpVtbl->SetScriptState(vbs, 1) == S_OK);
+            VARIANT res; VariantInit(&res);
+            EXCEPINFO ei; memset(&ei, 0, sizeof(ei));
+            hr = vbsp->lpVtbl->ParseScriptText(vbsp, L"TypeName(hostileFake)", NULL, NULL, NULL, 0, 0, 0x20, &res, &ei);
+            CHECK(SUCCEEDED(hr) && res.vt == VT_BSTR && res.bstrVal && wcscmp(res.bstrVal, L"Object") == 0);
+            VariantClear(&res);
+            CHECK(s3ti.refs == 1 && s3ti.release_hits == 1);
+            CHECK(vbs->lpVtbl->Close(vbs) == S_OK);
+            vbsp->lpVtbl->Release(vbsp);
+        }
+        vbs->lpVtbl->Release(vbs);
+    }
+}
+
 /* ================================================================ 3. kbdlayout French 0x40c */
 
 static void test_kbdlayout_fr_040c(void)
@@ -896,6 +1221,7 @@ int main(void)
 
     test_launcher_ui_classes();
     test_web_script_classes();
+    test_review_findings_1_to_5();
     test_kbdlayout_fr_040c();
 
     CoUninitialize();
