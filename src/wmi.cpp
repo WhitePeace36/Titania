@@ -2924,7 +2924,7 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
         if (ieq(n, "__SUPERCLASS"))     { auto d = class_derivation(o_); tmp = { "__SUPERCLASS", CIM_STRING, d.empty() ? "" : d[0], 0, d.empty(), 0.0, {} }; return true; }
         if (ieq(n, "__DYNASTY"))        { auto d = class_derivation(o_); tmp = { "__DYNASTY", CIM_STRING, d.empty() ? o_.cls : d.back(), 0, o_.cls.empty(), 0.0, {} }; return true; }
         if (ieq(n, "__RELPATH"))        { std::string rp = make_relpath(o_); tmp = { "__RELPATH", CIM_STRING, rp, 0, rp.empty(), 0.0, {} }; return true; }
-        if (ieq(n, "__PATH"))           { std::string rp = make_relpath(o_); std::string full = rp.empty() ? "" : "\\\\" + hostname_upper() + "\\" + o_.ns + ":" + rp; tmp = { "__PATH", CIM_STRING, full, 0, full.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__PATH"))           { std::string rp = make_relpath(o_); std::string full = (rp.empty() || o_.ns.empty() || o_.null_server) ? "" : "\\\\" + hostname_upper() + "\\" + o_.ns + ":" + rp; tmp = { "__PATH", CIM_STRING, full, 0, full.empty(), 0.0, {} }; return true; }
         if (ieq(n, "__DERIVATION"))     { is_derivation = true; return true; }
         return false;
     }
@@ -4421,7 +4421,9 @@ public:
         pthread_mutex_lock(&async_lock_);
         rem.swap(notif_sinks_);
         pthread_mutex_unlock(&async_lock_);
-        for (IWbemObjectSink *s : rem) s->Release();
+        for (IWbemObjectSink *s : rem) {
+            if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+        }
         pthread_mutex_destroy(&async_lock_);
     }
 
@@ -4478,7 +4480,9 @@ public:
             else ++it;
         }
         pthread_mutex_unlock(&async_lock_);
-        for (IWbemObjectSink *s : to_rel) s->Release();
+        for (IWbemObjectSink *s : to_rel) {
+            if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+        }
         return S_OK;
     }
     HRESULT WINAPI QueryObjectSink(LONG, IWbemObjectSink **s) override { if (s) *s = nullptr; return WBEM_E_NOT_SUPPORTED; }
@@ -4698,10 +4702,14 @@ public:
     HRESULT WINAPI ExecNotificationQuery(BSTR, BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI ExecNotificationQueryAsync(BSTR lang, BSTR text, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !tt_probe_com_iface(sink, 5) || !lang || !*lang || !text || !*text) return WBEM_E_INVALID_PARAMETER;
-        if (!ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        if (!parse_wql(u8(text)).ok) return WBEM_E_INVALID_QUERY;
-        sink->AddRef();
+        std::u16string lang_u16, text_u16;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) ||
+            !lang || !tt_read_guest_wstr(lang, lang_u16) || lang_u16.empty() ||
+            !text || !tt_read_guest_wstr(text, text_u16) || text_u16.empty())
+            return WBEM_E_INVALID_PARAMETER;
+        if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (!parse_wql(tt_u16_to_utf8(text_u16)).ok) return WBEM_E_INVALID_QUERY;
+        { tt::AppCall app; sink->AddRef(); }
         pthread_mutex_lock(&async_lock_);
         notif_sinks_.push_back(sink);
         pthread_mutex_unlock(&async_lock_);

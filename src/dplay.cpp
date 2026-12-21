@@ -1243,13 +1243,14 @@ static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *pAppDesc, v
         if (!tt_mem_writable(phAsyncHandle, sizeof(DWORD))) return E_POINTER;
         *phAsyncHandle = op;
     }
-    if (handler) {
+    if (handler && tt_mem_readable((const void *)handler, 1)) {
         DPNMSG_CONNECT_COMPLETE_ cc = {};
         cc.dwSize = sizeof(cc);
         cc.hAsyncOp = sync ? 0 : op;
         cc.pvUserContext = pvAsyncCtx;
         cc.hResultCode = DPN_OK_;
         cc.dpnidLocal = 2;
+        tt::AppCall app;
         handler(uctx, 0xFFFF0005u /* DPN_MSGID_CONNECT_COMPLETE */, &cc);
     }
     return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */

@@ -14,6 +14,7 @@
 #include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
+#include "util/guest_probe.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -986,11 +987,15 @@ static BOOL configure_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *por
 {
     (void)hwnd;
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!port || !*port) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    std::u16string port_copy;
+    if (!port || !tt_read_guest_wstr(port, port_copy) || port_copy.empty()) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
-    for (const auto &p : s.ports) if (tt_ws_same_name(p.name, port)) return TRUE;
+    for (const auto &p : s.ports) if (tt_ws_same_name(p.name, (const WCHAR *)port_copy.c_str())) return TRUE;
     tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
@@ -3227,8 +3232,12 @@ WINAPI BOOL localui_add_port(LPCWSTR srv, HWND hwnd, LPCWSTR monitor, LPWSTR *ou
 WINAPI BOOL localui_configure_port(LPCWSTR srv, HWND hwnd, LPCWSTR port)
 {
     if (!is_local_server(srv)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!port || !tt_mem_readable(port, sizeof(WCHAR)) || !*port) { tt_set_last_error(ERR_UNKNOWN_PORT_); return FALSE; }
-    BOOL r = configure_port_impl(srv, hwnd, port);
+    std::u16string port_copy;
+    if (!port || !tt_read_guest_wstr(port, port_copy) || port_copy.empty()) {
+        tt_set_last_error(ERR_UNKNOWN_PORT_);
+        return FALSE;
+    }
+    BOOL r = configure_port_impl(srv, hwnd, (const WCHAR *)port_copy.c_str());
     if (!r && tt_get_last_error() == ERR_NOT_SUPPORTED_) tt_set_last_error(ERR_UNKNOWN_PORT_);
     return r;
 }

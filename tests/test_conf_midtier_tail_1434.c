@@ -61,6 +61,11 @@ static void test_localui(void)
                 BOOL r = ui->pfnConfigurePortUI(NULL, NULL, L"no_such_port_1434:");
                 CHECK(!r && GetLastError() == ERROR_UNKNOWN_PORT,
                       "ConfigurePortUI bad port: r=%d err=%lu", r, GetLastError());
+                /* Unreadable port pointer must fail cleanly without faulting under lock */
+                SetLastError(0xdeadbeef);
+                r = ui->pfnConfigurePortUI(NULL, NULL, (PCWSTR)(intptr_t)0x1000);
+                CHECK(!r && GetLastError() == ERROR_UNKNOWN_PORT,
+                      "ConfigurePortUI unreadable port: r=%d err=%lu", r, GetLastError());
             }
         }
         FreeLibrary(mod);
@@ -75,6 +80,10 @@ static void test_localui(void)
             BOOL r = pCfg(NULL, NULL, (LPWSTR)L"no_such_port_1434:");
             CHECK(!r && GetLastError() == ERROR_NOT_SUPPORTED,
                   "winspool ConfigurePortW: r=%d err=%lu", r, GetLastError());
+            SetLastError(0xdeadbeef);
+            r = pCfg(NULL, NULL, (LPWSTR)(intptr_t)0x1000);
+            CHECK(!r && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "winspool ConfigurePortW bad ptr: r=%d err=%lu", r, GetLastError());
         }
         FreeLibrary(sp);
     }
@@ -650,14 +659,42 @@ static void test_wbemprox(void)
     if (svc) {
         BSTR wql = SysAllocString(L"WQL");
 
-        /* ExecNotificationQueryAsync + CancelAsyncCall */
+        /* ExecNotificationQueryAsync + CancelAsyncCall + bad sink/lang/text probes */
         TestWbemSink sink = { &g_sink_vtbl, 1 };
         BSTR nq = SysAllocString(L"SELECT * FROM Win32_ProcessStartTrace");
         hr = IWbemServices_ExecNotificationQueryAsync(svc, wql, nq, 0, NULL, (IWbemObjectSink *)&sink);
         CHECK(hr == S_OK && sink.refs == 2, "ExecNotificationQueryAsync hr=0x%08lx refs=%ld", (unsigned long)hr, sink.refs);
         hr = IWbemServices_CancelAsyncCall(svc, (IWbemObjectSink *)&sink);
         CHECK(hr == S_OK && sink.refs == 1, "CancelAsyncCall hr=0x%08lx refs=%ld", (unsigned long)hr, sink.refs);
+
+        IWbemObjectSinkVtbl bad_sink_vtbl = { sink_qi, sink_addref, sink_release, NULL, NULL };
+        TestWbemSink bad_sink = { &bad_sink_vtbl, 1 };
+        hr = IWbemServices_ExecNotificationQueryAsync(svc, wql, nq, 0, NULL, (IWbemObjectSink *)&bad_sink);
+        CHECK(hr == (HRESULT)WBEM_E_INVALID_PARAMETER && bad_sink.refs == 1,
+              "ExecNotificationQueryAsync bad sink vtable hr=0x%08lx", (unsigned long)hr);
+        hr = IWbemServices_ExecNotificationQueryAsync(svc, (BSTR)(intptr_t)0x1000, nq, 0, NULL, (IWbemObjectSink *)&sink);
+        CHECK(hr == (HRESULT)WBEM_E_INVALID_PARAMETER, "ExecNotificationQueryAsync bad lang hr=0x%08lx", (unsigned long)hr);
+        hr = IWbemServices_ExecNotificationQueryAsync(svc, wql, (BSTR)(intptr_t)0x1000, 0, NULL, (IWbemObjectSink *)&sink);
+        CHECK(hr == (HRESULT)WBEM_E_INVALID_PARAMETER, "ExecNotificationQueryAsync bad text hr=0x%08lx", (unsigned long)hr);
         SysFreeString(nq);
+
+        /* Projected SELECT key-only must return VT_NULL for __PATH */
+        BSTR kq = SysAllocString(L"SELECT DeviceID FROM Win32_LogicalDisk");
+        IEnumWbemClassObject *ken = NULL;
+        hr = IWbemServices_ExecQuery(svc, wql, kq, 0, NULL, &ken);
+        CHECK(hr == S_OK && ken != NULL, "projected key-only SELECT LogicalDisk hr=0x%08lx", (unsigned long)hr);
+        if (ken) {
+            ULONG got = 0; IWbemClassObject *kobj = NULL;
+            if (IEnumWbemClassObject_Next(ken, WBEM_INFINITE, 1, &kobj, &got) == S_OK && got == 1 && kobj) {
+                VARIANT kv; VariantInit(&kv);
+                CHECK(IWbemClassObject_Get(kobj, L"__PATH", 0, &kv, NULL, NULL) == S_OK && V_VT(&kv) == VT_NULL,
+                      "projected key-only __PATH vt=%u", V_VT(&kv));
+                VariantClear(&kv);
+                IWbemClassObject_Release(kobj);
+            }
+            IEnumWbemClassObject_Release(ken);
+        }
+        SysFreeString(kq);
 
         /* Invalid escape in WQL LIKE -> WBEM_E_INVALID_QUERY */
         BSTR badq = SysAllocString(L"SELECT * FROM Win32_VideoController WHERE PNPDeviceID LIKE \"PCI\\%\"");
@@ -786,6 +823,8 @@ typedef struct VecViewVtbl {
     HRESULT (WINAPI *GetTrustLevel)(void *, int *);
     HRESULT (WINAPI *GetAt)(void *, uint32_t, void **);
     HRESULT (WINAPI *get_Size)(void *, uint32_t *);
+    HRESULT (WINAPI *IndexOf)(void *, void *, uint32_t *, uint8_t *);
+    HRESULT (WINAPI *GetMany)(void *, uint32_t, uint32_t, void **, uint32_t *);
 } VecViewVtbl;
 
 typedef struct DevWatcherVtbl {
@@ -891,17 +930,44 @@ static void test_winrt_devices(void)
         if (s1) {
             DevStat1Vtbl *sv = *(DevStat1Vtbl **)s1;
 
-            /* Invalid AQS filters must return E_INVALIDARG */
-            HSTRING_T bad1 = NULL, bad2 = NULL;
+            /* Invalid AQS filters (including >1024 flat AND nodes) must return E_INVALIDARG */
+            HSTRING_T bad1 = NULL, bad2 = NULL, bad_long = NULL;
             pMkStr(L"   ", 3, &bad1);
             pMkStr(L":= \"foo\"", 8, &bad2);
             void *op = NULL;
             CHECK(sv->FindAllAsyncAqs(s1, bad1, &op) == E_INVALIDARG, "FindAllAsyncAqs whitespace");
             CHECK(sv->FindAllAsyncAqs(s1, bad2, &op) == E_INVALIDARG, "FindAllAsyncAqs missing prop");
+            {
+                const WCHAR *term = L"System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
+                const WCHAR *sep = L" AND ";
+                size_t tlen = wcslen(term), slen = wcslen(sep);
+                int reps = 600; /* 600 preds + 599 AND nodes = 1199 > 1024 cap */
+                size_t total = (size_t)reps * tlen + (size_t)(reps - 1) * slen;
+                WCHAR *big = (WCHAR *)malloc((total + 1) * sizeof(WCHAR));
+                if (big) {
+                    WCHAR *p = big;
+                    for (int k = 0; k < reps; k++) {
+                        if (k) { memcpy(p, sep, slen * sizeof(WCHAR)); p += slen; }
+                        memcpy(p, term, tlen * sizeof(WCHAR)); p += tlen;
+                    }
+                    *p = 0;
+                    pMkStr(big, (UINT32)total, &bad_long);
+                    CHECK(sv->FindAllAsyncAqs(s1, bad_long, &op) == E_INVALIDARG, "FindAllAsyncAqs >1024 nodes");
+                    pDelStr(bad_long);
+                    free(big);
+                }
+            }
+            /* Bad guest COM iterable (NULL vtable slot) must fail cleanly */
+            {
+                void *bad_vtbl[4] = { NULL, NULL, NULL, NULL };
+                void *bad_obj = bad_vtbl;
+                CHECK(sv->FindAllAsyncAqsAdd(s1, NULL, &bad_obj, &op) == E_INVALIDARG,
+                      "FindAllAsyncAqsAdd bad COM iterable");
+            }
             pDelStr(bad1);
             pDelStr(bad2);
 
-            /* Valid FindAllAsync returns devices */
+            /* Valid FindAllAsync returns devices + GetMany overflow check */
             op = NULL;
             hr = sv->FindAllAsync(s1, &op);
             CHECK(hr == S_OK && op != NULL, "FindAllAsync hr=0x%08lx", (unsigned long)hr);
@@ -914,12 +980,17 @@ static void test_winrt_devices(void)
                     VecViewVtbl *vv = *(VecViewVtbl **)vec;
                     uint32_t sz = 0;
                     CHECK(vv->get_Size(vec, &sz) == S_OK && sz > 0, "FindAllAsync count=%u", sz);
+                    void *one = NULL;
+                    uint32_t actual = 99;
+                    hr = vv->GetMany(vec, 0, 0x40000001u, &one, &actual);
+                    CHECK(hr == E_POINTER && actual == 0,
+                          "GetMany overflow cap hr=0x%08lx actual=%u", (unsigned long)hr, actual);
                     vv->Release(vec);
                 }
                 av->Release(op);
             }
 
-            /* DeviceWatcher: IWeakReferenceSource, Start/EnumerationCompleted/Stop, double Start */
+            /* DeviceWatcher: bad handler vtable, Stopping status, Stop/Start restart, release-while-active */
             void *w = NULL;
             hr = sv->CreateWatcher(s1, &w);
             CHECK(hr == S_OK && w != NULL, "CreateWatcher hr=0x%08lx", (unsigned long)hr);
@@ -928,6 +999,13 @@ static void test_winrt_devices(void)
                 void *wrs = NULL;
                 CHECK(wv->QI(w, &kIID_IWeakReferenceSource, &wrs) == S_OK && wrs != NULL, "DeviceWatcher IWeakReferenceSource");
                 if (wrs) ((IUnknown *)wrs)->lpVtbl->Release((IUnknown *)wrs);
+
+                /* Bad guest handler with NULL Invoke slot must be rejected */
+                WatcherHandlerVtbl bad_wh_vtbl = { wh_qi, wh_addref, wh_release, NULL };
+                TestWatcherHandler bad_wh = { &bad_wh_vtbl, 1, NULL, 0 };
+                EventRegToken_T bt = { 0 };
+                CHECK(wv->add_Added(w, &bad_wh, &bt) == E_POINTER && bad_wh.refs == 1,
+                      "add_Added bad handler vtable");
 
                 TestWatcherHandler h_comp = { &g_wh_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL), 0 };
                 TestWatcherHandler h_stop = { &g_wh_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL), 0 };
@@ -941,14 +1019,41 @@ static void test_winrt_devices(void)
                       "EnumerationCompleted not fired (count=%ld)", h_comp.count);
 
                 CHECK(wv->Stop(w) == S_OK, "DeviceWatcher::Stop");
+                int st_after_stop = -1;
+                CHECK(wv->get_Status(w, &st_after_stop) == S_OK && (st_after_stop == 3 || st_after_stop == 4),
+                      "status after Stop=%d (expected Stopping=3 or Stopped=4)", st_after_stop);
                 CHECK(WaitForSingleObject(h_stop.ev, 5000) == WAIT_OBJECT_0 && h_stop.count == 1,
                       "Stopped not fired (count=%ld)", h_stop.count);
+
+                /* Restart after Stopped must join old worker and fire events cleanly again */
+                ResetEvent(h_comp.ev);
+                ResetEvent(h_stop.ev);
+                CHECK(wv->Start(w) == S_OK, "DeviceWatcher restart Start");
+                CHECK(WaitForSingleObject(h_comp.ev, 5000) == WAIT_OBJECT_0 && h_comp.count == 2,
+                      "Restart EnumerationCompleted count=%ld", h_comp.count);
+                CHECK(wv->Stop(w) == S_OK, "DeviceWatcher restart Stop");
+                CHECK(WaitForSingleObject(h_stop.ev, 5000) == WAIT_OBJECT_0 && h_stop.count == 2,
+                      "Restart Stopped count=%ld", h_stop.count);
 
                 wv->remove_EnumerationCompleted(w, t1);
                 wv->remove_Stopped(w, t2);
                 CloseHandle(h_comp.ev);
                 CloseHandle(h_stop.ev);
                 wv->Release(w);
+            }
+
+            /* Release watcher while active without calling Stop(): must join worker cleanly */
+            void *w2 = NULL;
+            if (sv->CreateWatcher(s1, &w2) == S_OK && w2) {
+                DevWatcherVtbl *wv2 = *(DevWatcherVtbl **)w2;
+                TestWatcherHandler h_act = { &g_wh_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL), 0 };
+                EventRegToken_T ta = { 0 };
+                CHECK(wv2->add_EnumerationCompleted(w2, &h_act, &ta) == S_OK, "active watcher add");
+                CHECK(wv2->Start(w2) == S_OK, "active watcher Start");
+                WaitForSingleObject(h_act.ev, 5000);
+                wv2->Release(w2);
+                CHECK(h_act.refs == 1, "active watcher handler leaked refs=%ld", h_act.refs);
+                CloseHandle(h_act.ev);
             }
             sv->Release(s1);
         }
