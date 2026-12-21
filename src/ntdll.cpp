@@ -7608,14 +7608,33 @@ static WINAPI NTSTATUS_ tt_RtlOpenCurrentUser(DWORD access, HANDLE *out)
 
 /* ================================================================== Rtl strings and paths */
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+extern WINAPI void tt_heap_free_ms(void *p);
 struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
-static WINAPI void tt_RtlFreeUnicodeString(UNICODE_STRING *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
-static WINAPI void tt_RtlFreeAnsiString(ANSI_STRING_ *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
-static WINAPI void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src)
+static WINAPI TT_NOSP void tt_RtlFreeUnicodeString(UNICODE_STRING *s) { if (s && s->Buffer) { tt_heap_free_ms(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
+static WINAPI TT_NOSP void tt_RtlFreeAnsiString(ANSI_STRING_ *s) { if (s && s->Buffer) { tt_heap_free_ms(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
+static WINAPI TT_NOSP void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src)
 {
-    if (!s) return;
+    if (__builtin_expect(!s, 0)) return;
     size_t n = 0;
-    if (src) tt_safe_strnlen(src, 1, 0xFFFE, &n);
+    if (src) {
+        const char *p = src;
+        while (n < 0xFFFE) {
+            uint8_t c = 0;
+            if (__builtin_expect(!tt_peek_u8(p, &c), 0)) break;
+            if (!c) break;
+            size_t room = 4096u - ((uintptr_t)p & 4095u);
+            size_t left = 0xFFFEu - n;
+            if (room > left) room = left;
+            size_t k = 1;
+            while (k < room && p[k]) k++;
+            n += k;
+            p += k;
+            if (k < room) break;
+        }
+    }
     s->Length = (USHORT)n; s->MaximumLength = (USHORT)(src ? n + 1 : 0); s->Buffer = (char *)src;
 }
 static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *src)

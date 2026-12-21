@@ -478,6 +478,7 @@ struct Device {
     bool raw_cal = false;                     /* DIPROP_CALIBRATIONMODE */
     DWORD buffer_size = 0;
     std::deque<DIDEVICEOBJECTDATA_> queue;   /* (full: the oldest goes, O(1)) */
+    uint32_t queue_len = 0;                   /* atomic mirror of queue.size() under lock */
     bool overflow = false;
     bool is_acquired = false, lost = false;   /* written under lock with atomic release; readable atomically */
     DWORD coop = DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
@@ -506,7 +507,7 @@ struct Device {
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
     static WINAPI __attribute__((noinline)) HWND active_window_ms() { return tt_user_active_window(); }
-    bool foreground_ok_atomic() const
+    __attribute__((always_inline)) inline bool foreground_ok_atomic() const
     {
         DWORD c = __atomic_load_n(&coop, __ATOMIC_ACQUIRE);
         return !(c & DISCL_FOREGROUND) || active_window_ms() == __atomic_load_n(&hwnd, __ATOMIC_ACQUIRE);
@@ -614,8 +615,9 @@ void Device::signal_locked()
 }
 void Device::queue_put(const dobj &o, DWORD value)
 {
-    if (queue.size() >= buffer_size) { queue.pop_front(); overflow = true; }
+    if (queue.size() >= buffer_size) { queue.pop_front(); __atomic_store_n(&overflow, true, __ATOMIC_RELEASE); }
     queue.push_back({ (DWORD)o.ofs, value, now_ms(), __atomic_fetch_add(&g_seq, 1, __ATOMIC_RELAXED), o.appdata });
+    __atomic_store_n(&queue_len, (uint32_t)queue.size(), __ATOMIC_RELEASE);
 }
 void Device::publish_snap_locked()
 {
@@ -714,7 +716,7 @@ void Device::unacquire_locked()
 {
     if (!is_acquired) return;
     __atomic_store_n(&is_acquired, false, __ATOMIC_RELEASE);
-    if (version >= 0x800 && !queue.empty()) overflow = true;
+    if (version >= 0x800 && !queue.empty()) __atomic_store_n(&overflow, true, __ATOMIC_RELEASE);
     std::fill(state.begin(), state.end(), 0);
     publish_snap_locked();
     for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
@@ -1250,8 +1252,10 @@ public:
                 if (id == DIPROP_BUFFERSIZE) {
                     if (i >= 0) { hr = DIERR_INVALIDPARAM; break; }
                     if (acq) { hr = DIERR_ACQUIRED; break; }
-                    dv->buffer_size = val > 1024 * 1024 ? 1024 * 1024 : val;
-                    dv->queue.clear(); dv->overflow = false;
+                    __atomic_store_n(&dv->buffer_size, val > 1024 * 1024 ? 1024 * 1024 : val, __ATOMIC_RELEASE);
+                    dv->queue.clear();
+                    __atomic_store_n(&dv->queue_len, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&dv->overflow, false, __ATOMIC_RELEASE);
                 } else if (id == DIPROP_AXISMODE) {
                     if (i >= 0 || val > 1) { hr = DIERR_INVALIDPARAM; break; }
                     if (acq) { hr = DIERR_ACQUIRED; break; }
@@ -1348,7 +1352,7 @@ public:
             int abs[ABS_CNT]; uint8_t keys[KEY_CNT / 8 + 1];
             if (tt_joy_state(dv->d.joy_id, abs, keys)) {
                 pthread_mutex_lock(&dv->lock);
-                DWORD bs = dv->buffer_size; dv->buffer_size = 0;     /* the initial state is not a buffered event */
+                DWORD bs = dv->buffer_size; __atomic_store_n(&dv->buffer_size, 0u, __ATOMIC_RELEASE);     /* the initial state is not a buffered event */
                 tt_object *n = dv->notify; dv->notify = nullptr;
                 for (size_t i = 0; i < dv->objs.size(); i++) {
                     dobj &o = dv->objs[i];
@@ -1359,7 +1363,7 @@ public:
                         dv->put((int)i, dv->pov_value(o.src), false);
                     } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
                 }
-                dv->buffer_size = bs; dv->notify = n;
+                __atomic_store_n(&dv->buffer_size, bs, __ATOMIC_RELEASE); dv->notify = n;
                 pthread_mutex_unlock(&dv->lock);
             } else {
                 /* unplugged after the read above, before the device was in `acquired`: its removal notice found it
@@ -1476,18 +1480,9 @@ public:
         }
         return get_device_state_slow(dv, size, data);
     }
-    HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
+    static WINAPI __attribute__((noinline)) HRESULT get_device_data_slow(Device *dv, DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags, DWORD req)
     {
-        Device *dv = v_;
-        if (!inout) return DIERR_INVALIDPARAM;
-        if (objsize != sizeof(DIDEVICEOBJECTDATA_) && objsize != OBJDATA_DX3) return DIERR_INVALIDPARAM;
-        if (flags & ~DIGDD_PEEK) return DIERR_INVALIDPARAM;
         NTSTATUS pst = 0;
-        DWORD req = 0;
-        if (!tt_probe_read_val(inout, &req, &pst) || !tt_probe_write_range(inout, sizeof(DWORD), &pst))
-            return E_POINTER_;
-        if (out && req && !tt_probe_write_range(out, objsize, &pst))
-            return E_POINTER_;
         for (;;) {
             pthread_mutex_lock(&dv->lock);
             if (!dv->lost && (dv->is_acquired ? dv->foreground_ok() : dv->version < 0x800)) break;
@@ -1511,8 +1506,14 @@ public:
                     for (size_t i = 0; i < n; i++) snap[i] = dv->queue[i];
                 }
             } else if (req != INFINITE_) n = n < req ? n : req;
-            if (!(flags & DIGDD_PEEK)) dv->queue.erase(dv->queue.begin(), dv->queue.begin() + (long)n);
-            if (dv->overflow) { if (dv->version >= 0x800) hr = DI_BUFFEROVERFLOW; if (!(flags & DIGDD_PEEK)) dv->overflow = false; }
+            if (!(flags & DIGDD_PEEK)) {
+                dv->queue.erase(dv->queue.begin(), dv->queue.begin() + (long)n);
+                __atomic_store_n(&dv->queue_len, (uint32_t)dv->queue.size(), __ATOMIC_RELEASE);
+            }
+            if (dv->overflow) {
+                if (dv->version >= 0x800) hr = DI_BUFFEROVERFLOW;
+                if (!(flags & DIGDD_PEEK)) __atomic_store_n(&dv->overflow, false, __ATOMIC_RELEASE);
+            }
         }
         pthread_mutex_unlock(&dv->lock);
         if (!FAILED(hr)) {
@@ -1523,6 +1524,30 @@ public:
             *inout = (DWORD)n;
         }
         return hr;
+    }
+    __attribute__((no_stack_protector))
+    HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
+    {
+        Device *dv = v_;
+        if (__builtin_expect(!inout, 0)) return DIERR_INVALIDPARAM;
+        if (__builtin_expect(objsize != sizeof(DIDEVICEOBJECTDATA_) && objsize != OBJDATA_DX3, 0)) return DIERR_INVALIDPARAM;
+        if (__builtin_expect(flags & ~DIGDD_PEEK, 0)) return DIERR_INVALIDPARAM;
+        NTSTATUS pst = 0;
+        DWORD req = 0;
+        if (__builtin_expect(!tt_probe_read_val(inout, &req, &pst) || !tt_probe_write_range(inout, sizeof(DWORD), &pst), 0))
+            return E_POINTER_;
+        if (out && req && __builtin_expect(!tt_probe_write_range(out, objsize, &pst), 0))
+            return E_POINTER_;
+        if (__builtin_expect(!__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
+                             (__atomic_load_n(&dv->is_acquired, __ATOMIC_ACQUIRE) ? dv->foreground_ok_atomic() : dv->version < 0x800) &&
+                             __atomic_load_n(&dv->buffer_size, __ATOMIC_ACQUIRE) != 0 &&
+                             __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) == __atomic_load_n(&dv->overlay_seen, __ATOMIC_RELAXED) &&
+                             __atomic_load_n(&dv->queue_len, __ATOMIC_ACQUIRE) == 0 &&
+                             !__atomic_load_n(&dv->overflow, __ATOMIC_ACQUIRE), 1)) {
+            *inout = 0;
+            return DI_OK;
+        }
+        return get_device_data_slow(dv, objsize, out, inout, flags, req);
     }
     HRESULT WINAPI SetDataFormat(const DIDATAFORMAT_ *f) override
     {
@@ -1594,6 +1619,7 @@ public:
             if (df.dwFlags & DIDF_RELAXIS) dv->relative = true;
             else if (df.dwFlags & DIDF_ABSAXIS) dv->relative = false;
             dv->queue.clear();
+            __atomic_store_n(&dv->queue_len, 0u, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&dv->lock);
         return hr;

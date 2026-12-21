@@ -1191,6 +1191,7 @@ constexpr int N_MS_WINDOWS_ROOTS = (int)(sizeof MS_WINDOWS_ROOTS / sizeof MS_WIN
 /* the host's CA bundle and Microsoft's roots, read once: the root store (read only) */
 store *host_root_store()
 {
+    if (store *s = __atomic_load_n(&host_roots, __ATOMIC_ACQUIRE)) { store_addref(s); return s; }
     tt::ScopedLock l(host_lock);
     if (host_roots) { store_addref(host_roots); return host_roots; }
     store *s = new store();
@@ -1213,7 +1214,7 @@ store *host_root_store()
         int fmt; DWORD err;
         load_any(s, f, &fmt, &err);
     }
-    host_roots = s;
+    __atomic_store_n(&host_roots, s, __ATOMIC_RELEASE);
     return s;
 }
 } // namespace
@@ -1264,22 +1265,34 @@ store *collection_new() { store *s = new store(); s->kind = SK_COLLECTION; retur
 /* the physical stores behind system stores are shared by every open in the process, so a
  * certificate one handle adds (or deletes) is seen through all others, chain engines included;
  * read-only opens get no add-enabled sibling instead of a read-only copy */
-pthread_mutex_t phys_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t phys_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::vector<std::pair<std::string, store *>> *phys_cache;
 store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *err)
 {
     char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
     std::string k = key + canon_name(name);
     for (auto &c : k) c = (char)tolower((unsigned char)c);
-    tt::ScopedLock l(phys_lock);
-    if (!phys_cache) phys_cache = new std::vector<std::pair<std::string, store *>>();
-    for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); return e.second; }
-    /* writable when the key can be opened so; created unless only existing ones are wanted */
+    {
+        tt::ScopedRdLock l(phys_lock);
+        if (phys_cache)
+            for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); return e.second; }
+    }
+    /* writable when the key can be opened so; created unless only existing ones are wanted (off-lock I/O) */
     store *s = physical_store(loc, name, flags & ~OPEN_READONLY, err);
     if (!s) return physical_store(loc, name, OPEN_READONLY | OPEN_EXISTING, err);   /* read-only access: not shared */
-    store_addref(s);   /* the cache's reference */
-    phys_cache->push_back({ k, s });
-    return s;
+    store *winner = nullptr;
+    {
+        tt::ScopedWrLock l(phys_lock);
+        if (!phys_cache) phys_cache = new std::vector<std::pair<std::string, store *>>();
+        for (auto &e : *phys_cache) if (e.first == k) { store_addref(e.second); winner = e.second; break; }
+        if (!winner) {
+            store_addref(s);   /* the cache's reference */
+            phys_cache->push_back({ k, s });
+            return s;
+        }
+    }
+    store_release(s);
+    return winner;
 }
 void physical_forget(DWORD loc, const std::string &name)
 {
@@ -1288,7 +1301,7 @@ void physical_forget(DWORD loc, const std::string &name)
     for (auto &c : k) c = (char)tolower((unsigned char)c);
     store *drop = nullptr;
     {
-        tt::ScopedLock l(phys_lock);
+        tt::ScopedWrLock l(phys_lock);
         if (phys_cache) for (auto it = phys_cache->begin(); it != phys_cache->end(); ++it) if (it->first == k) { drop = it->second; phys_cache->erase(it); break; }
     }
     store_release(drop);

@@ -1,5 +1,6 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/poll_eintr.h"
 #include <sys/un.h>
 
 /* ---- the BSD-style API */
@@ -389,10 +390,10 @@ static void *snd_drain_thread(void *arg)
     while (j->off < j->len) {
         int64_t left = deadline - snd_mono_ms();
         if (left <= 0) break;
-        pollfd pf = { j->fd, POLLOUT, 0 };
-        int pr = poll(&pf, 1, (int)(left > 5000 ? 5000 : left));
-        if (pr <= 0) { if (pr < 0 && errno == EINTR) continue; break; }
-        if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        short revents = 0;
+        int pr = tt_poll_fd_eintr(j->fd, POLLOUT, (int)(left > 5000 ? 5000 : left), &revents);
+        if (pr <= 0) break;
+        if (revents & (POLLERR | POLLHUP | POLLNVAL)) break;
         ssize_t k = send(j->fd, j->buf + j->off, j->len - j->off, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (k > 0) { j->off += (size_t)k; continue; }
         if (k < 0 && (errno == EINTR || errno == EAGAIN)) continue;

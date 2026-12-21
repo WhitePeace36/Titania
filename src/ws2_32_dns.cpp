@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "iphlpapi_shared.h"
 #include "util/idn.h"
+#include "util/rwlock.h"
 #include <new>
 #include <unordered_map>
 
@@ -259,7 +260,7 @@ static const char *unbracket(const char *node, char *buf, size_t cap)
 namespace {
 constexpr uint64_t DNS_POSITIVE_MS = 30000, DNS_NEGATIVE_MS = 2000;
 struct dns_entry { std::string key; uint64_t expires; int err; ws_addrinfo *res; };
-pthread_mutex_t dns_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t dns_lock = PTHREAD_RWLOCK_INITIALIZER;
 dns_entry dns_cache[256];
 unsigned dns_next, dns_gen;   /* dns_gen: bumped by every flush, so a lookup that raced one is not stored */
 }
@@ -286,12 +287,12 @@ static void dns_drop(dns_entry &e) { tt_freeaddrinfo(e.res); e.res = nullptr; e.
 /* -1: not cached (or out of memory), else the cached result (0 with *out a copy, or the error) */
 static int dns_lookup(const std::string &key, ws_addrinfo **out, unsigned *gen)
 {
-    tt::ScopedLock l(dns_lock);
+    tt::ScopedRdLock l(dns_lock);
     *gen = dns_gen;
     uint64_t now = mono_ms();
     for (dns_entry &e : dns_cache) {
         if (e.key != key) continue;
-        if (now >= e.expires) { dns_drop(e); return -1; }
+        if (now >= e.expires) return -1;
         if (e.err) return e.err;
         return clone_ai(e.res, out) ? 0 : -1;
     }
@@ -301,7 +302,7 @@ static void dns_store(const std::string &key, int err, const ws_addrinfo *res, u
 {
     ws_addrinfo *copy = nullptr;
     if (!err && !clone_ai(res, &copy)) return;
-    tt::ScopedLock l(dns_lock);
+    tt::ScopedWrLock l(dns_lock);
     if (gen != dns_gen) { tt_freeaddrinfo(copy); return; }   /* flushed while it was looked up */
     dns_entry *slot = nullptr;
     for (dns_entry &e : dns_cache) if (e.key == key) { slot = &e; break; }   /* a racing lookup stored it first */
@@ -315,7 +316,7 @@ void tt_dns_cache_flush(const char *host)
     std::string h;
     for (const char *c = host; c && *c; c++) h += (char)tolower((unsigned char)*c);
     if (!h.empty() && h.back() == '.') h.pop_back();
-    tt::ScopedLock l(dns_lock);
+    tt::ScopedWrLock l(dns_lock);
     dns_gen++;
     for (dns_entry &e : dns_cache) {
         if (e.key.empty()) continue;

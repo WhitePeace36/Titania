@@ -269,7 +269,7 @@ alignas(8) static uint64_t g_local_tz_cache;
 static_assert(alignof(g_local_tz_cache) >= 8, "g_local_tz_cache must be 8-byte aligned");
 static WINAPI __attribute__((noinline, cold)) int64_t local_gmtoff_100ns_slow(uint64_t utc_ticks, uint32_t min_key)
 {
-    int64_t unix_sec = (int64_t)(utc_ticks / 10000000ULL) - 11644473600LL;
+    int64_t unix_sec = (int64_t)(utc_ticks / 10000000ULL) - TT_FT_EPOCH_SEC;
     time_t sec = (time_t)unix_sec;
     struct tm tm;
     localtime_r(&sec, &tm);
@@ -308,7 +308,7 @@ static WINAPI TT_K32_NOSP void tt_GetLocalTime(SYSTEMTIME *st)
  * RtlTimeFieldsToTime: years 1601-30827 and every field in range, else false and nothing written (bug: an
  * unchecked timegm turned an all-zero SYSTEMTIME into the FILETIME 0xf8fcf928ed208000 of -0001-11-30, which
  * Guild Wars 2 asserted on: "Time value ... is out of range for unix format"). */
-bool tt_systemtime_to_ticks(const WORD *f, int64_t *t)
+static TT_K32_AI bool systemtime_to_ticks_inline(const WORD *f, int64_t *t)
 {
     static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     int y = f[0], m = f[1], d = f[3];
@@ -322,20 +322,21 @@ bool tt_systemtime_to_ticks(const WORD *f, int64_t *t)
     *t = ((days * 86400 + f[4] * 3600 + f[5] * 60 + f[6]) * 1000 + f[7]) * 10000;
     return true;
 }
+bool tt_systemtime_to_ticks(const WORD *f, int64_t *t) { return systemtime_to_ticks_inline(f, t); }
 /* false (nothing written) for negative times, as FileTimeToSystemTime */
 bool tt_ticks_to_systemtime(int64_t t, WORD *f) { return ticks_to_systemtime_inline(t, f); }
-static WINAPI BOOL tt_FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)
+static WINAPI TT_K32_NOSP BOOL tt_FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)
 {
-    if (!ft || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!ft || !st, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int64_t t = (int64_t)(((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime);
-    if (!tt_ticks_to_systemtime(t, (WORD *)st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!ticks_to_systemtime_inline(t, (WORD *)st), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
+static WINAPI TT_K32_NOSP BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
 {
-    if (!st || !ft) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!st || !ft, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int64_t t;
-    if (!tt_systemtime_to_ticks((const WORD *)st, &t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!systemtime_to_ticks_inline((const WORD *)st, &t), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)((uint64_t)t >> 32);
     return TRUE;
 }
@@ -347,7 +348,7 @@ static WINAPI TT_K32_NOSP BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FI
     out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
     return TRUE;
 }
-static WINAPI LONG tt_CompareFileTime(const FILETIME *a, const FILETIME *b)
+static WINAPI TT_K32_NOSP LONG tt_CompareFileTime(const FILETIME *a, const FILETIME *b)
 {
     if (!a || !b) return a ? 1 : (b ? -1 : 0);
     uint64_t x = ((uint64_t)a->dwHighDateTime << 32) | a->dwLowDateTime, y = ((uint64_t)b->dwHighDateTime << 32) | b->dwLowDateTime;
@@ -852,7 +853,7 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
 
 /* the locale functions live in nls.cpp */
 
-static int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, bool ci)
+static inline int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, bool ci)
 {
     int n = la < lb ? la : lb;
     for (int i = 0; i < n; i++) {
@@ -873,14 +874,14 @@ static inline bool peek_wchars(const WCHAR *s, int len)
     }
     return tt_peek_u16(s + len - 1, &u);
 }
-static WINAPI int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, BOOL ci)
+static WINAPI TT_K32_NOSP int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, BOOL ci)
 {
-    if (!a || !b || la < -1 || lb < -1 || !peek_wchars(a, la) || !peek_wchars(b, lb)) {
+    if (__builtin_expect(!a || !b || la < -1 || lb < -1 || !peek_wchars(a, la) || !peek_wchars(b, lb), 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (la < 0) la = (int)tt_wcslen(a);
-    if (lb < 0) lb = (int)tt_wcslen(b);
+    if (la < 0) { int n = 0; while (a[n]) n++; la = n; }
+    if (lb < 0) { int n = 0; while (b[n]) n++; lb = n; }
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
 }
 /* ntdll's single-character case mapping (CompareStringOrdinal's ignore-case is RtlUpcaseUnicodeChar) */
@@ -952,29 +953,41 @@ template <typename C> static inline __attribute__((always_inline)) intptr_t lstr
     }
     return p - s;
 }
+static WINAPI __attribute__((noinline)) void rtl_memmove_large_ms(void *d, const void *s, SIZE_T n);
+static inline void rtl_move_small(BYTE *d, const BYTE *s, SIZE_T n);
 /* n characters of s and a NUL to d; NULL when s (n < 0) or d cannot be used */
-template <typename C> static C *lstr_put(C *d, C *at, const C *s, intptr_t n)
+template <typename C> static inline __attribute__((always_inline)) C *lstr_put(C *d, C *at, const C *s, intptr_t n)
 {
     NTSTATUS st;
-    if (n < 0 || !tt_probe_write_range(at, ((size_t)n + 1) * sizeof(C), &st)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return NULL; }
-    memmove(at, s, (size_t)n * sizeof(C));
+    if (__builtin_expect(n < 0 || !tt_probe_write_range(at, ((size_t)n + 1) * sizeof(C), &st), 0)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return NULL; }
+    size_t bytes = (size_t)n * sizeof(C);
+    if (bytes) {
+        if (__builtin_expect(bytes <= 64, 1)) rtl_move_small((BYTE *)at, (const BYTE *)s, bytes);
+        else rtl_memmove_large_ms(at, s, bytes);
+    }
     at[n] = 0;
     return d;
 }
-template <typename C> static C *lstr_cat(C *d, const C *s)
+template <typename C> static inline __attribute__((always_inline)) C *lstr_cat(C *d, const C *s)
 {
     intptr_t dl = lstr_len(d);
-    if (dl < 0) { tt_set_last_error(87); return NULL; }
+    if (__builtin_expect(dl < 0, 0)) { tt_set_last_error(87); return NULL; }
     return lstr_put(d, d + dl, s, lstr_len(s));
 }
-static WINAPI int tt_lstrlenA(LPCSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
-static WINAPI int tt_lstrlenW(LPCWSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
-static WINAPI LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
-static WINAPI LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
-static WINAPI LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
-static WINAPI LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
-static WINAPI LPSTR tt_lstrcatA(LPSTR d, LPCSTR s) { return lstr_cat(d, s); }
-static WINAPI LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { return lstr_cat(d, s); }
+static WINAPI TT_K32_NOSP int tt_lstrlenA(LPCSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
+static WINAPI TT_K32_NOSP int tt_lstrlenW(LPCWSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
+static WINAPI TT_K32_NOSP LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
+static WINAPI TT_K32_NOSP LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
+static WINAPI TT_K32_NOSP LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI TT_K32_NOSP LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI __attribute__((noinline)) TT_K32_NOSP intptr_t lstr_len_a_ms(const char *s) { return lstr_len(s); }
+static WINAPI TT_K32_NOSP LPSTR tt_lstrcatA(LPSTR d, LPCSTR s)
+{
+    intptr_t dl = lstr_len_a_ms(d);
+    if (__builtin_expect(dl < 0, 0)) { tt_set_last_error(87); return NULL; }
+    return lstr_put(d, d + dl, s, lstr_len(s));
+}
+static WINAPI TT_K32_NOSP LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { return lstr_cat(d, s); }
 
 /* ------------------------------------------------------------------ debugging / console */
 
@@ -1038,11 +1051,19 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
 /* PEB.BeingDebugged, as Windows reads it: Win11 kernelbase!IsDebuggerPresent zero-extends the raw byte
  * (movzx eax, byte ptr [peb+2]) without booleanizing != 0 (BO4 canary check writes 0x1d and checks eax == 0x1d). */
 extern uint8_t *tt_current_peb(void);
-static WINAPI BOOL tt_IsDebuggerPresent(void)
+static WINAPI __attribute__((noinline, cold)) BOOL is_debugger_present_slow_ms(void)
 {
     uint8_t *peb = tt_current_peb();
     uint8_t v = 0;
     return (peb && tt_peek_u8(peb + PEB_BeingDebugged, &v)) ? v : 0;
+}
+static WINAPI TT_K32_NOSP BOOL tt_IsDebuggerPresent(void)
+{
+    uint8_t *teb = tt_teb();
+    uint8_t *peb = teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
+    if (__builtin_expect(peb == tt_peb && peb != NULL, 1))
+        return *(const volatile uint8_t *)(peb + PEB_BeingDebugged);
+    return is_debugger_present_slow_ms();
 }
 /* ProcessDebugPort of the process (another Titania process answers for itself) */
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
@@ -1656,11 +1677,15 @@ static WINAPI TT_K32_NOSP void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n
 static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n) { SIZE_T i = 0; while (i < n && ((const BYTE *)a)[i] == ((const BYTE *)b)[i]) i++; return i; }
 /* a string over 0x7FFE characters is cut to Length 0xFFFC / MaximumLength 0xFFFE (Win11 26100; RtlInitUnicodeStringEx
  * fails with STATUS_NAME_TOO_LONG instead). */
-static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s)
+static WINAPI TT_K32_NOSP void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s)
 {
-    if (!u) return;
-    size_t n = tt_wcslen(s) * 2;
-    if (n > 0xFFFC) n = 0xFFFC;
+    if (__builtin_expect(!u, 0)) return;
+    size_t n = 0;
+    if (s) {
+        while (s[n]) n++;
+        n *= 2;
+        if (n > 0xFFFC) n = 0xFFFC;
+    }
     u->Buffer = (WCHAR *)s; u->Length = (USHORT)n; u->MaximumLength = s ? (USHORT)(n + 2) : 0;
 }
 /* QueryThreadCycleTime / QueryProcessCycleTime: the CPU time of the handle's thread or process in cycles, as

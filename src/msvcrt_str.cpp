@@ -221,8 +221,25 @@ int tt_crt::crt_case_compat(void *loc, const unsigned char *map, int c, bool upp
     }
     return c;
 }
-static CDECL int tt_tolower(int c) { return crt_case_compat(nullptr, crt_lower_cur(), c, false); }
-static CDECL int tt_toupper(int c) { return crt_case_compat(nullptr, crt_upper_cur(), c, true); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static CDECL __attribute__((noinline, cold)) int crt_case_compat_slow_ms(const unsigned char *map, int c, bool upper)
+{
+    return crt_case_compat(nullptr, map, c, upper);
+}
+static CDECL TT_NOSP int tt_tolower(int c)
+{
+    const unsigned char *map = crt_lower_cur();
+    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
+    return crt_case_compat_slow_ms(map, c, false);
+}
+static CDECL TT_NOSP int tt_toupper(int c)
+{
+    const unsigned char *map = crt_upper_cur();
+    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
+    return crt_case_compat_slow_ms(map, c, true);
+}
 static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }
 static CDECL int tt__toupper(int c) { return c - 'a' + 'A'; }
 /* The classes come from LC_CTYPE's table (isalpha(0xE4) is true under German_Germany.1252), behind the window
@@ -701,45 +718,46 @@ static CDECL size_t tt_wcsnlen(const WCHAR *s, size_t m) { size_t n = 0; while (
  * parameter (EINVAL, nothing written), no source empties the destination (EINVAL), too long empties it
  * (ERANGE), _TRUNCATE cuts and says STRUNCATE (bug: NULL pointers were dereferenced and a size of 0
  * was ERANGE) */
-template <class C> static int sec_fail(C *d, int e) { if (d) wr_ch(d, (C)0); tt_crt_invalid_parameter(); errno = e; return e; }
-template <class C> static int sec_cpy(C *d, size_t n, const C *s)
+static CDECL __attribute__((noinline, cold)) int sec_einval_ms(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
+template <class C> static CDECL __attribute__((noinline, cold)) int sec_fail_ms(C *d, int e) { if (d) wr_ch(d, (C)0); tt_crt_invalid_parameter(); errno = e; return e; }
+template <class C> static inline __attribute__((always_inline)) int sec_cpy(C *d, size_t n, const C *s)
 {
-    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    if (!s) return sec_fail(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
     for (size_t i = 0; i < n; i++) { C c = rd_ch(s + i); wr_ch(d + i, c); if (!c) return 0; }
-    return sec_fail(d, ERANGE);
+    return sec_fail_ms(d, ERANGE);
 }
-template <class C> static int sec_cat(C *d, size_t n, const C *s)
+template <class C> static inline __attribute__((always_inline)) int sec_cat(C *d, size_t n, const C *s)
 {
-    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    if (!s) return sec_fail(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
     size_t i = 0;
     while (i < n && rd_ch(d + i)) i++;
-    if (i == n) return sec_fail(d, EINVAL);   /* not terminated */
+    if (__builtin_expect(i == n, 0)) return sec_fail_ms(d, EINVAL);   /* not terminated */
     for (size_t j = 0; i + j < n; j++) { C c = rd_ch(s + j); wr_ch(d + i + j, c); if (!c) return 0; }
-    return sec_fail(d, ERANGE);
+    return sec_fail_ms(d, ERANGE);
 }
-template <class C> static int sec_ncpy(C *d, size_t n, const C *s, size_t count)
+template <class C> static inline __attribute__((always_inline)) int sec_ncpy(C *d, size_t n, const C *s, size_t count)
 {
     if (!count) { if (d && n) wr_ch(d, (C)0); return 0; }
-    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    if (!s) return sec_fail(d, EINVAL);
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
     bool trunc = count == (size_t)-1;
     C *p = d;
     while (n && count) { C c = rd_ch(s); if (!c) break; wr_ch(p++, c); s++; n--; count--; }
     if (!n && trunc) { wr_ch(p - 1, (C)0); return 80; /* STRUNCATE */ }
-    if (!n) return sec_fail(d, ERANGE);
+    if (__builtin_expect(!n, 0)) return sec_fail_ms(d, ERANGE);
     wr_ch(p, (C)0);
     return 0;
 }
-template <class C> static int sec_ncat(C *d, size_t n, const C *s, size_t count)
+template <class C> static inline __attribute__((always_inline)) int sec_ncat(C *d, size_t n, const C *s, size_t count)
 {
-    if (!d || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (__builtin_expect(!d || !n, 0)) return sec_einval_ms(EINVAL);
     if (!count) return 0;
-    if (!s) return sec_fail(d, EINVAL);
+    if (__builtin_expect(!s, 0)) return sec_fail_ms(d, EINVAL);
     size_t i = 0;
     while (i < n && rd_ch(d + i)) i++;
-    if (i == n) return sec_fail(d, EINVAL);
+    if (__builtin_expect(i == n, 0)) return sec_fail_ms(d, EINVAL);
     for (size_t j = 0; i + j < n; j++) {
         if (count == (size_t)-1 && i + j == n - 1) { wr_ch(d + i + j, (C)0); return 80; }
         if (j == count) { wr_ch(d + i + j, (C)0); return 0; }
@@ -747,31 +765,68 @@ template <class C> static int sec_ncat(C *d, size_t n, const C *s, size_t count)
         wr_ch(d + i + j, c);
         if (!c) return 0;
     }
-    return sec_fail(d, ERANGE);
+    return sec_fail_ms(d, ERANGE);
 }
-static CDECL int tt_strcpy_s(char *d, size_t n, const char *s) { return sec_cpy(d, n, s); }
-static CDECL int tt_strcat_s(char *d, size_t n, const char *s) { return sec_cat(d, n, s); }
-static CDECL int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { return sec_ncpy(d, n, s, c); }
-static CDECL int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { return sec_ncat(d, n, s, c); }
-static CDECL int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cpy(d, n, s); }
-static CDECL int tt_wcscat_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cat(d, n, s); }
-static CDECL int tt_wcsncpy_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncpy(d, n, s, c); }
-static CDECL int tt_wcsncat_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncat(d, n, s, c); }
+static CDECL TT_NOSP int tt_strcpy_s(char *d, size_t n, const char *s) { return sec_cpy(d, n, s); }
+static CDECL TT_NOSP int tt_strcat_s(char *d, size_t n, const char *s) { return sec_cat(d, n, s); }
+static CDECL TT_NOSP int tt_strncpy_s(char *d, size_t n, const char *s, size_t c) { return sec_ncpy(d, n, s, c); }
+static CDECL TT_NOSP int tt_strncat_s(char *d, size_t n, const char *s, size_t c) { return sec_ncat(d, n, s, c); }
+static CDECL TT_NOSP int tt_wcscpy_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cpy(d, n, s); }
+static CDECL TT_NOSP int tt_wcscat_s(WCHAR *d, size_t n, const WCHAR *s) { return sec_cat(d, n, s); }
+static CDECL TT_NOSP int tt_wcsncpy_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncpy(d, n, s, c); }
+static CDECL TT_NOSP int tt_wcsncat_s(WCHAR *d, size_t n, const WCHAR *s, size_t c) { return sec_ncat(d, n, s, c); }
+static inline void crt_move_small(BYTE *d, const BYTE *s, size_t n)
+{
+    if (n >= 8) {
+        if (n <= 16) {
+            uint64_t a, b; memcpy(&a, s, 8); memcpy(&b, s + n - 8, 8);
+            memcpy(d, &a, 8); memcpy(d + n - 8, &b, 8);
+        } else if (n <= 32) {
+            uint64_t a, b, c, e;
+            memcpy(&a, s, 8); memcpy(&b, s + 8, 8); memcpy(&c, s + n - 16, 8); memcpy(&e, s + n - 8, 8);
+            memcpy(d, &a, 8); memcpy(d + 8, &b, 8); memcpy(d + n - 16, &c, 8); memcpy(d + n - 8, &e, 8);
+        } else {
+            uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+            memcpy(&a0, s, 8); memcpy(&a1, s + 8, 8); memcpy(&a2, s + 16, 8); memcpy(&a3, s + 24, 8);
+            memcpy(&b0, s + n - 32, 8); memcpy(&b1, s + n - 24, 8); memcpy(&b2, s + n - 16, 8); memcpy(&b3, s + n - 8, 8);
+            memcpy(d, &a0, 8); memcpy(d + 8, &a1, 8); memcpy(d + 16, &a2, 8); memcpy(d + 24, &a3, 8);
+            memcpy(d + n - 32, &b0, 8); memcpy(d + n - 24, &b1, 8); memcpy(d + n - 16, &b2, 8); memcpy(d + n - 8, &b3, 8);
+        }
+    } else if (n >= 4) {
+        uint32_t a, b; memcpy(&a, s, 4); memcpy(&b, s + n - 4, 4);
+        memcpy(d, &a, 4); memcpy(d + n - 4, &b, 4);
+    } else if (n >= 2) {
+        uint16_t a, b; memcpy(&a, s, 2); memcpy(&b, s + n - 2, 2);
+        memcpy(d, &a, 2); memcpy(d + n - 2, &b, 2);
+    } else {
+        *d = *s;
+    }
+}
+static CDECL __attribute__((noinline)) void crt_memmove_large_ms(void *d, const void *s, size_t n) { memmove(d, s, n); }
+static CDECL __attribute__((noinline, cold)) int memcpy_s_clear_fail_ms(void *d, size_t dn, int e)
+{
+    if (d && dn) memset(d, 0, dn);
+    tt_crt_invalid_parameter();
+    errno = e;
+    return e;
+}
 /* memcpy_s clears the destination when it refuses; memmove_s leaves it */
-static CDECL int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
+static CDECL TT_NOSP int tt_memcpy_s(void *d, size_t dn, const void *s, size_t n)
 {
     if (!n) return 0;
-    if (!d) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    if (!s || n > dn) { memset(d, 0, dn); tt_crt_invalid_parameter(); errno = s ? ERANGE : EINVAL; return errno; }
-    memmove(d, s, n);
+    if (__builtin_expect(!d, 0)) return sec_einval_ms(EINVAL);
+    if (__builtin_expect(!s || n > dn, 0)) return memcpy_s_clear_fail_ms(d, dn, s ? ERANGE : EINVAL);
+    if (__builtin_expect(n <= 64, 1)) crt_move_small((BYTE *)d, (const BYTE *)s, n);
+    else crt_memmove_large_ms(d, s, n);
     return 0;
 }
-static CDECL int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
+static CDECL TT_NOSP int tt_memmove_s(void *d, size_t dn, const void *s, size_t n)
 {
     if (!n) return 0;
-    if (!d || !s) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    if (n > dn) { tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
-    memmove(d, s, n);
+    if (__builtin_expect(!d || !s, 0)) return sec_einval_ms(EINVAL);
+    if (__builtin_expect(n > dn, 0)) return sec_einval_ms(ERANGE);
+    if (__builtin_expect(n <= 64, 1)) crt_move_small((BYTE *)d, (const BYTE *)s, n);
+    else crt_memmove_large_ms(d, s, n);
     return 0;
 }
 /* strcmp says -1/0/1; strncmp too on x64, the byte difference in 32-bit msvcrt.dll */

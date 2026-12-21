@@ -330,7 +330,9 @@ void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
 /* Each GDI frame committed on a toplevel that has a wp_fifo_v1 or wp_commit_timer_v1 carries its
  * own wp_presentation feedback (it also anchors the vblank grid), so pace.cpp knows what is not on
  * screen yet. The request outlives the window like pres_req does. */
-struct pace_req { struct tt_wl_window *ww; uint32_t epoch, gen; int64_t commit_ns; int flags; struct wl_output *out; };
+struct pace_req { struct tt_wl_window *ww; uint32_t epoch, gen; int64_t commit_ns; int flags; struct wl_output *out; pace_req *next; };
+static pace_req *pace_req_pool;
+static int pace_req_pool_n;
 static void pace_done(pace_req *r, struct wp_presentation_feedback *f, int64_t present_ns)
 {
     wp_presentation_feedback_destroy(f);
@@ -342,8 +344,15 @@ static void pace_done(pace_req *r, struct wp_presentation_feedback *f, int64_t p
     /* (not after tt_wl_destroy, which freed the log: the surface is gone then) */
     if (!ww->pace_log && wl.test_hooks && ww->surface) ww->pace_log = (tt_wl_window::pace_frame *)calloc(256, sizeof *ww->pace_log);
     if (ww->pace_log) ww->pace_log[ww->pace_nlog++ % 256] = { r->commit_ns, present_ns, r->flags };
+    pace_req *to_free = r;
+    if (pace_req_pool_n < 32) {
+        r->next = pace_req_pool;
+        pace_req_pool = r;
+        pace_req_pool_n++;
+        to_free = nullptr;
+    }
     tt_wl_unlock();
-    delete r;
+    delete to_free;
 }
 static void pace_sync_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)f; ((pace_req *)d)->out = o; }
 static void pace_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
@@ -381,7 +390,10 @@ bool tt_wl::pace_commit(struct tt_wl_window *ww)
         else plan.target_ns = 0;
     }
     bool waits = plan.wait && ww->fifo && (modes & TT_PACE_FIFO);
-    pace_req *r = new pace_req{ ww, plan.epoch, ww->pace_gen, now, (waits ? 1 : 0) | (plan.target_ns ? 2 : 0), NULL };
+    pace_req *r = pace_req_pool;
+    if (r) { pace_req_pool = r->next; pace_req_pool_n--; }
+    else r = new pace_req{};
+    *r = { ww, plan.epoch, ww->pace_gen, now, (waits ? 1 : 0) | (plan.target_ns ? 2 : 0), NULL, nullptr };
     if (r->flags) ww->pace_waiting++;
     wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->surface), &pace_listener, r);
     return true;

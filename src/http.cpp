@@ -9,6 +9,7 @@
  * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
  */
 #include "http.h"
+#include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
@@ -290,6 +291,7 @@ struct tt_http_share_box {
     unsigned trust_gen = 0;
     CURLSH *sh = nullptr;
     CURL *jar = nullptr;   /* easy handle bound to sh; accessed only under owner share's jar_mu */
+    uint32_t jar_setcookies = 0; /* libcurl drops Set-Cookie headers after MAX_SET_COOKIE_AMOUNT (50) per easy handle */
     ShareLock locks[SHARE_LOCK_SLOTS];
 };
 struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; };
@@ -301,6 +303,8 @@ struct tt_http_share {
     tt_http_share_box *box = nullptr;
     std::unordered_map<std::string, std::string> exact_paths;   /* preserves trailing '/' stripped by libcurl */
     std::vector<jar_cookie> long_cookies;   /* cookies too long for libcurl's COOKIELIST line cap */
+    std::unordered_map<std::string, std::vector<std::string>> httponly_by_name; /* name -> domains; avoids O(N^2) COOKIELIST dump */
+    std::atomic<bool> httponly_dirty{ false };
     pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
 };
@@ -552,12 +556,26 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     std::string eff_dom = domain.empty() ? host : domain;
     std::string eff_path = has_path && !cpath.empty() ? cpath : path_dir(path);
     if (!httponly_ok) {
-        for (const jar_cookie &j : jar_list(s))
-            if (j.httponly && j.name == name && domain_covers(j.domain, host)) return 4317 /* ERROR_INVALID_OPERATION */;
+        if (s->httponly_dirty.load(std::memory_order_acquire)) {
+            std::vector<jar_cookie> snap = jar_list(s);
+            pthread_mutex_lock(&s->jar_mu);
+            s->httponly_by_name.clear();
+            for (const jar_cookie &j : snap)
+                if (j.httponly) s->httponly_by_name[j.name].push_back(j.domain);
+            s->httponly_dirty.store(false, std::memory_order_release);
+            pthread_mutex_unlock(&s->jar_mu);
+        }
         pthread_mutex_lock(&s->jar_mu);
         bool blocked = false;
-        for (const jar_cookie &j : s->long_cookies)
-            if (j.httponly && j.name == name && domain_covers(j.domain, host)) { blocked = true; break; }
+        auto hit = s->httponly_by_name.find(name);
+        if (hit != s->httponly_by_name.end()) {
+            for (const std::string &dom : hit->second)
+                if (domain_covers(dom, host)) { blocked = true; break; }
+        }
+        if (!blocked) {
+            for (const jar_cookie &j : s->long_cookies)
+                if (j.httponly && j.name == name && domain_covers(j.domain, host)) { blocked = true; break; }
+        }
         pthread_mutex_unlock(&s->jar_mu);
         if (blocked) return 4317 /* ERROR_INVALID_OPERATION */;
     }
@@ -565,6 +583,16 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     if (!has_path) c += "; path=" + eff_path;
     std::string line = "Set-Cookie: " + c;
     pthread_mutex_lock(&s->jar_mu);
+    if (httponly) {
+        /* If caller sets an expiry/max-age on an HttpOnly cookie, it might expire/delete it: resync lazily on next check */
+        if (c.find("expires=") != std::string::npos || c.find("Expires=") != std::string::npos ||
+            c.find("max-age=") != std::string::npos || c.find("Max-Age=") != std::string::npos) {
+            s->httponly_dirty.store(true, std::memory_order_release);
+        } else {
+            auto &doms = s->httponly_by_name[name];
+            if (std::find(doms.begin(), doms.end(), eff_dom) == doms.end()) doms.push_back(eff_dom);
+        }
+    }
     if (eff_path.size() > 1 && eff_path.back() == '/')
         s->exact_paths[cookie_path_key(eff_dom, name, eff_path)] = eff_path;
     else
@@ -577,8 +605,9 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
         }
         if (!replaced) s->long_cookies.push_back(std::move(jc));
         if (CURL *j = jar_handle(s)) {   /* a short copy in libcurl's jar would be sent instead: an expired line deletes it */
+            if (s->box && s->box->jar_setcookies >= 45) { cu.easy_cleanup(s->box->jar); s->box->jar = nullptr; s->box->jar_setcookies = 0; j = jar_handle(s); }
             std::string del = "Set-Cookie: " + name + "=; domain=" + eff_dom + "; path=" + eff_path + "; expires=Thu, 01 Jan 1970 00:00:01 GMT";
-            cu.easy_setopt(j, CURLOPT_COOKIELIST, del.c_str());
+            if (j) { cu.easy_setopt(j, CURLOPT_COOKIELIST, del.c_str()); s->box->jar_setcookies++; }
         }
     } else {
         s->long_cookies.erase(std::remove_if(s->long_cookies.begin(), s->long_cookies.end(),
@@ -586,7 +615,10 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
                                                  return ex.domain == eff_dom && ex.path == eff_path && ex.name == name;
                                              }),
                               s->long_cookies.end());
-        if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, line.c_str());
+        if (CURL *j = jar_handle(s)) {
+            if (s->box && s->box->jar_setcookies >= 45) { cu.easy_cleanup(s->box->jar); s->box->jar = nullptr; s->box->jar_setcookies = 0; j = jar_handle(s); }
+            if (j) { cu.easy_setopt(j, CURLOPT_COOKIELIST, line.c_str()); s->box->jar_setcookies++; }
+        }
     }
     pthread_mutex_unlock(&s->jar_mu);
     return 0;
@@ -599,6 +631,7 @@ void tt_http_end_session_cookies(tt_http_share *s)
     s->long_cookies.erase(std::remove_if(s->long_cookies.begin(), s->long_cookies.end(),
                                          [](const jar_cookie &jc) { return jc.expires == 0; }),
                           s->long_cookies.end());
+    s->httponly_dirty.store(true, std::memory_order_release);
     pthread_mutex_unlock(&s->jar_mu);
 }
 /* the persistent, unexpired cookies as Netscape cookies.txt lines (session cookies live only in this process) */
@@ -630,7 +663,13 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line)
     if (!exp || !isdigit((unsigned char)exp[1]) || c.expires <= 0 || c.expires < time(nullptr)) return false;
     pthread_mutex_lock(&s->jar_mu);
     CURL *j = jar_handle(s);
-    if (j) cu.easy_setopt(j, CURLOPT_COOKIELIST, line);   /* libcurl takes a Netscape line as is */
+    if (j) {
+        cu.easy_setopt(j, CURLOPT_COOKIELIST, line);   /* libcurl takes a Netscape line as is */
+        if (c.httponly) {
+            auto &doms = s->httponly_by_name[c.name];
+            if (std::find(doms.begin(), doms.end(), c.domain) == doms.end()) doms.push_back(c.domain);
+        }
+    }
     pthread_mutex_unlock(&s->jar_mu);
     return j != nullptr;
 }
@@ -1249,7 +1288,10 @@ void transfer_one(tt_http_req *r)
             cu.easy_setopt(h, CURLOPT_PROXYUSERNAME, r->proxy_user.c_str()); cu.easy_setopt(h, CURLOPT_PROXYPASSWORD, r->proxy_pass.c_str());
         } else TT_TRACE("HTTP: libcurl lacks proxy auth scheme 0x%x, credentials not sent\n", r->proxy_auth);
     }
-    if (box && box->sh) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
+    if (box && box->sh) {
+        cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
+        if (r->cookies && r->share) r->share->httponly_dirty.store(true, std::memory_order_release);
+    }
     if (lax) {
         cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L); cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
         cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
@@ -1854,13 +1896,10 @@ int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, co
 }
 std::string tt_http_escape_path(const std::string &p)
 {
-    std::string r;
-    static const char hex[] = "0123456789ABCDEF";
-    for (unsigned char c : p) {
-        if (c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}') { r += '%'; r += hex[c >> 4]; r += hex[c & 15]; }
-        else r += (char)c;
-    }
-    return r;
+    return tt_pct_encode_pred(p, [](char ch) {
+        unsigned char c = (unsigned char)ch;
+        return c <= 0x20 || c >= 0x7F || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}';
+    });
 }
 
 /* ---- URL splitting: offsets [begin, end) of each component ---- */

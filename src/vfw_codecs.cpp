@@ -198,15 +198,6 @@ static bool dib_dims(const BITMAPINFOHEADER_ &bi, uint32_t *w, uint32_t *h)
     return true;
 }
 
-static bool dib_stride(uint32_t w, WORD bpp, size_t *out)
-{
-    if (bpp == 0 || bpp > 32) return false;
-    uint64_t bytes = 0;
-    if (!tt_dib_stride(w, bpp, &bytes) || bytes == 0 || bytes > MAX_DIB_BYTES_) return false;
-    *out = (size_t)bytes;
-    return true;
-}
-
 static bool dib_image_bytes(const BITMAPINFOHEADER_ &bi, size_t *bytes_out, size_t *stride_out = nullptr,
                             uint32_t *w_out = nullptr, uint32_t *h_out = nullptr)
 {

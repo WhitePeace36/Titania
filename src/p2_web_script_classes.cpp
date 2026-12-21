@@ -7648,6 +7648,8 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     std::shared_ptr<ScriptRuntimeState> state_;
     std::vector<Prop> props_;
     std::unordered_map<std::u16string, size_t> name_index_; /* exact key (JS) or ASCII-lower (VBS) -> props_ index */
+    size_t deleted_count_ = 0;
+    bool props_compacted_ = false;
     DISPID base_id_ = 1;
     DISPID next_id_ = 1;
     ComBox<ScriptDispatchObj> proto_;
@@ -7736,17 +7738,48 @@ class ScriptDispatchObj final : public IDispatchEx_ {
 
     int find_id_locked(DISPID id) const
     {
-        if (id < base_id_) return -1;
-        size_t idx = (size_t)(id - base_id_);
-        if (idx < props_.size() && !props_[idx].deleted && props_[idx].id == id) return (int)idx;
+        if (id < base_id_ || props_.empty()) return -1;
+        if (!props_compacted_) {
+            size_t idx = (size_t)(id - base_id_);
+            if (idx < props_.size() && !props_[idx].deleted && props_[idx].id == id) return (int)idx;
+            return -1;
+        }
+        size_t lo = 0, hi = props_.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (props_[mid].id < id) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < props_.size() && !props_[lo].deleted && props_[lo].id == id) return (int)lo;
         return -1;
+    }
+
+    void maybe_compact_props_locked()
+    {
+        if (deleted_count_ < 32 || deleted_count_ * 2 < props_.size()) return;
+        size_t w = 0;
+        name_index_.clear();
+        for (size_t i = 0; i < props_.size(); i++) {
+            if (props_[i].deleted) continue;
+            if (w != i) props_[w] = std::move(props_[i]);
+            name_index_[index_key(props_[w].name)] = w;
+            w++;
+        }
+        props_.resize(w);
+        if (props_.capacity() > 64 && props_.capacity() > w * 4) props_.shrink_to_fit();
+        deleted_count_ = 0;
+        props_compacted_ = true;
     }
 
     void delete_prop_at_locked(size_t idx, VarBox &old)
     {
-        props_[idx].deleted = true;
+        if (!props_[idx].deleted) {
+            props_[idx].deleted = true;
+            deleted_count_++;
+        }
         old.swap(props_[idx].val);
         name_index_.erase(index_key(props_[idx].name));
+        maybe_compact_props_locked();
     }
 
     bool is_closed() const
@@ -8262,6 +8295,8 @@ public:
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
         name_index_.clear();
+        deleted_count_ = 0;
+        props_compacted_ = false;
         base_id_ = next_id_;
         tp.swap(proto_);
         te.swap(eval_scope_);
@@ -8284,6 +8319,8 @@ public:
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
         name_index_.clear();
+        deleted_count_ = 0;
+        props_compacted_ = false;
         base_id_ = next_id_;
         tp.swap(proto_);
         te.swap(eval_scope_);

@@ -1222,19 +1222,48 @@ struct FView {
 };
 }
 
-static CDECL void tt__lock_file(void *f)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static CDECL __attribute__((noinline)) void crt_lock_stream_ms(int k) { crt_lock_n(STREAM_LOCKS + k); }
+static CDECL __attribute__((noinline)) void crt_unlock_stream_ms(int k) { crt_unlock_n(STREAM_LOCKS + k); }
+static void (WINAPI *g_crt_enter_cs)(cs_t *);
+static void (WINAPI *g_crt_leave_cs)(cs_t *);
+static CDECL __attribute__((noinline, cold)) void crt_enter_cs_slow_ms(cs_t *cs)
 {
-    int k = iob_index(f);
-    if (k >= 0) { crt_lock_n(STREAM_LOCKS + k); return; }
-    if (FILEu *u = ucrt_of(f)) { EnterCriticalSection_p()(&u->crit); return; }
-    if (file_crit *e = ext_of(f)) EnterCriticalSection_p()(&e->crit);
+    auto fn = EnterCriticalSection_p();
+    __atomic_store_n(&g_crt_enter_cs, fn, __ATOMIC_RELEASE);
+    fn(cs);
 }
-static CDECL void tt__unlock_file(void *f)
+static CDECL __attribute__((noinline, cold)) void crt_leave_cs_slow_ms(cs_t *cs)
+{
+    auto fn = LeaveCriticalSection_p();
+    __atomic_store_n(&g_crt_leave_cs, fn, __ATOMIC_RELEASE);
+    fn(cs);
+}
+static CDECL TT_NOSP void tt__lock_file(void *f)
 {
     int k = iob_index(f);
-    if (k >= 0) { crt_unlock_n(STREAM_LOCKS + k); return; }
-    if (FILEu *u = ucrt_of(f)) { LeaveCriticalSection_p()(&u->crit); return; }
-    if (file_crit *e = ext_of(f)) LeaveCriticalSection_p()(&e->crit);
+    if (k >= 0) { crt_lock_stream_ms(k); return; }
+    cs_t *cs = nullptr;
+    if (FILEu *u = ucrt_of(f)) cs = &u->crit;
+    else if (file_crit *e = ext_of(f)) cs = &e->crit;
+    else return;
+    auto fn = __atomic_load_n(&g_crt_enter_cs, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != nullptr, 1)) { fn(cs); return; }
+    crt_enter_cs_slow_ms(cs);
+}
+static CDECL TT_NOSP void tt__unlock_file(void *f)
+{
+    int k = iob_index(f);
+    if (k >= 0) { crt_unlock_stream_ms(k); return; }
+    cs_t *cs = nullptr;
+    if (FILEu *u = ucrt_of(f)) cs = &u->crit;
+    else if (file_crit *e = ext_of(f)) cs = &e->crit;
+    else return;
+    auto fn = __atomic_load_n(&g_crt_leave_cs, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != nullptr, 1)) { fn(cs); return; }
+    crt_leave_cs_slow_ms(cs);
 }
 namespace {
 struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } ~FHold() { tt__unlock_file(f); } };

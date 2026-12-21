@@ -33,7 +33,6 @@ src/process*.cpp        FULL
 src/hbroker.cpp         FULL
 src/kuser.cpp           FULL
 src/syscall*            FULL
-src/msvcrt.cpp          FULL
 src/msvcrt_file.cpp     FULL
 src/msvcrt_str.cpp      FULL
 src/msvcrt_time.cpp     FULL
@@ -1412,7 +1411,6 @@ src/gdiplus_text.cpp      ^(gdiplus|gdiplusext|wave_900)\b
 
 tests/wave_903.c          ^wave_903\b
 src/crt_locale.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
-src/msvcrt.cpp            ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
 src/msvcrt_ext.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
 src/msvcrt_extra.cpp      ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
 src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
@@ -1762,9 +1760,7 @@ src/winmm_wave.cpp        ^(winmm|wave_868|wave_944)\b
 
 # Wave 945: Win11 26100 Sweep Pack 8 Core CRT (ucrtbase + msvcrt) parity
 tests/wave_945.c          ^wave_945\b
-src/crt_c99.cpp           ^(crt|crtext|crtconf|p3_crt_456|wave_945)\b
 src/crt_locale.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
-src/msvcrt.cpp            ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
 src/msvcrt_extra.cpp      ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
 src/msvcrt_file.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
 src/msvcrt_io.cpp         ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_945)\b
@@ -2445,7 +2441,6 @@ src/seh32.cpp             ^(wave_1006_trap_seh|seh|seh_parity_577|hostfault|priv
 src/seh_asm.S             ^(wave_1006_trap_seh|seh|seh32|seh_parity_577|hostfault|cxx|msvceh\w*|cxxeh\w*|crt|ntdll|syscall|vm|dbghelp|ac_probes_527|wave_845|instrcb)\b
 src/cxx_throw.cpp         ^(wave_1006_trap_seh|cxx|msvceh\w*|crt)\b
 src/msvcrt_str.cpp        ^(wave_1006_trap_seh|crt|crtext|crtconf)\b
-src/msvcrt.cpp            ^(wave_1006_trap_seh)\b
 src/msvcrt_extra.cpp      ^(wave_1006_trap_seh)\b
 src/ntdll_rtl_ext.cpp     ^(wave_1006_trap_seh|wave_847)\b
 src/process_suspend.cpp   ^(wave_1006_trap_seh|process|debugapi)\b
@@ -2825,7 +2820,6 @@ src/oleaut32_var.cpp      ^(oleaut32|wave_1040_sweep81_82)\b
 src/quartz.cpp            ^(dshow|wave_1040_sweep81_82)\b
 src/dshow_base.cpp        ^(dshow|wave_1010_sweep61_63|wave_1040_sweep81_82)\b
 src/qedit.cpp             ^(dshow|wave_1040_sweep81_82)\b
-src/msvcrt.cpp            ^(crtext|crtconf|wave_1040_sweep81_82)\b
 src/msvcrt_mbcs.cpp       ^(crt|codepage|wave_1040_sweep81_82)\b
 src/d2d1_svg.cpp          ^(d2d1_svg)\b
 src/wininet.cpp           ^(wininet|wave_907|wave_1040_sweep81_82)\b
@@ -2966,11 +2960,9 @@ src/xaudio2_fx.cpp        ^(xaudio2|wave_1064_audit38_audio_media)\b
 src/xaudio2_hrtf.cpp      ^(xaudio2|wave_1064_audit38_audio_media)\b
 tests/wave_1057_wine_conf_crt.c ^wave_1057_wine_conf_crt\b
 src/crt_x87.h             ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt)\b
-src/msvcrt.cpp            ^(crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b
 src/msvcrt_io.cpp         ^(crtext|wave_1057_wine_conf_crt)\b
 src/msvcrt_fenv.cpp       ^(crt|crtconf|p3_crt_456|wave_1057_wine_conf_crt)\b
 src/msvcrt_math32.cpp     ^(crt|wave_1057_wine_conf_crt)\b
-src/crt_c99.cpp           ^(crt|crtext|crtconf|wave_945|wave_1057_wine_conf_crt)\b
 # wave_1063: Wine winhttp/wininet/windowscodecs conformance fixes
 tests/wave_1063_wine_conf_http_wic.c ^wave_1063_wine_conf_http_wic\b
 src/wic_convert.cpp       ^(wic|wave_1009_sweep59_60|wave_1063_wine_conf_http_wic)\b
@@ -3000,7 +2992,6 @@ tests/wave_1068_audit39_oom_siblings.c ^wave_1068_audit39_oom_siblings\b
 src/mf_attr.h             ^wave_1068_audit39_oom_siblings\b
 src/kernel32_ext.cpp      ^wave_1068_audit39_oom_siblings\b
 src/misc.cpp              ^wave_1068_audit39_oom_siblings\b
-src/msvcrt.cpp            ^wave_1068_audit39_oom_siblings\b
 src/msvcrt_file.cpp       ^wave_1068_audit39_oom_siblings\b
 src/file_path.cpp         ^wave_1068_audit39_oom_siblings\b
 src/ws2_32_dns.cpp        ^wave_1068_audit39_oom_siblings\b
@@ -3363,7 +3354,6 @@ src/file.cpp              ^(files|fingerprint|wave_1121_cpython_os_ntpath_findfi
 src/file_path.cpp         ^(files|wave_1095_reactos_nt_k32_ws2|wave_1121_cpython_os_ntpath_findfiles)\b
 # wave_1118: Win11 26100 sweep90 crt_ucrt_math parity (msvcrt/ucrtbase C99 math/fenv split, lrint/remquo, frexp/modf/ldexp/_logb, snprintf_s/snwprintf)
 tests/wave_1118_sweep90_crt_ucrt_math.c ^wave_1118_sweep90_crt_ucrt_math\b
-src/crt_c99.cpp           ^(crt|crtext|crtconf|p3_crt_456|wave_945|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
 src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903|wave_1057_wine_conf_crt|wave_1118_sweep90_crt_ucrt_math)\b
 src/msvcrt_printf.cpp     ^(crt|crtext|crtconf|msvcrt|ucrt|wave_953|wave_977|wave_1118_sweep90_crt_ucrt_math)\b
 # wave_1126: msvcrt vs ucrtbase _wcstombs_l C-locale size query (sweep90 023/172), DirectShow AudioRenderer paused buffering, kernelext UTF-8 partial surrogate split
@@ -3760,7 +3750,6 @@ src/dplay.cpp             ^(wave_1164_p1_p2_final_tail)\b
 src/comdlg_extra.cpp      ^(eat_sparse_p4_471|wave_1164_p1_p2_final_tail)\b
 src/wer.cpp               ^(p2_diag_441|wave_1164_p1_p2_final_tail)\b
 src/p2_security_ext.cpp   ^(base_fwd_538|p2_sec_439|wave_1164_p1_p2_final_tail)\b
-src/crt_c99.cpp           ^(crt|crtext|wave_1164_p1_p2_final_tail)\b
 src/ddraw.cpp             ^(ddraw|wave_1164_p1_p2_final_tail)\b
 src/loader_builtin.cpp    ^(wave_1164_p1_p2_final_tail)\b
 
@@ -3903,7 +3892,6 @@ src/p4_satellites.cpp     ^wave_1175_host_free_validation_1\b
 src/kernel32_ext.cpp      ^(kernelext|wave_1175_host_free_validation_1)\b
 src/p2_web_ext.cpp        ^wave_1175_host_free_validation_1\b
 src/dwrite.cpp            ^(dwrite|wave_1175_host_free_validation_1)\b
-src/msvcrt.cpp            ^(crt|wave_1175_host_free_validation_1)\b
 src/wnf.cpp               ^(ntdll|wave_1175_host_free_validation_1)\b
 src/webservices_internal.h ^(webservices|wave_1175_host_free_validation_1)\b
 src/webservices.cpp       ^(webservices|wave_1175_host_free_validation_1)\b
@@ -5374,7 +5362,6 @@ src/loader.cpp            ^wave_1326_track1_pass3_audit\b
 src/syscall.cpp           ^wave_1326_track1_pass3_audit\b
 src/unixlib.cpp           ^wave_1326_track1_pass3_audit\b
 src/nls.cpp               ^wave_1326_track1_pass3_audit\b
-src/msvcrt.cpp            ^wave_1326_track1_pass3_audit\b
 src/msvcrt_ext.cpp        ^wave_1326_track1_pass3_audit\b
 src/msvcrt_extra.cpp      ^wave_1326_track1_pass3_audit\b
 src/msvcrt_str.cpp        ^wave_1326_track1_pass3_audit\b
@@ -5552,7 +5539,6 @@ src/console_output.cpp    ^(console|wave_1336_track1_pass4_console)\b
 src/iocp.cpp              ^(iocp|wave_1336_track1_pass4_console)\b
 src/pipe.cpp              ^(pipe|wave_1336_track1_pass4_console)\b
 src/debugapi.cpp          ^(debugapi|wave_1336_track1_pass4_console)\b
-src/msvcrt.cpp            ^(crt|wave_1336_track1_pass4_console)\b
 src/msvcrt_str.cpp        ^(crt|wave_1336_track1_pass4_console)\b
 src/rtl.cpp               ^(rtl|wave_1336_track1_pass4_console)\b
 src/etw.cpp               ^(etw|wave_1336_track1_pass4_console)\b
@@ -5835,7 +5821,6 @@ src/eat_grouped_sat.cpp        ^(eat_sparse_grouped_472|wave_1360_hunt1_safety_u
 src/pdh.cpp                    ^(wave_1360_hunt1_safety_unify_abi)\b
 src/wintab32.cpp               ^(wave_1360_hunt1_safety_unify_abi)\b
 src/cryptxml.cpp               ^(wave_1360_hunt1_safety_unify_abi)\b
-src/crt_c99.cpp                ^(crt|wave_1360_hunt1_safety_unify_abi)\b
 src/amd_ags.cpp                ^(amdlibs|wave_1360_hunt1_safety_unify_abi)\b
 tests/wave_1355_hunt1_core_perf_locks.c ^wave_1355_hunt1_core_perf_locks\b
 src/kernel32_vm.cpp            ^(vm|wave_1355_hunt1_core_perf_locks)\b
@@ -6054,7 +6039,6 @@ src/devenum.cpp                ^(hid|wave_1336_track1_pass4_console|wave_1368_pe
 src/audio_pw.cpp               ^wave_1373_hunt2_perf_locks\b
 src/dshow_classes.cpp          ^wave_1373_hunt2_perf_locks\b
 src/opengl.cpp                 ^wave_1373_hunt2_perf_locks\b
-src/msvcrt.cpp                 ^wave_1373_hunt2_perf_locks\b
 src/kernel32_heap.cpp          ^wave_1373_hunt2_perf_locks\b
 src/dplay.cpp                  ^wave_1373_hunt2_perf_locks\b
 src/gdi_dc.cpp                 ^wave_1373_hunt2_perf_locks\b
@@ -6432,7 +6416,6 @@ src/kernel32.cpp               ^wave_1393_h3c_core_hotpath\b
 src/dinput.cpp                 ^wave_1393_h3c_core_hotpath\b
 src/xinput.cpp                 ^wave_1393_h3c_core_hotpath\b
 src/display.cpp                ^wave_1393_h3c_core_hotpath\b
-src/msvcrt.cpp                 ^wave_1393_h3c_core_hotpath\b
 src/msvcrt_str.cpp             ^wave_1393_h3c_core_hotpath\b
 src/rtl.cpp                    ^wave_1393_h3c_core_hotpath\b
 src/loader_api.cpp             ^wave_1393_h3c_core_hotpath\b
@@ -6692,3 +6675,30 @@ src/dsound_ds.cpp              ^wave_1405_h4_sibs_safety\b
 src/ole32_ext.cpp              ^wave_1405_h4_sibs_safety\b
 src/mfplat.cpp                 ^wave_1405_h4_sibs_safety\b
 tests/wave_1405_h4_sibs_safety.c ^wave_1405_h4_sibs_safety\b
+src/kernel32.cpp               ^wave_1406_h4_k32_crt_net\b
+src/kernel32_more.cpp          ^wave_1406_h4_k32_crt_net\b
+src/ntdll_proc_rtl.cpp         ^wave_1406_h4_k32_crt_net\b
+src/ntdll.cpp                  ^wave_1406_h4_k32_crt_net\b
+src/msvcrt_str.cpp             ^wave_1406_h4_k32_crt_net\b
+src/ntdll_crt.cpp              ^wave_1406_h4_k32_crt_net\b
+src/msvcrt_io.cpp              ^wave_1406_h4_k32_crt_net\b
+src/ws2_32_ext.cpp             ^wave_1406_h4_k32_crt_net\b
+src/ws2_32.cpp                 ^wave_1406_h4_k32_crt_net\b
+src/ws2_32_sock.cpp            ^wave_1406_h4_k32_crt_net\b
+src/ws2_32_dns.cpp             ^wave_1406_h4_k32_crt_net\b
+src/dinput.cpp                 ^wave_1406_h4_k32_crt_net\b
+src/audio.cpp                  ^wave_1406_h4_k32_crt_net\b
+src/wayland.cpp                ^wave_1406_h4_k32_crt_net\b
+src/syscall.cpp                ^wave_1406_h4_k32_crt_net\b
+src/msxml.cpp                  ^wave_1406_h4_k32_crt_net\b
+src/crypto_ncrypt.inc          ^wave_1406_h4_k32_crt_net\b
+src/crypt32.cpp                ^wave_1406_h4_k32_crt_net\b
+src/crypt_chain.cpp            ^wave_1406_h4_k32_crt_net\b
+src/crypt_cert.cpp             ^wave_1406_h4_k32_crt_net\b
+src/wininet.cpp                ^wave_1406_h4_k32_crt_net\b
+src/http.cpp                   ^wave_1406_h4_k32_crt_net\b
+src/p2_web_script_classes.cpp  ^wave_1406_h4_k32_crt_net\b
+src/usp10.cpp                  ^wave_1406_h4_k32_crt_net\b
+src/ole32_git.cpp              ^wave_1406_h4_k32_crt_net\b
+src/vfw_codecs.cpp             ^wave_1406_h4_k32_crt_net\b
+tests/wave_1406_h4_k32_crt_net.c ^wave_1406_h4_k32_crt_net\b

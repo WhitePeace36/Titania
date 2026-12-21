@@ -76,14 +76,14 @@ static CDECL int tt_isspace(int c) { return ctype(c) & SPACE; }
 static CDECL int tt_isupper(int c) { return ctype(c) & UPPER; }
 static CDECL int tt_isxdigit(int c) { return ctype(c) & XDIGIT; }
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 /* only the low byte decides, the rest of the int is kept (tolower(0x141) is 0x161) */
-static CDECL int tt_tolower(int c) { return (char)c >= 'A' && (char)c <= 'Z' ? c + 32 : c; }
+static CDECL TT_NOSP int tt_tolower(int c) { return (char)c >= 'A' && (char)c <= 'Z' ? c + 32 : c; }
 
-/* The int holds one character of the ANSI code page (lead byte in the low byte, as it lies in memory);
- * the result is its upper case in that code page, two bytes as lead << 8 | trail. */
-static CDECL int tt_toupper(int c)
+static CDECL __attribute__((noinline, cold)) int toupper_slow_ms(int c)
 {
-    if ((unsigned)c < 0x80) return c >= 'a' && c <= 'z' ? c - 32 : c;
     static void *s_wide, *s_up;
     ansi_char_fn to_wide = (ansi_char_fn)tt_cached_builtin(&s_wide, "ntdll", "RtlAnsiCharToUnicodeChar");
     upcase_mb_fn up_mb = (upcase_mb_fn)tt_cached_builtin(&s_up, "ntdll", "RtlUpcaseUnicodeToMultiByteN");
@@ -94,6 +94,14 @@ static CDECL int tt_toupper(int c)
     DWORD len = 0;
     if (up_mb(out, sizeof out, &len, &wc, sizeof wc) < 0 || !len) return c;
     return len == 2 ? ((unsigned char)out[0] << 8) | (unsigned char)out[1] : (unsigned char)out[0];
+}
+
+/* The int holds one character of the ANSI code page (lead byte in the low byte, as it lies in memory);
+ * the result is its upper case in that code page, two bytes as lead << 8 | trail. */
+static CDECL TT_NOSP int tt_toupper(int c)
+{
+    if (__builtin_expect((unsigned)c < 0x80u, 1)) return c >= 'a' && c <= 'z' ? c - 32 : c;
+    return toupper_slow_ms(c);
 }
 
 static CDECL WCHAR tt_towlower(WCHAR c)

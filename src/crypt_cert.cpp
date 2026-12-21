@@ -752,7 +752,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, D
 
 /* ================================================================== finding certificates */
 namespace {
-std::vector<WCHAR> lower(std::vector<WCHAR> v) { for (auto &c : v) if (c < 128) c = (WCHAR)tolower(c); else c = (WCHAR)tt_downcase16_hot(c); return v; }
+std::vector<WCHAR> lower(std::vector<WCHAR> v) { for (auto &c : v) if (c < 128) c = (WCHAR)tolower((unsigned char)c); else c = (WCHAR)tt_downcase16_hot(c); return v; }
 bool wcontains(const std::vector<WCHAR> &hay, const std::vector<WCHAR> &needle)
 {
     if (needle.empty()) return true;

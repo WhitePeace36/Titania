@@ -68,8 +68,8 @@ struct nc_secret : nc_obj {
     nc_secret() { magic = NC_SECRET_MAGIC; }
     ~nc_secret() { if (s) tt_BCryptDestroySecret(s); }
 };
-pthread_mutex_t nc_lock = PTHREAD_MUTEX_INITIALIZER;
-std::set<void *> *nc_handles;
+pthread_rwlock_t nc_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::unordered_set<void *> *nc_handles;
 void nc_put(nc_obj *o);
 nc_key::~nc_key() { akey_put(k); nc_put(prov); pthread_mutex_destroy(&lock); }
 void nc_put(nc_obj *o)
@@ -81,11 +81,11 @@ void nc_put(nc_obj *o)
     else if (m == NC_KEY_MAGIC) delete (nc_key *)o;
     else if (m == NC_SECRET_MAGIC) delete (nc_secret *)o;
 }
-void nc_register(nc_obj *o) { tt::ScopedLock l(nc_lock); if (!nc_handles) nc_handles = new std::set<void *>(); nc_handles->insert(o); }
+void nc_register(nc_obj *o) { tt::ScopedWrLock l(nc_lock); if (!nc_handles) nc_handles = new std::unordered_set<void *>(); nc_handles->insert(o); }
 /* a counted reference to the live object of that type behind h */
 template <class T> T *nc_get(ULONG_PTR h, DWORD magic)
 {
-    tt::ScopedLock l(nc_lock);
+    tt::ScopedRdLock l(nc_lock);
     if (!h || !nc_handles || !nc_handles->count((void *)h)) return nullptr;
     T *t = (T *)h;
     if (t->magic != magic) return nullptr;
@@ -108,7 +108,7 @@ bool nc_close(ULONG_PTR h)
 {
     nc_obj *o;
     {
-        tt::ScopedLock l(nc_lock);
+        tt::ScopedWrLock l(nc_lock);
         if (!h || !nc_handles || !nc_handles->count((void *)h)) return false;
         o = (nc_obj *)h;
         if (o->magic == NC_PROV_MAGIC && --((nc_prov *)o)->handles > 0) { /* still handed out */ }
@@ -612,7 +612,7 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
         if (!tt_mem_writable(out, sizeof ph)) return NTE_INVALID_PARAMETER__;
         /* the key's provider, one more handle reference for the caller to free (as .NET does) */
         {
-            tt::ScopedLock l(nc_lock);
+            tt::ScopedWrLock l(nc_lock);
             if (!nc_handles->count(k->prov)) { k->prov->handles = 0; nc_handles->insert(k->prov); }
             k->prov->handles++;
         }

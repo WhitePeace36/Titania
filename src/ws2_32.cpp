@@ -13,6 +13,7 @@
  * routines and completion ports, WSAEventSelect, AcceptEx/ConnectEx/DisconnectEx.
  */
 #include "ws2_32_internal.h"
+#include "util/poll_eintr.h"
 #include "nt_io.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
@@ -473,7 +474,8 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
  * finished yet: cancelling and closing wait for them, as Windows has an I/O's completion before
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
  * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
-static uint32_t finishing, finishing_waiters;
+alignas(64) static uint32_t finishing;
+alignas(64) static uint32_t finishing_waiters;
 static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
@@ -482,7 +484,7 @@ void tt_ws2::finishing_end()
 {
     finishing_self--;
     __atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST))
+    if (__builtin_expect(__atomic_load_n(&finishing_waiters, __ATOMIC_ACQUIRE) != 0, 0))
         syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     tt_nosuspend_leave();
 }
@@ -3554,9 +3556,7 @@ void tt_sock_mark_shared(tt_object *o)
         for (;;) {
             int64_t left_ms = (end - mono_ns() + 999999LL) / 1000000LL;
             if (left_ms <= 0) break;
-            pollfd p = { r.fd, POLLOUT, 0 };
-            int pr = poll(&p, 1, (int)left_ms);
-            if (pr < 0 && errno == EINTR) continue;
+            int pr = tt_poll_fd_eintr(r.fd, POLLOUT, (int)left_ms);
             if (pr <= 0) break;
             pthread_mutex_lock(&r.s->m);
             bool done = r.s->closed || !r.s->snd_buf || drain_snd_buf_locked(r.s, r.fd);

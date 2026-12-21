@@ -1028,6 +1028,7 @@ HRESULT char_abc(HDC hdc, usp_cache *c, WCHAR ch, ABC_ *out)
     if (it != c->char_abc.end() && (it->second.life == c->life || hdc)) { *out = it->second.abc; it->second.life = c->life; return S_OK; }
     if (!hdc) return E_PENDING_;
     if (!gdi.GetCharABCWidthsW || !gdi.GetCharABCWidthsW(hdc, ch, ch, out)) return E_FAIL_;
+    if (c->char_abc.size() >= 16384) c->char_abc.clear();
     c->char_abc[ch] = { *out, c->life };
     return S_OK;
 }
@@ -1270,6 +1271,7 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
                 WCHAR w[2] = { (WCHAR)ch, 0 };
                 g = 0;
                 if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, w, 1, &g, 0);
+                if (c->gdi_glyph.size() >= 16384) c->gdi_glyph.clear();
                 c->gdi_glyph[ch] = g;
             }
         }
@@ -1637,7 +1639,7 @@ static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, 
                 auto it = c->gdi_glyph.find(ch);
                 if (it != c->gdi_glyph.end()) g = it->second;
                 else if (!hdc) return E_PENDING_;
-                else { WCHAR w = (WCHAR)ch; if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0); c->gdi_glyph[ch] = g; }
+                else { WCHAR w = (WCHAR)ch; if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0); if (c->gdi_glyph.size() >= 16384) c->gdi_glyph.clear(); c->gdi_glyph[ch] = g; }
             }
             glyphs[i] = g;
             if (!g) hr = S_FALSE;
@@ -2155,6 +2157,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
     }
     /* shape and place each item */
     if (flags & SSA_GLYPHS) {
+        int item_x0 = 0;
         for (ssa_item &it : d->items) {
             int max = it.len * 3 / 2 + 16, ng = 0;
             for (;;) {
@@ -2173,15 +2176,19 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
             it.adv.resize((size_t)ng); it.off.resize((size_t)ng);
             hr = tt_ScriptPlace(hdc, &d->sc, it.glyphs.data(), ng, it.va.data(), &it.a, it.adv.data(), it.off.data(), nullptr);
             if (hr != S_OK) { tt_ScriptFreeCache(&d->sc); delete d; return hr; }
-            /* tabs: to the next tab stop */
+            /* tabs: to the next tab stop (O(N) running prefix sum instead of O(N^2)) */
             if (flags & SSA_TAB) {
                 usp_cache *c = (usp_cache *)d->sc;
-                int def = 8 * std::max<int>(1, c->tm.tmAveCharWidth), x0 = 0;
-                for (ssa_item &p : d->items) { if (&p == &it) break; x0 += p.width; }
+                int def = 8 * std::max<int>(1, c->tm.tmAveCharWidth);
+                int pos = item_x0, prev_g = 0;
                 for (int k = 0; k < it.len; k++) {
                     if (s[it.first + k] != '\t') continue;
-                    int g = it.logclust[k], pos = x0;
-                    for (int q = 0; q < g; q++) pos += it.adv[q];
+                    int g = it.logclust[k];
+                    if (g < prev_g) {
+                        pos = item_x0;
+                        prev_g = 0;
+                    }
+                    while (prev_g < g) pos += it.adv[prev_g++];
                     int stop = 0;
                     if (tabs && tabs->cTabStops > 0 && tabs->pTabStops) {
                         for (int t = 0; t < tabs->cTabStops; t++) if (tabs->pTabStops[t] > pos) { stop = tabs->pTabStops[t]; break; }
@@ -2191,6 +2198,7 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
                 }
             }
             for (int a : it.adv) it.width += a;
+            item_x0 += it.width;
         }
         /* logical widths the caller asked for */
         if (dx) {

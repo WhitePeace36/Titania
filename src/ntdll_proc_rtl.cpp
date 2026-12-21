@@ -1085,17 +1085,46 @@ static WINAPI void tt_RtlAcquireReleaseSRWLockExclusive(void *srw)
     if (acq && rel && srw) { acq(srw); rel(srw); }
 }
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 extern void tt_srw_convert_excl_to_shared(void *srw);
 extern BOOLEAN tt_srw_try_convert_shared_to_excl_or_release(void *srw);
-
-static WINAPI void tt_RtlConvertSRWLockExclusiveToShared(void *srw)
+static WINAPI __attribute__((noinline, cold)) void srw_convert_excl_to_shared_slow_ms(void *srw)
 {
     tt_srw_convert_excl_to_shared(srw);
 }
-
-static WINAPI BOOLEAN tt_RtlTryConvertSRWLockSharedToExclusiveOrRelease(void *srw)
+static WINAPI TT_NOSP void tt_RtlConvertSRWLockExclusiveToShared(void *srw)
 {
-    return tt_srw_try_convert_shared_to_excl_or_release(srw);
+    if (__builtin_expect(!srw, 0)) return;
+    uint32_t *s = (uint32_t *)srw;
+    uint32_t v = 1u; /* SRW_EXCL */
+    if (__builtin_expect(__atomic_compare_exchange_n(s, &v, 1u << 16 /* SRW_SHARED_ONE */, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 1))
+        return;
+    srw_convert_excl_to_shared_slow_ms(srw);
+}
+
+static WINAPI TT_NOSP BOOLEAN tt_RtlTryConvertSRWLockSharedToExclusiveOrRelease(void *srw)
+{
+    if (__builtin_expect(!srw, 0)) return FALSE;
+    uint32_t *s = (uint32_t *)srw;
+    for (;;) {
+        uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+        uint32_t sh = v & (0xFFFFu << 16);
+        if (sh == (1u << 16)) {
+            uint32_t nv = (v & ~((0xFFFFu << 16) | 4u /* SRW_RTURN */)) | 1u /* SRW_EXCL */;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                return TRUE;
+            continue;
+        }
+        if (sh > (1u << 16)) {
+            if (__atomic_compare_exchange_n(s, &v, v - (1u << 16), true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                return FALSE;
+            continue;
+        }
+        return FALSE;
+    }
 }
 
 static WINAPI void tt_RtlUpdateClonedSRWLock(void *srw, ULONG shared)
@@ -1123,9 +1152,35 @@ static WINAPI BOOLEAN tt_RtlBarrierForDelete(void *bar, ULONG flags)
 }
 
 extern "C" BOOLEAN tt_peb_lock_try_acquire(void);
-static WINAPI BOOLEAN tt_RtlTryAcquirePebLock(void)
+static void *g_peb_try_cs_cached;
+static BOOL (WINAPI *g_peb_try_enter_fn)(void *);
+static WINAPI __attribute__((noinline, cold)) BOOLEAN peb_lock_try_slow_ms(void)
 {
-    return tt_peb_lock_try_acquire();
+    if (!__atomic_load_n(&g_peb_try_enter_fn, __ATOMIC_ACQUIRE)) {
+        auto fn = (BOOL (WINAPI *)(void *))tt_builtin_lookup("kernel32", "TryEnterCriticalSection");
+        if (fn) __atomic_store_n(&g_peb_try_enter_fn, fn, __ATOMIC_RELEASE);
+    }
+    BOOLEAN ok = tt_peb_lock_try_acquire();
+    if (tt_peb) {
+        void *p = nullptr;
+        NTSTATUS pst = 0;
+        if (tt_peek_ptr(tt_peb + PEB_FastPebLock, &p) && p && tt_probe_write_range(p, 40, &pst))
+            __atomic_store_n(&g_peb_try_cs_cached, p, __ATOMIC_RELEASE);
+    }
+    return ok;
+}
+static WINAPI TT_NOSP BOOLEAN tt_RtlTryAcquirePebLock(void)
+{
+    uint8_t *teb = tt_teb();
+    uint8_t *peb = teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
+    auto fn = __atomic_load_n(&g_peb_try_enter_fn, __ATOMIC_ACQUIRE);
+    void *cached = __atomic_load_n(&g_peb_try_cs_cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(peb == tt_peb && peb != nullptr && fn != nullptr && cached != nullptr, 1)) {
+        void *p = *(void *volatile *)(peb + PEB_FastPebLock);
+        if (__builtin_expect(p == cached, 1))
+            return fn(p) ? TRUE : FALSE;
+    }
+    return peb_lock_try_slow_ms();
 }
 
 static WINAPI HANDLE tt_RtlQueryCriticalSectionOwner(const void *cs)
@@ -1179,12 +1234,17 @@ static WINAPI NTSTATUS tt_RtlFlsAllocEx(void *cb, ULONG flags, ULONG *idx)
     return fn ? fn(cb, idx) : ST_NOT_SUPPORTED_P;
 }
 
-static WINAPI void *tt_RtlFlsGetValue2(ULONG idx)
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+extern "C" WINAPI void *tt_sync_fls_get(DWORD i);
+static WINAPI TT_NOSP void *tt_RtlFlsGetValue2(ULONG idx)
 {
-    void *val = nullptr;
-    PAPI(fn, "ntdll", RtlFlsGetValue, WINAPI NTSTATUS (*RtlFlsGetValue_t)(ULONG, void **));
-    if (fn) fn(idx, &val);
-    return val;
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) {
+        DWORD saved = tt_get_last_error();
+        void *val = tt_sync_fls_get(idx);
+        tt_set_last_error(saved);
+        return val;
+    }
+    return tt_sync_fls_get(idx);
 }
 
 static WINAPI ULONG tt_RtlTlsAlloc(void)
@@ -1626,7 +1686,8 @@ static WINAPI ULONG tt_RtlGetActiveConsoleId(void)
     return 1u;
 }
 static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return (ULONG)getpid(); }
-static WINAPI ULONG tt_RtlGetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0u : (ULONG)c; }
+extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);
+static WINAPI TT_NOSP ULONG tt_RtlGetCurrentProcessorNumber(void) { return tt_current_cpu_rdtscp_ms(); }
 static WINAPI ULONG tt_RtlGetCurrentServiceSessionId(void) { return 0u; }
 static WINAPI USHORT tt_RtlGetCurrentThreadPrimaryGroup(void)
 {

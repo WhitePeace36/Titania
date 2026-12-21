@@ -2496,10 +2496,17 @@ static DWORD WINAPI bar_stress_worker(void *p)
     }
     return 0;
 }
+struct bar_del_ctx {
+    SYNCHRONIZATION_BARRIER *b;
+    volatile LONG ready;
+    volatile LONG trues;
+};
 static DWORD WINAPI bar_delete_worker(void *p)
 {
-    SYNCHRONIZATION_BARRIER *b = (SYNCHRONIZATION_BARRIER *)p;
-    EnterSynchronizationBarrier(b, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY);
+    struct bar_del_ctx *c = (struct bar_del_ctx *)p;
+    InterlockedIncrement(&c->ready);
+    if (EnterSynchronizationBarrier(c->b, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY))
+        InterlockedIncrement(&c->trues);
     return 0;
 }
 static void test_condvar_fifo_and_barrier_stress(void)
@@ -2616,12 +2623,14 @@ static void test_condvar_fifo_and_barrier_stress(void)
     for (int rep = 0; rep < 20; rep++) {
         SYNCHRONIZATION_BARRIER db;
         CHECK(InitializeSynchronizationBarrier(&db, 4, 0));
+        struct bar_del_ctx dctx = { &db, 0, 0 };
         HANDLE bw[3];
-        for (int i = 0; i < 3; i++) bw[i] = thread(bar_delete_worker, &db);
-        Sleep(2);
-        CHECK(EnterSynchronizationBarrier(&db, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY) == TRUE);
+        for (int i = 0; i < 3; i++) bw[i] = thread(bar_delete_worker, &dctx);
+        while (InterlockedCompareExchange(&dctx.ready, 0, 0) < 3) Sleep(0);
+        BOOL main_last = EnterSynchronizationBarrier(&db, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY);
         CHECK(DeleteSynchronizationBarrier(&db));
         for (int i = 0; i < 3; i++) join(bw[i]);
+        CHECK(dctx.trues + (main_last ? 1 : 0) == 1);
     }
 }
 

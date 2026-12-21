@@ -147,7 +147,7 @@ static const char *syscall_name_by_num(uint32_t num)
 }
 const char *tt_syscall_name_by_num(uint32_t num) { return syscall_name_by_num(num); }
 static constexpr uint32_t DIAG_SC_SLOT_MAX = 256;
-struct sc_ring_state {
+struct alignas(64) sc_ring_state {
     uint32_t tid;
     volatile sig_atomic_t writing;
     uint32_t seq;

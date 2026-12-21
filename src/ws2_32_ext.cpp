@@ -884,38 +884,65 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
     return 0;
 }
-WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static HANDLE (WINAPI *g_wsa_create_event)(void *, BOOL, BOOL, LPCSTR);
+static BOOL (WINAPI *g_wsa_set_event)(HANDLE);
+static BOOL (WINAPI *g_wsa_reset_event)(HANDLE);
+static DWORD (WINAPI *g_wsa_wfmoex)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+static WINAPI __attribute__((noinline, cold)) HANDLE wsa_create_event_slow(void)
 {
-    static HANDLE (WINAPI *pCreateEventA)(void *, BOOL, BOOL, LPCSTR);
-    auto fn = __atomic_load_n(&pCreateEventA, __ATOMIC_ACQUIRE);
-    if (!fn) { fn = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA"); __atomic_store_n(&pCreateEventA, fn, __ATOMIC_RELEASE); }
+    auto fn = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA");
+    __atomic_store_n(&g_wsa_create_event, fn, __ATOMIC_RELEASE);
     return fn(nullptr, TRUE, FALSE, nullptr);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL wsa_set_event_slow(HANDLE h)
+{
+    auto fn = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent");
+    __atomic_store_n(&g_wsa_set_event, fn, __ATOMIC_RELEASE);
+    return fn(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL wsa_reset_event_slow(HANDLE h)
+{
+    auto fn = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent");
+    __atomic_store_n(&g_wsa_reset_event, fn, __ATOMIC_RELEASE);
+    return fn(h);
+}
+static WINAPI __attribute__((noinline, cold)) DWORD wsa_wfmoex_slow(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
+{
+    auto fn = k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx");
+    __atomic_store_n(&g_wsa_wfmoex, fn, __ATOMIC_RELEASE);
+    return fn(n, evs, all, ms, alertable);
+}
+WINAPI TT_NOSP HANDLE tt_ws2::tt_WSACreateEvent(void)
+{
+    auto fn = __atomic_load_n(&g_wsa_create_event, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != nullptr, 1)) return fn(nullptr, TRUE, FALSE, nullptr);
+    return wsa_create_event_slow();
 }
 static WINAPI BOOL tt_WSACloseEvent(HANDLE h)
 {
     if (!tt_handle_close(h)) { set_wsa(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
-WINAPI BOOL tt_ws2::tt_WSASetEvent(HANDLE h)
+WINAPI TT_NOSP BOOL tt_ws2::tt_WSASetEvent(HANDLE h)
 {
-    static BOOL (WINAPI *pSetEvent)(HANDLE);
-    auto fn = __atomic_load_n(&pSetEvent, __ATOMIC_ACQUIRE);
-    if (!fn) { fn = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"); __atomic_store_n(&pSetEvent, fn, __ATOMIC_RELEASE); }
-    return fn(h);
+    auto fn = __atomic_load_n(&g_wsa_set_event, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != nullptr, 1)) return fn(h);
+    return wsa_set_event_slow(h);
 }
-static WINAPI BOOL tt_WSAResetEvent(HANDLE h)
+static WINAPI TT_NOSP BOOL tt_WSAResetEvent(HANDLE h)
 {
-    static BOOL (WINAPI *pResetEvent)(HANDLE);
-    auto fn = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
-    if (!fn) { fn = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, fn, __ATOMIC_RELEASE); }
-    return fn(h);
+    auto fn = __atomic_load_n(&g_wsa_reset_event, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != nullptr, 1)) return fn(h);
+    return wsa_reset_event_slow(h);
 }
-static WINAPI DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
+static WINAPI TT_NOSP DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
 {
-    static DWORD (WINAPI *pWFMOEx)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
-    auto fn = __atomic_load_n(&pWFMOEx, __ATOMIC_ACQUIRE);
-    if (!fn) { fn = k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx"); __atomic_store_n(&pWFMOEx, fn, __ATOMIC_RELEASE); }
-    return fn(n, evs, all, ms, alertable);
+    auto fn = __atomic_load_n(&g_wsa_wfmoex, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fn != nullptr, 1)) return fn(n, evs, all, ms, alertable);
+    return wsa_wfmoex_slow(n, evs, all, ms, alertable);
 }
 
 /* ------------------------------------------------------------------ catalog */

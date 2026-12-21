@@ -365,9 +365,21 @@ static WINAPI void tt_RtlInitString(STRING_ *s, const char *src)
     if (src) tt_safe_strnlen(src, 1, 0xFFFE, &n);
     s->Length = (USHORT)n; s->MaximumLength = src ? (USHORT)(n + 1) : 0; s->Buffer = (char *)src;
 }
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
-static WINAPI void tt_RtlSetLastWin32Error(DWORD e) { tt_set_last_error(e); }
-static WINAPI ULONG tt_RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTATUS st) { return tt_set_last_nt_error(st); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
+static WINAPI TT_NOSP void tt_RtlSetLastWin32Error(DWORD e) { tt_set_last_error(e); }
+static WINAPI TT_NOSP ULONG tt_RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTATUS st)
+{
+    DWORD e = tt_ntstatus_to_dos_error_ms(st);
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) {
+        TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
+        tt_set_last_error(e);
+    }
+    return e;
+}
 static WINAPI DWORD tt_RtlGetLastWin32Error(void) { return tt_get_last_error(); }
 /* the NTSTATUS behind the last error: RtlNtStatusToDosError records it in the TEB (LastStatusValue) */
 static WINAPI LONG tt_RtlGetLastNtStatus(void) { return TEB_FIELD(LONG, TT_64 ? 0x1250 : 0xBF4); }

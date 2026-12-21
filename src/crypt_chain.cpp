@@ -11,6 +11,7 @@
  */
 #include "crypt_int.h"
 #include "util/idn.h"
+#include "util/rwlock.h"
 #include "seh_diag.h"
 #include "authroot_ctl.h"
 #include "authroot_certs.h"
@@ -99,11 +100,11 @@ void engine_release(engine *e)
     delete e;
 }
 engine *default_engines[3];
-pthread_mutex_t engine_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t engine_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<void *> *live_engines;
 void engine_register(engine *e)
 {
-    tt::ScopedLock l(engine_lock);
+    tt::ScopedWrLock l(engine_lock);
     if (!live_engines) live_engines = new std::unordered_set<void *>();
     live_engines->insert(e);
 }
@@ -112,16 +113,21 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
 {
     uintptr_t id = (uintptr_t)h;
     if (id > 2) {
-        tt::ScopedLock l(engine_lock);
+        tt::ScopedRdLock l(engine_lock);
         if (!live_engines || !live_engines->count(h)) { *err = E_INVALIDARG_; return nullptr; }
         engine *e = (engine *)h;
         __atomic_add_fetch(&e->refs, 1, __ATOMIC_ACQ_REL);
         return e;
     }
     if (use_machine && !id) id = 1;
-    tt::ScopedLock l(engine_lock);
-    engine *&e = default_engines[id];
-    if (!e) { e = make_engine(id != 0, nullptr); e->permanent = true; }
+    if (engine *e = __atomic_load_n(&default_engines[id], __ATOMIC_ACQUIRE)) return e;
+    tt::ScopedWrLock l(engine_lock);
+    engine *e = default_engines[id];
+    if (!e) {
+        e = make_engine(id != 0, nullptr);
+        e->permanent = true;
+        __atomic_store_n(&default_engines[id], e, __ATOMIC_RELEASE);
+    }
     return e;
 }
 
@@ -759,12 +765,12 @@ struct chain_holder {
     LONG refs = 1;
     DWORD magic = CHAIN_MAGIC;
 };
-pthread_mutex_t g_chains_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t g_chains_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<chain_holder *> g_chains;
 chain_holder *holder_of_safe(const CHAIN *c) {
     if (!c) return nullptr;
     chain_holder *h = (chain_holder *)c;
-    tt::ScopedLock l(g_chains_lock);
+    tt::ScopedRdLock l(g_chains_lock);
     if (!g_chains.count(h) || h->magic != CHAIN_MAGIC) return nullptr;
     __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);   /* caller drops temporary pin via tt_CertFreeCertificateChain */
     return h;
@@ -1157,7 +1163,7 @@ again:
     memset(&h->ctx, 0, sizeof h->ctx);
     h->ctx.cbSize = sizeof h->ctx; h->ctx.TrustStatus = { all_err, all_info }; h->ctx.cChain = 1; h->ctx.rgpChain = &h->simple_p; h->ctx.dwCreateFlags = flags;
     RAND_bytes((unsigned char *)&h->ctx.ChainId, sizeof h->ctx.ChainId);
-    { tt::ScopedLock l(g_chains_lock); g_chains.insert(h); }
+    { tt::ScopedWrLock l(g_chains_lock); g_chains.insert(h); }
     return h;
 }
 } // namespace
@@ -1212,7 +1218,7 @@ static WINAPI void tt_CertFreeCertificateChainEngine(void *h)
     if ((uintptr_t)h <= 2) return;
     engine *drop = nullptr;
     {
-        tt::ScopedLock l(engine_lock);
+        tt::ScopedWrLock l(engine_lock);
         if (live_engines) {
             auto it = live_engines->find(h);
             if (it != live_engines->end()) {
@@ -1263,7 +1269,7 @@ static WINAPI void tt_CertFreeCertificateChain(const CHAIN *c)
     if (!c) return;
     chain_holder *h = (chain_holder *)c;
     {
-        tt::ScopedLock l(g_chains_lock);
+        tt::ScopedWrLock l(g_chains_lock);
         if (!g_chains.count(h) || h->magic != CHAIN_MAGIC) return;
         if (__atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL)) return;
         g_chains.erase(h);
@@ -1276,7 +1282,7 @@ static WINAPI const CHAIN *tt_CertDuplicateCertificateChain(const CHAIN *c)
 {
     if (!c) return nullptr;
     chain_holder *h = (chain_holder *)c;
-    tt::ScopedLock l(g_chains_lock);
+    tt::ScopedRdLock l(g_chains_lock);
     if (g_chains.count(h) && h->magic == CHAIN_MAGIC) __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);
     return c;
 }

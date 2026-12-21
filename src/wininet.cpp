@@ -15,6 +15,7 @@
 #include "nls.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
+#include "util/url_pct.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -2714,10 +2715,8 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
             std::vector<C> d;
             bool pct_nonascii = false;
             for (size_t i = 0; i < v.size(); i++) {
-                if (v[i] == '%' && i + 2 < v.size() && (unsigned)v[i + 1] < 128u && (unsigned)v[i + 2] < 128u &&
-                    isxdigit((int)(unsigned)v[i + 1]) && isxdigit((int)(unsigned)v[i + 2])) {
-                    char hx[3] = { (char)v[i + 1], (char)v[i + 2], 0 };
-                    unsigned b = (unsigned)strtol(hx, nullptr, 16);
+                uint8_t b = 0;
+                if (tt_pct_decode_byte(v.data(), v.size(), i, &b)) {
                     if (b >= 0x80u) pct_nonascii = true;
                     d.push_back((C)b);
                     i += 2;
@@ -2878,13 +2877,12 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
     /* ICU_ESCAPE: the path's and extra info's unsafe ASCII characters as %XX (Win11 26100: "/sp ace#f" is
      * "/sp%20ace%23f"; '?', '=', '&' and '/' stay). shortcut: non-ASCII is copied as is, escape it when a program needs it */
     auto put_part = [&](const std::vector<C> &part) {
-        static const char hex[] = "0123456789ABCDEF";
-        for (C ch : part) {
+        if (!(flags & 0x80000000u)) { w.insert(w.end(), part.begin(), part.end()); return; }
+        std::basic_string<C> esc = tt_pct_encode_pred(part.data(), part.size(), [](C ch) {
             unsigned c = (unsigned)ch & (sizeof(C) == 1 ? 0xFFu : 0xFFFFu);
-            if ((flags & 0x80000000u) && (c <= 0x20 || c == 0x7F || (c < 0x80 && strchr("\"#<>\\^`{|}", (int)c)))) {
-                w.push_back((C)'%'); w.push_back((C)hex[c >> 4]); w.push_back((C)hex[c & 15]);
-            } else w.push_back(ch);
-        }
+            return c <= 0x20 || c == 0x7F || (c < 0x80 && strchr("\"#<>\\^`{|}", (int)c) != nullptr);
+        });
+        w.insert(w.end(), esc.begin(), esc.end());
     };
     put_part(v_path);
     put_part(v_extra);
@@ -5369,12 +5367,34 @@ bool read_str(const std::vector<BYTE> &b, size_t &off, std::string &s)
 pthread_mutex_t g_cache_io_mu = PTHREAD_MUTEX_INITIALIZER;
 uint64_t g_cache_index_gen = 0;      /* monotonic generation under g_cache_mu */
 uint64_t g_cache_flushed_gen = 0;    /* highest generation flushed under g_cache_io_mu */
+uint32_t g_cache_delta_count = 0;    /* appended TTID delta records since last full TTIC rewrite */
+constexpr size_t MAX_CACHE_ENTRIES = 8192;
+constexpr uint32_t MAX_CACHE_DELTAS = 128;
 
 struct CacheIndexSnap {
     uint64_t gen = 0;
+    bool is_delta = false;
     std::string dir;
     std::vector<BYTE> buf;
 };
+
+void append_cache_entry_rec(std::vector<BYTE> &buf, const CacheEntry &e)
+{
+    append_str(buf, e.url);
+    append_str(buf, e.local_file_win);
+    append_str(buf, e.ext);
+    append_str(buf, e.headers);
+    append_str(buf, e.original_url);
+    append_u32(buf, e.entry_type);
+    append_u32(buf, e.hit_rate);
+    append_u32(buf, e.exempt_delta);
+    append_u32(buf, e.owned_file ? 1u : 0u);
+    append_u64(buf, e.file_size);
+    append_u64(buf, e.last_modified);
+    append_u64(buf, e.expire_time);
+    append_u64(buf, e.last_access);
+    append_u64(buf, e.last_sync);
+}
 
 CacheIndexSnap snap_index_locked()
 {
@@ -5382,28 +5402,29 @@ CacheIndexSnap snap_index_locked()
     if (g_cache_dir_unix.empty() || !g_cache_entries) return s;
     s.gen = ++g_cache_index_gen;
     s.dir = g_cache_dir_unix;
+    g_cache_delta_count = 0;
     s.buf.reserve(4096);
     const char magic[4] = { 'T', 'T', 'I', 'C' };
     s.buf.insert(s.buf.end(), magic, magic + 4);
     append_u32(s.buf, 1u);
     append_u32(s.buf, (uint32_t)g_cache_entries->size());
-    for (const auto &kv : *g_cache_entries) {
-        const CacheEntry &e = kv.second;
-        append_str(s.buf, e.url);
-        append_str(s.buf, e.local_file_win);
-        append_str(s.buf, e.ext);
-        append_str(s.buf, e.headers);
-        append_str(s.buf, e.original_url);
-        append_u32(s.buf, e.entry_type);
-        append_u32(s.buf, e.hit_rate);
-        append_u32(s.buf, e.exempt_delta);
-        append_u32(s.buf, e.owned_file ? 1u : 0u);
-        append_u64(s.buf, e.file_size);
-        append_u64(s.buf, e.last_modified);
-        append_u64(s.buf, e.expire_time);
-        append_u64(s.buf, e.last_access);
-        append_u64(s.buf, e.last_sync);
-    }
+    for (const auto &kv : *g_cache_entries) append_cache_entry_rec(s.buf, kv.second);
+    return s;
+}
+
+CacheIndexSnap snap_delta_or_full_locked(const CacheEntry &e)
+{
+    if (g_cache_dir_unix.empty() || !g_cache_entries) return {};
+    if (g_cache_index_gen == 0 || g_cache_delta_count >= MAX_CACHE_DELTAS)
+        return snap_index_locked();
+    CacheIndexSnap s;
+    s.gen = ++g_cache_index_gen;
+    s.is_delta = true;
+    s.dir = g_cache_dir_unix;
+    g_cache_delta_count++;
+    const char magic[4] = { 'T', 'T', 'I', 'D' };
+    s.buf.insert(s.buf.end(), magic, magic + 4);
+    append_cache_entry_rec(s.buf, e);
     return s;
 }
 
@@ -5414,6 +5435,26 @@ void flush_index_unlocked(const CacheIndexSnap &s)
     if (s.gen <= g_cache_flushed_gen) return;   /* newer generation already persisted */
     ensure_dir_p(s.dir);
     std::string idx = s.dir + "/index.dat";
+    if (s.is_delta) {
+        int fd = open(idx.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            size_t off = 0;
+            bool ok = true;
+            while (off < s.buf.size()) {
+                ssize_t w = write(fd, s.buf.data() + off, s.buf.size() - off);
+                if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+                off += (size_t)w;
+            }
+            close(fd);
+            if (ok) { g_cache_flushed_gen = s.gen; return; }
+        }
+        /* index.dat does not exist yet or append failed: rebuild full snapshot cleanly */
+        CacheIndexSnap full;
+        { pthread_mutex_lock(&g_cache_mu); full = snap_index_locked(); pthread_mutex_unlock(&g_cache_mu); }
+        if (full.gen && tt_write_file_atomic(idx.c_str(), full.buf.data(), full.buf.size(), 0644, true))
+            g_cache_flushed_gen = full.gen;
+        return;
+    }
     if (tt_write_file_atomic(idx.c_str(), s.buf.data(), s.buf.size(), 0644, true))
         g_cache_flushed_gen = s.gen;
 }
@@ -5459,7 +5500,7 @@ void ensure_cache_init_locked()
     size_t off = 4;
     uint32_t ver = 0, count = 0;
     if (!read_u32(raw, off, ver) || ver != 1u || !read_u32(raw, off, count)) return;
-    for (uint32_t i = 0; i < count; i++) {
+    auto read_one_rec = [&]() -> bool {
         CacheEntry e;
         uint32_t owned = 0;
         uint64_t fsz = 0, lm = 0, ex = 0, la = 0, ls = 0;
@@ -5477,7 +5518,7 @@ void ensure_cache_init_locked()
             !read_u64(raw, off, ex) ||
             !read_u64(raw, off, la) ||
             !read_u64(raw, off, ls))
-            break;
+            return false;
         e.id = g_cache_entry_seq++;
         e.file_size = fsz;
         e.last_modified = lm;
@@ -5490,11 +5531,19 @@ void ensure_cache_init_locked()
             if (lu) { e.local_file_unix = lu; free(lu); }
             struct stat st;
             if (e.local_file_unix.empty() || lstat(e.local_file_unix.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
-                continue;
+                return true;
             e.file_size = (ULONGLONG)st.st_size;
             e.owned_file = (owned != 0) && is_inside_dir(e.local_file_unix, g_cache_dir_unix);
         }
         if (!e.url.empty()) (*g_cache_entries)[e.url] = std::move(e);
+        return true;
+    };
+    for (uint32_t i = 0; i < count; i++) {
+        if (!read_one_rec()) break;
+    }
+    while (off + 4 <= raw.size() && memcmp(raw.data() + off, "TTID", 4) == 0) {
+        off += 4;
+        if (!read_one_rec()) break;
     }
 }
 
@@ -5748,9 +5797,26 @@ BOOL cache_commit_entry(const std::string &url, const std::string &local_file_wi
     e.owned_file = !local_unix.empty() && is_inside_dir(local_unix, g_cache_dir_unix);
 
     (*g_cache_entries)[url] = std::move(e);
-    CacheIndexSnap idx_snap = snap_index_locked();
+    std::vector<std::string> evict_unlinks;
+    bool evicted_any = false;
+    while (g_cache_entries->size() > MAX_CACHE_ENTRIES) {
+        auto victim = g_cache_entries->end();
+        ULONGLONG oldest = UINT64_MAX;
+        for (auto it2 = g_cache_entries->begin(); it2 != g_cache_entries->end(); ++it2) {
+            if (it2->first == url) continue;
+            if (it2->second.lock_count > 0 || (it2->second.entry_type & 0x00000004u /* STICKY_CACHE_ENTRY */)) continue;
+            if (it2->second.last_access < oldest) { oldest = it2->second.last_access; victim = it2; }
+        }
+        if (victim == g_cache_entries->end()) break;
+        if (victim->second.owned_file && !victim->second.local_file_unix.empty())
+            evict_unlinks.push_back(victim->second.local_file_unix);
+        g_cache_entries->erase(victim);
+        evicted_any = true;
+    }
+    CacheIndexSnap idx_snap = evicted_any ? snap_index_locked() : snap_delta_or_full_locked((*g_cache_entries)[url]);
     pthread_mutex_unlock(&g_cache_mu);
     if (!old_unlink.empty()) safe_unlink_cache_file(old_unlink);
+    for (const auto &u : evict_unlinks) safe_unlink_cache_file(u);
     flush_index_unlocked(idx_snap);
     tt_set_last_error(0);
     return TRUE;
@@ -5831,7 +5897,7 @@ template <class C> BOOL cache_set_info(const std::string &url, const CacheEntryI
     if (fc & UC_FC_SYNCTIME) e.last_sync = ft_to_u64(snap.LastSyncTime);
     if (fc & UC_FC_EXEMPT_DELTA) e.exempt_delta = snap.dwExemptDelta;
     if (fc & UC_FC_HEADERINFO) e.headers = std::move(new_headers);
-    CacheIndexSnap idx_snap = snap_index_locked();
+    CacheIndexSnap idx_snap = snap_delta_or_full_locked(e);
     pthread_mutex_unlock(&g_cache_mu);
     flush_index_unlocked(idx_snap);
     return TRUE;
@@ -5845,46 +5911,68 @@ template <class C> BOOL cache_retrieve_file(const std::string &url, void *info, 
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     DWORD cb_in = *cb;
-    pthread_mutex_lock(&g_cache_mu);
-    ensure_cache_init_locked();
-    auto it = g_cache_entries->find(url);
-    if (it == g_cache_entries->end()) {
+    CacheEntry snap;
+    for (;;) {
+        std::string local_unix;
+        bool owned = false;
+        pthread_mutex_lock(&g_cache_mu);
+        ensure_cache_init_locked();
+        auto it = g_cache_entries->find(url);
+        if (it == g_cache_entries->end()) {
+            pthread_mutex_unlock(&g_cache_mu);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        if (it->second.local_file_unix.empty()) {
+            pthread_mutex_unlock(&g_cache_mu);
+            tt_set_last_error(13 /* ERROR_INVALID_DATA */);
+            return FALSE;
+        }
+        local_unix = it->second.local_file_unix;
+        owned = it->second.owned_file;
         pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
-        return FALSE;
-    }
-    CacheEntry &e = it->second;
-    if (e.local_file_unix.empty()) {
+
+        /* Off-lock stat/lstat so disk I/O never stalls g_cache_mu */
+        struct stat fst;
+        if ((owned ? lstat(local_unix.c_str(), &fst) : stat(local_unix.c_str(), &fst)) != 0 ||
+            !S_ISREG(fst.st_mode)) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+
+        pthread_mutex_lock(&g_cache_mu);
+        it = g_cache_entries->find(url);
+        if (it == g_cache_entries->end()) {
+            pthread_mutex_unlock(&g_cache_mu);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        CacheEntry &e = it->second;
+        if (e.local_file_unix != local_unix || e.owned_file != owned) {
+            pthread_mutex_unlock(&g_cache_mu);
+            continue;
+        }
+        /* Check buffer size & writability BEFORE mutating lock_count / hit_rate */
+        std::vector<C> v_url, v_file, v_hdr, v_ext;
+        size_t need = calc_entry_bytes<C>(e, v_url, v_file, v_hdr, v_ext);
+        if (!info || cb_in < need) {
+            pthread_mutex_unlock(&g_cache_mu);
+            *cb = (DWORD)need;
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        if (!tt_mem_writable(info, need)) {
+            pthread_mutex_unlock(&g_cache_mu);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        e.lock_count++;
+        e.hit_rate++;
+        e.last_access = tt_kuser_system_time();
+        snap = e;
         pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
-        return FALSE;
+        break;
     }
-    struct stat fst;
-    if ((e.owned_file ? lstat(e.local_file_unix.c_str(), &fst) : stat(e.local_file_unix.c_str(), &fst)) != 0 ||
-        !S_ISREG(fst.st_mode)) {
-        pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
-        return FALSE;
-    }
-    /* Check buffer size & writability BEFORE mutating lock_count / hit_rate */
-    std::vector<C> v_url, v_file, v_hdr, v_ext;
-    size_t need = calc_entry_bytes<C>(e, v_url, v_file, v_hdr, v_ext);
-    if (!info || cb_in < need) {
-        pthread_mutex_unlock(&g_cache_mu);
-        *cb = (DWORD)need;
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    if (!tt_mem_writable(info, need)) {
-        pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    e.lock_count++;
-    e.hit_rate++;
-    e.last_access = tt_kuser_system_time();
-    CacheEntry snap = e;
-    pthread_mutex_unlock(&g_cache_mu);
     DWORD cb_out = cb_in;
     if (!pack_entry_info<C>(snap, info, &cb_out)) {
         DWORD err = tt_get_last_error();

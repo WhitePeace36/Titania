@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "com.h"
 #include "istream.h"
+#include "util/rwlock.h"
 #include <pthread.h>
 #include <map>
 #include <new>
@@ -28,7 +29,7 @@ typedef HRESULT (WINAPI *marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DW
 typedef HRESULT (WINAPI *unmarshal_t)(IStream_ *, const GUID &, void **);
 typedef HRESULT (WINAPI *release_data_t)(IStream_ *);
 
-pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
 std::map<DWORD, IStream_ *> *entries;
 DWORD next_cookie = 0x100;   /* 0 is never a cookie */
 
@@ -57,7 +58,7 @@ public:
         if (hr < 0) { s->Release(); return hr; }
         DWORD c = 0;
         {
-            tt::ScopedLock l(lock);
+            tt::ScopedWrLock l(lock);
             if (!entries) entries = new (std::nothrow) std::map<DWORD, IStream_ *>;
             if (entries) {
                 c = next_cookie++;
@@ -74,7 +75,7 @@ public:
     {
         IStream_ *s = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::ScopedWrLock l(lock);
             auto it = entries ? entries->find(cookie) : std::map<DWORD, IStream_ *>::iterator{};
             if (!entries || it == entries->end()) return E_INVALIDARG;
             s = it->second;
@@ -91,7 +92,7 @@ public:
         *out = nullptr;
         IStream_ *s = nullptr;   /* a clone: the position belongs to this call */
         {
-            tt::ScopedLock l(lock);
+            tt::ScopedRdLock l(lock);
             auto it = entries ? entries->find(cookie) : std::map<DWORD, IStream_ *>::iterator{};
             if (!entries || it == entries->end()) return E_INVALIDARG;
             HRESULT hr = it->second->Clone(&s);
