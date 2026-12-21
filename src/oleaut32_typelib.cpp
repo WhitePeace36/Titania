@@ -18,6 +18,7 @@
  * Interface\{iid}\ProxyStubClsid32 = PSOAInterface / PSDispatch and Interface\{iid}\TypeLib.
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "oaidl.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
@@ -444,19 +445,8 @@ HRESULT read_file(const WCHAR *path, std::vector<uint8_t> &out)
     char *unix_path = u ? tt_win_to_unix(u) : nullptr;
     free(u);
     if (!unix_path) return TYPE_E_CANTLOADLIBRARY;
-    FILE *fp = fopen(unix_path, "rbe");
+    bool ok = tt_read_regular_file(unix_path, out, MAX_TLB_BYTES) && !out.empty();
     free(unix_path);
-    if (!fp) return TYPE_E_CANTLOADLIBRARY;
-    /* review 110-2 F10: sized by fstat (one allocation, no growth) */
-    struct stat st;
-    bool ok = !fstat(fileno(fp), &st) && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size <= MAX_TLB_BYTES;
-    if (ok) {
-        out.resize((size_t)st.st_size);
-        size_t got = fread(out.data(), 1, out.size(), fp);
-        out.resize(got);   /* (a file that shrank meanwhile: what was there) */
-        ok = got > 0;
-    }
-    fclose(fp);
     return ok ? S_OK : TYPE_E_CANTLOADLIBRARY;
 }
 /* the TYPELIB resource res of a PE file */

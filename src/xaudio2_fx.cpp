@@ -99,6 +99,7 @@ class VolumeMeter final : public XapoBase<VolumeMeter> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     VolumeMeter(const GUID &clsid) : XapoBase(clsid, "AudioVolumeMeter", XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_REQUIRED) {}
+    ~VolumeMeter() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -182,6 +183,7 @@ public:
         p_.LowEQGain = 8; p_.LowEQCutoff = 4; p_.HighEQGain = 8; p_.HighEQCutoff = 4; p_.RoomFilterFreq = 5000.0f; p_.RoomFilterMain = 0.0f;
         p_.RoomFilterHF = 0.0f; p_.ReflectionsGain = 0.0f; p_.ReverbGain = 0.0f; p_.DecayTime = 1.0f; p_.Density = 100.0f; p_.RoomSize = 100.0f;
     }
+    ~Reverb() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -274,6 +276,7 @@ protected:
 public:
     FxXapo(const GUID &clsid, const char *name, const P &def)
         : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), p_(def) {}
+    ~FxXapo() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;

@@ -467,8 +467,9 @@ public:
             Renderer::Due d = s->r_->rateless() ? Renderer::RENDER : s->r_->due(smp, now, &wait_ms);
             if (d == Renderer::WAIT) {
                 struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                long ns = (long)(wait_ms ? wait_ms : 1) * 1000000;
-                ts.tv_nsec += ns; while (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                int64_t ns = (int64_t)ts.tv_nsec + (int64_t)(wait_ms ? wait_ms : 1) * 1000000LL;
+                ts.tv_sec += (time_t)(ns / 1000000000LL);
+                ts.tv_nsec = (long)(ns % 1000000000LL);
                 pthread_cond_clockwait(&s->cond_, &s->lock_, CLOCK_MONOTONIC, &ts);
                 continue;
             }
@@ -1316,10 +1317,15 @@ public:
     Grabber(IMFMediaType_ *t, IMFSampleGrabberSinkCallback_ *cb, IMFAttributes_ *attrs) : type_(t)
     {
         t->AddRef();
-        ComRef<IMFSampleGrabberSinkCallback_>::retain(cb, cb_);
-        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
-        if (cb->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2) >= 0 && c2)
-            ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, cb2_);
+        if (tt_probe_com_iface(cb, 3, true)) {
+            ComRef<IMFSampleGrabberSinkCallback_>::retain(cb, cb_);
+            IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = cb->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2); }
+            if (qhr >= 0 && c2 && tt_probe_com_iface(c2, 12, true))
+                ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, cb2_);
+            else if (c2 && tt_probe_com_iface(c2, 3, true)) { tt::AppCall app; c2->Release(); }
+        }
         UINT v = 0;
         if (attrs && attrs->GetUINT32(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, &v) >= 0) ignore_clock_ = v != 0;
         ULONGLONG off = 0;
@@ -1379,17 +1385,17 @@ public:
             if (cb2_) c2 = cb2_;
             else if (cb_) c1 = cb_;
         }
-        if (c2) c2.get()->OnProcessSampleEx(major_, flags, t, d, p, len, s);
-        else if (c1) c1.get()->OnProcessSample(major_, flags, t, d, p, len);
+        if (c2 && tt_probe_com_iface(c2.get(), 12, true)) { tt::AppCall app; c2.get()->OnProcessSampleEx(major_, flags, t, d, p, len, s); }
+        else if (c1 && tt_probe_com_iface(c1.get(), 11, true)) { tt::AppCall app; c1.get()->OnProcessSample(major_, flags, t, d, p, len); }
         b->Unlock();
         b->Release();
     }
-    void clock_start(LONGLONG sys, LONGLONG off) override { if (auto c = acquire_cb()) c.get()->OnClockStart(sys, off); }
-    void clock_stop() override { if (auto c = acquire_cb()) c.get()->OnClockStop(0); }
-    void clock_pause() override { if (auto c = acquire_cb()) c.get()->OnClockPause(0); }
-    void clock_restart() override { if (auto c = acquire_cb()) c.get()->OnClockRestart(0); }
-    void clock_rate(float r) override { if (auto c = acquire_cb()) c.get()->OnClockSetRate(0, r); }
-    void clock_set(IMFPresentationClock_ *clk) override { if (auto c = acquire_cb()) c.get()->OnSetPresentationClock(clk); }
+    void clock_start(LONGLONG sys, LONGLONG off) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockStart(sys, off); } }
+    void clock_stop() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockStop(0); } }
+    void clock_pause() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockPause(0); } }
+    void clock_restart() override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockRestart(0); } }
+    void clock_rate(float r) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnClockSetRate(0, r); } }
+    void clock_set(IMFPresentationClock_ *clk) override { if (auto c = acquire_cb()) if (tt_probe_com_iface(c.get(), 11, true)) { tt::AppCall app; c.get()->OnSetPresentationClock(clk); } }
     void shutdown() override
     {
         ComRef<IMFSampleGrabberSinkCallback_> c1;
@@ -1399,7 +1405,7 @@ public:
             c1.swap(cb_);
             c2.swap(cb2_);
         }
-        if (c1) c1.get()->OnShutdown();
+        if (c1 && tt_probe_com_iface(c1.get(), 11, true)) { tt::AppCall app; c1.get()->OnShutdown(); }
     }
 };
 
@@ -1412,7 +1418,11 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     IMFSampleGrabberSinkCallback_ *cb = nullptr;
     attrs->GetUnknown(TT_GRABBER_TYPE, IID_IMFMediaType, (void **)&t);
     attrs->GetUnknown(TT_GRABBER_CALLBACK, IID_IMFSampleGrabberSinkCallback, (void **)&cb);
-    if (!t || !cb) { if (t) t->Release(); if (cb) cb->Release(); return E_UNEXPECTED_; }
+    if (!t || !cb || !tt_probe_com_iface(t, 3, true) || !tt_probe_com_iface(cb, 3, true)) {
+        if (t && tt_probe_com_iface(t, 3, true)) t->Release();
+        if (cb && tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
+        return E_UNEXPECTED_;
+    }
     Sink *s = new Sink(new Grabber(t, cb, attrs));
     IMFMediaType_ *copy = nullptr;
     if (tt_mf_create_media_type(&copy) >= 0 && copy) {

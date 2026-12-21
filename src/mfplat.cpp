@@ -795,6 +795,8 @@ public:
         for (auto *e : events_) if (e) e->Release();
         for (auto &p : completed_) if (p.second) p.second->Release();
         if (waiting_) waiting_->Release();
+        pthread_cond_destroy(&c_);
+        pthread_mutex_destroy(&m_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventQueue }); }
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override
@@ -976,7 +978,7 @@ class Collection final : public tt::Com<Collection, IMFCollection_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt_mfattr::UnkBox *> items_;
 public:
-    ~Collection() { for (auto *u : items_) if (u) u->unpin(); }
+    ~Collection() { for (auto *u : items_) if (u) u->unpin(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFCollection }); }
     HRESULT WINAPI GetElementCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)items_.size(); return S_OK; }
     HRESULT WINAPI GetElement(DWORD i, tt::IUnknown **out) override
@@ -2177,6 +2179,7 @@ public:
         if (ready_fence_) tt_d3d::unk(ready_fence_)->Release();
         if (release_fence_) tt_d3d::unk(release_fence_)->Release();
         if (dev_) tt_d3d::unk(dev_)->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

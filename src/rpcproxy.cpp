@@ -12,6 +12,15 @@
 #include "ndr.h"
 #include "util/com_alloc.h"
 #include <pthread.h>
+#include "util/guest_probe.h"
+
+static inline bool rpc_probe_slot(const void *obj, size_t slot)
+{
+    if (!tt_probe_com_iface(obj, slot + 1, false)) return false;
+    void *vtbl = *(void *const *)obj;
+    void *fn = ((void *const *)vtbl)[slot];
+    return fn && tt_mem_readable(fn, 1);
+}
 #include <unordered_map>
 #include <vector>
 extern "C" void tt_com_safe_release(void *);
@@ -192,11 +201,13 @@ WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg
     /* a base method of a delegating stub: forward directly without raising across C++ frames */
     if (fn && target == tt_cached_builtin(&fwd, "rpcrt4", "NdrStubForwardingFunction")) {
         IRpcStubBuffer_ *base = delegating(This)->base_stub;
-        if (!base) return HR_PROCNUM_OUT_OF_RANGE;
+        if (!base || !rpc_probe_slot(base, 5)) return HR_PROCNUM_OUT_OF_RANGE;
         struct FwdArg { IRpcStubBuffer_ *base; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *channel; HRESULT hr; };
         FwdArg fa = { base, msg, channel, S_OK };
         DWORD code = 0;
-        if (!tt_seh_guard([](void *arg) { FwdArg *a = (FwdArg *)arg; a->hr = a->base->lpVtbl->Invoke(a->base, a->msg, a->channel); }, &fa, nullptr, nullptr, &code))
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard([](void *arg) { FwdArg *a = (FwdArg *)arg; a->hr = a->base->lpVtbl->Invoke(a->base, a->msg, a->channel); }, &fa, nullptr, nullptr, &code); }
+        if (!ok)
             return (LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF));
         return fa.hr;
     }
@@ -248,7 +259,7 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer
     LONG r = __atomic_sub_fetch(&s->RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
         /* Windows NdrCStdStubBuffer_Release does not call Disconnect (caller Disconnects first) */
-        if (factory) factory->lpVtbl->Release(factory);
+        if (factory && rpc_probe_slot(factory, 2)) { tt::AppCall app; factory->lpVtbl->Release(factory); }
         free(s);
     }
     return (ULONG)r;
@@ -259,8 +270,8 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf2_Release(IRpcStubBuffer_ *This, IPSFactoryBuffe
     DelegatingStub *d = delegating(This);
     LONG r = __atomic_sub_fetch(&d->stub.RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
-        if (d->base_stub) d->base_stub->lpVtbl->Release(d->base_stub);
-        if (factory) factory->lpVtbl->Release(factory);
+        if (d->base_stub && rpc_probe_slot(d->base_stub, 2)) { tt::AppCall app; d->base_stub->lpVtbl->Release(d->base_stub); }
+        if (factory && rpc_probe_slot(factory, 2)) { tt::AppCall app; factory->lpVtbl->Release(factory); }
         free(d);
     }
     return (ULONG)r;
@@ -270,7 +281,8 @@ WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel
 {
     (void)phase;   /* Windows leaves *pdwStubPhase alone: rpcrt4:cstub passes 0x12345678 */
     IRpcStubBuffer_ *base = This ? delegating(This)->base_stub : nullptr;
-    HRESULT hr = base ? base->lpVtbl->Invoke(base, (RPCOLEMESSAGE_ *)msg, channel) : HR_PROCNUM_OUT_OF_RANGE;
+    HRESULT hr = HR_PROCNUM_OUT_OF_RANGE;
+    if (base && rpc_probe_slot(base, 5)) { tt::AppCall app; hr = base->lpVtbl->Invoke(base, (RPCOLEMESSAGE_ *)msg, channel); }
     if (hr < 0) ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))((DWORD)hr, 0, 0, nullptr);
 }
 }   /* extern "C" */
@@ -279,7 +291,11 @@ static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 {
     HRESULT hr = tt_rpc_cstd_buf_Connect(This, server);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    if (hr >= 0 && base) hr = base->lpVtbl->Connect(base, (tt::IUnknown *)&delegating(This)->lpForwardingVtbl);
+    if (hr >= 0 && base) {
+        if (!rpc_probe_slot(base, 3)) return E_POINTER;
+        tt::AppCall app;
+        hr = base->lpVtbl->Connect(base, (tt::IUnknown *)&delegating(This)->lpForwardingVtbl);
+    }
     return hr;
 }
 static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
@@ -293,7 +309,9 @@ static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)
 {
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    return tt_rpc_cstd_buf_CountRefs(This) + (base ? base->lpVtbl->CountRefs(base) : 0);
+    ULONG extra = 0;
+    if (base && rpc_probe_slot(base, 7)) { tt::AppCall app; extra = base->lpVtbl->CountRefs(base); }
+    return tt_rpc_cstd_buf_CountRefs(This) + extra;
 }
 /* stub vtable templates are filled dynamically from rpcrt4 exports inside init_factory */
 
@@ -308,8 +326,9 @@ static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRp
     IPSFactoryBuffer_ *f = nullptr;
     hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, IID_IPSFactoryBuffer_, (void **)&f);
     if (hr < 0) return hr;
-    hr = f->lpVtbl->CreateStub(f, iid, server, out);
-    f->lpVtbl->Release(f);
+    if (!f || !rpc_probe_slot(f, 4) || !rpc_probe_slot(f, 2)) return E_FAIL;
+    { tt::AppCall app; hr = f->lpVtbl->CreateStub(f, iid, server, out); }
+    { tt::AppCall app; f->lpVtbl->Release(f); }
     return hr;
 }
 
@@ -683,7 +702,12 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         const GUID &base = *info->pDelegatedIIDs[index];
         HRESULT hr = ((psclsid_t)tt_builtin_lookup("ole32", "CoGetPSClsid"))(base, &clsid);
         if (hr >= 0) hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&bf);
-        if (hr >= 0) { hr = bf->lpVtbl->CreateProxy(bf, nullptr, base, &p->base_proxy, (void **)&p->base_object); bf->lpVtbl->Release(bf); }
+        if (hr >= 0 && bf && rpc_probe_slot(bf, 3) && rpc_probe_slot(bf, 2)) {
+            { tt::AppCall app; hr = bf->lpVtbl->CreateProxy(bf, nullptr, base, &p->base_proxy, (void **)&p->base_object); }
+            { tt::AppCall app; bf->lpVtbl->Release(bf); }
+        } else if (hr >= 0) {
+            hr = E_FAIL;
+        }
         /* no MIDL factory for the base (PSDispatch / PSOAInterface: IDispatch of a dual interface): its methods go to
          * the outer unknown's proxy for it, found at Connect (bug, review 153 H5: CreateProxy failed for every dual
          * interface registered to its proxy DLL) */

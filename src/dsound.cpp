@@ -49,6 +49,7 @@
  */
 #include "dsound_internal.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include <sched.h>
 #include <new>
@@ -637,7 +638,7 @@ void Device::run_app_fx(UINT32 frames)
         fx_jobs.push_back(j);
     }
     if (fx_jobs.empty()) return;
-    __atomic_store_n(&fx_inflight, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&fx_inflight, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock);
     for (FxJob &j : fx_jobs)
         for (int k = 0; k < 2 && j.bytes[k]; k++)
@@ -655,7 +656,9 @@ void Device::drop_fx_jobs()
     if (fx_jobs.empty()) return;
     for (FxJob &j : fx_jobs) j.b->iface_down();
     fx_jobs.clear();
-    __atomic_store_n(&fx_inflight, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&fx_inflight, 0u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&fx_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+        tt_futex_wake(&fx_inflight, INT32_MAX);
 }
 
 /* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc */
@@ -1164,7 +1167,10 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
             slots.clear();
             return DSERR_INVALIDCALL;
         }
-        sched_yield();
+        __atomic_add_fetch(&dev->fx_waiters, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&dev->fx_inflight, __ATOMIC_SEQ_CST))
+            tt_futex_wait(&dev->fx_inflight, 1u, NULL);
+        __atomic_sub_fetch(&dev->fx_waiters, 1, __ATOMIC_RELAXED);
     }
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         pthread_mutex_unlock(&dev->lock);
@@ -1313,13 +1319,14 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
     HRESULT WINAPI Load(IStream_ds *stm) override
     {
-        if (!stm) return E_POINTER;
+        if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
         constexpr size_t MAX_CFG_BYTES = 16u * 1024u * 1024u;
         std::vector<BYTE> loaded;
         BYTE buf[4096];
         for (;;) {
             ULONG got = 0;
-            HRESULT hr = stm->Read(buf, sizeof(buf), &got);
+            HRESULT hr;
+            { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
             if (hr < 0) return hr;
             if (!got) break;
             if (got > sizeof(buf) || loaded.size() > MAX_CFG_BYTES - got) return E_OUTOFMEMORY;
@@ -1334,14 +1341,15 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
     HRESULT WINAPI Save(IStream_ds *stm, BOOL clear_dirty) override
     {
-        if (!stm) return E_POINTER;
+        if (!stm || !tt_probe_com_iface(stm, 5, true)) return E_POINTER;
         std::vector<BYTE> snap;
         { tt::ScopedLock l(lock); snap = data; }
         size_t off = 0;
         while (off < snap.size()) {
             ULONG chunk = (ULONG)(snap.size() - off > 65536 ? 65536 : snap.size() - off);
             ULONG wrote = 0;
-            HRESULT hr = stm->Write(snap.data() + off, chunk, &wrote);
+            HRESULT hr;
+            { tt::AppCall app; hr = stm->Write(snap.data() + off, chunk, &wrote); }
             if (hr < 0) return hr;
             if (!wrote || wrote > chunk) return (HRESULT)0x80030070;   /* STG_E_MEDIUMFULL */
             off += wrote;

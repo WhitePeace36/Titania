@@ -1442,17 +1442,28 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
         uint64_t used = h->encoded_size ? (uint64_t)*h->encoded_size : 0ull;
         if (used + total64 > (uint64_t)h->buf_size) return RPC_S_OUT_OF_MEMORY;
         out = h->fixed_buf + (size_t)used;
+        if (!out || !tt_mem_writable(out, total)) return RPC_S_OUT_OF_MEMORY;
     } else if (h->style == MES_DYNAMIC_BUFFER_HANDLE_) {
         uint64_t used = h->encoded_size ? (uint64_t)*h->encoded_size : 0ull;
         if (used + total64 > 0x7FFFFFFFull) return RPC_S_OUT_OF_MEMORY;
-        new_dyn = (char *)(desc->pfnAllocate ? desc->pfnAllocate((size_t)(used + total64)) : tt_heap_alloc((size_t)(used + total64), true));
-        if (!new_dyn) return RPC_S_OUT_OF_MEMORY;
-        if (used && *h->dyn_buf) memcpy(new_dyn, *h->dyn_buf, (size_t)used);
+        if (desc->pfnAllocate) {
+            if (!tt_mem_readable((const void *)desc->pfnAllocate, 1)) return RPC_S_INVALID_ARG;
+            tt::AppCall app;
+            new_dyn = (char *)desc->pfnAllocate((size_t)(used + total64));
+        } else {
+            new_dyn = (char *)tt_heap_alloc((size_t)(used + total64), true);
+        }
+        if (!new_dyn || !tt_mem_writable(new_dyn, (size_t)(used + total64))) return RPC_S_OUT_OF_MEMORY;
+        if (used && *h->dyn_buf) {
+            if (!tt_mem_readable(*h->dyn_buf, (size_t)used)) return RPC_S_INVALID_ARG;
+            memcpy(new_dyn, *h->dyn_buf, (size_t)used);
+        }
         out = new_dyn + (size_t)used;
     } else {
+        if (!h->alloc_fn || !tt_mem_readable((const void *)h->alloc_fn, 1)) return RPC_S_INVALID_ARG;
         unsigned int req = total;
-        h->alloc_fn(h->user_state, &out, &req);
-        if (!out || req < total) return RPC_S_OUT_OF_MEMORY;
+        { tt::AppCall app; h->alloc_fn(h->user_state, &out, &req); }
+        if (!out || req < total || !tt_mem_writable(out, total)) return RPC_S_OUT_OF_MEMORY;
     }
     memset(out, 0, total);
     uint8_t *p = (uint8_t *)out;
@@ -1469,7 +1480,8 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
     err = eng_marshal_err(&sm, (unsigned char *)obj, fmt, false, false);
     if (err) {
         if (new_dyn) {
-            if (desc->pfnFree) desc->pfnFree(new_dyn); else tt_heap_free(new_dyn);
+            if (desc->pfnFree && tt_mem_readable((const void *)desc->pfnFree, 1)) { tt::AppCall app; desc->pfnFree(new_dyn); }
+            else if (!desc->pfnFree) tt_heap_free(new_dyn);
         }
         return err;
     }
@@ -1477,11 +1489,14 @@ static DWORD mes_encode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
     h->header_done = true;
     if (new_dyn) {
         if (h->encoded_size && *h->encoded_size && *h->dyn_buf) {
-            if (desc->pfnFree) desc->pfnFree(*h->dyn_buf); else tt_heap_free(*h->dyn_buf);
+            if (desc->pfnFree && tt_mem_readable((const void *)desc->pfnFree, 1)) { tt::AppCall app; desc->pfnFree(*h->dyn_buf); }
+            else if (!desc->pfnFree) tt_heap_free(*h->dyn_buf);
         }
         *h->dyn_buf = new_dyn;
     }
     if (h->style == MES_INCREMENTAL_HANDLE_) {
+        if (!h->write_fn || !tt_mem_readable((const void *)h->write_fn, 1)) return RPC_S_INVALID_ARG;
+        tt::AppCall app;
         h->write_fn(h->user_state, out, total);
     } else if (h->encoded_size) {
         *h->encoded_size += total;

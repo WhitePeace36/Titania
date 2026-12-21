@@ -2436,7 +2436,8 @@ pthread_mutex_t scm_db_lock = PTHREAD_MUTEX_INITIALIZER;
 struct scm_lock_obj { DWORD magic; };
 scm_lock_obj *active_db_lock = nullptr;
 std::string active_db_lock_owner;
-time_t active_db_lock_since = 0;
+int64_t active_db_lock_since = 0;
+static int64_t mono_sec_now() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec; }
 
 template <class C> struct QSLS_ {
     DWORD fIsLocked;
@@ -2473,7 +2474,7 @@ static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
     auto *obj = new (std::nothrow) scm_lock_obj{ 0x4B434C53 };
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     active_db_lock = obj;
-    active_db_lock_since = time(nullptr);
+    active_db_lock_since = mono_sec_now();
     active_db_lock_owner = std::move(owner);
     return obj;
 }
@@ -2504,7 +2505,7 @@ template <class C> static BOOL query_lock_status(HANDLE scm, QSLS_<C> *out, DWOR
         if (active_db_lock) {
             locked = true;
             owner = active_db_lock_owner;
-            time_t now = time(nullptr);
+            int64_t now = mono_sec_now();
             dur = now > active_db_lock_since ? (DWORD)(now - active_db_lock_since) : 0;
         }
     }

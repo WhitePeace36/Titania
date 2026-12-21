@@ -373,8 +373,8 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         }
     }
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS) {
-        if (!(oa && (oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return ST_OBJECT_NAME_COLLISION; }
-        if (!access) { tt_handle_close(h); return ST_ACCESS_DENIED; }
+        if (!(oa && (oa->Attributes & OBJ_OPENIF))) { if (tt::Ref r = tt::handle(h, 0)) tt_handle_close_if(h, r.get()); return ST_OBJECT_NAME_COLLISION; }
+        if (!access) { if (tt::Ref r = tt::handle(h, 0)) tt_handle_close_if(h, r.get()); return ST_ACCESS_DENIED; }
         memcpy(out, &h, sizeof h);
         return ST_OBJECT_NAME_EXISTS;
     }
@@ -387,7 +387,7 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
 NTSTATUS opened(HANDLE h, HANDLE *out, ACCESS_MASK access = 1)
 {
     if (h) {
-        if (!access) { tt_handle_close(h); return ST_ACCESS_DENIED; }
+        if (!access) { if (tt::Ref r = tt::handle(h, 0)) tt_handle_close_if(h, r.get()); return ST_ACCESS_DENIED; }
         memcpy(out, &h, sizeof h);
         return ST_SUCCESS;
     }

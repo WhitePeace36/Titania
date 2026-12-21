@@ -2066,6 +2066,8 @@ struct FwpEngine {
     UINT32 total_sas_added = 0;
     UINT32 total_sas_deleted = 0;
 
+    ~FwpEngine() { pthread_cond_destroy(&sub_cv); pthread_mutex_destroy(&lock); }
+
     FwpEngine()
     {
         /* Built-in standard Windows WFP providers */

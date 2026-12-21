@@ -13,6 +13,7 @@
  */
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/unwind_lock.h"
 #include <pthread.h>
@@ -775,7 +776,14 @@ public:
     bool writable() const { return (mode & 3) != STGM_READ; }
     /* the set's stream is gone (IPropertySetStorage::Delete or Create over it, its storage reverted or released):
      * Windows then fails every call with STG_E_REVERTED */
-    bool reverted() { STATSTG st = {}; return stm->Stat(&st, STATFLAG_NONAME) == cfb::STG_E_REVERTED; }
+    bool reverted()
+    {
+        if (!stm || !tt_probe_com_iface(stm, 13, true)) return true;
+        STATSTG st = {};
+        HRESULT hr;
+        { tt::AppCall app; hr = stm->Stat(&st, STATFLAG_NONAME); }
+        return hr == cfb::STG_E_REVERTED;
+    }
     void clear(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
     {
         if (defer) {
@@ -788,14 +796,22 @@ public:
     HRESULT load(std::vector<std::shared_ptr<OwnedPV>> *defer = nullptr)
     {
         clear(defer);
+        if (!stm || !tt_probe_com_iface(stm, 13, true)) return E_POINTER;
         std::vector<uint8_t> d;
         STATSTG st = {};
-        HRESULT hr = stm->Stat(&st, STATFLAG_NONAME);
+        HRESULT hr;
+        { tt::AppCall app; hr = stm->Stat(&st, STATFLAG_NONAME); }
         if (hr < 0) return hr;
         if (st.cbSize > MAX_SET) return cfb::STG_E_INSUFFICIENTMEMORY;
         d.resize((size_t)st.cbSize);
         ULONG got = 0;
-        if ((hr = stm->Seek(0, 0, nullptr)) < 0 || (d.size() && (hr = stm->Read(d.data(), (ULONG)d.size(), &got)) < 0)) return hr;
+        {
+            tt::AppCall app;
+            hr = stm->Seek(0, 0, nullptr);
+            if (hr >= 0 && d.size()) hr = stm->Read(d.data(), (ULONG)d.size(), &got);
+        }
+        if (hr < 0) return hr;
+        if (got > d.size()) got = (ULONG)d.size();
         d.resize(got);
         std::vector<Section> secs;
         if ((hr = parse_stream(d, secs, &clsid, &osver)) < 0) return hr;
@@ -917,11 +933,17 @@ public:
         size_t off = 28 + secs.size() * 20;
         for (auto &s : secs) { o.raw(&s.fmtid, 16); o.u32((uint32_t)off); off += s.raw.size(); }
         for (auto &s : secs) o.raw(s.raw.data(), s.raw.size());
-        HRESULT hr = stm->Seek(0, 0, nullptr);
+        if (!stm || !tt_probe_com_iface(stm, 13, true)) return E_POINTER;
+        HRESULT hr;
         ULONG w = 0;
-        if (hr >= 0) hr = stm->Write(o.b.data(), (ULONG)o.b.size(), &w);
-        if (hr >= 0) hr = stm->SetSize(o.b.size());
-        if (hr >= 0) { stm->Commit(0); dirty = false; }
+        {
+            tt::AppCall app;
+            hr = stm->Seek(0, 0, nullptr);
+            if (hr >= 0) hr = stm->Write(o.b.data(), (ULONG)o.b.size(), &w);
+            if (hr >= 0) hr = stm->SetSize(o.b.size());
+            if (hr >= 0) stm->Commit(0);
+        }
+        if (hr >= 0) dirty = false;
         return hr;
     }
     HRESULT changed()

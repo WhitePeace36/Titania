@@ -940,22 +940,30 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     char *dst_u = tt_win_to_unix(dst_win.c_str());
     if (!src_u || !dst_u) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
 
-    FILE *fs = fopen(src_u, "rbe");
-    if (!fs) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
+    int sfd = tt_open_regular_ro(src_u);
+    if (sfd < 0) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
     std::string tmp_name = dst_fn_u8 + ".tmp";
     std::string tmp_win = join_utf8(dst_dir_u8, tmp_name);
     char *tmp_u = tt_win_to_unix(tmp_win.c_str());
-    if (!tmp_u) { fclose(fs); free(src_u); free(dst_u); return VIF_CANNOTCREATE_; }
+    if (!tmp_u) { close(sfd); free(src_u); free(dst_u); return VIF_CANNOTCREATE_; }
 
-    FILE *ft = fopen(tmp_u, "wbe");
-    if (!ft) { fclose(fs); free(src_u); free(dst_u); free(tmp_u); return VIF_CANNOTCREATE_; }
+    int tfd;
+    do { tfd = open(tmp_u, O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666); } while (tfd < 0 && errno == EINTR);
+    struct stat tst;
+    if (tfd < 0 || fstat(tfd, &tst) != 0 || !S_ISREG(tst.st_mode) || ftruncate(tfd, 0) != 0) {
+        if (tfd >= 0) close(tfd);
+        close(sfd); free(src_u); free(dst_u); free(tmp_u); return VIF_CANNOTCREATE_;
+    }
     BYTE buf[8192];
     bool write_ok = true;
-    for (size_t n; (n = fread(buf, 1, sizeof(buf), fs)) > 0; ) {
-        if (fwrite(buf, 1, n, ft) != n) { write_ok = false; break; }
+    for (;;) {
+        ssize_t n = tt_read_some_fd(sfd, buf, sizeof(buf));
+        if (n < 0) { write_ok = false; break; }
+        if (n == 0) break;
+        if (!tt_write_all_fd(tfd, buf, (size_t)n)) { write_ok = false; break; }
     }
-    fclose(fs);
-    fclose(ft);
+    close(sfd);
+    if (close(tfd) != 0) write_ok = false;
     if (!write_ok) {
         unlink(tmp_u);
         free(src_u); free(dst_u); free(tmp_u);

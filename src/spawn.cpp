@@ -2293,10 +2293,13 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
             if (__atomic_load_n(&children[i]->u.process.exited, __ATOMIC_ACQUIRE)) { tt_object_release(children[i]); children[i] = children.back(); children.pop_back(); } else i++;
         children.push_back(o);
     }
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref o_hold(o), t_hold(t);
     HANDLE hproc = tt_handle_alloc_access(o, opt.proc_access);
     HANDLE hthr = hproc ? tt_handle_alloc_access(t, opt.thread_access) : NULL;
     if (!hproc || !hthr) {
-        if (hproc) { tt_spawn_terminate(hproc, 1); tt_handle_close(hproc); }
+        if (hproc) { tt_spawn_terminate(hproc, 1); tt_handle_close_if(hproc, o); }
         else pidfd_kill(o->u.process.pidfd, SIGKILL);
         if (!hproc) tt_object_release(o);
         if (!hthr) tt_object_release(t);
@@ -2310,12 +2313,12 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     pi->dwProcessId = (DWORD)pid;
     pi->dwThreadId = t->u.thread.tid;
     bool dbg_ok = !debugged ? true
-        : (has_explicit_dbg ? tt_dbg_created_port((DWORD)pid, pi->hProcess, opt.debug_port, dbg_only_this)
-                            : tt_dbg_created((DWORD)pid, pi->hProcess, opt.debug_flags));
+        : (has_explicit_dbg ? tt_dbg_created_port((DWORD)pid, hproc, opt.debug_port, dbg_only_this)
+                            : tt_dbg_created((DWORD)pid, hproc, opt.debug_flags));
     if (!dbg_ok) {   /* no port: it would wait for nothing */
         DWORD e = tt_get_last_error();
-        tt_spawn_terminate(pi->hProcess, 0xC0000354u /* STATUS_DEBUGGER_INACTIVE */);
-        tt_handle_close(pi->hThread); tt_handle_close(pi->hProcess);
+        tt_spawn_terminate(hproc, 0xC0000354u /* STATUS_DEBUGGER_INACTIVE */);
+        tt_handle_close_if(hthr, t); tt_handle_close_if(hproc, o);
         discard_inh_sds();
         memset(pi, 0, sizeof *pi);
         return e ? e : ERROR_ACCESS_DENIED;

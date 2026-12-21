@@ -38,10 +38,10 @@ void wake_animator()
     if (__atomic_load_n(&animator_sleeps, __ATOMIC_SEQ_CST)) tt_futex_wake(&animator_calls, 1);
 }
 /* under the lock, on a thread of the program that composed t (or could not yet) with dev's context c: the animator goes on from here */
-void animate(Target *t, void *dev, Ctx &c)
+void animate(Target *t, void *dev, Ctx &c, void **old_adev)
 {
     if (t->adev != dev) {
-        ref(dev); rel(t->adev); t->adev = dev;
+        ref(dev); *old_adev = t->adev; t->adev = dev;
         bool single = vf<UINT (WINAPI *)(void *)>(dev, DEV_GetCreationFlags)(dev) & 1 /* D3D11_CREATE_DEVICE_SINGLETHREADED */;
         t->may = single || !c.mt ? Target::NEVER : Target::ASK;
         if (t->may == Target::NEVER) TT_TRACE("dcomp: target %p: a single-threaded D3D11 device: animations move at the program's commits and presents only\n", (void *)t);
@@ -105,7 +105,7 @@ bool animator_switch(Target *t)
     {
         Lock l;
         t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
-        pthread_cond_broadcast(&idle_cv);
+        wake_idle();
     }
     return true;
 }
@@ -139,8 +139,7 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
             bool driven = t->steady && t->presented > frame - period * 3 / 2;   /* the program's own presents show every frame: this one too, or it is ours next time */
             if (!t->dead && t->may == Target::YES && t->adev == dev && !t->presenting && !t->claims && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2 && !driven))) {
                 t->pending = false;
-                chain = compose_with(t, dev, c, &other);
-                t->by_animator = chain != NULL;
+                chain = compose_with(t, dev, c, &other, true);
                 if (other) t->may = Target::ASK;   /* content of a device it was not let into: the program's next Commit or Present composes */
             }
             pthread_mutex_unlock(&lock);
@@ -160,7 +159,7 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
     if (!chain) return;
     Lock l;
     t->presenting = t->by_animator = false;
-    pthread_cond_broadcast(&idle_cv);
+    wake_idle();
 }
 WINAPI DWORD animator_main(void *)
 {
@@ -197,15 +196,24 @@ WINAPI DWORD animator_main(void *)
         for (Due &d : due) {
             animator_show(d.t, d.dev, st.next, period);
             rel(d.dev);
-            Scene old_scene;
+            TargetJunk junk;
             Target *del = NULL;
-            { Lock l; del = d.t->drop(&old_scene); }
+            { Lock l; del = d.t->drop(&junk); }
+            junk.release();
             delete del;
         }
         due.clear();
         int mon = clock_monitor();
         if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now());
-        else usleep((useconds_t)std::max<int64_t>(1000, (st.next - (int64_t)tt_qpc_100ns()) / 10));
+        else {
+            int64_t wait_100ns = std::min<int64_t>(std::max<int64_t>(10000, st.next - (int64_t)tt_qpc_100ns()), 10000000LL);
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t ns = (int64_t)ts.tv_nsec + wait_100ns * 100LL;
+            ts.tv_sec += (time_t)(ns / 1000000000LL);
+            ts.tv_nsec = (long)(ns % 1000000000LL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+        }
         pthread_mutex_lock(&lock);
     }
     __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);

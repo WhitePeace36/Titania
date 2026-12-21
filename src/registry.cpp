@@ -1215,7 +1215,8 @@ bool ensure_log(int hive)
     if (h.log_fd >= 0) close(h.log_fd);
     h.log_fd = open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
     struct stat st;
-    if (h.log_fd < 0 || fstat(h.log_fd, &st)) { h.log_fd = -1; return false; }
+    if (h.log_fd < 0) return false;
+    if (fstat(h.log_fd, &st)) { close(h.log_fd); h.log_fd = -1; return false; }
     h.log_dev = st.st_dev; h.log_ino = st.st_ino; h.log_off = st.st_size; h.checked_ino = st.st_ino;
     bump(hive);
     return true;

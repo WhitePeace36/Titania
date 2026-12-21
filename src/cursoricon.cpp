@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "util/rwlock.h"
 #include "util/dib.h"
+#include "util/fd_io.h"
 #include "util/endian.h"
 #include <png.h>
 #include <algorithm>
@@ -832,16 +833,12 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         }
         tt::U8 u(name);
         char *p = tt_image_file_path(name);
-        FILE *f = p ? fopen(p, "rbe") : nullptr;
-        if (!f) {
+        std::vector<BYTE> buf;
+        if (!p || !tt_read_regular_file(p, buf, 16u << 20)) {
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
             free(p);
             tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr;
         }
-        std::vector<BYTE> buf;
-        std::vector<BYTE> tmp(65536); size_t got;
-        while ((got = fread(tmp.data(), 1, tmp.size(), f)) > 0 && buf.size() < 16 * 1024 * 1024) buf.insert(buf.end(), tmp.data(), tmp.data() + got);
-        fclose(f);
         tt_set_last_error(0);
         HICON h = from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);
         if (!h) tt_set_last_error(0);
@@ -1371,8 +1368,15 @@ void *animate(void *p)
 {
     anim_job *j = (anim_job *)p;
     for (size_t i = 1; anim_gen.load(std::memory_order_acquire) == j->gen; i = (i + 1) % j->steps.size()) {
-        struct timespec ts = { j->steps[(i + j->steps.size() - 1) % j->steps.size()].ms / 1000, (j->steps[(i + j->steps.size() - 1) % j->steps.size()].ms % 1000) * 1000000L };
-        nanosleep(&ts, nullptr);
+        int ms = j->steps[(i + j->steps.size() - 1) % j->steps.size()].ms;
+        if (ms > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t ns = (int64_t)ts.tv_nsec + (int64_t)ms * 1000000LL;
+            ts.tv_sec += (time_t)(ns / 1000000000LL);
+            ts.tv_nsec = (long)(ns % 1000000000LL);
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+        }
         pthread_mutex_lock(&anim_lock);
         bool alive = anim_gen.load(std::memory_order_acquire) == j->gen;
         if (alive) {

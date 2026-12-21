@@ -1,11 +1,14 @@
 #pragma once
 /* EINTR-safe, short-I/O-safe, off_t-overflow-checked POSIX fd I/O helpers. */
 #include <errno.h>
+#include <fcntl.h>
 #include <limits>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <vector>
 
 static inline bool tt_fd_off_add(uint64_t base, size_t add, off_t *out)
 {
@@ -105,4 +108,77 @@ static inline bool tt_pwrite_all(int fd, const void *buf, size_t n, uint64_t off
         done += (size_t)w;
     }
     return true;
+}
+
+/* Open a regular file read-only without blocking on FIFOs/devices (O_NONBLOCK | O_CLOEXEC),
+ * verify S_ISREG via fstat, and return the fd (or -1 with errno set: EISDIR/EINVAL for non-regular). */
+static inline int tt_open_regular_ro(const char *path, struct stat *st_out = nullptr)
+{
+    if (!path) { errno = EINVAL; return -1; }
+    int fd;
+    do { fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (::fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return -1; }
+    if (!S_ISREG(st.st_mode)) { ::close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return -1; }
+    if (st_out) *st_out = st;
+    return fd;
+}
+
+/* Read an entire regular file up to max_bytes without blocking on FIFOs or OOMing on /dev/zero. */
+static inline bool tt_read_regular_file(const char *path, std::vector<uint8_t> &out, size_t max_bytes)
+{
+    out.clear();
+    struct stat st;
+    int fd = tt_open_regular_ro(path, &st);
+    if (fd < 0) return false;
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        ::close(fd);
+        errno = EFBIG;
+        return false;
+    }
+    if (st.st_size > 0) out.reserve((size_t)st.st_size);
+    uint8_t buf[65536];
+    size_t total = 0;
+    for (;;) {
+        size_t room = max_bytes - total;
+        size_t want = room < sizeof(buf) ? room : sizeof(buf);
+        if (want == 0) {
+            uint8_t extra;
+            ssize_t r = tt_read_some_fd(fd, &extra, 1);
+            int e = errno;
+            ::close(fd);
+            if (r == 0) return true;
+            out.clear();
+            errno = (r > 0) ? EFBIG : e;
+            return false;
+        }
+        ssize_t r = tt_read_some_fd(fd, buf, want);
+        if (r < 0) { int e = errno; ::close(fd); out.clear(); errno = e; return false; }
+        if (r == 0) break;
+        out.insert(out.end(), buf, buf + (size_t)r);
+        total += (size_t)r;
+    }
+    ::close(fd);
+    return true;
+}
+
+/* Write a regular file without blocking on FIFOs (verifies S_ISREG before truncating). */
+static inline bool tt_write_regular_file(const char *path, const void *data, size_t len)
+{
+    if (!path) { errno = EINVAL; return false; }
+    int fd;
+    do { fd = ::open(path, O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0) { int e = errno; ::close(fd); errno = e; return false; }
+    if (!S_ISREG(st.st_mode)) { ::close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return false; }
+    int fr;
+    do { fr = ::ftruncate(fd, 0); } while (fr < 0 && errno == EINTR);
+    if (fr != 0) { int e = errno; ::close(fd); errno = e; return false; }
+    bool ok = len == 0 || tt_write_all_fd(fd, data, len);
+    int we = errno;
+    int cr = ::close(fd);
+    if (!ok) { errno = we; return false; }
+    return cr == 0;
 }

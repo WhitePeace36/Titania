@@ -705,12 +705,13 @@ struct GuidLess { bool operator()(const GUID &a, const GUID &b) const { return g
 /* Safe guest-memory IStream reader without holding locks */
 static HRESULT read_entire_stream(IStream_ *stm, std::vector<uint8_t> &out, size_t max_bytes = 32u * 1024u * 1024u)
 {
-    if (!stm || !tt_mem_readable(stm, sizeof(void *))) return E_POINTER;
+    if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
     out.clear();
     BYTE buf[4096];
     for (;;) {
         ULONG got = 0;
-        HRESULT hr = stm->Read(buf, sizeof(buf), &got);
+        HRESULT hr;
+        { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
         if (hr < 0) return hr;
         if (got == 0) break;
         if (got > sizeof(buf) || out.size() > max_bytes - got) return E_OUTOFMEMORY;
@@ -1208,6 +1209,7 @@ struct DmObjectCore {
         desc.guidClass = c;
         desc.dwValidData = DMUS_OBJ_CLASS_;
     }
+    ~DmObjectCore() { pthread_mutex_destroy(&mtx); }
 
     HRESULT get_descriptor(DMUS_OBJECTDESC_ *pDesc, bool require_size = true, DWORD extra_valid = 0)
     {
@@ -1402,7 +1404,7 @@ struct DmObjectCore {
 
     HRESULT save_stream(IStream_ *pStm, BOOL fClearDirty)
     {
-        if (!pStm || !tt_mem_readable(pStm, sizeof(void *))) return E_POINTER;
+        if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
         std::vector<uint8_t> snap;
         {
             tt::ScopedLock l(mtx);
@@ -1412,7 +1414,8 @@ struct DmObjectCore {
         while (off < snap.size()) {
             ULONG chunk = (ULONG)std::min<size_t>(snap.size() - off, 65536u);
             ULONG wrote = 0;
-            HRESULT hr = pStm->Write(snap.data() + off, chunk, &wrote);
+            HRESULT hr;
+            { tt::AppCall app; hr = pStm->Write(snap.data() + off, chunk, &wrote); }
             if (hr < 0) return hr;
             if (wrote == 0 || wrote > chunk) return STG_E_MEDIUMFULL_;
             off += wrote;
@@ -1608,6 +1611,7 @@ public:
         }
         if (sk) (void)sk.get()->Init(nullptr);
         if (engine_) { delete engine_; engine_ = nullptr; }
+        pthread_mutex_destroy(&mtx_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
@@ -2156,7 +2160,7 @@ class DirectMusicSynthSinkObj final : public DMComBase<DirectMusicSynthSinkObj, 
 
 public:
     DirectMusicSynthSinkObj() : ks_tearoff_(this) {}
-    ~DirectMusicSynthSinkObj() = default;
+    ~DirectMusicSynthSinkObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -2295,6 +2299,7 @@ class DirectMusicBufferObj final : public DMComBase<DirectMusicBufferObj, IDirec
     REFERENCE_TIME start_time_ = 0;
 public:
     DirectMusicBufferObj(const GUID &fmt, DWORD cap) : format_(fmt), data_(cap ? ((cap + 3u) & ~3u) : 1024u) {}
+    ~DirectMusicBufferObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -2669,6 +2674,7 @@ public:
     {
         populate_gm(instruments_);
     }
+    ~DirectMusicCollectionObj() { pthread_mutex_destroy(&inst_mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -3107,9 +3113,12 @@ public:
     DirectMusicObj() : master_clock_(ComRef<DMReferenceClock>::adopt(new (std::nothrow) DmMasterClock())) {}
     ~DirectMusicObj()
     {
-        tt::ScopedLock l(g_dm_parent_mtx);
-        for (auto *p : ports_) p->clear_parent_locked();
-        ports_.clear();
+        {
+            tt::ScopedLock l(g_dm_parent_mtx);
+            for (auto *p : ports_) p->clear_parent_locked();
+            ports_.clear();
+        }
+        pthread_mutex_destroy(&mtx_);
     }
 
     void register_port_locked(DirectMusicPortObj *p) { ports_.push_back(p); }
@@ -3354,6 +3363,7 @@ DirectMusicPortObj::~DirectMusicPortObj()
     dls.clear();
     dinsts.clear();
     if (synth_) { synth_->Close(); synth_->Release(); synth_ = nullptr; }
+    pthread_mutex_destroy(&mtx_);
 }
 
 HRESULT WINAPI DirectMusicPortObj::Activate(BOOL fActive)
@@ -3723,6 +3733,7 @@ public:
         }
         std::vector<BandEntry> old;
         { tt::ScopedLock l(mtx_); old.swap(bands_); }
+        pthread_mutex_destroy(&mtx_);
     }
     static void append_seq_events(IDirectMusicTrack8_ *trk, std::vector<MidiSegEvent> &out)
     {
@@ -4005,7 +4016,7 @@ class DirectMusicGraphObj final : public DMComBase<DirectMusicGraphObj, IDirectM
     std::vector<ToolEntry> tools_;
 public:
     DirectMusicGraphObj() : core_(CLSID_DirectMusicGraph_), dmobj_(this, &core_), persist_(this, &core_) {}
-    ~DirectMusicGraphObj() = default;
+    ~DirectMusicGraphObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -4127,7 +4138,7 @@ public:
           pchannel_count_(pchannels ? pchannels : 16), active_(act), is_config_(perf == nullptr)
     {
     }
-    ~DirectMusicAudioPathObj() = default;
+    ~DirectMusicAudioPathObj() { pthread_mutex_destroy(&mtx_); }
 
     void attach_port(IDirectMusicPort_ *p)
     {
@@ -4227,7 +4238,7 @@ public:
             (void)segment_.get()->GetStartPoint(&start_point_);
         }
     }
-    ~DirectMusicSegmentStateObj() = default;
+    ~DirectMusicSegmentStateObj() { pthread_mutex_destroy(&mtx_); }
 
     IDirectMusicSegment8_ *raw_segment() const { return segment_.get(); }
 
@@ -4519,8 +4530,11 @@ public:
     }
     ~DirectMusicSegmentObj()
     {
-        tt::ScopedLock l(g_dm_seg_mu);
-        g_dm_segs.erase(static_cast<IDirectMusicSegment8_ *>(this));
+        {
+            tt::ScopedLock l(g_dm_seg_mu);
+            g_dm_segs.erase(static_cast<IDirectMusicSegment8_ *>(this));
+        }
+        pthread_mutex_destroy(&mtx_);
     }
     static std::vector<MidiSegEvent> copy_midi_events(IDirectMusicSegment8_ *seg, bool *std_midi = nullptr)
     {
@@ -4983,7 +4997,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
 
 public:
     DirectMusicPerformanceObj() : graph_tearoff_(this), output_tool_(this) {}
-    ~DirectMusicPerformanceObj() { release_all_resources(true); }
+    ~DirectMusicPerformanceObj() { release_all_resources(true); pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -6142,7 +6156,7 @@ class DirectMusicSongObj final : public DMComBase<DirectMusicSongObj, IDirectMus
     std::vector<ComRef<IDirectMusicSegment8_>> segments_;
 public:
     DirectMusicSongObj() : core_(CLSID_DirectMusicSong_), dmobj_(this, &core_), persist_(this, &core_) {}
-    ~DirectMusicSongObj() = default;
+    ~DirectMusicSongObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -6358,6 +6372,7 @@ class DirectMusicStyleObj final : public DMComBase<DirectMusicStyleObj, IDirectM
     DMUS_TIMESIGNATURE_ timesig_ = { 0, 4, 4, 4 };
 public:
     DirectMusicStyleObj() : core_(CLSID_DirectMusicStyle_), dmobj_(this, &core_), persist_(this, &core_) {}
+    ~DirectMusicStyleObj() { pthread_mutex_destroy(&mtx_); }
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -6606,6 +6621,7 @@ public:
         : core_(clsid),
           persist_(this, &core_, tt_guid_eq(clsid, CLSID_DirectSoundWave_) ? &on_wave_load : nullptr, this,
                    tt_guid_eq(clsid, CLSID_DirectSoundWave_), false) {}
+    ~DirectMusicSimpleObject() { pthread_mutex_destroy(&wave_mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -6666,7 +6682,7 @@ class DirectMusicScriptObj final : public DMComBase<DirectMusicScriptObj, IDirec
 
 public:
     DirectMusicScriptObj() : core_(CLSID_DirectMusicScript_), dmobj_(this, &core_, true), persist_(this, &core_, nullptr, nullptr, true, true) {}
-    ~DirectMusicScriptObj() = default;
+    ~DirectMusicScriptObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -6947,6 +6963,7 @@ public:
     DirectMusicContainerObj()
         : core_(CLSID_DirectMusicContainer_), dmobj_(this, &core_, false, true),
           persist_(this, &core_, nullptr, nullptr, true, false) {}
+    ~DirectMusicContainerObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -7085,7 +7102,7 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
 
 public:
     DirectMusicLoaderObj() = default;
-    ~DirectMusicLoaderObj() = default;
+    ~DirectMusicLoaderObj() { pthread_mutex_destroy(&mtx_); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {

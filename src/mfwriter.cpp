@@ -223,7 +223,7 @@ public:
     IMFStreamSink_ *sink_;
     DWORD index_;
     SinkEvents(Writer *w, IMFStreamSink_ *s, DWORD i) : w_(w), sink_(s), index_(i) { s->AddRef(); }
-    ~SinkEvents() { sink_->Release(); }
+    ~SinkEvents() { sink_->Release(); pthread_mutex_destroy(&lock_); }
     void detach() { tt::ScopedLock l(lock_); w_ = nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
@@ -235,7 +235,7 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
     IMFAsyncResult_ *result_ = nullptr;
-    ~FinalizeWait() { if (result_) result_->Release(); }
+    ~FinalizeWait() { if (result_) result_->Release(); pthread_cond_destroy(&cond_); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
@@ -455,6 +455,8 @@ public:
         if (sink_) sink_->Release();
         if (callback2_) callback2_->Release();
         if (callback_) callback_->Release();
+        pthread_cond_destroy(&cond_);
+        pthread_mutex_destroy(&lock_);
     }
 
     /* ---------------------------------------------------------------- creation */

@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/fd_io.h"
 #include "crypt_int.h"
 #include <cstdio>
 #include <cstdlib>
@@ -364,17 +365,9 @@ static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
     if (!read_wstr_utf8(win_path, u8)) return false;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return false;
-    FILE *f = fopen(up, "rbe");
+    bool ok = tt_read_regular_file(up, out, 64u << 20);
     free(up);
-    if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long sz = ftell(f);
-    if (sz < 0 || sz > 64 * 1024 * 1024) { fclose(f); return false; }
-    rewind(f);
-    out.resize((size_t)sz);
-    size_t rd = sz ? fread(out.data(), 1, (size_t)sz, f) : 0;
-    fclose(f);
-    return rd == (size_t)sz;
+    return ok;
 }
 
 static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
@@ -383,12 +376,8 @@ static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
     if (!read_wstr_utf8(win_path, u8)) return false;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return false;
-    FILE *f = fopen(up, "wbe");
+    bool ok = tt_write_regular_file(up, data, len);
     free(up);
-    if (!f) return false;
-    size_t wr = len ? fwrite(data, 1, len, f) : 0;
-    bool ok = (wr == len) && (fflush(f) == 0);
-    fclose(f);
     return ok;
 }
 

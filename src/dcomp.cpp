@@ -484,7 +484,24 @@ enum { DXGI_FORMAT_B8G8R8A8_UNORM = 87 };
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 struct Lock : tt::ScopedLock { Lock() : tt::ScopedLock(lock) {} };
 pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;   /* a target's present is over (Target::presenting) */
-struct timespec in_ms(int ms) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); t.tv_nsec += ms * 1000000L; t.tv_sec += t.tv_nsec / 1000000000; t.tv_nsec %= 1000000000; return t; }
+int idle_waiters = 0;   /* under lock: gate idle_cv broadcasts so idle frames skip cond broadcast */
+void wake_idle() { if (idle_waiters > 0) pthread_cond_broadcast(&idle_cv); }
+int idle_wait(const struct timespec *until)
+{
+    idle_waiters++;
+    int r = pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, until);
+    idle_waiters--;
+    return r;
+}
+struct timespec in_ms(int ms)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    int64_t ns = (int64_t)t.tv_nsec + (int64_t)ms * 1000000LL;
+    t.tv_sec += (time_t)(ns / 1000000000LL);
+    t.tv_nsec = (long)(ns % 1000000000LL);
+    return t;
+}
 
 /* A D3D11 device's immediate context, entered (ID3D11Multithread) while its protection is on: what we do there is one
  * piece for the program's other threads, and leaves their pipeline state alone. Without protection the program has only
@@ -1602,6 +1619,20 @@ struct Scene {
     ~Scene() { for (Node &n : nodes) if (n.content) n.content->Release(); }
     bool shows(void *content) const { for (const Node &n : nodes) if (n.content == content) return true; return false; }
 };
+struct TargetJunk {
+    void *adev = NULL, *rtv = NULL, *bb = NULL, *chain = NULL, *chain_dev = NULL;
+    HANDLE latency = NULL;
+    Pipe *pipe = NULL;
+    Scene scene;
+    void release()
+    {
+        for (void **o : { &rtv, &bb, &chain, &chain_dev, &adev }) { rel(*o); *o = NULL; }
+        if (latency) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency); latency = NULL; }
+        if (pipe) { pipe_free(pipe); pipe = NULL; }
+        scene = Scene();
+    }
+    ~TargetJunk() { release(); }
+};
 struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     HWND hwnd = NULL; bool topmost = false;
     Visual *root = NULL;
@@ -1635,26 +1666,29 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
      * hold frees the memory. */
     int holds = 0; bool dead = false;
     using Obj::Obj;
-    Target *drop(Scene *old_scene) { if (!--holds && dead) { close(old_scene); return this; } return NULL; }   /* under the lock; caller deletes result outside lock */
-    /* the swapchain and what goes with it (not presenting, under the lock) */
-    void drop_chain()
+    Target *drop(TargetJunk *j) { if (!--holds && dead) { close(j); return this; } return NULL; }   /* under the lock; caller releases j & deletes result outside lock */
+    /* detach swapchain & pipe into j under lock so COM Release runs off-lock (preserves Ctx -> lock order) */
+    void drop_chain(TargetJunk *j)
     {
-        for (void **o : { &rtv, &bb, &chain, &chain_dev }) { rel(*o); *o = NULL; }
-        if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
-        latency = NULL; waitable = false; debt = 0;
+        if (rtv) { j->rtv = rtv; rtv = NULL; }
+        if (bb) { j->bb = bb; bb = NULL; }
+        if (chain) { j->chain = chain; chain = NULL; }
+        if (chain_dev) { j->chain_dev = chain_dev; chain_dev = NULL; }
+        if (latency) { j->latency = latency; latency = NULL; }
+        waitable = false; debt = 0;
     }
-    void close(Scene *old_scene)
+    void close(TargetJunk *j)
     {
-        rel(adev); adev = NULL;
-        drop_chain();
-        pipe_free(pipe); pipe = NULL;
-        if (old_scene && !scene.nodes.empty()) *old_scene = std::move(scene);
+        if (adev) { j->adev = adev; adev = NULL; }
+        drop_chain(j);
+        if (pipe) { j->pipe = pipe; pipe = NULL; }
+        if (!scene.nodes.empty()) j->scene = std::move(scene);
         scene = Scene();
     }
     void destroy() override
     {
         Visual *old_root = NULL;
-        Scene old_scene;
+        TargetJunk junk;
         Target *del = NULL;
         {
             Lock l;
@@ -1667,10 +1701,11 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
              * go of the lock, and so the last other hold could free it meanwhile.) */
             holds++;
             struct timespec until = presenting ? in_ms(500) : timespec{};
-            while (presenting && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until)) {}
-            if (!presenting) close(&old_scene);
-            del = drop(&old_scene);
+            while (presenting && !idle_wait(&until)) {}
+            if (!presenting) close(&junk);
+            del = drop(&junk);
         }
+        junk.release();
         if (old_root) old_root->Release();
         delete del;
     }
@@ -1828,7 +1863,7 @@ HRESULT WINAPI Visual::RemoveAllVisuals()
  * perspective and the round or rotated clips on the way (gen/gen_dcomp_shaders.py). */
 #include "dcomp_quad.inc"
 #include "dcomp_general.inc"
-struct Item { void *tex; Hom m; const Node *n; int layer; float opacity; bool opaque; UINT w, h; };   /* tex referenced; n: its clips; w x h: the part shown */
+struct Item { void *tex; Hom m; RECT cut; int cuts[max_cuts]; int ncuts; int layer; float opacity; bool opaque; UINT w, h; };   /* tex referenced; clips copied by value so compose runs off-lock */
 const RECT everything = { -0x40000000, -0x40000000, 0x40000000, 0x40000000 };
 RECT isect(RECT a, RECT b) { return { std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom) }; }
 LONG clampl(float f) { return f > 1e9f ? 0x40000000 : f < -1e9f ? -0x40000000 : (LONG)f; }
@@ -1968,7 +2003,7 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
         if (n.content_sc) {
             SwapChain *sc = static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content));
             if (sc && sc->presents && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
-                tex = sc->front; ref(tex); d = sc->dev; ref(d);
+                tex = sc->front; d = sc->dev;
                 opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
                 w = sc->src_w; h = sc->src_h;
                 /* the swapchain's own scale and translation (SetMatrixTransform) come first */
@@ -1977,11 +2012,16 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
         } else if (!n.content_handle) {
             Surface *f = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content));
             if (f && f->drawing) *busy = true;
-            else if (f && f->tex) { tex = f->tex; ref(tex); d = f->d3d; ref(d); opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
+            else if (f && f->tex) { tex = f->tex; d = f->d3d; opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
         }
-        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, m, &n, n.layer, n.alpha, opaque, w, h }); tex = NULL; }
+        if (tex && d && (!*dev || *dev == d)) {
+            if (!*dev) { *dev = d; ref(d); }
+            ref(tex);
+            Item it = { tex, m, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque, w, h };
+            for (int k = 0; k < n.ncuts && k < max_cuts; k++) it.cuts[k] = n.cuts[k];
+            out.push_back(it);
+        }
         else if (tex && d) TT_TRACE("dcomp: content %p of another D3D device not composed\n", (void *)n.content);
-        rel(tex); rel(d);
     }
 }
 /* the scene at time t, if anything moved until then */
@@ -2091,9 +2131,9 @@ void *item_srv(Pipe *p, void *ctx, void *tex, const TexDesc &d)
 }
 /* An item as a quad, its scissor r, on a W x H render target: the shaders and their constants. The plain pair takes
  * affine transforms and no clips but r; the general one (made when first needed) perspective and the item's Cuts. */
-bool set_shaders(Pipe *p, void *ctx, const Scene &s, const Item &it, UINT iw, UINT ih, const TexDesc &d, float W, float H)
+bool set_shaders(Pipe *p, void *ctx, const std::vector<Cut> &cuts, const Item &it, UINT iw, UINT ih, const TexDesc &d, float W, float H)
 {
-    bool general = it.n->ncuts || !is_affine(it.m);
+    bool general = it.ncuts || !is_affine(it.m);
     if (general && !p->gps) {
         BufDesc bd = { 480, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
         if (vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(p->dev, DEV_CreateVertexShader)(p->dev, general_vs, sizeof general_vs, NULL, &p->gvs) < 0
@@ -2113,9 +2153,9 @@ bool set_shaders(Pipe *p, void *ctx, const Scene &s, const Item &it, UINT iw, UI
         if (general) o[2] = q[2];
     }
     rest[2] = (float)iw / (float)d.w; rest[3] = (float)ih / (float)d.h;
-    rest[4] = it.opacity; rest[5] = it.opaque ? 1.0f : 0.0f; rest[6] = (float)it.n->ncuts;
-    for (int i = 0; i < it.n->ncuts; i++) {
-        const Cut &x = s.cuts[(size_t)it.n->cuts[i]];
+    rest[4] = it.opacity; rest[5] = it.opaque ? 1.0f : 0.0f; rest[6] = (float)it.ncuts;
+    for (int i = 0; i < it.ncuts; i++) {
+        const Cut &x = cuts[(size_t)it.cuts[i]];
         float *o = c + 24 + i * 24;
         for (int j = 0; j < 3; j++) for (int k = 0; k < 3; k++) o[j * 4 + k] = x.inv.m[k][j];
         memcpy(o + 12, x.v, 4 * sizeof(float));
@@ -2168,13 +2208,19 @@ void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, HANDLE *laten
     TT_TRACE("dcomp: composing into window %p (%ux%u)%s\n", t->hwnd, cw, ch, want ? " for the animator" : "");
     return chain;
 }
-bool target_chain(Target *t, void *dev)
+/* Off-lock (caller holds Ctx and t->presenting == true). Mutates chain/cw/ch/latency under brief Lock. */
+bool target_chain(Target *t, void *dev, bool want)
 {
     UINT cw, ch;
     if (!client_size(t, &cw, &ch)) return false;
     if (t->chain_dev && t->chain_dev != dev) {
-        t->drop_chain();
-        pipe_free(t->pipe); t->pipe = NULL;
+        TargetJunk junk;
+        {
+            Lock l;
+            t->drop_chain(&junk);
+            if (t->pipe) { junk.pipe = t->pipe; t->pipe = NULL; }
+        }
+        junk.release();
     }
     /* Once the animator may present it, a new chain: a frame-latency waitable object, which the animator waits on before it
      * enters the program's context, and a third buffer, so its present in there waits neither for the GPU nor for a
@@ -2182,15 +2228,24 @@ bool target_chain(Target *t, void *dev)
      * because such a chain ignores the device's maximum frame latency and a third buffer costs every present some CPU
      * time. The animator switches outside the program's context (animator_switch); until then the old chain stays. */
     if (!t->chain) {
-        bool want = t->may == Target::YES;
-        HANDLE latency;
-        if (!(t->chain = new_chain(t, dev, cw, ch, want, &latency))) return false;
-        ref(dev); rel(t->chain_dev); t->chain_dev = dev;   /* (it may be there still: animator_switch) */
-        t->cw = cw; t->ch = ch; t->waitable = want; t->latency = latency;
+        HANDLE latency = NULL;
+        void *chain = new_chain(t, dev, cw, ch, want, &latency);
+        if (!chain) return false;
+        ref(dev);
+        void *old_dev = NULL;
+        {
+            Lock l;
+            t->chain = chain;
+            old_dev = t->chain_dev; t->chain_dev = dev;   /* (it may be there still: animator_switch) */
+            t->cw = cw; t->ch = ch; t->waitable = want; t->latency = latency;
+        }
+        rel(old_dev);
     } else if (cw != t->cw || ch != t->ch) {
-        rel(t->rtv); rel(t->bb); t->rtv = t->bb = NULL;   /* (DXGI resizes only buffers nobody holds) */
+        void *old_rtv = t->rtv, *old_bb = t->bb;
+        t->rtv = t->bb = NULL;   /* (DXGI resizes only buffers nobody holds) */
+        rel(old_rtv); rel(old_bb);
         if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(t->chain, SC_ResizeBuffers)(t->chain, 0, cw, ch, 0, t->waitable ? 0x40 : 0) < 0) return false;
-        t->cw = cw; t->ch = ch;
+        { Lock l; t->cw = cw; t->ch = ch; }
     }
     if (!t->rtv) {
         vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer)(t->chain, 0, &IID_ID3D11Texture2D, &t->bb);
@@ -2237,17 +2292,17 @@ bool unscaled(const Hom &h) { return h.m[0][0] == 1 && h.m[1][1] == 1 && h.m[0][
 bool plain(const Item &it) { return unscaled(it.m) && it.m.m[2][0] == floorf(it.m.m[2][0]) && it.m.m[2][1] == floorf(it.m.m[2][1]); }
 bool is_bgra(UINT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == 91 /* B8G8R8A8_UNORM_SRGB */; }
 /* an item drawn as a quad on rtv (the target or a layer of its size), within r; our context state is in place */
-void draw(Target *t, void *ctx, void *rtv, const Item &it, const TexDesc &d, UINT iw, UINT ih, const RECT &r)
+void draw(Target *t, void *ctx, void *rtv, const std::vector<Cut> &cuts, const Item &it, const TexDesc &d, UINT iw, UINT ih, const RECT &r)
 {
     Pipe *p = t->pipe;
     void *srv = item_srv(p, ctx, it.tex, d);
     if (!srv) return;
     float W = (float)t->cw, H = (float)t->ch;
-    if (set_shaders(p, ctx, t->scene, it, iw, ih, d, W, H)) {
+    if (set_shaders(p, ctx, cuts, it, iw, ih, d, W, H)) {
         Viewport vp = { 0, 0, W, H, 0, 1 };
         vf<void (WINAPI *)(void *, UINT, void *const *, void *)>(ctx, CTX_OMSetRenderTargets)(ctx, 1, &rtv, NULL);
         float bf[4] = { 0, 0, 0, 0 };
-        vf<void (WINAPI *)(void *, void *, const float *, UINT)>(ctx, CTX_OMSetBlendState)(ctx, it.opaque && it.opacity >= 1 && !it.n->ncuts ? p->noblend : p->blend, bf, 0xFFFFFFFF);
+        vf<void (WINAPI *)(void *, void *, const float *, UINT)>(ctx, CTX_OMSetBlendState)(ctx, it.opaque && it.opacity >= 1 && !it.ncuts ? p->noblend : p->blend, bf, 0xFFFFFFFF);
         vf<void (WINAPI *)(void *, void *)>(ctx, CTX_RSSetState)(ctx, p->rast);
         vf<void (WINAPI *)(void *, UINT, const Viewport *)>(ctx, CTX_RSSetViewports)(ctx, 1, &vp);
         vf<void (WINAPI *)(void *, UINT, const RECT *)>(ctx, CTX_RSSetScissorRects)(ctx, 1, &r);
@@ -2257,7 +2312,7 @@ void draw(Target *t, void *ctx, void *rtv, const Item &it, const TexDesc &d, UIN
         vf<void (WINAPI *)(void *, UINT, UINT)>(ctx, CTX_Draw)(ctx, 4, 0);
         void *none = NULL;
         vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources)(ctx, 0, 1, &none);
-        drawn++;
+        __atomic_add_fetch(&drawn, 1, __ATOMIC_RELAXED);
     }
     rel(srv);
 }
@@ -2289,29 +2344,27 @@ void *layer_open(Target *t, void *ctx, const Layer &l)
 }
 /* where drawing goes: from layer `from` to layer `to` (-1: the target); layers left on the way are finished (faded into
  * what they are in), those entered begin empty. The render target, NULL: none (its items are not drawn) */
-void *layer_switch(Target *t, void *ctx, std::vector<Layer> &layers, int from, int to)
+void *layer_switch(Target *t, void *ctx, const std::vector<Cut> &cuts, std::vector<Layer> &layers, int from, int to)
 {
     auto within = [&](int a, int b) { while (a >= 0 && a != b) a = layers[(size_t)a].parent; return a == b; };   /* a is b or in it */
     auto target = [&](int l) { return l < 0 ? t->rtv : t->pipe->layers[layers[(size_t)l].depth].rtv; };
     for (; !within(to, from); from = layers[(size_t)from].parent) {
-        static const Node whole = [] { Node n = {}; n.cut = everything; return n; }();
         const Layer &l = layers[(size_t)from];
         auto &x = t->pipe->layers[l.depth];
         void *into = target(l.parent);
         TexDesc d = { t->cw, t->ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0x20 | 0x8, 0, 0 };
         RECT all = { 0, 0, (LONG)t->cw, (LONG)t->ch };
-        if (x.rtv && into) draw(t, ctx, into, { x.tex, ident33, &whole, l.parent, l.alpha, false, t->cw, t->ch }, d, t->cw, t->ch, all);
+        if (x.rtv && into) draw(t, ctx, into, cuts, { x.tex, ident33, everything, {}, 0, l.parent, l.alpha, false, t->cw, t->ch }, d, t->cw, t->ch, all);
     }
     int path[max_layers], n = 0;
     for (int l = to; l != from; l = layers[(size_t)l].parent) path[n++] = l;
     while (n) layer_open(t, ctx, layers[(size_t)path[--n]]);
     return target(to);
 }
-/* the items into t's swapchain buffer (cleared to black) */
-void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items)
+/* the items into t's swapchain buffer (cleared to black); runs off dcomp::lock with t->presenting == true */
+void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items, const std::vector<Cut> &cuts, std::vector<Layer> &layers)
 {
-    std::vector<Layer> layers;
-    if (!t->scene.layers.empty()) { layers = t->scene.layers; fold_layers(layers, items); }
+    if (!layers.empty()) fold_layers(layers, items);
     RECT target = { 0, 0, (LONG)t->cw, (LONG)t->ch };
     void *prev = NULL, *rtv = t->rtv;   /* prev: the program's device context state while ours is in place */
     int layer = -1;
@@ -2319,11 +2372,11 @@ void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items)
         Item &it = items[n];
         TexDesc d; vf<void (WINAPI *)(void *, TexDesc *)>(it.tex, TEX_GetDesc)(it.tex, &d);
         UINT iw = std::min(it.w, d.w), ih = std::min(it.h, d.h);
-        RECT r = isect(isect(it.n->cut, target), bounds(it.m, { 0, 0, (float)iw, (float)ih }));
+        RECT r = isect(isect(it.cut, target), bounds(it.m, { 0, 0, (float)iw, (float)ih }));
         if (r.right <= r.left || r.bottom <= r.top) continue;
         /* a copy where it is the same: whole pixels, no scale, opaque (or on the black at the bottom), BGRA as the
          * target; other formats are sampled (review 107 L6) */
-        if (plain(it) && !it.n->ncuts && it.opacity >= 1 && (it.opaque || n == 0) && is_bgra(d.format) && it.layer < 0 && layer < 0) {   /* the bottom item lies on opaque black: a copy is the blend */
+        if (plain(it) && !it.ncuts && it.opacity >= 1 && (it.opaque || n == 0) && is_bgra(d.format) && it.layer < 0 && layer < 0) {   /* the bottom item lies on opaque black: a copy is the blend */
             if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); prev = NULL; }
             LONG x = (LONG)it.m.m[2][0], y = (LONG)it.m.m[2][1];
             Box b = { (UINT)(r.left - x), (UINT)(r.top - y), 0, (UINT)(r.right - x), (UINT)(r.bottom - y), 1 };
@@ -2336,17 +2389,16 @@ void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items)
             vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, t->pipe->state, &prev);
             if (!prev) continue;
         }
-        if (it.layer != layer) { rtv = layer_switch(t, ctx, layers, layer, it.layer); layer = it.layer; }
-        if (rtv) draw(t, ctx, rtv, it, d, iw, ih, r);
+        if (it.layer != layer) { rtv = layer_switch(t, ctx, cuts, layers, layer, it.layer); layer = it.layer; }
+        if (rtv) draw(t, ctx, rtv, cuts, it, d, iw, ih, r);
     }
-    if (layer >= 0) layer_switch(t, ctx, layers, layer, -1);   /* (our state is in place: an item was drawn) */
+    if (layer >= 0) layer_switch(t, ctx, cuts, layers, layer, -1);   /* (our state is in place: an item was drawn) */
     if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); }
 }
-/* t's tree, at the next frame's time, into its swapchain (made when there is none), under the lock and with dev's context c:
- * the swapchain, referenced, for the caller to present outside the lock (it may wait for a refresh, review 107 M3); t is
- * `presenting` from now on. NULL: nothing composed, t stays as it was; *other: because its content is of that device
- * (referenced). A tree that became empty (or shows nothing) is cleared once (review 107 R-L6). */
-void *compose_with(Target *t, void *dev, const Ctx &c, void **other)
+/* t's tree, at the next frame's time, into its swapchain (made when there is none); called with lock held and dev's
+ * context c entered, returns with lock held. Releases lock across D3D11 chain creation/resize/draw so other threads
+ * do not stall on GPU work. Returns the swapchain, referenced (t->presenting stays true), or NULL. */
+void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_animator)
 {
     if (t->scene.nodes.empty() && !t->chain) return NULL;
     int64_t frame = t->scene.next != never ? next_frame() : 0;
@@ -2359,25 +2411,49 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other)
     bool mine = !busy && d == dev && c.ctx;
     if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
     else if (d && d != dev) { *other = d; d = NULL; }
-    else if (mine && target_chain(t, dev)) {
-        float black[4] = { 0, 0, 0, 1 };
-        vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, black);
-        draw_items(t, dev, c.ctx, items);
-        out = t->chain; ref(out);
+    else if (mine) {
+        std::vector<Cut> cuts = t->scene.cuts;
+        std::vector<Layer> layers = t->scene.layers;
+        uint64_t snap_gen = t->scene_gen;
+        bool want = t->may == Target::YES;
         t->presenting = true;
-        t->composed_gen = t->scene_gen;
-        t->frame = frame;
-        if (capturing) capture(dev, c.ctx, t);
-        composed++;
+        t->by_animator = is_animator;
+        pthread_mutex_unlock(&lock);
+        bool chain_ok = target_chain(t, dev, want);
+        if (chain_ok) {
+            float black[4] = { 0, 0, 0, 1 };
+            vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, black);
+            draw_items(t, dev, c.ctx, items, cuts, layers);
+            out = t->chain; ref(out);
+        }
+        for (Item &it : items) rel(it.tex);
+        items.clear();
+        rel(d); d = NULL;
+        pthread_mutex_lock(&lock);
+        if (chain_ok) {
+            t->composed_gen = snap_gen;
+            t->frame = frame;
+            if (capturing) capture(dev, c.ctx, t);
+            composed++;
+        } else {
+            t->presenting = false;
+            t->by_animator = false;
+            wake_idle();
+            if (frame) t->scene.next = frame + 2500000;
+        }
+        return out;
     }
     /* what an animation came to is still to be shown: at the next frame, or (no size, no swapchain) some later one */
-    if (frame && !out && busy) t->scene.next = std::min(t->scene.next, frame);
-    else if (frame && !out && mine) t->scene.next = frame + 2500000;
-    for (Item &it : items) rel(it.tex);
-    rel(d);
-    return out;
+    if (frame && busy) t->scene.next = std::min(t->scene.next, frame);
+    if (!items.empty() || d) {
+        pthread_mutex_unlock(&lock);
+        for (Item &it : items) rel(it.tex);
+        rel(d);
+        pthread_mutex_lock(&lock);
+    }
+    return NULL;
 }
-void animate(Target *t, void *dev, Ctx &c);
+void animate(Target *t, void *dev, Ctx &c, void **old_adev);
 /* One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting or resizing
  * the same target waits for the first one's present (so frames reach the window in order and nobody draws into or
  * resizes a chain being presented), up to 0.5 s (a present that hangs, or one that waits for the context this thread
@@ -2405,14 +2481,14 @@ template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, boo
     *busy = false;
     bool claimed = true;
     for (;;) {
-        void *out = NULL, *other = NULL;
+        void *out = NULL, *other = NULL, *old_adev = NULL;
         {
             Ctx c(dev);
             Lock l;
-            if (claimed) { claimed = false; t->claims--; pthread_cond_broadcast(&idle_cv); if (!pthread_equal(t->last, pthread_self())) t->unheard = false; }
+            if (claimed) { claimed = false; t->claims--; wake_idle(); if (!pthread_equal(t->last, pthread_self())) t->unheard = false; }
             if (t->dead || !pick(t)) {}
             else if (!t->presenting) {
-                out = compose_with(t, dev, c, &other);
+                out = compose_with(t, dev, c, &other, false);
                 if (out) t->last = pthread_self();
                 if (out && a.present && t->frame) {
                     FrameStats st;
@@ -2420,10 +2496,11 @@ template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, boo
                     t->steady = t->frame - t->presented < (st.next - st.last) * 3 / 2;
                     t->presented = t->frame;
                 }
-                if (!other && dev && t->scene.next != never) animate(t, dev, c);
+                if (!other && dev && t->scene.next != never && !t->dead) animate(t, dev, c, &old_adev);
             } else if (late || t->switching || (a.nowait && !t->by_animator)) { t->pending = true; if (left) *left = t->switching; }
             else *busy = true;
         }
+        rel(old_adev);
         rel(dev);
         if (!other) return out;
         dev = other;
@@ -2441,14 +2518,14 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
             Lock l;
             if (t->claims && !a.nowait && !t->unheard && pthread_equal(t->last, pthread_self())) {
                 struct timespec first = in_ms(2);
-                while (t->claims && !t->presenting && !t->dead && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &first)) {}
+                while (t->claims && !t->presenting && !t->dead && !idle_wait(&first)) {}
                 t->unheard = t->claims && !t->presenting && !t->dead;
                 unheard_waits += t->unheard;
             }
             t->claims++;
             while (t->presenting && !t->switching && !t->dead && !late && (!a.nowait || t->by_animator)) {
                 if (!until.tv_sec) { until = in_ms(500); waited++; }
-                late = pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until) != 0;
+                late = idle_wait(&until) != 0;
             }
             dev = t->device();
         }
@@ -2466,7 +2543,7 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
         {
             Lock l;
             t->presenting = false;
-            pthread_cond_broadcast(&idle_cv);
+            wake_idle();
             again = t->pending && !t->dead && n < 8;
             if (again) { t->pending = false; t->claims++; dev = t->device(); }
         }
@@ -2486,9 +2563,10 @@ template <class P> void show_targets(P pick, Ask a)
     { Lock l; for (Target *t : targets) if (pick(t)) { t->holds++; v.push_back(t); } }
     for (Target *t : v) {
         if (show(t, pick, a)) a.sync = 0;
-        Scene old_scene;
+        TargetJunk junk;
         Target *del = NULL;
-        { Lock l; del = t->drop(&old_scene); }
+        { Lock l; del = t->drop(&junk); }
+        junk.release();
         delete del;
     }
     if (__atomic_load_n(&animator_wanted, __ATOMIC_RELAXED)) start_animator();
@@ -2809,15 +2887,21 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
     if (what & 0x40000000) return shot_pixel((UINT)what & 0x3FFF, (UINT)what >> 14 & 0x3FFF);
-    Lock l;
-    if (what == 7) return (int64_t)animator_turns;
-    if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
-    if (what == 5) return animator_runs;
-    if (what == 8) return (int64_t)unheard_waits;
-    if (what == 3 || what == 4 || what == 6) { capturing = what == 3; if (what == 4) { rel(shot); shot = NULL; } return 0; }
-    if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); return 0; }
-    if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);
-    return (int64_t)(composed | drawn << 32);
+    void *old_shot = NULL;
+    int64_t ret = 0;
+    {
+        Lock l;
+        if (what == 7) return (int64_t)animator_turns;
+        if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
+        if (what == 5) return animator_runs;
+        if (what == 8) return (int64_t)unheard_waits;
+        if (what == 3 || what == 4 || what == 6) { capturing = what == 3; if (what == 4) { old_shot = shot; shot = NULL; } }
+        else if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); }
+        else if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);
+        else ret = (int64_t)(composed | __atomic_load_n(&drawn, __ATOMIC_RELAXED) << 32);
+    }
+    rel(old_shot);
+    return ret;
 }
 
 static WINAPI HRESULT tt_DCompositionCreateDevice(tt::IUnknown *dxgi_device, const GUID *iid, void **out) { return create(dxgi_device, iid, out); }

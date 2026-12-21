@@ -210,6 +210,7 @@ class TimeRange final : public tt::Com<TimeRange, IMFMediaTimeRange_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<double, double>> r_;
 public:
+    ~TimeRange() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTimeRange }); }
     DWORD WINAPI GetLength() override { tt::ScopedLock l(lock_); return (DWORD)r_.size(); }
     HRESULT WINAPI GetStart(DWORD i, double *t) override
@@ -428,6 +429,11 @@ public:
         if (bytes_) bytes_->drop();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
+        pthread_mutex_destroy(&xfer_lock_);
+        pthread_mutex_destroy(&ext_lock_);
+        pthread_mutex_destroy(&frame_lock_);
+        pthread_cond_destroy(&cond_);
+        pthread_mutex_destroy(&lock_);
     }
     void release_audio_session()
     {
@@ -458,9 +464,10 @@ public:
             if (cmds_.empty()) {
                 bool ticking = playing_ && timeupdate_timer_;
                 struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-                long ms = ticking ? 250 : 1000;
-                ts.tv_sec += ms / 1000; ts.tv_nsec += (ms % 1000) * 1000000L;
-                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                int64_t ms = ticking ? 250 : 1000;
+                int64_t ns = (int64_t)ts.tv_nsec + ms * 1000000LL;
+                ts.tv_sec += (time_t)(ns / 1000000000LL);
+                ts.tv_nsec = (long)(ns % 1000000000LL);
                 bool scrub_wait = scrub_ && scrub_started_ && !scrub_done_;
                 if (scrub_wait) {
                     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
@@ -470,8 +477,13 @@ public:
                     }
                     if (scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
                 }
-                int r = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
-                if (r && cmds_.empty() && playing_ && !shutdown_) {
+                int r = 0;
+                while (cmds_.empty()) {
+                    r = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
+                    if (r == EINTR) continue;
+                    if (r == ETIMEDOUT) break;
+                }
+                if (r == ETIMEDOUT && cmds_.empty() && playing_ && !shutdown_) {
                     double now = current_time_locked();
                     bool marker = !isnan(marker_) && now >= marker_;
                     if (marker) marker_ = NAN;
@@ -2385,7 +2397,7 @@ class ClassFactory final : public tt::Com<ClassFactory, IMFMediaEngineClassFacto
     pthread_mutex_t ext_lock_ = PTHREAD_MUTEX_INITIALIZER;
     tt_mf_ifaces::EngineExtState *ext_state_ = nullptr;
 public:
-    ~ClassFactory() { tt_mf_ifaces::delete_engine_ext_state(ext_state_); }
+    ~ClassFactory() { tt_mf_ifaces::delete_engine_ext_state(ext_state_); pthread_mutex_destroy(&ext_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

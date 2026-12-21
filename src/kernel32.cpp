@@ -17,6 +17,7 @@
 #include "timezones.h"
 #include <signal.h>
 #include "util/random.h"
+#include "util/rwlock.h"
 /* ------------------------------------------------------------------ last error */
 
 static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
@@ -473,13 +474,12 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
  * get the answer of the last minute for the same year and TZ; whether DST is on now is worked out each time */
 struct zone_cache { int year; time_t at; DWORD id; TIME_ZONE_INFORMATION tz; WCHAR key[128]; char tzenv[128]; };
 static zone_cache zcache[2];
-static pthread_mutex_t zcache_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t zcache_lock = PTHREAD_RWLOCK_INITIALIZER;
 void tt_tz_invalidate_cache(void)
 {
     __atomic_store_n(&g_local_tz_cache, 0, __ATOMIC_RELEASE);
-    pthread_mutex_lock(&zcache_lock);
+    tt::ScopedWrLock l(zcache_lock);
     memset(zcache, 0, sizeof(zcache));
-    pthread_mutex_unlock(&zcache_lock);
 }
 static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
@@ -488,14 +488,13 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
     zone_cache hit = {};
     bool found = false;
     {
-        pthread_mutex_lock(&zcache_lock);
+        tt::ScopedRdLock l(zcache_lock);
         for (zone_cache &c : zcache)
             if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strcmp(c.tzenv, env)) {
                 hit = c;
                 found = true;
                 break;
             }
-        pthread_mutex_unlock(&zcache_lock);
     }
     if (found) {
         *tz = hit.tz; if (key) memcpy(key, hit.key, sizeof hit.key);
@@ -505,9 +504,10 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
     }
     zone_cache c = {}; c.year = year; c.at = now; snprintf(c.tzenv, sizeof c.tzenv, "%s", env);
     c.id = zone_for_year_uncached(year, &c.tz, c.key);
-    pthread_mutex_lock(&zcache_lock);
-    zcache[1] = zcache[0]; zcache[0] = c;
-    pthread_mutex_unlock(&zcache_lock);
+    {
+        tt::ScopedWrLock l(zcache_lock);
+        zcache[1] = zcache[0]; zcache[0] = c;
+    }
     *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);
     return c.id;
 }

@@ -236,6 +236,7 @@ struct TtTexturePool {
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void clear() { for (void *t : idle) tt_d3d::unk(t)->Release(); idle.clear(); }
     void unref() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) { clear(); delete this; } }
+    ~TtTexturePool() { pthread_mutex_destroy(&lock); }
     /* a texture comes back from a released buffer; one of an earlier device (the application reset the
      * manager's device) or description is dropped */
     void give_back(void *t)
@@ -331,6 +332,7 @@ public:
         if (pool_) pool_->give_back(tex_);
         else tt_d3d::unk(tex_)->Release();
         free(linear_buf_);
+        pthread_mutex_destroy(&lock_);
     }
     DWORD size() const { return row_bytes_ * rows_; }
     HRESULT map(DWORD flags)

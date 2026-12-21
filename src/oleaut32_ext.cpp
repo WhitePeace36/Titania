@@ -14,6 +14,7 @@
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include <math.h>
 #include <pthread.h>
@@ -2367,7 +2368,8 @@ struct OlePictureImpl final : IPicture_ {
     HRESULT WINAPI PictureChanged() override { return S_OK; }
     HRESULT WINAPI SaveAsFile(IStream_ *pStream, BOOL fSaveMemCopy, LONG *pCbSize) override
     {
-        if (!pStream) return E_POINTER;
+        if (!pStream || !tt_probe_com_iface(pStream, 5, true)) return E_POINTER;
+        if (pCbSize && !tt_mem_writable(pCbSize, sizeof *pCbSize)) return E_POINTER;
         /* Snapshot serialized bytes under lock, then release lock before calling guest pStream->Write (H3, C5) */
         uint8_t *buf = nullptr;
         size_t buf_sz = 0;
@@ -2452,7 +2454,8 @@ struct OlePictureImpl final : IPicture_ {
             return S_OK;
         }
         ULONG written = 0;
-        HRESULT hr = pStream->Write(buf, (ULONG)buf_sz, &written);
+        HRESULT hr;
+        { tt::AppCall app; hr = pStream->Write(buf, (ULONG)buf_sz, &written); }
         free(buf);
         if (pCbSize) *pCbSize = (LONG)written;
         return hr;
@@ -2529,11 +2532,13 @@ ULONG WINAPI OlePicPersistTearOff::AddRef() { return o->AddRef(); }
 ULONG WINAPI OlePicPersistTearOff::Release() { return o->Release(); }
 static HRESULT stream_read_exact(IStream_ *stm, uint8_t *dst, ULONG len)
 {
+    if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
     ULONG total = 0;
     while (total < len) {
         ULONG want = len - total;
         ULONG got = 0;
-        HRESULT hr = stm->Read(dst + total, want, &got);
+        HRESULT hr;
+        { tt::AppCall app; hr = stm->Read(dst + total, want, &got); }
         if (hr < 0 || got == 0 || got > want) return E_FAIL;
         total += got;
     }
@@ -2549,10 +2554,12 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
 {
     constexpr size_t MAX_PIC_BYTES = 64u << 20;
     *out = nullptr; *total = 0;
+    if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
     auto read_stm = [stm](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
         for (*done = 0; *done < len; ) {
             ULONG got = 0;
-            HRESULT hr = stm->Read(dst + *done, (ULONG)(len - *done), &got);
+            HRESULT hr;
+            { tt::AppCall app; hr = stm->Read(dst + *done, (ULONG)(len - *done), &got); }
             if (got > len - *done) return E_FAIL;
             if (hr < 0 || got == 0) break;
             *done += got;
@@ -2595,7 +2602,7 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
 
 HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 {
-    if (!pStm) return E_POINTER;
+    if (!pStm || !tt_probe_com_iface(pStm, 4, true)) return E_POINTER;
     uint8_t *buf;
     size_t total;
     HRESULT hr = read_picture_stream(pStm, 0, &buf, &total);
@@ -2613,7 +2620,7 @@ HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 }
 HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 {
-    if (!pStm) return E_POINTER;
+    if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
     auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
     if (!csohg) return E_FAIL;
     IStream_ *mem = nullptr;
@@ -2624,13 +2631,13 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
     if (hr < 0 || sz < 0 || (uint64_t)sz > (64u << 20)) { mem->Release(); return hr < 0 ? hr : E_FAIL; }
     uint32_t hdr[2] = { 0x0000746Cu, (uint32_t)sz };
     ULONG w = 0;
-    hr = pStm->Write(hdr, 8, &w);
+    { tt::AppCall app; hr = pStm->Write(hdr, 8, &w); }
     if (hr >= 0 && sz > 0) {
         mem->Seek(0, 0, nullptr);
         uint8_t *buf = (uint8_t *)malloc((size_t)sz);
         if (!buf) { mem->Release(); return E_OUTOFMEMORY; }
         hr = stream_read_exact(mem, buf, (ULONG)sz);
-        if (hr >= 0) hr = pStm->Write(buf, (ULONG)sz, &w);
+        if (hr >= 0) { tt::AppCall app; hr = pStm->Write(buf, (ULONG)sz, &w); }
         free(buf);
     }
     mem->Release();
@@ -2746,9 +2753,9 @@ static WINAPI HRESULT tt_OleLoadPictureEx(IStream_ *lpstream, LONG lSize, BOOL f
                                           DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags, void **lplpvObj)
 {
     (void)fRunMode; (void)xSizeDesired; (void)ySizeDesired; (void)dwFlags;
-    if (!riid || !lplpvObj) return E_POINTER;
+    if (!riid || !lplpvObj || !tt_mem_readable(riid, sizeof(GUID)) || !tt_mem_writable(lplpvObj, sizeof *lplpvObj)) return E_POINTER;
     *lplpvObj = nullptr;
-    if (!lpstream) return E_POINTER;
+    if (!lpstream || !tt_probe_com_iface(lpstream, 4, true)) return E_POINTER;
 
     uint8_t *buf;
     size_t total;
@@ -2836,19 +2843,23 @@ static WINAPI HRESULT tt_OleLoadPictureFile(VARIANT varFileName, IDispatch **lpl
 
 static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrFileName)
 {
-    if (!lpdispPicture || !bstrFileName) return E_INVALIDARG;
+    if (!lpdispPicture || !bstrFileName || !tt_probe_com_iface(lpdispPicture, 3, true)) return E_INVALIDARG;
     IPicture_ *pic = nullptr;
-    HRESULT hr = lpdispPicture->QueryInterface(IID_IPicture_, (void **)&pic);
-    if (hr < 0 || !pic) return E_NOINTERFACE;
+    HRESULT hr;
+    { tt::AppCall app; hr = lpdispPicture->QueryInterface(IID_IPicture_, (void **)&pic); }
+    if (hr < 0 || !pic || !tt_probe_com_iface(pic, 16, true)) {
+        if (pic && tt_probe_com_iface(pic, 3, true)) { tt::AppCall app; pic->Release(); }
+        return E_NOINTERFACE;
+    }
 
     auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
-    if (!csohg) { pic->Release(); return E_FAIL; }
+    if (!csohg) { { tt::AppCall app; pic->Release(); } return E_FAIL; }
     IStream_ *stm = nullptr;
     hr = csohg(nullptr, TRUE, &stm);
-    if (hr < 0) { pic->Release(); return hr; }
+    if (hr < 0) { { tt::AppCall app; pic->Release(); } return hr; }
     LONG sz = 0;
-    hr = pic->SaveAsFile(stm, TRUE, &sz);
-    pic->Release();
+    { tt::AppCall app; hr = pic->SaveAsFile(stm, TRUE, &sz); }
+    { tt::AppCall app; pic->Release(); }
     if (hr < 0) { stm->Release(); return hr; }
     if (sz < 0 || (uint64_t)sz > (64u << 20)) { stm->Release(); return E_FAIL; }
 

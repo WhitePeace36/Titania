@@ -11,6 +11,7 @@
 #include "util/com_alloc.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
+#include "util/fd_io.h"
 #include "com_server.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -349,7 +350,8 @@ public:
         char *path = tt_win_to_unix(u8);
         free(u8);
         if (!path) return WIC_HR_WIN32(3);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        struct stat st = {};
+        int fd = tt_open_regular_ro(path, &st);
         int e = errno;
         if (fd < 0 && e == ENOENT) {   /* a missing directory is ERROR_PATH_NOT_FOUND, a missing file ERROR_FILE_NOT_FOUND */
             char *sl = strrchr(path, '/');
@@ -357,9 +359,11 @@ public:
             if (sl && sl != path) { *sl = 0; if (stat(path, &ds) || !S_ISDIR(ds.st_mode)) e = ENOTDIR; }
         }
         free(path);
-        if (fd < 0) return WIC_HR_WIN32(e == ENOENT ? 2 : e == ENOTDIR ? 3 : tt_errno_to_win(e));
-        struct stat st;
-        if (fstat(fd, &st) || S_ISDIR(st.st_mode)) { close(fd); return WIC_HR_WIN32(5); }
+        if (fd < 0) {
+            if (e == EISDIR || e == EINVAL) return WIC_HR_WIN32(5);
+            return WIC_HR_WIN32(e == ENOENT ? 2 : e == ENOTDIR ? 3 : tt_errno_to_win(e));
+        }
+        if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) { close(fd); return E_OUTOFMEMORY; }
         size = (size_t)st.st_size; pos = 0;
         if (size) {
             void *p = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);

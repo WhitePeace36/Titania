@@ -1736,8 +1736,11 @@ public:
             updating_ = false;
         }
         if (n) {
-            n->ptr->OnUpdate();
-            n->ptr->OnUpdateEnd();
+            if (tt_probe_com_iface(n->ptr, 8, true)) {
+                tt::AppCall app;
+                n->ptr->OnUpdate();
+                n->ptr->OnUpdateEnd();
+            }
             n->drop();
         }
         return S_OK;
@@ -1753,7 +1756,8 @@ public:
         while (tmp.size() < cap) {
             ULONG want = (ULONG)((cap - tmp.size() < sizeof(chunk)) ? (cap - tmp.size()) : sizeof(chunk));
             ULONG got = 0;
-            HRESULT hr = stream->Read(chunk, want, &got);
+            HRESULT hr;
+            { tt::AppCall app; hr = stream->Read(chunk, want, &got); }
             if (hr < 0 || got == 0) break;
             if (got > want) return E_FAIL;
             tmp.insert(tmp.end(), chunk, chunk + got);
@@ -1767,7 +1771,7 @@ public:
             updating_ = false;
         }
         if (ComRef<IMFSourceBufferNotify_> *n = snap_notify()) {
-            n->ptr->OnAbort();
+            if (tt_probe_com_iface(n->ptr, 8, true)) { tt::AppCall app; n->ptr->OnAbort(); }
             n->drop();
         }
         return S_OK;
@@ -1781,7 +1785,7 @@ public:
             updating_ = true;
         }
         ComRef<IMFSourceBufferNotify_> *n = snap_notify();
-        if (n) n->ptr->OnUpdateStart();
+        if (n && tt_probe_com_iface(n->ptr, 8, true)) { tt::AppCall app; n->ptr->OnUpdateStart(); }
         {
             tt::ScopedLock l(lock_);
             std::vector<std::pair<double, double>> kept;

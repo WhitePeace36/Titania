@@ -1874,9 +1874,11 @@ static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
     ti->rateRefresh[1] = ti->rateCompose[1] = den;
     ti->qpcRefreshPeriod = (ULONGLONG)(v.period_ns / 100);
     int64_t bias = tt_suspend_bias_ns_at(now);   /* one reading for both: their distance is the grid's */
-    ti->qpcVBlank = (ULONGLONG)((v.last_ns + bias) / 100);
+    int64_t vb = v.last_ns + bias;
+    int64_t cmp = (v.present_ns > 0 ? v.present_ns : v.last_ns) + bias;
+    ti->qpcVBlank = vb > 0 ? (ULONGLONG)(vb / 100) : 0;
     ti->cRefresh = v.count;
-    ti->qpcCompose = (ULONGLONG)(((v.present_ns > 0 ? v.present_ns : v.last_ns) + bias) / 100);
+    ti->qpcCompose = cmp > 0 ? (ULONGLONG)(cmp / 100) : 0;
     ti->cFrame = v.presents;
     return S_OK;
 }

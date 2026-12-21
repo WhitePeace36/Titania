@@ -12,6 +12,7 @@
 #include "nt_io.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/rwlock.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -232,7 +233,7 @@ extern bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value);
 /* expect: close h only while it still refers to that object (a sweep that found it earlier).
  * Returns 0 on close, STATUS_HANDLE_NOT_CLOSABLE (0xC0000235) if HANDLE_FLAG_PROTECT_FROM_CLOSE
  * is set on a live handle, or STATUS_INVALID_HANDLE (0xC0000008) otherwise. */
-static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
+static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect, bool force_unprotect = false)
 {
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return (NTSTATUS)0xC0000008;
@@ -243,7 +244,7 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
         if (!expect && !o && v - 0x4E00u < 64u) return tt_user_object_close_handle(h);
         return (NTSTATUS)0xC0000008;
     }
-    if (handle_flags[v / 4] & 2) {   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
+    if ((handle_flags[v / 4] & 2) && !force_unprotect) {   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
         pthread_mutex_unlock(&handle_lock);
         return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     }
@@ -263,9 +264,10 @@ static bool handle_count_dec(tt_object *o);
  * on a completion port return), even while references (pending operations) keep it alive */
 static pthread_mutex_t perm_obj_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<tt_object *> *perm_objs;
+static uint32_t perm_obj_count = 0;
 bool tt_object_is_permanent(tt_object *o)
 {
-    if (!o) return false;
+    if (!o || !__atomic_load_n(&perm_obj_count, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock l(perm_obj_lock);
     return perm_objs && perm_objs->count(o) != 0;
 }
@@ -277,8 +279,12 @@ void tt_object_set_permanent(tt_object *o, bool on)
         tt::ScopedLock l(perm_obj_lock);
         if (on) {
             if (!perm_objs) perm_objs = new (std::nothrow) std::unordered_set<tt_object *>();
-            if (perm_objs && perm_objs->insert(o).second) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            if (perm_objs && perm_objs->insert(o).second) {
+                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&perm_obj_count, 1, __ATOMIC_RELEASE);
+            }
         } else if (perm_objs && perm_objs->erase(o)) {
+            __atomic_sub_fetch(&perm_obj_count, 1, __ATOMIC_RELEASE);
             drop_ref = true;
         }
     }
@@ -465,7 +471,8 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
     int n = 0;
     if (!out && !inheritable_only) return (int)__atomic_load_n(__atomic_load_n(&handle_count, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     pthread_mutex_lock(&handle_lock);
-    for (int i = 1; i < MAX_HANDLES && (!out || n < max); i++)   /* out NULL: count them */
+    uint32_t lim = handle_high_water < MAX_HANDLES ? handle_high_water : MAX_HANDLES;
+    for (uint32_t i = 1; i < lim && (!out || n < max); i++)   /* out NULL: count them */
         if (handles[i] && (!inheritable_only || (handle_flags[i] & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
     pthread_mutex_unlock(&handle_lock);
     return n;
@@ -965,8 +972,8 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
              * close-only (!tpid || !dst) still fails with STATUS_HANDLE_NOT_CLOSABLE. */
             if (!tpid || !dst) {
                 if (created_nh) {
-                    if (flags & 2) tt_handle_set_flags(created_nh, 2, 0);
-                    tt_handle_close(created_nh);
+                    tt_object *expect = src_hold ? src_hold.get() : o;
+                    handle_close_impl(created_nh, expect, (flags & 2) != 0);
                 }
                 tt_dup_not_closable = true;
                 tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1120,7 +1127,7 @@ static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
  * OpenMutex("NarratorRunning") every frame. Entries are weak: an object being destroyed
  * (refs 0) is skipped, and object_destroy removes its entry before freeing it. */
 static std::unordered_map<std::string, tt_object *> named_index;
-static pthread_mutex_t named_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t named_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* Proton's lsteamclient signals the named manual-reset event "__wine_steamclient_GameOverlayActivated" while
  * the Steam overlay is open; builtin xinput and dinput test this counter with a relaxed atomic load
@@ -1152,33 +1159,31 @@ static inline __attribute__((always_inline)) void overlay_sync(const tt_object *
 void tt_named_register(tt_object *o)
 {
     if (!o || !o->name) return;
-    pthread_mutex_lock(&named_lock);
+    tt::ScopedWrLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
     if (added && is_steam_overlay_event(o)) {
         __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
         overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
     }
-    pthread_mutex_unlock(&named_lock);
 }
 static void named_unregister(tt_object *o)
 {
-    pthread_mutex_lock(&named_lock);
+    tt::ScopedWrLock l(named_lock);
     auto it = named_index.find(o->name);
     if (it != named_index.end() && it->second == o) named_index.erase(it);
     if (o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED)) {
         __atomic_store_n(&steam_overlay_ev, NULL, __ATOMIC_RELEASE);
         overlay_set(false);
     }
-    pthread_mutex_unlock(&named_lock);
 }
-/* A named object's handle count drops to 0 under named_lock, together with its name: a named_find that reserves a
- * handle (n -> n + 1 under the same lock) either comes first, and this is not the last handle, or finds no name
- * (bug: an OpenEvent racing the last CloseHandle got a handle to an object already out of the namespace).
+/* A named object's handle count drops to 0 under named_lock (write-locked), together with its name: a named_find
+ * that reserves a handle (n -> n + 1 under the shared read lock) either comes first, and this is not the last handle,
+ * or finds no name (bug: an OpenEvent racing the last CloseHandle got a handle to an object already out of the namespace).
  * true: the last handle */
 static bool handle_count_dec(tt_object *o)
 {
     if (!o->name) return __atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0;
-    tt::ScopedLock l(named_lock);
+    tt::ScopedWrLock l(named_lock);
     if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL)) return false;
     if (!tt_object_is_permanent(o)) {
         auto it = named_index.find(o->name);
@@ -1192,7 +1197,7 @@ static tt_object *named_find(const char *name, int type, int reserve = 0, bool i
 {
     if (!name) return NULL;
     tt_object *r = NULL;
-    pthread_mutex_lock(&named_lock);
+    tt::ScopedRdLock l(named_lock);
     auto it = named_index.find(name);
     if (it != named_index.end() && (!type || it->second->type == type)) {
         tt_object *o = it->second;
@@ -1203,13 +1208,12 @@ static tt_object *named_find(const char *name, int type, int reserve = 0, bool i
             r = o;
         }
     }
-    pthread_mutex_unlock(&named_lock);
     return r;
 }
 tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
 void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 {
-    pthread_mutex_lock(&named_lock);
+    tt::ScopedRdLock l(named_lock);
     out.reserve(named_index.size());
     for (const auto &kv : named_index) {
         tt_object *o = kv.second;
@@ -1218,11 +1222,10 @@ void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
                              o->type == TT_OBJ_CUSTOM ? o->u.custom.kind
                                                       : (o->type == TT_OBJ_TIMER && o->u.timer.is_ir_timer ? 1 : 0));
     }
-    pthread_mutex_unlock(&named_lock);
 }
 tt_object *tt_named_insert(tt_object *o)
 {
-    tt::ScopedLock l(named_lock);
+    tt::ScopedWrLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);
     if (added) {
         if (is_steam_overlay_event(o)) {
@@ -4175,6 +4178,7 @@ struct tt_wcp {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     int refs = 1;
     uint32_t state = WCP_IDLE;
+    uint32_t firing_waiters = 0;
     tt_object *owner_obj = nullptr;
     bool (*last_close_cb)(tt_object *) = nullptr;
     tt_object *target = nullptr;
@@ -4228,15 +4232,16 @@ static WINAPI __attribute__((noinline, cold)) void flush_wcp_list(void)
         w->target = nullptr;
         if (in_ring) {
             w->queued_tag = tag;
-            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_SEQ_CST);
             iocp = nullptr;   /* ownership stays in w->iocp */
         } else {
             w->iocp = nullptr;
             w->queued_tag = 0;
-            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_SEQ_CST);
         }
         pthread_mutex_unlock(&w->lock);
-        tt_futex_wake(&w->state, INT32_MAX);
+        if (__builtin_expect(__atomic_load_n(&w->firing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+            tt_futex_wake(&w->state, INT32_MAX);
         if (target) tt_object_release(target);
         if (iocp) tt_object_release(iocp);
         wcp_release(w);   /* drop wait-list / deferred-delivery ref */
@@ -4248,8 +4253,11 @@ static NTSTATUS wcp_cancel_impl(tt_wcp *w, bool remove_signaled, bool closing)
         pthread_mutex_lock(&w->lock);
         uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
         if (st == WCP_FIRING) {
+            __atomic_add_fetch(&w->firing_waiters, 1, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&w->lock);
-            tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
+            if (__atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING)
+                tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
+            __atomic_sub_fetch(&w->firing_waiters, 1, __ATOMIC_RELAXED);
             continue;
         }
         if (st == WCP_IDLE) {
@@ -4368,8 +4376,11 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         pthread_mutex_lock(&w->lock);
         uint32_t st = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
         if (st == WCP_FIRING) {
+            __atomic_add_fetch(&w->firing_waiters, 1, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&w->lock);
-            tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
+            if (__atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == (uint32_t)WCP_FIRING)
+                tt_futex_wait(&w->state, (uint32_t)WCP_FIRING, NULL);
+            __atomic_sub_fetch(&w->firing_waiters, 1, __ATOMIC_RELAXED);
             continue;
         }
         if (st == WCP_WAITING || st == WCP_CANCELLING) {
@@ -4438,15 +4449,16 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
         pthread_mutex_lock(&w->lock);
         if (in_ring) {
             w->queued_tag = tag;
-            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_SEQ_CST);
         } else {
             drop_iocp = w->iocp;
             w->iocp = nullptr;
             w->queued_tag = 0;
-            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_SEQ_CST);
         }
         pthread_mutex_unlock(&w->lock);
-        tt_futex_wake(&w->state, INT32_MAX);
+        if (__builtin_expect(__atomic_load_n(&w->firing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
+            tt_futex_wake(&w->state, INT32_MAX);
         if (drop_iocp) tt_object_release(drop_iocp);
         *already_signaled = true;
         return 0;

@@ -19,6 +19,7 @@
  *    descriptions and palettes complete the API.
  */
 #include "gdi.h"
+#include "util/fd_io.h"
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -1189,23 +1190,17 @@ bool write_file(const std::u16string &file, const bytes &d)
     if (file.empty()) return true;
     tt::U8 u((const WCHAR *)file.c_str());
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "wbe") : nullptr;
+    bool ok = p && tt_write_regular_file(p, d.data(), d.size());
     free(p);
-    if (!f) return false;
-    bool ok = fwrite(d.data(), 1, d.size(), f) == d.size();
-    return fclose(f) == 0 && ok;
+    return ok;
 }
 bool read_file(const WCHAR *file, bytes *out)
 {
     tt::U8 u(file);
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "rbe") : nullptr;
+    bool ok = p && tt_read_regular_file(p, *out, 64u << 20);
     free(p);
-    if (!f) return false;
-    std::vector<uint8_t> buf(65536); size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) out->insert(out->end(), buf.data(), buf.data() + n);
-    fclose(f);
-    return true;
+    return ok;
 }
 HGDIOBJ add_mf(int type, bytes d, HANDLE fh = (HANDLE)(intptr_t)-1)
 {
