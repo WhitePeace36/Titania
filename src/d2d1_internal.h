@@ -647,6 +647,17 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     struct Device *idev = nullptr;   /* Direct2D's device on it, shared by all those targets (not a reference) */
     std::vector<tt::IUnknown *> effect_props;   /* what GetEffectProperties returned */
     void *custom_effects = nullptr;  /* registered custom effects (src/d2d1_effect.cpp) */
+    /* FLock levels the lock's owner holds, and the font faces of emptied glyph atlases (application objects): those are
+     * released once the outermost FLock has unlocked (FLockHold) */
+    uint32_t flock_depth = 0;
+    std::vector<tt::IUnknown *> dropped_faces;
+    __attribute__((noinline, cold)) void unlock_release_faces()
+    {
+        std::vector<tt::IUnknown *> v;
+        v.swap(dropped_faces);
+        pthread_mutex_unlock(&lock);
+        for (tt::IUnknown *p : v) p->Release();
+    }
     explicit Factory(bool multi) : mt(multi)
     {
         pthread_mutexattr_t a;
@@ -655,7 +666,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
         pthread_mutex_init(&lock, &a);
         pthread_mutexattr_destroy(&a);
     }
-    ~Factory() { custom_effects_destroy(custom_effects); for (tt::IUnknown *p : effect_props) d3d::release(p); d3d::release(d3d); pthread_mutex_destroy(&lock); }
+    ~Factory() { custom_effects_destroy(custom_effects); for (tt::IUnknown *p : effect_props) d3d::release(p); for (tt::IUnknown *p : dropped_faces) p->Release(); d3d::release(d3d); pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
@@ -709,14 +720,19 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
 struct FLockHold {
     Factory *f;
-    explicit FLockHold(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr) { if (f) pthread_mutex_lock(&f->lock); }
-    ~FLockHold() { if (f) pthread_mutex_unlock(&f->lock); }
+    explicit FLockHold(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr) { if (f) { pthread_mutex_lock(&f->lock); f->flock_depth++; } }
+    ~FLockHold()
+    {
+        if (!f) return;
+        if (!--f->flock_depth && !f->dropped_faces.empty()) f->unlock_release_faces();
+        else pthread_mutex_unlock(&f->lock);
+    }
 };
 struct FLock {
     FLockHold hold;
     tt_unwind_entry on_unwind;
     __attribute__((always_inline)) explicit FLock(Factory *f_)
-        : hold(f_), on_unwind(hold.f, [](void *p) { if (p) pthread_mutex_unlock(&((Factory *)p)->lock); }) {}
+        : hold(f_), on_unwind(hold.f, [](void *p) { if (p) { ((Factory *)p)->flock_depth--; pthread_mutex_unlock(&((Factory *)p)->lock); } }) {}
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };
@@ -731,12 +747,14 @@ struct FUnlock {
         for (unsigned i = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)); i--;)
             if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; at = (int)i; break; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        f->flock_depth--;
         pthread_mutex_unlock(&f->lock);
     }
     ~FUnlock()
     {
         if (!f) return;
         pthread_mutex_lock(&f->lock);
+        f->flock_depth++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (at >= 0) tt_unwind_locks.e[at].obj = f;
     }
@@ -871,7 +889,6 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     int shelf_x = 0, shelf_y = 0, shelf_h = 0;
     std::unordered_map<GlyphKey, GlyphSlot, BytesHash<GlyphKey>> glyph_slots;
     std::vector<tt::IUnknown *> faces;   /* the font faces the atlas keys point to (kept alive) */
-    std::vector<tt::IUnknown *> dropped; /* faces of an emptied atlas: released after the factory lock (GlyphLock) */
     std::vector<float> ginst;            /* glyph instances being queued */
     /* geometry masks (LRU by bytes) */
     std::unordered_map<MaskKey, MaskSlot, BytesHash<MaskKey>> masks;
@@ -896,7 +913,8 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     void atlas_reset()
     {
         glyph_slots.clear();
-        dropped.insert(dropped.end(), faces.begin(), faces.end());
+        if (factory->mt && factory->flock_depth) factory->dropped_faces.insert(factory->dropped_faces.end(), faces.begin(), faces.end());
+        else for (tt::IUnknown *f : faces) f->Release();
         faces.clear();
         shelf_x = shelf_y = shelf_h = 0;
     }
@@ -915,15 +933,10 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         Factory *f = factory;
         f->AddRef();
         ULONG r;
-        std::vector<tt::IUnknown *> drop;   /* the font faces: application objects, released after the lock */
         {
             FLock l(f);
-            /* the last reference (nobody else can AddRef but Factory::shared_device, under this lock) */
-            if (tt::Com<Device, ID2D1Device7>::AddRef() == 2) { atlas_reset(); drop.swap(dropped); }
-            tt::Com<Device, ID2D1Device7>::Release();
             r = tt::Com<Device, ID2D1Device7>::Release();
         }
-        for (tt::IUnknown *face : drop) face->Release();
         f->Release();
         return r;
     }
@@ -938,7 +951,6 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
         drop_cmds();
         atlas_reset();
-        for (tt::IUnknown *face : dropped) face->Release();
         masks_trim(0);
         for (void *p : { atlas_srv, atlas, gbuf_srv, gbuf }) d3d::release(p);
         d3d::release(ctx1); d3d::release(ctx); d3d::release(dev);

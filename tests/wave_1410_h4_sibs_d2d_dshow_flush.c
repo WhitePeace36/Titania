@@ -5,9 +5,11 @@
  *   2. d2d1 FUnlock (d2d1_internal.h): a fault unwinding out of application code called under FUnlock
  *      (IWICBitmap::Lock in a WIC target's BeginDraw) keeps the caller's ID2D1Multithread::Enter() hold.
  *   3. d2d1 glyph atlas (Device::atlas_reset, Device::Release): the font faces an emptied atlas or the device's last
- *      Release drop are released with the factory lock free.
+ *      Release drop are released with the factory lock free, also when a command list replays the glyphs inside
+ *      DrawImage (nested FLock: released when the outermost one ends).
  *   4. d2d1 EffectCycleGuard (d2d1_effect.cpp): 70 faults in a custom effect's PrepareForRender during
- *      GetImageLocalBounds leave no cycle entry behind (no D2DERR_CYCLIC_GRAPH afterwards).
+ *      GetImageLocalBounds, and a fault in the leaf of a 10-deep custom effect chain (deeper than the 8 unwind
+ *      entries), leave no cycle entry behind (no D2DERR_CYCLIC_GRAPH afterwards).
  *   5. esent JetCompact / JetUpgradeDatabase right after JetDetachDatabase read and write the durable file.
  *   6. rsaenh key container (crypto_capi_rsa.inc) and msi database (msi_db.cpp) saved from concurrent threads:
  *      never a torn file, no fixed-name temp files left.
@@ -152,6 +154,10 @@ static void test_crypt32_commit(void)
 }
 
 /* ================================================================== 2-4. d2d1 */
+typedef HRESULT (WINAPI *pCreateCmdList_t)(void *, void **);
+typedef void (WINAPI *pSetTarget_t)(void *, void *);
+typedef void (WINAPI *pGetTarget_t)(void *, void **);
+typedef void (WINAPI *pDrawImage_t)(void *, void *, const D2D1_POINT_2F *, const D2D1_RECT_F *, UINT32, UINT32);
 typedef HRESULT (WINAPI *pD2D1CreateFactory_t)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS *, void **);
 static const GUID kIID_ID2D1Factory = { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
 static const GUID kIID_ID2D1Factory1 = { 0xbb12d362, 0xdaee, 0x4b9a, { 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f } };
@@ -399,6 +405,38 @@ static void test_d2d1_atlas_off_lock(void)
             hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
             CHECK(SUCCEEDED(hr), "EndDraw hr=0x%08lx", (unsigned long)hr);
             if (n >= 400) CHECK(g_pf_releases > 0, "the glyph atlas was never emptied (%u glyphs)", n);
+            /* the same glyphs recorded into a command list and replayed by DrawImage: the atlas is emptied under
+             * the nested FLock of the replayed DrawGlyphRun */
+            void *dc = NULL, *list = NULL, *target = NULL;
+            if (SUCCEEDED(ID2D1RenderTarget_QueryInterface(rt, &kIID_ID2D1DeviceContext, &dc)) && dc) {
+                void **dvt = *(void ***)dc;
+                int rt_base = (int)(sizeof(ID2D1RenderTargetVtbl) / sizeof(void *));
+                ((pGetTarget_t)dvt[rt_base + 18])(dc, &target);
+                hr = ((pCreateCmdList_t)dvt[rt_base + 10])(dc, &list);
+                CHECK(SUCCEEDED(hr) && list && target, "CreateCommandList hr=0x%08lx", (unsigned long)hr);
+                if (list && target) {
+                    ((pSetTarget_t)dvt[rt_base + 17])(dc, list);
+                    ID2D1RenderTarget_BeginDraw(rt);
+                    for (UINT32 at = 0; at < n; at += 100) {
+                        DWRITE_GLYPH_RUN run = { &pf.iface, 170.0f, n - at < 100 ? n - at : 100, idx + at, adv + at, NULL, FALSE, 0 };
+                        D2D1_POINT_2F o = { 20, 200 };
+                        ID2D1RenderTarget_DrawGlyphRun(rt, o, &run, (ID2D1Brush *)br, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                    CHECK(SUCCEEDED(ID2D1RenderTarget_EndDraw(rt, NULL, NULL)), "record EndDraw");
+                    typedef HRESULT (WINAPI *pClose_t)(void *);
+                    CHECK(SUCCEEDED(((pClose_t)(*(void ***)list)[5])(list)), "ID2D1CommandList::Close");
+                    ((pSetTarget_t)dvt[rt_base + 17])(dc, target);
+                    LONG before = g_pf_releases;
+                    ID2D1RenderTarget_BeginDraw(rt);
+                    ((pDrawImage_t)dvt[rt_base + 26])(dc, list, NULL, NULL, 1 /* LINEAR */, 0 /* SOURCE_OVER */);
+                    hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                    CHECK(SUCCEEDED(hr), "replay EndDraw hr=0x%08lx", (unsigned long)hr);
+                    if (n >= 400) CHECK(g_pf_releases > before, "the replay never emptied the glyph atlas");
+                }
+                if (list) IUnknown_Release((IUnknown *)list);
+                if (target) IUnknown_Release((IUnknown *)target);
+                IUnknown_Release((IUnknown *)dc);
+            }
             ID2D1SolidColorBrush_Release(br);
         }
         ID2D1RenderTarget_Release(rt);   /* the device's last reference: its atlas faces go too */
@@ -415,9 +453,10 @@ static void test_d2d1_atlas_off_lock(void)
 }
 
 /* a custom effect whose PrepareForRender faults on request */
-typedef struct { void **vtbl; LONG refs; } FxImpl;
-static volatile LONG g_fx_fault;
+typedef struct { void **vtbl; LONG refs; LONG idx; int chain; } FxImpl;
+static volatile LONG g_fx_fault, g_fx_created, g_fx_leaf = -1;
 static const GUID kCLSID_FX1410 = { 0x14100001, 0x1410, 0x4410, { 0x84, 0x10, 0x14, 0x10, 0x14, 0x10, 0x14, 0x10 } };
+static const GUID kCLSID_FX1410_CHAIN = { 0x14100002, 0x1410, 0x4410, { 0x84, 0x10, 0x14, 0x10, 0x14, 0x10, 0x14, 0x10 } };
 static HRESULT WINAPI fx_qi(FxImpl *self, const GUID *iid, void **out)
 {
     static const GUID IID_Impl_ = { 0xa248fd3f, 0x3e6c, 0x4e63, { 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9 } };
@@ -432,11 +471,16 @@ static ULONG WINAPI fx_release(FxImpl *self)
     if (!r) free(self);
     return (ULONG)r;
 }
-static HRESULT WINAPI fx_init(FxImpl *s, void *ctx, void *g) { (void)s; (void)ctx; (void)g; return S_OK; }
+static HRESULT WINAPI fx_init(FxImpl *s, void *ctx, void *g)
+{
+    (void)ctx;
+    typedef HRESULT (WINAPI *pPass_t)(void *, UINT32);
+    return s->chain ? ((pPass_t)(*(void ***)g)[11])(g, 0) : S_OK;   /* ID2D1TransformGraph::SetPassthroughGraph(0) */
+}
 static HRESULT WINAPI fx_prep(FxImpl *s, UINT32 t)
 {
-    (void)s; (void)t;
-    if (InterlockedExchange(&g_fx_fault, 0)) *g_null = 1;
+    (void)t;
+    if ((g_fx_leaf < 0 || s->idx == g_fx_leaf) && InterlockedExchange(&g_fx_fault, 0)) *g_null = 1;
     return S_OK;
 }
 static HRESULT WINAPI fx_setg(FxImpl *s, void *g) { (void)s; (void)g; return S_OK; }
@@ -447,8 +491,16 @@ static HRESULT WINAPI fx_factory(void **out)
     if (!p) return E_OUTOFMEMORY;
     p->vtbl = fx_vtbl;
     p->refs = 1;
+    p->idx = InterlockedIncrement(&g_fx_created) - 1;
+    p->chain = 0;
     *out = p;
     return S_OK;
+}
+static HRESULT WINAPI fx_chain_factory(void **out)
+{
+    HRESULT hr = fx_factory(out);
+    if (SUCCEEDED(hr)) ((FxImpl *)*out)->chain = 1;
+    return hr;
 }
 
 static void test_d2d1_effect_cycle_guard(void)
@@ -508,6 +560,57 @@ static void test_d2d1_effect_cycle_guard(void)
             if (fx) IUnknown_Release((IUnknown *)fx);
             ((pUnreg)fvt[24])(fac1, &kCLSID_FX1410);
         }
+        /* a 10-deep chain of pass-through custom effects over a bitmap, the leaf faulting: more guards than unwind entries */
+        static const WCHAR xml1[] = L"<?xml version='1.0'?><Effect>"
+                                    L"<Property name='DisplayName' type='string' value='FX1410C'/>"
+                                    L"<Property name='Author' type='string' value='TT'/>"
+                                    L"<Property name='Category' type='string' value='Test'/>"
+                                    L"<Property name='Description' type='string' value='Test'/>"
+                                    L"<Inputs><Input name='Source'/></Inputs></Effect>";
+        hr = ((pRegStr)fvt[23])(fac1, &kCLSID_FX1410_CHAIN, xml1, NULL, 0, (void *)fx_chain_factory);
+        CHECK(SUCCEEDED(hr), "RegisterEffectFromString(chain) hr=0x%08lx", (unsigned long)hr);
+        BOOL chain_reg = SUCCEEDED(hr);
+        ID2D1Bitmap *bmp = NULL;
+        D2D1_SIZE_U sz = { 8, 8 };
+        D2D1_BITMAP_PROPERTIES bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96 };
+        if (SUCCEEDED(hr) && SUCCEEDED(ID2D1RenderTarget_CreateBitmap(rt, sz, NULL, 0, &bp, &bmp)) && bmp) {
+            enum { DEPTH = 10 };
+            void *chain[DEPTH] = { 0 }, *out[DEPTH] = { 0 };
+            typedef void (WINAPI *pSetInput_t)(void *, UINT32, void *, BOOL);
+            int made = 0;
+            for (int i = 0; i < DEPTH; i++, made++) {
+                if (FAILED(((pCreateFx)dvt[rt_base + 6])(dc, &kCLSID_FX1410_CHAIN, &chain[i])) || !chain[i]) break;
+                ((pGetOut)(*(void ***)chain[i])[18])(chain[i], &out[i]);
+            }
+            CHECK(made == DEPTH, "created %d of %d chain effects", made, DEPTH);
+            if (made == DEPTH) {
+                for (int i = 0; i < DEPTH; i++)
+                    ((pSetInput_t)(*(void ***)chain[i])[14])(chain[i], 0, i + 1 < DEPTH ? out[i + 1] : (void *)bmp, TRUE);
+                pBounds bounds = (pBounds)dvt[rt_base + 13];
+                D2D1_RECT_F r;
+                hr = bounds(dc, out[0], &r);
+                CHECK(hr == S_OK, "bounds of the 10-deep chain hr=0x%08lx", (unsigned long)hr);
+                g_fx_leaf = g_fx_created - 1;   /* the last one made: chain[DEPTH - 1] */
+                int faulted = 0;
+                g_veh_tid = GetCurrentThreadId();
+                g_fx_fault = 1;
+                g_veh_armed = 1;
+                if (setjmp(g_veh_jmp) == 0) (void)bounds(dc, out[0], &r);
+                else faulted = 1;
+                g_veh_armed = 0;
+                g_fx_fault = 0;
+                g_fx_leaf = -1;
+                CHECK(faulted, "the chain's leaf did not fault");
+                hr = bounds(dc, out[0], &r);
+                CHECK(hr == S_OK, "bounds after a fault 10 guards deep hr=0x%08lx (guards past the unwind entries stuck)", (unsigned long)hr);
+            }
+            for (int i = 0; i < DEPTH; i++) {
+                if (out[i]) IUnknown_Release((IUnknown *)out[i]);
+                if (chain[i]) IUnknown_Release((IUnknown *)chain[i]);
+            }
+            ID2D1Bitmap_Release(bmp);
+        }
+        if (chain_reg) ((pUnreg)fvt[24])(fac1, &kCLSID_FX1410_CHAIN);
     }
     if (dc) IUnknown_Release((IUnknown *)dc);
     if (fac1) IUnknown_Release((IUnknown *)fac1);
