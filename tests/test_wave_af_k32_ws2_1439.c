@@ -38,7 +38,23 @@ typedef struct {
     ULONG_PTR InheritedFromUniqueProcessId;
 } MY_PBI;
 
+typedef struct {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+} MY_UNICODE_STRING;
+
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    MY_UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+} MY_OBJECT_ATTRIBUTES;
+
 typedef LONG (WINAPI *fn_NtQueryInformationProcess)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef LONG (WINAPI *fn_NtCreateJobObject)(HANDLE *, ACCESS_MASK, MY_OBJECT_ATTRIBUTES *);
 typedef int (WINAPI *fn_CompareStringEx)(LPCWSTR, DWORD, LPCWCH, int, LPCWCH, int, void *, void *, LPARAM);
 typedef int (WINAPI *fn_LCMapStringEx)(LPCWSTR, DWORD, LPCWSTR, int, LPWSTR, int, void *, void *, LPARAM);
 
@@ -114,7 +130,7 @@ static void test_heap_layout(void)
 }
 
 /* ---- Case 2: Cross-process IOCP relay on duplicated overlapped pipe handles ---- */
-static int child_pipe_exit(DWORD parent_pid, HANDLE parent_pipe, int mode)
+static int child_pipe_exit(DWORD parent_pid, HANDLE parent_pipe, int mode, const char *ready_name, const char *done_name)
 {
     HANDLE parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, parent_pid);
     if (!parent) return 10;
@@ -134,10 +150,17 @@ static int child_pipe_exit(DWORD parent_pid, HANDLE parent_pipe, int mode)
         /* Exit immediately without closing pipe so kernel EOF triggers STATUS_CANCELLED on parent IOCP. */
         ExitProcess(0);
     } else {
-        if (!r) {
-            if (GetLastError() != ERROR_IO_PENDING) return 13;
-            if (WaitForSingleObject(ov.hEvent, 5000) != WAIT_OBJECT_0) return 14;
-        }
+        /* Must pend asynchronously with ov.hEvent != NULL, then stay alive until parent dequeues GQCS. */
+        if (r || GetLastError() != ERROR_IO_PENDING) return 13;
+        HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ready_name);
+        HANDLE done = OpenEventA(SYNCHRONIZE, FALSE, done_name);
+        if (!ready || !done) return 14;
+        SetEvent(ready);
+        if (WaitForSingleObject(ov.hEvent, 5000) != WAIT_OBJECT_0) return 15;
+        if (memcmp(buf, "ABCD", 4) != 0) return 16;
+        if (WaitForSingleObject(done, 5000) != WAIT_OBJECT_0) return 17;
+        CloseHandle(ready);
+        CloseHandle(done);
         CloseHandle(ov.hEvent);
         CloseHandle(pipe);
         return 0;
@@ -147,8 +170,12 @@ static int child_pipe_exit(DWORD parent_pid, HANDLE parent_pipe, int mode)
 static void test_pipe_xproc_iocp(const char *self)
 {
     for (int mode = 0; mode < 2; mode++) {
-        char pname[128];
+        char pname[128], rname[128], dname[128];
         snprintf(pname, sizeof pname, "\\\\.\\pipe\\wave_af_rioc_%lu_%d", GetCurrentProcessId(), mode);
+        snprintf(rname, sizeof rname, "wave_af_rioc_rdy_%lu_%d", GetCurrentProcessId(), mode);
+        snprintf(dname, sizeof dname, "wave_af_rioc_done_%lu_%d", GetCurrentProcessId(), mode);
+        HANDLE ready_ev = mode == 1 ? CreateEventA(NULL, TRUE, FALSE, rname) : NULL;
+        HANDLE done_ev = mode == 1 ? CreateEventA(NULL, TRUE, FALSE, dname) : NULL;
         HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                                       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                                       1, 4096, 4096, 1000, NULL);
@@ -160,8 +187,8 @@ static void test_pipe_xproc_iocp(const char *self)
         CHECK(port != NULL, "CreateIoCompletionPort mode=%d err=%lu", mode, GetLastError());
 
         char cmd[512];
-        snprintf(cmd, sizeof cmd, "\"%s\" --child-pipe-exit %lx %p %d",
-                 self, (unsigned long)GetCurrentProcessId(), cli, mode);
+        snprintf(cmd, sizeof cmd, "\"%s\" --child-pipe-exit %lx %p %d %s %s",
+                 self, (unsigned long)GetCurrentProcessId(), cli, mode, rname, dname);
         STARTUPINFOA si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof si);
@@ -170,7 +197,8 @@ static void test_pipe_xproc_iocp(const char *self)
         CHECK(ok, "CreateProcess pipe child mode=%d err=%lu", mode, GetLastError());
         if (ok) {
             if (mode == 1) {
-                Sleep(80);
+                /* Wait until child's ReadFile(&ov) with ov.hEvent != NULL has returned ERROR_IO_PENDING. */
+                CHECK(WaitForSingleObject(ready_ev, 5000) == WAIT_OBJECT_0, "mode 1 ready timeout");
                 DWORD wr = 0;
                 OVERLAPPED wov;
                 memset(&wov, 0, sizeof wov);
@@ -178,28 +206,40 @@ static void test_pipe_xproc_iocp(const char *self)
                 if (!WriteFile(srv, "ABCD", 4, &wr, &wov) && GetLastError() == ERROR_IO_PENDING)
                     GetOverlappedResult(srv, &wov, &wr, TRUE);
                 CloseHandle(wov.hEvent);
-            }
-            CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "pipe child mode=%d timeout", mode);
-            DWORD ec = 99;
-            GetExitCodeProcess(pi.hProcess, &ec);
-            CHECK(ec == 0, "pipe child mode=%d ec=%lu", mode, ec);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
 
-            DWORD bytes = 0xdeadbeef;
-            ULONG_PTR key = 0xdeadbeef;
-            OVERLAPPED *ovp = NULL;
-            SetLastError(0);
-            BOOL gq = GetQueuedCompletionStatus(port, &bytes, &key, &ovp, 3000);
-            if (mode == 0) {
+                /* Dequeue completion while child is STILL ALIVE (proves real async relay, not exit-EOF). */
+                DWORD bytes = 0xdeadbeef;
+                ULONG_PTR key = 0xdeadbeef;
+                OVERLAPPED *ovp = NULL;
+                SetLastError(0);
+                BOOL gq = GetQueuedCompletionStatus(port, &bytes, &key, &ovp, 3000);
+                CHECK(gq, "mode 1 live async GQCS failed err=%lu", GetLastError());
+                CHECK(bytes == 4 && key == 0x1234 && ovp != NULL, "mode 1 bytes=%lu key=%Ix ov=%p", bytes, key, ovp);
+                SetEvent(done_ev);
+                CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "pipe child mode 1 exit timeout");
+                DWORD ec = 99;
+                GetExitCodeProcess(pi.hProcess, &ec);
+                CHECK(ec == 0, "pipe child mode 1 ec=%lu", ec);
+            } else {
+                CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "pipe child mode 0 timeout");
+                DWORD ec = 99;
+                GetExitCodeProcess(pi.hProcess, &ec);
+                CHECK(ec == 0, "pipe child mode 0 ec=%lu", ec);
+
+                DWORD bytes = 0xdeadbeef;
+                ULONG_PTR key = 0xdeadbeef;
+                OVERLAPPED *ovp = NULL;
+                SetLastError(0);
+                BOOL gq = GetQueuedCompletionStatus(port, &bytes, &key, &ovp, 3000);
                 CHECK(!gq, "mode 0 GQCS should fail with ABORTED");
                 CHECK(GetLastError() == ERROR_OPERATION_ABORTED, "mode 0 err=%lu exp 995", GetLastError());
                 CHECK(bytes == 0 && key == 0x1234 && ovp != NULL, "mode 0 bytes=%lu key=%Ix ov=%p", bytes, key, ovp);
-            } else {
-                CHECK(gq, "mode 1 GQCS failed err=%lu", GetLastError());
-                CHECK(bytes == 4 && key == 0x1234 && ovp != NULL, "mode 1 bytes=%lu key=%Ix ov=%p", bytes, key, ovp);
             }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
         }
+        if (ready_ev) CloseHandle(ready_ev);
+        if (done_ev) CloseHandle(done_ev);
         CloseHandle(port);
         CloseHandle(srv);
     }
@@ -312,7 +352,7 @@ typedef struct {
     DWORD magic;
 } parent_msg;
 
-static int child_parent_attr(const char *self, int level, HANDLE read_pipe)
+static int child_parent_attr(const char *self, int level, HANDLE read_pipe, HANDLE noinh_ev)
 {
     fn_NtQueryInformationProcess pNtQIP = (fn_NtQueryInformationProcess)
         GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
@@ -327,6 +367,9 @@ static int child_parent_attr(const char *self, int level, HANDLE read_pipe)
         if (!ReadFile(read_pipe, &msg, sizeof msg, &got, NULL) || got != sizeof msg) return 21;
         if (msg.magic != 0xCAFEBABEu) return 22;
         if (ppid != msg.pid0) return 23;
+        /* Non-inheritable handle from spoofed parent must NOT have been inherited. */
+        SetLastError(0);
+        if (WaitForSingleObject(noinh_ev, 0) != WAIT_FAILED || GetLastError() != ERROR_INVALID_HANDLE) return 29;
         return 0;
     }
 
@@ -351,7 +394,7 @@ static int child_parent_attr(const char *self, int level, HANDLE read_pipe)
     si.lpAttributeList = al;
 
     char cmd[512];
-    snprintf(cmd, sizeof cmd, "\"%s\" --child-parent 2 %p", self, read_pipe);
+    snprintf(cmd, sizeof cmd, "\"%s\" --child-parent 2 %p %p", self, read_pipe, noinh_ev);
     PROCESS_INFORMATION pi;
     BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                              NULL, NULL, &si.StartupInfo, &pi);
@@ -372,12 +415,14 @@ static void test_parent_process_inherit(const char *self)
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE rp = NULL, wp = NULL;
     CHECK(CreatePipe(&rp, &wp, &sa, 0), "CreatePipe err=%lu", GetLastError());
+    HANDLE noinh_ev = CreateEventA(NULL, TRUE, TRUE, NULL);
+    CHECK(noinh_ev != NULL, "CreateEventA non-inheritable err=%lu", GetLastError());
     parent_msg msg = { GetCurrentProcessId(), 0xCAFEBABEu };
     DWORD wr = 0;
     CHECK(WriteFile(wp, &msg, sizeof msg, &wr, NULL) && wr == sizeof msg, "WriteFile pipe failed");
 
     char cmd[512];
-    snprintf(cmd, sizeof cmd, "\"%s\" --child-parent 1 %p", self, rp);
+    snprintf(cmd, sizeof cmd, "\"%s\" --child-parent 1 %p %p", self, rp, noinh_ev);
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
@@ -392,6 +437,7 @@ static void test_parent_process_inherit(const char *self)
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
+    CloseHandle(noinh_ev);
     CloseHandle(rp);
     CloseHandle(wp);
 }
@@ -401,6 +447,33 @@ static int child_nested_jobs(const char *self, const char *jname0, const char *j
 {
     const char *mine = idx == 0 ? jname0 : jname1;
     const char *other = idx == 0 ? jname1 : jname0;
+    if (idx == 0) {
+        /* Cross-process NtCreateJobObject without OBJ_OPENIF must fail with STATUS_OBJECT_NAME_COLLISION
+         * BEFORE opening locally (and must not publish a half-initialized object into the local table). */
+        fn_NtCreateJobObject pNtCreateJob = (fn_NtCreateJobObject)
+            GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateJobObject");
+        if (!pNtCreateJob) return 29;
+        DWORD sid = 1;
+        ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+        char ntpath[160];
+        snprintf(ntpath, sizeof ntpath, "\\Sessions\\%lu\\BaseNamedObjects\\%s", (unsigned long)sid, mine);
+        WCHAR wname[160];
+        int wlen = MultiByteToWideChar(CP_ACP, 0, ntpath, -1, wname, 160);
+        if (wlen <= 1) return 29;
+        MY_UNICODE_STRING us;
+        us.Length = (USHORT)((wlen - 1) * sizeof(WCHAR));
+        us.MaximumLength = (USHORT)(wlen * sizeof(WCHAR));
+        us.Buffer = wname;
+        MY_OBJECT_ATTRIBUTES oa = { sizeof oa, NULL, &us, 0 /* !OBJ_OPENIF */, NULL, NULL };
+        HANDLE col = (HANDLE)(UINT_PTR)0xdeadbeef;
+        LONG st = pNtCreateJob(&col, JOB_OBJECT_ALL_ACCESS, &oa);
+        if (st != (LONG)0xC0000035L) return 62;
+        /* CreateJobObjectA (OBJ_OPENIF) on the parent-created job must return ERROR_ALREADY_EXISTS. */
+        SetLastError(0);
+        HANDLE dup_j = CreateJobObjectA(NULL, mine);
+        if (!dup_j || GetLastError() != ERROR_ALREADY_EXISTS) return 63;
+        CloseHandle(dup_j);
+    }
     DWORD acc = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_SET_ATTRIBUTES | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
     HANDLE job = OpenJobObjectA(acc, FALSE, mine);
     HANDLE job_other = OpenJobObjectA(acc, FALSE, other);
@@ -547,17 +620,18 @@ static void test_nls_collation(void)
 
 int main(int argc, char **argv)
 {
-    if (argc >= 5 && strcmp(argv[1], "--child-pipe-exit") == 0) {
+    if (argc >= 7 && strcmp(argv[1], "--child-pipe-exit") == 0) {
         DWORD pid = (DWORD)strtoul(argv[2], NULL, 16);
         HANDLE ph = (HANDLE)(UINT_PTR)strtoull(argv[3], NULL, 16);
-        return child_pipe_exit(pid, ph, atoi(argv[4]));
+        return child_pipe_exit(pid, ph, atoi(argv[4]), argv[5], argv[6]);
     }
     if (argc >= 3 && strcmp(argv[1], "--child-dbg") == 0) {
         return child_dbg_mode(atoi(argv[2]));
     }
-    if (argc >= 4 && strcmp(argv[1], "--child-parent") == 0) {
+    if (argc >= 5 && strcmp(argv[1], "--child-parent") == 0) {
         HANDLE rp = (HANDLE)(UINT_PTR)strtoull(argv[3], NULL, 16);
-        return child_parent_attr(argv[0], atoi(argv[2]), rp);
+        HANDLE ev = (HANDLE)(UINT_PTR)strtoull(argv[4], NULL, 16);
+        return child_parent_attr(argv[0], atoi(argv[2]), rp, ev);
     }
     if (argc >= 5 && strcmp(argv[1], "--child-jobs") == 0) {
         return child_nested_jobs(argv[0], argv[2], argv[3], atoi(argv[4]));

@@ -970,7 +970,7 @@ static inline xheap *xh_chunk_heap(const void *p)
     return xheap_lookup((HANDLE)(uintptr_t)hw);
 #endif
 }
-static inline bool xh_match_live(const void *p, size_t w, xheap **out_h = NULL)
+static WINAPI __attribute__((noinline, cold)) bool xh_match_live(const void *p, size_t w, xheap **out_h = NULL)
 {
 #ifdef __x86_64__
     if (((uintptr_t)p & 15) != 0) return false;
@@ -2099,8 +2099,11 @@ static WINAPI __attribute__((noinline, cold)) DWORD heap_free_other(void *p, hea
     if (warned++ < 3) TT_TRACE("free of an invalid heap pointer %p refused\n", p);
     return heap_kind_error(k);
 }
-static WINAPI __attribute__((noinline, cold)) DWORD ms_xh_free(void *p) { return xh_free(p); }
-static WINAPI __attribute__((noinline, cold)) DWORD ms_heap_free_fallback(void *p, size_t w) { return heap_free_other(p, glibc_chunk(p, w)); }
+static WINAPI __attribute__((noinline, cold)) DWORD ms_heap_free_fallback(void *p, size_t w)
+{
+    if (xh_match_live(p, w)) return xh_free(p);
+    return heap_free_other(p, glibc_chunk(p, w));
+}
 static uint32_t g_heap_user_info_count = 0;
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const void *old_p, const void *new_p);
@@ -2128,7 +2131,6 @@ static TT_AI DWORD heap_free_status(void *p)
         if (__builtin_expect(lfh_valid_slot(p, &s), 1)) return lfh_free(p, s);
         return heap_free_other(p, HEAP_BAD);
     }
-    if (xh_match_live(p, w)) return ms_xh_free(p);
     return ms_heap_free_fallback(p, w);
 }
 bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }

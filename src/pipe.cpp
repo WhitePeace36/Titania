@@ -623,9 +623,7 @@ struct tt_pipe {
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
     int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
-    pthread_mutex_t rioc_lock = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<OVERLAPPED_ *> rioc_armed;           /* pending overlapped ops tracked for remote_iocp_fd */
-    ~tt_pipe() { pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); pthread_mutex_destroy(&rioc_lock); }
+    ~tt_pipe() { pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
 };
 
 namespace {
@@ -1459,25 +1457,12 @@ static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
     do { wr = write(g_rioc_efd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
     return sv[1];
 }
-static void pipe_rioc_flush_done(tt_pipe *p)
+/* iocp.cpp: relay completed overlapped pipe I/O to owning process's IOCP over remote_iocp_fd */
+void tt_pipe_rioc_complete(tt_object *o, void *ov, DWORD status, ULONG_PTR bytes)
 {
-    if (!p || p->remote_iocp_fd < 0) return;
-    struct DoneEntry { uint64_t ov; uint32_t st; uint32_t bytes; };
-    std::vector<DoneEntry> done;
-    {
-        tt::ScopedLock rl(p->rioc_lock);
-        for (auto it = p->rioc_armed.begin(); it != p->rioc_armed.end(); ) {
-            OVERLAPPED_ *ov = *it;
-            ULONG_PTR st = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
-            if (st != (ULONG_PTR)ST_PENDING) {
-                done.push_back({ (uint64_t)(uintptr_t)ov, (uint32_t)st, (uint32_t)ov->InternalHigh });
-                it = p->rioc_armed.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    for (const auto &d : done) pipe_rioc_send(p->remote_iocp_fd, 2u, d.ov, d.st, d.bytes);
+    tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
+    if (!p || p->remote_iocp_fd < 0 || !ov) return;
+    pipe_rioc_send(p->remote_iocp_fd, 2u, (uint64_t)(uintptr_t)ov, (uint32_t)status, (uint32_t)bytes);
 }
 
 /* iocp.cpp: an overlapped transfer on a pipe end is about to pend; one has completed (at once or later) */
@@ -1488,9 +1473,8 @@ void tt_pipe_transfer_pends(tt_object *o)
 }
 void tt_pipe_transfer_done(tt_object *o)
 {
-    tt_pipe *p = o->u.file.pipe;
-    pipe_rioc_flush_done(p);
     if (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) return;
+    tt_pipe *p = o->u.file.pipe;
     bool wake = false;
     if (__atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE) || __atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE)) {
         tt_obj_lock(o);
@@ -4347,26 +4331,13 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
         if (!leftover) {
             if (!write && buf && n) tt_vm_cow_materialize(buf, n);
             bool track_rioc = (p->remote_iocp_fd >= 0 && !((uintptr_t)ov->hEvent & 1u));
-            if (track_rioc) {
-                { tt::ScopedLock rl(p->rioc_lock); p->rioc_armed.push_back(ov); }
-                pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);
-            }
+            if (track_rioc) pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);
             int r = tt_async_io(h, o, ov, buf, n, write, done, nullptr);
             if (track_rioc) {
                 DWORD le = r == 1 ? 0 : tt_get_last_error();
-                if (r == 1 || le != ERROR_IO_PENDING) {
-                    bool found = false;
-                    {
-                        tt::ScopedLock rl(p->rioc_lock);
-                        auto it = std::find(p->rioc_armed.begin(), p->rioc_armed.end(), ov);
-                        if (it != p->rioc_armed.end()) { p->rioc_armed.erase(it); found = true; }
-                    }
-                    if (found) {
-                        if (r == 1 && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1u))
-                            pipe_rioc_send(p->remote_iocp_fd, 2u, (uint64_t)(uintptr_t)ov, (uint32_t)ov->Internal, (uint32_t)ov->InternalHigh);
-                        else
-                            pipe_rioc_send(p->remote_iocp_fd, 3u, (uint64_t)(uintptr_t)ov, 0, 0);
-                    }
+                if ((r == 0 && le != ERROR_IO_PENDING) ||
+                    (r == 1 && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1u))) {
+                    pipe_rioc_send(p->remote_iocp_fd, 3u, (uint64_t)(uintptr_t)ov, 0, 0);
                     if (r != 1) tt_set_last_error(le);
                 }
             }

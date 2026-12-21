@@ -647,12 +647,17 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
      * no packet for it (bug: read after the event was set, a CancelIoEx'd lock wait that completed on
      * the waiter thread could post its packet to a port associated right after GetOverlappedResult
      * returned; tests/files.c line 277 failed now and then) */
-    tt_object *port = o && !no_port && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
+    bool want_port = o && !no_port && !(sync_success && (o->port_flags & 1));
+    tt_object *port = want_port ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
     tt_ov_store(ov, status, bytes);
     ov_wake_if_needed(ov);
     if (e) tt_event_set(e.get());
     if (port) tt_iocp_post(port, key, ov, status, bytes);
+    else if (want_port && o->type == TT_OBJ_FILE && o->u.file.pipe) {
+        extern void tt_pipe_rioc_complete(tt_object *o, void *ov, DWORD status, ULONG_PTR bytes);
+        tt_pipe_rioc_complete(o, ov, status, bytes);
+    }
 }
 
 void tt_overlapped_start(void *ovp)
