@@ -39,7 +39,7 @@ namespace {
 
 struct slot {
     void *output;                  /* struct wl_output*, NULL: the headless monitor */
-    bool used;                     /* claimed (never released: outputs are never removed) */
+    bool used;                     /* claimed (released by tt_vblank_remove on output hot-unplug) */
     uint32_t seq;                  /* seqlock: odd while a writer updates */
     bool anchored;                 /* a real feedback event set the anchor */
     bool vsync_seen;               /* this output has sent vsync-flagged feedback (others are tearing presents) */
@@ -77,16 +77,24 @@ int64_t mhz_period(int mhz) { return (1000000000000LL + mhz / 2) / mhz; }
 slot *find_slot(void *output)
 {
     for (auto &s : slots)
-        if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && s.output == output) return &s;
+        if (__atomic_load_n(&s.used, __ATOMIC_ACQUIRE) && __atomic_load_n(&s.output, __ATOMIC_RELAXED) == output) return &s;
     return nullptr;
 }
+void write_begin(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); }
+void write_end(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE); }
 /* under write_lock: a new slot is the mode's grid at phase zero, counting from CLOCK_MONOTONIC zero */
 slot *claim_slot(void *output, int mhz)
 {
     for (auto &s : slots) {
         if (s.used) continue;
-        s.output = output; s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
+        write_begin(&s);
+        s.output = output;
+        s.anchored = s.vsync_seen = false;
+        s.anchor_ns = 0; s.anchor_count = s.floor_count = s.anchor_msc = 0;
+        s.frac_ns = 0; s.present_ns = 0; s.presents = 0;
+        s.period_ns = mhz_period(mhz); s.mode_mhz = mhz;
         __atomic_store_n(&s.used, true, __ATOMIC_RELEASE);
+        write_end(&s);
         return &s;
     }
     return nullptr;
@@ -105,8 +113,6 @@ void read_slot(slot *s, snapshot *o)
         if (__atomic_load_n(&s->seq, __ATOMIC_RELAXED) == a) return;
     }
 }
-void write_begin(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELAXED); __atomic_thread_fence(__ATOMIC_RELEASE); }
-void write_end(slot *s) { __atomic_store_n(&s->seq, s->seq + 1, __ATOMIC_RELEASE); }
 void wake_waiters(void)
 {
     __atomic_add_fetch(&wake_word, 1, __ATOMIC_SEQ_CST);
@@ -151,6 +157,28 @@ slot *slot_for(void *output, int mhz)
 
 /* wayland.cpp: an output appeared (its slot starts counting) or its current mode changed */
 void tt_vblank_mode(void *output, int refresh_mhz) { slot_for(output, sane_mhz(refresh_mhz)); }
+
+/* wayland.cpp: an output was removed; recycle its slot while keeping period_ns valid for concurrent readers */
+void tt_vblank_remove(void *output)
+{
+    if (!output) return;
+    bool removed = false;
+    pthread_mutex_lock(&write_lock);
+    if (slot *s = find_slot(output)) {
+        write_begin(s);
+        __atomic_store_n(&s->output, (void *)nullptr, __ATOMIC_RELAXED);
+        s->anchored = s->vsync_seen = false;
+        s->anchor_ns = 0; s->anchor_count = s->floor_count = s->anchor_msc = 0;
+        s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
+        s->period_ns = mhz_period(60000);
+        s->mode_mhz = 0;
+        __atomic_store_n(&s->used, false, __ATOMIC_RELEASE);
+        write_end(s);
+        removed = true;
+    }
+    pthread_mutex_unlock(&write_lock);
+    if (removed) wake_waiters();
+}
 
 /* test hook: forget the output's feedback (unanchored, no vsync seen, no presents); the grid and
  * its counter go on as they are */

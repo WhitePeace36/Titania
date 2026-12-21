@@ -341,6 +341,7 @@ std::atomic<crt_locinfo *> c_locinfo, global_locinfo;
 /* crt_pctype_fast follows the global locale until a thread gets its own (then NULL for good: every is*() asks
    current()). Locale data is interned and never freed, so a reader may keep a table it loaded. */
 static std::atomic<bool> per_thread_used;
+static crt_locinfo *crt_locinfo_fast;
 static pthread_mutex_t pctype_fast_lock = PTHREAD_MUTEX_INITIALIZER;
 static void pctype_fast_refresh(void)
 {
@@ -348,6 +349,7 @@ static void pctype_fast_refresh(void)
     crt_locinfo *g = global_locinfo.load(std::memory_order_acquire);
     if (!g) g = c_locinfo.load(std::memory_order_acquire);
     if (g && per_thread_used.load(std::memory_order_acquire)) g = nullptr;
+    __atomic_store_n(&crt_locinfo_fast, g, __ATOMIC_RELEASE);
     __atomic_store_n(&crt_pctype_fast, g ? g->pctype : nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&crt_lower_fast, g ? g->pclmap : nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&crt_upper_fast, g ? g->pcumap : nullptr, __ATOMIC_RELEASE);
@@ -723,14 +725,20 @@ std::string crt_to_narrow(unsigned cp, const WCHAR *w, size_t n)
     for (size_t i = 0; i < n; i++) r.push_back(w[i] > 0xFF ? '?' : (char)w[i]);
     return r;
 }
-static CDECL unsigned tt____lc_codepage_func(void) { return current()->lc_codepage; }
-static CDECL unsigned tt___lc_codepage_func_dummy(void) { return current()->lc_codepage; }
-static CDECL int tt____mb_cur_max_func(void) { return current()->mb_cur_max; }
-static CDECL int tt____mb_cur_max_l_func(void *l) { return crt_locinfo_of(l)->mb_cur_max; }
-static CDECL unsigned tt____lc_collate_cp_func(void) { return current()->lc_collate_cp; }
-static CDECL WCHAR **tt____lc_locale_name_func(void) { return current()->locale_name; }
-static CDECL unsigned *tt____lc_handle_func(void) { return current()->lcid; }
-static CDECL const WORD *tt___pctype_func(void) { return current()->pctype; }
+static CDECL __attribute__((noinline, cold)) crt_locinfo *current_slow_ms(void) { return current(); }
+static inline crt_locinfo *current_fast_ms(void)
+{
+    crt_locinfo *li = __atomic_load_n(&crt_locinfo_fast, __ATOMIC_ACQUIRE);
+    return __builtin_expect(li != nullptr, 1) ? li : current_slow_ms();
+}
+static CDECL unsigned tt____lc_codepage_func(void) { return current_fast_ms()->lc_codepage; }
+static CDECL unsigned tt___lc_codepage_func_dummy(void) { return current_fast_ms()->lc_codepage; }
+static CDECL int tt____mb_cur_max_func(void) { return current_fast_ms()->mb_cur_max; }
+static CDECL int tt____mb_cur_max_l_func(void *l) { return l ? crt_locinfo_of(l)->mb_cur_max : current_fast_ms()->mb_cur_max; }
+static CDECL unsigned tt____lc_collate_cp_func(void) { return current_fast_ms()->lc_collate_cp; }
+static CDECL WCHAR **tt____lc_locale_name_func(void) { return current_fast_ms()->locale_name; }
+static CDECL unsigned *tt____lc_handle_func(void) { return current_fast_ms()->lcid; }
+static CDECL const WORD *tt___pctype_func(void) { return current_fast_ms()->pctype; }
 const unsigned short *crt_pctype_of(void *locale) { return crt_locinfo_of(locale)->pctype; }
 const unsigned short *crt_pctype_fast;
 CDECL const unsigned short *crt_pctype_slow(void) { return current()->pctype; }

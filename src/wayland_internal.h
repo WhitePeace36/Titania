@@ -351,6 +351,9 @@ struct tt_wl_pw_t {
     int warps, hints;                 /* test hooks: requests sent */
 };
 
+namespace tt_user32 { int proc_dpi_aware(void); }
+void tt_vblank_remove(void *wl_output);
+
 namespace tt_wl {
 /* defined in one file of the wayland.cpp group and used by the others */
 extern struct tt_wl_state wl;
@@ -423,6 +426,7 @@ bool update_inhibit_locked(struct tt_wl_window *ww);
 void update_inhibit(struct tt_wl_window *ww);
 void update_constraint(struct tt_wl_window *no_commit = NULL);   /* the pointer lock or confinement wanted now (focus, surfaces) */
 void update_vk_viewport(struct tt_wl_window *ww);
+double dpi_scale_locked(struct tt_wl_window *ww);
 bool size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);

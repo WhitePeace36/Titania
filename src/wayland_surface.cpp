@@ -1769,6 +1769,21 @@ static const struct xdg_toplevel_listener toplevel_listener = { top_configure, t
  * hidden the window (new role objects) or destroyed it. Under the Wayland lock the event's
  * xdg_surface must still be the window's current one, with its surface, else the proxy is dead and
  * acking it or committing the surface is a protocol error or a crash. tt_wl_destroy clears them. */
+/* under tt_wl_lock: DPI-aware processes work in physical pixels while Wayland surfaces use logical units */
+double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
+{
+    if (!ww || !tt_user32::proc_dpi_aware()) return 1.0;
+    double mon_scale = 1.0;
+    tt_monitor *m = NULL;
+    if (ww->out_last) {
+        for (int i = 0; i < wl.nmonitors; i++)
+            if (wl.monitors[i] && wl.monitors[i]->output == ww->out_last) { m = wl.monitors[i]; break; }
+    }
+    if (!m && wl.nmonitors > 0) m = wl.monitors[0];
+    if (m && m->scale > 1.0) mon_scale = m->scale;
+    return ww->scale > 1.0 ? ww->scale : mon_scale;
+}
+
 bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface && ww->shown; }
 static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
@@ -1792,14 +1807,18 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         if (m_settled) ww->max_req = 0;
     }
     ww->activated = ww->pending_act;
+    double s = dpi_scale_locked(ww);
+    int app_surf_w = s > 1.0 ? std::max(1, (int)lround(ww->app_w / s)) : ww->app_w;
+    int app_surf_h = s > 1.0 ? std::max(1, (int)lround(ww->app_h / s)) : ww->app_h;
     bool has_pending_size = ww->pending_w > 0 || ww->pending_h > 0;
-    int pw = ww->pending_w > 0 ? ww->pending_w : ww->app_w;
-    int ph = ww->pending_h > 0 ? ww->pending_h : ww->app_h;
+    int pw = ww->pending_w > 0 ? ww->pending_w : app_surf_w;
+    int ph = ww->pending_h > 0 ? ww->pending_h : app_surf_h;
     if (has_pending_size) { ww->surf_w = pw; ww->surf_h = ph; }
-    else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
+    else { ww->surf_w = app_surf_w; ww->surf_h = app_surf_h; }
     /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
     bool compositor_sized = has_pending_size && (ww->cfg_fullscreen || ww->cfg_maximized);
-    int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
+    int report_w = compositor_sized ? (s > 1.0 ? std::max(1, (int)lround(ww->surf_w * s)) : ww->surf_w) : ww->app_w;
+    int report_h = compositor_sized ? (s > 1.0 ? std::max(1, (int)lround(ww->surf_h * s)) : ww->surf_h) : ww->app_h;
     /* fullscreen, the app keeps the monitor's size in its own pixels: its display mode (mode emulation), or the
      * native size of a scaled output for a DPI-aware app; the viewport maps that onto the logical surface (bug: a
      * DPI-aware app's native-size swapchain shown unscaled on a logical-size surface) */
@@ -1816,8 +1835,11 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     bool sized = compositor_sized;
     if (!compositor_sized && !ww->cfg_fullscreen && has_pending_size) {
         /* compositor suggested a size for a floating window (e.g. interactive resize); xdg-shell 0 means keep own axis */
-        if (ww->resizable) { report_w = pw; report_h = ph; sized = true; }
-        else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
+        if (ww->resizable) {
+            report_w = ww->pending_w > 0 ? (s > 1.0 ? std::max(1, (int)lround(pw * s)) : pw) : ww->app_w;
+            report_h = ww->pending_h > 0 ? (s > 1.0 ? std::max(1, (int)lround(ph * s)) : ph) : ww->app_h;
+            sized = true;
+        } else { ww->surf_w = app_surf_w; ww->surf_h = app_surf_h; }
     }
     ww->app_w = report_w; ww->app_h = report_h;
     size_limits(ww);   /* fullscreen left: the fixed size is back now, not with some later set_app_size */
@@ -1855,15 +1877,36 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     if (!scale120) return;
+    bool need_flush = false;
     tt_wl_lock();
     if (f == ww->fscale) {
         double s = scale120 / 120.0;
         if (ww->scale != s) {
             ww->scale = s;
             if (wl.pointer_focus == ww) cursor_scale_changed();
+            if (!ww->is_popup && !ww->is_layer && !ww->cfg_fullscreen && !ww->cfg_maximized && tt_user32::proc_dpi_aware()) {
+                double ds = dpi_scale_locked(ww);
+                int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
+                int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
+                if (nw != ww->surf_w || nh != ww->surf_h) {
+                    ww->surf_w = nw; ww->surf_h = nh;
+                    size_limits(ww);
+                    if (ww->configured && ww->shown && ww->surface) {
+                        prepare_background_locked(ww);
+                        if (ww->configured && ww->shown && ww->surface) {
+                            update_vk_viewport(ww);
+                            attach_background(ww);
+                            update_constraint(ww);
+                            wl_surface_commit(ww->surface);
+                            need_flush = true;
+                        }
+                    }
+                }
+            }
         }
     }
     tt_wl_unlock();
+    if (need_flush) wl_mark_flush();
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
@@ -1906,6 +1949,11 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->cached_title) xdg_toplevel_set_title(ww->top, ww->cached_title);
+    if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
+        double s = dpi_scale_locked(ww);
+        ww->surf_w = s > 1.0 ? std::max(1, (int)lround(ww->app_w / s)) : ww->app_w;
+        ww->surf_h = s > 1.0 ? std::max(1, (int)lround(ww->app_h / s)) : ww->app_h;
+    }
     ww->fixed_w = ww->fixed_h = 0;   /* a new toplevel has no limits yet */
     size_limits(ww);
     if (ww->fullscreen) {

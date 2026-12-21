@@ -2244,12 +2244,21 @@ void *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
     if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
     if (parse_mode(mode, &of, &sf, ucrt) < 0) return nullptr;
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
-    FilesLock fl;
     int fd;
     if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
-    void *f = alloc_fp(ucrt);
-    if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
-    if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; tt__close(fd); return nullptr; }
+    void *f = nullptr;
+    {
+        FilesLock fl;
+        f = alloc_fp(ucrt);
+        if (!f) errno = EMFILE_;
+        else if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; f = nullptr; }
+    }
+    if (!f) {
+        int saved = errno;
+        tt__close(fd);
+        errno = saved;
+        return nullptr;
+    }
     return f;
 }
 void *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
@@ -2322,11 +2331,11 @@ static CDECL void *ucrt__fdopen(int fd, const char *mode)
     free(m);
     return f;
 }
-static CDECL int tt__fclose_nolock(void *fp)
+static int fclose_nolock(void *fp, bool keep_reserved)
 {
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
-    if (!(f.flag() & (f.fl_read() | f.fl_wrt() | f.fl_rw()))) { f.flag() = 0; return EOF_; }
+    if (!(f.flag() & (f.fl_read() | f.fl_wrt() | f.fl_rw()))) { f.flag() = keep_reserved ? f.fl_nbf() : 0; return EOF_; }
     int flag = f.flag();
     char *tmpname = f.tmpfname();
     f.tmpfname() = nullptr;
@@ -2336,10 +2345,11 @@ static CDECL int tt__fclose_nolock(void *fp)
     f.ptr() = f.base() = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
     f.cnt() = 0;
     int r = tt__close(f.file());
-    f.flag() = 0;
+    f.flag() = keep_reserved ? f.fl_nbf() : 0;
     free(tmpname);   /* tmpfile: _O_TEMPORARY deleted it with the handle */
     return r == -1 || (flag & f.fl_err()) ? EOF_ : 0;
 }
+static CDECL int tt__fclose_nolock(void *fp) { return fclose_nolock(fp, false); }
 static CDECL int tt_fclose(void *f)
 {
     if (!f) return fail_pmt(EINVAL_);
@@ -2381,11 +2391,11 @@ static void *wfreopen_(const WCHAR *path, const WCHAR *mode, void *fp, bool ucrt
     if (!path) { fail_pmt(EINVAL_); return nullptr; }   /* changing only the mode is not supported on Windows either */
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     int of, sf, fd, bad = parse_mode(mode, &of, &sf, ucrt);
-    FilesLock fl;
+    /* Keep FLock(fp) and a non-zero sentinel flag across tt_crt_wsopen (no FilesLock held over I/O). */
     FLock l(fp);
-    tt__fclose_nolock(fp);
+    fclose_nolock(fp, bad == 0);
     if (bad < 0) return nullptr;
-    if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
+    if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) { FView(fp).flag() = 0; return nullptr; }
     if (init_fp(fp, fd, sf) < 0) { FView(fp).flag() = 0; tt__close(fd); return nullptr; }
     return fp;
 }

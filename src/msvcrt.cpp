@@ -1469,7 +1469,7 @@ CDECL unsigned tt_crt::tt__getdrive(void)
 static CDECL uintptr_t tt___threadhandle(void) { return (uintptr_t)k32f<HANDLE (WINAPI *)(void)>("GetCurrentThread")(); }
 static CDECL ULONG tt___threadid(void) { return k32f<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
 static CDECL ULONG tt__getdrives(void) { return k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")(); }
-static CDECL void tt__sleep(ULONG ms) { usleep(ms * 1000); }
+static CDECL void tt__sleep(ULONG ms) { tt___crtSleep(ms); }
 static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
 /* bug: a buffer too small for the full path was filled anyway and returned (GetFullPathNameA's
  * "size needed" read as success); now NULL with ERANGE, as _wfullpath */

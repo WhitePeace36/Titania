@@ -2,6 +2,7 @@
 #include "msvcrt_internal.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
+#include "util/rwlock.h"
 
 /* ------------------------------------------------------------------ time */
 
@@ -48,7 +49,7 @@ static CDECL int32_t tt_clock(void)
  * left a stale upper half, and _get_timezone/_get_dstbias wrote 8 bytes into a 4-byte long) */
 int32_t tt_crt::crt_timezone = 28800, tt_crt::crt_dstbias = -3600, tt_crt::crt_daylight = 1;
 static char crt_tzname0[64] = "PST", crt_tzname1[64] = "PDT"; char *tt_crt::crt_tzname[2] = { crt_tzname0, crt_tzname1 };
-static pthread_mutex_t crt_tz_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t crt_tz_lock = PTHREAD_RWLOCK_INITIALIZER;
 static int crt_tz_ready;          /* _tzset ran once */
 static bool crt_tz_env;           /* the zone came from TZ: US rules */
 struct crt_systime { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
@@ -118,8 +119,14 @@ struct tz_snap {
 };
 static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
 {
-    pthread_mutex_lock(&crt_tz_lock);
-    if (!crt_tz_ready) { tz_read_locked(); __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE); }
+    if (__builtin_expect(!__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE), 0)) {
+        tt::ScopedWrLock wl(crt_tz_lock);
+        if (!__atomic_load_n(&crt_tz_ready, __ATOMIC_RELAXED)) {
+            tz_read_locked();
+            __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE);
+        }
+    }
+    tt::ScopedRdLock rl(crt_tz_lock);
     tz_snap s;
     s.env = crt_tz_env;
     s.timezone = crt_timezone;
@@ -130,7 +137,6 @@ static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
         if (src) snprintf(s.name, sizeof s.name, "%s", src);
         else s.name[0] = 0;
     } else s.name[0] = 0;
-    pthread_mutex_unlock(&crt_tz_lock);
     return s;
 }
 /* an explicit _tzset reads the zone but leaves the CRT's "first time" flag alone: the first local conversion
@@ -138,9 +144,8 @@ static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
  * was ignored, unlike Windows; Wine's time.c test__tzset followed by test_mktime) */
 static CDECL void tt__tzset(void)
 {
-    pthread_mutex_lock(&crt_tz_lock);
+    tt::ScopedWrLock wl(crt_tz_lock);
     tz_read_locked();
-    pthread_mutex_unlock(&crt_tz_lock);
 }
 static_assert(sizeof(ms_tm) == 36, "MSVC struct tm");
 static void tm_from_ms(const ms_tm *m, struct tm *h, bool local, char tz_buf[64])

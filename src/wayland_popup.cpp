@@ -50,25 +50,32 @@ static void unmap_child_popups(struct tt_wl_window *parent)
         popup_unmap(child);
     }
 }
-/* under the lock: scale factor inherited from a scaled layer-shell ancestor (walking nested popups).
+/* under the lock: scale factor and letterbox offset inherited from a scaled non-popup ancestor (walking nested popups).
  * invert=false: surface units per app pixel (for popup_positioner); invert=true: app pixels per surface unit (for popup_configure). */
-static void popup_layer_scale(struct tt_wl_window *ww, bool invert, double *sx_out, double *sy_out)
+static void popup_layer_scale(struct tt_wl_window *ww, bool invert, double *sx_out, double *sy_out, int *ox_out = NULL, int *oy_out = NULL)
 {
     double sx = 1.0, sy = 1.0;
+    int ox = 0, oy = 0;
     int depth = 0;
     for (struct tt_wl_window *a = ww->parent; a && depth < 16; a = a->is_popup ? a->parent : NULL, depth++) {
-        if (a->is_layer) {
+        if (!a->is_popup) {
             RECT ar = {};
             if (a->win) tt_window_surface_rect(a->win, &ar);
             int aw = a->app_w > 0 ? a->app_w : (ar.right - ar.left);
             int ah = a->app_h > 0 ? a->app_h : (ar.bottom - ar.top);
-            if (a->surf_w > 0 && aw > 0) sx = invert ? ((double)aw / (double)a->surf_w) : ((double)a->surf_w / (double)aw);
-            if (a->surf_h > 0 && ah > 0) sy = invert ? ((double)ah / (double)a->surf_h) : ((double)a->surf_h / (double)ah);
+            bool scaled = (a->app_w != a->surf_w || a->app_h != a->surf_h) || a->is_layer;
+            int vw = (scaled && a->vk_w > 0 && a->vk_h > 0) ? a->vk_w : a->surf_w;
+            int vh = (scaled && a->vk_w > 0 && a->vk_h > 0) ? a->vk_h : a->surf_h;
+            if (vw > 0 && aw > 0) sx = invert ? ((double)aw / (double)vw) : ((double)vw / (double)aw);
+            if (vh > 0 && ah > 0) sy = invert ? ((double)ah / (double)vh) : ((double)vh / (double)ah);
+            if (ww->parent == a && scaled && a->vk_w > 0 && a->vk_h > 0) { ox = a->vk_x; oy = a->vk_y; }
             break;
         }
     }
     *sx_out = sx;
     *sy_out = sy;
+    if (ox_out) *ox_out = ox;
+    if (oy_out) *oy_out = oy;
 }
 static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, int32_t w, int32_t h)
 {
@@ -83,10 +90,11 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
         if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
         RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
         double inv_x = 1.0, inv_y = 1.0;
-        popup_layer_scale(ww, true, &inv_x, &inv_y);
+        int off_x = 0, off_y = 0;
+        popup_layer_scale(ww, true, &inv_x, &inv_y, &off_x, &off_y);
         win = ww->win;
-        px = pr.left + (int)lround(x * inv_x);
-        py = pr.top + (int)lround(y * inv_y);
+        px = pr.left + (int)lround((x - off_x) * inv_x);
+        py = pr.top + (int)lround((y - off_y) * inv_y);
         rw = (int)lround(w * inv_x);
         rh = (int)lround(h * inv_y);
     }
@@ -136,8 +144,9 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
     tt_window_surface_rect(ww->parent->win, &pr);
     int pw = ww->parent->surf_w > 0 ? ww->parent->surf_w : 1, ph = ww->parent->surf_h > 0 ? ww->parent->surf_h : 1;
     double sx = 1.0, sy = 1.0;
-    popup_layer_scale(ww, false, &sx, &sy);
-    int x = (int)lround((me.left - pr.left) * sx), y = (int)lround((me.top - pr.top) * sy);
+    int off_x = 0, off_y = 0;
+    popup_layer_scale(ww, false, &sx, &sy, &off_x, &off_y);
+    int x = off_x + (int)lround((me.left - pr.left) * sx), y = off_y + (int)lround((me.top - pr.top) * sy);
     int sw = std::max(1, (int)lround((ww->app_w > 0 ? ww->app_w : 1) * sx));
     int sh = std::max(1, (int)lround((ww->app_h > 0 ? ww->app_h : 1) * sy));
     if (sw_out) *sw_out = sw;
@@ -162,7 +171,7 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
                     o.left += fo.x; o.right += fo.x; o.top += fo.y; o.bottom += fo.y;
                 }
             }
-            int ox = (int)lround((o.left - pr.left) * sx), oy = (int)lround((o.top - pr.top) * sy);
+            int ox = off_x + (int)lround((o.left - pr.left) * sx), oy = off_y + (int)lround((o.top - pr.top) * sy);
             int ow_w = (int)lround((o.right - o.left) * sx), oh = (int)lround((o.bottom - o.top) * sy);
             if (abs(x - ox) <= 4 && abs(y - (oy + oh)) <= 4 && ow_w > 0 && oh > 0 && ox >= 0 && oy >= 0 && ox + ow_w <= pw && oy + oh <= ph) {
                 xdg_positioner_set_anchor_rect(pos, ox, oy, ow_w, oh);
@@ -947,7 +956,11 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     ww->app_w = w; ww->app_h = h;
     ww->resizable = resizable;
     /* keep the compositor-configured surface size while maximized/fullscreen until xdg_configure confirms exit */
-    if (!ww->cfg_fullscreen && !ww->cfg_maximized) { ww->surf_w = w; ww->surf_h = h; }
+    if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
+        double s = dpi_scale_locked(ww);
+        ww->surf_w = s > 1.0 ? std::max(1, (int)lround(w / s)) : w;
+        ww->surf_h = s > 1.0 ? std::max(1, (int)lround(h / s)) : h;
+    }
     bool limits_changed = size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {
         prepare_background_locked(ww);
@@ -970,7 +983,8 @@ bool tt_wl::size_limits(struct tt_wl_window *ww)
 {
     if (!ww->top) return false;
     bool fixed = !ww->resizable && !ww->fullscreen && !ww->maximized && !ww->cfg_fullscreen && !ww->cfg_maximized;
-    int w = fixed ? ww->app_w : 0, h = fixed ? ww->app_h : 0;
+    int w = fixed ? (ww->surf_w > 0 ? ww->surf_w : ww->app_w) : 0;
+    int h = fixed ? (ww->surf_h > 0 ? ww->surf_h : ww->app_h) : 0;
     if (w == ww->fixed_w && h == ww->fixed_h) return false;
     xdg_toplevel_set_min_size(ww->top, w, h); xdg_toplevel_set_max_size(ww->top, w, h);
     ww->fixed_w = w; ww->fixed_h = h;
@@ -1639,8 +1653,11 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
     if (ch < 1) ch = 1;
     int px = cx, py = cy, pw = -1, ph = -1;
     if ((ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) && ww->app_w > 0 && ww->app_h > 0 && ww->surf_w > 0 && ww->surf_h > 0) {
-        double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h;
-        px = (int)lround(cx * sx); py = (int)lround(cy * sy);
+        bool has_vk = ww->vk_w > 0 && ww->vk_h > 0;
+        int vw = has_vk ? ww->vk_w : ww->surf_w, vh = has_vk ? ww->vk_h : ww->surf_h;
+        int vx = has_vk ? ww->vk_x : 0, vy = has_vk ? ww->vk_y : 0;
+        double sx = (double)vw / ww->app_w, sy = (double)vh / ww->app_h;
+        px = vx + (int)lround(cx * sx); py = vy + (int)lround(cy * sy);
         pw = std::max(1, (int)lround(cw * sx)); ph = std::max(1, (int)lround(ch * sy));
     }
     bool parent_dirty = false;

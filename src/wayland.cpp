@@ -54,16 +54,50 @@ static int output_index(struct wl_output *o)
     for (int i = 0; i < wl.nmonitors; i++) if (wl.monitors[i] && wl.monitors[i]->output == o) return i;
     return -1;
 }
-static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr) {}
+struct wl_monitor : tt_monitor {
+    int mode_w, mode_h;
+    bool rotated;
+    bool has_xdg_size;
+};
+
+static void update_monitor_geom(wl_monitor *m)
+{
+    int nw = m->rotated ? m->mode_h : m->mode_w;
+    int nh = m->rotated ? m->mode_w : m->mode_h;
+    if (nw > 0 && nh > 0) {
+        m->native_w = nw;
+        m->native_h = nh;
+        if (!m->has_xdg_size) {
+            int s = m->scale >= 1.0 ? (int)lround(m->scale) : 1;
+            if (s < 1) s = 1;
+            m->logical_w = (nw + s - 1) / s;
+            m->logical_h = (nh + s - 1) / s;
+        }
+    }
+    if (m->has_xdg_size && m->native_w > 0 && m->logical_w > 0)
+        m->scale = (double)m->native_w / (double)m->logical_w;
+}
+static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr)
+{
+    tt_wl_lock();
+    int i = output_index(o);
+    if (i >= 0) {
+        wl_monitor *m = static_cast<wl_monitor *>(wl.monitors[i]);
+        m->rotated = (tr == WL_OUTPUT_TRANSFORM_90 || tr == WL_OUTPUT_TRANSFORM_270 ||
+                      tr == WL_OUTPUT_TRANSFORM_FLIPPED_90 || tr == WL_OUTPUT_TRANSFORM_FLIPPED_270);
+        update_monitor_geom(m);
+    }
+    tt_wl_unlock();
+}
 static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh)
 {
     if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
     tt_wl_lock();
     int i = output_index(o);
     if (i >= 0) {
-        tt_monitor *m = wl.monitors[i];
-        m->native_w = w; m->native_h = h; m->refresh_mhz = refresh;
-        if (!m->logical_w) { m->logical_w = w; m->logical_h = h; }
+        wl_monitor *m = static_cast<wl_monitor *>(wl.monitors[i]);
+        m->mode_w = w; m->mode_h = h; m->refresh_mhz = refresh;
+        update_monitor_geom(m);
     }
     tt_wl_unlock();
     if (i >= 0) tt_vblank_mode(o, refresh);   /* the vblank counter continues over the mode change */
@@ -71,9 +105,13 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, in
 static void out_done(void *d, struct wl_output *o) { tt_user_on_monitors_changed(); }
 static void out_scale(void *d, struct wl_output *o, int32_t s)
 {
+    if (s <= 0) return;
     tt_wl_lock();
     int i = output_index(o);
-    if (i >= 0 && wl.monitors[i]->scale < 1.01) wl.monitors[i]->scale = s;
+    if (i >= 0) {
+        wl_monitor *m = static_cast<wl_monitor *>(wl.monitors[i]);
+        if (!m->has_xdg_size) { m->scale = (double)s; update_monitor_geom(m); }
+    }
     tt_wl_unlock();
 }
 static bool apply_primary(void);
@@ -96,11 +134,12 @@ static void xo_pos(void *d, struct zxdg_output_v1 *x, int32_t px, int32_t py)
 }
 static void xo_size(void *d, struct zxdg_output_v1 *x, int32_t w, int32_t h)
 {
-    tt_monitor *m = ((tt_monitor*)d);
+    wl_monitor *m = static_cast<wl_monitor *>((tt_monitor *)d);
     tt_wl_lock();
-    if (m) {
+    if (m && w > 0 && h > 0) {
+        m->has_xdg_size = true;
         m->logical_w = w; m->logical_h = h;
-        if (m->native_w && w) m->scale = (double)m->native_w / w;
+        update_monitor_geom(m);
     }
     tt_wl_unlock();
 }
@@ -114,7 +153,7 @@ static void add_output(struct wl_output *o, uint32_t name)
 {
     if (wl.nmonitors >= 16) return;
     /* heap-allocated so KDE primary-monitor swaps and hotplug removals keep listener user_data stable */
-    tt_monitor *m = new tt_monitor{};
+    tt_monitor *m = new wl_monitor{};
     m->output = o; m->scale = 1.0;
     for (bool used = true; used;) {
         m->id = next_monitor_id++ & 0xFFF;
@@ -748,6 +787,7 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         if (wl.xdg_outputs[i]) { zxdg_output_v1_destroy(wl.xdg_outputs[i]); wl.xdg_outputs[i] = NULL; }
         if (m && m->output) {
             struct wl_output *o = (struct wl_output *)m->output;
+            tt_vblank_remove(o);
             if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
             else wl_output_destroy(o);
             m->output = NULL;

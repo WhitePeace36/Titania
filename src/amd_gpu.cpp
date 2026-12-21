@@ -20,6 +20,7 @@
  */
 #include "amd_gpu.h"
 #include "display.h"
+#include "util/drm_ioctl.h"
 #include "util/poll_eintr.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -110,7 +111,7 @@ static bool drm_driver_is(int fd, const char *want)
     drm_version v;
     memset(&v, 0, sizeof v);
     v.name = name; v.name_len = sizeof name - 1;
-    if (ioctl(fd, DRM_IOCTL_VERSION, &v)) return false;
+    if (tt_drm_ioctl(fd, DRM_IOCTL_VERSION, &v)) return false;
     name[v.name_len < sizeof name ? v.name_len : sizeof name - 1] = 0;
     return !strcmp(name, want);
 }
@@ -156,7 +157,7 @@ static void amdgpu_info(tt_gpu &g)
     q.return_pointer = (uint64_t)(uintptr_t)&info;
     q.return_size = sizeof info;
     q.query = AMDGPU_INFO_DEV_INFO;
-    int r = ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &q);
+    int r = tt_drm_ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &q);
     close(fd);
     if (r) return;
     g.amdgpu = true;
@@ -406,12 +407,12 @@ static int drm_vrr_capable(const char *connector)
     memset(&q, 0, sizeof q);
     q.obj_id = id; q.obj_type = DRM_MODE_OBJECT_CONNECTOR;
     q.props_ptr = (uint64_t)(uintptr_t)ids; q.prop_values_ptr = (uint64_t)(uintptr_t)vals; q.count_props = 64;
-    if (!ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q))
+    if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q))
         for (uint32_t i = 0; i < q.count_props && i < 64 && r < 0; i++) {
             drm_mode_get_property gp;
             memset(&gp, 0, sizeof gp);
             gp.prop_id = ids[i];
-            if (!ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) && !strncmp(gp.name, "vrr_capable", sizeof gp.name)) r = vals[i] ? 1 : 0;
+            if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) && !strncmp(gp.name, "vrr_capable", sizeof gp.name)) r = vals[i] ? 1 : 0;
         }
     close(fd);
     return r;

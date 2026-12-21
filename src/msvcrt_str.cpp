@@ -1,6 +1,7 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "crt_locale.h"
 #include "util/endian.h"
+#include "util/rwlock.h"
 #include "nls.h"
 #include "msvcrt_internal.h"
 #include <limits.h>
@@ -395,7 +396,7 @@ static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (rd16(s + n)) n++; 
 template <class C> struct CrtEnv { C **v, **init; size_t n; C *old[16]; unsigned old_at; };
 static CrtEnv<char> env_a;
 static CrtEnv<WCHAR> env_w;
-static pthread_mutex_t crt_env_lock = PTHREAD_MUTEX_INITIALIZER;   /* order: crt_env_lock, then tt_env_lock */
+static pthread_rwlock_t crt_env_lock = PTHREAD_RWLOCK_INITIALIZER;   /* order: crt_env_lock, then tt_env_lock */
 char **tt_crt::crt_environ, **tt_crt::crt_initenv;
 WCHAR **tt_crt::crt_wenviron, **tt_crt::crt_winitenv;
 
@@ -451,13 +452,14 @@ template <class C> static ssize_t env_find(const CrtEnv<C> &t, const C *name, si
    "=C:=C:\dir" drive entries as in Windows' CRT) */
 template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
 {
-    t.v = (C **)calloc(n + 1, sizeof(C *)); t.n = 0;
-    if (!t.v) return;
+    C **v = (C **)calloc(n + 1, sizeof(C *)); t.n = 0;
+    if (!v) return;
     for (size_t i = 0; i < n; i++) {
         if (u8[i][0] == '=') continue;
-        if (C *e = env_from_u8(u8[i], (C *)nullptr)) t.v[t.n++] = e;
+        if (C *e = env_from_u8(u8[i], (C *)nullptr)) v[t.n++] = e;
     }
-    t.init = t.v;
+    t.init = v;
+    __atomic_store_n(&t.v, v, __ATOMIC_RELEASE);
 }
 /* caller holds crt_env_lock: make the table if it does not exist, from the process environment as it is now
    (as UCRT's common_initialize_environment: a wide table made late still has what the ANSI code page cannot hold) */
@@ -477,7 +479,7 @@ static void env_publish(void)
 }
 void tt_crt::env_init(bool wide)
 {
-    tt::ScopedLock l(crt_env_lock);
+    tt::ScopedWrLock l(crt_env_lock);
     if (wide) env_ensure(env_w); else env_ensure(env_a);
     env_publish();
 }
@@ -497,7 +499,7 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
         C **c = (C **)calloc(t.n + 1, sizeof(C *));
         if (!c) { free(e); return false; }
         for (size_t i = 0; i < t.n; i++) if (!(c[i] = env_dup(t.v[i]))) { while (i) free(c[--i]); free(c); free(e); return false; }
-        t.v = c;
+        __atomic_store_n(&t.v, c, __ATOMIC_RELEASE);
     }
     ssize_t i = env_find<C>(t, e, l);
     if (!e[l + 1]) {
@@ -508,7 +510,8 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
     if (i >= 0) { env_retire(t, t.v[i]); t.v[i] = e; return true; }
     C **g = (C **)realloc(t.v, (t.n + 2) * sizeof(C *));
     if (!g) { free(e); return false; }
-    t.v = g; g[t.n++] = e; g[t.n] = nullptr;
+    g[t.n++] = e; g[t.n] = nullptr;
+    __atomic_store_n(&t.v, g, __ATOMIC_RELEASE);
     return true;
 }
 /* _putenv/_wputenv on a UTF-8 "name=value": both tables that exist, then the process environment.
@@ -521,7 +524,7 @@ static int env_put_u8(const char *s, bool wide, bool raw_narrow = false)
     if (!name) { errno = ENOMEM; return -1; }
     bool ok;
     {
-        tt::ScopedLock l(crt_env_lock);
+        tt::ScopedWrLock l(crt_env_lock);
         ok = wide ? env_ensure(env_w) : env_ensure(env_a);
         char *a = env_a.v ? (raw_narrow ? strdup(s) : tt_u2a(s, -1, tt_acp)) : nullptr;
         WCHAR *w = env_w.v ? (raw_narrow ? tt_a2w(s, -1, tt_acp) : tt_u2w(s, -1)) : nullptr;
@@ -541,9 +544,13 @@ static int env_put_u8(const char *s, bool wide, bool raw_narrow = false)
 template <class C> static C *env_value(CrtEnv<C> &t, const C *name, bool dup)
 {
     size_t l = env_len(name);
-    tt::ScopedLock lk(crt_env_lock);
-    if (!env_ensure(t)) return nullptr;
-    env_publish();
+    if (__builtin_expect(!__atomic_load_n(&t.v, __ATOMIC_ACQUIRE), 0)) {
+        tt::ScopedWrLock wl(crt_env_lock);
+        if (!env_ensure(t)) return nullptr;
+        env_publish();
+    }
+    tt::ScopedRdLock lk(crt_env_lock);
+    if (!t.v) return nullptr;
     ssize_t i = env_find<C>(t, name, l);
     if (i < 0) return nullptr;
     return dup ? env_dup(t.v[i] + l + 1) : t.v[i] + l + 1;

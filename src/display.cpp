@@ -6,6 +6,7 @@
 #include "display.h"
 #include "user.h"
 #include "util/display_guid.h"
+#include "util/drm_ioctl.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -103,7 +104,7 @@ static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
     drm_version v;
     memset(&v, 0, sizeof v);
     v.name = drv; v.name_len = sizeof drv - 1;
-    if (ioctl(fd, DRM_IOCTL_VERSION, &v) || strcmp(drv, "amdgpu")) { close(fd); return -1; }
+    if (tt_drm_ioctl(fd, DRM_IOCTL_VERSION, &v) || strcmp(drv, "amdgpu")) { close(fd); return -1; }
     drm_amdgpu_info_device info;
     memset(&info, 0, sizeof info);
     drm_amdgpu_info q;
@@ -111,7 +112,7 @@ static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
     q.return_pointer = (uint64_t)(uintptr_t)&info;
     q.return_size = sizeof info;
     q.query = AMDGPU_INFO_DEV_INFO;
-    int r = ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &q);
+    int r = tt_drm_ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &q);
     close(fd);
     if (r) return -1;
     return (info.ids_flags & AMDGPU_IDS_FLAGS_FUSION) ? 1 : 0;

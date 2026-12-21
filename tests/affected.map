@@ -7534,3 +7534,19 @@ src/shobj.cpp                  ^hunt6_p0_io_boundary_1438\b
 src/snmp_net_ext.cpp           ^hunt6_p0_io_boundary_1438\b
 src/iphlpapi.cpp               ^hunt6_p0_io_boundary_1438\b
 tests/test_hunt6_p0_io_boundary_1438.c ^hunt6_p0_io_boundary_1438\b
+# Wave 1438: Hunt-6 Vulkan/WSI/Wayland/VBlank/DRM + CRT locks/_sleep/0-XMM locale getters
+src/vulkan.cpp                 ^hunt6_wsi_crt_1438\b
+src/wayland.cpp                ^hunt6_wsi_crt_1438\b
+src/wayland_popup.cpp          ^hunt6_wsi_crt_1438\b
+src/wayland_surface.cpp        ^hunt6_wsi_crt_1438\b
+src/wayland_internal.h         ^hunt6_wsi_crt_1438\b
+src/vblank.cpp                 ^hunt6_wsi_crt_1438\b
+src/amd_gpu.cpp                ^hunt6_wsi_crt_1438\b
+src/display.cpp                ^hunt6_wsi_crt_1438\b
+src/util/drm_ioctl.h           ^hunt6_wsi_crt_1438\b
+src/msvcrt_io.cpp              ^hunt6_wsi_crt_1438\b
+src/msvcrt.cpp                 ^hunt6_wsi_crt_1438\b
+src/msvcrt_time.cpp            ^hunt6_wsi_crt_1438\b
+src/msvcrt_str.cpp             ^hunt6_wsi_crt_1438\b
+src/crt_locale.cpp             ^hunt6_wsi_crt_1438\b
+tests/test_hunt6_wsi_crt_1438.c ^hunt6_wsi_crt_1438\b

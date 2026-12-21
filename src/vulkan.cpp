@@ -12,6 +12,7 @@
 #include "display.h"
 #include "user.h"
 #include "xwindow.h"
+#include "util/drm_ioctl.h"
 #include "util/poll_eintr.h"
 #include <algorithm>
 #include <atomic>
@@ -4622,12 +4623,6 @@ std::vector<uint64_t> device_modifiers(VkPhysicalDevice pd, VkFormat f)
 /* ---- DRM syncobjs. They are kernel objects independent of the driver, so any render node that
  * has timelines will do; the handles live in this one fd. */
 int sync_drm_fd = -2;   /* -2 not looked for, -1 none */
-int xioctl(int fd, unsigned long req, void *arg)
-{
-    int r;
-    do r = ioctl(fd, req, arg); while (r < 0 && (errno == EINTR || errno == EAGAIN));
-    return r;
-}
 int sync_drm(void)
 {
     int fd = __atomic_load_n(&sync_drm_fd, __ATOMIC_ACQUIRE);
@@ -4640,19 +4635,19 @@ int sync_drm(void)
         int f = open(path, O_RDWR | O_CLOEXEC);
         if (f < 0) continue;
         struct drm_get_cap cap = { DRM_CAP_SYNCOBJ_TIMELINE, 0 };
-        if (xioctl(f, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value) fd = f; else close(f);
+        if (tt_drm_ioctl(f, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value) fd = f; else close(f);
     }
     if (fd < 0) TT_TRACE("remote swapchain: no DRM render node with syncobj timelines, implicit sync\n");
     __atomic_store_n(&sync_drm_fd, fd, __ATOMIC_RELEASE);
     return fd;
 }
-uint32_t so_create(int drm) { struct drm_syncobj_create c = {}; return xioctl(drm, DRM_IOCTL_SYNCOBJ_CREATE, &c) == 0 ? c.handle : 0; }
-void so_destroy(int drm, uint32_t h) { if (!h || drm < 0) return; struct drm_syncobj_destroy d = { h, 0 }; xioctl(drm, DRM_IOCTL_SYNCOBJ_DESTROY, &d); }
-int so_export(int drm, uint32_t h) { struct drm_syncobj_handle a = {}; a.handle = h; a.fd = -1; return xioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &a) == 0 ? a.fd : -1; }
+uint32_t so_create(int drm) { struct drm_syncobj_create c = {}; return tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_CREATE, &c) == 0 ? c.handle : 0; }
+void so_destroy(int drm, uint32_t h) { if (!h || drm < 0) return; struct drm_syncobj_destroy d = { h, 0 }; tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_DESTROY, &d); }
+int so_export(int drm, uint32_t h) { struct drm_syncobj_handle a = {}; a.handle = h; a.fd = -1; return tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &a) == 0 ? a.fd : -1; }
 bool so_signal(int drm, uint32_t timeline, uint64_t point)
 {
     struct drm_syncobj_timeline_array a = {}; a.handles = (uint64_t)(uintptr_t)&timeline; a.points = (uint64_t)(uintptr_t)&point; a.count_handles = 1;
-    return xioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) == 0;
+    return tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) == 0;
 }
 /* `point` of `timeline` becomes the fence in `sync_file` (< 0: it is signalled now). If the kernel
  * refuses the fence, the point is signalled once the fence is: a wait, but never a point that stays
@@ -4663,7 +4658,7 @@ bool so_set_point(int drm, uint32_t carrier, uint32_t timeline, uint64_t point, 
     if (sync_file >= 0) {
         struct drm_syncobj_handle in = {}; in.handle = carrier; in.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE; in.fd = sync_file;
         struct drm_syncobj_transfer t = {}; t.src_handle = carrier; t.dst_handle = timeline; t.dst_point = point;
-        if (carrier && xioctl(drm, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &in) == 0 && xioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &t) == 0) return true;
+        if (carrier && tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &in) == 0 && tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &t) == 0) return true;
         pollfd p = { sync_file, POLLIN, 0 };
         if (waited) *waited = true;   /* a wait for the GPU on the CPU after all */
         tt_poll_eintr(&p, 1, 10000);
@@ -4678,14 +4673,14 @@ int so_wait(int drm, const uint32_t *handles, const uint64_t *points, uint32_t n
     w.handles = (uint64_t)(uintptr_t)handles; w.points = (uint64_t)(uintptr_t)points; w.count_handles = n;
     w.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;   /* a point the compositor has not signalled has no fence yet */
     if (timeout_ms > 0) { timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); w.timeout_nsec = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + (int64_t)timeout_ms * 1000000; }
-    if (xioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w) != 0 || w.first_signaled >= n) return -1;
+    if (tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w) != 0 || w.first_signaled >= n) return -1;
     return (int)w.first_signaled;
 }
 bool so_eventfd(int drm, uint32_t handle, uint64_t point, int evfd)
 {
 #ifdef DRM_IOCTL_SYNCOBJ_EVENTFD
     struct drm_syncobj_eventfd e = {}; e.handle = handle; e.point = point; e.fd = evfd;
-    return xioctl(drm, DRM_IOCTL_SYNCOBJ_EVENTFD, &e) == 0;   /* Linux 6.6 */
+    return tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_EVENTFD, &e) == 0;   /* Linux 6.6 */
 #else
     (void)drm; (void)handle; (void)point; (void)evfd;
     return false;
@@ -5210,10 +5205,12 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
             return sub ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
         }
         if (!timeout) return VK_NOT_READY;
-        uint64_t spent = (tt_monotonic_100ns() * 100) - start;
+        uint64_t now_ns = tt_monotonic_100ns() * 100;
+        uint64_t spent = now_ns >= start ? now_ns - start : 0;
         if (timeout != UINT64_MAX && spent >= timeout) return VK_TIMEOUT;
-        int ms = timeout == UINT64_MAX ? 1000 : (int)((timeout - spent + 999999) / 1000000);
-        if (ms > 250) ms = 250;
+        uint64_t rem = timeout == UINT64_MAX ? 250000000ull : (timeout - spent);
+        int ms = rem >= 250000000ull ? 250 : (int)((rem + 999999ull) / 1000000ull);
+        if (ms < 1) ms = 1;
         /* The owner may be keeping this swapchain's newest frame for when its own presenter leaves
          * the window. With the frame on screen that pins two of three images: an application that
          * acquires a second image before presenting the first waited here for good. After a quarter
@@ -5242,12 +5239,51 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         }
     }
 }
+static inline HWND wsi_swapchain_hwnd(VkSwapchainKHR sc, VkDevice dev = VK_NULL_HANDLE)
+{
+    if (!sc) return NULL;
+    unsigned gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(wsi_ext_cache.sc != sc || (dev && wsi_ext_cache.dev != dev) || wsi_ext_cache.gen != gen, 0))
+        wsi_extent_cache_fill(sc, dev);
+    return wsi_ext_cache.hwnd;
+}
+/* Bounded-slice acquire for local Wayland swapchains: Mesa WSI can block indefinitely in
+ * vkAcquireNextImage(2)KHR when a window is destroyed mid-wait while all images are in flight. */
+static VkResult wsi_local_acquire(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence,
+                                  const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
+{
+    auto call = [&](uint64_t slice) -> VkResult {
+        if (ai) {
+            VkAcquireNextImageInfoKHR c = *ai;
+            c.timeout = slice;
+            return __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, &c, idx);
+        }
+        return __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, slice, sem, fence, idx);
+    };
+    const uint64_t slice_max = 50000000ull;   /* 50 ms */
+    if (timeout <= slice_max || !wsi_swapchain_hwnd(s, dev)) return call(timeout);
+    uint64_t start = timeout == UINT64_MAX ? 0 : clock_ns(CLOCK_MONOTONIC);
+    for (;;) {
+        uint64_t rem = timeout;
+        if (timeout != UINT64_MAX) {
+            uint64_t now = clock_ns(CLOCK_MONOTONIC);
+            uint64_t spent = now >= start ? now - start : 0;
+            if (spent >= timeout) return VK_TIMEOUT;
+            rem = timeout - spent;
+        }
+        uint64_t slice = rem > slice_max ? slice_max : rem;
+        VkResult r = call(slice);
+        if (r != VK_TIMEOUT) return r;
+        if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
+        if (timeout != UINT64_MAX && slice == rem) return VK_TIMEOUT;
+    }
+}
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev, true)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(s, dev);
     if (!r) {
-        VkResult res = __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx);
+        VkResult res = wsi_local_acquire(dev, s, timeout, sem, fence, NULL, idx);
         if (res == VK_SUCCESS && wsi_extent_suboptimal(s, dev)) res = VK_SUBOPTIMAL_KHR;
         return wsi_acquire_result("vkAcquireNextImageKHR", res);
     }
@@ -5261,7 +5297,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&ai_copy.swapchain, 1, dev, true)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(ai_copy.swapchain, dev);
     if (!r) {
-        VkResult res = __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx);
+        VkResult res = wsi_local_acquire(dev, ai_copy.swapchain, ai_copy.timeout, ai_copy.semaphore, ai_copy.fence, &ai_copy, idx);
         if (res == VK_SUCCESS && wsi_extent_suboptimal(ai_copy.swapchain, dev)) res = VK_SUBOPTIMAL_KHR;
         return wsi_acquire_result("vkAcquireNextImage2KHR", res);
     }
@@ -5656,14 +5692,6 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
             return VK_ERROR_SURFACE_LOST_KHR;
         }
     }
-}
-static inline HWND wsi_swapchain_hwnd(VkSwapchainKHR sc, VkDevice dev = VK_NULL_HANDLE)
-{
-    if (!sc) return NULL;
-    unsigned gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(wsi_ext_cache.sc != sc || (dev && wsi_ext_cache.dev != dev) || wsi_ext_cache.gen != gen, 0))
-        wsi_extent_cache_fill(sc, dev);
-    return wsi_ext_cache.hwnd;
 }
 /* Bounded-slice wait for local Wayland swapchains: Mesa WSI blocks forever in vkWaitForPresentKHR
  * when the surface is hidden/unmapped (!ww->shown) or destroyed mid-wait. */
@@ -6455,7 +6483,7 @@ int tt_xp_test(HWND hwnd, int what)
         struct drm_syncobj_transfer tr = {}; tr.src_handle = tl; tr.src_point = 2; tr.dst_handle = carrier;
         struct drm_syncobj_handle ex = {}; ex.handle = carrier; ex.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE; ex.fd = -1;
         uint64_t p3 = 3;
-        if (xioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &tr) == 0 && xioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &ex) == 0 && ex.fd >= 0
+        if (tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_TRANSFER, &tr) == 0 && tt_drm_ioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &ex) == 0 && ex.fd >= 0
             && so_set_point(drm, carrier, tl, 3, ex.fd) && so_wait(drm, &tl, &p3, 1, 0) == 0) r |= 256;
         if (ex.fd >= 0) close(ex.fd);
         uint32_t other = so_create(drm), two[2] = { other, tl }; uint64_t pts[2] = { 9, 3 };
