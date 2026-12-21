@@ -1380,8 +1380,12 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
     std::function<bool(uint64_t, void *, size_t)> rd;
     uint64_t size = 0;
     if (job.cabinet[0] == u'#') {
-        tt::ScopedLock l(p->db->lock);
-        if (!p->db->stream_reader(job.cabinet.substr(1), rd, size)) return fail(p, u"The cabinet " + job.cabinet.substr(1) + u" is missing from the package");
+        bool ok = false;
+        {
+            tt::ScopedLock l(p->db->lock);
+            ok = p->db->stream_reader(job.cabinet.substr(1), rd, size);
+        }
+        if (!ok) return fail(p, u"The cabinet " + job.cabinet.substr(1) + u" is missing from the package");
         cab.read = rd;
     } else {
         ustr path;

@@ -799,6 +799,10 @@ typedef UINT (WINAPI *pfn_MsiSetTargetPathW)(DWORD, LPCWSTR, LPCWSTR);
 typedef UINT (WINAPI *pfn_MsiSetFeatureAttributesW)(DWORD, LPCWSTR, DWORD);
 typedef UINT (WINAPI *pfn_MsiVerifyDiskSpace)(DWORD);
 typedef UINT (WINAPI *pfn_MsiCloseHandle)(DWORD);
+typedef DWORD (WINAPI *pfn_MsiGetActiveDatabase)(DWORD);
+typedef int (WINAPI *pfn_MsiDatabaseIsTablePersistentW)(DWORD, LPCWSTR);
+typedef int (WINAPI *INSTALLUI_HANDLERW_t)(LPVOID, UINT, LPCWSTR);
+typedef INSTALLUI_HANDLERW_t (WINAPI *pfn_MsiSetExternalUIW)(INSTALLUI_HANDLERW_t, DWORD, LPVOID);
 typedef DWORD (WINAPI *pfn_MsiCreateRecord)(UINT);
 typedef UINT (WINAPI *pfn_MsiRecordSetStringW)(DWORD, UINT, LPCWSTR);
 typedef UINT (WINAPI *pfn_MsiRecordGetStringW)(DWORD, UINT, LPWSTR, DWORD *);
@@ -838,6 +842,26 @@ static void msi_probe(void *p)
     c->rec_get(c->hrec, 1, buf, &len);
 }
 
+typedef struct {
+    pfn_MsiDatabaseIsTablePersistentW is_pers;
+    DWORD hdb;
+    int called;
+    int db_ok;
+} MsiExtUiCtx;
+
+static int WINAPI msi_ext_ui_cb(LPVOID ctx, UINT msg_type, LPCWSTR msg)
+{
+    (void)msg;
+    MsiExtUiCtx *c = (MsiExtUiCtx *)ctx;
+    if ((msg_type & 0xFF000000u) == 0x01000000u /* INSTALLMESSAGE_ERROR */) {
+        c->called++;
+        /* Calling into the DB while handling missing #cabinet error must NOT deadlock on db->lock */
+        if (c->is_pers && c->hdb && c->is_pers(c->hdb, L"File") == 1 /* MSICONDITION_TRUE */)
+            c->db_ok++;
+    }
+    return 0;
+}
+
 static void msi_exec(pfn_MsiDatabaseOpenViewW pOpenV, pfn_MsiViewExecute pExec,
                      pfn_MsiCloseHandle pClose, DWORD hdb, LPCWSTR sql)
 {
@@ -874,6 +898,9 @@ static void test_msi_locks(void)
     pfn_MsiSetFeatureAttributesW pSetFA = (pfn_MsiSetFeatureAttributesW)GetProcAddress(hm, "MsiSetFeatureAttributesW");
     pfn_MsiVerifyDiskSpace pVerifyDS = (pfn_MsiVerifyDiskSpace)GetProcAddress(hm, "MsiVerifyDiskSpace");
     pfn_MsiCloseHandle pClose = (pfn_MsiCloseHandle)GetProcAddress(hm, "MsiCloseHandle");
+    pfn_MsiGetActiveDatabase pGetDb = (pfn_MsiGetActiveDatabase)GetProcAddress(hm, "MsiGetActiveDatabase");
+    pfn_MsiDatabaseIsTablePersistentW pIsPers = (pfn_MsiDatabaseIsTablePersistentW)GetProcAddress(hm, "MsiDatabaseIsTablePersistentW");
+    pfn_MsiSetExternalUIW pSetExtUI = (pfn_MsiSetExternalUIW)GetProcAddress(hm, "MsiSetExternalUIW");
     pfn_MsiCreateRecord pNewRec = (pfn_MsiCreateRecord)GetProcAddress(hm, "MsiCreateRecord");
     pfn_MsiRecordSetStringW pRecSet = (pfn_MsiRecordSetStringW)GetProcAddress(hm, "MsiRecordSetStringW");
     pfn_MsiRecordGetStringW pRecGet = (pfn_MsiRecordGetStringW)GetProcAddress(hm, "MsiRecordGetStringW");
@@ -905,6 +932,10 @@ static void test_msi_locks(void)
     msi_exec(pOpenV, pExec, pClose, hdb, L"INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'Comp1')");
     msi_exec(pOpenV, pExec, pClose, hdb, L"CREATE TABLE `Condition` (`Feature_` CHAR(38) NOT NULL, `Level` SHORT NOT NULL, `Condition` CHAR(255) PRIMARY KEY `Feature_`, `Level`)");
     msi_exec(pOpenV, pExec, pClose, hdb, L"INSERT INTO `Condition` (`Feature_`, `Level`, `Condition`) VALUES ('Main', 1, 'ProductVersion=\"1.0.0\"')");
+    msi_exec(pOpenV, pExec, pClose, hdb, L"CREATE TABLE `Media` (`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, `DiskPrompt` CHAR(64), `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72) PRIMARY KEY `DiskId`)");
+    msi_exec(pOpenV, pExec, pClose, hdb, L"INSERT INTO `Media` (`DiskId`, `LastSequence`, `DiskPrompt`, `Cabinet`, `VolumeLabel`, `Source`) VALUES (1, 1, 'Disk1', '#missing.cab', '', '')");
+    msi_exec(pOpenV, pExec, pClose, hdb, L"CREATE TABLE `File` (`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `FileSize` LONG NOT NULL, `Version` CHAR(72), `Language` CHAR(20), `Attributes` SHORT, `Sequence` SHORT NOT NULL PRIMARY KEY `File`)");
+    msi_exec(pOpenV, pExec, pClose, hdb, L"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, `Attributes`, `Sequence`) VALUES ('F1', 'Comp1', 'f1.txt', 16, '', '', 16384, 1)");
 
     /* SummaryInfoPersist under db->lock -> db->commit() */
     if (pGetSi && pSetSi && pPersSi) {
@@ -948,6 +979,21 @@ static void test_msi_locks(void)
             WCHAR pbuf[64]; DWORD plen = 64;
             CHECK(pGetProdProp(hpkg, L"ProductName", pbuf, &plen) == ERROR_SUCCESS && wcscmp(pbuf, L"Wave1396App") == 0,
                   "MsiGetProductPropertyW (read_product_property_val -> run_locked)");
+        }
+        /* Regression (#545): missing #cabinet fail() must release p->db->lock before invoking external UI callback */
+        if (pGetDb && pIsPers && pSetExtUI) {
+            DWORD hactdb = pGetDb(hpkg);
+            CHECK(hactdb != 0, "MsiGetActiveDatabase");
+            MsiExtUiCtx uictx = { pIsPers, hactdb, 0, 0 };
+            INSTALLUI_HANDLERW_t prev = pSetExtUI(msi_ext_ui_cb, 0x02u /* INSTALLLOGMODE_ERROR */, &uictx);
+            CHECK(pDoAct(hpkg, L"InstallInitialize") == ERROR_SUCCESS, "InstallInitialize");
+            CHECK(pDoAct(hpkg, L"InstallFiles") == ERROR_SUCCESS, "InstallFiles schedule");
+            UINT ifr = pDoAct(hpkg, L"InstallFinalize");
+            pSetExtUI(prev, 0, NULL);
+            CHECK(ifr == 1603u /* ERROR_INSTALL_FAILURE */, "InstallFinalize missing #cab expected 1603 got %u", ifr);
+            CHECK(uictx.called > 0 && uictx.db_ok == uictx.called,
+                  "external UI error callback DB check failed (called=%d db_ok=%d)", uictx.called, uictx.db_ok);
+            if (hactdb) pClose(hactdb);
         }
         /* SuspendThread stress against Package::lock, Database::lock, Record::lock */
         if (pSetProp && pGetProp && pGetProdProp && pNewRec && pRecSet && pRecGet) {
