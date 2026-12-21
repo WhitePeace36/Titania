@@ -1329,7 +1329,7 @@ extern "C" int tt_CoTaskMemDidAlloc(void *p)
     if (!g.spy) return tt_heap_size(p) != (SIZE_T)-1 ? 1 : 0;
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
     void *actual = g.spy->PreDidAlloc(p, sp);
-    int r = (actual && tt_heap_size(actual) != (SIZE_T)-1) ? 1 : 0;
+    int r = actual ? (tt_heap_size(actual) != (SIZE_T)-1 ? 1 : 0) : -1;
     return g.spy->PostDidAlloc(p, sp, r);
 }
 extern "C" void tt_CoTaskMemHeapMinimize(void)

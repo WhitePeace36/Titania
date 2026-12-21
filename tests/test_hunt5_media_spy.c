@@ -47,6 +47,13 @@ static volatile LONG g_spy_post_didalloc = 0;
 static volatile LONG g_spy_didalloc_ptr_mismatch = 0;
 static volatile LONG g_spy_pre_heapmin = 0;
 static volatile LONG g_spy_post_heapmin = 0;
+static volatile LONG g_spy_null_pre_getsize = 0;
+static volatile LONG g_spy_null_pre_didalloc = 0;
+static SIZE_T g_spy_last_post_getsize_in = 0;
+static int g_spy_last_post_didalloc_in = 0;
+static IPersistFile *g_reenter_pf = NULL;
+static volatile LONG g_reenter_pf_calls = 0;
+static HRESULT g_reenter_pf_hr = E_FAIL;
 static DWORD g_tls_req = TLS_OUT_OF_INDEXES;
 static DWORD g_tls_didalloc_req = TLS_OUT_OF_INDEXES;
 
@@ -71,6 +78,12 @@ static ULONG WINAPI spy_release(IMallocSpy *This) { return InterlockedDecrement(
 static SIZE_T WINAPI spy_pre_alloc(IMallocSpy *This, SIZE_T cb)
 {
     (void)This;
+    if (g_reenter_pf) {
+        IPersistFile *pf = g_reenter_pf;
+        g_reenter_pf = NULL;
+        g_reenter_pf_hr = IPersistFile_IsDirty(pf);
+        InterlockedIncrement(&g_reenter_pf_calls);
+    }
     SIZE_T eff = cb ? cb : 1;
     if (g_tls_req != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_req, (LPVOID)(uintptr_t)eff);
     InterlockedIncrement(&g_spy_allocs);
@@ -147,6 +160,7 @@ static void *WINAPI spy_pre_getsize(IMallocSpy *This, void *p, BOOL f)
 {
     (void)This;
     InterlockedIncrement(&g_spy_pre_getsize);
+    if (g_spy_null_pre_getsize) return NULL;
     if (!p || !f) return p;
     uint64_t *hdr = (uint64_t *)((BYTE *)p - SPY_HDR);
     if (hdr[0] != SPY_MAGIC) {
@@ -159,6 +173,7 @@ static SIZE_T WINAPI spy_post_getsize(IMallocSpy *This, SIZE_T cb, BOOL f)
 {
     (void)This;
     InterlockedIncrement(&g_spy_post_getsize);
+    g_spy_last_post_getsize_in = cb;
     return (f && cb != (SIZE_T)-1 && cb >= SPY_HDR) ? (cb - SPY_HDR) : cb;
 }
 static void *WINAPI spy_pre_didalloc(IMallocSpy *This, void *p, BOOL f)
@@ -166,6 +181,7 @@ static void *WINAPI spy_pre_didalloc(IMallocSpy *This, void *p, BOOL f)
     (void)This;
     InterlockedIncrement(&g_spy_pre_didalloc);
     if (g_tls_didalloc_req != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_didalloc_req, p);
+    if (g_spy_null_pre_didalloc) return NULL;
     if (!p || !f) return p;
     uint64_t *hdr = (uint64_t *)((BYTE *)p - SPY_HDR);
     if (hdr[0] != SPY_MAGIC) {
@@ -179,6 +195,7 @@ static int WINAPI spy_post_didalloc(IMallocSpy *This, void *p, BOOL f, int r)
     (void)This;
     (void)f;
     InterlockedIncrement(&g_spy_post_didalloc);
+    g_spy_last_post_didalloc_in = r;
     if (g_tls_didalloc_req != TLS_OUT_OF_INDEXES && p != TlsGetValue(g_tls_didalloc_req))
         InterlockedIncrement(&g_spy_didalloc_ptr_mismatch);
     return r;
@@ -1110,11 +1127,29 @@ static void test_task_malloc_and_guid(void)
             CHECK(IMalloc_DidAlloc(m, p) == 1, "IMalloc::DidAlloc(64) == 1");
             int stack_dummy = 0;
             CHECK(IMalloc_DidAlloc(m, &stack_dummy) == 0, "IMalloc::DidAlloc(stack) == 0");
+
+            /* PreGetSize / PreDidAlloc returning NULL -> PostGetSize gets (SIZE_T)-1, PostDidAlloc gets -1 */
+            g_spy_last_post_getsize_in = 0;
+            g_spy_null_pre_getsize = 1;
+            SIZE_T nsz = IMalloc_GetSize(m, p);
+            g_spy_null_pre_getsize = 0;
+            CHECK(g_spy_last_post_getsize_in == (SIZE_T)-1 && nsz == (SIZE_T)-1,
+                  "PreGetSize(NULL) -> PostGetSize(-1) (in=%lu ret=%lu)",
+                  (unsigned long)g_spy_last_post_getsize_in, (unsigned long)nsz);
+
+            g_spy_last_post_didalloc_in = 0;
+            g_spy_null_pre_didalloc = 1;
+            int nda = IMalloc_DidAlloc(m, p);
+            g_spy_null_pre_didalloc = 0;
+            CHECK(g_spy_last_post_didalloc_in == -1 && nda == -1,
+                  "PreDidAlloc(NULL) -> PostDidAlloc(-1) (in=%d ret=%d)",
+                  g_spy_last_post_didalloc_in, nda);
+
             IMalloc_HeapMinimize(m);
             IMalloc_Free(m, p);
-            CHECK(g_spy_pre_getsize == pgs0 + 1 && g_spy_post_getsize == pogs0 + 1,
+            CHECK(g_spy_pre_getsize == pgs0 + 2 && g_spy_post_getsize == pogs0 + 2,
                   "IMalloc::GetSize invoked Pre/PostGetSize");
-            CHECK(g_spy_pre_didalloc == pda0 + 2 && g_spy_post_didalloc == poda0 + 2,
+            CHECK(g_spy_pre_didalloc == pda0 + 3 && g_spy_post_didalloc == poda0 + 3,
                   "IMalloc::DidAlloc invoked Pre/PostDidAlloc");
             CHECK(g_spy_pre_heapmin == phm0 + 1 && g_spy_post_heapmin == pohm0 + 1,
                   "IMalloc::HeapMinimize invoked Pre/PostHeapMinimize");
@@ -1123,6 +1158,45 @@ static void test_task_malloc_and_guid(void)
         IMalloc_Release(m);
     }
     check_spy_balanced("task_malloc", a0, f0, bad0, uns0);
+
+    /* avifil32 IPersistFile::GetCurFile must drop parent_->mutex_ before tt_co_wcsdup (IMallocSpy re-entrancy) */
+    {
+        static const GUID CLSID_AVIFile_t = { 0x00020000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        LONG aa0 = g_spy_allocs, af0 = g_spy_frees, abad0 = g_spy_bad_hdr, auns0 = g_spy_unspied_free;
+        IPersistFile *pf = NULL;
+        HRESULT ahr = CoCreateInstance(&CLSID_AVIFile_t, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistFile, (void **)&pf);
+        CHECK(ahr == S_OK && pf != NULL, "CoCreateInstance(CLSID_AVIFile, IPersistFile) hr=%#lx", (unsigned long)ahr);
+        if (pf) {
+            WCHAR tmpdir[MAX_PATH], avipath[MAX_PATH];
+            DWORD tlen = GetTempPathW(MAX_PATH, tmpdir);
+            CHECK(tlen > 0 && tlen < MAX_PATH - 32, "GetTempPathW");
+            if (tlen > 0 && tlen < MAX_PATH - 32) {
+                wcscpy(avipath, tmpdir);
+                wcscat(avipath, L"wave1432_getcurfile_reentry.avi");
+                ahr = IPersistFile_Load(pf, avipath, OF_CREATE | OF_WRITE);
+                CHECK(ahr == S_OK, "avifil32 IPersistFile::Load(OF_CREATE) hr=%#lx", (unsigned long)ahr);
+                if (ahr == S_OK) {
+                    g_reenter_pf_calls = 0;
+                    g_reenter_pf_hr = E_FAIL;
+                    g_reenter_pf = pf;
+                    LPOLESTR cur = NULL;
+                    ahr = IPersistFile_GetCurFile(pf, &cur);
+                    g_reenter_pf = NULL;
+                    CHECK(ahr == S_OK && cur != NULL && wcscmp(cur, avipath) == 0,
+                          "avifil32 IPersistFile::GetCurFile hr=%#lx", (unsigned long)ahr);
+                    CHECK(g_reenter_pf_calls == 1 && g_reenter_pf_hr == S_OK,
+                          "avifil32 GetCurFile dropped mutex before IMallocSpy::PreAlloc (calls=%ld hr=%#lx)",
+                          (long)g_reenter_pf_calls, (unsigned long)g_reenter_pf_hr);
+                    CoTaskMemFree(cur);
+                }
+                IPersistFile_Release(pf);
+                DeleteFileW(avipath);
+            } else {
+                IPersistFile_Release(pf);
+            }
+        }
+        check_spy_balanced("avifil32_reentry", aa0, af0, abad0, auns0);
+    }
 
     /* CoCreateGuid: NULL guard + non-zero RFC 4122 v4 GUIDs */
     CHECK(CoCreateGuid(NULL) == E_INVALIDARG, "CoCreateGuid(NULL) == E_INVALIDARG");

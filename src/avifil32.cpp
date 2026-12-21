@@ -1038,12 +1038,16 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
 HRESULT WINAPI AviFileImpl::PersistTearOff::GetCurFile(WCHAR **ppszFileName)
 {
     if (!ppszFileName) return E_POINTER;
-    MutexGuard lk(&parent_->mutex_);
-    if (parent_->cur_file_w_.empty()) {
+    std::vector<WCHAR> cur;
+    {
+        MutexGuard lk(&parent_->mutex_);
+        cur = parent_->cur_file_w_;
+    }
+    if (cur.empty()) {
         *ppszFileName = nullptr;
         return S_FALSE;
     }
-    WCHAR *dup = tt_co_wcsdup(parent_->cur_file_w_.data());
+    WCHAR *dup = tt_co_wcsdup(cur.data());
     if (!dup) return E_OUTOFMEMORY;
     *ppszFileName = dup;
     return S_OK;

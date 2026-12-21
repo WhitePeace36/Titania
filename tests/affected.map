@@ -7133,6 +7133,7 @@ src/mf_video_classes.cpp       ^test_hunt5_media_spy\b
 src/dxva2.cpp                  ^test_hunt5_media_spy\b
 src/msdmo.cpp                  ^test_hunt5_media_spy\b
 src/audio.cpp                  ^test_hunt5_media_spy\b
+src/avifil32.cpp               ^test_hunt5_media_spy\b
 src/mmdevapi.cpp               ^test_hunt5_media_spy\b
 src/dsound.cpp                 ^test_hunt5_media_spy\b
 src/dsound_capture.cpp         ^test_hunt5_media_spy\b
