@@ -2428,7 +2428,7 @@ static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG di
     if (newpos) *newpos = target;
     return TRUE;
 }
-static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
+static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
 {
     static void *s_qif, *s_sif;
     if (tt_ntdll_hooked(&s_sif, "NtSetInformationFile") || tt_ntdll_hooked(&s_qif, "NtQueryInformationFile"))
@@ -2442,6 +2442,10 @@ static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos
     if (newpos) *newpos = r;
     return TRUE;
 }
+static WINAPI BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
+{
+    return file_set_pointer_ex(h, dist, newpos, method);
+}
 static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
 {
     if (hi && (!tt_mem_readable(hi, sizeof *hi) || !tt_mem_writable(hi, sizeof *hi))) {
@@ -2449,7 +2453,7 @@ static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
         return 0xFFFFFFFF;
     }
     LONGLONG d = hi ? ((LONGLONG)*hi << 32) | (DWORD)lo : lo, np;
-    if (!tt_SetFilePointerEx(h, d, &np, method)) return 0xFFFFFFFF;
+    if (!file_set_pointer_ex(h, d, &np, method)) return 0xFFFFFFFF;
     if (hi) *hi = (LONG)(np >> 32);
     if ((DWORD)np == 0xFFFFFFFF) tt_set_last_error(0);   /* tells a valid INVALID_SET_FILE_POINTER apart; else GLE stays */
     return (DWORD)np;
@@ -2466,7 +2470,7 @@ static __attribute__((noinline)) WINAPI BOOL get_fsize_via_nt(void *fn, HANDLE h
     *sz = sc->stdi.EndOfFile;
     return TRUE;
 }
-static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
+static BOOL file_get_size_ex(HANDLE h, LONGLONG *sz)
 {
     static void *s_qif;
     if (void *fn = tt_ntdll_hooked(&s_qif, "NtQueryInformationFile")) return get_fsize_via_nt(fn, h, sz);
@@ -2479,6 +2483,10 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a link opened as itself: no data (fstat: the target path's length) */
     return TRUE;
+}
+static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
+{
+    return file_get_size_ex(h, sz);
 }
 /* the bytes on disk: a sparse file's allocated 64 KB units, a directory's 0, else the size (Win11) */
 static DWORD compressed_size(const char *path, DWORD *hi)
@@ -2700,7 +2708,7 @@ static WINAPI BOOL tt_GetVolumePathNameA(const char *p, char *out, DWORD n) { re
 static WINAPI DWORD tt_GetFileSize(HANDLE h, DWORD *hi)
 {
     LONGLONG s;
-    if (!tt_GetFileSizeEx(h, &s)) return 0xFFFFFFFF;
+    if (!file_get_size_ex(h, &s)) return 0xFFFFFFFF;
     if (hi) {
         if (!tt_mem_writable(hi, sizeof(*hi))) { tt_set_last_error(ERROR_NOACCESS); return 0xFFFFFFFF; }
         *hi = (DWORD)(s >> 32);

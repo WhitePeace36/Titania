@@ -435,14 +435,33 @@ static WINAPI BOOL tt_RestoreDC(HDC h, int level)
 
 /* ---- attributes */
 /* metafile DCs record the colours they are given */
-static inline void mf_hook_text(gdi_dc *dc, COLORREF c) { if (dc->mf) tt_mf_color(dc, MF_TEXTCOLOR, c); }
-static inline void mf_hook_bk(gdi_dc *dc, COLORREF c) { if (dc->mf) tt_mf_color(dc, MF_BKCOLOR, c); }
+static WINAPI __attribute__((noinline, cold)) void mf_color_cold(gdi_dc *dc, int rec, COLORREF c) { tt_mf_color(dc, rec, c); }
+static WINAPI __attribute__((noinline, cold)) void mf_int_cold(gdi_dc *dc, int rec, int v) { tt_mf_int(dc, rec, v); }
+static WINAPI __attribute__((noinline, cold)) void mf_select_cold(gdi_dc *dc, HGDIOBJ obj, gdi_obj *o) { tt_mf_select(dc, obj, o); }
+static inline void mf_hook_text(gdi_dc *dc, COLORREF c) { if (__builtin_expect(dc->mf != nullptr, 0)) mf_color_cold(dc, MF_TEXTCOLOR, c); }
+static inline void mf_hook_bk(gdi_dc *dc, COLORREF c) { if (__builtin_expect(dc->mf != nullptr, 0)) mf_color_cold(dc, MF_BKCOLOR, c); }
 template <class T> static inline void mf_hook_none(gdi_dc *, T) {}
 #define mf_hook_charextra mf_hook_none
 #define mf_hook_layout mf_hook_none
+static inline __attribute__((always_inline)) bool dc_fast_noop_val(HDC h, int fast_id, uint32_t want)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h;
+    if (__builtin_expect(!v, 0)) return false;
+    const dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
+    uint32_t seq1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(seq1 & 1u) && __atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v, 1)) {
+        int dtype = __atomic_load_n(&s.type, __ATOMIC_RELAXED);
+        uint32_t cur = __atomic_load_n(&s.vals[fast_id], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1, 1))
+            return dtype != G_METADC && dtype != G_ENHMETADC && cur == want;
+    }
+    return false;
+}
 #define DC_GETSET(name, field, fast_id, T, def)                                                                     \
     static WINAPI TT_NOSP T tt_Get##name(HDC h) { return (T)dc_get_state_fast(h, fast_id, (uint32_t)(def), true); } \
-    static WINAPI T tt_Set##name(HDC h, T v) { gdi_lock_hold g; gdi_dc *dc = gdi_get_dc_locked(h); if (!dc) return (T)def; mf_hook_##field(dc, v); T o = (T)dc->s.field; dc->s.field = v; dc_fast_publish(dc); return o; }
+    static WINAPI __attribute__((noinline)) T set_##field##_slow(HDC h, T v) { gdi_lock_hold g; gdi_dc *dc = gdi_get_dc_locked(h); if (!dc) return (T)def; mf_hook_##field(dc, v); T o = (T)dc->s.field; dc->s.field = v; dc_fast_publish(dc); return o; } \
+    static WINAPI TT_NOSP T tt_Set##name(HDC h, T v) { if (__builtin_expect(dc_fast_noop_val(h, fast_id, (uint32_t)v), 0)) return v; return set_##field##_slow(h, v); }
 DC_GETSET(TextColor, text, DC_FAST_TEXT, COLORREF, 0xFFFFFFFF)
 DC_GETSET(BkColor, bk, DC_FAST_BK, COLORREF, 0xFFFFFFFF)
 static WINAPI COLORREF tt_GetDCBrushColor(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? (COLORREF)dc->s.dc_brush : 0xFFFFFFFFu; }
@@ -488,13 +507,18 @@ static WINAPI DWORD tt_SetLayout(HDC h, DWORD v)
     return o;
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetBkMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_BKMODE, 0u, true); }
-static WINAPI int tt_SetBkMode(HDC h, int m)
+static WINAPI __attribute__((noinline)) int set_bkmode_slow(HDC h, int m)
 {
     gdi_lock_hold g; gdi_dc *dc = gdi_get_dc_locked(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (dc->mf) tt_mf_int(dc, MF_BKMODE, m);
+    if (__builtin_expect(dc->mf != nullptr, 0)) mf_int_cold(dc, MF_BKMODE, m);
     if (dc->type == G_METADC) return 1;
     int o = dc->s.bkmode; dc->s.bkmode = m; dc_fast_publish(dc); return o;
+}
+static WINAPI TT_NOSP int tt_SetBkMode(HDC h, int m)
+{
+    if (__builtin_expect(dc_fast_noop_val(h, DC_FAST_BKMODE, (uint32_t)m), 0)) return m;
+    return set_bkmode_slow(h, m);
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetROP2(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_ROP2, 0u, true); }
 static WINAPI int tt_SetROP2(HDC h, int r) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; if (dc->mf) tt_mf_int(dc, MF_ROP2, r); if (dc->type == G_METADC) return 1; int o = dc->s.rop2; dc->s.rop2 = r; dc_fast_publish(dc); return o; }
@@ -1173,7 +1197,7 @@ static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b)
 extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc);
 extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs);
 
-static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
+static WINAPI __attribute__((noinline)) HGDIOBJ select_object_slow(HDC h, HGDIOBJ obj)
 {
     gdi_lock_hold g;
     gdi_dc *dc = gdi_get_dc_locked(h);
@@ -1205,7 +1229,7 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
     case G_PAL: tt_set_last_error(ERROR_INVALID_FUNCTION); return nullptr;
     default: return nullptr;
     }
-    if (dc->mf) tt_mf_select(dc, obj, o);
+    if (__builtin_expect(dc->mf != nullptr, 0)) mf_select_cold(dc, obj, o);
     HGDIOBJ old = *slot;
     if (old == obj) return old;
     o->selected++;
@@ -1213,6 +1237,28 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
     deselect(gdi_get_locked(old));
     dc_fast_publish(dc);
     return old;
+}
+static WINAPI TT_NOSP HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h;
+    HGDIOBJ obj32 = (HGDIOBJ)(uintptr_t)(uint32_t)(uintptr_t)obj;
+    if (__builtin_expect(v != 0 && obj32 != nullptr, 1)) {
+        const dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
+        uint32_t seq1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!(seq1 & 1u) && __atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v, 1)) {
+            int dtype = __atomic_load_n(&s.type, __ATOMIC_RELAXED);
+            HGDIOBJ pen = __atomic_load_n(&s.objs[DC_OBJ_PEN], __ATOMIC_RELAXED);
+            HGDIOBJ br  = __atomic_load_n(&s.objs[DC_OBJ_BRUSH], __ATOMIC_RELAXED);
+            HGDIOBJ fnt = __atomic_load_n(&s.objs[DC_OBJ_FONT], __ATOMIC_RELAXED);
+            HGDIOBJ bmp = __atomic_load_n(&s.objs[DC_OBJ_BITMAP], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1, 1) &&
+                dtype != G_METADC && dtype != G_ENHMETADC &&
+                (obj32 == pen || obj32 == br || obj32 == fnt || (dtype == G_MEMDC && obj32 == bmp)))
+                return obj32;
+        }
+    }
+    return select_object_slow(h, obj);
 }
 static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_current_object_slow(HDC h, UINT type)
 {
@@ -1262,7 +1308,7 @@ static WINAPI TT_NOSP HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)
     }
     return get_current_object_slow(h, type);
 }
-static WINAPI HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
+static WINAPI __attribute__((noinline)) HGDIOBJ select_palette_slow(HDC h, HGDIOBJ pal, BOOL bg)
 {
     (void)bg;
     gdi_lock_hold g;
@@ -1270,12 +1316,29 @@ static WINAPI HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
     gdi_obj *p = gdi_get_locked(pal, G_PAL);
     if (!dc || !p) return nullptr;
     pal = p->handle;
-    if (dc->mf) tt_mf_select(dc, pal, p);
+    if (__builtin_expect(dc->mf != nullptr, 0)) mf_select_cold(dc, pal, p);
     if (dc->type == G_METADC) { dc->s.palette = pal; dc_fast_publish(dc); return (HGDIOBJ)(uintptr_t)1; }
     HGDIOBJ old = dc->s.palette;
     p->selected++; dc->s.palette = pal; deselect(gdi_get_locked(old));
     dc_fast_publish(dc);
     return old;
+}
+static WINAPI TT_NOSP HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h;
+    HGDIOBJ pal32 = (HGDIOBJ)(uintptr_t)(uint32_t)(uintptr_t)pal;
+    if (__builtin_expect(!v || !pal32, 0)) return nullptr;
+    const dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
+    uint32_t seq1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(seq1 & 1u) && __atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v, 1)) {
+        int dtype = __atomic_load_n(&s.type, __ATOMIC_RELAXED);
+        HGDIOBJ cur = __atomic_load_n(&s.objs[DC_OBJ_PAL], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1, 1) &&
+            dtype != G_METADC && dtype != G_ENHMETADC && cur == pal32)
+            return pal32;
+    }
+    return select_palette_slow(h, pal, bg);
 }
 static WINAPI UINT tt_RealizePalette(HDC h)
 {

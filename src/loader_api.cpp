@@ -49,7 +49,7 @@ static bool hooked_builtin_drop(tt_module *m)
         if (*it == m) { hooked_builtin_attached.erase(it); return true; }
     return false;
 }
-static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
+static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     DWORD err = 0;
@@ -263,7 +263,7 @@ static bool free_datafile(HMODULE h)
     tt_alt_res_unload(h);
     return true;
 }
-static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
+static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
     /* Windows 26100 (oracle p10.ldr.loadex.*): no name, a file handle (reserved), a flag above 0x8000, or AS_DATAFILE
      * with AS_DATAFILE_EXCLUSIVE are ERROR_INVALID_PARAMETER; LOAD_PACKAGED_LIBRARY needs a package identity */

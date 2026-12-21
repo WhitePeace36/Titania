@@ -40,8 +40,20 @@ L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l,
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR)
 namespace tt_crt { int crt_case_compat(void *loc, const unsigned char *map, int c, bool upper); }
-static CDECL int tt__tolower_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, false), c, false); }
-static CDECL int tt__toupper_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, true), c, true); }
+static CDECL __attribute__((noinline, cold)) int crt_case_l_slow_ms(int c, void *loc, bool upper)
+{
+    return tt_crt::crt_case_compat(loc, crt_case_of(loc, upper), c, upper);
+}
+static CDECL __attribute__((no_stack_protector)) int tt__tolower_l(int c, void *loc)
+{
+    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_lower_cur()[c];
+    return crt_case_l_slow_ms(c, loc, false);
+}
+static CDECL __attribute__((no_stack_protector)) int tt__toupper_l(int c, void *loc)
+{
+    if (__builtin_expect(!loc && (unsigned)c < 256u, 1)) return crt_upper_cur()[c];
+    return crt_case_l_slow_ms(c, loc, true);
+}
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */
@@ -838,21 +850,25 @@ static CDECL int tt__strset_s(char *dst, size_t sz, int val)
     return 0;
 }
 
-static CDECL void tt__freea(void *p)
+static CDECL __attribute__((noinline)) void freea_heap_ms(void *base)
+{
+    tt_heap_free(base);
+}
+static CDECL __attribute__((no_stack_protector)) void tt__freea(void *p)
 {
     if (!p) return;
     /* _malloca prepends a marker header (16 bytes on x64, 8 bytes on i386):
      * _ALLOCA_S_STACK_MARKER (0xCCCC) = stack (do not free),
      * _ALLOCA_S_HEAP_MARKER  (0xDDDD) = heap  (free base pointer). */
     constexpr size_t MARKER_SZ = sizeof(void *) == 8 ? 16u : 8u;
+    if (__builtin_expect((uintptr_t)p < MARKER_SZ, 0)) return;
     const uint8_t *base = (const uint8_t *)p - MARKER_SZ;
     uint32_t marker = 0;
-    if (tt_mem_readable(base, sizeof marker))
-        memcpy(&marker, base, sizeof marker);
+    if (!tt_peek_u32(base, &marker)) return;
     if (marker == 0xCCCCu) return;
-    if (marker == 0xDDDDu) { tt_heap_free((void *)base); return; }
+    if (marker == 0xDDDDu) freea_heap_ms((void *)base);
 }
-static CDECL void tt__freea_s(void *p) { tt__freea(p); }
+static CDECL __attribute__((no_stack_protector)) void tt__freea_s(void *p) { tt__freea(p); }
 
 static WINAPI void tt__freefls(void *p)
 {

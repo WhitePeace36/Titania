@@ -943,7 +943,7 @@ static void overlapped_done(OVERLAPPED *o)
     o->InternalHigh = 0;
     __atomic_store_n(&o->Internal, 0, __ATOMIC_SEQ_CST);
     tt_ov_wake_if_needed(o);
-    if (o->hEvent) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent"))(o->hEvent);
+    if (o->hEvent) TT_BUILTIN_FN("kernel32", SetEvent, BOOL, HANDLE)(o->hEvent);
 }
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)
 {

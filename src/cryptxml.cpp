@@ -396,33 +396,10 @@ struct Arena {
     const WCHAR *dup_u8(const char *s)
     {
         if (!s) return nullptr;
-        std::vector<WCHAR> tmp;
-        const unsigned char *p = (const unsigned char *)s;
-        while (*p) {
-            uint32_t cp = 0;
-            if (*p < 0x80) { cp = *p++; }
-            else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
-                cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
-                p += 2;
-            } else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
-                cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
-                p += 3;
-            } else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
-                cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
-                     ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
-                p += 4;
-            } else { cp = 0xFFFD; p++; }
-            if (cp <= 0xFFFF) {
-                tmp.push_back((WCHAR)cp);
-            } else if (cp <= 0x10FFFF) {
-                cp -= 0x10000;
-                tmp.push_back((WCHAR)(0xD800 + (cp >> 10)));
-                tmp.push_back((WCHAR)(0xDC00 + (cp & 0x3FF)));
-            }
-        }
-        tmp.push_back(0);
-        auto buf = std::make_unique<WCHAR[]>(tmp.size());
-        memcpy(buf.get(), tmp.data(), tmp.size() * sizeof(WCHAR));
+        std::u16string u16 = tt_utf8_to_u16(s);
+        auto buf = std::make_unique<WCHAR[]>(u16.size() + 1);
+        if (!u16.empty()) memcpy(buf.get(), u16.data(), u16.size() * sizeof(WCHAR));
+        buf[u16.size()] = 0;
         const WCHAR *res = buf.get();
         wstrings.push_back(std::move(buf));
         return res;
@@ -443,52 +420,7 @@ struct Arena {
 
 bool decode_base64(const char *s, size_t len, std::vector<BYTE> &out)
 {
-    out.clear();
-    if (!s && len) return false;
-    static const signed char tab[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-    };
-    int vals[4];
-    int n = 0;
-    bool saw_pad = false;
-    const unsigned char *p = (const unsigned char *)s;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = p[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-        signed char v = tab[c];
-        if (v == -1) return false;
-        if (saw_pad && v != -2) return false;
-        if (v == -2) saw_pad = true;
-        vals[n++] = v;
-        if (n == 4) {
-            if (vals[0] < 0 || vals[1] < 0) return false;
-            out.push_back((BYTE)((vals[0] << 2) | (vals[1] >> 4)));
-            if (vals[2] >= 0) {
-                out.push_back((BYTE)(((vals[1] & 0x0F) << 4) | (vals[2] >> 2)));
-                if (vals[3] >= 0)
-                    out.push_back((BYTE)(((vals[2] & 0x03) << 6) | vals[3]));
-            } else if (vals[3] != -2) {
-                return false;
-            }
-            n = 0;
-        }
-    }
-    return n == 0;
+    return tt_base64_decode(s, len, out, TT_B64_SKIP_WS | TT_B64_REQUIRE_PAD);
 }
 
 bool decode_base64(const std::string &s, std::vector<BYTE> &out)
@@ -3296,38 +3228,15 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
     if (cs == CHARSET_UTF8 || cs == CHARSET_AUTO) {
         out.assign(xml_utf8.begin(), xml_utf8.end());
     } else if (cs == CHARSET_UTF16LE || cs == CHARSET_UTF16BE) {
-        auto emit_u16 = [&](WCHAR w) {
+        std::u16string u16 = tt_utf8_to_u16(xml_utf8);
+        out.reserve(u16.size() * 2);
+        for (char16_t w : u16) {
             if (cs == CHARSET_UTF16LE) {
                 out.push_back((BYTE)(w & 0xFFu));
                 out.push_back((BYTE)(w >> 8));
             } else {
                 out.push_back((BYTE)(w >> 8));
                 out.push_back((BYTE)(w & 0xFFu));
-            }
-        };
-        for (size_t i = 0; i < xml_utf8.size(); ) {
-            unsigned char c = (unsigned char)xml_utf8[i];
-            uint32_t cp = c;
-            if (c < 0x80) { i += 1; }
-            else if ((c & 0xE0) == 0xC0 && i + 1 < xml_utf8.size()) {
-                cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(xml_utf8[i + 1] & 0x3F);
-                i += 2;
-            } else if ((c & 0xF0) == 0xE0 && i + 2 < xml_utf8.size()) {
-                cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(xml_utf8[i + 1] & 0x3F) << 6) | (uint32_t)(xml_utf8[i + 2] & 0x3F);
-                i += 3;
-            } else if ((c & 0xF8) == 0xF0 && i + 3 < xml_utf8.size()) {
-                cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(xml_utf8[i + 1] & 0x3F) << 12) |
-                     ((uint32_t)(xml_utf8[i + 2] & 0x3F) << 6) | (uint32_t)(xml_utf8[i + 3] & 0x3F);
-                i += 4;
-            } else { i += 1; cp = 0xFFFD; }
-            if (cp <= 0xFFFFu) {
-                emit_u16((WCHAR)cp);
-            } else if (cp <= 0x10FFFFu) {
-                cp -= 0x10000u;
-                emit_u16((WCHAR)(0xD800u + (cp >> 10)));
-                emit_u16((WCHAR)(0xDC00u + (cp & 0x3FFu)));
-            } else {
-                emit_u16((WCHAR)0xFFFDu);
             }
         }
     } else {

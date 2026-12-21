@@ -255,8 +255,17 @@ static void ads_unlink_children(const char *base_unix)
 
 /* ------------------------------------------------------------------ path-based APIs */
 
-#define PATH_API_A(name, body) static WINAPI BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
-#define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
+static inline const char *w2u_sbo(const WCHAR *p, char (&ubuf)[512], char **heap_out)
+{
+    *heap_out = nullptr;
+    if (!p) return nullptr;
+    int n = tt_utf16_to_utf8(p, -1, ubuf, (int)sizeof ubuf);
+    if (n > 0) return ubuf;
+    *heap_out = tt_w2u(p, -1);
+    return *heap_out;
+}
+#define PATH_API_A(name, body) static BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
+#define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char ubuf[512]; char *heap = nullptr; BOOL r = u8_##name(w2u_sbo(p, ubuf, &heap)); free(heap); return r; }
 
 static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr);
 /* share.cpp's view of attributes and directories */
@@ -352,7 +361,7 @@ static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_lin
     }
     return 123 /* ERROR_INVALID_NAME */;
 }
-static WINAPI BOOL u8_DeleteFile(LPCSTR p)
+static BOOL u8_DeleteFile(LPCSTR p)
 {
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     if (has_trailing_sep(p)) {
@@ -388,7 +397,7 @@ static bool path_has_wildcards(const char *p)
 extern "C" void tt_dirwatch_flush(void);
 void tt_dirwatch_root_removed(dev_t dev, ino_t ino);   /* dirwatch.cpp */
 
-static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
+static BOOL u8_RemoveDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
@@ -439,7 +448,7 @@ static bool sd_denies_dir_write(const void *sa)
     }
     return true;
 }
-static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
+static BOOL u8_CreateDirectory(LPCSTR p, void *sa)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -512,14 +521,6 @@ static int device_attrs(const char *wpath)
     return kind;
 }
 extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp */
-static inline const char *w2u_sbo(const WCHAR *p, char (&ubuf)[512], char **heap_out)
-{
-    *heap_out = nullptr;
-    int n = tt_utf16_to_utf8(p, -1, ubuf, (int)sizeof ubuf);
-    if (n > 0) return ubuf;
-    *heap_out = tt_w2u(p, -1);
-    return *heap_out;
-}
 static DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
@@ -649,7 +650,7 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
  * file systems. No new name: DeleteFile. */
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
-static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
 /* both names resolve to the same entry (case-insensitively): a case change ("a.txt" -> "A.TXT") gives the entry the
  * new name as written, Windows keeps that case (bug: the host rename onto itself left "a.txt"); the same name is a
  * successful no-op. The written name loses trailing dots and blanks as Win32 strips them. Takes and returns ub. */
@@ -693,7 +694,7 @@ static NTSTATUS case_rename(const char *ua, const char *ub, ULONG flags)
     if (renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ua, RENAME_NOREPLACE)) tt_log("MoveFile: %s left as %s (%s)\n", ua, t.c_str(), strerror(errno));
     return e == EEXIST ? (NTSTATUS)0xC0000035 /* OBJECT_NAME_COLLISION */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
 }
-static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
+static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
@@ -751,7 +752,7 @@ static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a,
  * As Windows, both files stay open across the renames: the replaced one sharing everything, the
  * replacement exclusively, so any other open of the replacement (or the same file named twice)
  * fails with ERROR_SHARING_VIOLATION. */
-static WINAPI BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
+static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     (void)flags; (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -863,7 +864,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
+static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
 static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, nullptr, nullptr, nullptr); }
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
 { if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
@@ -898,7 +899,7 @@ static bool peb_cwd_w(std::u16string &out)
     return true;
 }
 
-static WINAPI DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
+static DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
 {
     std::u16string ws;
     char *w = peb_cwd_w(ws) ? tt_w2u((const WCHAR *)ws.c_str(), (int)ws.size()) : tt_cwd_get();
@@ -936,7 +937,7 @@ static std::string full_path_str(const char *in);
 /* the process keeps the Windows string, as given ("c:\\" stays lowercase, Win11), and a 32-bit one does not report
  * C:\windows\system32 as the SysWOW64 that redirection made of it (relative names resolve through the string with
  * the redirection state of the moment: tt_win_to_unix) */
-static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
+static BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     char root[4] = {};
@@ -1004,7 +1005,7 @@ static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n)
 /* GetTempPath: the first of TMP, TEMP, USERPROFILE that is set, else the Windows directory; as a full path
  * ("C:" is the current directory of C:) with one trailing backslash. A variable set to "" is taken too: the
  * result is "\\" alone (Windows 11; libuv tmpdir; bug: the next variable was used) */
-static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf, DWORD *need_w = nullptr)
+static DWORD u8_GetTempPath(DWORD n, LPSTR buf, DWORD *need_w = nullptr)
 {
     char *t = nullptr;
     for (const char *v : { "TMP", "TEMP", "USERPROFILE" })
@@ -1132,23 +1133,23 @@ static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
 extern void tt_sync_wow64_fsredir_tls64(DWORD val);
 static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
 {
-    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    NTSTATUS st;
-    if (!old || !tt_probe_write_val(old, (void *)(uintptr_t)tt_wow64_fsredir_off, &st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (TT_64) { tt_set_last_nt_error((NTSTATUS)0xC0000002 /* STATUS_NOT_IMPLEMENTED */); return FALSE; }
+    NTSTATUS st = (NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */;
+    if (!old || !tt_probe_write_val(old, (void *)(uintptr_t)tt_wow64_fsredir_off, &st)) { tt_set_last_nt_error(st); return FALSE; }
     tt_wow64_fsredir_off = true;
     tt_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return TRUE;
 }
 static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old)
 {
-    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (TT_64) { tt_set_last_nt_error((NTSTATUS)0xC0000002 /* STATUS_NOT_IMPLEMENTED */); return FALSE; }
     tt_wow64_fsredir_off = (DWORD)(uintptr_t)old;
     tt_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return TRUE;
 }
 static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
 {
-    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (TT_64) { tt_set_last_nt_error((NTSTATUS)0xC0000002 /* STATUS_NOT_IMPLEMENTED */); return FALSE; }
     tt_wow64_fsredir_off = !on;
     tt_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return TRUE;

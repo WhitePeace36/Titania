@@ -324,6 +324,21 @@ struct QBuf {
 };
 enum Kind { SOURCE, SUBMIX, MASTER };
 
+struct SendList {
+    std::vector<Send> v;
+    inline void swap(std::vector<Send> &other);
+    inline void clear();
+    inline void erase_at(size_t i);
+    inline ~SendList();
+    bool empty() const { return v.empty(); }
+    size_t size() const { return v.size(); }
+    Send &operator[](size_t i) { return v[i]; }
+    const Send &operator[](size_t i) const { return v[i]; }
+    auto begin() { return v.begin(); }
+    auto end() { return v.end(); }
+    auto begin() const { return v.begin(); }
+    auto end() const { return v.end(); }
+};
 struct Voice {
     Kind kind;
     Engine *e;
@@ -333,7 +348,7 @@ struct Voice {
     float vol = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
     XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
     std::vector<Svf> fstate;
-    std::vector<Send> sends;
+    SendList sends;
     std::vector<Fx> fx;
     std::vector<float> in, a, b, tmp, mix_buf;   /* input mix (submix/master), work buffers */
     /* source voices */
@@ -363,8 +378,50 @@ struct Voice {
     /* destroyed during a processing pass (from a callback on the engine thread): out of Engine::voices,
      * no more callbacks or processing, freed at the end of the pass (Engine::doomed) */
     bool dead = false;
+    uint32_t send_refcount = 0;        /* number of active sends targeting this voice */
+    size_t voice_idx = (size_t)-1;     /* slot index inside Engine::voices for O(1) lookup & swap-pop */
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
     Voice() { for (float &v : chvol) v = 1.0f; }
+};
+inline void SendList::swap(std::vector<Send> &other)
+{
+    for (const Send &s : v) if (s.dst) s.dst->send_refcount--;
+    v.swap(other);
+    for (const Send &s : v) if (s.dst) s.dst->send_refcount++;
+}
+inline void SendList::clear()
+{
+    for (const Send &s : v) if (s.dst) s.dst->send_refcount--;
+    v.clear();
+}
+inline void SendList::erase_at(size_t i)
+{
+    if (v[i].dst) v[i].dst->send_refcount--;
+    v.erase(v.begin() + (ptrdiff_t)i);
+}
+inline SendList::~SendList() { clear(); }
+struct VoiceList {
+    std::vector<Voice *> v;
+    void push_back(Voice *x) { x->voice_idx = v.size(); v.push_back(x); }
+    void swap_pop(Voice *x)
+    {
+        size_t idx = x->voice_idx;
+        if (idx >= v.size() || v[idx] != x) return;
+        Voice *last = v.back();
+        v[idx] = last;
+        last->voice_idx = idx;
+        v.pop_back();
+        x->voice_idx = (size_t)-1;
+    }
+    bool contains(const Voice *x) const { return x && x->voice_idx < v.size() && v[x->voice_idx] == x; }
+    bool empty() const { return v.empty(); }
+    size_t size() const { return v.size(); }
+    Voice *back() const { return v.back(); }
+    Voice *operator[](size_t i) const { return v[i]; }
+    auto begin() { return v.begin(); }
+    auto end() { return v.end(); }
+    auto begin() const { return v.begin(); }
+    auto end() const { return v.end(); }
 };
 /* an operation kept for CommitChanges: the voices it touches (destroying either drops it) */
 enum PendingOp : uint8_t {
@@ -419,8 +476,10 @@ struct EngineLock {
 };
 class EngineHold {
     EngineLock &l_;
+    tt_unwind_entry on_unwind_;
 public:
-    explicit EngineHold(EngineLock &l) : l_(l) { l_.acquire(); }
+    __attribute__((always_inline)) explicit EngineHold(EngineLock &l)
+        : l_(l), on_unwind_((l_.acquire(), &l_), [](void *p) { static_cast<EngineLock *>(p)->release(); }) {}
     ~EngineHold() { l_.release(); }
     EngineHold(const EngineHold &) = delete;
     EngineHold &operator=(const EngineHold &) = delete;
@@ -428,7 +487,7 @@ public:
 class Engine {
 public:
     EngineLock lock;
-    std::vector<Voice *> voices;   /* creation order */
+    VoiceList voices;   /* O(1) membership + swap-pop removal */
     Voice *master = nullptr;
     std::vector<IXAudio2EngineCallback *> cbs;
     std::vector<Pending> pending;   /* operation sets */
@@ -507,6 +566,8 @@ public:
         while (!voices.empty()) destroy(voices.back(), true);
         if (dev_event) close_h(dev_event);
         close_h(wake);
+        pthread_cond_destroy(&busy_cv);
+        pthread_mutex_destroy(&busy_mx);
         pthread_mutex_destroy(&lock.m);
     }
 
@@ -593,18 +654,15 @@ public:
     }
     bool alive(Voice *v)
     {
-        return std::find(voices.begin(), voices.end(), v) != voices.end() && !v->dead;
+        return voices.contains(v) && !v->dead;
     }
     bool used_as_output(Voice *d)
     {
-        for (Voice *v : voices) for (Send &s : v->sends) if (s.dst == d) return true;
-        if (Voice *dv = (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE))
-            for (Voice *v : doomed) if (v == dv) for (Send &s : v->sends) if (s.dst == d) return true;
-        return false;
+        return d && d->send_refcount != 0;
     }
     bool has_other_voices(Voice *v)
     {
-        for (Voice *o : voices) if (o != v) return true;
+        if (voices.size() > (voices.contains(v) ? 1u : 0u)) return true;
         if (Voice *dv = (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE))
             for (Voice *o : doomed) if (o == dv && o != v) return true;
         return false;

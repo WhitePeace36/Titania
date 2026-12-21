@@ -109,7 +109,39 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
         if (!b) return (char *)last;
     }
 }
-static CDECL char *tt_strstr(const char *s, const char *n) { return ((char*)strstr(s, n)); }
+static CDECL __attribute__((noinline)) char *strstr_slow_ms(const char *s, const char *n)
+{
+    return (char *)strstr(s, n);
+}
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
+char *tt_strstr(const char *s, const char *n)
+{
+    unsigned char n0 = (unsigned char)n[0];
+    if (!n0) return (char *)s;
+    unsigned char n1 = (unsigned char)n[1];
+    if (!n1) {
+        for (;; s++) {
+            unsigned char b = (unsigned char)*s;
+            if (b == n0) return (char *)s;
+            if (!b) return nullptr;
+        }
+    }
+    unsigned partials = 0;
+    for (;; s++) {
+        unsigned char b = (unsigned char)*s;
+        if (!b) return nullptr;
+        if (b != n0) continue;
+        if ((unsigned char)s[1] != n1) continue;
+        size_t j = 2;
+        for (;;) {
+            unsigned char nj = (unsigned char)n[j];
+            if (!nj) return (char *)s;
+            if ((unsigned char)s[j] != nj) break;
+            if (++j >= 32) return strstr_slow_ms(s, n);
+        }
+        if (++partials >= 32) return strstr_slow_ms(s + 1, n);
+    }
+}
 static CDECL char *tt_strpbrk(const char *s, const char *a) { return ((char*)strpbrk(s, a)); }
 static CDECL size_t tt_strspn(const char *s, const char *a) { return strspn(s, a); }
 static CDECL size_t tt_strcspn(const char *s, const char *a) { return strcspn(s, a); }
@@ -253,13 +285,19 @@ CDECL int tt_crt::tt_isspace(int c) { return ct(c, 8); }
 CDECL int tt_crt::tt_isupper(int c) { return ct(c, 1); }
 CDECL int tt_crt::tt_islower(int c) { return ct(c, 2); }
 CDECL int tt_crt::tt_isxdigit(int c) { return ct(c, 0x80); }
+static CDECL __attribute__((noinline, cold)) const unsigned short *crt_pctype_loc_str_ms(void *loc) { return crt_pctype_of(loc); }
+static inline __attribute__((always_inline)) int ct_l(int c, void *loc, int m)
+{
+    const unsigned short *tab = __builtin_expect(!loc, 1) ? crt_pctype_cur() : crt_pctype_loc_str_ms(loc);
+    return crt_ctype(tab, c, m);
+}
 static CDECL int tt_ispunct(int c) { return ct(c, 0x10); }
-static CDECL int tt__ispunct_l(int c, void *loc) { return crt_ctype(crt_pctype_of(loc), c, 0x10); }
+static CDECL TT_NOSP int tt__ispunct_l(int c, void *loc) { return ct_l(c, loc, 0x10); }
 CDECL int tt_crt::tt_isprint(int c) { return ct(c, 0x157); }
 CDECL int tt_crt::tt_isgraph(int c) { return ct(c, 0x117); }
 CDECL int tt_crt::tt_iscntrl(int c) { return ct(c, 0x20); }
 static CDECL int tt_isblank(int c) { return c == '\t' ? 0x40 : ct(c, 0x40); }   /* the tab is no _BLANK in the "C" table */
-static CDECL int tt__isblank_l(int c, void *loc) { return crt_ctype(crt_pctype_of(loc), c, 0x40); }   /* not the tab (Wine's ucrtbase misc test) */
+static CDECL TT_NOSP int tt__isblank_l(int c, void *loc) { return ct_l(c, loc, 0x40); }   /* not the tab (Wine's ucrtbase misc test) */
 static CDECL int tt_iswalpha(WCHAR c);
 static CDECL int tt___iswcsym(WCHAR c) { return tt_iswalnum(c) || c == '_'; }
 static CDECL int tt___iswcsymf(WCHAR c) { return tt_iswalpha(c) || c == '_'; }

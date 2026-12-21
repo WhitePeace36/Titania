@@ -26,6 +26,7 @@
  * FXEcho, FXMasteringLimiter, FXReverb) and the 2.9 meter and reverb by their 2.8/2.9 CLSIDs.
  */
 #include "xaudio2_internal.h"
+#include "util/com_alloc.h"
 namespace tt_xa2 {
 /* ------------------------------------------------------------------ formats */
 
@@ -267,7 +268,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     v->in_ch = ch ? ch : mix ? mix->nChannels : 2;
     v->in_rate = rate ? rate : mix ? mix->nSamplesPerSec : 48000;
     v->in_mask = !ch && mask && (UINT32)__builtin_popcount(mask) == v->in_ch ? mask : default_mask(v->in_ch);
-    tt_heap_free(mix);
+    tt_CoTaskMemFree(mix);
     WAVEFORMATEXTENSIBLE f = {};
     f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)v->in_ch; f.Format.nSamplesPerSec = v->in_rate;
     f.Format.wBitsPerSample = 32; f.Format.nBlockAlign = (WORD)(4 * v->in_ch); f.Format.nAvgBytesPerSec = v->in_rate * 4 * v->in_ch;
@@ -306,14 +307,21 @@ void release_fx(Voice *v) { release_fx_list(v->fx); }
 void Engine::destroy(Voice *v, bool force)
 {
     EngineHold l(lock);
-    if (std::find(voices.begin(), voices.end(), v) == voices.end()) return;
+    if (!voices.contains(v)) return;
     /* (traces only: a log line per misuse under the lock the mixer takes every period stalled the audio thread
      * behind a full stderr pipe) */
     if (!force && used_as_output(v)) { TT_TRACE("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
     if (!force && v->kind == MASTER && has_other_voices(v)) { TT_TRACE("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
-    for (size_t i = 0; i < voices.size(); i++) if (voices[i] == v) { voices.erase(voices.begin() + i); break; }
-    for (Voice *o : voices)   /* forced: nobody sends to it any more */
-        for (size_t i = 0; i < o->sends.size(); i++) if (o->sends[i].dst == v) { o->sends.erase(o->sends.begin() + i); i--; }
+    voices.swap_pop(v);
+    if (v != (Voice *)__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE)) v->sends.clear();
+    if (v->send_refcount != 0) {   /* forced: nobody sends to it any more */
+        auto scrub = [v](Voice *o) {
+            for (size_t i = 0; i < o->sends.size(); i++)
+                if (o->sends[i].dst == v) { o->sends.erase_at(i); i--; }
+        };
+        for (Voice *o : voices) scrub(o);
+        for (Voice *o : doomed) scrub(o);
+    }
     size_t k = 0;   /* its operation sets: as a source and as a destination */
     for (size_t i = 0; i < pending.size(); i++)
         if (pending[i].v != v && pending[i].d != v) { if (k != i) pending[k] = std::move(pending[i]); k++; }

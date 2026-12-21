@@ -28,6 +28,7 @@
 #include "ui.h"
 #include "nls.h"
 #include "controls_ref.h"
+#include "util/endian.h"
 #include "util/guest_probe.h"
 #include <vector>
 
@@ -529,9 +530,9 @@ bool add_buttons(toolbar *t, int at, int n, const BYTE *src, bool ansi)
     for (int k = 0; k < n; k++) {
         TBBUTTON_ tb = {};
         memcpy(&tb, src + (size_t)k * step, std::min<size_t>(step, sizeof tb));
-        if (step < sizeof tb) {   /* the old 20-byte TBBUTTON (32-bit): dwData and iString right after fsStyle and two reserved bytes */
+        if (step >= 20 && step < sizeof tb) {   /* the old 20-byte TBBUTTON (32-bit): dwData and iString right after fsStyle and two reserved bytes */
             const BYTE *p = src + (size_t)k * step;
-            tb.dwData = *(const DWORD *)(p + 12); tb.iString = (INT_PTR)*(const LONG *)(p + 16);
+            tb.dwData = tt_rd32_le(p + 12); tb.iString = (INT_PTR)(int32_t)tt_rd32_le(p + 16);
         }
         button b;
         b.image = tb.iBitmap; b.id = tb.idCommand; b.state = tb.fsState; b.style = tb.fsStyle; b.data = tb.dwData;

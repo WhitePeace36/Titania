@@ -1480,7 +1480,7 @@ static CDECL void tt___std_exception_copy(const exception_data *src, exception_d
     if (!src || !dst) return;
     if (src->do_free && src->what) {
         size_t n = strlen(src->what) + 1;
-        char *s = (char *)((void *(CDECL *)(size_t))tt_builtin_lookup("msvcrt", "malloc"))(n);
+        char *s = (char *)TT_BUILTIN_CDECL("msvcrt", malloc, void *, size_t)(n);
         if (s) { memcpy(s, src->what, n); dst->what = s; dst->do_free = true; return; }
     }
     dst->what = src->what;
@@ -1489,7 +1489,7 @@ static CDECL void tt___std_exception_copy(const exception_data *src, exception_d
 static CDECL void tt___std_exception_destroy(exception_data *d)
 {
     if (!d) return;
-    if (d->do_free) ((void (CDECL *)(void *))tt_builtin_lookup("msvcrt", "free"))((void *)d->what);
+    if (d->do_free) TT_BUILTIN_CDECL("msvcrt", free, void, void *)((void *)d->what);
     d->what = nullptr; d->do_free = false;
 }
 static CDECL void __attribute__((noreturn)) tt___std_terminate(void) { terminate_now(); }
@@ -1504,10 +1504,10 @@ static CDECL void tt___telemetry_main_invoke_trigger(void *mod) { (void)mod; }
 static CDECL void tt___telemetry_main_return_trigger(void *mod) { (void)mod; }
 
 /* ---- loader wrappers vcruntime uses for itself ---- */
-static CDECL DWORD tt___vcrt_GetModuleFileNameW(HMODULE m, WCHAR *b, DWORD n) { return ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(m, b, n); }
-static CDECL HMODULE tt___vcrt_GetModuleHandleW(const WCHAR *n) { return ((HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW"))(n); }
-static CDECL HMODULE tt___vcrt_LoadLibraryExW(const WCHAR *n, HANDLE f, DWORD fl) { return ((HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD))tt_builtin_lookup("kernel32", "LoadLibraryExW"))(n, f, fl); }
-static CDECL BOOL tt___vcrt_InitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return ((BOOL (WINAPI *)(void *, DWORD, DWORD))tt_builtin_lookup("kernel32", "InitializeCriticalSectionEx"))(cs, spin, fl); }
+static CDECL DWORD tt___vcrt_GetModuleFileNameW(HMODULE m, WCHAR *b, DWORD n) { return TT_BUILTIN_FN("kernel32", GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(m, b, n); }
+static CDECL HMODULE tt___vcrt_GetModuleHandleW(const WCHAR *n) { return TT_BUILTIN_FN("kernel32", GetModuleHandleW, HMODULE, const WCHAR *)(n); }
+static CDECL HMODULE tt___vcrt_LoadLibraryExW(const WCHAR *n, HANDLE f, DWORD fl) { return TT_BUILTIN_FN("kernel32", LoadLibraryExW, HMODULE, const WCHAR *, HANDLE, DWORD)(n, f, fl); }
+static CDECL BOOL tt___vcrt_InitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return TT_BUILTIN_FN("kernel32", InitializeCriticalSectionEx, BOOL, void *, DWORD, DWORD)(cs, spin, fl); }
 
 /* type_info's vftable (data export "??_7type_info@@6B@"): the RTTI descriptors of every MSVC program point at
  * it. One virtual function, the scalar deleting destructor, which frees the cached undecorated name. */

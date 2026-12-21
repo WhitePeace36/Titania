@@ -288,7 +288,7 @@ static __attribute__((noinline, cold)) void log_to_unicode(UINT vk, UINT scan, U
     tt_log("user32: ToUnicode(vk=0x%02X scan=0x%X flags=0x%X hkl=%p) -> %d ch0=0x%04X%s\n",
            vk, scan, flags, hkl, ret, (unsigned)ch0, last ? " (no more logged)" : "");
 }
-static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l)
+static UINT map_vk_ex_w(UINT c, UINT t, HANDLE l)
 {
     HANDLE eff = l ? l : tt_user_thread_hkl();
     UINT r = (t == 3 /* MAPVK_VSC_TO_VK_EX */ && c == 0xE11Du) ? 0x13u /* VK_PAUSE */ :
@@ -297,12 +297,9 @@ static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l)
     if (__builtin_expect(tt_debug >= 1, 0)) log_map_vk(c, t, eff, r);
     return r;
 }
-static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_MapVirtualKeyExW(c, t, NULL); }
-static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l);
-static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyExA(c, t, tt_user_thread_hkl()); }
-static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
+static UINT map_vk_ex_a(UINT c, UINT t, HANDLE l)
 {
-    UINT r = tt_MapVirtualKeyExW(c, t, l);
+    UINT r = map_vk_ex_w(c, t, l);
     if (t == 2 && (r & 0xFFFF) >= 0x80) {   /* MAPVK_VK_TO_CHAR: the character in the ANSI code page */
         WCHAR w = (WCHAR)r; char a[8]; BOOL lossy = FALSE;
         typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
@@ -312,6 +309,10 @@ static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
     }
     return r;
 }
+static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return map_vk_ex_w(c, t, l); }
+static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return map_vk_ex_w(c, t, NULL); }
+static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return map_vk_ex_a(c, t, NULL); }
+static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
 /* GetKeyNameText: the names Windows' keyboard layouts give the keys without a character (by scan
  * code, extended keys separately), in the layout's language (English; German for de layouts); keys
  * that type a character are named by it, upper case. lParam bit 24: extended, bit 25: "don't care"
@@ -862,9 +863,23 @@ struct thread_cursor_state {
     int show_delta;
     bool cursor_set = false;
 };
+namespace tt_user32 { size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DWORD> *overflow); }
+struct tid_list_sbo {
+    DWORD sbo[4];
+    std::vector<DWORD> overflow;
+    size_t count = 0;
+    explicit tid_list_sbo(DWORD tid) { count = tt_user32::attached_queue_tids_sbo(tid, sbo, 4, &overflow); }
+    const DWORD *data() const { return overflow.empty() ? sbo : overflow.data(); }
+    const DWORD *begin() const { return data(); }
+    const DWORD *end() const { return data() + count; }
+};
 static const HCURSOR DEFAULT_THREAD_CURSOR = (HCURSOR)(uintptr_t)32514 /* IDC_WAIT */;
 static pthread_mutex_t cursor_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<thread_cursor_state> thread_cursors;
+static uint32_t g_cursor_shared_epoch = 1;
+static __thread HCURSOR tls_cursor = DEFAULT_THREAD_CURSOR;
+static __thread DWORD tls_cursor_tid = 0;
+static __thread uint32_t tls_cursor_epoch = 0;
 
 static thread_cursor_state *find_tcs_locked(DWORD tid, bool create)
 {
@@ -888,27 +903,29 @@ static bool queue_owns_cursor(DWORD tid)
 }
 void tt_user32::cursor_on_attach(DWORD from, DWORD to)
 {
-    std::vector<DWORD> tids;
-    attached_queue_tids(to, tids);
+    tid_list_sbo tids(to);
     bool has_from = false;
     for (DWORD x : tids) if (x == from) { has_from = true; break; }
-    if (!has_from) tids.push_back(from);
     pthread_mutex_lock(&cursor_state_lock);
     HCURSOR fc = DEFAULT_THREAD_CURSOR;
     uint64_t fg = 0;
     bool fset = false;
     if (thread_cursor_state *fs = find_tcs_locked(from, false)) { fc = fs->cursor; fg = fs->gen; fset = fs->cursor_set; }
-    for (DWORD x : tids) {
+    auto apply = [&](DWORD x) {
         thread_cursor_state *s = find_tcs_locked(x, true);
         s->cursor = fc;
         s->gen = fg;
         s->cursor_set = fset;
-    }
+    };
+    for (DWORD x : tids) apply(x);
+    if (!has_from) apply(from);
+    __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&cursor_state_lock);
 }
 void tt_user32::cursor_thread_exit(DWORD tid)
 {
     if (!tid) return;
+    if (tls_cursor_tid == tid) tls_cursor_tid = 0;
     pthread_mutex_lock(&cursor_state_lock);
     for (size_t i = 0; i < thread_cursors.size(); i++) {
         if (thread_cursors[i].tid == tid) {
@@ -961,8 +978,7 @@ void tt_user_cursor_reapply(void)
 }
 static int queue_show_count_for(DWORD tid)
 {
-    std::vector<DWORD> tids;
-    attached_queue_tids(tid, tids);
+    tid_list_sbo tids(tid);
     int total = 0;
     pthread_mutex_lock(&cursor_state_lock);
     for (DWORD x : tids) {
@@ -999,8 +1015,7 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
         if (sync_thread) {
             DWORD tid = (DWORD)tt_ensure_thread()->tid;
             uint64_t cg = __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED);
-            std::vector<DWORD> tids;
-            attached_queue_tids(tid, tids);
+            tid_list_sbo tids(tid);
             int total = 0;
             pthread_mutex_lock(&cursor_state_lock);
             for (DWORD x : tids) {
@@ -1010,7 +1025,12 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
                 s->cursor_set = true;
                 total += s->show_delta;
             }
+            uint32_t ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
+                                         : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&cursor_state_lock);
+            tls_cursor = c;
+            tls_cursor_tid = tid;
+            tls_cursor_epoch = ep;
             show_cursor_count = total;
         }
     }
@@ -1044,52 +1064,79 @@ static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
 {
     (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    std::vector<DWORD> tids;
-    attached_queue_tids(tid, tids);
+    tid_list_sbo tids(tid);
     HCURSOR prev = DEFAULT_THREAD_CURSOR;
     uint64_t prev_gen = 0;
+    uintptr_t v = (uintptr_t)c;
+    bool is_sys = !v || (v >= 32512 && v < 32700);
+    uint64_t new_gen = 0;
+    uint32_t ep = 0;
     pthread_mutex_lock(&cursor_state_lock);
     if (thread_cursor_state *s = find_tcs_locked(tid, false)) { prev = s->cursor; prev_gen = s->gen; }
-    pthread_mutex_unlock(&cursor_state_lock);
-    /* not a cursor (neither a system one nor one of ours): NULL with ERROR_INVALID_CURSOR_HANDLE, the cursor stays
-     * (Windows, Wine cursoricon.c tests; bug: taken). The current one was checked when it was set. */
-    uintptr_t v = (uintptr_t)c;
-    uint64_t new_gen = 0;
-    if (v) {
-        if (c == prev) new_gen = prev_gen;
-        else if (v >= 32512 && v < 32700) new_gen = 0;
-        else {
-            new_gen = tt_cursoricon_gen(c);
-            if (!new_gen) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
+    if (is_sys || c == prev) {
+        new_gen = (v && c == prev) ? prev_gen : 0;
+        for (DWORD x : tids) {
+            thread_cursor_state *s = find_tcs_locked(x, true);
+            s->cursor = c;
+            s->gen = new_gen;
+            s->cursor_set = true;
         }
+        ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
+                            : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&cursor_state_lock);
+    } else {
+        pthread_mutex_unlock(&cursor_state_lock);
+        /* not a cursor (neither a system one nor one of ours): NULL with ERROR_INVALID_CURSOR_HANDLE, the cursor stays
+         * (Windows, Wine cursoricon.c tests; bug: taken). The current one was checked when it was set. */
+        new_gen = tt_cursoricon_gen(c);
+        if (!new_gen) { tt_set_last_error(1402 /* ERROR_INVALID_CURSOR_HANDLE */); return NULL; }
+        pthread_mutex_lock(&cursor_state_lock);
+        for (DWORD x : tids) {
+            thread_cursor_state *s = find_tcs_locked(x, true);
+            s->cursor = c;
+            s->gen = new_gen;
+            s->cursor_set = true;
+        }
+        ep = tids.count > 1 ? __atomic_add_fetch(&g_cursor_shared_epoch, 1u, __ATOMIC_RELEASE)
+                            : __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&cursor_state_lock);
     }
-    pthread_mutex_lock(&cursor_state_lock);
-    for (DWORD x : tids) {
-        thread_cursor_state *s = find_tcs_locked(x, true);
-        s->cursor = c;
-        s->gen = new_gen;
-        s->cursor_set = true;
-    }
-    pthread_mutex_unlock(&cursor_state_lock);
+    tls_cursor = c;
+    tls_cursor_tid = tid;
+    tls_cursor_epoch = ep;
     if (queue_owns_cursor(tid)) tt_set_cursor_internal(c, false, false);
     /* a destroyed previous cursor (DestroyCursor of the active one; its slot maybe reused since) is no cursor any more: NULL */
     return (uintptr_t)prev >= 0x10000 && (!prev_gen || tt_cursoricon_gen(prev) != prev_gen) ? NULL : prev;
 }
-static WINAPI HCURSOR tt_GetCursor(void)
+static WINAPI __attribute__((noinline, cold)) HCURSOR get_cursor_slow(void)
 {
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     pthread_mutex_lock(&cursor_state_lock);
     thread_cursor_state *s = find_tcs_locked(tid, false);
     HCURSOR c = s ? s->cursor : DEFAULT_THREAD_CURSOR;
+    uint32_t ep = __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&cursor_state_lock);
+    tls_cursor = c;
+    tls_cursor_tid = tid;
+    tls_cursor_epoch = ep;
     return c;
+}
+static WINAPI TT_NOSP HCURSOR tt_GetCursor(void)
+{
+    tt_thread *me = tt_current();
+    if (__builtin_expect(me != nullptr, 1)) {
+        DWORD tid = (DWORD)me->tid;
+        if (__builtin_expect(tls_cursor_tid == tid &&
+                             tls_cursor_epoch == __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_ACQUIRE), 1))
+            return tls_cursor;
+    }
+    return get_cursor_slow();
 }
 static WINAPI int tt_ShowCursor(BOOL show)
 {
     (void)my_queue();
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    std::vector<DWORD> tids;
-    attached_queue_tids(tid, tids);
+    tid_list_sbo tids(tid);
     int total = 0;
     pthread_mutex_lock(&cursor_state_lock);
     thread_cursor_state *me = find_tcs_locked(tid, true);

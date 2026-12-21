@@ -3824,7 +3824,10 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         if (async) {
             struct AsyncDllArg { Ptr<Package> pkg; ustr dll, target; bool ignore, temp; };
             auto *arg = new (std::nothrow) AsyncDllArg{ ref(p), dll, target, ignore, temp };
-            if (!arg) return ignore ? ERROR_SUCCESS : 14 /* ERROR_OUTOFMEMORY */;
+            if (!arg) {
+                if (temp) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(dll));
+                return ignore ? ERROR_SUCCESS : 14 /* ERROR_OUTOFMEMORY */;
+            }
             auto entry_fn = +[](void *pv) WINAPI -> DWORD {
                 std::unique_ptr<AsyncDllArg> a(static_cast<AsyncDllArg *>(pv));
                 UINT r = run_dll(a->pkg.get(), a->dll, a->target, a->ignore);
@@ -3834,7 +3837,11 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
             DWORD tid = 0;
             void *th = k32<void *(WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(
                 nullptr, 0, entry_fn, arg, 0, &tid);
-            if (!th) { delete arg; return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE; }
+            if (!th) {
+                if (temp) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(dll));
+                delete arg;
+                return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+            }
             {
                 tt::ScopedLock l(p->lock);
                 p->async_threads.push_back(th);

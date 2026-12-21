@@ -357,17 +357,19 @@ static WINAPI BOOL tt_SetSystemTime(const void *st)
 static WINAPI BOOL tt_SetLocalTime(const void *st) { return tt_SetSystemTime(st); }
 
 /* ------------------------------------------------------------------ ntdll */
-namespace { struct STRING_ { USHORT Length, MaximumLength; char *Buffer; }; struct USTRING_ { USHORT Length, MaximumLength; WCHAR *Buffer; }; }
-static WINAPI void tt_RtlInitString(STRING_ *s, const char *src)
-{
-    if (!s) return;
-    size_t n = 0;
-    if (src) tt_safe_strnlen(src, 1, 0xFFFE, &n);
-    s->Length = (USHORT)n; s->MaximumLength = src ? (USHORT)(n + 1) : 0; s->Buffer = (char *)src;
-}
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+namespace { struct STRING_ { USHORT Length, MaximumLength; char *Buffer; }; struct USTRING_ { USHORT Length, MaximumLength; WCHAR *Buffer; }; }
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) void tt_RtlInitString(STRING_ *s, const char *src)
+{
+    if (__builtin_expect(!s, 0)) return;
+    size_t n = 0;
+    if (src) {
+        while (n < 0xFFFE && src[n]) n++;
+    }
+    s->Length = (USHORT)n; s->MaximumLength = src ? (USHORT)(n + 1) : 0; s->Buffer = (char *)src;
+}
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
 static WINAPI TT_NOSP void tt_RtlSetLastWin32Error(DWORD e) { tt_set_last_error(e); }

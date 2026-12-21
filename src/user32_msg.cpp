@@ -503,14 +503,22 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PostMessageA(HWND h, UINT m, WPARAM wp, LPARAM
     }
     return tt_PostMessageW(h, m, wp, lp);
 }
-static WINAPI BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_a_char_slow(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (value_char_msg(m) && !char_atow(m, &wp, MAP_POST)) return TRUE;
+    if (!char_atow(m, &wp, MAP_POST)) return TRUE;
     return tt_PostThreadMessageW(tid, m, wp, lp);
 }
-static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+static WINAPI TT_NOSP BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    if (__builtin_expect(is_value_char_msg(m), 0) && tt_acp_table) {
+        bool dbcs = tt_acp == 932u || tt_acp == 936u || tt_acp == 949u || tt_acp == 950u || tt_acp == 1361u;
+        if (!(tt_acp_ascii && ((m != WM_CHAR && (wp & 0xFFFFu) < 0x80u) || (!dbcs && wp < 0x80u))))
+            return post_thread_message_a_char_slow(tid, m, wp, lp);
+    }
+    return tt_PostThreadMessageW(tid, m, wp, lp);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+{
     pthread_mutex_lock(&tt_threads_lock);
     tt_thread *t = tt_threads;
     while (t && (DWORD)t->tid != tid) t = t->next;
@@ -521,6 +529,17 @@ static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp
     if (!r && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) == &dead_queue) tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID: it ended */);
     tt_thread_unref(t);
     return r;
+}
+static WINAPI TT_NOSP BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (__builtin_expect(m < 0x0400u && pointer_message_winapi(m, wp, lp), 0)) {
+        tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
+        return FALSE;
+    }
+    tt_thread *me = tt_current();
+    if (__builtin_expect(me != NULL && (DWORD)me->tid == tid, 1))
+        return queue_post_fast_ms(me, NULL, m, wp, lp);
+    return post_thread_message_slow(tid, m, wp, lp);
 }
 WINAPI void tt_user32::tt_PostQuitMessage(int code)
 {

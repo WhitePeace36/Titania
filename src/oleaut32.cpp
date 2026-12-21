@@ -359,30 +359,61 @@ static HRESULT record_copy(const VARIANT *src, VARIANT *out)
 /* What VariantClear/VariantCopy accept (Wine's VARIANT_ValidateType, pinned by oleaut32:vartest IsValidVariantClearVT):
  * base types below VT_VOID except 15, VT_RECORD and VT_CLSID; no VT_VECTOR/VT_RESERVED; no by-ref or array of
  * VT_EMPTY/VT_NULL. A few compares, so the clear/copy fast paths stay free of calls. */
-bool tt_oa_vt_valid(VARTYPE vt)
+static inline __attribute__((always_inline)) bool oa_vt_valid_inline(VARTYPE vt)
 {
     VARTYPE b = vt & VT_TYPEMASK;
     if (vt & (VT_VECTOR | VT_RESERVED)) return false;
     if (b == 15 || !(b < VT_VOID || b == VT_RECORD || b == VT_CLSID)) return false;
     return !((vt & (VT_BYREF | VT_ARRAY)) && b <= VT_NULL);
 }
+bool tt_oa_vt_valid(VARTYPE vt) { return oa_vt_valid_inline(vt); }
 
-extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
+static WINAPI __attribute__((noinline, noipa, cold)) void variant_clear_record_ms(VARIANT *v)
+{
+    if (v->rec.pRecInfo) {
+        IRecordInfo *ri = (IRecordInfo *)v->rec.pRecInfo;
+        ri->RecordClear(v->rec.pvRecord);
+        task_free(v->rec.pvRecord);
+        ri->Release();
+    }
+}
+static WINAPI __attribute__((noinline, noipa, cold)) HRESULT variant_copy_record_ms(const VARIANT *src, VARIANT *out)
+{
+    return record_copy(src, out);
+}
+static WINAPI __attribute__((noinline, noipa)) HRESULT variant_clear_array_ms(SAFEARRAY *psa)
+{
+    return tt_SafeArrayDestroy(psa);
+}
+static WINAPI __attribute__((noinline, noipa)) HRESULT variant_copy_array_ms(SAFEARRAY *src, SAFEARRAY **out)
+{
+    return tt_SafeArrayCopy(src, out);
+}
+static WINAPI __attribute__((noinline, noipa)) void variant_bstr_free_ms(BSTR b)
+{
+    tt_SysFreeString(b);
+}
+static WINAPI __attribute__((noinline, noipa)) BSTR variant_bstr_dup_ms(BSTR b)
+{
+    return tt_SysAllocStringByteLen((const char *)b, b ? tt_SysStringByteLen(b) : 0);
+}
+
+static WINAPI __attribute__((noinline, noipa)) void variant_unk_release_ms(IUnknown *u)
+{
+    u->Release();
+}
+
+extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_VariantClear(VARIANT *v)
 {
     if (!v) return E_INVALIDARG;
-    if (!tt_oa_vt_valid(v->vt)) return DISP_E_BADVARTYPE;
+    if (!oa_vt_valid_inline(v->vt)) return DISP_E_BADVARTYPE;
     if (!(v->vt & VT_BYREF)) {
-        if (v->vt & VT_ARRAY) { if (v->parray) { HRESULT hr = tt_SafeArrayDestroy(v->parray); if (hr < 0) return hr; } }
+        if (v->vt & VT_ARRAY) { if (v->parray) { HRESULT hr = variant_clear_array_ms(v->parray); if (hr < 0) return hr; } }
         else switch (v->vt) {
-        case VT_BSTR: tt_SysFreeString(v->bstrVal); break;
-        case VT_UNKNOWN: case VT_DISPATCH: if (v->punkVal) v->punkVal->Release(); break;
+        case VT_BSTR: if (v->bstrVal) variant_bstr_free_ms(v->bstrVal); break;
+        case VT_UNKNOWN: case VT_DISPATCH: if (v->punkVal) variant_unk_release_ms(v->punkVal); break;
         case VT_RECORD:   /* the record's contents, then its memory (CoTaskMem, as VariantCopy and RecordCreate) */
-            if (v->rec.pRecInfo) {
-                IRecordInfo *ri = (IRecordInfo *)v->rec.pRecInfo;
-                ri->RecordClear(v->rec.pvRecord);
-                task_free(v->rec.pvRecord);
-                ri->Release();
-            }
+            variant_clear_record_ms(v);
             break;
         default: break;
         }
@@ -391,23 +422,23 @@ extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
     return S_OK;
 }
 
-extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
+extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
 {
     if (!dst || !src) return E_INVALIDARG;
     /* Windows checks the source type first, also for src == dst; VT_CLSID can be cleared but not copied */
-    if ((src->vt & VT_TYPEMASK) == VT_CLSID || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
+    if ((src->vt & VT_TYPEMASK) == VT_CLSID || !oa_vt_valid_inline(src->vt)) return DISP_E_BADVARTYPE;
     if (dst == src) return S_OK;
-    if (!tt_oa_vt_valid(dst->vt)) return DISP_E_BADVARTYPE;   /* a destination that cannot be cleared: before any copy is made */
+    if (!oa_vt_valid_inline(dst->vt)) return DISP_E_BADVARTYPE;   /* a destination that cannot be cleared: before any copy is made */
     VARIANT tmp = *src;
     if (!(src->vt & VT_BYREF)) {
-        if (src->vt & VT_ARRAY) { if (src->parray) { HRESULT hr = tt_SafeArrayCopy(src->parray, &tmp.parray); if (hr < 0) return hr; } }
+        if (src->vt & VT_ARRAY) { if (src->parray) { HRESULT hr = variant_copy_array_ms(src->parray, &tmp.parray); if (hr < 0) return hr; } }
         else switch (src->vt) {
         case VT_BSTR:
-            if (!(tmp.bstrVal = tt_SysAllocStringByteLen((const char *)src->bstrVal, src->bstrVal ? tt_SysStringByteLen(src->bstrVal) : 0)))
+            if (!(tmp.bstrVal = variant_bstr_dup_ms(src->bstrVal)))
                 return E_OUTOFMEMORY;
             break;
         case VT_UNKNOWN: case VT_DISPATCH: if (src->punkVal) src->punkVal->AddRef(); break;
-        case VT_RECORD: { HRESULT hr = record_copy(src, &tmp); if (hr < 0) return hr; break; }
+        case VT_RECORD: { HRESULT hr = variant_copy_record_ms(src, &tmp); if (hr < 0) return hr; break; }
         default: break;
         }
     }
@@ -462,8 +493,7 @@ struct num { bool is_int; int64_t i; double d; };
 static void locale_num_seps(LCID lcid, WCHAR &dec, WCHAR &th)
 {
     dec = '.'; th = ',';
-    typedef int (WINAPI *gli_t)(LCID, DWORD, WCHAR *, int);
-    auto gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    auto gli = TT_BUILTIN_FN("kernel32", GetLocaleInfoW, int, LCID, DWORD, WCHAR *, int);
     if (!gli) return;
     WCHAR b[16] = {};
     if (gli(lcid, 0x0Eu /* LOCALE_SDECIMAL */, b, 16) > 0 && b[0]) dec = b[0];
@@ -901,7 +931,7 @@ static bool sa_probe_desc(SAFEARRAY *psa, bool writable = false, USHORT *dims_ou
     if (dims_out) *dims_out = dims;
     return true;
 }
-static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
+static HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out)
 {
     if (!out || !dims || dims > 65535 || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1);
@@ -912,11 +942,12 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
     tt_set_last_error(0);
     return S_OK;
 }
-static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEARRAY **out)
+static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out) { return sa_alloc_descriptor(dims, out); }
+static HRESULT sa_alloc_descriptor_ex(VARTYPE vt, UINT dims, SAFEARRAY **out)
 {
     if (!dims || dims > 65535) return E_INVALIDARG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    HRESULT hr = tt_SafeArrayAllocDescriptor(dims, out);
+    HRESULT hr = sa_alloc_descriptor(dims, out);
     if (hr < 0) return hr;
     if (vt == VT_RECORD) (*out)->fFeatures = FADF_RECORD;
     else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
@@ -929,7 +960,8 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEA
     /* Win11/MSDN: SafeArrayAllocDescriptorEx leaves cbElements == 0; caller (or SafeArrayCreateEx) sets it. */
     return S_OK;
 }
-static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa)
+static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEARRAY **out) { return sa_alloc_descriptor_ex(vt, dims, out); }
+static HRESULT sa_alloc_data(SAFEARRAY *psa)
 {
     if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     size_t bytes = 0;
@@ -939,7 +971,8 @@ static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa)
     tt_set_last_error(0);
     return S_OK;
 }
-static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
+static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa) { return sa_alloc_data(psa); }
+static HRESULT sa_destroy_descriptor(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
@@ -958,6 +991,7 @@ static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
     tt_heap_free((uint8_t *)psa - 16);
     return S_OK;
 }
+static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa) { return sa_destroy_descriptor(psa); }
 static void sa_clear_elements(SAFEARRAY *psa)
 {
     void *pv = psa->pvData;
@@ -983,7 +1017,7 @@ static void sa_clear_elements(SAFEARRAY *psa)
         for (ULONG64 i = 0; i < n; i++) tt_VariantClear((VARIANT *)pv + i);
     }
 }
-static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
+static HRESULT sa_destroy_data(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
@@ -1012,6 +1046,7 @@ static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
     }
     return S_OK;
 }
+static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa) { return sa_destroy_data(psa); }
 static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
 {
     if (!ppDataToRelease || !tt_mem_writable(ppDataToRelease, sizeof(void *))) return E_INVALIDARG;
@@ -1071,15 +1106,16 @@ static WINAPI void tt_SafeArrayReleaseData(void *pData)
     }
     if (do_free) tt_heap_free(pData);
 }
-static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa)
+static HRESULT sa_destroy(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     if (!sa_probe_desc(psa, true)) return E_INVALIDARG;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
-    tt_SafeArrayDestroyData(psa);
-    return tt_SafeArrayDestroyDescriptor(psa);
+    sa_destroy_data(psa);
+    return sa_destroy_descriptor(psa);
 }
-static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra)
+static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa) { return sa_destroy(psa); }
+static SAFEARRAY *sa_create_ex(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra)
 {
     ULONG rsize = 0;
     if (vt == VT_RECORD) {   /* records: Win32 ignores GetSize's HRESULT and uses the returned size */
@@ -1095,7 +1131,7 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEA
     if ((vt == VT_UNKNOWN || vt == VT_DISPATCH) && extra && !tt_mem_readable(extra, 16)) return NULL;
     DWORD saved_gle = tt_get_last_error();
     SAFEARRAY *psa;
-    if (tt_SafeArrayAllocDescriptorEx(vt, dims, &psa) < 0) return NULL;
+    if (sa_alloc_descriptor_ex(vt, dims, &psa) < 0) return NULL;
     psa->fFeatures |= vt_features(vt);
     psa->cbElements = rsize ? rsize : vt_elemsize(vt);
     if (rsize) { ((IRecordInfo *)extra)->AddRef(); ((IRecordInfo **)psa)[-1] = (IRecordInfo *)extra; }
@@ -1104,21 +1140,22 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEA
         const void *iid = extra ? extra : (vt == VT_DISPATCH ? (const void *)&IID_IDispatch_ : (const void *)&IID_IUnknown_);
         memcpy((uint8_t *)psa - 16, iid, 16);
     }
-    if (tt_SafeArrayAllocData(psa) < 0) { tt_SafeArrayDestroyDescriptor(psa); tt_set_last_error(saved_gle); return NULL; }
+    if (sa_alloc_data(psa) < 0) { sa_destroy_descriptor(psa); tt_set_last_error(saved_gle); return NULL; }
     return psa;
 }
-static WINAPI SAFEARRAY *tt_SafeArrayCreate(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds) { return tt_SafeArrayCreateEx(vt, dims, bounds, NULL); }
+static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra) { return sa_create_ex(vt, dims, bounds, extra); }
+static WINAPI SAFEARRAY *tt_SafeArrayCreate(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds) { return sa_create_ex(vt, dims, bounds, NULL); }
 static WINAPI SAFEARRAY *tt_SafeArrayCreateVector(VARTYPE vt, LONG lbound, ULONG n)
 {
     SAFEARRAYBOUND b = { n, lbound };
-    SAFEARRAY *sa = tt_SafeArrayCreate(vt, 1, &b);
+    SAFEARRAY *sa = sa_create_ex(vt, 1, &b, NULL);
     if (sa) sa->fFeatures |= FADF_CREATEVECTOR_;
     return sa;
 }
 static WINAPI SAFEARRAY *tt_SafeArrayCreateVectorEx(VARTYPE vt, LONG lbound, ULONG n, void *extra)
 {
     SAFEARRAYBOUND b = { n, lbound };
-    SAFEARRAY *sa = tt_SafeArrayCreateEx(vt, 1, &b, extra);
+    SAFEARRAY *sa = sa_create_ex(vt, 1, &b, extra);
     if (sa) sa->fFeatures |= FADF_CREATEVECTOR_;
     return sa;
 }

@@ -2434,7 +2434,7 @@ static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs)
         NTSTATUS pst = 0;
         size_t bytes = (size_t)copied * sizeof(HANDLE);
         if (!tt_probe_write_range(hs, bytes, &pst)) {
-            tt_set_last_error(ERROR_NOACCESS);
+            tt_set_last_nt_error(pst);
             return 0;
         }
         memcpy(hs, buf, bytes);
@@ -3386,51 +3386,6 @@ static void *heap_alloc_moveable_backing(size_t n, bool zero)
     return p;
 }
 
-extern "C" WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n)
-{
-    if (f & ~0x0F72u /* LMEM_VALID_FLAGS */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (!(f & LMEM_MOVEABLE_)) {
-        void *p = heap_alloc(n, f & LMEM_ZEROINIT_);
-        if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return p;
-    }
-    void *p = NULL;
-    if (n && !(p = heap_alloc_moveable_backing(n, f & LMEM_ZEROINIT_))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    mem_handles_enter();
-    mem_entry *m = mem_entry_new();
-    if (m) {
-        if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE;
-        if (!n) m->flags |= MEM_DISCARDED;
-        mem_set_ptr(m, p);
-    }
-    mem_handles_leave();
-    if (!m) { if (p) tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    return mem_handle_of(m);
-}
-extern "C" WINAPI void *tt_LocalFree(void *h)
-{
-    if (!h) return NULL;
-    if (mem_handle_shaped(h)) {
-        for (;;) {
-            mem_handles_enter();
-            mem_entry *m = mem_from_handle(h);
-            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
-            void *p = m ? m->ptr : NULL;
-            if (m) mem_entry_release(m);
-            mem_handles_leave();
-            if (m) { if (p) tt_heap_free(p); return NULL; }
-            break;
-        }
-    } else {
-        size_t w;
-        if (mem_fixed_valid(h) && tt_heap_free_checked(h)) return NULL;
-        /* a pointer to nowhere is ERROR_NOACCESS on Windows */
-        if (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return h; }
-    }
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return h;
-}
-void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 static inline __attribute__((always_inline)) bool heap_peek_word_fast(const void *a, size_t *out)
 {
 #ifdef __x86_64__
@@ -3453,6 +3408,69 @@ static inline __attribute__((always_inline)) bool mem_fixed_valid_fast(const voi
     size_t sz = w & ~(size_t)7;
     return !((uintptr_t)p & 15) && sz >= 32 && (uint64_t)sz <= ((uint64_t)1 << 40);
 }
+static WINAPI __attribute__((noinline)) void *local_alloc_moveable(UINT f, SIZE_T n)
+{
+    void *p = NULL;
+    if (n && !(p = heap_alloc_moveable_backing(n, f & LMEM_ZEROINIT_))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    mem_handles_enter();
+    mem_entry *m = mem_entry_new();
+    if (m) {
+        if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE;
+        if (!n) m->flags |= MEM_DISCARDED;
+        mem_set_ptr(m, p);
+    }
+    mem_handles_leave();
+    if (!m) { if (p) tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    return mem_handle_of(m);
+}
+extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
+{
+    if (__builtin_expect(f & ~0x0F72u /* LMEM_VALID_FLAGS */, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (__builtin_expect(f & LMEM_MOVEABLE_, 0)) return local_alloc_moveable(f, n);
+    void *p = tt_heap_alloc_ms(n, (f & LMEM_ZEROINIT_) != 0);
+    if (__builtin_expect(!p, 0)) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return p;
+}
+static WINAPI __attribute__((noinline)) void *local_free_handle(void *h)
+{
+    for (;;) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+        void *p = m ? m->ptr : NULL;
+        if (m) mem_entry_release(m);
+        mem_handles_leave();
+        if (m) { if (p) tt_heap_free(p); return NULL; }
+        break;
+    }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return h;
+}
+static WINAPI __attribute__((noinline, cold)) void *local_free_bad_ptr(void *h)
+{
+    size_t w;
+    /* a pointer to nowhere is ERROR_NOACCESS on Windows */
+    if (mem_ptr_shaped(h) && ((uintptr_t)h < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)h - 1, &w))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return h;
+    }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return h;
+}
+extern "C" WINAPI TT_NOSP void *tt_LocalFree(void *h)
+{
+    if (!h) return NULL;
+    if (__builtin_expect(!mem_handle_shaped(h), 1)) {
+        if (__builtin_expect(mem_fixed_valid_fast(h), 1)) {
+            if (__builtin_expect(heap_free_status(h) == 0, 1)) return NULL;
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return h;
+        }
+        return local_free_bad_ptr(h);
+    }
+    return local_free_handle(h);
+}
+void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
 static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
 {
     void *p = NULL;
@@ -3806,11 +3824,9 @@ static WINAPI void *tt_GlobalHandle(const void *p)
     return NULL;
 }
 /* GlobalAlloc: a fixed block is never empty (LocalAlloc's may be); GMEM_DDESHARE is remembered */
-extern "C" WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n)
+static WINAPI __attribute__((noinline)) void *global_alloc_moveable(UINT f, SIZE_T n)
 {
-    if (f & ~0x7F72u /* GMEM_VALID_FLAGS */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (!(f & LMEM_MOVEABLE_) && !n) n = 1;
-    void *h = tt_LocalAlloc(f & 0x0F72u, n);
+    void *h = local_alloc_moveable(f & 0x0F72u, n);
     if (h && (f & GMEM_DDESHARE_) && mem_handle_shaped(h)) {
         mem_handles_enter();
         if (mem_entry *m = mem_from_handle(h)) m->flags |= MEM_DDESHARE;
@@ -3818,7 +3834,16 @@ extern "C" WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n)
     }
     return h;
 }
-extern "C" WINAPI void *tt_GlobalFree(void *h) { return tt_LocalFree(h); }
+extern "C" WINAPI TT_NOSP void *tt_GlobalAlloc(UINT f, SIZE_T n)
+{
+    if (__builtin_expect(f & ~0x7F72u /* GMEM_VALID_FLAGS */, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (__builtin_expect(f & LMEM_MOVEABLE_, 0)) return global_alloc_moveable(f, n);
+    if (!n) n = 1;
+    void *p = tt_heap_alloc_ms(n, (f & LMEM_ZEROINIT_) != 0);
+    if (__builtin_expect(!p, 0)) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return p;
+}
+extern "C" WINAPI TT_NOSP void *tt_GlobalFree(void *h) { return tt_LocalFree(h); }
 /* GlobalReAlloc: LocalReAlloc, except that a locked block cannot be discarded or made
  * discardable (NULL, no error set), and GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a
  * moveable one (a new handle for the same memory) */

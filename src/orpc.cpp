@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "orpc.h"
 #include "ndr.h"
+#include "util/com_alloc.h"
 #include "util/flock_ns.h"
 #include "util/random.h"
 #include <dirent.h>
@@ -842,8 +843,22 @@ struct ProxyMgr;
 /* an interface of a proxy/stub DLL: ndr_itf is the DLL's proxy (aggregated by the manager), ndr_buf its IRpcProxyBuffer */
 struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; void *ndr_itf = nullptr; tt::IUnknown *ndr_buf = nullptr; };
 struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; long apt; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; };
+struct ProxyKey {
+    DWORD pid;
+    uint64_t oid;
+    intptr_t apt;
+    bool operator==(const ProxyKey &o) const { return pid == o.pid && oid == o.oid && apt == o.apt; }
+};
+struct ProxyKeyHash {
+    size_t operator()(const ProxyKey &k) const noexcept
+    {
+        uint64_t h = k.oid ^ ((uint64_t)k.pid * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)k.apt * 0xBF58476D1CE4E5B9ull);
+        h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 27;
+        return (size_t)h;
+    }
+};
 pthread_mutex_t prox_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<ProxyMgr *> proxies;   /* under prox_lock */
+std::unordered_map<ProxyKey, ProxyMgr *, ProxyKeyHash> proxies;   /* under prox_lock */
 
 ULONG mgr_addref(ProxyMgr *m) { return (ULONG)__atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL); }
 ULONG mgr_release(ProxyMgr *m)
@@ -853,7 +868,8 @@ ULONG mgr_release(ProxyMgr *m)
     {
         tt::ScopedLock l(prox_lock);   /* the last reference: no import may find it meanwhile */
         if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL)) return (ULONG)m->refs;
-        for (size_t i = 0; i < proxies.size(); i++) if (proxies[i] == m) { proxies.erase(proxies.begin() + (long)i); break; }
+        auto it = proxies.find(ProxyKey{ m->pid, m->oid, m->apt });
+        if (it != proxies.end() && it->second == m) proxies.erase(it);
     }
     {
         Wr w; msg_start(w); Hdr rh; Rd rr;
@@ -988,7 +1004,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     /* ITypeInfo::ReleaseTypeAttr (slot 19) is [local]: free the client proxy's CoTaskMemAlloc'd TYPEATTR locally */
     if (self->iid == IID_ITypeInfo_orpc && idx == 19) {
         void *p = *(void **)(args + sizeof(void *));
-        if (p) tt_heap_free(p);
+        if (p) tt_CoTaskMemFree(p);
         return 0;
     }
     if (!m.ok) return (uintptr_t)E_NOTIMPL;
@@ -1600,8 +1616,8 @@ namespace {
 __thread long export_apt_override = -2;   /* set while a class object is exported for its registering apartment */
 ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 {
-    for (ProxyMgr *m : proxies) if (m->pid == pid && m->oid == oid && m->apt == apt) return m;
-    return nullptr;
+    auto it = proxies.find(ProxyKey{ pid, oid, apt });
+    return it != proxies.end() ? it->second : nullptr;
 }
 }
 
@@ -1712,7 +1728,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         if (m) mgr_addref(m);
         else if (!(ref.flags & REF_NOREF)) {
             m = new ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
-            proxies.push_back(m);
+            proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = m;
             fresh = true;
         }
     }
@@ -1728,7 +1744,8 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
                 tt::ScopedLock l(prox_lock);
                 if (__atomic_load_n(&m->refs, __ATOMIC_ACQUIRE) == 1) {
                     last = true;
-                    for (size_t i = 0; i < proxies.size(); i++) if (proxies[i] == m) { proxies.erase(proxies.begin() + (long)i); break; }
+                    auto it = proxies.find(ProxyKey{ m->pid, m->oid, m->apt });
+                    if (it != proxies.end() && it->second == m) proxies.erase(it);
                 }
             }
             if (last) { pthread_mutex_destroy(&m->lock); delete m; }

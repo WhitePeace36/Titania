@@ -16,6 +16,7 @@
 #include "msvcrt_internal.h"
 #include "crt_locale.h"
 #include "crt_x87.h"
+#include "util/endian.h"
 #include <limits.h>
 #include <sys/syscall.h>
 #include <unordered_map>
@@ -37,8 +38,22 @@ static CDECL __attribute__((no_stack_protector)) int *tt__errno(void)
     return __builtin_expect(p != NULL, 1) ? p : (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
 }
 int tt_crt::crt_einval(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
-static CDECL int tt__get_errno(int *e) { if (!e) { tt_crt_invalid_parameter(); return EINVAL; } *e = errno; return 0; }   /* NULL: errno is kept */
-static CDECL int tt__set_errno(int e) { errno = e; return 0; }
+static CDECL __attribute__((noinline, cold)) int crt_invalid_param_einval_ms(void) { tt_crt_invalid_parameter(); return EINVAL; }
+static CDECL __attribute__((no_stack_protector)) int tt__get_errno(int *e)
+{
+    if (__builtin_expect(!e, 0)) return crt_invalid_param_einval_ms();
+    int *p = tls_errno;
+    if (__builtin_expect(!p, 0)) p = (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
+    *e = *p;
+    return 0;   /* NULL: errno is kept */
+}
+static CDECL __attribute__((no_stack_protector)) int tt__set_errno(int e)
+{
+    int *p = tls_errno;
+    if (__builtin_expect(!p, 0)) p = (int *)TT_COLD_CALL(errno_init_cold, 0, 0);
+    *p = e;
+    return 0;
+}
 static __thread ULONG crt_doserrno;
 extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
 static CDECL ULONG *tt___doserrno(void) { return &crt_doserrno; }
@@ -980,10 +995,10 @@ static CDECL __attribute__((no_stack_protector)) BOOL tt___crtFlsFree(DWORD i) {
 static CDECL __attribute__((no_stack_protector)) void *tt___crtFlsGetValue(DWORD i) { static void *p; return k32f_cached<void *(WINAPI *)(DWORD)>(&p, "FlsGetValue")(i); }
 static CDECL __attribute__((no_stack_protector)) BOOL tt___crtFlsSetValue(DWORD i, void *v) { static void *p; return k32f_cached<BOOL (WINAPI *)(DWORD, void *)>(&p, "FlsSetValue")(i, v); }
 static CDECL __attribute__((no_stack_protector)) BOOL tt___crtInitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { static void *p; return k32f_cached<BOOL (WINAPI *)(void *, DWORD, DWORD)>(&p, "InitializeCriticalSectionEx")(cs, spin, fl); }
-static CDECL BOOL tt___crtGetFileInformationByHandleEx(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("GetFileInformationByHandleEx")(h, c, b, n); }
-static CDECL BOOL tt___crtSetFileInformationByHandle(HANDLE h, int c, void *b, DWORD n) { return k32f<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>("SetFileInformationByHandle")(h, c, b, n); }
-static CDECL BOOLEAN tt___crtCreateSymbolicLinkW(const WCHAR *l, const WCHAR *t, DWORD f) { return k32f<BOOLEAN (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("CreateSymbolicLinkW")(l, t, f); }
-static CDECL int tt___crtGetLocaleInfoEx(const WCHAR *n, DWORD t, WCHAR *b, int c) { return k32f<int (WINAPI *)(const WCHAR *, DWORD, WCHAR *, int)>("GetLocaleInfoEx")(n, t, b, c); }
+static CDECL __attribute__((no_stack_protector)) BOOL tt___crtGetFileInformationByHandleEx(HANDLE h, int c, void *b, DWORD n) { static void *p; return k32f_cached<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>(&p, "GetFileInformationByHandleEx")(h, c, b, n); }
+static CDECL __attribute__((no_stack_protector)) BOOL tt___crtSetFileInformationByHandle(HANDLE h, int c, void *b, DWORD n) { static void *p; return k32f_cached<BOOL (WINAPI *)(HANDLE, int, void *, DWORD)>(&p, "SetFileInformationByHandle")(h, c, b, n); }
+static CDECL BOOLEAN tt___crtCreateSymbolicLinkW(const WCHAR *l, const WCHAR *t, DWORD f) { static void *p; return k32f_cached<BOOLEAN (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(&p, "CreateSymbolicLinkW")(l, t, f); }
+static CDECL int tt___crtGetLocaleInfoEx(const WCHAR *n, DWORD t, WCHAR *b, int c) { static void *p; return k32f_cached<int (WINAPI *)(const WCHAR *, DWORD, WCHAR *, int)>(&p, "GetLocaleInfoEx")(n, t, b, c); }
 /* msvcrt.dll's NLS wrappers (LCID, flags, ...; LCMapStringA also takes code_page, error). msvcr80-120 had other
  * signatures; those DLLs are Microsoft's now (src/redist.cpp). The code page arguments are the ANSI page's:
  * Titania's multibyte text is UTF-8 whatever they say. */
@@ -991,15 +1006,16 @@ typedef int (WINAPI *cmpa_t)(DWORD, DWORD, const char *, int, const char *, int)
 typedef int (WINAPI *cmpw_t)(DWORD, DWORD, const WCHAR *, int, const WCHAR *, int);
 typedef int (WINAPI *mapa_t)(DWORD, DWORD, const char *, int, char *, int);
 typedef int (WINAPI *mapw_t)(DWORD, DWORD, const WCHAR *, int, WCHAR *, int);
-static CDECL int tt___crtCompareStringA(DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb) { return k32f<cmpa_t>("CompareStringA")(lcid, fl, a, na, b, nb); }
-static CDECL int tt___crtCompareStringW(DWORD lcid, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb) { return k32f<cmpw_t>("CompareStringW")(lcid, fl, a, na, b, nb); }
-static CDECL int tt___crtLCMapStringA(DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<mapa_t>("LCMapStringA")(lcid, fl, s, ns, d, nd); }
-static CDECL int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<mapw_t>("LCMapStringW")(lcid, fl, s, ns, d, nd); }
-static CDECL int tt___crtGetLocaleInfoW(DWORD lcid, DWORD t, WCHAR *b, int n) { return k32f<int (WINAPI *)(DWORD, DWORD, WCHAR *, int)>("GetLocaleInfoW")(lcid, t, b, n); }
-static CDECL BOOL tt___crtGetStringTypeW(DWORD unk, DWORD type, const WCHAR *src, int len, WORD *out)
+static CDECL __attribute__((no_stack_protector)) int tt___crtCompareStringA(DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb) { static void *p; return k32f_cached<cmpa_t>(&p, "CompareStringA")(lcid, fl, a, na, b, nb); }
+static CDECL __attribute__((no_stack_protector)) int tt___crtCompareStringW(DWORD lcid, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb) { static void *p; return k32f_cached<cmpw_t>(&p, "CompareStringW")(lcid, fl, a, na, b, nb); }
+static CDECL __attribute__((no_stack_protector)) int tt___crtLCMapStringA(DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; static void *p; return k32f_cached<mapa_t>(&p, "LCMapStringA")(lcid, fl, s, ns, d, nd); }
+static CDECL __attribute__((no_stack_protector)) int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; static void *p; return k32f_cached<mapw_t>(&p, "LCMapStringW")(lcid, fl, s, ns, d, nd); }
+static CDECL __attribute__((no_stack_protector)) int tt___crtGetLocaleInfoW(DWORD lcid, DWORD t, WCHAR *b, int n) { static void *p; return k32f_cached<int (WINAPI *)(DWORD, DWORD, WCHAR *, int)>(&p, "GetLocaleInfoW")(lcid, t, b, n); }
+static CDECL __attribute__((no_stack_protector)) BOOL tt___crtGetStringTypeW(DWORD unk, DWORD type, const WCHAR *src, int len, WORD *out)
 {
     (void)unk;
-    return k32f<BOOL (WINAPI *)(DWORD, const WCHAR *, int, WORD *)>("GetStringTypeW")(type, src, len, out);
+    static void *p;
+    return k32f_cached<BOOL (WINAPI *)(DWORD, const WCHAR *, int, WORD *)>(&p, "GetStringTypeW")(type, src, len, out);
 }
 static CDECL void tt__seterrormode(int mode) { k32f<UINT (WINAPI *)(UINT)>("SetErrorMode")((UINT)mode); }
 static CDECL void tt__beep(unsigned freq, unsigned duration) { k32f<BOOL (WINAPI *)(DWORD, DWORD)>("Beep")(freq, duration); }
@@ -1356,16 +1372,22 @@ static double crt_huge = HUGE_VAL;
 
 /* ---- smaller msvcrt.dll exports Wine has and Titania lacked; the _l forms read the given locale's class table
  * (masks: msvcrt_str.cpp) ---- */
-static CDECL int tt__isalnum_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x107); }
-static CDECL int tt__isalpha_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x103); }
-static CDECL int tt__iscntrl_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x20); }
-static CDECL int tt__isdigit_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 4); }
-static CDECL int tt__isgraph_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x117); }
-static CDECL int tt__islower_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 2); }
-static CDECL int tt__isprint_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x157); }
-static CDECL int tt__isspace_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 8); }
-static CDECL int tt__isupper_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 1); }
-static CDECL int tt__isxdigit_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x80); }
+static CDECL __attribute__((noinline, cold)) const unsigned short *crt_pctype_loc_ms(void *l) { return crt_pctype_of(l); }
+static inline __attribute__((always_inline)) int crt_ctype_l(int c, void *l, int m)
+{
+    const unsigned short *tab = __builtin_expect(!l, 1) ? crt_pctype_cur() : crt_pctype_loc_ms(l);
+    return crt_ctype(tab, c, m);
+}
+static CDECL __attribute__((no_stack_protector)) int tt__isalnum_l(int c, void *l) { return crt_ctype_l(c, l, 0x107); }
+static CDECL __attribute__((no_stack_protector)) int tt__isalpha_l(int c, void *l) { return crt_ctype_l(c, l, 0x103); }
+static CDECL __attribute__((no_stack_protector)) int tt__iscntrl_l(int c, void *l) { return crt_ctype_l(c, l, 0x20); }
+static CDECL __attribute__((no_stack_protector)) int tt__isdigit_l(int c, void *l) { return crt_ctype_l(c, l, 4); }
+static CDECL __attribute__((no_stack_protector)) int tt__isgraph_l(int c, void *l) { return crt_ctype_l(c, l, 0x117); }
+static CDECL __attribute__((no_stack_protector)) int tt__islower_l(int c, void *l) { return crt_ctype_l(c, l, 2); }
+static CDECL __attribute__((no_stack_protector)) int tt__isprint_l(int c, void *l) { return crt_ctype_l(c, l, 0x157); }
+static CDECL __attribute__((no_stack_protector)) int tt__isspace_l(int c, void *l) { return crt_ctype_l(c, l, 8); }
+static CDECL __attribute__((no_stack_protector)) int tt__isupper_l(int c, void *l) { return crt_ctype_l(c, l, 1); }
+static CDECL __attribute__((no_stack_protector)) int tt__isxdigit_l(int c, void *l) { return crt_ctype_l(c, l, 0x80); }
 static CDECL int tt__iswalnum_l(WCHAR c, void *) { return tt_iswalnum(c); }
 static CDECL int tt__iswgraph_l(WCHAR c, void *) { return tt_iswgraph(c); }
 static CDECL int tt__iswctype_l(WCHAR c, WORD m, void *) { return tt_iswctype(c, m); }
@@ -1673,15 +1695,15 @@ struct find_fields { unsigned attrib; int64_t tc, ta, tw; uint64_t size; const W
 static void find_store(void *out, find_layout L, bool wide, const find_fields &f)
 {
     uint8_t *p = (uint8_t *)out;
-    *(unsigned *)p = f.attrib;
+    tt_wr32_le(p, f.attrib);
     size_t name_off;
     switch (L) {
-    case F32: *(int32_t *)(p + 4) = (int32_t)f.tc; *(int32_t *)(p + 8) = (int32_t)f.ta; *(int32_t *)(p + 12) = (int32_t)f.tw; *(uint32_t *)(p + 16) = (uint32_t)f.size; name_off = 20; break;
-    case F32I64: *(int32_t *)(p + 4) = (int32_t)f.tc; *(int32_t *)(p + 8) = (int32_t)f.ta; *(int32_t *)(p + 12) = (int32_t)f.tw; *(uint64_t *)(p + 16) = f.size; name_off = 24; break;
-    case F64I32: *(int64_t *)(p + 8) = f.tc; *(int64_t *)(p + 16) = f.ta; *(int64_t *)(p + 24) = f.tw; *(uint32_t *)(p + 32) = (uint32_t)f.size; name_off = 36; break;
-    default: *(int64_t *)(p + 8) = f.tc; *(int64_t *)(p + 16) = f.ta; *(int64_t *)(p + 24) = f.tw; *(uint64_t *)(p + 32) = f.size; name_off = 40; break;
+    case F32: tt_wr32_le(p + 4, (uint32_t)(int32_t)f.tc); tt_wr32_le(p + 8, (uint32_t)(int32_t)f.ta); tt_wr32_le(p + 12, (uint32_t)(int32_t)f.tw); tt_wr32_le(p + 16, (uint32_t)f.size); name_off = 20; break;
+    case F32I64: tt_wr32_le(p + 4, (uint32_t)(int32_t)f.tc); tt_wr32_le(p + 8, (uint32_t)(int32_t)f.ta); tt_wr32_le(p + 12, (uint32_t)(int32_t)f.tw); tt_wr64_le(p + 16, f.size); name_off = 24; break;
+    case F64I32: tt_wr64_le(p + 8, (uint64_t)f.tc); tt_wr64_le(p + 16, (uint64_t)f.ta); tt_wr64_le(p + 24, (uint64_t)f.tw); tt_wr32_le(p + 32, (uint32_t)f.size); name_off = 36; break;
+    default: tt_wr64_le(p + 8, (uint64_t)f.tc); tt_wr64_le(p + 16, (uint64_t)f.ta); tt_wr64_le(p + 24, (uint64_t)f.tw); tt_wr64_le(p + 32, f.size); name_off = 40; break;
     }
-    if (wide) { size_t n = tt_wcslen(f.name); if (n > 259) n = 259; memcpy(p + name_off, f.name, n * 2); ((WCHAR *)(p + name_off))[n] = 0; }
+    if (wide) { size_t n = tt_wcslen(f.name); if (n > 259) n = 259; memcpy(p + name_off, f.name, n * 2); tt_wr16_le(p + name_off + n * 2, 0); }
     else {
         int n = crt_w_to_path(f.name, (char *)(p + name_off), 260);
         if (n <= 0) {

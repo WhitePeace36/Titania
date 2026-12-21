@@ -144,6 +144,20 @@ struct {
  * and could wait behind that batch) */
 struct Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
 Snap snap[4];
+uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke (published under xi.lock) */
+void publish_key_masks()   /* xi.lock held */
+{
+    uint8_t sm = 0, km = 0;
+    if (!xi.xinput_off) {
+        for (int s = 0; s < 4; s++) {
+            if (!xi.slot[s]) continue;
+            sm |= (uint8_t)(1u << s);
+            if (xi.enabled && !xi.keyq[s].empty()) km |= (uint8_t)(1u << s);
+        }
+    }
+    __atomic_store_n(&xi_slot_mask, sm, __ATOMIC_RELEASE);
+    __atomic_store_n(&xi_keyq_mask, km, __ATOMIC_RELEASE);
+}
 void publish(int i)   /* xi.lock held */
 {
     if (i < 0 || i >= 4) return;
@@ -157,6 +171,7 @@ void publish(int i)   /* xi.lock held */
     s.guide = p && xi.enabled && p->guide;
     if (p && xi.enabled) s.pad = p->cur; else memset(&s.pad, 0, sizeof s.pad);   /* XInputEnable(FALSE): neutral state */
     __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
+    publish_key_masks();
 }
 /* xi.lock held: the listeners take their own locks inside it, so no caller of tt_joy_* holds one (src/joystick.h) */
 void notify(Pad &p, int type, int code, int v) { for (auto &l : xi.listeners) l.first(l.second, p.id, type, code, v); }
@@ -758,12 +773,12 @@ inline __attribute__((always_inline)) DWORD get_state(DWORD i, XINPUT_STATE *s, 
 static WINAPI DWORD tt_XInputGetState(DWORD i, XINPUT_STATE *s) { return get_state(i, s, false); }
 static WINAPI DWORD tt_XInputGetStateEx(DWORD i, XINPUT_STATE *s) { return get_state(i, s, true); }
 
-static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
+static __attribute__((noinline)) void run_rumble_jobs_slow(const RumbleJobs &jobs) { run_rumble_jobs(jobs); }
+static WINAPI __attribute__((noinline)) DWORD set_state_slow(DWORD i, XINPUT_VIBRATION vib)
 {
-    if (i >= 4 || !v) return ERROR_BAD_ARGUMENTS;
-    XINPUT_VIBRATION vib = *v;
     RumbleJobs rjobs;
-    Pad *p = pad_locked(i);
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = !xi.xinput_off ? xi.slot[i] : nullptr;
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (p) {
         p->vib = vib;
@@ -771,8 +786,17 @@ static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
         r = 0;
     }
     pthread_mutex_unlock(&xi.lock);
-    run_rumble_jobs(rjobs);
+    if (__builtin_expect(!rjobs.empty(), 0)) run_rumble_jobs_slow(rjobs);
     return r;
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
+{
+    if (__builtin_expect(i >= 4 || !v, 0)) return ERROR_BAD_ARGUMENTS;
+    XINPUT_VIBRATION vib = *v;
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(!(__atomic_load_n(&xi_slot_mask, __ATOMIC_ACQUIRE) & (1u << i)), 0))
+        return ERROR_DEVICE_NOT_CONNECTED;
+    return set_state_slow(i, vib);
 }
 
 static void fill_caps(const Pad *p, XINPUT_CAPABILITIES *c)
@@ -1025,10 +1049,8 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
     return ok;
 }
 
-static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTROKE *k)
+static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, XINPUT_KEYSTROKE *k)
 {
-    (void)reserved;
-    if (!k || (i >= 4 && i != 0xFF)) return ERROR_BAD_ARGUMENTS;
     XINPUT_KEYSTROKE ks = {};
     DWORD r;
     for (bool pop = false;; pop = true) {
@@ -1039,7 +1061,10 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
             if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
             if (xi.enabled && !xi.keyq[s].empty()) {
                 ks = xi.keyq[s].front();
-                if (pop) xi.keyq[s].erase(xi.keyq[s].begin());
+                if (pop) {
+                    xi.keyq[s].erase(xi.keyq[s].begin());
+                    publish_key_masks();
+                }
                 r = 0;
                 break;
             }
@@ -1053,6 +1078,21 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
     }
     if (r == 0) *k = ks;
     return r;
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTROKE *k)
+{
+    (void)reserved;
+    if (__builtin_expect(!k || (i >= 4 && i != 0xFF), 0)) return ERROR_BAD_ARGUMENTS;
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    uint8_t km = __atomic_load_n(&xi_keyq_mask, __ATOMIC_ACQUIRE);
+    if (i == 0xFF) {
+        if (__builtin_expect(km == 0, 1)) return ERROR_EMPTY;
+    } else {
+        uint8_t bit = (uint8_t)(1u << i);
+        if (__builtin_expect(!(km & bit), 1))
+            return (__atomic_load_n(&xi_slot_mask, __ATOMIC_ACQUIRE) & bit) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
+    }
+    return get_keystroke_slow(i, k);
 }
 
 static WINAPI void tt_XInputEnable(BOOL e)

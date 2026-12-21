@@ -964,8 +964,7 @@ T *lazy_slot(T **slot, Make make, Free del)
 
 bool valid_hwnd(HWND h)
 {
-    typedef BOOL (WINAPI *iswin_t)(HWND);
-    auto fn = (iswin_t)tt_builtin_lookup("user32", "IsWindow");
+    auto fn = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
     return fn && fn(h);
 }
 

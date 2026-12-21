@@ -463,11 +463,46 @@ static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const
     }
     return false;
 }
+static pthread_mutex_t dirty_rows_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const Table *, uint8_t> dirty_rows_map;   /* 1 = DB PK sort, 2 = Table::add_row sort */
+static void table_mark_dirty(const Table *t, uint8_t kind)
+{
+    tt::ScopedLock l(dirty_rows_lock);
+    uint8_t &cur = dirty_rows_map[t];
+    if (cur < kind || (cur == 2 && kind == 1)) cur = kind;   /* DB PK sort supersedes add_row sort */
+}
+static uint8_t table_take_dirty(const Table *t)
+{
+    tt::ScopedLock l(dirty_rows_lock);
+    auto it = dirty_rows_map.find(t);
+    if (it == dirty_rows_map.end()) return 0;
+    uint8_t k = it->second;
+    dirty_rows_map.erase(it);
+    return k;
+}
+static bool table_is_dirty(const Table *t)
+{
+    tt::ScopedLock l(dirty_rows_lock);
+    return dirty_rows_map.find(t) != dirty_rows_map.end();
+}
+static void table_clear_dirty(const Table *t)
+{
+    tt::ScopedLock l(dirty_rows_lock);
+    dirty_rows_map.erase(t);
+}
 static void table_sort_pk(Table &t, Database *db = nullptr)
 {
+    table_clear_dirty(&t);
     const auto &keys = t.ensure_pk_cols();
     if (!keys.empty())
         std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
+}
+static void table_ensure_sorted(Table &t, Database *db = nullptr)
+{
+    uint8_t dirty = table_take_dirty(&t);
+    if (!dirty) return;
+    if (db || dirty == 1) table_sort_pk(t, db);
+    else t.finish_bulk_rows();
 }
 static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
 {
@@ -475,12 +510,11 @@ static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> 
         if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r->v[c].null())
             db->intern(r->v[c].s);
     const auto &keys = t.ensure_pk_cols();
-    if (keys.empty() || t.rows.empty() || !table_pk_less(t, keys, r, t.rows.back(), db)) {
+    if (keys.empty() || t.rows.empty() || (!table_is_dirty(&t) && !table_pk_less(t, keys, r, t.rows.back(), db))) {
         t.rows.push_back(r);
     } else {
-        auto it = std::upper_bound(t.rows.begin(), t.rows.end(), r,
-            [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
-        t.rows.insert(it, r);
+        t.rows.push_back(r);
+        table_mark_dirty(&t, 1);
     }
     if (t.pk_built && !keys.empty()) t.pk_index.emplace(encode_row_key(*r, keys), r);
 }
@@ -494,16 +528,19 @@ void Table::add_row(const std::shared_ptr<Row> &r)
          * string-keyed tables keep string-pool insertion order except NULL key sorts first. */
         bool int_pk = !is_string(cols[keys[0]].type);
         if (int_pk) {
-            if (rows.empty() || !table_pk_less(*this, keys, r, rows.back())) {
+            if (rows.empty() || (!table_is_dirty(this) && !table_pk_less(*this, keys, r, rows.back()))) {
                 rows.push_back(r);
             } else {
-                auto it = std::upper_bound(rows.begin(), rows.end(), r, [&](const auto &a, const auto &b) { return table_pk_less(*this, keys, a, b); });
-                rows.insert(it, r);
+                rows.push_back(r);
+                table_mark_dirty(this, 2);
             }
         } else if (r->v[keys[0]].null()) {
-            size_t pos = 0;
-            while (pos < rows.size() && rows[pos]->v[keys[0]].null()) pos++;
-            rows.insert(rows.begin() + (ptrdiff_t)pos, r);
+            if (rows.empty() || (!table_is_dirty(this) && rows.back()->v[keys[0]].null())) {
+                rows.push_back(r);
+            } else {
+                rows.push_back(r);
+                table_mark_dirty(this, 2);
+            }
         } else {
             rows.push_back(r);
         }
@@ -518,6 +555,7 @@ void Table::add_row_bulk(const std::shared_ptr<Row> &r)
 }
 void Table::finish_bulk_rows()
 {
+    table_clear_dirty(this);
     const auto &keys = ensure_pk_cols();
     if (keys.empty() || rows.size() < 2) return;
     if (!is_string(cols[keys[0]].type)) {
@@ -536,6 +574,22 @@ void Table::unindex_row(const Row &r)
 void Table::remove_row(const std::shared_ptr<Row> &r)
 {
     unindex_row(*r);
+    const auto &keys = ensure_pk_cols();
+    bool all_int_pk = !keys.empty();
+    for (size_t c : keys) if (is_string(cols[c].type)) { all_int_pk = false; break; }
+    if (all_int_pk) {
+        for (size_t i = 0; i < rows.size(); i++) {
+            if (rows[i] == r) {
+                if (i + 1 < rows.size()) {
+                    rows[i] = std::move(rows.back());
+                    table_mark_dirty(this, 2);
+                }
+                rows.pop_back();
+                return;
+            }
+        }
+        return;
+    }
     rows.erase(std::remove(rows.begin(), rows.end(), r), rows.end());
 }
 bool Table::keys_unique() const
@@ -593,6 +647,7 @@ Database::~Database()
 {
     /* MSIDBOPEN_DIRECT / CREATEDIRECT write through on Windows unless attached to a package (#hdb) */
     if (!read_only && !pkg_attached && (mode == 2 || mode == 4) && (dirty || (created_new && !committed))) commit();
+    for (const auto &kv : tables) table_clear_dirty(kv.second.get());
     if (created_new && !committed) {
         const std::string &dest = out_path.empty() ? unix_path : out_path;
         if (!dest.empty()) unlink(dest.c_str());
@@ -980,6 +1035,7 @@ UINT Database::commit()
         if (virtual_table(n)) continue;
         Table *t = table(n);
         if (!t) continue;
+        table_ensure_sorted(*t, this);
         Out o{ n, t, {} };
         for (size_t c = 0; c < t->cols.size(); c++) if (!(t->cols[c].type & T_TEMPORARY)) o.cols.push_back(c);
         outs.push_back(o);
@@ -1614,6 +1670,7 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
         for (size_t j = 0; j < i && !t; j++) if (q.from[j] == q.from[i]) t = x.tabs[j];
         if (!t) t = db->table(q.from[i]);
         if (!t) return false;
+        table_ensure_sorted(*t, db);
         x.tabs.push_back(t);
     }
     std::vector<Expr *> conj;
@@ -2114,6 +2171,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         Table *t = db->table(n);
         if (!t || t->name.empty() || n[0] == u'_') return E_BAD_QUERY_SYNTAX;
         for (auto &r : t->rows) for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !r->v[c].null()) db->delete_stream(r->v[c].s);
+        table_clear_dirty(t);
         db->tables.erase(n);
         db->columns.erase(n);
         db->table_order.erase(std::remove(db->table_order.begin(), db->table_order.end(), n), db->table_order.end());
@@ -2139,6 +2197,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
             if (t->hold > 0) t->hold--;
             if (t->hold == 0) {
                 if (t->temporary) {
+                    table_clear_dirty(t);
                     db->tables.erase(q.from[0]);
                 } else {
                     for (size_t c = t->cols.size(); c-- > 0;) {
