@@ -25,6 +25,7 @@
 #include "util/ascii.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/url_pct.h"
 #include <map>
 #include <memory>
 #include <new>
@@ -919,7 +920,7 @@ bool sniffable(const WCHAR *mime)
 
 bool is_ascii_alpha(char16_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 bool is_ascii_digit(char16_t c) { return c >= '0' && c <= '9'; }
-bool is_ascii_hex(char16_t c) { return is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+bool is_ascii_hex(char16_t c) { return tt_hex_val(c) >= 0; }
 
 std::string ascii_lower(const WCHAR *s, size_t n)
 {
@@ -934,94 +935,29 @@ std::string ascii_lower(const WCHAR *s, size_t n)
 
 std::u16string percent_encode_str(const std::u16string &in, bool spaces_only, bool encode_extra)
 {
-    static const char16_t hex[] = u"0123456789ABCDEF";
-    std::u16string out;
-    out.reserve(in.size());
-    bool in_extra = false;
-    for (size_t i = 0; i < in.size(); i++) {
-        char16_t c = in[i];
-        if (!encode_extra && (c == '?' || c == '#')) in_extra = true;
-        bool need = false;
-        if (!in_extra) {
-            if (spaces_only) {
-                need = (c == ' ');
-            } else {
-                need = (c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
-                        c == '{' || c == '}' || c == '|' || c == '^' || c == '`');
-            }
-        }
-        if (need && c < 0x80) {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
+    return tt_pct_encode_pred(in, [spaces_only](char16_t c) {
+        if (spaces_only) return c == ' ';
+        return c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
+               c == '{' || c == '}' || c == '|' || c == '^' || c == '`';
+    }, !encode_extra);
 }
 
 std::u16string percent_encode_dos_path(const std::u16string &in)
 {
-    static const char16_t hex[] = u"0123456789ABCDEF";
-    std::u16string out;
-    out.reserve(in.size());
-    for (char16_t c : in) {
-        bool need = (c == '%' || c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
-                     c == '{' || c == '}' || c == '|' || c == '^' || c == '`');
-        if (need && c < 0x80) {
-            out.push_back('%');
-            out.push_back(hex[(c >> 4) & 0xF]);
-            out.push_back(hex[c & 0xF]);
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
+    return tt_pct_encode_pred(in, [](char16_t c) {
+        return c == '%' || c <= 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
+               c == '{' || c == '}' || c == '|' || c == '^' || c == '`';
+    });
 }
 
 std::u16string decode_unreserved_str(const std::u16string &in)
 {
-    std::u16string out;
-    out.reserve(in.size());
-    for (size_t i = 0; i < in.size(); i++) {
-        if (in[i] == '%' && i + 2 < in.size()) {
-            int h1 = tt_hex_val(in[i + 1]), h2 = tt_hex_val(in[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                char16_t ch = (char16_t)((h1 << 4) | h2);
-                bool unres = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-                             (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '~';
-                if (unres) {
-                    out.push_back(ch);
-                    i += 2;
-                    continue;
-                }
-            }
-        }
-        out.push_back(in[i]);
-    }
-    return out;
+    return tt_pct_decode_unreserved(in);
 }
 
 std::u16string percent_decode_str(const std::u16string &in, bool decode_extra)
 {
-    std::u16string out;
-    out.reserve(in.size());
-    bool in_extra = false;
-    for (size_t i = 0; i < in.size(); i++) {
-        char16_t c = in[i];
-        if (!decode_extra && (c == '?' || c == '#')) in_extra = true;
-        if (!in_extra && c == '%' && i + 2 < in.size()) {
-            int h1 = tt_hex_val(in[i + 1]), h2 = tt_hex_val(in[i + 2]);
-            if (h1 >= 0 && h2 >= 0) {
-                out.push_back((char16_t)((h1 << 4) | h2));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(c);
-    }
-    return out;
+    return tt_pct_decode_units(in, !decode_extra);
 }
 
 DWORD scheme_id_from_name(const std::u16string &low)
@@ -9327,19 +9263,10 @@ static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR 
         if (dwFlags & URL_ESCAPE_UNSAFE_) {
             if (from_parse_iuri) {
                 /* Win11 CoInternetParseIUri(PARSE_CANONICALIZE, URL_ESCAPE_UNSAFE) encodes unsafe chars except space. */
-                static const char16_t hx[] = u"0123456789ABCDEF";
-                std::u16string ep;
-                ep.reserve(out.size());
-                bool in_extra = false;
-                bool enc_extra = !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_);
-                for (char16_t c : out) {
-                    if (!enc_extra && (c == '?' || c == '#')) in_extra = true;
-                    bool need = !in_extra && (c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
-                                              c == '{' || c == '}' || c == '|' || c == '^' || c == '`');
-                    if (need) { ep.push_back('%'); ep.push_back(hx[(c >> 4) & 0xF]); ep.push_back(hx[c & 0xF]); }
-                    else ep.push_back(c);
-                }
-                out = std::move(ep);
+                out = tt_pct_encode_pred(out, [](char16_t c) {
+                    return c < 0x20 || c == 0x7F || c == '<' || c == '>' || c == '"' ||
+                           c == '{' || c == '}' || c == '|' || c == '^' || c == '`';
+                }, (dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_) != 0);
             } else {
                 out = percent_encode_str(out, false, !(dwFlags & URL_DONT_ESCAPE_EXTRA_INFO_));
             }
@@ -12236,19 +12163,9 @@ static WINAPI HRESULT tt_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_le
     if (!in) return E_INVALIDARG_;
     if (in_len > (16u << 20)) return E_OUTOFMEMORY;
     if (in_len && !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR))) return E_INVALIDARG_;
-    std::u16string res;
-    res.reserve(in_len);
-    static const char hx[] = "0123456789ABCDEF";
-    for (DWORD i = 0; i < in_len; i++) {
-        WCHAR c = in[i];
-        if (c >= 0x20 && c < 0x7F && c != ' ' && c != '"' && c != '<' && c != '>' && c != '`') {
-            res.push_back((char16_t)c);
-        } else if (c < 0x80) {
-            res.push_back('%'); res.push_back((char16_t)hx[(c >> 4) & 0xF]); res.push_back((char16_t)hx[c & 0xF]);
-        } else {
-            res.push_back((char16_t)c);
-        }
-    }
+    std::u16string res = tt_pct_encode_pred(reinterpret_cast<const char16_t *>(in), in_len, [](char16_t c) {
+        return c < 0x80 && (c < 0x20 || c == 0x7F || c == ' ' || c == '"' || c == '<' || c == '>' || c == '`');
+    });
     DWORD need = (DWORD)res.size() + 1;
     if (!out || *out_len < need) { *out_len = need; return HRESULT_INSUF_BUF_; }
     if (!tt_mem_writable(out, (size_t)need * sizeof(WCHAR))) return E_POINTER;

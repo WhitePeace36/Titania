@@ -26,6 +26,7 @@
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
 #include "util/str_conv.h"
+#include "util/url_pct.h"
 
 #include <cstring>
 #include <memory>
@@ -1063,25 +1064,7 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
     /* Format: res://<module_path>/[<type>/]<name> */
     if (!starts_with_ci(url, u"res://")) return false;
     std::u16string raw_rest = url.substr(6);
-    std::u16string rest;
-    rest.reserve(raw_rest.size());
-    auto hex_val = [](char16_t c) -> int {
-        if (c >= u'0' && c <= u'9') return (int)(c - u'0');
-        if (c >= u'a' && c <= u'f') return (int)(c - u'a' + 10);
-        if (c >= u'A' && c <= u'F') return (int)(c - u'A' + 10);
-        return -1;
-    };
-    for (size_t i = 0; i < raw_rest.size(); i++) {
-        if (raw_rest[i] == u'%' && i + 2 < raw_rest.size()) {
-            int hi = hex_val(raw_rest[i + 1]), lo = hex_val(raw_rest[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                rest.push_back((char16_t)((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        rest.push_back(raw_rest[i]);
-    }
+    std::u16string rest = tt_pct_decode_units(raw_rest);
     for (char16_t &c : rest) if (c == u'\\') c = u'/';
     if (rest.size() >= 2 && ((rest[0] >= u'A' && rest[0] <= u'Z') || (rest[0] >= u'a' && rest[0] <= u'z')) && rest[1] == u'/')
         rest.insert(rest.begin() + 1, u':');

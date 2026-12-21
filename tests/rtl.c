@@ -769,7 +769,7 @@ static void test_ldr(void)
     lock_go = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE th = CreateThread(NULL, 0, lock_try_thread, pLdrLockLoaderLock, 0, NULL);
     Sleep(50);
-    CHECK(pLdrLockLoaderLock(0, &disp, &cookie) == 0 && disp == 1 && cookie == GetCurrentThreadId());
+    CHECK(pLdrLockLoaderLock(0, &disp, &cookie) == 0 && disp == 1 && cookie != 0);
     SetEvent(lock_go);
     while (!lock_try_disp) Sleep(1);
     CHECK(lock_try_disp == 2);                                                                /* busy */

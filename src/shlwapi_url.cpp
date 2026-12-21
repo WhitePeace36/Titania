@@ -6,6 +6,7 @@
  * Windows as observed by Wine's conformance tests (url.c, path.c).
  */
 #include "shlwapi_int.h"
+#include "util/url_pct.h"
 #include <vector>
 
 using namespace shl;
@@ -189,10 +190,8 @@ template <class C> HRESULT create_from_path(const C *path, std::basic_string<C> 
     for (; *p; p++) {
         C c = *p;
         if (c == '\\') res += (C)'/';
-        else if (c == ' ' || c == '%' || c == '#' || c == '?') {
-            static const char hex[] = "0123456789ABCDEF";
-            res += (C)'%'; res += (C)hex[(unsigned)c >> 4]; res += (C)hex[c & 15];
-        } else res += c;
+        else if (c == ' ' || c == '%' || c == '#' || c == '?') tt_pct_append_byte(res, (uint8_t)c);
+        else res += c;
     }
     return S_OK;
 }
@@ -235,16 +234,7 @@ template <class C> HRESULT path_from_url(const C *url, std::basic_string<C> &res
     else { body = s; prefix = L<C>("\\\\"); }
     if (pipe && body.size() > 1 && body[1] == '|') body[1] = ':';
     for (auto &c : body) if (c == '/') c = '\\';
-    if (unescape) {
-        auto hex = [](C c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
-        S u;
-        for (size_t i = 0; i < body.size(); i++) {
-            if (body[i] == '%' && i + 2 < body.size() && hex(body[i + 1]) >= 0 && hex(body[i + 2]) >= 0) {
-                u += (C)(hex(body[i + 1]) * 16 + hex(body[i + 2])); i += 2;
-            } else u += body[i];
-        }
-        body.swap(u);
-    }
+    if (unescape) body = tt_pct_decode_units(body);
     res = prefix + body;
     return S_OK;
 }
@@ -270,7 +260,6 @@ inline WCHAR ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32
 inline bool drive_spec(const WCHAR *s) { return ascii_alpha(s[0]) && (s[1] == ':' || s[1] == '|'); }
 inline bool starts_ci(const WCHAR *s, const char *p) { for (; *p; s++, p++) if (ascii_lower(*s) != (WCHAR)*p) return false; return true; }
 inline int scheme_of(const WCHAR *u) { size_t n = scheme_len(u); return n ? scheme_id(u, n) : S_INVALID; }
-const char hexdig[] = "0123456789ABCDEF";
 
 /* UrlEscapeW's work. Which of '/', '?', '#' are escaped and where escaping stops depend on the
  * scheme; file: also turns '\' into '/' and normalises the slashes after "file:". */
@@ -279,7 +268,7 @@ bool needs_escape(WCHAR c, DWORD flags, int how)
 {
     if (flags & F_ESCAPE_SPACES_ONLY) return c == ' ';
     if (flags & F_ESCAPE_ASCII_URI_COMPONENT && c < 0x80)   /* everything outside RFC 3986's unreserved set */
-        return !(ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~');
+        return !tt_pct_is_unreserved(c);
     if (flags & F_ESCAPE_PERCENT && c == '%') return true;
     if (flags & F_AS_UTF8 && c >= 0x80) return true;
     if (c < 0x20 || (c >= 0x7f && c <= 0xff)) return true;
@@ -325,17 +314,11 @@ void escape_into(const WCHAR *url, DWORD flags, wstr &out)
         if (c == '\\' && how & E_BACKSLASH_AS_SLASH && !stop) c = '/';
         if (stop || !needs_escape(c, flags, how)) { out += c; p++; continue; }
         if (flags & F_AS_UTF8) {
-            unsigned char u[4]; int n;
             uint32_t cp = c;
             if (c >= 0xd800 && c <= 0xdbff && p[1] >= 0xdc00 && p[1] <= 0xdfff) { cp = 0x10000 + ((uint32_t)(c - 0xd800) << 10) + (p[1] - 0xdc00); p++; }
-            else if (c >= 0xd800 && c <= 0xdfff) cp = 0xfffd;   /* a lone surrogate */
-            if (cp < 0x80) { u[0] = (unsigned char)cp; n = 1; }
-            else if (cp < 0x800) { u[0] = (unsigned char)(0xc0 | cp >> 6); u[1] = (unsigned char)(0x80 | (cp & 63)); n = 2; }
-            else if (cp < 0x10000) { u[0] = (unsigned char)(0xe0 | cp >> 12); u[1] = (unsigned char)(0x80 | (cp >> 6 & 63)); u[2] = (unsigned char)(0x80 | (cp & 63)); n = 3; }
-            else { u[0] = (unsigned char)(0xf0 | cp >> 18); u[1] = (unsigned char)(0x80 | (cp >> 12 & 63)); u[2] = (unsigned char)(0x80 | (cp >> 6 & 63)); u[3] = (unsigned char)(0x80 | (cp & 63)); n = 4; }
-            for (int i = 0; i < n; i++) { out += (WCHAR)'%'; out += (WCHAR)hexdig[u[i] >> 4]; out += (WCHAR)hexdig[u[i] & 15]; }
+            tt_pct_append_utf8_cp(out, cp);
         } else {
-            out += (WCHAR)'%'; out += (WCHAR)hexdig[(c >> 4) & 15]; out += (WCHAR)hexdig[c & 15];
+            tt_pct_append_byte(out, (uint8_t)c);
         }
         p++;
     }
@@ -354,10 +337,9 @@ template <class C> HRESULT copy_out(const std::basic_string<C> &s, C *out, DWORD
 /* UrlUnescape: %XX -> that code unit (one byte for A, one WCHAR for W); URL_UNESCAPE_AS_UTF8 (W)
  * decodes runs of escapes as UTF-8, a broken sequence giving U+FFFD per escape.
  * URL_DONT_UNESCAPE_EXTRA_INFO stops at the first '?' or '#'. */
-inline int hexval(WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 template <class C> void unescape_into(const C *url, DWORD flags, bool utf8, std::basic_string<C> &r)
 {
-    auto esc = [](const C *p) { return p[0] == '%' && hexval((WCHAR)p[1]) >= 0 && hexval((WCHAR)p[2]) >= 0 ? hexval((WCHAR)p[1]) * 16 + hexval((WCHAR)p[2]) : -1; };
+    auto esc = [](const C *p) -> int { uint8_t b = 0; return tt_pct_decode_byte_z(p, &b) ? (int)b : -1; };
     bool stop = false;
     for (const C *p = url; *p; ) {
         if (flags & F_DONT_ESCAPE_EXTRA_INFO && (*p == '?' || *p == '#')) stop = true;

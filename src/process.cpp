@@ -1587,10 +1587,23 @@ static void *thread_trampoline(void *p)
         t->exit_jmp = &ef;
         int jret = sigsetjmp(ef.jb, 0);
         if (!jret) {
-            /* Always run thread initialisation below init_sp (as Windows' LdrInitializeThunk runs below the initial
-             * context's Rsp): preserves anything placed above init_sp on suspended threads and keeps init_sp strictly
+            /* Always run thread initialisation below the lower of init_sp and any SetThreadContext SP inside
+             * this thread's stack (as Windows' LdrInitializeThunk runs below the initial context's Rsp):
+             * preserves anything placed above the starting SP on suspended threads and keeps init_sp strictly
              * above tt_instr_kiuser_call's frame on every thread. */
-            tt_call_at_sp(thread_init_calls, t, (t->init_sp -
+            uintptr_t attach_sp = t->init_sp;
+            if (const CONTEXT *ic = t->init_ctx) {
+                uintptr_t ctx_sp = (uintptr_t)ic->TT_CTX_SP;
+#ifdef __x86_64__
+                uintptr_t stk_lo = t->win_stack ? (uintptr_t)t->win_stack
+                                                : (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+#else
+                uintptr_t stk_lo = (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+#endif
+                if (ctx_sp < attach_sp && ctx_sp > stk_lo + 0x4000u)
+                    attach_sp = ctx_sp;
+            }
+            tt_call_at_sp(thread_init_calls, t, (attach_sp -
 #ifdef __x86_64__
                 (t->win_stack ? 0x80u : 1024u)
 #else

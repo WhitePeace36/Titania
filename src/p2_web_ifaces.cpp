@@ -30,6 +30,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/url_pct.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oaidl.h"
@@ -5335,37 +5336,9 @@ static bool fu_drive_at(const std::u16string &s, size_t off)
 {
     return s.size() >= off + 2 && fu_is_alpha(s[off]) && (s[off + 1] == u':' || s[off + 1] == u'|');
 }
-static int fu_hex(char16_t c)
-{
-    if (c >= u'0' && c <= u'9') return (int)(c - u'0');
-    if (c >= u'a' && c <= u'f') return (int)(c - u'a' + 10);
-    if (c >= u'A' && c <= u'F') return (int)(c - u'A' + 10);
-    return -1;
-}
 static std::u16string fu_percent_decode(const std::u16string &s)
 {
-    std::u16string out;
-    out.reserve(s.size());
-    std::string bytes;
-    auto flush = [&]() {
-        if (!bytes.empty()) {
-            out += utf8_to_u16(bytes.data(), (int)bytes.size());
-            bytes.clear();
-        }
-    };
-    for (size_t i = 0; i < s.size(); ) {
-        if (s[i] == u'%' && i + 2 < s.size()) {
-            int hi = fu_hex(s[i + 1]), lo = fu_hex(s[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                unsigned char b = (unsigned char)((hi << 4) | lo);
-                if (b != 0) { bytes.push_back((char)b); i += 3; continue; }
-            }
-        }
-        flush();
-        out.push_back(s[i++]);
-    }
-    flush();
-    return out;
+    return tt_pct_decode_utf8_u16(s.data(), s.size(), true /* skip_nul */);
 }
 
 } /* namespace tt_p2_web_ifaces */

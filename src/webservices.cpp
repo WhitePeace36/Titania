@@ -6,6 +6,7 @@
 #include "webservices_internal.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
+#include "util/url_pct.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -1063,55 +1064,23 @@ static USHORT default_port_for_scheme(WS_URL_SCHEME_TYPE scheme) {
     }
 }
 
-static int hex_nibble_ws(WCHAR ch) {
-    if (ch >= '0' && ch <= '9') return (int)(ch - '0');
-    if (ch >= 'a' && ch <= 'f') return 10 + (int)(ch - 'a');
-    if (ch >= 'A' && ch <= 'F') return 10 + (int)(ch - 'A');
-    return -1;
-}
-
 static std::u16string url_percent_decode_u16(const WCHAR *s, size_t len) {
-    std::u16string out;
-    out.reserve(len);
-    size_t i = 0;
-    while (i < len) {
-        if (s[i] == '%' && i + 2 < len && hex_nibble_ws(s[i + 1]) >= 0 && hex_nibble_ws(s[i + 2]) >= 0) {
-            std::string bytes;
-            while (i + 2 < len && s[i] == '%') {
-                int hi = hex_nibble_ws(s[i + 1]);
-                int lo = hex_nibble_ws(s[i + 2]);
-                if (hi < 0 || lo < 0) break;
-                bytes.push_back((char)((hi << 4) | lo));
-                i += 3;
-            }
-            out += utf8_to_utf16(bytes.data(), bytes.size());
-        } else {
-            out.push_back((char16_t)s[i++]);
-        }
-    }
-    return out;
+    return tt_pct_decode_utf8_u16(s, len);
 }
 
 static std::u16string url_percent_encode_u16(const WCHAR *s, size_t len) {
-    static const char kHex[] = "0123456789ABCDEF";
     std::u16string out;
     out.reserve(len);
     for (size_t i = 0; i < len; ++i) {
         WCHAR ch = s[i];
         if (ch <= 0x20 || ch >= 0x7F || ch == '<' || ch == '>' || ch == '"' || ch == '{' ||
             ch == '}' || ch == '|' || ch == '\\' || ch == '^' || ch == '`') {
-            std::string utf8;
+            uint32_t cp = ch;
             if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < len && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
-                utf8 = utf16_to_utf8(&s[i], 2);
+                cp = 0x10000u + (((uint32_t)(ch - 0xD800) << 10) | (uint32_t)(s[i + 1] - 0xDC00));
                 ++i;
-            } else {
-                utf8 = utf16_to_utf8(&ch, 1);
             }
-            for (unsigned char b : utf8) {
-                out.push_back(u'%');
-                out.push_back((char16_t)kHex[(b >> 4) & 0xFu]);
-                out.push_back((char16_t)kHex[b & 0xFu]);
-            }
+            tt_pct_append_utf8_cp(out, cp);
         } else {
             out.push_back((char16_t)ch);
         }

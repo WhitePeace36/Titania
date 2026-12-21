@@ -135,12 +135,12 @@ static void test_reparse(void)
     CHECK(!fsctl(h, FSCTL_SET_REPARSE_POINT, hdr, 8, NULL, 0, &ret) && GetLastError() == ERROR_INVALID_REPARSE_DATA, "third-party 8: %lu", GetLastError());
     DWORD n = junction_data(b, target);
     CHECK(fsctl(h, FSCTL_SET_REPARSE_POINT, b, n, NULL, 0, &ret), "set junction %lu", GetLastError());
-    /* GET: under 24 bytes too small, 24 the header with ERROR_MORE_DATA */
+    /* GET: under 28 bytes (sizeof(REPARSE_GUID_DATA_BUFFER)) too small, 28 the header with ERROR_MORE_DATA */
     CHECK(!fsctl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, 12, &ret) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "get 12: %lu", GetLastError());
-    CHECK(!fsctl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, 23, &ret) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "get 23: %lu", GetLastError());
+    CHECK(!fsctl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, 27, &ret) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "get 27: %lu", GetLastError());
     memset(out, 0, 32);
-    CHECK(!fsctl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, 24, &ret) && GetLastError() == ERROR_MORE_DATA && ret == 24 &&
-          *(DWORD *)out == TAG_MOUNT_POINT, "get 24: %lu %lu", GetLastError(), ret);
+    CHECK(!fsctl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, out, 28, &ret) && GetLastError() == ERROR_MORE_DATA && ret == 28 &&
+          *(DWORD *)out == TAG_MOUNT_POINT, "get 28: %lu %lu", GetLastError(), ret);
     /* DELETE: 16 bytes are no header, 24 (REPARSE_GUID_DATA_BUFFER's) is */
     DWORD del[6] = { TAG_MOUNT_POINT, 0, 0, 0, 0, 0 };
     CHECK(!fsctl(h, FSCTL_DELETE_REPARSE_POINT, del, 16, NULL, 0, &ret) && GetLastError() == ERROR_INVALID_REPARSE_DATA, "delete 16: %lu", GetLastError());

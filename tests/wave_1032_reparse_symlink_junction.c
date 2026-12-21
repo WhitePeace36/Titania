@@ -427,7 +427,7 @@ static void test_misuse(void)
     CHECK(!CreateSymbolicLinkW(p, L"t_file.txt", 0) && GetLastError() == ERROR_ALREADY_EXISTS, "twice: %lu", GetLastError());
     HANDLE h = open_link(L"bad", FILE_READ_ATTRIBUTES);
     if (h != INVALID_HANDLE_VALUE) {
-        DWORD got; BYTE small[24];
+        DWORD got = 0; BYTE small[28];
         SetLastError(0xdeadbeef);
         CHECK(!DeviceIoControl(h, FSCTL_GET, NULL, 0, NULL, 0, &got, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER, "no buffer: %lu", GetLastError());
         SetLastError(0xdeadbeef);
@@ -435,9 +435,9 @@ static void test_misuse(void)
         SetLastError(0xdeadbeef);
         CHECK(!DeviceIoControl(h, FSCTL_GET, NULL, 0, small, 8, &got, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "8 bytes: %lu", GetLastError());
         SetLastError(0xdeadbeef);
-        CHECK(!DeviceIoControl(h, FSCTL_GET, NULL, 0, small, 23, &got, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "23 bytes: %lu", GetLastError());
+        CHECK(!DeviceIoControl(h, FSCTL_GET, NULL, 0, small, 27, &got, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "27 bytes: %lu", GetLastError());
         SetLastError(0xdeadbeef);
-        CHECK(!DeviceIoControl(h, FSCTL_GET, NULL, 0, small, 24, &got, NULL) && GetLastError() == ERROR_MORE_DATA && got == 24, "24 bytes: %lu %lu", GetLastError(), got);
+        CHECK(!DeviceIoControl(h, FSCTL_GET, NULL, 0, small, 28, &got, NULL) && GetLastError() == ERROR_MORE_DATA && got == 28, "28 bytes: %lu %lu", GetLastError(), got);
         CloseHandle(h);
     } else CHECK(0, "open bad %lu", GetLastError());
     CHECK(DeleteFileW(p), "delete bad %lu", GetLastError());

@@ -16,6 +16,7 @@
  * it is asked for.
  */
 #include "titania.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include <png.h>
 #include <algorithm>
@@ -413,12 +414,15 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     }
     const BYTE *pal = data + pal_off;
     const BYTE *xorb = pal + (size_t)ncol * pal_entry;
-    size_t xstride = (((size_t)w * bpp + 31) / 32) * 4, astride = (((size_t)w + 31) / 32) * 4;
     size_t xoff = (size_t)(xorb - data);
-    if (xoff > size || xstride * (size_t)h > size - xoff) return false;
-    const BYTE *andb = xorb + xstride * (size_t)h;
-    size_t aoff = xoff + xstride * (size_t)h;
-    bool have_and = astride * (size_t)h <= size - aoff;
+    if (xoff > size) return false;
+    uint64_t xstride64 = 0, xbytes64 = 0, astride64 = 0, abytes64 = 0;
+    if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)bpp, &xstride64, &xbytes64, size - xoff)) return false;
+    size_t xstride = (size_t)xstride64;
+    const BYTE *andb = xorb + (size_t)xbytes64;
+    size_t aoff = xoff + (size_t)xbytes64;
+    bool have_and = tt_dib_size((uint64_t)w, (uint64_t)h, 1u, &astride64, &abytes64, size - aoff);
+    size_t astride = (size_t)astride64;
     /* 1 bpp with a black and a white colour is a monochrome icon, one bitmap of XOR and AND: it needs both (Windows);
      * other colours make a colour icon */
     auto colour = [&](unsigned i) { return core ? (uint32_t)pal[3 * i] | (uint32_t)pal[3 * i + 1] << 8 | (uint32_t)pal[3 * i + 2] << 16 : rd32(pal + 4 * i) & 0xFFFFFF; };

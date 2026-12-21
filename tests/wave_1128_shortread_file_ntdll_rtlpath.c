@@ -261,9 +261,9 @@ static void test_reparse_get_short_buffers(void)
     CHECK(h != INVALID_HANDLE_VALUE, "open symlink err=%lu", GetLastError());
     if (h != INVALID_HANDLE_VALUE) {
         DWORD got = 0;
-        BYTE buf[24];
-        const DWORD small_lens[] = { 7, 8, 23 };
-        for (size_t i = 0; i < 3; i++) {
+        BYTE buf[28];
+        const DWORD small_lens[] = { 7, 8, 23, 27 };
+        for (size_t i = 0; i < 4; i++) {
             got = 0xdeadbeef;
             SetLastError(0xdeadbeef);
             CHECK(!DeviceIoControl(h, 0x900A8 /* FSCTL_GET_REPARSE_POINT */, NULL, 0, buf, small_lens[i], &got, NULL) &&
@@ -273,9 +273,9 @@ static void test_reparse_get_short_buffers(void)
         memset(buf, 0, sizeof buf);
         got = 0;
         SetLastError(0xdeadbeef);
-        CHECK(!DeviceIoControl(h, 0x900A8, NULL, 0, buf, 24, &got, NULL) &&
-              GetLastError() == ERROR_MORE_DATA && got == 24 && *(DWORD *)buf == 0xA000000Cu,
-              "FSCTL_GET 24 bytes: err=%lu got=%lu tag=%#lx", GetLastError(), got, (unsigned long)*(DWORD *)buf);
+        CHECK(!DeviceIoControl(h, 0x900A8, NULL, 0, buf, 28, &got, NULL) &&
+              GetLastError() == ERROR_MORE_DATA && got == 28 && *(DWORD *)buf == 0xA000000Cu,
+              "FSCTL_GET 28 bytes: err=%lu got=%lu tag=%#lx", GetLastError(), got, (unsigned long)*(DWORD *)buf);
         CloseHandle(h);
     }
     DeleteFileW(lnk);

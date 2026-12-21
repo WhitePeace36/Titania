@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/url_pct.h"
 #include "com_server.h"
 #include <algorithm>
 #include <atomic>
@@ -10882,28 +10883,7 @@ class WwwFormUrlDecoderImpl final : public IWwwFormUrlDecoderRuntimeClass_ {
     } it_;
     static std::u16string form_decode(const std::u16string &s)
     {
-        std::string utf8;
-        utf8.reserve(s.size());
-        for (size_t i = 0; i < s.size(); i++) {
-            char16_t c = s[i];
-            if (c == u'+') {
-                utf8.push_back(' ');
-            } else if (c == u'%' && i + 2 < s.size()) {
-                int h1 = tt_hex_val(s[i + 1]), h2 = tt_hex_val(s[i + 2]);
-                if (h1 >= 0 && h2 >= 0) {
-                    utf8.push_back((char)((h1 << 4) | h2));
-                    i += 2;
-                    continue;
-                }
-                utf8.push_back('%');
-            } else if (c < 0x80) {
-                utf8.push_back((char)c);
-            } else {
-                std::u16string one(1, c);
-                utf8 += tt_u16_to_utf8(one);
-            }
-        }
-        return tt_utf8_to_u16((const uint8_t *)utf8.data(), utf8.size());
+        return tt_pct_decode_utf8_u16(s.data(), s.size(), false, true /* plus_as_space */);
     }
     ~WwwFormUrlDecoderImpl() { for (auto *e : entries_) e->Release(); }
 public:
@@ -11093,20 +11073,13 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
 
     static bool is_alpha(char16_t c) { return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z'); }
     static bool is_digit(char16_t c) { return c >= u'0' && c <= u'9'; }
-    static bool is_hex(char16_t c) { return is_digit(c) || (c >= u'a' && c <= u'f') || (c >= u'A' && c <= u'F'); }
+    static bool is_hex(char16_t c) { return tt_hex_val(c) >= 0; }
     static char16_t to_lower(char16_t c) { return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c; }
-    static char16_t to_upper(char16_t c) { return (c >= u'a' && c <= u'z') ? (char16_t)(c - 32) : c; }
 
     static std::u16string encode_spaces(const std::u16string &s)
     {
         if (s.find(u' ') == std::u16string::npos) return s;
-        std::u16string out;
-        out.reserve(s.size() + 8);
-        for (char16_t c : s) {
-            if (c == u' ') out += u"%20";
-            else out.push_back(c);
-        }
-        return out;
+        return tt_pct_encode_pred(s, [](char16_t c) { return c == u' '; });
     }
 
     static bool is_unc(const std::u16string &s)
@@ -11253,7 +11226,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
         if (is_known) {
             for (size_t i = p; i < end_path; i++) {
                 if (work[i] == u'%') {
-                    if (i + 2 >= end_path || !is_hex(work[i + 1]) || !is_hex(work[i + 2])) return false;
+                    if (!tt_pct_decode_byte(work.data(), end_path, i, nullptr)) return false;
                     i += 2;
                 }
             }
@@ -11498,18 +11471,11 @@ public:
     {
         std::u16string out;
         out.reserve(abs_.size() + 16);
-        static const char16_t kHex[] = u"0123456789ABCDEF";
-        auto emit_pct = [&](uint8_t b) {
-            out.push_back(u'%');
-            out.push_back(kHex[(b >> 4) & 0xF]);
-            out.push_back(kHex[b & 0xF]);
-        };
         for (size_t i = 0; i < abs_.size(); i++) {
             char16_t c = abs_[i];
-            if (c == u'%' && i + 2 < abs_.size() && is_hex(abs_[i + 1]) && is_hex(abs_[i + 2])) {
-                out.push_back(u'%');
-                out.push_back(to_upper(abs_[i + 1]));
-                out.push_back(to_upper(abs_[i + 2]));
+            uint8_t dec = 0;
+            if (tt_pct_decode_byte(abs_.data(), abs_.size(), i, &dec)) {
+                tt_pct_append_byte(out, dec);
                 i += 2;
             } else if (c >= 0x80) {
                 uint32_t cp = c;
@@ -11517,19 +11483,7 @@ public:
                     cp = 0x10000u + (((uint32_t)(c - 0xD800) << 10) | (uint32_t)(abs_[i + 1] - 0xDC00));
                     i++;
                 }
-                if (cp < 0x800u) {
-                    emit_pct((uint8_t)(0xC0u | (cp >> 6)));
-                    emit_pct((uint8_t)(0x80u | (cp & 0x3Fu)));
-                } else if (cp < 0x10000u) {
-                    emit_pct((uint8_t)(0xE0u | (cp >> 12)));
-                    emit_pct((uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)));
-                    emit_pct((uint8_t)(0x80u | (cp & 0x3Fu)));
-                } else {
-                    emit_pct((uint8_t)(0xF0u | (cp >> 18)));
-                    emit_pct((uint8_t)(0x80u | ((cp >> 12) & 0x3Fu)));
-                    emit_pct((uint8_t)(0x80u | ((cp >> 6) & 0x3Fu)));
-                    emit_pct((uint8_t)(0x80u | (cp & 0x3Fu)));
-                }
+                tt_pct_append_utf8_cp(out, cp);
             } else {
                 out.push_back(c);
             }

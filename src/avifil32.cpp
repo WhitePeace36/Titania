@@ -9,6 +9,7 @@
  * AVISaveV / AVISave / AVIMakeFileFromStreams / clipboard helpers.
  */
 #include "titania.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include "util/guid.h"
 #include "com.h"
@@ -649,9 +650,8 @@ static bool dib_stride(int32_t width, uint16_t bpp, uint32_t *out_stride)
 {
     if (width <= 0 || width > MAX_FRAME_DIM) return false;
     if (bpp == 0 || bpp > 32) return false;
-    uint64_t bits = (uint64_t)(uint32_t)width * (uint64_t)bpp;
-    uint64_t bytes = ((bits + 31ULL) / 32ULL) * 4ULL;
-    if (bytes > (uint64_t)INT32_MAX) return false;
+    uint64_t bytes = 0;
+    if (!tt_dib_stride((uint64_t)(uint32_t)width, bpp, &bytes) || bytes > (uint64_t)INT32_MAX) return false;
     *out_stride = (uint32_t)bytes;
     return true;
 }
@@ -663,11 +663,12 @@ static bool dib_image_bytes(int32_t width, int32_t height, uint16_t bpp, uint32_
     int32_t ah = height < 0 ? -height : height;
     if (ah > MAX_FRAME_DIM) return false;
     if ((uint64_t)(uint32_t)width * (uint64_t)(uint32_t)ah > MAX_FRAME_PIXELS) return false;
-    uint32_t st = 0;
-    if (!dib_stride(width, bpp, &st)) return false;
-    uint64_t sz = (uint64_t)st * (uint64_t)(uint32_t)ah;
-    if (sz > MAX_CHUNK_BYTES) return false;
-    *out_stride = st;
+    if (bpp == 0 || bpp > 32) return false;
+    uint64_t st = 0, sz = 0;
+    if (!tt_dib_size((uint64_t)(uint32_t)width, (uint64_t)(uint32_t)ah, bpp, &st, &sz, MAX_CHUNK_BYTES) ||
+        st > (uint64_t)INT32_MAX)
+        return false;
+    *out_stride = (uint32_t)st;
     *out_size = (uint32_t)sz;
     return true;
 }

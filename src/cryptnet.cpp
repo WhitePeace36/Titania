@@ -10,6 +10,7 @@
 #include "util/file_url.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/url_pct.h"
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
@@ -373,9 +374,9 @@ bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> 
     for (size_t i = 0; i < scan_end; i++) {
         unsigned char ch = (unsigned char)url[i];
         if (ch < 0x20) { err_out = ERROR_INVALID_PARAMETER; return false; }
-        if (ch == '%' && i + 2 < scan_end && isxdigit((unsigned char)url[i + 1]) && isxdigit((unsigned char)url[i + 2])) {
-            auto hv = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10; };
-            if (((hv(url[i + 1]) << 4) | hv(url[i + 2])) < 0x20) { err_out = ERROR_INVALID_PARAMETER; return false; }
+        uint8_t dec_b = 0;
+        if (tt_pct_decode_byte(url.data(), scan_end, i, &dec_b)) {
+            if (dec_b < 0x20) { err_out = ERROR_INVALID_PARAMETER; return false; }
             i += 2;
         }
     }

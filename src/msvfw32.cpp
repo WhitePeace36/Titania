@@ -20,6 +20,7 @@
  *     automatic ICM decompression for compressed DIBs.
  */
 #include "titania.h"
+#include "util/dib.h"
 #include "util/str_conv.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -369,9 +370,8 @@ static bool dib_stride(int32_t width, uint16_t bpp, size_t *out_stride)
 {
     if (width <= 0 || (uint32_t)width > MAX_DIB_DIM) return false;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
-    uint64_t bits = (uint64_t)(uint32_t)width * (uint64_t)bpp;
-    uint64_t stride = ((bits + 31ull) / 32ull) * 4ull;
-    if (stride == 0 || stride > (1ull << 28)) return false;
+    uint64_t stride = 0;
+    if (!tt_dib_stride((uint64_t)(uint32_t)width, bpp, &stride) || stride == 0 || stride > (1ull << 28)) return false;
     *out_stride = (size_t)stride;
     return true;
 }
@@ -400,8 +400,8 @@ static bool dib_image_bytes(const BITMAPINFOHEADER_ *bi, size_t *out_bytes, size
     if (!dib_dims(bi, &w, &h)) return false;
     size_t stride = 0;
     if (!dib_stride((int32_t)w, bi->biBitCount, &stride)) return false;
-    uint64_t total = (uint64_t)stride * (uint64_t)h;
-    if (total == 0 || total > MAX_DIB_BYTES) return false;
+    uint64_t total = 0;
+    if (!tt_dib_bytes(stride, h, &total, MAX_DIB_BYTES) || total == 0) return false;
     *out_bytes = (size_t)total;
     if (out_stride) *out_stride = stride;
     if (out_w) *out_w = w;
@@ -884,9 +884,9 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
-        if (!dib_stride((int32_t)iw, 24, &stride)) return ICERR_BADFORMAT_;
-        uint64_t img_sz = (uint64_t)stride * (uint64_t)ih;
-        if (img_sz == 0 || img_sz > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t img_sz = 0;
+        if (!dib_stride((int32_t)iw, 24, &stride) || !tt_dib_bytes(stride, ih, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
+            return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
         biOut->biWidth = (LONG)iw;
@@ -1206,9 +1206,9 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
-        if (!dib_stride((int32_t)iw, 24, &stride)) return ICERR_BADFORMAT_;
-        uint64_t img_sz = (uint64_t)stride * (uint64_t)ih;
-        if (img_sz == 0 || img_sz > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t img_sz = 0;
+        if (!dib_stride((int32_t)iw, 24, &stride) || !tt_dib_bytes(stride, ih, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
+            return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
         biOut->biWidth = (LONG)iw;
@@ -1610,9 +1610,9 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         if (!biOut) return (LRESULT)(sizeof(BITMAPINFOHEADER_) + (obpp == 8 ? 256u * 4u : 0u));
         if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
-        if (!dib_stride((int32_t)ow, obpp, &stride)) return ICERR_BADFORMAT_;
-        uint64_t img_sz = (uint64_t)stride * (uint64_t)oh;
-        if (img_sz == 0 || img_sz > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        uint64_t img_sz = 0;
+        if (!dib_stride((int32_t)ow, obpp, &stride) || !tt_dib_bytes(stride, oh, &img_sz, MAX_DIB_BYTES) || img_sz == 0)
+            return ICERR_BADFORMAT_;
         memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
         biOut->biSize = sizeof(BITMAPINFOHEADER_);
         biOut->biWidth = (LONG)ow;

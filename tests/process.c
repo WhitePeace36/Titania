@@ -1844,10 +1844,10 @@ __asm__(".text\n.globl _ic_stub\n_ic_stub:\n    lock incl _ic_stub_ran\n    jmp 
 /* code started through a changed instruction pointer that finds its arguments on the stack above the initial
  * stack pointer, where the program put them */
 static unsigned char *volatile ic_stack_data;
-static DWORD ic_check_stack(void)
+static void ic_check_stack(void)
 {
-    for (unsigned i = 0; i < 8192; i++) if (ic_stack_data[i] != (unsigned char)(i * 7 + 1)) return 67;
-    return 66;
+    for (unsigned i = 0; i < 8192; i++) if (ic_stack_data[i] != (unsigned char)(i * 7 + 1)) ExitThread(67);
+    ExitThread(66);
 }
 /* GetThreadContext/SetThreadContext before the first ResumeThread: Windows shows the thread at RtlUserThreadStart
  * with the start routine and the argument in registers and starts it with whatever the program put there.
@@ -1962,9 +1962,10 @@ static void test_initial_context(void)
         SetEnvironmentVariableA("TT_UNLOAD_STACK", "1");
         HMODULE m = LoadLibraryA("unload_dll.dll");
         CHECK(m != NULL);
-        t = CreateThread(NULL, 0, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
+        t = CreateThread(NULL, 65536, ic_a, (void *)11, CREATE_SUSPENDED, NULL);
         memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_CONTROL;
         CHECK(GetThreadContext(t, &c));
+        c.SL_SPREG = ((c.SL_SPREG - 8192u - 128u) & ~(ULONG_PTR)15u) - sizeof(void *);
         ic_stack_data = (unsigned char *)(ULONG_PTR)c.SL_SPREG + 64;
         for (unsigned i = 0; i < 8192; i++) ic_stack_data[i] = (unsigned char)(i * 7 + 1);
         c.SL_PCREG = (ULONG_PTR)ic_check_stack;

@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/file_url.h"
+#include "util/url_pct.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <inttypes.h>
@@ -635,19 +636,7 @@ static inline bool probe_in_ptr(const void *p, size_t sz)
 /* ---- Windows-to-Linux SQLite path translation ---- */
 static std::string uri_encode_path(const std::string &s)
 {
-    static const char hex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        if (c == '?' || c == '#' || c == '%' || c == ' ') {
-            out.push_back('%');
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 0xF]);
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    return out;
+    return tt_pct_encode_pred(s, [](char c) { return c == '?' || c == '#' || c == '%' || c == ' '; });
 }
 
 static std::string translate_sqlite_path_utf8(const char *in)

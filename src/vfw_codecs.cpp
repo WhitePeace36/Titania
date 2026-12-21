@@ -9,6 +9,7 @@
  *   - mciqtz32.dll : DriverProc (MCI DirectShow/Quartz Digital Video driver)
  */
 #include "titania.h"
+#include "util/dib.h"
 #include "com.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -200,12 +201,8 @@ static bool dib_dims(const BITMAPINFOHEADER_ &bi, uint32_t *w, uint32_t *h)
 static bool dib_stride(uint32_t w, WORD bpp, size_t *out)
 {
     if (bpp == 0 || bpp > 32) return false;
-    uint64_t bits = 0;
-    if (!tt::checked_mul((uint64_t)w, (uint64_t)bpp, &bits)) return false;
-    uint64_t padded = 0;
-    if (!tt::checked_add(bits, 31ull, &padded)) return false;
-    uint64_t bytes = (padded / 32ull) * 4ull;
-    if (bytes == 0 || bytes > MAX_DIB_BYTES_) return false;
+    uint64_t bytes = 0;
+    if (!tt_dib_stride(w, bpp, &bytes) || bytes == 0 || bytes > MAX_DIB_BYTES_) return false;
     *out = (size_t)bytes;
     return true;
 }
@@ -215,12 +212,11 @@ static bool dib_image_bytes(const BITMAPINFOHEADER_ &bi, size_t *bytes_out, size
 {
     uint32_t w = 0, h = 0;
     if (!dib_dims(bi, &w, &h)) return false;
-    size_t st = 0;
-    if (!dib_stride(w, bi.biBitCount, &st)) return false;
-    uint64_t total = 0;
-    if (!tt::checked_mul((uint64_t)st, (uint64_t)h, &total) || total > MAX_DIB_BYTES_) return false;
+    if (bi.biBitCount == 0 || bi.biBitCount > 32) return false;
+    uint64_t st = 0, total = 0;
+    if (!tt_dib_size(w, h, bi.biBitCount, &st, &total, MAX_DIB_BYTES_) || st == 0 || total == 0) return false;
     if (bytes_out) *bytes_out = (size_t)total;
-    if (stride_out) *stride_out = st;
+    if (stride_out) *stride_out = (size_t)st;
     if (w_out) *w_out = w;
     if (h_out) *h_out = h;
     return true;

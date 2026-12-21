@@ -3081,16 +3081,17 @@ static void test_msvfw32(void)
             CHECK(fn_ICRemove(ICTYPE_VIDEO, mmioFOURCC('t','t','v','1'), 0));
         }
 
-        /* C2: FFmpeg codec rejects 8bpp lpbiOutput on ICDecompress even after ICM_DECOMPRESS_BEGIN */
+        /* C2: FFmpeg codec rejects unsupported 4bpp lpbiOutput on ICDecompress even after ICM_DECOMPRESS_BEGIN
+         * (Win11 26100 iccvid accepts 8/16/24/32bpp BI_RGB, rejects 4bpp) */
         {
             HIC hff = fn_ICOpen(ICTYPE_VIDEO, mmioFOURCC('c','v','i','d'), ICMODE_DECOMPRESS);
             if (hff) {
                 BITMAPINFOHEADER ff_in = { sizeof(BITMAPINFOHEADER), 8, 8, 1, 24, mmioFOURCC('c','v','i','d'), 16, 0, 0, 0, 0 };
                 BITMAPINFOHEADER ff_out24 = { sizeof(BITMAPINFOHEADER), 8, 8, 1, 24, BI_RGB, 8 * 8 * 3, 0, 0, 0, 0 };
-                BITMAPINFOHEADER ff_out8 = { sizeof(BITMAPINFOHEADER), 8, 8, 1, 8, BI_RGB, 8 * 8, 0, 0, 0, 0 };
-                BYTE pkt[16] = { 0 }, out8[64] = { 0 };
+                BITMAPINFOHEADER ff_out4 = { sizeof(BITMAPINFOHEADER), 8, 8, 1, 4, BI_RGB, 4 * 8, 0, 0, 0, 0 };
+                BYTE pkt[16] = { 0 }, out4[32] = { 0 };
                 CHECK(fn_ICSendMessage(hff, ICM_DECOMPRESS_BEGIN, (DWORD_PTR)&ff_in, (DWORD_PTR)&ff_out24) == ICERR_OK);
-                CHECK(fn_ICDecompress(hff, 0, &ff_in, pkt, &ff_out8, out8) == (DWORD)ICERR_BADFORMAT);
+                CHECK(fn_ICDecompress(hff, 0, &ff_in, pkt, &ff_out4, out4) == (DWORD)ICERR_BADFORMAT);
                 CHECK(fn_ICSendMessage(hff, ICM_DECOMPRESS_END, 0, 0) == ICERR_OK);
                 CHECK(fn_ICClose(hff) == ICERR_OK);
             }
