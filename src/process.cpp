@@ -1653,6 +1653,7 @@ static void *thread_trampoline(void *p)
     thread_exit_frame ef{};
     DWORD code = 0;
     if (st != START_KILLED) {
+        tt_suspended_peb_restore();
         t->exit_jmp = &ef;
         int jret = sigsetjmp(ef.jb, 0);
         if (!jret) {
@@ -1981,17 +1982,17 @@ extern tt_object *tt_thread_object_new(tt_thread *t);
 
 /* Win11 10.0.26100 (kernel32:process): a CREATE_SUSPENDED child has not run LdrInitializeThunk yet, so
  * PEB loader/heap/TLS pointers and TEB locale/TLS-expansion/FLS slots are NULL/0 until ResumeThread
- * (or until a remote thread runs in the child). Hide them across tt_spawn_child_wait_resume and
- * restore any still-zero fields on resume or remote thread creation. */
+ * (or until a non-suspended remote/debugger thread runs in the child). 3-state latch:
+ * 0 = init, 1 = hidden, 2 = released (once released, hide() can never zero PEB/TEB under a live thread). */
 struct suspended_peb_saved {
     pthread_mutex_t lock;
-    bool active;
+    uint8_t state;
     uint8_t *teb;
     void *ldr, *fast_peb_lock, *tls_bm, *tls_exp_bm, *loader_lock, *proc_heap;
     ULONG lcid;
     void *tls_exp_slots, *fls_slots;
 };
-static suspended_peb_saved susp_peb = { PTHREAD_MUTEX_INITIALIZER, false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr };
+static suspended_peb_saved susp_peb = { PTHREAD_MUTEX_INITIALIZER, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr };
 static constexpr size_t TEB_CurrentLocale_off_ = TT_64 ? 0x108 : 0xC4;
 static constexpr size_t TEB_FlsSlots_off_ = TT_64 ? 0x17C8 : 0xFB4;
 
@@ -1999,6 +2000,10 @@ static void suspended_peb_hide(uint8_t *teb)
 {
     if (!tt_peb) return;
     pthread_mutex_lock(&susp_peb.lock);
+    if (__atomic_load_n(&susp_peb.state, __ATOMIC_RELAXED) != 0) {
+        pthread_mutex_unlock(&susp_peb.lock);
+        return;
+    }
     susp_peb.teb = teb;
     susp_peb.ldr = *(void **)(tt_peb + PEB_Ldr);
     susp_peb.fast_peb_lock = *(void **)(tt_peb + PEB_FastPebLock);
@@ -2020,15 +2025,15 @@ static void suspended_peb_hide(uint8_t *teb)
         *(void **)(teb + TEB_TlsExpansionSlots) = nullptr;
         *(void **)(teb + TEB_FlsSlots_off_) = nullptr;
     }
-    __atomic_store_n(&susp_peb.active, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&susp_peb.state, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&susp_peb.lock);
 }
 
-static void suspended_peb_restore(void)
+void tt_suspended_peb_restore(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&susp_peb.active, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(__atomic_load_n(&susp_peb.state, __ATOMIC_ACQUIRE) == 2, 1)) return;
     pthread_mutex_lock(&susp_peb.lock);
-    if (__atomic_load_n(&susp_peb.active, __ATOMIC_RELAXED) && tt_peb) {
+    if (__atomic_load_n(&susp_peb.state, __ATOMIC_RELAXED) == 1 && tt_peb) {
         if (!*(void **)(tt_peb + PEB_Ldr)) *(void **)(tt_peb + PEB_Ldr) = susp_peb.ldr;
         if (!*(void **)(tt_peb + PEB_FastPebLock)) *(void **)(tt_peb + PEB_FastPebLock) = susp_peb.fast_peb_lock;
         if (!*(void **)(tt_peb + PEB_TlsBitmap)) *(void **)(tt_peb + PEB_TlsBitmap) = susp_peb.tls_bm;
@@ -2040,15 +2045,14 @@ static void suspended_peb_restore(void)
             if (!*(void **)(susp_peb.teb + TEB_TlsExpansionSlots)) *(void **)(susp_peb.teb + TEB_TlsExpansionSlots) = susp_peb.tls_exp_slots;
             if (!*(void **)(susp_peb.teb + TEB_FlsSlots_off_)) *(void **)(susp_peb.teb + TEB_FlsSlots_off_) = susp_peb.fls_slots;
         }
-        __atomic_store_n(&susp_peb.active, false, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&susp_peb.state, 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&susp_peb.lock);
 }
 
 /* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5) */
 HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
 {
-    suspended_peb_restore();
     auto fail = [err, nt_err](DWORD e, NTSTATUS nst = 0) {
         if (nt_err) *nt_err = nst;
         if (err) *err = e; else tt_set_last_error(e);
@@ -2255,6 +2259,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         tt_nosuspend_leave();
         return fail(r == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY, stack_ntst);
     }
+    if (!(flags & 4 /* CREATE_SUSPENDED */)) tt_suspended_peb_restore();
     tt_nosuspend_leave();
     if (tid) *tid = tt_thread_id(t);
     return h;
@@ -2522,8 +2527,8 @@ static void *win_main_thread(void *p)
         extern bool tt_spawn_main_is_suspended(void);
         if (tt_spawn_main_is_suspended()) suspended_peb_hide(t->teb);
         ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
-        suspended_peb_restore();
     }
+    tt_suspended_peb_restore();
     /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,
      * before any DllMain or TLS callback runs (ntdll's LdrpDoDebuggerBreak) */
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }

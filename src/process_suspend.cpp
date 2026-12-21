@@ -1730,6 +1730,7 @@ DWORD tt_process::resume_thread(tt_thread *t)
         /* (still under the lock: a context call on a thread that has not started sees it started or not) */
         DWORD prev = t->suspended ? 1 : 0;
         if (t->suspended) {
+            tt_suspended_peb_restore();
             t->suspended = 0;
             uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
