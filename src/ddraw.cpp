@@ -1624,8 +1624,10 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             auto *wp_s = (WinPos_ *)lp;
             if (wp_s && tt_mem_readable(wp_s, sizeof(*wp_s))) {
                 WinPos_ wp_copy = *wp_s;
-                bool is_restore = (w32.IsIconic && w32.IsIconic(h) && !(wp_copy.flags & SWP_NOSIZE_) && wp_copy.cx > 0 && wp_copy.cy > 0) ||
-                                  ((wp_copy.flags & SWP_SHOWWINDOW_) != 0);
+                bool not_iconic = !w32.IsIconic || !w32.IsIconic(h);
+                bool is_restore = not_iconic &&
+                                  (((wp_copy.flags & SWP_STATECHANGED_) && !(wp_copy.flags & SWP_NOSIZE_) && wp_copy.cx > 0 && wp_copy.cy > 0) ||
+                                   ((wp_copy.flags & SWP_SHOWWINDOW_) != 0));
                 if (is_restore) {
                     bool reapply = false;
                     DWORD sw = 0, sh = 0, sbpp = 32, srate = 0, apply_w = 0, apply_h = 0, apply_bpp = 0;

@@ -7818,3 +7818,8 @@ src/marshal.cpp                  ^test_hunt6_wave_r_1439\b
 src/mfreader.cpp                 ^test_hunt6_wave_r_1439\b
 packaging/install.sh             ^install\b
 tests/test_hunt6_wave_r_1439.c   ^test_hunt6_wave_r_1439\b
+src/ddraw.cpp                            ^wave_t_conf_win32u_wsd_1439\b
+src/snmp_net_ext.cpp                     ^wave_t_conf_win32u_wsd_1439\b
+src/dmusic.cpp                           ^wave_t_conf_win32u_wsd_1439\b
+src/win32u_ext.cpp                       ^wave_t_conf_win32u_wsd_1439\b
+tests/test_wave_t_conf_win32u_wsd_1439.c ^wave_t_conf_win32u_wsd_1439\b
