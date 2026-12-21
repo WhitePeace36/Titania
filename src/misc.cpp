@@ -2675,7 +2675,7 @@ static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
         len = n > 0 ? (size_t)n - 1 : 0;
     } else if (tt_com_class_value(*clsid, "\\ProgID", reg, sizeof reg)) len = tt_wcslen(reg);
     if (len) {
-        if (!(*out = (WCHAR *)tt_heap_alloc((len + 1) * 2, false))) return E_OUTOFMEMORY;
+        if (!(*out = (WCHAR *)tt_CoTaskMemAlloc((len + 1) * 2))) return E_OUTOFMEMORY;
         memcpy(*out, reg, (len + 1) * 2);
         return S_OK;
     }
@@ -2685,7 +2685,7 @@ static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
             const char *best = e->progid;
             for (progid_entry *f = e->next; f; f = f->next) if (*f->clsid == *clsid && strlen(f->progid) > strlen(best)) best = f->progid;
             size_t n = strlen(best);
-            WCHAR *w = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);   /* CoTaskMemFree */
+            WCHAR *w = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * 2);   /* CoTaskMemFree */
             if (!w) return E_OUTOFMEMORY;
             for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)best[i];
             *out = w;

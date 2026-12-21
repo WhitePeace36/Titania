@@ -14,6 +14,7 @@
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/unwind_lock.h"
 #include <pthread.h>
 #include <string.h>
 #include <map>
@@ -97,11 +98,11 @@ struct IPropertySetStorage_ : tt::IUnknown {
 namespace {
 using namespace tt_propset_com;
 
-void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
-void co_free(void *p) { if (p) tt_heap_free(p); }
+void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
+void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 WCHAR *bstr_alloc(const WCHAR *s, UINT n) { return tt_SysAllocStringLen(s, n); }
 void bstr_free(WCHAR *s) { if (s) tt_SysFreeString(s); }
-UINT bstr_len(const WCHAR *s) { return s ? ((const UINT *)s)[-1] / 2 : 0; }
+UINT bstr_len(const WCHAR *s) { return s ? tt_SysStringLen(const_cast<WCHAR *>(s)) : 0; }
 HRESULT sa_destroy(void *p) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayDestroy, HRESULT, void *); return (p && f) ? f(p) : S_OK; }
 HRESULT sa_copy(void *p, void **out) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayCopy, HRESULT, void *, void **); return f ? f(p, out) : E_FAIL; }
 
@@ -769,6 +770,7 @@ public:
         clear();
         stm->Release();
         if (holder) holder->Release();
+        pthread_mutex_destroy(&lock);
     }
     bool writable() const { return (mode & 3) != STGM_READ; }
     /* the set's stream is gone (IPropertySetStorage::Delete or Create over it, its storage reverted or released):
@@ -990,7 +992,7 @@ public:
         std::vector<ReadPlan> plan(n);
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             for (ULONG i = 0; i < n; i++) {
                 ULONG id;
@@ -1055,7 +1057,7 @@ public:
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) { res = cfb::STG_E_REVERTED; }
             else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
             else {
@@ -1114,7 +1116,7 @@ public:
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) { res = cfb::STG_E_REVERTED; }
             else if (!writable()) { res = cfb::STG_E_ACCESSDENIED; }
             else {
@@ -1146,7 +1148,7 @@ public:
         std::vector<ULONG> klist(ids, ids + n);
         std::vector<std::pair<bool, ustr>> snap(n);
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             for (ULONG i = 0; i < n; i++) {
                 auto it = names.find(klist[i]);
@@ -1182,7 +1184,7 @@ public:
                 for (size_t k = 0; k < wlen; k++) nlist[i][k] = (char16_t)nm[i][k];
             }
         }
-        tt::ScopedLock l(lock);
+        tt::UnwindLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) {
@@ -1202,7 +1204,7 @@ public:
         size_t idb = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb)) return E_POINTER;
         std::vector<ULONG> klist(ids, ids + n);
-        tt::ScopedLock l(lock);
+        tt::UnwindLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         for (ULONG i = 0; i < n; i++) names.erase(klist[i]);
@@ -1213,7 +1215,7 @@ public:
         if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             if (!writable()) return cfb::STG_E_ACCESSDENIED;   /* opened for reading (Win11 26100) */
             hr = dirty ? save() : S_OK;
@@ -1226,7 +1228,7 @@ public:
         std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             dirty = false;
             hr = load(&to_clear);
@@ -1241,7 +1243,7 @@ public:
         *out = nullptr;
         PropEnum *e = nullptr;
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             e = new (std::nothrow) PropEnum();
             if (!e) return E_OUTOFMEMORY;
@@ -1260,7 +1262,7 @@ public:
         const GUID *pc = tt_refiid_ptr(c);
         if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return E_POINTER;
         GUID g{}; memcpy(&g, pc, sizeof g);
-        tt::ScopedLock l(lock);
+        tt::UnwindLock l(lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
         clsid = g;
@@ -1272,7 +1274,7 @@ public:
         if (!tt_mem_writable(st, sizeof(*st))) return E_POINTER;
         STATPROPSETSTG_ local = {};
         {
-            tt::ScopedLock l(lock);
+            tt::UnwindLock l(lock);
             if (reverted()) return cfb::STG_E_REVERTED;
             local.fmtid = fmtid; local.clsid = clsid;
             local.grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));

@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "com.h"
 #include "snap_enum.h"
+#include "util/com_alloc.h"
 #include <string>
 #include <vector>
 #include <new>
@@ -214,7 +215,7 @@ public:
         WCHAR buf[128];
         if (HRESULT hr = description(k, lcid, buf, sizeof buf)) return hr;
         size_t n = (tt_wcslen(buf) + 1) * sizeof(WCHAR);
-        *desc = (WCHAR *)tt_heap_alloc(n, false);
+        *desc = (WCHAR *)tt_CoTaskMemAlloc(n);
         if (!*desc) return E_OUTOFMEMORY;
         memcpy(*desc, buf, n);
         return S_OK;

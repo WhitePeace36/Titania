@@ -25,6 +25,7 @@
 #include "com_server.h"
 #include "oleauto.h"
 #include "user.h"
+#include "util/com_alloc.h"
 extern HWND tt_user_focus_window(void);
 #include <math.h>
 #include <pthread.h>
@@ -3302,8 +3303,10 @@ public:
         *cnt = 0;
         size_t n = children_.size();
         if (n == 0) return S_OK;
-        auto *buf = (IUIAutomationCondition_ **)tt_heap_alloc(n * sizeof(IUIAutomationCondition_ *), true);
+        size_t nb = n * sizeof(IUIAutomationCondition_ *);
+        auto *buf = (IUIAutomationCondition_ **)tt_CoTaskMemAlloc(nb);
         if (!buf) return E_OUTOFMEMORY;
+        memset(buf, 0, nb);
         for (size_t i = 0; i < n; ++i) {
             buf[i] = children_[i];
             if (buf[i]) buf[i]->AddRef();
@@ -3397,7 +3400,7 @@ bool eval_com_condition(void *hnode, IUIAutomationCondition_ *cond, int depth)
                 if (arr[i]) arr[i]->Release();
             }
         }
-        if (arr) tt_heap_free(arr);
+        if (arr) tt_CoTaskMemFree(arr);
         return ok;
     }
     IUIAutomationOrCondition_ *oc = nullptr;
@@ -3414,7 +3417,7 @@ bool eval_com_condition(void *hnode, IUIAutomationCondition_ *cond, int depth)
                 if (arr[i]) arr[i]->Release();
             }
         }
-        if (arr) tt_heap_free(arr);
+        if (arr) tt_CoTaskMemFree(arr);
         return ok;
     }
     return false;
@@ -4767,7 +4770,7 @@ public:
             if (data) sa_unaccess(sa);
             return E_INVALIDARG;
         }
-        int *buf = (int *)tt_heap_alloc(bytes, false);
+        int *buf = (int *)tt_CoTaskMemAlloc(bytes);
         if (!buf) { sa_unaccess(sa); return E_OUTOFMEMORY; }
         memcpy(buf, data, bytes);
         sa_unaccess(sa);
@@ -4821,7 +4824,7 @@ public:
             if (d) sa_unaccess(sa);
             return E_INVALIDARG;
         }
-        RECT *buf = (RECT *)tt_heap_alloc(out_bytes, false);
+        RECT *buf = (RECT *)tt_CoTaskMemAlloc(out_bytes);
         if (!buf) { sa_unaccess(sa); return E_OUTOFMEMORY; }
         for (size_t i = 0; i < rcnt; ++i) {
             buf[i].left = (LONG)d[i * 4];

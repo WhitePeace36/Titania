@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/com_alloc.h"
 
 #include <pthread.h>
 
@@ -3183,7 +3184,7 @@ public:
             if (!l) l = 0x0409u;
             if (std::find(langs.begin(), langs.end(), l) == langs.end()) langs.push_back(l);
         }
-        LANGID *arr = (LANGID *)tt_heap_alloc(langs.size() * sizeof(LANGID), false);
+        LANGID *arr = (LANGID *)tt_CoTaskMemAlloc(langs.size() * sizeof(LANGID));
         if (!arr) { *ppLangId = nullptr; *pulCount = 0; return E_OUTOFMEMORY; }
         memcpy(arr, langs.data(), langs.size() * sizeof(LANGID));
         *ppLangId = arr;
@@ -4010,7 +4011,7 @@ public:
         *pprgInputScopes = nullptr;
         *pcCount = 0;
         if (data_.scopes.empty()) {
-            DWORD *arr = (DWORD *)tt_heap_alloc(sizeof(DWORD), false);
+            DWORD *arr = (DWORD *)tt_CoTaskMemAlloc(sizeof(DWORD));
             if (!arr) return E_OUTOFMEMORY;
             arr[0] = 0; /* IS_DEFAULT */
             *pprgInputScopes = arr;
@@ -4018,7 +4019,7 @@ public:
             return S_OK;
         }
         size_t bytes = data_.scopes.size() * sizeof(DWORD);
-        DWORD *arr = (DWORD *)tt_heap_alloc(bytes, false);
+        DWORD *arr = (DWORD *)tt_CoTaskMemAlloc(bytes);
         if (!arr) return E_OUTOFMEMORY;
         memcpy(arr, data_.scopes.data(), bytes);
         *pprgInputScopes = arr;
@@ -4035,13 +4036,14 @@ public:
         *pcCount = 0;
         if (data_.phrases.empty()) return S_FALSE;
         size_t bytes = data_.phrases.size() * sizeof(BSTR);
-        BSTR *arr = (BSTR *)tt_heap_alloc(bytes, true);
+        BSTR *arr = (BSTR *)tt_CoTaskMemAlloc(bytes);
         if (!arr) return E_OUTOFMEMORY;
+        memset(arr, 0, bytes);
         for (size_t i = 0; i < data_.phrases.size(); i++) {
             arr[i] = tt_SysAllocStringLen((const WCHAR *)data_.phrases[i].data(), (UINT)data_.phrases[i].size());
             if (!arr[i]) {
                 for (size_t j = 0; j < i; j++) tt_SysFreeString(arr[j]);
-                tt_heap_free(arr);
+                tt_CoTaskMemFree(arr);
                 return E_OUTOFMEMORY;
             }
         }

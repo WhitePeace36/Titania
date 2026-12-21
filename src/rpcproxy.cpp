@@ -10,6 +10,7 @@
  * stubs (no dispatch table, or NdrStubCall2 in it) run through it too.
  */
 #include "ndr.h"
+#include "util/com_alloc.h"
 #include <unordered_map>
 #include <vector>
 extern "C" void tt_com_safe_release(void *);
@@ -854,8 +855,8 @@ static WINAPI void tt_RpcRaiseException(DWORD status)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(status, 0, 0, nullptr);
 }
-static WINAPI void *tt_NdrOleAllocate(SIZE_T n) { return tt_heap_alloc(n, false); }
-static WINAPI void tt_NdrOleFree(void *p) { if (p) tt_heap_free(p); }
+static WINAPI void *tt_NdrOleAllocate(SIZE_T n) { return tt_CoTaskMemAlloc(n); }
+static WINAPI void tt_NdrOleFree(void *p) { if (p) tt_CoTaskMemFree(p); }
 
 TT_EXPORTS("rpcrt4", rpcrt4_proxy,
     TT_X(NdrDllGetClassObject), TT_X(NdrDllCanUnloadNow), TT_X(NdrDllRegisterProxy), TT_X(NdrDllUnregisterProxy), TT_X(NdrOleAllocate),

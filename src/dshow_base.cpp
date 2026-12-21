@@ -8,7 +8,9 @@
  */
 #include "dshow.h"
 #include "oaidl.h"
+#include "util/com_alloc.h"
 #include "util/rwlock.h"
+#include "util/unwind_lock.h"
 #include <sched.h>
 #include <time.h>
 #include <deque>
@@ -196,8 +198,17 @@ void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
     if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
     pthread_cond_clockwait(cond, lock, CLOCK_MONOTONIC, &ts);
 }
-void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
-WCHAR *co_wcsdup(const WCHAR *s) { return tt_co_wcsdup(s ? s : (const WCHAR *)u""); }
+void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
+WCHAR *co_wcsdup(const WCHAR *s)
+{
+    const WCHAR *src = s ? s : (const WCHAR *)u"";
+    size_t len = tt_wcslen(src);
+    if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
+    size_t n = (len + 1) * sizeof(WCHAR);
+    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(n);
+    if (r) memcpy(r, src, n);
+    return r;
+}
 bool weq(const WCHAR *a, const WCHAR *b)
 {
     if (!a || !b) return a == b;
@@ -217,7 +228,7 @@ __attribute__((noinline)) HRESULT null_arg_fault(ULONG_PTR write)
 void mt_free(AM_MEDIA_TYPE *mt)
 {
     if (!mt) return;
-    if (mt->pbFormat) tt_heap_free(mt->pbFormat);
+    if (mt->pbFormat) tt_CoTaskMemFree(mt->pbFormat);
     if (mt->pUnk) mt->pUnk->Release();
     mt->pbFormat = nullptr; mt->cbFormat = 0; mt->pUnk = nullptr;
 }
@@ -245,10 +256,10 @@ HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
 {
     AM_MEDIA_TYPE *m = (AM_MEDIA_TYPE *)co_alloc(sizeof *m);
-    if (m && mt_copy(m, src) < 0) { tt_heap_free(m); m = nullptr; }
+    if (m && mt_copy(m, src) < 0) { tt_CoTaskMemFree(m); m = nullptr; }
     return m;
 }
-void mt_delete(AM_MEDIA_TYPE *mt) { if (mt) { mt_free(mt); tt_heap_free(mt); } }
+void mt_delete(AM_MEDIA_TYPE *mt) { if (mt) { mt_free(mt); tt_CoTaskMemFree(mt); } }
 bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
 {
     if (!p) return true;
@@ -262,7 +273,7 @@ bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
 }
 HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULONG size)
 {
-    if (mt->pbFormat) tt_heap_free(mt->pbFormat);
+    if (mt->pbFormat) tt_CoTaskMemFree(mt->pbFormat);
     mt->formattype = fmt;
     mt->pbFormat = size ? (BYTE *)co_alloc(size) : nullptr;
     mt->cbFormat = mt->pbFormat ? size : 0;
@@ -774,7 +785,7 @@ HRESULT BasePin::Disconnect()
 {
     DShowRef peer_box;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         if (!peer_) return S_FALSE;
         peer_ = nullptr;
@@ -795,7 +806,7 @@ HRESULT BasePin::ConnectedTo(IPin_ **pin)
 HRESULT BasePin::ConnectionMediaType(AM_MEDIA_TYPE *mt)
 {
     if (!mt) return E_POINTER;
-    tt::ScopedLock l(filter_->lock_);
+    tt::UnwindLock l(filter_->lock_);
     if (!peer_) { memset(mt, 0, sizeof *mt); return VFW_E_NOT_CONNECTED; }
     return mt_copy(mt, &mt_);
 }
@@ -814,7 +825,7 @@ HRESULT BasePin::EnumMediaTypes(IEnumMediaTypes_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(filter_->lock_);
+    tt::UnwindLock l(filter_->lock_);
     *out = new (std::nothrow) EnumTypes(this);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -829,7 +840,7 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     DShowRef prev;
     HRESULT pre_hr = S_OK;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) pre_hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) pre_hr = VFW_E_NOT_STOPPED;
         else if (mt_copy(&mt_, mt) < 0) { memset(&mt_, 0, sizeof mt_); pre_hr = E_OUTOFMEMORY; }
@@ -848,7 +859,7 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     if (hr < 0) {
         DShowRef drop;
         {
-            tt::ScopedLock l(filter_->lock_);
+            tt::UnwindLock l(filter_->lock_);
             if (peer_ == receiver) {
                 peer_ = nullptr;
                 drop = slot_take(&peer_);
@@ -925,7 +936,7 @@ HRESULT OutputPin::Disconnect()
     IMemInputPin_ *input = nullptr;
     DShowRef peer_box;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         if (!peer_) return S_FALSE;
         alloc = alloc_; alloc_ = nullptr;
@@ -1140,7 +1151,7 @@ HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
 }
 HRESULT BaseFilter::Stop()
 {
-    tt::ScopedLock l(lock_);
+    tt::UnwindLock l(lock_);
     if (state_ == State_Stopped) return S_OK;
     /* inactive pins: blocked GetBuffer calls fail, streaming threads end */
     for (BasePin *p : pins_) {
@@ -1153,7 +1164,7 @@ HRESULT BaseFilter::Stop()
 }
 HRESULT BaseFilter::Pause()
 {
-    tt::ScopedLock l(lock_);
+    tt::UnwindLock l(lock_);
     if (state_ == State_Paused) return intermediate() == S_OK ? S_OK : S_FALSE;
     bool from_stop = state_ == State_Stopped;
     if (from_stop)
@@ -1174,7 +1185,7 @@ HRESULT BaseFilter::Pause()
 }
 HRESULT BaseFilter::Run(REFERENCE_TIME start)
 {
-    tt::ScopedLock l(lock_);
+    tt::UnwindLock l(lock_);
     HRESULT hr = S_OK;
     if (state_ == State_Stopped) { hr = Pause(); if (hr < 0) return hr; }
     start_ = start;
@@ -1187,18 +1198,21 @@ HRESULT BaseFilter::Run(REFERENCE_TIME start)
 }
 HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
 {
-    if (!state) return E_POINTER;
-    pthread_mutex_lock(&lock_);
-    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
+    if (!state || !tt_mem_writable(state, sizeof(*state))) return E_POINTER;
+    FILTER_STATE st;
     HRESULT hr;
-    while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
-        REFERENCE_TIME n = now_100ns();
-        if (ms != 0xFFFFFFFF && n >= deadline) break;
-        cond_wait_ms(ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
+    {
+        tt::UnwindLock l(lock_);
+        REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
+        while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
+            REFERENCE_TIME n = now_100ns();
+            if (ms != 0xFFFFFFFF && n >= deadline) break;
+            cond_wait_ms(ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
+        }
+        st = state_;
     }
-    *state = state_;
-    pthread_mutex_unlock(&lock_);
-    return state_ != State_Stopped ? hr : S_OK;
+    *state = st;
+    return st != State_Stopped ? hr : S_OK;
 }
 HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
 {
@@ -1635,7 +1649,7 @@ HRESULT Renderer::begin_flush(InputPin *)
 {
     HANDLE th = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         flushing_ = true;
         eos_ = false;
         if (block_in_pause() || state_ != State_Paused) ready_ = false;

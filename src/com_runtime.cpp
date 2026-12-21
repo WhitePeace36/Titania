@@ -25,6 +25,7 @@
 #include "com.h"
 #include "orpc.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -1120,7 +1121,7 @@ void rot_destroy_unlocked(rot_entry &e)
     rot_unpublish(e);
     tt_com_safe_release(e.obj);
     if (e.name) tt_com_safe_release(e.name);
-    tt_heap_free(e.display);
+    tt_CoTaskMemFree(e.display);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */
 void rot_unpin(const std::vector<DWORD> &cookies)
@@ -1426,7 +1427,7 @@ public:
         WCHAR *d = display_of(name);
         bool found;
         rot_remote(d, true, &found);
-        tt_heap_free(d);
+        tt_CoTaskMemFree(d);
         return found ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetObject(IMoniker *name, tt::IUnknown **out) override
@@ -1441,7 +1442,7 @@ public:
         DWORD sys = 0;
         if (!d && ghr < 0 && name->IsSystemMoniker(&sys) == S_OK && sys == 5 /* MKSYS_POINTERMONIKER */) return ghr;
         HRESULT hr = rot_get(nullptr, d, out);
-        tt_heap_free(d);
+        tt_CoTaskMemFree(d);
         return hr;
     }
     HRESULT WINAPI NoteChangeTime(DWORD cookie, FILETIME *t) override
@@ -1496,7 +1497,7 @@ RunningObjectTable the_rot;
 /* "!{CLSID}": the name RegisterActiveObject registers under */
 WCHAR *active_name(const GUID &clsid)
 {
-    char b[48]; WCHAR *w = (WCHAR *)tt_heap_alloc(48 * sizeof(WCHAR), false);
+    char b[48]; WCHAR *w = (WCHAR *)tt_CoTaskMemAlloc(48 * sizeof(WCHAR));
     if (!w) return nullptr;
     snprintf(b, sizeof b, "!{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", clsid.d1, clsid.d2, clsid.d3,
              clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
@@ -1545,24 +1546,34 @@ static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::
     WCHAR *n = active_name(*clsid);
     if (!n) return E_OUTOFMEMORY;
     HRESULT hr = rot_get(nullptr, n, out);
-    tt_heap_free(n);
+    tt_CoTaskMemFree(n);
     return hr;
 }
 
 /* ------------------------------------------------------------------ bind contexts */
 
 namespace {
+WCHAR *co_wcsdup_rt(const WCHAR *s)
+{
+    size_t len = tt_wcslen(s);
+    if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
+    size_t n = (len + 1) * sizeof(WCHAR);
+    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(n);
+    if (r) memcpy(r, s, n);
+    return r;
+}
+
 class StringEnum final : public tt::Com<StringEnum, IEnumString> {
     std::vector<WCHAR *> items_; size_t pos_ = 0;
 public:
-    StringEnum(const std::vector<WCHAR *> &v, size_t pos) : pos_(pos) { for (WCHAR *s : v) items_.push_back(tt_co_wcsdup(s)); }
-    ~StringEnum() { for (WCHAR *s : items_) tt_heap_free(s); }
+    StringEnum(const std::vector<WCHAR *> &v, size_t pos) : pos_(pos) { for (WCHAR *s : v) items_.push_back(co_wcsdup_rt(s)); }
+    ~StringEnum() { for (WCHAR *s : items_) tt_CoTaskMemFree(s); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumString }); }
     HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         ULONG k = 0;
-        while (k < n && pos_ < items_.size()) out[k++] = tt_co_wcsdup(items_[pos_++]);
+        while (k < n && pos_ < items_.size()) out[k++] = co_wcsdup_rt(items_[pos_++]);
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -1596,6 +1607,7 @@ public:
     {
         ReleaseBoundObjects();
         for (param &p : params_) { tt_heap_free(p.key); p.obj->Release(); }
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IBindCtx }); }
     HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override

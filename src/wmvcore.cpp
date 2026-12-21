@@ -23,6 +23,7 @@
 #include "mf_ffmpeg.h"
 #include "istream.h"
 #include "util/file_url.h"
+#include "util/unwind_lock.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -784,7 +785,7 @@ public:
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
 
-    ~WmCore() { close(); }
+    ~WmCore() { close(); pthread_mutex_destroy(&lock); }
     bool is_open() const { return mf != nullptr; }
     WmStream *by_number(WORD n) { for (auto &s : streams) if (s.number == n) return &s; return nullptr; }
     WmStream *by_output(DWORD o) { return o < outputs.size() ? &streams[outputs[o]] : nullptr; }
@@ -1872,7 +1873,7 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     }
     HRESULT open(const WCHAR *path, IStream_ *stm)
     {
-        tt::ScopedLock l(core_.lock);
+        tt::UnwindLock l(core_.lock);
         if (core_.is_open()) return E_UNEXPECTED_;
         char *u = path ? tt_mf_unix_url(path) : nullptr;
         HRESULT hr = core_.open(u, stm, true);
@@ -2212,6 +2213,7 @@ struct AsyncState {
         io_worker.stop();
         drop_pending();
         pthread_cond_destroy(&cond);
+        pthread_mutex_destroy(&lock);
     }
     void stop_out_workers()
     {
@@ -2624,7 +2626,7 @@ public:
         if (st_->io_worker.start(st_)) {
             char *u = url ? tt_mf_unix_url(url) : nullptr;
             auto do_open = [&]() {
-                tt::ScopedLock c(st_->core.lock);
+                tt::UnwindLock c(st_->core.lock);
                 if (st_->core.is_open()) { hr = E_UNEXPECTED_; return; }
                 hr = st_->core.open(u, stm, true);
             };
@@ -2792,7 +2794,7 @@ public:
     HRESULT WINAPI Open(const WCHAR *path) override
     {
         if (!path) return E_INVALIDARG;
-        tt::ScopedLock l(core_.lock);
+        tt::UnwindLock l(core_.lock);
         if (core_.is_open()) return NS_E_INVALID_REQUEST;
         char *u = tt_mf_unix_url(path);
         HRESULT hr = core_.open(u, nullptr, false);

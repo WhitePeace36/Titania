@@ -7,6 +7,7 @@
 #include "com.h"
 #include "istream.h"
 #include "shlwapi_int.h"
+#include "util/com_alloc.h"
 #include <wctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -417,7 +418,7 @@ static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
     if (!out) return E_INVALIDARG;
     if (!s) { *out = NULL; return E_INVALIDARG; }   /* the output is cleared (bug: left as it was) */
     size_t n = tt_wcslen(s);
-    *out = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);   /* CoTaskMemFree */
+    *out = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * 2);   /* CoTaskMemFree */
     if (!*out) return E_OUTOFMEMORY;
     memcpy(*out, s, (n + 1) * 2);
     return S_OK;
@@ -759,7 +760,7 @@ struct Stream final : IStream_ {
         memset(st, 0, sizeof *st);
         st->type = 2 /* STGTY_STREAM */; st->cbSize = size();
         if (!(flags & 1 /* STATFLAG_NONAME */) && !name.empty()) {
-            WCHAR *n = (WCHAR *)tt_heap_alloc((name.size() + 1) * 2, false);
+            WCHAR *n = (WCHAR *)tt_CoTaskMemAlloc((name.size() + 1) * 2);
             if (!n) { memset(st, 0, sizeof *st); return E_OUTOFMEMORY; }
             memcpy(n, name.c_str(), (name.size() + 1) * 2); st->pwcsName = n;
         }

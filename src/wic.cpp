@@ -8,6 +8,7 @@
  * Titania's own: libpng, libjpeg-turbo (dlopen) and Titania's GIF/BMP/ICO/TIFF/DDS code.
  */
 #include "wic.h"
+#include "util/com_alloc.h"
 #include "util/dib.h"
 #include "com_server.h"
 #include <sys/mman.h>
@@ -163,7 +164,7 @@ public:
     {
         STATSTG_ st = {};
         if (inner && SUCCEEDED(inner->Stat(&st, 1))) {
-            if (st.pwcsName) tt_heap_free(st.pwcsName);
+            if (st.pwcsName) tt_CoTaskMemFree(st.pwcsName);
             uint64_t avail = st.cbSize > off ? st.cbSize - off : 0;
             return std::min(max, avail);
         }
@@ -349,7 +350,7 @@ static bool stream_length(IStream_ *s, uint64_t *len)
     STATSTG_ st = {};
     bool have_end = SUCCEEDED(s->Seek(0, 2 /* STREAM_SEEK_END */, &end));
     if (have_end) s->Seek(0, 0, &np);
-    if (SUCCEEDED(s->Stat(&st, 1 /* STATFLAG_NONAME */)) && st.pwcsName) tt_heap_free(st.pwcsName);   /* NONAME ignored */
+    if (SUCCEEDED(s->Stat(&st, 1 /* STATFLAG_NONAME */)) && st.pwcsName) tt_CoTaskMemFree(st.pwcsName);   /* NONAME ignored */
     *len = have_end && end ? end : st.cbSize ? st.cbSize : 0;
     return have_end || st.cbSize;
 }

@@ -689,23 +689,33 @@ std::set<prn_handle *> handles;
 void unref(prn_handle *h) { if (h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete h; }
 /* one call's use of a printer handle: counted (ClosePrinter never frees it under us) and locked */
 class handle_use {
-    prn_handle *p = nullptr;
-public:
-    explicit handle_use(HANDLE hp)
-    {
+    struct Hold {
+        prn_handle *p = nullptr;
+        explicit Hold(HANDLE hp)
         {
-            tt::ScopedLock g(handles_mu);
-            if (hp && handles.count((prn_handle *)hp)) { p = (prn_handle *)hp; p->refs.fetch_add(1, std::memory_order_relaxed); }
+            {
+                tt::ScopedLock g(handles_mu);
+                if (hp && handles.count((prn_handle *)hp)) { p = (prn_handle *)hp; p->refs.fetch_add(1, std::memory_order_relaxed); }
+            }
+            if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
+            pthread_mutex_lock(&p->mu);
+            if (p->closed) { pthread_mutex_unlock(&p->mu); unref(p); p = nullptr; tt_set_last_error(ERROR_INVALID_HANDLE); }
         }
-        if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
-        pthread_mutex_lock(&p->mu);
-        if (p->closed) { pthread_mutex_unlock(&p->mu); unref(p); p = nullptr; tt_set_last_error(ERROR_INVALID_HANDLE); }
-    }
-    ~handle_use() { if (p) { pthread_mutex_unlock(&p->mu); unref(p); } }
+        ~Hold() { if (p) { pthread_mutex_unlock(&p->mu); unref(p); } }
+    } hold;
+    tt_unwind_entry on_unwind;
+public:
+    __attribute__((always_inline)) explicit handle_use(HANDLE hp)
+        : hold(hp), on_unwind(hold.p, [](void *x) {
+            if (!x) return;
+            auto *h = (prn_handle *)x;
+            tt_mutex_unlock_unwind(&h->mu);
+            unref(h);
+        }) {}
     handle_use(const handle_use &) = delete;
     handle_use &operator=(const handle_use &) = delete;
-    explicit operator bool() const { return p != nullptr; }
-    prn_handle *operator->() const { return p; }
+    explicit operator bool() const { return hold.p != nullptr; }
+    prn_handle *operator->() const { return hold.p; }
 };
 }   /* namespace */
 

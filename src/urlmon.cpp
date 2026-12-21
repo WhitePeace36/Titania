@@ -861,6 +861,11 @@ HRESULT dup_co_wstr(const WCHAR *s, WCHAR **out)
     *out = p;
     return S_OK;
 }
+WCHAR *co_wcsdup_um(const WCHAR *s)
+{
+    WCHAR *p = nullptr;
+    return dup_co_wstr(s, &p) == S_OK ? p : nullptr;
+}
 
 bool type_of_extension(const WCHAR *url, WCHAR *type, DWORD cch)
 {
@@ -3475,9 +3480,9 @@ public:
         tmp.reserve(take);
         for (size_t i = 0; i < take; i++) {
             const auto &s = items_[start_pos + i];
-            WCHAR *p = tt_co_wcsdup((const WCHAR *)s.c_str());
+            WCHAR *p = co_wcsdup_um((const WCHAR *)s.c_str());
             if (!p) {
-                for (WCHAR *q : tmp) tt_heap_free(q);
+                for (WCHAR *q : tmp) tt_CoTaskMemFree(q);
                 pthread_mutex_lock(&lock_);
                 if (pos_ == start_pos + take) pos_ = start_pos;
                 pthread_mutex_unlock(&lock_);
@@ -4232,7 +4237,7 @@ public:
             return E_INVALIDARG_;
         }
         memcpy(pdwZone, &z, sizeof z);
-        if (ppwszMappedUrl) *ppwszMappedUrl = tt_co_wcsdup((const WCHAR *)url.c_str());
+        if (ppwszMappedUrl) *ppwszMappedUrl = co_wcsdup_um((const WCHAR *)url.c_str());
         return S_OK;
     }
     HRESULT WINAPI ProcessUrlActionEx2(IUri_ *pUri, DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy,
@@ -4392,7 +4397,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (!ok) return E_NOTFOUND;
-        BYTE *buf = (BYTE *)tt_heap_alloc(found.size() ? found.size() : 1, false);
+        BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(found.size() ? found.size() : 1);
         if (!buf) return E_OUTOFMEMORY_;
         if (!found.empty()) memcpy(buf, found.data(), found.size());
         *ppPolicy = buf;
@@ -6659,7 +6664,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *)))
                 *pszAdditionalHeaders = local_hdrs;
             else if (local_hdrs)
-                tt_heap_free(local_hdrs);
+                tt_CoTaskMemFree(local_hdrs);
             return hr;
         }
         HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override
@@ -6676,7 +6681,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
                 *pszAdditionalRequestHeaders = local_hdrs;
             else if (local_hdrs)
-                tt_heap_free(local_hdrs);
+                tt_CoTaskMemFree(local_hdrs);
             return hr;
         }
         HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
@@ -6778,12 +6783,12 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_FILE_;
                 STGMEDIUM_ stg = {};
                 stg.tymed = TYMED_FILE_;
-                stg.h = tt_co_wcsdup((const WCHAR *)cache_file_.c_str());
+                stg.h = co_wcsdup_um((const WCHAR *)cache_file_.c_str());
                 bind_->AddRef();
                 stg.pUnkForRelease = bind_;
                 data_delivered_ = true;
                 target->OnDataAvailable(bscf, sz, &fe, &stg);
-                if (stg.h) tt_heap_free(stg.h);
+                if (stg.h) tt_CoTaskMemFree(stg.h);
                 bind_->Release();
             }
             in_callback_ = prev_cb;
@@ -7847,7 +7852,7 @@ public:
                                                   nullptr, 0, &found_mime, 0)) && found_mime) {
                     std::u16string fm;
                     if (read_guest_wstr(found_mime, fm) && !fm.empty()) mime = fm;
-                    tt_heap_free(found_mime);
+                    tt_CoTaskMemFree(found_mime);
                 }
             } else {
                 std::u16string after;
@@ -8210,11 +8215,11 @@ public:
                 if (want_file) {
                     fe.tymed = TYMED_FILE_;
                     stg.tymed = TYMED_FILE_;
-                    stg.h = tt_co_wcsdup((const WCHAR *)dos.c_str());
+                    stg.h = co_wcsdup_um((const WCHAR *)dos.c_str());
                     bind->AddRef();
                     stg.pUnkForRelease = bind;
                     bsc->OnDataAvailable(0x1 | 0x4 | 0x8 /* FIRST | LAST | FULLYAVAILABLE */, got, &fe, &stg);
-                    if (stg.h) tt_heap_free(stg.h);
+                    if (stg.h) tt_CoTaskMemFree(stg.h);
                     bind->Release();
                 } else {
                     fe.tymed = TYMED_ISTREAM_;
@@ -8272,7 +8277,7 @@ public:
                 if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
                     WCHAR *extra_hdrs = nullptr;
                     HRESULT bthr = hn->BeginningTransaction((const WCHAR *)url_str.c_str(), (const WCHAR *)u"", 0, &extra_hdrs);
-                    if (extra_hdrs) tt_heap_free(extra_hdrs);
+                    if (extra_hdrs) tt_CoTaskMemFree(extra_hdrs);
                     hn->Release();
                     if (FAILED(bthr) || bind->is_aborted()) {
                         HRESULT err = FAILED(bthr) ? bthr : (HRESULT)0x80004004;
@@ -8517,7 +8522,7 @@ public:
             WCHAR *right_url = nullptr;
             if (SUCCEEDED(pmkRight->GetDisplayName(nullptr, nullptr, &right_url)) && right_url) {
                 HRESULT hr = tt_CreateURLMonikerEx(this, right_url, ppmkComposite, URL_MK_UNIFORM_);
-                tt_heap_free(right_url);
+                tt_CoTaskMemFree(right_url);
                 return hr;
             }
         }
@@ -8565,7 +8570,7 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
             std::u16string mine = get_url_string();
             std::u16string other_s;
             bool eq = read_guest_wstr(other_name, other_s) && mine == other_s;
-            tt_heap_free(other_name);
+            tt_CoTaskMemFree(other_name);
             return eq ? S_OK : S_FALSE;
         }
         return S_FALSE;
@@ -8633,7 +8638,7 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
         std::u16string s;
         if (!iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, s)) iuri_get_str(u, Uri_PROPERTY_RAW_URI_, s);
         u->Release();
-        WCHAR *dup = tt_co_wcsdup((const WCHAR *)s.c_str());
+        WCHAR *dup = co_wcsdup_um((const WCHAR *)s.c_str());
         if (!dup) return E_OUTOFMEMORY_;
         *ppszDisplayName = dup;
         return S_OK;
@@ -8707,7 +8712,7 @@ HRESULT uri_from_moniker(ttcom::IMoniker *mk, IUri_ **out)
     HRESULT hr = mk->GetDisplayName(nullptr, nullptr, &disp);
     if (FAILED(hr) || !disp) return FAILED(hr) ? hr : E_FAIL_;
     hr = tt_CreateUri(disp, Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_ | Uri_CREATE_ALLOW_IMPLICIT_FILE_SCHEME_, 0, out);
-    tt_heap_free(disp);
+    tt_CoTaskMemFree(disp);
     return hr;
 }
 
@@ -9377,7 +9382,7 @@ static HRESULT parse_iuri(IUri_ *pIUri, DWORD ParseAction, DWORD dwFlags, WCHAR 
         HRESULT hr = tt_FindMimeFromData(nullptr, (const WCHAR *)url.c_str(), nullptr, 0, nullptr, 0, &mime, 0);
         if (FAILED(hr) || !mime) return E_FAIL_;
         out.assign((const char16_t *)mime, tt_wcslen(mime));
-        tt_heap_free(mime);
+        tt_CoTaskMemFree(mime);
         break;
     }
     case 12: /* PARSE_SERVER */
@@ -9626,10 +9631,10 @@ static WINAPI HRESULT tt_CoInternetQueryInfo(const WCHAR *pwzUrl, DWORD QueryOpt
         if (FAILED(hr) || !mime) return E_FAIL_;
         DWORD bytes = (DWORD)((tt_wcslen(mime) + 1) * sizeof(WCHAR));
         if (pcbBuffer) memcpy(pcbBuffer, &bytes, sizeof bytes);
-        if (!pvBuffer || cbBuffer < bytes) { tt_heap_free(mime); return HRESULT_INSUF_BUF_; }
-        if (!tt_mem_writable(pvBuffer, bytes)) { tt_heap_free(mime); return E_POINTER; }
+        if (!pvBuffer || cbBuffer < bytes) { tt_CoTaskMemFree(mime); return HRESULT_INSUF_BUF_; }
+        if (!tt_mem_writable(pvBuffer, bytes)) { tt_CoTaskMemFree(mime); return E_POINTER; }
         memcpy(pvBuffer, mime, bytes);
-        tt_heap_free(mime);
+        tt_CoTaskMemFree(mime);
         return S_OK;
     }
     case 6:  /* QUERY_RECOMBINE */
@@ -10006,7 +10011,7 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
         if (src.h) {
             std::u16string path;
             if (!read_guest_wstr((const WCHAR *)src.h, path)) return E_INVALIDARG_;
-            WCHAR *copy = tt_co_wcsdup((const WCHAR *)path.c_str());
+            WCHAR *copy = co_wcsdup_um((const WCHAR *)path.c_str());
             if (!copy) return E_OUTOFMEMORY_;
             dst.h = copy;
         }
@@ -10045,6 +10050,8 @@ static bool probe_unk_slot(const void *unk, size_t slot)
     return fn != nullptr && tt_mem_readable(fn, 1);
 }
 
+extern bool tt_ole32_malloc_spy_is_spied(void *);
+
 static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
 {
     if (!pbindinfo || !tt_mem_readable(pbindinfo, sizeof(ULONG))) return;
@@ -10055,7 +10062,7 @@ static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
     if (sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *)) {
         WCHAR *extra = nullptr;
         memcpy(&extra, &pbindinfo->szExtraInfo, sizeof extra);
-        if (extra && tt_heap_size(extra) != (size_t)-1) tt_heap_free(extra);
+        if (extra && (tt_ole32_malloc_spy_is_spied(extra) || tt_heap_size(extra) != (size_t)-1)) tt_CoTaskMemFree(extra);
     }
     if (sz >= offsetof(BINDINFO_, stgmedData) + sizeof(STGMEDIUM_)) {
         auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
@@ -10067,7 +10074,7 @@ static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
     if (sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *)) {
         WCHAR *verb = nullptr;
         memcpy(&verb, &pbindinfo->szCustomVerb, sizeof verb);
-        if (verb && tt_heap_size(verb) != (size_t)-1) tt_heap_free(verb);
+        if (verb && (tt_ole32_malloc_spy_is_spied(verb) || tt_heap_size(verb) != (size_t)-1)) tt_CoTaskMemFree(verb);
     }
     if (sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
         tt::IUnknown *unk = nullptr;
@@ -10128,7 +10135,7 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         if (src_extra) {
             std::u16string s;
             if (!read_guest_wstr(src_extra, s)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            WCHAR *dup = tt_co_wcsdup((const WCHAR *)s.c_str());
+            WCHAR *dup = co_wcsdup_um((const WCHAR *)s.c_str());
             if (!dup) { tt_ReleaseBindInfo(pbiDest); return E_OUTOFMEMORY_; }
             memcpy(&pbiDest->szExtraInfo, &dup, sizeof dup);
         }
@@ -10146,7 +10153,7 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         if (src_verb) {
             std::u16string s;
             if (!read_guest_wstr(src_verb, s)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            WCHAR *dup = tt_co_wcsdup((const WCHAR *)s.c_str());
+            WCHAR *dup = co_wcsdup_um((const WCHAR *)s.c_str());
             if (!dup) { tt_ReleaseBindInfo(pbiDest); return E_OUTOFMEMORY_; }
             memcpy(&pbiDest->szCustomVerb, &dup, sizeof dup);
         }
@@ -10233,7 +10240,7 @@ class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, 
             if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *)))
                 *pszAdditionalHeaders = local_hdrs;
             else if (local_hdrs)
-                tt_heap_free(local_hdrs);
+                tt_CoTaskMemFree(local_hdrs);
             return hr;
         }
         HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override
@@ -10248,7 +10255,7 @@ class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, 
             if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
                 *pszAdditionalRequestHeaders = local_hdrs;
             else if (local_hdrs)
-                tt_heap_free(local_hdrs);
+                tt_CoTaskMemFree(local_hdrs);
             return hr;
         }
         HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
@@ -11155,7 +11162,7 @@ static WINAPI HRESULT tt_GetClassFileOrMime(ttcom::IBindCtx *pBC, const WCHAR *s
     WCHAR *detected = nullptr;
     if (SUCCEEDED(tt_FindMimeFromData(pBC, fn_p, pBuffer, cbSize, mime_p, 0, &detected, 0)) && detected) {
         mime_s.assign((const char16_t *)detected, tt_wcslen(detected));
-        tt_heap_free(detected);
+        tt_CoTaskMemFree(detected);
     } else if (szMime) {
         mime_s = mime_in;
     }
@@ -12338,7 +12345,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         if (!s) return nullptr;
         std::u16string tmp;
         if (!read_guest_wstr(s, tmp)) return nullptr;
-        return tt_co_wcsdup((const WCHAR *)tmp.c_str());
+        return co_wcsdup_um((const WCHAR *)tmp.c_str());
     }
 
     HRESULT call_get_bind_info(bool is_ex, DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved)

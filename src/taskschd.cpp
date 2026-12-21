@@ -16,6 +16,7 @@
 #include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1750,8 +1751,10 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         node_unref(t);
         *count = (DWORD)got.size();
         if (got.empty()) return S_FALSE;
-        *times = (SYSTEMTIME_ *)tt_heap_alloc(got.size() * sizeof(SYSTEMTIME_), true);
+        size_t nb = got.size() * sizeof(SYSTEMTIME_);
+        *times = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
         if (!*times) { *count = 0; return E_OUTOFMEMORY; }
+        memset(*times, 0, nb);
         for (size_t i = 0; i < got.size(); i++) {
             struct tm tm; localtime_r(&got[i], &tm);
             (*times)[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };

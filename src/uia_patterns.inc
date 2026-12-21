@@ -1226,8 +1226,10 @@ public:
         }
         tt_SysFreeString(raw);
         if (pairs.empty()) return S_OK;
-        auto *buf = (ExtendedProperty_ *)tt_heap_alloc(pairs.size() * sizeof(ExtendedProperty_), true);
+        size_t nb = pairs.size() * sizeof(ExtendedProperty_);
+        auto *buf = (ExtendedProperty_ *)tt_CoTaskMemAlloc(nb);
         if (!buf) return E_OUTOFMEMORY;
+        memset(buf, 0, nb);
         for (size_t i = 0; i < pairs.size(); ++i) {
             buf[i].PropertyName = tt_SysAllocString(reinterpret_cast<const WCHAR *>(pairs[i].first.c_str()));
             buf[i].PropertyValue = tt_SysAllocString(reinterpret_cast<const WCHAR *>(pairs[i].second.c_str()));

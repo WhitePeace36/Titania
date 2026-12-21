@@ -16,6 +16,7 @@
 #include "com_server.h"
 #include "p2_web_ifaces.h"
 #include "util/base64.h"
+#include "util/com_alloc.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
@@ -8769,8 +8770,8 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
             STATSTG_ stat = {};
             if (is->Stat(&stat, 1 /* STATFLAG_NONAME */) >= 0) {
                 if (stat.cbSize) left = stat.cbSize > pos ? stat.cbSize - pos : 0;
-                /* STATFLAG_NONAME ignored: the name is CoTaskMemAlloc'd, CoTaskMemFree is tt_heap_free (misc.cpp) */
-                if (stat.pwcsName) tt_heap_free(stat.pwcsName);
+                /* STATFLAG_NONAME ignored: the name is CoTaskMemAlloc'd */
+                if (stat.pwcsName) tt_CoTaskMemFree(stat.pwcsName);
             }
             if (!left) left = ~0ull;   /* a hint of 0 (or already past it): read on */
         }

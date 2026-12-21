@@ -16,6 +16,8 @@
  */
 #include "dshow.h"
 #include "mf_ffmpeg.h"
+#include "util/com_alloc.h"
+#include "util/dib.h"
 #include "util/file_url.h"
 #include <deque>
 
@@ -149,7 +151,7 @@ public:
     {
         for (auto &d : done_) d.first->Release();
         if (file_) w32.CloseHandle(file_);
-        if (path_) tt_heap_free(path_);
+        if (path_) tt_CoTaskMemFree(path_);
         mt_free(&type_);
         pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&io_lock_);
@@ -198,7 +200,7 @@ public:
         WCHAR *dup_path = co_wcsdup(file);
         AM_MEDIA_TYPE tmp_mt{};
         if (mt && mt_copy(&tmp_mt, mt) < 0) {
-            if (dup_path) tt_heap_free(dup_path);
+            if (dup_path) tt_CoTaskMemFree(dup_path);
             return E_OUTOFMEMORY;
         }
         HRESULT hr = S_OK;
@@ -261,7 +263,7 @@ public:
                 }
             }
         }
-        if (dup_path) tt_heap_free(dup_path);
+        if (dup_path) tt_CoTaskMemFree(dup_path);
         mt_free(&tmp_mt);
         return hr;
     }
@@ -437,8 +439,8 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
     if (!dup) { *file = nullptr; return E_OUTOFMEMORY; }
     if (mt) {
         if (!fmt_bytes.empty()) {
-            type_snap.pbFormat = (BYTE *)tt_heap_alloc(fmt_bytes.size(), false);
-            if (!type_snap.pbFormat) { tt_heap_free(dup); *file = nullptr; return E_OUTOFMEMORY; }
+            type_snap.pbFormat = (BYTE *)tt_CoTaskMemAlloc(fmt_bytes.size());
+            if (!type_snap.pbFormat) { tt_CoTaskMemFree(dup); *file = nullptr; return E_OUTOFMEMORY; }
             memcpy(type_snap.pbFormat, fmt_bytes.data(), fmt_bytes.size());
         }
         if (unk) { unk->AddRef(); type_snap.pUnk = unk; }
@@ -492,19 +494,48 @@ const OutFormat *video_format(const GUID &sub) { for (auto &f : video_formats) i
 /* the luma (or packed) stride of a frame w pixels wide; NV12's interleaved chroma rows need an even one */
 LONG plane_stride(const OutFormat *f, LONG w)
 {
-    if (f->rgb) return (w * f->bpp / 8 + 3) & ~3;
-    if (f->bpp == 16) return w * 2;
-    if (f->pix == AV_PIX_FMT_NV12) return (w + 1) & ~1;
+    if (!f || w <= 0) return 0;
+    uint64_t wu = (uint64_t)(uint32_t)w, s = 0;
+    if (f->rgb) {
+        if (!tt_dib_stride(wu, (uint32_t)f->bpp, &s) || s > (uint64_t)INT32_MAX) return 0;
+        return (LONG)s;
+    }
+    if (f->bpp == 16) {
+        s = wu * 2u;
+        return s <= (uint64_t)INT32_MAX ? (LONG)s : 0;
+    }
+    if (f->pix == AV_PIX_FMT_NV12) {
+        s = (wu + 1u) & ~1ull;
+        return s <= (uint64_t)INT32_MAX ? (LONG)s : 0;
+    }
     return w;
 }
 /* 4:2:0 chroma planes are rounded up: (w + 1) / 2 x (h + 1) / 2 (bug: w / 2 x h / 2, so sws_scale wrote
  * past the sample at odd sizes) */
 LONG image_size(const OutFormat *f, LONG w, LONG h)
 {
+    if (!f || w <= 0 || h <= 0) return 0;
     LONG s = plane_stride(f, w);
-    if (f->rgb || f->bpp == 16) return s * h;
-    if (f->pix == AV_PIX_FMT_NV12) return s * h + s * ((h + 1) / 2);
-    return s * h + 2 * ((s + 1) / 2) * ((h + 1) / 2);
+    if (s <= 0) return 0;
+    uint64_t su = (uint64_t)(uint32_t)s, hu = (uint64_t)(uint32_t)h, total = 0;
+    if (f->rgb || f->bpp == 16) {
+        return tt_dib_bytes(su, hu, &total, (uint64_t)INT32_MAX) ? (LONG)total : 0;
+    }
+    if (f->pix == AV_PIX_FMT_NV12) {
+        uint64_t luma = 0, chroma = 0;
+        if (!tt_dib_bytes(su, hu, &luma, (uint64_t)INT32_MAX) ||
+            !tt_dib_bytes(su, (hu + 1u) / 2u, &chroma, (uint64_t)INT32_MAX) ||
+            !tt::checked_add(luma, chroma, &total) || total > (uint64_t)INT32_MAX)
+            return 0;
+        return (LONG)total;
+    }
+    uint64_t luma = 0, cplane = 0, chroma = 0;
+    if (!tt_dib_bytes(su, hu, &luma, (uint64_t)INT32_MAX) ||
+        !tt_dib_bytes((su + 1u) / 2u, (hu + 1u) / 2u, &cplane, (uint64_t)INT32_MAX) ||
+        !tt::checked_mul(cplane, 2u, &chroma) ||
+        !tt::checked_add(luma, chroma, &total) || total > (uint64_t)INT32_MAX)
+        return 0;
+    return (LONG)total;
 }
 
 class Splitter;
@@ -859,9 +890,12 @@ HRESULT SplitOut::get_type(int i, AM_MEDIA_TYPE *mt)
         vi.v.dwBitRate = (DWORD)(cp->bit_rate > 0 ? cp->bit_rate : 0);
         BITMAPINFOHEADER_ &b = vi.v.bmiHeader;
         /* planar formats: biWidth is the stride (even for NV12), rcSource the picture */
-        b.biSize = sizeof b; b.biWidth = f->rgb || f->bpp == 16 ? cp->width : plane_stride(f, cp->width); b.biHeight = cp->height;
+        LONG bw = f->rgb || f->bpp == 16 ? cp->width : plane_stride(f, cp->width);
+        LONG img = image_size(f, cp->width, cp->height);
+        if (bw <= 0 || img <= 0) return E_FAIL;
+        b.biSize = sizeof b; b.biWidth = bw; b.biHeight = cp->height;
         if (b.biWidth != cp->width) vi.v.rcSource = vi.v.rcTarget = { 0, 0, cp->width, cp->height }; b.biPlanes = 1; b.biBitCount = (WORD)f->bpp;
-        b.biCompression = f->compression; b.biSizeImage = (DWORD)image_size(f, cp->width, cp->height);
+        b.biCompression = f->compression; b.biSizeImage = (DWORD)img;
         ULONG size = sizeof vi.v;
         if (f->compression == 3) { vi.masks[0] = 0xF800; vi.masks[1] = 0x07E0; vi.masks[2] = 0x001F; size = sizeof vi; }
         mt->majortype = MEDIATYPE_Video; mt->subtype = *f->sub;
@@ -885,10 +919,11 @@ HRESULT SplitOut::check_type(const AM_MEDIA_TYPE *mt)
         if (!(mt->majortype == MEDIATYPE_Video)) return S_FALSE;
         const OutFormat *f = video_format(mt->subtype);
         const BITMAPINFOHEADER_ *b = mt_bih(mt);
-        if (!f || !b) return S_FALSE;
+        if (!f || !b || b->biHeight == INT32_MIN) return S_FALSE;
         LONG h = b->biHeight < 0 ? -b->biHeight : b->biHeight;
         if (h != cp->height || b->biWidth < cp->width) return S_FALSE;
         if (b->biBitCount != f->bpp) return S_FALSE;
+        if (image_size(f, b->biWidth, h) <= 0) return S_FALSE;
         return S_OK;
     }
     if (!(mt->majortype == MEDIATYPE_Audio) || !(mt->formattype == FORMAT_WaveFormatEx) || mt->cbFormat < 16 || !mt->pbFormat) return S_FALSE;
@@ -906,7 +941,7 @@ void SplitOut::buffer_props(ALLOCATOR_PROPERTIES *p)
         /* the connected format's real size (an application's type may leave lSampleSize 0) */
         const OutFormat *f = video_format(mt_.subtype);
         const BITMAPINFOHEADER_ *b = mt_bih(&mt_);
-        LONG need = f && b ? image_size(f, b->biWidth, b->biHeight < 0 ? -b->biHeight : b->biHeight) : 0;
+        LONG need = (f && b && b->biHeight != INT32_MIN) ? image_size(f, b->biWidth, b->biHeight < 0 ? -b->biHeight : b->biHeight) : 0;
         p->cBuffers = 4;
         p->cbBuffer = (LONG)mt_.lSampleSize > need ? (LONG)mt_.lSampleSize : need;
         return;
@@ -928,6 +963,7 @@ HRESULT SplitOut::on_connect(IPin_ *peer)
         bottom_up_ = of_->rgb && b->biHeight > 0;
         ostride_ = plane_stride(of_, b->biWidth);
         osize_ = image_size(of_, b->biWidth, oh_);
+        if (ostride_ <= 0 || osize_ <= 0) return VFW_E_TYPE_NOT_ACCEPTED;
     } else {
         const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt_.pbFormat;
         ofmt_ = wf->wFormatTag == 3 ? AV_SAMPLE_FMT_FLT : wf->wBitsPerSample == 8 ? AV_SAMPLE_FMT_U8 : AV_SAMPLE_FMT_S16;
@@ -966,7 +1002,7 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
     BYTE *p;
     smp->GetPointer(&p);
     LONG h = oh_, s = ostride_, need = osize_;
-    if (need > smp->GetSize()) {
+    if (need <= 0 || need > smp->GetSize()) {
         /* the downstream allocator's buffers are too small: an error, and the end of this stream (bug: the
          * thread just stopped, so the graph never completed) */
         smp->Release();

@@ -13,6 +13,7 @@
 #include "shlwapi_int.h"
 #include "istream.h"
 #include "winrt.h"
+#include "util/com_alloc.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <atomic>
@@ -2059,14 +2060,14 @@ static WINAPI HRESULT tt_IStream_ReadStr(IStream_ *stm, WCHAR **ppsz)
     HRESULT hr = stm->Read(&cch, sizeof(cch), &rd);
     if (hr < 0 || rd != sizeof(cch)) return hr < 0 ? hr : E_FAIL;
     size_t alloc_bytes = ((size_t)cch + 1u) * sizeof(WCHAR);
-    WCHAR *buf = (WCHAR *)tt_heap_alloc(alloc_bytes, false);
+    WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(alloc_bytes);
     if (!buf) return E_OUTOFMEMORY;
     if (cch > 0) {
         ULONG bytes = (ULONG)cch * (ULONG)sizeof(WCHAR);
         rd = 0;
         hr = stm->Read(buf, bytes, &rd);
         if (hr < 0 || rd != bytes) {
-            tt_heap_free(buf);
+            tt_CoTaskMemFree(buf);
             return hr < 0 ? hr : E_FAIL;
         }
     }

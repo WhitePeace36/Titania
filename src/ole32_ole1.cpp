@@ -16,6 +16,7 @@
  */
 #include "ole32_storage.h"
 #include "com_moniker.h"
+#include "util/unwind_lock.h"
 #include <pthread.h>
 #include <string.h>
 #include <new>
@@ -561,7 +562,11 @@ struct FileLockBytes final : tt::Com<FileLockBytes, ILockBytes> {
     HANDLE file;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     explicit FileLockBytes(HANDLE f) : file(f) {}
-    ~FileLockBytes() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(file); }
+    ~FileLockBytes()
+    {
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(file);
+        pthread_mutex_destroy(&lock);
+    }
     static HRESULT last_error()
     {
         DWORD e = api<DWORD (WINAPI *)()>("kernel32", "GetLastError")();
@@ -636,6 +641,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     /* filled: bytes the array holds already and that count as arrived (FillAppend goes behind them) */
     explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled) { lb->AddRef(); }
+    ~FillLockBytes() { pthread_mutex_destroy(&append_lock); pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -664,7 +670,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
         if (!pv && cb) return STG_E_INVALIDPOINTER_;
         ULONG put = 0;
         {
-            tt::ScopedLock serial(append_lock);
+            tt::UnwindLock serial(append_lock);
             uint64_t off, end;
             {
                 tt::ScopedLock l(lock);

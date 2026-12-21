@@ -9,6 +9,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/unwind_lock.h"
 #include <deque>
 #include <vector>
 #include <algorithm>
@@ -123,7 +124,7 @@ public:
     unsigned linear_locks_ = 0, locks_ = 0;
     DWORD lock_flags_ = 0;
 
-    ~Buffer2D() { free(linear_); free(raw_); }
+    ~Buffer2D() { free(linear_); free(raw_); pthread_mutex_destroy(&lock_); }
     bool contiguous() const { return pitch_ == width_ && !bottom_up_; }
     BYTE *scanline0() const { return bottom_up_ && height_ ? data_ + (size_t)pitch_ * (height_ - 1) : data_; }
     /* the image between two layouts given by the first plane's pitch (memory order: rows start at
@@ -448,7 +449,7 @@ public:
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
     explicit Allocator(bool ex) : ex_(ex) {}
-    ~Allocator() { release_samples(); if (type_) type_->Release(); if (attrs_) attrs_->Release(); if (dxgi_) dxgi_->drop(); if (notify_) notify_->drop(); }
+    ~Allocator() { release_samples(); if (type_) type_->Release(); if (attrs_) attrs_->Release(); if (dxgi_) dxgi_->drop(); if (notify_) notify_->drop(); pthread_mutex_destroy(&lock_); }
     void release_samples()
     {
         for (auto *s : free_) s->Release();
@@ -817,6 +818,7 @@ public:
         if (locks_ && !linear_) surface_->UnlockRect();
         free(linear_);
         surface_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     uint64_t buffer_bytes64(UINT pitch) const
     {
@@ -870,7 +872,7 @@ public:
         if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
         if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
         if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (linear_) return MF_E_UNEXPECTED;
         if (!locks_) {
             D3DLOCKED_RECT_ r = {};
@@ -892,7 +894,7 @@ public:
     }
     HRESULT unlock2d()
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (!locks_ || linear_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--locks_) {
             surface_->UnlockRect();
@@ -917,7 +919,7 @@ public:
         if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
         if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
         if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (!linear_) {
             if (locks_) return MF_E_INVALIDREQUEST;   /* currently locked via Lock2D */
             BYTE *buf = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
@@ -938,7 +940,7 @@ public:
     }
     HRESULT WINAPI Unlock() override
     {
-        tt::ScopedLock l(lock_);
+        tt::UnwindLock l(lock_);
         if (!linear_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--locks_) {
             D3DLOCKED_RECT_ r = {};

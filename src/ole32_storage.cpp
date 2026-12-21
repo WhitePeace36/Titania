@@ -19,6 +19,7 @@
  */
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/unwind_lock.h"
 #include <pthread.h>
 #include <string.h>
 #include <algorithm>
@@ -313,24 +314,35 @@ struct Doc {
         return false;
     }
     void forget(ElemRef *e) { open.erase(std::remove(open.begin(), open.end(), e), open.end()); }
+    ~Doc() { pthread_mutex_destroy(&lock); }
 };
 
 struct Lock {
-    Doc *d;
-    explicit Lock(Doc *x) : d(x) { pthread_mutex_lock(&d->lock); }
-    ~Lock() { pthread_mutex_unlock(&d->lock); }
+    tt::UnwindLock u;
+    __attribute__((always_inline)) explicit Lock(Doc *x) : u(x->lock) {}
+    Lock(const Lock &) = delete;
+    Lock &operator=(const Lock &) = delete;
 };
 /* two documents in address order (copies between files) */
 struct Lock2 {
-    Doc *a, *b;
-    Lock2(Doc *x, Doc *y) : a(x < y ? x : y), b(x < y ? y : x) { pthread_mutex_lock(&a->lock); if (b != a) pthread_mutex_lock(&b->lock); }
-    ~Lock2() { if (b != a) pthread_mutex_unlock(&b->lock); pthread_mutex_unlock(&a->lock); }
+    struct Hold {
+        Doc *a, *b;
+        Hold(Doc *x, Doc *y) : a(x < y ? x : y), b(x < y ? y : x) { pthread_mutex_lock(&a->lock); if (b != a) pthread_mutex_lock(&b->lock); }
+        ~Hold() { if (b != a) pthread_mutex_unlock(&b->lock); pthread_mutex_unlock(&a->lock); }
+    } hold;
+    tt_unwind_entry ua, ub;
+    __attribute__((always_inline)) Lock2(Doc *x, Doc *y)
+        : hold(x, y),
+          ua(&hold.a->lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); }),
+          ub(hold.b != hold.a ? &hold.b->lock : nullptr, [](void *p) { if (p) tt_mutex_unlock_unwind((pthread_mutex_t *)p); }) {}
+    Lock2(const Lock2 &) = delete;
+    Lock2 &operator=(const Lock2 &) = delete;
 };
 
 ustr wstr(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
 WCHAR *co_name(const ustr &s)
 {
-    WCHAR *r = (WCHAR *)tt_heap_alloc((s.size() + 1) * sizeof(WCHAR), false);
+    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc((s.size() + 1) * sizeof(WCHAR));
     if (!r) return nullptr;
     memcpy(r, s.data(), s.size() * sizeof(WCHAR));
     r[s.size()] = 0;

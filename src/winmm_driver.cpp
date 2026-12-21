@@ -13,6 +13,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/unwind_lock.h"
 #include <algorithm>
 #include <vector>
 
@@ -79,7 +80,7 @@ void teardown(Driver *d)
 {
     HMODULE mod = d->mod;
     {
-        tt::ScopedLock s(seq);
+        tt::UnwindLock s(seq);
         d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
         bool last;
         { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
@@ -109,7 +110,7 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
      * between another instance's DRV_DISABLE and DRV_FREE */
     {
-        tt::ScopedLock s(seq);
+        tt::UnwindLock s(seq);
         bool first;
         {
             tt::ScopedLock l(lock);

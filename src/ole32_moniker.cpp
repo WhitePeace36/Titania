@@ -12,6 +12,7 @@
  */
 #include "com_moniker.h"
 #include "ole32_storage.h"
+#include "util/com_alloc.h"
 #include <string.h>
 #include <string>
 #include <vector>
@@ -85,7 +86,7 @@ namespace {
 ustr wz(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
 WCHAR *co_wstr(const ustr &s)
 {
-    WCHAR *r = (WCHAR *)tt_heap_alloc((s.size() + 1) * 2, false);
+    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc((s.size() + 1) * 2);
     if (!r) return nullptr;
     memcpy(r, s.data(), s.size() * 2);
     r[s.size()] = 0;
@@ -436,7 +437,7 @@ public:
         IBindCtx *bc = nullptr;
         api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
         bool eq = bc && other->GetDisplayName(bc, nullptr, &n) >= 0 && n && ieq(wz(n), display());
-        if (n) tt_heap_free(n);
+        if (n) tt_CoTaskMemFree(n);
         if (bc) bc->Release();
         return eq ? S_OK : S_FALSE;
     }
@@ -1243,7 +1244,7 @@ public:
             HRESULT hr = m->GetDisplayName(bc, nullptr, &n);
             if (hr < 0) return hr;
             d += wz(n);
-            tt_heap_free(n);
+            tt_CoTaskMemFree(n);
         }
         return (*out = co_wstr(d)) ? S_OK : E_OUTOFMEMORY;
     }

@@ -19,6 +19,7 @@
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
 #include "util/com_alloc.h"
+#include "util/unwind_lock.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
@@ -28,6 +29,7 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <map>
 #include <memory>
 #include <new>
@@ -269,10 +271,17 @@ static std::shared_ptr<T> make_com_shared(T *p, bool addref = true)
     return std::shared_ptr<T>(p, [](T *x) { if (x) x->Release(); });
 }
 
+static void *co_zalloc(size_t n)
+{
+    void *p = tt_CoTaskMemAlloc(n);
+    if (p) memset(p, 0, n);
+    return p;
+}
+
 static void safe_mt_free(AM_MEDIA_TYPE *mt)
 {
     if (!mt) return;
-    if (mt->pbFormat) { tt_heap_free(mt->pbFormat); mt->pbFormat = nullptr; }
+    if (mt->pbFormat) { tt_CoTaskMemFree(mt->pbFormat); mt->pbFormat = nullptr; }
     mt->cbFormat = 0;
     if (mt->pUnk) { mt->pUnk->Release(); mt->pUnk = nullptr; }
 }
@@ -290,7 +299,7 @@ static HRESULT safe_mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
         } else {
             if (tmp.cbFormat > 16u * 1024u * 1024u) return E_OUTOFMEMORY;
             if (!tt_mem_readable(tmp.pbFormat, tmp.cbFormat)) return E_POINTER;
-            fmt_copy = (BYTE *)tt_heap_alloc(tmp.cbFormat, false);
+            fmt_copy = (BYTE *)tt_CoTaskMemAlloc(tmp.cbFormat);
             if (!fmt_copy) return E_OUTOFMEMORY;
             memcpy(fmt_copy, tmp.pbFormat, tmp.cbFormat);
         }
@@ -299,7 +308,7 @@ static HRESULT safe_mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
     }
     if (tmp.pUnk) {
         if (!tt_probe_com_iface(tmp.pUnk)) {
-            if (fmt_copy) tt_heap_free(fmt_copy);
+            if (fmt_copy) tt_CoTaskMemFree(fmt_copy);
             return E_POINTER;
         }
         tmp.pUnk->AddRef();
@@ -358,7 +367,7 @@ static WCHAR *co_dup_u16(const std::u16string &s)
 {
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
@@ -1568,7 +1577,7 @@ static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, BYTE **out_slo
         !tt::checked_add(slot_off, sizeof(REGFILTER2_ *), &total))
         return E_OUTOFMEMORY;
 
-    BYTE *block = (BYTE *)tt_heap_alloc(total, true);
+    BYTE *block = (BYTE *)co_zalloc(total);
     if (!block) return E_OUTOFMEMORY;
 
     auto *rf = (REGFILTER2_ *)block;
@@ -2095,7 +2104,7 @@ public:
         if (hr < 0 || !dn) return S_FALSE;
         std::u16string s;
         bool ok = safe_read_wstr(dn, 4096, &s);
-        tt_heap_free(dn);
+        tt_CoTaskMemFree(dn);
         return (ok && u16_ieq(s, display_name_.c_str())) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *h) override
@@ -2704,7 +2713,7 @@ static void collect_wasapi_audio_devices(int flow, const GUID &cat, const GUID &
                     if (ps->GetValue(&tt_wasapi::PKEY_Device_FriendlyName, &pv) >= 0 &&
                         pv.vt == VT_LPWSTR && pv.pwszVal) {
                         safe_read_wstr(pv.pwszVal, 512, &name);
-                        tt_heap_free(pv.pwszVal);
+                        tt_CoTaskMemFree(pv.pwszVal);
                     }
                     ps->Release();
                 }
@@ -3381,7 +3390,7 @@ static bool parse_wave_header_mt(const std::vector<BYTE> &buf, AM_MEDIA_TYPE *mt
         if (memcmp(buf.data() + off, "fmt ", 4) == 0 && csz >= 16) {
             DWORD cb = csz < sizeof(WAVEFORMATEX_DS) ? (DWORD)sizeof(WAVEFORMATEX_DS) : csz;
             if (cb > 4096) cb = 4096;
-            BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+            BYTE *pb = (BYTE *)co_zalloc(cb);
             if (!pb) return false;
             memcpy(pb, buf.data() + data_off, csz < cb ? csz : cb);
             auto *wf = (WAVEFORMATEX_DS *)pb;
@@ -3844,7 +3853,7 @@ public:
             };
             const auto &t = kRgbTypes[i];
             DWORD cb = t.fmt_cb > in_mt.cbFormat ? t.fmt_cb : in_mt.cbFormat;
-            BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+            BYTE *pb = (BYTE *)co_zalloc(cb);
             if (!pb) { ds::mt_free(&in_mt); return E_OUTOFMEMORY; }
             if (in_mt.pbFormat && in_mt.cbFormat >= sizeof(VIDEOINFOHEADER_)) {
                 DWORD copy_cb = in_mt.cbFormat < cb ? in_mt.cbFormat : cb;
@@ -3856,7 +3865,7 @@ public:
             LONG ah = h < 0 ? -h : h;
             uint64_t row_stride = 0, img_sz64 = 0;
             if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bitcount, &row_stride, &img_sz64, UINT32_MAX)) {
-                tt_heap_free(pb);
+                tt_CoTaskMemFree(pb);
                 ds::mt_free(&in_mt);
                 return E_FAIL;
             }
@@ -3933,13 +3942,13 @@ public:
             }
             const auto &t = kAviDecTypes[i];
             DWORD cb = (DWORD)sizeof(VIDEOINFOHEADER_) + t.extra_cb;
-            BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+            BYTE *pb = (BYTE *)co_zalloc(cb);
             if (!pb) return E_OUTOFMEMORY;
             auto *vih = (VIDEOINFOHEADER_ *)pb;
             LONG ah = h < 0 ? -h : h;
             uint64_t stride = 0, img_sz64 = 0;
             if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bpp, &stride, &img_sz64, UINT32_MAX)) {
-                tt_heap_free(pb);
+                tt_CoTaskMemFree(pb);
                 return E_FAIL;
             }
             DWORD img_sz = (DWORD)img_sz64;
@@ -3974,7 +3983,7 @@ public:
                 has_rec_fmt = rec_fmt_set_;
                 rec_fmt_snap = rec_fmt_;
             }
-            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(WAVEFORMATEX_DS), true);
+            BYTE *pb = (BYTE *)co_zalloc(sizeof(WAVEFORMATEX_DS));
             if (!pb) return E_OUTOFMEMORY;
             auto *wf = (WAVEFORMATEX_DS *)pb;
             if (has_rec_fmt && i == 0) {
@@ -4055,7 +4064,7 @@ public:
             }
             const auto &t = kMpegVidTypes[i];
             DWORD cb = (DWORD)sizeof(VIDEOINFOHEADER_) + t.extra_cb;
-            BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+            BYTE *pb = (BYTE *)co_zalloc(cb);
             if (!pb) return E_OUTOFMEMORY;
             auto *vih = (VIDEOINFOHEADER_ *)pb;
             LONG ah = h < 0 ? -h : h;
@@ -4100,7 +4109,7 @@ public:
                 }
                 ds::mt_free(&in_mt);
             }
-            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(WAVEFORMATEX_DS), true);
+            BYTE *pb = (BYTE *)co_zalloc(sizeof(WAVEFORMATEX_DS));
             if (!pb) return E_OUTOFMEMORY;
             auto *wf = (WAVEFORMATEX_DS *)pb;
             wf->wFormatTag = 1;
@@ -4133,7 +4142,7 @@ public:
             }
             ds::mt_free(&in_mt);
             DWORD fcc = fcc_ptr_ ? __atomic_load_n(fcc_ptr_, __ATOMIC_ACQUIRE) : 0;
-            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(VIDEOINFOHEADER_), true);
+            BYTE *pb = (BYTE *)co_zalloc(sizeof(VIDEOINFOHEADER_));
             if (!pb) return E_OUTOFMEMORY;
             auto *vih = (VIDEOINFOHEADER_ *)pb;
             LONG ah = h < 0 ? -h : h;
@@ -6116,8 +6125,8 @@ public:
             if (s.is_vid && s.strf.size() >= sizeof(BITMAPINFOHEADER_)) {
                 DWORD cb = (DWORD)sizeof(VIDEOINFOHEADER_) + (DWORD)(s.strf.size() - sizeof(BITMAPINFOHEADER_));
                 if (cb > 4096) cb = (DWORD)sizeof(VIDEOINFOHEADER_);
-                BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
-                if (!pb) { delete op; return E_OUTOFMEMORY; }
+                BYTE *pb = (BYTE *)co_zalloc(cb);
+                if (!pb) { delete op; for (auto *p : outs_) delete p; outs_.clear(); return E_OUTOFMEMORY; }
                 auto *vih = (VIDEOINFOHEADER_ *)pb;
                 memcpy(&vih->bmiHeader, s.strf.data(), cb - offsetof(VIDEOINFOHEADER_, bmiHeader));
                 if (s.rate > 0) vih->AvgTimePerFrame = (REFERENCE_TIME)((uint64_t)s.scale * 10000000ull / (uint64_t)s.rate);
@@ -6142,8 +6151,8 @@ public:
             } else if (s.is_aud && s.strf.size() >= 16) {
                 DWORD cb = (DWORD)(s.strf.size() < sizeof(WAVEFORMATEX_DS) ? sizeof(WAVEFORMATEX_DS) : s.strf.size());
                 if (cb > 4096) cb = (DWORD)sizeof(WAVEFORMATEX_DS);
-                BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
-                if (!pb) { delete op; return E_OUTOFMEMORY; }
+                BYTE *pb = (BYTE *)co_zalloc(cb);
+                if (!pb) { delete op; for (auto *p : outs_) delete p; outs_.clear(); return E_OUTOFMEMORY; }
                 memcpy(pb, s.strf.data(), s.strf.size() < cb ? s.strf.size() : cb);
                 auto *wf = (WAVEFORMATEX_DS *)pb;
                 op->sample_rate_ = wf->nSamplesPerSec;
@@ -6297,7 +6306,7 @@ public:
                     tc = ((DWORD)g[0] << 17) | ((DWORD)g[1] << 9) | ((DWORD)g[2] << 1) | (g[3] >> 7);
                 }
                 DWORD cb = (DWORD)offsetof(MPEG1VIDEOINFO_HDR_DS, bSequenceHeader[0]) + seq_len;
-                BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+                BYTE *pb = (BYTE *)co_zalloc(cb);
                 if (!pb) return E_OUTOFMEMORY;
                 auto *vi = (MPEG1VIDEOINFO_HDR_DS *)pb;
                 vi->hdr.rcSource = { 0, 0, w, h };
@@ -7042,9 +7051,9 @@ public:
             BYTE *buf = nullptr;
             if (tt::checked_mul(e.name.size() + 1, sizeof(WCHAR), &name_bytes) &&
                 tt::checked_add(sizeof(REGFILTER_), name_bytes, &total))
-                buf = (BYTE *)tt_heap_alloc(total, true);
+                buf = (BYTE *)co_zalloc(total);
             if (!buf) {
-                for (ULONG k = 0; k < got; ++k) { tt_heap_free(apRegFilter[k]); apRegFilter[k] = nullptr; }
+                for (ULONG k = 0; k < got; ++k) { tt_CoTaskMemFree(apRegFilter[k]); apRegFilter[k] = nullptr; }
                 tt::ScopedLock l(lock_);
                 if (pos_ == start_pos + want) pos_ = start_pos;
                 return E_OUTOFMEMORY;
@@ -7142,7 +7151,7 @@ public:
         std::vector<BYTE> blob;
         HRESULT hr = build_filter_data_blob(prf2, &blob);
         if (hr < 0) return hr;
-        BYTE *mem = (BYTE *)tt_heap_alloc(blob.empty() ? 1 : blob.size(), false);
+        BYTE *mem = (BYTE *)tt_CoTaskMemAlloc(blob.empty() ? 1 : blob.size());
         if (!mem) return E_OUTOFMEMORY;
         if (!blob.empty()) memcpy(mem, blob.data(), blob.size());
         *prgbFilterData = mem;
@@ -7410,7 +7419,7 @@ public:
                             std::u16string nm;
                             if (dname) {
                                 safe_read_wstr(dname, 256, &nm);
-                                tt_heap_free(dname);
+                                tt_CoTaskMemFree(dname);
                                 dname = nullptr;
                             }
                             std::u16string cls_s = guid_to_u16(dclsid);
@@ -8153,7 +8162,7 @@ public:
     REFERENCE_TIME seg_start_ = 0;
     std::vector<AMQueuedSample *> updates_;   /* not referenced: a released sample unqueues itself */
     struct Recv { IMediaSample_ *s; const BYTE *p; DWORD len, pos; REFERENCE_TIME start; };
-    std::vector<Recv> recvs_;                 /* audio: received data no sample has taken yet */
+    std::deque<Recv> recvs_;                  /* audio: received data no sample has taken yet */
 
     AMStreamPin(tt::IUnknown *o, pthread_mutex_t *lk, IMediaStreamFilter_ **flt, const GUID &major, const WCHAR *nm,
                 WAVEFORMATEX_DS *afmt = nullptr, IMemAllocator_ *salloc = nullptr, bool *ahas_fmt = nullptr, STREAM_TIME_ *ft = nullptr)
@@ -8233,7 +8242,7 @@ public:
             if (s->pos_ == s->len_) complete_locked(s, S_OK);
             if (r.pos == r.len) {
                 rel.push_back(r.s);
-                recvs_.erase(recvs_.begin());
+                recvs_.pop_front();
             }
         }
         while (eos_ && !updates_.empty()) {
@@ -9316,7 +9325,7 @@ static HRESULT build_ddraw_videoinfo_mt(AM_MEDIA_TYPE *mt, const GUID &sub, LONG
         }
     }
     if (bi_w < 0 || bi_h < 0 || (uint64_t)bi_w * (uint64_t)bi_h * (depth / 8u) > (uint64_t)INT32_MAX) {
-        tt_heap_free(vi);
+        tt_CoTaskMemFree(vi);
         return E_INVALIDARG;
     }
     vi->hdr.rcSource = rc_src;
@@ -9575,7 +9584,7 @@ public:
         if (!out) return E_OUTOFMEMORY;
         memset(out, 0, sizeof(*out));
         HRESULT hr = safe_mt_copy(out, &mt_);
-        if (hr < 0) { tt_heap_free(out); return hr; }
+        if (hr < 0) { tt_CoTaskMemFree(out); return hr; }
         *pp = out;
         return S_OK;
     }
@@ -10646,7 +10655,7 @@ public:
             if (s && s->QueryInterface(IID_IPin, (void **)&p) >= 0 && p) {
                 WCHAR *pid = nullptr;
                 bool match = (p->QueryId(&pid) >= 0 && pid && ds::weq(pid, (const WCHAR *)want.c_str()));
-                if (pid) tt_heap_free(pid);
+                if (pid) tt_CoTaskMemFree(pid);
                 if (match) { *pin = p; return S_OK; }
                 p->Release();
             }
@@ -11784,7 +11793,7 @@ HRESULT WINAPI FileWriterSink::GetCurFile(WCHAR **ppszFileName, AM_MEDIA_TYPE *p
         if (cur_mt && cur_mt->majortype != GUID_NULL_) {
             HRESULT hr = safe_mt_copy(pmt, cur_mt.get());
             if (hr < 0) {
-                if (*ppszFileName) { tt_heap_free(*ppszFileName); *ppszFileName = nullptr; }
+                if (*ppszFileName) { tt_CoTaskMemFree(*ppszFileName); *ppszFileName = nullptr; }
                 return hr;
             }
         }
@@ -12503,7 +12512,7 @@ public:
         while (em->Next(1, &mt, nullptr) == S_OK && mt) {
             if (mt->majortype == want_type) matched = true;
             safe_mt_free(mt);
-            tt_heap_free(mt);
+            tt_CoTaskMemFree(mt);
             if (matched) break;
         }
         em->Release();
@@ -13068,7 +13077,7 @@ public:
      * any in-flight Receive() via stream_lock_. */
     HRESULT WINAPI Stop() override
     {
-        tt::ScopedLock sl(state_lock_);
+        tt::UnwindLock sl(state_lock_);
         {
             tt::ScopedLock l(lock_);
             if (!dmo_ && !inner_unk_) return E_FAIL;
@@ -13081,13 +13090,14 @@ public:
         for (auto &s : outs) if (s.alloc) s.alloc->Decommit();
         release_snaps(outs);
 
-        pthread_mutex_lock(&stream_lock_);
-        with_dmo([](IMediaObject_ *mo) {
-            mo->Flush();
-            mo->FreeStreamingResources();
-            return S_OK;
-        });
-        pthread_mutex_unlock(&stream_lock_);
+        {
+            tt::UnwindLock stl(stream_lock_);
+            with_dmo([](IMediaObject_ *mo) {
+                mo->Flush();
+                mo->FreeStreamingResources();
+                return S_OK;
+            });
+        }
 
         {
             tt::ScopedLock l(lock_);
@@ -13099,12 +13109,12 @@ public:
     }
     HRESULT WINAPI Pause() override
     {
-        tt::ScopedLock sl(state_lock_);
+        tt::UnwindLock sl(state_lock_);
         return pause_locked();
     }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
-        tt::ScopedLock sl(state_lock_);
+        tt::UnwindLock sl(state_lock_);
         bool need_pause = false;
         {
             tt::ScopedLock l(lock_);
@@ -13156,15 +13166,16 @@ public:
                     AM_MEDIA_TYPE *dyn_mt = nullptr;
                     if (samples[i]->GetMediaType(&dyn_mt) == S_OK && dyn_mt) {
                         HRESULT st_hr = S_OK;
-                        pthread_mutex_lock(&stream_lock_);
                         {
-                            tt::ScopedLock l(lock_);
-                            if (state_ == State_Stopped || stopping_) st_hr = VFW_E_WRONG_STATE;
-                            else if (flushing_) st_hr = S_FALSE;
+                            tt::UnwindLock stl(stream_lock_);
+                            {
+                                tt::ScopedLock l(lock_);
+                                if (state_ == State_Stopped || stopping_) st_hr = VFW_E_WRONG_STATE;
+                                else if (flushing_) st_hr = S_FALSE;
+                            }
+                            if (st_hr == S_OK)
+                                st_hr = with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(i, dyn_mt, 0); });
                         }
-                        if (st_hr == S_OK)
-                            st_hr = with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(i, dyn_mt, 0); });
-                        pthread_mutex_unlock(&stream_lock_);
                         ds::mt_delete(dyn_mt);
                         if (st_hr != S_OK) {
                             alloc_hr = (st_hr < 0 || st_hr == S_FALSE) ? st_hr : VFW_E_TYPE_NOT_ACCEPTED;
@@ -13185,18 +13196,19 @@ public:
             DWORD status = 0;
             HRESULT po_hr = S_OK;
             bool aborted = false;
-            pthread_mutex_lock(&stream_lock_);
             {
-                tt::ScopedLock l(lock_);
-                if (state_ == State_Stopped || stopping_) { po_hr = VFW_E_WRONG_STATE; aborted = true; }
-                else if (flushing_) { po_hr = S_FALSE; aborted = true; }
+                tt::UnwindLock stl(stream_lock_);
+                {
+                    tt::ScopedLock l(lock_);
+                    if (state_ == State_Stopped || stopping_) { po_hr = VFW_E_WRONG_STATE; aborted = true; }
+                    else if (flushing_) { po_hr = S_FALSE; aborted = true; }
+                }
+                if (!aborted) {
+                    po_hr = with_dmo([&](IMediaObject_ *mo) {
+                        return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
+                    });
+                }
             }
-            if (!aborted) {
-                po_hr = with_dmo([&](IMediaObject_ *mo) {
-                    return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
-                });
-            }
-            pthread_mutex_unlock(&stream_lock_);
             if (aborted) {
                 for (auto *w : wrappers) if (w) w->Release();
                 for (auto *s : samples) if (s) s->Release();
@@ -13254,15 +13266,16 @@ public:
         DmoSampleBuffer *in_buf = nullptr;
         if (sample->IsDiscontinuity() == S_OK) {
             bool aborted = false;
-            pthread_mutex_lock(&stream_lock_);
             {
-                tt::ScopedLock l(lock_);
-                if (state_ == State_Stopped || stopping_) { hr = VFW_E_WRONG_STATE; aborted = true; }
-                else if (flushing_) { hr = S_FALSE; aborted = true; }
-                else if (eos_) { hr = VFW_E_SAMPLE_REJECTED_EOS; aborted = true; }
+                tt::UnwindLock stl(stream_lock_);
+                {
+                    tt::ScopedLock l(lock_);
+                    if (state_ == State_Stopped || stopping_) { hr = VFW_E_WRONG_STATE; aborted = true; }
+                    else if (flushing_) { hr = S_FALSE; aborted = true; }
+                    else if (eos_) { hr = VFW_E_SAMPLE_REJECTED_EOS; aborted = true; }
+                }
+                if (!aborted) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
             }
-            if (!aborted) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
-            pthread_mutex_unlock(&stream_lock_);
             if (aborted) { release_snaps(outs); return hr; }
             hr = drain_outputs(outs, nout);
             if (hr != S_OK) {
@@ -13291,20 +13304,21 @@ public:
         }
 
         bool ran_input = false;
-        pthread_mutex_lock(&stream_lock_);
         {
-            tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped || stopping_) hr = VFW_E_WRONG_STATE;
-            else if (flushing_) hr = S_FALSE;
-            else if (eos_) hr = VFW_E_SAMPLE_REJECTED_EOS;
-            else ran_input = true;
+            tt::UnwindLock stl(stream_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ == State_Stopped || stopping_) hr = VFW_E_WRONG_STATE;
+                else if (flushing_) hr = S_FALSE;
+                else if (eos_) hr = VFW_E_SAMPLE_REJECTED_EOS;
+                else ran_input = true;
+            }
+            if (ran_input) {
+                hr = with_dmo([&](IMediaObject_ *mo) {
+                    return mo->ProcessInput(in_idx, in_buf, in_flags, t0, tlen);
+                });
+            }
         }
-        if (ran_input) {
-            hr = with_dmo([&](IMediaObject_ *mo) {
-                return mo->ProcessInput(in_idx, in_buf, in_flags, t0, tlen);
-            });
-        }
-        pthread_mutex_unlock(&stream_lock_);
         in_buf->Release();
         if (ran_input && hr >= 0) hr = drain_outputs(outs, nout);
         release_snaps(outs);
@@ -13323,14 +13337,15 @@ public:
     }
     HRESULT end_flush(ds::InputPin *) override
     {
-        pthread_mutex_lock(&stream_lock_);
-        with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
         {
-            tt::ScopedLock l(lock_);
-            flushing_ = false;
-            eos_ = false;
+            tt::UnwindLock stl(stream_lock_);
+            with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
+            {
+                tt::ScopedLock l(lock_);
+                flushing_ = false;
+                eos_ = false;
+            }
         }
-        pthread_mutex_unlock(&stream_lock_);
         std::vector<OutPinSnap> outs = snap_outputs(nullptr);
         for (auto &s : outs) if (s.peer) s.peer->EndFlush();
         release_snaps(outs);
@@ -13359,21 +13374,23 @@ public:
         }
         std::vector<OutPinSnap> outs = snap_outputs(&nout);
         bool active = false;
-        pthread_mutex_lock(&stream_lock_);
         {
-            tt::ScopedLock l(lock_);
-            active = (state_ != State_Stopped && !stopping_ && !flushing_);
+            tt::UnwindLock stl(stream_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                active = (state_ != State_Stopped && !stopping_ && !flushing_);
+            }
+            if (active) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
         }
-        if (active) with_dmo([&](IMediaObject_ *mo) { return mo->Discontinuity(in_idx); });
-        pthread_mutex_unlock(&stream_lock_);
         if (active) drain_outputs(outs, nout);
-        pthread_mutex_lock(&stream_lock_);
         {
-            tt::ScopedLock l(lock_);
-            active = (state_ != State_Stopped && !stopping_ && !flushing_);
+            tt::UnwindLock stl(stream_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                active = (state_ != State_Stopped && !stopping_ && !flushing_);
+            }
+            if (active) with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
         }
-        if (active) with_dmo([](IMediaObject_ *mo) { return mo->Flush(); });
-        pthread_mutex_unlock(&stream_lock_);
         if (active) for (auto &s : outs) if (s.peer) s.peer->EndOfStream();
         release_snaps(outs);
         return S_OK;

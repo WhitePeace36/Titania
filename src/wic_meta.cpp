@@ -9,6 +9,7 @@
 #include "nls.h"
 #include "oleauto.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include "util/guid.h"
 #include <algorithm>
 #include <new>
@@ -17,55 +18,10 @@
 static IWICMetadataReader_ *wic_parse_ifd_ex(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt, IStream_ *src_stream, DWORD opts);
 
 /* ===================================================================== PROPVARIANT helpers */
-static void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
+static void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
 
-static size_t vec_elem(USHORT t)
-{
-    switch (t) {
-    case VT_I1: case VT_UI1: return 1;
-    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
-    case VT_I4: case VT_UI4: case VT_R4: case VT_INT: case VT_UINT: case VT_ERROR: return 4;
-    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: return 8;
-    case VT_CLSID: return 16;
-    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: return sizeof(void *);
-    }
-    return 0;
-}
+void wic_pv_clear(PROPVARIANT *v) { if (v) tt_PropVariantClear(v); }
 
-void wic_pv_clear(PROPVARIANT *v)
-{
-    if (!v) return;
-    switch (v->vt) {
-    case VT_BSTR: tt_SysFreeString((BSTR)v->pwszVal); break;
-    case VT_LPSTR: case VT_LPWSTR: case VT_CLSID: tt_heap_free(v->pwszVal); break;
-    case VT_BLOB: tt_heap_free(v->blob.pBlobData); break;
-    case VT_UNKNOWN: case VT_DISPATCH: if (v->punkVal) ((tt::IUnknown *)v->punkVal)->Release(); break;
-    default:
-        if (v->vt & VT_VECTOR) {
-            USHORT t = v->vt & VT_TYPEMASK;
-            if (v->blob.pBlobData) {
-                if (t == VT_LPSTR || t == VT_LPWSTR)
-                    for (ULONG i = 0; i < v->blob.cbSize; i++) tt_heap_free(((void **)(void *)v->blob.pBlobData)[i]);
-                else if (t == VT_BSTR)
-                    for (ULONG i = 0; i < v->blob.cbSize; i++) tt_SysFreeString(((BSTR *)(void *)v->blob.pBlobData)[i]);
-                else if (t == VT_UNKNOWN || t == VT_DISPATCH)
-                    for (ULONG i = 0; i < v->blob.cbSize; i++)
-                        if (((tt::IUnknown **)(void *)v->blob.pBlobData)[i]) ((tt::IUnknown **)(void *)v->blob.pBlobData)[i]->Release();
-            }
-            tt_heap_free(v->blob.pBlobData);
-        }
-    }
-    memset(v, 0, sizeof *v);
-}
-
-static char *dup_str(const char *s)
-{
-    if (!s) return nullptr;
-    size_t n = strlen(s) + 1;
-    char *r = (char *)co_alloc(n);
-    if (r) memcpy(r, s, n);
-    return r;
-}
 static WCHAR *dup_wstr(const WCHAR *s)
 {
     if (!s) return nullptr;
@@ -78,100 +34,12 @@ static WCHAR *dup_wstr(const WCHAR *s)
 HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
 {
     if (!d || !s) return E_INVALIDARG;
-    *d = *s;
-    switch (s->vt) {
-    case VT_LPSTR:
-        if (!s->pwszVal) { d->pwszVal = nullptr; break; }
-        d->pwszVal = (WCHAR *)dup_str((const char *)s->pwszVal);
-        if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-        break;
-    case VT_LPWSTR:
-        if (!s->pwszVal) { d->pwszVal = nullptr; break; }
-        d->pwszVal = dup_wstr(s->pwszVal);
-        if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-        break;
-    case VT_BSTR:
-        if (!s->pwszVal) { d->pwszVal = nullptr; break; }
-        d->pwszVal = (WCHAR *)tt_SysAllocStringLen((BSTR)s->pwszVal, tt_SysStringLen((BSTR)s->pwszVal));
-        if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-        break;
-    case VT_CLSID:
-        if (!s->puuid) { memset(d, 0, sizeof *d); return E_INVALIDARG; }
-        d->puuid = (GUID *)co_alloc(16);
-        if (!d->puuid) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-        memcpy(d->puuid, s->puuid, 16);
-        break;
-    case VT_BLOB:
-        if (s->blob.cbSize && !s->blob.pBlobData) { memset(d, 0, sizeof *d); return E_INVALIDARG; }
-        if (!s->blob.cbSize) { d->blob.pBlobData = nullptr; break; }
-        d->blob.pBlobData = (BYTE *)co_alloc(s->blob.cbSize);
-        if (!d->blob.pBlobData) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-        memcpy(d->blob.pBlobData, s->blob.pBlobData, s->blob.cbSize);
-        break;
-    case VT_UNKNOWN: case VT_DISPATCH:
-        if (s->punkVal) ((tt::IUnknown *)s->punkVal)->AddRef();
-        break;
-    default:
-        if (s->vt & VT_VECTOR) {
-            USHORT t = s->vt & VT_TYPEMASK;
-            size_t es = vec_elem(t), n = s->blob.cbSize;
-            if (!es || (n && !s->blob.pBlobData)) { memset(d, 0, sizeof *d); return E_INVALIDARG; }
-            if (!n) { d->blob.pBlobData = nullptr; break; }
-            if (n > SIZE_MAX / es) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-            d->blob.pBlobData = (BYTE *)co_alloc(es * n);
-            if (!d->blob.pBlobData) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-            if (t == VT_LPSTR) {
-                char **dst = (char **)(void *)d->blob.pBlobData;
-                char **src = (char **)(void *)s->blob.pBlobData;
-                for (size_t i = 0; i < n; i++) {
-                    if (!src[i]) { dst[i] = nullptr; continue; }
-                    dst[i] = dup_str(src[i]);
-                    if (!dst[i]) {
-                        for (size_t j = 0; j < i; j++) tt_heap_free(dst[j]);
-                        tt_heap_free(d->blob.pBlobData);
-                        memset(d, 0, sizeof *d);
-                        return E_OUTOFMEMORY;
-                    }
-                }
-            } else if (t == VT_LPWSTR) {
-                WCHAR **dst = (WCHAR **)(void *)d->blob.pBlobData;
-                WCHAR **src = (WCHAR **)(void *)s->blob.pBlobData;
-                for (size_t i = 0; i < n; i++) {
-                    if (!src[i]) { dst[i] = nullptr; continue; }
-                    dst[i] = dup_wstr(src[i]);
-                    if (!dst[i]) {
-                        for (size_t j = 0; j < i; j++) tt_heap_free(dst[j]);
-                        tt_heap_free(d->blob.pBlobData);
-                        memset(d, 0, sizeof *d);
-                        return E_OUTOFMEMORY;
-                    }
-                }
-            } else if (t == VT_BSTR) {
-                BSTR *dst = (BSTR *)(void *)d->blob.pBlobData;
-                BSTR *src = (BSTR *)(void *)s->blob.pBlobData;
-                for (size_t i = 0; i < n; i++) {
-                    if (!src[i]) { dst[i] = nullptr; continue; }
-                    dst[i] = tt_SysAllocStringLen(src[i], tt_SysStringLen(src[i]));
-                    if (!dst[i]) {
-                        for (size_t j = 0; j < i; j++) tt_SysFreeString(dst[j]);
-                        tt_heap_free(d->blob.pBlobData);
-                        memset(d, 0, sizeof *d);
-                        return E_OUTOFMEMORY;
-                    }
-                }
-            } else if (t == VT_UNKNOWN || t == VT_DISPATCH) {
-                tt::IUnknown **dst = (tt::IUnknown **)(void *)d->blob.pBlobData;
-                tt::IUnknown **src = (tt::IUnknown **)(void *)s->blob.pBlobData;
-                for (size_t i = 0; i < n; i++) {
-                    dst[i] = src[i];
-                    if (dst[i]) dst[i]->AddRef();
-                }
-            } else {
-                memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
-            }
-        }
+    if ((s->vt == VT_CLSID && !s->puuid) ||
+        ((s->vt == VT_BLOB || (s->vt & VT_VECTOR)) && s->blob.cbSize && !s->blob.pBlobData)) {
+        memset(d, 0, sizeof *d);
+        return E_INVALIDARG;
     }
-    return S_OK;
+    return tt_PropVariantCopy(d, s);
 }
 
 PROPVARIANT wic_pv_ui(USHORT vt, uint64_t v) { PROPVARIANT p; memset(&p, 0, sizeof p); p.vt = vt; p.uhVal = v; return p; }
@@ -1929,7 +1797,7 @@ bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<s
     while (e->Next(1, &name, &got) == S_OK && got) {
         PROPVARIANT v; memset(&v, 0, sizeof v);
         if (w->GetMetadataByName(name, &v) == S_OK) out.push_back({ std::u16string((const char16_t *)name), v });
-        tt_heap_free(name);
+        tt_CoTaskMemFree(name);
     }
     e->Release();
     return true;
