@@ -7204,3 +7204,9 @@ src/shell32_pidl.cpp           ^test_hunt5_unify_lru\b
 src/shreg.cpp                  ^test_hunt5_unify_lru\b
 src/windows_storage.cpp        ^test_hunt5_unify_lru\b
 tests/test_hunt5_unify_lru.c   ^test_hunt5_unify_lru\b
+# Wave 1429: Win11 26100 Wine conformance burn-down — wldap32, winspool.drv, localspl, oleacc, ddraw
+src/winspool_ext.cpp           ^wave_1429_conf_ldap_print_acc_ddraw\b
+src/shell_ext.cpp              ^wave_1429_conf_ldap_print_acc_ddraw\b
+src/ddraw.cpp                  ^wave_1429_conf_ldap_print_acc_ddraw\b
+src/wldap32.cpp                ^wave_1429_conf_ldap_print_acc_ddraw\b
+tests/wave_1429_conf_ldap_print_acc_ddraw.c ^wave_1429_conf_ldap_print_acc_ddraw\b

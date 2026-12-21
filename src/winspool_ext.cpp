@@ -2540,9 +2540,18 @@ static WINAPI DWORD tt_PerfCollect(LPWSTR lpValueName, void **lppData, DWORD *lp
 }
 static WINAPI DWORD tt_PerfClose(void) { return ERR_SUCCESS_; }
 
+static bool xcv_name_eq(const WCHAR *a, const char16_t *b)
+{
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != (WCHAR)*b) return false;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
 static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbIn, BYTE *outData, DWORD cbOut, DWORD *pcbNeed, DWORD *pdwStatus, bool probe_status)
 {
-    if (!tt_ws_is_valid_handle(hXcv, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
     if (!pcbNeed || !tt_probe_write_range(pcbNeed, sizeof(DWORD), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
@@ -2550,24 +2559,28 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
     if (!dataName || !pdwStatus || (cbOut && !outData)) {
         tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE;
     }
-    if (!tt_probe_read_range(dataName, 2, &st) ||
+    size_t dn_len = 0;
+    if (!tt_safe_wcsnlen(dataName, 256, &dn_len) || dn_len >= 256 ||
         (probe_status && !tt_probe_write_range(pdwStatus, sizeof(DWORD), &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (cbIn && (!inData || !tt_probe_read_range(inData, cbIn, &st))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (cbOut && !tt_probe_write_range(outData, cbOut, &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-    *pcbNeed = 0;
-    *pdwStatus = ERR_SUCCESS_;
-    if (!*dataName) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
-    if (tt_ws_same_name(w_of(u"MonitorUI"), dataName)) {
+    /* Win11 localmon: "MonitorUI" is case-sensitive and ignores hXcv (NULL succeeds). */
+    if (xcv_name_eq(dataName, u"MonitorUI")) {
         static const char16_t ui[] = u"localui.dll";
         DWORD need = sizeof(ui);
         *pcbNeed = need;
         if (!outData || cbOut < need) { *pdwStatus = ERR_INSUFF_BUF_; return TRUE; }
         memcpy(outData, ui, need);
+        *pdwStatus = ERR_SUCCESS_;
         return TRUE;
     }
-    if (tt_ws_same_name(w_of(u"AddPort"), dataName)) {
+    if (!tt_ws_is_valid_handle(hXcv, nullptr, nullptr, nullptr)) return FALSE;
+    *pcbNeed = 0;
+    *pdwStatus = ERR_SUCCESS_;
+    if (!*dataName) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
+    if (xcv_name_eq(dataName, u"AddPort")) {
         if (!inData || cbIn < 2) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
         size_t maxc = cbIn / 2, len = 0;
         const WCHAR *ws = (const WCHAR *)inData;
@@ -2581,7 +2594,7 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         s.ports.push_back({ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false });
         return TRUE;
     }
-    if (tt_ws_same_name(w_of(u"DeletePort"), dataName)) {
+    if (xcv_name_eq(dataName, u"DeletePort")) {
         if (!inData || cbIn < 2) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
         size_t maxc = cbIn / 2, len = 0;
         const WCHAR *ws = (const WCHAR *)inData;
@@ -2597,15 +2610,16 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
                 return TRUE;
             }
         }
-        *pdwStatus = ERR_UNKNOWN_PORT_;
+        *pdwStatus = ERR_FILE_NOT_FOUND_;
         return TRUE;
     }
-    if (tt_ws_same_name(w_of(u"PortIsValid"), dataName)) {
-        if (!inData || cbIn < 2) { *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE; }
-        size_t maxc = cbIn / 2, len = 0;
-        const WCHAR *ws = (const WCHAR *)inData;
-        while (len < maxc && ws[len]) len++;
-        tt_wstr pname(ws, len);
+    if (xcv_name_eq(dataName, u"PortIsValid")) {
+        /* Win11 localmon ignores cbInputData for PortIsValid and reads pInputData as NUL-terminated WSTR. */
+        size_t len = 0;
+        if (!inData || !tt_safe_wcsnlen((const WCHAR *)inData, 32768, &len) || len >= 32768) {
+            *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE;
+        }
+        tt_wstr pname((const WCHAR *)inData, len);
         if (pname.empty()) { *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE; }
         tt_wstr low = lower_w(pname);
         bool known = (low == w_of(u"file:") || low == w_of(u"nul:") || low == w_of(u"portprompt:") ||
@@ -2795,22 +2809,52 @@ static WINAPI BOOL tt_SplInitializeWinSpoolDrv(void **table)
 namespace {
 struct local_port_handle {
     tt_wstr name;
-    FILE *f = nullptr;
+    bool is_file_port = false;
+    bool doc_started = false;
+    HANDLE hfile = INVALID_HANDLE_VALUE;
 };
 pthread_mutex_t lmon_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<local_port_handle *> lmon_handles;
+
+WINAPI BOOL lmon_enum_ports(LPWSTR srv, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
+{
+    /* Win11 localmon EnumPorts ignores pName (server name). */
+    (void)srv;
+    return enum_ports_impl(nullptr, lv, buf, cb, need, ret, true);
+}
 
 WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
 {
     NTSTATUS st = 0;
     size_t nlen = 0;
-    if (!name || !tt_safe_wcsnlen(name, 32768, &nlen) || nlen == 0 || nlen >= 32768 ||
-        !ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) {
+    if (!name || !ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
+    if (!tt_safe_wcsnlen(name, 32768, &nlen) || nlen >= 32768) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    if (nlen == 0) return FALSE;
+    tt_wstr pname(name, nlen);
+    bool known = false;
+    {
+        spooler_state &s = S();
+        tt::ScopedLock g(s.mu);
+        s.init_defaults_locked();
+        for (const auto &p : s.ports) {
+            if (tt_ws_same_name(p.name, pname.c_str())) { known = true; break; }
+        }
+    }
+    if (!known) {
+        for (const auto &pr : tt_printers()) {
+            if (!pr.port.empty() && tt_ws_same_name(pr.port, pname.c_str())) { known = true; break; }
+        }
+    }
+    /* Win11 localmon returns FALSE without modifying LastError for unknown ports. */
+    if (!known) return FALSE;
     local_port_handle *h = new (std::nothrow) local_port_handle();
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    h->name.assign(name, nlen);
+    h->name = std::move(pname);
+    h->is_file_port = tt_ws_same_name(h->name, (const WCHAR *)u"FILE:");
     { tt::ScopedLock g(lmon_mu); lmon_handles.insert(h); }
     *ph = (HANDLE)h;
     return TRUE;
@@ -2822,9 +2866,52 @@ WINAPI BOOL lmon_open_port_ex(LPWSTR port, LPWSTR prn, HANDLE *ph, void *mon)
 }
 WINAPI BOOL lmon_start_doc_port(HANDLE hp, LPWSTR prn, DWORD job_id, DWORD level, BYTE *di)
 {
-    (void)prn; (void)job_id; (void)level; (void)di;
-    tt::ScopedLock g(lmon_mu);
-    if (!lmon_handles.count((local_port_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    (void)prn; (void)job_id;
+    bool is_file = false;
+    {
+        tt::ScopedLock g(lmon_mu);
+        auto *h = (local_port_handle *)hp;
+        if (!lmon_handles.count(h)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        if (h->doc_started) return TRUE;
+        is_file = h->is_file_port;
+        if (!is_file) { h->doc_started = true; return TRUE; }
+    }
+    struct doc_info_1w_ { const WCHAR *pDocName; const WCHAR *pOutputFile; const WCHAR *pDatatype; };
+    NTSTATUS st = 0;
+    if (level != 1 || !di || !tt_probe_read_range(di, sizeof(doc_info_1w_), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    doc_info_1w_ info = {};
+    memcpy(&info, di, sizeof(info));
+    size_t olen = 0;
+    if (!info.pOutputFile || !tt_safe_wcsnlen(info.pOutputFile, 32768, &olen) || olen == 0 || olen >= 32768) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    tt_wstr out_path(info.pOutputFile, olen);
+    UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+    if (!CreateFileW_) { tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE; }
+    HANDLE hf = CreateFileW_(out_path.c_str(), 0x40000000u /* GENERIC_WRITE */,
+                             3 /* FILE_SHARE_READ | FILE_SHARE_WRITE */,
+                             nullptr, 2 /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return FALSE;
+    bool close_extra = false;
+    bool ok = true;
+    {
+        tt::ScopedLock g(lmon_mu);
+        auto *h = (local_port_handle *)hp;
+        if (!lmon_handles.count(h)) {
+            close_extra = true;
+            ok = false;
+        } else if (h->doc_started) {
+            close_extra = true;
+        } else {
+            h->hfile = hf;
+            h->doc_started = true;
+        }
+    }
+    if (close_extra && CloseHandle_) CloseHandle_(hf);
+    if (!ok) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     return TRUE;
 }
 WINAPI BOOL lmon_write_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *written)
@@ -2832,8 +2919,24 @@ WINAPI BOOL lmon_write_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *written)
     NTSTATUS st = 0;
     if (written && !tt_probe_write_range(written, sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (cb && (!buf || !tt_probe_read_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    tt::ScopedLock g(lmon_mu);
-    if (!lmon_handles.count((local_port_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    bool is_file = false;
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    {
+        tt::ScopedLock g(lmon_mu);
+        auto *h = (local_port_handle *)hp;
+        if (!lmon_handles.count(h)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        is_file = h->is_file_port;
+        hf = h->hfile;
+    }
+    if (is_file) {
+        if (hf == INVALID_HANDLE_VALUE) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        UI("kernel32", WriteFile, BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *));
+        if (!WriteFile_) { tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE; }
+        DWORD w = 0;
+        BOOL ok = WriteFile_(hf, buf, cb, &w, nullptr);
+        if (written) *written = w;
+        return ok;
+    }
     if (written) *written = cb;
     return TRUE;
 }
@@ -2849,18 +2952,38 @@ WINAPI BOOL lmon_read_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *read_out)
 }
 WINAPI BOOL lmon_end_doc_port(HANDLE hp)
 {
-    tt::ScopedLock g(lmon_mu);
-    if (!lmon_handles.count((local_port_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    {
+        tt::ScopedLock g(lmon_mu);
+        auto *h = (local_port_handle *)hp;
+        if (!lmon_handles.count(h)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        hf = h->hfile;
+        h->hfile = INVALID_HANDLE_VALUE;
+        h->doc_started = false;
+    }
+    if (hf != INVALID_HANDLE_VALUE) {
+        UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+        if (CloseHandle_) CloseHandle_(hf);
+    }
     return TRUE;
 }
 WINAPI BOOL lmon_close_port(HANDLE hp)
 {
-    tt::ScopedLock g(lmon_mu);
-    auto it = lmon_handles.find((local_port_handle *)hp);
-    if (it == lmon_handles.end()) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    local_port_handle *h = *it;
-    lmon_handles.erase(it);
-    if (h->f) fclose(h->f);
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    local_port_handle *h = nullptr;
+    {
+        tt::ScopedLock g(lmon_mu);
+        auto it = lmon_handles.find((local_port_handle *)hp);
+        if (it == lmon_handles.end()) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        h = *it;
+        lmon_handles.erase(it);
+        hf = h->hfile;
+        h->hfile = INVALID_HANDLE_VALUE;
+    }
+    if (hf != INVALID_HANDLE_VALUE) {
+        UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+        if (CloseHandle_) CloseHandle_(hf);
+    }
     delete h;
     return TRUE;
 }
@@ -2905,7 +3028,7 @@ struct monitor_ex_t {
 static monitor_ex_t g_local_mon = {
     sizeof(monitor_vtbl),
     {
-        (void *)tt_EnumPortsW, (void *)lmon_open_port, (void *)lmon_open_port_ex, (void *)lmon_start_doc_port,
+        (void *)lmon_enum_ports, (void *)lmon_open_port, (void *)lmon_open_port_ex, (void *)lmon_start_doc_port,
         (void *)lmon_write_port, (void *)lmon_read_port, (void *)lmon_end_doc_port, (void *)lmon_close_port,
         (void *)tt_AddPortW, (void *)tt_AddPortExW, (void *)tt_ConfigurePortW, (void *)tt_DeletePortW,
         (void *)lmon_get_prn_data, (void *)lmon_set_timeouts, (void *)lmon_xcv_open, (void *)lmon_xcv_data,

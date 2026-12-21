@@ -4252,6 +4252,7 @@ TT_GUID(IID_IAccessible_acc, 0x618736E0, 0x3C3D, 0x11CF, 0x81, 0x0C, 0x00, 0xAA,
 TT_GUID(IID_IOleWindow_acc, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IServiceProvider_acc, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
 TT_GUID(IIS_IsOleaccProxy_acc, 0x902697FA, 0x80E4, 0x4560, 0x80, 0x2A, 0xA1, 0x3F, 0x22, 0xA6, 0x47, 0x09);
+TT_GUID(SID_AccFromDAWrapper_acc, 0x33F139EE, 0xE509, 0x47F7, 0xBF, 0x39, 0x83, 0x76, 0x44, 0xF7, 0x45, 0x76);
 
 constexpr HRESULT DISP_E_MEMBERNOTFOUND_ = (HRESULT)0x80020003;
 constexpr LONG OBJID_WINDOW_ = 0;
@@ -4260,6 +4261,8 @@ constexpr LONG OBJID_MENU_ = (LONG)0xFFFFFFFD;
 constexpr LONG OBJID_CLIENT_ = (LONG)0xFFFFFFFC;
 constexpr LONG OBJID_VSCROLL_ = (LONG)0xFFFFFFFB;
 constexpr LONG OBJID_HSCROLL_ = (LONG)0xFFFFFFFA;
+constexpr LONG OBJID_CURSOR_ = (LONG)0xFFFFFFF7;
+constexpr LONG OBJID_QUERYCLASSNAMEIDX_ = (LONG)0xFFFFFFF4;
 constexpr LONG CHILDID_SELF_ = 0;
 
 struct AccTextEntry { const char *a; const char16_t *w; };
@@ -4457,25 +4460,55 @@ std::vector<HWND> acc_direct_children(HWND parent)
     return out;
 }
 
-bool acc_is_accel_control(HWND hwnd)
+bool acc_class_name_ieq(const WCHAR *cls, int n, const char *lit)
+{
+    size_t i = 0;
+    for (; lit[i] && i < (size_t)n; i++) {
+        WCHAR c = cls[i];
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
+        if (c != (WCHAR)(unsigned char)lit[i]) return false;
+    }
+    return lit[i] == 0 && i == (size_t)n;
+}
+
+int acc_get_class_name(HWND hwnd, WCHAR *cls, int cap)
 {
     typedef int (WINAPI *gcn_t)(HWND, WCHAR *, int);
     static void *slot_;
     auto pGcn = (gcn_t)tt_cached_builtin(&slot_, "user32", "GetClassNameW");
-    if (!pGcn || !hwnd) return false;
+    return (pGcn && hwnd) ? pGcn(hwnd, cls, cap) : 0;
+}
+
+bool acc_is_class(HWND hwnd, const char *lit)
+{
     WCHAR cls[64] = {};
-    int n = pGcn(hwnd, cls, 64);
-    if (n <= 0) return false;
-    auto ieq_ascii = [&](const char *lit) {
-        size_t i = 0;
-        for (; lit[i] && i < (size_t)n; i++) {
-            WCHAR c = cls[i];
-            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
-            if (c != (WCHAR)(unsigned char)lit[i]) return false;
-        }
-        return lit[i] == 0 && i == (size_t)n;
-    };
-    return ieq_ascii("static") || ieq_ascii("button");
+    int n = acc_get_class_name(hwnd, cls, 64);
+    return n > 0 && acc_class_name_ieq(cls, n, lit);
+}
+
+bool acc_is_accel_control(HWND hwnd)
+{
+    WCHAR cls[64] = {};
+    int n = acc_get_class_name(hwnd, cls, 64);
+    return n > 0 && (acc_class_name_ieq(cls, n, "static") || acc_class_name_ieq(cls, n, "button"));
+}
+
+/* Walk GW_HWNDPREV siblings for a preceding STATIC label (Win11 MSAA Edit label association). */
+HWND acc_find_preceding_label(HWND hwnd, bool require_visible)
+{
+    typedef HWND (WINAPI *gw_t)(HWND, UINT);
+    typedef LONG (WINAPI *gwl_t)(HWND, int);
+    static void *s1_, *s2_;
+    auto pGw = (gw_t)tt_cached_builtin(&s1_, "user32", "GetWindow");
+    auto pGwl = (gwl_t)tt_cached_builtin(&s2_, "user32", "GetWindowLongW");
+    if (!pGw || !hwnd) return nullptr;
+    for (HWND cur = pGw(hwnd, 3 /* GW_HWNDPREV */); cur; cur = pGw(cur, 3 /* GW_HWNDPREV */)) {
+        if (!acc_is_class(cur, "static")) continue;
+        if (require_visible && pGwl && !(pGwl(cur, -16 /* GWL_STYLE */) & 0x10000000 /* WS_VISIBLE */))
+            continue;
+        return cur;
+    }
+    return nullptr;
 }
 
 void acc_parse_accel(const WCHAR *src, int len, std::vector<WCHAR> *stripped, WCHAR *accel_out)
@@ -4617,10 +4650,12 @@ public:
         *ppdispParent = p;
         return S_OK;
     }
+    bool is_edit_client() const { return objid_ == OBJID_CLIENT_ && acc_is_class(hwnd_, "edit"); }
+
     HRESULT WINAPI get_accChildCount(LONG *pcountChildren) override
     {
         if (!pcountChildren || !tt_mem_writable(pcountChildren, sizeof(LONG))) return E_POINTER;
-        if (!acc_valid_hwnd(hwnd_)) { *pcountChildren = 0; return E_FAIL; }
+        if (!acc_valid_hwnd(hwnd_)) { *pcountChildren = 0; return S_OK; }
         /* the frame object: system menu, title bar, menu bar, client, both scroll bars, size grip (Win11) */
         if (objid_ == OBJID_WINDOW_) { *pcountChildren = 7; return S_OK; }
         *pcountChildren = (LONG)acc_direct_children(hwnd_).size();
@@ -4638,19 +4673,26 @@ public:
         if (!pszName || !tt_mem_writable(pszName, sizeof(void *))) return E_POINTER;
         *pszName = nullptr;
         if (!is_self(varID)) return E_INVALIDARG_;
-        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
+        if (!acc_valid_hwnd(hwnd_)) return E_INVALIDARG_;
+        HWND src = hwnd_;
+        bool strip_accel = acc_is_accel_control(hwnd_);
+        if (is_edit_client()) {
+            src = acc_find_preceding_label(hwnd_, false);
+            if (!src) return S_FALSE;
+            strip_accel = true;
+        }
         typedef int (WINAPI *gwtl_t)(HWND);
         typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
         static void *s1_, *s2_;
         auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
         auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(hwnd_) : 0;
+        int len = pLen ? pLen(src) : 0;
         if (len <= 0) return S_FALSE;
         std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
+        int got = pTxt ? pTxt(src, buf.data(), len + 1) : 0;
         if (got <= 0) return S_FALSE;
         if (got > len) got = len;
-        if (acc_is_accel_control(hwnd_)) {
+        if (strip_accel) {
             std::vector<WCHAR> stripped;
             acc_parse_accel(buf.data(), got, &stripped, nullptr);
             *pszName = acc_alloc_bstr(stripped.data(), (UINT)stripped.size());
@@ -4663,7 +4705,30 @@ public:
     {
         if (!pszValue) return E_POINTER;
         *pszValue = nullptr;
-        return is_self(varID) ? S_FALSE : E_INVALIDARG_;
+        if (!is_self(varID)) return E_INVALIDARG_;
+        if (!is_edit_client() || !acc_valid_hwnd(hwnd_)) return S_FALSE;
+        typedef LONG (WINAPI *gwl_t)(HWND, int);
+        static void *s0_;
+        auto pGwl = (gwl_t)tt_cached_builtin(&s0_, "user32", "GetWindowLongW");
+        if (pGwl && (pGwl(hwnd_, -16 /* GWL_STYLE */) & 0x0020 /* ES_PASSWORD */))
+            return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
+        typedef int (WINAPI *gwtl_t)(HWND);
+        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
+        static void *s1_, *s2_;
+        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
+        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
+        int len = pLen ? pLen(hwnd_) : 0;
+        if (len <= 0) {
+            static const WCHAR empty_w[1] = { 0 };
+            *pszValue = acc_alloc_bstr(empty_w, 0);
+            return *pszValue ? S_OK : E_OUTOFMEMORY;
+        }
+        std::vector<WCHAR> buf((size_t)len + 1, 0);
+        int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
+        if (got < 0) got = 0;
+        if (got > len) got = len;
+        *pszValue = acc_alloc_bstr(buf.data(), (UINT)got);
+        return *pszValue ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_accDescription(AccVar_ varID, WCHAR **pszDescription) override
     {
@@ -4678,10 +4743,13 @@ public:
         if (!is_self(varID)) { memcpy(pvarRole, &v, sizeof v); return E_INVALIDARG_; }
         v.vt = VT_I4;
         switch (objid_) {
-        case OBJID_CLIENT_: v.lVal = 10 /* ROLE_SYSTEM_CLIENT */; break;
+        case OBJID_CLIENT_:
+            v.lVal = is_edit_client() ? 42 /* ROLE_SYSTEM_TEXT */ : 10 /* ROLE_SYSTEM_CLIENT */;
+            break;
         case OBJID_TITLEBAR_: v.lVal = 1 /* ROLE_SYSTEM_TITLEBAR */; break;
         case OBJID_MENU_: v.lVal = 2 /* ROLE_SYSTEM_MENUBAR */; break;
         case OBJID_VSCROLL_: case OBJID_HSCROLL_: v.lVal = 3 /* ROLE_SYSTEM_SCROLLBAR */; break;
+        case OBJID_CURSOR_: v.lVal = 6 /* ROLE_SYSTEM_CURSOR */; break;
         default: v.lVal = 9 /* ROLE_SYSTEM_WINDOW */; break;
         }
         memcpy(pvarRole, &v, sizeof v);
@@ -4692,20 +4760,27 @@ public:
         if (!pvarState) return E_POINTER;
         AccVar_ v = {};
         if (!is_self(varID)) { memcpy(pvarState, &v, sizeof v); return E_INVALIDARG_; }
-        if (!acc_valid_hwnd(hwnd_)) { memcpy(pvarState, &v, sizeof v); return E_FAIL; }
+        if (!acc_valid_hwnd(hwnd_)) {
+            v.vt = VT_I4;
+            v.lVal = 0x00008000 /* STATE_SYSTEM_INVISIBLE */;
+            memcpy(pvarState, &v, sizeof v);
+            return S_OK;
+        }
         typedef BOOL (WINAPI *b_h_t)(HWND);
-        static void *s1_, *s2_;
-        auto pVis = (b_h_t)tt_cached_builtin(&s1_, "user32", "IsWindowVisible");
+        typedef LONG (WINAPI *gwl_t)(HWND, int);
+        static void *s2_, *s3_;
         auto pEn = (b_h_t)tt_cached_builtin(&s2_, "user32", "IsWindowEnabled");
+        auto pStyle = (gwl_t)tt_cached_builtin(&s3_, "user32", "GetWindowLongW");
+        DWORD ws = pStyle ? (DWORD)pStyle(hwnd_, -16 /* GWL_STYLE */) : 0;
         LONG st = 0x00100000 /* STATE_SYSTEM_FOCUSABLE */;
-        if (pVis && !pVis(hwnd_)) st |= 0x00008000 /* STATE_SYSTEM_INVISIBLE */;
+        /* Win11 oleacc checks the window's own WS_VISIBLE style bit for STATE_SYSTEM_INVISIBLE. */
+        if (!(ws & 0x10000000u /* WS_VISIBLE */)) st |= 0x00008000 /* STATE_SYSTEM_INVISIBLE */;
         if (pEn && !pEn(hwnd_)) st |= 0x00000001 /* STATE_SYSTEM_UNAVAILABLE */;
         if (tt_user_focus_window() == hwnd_) st |= 0x00000004 /* STATE_SYSTEM_FOCUSED */;
-        if (objid_ == OBJID_WINDOW_) {   /* the frame of a window that is not maximized: its border and caption */
-            typedef LONG (WINAPI *gwl_t)(HWND, int);
-            static void *s3_;
-            auto pStyle = (gwl_t)tt_cached_builtin(&s3_, "user32", "GetWindowLongW");
-            DWORD ws = pStyle ? (DWORD)pStyle(hwnd_, -16 /* GWL_STYLE */) : 0;
+        if (is_edit_client()) {
+            if (ws & 0x0800u /* ES_READONLY */) st |= 0x00000040 /* STATE_SYSTEM_READONLY */;
+            if (ws & 0x0020u /* ES_PASSWORD */) st |= 0x20000000 /* STATE_SYSTEM_PROTECTED */;
+        } else if (objid_ == OBJID_WINDOW_) {   /* the frame of a window that is not maximized: its border and caption */
             if (!(ws & 0x01000000 /* WS_MAXIMIZE */)) {
                 if (ws & 0x00040000 /* WS_THICKFRAME */) st |= 0x00020000 /* STATE_SYSTEM_SIZEABLE */;
                 if ((ws & 0x00C00000) == 0x00C00000 /* WS_CAPTION */) st |= 0x00040000 /* STATE_SYSTEM_MOVEABLE */;
@@ -4734,16 +4809,22 @@ public:
         *pszKeyboardShortcut = nullptr;
         if (!is_self(varID)) return E_INVALIDARG_;
         if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
-        if (!acc_is_accel_control(hwnd_)) return S_FALSE;
+        HWND src = hwnd_;
+        if (is_edit_client()) {
+            src = acc_find_preceding_label(hwnd_, true);
+            if (!src) return S_FALSE;
+        } else if (!acc_is_accel_control(hwnd_)) {
+            return S_FALSE;
+        }
         typedef int (WINAPI *gwtl_t)(HWND);
         typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
         static void *s1_, *s2_;
         auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
         auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
-        int len = pLen ? pLen(hwnd_) : 0;
+        int len = pLen ? pLen(src) : 0;
         if (len <= 0) return S_FALSE;
         std::vector<WCHAR> buf((size_t)len + 1, 0);
-        int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
+        int got = pTxt ? pTxt(src, buf.data(), len + 1) : 0;
         if (got <= 0) return S_FALSE;
         if (got > len) got = len;
         WCHAR accel = 0;
@@ -4801,7 +4882,7 @@ public:
         if (!pxLeft || !pyTop || !pcxWidth || !pcyHeight) return E_POINTER;
         *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
         if (!is_self(varID)) return E_INVALIDARG_;
-        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
+        if (!acc_valid_hwnd(hwnd_)) return S_OK;
         if (objid_ == OBJID_CLIENT_) {
             typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
             typedef BOOL (WINAPI *cts_t)(HWND, POINT *);
@@ -4840,10 +4921,32 @@ public:
     {
         if (!pvarID) return E_POINTER;
         AccVar_ v = {};
-        if (!acc_valid_hwnd(hwnd_)) { memcpy(pvarID, &v, sizeof v); return E_FAIL; }
+        if (!acc_valid_hwnd(hwnd_)) {
+            v.vt = VT_I4;
+            v.lVal = CHILDID_SELF_;
+            memcpy(pvarID, &v, sizeof v);
+            return S_OK;
+        }
         typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
-        static void *slot_;
+        typedef BOOL (WINAPI *vis_t)(HWND);
+        static void *slot_, *s_vis_;
         auto pGwr = (gwr_t)tt_cached_builtin(&slot_, "user32", "GetWindowRect");
+        auto pVis = (vis_t)tt_cached_builtin(&s_vis_, "user32", "IsWindowVisible");
+        if (objid_ == OBJID_CLIENT_ && pVis && pVis(hwnd_) && pGwr) {
+            std::vector<HWND> kids = acc_direct_children(hwnd_);
+            for (HWND c : kids) {
+                RECT crc = {};
+                if (pVis(c) && pGwr(c, &crc) && xLeft >= crc.left && xLeft < crc.right && yTop >= crc.top && yTop < crc.bottom) {
+                    void *disp = nullptr;
+                    if (tt_AccessibleObjectFromWindow(c, (DWORD)OBJID_WINDOW_, &IID_IDispatch_acc, &disp) == S_OK && disp) {
+                        v.vt = VT_DISPATCH;
+                        v.pdispVal = disp;
+                        memcpy(pvarID, &v, sizeof v);
+                        return S_OK;
+                    }
+                }
+            }
+        }
         RECT rc = {};
         if (pGwr && pGwr(hwnd_, &rc) && xLeft >= rc.left && xLeft < rc.right && yTop >= rc.top && yTop < rc.bottom) {
             v.vt = VT_I4;
@@ -4856,8 +4959,113 @@ public:
     }
     HRESULT WINAPI accDoDefaultAction(AccVar_ varID) override { return is_self(varID) ? S_FALSE : E_INVALIDARG_; }   /* none to do */
     HRESULT WINAPI put_accName(AccVar_, WCHAR *) override { return E_NOTIMPL_; }
-    HRESULT WINAPI put_accValue(AccVar_, WCHAR *) override { return E_NOTIMPL_; }
+    HRESULT WINAPI put_accValue(AccVar_ varID, WCHAR *szValue) override
+    {
+        if (!is_edit_client()) return E_NOTIMPL_;
+        if (!is_self(varID)) return E_INVALIDARG_;
+        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
+        typedef BOOL (WINAPI *swt_t)(HWND, const WCHAR *);
+        static void *slot_;
+        auto pSwt = (swt_t)tt_cached_builtin(&slot_, "user32", "SetWindowTextW");
+        if (!pSwt) return E_FAIL;
+        static const WCHAR empty_w[1] = { 0 };
+        return pSwt(hwnd_, szValue ? szValue : empty_w) ? S_OK : E_FAIL;
+    }
 };
+
+/* Dynamic Annotation IAccessible wrapper (Win11 AccessibleObjectFromEvent wraps returned IAccessible
+ * and exposes SID_AccFromDAWrapper on IServiceProvider to unwrap the inner IAccessible). */
+class AccDAWrapper;
+struct AccDAServiceProviderTearOff final : IServiceProvider_acc {
+    AccDAWrapper *owner;
+    explicit AccDAServiceProviderTearOff(AccDAWrapper *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) override;
+};
+
+class AccDAWrapper final : public IAccessible_acc {
+    LONG refs_ = 1;
+    IAccessible_acc *inner_;
+    AccDAServiceProviderTearOff svc_prov_{ this };
+public:
+    explicit AccDAWrapper(IAccessible_acc *inner) : inner_(inner) { if (inner_) inner_->AddRef(); }
+    ~AccDAWrapper() { if (inner_) inner_->Release(); }
+    IAccessible_acc *inner() const { return inner_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_INVALIDARG_;
+        GUID g = *piid;
+        if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc) {
+            *out = static_cast<IAccessible_acc *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (g == IID_IServiceProvider_acc) {
+            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
+            AddRef();
+            return S_OK;
+        }
+        return inner_ ? inner_->QueryInterface(g, out) : E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override { return inner_->GetTypeInfoCount(pctinfo); }
+    HRESULT WINAPI GetTypeInfo(UINT i, DWORD l, void **p) override { return inner_->GetTypeInfo(i, l, p); }
+    HRESULT WINAPI GetIDsOfNames(const GUID *r, WCHAR **n, UINT c, DWORD l, LONG *d) override { return inner_->GetIDsOfNames(r, n, c, l, d); }
+    HRESULT WINAPI Invoke(LONG d, const GUID *r, DWORD l, WORD f, void *dp, AccVar_ *vr, void *ei, UINT *ae) override { return inner_->Invoke(d, r, l, f, dp, vr, ei, ae); }
+    HRESULT WINAPI get_accParent(IDispatch_acc **p) override { return inner_->get_accParent(p); }
+    HRESULT WINAPI get_accChildCount(LONG *p) override { return inner_->get_accChildCount(p); }
+    HRESULT WINAPI get_accChild(AccVar_ v, IDispatch_acc **p) override { return inner_->get_accChild(v, p); }
+    HRESULT WINAPI get_accName(AccVar_ v, WCHAR **p) override
+    {
+        /* Win11 DA wrapper queries parent to compute the annotation key before delegating. */
+        IDispatch_acc *par = nullptr;
+        if (inner_->get_accParent(&par) == S_OK && par) par->Release();
+        return inner_->get_accName(v, p);
+    }
+    HRESULT WINAPI get_accValue(AccVar_ v, WCHAR **p) override { return inner_->get_accValue(v, p); }
+    HRESULT WINAPI get_accDescription(AccVar_ v, WCHAR **p) override { return inner_->get_accDescription(v, p); }
+    HRESULT WINAPI get_accRole(AccVar_ v, AccVar_ *p) override { return inner_->get_accRole(v, p); }
+    HRESULT WINAPI get_accState(AccVar_ v, AccVar_ *p) override { return inner_->get_accState(v, p); }
+    HRESULT WINAPI get_accHelp(AccVar_ v, WCHAR **p) override { return inner_->get_accHelp(v, p); }
+    HRESULT WINAPI get_accHelpTopic(WCHAR **f, AccVar_ v, LONG *t) override { return inner_->get_accHelpTopic(f, v, t); }
+    HRESULT WINAPI get_accKeyboardShortcut(AccVar_ v, WCHAR **p) override { return inner_->get_accKeyboardShortcut(v, p); }
+    HRESULT WINAPI get_accFocus(AccVar_ *p) override { return inner_->get_accFocus(p); }
+    HRESULT WINAPI get_accSelection(AccVar_ *p) override { return inner_->get_accSelection(p); }
+    HRESULT WINAPI get_accDefaultAction(AccVar_ v, WCHAR **p) override { return inner_->get_accDefaultAction(v, p); }
+    HRESULT WINAPI accSelect(LONG f, AccVar_ v) override { return inner_->accSelect(f, v); }
+    HRESULT WINAPI accLocation(LONG *x, LONG *y, LONG *w, LONG *h, AccVar_ v) override { return inner_->accLocation(x, y, w, h, v); }
+    HRESULT WINAPI accNavigate(LONG d, AccVar_ v, AccVar_ *e) override { return inner_->accNavigate(d, v, e); }
+    HRESULT WINAPI accHitTest(LONG x, LONG y, AccVar_ *p) override { return inner_->accHitTest(x, y, p); }
+    HRESULT WINAPI accDoDefaultAction(AccVar_ v) override { return inner_->accDoDefaultAction(v); }
+    HRESULT WINAPI put_accName(AccVar_ v, WCHAR *s) override { return inner_->put_accName(v, s); }
+    HRESULT WINAPI put_accValue(AccVar_ v, WCHAR *s) override { return inner_->put_accValue(v, s); }
+};
+
+HRESULT WINAPI AccDAServiceProviderTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+ULONG WINAPI AccDAServiceProviderTearOff::AddRef() { return owner->AddRef(); }
+ULONG WINAPI AccDAServiceProviderTearOff::Release() { return owner->Release(); }
+HRESULT WINAPI AccDAServiceProviderTearOff::QueryService(const GUID &guidService, const GUID &riid, void **ppvObject)
+{
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
+    *ppvObject = nullptr;
+    const GUID *psvc = tt_refiid_ptr(guidService), *piid = tt_refiid_ptr(riid);
+    if (!psvc || !piid || !tt_mem_readable(psvc, sizeof(GUID)) || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
+    if (*psvc == SID_AccFromDAWrapper_acc && owner->inner())
+        return owner->inner()->QueryInterface(*piid, ppvObject);
+    return E_INVALIDARG_;
+}
 
 HRESULT WINAPI AccOleWindowTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI AccOleWindowTearOff::AddRef() { return owner->AddRef(); }
@@ -5194,17 +5402,46 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     return hr;
 }
 
+static bool acc_class_needs_query_idx(HWND hwnd, LONG idObject)
+{
+    WCHAR cls[64] = {};
+    int n = acc_get_class_name(hwnd, cls, 64);
+    if (n <= 0) return true;
+    /* ListBox and #32768 have dedicated window + client handlers. */
+    if (acc_class_name_ieq(cls, n, "listbox") || acc_class_name_ieq(cls, n, "#32768")) return false;
+    if (idObject == OBJID_WINDOW_) return true;
+    if (idObject != OBJID_CLIENT_) return false;
+    static const char *const kStdClient[] = {
+        "button", "static", "edit", "combobox", "#32770", "#32769", "scrollbar",
+        "msctls_statusbar32", "toolbarwindow32", "msctls_progress32", "sysanimate32",
+        "systabcontrol32", "msctls_hotkey32", "sysheader32", "msctls_trackbar32",
+        "syslistview32", "msctls_updown32", "tooltips_class32", "systreeview32",
+        "sysdatetimepick32", "sysipaddress32"
+    };
+    for (const char *c : kStdClient) {
+        if (acc_class_name_ieq(cls, n, c)) return false;
+    }
+    return true;
+}
+
 static WINAPI HRESULT tt_CreateStdAccessibleObject(HWND hwnd, LONG idObject, const GUID *riid, void **ppvObject)
 {
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr))) {
+    bool is_null_cursor = (!hwnd && idObject == OBJID_CURSOR_);
+    if (!is_null_cursor && (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr)))) {
         if (idObject != 0) tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
     }
     /* the standard objects: OBJID_WINDOW (0) down to OBJID_CURSOR (-9); any other id has none */
-    if (idObject > OBJID_WINDOW_ || idObject < -9) return E_FAIL;
+    if (idObject > OBJID_WINDOW_ || idObject < OBJID_CURSOR_) return E_FAIL;
+    if (hwnd && acc_class_needs_query_idx(hwnd, idObject)) {
+        typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+        static void *slot_;
+        auto pSm = (sm_t)tt_cached_builtin(&slot_, "user32", "SendMessageW");
+        if (pSm) pSm(hwnd, 0x003Du /* WM_GETOBJECT */, 0, (LPARAM)OBJID_QUERYCLASSNAMEIDX_);
+    }
     GUID iid = {};
     memcpy(&iid, riid, sizeof iid);
     StdAccessible *acc = new (std::nothrow) StdAccessible(hwnd, idObject);
@@ -5219,6 +5456,8 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!hwnd && dwId == (DWORD)OBJID_CURSOR_)
+        return tt_CreateStdAccessibleObject(nullptr, OBJID_CURSOR_, riid, ppvObject);
     if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr))) {
         if (dwId != 0) tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
@@ -5245,7 +5484,6 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
     *ppacc = nullptr;
     AccVar_ empty = {};
     memcpy(pvarChild, &empty, sizeof empty);
-    if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr))) return E_INVALIDARG_;
 
     IAccessible_acc *acc = nullptr;
     HRESULT hr = tt_AccessibleObjectFromWindow(hwnd, dwId, &IID_IAccessible_acc, (void **)&acc);
@@ -5263,18 +5501,29 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
     cv.lVal = (LONG)dwChildId;
     IDispatch_acc *child = nullptr;
     hr = acc->get_accChild(cv, &child);
-    if (hr == S_OK && child) {
+    if (hr >= 0 && child) {
         IAccessible_acc *child_acc = nullptr;
-        hr = child->QueryInterface(IID_IAccessible_acc, (void **)&child_acc);
+        HRESULT qhr = child->QueryInterface(IID_IAccessible_acc, (void **)&child_acc);
         child->Release();
         acc->Release();
-        if (hr < 0 || !child_acc) return hr < 0 ? hr : E_NOINTERFACE;
-        *ppacc = child_acc;
+        if (qhr < 0 || !child_acc) return qhr < 0 ? qhr : E_NOINTERFACE;
+        if (hr == S_OK) {
+            AccDAWrapper *wrap = new (std::nothrow) AccDAWrapper(child_acc);
+            child_acc->Release();
+            if (!wrap) return E_OUTOFMEMORY;
+            *ppacc = wrap;
+        } else {
+            /* Win11 returns the child directly without DA wrapper when get_accChild returned S_FALSE. */
+            *ppacc = child_acc;
+        }
         AccVar_ v = {}; v.vt = VT_I4; v.lVal = CHILDID_SELF_;
         memcpy(pvarChild, &v, sizeof v);
         return S_OK;
     }
-    *ppacc = acc;
+    AccDAWrapper *wrap = new (std::nothrow) AccDAWrapper(acc);
+    acc->Release();
+    if (!wrap) return E_OUTOFMEMORY;
+    *ppacc = wrap;
     AccVar_ v = {}; v.vt = VT_I4; v.lVal = (LONG)dwChildId;
     memcpy(pvarChild, &v, sizeof v);
     return S_OK;
@@ -5337,18 +5586,21 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
 
 static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG iChildStart, LONG cChildren, AccVar_ *rgvarChildren, LONG *pcObtained)
 {
-    if (!paccContainer || !pcObtained || (!rgvarChildren && cChildren > 0) || iChildStart < 0 || cChildren < 0) {
+    if (!paccContainer || !pcObtained || !rgvarChildren || iChildStart < 0 || cChildren < 0) {
         tt_set_last_error(ERROR_SUCCESS);
         return E_INVALIDARG_;
     }
     *pcObtained = 0;
-    if (cChildren == 0) return S_OK;
     AccVar_ empty = {};
     for (LONG i = 0; i < cChildren; i++) memcpy(&rgvarChildren[i], &empty, sizeof empty);
 
     /* Prefer IEnumVARIANT when the IAccessible container exposes it (Chromium/WinForms/MSAA). */
     IEnumVARIANT_acc *ev = nullptr;
     if (paccContainer->QueryInterface(IID_IEnumVARIANT_acc, (void **)&ev) == S_OK && ev) {
+        if (cChildren == 0) {
+            ev->Release();
+            return S_OK;
+        }
         HRESULT hr = ev->Reset();
         if (hr >= 0 && iChildStart > 0) hr = ev->Skip((ULONG)iChildStart);
         if (hr == S_OK) {
@@ -5366,6 +5618,7 @@ static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG
     LONG total = 0;
     HRESULT hr = paccContainer->get_accChildCount(&total);
     if (hr < 0) return hr;
+    if (cChildren == 0) return S_OK;
     if (total <= iChildStart) return S_FALSE;
     LONG n = (total - iChildStart < cChildren) ? (total - iChildStart) : cChildren;
     for (LONG i = 0; i < n; i++) {
@@ -5392,19 +5645,40 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
     for (int depth = 0; depth < 64; depth++) {
         IOleWindow_acc *ow = nullptr;
         if (cur->QueryInterface(IID_IOleWindow_acc, (void **)&ow) == S_OK && ow) {
-            HRESULT hr = ow->GetWindow(phwnd);
+            HWND h = nullptr;
+            HRESULT hr = ow->GetWindow(&h);
             ow->Release();
-            cur->Release();
-            return hr;
+            if (hr == S_OK && h) {
+                *phwnd = h;
+                cur->Release();
+                return S_OK;
+            }
+        }
+        AccVar_ start = {};
+        start.vt = VT_I4;
+        start.lVal = CHILDID_SELF_;
+        AccVar_ end = {};
+        if (cur->accNavigate(10 /* NAVDIR_INTERNAL_HWND */, start, &end) == S_OK) {
+            if (end.vt == VT_I4 && end.lVal != 0) {
+                *phwnd = (HWND)(intptr_t)(int32_t)end.lVal;
+                acc_var_clear(&end);
+                cur->Release();
+                return S_OK;
+            }
+            acc_var_clear(&end);
         }
         IDispatch_acc *parent_disp = nullptr;
         HRESULT hr = cur->get_accParent(&parent_disp);
         cur->Release();
-        if (hr != S_OK || !parent_disp) return E_FAIL;
+        if (hr != S_OK || !parent_disp) {
+            if (parent_disp) parent_disp->Release();
+            *phwnd = nullptr;
+            return (hr == S_OK) ? S_FALSE : hr;
+        }
         cur = nullptr;
         hr = parent_disp->QueryInterface(IID_IAccessible_acc, (void **)&cur);
         parent_disp->Release();
-        if (hr < 0 || !cur) return E_FAIL;
+        if (hr < 0 || !cur) return hr < 0 ? hr : E_FAIL;
     }
     cur->Release();
     return E_FAIL;

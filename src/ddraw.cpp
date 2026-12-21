@@ -344,7 +344,12 @@ enum : DWORD {
     DDSCAPS_SYSTEMMEMORY = 0x800, DDSCAPS_TEXTURE = 0x1000, DDSCAPS_3DDEVICE = 0x2000, DDSCAPS_VIDEOMEMORY = 0x4000,
     DDSCAPS_VISIBLE = 0x8000, DDSCAPS_WRITEONLY = 0x10000, DDSCAPS_ZBUFFER = 0x20000, DDSCAPS_OWNDC = 0x40000,
     DDSCAPS_MIPMAP = 0x400000, DDSCAPS_ALLOCONLOAD = 0x04000000, DDSCAPS_LOCALVIDMEM = 0x10000000, DDSCAPS_NONLOCALVIDMEM = 0x20000000,
-    DDSCAPS2_TEXTUREMANAGE = 0x10, DDSCAPS2_CUBEMAP = 0x200, DDSCAPS2_MIPMAPSUBLEVEL = 0x10000, DDSCAPS2_D3DTEXTUREMANAGE = 0x20000,
+    DDSCAPS2_TEXTUREMANAGE = 0x10, DDSCAPS2_CUBEMAP = 0x200,
+    DDSCAPS2_CUBEMAP_POSITIVEX = 0x400, DDSCAPS2_CUBEMAP_NEGATIVEX = 0x800,
+    DDSCAPS2_CUBEMAP_POSITIVEY = 0x1000, DDSCAPS2_CUBEMAP_NEGATIVEY = 0x2000,
+    DDSCAPS2_CUBEMAP_POSITIVEZ = 0x4000, DDSCAPS2_CUBEMAP_NEGATIVEZ = 0x8000,
+    DDSCAPS2_CUBEMAP_ALLFACES = 0xFC00,
+    DDSCAPS2_MIPMAPSUBLEVEL = 0x10000, DDSCAPS2_D3DTEXTUREMANAGE = 0x20000,
     DDPF_ALPHAPIXELS = 0x1, DDPF_ALPHA = 0x2, DDPF_FOURCC = 0x4, DDPF_PALETTEINDEXED4 = 0x8, DDPF_PALETTEINDEXED8 = 0x20, DDPF_RGB = 0x40, DDPF_ZBUFFER = 0x400,
     DDPF_LUMINANCE = 0x20000, DDPF_BUMPLUMINANCE = 0x40000, DDPF_BUMPDUDV = 0x80000,
     DDBLT_ASYNC = 0x200, DDBLT_COLORFILL = 0x400, DDBLT_DDFX = 0x800, DDBLT_KEYDEST = 0x2000, DDBLT_KEYDESTOVERRIDE = 0x4000,
@@ -2285,10 +2290,18 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     /* mipmaps (Windows, Wine's ddraw tests): a texture only; DDSCAPS_COMPLEX makes the chain, without it there is one
      * level and DDSD_MIPMAPCOUNT is refused; COMPLEX alone (no flip chain, mipmaps or cube map) is invalid */
     const bool mip = caps & DDSCAPS_MIPMAP;
-    /* cube maps: not here (no faces), as on Windows without the driver cap: DDERR_INVALIDCAPS */
-    if (ver >= 4 && (req.caps.dwCaps2 & DDSCAPS2_CUBEMAP)) return DDERR_INVALIDCAPS;
+    const bool cubemap = ver >= 4 && (caps2 & DDSCAPS2_CUBEMAP) != 0;
+    const DWORD cube_faces = cubemap ? (caps2 & DDSCAPS2_CUBEMAP_ALLFACES) : 0;
+    if (ver >= 4 && !cubemap && (caps2 & DDSCAPS2_CUBEMAP_ALLFACES)) return DDERR_INVALIDCAPS;
+    if (cubemap) {
+        /* Unmanaged cubemaps require HAL DDSCAPS2_CUBEMAP (refused with DDERR_INVALIDCAPS); managed DD7 cubemaps succeed. */
+        if (ver < 7 || !(caps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE)) ||
+            !(caps & DDSCAPS_TEXTURE) || !(caps & DDSCAPS_COMPLEX) || flip || primary)
+            return DDERR_INVALIDCAPS;
+        if (!cube_faces) return DDERR_INVALIDPARAMS;
+    }
     if (mip && (!(caps & DDSCAPS_TEXTURE) || flip || primary)) return DDERR_INVALIDCAPS;
-    if ((caps & DDSCAPS_COMPLEX) && !flip && !mip) return DDERR_INVALIDCAPS;
+    if ((caps & DDSCAPS_COMPLEX) && !flip && !mip && !cubemap) return DDERR_INVALIDCAPS;
     if (mip && (req.dwFlags & DDSD_MIPMAPCOUNT) && !(caps & DDSCAPS_COMPLEX)) return DDERR_INVALIDCAPS;
     if (mip && (req.dwFlags & DDSD_MIPMAPCOUNT) && !req.dwMipMapCount) return DDERR_INVALIDPARAMS;
     DWORD w, h;
@@ -2330,7 +2343,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     if ((f.kind == K_PAL8 || f.kind == K_PAL4) && primary) caps |= DDSCAPS_PALETTE;
     bool use_client = (req.dwFlags & DDSD_LPSURFACE) != 0;
     if (use_client) {
-        if ((caps & DDSCAPS_VIDEOMEMORY) || primary || flip || mip) return DDERR_INVALIDCAPS;
+        if ((caps & DDSCAPS_VIDEOMEMORY) || primary || flip || mip || cubemap) return DDERR_INVALIDCAPS;
         if (ver < 4) return DDERR_INVALIDPARAMS;
         if (!(req.dwFlags & DDSD_PITCH) || !req.lpSurface) return DDERR_INVALIDPARAMS;
         if (req.lPitch < fmt_pitch(f, w) || (req.lPitch & 3) || (uint64_t)req.lPitch * fmt_rows(f, h) > 0x7FFFFFFFull) return DDERR_INVALIDPARAMS;
@@ -2346,65 +2359,97 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         if (levels > most) return DDERR_INVALIDPARAMS;
     }
 
+    std::vector<DWORD> face_bits;
+    if (cubemap) {
+        static const DWORD kCubeFaces[6] = {
+            DDSCAPS2_CUBEMAP_POSITIVEX, DDSCAPS2_CUBEMAP_NEGATIVEX,
+            DDSCAPS2_CUBEMAP_POSITIVEY, DDSCAPS2_CUBEMAP_NEGATIVEY,
+            DDSCAPS2_CUBEMAP_POSITIVEZ, DDSCAPS2_CUBEMAP_NEGATIVEZ,
+        };
+        for (DWORD fb : kCubeFaces) if (cube_faces & fb) face_bits.push_back(fb);
+    } else {
+        face_bits.push_back(0);
+    }
+
     std::vector<Surface *> made;
-    DWORD n = flip ? 1 + backs : levels;
-    for (DWORD i = 0; i < n; i++) {
-        Surface *s = surface_new(d, ver);
-        const DWORD lw = mip ? std::max(w >> i, 1u) : w, lh = mip ? std::max(h >> i, 1u) : h;
-        s->desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
-        s->desc.dwWidth = lw; s->desc.dwHeight = lh;
-        s->desc.pf = pf;
-        s->desc.caps = req.caps;
-        if (mip) {
-            s->desc.dwFlags |= DDSD_MIPMAPCOUNT; s->desc.dwMipMapCount = levels - i;
-            if (i) s->desc.caps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
-        }
-        DWORD c = caps;
-        if (flip) {
-            c |= DDSCAPS_FLIP | DDSCAPS_COMPLEX;
-            if (i == 0) { c |= DDSCAPS_FRONTBUFFER; s->desc.dwFlags |= DDSD_BACKBUFFERCOUNT; s->desc.dwBackBufferCount = backs; }
-            else {
-                c &= ~(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER);
-                if (i == 1) c |= DDSCAPS_BACKBUFFER;
+    DWORD per_face = flip ? 1 + backs : levels;
+    for (size_t fi = 0; fi < face_bits.size(); fi++) {
+        for (DWORD i = 0; i < per_face; i++) {
+            Surface *s = surface_new(d, ver);
+            const DWORD lw = mip ? std::max(w >> i, 1u) : w, lh = mip ? std::max(h >> i, 1u) : h;
+            s->desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
+            s->desc.dwWidth = lw; s->desc.dwHeight = lh;
+            s->desc.pf = pf;
+            s->desc.caps = req.caps;
+            if (cubemap)
+                s->desc.caps.dwCaps2 = (s->desc.caps.dwCaps2 & ~DDSCAPS2_CUBEMAP_ALLFACES) | face_bits[fi];
+            if (mip) {
+                s->desc.dwFlags |= DDSD_MIPMAPCOUNT; s->desc.dwMipMapCount = levels - i;
+                if (i) s->desc.caps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
             }
-        }
-        s->desc.caps.dwCaps = c;
-        s->created_frontbuffer = !flip && (caps & DDSCAPS_FRONTBUFFER) != 0;
-        s->created_backbuffer = !flip && (caps & DDSCAPS_BACKBUFFER) != 0;
-        if (req.dwFlags & DDSD_CKSRCBLT) { s->desc.dwFlags |= DDSD_CKSRCBLT; s->desc.ckSrcBlt = req.ckSrcBlt; }
-        if (req.dwFlags & DDSD_CKDESTBLT) { s->desc.dwFlags |= DDSD_CKDESTBLT; s->desc.ckDestBlt = req.ckDestBlt; }
-        if ((req.dwFlags & DDSD_ZBUFFERBITDEPTH) && (caps & DDSCAPS_ZBUFFER)) { s->desc.dwFlags |= DDSD_ZBUFFERBITDEPTH; s->desc.dwMipMapCount = pf.dwRGBBitCount; }
-        if (ver >= 4 && (req.dwFlags & 0x100000 /* DDSD_TEXTURESTAGE */)) { s->desc.dwFlags |= 0x100000; s->desc.dwTextureStage = req.dwTextureStage; }
-        s->fmt = f;
-        if (use_client) {
-            Storage *st = new Storage();
-            st->bits = (uint8_t *)req.lpSurface; st->pitch = req.lPitch;
-            st->size = (size_t)req.lPitch * fmt_rows(f, lh); st->client = true;
-            s->st = st; s->client_mem = true;
-        } else {
-            bool align8 = (c & DDSCAPS_VIDEOMEMORY) != 0 || (!TT_64 && !(c & DDSCAPS_TEXTURE));
-            s->st = storage_new(f, lw, lh, align8);
-        }
-        if (!s->st) {
+            DWORD c = caps;
+            if (flip) {
+                c |= DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+                if (i == 0) { c |= DDSCAPS_FRONTBUFFER; s->desc.dwFlags |= DDSD_BACKBUFFERCOUNT; s->desc.dwBackBufferCount = backs; }
+                else {
+                    c &= ~(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER);
+                    if (i == 1) c |= DDSCAPS_BACKBUFFER;
+                }
+            }
+            s->desc.caps.dwCaps = c;
+            s->created_frontbuffer = !flip && (caps & DDSCAPS_FRONTBUFFER) != 0;
+            s->created_backbuffer = !flip && (caps & DDSCAPS_BACKBUFFER) != 0;
+            if (req.dwFlags & DDSD_CKSRCBLT) { s->desc.dwFlags |= DDSD_CKSRCBLT; s->desc.ckSrcBlt = req.ckSrcBlt; }
+            if (req.dwFlags & DDSD_CKDESTBLT) { s->desc.dwFlags |= DDSD_CKDESTBLT; s->desc.ckDestBlt = req.ckDestBlt; }
+            if ((req.dwFlags & DDSD_ZBUFFERBITDEPTH) && (caps & DDSCAPS_ZBUFFER)) { s->desc.dwFlags |= DDSD_ZBUFFERBITDEPTH; s->desc.dwMipMapCount = pf.dwRGBBitCount; }
+            if (ver >= 4 && (req.dwFlags & 0x100000 /* DDSD_TEXTURESTAGE */)) { s->desc.dwFlags |= 0x100000; s->desc.dwTextureStage = req.dwTextureStage; }
+            s->fmt = f;
+            if (use_client) {
+                Storage *st = new Storage();
+                st->bits = (uint8_t *)req.lpSurface; st->pitch = req.lPitch;
+                st->size = (size_t)req.lPitch * fmt_rows(f, lh); st->client = true;
+                s->st = st; s->client_mem = true;
+            } else {
+                bool align8 = (c & DDSCAPS_VIDEOMEMORY) != 0 || (!TT_64 && !(c & DDSCAPS_TEXTURE));
+                s->st = storage_new(f, lw, lh, align8);
+            }
+            if (!s->st) {
+                made.push_back(s);
+                for (Surface *m : made) { m->attached.clear(); m->attached_ver.clear(); surface_free_one(m); }
+                return DDERR_OUTOFMEMORY;
+            }
             made.push_back(s);
-            for (Surface *m : made) { m->attached.clear(); m->attached_ver.clear(); surface_free_one(m); }
-            return DDERR_OUTOFMEMORY;
         }
-        made.push_back(s);
     }
     Surface *root = made[0];
-    for (DWORD i = 1; i < n; i++) made[i]->root = root;
+    for (size_t i = 1; i < made.size(); i++) made[i]->root = root;
     if (flip) {
         root->chain = made;
+        DWORD n = (DWORD)made.size();
         for (DWORD i = 0; i < n; i++) {   /* each buffer has the next one attached; the last has the front */
             made[i]->attached.push_back(made[(i + 1) % n]);
             made[i]->attached_ver.push_back(0);
         }
-    } else
+    } else if (cubemap) {
+        /* Windows attaches non-root cubemap faces in reverse order (NEGZ..NEGX) before POSX mip level 1. */
+        for (size_t fi = face_bits.size(); fi-- > 1;) {
+            root->attached.push_back(made[fi * per_face]);
+            root->attached_ver.push_back(0);
+        }
+        for (size_t fi = 0; fi < face_bits.size(); fi++) {
+            size_t base = fi * per_face;
+            for (DWORD i = 0; i + 1 < per_face; i++) {
+                made[base + i]->attached.push_back(made[base + i + 1]);
+                made[base + i]->attached_ver.push_back(0);
+            }
+        }
+    } else {
+        DWORD n = (DWORD)made.size();
         for (DWORD i = 0; i + 1 < n; i++) {   /* each mipmap level has the next smaller one attached */
             made[i]->attached.push_back(made[i + 1]);
             made[i]->attached_ver.push_back(0);
         }
+    }
     if (primary) { d->primary = root; d->gdi_surface = root; }
     if (ver == 4 || ver == 7) { root->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     *out = surf_iface(root, ver < 4 ? 1 : ver);
@@ -3248,9 +3293,9 @@ HRESULT SurfIface::Lock(RECT *pr, DDSD2 *d, DWORD flags, HANDLE ev)
             RECT r = full_rect(s);
             if (pr) {
                 if (in_r.left < 0 || in_r.top < 0 || in_r.left > in_r.right || in_r.top > in_r.bottom ||
-                    in_r.right > (LONG)s->desc.dwWidth || in_r.bottom > (LONG)s->desc.dwHeight)
-                    hr = DDERR_INVALIDPARAMS;
-                else {
+                    in_r.right > (LONG)s->desc.dwWidth || in_r.bottom > (LONG)s->desc.dwHeight) {
+                    if (!ignore_size) hr = DDERR_INVALIDPARAMS;
+                } else {
                     r = in_r;
                     if (s->fmt.kind == K_BLOCK && (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) && ((r.left | r.top | r.right | r.bottom) & 3))
                         hr = DDERR_INVALIDPARAMS;
@@ -3423,8 +3468,17 @@ HRESULT SurfIface::FreePrivateData(const GUID &tag)
 HRESULT SurfIface::GetUniquenessValue(DWORD *v) { if (!v) return DDERR_INVALIDPARAMS; Guard g; *v = s->uniq; return DD_OK; }
 HRESULT SurfIface::ChangeUniquenessValue() { Guard g; if (!++s->uniq) s->uniq = 1; return DD_OK; }
 bool managed(Surface *s) { return s->desc.caps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE); }
-HRESULT SurfIface::SetPriority(DWORD p) { Guard g; if (!managed(s)) return DDERR_INVALIDOBJECT; s->priority = p; return DD_OK; }
-HRESULT SurfIface::GetPriority(DWORD *p) { if (!p) return DDERR_INVALIDPARAMS; Guard g; if (!managed(s)) return DDERR_INVALIDOBJECT; *p = s->priority; return DD_OK; }
+static HRESULT surf_priority_check(Surface *s)
+{
+    if (!(s->desc.caps.dwCaps & DDSCAPS_TEXTURE)) return DDERR_INVALIDOBJECT;
+    if (!managed(s)) return DDERR_INVALIDPARAMS;
+    if (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) return DDERR_INVALIDPARAMS;
+    if ((s->desc.caps.dwCaps2 & DDSCAPS2_CUBEMAP) && !(s->desc.caps.dwCaps2 & DDSCAPS2_CUBEMAP_POSITIVEX))
+        return DDERR_INVALIDPARAMS;
+    return DD_OK;
+}
+HRESULT SurfIface::SetPriority(DWORD p) { Guard g; HRESULT hr = surf_priority_check(s); if (hr != DD_OK) return hr; s->priority = p; return DD_OK; }
+HRESULT SurfIface::GetPriority(DWORD *p) { if (!p) return DDERR_INVALIDPARAMS; Guard g; HRESULT hr = surf_priority_check(s); if (hr != DD_OK) return hr; *p = s->priority; return DD_OK; }
 HRESULT SurfIface::SetLOD(DWORD l) { Guard g; if (!managed(s)) return DDERR_INVALIDOBJECT; s->lod = l; return DD_OK; }
 HRESULT SurfIface::GetLOD(DWORD *l) { if (!l) return DDERR_INVALIDPARAMS; Guard g; if (!managed(s)) return DDERR_INVALIDOBJECT; *l = s->lod; return DD_OK; }
 

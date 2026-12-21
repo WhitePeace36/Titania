@@ -3115,6 +3115,7 @@ run "test_hunt5_fd_pe_nt (Wave 1425: fd_io.h, pe_view.h, unaligned NtQueryInform
 run "test_hunt5_teardown_scale (Wave 1427: Hunt-5 empty-table teardown fast-paths, slots/FIFOs/side-tables, setupapi/devenum/dbghelp/d3d10, URL/ctype/ScopedLock)" "TEST_HUNT5_TEARDOWN_SCALE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_teardown_scale.exe
 run "test_hunt5_media_spy (Wave 1426: MF/Audio/WinRT/P1-P4 shifting IMallocSpy & PropVariant unification, DestroyWindow fast-path, Pathname deque)" "TEST_HUNT5_MEDIA_SPY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_media_spy.exe
 run "test_hunt5_unify_lru (Wave 1428: fnv1a.h, strict UTF-8 str_conv.h, uiautomation/LRU maps, url_pct/ascii & pthread_mutex_destroy hygiene)" "TEST_HUNT5_UNIFY_LRU OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_unify_lru.exe
+run "wave_1429_conf_ldap_print_acc_ddraw (Wave 1429: Win11 26100 Wine conformance burn-down — localspl/oleacc/ddraw/wldap32)" "WAVE_1429_CONF_LDAP_PRINT_ACC_DDRAW OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania wave_1429_conf_ldap_print_acc_ddraw.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
