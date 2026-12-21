@@ -7956,3 +7956,5 @@ src/ntdll.cpp                  ^test_wave_ai_ntdll_exc64_1439\b
 src/ntdll_thread.cpp           ^test_wave_ai_ntdll_exc64_1439\b
 src/instrcb.cpp                ^test_wave_ai_ntdll_exc64_1439\b
 tests/test_wave_ai_ntdll_exc64_1439.c ^test_wave_ai_ntdll_exc64_1439\b
+src/mftransform.cpp            ^(mfplat|mfsession|mfwriter|mfengine|test_wave_ah_p1_tail_1439)\b
+tests/test_wave_ah_p1_tail_1439.c ^test_wave_ah_p1_tail_1439\b
