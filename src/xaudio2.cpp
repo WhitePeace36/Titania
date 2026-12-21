@@ -289,9 +289,9 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
 void release_fx_list(std::vector<Fx> &list)
 {
     for (Fx &f : list) {
-        if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
-        if (f.params) f.params->Release();
-        if (f.xapo) f.xapo->Release();
+        if (f.locked) { { tt::AppCall app; f.xapo->UnlockForProcess(); } f.locked = false; }
+        if (f.params) { tt::AppCall app; f.params->Release(); }
+        if (f.xapo) { tt::AppCall app; f.xapo->Release(); }
     }
     list.clear();
 }
@@ -387,7 +387,7 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
         IXAPO *x = f.xapo;
         BOOL en = f.enabled;
         UINT32 och = f.out_ch;
-        callout([&]() { x->Process(1, &in, 1, &out, en); });
+        callout([&]() { tt::AppCall app; x->Process(1, &in, 1, &out, en); });
         if (out.pBuffer != in.pBuffer) buf = outb;
         *ch = och;
     }
@@ -589,7 +589,7 @@ bool Engine::decode(Voice *v, UINT32 need)
         if (!qb.started) {
             qb.started = true;
             qb.pos = qb.b.PlayBegin;
-            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferStart(ctx); });
+            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferStart(ctx); });
             if (v->dead || quit) return false;
             continue;   /* Stop+FlushSourceBuffers (from the callback or another thread) may have freed qb: read the front again */
         }
@@ -631,21 +631,21 @@ bool Engine::decode(Voice *v, UINT32 need)
             }
             clear_busy(&dsp_busy);
             if (v->dead || quit) return false;
-            if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
+            if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
             continue;
         }
         if (looping) {   /* end of the loop region */
             qb.loops++;
             qb.pos = qb.loop_begin;
-            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnLoopEnd(ctx); });
+            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnLoopEnd(ctx); });
             continue;
         }
         bool eos = qb.b.Flags & XAUDIO2_END_OF_STREAM;
         v->q.pop_front();
         v->cdata = nullptr;   /* the next buffer may reuse the memory: decode it afresh */
-        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferEnd(ctx); });
+        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferEnd(ctx); });
         if (eos) {
-            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnStreamEnd(); });
+            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnStreamEnd(); });
             return false;   /* the stream ends here: no data from later buffers in this pass */
         }
     }
@@ -675,7 +675,7 @@ void Engine::process_source(Voice *v)
 {
     for (size_t i = 0; i < v->flushed.size() && v->cb && !v->dead && !quit; i++) {   /* may flush again */
         void *ctx = v->flushed[i];
-        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferEnd(ctx); });
+        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferEnd(ctx); });
     }
     v->flushed.clear();
     if (!v->started || v->dead || quit) return;   /* also destroyed from the callback */
@@ -684,9 +684,9 @@ void Engine::process_source(Voice *v)
     UINT32 need = v->rs.need(n, step);
     if (v->cb) {
         UINT32 req = bytes_required(v, need);
-        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassStart(req); });
+        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassStart(req); });
         if (v->dead || quit) return;
-        if (!v->started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
+        if (!v->started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
         orate = out_rate(v); n = pass_frames(orate, pass);
         step = (double)v->in_rate * v->ratio / orate;
         need = v->rs.need(n, step);
@@ -745,7 +745,7 @@ void Engine::process_source(Voice *v)
                 v->played += used;
             }
             clear_busy(&dsp_busy);
-            if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
+            if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
             return;
         }
     }
@@ -775,7 +775,7 @@ void Engine::process_source(Voice *v)
         });
         if (!v->dead) v->played = more ? v->played + used : 0;
         clear_busy(&dsp_busy);
-        if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
+        if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
         return;
     }
 
@@ -805,7 +805,7 @@ void Engine::process_source(Voice *v)
         mix_to_sends_unlocked(v, buf->data(), n, c);
     });
     clear_busy(&dsp_busy);
-    if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
+    if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
 }
 
 static void clamp_to_master(float *master_out, UINT32 master_frames, UINT32 in_ch, const std::vector<float> &buf, UINT32 m_och)
@@ -907,7 +907,7 @@ void Engine::process_pass(float *out, UINT32 frames)
             if (quit) return;   /* released from a callback: the application may have freed the others */
             if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
             set_busy(&cb_busy, cb);
-            callout([&]() { if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd(); });
+            callout([&]() { tt::AppCall app; if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd(); });
             clear_busy(&cb_busy);
         }
     };
@@ -939,7 +939,7 @@ void Engine::device_lost()
         if (quit) break;   /* released meanwhile: the application may have freed the others */
         if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
         set_busy(&cb_busy, cb);
-        callout([&]() { cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED); });
+        callout([&]() { tt::AppCall app; cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED); });
         clear_busy(&cb_busy);
     }
 }

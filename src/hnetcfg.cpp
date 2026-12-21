@@ -1696,51 +1696,62 @@ HRESULT read_rule_from_com(INetFwRule *rule, RuleData &out)
 {
     auto grab_bstr = [](auto getter, OptStr &dst) {
         BSTR b = nullptr;
-        if (getter(&b) == S_OK) { dst.assign_bstr(b); tt_SysFreeString(b); }
+        HRESULT hr;
+        { tt::AppCall app; hr = getter(&b); }
+        if (hr == S_OK) { dst.assign_bstr(b); tt_SysFreeString(b); }
     };
     grab_bstr([&](BSTR *b) { return rule->get_Name(b); }, out.name);
     if (!out.name.set || out.name.val.empty()) return E_INVALIDARG;
     grab_bstr([&](BSTR *b) { return rule->get_Description(b); }, out.desc);
     grab_bstr([&](BSTR *b) { return rule->get_ApplicationName(b); }, out.app_name);
     grab_bstr([&](BSTR *b) { return rule->get_ServiceName(b); }, out.service_name);
-    rule->get_Protocol(&out.protocol);
+    { tt::AppCall app; rule->get_Protocol(&out.protocol); }
     grab_bstr([&](BSTR *b) { return rule->get_LocalPorts(b); }, out.local_ports);
     grab_bstr([&](BSTR *b) { return rule->get_RemotePorts(b); }, out.remote_ports);
     grab_bstr([&](BSTR *b) { return rule->get_LocalAddresses(b); }, out.local_addrs);
     grab_bstr([&](BSTR *b) { return rule->get_RemoteAddresses(b); }, out.remote_addrs);
     grab_bstr([&](BSTR *b) { return rule->get_IcmpTypesAndCodes(b); }, out.icmp_codes);
-    rule->get_Direction(&out.direction);
+    { tt::AppCall app; rule->get_Direction(&out.direction); }
     VARIANT v; tt_VariantInit(&v);
-    if (rule->get_Interfaces(&v) == S_OK) {
+    HRESULT ihr;
+    { tt::AppCall app; ihr = rule->get_Interfaces(&v); }
+    if (ihr == S_OK) {
         HRESULT hr = capture_value_variant(v, out.interfaces);
         tt_VariantClear(&v);
         if (hr < 0) return hr;
     }
     grab_bstr([&](BSTR *b) { return rule->get_InterfaceTypes(b); }, out.interface_types);
     VARIANT_BOOL vb = VARIANT_FALSE;
-    if (rule->get_Enabled(&vb) == S_OK) out.enabled = (vb != VARIANT_FALSE);
+    HRESULT ehr;
+    { tt::AppCall app; ehr = rule->get_Enabled(&vb); }
+    if (ehr == S_OK) out.enabled = (vb != VARIANT_FALSE);
     grab_bstr([&](BSTR *b) { return rule->get_Grouping(b); }, out.grouping);
-    rule->get_Profiles(&out.profiles);
+    { tt::AppCall app; rule->get_Profiles(&out.profiles); }
     vb = VARIANT_FALSE;
-    if (rule->get_EdgeTraversal(&vb) == S_OK) out.edge_traversal = (vb != VARIANT_FALSE);
+    { tt::AppCall app; ehr = rule->get_EdgeTraversal(&vb); }
+    if (ehr == S_OK) out.edge_traversal = (vb != VARIANT_FALSE);
     out.edge_options = out.edge_traversal ? 1 : 0;
-    rule->get_Action(&out.action);
+    { tt::AppCall app; rule->get_Action(&out.action); }
 
     INetFwRule2 *r2 = nullptr;
-    if (rule->QueryInterface(IID_INetFwRule2, (void **)&r2) == S_OK && r2) {
+    HRESULT q2;
+    { tt::AppCall app; q2 = rule->QueryInterface(IID_INetFwRule2, (void **)&r2); }
+    if (q2 == S_OK && r2) {
         LONG opt = out.edge_options;
-        if (r2->get_EdgeTraversalOptions(&opt) == S_OK) { out.edge_options = opt; out.edge_traversal = (opt == 1); }
-        r2->Release();
+        HRESULT ohr;
+        { tt::AppCall app; ohr = r2->get_EdgeTraversalOptions(&opt); r2->Release(); }
+        if (ohr == S_OK) { out.edge_options = opt; out.edge_traversal = (opt == 1); }
     }
     INetFwRule3 *r3 = nullptr;
-    if (rule->QueryInterface(IID_INetFwRule3, (void **)&r3) == S_OK && r3) {
+    HRESULT q3;
+    { tt::AppCall app; q3 = rule->QueryInterface(IID_INetFwRule3, (void **)&r3); }
+    if (q3 == S_OK && r3) {
         grab_bstr([&](BSTR *b) { return r3->get_LocalAppPackageId(b); }, out.local_app_pkg_id);
         grab_bstr([&](BSTR *b) { return r3->get_LocalUserOwner(b); }, out.local_user_owner);
         grab_bstr([&](BSTR *b) { return r3->get_LocalUserAuthorizedList(b); }, out.local_user_auth);
         grab_bstr([&](BSTR *b) { return r3->get_RemoteUserAuthorizedList(b); }, out.remote_user_auth);
         grab_bstr([&](BSTR *b) { return r3->get_RemoteMachineAuthorizedList(b); }, out.remote_machine_auth);
-        r3->get_SecureFlags(&out.secure_flags);
-        r3->Release();
+        { tt::AppCall app; r3->get_SecureFlags(&out.secure_flags); r3->Release(); }
     }
     /* the same ranges FwRule's setters accept */
     if (out.protocol < 0 || out.protocol > 256) return E_INVALIDARG;
@@ -3220,21 +3231,21 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
 
     HRESULT replace(IUnknown *NATEventManager::*slot, IUnknown *unk)
     {
-        if (unk) unk->AddRef();
+        if (unk) { tt::AppCall app; unk->AddRef(); }
         IUnknown *old;
         {
             tt::ScopedLock g(lock_);
             old = this->*slot;
             this->*slot = unk;
         }
-        if (old) old->Release();
+        if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
 public:
     ~NATEventManager()
     {
-        if (ext_ip_cb_) ext_ip_cb_->Release();
-        if (num_entries_cb_) num_entries_cb_->Release();
+        if (ext_ip_cb_) { tt::AppCall app; ext_ip_cb_->Release(); }
+        if (num_entries_cb_) { tt::AppCall app; num_entries_cb_->Release(); }
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INATEventManager }); }

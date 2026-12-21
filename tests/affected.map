@@ -7748,3 +7748,26 @@ src/threadpool.cpp             ^hunt6_wave_m_1439\b
 src/process_suspend.cpp        ^(process|hunt6_wave_m_1439)\b
 src/msvcirt.cpp                ^p3_msvcirt_462\b
 tests/test_hunt6_wave_m_1439.c ^hunt6_wave_m_1439\b
+
+src/file.cpp                   ^hunt6_wave_n_1439\b
+src/file_path.cpp              ^hunt6_wave_n_1439\b
+src/orpc.cpp                   ^hunt6_wave_n_1439\b
+src/orpc_types.cpp             ^hunt6_wave_n_1439\b
+src/kernel32_heap.cpp          ^hunt6_wave_n_1439\b
+src/treeview.cpp               ^hunt6_wave_n_1439\b
+src/rtworkq.cpp                ^hunt6_wave_n_1439\b
+src/combase_ext.cpp            ^hunt6_wave_n_1439\b
+src/ole32_ole1.cpp             ^hunt6_wave_n_1439\b
+src/ole32_ole.cpp              ^hunt6_wave_n_1439\b
+src/ole32_oleobj.cpp           ^hunt6_wave_n_1439\b
+src/ndr.cpp                    ^hunt6_wave_n_1439\b
+src/comdlg.cpp                 ^hunt6_wave_n_1439\b
+src/comsvcs.cpp                ^hunt6_wave_n_1439\b
+src/shdocvw.cpp                ^hunt6_wave_n_1439\b
+src/shell32_folder.cpp         ^hunt6_wave_n_1439\b
+src/hnetcfg.cpp                ^hunt6_wave_n_1439\b
+src/oleaut32_record.cpp        ^hunt6_wave_n_1439\b
+src/gdiplus_image.cpp          ^hunt6_wave_n_1439\b
+src/xaudio2.cpp                ^hunt6_wave_n_1439\b
+src/dwrite_layout.cpp          ^hunt6_wave_n_1439\b
+tests/test_hunt6_wave_n_1439.c ^hunt6_wave_n_1439\b

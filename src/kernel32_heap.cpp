@@ -3431,12 +3431,19 @@ extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
     if (__builtin_expect(!p, 0)) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return p;
 }
+static inline void mem_busy_backoff(unsigned &spin)
+{
+    if (spin < 64) __builtin_ia32_pause();
+    else if (spin < 128) sched_yield();
+    else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
+    spin++;
+}
 static WINAPI __attribute__((noinline)) void *local_free_handle(void *h)
 {
-    for (;;) {
+    for (unsigned spin = 0;;) {
         mem_handles_enter();
         mem_entry *m = mem_from_handle(h);
-        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
         void *p = m ? m->ptr : NULL;
         if (m) mem_entry_release(m);
         mem_handles_leave();
@@ -3475,10 +3482,10 @@ static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
 {
     void *p = NULL;
     DWORD err = 0;
-    for (;;) {
+    for (unsigned spin = 0;;) {
         mem_handles_enter();
         mem_entry *m = mem_from_handle(h);
-        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
         if (!m) err = ERROR_INVALID_HANDLE;
         else if (!(p = m->ptr)) err = ERROR_DISCARDED_;
         else if (m->lock < 0xFF) m->lock++;   /* the count saturates at GMEM_LOCKCOUNT */
@@ -3519,10 +3526,10 @@ extern "C" WINAPI TT_NOSP BOOL tt_LocalUnlock(void *h)
 }
 static WINAPI __attribute__((noinline, cold)) SIZE_T local_size_moveable(void *h)
 {
-    for (;;) {
+    for (unsigned spin = 0;;) {
         mem_handles_enter();
         mem_entry *m = mem_from_handle(h);
-        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
         SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
         mem_handles_leave();
         if (m) return n;
@@ -3586,12 +3593,12 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     void *ret = NULL; DWORD err = 0;
     bool zero = f & LMEM_ZEROINIT_;
     if (mem_handle_shaped(h)) {
-        for (;;) {
+        for (unsigned spin = 0;;) {
             void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
             bool do_resize = false, in_place = false;
             mem_handles_enter();
             mem_entry *m = mem_from_handle(h);
-            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
             if (!m) err = ERROR_INVALID_HANDLE;
             else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
             else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
@@ -3927,10 +3934,10 @@ bool tt_global_size(void *h, size_t *n)
 {
     *n = 0;
     if (mem_handle_shaped(h)) {
-        for (;;) {
+        for (unsigned spin = 0;;) {
             mem_handles_enter();
             mem_entry *m = mem_from_handle(h);
-            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
             if (m && m->ptr) *n = tt_heap_size(m->ptr);
             mem_handles_leave();
             return m != NULL;

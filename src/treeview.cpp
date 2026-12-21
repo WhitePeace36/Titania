@@ -117,6 +117,8 @@ struct node {
     UINT state_ex = 0;
     int exp_image = 0xFFFE;   /* (WORD)I_IMAGENONE */
     int cached_w = -1;
+    uint64_t vis_gen = 0;
+    int vis_row = -1;
     DWORD owner_tid = 0;
     bool deleting = false;
     ~node() { delete sort_idx; }
@@ -205,6 +207,9 @@ struct treeview : tt::ctl_base {
     std::unordered_set<node *> live;
     node *sel = nullptr, *drop = nullptr;
     int top = 0, xoff = 0, vis_count = -1;           /* first visible row, horizontal offset, cached visible count (-1 invalid) */
+    std::vector<node *> vis_cache;
+    uint64_t vis_gen = 0;
+    bool vis_dirty = true;
     int indent = 19, item_h = 0, cached_font_h = -1;     /* item_h 0: from the font; cached_font_h: -1 invalid */
     HANDLE il[3] = {}, own_state_il = nullptr, font = nullptr;
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, line = CLR_DEFAULT_;
@@ -302,20 +307,33 @@ bool has_children(treeview *t, node *n)
     return n->children != 0 || n->first_child != nullptr;
 }
 
-/* the rows on screen: every item whose ancestors are expanded */
-void visible(treeview *t, std::vector<node *> &out)
+/* the rows on screen: every item whose ancestors are expanded (cached across unchanged structure/expand state) */
+inline void invalidate_vis(treeview *t) { t->vis_dirty = true; t->vis_count = -1; }
+const std::vector<node *> &visible_cached(treeview *t)
 {
-    out.clear();
+    if (!t->vis_dirty) return t->vis_cache;
+    t->vis_cache.clear();
+    t->vis_gen++;
     std::vector<node *> stack;
     stack.reserve(t->root.kid_count);
     for (node *k = t->root.last_child; k; k = k->prev_sib) stack.push_back(k);
     while (!stack.empty()) {
         node *n = stack.back(); stack.pop_back();
-        out.push_back(n);
+        n->vis_gen = t->vis_gen;
+        n->vis_row = (int)t->vis_cache.size();
+        t->vis_cache.push_back(n);
         if (expanded(n)) for (node *k = n->last_child; k; k = k->prev_sib) stack.push_back(k);
     }
+    t->vis_count = (int)t->vis_cache.size();
+    t->vis_dirty = false;
+    return t->vis_cache;
 }
-int row_of(treeview *t, node *n) { std::vector<node *> v; visible(t, v); auto it = std::find(v.begin(), v.end(), n); return it == v.end() ? -1 : (int)(it - v.begin()); }
+int row_of(treeview *t, node *n)
+{
+    if (!n) return -1;
+    visible_cached(t);
+    return n->vis_gen == t->vis_gen ? n->vis_row : -1;
+}
 int tv_font_height(treeview *t)
 {
     if (t->cached_font_h > 0) return t->cached_font_h;
@@ -379,7 +397,7 @@ void update_scroll(treeview *t)
     if (!t->redraw) { t->scroll_dirty = true; return; }
     t->scroll_dirty = false;
     t->in_scroll = true;
-    std::vector<node *> v; visible(t, v);
+    const std::vector<node *> &v = visible_cached(t);
     int n = (int)v.size(), pp = rows_visible(t);
     t->vis_count = n;
     if (t->top > n - pp) t->top = n - pp > 0 ? n - pp : 0;
@@ -401,6 +419,7 @@ void update_scroll(treeview *t)
             if (right > maxw) maxw = right;
         }
     } else {
+        std::vector<node *> snap(v.begin(), v.begin() + lim);
         window_dc d(t->hwnd, false);
         HANDLE base = t->font ? t->font : default_font();
         HANDLE bold = nullptr, orig = nullptr;
@@ -409,7 +428,7 @@ void update_scroll(treeview *t)
             gdi g(d.dc);
             orig = g.select(base);
             for (int r = 0; r < lim; r++) {
-                node *nd = v[(size_t)r];
+                node *nd = snap[(size_t)r];
                 if (!item_of(t, nd)) continue;
                 int w = (!nd->cb && nd->cached_w >= 0) ? nd->cached_w : -1;
                 if (w < 0) {
@@ -501,7 +520,7 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
     if (t->dead || !item_of(t, n)) return false;
     if (op == 2) {
         if (!n->first_child) return false;   /* dynamic children not added -> no expansion or TVN_ITEMEXPANDED */
-        t->vis_count = -1;
+        invalidate_vis(t);
         n->state |= TVIS_EXPANDED;
         if (how & 0x4000) n->state |= TVIS_EXPANDPARTIAL;
         if ((tv_style(t) & TVS_SINGLEEXPAND) && user && close_sibs && n->parent) {   /* the siblings close */
@@ -513,7 +532,7 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
         }
     } else {
         if (kb && !was_expanded && !(how & 0x8000)) return false;   /* keyboard collapse on collapsed node: TVN_ITEMEXPANDING only */
-        t->vis_count = -1;
+        invalidate_vis(t);
         n->state &= ~(UINT)(TVIS_EXPANDED | TVIS_EXPANDPARTIAL);
         if (t->sel && t->sel != n && inside(t->sel, n)) {
             select(t, n, TVC_UNKNOWN);   /* the selection may not hide */
@@ -537,7 +556,10 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
 }
 bool tv_item_change_v6(treeview *t, node *n, UINT new_state)
 {
-    if (!comctl_v6_active() || !n || !item_of(t, n)) { if (n) n->state = new_state; return true; }
+    if (!comctl_v6_active() || !n || !item_of(t, n)) {
+        if (n) { if ((n->state ^ new_state) & TVIS_EXPANDED) invalidate_vis(t); n->state = new_state; }
+        return true;
+    }
     NMTVITEMCHANGE_ ic = {};
     ic.uChanged = TVIF_STATE;
     ic.hItem = n;
@@ -546,6 +568,7 @@ bool tv_item_change_v6(treeview *t, node *n, UINT new_state)
     ic.lParam = n->lparam;
     if (tv_notify(t, &ic.hdr, TVN_ITEMCHANGINGW)) return false;
     if (t->dead || !item_of(t, n)) return false;
+    if ((n->state ^ new_state) & TVIS_EXPANDED) invalidate_vis(t);
     n->state = new_state;
     tv_notify(t, &ic.hdr, TVN_ITEMCHANGEDW);
     return !t->dead && item_of(t, n);
@@ -642,7 +665,7 @@ void delete_node(treeview *t, node *n)
     invalidate_sort_idx(n);
     t->live.erase(n);
     { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.erase(n); }
-    t->vis_count = -1;
+    invalidate_vis(t);
     delete n;
 }
 void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
@@ -663,7 +686,7 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
     if (it->mask & TVIF_STATE) {
         UINT m = it->stateMask & ~(UINT)TVIS_SELECTED;   /* the selection goes through TVM_SELECTITEM */
         if (m & TVIS_BOLD) set_cached_w(n, -1);
-        if (m & TVIS_EXPANDED) t->vis_count = -1;
+        if (m & TVIS_EXPANDED) invalidate_vis(t);
         n->state = (n->state & ~m) | (it->state & m);
     }
     (void)t;
@@ -742,6 +765,7 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
     t->live.insert(n);
     { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.insert(n); }
     if (is_visible(t, n)) {
+        t->vis_dirty = true;
         if (t->vis_count >= 0) {
             t->vis_count++;
             if (!(tv_style(t) & TVS_NOSCROLL)) {
@@ -805,7 +829,7 @@ node *next_item(treeview *t, UINT flag, node *n)
     case 4: { node *p = n ? n : &t->root; return p->first_child; }                       /* TVGN_CHILD */
     case 5: {                                                                            /* TVGN_FIRSTVISIBLE */
         flush_scroll(t);
-        std::vector<node *> v; visible(t, v);
+        const std::vector<node *> &v = visible_cached(t);
         return t->top < (int)v.size() ? v[(size_t)t->top] : nullptr;
     }
     case 6: {                                                                            /* TVGN_NEXTVISIBLE */
@@ -895,6 +919,7 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
         }
         delete p->sort_idx; p->sort_idx = nullptr;
         p->sorted_ci = all_static;
+        invalidate_vis(t);
     }
     if (recurse) {
         std::vector<node *> rec; kids_snapshot(p, rec);
@@ -913,7 +938,7 @@ node *hittest(treeview *t, POINT pt, UINT *flags)
     if (pt.x < c.left) *flags |= TVHT_TOLEFT;
     if (pt.x >= c.right) *flags |= TVHT_TORIGHT;
     if (*flags) return nullptr;
-    std::vector<node *> v; visible(t, v);
+    const std::vector<node *> &v = visible_cached(t);
     int row = t->top + pt.y / item_height(t);
     if (row < 0 || row >= (int)v.size()) { *flags = TVHT_NOWHERE; return nullptr; }
     node *n = v[(size_t)row];
@@ -954,13 +979,17 @@ void paint(treeview *t, HDC dc)
     if (t->dead) { g.select(of); return; }
     DWORD st = tv_style(t);
     COLORREF lc = t->line == CLR_DEFAULT_ ? syscolor(COLOR_GRAYTEXT) : t->line;
-    std::vector<node *> v; visible(t, v);
+    const std::vector<node *> &vc = visible_cached(t);
     int h = item_height(t), rows = rows_visible(t) + 1;
     int sw = state_w(t), iw = image_w(t);
-    if (!(r & 4 /* CDRF_SKIPDEFAULT */))
-    for (int row = t->top; row < (int)v.size() && row < t->top + rows; row++) {
+    if (!(r & 4 /* CDRF_SKIPDEFAULT */)) {
+    int start = t->top < 0 ? 0 : t->top;
+    int end = (int)vc.size() < start + rows ? (int)vc.size() : start + rows;
+    std::vector<node *> page;
+    if (start < end) page.assign(vc.begin() + start, vc.begin() + end);
+    for (int row = start; row < end; row++) {
         if (t->dead) break;
-        node *n = v[(size_t)row];
+        node *n = page[(size_t)(row - start)];
         if (!item_of(t, n)) continue;
         int y = (row - t->top) * h, x = item_x(t, n), mid = y + h / 2;
         bool top_level = n->parent == &t->root;
@@ -1048,6 +1077,7 @@ void paint(treeview *t, HDC dc)
         } else if (ri & 2 /* CDRF_NEWFONT */) {
             g.select(base);
         }
+    }
     }
     if (bold_font) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold_font); }
     if (!t->dead && t->mark && t->live.count(t->mark)) {   /* the insert mark: a bar above or below the item's label */
@@ -1153,7 +1183,7 @@ void key(treeview *t, WPARAM vk)
     tv_notify(t, &kd.hdr, TVN_KEYDOWN);
     if (t->dead) return;
     if (vk == 0x71 /* VK_F2 */ && (tv_style(t) & TVS_EDITLABELS)) { if (t->sel) edit_label(t, t->sel); return; }
-    std::vector<node *> v; visible(t, v);
+    const std::vector<node *> &v = visible_cached(t);
     if (v.empty()) return;
     node *n = t->sel;
     int r = n ? row_of(t, n) : -1, pp = rows_visible(t);
@@ -1197,7 +1227,7 @@ void type_ahead(treeview *t, WCHAR ch)
     if (now - t->search_time > 1000) t->search.clear();
     t->search_time = now;
     t->search += (char16_t)ch;
-    std::vector<node *> v; visible(t, v);
+    std::vector<node *> v = visible_cached(t);
     int n = (int)v.size(), start = t->sel ? row_of(t, t->sel) : -1;
     for (int k = 0; k < n; k++) {
         int i = (start + (t->search.size() == 1 ? 1 : 0) + k + n) % n;
@@ -1252,6 +1282,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (!child) break;
             delete_node(t, child);
         }
+        t->vis_cache.clear();
         if (t->own_state_il && t->il[2] == t->own_state_il) {
             UI("comctl32", ImageList_Destroy, BOOL (WINAPI *)(HANDLE));
             ImageList_Destroy_(t->own_state_il);

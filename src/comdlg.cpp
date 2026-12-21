@@ -1488,8 +1488,7 @@ protected:
                     self->type_index_ = (UINT)sel + 1;
                     auto evs = self->snap_events();
                     for (auto *ev : evs) {
-                        ev->OnTypeChange(static_cast<IFileDialog_ *>(self));
-                        ev->Release();
+                        { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(self)); ev->Release(); }
                     }
                 }
             }
@@ -1509,21 +1508,22 @@ protected:
         auto evs = self->snap_events();
         for (auto *ev : evs) {
             IFileDialogControlEvents *ce = nullptr;
-            if (ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&ce) == S_OK && ce) {
-                if (kind == CtrlKind::PushButton)
-                    ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(self), cid);
-                else if (kind == CtrlKind::CheckButton)
-                    ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(self), cid, checked);
-                else if (is_container(kind)) {
-                    ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid);
-                    if (has_sel)
-                        ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item);
+            HRESULT qhr;
+            { tt::AppCall app; qhr = ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&ce); }
+            if (qhr == S_OK && ce) {
+                if (kind == CtrlKind::PushButton) {
+                    tt::AppCall app; ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(self), cid);
+                } else if (kind == CtrlKind::CheckButton) {
+                    tt::AppCall app; ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(self), cid, checked);
+                } else if (is_container(kind)) {
+                    { tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid); }
+                    if (has_sel) { tt::AppCall app; ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item); }
                 } else if (notify == 0) {
-                    ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid);
+                    tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid);
                 }
-                ce->Release();
+                { tt::AppCall app; ce->Release(); }
             }
-            ev->Release();
+            { tt::AppCall app; ev->Release(); }
         }
     }
 
@@ -1663,12 +1663,12 @@ protected:
         if (!folder_.empty()) item_out(folder_, IID_IShellItem, (void **)&folder_item);
         auto evs = snap_events();
         for (auto *ev : evs) {
-            if (folder_item) ev->OnFolderChanging(static_cast<IFileDialog_ *>(this), folder_item);
-            ev->OnFolderChange(static_cast<IFileDialog_ *>(this));
-            if (!types_.empty()) ev->OnTypeChange(static_cast<IFileDialog_ *>(this));
-            ev->Release();
+            if (folder_item) { tt::AppCall app; ev->OnFolderChanging(static_cast<IFileDialog_ *>(this), folder_item); }
+            { tt::AppCall app; ev->OnFolderChange(static_cast<IFileDialog_ *>(this)); }
+            if (!types_.empty()) { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(this)); }
+            { tt::AppCall app; ev->Release(); }
         }
-        if (folder_item) folder_item->Release();
+        if (folder_item) { tt::AppCall app; folder_item->Release(); }
 
         auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
         DWORD start_ms = gtc ? gtc() : 0;
@@ -1728,28 +1728,32 @@ protected:
                             auto ov_evs = snap_events();
                             for (auto *ev : ov_evs) {
                                 int resp = 0; /* FDEOR_DEFAULT */
-                                ev->OnOverwrite(static_cast<IFileDialog_ *>(this), ov_item, &resp);
+                                { tt::AppCall app; ev->OnOverwrite(static_cast<IFileDialog_ *>(this), ov_item, &resp); }
                                 if (resp == 2 /* FDEOR_REFUSE */) refused = true;
-                                ev->Release();
+                                { tt::AppCall app; ev->Release(); }
                             }
-                            ov_item->Release();
+                            { tt::AppCall app; ov_item->Release(); }
                         }
                     }
                     if (!refused && item_filter_ && !full.empty()) {
                         IShellItemFilter *flt = item_filter_;
-                        flt->AddRef();
+                        { tt::AppCall app; flt->AddRef(); }
                         IShellItem_ *fi_item = nullptr;
                         if (item_out(full, IID_IShellItem, (void **)&fi_item) == S_OK && fi_item) {
-                            if (flt->IncludeItem(fi_item) == S_FALSE) refused = true;
-                            fi_item->Release();
+                            HRESULT ihr;
+                            { tt::AppCall app; ihr = flt->IncludeItem(fi_item); }
+                            if (ihr == S_FALSE) refused = true;
+                            { tt::AppCall app; fi_item->Release(); }
                         }
-                        flt->Release();
+                        { tt::AppCall app; flt->Release(); }
                     }
                     if (!refused) {
                         auto ok_evs = snap_events();
                         for (auto *ev : ok_evs) {
-                            if (ev->OnFileOk(static_cast<IFileDialog_ *>(this)) == S_FALSE) refused = true;
-                            ev->Release();
+                            HRESULT ohr;
+                            { tt::AppCall app; ohr = ev->OnFileOk(static_cast<IFileDialog_ *>(this)); }
+                            if (ohr == S_FALSE) refused = true;
+                            { tt::AppCall app; ev->Release(); }
                         }
                     }
                     if (!refused) { out_hr = S_OK; break; }
@@ -1778,8 +1782,8 @@ public:
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
     virtual ~DialogBase()
     {
-        for (auto &e : events_) e.second->Release();
-        if (item_filter_) item_filter_->Release();
+        for (auto &e : events_) { tt::AppCall app; e.second->Release(); }
+        if (item_filter_) { tt::AppCall app; item_filter_->Release(); }
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }

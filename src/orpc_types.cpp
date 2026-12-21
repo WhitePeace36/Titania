@@ -463,7 +463,7 @@ void orpc::release(const Type *t, void *mem)
     switch (t->kind) {
     case K_BSTR: if (*(WCHAR **)mem) tt_SysFreeString(*(WCHAR **)mem); *(WCHAR **)mem = nullptr; break;
     case K_WSTR: case K_CSTR: if (*(void **)mem) tt_CoTaskMemFree(*(void **)mem); *(void **)mem = nullptr; break;
-    case K_IFACE: if (*(tt::IUnknown **)mem) (*(tt::IUnknown **)mem)->Release(); *(void **)mem = nullptr; break;
+    case K_IFACE: if (*(tt::IUnknown **)mem) { tt::IUnknown *u = *(tt::IUnknown **)mem; *(void **)mem = nullptr; { tt::AppCall app; u->Release(); } } break;
     case K_VARIANT: {
         VAR *v = (VAR *)mem;
         if (v->vt & VT_BYREF) {   /* a by-reference variant the marshaller made: it owns the target */

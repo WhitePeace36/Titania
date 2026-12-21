@@ -89,7 +89,9 @@ DWORD misc_status(tt::IUnknown *obj, IOleObject **ole)
 {
     *ole = nullptr;
     DWORD st = 0;
-    if (obj->QueryInterface(IID_IOleObject, (void **)ole) >= 0 && *ole) (*ole)->GetMiscStatus(1 /* DVASPECT_CONTENT */, &st);
+    HRESULT hr;
+    { tt::AppCall app; hr = obj->QueryInterface(IID_IOleObject, (void **)ole); }
+    if (hr >= 0 && *ole) { tt::AppCall app; (*ole)->GetMiscStatus(1 /* DVASPECT_CONTENT */, &st); }
     return st;
 }
 /* OleCreate's rendering option: the object runs and its picture is cached */
@@ -101,11 +103,12 @@ HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
     HRESULT hr = api<HRESULT (WINAPI *)(tt::IUnknown *)>("ole32", "OleRun")(obj);
     if (hr < 0) return hr;
     IOleCache *c = nullptr;
-    if (obj->QueryInterface(IID_IOleCache, (void **)&c) < 0 || !c) return S_OK;   /* an object without a cache draws itself */
+    HRESULT qhr;
+    { tt::AppCall app; qhr = obj->QueryInterface(IID_IOleCache, (void **)&c); }
+    if (qhr < 0 || !c) return S_OK;   /* an object without a cache draws itself */
     FORMATETC_ f = { 0, nullptr, 1, -1, 0 };
     DWORD conn = 0;
-    hr = c->Cache(fmt ? fmt : &f, 2 /* ADVF_PRIMEFIRST */, &conn);
-    c->Release();
+    { tt::AppCall app; hr = c->Cache(fmt ? fmt : &f, 2 /* ADVF_PRIMEFIRST */, &conn); c->Release(); }
     return hr;
 }
 
@@ -118,20 +121,19 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     /* a stored object whose class is not here: the default handler shows its cached picture */
     if (hr < 0 && load) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &IID_IUnknown, (void **)&obj);
     if (hr < 0) return hr;
-    if (!load) stg->SetClass(clsid);   /* what OleLoad goes by */
+    if (!load) { tt::AppCall app; stg->SetClass(clsid); }   /* what OleLoad goes by */
     IOleObject *ole = nullptr;
     DWORD misc = site ? misc_status(obj, &ole) : 0;
     bool site_first = ole && (misc & OLEMISC_SETCLIENTSITEFIRST);
-    if (site_first) ole->SetClientSite(site);
+    if (site_first) { tt::AppCall app; ole->SetClientSite(site); }
     IPersistStorage *ps = nullptr;
-    hr = obj->QueryInterface(IID_IPersistStorage, (void **)&ps);
+    { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistStorage, (void **)&ps); }
     if (hr >= 0) {
-        hr = load ? ps->Load(stg) : ps->InitNew(stg);
-        ps->Release();
+        { tt::AppCall app; hr = load ? ps->Load(stg) : ps->InitNew(stg); ps->Release(); }
     }
-    if (hr >= 0 && site && ole && !site_first) ole->SetClientSite(site);
-    if (ole) ole->Release();
-    if (hr < 0) { obj->Release(); return hr; }
+    if (hr >= 0 && site && ole && !site_first) { tt::AppCall app; ole->SetClientSite(site); }
+    if (ole) { tt::AppCall app; ole->Release(); }
+    if (hr < 0) { { tt::AppCall app; obj->Release(); } return hr; }
     *obj_out = obj;
     return S_OK;
 }
@@ -141,10 +143,12 @@ static WINAPI HRESULT tt_OleSave(IPersistStorage *ps, IStorage *stg, BOOL same)
 {
     if (!ps || !stg) return E_INVALIDARG;
     GUID clsid;
-    HRESULT hr = ps->GetClassID(&clsid);
+    HRESULT hr;
+    { tt::AppCall app; hr = ps->GetClassID(&clsid); }
     if (hr < 0) return hr;
-    if ((hr = stg->SetClass(clsid)) < 0) return hr;
-    return ps->Save(stg, same);
+    { tt::AppCall app; hr = stg->SetClass(clsid); }
+    if (hr < 0) return hr;
+    { tt::AppCall app; return ps->Save(stg, same); }
 }
 
 static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *site, void **out)
@@ -153,12 +157,12 @@ static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *s
     *out = nullptr;
     if (!stg || !iid) return E_INVALIDARG;
     STATSTG st = {};
-    HRESULT hr = stg->Stat(&st, STATFLAG_NONAME);
+    HRESULT hr;
+    { tt::AppCall app; hr = stg->Stat(&st, STATFLAG_NONAME); }
     if (hr < 0) return hr;
     tt::IUnknown *obj;
     if ((hr = make_object(st.clsid, true, stg, site, &obj)) < 0) return hr;
-    hr = obj->QueryInterface(*iid, out);
-    obj->Release();
+    { tt::AppCall app; hr = obj->QueryInterface(*iid, out); obj->Release(); }
     return hr;
 }
 
@@ -171,8 +175,8 @@ static WINAPI HRESULT tt_OleCreate(const GUID *clsid, const GUID *iid, DWORD ren
     tt::IUnknown *obj;
     HRESULT hr = make_object(*clsid, false, stg, site, &obj);
     if (hr < 0) return hr;
-    if ((hr = setup_cache(obj, render, fmt)) >= 0) hr = obj->QueryInterface(*iid, out);
-    obj->Release();
+    if ((hr = setup_cache(obj, render, fmt)) >= 0) { tt::AppCall app; hr = obj->QueryInterface(*iid, out); }
+    { tt::AppCall app; obj->Release(); }
     return hr;
 }
 
@@ -194,25 +198,24 @@ static WINAPI HRESULT tt_OleCreateFromFile(const GUID *clsid, const WCHAR *file,
         IStorage *src = nullptr;
         typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
         if ((hr = api<oss_t>("ole32", "StgOpenStorage")(file, nullptr, 0x10000 | 0x40 /* TRANSACTED | SHARE_DENY_NONE */, nullptr, 0, &src)) < 0) return hr;
-        hr = src->CopyTo(0, nullptr, nullptr, stg);
-        src->Release();
+        { tt::AppCall app; hr = src->CopyTo(0, nullptr, nullptr, stg); src->Release(); }
         if (hr < 0) return hr;
         tt::IUnknown *obj;
         if ((hr = make_object(c, true, stg, site, &obj)) < 0) return hr;
-        if ((hr = setup_cache(obj, render, fmt)) >= 0) hr = obj->QueryInterface(*iid, out);
-        obj->Release();
+        if ((hr = setup_cache(obj, render, fmt)) >= 0) { tt::AppCall app; hr = obj->QueryInterface(*iid, out); }
+        { tt::AppCall app; obj->Release(); }
         return hr;
     }
     tt::IUnknown *obj;
     if ((hr = make_object(c, false, stg, site, &obj)) < 0) return hr;
     IPersistFile *pf = nullptr;
-    if ((hr = obj->QueryInterface(IID_IPersistFile, (void **)&pf)) >= 0) {
-        hr = pf->Load(file, 0 /* STGM_READ */);
-        pf->Release();
+    { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistFile, (void **)&pf); }
+    if (hr >= 0) {
+        { tt::AppCall app; hr = pf->Load(file, 0 /* STGM_READ */); pf->Release(); }
     }
     if (hr >= 0) hr = setup_cache(obj, render, fmt);
-    if (hr >= 0) hr = obj->QueryInterface(*iid, out);
-    obj->Release();
+    if (hr >= 0) { tt::AppCall app; hr = obj->QueryInterface(*iid, out); }
+    { tt::AppCall app; obj->Release(); }
     return hr;
 }
 

@@ -628,7 +628,7 @@ struct SinkBox {
     LONG refs;
     explicit SinkBox(const STATDATA_ &s) : sd(s), refs(1) {}
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) { { tt::AppCall app; sd.pAdvSink->Release(); } delete this; } }
+    void unpin() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) { IAdviseSink_ *sink = sd.pAdvSink; delete this; if (sink) { tt::AppCall app; sink->Release(); } } }
 };
 class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolder_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;

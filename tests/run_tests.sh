@@ -3170,6 +3170,7 @@ run "conf_dinput_tail_1436 (Wave 1436: Win11 26100 advpack/pdh/riched20 conforma
 run "hunt6_wave_l_1439 (Wave L Hunt-6: richedit TOCTOU/COM/dead, oleaut32 0-XMM, AccProp 24B wire, MF/DShow/WGI/eventlog/wintrust/wmvcore/advpack/pdh/dinput)" "TEST_HUNT6_WAVE_L_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_l_1439.exe
 run "test_hunt6_sibs_batch3_1438 (Wave 1438: Hunt-6 Siblings Batch 3 — BM_CLICK disabled, GetAddrInfoExW timeval/i386, ascii.h, com_box.h, ABA/RENAME_NOREPLACE/O_NONBLOCK)" "TEST_HUNT6_SIBS_BATCH3_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_sibs_batch3_1438.exe
 run "hunt6_wave_m_1439 (Hunt-6 Wave M: PEB CWD, 0-XMM ntdll leaves, schannel SecBufferDesc snapshot, xinput/rpcrt4/debugapi/threadpool/suspend siblings, normaliz)" "TEST_HUNT6_WAVE_M_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_m_1439.exe
+run "hunt6_wave_n_1439 (Hunt-6 Wave N: PEB StdHandles, CopyFileExW ABA, TreeView vis cache, ORPC run_in UAF/deadlock, ole32 FillLockBytes, COM AppCall)" "TEST_HUNT6_WAVE_N_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_n_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

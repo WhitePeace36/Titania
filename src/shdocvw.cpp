@@ -814,7 +814,9 @@ public:
             return E_INVALIDARG;
         if (pSearchContext) {
             WCHAR *bstr = nullptr;
-            if (pSearchContext->GetSearchUrl(&bstr) == S_OK && bstr) {
+            HRESULT shr;
+            { tt::AppCall app; shr = pSearchContext->GetSearchUrl(&bstr); }
+            if (shr == S_OK && bstr) {
                 size_t len = 0;
                 HRESULT hr = E_FAIL;
                 if (tt_safe_wcsnlen(bstr, cchBufferSize, &len) && len > 0 && len + 1 <= cchBufferSize) {
@@ -1436,9 +1438,9 @@ public:
     {
         std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> next;
         if (pClientSite) {
-            pClientSite->AddRef();
+            { tt::AppCall app; pClientSite->AddRef(); }
             next = std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb>(
-                pClientSite, [](tt_shdocvw_com::IOleClientSite_wb *x) { x->Release(); });
+                pClientSite, [](tt_shdocvw_com::IOleClientSite_wb *x) { tt::AppCall app; x->Release(); });
         }
         std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> old;
         pthread_mutex_lock(&lock_);
@@ -1454,7 +1456,7 @@ public:
         pthread_mutex_lock(&lock_);
         s = site_;
         pthread_mutex_unlock(&lock_);
-        if (s) s->AddRef();
+        if (s) { tt::AppCall app; s->AddRef(); }
         *ppClientSite = s.get();
         return S_OK;
     }

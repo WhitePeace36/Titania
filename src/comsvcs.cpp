@@ -278,7 +278,7 @@ static HRESULT push_service_domain(tt::IUnknown *config)
     frame->prev = g_domain_tls.top;
     frame->config = config;
     frame->id = (ULONG_PTR)__atomic_fetch_add(&g_next_domain_id, 1, __ATOMIC_RELAXED);
-    if (config) config->AddRef();
+    if (config) { tt::AppCall app; config->AddRef(); }
     g_domain_tls.top = frame;
     return S_OK;
 }
@@ -291,13 +291,17 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
     HRESULT tx_hr = (frame->tx_vote != 0) ? CONTEXT_E_ABORTED_ : S_OK;
     if (pUnkStatus && tt_mem_readable(pUnkStatus, sizeof(void *))) {
         ITransactionStatus_ *ts = nullptr;
-        if (pUnkStatus->QueryInterface(IID_ITransactionStatus_, (void **)&ts) == S_OK && ts) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = pUnkStatus->QueryInterface(IID_ITransactionStatus_, (void **)&ts); }
+        if (qhr == S_OK && ts) {
+            tt::AppCall app;
             ts->SetTransactionStatus(tx_hr);
             ts->Release();
         }
     }
-    if (frame->config) frame->config->Release();
+    tt::IUnknown *cfg = frame->config;
     delete frame;
+    if (cfg) { tt::AppCall app; cfg->Release(); }
 }
 
 struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_> {
@@ -307,12 +311,12 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
 
     explicit ServiceActivityObj(tt::IUnknown *cfg) : config_(cfg)
     {
-        if (config_) config_->AddRef();
+        if (config_) { tt::AppCall app; config_->AddRef(); }
     }
 
     ~ServiceActivityObj()
     {
-        if (config_) config_->Release();
+        if (config_) { tt::AppCall app; config_->Release(); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -340,13 +344,13 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
         if (push_service_domain(item->activity->config_) == S_OK) {
-            if (item->svc_call) item->svc_call->OnCall();
-            else if (item->mts_call) item->mts_call->OnCall();
+            if (item->svc_call) { tt::AppCall app; item->svc_call->OnCall(); }
+            else if (item->mts_call) { tt::AppCall app; item->mts_call->OnCall(); }
             pop_service_domain(nullptr);
         }
         __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
-        if (item->svc_call) item->svc_call->Release();
-        if (item->mts_call) item->mts_call->Release();
+        if (item->svc_call) { tt::AppCall app; item->svc_call->Release(); }
+        if (item->mts_call) { tt::AppCall app; item->mts_call->Release(); }
         item->activity->Release();
         delete item;
         return 0;
@@ -357,7 +361,7 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         if (!pIServiceCall || !tt_mem_readable(pIServiceCall, sizeof(void *))) return E_INVALIDARG;
         HRESULT hr = push_service_domain(config_);
         if (hr < 0) return hr;
-        hr = pIServiceCall->OnCall();
+        { tt::AppCall app; hr = pIServiceCall->OnCall(); }
         pop_service_domain(nullptr);
         return hr;
     }
@@ -370,11 +374,11 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         auto *item = new (std::nothrow) AsyncWorkItem{ this, pIServiceCall, nullptr };
         if (!item) return E_OUTOFMEMORY;
         AddRef();
-        pIServiceCall->AddRef();
+        { tt::AppCall app; pIServiceCall->AddRef(); }
         __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
         if (!quwi(async_worker, item, 0)) {
             __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
-            pIServiceCall->Release();
+            { tt::AppCall app; pIServiceCall->Release(); }
             Release();
             delete item;
             return E_FAIL;
@@ -406,7 +410,7 @@ HRESULT WINAPI MtsActivityTearOff::SynchronousCall(IMTSCall_ *pCall)
     if (!pCall || !tt_mem_readable(pCall, sizeof(void *))) return E_INVALIDARG;
     HRESULT hr = push_service_domain(parent_->config_);
     if (hr < 0) return hr;
-    hr = pCall->OnCall();
+    { tt::AppCall app; hr = pCall->OnCall(); }
     pop_service_domain(nullptr);
     return hr;
 }
@@ -419,11 +423,11 @@ HRESULT WINAPI MtsActivityTearOff::AsyncCall(IMTSCall_ *pCall)
     auto *item = new (std::nothrow) AsyncWorkItem{ parent_, nullptr, pCall };
     if (!item) return E_OUTOFMEMORY;
     parent_->AddRef();
-    pCall->AddRef();
+    { tt::AppCall app; pCall->AddRef(); }
     __atomic_add_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
     if (!quwi(ServiceActivityObj::async_worker, item, 0)) {
         __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
-        pCall->Release();
+        { tt::AppCall app; pCall->Release(); }
         parent_->Release();
         delete item;
         return E_FAIL;
@@ -523,7 +527,9 @@ static CDECL void *tt_SafeRef(const GUID *rid, tt::IUnknown *pUnk)
     if (!rid || !pUnk) return nullptr;
     if (!tt_mem_readable(rid, sizeof(GUID)) || !tt_mem_readable(pUnk, sizeof(void *))) return nullptr;
     void *pv = nullptr;
-    if (pUnk->QueryInterface(*rid, &pv) != S_OK) return nullptr;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pUnk->QueryInterface(*rid, &pv); }
+    if (qhr != S_OK) return nullptr;
     return pv;
 }
 

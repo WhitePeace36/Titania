@@ -657,14 +657,16 @@ static bool bind_find_data(void *pbc, WIN32_FIND_DATAW_s32 &fd)
     auto *bc = (IBindCtx_s32 *)pbc;
     if (!bc || !can_read(bc, sizeof(void *))) return false;
     tt::IUnknown *u = nullptr;
-    if (bc->GetObjectParam(W(u"File System Bind Data"), &u) < 0 || !u) return false;
+    HRESULT ghr;
+    { tt::AppCall app; ghr = bc->GetObjectParam(W(u"File System Bind Data"), &u); }
+    if (ghr < 0 || !u) return false;
     IFileSystemBindData_s32 *d = nullptr;
-    u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
-    u->Release();
+    { tt::AppCall app; u->QueryInterface(IID_IFileSystemBindData_, (void **)&d); u->Release(); }
     if (!d) return false;
     memset(&fd, 0, sizeof fd);
-    if (d->GetFindData(&fd) < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
-    d->Release();
+    HRESULT fhr;
+    { tt::AppCall app; fhr = d->GetFindData(&fd); d->Release(); }
+    if (fhr < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
     return true;
 }
 
@@ -1140,8 +1142,7 @@ public:
             IShellFolder_s32 *ext = nullptr;
             HRESULT hr = bind_registered(l.guid, at, IID_IShellFolder_s32, (void **)&ext);
             if (hr < 0 || !ext) return hr < 0 ? hr : E_FAIL;
-            hr = ext->BindToObject(p + off, pbc, riid, out);
-            ext->Release();
+            { tt::AppCall app; hr = ext->BindToObject(p + off, pbc, riid, out); ext->Release(); }
             return hr;
         }
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
@@ -1369,9 +1370,9 @@ private:
         IPersistFolder_s32 *pf = nullptr;
         HRESULT hr = create ? create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IPersistFolder_s32, (void **)&pf) : E_FAIL;
         if (hr < 0 || !pf) return hr < 0 ? hr : E_FAIL;
-        hr = pf->Initialize(full.data());
-        if (hr >= 0) hr = pf->QueryInterface(riid, out);
-        pf->Release();
+        { tt::AppCall app; hr = pf->Initialize(full.data()); }
+        if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(riid, out); }
+        { tt::AppCall app; pf->Release(); }
         return hr;
     }
     wstr detail(const Loc &l, const void *pidl, UINT i) const
@@ -1413,10 +1414,10 @@ HRESULT WINAPI ShellFolderImpl::GetDetailsEx(const void *pidl, const PROPERTYKEY
     HRESULT hr = make && conv && clear ? make(full.data(), &IID_IShellItem2_s32, (void **)&item) : E_FAIL;
     if (hr < 0 || !item) return hr < 0 ? hr : E_FAIL;
     PROPVARIANT v = {};
-    hr = item->GetProperty(key, &v);
+    { tt::AppCall app; hr = item->GetProperty(key, &v); }
     if (hr >= 0) hr = conv(&v, pv);
     clear(&v);
-    item->Release();
+    { tt::AppCall app; item->Release(); }
     return hr;
 }
 

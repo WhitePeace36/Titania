@@ -551,7 +551,8 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
         for (size_t i = 0; i < g_irot_entries.size(); i++) {
             if (g_irot_entries[i].cookie == cookie) {
                 found = std::move(g_irot_entries[i]);
-                g_irot_entries.erase(g_irot_entries.begin() + (long)i);
+                if (i + 1 < g_irot_entries.size()) g_irot_entries[i] = std::move(g_irot_entries.back());
+                g_irot_entries.pop_back();
                 ok = true;
                 break;
             }

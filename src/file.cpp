@@ -213,6 +213,14 @@ HANDLE tt_std_handle(int fd)
     if (fd < 0 || fd > 2) return INVALID_HANDLE_VALUE;
     tt::ScopedLock l(std_handles_lock);
     if (!std_handles_set[fd]) {
+        if (HANDLE *rslot = peb_std_slot(fd, false)) {
+            HANDLE existing = __atomic_load_n(rslot, __ATOMIC_RELAXED);
+            if (existing) {
+                __atomic_store_n(&std_handles[fd], existing, __ATOMIC_RELAXED);
+                __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
+                return existing;
+            }
+        }
         tt_object *o = file_obj(fd, NULL);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         HANDLE h = tt_handle_alloc(o);
@@ -3429,7 +3437,7 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
     }
     HANDLE wh = tt_handle_alloc_sa(wo, sa);
     if (!wh) {
-        tt_handle_close(rh);
+        tt_handle_close_if(rh, ro);
         tt_object_release(wo);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;

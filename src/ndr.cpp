@@ -662,7 +662,7 @@ void Eng::iface(uint8_t *slot, const uint8_t *f, bool top)
     if (err) return;
     tt::IUnknown *p = *(tt::IUnknown **)slot;
     if (mode == M_FREE) {
-        if (p) { p->Release(); *(void **)slot = nullptr; }
+        if (p) { *(void **)slot = nullptr; { tt::AppCall app; p->Release(); } }
         return;
     }
     uint32_t id;
@@ -674,7 +674,7 @@ void Eng::iface(uint8_t *slot, const uint8_t *f, bool top)
         align(4); get(&id, 4);
         if (err) return;
         if (!id) {
-            if (p && m->IsClient && !must_alloc && !out_only) p->Release();   /* [in,out]: the caller's reference is replaced */
+            if (p && m->IsClient && !must_alloc && !out_only) { tt::AppCall app; p->Release(); }   /* [in,out]: the caller's reference is replaced */
             *(void **)slot = nullptr;
             return;
         }
@@ -752,8 +752,8 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
     st->Release();
     if (hr < 0) { fail(RPC_X_BAD_STUB_DATA); return; }
     tt::IUnknown *old = *(tt::IUnknown **)slot;
-    if (old && m->IsClient && !must_alloc && !out_only) old->Release();   /* [in,out]: the caller's reference is replaced */
     *(void **)slot = out;
+    if (old && m->IsClient && !must_alloc && !out_only) { tt::AppCall app; old->Release(); }   /* [in,out]: the caller's reference is replaced */
     if (log && out) log->push_back({ LOG_IFACE, out, (void **)slot, nullptr, nullptr });
 }
 

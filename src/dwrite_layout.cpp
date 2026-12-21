@@ -404,7 +404,7 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
         static const WCHAR ell[] = { 0x2026, 0 };
         UINT16 cluster = 0;
         DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)locale.c_str(), ell, 1, &cluster, 0 };
-        return r->DrawGlyphRun(ctx, rtl ? x + advance : x, y, 0 /* NATURAL */, &run, &desc, NULL);
+        { tt::AppCall app; return r->DrawGlyphRun(ctx, rtl ? x + advance : x, y, 0 /* NATURAL */, &run, &desc, NULL); }
     }
     HRESULT WINAPI GetMetrics(DWRITE_INLINE_OBJECT_METRICS_ *m) override
     {
@@ -746,7 +746,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     FLOAT para_max() const { return vert() ? maxw : maxh; }   /* and across them */
     void font_metrics(Run &r, FLOAT size)
     {
-        DWRITE_FONT_METRICS_ m; r.face->GetMetrics(&m);
+        DWRITE_FONT_METRICS_ m; { tt::AppCall app; r.face->GetMetrics(&m); }
         FLOAT s = size / (m.designUnitsPerEm ? m.designUnitsPerEm : 2048);
         r.ascent = m.ascent * s; r.descent = m.descent * s; r.gap = m.lineGap * s; r.cap_height = m.capHeight * s;
         r.ul_pos = -m.underlinePosition * s; r.ul_thick = m.underlineThickness * s;
@@ -757,7 +757,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         const Props &p = L->spans[r.props].p;
         if (p.inl) {
             DWRITE_INLINE_OBJECT_METRICS_ m = {};
-            if (FAILED(p.inl->GetMetrics(&m))) m = {};
+            HRESULT ihr;
+            { tt::AppCall app; ihr = p.inl->GetMetrics(&m); }
+            if (FAILED(ihr)) m = {};
             r.inline_obj = true; r.obj_width = m.width; r.obj_baseline = m.baseline;
             r.ascent = m.baseline; r.descent = m.height - m.baseline;
             return S_OK;
@@ -1411,9 +1413,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         FLOAT &top = L->top;
         auto &spans = L->spans;
         BOOL nosnap = FALSE;
-        r->IsPixelSnappingDisabled(ctx, &nosnap);
+        { tt::AppCall app; r->IsPixelSnappingDisabled(ctx, &nosnap); }
         DWRITE_MATRIX_ m = { 1, 0, 0, 1, 0, 0 }; FLOAT dpp = 1;
-        if (!nosnap) { r->GetCurrentTransform(ctx, &m); r->GetPixelsPerDip(ctx, &dpp); }
+        if (!nosnap) { tt::AppCall app; r->GetCurrentTransform(ctx, &m); r->GetPixelsPerDip(ctx, &dpp); }
         /* whole device pixels for baselines (diagonal or anti-diagonal transforms, matching Windows) */
         auto snap = [&](FLOAT y) -> FLOAT {
             if (nosnap || !(dpp > 0.0f)) return y;
@@ -1440,7 +1442,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         bool vertical = reading >= 2;
         int base_angle = reading == 3 ? 3 /* 270 */ : 1 /* 90: the lines' direction on the page */;
         tt::ComPtr<IDWriteTextRenderer1> r1;
-        if (vertical) { void *p1 = NULL; if (r->QueryInterface(IID_IDWriteTextRenderer1, &p1) == S_OK && p1) r1 = tt::ComPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1)); }
+        if (vertical) { void *p1 = NULL; HRESULT qhr; { tt::AppCall app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); } if (qhr == S_OK && p1) r1 = tt::ComPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1)); }
         const Line *cur = nullptr;
         auto page = [&](FLOAT u, FLOAT v, FLOAT *x, FLOAT *y) { to_page(*L.get(), cur, u, v, x, y); *x += ox; *y += oy; };
         /* a box's top left corner on the page */
@@ -1449,8 +1451,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             *x = std::min(*x, x1); *y = std::min(*y, y1);
         };
         auto inline_obj = [&](FLOAT u, FLOAT v, FLOAT w, FLOAT h, IDWriteInlineObject *o, BOOL rtl, tt::IUnknown *e) -> HRESULT {
-            if (!vertical) return r->DrawInlineObject(ctx, ox + u, v, o, FALSE, rtl, e);
+            if (!vertical) { tt::AppCall app; return r->DrawInlineObject(ctx, ox + u, v, o, FALSE, rtl, e); }
             FLOAT x, y; page_box(u, v, w, h, &x, &y);
+            tt::AppCall app;
             return r1 ? r1->DrawInlineObject(ctx, x, y, base_angle, o, FALSE, rtl, e) : r->DrawInlineObject(ctx, x, y, o, FALSE, rtl, e);
         };
         for (const Line &l : lines) {
@@ -1499,10 +1502,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                         run.side, (UINT32)(grtl ? s.level | 1 : s.level)
                     };
                     DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)lloc.c_str(), (const WCHAR *)text.data() + t0, t1 - t0, cmap.data(), t0 };
-                    if (!vertical) hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get());
+                    if (!vertical) { tt::AppCall app; hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get()); }
                     else {
                         FLOAT x, y;
                         page(grtl != against ? s.x + s.width : s.x, vb + (against ? -run.shift : run.shift), &x, &y);
+                        tt::AppCall app;
                         hr = r1 ? r1->DrawGlyphRun(ctx, x, y, run.angle, mode, &gr, &desc, p.effect.get()) : r->DrawGlyphRun(ctx, x, y, mode, &gr, &desc, p.effect.get());
                     }
                     if (FAILED(hr)) return hr;
@@ -1536,10 +1540,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     sj++;
                 }
                 DWRITE_UNDERLINE_ u = { w, run.ul_thick, run.ul_pos, run.cap_height, vertical ? reading : rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
-                if (!vertical) hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, &u, p.effect.get());
+                if (!vertical) { tt::AppCall app; hr = r->DrawUnderline(ctx, rtl ? sx0 + w : sx0, by, &u, p.effect.get()); }
                 else {   /* along the line from its start on the page */
                     FLOAT x, y;
                     page(s.x, vb + run.shift, &x, &y);
+                    tt::AppCall app;
                     hr = r1 ? r1->DrawUnderline(ctx, x, y, base_angle, &u, p.effect.get()) : r->DrawUnderline(ctx, x, y, &u, p.effect.get());
                 }
                 if (FAILED(hr)) return hr;
@@ -1564,10 +1569,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     sj++;
                 }
                 DWRITE_STRIKETHROUGH_ st = { w, run.st_thick, run.st_pos, vertical ? reading : rtl ? 1 : 0, flow, (const WCHAR *)lloc.c_str(), mode };
-                if (!vertical) hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, &st, p.effect.get());
+                if (!vertical) { tt::AppCall app; hr = r->DrawStrikethrough(ctx, rtl ? sx0 + w : sx0, by, &st, p.effect.get()); }
                 else {
                     FLOAT x, y;
                     page(s.x, vb + run.shift, &x, &y);
+                    tt::AppCall app;
                     hr = r1 ? r1->DrawStrikethrough(ctx, x, y, base_angle, &st, p.effect.get()) : r->DrawStrikethrough(ctx, x, y, &st, p.effect.get());
                 }
                 if (FAILED(hr)) return hr;
@@ -1575,7 +1581,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
             if (l.sign && L->sign) {
                 DWRITE_INLINE_OBJECT_METRICS_ sm = {};
-                L->sign->GetMetrics(&sm);
+                { tt::AppCall app; L->sign->GetMetrics(&sm); }
                 hr = inline_obj(l.sign_x, vertical ? vb - sm.baseline : by - sm.baseline, sm.width, sm.height, L->sign.get(), reading == 1, NULL);
                 if (FAILED(hr)) return hr;
             }

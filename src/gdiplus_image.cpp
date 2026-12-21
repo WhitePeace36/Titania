@@ -76,45 +76,56 @@ std::vector<IWICMetadataReader_ *> blocks_of(tt::IUnknown *u)
 {
     std::vector<IWICMetadataReader_ *> r;
     IWICMetadataBlockReader_ *br = nullptr;
-    if (!u || u->QueryInterface(IID_IWICMetadataBlockReader, (void **)&br) != S_OK || !br) return r;
+    if (!u) return r;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = u->QueryInterface(IID_IWICMetadataBlockReader, (void **)&br); }
+    if (qhr != S_OK || !br) return r;
     UINT n = 0;
-    br->GetCount(&n);
+    { tt::AppCall app; br->GetCount(&n); }
     for (UINT i = 0; i < n; i++) {
         IWICMetadataReader_ *m = nullptr;
-        if (br->GetReaderByIndex(i, &m) == S_OK && m) r.push_back(m);
+        HRESULT ghr;
+        { tt::AppCall app; ghr = br->GetReaderByIndex(i, &m); }
+        if (ghr == S_OK && m) r.push_back(m);
     }
-    br->Release();
+    { tt::AppCall app; br->Release(); }
     return r;
 }
-void release_all(std::vector<IWICMetadataReader_ *> &v) { for (auto *m : v) m->Release(); v.clear(); }
-GUID format_of(IWICMetadataReader_ *m) { GUID g{}; m->GetMetadataFormat(&g); return g; }
+void release_all(std::vector<IWICMetadataReader_ *> &v) { for (auto *m : v) { tt::AppCall app; m->Release(); } v.clear(); }
+GUID format_of(IWICMetadataReader_ *m) { GUID g{}; { tt::AppCall app; m->GetMetadataFormat(&g); } return g; }
 /* the value of a named item ("Delay") */
 bool named_value(IWICMetadataReader_ *m, const char16_t *name, PROPVARIANT *v)
 {
     PROPVARIANT id{};
     id.vt = VT_LPWSTR; id.pwszVal = (WCHAR *)name;
     memset(v, 0, sizeof *v);
-    return m->GetValue(nullptr, &id, v) == S_OK;
+    HRESULT hr;
+    { tt::AppCall app; hr = m->GetValue(nullptr, &id, v); }
+    return hr == S_OK;
 }
 
 /* an IFD reader's items, nested IFDs (EXIF, GPS, interoperability) flattened after it */
 void ifd_props(IWICMetadataReader_ *m, std::vector<GpProp> &out, int depth)
 {
     UINT n = 0;
-    m->GetCount(&n);
+    { tt::AppCall app; m->GetCount(&n); }
     std::vector<IWICMetadataReader_ *> subs;
     for (UINT i = 0; i < n; i++) {
         PROPVARIANT id{}, v{};
-        if (m->GetValueByIndex(i, nullptr, &id, &v) != S_OK) continue;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = m->GetValueByIndex(i, nullptr, &id, &v); }
+        if (ghr != S_OK) continue;
         if (id.vt == VT_UI2) {
             if (v.vt == VT_UNKNOWN && v.punkVal && depth < 3) {
                 IWICMetadataReader_ *sub = nullptr;
-                if (((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&sub) == S_OK) subs.push_back(sub);
+                HRESULT qhr;
+                { tt::AppCall app; qhr = ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&sub); }
+                if (qhr == S_OK) subs.push_back(sub);
             } else pv_to_prop(v, (USHORT)id.uhVal, out);
         }
         wic_pv_clear(&id); wic_pv_clear(&v);
     }
-    for (auto *s : subs) { ifd_props(s, out, depth + 1); s->Release(); }
+    for (auto *s : subs) { ifd_props(s, out, depth + 1); { tt::AppCall app; s->Release(); } }
 }
 
 inline uint32_t be32(const BYTE *p) { return tt_rd32_be(p); }
@@ -306,9 +317,13 @@ void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
                 else if (g == GUID_MetadataFormatApp1) {
                     /* APP1: one item whose value is the IFD0 reader */
                     PROPVARIANT id{}, v{};
-                    if (m->GetValueByIndex(0, nullptr, &id, &v) == S_OK && v.vt == VT_UNKNOWN && v.punkVal) {
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = m->GetValueByIndex(0, nullptr, &id, &v); }
+                    if (ghr == S_OK && v.vt == VT_UNKNOWN && v.punkVal) {
                         IWICMetadataReader_ *ifd = nullptr;
-                        if (((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&ifd) == S_OK) { ifd_props(ifd, out, 0); ifd->Release(); }
+                        HRESULT qhr;
+                        { tt::AppCall app; qhr = ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&ifd); }
+                        if (qhr == S_OK) { ifd_props(ifd, out, 0); { tt::AppCall app; ifd->Release(); } }
                     }
                     wic_pv_clear(&id); wic_pv_clear(&v);
                 }

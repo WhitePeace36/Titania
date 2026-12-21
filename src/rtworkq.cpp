@@ -59,7 +59,16 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG n = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!n) { unreg(); delete this; }
+        if (!n) {
+            unreg();
+            tt::IUnknown *o = object; object = nullptr;
+            tt::IUnknown *s = state; state = nullptr;
+            IMFAsyncCallback_ *cb = pCallback; pCallback = nullptr;
+            delete this;
+            if (o) { tt::AppCall app; o->Release(); }
+            if (s) { tt::AppCall app; s->Release(); }
+            if (cb) { tt::AppCall app; cb->Release(); }
+        }
         return n;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -184,9 +193,9 @@ void AsyncResult::unreg()
 AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
     : pCallback(cb), object(o), state(s)
 {
-    if (o) o->AddRef();
-    if (s) s->AddRef();
-    if (cb) cb->AddRef();
+    if (o) { tt::AppCall app; o->AddRef(); }
+    if (s) { tt::AppCall app; s->AddRef(); }
+    if (cb) { tt::AppCall app; cb->AddRef(); }
 }
 
 AsyncResult::~AsyncResult()
@@ -208,9 +217,9 @@ AsyncResult::~AsyncResult()
         if (fn) fn(hEvent);
         hEvent = nullptr;
     }
-    if (object) object->Release();
-    if (state) state->Release();
-    if (pCallback) pCallback->Release();
+    if (object) { tt::AppCall app; object->Release(); }
+    if (state) { tt::AppCall app; state->Release(); }
+    if (pCallback) { tt::AppCall app; pCallback->Release(); }
 }
 __thread int in_platform_transition = 0;
 struct PlatformEvBox {
@@ -221,8 +230,9 @@ struct PlatformEvBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IRtwqPlatformEvents_ *ev = p;
             delete this;
+            if (ev) { tt::AppCall app; ev->Release(); }
         }
     }
 };
@@ -807,7 +817,7 @@ bool take_item(TimedItem *it)
 {
     tt::ScopedLock l(timed_lock);
     for (size_t i = 0; i < timed_items.size(); i++)
-        if (timed_items[i] == it) { timed_items.erase(timed_items.begin() + (long)i); return true; }
+        if (timed_items[i] == it) { timed_items[i] = timed_items.back(); timed_items.pop_back(); return true; }
     return false;
 }
 
@@ -920,7 +930,7 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
     {
         tt::ScopedLock l(timed_lock);
         for (size_t i = 0; i < timed_items.size(); i++)
-            if (match(timed_items[i], key)) { it = timed_items[i]; timed_items.erase(timed_items.begin() + (long)i); break; }
+            if (match(timed_items[i], key)) { it = timed_items[i]; timed_items[i] = timed_items.back(); timed_items.pop_back(); break; }
     }
     if (!it) return RTWQ_E_NOT_FOUND;
     stop_item(it, false);
@@ -1245,7 +1255,8 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
             if (user_queues[i]->id != queue) continue;
             if (--user_queues[i]->locks) return S_OK;
             q = user_queues[i];
-            user_queues.erase(user_queues.begin() + (long)i);
+            user_queues[i] = user_queues.back();
+            user_queues.pop_back();
             break;
         }
     }
@@ -1421,7 +1432,8 @@ HRESULT tt_rtwq_unjoin_work_queue(DWORD queue, HANDLE cookie)
         tt::ScopedLock l(aux_lock);
         for (size_t i = 0; i < join_entries.size(); i++) {
             if (join_entries[i].queue == queue && join_entries[i].cookie == cookie) {
-                join_entries.erase(join_entries.begin() + (long)i);
+                join_entries[i] = join_entries.back();
+                join_entries.pop_back();
                 found = true;
                 break;
             }
@@ -1629,7 +1641,8 @@ HRESULT tt_rtwq_cancel_deadline(HANDLE request)
     tt::ScopedLock l(aux_lock);
     for (size_t i = 0; i < deadline_entries.size(); i++) {
         if (deadline_entries[i].handle == request) {
-            deadline_entries.erase(deadline_entries.begin() + (long)i);
+            deadline_entries[i] = deadline_entries.back();
+            deadline_entries.pop_back();
             return S_OK;
         }
     }

@@ -65,9 +65,9 @@ public:
 
     ~RecordInfo()
     {
-        for (Field &f : fields) if (f.sub) f.sub->Release();
+        for (Field &f : fields) if (f.sub) { tt::AppCall app; f.sub->Release(); }
         tt_SysFreeString(name);
-        if (ti) ti->Release();
+        if (ti) { tt::AppCall app; ti->Release(); }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -99,7 +99,7 @@ public:
             break;
         }
         case VT_VARIANT: tt_VariantClear((VARIANT *)p); break;
-        case VT_RECORD: f.sub->RecordClear(p); break;
+        case VT_RECORD: { tt::AppCall app; f.sub->RecordClear(p); } break;
         }
     }
     HRESULT WINAPI RecordClear(void *p) override
@@ -127,7 +127,7 @@ public:
             break;
         }
         case VT_VARIANT: tt_VariantInit((VARIANT *)d); return tt_VariantCopy((VARIANT *)d, (const VARIANT *)s);
-        case VT_RECORD: memset(d, 0, f.size); return f.sub->RecordCopy(const_cast<uint8_t *>(s), d);
+        case VT_RECORD: memset(d, 0, f.size); { tt::AppCall app; return f.sub->RecordCopy(const_cast<uint8_t *>(s), d); }
         }
         return S_OK;
     }
@@ -156,7 +156,7 @@ public:
         return name && !*n ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI GetSize(ULONG *n) override { if (!n) return E_INVALIDARG; *n = size; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(ITypeInfo **out) override { if (!out) return E_INVALIDARG; ti->AddRef(); *out = ti; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(ITypeInfo **out) override { if (!out) return E_INVALIDARG; { tt::AppCall app; ti->AddRef(); } *out = ti; return S_OK; }
     const Field *find(const WCHAR *n) const
     {
         if (!n) return nullptr;
@@ -174,8 +174,9 @@ public:
         if (f->vt == VT_VARIANT) return tt_VariantCopy(v, (const VARIANT *)p);
         if (f->vt == VT_RECORD) {
             void *r = nullptr;
-            if ((hr = f->sub->RecordCreateCopy(const_cast<uint8_t *>(p), &r)) < 0) return hr;
-            f->sub->AddRef();
+            { tt::AppCall app; hr = f->sub->RecordCreateCopy(const_cast<uint8_t *>(p), &r); }
+            if (hr < 0) return hr;
+            { tt::AppCall app; f->sub->AddRef(); }
             v->rec.pvRecord = r; v->rec.pRecInfo = (tt::IUnknown *)f->sub; v->vt = VT_RECORD;
             return S_OK;
         }
@@ -262,8 +263,11 @@ public:
     }
     BOOL WINAPI IsMatchingType(IRecordInfo *o) override
     {
+        if (!o) return FALSE;
         GUID g{};
-        return o && o->GetGuid(&g) >= 0 && g == guid;
+        HRESULT hr;
+        { tt::AppCall app; hr = o->GetGuid(&g); }
+        return hr >= 0 && g == guid;
     }
     void *WINAPI RecordCreate() override
     {
@@ -324,10 +328,12 @@ HRESULT field_vt(Build &b, ITypeInfo *owner, const TYPEDESC &td, VARTYPE *vt, UL
         return *sz ? S_OK : DISP_E_BADVARTYPE;
     }
     ITypeInfo *ref = nullptr;
-    HRESULT hr = owner->GetRefTypeInfo(td.hreftype, &ref);
+    HRESULT hr;
+    { tt::AppCall app; hr = owner->GetRefTypeInfo(td.hreftype, &ref); }
     if (hr < 0) return hr;
     TYPEATTR *a = nullptr;
-    if ((hr = ref->GetTypeAttr(&a)) < 0) { ref->Release(); return hr; }
+    { tt::AppCall app; hr = ref->GetTypeAttr(&a); }
+    if (hr < 0) { { tt::AppCall app; ref->Release(); } return hr; }
     switch (a->typekind) {
     case TKIND_ALIAS: hr = field_vt(b, ref, a->tdescAlias, vt, sz, sub, depth + 1); break;
     case TKIND_ENUM: *vt = VT_I4; *sz = 4; break;
@@ -336,13 +342,12 @@ HRESULT field_vt(Build &b, ITypeInfo *owner, const TYPEDESC &td, VARTYPE *vt, UL
     case TKIND_COCLASS: *vt = VT_UNKNOWN; *sz = sizeof(void *); break;
     case TKIND_RECORD:
         if (!sub) { *vt = VT_RECORD; *sz = a->cbSizeInstance; }
-        else if ((hr = make(b, ref, sub, depth + 1)) >= 0) { *vt = VT_RECORD; (*sub)->GetSize(sz); }
+        else if ((hr = make(b, ref, sub, depth + 1)) >= 0) { *vt = VT_RECORD; { tt::AppCall app; (*sub)->GetSize(sz); } }
         break;
     case TKIND_UNION: *vt = VT_CARRAY; *sz = a->cbSizeInstance; break;   /* plain bytes */
     default: hr = DISP_E_BADVARTYPE; break;
     }
-    ref->ReleaseTypeAttr(a);
-    ref->Release();
+    { tt::AppCall app; ref->ReleaseTypeAttr(a); ref->Release(); }
     return hr;
 }
 bool owned(VARTYPE vt) { return (vt & VT_ARRAY) || vt == VT_BSTR || vt == VT_UNKNOWN || vt == VT_DISPATCH || vt == VT_VARIANT || vt == VT_RECORD; }
@@ -368,38 +373,41 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
     if (depth > MAX_NEST) return TYPE_E_CANTLOADLIBRARY;
     if (auto d = b.done.find(ti); d != b.done.end()) { d->second->AddRef(); *out = d->second; return S_OK; }
     TYPEATTR *a = nullptr;
-    HRESULT hr = ti->GetTypeAttr(&a);
+    HRESULT hr;
+    { tt::AppCall app; hr = ti->GetTypeAttr(&a); }
     if (hr < 0) return hr;
     if (a->typekind == TKIND_ALIAS && a->tdescAlias.vt == VT_USERDEFINED) {   /* typedef struct tagX X: the record */
         ITypeInfo *ref = nullptr;
-        hr = ti->GetRefTypeInfo(a->tdescAlias.hreftype, &ref);
-        ti->ReleaseTypeAttr(a);
+        { tt::AppCall app; hr = ti->GetRefTypeInfo(a->tdescAlias.hreftype, &ref); ti->ReleaseTypeAttr(a); }
         if (hr < 0) return hr;
         hr = make(b, ref, out, depth + 1);
-        ref->Release();
+        { tt::AppCall app; ref->Release(); }
         return hr;
     }
-    if (a->typekind != TKIND_RECORD) { ti->ReleaseTypeAttr(a); return E_INVALIDARG; }
+    if (a->typekind != TKIND_RECORD) { { tt::AppCall app; ti->ReleaseTypeAttr(a); } return E_INVALIDARG; }
     RecordInfo *r = new RecordInfo;
-    ti->AddRef(); r->ti = ti;
+    { tt::AppCall app; ti->AddRef(); } r->ti = ti;
     r->guid = a->guid; r->size = a->cbSizeInstance;
     WORD nvars = a->cVars;
-    ti->ReleaseTypeAttr(a);
+    { tt::AppCall app; ti->ReleaseTypeAttr(a); }
     if ((b.fields += nvars) > MAX_FIELDS) { r->Release(); return TYPE_E_CANTLOADLIBRARY; }
-    ti->GetDocumentation(-1 /* MEMBERID_NIL */, &r->name, nullptr, nullptr, nullptr);
+    { tt::AppCall app; ti->GetDocumentation(-1 /* MEMBERID_NIL */, &r->name, nullptr, nullptr, nullptr); }
     for (WORD i = 0; i < nvars && hr >= 0; i++) {
         VARDESC *vd = nullptr;
-        if ((hr = ti->GetVarDesc(i, &vd)) < 0) break;
+        { tt::AppCall app; hr = ti->GetVarDesc(i, &vd); }
+        if (hr < 0) break;
         if (vd->varkind == VAR_PERINSTANCE) {
             RecordInfo::Field f{};
             f.off = vd->oInst;
             hr = field_vt(b, ti, vd->elemdescVar.tdesc, &f.vt, &f.size, &f.sub, depth);
             if (hr >= 0 && (f.off > r->size || f.size > r->size - f.off)) hr = TYPE_E_CANTLOADLIBRARY;   /* inside the record */
             BSTR nm = nullptr; UINT got = 0;
-            if (hr >= 0 && ti->GetNames(vd->memid, &nm, 1, &got) >= 0 && got && nm) { f.name = nm; tt_SysFreeString(nm); }
-            if (hr >= 0) r->fields.push_back(f); else if (f.sub) f.sub->Release();
+            HRESULT nhr = E_FAIL;
+            if (hr >= 0) { tt::AppCall app; nhr = ti->GetNames(vd->memid, &nm, 1, &got); }
+            if (hr >= 0 && nhr >= 0 && got && nm) { f.name = nm; tt_SysFreeString(nm); }
+            if (hr >= 0) r->fields.push_back(f); else if (f.sub) { tt::AppCall app; f.sub->Release(); }
         }
-        ti->ReleaseVarDesc(vd);
+        { tt::AppCall app; ti->ReleaseVarDesc(vd); }
     }
     if (hr >= 0 && overlaps(r->fields)) hr = TYPE_E_CANTLOADLIBRARY;
     if (hr < 0) { r->Release(); return hr; }

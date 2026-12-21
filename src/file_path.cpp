@@ -799,21 +799,27 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
     tt::Ref s = tt::handle(h1, TT_OBJ_FILE);
     struct stat ss;
-    if (!s || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { tt_handle_close(h1); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!s || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { if (s) tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     char *ub = nullptr;
-    if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) { tt_handle_close(h1); tt_set_last_error(eb); return FALSE; }
+    if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(eb); return FALSE; }
     struct stat ds;
     bool same = ub && !stat(ub, &ds) && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
     free(ub);
-    if (same) { tt_handle_close(h1); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
+    if (same) { tt_handle_close_if(h1, s.get()); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
     bool can_delete_dst = true;
     HANDLE h2 = create_file(b, GENERIC_WRITE | 0x10000u /* DELETE */, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
     if (h2 == INVALID_HANDLE_VALUE && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) {
         can_delete_dst = false;
         h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
     }
-    if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close(h1); tt_set_last_error(e); return FALSE; }
+    if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close_if(h1, s.get()); tt_set_last_error(e); return FALSE; }
     tt::Ref d = tt::handle(h2, TT_OBJ_FILE);
+    if (!d || d->u.file.fd < 0) {
+        if (d) tt_handle_close_if(h2, d.get());
+        tt_handle_close_if(h1, s.get());
+        tt_set_last_error(d ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     int in = s->u.file.fd, out = d->u.file.fd;
     DWORD err = 0;
     uint64_t total = (uint64_t)ss.st_size, done = 0;
@@ -821,7 +827,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
         if (cancel && *(volatile BOOL *)cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
         if (!progress) return true;
         LARGE_INTEGER_ t, n; t.QuadPart = (LONGLONG)total; n.QuadPart = (LONGLONG)done;
-        DWORD r = progress(t, n, t, n, 1, reason, h1, h2, data);
+        DWORD r;
+        { tt::AppCall app; r = progress(t, n, t, n, 1, reason, h1, h2, data); }
         if (r == 3 /* PROGRESS_QUIET */) progress = nullptr;
         else if (r == 1 /* PROGRESS_CANCEL */ || r == 2 /* PROGRESS_STOP */) { err = r == 1 ? 1235 : 1235 | 0x80000000u; return false; }
         return true;
@@ -858,7 +865,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     } else if (can_delete_dst) {
         d->u.file.delete_on_close = true;
     }
-    tt_handle_close(h1); tt_handle_close(h2);
+    if (s) tt_handle_close_if(h1, s.get());
+    if (d) tt_handle_close_if(h2, d.get());
     if (err) { tt_set_last_error(err); return FALSE; }
     char *u = tt_win_to_unix(b); tt_shortcuts_changed_unix(u); free(u);
     tt_set_last_error(0);

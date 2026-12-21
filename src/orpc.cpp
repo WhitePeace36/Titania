@@ -263,8 +263,24 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
 
 /* ------------------------------------------------------------------ apartments (STA call queues) */
 
-struct Job { void (*fn)(void *); void *arg; bool done, started, async; WPARAM seq;   /* async: nobody waits, drain frees it */
-             void (*fail)(void *); };   /* run instead of fn when the apartment ends first (answers a queued call) */
+struct Job {
+    void (*fn)(void *);
+    void *arg;
+    void (*fail)(void *);   /* run instead of fn when the apartment ends first (answers a queued call) */
+    WPARAM seq;
+    LONG refs;              /* 1 for async (worker), 2 for sync (caller + worker) */
+    uint32_t state;         /* 0: pending, 1: done (S_OK), 2: disconnected */
+    bool async;             /* async: nobody waits, drain/apartment_ended holds the sole ref */
+    void complete(uint32_t st)
+    {
+        __atomic_store_n(&state, st, __ATOMIC_RELEASE);
+        tt_futex_wake(&state, 1);
+    }
+    void unref()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+    }
+};
 struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::deque<Job *> q; bool dead; int users;
              int waits;            /* rpc() waits of the apartment's thread polling efd (nested calls) */
              bool free_pending;     /* ended inside such a wait: the outermost one frees it */
@@ -292,14 +308,10 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
         pthread_mutex_lock(&a->lock);
         if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); break; }
         Job *j = a->q.front(); a->q.pop_front();
-        j->started = true;
         pthread_mutex_unlock(&a->lock);
         j->fn(j->arg);
-        if (j->async) { delete j; continue; }
-        pthread_mutex_lock(&a->lock);
-        j->done = true;
-        pthread_cond_broadcast(&a->cond);
-        pthread_mutex_unlock(&a->lock);
+        if (!j->async) j->complete(1);
+        j->unref();
     }
     if (!--a->waits && a->free_pending) apt_free(a);
 }
@@ -345,7 +357,11 @@ void apt_free(Apt *a)
     while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE)) pthread_cond_wait(&a->cond, &a->lock);
     pthread_mutex_unlock(&a->lock);
     tt_thread *me = tt_current();
-    while (me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST)) sched_yield();   /* a SendMessage waking it (rpc) */
+    for (unsigned spin = 0; me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST); spin++) {
+        if (spin < 64) __builtin_ia32_pause();
+        else if (spin < 128) sched_yield();
+        else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
+    }
     close(a->efd);
     pthread_mutex_destroy(&a->lock);
     pthread_cond_destroy(&a->cond);
@@ -365,14 +381,14 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job *j = new Job{ f, arg, false, false, true, 0, fail };
+    Job *j = new Job{ f, arg, fail, 0, 1, 0, true };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
     WPARAM seq = j->seq;
     pthread_mutex_unlock(&a->lock);
     if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, seq, 0); }
-    else delete j;
+    else j->unref();
     pthread_mutex_lock(&a->lock);
     if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
     pthread_mutex_unlock(&a->lock);
@@ -386,30 +402,31 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     {
         tt::ScopedLock l(apts_lock);
         for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
-        if (a) __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);   /* apartment_ended frees the record (and its eventfd) once no caller uses it */
+        if (a) __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);   /* keeps a alive during enqueue + post only */
     }
     if (!a) return RPC_E_DISCONNECTED_;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job j{ f, arg, false, false, false, 0, fail };
+    /* Heap-allocated refcounted Job: survives TerminateThread on the caller without stack UAF or a->users deadlock. */
+    Job *j = new Job{ f, arg, fail, 0, 2, 0, false };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
-    if (!dead) { j.seq = ++a->seq; a->q.push_back(&j); }
-    WPARAM seq = j.seq;
+    if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
+    WPARAM seq = j->seq;
     pthread_mutex_unlock(&a->lock);
     if (!dead) {
         uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
         post(a->hwnd, WM_ORPC, seq, 0);
     }
     pthread_mutex_lock(&a->lock);
-    /* a job that started runs to its end even when it ends the apartment (CoUninitialize inside the call):
-     * its frame lives here (bug, review 103 R4: the caller returned under it and replied twice) */
-    while (!j.done && !(a->dead && !j.started)) pthread_cond_wait(&a->cond, &a->lock);
-    bool done = j.done;
-    if (!done) for (size_t i = 0; i < a->q.size(); i++) if (a->q[i] == &j) a->q.erase(a->q.begin() + (long)i);
     if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
     pthread_mutex_unlock(&a->lock);
-    return done ? S_OK : RPC_E_DISCONNECTED_;
+    if (dead) { delete j; return RPC_E_DISCONNECTED_; }
+    uint32_t st;
+    while ((st = __atomic_load_n(&j->state, __ATOMIC_ACQUIRE)) == 0)
+        tt_futex_wait(&j->state, 0, nullptr);
+    j->unref();
+    return st == 1 ? S_OK : RPC_E_DISCONNECTED_;
 }
 
 /* ------------------------------------------------------------------ exported objects */
@@ -437,7 +454,8 @@ void unpin_export(Export *e, pthread_t self)
     tt::ScopedLock l(exp_lock);
     for (size_t i = 0; i < exp_pinners.size(); i++) {
         if (exp_pinners[i].e == e && pthread_equal(exp_pinners[i].tid, self)) {
-            exp_pinners.erase(exp_pinners.begin() + (long)i);
+            exp_pinners[i] = exp_pinners.back();
+            exp_pinners.pop_back();
             break;
         }
     }
@@ -451,10 +469,11 @@ int32_t &refs_of(Export *e, DWORD pid)
     return e->refs.back().second;
 }
 bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
-void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+void release_thunk(void *arg) { tt::AppCall app; static_cast<tt::IUnknown *>(arg)->Release(); }
 void disconnect_thunk(void *arg)
 {
     auto *s = static_cast<tt::IUnknown *>(arg);
+    tt::AppCall app;
     ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer/IRpcProxyBuffer::Disconnect */
 }
 /* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007, moniker.c) */
@@ -558,7 +577,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
             pin_export_locked(e, self);
         }
     }
-    id->AddRef();
+    { tt::AppCall app; id->AddRef(); }
     unpin_export(e, self);
     if (upgrade_ec) {
         tt_extconn_acquire(id, iid);
@@ -573,15 +592,15 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
             }
         }
         if (!upgraded) tt_extconn_release(id, iid);
-        id->Release();
+        { tt::AppCall app; id->Release(); }
         if (disc) { *hr = RPC_E_DISCONNECTED_; return false; }
         return true;
     }
     const Iface *d = lookup(iid);
-    if (!d) { id->Release(); *hr = E_NOINTERFACE; return false; }
+    if (!d) { { tt::AppCall app; id->Release(); } *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
-    *hr = id->QueryInterface(iid, (void **)&itf);
-    if (*hr < 0 || !itf) { id->Release(); if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
+    { tt::AppCall app; *hr = id->QueryInterface(iid, (void **)&itf); }
+    if (*hr < 0 || !itf) { { tt::AppCall app; id->Release(); } if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *dup = itf;
     bool added = false;
     if (extconn) tt_extconn_acquire(id, iid);
@@ -601,8 +620,8 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
         }
     }
     if (extconn && !added) tt_extconn_release(id, iid);
-    if (dup) dup->Release();
-    id->Release();
+    if (dup) { tt::AppCall app; dup->Release(); }
+    { tt::AppCall app; id->Release(); }
     return true;
 }
 
@@ -683,7 +702,7 @@ DWORD WINAPI listener_thread(void *)
             DWORD pid = pids[i - 2];
             {
                 tt::ScopedLock l(server_lock);
-                for (size_t k = 0; k < watches.size(); k++) if (watches[k].pid == pid) { close(watches[k].fd); watches.erase(watches.begin() + (long)k); break; }
+                for (size_t k = 0; k < watches.size(); k++) if (watches[k].pid == pid) { close(watches[k].fd); watches[k] = watches.back(); watches.pop_back(); break; }
             }
             client_died_async(pid);
         }
@@ -776,7 +795,7 @@ void conn_drop(TConn *c)
 {
     TConns *t = (TConns *)pthread_getspecific(tconn_key);
     if (!t) return;
-    for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { close(c->c.fd); delete c; t->v.erase(t->v.begin() + (long)i); return; }
+    for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { close(c->c.fd); delete c; t->v[i] = t->v.back(); t->v.pop_back(); return; }
 }
 void conn_release(TConn *c)
 {
@@ -1388,14 +1407,14 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     typedef HRESULT (WINAPI *create_proxy_t)(tt::IUnknown *, tt::IUnknown *, const GUID &, tt::IUnknown **, void **);
     tt::IUnknown *buf = nullptr;
     void *itf = nullptr;
-    hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf);
-    if (hr < 0 || !buf || !itf) { if (buf) buf->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+    { tt::AppCall app; hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf); }
+    if (hr < 0 || !buf || !itf) { if (buf) { tt::AppCall app; buf->Release(); } return hr < 0 ? hr : E_NOINTERFACE; }
     mgr_release(m);   /* the proxy's reference on its outer unknown: the manager owns the proxy (no cycle) */
     ClientChannel *ch = new ClientChannel;
     ch->pid = m->pid; ch->oid = m->oid; ch->iid = iid;
-    hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch);   /* IRpcProxyBuffer::Connect */
+    { tt::AppCall app; hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch); }   /* IRpcProxyBuffer::Connect */
     ch->Release();
-    if (hr < 0) { buf->Release(); return hr; }
+    if (hr < 0) { { tt::AppCall app; buf->Release(); } return hr; }
     void *existing_itf = nullptr;
     {
         tt::ScopedLock l(m->lock);
@@ -1417,8 +1436,7 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
             return S_OK;
         }
     }
-    ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf);
-    buf->Release();
+    { tt::AppCall app; ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf); buf->Release(); }
     *out = existing_itf;
     return S_OK;
 }
@@ -1439,17 +1457,18 @@ void exec_ndr(CallJob &j)
         itf = stub ? nullptr : x->itf;
         if (stub || itf) pin_export_locked(j.e, self);
     }
-    if (stub) { stub->AddRef(); unpin_export(j.e, self); }
-    else if (itf) { itf->AddRef(); unpin_export(j.e, self); }
+    if (stub) { { tt::AppCall app; stub->AddRef(); } unpin_export(j.e, self); }
+    else if (itf) { { tt::AppCall app; itf->AddRef(); } unpin_export(j.e, self); }
     if (!stub) {
         if (!itf) { j.st = (HRESULT)0x80010108; return; }   /* RPC_E_DISCONNECTED */
         typedef HRESULT (WINAPI *create_stub_t)(tt::IUnknown *, const GUID &, tt::IUnknown *, tt::IUnknown **);
         tt::IUnknown *s = nullptr;
-        HRESULT hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s);
-        itf->Release();
+        HRESULT hr;
+        { tt::AppCall app; hr = ((create_stub_t)(*(void ***)x->desc->ps)[4])(x->desc->ps, x->iid, itf, &s); }
+        { tt::AppCall app; itf->Release(); }
         if (hr < 0 || !s) { j.st = hr < 0 ? hr : E_NOINTERFACE; return; }
         /* take an extra ref unlocked so installing x->stub needs no AddRef under exp_lock */
-        s->AddRef();
+        { tt::AppCall app; s->AddRef(); }
         tt::IUnknown *existing = nullptr;
         bool release_extra = false;
         {
@@ -1464,7 +1483,7 @@ void exec_ndr(CallJob &j)
             }
         }
         if (existing) {
-            existing->AddRef();
+            { tt::AppCall app; existing->AddRef(); }
             unpin_export(j.e, self);
             safe_disconnect(s);
             safe_release(s);
@@ -1500,7 +1519,7 @@ void exec_ndr(CallJob &j)
     struct NdrInvokeArg { invoke_t fn; tt::IUnknown *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *chan; HRESULT hr; };
     NdrInvokeArg nia = { (invoke_t)(*(void ***)stub)[5], stub, &msg, &chan, S_OK };
     DWORD code = 0;
-    if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, nullptr, nullptr, &code))
+    if (!tt_seh_guard([](void *arg) { NdrInvokeArg *a = (NdrInvokeArg *)arg; tt::AppCall app; a->hr = a->fn(a->stub, a->msg, a->chan); }, &nia, nullptr, nullptr, &code))
         nia.hr = code ? ((LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF))) : (HRESULT)0x80010105 /* RPC_E_SERVERFAULT */;
     HRESULT hr = nia.hr;
     tt_com_call_client = outer;
@@ -1568,7 +1587,7 @@ void serve(Conn &c, DWORD client)
             if (obj) {
                 ObjRef ref;
                 hr = tt_orpc_export_class(obj, iid, client, apt, &ref);
-                obj->Release();
+                { tt::AppCall app; obj->Release(); }
                 if (hr >= 0) w.v(ref);
             }
             st = hr;
@@ -1679,7 +1698,9 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     }
     if (!ensure_server()) return E_OUTOFMEMORY;
     tt::IUnknown *id = nullptr;
-    if (itf->QueryInterface(IID_IUnknown, (void **)&id) < 0 || !id) return E_NOINTERFACE;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = itf->QueryInterface(IID_IUnknown, (void **)&id); }
+    if (qhr < 0 || !id) return E_NOINTERFACE;
     long apt = export_apt_override != -2 ? export_apt_override : tt_com_apartment();
     if (apt < 0) apt = 0;
     if (apt > 0 && apt == tt_com_apartment()) sta_here();
@@ -1702,7 +1723,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     }
     hold_locked(e);
     pthread_mutex_unlock(&exp_lock);
-    if (drop_id) drop_id->Release();
+    if (drop_id) { tt::AppCall app; drop_id->Release(); }
     HRESULT hr = S_OK;
     bool ok = export_itf_add(e, iid, &hr, extconn);
     pthread_mutex_lock(&exp_lock);
@@ -1727,7 +1748,7 @@ void orpc::unexport_ref(const ObjRef &ref, DWORD dest)
 
 namespace {
 struct OwnQi { tt::IUnknown *u; GUID iid; void **out; HRESULT hr; };
-void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; q.hr = q.u->QueryInterface(q.iid, q.out); }
+void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; tt::AppCall app; q.hr = q.u->QueryInterface(q.iid, q.out); }
 }
 HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from)
 {
@@ -2046,7 +2067,7 @@ void orpc::apartment_ended(long apt)
     Apt *a = nullptr;
     {
         tt::ScopedLock l(apts_lock);
-        for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts.erase(apts.begin() + (long)i); break; }
+        for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts[i] = apts.back(); apts.pop_back(); break; }
     }
     if (!a) return;
     /* posted releases of this apartment's objects run now, on its thread; the queued calls fail with
@@ -2055,17 +2076,14 @@ void orpc::apartment_ended(long apt)
     for (;;) {
         Job *j = nullptr;
         pthread_mutex_lock(&a->lock);
-        for (size_t i = 0; i < a->q.size(); i++) if (a->q[i]->async || a->q[i]->fail) { j = a->q[i]; a->q.erase(a->q.begin() + (long)i); break; }
-        if (!j) { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
-        else j->started = true;
+        if (!a->q.empty()) { j = a->q.front(); a->q.pop_front(); }
+        else { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
         pthread_mutex_unlock(&a->lock);
         if (!j) break;
-        if (j->async) { (j->fail ? j->fail : j->fn)(j->arg); delete j; continue; }
-        j->fail(j->arg);
-        pthread_mutex_lock(&a->lock);
-        j->done = true;
-        pthread_cond_broadcast(&a->cond);
-        pthread_mutex_unlock(&a->lock);
+        if (j->async) { (j->fail ? j->fail : j->fn)(j->arg); j->unref(); continue; }
+        if (j->fail) { j->fail(j->arg); j->complete(1); }
+        else j->complete(2);
+        j->unref();
     }
     /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
      * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
