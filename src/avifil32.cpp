@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "util/dib.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
 #include "com.h"
 #include "ffmpeg_libs.h"
@@ -430,38 +431,12 @@ static void append_bytes(std::vector<uint8_t> &v, const void *p, size_t n)
 
 static bool pread_exact(int fd, uint64_t off, void *buf, size_t len)
 {
-    if (len == 0) return true;
-    uint8_t *dst = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < len) {
-        if (off > (uint64_t)std::numeric_limits<off_t>::max() - got) return false;
-        ssize_t r = pread(fd, dst + got, len - got, (off_t)(off + got));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        got += (size_t)r;
-    }
-    return true;
+    return tt_pread_all(fd, buf, len, off);
 }
 
 static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t len)
 {
-    if (len == 0) return true;
-    const uint8_t *src = (const uint8_t *)buf;
-    size_t done = 0;
-    while (done < len) {
-        if (off > (uint64_t)std::numeric_limits<off_t>::max() - done) return false;
-        ssize_t r = pwrite(fd, src + done, len - done, (off_t)(off + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        done += (size_t)r;
-    }
-    return true;
+    return tt_pwrite_all(fd, buf, len, off);
 }
 
 static bool copy_fd_range(int src_fd, uint64_t src_off, int dst_fd, uint64_t dst_off, uint64_t len)

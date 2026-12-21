@@ -26,6 +26,7 @@
  * TITANIA_SHORTCUTS=0 turns the automatic sync off.
  */
 #include "lnk.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include <dirent.h>
 #include <errno.h>
@@ -350,11 +351,12 @@ std::string icon_png(const Blob &img, int *px)
     if (bpp > 8) ncol = 0;
     if (hsz > img.n || ncol > (img.n - hsz) / 4) return "";
     size_t pal = hsz, bits = pal + (size_t)ncol * 4;
-    size_t xstride = (((size_t)w * bpp + 31) / 32) * 4, astride = (((size_t)w + 31) / 32) * 4;
-    size_t xbytes = xstride * (size_t)hh, abytes = astride * (size_t)hh;
-    if (xbytes > img.n - bits) return "";
+    uint64_t xstride64 = 0, astride64 = 0, xbytes64 = 0, abytes64 = 0;
+    if (!tt_dib_size((uint64_t)w, (uint64_t)hh, (uint32_t)bpp, &xstride64, &xbytes64, img.n - bits) ||
+        !tt_dib_stride((uint64_t)w, 1u, &astride64)) return "";
+    size_t xstride = (size_t)xstride64, astride = (size_t)astride64, xbytes = (size_t)xbytes64;
     const uint8_t *x = h + bits, *a = h + bits + xbytes;
-    bool have_mask = abytes <= img.n - bits - xbytes;
+    bool have_mask = tt_dib_bytes(astride64, (uint64_t)hh, &abytes64, img.n - bits - xbytes);
     std::vector<uint8_t> rgba((size_t)w * hh * 4);
     bool any_alpha = false;
     for (int y = 0; y < hh; y++) {

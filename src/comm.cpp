@@ -21,6 +21,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -978,8 +979,7 @@ static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
         if (w == 1) { tt::ScopedLock l(c->m); c->tx_pending = true; wake_engine(c); return TRUE; }
         if (w < 0 && errno != EAGAIN && errno != EINTR) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
         if (now_ms() >= end) { tt_set_last_error(ERROR_TIMEOUT); return FALSE; }
-        struct pollfd pf = { c->fd, POLLOUT, 0 };
-        poll(&pf, 1, 10);
+        tt_poll_fd_eintr(c->fd, POLLOUT, 10);
     }
 }
 

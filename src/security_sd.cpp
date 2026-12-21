@@ -15,8 +15,8 @@ static bool sddl_num(const char *&p, uint64_t *v, uint64_t max, bool octal = tru
     else if (p[0] == '0' && octal) base = 8;   /* rights only: SID parts with a leading 0 stay decimal */
     uint64_t r = 0;
     for (;; p++) {
-        int d = isdigit((unsigned char)*p) ? *p - '0' : isxdigit((unsigned char)*p) ? (tolower(*p) - 'a' + 10) : 99;
-        if (d >= base) break;
+        int d = tt_hex_val((unsigned char)*p);
+        if (d < 0 || d >= base) break;
         r = r * base + d;
         if (r > max) r = max + 1;
     }

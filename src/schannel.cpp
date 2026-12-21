@@ -14,6 +14,7 @@
  * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/idn.h"
 #include "util/endian.h"
 #include "util/filetime.h"
@@ -197,7 +198,7 @@ static std::string sess_key(const std::string &target, int min_ver, int max_ver,
 {
     std::string k;
     k.reserve(target.size() + 24);
-    for (unsigned char ch : target) k.push_back((char)tolower(ch));
+    for (unsigned char ch : target) k.push_back((char)tt_ascii_tolower(ch));
     char suf[24];
     snprintf(suf, sizeof suf, "|%x|%x|%d", min_ver, max_ver, manual ? 1 : 0);
     k += suf;
@@ -330,7 +331,7 @@ static void sess_cache_clear(const std::string &target)
     }
     std::string prefix;
     prefix.reserve(target.size() + 1);
-    for (unsigned char ch : target) prefix.push_back((char)tolower(ch));
+    for (unsigned char ch : target) prefix.push_back((char)tt_ascii_tolower(ch));
     prefix.push_back('|');
     for (auto it = sess_lru.begin(); it != sess_lru.end(); ) {
         if (it->key.size() >= prefix.size() && !memcmp(it->key.data(), prefix.data(), prefix.size())) {

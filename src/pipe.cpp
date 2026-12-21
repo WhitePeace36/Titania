@@ -25,6 +25,8 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/poll_eintr.h"
+#include "util/rwlock.h"
 #include "nt_io.h"
 #include "proclist.h"
 #include <errno.h>
@@ -342,7 +344,7 @@ static std::string pw_sidecar_path(const ns *n, int slot, uint64_t gen)
 {
     return n->base + ".pw." + std::to_string(slot) + "." + std::to_string((unsigned long long)gen);
 }
-pthread_mutex_t ns_lock = PTHREAD_MUTEX_INITIALIZER;   /* protects nss list and n->refs only */
+pthread_rwlock_t ns_lock = PTHREAD_RWLOCK_INITIALIZER;   /* protects nss list and n->refs only */
 std::vector<ns *> nss;
 
 std::string pipe_dir(void)
@@ -431,16 +433,26 @@ ns *ns_open(const std::string &base, bool create)
     if (!ns_base_valid(base)) return NULL;
     std::string path = base + ".ns";
     for (int tries = 0; tries < 100; tries++) {
+        ns *stale = nullptr;
         {
-            tt::ScopedLock l(ns_lock);
+            tt::ScopedRdLock l(ns_lock);
             for (size_t i = 0; i < nss.size(); i++) {
                 ns *n = nss[i];
                 if (n->base != base) continue;
                 /* the last instance removed the file (under the guard) while ends of the pipe still
                  * hold the mapping: a new pipe of the name gets a new file */
-                if (ns_current(n)) { n->refs++; return n; }
-                nss[i] = nss.back(); nss.pop_back();   /* its holders keep it; ns_release frees it */
+                if (ns_current(n)) { __atomic_add_fetch(&n->refs, 1, __ATOMIC_RELAXED); return n; }
+                stale = n;
                 break;
+            }
+        }
+        if (stale) {
+            tt::ScopedWrLock l(ns_lock);
+            for (size_t i = 0; i < nss.size(); i++) {
+                if (nss[i] == stale && !ns_current(stale)) {
+                    nss[i] = nss.back(); nss.pop_back();   /* its holders keep it; ns_release frees it */
+                    break;
+                }
             }
         }
         int fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
@@ -471,13 +483,13 @@ ns *ns_open(const std::string &base, bool create)
         if (m == MAP_FAILED) { close(fd); return NULL; }
         ns *existing = nullptr;
         {
-            tt::ScopedLock l(ns_lock);
+            tt::ScopedWrLock l(ns_lock);
             for (size_t i = 0; i < nss.size(); i++) {
                 ns *n = nss[i];
                 if (n->base != base) continue;
                 struct stat c;
                 if (!fstat(n->fd, &c) && c.st_ino == a.st_ino && c.st_dev == a.st_dev) {
-                    n->refs++;
+                    __atomic_add_fetch(&n->refs, 1, __ATOMIC_RELAXED);
                     existing = n;
                     break;
                 }
@@ -504,8 +516,8 @@ ns *ns_open(const std::string &base, bool create)
 void ns_release(ns *n)
 {
     {
-        tt::ScopedLock l(ns_lock);
-        if (--n->refs) return;
+        tt::ScopedWrLock l(ns_lock);
+        if (__atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
         for (size_t i = 0; i < nss.size(); i++) if (nss[i] == n) { nss[i] = nss.back(); nss.pop_back(); break; }
     }
     for (auto &kv : n->client_toks) tt_sec_release_pipe_token(kv.second.second);
@@ -730,8 +742,7 @@ int server_fd(tt_object *o, tt_pipe *p)
         cur = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
         if (cur >= 0) return cur;
         if (slot_state(p) != S_CONNECTED) return -1;
-        struct pollfd pf = { p->listen_fd, POLLIN, 0 };
-        poll(&pf, 1, 10);
+        tt_poll_fd_eintr(p->listen_fd, POLLIN, 10);
     }
     return __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
 }
@@ -1964,8 +1975,7 @@ static void *xpw_watcher(void *arg)
             if (!(fl & 2u) || (fl & 4u) != my_dir) {
                 comp_st = 0; comp_bytes = op->orig_n; break;
             }
-            struct pollfd pf = { op->cancel_fd, POLLIN, 0 };
-            if (poll(&pf, 1, 5) < 0 && errno == EINTR) continue;
+            tt_poll_fd_eintr(op->cancel_fd, POLLIN, 5);
         }
         close(op->fd);
         op->fd = -1;
@@ -1992,11 +2002,12 @@ static void *xpw_watcher(void *arg)
             if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) break;
             if (__atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED) break;
             if (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen) break;
-            struct pollfd pf = { op->cancel_fd, POLLIN, 0 };
-            int pr = poll(&pf, 1, 5);
-            if (pr > 0 && (pf.revents & POLLIN)) {
+            short rev = 0;
+            int pr = tt_poll_fd_eintr(op->cancel_fd, POLLIN, 5, &rev);
+            if (pr > 0 && (rev & POLLIN)) {
                 uint64_t sink = 0;
-                ssize_t rr = read(op->cancel_fd, &sink, sizeof sink);
+                ssize_t rr;
+                do { rr = read(op->cancel_fd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
                 (void)rr;
             }
         }
@@ -2041,11 +2052,12 @@ static void *xpw_watcher(void *arg)
                     if (sst == 0) break;
                     if (sst != ST_PENDING) { dst = sst; break; }
                     struct pollfd pf[2] = { { pin.fd, POLLOUT, 0 }, { op->cancel_fd, POLLIN, 0 } };
-                    int pr = poll(pf, 2, 50);
-                    if (pr < 0) { if (errno == EINTR) continue; dst = ST_IO_DEVICE_ERROR; break; }
+                    int pr = tt_poll_eintr(pf, 2, 50);
+                    if (pr < 0) { dst = ST_IO_DEVICE_ERROR; break; }
                     if (pf[1].revents & POLLIN) {
                         uint64_t sink = 0;
-                        ssize_t rr = read(op->cancel_fd, &sink, sizeof sink);
+                        ssize_t rr;
+                        do { rr = read(op->cancel_fd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
                         (void)rr;
                     }
                     if (pf[0].revents & POLLNVAL) { dst = ST_PIPE_DISCONNECTED; break; }
@@ -2785,11 +2797,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             if (!o->u.file.overlapped) { tt_pipe_transfer_pends(o); marked_busy = true; }
             auto wait_shared_sync_done = [&]() {
                 while (!__atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE)) {
-                    struct pollfd epf = { sync_pw->sync_efd, POLLIN, 0 };
-                    int r = poll(&epf, 1, 10);
-                    if (r > 0 && (epf.revents & POLLIN)) {
+                    short rev = 0;
+                    int r = tt_poll_fd_eintr(sync_pw->sync_efd, POLLIN, 10, &rev);
+                    if (r > 0 && (rev & POLLIN)) {
                         uint64_t sink = 0;
-                        (void)!read(sync_pw->sync_efd, &sink, sizeof sink);
+                        ssize_t rr;
+                        do { rr = read(sync_pw->sync_efd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
+                        (void)rr;
                     }
                 }
             };

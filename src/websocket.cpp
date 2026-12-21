@@ -8,6 +8,8 @@
  * UTF-8 verification, automatic PING->PONG replies, CLOSE handshake, abort & delete).
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/base64.h"
 #include "util/random.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -152,28 +154,14 @@ void fill_random(BYTE *dst, size_t n)
 
 std::string base64_encode(const BYTE *data, size_t len)
 {
-    if (!len) return {};
-    size_t out_cap = ((len + 2) / 3) * 4 + 1;
-    std::string out(out_cap, '\0');
-    int written = EVP_EncodeBlock((unsigned char *)out.data(), data, (int)len);
-    if (written < 0) return {};
-    out.resize((size_t)written);
-    return out;
+    return tt_base64_encode(data, len);
 }
 
 bool base64_decode_exact16(const std::string &s)
 {
     if (s.size() != 24 || s[22] != '=' || s[23] != '=') return false;
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
     for (size_t i = 0; i < 22; i++) {
-        int v = val(s[i]);
+        int v = tt_base64_val((unsigned char)s[i]);
         if (v < 0) return false;
         if (i == 21 && (v & 0x0F) != 0) return false;
     }
@@ -200,11 +188,7 @@ std::string trim_ows(const std::string &s)
 
 bool iequals(const std::string &a, const char *b)
 {
-    size_t bl = strlen(b);
-    if (a.size() != bl) return false;
-    for (size_t i = 0; i < bl; i++)
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
-    return true;
+    return b && tt_ascii_ieq(std::string_view(a), std::string_view(b));
 }
 
 std::vector<std::string> split_comma_tokens(const std::string &s)

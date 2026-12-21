@@ -9,6 +9,7 @@
 #include "loader_internal.h"
 #include "nls.h"
 #include "builtin_image.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include "nt_hook_call.h"
 #include "util/random.h"
@@ -23,14 +24,8 @@ static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size
 
 static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
 {
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = pread(fd, (uint8_t *)buf + got, n - got, off + (off_t)got);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    return (ssize_t)got;
+    if (off < 0) { errno = EINVAL; return -1; }
+    return tt_pread_some(fd, buf, n, (uint64_t)off);
 }
 tt_module *tt_modules, *tt_main_module;
 tt_modlist_ro_line tt_modlist_ro;

@@ -27,6 +27,7 @@
  * recursive lock serialises DirectDraw (AcquireDDThreadLock takes it too).
  */
 #include "titania.h"
+#include "util/dib.h"
 #include "module_lookup.h"
 #include "com.h"
 #include "user.h"
@@ -636,7 +637,8 @@ int fmt_bytes(const Fmt &f) { return f.bpp / 8; }
 LONG fmt_pitch(const Fmt &f, DWORD w)
 {
     if (f.kind == K_BLOCK) return (LONG)(((w + 3) / 4) * (f.bpp == 4 ? 8 : 16));
-    return (LONG)((((uint64_t)w * (DWORD)f.bpp + 31) / 32) * 4);
+    uint64_t stride = 0;
+    return tt_dib_stride(w, (uint32_t)f.bpp, &stride) ? (LONG)stride : 0;
 }
 DWORD fmt_rows(const Fmt &f, DWORD h) { return f.kind == K_BLOCK ? (h + 3) / 4 : h; }
 

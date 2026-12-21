@@ -19,6 +19,8 @@
  * on these. Strings are UTF-16 inside; the A functions convert with the ANSI code page.
  */
 #include "titania.h"
+#include "util/ascii.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -27,6 +29,7 @@
 #include "com_server.h"
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <map>
@@ -144,24 +147,9 @@ template <class F> F k32(const char *n) { return api<F>("kernel32", n); }
 template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
 
 ustr from_a(const char *s) { return s ? ansi_to_u16(s) : ustr(); }
-bool ieq(const ustr &a, const ustr &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t x = a[i], y = b[i];
-        if (x < 128) x = (char16_t)tolower(x);
-        if (y < 128) y = (char16_t)tolower(y);
-        if (x != y) return false;
-    }
-    return true;
-}
+bool ieq(const ustr &a, const ustr &b) { return tt_u16_ieq(a, b); }
 /* the case-insensitive key ieq compares: ASCII letters lowered */
-ustr fold(const ustr &a)
-{
-    ustr r = a;
-    for (char16_t &c : r) if (c < 128) c = (char16_t)tolower(c);
-    return r;
-}
+ustr fold(const ustr &a) { return tt_u16_ascii_lower(a); }
 bool is_space(char16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v' || c == 0xa0 || c == 0x3000; }
 ustr dir_of(const ustr &p) { size_t s = p.find_last_of(u'\\'); return s == ustr::npos ? ustr() : p.substr(0, s); }
 ustr base_of(const ustr &p) { size_t s = p.find_last_of(u"\\/"); return s == ustr::npos ? p : p.substr(s + 1); }
@@ -2603,14 +2591,14 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
      * callback was asked whether it wants them (N names for one big file: N - 1 copies). */
     static constexpr size_t PENDING_MAX = 8u << 20;
     struct Pending { size_t idx; std::vector<uint8_t> data; bool last = false, reread = false; };
-    std::vector<Pending> pending;
+    std::deque<Pending> pending;
     size_t pending_bytes = 0;
     std::vector<bool> delivered(cab.files.size());   /* written from a second pass: later parts are ignored */
     /* finish cur, then start the waiting members in order (those already complete are finished too) */
     auto drain = [&]() -> bool {
         while (cur == (size_t)-1 && !pending.empty()) {
             Pending pd = std::move(pending.front());
-            pending.erase(pending.begin());
+            pending.pop_front();
             pending_bytes -= pd.data.size();
             cur = pd.idx;
             if (!start(cur)) return false;
@@ -3096,15 +3084,7 @@ ssize_t safe_read_fd(int fd, void *buf, size_t n)
 
 bool safe_write_all_fd(int fd, const void *buf, size_t n)
 {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w;
-        do { w = write(fd, p + off, n - off); } while (w < 0 && errno == EINTR);
-        if (w <= 0) return false;
-        off += (size_t)w;
-    }
-    return true;
+    return tt_write_all_fd(fd, buf, n);
 }
 
 /* ------------------------------------------------------------------ Disk Space Lists (HDSKSPC) */

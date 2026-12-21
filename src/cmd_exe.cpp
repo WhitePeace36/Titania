@@ -18,6 +18,7 @@
  * separate files (find, findstr, xcopy, more, choice, timeout, where, ...) are not found (9009).
  */
 #include "cli_internal.h"
+#include <deque>
 #include <memory>
 #include <algorithm>
 #include <string.h>
@@ -1980,12 +1981,13 @@ int exec_for(Node *n, IO io)
         if (n->sw == u"/r") {
             ws root = full_path(n->root.empty() ? cwd() : expand_delayed(n->root));
             if (root.back() != '\\') root += u'\\';
-            std::vector<ws> todo{ root };
+            std::deque<ws> todo{ root };
             while (!todo.empty()) {
-                ws d = todo.front(); todo.erase(todo.begin());
+                ws d = std::move(todo.front()); todo.pop_front();
                 dirs.push_back(d);
-                size_t at = 0;
-                for (const FindData &f : find(d + u"*")) if ((f.attr & 0x10) && !(f.attr & 0x400)) todo.insert(todo.begin() + (long)at++, d + ws((const char16_t *)f.name) + u"\\");
+                std::vector<ws> subs;
+                for (const FindData &f : find(d + u"*")) if ((f.attr & 0x10) && !(f.attr & 0x400)) subs.push_back(d + ws((const char16_t *)f.name) + u"\\");
+                for (auto it = subs.rbegin(); it != subs.rend(); ++it) todo.push_front(std::move(*it));
             }
         }
         for (const ws &e : elems) {

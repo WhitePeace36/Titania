@@ -5937,22 +5937,8 @@ int tt_xp_test(HWND hwnd, int what)
         if (tl && so_eventfd(tdrm, tl, 7, ev) && so_eventfd(tdrm, tl, 8, ev)) {
             s->sync = true; im[0].release = tl; im[0].free_ = false; im[0].point = 7; im[0].watched = 7;
             bool quiet = say(XP_RELEASE, 0, 6) && read(ev, &v, sizeof v) < 0 && so_wait(tdrm, &tl, &p7, 1, 0) == -1;   /* not for another present's answer */
-            pollfd pe = { ev, POLLIN, 0 };
             bool fired = quiet && say(XP_RELEASE, 0, 7) && im[0].free_;
-            int pr = 0;
-            if (fired) {
-                struct timespec ts = {};
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1000;
-                for (;;) {
-                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                    int rem = (int)(end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
-                    if (rem < 0) rem = 0;
-                    pr = poll(&pe, 1, rem);
-                    if (pr < 0 && errno == EINTR) continue;
-                    break;
-                }
-            }
+            int pr = fired ? tt_poll_fd_eintr(ev, POLLIN, 1000) : 0;
             if (fired && pr == 1 && so_wait(tdrm, &tl, &p7, 1, 0) == 0 && so_wait(tdrm, &tl, &p8, 1, 0) == -1) r |= 512;
             im[0].release = 0;
         } else r |= 512;   /* no render node, or a kernel without DRM_IOCTL_SYNCOBJ_EVENTFD: nothing is ever registered */
@@ -5972,8 +5958,7 @@ int tt_xp_test(HWND hwnd, int what)
         for (int i = 0; i < 400000 && !gone; i++) gone = send(sock, &m, sizeof m, MSG_NOSIGNAL) < 0;   /* the owner reads; we never do */
         static char buf[sizeof(tt_xp_formats)];
         for (int i = 0; i < 400000 && !gone; i++) {   /* what it sent before it gave up, then the end */
-            pollfd p = { sock, POLLIN, 0 };
-            if (poll(&p, 1, 3000) <= 0) break;
+            if (tt_poll_fd_eintr(sock, POLLIN, 3000) <= 0) break;
             gone = recv(sock, buf, sizeof buf, 0) <= 0;
         }
         close(sock);
@@ -6289,8 +6274,7 @@ int tt_xp_test(HWND hwnd, int what)
         if (!so_eventfd(drm, 0, 1, ev) && !so_eventfd(drm, tl, 1, -1) && (!watched || (read(ev, &v, sizeof v) < 0 && errno == EAGAIN))) r |= 16;   /* no handle, no eventfd; quiet before the signal */
         bool cpuw = false, cpuw1 = false;   /* whether it waited for a fence on the CPU (TITANIA_XP_STATS counts that) */
         if (so_set_point(drm, carrier, tl, 1, -1, &cpuw1) && !cpuw1 && so_wait(drm, &tl, &p1, 1, 0) == 0 && so_wait(drm, &tl, &p2, 1, 0) == -1) r |= 32;   /* signalled now; the next point is not */
-        pollfd pe = { ev, POLLIN, 0 };
-        if (!watched || (poll(&pe, 1, 1000) == 1 && read(ev, &v, sizeof v) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
+        if (!watched || (tt_poll_fd_eintr(ev, POLLIN, 1000) == 1 && read(ev, &v, sizeof v) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
         /* a sync file that is none (the kernel refuses it): the point is still signalled, never left pending */
         int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (so_set_point(drm, carrier, tl, 2, nul, &cpuw) && cpuw && so_wait(drm, &tl, &p2, 1, 0) == 0) r |= 128;   /* ... and says that it waited */

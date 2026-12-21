@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/rwlock.h"
+#include "util/url_pct.h"
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <atomic>
@@ -1051,7 +1052,6 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
     bool def = port == (h->secure ? 443 : 80);
     std::string esc_obj;
     {
-        static const char hex[] = "0123456789ABCDEF";
         bool esc_pct = (flags & 0x00000004u) != 0;      /* WINHTTP_FLAG_ESCAPE_PERCENT */
         bool dis_all = (flags & 0x00000040u) != 0;      /* WINHTTP_FLAG_ESCAPE_DISABLE */
         bool dis_qry = (flags & 0x00000080u) != 0;      /* WINHTTP_FLAG_ESCAPE_DISABLE_QUERY */
@@ -1061,13 +1061,13 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
             bool disable = dis_all || (in_q && dis_qry);
             if (disable) {
                 if (c == '\r' || c == '\n') continue;
-                if (c == ' ' || c >= 0x80) { esc_obj += '%'; esc_obj += hex[c >> 4]; esc_obj += hex[c & 15]; }
+                if (c == ' ' || c >= 0x80) tt_pct_append_byte(esc_obj, c);
                 else esc_obj += (char)c;
             } else {
                 bool need = c <= 0x20 || c >= 0x7F || c == '"' || c == '#' || c == '<' || c == '>' ||
                             c == '[' || c == '\\' || c == ']' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' ||
                             (esc_pct && c == '%');
-                if (need) { esc_obj += '%'; esc_obj += hex[c >> 4]; esc_obj += hex[c & 15]; }
+                if (need) tt_pct_append_byte(esc_obj, c);
                 else esc_obj += (char)c;
             }
         }
@@ -3212,23 +3212,13 @@ static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt
 }
 static bool winhttp_escape_u16(const std::u16string &in, std::u16string &out)
 {
-    static const char kHex[] = "0123456789ABCDEF";
-    out.clear();
-    out.reserve(in.size());
-    for (char16_t ch : in) {
-        if (ch > 0x7Fu) return false;
-        bool esc = (ch <= 0x20u || ch >= 0x7Fu ||
-                    ch == '"' || ch == '#' || ch == '%' || ch == '<' || ch == '>' ||
-                    ch == '[' || ch == '\\' || ch == ']' || ch == '^' || ch == '`' ||
-                    ch == '{' || ch == '|' || ch == '}' || ch == '~');
-        if (esc) {
-            out.push_back(u'%');
-            out.push_back((char16_t)kHex[(ch >> 4) & 0xFu]);
-            out.push_back((char16_t)kHex[ch & 0xFu]);
-        } else {
-            out.push_back(ch);
-        }
-    }
+    for (char16_t ch : in) if (ch > 0x7Fu) { out.clear(); return false; }
+    out = tt_pct_encode_pred(in, [](char16_t ch) {
+        return ch <= 0x20u || ch >= 0x7Fu ||
+               ch == '"' || ch == '#' || ch == '%' || ch == '<' || ch == '>' ||
+               ch == '[' || ch == '\\' || ch == ']' || ch == '^' || ch == '`' ||
+               ch == '{' || ch == '|' || ch == '}' || ch == '~';
+    });
     return true;
 }
 static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags, WCHAR *out, DWORD *len)

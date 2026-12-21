@@ -521,7 +521,7 @@ std::u16string to_roman(int n, bool upper)
     static const struct { int v; const char *s; } t[] = { { 1000, "m" }, { 900, "cm" }, { 500, "d" }, { 400, "cd" }, { 100, "c" }, { 90, "xc" },
         { 50, "l" }, { 40, "xl" }, { 10, "x" }, { 9, "ix" }, { 5, "v" }, { 4, "iv" }, { 1, "i" } };
     std::u16string s;
-    for (auto &x : t) while (n >= x.v) { for (const char *p = x.s; *p; p++) s.push_back((char16_t)(upper ? toupper(*p) : *p)); n -= x.v; }
+    for (auto &x : t) while (n >= x.v) { for (const char *p = x.s; *p; p++) s.push_back((char16_t)(upper ? tt_ascii_toupper((unsigned char)*p) : (unsigned char)*p)); n -= x.v; }
     return s;
 }
 std::u16string para_label(const PF &f, int index)

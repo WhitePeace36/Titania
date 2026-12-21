@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/crc32.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -59,17 +60,7 @@ static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str
 
 static bool write_all_fd(int fd, const uint8_t *buf, size_t len)
 {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        off += (size_t)n;
-    }
-    return true;
+    return tt_write_all_fd(fd, buf, len);
 }
 
 static bool read_all_fd(int fd, std::vector<uint8_t> *out, size_t max_bytes)

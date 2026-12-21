@@ -9,6 +9,7 @@
  * GIF FrameDelay (one per frame), comment, LoopCount, GlobalPalette, IndexBackground and IndexTransparent of frame 0.
  */
 #include "gdiplus_draw.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include <new>
 
@@ -447,9 +448,9 @@ static WINAPI GpStatus tt_GdipImageRotateFlip(GpImage *img, INT type)
     bool flipx = type >= RotateNoneFlipX;
     UINT sw = b->w, sh = b->h, dw = r & 1 ? sh : sw, dh = r & 1 ? sw : sh;
     UINT bpp = b->pf->bpp;
-    uint64_t dstride = (((uint64_t)bpp * dw + 31) / 32) * 4;
+    uint64_t dstride = 0;
     size_t n;
-    if (dstride > 0x7fffffff || !wic_alloc_size(dstride, dh, 1, &n)) return OutOfMemory;
+    if (!tt_dib_stride(dw, bpp, &dstride) || dstride > 0x7fffffff || !wic_alloc_size(dstride, dh, 1, &n)) return OutOfMemory;
     BYTE *dst = (BYTE *)calloc(1, n ? n : 1);
     if (!dst) return OutOfMemory;
     UINT bytes = bpp >= 8 ? bpp / 8 : 0;
@@ -612,10 +613,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
     default: return InvalidParameter;
     }
     if (bi.biCompression != 0 && !(bi.biCompression == 3 && bi.biBitCount == 16)) return InvalidParameter;
-    uint64_t stride = ((uint64_t)bi.biWidth * bi.biBitCount + 31) / 32 * 4;
-    if (stride > 0x7fffffff || stride > 0x7fffffffULL / h) return InvalidParameter;
-    uint64_t total = stride * h;
-    if (total > (uint64_t)SIZE_MAX || !tt_mem_readable(bits, (size_t)total)) return InvalidParameter;
+    uint64_t stride = 0, total = 0;
+    if (!tt_dib_size((uint64_t)bi.biWidth, h, bi.biBitCount, &stride, &total, 0x7fffffffULL) ||
+        !tt_mem_readable(bits, (size_t)total)) return InvalidParameter;
     UINT pal_n = 0;
     std::vector<BYTE> pal_raw;
     if (bi.biBitCount <= 8) {
@@ -783,10 +783,10 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
         if (desired < 0 || pal[1] < (UINT)desired) return GenericError;
         if (b->locked) return WrongState;
         /* an optimal palette of desired colours from the bitmap (WIC's median cut) */
-        uint64_t s64 = (((uint64_t)24 * b->w + 31) / 32) * 4;   /* a 1 bpp bitmap's 24 bpp copy can outgrow an INT */
+        uint64_t s64 = 0;   /* a 1 bpp bitmap's 24 bpp copy can outgrow an INT */
         size_t n;
         wic_buf px;   /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3) */
-        if (s64 > 0x7fffffff || !wic_alloc_size(s64, b->h, 1, &n) || !px.alloc(n)) return OutOfMemory;
+        if (!tt_dib_stride(b->w, 24u, &s64) || s64 > 0x7fffffff || !wic_alloc_size(s64, b->h, 1, &n) || !px.alloc(n)) return OutOfMemory;
         INT stride = (INT)s64;
         GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, wic_pf_find(GUID_WICPixelFormat24bppBGR), px.p, stride);
         if (st != Ok) return st;

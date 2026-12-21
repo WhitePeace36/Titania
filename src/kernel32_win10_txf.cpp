@@ -87,13 +87,6 @@ static Fn ntdll_fn(void **slot, const char *name)
     return (Fn)tt_cached_builtin(slot, "ntdll", name);
 }
 
-static DWORD ntstatus_to_win32(NTSTATUS st)
-{
-    static void *s_conv;
-    auto conv = ntdll_fn<ULONG (WINAPI *)(NTSTATUS)>(&s_conv, "RtlNtStatusToDosError");
-    return conv ? (DWORD)conv(st) : ERR_INVALID_PARAMETER;
-}
-
 static bool is_pseudo_handle(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -168,7 +161,7 @@ static WINAPI BOOL tt_AddSecureMemoryCacheCallback(PSECURE_MEMORY_CACHE_CALLBACK
     }
     NTSTATUS st = tt_secure_mem_cache_register((void *)cb, true);
     if (st < 0) {
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -203,7 +196,7 @@ static WINAPI BOOL tt_MapUserPhysicalPagesScatter(void **virtual_addrs, ULONG_PT
     }
     NTSTATUS st = fn(virtual_addrs, num_pages, page_array);
     if (st < 0) {
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -1182,7 +1175,7 @@ static WINAPI BOOL tt_CreateJobSet(ULONG num_job, const void *user_job_set, ULON
     }
     NTSTATUS st = fn(num_job, user_job_set, flags);
     if (st < 0) {
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -1355,7 +1348,7 @@ static WINAPI BOOL tt_ReplacePartitionUnit(LPWSTR target_part, LPWSTR spare_part
     NTSTATUS st = fn(&us[0], &us[1], flags);
     tt_heap_free(us);
     if (st < 0) {
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;

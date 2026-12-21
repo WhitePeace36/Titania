@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
@@ -517,34 +518,12 @@ static bool acquire_file_fd(HANDLE hFile, bool need_write, tt::Ref &ref_out, int
 
 static bool pread_exact(int fd, uint64_t off, void *buf, size_t n)
 {
-    uint8_t *dst = (uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = pread(fd, dst + done, n - done, (off_t)(off + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        done += (size_t)r;
-    }
-    return true;
+    return tt_pread_all(fd, buf, n, off);
 }
 
 static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t n)
 {
-    const uint8_t *src = (const uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = pwrite(fd, src + done, n - done, (off_t)(off + done));
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (w == 0) return false;
-        done += (size_t)w;
-    }
-    return true;
+    return tt_pwrite_all(fd, buf, n, off);
 }
 
 static bool copy_range_fd(int fd, uint64_t src_off, uint64_t dst_off, uint64_t len)
@@ -2275,15 +2254,9 @@ static bool write_host_file_exact(const std::string &unix_path, const uint8_t *d
     int fd;
     do { fd = open(unix_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n;
-        do { n = write(fd, data + off, len - off); } while (n < 0 && errno == EINTR);
-        if (n <= 0) { close(fd); return false; }
-        off += (size_t)n;
-    }
+    bool ok = tt_write_all_fd(fd, data, len);
     close(fd);
-    return true;
+    return ok;
 }
 
 static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, char *SymbolFilePath, ULONG Flags)
@@ -2504,9 +2477,7 @@ static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *S
     if (fd < 0) return fail(ERROR_ACCESS_DENIED);
 
     IMAGE_SEPARATE_DEBUG_HEADER_ hdr = {};
-    ssize_t rn;
-    do { rn = pread(fd, &hdr, sizeof hdr, 0); } while (rn < 0 && errno == EINTR);
-    if (rn != (ssize_t)sizeof(hdr) || hdr.Signature != IMAGE_SEPARATE_DEBUG_SIG_) {
+    if (!tt_pread_all(fd, &hdr, sizeof hdr, 0) || hdr.Signature != IMAGE_SEPARATE_DEBUG_SIG_) {
         close(fd);
         return fail(ERROR_BAD_FORMAT_);
     }
@@ -2520,10 +2491,9 @@ static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *S
     hdr.ImageBase = new_imgbase;
     hdr.SizeOfImage = new_imgsz;
 
-    ssize_t wn;
-    do { wn = pwrite(fd, &hdr, sizeof hdr, 0); } while (wn < 0 && errno == EINTR);
+    bool wrote_hdr = tt_pwrite_all(fd, &hdr, sizeof hdr, 0);
     close(fd);
-    if (wn != (ssize_t)sizeof(hdr)) return fail(29 /* ERROR_WRITE_FAULT */);
+    if (!wrote_hdr) return fail(29 /* ERROR_WRITE_FAULT */);
 
     if (DebugFilePath) {
         if (!tt_mem_writable(DebugFilePath, found_win.size() + 1)) return fail(ERROR_INSUFFICIENT_BUFFER);

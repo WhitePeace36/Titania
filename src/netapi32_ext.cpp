@@ -2707,11 +2707,8 @@ static WINAPI DWORD tt_NetpNtStatusToApiStatus(LONG nt_status)
     case 0xC00000DFu: return ERR_NO_SUCH_DOMAIN_;
     case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
     case 0xC0000005u: return ERROR_NOACCESS;
-    default: {        /* Windows maps the rest like RtlNtStatusToDosError */
-        static void *slot;
-        auto fn = (ULONG (WINAPI *)(LONG))tt_cached_builtin(&slot, "ntdll", "RtlNtStatusToDosError");
-        return fn ? (DWORD)fn(nt_status) : (DWORD)ERR_GEN_FAILURE_;
-    }
+    default:          /* Windows maps the rest like RtlNtStatusToDosError */
+        return tt_ntstatus_to_dos_error((NTSTATUS)nt_status);
     }
 }
 

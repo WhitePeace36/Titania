@@ -6,6 +6,7 @@
  * IWICDdsDecoder/IWICDdsFrameDecode raw blocks).
  */
 #include "wic.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include <zlib.h>
 #include <algorithm>
@@ -299,7 +300,8 @@ public:
         UINT ncol = bpp <= 8 ? (le32(d + 32) ? std::min<UINT>(le32(d + 32), 256) : 1u << bpp) : 0;
         uint64_t po = hs, xo = po + (uint64_t)ncol * 4;
         /* 64-bit offsets: the row bounds check must see the real row size and position (no 32-bit size_t wrap) */
-        uint64_t xstride = (((uint64_t)w * bpp + 31) / 32) * 4, astride = (((uint64_t)w + 31) / 32) * 4;
+        uint64_t xstride = 0, astride = 0;
+        if (!tt_dib_stride(w, bpp, &xstride) || !tt_dib_stride(w, 1u, &astride)) return WINCODEC_ERR_BADIMAGE;
         if (xstride && h > (UINT64_MAX - xo) / xstride) return WINCODEC_ERR_BADIMAGE;
         uint64_t ao = xo + xstride * h;
         bool has_alpha = false;

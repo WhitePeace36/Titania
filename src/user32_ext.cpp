@@ -88,6 +88,7 @@ constexpr size_t MAX_ACCEL_HANDLES = 65536;
 struct accel_slot { accel_table *a = nullptr; uint8_t gen = 0; HANDLE handle = nullptr; };
 pthread_mutex_t accel_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<accel_slot> accel_slots;
+std::vector<uint32_t> accel_free;
 /* accel_lock held: DestroyAcceleratorTable on another thread frees the table */
 accel_table *get_accel_locked(HANDLE h)
 {
@@ -103,9 +104,14 @@ HANDLE new_accel(std::vector<ACCEL_> e)
 {
     tt::ScopedLock l(accel_lock);
     size_t idx = 0;
-    while (idx < accel_slots.size() && accel_slots[idx].a) idx++;
-    if (idx >= MAX_ACCEL_HANDLES) return nullptr;
-    if (idx == accel_slots.size()) accel_slots.push_back({});
+    if (!accel_free.empty()) {
+        idx = accel_free.back();
+        accel_free.pop_back();
+    } else {
+        if (accel_slots.size() >= MAX_ACCEL_HANDLES) return nullptr;
+        idx = accel_slots.size();
+        accel_slots.push_back({});
+    }
     uint8_t gen = (uint8_t)((accel_slots[idx].gen + 1u) & 0x7Fu);
     if (!gen) gen = 1;
     accel_table *a = new accel_table();
@@ -156,6 +162,7 @@ static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
     delete accel_slots[idx].a;
     accel_slots[idx].a = nullptr;
     accel_slots[idx].handle = nullptr;
+    accel_free.push_back((uint32_t)idx);
     return TRUE;
 }
 static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)

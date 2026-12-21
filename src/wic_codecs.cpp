@@ -9,6 +9,7 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include "nls.h"
 #include "oleauto.h"
@@ -395,11 +396,13 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
             tt::ScopedLock dl(dec->lock);
             return dec->be->decode(index, buf, stride);   /* the caller's buffer, no cache */
         }
-        uint64_t cs = (((uint64_t)pf->bpp * f.w + 31) / 32) * 4, total = cs * f.h;
+        uint64_t cs = 0, total = 0, band_bytes = 0;
+        if (!tt_dib_stride(f.w, pf->bpp, &cs) || cs > UINT32_MAX) return E_OUTOFMEMORY;
+        bool total_ok = tt_dib_bytes(cs, f.h, &total, SIZE_MAX);
         /* A large frame (a 64k x 64k PNG is 16 GiB): only the rows asked for, when the codec can decode
          * them on their own. Smaller frames are cached whole: callers that read in bands decode once. */
-        if (cs <= UINT32_MAX && (total > (256u << 20) || total / cs != f.h) && cs * r.Height <= SIZE_MAX) {
-            BYTE *band = (BYTE *)calloc(1, (size_t)(cs * r.Height));
+        if ((!total_ok || total > (256u << 20)) && tt_dib_bytes(cs, r.Height, &band_bytes, SIZE_MAX)) {
+            BYTE *band = (BYTE *)calloc(1, (size_t)band_bytes);
             if (!band) return E_OUTOFMEMORY;
             {
                 tt::ScopedLock dl(dec->lock);
@@ -413,7 +416,7 @@ HRESULT WINAPI Frame::CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE
             }
             free(band);
         }
-        if (cs > UINT32_MAX || total / cs != f.h || total > SIZE_MAX) return E_OUTOFMEMORY;   /* would wrap the cache size */
+        if (!total_ok) return E_OUTOFMEMORY;   /* would wrap the cache size */
         cstride = (UINT)cs;
         cache = (BYTE *)calloc(1, (size_t)total);
         if (!cache) return E_OUTOFMEMORY;
@@ -812,8 +815,8 @@ HRESULT wic_png_to_bgra(const BYTE *p, size_t n, wic_buf &out, UINT &w, UINT &h)
     /* review R2: the sizes the header claims, checked (a 70000 x 70000 PNG wrapped to a small buffer in a 32-bit
      * process and the decode wrote past it; in a 64-bit one the allocation failure terminated the process) */
     size_t tsz, osz;
-    uint64_t st = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
-    if (!wic_alloc_size(st, h, 1, &tsz) || !wic_alloc_size(w, 4, h, &osz)) return E_OUTOFMEMORY;
+    uint64_t st = 0;
+    if (!tt_dib_stride(w, pf->bpp, &st) || !wic_alloc_size(st, h, 1, &tsz) || !wic_alloc_size(w, 4, h, &osz)) return E_OUTOFMEMORY;
     wic_buf tmp;
     if (!tmp.alloc(tsz) || !out.alloc(osz)) return E_OUTOFMEMORY;
     if (FAILED(hr = be.decode(0, tmp.p, (UINT)st))) return hr;
@@ -909,8 +912,8 @@ public:
             if (pal.size() > max_pal) pal.resize(max_pal);
             f.pal = pal; f.has_pal = !pal.empty();
         }
-        uint64_t sstride64 = (((uint64_t)f.w * bpp + 31u) / 32u) * 4u;
-        if (sstride64 > UINT32_MAX) return WINCODEC_ERR_BADHEADER;
+        uint64_t sstride64 = 0;
+        if (!tt_dib_stride(f.w, (uint32_t)bpp, &sstride64) || sstride64 > UINT32_MAX) return WINCODEC_ERR_BADHEADER;
         frames.push_back(f);
         return S_OK;
     }
@@ -918,7 +921,8 @@ public:
     {
         const wic_frame_info &f = frames[0];
         const BYTE *p = data->p; size_t n = data->n;
-        uint64_t sstride = (((uint64_t)f.w * bpp + 31u) / 32u) * 4u;
+        uint64_t sstride = 0;
+        if (!tt_dib_stride(f.w, (uint32_t)bpp, &sstride)) return WINCODEC_ERR_BADHEADER;
         auto row = [&](UINT y) -> BYTE * { return dst + (size_t)(topdown ? y : f.h - 1 - y) * stride; };
         if (mode == RAW) {
             UINT rb = wic_row_bytes(bpp, f.w);
@@ -1308,8 +1312,8 @@ public:
         if (!px && lines) return E_INVALIDARG;
         if (f->lines + (uint64_t)lines > f->h) return WINCODEC_ERR_CODECTOOMANYSCANLINES;
         uint64_t rb64 = ((uint64_t)f->pf->bpp * f->w + 7) / 8;
-        uint64_t st64 = (((uint64_t)f->pf->bpp * f->w + 31) / 32) * 4;
-        if (rb64 > UINT32_MAX || st64 > UINT32_MAX) return E_OUTOFMEMORY;
+        uint64_t st64 = 0;
+        if (rb64 > UINT32_MAX || !tt_dib_stride(f->w, f->pf->bpp, &st64) || st64 > UINT32_MAX) return E_OUTOFMEMORY;
         UINT rb = (UINT)rb64;
         if (lines && (stride < rb || (uint64_t)stride * (lines - 1) + rb > size)) return E_INVALIDARG;
         if (!f->px.p) {
@@ -1731,9 +1735,11 @@ static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
     UINT hsize = v5 ? 124 : 40, extra = bf ? 12 : 0;
     /* 64-bit: w * bpp passes 2^32 for wide frames (bug: the stride wrapped, the sizes in the headers were wrong and Commit
      * reported success); biWidth is a LONG */
-    uint64_t rstride = (((uint64_t)f.w * bpp + 31) / 32) * 4;
-    uint64_t off = 14 + hsize + extra + ncol * 4, total = off + rstride * f.h;
-    if (total > 0xffffffffull || f.w > 0x7fffffffu) return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    uint64_t rstride = 0, img_bytes = 0;
+    uint64_t off = 14 + hsize + extra + ncol * 4;
+    if (f.w > 0x7fffffffu || !tt_dib_size(f.w, f.h, bpp, &rstride, &img_bytes, 0xffffffffull - off))
+        return WINCODEC_ERR_IMAGESIZEOUTOFRANGE;
+    uint64_t total = off + img_bytes;
     out.reserve((size_t)total);
     out.push_back('B'); out.push_back('M'); put32(out, (uint32_t)total); put32(out, 0); put32(out, (uint32_t)off);
     put32(out, hsize); put32(out, f.w); put32(out, f.h); put16(out, 1); put16(out, (uint16_t)bpp);

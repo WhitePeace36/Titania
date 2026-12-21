@@ -19,6 +19,8 @@
  */
 #include "taskschd.h"
 #include "proclist.h"
+#include "util/fd_io.h"
+#include "util/poll_eintr.h"
 #include "util/random.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -92,9 +94,7 @@ bool read_line(int fd, std::string *out, int timeout_ms)
             if (left < 0) return false;
             rem = left > INT32_MAX ? INT32_MAX : (int)left;
         }
-        pollfd p = { fd, POLLIN, 0 };
-        int pr = poll(&p, 1, rem);
-        if (pr < 0 && errno == EINTR) continue;
+        int pr = tt_poll_fd_eintr(fd, POLLIN, rem);
         if (pr <= 0) return false;
         ssize_t n;
         do n = read(fd, &c, 1); while (n < 0 && errno == EINTR);
@@ -106,14 +106,7 @@ bool read_line(int fd, std::string *out, int timeout_ms)
 }
 bool write_all(int fd, const std::string &s)
 {
-    size_t at = 0;
-    while (at < s.size()) {
-        ssize_t n = write(fd, s.data() + at, s.size() - at);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        at += (size_t)n;
-    }
-    return true;
+    return tt_write_all_fd(fd, s.data(), s.size());
 }
 /* the request protocol: "tts<PROTO>\t<request>"; a scheduler of another Titania version (one prefix, two runtimes)
  * answers "badproto\t<its version>" and the client reports SCHED_E_SERVICE_NOT_RUNNING instead of misreading replies */
@@ -643,20 +636,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         for (Watch &w : watched) for (time_t x : w.next) if (x && x < wake) wake = x;
         for (Pending &p : pending) if (p.due < wake) wake = p.due;
         int ms = running.empty() ? (int)std::max<time_t>(0, wake - now) * 1000 : 100;
-        pollfd p = { listen_fd, POLLIN, 0 };
-        int timeout = std::min(ms, 2000);
-        struct timespec ts = {};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + timeout;
-        int pr;
-        for (;;) {
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            int rem = (int)(end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
-            if (rem < 0) rem = 0;
-            pr = poll(&p, 1, rem);
-            if (pr < 0 && errno == EINTR) continue;
-            break;
-        }
+        int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2000));
         if (pr > 0) {
             int c;
             do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);

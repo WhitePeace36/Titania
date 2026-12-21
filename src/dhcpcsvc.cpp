@@ -497,19 +497,7 @@ std::string host_name_str()
 
 bool fill_random_bytes(BYTE *dst, size_t n)
 {
-    if (tt_getrandom_full(dst, n)) return true;
-    int fd;
-    do { fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t r;
-        do { r = read(fd, dst + off, n - off); } while (r < 0 && errno == EINTR);
-        if (r <= 0) break;
-        off += (size_t)r;
-    }
-    close(fd);
-    return off == n;
+    return tt_getrandom_full(dst, n);
 }
 
 void push_be32(std::vector<BYTE> &v, uint32_t x)

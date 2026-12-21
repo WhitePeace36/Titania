@@ -191,7 +191,7 @@ private:
     uint32_t per = 128;                   /* 32-bit entries per sector */
     uint64_t file_secs = 0;               /* sectors the backing holds */
     std::vector<uint32_t> fat, fat_secs, difat_secs, minifat, minifat_secs, dir_secs;
-    std::vector<uint32_t> parent, egen;
+    std::vector<uint32_t> parent, egen, free_entries;
     std::vector<bool> fat_dirty, minifat_dirty, dir_dirty;
     bool hdr_dirty = false, modified = false, shadow = false, no_trim = false;
     std::vector<uint8_t> disk_used;       /* shadow mode: the sectors the file on disk uses */

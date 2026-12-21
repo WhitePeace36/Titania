@@ -212,13 +212,6 @@ static Fn adv32_fn(void **slot, const char *name)
     return (Fn)tt_cached_builtin(slot, "advapi32", name);
 }
 
-static DWORD ntstatus_to_win32(NTSTATUS st)
-{
-    static void *s_conv;
-    auto conv = ntdll_fn<ULONG (WINAPI *)(NTSTATUS)>(&s_conv, "RtlNtStatusToDosError");
-    return conv ? (DWORD)conv(st) : ERR_INVALID_PARAMETER_K2;
-}
-
 static bool read_guest_wstr(const WCHAR *p, size_t max_chars, std::u16string &out) { return tt_read_guest_wstr(p, out, max_chars); }
 static bool read_guest_astr(const char *p, size_t max_chars, std::string &out) { return tt_read_guest_astr(p, out, max_chars); }
 
@@ -2226,7 +2219,7 @@ static WINAPI BOOL tt_TrimVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
     if (clim > base) {
         NTSTATUS st = tt_virtual_free(vb.Base, (SIZE_T)(clim - base), MEM_DECOMMIT_K2);
         if (st < 0) {
-            tt_set_last_error(ntstatus_to_win32(st));
+            tt_set_last_nt_error(st);
             return FALSE;
         }
         vb.CommitLimit = vb.Base;
@@ -2272,7 +2265,7 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
             tt::ScopedLock l(g_vbuf_lock);
             tt_poke_copy(Buffer, &vb, sizeof(vb));
         }
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -2462,7 +2455,7 @@ static WINAPI BOOL tt_HeapExtend(HANDLE hHeap, DWORD dwFlags, void *lpBase, SIZE
     }
     NTSTATUS st = fn(hHeap, dwFlags, lpBase, dwBytes);
     if (st < 0) {
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -2496,7 +2489,7 @@ static WINAPI BOOL tt_HeapUsage(HANDLE hHeap, DWORD dwFlags, BOOL bFirstCall, BO
     if (bNeeded)    flags |= 0x00000002u; /* HEAP_USAGE_FREE_BUFFER */
     NTSTATUS st = fn(hHeap, flags, lpUsage);
     if (st < 0) {
-        tt_set_last_error(ntstatus_to_win32(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;

@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "fingerprint.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -26,15 +27,7 @@ namespace {
 /* ---- reading RT_VERSION from a PE file via pread (headers + resource directory + RT_VERSION block only) */
 bool pread_all(int fd, void *buf, size_t n, uint64_t off)
 {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        got += (size_t)r;
-    }
-    return true;
+    return tt_pread_all(fd, buf, n, off);
 }
 
 /* no_type: a resource directory without RT_VERSION (Windows: ERROR_RESOURCE_TYPE_NOT_FOUND, not _DATA_) */

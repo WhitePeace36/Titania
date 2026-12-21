@@ -236,6 +236,8 @@ HRESULT File::open(Backing *b, bool wr)
         }
     }
     for (size_t i = 1; i < dir.size(); i++) if (!seen[i]) dir[i] = Entry();   /* unreachable: free */
+    free_entries.clear();
+    for (size_t i = dir.size(); i-- > 1;) if (dir[i].type == T_EMPTY) free_entries.push_back((uint32_t)i);
     /* mini FAT and mini stream */
     if ((hr = follow(mf_start, minifat_secs, file_secs, true)) < 0) return hr;
     if (!can_alloc((uint64_t)minifat_secs.size() << shift)) return STG_E_INSUFFICIENTMEMORY;
@@ -364,6 +366,8 @@ HRESULT File::create(Backing *b, int version, bool keep_tail)
     file_secs = 2;
     dir.assign(ss / 128, Entry());
     dir[0].type = T_ROOT; dir[0].name = u"Root Entry"; dir[0].color = 1;
+    free_entries.clear();
+    for (size_t i = dir.size(); i-- > 1;) free_entries.push_back((uint32_t)i);
     parent.assign(dir.size(), NOSTREAM);
     egen.assign(dir.size(), 0);
     for (auto &g : egen) g = gen_next++;
@@ -584,7 +588,11 @@ HRESULT File::io(uint32_t idx, uint64_t off, void *buf, size_t len, bool wr)
 
 HRESULT File::alloc_entry(uint32_t *out)
 {
-    for (uint32_t i = 1; i < dir.size(); i++) if (dir[i].type == T_EMPTY) { *out = i; return S_OK; }
+    while (!free_entries.empty()) {
+        uint32_t i = free_entries.back();
+        free_entries.pop_back();
+        if (i > 0 && i < dir.size() && dir[i].type == T_EMPTY) { *out = i; return S_OK; }
+    }
     uint32_t s;
     HRESULT hr = alloc_sector(&s);
     if (hr < 0) return hr;
@@ -596,6 +604,7 @@ HRESULT File::alloc_entry(uint32_t *out)
     parent.resize(dir.size(), NOSTREAM);
     egen.resize(dir.size());
     for (uint32_t i = first; i < dir.size(); i++) egen[i] = gen_next++;
+    for (size_t i = dir.size(); i-- > (size_t)first + 1;) free_entries.push_back((uint32_t)i);
     hdr_dirty = true;
     *out = first;
     return S_OK;
@@ -723,12 +732,14 @@ HRESULT File::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
 
 void File::free_entry(uint32_t i)
 {
+    bool was_used = i > 0 && i < dir.size() && dir[i].type != T_EMPTY;
     if (dir[i].type == T_STREAM && dir[i].size) resize(i, 0, 0, 0);
     chains.erase(i);
     tree_dirty.erase(i);
     dir[i] = Entry();
     parent[i] = NOSTREAM;
     egen[i] = gen_next++;
+    if (was_used) free_entries.push_back(i);
     mark_dir(i);
 }
 

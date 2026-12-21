@@ -8,6 +8,7 @@
  * Titania's own: libpng, libjpeg-turbo (dlopen) and Titania's GIF/BMP/ICO/TIFF/DDS code.
  */
 #include "wic.h"
+#include "util/dib.h"
 #include "com_server.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -638,11 +639,11 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
         p->Release();
     }
     if (!want) want = spf;
-    uint64_t sstride64 = (((uint64_t)spf->bpp * w + 31) / 32) * 4;   /* 64-bit: a 128 bpp row of 2^28 pixels is 4 GiB */
+    uint64_t sstride64 = 0;   /* 64-bit: a 128 bpp row of 2^28 pixels is 4 GiB */
     /* review R2: each copy at most 2 GiB (1 GiB in a 32-bit process, WIC_ALLOC_MAX), both from calloc (wic_buf) so
      * that a failure is E_OUTOFMEMORY (a std::vector that cannot allocate terminates the process) */
     size_t ssize, dsize;
-    if (!wic_alloc_size(sstride64, h, 1, &ssize) || ssize > 0x7fffffff) return E_OUTOFMEMORY;
+    if (!tt_dib_stride(w, spf->bpp, &sstride64) || !wic_alloc_size(sstride64, h, 1, &ssize) || ssize > 0x7fffffff) return E_OUTOFMEMORY;
     UINT sstride = (UINT)sstride64;
     if (want == spf) {
         stride = sstride;
@@ -652,7 +653,8 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
         return S_OK;
     }
     if (!wic_can_convert(spf, want)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-    if (!wic_alloc_size((((uint64_t)want->bpp * w + 31) / 32) * 4, h, 1, &dsize) || dsize > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
+    uint64_t dstride64 = 0;
+    if (!tt_dib_stride(w, want->bpp, &dstride64) || !wic_alloc_size(dstride64, h, 1, &dsize) || dsize > 0x7fffffff) return E_OUTOFMEMORY;   /* the converted copy too */
     wic_buf tmp;
     if (!tmp.alloc(ssize)) return E_OUTOFMEMORY;
     if (w && h && FAILED(hr = src->CopyPixels(&r, sstride, (UINT)ssize, tmp.p))) return hr;
@@ -841,9 +843,9 @@ HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
     const wic_pf *pf = wic_pf_find(fmt);
     if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
     if (!w || !h) return E_INVALIDARG;
-    uint64_t stride = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
+    uint64_t stride = 0;
     size_t size = 0;
-    if (stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size) || size > 0x7fffffff) return WIC_E_OVERFLOW;
+    if (!tt_dib_stride(w, pf->bpp, &stride) || stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size) || size > 0x7fffffff) return WIC_E_OVERFLOW;
     BYTE *d = (BYTE *)calloc(1, size);
     if (!d) return E_OUTOFMEMORY;
     Bitmap *b = new Bitmap();
@@ -1161,9 +1163,9 @@ public:
     }
     HRESULT scale_from(const SourceCache &sc, wic_buf &dst_out, UINT &dst_stride) const
     {
-        uint64_t ostride64 = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
+        uint64_t ostride64 = 0;
         size_t obytes = 0;
-        if (ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff || !dst_out.alloc(obytes))
+        if (!tt_dib_stride(w, pf->bpp, &ostride64) || ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff || !dst_out.alloc(obytes))
             return E_OUTOFMEMORY;
         dst_stride = (UINT)ostride64;
         int elem, ch, alpha;
@@ -1533,9 +1535,9 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
     if (bm.bmWidth <= 0 || bm.bmHeight == 0 || bm.bmHeight == INT_MIN) return E_INVALIDARG;
     w = (UINT)bm.bmWidth;
     h = (UINT)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
-    uint64_t stride64 = (((uint64_t)bpp * w + 31) / 32) * 4;
+    uint64_t stride64 = 0;
     size_t bytes = 0;
-    if (stride64 > 0xffffffffull || !wic_alloc_size(stride64, h, 1, &bytes) || bytes > 0x7fffffff) return E_OUTOFMEMORY;
+    if (!tt_dib_stride(w, bpp, &stride64) || stride64 > 0xffffffffull || !wic_alloc_size(stride64, h, 1, &bytes) || bytes > 0x7fffffff) return E_OUTOFMEMORY;
     if (!px.alloc(bytes)) return E_OUTOFMEMORY;
     stride_out = (UINT)stride64;
     BMI_ bi; memset(&bi, 0, sizeof bi);
@@ -1854,10 +1856,10 @@ public:
             wic_buf bgra; UINT w = 0, h = 0, sstride = 0;
             HRESULT hr = hbitmap_bits(hbm, 32, bgra, w, h, sstride, nullptr);
             if (FAILED(hr)) return hr;
-            uint64_t dstride64 = (((uint64_t)bpp * w + 31) / 32) * 4;
+            uint64_t dstride64 = 0;
             size_t dbytes = 0;
             wic_buf dst;
-            if (dstride64 > 0xffffffffull || !wic_alloc_size(dstride64, h, 1, &dbytes) || !dst.alloc(dbytes)) return E_OUTOFMEMORY;
+            if (!tt_dib_stride(w, bpp, &dstride64) || dstride64 > 0xffffffffull || !wic_alloc_size(dstride64, h, 1, &dbytes) || !dst.alloc(dbytes)) return E_OUTOFMEMORY;
             wic_convert(wic_pf_find(GUID_WICPixelFormat32bppBGRA), bgra.p, sstride, wic_pf_find(*fmt), dst.p, (UINT)dstride64, w, h, nullptr, 0, qpal.data(), (UINT)qpal.size(), 0);
             IWICBitmap_ *out;
             hr = wic_create_bitmap_mem(w, h, *fmt, (UINT)dstride64, dst.p, dst.n, &out);

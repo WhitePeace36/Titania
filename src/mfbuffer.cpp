@@ -9,6 +9,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include <deque>
 #include <vector>
 #include <algorithm>
 #include <new>
@@ -442,7 +443,8 @@ public:
     UINT width_ = 0, height_ = 0;
     DWORD code_ = 0;
     UINT buffers_ = 1, usage_ = D3D11_USAGE_DEFAULT_, bind_ = 0;
-    std::vector<IMFSample_ *> free_, used_;    /* free_ holds a reference, used_ does not */
+    std::deque<IMFSample_ *> free_;             /* free_ holds a reference, used_ does not */
+    std::vector<IMFSample_ *> used_;
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
     explicit Allocator(bool ex) : ex_(ex) {}
@@ -619,7 +621,7 @@ public:
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
     {
-        std::vector<IMFSample_ *> pruned;
+        std::deque<IMFSample_ *> pruned;
         IMFMediaType_ *old_type = nullptr;
         IMFAttributes_ *old_attrs = nullptr;
         tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
@@ -682,7 +684,7 @@ public:
         if (!type_) return MF_E_NOT_INITIALIZED;
         IMFSample_ *s = nullptr;
         HRESULT hr;
-        if (!free_.empty()) { s = free_.front(); free_.erase(free_.begin()); }
+        if (!free_.empty()) { s = free_.front(); free_.pop_front(); }
         else if (!cold_) return MF_E_SAMPLEALLOCATOR_EMPTY;
         else {
             if ((hr = make_sample(dev, &s)) < 0) return hr;
@@ -692,7 +694,7 @@ public:
         s->QueryInterface(IID_IMFTrackedSample, (void **)&t);
         hr = t->SetAllocator(&tracking_, nullptr);
         t->Release();
-        if (hr < 0) { free_.insert(free_.begin(), s); return hr; }
+        if (hr < 0) { free_.push_front(s); return hr; }
         used_.push_back(s);
         *out = s;   /* the free list's reference */
         return S_OK;
@@ -751,7 +753,8 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
         tt::ScopedLock l(a->lock_);
         for (size_t i = 0; i < a->used_.size(); i++)
             if (a->used_[i] == s) {   /* move s's QI ref directly back to the free list */
-                a->used_.erase(a->used_.begin() + (ptrdiff_t)i);
+                a->used_[i] = a->used_.back();
+                a->used_.pop_back();
                 a->free_.push_back(s);
                 recycled = true;
                 if ((nr = a->notify_)) nr->grab();

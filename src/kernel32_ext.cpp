@@ -3197,9 +3197,7 @@ static WINAPI BOOL tt_GetUserPreferredUILanguages(DWORD f, ULONG *num, WCHAR *bu
 static BOOL ui_nt_result(NTSTATUS st)
 {
     if (!st) return TRUE;
-    typedef DWORD (WINAPI *nt2dos_t)(NTSTATUS);
-    nt2dos_t conv = (nt2dos_t)tt_builtin_lookup("kernel32", "RtlNtStatusToDosError");
-    tt_set_last_error(conv ? conv(st) : ERROR_INVALID_PARAMETER);
+    tt_set_last_nt_error(st);
     return FALSE;
 }
 static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
@@ -3452,11 +3450,9 @@ static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
     if (len < sizeof(ULONG)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(map, len, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
-    typedef ULONG (WINAPI *conv_t)(LONG);
-    static void *conv_slot;
     ULONG n = 0;
     LONG st = (LONG)tt_nt_query_system_info_internal(cls, map, len, &n);
-    if (st) return set_error_ret(((conv_t)tt_cached_builtin(&conv_slot, "ntdll", "RtlNtStatusToDosError"))(st), FALSE);
+    if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
     memcpy(ret, &n, sizeof n);
     return TRUE;
 }
@@ -3818,7 +3814,6 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
 {
     typedef LONG (WINAPI *qip_t)(HANDLE, int, void *, ULONG, ULONG *);
     typedef LONG (WINAPI *sip_t)(HANDLE, int, void *, ULONG);
-    typedef ULONG (WINAPI *conv_t)(LONG);
     DWORD want;
     int nt = process_info_class(cls, &want);
     if (nt < 0) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -3834,7 +3829,7 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
         st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
                  : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
     }
-    if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
+    if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD size)
@@ -3930,11 +3925,10 @@ static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
     static void *s_sip, *s_qip;
     if (void *fn = set ? tt_ntdll_hooked(&s_sip, "NtSetInformationProcess") : tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
         return mitigation_via_nt(fn, set, p, policy, flags);
-    typedef ULONG (WINAPI *conv_t)(LONG);
     DWORD info[2] = { (DWORD)policy, set ? *flags : 0 };
     LONG st = set ? (LONG)tt_nt_set_info_process_internal(p, 52, info, 8)
                   : (LONG)tt_nt_query_info_process_internal(p, 52, info, 8, NULL);
-    if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
+    if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
     if (!set) *flags = info[1];
     return TRUE;
 }
@@ -4082,9 +4076,6 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
 static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
 {
     if (!size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
-    typedef ULONG (WINAPI *conv_t)(NTSTATUS);
-    static void *conv_slot_;
-    conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
     union { UNICODE_STRING us; char raw[sizeof(UNICODE_STRING) + 2048 * sizeof(WCHAR)]; } q;
     SIZE_T ret = 0;
     NTSTATUS st = tt_nt_query_virtual_memory_internal(p, addr, 2 /* MemoryMappedFilenameInformation */, &q, sizeof q, &ret);
@@ -4095,7 +4086,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         st = tt_nt_query_virtual_memory_internal(p, addr, 2, dyn.data(), dyn.size(), &ret);
         us = (const UNICODE_STRING *)dyn.data();
     }
-    if (st) return set_error_ret(conv(st), 0);
+    if (st) { tt_set_last_nt_error(st); return 0; }
     DWORD len = (DWORD)(us->Length / sizeof(WCHAR));
     if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     if (len >= size) {
@@ -4247,9 +4238,7 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
     HANDLE thr_id = sc->cid.thr;
     if (heap_sc) tt_heap_free(sc);
     if (__builtin_expect(st < 0, 0)) {
-        typedef ULONG (WINAPI *conv_t)(NTSTATUS);
-        static void *conv_slot_; conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
-        tt_set_last_error(conv(st));
+        tt_set_last_nt_error(st);
         return NULL;
     }
     if (has_gaff && gaff.Mask) {

@@ -1,5 +1,6 @@
 /* security_aclapi.cpp: descriptor parts, descriptor -> SDDL, trustees and explicit access (split from security.cpp) */
 #include "security_internal.h"
+#include "util/guid.h"
 
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
 
@@ -334,9 +335,9 @@ struct parser {
             if (p[0] == '0' && p + 1 < e && (p[1] == 'x' || p[1] == 'X')) { base = 3; b = 16; p += 2; }
             else if (p[0] == '0' && p + 1 < e && isdigit((unsigned char)p[1])) { base = 1; b = 8; }
             uint64_t val = 0;
-            while (p < e && isxdigit((unsigned char)*p)) {
-                int d = isdigit((unsigned char)*p) ? *p - '0' : tolower(*p) - 'a' + 10;
-                if (d >= b) break;
+            while (p < e) {
+                int d = tt_hex_val((unsigned char)*p);
+                if (d < 0 || d >= b) break;
                 if (val > (UINT64_MAX - (uint64_t)d) / (uint64_t)b) { fail = true; return false; }   /* bug: wrapped silently */
                 val = val * b + d; p++;
             }

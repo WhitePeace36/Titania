@@ -33,6 +33,7 @@
 #include "display.h"
 #include "joystick.h"
 #include "util/guid.h"
+#include "util/poll_eintr.h"
 #include "com.h"
 #include "user.h"
 #include <sys/eventfd.h>
@@ -6977,8 +6978,7 @@ WINAPI DWORD watcher(void *)
         if (!hid) continue;
         __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
         /* udev sets permissions right after the node appears: let it, then gather the burst */
-        struct pollfd pf = { in, POLLIN, 0 };
-        for (int i = 0; i < 4 && poll(&pf, 1, 50) > 0; i++) { r = read(in, buf, sizeof buf); (void)r; }
+        for (int i = 0; i < 4 && tt_poll_fd_eintr(in, POLLIN, 50) > 0; i++) { r = read(in, buf, sizeof buf); (void)r; }
         rescan_and_notify();
     }
     /* no more change events: back to sync_nodes' TTL, and rescan on the next call */

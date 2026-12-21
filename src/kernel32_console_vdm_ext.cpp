@@ -1232,12 +1232,7 @@ static WINAPI NTSTATUS tt_BaseQueryModuleData(const char *ModuleName,
 /* 46. BaseSetLastNTError (i386 @4) */
 static WINAPI DWORD tt_BaseSetLastNTError(NTSTATUS Status)
 {
-    static void *s_nt2dos;
-    typedef ULONG (WINAPI *RtlNtStatusToDosError_t)(NTSTATUS);
-    auto pConv = builtin_fn<RtlNtStatusToDosError_t>(&s_nt2dos, "ntdll", "RtlNtStatusToDosError");
-    DWORD dos_err = pConv ? (DWORD)pConv(Status) : (Status == 0 ? 0u : 317u /* ERROR_MR_MID_NOT_FOUND */);
-    tt_set_last_error(dos_err);
-    return dos_err;
+    return tt_set_last_nt_error(Status);
 }
 
 /* 47. BaseVerifyUnicodeString (i386 @4) */

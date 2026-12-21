@@ -23,6 +23,7 @@
  * may call waveOut/waveIn functions.
  */
 #include "titania.h"
+#include "util/endian.h"
 #include "com.h"
 #include "mmcss.h"
 #include "acm.h"
@@ -1610,9 +1611,9 @@ namespace {
 constexpr DWORD SND_ASYNC = 0x1, SND_NODEFAULT = 0x2, SND_MEMORY = 0x4, SND_LOOP = 0x8, SND_NOSTOP = 0x10, SND_PURGE = 0x40,
     SND_ALIAS = 0x10000, SND_FILENAME = 0x20000, SND_RESOURCE = 0x40004, SND_ALIAS_ID = 0x110000;
 struct player {
-    std::vector<BYTE> data;   /* the whole RIFF file (a copy: the caller may free its memory) */
+    std::vector<BYTE> data;    /* the whole RIFF file (a copy: the caller may free its memory) */
+    std::vector<BYTE> fmt_buf; /* aligned copy of WAVEFORMATEX [+ cbSize extra bytes] */
     const WAVEFORMATEX_ *fmt = nullptr;
-    WAVEFORMATEX_ fmt_copy{};   /* a 16-byte PCMWAVEFORMAT chunk, completed */
     const BYTE *pcm = nullptr;
     DWORD pcm_len = 0;
     bool loop = false;
@@ -1628,22 +1629,30 @@ bool parse_wave(player *p)
     const BYTE *d = p->data.data();
     size_t n = p->data.size();
     if (n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) return false;
-    uint32_t csz = (uint32_t)d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+    uint32_t csz = tt_rd32_le(d + 4);
     if (csz <= SIZE_MAX - 8) {
         size_t riff = 8 + (size_t)csz;
         if (riff < n) n = riff;
     }
     for (size_t off = 12; off + 8 <= n;) {
-        DWORD sz = d[off + 4] | d[off + 5] << 8 | d[off + 6] << 16 | (DWORD)d[off + 7] << 24;
+        DWORD sz = tt_rd32_le(d + off + 4);
         if (sz > n - off - 8) sz = (DWORD)(n - off - 8);   /* a truncated last chunk plays what is there */
         if (!memcmp(d + off, "fmt ", 4) && sz >= 16) {
-            WORD cb = sz >= 18 ? (WORD)(d[off + 24] | d[off + 25] << 8) : 0;
+            WORD cb = sz >= 18 ? tt_rd16_le(d + off + 24) : 0;
             /* cbSize must fit the chunk (bug: trusted, readers ran past the file copy); else plain 16-byte header */
-            if (sz >= 18 && 18u + cb <= sz) p->fmt = (const WAVEFORMATEX_ *)(d + off + 8);
-            else { memcpy(&p->fmt_copy, d + off + 8, 16); p->fmt_copy.cbSize = 0; p->fmt = &p->fmt_copy; }
+            if (sz >= 18 && 18u + cb <= sz) {
+                p->fmt_buf.resize(18u + cb);
+                memcpy(p->fmt_buf.data(), d + off + 8, 18u + cb);
+            } else {
+                p->fmt_buf.assign(sizeof(WAVEFORMATEX_), 0);
+                memcpy(p->fmt_buf.data(), d + off + 8, 16);
+            }
+            p->fmt = reinterpret_cast<const WAVEFORMATEX_ *>(p->fmt_buf.data());
         }
         if (!memcmp(d + off, "data", 4)) { p->pcm = d + off + 8; p->pcm_len = sz; }
-        off += 8 + sz + (sz & 1);
+        size_t step = (size_t)8 + sz + (sz & 1u);
+        if (step > n - off) break;
+        off += step;
     }
     return p->fmt && p->pcm;
 }
@@ -1742,8 +1751,10 @@ bool decode_compressed_wave(player *p)
     if (io) { av.av_free(io->buffer); av.avio_context_free(&io); }
     if (!ok) return false;
     p->data = std::move(decoded);
-    p->fmt_copy = { 1, (WORD)ch, (DWORD)rate, (DWORD)(rate * ch * 2), (WORD)(ch * 2), 16, 0 };
-    p->fmt = &p->fmt_copy;
+    WAVEFORMATEX_ pcm = { 1, (WORD)ch, (DWORD)rate, (DWORD)(rate * ch * 2), (WORD)(ch * 2), 16, 0 };
+    p->fmt_buf.resize(sizeof pcm);
+    memcpy(p->fmt_buf.data(), &pcm, sizeof pcm);
+    p->fmt = reinterpret_cast<const WAVEFORMATEX_ *>(p->fmt_buf.data());
     p->pcm = p->data.data();
     p->pcm_len = (DWORD)p->data.size();
     return true;

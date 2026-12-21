@@ -29,6 +29,7 @@
 #include "user.h"
 #include "xwindow.h"
 #include "util/dib.h"
+#include "util/fd_io.h"
 #include "util/file_url.h"
 #include <fcntl.h>
 #include <png.h>
@@ -682,14 +683,7 @@ bool read_all_fd(int fd, void *buf, size_t n)
 
 bool write_all_fd(int fd, const void *buf, size_t n)
 {
-    size_t put = 0;
-    while (put < n) {
-        ssize_t w = write(fd, (const char *)buf + put, n - put);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return false;
-        put += (size_t)w;
-    }
-    return true;
+    return tt_write_all_fd(fd, buf, n);
 }
 
 ShmBuf serialize_clip_shm()
@@ -1345,8 +1339,7 @@ void *writer(void *p)
 {
     writer_job *j = (writer_job *)p;
     std::string b = j->convert ? convert_out(j->item) : j->bytes;
-    size_t done = 0;
-    while (done < b.size()) { ssize_t n = write(j->fd, b.data() + done, b.size() - done); if (n < 0 && errno == EINTR) continue; if (n <= 0) break; done += (size_t)n; }
+    (void)tt_write_all_fd(j->fd, b.data(), b.size());
     close(j->fd);
     delete j;
     return nullptr;

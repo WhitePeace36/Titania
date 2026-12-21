@@ -4,6 +4,7 @@
  * and softpub.dll Authenticode policy provider entry points.
  */
 #include "crypt_int.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include <algorithm>
@@ -595,7 +596,7 @@ bool hex_match_bytes(const BYTE *buf, size_t n, const BYTE *hash, DWORD hash_len
         if (chars == want.size()) {
             bool match = true;
             for (size_t i = 0; i < chars; i++) {
-                if (buf[i * 2 + 1] != 0 || tolower(buf[i * 2]) != want[i]) { match = false; break; }
+                if (buf[i * 2 + 1] != 0 || (char)tt_ascii_tolower(buf[i * 2]) != want[i]) { match = false; break; }
             }
             if (match) return true;
         }
@@ -605,7 +606,7 @@ bool hex_match_bytes(const BYTE *buf, size_t n, const BYTE *hash, DWORD hash_len
     while (an && buf[an - 1] == 0) an--;
     if (an == want.size()) {
         bool match = true;
-        for (size_t i = 0; i < an; i++) if (tolower(buf[i]) != want[i]) { match = false; break; }
+        for (size_t i = 0; i < an; i++) if ((char)tt_ascii_tolower(buf[i]) != want[i]) { match = false; break; }
         if (match) return true;
     }
     return false;

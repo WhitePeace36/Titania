@@ -31,6 +31,7 @@
  * of at most 2 MiB without a CLR header (an apphost is 100-250 KB): memmem for the 32-byte marker, microseconds.
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -228,19 +229,8 @@ bool accepts(RollForward rf, const Ver &req, const Ver &have)
 
 int64_t pread_all(int fd, void *buf, size_t len, int64_t off)
 {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < len) {
-        if (off < 0 || (uint64_t)off > (uint64_t)INT64_MAX - got) { errno = EOVERFLOW; return -1; }
-        ssize_t r = pread(fd, p + got, len - got, (off_t)(off + (int64_t)got));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    return (int64_t)got;
+    if (off < 0) { errno = EINVAL; return -1; }
+    return (int64_t)tt_pread_some(fd, buf, len, (uint64_t)off);
 }
 
 bool read_small(const std::string &path, std::string &out, size_t max = 1 << 20)
@@ -251,14 +241,7 @@ bool read_small(const std::string &path, std::string &out, size_t max = 1 << 20)
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && (size_t)st.st_size <= max;
     if (ok) {
         out.resize((size_t)st.st_size);
-        size_t got = 0;
-        while (got < out.size()) {
-            ssize_t r = pread(fd, out.data() + got, out.size() - got, (off_t)got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        ok = got == out.size();
+        ok = tt_pread_all(fd, out.data(), out.size(), 0);
     }
     close(fd);
     return ok;

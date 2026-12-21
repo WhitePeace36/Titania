@@ -6,6 +6,7 @@
 #include "com.h"
 #include "nls.h"
 #include "titania.h"
+#include "util/url_pct.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -358,13 +359,8 @@ bool url_decode_safe(const std::string &s, std::string &out)
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); i++) {
         if (s[i] == '\0') return false;
-        if (s[i] == '%' && i + 2 < s.size() && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
-            auto hex = [](char c) -> int {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-                return c - 'A' + 10;
-            };
-            unsigned char ch = (unsigned char)((hex(s[i + 1]) << 4) | hex(s[i + 2]));
+        uint8_t ch = 0;
+        if (tt_pct_decode_byte(s.data(), s.size(), i, &ch)) {
             if (ch == 0) return false;   /* reject embedded NUL (%00) */
             out.push_back((char)ch);
             i += 2;

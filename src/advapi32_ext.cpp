@@ -129,12 +129,6 @@ static std::u16string get_user_name_u16()
     return u"User";
 }
 
-static DWORD ntstatus_to_win32(LONG st)
-{
-    auto fn = api<ULONG (WINAPI *)(LONG)>("ntdll", "RtlNtStatusToDosError");
-    return fn ? (DWORD)fn(st) : (st ? ERR_INVALID_PARAMETER_ : 0u);
-}
-
 /* ================================================================== 1. A_SHA1 & MD4 */
 
 struct A_SHA_CTX_ {
@@ -885,7 +879,7 @@ static WINAPI BOOL tt_AdjustTokenGroups(HANDLE tok, BOOL reset, void *new_state,
     auto fn = api<nt_t>("ntdll", "NtAdjustGroupsToken");
     if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_); return FALSE; }
     LONG st = fn(tok, reset ? TRUE : FALSE, new_state, buflen, prev, (ULONG *)retlen);
-    tt_set_last_error(ntstatus_to_win32(st));
+    tt_set_last_nt_error((NTSTATUS)st);
     return st == ST_SUCCESS_ ? TRUE : FALSE;
 }
 

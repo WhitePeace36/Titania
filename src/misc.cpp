@@ -2219,8 +2219,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
                 if (r) *r = n;
                 if (ov) tt_overlapped_complete(f.get(), ov, (DWORD)st, n, false);
             }
-            typedef DWORD (WINAPI *map_t)(NTSTATUS);
-            tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st));
+            tt_set_last_nt_error(st);
             return FALSE;
         }
     }

@@ -16,12 +16,18 @@ namespace msi {
 
 static pthread_mutex_t handles_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<Obj *> handles(1);
+static std::vector<DWORD> free_handles;
 
 DWORD handle_new(Obj *o)
 {
     tt::ScopedLock l(handles_lock);
     o->add_ref();
-    for (size_t i = 1; i < handles.size(); i++) if (!handles[i]) { handles[i] = o; return (DWORD)i; }
+    if (!free_handles.empty()) {
+        DWORD h = free_handles.back();
+        free_handles.pop_back();
+        handles[h] = o;
+        return h;
+    }
     handles.push_back(o);
     return (DWORD)handles.size() - 1;
 }
@@ -40,6 +46,7 @@ bool handle_close(DWORD h)
         if (!h || h >= handles.size() || !handles[h]) return false;
         o = handles[h];
         handles[h] = nullptr;
+        free_handles.push_back(h);
     }
     o->release();
     return true;
@@ -50,6 +57,8 @@ UINT handle_close_all()
     {
         tt::ScopedLock l(handles_lock);
         for (size_t i = 1; i < handles.size(); i++) if (handles[i]) { all.push_back(handles[i]); handles[i] = nullptr; }
+        handles.resize(1);
+        free_handles.clear();
     }
     for (Obj *o : all) o->release();
     return (UINT)all.size();

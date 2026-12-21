@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "joystick.h"
+#include "util/poll_eintr.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
 #include <sys/eventfd.h>
@@ -428,13 +429,10 @@ bool probe_synthetic(Pad &p)
     std::string hdr;
     UINT64 deadline = now_ms() + 3000;
     while (hdr.size() < 4096 && (hdr.size() < 4 || hdr.compare(hdr.size() - 4, 4, "end\n"))) {
-        struct pollfd pf = { p.fd, POLLIN, 0 };
         UINT64 now = now_ms();
         if (now > deadline) return false;
         int rem = (int)std::min<UINT64>(100, deadline - now);
-        int pr = poll(&pf, 1, rem);
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0) continue;
+        if (tt_poll_fd_eintr(p.fd, POLLIN, rem) <= 0) continue;
         char c;
         ssize_t r;
         do { r = read(p.fd, &c, 1); } while (r < 0 && errno == EINTR);
@@ -600,7 +598,7 @@ void *input_thread(void *)
         if (!resolve.empty()) resolve_batteries(resolve);
 
         if (xi.wake >= 0) { pf.push_back({ xi.wake, POLLIN, 0 }); who.push_back(nullptr); }
-        if (poll(pf.data(), pf.size(), wait_ms) <= 0) continue;
+        if (tt_poll_eintr(pf.data(), pf.size(), wait_ms) <= 0) continue;
         for (size_t i = 0; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
             if (pf[i].fd == xi.wake) { uint64_t v; (void)!read(xi.wake, &v, 8); continue; }

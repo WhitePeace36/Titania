@@ -24,6 +24,7 @@
 #include "fingerprint.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
+#include "util/poll_eintr.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 #include <errno.h>
 #include <fcntl.h>
@@ -126,30 +127,7 @@ extern DWORD tt_thread_id(tt_thread *t);
 static bool pidfd_readable(int pfd, int timeout_ms)
 {
     if (pfd < 0) return false;
-    struct pollfd pf = { pfd, POLLIN, 0 };
-    if (timeout_ms <= 0) {
-        int pr;
-        do { pf.revents = 0; pr = poll(&pf, 1, 0); } while (pr < 0 && errno == EINTR);
-        return pr > 0;
-    }
-    struct timespec end;
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    end.tv_sec += timeout_ms / 1000;
-    end.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
-    int rem = timeout_ms;
-    for (;;) {
-        pf.revents = 0;
-        int pr = poll(&pf, 1, rem);
-        if (pr > 0) return true;
-        if (pr == 0) return false;
-        if (errno != EINTR) return false;
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long ms = (long)((end.tv_sec - now.tv_sec) * 1000 + (end.tv_nsec - now.tv_nsec) / 1000000L);
-        if (ms <= 0) return false;
-        rem = (int)ms;
-    }
+    return tt_poll_fd_eintr(pfd, POLLIN, timeout_ms > 0 ? timeout_ms : 0) > 0;
 }
 static uint8_t probe_pid_wow64(pid_t pid)
 {
