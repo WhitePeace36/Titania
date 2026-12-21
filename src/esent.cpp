@@ -1745,6 +1745,7 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
             if (tit != db.tables.end() && u.idx < tit->second.columns.size()) {
                 tit->second.columns[u.idx].has_default = u.flag;
                 tit->second.columns[u.idx].default_val = std::move(u.bytes);
+                tit->second.gen++;
             }
             break;
         }
@@ -3051,6 +3052,7 @@ static WINAPI LONG tt_JetSetColumnDefaultValueW(ULONG_PTR sesid, ULONG dbid, con
                 col.has_default = false;
                 col.default_val.clear();
             }
+            tit->second.gen++;
             dit->second->dirty = true;
             return JET_errSuccess;
         }

@@ -206,8 +206,13 @@ extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t a
 static int tcp_bind_reserve(const tcp_bind_ent &b)
 {
     tt::ScopedLock lk(excl_bind_m);
-    if (__atomic_load_n(&b.s->closed, __ATOMIC_SEQ_CST)) return WSAENOTSOCK;
     if (excl_bind_sock_key.count(b.s)) return WSAEINVAL;   /* already bound (including deferred bind) */
+    /* Dekker with closesocket: publish in_excl_binds before reading closed so excl_bind_remove cannot skip us */
+    __atomic_store_n(&b.s->in_excl_binds, true, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&b.s->closed, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&b.s->in_excl_binds, false, __ATOMIC_RELEASE);
+        return WSAENOTSOCK;
+    }
     uint32_t key = excl_bind_key(b.type, b.port);
     int err = 0;
     if (b.port) {
@@ -218,22 +223,24 @@ static int tcp_bind_reserve(const tcp_bind_ent &b)
                 if (ov == 0) continue;
                 if (ov == 1) {
                     if (b.reuse) {
-                        if (!e.reuse || e.excl) return WSAEACCES;
+                        if (!e.reuse || e.excl) { err = WSAEACCES; break; }
                     } else {
                         err = WSAEADDRINUSE;
                     }
                 } else if (ov == 2) {   /* e strictly broader than b */
-                    if (e.excl) return WSAEACCES;
+                    if (e.excl) { err = WSAEACCES; break; }
                 } else if (ov == 3) {   /* b strictly broader than e */
                     if (b.excl) err = WSAEADDRINUSE;
                 }
             }
         }
     }
-    if (err) return err;
+    if (err) {
+        __atomic_store_n(&b.s->in_excl_binds, false, __ATOMIC_RELEASE);
+        return err;
+    }
     excl_binds_by_key[key].push_back(b);
     excl_bind_sock_key[b.s] = key;
-    __atomic_store_n(&b.s->in_excl_binds, true, __ATOMIC_RELEASE);
     return 0;
 }
 static void tcp_bind_update(const tcp_bind_ent &b)
@@ -267,7 +274,7 @@ static bool tcp_bind_get_deferred(tt_sock *s, sockaddr_storage *ss, socklen_t *l
 }
 void tt_ws2::excl_bind_remove(tt_sock *s, uint16_t *out_port)
 {
-    if (!s || !__atomic_load_n(&s->in_excl_binds, __ATOMIC_ACQUIRE)) return;
+    if (!s || !__atomic_load_n(&s->in_excl_binds, __ATOMIC_SEQ_CST)) return;
     tt::ScopedLock lk(excl_bind_m);
     auto kit = excl_bind_sock_key.find(s);
     if (kit == excl_bind_sock_key.end()) {

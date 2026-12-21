@@ -2524,31 +2524,6 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     return !c.empty() || polled;
 }
 bool tt_sock_synchronous(tt_object *o) { return o->u.file.sock->sync_io; }
-static pthread_mutex_t g_live_socks_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tt_object *> g_live_socks;
-static uint32_t g_live_socks_n;
-static void live_sock_add(tt_object *o)
-{
-    tt::ScopedLock l(g_live_socks_lock);
-    if (o->u.file.sock) o->u.file.sock->live_idx = g_live_socks.size();
-    g_live_socks.push_back(o);
-    __atomic_store_n(&g_live_socks_n, (uint32_t)g_live_socks.size(), __ATOMIC_RELEASE);
-}
-static void live_sock_remove(tt_object *o)
-{
-    tt_sock *s = o->u.file.sock;
-    if (!s) return;
-    tt::ScopedLock l(g_live_socks_lock);
-    size_t i = s->live_idx;
-    if (i < g_live_socks.size() && g_live_socks[i] == o) {
-        tt_object *last = g_live_socks.back();
-        g_live_socks[i] = last;
-        if (last != o && last->u.file.sock) last->u.file.sock->live_idx = i;
-        g_live_socks.pop_back();
-        s->live_idx = SIZE_MAX;
-        __atomic_store_n(&g_live_socks_n, (uint32_t)g_live_socks.size(), __ATOMIC_RELEASE);
-    }
-}
 void tt_sock_cancel_thread(tt_thread *t)
 {
     if (!t || !t->serial || !__atomic_load_n(&g_sock_issuer_total, __ATOMIC_ACQUIRE)) return;
@@ -2568,7 +2543,6 @@ void tt_sock_cancel_thread(tt_thread *t)
 }
 void tt_sock_destroy(tt_object *o)
 {
-    live_sock_remove(o);
     tt_sock *s = o->u.file.sock;
     o->u.file.sock = nullptr;
     excl_bind_remove(s);
@@ -2597,7 +2571,6 @@ tt_sock *tt_ws2::sock_new(tt_object *o, int family, int type, int proto)
     s->o = o; s->family = family; s->type = type; s->proto = proto;
     s->serial = __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
     o->u.file.sock = s; o->u.file.overlapped = true;
-    live_sock_add(o);
     return s;
 }
 /* a file handle holding a host socket (inherited, _get_osfhandle): give it Winsock state */

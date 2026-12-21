@@ -343,6 +343,7 @@ void claim_shared(shared_file *f, uint32_t cookie)
         if (c == cookie) return;
         if (c == TABLE_INIT && waited < 1000) { usleep(1000); waited++; continue; }   /* (a second at most) */
         if (c != TABLE_INIT && !__atomic_compare_exchange_n(&f->pad, &c, TABLE_INIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        f->idx[0].built = 0; f->idx[1].built = 0;
         __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);   /* a dead namespace's: nobody of this one holds it yet */
         __atomic_store_n(&f->pad, cookie, __ATOMIC_RELEASE);
         return;
@@ -440,9 +441,10 @@ struct shared_lock {
         pthread_mutex_unlock(&local_lock);
     }
 };
+static inline uint32_t shared_bucket(uint32_t h) { return (h >> 1) & (SHARED_HASH_BUCKETS - 1u); }   /* bit 0 is always 1 */
 void shared_idx_link(shared_index *idx, uint32_t h, uint16_t slot)
 {
-    uint32_t b = h & (SHARED_HASH_BUCKETS - 1u);
+    uint32_t b = shared_bucket(h);
     uint16_t head = idx->bucket_head[b];
     idx->slot_prev[slot] = SHARED_NONE;
     idx->slot_next[slot] = head;
@@ -451,7 +453,7 @@ void shared_idx_link(shared_index *idx, uint32_t h, uint16_t slot)
 }
 void shared_idx_unlink(shared_index *idx, uint32_t h, uint16_t slot)
 {
-    uint32_t b = h & (SHARED_HASH_BUCKETS - 1u);
+    uint32_t b = shared_bucket(h);
     uint16_t prev = idx->slot_prev[slot], next = idx->slot_next[slot];
     if (prev != SHARED_NONE && prev < MAX_ATOMS) idx->slot_next[prev] = next;
     else if (idx->bucket_head[b] == slot) idx->bucket_head[b] = next;
@@ -500,7 +502,7 @@ int shared_lookup(shared_file *f, int which, uint32_t first, const char16_t *nam
     shared_index *idx = &f->idx[which];
     uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
     if (used > MAX_ATOMS) used = MAX_ATOMS;
-    uint32_t b = h & (SHARED_HASH_BUCKETS - 1u);
+    uint32_t b = shared_bucket(h);
     uint16_t i = idx->bucket_head[b];
     for (uint32_t steps = 0; i != SHARED_NONE && i < MAX_ATOMS && steps < MAX_ATOMS; steps++, i = idx->slot_next[i]) {
         if (i >= first && i < used && t->hash[i] == h && t->e[i].refs && t->e[i].len == len && same_name(t->e[i].name, name, len))

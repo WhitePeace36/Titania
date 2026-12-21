@@ -176,6 +176,24 @@ static DWORD WINAPI sock_ov_exit_thread(LPVOID arg)
     return 0; /* exits with pending overlapped WSARecv */
 }
 
+struct bind_close_race_ctx {
+    volatile SOCKET s;
+    struct sockaddr_in sa;
+    HANDLE go_ev;
+    HANDLE done_ev;
+    volatile int stop;
+};
+static DWORD WINAPI bind_close_closer_thread(LPVOID arg)
+{
+    struct bind_close_race_ctx *c = (struct bind_close_race_ctx *)arg;
+    while (WaitForSingleObject(c->go_ev, 5000) == WAIT_OBJECT_0 && !c->stop) {
+        SOCKET s = c->s;
+        if (s != INVALID_SOCKET) closesocket(s);
+        SetEvent(c->done_ev);
+    }
+    return 0;
+}
+
 static void test_ws2_scaling(void)
 {
     WSADATA wd;
@@ -255,6 +273,54 @@ static void test_ws2_scaling(void)
     closesocket(cl);
     closesocket(l2);
     for (int i = 0; i < N_SOCK; i++) closesocket(socks[i]);
+
+    /* Concurrent bind() + closesocket() Dekker race on in_excl_binds: must never leak a closed entry */
+    {
+        SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in rsa;
+        memset(&rsa, 0, sizeof rsa);
+        rsa.sin_family = AF_INET;
+        rsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        rsa.sin_port = 0;
+        int rlen = sizeof rsa;
+        CHECK(bind(probe, (struct sockaddr *)&rsa, sizeof rsa) == 0 &&
+              getsockname(probe, (struct sockaddr *)&rsa, &rlen) == 0, "pick race port");
+        closesocket(probe);
+
+        struct bind_close_race_ctx rc;
+        memset(&rc, 0, sizeof rc);
+        rc.sa = rsa;
+        rc.s = INVALID_SOCKET;
+        rc.go_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        rc.done_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        HANDLE cth = CreateThread(NULL, 0, bind_close_closer_thread, &rc, 0, NULL);
+        int race_ok = 1;
+        for (int it = 0; it < 120; it++) {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) { race_ok = 0; break; }
+            rc.s = s;
+            SetEvent(rc.go_ev);
+            (void)bind(s, (struct sockaddr *)&rsa, sizeof rsa);
+            WaitForSingleObject(rc.done_ev, 5000);
+            /* If excl_binds leaked a stale entry for s, fresh exclusive bind on rsa fails with WSAEADDRINUSE */
+            SOCKET check = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (check == INVALID_SOCKET || bind(check, (struct sockaddr *)&rsa, sizeof rsa) != 0) {
+                if (check != INVALID_SOCKET) closesocket(check);
+                race_ok = 0;
+                break;
+            }
+            closesocket(check);
+        }
+        rc.stop = 1;
+        rc.s = INVALID_SOCKET;
+        SetEvent(rc.go_ev);
+        WaitForSingleObject(cth, 5000);
+        CloseHandle(cth);
+        CloseHandle(rc.go_ev);
+        CloseHandle(rc.done_ev);
+        CHECK(race_ok, "120x concurrent bind()+closesocket() never leaked excl_binds entry");
+    }
+
     WSACleanup();
 }
 
@@ -668,6 +734,34 @@ static void test_atom_scaling(void)
     CHECK(loc_ok && glob_ok, "delete + free-slot reuse exact for local & global atoms");
 
     for (int i = 0; i < N_ATOM; i++) { DeleteAtom(la[i]); GlobalDeleteAtom(ga[i]); }
+
+    /* Dead-namespace takeover via claim_shared() must clear idx[].built so shared hash rebuilds cleanly */
+    {
+        typedef INT_PTR (WINAPI *xm_test_t)(int, HWND, const void *, UINT, void *, UINT, UINT_PTR, UINT_PTR);
+        HMODULE u32 = LoadLibraryA("user32.dll");
+        xm_test_t xm_test = u32 ? (xm_test_t)GetProcAddress(u32, "TitaniaXmTest") : NULL;
+        if (xm_test) {
+            WCHAR n1[64], n2[64], n3[64], n4[64];
+            swprintf(n1, 64, L"W1392_ClaimA_%lu", (unsigned long)pid);
+            swprintf(n2, 64, L"W1392_ClaimB_%lu", (unsigned long)pid);
+            swprintf(n3, 64, L"W1392_ClaimC_%lu", (unsigned long)pid);
+            swprintf(n4, 64, L"W1392_ClaimD_%lu", (unsigned long)pid);
+            ATOM a1 = GlobalAddAtomW(n1);
+            ATOM a2 = GlobalAddAtomW(n2);
+            ATOM a3 = GlobalAddAtomW(n3);
+            GlobalDeleteAtom(a2);
+            if (xm_test(6, NULL, NULL, 0, NULL, 0, 0x1392BEEFu, 0) == 1 &&
+                xm_test(6, NULL, NULL, 0, NULL, 0, 0, 0) == 1) {
+                CHECK(GlobalFindAtomW(n1) == a1 && GlobalFindAtomW(n3) == a3 && GlobalFindAtomW(n2) == 0,
+                      "claim_shared() rebuilt shared_index accurately for live/deleted atoms");
+                ATOM a4 = GlobalAddAtomW(n4);
+                CHECK(a4 != 0 && GlobalFindAtomW(n4) == a4, "post-claim_shared GlobalAddAtomW/FindAtomW works");
+                GlobalDeleteAtom(a4);
+            }
+            GlobalDeleteAtom(a1);
+            GlobalDeleteAtom(a3);
+        }
+    }
 }
 
 /* ---- 9. ESENT undo log + incremental index maintenance ---- */
@@ -706,6 +800,7 @@ static void test_esent_scaling(void)
     typedef JET_ERR_ (WINAPI *fSeek)(JET_SESID_, JET_TABLEID_, JET_GRBIT_);
     typedef JET_ERR_ (WINAPI *fRetCol)(JET_SESID_, JET_TABLEID_, JET_COLUMNID_, void *, ULONG, ULONG *, JET_GRBIT_, void *);
     typedef JET_ERR_ (WINAPI *fCloseTbl)(JET_SESID_, JET_TABLEID_);
+    typedef JET_ERR_ (WINAPI *fSetDef)(JET_SESID_, JET_DBID_, const char *, const char *, const void *, ULONG, JET_GRBIT_);
 
     fCreateInst pCreateInst = (fCreateInst)GetProcAddress(es, "JetCreateInstanceA");
     fInit pInit = (fInit)GetProcAddress(es, "JetInit");
@@ -729,6 +824,7 @@ static void test_esent_scaling(void)
     fSeek pSeek = (fSeek)GetProcAddress(es, "JetSeek");
     fRetCol pRetCol = (fRetCol)GetProcAddress(es, "JetRetrieveColumn");
     fCloseTbl pCloseTbl = (fCloseTbl)GetProcAddress(es, "JetCloseTable");
+    fSetDef pSetDef = (fSetDef)GetProcAddress(es, "JetSetColumnDefaultValueA");
 
     char tmpdir[MAX_PATH], dbpath[MAX_PATH];
     GetTempPathA(MAX_PATH, tmpdir);
@@ -832,6 +928,42 @@ static void test_esent_scaling(void)
         if (pMove(ses, tbl, 1, 0) != 0) break;
     }
     CHECK(desc_ok && cnt == 550, "secondary desc index order exact across all 550 rows (cnt=%d)", cnt);
+
+    /* Indexed column default value change + COL_DEFAULT rollback must invalidate index cache */
+    if (pSetDef) {
+        JET_TABLEID_ dtbl = 0;
+        CHECK(pCreateTbl(ses, db, "defitems", 16, 80, &dtbl) == 0, "create defitems table");
+        JET_COLUMNID_ dc_id = 0, dc_val = 0;
+        int32_t def100 = 100, def300 = 300;
+        CHECK(pAddCol(ses, dtbl, "id", &cd, NULL, 0, &dc_id) == 0 &&
+              pAddCol(ses, dtbl, "val", &cd, &def100, 4, &dc_val) == 0, "add defitems cols");
+        const char didx[] = "+val\0";
+        CHECK(pCreateIdx(ses, dtbl, "by_val_asc", 0, didx, sizeof didx, 80) == 0, "create asc val index");
+        /* Row 1: val=50; Row 2: val omitted (uses default); Row 3: val=200 */
+        int32_t id1 = 1, v50 = 50, id2 = 2, id3 = 3, v200 = 200;
+        pPrepUpd(ses, dtbl, 0); pSetCol(ses, dtbl, dc_id, &id1, 4, 0, NULL); pSetCol(ses, dtbl, dc_val, &v50, 4, 0, NULL); pUpdate(ses, dtbl, NULL, 0, NULL);
+        pPrepUpd(ses, dtbl, 0); pSetCol(ses, dtbl, dc_id, &id2, 4, 0, NULL); pSetCol(ses, dtbl, dc_val, NULL, 0, 0, NULL); pUpdate(ses, dtbl, NULL, 0, NULL);
+        pPrepUpd(ses, dtbl, 0); pSetCol(ses, dtbl, dc_id, &id3, 4, 0, NULL); pSetCol(ses, dtbl, dc_val, &v200, 4, 0, NULL); pUpdate(ses, dtbl, NULL, 0, NULL);
+
+        CHECK(pSetCurIdx(ses, dtbl, "by_val_asc") == 0, "select by_val_asc");
+        int32_t seq[3] = { 0, 0, 0 };
+        pMove(ses, dtbl, (LONG)0x80000000, 0);
+        for (int j = 0; j < 3; j++) { pRetCol(ses, dtbl, dc_id, &seq[j], 4, &act, 0, NULL); pMove(ses, dtbl, 1, 0); }
+        CHECK(seq[0] == 1 && seq[1] == 2 && seq[2] == 3, "initial default=100 index order [1,2,3] (got [%d,%d,%d])", seq[0], seq[1], seq[2]);
+
+        /* Change default 100 -> 300 inside tx: row 2 must move to the end -> [1,3,2] */
+        CHECK(pBeginTx(ses) == 0 && pSetDef(ses, db, "defitems", "val", &def300, 4, 0) == 0, "tx set default=300");
+        pMove(ses, dtbl, (LONG)0x80000000, 0);
+        for (int j = 0; j < 3; j++) { pRetCol(ses, dtbl, dc_id, &seq[j], 4, &act, 0, NULL); pMove(ses, dtbl, 1, 0); }
+        CHECK(seq[0] == 1 && seq[1] == 3 && seq[2] == 2, "post-SetDefault=300 index order [1,3,2] (got [%d,%d,%d])", seq[0], seq[1], seq[2]);
+
+        /* Rollback tx: row 2 reverts to default=100 -> [1,2,3] */
+        CHECK(pRollback(ses, 0) == 0, "rollback COL_DEFAULT");
+        pMove(ses, dtbl, (LONG)0x80000000, 0);
+        for (int j = 0; j < 3; j++) { pRetCol(ses, dtbl, dc_id, &seq[j], 4, &act, 0, NULL); pMove(ses, dtbl, 1, 0); }
+        CHECK(seq[0] == 1 && seq[1] == 2 && seq[2] == 3, "post-rollback COL_DEFAULT index order [1,2,3] (got [%d,%d,%d])", seq[0], seq[1], seq[2]);
+        pCloseTbl(ses, dtbl);
+    }
 
     pCloseTbl(ses, tbl);
     pEndSes(ses, 0);
