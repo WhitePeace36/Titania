@@ -26435,6 +26435,10 @@ public:
             std::vector<ScriptNamedItem> dropped_items;
             std::vector<ComBox<ScriptDispatchObj>> dropped_cds;
             auto reset_named_items_locked = [&]() {
+                for (auto &ps : persistent_scripts_) {
+                    if (ps.detached_on_uninit) ps.detached = true;
+                }
+                pending_scripts_ = persistent_scripts_;
                 std::vector<ScriptNamedItem> kept;
                 for (auto &ni : rt_->named_items) {
                     if (ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) {
@@ -26458,7 +26462,6 @@ public:
                 pthread_mutex_lock(&rt_->mu);
                 bool has_site = (bool)rt_->site;
                 if (has_site) {
-                    pending_scripts_ = persistent_scripts_;
                     __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
                     rt_->interrupt_has_custom_ei = false;
                     reset_named_items_locked();
@@ -26492,7 +26495,6 @@ public:
             state_ = 5; /* SCRIPTSTATE_INITIALIZED */
             old_gd.swap(global_disp_);
             global_disp_ = next_gd;
-            pending_scripts_ = persistent_scripts_;
             rt_->global_scope = next_gd;
             __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
             rt_->interrupt_has_custom_ei = false;

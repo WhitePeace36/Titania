@@ -1055,8 +1055,166 @@ static void test_msscript_custom_engine_i386(void)
 }
 #endif /* !defined(__x86_64__) */
 
+/* --- Dual-arch JScript SetScriptState(INITIALIZED) detached persistent-script regression --- */
+DEF_GUID(kCLSID_JScript_AB,              0xF414C260, 0x6AC0, 0x11CF, 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58);
+DEF_GUID(kIID_IActiveScript_AB,          0xBB1A2AE1, 0xA4F9, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+DEF_GUID(kIID_IActiveScriptSite_AB,      0xDB01A1E3, 0xA42B, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+#ifdef _WIN64
+DEF_GUID(kIID_IActiveScriptParse_AB,     0xC7EF7658, 0xE1EE, 0x480E, 0x97, 0xEA, 0xD5, 0x2C, 0xB4, 0xD7, 0x6D, 0x17);
+#else
+DEF_GUID(kIID_IActiveScriptParse_AB,     0xBB1A2AE2, 0xA4F9, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+#endif
+
+typedef struct IActiveScript_AB IActiveScript_AB;
+typedef struct IActiveScriptParse_AB IActiveScriptParse_AB;
+typedef struct IActiveScriptSite_AB IActiveScriptSite_AB;
+
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IActiveScript_AB *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IActiveScript_AB *);
+    ULONG   (WINAPI *Release)(IActiveScript_AB *);
+    HRESULT (WINAPI *SetScriptSite)(IActiveScript_AB *, IActiveScriptSite_AB *);
+    HRESULT (WINAPI *GetScriptSite)(IActiveScript_AB *, REFIID, void **);
+    HRESULT (WINAPI *SetScriptState)(IActiveScript_AB *, LONG);
+    HRESULT (WINAPI *GetScriptState)(IActiveScript_AB *, LONG *);
+    HRESULT (WINAPI *Close)(IActiveScript_AB *);
+    HRESULT (WINAPI *AddNamedItem)(IActiveScript_AB *, LPCOLESTR, DWORD);
+    HRESULT (WINAPI *AddTypeLib)(IActiveScript_AB *, REFGUID, DWORD, DWORD, DWORD);
+    HRESULT (WINAPI *GetScriptDispatch)(IActiveScript_AB *, LPCOLESTR, IDispatch **);
+    HRESULT (WINAPI *GetCurrentScriptThreadID)(IActiveScript_AB *, DWORD *);
+    HRESULT (WINAPI *GetScriptThreadID)(IActiveScript_AB *, DWORD, DWORD *);
+    HRESULT (WINAPI *GetScriptThreadState)(IActiveScript_AB *, DWORD, LONG *);
+    HRESULT (WINAPI *InterruptScriptThread)(IActiveScript_AB *, DWORD, const EXCEPINFO *, DWORD);
+    HRESULT (WINAPI *Clone)(IActiveScript_AB *, IActiveScript_AB **);
+} IActiveScript_AB_Vtbl;
+struct IActiveScript_AB { const IActiveScript_AB_Vtbl *lpVtbl; };
+
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IActiveScriptParse_AB *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IActiveScriptParse_AB *);
+    ULONG   (WINAPI *Release)(IActiveScriptParse_AB *);
+    HRESULT (WINAPI *InitNew)(IActiveScriptParse_AB *);
+    HRESULT (WINAPI *AddScriptlet)(IActiveScriptParse_AB *, LPCOLESTR, LPCOLESTR, LPCOLESTR, LPCOLESTR, LPCOLESTR, LPCOLESTR, DWORD_PTR, ULONG, DWORD, BSTR *, EXCEPINFO *);
+    HRESULT (WINAPI *ParseScriptText)(IActiveScriptParse_AB *, LPCOLESTR, LPCOLESTR, IUnknown *, LPCOLESTR, DWORD_PTR, ULONG, DWORD, VARIANT *, EXCEPINFO *);
+} IActiveScriptParse_AB_Vtbl;
+struct IActiveScriptParse_AB { const IActiveScriptParse_AB_Vtbl *lpVtbl; };
+
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IActiveScriptSite_AB *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IActiveScriptSite_AB *);
+    ULONG   (WINAPI *Release)(IActiveScriptSite_AB *);
+    HRESULT (WINAPI *GetLCID)(IActiveScriptSite_AB *, LCID *);
+    HRESULT (WINAPI *GetItemInfo)(IActiveScriptSite_AB *, LPCOLESTR, DWORD, IUnknown **, ITypeInfo **);
+    HRESULT (WINAPI *GetDocVersionString)(IActiveScriptSite_AB *, BSTR *);
+    HRESULT (WINAPI *OnScriptTerminate)(IActiveScriptSite_AB *, const VARIANT *, const EXCEPINFO *);
+    HRESULT (WINAPI *OnStateChange)(IActiveScriptSite_AB *, LONG);
+    HRESULT (WINAPI *OnScriptError)(IActiveScriptSite_AB *, IUnknown *);
+    HRESULT (WINAPI *OnEnterScript)(IActiveScriptSite_AB *);
+    HRESULT (WINAPI *OnLeaveScript)(IActiveScriptSite_AB *);
+} IActiveScriptSite_AB_Vtbl;
+struct IActiveScriptSite_AB { const IActiveScriptSite_AB_Vtbl *lpVtbl; };
+
+static int g_det_ping_count = 0;
+
+static HRESULT WINAPI det_disp_qi(IDispatch *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IDispatch)) { *p = i; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI det_disp_ar(IDispatch *i) { (void)i; return 2; }
+static ULONG WINAPI det_disp_rel(IDispatch *i) { (void)i; return 1; }
+static HRESULT WINAPI det_disp_gtic(IDispatch *i, UINT *n) { (void)i; *n = 0; return S_OK; }
+static HRESULT WINAPI det_disp_gti(IDispatch *i, UINT x, LCID l, ITypeInfo **pp) { (void)i;(void)x;(void)l; *pp = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI det_disp_gids(IDispatch *i, REFIID r, LPOLESTR *names, UINT c, LCID l, DISPID *ids)
+{
+    (void)i; (void)r; (void)l;
+    if (c == 1 && names && names[0] && wcscmp(names[0], L"ping") == 0) { ids[0] = 1; return S_OK; }
+    return DISP_E_UNKNOWNNAME;
+}
+static HRESULT WINAPI det_disp_inv(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
+{
+    (void)i; (void)r; (void)l; (void)f; (void)dp; (void)ei; (void)ae;
+    if (id == 1) {
+        g_det_ping_count++;
+        if (res) { VariantInit(res); V_VT(res) = VT_I4; V_I4(res) = g_det_ping_count; }
+        return S_OK;
+    }
+    return DISP_E_MEMBERNOTFOUND;
+}
+static const IDispatchVtbl g_det_disp_vtbl = { det_disp_qi, det_disp_ar, det_disp_rel, det_disp_gtic, det_disp_gti, det_disp_gids, det_disp_inv };
+static IDispatch g_det_sink_disp = { (IDispatchVtbl *)&g_det_disp_vtbl };
+
+static HRESULT WINAPI det_site_qi(IActiveScriptSite_AB *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &kIID_IActiveScriptSite_AB)) { *p = i; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI det_site_ar(IActiveScriptSite_AB *i) { (void)i; return 2; }
+static ULONG WINAPI det_site_rel(IActiveScriptSite_AB *i) { (void)i; return 1; }
+static HRESULT WINAPI det_site_lcid(IActiveScriptSite_AB *i, LCID *l) { (void)i; *l = 0x0409; return S_OK; }
+static HRESULT WINAPI det_site_info(IActiveScriptSite_AB *i, LPCOLESTR name, DWORD mask, IUnknown **unk, ITypeInfo **ti)
+{
+    (void)i;
+    if (ti) *ti = NULL;
+    if (unk) *unk = NULL;
+    if (name && wcscmp(name, L"sink") == 0 && (mask & 1u) && unk) {
+        *unk = (IUnknown *)&g_det_sink_disp;
+        return S_OK;
+    }
+    return TYPE_E_ELEMENTNOTFOUND;
+}
+static HRESULT WINAPI det_site_ver(IActiveScriptSite_AB *i, BSTR *v) { (void)i; *v = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI det_site_term(IActiveScriptSite_AB *i, const VARIANT *r, const EXCEPINFO *e) { (void)i;(void)r;(void)e; return S_OK; }
+static HRESULT WINAPI det_site_st(IActiveScriptSite_AB *i, LONG s) { (void)i;(void)s; return S_OK; }
+static HRESULT WINAPI det_site_err(IActiveScriptSite_AB *i, IUnknown *e) { (void)i;(void)e; return S_OK; }
+static HRESULT WINAPI det_site_enter(IActiveScriptSite_AB *i) { (void)i; return S_OK; }
+static HRESULT WINAPI det_site_leave(IActiveScriptSite_AB *i) { (void)i; return S_OK; }
+static const IActiveScriptSite_AB_Vtbl g_det_site_vtbl = {
+    det_site_qi, det_site_ar, det_site_rel, det_site_lcid, det_site_info,
+    det_site_ver, det_site_term, det_site_st, det_site_err, det_site_enter, det_site_leave
+};
+static IActiveScriptSite_AB g_det_site = { &g_det_site_vtbl };
+
+static void test_jscript_reset_detached_persistent(void)
+{
+    IActiveScript_AB *eng = NULL;
+    IActiveScriptParse_AB *prs = NULL;
+    g_det_ping_count = 0;
+    CHECK(CoCreateInstance(&kCLSID_JScript_AB, NULL, CLSCTX_INPROC_SERVER,
+                           &kIID_IActiveScript_AB, (void **)&eng) == S_OK && eng != NULL);
+    if (!eng) return;
+    CHECK(eng->lpVtbl->QueryInterface(eng, &kIID_IActiveScriptParse_AB, (void **)&prs) == S_OK && prs != NULL);
+    if (prs) {
+        CHECK(eng->lpVtbl->SetScriptSite(eng, &g_det_site) == S_OK);
+        CHECK(prs->lpVtbl->InitNew(prs) == S_OK);
+        /* Persistent global sink + non-persistent named item */
+        CHECK(eng->lpVtbl->AddNamedItem(eng, L"sink", 0x42u /* SCRIPTITEM_ISVISIBLE | SCRIPTITEM_ISPERSISTENT */) == S_OK);
+        CHECK(eng->lpVtbl->AddNamedItem(eng, L"tempItem", 0x202u /* SCRIPTITEM_ISVISIBLE | SCRIPTITEM_CODEONLY */) == S_OK);
+        /* SCRIPTTEXT_ISPERSISTENT (0x40) parsed on non-persistent item must run in detached scope after INITIALIZED reset */
+        CHECK(prs->lpVtbl->ParseScriptText(prs, L"sink.ping();", L"tempItem", NULL, NULL, 0, 1, 0x40u, NULL, NULL) == S_OK);
+        CHECK(g_det_ping_count == 0);
+        CHECK(eng->lpVtbl->SetScriptState(eng, 1 /* SCRIPTSTATE_STARTED */) == S_OK);
+        CHECK(g_det_ping_count == 1);
+        /* Reset to INITIALIZED drops tempItem and marks persistent script detached */
+        CHECK(eng->lpVtbl->SetScriptState(eng, 5 /* SCRIPTSTATE_INITIALIZED */) == S_OK);
+        CHECK(eng->lpVtbl->SetScriptState(eng, 1 /* SCRIPTSTATE_STARTED */) == S_OK);
+        CHECK(g_det_ping_count == 2);
+        /* Repeated INITIALIZED path also preserves detached execution */
+        CHECK(eng->lpVtbl->SetScriptState(eng, 5 /* SCRIPTSTATE_INITIALIZED */) == S_OK);
+        CHECK(eng->lpVtbl->SetScriptState(eng, 5 /* SCRIPTSTATE_INITIALIZED */) == S_OK);
+        CHECK(eng->lpVtbl->SetScriptState(eng, 1 /* SCRIPTSTATE_STARTED */) == S_OK);
+        CHECK(g_det_ping_count == 3);
+        prs->lpVtbl->Release(prs);
+    }
+    CHECK(eng->lpVtbl->Close(eng) == S_OK);
+    eng->lpVtbl->Release(eng);
+}
+
 static void test_dual_arch_phase12_smoke(void)
 {
+    test_jscript_reset_detached_persistent();
     /* mlang */
     IUnknown *ml = NULL;
     CHECK(CoCreateInstance(&kCLSID_CMultiLanguage, NULL, CLSCTX_INPROC_SERVER,
