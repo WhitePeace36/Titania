@@ -577,32 +577,41 @@ static bool float_save_nonempty(const FLOATING_SAVE_AREA *fpu)
 {
     return (fpu->ControlWord | fpu->StatusWord | fpu->TagWord) != 0;
 }
-/* Wrap tt_xstate_ymm_in with Win11 XRSTOR INIT_STATE semantics: when CONTEXT_XSTATE is set and AVX is
- * covered by the XSTATE buffer (uncompacted, or compacted with AVX bit set) with Mask.AVX == 0,
- * return a zeroed YMM-high buffer so restore resets upper YMM halves to 0 instead of keeping stale regs. */
-static const uint8_t *xstate_ymm_restore32(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
+/* Classify a CONTEXT's XSTATE AVX payload matching ctx_xstate() validation:
+ *  - Active:    valid CONTEXT_XSTATE covering AVX with Mask.AVX == 1 (out populated)
+ *  - InitState: valid CONTEXT_XSTATE covering AVX with Mask.AVX == 0 (XRSTOR INIT_STATE = zeros)
+ *  - None:      plain CONTEXT, invalid CONTEXT_EX header, or compacted without AVX bit 2 */
+enum class XstateYmmKind { None, InitState, Active };
+static XstateYmmKind xstate_ymm_read32(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
 {
     const uint8_t *ymmh = tt_xstate_ymm_in(c, out, st);
-    if (ymmh || *st || !(tt_xstate_flags() & 1u)) return ymmh;
+    if (*st) return XstateYmmKind::None;
+    if (ymmh) return XstateYmmKind::Active;
+    if (!(tt_xstate_flags() & 1u)) return XstateYmmKind::None;
     NTSTATUS pst = 0;
     DWORD f = 0;
     if (!tt_probe_read_val(&c->ContextFlags, &f, &pst) || (f & (CONTEXT_i386 | 0x40u)) != (CONTEXT_i386 | 0x40u))
-        return nullptr;
+        return XstateYmmKind::None;
     struct { LONG off; ULONG len; } ex[3];
     const uint8_t *ex_ptr = (const uint8_t *)(c + 1);
-    if (!tt_probe_read_range(ex_ptr, sizeof ex, &pst)) return nullptr;
+    if (!tt_probe_read_range(ex_ptr, 24u, &pst)) return XstateYmmKind::None;
     memcpy(ex, ex_ptr, sizeof ex);
-    if (ex[2].off < (LONG)sizeof ex || ex[2].len < 64u) return nullptr;
+    if (ex[0].off != -(LONG)sizeof(CONTEXT) || ex[1].off != -(LONG)sizeof(CONTEXT)) return XstateYmmKind::None;
+    if (ex[2].off < 24 /* sizeof(CONTEXT_EX_) on i386 */ || ex[2].len < 64u) return XstateYmmKind::None;
     uintptr_t xs_addr = (uintptr_t)ex_ptr + (uintptr_t)(uint32_t)ex[2].off;
-    if (xs_addr < (uintptr_t)ex_ptr || (xs_addr & 63u)) return nullptr;
-    const uint8_t *xs_ptr = (const uint8_t *)xs_addr;
+    if (xs_addr < (uintptr_t)ex_ptr || (xs_addr & 63u)) return XstateYmmKind::None;
     uint64_t hdr[2];
-    if (!tt_probe_read_range(xs_ptr, sizeof hdr, &pst)) return nullptr;
-    memcpy(hdr, xs_ptr, sizeof hdr);
-    if (!(hdr[0] & 4u) && (!(hdr[1] & (1ull << 63)) || (hdr[1] & 4u))) {
-        memset(out, 0, 256);
-        return out;
-    }
+    if (!tt_probe_read_range((const void *)xs_addr, sizeof hdr, &pst)) return XstateYmmKind::None;
+    memcpy(hdr, (const void *)xs_addr, sizeof hdr);
+    if (!(hdr[0] & 4u) && (!(hdr[1] & (1ull << 63)) || (hdr[1] & 4u)))
+        return XstateYmmKind::InitState;
+    return XstateYmmKind::None;
+}
+static const uint8_t *xstate_ymm_restore32(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
+{
+    XstateYmmKind k = xstate_ymm_read32(c, out, st);
+    if (k == XstateYmmKind::Active) return out;
+    if (k == XstateYmmKind::InitState) { memset(out, 0, 256); return out; }
     return nullptr;
 }
 /* ymmh_pre: pre-read XSTATE YMM upper halves (NtContinue), or nullptr to read from xs ? xs : c */
@@ -906,7 +915,7 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
     bool skip_dbg = (kued_dbg_done_rec == rec);
-    kued_dbg_done_rec = nullptr;
+    if (skip_dbg) kued_dbg_done_rec = nullptr;
     tt_exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0),
                              TEB_FIELD(ULONG_PTR, TEB_StackLimit), TEB_FIELD(ULONG_PTR, TEB_StackBase));
     const FLOATING_SAVE_AREA orig_fp = ctx->FloatSave;
@@ -1230,12 +1239,22 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
         struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
         tt_nosuspend = tt_ns_blocked = 0;
         if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-        EXCEPTION_RECORD dbg_rec = *rec;
-        alignas(16) CONTEXT dbg_ctx = *ctx;
-        const FLOATING_SAVE_AREA orig_fp = dbg_ctx.FloatSave;
-        if (tt_dbg_exception(&dbg_rec, &dbg_ctx, true, false)) {
+        alignas(64) fault_frame dbg_ff = {};
+        dbg_ff.rec = *rec;
+        dbg_ff.ctx = *ctx;
+        dbg_ff.ctx.ContextFlags &= ~(DWORD)0x40u;
+        dbg_ff.ex[0] = -(LONG)sizeof(CONTEXT);
+        dbg_ff.ex[1] = (LONG)(sizeof(CONTEXT) + 24);
+        dbg_ff.ex[2] = -(LONG)sizeof(CONTEXT);
+        dbg_ff.ex[3] = (LONG)sizeof(CONTEXT);
+        tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
+        const FLOATING_SAVE_AREA orig_fp = dbg_ff.ctx.FloatSave;
+        if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, true, false)) {
+            alignas(16) uint8_t dbg_ymmh_buf[256];
+            NTSTATUS xst = 0;
+            const uint8_t *dbg_ymmh = xstate_ymm_restore32(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
             tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-            restore_context(&dbg_ctx, &orig_fp, nullptr, ymmh);
+            restore_context(&dbg_ff.ctx, &orig_fp, nullptr, dbg_ymmh);
         }
         tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
     }
@@ -2161,7 +2180,7 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx,
            (unsigned)ctx->Edx, (unsigned)ctx->Ebx, got, hex);
 }
-static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller_gp)
+static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller_gp, const uint8_t *live_ymmh)
 {
     NTSTATUS pst = 0;
     alignas(16) CONTEXT local_ctx;
@@ -2169,6 +2188,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE APCs run (avoid TOCTOU & propagate error) */
     const uint8_t *ymmh = xstate_ymm_restore32(ctx, ymmh_buf, &pst);
     if (pst) return pst;
+    if (!ymmh) ymmh = live_ymmh;
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
@@ -2179,9 +2199,11 @@ extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(C
 extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);
 extern "C" NTSTATUS tt_nt_continue_c(CONTEXT *ctx, BOOLEAN alert, const CONTEXT *caller_gp)
 {
+    alignas(16) uint8_t live_ymmh_buf[256];
+    const uint8_t *live_ymmh = tt_xstate_raise_ymmh(live_ymmh_buf);
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
-    return nt_continue_impl(ctx, alert != 0, false, caller_gp);
+    return nt_continue_impl(ctx, alert != 0, false, caller_gp, live_ymmh);
 }
 struct KCONTINUE_ARGUMENT_ {
     ULONG ContinueType;
@@ -2191,6 +2213,8 @@ struct KCONTINUE_ARGUMENT_ {
 static_assert(sizeof(KCONTINUE_ARGUMENT_) == 24, "KCONTINUE_ARGUMENT ABI size");
 extern "C" NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *caller_gp)
 {
+    alignas(16) uint8_t live_ymmh_buf[256];
+    const uint8_t *live_ymmh = tt_xstate_raise_ymmh(live_ymmh_buf);
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     bool test_alert = false, deliver_apc = false;
@@ -2206,18 +2230,22 @@ extern "C" NTSTATUS tt_nt_continue_ex_c(CONTEXT *ctx, void *arg, const CONTEXT *
     } else {
         test_alert = (ULONG_PTR)arg != 0;
     }
-    return nt_continue_impl(ctx, test_alert, deliver_apc, caller_gp);
+    return nt_continue_impl(ctx, test_alert, deliver_apc, caller_gp, live_ymmh);
 }
 extern "C" CDECL void tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     (void)rec;
+    alignas(16) uint8_t live_ymmh_buf[256];
+    const uint8_t *live_ymmh = tt_xstate_raise_ymmh(live_ymmh_buf);
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return;
-    (void)nt_continue_impl(ctx, false, false, nullptr);
+    (void)nt_continue_impl(ctx, false, false, nullptr, live_ymmh);
 }
 
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {
+    alignas(16) uint8_t live_ymmh_buf[256];
+    const uint8_t *live_ymmh = tt_xstate_raise_ymmh(live_ymmh_buf);
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(rec, sizeof(EXCEPTION_RECORD), &pst)) return pst;
     if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
@@ -2227,15 +2255,30 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     alignas(16) uint8_t ymmh_buf[256];
-    const uint8_t *ymmh = tt_xstate_ymm_in(ctx, ymmh_buf, &pst);
+    XstateYmmKind xk = xstate_ymm_read32(ctx, ymmh_buf, &pst);
     if (pst) return pst;
+    const uint8_t *ymmh = (xk == XstateYmmKind::Active) ? ymmh_buf
+                        : (xk == XstateYmmKind::InitState) ? nullptr : live_ymmh;
     local_ctx.ContextFlags &= ~0x40u;   /* plain stack copy has no CONTEXT_EX/XSTATE behind it */
     if (first_chance) {
         raise_via_kued32(&local_rec, &local_ctx, ymmh);
     } else {
-        const FLOATING_SAVE_AREA orig_fp = local_ctx.FloatSave;
-        if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
-            restore_context(&local_ctx, &orig_fp, nullptr, ymmh);
+        if (tt_dbg_on) {
+            alignas(64) fault_frame dbg_ff = {};
+            dbg_ff.rec = local_rec;
+            dbg_ff.ctx = local_ctx;
+            dbg_ff.ex[0] = -(LONG)sizeof(CONTEXT);
+            dbg_ff.ex[1] = (LONG)(sizeof(CONTEXT) + 24);
+            dbg_ff.ex[2] = -(LONG)sizeof(CONTEXT);
+            dbg_ff.ex[3] = (LONG)sizeof(CONTEXT);
+            tt_xstate_fault(&dbg_ff.ctx, dbg_ff.xs, ymmh);
+            const FLOATING_SAVE_AREA orig_fp = dbg_ff.ctx.FloatSave;
+            if (tt_dbg_exception(&dbg_ff.rec, &dbg_ff.ctx, false, false)) {
+                NTSTATUS xst = 0;
+                const uint8_t *dbg_ymmh = xstate_ymm_restore32(&dbg_ff.ctx, ymmh_buf, &xst);
+                restore_context(&dbg_ff.ctx, &orig_fp, nullptr, dbg_ymmh);
+            }
+        }
         tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }

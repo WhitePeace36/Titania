@@ -30,6 +30,9 @@ typedef NTSTATUS (WINAPI *pNtContinue_t)(CONTEXT *, BOOLEAN);
 typedef VOID (WINAPI *pRtlRaiseException_t)(EXCEPTION_RECORD *);
 typedef ULONG64 (WINAPI *pRtlGetEnabledExtendedFeatures_t)(ULONG64);
 typedef VOID (WINAPI *pRtlUnwind_t)(PVOID, PVOID, PEXCEPTION_RECORD, PVOID);
+typedef BOOL (WINAPI *pInitializeContext_t)(PVOID, DWORD, PCONTEXT *, PDWORD);
+typedef PVOID (WINAPI *pLocateXStateFeature_t)(PCONTEXT, DWORD, PDWORD);
+typedef BOOL (WINAPI *pSetXStateFeaturesMask_t)(PCONTEXT, DWORD64);
 typedef VOID (__cdecl *pFastFail_t)(unsigned int);
 
 static pNtRaiseException_t pNtRaiseException;
@@ -37,6 +40,9 @@ static pNtContinue_t pNtContinue;
 static pRtlRaiseException_t pRtlRaiseException;
 static pRtlGetEnabledExtendedFeatures_t pRtlGetEnabledExtendedFeatures;
 static pRtlUnwind_t pRtlUnwind;
+static pInitializeContext_t pInitializeContext;
+static pLocateXStateFeature_t pLocateXStateFeature;
+static pSetXStateFeaturesMask_t pSetXStateFeaturesMask;
 static BYTE *pKiUserExceptionDispatcher;
 static BYTE *g_code_mem;
 
@@ -146,15 +152,114 @@ static int child_dbg_isolate(void)
 }
 
 /* ==========================================================================
+ * Child mode: "dbg_xstate" — verifies Finding 1(a)/(b)/(c) + Finding 2 under DEBUG_PROCESS + DBG_CONTINUE:
+ *  (1) RtlRaiseException(0x5e5e4321) with live non-zero YMM0: debugger calls Get/SetThreadContext(CONTEXT_XSTATE)
+ *      updating Rax/Eax and replies DBG_CONTINUE -> child verifies live YMM0 upper halves preserved & new Rax/Eax.
+ *  (2) NtRaiseException(0x5e5e4322, xctx with Mask=0 INIT_STATE, TRUE) + DBG_CONTINUE -> YMM0 high half reset to 0.
+ *  (3) NtRaiseException(0x5e5e4323, xctx with Mask=4 custom YMM 0x99999999, TRUE) + DBG_CONTINUE -> YMM0 high half == 0x99999999.
+ * ========================================================================== */
+static void run_ymm_transition(void *api_fn, void *arg1, void *arg2, void *arg3, int nargs,
+                               CONTEXT *target_ctx, const uint32_t in_ymm[8], uint32_t out_ymm[8]);
+
+static int child_dbg_xstate(void)
+{
+    uint32_t in_ymm[8]  = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+                            0x55555555u, 0x66666666u, 0x77777777u, 0x88888888u };
+    uint32_t out_ymm[8] = { 0 };
+    EXCEPTION_RECORD rec;
+    memset(&rec, 0, sizeof rec);
+    rec.ExceptionCode = 0x5e5e4321u;
+
+#ifdef __x86_64__
+    /* ULONG_PTR fn(void *rtl_raise, EXCEPTION_RECORD *rec, uint32_t *in_ymm, uint32_t *out_ymm) */
+    static const BYTE stub[] = {
+        0x53,                         /* push %rbx */
+        0x48, 0x83, 0xec, 0x20,       /* sub $0x20,%rsp */
+        0x4c, 0x89, 0xcb,             /* mov %r9,%rbx (save out_ymm) */
+        0x48, 0x89, 0xc8,             /* mov %rcx,%rax (rtl_raise) */
+        0x48, 0x89, 0xd1,             /* mov %rdx,%rcx (rec) */
+        0xc4, 0xc1, 0x7c, 0x10, 0x00, /* vmovups (%r8),%ymm0 */
+        0xff, 0xd0,                   /* call *%rax */
+        0xc5, 0xfc, 0x11, 0x03,       /* vmovups %ymm0,(%rbx) */
+        0x48, 0x83, 0xc4, 0x20,       /* add $0x20,%rsp */
+        0x5b,                         /* pop %rbx */
+        0xc3                          /* ret (returns %rax set by debugger) */
+    };
+#else
+    static const BYTE stub[] = {
+        0x53,                         /* push %ebx */
+        0x8b, 0x44, 0x24, 0x08,       /* mov 8(%esp),%eax (rtl_raise) */
+        0x8b, 0x4c, 0x24, 0x0c,       /* mov 12(%esp),%ecx (rec) */
+        0x8b, 0x54, 0x24, 0x10,       /* mov 16(%esp),%edx (in_ymm) */
+        0x8b, 0x5c, 0x24, 0x14,       /* mov 20(%esp),%ebx (out_ymm) */
+        0x51,                         /* push %ecx (rec) */
+        0xc5, 0xfc, 0x10, 0x02,       /* vmovups (%edx),%ymm0 */
+        0xff, 0xd0,                   /* call *%eax */
+        0xc5, 0xfc, 0x11, 0x03,       /* vmovups %ymm0,(%ebx) */
+        0x5b,                         /* pop %ebx */
+        0xc3                          /* ret (returns %eax set by debugger) */
+    };
+#endif
+    memcpy(g_code_mem, stub, sizeof stub);
+    FlushInstructionCache(GetCurrentProcess(), g_code_mem, sizeof stub);
+    ULONG_PTR got_ax = ((ULONG_PTR (__cdecl *)(void *, EXCEPTION_RECORD *, uint32_t *, uint32_t *))(void *)g_code_mem)(
+        (void *)pRtlRaiseException, &rec, in_ymm, out_ymm);
+    if (got_ax != 0x13572468u) return 65;
+    for (int i = 4; i < 8; i++)
+        if (out_ymm[i] != in_ymm[i]) return 70 + i;
+
+    /* Phase 2: NtRaiseException(0x5e5e4322, xctx with Mask=0 INIT_STATE, TRUE) + DBG_CONTINUE
+     * must reset YMM upper halves to 0 (INIT_STATE) instead of keeping live in_ymm. */
+    BYTE cbuf[4096];
+    DWORD clen = sizeof cbuf;
+    CONTEXT *xctx = NULL;
+#ifdef __x86_64__
+    DWORD xf = CONTEXT_FULL | CONTEXT_AMD64 | 0x40u;
+#else
+    DWORD xf = CONTEXT_FULL | CONTEXT_i386 | 0x40u;
+#endif
+    if (!pInitializeContext(cbuf, xf, &xctx, &clen) || !xctx) return 80;
+    xctx->ContextFlags = CONTEXT_FULL;
+    if (!GetThreadContext(GetCurrentThread(), xctx)) return 81;
+    xctx->ContextFlags = xf;
+    struct { LONG off; ULONG len; } *chunks = (void *)(xctx + 1);
+    uint64_t *xs_hdr = (uint64_t *)((BYTE *)chunks + chunks[2].off);
+    xs_hdr[0] = 0; /* Mask.AVX == 0 -> INIT_STATE */
+    xs_hdr[1] = 0; /* uncompacted -> AVX covered */
+    memset(&rec, 0, sizeof rec);
+    rec.ExceptionCode = 0x5e5e4322u;
+    memset(out_ymm, 0xff, sizeof out_ymm);
+    run_ymm_transition((void *)pNtRaiseException, &rec, xctx, (void *)(ULONG_PTR)1, 3,
+                       xctx, in_ymm, out_ymm);
+    for (int i = 4; i < 8; i++)
+        if (out_ymm[i] != 0) return 90 + i;
+
+    /* Phase 3: NtRaiseException(0x5e5e4323, xctx with Mask=4 active custom YMM, TRUE) + DBG_CONTINUE
+     * must restore xctx's custom YMM upper halves (0x99999999). */
+    xs_hdr[0] = 4; /* Mask.AVX == 1 -> Active */
+    xs_hdr[1] = 0;
+    uint32_t *xymm = (uint32_t *)((BYTE *)xs_hdr + 64);
+    xymm[0] = xymm[1] = xymm[2] = xymm[3] = 0x99999999u;
+    memset(&rec, 0, sizeof rec);
+    rec.ExceptionCode = 0x5e5e4323u;
+    memset(out_ymm, 0, sizeof out_ymm);
+    run_ymm_transition((void *)pNtRaiseException, &rec, xctx, (void *)(ULONG_PTR)1, 3,
+                       xctx, in_ymm, out_ymm);
+    for (int i = 4; i < 8; i++)
+        if (out_ymm[i] != 0x99999999u) return 100 + i;
+    return 0x43;
+}
+
+/* ==========================================================================
  * Test 1: __fastfail debugger second-chance delivery
  * ========================================================================== */
 static void test_fastfail_debugger(const char *exe)
 {
-    static const struct { const char *mode; unsigned int code; } cases[] = {
-        { "fastfail",     0x00000000u },
-        { "fastfail",     0x00000002u },
-        { "fastfail",     0xdeadbeefu },
-        { "fastfail_crt", 0x00000005u },
+    static const struct { const char *mode; unsigned int code; int let_continue; } cases[] = {
+        { "fastfail",     0x00000000u, 0 },
+        { "fastfail",     0x00000002u, 0 },
+        { "fastfail",     0xdeadbeefu, 1 },
+        { "fastfail_crt", 0x00000005u, 0 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char cmd[MAX_PATH + 64];
@@ -185,7 +290,7 @@ static void test_fastfail_debugger(const char *exe)
                 }
                 if (de.u.Exception.dwFirstChance) {
                     cont = DBG_EXCEPTION_NOT_HANDLED;
-                } else {
+                } else if (!cases[i].let_continue) {
                     TerminateProcess(pi.hProcess, 0);
                 }
             }
@@ -194,6 +299,11 @@ static void test_fastfail_debugger(const char *exe)
         }
         CHECK(got_ff, "fastfail[%zu] (%s %#x): did not receive STATUS_STACK_BUFFER_OVERRUN", i, cases[i].mode, cases[i].code);
         WaitForSingleObject(pi.hProcess, 5000);
+        if (cases[i].let_continue) {
+            DWORD exit_code = 0;
+            GetExitCodeProcess(pi.hProcess, &exit_code);
+            CHECK(exit_code == 0xC0000409u, "fastfail[%zu](DBG_CONTINUE): exit_code=%#lx want 0xC0000409", i, exit_code);
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -584,6 +694,270 @@ static void test_xstate_init_reset(void)
         CHECK(data[i] == 0, "xstate: data[%d]=%#x want 0 (AVX INIT_STATE)", i, data[i]);
 }
 
+/* ==========================================================================
+ * Test 4b: Findings 1-3 XSTATE edge cases (NtContinue invalid CONTEXT_EX,
+ * compacted CompactionMask without/with AVX bit 2, plain-CONTEXT NtRaiseException
+ * preserving live YMM, and debugger Get/SetThreadContext(CONTEXT_XSTATE) + DBG_CONTINUE)
+ * ========================================================================== */
+static volatile int g_plain_raise_veh_hits;
+static LONG CALLBACK plain_raise_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0x5e5e1234u)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_plain_raise_veh_hits++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void run_ymm_transition(void *api_fn, void *arg1, void *arg2, void *arg3, int nargs,
+                               CONTEXT *target_ctx, const uint32_t in_ymm[8], uint32_t out_ymm[8])
+{
+    /* Build a tiny RWX trampoline that:
+     *   1) Saves callee-saved registers and stores resume address + stack ptr into target_ctx
+     *   2) Loads in_ymm into %ymm0 with zero intervening host/compiler code
+     *   3) Calls api_fn(arg1, arg2[, arg3])
+     *   4) At resume:, stores %ymm0 into out_ymm and returns cleanly. */
+#ifdef __x86_64__
+    /* Offsets in CONTEXT (x64): Rbx=0x90, Rsp=0x98, Rbp=0xa0, Rsi=0xa8, Rdi=0xb0,
+     * R12=0xd8, R13=0xe0, R14=0xe8, R15=0xf0, Rip=0xf8 */
+    (void)nargs;
+    static BYTE code[256];
+    BYTE *p = code;
+    /* Save all Win64 callee-saved GPRs (8 pushes + return addr = odd, sub $0x28 -> 16B aligned) */
+    *p++ = 0x55; *p++ = 0x53; *p++ = 0x56; *p++ = 0x57;             /* push rbp,rbx,rsi,rdi */
+    *p++ = 0x41; *p++ = 0x54; *p++ = 0x41; *p++ = 0x55;             /* push r12,r13 */
+    *p++ = 0x41; *p++ = 0x56; *p++ = 0x41; *p++ = 0x57;             /* push r14,r15 */
+    *p++ = 0x48; *p++ = 0x83; *p++ = 0xec; *p++ = 0x28;             /* sub $0x28,%rsp */
+    /* movabs target_ctx, %rax */
+    *p++ = 0x48; *p++ = 0xb8; memcpy(p, &target_ctx, 8); p += 8;
+    /* store rbx,rsp,rbp,rsi,rdi,r12,r13,r14,r15 into target_ctx */
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0x98; { DWORD o = 0x90; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xa0; { DWORD o = 0x98; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xa8; { DWORD o = 0xa0; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xb0; { DWORD o = 0xa8; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0xb8; { DWORD o = 0xb0; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x4c; *p++ = 0x89; *p++ = 0xa0; { DWORD o = 0xd8; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x4c; *p++ = 0x89; *p++ = 0xa8; { DWORD o = 0xe0; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x4c; *p++ = 0x89; *p++ = 0xb0; { DWORD o = 0xe8; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x4c; *p++ = 0x89; *p++ = 0xb8; { DWORD o = 0xf0; memcpy(p, &o, 4); p += 4; }
+    /* movabs $resume_addr, %rcx; mov %rcx, 0xf8(%rax) */
+    *p++ = 0x48; *p++ = 0xb9;
+    size_t resume_patch = (size_t)(p - code);
+    p += 8;
+    *p++ = 0x48; *p++ = 0x89; *p++ = 0x88; { DWORD o = 0xf8; memcpy(p, &o, 4); p += 4; }
+    /* Load args + in_ymm + call api_fn */
+    *p++ = 0x48; *p++ = 0xb9; memcpy(p, &arg1, 8); p += 8;          /* movabs arg1,%rcx */
+    *p++ = 0x48; *p++ = 0xba; memcpy(p, &arg2, 8); p += 8;          /* movabs arg2,%rdx */
+    *p++ = 0x49; *p++ = 0xb8; memcpy(p, &arg3, 8); p += 8;          /* movabs arg3,%r8 */
+    *p++ = 0x48; *p++ = 0xb8; memcpy(p, &in_ymm, 8); p += 8;        /* movabs in_ymm,%rax */
+    *p++ = 0xc5; *p++ = 0xfc; *p++ = 0x10; *p++ = 0x00;             /* vmovups (%rax),%ymm0 */
+    *p++ = 0x48; *p++ = 0xb8; memcpy(p, &api_fn, 8); p += 8;        /* movabs api_fn,%rax */
+    *p++ = 0xff; *p++ = 0xd0;                                       /* call *%rax */
+    /* resume: */
+    ULONG64 resume_addr = (ULONG64)(ULONG_PTR)(g_code_mem + (p - code));
+    memcpy(code + resume_patch, &resume_addr, 8);
+    *p++ = 0x48; *p++ = 0xb8; memcpy(p, &out_ymm, 8); p += 8;       /* movabs out_ymm,%rax */
+    *p++ = 0xc5; *p++ = 0xfc; *p++ = 0x11; *p++ = 0x00;             /* vmovups %ymm0,(%rax) */
+    *p++ = 0x48; *p++ = 0x83; *p++ = 0xc4; *p++ = 0x28;             /* add $0x28,%rsp */
+    *p++ = 0x41; *p++ = 0x5f; *p++ = 0x41; *p++ = 0x5e;             /* pop r15,r14 */
+    *p++ = 0x41; *p++ = 0x5d; *p++ = 0x41; *p++ = 0x5c;             /* pop r13,r12 */
+    *p++ = 0x5f; *p++ = 0x5e; *p++ = 0x5b; *p++ = 0x5d; *p++ = 0xc3;
+    memcpy(g_code_mem, code, (size_t)(p - code));
+    FlushInstructionCache(GetCurrentProcess(), g_code_mem, (size_t)(p - code));
+    ((void (*)(void))(void *)g_code_mem)();
+#else
+    /* Offsets in CONTEXT (i386): Edi=0x9c, Esi=0xa0, Ebx=0xa4, Ebp=0xb4, Eip=0xb8, Esp=0xc4 */
+    static BYTE code[128];
+    BYTE *p = code;
+    *p++ = 0x55; *p++ = 0x53; *p++ = 0x56; *p++ = 0x57; /* push ebp,ebx,esi,edi */
+    /* mov target_ctx, %eax */
+    *p++ = 0xb8; memcpy(p, &target_ctx, 4); p += 4;
+    /* save edi,esi,ebx,ebp,esp into target_ctx */
+    *p++ = 0x89; *p++ = 0xb8; { DWORD o = 0x9c; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x89; *p++ = 0xb0; { DWORD o = 0xa0; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x89; *p++ = 0x98; { DWORD o = 0xa4; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x89; *p++ = 0xa8; { DWORD o = 0xb4; memcpy(p, &o, 4); p += 4; }
+    *p++ = 0x89; *p++ = 0xa0; { DWORD o = 0xc4; memcpy(p, &o, 4); p += 4; }
+    /* mov $resume_addr, 0xb8(%eax) — patch after knowing offset */
+    *p++ = 0xc7; *p++ = 0x80; { DWORD o = 0xb8; memcpy(p, &o, 4); p += 4; }
+    size_t resume_patch = (size_t)(p - code);
+    p += 4;
+    if (nargs == 3) { *p++ = 0x68; memcpy(p, &arg3, 4); p += 4; }
+    *p++ = 0x68; memcpy(p, &arg2, 4); p += 4;
+    *p++ = 0x68; memcpy(p, &arg1, 4); p += 4;
+    /* mov in_ymm, %eax; vmovups (%eax), %ymm0 */
+    *p++ = 0xb8; memcpy(p, &in_ymm, 4); p += 4;
+    *p++ = 0xc5; *p++ = 0xfc; *p++ = 0x10; *p++ = 0x00;
+    /* mov api_fn, %eax; call *%eax */
+    *p++ = 0xb8; memcpy(p, &api_fn, 4); p += 4;
+    *p++ = 0xff; *p++ = 0xd0;
+    /* resume: */
+    DWORD resume_addr = (DWORD)(ULONG_PTR)(g_code_mem + (p - code));
+    memcpy(code + resume_patch, &resume_addr, 4);
+    /* mov out_ymm, %eax; vmovups %ymm0, (%eax) */
+    *p++ = 0xb8; memcpy(p, &out_ymm, 4); p += 4;
+    *p++ = 0xc5; *p++ = 0xfc; *p++ = 0x11; *p++ = 0x00;
+    *p++ = 0x5f; *p++ = 0x5e; *p++ = 0x5b; *p++ = 0x5d; *p++ = 0xc3;
+    memcpy(g_code_mem, code, (size_t)(p - code));
+    FlushInstructionCache(GetCurrentProcess(), g_code_mem, (size_t)(p - code));
+    ((void (*)(void))(void *)g_code_mem)();
+#endif
+}
+
+static void test_xstate_edge_cases(const char *exe)
+{
+    if (!pRtlGetEnabledExtendedFeatures || !(pRtlGetEnabledExtendedFeatures(1ULL << 2) & (1ULL << 2)))
+        return;
+
+    const uint32_t live_pat[8] = { 0x10101010u, 0x20202020u, 0x30303030u, 0x40404040u,
+                                   0x51525354u, 0x61626364u, 0x71727374u, 0x81828384u };
+    uint32_t out_ymm[8];
+
+    /* (a) Plain-CONTEXT NtRaiseException(..., TRUE) preserves live non-zero YMM across VEH */
+    {
+        CONTEXT plain;
+        memset(&plain, 0, sizeof plain);
+        plain.ContextFlags = CONTEXT_FULL;
+        CHECK(GetThreadContext(GetCurrentThread(), &plain), "plain NtRaise: GetThreadContext failed");
+        EXCEPTION_RECORD rec;
+        memset(&rec, 0, sizeof rec);
+        rec.ExceptionCode = 0x5e5e1234u;
+        memset(out_ymm, 0, sizeof out_ymm);
+        void *vh = AddVectoredExceptionHandler(TRUE, plain_raise_veh);
+        g_plain_raise_veh_hits = 0;
+        run_ymm_transition((void *)pNtRaiseException, &rec, &plain, (void *)(ULONG_PTR)1, 3,
+                           &plain, live_pat, out_ymm);
+        RemoveVectoredExceptionHandler(vh);
+        CHECK(g_plain_raise_veh_hits == 1, "plain NtRaise: VEH hits=%d", g_plain_raise_veh_hits);
+        for (int i = 4; i < 8; i++)
+            CHECK(out_ymm[i] == live_pat[i],
+                  "plain NtRaise: out_ymm[%d]=%#x want %#x (live YMM must be preserved)", i, out_ymm[i], live_pat[i]);
+    }
+
+    /* (b) Plain CONTEXT with CONTEXT_XSTATE bit set (NO valid CONTEXT_EX behind it) passed to NtContinue:
+     * must NOT spuriously zero live YMM upper halves */
+    {
+        struct {
+            CONTEXT ctx;
+            BYTE garbage[512];
+        } bad_buf;
+        memset(&bad_buf, 0xaa, sizeof bad_buf);
+        bad_buf.ctx.ContextFlags = CONTEXT_FULL;
+        CHECK(GetThreadContext(GetCurrentThread(), &bad_buf.ctx), "bad XSTATE NtContinue: GetThreadContext failed");
+#ifdef __x86_64__
+        bad_buf.ctx.ContextFlags = CONTEXT_FULL | CONTEXT_AMD64 | 0x40u;
+#else
+        bad_buf.ctx.ContextFlags = CONTEXT_FULL | CONTEXT_i386 | 0x40u;
+#endif
+        memset(out_ymm, 0, sizeof out_ymm);
+        run_ymm_transition((void *)pNtContinue, &bad_buf.ctx, (void *)0, NULL, 2,
+                           &bad_buf.ctx, live_pat, out_ymm);
+        for (int i = 4; i < 8; i++)
+            CHECK(out_ymm[i] == live_pat[i],
+                  "bad XSTATE NtContinue: out_ymm[%d]=%#x want %#x (invalid CONTEXT_EX must not zero YMM)",
+                  i, out_ymm[i], live_pat[i]);
+    }
+
+    /* (c) Compacted CompactionMask without AVX bit 2 + Mask=0 -> preserves live YMM;
+     * with AVX bit 2 + Mask=0 -> zeroes YMM upper half (INIT_STATE) */
+    if (pInitializeContext && pLocateXStateFeature && pSetXStateFeaturesMask) {
+        BYTE cbuf[4096];
+        DWORD clen = sizeof cbuf;
+        CONTEXT *xctx = NULL;
+#ifdef __x86_64__
+        DWORD want_flags = CONTEXT_FULL | CONTEXT_AMD64 | 0x40u;
+#else
+        DWORD want_flags = CONTEXT_FULL | CONTEXT_i386 | 0x40u;
+#endif
+        if (pInitializeContext(cbuf, want_flags, &xctx, &clen) && xctx) {
+            xctx->ContextFlags = CONTEXT_FULL;
+            CHECK(GetThreadContext(GetCurrentThread(), xctx), "compacted NtContinue: GetThreadContext failed");
+            xctx->ContextFlags = want_flags;
+            struct { LONG off; ULONG len; } *chunks = (void *)(xctx + 1);
+            uint64_t *xs_hdr = (uint64_t *)((BYTE *)chunks + chunks[2].off);
+            /* Compacted without bit 2 (only bit 5 = opmask): must NOT touch YMM */
+            xs_hdr[0] = 0;
+            xs_hdr[1] = 0x8000000000000000ULL | (1ULL << 5);
+            memset(out_ymm, 0, sizeof out_ymm);
+            run_ymm_transition((void *)pNtContinue, xctx, (void *)0, NULL, 2, xctx, live_pat, out_ymm);
+            for (int i = 4; i < 8; i++)
+                CHECK(out_ymm[i] == live_pat[i],
+                      "compacted(no AVX) NtContinue: out_ymm[%d]=%#x want %#x", i, out_ymm[i], live_pat[i]);
+
+            /* Compacted WITH bit 2 (AVX) + Mask=0: MUST zero YMM upper half to INIT_STATE */
+            xs_hdr[0] = 0;
+            xs_hdr[1] = 0x8000000000000000ULL | 4ULL;
+            memset(out_ymm, 0xff, sizeof out_ymm);
+            run_ymm_transition((void *)pNtContinue, xctx, (void *)0, NULL, 2, xctx, live_pat, out_ymm);
+            for (int i = 4; i < 8; i++)
+                CHECK(out_ymm[i] == 0,
+                      "compacted(with AVX, Mask=0) NtContinue: out_ymm[%d]=%#x want 0", i, out_ymm[i]);
+        }
+    }
+
+    /* (d) Debugger GetThreadContext/SetThreadContext(CONTEXT_XSTATE) + DBG_CONTINUE across all 3 XSTATE cases:
+     * RtlRaiseException (live YMM preserved + dbg reg edit), NtRaiseException(INIT_STATE), NtRaiseException(Active) */
+    if (pInitializeContext && pLocateXStateFeature && pSetXStateFeaturesMask) {
+        char cmd[MAX_PATH + 32];
+        snprintf(cmd, sizeof cmd, "\"%s\" dbg_xstate", exe);
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof si);
+        memset(&pi, 0, sizeof pi);
+        si.cb = sizeof si;
+        BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, DEBUG_PROCESS, NULL, NULL, &si, &pi);
+        CHECK(ok, "dbg_xstate: CreateProcessA failed (%lu)", GetLastError());
+        if (ok) {
+            int seen_exc1 = 0, seen_exc2 = 0, seen_exc3 = 0;
+            DEBUG_EVENT de;
+            while (WaitForDebugEvent(&de, 10000)) {
+                DWORD cont = DBG_CONTINUE;
+                if (de.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+                    DWORD code = de.u.Exception.ExceptionRecord.ExceptionCode;
+                    if (code == 0x5e5e4321u) {
+                        seen_exc1++;
+                        BYTE xbuf[4096];
+                        DWORD xlen = sizeof xbuf;
+                        CONTEXT *xctx = NULL;
+#ifdef __x86_64__
+                        DWORD xf = CONTEXT_FULL | CONTEXT_AMD64 | 0x40u;
+#else
+                        DWORD xf = CONTEXT_FULL | CONTEXT_i386 | 0x40u;
+#endif
+                        CHECK(pInitializeContext(xbuf, xf, &xctx, &xlen), "dbg_xstate: InitializeContext failed");
+                        if (xctx) {
+                            CHECK(pSetXStateFeaturesMask(xctx, 4ULL), "dbg_xstate: SetXStateFeaturesMask failed");
+                            CHECK(GetThreadContext(pi.hThread, xctx), "dbg_xstate: GetThreadContext failed");
+#ifdef __x86_64__
+                            xctx->Rax = 0x13572468u;
+#else
+                            xctx->Eax = 0x13572468u;
+#endif
+                            CHECK(SetThreadContext(pi.hThread, xctx), "dbg_xstate: SetThreadContext failed");
+                        }
+                        cont = DBG_CONTINUE;
+                    } else if (code == 0x5e5e4322u) {
+                        seen_exc2++;
+                        cont = DBG_CONTINUE;
+                    } else if (code == 0x5e5e4323u) {
+                        seen_exc3++;
+                        cont = DBG_CONTINUE;
+                    }
+                }
+                ContinueDebugEvent(de.dwProcessId, de.dwThreadId, cont);
+                if (de.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) break;
+            }
+            DWORD exit_code = 0;
+            WaitForSingleObject(pi.hProcess, 5000);
+            GetExitCodeProcess(pi.hProcess, &exit_code);
+            CHECK(seen_exc1 == 1 && seen_exc2 == 1 && seen_exc3 == 1,
+                  "dbg_xstate: seen exc1=%d exc2=%d exc3=%d", seen_exc1, seen_exc2, seen_exc3);
+            CHECK(exit_code == 0x43u, "dbg_xstate: child exit=%#lx want 0x43", exit_code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+}
+
 #ifndef __x86_64__
 /* ==========================================================================
  * Test 5 (i386): RtlUnwind context->Eax visibility and handler mutation
@@ -667,12 +1041,16 @@ static void test_i386_capture_segments(void)
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
     pNtRaiseException = (pNtRaiseException_t)GetProcAddress(nt, "NtRaiseException");
     pNtContinue = (pNtContinue_t)GetProcAddress(nt, "NtContinue");
     pRtlRaiseException = (pRtlRaiseException_t)GetProcAddress(nt, "RtlRaiseException");
     pRtlGetEnabledExtendedFeatures = (pRtlGetEnabledExtendedFeatures_t)GetProcAddress(nt, "RtlGetEnabledExtendedFeatures");
     pRtlUnwind = (pRtlUnwind_t)GetProcAddress(nt, "RtlUnwind");
     pKiUserExceptionDispatcher = (BYTE *)GetProcAddress(nt, "KiUserExceptionDispatcher");
+    pInitializeContext = (pInitializeContext_t)GetProcAddress(k32, "InitializeContext");
+    pLocateXStateFeature = (pLocateXStateFeature_t)GetProcAddress(k32, "LocateXStateFeature");
+    pSetXStateFeaturesMask = (pSetXStateFeaturesMask_t)GetProcAddress(k32, "SetXStateFeaturesMask");
 
     g_code_mem = (BYTE *)VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     if (!g_code_mem) return 101;
@@ -683,6 +1061,8 @@ int main(int argc, char **argv)
         child_fastfail((unsigned int)strtoul(argv[2], NULL, 16), 1);
     if (argc >= 2 && strcmp(argv[1], "dbg_isolate") == 0)
         return child_dbg_isolate();
+    if (argc >= 2 && strcmp(argv[1], "dbg_xstate") == 0)
+        return child_dbg_xstate();
 
     CHECK(pNtRaiseException && pNtContinue && pRtlRaiseException && pKiUserExceptionDispatcher,
           "missing ntdll SEH exports");
@@ -694,6 +1074,7 @@ int main(int argc, char **argv)
     test_kued_routing();
     test_debugger_isolation(exe);
     test_xstate_init_reset();
+    test_xstate_edge_cases(exe);
 #ifndef __x86_64__
     test_i386_rtl_unwind_eax();
     test_i386_capture_segments();
