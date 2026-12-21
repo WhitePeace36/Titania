@@ -7938,3 +7938,5 @@ src/user32_msg.cpp             ^test_wave_ad_u32_win_msg_1439\b
 src/user32_window.cpp          ^test_wave_ad_u32_win_msg_1439\b
 src/user32_xlate.cpp           ^test_wave_ad_u32_win_msg_1439\b
 tests/test_wave_ad_u32_win_msg_1439.c ^test_wave_ad_u32_win_msg_1439\b
+src/dinput.cpp                 ^(dinput|wave_1052_bdo_focus_input|wave_1105_bdo_clipboard_input|wave_aj_dinput_1439)\b
+tests/test_wave_aj_dinput_1439.c ^wave_aj_dinput_1439\b

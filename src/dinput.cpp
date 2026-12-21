@@ -61,7 +61,7 @@ enum : DWORD {
     DIPH_DEVICE = 0, DIPH_BYOFFSET = 1, DIPH_BYID = 2, DIPH_BYUSAGE = 3, DIGDD_PEEK = 1,
     DIEDFL_ATTACHEDONLY = 1, DIEDFL_FORCEFEEDBACK = 0x100, DIEDFL_INCLUDEALIASES = 0x10000, DIEDFL_INCLUDEPHANTOMS = 0x20000, DIEDFL_INCLUDEHIDDEN = 0x40000,
     DIEDBS_MAPPEDPRI1 = 1, DIEDBSFL_THISUSER = 0x10, DIEDBSFL_FORCEFEEDBACK = 0x100, DIEDBSFL_AVAILABLEDEVICES = 0x1000, DIEDBSFL_VALID = 0x7110,
-    DIDBAM_INITIALIZE = 2, DIDSAM_NOUSER = 1, DIDSAM_FORCESAVE = 2,
+    DIDBAM_HWDEFAULTS = 1, DIDBAM_INITIALIZE = 2, DIDBAM_PRESERVE = 4, DIDSAM_NOUSER = 1, DIDSAM_FORCESAVE = 2,
     DIA_APPNOMAP = 4, DIAH_UNMAPPED = 0, DIAH_DEFAULT = 0x20,
     DI8DEVCLASS_ALL = 0, DI8DEVCLASS_DEVICE = 1, DI8DEVCLASS_POINTER = 2, DI8DEVCLASS_KEYBOARD = 3, DI8DEVCLASS_GAMECTRL = 4,
     DI8DEVTYPE_DEVICE = 0x11, DI8DEVTYPE_MOUSE = 0x12, DI8DEVTYPE_KEYBOARD = 0x13, DI8DEVTYPE_JOYSTICK = 0x14, DI8DEVTYPE_GAMEPAD = 0x15,
@@ -307,6 +307,7 @@ pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Device *> acquired;               /* devices receiving input; di_lock */
 uint32_t g_di_mouse_count = 0;                /* atomic count of acquired MOUSE devices (lock-free fast exit) */
 BYTE g_keys[256];                             /* current DIK states */
+BYTE g_enter_keys[256];                       /* DIK states held at wl_keyboard.enter (Wayland); seeded on Acquire */
 BYTE g_buttons[8];                            /* current mouse buttons */
 double g_frac_x, g_frac_y;
 DWORD g_seq = 1;                              /* atomic sequence counter for buffered events */
@@ -701,8 +702,9 @@ void Device::fill_neutral_state(void *data, DWORD size) const
     for (DWORD ofs : unmatched_povs)
         if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(b + ofs, &c, 4); }
 }
-/* state when acquiring: neutral POVs + currently held mouse buttons (di_lock and lock held;
- * Windows resets keyboard state on Unacquire/Acquire rather than copying pre-Acquire keys) */
+/* state when acquiring: neutral POVs, currently held mouse buttons, and keys held at wl_keyboard.enter
+ * (di_lock and lock held; normal key events reset on Unacquire/Acquire to match Windows 11, while
+ * Wayland wl_keyboard.enter held keys have no subsequent wl_keyboard.key press after Acquire) */
 void Device::sync_state_locked()
 {
     std::fill(state.begin(), state.end(), 0);
@@ -710,6 +712,7 @@ void Device::sync_state_locked()
         dobj &o = objs[i];
         if (o.ofs < 0) continue;
         if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = 0xFFFFFFFF;
+        else if (d.kind == KBD) state[(size_t)o.ofs] = g_enter_keys[o.src & 0xFF];
         else if (d.kind == MOUSE && i >= 3 && i < 8) state[(size_t)o.ofs] = g_buttons[i - 3];
     }
 }
@@ -830,6 +833,7 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
     pthread_mutex_lock(&di_lock);
     if (raw_dik > 0) {
         g_keys[raw_dik] = down ? 0x80 : 0;
+        g_enter_keys[raw_dik] = 0;
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD || dv->kbd_index[raw_dik] < 0) continue;
             pthread_mutex_lock(&dv->lock);
@@ -870,6 +874,7 @@ void tt_dinput_sync_key(unsigned dik, bool down)
     if (dik >= 256) return;
     pthread_mutex_lock(&di_lock);
     g_keys[dik] = down ? 0x80 : 0;
+    g_enter_keys[dik] = down ? 0x80 : 0;
     for (Device *dv : acquired) {
         if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
         pthread_mutex_lock(&dv->lock);
@@ -884,6 +889,7 @@ void tt_dinput_sync_key(unsigned dik, bool down)
 static void release_held(bool keys)
 {
     pthread_mutex_lock(&di_lock);
+    if (keys) memset(g_enter_keys, 0, sizeof g_enter_keys);
     BYTE *held = keys ? g_keys : g_buttons;
     size_t n = keys ? sizeof g_keys : sizeof g_buttons;
     for (size_t k = 0; k < n; k++) {
@@ -1779,8 +1785,13 @@ public:
         (void)u;
         auto *af = (DIACTIONFORMAT_T<C> *)m;
         if (!af) return E_POINTER_;
+        if ((f & ~(DIDBAM_HWDEFAULTS | DIDBAM_INITIALIZE | DIDBAM_PRESERVE)) || (f & (f - 1)))
+            return DIERR_INVALIDPARAM;
         if (af->dwSize != sizeof(*af) || af->dwActionSize != sizeof(DIACTION_T<C>)) return DIERR_INVALIDPARAM;
         if (af->dwNumActions && !af->rgoAction) return E_POINTER_;
+        if (af->dwDataSize != af->dwNumActions * 4) return DIERR_INVALIDPARAM;
+        for (DWORD i = 0; i < af->dwNumActions; i++)
+            if (!af->rgoAction[i].dwSemantic) return DIERR_INVALIDPARAM;
         Device *dv = v_;
         bool mapped = false;
         for (DWORD i = 0; i < af->dwNumActions; i++) {
@@ -1823,7 +1834,11 @@ public:
     {
         auto *af = (DIACTIONFORMAT_T<C> *)m;
         if (!af) return E_POINTER_;
+        if ((f & ~(DIDSAM_NOUSER | DIDSAM_FORCESAVE)) ||
+            (f & (DIDSAM_NOUSER | DIDSAM_FORCESAVE)) == (DIDSAM_NOUSER | DIDSAM_FORCESAVE))
+            return DIERR_INVALIDPARAM;
         if (af->dwSize != sizeof(*af) || af->dwActionSize != sizeof(DIACTION_T<C>)) return DIERR_INVALIDPARAM;
+        if (__atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE)) return DIERR_ACQUIRED;
         std::string uname;
         if (f & DIDSAM_NOUSER) uname = "";
         else if (!u || !u[0]) uname = "<default>";
