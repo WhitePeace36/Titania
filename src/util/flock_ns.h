@@ -21,9 +21,11 @@ static inline int tt_flock_eintr_blocked(int fd, int op)
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     do r = flock(fd, op); while (r < 0 && errno == EINTR);
+    int saved = errno;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
     tt_nosuspend_leave();
+    if (r != 0) errno = saved;
     return r;
 }
 

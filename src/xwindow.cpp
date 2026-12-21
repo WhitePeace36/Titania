@@ -19,6 +19,7 @@
  *     subsurface, the one its own swapchains would use: zero copies, as for local swapchains.
  */
 #include "xwindow.h"
+#include "util/flock_ns.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -167,8 +168,7 @@ int tt_session_shm_open(const char *name)
     for (int tries = 0; tries < 8; tries++) {
         int fd = shm_open(name, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return -1;
-        int r;
-        do r = flock(fd, LOCK_SH); while (r < 0 && errno == EINTR);
+        int r = tt_flock_eintr_blocked(fd, LOCK_SH);
         struct stat a = {};
         if (fstat(fd, &a) != 0 || !S_ISREG(a.st_mode) || a.st_uid != getuid() || (a.st_mode & 077) != 0) {
             close(fd);

@@ -5455,21 +5455,23 @@ HRESULT WINAPI CreateTypeLibView::IsName(WCHAR *szNameBuf, ULONG, BOOL *pfName)
 {
     if (!pfName || !tt_mem_writable(pfName, sizeof(BOOL))) return E_INVALIDARG;
     *pfName = FALSE;
-    if (!szNameBuf) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!szNameBuf || !tt_safe_cwcsnlen(szNameBuf, 65536, &nlen)) return E_INVALIDARG;
+    std::basic_string<WCHAR> want(szNameBuf, nlen);
     std::basic_string<WCHAR> matched;
     bool found = false;
     {
         tt::ScopedLock l(parent->lock);
-        if (ctl_ieq_wstr(parent->name, szNameBuf)) { matched = parent->name; found = true; }
+        if (ctl_ieq_wstr(parent->name, want.c_str())) { matched = parent->name; found = true; }
         for (size_t i = 0; !found && i < parent->types.size(); ++i) {
             CreateTypeInfo2Impl *t = parent->types[i];
             tt::ScopedLock tl(t->lock);
-            if (ctl_ieq_wstr(t->name, szNameBuf)) { matched = t->name; found = true; break; }
+            if (ctl_ieq_wstr(t->name, want.c_str())) { matched = t->name; found = true; break; }
             for (const auto &f : t->funcs) {
-                if (ctl_ieq_wstr(f.name, szNameBuf)) { matched = f.name; found = true; break; }
+                if (ctl_ieq_wstr(f.name, want.c_str())) { matched = f.name; found = true; break; }
             }
             for (const auto &v : t->vars) {
-                if (!found && ctl_ieq_wstr(v.name, szNameBuf)) { matched = v.name; found = true; break; }
+                if (!found && ctl_ieq_wstr(v.name, want.c_str())) { matched = v.name; found = true; break; }
             }
         }
     }
@@ -5482,8 +5484,11 @@ HRESULT WINAPI CreateTypeLibView::IsName(WCHAR *szNameBuf, ULONG, BOOL *pfName)
 }
 HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **ppTInfo, MEMBERID *rgMemId, USHORT *pcFound)
 {
-    if (!szNameBuf || !ppTInfo || !rgMemId || !pcFound || !tt_mem_writable(pcFound, sizeof(USHORT)))
+    size_t nlen = 0;
+    if (!szNameBuf || !ppTInfo || !rgMemId || !pcFound || !tt_mem_writable(pcFound, sizeof(USHORT)) ||
+        !tt_safe_cwcsnlen(szNameBuf, 65536, &nlen))
         return E_INVALIDARG;
+    std::basic_string<WCHAR> want(szNameBuf, nlen);
     USHORT cap = *pcFound;
     *pcFound = 0;
     if (cap == 0) return S_OK;
@@ -5497,12 +5502,12 @@ HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **
             if (hits.size() >= cap) break;
             tt::ScopedLock tl(t->lock);
             bool added = false;
-            if (ctl_ieq_wstr(t->name, szNameBuf)) {
+            if (ctl_ieq_wstr(t->name, want.c_str())) {
                 t->pin_ref_locked(); hits.push_back({ t, (MEMBERID)-1 }); added = true;
             }
             if (!added) {
                 for (const auto &f : t->funcs) {
-                    if (ctl_ieq_wstr(f.name, szNameBuf)) {
+                    if (ctl_ieq_wstr(f.name, want.c_str())) {
                         t->pin_ref_locked(); hits.push_back({ t, f.memid }); added = true;
                         break;
                     }
@@ -5510,7 +5515,7 @@ HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **
             }
             if (!added) {
                 for (const auto &v : t->vars) {
-                    if (ctl_ieq_wstr(v.name, szNameBuf)) {
+                    if (ctl_ieq_wstr(v.name, want.c_str())) {
                         t->pin_ref_locked(); hits.push_back({ t, v.memid }); added = true;
                         break;
                     }
@@ -5535,12 +5540,20 @@ HRESULT WINAPI CreateTypeLibView::GetCustData(const GUID &g, VARIANT *v)
 {
     const GUID *pg = tt_refiid_ptr(g);
     if (!pg || !v) return E_INVALIDARG;
+    GUID key = *pg;
     tt_VariantInit(v);
-    tt::ScopedLock l(parent->lock);
-    for (const auto &cd : parent->custdata) {
-        if (cd.first == *pg) return tt_VariantCopy(v, &cd.second);
+    VARIANT tmp;
+    tt_VariantInit(&tmp);
+    HRESULT hr = S_OK;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (const auto &cd : parent->custdata) {
+            if (cd.first == key) { hr = tt_VariantCopy(&tmp, &cd.second); found = true; break; }
+        }
     }
-    return S_OK;
+    if (found && hr >= 0) *v = tmp;
+    return hr;
 }
 
 HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *phRefType)

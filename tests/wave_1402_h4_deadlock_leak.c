@@ -49,9 +49,10 @@ static jmp_buf g_veh_jmp;
 
 static LONG CALLBACK wave_veh(PEXCEPTION_POINTERS ep)
 {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (g_veh_armed && GetCurrentThreadId() == g_veh_tid &&
-        ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
-        g_veh_code = ep->ExceptionRecord->ExceptionCode;
+        (code == STATUS_ACCESS_VIOLATION || code == STATUS_GUARD_PAGE_VIOLATION)) {
+        g_veh_code = code;
         g_veh_armed = 0;
         longjmp(g_veh_jmp, 1);
     }
@@ -153,6 +154,39 @@ static void test_unaligned_barrier(void)
         CHECK(faulted == 1 && g_veh_code == STATUS_ACCESS_VIOLATION,
               "straddling unaligned barrier should raise AV");
         VirtualFree(pair, 0, MEM_RELEASE);
+    }
+
+    /* Case C: PAGE_GUARD on page 0 with b->state starting at page 0 (offset -4, mod 8 == 4) and
+     * b->total on page 1 (RW) ensures barrier_claim_locked() itself touches PAGE_GUARD outside
+     * tt_nosuspend + unaligned_barrier_lock (never taking mem_lock inside the spinlock).
+     * Under Titania's seh.cpp:4203, host runtime guard touches consume PAGE_GUARD and succeed
+     * (or raise STATUS_GUARD_PAGE_VIOLATION if dispatched to guest); either way no fatal abort or wedge. */
+    BYTE *gp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(gp != NULL, "VirtualAlloc guard barrier pages failed");
+    if (gp) {
+        SYNCHRONIZATION_BARRIER *b_gp = (SYNCHRONIZATION_BARRIER *)(gp + 4096 - 4);
+        CHECK(pInit(b_gp, 1, 0), "InitializeSynchronizationBarrier(b_gp) failed");
+        DWORD old_gp = 0;
+        CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &old_gp), "VirtualProtect PAGE_GUARD failed");
+        faulted = 0;
+        g_veh_code = 0;
+        BOOL gp_ok = FALSE;
+        if (setjmp(g_veh_jmp) == 0) {
+            g_veh_armed = 1;
+            gp_ok = pEnter(b_gp, 0);
+            g_veh_armed = 0;
+        } else {
+            faulted = 1;
+        }
+        MEMORY_BASIC_INFORMATION mbi;
+        memset(&mbi, 0, sizeof(mbi));
+        VirtualQuery(gp, &mbi, sizeof(mbi));
+        CHECK((faulted == 1 && g_veh_code == STATUS_GUARD_PAGE_VIOLATION) ||
+              (faulted == 0 && gp_ok == TRUE && (mbi.Protect & PAGE_GUARD) == 0),
+              "PAGE_GUARD unaligned barrier failed (faulted=%d code=0x%lx ok=%d prot=0x%lx)",
+              faulted, (unsigned long)g_veh_code, (int)gp_ok, (unsigned long)mbi.Protect);
+        pDel(b_gp);
+        VirtualFree(gp, 0, MEM_RELEASE);
     }
 
     /* Verify unaligned_barrier_lock is NOT wedged: enter a valid unaligned barrier from another thread */
@@ -569,20 +603,22 @@ static void test_oleaut32_typelib(void)
     if (cti) ICreateTypeInfo_SetGuid(cti, &ti_guid);
 
     ITypeLib *tl = NULL;
+    ITypeLib2 *tl2 = NULL;
     ITypeInfo *ti = NULL;
     ITypeInfo2 *ti2 = NULL;
     ICreateTypeLib2_QueryInterface(ctl, &IID_ITypeLib, (void **)&tl);
+    ICreateTypeLib2_QueryInterface(ctl, &IID_ITypeLib2, (void **)&tl2);
     if (cti) {
         ICreateTypeInfo_QueryInterface(cti, &IID_ITypeInfo, (void **)&ti);
         ICreateTypeInfo_QueryInterface(cti, &IID_ITypeInfo2, (void **)&ti2);
     }
-    CHECK(tl != NULL && ti != NULL && ti2 != NULL, "QI ITypeLib/ITypeInfo/ITypeInfo2 failed");
+    CHECK(tl != NULL && tl2 != NULL && ti != NULL && ti2 != NULL, "QI ITypeLib/ITypeLib2/ITypeInfo/ITypeInfo2 failed");
 
     BYTE *ro = (BYTE *)alloc_ro_page();
     BYTE *pair = (BYTE *)alloc_guard_pair();
-    if (tl && ti2 && ro && pair) {
+    if (tl && tl2 && ti2 && ro && pair) {
         g_veh_tid = GetCurrentThreadId();
-        for (int which = 0; which < 5; which++) {
+        for (int which = 0; which < 7; which++) {
             int faulted = 0;
             g_veh_code = 0;
             if (setjmp(g_veh_jmp) == 0) {
@@ -591,7 +627,9 @@ static void test_oleaut32_typelib(void)
                 else if (which == 1) ITypeInfo2_GetTypeFlags(ti2, (ULONG *)ro);
                 else if (which == 2) ITypeLib_GetTypeInfoType(tl, 0, (TYPEKIND *)ro);
                 else if (which == 3) { ITypeInfo *o = NULL; ITypeLib_GetTypeInfoOfGuid(tl, (const GUID *)(pair + 4096), &o); }
-                else ITypeLib_GetLibAttr(tl, (TLIBATTR **)ro);
+                else if (which == 4) ITypeLib_GetLibAttr(tl, (TLIBATTR **)ro);
+                else if (which == 5) { VARIANT v; VariantInit(&v); ITypeLib2_GetCustData(tl2, (const GUID *)(pair + 4096), &v); }
+                else ITypeLib2_GetCustData(tl2, &ti_guid, (VARIANT *)ro);
                 g_veh_armed = 0;
             } else {
                 faulted = 1;
@@ -599,6 +637,43 @@ static void test_oleaut32_typelib(void)
             CHECK(faulted == 1 && g_veh_code == STATUS_ACCESS_VIOLATION,
                   "CreateTypeLibView/InfoView #%d should fault cleanly outside lock (faulted=%d)", which, faulted);
         }
+
+        /* Bad/half-mapped szNameBuf in ITypeLib::IsName and ITypeLib::FindName */
+        WCHAR *half_name = (WCHAR *)(pair + 4096 - 4);
+        half_name[0] = L'I';
+        half_name[1] = L'T'; /* no NUL before NOACCESS */
+        BOOL found_flag = TRUE;
+        CHECK(ITypeLib_IsName(tl, (WCHAR *)(pair + 4096), 0, &found_flag) == E_INVALIDARG && found_flag == FALSE,
+              "ITypeLib::IsName(NOACCESS) should return E_INVALIDARG");
+        found_flag = TRUE;
+        CHECK(ITypeLib_IsName(tl, half_name, 0, &found_flag) == E_INVALIDARG && found_flag == FALSE,
+              "ITypeLib::IsName(half-mapped) should return E_INVALIDARG");
+
+        ITypeInfo *fn_ti[1] = { NULL };
+        MEMBERID fn_mid[1] = { 0 };
+        USHORT fn_cnt = 1;
+        CHECK(ITypeLib_FindName(tl, (WCHAR *)(pair + 4096), 0, fn_ti, fn_mid, &fn_cnt) == E_INVALIDARG,
+              "ITypeLib::FindName(NOACCESS) should return E_INVALIDARG");
+        fn_cnt = 1;
+        CHECK(ITypeLib_FindName(tl, half_name, 0, fn_ti, fn_mid, &fn_cnt) == E_INVALIDARG,
+              "ITypeLib::FindName(half-mapped) should return E_INVALIDARG");
+
+        /* Verify ITypeLib2 stays usable (valid IsName, FindName, GetCustData) and parent->lock is NOT wedged */
+        WCHAR ok_name[32];
+        lstrcpyW(ok_name, L"ITest1402");
+        found_flag = FALSE;
+        CHECK(SUCCEEDED(ITypeLib_IsName(tl, ok_name, 0, &found_flag)) && found_flag == TRUE,
+              "ITypeLib::IsName(valid) failed after bad-pointer probes");
+        fn_cnt = 1;
+        CHECK(SUCCEEDED(ITypeLib_FindName(tl, ok_name, 0, fn_ti, fn_mid, &fn_cnt)) && fn_cnt == 1 && fn_ti[0] != NULL,
+              "ITypeLib::FindName(valid) failed after bad-pointer probes");
+        if (fn_ti[0]) ITypeInfo_Release(fn_ti[0]);
+
+        VARIANT cv;
+        VariantInit(&cv);
+        CHECK(SUCCEEDED(ITypeLib2_GetCustData(tl2, &ti_guid, &cv)),
+              "ITypeLib2::GetCustData(valid) failed after bad-pointer probes");
+        VariantClear(&cv);
 
         /* Verify parent->lock is NOT wedged from another thread */
         TypeLibWorkerArg arg = { tl, ti, ti_guid, FALSE };
@@ -612,6 +687,7 @@ static void test_oleaut32_typelib(void)
     if (pair) VirtualFree(pair, 0, MEM_RELEASE);
     if (ti2) ITypeInfo2_Release(ti2);
     if (ti) ITypeInfo_Release(ti);
+    if (tl2) ITypeLib2_Release(tl2);
     if (tl) ITypeLib_Release(tl);
     if (cti) ICreateTypeInfo_Release(cti);
     ICreateTypeLib2_Release(ctl);

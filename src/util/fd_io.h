@@ -37,22 +37,6 @@ static inline bool tt_write_all_fd(int fd, const void *buf, size_t n)
     return true;
 }
 
-static inline bool tt_read_all_fd(int fd, void *buf, size_t n)
-{
-    uint8_t *p = (uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::read(fd, p + done, n - done);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        done += (size_t)r;
-    }
-    return true;
-}
-
 static inline ssize_t tt_pread_some(int fd, void *buf, size_t n, uint64_t off)
 {
     uint8_t *p = (uint8_t *)buf;
