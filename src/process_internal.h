@@ -91,6 +91,7 @@ DWORD thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm = nullptr);
 tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref);
 bool thread_from_handle_ok(HANDLE h);
 void thread_list_remove(tt_thread *t);
+void rundown_terminated(tt_thread *t);
 void thread_teardown_subsys(tt_thread *t);
 bool tt_thread_dead_exit_code(DWORD tid, DWORD *code);
 WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);

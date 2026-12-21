@@ -39,7 +39,8 @@ static void test_env_peb(void)
     CHECK(pw && wg, "msvcrt _wenviron=%p _wgetenv=%p", (void *)pw, (void *)wg);
     if (!pw || !wg) return;
     CHECK(SetEnvironmentVariableW(L"HUNT6PEB1439", L"old"), "SetEnvironmentVariableW");
-    if (*pw) { printf("note: wide CRT table already made, live-PEB check skipped\n"); return; }
+    CHECK(*pw == NULL, "wide CRT table already initialized before first wide env call");
+    if (*pw) return;
     BYTE *peb = *(BYTE **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x60 : 0x30));
     BYTE *pp = *(BYTE **)(peb + (sizeof(void *) == 8 ? 0x20 : 0x10));
     WCHAR *blk = *(WCHAR **)(pp + (sizeof(void *) == 8 ? 0x80 : 0x48));
@@ -161,7 +162,42 @@ static void test_spool_symlinks(void)
         RemoveDirectoryW(prn);   /* the link */
     } else CHECK(0, "PRINTERS replaced by a symlink (%lu)", GetLastError());
     CHECK(AddJobW(h, 1, jb, sizeof jb, &need), "AddJobW recreates PRINTERS %lu", GetLastError());
-    DeleteFileW(aj->Path);
+    /* Intermediate PRINTERS symlink swap AFTER AddJobW and BEFORE ScheduleJob: target file must stay untouched */
+    wcscpy(spl, aj->Path);
+    const WCHAR *base = wcsrchr(spl, L'\\');
+    if (base && base[1]) {
+        DWORD jid = aj->JobId;
+        WCHAR dst_spl[MAX_PATH];
+        swprintf(dst_spl, MAX_PATH, L"%ls\\%ls", dst, base + 1);
+        HANDLE df = CreateFileW(dst_spl, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(df != INVALID_HANDLE_VALUE, "CreateFileW(dst_spl) %lu", GetLastError());
+        if (df != INVALID_HANDLE_VALUE) { WriteFile(df, "outside", 7, &w, NULL); CloseHandle(df); }
+        CHECK(DeleteFileW(spl), "DeleteFileW(spl before dir swap) %lu", GetLastError());
+        if (RemoveDirectoryW(prn) && CreateSymbolicLinkW(prn, dst, SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2)) {
+            SetLastError(0xdeadbeef);
+            CHECK(!ScheduleJob(h, jid) && GetLastError() == ERROR_FILE_NOT_FOUND,
+                  "ScheduleJob(swapped PRINTERS dir symlink) err=%lu", GetLastError());
+            CHECK(GetFileAttributesW(dst_spl) != INVALID_FILE_ATTRIBUTES, "swapped PRINTERS symlink target untouched");
+            RemoveDirectoryW(prn);   /* the link */
+        } else CHECK(0, "PRINTERS dir swap symlink (%lu)", GetLastError());
+        DeleteFileW(dst_spl);
+    } else {
+        DeleteFileW(spl);
+    }
+    /* Mixed-case spool directory (Spool\PRINTERS): spool_dir_fd must walk actual on-disk casing */
+    WCHAR sysdir[MAX_PATH], spool_lo[MAX_PATH], spool_tmp[MAX_PATH], spool_mix[MAX_PATH];
+    GetSystemDirectoryW(sysdir, MAX_PATH);
+    swprintf(spool_lo, MAX_PATH, L"%ls\\spool", sysdir);
+    swprintf(spool_tmp, MAX_PATH, L"%ls\\spool_case_tmp_%lu", sysdir, GetCurrentProcessId());
+    swprintf(spool_mix, MAX_PATH, L"%ls\\Spool", sysdir);
+    if (MoveFileW(spool_lo, spool_tmp) && MoveFileW(spool_tmp, spool_mix)) {
+        CHECK(AddJobW(h, 1, jb, sizeof jb, &need), "AddJobW with mixed-case Spool dir %lu", GetLastError());
+        CHECK(GetFileAttributesW(aj->Path) != INVALID_FILE_ATTRIBUTES, "AddJobW mixed-case Spool file exists '%ls'", aj->Path);
+        DeleteFileW(aj->Path);
+        RemoveDirectoryW(prn);
+        MoveFileW(spool_mix, spool_tmp);
+        MoveFileW(spool_tmp, spool_lo);
+    } else CHECK(0, "rename spool -> Spool (%lu)", GetLastError());
     RemoveDirectoryW(dst);
     DeleteFileW(secret);
     ClosePrinter(h);
@@ -385,27 +421,55 @@ static const RPC_CLIENT_INTERFACE kSchRpcIf = {
     { { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } }, { 2, 0 } },
     NULL, 0, NULL, 0, NULL, 0
 };
+struct sched_race_res { HANDLE go; RPC_STATUS bind_st, ep_st, call_st; uint32_t ver, hr; };
+static DWORD WINAPI sched_demand_worker(void *p)
+{
+    struct sched_race_res *r = (struct sched_race_res *)p;
+    r->bind_st = r->ep_st = r->call_st = RPC_S_INVALID_BINDING;
+    r->ver = 0; r->hr = 1;
+    WaitForSingleObject(r->go, 5000);
+    unsigned char *sb = NULL; RPC_BINDING_HANDLE h = NULL;
+    r->bind_st = RpcStringBindingComposeA(NULL, (unsigned char *)"ncalrpc", NULL, NULL, NULL, &sb);
+    if (r->bind_st == RPC_S_OK) r->bind_st = RpcBindingFromStringBindingA(sb, &h);
+    if (sb) RpcStringFreeA(&sb);
+    if (r->bind_st != RPC_S_OK) return 0;
+    r->ep_st = RpcEpResolveBinding(h, (RPC_IF_HANDLE)&kSchRpcIf);
+    if (r->ep_st == RPC_S_OK) {
+        RPC_MESSAGE msg; memset(&msg, 0, sizeof msg);
+        msg.Handle = h; msg.DataRepresentation = 0x10; msg.ProcNum = 0; msg.RpcInterfaceInformation = (void *)&kSchRpcIf;
+        r->call_st = I_RpcGetBuffer(&msg);
+        if (r->call_st == RPC_S_OK) r->call_st = I_RpcSendReceive(&msg);
+        if (r->call_st == RPC_S_OK) {
+            if (msg.BufferLength >= 8) { memcpy(&r->ver, msg.Buffer, 4); memcpy(&r->hr, (BYTE *)msg.Buffer + 4, 4); }
+            I_RpcFreeBuffer(&msg);
+        }
+    }
+    RpcBindingFree(&h);
+    return 0;
+}
 static void test_schedule_rpc(void)
 {
-    unsigned char *sb = NULL; RPC_BINDING_HANDLE h = NULL;
-    RPC_STATUS st = RpcStringBindingComposeA(NULL, (unsigned char *)"ncalrpc", NULL, NULL, NULL, &sb);
-    if (st == RPC_S_OK) st = RpcBindingFromStringBindingA(sb, &h);
-    if (sb) RpcStringFreeA(&sb);
-    CHECK(st == RPC_S_OK, "binding st=%ld", st);
-    if (st) return;
-    st = RpcEpResolveBinding(h, (RPC_IF_HANDLE)&kSchRpcIf);   /* starts Schedule: its endpoints are there when this returns */
-    CHECK(st == RPC_S_OK, "RpcEpResolveBinding(SchRpc) st=%ld", st);
-    RPC_MESSAGE msg; memset(&msg, 0, sizeof msg);
-    msg.Handle = h; msg.DataRepresentation = 0x10; msg.ProcNum = 0; msg.RpcInterfaceInformation = (void *)&kSchRpcIf;
-    st = I_RpcGetBuffer(&msg);
-    if (st == RPC_S_OK) st = I_RpcSendReceive(&msg);
-    uint32_t ver = 0, hr = 1;
-    if (st == RPC_S_OK) {
-        if (msg.BufferLength >= 8) { memcpy(&ver, msg.Buffer, 4); memcpy(&hr, (BYTE *)msg.Buffer + 4, 4); }
-        I_RpcFreeBuffer(&msg);
+    /* Concurrent demand-start: 4 threads resolve & call SchRpcHighestVersion at once while Schedule is cold */
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    struct sched_race_res res[4];
+    HANDLE th[4] = { 0 };
+    for (int i = 0; i < 4; i++) {
+        memset(&res[i], 0, sizeof res[i]);
+        res[i].go = go;
+        th[i] = CreateThread(NULL, 0, sched_demand_worker, &res[i], 0, NULL);
+        CHECK(th[i] != NULL, "CreateThread(sched_demand_worker %d)", i);
     }
-    CHECK(st == RPC_S_OK && hr == 0 && ver == 0x00010006u, "SchRpcHighestVersion right after the start st=%ld hr=%#x ver=%#x", st, hr, ver);
-    RpcBindingFree(&h);
+    Sleep(20);
+    SetEvent(go);
+    WaitForMultipleObjects(4, th, TRUE, 30000);
+    for (int i = 0; i < 4; i++) {
+        if (th[i]) CloseHandle(th[i]);
+        CHECK(res[i].bind_st == RPC_S_OK, "worker %d binding st=%ld", i, res[i].bind_st);
+        CHECK(res[i].ep_st == RPC_S_OK, "worker %d RpcEpResolveBinding(SchRpc) st=%ld", i, res[i].ep_st);
+        CHECK(res[i].call_st == RPC_S_OK && res[i].hr == 0 && res[i].ver == 0x00010006u,
+              "worker %d SchRpcHighestVersion st=%ld hr=%#x ver=%#x", i, res[i].call_st, res[i].hr, res[i].ver);
+    }
+    CloseHandle(go);
 }
 
 int main(int argc, char **argv)

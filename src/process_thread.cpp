@@ -1165,7 +1165,7 @@ static void rundown_owned(tt_thread *t)
     tt_timer_rundown(t);
     tt_token_thread_exit(t);
 }
-static void rundown_terminated(tt_thread *t)
+void tt_process::rundown_terminated(tt_thread *t)
 {
     thread_teardown_subsys(t);
     ::tt_io_thread_exit(t);
@@ -1272,7 +1272,6 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     return TRUE;
 }
 extern void tt_xusb_thread_gone(uint64_t);
-extern void tt_io_thread_exit(tt_thread *);
 void tt_process::thread_teardown_subsys(tt_thread *t)
 {
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
@@ -1290,7 +1289,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
         while (st != START_RUNNING && !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
     }
-    bool killed_running = false, teardown_io = false;
+    bool killed_running = false, teardown = false;
     if (killed) {
         /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
          * close and drain its APC queues before signalling the handle so waiters see reserve objects released */
@@ -1310,14 +1309,11 @@ static void terminate_thread(tt_thread *t, DWORD code)
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;
-            if (!tt_thread_terminated_at_exit(t, code)) {
-                thread_teardown_subsys(t);
-                teardown_io = true;
-            }
+            teardown = !tt_thread_terminated_at_exit(t, code);
         }
     }
     pthread_mutex_unlock(&suspend_lock);
-    if (teardown_io) { ::tt_io_thread_exit(t); rundown_owned(t); }
+    if (teardown) rundown_terminated(t);
     if (killed_running) tt_dbg_thread_teardown(t);
     if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }

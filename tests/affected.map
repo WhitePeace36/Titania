@@ -7650,6 +7650,8 @@ src/winspool.cpp               ^hunt6_opus_p0_1439\b
 src/shlwapi.cpp                ^hunt6_opus_p0_1439\b
 src/crypt_asn1.cpp             ^hunt6_opus_p0_1439\b
 src/process_thread.cpp         ^hunt6_opus_p0_1439\b
+src/process_suspend.cpp        ^hunt6_opus_p0_1439\b
+src/process_internal.h         ^hunt6_opus_p0_1439\b
 src/nls.cpp                    ^hunt6_opus_p0_1439\b
 src/rtl.cpp                    ^hunt6_opus_p0_1439\b
 src/msvcrt.cpp                 ^hunt6_opus_p0_1439\b

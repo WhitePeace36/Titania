@@ -178,6 +178,7 @@ struct Watch { std::string path, xml; Node *task; std::vector<time_t> next, dela
 struct Pending { std::string path; time_t due; bool timed; };   /* due: mono_s(); timed: a time trigger's RandomDelay */
 
 int listen_fd = -1;
+int start_lock_fd = -1;
 volatile bool stop_requested;
 std::vector<Inst *> running;
 std::vector<std::pair<std::string, std::vector<std::string>>> queued;
@@ -1757,18 +1758,20 @@ void sched_rpc_stop()
 WINAPI void service_main(DWORD argc, WCHAR **argv)
 {
     status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
-    set_status(4 /* RUNNING */, 0);
     sched_rpc_start();
-    /* the engine socket answers (engine_running) only now: a tt_sched_ensure_rpc caller finds the RPC endpoints
-     * registered (bug: it raced them to EPT_S_NOT_REGISTERED) */
+    /* the engine socket answers (engine_running), status turns RUNNING, and start_lock drops only now: a
+     * tt_sched_ensure_rpc or concurrent demand-start caller always finds the RPC endpoints registered */
     if (listen(listen_fd, 16)) {
         close(listen_fd);
         listen_fd = -1;
         { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }
         sched_rpc_stop();
+        if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }
         set_status(1 /* STOPPED */, 0);
         return;
     }
+    set_status(4 /* RUNNING */, 0);
+    if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }
     bool logon = false;
     for (DWORD i = 1; i < argc; i++) if (u8(argv[i]) == "logon") logon = true;
     /* records of an earlier instance: those runs are over */
@@ -1868,13 +1871,15 @@ int tt_svchost_main(void)
         if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
         return 1;
     }
-    if (start_lock >= 0) close(start_lock);   /* it serves: starters waiting for the lock find it */
+    start_lock_fd = start_lock;   /* closed in service_main once RPC endpoints + listen_fd are serving */
     /* a service has no console: its tasks do not write into the terminal of whoever started it */
     int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
     if (nul > 2) close(nul);
     struct { const WCHAR *name; void *proc; } table[2] = { { (const WCHAR *)u"Schedule", (void *)service_main }, { nullptr, nullptr } };
-    return fn<BOOL (WINAPI *)(void *)>("advapi32", "StartServiceCtrlDispatcherW")(table) ? 0 : 1;
+    BOOL ok = fn<BOOL (WINAPI *)(void *)>("advapi32", "StartServiceCtrlDispatcherW")(table);
+    if (start_lock_fd >= 0) { close(start_lock_fd); start_lock_fd = -1; }
+    return ok ? 0 : 1;
 }
 
 /* Process start (src/process.cpp, on the main thread before the entry point): a session begins when the scheduler has

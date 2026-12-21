@@ -1465,19 +1465,30 @@ static WINAPI BOOL tt_AbortPrinter(HANDLE hp)
     return TRUE;
 }
 
-/* drive_c/windows/system32/spool/PRINTERS, opened component by component without following a symlink (a link the
- * program planted would put the spool file, or ScheduleJob's read, outside the prefix); -1 with errno */
-static int spool_dir_fd(void)
+/* dir under drive_c, opened component by component without following a symlink (a link the program planted would
+ * put the spool file, or ScheduleJob's read/unlink, outside the prefix); walks dir's actual case from tt_prefix_path */
+static int spool_dir_fd(const char *dir, bool create)
 {
     char root[4096];
     if (!*tt_prefix_path(root, sizeof root, nullptr, "drive_c")) { errno = ENOENT; return -1; }
+    size_t rlen = strlen(root);
+    if (!dir || strncmp(dir, root, rlen) != 0 || dir[rlen] != '/') { errno = ENOENT; return -1; }
     int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    for (const char *c : { "windows", "system32", "spool", "PRINTERS" }) {
-        if (fd < 0) return -1;
-        mkdirat(fd, c, 0755);   /* either may exist */
-        int sub = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    const char *p = dir + rlen + 1;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        std::string comp = slash ? std::string(p, (size_t)(slash - p)) : std::string(p);
+        if (comp.empty() || comp == "." || comp == "..") { close(fd); errno = EINVAL; return -1; }
+        if (create) mkdirat(fd, comp.c_str(), 0755);   /* may already exist */
+        int sub = openat(fd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         int e = errno; close(fd); errno = e;
         fd = sub;
+        if (fd < 0) return -1;
+        if (!slash) break;
+        p = slash + 1;
     }
     return fd;
 }
@@ -1495,23 +1506,24 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
      * exempt from WOW64 redirection), never in the host's $TMPDIR: that path named host directories to the program */
     char dir[4096];
     if (!*tt_prefix_path(dir, sizeof dir, nullptr, "drive_c/windows/system32/spool/PRINTERS")) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    int dfd = spool_dir_fd();
+    int dfd = spool_dir_fd(dir, true);
     if (dfd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
     /* the name made in the opened directory itself (/proc/self/fd: no path component is looked up again) */
     std::string tmpl = "/proc/self/fd/" + std::to_string(dfd) + "/XXXXXX.SPL";
     int fd = mkostemps(&tmpl[0], 4, O_CLOEXEC);
     int e = errno;
-    close(dfd);
-    if (fd < 0) { tt_set_last_error(errno_error(e)); return FALSE; }
+    if (fd < 0) { close(dfd); tt_set_last_error(errno_error(e)); return FALSE; }
     close(fd);
-    std::string spl = std::string(dir) + tmpl.substr(tmpl.rfind('/'));
+    std::string base = tmpl.substr(tmpl.rfind('/') + 1);
+    std::string spl = std::string(dir) + "/" + base;
     char *win = tt_unix_to_win(spl.c_str());
     tt_wstr wp = from_u8(win ? win : ""); free(win);
     packer pk(buf, cb, sizeof(addjob_info_1), wide);
     addjob_info_1 i = {};
     i.Path = pk.str(wp);
     *needed = (DWORD)pk.need;
-    if (!pk.fits()) { unlink(spl.c_str()); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!pk.fits()) { unlinkat(dfd, base.c_str(), 0); close(dfd); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    close(dfd);
     i.JobId = (DWORD)next_job_id();
     memcpy(buf, &i, sizeof(i));
     h->added_jobs.push_back({ (int)i.JobId, spl });
@@ -1542,13 +1554,18 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
         std::string spl = h->added_jobs[i].path;
         h->added_jobs.erase(h->added_jobs.begin() + i);
         tt_ext_job_remove(id);
-        /* a regular file of bounded size only: a FIFO would hang the read, a device (Z:\dev\zero) never end, a
-         * symlink the program put in its place read a host file into the job */
-        int in = open(spl.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-        if (in < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        /* open directory and file with O_NOFOLLOW at every component: a swapped PRINTERS dir or .SPL symlink
+         * cannot escape the prefix, a FIFO cannot hang, and a device (Z:\dev\zero) cannot OOM/loop */
+        size_t slash = spl.rfind('/');
+        std::string sdir = slash != std::string::npos ? spl.substr(0, slash) : std::string();
+        std::string base = slash != std::string::npos ? spl.substr(slash + 1) : std::string();
+        int dfd = spool_dir_fd(sdir.c_str(), false);
+        if (dfd < 0 || base.empty()) { if (dfd >= 0) close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        int in = openat(dfd, base.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        if (in < 0) { close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
         struct stat st;
         if (fstat(in, &st) || !S_ISREG(st.st_mode) || st.st_size > ((off_t)1 << 31)) {
-            close(in); unlink(spl.c_str()); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE;
+            close(in); unlinkat(dfd, base.c_str(), 0); close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE;
         }
         tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, nullptr, nullptr, true);
         bool ok = j != nullptr;
@@ -1560,7 +1577,7 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
             left -= n;
             ok = tt_print_job_write(j, b.data(), (size_t)n);
         }
-        close(in); unlink(spl.c_str());
+        close(in); unlinkat(dfd, base.c_str(), 0); close(dfd);
         if (!j) return FALSE;
         if (!ok) { DWORD e = tt_get_last_error(); tt_print_job_abort(j); tt_set_last_error(e); return FALSE; }
         return tt_print_job_end(j);

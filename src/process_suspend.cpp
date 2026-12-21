@@ -1433,9 +1433,8 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_thread *t = tt_current();
     extern void tt_thread_teardown(tt_thread *t);
     tt_thread_teardown(t);
-    thread_teardown_subsys(t);
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-    { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
+    rundown_terminated(t);
     tt_apc_drain_free(t);
     for (;;) {
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
