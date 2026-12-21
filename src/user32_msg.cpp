@@ -314,7 +314,8 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
     if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
-    if ((!win->thread || win->thread == me) && !(broadcast && kind == SENT_CALLBACK)) {
+    bool force_queue = (kind == SENT_CALLBACK && !cb && data == 1);
+    if ((!win->thread || win->thread == me) && !(broadcast && kind == SENT_CALLBACK) && !force_queue) {
         LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
         if (cb) cb(h, m, data, r);
         return TRUE;
@@ -686,6 +687,10 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
  * quit flag, hardware input, WM_PAINT, WM_TIMER (sent messages are handled before any of them).
  * qsmask (PeekMessage's PM_QS_* high word, 0: all) picks the classes; Titania's internal messages
  * pass any filter. Looking clears the "changed" bits of the classes looked for (GetQueueStatus). */
+/* Win11 keeps QS_POSTMESSAGE in GetQueueStatus's present word immediately after PeekMessage removes WM_QUIT
+ * until the next PeekMessage finds no posted/quit message (user32:msg:14493). */
+static __thread bool quit_qs_sticky;
+
 static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src)
 {
     if (hw) *hw = false;
@@ -713,8 +718,10 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
      * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
      * wakeup is lost. */
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE))
+        !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE)) {
+        if (mask & QS_POSTMESSAGE_) quit_qs_sticky = false;
         goto paint;
+    }
     msgq_lock(q);
     /* an input-ordered internal message passes any filter, but never a key the filter left in the
      * queue before it (bug: PeekMessage(WM_MOUSEFIRST..WM_MOUSELAST) skipped a queued key and ran the
@@ -751,11 +758,15 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
         }
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
-            if (remove) __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
+            if (remove) {
+                __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
+                quit_qs_sticky = true;
+            }
             msgq_unlock(q);
             return true;
         }
     }
+    if (mask & QS_POSTMESSAGE_) quit_qs_sticky = false;
     msgq_unlock(q);
 paint:
     /* WM_PAINT for invalid windows of this thread (per-queue dirty list: O(1) per paint, parent-before-child).
@@ -971,7 +982,7 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
         if (key_class(q->qs[i], q->ring[i].message)) key_before = true;
         b |= r;
     }
-    if (q->quit) b |= QS_POSTED_;
+    if (q->quit || (quit_qs_sticky && q == my_queue())) b |= QS_POSTED_;
     if (q->sent) b |= QS_SENDMESSAGE_;
     if (q->timer_store && !q->timer_store->heap.empty()) {
         uint64_t now = now_100ns();
@@ -1393,6 +1404,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
             !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+            !quit_qs_sticky &&
             !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) {
             uint64_t now100 = tt_qpc_fast_100ns();
             if (due == ~0ull || now100 < due) {
@@ -1589,6 +1601,7 @@ static WINAPI TT_NOSP DWORD tt_GetQueueStatus(UINT f)
         __atomic_store_n(&q->last_pump_100ns, now, __ATOMIC_RELEASE);
         if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+            !quit_qs_sticky &&
             !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) &&
             (__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & f) == 0) {

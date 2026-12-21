@@ -134,15 +134,39 @@ __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window 
     return (value_char_msg(m) && !(m == 0x00CC && w && !w->unicode && (!w->cls || !w->cls->dual))) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ ||
            (w && w->cls ? (w->cls->dual ? w->unicode : (w->cls->system ? w->cls->unicode : (unicode || w->cls->unicode))) : unicode);
 }
+static unsigned kbd_char_cp(void)
+{
+    typedef HANDLE (WINAPI *gkl_t)(DWORD);
+    typedef int (WINAPI *gli_t)(DWORD, DWORD, WCHAR *, int);
+    static void *s_gkl, *s_gli;
+    auto gkl = (gkl_t)tt_cached_builtin(&s_gkl, "user32", "GetKeyboardLayout");
+    if (!gkl) return tt_acp;
+    WORD lang = (WORD)(uintptr_t)gkl(0);
+    if (!lang) return tt_acp;
+    static __thread WORD cached_lang;
+    static __thread unsigned cached_cp;
+    if (lang == cached_lang && cached_cp) return cached_cp;
+    auto gli = (gli_t)tt_cached_builtin(&s_gli, "kernel32", "GetLocaleInfoW");
+    DWORD cp = 0;
+    if (gli && gli((DWORD)lang, 0x20001004u /* LOCALE_RETURN_NUMBER | LOCALE_IDEFAULTANSICODEPAGE */, (WCHAR *)&cp, 2) > 0 && cp) {
+        cached_lang = lang;
+        cached_cp = (unsigned)cp;
+        return cached_cp;
+    }
+    return tt_acp;
+}
 static WCHAR acp_char(const char *b, int n)
 {
     WCHAR c[2] = { 0, 0 };
-    return tt_acp_to_utf16(b, n, c, 2) >= 1 ? c[0] : 0;
+    unsigned cp = kbd_char_cp();
+    int r = (cp == tt_acp) ? tt_acp_to_utf16(b, n, c, 2) : tt_mb_to_utf16(cp, b, n, c, 2);
+    return r >= 1 ? c[0] : 0;
 }
 int tt_user32::char_acp(WCHAR c, unsigned char out[2])   /* 1 or 2 bytes */
 {
     char b[8];
-    int n = tt_utf16_to_acp(&c, 1, b, (int)sizeof b);
+    unsigned cp = kbd_char_cp();
+    int n = (cp == tt_acp) ? tt_utf16_to_acp(&c, 1, b, (int)sizeof b) : tt_utf16_to_mb(cp, &c, 1, b, (int)sizeof b);
     if (n <= 0) { out[0] = '?'; return 1; }
     out[0] = (unsigned char)b[0]; out[1] = n > 1 ? (unsigned char)b[1] : 0;
     return n > 1 ? 2 : 1;
@@ -238,7 +262,15 @@ int tt_user32::a2w_cut(const char *s, int n, WCHAR *out, int cap)
 void *tt_user32::xl_str(const void *s, bool to_uni)
 {
     if ((uintptr_t)s < 0x10000) return nullptr;
-    if (to_uni) return tt_acp2w((const char *)s, -1);   /* no 0xFF form here: 1251's 0xFF is a letter (Wine: the same) */
+    if (to_uni) {
+        const unsigned char *a = (const unsigned char *)s;
+        if (tt_mem_readable(a, 3) && a[0] == 0xFF) {
+            WCHAR *w = (WCHAR *)calloc(3, sizeof(WCHAR));
+            if (w) { w[0] = 0xFFFF; w[1] = (WCHAR)((unsigned)a[1] | ((unsigned)a[2] << 8)); }
+            return w;
+        }
+        return tt_acp2w((const char *)s, -1);
+    }
     const WCHAR *w = (const WCHAR *)s;
     if (w[0] == 0xFFFF) { char *a = (char *)calloc(4, 1); if (a) { a[0] = (char)0xFF; a[1] = (char)w[1]; a[2] = (char)(w[1] >> 8); } return a; }
     return tt_w2acp(w, -1);

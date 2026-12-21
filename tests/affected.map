@@ -7928,3 +7928,12 @@ src/seh.cpp                    ^(seh|seh_parity_577|seh_noaccess_unwind_509|priv
 src/seh32.cpp                  ^(seh32|seh_parity_577|seh_noaccess_unwind_509|privinsn_570|hostfault|test_wave_ag_ntdll_seh_1439)\b
 src/seh_asm.S                  ^(seh|seh32|seh_parity_577|seh_noaccess_unwind_509|privinsn_570|hostfault|cxxeh64|test_wave_ag_ntdll_seh_1439)\b
 tests/test_wave_ag_ntdll_seh_1439.c ^test_wave_ag_ntdll_seh_1439\b
+src/dialog.cpp                 ^test_wave_ad_u32_win_msg_1439\b
+src/stdctrls.cpp               ^test_wave_ad_u32_win_msg_1439\b
+src/user32.cpp                 ^test_wave_ad_u32_win_msg_1439\b
+src/user32_events.cpp          ^test_wave_ad_u32_win_msg_1439\b
+src/user32_geom.cpp            ^test_wave_ad_u32_win_msg_1439\b
+src/user32_msg.cpp             ^test_wave_ad_u32_win_msg_1439\b
+src/user32_window.cpp          ^test_wave_ad_u32_win_msg_1439\b
+src/user32_xlate.cpp           ^test_wave_ad_u32_win_msg_1439\b
+tests/test_wave_ad_u32_win_msg_1439.c ^test_wave_ad_u32_win_msg_1439\b

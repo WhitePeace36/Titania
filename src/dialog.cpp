@@ -411,11 +411,20 @@ void focus_control(HWND dlg, HWND ctl)
     if (!ctl) return;
     HWND old_focus = get_focus();
     UINT tcode = dlgcode(ctl, nullptr);
-    if (old_focus && old_focus != ctl && is_child(dlg, old_focus) && (dlgcode(old_focus, nullptr) & DLGC_DEFPUSHBUTTON))
+    if (tcode & DLGC_HASSETSEL) send(ctl, 0x00B1 /* EM_SETSEL */, 0, 0x7fffffff);
+    set_focus(ctl);
+    if (!is_window(dlg) || !is_window(ctl)) return;
+    tcode = dlgcode(ctl, nullptr);
+    if (old_focus && old_focus != ctl && is_child(dlg, old_focus) && (style_of(old_focus) & 0xF) == 1 /* BS_DEFPUSHBUTTON */ &&
+        (dlgcode(old_focus, nullptr) & DLGC_DEFPUSHBUTTON))
         send(old_focus, 0x00F4 /* BM_SETSTYLE */, 0 /* BS_PUSHBUTTON */, TRUE);
-    dlg_ref dr = info(dlg);
-    dialog *d = dr.get();
-    UINT def_id = (d && d->defid) ? d->defid : find_default(dlg);
+    DWORD def = (DWORD)send(dlg, DM_GETDEFID, 0, 0);
+    UINT def_id = (HIWORD_(def) == DC_HASDEFID) ? LOWORD_(def) : 0;
+    if (!def_id) {
+        dlg_ref dr = info(dlg);
+        dialog *d = dr.get();
+        def_id = (d && d->defid) ? d->defid : 0;
+    }
     HWND def_btn = def_id ? dlg_item(dlg, (int)def_id) : nullptr;
     if (tcode & (DLGC_UNDEFPUSHBUTTON | DLGC_DEFPUSHBUTTON)) {
         if (def_btn && def_btn != ctl && (dlgcode(def_btn, nullptr) & DLGC_DEFPUSHBUTTON))
@@ -426,8 +435,6 @@ void focus_control(HWND dlg, HWND ctl)
         if (def_btn && (dlgcode(def_btn, nullptr) & DLGC_UNDEFPUSHBUTTON))
             send(def_btn, 0x00F4, 1 /* BS_DEFPUSHBUTTON */, TRUE);
     }
-    if (tcode & DLGC_HASSETSEL) send(ctl, 0x00B1 /* EM_SETSEL */, 0, 0x7fffffff);
-    set_focus(ctl);
 }
 UINT find_default(HWND dlg)
 {
@@ -681,7 +688,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     } else {
         set_long(h, DWLP_DLGPROC, (LONG_PTR)tt_image_proc((const void *)proc));
     }
-    if (d->font) {
+    if (d->font && proc) {
         send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
         if (d->dead || !is_window(h)) return bail();
     }
@@ -726,18 +733,21 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     if (!d->defid) d->defid = IDOK;
 
     /* WM_INITDIALOG: wParam is the control that would get the focus; TRUE asks the system to focus it */
-    HWND first = next_tab(h, nullptr, false);
-    if (!first) first = first_child_control(h);
-    if (send(h, WM_INITDIALOG_, (WPARAM)first, param) && !d->dead && is_window(h)) {
-        if (!(t.style & DS_CONTROL) || show) {
-            HWND f = next_tab(h, nullptr, false);
-            if (!f) f = first_child_control(h);
-            if (f && is_window(f)) focus_control(h, f);
+    if (proc) {
+        HWND first = next_tab(h, nullptr, false);
+        if (!first) first = first_child_control(h);
+        if (send(h, WM_INITDIALOG_, (WPARAM)first, param) && !d->dead && is_window(h)) {
+            if (!(t.style & DS_CONTROL) || show) {
+                HWND f = next_tab(h, nullptr, false);
+                if (!f) f = first_child_control(h);
+                if (f && is_window(f)) focus_control(h, f);
+                else if (!(t.style & WS_CHILD_)) set_focus(h);
+            }
+        } else if (!d->dead && is_window(h)) {
+            /* FALSE: the procedure set the focus itself; it is the control activation restores */
+            HWND f = get_focus();
+            if (f && is_child(h, f)) d->focus = f;
         }
-    } else if (!d->dead && is_window(h)) {
-        /* FALSE: the procedure set the focus itself; it is the control activation restores */
-        HWND f = get_focus();
-        if (f && is_child(h, f)) d->focus = f;
     }
     if (d->dead || !is_window(h)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
@@ -976,8 +986,10 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
             if (code & DLGC_WANTARROWS) break;
             HWND n = next_group(dlg, focus, m->wParam == 0x25 || m->wParam == 0x26);
             if (n && n != focus) {
+                UINT ncode = dlgcode(n, m);
                 focus_control(dlg, n);
-                if ((dlgcode(n, m) & DLGC_RADIOBUTTON) && (style_of(n) & 0xF) == 9 /* BS_AUTORADIOBUTTON */) send(n, 0x00F5 /* BM_CLICK */, 0, 0);
+                if ((ncode & DLGC_RADIOBUTTON) && (style_of(n) & 0xF) == 9 /* BS_AUTORADIOBUTTON */ && !send(n, 0x00F0 /* BM_GETCHECK */, 0, 0))
+                    send(n, 0x00F5 /* BM_CLICK */, 1, 0);
             }
             return TRUE;
         }

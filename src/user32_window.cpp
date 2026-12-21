@@ -975,6 +975,7 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
         if (f & RDW_NOERASE_) w->erase_pending = false;
         upd_sub(w, rgn);
+        if (!upd_has_client_dirty(w)) { w->ncpaint_dirty = false; upd_changed(w); }
     } else {
         if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
         if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
@@ -997,6 +998,9 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
             }
             pixman_region32_fini(&k);
         }
+    } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
+        for (tt_window *c : visible_children(w))
+            redraw_rgn(c, nullptr, f, depth + 1);
     }
     pixman_region32_fini(&win); pixman_region32_fini(&cl);
 }
@@ -1071,14 +1075,12 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect)
     /* 2. Clip w's existing update region to new visible bounds and map it to parent & children. */
     clip_update_locked(w);
     if (w->update && pixman_region32_not_empty(w->update)) {
-        if (!(p->style & 0x02000000u /* WS_CLIPCHILDREN */)) {
-            pixman_region32_t pu;
-            pixman_region32_init(&pu);
-            pixman_region32_copy(&pu, w->update);
-            pixman_region32_translate(&pu, w->rect.left + w->client.left, w->rect.top + w->client.top);
-            upd_add(p, &pu, w->erase_pending);
-            pixman_region32_fini(&pu);
-        }
+        pixman_region32_t pu;
+        pixman_region32_init(&pu);
+        pixman_region32_copy(&pu, w->update);
+        pixman_region32_translate(&pu, w->rect.left + w->client.left, w->rect.top + w->client.top);
+        upd_add(p, &pu, w->erase_pending);
+        pixman_region32_fini(&pu);
         for (tt_window *c : visible_children(w)) {
             pixman_region32_t cu;
             pixman_region32_init(&cu);
@@ -1785,6 +1787,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
                 tt_dcomp_window_changed();
                 embed_sync(w); tt_xembed_relayout();
+                if (!show && __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
+                    if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
+                }
             }
             return was ? 0x18 : FALSE;
         }
@@ -2322,7 +2327,22 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
             foreign_children(h, kids);
             return kids.empty() ? NULL : kids[0].hwnd;
         }
-        case 0: case 1: case 2: case 3: case 6: return NULL;
+        case 0: case 1: case 2: case 3: {
+            if (!xi.parent) return NULL;
+            std::vector<xm_win> kids;
+            foreign_children((HWND)(uintptr_t)xi.parent, kids);
+            if (kids.empty()) return NULL;
+            if (cmd == 0) return kids.front().hwnd;
+            if (cmd == 1) return kids.back().hwnd;
+            for (size_t i = 0; i < kids.size(); i++) {
+                if (kids[i].hwnd == h) {
+                    if (cmd == 2) return (i + 1 < kids.size()) ? kids[i + 1].hwnd : NULL;
+                    return (i > 0) ? kids[i - 1].hwnd : NULL;
+                }
+            }
+            return NULL;
+        }
+        case 6: return NULL;
         default: tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
         }
     }
@@ -2347,6 +2367,11 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
     default: pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     pthread_mutex_unlock(&win_lock);
+    if (!r && cmd == 5) {
+        std::vector<xm_win> kids;
+        foreign_children(h, kids);
+        if (!kids.empty()) return kids[0].hwnd;
+    }
     return r ? r->hwnd : NULL;
 }
 static WINAPI HWND tt_GetTopWindow(HWND h)
@@ -2370,6 +2395,11 @@ static WINAPI HWND tt_GetTopWindow(HWND h)
     pthread_mutex_lock(&win_lock);
     tt_window *r = sibling_edge(h, true, false);
     pthread_mutex_unlock(&win_lock);
+    if (!r && h) {
+        std::vector<xm_win> kids;
+        foreign_children(h, kids);
+        if (!kids.empty()) return kids[0].hwnd;
+    }
     return r ? r->hwnd : NULL;
 }
 /* SetWindowPos z-order: HWND_TOP/TOPMOST above all siblings, HWND_BOTTOM below, else just below 'after'.
@@ -2588,6 +2618,11 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
                 if (tt_window *lt = lowest_topmost_locked(root)) insert_below_locked(root, lt);
                 else place_top(root);
                 if (!no_owner_zorder) place_owned_above_locked(root, owned_notified);
+                if (root != w) {
+                    if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
+                    else place_top(w);
+                    if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
+                }
             }
         } else {
             place_top(w);

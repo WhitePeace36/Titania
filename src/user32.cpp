@@ -1469,7 +1469,7 @@ void tt_user32::nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r)
     if ((style & WS_VSCROLL) && r->right - r->left >= 17) {
         if (ex & 0x4000 /* WS_EX_LEFTSCROLLBAR */) r->left += 17; else r->right -= 17;
     }
-    if ((style & WS_HSCROLL) && r->bottom - r->top >= 17) r->bottom -= 17;
+    if ((style & WS_HSCROLL) && r->bottom - r->top > 17) r->bottom -= 17;
     if (r->right < r->left) r->right = r->left;
     if (r->bottom < r->top) r->bottom = r->top;
 }
@@ -1498,7 +1498,7 @@ void tt_nc_layout(tt_window *w, tt_nc_parts *p)
     }
     bool vs = (w->style & WS_VSCROLL) && r.right - r.left >= 17, left = (w->exstyle & 0x4000) != 0;   /* WS_EX_LEFTSCROLLBAR */
     if (vs) { if (left) { p->vscroll = (RECT){ r.left, r.top, r.left + 17, r.bottom }; r.left += 17; } else { p->vscroll = (RECT){ r.right - 17, r.top, r.right, r.bottom }; r.right -= 17; } }
-    if ((w->style & WS_HSCROLL) && r.bottom - r.top >= 17) {
+    if ((w->style & WS_HSCROLL) && r.bottom - r.top > 17) {
         p->hscroll = (RECT){ r.left, r.bottom - 17, r.right, r.bottom };
         r.bottom -= 17;
         if (vs) { p->vscroll.bottom = r.bottom; p->sizebox = (RECT){ p->vscroll.left, r.bottom, p->vscroll.right, r.bottom + 17 }; }

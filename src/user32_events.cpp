@@ -134,44 +134,93 @@ void tt_user_on_grab_end(tt_window *w)
     }
     if (w->thread) tt_thread_wake_msg(w->thread);
 }
-static void move_size_loop(HWND h, int wmsz)
+static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
 {
     static const int edge_of_wmsz[9] = { 0, 4, 8, 1, 5, 9, 2, 6, 10 };   /* WMSZ_* -> xdg_toplevel resize edge */
     tt_window *w = tt_window_get(h);
     tt_window *top = top_window(w);
-    if (!top || top != w || !top->wl || (wmsz && !(w->style & 0x00040000 /* WS_THICKFRAME */))) return;
+    bool is_resize = (wmsz >= 1 && wmsz <= 8);
+    if (!top || top != w || (is_resize && !(w->style & 0x00040000 /* WS_THICKFRAME */))) return;
     if (w->maximized || w->fullscreen) return;
     if (hooked(WH_CBT_)) {
         RECT r = w->rect;   /* (what a hook changes of it has no effect: the compositor places the window) */
-        if (call_hooks(WH_CBT_, HCBT_MOVESIZE_, (WPARAM)h, (LPARAM)&r) || w->destroyed) return;
+        if (call_hooks(WH_CBT_, HCBT_MOVESIZE_, (WPARAM)h, (LPARAM)&r)) return;
+        w = tt_window_get(h);
+        top = top_window(w);
+        if (!top || top != w || w->destroyed) return;
     }
-    if (!tt_wl_begin_grab(top->wl, wmsz >= 1 && wmsz <= 8 ? edge_of_wmsz[wmsz] : 0)) return;
+    bool wl_grab = top->wl && tt_wl_begin_grab(top->wl, is_resize ? edge_of_wmsz[wmsz] : 0);
+    if (!wl_grab && top->wl && wmsz != 9) return;
+    RECT orig = w->rect;
+    POINT anchor = start_lp ? (POINT){ (short)LOWORD_(start_lp), (short)HIWORD_(start_lp) } : cursor_pos_get();
     send_message(h, 0x0231 /* WM_ENTERSIZEMOVE */, 0, 0);
+    if (!tt_window_get(h)) return;
     set_capture(h);
     tt_thread *me = tt_ensure_thread();
     bool quit = false; int quit_code = 0;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
-    while (tt_wl_grab_active(top->wl) && tt_window_get(h)) {
-        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-        MSG m;
-        if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-            if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
-            if (tt_msg_filter(&m, 4 /* MSGF_SIZE */)) continue;
-            if ((m.message >= WM_MOUSEMOVE && m.message <= 0x020E) || (m.message >= 0x00A0 && m.message <= 0x00AD)) continue;   /* the compositor's drag */
-            tt_TranslateMessage(&m);
-            tt_DispatchMessageW(&m);
-            continue;
+    if (wl_grab) {
+        while (tt_wl_grab_active(top->wl) && tt_window_get(h)) {
+            uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+            MSG m;
+            if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
+                if (tt_msg_filter(&m, 4 /* MSGF_SIZE */)) continue;
+                if ((m.message >= WM_MOUSEMOVE && m.message <= 0x020E) || (m.message >= 0x00A0 && m.message <= 0x00AD)) continue;   /* the compositor's drag */
+                tt_TranslateMessage(&m);
+                tt_DispatchMessageW(&m);
+                continue;
+            }
+            if (!tt_wl_grab_active(top->wl)) break;
+            struct timespec ts = { 0, 100000000 };
+            __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (tt_wl_grab_active(top->wl) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                tt_futex_wait(&me->wake_seq, seq, &ts);
+            __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         }
-        if (!tt_wl_grab_active(top->wl)) break;
-        struct timespec ts = { 0, 100000000 };
-        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-        if (tt_wl_grab_active(top->wl) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
-            tt_futex_wait(&me->wake_seq, seq, &ts);
-        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+    } else {
+        while (tt_window_get(h) && __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE) == h) {
+            uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+            MSG m;
+            if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
+                if (tt_msg_filter(&m, 4 /* MSGF_SIZE */)) continue;
+                if (m.message == WM_LBUTTONUP || (m.message == WM_KEYDOWN && m.wParam == 0x0D /* VK_RETURN */)) break;
+                if (m.message == WM_KEYDOWN && m.wParam == 0x1B /* VK_ESCAPE */) {
+                    tt_SetWindowPos(h, NULL, orig.left, orig.top, orig.right - orig.left, orig.bottom - orig.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    break;
+                }
+                if (m.message == WM_MOUSEMOVE) {
+                    POINT pt = cursor_pos_get();
+                    LONG dx = pt.x - anchor.x, dy = pt.y - anchor.y;
+                    RECT nr = orig;
+                    if (!is_resize) {
+                        nr.left += dx; nr.right += dx; nr.top += dy; nr.bottom += dy;
+                    } else {
+                        if (wmsz == 1 || wmsz == 4 || wmsz == 7) nr.left += dx;
+                        if (wmsz == 2 || wmsz == 5 || wmsz == 8) nr.right += dx;
+                        if (wmsz == 3 || wmsz == 4 || wmsz == 5) nr.top += dy;
+                        if (wmsz == 6 || wmsz == 7 || wmsz == 8) nr.bottom += dy;
+                    }
+                    tt_SetWindowPos(h, NULL, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    continue;
+                }
+                tt_TranslateMessage(&m);
+                tt_DispatchMessageW(&m);
+                continue;
+            }
+            struct timespec ts = { 0, 100000000 };
+            __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE) == h && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                tt_futex_wait(&me->wake_seq, seq, &ts);
+            __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+        }
     }
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
-    tt_dinput_mouse_buttons_lost();
-    clear_mouse_buttons();
+    if (wl_grab) {
+        tt_dinput_mouse_buttons_lost();
+        clear_mouse_buttons();
+    }
     {
         HWND expected = h;
         if (__atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) && tt_window_get(h))
@@ -217,11 +266,11 @@ static constexpr bool def_wndproc_is_handled(UINT m)
     case WM_ACTIVATE: case 0x000B: case WM_SETTEXT: case WM_GETTEXT: case WM_GETTEXTLENGTH:
     case WM_PAINT: case WM_CLOSE: case 0x0011: case 0x0013: case WM_ERASEBKGND: case WM_SHOWWINDOW:
     case 0x0019: case 0x001F: case WM_SETCURSOR: case WM_MOUSEACTIVATE_: case 0x003D:
-    case WM_WINDOWPOSCHANGING: case WM_WINDOWPOSCHANGED: case 0x0055: case 0x007B:
+    case WM_WINDOWPOSCHANGING: case WM_WINDOWPOSCHANGED: case 0x004D: case 0x0055: case 0x007B:
     case 0x007F: case 0x0080: case WM_NCCREATE: case WM_NCCALCSIZE: case WM_NCHITTEST:
     case 0x0085: case WM_NCACTIVATE:
     case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A5: case 0x00A6: case 0x00AC:
-    case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_SYSCHAR:
+    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_SYSCHAR:
     case 0x010D: case 0x010E: case 0x010F: case WM_SYSCOMMAND:
     case 0x0132: case 0x0133: case 0x0134: case 0x0135: case 0x0136: case 0x0137: case 0x0138:
     case WM_RBUTTONUP: case 0x020C: case 0x0240: case 0x024B:
@@ -367,21 +416,31 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
             if (w && (w->style & WS_DISABLED)) return 0;
             if (lp != TT_SC_RESTORE_FOCUS || (w && w->minimized)) tt_ShowWindow(h, SW_RESTORE);
             return 0;
-        case 0xF010: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, 0); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
-        case 0xF000: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, (int)(wp & 0xF)); return 0;    /* SC_SIZE + WMSZ_* */
+        case 0xF010: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, 0, lp); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
+        case 0xF000: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, (int)(wp & 0xF), lp); return 0;    /* SC_SIZE + WMSZ_* */
         }
         tt_nc_syscommand(h, wp, lp);   /* SC_VSCROLL, SC_HSCROLL, SC_MOUSEMENU, SC_KEYMENU */
         return 0;
+    case WM_KEYDOWN:
+        if (wp == 0x70 /* VK_F1 */) tt_PostMessageW(h, 0x004D /* WM_KEYF1 */, 0, 0);
+        return 0;
+    case 0x004D: {   /* WM_KEYF1 */
+        struct HelpInfo { UINT cbSize; int iContextType, iCtrlId; HANDLE hItemHandle; DWORD_PTR dwContextId; POINT MousePos; };
+        static_assert(sizeof(HelpInfo) == (TT_64 ? 40 : 28), "HELPINFO ABI");
+        HelpInfo hi = { sizeof(HelpInfo), 1 /* HELPINFO_WINDOW */, w ? (int)(intptr_t)w->id : 0, h, 0, cursor_pos_get() };
+        send_message(h, 0x0053 /* WM_HELP */, 0, (LPARAM)&hi);
+        return 0;
+    }
     case WM_SYSKEYDOWN:
         if (wp == 0x73 /* VK_F4 */ && (lp & (1 << 29))) { tt_PostMessageW(h, WM_SYSCOMMAND, 0xF060, 0); return 0; }
+        if (wp == 0x79 /* VK_F10 */ && (tt_GetKeyState(0x10) & 0x8000)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
         tt_nc_key(h, m, wp, lp);
         return 0;
     case WM_SYSKEYUP: case WM_SYSCHAR:
-        if (m == WM_SYSKEYUP && wp == 0x79 /* VK_F10 */ && (tt_GetKeyState(0x10) & 0x8000)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
         tt_nc_key(h, m, wp, lp);   /* Alt, F10 and Alt+letter open the menu bar */
         return 0;
     case WM_KEYUP:   /* the context menu key */
-        if (wp == 0x5D /* VK_APPS */) send_message(h, 0x007B, (WPARAM)h, (LPARAM)-1);
+        if (wp == 0x5D /* VK_APPS */) tt_PostMessageW(h, 0x007B, (WPARAM)h, (LPARAM)-1);
         return 0;
     case WM_RBUTTONUP: {   /* a right click asks for the context menu, at the screen position */
         LONG ox = 0, oy = 0;

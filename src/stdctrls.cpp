@@ -209,8 +209,9 @@ void button_notify_click(HWND h, button *b)
     if (b->dead) return;
     if (b->v6) win_event(h, 0x8013 /* EVENT_OBJECT_INVOKED */);
     if (b->dead) return;
-    if (HWND p = parent_of(h))
-        send(p, 0x0111 /* WM_COMMAND */, (WPARAM)MAKELONG_(id_of(h), 0 /* BN_CLICKED */), (LPARAM)h);
+    HWND p = parent_of(h);
+    if (p || b->v6)
+        send(p ? p : h, 0x0111 /* WM_COMMAND */, (WPARAM)MAKELONG_(id_of(h), 0 /* BN_CLICKED */), (LPARAM)h);
 }
 void button_click(HWND h)
 {
@@ -274,7 +275,7 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
         DRAWITEMSTRUCT_ di = { 4 /* ODT_BUTTON */, id_of(h), 0, od_action,
                                (UINT)(((b->state & BST_PUSHED) ? 1 : 0) | ((b->state & BST_FOCUS) ? 0x10 : 0) | (dis ? 4 : 0)), h, p.dc, r, 0 };
         if (HWND par = parent_of(h)) send(par, WM_DRAWITEM_, id_of(h), (LPARAM)&di);
-    } else if (t == BS_USERBUTTON) {
+    } else if (t == BS_USERBUTTON && !b->v6) {
         HANDLE br = ctl_brush(h, p.dc, WM_CTLCOLORBTN_, COLOR_BTNFACE);
         if (b->dead) { if (!given) g.select(old); return; }
         g.fill(r, br);
@@ -411,11 +412,6 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return DLGC_BUTTON;
     case WM_NCHITTEST_: return t == BS_GROUPBOX ? HTTRANSPARENT : HTCLIENT;
     case WM_ERASEBKGND_:
-        if (t == BS_OWNERDRAW && wp) {
-            RECT r; client(h, &r);
-            HANDLE br = ctl_brush(h, (HDC)wp, WM_CTLCOLORBTN_, COLOR_BTNFACE);
-            if (!b->dead) gdi((HDC)wp).fill(r, br);
-        }
         return 1;
     case WM_PAINT_: button_paint(h, b, false, (HDC)wp); return 0;
     case 0x0318 /* WM_PRINTCLIENT */: if (wp) button_paint(h, b, false, (HDC)wp); return 0;
@@ -458,7 +454,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_KILLFOCUS_: {
         b->state &= ~BST_FOCUS;
-        if (b->key) { b->key = false; b->state &= ~BST_PUSHED; release_capture(); if (b->dead) return 0; }
+        if (b->mouse || b->key) { b->mouse = b->key = false; b->state &= ~BST_PUSHED; release_capture(); if (b->dead) return 0; }
         button_redraw(h, b, 4 /* ODA_FOCUS */);
         if (b->dead) return 0;
         if (style_of(h) & BS_NOTIFY) notify(h, 7 /* BN_KILLFOCUS */);
@@ -535,7 +531,10 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         UINT v = (UINT)wp, top = (t == BS_3STATE || t == BS_AUTO3STATE) ? 2u : 1u;
         if (v > top) v = top;
         if (is_radio(t)) {
-            if (tt_window *bw = tt_window_get(h)) bw->style = v ? (bw->style | WS_TABSTOP_) : (bw->style & ~WS_TABSTOP_);
+            DWORD s = style_of(h), ns = v ? (s | WS_TABSTOP_) : (s & ~WS_TABSTOP_);
+            if (b->v6) set_style(h, ns);
+            else if (tt_window *bw = tt_window_get(h)) bw->style = ns;
+            if (b->dead) return 0;
             b->style = (LONG)style_of(h);
         }
         if (b->dead) return 0;
@@ -551,9 +550,10 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00F3: {                                                                             /* BM_SETSTATE */
         if (wp) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED;
         bool vis = is_visible(h);
+        if (t == BS_USERBUTTON && b->v6) { notify(h, wp ? 2 /* BN_HILITE */ : 3 /* BN_UNHILITE */); if (b->dead) return 0; }
         button_redraw(h, b, 2 /* ODA_SELECT */);   /* (Windows: also when it did not change) */
         if (b->dead) return 0;
-        if (t == BS_USERBUTTON && !vis) { notify(h, wp ? 2 /* BN_HILITE */ : 3 /* BN_UNHILITE */); if (b->dead) return 0; }
+        if (t == BS_USERBUTTON && !b->v6 && !vis) { notify(h, wp ? 2 /* BN_HILITE */ : 3 /* BN_UNHILITE */); if (b->dead) return 0; }
         state_event(h);
         return 0;
     }
@@ -1802,6 +1802,10 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         FN("user32", BOOL (WINAPI *)(HWND, HANDLE, int, int), CreateCaret);
         FN("user32", BOOL (WINAPI *)(HWND), ShowCaret);
         measure mm(h, e);
+        if (!multiline(h) && is_visible(h)) {
+            ctl_brush(h, mm.dc, WM_CTLCOLOREDIT_, COLOR_WINDOW);
+            if (e->dead) return 0;
+        }
         CreateCaret_(h, nullptr, 1, mm.g.line_height());
         ShowCaret_(h);
         caret_update(h, e);
@@ -1856,12 +1860,24 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONDOWN_: case WM_LBUTTONDBLCLK_: case WM_MOUSEMOVE_: {
         if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
-        if (m != WM_MOUSEMOVE_) {
+        if (m == WM_LBUTTONDOWN_) {
+            if (multiline(h)) {
+                set_capture(h);
+                if (e->dead) return 0;
+                e->mouse = true;
+                set_focus(h);
+                if (e->dead) return 0;
+            } else {
+                set_focus(h);
+                if (e->dead) return 0;
+                set_capture(h);
+                if (e->dead) return 0;
+                e->mouse = true;
+            }
+        } else if (m == WM_LBUTTONDBLCLK_) {
             set_capture(h);
             if (e->dead) return 0;
             e->mouse = true;
-            set_focus(h);
-            if (e->dead) return 0;
         }
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;
