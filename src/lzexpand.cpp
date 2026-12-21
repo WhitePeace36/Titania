@@ -84,9 +84,11 @@ struct lzstate {
     unsigned flags;               /* the flag byte's remaining bits, 0x100 marks the end */
     unsigned refpos, reflen;      /* a reference being copied */
     BYTE in[2048]; DWORD inpos, inlen;
+    uint64_t gen;
     bool eof;
 };
 lzstate *slots[SLOTS];
+uint64_t lz_next_gen;
 pthread_mutex_t slots_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void lz_lock_region(void) { tt_mutex_region(&slots_lock); }
 struct LZLock { LZLock() { pthread_mutex_lock(&slots_lock); } ~LZLock() { pthread_mutex_unlock(&slots_lock); } };
@@ -282,6 +284,7 @@ static WINAPI int tt_LZInit(int fd)
     lzstate *s = (lzstate *)calloc(1, sizeof *s);
     if (!s) return LZERROR_GLOBALLOC;
     s->fd = fd; s->lastchar = last; s->length = len;
+    s->gen = __atomic_add_fetch(&lz_next_gen, 1, __ATOMIC_RELAXED);
     for (int i = 0; i < SLOTS; i++)
         if (!slots[i]) {
             slots[i] = s;
@@ -364,6 +367,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
     bool made = false;
     bool is_lz = false;
     int time_fd = src;
+    uint64_t orig_gen = 0;
     {
         LZLock g;
         if (!state(src)) {
@@ -375,6 +379,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         lzstate *ls = state(src);
         is_lz = ls != nullptr;
         time_fd = ls ? ls->fd : src;
+        orig_gen = ls ? ls->gen : 0;
     }
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     char buf[4096];
@@ -384,7 +389,7 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         if (is_lz) {
             LZLock g;
             lzstate *ls = state(src);
-            if (!ls) { total = LZERROR_BADINHANDLE; break; }
+            if (!ls || ls->gen != orig_gen) { total = LZERROR_BADINHANDLE; break; }
             n = lz_read(src, buf, sizeof buf);
             if (n == LZERROR_READ && (ls->at >= ls->length || ls->eof)) n = 0;   /* the end */
         } else {
@@ -406,7 +411,8 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
     }
     if (made) {
         LZLock g;
-        if (state(src)) lz_free(src, false);                /* the caller's plain handle stays open */
+        lzstate *ls = state(src);
+        if (ls && ls->gen == orig_gen) lz_free(src, false); /* the caller's plain handle stays open */
     }
     return total;
 }

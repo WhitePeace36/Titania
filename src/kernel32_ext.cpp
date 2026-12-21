@@ -1492,13 +1492,20 @@ static void snapshot_destroy(void *p) { snapshot *s = (snapshot *)p; free(s->pro
 static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src ? tt_wcslen(src) : 0; if (n >= cap) n = cap - 1; if (n) memcpy(dst, src, n * 2); dst[n] = 0; }
 static bool peek_ldr_ustr(const UNICODE_STRING *us, std::u16string &out)
 {
-    if (!us || !tt_mem_readable(us, sizeof(UNICODE_STRING))) return false;
-    UNICODE_STRING u = {};
-    memcpy(&u, us, sizeof u);
-    size_t chars = u.Length / sizeof(WCHAR);
-    if (!chars || !u.Buffer || !tt_mem_readable(u.Buffer, chars * sizeof(WCHAR))) return false;
+    if (!us) return false;
+    uint16_t len = 0;
+    void *buf = nullptr;
+    if (!tt_peek_u16(&us->Length, &len) || !tt_peek_ptr(&us->Buffer, &buf)) return false;
+    size_t chars = len / sizeof(WCHAR);
+    if (!chars || !buf) return false;
+    if (chars > 4096) chars = 4096;
     out.resize(chars);
-    memcpy(out.data(), u.Buffer, chars * sizeof(WCHAR));
+    const uint16_t *p = (const uint16_t *)buf;
+    for (size_t i = 0; i < chars; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(p + i, &ch)) { out.clear(); return false; }
+        out[i] = (char16_t)ch;
+    }
     return true;
 }
 static void *live_peb_image_base(void)
@@ -3173,6 +3180,11 @@ struct wbuf {
     void add(const char *a) { while (*a) addw((WCHAR)(unsigned char)*a++); }
     void adds(const WCHAR *a, size_t max = 512) { for (size_t i = 0; a[i] && i < max; i++) addw(a[i]); }
     void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); }
+    void finish()
+    {
+        if (dyn.empty()) { s[n++] = 0; }
+        else { dyn.push_back(0); n = dyn.size(); }
+    }
 };
 static bool valid_date(const SYSTEMTIME_ &st)
 {
@@ -3246,28 +3258,39 @@ static bool date_flags_bad(DWORD flags, bool fmt)
     DWORD df = flags & (0x1u | 0x2u | 0x8u | 0x80u);
     return (flags & ~0xC00000FFu) || (fmt && df) || (df & (df - 1)) || ((fmt || (df & 0x80)) && (flags & 0x80000000u));
 }
+static bool date_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, wbuf &out)
+{
+    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (date_flags_bad(flags, fmt)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }
+    if (date && !tt_mem_readable(date, sizeof *date)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    SYSTEMTIME_ st;
+    if (date) { st = *date; if (!valid_date(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; } }
+    else now_local(&st);
+    if (!fmt) fmt = tt_nls_str(loc, (flags & 0x2) ? 0x20 : (flags & 0x8) ? 0x1006 : (flags & 0x80) ? 0x78 : 0x1F);   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
+    format_picture(loc, fmt, st, true, out);
+    return true;
+}
 static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
 {
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (date_flags_bad(flags, fmt)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (date && !tt_mem_readable(date, sizeof *date)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    SYSTEMTIME_ st;
-    if (date) { st = *date; if (!valid_date(st)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
-    else now_local(&st);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (!fmt) fmt = tt_nls_str(loc, (flags & 0x2) ? 0x20 : (flags & 0x8) ? 0x1006 : (flags & 0x80) ? 0x78 : 0x1F);   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
-    wbuf out; format_picture(loc, fmt, st, true, out);
+    wbuf out;
+    if (!date_format_buf(loc, flags, date, fmt, out)) return 0;
     return put_wide(out.data(), out.n, buf, len);
 }
-static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
+static bool time_format_buf(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, wbuf &out)
 {
-    if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && (flags & 0x80000000u)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);   /* NOUSEROVERRIDE with a picture (Win11 26100) */
+    if (!loc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (fmt && (flags & 0x80000000u)) { tt_set_last_error(ERROR_INVALID_FLAGS); return false; }   /* NOUSEROVERRIDE with a picture (Win11 26100) */
+    if (time && !tt_mem_readable(time, sizeof *time)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     SYSTEMTIME_ st;
-    if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+    if (time) { st = *time; if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 60) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; } }
     else now_local(&st);
-    if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (!fmt) fmt = tt_nls_str(loc, 0x1003);    /* LOCALE_STIMEFORMAT */
     WCHAR trimmed[256];
     if (flags & (0x1 | 0x2 | 0x4 | 0x8)) {
@@ -3309,7 +3332,16 @@ static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
         memmove(trimmed, trimmed + start, (o - start) * sizeof(WCHAR)); o -= start;
         trimmed[o] = 0; fmt = trimmed;
     }
-    wbuf out; format_picture(loc, fmt, st, false, out);
+    format_picture(loc, fmt, st, false, out);
+    return true;
+}
+static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
+{
+    if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (fmt && (flags & 0x80000000u)) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    wbuf out;
+    if (!time_format_buf(loc, flags, time, fmt, out)) return 0;
     return put_wide(out.data(), out.n, buf, len);
 }
 static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
@@ -3343,7 +3375,7 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
     unsigned cp = tt_nls_ansi_cp(loc, flags);
-    WCHAR wf[512], w[512];
+    WCHAR wf[512];
     std::vector<WCHAR> wf_dyn;
     const WCHAR *fp = nullptr;
     if (fmt) {
@@ -3358,14 +3390,10 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
             fp = wf_dyn.data();
         }
     }
-    int n = date_format(loc, flags, d, fp, w, 512);
-    if (n > 0) return fmt_wide_to_cp(cp, w, n, buf, len);
-    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;
-    int need = date_format(loc, flags, d, fp, nullptr, 0);
-    if (need <= 0) return 0;
-    std::vector<WCHAR> wd((size_t)need);
-    n = date_format(loc, flags, d, fp, wd.data(), need);
-    return n ? fmt_wide_to_cp(cp, wd.data(), n, buf, len) : 0;
+    wbuf out;
+    if (!date_format_buf(loc, flags, d, fp, out)) return 0;
+    out.finish();
+    return fmt_wide_to_cp(cp, out.data(), (int)out.n, buf, len);
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
@@ -3375,7 +3403,7 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
     unsigned cp = tt_nls_ansi_cp(loc, flags);
-    WCHAR wf[512], w[512];
+    WCHAR wf[512];
     std::vector<WCHAR> wf_dyn;
     const WCHAR *fp = nullptr;
     if (fmt) {
@@ -3390,14 +3418,10 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
             fp = wf_dyn.data();
         }
     }
-    int n = time_format(loc, flags, t, fp, w, 512);
-    if (n > 0) return fmt_wide_to_cp(cp, w, n, buf, len);
-    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;
-    int need = time_format(loc, flags, t, fp, nullptr, 0);
-    if (need <= 0) return 0;
-    std::vector<WCHAR> wd((size_t)need);
-    n = time_format(loc, flags, t, fp, wd.data(), need);
-    return n ? fmt_wide_to_cp(cp, wd.data(), n, buf, len) : 0;
+    wbuf out;
+    if (!time_format_buf(loc, flags, t, fp, out)) return 0;
+    out.finish();
+    return fmt_wide_to_cp(cp, out.data(), (int)out.n, buf, len);
 }
 
 /* ------------------------------------------------------------------ time-zone conversion */

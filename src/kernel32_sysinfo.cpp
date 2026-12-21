@@ -45,12 +45,19 @@ static void system_info(SYSTEM_INFO *si, bool native)
 }
 static SYSTEM_INFO cached_sysinfo[2];
 static uint32_t cached_sysinfo_ready[2];
+static pthread_mutex_t cached_sysinfo_lock = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI __attribute__((noinline, cold)) void system_info_init_ms(SYSTEM_INFO *si, bool native)
 {
+    int idx = native ? 1 : 0;
     SYSTEM_INFO tmp;
-    system_info(&tmp, native);
-    cached_sysinfo[native ? 1 : 0] = tmp;
-    __atomic_store_n(&cached_sysinfo_ready[native ? 1 : 0], 1u, __ATOMIC_RELEASE);
+    {
+        tt::ScopedLock l(cached_sysinfo_lock);
+        if (!__atomic_load_n(&cached_sysinfo_ready[idx], __ATOMIC_ACQUIRE)) {
+            system_info(&cached_sysinfo[idx], native);
+            __atomic_store_n(&cached_sysinfo_ready[idx], 1u, __ATOMIC_RELEASE);
+        }
+        tmp = cached_sysinfo[idx];
+    }
     *si = tmp;
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_GetSystemInfo(SYSTEM_INFO *si)

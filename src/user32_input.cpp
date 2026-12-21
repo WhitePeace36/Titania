@@ -390,8 +390,9 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
-static WINAPI __attribute__((noinline, cold)) SHORT vk_scan_w_slow(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
-static WINAPI __attribute__((noinline, cold)) SHORT vk_scan_a_slow(char c, HANDLE l)
+static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
+static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(tt_user_thread_hkl(), c); }
+static SHORT vk_scan_a(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
@@ -399,10 +400,8 @@ static WINAPI __attribute__((noinline, cold)) SHORT vk_scan_a_slow(char c, HANDL
     if (((m2w_t)tt_cached_builtin(&m2w_s, "kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
     return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), w);
 }
-static WINAPI TT_NOSP SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return vk_scan_w_slow(c, l); }
-static WINAPI TT_NOSP SHORT tt_VkKeyScanW(WCHAR c) { return vk_scan_w_slow(c, NULL); }
-static WINAPI TT_NOSP SHORT tt_VkKeyScanA(char c) { return vk_scan_a_slow(c, NULL); }
-static WINAPI TT_NOSP SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a_slow(c, l); }
+static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, tt_user_thread_hkl()); }
+static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
 static pthread_mutex_t thread_hkl_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<uint64_t, HANDLE>> thread_hkls;
 static size_t thread_hkls_n;   /* thread_hkls.size(), read without the lock: no thread has its own layout (the common case) */
@@ -625,9 +624,12 @@ static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p)
     NTSTATUS pst = 0;
     if (!p || !tt_probe_write_range(p, sizeof *p, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     POINT lp = cursor_pos_get();
+    uint32_t saved_ctx = thread_dpi_ctx;
+    thread_dpi_ctx = 0;
     RECT rc = { lp.x, lp.y, lp.x + 1, lp.y + 1 };
     int mi = monitor_from_rect(&rc);
     RECT lr = monitor_rect(mi), pr = monitor_phys_rect(mi);
+    thread_dpi_ctx = saved_ctx;
     if (lr.left == pr.left && lr.top == pr.top && lr.right == pr.right && lr.bottom == pr.bottom) {
         *p = lp;
         return TRUE;
@@ -641,6 +643,8 @@ static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p)
 static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
 {
     int mi = monitor_from_phys_point(x, y);
+    uint32_t saved_ctx = thread_dpi_ctx;
+    thread_dpi_ctx = 0;
     RECT lr = monitor_rect(mi), pr = monitor_phys_rect(mi);
     int lx = x, ly = y;
     if (lr.left != pr.left || lr.top != pr.top || lr.right != pr.right || lr.bottom != pr.bottom) {
@@ -649,7 +653,9 @@ static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
         lx = pw > 0 ? lr.left + MulDiv_(x - pr.left, lw, pw) : lr.left + (x - pr.left);
         ly = ph > 0 ? lr.top + MulDiv_(y - pr.top, lh, ph) : lr.top + (y - pr.top);
     }
-    return tt_SetCursorPos(lx, ly);
+    BOOL ok = tt_SetCursorPos(lx, ly);
+    thread_dpi_ctx = saved_ctx;
+    return ok;
 }
 /* Update GetCursorPos() from compositor logical desktop coordinates (e.g. StatusNotifierItem tray clicks)
  * without warping the Wayland pointer or posting synthetic WM_MOUSEMOVE. Safe from native threads (no TEB). */
