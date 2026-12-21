@@ -754,11 +754,28 @@ HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string)
     return S_OK;
 }
 
+static bool snap_ws_string(const WS_STRING *s, WS_STRING &out) {
+    if (!probe_read_t(s)) return false;
+    memcpy(&out, s, sizeof out);
+    if (out.length == 0) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)out.length, sizeof(WCHAR), &bytes)) return false;
+    return probe_read(out.chars, bytes);
+}
+
+static bool snap_xml_string(const WS_XML_STRING *s, WS_XML_STRING &out) {
+    if (!probe_read_t(s)) return false;
+    memcpy(&out, s, sizeof out);
+    if (out.length == 0) return true;
+    return probe_read(out.bytes, out.length);
+}
+
 HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
-    if (!valid_error(error) || !probe_ws_string(string)) return E_INVALIDARG;
+    WS_STRING snap{};
+    if (!valid_error(error) || !snap_ws_string(string, snap)) return E_INVALIDARG;
     std::u16string copy;
-    if (string->length > 0)
-        copy.assign((const char16_t *)string->chars, string->length);
+    if (snap.length > 0)
+        copy.assign((const char16_t *)snap.chars, snap.length);
     pthread_mutex_lock(&error->lock);
     error->strings.push_back(std::move(copy));
     pthread_mutex_unlock(&error->lock);
@@ -1134,14 +1151,15 @@ static std::u16string collapse_path_u16(const std::u16string &in) {
 
 HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
                            WS_URL **outUrl, WS_ERROR *error) {
-    if (!probe_ws_string(url) || !valid_heap(heap) || !probe_write_t(outUrl))
+    WS_STRING urlSnap{};
+    if (!snap_ws_string(url, urlSnap) || !valid_heap(heap) || !probe_write_t(outUrl))
         return E_INVALIDARG;
     *outUrl = nullptr;
     if (!is_valid_url_flags(flags) || (flags & WS_URL_FLAGS_ZERO_TERMINATE)) return E_INVALIDARG;
-    if (url->length == 0 || !url->chars) return WS_E_INVALID_FORMAT;
+    if (urlSnap.length == 0 || !urlSnap.chars) return WS_E_INVALID_FORMAT;
 
-    const WCHAR *p = url->chars;
-    const WCHAR *end = p + url->length;
+    const WCHAR *p = urlSnap.chars;
+    const WCHAR *end = p + urlSnap.length;
 
     /* Find "://" */
     const WCHAR *colon = nullptr;
@@ -1482,9 +1500,10 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
  * ========================================================================= */
 
 HRESULT WINAPI WsXmlStringEquals(const WS_XML_STRING *string1, const WS_XML_STRING *string2, WS_ERROR *error) {
-    if (!probe_xml_string(string1) || !probe_xml_string(string2))
+    WS_XML_STRING s1{}, s2{};
+    if (!snap_xml_string(string1, s1) || !snap_xml_string(string2, s2))
         return E_INVALIDARG;
-    return xml_str_eq(string1, string2) ? S_OK : S_FALSE;
+    return xml_str_eq(&s1, &s2) ? S_OK : S_FALSE;
 }
 
 HRESULT WINAPI WsGetDictionary(WS_ENCODING encoding, WS_XML_DICTIONARY **dictionary, WS_ERROR *error) {

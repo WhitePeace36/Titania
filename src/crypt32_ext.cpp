@@ -3,6 +3,7 @@
  * key-prov discovery, key identifier properties, I_CertUpdateStore, and I_Crypt* internal helpers.
  */
 #include "crypt_int.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include <algorithm>
 #include <climits>
@@ -375,11 +376,16 @@ static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
 static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name,
                                                 const CERT_PHYS_STORE_INFO_ *info, void *reserved)
 {
-    if (reserved || !phys_name || !info || !tt_mem_readable(info, sizeof(DWORD)) || info->cbSize < sizeof(CERT_PHYS_STORE_INFO_) ||
-        !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)))
+    if (reserved || !phys_name || !info || !tt_mem_readable(info, sizeof(DWORD)))
         return fail(ERROR_FILE_NOT_FOUND);
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(ERROR_FILE_NOT_FOUND);
+    DWORD cb_size = 0;
+    memcpy(&cb_size, &info->cbSize, sizeof cb_size);
+    if (cb_size < sizeof(CERT_PHYS_STORE_INFO_) || !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)))
+        return fail(ERROR_FILE_NOT_FOUND);
+    CERT_PHYS_STORE_INFO_ snap{};
+    memcpy(&snap, info, sizeof snap);
+    std::u16string pname_w;
+    if (!tt_read_guest_wstr(phys_name, pname_w, 256) || pname_w.empty()) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
@@ -392,32 +398,41 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     auto rclose = api<cl_t>("advapi32", "RegCloseKey");
     if (!rcreate || !rset || !rclose) return fail(E_NOTIMPL_);
 
-    if (info->OpenParameters.cbData > 65536 ||
-        (info->OpenParameters.cbData > 0 && (!info->OpenParameters.pbData || !tt_mem_readable(info->OpenParameters.pbData, info->OpenParameters.cbData))))
+    if (snap.OpenParameters.cbData > 65536 ||
+        (snap.OpenParameters.cbData > 0 && (!snap.OpenParameters.pbData || !tt_mem_readable(snap.OpenParameters.pbData, snap.OpenParameters.cbData))))
         return fail(E_INVALIDARG_);
+    std::vector<BYTE> open_params;
+    if (snap.OpenParameters.cbData > 0) {
+        open_params.resize(snap.OpenParameters.cbData);
+        memcpy(open_params.data(), snap.OpenParameters.pbData, snap.OpenParameters.cbData);
+    }
     size_t prov_slen = 0;
-    bool prov_is_str = ((uintptr_t)info->pszOpenStoreProvider >> 16) != 0;
-    if (prov_is_str && !tt_safe_strnlen(info->pszOpenStoreProvider, 1, 512, &prov_slen))
-        return fail(E_INVALIDARG_);
+    bool prov_is_str = ((uintptr_t)snap.pszOpenStoreProvider >> 16) != 0;
+    std::string prov_str;
+    if (prov_is_str) {
+        if (!tt_safe_strnlen(snap.pszOpenStoreProvider, 1, 512, &prov_slen))
+            return fail(E_INVALIDARG_);
+        prov_str.assign(snap.pszOpenStoreProvider, prov_slen);
+    }
 
-    std::string full = sub + "\\PhysicalStores\\" + w2u(phys_name);
+    std::string full = sub + "\\PhysicalStores\\" + w2u((const WCHAR *)pname_w.c_str());
     std::vector<WCHAR> wfull = u2w(full);
     HANDLE hk = nullptr;
     LONG rc = rcreate(root, wfull.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
     if (rc != 0 || !hk) return fail((DWORD)rc);
-    rset(hk, (const WCHAR *)u"OpenFlags", 0, 4, (const BYTE *)&info->dwOpenFlags, sizeof(DWORD));
-    rset(hk, (const WCHAR *)u"Flags", 0, 4, (const BYTE *)&info->dwFlags, sizeof(DWORD));
-    rset(hk, (const WCHAR *)u"Priority", 0, 4, (const BYTE *)&info->dwPriority, sizeof(DWORD));
-    rset(hk, (const WCHAR *)u"OpenEncodingType", 0, 4, (const BYTE *)&info->dwOpenEncodingType, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"OpenFlags", 0, 4, (const BYTE *)&snap.dwOpenFlags, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"Flags", 0, 4, (const BYTE *)&snap.dwFlags, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"Priority", 0, 4, (const BYTE *)&snap.dwPriority, sizeof(DWORD));
+    rset(hk, (const WCHAR *)u"OpenEncodingType", 0, 4, (const BYTE *)&snap.dwOpenEncodingType, sizeof(DWORD));
     if (prov_is_str) {
-        std::vector<WCHAR> wprov = u2w(std::string(info->pszOpenStoreProvider, prov_slen));
+        std::vector<WCHAR> wprov = u2w(prov_str);
         rset(hk, (const WCHAR *)u"OpenStoreProvider", 0, 1, (const BYTE *)wprov.data(), (DWORD)(wprov.size() * 2));
-    } else if (info->pszOpenStoreProvider) {
-        DWORD pid = (DWORD)((uintptr_t)info->pszOpenStoreProvider & 0xFFFFu);
+    } else if (snap.pszOpenStoreProvider) {
+        DWORD pid = (DWORD)((uintptr_t)snap.pszOpenStoreProvider & 0xFFFFu);
         rset(hk, (const WCHAR *)u"OpenStoreProvider", 0, 4, (const BYTE *)&pid, sizeof(DWORD));
     }
-    if (info->OpenParameters.cbData > 0) {
-        rset(hk, (const WCHAR *)u"OpenParameters", 0, 3, info->OpenParameters.pbData, info->OpenParameters.cbData);
+    if (!open_params.empty()) {
+        rset(hk, (const WCHAR *)u"OpenParameters", 0, 3, open_params.data(), (DWORD)open_params.size());
     }
     rclose(hk);
     return TRUE;
@@ -2214,9 +2229,19 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     (void)computer; (void)reserved;
     if (!key_id || !tt_mem_readable(key_id, sizeof *key_id) || !cb || !tt_mem_writable(cb, sizeof *cb))
         return fail(ERROR_INVALID_PARAMETER);
-    if (key_id->cbData && (!key_id->pbData || !tt_mem_readable(key_id->pbData, key_id->cbData)))
+    BLOB kid{};
+    memcpy(&kid, key_id, sizeof kid);
+    if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
-    keyid_name k{ flags & 0x00FF0000u, hex_blob(key_id) };
+    std::vector<BYTE> kid_bytes;
+    if (kid.cbData) {
+        kid_bytes.resize(kid.cbData);
+        memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
+    }
+    BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.empty() ? nullptr : kid_bytes.data() };
+    DWORD caller_cb = 0;
+    memcpy(&caller_cb, cb, sizeof caller_cb);
+    keyid_name k{ flags & 0x00FF0000u, hex_blob(&local_kid) };
     std::vector<BYTE> found;
     bool hit = false;
     DWORD err = ERROR_FILE_NOT_FOUND;   /* no such identifier (Win11 26100) */
@@ -2232,11 +2257,14 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     if (prop_id == 2 /* CERT_KEY_PROV_INFO_PROP_ID */) {
         DWORD need = 0;
         if (!kpi_out(found, nullptr, &need)) return FALSE;
-        if (data && *cb >= need && !tt_mem_writable(data, need)) return fail(ERROR_INVALID_PARAMETER);
-        return kpi_out(found, data, cb);
+        if (data && caller_cb >= need && !tt_mem_writable(data, need)) return fail(ERROR_INVALID_PARAMETER);
+        DWORD out_cb = caller_cb;
+        BOOL ok = kpi_out(found, data, &out_cb);
+        *cb = out_cb;
+        return ok;
     }
     if (!data) { *cb = (DWORD)found.size(); return TRUE; }
-    if (*cb < found.size()) { *cb = (DWORD)found.size(); return fail(ERROR_MORE_DATA); }
+    if (caller_cb < found.size()) { *cb = (DWORD)found.size(); return fail(ERROR_MORE_DATA); }
     if (!found.empty()) {
         if (!tt_mem_writable(data, found.size())) return fail(ERROR_INVALID_PARAMETER);
         memcpy(data, found.data(), found.size());
@@ -2253,9 +2281,17 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
     keyid_name one{ flags & 0x00FF0000u, std::string() };
     if (key_id) {
         if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
-        if (key_id->cbData && (!key_id->pbData || !tt_mem_readable(key_id->pbData, key_id->cbData)))
+        BLOB kid{};
+        memcpy(&kid, key_id, sizeof kid);
+        if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
             return fail(ERROR_INVALID_PARAMETER);
-        one.second = hex_blob(key_id);
+        std::vector<BYTE> kid_bytes;
+        if (kid.cbData) {
+            kid_bytes.resize(kid.cbData);
+            memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
+        }
+        BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.empty() ? nullptr : kid_bytes.data() };
+        one.second = hex_blob(&local_kid);
     }
     /* one call per identifier with all its properties, or with only prop_id (identifiers without it are skipped) */
     std::vector<std::pair<std::string, std::vector<keyid_prop>>> snap;
@@ -2361,21 +2397,34 @@ static WINAPI BOOL tt_CertEnumSubjectInSortedCTL(const CTL_CONTEXT *ctl, void **
 static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const BLOB *subj_id, const CTL_CONTEXT *ctl, DWORD flags, void *res, BLOB *enc_attr)
 {
     (void)flags; (void)res;
-    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !ctl->pCtlInfo || !tt_mem_readable(ctl->pCtlInfo, sizeof(CTL_INFO)) ||
-        !subj_id || !tt_mem_readable(subj_id, sizeof *subj_id))
+    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !subj_id || !tt_mem_readable(subj_id, sizeof *subj_id))
         return fail(ERROR_INVALID_PARAMETER);
-    if (subj_id->cbData && (!subj_id->pbData || !tt_mem_readable(subj_id->pbData, subj_id->cbData)))
+    CTL_CONTEXT ctl_snap{};
+    memcpy(&ctl_snap, ctl, sizeof ctl_snap);
+    if (!ctl_snap.pCtlInfo || !tt_mem_readable(ctl_snap.pCtlInfo, sizeof(CTL_INFO)))
         return fail(ERROR_INVALID_PARAMETER);
+    CTL_INFO info_snap{};
+    memcpy(&info_snap, ctl_snap.pCtlInfo, sizeof info_snap);
+    BLOB subj{};
+    memcpy(&subj, subj_id, sizeof subj);
+    if (subj.cbData && (!subj.pbData || !tt_mem_readable(subj.pbData, subj.cbData)))
+        return fail(ERROR_INVALID_PARAMETER);
+    std::vector<BYTE> subj_bytes;
+    if (subj.cbData) {
+        subj_bytes.resize(subj.cbData);
+        memcpy(subj_bytes.data(), subj.pbData, subj.cbData);
+    }
     if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) { enc_attr->cbData = 0; enc_attr->pbData = nullptr; }
-    DWORD cnt = ctl->pCtlInfo->cCTLEntry;
+    DWORD cnt = info_snap.cCTLEntry;
     size_t bytes = 0;
-    if (cnt && (!ctl->pCtlInfo->rgCTLEntry || __builtin_mul_overflow((size_t)cnt, sizeof(CTL_ENTRY), &bytes) ||
-                !tt_mem_readable(ctl->pCtlInfo->rgCTLEntry, bytes)))
+    if (cnt && (!info_snap.rgCTLEntry || __builtin_mul_overflow((size_t)cnt, sizeof(CTL_ENTRY), &bytes) ||
+                !tt_mem_readable(info_snap.rgCTLEntry, bytes)))
         return fail(ERROR_INVALID_PARAMETER);
     for (DWORD i = 0; i < cnt; i++) {
-        const BLOB &id = ctl->pCtlInfo->rgCTLEntry[i].SubjectIdentifier;
-        if (id.cbData == subj_id->cbData &&
-            (!id.cbData || (id.pbData && tt_mem_readable(id.pbData, id.cbData) && memcmp(id.pbData, subj_id->pbData, id.cbData) == 0)))
+        BLOB id{};
+        memcpy(&id, &info_snap.rgCTLEntry[i].SubjectIdentifier, sizeof id);
+        if (id.cbData == subj.cbData &&
+            (!id.cbData || (id.pbData && tt_mem_readable(id.pbData, id.cbData) && memcmp(id.pbData, subj_bytes.data(), id.cbData) == 0)))
             return TRUE;
     }
     return fail(E_NOT_FOUND);
@@ -2637,9 +2686,16 @@ static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *ce
 {
     (void)cont; (void)prov; (void)prov_type;
     if (!store || !cert || !tt_mem_readable(cert, sizeof *cert)) return fail(ERROR_INVALID_PARAMETER);
-    if (cert->cbData && (!cert->pbData || !tt_mem_readable(cert->pbData, cert->cbData))) return fail(ERROR_INVALID_PARAMETER);
+    BLOB csnap{};
+    memcpy(&csnap, cert, sizeof csnap);
+    if (csnap.cbData && (!csnap.pbData || !tt_mem_readable(csnap.pbData, csnap.cbData))) return fail(ERROR_INVALID_PARAMETER);
+    std::vector<BYTE> cbytes;
+    if (csnap.cbData) {
+        cbytes.resize(csnap.cbData);
+        memcpy(cbytes.data(), csnap.pbData, csnap.cbData);
+    }
     auto add_fn = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddEncodedCertificateToStore");
-    return add_fn ? add_fn(store, 1 /* X509_ASN_ENCODING */, cert->pbData, cert->cbData, 3 /* REPLACE_EXISTING */, nullptr) : fail(E_NOT_FOUND);
+    return add_fn ? add_fn(store, 1 /* X509_ASN_ENCODING */, cbytes.empty() ? nullptr : cbytes.data(), csnap.cbData, 3 /* REPLACE_EXISTING */, nullptr) : fail(E_NOT_FOUND);
 }
 static WINAPI const CERT_CONTEXT *tt_I_CryptFindSmartCardCertInStore(void *store, const CERT_CONTEXT *prev,
                                                                      const void *find_info, void *reserved)

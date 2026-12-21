@@ -6,6 +6,7 @@
  * validated and recorded in memory without phoning home.
  */
 #include "titania.h"
+#include "util/dir_rm.h"
 #include "util/guid.h"
 #include <algorithm>
 #include <cstring>
@@ -343,20 +344,9 @@ void tree_usage(const std::string &p, ULONGLONG &bytes, DWORD &files, std::vecto
 }
 
 /* removes p and what is under it; never follows a symlink out of the store */
-void tree_remove(const std::string &p, int depth = 0)
+void tree_remove(const std::string &p)
 {
-    struct stat st;
-    if (depth > 8 || lstat(p.c_str(), &st)) return;
-    if (S_ISDIR(st.st_mode)) {
-        if (DIR *d = opendir(p.c_str())) {
-            while (dirent *e = readdir(d))
-                if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) tree_remove(p + "/" + e->d_name, depth + 1);
-            closedir(d);
-        }
-        rmdir(p.c_str());
-    } else {
-        unlink(p.c_str());
-    }
+    tt_dir_remove_tree(p.c_str(), 8);
 }
 
 /* strings WerStore* hand out (report keys, V2/V3 file name lists): freed by WerFreeString, which ignores others */

@@ -20,6 +20,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/dir_rm.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -6577,23 +6578,7 @@ void remove_tree_under_repo(const ustr &dir)
     if (fold(dir).rfind(repo, 0) != 0) return; /* safety guard: only inside DriverStore\FileRepository */
     char *ud = tt_win_to_unix(u8(dir).c_str());
     if (!ud) return;
-    if (DIR *d = opendir(ud)) {
-        struct dirent *de;
-        while ((de = readdir(d))) {
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            ustr child = dir + u"\\" + tt_utf8_to_u16(de->d_name);
-            if (strchr(de->d_name, '\\') || child.back() == u'.' || child.back() == u' ') continue;   /* as a Win32 path: elsewhere */
-            char *uc = tt_win_to_unix(u8(child).c_str());
-            struct stat st;
-            if (uc && !lstat(uc, &st)) {
-                if (S_ISDIR(st.st_mode)) remove_tree_under_repo(child);
-                else unlink(uc);
-            }
-            free(uc);
-        }
-        closedir(d);
-    }
-    rmdir(ud);
+    tt_dir_remove_tree(ud, 32);
     free(ud);
 }
 

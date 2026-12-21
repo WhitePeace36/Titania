@@ -2078,12 +2078,14 @@ private:
                     rem_acc = 0;
                     continue;
                 }
-                signal_event();
-                advance_next(next);
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
-                pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
+                int rc = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
+                if (rc == ETIMEDOUT) {
+                    signal_event();
+                    advance_next(next);
+                    struct timespec now;
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }
+                }
                 if (started_) {
                     clock_gettime(CLOCK_MONOTONIC, &next);
                     rem_acc = 0;
@@ -2098,7 +2100,12 @@ private:
                 clock_gettime(CLOCK_MONOTONIC, &now);
                 if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }   /* fell far behind */
                 pthread_mutex_unlock(&lock_);
-                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
+                    pthread_mutex_lock(&lock_);
+                    bool q = quit_;
+                    pthread_mutex_unlock(&lock_);
+                    if (q) break;
+                }
                 pthread_mutex_lock(&lock_);
                 continue;
             }

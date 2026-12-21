@@ -738,11 +738,19 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
 }
 
 /* ---- request ---- */
+static void ws_curl_cleanup(CURL *h)
+{
+    cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
+    curl_socket_t s = CURL_SOCKET_BAD;
+    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &s) == CURLE_OK && s != CURL_SOCKET_BAD)
+        shutdown(s, SHUT_RDWR);
+    cu.easy_cleanup(h);
+}
 tt_http_req::tt_http_req() { pthread_mutex_init(&start_mu, nullptr); pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
 tt_http_req::~tt_http_req()
 {
     tt_http_stop(this);
-    if (ws_curl) { cu.easy_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
+    if (ws_curl) { ws_curl_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
     share_unref(xfer_share); xfer_share = nullptr;
@@ -1304,6 +1312,10 @@ void transfer_one(tt_http_req *r)
     if (r->websocket) {   /* libcurl does the upgrade handshake (key, accept check) and leaves the connection to us */
         if (!strncasecmp(url.c_str(), "http", 4)) url = "ws" + url.substr(4);
         cu.easy_setopt(h, CURLOPT_CONNECT_ONLY, 2L);
+        /* FRESH_CONNECT prevents hijacking a pooled HTTP socket; FORBID_REUSE must NOT be set before
+         * perform() on CONNECT_ONLY=2 because libcurl closes the upgraded socket at end of perform().
+         * Instead ws_curl_cleanup()/tt_ws_free() sets FORBID_REUSE + shutdown() before easy_cleanup(). */
+        cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
     } else {
         /* WINHTTP_FLAG_ESCAPE_DISABLE* can leave raw control bytes (0x01-0x1f, 0x7f) in path/query, which
          * libcurl's CURLOPT_URL rejects; pass the clean origin to CURLOPT_URL and raw path to CURLOPT_REQUEST_TARGET. */
@@ -1437,9 +1449,13 @@ void transfer_one(tt_http_req *r)
         return;
     }
     pthread_mutex_unlock(&r->mu);
-    unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
-    bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
-    easy_pool().put(h, reusable);
+    if (r->websocket) {
+        ws_curl_cleanup(h);
+    } else {
+        unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
+        bool reusable = (c == CURLE_OK) && poolable && (!cur_eff || trust_gen == cur_eff);
+        easy_pool().put(h, reusable);
+    }
     cu.slist_free_all(hl);
     box_unref(box);
     share_unref(sh);
@@ -1466,12 +1482,16 @@ void *xfer_worker(void *)
     for (;;) {
         tt_http_req *r = nullptr;
         pthread_mutex_lock(&p.mu);
+        struct timespec ts{};
+        bool have_ts = false;
         while (p.q.empty()) {
             if (p.idle >= XferPool::MAX_IDLE) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
+            if (!have_ts) {
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_sec += XferPool::IDLE_SEC;
+                have_ts = true;
+            }
             p.idle++;
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += XferPool::IDLE_SEC;
             int rc = pthread_cond_clockwait(&p.cv, &p.mu, CLOCK_MONOTONIC, &ts);
             if (p.claimed > 0) p.claimed--; else p.idle--;
             if (rc == ETIMEDOUT && p.q.empty()) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
@@ -1595,6 +1615,7 @@ void tt_ws_cancel(tt_ws_conn *c)
 void tt_ws_free(tt_ws_conn *c)
 {
     if (!c) return;
+    cu.easy_setopt(c->h, CURLOPT_FORBID_REUSE, 1L);
     shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket (libcurl would park it in the share's pool) */
     cu.easy_cleanup(c->h);
     cu.slist_free_all(c->hl);
@@ -1608,7 +1629,7 @@ void tt_ws_free(tt_ws_conn *c)
 bool tt_http_start(tt_http_req *r)
 {
     tt_http_stop(r);
-    if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); box_unref(r->ws_box); share_unref(r->ws_share); r->ws_curl = r->ws_hdrs = nullptr; r->ws_box = nullptr; r->ws_share = nullptr; }
+    if (r->ws_curl) { ws_curl_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); box_unref(r->ws_box); share_unref(r->ws_share); r->ws_curl = r->ws_hdrs = nullptr; r->ws_box = nullptr; r->ws_share = nullptr; }
     bool ready = cu_ready();
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
@@ -2056,12 +2077,16 @@ static WINAPI DWORD cb_worker_main(void *)
     for (;;) {
         tt_http_worker *w = nullptr;
         pthread_mutex_lock(&p.mu);
+        struct timespec ts{};
+        bool have_ts = false;
         while (p.q.empty()) {
             if (p.idle >= CbPool::MAX_IDLE) { p.total--; pthread_mutex_unlock(&p.mu); return 0; }
+            if (!have_ts) {
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_sec += CbPool::IDLE_SEC;
+                have_ts = true;
+            }
             p.idle++;
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += CbPool::IDLE_SEC;
             int rc = pthread_cond_clockwait(&p.cv, &p.mu, CLOCK_MONOTONIC, &ts);
             if (p.claimed > 0) p.claimed--; else p.idle--;
             if (rc == ETIMEDOUT && p.q.empty()) { p.total--; pthread_mutex_unlock(&p.mu); return 0; }

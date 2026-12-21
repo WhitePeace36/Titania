@@ -306,15 +306,34 @@ MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX
     return MMSYSERR_NOERROR;
 }
 
-bool fmt_readable(const WAVEFORMATEX_ *f)
+/* Snapshot guest WAVEFORMATEX (+ extensible/ACM extra bytes) once to prevent TOCTOU. */
+bool snapshot_fmt(const WAVEFORMATEX_ *f, std::vector<BYTE> &out)
 {
     if (!f || !tt_mem_readable(f, 16)) return false;
-    if (f->wFormatTag == 1) return true;
+    WORD tag = 0;
+    memcpy(&tag, &f->wFormatTag, sizeof tag);
+    if (tag == 1) {
+        out.assign(sizeof(WAVEFORMATEX_), 0);
+        memcpy(out.data(), f, 16);
+        return true;
+    }
     if (!tt_mem_readable(f, sizeof(WAVEFORMATEX_))) return false;
-    if (f->wFormatTag == 0xFFFE && f->cbSize >= 22 && !tt_mem_readable(f, sizeof(WFX_EXT))) return false;
-    if ((f->wFormatTag == tt_acm::TAG_ALAW || f->wFormatTag == tt_acm::TAG_MULAW ||
-         f->wFormatTag == tt_acm::TAG_IMA || f->wFormatTag == tt_acm::TAG_MSADPCM) &&
-        f->cbSize && !tt_mem_readable(f, sizeof(WAVEFORMATEX_) + f->cbSize)) return false;
+    WAVEFORMATEX_ hdr{};
+    memcpy(&hdr, f, sizeof hdr);
+    tag = hdr.wFormatTag;
+    WORD cb = hdr.cbSize;
+    size_t need = sizeof(WAVEFORMATEX_);
+    if (tag == 0xFFFE && cb >= 22) {
+        need = sizeof(WFX_EXT);
+    } else if ((tag == tt_acm::TAG_ALAW || tag == tt_acm::TAG_MULAW ||
+                tag == tt_acm::TAG_IMA || tag == tt_acm::TAG_MSADPCM) && cb) {
+        need = sizeof(WAVEFORMATEX_) + (size_t)cb;
+    }
+    if (need > sizeof(WAVEFORMATEX_) && !tt_mem_readable(f, need)) return false;
+    out.resize(need);
+    memcpy(out.data(), f, need);
+    /* Preserve snapshotted header fields in case guest raced between probes */
+    memcpy(out.data(), &hdr, sizeof hdr);
     return true;
 }
 
@@ -327,28 +346,34 @@ bool fmt_readable(const WAVEFORMATEX_ *f)
  * ACM; Wine maps them too unless WAVE_FORMAT_DIRECT): a direct open is WAVERR_BADFORMAT. */
 MMRESULT check_format(const WAVEFORMATEX_ *f, bool direct)
 {
-    if (f->wFormatTag == tt_acm::TAG_ALAW || f->wFormatTag == tt_acm::TAG_MULAW || f->wFormatTag == tt_acm::TAG_IMA || f->wFormatTag == tt_acm::TAG_MSADPCM) {
+    WAVEFORMATEX_ hdr{};
+    memcpy(&hdr, f, 16);
+    if (hdr.wFormatTag != 1) memcpy(&hdr, f, sizeof hdr);
+    WORD tag = hdr.wFormatTag;
+    WORD cb = hdr.cbSize;
+    if (tag == tt_acm::TAG_ALAW || tag == tt_acm::TAG_MULAW || tag == tt_acm::TAG_IMA || tag == tt_acm::TAG_MSADPCM) {
         tt_acm::Format a;
         return !direct && tt_acm::parse(f, &a) ? MMSYSERR_NOERROR : WAVERR_BADFORMAT;
     }
     static const GUID pcm = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
     static const GUID flt = { 0x00000003, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-    WORD bits = f->wBitsPerSample, valid = bits;
-    bool ext = f->wFormatTag == 0xFFFE, is_pcm, is_float;
+    WORD bits = hdr.wBitsPerSample, valid = bits;
+    bool ext = tag == 0xFFFE, is_pcm, is_float;
     if (ext) {
-        if (f->cbSize < 22) return WAVERR_BADFORMAT;
-        const WFX_EXT *x = (const WFX_EXT *)f;
-        valid = x->valid;
-        is_pcm = x->sub == pcm; is_float = x->sub == flt;
+        if (cb < 22) return WAVERR_BADFORMAT;
+        WFX_EXT x{};
+        memcpy(&x, f, sizeof x);
+        valid = x.valid;
+        is_pcm = x.sub == pcm; is_float = x.sub == flt;
     } else {
-        is_pcm = f->wFormatTag == 1; is_float = f->wFormatTag == 3;
+        is_pcm = tag == 1; is_float = tag == 3;
         if (!is_pcm && !is_float) return WAVERR_BADFORMAT;
-        if (f->nChannels > 2) return WAVERR_BADFORMAT;
+        if (hdr.nChannels > 2) return WAVERR_BADFORMAT;
     }
-    if (!f->nChannels || !f->nSamplesPerSec) return WAVERR_BADFORMAT;
-    if (f->nBlockAlign != f->nChannels * bits / 8) return WAVERR_BADFORMAT;
-    if (ext && f->nAvgBytesPerSec != (DWORD)f->nBlockAlign * f->nSamplesPerSec) return direct ? MMSYSERR_INVALPARAM : WAVERR_BADFORMAT;
-    if (f->nChannels > 18 || f->nSamplesPerSec < 1000 || f->nSamplesPerSec > 384000) return WAVERR_BADFORMAT;   /* beyond any device */
+    if (!hdr.nChannels || !hdr.nSamplesPerSec) return WAVERR_BADFORMAT;
+    if (hdr.nBlockAlign != hdr.nChannels * bits / 8) return WAVERR_BADFORMAT;
+    if (ext && hdr.nAvgBytesPerSec != (DWORD)hdr.nBlockAlign * hdr.nSamplesPerSec) return direct ? MMSYSERR_INVALPARAM : WAVERR_BADFORMAT;
+    if (hdr.nChannels > 18 || hdr.nSamplesPerSec < 1000 || hdr.nSamplesPerSec > 384000) return WAVERR_BADFORMAT;   /* beyond any device */
     if (is_pcm) {
         if (bits % 8 || !bits) return WAVERR_BADFORMAT;
         if (bits == 32 && (!valid || valid > bits)) return WAVERR_BADFORMAT;
@@ -619,24 +644,26 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
     if (!(flags & WAVE_FORMAT_QUERY) && (!out || !tt_mem_writable(out, sizeof(*out)))) return MMSYSERR_INVALPARAM;
-    if (!fmt_readable(fmt)) return MMSYSERR_INVALPARAM;
+    std::vector<BYTE> fmt_buf;
+    if (!snapshot_fmt(fmt, fmt_buf)) return MMSYSERR_INVALPARAM;
+    const WAVEFORMATEX_ *sfmt = (const WAVEFORMATEX_ *)fmt_buf.data();
     if (id == WAVE_MAPPER ? !num_devs(eRender_) : id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;   /* no device: no mapper either */
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
-    if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
+    if (MMRESULT r = check_format(sfmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     wave_out *w = new (std::nothrow) wave_out();
     if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
-    memcpy(&w->fmt, fmt, 16);
+    memcpy(&w->fmt, sfmt, 16);
     w->fmt.cbSize = 0;   /* the plain header for the byte arithmetic; WASAPI gets the full format */
-    w->ep_align = fmt->nBlockAlign;
-    if (tt_acm::parse(fmt, &w->acm) && tt_acm::decodable(w->acm)) {   /* the mapper's conversion: 16-bit PCM */
+    w->ep_align = sfmt->nBlockAlign;
+    if (tt_acm::parse(sfmt, &w->acm) && tt_acm::decodable(w->acm)) {   /* the mapper's conversion: 16-bit PCM */
         w->codec = true;
         WAVEFORMATEX_ pcm = { 1, w->acm.channels, w->acm.rate, w->acm.rate * 2u * w->acm.channels, (WORD)(2 * w->acm.channels), 16, 0 };
         w->ep_align = pcm.nBlockAlign;
         wasapi_format(&pcm, &w->wfx);
-    } else wasapi_format(fmt, &w->wfx);
+    } else wasapi_format(sfmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
@@ -1155,23 +1182,25 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (!(flags & WAVE_FORMAT_QUERY) && !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     UINT n = num_devs(eCapture_);
-    if (!fmt_readable(fmt)) return MMSYSERR_INVALPARAM;
+    std::vector<BYTE> fmt_buf;
+    if (!snapshot_fmt(fmt, fmt_buf)) return MMSYSERR_INVALPARAM;
+    const WAVEFORMATEX_ *sfmt = (const WAVEFORMATEX_ *)fmt_buf.data();
     if (id == WAVE_MAPPER ? !n : id >= n) return id == WAVE_MAPPER ? MMSYSERR_NODRIVER : MMSYSERR_BADDEVICEID;
-    if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
+    if (MMRESULT r = check_format(sfmt, flags & WAVE_FORMAT_DIRECT)) return r;
     /* recording into ADPCM through the mapper is not available (A-law/u-law are) */
-    if (fmt->wFormatTag == tt_acm::TAG_IMA || fmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
+    if (sfmt->wFormatTag == tt_acm::TAG_IMA || sfmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     wave_in *w = new (std::nothrow) wave_in();
     if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
-    memcpy(&w->fmt, fmt, 16);
+    memcpy(&w->fmt, sfmt, 16);
     w->fmt.cbSize = 0;
-    if (fmt->wFormatTag == tt_acm::TAG_ALAW || fmt->wFormatTag == tt_acm::TAG_MULAW) {
-        w->g711 = fmt->wFormatTag;
-        WAVEFORMATEX_ pcm = { 1, fmt->nChannels, fmt->nSamplesPerSec, fmt->nSamplesPerSec * 2u * fmt->nChannels, (WORD)(2 * fmt->nChannels), 16, 0 };
+    if (sfmt->wFormatTag == tt_acm::TAG_ALAW || sfmt->wFormatTag == tt_acm::TAG_MULAW) {
+        w->g711 = sfmt->wFormatTag;
+        WAVEFORMATEX_ pcm = { 1, sfmt->nChannels, sfmt->nSamplesPerSec, sfmt->nSamplesPerSec * 2u * sfmt->nChannels, (WORD)(2 * sfmt->nChannels), 16, 0 };
         wasapi_format(&pcm, &w->wfx);
-    } else wasapi_format(fmt, &w->wfx);
+    } else wasapi_format(sfmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);

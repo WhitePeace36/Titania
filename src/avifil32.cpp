@@ -2098,18 +2098,22 @@ HRESULT AviFileImpl::flush_locked()
 
 HRESULT WINAPI AviFileImpl::Info(AVIFILEINFOW_ *pfi, LONG lSize)
 {
-    if (!pfi) return AVIERR_BADPARAM_;
+    if (!pfi || !tt_mem_writable(pfi, sizeof(AVIFILEINFOW_))) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
     if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
-    MutexGuard lk(&mutex_);
-    recompute_file_info_locked();
-    memcpy(pfi, &file_info_, sizeof(AVIFILEINFOW_));
+    AVIFILEINFOW_ out{};
+    {
+        MutexGuard lk(&mutex_);
+        recompute_file_info_locked();
+        out = file_info_;
+    }
+    memcpy(pfi, &out, sizeof(AVIFILEINFOW_));
     return AVIERR_OK_;
 }
 
 HRESULT WINAPI AviFileImpl::GetStream(IAVIStream_ **ppStream, DWORD fccType, LONG lParam)
 {
-    if (!ppStream) return AVIERR_BADPARAM_;
+    if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return AVIERR_BADPARAM_;
     *ppStream = nullptr;
     if (lParam < 0) return AVIERR_NODATA_;
 
@@ -2137,19 +2141,23 @@ HRESULT WINAPI AviFileImpl::GetStream(IAVIStream_ **ppStream, DWORD fccType, LON
 
 HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_ *psi)
 {
-    if (!ppStream || !psi) return AVIERR_BADPARAM_;
+    if (!ppStream || !psi || !tt_mem_writable(ppStream, sizeof(*ppStream)) ||
+        !tt_mem_readable(psi, sizeof(*psi)))
+        return AVIERR_BADPARAM_;
     *ppStream = nullptr;
+    AVISTREAMINFOW_ in_info{};
+    memcpy(&in_info, psi, sizeof in_info);
 
     AviStreamImpl *st;
     {
         MutexGuard lk(&mutex_);
         if (!writable_) return AVIERR_READONLY_;
         if (streams_.size() >= MAX_STREAMS) return AVIERR_MEMORY_;
-        if (is_wav_ && psi->fccType != STREAMTYPE_AUDIO) return AVIERR_UNSUPPORTED_;
-        if (psi->dwSampleSize > MAX_CHUNK_BYTES) return AVIERR_BADPARAM_;
+        if (is_wav_ && in_info.fccType != STREAMTYPE_AUDIO) return AVIERR_UNSUPPORTED_;
+        if (in_info.dwSampleSize > MAX_CHUNK_BYTES) return AVIERR_BADPARAM_;
 
         StreamData sd{};
-        sd.info = *psi;
+        sd.info = in_info;
         sd.info.szName[63] = 0;
         sd.info.dwLength = 0;
         sd.info.dwCaps = AVIFILECAPS_CANREAD_ | AVIFILECAPS_CANWRITE_;
@@ -2177,6 +2185,12 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
 {
     if (cbData < 0 || (cbData > 0 && !lpData)) return AVIERR_BADPARAM_;
     if ((size_t)cbData > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
+    std::vector<uint8_t> data;
+    if (cbData > 0) {
+        if (!tt_mem_readable(lpData, (size_t)cbData)) return AVIERR_BADPARAM_;
+        data.resize((size_t)cbData);
+        memcpy(data.data(), lpData, (size_t)cbData);
+    }
 
     MutexGuard lk(&mutex_);
     if (!writable_) return AVIERR_READONLY_;
@@ -2186,8 +2200,7 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
             uint64_t old_sz = ec.data.size();
             uint64_t base = extra_mem_used_ >= old_sz ? extra_mem_used_ - old_sz : 0;
             if (base + (uint64_t)cbData > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
-            ec.data.resize((size_t)cbData);
-            if (cbData > 0) memcpy(ec.data.data(), lpData, (size_t)cbData);
+            ec.data = std::move(data);
             extra_mem_used_ = base + (uint64_t)cbData;
             dirty_ = true;
             return AVIERR_OK_;
@@ -2197,8 +2210,7 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
     if (extra_mem_used_ + (uint64_t)cbData > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
     ExtraChunk ec;
     ec.fcc = ckid;
-    ec.data.resize((size_t)cbData);
-    if (cbData > 0) memcpy(ec.data.data(), lpData, (size_t)cbData);
+    ec.data = std::move(data);
     extra_mem_used_ += (uint64_t)cbData;
     file_extra_.push_back(std::move(ec));
     dirty_ = true;
@@ -2207,26 +2219,42 @@ HRESULT WINAPI AviFileImpl::WriteData(DWORD ckid, void *lpData, LONG cbData)
 
 HRESULT WINAPI AviFileImpl::ReadData(DWORD ckid, void *lpData, LONG *lpcbData)
 {
-    if (!lpcbData) return AVIERR_BADPARAM_;
-    MutexGuard lk(&mutex_);
-    for (const auto &ec : file_extra_) {
-        if (ec.fcc == ckid) {
-            LONG need = (LONG)ec.data.size();
-            if (!lpData) {
-                *lpcbData = need;
-                return AVIERR_OK_;
+    if (!lpcbData || !tt_mem_writable(lpcbData, sizeof(*lpcbData))) return AVIERR_BADPARAM_;
+    LONG cap = 0;
+    memcpy(&cap, lpcbData, sizeof cap);
+
+    bool found = false;
+    LONG need = 0;
+    std::vector<uint8_t> out;
+    {
+        MutexGuard lk(&mutex_);
+        for (const auto &ec : file_extra_) {
+            if (ec.fcc == ckid) {
+                found = true;
+                need = (LONG)ec.data.size();
+                if (lpData && cap >= need && need > 0) out = ec.data;
+                break;
             }
-            if (*lpcbData < need) {
-                *lpcbData = need;
-                return AVIERR_BUFFERTOOSMALL_;
-            }
-            if (need > 0) memcpy(lpData, ec.data.data(), (size_t)need);
-            *lpcbData = need;
-            return AVIERR_OK_;
         }
     }
-    *lpcbData = 0;
-    return AVIERR_NODATA_;
+    if (!found) {
+        *lpcbData = 0;
+        return AVIERR_NODATA_;
+    }
+    if (!lpData) {
+        *lpcbData = need;
+        return AVIERR_OK_;
+    }
+    if (cap < need) {
+        *lpcbData = need;
+        return AVIERR_BUFFERTOOSMALL_;
+    }
+    if (need > 0) {
+        if (!tt_mem_writable(lpData, (size_t)need)) return AVIERR_BADPARAM_;
+        memcpy(lpData, out.data(), (size_t)need);
+    }
+    *lpcbData = need;
+    return AVIERR_OK_;
 }
 
 HRESULT WINAPI AviFileImpl::EndRecord()
@@ -2334,13 +2362,17 @@ HRESULT WINAPI AviStreamImpl::Create(LONG_PTR lParam1, LONG_PTR lParam2)
 
 HRESULT WINAPI AviStreamImpl::Info(AVISTREAMINFOW_ *psi, LONG lSize)
 {
-    if (!psi) return AVIERR_BADPARAM_;
+    if (!psi || !tt_mem_writable(psi, sizeof(AVISTREAMINFOW_))) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
     if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
-    MutexGuard lk(&file_->mutex_);
-    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
-        return AVIERR_BADHANDLE_;
-    memcpy(psi, &file_->streams_[stream_idx_].info, sizeof(AVISTREAMINFOW_));
+    AVISTREAMINFOW_ out{};
+    {
+        MutexGuard lk(&file_->mutex_);
+        if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
+            return AVIERR_BADHANDLE_;
+        out = file_->streams_[stream_idx_].info;
+    }
+    memcpy(psi, &out, sizeof(AVISTREAMINFOW_));
     return AVIERR_OK_;
 }
 
@@ -2420,41 +2452,57 @@ LONG WINAPI AviStreamImpl::FindSample(LONG lPos, LONG lFlags)
 HRESULT WINAPI AviStreamImpl::ReadFormat(LONG lPos, void *lpFormat, LONG *lpcbFormat)
 {
     (void)lPos;
-    if (!lpcbFormat) return AVIERR_BADPARAM_;
-    MutexGuard lk(&file_->mutex_);
-    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
-        return AVIERR_BADHANDLE_;
-    const StreamData &s = file_->streams_[stream_idx_];
-    if (!s.has_format) {
+    if (!lpcbFormat || !tt_mem_writable(lpcbFormat, sizeof(*lpcbFormat))) return AVIERR_BADPARAM_;
+    LONG cap = 0;
+    memcpy(&cap, lpcbFormat, sizeof cap);
+
+    bool has_fmt = false;
+    LONG need = 0;
+    std::vector<uint8_t> out;
+    {
+        MutexGuard lk(&file_->mutex_);
+        if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
+            return AVIERR_BADHANDLE_;
+        const StreamData &s = file_->streams_[stream_idx_];
+        has_fmt = s.has_format;
+        if (has_fmt) {
+            need = (LONG)s.format.size();
+            if (lpFormat && cap > 0 && need > 0) {
+                size_t ncopy = (size_t)(cap < need ? cap : need);
+                out.assign(s.format.begin(), s.format.begin() + ncopy);
+            }
+        }
+    }
+    if (!has_fmt) {
         *lpcbFormat = 0;
         return AVIERR_NODATA_;
     }
-    LONG need = (LONG)s.format.size();
     if (!lpFormat) {
         *lpcbFormat = need;
         return AVIERR_OK_;
     }
-    if (*lpcbFormat < need) {
-        if (*lpcbFormat > 0) memcpy(lpFormat, s.format.data(), (size_t)*lpcbFormat);
-        *lpcbFormat = need;
-        return AVIERR_BUFFERTOOSMALL_;
+    if (!out.empty()) {
+        if (!tt_mem_writable(lpFormat, out.size())) return AVIERR_BADPARAM_;
+        memcpy(lpFormat, out.data(), out.size());
     }
-    if (need > 0) memcpy(lpFormat, s.format.data(), (size_t)need);
     *lpcbFormat = need;
-    return AVIERR_OK_;
+    return (cap < need) ? AVIERR_BUFFERTOOSMALL_ : AVIERR_OK_;
 }
 
 HRESULT WINAPI AviStreamImpl::SetFormat(LONG lPos, void *lpFormat, LONG cbFormat)
 {
     (void)lPos;
     if (!lpFormat || cbFormat <= 0 || (size_t)cbFormat > MAX_FORMAT_SIZE) return AVIERR_BADPARAM_;
+    if (!tt_mem_readable(lpFormat, (size_t)cbFormat)) return AVIERR_BADPARAM_;
+    std::vector<uint8_t> fmt((size_t)cbFormat);
+    memcpy(fmt.data(), lpFormat, (size_t)cbFormat);
+
     MutexGuard lk(&file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return AVIERR_BADHANDLE_;
     StreamData &s = file_->streams_[stream_idx_];
-    s.format.resize((size_t)cbFormat);
-    memcpy(s.format.data(), lpFormat, (size_t)cbFormat);
+    s.format = std::move(fmt);
     s.has_format = true;
     s.info.dwFormatChangeCount++;
 
@@ -2478,188 +2526,238 @@ HRESULT WINAPI AviStreamImpl::SetFormat(LONG lPos, void *lpFormat, LONG cbFormat
 
 HRESULT WINAPI AviStreamImpl::Read(LONG lStart, LONG lSamples, void *lpBuffer, LONG cbBuffer, LONG *plBytes, LONG *plSamples)
 {
+    if ((plBytes && !tt_mem_writable(plBytes, sizeof(*plBytes))) ||
+        (plSamples && !tt_mem_writable(plSamples, sizeof(*plSamples))))
+        return AVIERR_BADPARAM_;
     if (lpBuffer && cbBuffer < 0) {
         if (plBytes) *plBytes = 0;
         if (plSamples) *plSamples = 0;
         return AVIERR_BADSIZE_;
     }
 
-    MutexGuard lk(&file_->mutex_);
-    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted) {
-        if (plBytes) *plBytes = 0;
-        if (plSamples) *plSamples = 0;
-        return AVIERR_BADHANDLE_;
-    }
-    const StreamData &s = file_->streams_[stream_idx_];
-
-    int64_t start = (int64_t)s.info.dwStart;
-    int64_t end   = start + (int64_t)s.info.dwLength;
-    if ((int64_t)lStart < start) return AVIERR_BADPARAM_;
-    if (plBytes) *plBytes = 0;
-    if (plSamples) *plSamples = 0;
-    if ((int64_t)lStart >= end) return lpBuffer ? AVIERR_FILEREAD_ : AVIERR_ERROR_;
-
-    uint64_t rel_sample = (uint64_t)((int64_t)lStart - start);
-    uint64_t avail_samples = (uint64_t)(end - (int64_t)lStart);
-
-    if (s.info.dwSampleSize == 0) {
-        /* Variable-size chunk stream: 1 chunk = 1 sample */
-        if (rel_sample >= s.chunks.size()) return AVIERR_FILEREAD_;
-        const SampleChunk &c = s.chunks[(size_t)rel_sample];
-        if (lSamples == 0) return AVIERR_OK_;
-        if (lSamples < 0 && lSamples != AVISTREAMREAD_CONVENIENT_) return AVIERR_BADPARAM_;
-
-        if (!lpBuffer) {
-            if (plBytes) *plBytes = (LONG)c.size;
-            if (plSamples) *plSamples = 1;
-            return AVIERR_OK_;
-        }
-        if ((uint32_t)cbBuffer < c.size) {
-            if (plBytes) *plBytes = (LONG)c.size;
-            return AVIERR_BUFFERTOOSMALL_;
-        }
-        if (c.size > 0) {
-            if (c.from_file) {
-                if (!pread_exact(file_->fd_, c.file_offset, lpBuffer, c.size)) return AVIERR_FILEREAD_;
+    HRESULT hr = AVIERR_OK_;
+    LONG out_bytes = 0, out_samples = 0;
+    bool write_counts = false;
+    std::vector<uint8_t> buf;
+    {
+        MutexGuard lk(&file_->mutex_);
+        if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted) {
+            write_counts = true;
+            hr = AVIERR_BADHANDLE_;
+        } else {
+            const StreamData &s = file_->streams_[stream_idx_];
+            int64_t start = (int64_t)s.info.dwStart;
+            int64_t end   = start + (int64_t)s.info.dwLength;
+            if ((int64_t)lStart < start) {
+                hr = AVIERR_BADPARAM_;
+            } else if ((int64_t)lStart >= end) {
+                write_counts = true;
+                hr = lpBuffer ? AVIERR_FILEREAD_ : AVIERR_ERROR_;
             } else {
-                if (c.mem_data.size() < c.size) return AVIERR_INTERNAL_;
-                memcpy(lpBuffer, c.mem_data.data(), c.size);
-            }
-        }
-        if (plBytes) *plBytes = (LONG)c.size;
-        if (plSamples) *plSamples = 1;
-        return AVIERR_OK_;
-    }
+                write_counts = true;
+                uint64_t rel_sample = (uint64_t)((int64_t)lStart - start);
+                uint64_t avail_samples = (uint64_t)(end - (int64_t)lStart);
 
-    /* Fixed-size sample stream (e.g. PCM audio) */
-    uint64_t ss = (uint64_t)s.info.dwSampleSize;
-    if (rel_sample > UINT64_MAX / ss) return AVIERR_NODATA_;
-    uint64_t req_samples = 0;
-    if (lSamples == AVISTREAMREAD_CONVENIENT_) {
-        if (!lpBuffer) req_samples = std::min<uint64_t>(avail_samples, 65536ULL / ss ? 65536ULL / ss : 1ULL);
-        else req_samples = std::min<uint64_t>(avail_samples, (uint64_t)cbBuffer / ss);
-    } else if (lSamples < 0) {
-        return AVIERR_BADPARAM_;
-    } else {
-        req_samples = std::min<uint64_t>((uint64_t)lSamples, avail_samples);
-    }
-
-    if (req_samples == 0) return AVIERR_OK_;
-    if (lpBuffer) {
-        uint64_t fit = (uint64_t)cbBuffer / ss;
-        if (fit == 0) {
-            if (plBytes) *plBytes = (LONG)ss;
-            return AVIERR_BUFFERTOOSMALL_;
-        }
-        if (req_samples > fit) req_samples = fit;
-    }
-
-    if (req_samples > (uint64_t)INT32_MAX / ss) {
-        req_samples = (uint64_t)INT32_MAX / ss;
-    }
-    uint64_t want_bytes = req_samples * ss;
-
-    if (!lpBuffer) {
-        if (plBytes) *plBytes = (LONG)want_bytes;
-        if (plSamples) *plSamples = (LONG)req_samples;
-        return AVIERR_OK_;
-    }
-
-    uint64_t target_byte = rel_sample * ss;
-    uint64_t cur_byte = 0;
-    uint64_t copied = 0;
-    uint8_t *dst = (uint8_t *)lpBuffer;
-
-    for (const auto &c : s.chunks) {
-        uint64_t cend = cur_byte + (uint64_t)c.size;
-        if (cend > target_byte && copied < want_bytes) {
-            uint64_t off_in_chunk = (target_byte > cur_byte) ? (target_byte - cur_byte) : 0;
-            uint64_t take = std::min<uint64_t>((uint64_t)c.size - off_in_chunk, want_bytes - copied);
-            if (take > 0) {
-                if (c.from_file) {
-                    if (!pread_exact(file_->fd_, c.file_offset + off_in_chunk, dst + copied, (size_t)take))
-                        return AVIERR_FILEREAD_;
+                if (s.info.dwSampleSize == 0) {
+                    /* Variable-size chunk stream: 1 chunk = 1 sample */
+                    if (rel_sample >= s.chunks.size()) {
+                        hr = AVIERR_FILEREAD_;
+                    } else if (lSamples == 0) {
+                        hr = AVIERR_OK_;
+                    } else if (lSamples < 0 && lSamples != AVISTREAMREAD_CONVENIENT_) {
+                        hr = AVIERR_BADPARAM_;
+                    } else {
+                        const SampleChunk &c = s.chunks[(size_t)rel_sample];
+                        if (!lpBuffer) {
+                            out_bytes = (LONG)c.size;
+                            out_samples = 1;
+                            hr = AVIERR_OK_;
+                        } else if ((uint32_t)cbBuffer < c.size) {
+                            out_bytes = (LONG)c.size;
+                            hr = AVIERR_BUFFERTOOSMALL_;
+                        } else {
+                            if (c.size > 0) {
+                                buf.resize(c.size);
+                                if (c.from_file) {
+                                    if (!pread_exact(file_->fd_, c.file_offset, buf.data(), c.size)) hr = AVIERR_FILEREAD_;
+                                } else {
+                                    if (c.mem_data.size() < c.size) hr = AVIERR_INTERNAL_;
+                                    else memcpy(buf.data(), c.mem_data.data(), c.size);
+                                }
+                            }
+                            if (hr == AVIERR_OK_) {
+                                out_bytes = (LONG)c.size;
+                                out_samples = 1;
+                            }
+                        }
+                    }
                 } else {
-                    if (off_in_chunk + take > c.mem_data.size()) return AVIERR_INTERNAL_;
-                    memcpy(dst + copied, c.mem_data.data() + off_in_chunk, (size_t)take);
+                    /* Fixed-size sample stream (e.g. PCM audio) */
+                    uint64_t ss = (uint64_t)s.info.dwSampleSize;
+                    if (rel_sample > UINT64_MAX / ss) {
+                        hr = AVIERR_NODATA_;
+                    } else {
+                        uint64_t req_samples = 0;
+                        if (lSamples == AVISTREAMREAD_CONVENIENT_) {
+                            if (!lpBuffer) req_samples = std::min<uint64_t>(avail_samples, 65536ULL / ss ? 65536ULL / ss : 1ULL);
+                            else req_samples = std::min<uint64_t>(avail_samples, (uint64_t)cbBuffer / ss);
+                        } else if (lSamples < 0) {
+                            hr = AVIERR_BADPARAM_;
+                        } else {
+                            req_samples = std::min<uint64_t>((uint64_t)lSamples, avail_samples);
+                        }
+
+                        if (hr == AVIERR_OK_ && req_samples > 0) {
+                            if (lpBuffer) {
+                                uint64_t fit = (uint64_t)cbBuffer / ss;
+                                if (fit == 0) {
+                                    out_bytes = (LONG)ss;
+                                    hr = AVIERR_BUFFERTOOSMALL_;
+                                } else if (req_samples > fit) {
+                                    req_samples = fit;
+                                }
+                            }
+                            if (hr == AVIERR_OK_) {
+                                if (req_samples > (uint64_t)INT32_MAX / ss)
+                                    req_samples = (uint64_t)INT32_MAX / ss;
+                                uint64_t want_bytes = req_samples * ss;
+                                if (!lpBuffer) {
+                                    out_bytes = (LONG)want_bytes;
+                                    out_samples = (LONG)req_samples;
+                                } else {
+                                    buf.resize((size_t)want_bytes);
+                                    uint64_t target_byte = rel_sample * ss;
+                                    uint64_t cur_byte = 0;
+                                    uint64_t copied = 0;
+                                    for (const auto &c : s.chunks) {
+                                        uint64_t cend = cur_byte + (uint64_t)c.size;
+                                        if (cend > target_byte && copied < want_bytes) {
+                                            uint64_t off_in_chunk = (target_byte > cur_byte) ? (target_byte - cur_byte) : 0;
+                                            uint64_t take = std::min<uint64_t>((uint64_t)c.size - off_in_chunk, want_bytes - copied);
+                                            if (take > 0) {
+                                                if (c.from_file) {
+                                                    if (!pread_exact(file_->fd_, c.file_offset + off_in_chunk, buf.data() + copied, (size_t)take)) {
+                                                        hr = AVIERR_FILEREAD_;
+                                                        break;
+                                                    }
+                                                } else {
+                                                    if (off_in_chunk + take > c.mem_data.size()) {
+                                                        hr = AVIERR_INTERNAL_;
+                                                        break;
+                                                    }
+                                                    memcpy(buf.data() + copied, c.mem_data.data() + off_in_chunk, (size_t)take);
+                                                }
+                                                copied += take;
+                                            }
+                                        }
+                                        cur_byte = cend;
+                                        if (copied >= want_bytes) break;
+                                    }
+                                    if (hr == AVIERR_OK_) {
+                                        buf.resize((size_t)copied);
+                                        uint64_t got_samples = copied / ss;
+                                        out_bytes = (LONG)(got_samples * ss);
+                                        out_samples = (LONG)got_samples;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                copied += take;
             }
         }
-        cur_byte = cend;
-        if (copied >= want_bytes) break;
     }
 
-    uint64_t got_samples = copied / ss;
-    if (plBytes) *plBytes = (LONG)(got_samples * ss);
-    if (plSamples) *plSamples = (LONG)got_samples;
-    return AVIERR_OK_;
+    if (hr == AVIERR_OK_ && lpBuffer && !buf.empty()) {
+        if (!tt_mem_writable(lpBuffer, buf.size())) {
+            if (plBytes) *plBytes = 0;
+            if (plSamples) *plSamples = 0;
+            return AVIERR_BADPARAM_;
+        }
+        memcpy(lpBuffer, buf.data(), buf.size());
+    }
+    if (write_counts) {
+        if (plBytes) *plBytes = out_bytes;
+        if (plSamples) *plSamples = out_samples;
+    }
+    return hr;
 }
 
 HRESULT WINAPI AviStreamImpl::Write(LONG lStart, LONG lSamples, void *lpBuffer, LONG cbBuffer, DWORD dwFlags, LONG *plSampWritten, LONG *plBytesWritten)
 {
+    if ((plSampWritten && !tt_mem_writable(plSampWritten, sizeof(*plSampWritten))) ||
+        (plBytesWritten && !tt_mem_writable(plBytesWritten, sizeof(*plBytesWritten))))
+        return AVIERR_BADPARAM_;
     if (plSampWritten) *plSampWritten = 0;
     if (plBytesWritten) *plBytesWritten = 0;
     if (cbBuffer < 0 || (cbBuffer > 0 && !lpBuffer)) return AVIERR_BADPARAM_;
     if ((size_t)cbBuffer > MAX_CHUNK_BYTES) return AVIERR_MEMORY_;
 
-    MutexGuard lk(&file_->mutex_);
-    if (!file_->writable_) return AVIERR_READONLY_;
-    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
-        return AVIERR_BADHANDLE_;
-    StreamData &s = file_->streams_[stream_idx_];
-    if (!s.has_format) return AVIERR_BADFORMAT_;
-
-    if (s.chunks.size() >= MAX_INDEX_ENTRIES) return AVIERR_MEMORY_;
-    if (file_->write_mem_used_ + (uint64_t)cbBuffer > MAX_WRITE_MEM) return AVIERR_MEMORY_;
+    std::vector<uint8_t> data;
+    if (cbBuffer > 0) {
+        if (!tt_mem_readable(lpBuffer, (size_t)cbBuffer)) return AVIERR_BADPARAM_;
+        data.resize((size_t)cbBuffer);
+        memcpy(data.data(), lpBuffer, (size_t)cbBuffer);
+    }
 
     LONG samples_written = lSamples;
-    if (s.info.dwSampleSize > 0) {
-        if ((uint32_t)cbBuffer % s.info.dwSampleSize != 0) return AVIERR_BADSIZE_;
-        samples_written = (LONG)((uint32_t)cbBuffer / s.info.dwSampleSize);
-    } else {
-        if (samples_written <= 0) samples_written = 1;
-    }
+    {
+        MutexGuard lk(&file_->mutex_);
+        if (!file_->writable_) return AVIERR_READONLY_;
+        if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
+            return AVIERR_BADHANDLE_;
+        StreamData &s = file_->streams_[stream_idx_];
+        if (!s.has_format) return AVIERR_BADFORMAT_;
 
-    DWORD ckid = 0;
-    if (s.info.fccType == STREAMTYPE_AUDIO) {
-        ckid = make_avi_ckid((int)stream_idx_, 'w', 'b');
-    } else if (s.info.fccType == STREAMTYPE_VIDEO) {
-        bool uncompressed = true;
-        if (s.format.size() >= sizeof(BITMAPINFOHEADER_)) {
-            BITMAPINFOHEADER_ bih;
-            memcpy(&bih, s.format.data(), sizeof bih);
-            uncompressed = (bih.biCompression == BI_RGB_);
+        if (s.chunks.size() >= MAX_INDEX_ENTRIES) return AVIERR_MEMORY_;
+        if (file_->write_mem_used_ + (uint64_t)cbBuffer > MAX_WRITE_MEM) return AVIERR_MEMORY_;
+
+        if (s.info.dwSampleSize > 0) {
+            if ((uint32_t)cbBuffer % s.info.dwSampleSize != 0) return AVIERR_BADSIZE_;
+            samples_written = (LONG)((uint32_t)cbBuffer / s.info.dwSampleSize);
+        } else {
+            if (samples_written <= 0) samples_written = 1;
         }
-        ckid = make_avi_ckid((int)stream_idx_, 'd', uncompressed ? 'b' : 'c');
-    } else {
-        ckid = make_avi_ckid((int)stream_idx_, 'd', 'c');
-    }
 
-    (void)lStart; /* Sequential append matching Windows AVIFile write semantics */
-    SampleChunk sc;
-    sc.size = (uint32_t)cbBuffer;
-    sc.ckid = ckid;
-    sc.flags = dwFlags;
-    sc.write_seq = file_->next_write_seq_++;
-    sc.from_file = false;
-    if (cbBuffer > 0) {
-        sc.mem_data.resize((size_t)cbBuffer);
-        memcpy(sc.mem_data.data(), lpBuffer, (size_t)cbBuffer);
-        file_->write_mem_used_ += (uint64_t)cbBuffer;
-    }
+        DWORD ckid = 0;
+        if (s.info.fccType == STREAMTYPE_AUDIO) {
+            ckid = make_avi_ckid((int)stream_idx_, 'w', 'b');
+        } else if (s.info.fccType == STREAMTYPE_VIDEO) {
+            bool uncompressed = true;
+            if (s.format.size() >= sizeof(BITMAPINFOHEADER_)) {
+                BITMAPINFOHEADER_ bih;
+                memcpy(&bih, s.format.data(), sizeof bih);
+                uncompressed = (bih.biCompression == BI_RGB_);
+            }
+            ckid = make_avi_ckid((int)stream_idx_, 'd', uncompressed ? 'b' : 'c');
+        } else {
+            ckid = make_avi_ckid((int)stream_idx_, 'd', 'c');
+        }
 
-    s.chunks.push_back(std::move(sc));
-    s.total_bytes += (uint64_t)cbBuffer;
-    if (s.info.dwSampleSize > 0) {
-        uint64_t total_s = s.total_bytes / (uint64_t)s.info.dwSampleSize;
-        s.info.dwLength = total_s > UINT32_MAX ? UINT32_MAX : (DWORD)total_s;
-    } else {
-        s.info.dwLength = (DWORD)s.chunks.size();
+        (void)lStart; /* Sequential append matching Windows AVIFile write semantics */
+        SampleChunk sc;
+        sc.size = (uint32_t)cbBuffer;
+        sc.ckid = ckid;
+        sc.flags = dwFlags;
+        sc.write_seq = file_->next_write_seq_++;
+        sc.from_file = false;
+        if (cbBuffer > 0) {
+            sc.mem_data = std::move(data);
+            file_->write_mem_used_ += (uint64_t)cbBuffer;
+        }
+
+        s.chunks.push_back(std::move(sc));
+        s.total_bytes += (uint64_t)cbBuffer;
+        if (s.info.dwSampleSize > 0) {
+            uint64_t total_s = s.total_bytes / (uint64_t)s.info.dwSampleSize;
+            s.info.dwLength = total_s > UINT32_MAX ? UINT32_MAX : (DWORD)total_s;
+        } else {
+            s.info.dwLength = (DWORD)s.chunks.size();
+        }
+        if ((DWORD)cbBuffer > s.info.dwSuggestedBufferSize) s.info.dwSuggestedBufferSize = (DWORD)cbBuffer;
+        file_->dirty_ = true;
+        file_->recompute_file_info_locked();
     }
-    if ((DWORD)cbBuffer > s.info.dwSuggestedBufferSize) s.info.dwSuggestedBufferSize = (DWORD)cbBuffer;
-    file_->dirty_ = true;
-    file_->recompute_file_info_locked();
 
     if (plSampWritten) *plSampWritten = samples_written;
     if (plBytesWritten) *plBytesWritten = cbBuffer;
@@ -2674,34 +2772,49 @@ HRESULT WINAPI AviStreamImpl::Delete(LONG lStart, LONG lSamples)
 
 HRESULT WINAPI AviStreamImpl::ReadData(DWORD fcc, void *lp, LONG *lpcb)
 {
-    if (!lpcb) return AVIERR_BADPARAM_;
-    MutexGuard lk(&file_->mutex_);
-    if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
-        return AVIERR_BADHANDLE_;
-    const StreamData &s = file_->streams_[stream_idx_];
+    if (!lpcb || !tt_mem_writable(lpcb, sizeof(*lpcb))) return AVIERR_BADPARAM_;
+    LONG cap = 0;
+    memcpy(&cap, lpcb, sizeof cap);
 
-    const std::vector<uint8_t> *found = nullptr;
-    if (fcc == FCC_STRD && !s.strd.empty()) {
-        found = &s.strd;
-    } else {
-        for (const auto &ec : s.extra) {
-            if (ec.fcc == fcc) { found = &ec.data; break; }
+    bool found = false;
+    LONG need = 0;
+    std::vector<uint8_t> out;
+    {
+        MutexGuard lk(&file_->mutex_);
+        if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
+            return AVIERR_BADHANDLE_;
+        const StreamData &s = file_->streams_[stream_idx_];
+
+        const std::vector<uint8_t> *src = nullptr;
+        if (fcc == FCC_STRD && !s.strd.empty()) {
+            src = &s.strd;
+        } else {
+            for (const auto &ec : s.extra) {
+                if (ec.fcc == fcc) { src = &ec.data; break; }
+            }
+        }
+        if (src) {
+            found = true;
+            need = (LONG)src->size();
+            if (lp && cap >= need && need > 0) out = *src;
         }
     }
     if (!found) {
         *lpcb = 0;
         return AVIERR_NODATA_;
     }
-    LONG need = (LONG)found->size();
     if (!lp) {
         *lpcb = need;
         return AVIERR_OK_;
     }
-    if (*lpcb < need) {
+    if (cap < need) {
         *lpcb = need;
         return AVIERR_BUFFERTOOSMALL_;
     }
-    if (need > 0) memcpy(lp, found->data(), (size_t)need);
+    if (need > 0) {
+        if (!tt_mem_writable(lp, (size_t)need)) return AVIERR_BADPARAM_;
+        memcpy(lp, out.data(), (size_t)need);
+    }
     *lpcb = need;
     return AVIERR_OK_;
 }
@@ -2710,6 +2823,13 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
 {
     if (cb < 0 || (cb > 0 && !lp)) return AVIERR_BADPARAM_;
     if ((size_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
+    std::vector<uint8_t> data;
+    if (cb > 0) {
+        if (!tt_mem_readable(lp, (size_t)cb)) return AVIERR_BADPARAM_;
+        data.resize((size_t)cb);
+        memcpy(data.data(), lp, (size_t)cb);
+    }
+
     MutexGuard lk(&file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
@@ -2720,8 +2840,7 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
         uint64_t old_sz = s.strd.size();
         uint64_t base = file_->extra_mem_used_ >= old_sz ? file_->extra_mem_used_ - old_sz : 0;
         if (base + (uint64_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
-        s.strd.resize((size_t)cb);
-        if (cb > 0) memcpy(s.strd.data(), lp, (size_t)cb);
+        s.strd = std::move(data);
         file_->extra_mem_used_ = base + (uint64_t)cb;
         file_->dirty_ = true;
         return AVIERR_OK_;
@@ -2731,8 +2850,7 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
             uint64_t old_sz = ec.data.size();
             uint64_t base = file_->extra_mem_used_ >= old_sz ? file_->extra_mem_used_ - old_sz : 0;
             if (base + (uint64_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
-            ec.data.resize((size_t)cb);
-            if (cb > 0) memcpy(ec.data.data(), lp, (size_t)cb);
+            ec.data = std::move(data);
             file_->extra_mem_used_ = base + (uint64_t)cb;
             file_->dirty_ = true;
             return AVIERR_OK_;
@@ -2742,8 +2860,7 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
     if (file_->extra_mem_used_ + (uint64_t)cb > MAX_EXTRA_SIZE) return AVIERR_MEMORY_;
     ExtraChunk ec;
     ec.fcc = fcc;
-    ec.data.resize((size_t)cb);
-    if (cb > 0) memcpy(ec.data.data(), lp, (size_t)cb);
+    ec.data = std::move(data);
     file_->extra_mem_used_ += (uint64_t)cb;
     s.extra.push_back(std::move(ec));
     file_->dirty_ = true;
@@ -2754,20 +2871,23 @@ HRESULT WINAPI AviStreamImpl::SetInfo(AVISTREAMINFOW_ *lpInfo, LONG cbInfo)
 {
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
     if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
+    AVISTREAMINFOW_ in_info{};
+    memcpy(&in_info, lpInfo, sizeof in_info);
+
     MutexGuard lk(&file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
         return AVIERR_BADHANDLE_;
     StreamData &s = file_->streams_[stream_idx_];
-    s.info.dwFlags   = lpInfo->dwFlags;
-    s.info.wPriority = lpInfo->wPriority;
-    s.info.wLanguage = lpInfo->wLanguage;
-    s.info.dwScale   = lpInfo->dwScale;
-    s.info.dwRate    = lpInfo->dwRate;
-    s.info.dwStart   = lpInfo->dwStart;
-    s.info.dwQuality = lpInfo->dwQuality;
-    s.info.rcFrame   = lpInfo->rcFrame;
-    copy_wide_fixed(s.info.szName, 64, lpInfo->szName);
+    s.info.dwFlags   = in_info.dwFlags;
+    s.info.wPriority = in_info.wPriority;
+    s.info.wLanguage = in_info.wLanguage;
+    s.info.dwScale   = in_info.dwScale;
+    s.info.dwRate    = in_info.dwRate;
+    s.info.dwStart   = in_info.dwStart;
+    s.info.dwQuality = in_info.dwQuality;
+    s.info.rcFrame   = in_info.rcFrame;
+    copy_wide_fixed(s.info.szName, 64, in_info.szName);
     s.info.dwEditCount++;
     file_->dirty_ = true;
     file_->recompute_file_info_locked();
@@ -2819,11 +2939,15 @@ public:
     HRESULT WINAPI Create(LONG_PTR, LONG_PTR) override { return AVIERR_UNSUPPORTED_; }
     HRESULT WINAPI Info(AVISTREAMINFOW_ *psi, LONG lSize) override
     {
-        if (!psi) return AVIERR_BADPARAM_;
+        if (!psi || !tt_mem_writable(psi, sizeof(AVISTREAMINFOW_))) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
         if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
-        MutexGuard lk(&mutex_);
-        memcpy(psi, &info_, sizeof(AVISTREAMINFOW_));
+        AVISTREAMINFOW_ out{};
+        {
+            MutexGuard lk(&mutex_);
+            out = info_;
+        }
+        memcpy(psi, &out, sizeof(AVISTREAMINFOW_));
         return AVIERR_OK_;
     }
     LONG WINAPI FindSample(LONG lPos, LONG lFlags) override
@@ -2844,63 +2968,111 @@ public:
     }
     HRESULT WINAPI ReadFormat(LONG, void *lpFormat, LONG *lpcbFormat) override
     {
-        if (!lpcbFormat) return AVIERR_BADPARAM_;
-        MutexGuard lk(&mutex_);
-        LONG need = (LONG)format_.size();
+        if (!lpcbFormat || !tt_mem_writable(lpcbFormat, sizeof(*lpcbFormat))) return AVIERR_BADPARAM_;
+        LONG cap = 0;
+        memcpy(&cap, lpcbFormat, sizeof cap);
+        LONG need = 0;
+        std::vector<uint8_t> out;
+        {
+            MutexGuard lk(&mutex_);
+            need = (LONG)format_.size();
+            if (lpFormat && cap >= need && need > 0) out = format_;
+        }
         if (!lpFormat) { *lpcbFormat = need; return AVIERR_OK_; }
-        if (*lpcbFormat < need) { *lpcbFormat = need; return AVIERR_BUFFERTOOSMALL_; }
-        if (need > 0) memcpy(lpFormat, format_.data(), (size_t)need);
+        if (cap < need) { *lpcbFormat = need; return AVIERR_BUFFERTOOSMALL_; }
+        if (need > 0) {
+            if (!tt_mem_writable(lpFormat, (size_t)need)) return AVIERR_BADPARAM_;
+            memcpy(lpFormat, out.data(), (size_t)need);
+        }
         *lpcbFormat = need;
         return AVIERR_OK_;
     }
     HRESULT WINAPI SetFormat(LONG, void *, LONG) override { return AVIERR_READONLY_; }
     HRESULT WINAPI Read(LONG lStart, LONG lSamples, void *lpBuffer, LONG cbBuffer, LONG *plBytes, LONG *plSamples) override
     {
+        if ((plBytes && !tt_mem_writable(plBytes, sizeof(*plBytes))) ||
+            (plSamples && !tt_mem_writable(plSamples, sizeof(*plSamples))))
+            return AVIERR_BADPARAM_;
         if (plBytes) *plBytes = 0;
         if (plSamples) *plSamples = 0;
         if (lpBuffer && cbBuffer < 0) return AVIERR_BADSIZE_;
         if (lSamples < 0 && lSamples != AVISTREAMREAD_CONVENIENT_) return AVIERR_BADPARAM_;
-        MutexGuard lk(&mutex_);
-        int64_t start = (int64_t)info_.dwStart;
-        int64_t end = start + (int64_t)info_.dwLength;
-        if ((int64_t)lStart < start || (int64_t)lStart >= end)
-            return AVIERR_FILEREAD_;
-        if (lSamples == 0) return AVIERR_OK_;
-        if (info_.dwSampleSize == 0) {
-            LONG sz = (LONG)payload_.size();
-            if (!lpBuffer) { if (plBytes) *plBytes = sz; if (plSamples) *plSamples = 1; return AVIERR_OK_; }
-            if (cbBuffer < sz) { if (plBytes) *plBytes = sz; return AVIERR_BUFFERTOOSMALL_; }
-            if (sz > 0) memcpy(lpBuffer, payload_.data(), (size_t)sz);
-            if (plBytes) *plBytes = sz;
-            if (plSamples) *plSamples = 1;
-            return AVIERR_OK_;
+
+        HRESULT hr = AVIERR_OK_;
+        LONG out_bytes = 0, out_samples = 0;
+        std::vector<uint8_t> buf;
+        {
+            MutexGuard lk(&mutex_);
+            int64_t start = (int64_t)info_.dwStart;
+            int64_t end = start + (int64_t)info_.dwLength;
+            if ((int64_t)lStart < start || (int64_t)lStart >= end) {
+                hr = AVIERR_FILEREAD_;
+            } else if (lSamples == 0) {
+                hr = AVIERR_OK_;
+            } else if (info_.dwSampleSize == 0) {
+                LONG sz = (LONG)payload_.size();
+                if (!lpBuffer) {
+                    out_bytes = sz;
+                    out_samples = 1;
+                } else if (cbBuffer < sz) {
+                    out_bytes = sz;
+                    hr = AVIERR_BUFFERTOOSMALL_;
+                } else {
+                    if (sz > 0) buf = payload_;
+                    out_bytes = sz;
+                    out_samples = 1;
+                }
+            } else {
+                uint64_t ss = info_.dwSampleSize;
+                uint64_t rel = (uint64_t)((int64_t)lStart - start);
+                if (rel > UINT64_MAX / ss) {
+                    hr = AVIERR_NODATA_;
+                } else {
+                    uint64_t byte_off = rel * ss;
+                    if (byte_off >= payload_.size()) {
+                        hr = AVIERR_NODATA_;
+                    } else {
+                        uint64_t avail_by_len = (uint64_t)info_.dwLength - rel;
+                        uint64_t avail_by_buf = (payload_.size() - byte_off) / ss;
+                        uint64_t avail = std::min(avail_by_len, avail_by_buf);
+                        uint64_t req = (lSamples == AVISTREAMREAD_CONVENIENT_) ? avail : std::min<uint64_t>((uint64_t)lSamples, avail);
+                        if (req > 0) {
+                            if (lpBuffer) {
+                                uint64_t fit = (uint64_t)cbBuffer / ss;
+                                if (fit == 0) { out_bytes = (LONG)ss; hr = AVIERR_BUFFERTOOSMALL_; }
+                                else if (req > fit) req = fit;
+                            }
+                            if (hr == AVIERR_OK_) {
+                                if (req > (uint64_t)INT32_MAX / ss) req = (uint64_t)INT32_MAX / ss;
+                                uint64_t bytes = req * ss;
+                                if (lpBuffer && bytes > 0)
+                                    buf.assign(payload_.begin() + (ptrdiff_t)byte_off, payload_.begin() + (ptrdiff_t)(byte_off + bytes));
+                                out_bytes = (LONG)bytes;
+                                out_samples = (LONG)req;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        uint64_t ss = info_.dwSampleSize;
-        uint64_t rel = (uint64_t)((int64_t)lStart - start);
-        if (rel > UINT64_MAX / ss) return AVIERR_NODATA_;
-        uint64_t byte_off = rel * ss;
-        if (byte_off >= payload_.size()) return AVIERR_NODATA_;
-        uint64_t avail_by_len = (uint64_t)info_.dwLength - rel;
-        uint64_t avail_by_buf = (payload_.size() - byte_off) / ss;
-        uint64_t avail = std::min(avail_by_len, avail_by_buf);
-        uint64_t req = (lSamples == AVISTREAMREAD_CONVENIENT_) ? avail : std::min<uint64_t>((uint64_t)lSamples, avail);
-        if (req == 0) return AVIERR_OK_;
-        if (lpBuffer) {
-            uint64_t fit = (uint64_t)cbBuffer / ss;
-            if (fit == 0) { if (plBytes) *plBytes = (LONG)ss; return AVIERR_BUFFERTOOSMALL_; }
-            if (req > fit) req = fit;
+        if (hr == AVIERR_OK_ && lpBuffer && !buf.empty()) {
+            if (!tt_mem_writable(lpBuffer, buf.size())) return AVIERR_BADPARAM_;
+            memcpy(lpBuffer, buf.data(), buf.size());
         }
-        if (req > (uint64_t)INT32_MAX / ss) req = (uint64_t)INT32_MAX / ss;
-        uint64_t bytes = req * ss;
-        if (!lpBuffer) { if (plBytes) *plBytes = (LONG)bytes; if (plSamples) *plSamples = (LONG)req; return AVIERR_OK_; }
-        if (bytes > 0) memcpy(lpBuffer, payload_.data() + byte_off, (size_t)bytes);
-        if (plBytes) *plBytes = (LONG)bytes;
-        if (plSamples) *plSamples = (LONG)req;
-        return AVIERR_OK_;
+        if (plBytes) *plBytes = out_bytes;
+        if (plSamples) *plSamples = out_samples;
+        return hr;
     }
     HRESULT WINAPI Write(LONG, LONG, void *, LONG, DWORD, LONG *, LONG *) override { return AVIERR_READONLY_; }
     HRESULT WINAPI Delete(LONG, LONG) override { return AVIERR_READONLY_; }
-    HRESULT WINAPI ReadData(DWORD, void *, LONG *lpcb) override { if (lpcb) *lpcb = 0; return AVIERR_NODATA_; }
+    HRESULT WINAPI ReadData(DWORD, void *, LONG *lpcb) override
+    {
+        if (lpcb) {
+            if (!tt_mem_writable(lpcb, sizeof(*lpcb))) return AVIERR_BADPARAM_;
+            *lpcb = 0;
+        }
+        return AVIERR_NODATA_;
+    }
     HRESULT WINAPI WriteData(DWORD, void *, LONG) override { return AVIERR_READONLY_; }
     HRESULT WINAPI SetInfo(AVISTREAMINFOW_ *, LONG) override { return AVIERR_READONLY_; }
 };
@@ -2952,7 +3124,7 @@ public:
 
     HRESULT WINAPI Info(AVIFILEINFOW_ *pfi, LONG lSize) override
     {
-        if (!pfi) return AVIERR_BADPARAM_;
+        if (!pfi || !tt_mem_writable(pfi, sizeof(AVIFILEINFOW_))) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
         if ((size_t)lSize < sizeof(AVIFILEINFOW_)) return AVIERR_BUFFERTOOSMALL_;
 
@@ -3416,11 +3588,15 @@ public:
     HRESULT WINAPI Create(LONG_PTR, LONG_PTR) override { return AVIERR_OK_; }
     HRESULT WINAPI Info(AVISTREAMINFOW_ *psi, LONG lSize) override
     {
-        if (!psi) return AVIERR_BADPARAM_;
+        if (!psi || !tt_mem_writable(psi, sizeof(AVISTREAMINFOW_))) return AVIERR_BADPARAM_;
         if (lSize < 0) return AVIERR_BADSIZE_;
         if ((size_t)lSize < sizeof(AVISTREAMINFOW_)) return AVIERR_BUFFERTOOSMALL_;
-        MutexGuard lk(&mutex_);
-        memcpy(psi, &info_, sizeof(AVISTREAMINFOW_));
+        AVISTREAMINFOW_ out{};
+        {
+            MutexGuard lk(&mutex_);
+            out = info_;
+        }
+        memcpy(psi, &out, sizeof(AVISTREAMINFOW_));
         return AVIERR_OK_;
     }
 
@@ -3621,16 +3797,18 @@ public:
     {
         if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
         if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
+        AVISTREAMINFOW_ in_info{};
+        memcpy(&in_info, lpInfo, sizeof in_info);
         MutexGuard lk(&mutex_);
-        info_.dwFlags   = lpInfo->dwFlags;
-        info_.wPriority = lpInfo->wPriority;
-        info_.wLanguage = lpInfo->wLanguage;
-        info_.dwScale   = lpInfo->dwScale;
-        info_.dwRate    = lpInfo->dwRate;
-        info_.dwStart   = lpInfo->dwStart;
-        info_.dwQuality = lpInfo->dwQuality;
-        info_.rcFrame   = lpInfo->rcFrame;
-        copy_wide_fixed(info_.szName, 64, lpInfo->szName);
+        info_.dwFlags   = in_info.dwFlags;
+        info_.wPriority = in_info.wPriority;
+        info_.wLanguage = in_info.wLanguage;
+        info_.dwScale   = in_info.dwScale;
+        info_.dwRate    = in_info.dwRate;
+        info_.dwStart   = in_info.dwStart;
+        info_.dwQuality = in_info.dwQuality;
+        info_.rcFrame   = in_info.rcFrame;
+        copy_wide_fixed(info_.szName, 64, in_info.szName);
         info_.dwEditCount++;
         return AVIERR_OK_;
     }
@@ -3638,8 +3816,13 @@ public:
 
 HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_ **ppResult)
 {
-    if (!plStart || !plLength || !ppResult) return AVIERR_BADPARAM_;
+    if (!plStart || !plLength || !ppResult ||
+        !tt_mem_writable(plStart, sizeof(*plStart)) ||
+        !tt_mem_writable(plLength, sizeof(*plLength)) ||
+        !tt_mem_writable(ppResult, sizeof(*ppResult)))
+        return AVIERR_BADPARAM_;
     *ppResult = nullptr;
+    LONG in_start = *plStart, in_len = *plLength;
 
     AVISTREAMINFOW_ base_info{};
     std::vector<EditSeg> slice;
@@ -3649,8 +3832,8 @@ HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_
         MutexGuard lk(&mutex_);
         int64_t start = (int64_t)info_.dwStart;
         int64_t end   = start + (int64_t)info_.dwLength;
-        int64_t req_s = *plStart;
-        int64_t req_l = *plLength;
+        int64_t req_s = in_start;
+        int64_t req_l = in_len;
         bool to_end = (req_l < 0);
         if (req_s < start) {
             if (!to_end) req_l -= (start - req_s);
@@ -3685,8 +3868,13 @@ HRESULT EditableStreamImpl::edit_copy(LONG *plStart, LONG *plLength, IAVIStream_
 
 HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ **ppResult)
 {
-    if (!plStart || !plLength) return AVIERR_BADPARAM_;
+    if (!plStart || !plLength ||
+        !tt_mem_writable(plStart, sizeof(*plStart)) ||
+        !tt_mem_writable(plLength, sizeof(*plLength)) ||
+        (ppResult && !tt_mem_writable(ppResult, sizeof(*ppResult))))
+        return AVIERR_BADPARAM_;
     if (ppResult) *ppResult = nullptr;
+    LONG in_start = *plStart, in_len = *plLength;
 
     AVISTREAMINFOW_ base_info{};
     std::vector<EditSeg> cut_slice;
@@ -3697,8 +3885,8 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
         MutexGuard lk(&mutex_);
         int64_t start = (int64_t)info_.dwStart;
         int64_t end   = start + (int64_t)info_.dwLength;
-        int64_t req_s = *plStart;
-        int64_t req_l = *plLength;
+        int64_t req_s = in_start;
+        int64_t req_l = in_len;
         bool to_end = (req_l < 0);
         if (req_s < start) {
             if (!to_end) req_l -= (start - req_s);
@@ -3762,7 +3950,10 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
 HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ *pstream, LONG lStart, LONG lLength)
 {
     if (!pstream) return AVIERR_BADHANDLE_;
-    if (!plPos) return AVIERR_BADPARAM_;
+    if (!plPos || !tt_mem_writable(plPos, sizeof(*plPos)) ||
+        (plLength && !tt_mem_writable(plLength, sizeof(*plLength))))
+        return AVIERR_BADPARAM_;
+    LONG in_pos = *plPos;
 
     AVISTREAMINFOW_ src_info{};
     std::vector<EditSeg> ins;
@@ -3822,7 +4013,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
         }
         if (info_.fccType == 0) {
             info_ = src_info;
-            info_.dwStart = (*plPos < 0) ? 0 : (DWORD)*plPos;
+            info_.dwStart = (in_pos < 0) ? 0 : (DWORD)in_pos;
             info_.dwLength = 0;
         } else if (info_.fccType != src_info.fccType) {
             lk.unlock();
@@ -3832,7 +4023,7 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
 
         int64_t start = (int64_t)info_.dwStart;
         int64_t end   = start + (int64_t)info_.dwLength;
-        int64_t pos   = (*plPos < 0) ? end : (int64_t)*plPos;
+        int64_t pos   = (in_pos < 0) ? end : (int64_t)in_pos;
         if (pos < start || pos > end) {
             lk.unlock();
             release_segs(ins);

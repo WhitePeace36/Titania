@@ -166,13 +166,13 @@ void push_cups_dest(const cups_api *c, const cups_dest_ &dest, std::vector<cups_
 std::vector<cups_queue> cups_queues()
 {
     static std::vector<cups_queue> *cache_p;   /* under cups_mu; never freed (no exit-time destructor) */
-    static time_t when;
+    static uint64_t when;
     const cups_api *c = cups();
     if (!c) return {};
-    time_t now = time(nullptr);
+    uint64_t now = tt_monotonic_100ns();
     {
         tt::ScopedLock g(cups_mu);
-        if (cache_p && now - when < 3) return *cache_p;
+        if (cache_p && now >= when && now - when < 30000000ULL) return *cache_p;
     }
     std::vector<cups_queue> fresh;
     if (c->EnumDests) {
@@ -192,7 +192,7 @@ std::vector<cups_queue> cups_queues()
         tt::ScopedLock g(cups_mu);
         if (!cache_p) cache_p = new std::vector<cups_queue>();
         *cache_p = fresh;
-        when = time(nullptr);
+        when = tt_monotonic_100ns();
     }
     return fresh;
 }

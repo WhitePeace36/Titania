@@ -7550,3 +7550,22 @@ src/msvcrt_time.cpp            ^hunt6_wsi_crt_1438\b
 src/msvcrt_str.cpp             ^hunt6_wsi_crt_1438\b
 src/crt_locale.cpp             ^hunt6_wsi_crt_1438\b
 tests/test_hunt6_wsi_crt_1438.c ^hunt6_wsi_crt_1438\b
+# Wave 1438 Hunt-6: off-lock guest probes, guest-header TOCTOU, symlink/dir_rm hardening, clocks/HTTP pool
+src/util/dir_rm.h              ^hunt6_toctou_symlink_clocks_1438\b
+src/avifil32.cpp               ^hunt6_toctou_symlink_clocks_1438\b
+src/dpa.cpp                    ^hunt6_toctou_symlink_clocks_1438\b
+src/winmm_wave.cpp             ^hunt6_toctou_symlink_clocks_1438\b
+src/crypt32_ext.cpp            ^hunt6_toctou_symlink_clocks_1438\b
+src/msacm.cpp                  ^hunt6_toctou_symlink_clocks_1438\b
+src/webservices.cpp            ^hunt6_toctou_symlink_clocks_1438\b
+src/cabinet.cpp                ^hunt6_toctou_symlink_clocks_1438\b
+src/shell32_fs.cpp             ^hunt6_toctou_symlink_clocks_1438\b
+src/setupapi_inf.cpp           ^hunt6_toctou_symlink_clocks_1438\b
+src/wer.cpp                    ^hunt6_toctou_symlink_clocks_1438\b
+src/cli_text_exe.cpp           ^hunt6_toctou_symlink_clocks_1438\b
+src/powrprof.cpp               ^hunt6_toctou_symlink_clocks_1438\b
+src/esent.cpp                  ^hunt6_toctou_symlink_clocks_1438\b
+src/audio.cpp                  ^hunt6_toctou_symlink_clocks_1438\b
+src/winspool.cpp               ^hunt6_toctou_symlink_clocks_1438\b
+src/http.cpp                   ^hunt6_toctou_symlink_clocks_1438\b
+tests/test_hunt6_toctou_symlink_clocks_1438.c ^hunt6_toctou_symlink_clocks_1438\b

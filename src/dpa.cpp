@@ -7,12 +7,14 @@
  * Memory comes from LocalAlloc, as comctl32's own heap functions do on Windows.
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "com.h"
 #include "merge_sort.h"
 #include <algorithm>
 #include <limits.h>
 #include <string.h>
+#include <vector>
 
 namespace {
 
@@ -231,42 +233,49 @@ static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp
 static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pstream, void *inst)
 {
     if (!phdpa || !pfn || !pstream) return E_INVALIDARG;
-    if (!tt_mem_writable(phdpa, sizeof *phdpa) || !tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
+    if (!tt_mem_writable(phdpa, sizeof *phdpa) || !tt_mem_readable((const void *)pfn, 1)) return E_INVALIDARG;
     *phdpa = nullptr;
+    if (!tt_probe_com_iface(pstream, 6, true)) return E_INVALIDARG;
     dpa_IStream *stm = (dpa_IStream *)pstream;
-    if (!stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(dpa_IStreamVtbl)) ||
-        !stm->lpVtbl->Read || !stm->lpVtbl->Seek)
-        return E_INVALIDARG;
+    dpa_IStreamVtbl vtbl{};
+    memcpy(&vtbl, stm->lpVtbl, sizeof vtbl);
 
     uint64_t start_pos = 0;
-    if (stm->lpVtbl->Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &start_pos) < 0) return E_FAIL;
+    HRESULT shr;
+    { tt::AppCall app; shr = vtbl.Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &start_pos); }
+    if (shr < 0) return E_FAIL;
 
     DPA_STREAM_HDR hdr = {};
     ULONG rd = 0;
-    HRESULT hr = stm->lpVtbl->Read(stm, &hdr, (ULONG)sizeof hdr, &rd);
+    HRESULT hr;
+    { tt::AppCall app; hr = vtbl.Read(stm, &hdr, (ULONG)sizeof hdr, &rd); }
     if (hr < 0 || rd < sizeof hdr || hdr.dwSize < sizeof hdr || hdr.dwVersion != 1 || hdr.dwItems > (DWORD)INT_MAX) {
-        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
         return E_FAIL;
     }
 
     int init_grow = hdr.dwItems > 0 ? (int)std::min<DWORD>(hdr.dwItems, 256u) : 8;
     DPA *d = tt_DPA_Create(init_grow);
     if (!d) {
-        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
         return E_OUTOFMEMORY;
     }
     if (hdr.dwItems > 0 && !dpa_reserve(d, (int)hdr.dwItems)) {
         tt_DPA_Destroy(d);
-        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
         return E_OUTOFMEMORY;
     }
 
+    int count = d->count;
+    void **ptrs = d->ptrs;
     HRESULT res = S_OK;
     for (DWORD i = 0; i < hdr.dwItems; i++) {
-        DPASTREAMINFO_ info = { d->count, nullptr };
-        HRESULT cb_hr = pfn(&info, pstream, inst);
+        DPASTREAMINFO_ info = { count, nullptr };
+        HRESULT cb_hr;
+        { tt::AppCall app; cb_hr = pfn(&info, pstream, inst); }
         if (cb_hr == S_OK) {
-            d->ptrs[d->count++] = info.pvItem;
+            ptrs[count++] = info.pvItem;
+            d->count = count;
         } else if (cb_hr == S_FALSE) {
             res = S_FALSE;
         } else {
@@ -281,31 +290,45 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
 static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream, void *inst)
 {
     if (!d || !pfn || !pstream) return E_INVALIDARG;
-    if (!tt_mem_readable(d, sizeof *d) || !tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
-    if (d->count < 0 || (d->count > 0 && (!d->ptrs || (size_t)d->count > SIZE_MAX / sizeof(void *) ||
-        !tt_mem_readable(d->ptrs, (size_t)d->count * sizeof(void *)))))
+    if (!tt_mem_readable(d, sizeof *d) || !tt_mem_readable((const void *)pfn, 1)) return E_INVALIDARG;
+    DPA dsnap{};
+    memcpy(&dsnap, d, sizeof dsnap);
+    int cnt = dsnap.count;
+    void **ptrs = dsnap.ptrs;
+    if (cnt < 0 || (cnt > 0 && (!ptrs || (size_t)cnt > SIZE_MAX / sizeof(void *) ||
+        !tt_mem_readable(ptrs, (size_t)cnt * sizeof(void *)))))
         return E_INVALIDARG;
+    if (!tt_probe_com_iface(pstream, 6, true)) return E_INVALIDARG;
     dpa_IStream *stm = (dpa_IStream *)pstream;
-    if (!stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(dpa_IStreamVtbl)) ||
-        !stm->lpVtbl->Write || !stm->lpVtbl->Seek)
-        return E_INVALIDARG;
+    dpa_IStreamVtbl vtbl{};
+    memcpy(&vtbl, stm->lpVtbl, sizeof vtbl);
+
+    std::vector<void *> items;
+    if (cnt > 0) {
+        items.resize((size_t)cnt);
+        memcpy(items.data(), ptrs, (size_t)cnt * sizeof(void *));
+    }
 
     uint64_t start_pos = 0;
-    if (stm->lpVtbl->Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &start_pos) < 0) return E_FAIL;
+    HRESULT shr;
+    { tt::AppCall app; shr = vtbl.Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &start_pos); }
+    if (shr < 0) return E_FAIL;
 
-    DPA_STREAM_HDR hdr = { (DWORD)sizeof hdr, 1, (DWORD)d->count };
+    DPA_STREAM_HDR hdr = { (DWORD)sizeof hdr, 1, (DWORD)cnt };
     ULONG wr = 0;
-    HRESULT hr = stm->lpVtbl->Write(stm, &hdr, (ULONG)sizeof hdr, &wr);
+    HRESULT hr;
+    { tt::AppCall app; hr = vtbl.Write(stm, &hdr, (ULONG)sizeof hdr, &wr); }
     if (hr < 0 || wr < sizeof hdr) {
-        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        { tt::AppCall app; vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
         return E_FAIL;
     }
 
     HRESULT res = S_OK;
     DWORD saved = 0;
-    for (int i = 0; i < d->count; i++) {
-        DPASTREAMINFO_ info = { i, d->ptrs[i] };
-        HRESULT cb_hr = pfn(&info, pstream, inst);
+    for (int i = 0; i < cnt; i++) {
+        DPASTREAMINFO_ info = { i, items[(size_t)i] };
+        HRESULT cb_hr;
+        { tt::AppCall app; cb_hr = pfn(&info, pstream, inst); }
         if (cb_hr == S_OK) {
             saved++;
         } else if (cb_hr == S_FALSE) {
@@ -317,14 +340,16 @@ static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream,
     }
 
     uint64_t end_pos = 0;
-    if (stm->lpVtbl->Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &end_pos) < 0) return E_FAIL;
+    { tt::AppCall app; shr = vtbl.Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &end_pos); }
+    if (shr < 0) return E_FAIL;
     hdr.dwSize = end_pos >= start_pos ? (DWORD)(end_pos - start_pos) : (DWORD)sizeof hdr;
     hdr.dwVersion = 1;
     hdr.dwItems = saved;
-    if (stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr) < 0) return E_FAIL;
+    { tt::AppCall app; shr = vtbl.Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
+    if (shr < 0) return E_FAIL;
     wr = 0;
-    hr = stm->lpVtbl->Write(stm, &hdr, (ULONG)sizeof hdr, &wr);
-    stm->lpVtbl->Seek(stm, (int64_t)end_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+    { tt::AppCall app; hr = vtbl.Write(stm, &hdr, (ULONG)sizeof hdr, &wr); }
+    { tt::AppCall app; vtbl.Seek(stm, (int64_t)end_pos, 0 /* STREAM_SEEK_SET */, nullptr); }
     if (hr < 0 || wr < sizeof hdr) return E_FAIL;
     return res;
 }

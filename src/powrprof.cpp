@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "util/clock_sync.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include <dirent.h>
 #include <unistd.h>
@@ -782,19 +783,32 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_pwr_lock);
-    init_power_state_locked();
-    UINT id = *puiID;
-    if (id == (UINT)-1 /* NEWSCHEME */) {
-        id = 0;
-        while (g_legacy_schemes.count(id)) id++;
-        *puiID = id;
+    std::u16string name_str, desc_str;
+    if (!tt_read_guest_wstr(lpszName, name_str, 32768, true) ||
+        !tt_read_guest_wstr(lpszDescription, desc_str, 32768, true)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-    LegacyScheme &s = g_legacy_schemes[id];
-    s.id = id;
-    if (lpszName) s.name = (const char16_t *)lpszName;
-    if (lpszDescription) s.desc = (const char16_t *)lpszDescription;
-    s.policy = *pPowerPolicy;
+    UINT in_id = 0;
+    memcpy(&in_id, puiID, sizeof in_id);
+    POWER_POLICY_ policy{};
+    memcpy(&policy, pPowerPolicy, sizeof policy);
+
+    UINT out_id = in_id;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        init_power_state_locked();
+        if (out_id == (UINT)-1 /* NEWSCHEME */) {
+            out_id = 0;
+            while (g_legacy_schemes.count(out_id)) out_id++;
+        }
+        LegacyScheme &s = g_legacy_schemes[out_id];
+        s.id = out_id;
+        if (lpszName) s.name = std::move(name_str);
+        if (lpszDescription) s.desc = std::move(desc_str);
+        s.policy = policy;
+    }
+    if (in_id == (UINT)-1 /* NEWSCHEME */) *puiID = out_id;
     return TRUE;
 }
 

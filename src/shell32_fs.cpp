@@ -6,6 +6,7 @@
 #include "com.h"
 #include "nls.h"
 #include "titania.h"
+#include "util/dir_rm.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 
@@ -407,41 +408,14 @@ bool path_has_prefix(const std::string &path, const std::string &prefix)
     return path.size() == prefix.size() || prefix.back() == '/' || path[prefix.size()] == '/';
 }
 
-int64_t recursive_path_size(const std::string &p, int depth = 0)
+int64_t recursive_path_size(const std::string &p)
 {
-    if (depth > 32) return 0;
-    struct stat st = {};
-    if (lstat(p.c_str(), &st) != 0) return 0;
-    if (!S_ISDIR(st.st_mode)) return (int64_t)st.st_size;
-    DIR *d = opendir(p.c_str());
-    if (!d) return 0;
-    int64_t total = 0;
-    while (struct dirent *e = readdir(d)) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-        total += recursive_path_size(p + "/" + e->d_name, depth + 1);
-    }
-    closedir(d);
-    return total;
+    return tt_dir_tree_size(p.c_str(), 32);
 }
 
-void recursive_unlink(const std::string &p, int depth = 0)
+void recursive_unlink(const std::string &p)
 {
-    if (depth > 32) return;
-    struct stat st = {};
-    if (lstat(p.c_str(), &st) != 0) return;
-    if (!S_ISDIR(st.st_mode)) {
-        unlink(p.c_str());
-        return;
-    }
-    DIR *d = opendir(p.c_str());
-    if (d) {
-        while (struct dirent *e = readdir(d)) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-            recursive_unlink(p + "/" + e->d_name, depth + 1);
-        }
-        closedir(d);
-    }
-    rmdir(p.c_str());
+    tt_dir_remove_tree(p.c_str(), 32);
 }
 
 /* Compute safe Unix prefix filter for Recycle Bin ops: ALWAYS confined to Titania C:\ prefix!
@@ -473,8 +447,18 @@ std::string recycle_scope_unix_prefix(const wstr &root_str)
 
 bool read_trashinfo_orig_path(const std::string &info_path, std::string &orig_path)
 {
-    FILE *f = fopen(info_path.c_str(), "rbe");
-    if (!f) return false;
+    int fd;
+    do {
+        fd = open(info_path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return false;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return false; }
     char line[4096];
     bool found = false;
     while (fgets(line, sizeof(line), f)) {

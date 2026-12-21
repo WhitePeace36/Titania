@@ -3,6 +3,7 @@
  * Wired via src/builtin_programs.cpp; run through Windows APIs only (src/cli_internal.h).
  */
 #include "cli_internal.h"
+#include "util/win_path.h"
 #include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
@@ -261,7 +262,7 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
     if (h != BAD_H) {
         do {
             ws name((const char16_t *)fd.name);
-            if (name == u"." || name == u"..") continue;
+            if (!tt_is_safe_win_child_name(name)) continue;
             if (fd.attr & 0x10u) continue;
             any_found = true;
             int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied);
@@ -275,7 +276,7 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
     std::vector<ws> subs;
     do {
         ws name((const char16_t *)fd.name);
-        if (name == u"." || name == u"..") continue;
+        if (!tt_is_safe_win_child_name(name)) continue;
         if (!(fd.attr & 0x10u) || (fd.attr & 0x400u)) continue; /* skip non-dir and reparse */
         if (!opt.hidden && (fd.attr & 0x06u)) continue;
         subs.push_back(name);
@@ -1065,6 +1066,7 @@ static int findstr_main()
         if (h != BAD_H) {
             do {
                 ws n((const char16_t *)fd.name);
+                if (!tt_is_safe_win_child_name(n)) continue;
                 if (!(fd.attr & 0x10u)) targets.push_back(dir + n);
             } while (FindNextFileW_()(h, &fd));
             FindClose_()(h);
@@ -1075,7 +1077,7 @@ static int findstr_main()
         std::vector<ws> subs;
         do {
             ws n((const char16_t *)fd.name);
-            if ((fd.attr & 0x10u) && !(fd.attr & 0x400u) && n != u"." && n != u"..") subs.push_back(dir + n + u"\\");
+            if ((fd.attr & 0x10u) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) subs.push_back(dir + n + u"\\");
         } while (FindNextFileW_()(h, &fd));
         FindClose_()(h);
         for (const ws &sd : subs) self(self, sd, pat, depth + 1);

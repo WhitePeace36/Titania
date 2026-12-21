@@ -723,13 +723,23 @@ LONG save_database_to_disk(DatabaseData &db)
 
 LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
 {
-    FILE *f = fopen(unix_path.c_str(), "rbe");
-    if (!f) return JET_errFileNotFound;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return JET_errFileAccessDenied; }
-    if (sz < 12 || (unsigned long)sz > kMaxDbFileBytes) { fclose(f); return JET_errDatabaseCorrupted; }
+    int fd;
+    do {
+        fd = open(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return JET_errFileNotFound;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return JET_errFileAccessDenied;
+    }
+    if (st.st_size < 12 || (uint64_t)st.st_size > kMaxDbFileBytes) {
+        close(fd);
+        return JET_errDatabaseCorrupted;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return JET_errFileAccessDenied; }
+    size_t sz = (size_t)st.st_size;
     BYTE hdr[8];
     if (fread(hdr, 1, 8, f) != 8) {
         fclose(f);
@@ -739,9 +749,9 @@ LONG load_database_from_disk(const std::string &unix_path, DatabaseData &db)
         fclose(f);
         return JET_errDatabaseCorrupted;
     }
-    std::vector<BYTE> data((size_t)sz);
+    std::vector<BYTE> data(sz);
     memcpy(data.data(), hdr, 8);
-    if (fread(data.data() + 8, 1, (size_t)sz - 8, f) != (size_t)sz - 8) {
+    if (fread(data.data() + 8, 1, sz - 8, f) != sz - 8) {
         fclose(f);
         return JET_errFileAccessDenied;
     }
@@ -1214,15 +1224,22 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
 {
     if (!pinstance || !tt_mem_writable(pinstance, sizeof(*pinstance)))
         return JET_errInvalidParameter;
-    tt::ScopedLock lk(g_ese_lock);
-    auto inst = std::make_unique<EseInstance>();
-    inst->handle = g_next_inst++;
-    inst->name = szInstanceName ? wstr_to_utf8(szInstanceName) : "default";
-    inst->multi_instance = true;
-    inst->num_params = g_global_num_params;
-    inst->str_params = g_global_str_params;
-    ULONG_PTR h = inst->handle;
-    g_instances[h] = std::move(inst);
+    std::u16string inst_w;
+    if (szInstanceName && !tt_read_guest_wstr(szInstanceName, inst_w))
+        return JET_errInvalidParameter;
+    std::string inst_name = szInstanceName ? tt_u16_to_utf8(inst_w) : "default";
+    ULONG_PTR h = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        auto inst = std::make_unique<EseInstance>();
+        inst->handle = g_next_inst++;
+        inst->name = std::move(inst_name);
+        inst->multi_instance = true;
+        inst->num_params = g_global_num_params;
+        inst->str_params = g_global_str_params;
+        h = inst->handle;
+        g_instances[h] = std::move(inst);
+    }
     *pinstance = h;
     return JET_errSuccess;
 }
@@ -1230,7 +1247,9 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
 static WINAPI LONG tt_JetCreateInstanceA(ULONG_PTR *pinstance, const char *szInstanceName)
 {
     if (!szInstanceName) return tt_JetCreateInstanceW(pinstance, nullptr);
-    tt::A16 w(szInstanceName);
+    std::string name_a;
+    if (!tt_read_guest_astr(szInstanceName, name_a)) return JET_errInvalidParameter;
+    tt::A16 w(name_a.c_str());
     return tt_JetCreateInstanceW(pinstance, w.c_str());
 }
 
@@ -1398,16 +1417,23 @@ static WINAPI LONG tt_JetBeginSessionW(ULONG_PTR instance, ULONG_PTR *psesid, co
     (void)szPassword;
     if (!psesid || !tt_mem_writable(psesid, sizeof(*psesid)))
         return JET_errInvalidParameter;
-    tt::ScopedLock lk(g_ese_lock);
-    EseInstance *inst = find_instance(instance);
-    if (!inst) return instance == 0 ? JET_errInvalidParameter : JET_errInvalidInstance;
-    if (!inst->initialized) return JET_errNotInitialized;
-    auto ses = std::make_unique<EseSession>();
-    ses->handle = g_next_ses++;
-    ses->inst_handle = instance;
-    ses->user = szUserName ? wstr_to_utf8(szUserName) : "admin";
-    ULONG_PTR h = ses->handle;
-    g_sessions[h] = std::move(ses);
+    std::u16string user_w;
+    if (szUserName && !tt_read_guest_wstr(szUserName, user_w))
+        return JET_errInvalidParameter;
+    std::string user = szUserName ? tt_u16_to_utf8(user_w) : "admin";
+    ULONG_PTR h = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = find_instance(instance);
+        if (!inst) return instance == 0 ? JET_errInvalidParameter : JET_errInvalidInstance;
+        if (!inst->initialized) return JET_errNotInitialized;
+        auto ses = std::make_unique<EseSession>();
+        ses->handle = g_next_ses++;
+        ses->inst_handle = instance;
+        ses->user = std::move(user);
+        h = ses->handle;
+        g_sessions[h] = std::move(ses);
+    }
     *psesid = h;
     return JET_errSuccess;
 }
@@ -1541,6 +1567,13 @@ static WINAPI LONG tt_JetAttachDatabaseW(ULONG_PTR sesid, const WCHAR *szFilenam
 
 static WINAPI LONG tt_JetDetachDatabaseW(ULONG_PTR sesid, const WCHAR *szFilename)
 {
+    std::string key;
+    if (szFilename) {
+        std::u16string fname_w;
+        if (!tt_read_guest_wstr(szFilename, fname_w))
+            return JET_errInvalidParameter;
+        key = to_lower_ascii(tt_u16_to_utf8(fname_w));
+    }
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
     {
@@ -1553,7 +1586,6 @@ static WINAPI LONG tt_JetDetachDatabaseW(ULONG_PTR sesid, const WCHAR *szFilenam
                 collect_db_barrier(kv.second, saves, waits);
             inst->databases.clear();
         } else {
-            std::string key = to_lower_ascii(wstr_to_utf8(szFilename));
             auto it = inst->databases.find(key);
             if (it == inst->databases.end()) return JET_errDatabaseNotFound;
             collect_db_barrier(it->second, saves, waits);

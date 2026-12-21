@@ -7,6 +7,7 @@
  */
 #include "cab.h"
 #include "util/endian.h"
+#include "util/win_path.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -990,11 +991,12 @@ static bool safe_cab_relpath(const std::string &name)
     if (name[0] == '/' || name[0] == '\\') return false;
     if (name.size() >= 2 && name[1] == ':') return false;
     size_t i = 0;
-    while (i < name.size()) {
+    while (i <= name.size()) {
         size_t j = name.find_first_of("/\\", i);
         if (j == std::string::npos) j = name.size();
         size_t len = j - i;
-        if (len == 2 && name[i] == '.' && name[i + 1] == '.') return false;
+        if (!tt_is_safe_win_child_name(name.data() + i, len)) return false;
+        if (j == name.size()) break;
         i = j + 1;
     }
     return true;
@@ -1017,20 +1019,63 @@ static FILELIST_ *flist_find(FILELIST_ *head, const char *name)
     return nullptr;
 }
 
-static bool mkdirs_for_parent(const std::string &unix_file)
+static int open_extract_dest_fd(int root_fd, const std::string &rel, int &err_out)
 {
-    size_t slash = unix_file.find_last_of('/');
-    if (slash == std::string::npos || slash == 0) return true;
-    std::string dir = unix_file.substr(0, slash);
-    size_t pos = 1;
-    while (pos <= dir.size()) {
-        size_t next = dir.find('/', pos);
-        std::string sub = (next == std::string::npos) ? dir : dir.substr(0, next);
-        if (!sub.empty()) mkdir(sub.c_str(), 0755);
-        if (next == std::string::npos) break;
-        pos = next + 1;
+    if (root_fd < 0) { err_out = ENOENT; return -1; }
+    int cur = root_fd;
+    bool own_cur = false;
+    size_t i = 0;
+    for (;;) {
+        size_t j = rel.find_first_of("/\\", i);
+        bool is_last = (j == std::string::npos);
+        std::string comp = is_last ? rel.substr(i) : rel.substr(i, j - i);
+        if (!tt_is_safe_win_child_name(comp)) {
+            if (own_cur) close(cur);
+            err_out = EINVAL;
+            return -1;
+        }
+        if (is_last) {
+            int fd;
+            do {
+                fd = openat(cur, comp.c_str(),
+                            O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+            } while (fd < 0 && errno == EINTR);
+            if (fd < 0) {
+                err_out = errno;
+                if (own_cur) close(cur);
+                return -1;
+            }
+            struct stat ost = {};
+            if (fstat(fd, &ost) != 0 || !S_ISREG(ost.st_mode)) {
+                err_out = EACCES;
+                close(fd);
+                if (own_cur) close(cur);
+                return -1;
+            }
+            if (own_cur) close(cur);
+            return fd;
+        }
+        int next;
+        do {
+            next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        } while (next < 0 && errno == EINTR);
+        if (next < 0 && errno == ENOENT) {
+            if (mkdirat(cur, comp.c_str(), 0755) == 0 || errno == EEXIST) {
+                do {
+                    next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                } while (next < 0 && errno == EINTR);
+            }
+        }
+        if (next < 0) {
+            err_out = errno;
+            if (own_cur) close(cur);
+            return -1;
+        }
+        if (own_cur) close(cur);
+        cur = next;
+        own_cur = true;
+        i = j + 1;
     }
-    return true;
 }
 
 } // namespace
@@ -1055,7 +1100,7 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     if (!cab_unix) return (LONG)0x80004005; /* E_FAIL */
     int cfd;
     do {
-        cfd = open(cab_unix, O_RDONLY | O_CLOEXEC);
+        cfd = open(cab_unix, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     } while (cfd < 0 && errno == EINTR);
     if (cfd < 0) {
         int saved_errno = errno;
@@ -1078,6 +1123,13 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
         return (LONG)(0x80070000u | werr);
     }
     free(cab_unix);
+    struct stat cst = {};
+    if (fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode)) {
+        close(cfd);
+        dest->Error.oper = FDIERROR_NOT_A_CABINET;
+        dest->Error.error = TRUE;
+        return (LONG)0x80004005;
+    }
 
     tt_cab cab;
     tt_cab_from_fd(cab, cfd);
@@ -1089,13 +1141,12 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     }
 
     std::string dst_win(dest->Destination, strnlen(dest->Destination, sizeof(dest->Destination)));
-    bool dst_exists = dst_win.empty();
-    if (!dst_win.empty()) {
-        if (char *du = tt_win_to_unix(dst_win.c_str())) {
-            struct stat st;
-            dst_exists = (stat(du, &st) == 0 && S_ISDIR(st.st_mode));
-            free(du);
-        }
+    int dst_dir_fd = -1;
+    if (char *du = tt_win_to_unix(dst_win.empty() ? "." : dst_win.c_str())) {
+        do {
+            dst_dir_fd = open(du, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (dst_dir_fd < 0 && errno == EINTR);
+        free(du);
     }
     bool do_fill = (dest->Operation & EXTRACT_FILLFILELIST_) != 0;
     bool do_extract = (dest->Operation & EXTRACT_EXTRACTFILES_) != 0;
@@ -1157,6 +1208,7 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     };
 
     if (!any_want) {
+        if (dst_dir_fd >= 0) close(dst_dir_fd);
         if (do_fill) {
             for (size_t i = 0; i < cab.files.size(); i++) {
                 if (!visit_file(i)) { close(cfd); return (LONG)0x8007000E; }
@@ -1177,17 +1229,8 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
             while (next_i <= idx) {
                 if (!visit_file(next_i++)) { oom = true; return false; }
             }
-            std::string full_win = make_full_win(cab.files[idx].name);
-            char *up = tt_win_to_unix(full_win.c_str());
-            if (!up) { io_fail = true; io_err = ENOENT; return false; }
-            std::string unix_p(up);
-            free(up);
-            if (dst_exists) mkdirs_for_parent(unix_p);
-            int fd;
-            do {
-                fd = open(unix_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            } while (fd < 0 && errno == EINTR);
-            if (fd < 0) { io_err = errno; io_fail = true; return false; }
+            int fd = open_extract_dest_fd(dst_dir_fd, cab.files[idx].name, io_err);
+            if (fd < 0) { io_fail = true; return false; }
             out_fds[idx] = fd;
         }
         if (n > 0) {
@@ -1213,6 +1256,7 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     }, want);
 
     for (int fd : out_fds) if (fd >= 0) close(fd);
+    if (dst_dir_fd >= 0) close(dst_dir_fd);
     close(cfd);
     if (oom) return (LONG)0x8007000E;
     if (!ok || io_fail) {
