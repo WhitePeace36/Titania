@@ -1265,11 +1265,12 @@ static WINAPI TT_NOSP HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
     }
     return select_object_slow(h, obj);
 }
-/* Shared display DC bitmap (32-bpp virtual screen DDB): regenerated on resolution changes,
+/* Shared display DC bitmap (32-bpp virtual screen DDB): regenerated on resolution/bpp changes,
  * replacing and invalidating the previous handle as Windows does (Wine user32:monitor). */
+uint32_t tt_gdi::display_bmp_handle;
 static HGDIOBJ display_bmp;
-static int display_bmp_w, display_bmp_h;
-static HGDIOBJ get_display_bitmap_locked()
+static int display_bmp_w, display_bmp_h, display_bmp_bpp;
+static void display_mode_dims(int *vw, int *vh, int *bpp)
 {
     int n = tt_wl_monitor_count();
     if (n <= 0) n = 1;
@@ -1281,24 +1282,52 @@ static HGDIOBJ get_display_bitmap_locked()
         if (r.right > v.right) v.right = r.right;
         if (r.bottom > v.bottom) v.bottom = r.bottom;
     }
-    int vw = v.right > v.left ? (v.right - v.left) : 1;
-    int vh = v.bottom > v.top ? (v.bottom - v.top) : 1;
-    gdi_obj *cur = display_bmp ? gdi_get_locked(display_bmp, G_BITMAP) : nullptr;
-    if (cur && display_bmp_w == vw && display_bmp_h == vh) return display_bmp;
+    *vw = v.right > v.left ? (v.right - v.left) : 1;
+    *vh = v.bottom > v.top ? (v.bottom - v.top) : 1;
+    tt_monitor *m0 = tt_wl_monitor(0);
+    int eb = m0 ? __atomic_load_n(&m0->emu_bpp, __ATOMIC_RELAXED) : 0;
+    *bpp = eb ? eb : 32;
+}
+static void destroy_display_bitmap_locked(gdi_obj *cur)
+{
+    __atomic_store_n(&tt_gdi::display_bmp_handle, 0u, __ATOMIC_RELEASE);
+    display_bmp = nullptr;
+    display_bmp_w = display_bmp_h = display_bmp_bpp = 0;
     if (cur) {
         cur->stock = false;
         cur->selected = 0;
+        cur->doomed = false;
         destroy(cur);
     }
-    display_bmp = nullptr;
+}
+bool tt_gdi::display_bitmap_stale_invalidate_locked()
+{
+    if (!display_bmp) return false;
+    int vw, vh, bpp;
+    display_mode_dims(&vw, &vh, &bpp);
+    if (display_bmp_w == vw && display_bmp_h == vh && display_bmp_bpp == bpp) return false;
+    gdi_obj *cur = gdi_get_locked(display_bmp, G_BITMAP);
+    destroy_display_bitmap_locked(cur);
+    return true;
+}
+static HGDIOBJ get_display_bitmap_locked()
+{
+    int vw, vh, bpp;
+    display_mode_dims(&vw, &vh, &bpp);
+    gdi_obj *cur = display_bmp ? gdi_get_locked(display_bmp, G_BITMAP) : nullptr;
+    if (cur && display_bmp_w == vw && display_bmp_h == vh && display_bmp_bpp == bpp) return display_bmp;
+    destroy_display_bitmap_locked(cur);
     gdi_bitmap *b = new_bitmap(vw, vh, 32);
     if (!b) return nullptr;
     b->window_surface = true;
+    b->selected = 1;
     HGDIOBJ h = gdi_add(b);
     if (!h) return nullptr;
     display_bmp = h;
     display_bmp_w = vw;
     display_bmp_h = vh;
+    display_bmp_bpp = bpp;
+    __atomic_store_n(&tt_gdi::display_bmp_handle, (uint32_t)(uintptr_t)h, __ATOMIC_RELEASE);
     return h;
 }
 static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_current_object_slow(HDC h, UINT type)

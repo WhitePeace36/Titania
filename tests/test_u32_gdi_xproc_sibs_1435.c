@@ -69,6 +69,14 @@ static void test_display_dc_and_caps(void)
     CHECK(gd != 0, "GetDIBits on display bitmap failed err=%lu", (unsigned long)GetLastError());
     CHECK(bmi.h.biCompression == BI_BITFIELDS, "biCompression expected BI_BITFIELDS(3) got %lu", (unsigned long)bmi.h.biCompression);
 
+    /* Display DC bitmap cannot be deleted while selected into the shared display DC */
+    DeleteObject(hbmp1);
+    CHECK(GetObjectType(hbmp1) == OBJ_BITMAP, "DeleteObject(display_bmp) must not destroy shared display bitmap");
+    CHECK(GetObjectA(hbmp1, sizeof(bm), &bm) == (int)sizeof(BITMAP),
+          "GetObjectA after DeleteObject(display_bmp) should still succeed");
+    CHECK((HBITMAP)GetCurrentObject(hdc1, OBJ_BITMAP) == hbmp1,
+          "GetCurrentObject after DeleteObject(display_bmp) should return same handle");
+
     /* Display DC bitmap cannot be selected into a display DC or memory DC */
     CHECK(SelectObject(hdc1, hbmp1) == NULL, "SelectObject(display_dc, display_bmp) should fail");
     HDC memdc = CreateCompatibleDC(hdc1);
@@ -78,7 +86,7 @@ static void test_display_dc_and_caps(void)
         DeleteDC(memdc);
     }
 
-    /* Mode change updates DESKTOPHORZRES/DESKTOPVERTRES and regenerates/invalidates display bitmap */
+    /* Mode change updates DESKTOPHORZRES/DESKTOPVERTRES and invalidates old display bitmap immediately */
     DEVMODEA dm_cur, dm_alt;
     memset(&dm_cur, 0, sizeof(dm_cur));
     dm_cur.dmSize = sizeof(dm_cur);
@@ -104,14 +112,26 @@ static void test_display_dc_and_caps(void)
                 CHECK(GetDeviceCaps(hdc1, DESKTOPVERTRES) == (int)dm_alt.dmPelsHeight,
                       "DESKTOPVERTRES=%d expected %lu", GetDeviceCaps(hdc1, DESKTOPVERTRES), (unsigned long)dm_alt.dmPelsHeight);
 
+                /* Must observe invalidation BEFORE GetCurrentObject is called again */
+                CHECK(GetObjectA(hbmp1, sizeof(bm), &bm) == 0,
+                      "GetObjectA(old_hbmp) must immediately return 0 after mode change before GetCurrentObject");
+                CHECK(GetObjectType(hbmp1) == 0,
+                      "GetObjectType(old_hbmp) must immediately return 0 after mode change");
+
                 HBITMAP hbmp_new = (HBITMAP)GetCurrentObject(hdc1, OBJ_BITMAP);
                 CHECK(hbmp_new != NULL && hbmp_new != hbmp1,
                       "display bitmap handle should change after resolution switch (%p vs %p)",
                       (void *)hbmp_new, (void *)hbmp1);
-                CHECK(GetObjectA(hbmp1, sizeof(bm), &bm) == 0,
-                      "old display bitmap handle should be invalidated after resolution switch");
+                CHECK(GetObjectA(hbmp_new, sizeof(bm), &bm) == (int)sizeof(BITMAP) &&
+                      bm.bmWidth == (LONG)dm_alt.dmPelsWidth && bm.bmHeight == (LONG)dm_alt.dmPelsHeight,
+                      "new display bitmap dims %ldx%ld expected %lux%lu",
+                      (long)bm.bmWidth, (long)bm.bmHeight,
+                      (unsigned long)dm_alt.dmPelsWidth, (unsigned long)dm_alt.dmPelsHeight);
 
                 ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL);
+                /* And GetObjectType on hbmp_new before GetCurrentObject also observes invalidation */
+                CHECK(GetObjectType(hbmp_new) == 0,
+                      "GetObjectType(hbmp_new) must immediately return 0 after restoring mode");
             }
         }
     }
@@ -134,7 +154,12 @@ static LRESULT CALLBACK dde_server_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         LPARAM ack_lp = PackDDElParam(WM_DDE_ACK, ack, (UINT_PTR)hg);
         PostMessageA((HWND)wp, WM_DDE_ACK, (WPARAM)hwnd, ack_lp);
         g_dde_server_done++;
-        if (g_dde_server_done >= 2) PostQuitMessage(0);
+        if (g_dde_server_done == 2) {
+            /* Duplicate WM_DDE_ACK for the same hg: must not double-free in user32_xproc */
+            LPARAM dup_lp = PackDDElParam(WM_DDE_ACK, ack, (UINT_PTR)hg);
+            PostMessageA((HWND)wp, WM_DDE_ACK, (WPARAM)hwnd, dup_lp);
+            PostQuitMessage(0);
+        }
         return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
@@ -276,15 +301,63 @@ static void test_key_name_text_a(void)
     memset(buf, 0xcc, sizeof(buf));
     int zero = GetKeyNameTextA(lp, buf, 0);
     CHECK(zero == 0 && buf[0] == '\0', "GetKeyNameTextA(n=0) ret=%d buf[0]=0x%02x", zero, (unsigned char)buf[0]);
+
+    memset(buf, 0xcc, sizeof(buf));
+    int one = GetKeyNameTextA(lp, buf, 1);
+    CHECK(one == 0 && buf[0] == '\0' && (unsigned char)buf[1] == 0xcc,
+          "GetKeyNameTextA(n=1) ret=%d buf[0]=0x%02x buf[1]=0x%02x", one, (unsigned char)buf[0], (unsigned char)buf[1]);
+
+    /* Tight-buffer / page-edge probing against a PAGE_NOACCESS guard page */
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    DWORD ps = si.dwPageSize ? si.dwPageSize : 4096;
+    char *pages = (char *)VirtualAlloc(NULL, (SIZE_T)ps * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pages != NULL, "VirtualAlloc failed");
+    if (pages) {
+        DWORD old_prot = 0;
+        CHECK(VirtualProtect(pages + ps, ps, PAGE_NOACCESS, &old_prot), "VirtualProtect(PAGE_NOACCESS) failed");
+        char *tight = pages + ps - (full + 1);
+        SetLastError(0);
+        int tr = GetKeyNameTextA(lp, tight, 100);
+        CHECK(tr == full && (int)strlen(tight) == full,
+              "GetKeyNameTextA tight page-edge buffer expected %d got %d err=%lu",
+              full, tr, (unsigned long)GetLastError());
+
+        /* 1 byte before guard page with n=100: needs full+1 bytes -> must fail ERROR_NOACCESS cleanly */
+        char *too_tight = pages + ps - 1;
+        *too_tight = 0x5a;
+        SetLastError(0);
+        int fr = GetKeyNameTextA(lp, too_tight, 100);
+        CHECK(fr == 0 && GetLastError() == ERROR_NOACCESS && (unsigned char)*too_tight == 0x5a,
+              "GetKeyNameTextA overflow into guard page ret=%d err=%lu byte=0x%02x",
+              fr, (unsigned long)GetLastError(), (unsigned char)*too_tight);
+
+        /* n=0 on PAGE_NOACCESS must fail ERROR_NOACCESS cleanly */
+        SetLastError(0);
+        int zr = GetKeyNameTextA(lp, pages + ps, 0);
+        CHECK(zr == 0 && GetLastError() == ERROR_NOACCESS,
+              "GetKeyNameTextA(n=0, PAGE_NOACCESS) ret=%d err=%lu", zr, (unsigned long)GetLastError());
+
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
 }
 
-/* ---- 4. Bad-vtable / NULL-slot COM pointer hardening ---- */
+/* ---- 4. Bad-vtable / NULL-slot COM pointer hardening & hostile-QI downcast rejection ---- */
 static HRESULT WINAPI dummy_qi(void *self, REFIID riid, void **out) { (void)self; (void)riid; if (out) *out = NULL; return E_NOINTERFACE; }
 static ULONG   WINAPI dummy_addref(void *self) { (void)self; return 2; }
 static ULONG   WINAPI dummy_release(void *self) { (void)self; return 1; }
 
+static char g_hostile_junk[256];
+static CLSID g_hostile_clsid;
+static DWORD g_hostile_mksys = 0;
+static HRESULT WINAPI hostile_qi(void *self, REFIID riid, void **out) { (void)self; (void)riid; if (out) *out = g_hostile_junk; return S_OK; }
+static HRESULT WINAPI hostile_get_clsid(void *self, CLSID *out) { (void)self; if (out) *out = g_hostile_clsid; return S_OK; }
+static HRESULT WINAPI hostile_is_sys(void *self, DWORD *out) { (void)self; if (out) *out = g_hostile_mksys; return S_OK; }
+static HRESULT WINAPI hostile_stub(void *self) { (void)self; return E_NOTIMPL; }
+
 struct FakeCom {
     void *vtbl;
+    char pad[128];
 };
 
 static void test_com_vtable_hardening(void)
@@ -410,6 +483,75 @@ static void test_com_vtable_hardening(void)
         hr = IOleObject_SetClientSite(olink, (IOleClientSite *)&null_slot0_obj);
         CHECK(hr == E_INVALIDARG, "StdOleLink::SetClientSite(null_slot0) got %#lx", (unsigned long)hr);
         IOleObject_Release(olink);
+    }
+
+    IUnknown *dc_out = NULL;
+    hr = CreateDataCache((IUnknown *)&null_slot0_obj, &CLSID_NULL, &IID_IUnknown, (void **)&dc_out);
+    CHECK(hr == E_INVALIDARG && dc_out == NULL, "CreateDataCache(bad outer) got %#lx", (unsigned long)hr);
+
+    /* Hostile-QI & spoofed-vtable downcast rejection */
+    memset(g_hostile_junk, 0x55, sizeof(g_hostile_junk));
+    void *hostile_vtbl[24];
+    for (int i = 0; i < 24; i++) hostile_vtbl[i] = (void *)hostile_stub;
+    hostile_vtbl[0] = (void *)hostile_qi;
+    hostile_vtbl[1] = (void *)dummy_addref;
+    hostile_vtbl[2] = (void *)dummy_release;
+    hostile_vtbl[3] = (void *)hostile_get_clsid;
+    hostile_vtbl[22] = (void *)hostile_is_sys;
+    struct FakeCom hostile_obj;
+    memset(&hostile_obj, 0x41, sizeof(hostile_obj));
+    hostile_obj.vtbl = hostile_vtbl;
+
+    /* 1. ObjrefMoniker::IsEqual must not downcast hostile QI result */
+    static const CLSID clsid_objref_mk = { 0x00000327, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    IMoniker *omk = NULL;
+    if (SUCCEEDED(CreateFileMoniker(L"C:\\dummy_obj.txt", &fmk)) && fmk) {
+        hr = CreateObjrefMoniker((IUnknown *)fmk, &omk);
+        IMoniker_Release(fmk);
+        fmk = NULL;
+    }
+    if (omk) {
+        g_hostile_clsid = clsid_objref_mk;
+        g_hostile_mksys = 8;
+        hr = IMoniker_IsEqual(omk, (IMoniker *)&hostile_obj);
+        CHECK(hr == S_FALSE, "ObjrefMoniker::IsEqual(hostile_qi) expected S_FALSE got %#lx", (unsigned long)hr);
+        IMoniker_Release(omk);
+    }
+
+    /* 2. NewMoniker::IsEqual must not downcast hostile QI result */
+    hr = CoCreateInstance(&clsid_new_moniker, NULL, CLSCTX_INPROC_SERVER, &IID_IMoniker, (void **)&nmk);
+    if (SUCCEEDED(hr) && nmk) {
+        g_hostile_clsid = clsid_new_moniker;
+        g_hostile_mksys = 0;
+        hr = IMoniker_IsEqual(nmk, (IMoniker *)&hostile_obj);
+        CHECK(hr == S_FALSE, "NewMoniker::IsEqual(hostile_qi) expected S_FALSE got %#lx", (unsigned long)hr);
+        IMoniker_Release(nmk);
+        nmk = NULL;
+    }
+
+    /* 3. FileMoniker::ours<FileMoniker> must reject spoofed vtable copy */
+    hr = CreateFileMoniker(L"C:\\spoof_target.txt", &fmk);
+    if (SUCCEEDED(hr) && fmk) {
+        struct FakeCom spoofed_fmk;
+        memset(&spoofed_fmk, 0x41, sizeof(spoofed_fmk));
+        spoofed_fmk.vtbl = *(void **)fmk; /* copies real FileMoniker vtable ptr! */
+        /* Calling RelativePathTo: if ours<FileMoniker> fell for spoofed vtbl, reading spoofed_fmk as FileMoniker would crash */
+        IMoniker *rel = NULL;
+        hr = IMoniker_RelativePathTo(fmk, (IMoniker *)&spoofed_fmk, &rel);
+        /* RelativePathTo returns MK_S_HIM and AddRefs other — wait: spoofed_fmk's vtbl[1] is real AddRef which would write refs_ inside spoofed_fmk.pad safely! */
+        CHECK(hr == MK_S_HIM && rel == (IMoniker *)&spoofed_fmk,
+              "FileMoniker::RelativePathTo(spoofed_vtbl) expected MK_S_HIM got %#lx", (unsigned long)hr);
+        IMoniker_Release(fmk);
+        fmk = NULL;
+    }
+
+    /* 4. BindStatusCallbackHolder must reject hostile QI in _BSCB_Holder_ bindctx param */
+    IBindCtx *bc = NULL;
+    if (SUCCEEDED(CreateBindCtx(0, &bc)) && bc) {
+        IBindCtx_RegisterObjectParam(bc, (LPOLESTR)L"_BSCB_Holder_", (IUnknown *)&hostile_obj);
+        hr = RevokeBindStatusCallback(bc, (IBindStatusCallback *)&null_slot3_obj);
+        CHECK(hr == E_FAIL || hr == S_OK, "RevokeBindStatusCallback(hostile _BSCB_Holder_) crashed or unexpected %#lx", (unsigned long)hr);
+        IBindCtx_Release(bc);
     }
 
     CoUninitialize();

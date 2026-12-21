@@ -194,16 +194,16 @@ template <class T>
 struct ComRef {
     T *p = nullptr;
     ComRef() = default;
-    explicit ComRef(T *ptr, bool addref = false) : p(ptr) { if (p && addref) p->AddRef(); }
-    ComRef(const ComRef &o) : p(o.p) { if (p) p->AddRef(); }
+    explicit ComRef(T *ptr, bool addref = false) : p(ptr) { if (p && addref && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); } }
+    ComRef(const ComRef &o) : p(o.p) { if (p && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); } }
     ComRef(ComRef &&o) noexcept : p(o.p) { o.p = nullptr; }
     ComRef &operator=(const ComRef &o)
     {
         if (this != &o) {
             T *old = p;
             p = o.p;
-            if (p) p->AddRef();
-            if (old) old->Release();
+            if (p && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); }
+            if (old && probe_vtable(old, 3)) { tt::AppCall app; old->Release(); }
         }
         return *this;
     }
@@ -213,17 +213,17 @@ struct ComRef {
             T *old = p;
             p = o.p;
             o.p = nullptr;
-            if (old) old->Release();
+            if (old && probe_vtable(old, 3)) { tt::AppCall app; old->Release(); }
         }
         return *this;
     }
-    ~ComRef() { if (p) p->Release(); }
+    ~ComRef() { if (p && probe_vtable(p, 3)) { tt::AppCall app; p->Release(); } }
     void reset(T *np = nullptr, bool addref = false)
     {
         T *old = p;
         p = np;
-        if (p && addref) p->AddRef();
-        if (old) old->Release();
+        if (p && addref && probe_vtable(p, 3)) { tt::AppCall app; p->AddRef(); }
+        if (old && probe_vtable(old, 3)) { tt::AppCall app; old->Release(); }
     }
     T *detach() { T *r = p; p = nullptr; return r; }
     void swap(ComRef &o) noexcept { std::swap(p, o.p); }
@@ -3072,7 +3072,8 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                 for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
                     BstrGuard bp(ns->prefix ? utf8_to_u16(reinterpret_cast<const char *>(ns->prefix)) : std::u16string());
                     BstrGuard bu(ns->href ? utf8_to_u16(reinterpret_cast<const char *>(ns->href)) : std::u16string());
-                    HRESULT hr = vb_ch->startPrefixMapping(&bp.b, &bu.b);
+                    HRESULT hr = E_FAIL_;
+                    { tt::AppCall app; hr = vb_ch->startPrefixMapping(&bp.b, &bu.b); }
                     if (hr < 0) return hr;
                 }
             }
@@ -3104,7 +3105,8 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                 bag->QueryInterface(IID_IVBSAXAttributes, (void **)&vb_atts);
                 ComRef<IVBSAXAttributes> vb_atts_g(vb_atts, false);
                 BstrGuard bu(uri), bl(local), bq(qname);
-                HRESULT hr = vb_ch->startElement(&bu.b, &bl.b, &bq.b, vb_atts);
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = vb_ch->startElement(&bu.b, &bl.b, &bq.b, vb_atts); }
                 if (hr < 0) return hr;
             }
             if (cur->children) {
@@ -3113,12 +3115,13 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
             }
             if (vb_ch) {
                 BstrGuard bu(uri), bl(local), bq(qname);
-                HRESULT hr = vb_ch->endElement(&bu.b, &bl.b, &bq.b);
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = vb_ch->endElement(&bu.b, &bl.b, &bq.b); }
                 if (hr < 0) return hr;
                 if (use_ns) {
                     for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
                         BstrGuard bp(ns->prefix ? utf8_to_u16(reinterpret_cast<const char *>(ns->prefix)) : std::u16string());
-                        hr = vb_ch->endPrefixMapping(&bp.b);
+                        { tt::AppCall app; hr = vb_ch->endPrefixMapping(&bp.b); }
                         if (hr < 0) return hr;
                     }
                 }
@@ -3126,35 +3129,40 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
         } else if (cur->type == XML_TEXT_NODE) {
             if (vb_ch && cur->content) {
                 BstrGuard bc(utf8_to_u16(reinterpret_cast<const char *>(cur->content)));
-                HRESULT hr = vb_ch->characters(&bc.b);
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = vb_ch->characters(&bc.b); }
                 if (hr < 0) return hr;
             }
         } else if (cur->type == XML_CDATA_SECTION_NODE) {
-            if (sax_lex) { HRESULT hr = sax_lex->startCDATA(); if (hr < 0) return hr; }
-            if (vb_lex)  { HRESULT hr = vb_lex->startCDATA();  if (hr < 0) return hr; }
+            if (sax_lex) { HRESULT hr; { tt::AppCall app; hr = sax_lex->startCDATA(); } if (hr < 0) return hr; }
+            if (vb_lex)  { HRESULT hr; { tt::AppCall app; hr = vb_lex->startCDATA();  } if (hr < 0) return hr; }
             if (vb_ch && cur->content) {
                 BstrGuard bc(utf8_to_u16(reinterpret_cast<const char *>(cur->content)));
-                HRESULT hr = vb_ch->characters(&bc.b);
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = vb_ch->characters(&bc.b); }
                 if (hr < 0) return hr;
             }
-            if (sax_lex) { HRESULT hr = sax_lex->endCDATA(); if (hr < 0) return hr; }
-            if (vb_lex)  { HRESULT hr = vb_lex->endCDATA();  if (hr < 0) return hr; }
+            if (sax_lex) { HRESULT hr; { tt::AppCall app; hr = sax_lex->endCDATA(); } if (hr < 0) return hr; }
+            if (vb_lex)  { HRESULT hr; { tt::AppCall app; hr = vb_lex->endCDATA();  } if (hr < 0) return hr; }
         } else if (cur->type == XML_COMMENT_NODE) {
             std::u16string c = cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string();
             if (sax_lex) {
-                HRESULT hr = sax_lex->comment(reinterpret_cast<const WCHAR *>(c.c_str()), (int32_t)c.size());
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = sax_lex->comment(reinterpret_cast<const WCHAR *>(c.c_str()), (int32_t)c.size()); }
                 if (hr < 0) return hr;
             }
             if (vb_lex) {
                 BstrGuard bc(c);
-                HRESULT hr = vb_lex->comment(&bc.b);
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = vb_lex->comment(&bc.b); }
                 if (hr < 0) return hr;
             }
         } else if (cur->type == XML_PI_NODE) {
             if (vb_ch) {
                 BstrGuard bt(cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string());
                 BstrGuard bd(cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string());
-                HRESULT hr = vb_ch->processingInstruction(&bt.b, &bd.b);
+                HRESULT hr = E_FAIL_;
+                { tt::AppCall app; hr = vb_ch->processingInstruction(&bt.b, &bd.b); }
                 if (hr < 0) return hr;
             }
         }
@@ -5047,10 +5055,11 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
     if (vb_ch) {
         IVBSAXLocator *vb_loc = nullptr;
         if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) >= 0 && vb_loc) {
-            vb_ch->putref_documentLocator(vb_loc);
+            { tt::AppCall app; vb_ch->putref_documentLocator(vb_loc); }
             vb_loc->Release();
         }
-        HRESULT hr = vb_ch->startDocument();
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = vb_ch->startDocument(); }
         if (hr < 0) return hr;
     }
 
@@ -5061,14 +5070,19 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
         std::u16string dpub  = dtd->ExternalID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->ExternalID)) : std::u16string();
         std::u16string dsys  = dtd->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->SystemID)) : std::u16string();
         if (sax_lex) {
-            HRESULT hr = sax_lex->startDTD(reinterpret_cast<const WCHAR *>(dname.c_str()), (int32_t)dname.size(),
-                                           reinterpret_cast<const WCHAR *>(dpub.c_str()), (int32_t)dpub.size(),
-                                           reinterpret_cast<const WCHAR *>(dsys.c_str()), (int32_t)dsys.size());
+            HRESULT hr = E_FAIL_;
+            {
+                tt::AppCall app;
+                hr = sax_lex->startDTD(reinterpret_cast<const WCHAR *>(dname.c_str()), (int32_t)dname.size(),
+                                       reinterpret_cast<const WCHAR *>(dpub.c_str()), (int32_t)dpub.size(),
+                                       reinterpret_cast<const WCHAR *>(dsys.c_str()), (int32_t)dsys.size());
+            }
             if (hr < 0) return hr;
         }
         if (vb_lex) {
             BstrGuard bn(dname), bp(dpub), bs(dsys);
-            HRESULT hr = vb_lex->startDTD(&bn.b, &bp.b, &bs.b);
+            HRESULT hr = E_FAIL_;
+            { tt::AppCall app; hr = vb_lex->startDTD(&bn.b, &bp.b, &bs.b); }
             if (hr < 0) return hr;
         }
         for (xmlNodePtr dc = dtd->children; dc; dc = dc->next) {
@@ -5078,13 +5092,18 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                 if (ent->etype == XML_INTERNAL_GENERAL_ENTITY || ent->etype == XML_INTERNAL_PARAMETER_ENTITY) {
                     std::u16string ev = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
                     if (sax_decl) {
-                        HRESULT hr = sax_decl->internalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                                  reinterpret_cast<const WCHAR *>(ev.c_str()), (int32_t)ev.size());
+                        HRESULT hr = E_FAIL_;
+                        {
+                            tt::AppCall app;
+                            hr = sax_decl->internalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                              reinterpret_cast<const WCHAR *>(ev.c_str()), (int32_t)ev.size());
+                        }
                         if (hr < 0) return hr;
                     }
                     if (vb_decl) {
                         BstrGuard bn(en), bv(ev);
-                        HRESULT hr = vb_decl->internalEntityDecl(&bn.b, &bv.b);
+                        HRESULT hr = E_FAIL_;
+                        { tt::AppCall app; hr = vb_decl->internalEntityDecl(&bn.b, &bv.b); }
                         if (hr < 0) return hr;
                     }
                 } else {
@@ -5093,27 +5112,37 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                     if (ent->etype == XML_EXTERNAL_GENERAL_UNPARSED_ENTITY) {
                         std::u16string nt = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
                         if (sax_dtd) {
-                            HRESULT hr = sax_dtd->unparsedEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                                     reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
-                                                                     reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size(),
-                                                                     reinterpret_cast<const WCHAR *>(nt.c_str()), (int32_t)nt.size());
+                            HRESULT hr = E_FAIL_;
+                            {
+                                tt::AppCall app;
+                                hr = sax_dtd->unparsedEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                                 reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
+                                                                 reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size(),
+                                                                 reinterpret_cast<const WCHAR *>(nt.c_str()), (int32_t)nt.size());
+                            }
                             if (hr < 0) return hr;
                         }
                         if (vb_dtd) {
                             BstrGuard bn(en), bp(ep), bs(es), bnt(nt);
-                            HRESULT hr = vb_dtd->unparsedEntityDecl(&bn.b, &bp.b, &bs.b, &bnt.b);
+                            HRESULT hr = E_FAIL_;
+                            { tt::AppCall app; hr = vb_dtd->unparsedEntityDecl(&bn.b, &bp.b, &bs.b, &bnt.b); }
                             if (hr < 0) return hr;
                         }
                     } else {
                         if (sax_decl) {
-                            HRESULT hr = sax_decl->externalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                                      reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
-                                                                      reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size());
+                            HRESULT hr = E_FAIL_;
+                            {
+                                tt::AppCall app;
+                                hr = sax_decl->externalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                                  reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
+                                                                  reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size());
+                            }
                             if (hr < 0) return hr;
                         }
                         if (vb_decl) {
                             BstrGuard bn(en), bp(ep), bs(es);
-                            HRESULT hr = vb_decl->externalEntityDecl(&bn.b, &bp.b, &bs.b);
+                            HRESULT hr = E_FAIL_;
+                            { tt::AppCall app; hr = vb_decl->externalEntityDecl(&bn.b, &bp.b, &bs.b); }
                             if (hr < 0) return hr;
                         }
                     }
@@ -5122,13 +5151,18 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                 std::u16string en = dc->name ? utf8_to_u16(reinterpret_cast<const char *>(dc->name)) : std::u16string();
                 std::u16string em = u"ANY";
                 if (sax_decl) {
-                    HRESULT hr = sax_decl->elementDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                       reinterpret_cast<const WCHAR *>(em.c_str()), (int32_t)em.size());
+                    HRESULT hr = E_FAIL_;
+                    {
+                        tt::AppCall app;
+                        hr = sax_decl->elementDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                   reinterpret_cast<const WCHAR *>(em.c_str()), (int32_t)em.size());
+                    }
                     if (hr < 0) return hr;
                 }
                 if (vb_decl) {
                     BstrGuard bn(en), bm(em);
-                    HRESULT hr = vb_decl->elementDecl(&bn.b, &bm.b);
+                    HRESULT hr = E_FAIL_;
+                    { tt::AppCall app; hr = vb_decl->elementDecl(&bn.b, &bm.b); }
                     if (hr < 0) return hr;
                 }
             }
@@ -5144,25 +5178,28 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                 std::u16string np = nt->PublicID ? utf8_to_u16(reinterpret_cast<const char *>(nt->PublicID)) : std::u16string();
                 std::u16string ns = nt->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(nt->SystemID)) : std::u16string();
                 if (c->sd) {
-                    c->hr = c->sd->notationDecl(reinterpret_cast<const WCHAR *>(nn.c_str()), (int32_t)nn.size(),
-                                                reinterpret_cast<const WCHAR *>(np.c_str()), (int32_t)np.size(),
-                                                reinterpret_cast<const WCHAR *>(ns.c_str()), (int32_t)ns.size());
+                    {
+                        tt::AppCall app;
+                        c->hr = c->sd->notationDecl(reinterpret_cast<const WCHAR *>(nn.c_str()), (int32_t)nn.size(),
+                                                    reinterpret_cast<const WCHAR *>(np.c_str()), (int32_t)np.size(),
+                                                    reinterpret_cast<const WCHAR *>(ns.c_str()), (int32_t)ns.size());
+                    }
                     if (c->hr < 0) return;
                 }
                 if (c->vd) {
                     BstrGuard bn(nn), bp(np), bs(ns);
-                    c->hr = c->vd->notationDecl(&bn.b, &bp.b, &bs.b);
+                    { tt::AppCall app; c->hr = c->vd->notationDecl(&bn.b, &bp.b, &bs.b); }
                 }
             }, &nctx);
             if (nctx.hr < 0) return nctx.hr;
         }
-        if (sax_lex) { HRESULT hr = sax_lex->endDTD(); if (hr < 0) return hr; }
-        if (vb_lex)  { HRESULT hr = vb_lex->endDTD();  if (hr < 0) return hr; }
+        if (sax_lex) { HRESULT hr; { tt::AppCall app; hr = sax_lex->endDTD(); } if (hr < 0) return hr; }
+        if (vb_lex)  { HRESULT hr; { tt::AppCall app; hr = vb_lex->endDTD();  } if (hr < 0) return hr; }
     }
 
     HRESULT hr = walk_vb_sax_node(doc->children, vb_ch, sax_lex, vb_lex, loc.get(), use_ns, ns_prefixes, aborted_flag, 0);
     if (hr < 0) return hr;
-    if (vb_ch) hr = vb_ch->endDocument();
+    if (vb_ch) { tt::AppCall app; hr = vb_ch->endDocument(); }
     return hr;
 }
 
@@ -5177,7 +5214,7 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
     std::u16string m;
     safe_read_wstr(msg, &m, true);
     BstrGuard bm(m);
-    eh->fatalError(vb_loc, &bm.b, (LONG)code);
+    { tt::AppCall app; eh->fatalError(vb_loc, &bm.b, (LONG)code); }
     vb_loc->Release();
 }
 

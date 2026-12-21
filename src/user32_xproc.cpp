@@ -201,17 +201,19 @@ static bool dde_exec_lookup(uint64_t local, uint64_t *orig_out)
     pthread_mutex_unlock(&dde_exec_lock);
     return found;
 }
-static void dde_exec_erase(void *local)
+static bool dde_exec_erase(void *local)
 {
-    if (!local) return;
+    if (!local) return false;
     uint64_t key = (uint64_t)(uintptr_t)local;
+    bool erased = false;
     pthread_mutex_lock(&dde_exec_lock);
     if (dde_exec_map) {
         for (auto it = dde_exec_map->begin(); it != dde_exec_map->end(); ++it) {
-            if (it->local == key) { dde_exec_map->erase(it); break; }
+            if (it->local == key) { dde_exec_map->erase(it); erased = true; break; }
         }
     }
     pthread_mutex_unlock(&dde_exec_lock);
+    return erased;
 }
 
 /* one request to the owner of h and its reply; false with the error set */
@@ -254,10 +256,8 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
     bool ok = xm_wait_reply(fd, flags, timeout, rep, out);
     tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
     if (ok && rep->status) { tt_set_last_error(rep->status); return false; }
-    if (ok && dde_exec_local) {
-        dde_exec_erase(dde_exec_local);
+    if (ok && dde_exec_local && dde_exec_erase(dde_exec_local))
         tt_GlobalFree(dde_exec_local);
-    }
     return ok;
 }
 /* SendMessage(Timeout) to another process's window */

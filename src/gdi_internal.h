@@ -107,6 +107,8 @@ WINAPI int tt_SelectClipRgn(HDC h, HGDIOBJ rgn);
 uint8_t ntgdi_ext_type(int type);
 extern std::vector<gdi_obj *> table;
 extern gdi_dc *win_dc_head;
+extern uint32_t display_bmp_handle;
+bool display_bitmap_stale_invalidate_locked();
 void dc_fast_publish(const gdi_dc *dc);
 gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0);
 static inline gdi_dc *gdi_get_dc_locked(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC)); }

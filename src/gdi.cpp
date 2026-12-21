@@ -1557,6 +1557,11 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         return sizeof lb;
     }
     case G_BITMAP: {
+        if ((uint32_t)(uintptr_t)o->handle == __atomic_load_n(&tt_gdi::display_bmp_handle, __ATOMIC_RELAXED) &&
+            tt_gdi::display_bitmap_stale_invalidate_locked()) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
         BITMAP_ bm = { 0, b->w, b->h, b->dib ? b->stride : (LONG)((((long long)b->w * b->bpp + 15) / 16) * 2), 1, (WORD)b->bpp, b->dib ? b->mem : nullptr };
         if (!out) return (int)sizeof(BITMAP_);
@@ -1636,9 +1641,23 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_object_type_slow(HGDIOBJ
     if ((((uintptr_t)h >> 16) & 0x7Fu) == 0x66u && ((uintptr_t)h & 0xFFFFu)) return (DWORD)G_METADC;
     return 0;
 }
+static WINAPI __attribute__((noinline, cold)) DWORD get_object_type_display_bmp(HGDIOBJ h)
+{
+    gdi_guard g;
+    if (h && (uint32_t)(uintptr_t)h == __atomic_load_n(&tt_gdi::display_bmp_handle, __ATOMIC_RELAXED) &&
+        tt_gdi::display_bitmap_stale_invalidate_locked()) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    gdi_obj *o = gdi_get(h);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return (DWORD)o->type;
+}
 static WINAPI TT_NOSP DWORD tt_GetObjectType(HGDIOBJ h)
 {
     uint32_t v = (uint32_t)(uintptr_t)h;
+    if (__builtin_expect(v != 0u && v == __atomic_load_n(&tt_gdi::display_bmp_handle, __ATOMIC_RELAXED), 0))
+        return get_object_type_display_bmp(h);
     uint32_t i = v & 0xFFFFu;
     if (__builtin_expect(i != 0u, 1)) {
         uint32_t meta = __atomic_load_n(&gdi_fast_meta[i], __ATOMIC_ACQUIRE);
@@ -1654,6 +1673,8 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
         gdi_guard g;
         gdi_obj *o = gdi_get(h);
         if (!o) return FALSE;
+        if ((uint32_t)(uintptr_t)o->handle == __atomic_load_n(&tt_gdi::display_bmp_handle, __ATOMIC_RELAXED) &&
+            tt_gdi::display_bitmap_stale_invalidate_locked()) return FALSE;
         if (o->stock) return TRUE;
         if (o->type == G_DC) return FALSE;
         if (o->type == G_MEMDC || o->type == G_ENHMETADC || o->type == G_METADC) {   /* DeleteDC: recorder, selections, side maps */

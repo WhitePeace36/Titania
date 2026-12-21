@@ -531,8 +531,6 @@ TT_GUID(IID_IBinding_, 0x79EAC9C0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00,
 TT_GUID(IID_IBindStatusCallback_, 0x79EAC9C1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IBindStatusCallbackEx_, 0xAAA74EF9, 0x8EE7, 0x4659, 0x88, 0xD9, 0xF8, 0xC5, 0x04, 0xDA, 0x73, 0xCC);
 TT_GUID(IID_IBindStatusCallbackHolder_, 0x79EAC9CC, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
-/* Private: only our BindStatusCallbackHolder answers it, so the downcast is never applied to a guest object */
-TT_GUID(IID_TT_BSCBHolderImpl_, 0x5c0e2b71, 0x9d3a, 0x4f61, 0xa8, 0x2e, 0x61, 0x5b, 0x5c, 0xb0, 0x11, 0x01);
 TT_GUID(IID_IServiceProvider_um, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
 TT_GUID(IID_IAuthenticate_um, 0x79EAC9D0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IHttpNegotiate_um, 0x79EAC9D2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -718,13 +716,30 @@ constexpr DWORD GET_FEATURE_FROM_THREAD_RESTRICTED_ = 0x80;
 
 template <class F> F api(const char *dll, const char *fn) { return (F)tt_builtin_lookup(dll, fn); }
 
+template <class T>
+struct LiveComMap {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<const void *, T *> map;
+    static LiveComMap &instance() { static LiveComMap *m = new LiveComMap(); return *m; }
+    void add(const void *k, T *o) { tt::ScopedLock l(mu); map[k] = o; }
+    void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }
+    T *acquire(const void *k)
+    {
+        if (!k) return nullptr;
+        tt::ScopedLock l(mu);
+        auto it = map.find(k);
+        if (it == map.end()) return nullptr;
+        return it->second->try_addref() ? it->second : nullptr;
+    }
+};
+
 /* Safe COM reference wrapper: copies/swaps under mutex without invoking guest AddRef/Release under lock */
 template <class T>
 std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
 {
-    if (!p) return {};
-    if (addref) p->AddRef();
-    return std::shared_ptr<T>(p, [](T *x) { x->Release(); });
+    if (!p || !tt_probe_com_iface(p, 3, true)) return {};
+    if (addref) { tt::AppCall app; p->AddRef(); }
+    return std::shared_ptr<T>(p, [](T *x) { if (x && tt_probe_com_iface(x, 3, true)) { tt::AppCall app; x->Release(); } });
 }
 
 /* Safe guest string reading helpers */
@@ -2968,7 +2983,8 @@ bool iuri_get_str(IUri_ *uri, DWORD prop, std::u16string &out)
 {
     if (!com_vtbl_ok(uri, 4)) { out.clear(); return false; }
     BSTR b = nullptr;
-    HRESULT hr = uri->GetPropertyBSTR(prop, &b, 0);
+    HRESULT hr = E_FAIL_;
+    { tt::AppCall app; hr = uri->GetPropertyBSTR(prop, &b, 0); }
     if (hr == S_OK && b) {
         out.assign((const char16_t *)b, tt_SysStringLen(b));
         tt_SysFreeString(b);
@@ -4581,9 +4597,9 @@ struct NsEntry {
 
 static std::shared_ptr<tt::IUnknown> wrap_com_ref(tt::IUnknown *p)
 {
-    if (!p) return {};
-    p->AddRef();
-    return std::shared_ptr<tt::IUnknown>(p, [](tt::IUnknown *u) { if (u) u->Release(); });
+    if (!p || !com_vtbl_ok(p, 3)) return {};
+    { tt::AppCall app; p->AddRef(); }
+    return std::shared_ptr<tt::IUnknown>(p, [](tt::IUnknown *u) { if (u && com_vtbl_ok(u, 3)) { tt::AppCall app; u->Release(); } });
 }
 
 class InternetSession;
@@ -4859,23 +4875,34 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             auto sink = p->outer_sink_;
             bool have_rcb = (p->redirect_cb_ != nullptr);
             pthread_mutex_unlock(&p->mu_);
-            if (!bi) return E_FAIL_;
-            HRESULT hr = bi->GetBindInfo(grfBINDF, pbindinfo);
+            if (!bi || !com_vtbl_ok(bi.get(), 4)) return E_FAIL_;
+            HRESULT hr = E_FAIL_;
+            { tt::AppCall app; hr = bi->GetBindInfo(grfBINDF, pbindinfo); }
             if (!have_rcb && SUCCEEDED(hr) && pbindinfo && tt_mem_readable(pbindinfo, sizeof(BINDINFO_)) &&
-                (pbindinfo->dwOptions & BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_) && sink) {
+                (pbindinfo->dwOptions & BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_) && sink && com_vtbl_ok(sink.get(), 3)) {
                 IServiceProvider_um *sp = nullptr;
-                if (SUCCEEDED(sink->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp) {
-                    IBindCallbackRedirect_um *rcb = nullptr;
-                    if (SUCCEEDED(sp->QueryService(&IID_IBindCallbackRedirect_um, &IID_IBindCallbackRedirect_um, (void **)&rcb)) && rcb) {
-                        std::shared_ptr<IBindCallbackRedirect_um> sp_rcb(rcb, [](IBindCallbackRedirect_um *x) { if (x) x->Release(); });
-                        std::shared_ptr<IBindCallbackRedirect_um> old_rcb;
-                        pthread_mutex_lock(&p->mu_);
-                        old_rcb = std::move(p->redirect_cb_);
-                        p->redirect_cb_ = std::move(sp_rcb);
-                        pthread_mutex_unlock(&p->mu_);
-                        old_rcb.reset();
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = sink->QueryInterface(IID_IServiceProvider_um, (void **)&sp); }
+                if (SUCCEEDED(qhr) && sp) {
+                    if (com_vtbl_ok(sp, 4)) {
+                        IBindCallbackRedirect_um *rcb = nullptr;
+                        HRESULT shr = E_NOINTERFACE;
+                        { tt::AppCall app; shr = sp->QueryService(&IID_IBindCallbackRedirect_um, &IID_IBindCallbackRedirect_um, (void **)&rcb); }
+                        if (SUCCEEDED(shr) && rcb && com_vtbl_ok(rcb, 4)) {
+                            std::shared_ptr<IBindCallbackRedirect_um> sp_rcb(rcb, [](IBindCallbackRedirect_um *x) {
+                                if (x && com_vtbl_ok(x, 3)) { tt::AppCall app; x->Release(); }
+                            });
+                            std::shared_ptr<IBindCallbackRedirect_um> old_rcb;
+                            pthread_mutex_lock(&p->mu_);
+                            old_rcb = std::move(p->redirect_cb_);
+                            p->redirect_cb_ = std::move(sp_rcb);
+                            pthread_mutex_unlock(&p->mu_);
+                            old_rcb.reset();
+                        } else if (rcb && com_vtbl_ok(rcb, 3)) {
+                            tt::AppCall app; rcb->Release();
+                        }
                     }
-                    sp->Release();
+                    if (com_vtbl_ok(sp, 3)) { tt::AppCall app; sp->Release(); }
                 }
             }
             return hr;
@@ -4885,7 +4912,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_lock(&p->mu_);
             auto bi = p->outer_bi_;
             pthread_mutex_unlock(&p->mu_);
-            return bi ? bi->GetBindString(ulStringType, ppwzStr, cEl, pcElFetched) : E_NOINTERFACE;
+            if (!bi || !com_vtbl_ok(bi.get(), 5)) return E_NOINTERFACE;
+            HRESULT hr = E_NOINTERFACE;
+            { tt::AppCall app; hr = bi->GetBindString(ulStringType, ppwzStr, cEl, pcElFetched); }
+            return hr;
         }
     } bi_to_{ this };
 
@@ -4900,7 +4930,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_lock(&p->mu_);
             auto fs = p->filter_sink_;
             pthread_mutex_unlock(&p->mu_);
-            if (fs) return fs->Switch(pd);
+            if (fs && com_vtbl_ok(fs.get(), 4)) { HRESULT hr; { tt::AppCall app; hr = fs->Switch(pd); } return hr; }
             return p->handle_sink_switch(pd);
         }
         HRESULT WINAPI ReportProgress(ULONG code, const WCHAR *text) override
@@ -4908,7 +4938,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_lock(&p->mu_);
             auto fs = p->filter_sink_;
             pthread_mutex_unlock(&p->mu_);
-            if (fs) return fs->ReportProgress(code, text);
+            if (fs && com_vtbl_ok(fs.get(), 5)) { HRESULT hr; { tt::AppCall app; hr = fs->ReportProgress(code, text); } return hr; }
             return p->handle_sink_progress(code, text, false);
         }
         HRESULT WINAPI ReportData(DWORD bscf, ULONG prog, ULONG maxp) override
@@ -4916,7 +4946,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_lock(&p->mu_);
             auto fs = p->filter_sink_;
             pthread_mutex_unlock(&p->mu_);
-            if (fs) return fs->ReportData(bscf, prog, maxp);
+            if (fs && com_vtbl_ok(fs.get(), 6)) { HRESULT hr; { tt::AppCall app; hr = fs->ReportData(bscf, prog, maxp); } return hr; }
             return p->handle_sink_data(bscf, prog, maxp);
         }
         HRESULT WINAPI ReportResult(HRESULT hr, DWORD err, const WCHAR *res) override
@@ -4924,7 +4954,9 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_mutex_lock(&p->mu_);
             auto fs = p->filter_sink_;
             pthread_mutex_unlock(&p->mu_);
-            if (fs && hr != INET_E_REDIRECT_FAILED_) return fs->ReportResult(hr, err, res);
+            if (fs && hr != INET_E_REDIRECT_FAILED_ && com_vtbl_ok(fs.get(), 7)) {
+                HRESULT r; { tt::AppCall app; r = fs->ReportResult(hr, err, res); } return r;
+            }
             return p->handle_sink_result(hr, err, res);
         }
     } sink_to_{ this };
@@ -4946,8 +4978,9 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         {
             if (!pn || !tt_mem_writable(pn, sizeof(LONG))) return E_POINTER;
             pthread_mutex_lock(&p->mu_);
-            *pn = p->prio_;
+            LONG v = p->prio_;
             pthread_mutex_unlock(&p->mu_);
+            *pn = v;
             return S_OK;
         }
     } prio_to_{ this };
@@ -4969,11 +5002,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             auto bi = p->outer_bi_;
             pthread_mutex_unlock(&p->mu_);
             auto try_sp = [&](tt::IUnknown *u) -> HRESULT {
-                if (!u) return E_NOINTERFACE;
+                if (!u || !com_vtbl_ok(u, 3)) return E_NOINTERFACE;
                 IServiceProvider_um *sp = nullptr;
-                if (SUCCEEDED(u->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp) {
-                    HRESULT hr = sp->QueryService(guidService, riid, ppv);
-                    sp->Release();
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = u->QueryInterface(IID_IServiceProvider_um, (void **)&sp); }
+                if (SUCCEEDED(qhr) && sp) {
+                    HRESULT hr = E_NOINTERFACE;
+                    if (com_vtbl_ok(sp, 4)) { tt::AppCall app; hr = sp->QueryService(guidService, riid, ppv); }
+                    if (com_vtbl_ok(sp, 3)) { tt::AppCall app; sp->Release(); }
                     return hr;
                 }
                 return E_NOINTERFACE;
@@ -5064,7 +5100,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             AddRef();
             {
                 tt_unwind_entry on_unwind(this, unwind_continue);
-                hr = raw->Continue(pd);
+                if (com_vtbl_ok(raw, 5)) { tt::AppCall app; hr = raw->Continue(pd); }
             }
             pthread_mutex_lock(&mu_);
             for (size_t i = cont_tids_.size(); i > 0; i--) {
@@ -5076,11 +5112,13 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             pthread_cond_broadcast(&cont_cv_);
             pthread_mutex_unlock(&mu_);
             Release();
-        } else if (iu) {
+        } else if (iu && com_vtbl_ok(iu.get(), 3)) {
             IInternetProtocol_um *p = nullptr;
-            if (SUCCEEDED(iu->QueryInterface(IID_IInternetProtocol_um, (void **)&p)) && p) {
-                hr = p->Continue(pd);
-                p->Release();
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = iu->QueryInterface(IID_IInternetProtocol_um, (void **)&p); }
+            if (SUCCEEDED(qhr) && p) {
+                if (com_vtbl_ok(p, 5)) { tt::AppCall app; hr = p->Continue(pd); }
+                if (com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); }
             }
         }
         free_switch_copy(pd);
@@ -5103,7 +5141,8 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (in_sniff) {
             uint8_t tmp[sizeof(sniff_buf_)];
             ULONG r2 = 0;
-            HRESULT hr = (in && space > 0) ? in->Read(tmp, space, &r2) : S_FALSE;
+            HRESULT hr = S_FALSE;
+            if (in && space > 0 && com_vtbl_ok(in.get(), 10)) { tt::AppCall app; hr = in->Read(tmp, space, &r2); }
             if (r2 > 0) {
                 pthread_mutex_lock(&mu_);
                 ULONG cur_sp = (sniff_len_ < sizeof(sniff_buf_)) ? (ULONG)(sizeof(sniff_buf_) - sniff_len_) : 0;
@@ -5139,13 +5178,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 }
             }
         }
-        if (!in) {
+        if (!in || !com_vtbl_ok(in.get(), 10)) {
             if (pcbRead) *pcbRead = total;
             if (total > 0) return S_OK;
             return is_term ? (HRESULT)0x80004004u /* E_ABORT */ : S_FALSE;
         }
         ULONG r2 = 0;
-        HRESULT hr = in->Read((BYTE *)pv + total, cb - total, &r2);
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = in->Read((BYTE *)pv + total, cb - total, &r2); }
         if (r2 <= cb - total) total += r2;
         if (pcbRead) *pcbRead = total;
         if (total > 0 && (hr == (HRESULT)0x8000000Au /* E_PENDING */ || hr == S_FALSE)) return S_OK;
@@ -5154,11 +5194,13 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
     HRESULT call_outer_report_data(IInternetProtocolSink_um *s, DWORD bscf, ULONG prog, ULONG maxp)
     {
+        if (!com_vtbl_ok(s, 6)) return E_FAIL_;
         pthread_mutex_lock(&mu_);
         in_outer_report_data_++;
         pthread_mutex_unlock(&mu_);
 
-        HRESULT hr = s->ReportData(bscf, prog, maxp);
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = s->ReportData(bscf, prog, maxp); }
 
         bool flush = false;
         HRESULT phr = S_OK;
@@ -5185,8 +5227,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pthread_mutex_lock(&mu_);
         auto s = outer_sink_;
         pthread_mutex_unlock(&mu_);
-        if (!s) return continue_inner(pd);
-        if (!pd || !tt_mem_readable(pd, sizeof(PROTOCOLDATA_um))) return s->Switch(pd);
+        if (!s || !com_vtbl_ok(s.get(), 4)) return continue_inner(pd);
+        if (!pd || !tt_mem_readable(pd, sizeof(PROTOCOLDATA_um))) {
+            HRESULT hr; { tt::AppCall app; hr = s->Switch(pd); } return hr;
+        }
         auto *sc = new (std::nothrow) SwitchCopy();
         if (!sc) return E_OUTOFMEMORY_;
         memcpy(&sc->pd, pd, sizeof(PROTOCOLDATA_um));
@@ -5199,7 +5243,9 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pthread_mutex_lock(&mu_);
         switch_copies_.push_back(sc);
         pthread_mutex_unlock(&mu_);
-        return s->Switch(&sc->pd);
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = s->Switch(&sc->pd); }
+        return hr;
     }
 
     bool try_install_mime_filter(const std::u16string &mime_u16, bool from_verified)
@@ -5210,18 +5256,27 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (!session_find_mime_filter(*sess_, mime_lo, &cf_unk, &clsid) || !cf_unk) return false;
         IInternetProtocol_um *fp = nullptr;
         auto *cf = reinterpret_cast<IClassFactory_um *>(cf_unk);
-        HRESULT hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&fp);
-        cf->Release();
-        if (FAILED(hr) || !fp) return false;
+        HRESULT hr = E_FAIL_;
+        if (com_vtbl_ok(cf, 4)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&fp); }
+        if (com_vtbl_ok(cf, 3)) { tt::AppCall app; cf->Release(); }
+        if (FAILED(hr) || !fp || !com_vtbl_ok(fp, 11)) {
+            if (fp && com_vtbl_ok(fp, 3)) { tt::AppCall app; fp->Release(); }
+            return false;
+        }
 
         auto *shim = new (std::nothrow) FilterProtocolShim(this);
-        if (!shim) { fp->Release(); return false; }
+        if (!shim) { { tt::AppCall app; fp->Release(); } return false; }
 
         IInternetProtocolSink_um *fs = nullptr;
-        if (FAILED(fp->QueryInterface(IID_IInternetProtocolSink_um, (void **)&fs))) fs = nullptr;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = fp->QueryInterface(IID_IInternetProtocolSink_um, (void **)&fs); }
+        if (FAILED(qhr) || !com_vtbl_ok(fs, 7)) {
+            if (fs && com_vtbl_ok(fs, 3)) { tt::AppCall app; fs->Release(); }
+            fs = nullptr;
+        }
 
-        std::shared_ptr<IInternetProtocol_um> sp_fp(fp, [](IInternetProtocol_um *x) { if (x) x->Release(); });
-        std::shared_ptr<IInternetProtocolSink_um> sp_fs(fs, [](IInternetProtocolSink_um *x) { if (x) x->Release(); });
+        std::shared_ptr<IInternetProtocol_um> sp_fp(fp, [](IInternetProtocol_um *x) { if (x && com_vtbl_ok(x, 3)) { tt::AppCall app; x->Release(); } });
+        std::shared_ptr<IInternetProtocolSink_um> sp_fs(fs, [](IInternetProtocolSink_um *x) { if (x && com_vtbl_ok(x, 3)) { tt::AppCall app; x->Release(); } });
         std::shared_ptr<IInternetProtocolSink_um> os;
         pthread_mutex_lock(&mu_);
         if (filter_proto_) {
@@ -5249,8 +5304,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         PROTOCOLFILTERDATA_um pfd = {};
         pfd.cbSize = sizeof(pfd);
         pfd.pProtocol = static_cast<IInternetProtocol_um *>(shim);
-        hr = sp_fp->Start((const WCHAR *)mime_u16.c_str(), shim->sink_iface(), &bi_to_,
-                          PI_FILTER_MODE_ | PI_FORCE_ASYNC_, (ULONG_PTR)&pfd);
+        { tt::AppCall app; hr = sp_fp->Start((const WCHAR *)mime_u16.c_str(), shim->sink_iface(), &bi_to_, PI_FILTER_MODE_ | PI_FORCE_ASYNC_, (ULONG_PTR)&pfd); }
         if (FAILED(hr)) {
             std::shared_ptr<IInternetProtocol_um> drop_fp;
             std::shared_ptr<IInternetProtocolSink_um> drop_fs;
@@ -5268,10 +5322,12 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             drop_fp.reset();
             return false;
         }
-        if (os) {
-            os->ReportProgress(25 /* BINDSTATUS_LOADINGMIMEHANDLER */, nullptr);
-            if (from_verified)
+        if (os && com_vtbl_ok(os.get(), 5)) {
+            { tt::AppCall app; os->ReportProgress(25 /* BINDSTATUS_LOADINGMIMEHANDLER */, nullptr); }
+            if (from_verified) {
+                tt::AppCall app;
                 os->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime_u16.c_str());
+            }
         }
         return true;
     }
@@ -5284,7 +5340,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         bool has_filter = (filter_proto_ != nullptr);
         DWORD gpi = grf_pi_;
         pthread_mutex_unlock(&mu_);
-        if (!s) return S_OK;
+        if (!s || !com_vtbl_ok(s.get(), 5)) return S_OK;
 
         if (code == 4 /* BINDSTATUS_BEGINDOWNLOADDATA */) {
             pthread_mutex_lock(&mu_);
@@ -5303,7 +5359,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             need_sniff_ = false;
             proposed_mime_ = m;
             pthread_mutex_unlock(&mu_);
-            return s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, text);
+            HRESULT hr; { tt::AppCall app; hr = s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, text); } return hr;
         }
 
         if (code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */) {
@@ -5318,10 +5374,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 pthread_mutex_unlock(&mu_);
                 return S_OK;
             }
-            return s->ReportProgress(code, text);
+            HRESULT hr; { tt::AppCall app; hr = s->ReportProgress(code, text); } return hr;
         }
 
-        return s->ReportProgress(code, text);
+        HRESULT hr; { tt::AppCall app; hr = s->ReportProgress(code, text); } return hr;
     }
 
     HRESULT handle_sink_data(DWORD bscf, ULONG prog, ULONG maxp)
@@ -5350,10 +5406,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             if (in_p && space > 0) in_sniff_read_++;
             pthread_mutex_unlock(&mu_);
 
-            if (in_p && space > 0) {
+            if (in_p && space > 0 && com_vtbl_ok(in_p.get(), 10)) {
                 uint8_t tmp[sizeof(sniff_buf_)];
                 ULONG got = 0;
-                HRESULT rhr = in_p->Read(tmp, space, &got);
+                HRESULT rhr = E_FAIL_;
+                { tt::AppCall app; rhr = in_p->Read(tmp, space, &got); }
                 pthread_mutex_lock(&mu_);
                 in_sniff_read_--;
                 ULONG cur_sp = (sniff_len_ < sizeof(sniff_buf_)) ? (ULONG)(sizeof(sniff_buf_) - sniff_len_) : 0;
@@ -5406,7 +5463,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                     0, &sniffed, 0);
                 const WCHAR *report_mime = (SUCCEEDED(mhr) && sniffed) ? sniffed :
                                            (prop_copy.empty() ? nullptr : (const WCHAR *)prop_copy.c_str());
-                if (report_mime) s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, report_mime);
+                if (report_mime && com_vtbl_ok(s.get(), 5)) { tt::AppCall app; s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, report_mime); }
                 if (sniffed) tt_CoTaskMemFree(sniffed);
                 return call_outer_report_data(s.get(), out_bscf, prog, maxp);
             }
@@ -5462,21 +5519,23 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (already) return E_FAIL_;
 
         if (can_redirect) {
-            if (rcb) {
+            if (rcb && com_vtbl_ok(rcb.get(), 4)) {
                 int16_t cancel = 0;
-                HRESULT rhr = rcb->Redirect((const WCHAR *)res_copy.c_str(), &cancel);
+                HRESULT rhr = E_FAIL_;
+                { tt::AppCall app; rhr = rcb->Redirect((const WCHAR *)res_copy.c_str(), &cancel); }
                 if (FAILED(rhr) || cancel != 0) {
                     pthread_mutex_lock(&mu_);
                     reported_result_ = true;
                     pthread_mutex_unlock(&mu_);
-                    return s->ReportResult(hr, err, res);
+                    if (!com_vtbl_ok(s.get(), 7)) return E_FAIL_;
+                    HRESULT rr; { tt::AppCall app; rr = s->ReportResult(hr, err, res); } return rr;
                 }
             }
-            s->ReportProgress(3 /* BINDSTATUS_REDIRECTING */, (const WCHAR *)res_copy.c_str());
+            if (com_vtbl_ok(s.get(), 5)) { tt::AppCall app; s->ReportProgress(3 /* BINDSTATUS_REDIRECTING */, (const WCHAR *)res_copy.c_str()); }
 
             /* Tear down old protocol completely (including inner_unk_ so destructor runs before restart) */
             auto old_active = get_active_proto();
-            if (old_active) old_active->Terminate(0);
+            if (old_active && com_vtbl_ok(old_active.get(), 7)) { tt::AppCall app; old_active->Terminate(0); }
             old_active.reset();
             std::shared_ptr<IInternetProtocol_um> o_in, o_fp;
             std::shared_ptr<IInternetProtocolSink_um> o_fs;
@@ -5511,7 +5570,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 pthread_mutex_lock(&mu_);
                 if (!reported_result_) { reported_result_ = true; need_rep = true; }
                 pthread_mutex_unlock(&mu_);
-                if (need_rep) s->ReportResult(rshr, 0, nullptr);
+                if (need_rep && com_vtbl_ok(s.get(), 7)) { tt::AppCall app; s->ReportResult(rshr, 0, nullptr); }
             }
             return rshr;
         }
@@ -5519,13 +5578,14 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pthread_mutex_lock(&mu_);
         reported_result_ = true;
         pthread_mutex_unlock(&mu_);
-        return s ? s->ReportResult(hr, err, res) : S_OK;
+        if (!s || !com_vtbl_ok(s.get(), 7)) return S_OK;
+        HRESULT rhr; { tt::AppCall app; rhr = s->ReportResult(hr, err, res); } return rhr;
     }
 
     HRESULT start_internal(const WCHAR *szUrl, IUri_ *pUri, IInternetProtocolSink_um *pOIProtSink,
                            IInternetBindInfo_um *pOIBindInfo, DWORD grfPI, ULONG_PTR dwReserved, bool is_redirect)
     {
-        if (!pOIProtSink || !pOIBindInfo) return E_INVALIDARG_;
+        if (!pOIProtSink || !pOIBindInfo || !com_vtbl_ok(pOIProtSink, 7) || !com_vtbl_ok(pOIBindInfo, 5)) return E_INVALIDARG_;
         std::u16string u;
         if (pUri) {
             if (!iuri_get_str(pUri, Uri_PROPERTY_RAW_URI_, u)) iuri_get_str(pUri, Uri_PROPERTY_ABSOLUTE_URI_, u);
@@ -5543,10 +5603,15 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         GUID clsid = {};
 
         IServiceProvider_um *sp = nullptr;
-        if (SUCCEEDED(pOIProtSink->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp) {
-            if (FAILED(sp->QueryService(&IID_IInternetProtocol_um, &IID_IInternetProtocol_um, (void **)&proto)))
-                proto = nullptr;
-            sp->Release();
+        HRESULT sqhr = E_NOINTERFACE;
+        { tt::AppCall app; sqhr = pOIProtSink->QueryInterface(IID_IServiceProvider_um, (void **)&sp); }
+        if (SUCCEEDED(sqhr) && sp) {
+            if (com_vtbl_ok(sp, 4)) {
+                HRESULT qsr = E_NOINTERFACE;
+                { tt::AppCall app; qsr = sp->QueryService(&IID_IInternetProtocol_um, &IID_IInternetProtocol_um, (void **)&proto); }
+                if (FAILED(qsr)) proto = nullptr;
+            }
+            if (com_vtbl_ok(sp, 3)) { tt::AppCall app; sp->Release(); }
         }
 
         if (!proto) {
@@ -5564,29 +5629,38 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 clsid = *builtin;
             }
             auto *cf = reinterpret_cast<IClassFactory_um *>(cf_unk);
-            HRESULT hr = cf->CreateInstance(static_cast<IInternetBindInfo_um *>(&bi_to_), IID_IUnknown, (void **)&agg_unk);
-            if (SUCCEEDED(hr) && agg_unk) {
-                hr = agg_unk->QueryInterface(IID_IInternetProtocol_um, (void **)&proto);
-                if (FAILED(hr) || !proto) {
-                    agg_unk->Release();
-                    agg_unk = nullptr;
+            HRESULT hr = E_FAIL_;
+            if (com_vtbl_ok(cf, 4)) {
+                { tt::AppCall app; hr = cf->CreateInstance(static_cast<IInternetBindInfo_um *>(&bi_to_), IID_IUnknown, (void **)&agg_unk); }
+                if (SUCCEEDED(hr) && agg_unk && com_vtbl_ok(agg_unk, 3)) {
+                    { tt::AppCall app; hr = agg_unk->QueryInterface(IID_IInternetProtocol_um, (void **)&proto); }
+                    if (FAILED(hr) || !proto) {
+                        { tt::AppCall app; agg_unk->Release(); }
+                        agg_unk = nullptr;
+                    }
+                } else if (hr == (HRESULT)0x80040110 /* CLASS_E_NOAGGREGATION */) {
+                    tt::AppCall app;
+                    hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&proto);
                 }
-            } else if (hr == (HRESULT)0x80040110 /* CLASS_E_NOAGGREGATION */) {
-                hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&proto);
             }
-            cf->Release();
+            if (com_vtbl_ok(cf, 3)) { tt::AppCall app; cf->Release(); }
             if (FAILED(hr) || !proto) return FAILED(hr) ? hr : E_FAIL_;
+        }
+        if (!com_vtbl_ok(proto, 11)) {
+            if (proto && com_vtbl_ok(proto, 3)) { tt::AppCall app; proto->Release(); }
+            if (agg_unk && com_vtbl_ok(agg_unk, 3)) { tt::AppCall app; agg_unk->Release(); }
+            return E_FAIL_;
         }
 
         /* Note: for aggregated proto, agg_unk->QI(IInternetProtocol) incremented outer refcount by 1
          * (matching Win11 obj_refcount == 5, outer_ref == 1); Terminate() releases inner_ to drop it back to 4/0
          * while keeping inner_unk_ alive until ~BindProtocolObj(). */
-        std::shared_ptr<tt::IUnknown> sp_agg(agg_unk, [](tt::IUnknown *p) { if (p) p->Release(); });
-        std::shared_ptr<IInternetProtocol_um> sp_proto(proto, [](IInternetProtocol_um *p) { if (p) p->Release(); });
-        pOIProtSink->AddRef();
-        std::shared_ptr<IInternetProtocolSink_um> sp_sink(pOIProtSink, [](IInternetProtocolSink_um *p) { if (p) p->Release(); });
-        pOIBindInfo->AddRef();
-        std::shared_ptr<IInternetBindInfo_um> sp_bi(pOIBindInfo, [](IInternetBindInfo_um *p) { if (p) p->Release(); });
+        std::shared_ptr<tt::IUnknown> sp_agg(agg_unk, [](tt::IUnknown *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
+        std::shared_ptr<IInternetProtocol_um> sp_proto(proto, [](IInternetProtocol_um *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
+        { tt::AppCall app; pOIProtSink->AddRef(); }
+        std::shared_ptr<IInternetProtocolSink_um> sp_sink(pOIProtSink, [](IInternetProtocolSink_um *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
+        { tt::AppCall app; pOIBindInfo->AddRef(); }
+        std::shared_ptr<IInternetBindInfo_um> sp_bi(pOIBindInfo, [](IInternetBindInfo_um *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
 
         std::shared_ptr<tt::IUnknown> old_agg;
         std::shared_ptr<IInternetProtocol_um> old_in;
@@ -5609,33 +5683,41 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
 
         std::u16string clsid_str = tt_guid_format_w(clsid);
-        pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, (const WCHAR *)clsid_str.c_str());
+        { tt::AppCall app; pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, (const WCHAR *)clsid_str.c_str()); }
 
         if (!is_redirect && pr != 0) {
             IInternetPriority_um *ip = nullptr;
             tt::IUnknown *qtarget = sp_agg ? sp_agg.get() : static_cast<tt::IUnknown *>(sp_proto.get());
-            if (SUCCEEDED(qtarget->QueryInterface(IID_IInternetPriority_um, (void **)&ip)) && ip) {
-                ip->SetPriority(pr);
-                ip->Release();
+            HRESULT qhr = E_NOINTERFACE;
+            if (com_vtbl_ok(qtarget, 3)) { tt::AppCall app; qhr = qtarget->QueryInterface(IID_IInternetPriority_um, (void **)&ip); }
+            if (SUCCEEDED(qhr) && ip) {
+                if (com_vtbl_ok(ip, 4)) { tt::AppCall app; ip->SetPriority(pr); }
+                if (com_vtbl_ok(ip, 3)) { tt::AppCall app; ip->Release(); }
             }
         }
 
         HRESULT hr = S_OK;
         IInternetProtocolEx_um *proto_ex = nullptr;
         tt::IUnknown *qtarget = sp_agg ? sp_agg.get() : static_cast<tt::IUnknown *>(sp_proto.get());
-        if (SUCCEEDED(qtarget->QueryInterface(IID_IInternetProtocolEx_um, (void **)&proto_ex)) && proto_ex) {
+        HRESULT qex = E_NOINTERFACE;
+        if (com_vtbl_ok(qtarget, 3)) { tt::AppCall app; qex = qtarget->QueryInterface(IID_IInternetProtocolEx_um, (void **)&proto_ex); }
+        if (SUCCEEDED(qex) && proto_ex && com_vtbl_ok(proto_ex, 12)) {
             IUri_ *use_uri = pUri;
             IUri_ *created_uri = nullptr;
             if (!use_uri) {
                 if (SUCCEEDED(tt_CreateUri((const WCHAR *)u.c_str(), Uri_CREATE_FILE_USE_DOS_PATH_, 0, &created_uri)))
                     use_uri = created_uri;
             }
-            hr = use_uri ? proto_ex->StartEx(use_uri, &sink_to_, &bi_to_, 0, dwReserved)
-                         : sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, 0, dwReserved);
+            {
+                tt::AppCall app;
+                hr = use_uri ? proto_ex->StartEx(use_uri, &sink_to_, &bi_to_, 0, dwReserved)
+                             : sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, 0, dwReserved);
+            }
             if (created_uri) created_uri->Release();
-            proto_ex->Release();
+            { tt::AppCall app; proto_ex->Release(); }
         } else {
-            hr = sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, 0, dwReserved);
+            if (proto_ex && com_vtbl_ok(proto_ex, 3)) { tt::AppCall app; proto_ex->Release(); }
+            { tt::AppCall app; hr = sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, 0, dwReserved); }
         }
 
         if (FAILED(hr) && hr != (HRESULT)0x8000000Au /* E_PENDING */) {
@@ -5700,7 +5782,7 @@ public:
         if (*piid == IID_IInternetPriority_um) { AddRef(); *out = static_cast<IInternetPriority_um *>(&prio_to_); return S_OK; }
         if (*piid == IID_IServiceProvider_um) { AddRef(); *out = static_cast<IServiceProvider_um *>(&sp_to_); return S_OK; }
         auto iu = get_inner_unk();
-        if (iu) return iu->QueryInterface(iid, out);
+        if (iu && com_vtbl_ok(iu.get(), 3)) { HRESULT hr; { tt::AppCall app; hr = iu->QueryInterface(iid, out); } return hr; }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI Start(const WCHAR *szUrl, IInternetProtocolSink_um *pOIProtSink,
@@ -6263,7 +6345,6 @@ public:
     }
 };
 
-TT_GUID(IID_SimpleBindingInternal_um, 0x91B2C3D4, 0xE5F6, 0x47A8, 0x9B, 0x0C, 0x1D, 0x2E, 0x3F, 0x40, 0x51, 0x62);
 TT_GUID(IID_IPersistMoniker_um, 0x79EAC9C9, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IMonikerProp_um, 0xA5CA5F7F, 0x1847, 0x4D87, 0x9C, 0x5B, 0x91, 0x85, 0x09, 0xF7, 0x51, 0x1D);
 TT_GUID(IID_IWindowForBindingUI_um, 0x79EAC9D5, 0xBAFA, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -6273,7 +6354,8 @@ TT_GUID(CLSID_HTMLDocument_um, 0x25336920, 0x03F9, 0x11CF, 0x8F, 0xD0, 0x00, 0xA
 class NsBindSink;
 static bool clsid_from_mime(const std::u16string &mime, GUID *out);
 
-class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
+class SimpleBinding final : public IBinding_ {
+    LONG refs_ = 1;
     LONG prio_ = 0;
     int aborted_ = 0;
     int allow_http_info_ = 0;
@@ -6298,7 +6380,29 @@ class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
         HRESULT WINAPI ReportResult(HRESULT hrResult, DWORD dwError, const WCHAR *szResult) override;
     } sink_to_{ this };
 public:
+    SimpleBinding()
+    {
+        auto &lm = LiveComMap<SimpleBinding>::instance();
+        lm.add(static_cast<IBinding_ *>(this), this);
+        lm.add(static_cast<IInternetProtocolSink_um *>(&sink_to_), this);
+    }
     ~SimpleBinding();
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
     void enable_http_info() { __atomic_store_n(&allow_http_info_, 1, __ATOMIC_RELEASE); }
     void set_http_status(DWORD s) { __atomic_store_n(&http_status_, s, __ATOMIC_RELEASE); }
@@ -7248,6 +7352,9 @@ public:
 
 SimpleBinding::~SimpleBinding()
 {
+    auto &lm = LiveComMap<SimpleBinding>::instance();
+    lm.remove(static_cast<IBinding_ *>(this));
+    lm.remove(static_cast<IInternetProtocolSink_um *>(&sink_to_));
     proto_.reset();
     active_sink_.reset();
     pthread_mutex_destroy(&mu_);
@@ -7310,16 +7417,15 @@ HRESULT WINAPI SimpleBinding::QueryInterface(const GUID &iid, void **out)
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (*piid == IID_SimpleBindingInternal_um) {
-        AddRef(); *out = this; return S_OK;
+    if (*piid == IID_IUnknown || *piid == IID_IBinding_) {
+        AddRef(); *out = static_cast<IBinding_ *>(this); return S_OK;
     }
     if (*piid == IID_IInternetProtocolSink_um && get_active_sink()) {
         AddRef(); *out = static_cast<IInternetProtocolSink_um *>(&sink_to_); return S_OK;
     }
-    HRESULT hr = qi(*piid, out, { &IID_IBinding_ });
-    if (hr == E_NOINTERFACE && __atomic_load_n(&allow_http_info_, __ATOMIC_ACQUIRE) != 0)
+    if (__atomic_load_n(&allow_http_info_, __ATOMIC_ACQUIRE) != 0)
         return tt_p2_web_binding_qi(this, nullptr, __atomic_load_n(&http_status_, __ATOMIC_ACQUIRE), nullptr, nullptr, *piid, out);
-    return hr;
+    return E_NOINTERFACE;
 }
 
 static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallback_ *bsc,
@@ -8017,8 +8123,7 @@ public:
             char16_t cb_key[] = u"CBinding Context";
             tt::IUnknown *cb_unk = nullptr;
             if (SUCCEEDED(pbc->GetObjectParam((WCHAR *)cb_key, &cb_unk)) && cb_unk) {
-                SimpleBinding *cb_bind = nullptr;
-                if (SUCCEEDED(cb_unk->QueryInterface(IID_SimpleBindingInternal_um, (void **)&cb_bind)) && cb_bind) {
+                if (SimpleBinding *cb_bind = LiveComMap<SimpleBinding>::instance().acquire(cb_unk)) {
                     if (auto active = cb_bind->get_active_sink()) {
                         cb_unk->Release();
                         u->Release();
@@ -8722,13 +8827,19 @@ HRESULT uri_from_moniker(ttcom::IMoniker *mk, IUri_ **out)
 bool com_same_object(tt::IUnknown *a, tt::IUnknown *b)
 {
     if (a == b) return true;
-    if (!a || !b) return false;
+    if (!a || !b || !com_vtbl_ok(a, 3) || !com_vtbl_ok(b, 3)) return false;
     tt::IUnknown *ua = nullptr, *ub = nullptr;
-    if (FAILED(a->QueryInterface(IID_IUnknown, (void **)&ua))) return false;
-    if (FAILED(b->QueryInterface(IID_IUnknown, (void **)&ub))) { ua->Release(); return false; }
+    HRESULT h1 = E_NOINTERFACE, h2 = E_NOINTERFACE;
+    { tt::AppCall app; h1 = a->QueryInterface(IID_IUnknown, (void **)&ua); }
+    if (FAILED(h1) || !ua) return false;
+    { tt::AppCall app; h2 = b->QueryInterface(IID_IUnknown, (void **)&ub); }
+    if (FAILED(h2) || !ub) {
+        if (com_vtbl_ok(ua, 3)) { tt::AppCall app; ua->Release(); }
+        return false;
+    }
     bool same = (ua == ub);
-    ua->Release();
-    ub->Release();
+    if (com_vtbl_ok(ua, 3)) { tt::AppCall app; ua->Release(); }
+    if (com_vtbl_ok(ub, 3)) { tt::AppCall app; ub->Release(); }
     return same;
 }
 
@@ -10176,7 +10287,8 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
 
 namespace {
 
-class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, IBindStatusCallbackHolder_um> {
+class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
+    LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IBindStatusCallback_> cb_;
     std::shared_ptr<IServiceProvider_um> sp_;
@@ -10310,22 +10422,61 @@ class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, 
         }
     } bindinfo_tearoff_{ this };
 
+    void register_live()
+    {
+        auto &lm = LiveComMap<BindStatusCallbackHolder>::instance();
+        lm.add(static_cast<IBindStatusCallbackHolder_um *>(this), this);
+        lm.add(static_cast<IServiceProvider_um *>(&sp_tearoff_), this);
+        lm.add(static_cast<IHttpNegotiate2_um *>(&http_tearoff_), this);
+        lm.add(static_cast<IAuthenticate_um *>(&auth_tearoff_), this);
+        lm.add(static_cast<IInternetBindInfo_um *>(&bindinfo_tearoff_), this);
+    }
+    void unregister_live()
+    {
+        auto &lm = LiveComMap<BindStatusCallbackHolder>::instance();
+        lm.remove(static_cast<IBindStatusCallbackHolder_um *>(this));
+        lm.remove(static_cast<IServiceProvider_um *>(&sp_tearoff_));
+        lm.remove(static_cast<IHttpNegotiate2_um *>(&http_tearoff_));
+        lm.remove(static_cast<IAuthenticate_um *>(&auth_tearoff_));
+        lm.remove(static_cast<IInternetBindInfo_um *>(&bindinfo_tearoff_));
+    }
+
 public:
     explicit BindStatusCallbackHolder(IBindStatusCallback_ *cb) : cb_(make_com_ref(cb))
     {
+        register_live();
         if (cb_) {
             IServiceProvider_um *sp = nullptr;
-            if (SUCCEEDED(cb_->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp)
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = cb_->QueryInterface(IID_IServiceProvider_um, (void **)&sp); }
+            if (SUCCEEDED(qhr) && sp)
                 sp_ = make_com_ref(sp, false);
         }
     }
     BindStatusCallbackHolder(std::shared_ptr<IBindStatusCallback_> cb, std::shared_ptr<IServiceProvider_um> sp)
-        : cb_(std::move(cb)), sp_(std::move(sp)) {}
+        : cb_(std::move(cb)), sp_(std::move(sp)) { register_live(); }
     ~BindStatusCallbackHolder()
     {
+        unregister_live();
         sp_.reset();
         cb_.reset();
         pthread_mutex_destroy(&mu_);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
     }
     std::shared_ptr<IBindStatusCallback_> get_cb()
     {
@@ -10373,7 +10524,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_ || *piid == IID_IBindStatusCallbackEx_ ||
-            *piid == IID_IBindStatusCallbackHolder_ || *piid == IID_TT_BSCBHolderImpl_) {
+            *piid == IID_IBindStatusCallbackHolder_) {
             AddRef(); *out = static_cast<IBindStatusCallbackHolder_um *>(this); return S_OK;
         }
         if (*piid == IID_IServiceProvider_um) { AddRef(); *out = static_cast<IServiceProvider_um *>(&sp_tearoff_); return S_OK; }
@@ -10467,16 +10618,17 @@ public:
 static IBindStatusCallback_ *snapshot_bsc_holder(tt::IUnknown *unk)
 {
     if (!unk) return nullptr;
-    IBindStatusCallbackHolder_um *holder = nullptr;
-    if (SUCCEEDED(unk->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&holder)) && holder) {
-        auto *h = static_cast<BindStatusCallbackHolder *>(holder);
+    if (BindStatusCallbackHolder *h = LiveComMap<BindStatusCallbackHolder>::instance().acquire(unk)) {
         auto [cb, sp] = h->snapshot_ptrs();
         auto *snap = new (std::nothrow) BindStatusCallbackHolder(std::move(cb), std::move(sp));
-        holder->Release();
+        h->Release();
         return snap ? static_cast<IBindStatusCallback_ *>(snap) : nullptr;
     }
+    if (!com_vtbl_ok(unk, 3)) return nullptr;
     IBindStatusCallback_ *bsc = nullptr;
-    if (FAILED(unk->QueryInterface(IID_IBindStatusCallback_, (void **)&bsc))) bsc = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = unk->QueryInterface(IID_IBindStatusCallback_, (void **)&bsc); }
+    if (FAILED(qhr)) bsc = nullptr;
     return bsc;
 }
 
@@ -10495,25 +10647,27 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
     tt::IUnknown *prev = nullptr;
     IBindStatusCallback_ *prev_bsc = nullptr;
     if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)key, &prev)) && prev) {
-        IBindStatusCallbackHolder_um *prev_holder = nullptr;
-        if (SUCCEEDED(prev->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&prev_holder)) && prev_holder) {
-            auto *h = static_cast<BindStatusCallbackHolder *>(prev_holder);
+        if (BindStatusCallbackHolder *h = LiveComMap<BindStatusCallbackHolder>::instance().acquire(prev)) {
             IBindStatusCallback_ *old_cb = h->replace_callback(pBSCb);
-            prev_holder->Release();
-            prev->Release();
+            h->Release();
+            if (com_vtbl_ok(prev, 3)) { tt::AppCall app; prev->Release(); }
             if (ppBSCBPrev) *ppBSCBPrev = old_cb;
-            else if (old_cb) old_cb->Release();
+            else if (old_cb && com_vtbl_ok(old_cb, 3)) { tt::AppCall app; old_cb->Release(); }
             return S_OK;
         }
-        tt::IUnknown *guest_holder = nullptr;
-        if (SUCCEEDED(prev->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&guest_holder)) && guest_holder) {
-            guest_holder->Release();
+        if (com_vtbl_ok(prev, 3)) {
+            tt::IUnknown *guest_holder = nullptr;
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = prev->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&guest_holder); }
+            if (SUCCEEDED(qhr) && guest_holder && com_vtbl_ok(guest_holder, 3)) {
+                tt::AppCall app; guest_holder->Release();
+            }
+            if (ppBSCBPrev) {
+                { tt::AppCall app; qhr = prev->QueryInterface(IID_IBindStatusCallback_, (void **)&prev_bsc); }
+                if (FAILED(qhr)) prev_bsc = nullptr;
+            }
+            { tt::AppCall app; prev->Release(); }
         }
-        if (ppBSCBPrev) {
-            if (FAILED(prev->QueryInterface(IID_IBindStatusCallback_, (void **)&prev_bsc)))
-                prev_bsc = nullptr;
-        }
-        prev->Release();
     }
 
     auto *holder = new (std::nothrow) BindStatusCallbackHolder(pBSCb);
@@ -10538,12 +10692,10 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     tt::IUnknown *cur = nullptr;
     if (FAILED(pBC->GetObjectParam((WCHAR *)key, &cur)) || !cur) return S_OK;
     bool match = false;
-    IBindStatusCallbackHolder_um *holder = nullptr;
-    if (SUCCEEDED(cur->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&holder)) && holder) {
-        auto *h = static_cast<BindStatusCallbackHolder *>(holder);
+    if (BindStatusCallbackHolder *h = LiveComMap<BindStatusCallbackHolder>::instance().acquire(cur)) {
         auto cb = h->get_cb();
         match = (cb && com_same_object(cb.get(), pBSCb)) || com_same_object(cur, pBSCb);
-        holder->Release();
+        h->Release();
     } else {
         match = com_same_object(cur, pBSCb);
     }

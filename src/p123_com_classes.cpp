@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
@@ -212,9 +213,22 @@ TT_GUID(IID_IDispenserManager_,            0x5CB31E10, 0x2B5F, 0x11CF, 0xBE, 0x1
 TT_GUID(IID_ISharedProperty_,              0x2A005C01, 0xA5DE, 0x11CF, 0x9E, 0x66, 0x00, 0xAA, 0x00, 0xA3, 0xF4, 0x64);
 TT_GUID(IID_ISharedPropertyGroup_,         0x2A005C07, 0xA5DE, 0x11CF, 0x9E, 0x66, 0x00, 0xAA, 0x00, 0xA3, 0xF4, 0x64);
 TT_GUID(IID_ISharedPropertyGroupManager_,  0x2A005C0D, 0xA5DE, 0x11CF, 0x9E, 0x66, 0x00, 0xAA, 0x00, 0xA3, 0xF4, 0x64);
-TT_GUID(IID_XmlElemObj_Private_,           0x9C489001, 0x5A7E, 0x4891, 0xB4, 0x12, 0x77, 0x33, 0x88, 0x99, 0xAA, 0xBB);
-TT_GUID(IID_NewMonikerObj_Private_,        0x9C489002, 0x5A7E, 0x4891, 0xB4, 0x12, 0x77, 0x33, 0x88, 0x99, 0xAA, 0xBC);
-TT_GUID(IID_MsiRecordObj_Private_,         0x9C489003, 0x5A7E, 0x4891, 0xB4, 0x12, 0x77, 0x33, 0x88, 0x99, 0xAA, 0xBD);
+template <class T>
+struct LiveComMap {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<const void *, T *> map;
+    static LiveComMap &instance() { static LiveComMap *m = new LiveComMap(); return *m; }
+    void add(const void *k, T *o) { tt::ScopedLock l(mu); map[k] = o; }
+    void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }
+    T *acquire(const void *k)
+    {
+        if (!k) return nullptr;
+        tt::ScopedLock l(mu);
+        auto it = map.find(k);
+        if (it == map.end()) return nullptr;
+        return it->second->try_addref() ? it->second : nullptr;
+    }
+};
 
 /* Probe both a guest COM interface pointer and its vtable slots before indirect dispatch */
 struct ISequentialStream_ : IUnknown {
@@ -1653,9 +1667,15 @@ public:
     HRESULT WINAPI get_Status(LONG *status) override
     {
         if (!status || !tt_mem_writable(status, sizeof(LONG))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        if (state_ != ST_DONE) { *status = 0; return WINHTTP_E_INVALID_STATE_; }
-        *status = status_;
+        bool done = false;
+        LONG st = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            done = (state_ == ST_DONE);
+            st = status_;
+        }
+        if (!done) { *status = 0; return WINHTTP_E_INVALID_STATE_; }
+        *status = st;
         return S_OK;
     }
 
@@ -1853,8 +1873,12 @@ public:
             if (!tt_mem_writable(succeeded, sizeof(VARIANT_BOOL))) return E_POINTER;
             *succeeded = VARIANT_FALSE;
         }
-        tt::ScopedLock lk(mu_);
-        if (state_ == ST_DONE) {
+        bool done = false;
+        {
+            tt::ScopedLock lk(mu_);
+            done = (state_ == ST_DONE);
+        }
+        if (done) {
             if (succeeded) *succeeded = VARIANT_TRUE;
             return S_OK;
         }
@@ -2025,14 +2049,22 @@ public:
         if (!pdwNumThreads || !tt_mem_writable(pdwNumThreads, sizeof(DWORD))) return DPNERR_INVALIDPOINTER_;
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         auto &st = dp8_tp_state();
-        tt::ScopedLock lk(st.mu);
-        if (!st.initialized) return DPNERR_UNINITIALIZED_;
-        if (dwProcessorNum == kAllProcs) {
-            *pdwNumThreads = st.default_threads;
-        } else {
-            auto it = st.proc_threads.find(dwProcessorNum);
-            *pdwNumThreads = (it != st.proc_threads.end()) ? it->second : st.default_threads;
+        bool init = false;
+        DWORD threads = 0;
+        {
+            tt::ScopedLock lk(st.mu);
+            init = st.initialized;
+            if (init) {
+                if (dwProcessorNum == kAllProcs) {
+                    threads = st.default_threads;
+                } else {
+                    auto it = st.proc_threads.find(dwProcessorNum);
+                    threads = (it != st.proc_threads.end()) ? it->second : st.default_threads;
+                }
+            }
         }
+        if (!init) return DPNERR_UNINITIALIZED_;
+        *pdwNumThreads = threads;
         return DPN_OK_;
     }
     HRESULT WINAPI SetThreadCount(DWORD dwProcessorNum, DWORD dwNumThreads, DWORD dwFlags) override
@@ -2655,8 +2687,27 @@ class XmlElemObj final : public IXMLElement_ {
     std::shared_ptr<XmlNode> node_;
     Elem2TearOff elem2_{ this };
 public:
-    explicit XmlElemObj(std::shared_ptr<XmlNode> n) : node_(std::move(n)) {}
-    ~XmlElemObj() = default;
+    explicit XmlElemObj(std::shared_ptr<XmlNode> n) : node_(std::move(n))
+    {
+        auto &lm = LiveComMap<XmlElemObj>::instance();
+        lm.add(static_cast<IXMLElement_ *>(this), this);
+        lm.add(static_cast<IXMLElement2_ *>(&elem2_), this);
+    }
+    ~XmlElemObj()
+    {
+        auto &lm = LiveComMap<XmlElemObj>::instance();
+        lm.remove(static_cast<IXMLElement_ *>(this));
+        lm.remove(static_cast<IXMLElement2_ *>(&elem2_));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     std::shared_ptr<XmlNode> node() const { return node_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2665,7 +2716,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLElement_ || *piid == IID_XmlElemObj_Private_) {
+        if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLElement_) {
             AddRef(); *out = static_cast<IXMLElement_ *>(this); return S_OK;
         }
         if (*piid == IID_IXMLElement2_) {
@@ -2888,12 +2939,8 @@ public:
     }
     HRESULT WINAPI addChild(IXMLElement_ *pChildElem, LONG lIndex, LONG) override
     {
-        if (!tt_probe_com_iface(pChildElem, 3, true)) return E_INVALIDARG;
-        void *priv = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv); }
-        if (qhr < 0 || !priv) return E_INVALIDARG;
-        XmlElemObj *c = static_cast<XmlElemObj *>(priv);
+        XmlElemObj *c = LiveComMap<XmlElemObj>::instance().acquire(pChildElem);
+        if (!c) return E_INVALIDARG;
         std::shared_ptr<XmlNode> cn = c->node();
         c->Release();
         if (!cn || cn == node_ || node_->has_ancestor(cn.get())) return E_INVALIDARG;
@@ -2910,12 +2957,8 @@ public:
     }
     HRESULT WINAPI removeChild(IXMLElement_ *pChildElem) override
     {
-        if (!tt_probe_com_iface(pChildElem, 3, true)) return E_INVALIDARG;
-        void *priv = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv); }
-        if (qhr < 0 || !priv) return E_INVALIDARG;
-        XmlElemObj *c = static_cast<XmlElemObj *>(priv);
+        XmlElemObj *c = LiveComMap<XmlElemObj>::instance().acquire(pChildElem);
+        if (!c) return E_INVALIDARG;
         std::shared_ptr<XmlNode> cn = c->node();
         c->Release();
         bool found = false;
@@ -3320,8 +3363,9 @@ class XmlDocumentObj final : public IXMLDocument_ {
         HRESULT WINAPI get_async(VARIANT_BOOL *pf) override
         {
             if (!pf || !tt_mem_writable(pf, sizeof(VARIANT_BOOL))) return E_POINTER;
-            tt::ScopedLock lk(o_->mu_);
-            *pf = o_->async_ ? VARIANT_TRUE : VARIANT_FALSE;
+            bool a = false;
+            { tt::ScopedLock lk(o_->mu_); a = o_->async_; }
+            *pf = a ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
         }
         HRESULT WINAPI put_async(VARIANT_BOOL f) override
@@ -3661,8 +3705,9 @@ public:
     {
         if (!p) return E_INVALIDARG;
         if (!tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        *p = ready_state_;
+        LONG rs = 0;
+        { tt::ScopedLock lk(mu_); rs = ready_state_; }
+        *p = rs;
         return S_OK;
     }
     HRESULT WINAPI get_charset(BSTR *p) override
@@ -3892,18 +3937,31 @@ class MsiRecordObj final : public IDispatch {
     LONG refs_ = 1;
     DWORD h_;
 public:
-    explicit MsiRecordObj(DWORD h) : h_(h) {}
+    explicit MsiRecordObj(DWORD h) : h_(h)
+    {
+        LiveComMap<MsiRecordObj>::instance().add(static_cast<IDispatch *>(this), this);
+    }
     ~MsiRecordObj()
     {
+        LiveComMap<MsiRecordObj>::instance().remove(static_cast<IDispatch *>(this));
         if (h_) {
             auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
             if (ch) ch(h_);
         }
     }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     DWORD handle() const { return h_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_MsiRecordObj_Private_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -4025,12 +4083,8 @@ static bool msi_extract_record_handle(const VARIANT &v, DWORD *out_h)
     if (u.vt != VT_DISPATCH && u.vt != VT_UNKNOWN) return false;
     IUnknown *unk = (u.vt == VT_DISPATCH) ? static_cast<IUnknown *>(u.pdispVal) : u.punkVal;
     if (!unk) return true;
-    if (!tt_probe_com_iface(unk, 3, true)) return false;
-    void *priv = nullptr;
-    HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = unk->QueryInterface(IID_MsiRecordObj_Private_, &priv); }
-    if (qhr < 0 || !priv) return false;
-    auto *rec = static_cast<MsiRecordObj *>(priv);
+    MsiRecordObj *rec = LiveComMap<MsiRecordObj>::instance().acquire(unk);
+    if (!rec) return false;
     *out_h = rec->handle();
     rec->Release();
     return true;
@@ -5590,8 +5644,9 @@ public:
     HRESULT WINAPI GetNumElements(LONG *count) override
     {
         if (!count || !tt_mem_writable(count, sizeof(LONG))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        *count = (LONG)elems_.size();
+        LONG n = 0;
+        { tt::ScopedLock lk(mu_); n = (LONG)elems_.size(); }
+        *count = n;
         return S_OK;
     }
 
@@ -5675,8 +5730,9 @@ public:
     HRESULT WINAPI get_EscapedMode(LONG *mode) override
     {
         if (!mode || !tt_mem_writable(mode, sizeof(LONG))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        *mode = escaped_mode_;
+        LONG m = 0;
+        { tt::ScopedLock lk(mu_); m = escaped_mode_; }
+        *mode = m;
         return S_OK;
     }
 
@@ -7070,11 +7126,34 @@ class NewMonikerObj final : public IMoniker_ {
     GUID target_clsid_ = CLSID_NULL_;
     std::u16string progid_;
     bool is_parsed_ = false;
+    void register_live()
+    {
+        auto &lm = LiveComMap<NewMonikerObj>::instance();
+        lm.add(static_cast<IMoniker_ *>(this), this);
+        lm.add(static_cast<IParseDisplayName_ *>(&parse_), this);
+        lm.add(static_cast<IROTData_ *>(&rot_), this);
+    }
 public:
-    NewMonikerObj() : parse_(this), rot_(this) {}
+    NewMonikerObj() : parse_(this), rot_(this) { register_live(); }
     NewMonikerObj(const GUID &c, const std::u16string &p, bool parsed = true)
-        : parse_(this), rot_(this), target_clsid_(c), progid_(p), is_parsed_(parsed) {}
-    ~NewMonikerObj() { pthread_mutex_destroy(&mu_); }
+        : parse_(this), rot_(this), target_clsid_(c), progid_(p), is_parsed_(parsed) { register_live(); }
+    ~NewMonikerObj()
+    {
+        auto &lm = LiveComMap<NewMonikerObj>::instance();
+        lm.remove(static_cast<IMoniker_ *>(this));
+        lm.remove(static_cast<IParseDisplayName_ *>(&parse_));
+        lm.remove(static_cast<IROTData_ *>(&rot_));
+        pthread_mutex_destroy(&mu_);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7082,8 +7161,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-        if (*riid == IID_IUnknown || *riid == IID_IPersist_ || *riid == IID_IPersistStream_ || *riid == IID_IMoniker_ ||
-            *riid == IID_NewMonikerObj_Private_) {
+        if (*riid == IID_IUnknown || *riid == IID_IPersist_ || *riid == IID_IPersistStream_ || *riid == IID_IMoniker_) {
             AddRef(); *out = static_cast<IMoniker_ *>(this); return S_OK;
         }
         if (*riid == IID_IROTData_) {
@@ -7207,10 +7285,7 @@ public:
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pmkOther->GetClassID(&g); }
         if (hr < 0 || !(g == CLSID_NewMoniker_)) return S_FALSE;
-        void *priv = nullptr;
-        { tt::AppCall app; hr = pmkOther->QueryInterface(IID_NewMonikerObj_Private_, &priv); }
-        if (hr >= 0 && priv) {
-            auto *other = static_cast<NewMonikerObj *>(priv);
+        if (NewMonikerObj *other = LiveComMap<NewMonikerObj>::instance().acquire(pmkOther)) {
             GUID a = CLSID_NULL_, b = CLSID_NULL_;
             { tt::ScopedLock lk(mu_); a = target_clsid_; }
             { tt::ScopedLock lk(other->mu_); b = other->target_clsid_; }

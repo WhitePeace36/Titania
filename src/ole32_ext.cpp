@@ -271,7 +271,7 @@ TT_GUID(CLSID_PointerMoniker_e, 0x00000306, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x
 TT_GUID(CLSID_ClassMoniker_, 0x0000031a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ObjrefMoniker_, 0x00000327, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 /* Private internal IID for safe ObjrefMoniker identity check (never exposed publicly) */
-TT_GUID(IID_ObjrefMonikerInternal_, 0x74a9e3c1, 0x5b82, 0x4f07, 0x9d, 0x1a, 0x4e, 0x62, 0x83, 0x0c, 0x51, 0xf9);
+/* ObjrefMoniker live-instance registry (no private IID downcast) */
 TT_GUID(IID_IStream_e, 0x0000000c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IStorage_e, 0x0000000b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_NULL_e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -672,9 +672,48 @@ class ObjrefMoniker final : public IMoniker {
     LONG refs_ = 1;
     tt::IUnknown *obj_ = nullptr;
     MarshalTearOff marshal_{this};
+    struct LiveReg {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        std::unordered_map<const void *, ObjrefMoniker *> map;
+        static LiveReg &get() { static LiveReg *r = new LiveReg(); return *r; }
+    };
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static ObjrefMoniker *acquire_live(const void *p)
+    {
+        if (!p) return nullptr;
+        auto &r = LiveReg::get();
+        tt::ScopedLock l(r.mu);
+        auto it = r.map.find(p);
+        if (it == r.map.end()) return nullptr;
+        return it->second->try_addref() ? it->second : nullptr;
+    }
 public:
-    explicit ObjrefMoniker(tt::IUnknown *u) : obj_(u) { if (obj_) { tt::AppCall app; obj_->AddRef(); } }
-    ~ObjrefMoniker() { if (obj_) { tt::AppCall app; obj_->Release(); } }
+    explicit ObjrefMoniker(tt::IUnknown *u) : obj_(u)
+    {
+        if (obj_) { tt::AppCall app; obj_->AddRef(); }
+        auto &r = LiveReg::get();
+        tt::ScopedLock l(r.mu);
+        r.map[static_cast<IMoniker *>(this)] = this;
+        r.map[static_cast<IMarshal_e *>(&marshal_)] = this;
+    }
+    ~ObjrefMoniker()
+    {
+        {
+            auto &r = LiveReg::get();
+            tt::ScopedLock l(r.mu);
+            r.map.erase(static_cast<IMoniker *>(this));
+            r.map.erase(static_cast<IMarshal_e *>(&marshal_));
+        }
+        if (obj_) { tt::AppCall app; obj_->Release(); }
+    }
     tt::IUnknown *object_ptr() const { return obj_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -683,7 +722,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IUnknown_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e ||
-            *piid == CLSID_PointerMoniker_e || *piid == CLSID_ObjrefMoniker_ || *piid == IID_ObjrefMonikerInternal_) {
+            *piid == CLSID_PointerMoniker_e || *piid == CLSID_ObjrefMoniker_) {
             AddRef(); *out = this; return S_OK;
         }
         if (*piid == IID_IMarshal_e) {
@@ -785,11 +824,7 @@ public:
         HRESULT chr = E_FAIL;
         { tt::AppCall app; chr = other->GetClassID(&c); }
         if (chr < 0 || !(c == CLSID_ObjrefMoniker_)) return S_FALSE;
-        void *priv = nullptr;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = other->QueryInterface(IID_ObjrefMonikerInternal_, &priv); }
-        if (qhr == S_OK && priv) {
-            auto *om = static_cast<ObjrefMoniker *>(priv);
+        if (ObjrefMoniker *om = acquire_live(other)) {
             tt::IUnknown *o2 = om->object_ptr();
             bool same = false;
             if (!obj_ && !o2) {
@@ -1060,8 +1095,9 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         memset(&dst, 0, sizeof dst);
         if (src.tymed == 0) return true;
         if (src.pUnkForRelease) {
+            if (!tt_probe_com_iface(src.pUnkForRelease, 3, true)) return false;
             dst = src;
-            dst.pUnkForRelease->AddRef();
+            { tt::AppCall app; dst.pUnkForRelease->AddRef(); }
             return true;
         }
         switch (src.tymed) {
@@ -1095,14 +1131,16 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             }
             return true;
         case 4: /* TYMED_ISTREAM */
+            if (src.u.pstm && !tt_probe_com_iface(src.u.pstm, 3, true)) return false;
             dst.tymed = 4;
             dst.u.pstm = src.u.pstm;
-            if (dst.u.pstm) dst.u.pstm->AddRef();
+            if (dst.u.pstm) { tt::AppCall app; dst.u.pstm->AddRef(); }
             return true;
         case 8: /* TYMED_ISTORAGE */
+            if (src.u.pstg && !tt_probe_com_iface(src.u.pstg, 3, true)) return false;
             dst.tymed = 8;
             dst.u.pstg = src.u.pstg;
-            if (dst.u.pstg) dst.u.pstg->AddRef();
+            if (dst.u.pstg) { tt::AppCall app; dst.u.pstg->AddRef(); }
             return true;
         case 16: /* TYMED_GDI */
             dst.tymed = 16;
@@ -1744,10 +1782,28 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return outer_ ? outer_->QueryInterface(iid, out) : inner_qi(iid, out);
+        if (!outer_) return inner_qi(iid, out);
+        if (!tt_probe_com_iface(outer_, 3, true)) return E_UNEXPECTED_;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall app; hr = outer_->QueryInterface(iid, out); }
+        return hr;
     }
-    ULONG WINAPI AddRef() override { return outer_ ? outer_->AddRef() : inner_addref(); }
-    ULONG WINAPI Release() override { return outer_ ? outer_->Release() : inner_release(); }
+    ULONG WINAPI AddRef() override
+    {
+        if (!outer_) return inner_addref();
+        if (!tt_probe_com_iface(outer_, 3, true)) return 0;
+        ULONG r = 0;
+        { tt::AppCall app; r = outer_->AddRef(); }
+        return r;
+    }
+    ULONG WINAPI Release() override
+    {
+        if (!outer_) return inner_release();
+        if (!tt_probe_com_iface(outer_, 3, true)) return 0;
+        ULONG r = 0;
+        { tt::AppCall app; r = outer_->Release(); }
+        return r;
+    }
 
     /* IOleCache / IOleCache2 */
     HRESULT WINAPI Cache(FORMATETC_ *fmt, DWORD advf, DWORD *conn) override
@@ -1810,7 +1866,9 @@ public:
         if (run_box) {
             IDataObject_ *run_d = static_cast<IDataObject_ *>(run_box->ptr);
             DWORD dconn = 0;
-            if (run_d->DAdvise(&reg_fmt, advf, &sink_, &dconn) >= 0) {
+            HRESULT dhr = E_FAIL;
+            if (tt_probe_com_iface(run_d, 10, true)) { tt::AppCall app; dhr = run_d->DAdvise(&reg_fmt, advf, &sink_, &dconn); }
+            if (dhr >= 0) {
                 bool installed = false;
                 {
                     tt::ScopedLock l(lock_);
@@ -1824,7 +1882,7 @@ public:
                         }
                     }
                 }
-                if (!installed) run_d->DUnadvise(dconn);
+                if (!installed && tt_probe_com_iface(run_d, 11, true)) { tt::AppCall app; run_d->DUnadvise(dconn); }
             }
             run_box->release();
         }
@@ -1852,7 +1910,11 @@ public:
             }
         }
         if (!found) return OLE_E_NOCONNECTION_;
-        if (run_box) { static_cast<IDataObject_ *>(run_box->ptr)->DUnadvise(dconn); run_box->release(); }
+        if (run_box) {
+            IDataObject_ *run_d = static_cast<IDataObject_ *>(run_box->ptr);
+            if (tt_probe_com_iface(run_d, 11, true)) { tt::AppCall app; run_d->DUnadvise(dconn); }
+            run_box->release();
+        }
         if (drop) drop->release();
         return S_OK;
     }
@@ -2416,25 +2478,31 @@ public:
         }
         if (run_box) {
             IDataObject_ *run_d = static_cast<IDataObject_ *>(run_box->ptr);
-            for (DWORD c : old_dconns) run_d->DUnadvise(c);
-            for (auto &it : new_adv) {
-                DWORD dconn = 0;
-                FORMATETC_ f = std::get<1>(it);
-                if (run_d->DAdvise(&f, std::get<2>(it), &sink_, &dconn) >= 0) {
-                    bool installed = false;
-                    {
-                        tt::ScopedLock l(lock_);
-                        if (running_data_ == run_box) {
-                            for (auto &s : slots_) {
-                                if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
-                                    s.dadvise_conn = dconn;
-                                    installed = true;
-                                    break;
+            if (tt_probe_com_iface(run_d, 11, true)) {
+                for (DWORD c : old_dconns) { tt::AppCall app; run_d->DUnadvise(c); }
+            }
+            if (tt_probe_com_iface(run_d, 10, true)) {
+                for (auto &it : new_adv) {
+                    DWORD dconn = 0;
+                    FORMATETC_ f = std::get<1>(it);
+                    HRESULT dhr = E_FAIL;
+                    { tt::AppCall app; dhr = run_d->DAdvise(&f, std::get<2>(it), &sink_, &dconn); }
+                    if (dhr >= 0) {
+                        bool installed = false;
+                        {
+                            tt::ScopedLock l(lock_);
+                            if (running_data_ == run_box) {
+                                for (auto &s : slots_) {
+                                    if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
+                                        s.dadvise_conn = dconn;
+                                        installed = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        if (!installed && tt_probe_com_iface(run_d, 11, true)) { tt::AppCall app; run_d->DUnadvise(dconn); }
                     }
-                    if (!installed) run_d->DUnadvise(dconn);
                 }
             }
             run_box->release();
@@ -2654,24 +2722,28 @@ public:
             for (DWORD c : old_conns) { tt::AppCall app; od->DUnadvise(c); }
             old_box->release();
         }
-        for (auto &it : snap) {
-            DWORD dconn = 0;
-            FORMATETC_ f = std::get<1>(it);
-            if (d->DAdvise(&f, std::get<2>(it), &sink_, &dconn) >= 0) {
-                bool installed = false;
-                {
-                    tt::ScopedLock l(lock_);
-                    if (running_data_ == run_box) {
-                        for (auto &s : slots_) {
-                            if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
-                                s.dadvise_conn = dconn;
-                                installed = true;
-                                break;
+        if (tt_probe_com_iface(d, 10, true)) {
+            for (auto &it : snap) {
+                DWORD dconn = 0;
+                FORMATETC_ f = std::get<1>(it);
+                HRESULT dhr = E_FAIL;
+                { tt::AppCall app; dhr = d->DAdvise(&f, std::get<2>(it), &sink_, &dconn); }
+                if (dhr >= 0) {
+                    bool installed = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (running_data_ == run_box) {
+                            for (auto &s : slots_) {
+                                if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
+                                    s.dadvise_conn = dconn;
+                                    installed = true;
+                                    break;
+                                }
                             }
                         }
                     }
+                    if (!installed && tt_probe_com_iface(d, 11, true)) { tt::AppCall app; d->DUnadvise(dconn); }
                 }
-                if (!installed) d->DUnadvise(dconn);
             }
         }
         run_box->release();
@@ -2691,7 +2763,9 @@ public:
         }
         if (old_box) {
             IDataObject_ *d = static_cast<IDataObject_ *>(old_box->ptr);
-            for (DWORD c : conns) d->DUnadvise(c);
+            if (tt_probe_com_iface(d, 11, true)) {
+                for (DWORD c : conns) { tt::AppCall app; d->DUnadvise(c); }
+            }
             old_box->release();
         }
         return S_OK;
@@ -2846,11 +2920,11 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
             for (STATDATA_ sd = {}; e->Next(1, &sd, nullptr) == S_OK; sd = {}) {
                 if (sd.pAdvSink) forward_advise(srv, &sd.formatetc, sd.advf, sd.pAdvSink, sd.dwConnection);
                 co_free(sd.formatetc.ptd);
-                if (sd.pAdvSink) sd.pAdvSink->Release();
+                if (sd.pAdvSink && tt_probe_com_iface(sd.pAdvSink, 3, true)) { tt::AppCall app; sd.pAdvSink->Release(); }
             }
             e->Release();
         }
-        if (srv) srv->Release();
+        if (srv && tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
     }
     /* Close and destruction: the server lets go of the sinks; the holder keeps them for the next Run */
     void disconnect_data(UnkBox *server)
@@ -2862,8 +2936,10 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         }
         IDataObject_ *srv = gone.empty() ? nullptr : data_of(server);
         if (!srv) return;
-        for (const Forwarded &g : gone) srv->DUnadvise(g.remote);
-        srv->Release();
+        if (tt_probe_com_iface(srv, 11, true)) {
+            for (const Forwarded &g : gone) { tt::AppCall app; srv->DUnadvise(g.remote); }
+        }
+        if (tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
     }
 
     IDataAdviseHolder_e *data_holder(bool create)
@@ -3159,7 +3235,7 @@ public:
         /* a running server sends the first notification itself, from its live data: the holder must not too */
         HRESULT hr = h->Advise(static_cast<IDataObject_ *>(this), f, srv ? a & ~2u /* ADVF_PRIMEFIRST */ : a, s, c);
         if (hr >= 0 && srv && (hr = forward_advise(srv, f, a, s, *c)) < 0) { h->Unadvise(*c); *c = 0; }
-        if (srv) srv->Release();
+        if (srv && tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
         return hr;
     }
     HRESULT WINAPI DUnadvise(DWORD c) override
@@ -3176,7 +3252,10 @@ public:
         }
         if (found) {
             UnkBox *d = snap_box(delegate_);
-            if (IDataObject_ *srv = data_of(d)) { srv->DUnadvise(remote); srv->Release(); }
+            if (IDataObject_ *srv = data_of(d)) {
+                if (tt_probe_com_iface(srv, 11, true)) { tt::AppCall app; srv->DUnadvise(remote); }
+                if (tt_probe_com_iface(srv, 3, true)) { tt::AppCall app; srv->Release(); }
+            }
             if (d) d->release();
         }
         return hr;
@@ -4035,7 +4114,7 @@ static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid,
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
-    if (outer && !(*iid == IID_IUnknown_e)) return E_INVALIDARG;
+    if (outer && (!(*iid == IID_IUnknown_e) || !tt_probe_com_iface(outer, 3, true))) return E_INVALIDARG;
     DataCache *dc = new (std::nothrow) DataCache(clsid ? *clsid : CLSID_NULL_e, outer);
     if (!dc) return E_OUTOFMEMORY;
     if (outer) {
@@ -5377,9 +5456,15 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
     auto release_um_payload = [&](STGMEDIUM_ &med) {
         if (!med.tymed) return;
         if (med.tymed == 4 /* TYMED_ISTREAM */) {
-            if (med.u.pstm) { med.u.pstm->Release(); med.u.pstm = nullptr; }
+            if (med.u.pstm) {
+                if (tt_probe_com_iface(med.u.pstm, 3, true)) { tt::AppCall app; med.u.pstm->Release(); }
+                med.u.pstm = nullptr;
+            }
         } else if (med.tymed == 8 /* TYMED_ISTORAGE */) {
-            if (med.u.pstg) { med.u.pstg->Release(); med.u.pstg = nullptr; }
+            if (med.u.pstg) {
+                if (tt_probe_com_iface(med.u.pstg, 3, true)) { tt::AppCall app; med.u.pstg->Release(); }
+                med.u.pstg = nullptr;
+            }
         } else if (med.tymed == 2 /* TYMED_FILE */) {
             if (!med.pUnkForRelease && med.u.lpszFileName) { co_free(med.u.lpszFileName); med.u.lpszFileName = nullptr; }
         } else if ((med.tymed == 1 || med.tymed == 16 || med.tymed == 32 || med.tymed == 64) &&
@@ -5402,11 +5487,11 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
         /* Release old payload independently of pUnkForRelease (RPC unmarshals payload and pUnkForRelease separately). */
         release_um_payload(*m);
         if (!has_unk) tmp.pUnkForRelease = m->pUnkForRelease;
-        else if (m->pUnkForRelease) m->pUnkForRelease->Release();
+        else if (m->pUnkForRelease && tt_probe_com_iface(m->pUnkForRelease, 3, true)) { tt::AppCall app; m->pUnkForRelease->Release(); }
         *m = tmp;
     } else {
         release_um_payload(tmp);
-        if (tmp.pUnkForRelease) tmp.pUnkForRelease->Release();
+        if (tmp.pUnkForRelease && tt_probe_com_iface(tmp.pUnkForRelease, 3, true)) { tt::AppCall app; tmp.pUnkForRelease->Release(); }
     }
     return w.p;
 }
@@ -5414,7 +5499,10 @@ static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
 {
     if (!m) return;
     if (!m->tymed) {   /* nothing but the owner to let go */
-        if (m->pUnkForRelease) { m->pUnkForRelease->Release(); m->pUnkForRelease = nullptr; }
+        if (m->pUnkForRelease) {
+            if (tt_probe_com_iface(m->pUnkForRelease, 3, true)) { tt::AppCall app; m->pUnkForRelease->Release(); }
+            m->pUnkForRelease = nullptr;
+        }
         return;
     }
     if (um_ctx(flags) == MSHCTX_INPROC_ && !m->pUnkForRelease && (m->tymed == 1 || m->tymed == 16 || m->tymed == 32 || m->tymed == 64)) {
@@ -5423,8 +5511,14 @@ static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
     }
     /* RPC user-free releases independently unmarshaled IStream/IStorage payloads even when pUnkForRelease is set. */
     if (m->pUnkForRelease && (m->tymed == 4 || m->tymed == 8)) {
-        if (m->tymed == 4 && m->u.pstm) { m->u.pstm->Release(); m->u.pstm = nullptr; }
-        if (m->tymed == 8 && m->u.pstg) { m->u.pstg->Release(); m->u.pstg = nullptr; }
+        if (m->tymed == 4 && m->u.pstm) {
+            if (tt_probe_com_iface(m->u.pstm, 3, true)) { tt::AppCall app; m->u.pstm->Release(); }
+            m->u.pstm = nullptr;
+        }
+        if (m->tymed == 8 && m->u.pstg) {
+            if (tt_probe_com_iface(m->u.pstg, 3, true)) { tt::AppCall app; m->u.pstg->Release(); }
+            m->u.pstg = nullptr;
+        }
     }
     release_med_full(*m);
 }
