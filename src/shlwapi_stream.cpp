@@ -307,27 +307,45 @@ namespace {
 struct DBH { DWORD size, sig; };
 constexpr DWORD DB_CONTAINER = ~0u;
 inline DBH *db_next(DBH *p) { return (DBH *)((BYTE *)p + p->size); }
-/* the bytes in use up to (not including) the terminator */
-size_t db_used(DBH *l) { size_t n = 0; for (DBH *p = l; p->size; p = db_next(p)) n += p->size; return n; }
+/* the bytes in use up to (not including) the terminator; returns false on corrupt/unreadable chain */
+bool db_used_safe(DBH *l, size_t *out)
+{
+    size_t n = 0;
+    const BYTE *p = (const BYTE *)l;
+    for (;;) {
+        if (!tt_mem_readable(p, 4)) return false;
+        DWORD sz = 0;
+        memcpy(&sz, p, 4);
+        if (!sz) { *out = n; return true; }
+        if (sz < sizeof(DBH) || sz > 0x7fffff00u || !tt_mem_readable(p, sz)) return false;
+        if (!tt::checked_add(n, (size_t)sz, &n) || n > 0x7fffffffu) return false;
+        p += sz;
+    }
+}
+size_t db_used(DBH *l) { size_t n = 0; return db_used_safe(l, &n) ? n : 0; }
 bool db_matches(DBH *p, DWORD sig) { return p->sig == sig || (p->sig == DB_CONTAINER && p[1].sig == sig); }
 } // namespace
 
 static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
 {
-    if (!list || !item) return FALSE;
-    DBH hdr = *item;
+    if (!list || !item || !tt_mem_writable(list, sizeof *list) || !tt_mem_readable(item, sizeof(DBH))) return FALSE;
+    DBH hdr;
+    memcpy(&hdr, item, sizeof hdr);
     if (hdr.size < sizeof(DBH) || hdr.sig == DB_CONTAINER) return FALSE;
-    if (hdr.size > 0x7fffff00) return FALSE;   /* size math must not wrap */
+    if (hdr.size > 0x7fffff00 || !tt_mem_readable(item, hdr.size)) return FALSE;   /* size math must not wrap */
     DWORD size = hdr.size & 3 ? ((hdr.size + 3) & ~3u) + (DWORD)sizeof(DBH) : hdr.size;
-    size_t used = *list ? db_used(*list) : 0;
+    DBH *cur = nullptr;
+    memcpy(&cur, list, sizeof cur);
+    size_t used = 0;
+    if (cur && !db_used_safe(cur, &used)) return FALSE;
     size_t total = 0;
     if (!tt::checked_add(used, (size_t)size, &total) || !tt::checked_add(total, (size_t)4, &total) || total > 0xffffffffu)
         return FALSE;
-    DBH *l = *list
-        ? (DBH *)tt_LocalReAlloc(*list, total, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
+    DBH *l = cur
+        ? (DBH *)tt_LocalReAlloc(cur, total, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
         : (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, total);
     if (!l) return FALSE;
-    *list = l;
+    memcpy(list, &l, sizeof l);
     DBH *at = (DBH *)((BYTE *)l + used), *dst = at;
     memset(at, 0, size + 4);
     if (size != hdr.size) { at->size = size; at->sig = DB_CONTAINER; dst = at + 1; }

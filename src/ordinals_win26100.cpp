@@ -19,7 +19,9 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "shell32_ns.h"
 #include "util/k32_alloc.h"
+#include <limits.h>
 #include <vector>
 
 namespace {
@@ -460,23 +462,6 @@ static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int 
     return (LONG)need;
 }
 
-/* Safe PIDL validator for ordinal helpers: walks SHITEMID chain without faulting on bad pointers. */
-static bool s32_valid_pidl(const void *pidl)
-{
-    if (!pidl) return false;
-    const BYTE *p = (const BYTE *)pidl;
-    size_t total = 0;
-    for (;;) {
-        if (!tt_mem_readable(p, 2)) return false;
-        uint16_t cb = 0;
-        memcpy(&cb, p, 2);
-        if (cb == 0) return true;
-        if (cb < 2 || total + cb > 65536u || !tt_mem_readable(p, cb)) return false;
-        p += cb;
-        total += cb;
-    }
-}
-
 /* #76 DragQueryInfo: fills DRAGINFOW from an HDROP (DROPFILES), allocating a double-NUL Unicode file list via SHAlloc. */
 struct point_w { LONG x, y; };
 static_assert(sizeof(point_w) == 8);
@@ -518,15 +503,14 @@ static WINAPI BOOL ord_s32_DragQueryInfo(HANDLE hDrop, draginfo_w *pdi)
         SIZE_T o = pFiles;
         while (o + 1 < sz) {
             WCHAR c = (WCHAR)(base[o] | (base[o + 1] << 8));
-            o += 2;
-            if (!c) {
-                wlist.push_back(0);
-                if (o + 1 >= sz) break;
-                WCHAR next = (WCHAR)(base[o] | (base[o + 1] << 8));
-                if (!next) break;
-            } else {
+            if (!c) break; /* empty entry ends double-NUL list */
+            while (o + 1 < sz) {
+                c = (WCHAR)(base[o] | (base[o + 1] << 8));
+                o += 2;
                 wlist.push_back(c);
+                if (!c) break;
             }
+            if (wlist.back() != 0) wlist.push_back(0);
         }
     } else {
         auto mb2wc = TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
@@ -534,14 +518,23 @@ static WINAPI BOOL ord_s32_DragQueryInfo(HANDLE hDrop, draginfo_w *pdi)
         while (o < sz && base[o]) {
             SIZE_T start = o;
             while (o < sz && base[o]) o++;
+            if (o - start > (SIZE_T)INT_MAX) {
+                tt_GlobalUnlock(hDrop);
+                return FALSE;
+            }
             int alen = (int)(o - start);
             if (o < sz) o++;
             int wlen = mb2wc ? mb2wc(0 /* CP_ACP */, 0, (const char *)(base + start), alen, nullptr, 0) : 0;
             if (wlen > 0) {
                 size_t pos = wlist.size();
                 wlist.resize(pos + (size_t)wlen);
-                mb2wc(0, 0, (const char *)(base + start), alen, wlist.data() + pos, wlen);
-                wlist.push_back(0);
+                int wlen2 = mb2wc(0, 0, (const char *)(base + start), alen, wlist.data() + pos, wlen);
+                if (wlen2 > 0 && wlen2 <= wlen) {
+                    wlist.resize(pos + (size_t)wlen2);
+                    wlist.push_back(0);
+                } else {
+                    wlist.resize(pos);
+                }
             }
         }
     }
@@ -555,10 +548,8 @@ static WINAPI BOOL ord_s32_DragQueryInfo(HANDLE hDrop, draginfo_w *pdi)
     WCHAR *out = sh_alloc ? (WCHAR *)sh_alloc(bytes) : nullptr;
     if (!out) return FALSE;
     memcpy(out, wlist.data(), bytes);
-    pdi->pt = { x, y };
-    pdi->fNC = fNC;
-    pdi->lpFileList = out;
-    pdi->grfKeyState = 0;
+    draginfo_w res = { uSize, { x, y }, fNC, out, 0 };
+    memcpy(pdi, &res, sizeof res);
     return TRUE;
 }
 
@@ -587,7 +578,7 @@ static WINAPI BOOL ord_s32_DAD_SetDragImageFromListView(HWND hwndLV, point_w ptO
     point_w ptItem = { 0, 0 };
     void *himl = (void *)send_w(hwndLV, 0x1021 /* LVM_CREATEDRAGIMAGE */, (WPARAM)item, (LPARAM)&ptItem);
     if (!himl) return FALSE;
-    point_w ptHot = { ptOffset.x - ptItem.x, ptOffset.y - ptItem.y };
+    point_w ptHot = { (LONG)((DWORD)ptOffset.x - (DWORD)ptItem.x), (LONG)((DWORD)ptOffset.y - (DWORD)ptItem.y) };
     BOOL ok = dad_set(himl, &ptHot);
     if (il_destroy) il_destroy(himl);
     return ok;
@@ -599,7 +590,7 @@ static WINAPI BOOL ord_s32_ILGetPseudoNameW(const void *pidl1, const void *pidl2
     if (!pszName || !tt_mem_writable(pszName, 260 * sizeof(WCHAR))) return FALSE;
     pszName[0] = 0;
     if (!pidl1 && !pidl2) return FALSE;
-    if ((pidl1 && !s32_valid_pidl(pidl1)) || (pidl2 && !s32_valid_pidl(pidl2))) return FALSE;
+    if ((pidl1 && !tt_shell::pidl_size(pidl1)) || (pidl2 && !tt_shell::pidl_size(pidl2))) return FALSE;
     void *combined = nullptr;
     const void *target = pidl1 ? pidl1 : pidl2;
     if (pidl1 && pidl2) {
@@ -629,9 +620,29 @@ static WINAPI BOOL ord_s32_Link_AddExtraDataSection(void **ppData, const void *p
     DWORD cb = 0;
     memcpy(&cb, pSection, sizeof cb);
     if (cb < 8 || cb > 0x7fffff00u || !tt_mem_readable(pSection, cb)) return FALSE;
-    if (*ppData && !tt_mem_readable(*ppData, 4)) return FALSE;
+    void *cur = nullptr;
+    memcpy(&cur, ppData, sizeof cur);
+    if (cur) {
+        const BYTE *q = (const BYTE *)cur;
+        size_t total = 0;
+        for (;;) {
+            if (!tt_mem_readable(q, 4)) return FALSE;
+            DWORD sz = 0;
+            memcpy(&sz, q, 4);
+            if (!sz) break;
+            if (sz < 8 || sz > 0x7fffff00u || !tt_mem_readable(q, sz)) return FALSE;
+            if (!tt::checked_add(total, (size_t)sz, &total) || total > 0x7fffffffu) return FALSE;
+            q += sz;
+        }
+    }
+    /* Snapshot pSection into an aligned local buffer with the validated cb so SHAddDataBlock cannot TOCTOU re-read. */
+    std::vector<DWORD> snap(((size_t)cb + 3u) / 4u, 0);
+    memcpy(snap.data(), pSection, cb);
+    memcpy(snap.data(), &cb, sizeof cb);
     auto add = TT_BUILTIN_FN("shlwapi", SHAddDataBlock, BOOL, void **, const void *);
-    return add ? add(ppData, pSection) : FALSE;
+    if (!add || !add(&cur, snap.data())) return FALSE;
+    memcpy(ppData, &cur, sizeof cur);
+    return TRUE;
 }
 
 /* #211 Printers_GetPidl: returns a PIDL for the Printers folder or a named printer child (caller frees with ILFree). */
@@ -639,7 +650,7 @@ static WINAPI void *ord_s32_Printers_GetPidl(const void *pidlParent, const WCHAR
 {
     size_t nlen = 0;
     if (pszName && !tt_safe_cwcsnlen(pszName, 4096, &nlen)) return nullptr;
-    if (pidlParent && !s32_valid_pidl(pidlParent)) return nullptr;
+    if (pidlParent && !tt_shell::pidl_size(pidlParent)) return nullptr;
     void *base = nullptr;
     if (pidlParent) {
         auto cl = TT_BUILTIN_FN("shell32", ILClone, void *, const void *);
@@ -651,37 +662,71 @@ static WINAPI void *ord_s32_Printers_GetPidl(const void *pidlParent, const WCHAR
     if (!base || !pszName || !nlen) return base;
     /* Build a child SHITEMID carrying the printer name and combine with the parent Printers PIDL. */
     size_t item_bytes = 4 + (nlen + 1) * sizeof(WCHAR);
-    if (item_bytes > 0xFFF0u) {
-        if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
-        return nullptr;
-    }
     std::vector<BYTE> child(item_bytes + 2, 0);
     uint16_t cb = (uint16_t)item_bytes;
     memcpy(child.data(), &cb, 2);
     child[2] = 0x32; /* Unicode item marker */
-    memcpy(child.data() + 4, pszName, (nlen + 1) * sizeof(WCHAR));
+    memcpy(child.data() + 4, pszName, nlen * sizeof(WCHAR));
     auto comb = TT_BUILTIN_FN("shell32", ILCombine, void *, const void *, const void *);
     void *full = comb ? comb(base, child.data()) : nullptr;
     if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
     return full;
 }
 
-/* #212 Printers_AddPrinterPropPages: validates PROPSHEETHEADERW and enumerates Printers shell prop-sheet extensions. */
+/* #212 Printers_AddPrinterPropPages: validates PROPSHEETHEADERW and appends Printers shell prop-sheet extensions. */
+struct psh_hdr_w {
+    DWORD dwSize;
+    DWORD dwFlags;
+    HWND hwndParent;
+    HANDLE hInstance;
+    HANDLE hIcon;
+    const WCHAR *pszCaption;
+    UINT nPages;
+    uintptr_t startPage;
+    void **phpage;
+    void *pfnCallback;
+};
+static_assert(sizeof(psh_hdr_w) == (TT_64 ? 72 : 40));
+
+struct printer_psh_ctx {
+    void *lpsh;
+    psh_hdr_w hdr;
+    UINT added;
+};
+
+static WINAPI BOOL printer_add_page_cb(HANDLE hpage, LPARAM lp)
+{
+    auto *ctx = (printer_psh_ctx *)lp;
+    if (!ctx || !hpage) return FALSE;
+    if ((ctx->hdr.dwFlags & 0x00000008u /* PSH_PROPSHEETPAGE */) || !ctx->hdr.phpage) return FALSE;
+    if (ctx->hdr.nPages >= 100u /* MAXPROPPAGES */) return FALSE;
+    void **slot = ctx->hdr.phpage + ctx->hdr.nPages;
+    if (!tt_mem_writable(slot, sizeof *slot)) return FALSE;
+    memcpy(slot, &hpage, sizeof hpage);
+    ctx->hdr.nPages++;
+    ctx->added++;
+    memcpy((BYTE *)ctx->lpsh + offsetof(psh_hdr_w, nPages), &ctx->hdr.nPages, sizeof(UINT));
+    return TRUE;
+}
+
 static WINAPI LONG ord_s32_Printers_AddPrinterPropPages(const void *pPrinter, void *lpsh)
 {
     if (!lpsh || !tt_mem_readable(lpsh, 4)) return 0;
     DWORD dwSize = 0;
     memcpy(&dwSize, lpsh, sizeof dwSize);
-    constexpr DWORD kMinPsh = TT_64 ? 72u : 40u;
-    if (dwSize < kMinPsh || dwSize > 1024u || !tt_mem_writable(lpsh, dwSize)) return 0;
-    if (pPrinter && !tt_mem_readable(pPrinter, 2)) return 0;
+    if (dwSize < sizeof(psh_hdr_w) || dwSize > 1024u || !tt_mem_writable(lpsh, dwSize)) return 0;
+    if (pPrinter && !tt_safe_cwcsnlen((const WCHAR *)pPrinter, 4096, nullptr)) return 0;
     auto create_psxa = TT_BUILTIN_FN("shell32", SHCreatePropSheetExtArray, HANDLE, HANDLE, const WCHAR *, UINT);
+    auto add_psxa = TT_BUILTIN_FN("shell32", SHAddFromPropSheetExtArray, UINT, HANDLE, void *, LPARAM);
     auto destroy_psxa = TT_BUILTIN_FN("shell32", SHDestroyPropSheetExtArray, void, HANDLE);
-    if (create_psxa) {
-        HANDLE h = create_psxa((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, (const WCHAR *)u"Printers", 8);
-        if (h && destroy_psxa) destroy_psxa(h);
-    }
-    return 0;
+    if (!create_psxa || !add_psxa || !destroy_psxa) return 0;
+    HANDLE h = create_psxa((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, (const WCHAR *)u"Printers", 8);
+    if (!h) return 0;
+    printer_psh_ctx ctx = { lpsh, {}, 0 };
+    memcpy(&ctx.hdr, lpsh, sizeof ctx.hdr);
+    add_psxa(h, (void *)printer_add_page_cb, (LPARAM)&ctx);
+    destroy_psxa(h);
+    return (LONG)ctx.added;
 }
 
 /* #643 SHChangeNotifyReceive: dispatches a received shell change notification through SHChangeNotify. */

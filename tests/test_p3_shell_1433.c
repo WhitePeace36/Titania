@@ -117,6 +117,31 @@ static void test_drag_query_info(void)
         }
         GlobalFree(ha);
     }
+
+    /* Wide HDROP starting with {0, 'A', 0, 0}: leading NUL terminates list immediately */
+    {
+        size_t bytes = sizeof(DROPFILES) + 4 * sizeof(WCHAR);
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes);
+        CHECK(hg != NULL);
+        if (hg) {
+            BYTE *p = (BYTE *)GlobalLock(hg);
+            DROPFILES *df = (DROPFILES *)p;
+            df->pFiles = sizeof(DROPFILES);
+            df->pt.x = 7; df->pt.y = 8; df->fNC = FALSE; df->fWide = TRUE;
+            WCHAR *w = (WCHAR *)(p + sizeof(DROPFILES));
+            w[0] = 0; w[1] = L'A'; w[2] = 0; w[3] = 0;
+            GlobalUnlock(hg);
+            memset(&di, 0, sizeof di);
+            di.uSize = sizeof(di);
+            CHECK(pDragQueryInfo((HDROP)hg, &di));
+            CHECK(di.lpFileList != NULL);
+            if (di.lpFileList) {
+                CHECK(di.lpFileList[0] == 0 && di.lpFileList[1] == 0);
+                pSHFree(di.lpFileList);
+            }
+            GlobalFree(hg);
+        }
+    }
 }
 
 static void test_net_connection_dialog(void)
@@ -134,8 +159,11 @@ static void test_dad_listview(void)
 {
     BOOL (WINAPI *pDadLV)(HWND, POINT) = (void *)ord(hShell32, 177);
     BOOL (WINAPI *pDadSet)(HIMAGELIST, LPPOINT) = (void *)GetProcAddress(hShell32, "DAD_SetDragImage");
-    CHECK(pDadLV && pDadSet);
-    if (!pDadLV || !pDadSet) return;
+    BOOL (WINAPI *pDadEnter)(HWND, POINT) = (void *)GetProcAddress(hShell32, "DAD_DragEnterEx");
+    BOOL (WINAPI *pDadMove)(POINT) = (void *)GetProcAddress(hShell32, "DAD_DragMove");
+    BOOL (WINAPI *pDadLeave)(void) = (void *)GetProcAddress(hShell32, "DAD_DragLeave");
+    CHECK(pDadLV && pDadSet && pDadEnter && pDadMove && pDadLeave);
+    if (!pDadLV || !pDadSet || !pDadEnter || !pDadMove || !pDadLeave) return;
 
     POINT pt = { 5, 6 };
     CHECK(!pDadLV(NULL, pt));
@@ -154,7 +182,16 @@ static void test_dad_listview(void)
         item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
         CHECK(SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&item) == 0);
         CHECK(pDadLV(lv, pt));
+        CHECK(pDadEnter(lv, pt));
+        POINT pt2 = { 20, 25 };
+        CHECK(pDadMove(pt2));
+        CHECK(pDadLeave());
         pDadSet(NULL, NULL); /* end drag cleanly */
+
+        /* Extreme ptOffset must not trigger signed overflow UB */
+        POINT ptExtreme = { (LONG)0x80000000u, (LONG)0x7FFFFFFFu };
+        CHECK(pDadLV(lv, ptExtreme));
+        pDadSet(NULL, NULL);
         DestroyWindow(lv);
     }
 }
@@ -208,6 +245,25 @@ static void test_link_extra_data(void)
     CHECK(found1 && found1[0] == 12 && found1[2] == 0xCAFEBABEu);
     CHECK(found2 && found2[0] == 16 && found2[2] == 11 && found2[3] == 22);
     pFreeList(list);
+
+    /* Corrupt *ppData whose cbSize jumps into a PAGE_NOACCESS guard page must return FALSE without faulting */
+    BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(pages != NULL);
+    if (pages) {
+        DWORD oldProt = 0;
+        CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldProt));
+        DWORD *corrupt = (DWORD *)(pages + 4096 - 16);
+        corrupt[0] = 64; /* jumps into the PAGE_NOACCESS guard page */
+        corrupt[1] = 0xA0001439u;
+        void *bad_list = corrupt;
+        CHECK(!pAdd(&bad_list, &blk1));
+        CHECK(bad_list == corrupt);
+        /* Also test cbSize < 8 in existing list */
+        corrupt[0] = 4;
+        CHECK(!pAdd(&bad_list, &blk1));
+        CHECK(bad_list == corrupt);
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
 }
 
 static void test_printers_ordinals(void)
@@ -233,11 +289,14 @@ static void test_printers_ordinals(void)
     if (root) ILFree(root);
     if (child) ILFree(child);
 
+    HPROPSHEETPAGE pages[8];
+    memset(pages, 0, sizeof pages);
     PROPSHEETHEADERW psh;
     memset(&psh, 0, sizeof psh);
     CHECK(pAddPages(L"TitaniaPrinter", NULL) == 0);
     CHECK(pAddPages(L"TitaniaPrinter", &psh) == 0); /* dwSize == 0 */
     psh.dwSize = sizeof(psh);
+    psh.phpage = pages;
     CHECK(pAddPages(L"TitaniaPrinter", &psh) == 0);
     CHECK(pAddPages((const void *)(ULONG_PTR)16, &psh) == 0);
 }

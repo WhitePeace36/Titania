@@ -2729,10 +2729,13 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         POINT *pt = (POINT *)lp;
         if (!valid(v, (int)wp) || !pt || !tt_mem_writable(pt, sizeof *pt)) return 0;
         UI("comctl32", ImageList_Create, HANDLE (WINAPI *)(int, int, UINT, int, int));
+        UI("comctl32", ImageList_SetImageCount, BOOL (WINAPI *)(HANDLE, UINT));
         RECT r = bounds(v, (int)wp);
         *pt = { r.left, r.top };
         int w = std::max(1, (int)(r.right - r.left)), hh = std::max(1, (int)(r.bottom - r.top));
-        return (LRESULT)ImageList_Create_(w, hh, 0x21 /* ILC_COLOR32 | ILC_MASK */, 1, 1);
+        HANDLE himl = ImageList_Create_(w, hh, 0x21 /* ILC_COLOR32 | ILC_MASK */, 1, 1);
+        if (himl && ImageList_SetImageCount_) ImageList_SetImageCount_(himl, 1);
+        return (LRESULT)himl;
     }
     case 0x1022: {                                                                             /* LVM_GETVIEWRECT */
         RECT *r = (RECT *)lp;
