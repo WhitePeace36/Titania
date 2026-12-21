@@ -6812,3 +6812,10 @@ src/user32_window.cpp          ^wave_1412_preexist_fixes\b
 src/user32_internal.h          ^wave_1412_preexist_fixes\b
 src/oleaut32.cpp               ^wave_1412_preexist_fixes\b
 tests/wave_1412_preexist_fixes.c ^wave_1412_preexist_fixes\b
+src/ws2_32.cpp                 ^wave_1413_conf_net_ws2\b
+src/ws2_32_sock.cpp            ^wave_1413_conf_net_ws2\b
+src/ws2_32_ext.cpp             ^wave_1413_conf_net_ws2\b
+src/http.cpp                   ^wave_1413_conf_net_ws2\b
+src/winhttp.cpp                ^wave_1413_conf_net_ws2\b
+src/wininet.cpp                ^wave_1413_conf_net_ws2\b
+tests/wave_1413_conf_net_ws2.c ^wave_1413_conf_net_ws2\b

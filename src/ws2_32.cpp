@@ -2536,7 +2536,8 @@ void tt_sock_cancel_thread(tt_thread *t)
             if (tt_object_try_ref(kv.first)) snap.push_back(kv.first);
     }
     for (tt_object *o : snap) {
-        if (o->u.file.sock) tt_sock_cancel(o, nullptr, t);
+        /* Win11 (Vista+): overlapped I/O on an IOCP-bound socket survives thread exit (only non-IOCP I/O cancels). */
+        if (o->u.file.sock && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) tt_sock_cancel(o, nullptr, t);
         tt_object_release(o);
     }
 }

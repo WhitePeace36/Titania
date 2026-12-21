@@ -640,14 +640,15 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     }
     if (bind(r.fd, (sockaddr *)&ss, n)) {
         int e = errno;
-        if (e == EADDRINUSE && is_udp_ip && !win_excl) {
-            /* In-process UDP wildcard + specific bind (e.g. 0.0.0.0:P + 127.0.0.1:P) already passed
-             * Windows conflict rules in tcp_bind_reserve above; enable SO_REUSEADDR on both sockets
-             * so Linux allows both to bind and receive packets. */
+        if (e == EADDRINUSE && is_ip_bind && !win_excl) {
+            /* In-process wildcard + specific bind (e.g. 0.0.0.0:P + 127.0.0.1:P) already passed
+             * Windows conflict rules in tcp_bind_reserve above; enable SO_REUSEADDR (+ SO_REUSEPORT
+             * for TCP, where Linux requires it alongside a listening wildcard socket) on both sockets
+             * so Linux allows both to bind/listen and routes specific-IP traffic to the specific socket. */
             std::vector<tt::Ref> peers;
             {
                 tt::ScopedLock lk(excl_bind_m);
-                auto bit = excl_binds_by_key.find(excl_bind_key(SOCK_DGRAM, bent.port));
+                auto bit = excl_binds_by_key.find(excl_bind_key(r.s->type, bent.port));
                 if (bit != excl_binds_by_key.end()) {
                     for (const auto &ex : bit->second) {
                         if (ex.s == r.s || !ex.o || ex.excl) continue;
@@ -664,9 +665,13 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 int one = 1;
                 for (auto &po : peers) {
                     int pfd = __atomic_load_n(&po->u.file.fd, __ATOMIC_ACQUIRE);
-                    if (pfd >= 0) setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                    if (pfd >= 0) {
+                        setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                        if (is_tcp_ip) setsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+                    }
                 }
                 setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
                 if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
                 else e = errno;
             }

@@ -16,6 +16,7 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nt_io.h"
+#include "util/base64.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/rwlock.h"
@@ -89,7 +90,7 @@ struct whandle {
     DWORD autologon_policy = 0, max_redirects = 10, max_status_continue = 10;
     DWORD max_resp_hdr = 65536, max_resp_drain = 1048576, reject_userpwd = 0;
     DWORD ws_recv_buf = 32768, ws_send_buf = 32768, opt132 = 0;
-    DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0;
+    DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0, passport_auth = 0;
     DWORD secure_protocols = 0x0800u | 0x2000u;           /* TLS 1.2 | TLS 1.3 default */
     std::string agent, proxy, bypass; DWORD access = 0;   /* session */
     bool auto_proxy = false;
@@ -1129,6 +1130,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->proxy = proxy_for(s, h->secure, &r->noproxy);
     pthread_mutex_lock(&h->mu);   /* WinHttpSetCredentials / WinHttpSetOption may race the send */
     r->user = h->user; r->pass = h->pass; r->auth = h->auth;
+    if ((h->passport_auth | (s ? s->passport_auth : 0)) & 0x10000000u) r->auth |= 0x10000000u;
     r->proxy_user = h->proxy_user; r->proxy_pass = h->proxy_pass; r->proxy_auth = h->proxy_auth;
     pthread_mutex_unlock(&h->mu);
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
@@ -1146,6 +1148,12 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->want_tls = h->secure;
     {
         pthread_mutex_lock(&h->mu);
+        if (h->ws_upgrade) {
+            uint8_t nonce[16] = {};
+            tt_getrandom_full(nonce, sizeof nonce);
+            std::string key = tt_base64_encode(nonce, sizeof nonce);
+            tt_http_add_headers(h->headers, "Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n", 0xA0000000u, true);
+        }
         r->headers = h->headers;
         if (h->refresh)
             for (const char *n : { "Pragma", "Cache-Control" }) {
@@ -2056,6 +2064,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     case WS_SAFE_PARAM:
         /* Windows AV-crashes on NULL/0 here; fail safely with ERROR_INVALID_PARAMETER. */
         if (!readable4 || len < sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (opt == 83 /* WINHTTP_OPTION_CONFIGURE_PASSPORT_AUTH */) h->passport_auth = v;
         tt_set_last_error(0);
         return TRUE;
     case WS_REQ_TYPE: {
@@ -2095,8 +2104,8 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             else if (opt == 4) h->connect_retries = v;
             else if (opt == 5) h->send_ms = v;
             else if (opt == 6) h->recv_ms = v;
-            /* shortcut: stored only, the transfer's stall limit is the receive timeout; wire it once http.h has a header timeout */
-            else h->resp_ms = v;
+            /* Win11 clamps RECEIVE_RESPONSE_TIMEOUT to at least RECEIVE_TIMEOUT when both are finite */
+            else h->resp_ms = (v != ~0u && h->recv_ms != ~0u && v < h->recv_ms) ? h->recv_ms : v;
             break;
         case 31:   /* request-only, like its query */
             if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }

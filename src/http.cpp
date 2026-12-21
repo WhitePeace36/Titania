@@ -749,7 +749,7 @@ bool tt_http_available(void) { return cu_ready(); }
 namespace {
 struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
-    bool full_in_mem = false, long_ck = false, has_app_ck = false, ck_set = false, seen_https = false;
+    bool full_in_mem = false, long_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true;
     std::string ck, app_ck_val, orig_host;
 };
 
@@ -784,6 +784,25 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     } else if (is_blank) {
         r->raw += "\r\n";
         bool interim = r->status >= 100 && r->status < 200 && !(r->websocket && r->status == 101);
+        bool passport_302 = false;
+        if ((r->auth & 0x10000000u) && r->status == 302)
+            for (auto &h : r->resp)
+                if (ieq(h.first, "WWW-Authenticate") && !strncasecmp(h.second.c_str(), "Passport", 8))
+                    passport_302 = true;
+        if (passport_302) {
+            r->status = 401;
+            size_t sp = r->raw.find(" 302");
+            size_t eol = r->raw.find('\n');
+            if (sp != std::string::npos && (eol == std::string::npos || sp < eol))
+                r->raw.replace(sp + 1, 3, "401");
+            char *eff = nullptr;
+            cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
+            if (eff) r->effective_url = eff;
+            r->headers_done = true; r->sent = true;
+            pthread_cond_broadcast(&r->cv);
+            pthread_mutex_unlock(&r->mu);
+            return 0;
+        }
         bool redirect = false;
         std::string loc;
         if (r->follow && (r->status == 301 || r->status == 302 || r->status == 303 || r->status == 307 || r->status == 308))
@@ -794,6 +813,14 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
                          (r->status == 407 && (!r->proxy_user.empty() || !r->proxy_pass.empty()));
         if (redirect) {
             xfer *x = (xfer *)u;
+            size_t col = loc.find(':'), sep = loc.find_first_of("/?#");
+            if (col != std::string::npos && (sep == std::string::npos || col < sep) &&
+                strncasecmp(loc.c_str(), "http:", 5) && strncasecmp(loc.c_str(), "https:", 6)) {
+                r->err = TT_HTTP_SCHEME;
+                r->errtext = "unsupported redirect scheme";
+                pthread_mutex_unlock(&r->mu);
+                return 0;
+            }
             char *eff = nullptr;
             cu.easy_getinfo(x->h, CURLINFO_EFFECTIVE_URL, &eff);
             bool from_https = eff ? !strncasecmp(eff, "https:", 6) : x->seen_https;
@@ -820,13 +847,23 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             pthread_mutex_unlock(&r->mu);
             return 0;
         }
+        std::string sc_val;
         if (c != std::string::npos) {   /* raw lines are rebuilt as "Name: value" (Windows: "A  :   b" reads "A: b") */
             r->resp.emplace_back(trim(line.substr(0, c)), trim(line.substr(c + 1)));
             r->raw += r->resp.back().first + ": " + r->resp.back().second + "\r\n";
+            if (!((xfer *)u)->jar_enabled && r->cookies && ((xfer *)u)->sh && ieq(r->resp.back().first, "Set-Cookie"))
+                sc_val = r->resp.back().second;
         } else {
             r->raw += line;
             if (!r->resp.empty() && (line[0] == ' ' || line[0] == '\t')) r->resp.back().second += " " + trim(line);   /* folded */
         }
+        pthread_mutex_unlock(&r->mu);
+        if (!sc_val.empty()) {
+            char *eff = nullptr;
+            cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
+            tt_http_set_cookie(((xfer *)u)->sh, eff ? eff : r->url.c_str(), sc_val.c_str(), true);
+        }
+        return len;
     }
     pthread_mutex_unlock(&r->mu);
     return len;
@@ -978,10 +1015,15 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
     if (r->cancel) return TT_HTTP_CANCELLED;
     if (r->timed_out) return TT_HTTP_TIMEOUT;
+    if (c == CURLE_WRITE_ERROR && r->err == TT_HTTP_OK && (r->auth & 0x10000000u) && r->status == 401 && r->headers_done) return TT_HTTP_OK;
     if ((c == CURLE_WRITE_ERROR || c == CURLE_ABORTED_BY_CALLBACK) && r->err != TT_HTTP_OK) return r->err;
     switch (c) {
     case CURLE_OK: return TT_HTTP_OK;
-    case CURLE_UNSUPPORTED_PROTOCOL: return TT_HTTP_SCHEME;
+    case CURLE_UNSUPPORTED_PROTOCOL:
+        if (!strncasecmp(r->url.c_str(), "http://", 7) || !strncasecmp(r->url.c_str(), "https://", 8) ||
+            !strncasecmp(r->url.c_str(), "ws://", 5) || !strncasecmp(r->url.c_str(), "wss://", 6))
+            return TT_HTTP_PROTOCOL;
+        return TT_HTTP_SCHEME;
     case CURLE_URL_MALFORMAT: return TT_HTTP_URL;
     case CURLE_COULDNT_RESOLVE_PROXY: case CURLE_COULDNT_RESOLVE_HOST: return TT_HTTP_RESOLVE;
     case CURLE_COULDNT_CONNECT: return TT_HTTP_CONNECT;
@@ -1142,6 +1184,7 @@ CURLcode perform(tt_http_req *r, CURL *h)
 /* WINHTTP_AUTH_SCHEME_* -> CURLAUTH_*: only the scheme the app chose, never a downgrade to Basic; 0: any (WinINet) */
 long curl_auth(unsigned s)
 {
+    s &= 0x1Fu;
     if (!s) return (long)CURLAUTH_ANY;
     return (long)(((s & 1) ? CURLAUTH_BASIC : 0) | ((s & 2) ? CURLAUTH_NTLM : 0) | ((s & 8) ? CURLAUTH_DIGEST : 0) |
                   ((s & 0x10) ? CURLAUTH_NEGOTIATE : 0));   /* Passport alone: CURLAUTH_NONE, nothing is sent */
@@ -1172,10 +1215,13 @@ void transfer_one(tt_http_req *r)
      * stays enabled across curl_easy_reset(). When Windows' Root/Disallowed stores change, share_box_for()
      * rotates the share's CURLSH (migrating cookies) so stale keep-alive sockets and TLS sessions are dropped
      * immediately while full pooling continues afterward. */
+    bool has_app_ck_hdr = false;
+    for (auto &kv : r->headers) if (ieq(kv.first, "Cookie")) { has_app_ck_hdr = true; break; }
     bool lax = !r->verify || r->ignore_cert;
-    tt_http_share_box *box = sh ? share_box_for(sh, trust_gen) : nullptr;
+    bool manual_ck = has_app_ck_hdr && r->cookies && sh;
+    tt_http_share_box *box = (sh && !manual_ck) ? share_box_for(sh, trust_gen) : nullptr;
     bool strict_shared = !lax && box && box->sh;
-    bool poolable = strict_shared && r->cookies && !r->websocket;
+    bool poolable = strict_shared && r->cookies && !r->websocket && !manual_ck;
     CURL *h = poolable ? easy_pool().take() : cu.easy_init();
     if (!h) {
         pthread_mutex_lock(&r->mu);
@@ -1193,15 +1239,24 @@ void transfer_one(tt_http_req *r)
     }
     xfer x{ r, h, sh };
     x.seen_https = !strncasecmp(r->url.c_str(), "https:", 6);
+    x.jar_enabled = r->cookies && !manual_ck;
     curl_slist *hl = nullptr;
     bool has_ua = false, app_ck = false;
-    bool use_prereq_ck = r->cookies && sh && cu_version >= 0x075000;
+    bool use_prereq_ck = x.jar_enabled && sh && cu_version >= 0x075000;
     /* long cookies (not in libcurl's jar) must share the request's one Cookie line (RFC 6265 5.4; Apache joins
      * repeated ones with ", "): on_prereq recomputes CURLOPT_COOKIE per hop (including any app Cookie header on
      * the original host) so path-scoped long cookies never leak across same-host path redirects. */
-    std::string lc = (r->cookies && sh && !use_prereq_ck) ? long_cookies_for(sh, r->url.c_str()) : std::string();
+    std::string lc = (x.jar_enabled && sh && !use_prereq_ck) ? long_cookies_for(sh, r->url.c_str()) : std::string();
+    std::string manual_app_ck;
     for (auto &kv : r->headers) {
         if (ieq(kv.first, "Cookie")) {
+            if (manual_ck) {
+                if (!kv.second.empty()) {
+                    if (!manual_app_ck.empty()) manual_app_ck += "; ";
+                    manual_app_ck += kv.second;
+                }
+                continue;
+            }
             if (use_prereq_ck) {
                 x.has_app_ck = true;
                 if (!kv.second.empty()) {
@@ -1223,21 +1278,44 @@ void transfer_one(tt_http_req *r)
         hl = cu.slist_append(hl, line.c_str());
         if (ieq(kv.first, "User-Agent")) has_ua = true;
     }
-    if (use_prereq_ck) {
+    if (manual_ck) {
+        /* Win11 sends caller-supplied Cookie header ahead of jar cookies on the same Cookie line */
+        std::string jar_ck = tt_http_get_cookies(sh, r->url.c_str(), true);
+        std::string combined = manual_app_ck;
+        if (!jar_ck.empty()) combined = combined.empty() ? jar_ck : combined + "; " + jar_ck;
+        hl = cu.slist_append(hl, (combined.empty() ? "Cookie;" : "Cookie: " + combined).c_str());
+    } else if (use_prereq_ck) {
         x.long_ck = true;
         x.orig_host = url_host(r->url.c_str(), nullptr, nullptr);
-    } else if (r->cookies && sh && !app_ck && !lc.empty()) {
+    } else if (x.jar_enabled && sh && !app_ck && !lc.empty()) {
         /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
         hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
     }
     hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
     char errbuf[CURL_ERROR_SIZE] = "";
-    std::string url = r->url;
+    std::string url = r->url, req_target;
     if (r->websocket) {   /* libcurl does the upgrade handshake (key, accept check) and leaves the connection to us */
         if (!strncasecmp(url.c_str(), "http", 4)) url = "ws" + url.substr(4);
         cu.easy_setopt(h, CURLOPT_CONNECT_ONLY, 2L);
+    } else {
+        /* WINHTTP_FLAG_ESCAPE_DISABLE* can leave raw control bytes (0x01-0x1f, 0x7f) in path/query, which
+         * libcurl's CURLOPT_URL rejects; pass the clean origin to CURLOPT_URL and raw path to CURLOPT_REQUEST_TARGET. */
+        size_t sch = url.find("://");
+        size_t ppos = sch != std::string::npos ? url.find('/', sch + 3) : std::string::npos;
+        if (ppos != std::string::npos) {
+            bool raw_ctl = false;
+            for (size_t i = ppos; i < url.size(); i++) {
+                unsigned char c = (unsigned char)url[i];
+                if (c < 0x20 || c == 0x7F) { raw_ctl = true; break; }
+            }
+            if (raw_ctl) {
+                req_target = url.substr(ppos);
+                url = url.substr(0, ppos) + "/";
+            }
+        }
     }
     cu.easy_setopt(h, CURLOPT_URL, url.c_str());
+    if (!req_target.empty()) cu.easy_setopt(h, CURLOPT_REQUEST_TARGET, req_target.c_str());
     cu.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     cu.easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     cu.easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
@@ -1296,7 +1374,7 @@ void transfer_one(tt_http_req *r)
         cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L); cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
         cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
     }
-    if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
+    if (x.jar_enabled) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     std::string post_buf;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);

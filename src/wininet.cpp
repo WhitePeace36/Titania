@@ -32,6 +32,7 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <unordered_set>
 #include <time.h>
 #include <type_traits>
 #include <unistd.h>
@@ -288,6 +289,7 @@ struct inet {
     std::atomic<DWORD> sec_flags{0};
     DWORD error_mask = 0; bool decoding = false;
     std::string agent, proxy, bypass; DWORD access = 0;            /* session */
+    std::unordered_set<std::string> resolved_hosts;                /* session DNS cache for RESOLVING_NAME/NAME_RESOLVED parity */
     DWORD per_conn_flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
     std::string autoconfig_url, autoconfig_secondary_url, autoconfig_last_detect_url;
@@ -630,9 +632,38 @@ bool sec_cache_find(const std::string &url, SecEntry &out)
 /* sending: progress callbacks, then the response headers; returns the error (0: ok) */
 DWORD finish_send(inet *h)
 {
-    notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
-    bool sent = tt_http_wait_sent(h->req, h->req->upload_total);
-    if (sent) { DWORD n = (DWORD)tt_http_up_sent(h->req); notify(h, 31 /* REQUEST_SENT */, &n, sizeof n); notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0); }
+    bool first_resolve = false;
+    std::string host;
+    if (h->parent && !h->parent->host.empty()) {
+        host = h->parent->host;
+        if (inet *ses = session_of(h)) {
+            pthread_mutex_lock(&ses->mu);
+            first_resolve = ses->resolved_hosts.find(host) == ses->resolved_hosts.end();
+            pthread_mutex_unlock(&ses->mu);
+        }
+        if (first_resolve)
+            notify(h, 10 /* RESOLVING_NAME */, (void *)host.c_str(), (DWORD)(host.size() + 1));
+    }
+    bool connected = tt_http_wait_sent(h->req, 0);
+    if (connected) {
+        if (!host.empty()) {
+            tt_http_conn_info ci;
+            std::string ip = tt_http_conn_peer(h->req, ci) && !ci.remote_ip.empty() ? ci.remote_ip : host;
+            if (first_resolve) {
+                if (inet *ses = session_of(h)) {
+                    pthread_mutex_lock(&ses->mu);
+                    if (ses->resolved_hosts.size() < 256) ses->resolved_hosts.insert(host);
+                    pthread_mutex_unlock(&ses->mu);
+                }
+                notify(h, 11 /* NAME_RESOLVED */, (void *)ip.c_str(), (DWORD)(ip.size() + 1));
+            }
+            notify(h, 20 /* CONNECTING_TO_SERVER */, (void *)ip.c_str(), (DWORD)(ip.size() + 1));
+            notify(h, 21 /* CONNECTED_TO_SERVER */, (void *)ip.c_str(), (DWORD)(ip.size() + 1));
+        }
+        notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
+        bool sent = tt_http_wait_sent(h->req, h->req->upload_total);
+        if (sent) { DWORD n = (DWORD)tt_http_up_sent(h->req); notify(h, 31 /* REQUEST_SENT */, &n, sizeof n); notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0); }
+    }
     if (!tt_http_wait_headers(h->req)) return map_err(tt_http_get_err(h->req));
     h->received.store(true, std::memory_order_release);
     sec_cache_record(h->req);
@@ -1686,13 +1717,16 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         } else {
             ok = put_string<C>("0", buf, len);
         }
+        if (ok) tt_set_last_error(0);
         return ok;
     }
-    if (!reqh && !received && (level & 0xFFFF) == 21 /* HTTP_QUERY_RAW_HEADERS */ && !(level & 0x68000000u)) {
+    if (!reqh && !received && (!h->req || !tt_http_is_started(h->req)) && (level & 0xFFFF) == 21 /* HTTP_QUERY_RAW_HEADERS */ && !(level & 0x68000000u)) {
         if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
-        return put_string<C>("", buf, len);
+        BOOL ok = put_string<C>("", buf, len);
+        if (ok) tt_set_last_error(0);
+        return ok;
     }
     if (!reqh && !received) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
@@ -1736,7 +1770,7 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         memcpy(buf, &st, sizeof st);
         *len = sizeof(tt_systemtime); ok = TRUE;
     } else ok = put_string<C>(v, buf, len);
-    if (ok && index) *index = idx;
+    if (ok) { if (index) *index = idx; tt_set_last_error(0); }
     return ok;
 }
 static WINAPI BOOL tt_HttpQueryInfoW(HANDLE r, DWORD level, void *buf, DWORD *len, DWORD *index)
