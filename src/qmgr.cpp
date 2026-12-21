@@ -9,6 +9,9 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
+#include "util/file_url.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include <dirent.h>
@@ -209,45 +212,6 @@ static bool is_terminal(DWORD st)
     return st == BG_JOB_STATE_CANCELLED_ || st == BG_JOB_STATE_ACKNOWLEDGED_;
 }
 
-static std::string guid_hex(const GUID &g)
-{
-    char b[40];
-    snprintf(b, sizeof b, "%08x%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
-             g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return std::string(b);
-}
-
-static bool parse_guid_hex(const std::string &s, GUID &g)
-{
-    if (s.size() != 32) return false;
-    auto hex = [&](size_t i, unsigned &v) -> bool {
-        char c = s[i];
-        if (c >= '0' && c <= '9') { v = (unsigned)(c - '0'); return true; }
-        if (c >= 'a' && c <= 'f') { v = (unsigned)(c - 'a' + 10); return true; }
-        if (c >= 'A' && c <= 'F') { v = (unsigned)(c - 'A' + 10); return true; }
-        return false;
-    };
-    auto read_u = [&](size_t off, size_t n, uint32_t &out) -> bool {
-        uint32_t v = 0;
-        for (size_t i = 0; i < n; i++) {
-            unsigned d = 0;
-            if (!hex(off + i, d)) return false;
-            v = (v << 4) | d;
-        }
-        out = v;
-        return true;
-    };
-    uint32_t d1 = 0, d2 = 0, d3 = 0;
-    if (!read_u(0, 8, d1) || !read_u(8, 4, d2) || !read_u(12, 4, d3)) return false;
-    g.d1 = d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
-    for (int i = 0; i < 8; i++) {
-        uint32_t b = 0;
-        if (!read_u(16 + (size_t)i * 2, 2, b)) return false;
-        g.d4[i] = (BYTE)b;
-    }
-    return true;
-}
-
 static std::string bits_store_dir()
 {
     if (!tt_prefix || !*tt_prefix) return {};
@@ -260,11 +224,13 @@ static void bits_persist_job(const GUID &id, DWORD type, const std::u16string &n
 {
     std::string dir = bits_store_dir();
     if (dir.empty()) return;
-    std::string final_p = dir + "/" + guid_hex(id) + ".job";
-    std::string tmp_p = final_p + ".tmp." + std::to_string((long)getpid());
+    static uint64_t tmp_seq = 0;
+    uint64_t seq = __atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED);
+    std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
+    std::string tmp_p = final_p + ".tmp." + std::to_string((long)getpid()) + "." + std::to_string(seq);
     std::string u8 = tt_u16_to_utf8(name);
     std::string payload = std::to_string(type) + "\n" + u8;
-    int fd = open(tmp_p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fd = open(tmp_p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     bool ok = tt_write_all_fd(fd, payload.data(), payload.size());
     close(fd);
@@ -275,9 +241,21 @@ static void bits_unpersist_job(const GUID &id)
 {
     std::string dir = bits_store_dir();
     if (dir.empty()) return;
-    std::string final_p = dir + "/" + guid_hex(id) + ".job";
+    std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
     unlink(final_p.c_str());
 }
+
+struct NotifyRef {
+    IUnknown *p = nullptr;
+    explicit NotifyRef(IUnknown *x) : p(x) {}
+    ~NotifyRef()
+    {
+        if (p) {
+            tt::AppCall app;
+            p->Release();
+        }
+    }
+};
 
 struct FileData {
     std::u16string remote_url;
@@ -294,7 +272,7 @@ struct JobData {
     DWORD state = BG_JOB_STATE_SUSPENDED_;
     DWORD priority = BG_JOB_PRIORITY_NORMAL_;
     ULONG notify_flags = BG_NOTIFY_JOB_ERROR_ | BG_NOTIFY_JOB_TRANSFERRED_;
-    IUnknown *notify_iface = nullptr;
+    std::shared_ptr<NotifyRef> notify_iface;
     ULONG min_retry_delay = 600;
     ULONG no_progress_timeout = 1209600;
     DWORD proxy_usage = 0;
@@ -311,7 +289,7 @@ struct JobData {
 
     ~JobData()
     {
-        if (notify_iface) notify_iface->Release();
+        notify_iface.reset();
         pthread_mutex_destroy(&mu);
     }
 };
@@ -321,39 +299,22 @@ static std::vector<std::shared_ptr<JobData>> g_jobs;
 
 static void remove_job_from_manager(const GUID &id)
 {
+    std::vector<std::shared_ptr<JobData>> dropped;
     {
         tt::ScopedLock l(g_jobs_lock);
-        g_jobs.erase(std::remove_if(g_jobs.begin(), g_jobs.end(),
-                                    [&](const std::shared_ptr<JobData> &j) { return j->id == id; }),
-                     g_jobs.end());
-    }
-    bits_unpersist_job(id);
-}
-
-/* Parse a local path or file:// URL to a Windows path suitable for CopyFileW. */
-static bool local_source_from_url(const std::u16string &url, std::u16string &out_win)
-{
-    auto starts_ci = [&](const char *pfx) -> size_t {
-        size_t n = strlen(pfx);
-        if (url.size() < n) return 0;
-        for (size_t i = 0; i < n; i++) {
-            char16_t c = url[i];
-            if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-            if (c != (char16_t)(unsigned char)pfx[i]) return 0;
+        size_t w = 0;
+        for (size_t i = 0; i < g_jobs.size(); i++) {
+            if (g_jobs[i]->id == id) {
+                dropped.push_back(std::move(g_jobs[i]));
+            } else {
+                if (w != i) g_jobs[w] = std::move(g_jobs[i]);
+                w++;
+            }
         }
-        return n;
-    };
-    if (size_t n = starts_ci("file://")) {
-        std::u16string rest = url.substr(n);
-        if (rest.size() >= 3 && rest[0] == u'/' && ((rest[1] >= u'A' && rest[1] <= u'Z') || (rest[1] >= u'a' && rest[1] <= u'z')) && rest[2] == u':')
-            rest = rest.substr(1);
-        for (char16_t &c : rest) if (c == u'/') c = u'\\';
-        out_win = std::move(rest);
-        return !out_win.empty();
+        g_jobs.resize(w);
     }
-    if (starts_ci("http://") || starts_ci("https://") || starts_ci("ftp://")) return false;
-    out_win = url;
-    return !out_win.empty();
+    dropped.clear();
+    bits_unpersist_job(id);
 }
 
 class BackgroundCopyFileImpl final : public tt::Com<BackgroundCopyFileImpl, IBackgroundCopyFile_> {
@@ -559,12 +520,14 @@ public:
         auto copy_w = api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, BOOL)>("kernel32", "CopyFileW");
         bool all_ok = true;
         for (const auto &f : files) {
-            std::u16string src_w, dst_w;
+            std::u16string remote_url, dst_w;
             {
                 tt::ScopedLock l(data_->mu);
-                if (!local_source_from_url(f->remote_url, src_w)) { all_ok = false; break; }
+                remote_url = f->remote_url;
                 dst_w = f->local_name;
             }
+            std::u16string src_w;
+            if (!tt_file_url_to_win_path(remote_url, &src_w) || src_w.empty()) { all_ok = false; break; }
             if (!copy_w || !copy_w((LPCWSTR)src_w.c_str(), (LPCWSTR)dst_w.c_str(), FALSE)) {
                 all_ok = false;
                 break;
@@ -592,39 +555,47 @@ public:
     HRESULT WINAPI Cancel() override
     {
         GUID id{};
+        std::shared_ptr<NotifyRef> old_notify;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             data_->state = BG_JOB_STATE_CANCELLED_;
             id = data_->id;
+            old_notify = std::move(data_->notify_iface);
         }
         remove_job_from_manager(id);
+        old_notify.reset();
         return S_OK;
     }
     HRESULT WINAPI Complete() override
     {
         GUID id{};
+        std::shared_ptr<NotifyRef> old_notify;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
             data_->state = BG_JOB_STATE_ACKNOWLEDGED_;
             id = data_->id;
+            old_notify = std::move(data_->notify_iface);
         }
         remove_job_from_manager(id);
+        old_notify.reset();
         return S_OK;
     }
     HRESULT WINAPI GetId(GUID *pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *pVal = data_->id;
+        GUID v{};
+        { tt::ScopedLock l(data_->mu); v = data_->id; }
+        *pVal = v;
         return S_OK;
     }
     HRESULT WINAPI GetType(DWORD *pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *pVal = data_->type;
+        DWORD v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->type; }
+        *pVal = v;
         return S_OK;
     }
     HRESULT WINAPI GetProgress(BG_JOB_PROGRESS_ *pVal) override
@@ -647,15 +618,17 @@ public:
     HRESULT WINAPI GetTimes(BG_JOB_TIMES_ *pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *pVal = data_->times;
+        BG_JOB_TIMES_ v{};
+        { tt::ScopedLock l(data_->mu); v = data_->times; }
+        *pVal = v;
         return S_OK;
     }
     HRESULT WINAPI GetState(DWORD *pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *pVal = data_->state;
+        DWORD v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->state; }
+        *pVal = v;
         return S_OK;
     }
     HRESULT WINAPI GetError(IUnknown **ppError) override
@@ -683,6 +656,12 @@ public:
             id = data_->id; ty = data_->type;
         }
         bits_persist_job(id, ty, s);
+        bool term = false;
+        {
+            tt::ScopedLock l(data_->mu);
+            term = is_terminal(data_->state);
+        }
+        if (term) bits_unpersist_job(id);
         return S_OK;
     }
     HRESULT WINAPI GetDisplayName(LPWSTR *pVal) override
@@ -721,8 +700,9 @@ public:
     HRESULT WINAPI GetPriority(DWORD *pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *pVal = data_->priority;
+        DWORD v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->priority; }
+        *pVal = v;
         return S_OK;
     }
     HRESULT WINAPI SetNotifyFlags(ULONG Val) override
@@ -735,37 +715,49 @@ public:
     HRESULT WINAPI GetNotifyFlags(ULONG *pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *pVal = data_->notify_flags;
+        ULONG v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->notify_flags; }
+        *pVal = v;
         return S_OK;
     }
     HRESULT WINAPI SetNotifyInterface(IUnknown *Val) override
     {
-        if (Val) Val->AddRef();
-        IUnknown *old = nullptr;
+        std::shared_ptr<NotifyRef> fresh;
+        if (Val) {
+            if (!tt_probe_com_iface(Val, 3, true)) return E_INVALIDARG;
+            {
+                tt::AppCall app;
+                Val->AddRef();
+            }
+            fresh = std::make_shared<NotifyRef>(Val);
+        }
+        std::shared_ptr<NotifyRef> old;
         bool bad = false;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) {
                 bad = true;
             } else {
-                old = data_->notify_iface;
-                data_->notify_iface = Val;
+                old = std::move(data_->notify_iface);
+                data_->notify_iface = std::move(fresh);
             }
         }
-        if (bad) { if (Val) Val->Release(); return BG_E_INVALID_STATE_; }
-        if (old) old->Release();
+        if (bad) return BG_E_INVALID_STATE_;
         return S_OK;
     }
     HRESULT WINAPI GetNotifyInterface(IUnknown **pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        IUnknown *ni = nullptr;
+        std::shared_ptr<NotifyRef> sp;
         {
             tt::ScopedLock l(data_->mu);
-            ni = data_->notify_iface;
+            sp = data_->notify_iface;
         }
-        if (ni) ni->AddRef();
+        IUnknown *ni = sp ? sp->p : nullptr;
+        if (ni) {
+            tt::AppCall app;
+            ni->AddRef();
+        }
         *pVal = ni;
         return S_OK;
     }
@@ -779,8 +771,9 @@ public:
     HRESULT WINAPI GetMinimumRetryDelay(ULONG *Seconds) override
     {
         if (!Seconds || !tt_mem_writable(Seconds, sizeof(*Seconds))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *Seconds = data_->min_retry_delay;
+        ULONG v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->min_retry_delay; }
+        *Seconds = v;
         return S_OK;
     }
     HRESULT WINAPI SetNoProgressTimeout(ULONG Seconds) override
@@ -793,8 +786,9 @@ public:
     HRESULT WINAPI GetNoProgressTimeout(ULONG *Seconds) override
     {
         if (!Seconds || !tt_mem_writable(Seconds, sizeof(*Seconds))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *Seconds = data_->no_progress_timeout;
+        ULONG v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->no_progress_timeout; }
+        *Seconds = v;
         return S_OK;
     }
     HRESULT WINAPI GetErrorCount(ULONG *Errors) override
@@ -909,8 +903,9 @@ public:
     HRESULT WINAPI GetFileACLFlags(DWORD *Flags) override
     {
         if (!Flags || !tt_mem_writable(Flags, sizeof(*Flags))) return E_POINTER;
-        tt::ScopedLock l(data_->mu);
-        *Flags = data_->acl_flags;
+        DWORD v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->acl_flags; }
+        *Flags = v;
         return S_OK;
     }
 };
@@ -1006,15 +1001,20 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
         if (d) {
             while (struct dirent *de = readdir(d)) {
                 std::string fn = de->d_name;
-                if (fn.size() != 36 || fn.compare(32, 4, ".job") != 0) continue;
+                if (fn.size() != 40 || fn.compare(36, 4, ".job") != 0) continue;
                 GUID id{};
-                if (!parse_guid_hex(fn.substr(0, 32), id)) continue;
+                if (!tt_guid_parse_a(fn.c_str(), 36, &id, TT_GUID_BARE_ONLY)) continue;
                 bool known = false;
                 for (const auto &j : snap) if (j->id == id) { known = true; break; }
                 if (known) continue;
                 std::string full = dir + "/" + fn;
-                int fd = open(full.c_str(), O_RDONLY | O_CLOEXEC);
+                int fd = open(full.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
                 if (fd < 0) continue;
+                struct stat st{};
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    close(fd);
+                    continue;
+                }
                 char buf[4096];
                 ssize_t nr = tt_read_some_fd(fd, buf, sizeof(buf) - 1);
                 close(fd);
@@ -1025,7 +1025,11 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                 DWORD ty = 0;
                 std::string nm;
                 if (nl != std::string::npos) {
-                    ty = (DWORD)strtoul(content.substr(0, nl).c_str(), nullptr, 10);
+                    std::string ty_s = content.substr(0, nl);
+                    char *ep = nullptr;
+                    unsigned long v = strtoul(ty_s.c_str(), &ep, 10);
+                    if (ty_s.empty() || !ep || *ep != '\0' || v > 2ul) continue;
+                    ty = (DWORD)v;
                     nm = content.substr(nl + 1);
                 } else {
                     nm = content;

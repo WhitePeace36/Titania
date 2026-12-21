@@ -66,6 +66,10 @@ typedef struct {
     DWORD creator_tid;
     int wrong_tid_calls;
     int total_calls;
+    IAgileRef_C *reenter_ref;
+    int reenter_done;
+    HRESULT reenter_hr;
+    int reenter_same;
 } CtxUnk;
 
 static HRESULT WINAPI ctx_qi(IUnknown *u, REFIID iid, void **out)
@@ -74,6 +78,14 @@ static HRESULT WINAPI ctx_qi(IUnknown *u, REFIID iid, void **out)
     InterlockedIncrement((LONG *)&self->total_calls);
     if (self->creator_tid && GetCurrentThreadId() != self->creator_tid)
         InterlockedIncrement((LONG *)&self->wrong_tid_calls);
+    /* Re-entrant origin-STA Resolve while MTA Resolve holds marshaling=true (must not deadlock). */
+    if (self->reenter_ref && !self->reenter_done && GetCurrentThreadId() == self->creator_tid) {
+        self->reenter_done = 1;
+        IUnknown *nested = NULL;
+        self->reenter_hr = self->reenter_ref->lpVtbl->Resolve(self->reenter_ref, &IID_IUnknown, (void **)&nested);
+        self->reenter_same = (nested == u);
+        if (nested) IUnknown_Release(nested);
+    }
     if (IsEqualIID(iid, &IID_IUnknown)) {
         *out = u;
         IUnknown_AddRef(u);
@@ -157,12 +169,19 @@ static void test_combase_roapi(void)
     DWORD fl = get_oletls_flags();
     CHECK((fl & 0xC0u) == 0xC0u, "STA oletls flags=%#lx expected 0xC0 bits", fl);
 
-    /* DELAYEDMARSHAL from STA -> resolved in MTA must dispatch QI/AddRef/Release on origin STA thread */
-    CtxUnk obj = { { &g_ctx_vtbl }, 1, GetCurrentThreadId(), 0, 0 };
+    /* Bad unk pointer must fail safely without crashing */
+    IAgileRef_C *bad_ref = (IAgileRef_C *)(ULONG_PTR)0xdead;
+    CHECK(FAILED(ro_agile(0, &IID_IUnknown, (IUnknown *)(ULONG_PTR)0x1234, (void **)&bad_ref)) && bad_ref == NULL,
+          "RoGetAgileReference bad unk");
+
+    /* DELAYEDMARSHAL from STA -> resolved in MTA must dispatch QI/AddRef/Release on origin STA thread
+     * AND allow concurrent/re-entrant origin-STA Resolve while marshaling is in progress without deadlock. */
+    CtxUnk obj = { { &g_ctx_vtbl }, 1, GetCurrentThreadId(), 0, 0, NULL, 0, E_FAIL, 0 };
     IAgileRef_C *aref = NULL;
     CHECK(ro_agile(1 /* AGILEREFERENCE_DELAYEDMARSHAL */, &IID_IUnknown, &obj.iface, (void **)&aref) == S_OK && aref != NULL,
           "RoGetAgileReference(DELAYEDMARSHAL)");
     CHECK(obj.ref == 2, "ref after RoGetAgileReference=%ld", obj.ref);
+    obj.reenter_ref = aref;
 
     struct agile_thr_arg arg = { ro_init, ro_uninit, aref, &obj.iface, 1 /* MTA */, E_FAIL, 0 };
     HANDLE th = CreateThread(NULL, 0, agile_resolve_thr, &arg, 0, NULL);
@@ -172,6 +191,8 @@ static void test_combase_roapi(void)
         CloseHandle(th);
     }
     CHECK(arg.hr == S_OK && arg.got_proxy, "STA->MTA resolve hr=%#lx proxy=%d", arg.hr, arg.got_proxy);
+    CHECK(obj.reenter_done == 1 && obj.reenter_hr == S_OK && obj.reenter_same == 1,
+          "origin-STA re-entrant Resolve done=%d hr=%#lx same=%d", obj.reenter_done, obj.reenter_hr, obj.reenter_same);
     CHECK(obj.wrong_tid_calls == 0, "STA object touched from wrong thread %d times", obj.wrong_tid_calls);
     CHECK(obj.ref == 3, "DELAYEDMARSHAL ref after cross-apt=%ld expected 3", obj.ref);
     aref->lpVtbl->Release(aref);
@@ -239,6 +260,37 @@ static HRESULT WINAPI ec_qi(IUnknown *u, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 
+struct m_conc_arg {
+    IUnknown *unk;
+    HANDLE go_ev;
+    HANDLE done_ev;
+    HANDLE rel_ev;
+    HRESULT mhr;
+    HRESULT rhr;
+};
+
+static DWORD WINAPI marshal_reuse_thr(void *p)
+{
+    struct m_conc_arg *a = (struct m_conc_arg *)p;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IStream *s = NULL;
+    LARGE_INTEGER zero = { { 0, 0 } };
+    WaitForSingleObject(a->go_ev, 5000);
+    if (CreateStreamOnHGlobal(NULL, TRUE, &s) == S_OK && s) {
+        a->mhr = CoMarshalInterface(s, &IID_IUnknown, a->unk, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
+        SetEvent(a->done_ev);
+        WaitForSingleObject(a->rel_ev, 5000);
+        IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
+        a->rhr = CoReleaseMarshalData(s);
+        IStream_Release(s);
+    } else {
+        a->mhr = E_OUTOFMEMORY;
+        SetEvent(a->done_ev);
+    }
+    CoUninitialize();
+    return 0;
+}
+
 static void test_marshal_extconn(void)
 {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -260,6 +312,36 @@ static void test_marshal_extconn(void)
           "extconn after releasing s2=%ld rel_calls=%d last=%d", g_extconn_count, g_rel_calls, g_last_rel_closes);
     IStream_Release(s1);
     IStream_Release(s2);
+    CoUninitialize();
+
+    /* Concurrent MarshalInterface reuse across 4 MTA threads must take exactly 1 external connection */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    EcTestObj mobj = { { &g_ec_unk_vtbl }, { &g_ec_vtbl }, 1 };
+    g_extconn_count = 0; g_last_rel_closes = FALSE; g_rel_calls = 0;
+    HANDLE go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE rel_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE done_evs[4], ths[4];
+    struct m_conc_arg args[4];
+    for (int i = 0; i < 4; i++) {
+        done_evs[i] = CreateEventA(NULL, TRUE, FALSE, NULL);
+        args[i].unk = &mobj.unk; args[i].go_ev = go_ev; args[i].done_ev = done_evs[i]; args[i].rel_ev = rel_ev;
+        args[i].mhr = E_FAIL; args[i].rhr = E_FAIL;
+        ths[i] = CreateThread(NULL, 0, marshal_reuse_thr, &args[i], 0, NULL);
+    }
+    SetEvent(go_ev);
+    CHECK(WaitForMultipleObjects(4, done_evs, TRUE, 5000) == WAIT_OBJECT_0, "concurrent marshal barrier");
+    CHECK(g_extconn_count == 1, "concurrent marshal extconn=%ld expected 1", g_extconn_count);
+    SetEvent(rel_ev);
+    CHECK(WaitForMultipleObjects(4, ths, TRUE, 5000) == WAIT_OBJECT_0, "concurrent marshal release join");
+    for (int i = 0; i < 4; i++) {
+        CHECK(args[i].mhr == S_OK && args[i].rhr == S_OK, "thr %d mhr=%#lx rhr=%#lx", i, args[i].mhr, args[i].rhr);
+        CloseHandle(ths[i]);
+        CloseHandle(done_evs[i]);
+    }
+    CHECK(g_extconn_count == 0 && g_rel_calls == 1 && g_last_rel_closes == TRUE,
+          "concurrent marshal final extconn=%ld rel_calls=%d last=%d", g_extconn_count, g_rel_calls, g_last_rel_closes);
+    CloseHandle(go_ev);
+    CloseHandle(rel_ev);
     CoUninitialize();
 }
 
@@ -448,6 +530,36 @@ static void test_richedit_formatrange(void)
 }
 
 /* ---- 8. qmgr: BITS via CLSCTX_LOCAL_SERVER ---- */
+typedef struct {
+    IUnknown iface;
+    LONG ref;
+    IBackgroundCopyManager *mgr;
+    int reenter_on_rel;
+    int enum_called;
+    HRESULT enum_hr;
+} BitsNotifyObj;
+
+static HRESULT WINAPI bn_qi(IUnknown *u, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown)) { *out = u; IUnknown_AddRef(u); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI bn_addref(IUnknown *u) { return (ULONG)InterlockedIncrement(&((BitsNotifyObj *)u)->ref); }
+static ULONG WINAPI bn_release(IUnknown *u)
+{
+    BitsNotifyObj *s = (BitsNotifyObj *)u;
+    if (s->reenter_on_rel && s->mgr) {
+        s->reenter_on_rel = 0;
+        s->enum_called++;
+        IEnumBackgroundCopyJobs *ej = NULL;
+        s->enum_hr = IBackgroundCopyManager_EnumJobs(s->mgr, 0, &ej);
+        if (ej) IEnumBackgroundCopyJobs_Release(ej);
+    }
+    return (ULONG)InterlockedDecrement(&s->ref);
+}
+static IUnknownVtbl g_bn_vtbl = { bn_qi, bn_addref, bn_release };
+
 static void test_qmgr_bits(void)
 {
     CoInitialize(NULL);
@@ -519,8 +631,56 @@ static void test_qmgr_bits(void)
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
     DeleteFileW(src); DeleteFileW(dst);
 
+    /* Bad Val to SetNotifyInterface must fail safely without crashing */
+    CHECK(FAILED(IBackgroundCopyJob_SetNotifyInterface(j2, (IUnknown *)(ULONG_PTR)0x1234)), "SetNotifyInterface bad Val");
+
+    /* SetNotifyInterface + GetNotifyInterface + Cancel whose notify_iface::Release re-enters EnumJobs */
+    BitsNotifyObj bn = { { &g_bn_vtbl }, 1, mgr, 0, 0, E_FAIL };
+    CHECK(IBackgroundCopyJob_SetNotifyInterface(j2, &bn.iface) == S_OK && bn.ref == 2, "SetNotifyInterface ref=%ld", bn.ref);
+    IUnknown *got_ni = NULL;
+    CHECK(IBackgroundCopyJob_GetNotifyInterface(j2, &got_ni) == S_OK && got_ni == &bn.iface && bn.ref == 3,
+          "GetNotifyInterface ref=%ld", bn.ref);
+    if (got_ni) IUnknown_Release(got_ni);
+    CHECK(IBackgroundCopyJob_SetDisplayName(j2, L"JobB_Renamed") == S_OK, "SetDisplayName");
+    bn.reenter_on_rel = 1;
     CHECK(IBackgroundCopyJob_Cancel(j2) == S_OK && IBackgroundCopyJob_Cancel(j2) == BG_E_INVALID_STATE, "Cancel & double Cancel");
+    CHECK(bn.enum_called == 1 && bn.enum_hr == S_OK && bn.ref == 1,
+          "Cancel re-entrant EnumJobs called=%d hr=%#lx ref=%ld", bn.enum_called, bn.enum_hr, bn.ref);
     CHECK(IBackgroundCopyJob_Release(j1) == 0 && IBackgroundCopyJob_Release(j2) == 0, "Job Release returns 0");
+
+    /* file:///...%20... percent-encoded space transfer via tt_file_url_to_win_path */
+    GUID id3 = {0};
+    IBackgroundCopyJob *j3_sp = NULL;
+    CHECK(IBackgroundCopyManager_CreateJob(mgr, L"JobSpace", BG_JOB_TYPE_DOWNLOAD, &id3, &j3_sp) == S_OK && j3_sp, "CreateJob Space");
+    if (j3_sp) {
+        WCHAR sp_src[MAX_PATH], sp_dst[MAX_PATH], sp_url[MAX_PATH * 2];
+        lstrcpyW(sp_src, tmp); lstrcatW(sp_src, L"bits 1435 src.txt");
+        lstrcpyW(sp_dst, tmp); lstrcatW(sp_dst, L"bits_1435_dst.txt");
+        DeleteFileW(sp_dst);
+        hf = CreateFileW(sp_src, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        wr = 0;
+        CHECK(hf != INVALID_HANDLE_VALUE && WriteFile(hf, "space1435", 9, &wr, NULL) && wr == 9, "write space src");
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        lstrcpyW(sp_url, L"file:///");
+        WCHAR *p = sp_url + lstrlenW(sp_url);
+        for (const WCHAR *q = sp_src; *q; q++) {
+            if (*q == L'\\') *p++ = L'/';
+            else if (*q == L' ') { *p++ = L'%'; *p++ = L'2'; *p++ = L'0'; }
+            else *p++ = *q;
+        }
+        *p = 0;
+        CHECK(IBackgroundCopyJob_AddFile(j3_sp, sp_url, sp_dst) == S_OK, "AddFile file:///...%%20...");
+        CHECK(IBackgroundCopyJob_Resume(j3_sp) == S_OK, "Resume space file");
+        CHECK(IBackgroundCopyJob_GetState(j3_sp, &st) == S_OK && st == BG_JOB_STATE_TRANSFERRED, "space state=%d", st);
+        CHECK(IBackgroundCopyJob_Complete(j3_sp) == S_OK, "Complete space file");
+        char sbuf[16] = { 0 }; DWORD srd = 0;
+        hf = CreateFileW(sp_dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE && ReadFile(hf, sbuf, sizeof sbuf, &srd, NULL) && srd == 9 && memcmp(sbuf, "space1435", 9) == 0,
+              "space copied contents");
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        DeleteFileW(sp_src); DeleteFileW(sp_dst);
+        CHECK(IBackgroundCopyJob_Release(j3_sp) == 0, "Job3 space Release returns 0");
+    }
     IBackgroundCopyManager_Release(mgr);
     CoUninitialize();
 }

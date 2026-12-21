@@ -1082,7 +1082,9 @@ public:
         uint64_t cookie = 0;
         bool disc = false;
         bool reused = false;
-        bool need_add_strong = false;
+        bool call_ec = false;
+        tt::IUnknown *ec_id = nullptr;
+        void *ec_vtbl = nullptr;
         {
             tt::ScopedLock l(table_lock);
             if (sm->disconnected) {
@@ -1102,23 +1104,17 @@ public:
                 if (!reused) {
                     cookie = next_cookie++;
                     table_push({ cookie, sm->oid, iid, flags, apt, 1 });
-                    need_add_strong = strong;
+                    if (strong) {
+                        sm->ext_strong_refs++;
+                        call_ec = sm->has_ec;
+                        ec_id = sm->identity;
+                        ec_vtbl = sm->orig_vtbl;
+                    }
                 }
             }
         }
         if (disc) { sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
-        if (need_add_strong && !stub_add_strong(sm)) {
-            {
-                tt::ScopedLock l(table_lock);
-                size_t idx = 0;
-                if (Entry *e = table_find(cookie, &idx)) {
-                    if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
-                    else table_erase_at(idx);
-                }
-            }
-            sm->release_cpp();
-            return CO_E_OBJNOTCONNECTED;
-        }
+        if (call_ec) invoke_extconn(ec_id, ec_vtbl, true, false);
         StdObjRefWire std_ref{};
         std_ref.flags = 0;
         std_ref.cPublicRefs = (flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)) ? 0u : 5u;
