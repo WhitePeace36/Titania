@@ -837,7 +837,6 @@ const mime_filter filters[] = {
 const mime_filter any_pos[] = { { u"text/html", html_at }, { u"text/xml", xml_at } };
 const char16_t TEXT_PLAIN[] = u"text/plain", OCTET[] = u"application/octet-stream";
 
-size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
 WCHAR fold(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
 bool weq(const WCHAR *a, const char16_t *b) { for (; *a && fold(*a) == fold((WCHAR)*b); a++, b++) {} return fold(*a) == fold((WCHAR)*b); }
 
@@ -852,19 +851,10 @@ bool sniffable(const WCHAR *mime);
 
 HRESULT dup_co_wstr(const WCHAR *s, WCHAR **out)
 {
-    size_t len = wlen(s);
-    if (len >= SIZE_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY_;
-    size_t n = (len + 1) * sizeof(WCHAR);
-    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(n);
+    WCHAR *p = tt_co_wcsdup_alloc(s);
     if (!p) return E_OUTOFMEMORY_;
-    memcpy(p, s, n);
     *out = p;
     return S_OK;
-}
-WCHAR *co_wcsdup_um(const WCHAR *s)
-{
-    WCHAR *p = nullptr;
-    return dup_co_wstr(s, &p) == S_OK ? p : nullptr;
 }
 
 bool type_of_extension(const WCHAR *url, WCHAR *type, DWORD cch)
@@ -3480,7 +3470,7 @@ public:
         tmp.reserve(take);
         for (size_t i = 0; i < take; i++) {
             const auto &s = items_[start_pos + i];
-            WCHAR *p = co_wcsdup_um((const WCHAR *)s.c_str());
+            WCHAR *p = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
             if (!p) {
                 for (WCHAR *q : tmp) tt_CoTaskMemFree(q);
                 pthread_mutex_lock(&lock_);
@@ -4237,7 +4227,7 @@ public:
             return E_INVALIDARG_;
         }
         memcpy(pdwZone, &z, sizeof z);
-        if (ppwszMappedUrl) *ppwszMappedUrl = co_wcsdup_um((const WCHAR *)url.c_str());
+        if (ppwszMappedUrl) *ppwszMappedUrl = tt_co_wcsdup_alloc((const WCHAR *)url.c_str());
         return S_OK;
     }
     HRESULT WINAPI ProcessUrlActionEx2(IUri_ *pUri, DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy,
@@ -6783,7 +6773,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_FILE_;
                 STGMEDIUM_ stg = {};
                 stg.tymed = TYMED_FILE_;
-                stg.h = co_wcsdup_um((const WCHAR *)cache_file_.c_str());
+                stg.h = tt_co_wcsdup_alloc((const WCHAR *)cache_file_.c_str());
                 bind_->AddRef();
                 stg.pUnkForRelease = bind_;
                 data_delivered_ = true;
@@ -8215,7 +8205,7 @@ public:
                 if (want_file) {
                     fe.tymed = TYMED_FILE_;
                     stg.tymed = TYMED_FILE_;
-                    stg.h = co_wcsdup_um((const WCHAR *)dos.c_str());
+                    stg.h = tt_co_wcsdup_alloc((const WCHAR *)dos.c_str());
                     bind->AddRef();
                     stg.pUnkForRelease = bind;
                     bsc->OnDataAvailable(0x1 | 0x4 | 0x8 /* FIRST | LAST | FULLYAVAILABLE */, got, &fe, &stg);
@@ -8638,7 +8628,7 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
         std::u16string s;
         if (!iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, s)) iuri_get_str(u, Uri_PROPERTY_RAW_URI_, s);
         u->Release();
-        WCHAR *dup = co_wcsdup_um((const WCHAR *)s.c_str());
+        WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
         if (!dup) return E_OUTOFMEMORY_;
         *ppszDisplayName = dup;
         return S_OK;
@@ -10011,7 +10001,7 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
         if (src.h) {
             std::u16string path;
             if (!read_guest_wstr((const WCHAR *)src.h, path)) return E_INVALIDARG_;
-            WCHAR *copy = co_wcsdup_um((const WCHAR *)path.c_str());
+            WCHAR *copy = tt_co_wcsdup_alloc((const WCHAR *)path.c_str());
             if (!copy) return E_OUTOFMEMORY_;
             dst.h = copy;
         }
@@ -10135,7 +10125,7 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         if (src_extra) {
             std::u16string s;
             if (!read_guest_wstr(src_extra, s)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            WCHAR *dup = co_wcsdup_um((const WCHAR *)s.c_str());
+            WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
             if (!dup) { tt_ReleaseBindInfo(pbiDest); return E_OUTOFMEMORY_; }
             memcpy(&pbiDest->szExtraInfo, &dup, sizeof dup);
         }
@@ -10153,7 +10143,7 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         if (src_verb) {
             std::u16string s;
             if (!read_guest_wstr(src_verb, s)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            WCHAR *dup = co_wcsdup_um((const WCHAR *)s.c_str());
+            WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
             if (!dup) { tt_ReleaseBindInfo(pbiDest); return E_OUTOFMEMORY_; }
             memcpy(&pbiDest->szCustomVerb, &dup, sizeof dup);
         }
@@ -12345,7 +12335,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         if (!s) return nullptr;
         std::u16string tmp;
         if (!read_guest_wstr(s, tmp)) return nullptr;
-        return co_wcsdup_um((const WCHAR *)tmp.c_str());
+        return tt_co_wcsdup_alloc((const WCHAR *)tmp.c_str());
     }
 
     HRESULT call_get_bind_info(bool is_ex, DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved)

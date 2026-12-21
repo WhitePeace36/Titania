@@ -7021,6 +7021,8 @@ src/mfbuffer.cpp               ^test_hunt5_com_spy\b
 src/wmvcore.cpp                ^test_hunt5_com_spy\b
 src/winspool.cpp               ^test_hunt5_com_spy\b
 src/wic_meta.cpp               ^test_hunt5_com_spy\b
+src/wic_codecs.cpp             ^test_hunt5_com_spy\b
+src/util/com_alloc.h           ^test_hunt5_com_spy\b
 src/wic.cpp                    ^test_hunt5_com_spy\b
 src/misc.cpp                   ^test_hunt5_com_spy\b
 src/com_runtime.cpp            ^test_hunt5_com_spy\b

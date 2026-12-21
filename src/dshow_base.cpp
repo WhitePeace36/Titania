@@ -199,16 +199,7 @@ void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
     pthread_cond_clockwait(cond, lock, CLOCK_MONOTONIC, &ts);
 }
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
-WCHAR *co_wcsdup(const WCHAR *s)
-{
-    const WCHAR *src = s ? s : (const WCHAR *)u"";
-    size_t len = tt_wcslen(src);
-    if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
-    size_t n = (len + 1) * sizeof(WCHAR);
-    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(n);
-    if (r) memcpy(r, src, n);
-    return r;
-}
+WCHAR *co_wcsdup(const WCHAR *s) { return tt_co_wcsdup_alloc(s); }
 bool weq(const WCHAR *a, const WCHAR *b)
 {
     if (!a || !b) return a == b;
@@ -1048,7 +1039,7 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
     DShowRef drop, failed;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (peer_) { hr = VFW_E_ALREADY_CONNECTED; drop = std::move(pbox); }
         else if (filter_->state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; drop = std::move(pbox); }
         else {
@@ -1080,7 +1071,7 @@ HRESULT InputPin::Disconnect()
     DShowRef alloc_box;
     DShowRef peer_box;
     {
-        tt::ScopedLock l(filter_->lock_);
+        tt::UnwindLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         if (!peer_) return S_FALSE;
         alloc_ = nullptr;
@@ -1552,58 +1543,66 @@ bool Renderer::wait_until(REFERENCE_TIME t)
 }
 HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 {
-    pthread_mutex_lock(&lock_);
-    HRESULT hr = S_OK;
     REFERENCE_TIME st = 0, en = 0;
     bool timed = s->GetTime(&st, &en) >= 0;
-    if (!timed) st = en = last_end_;
     bool paused_noblock = false;
-    if (state_ == State_Stopped) { hr = stopped_receive_hr(); goto out; }
-    if (flushing_) { hr = flushing_receive_hr(); goto out; }
-    if (eos_) { hr = eos_receive_hr(); goto out; }
-    if (timed) { have_cur_time_ = true; cur_sample_start_ = st; }
-    prepare(s);
-    paused_noblock = state_ == State_Paused && !block_in_pause();
-    if (!ready_ && !paused_noblock) {
-        ready_ = true;
-        if (state_ == State_Paused) {
-            /* shown without the filter lock: an allocator-presenter takes its own locks (bug: a lock-order
-             * deadlock with a game thread that holds its lock and calls Stop/GetState) */
-            rendering_ = true;
-            pthread_mutex_unlock(&lock_);
-            show_preroll(s);
-            pthread_mutex_lock(&lock_);
-            rendering_ = false;
+    bool do_preroll = false;
+    {
+        tt::UnwindLock l(lock_);
+        if (!timed) st = en = last_end_;
+        if (state_ == State_Stopped) return stopped_receive_hr();
+        if (flushing_) return flushing_receive_hr();
+        if (eos_) return eos_receive_hr();
+        if (timed) { have_cur_time_ = true; cur_sample_start_ = st; }
+        prepare(s);
+        paused_noblock = state_ == State_Paused && !block_in_pause();
+        if (!ready_ && !paused_noblock) {
+            ready_ = true;
+            if (state_ == State_Paused) {
+                /* shown without the filter lock: an allocator-presenter takes its own locks (bug: a lock-order
+                 * deadlock with a game thread that holds its lock and calls Stop/GetState) */
+                rendering_ = true;
+                do_preroll = true;
+            } else {
+                cond_broadcast();
+            }
+        }
+    }
+    if (do_preroll) {
+        show_preroll(s);
+        tt::ScopedLock l(lock_);
+        rendering_ = false;
+        cond_broadcast();
+    }
+    {
+        tt::UnwindLock l(lock_);
+        if (!paused_noblock) {
+            for (;;) {
+                while (state_ == State_Paused && !flushing_) {
+                    /* paused from running while this sample waits for its time: the held sample completes the pause
+                     * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
+                     * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
+                    if (!ready_) { ready_ = true; cond_broadcast(); }
+                    cond_wait();
+                }
+                if (state_ == State_Stopped || flushing_) return S_OK;
+                if (wait_until(st - lead())) break;
+            }
+            if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; return S_OK; }   /* 50 ms past its end */
+        }
+        rendering_ = true;
+    }
+    render(s);
+    {
+        tt::ScopedLock l(lock_);
+        rendering_ = false;
+        if (!flushing_ && state_ != State_Stopped) {
+            if (!ready_) ready_ = true;
+            last_end_ = en > last_end_ ? en : last_end_;
         }
         cond_broadcast();
     }
-    if (!paused_noblock) {
-        for (;;) {
-            while (state_ == State_Paused && !flushing_) {
-                /* paused from running while this sample waits for its time: the held sample completes the pause
-                 * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
-                 * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
-                if (!ready_) { ready_ = true; cond_broadcast(); }
-                cond_wait();
-            }
-            if (state_ == State_Stopped || flushing_) { hr = S_OK; goto out; }
-            if (wait_until(st - lead())) break;
-        }
-        if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; goto out; }   /* 50 ms past its end */
-    }
-    rendering_ = true;
-    pthread_mutex_unlock(&lock_);
-    render(s);
-    pthread_mutex_lock(&lock_);
-    rendering_ = false;
-    if (!flushing_ && state_ != State_Stopped) {
-        if (!ready_) ready_ = true;
-        last_end_ = en > last_end_ ? en : last_end_;
-    }
-    cond_broadcast();
-out:
-    pthread_mutex_unlock(&lock_);
-    return hr;
+    return S_OK;
 }
 HRESULT Renderer::end_of_stream(InputPin *)
 {

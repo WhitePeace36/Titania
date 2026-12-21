@@ -462,12 +462,8 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             std::u16string f = owner->cur_file_;
             pthread_mutex_unlock(&owner->lock_);
             if (f.empty()) { *ppszFileName = nullptr; return S_FALSE; }
-            size_t nb = (f.size() + 1) * sizeof(WCHAR);
-            WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(nb);
-            if (!r) return E_OUTOFMEMORY;
-            memcpy(r, f.c_str(), nb);
-            *ppszFileName = r;
-            return S_OK;
+            *ppszFileName = tt_co_wcsdup_alloc((const WCHAR *)f.c_str());
+            return *ppszFileName ? S_OK : E_OUTOFMEMORY;
         }
     } persist_;
 
@@ -723,12 +719,8 @@ public:
         std::u16string u = url_;
         pthread_mutex_unlock(&lock_);
         if (u.empty()) return S_FALSE;
-        size_t nb = (u.size() + 1) * sizeof(WCHAR);
-        WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(nb);
-        if (!r) return E_OUTOFMEMORY;
-        memcpy(r, u.c_str(), nb);
-        *ppszURL = r;
-        return S_OK;
+        *ppszURL = tt_co_wcsdup_alloc((const WCHAR *)u.c_str());
+        return *ppszURL ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI InvokeCommand(URLINVOKECOMMANDINFOW_ *purlici) override
     {

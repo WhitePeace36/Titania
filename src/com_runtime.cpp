@@ -1553,27 +1553,17 @@ static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::
 /* ------------------------------------------------------------------ bind contexts */
 
 namespace {
-WCHAR *co_wcsdup_rt(const WCHAR *s)
-{
-    size_t len = tt_wcslen(s);
-    if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
-    size_t n = (len + 1) * sizeof(WCHAR);
-    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(n);
-    if (r) memcpy(r, s, n);
-    return r;
-}
-
 class StringEnum final : public tt::Com<StringEnum, IEnumString> {
     std::vector<WCHAR *> items_; size_t pos_ = 0;
 public:
-    StringEnum(const std::vector<WCHAR *> &v, size_t pos) : pos_(pos) { for (WCHAR *s : v) items_.push_back(co_wcsdup_rt(s)); }
+    StringEnum(const std::vector<WCHAR *> &v, size_t pos) : pos_(pos) { for (WCHAR *s : v) items_.push_back(tt_co_wcsdup_alloc(s)); }
     ~StringEnum() { for (WCHAR *s : items_) tt_CoTaskMemFree(s); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumString }); }
     HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         ULONG k = 0;
-        while (k < n && pos_ < items_.size()) out[k++] = co_wcsdup_rt(items_[pos_++]);
+        while (k < n && pos_ < items_.size()) out[k++] = tt_co_wcsdup_alloc(items_[pos_++]);
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }

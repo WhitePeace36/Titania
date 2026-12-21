@@ -9,6 +9,7 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#include "util/com_alloc.h"
 #include "util/dib.h"
 #include "util/endian.h"
 #include "nls.h"
@@ -104,7 +105,7 @@ public:
             memset(&pp[i], 0, sizeof pp[i]);
             pp[i].dwType = 1;   /* PROPBAG2_TYPE_DATA */
             pp[i].vt = p.vt;
-            pp[i].pstrName = tt_co_wcsdup((const WCHAR *)p.name.c_str());
+            pp[i].pstrName = tt_co_wcsdup_alloc((const WCHAR *)p.name.c_str());
         }
         *got = n;
         return S_OK;

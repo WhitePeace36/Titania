@@ -1902,7 +1902,7 @@ public:
     {
         std::vector<AllocBox *> old_allocs;
         {
-            tt::ScopedLock l(core_.lock);
+            tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
             for (auto &s : core_.streams) {
                 if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
@@ -1915,7 +1915,7 @@ public:
     }
     HRESULT WINAPI SetRange(QWORD start, LONGLONG duration) override
     {
-        tt::ScopedLock l(core_.lock);
+        tt::UnwindLock l(core_.lock);
         if (!core_.is_open()) return NS_E_INVALID_REQUEST;
         if ((LONGLONG)start < 0) return E_INVALIDARG;
         return core_.seek((LONGLONG)start, duration);
@@ -1923,7 +1923,7 @@ public:
     HRESULT WINAPI SetRangeByFrameEx(WORD stream, QWORD frame, LONGLONG frames, QWORD *start) override
     {
         if (start && !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
-        tt::ScopedLock l(core_.lock);
+        tt::UnwindLock l(core_.lock);
         if (!core_.is_open()) return NS_E_INVALID_REQUEST;
         WmStream *s = core_.by_number(stream);
         /* frames count from 1 at the stream's first timestamp; times come from the frame rate */
@@ -1951,7 +1951,7 @@ public:
         OutFmt f = {};
         AllocBox *app_box = nullptr;
         {
-            tt::ScopedLock l(core_.lock);
+            tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
             WmStream *want = nullptr;
             if (stream) {
@@ -2260,7 +2260,7 @@ struct AsyncState {
             bool here = op.pos == (LONGLONG)WM_START_CURRENTPOSITION;
             if (!here) drop_pending();
             auto do_seek = [&]() {
-                tt::ScopedLock c(core.lock);
+                tt::UnwindLock c(core.lock);
                 if (!here) { core.seek(op.pos, op.dur); start_pos = op.pos; }
                 else {
                     start_pos = pending.smp ? std::min(pending.ts, core.position()) : core.position();
@@ -2353,7 +2353,7 @@ struct AsyncState {
                     pthread_mutex_unlock(&lock);
                     RawSample r;
                     HRESULT hr = E_FAIL;
-                    auto do_read = [&]() { tt::ScopedLock c(core.lock); hr = core.read(nullptr, &r); };
+                    auto do_read = [&]() { tt::UnwindLock c(core.lock); hr = core.read(nullptr, &r); };
                     if (!io_worker.call(do_read)) do_read();
                     if (hr < 0) {
                         status(WMT_END_OF_STREAMING, ctx);
@@ -2409,7 +2409,7 @@ struct AsyncState {
         stop_out_workers();
         if (c2) c2->Release();
         c1->Release();
-        auto do_close = [&]() { tt::ScopedLock c(core.lock); core.close(); };
+        auto do_close = [&]() { tt::UnwindLock c(core.lock); core.close(); };
         if (!io_worker.call(do_close)) do_close();
         io_worker.stop();
         pthread_mutex_lock(&lock);
@@ -2661,7 +2661,7 @@ public:
             }
             if (cba) cba->Release();
             cb->Release();
-            auto do_close = [&]() { tt::ScopedLock c(st_->core.lock); st_->core.close(); };
+            auto do_close = [&]() { tt::UnwindLock c(st_->core.lock); st_->core.close(); };
             if (!st_->io_worker.call(do_close)) do_close();
             st_->io_worker.stop();
             {
@@ -2806,7 +2806,7 @@ public:
     {
         std::vector<AllocBox *> old_allocs;
         {
-            tt::ScopedLock l(core_.lock);
+            tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
             for (auto &s : core_.streams) {
                 if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }

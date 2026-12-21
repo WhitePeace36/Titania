@@ -2,14 +2,15 @@
  * Wave 1424 regression test:
  *   1. Shifting/header-tagging IMallocSpy (+16 bytes, magic header check, exact alloc/free parity)
  *      across PropVariantCopy/Clear, WIC IWICMetadataQueryWriter/Reader (VT_VECTOR|VT_FILETIME,
- *      VT_VECTOR|VT_VARIANT, VT_LPWSTR, IEnumString), ProgIDFromCLSID, SHStrDupW,
- *      NdrOleAllocate/NdrOleFree, IStorage/IStream::Stat & IEnumSTATSTG, CreateFileMoniker &
- *      GetDisplayName & BindCtx::EnumObjectParam, IStream_ReadStr, FindMimeFromData &
- *      CopyBindInfo/ReleaseBindInfo, DirectShow IAMFilterData CreateFilterData/ParseFilterData &
- *      AsyncReader GetCurFile.
+ *      VT_VECTOR|VT_VARIANT, VT_LPWSTR, IEnumString) & IPropertyBag2::GetPropertyInfo,
+ *      ProgIDFromCLSID, SHStrDupW, NdrOleAllocate/NdrOleFree, IStorage/IStream::Stat &
+ *      IEnumSTATSTG, CreateFileMoniker/CreateGenericComposite & GetDisplayName, IStream_ReadStr,
+ *      FindMimeFromData & CopyBindInfo/ReleaseBindInfo (including static non-heap literals),
+ *      DirectShow IAMFilterData CreateFilterData/ParseFilterData.
  *   2. SEH unwind out of guest callbacks under recursive mutexes (ole32_storage ILockBytes,
- *      ole32_propset IStream, winmm_driver DriverProc) verifying cross-thread lock acquisition
- *      completes without deadlocking.
+ *      ole32_propset IStream, winmm_driver DriverProc, dshow_base InputPin::ReceiveConnection &
+ *      Renderer::receive, wmvcore WmCore::lock on OpenStream & SetRange) verifying cross-thread
+ *      lock acquisition completes without deadlocking.
  */
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +21,8 @@
 #include <shlwapi.h>
 #include <urlmon.h>
 #include <mmsystem.h>
+#include <strmif.h>
+#include <vfwmsgs.h>
 #include <wincodec.h>
 #include <initguid.h>
 #include <wincodecsdk.h>
@@ -344,6 +347,39 @@ static void test_wic_metadata_spy(void)
 
     IWICMetadataQueryWriter_Release(qw);
     spy_expect("WIC MetadataQueryWriter/Reader", 10);
+
+    /* 5) WIC encoder IPropertyBag2::GetPropertyInfo (exercises wic_codecs tt_co_wcsdup_alloc) */
+    IWICBitmapEncoder *enc = NULL;
+    hr = IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatJpeg, NULL, &enc);
+    CHECK(hr == S_OK && enc != NULL, "WIC CreateEncoder(JPEG) hr=%#lx", (unsigned long)hr);
+    if (enc) {
+        IStream *ms = SHCreateMemStream(NULL, 0);
+        if (ms) {
+            hr = IWICBitmapEncoder_Initialize(enc, ms, WICBitmapEncoderNoCache);
+            CHECK(hr == S_OK, "WIC Encoder Initialize hr=%#lx", (unsigned long)hr);
+            IWICBitmapFrameEncode *frame = NULL;
+            IPropertyBag2 *bag = NULL;
+            hr = IWICBitmapEncoder_CreateNewFrame(enc, &frame, &bag);
+            CHECK(hr == S_OK && frame && bag, "WIC CreateNewFrame hr=%#lx", (unsigned long)hr);
+            if (bag) {
+                ULONG cnt = 0;
+                if (IPropertyBag2_CountProperties(bag, &cnt) == S_OK && cnt > 0) {
+                    spy_reset();
+                    PROPBAG2 pb;
+                    ULONG got = 0;
+                    memset(&pb, 0, sizeof pb);
+                    hr = IPropertyBag2_GetPropertyInfo(bag, 0, 1, &pb, &got);
+                    CHECK(hr == S_OK && got == 1 && pb.pstrName != NULL, "WIC PropBag GetPropertyInfo hr=%#lx", (unsigned long)hr);
+                    if (pb.pstrName) CoTaskMemFree(pb.pstrName);
+                    spy_expect("WIC IPropertyBag2::GetPropertyInfo", 1);
+                }
+                IPropertyBag2_Release(bag);
+            }
+            if (frame) IWICBitmapFrameEncode_Release(frame);
+            IStream_Release(ms);
+        }
+        IWICBitmapEncoder_Release(enc);
+    }
     IWICImagingFactory_Release(fac);
 }
 
@@ -559,6 +595,21 @@ static void test_com_ole_rpc_shell_urlmon_dshow_spy(void)
             pRelBI(&bi_dst);
             pRelBI(&bi_src);
             spy_expect("urlmon FindMimeFromData/CopyBindInfo/ReleaseBindInfo", 5);
+
+            /* ReleaseBindInfo with static (non-heap) string literals under active shifting IMallocSpy:
+             * must NOT crash, corrupt heap, or invoke IMallocSpy free on static pointers. */
+            spy_reset();
+            BINDINFO bi_lit;
+            memset(&bi_lit, 0, sizeof bi_lit);
+            bi_lit.cbSize = sizeof(bi_lit);
+            bi_lit.szExtraInfo = (LPWSTR)L"static-extra-literal";
+            bi_lit.szCustomVerb = (LPWSTR)L"STATICVERB";
+            pRelBI(&bi_lit);
+            CHECK(bi_lit.szExtraInfo == NULL && bi_lit.szCustomVerb == NULL && bi_lit.cbSize == sizeof(bi_lit),
+                  "ReleaseBindInfo(static literals) cleared fields");
+            CHECK(g_spy_bad_hdr == 0 && g_spy_unspied_frees == 0 && g_spy_allocs == 0 && g_spy_frees == 0,
+                  "ReleaseBindInfo(static literals) spy clean (bad=%ld unspied=%ld a=%ld f=%ld)",
+                  (long)g_spy_bad_hdr, (long)g_spy_unspied_frees, (long)g_spy_allocs, (long)g_spy_frees);
         }
     }
 
@@ -871,6 +922,454 @@ static void test_winmm_driver_seh_unwind(void)
     }
 }
 
+/* --- 4d. dshow_base: InputPin::ReceiveConnection & Renderer::receive SEH unwind --- */
+static const CLSID CLSID_NullRenderer_t = { 0xc1f400a4, 0x3f08, 0x11d3, { 0x9f, 0x0b, 0x00, 0x60, 0x08, 0x03, 0x9e, 0x37 } };
+
+typedef struct {
+    IPin iface;
+    LONG refs;
+    volatile LONG arm_fault;
+} FaultPin;
+
+static HRESULT WINAPI fpin_qi(IPin *T, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IPin)) {
+        InterlockedIncrement(&((FaultPin *)T)->refs); *o = T; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI fpin_addref(IPin *T) { return InterlockedIncrement(&((FaultPin *)T)->refs); }
+static ULONG WINAPI fpin_release(IPin *T)
+{
+    FaultPin *s = (FaultPin *)T;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (!r) free(s);
+    return (ULONG)r;
+}
+static HRESULT WINAPI fpin_connect(IPin *T, IPin *p, const AM_MEDIA_TYPE *m) { (void)T; (void)p; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI fpin_recv_conn(IPin *T, IPin *p, const AM_MEDIA_TYPE *m) { (void)T; (void)p; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI fpin_disconnect(IPin *T) { (void)T; return S_OK; }
+static HRESULT WINAPI fpin_conn_to(IPin *T, IPin **p) { (void)T; if (p) *p = NULL; return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI fpin_conn_mt(IPin *T, AM_MEDIA_TYPE *m) { (void)T; (void)m; return VFW_E_NOT_CONNECTED; }
+static HRESULT WINAPI fpin_qinfo(IPin *T, PIN_INFO *pi)
+{
+    (void)T;
+    memset(pi, 0, sizeof *pi);
+    pi->dir = PINDIR_OUTPUT;
+    return S_OK;
+}
+static HRESULT WINAPI fpin_qdir(IPin *T, PIN_DIRECTION *d)
+{
+    FaultPin *s = (FaultPin *)T;
+    if (InterlockedCompareExchange(&s->arm_fault, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    *d = PINDIR_OUTPUT;
+    return S_OK;
+}
+static HRESULT WINAPI fpin_qid(IPin *T, LPWSTR *id) { (void)T; *id = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fpin_qacc(IPin *T, const AM_MEDIA_TYPE *m) { (void)T; (void)m; return S_OK; }
+static HRESULT WINAPI fpin_enum_mt(IPin *T, IEnumMediaTypes **e) { (void)T; *e = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fpin_qic(IPin *T, IPin **p, ULONG *n) { (void)T; (void)p; if (n) *n = 0; return E_NOTIMPL; }
+static HRESULT WINAPI fpin_eos(IPin *T) { (void)T; return S_OK; }
+static HRESULT WINAPI fpin_bflush(IPin *T) { (void)T; return S_OK; }
+static HRESULT WINAPI fpin_eflush(IPin *T) { (void)T; return S_OK; }
+static HRESULT WINAPI fpin_newseg(IPin *T, REFERENCE_TIME s, REFERENCE_TIME e, double r) { (void)T; (void)s; (void)e; (void)r; return S_OK; }
+
+static IPinVtbl g_fpin_vtbl = {
+    fpin_qi, fpin_addref, fpin_release,
+    fpin_connect, fpin_recv_conn, fpin_disconnect, fpin_conn_to, fpin_conn_mt,
+    fpin_qinfo, fpin_qdir, fpin_qid, fpin_qacc, fpin_enum_mt, fpin_qic,
+    fpin_eos, fpin_bflush, fpin_eflush, fpin_newseg
+};
+
+typedef struct {
+    IReferenceClock iface;
+    LONG refs;
+    volatile LONG arm_fault;
+} FaultClock;
+
+static HRESULT WINAPI fclk_qi(IReferenceClock *T, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IReferenceClock)) {
+        InterlockedIncrement(&((FaultClock *)T)->refs); *o = T; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI fclk_addref(IReferenceClock *T) { return InterlockedIncrement(&((FaultClock *)T)->refs); }
+static ULONG WINAPI fclk_release(IReferenceClock *T)
+{
+    FaultClock *s = (FaultClock *)T;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (!r) free(s);
+    return (ULONG)r;
+}
+static HRESULT WINAPI fclk_gettime(IReferenceClock *T, REFERENCE_TIME *t)
+{
+    FaultClock *s = (FaultClock *)T;
+    if (InterlockedCompareExchange(&s->arm_fault, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    *t = 0;
+    return S_OK;
+}
+static HRESULT WINAPI fclk_adv_t(IReferenceClock *T, REFERENCE_TIME b, REFERENCE_TIME o, HEVENT e, DWORD_PTR *c) { (void)T; (void)b; (void)o; (void)e; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI fclk_adv_p(IReferenceClock *T, REFERENCE_TIME s, REFERENCE_TIME p, HSEMAPHORE m, DWORD_PTR *c) { (void)T; (void)s; (void)p; (void)m; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI fclk_unadv(IReferenceClock *T, DWORD_PTR c) { (void)T; (void)c; return S_OK; }
+
+static IReferenceClockVtbl g_fclk_vtbl = {
+    fclk_qi, fclk_addref, fclk_release, fclk_gettime, fclk_adv_t, fclk_adv_p, fclk_unadv
+};
+
+typedef struct {
+    IMediaSample iface;
+    LONG refs;
+    BYTE buf[16];
+} DummySample;
+
+static HRESULT WINAPI dsmp_qi(IMediaSample *T, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMediaSample)) {
+        InterlockedIncrement(&((DummySample *)T)->refs); *o = T; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI dsmp_addref(IMediaSample *T) { return InterlockedIncrement(&((DummySample *)T)->refs); }
+static ULONG WINAPI dsmp_release(IMediaSample *T)
+{
+    DummySample *s = (DummySample *)T;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (!r) free(s);
+    return (ULONG)r;
+}
+static HRESULT WINAPI dsmp_getptr(IMediaSample *T, BYTE **p) { *p = ((DummySample *)T)->buf; return S_OK; }
+static LONG    WINAPI dsmp_getsize(IMediaSample *T) { (void)T; return 16; }
+static HRESULT WINAPI dsmp_gettime(IMediaSample *T, REFERENCE_TIME *s, REFERENCE_TIME *e) { (void)T; *s = 1000000; *e = 2000000; return S_OK; }
+static HRESULT WINAPI dsmp_settime(IMediaSample *T, REFERENCE_TIME *s, REFERENCE_TIME *e) { (void)T; (void)s; (void)e; return S_OK; }
+static HRESULT WINAPI dsmp_issync(IMediaSample *T) { (void)T; return S_OK; }
+static HRESULT WINAPI dsmp_setsync(IMediaSample *T, BOOL v) { (void)T; (void)v; return S_OK; }
+static HRESULT WINAPI dsmp_ispre(IMediaSample *T) { (void)T; return S_FALSE; }
+static HRESULT WINAPI dsmp_setpre(IMediaSample *T, BOOL v) { (void)T; (void)v; return S_OK; }
+static LONG    WINAPI dsmp_getact(IMediaSample *T) { (void)T; return 16; }
+static HRESULT WINAPI dsmp_setact(IMediaSample *T, LONG n) { (void)T; (void)n; return S_OK; }
+static HRESULT WINAPI dsmp_getmt(IMediaSample *T, AM_MEDIA_TYPE **m) { (void)T; *m = NULL; return S_FALSE; }
+static HRESULT WINAPI dsmp_setmt(IMediaSample *T, AM_MEDIA_TYPE *m) { (void)T; (void)m; return S_OK; }
+static HRESULT WINAPI dsmp_isdisc(IMediaSample *T) { (void)T; return S_FALSE; }
+static HRESULT WINAPI dsmp_setdisc(IMediaSample *T, BOOL v) { (void)T; (void)v; return S_OK; }
+static HRESULT WINAPI dsmp_getmtime(IMediaSample *T, LONGLONG *s, LONGLONG *e) { (void)T; (void)s; (void)e; return VFW_E_MEDIA_TIME_NOT_SET; }
+static HRESULT WINAPI dsmp_setmtime(IMediaSample *T, LONGLONG *s, LONGLONG *e) { (void)T; (void)s; (void)e; return S_OK; }
+
+static IMediaSampleVtbl g_dsmp_vtbl = {
+    dsmp_qi, dsmp_addref, dsmp_release,
+    dsmp_getptr, dsmp_getsize, dsmp_gettime, dsmp_settime,
+    dsmp_issync, dsmp_setsync, dsmp_ispre, dsmp_setpre,
+    dsmp_getact, dsmp_setact, dsmp_getmt, dsmp_setmt,
+    dsmp_isdisc, dsmp_setdisc, dsmp_getmtime, dsmp_setmtime
+};
+
+static DWORD WINAPI dshow_getstate_worker(void *arg)
+{
+    IBaseFilter *flt = (IBaseFilter *)arg;
+    FILTER_STATE st = State_Stopped;
+    HRESULT hr = IBaseFilter_GetState(flt, 100, &st);
+    return (hr >= 0) ? 0 : 1;
+}
+
+static void test_dshow_base_seh_unwind(void)
+{
+    IBaseFilter *flt = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_NullRenderer_t, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IBaseFilter, (void **)&flt);
+    CHECK(hr == S_OK && flt != NULL, "CoCreateInstance NullRenderer hr=%#lx", (unsigned long)hr);
+    if (!flt) return;
+
+    IEnumPins *ep = NULL;
+    IPin *in_pin = NULL;
+    CHECK(IBaseFilter_EnumPins(flt, &ep) == S_OK && ep, "NullRenderer EnumPins");
+    if (ep) {
+        ULONG got = 0;
+        CHECK(IEnumPins_Next(ep, 1, &in_pin, &got) == S_OK && got == 1 && in_pin, "NullRenderer EnumPins Next");
+        IEnumPins_Release(ep);
+    }
+    if (!in_pin) { IBaseFilter_Release(flt); return; }
+
+    FaultPin *fp = (FaultPin *)calloc(1, sizeof(*fp));
+    fp->iface.lpVtbl = &g_fpin_vtbl;
+    fp->refs = 1;
+
+    AM_MEDIA_TYPE mt;
+    memset(&mt, 0, sizeof mt);
+    mt.majortype = MEDIATYPE_Video_t;
+    mt.subtype = MEDIASUBTYPE_RGB24_t;
+
+    /* 1) InputPin::ReceiveConnection SEH unwind under BaseFilter::lock_ */
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    fp->arm_fault = 1;
+    if (setjmp(g_seh_jmp) == 0) {
+        IPin_ReceiveConnection(in_pin, &fp->iface, &mt);
+    }
+    g_seh_tid = 0;
+    CHECK(g_seh_caught == 1, "dshow_base InputPin::ReceiveConnection SEH unwind caught=%ld", (long)g_seh_caught);
+
+    HANDLE th = CreateThread(NULL, 0, dshow_getstate_worker, flt, 0, NULL);
+    CHECK(th != NULL, "CreateThread dshow_getstate_worker (ReceiveConnection)");
+    if (th) {
+        DWORD w = WaitForSingleObject(th, 5000);
+        DWORD ec = 99;
+        if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+        CHECK(w == WAIT_OBJECT_0 && ec == 0,
+              "dshow_base cross-thread GetState after ReceiveConnection SEH unwind wait=%lu ec=%lu",
+              (unsigned long)w, (unsigned long)ec);
+        CloseHandle(th);
+    }
+
+    /* 2) Renderer::receive SEH unwind under BaseFilter::lock_ (clock_->GetTime faults in wait_until) */
+    hr = IPin_ReceiveConnection(in_pin, &fp->iface, &mt);
+    CHECK(hr == S_OK, "NullRenderer ReceiveConnection unarmed hr=%#lx", (unsigned long)hr);
+    IMemInputPin *mip = NULL;
+    hr = IPin_QueryInterface(in_pin, &IID_IMemInputPin, (void **)&mip);
+    CHECK(hr == S_OK && mip, "NullRenderer QI IMemInputPin hr=%#lx", (unsigned long)hr);
+    if (mip) {
+        FaultClock *fc = (FaultClock *)calloc(1, sizeof(*fc));
+        fc->iface.lpVtbl = &g_fclk_vtbl;
+        fc->refs = 1;
+        DummySample *ds = (DummySample *)calloc(1, sizeof(*ds));
+        ds->iface.lpVtbl = &g_dsmp_vtbl;
+        ds->refs = 1;
+
+        CHECK(IBaseFilter_SetSyncSource(flt, &fc->iface) == S_OK, "NullRenderer SetSyncSource");
+        CHECK(IBaseFilter_Run(flt, 0) >= 0, "NullRenderer Run");
+
+        g_seh_caught = 0;
+        g_seh_tid = GetCurrentThreadId();
+        fc->arm_fault = 1;
+        if (setjmp(g_seh_jmp) == 0) {
+            IMemInputPin_Receive(mip, &ds->iface);
+        }
+        g_seh_tid = 0;
+        CHECK(g_seh_caught == 1, "dshow_base Renderer::receive SEH unwind caught=%ld", (long)g_seh_caught);
+
+        HANDLE th2 = CreateThread(NULL, 0, dshow_getstate_worker, flt, 0, NULL);
+        CHECK(th2 != NULL, "CreateThread dshow_getstate_worker (Renderer::receive)");
+        if (th2) {
+            DWORD w = WaitForSingleObject(th2, 5000);
+            DWORD ec = 99;
+            if (w == WAIT_OBJECT_0) GetExitCodeThread(th2, &ec);
+            CHECK(w == WAIT_OBJECT_0 && ec == 0,
+                  "dshow_base cross-thread GetState after Renderer::receive SEH unwind wait=%lu ec=%lu",
+                  (unsigned long)w, (unsigned long)ec);
+            CloseHandle(th2);
+        }
+
+        IBaseFilter_Stop(flt);
+        IBaseFilter_SetSyncSource(flt, NULL);
+        IMediaSample_Release(&ds->iface);
+        IReferenceClock_Release(&fc->iface);
+        IMemInputPin_Release(mip);
+    }
+
+    IPin_Disconnect(in_pin);
+    IPin_Release(&fp->iface);
+    IPin_Release(in_pin);
+    IBaseFilter_Release(flt);
+}
+
+/* --- 4e. wmvcore: WmCore::lock SEH unwind on guest IStream fault --- */
+typedef struct IWMSyncReader_t IWMSyncReader_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IWMSyncReader_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IWMSyncReader_t *);
+    ULONG   (WINAPI *Release)(IWMSyncReader_t *);
+    HRESULT (WINAPI *Open)(IWMSyncReader_t *, const WCHAR *);
+    HRESULT (WINAPI *Close)(IWMSyncReader_t *);
+    HRESULT (WINAPI *SetRange)(IWMSyncReader_t *, ULONGLONG, LONGLONG);
+    HRESULT (WINAPI *SetRangeByFrame)(IWMSyncReader_t *, WORD, ULONGLONG, LONGLONG);
+    HRESULT (WINAPI *GetNextSample)(IWMSyncReader_t *, WORD, void **, ULONGLONG *, ULONGLONG *, DWORD *, DWORD *, WORD *);
+    HRESULT (WINAPI *SetStreamsSelected)(IWMSyncReader_t *, WORD, WORD *, int *);
+    HRESULT (WINAPI *GetStreamSelected)(IWMSyncReader_t *, WORD, int *);
+    HRESULT (WINAPI *SetReadStreamSamples)(IWMSyncReader_t *, WORD, BOOL);
+    HRESULT (WINAPI *GetReadStreamSamples)(IWMSyncReader_t *, WORD, BOOL *);
+    HRESULT (WINAPI *GetOutputSetting)(IWMSyncReader_t *, DWORD, const WCHAR *, int *, BYTE *, WORD *);
+    HRESULT (WINAPI *SetOutputSetting)(IWMSyncReader_t *, DWORD, const WCHAR *, int, const BYTE *, WORD);
+    HRESULT (WINAPI *GetOutputCount)(IWMSyncReader_t *, DWORD *);
+    HRESULT (WINAPI *GetOutputProps)(IWMSyncReader_t *, DWORD, void **);
+    HRESULT (WINAPI *SetOutputProps)(IWMSyncReader_t *, DWORD, void *);
+    HRESULT (WINAPI *GetOutputFormatCount)(IWMSyncReader_t *, DWORD, DWORD *);
+    HRESULT (WINAPI *GetOutputFormat)(IWMSyncReader_t *, DWORD, DWORD, void **);
+    HRESULT (WINAPI *GetOutputNumberForStream)(IWMSyncReader_t *, WORD, DWORD *);
+    HRESULT (WINAPI *GetStreamNumberForOutput)(IWMSyncReader_t *, DWORD, WORD *);
+    HRESULT (WINAPI *GetMaxOutputSampleSize)(IWMSyncReader_t *, DWORD, DWORD *);
+    HRESULT (WINAPI *GetMaxStreamSampleSize)(IWMSyncReader_t *, WORD, DWORD *);
+    HRESULT (WINAPI *OpenStream)(IWMSyncReader_t *, IStream *);
+} IWMSyncReaderVtbl_t;
+struct IWMSyncReader_t { IWMSyncReaderVtbl_t *lpVtbl; };
+
+typedef HRESULT (WINAPI *pfn_WMCreateSyncReader)(IUnknown *, DWORD, IWMSyncReader_t **);
+
+typedef struct {
+    IStream iface;
+    LONG refs;
+    IStream *inner;
+    volatile LONG arm_read_seek;
+} WmFaultStream;
+
+static HRESULT WINAPI wmfs_qi(IStream *T, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_ISequentialStream) || IsEqualIID(r, &IID_IStream)) {
+        InterlockedIncrement(&((WmFaultStream *)T)->refs); *o = T; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI wmfs_addref(IStream *T) { return InterlockedIncrement(&((WmFaultStream *)T)->refs); }
+static ULONG WINAPI wmfs_release(IStream *T)
+{
+    WmFaultStream *s = (WmFaultStream *)T;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (!r) { if (s->inner) IStream_Release(s->inner); free(s); }
+    return (ULONG)r;
+}
+static HRESULT WINAPI wmfs_read(IStream *T, void *pv, ULONG cb, ULONG *rd)
+{
+    WmFaultStream *s = (WmFaultStream *)T;
+    if (InterlockedCompareExchange(&s->arm_read_seek, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return IStream_Read(s->inner, pv, cb, rd);
+}
+static HRESULT WINAPI wmfs_write(IStream *T, const void *pv, ULONG cb, ULONG *wr) { return IStream_Write(((WmFaultStream *)T)->inner, pv, cb, wr); }
+static HRESULT WINAPI wmfs_seek(IStream *T, LARGE_INTEGER m, DWORD o, ULARGE_INTEGER *np)
+{
+    WmFaultStream *s = (WmFaultStream *)T;
+    if (InterlockedCompareExchange(&s->arm_read_seek, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return IStream_Seek(s->inner, m, o, np);
+}
+static HRESULT WINAPI wmfs_setsize(IStream *T, ULARGE_INTEGER n) { return IStream_SetSize(((WmFaultStream *)T)->inner, n); }
+static HRESULT WINAPI wmfs_copyto(IStream *T, IStream *d, ULARGE_INTEGER cb, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { return IStream_CopyTo(((WmFaultStream *)T)->inner, d, cb, r, w); }
+static HRESULT WINAPI wmfs_commit(IStream *T, DWORD f) { return IStream_Commit(((WmFaultStream *)T)->inner, f); }
+static HRESULT WINAPI wmfs_revert(IStream *T) { return IStream_Revert(((WmFaultStream *)T)->inner); }
+static HRESULT WINAPI wmfs_lock(IStream *T, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { return IStream_LockRegion(((WmFaultStream *)T)->inner, o, c, t); }
+static HRESULT WINAPI wmfs_unlock(IStream *T, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { return IStream_UnlockRegion(((WmFaultStream *)T)->inner, o, c, t); }
+static HRESULT WINAPI wmfs_stat(IStream *T, STATSTG *st, DWORD f)
+{
+    WmFaultStream *s = (WmFaultStream *)T;
+    if (InterlockedCompareExchange(&s->arm_read_seek, 0, 1) == 1)
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return IStream_Stat(s->inner, st, f);
+}
+static HRESULT WINAPI wmfs_clone(IStream *T, IStream **o) { return IStream_Clone(((WmFaultStream *)T)->inner, o); }
+
+static IStreamVtbl g_wmfs_vtbl = {
+    wmfs_qi, wmfs_addref, wmfs_release,
+    wmfs_read, wmfs_write, wmfs_seek, wmfs_setsize, wmfs_copyto,
+    wmfs_commit, wmfs_revert, wmfs_lock, wmfs_unlock, wmfs_stat, wmfs_clone
+};
+
+static DWORD WINAPI wmv_worker(void *arg)
+{
+    IWMSyncReader_t *r = (IWMSyncReader_t *)arg;
+    DWORD cnt = 0;
+    /* GetOutputCount acquires core_.lock regardless of open/closed state */
+    r->lpVtbl->GetOutputCount(r, &cnt);
+    return 0;
+}
+
+static void test_wmvcore_seh_unwind(void)
+{
+    HMODULE wmv = LoadLibraryW(L"wmvcore.dll");
+    CHECK(wmv != NULL, "LoadLibrary wmvcore.dll");
+    if (!wmv) return;
+    pfn_WMCreateSyncReader pCreate = (pfn_WMCreateSyncReader)GetProcAddress(wmv, "WMCreateSyncReader");
+    CHECK(pCreate != NULL, "wmvcore!WMCreateSyncReader export");
+    if (!pCreate) return;
+
+    /* Build a minimal 8 kHz 16-bit mono PCM WAV (>64 KiB so seeking passes FFmpeg's 32 KiB AVIO buffer) */
+    const uint32_t data_sz = 131072;
+    const uint32_t wav_sz = 44 + data_sz;
+    BYTE *wav = (BYTE *)calloc(1, wav_sz);
+    CHECK(wav != NULL, "calloc WAV");
+    if (!wav) return;
+    uint32_t riff_sz = wav_sz - 8;
+    uint32_t fmt_sz = 16, sample_rate = 8000, byte_rate = 16000;
+    uint16_t audio_fmt = 1, channels = 1, block_align = 2, bits = 16;
+    memcpy(wav + 0, "RIFF", 4); memcpy(wav + 4, &riff_sz, 4); memcpy(wav + 8, "WAVE", 4);
+    memcpy(wav + 12, "fmt ", 4); memcpy(wav + 16, &fmt_sz, 4);
+    memcpy(wav + 20, &audio_fmt, 2); memcpy(wav + 22, &channels, 2);
+    memcpy(wav + 24, &sample_rate, 4); memcpy(wav + 28, &byte_rate, 4);
+    memcpy(wav + 32, &block_align, 2); memcpy(wav + 34, &bits, 2);
+    memcpy(wav + 36, "data", 4); memcpy(wav + 40, &data_sz, 4);
+
+    /* 1) OpenStream SEH unwind under WmCore::lock */
+    IWMSyncReader_t *r1 = NULL;
+    CHECK(pCreate(NULL, 0, &r1) == S_OK && r1, "WMCreateSyncReader (OpenStream)");
+    if (r1) {
+        IStream *ms = SHCreateMemStream(wav, wav_sz);
+        WmFaultStream *fs = (WmFaultStream *)calloc(1, sizeof(*fs));
+        fs->iface.lpVtbl = &g_wmfs_vtbl;
+        fs->refs = 1;
+        fs->inner = ms;
+
+        g_seh_caught = 0;
+        g_seh_tid = GetCurrentThreadId();
+        fs->arm_read_seek = 1;
+        if (setjmp(g_seh_jmp) == 0) {
+            r1->lpVtbl->OpenStream(r1, &fs->iface);
+        }
+        g_seh_tid = 0;
+        CHECK(g_seh_caught == 1, "wmvcore OpenStream SEH unwind caught=%ld", (long)g_seh_caught);
+
+        HANDLE th = CreateThread(NULL, 0, wmv_worker, r1, 0, NULL);
+        CHECK(th != NULL, "CreateThread wmv_worker (OpenStream)");
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            CHECK(w == WAIT_OBJECT_0, "wmvcore cross-thread GetOutputCount after OpenStream SEH unwind wait=%lu", (unsigned long)w);
+            CloseHandle(th);
+        }
+        IStream_Release(&fs->iface);
+        r1->lpVtbl->Release(r1);
+    }
+
+    /* 2) SetRange / GetNextSample SEH unwind under WmCore::lock after opening WAV stream */
+    IWMSyncReader_t *r2 = NULL;
+    CHECK(pCreate(NULL, 0, &r2) == S_OK && r2, "WMCreateSyncReader (SetRange)");
+    if (r2) {
+        IStream *ms = SHCreateMemStream(wav, wav_sz);
+        WmFaultStream *fs = (WmFaultStream *)calloc(1, sizeof(*fs));
+        fs->iface.lpVtbl = &g_wmfs_vtbl;
+        fs->refs = 1;
+        fs->inner = ms;
+
+        HRESULT ohr = r2->lpVtbl->OpenStream(r2, &fs->iface);
+        CHECK(ohr == S_OK, "wmvcore OpenStream(WAV) hr=%#lx", (unsigned long)ohr);
+        if (ohr == S_OK) {
+            g_seh_caught = 0;
+            g_seh_tid = GetCurrentThreadId();
+            fs->arm_read_seek = 1;
+            if (setjmp(g_seh_jmp) == 0) {
+                r2->lpVtbl->SetRange(r2, 60000000ull, 0);
+                void *smp = NULL;
+                ULONGLONG ts = 0, dur = 0;
+                DWORD fl = 0, out = 0;
+                WORD strm = 0;
+                r2->lpVtbl->GetNextSample(r2, 0, &smp, &ts, &dur, &fl, &out, &strm);
+                if (smp) ((IUnknown *)smp)->lpVtbl->Release((IUnknown *)smp);
+            }
+            g_seh_tid = 0;
+            CHECK(g_seh_caught == 1, "wmvcore SetRange/GetNextSample SEH unwind caught=%ld", (long)g_seh_caught);
+
+            HANDLE th = CreateThread(NULL, 0, wmv_worker, r2, 0, NULL);
+            CHECK(th != NULL, "CreateThread wmv_worker (SetRange)");
+            if (th) {
+                DWORD w = WaitForSingleObject(th, 5000);
+                CHECK(w == WAIT_OBJECT_0, "wmvcore cross-thread GetOutputCount after SetRange SEH unwind wait=%lu", (unsigned long)w);
+                CloseHandle(th);
+            }
+            r2->lpVtbl->Close(r2);
+        }
+        IStream_Release(&fs->iface);
+        r2->lpVtbl->Release(r2);
+    }
+    free(wav);
+}
+
 int main(void)
 {
     g_spy_tls = TlsAlloc();
@@ -892,6 +1391,8 @@ int main(void)
     test_storage_seh_unwind();
     test_propset_seh_unwind();
     test_winmm_driver_seh_unwind();
+    test_dshow_base_seh_unwind();
+    test_wmvcore_seh_unwind();
     RemoveVectoredExceptionHandler(vh);
 
     CoUninitialize();
