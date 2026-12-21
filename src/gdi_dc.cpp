@@ -621,8 +621,7 @@ static WINAPI TT_NOSP BOOL tt_GetDCOrgEx(HDC h, POINT *p)
         LONG oy = (LONG)__atomic_load_n(&s.vals[DC_FAST_ORG_Y], __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1, 1)) {
-            if (__builtin_expect(!tt_poke(&p->x, ox), 0)) return FALSE;
-            p->y = oy;
+            if (__builtin_expect(!tt_poke(&p->x, ox) || !tt_poke(&p->y, oy), 0)) return FALSE;
             return TRUE;
         }
     }

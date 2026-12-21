@@ -76,6 +76,41 @@ typedef struct {
     BYTE SynRetrans;
 } MY_TCP_INFO_v0;
 
+typedef struct {
+    SOCKET s;
+    volatile LONG stop;
+    volatile LONG polls;
+    volatile LONG bad_ct;
+    volatile LONG bad_ti;
+    volatile int worst_ct;
+    volatile ULONG64 worst_ti;
+} reuse_race_ctx;
+
+static DWORD WINAPI reuse_race_worker(LPVOID arg)
+{
+    reuse_race_ctx *c = (reuse_race_ctx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        int ct = -2, cl = sizeof ct;
+        if (getsockopt(c->s, SOL_SOCKET, 0x700C /* SO_CONNECT_TIME */, (char *)&ct, &cl) == 0) {
+            if (ct != -1 && (ct < 0 || ct >= 60)) {
+                c->worst_ct = ct;
+                InterlockedIncrement(&c->bad_ct);
+            }
+        }
+        MY_TCP_INFO_v0 ti;
+        memset(&ti, 0, sizeof ti);
+        DWORD ver = 0, got = 0;
+        if (WSAIoctl(c->s, 0xD8000027u /* SIO_TCP_INFO */, &ver, sizeof ver, &ti, sizeof ti, &got, NULL, NULL) == 0 && got == sizeof ti) {
+            if (ti.ConnectionTimeMs >= 60000ull) {
+                c->worst_ti = ti.ConnectionTimeMs;
+                InterlockedIncrement(&c->bad_ti);
+            }
+        }
+        InterlockedIncrement(&c->polls);
+    }
+    return 0;
+}
+
 static void test_ws2_connect_time(void)
 {
     SOCKET fresh = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -114,6 +149,79 @@ static void test_ws2_connect_time(void)
 
     closesocket(cs);
     closesocket(as);
+
+    /* Concurrent DisconnectEx(TF_REUSE_SOCKET) + ConnectEx vs SO_CONNECT_TIME / SIO_TCP_INFO race test:
+     * single atomic connected_at_ms must never jump to host uptime during socket reuse transitions. */
+    typedef BOOL (WINAPI *pfn_ConnectEx)(SOCKET, const struct sockaddr *, int, PVOID, DWORD, LPDWORD, LPOVERLAPPED);
+    typedef BOOL (WINAPI *pfn_DisconnectEx)(SOCKET, LPOVERLAPPED, DWORD, DWORD);
+    static const GUID g_connect_ex = { 0x25a207b9, 0xddf3, 0x4660, { 0x8e,0xe9,0x76,0xe5,0x8c,0x74,0x06,0x3e } };
+    static const GUID g_disconnect_ex = { 0x7fda2e11, 0x8630, 0x436f, { 0xa0,0x31,0xf5,0x36,0xa6,0xee,0xc1,0x57 } };
+
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in lsa;
+    memset(&lsa, 0, sizeof lsa);
+    lsa.sin_family = AF_INET;
+    lsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int lsl = sizeof lsa;
+    CHECK(ls != INVALID_SOCKET && bind(ls, (struct sockaddr *)&lsa, sizeof lsa) == 0 &&
+          listen(ls, 16) == 0 && getsockname(ls, (struct sockaddr *)&lsa, &lsl) == 0, "reuse listener");
+    SOCKET rs = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+    struct sockaddr_in bsa;
+    memset(&bsa, 0, sizeof bsa);
+    bsa.sin_family = AF_INET;
+    bsa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(rs != INVALID_SOCKET && bind(rs, (struct sockaddr *)&bsa, sizeof bsa) == 0, "reuse client bind");
+
+    pfn_ConnectEx fn_cex = NULL;
+    pfn_DisconnectEx fn_dex = NULL;
+    DWORD cb = 0;
+    CHECK(WSAIoctl(rs, SIO_GET_EXTENSION_FUNCTION_POINTER, (void *)&g_connect_ex, sizeof g_connect_ex,
+                   &fn_cex, sizeof fn_cex, &cb, NULL, NULL) == 0 && fn_cex != NULL, "load ConnectEx");
+    CHECK(WSAIoctl(rs, SIO_GET_EXTENSION_FUNCTION_POINTER, (void *)&g_disconnect_ex, sizeof g_disconnect_ex,
+                   &fn_dex, sizeof fn_dex, &cb, NULL, NULL) == 0 && fn_dex != NULL, "load DisconnectEx");
+
+    if (fn_cex && fn_dex) {
+        reuse_race_ctx rctx;
+        memset(&rctx, 0, sizeof rctx);
+        rctx.s = rs;
+        HANDLE th = CreateThread(NULL, 0, reuse_race_worker, &rctx, 0, NULL);
+        CHECK(th != NULL, "reuse_race_worker thread");
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        for (int i = 0; i < 40; i++) {
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof ov);
+            ov.hEvent = ev;
+            ResetEvent(ev);
+            DWORD sent = 0;
+            BOOL ok = fn_cex(rs, (struct sockaddr *)&lsa, sizeof lsa, NULL, 0, &sent, &ov);
+            if (!ok) {
+                DWORD e = WSAGetLastError();
+                CHECK(e == WSA_IO_PENDING, "ConnectEx iter %d err=%lu", i, (unsigned long)e);
+                if (e == WSA_IO_PENDING) {
+                    DWORD tr = 0, fl = 0;
+                    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 &&
+                          WSAGetOverlappedResult(rs, &ov, &tr, FALSE, &fl), "ConnectEx wait %d", i);
+                }
+            }
+            SOCKET acc = accept(ls, NULL, NULL);
+            CHECK(acc != INVALID_SOCKET, "reuse accept %d", i);
+            /* DisconnectEx(TF_REUSE_SOCKET) synchronously clears connected_at_ms and resets socket for reuse */
+            BOOL dok = fn_dex(rs, NULL, 0x02 /* TF_REUSE_SOCKET */, 0);
+            CHECK(dok, "DisconnectEx(TF_REUSE_SOCKET) iter %d err=%d", i, WSAGetLastError());
+            if (acc != INVALID_SOCKET) closesocket(acc);
+        }
+        InterlockedExchange(&rctx.stop, 1);
+        if (th) {
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "reuse_race_worker exit");
+            CloseHandle(th);
+        }
+        CloseHandle(ev);
+        CHECK(rctx.polls > 0, "reuse race reader executed polls=%ld", (long)rctx.polls);
+        CHECK(rctx.bad_ct == 0, "SO_CONNECT_TIME race bad=%ld worst=%d", (long)rctx.bad_ct, rctx.worst_ct);
+        CHECK(rctx.bad_ti == 0, "SIO_TCP_INFO race bad=%ld worst=%llu", (long)rctx.bad_ti, (unsigned long long)rctx.worst_ti);
+    }
+    closesocket(rs);
+    closesocket(ls);
 }
 
 /* ---- 2. ProcessSocketNotifications oneshot re-arming / DISABLE / REMOVE ---- */
