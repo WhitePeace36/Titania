@@ -519,9 +519,14 @@ static void test_reentrant_destroy_uaf(void)
     lb_del_destroy_seen = 0;
     SendMessageW(lb, LB_DELETESTRING, 0, 0);
     CHECK(lb_del_destroy_seen == 1 && !IsWindow(lb));
-    HWND ed2 = CreateWindowExW(0, L"EDIT", L"abc", WS_CHILD | ES_LEFT, 0, 0, 100, 24, rp, (HMENU)202, inst, NULL);
-    CHECK(ed2 != NULL);
+    /* Win11 SLCreate: non-empty single-line EDIT fires EN_UPDATE during WM_CREATE; destroy inside it returns NULL without EN_CHANGE/UAF */
     ed_upd_destroy_seen = ed_chg_after_destroy = 0;
+    HWND ed_cre = CreateWindowExW(0, L"EDIT", L"abc", WS_CHILD | ES_LEFT, 0, 0, 100, 24, rp, (HMENU)202, inst, NULL);
+    CHECK(ed_cre == NULL && ed_upd_destroy_seen == 1 && ed_chg_after_destroy == 0);
+    /* Empty initial text skips WM_CREATE EN_UPDATE; test destroy inside WM_SETTEXT EN_UPDATE */
+    ed_upd_destroy_seen = ed_chg_after_destroy = 0;
+    HWND ed2 = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_LEFT, 0, 0, 100, 24, rp, (HMENU)202, inst, NULL);
+    CHECK(ed2 != NULL && ed_upd_destroy_seen == 0 && ed_chg_after_destroy == 0);
     SendMessageW(ed2, WM_SETTEXT, 0, (LPARAM)L"xyz");
     CHECK(ed_upd_destroy_seen == 1 && ed_chg_after_destroy == 0 && !IsWindow(ed2));
     DestroyWindow(rp);

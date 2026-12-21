@@ -434,16 +434,21 @@ static LRESULT CALLBACK owner_wpc_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 
 static int g_edit_en_update = 0, g_edit_en_change = 0, g_edit_order_ok = 0;
+static int g_edit_destroy_on_upd = 0, g_btn_clicked_cnt = 0;
 static int g_btn_ctlcolor_cnt = 0;
 static LRESULT CALLBACK ctl_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_COMMAND) {
         WORD code = HIWORD(wp);
-        if (code == EN_UPDATE) g_edit_en_update++;
+        if (code == EN_UPDATE) {
+            g_edit_en_update++;
+            if (g_edit_destroy_on_upd && lp) DestroyWindow((HWND)lp);
+        }
         if (code == EN_CHANGE) {
             if (g_edit_en_update > 0) g_edit_order_ok = 1;
             g_edit_en_change++;
         }
+        if (code == BN_CLICKED && LOWORD(wp) == 102) g_btn_clicked_cnt++;
     }
     if (m == WM_CTLCOLORBTN || m == WM_CTLCOLORSTATIC) {
         g_btn_ctlcolor_cnt++;
@@ -563,15 +568,37 @@ static void test_dialog_and_comctl_blockers(void)
     wc.lpszClassName = "CtlParent1438";
     RegisterClassA(&wc);
     HWND cp = CreateWindowA("CtlParent1438", "cp", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 200, 120, NULL, NULL, inst, NULL);
-    g_edit_en_update = g_edit_en_change = g_edit_order_ok = 0;
+    g_edit_en_update = g_edit_en_change = g_edit_order_ok = g_edit_destroy_on_upd = 0;
     HWND ed = CreateWindowA("EDIT", "initial", WS_CHILD | WS_VISIBLE, 5, 5, 80, 24, cp, (HMENU)101, inst, NULL);
     CHECK(ed && g_edit_en_update == 1 && g_edit_en_change == 1 && g_edit_order_ok,
           "EDIT WM_CREATE sent EN_UPDATE then EN_CHANGE (%d,%d,%d)", g_edit_en_update, g_edit_en_change, g_edit_order_ok);
+
+    /* Empty single-line and non-empty multiline EDIT WM_CREATE must NOT emit EN_UPDATE/EN_CHANGE */
+    g_edit_en_update = g_edit_en_change = 0;
+    HWND ed_empty = CreateWindowA("EDIT", "", WS_CHILD, 5, 5, 80, 24, cp, (HMENU)103, inst, NULL);
+    HWND ed_ml = CreateWindowA("EDIT", "multi", WS_CHILD | ES_MULTILINE, 5, 5, 80, 24, cp, (HMENU)104, inst, NULL);
+    CHECK(ed_empty && ed_ml && g_edit_en_update == 0 && g_edit_en_change == 0,
+          "empty/multiline EDIT WM_CREATE sent 0 EN_UPDATE/EN_CHANGE (%d,%d)", g_edit_en_update, g_edit_en_change);
+    DestroyWindow(ed_ml);
+    DestroyWindow(ed_empty);
+
+    /* Re-entrant DestroyWindow inside WM_CREATE EN_UPDATE returns NULL, suppresses EN_CHANGE, no UAF */
+    g_edit_en_update = g_edit_en_change = 0;
+    g_edit_destroy_on_upd = 1;
+    HWND ed_kill = CreateWindowA("EDIT", "killme", WS_CHILD, 5, 5, 80, 24, cp, (HMENU)105, inst, NULL);
+    g_edit_destroy_on_upd = 0;
+    CHECK(ed_kill == NULL && g_edit_en_update == 1 && g_edit_en_change == 0,
+          "EDIT destroyed in WM_CREATE EN_UPDATE returned NULL without EN_CHANGE (%p,%d,%d)",
+          ed_kill, g_edit_en_update, g_edit_en_change);
 
     HWND btn = CreateWindowA("BUTTON", "old", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 5, 35, 80, 24, cp, (HMENU)102, inst, NULL);
     g_btn_ctlcolor_cnt = 0;
     SendMessageA(btn, WM_SETTEXT, 0, (LPARAM)"new");
     CHECK(g_btn_ctlcolor_cnt >= 2, "classic visible button WM_SETTEXT sent 2 WM_CTLCOLORBTN (%d)", g_btn_ctlcolor_cnt);
+    EnableWindow(btn, FALSE);
+    g_btn_clicked_cnt = 0;
+    SendMessageA(btn, BM_CLICK, 0, 0);
+    CHECK(g_btn_clicked_cnt == 0, "disabled button BM_CLICK suppressed BN_CLICKED (%d)", g_btn_clicked_cnt);
     DestroyWindow(btn);
     DestroyWindow(ed);
     DestroyWindow(cp);
