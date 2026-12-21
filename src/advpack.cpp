@@ -2117,7 +2117,11 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
 {
     ustr sec;
     if (section && !probe_wstr(section, sec)) return HR_E_INVALIDARG;
-    if (table && !tt_mem_readable(table, sizeof(*table))) return HR_E_INVALIDARG;
+    STRTABLEW_ tbl{};
+    if (table) {
+        if (!tt_mem_readable(table, sizeof(tbl))) return HR_E_INVALIDARG;
+        memcpy(&tbl, table, sizeof(tbl));
+    }
 
     auto find_res = k32<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *)>("FindResourceW");
     auto load_res = k32<HANDLE (WINAPI *)(HANDLE, HANDLE)>("LoadResource");
@@ -2156,17 +2160,18 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
         write_ini((const WCHAR *)u"Strings", (const WCHAR *)u"_SYS_MOD_PATH", wc(smp), tmp_ini);
     }
 
-    if (table && table->cEntries > 0) {
-        if (table->cEntries > 65536 || !table->pse) { k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini); return HR_E_INVALIDARG; }
+    if (table && tbl.cEntries > 0) {
+        if (tbl.cEntries > 65536 || !tbl.pse) { k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini); return HR_E_INVALIDARG; }
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)table->cEntries, sizeof(STRENTRYW_), &bytes) || !tt_mem_readable(table->pse, bytes)) {
+        if (!tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYW_), &bytes) || !tt_mem_readable(tbl.pse, bytes)) {
             k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini);
             return HR_E_INVALIDARG;
         }
-        for (DWORD i = 0; i < table->cEntries; i++) {
+        for (DWORD i = 0; i < tbl.cEntries; i++) {
+            STRENTRYW_ ent = tbl.pse[i];
             ustr k, v;
-            if (!table->pse[i].pszName || !table->pse[i].pszValue) continue;
-            if (!probe_wstr(table->pse[i].pszName, k) || !probe_wstr(table->pse[i].pszValue, v)) {
+            if (!ent.pszName || !ent.pszValue) continue;
+            if (!probe_wstr(ent.pszName, k) || !probe_wstr(ent.pszValue, v)) {
                 k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini);
                 return HR_E_INVALIDARG;
             }
@@ -2191,24 +2196,27 @@ WINAPI LONG tt_RegInstallA(HANDLE hmod, const char *section, const STRTABLEA_ *t
     if (section && !probe_astr(section, sec)) return HR_E_INVALIDARG;
     if (!table) return tt_RegInstallW(hmod, section ? wc(sec) : nullptr, nullptr);
     if (!tt_mem_readable(table, sizeof(*table))) return HR_E_INVALIDARG;
-    if (table->cEntries > 65536) return HR_E_INVALIDARG;
+    STRTABLEA_ tbl{};
+    memcpy(&tbl, table, sizeof(tbl));
+    if (tbl.cEntries > 65536) return HR_E_INVALIDARG;
     std::vector<ustr> names, vals;
     std::vector<STRENTRYW_> entries;
-    if (table->cEntries > 0) {
+    if (tbl.cEntries > 0) {
         size_t bytes = 0;
-        if (!table->pse || !tt::checked_mul((size_t)table->cEntries, sizeof(STRENTRYA_), &bytes) || !tt_mem_readable(table->pse, bytes))
+        if (!tbl.pse || !tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYA_), &bytes) || !tt_mem_readable(tbl.pse, bytes))
             return HR_E_INVALIDARG;
-        names.resize(table->cEntries);
-        vals.resize(table->cEntries);
-        entries.resize(table->cEntries);
-        for (DWORD i = 0; i < table->cEntries; i++) {
-            if (!probe_astr(table->pse[i].pszName, names[i]) || !probe_astr(table->pse[i].pszValue, vals[i]))
+        names.resize(tbl.cEntries);
+        vals.resize(tbl.cEntries);
+        entries.resize(tbl.cEntries);
+        for (DWORD i = 0; i < tbl.cEntries; i++) {
+            STRENTRYA_ ent = tbl.pse[i];
+            if (!probe_astr(ent.pszName, names[i]) || !probe_astr(ent.pszValue, vals[i]))
                 return HR_E_INVALIDARG;
             entries[i].pszName = (WCHAR *)wc(names[i]);
             entries[i].pszValue = (WCHAR *)wc(vals[i]);
         }
     }
-    STRTABLEW_ wt = { table->cEntries, entries.empty() ? nullptr : entries.data() };
+    STRTABLEW_ wt = { tbl.cEntries, entries.empty() ? nullptr : entries.data() };
     return tt_RegInstallW(hmod, section ? wc(sec) : nullptr, &wt);
 }
 

@@ -13,6 +13,7 @@
  */
 #include "crypt_int.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include <wctype.h>
 #include <time.h>
@@ -1338,7 +1339,7 @@ bool wlen_ok(ectx &c, const BLOB &b, size_t *out)
     *out = n;
     return true;
 }
-bool printable_ch(WCHAR c) { return c && c < 128 && (isalnum(c) || strchr(" '()+,-./:=?", (char)c)); }
+bool printable_ch(WCHAR c) { return c && c < 128 && ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || strchr(" '()+,-./:=?", (char)c)); }
 /* a name value from UTF-16 (X509_UNICODE_NAME_VALUE) */
 bool e_unicode_value(ectx &c, DWORD type, const BLOB &val, bytes &o)
 {
@@ -2639,6 +2640,34 @@ void oid_init()
 static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWORD group)
 {
     if (!key || keytype == 0 || keytype > 6) return nullptr;
+    std::string key_oid;
+    std::u16string key_w, key_w2;
+    DWORD key_alg = 0, key_sign[2] = {};
+    switch (keytype) {
+    case 1:
+        if (!tt_read_guest_astr((const char *)key, key_oid, 1024)) return nullptr;
+        break;
+    case 2:
+    case 5:
+        if (!tt_read_guest_wstr((const WCHAR *)key, key_w, 1024)) return nullptr;
+        break;
+    case 3:
+        if (!tt_mem_readable(key, sizeof(DWORD))) return nullptr;
+        memcpy(&key_alg, key, sizeof(DWORD));
+        break;
+    case 4:
+        if (!tt_mem_readable(key, sizeof(key_sign))) return nullptr;
+        memcpy(key_sign, key, sizeof(key_sign));
+        break;
+    case 6: {
+        const WCHAR *ptrs[2] = {};
+        if (!tt_mem_readable(key, sizeof(ptrs))) return nullptr;
+        memcpy(ptrs, key, sizeof(ptrs));
+        if (!tt_read_guest_wstr(ptrs[0], key_w, 1024) || !tt_read_guest_wstr(ptrs[1], key_w2, 1024))
+            return nullptr;
+        break;
+    }
+    }
     pthread_once(&oid_once, oid_init);
     group &= 0xFFFF;   /* CRYPT_OID_INFO_OID_GROUP_BIT_LEN_MASK bits above */
     tt::ScopedLock lk(oid_info_lock);
@@ -2647,15 +2676,15 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
         if (group && e.info.dwGroupId != group) continue;
         bool m = false;
         switch (keytype) {
-        case 1: m = key && !strcmp((const char *)key, e.info.pszOID); break;                       /* CRYPT_OID_INFO_OID_KEY */
-        case 2: m = key && e.info.pwszName && !cr::wicmp((const WCHAR *)key, e.info.pwszName); break; /* NAME_KEY */
-        case 3: { DWORD a = *(const DWORD *)key;
-                  m = e.info.dwGroupId >= 1 && e.info.dwGroupId <= 4 && a && a != 0xffffffffu && a != 0xfffffffeu && a == e.info.Algid; break; } /* ALGID_KEY */
-        case 4: m = key && ((const DWORD *)key)[0] == e.info.Algid && e.info.ExtraInfo.cbData >= 4 &&
-                    memcmp(e.info.ExtraInfo.pbData, (const DWORD *)key + 1, 4) == 0; break;         /* SIGN_KEY */
-        case 5: m = key && e.info.pwszCNGAlgid && !cr::wicmp((const WCHAR *)key, e.info.pwszCNGAlgid); break; /* CNG_ALGID_KEY */
-        case 6: { const WCHAR *const *k = (const WCHAR *const *)key;                                /* CNG_SIGN_KEY */
-                  m = k && e.info.pwszCNGAlgid && e.info.pwszCNGExtraAlgid && !cr::wicmp(k[0], e.info.pwszCNGAlgid) && !cr::wicmp(k[1], e.info.pwszCNGExtraAlgid); break; }
+        case 1: m = e.info.pszOID && !strcmp(key_oid.c_str(), e.info.pszOID); break;                       /* CRYPT_OID_INFO_OID_KEY */
+        case 2: m = e.info.pwszName && !cr::wicmp((const WCHAR *)key_w.c_str(), e.info.pwszName); break;   /* NAME_KEY */
+        case 3: m = e.info.dwGroupId >= 1 && e.info.dwGroupId <= 4 && key_alg && key_alg != 0xffffffffu && key_alg != 0xfffffffeu && key_alg == e.info.Algid; break; /* ALGID_KEY */
+        case 4: m = key_sign[0] == e.info.Algid && e.info.ExtraInfo.cbData >= 4 &&
+                    memcmp(e.info.ExtraInfo.pbData, &key_sign[1], 4) == 0; break;                          /* SIGN_KEY */
+        case 5: m = e.info.pwszCNGAlgid && !cr::wicmp((const WCHAR *)key_w.c_str(), e.info.pwszCNGAlgid); break; /* CNG_ALGID_KEY */
+        case 6: m = e.info.pwszCNGAlgid && e.info.pwszCNGExtraAlgid &&
+                    !cr::wicmp((const WCHAR *)key_w.c_str(), e.info.pwszCNGAlgid) &&
+                    !cr::wicmp((const WCHAR *)key_w2.c_str(), e.info.pwszCNGExtraAlgid); break;            /* CNG_SIGN_KEY */
         }
         if (m) return &e.info;
     }

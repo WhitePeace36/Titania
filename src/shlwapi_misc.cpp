@@ -152,35 +152,39 @@ static WINAPI BOOL tt_FDSA_Destroy(FDSA_info_ *info)
 static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void *block)
 {
     if (!info || !block || !tt_mem_writable(info, sizeof(*info))) return (DWORD)-1;
-    size_t bs = info->block_size;
+    FDSA_info_ snap = *info;
+    size_t bs = snap.block_size;
     if (bs && !tt_mem_readable(block, bs)) return (DWORD)-1;
     DWORD new_count = 0;
-    if (!tt::checked_add(info->num_items, (DWORD)1, &new_count)) return (DWORD)-1;
-    if (where > info->num_items) where = info->num_items;
-    if (info->num_items >= info->blocks_alloced) {
-        DWORD step = info->inc ? info->inc : 1;
+    if (!tt::checked_add(snap.num_items, (DWORD)1, &new_count)) return (DWORD)-1;
+    if (where > snap.num_items) where = snap.num_items;
+    if (snap.num_items >= snap.blocks_alloced) {
+        DWORD step = snap.inc ? snap.inc : 1;
         DWORD blocks = 0;
-        if (!tt::checked_add(info->blocks_alloced, step, &blocks) || blocks < new_count) blocks = new_count;
+        if (!tt::checked_add(snap.blocks_alloced, step, &blocks) || blocks < new_count) blocks = new_count;
         size_t alloc_bytes = 0, alloc_total = 0, copy_bytes = 0;
         if (!tt::checked_mul((size_t)blocks, bs, &alloc_bytes) ||
             !tt::checked_add(alloc_bytes, (size_t)1, &alloc_total) ||
-            !tt::checked_mul((size_t)info->num_items, bs, &copy_bytes))
+            !tt::checked_mul((size_t)snap.num_items, bs, &copy_bytes))
             return (DWORD)-1;
-        if (copy_bytes && (!info->mem || !tt_mem_readable(info->mem, copy_bytes))) return (DWORD)-1;
+        if (copy_bytes && (!snap.mem || !tt_mem_readable(snap.mem, copy_bytes))) return (DWORD)-1;
         BYTE *mem = (BYTE *)tt_local_alloc(alloc_total, true);
         if (!mem) return (DWORD)-1;
-        if (copy_bytes) memcpy(mem, info->mem, copy_bytes);
-        if (info->flags & 1) tt_LocalFree(info->mem);
+        if (copy_bytes) memcpy(mem, snap.mem, copy_bytes);
+        if (snap.flags & 1) tt_LocalFree(snap.mem);
+        snap.mem = mem;
+        snap.blocks_alloced = blocks;
+        snap.flags |= 1;
         info->mem = mem;
         info->blocks_alloced = blocks;
-        info->flags |= 1;
+        info->flags = snap.flags;
     }
     size_t need_bytes = 0;
     if (!tt::checked_mul((size_t)new_count, bs, &need_bytes)) return (DWORD)-1;
-    if (need_bytes && (!info->mem || !tt_mem_writable(info->mem, need_bytes))) return (DWORD)-1;
-    BYTE *m = (BYTE *)info->mem;
+    if (need_bytes && (!snap.mem || !tt_mem_writable(snap.mem, need_bytes))) return (DWORD)-1;
+    BYTE *m = (BYTE *)snap.mem;
     if (bs) {
-        memmove(m + (size_t)(where + 1) * bs, m + (size_t)where * bs, (size_t)(info->num_items - where) * bs);
+        memmove(m + (size_t)(where + 1) * bs, m + (size_t)where * bs, (size_t)(snap.num_items - where) * bs);
         memcpy(m + (size_t)where * bs, block, bs);
     }
     info->num_items = new_count;
@@ -188,14 +192,16 @@ static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void
 }
 static WINAPI BOOL tt_FDSA_DeleteItem(FDSA_info_ *info, DWORD where)
 {
-    if (!info || !tt_mem_writable(info, sizeof(*info)) || where >= info->num_items) return FALSE;
-    size_t bs = info->block_size;
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return FALSE;
+    FDSA_info_ snap = *info;
+    if (where >= snap.num_items) return FALSE;
+    size_t bs = snap.block_size;
     size_t total_bytes = 0;
-    if (!tt::checked_mul((size_t)info->num_items, bs, &total_bytes)) return FALSE;
-    if (total_bytes && (!info->mem || !tt_mem_writable(info->mem, total_bytes))) return FALSE;
-    BYTE *m = (BYTE *)info->mem;
-    if (bs) memmove(m + (size_t)where * bs, m + (size_t)(where + 1) * bs, (size_t)(info->num_items - where - 1) * bs);
-    info->num_items--;
+    if (!tt::checked_mul((size_t)snap.num_items, bs, &total_bytes)) return FALSE;
+    if (total_bytes && (!snap.mem || !tt_mem_writable(snap.mem, total_bytes))) return FALSE;
+    BYTE *m = (BYTE *)snap.mem;
+    if (bs) memmove(m + (size_t)where * bs, m + (size_t)(where + 1) * bs, (size_t)(snap.num_items - where - 1) * bs);
+    info->num_items = snap.num_items - 1;
     return TRUE;
 }
 

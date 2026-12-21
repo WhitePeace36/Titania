@@ -1483,16 +1483,21 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
 {
     if (!v) return RPC_S_NO_BINDINGS;
     if (!tt_mem_readable(v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
-    if (!v->Count) return 0;
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) ||
-        v->Count > 65536u || !tt_mem_readable(v->BindingH, (size_t)v->Count * sizeof(void *))) {
+    ULONG count = v->Count;
+    if (!count) return 0;
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec))) {
+        tt_set_last_error(0);
+        return RPC_S_INVALID_ARG;
+    }
+    RPC_INTERFACE_ sp = *spec;
+    if (sp.Length != sizeof(sp) || count > 65536u || !tt_mem_readable(v->BindingH, (size_t)count * sizeof(void *))) {
         tt_set_last_error(0);
         return RPC_S_INVALID_ARG;
     }
     std::string dir = rpc_dir();
     if (dir.empty()) return RPC_S_CANT_CREATE_ENDPOINT;
     (void)replace;
-    for (ULONG i = 0; i < v->Count; i++) {
+    for (ULONG i = 0; i < count; i++) {
         BindingRef b = binding_acquire(v->BindingH[i]);
         if (!b) return RPC_S_INVALID_BINDING;
         std::string protseq, endpoint;
@@ -1504,7 +1509,7 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
         DWORD st;
         Protseq ps = protseq_of(protseq, &st);
         if (ps == PS_NONE) return (LONG)st;
-        std::string path = dir + "/" + ep_prefix(spec->InterfaceId.guid, spec->InterfaceId.ver.major, ps) + std::to_string(getpid());
+        std::string path = dir + "/" + ep_prefix(sp.InterfaceId.guid, sp.InterfaceId.ver.major, ps) + std::to_string(getpid());
         unlink(path.c_str());
         int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return RPC_S_CANT_CREATE_ENDPOINT;
@@ -1529,13 +1534,15 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
 {
     if (!v) return RPC_S_NO_BINDINGS;
     if (!tt_mem_readable(v, sizeof(ULONG))) return RPC_S_INVALID_ARG;
-    if (!v->Count) { tt_set_last_error(0); return 0; }
-    if (!spec || !tt_mem_readable(spec, sizeof(*spec)) || spec->Length != sizeof(*spec) ||
-        v->Count > 65536u || !tt_mem_readable(v->BindingH, (size_t)v->Count * sizeof(void *)))
+    ULONG count = v->Count;
+    if (!count) { tt_set_last_error(0); return 0; }
+    if (!spec || !tt_mem_readable(spec, sizeof(*spec))) return RPC_S_INVALID_ARG;
+    RPC_INTERFACE_ sp = *spec;
+    if (sp.Length != sizeof(sp) || count > 65536u || !tt_mem_readable(v->BindingH, (size_t)count * sizeof(void *)))
         return RPC_S_INVALID_ARG;
     std::string dir = rpc_dir();
     bool any = false;
-    for (ULONG i = 0; i < v->Count; i++) {
+    for (ULONG i = 0; i < count; i++) {
         BindingRef b = binding_acquire(v->BindingH[i]);
         if (!b) return RPC_S_INVALID_BINDING;
         std::string protseq;
@@ -1546,7 +1553,7 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
         DWORD st;
         Protseq ps = protseq_of(protseq, &st);
         if (ps == PS_NONE) continue;
-        std::string path = dir + "/" + ep_prefix(spec->InterfaceId.guid, spec->InterfaceId.ver.major, ps) + std::to_string(getpid());
+        std::string path = dir + "/" + ep_prefix(sp.InterfaceId.guid, sp.InterfaceId.ver.major, ps) + std::to_string(getpid());
         if (!unlink(path.c_str())) any = true;
     }
     return any ? 0 : (LONG)EPT_S_NOT_REGISTERED;

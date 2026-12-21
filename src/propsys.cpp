@@ -15,6 +15,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <ctype.h>
@@ -357,22 +358,12 @@ static_assert(sizeof(DEC) == 16, "DECIMAL size");
 
 template <class F> F lookup_api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 
-void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
-void co_free(void *p) { if (p) tt_heap_free(p); }
+void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
+void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 
-HRESULT pv_clear(PROPVARIANT *p)
-{
-    typedef HRESULT (WINAPI *fn_t)(PROPVARIANT *);
-    static const fn_t fn = lookup_api<fn_t>("ole32", "PropVariantClear");
-    return fn(p);
-}
+HRESULT pv_clear(PROPVARIANT *p) { return tt_PropVariantClear(p); }
 
-HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src)
-{
-    typedef HRESULT (WINAPI *fn_t)(PROPVARIANT *, const PROPVARIANT *);
-    static const fn_t fn = lookup_api<fn_t>("ole32", "PropVariantCopy");
-    return fn(dst, src);
-}
+HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
 
 WCHAR *bstr_alloc_len(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
 
@@ -1020,27 +1011,31 @@ public:
     /* INamedPropertyStore backing methods (called via NamedStoreTearOff) */
     HRESULT get_named_value(const WCHAR *pszName, PROPVARIANT *pv)
     {
-        if (!pv) return E_POINTER_;
+        if (!pv || !tt_mem_writable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
         PV empty = {};
-        if (!pszName) { write_pv(pv, empty); return E_INVALIDARG_; }
-        pthread_mutex_lock(&lock_);
-        NamedEntry *e = find_named_locked(pszName);
+        std::u16string name;
+        if (!pszName || !tt_read_guest_wstr(pszName, name)) { write_pv(pv, empty); return E_INVALIDARG_; }
+        PROPVARIANT tmp = {};
+        bool have = false;
         HRESULT hr = S_OK;
+        pthread_mutex_lock(&lock_);
+        NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
         if (e) {
-            PROPVARIANT tmp = {};
             hr = pv_copy(&tmp, &e->val);
-            if (hr >= 0) memcpy(pv, &tmp, sizeof tmp);
-            else write_pv(pv, empty);
-        } else {
-            write_pv(pv, empty);
+            have = (hr >= 0);
         }
         pthread_mutex_unlock(&lock_);
+        if (have) memcpy(pv, &tmp, sizeof tmp);
+        else write_pv(pv, empty);
         return hr;
     }
 
     HRESULT set_named_value(const WCHAR *pszName, const PROPVARIANT *pv)
     {
         if (!pszName || !pv) return E_INVALIDARG_;
+        if (!tt_mem_readable(pv, sizeof(PROPVARIANT))) return E_POINTER_;
+        std::u16string name;
+        if (!tt_read_guest_wstr(pszName, name)) return E_INVALIDARG_;
         PROPVARIANT src = {}, tmp = {};
         memcpy(&src, pv, sizeof src);
         if (src.vt != VT_EMPTY) {
@@ -1050,7 +1045,7 @@ public:
         PROPVARIANT old = {};
         bool has_old = false;
         pthread_mutex_lock(&lock_);
-        NamedEntry *e = find_named_locked(pszName);
+        NamedEntry *e = find_named_locked((const WCHAR *)name.c_str());
         if (src.vt == VT_EMPTY) {
             if (e) {
                 old = e->val;
@@ -1062,7 +1057,7 @@ public:
             has_old = true;
             e->val = tmp;
         } else {
-            named_.push_back({ std::u16string((const char16_t *)pszName, tt_wcslen(pszName)), tmp });
+            named_.push_back({ std::move(name), tmp });
         }
         pthread_mutex_unlock(&lock_);
         if (has_old) pv_clear(&old);
@@ -1071,7 +1066,7 @@ public:
 
     HRESULT get_name_count(DWORD *pdwCount)
     {
-        if (!pdwCount) return E_POINTER_;
+        if (!pdwCount || !tt_mem_writable(pdwCount, sizeof(DWORD))) return E_POINTER_;
         pthread_mutex_lock(&lock_);
         DWORD n = (DWORD)named_.size();
         pthread_mutex_unlock(&lock_);
@@ -1081,18 +1076,21 @@ public:
 
     HRESULT get_name_at(DWORD iProp, WCHAR **pbstrName)
     {
-        if (!pbstrName) return E_POINTER_;
+        if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(WCHAR *))) return E_POINTER_;
         *pbstrName = nullptr;
+        std::u16string s;
+        bool found = false;
         pthread_mutex_lock(&lock_);
-        HRESULT hr = E_INVALIDARG_;
         if (iProp < named_.size()) {
-            const auto &s = named_[iProp].name;
-            WCHAR *b = bstr_alloc_len((const WCHAR *)s.c_str(), (UINT)s.size());
-            if (b) { *pbstrName = b; hr = S_OK; }
-            else hr = E_OUTOFMEMORY_;
+            s = named_[iProp].name;
+            found = true;
         }
         pthread_mutex_unlock(&lock_);
-        return hr;
+        if (!found) return E_INVALIDARG_;
+        WCHAR *b = bstr_alloc_len((const WCHAR *)s.c_str(), (UINT)s.size());
+        if (!b) return E_OUTOFMEMORY_;
+        *pbstrName = b;
+        return S_OK;
     }
     HRESULT set_persist_flags(DWORD flags)
     {

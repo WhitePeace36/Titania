@@ -27,7 +27,9 @@
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include <deque>
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 #include <map>
 #include <memory>
@@ -5032,6 +5034,22 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         delete drop;
     }
 
+    static void unwind_continue(void *p)
+    {
+        auto *self_obj = static_cast<BindProtocolObj *>(p);
+        pthread_t self = pthread_self();
+        pthread_mutex_lock(&self_obj->mu_);
+        for (size_t i = self_obj->cont_tids_.size(); i > 0; i--) {
+            if (pthread_equal(self_obj->cont_tids_[i - 1], self)) {
+                self_obj->cont_tids_.erase(self_obj->cont_tids_.begin() + (ptrdiff_t)(i - 1));
+                break;
+            }
+        }
+        pthread_cond_broadcast(&self_obj->cont_cv_);
+        pthread_mutex_unlock(&self_obj->mu_);
+        self_obj->Release();
+    }
+
     HRESULT continue_inner(PROTOCOLDATA_um *pd)
     {
         /* Track in-flight Continue() so cross-thread Terminate() waits before resetting inner_,
@@ -5051,7 +5069,11 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         HRESULT hr = E_FAIL_;
         if (raw) {
-            hr = raw->Continue(pd);
+            AddRef();
+            {
+                tt_unwind_entry on_unwind(this, unwind_continue);
+                hr = raw->Continue(pd);
+            }
             pthread_mutex_lock(&mu_);
             for (size_t i = cont_tids_.size(); i > 0; i--) {
                 if (pthread_equal(cont_tids_[i - 1], self)) {
@@ -5061,6 +5083,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             }
             pthread_cond_broadcast(&cont_cv_);
             pthread_mutex_unlock(&mu_);
+            Release();
         } else if (iu) {
             IInternetProtocol_um *p = nullptr;
             if (SUCCEEDED(iu->QueryInterface(IID_IInternetProtocol_um, (void **)&p)) && p) {
@@ -6537,7 +6560,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     std::vector<BYTE> body_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
-    std::vector<Task> q_;
+    std::deque<Task> q_;
 
     struct BindInfoTO final : IInternetBindInfo_um {
         NsBindSink *p;
@@ -7131,7 +7154,7 @@ public:
         }
         if (!q_.empty()) {
             t = std::move(q_.front());
-            q_.erase(q_.begin());
+            q_.pop_front();
             have = true;
         }
         bool d = done_;
@@ -10917,25 +10940,31 @@ public:
     }
     HRESULT WINAPI SetClass(const char *mime, const GUID *clsid) override
     {
-        if (!mime || !clsid) return E_INVALIDARG_;
+        std::string m;
+        if (!mime || !clsid || !tt_read_guest_astr(mime, m, 1024) || !tt_mem_readable(clsid, sizeof(GUID)))
+            return E_INVALIDARG_;
+        GUID g{};
+        memcpy(&g, clsid, sizeof(GUID));
         pthread_mutex_lock(&mu_);
-        if (map_.size() >= 1024 && !map_.count(mime))
+        if (map_.size() >= 1024 && !map_.count(m))
             map_.erase(map_.begin());
-        map_[mime] = *clsid;
+        map_[std::move(m)] = g;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetClass(const char *mime, GUID *clsid) override
     {
-        if (!mime || !clsid) return E_INVALIDARG_;
+        std::string m;
+        if (!mime || !clsid || !tt_read_guest_astr(mime, m, 1024) || !tt_mem_writable(clsid, sizeof(GUID)))
+            return E_INVALIDARG_;
+        GUID g{};
+        bool found = false;
         pthread_mutex_lock(&mu_);
-        auto it = map_.find(mime);
-        if (it == map_.end()) {
-            pthread_mutex_unlock(&mu_);
-            return E_FAIL_;
-        }
-        *clsid = it->second;
+        auto it = map_.find(m);
+        if (it != map_.end()) { g = it->second; found = true; }
         pthread_mutex_unlock(&mu_);
+        if (!found) return E_FAIL_;
+        memcpy(clsid, &g, sizeof(GUID));
         return S_OK;
     }
 };

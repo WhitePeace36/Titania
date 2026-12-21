@@ -5753,10 +5753,12 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 if (FAILED(hr)) return hr;
             } else if (!(f->options & WS_FIELD_OPTIONAL)) {
                 return WS_E_INVALID_FORMAT;
-            } else if (f->defaultValue && probe_read_t(f->defaultValue) && f->defaultValue->value &&
-                       field_in_bounds(sd->size, f->offset, f->defaultValue->valueSize) &&
-                       probe_read(f->defaultValue->value, f->defaultValue->valueSize)) {
-                memcpy((BYTE *)dst + f->offset, f->defaultValue->value, f->defaultValue->valueSize);
+            } else if (f->defaultValue && probe_read_t(f->defaultValue)) {
+                WS_DEFAULT_VALUE dv = *f->defaultValue;
+                if (dv.value && field_in_bounds(sd->size, f->offset, dv.valueSize) &&
+                    probe_read(dv.value, dv.valueSize)) {
+                    memcpy((BYTE *)dst + f->offset, dv.value, dv.valueSize);
+                }
             }
         }
         if (anyAttrField && heap && field_in_bounds(sd->size, anyAttrField->offset, sizeof(WS_ANY_ATTRIBUTES))) {
@@ -5823,11 +5825,14 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             if (FAILED(hr)) return hr;
             if (!found) {
                 if (f->options & WS_FIELD_OPTIONAL) {
-                    if (f->defaultValue && probe_read_t(f->defaultValue) && f->defaultValue->value) {
-                        if (!field_in_bounds(sd->size, f->offset, f->defaultValue->valueSize) ||
-                            !probe_read(f->defaultValue->value, f->defaultValue->valueSize))
-                            return E_INVALIDARG;
-                        memcpy((BYTE *)dst + f->offset, f->defaultValue->value, f->defaultValue->valueSize);
+                    if (f->defaultValue && probe_read_t(f->defaultValue)) {
+                        WS_DEFAULT_VALUE dv = *f->defaultValue;
+                        if (dv.value) {
+                            if (!field_in_bounds(sd->size, f->offset, dv.valueSize) ||
+                                !probe_read(dv.value, dv.valueSize))
+                                return E_INVALIDARG;
+                            memcpy((BYTE *)dst + f->offset, dv.value, dv.valueSize);
+                        }
                     }
                     continue;
                 }
@@ -6271,10 +6276,15 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
             } else {
                 if (f->options & WS_FIELD_OPTIONAL) {
                     bool isDefault = false;
-                    if (f->defaultValue && probe_read_t(f->defaultValue) && f->defaultValue->value &&
-                        f->defaultValue->valueSize == fsz && probe_read(f->defaultValue->value, fsz)) {
-                        isDefault = (memcmp(fptr, f->defaultValue->value, fsz) == 0);
-                    } else if (fsz > 0) {
+                    bool checked_dv = false;
+                    if (f->defaultValue && probe_read_t(f->defaultValue)) {
+                        WS_DEFAULT_VALUE dv = *f->defaultValue;
+                        if (dv.value && dv.valueSize == fsz && probe_read(dv.value, fsz)) {
+                            isDefault = (memcmp(fptr, dv.value, fsz) == 0);
+                            checked_dv = true;
+                        }
+                    }
+                    if (!checked_dv && fsz > 0) {
                         isDefault = true;
                         const BYTE *bp = (const BYTE *)fptr;
                         for (ULONG z = 0; z < fsz; ++z) {

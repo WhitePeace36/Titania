@@ -2486,10 +2486,11 @@ static WINAPI int tt_ASN1BEREncOpenType(ASN1encoding_t enc, ASN1open_t *val)
 {
     if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof *val))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    if (val->length > MAX_ASN1_BUF) return enc_fail(enc, ASN1_ERR_LARGE_);
-    if (val->length && (!val->encoded || !tt_mem_readable(val->encoded, val->length)))
+    ASN1open_t op = *val;
+    if (op.length > MAX_ASN1_BUF) return enc_fail(enc, ASN1_ERR_LARGE_);
+    if (op.length && (!op.encoded || !tt_mem_readable(op.encoded, op.length)))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    return enc_put_bytes(enc, val->encoded, val->length) ? 1 : 0;
+    return enc_put_bytes(enc, op.encoded, op.length) ? 1 : 0;
 }
 
 /* ---- DER/CER SET OF canonical sorting block ---- */

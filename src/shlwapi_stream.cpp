@@ -314,9 +314,11 @@ bool db_matches(DBH *p, DWORD sig) { return p->sig == sig || (p->sig == DB_CONTA
 
 static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
 {
-    if (!list || !item || item->size < sizeof(DBH) || item->sig == DB_CONTAINER) return FALSE;
-    if (item->size > 0x7fffff00) return FALSE;   /* size math must not wrap */
-    DWORD size = item->size & 3 ? ((item->size + 3) & ~3u) + (DWORD)sizeof(DBH) : item->size;
+    if (!list || !item) return FALSE;
+    DBH hdr = *item;
+    if (hdr.size < sizeof(DBH) || hdr.sig == DB_CONTAINER) return FALSE;
+    if (hdr.size > 0x7fffff00) return FALSE;   /* size math must not wrap */
+    DWORD size = hdr.size & 3 ? ((hdr.size + 3) & ~3u) + (DWORD)sizeof(DBH) : hdr.size;
     size_t used = *list ? db_used(*list) : 0;
     size_t total = 0;
     if (!tt::checked_add(used, (size_t)size, &total) || !tt::checked_add(total, (size_t)4, &total) || total > 0xffffffffu)
@@ -328,8 +330,10 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
     *list = l;
     DBH *at = (DBH *)((BYTE *)l + used), *dst = at;
     memset(at, 0, size + 4);
-    if (size != item->size) { at->size = size; at->sig = DB_CONTAINER; dst = at + 1; }
-    memcpy(dst, item, item->size);
+    if (size != hdr.size) { at->size = size; at->sig = DB_CONTAINER; dst = at + 1; }
+    memcpy(dst, item, hdr.size);
+    dst->size = hdr.size;
+    dst->sig = hdr.sig;
     return TRUE;
 }
 static WINAPI DBH *tt_SHFindDataBlock(DBH *list, DWORD sig)

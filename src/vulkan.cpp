@@ -564,8 +564,9 @@ typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *
 
 /* wls: the wl_surface of a Wayland surface (the window's content subsurface, a sibling, or a WS_CHILD subsurface) */
 static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; struct tt_wl_window *ww; struct tt_wl_child *child; uint32_t min_w, min_h, max_w, max_h; } surfaces[256];
+static int surfaces_live = 0;
 /* false: the table is full (the caller destroys the surface: untracked, its Wayland surface would leak for good) */
-static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0 }; ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
+static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL) { bool ok = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i] = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0 }; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); ok = true; break; } pthread_mutex_unlock(&vk_lock); return ok; }
 static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, struct tt_wl_child **child, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { *wls = surfaces[i].wls; *hwnd = surfaces[i].hwnd; if (child) *child = surfaces[i].child; *min_w = surfaces[i].min_w; *min_h = surfaces[i].min_h; *max_w = surfaces[i].max_w; *max_h = surfaces[i].max_h; break; } pthread_mutex_unlock(&vk_lock); }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
@@ -573,6 +574,7 @@ static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_l
 /* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it or a child uses that surface */
 bool tt_vk_window_has_wayland_surface(HWND h)
 {
+    if (__atomic_load_n(&surfaces_live, __ATOMIC_ACQUIRE) == 0) return false;
     tt_window *w = h ? tt_window_get(h) : NULL;
     bool r = false;
     pthread_mutex_lock(&vk_lock);
@@ -589,7 +591,7 @@ bool tt_vk_window_has_wayland_surface(HWND h)
 /* DestroyWindow on a WS_CHILD with a live Vulkan WSI surface: tear down its subsurface role and keep c->s alive in wsi_dead until vkDestroySurfaceKHR */
 void tt_vk_window_destroyed(HWND hwnd)
 {
-    if (!hwnd) return;
+    if (!hwnd || __atomic_load_n(&surfaces_live, __ATOMIC_ACQUIRE) == 0) return;
     bool changed = false;
     pthread_mutex_lock(&vk_lock);
     for (int i = 0; i < 256; i++)
@@ -599,7 +601,7 @@ void tt_vk_window_destroyed(HWND hwnd)
     if (changed) tt_wl_flush();
 }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
-static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; if (child_out) *child_out = surfaces[i].child; surfaces[i] = {}; break; } pthread_mutex_unlock(&vk_lock); }
+static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; if (child_out) *child_out = surfaces[i].child; surfaces[i] = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); break; } pthread_mutex_unlock(&vk_lock); }
 /* a headless surface of this process whose HWND is not (or no longer) a window: Windows drivers create one
  * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
 static bool surface_is_windowless(VkSurfaceKHR s)
@@ -2823,6 +2825,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
     std::vector<BYTE> sd_raw;
     tt_object *dup_nt = nullptr;
     DWORD dup_acc = 0;
+    UINT cached_kmt = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
@@ -2831,10 +2834,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
          * when export_opaque_fd is absent on a non-exportable timeline semaphore). */
         if (it == m->end() || !(it->second.export_types & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         if (!is_nt && it->second.kmt_handle) {
-            *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
-            return VK_SUCCESS;
-        }
-        if (is_nt && it->second.nt_obj) {
+            cached_kmt = it->second.kmt_handle;
+        } else if (is_nt && it->second.nt_obj) {
             dup_nt = it->second.nt_obj;
             __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
             dup_acc = it->second.nt_access;
@@ -2845,6 +2846,10 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             inherit = it->second.inherit;
             if (is_nt) sd_raw = it->second.sd_raw;
         }
+    }
+    if (cached_kmt) {
+        *pHandle = (HANDLE)(uintptr_t)cached_kmt;
+        return VK_SUCCESS;
     }
     if (dup_nt) {
         HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
@@ -2960,16 +2965,15 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
     std::vector<BYTE> sd_raw;
     tt_object *dup_nt = nullptr;
     DWORD dup_acc = 0;
+    UINT cached_kmt = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         auto it = m->find({ dev, (uint64_t)info->fence });
         if (it == m->end() || !(it->second.export_types & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         if (!is_nt && it->second.kmt_handle) {
-            *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
-            return VK_SUCCESS;
-        }
-        if (is_nt && it->second.nt_obj) {
+            cached_kmt = it->second.kmt_handle;
+        } else if (is_nt && it->second.nt_obj) {
             dup_nt = it->second.nt_obj;
             __atomic_add_fetch(&dup_nt->refs, 1, __ATOMIC_ACQ_REL);
             dup_acc = it->second.nt_access;
@@ -2980,6 +2984,10 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             inherit = it->second.inherit;
             if (is_nt) sd_raw = it->second.sd_raw;
         }
+    }
+    if (cached_kmt) {
+        *pHandle = (HANDLE)(uintptr_t)cached_kmt;
+        return VK_SUCCESS;
     }
     if (dup_nt) {
         HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);

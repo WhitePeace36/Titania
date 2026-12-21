@@ -4,6 +4,7 @@
  */
 #include "wmi_internal.h"
 #include "fingerprint.h"
+#include "util/guest_probe.h"
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -471,9 +472,11 @@ public:
 
     HRESULT WINAPI SetServer(LPCWSTR name) override
     {
+        std::u16string s;
+        if (name && !tt_read_guest_wstr(name, s)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (!name) { server_.clear(); has_server_ = false; }
-        else { server_ = (const char16_t *)name; has_server_ = true; }
+        else { server_ = std::move(s); has_server_ = true; }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -490,20 +493,22 @@ public:
 
     HRESULT WINAPI GetNamespaceCount(ULONG *count) override
     {
-        if (!count) return WBEM_E_INVALID_PARAMETER;
+        if (!count || !tt_mem_writable(count, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
-        *count = (ULONG)namespaces_.size();
+        ULONG n = (ULONG)namespaces_.size();
         pthread_mutex_unlock(&lock_);
+        *count = n;
         return S_OK;
     }
 
     HRESULT WINAPI SetNamespaceAt(ULONG idx, LPCWSTR name) override
     {
-        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
+        std::u16string s;
+        if (!name || !tt_read_guest_wstr(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx > namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
-        if (idx == namespaces_.size()) namespaces_.push_back((const char16_t *)name);
-        else namespaces_.insert(namespaces_.begin() + (ptrdiff_t)idx, (const char16_t *)name);
+        if (idx == namespaces_.size()) namespaces_.push_back(std::move(s));
+        else namespaces_.insert(namespaces_.begin() + (ptrdiff_t)idx, std::move(s));
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -537,19 +542,21 @@ public:
 
     HRESULT WINAPI GetScopeCount(ULONG *count) override
     {
-        if (!count) return WBEM_E_INVALID_PARAMETER;
+        if (!count || !tt_mem_writable(count, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
-        *count = (ULONG)scopes_.size();
+        ULONG n = (ULONG)scopes_.size();
         pthread_mutex_unlock(&lock_);
+        *count = n;
         return S_OK;
     }
 
     HRESULT WINAPI SetScope(ULONG idx, LPWSTR cls) override
     {
-        if (!cls || !*cls) return WBEM_E_INVALID_PARAMETER;
+        std::u16string s;
+        if (!cls || !tt_read_guest_wstr(cls, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx > scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
-        path_scope sc; sc.cls = (const char16_t *)cls;
+        path_scope sc; sc.cls = std::move(s);
         if (idx == scopes_.size()) scopes_.push_back(std::move(sc));
         else scopes_[idx] = std::move(sc);
         pthread_mutex_unlock(&lock_);
@@ -558,8 +565,8 @@ public:
 
     HRESULT WINAPI SetScopeFromText(ULONG idx, LPWSTR text) override
     {
-        if (!text || !*text) return WBEM_E_INVALID_PARAMETER;
-        std::u16string s((const char16_t *)text);
+        std::u16string s;
+        if (!text || !tt_read_guest_wstr(text, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         path_scope sc;
         size_t sep = s.find_first_of(u".=");
         if (sep == std::u16string::npos) sc.cls = s;
@@ -622,9 +629,10 @@ public:
 
     HRESULT WINAPI SetClassName(LPCWSTR name) override
     {
-        if (!name) return WBEM_E_INVALID_PARAMETER;
+        std::u16string s;
+        if (!name || !tt_read_guest_wstr(name, s)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
-        cls_ = (const char16_t *)name;
+        cls_ = std::move(s);
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }

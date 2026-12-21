@@ -1256,20 +1256,22 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
     IWICBitmapFrameEncode_ *fr = nullptr;
     IPropertyBag2_ *bag = nullptr;
     HRESULT hr = e->CreateNewFrame(&fr, &bag);
-    if (SUCCEEDED(hr) && bag && params && container == GUID_ContainerFormatJpeg && tt_mem_readable(params, sizeof(UINT)) &&
-        params->Count <= 1024 && tt_mem_readable(params->Parameter, (size_t)params->Count * sizeof(EncoderParameter_)))
-        for (UINT i = 0; i < params->Count; i++) {
-            const EncoderParameter_ &p = params->Parameter[i];
-            if (p.Guid != EncoderQuality || p.NumberOfValues < 1 || p.Type != 4 /* EncoderParameterValueTypeLong */ ||
-                !p.Value || !tt_mem_readable(p.Value, sizeof(ULONG))) continue;
-            ULONG q = *(const ULONG *)p.Value;
-            PROPBAG2_ pb = {};
-            static const char16_t quality[] = u"ImageQuality";
-            pb.pstrName = (WCHAR *)quality;
-            PROPVARIANT v = {};
-            v.vt = 4 /* VT_R4 */; v.fltVal = (q > 100 ? 100 : q) / 100.0f;
-            bag->Write(1, &pb, &v);
-        }
+    if (SUCCEEDED(hr) && bag && params && container == GUID_ContainerFormatJpeg && tt_mem_readable(params, sizeof(UINT))) {
+        UINT count = params->Count;
+        if (count <= 1024 && tt_mem_readable(params->Parameter, (size_t)count * sizeof(EncoderParameter_)))
+            for (UINT i = 0; i < count; i++) {
+                EncoderParameter_ p = params->Parameter[i];
+                if (p.Guid != EncoderQuality || p.NumberOfValues < 1 || p.Type != 4 /* EncoderParameterValueTypeLong */ ||
+                    !p.Value || !tt_mem_readable(p.Value, sizeof(ULONG))) continue;
+                ULONG q = *(const ULONG *)p.Value;
+                PROPBAG2_ pb = {};
+                static const char16_t quality[] = u"ImageQuality";
+                pb.pstrName = (WCHAR *)quality;
+                PROPVARIANT v = {};
+                v.vt = 4 /* VT_R4 */; v.fltVal = (q > 100 ? 100 : q) / 100.0f;
+                bag->Write(1, &pb, &v);
+            }
+    }
     if (SUCCEEDED(hr)) hr = fr->Initialize(bag);
     if (SUCCEEDED(hr)) hr = fr->SetSize(b->w, b->h);
     if (SUCCEEDED(hr)) hr = fr->SetResolution(b->dpix, b->dpiy);

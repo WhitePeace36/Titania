@@ -836,10 +836,11 @@ static WINAPI BOOLEAN tt_PfxInsertPrefix(PREFIX_TABLE_ *table, PFX_STRING_ *pref
     if (!tt_probe_write_range(table, sizeof(*table), &st) ||
         !tt_probe_read_range(prefix, sizeof(*prefix), &st) ||
         !tt_probe_write_range(entry, sizeof(*entry), &st)) return FALSE;
-    if (prefix->Length > 0 && (!prefix->Buffer || !tt_probe_read_range(prefix->Buffer, prefix->Length, &st)))
+    PFX_STRING_ pfx = *prefix;
+    if (pfx.Length > 0 && (!pfx.Buffer || !tt_probe_read_range(pfx.Buffer, pfx.Length, &st)))
         return FALSE;
 
-    SHORT nlen = pfx_name_length(prefix->Buffer, prefix->Length);
+    SHORT nlen = pfx_name_length(pfx.Buffer, pfx.Length);
     PREFIX_TABLE_ENTRY_ **prev = &table->NextPrefixTree;
     PREFIX_TABLE_ENTRY_ *bucket = table->NextPrefixTree;
     while (bucket && bucket->NameLength > nlen) {
@@ -865,7 +866,7 @@ static WINAPI BOOLEAN tt_PfxInsertPrefix(PREFIX_TABLE_ *table, PFX_STRING_ *pref
         if (ce == entry) return FALSE;
         const char *cb = ce->Prefix ? ce->Prefix->Buffer : NULL;
         USHORT cl = ce->Prefix ? ce->Prefix->Length : 0;
-        int cmp = pfx_cmp_bytes(prefix->Buffer, prefix->Length, cb, cl);
+        int cmp = pfx_cmp_bytes(pfx.Buffer, pfx.Length, cb, cl);
         if (cmp == 0) return FALSE; /* Duplicate prefix */
         if (cmp < 0) {
             if (!cur->LeftChild) { go_left = true; break; }
@@ -933,10 +934,11 @@ static WINAPI PREFIX_TABLE_ENTRY_ *tt_PfxFindPrefix(PREFIX_TABLE_ *table, PFX_ST
     if (!table || !full_name) return NULL;
     if (!tt_probe_write_range(table, sizeof(*table), &st) ||
         !tt_probe_read_range(full_name, sizeof(*full_name), &st)) return NULL;
-    if (full_name->Length > 0 && (!full_name->Buffer || !tt_probe_read_range(full_name->Buffer, full_name->Length, &st)))
+    PFX_STRING_ fn = *full_name;
+    if (fn.Length > 0 && (!fn.Buffer || !tt_probe_read_range(fn.Buffer, fn.Length, &st)))
         return NULL;
 
-    SHORT full_nlen = pfx_name_length(full_name->Buffer, full_name->Length);
+    SHORT full_nlen = pfx_name_length(fn.Buffer, fn.Length);
     PREFIX_TABLE_ENTRY_ *bucket = table->NextPrefixTree;
     while (bucket) {
         PREFIX_TABLE_ENTRY_ *next_bucket = bucket->NextPrefixTree;
@@ -946,14 +948,14 @@ static WINAPI PREFIX_TABLE_ENTRY_ *tt_PfxFindPrefix(PREFIX_TABLE_ *table, PFX_ST
                 if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, "", 0))
                     return hit;
             } else {
-                int slen = pfx_component_slice(full_name->Buffer, full_name->Length, bucket->NameLength);
+                int slen = pfx_component_slice(fn.Buffer, fn.Length, bucket->NameLength);
                 if (slen >= 0) {
                     /* Try trailing-backslash form first (e.g. "\a\" is more specific than "\a") */
-                    if ((USHORT)slen < full_name->Length && full_name->Buffer[slen] == '\\' && slen > 0) {
-                        if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, full_name->Buffer, (USHORT)(slen + 1)))
+                    if ((USHORT)slen < fn.Length && fn.Buffer[slen] == '\\' && slen > 0) {
+                        if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, fn.Buffer, (USHORT)(slen + 1)))
                             return hit;
                     }
-                    if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, full_name->Buffer, (USHORT)slen))
+                    if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, fn.Buffer, (USHORT)slen))
                         return hit;
                 }
             }

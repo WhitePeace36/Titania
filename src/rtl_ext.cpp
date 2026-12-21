@@ -293,16 +293,18 @@ static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR 
 /* flags: 1 RTL_DUPLICATE_UNICODE_STRING_NULL_TERMINATE, 2 ..._ALLOCATE_NULL_STRING (only with 1) */
 static WINAPI NTSTATUS tt_RtlDuplicateUnicodeString(ULONG flags, const UNICODE_STRING *src, UNICODE_STRING *dst)
 {
-    if (!src || !dst || src->Length > src->MaximumLength || (!src->Length && src->MaximumLength && !src->Buffer) ||
+    if (!src || !dst) return ST_INVALID_PARAMETER;
+    UNICODE_STRING s = *src;
+    if (s.Length > s.MaximumLength || (!s.Length && s.MaximumLength && !s.Buffer) ||
         flags == 2 || flags > 3) return ST_INVALID_PARAMETER;
-    if (!src->Length && flags != 3) { dst->Length = dst->MaximumLength = 0; dst->Buffer = NULL; return ST_SUCCESS; }
-    unsigned max = src->Length + (flags ? 2u : 0u);
+    if (!s.Length && flags != 3) { dst->Length = dst->MaximumLength = 0; dst->Buffer = NULL; return ST_SUCCESS; }
+    unsigned max = s.Length + (flags ? 2u : 0u);
     if (max > 0xFFFF) return ST_INVALID_PARAMETER;
     WCHAR *b = (WCHAR *)tt_heap_alloc(max ? max : 2, false);
     if (!b) return ST_NO_MEMORY;
-    memcpy(b, src->Buffer, src->Length);
-    if (flags) b[src->Length / 2] = 0;
-    dst->Buffer = b; dst->Length = src->Length; dst->MaximumLength = (USHORT)max;
+    if (s.Length) memcpy(b, s.Buffer, s.Length);
+    if (flags) b[s.Length / 2] = 0;
+    dst->Buffer = b; dst->Length = s.Length; dst->MaximumLength = (USHORT)max;
     return ST_SUCCESS;
 }
 static WINAPI void tt_RtlEraseUnicodeString(UNICODE_STRING *s)

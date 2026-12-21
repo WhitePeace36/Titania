@@ -1015,25 +1015,26 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
 {
     if (!sa) return S_OK;
     if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) return E_POINTER;
-    if (sa->cDims == 0 || sa->cbElements == 0) return S_OK;
-    ULONG count = sa->rgsabound[0].cElements;
+    SAFEARRAY snap = *sa;
+    if (snap.cDims == 0 || snap.cbElements == 0) return S_OK;
+    ULONG count = snap.rgsabound[0].cElements;
     if (count == 0) return S_OK;
-    if (!sa->pvData) return E_INVALIDARG;
+    if (!snap.pvData) return E_INVALIDARG;
     if (count > 4096) count = 4096;
     size_t total_bytes = 0;
-    if (!tt::checked_mul((size_t)count, (size_t)sa->cbElements, &total_bytes)) return E_INVALIDARG;
-    if (!tt_mem_readable(sa->pvData, total_bytes)) return E_POINTER;
+    if (!tt::checked_mul((size_t)count, (size_t)snap.cbElements, &total_bytes)) return E_INVALIDARG;
+    if (!tt_mem_readable(snap.pvData, total_bytes)) return E_POINTER;
 
-    const bool is_variant = (sa->cbElements >= sizeof(VARIANT)) &&
-                            (((sa->fFeatures & FADF_VARIANT) != 0) || (sa->cbElements == sizeof(VARIANT)));
-    const bool is_bstr = !is_variant && (sa->cbElements >= sizeof(BSTR)) &&
-                         (((sa->fFeatures & FADF_BSTR) != 0) || (sa->cbElements == sizeof(BSTR)));
+    const bool is_variant = (snap.cbElements >= sizeof(VARIANT)) &&
+                            (((snap.fFeatures & FADF_VARIANT) != 0) || (snap.cbElements == sizeof(VARIANT)));
+    const bool is_bstr = !is_variant && (snap.cbElements >= sizeof(BSTR)) &&
+                         (((snap.fFeatures & FADF_BSTR) != 0) || (snap.cbElements == sizeof(BSTR)));
     if (!is_variant && !is_bstr) return E_INVALIDARG;
 
     for (ULONG i = 0; i < count && accum.size() < MAX_WEB_CHARS; i++) {
         if (is_variant) {
             VARIANT v;
-            memcpy(&v, (const uint8_t *)sa->pvData + (size_t)i * sa->cbElements, sizeof(VARIANT));
+            memcpy(&v, (const uint8_t *)snap.pvData + (size_t)i * snap.cbElements, sizeof(VARIANT));
             BSTR b = nullptr;
             LONG iv = 0;
             if (extract_variant_bstr(v, &b)) {
@@ -1048,7 +1049,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
             }
         } else if (is_bstr) {
             BSTR b = nullptr;
-            memcpy(&b, (const uint8_t *)sa->pvData + (size_t)i * sa->cbElements, sizeof(BSTR));
+            memcpy(&b, (const uint8_t *)snap.pvData + (size_t)i * snap.cbElements, sizeof(BSTR));
             if (b) {
                 std::u16string part;
                 if (read_wstr((const WCHAR *)b, part)) accum += part;

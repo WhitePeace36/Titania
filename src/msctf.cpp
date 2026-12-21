@@ -2436,6 +2436,7 @@ public:
 
 static pthread_mutex_t g_tm_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, ThreadMgrImpl *> g_thread_mgrs;
+static size_t g_thread_mgrs_count = 0;
 static pthread_once_t g_tm_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_tm_tls_key;
 static pthread_mutex_t g_client_id_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2452,6 +2453,7 @@ static void tm_thread_exit_cleanup(void *arg)
     if (it != g_thread_mgrs.end()) {
         if (it->second->try_addref()) tm = it->second;
         g_thread_mgrs.erase(it);
+        __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_tm_lock);
     if (tm) {
@@ -2468,16 +2470,19 @@ static void init_tm_tls_key(void)
 HRESULT WINAPI ThreadMgrImpl::ClientIdTearOff::GetClientId(const GUID &rclsid, TfClientId *ptid)
 {
     if (!ptid || !tt_mem_writable(ptid, sizeof(TfClientId))) return E_INVALIDARG;
+    GUID g;
+    if (!SinkTable::read_refguid(rclsid, &g)) return E_INVALIDARG;
+    TfClientId id;
     pthread_mutex_lock(&g_client_id_lock);
-    auto it = g_client_ids.find(rclsid);
+    auto it = g_client_ids.find(g);
     if (it != g_client_ids.end()) {
-        *ptid = it->second;
+        id = it->second;
     } else {
-        TfClientId id = g_next_clsid_tid++;
-        g_client_ids[rclsid] = id;
-        *ptid = id;
+        id = g_next_clsid_tid++;
+        g_client_ids[g] = id;
     }
     pthread_mutex_unlock(&g_client_id_lock);
+    *ptid = id;
     return S_OK;
 }
 
@@ -2488,8 +2493,10 @@ ULONG WINAPI ThreadMgrImpl::Release()
         pthread_mutex_lock(&g_tm_lock);
         if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
             auto it = g_thread_mgrs.find(thread_id_);
-            if (it != g_thread_mgrs.end() && it->second == this)
+            if (it != g_thread_mgrs.end() && it->second == this) {
                 g_thread_mgrs.erase(it);
+                __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&g_tm_lock);
             delete this;
             return 0;
@@ -2523,6 +2530,7 @@ static HRESULT get_or_create_thread_mgr(bool create, const GUID &iid, void **out
             return E_OUTOFMEMORY;
         }
         g_thread_mgrs[tid] = tm;
+        __atomic_store_n(&g_thread_mgrs_count, g_thread_mgrs.size(), __ATOMIC_RELEASE);
         created = true;
     }
     pthread_mutex_unlock(&g_tm_lock);
@@ -3957,14 +3965,19 @@ struct InputScopeData {
 
 static pthread_mutex_t g_scope_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, InputScopeData> g_hwnd_scopes;
+static size_t g_hwnd_scopes_count = 0;
 
 extern "C" void tt_msctf_window_destroyed(HWND h)
 {
     if (!h) return;
-    pthread_mutex_lock(&g_scope_lock);
-    g_hwnd_scopes.erase(h);
-    pthread_mutex_unlock(&g_scope_lock);
+    if (__atomic_load_n(&g_hwnd_scopes_count, __ATOMIC_ACQUIRE) != 0) {
+        pthread_mutex_lock(&g_scope_lock);
+        if (g_hwnd_scopes.erase(h))
+            __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_scope_lock);
+    }
 
+    if (__atomic_load_n(&g_thread_mgrs_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<ThreadMgrImpl *> tms;
     pthread_mutex_lock(&g_tm_lock);
     for (auto &kv : g_thread_mgrs)
@@ -4290,6 +4303,7 @@ static HRESULT WINAPI tt_SetInputScope(HWND hwnd, DWORD inputscope)
     d.scopes.push_back(inputscope);
     pthread_mutex_lock(&g_scope_lock);
     g_hwnd_scopes[hwnd] = std::move(d);
+    __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_scope_lock);
     return S_OK;
 }
@@ -4339,6 +4353,7 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
 
     pthread_mutex_lock(&g_scope_lock);
     g_hwnd_scopes[hwnd] = std::move(d);
+    __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_scope_lock);
     return S_OK;
 }
@@ -4355,6 +4370,7 @@ static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
     }
     pthread_mutex_lock(&g_scope_lock);
     g_hwnd_scopes[hwnd] = std::move(d);
+    __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_scope_lock);
     return S_OK;
 }

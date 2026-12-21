@@ -398,6 +398,13 @@ static std::unordered_map<uintptr_t, WORD> w32_hwnd_fnid;
 static std::unordered_map<uintptr_t, void *> w32_hwnd_dlginfo;
 static std::unordered_map<uintptr_t, void *> w32_hwnd_mdiinfo;
 static std::unordered_map<uintptr_t, std::unordered_map<UINT, int64_t>> w32_hwnd_priv;
+static size_t w32_hwnd_state_count = 0;
+static inline void w32_sync_hwnd_count_locked()
+{
+    __atomic_store_n(&w32_hwnd_state_count,
+        w32_hwnd_imc.size() + w32_hwnd_fnid.size() + w32_hwnd_dlginfo.size() + w32_hwnd_mdiinfo.size() + w32_hwnd_priv.size(),
+        __ATOMIC_RELEASE);
+}
 static std::unordered_map<uintptr_t, ULONG_PTR> w32_icon_param;
 
 struct w32_icon_cache_entry {
@@ -417,6 +424,7 @@ struct w32_dib_brush_info {
     UINT usage;
 };
 static std::unordered_map<uintptr_t, w32_dib_brush_info> w32_dib_brushes;
+static size_t w32_dib_brush_count = 0;
 
 struct w32_sys_pen_entry {
     HANDLE pen;
@@ -598,6 +606,7 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
         bi.usage = coloruse;
         pthread_mutex_lock(&w32_state_lock);
         w32_dib_brushes[(uintptr_t)h] = std::move(bi);
+        __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
         pthread_mutex_unlock(&w32_state_lock);
     }
     return h;
@@ -1779,6 +1788,7 @@ static WINAPI BOOL tt_NtUserDestroyInputContext(HANDLE handle)
         if (hit->second == handle) hit = w32_hwnd_imc.erase(hit);
         else ++hit;
     }
+    w32_sync_hwnd_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     if (real_h) {
         W32_FN(BOOL, "imm32", ImmDestroyContext, HANDLE);
@@ -1813,6 +1823,7 @@ void tt_win32u_thread_exit(DWORD tid)
                 if (drop) hit = w32_hwnd_imc.erase(hit);
                 else ++hit;
             }
+            w32_sync_hwnd_count_locked();
         }
     }
     pthread_mutex_unlock(&w32_state_lock);
@@ -1936,6 +1947,7 @@ static WINAPI UINT tt_NtUserAssociateInputContext(HWND hwnd, HANDLE ctx, ULONG f
     pthread_mutex_lock(&w32_state_lock);
     if (flags & 0x0010u /* IACE_DEFAULT */) w32_hwnd_imc.erase((uintptr_t)hwnd);
     else w32_hwnd_imc[(uintptr_t)hwnd] = ctx;
+    w32_sync_hwnd_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     return r;
 }
@@ -2475,6 +2487,7 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
         w32_hwnd_dlginfo[(uintptr_t)hwnd] = (void *)param;
+        w32_sync_hwnd_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return 0;
     }
@@ -2483,6 +2496,7 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
         w32_hwnd_mdiinfo[(uintptr_t)hwnd] = (void *)param;
+        w32_sync_hwnd_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return 0;
     }
@@ -2511,6 +2525,7 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         pthread_mutex_lock(&w32_state_lock);
         int64_t prev = w32_hwnd_priv[(uintptr_t)hwnd][sp.offset];
         w32_hwnd_priv[(uintptr_t)hwnd][sp.offset] = sp.value;
+        w32_sync_hwnd_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return (ULONG_PTR)prev;
     }
@@ -3649,19 +3664,23 @@ static WINAPI ULONG_PTR tt_NtUserSetClassLongPtr(HWND hwnd, INT offset, LONG_PTR
 
 static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32_SET_CLIPBOARD_PARAMS *params)
 {
-    if (params && !w32_probe_w(params, sizeof(*params))) return W32_ST_ACCESS_VIOLATION;
+    W32_SET_CLIPBOARD_PARAMS snap{};
+    if (params) {
+        if (!w32_probe_w(params, sizeof(*params))) return W32_ST_ACCESS_VIOLATION;
+        memcpy(&snap, params, sizeof(snap));
+    }
     HANDLE h = handle;
     bool allocated = false;
-    if (!h && params && params->data && params->size) {
-        if (!w32_probe_r(params->data, params->size)) return W32_ST_ACCESS_VIOLATION;
-        h = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, params->size);
+    if (!h && params && snap.data && snap.size) {
+        if (!w32_probe_r(snap.data, snap.size)) return W32_ST_ACCESS_VIOLATION;
+        h = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, snap.size);
         if (!h) return W32_ST_NO_MEMORY;
         void *dst = tt_GlobalLock(h);
         if (!dst) {
             tt_GlobalFree(h);
             return W32_ST_NO_MEMORY;
         }
-        memcpy(dst, params->data, params->size);
+        memcpy(dst, snap.data, snap.size);
         tt_GlobalUnlock(h);
         allocated = true;
     }
@@ -3781,6 +3800,7 @@ static WINAPI BOOL tt_NtUserSetWindowFNID(HWND hwnd, WORD fnid)
     if (!fn || !fn(hwnd)) return FALSE;
     pthread_mutex_lock(&w32_state_lock);
     w32_hwnd_fnid[(uintptr_t)hwnd] = fnid;
+    w32_sync_hwnd_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     return TRUE;
 }
@@ -4263,6 +4283,7 @@ static WINAPI ULONG_PTR tt_NtGdiDeleteObjectApp(ULONG_PTR a1)
     if (ok && ot == W32_OBJ_BRUSH) {
         pthread_mutex_lock(&w32_state_lock);
         w32_dib_brushes.erase((uintptr_t)obj);
+        __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
         pthread_mutex_unlock(&w32_state_lock);
     }
     return (ULONG_PTR)ok;
@@ -4369,6 +4390,7 @@ static WINAPI ULONG_PTR tt_NtUserDestroyWindow(ULONG_PTR a1)
         w32_hwnd_mdiinfo.erase(key);
         w32_hwnd_priv.erase(key);
         w32_hwnd_imc.erase(key);
+        w32_sync_hwnd_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
     }
     return (ULONG_PTR)ok;
@@ -4550,6 +4572,7 @@ std::unordered_map<const void *, DWORD> g_w32_job_ui_limits;
 std::unordered_map<const void *, DWORD> g_w32_job_ui_exceptions;
 std::unordered_map<DWORD, DWORD> g_w32_power_throttle_procs;
 std::unordered_map<DWORD, HWND> g_w32_shell_special_hwnds;
+static size_t w32_shell_hwnd_count = 0;
 DWORD g_w32_process_caps = 0;
 BOOL g_w32_force_max_touchpad = FALSE;
 } // namespace
@@ -4670,27 +4693,30 @@ void tt_win32u_window_destroyed(HWND h)
 {
     if (!h) return;
     uintptr_t k = (uintptr_t)h;
-    {
+    if (__atomic_load_n(&w32_hwnd_state_count, __ATOMIC_ACQUIRE) != 0) {
         tt::ScopedLock lk(w32_state_lock);
         w32_hwnd_imc.erase(k);
         w32_hwnd_fnid.erase(k);
         w32_hwnd_dlginfo.erase(k);
         w32_hwnd_mdiinfo.erase(k);
         w32_hwnd_priv.erase(k);
+        w32_sync_hwnd_count_locked();
     }
-    {
+    if (__atomic_load_n(&w32_shell_hwnd_count, __ATOMIC_ACQUIRE) != 0) {
         tt::ScopedLock lk(g_w32_ext26_lock);
         for (auto it = g_w32_shell_special_hwnds.begin(); it != g_w32_shell_special_hwnds.end(); ) {
             if (it->second == h) it = g_w32_shell_special_hwnds.erase(it);
             else ++it;
         }
+        __atomic_store_n(&w32_shell_hwnd_count, g_w32_shell_special_hwnds.size(), __ATOMIC_RELEASE);
     }
 }
 void tt_win32u_gdi_obj_erase(HGDIOBJ h)
 {
-    if (!h) return;
+    if (!h || __atomic_load_n(&w32_dib_brush_count, __ATOMIC_ACQUIRE) == 0) return;
     tt::ScopedLock lk(w32_state_lock);
     w32_dib_brushes.erase((uintptr_t)h);
+    __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
 }
 void tt_win32u_job_destroyed(const void *job_data)
 {
@@ -4811,6 +4837,7 @@ static WINAPI BOOL tt_NtUserSetShellSpecialWindow(HWND hwnd, DWORD kind)
     tt::ScopedLock lk(g_w32_ext26_lock);
     if (hwnd) g_w32_shell_special_hwnds[kind] = hwnd;
     else g_w32_shell_special_hwnds.erase(kind);
+    __atomic_store_n(&w32_shell_hwnd_count, g_w32_shell_special_hwnds.size(), __ATOMIC_RELEASE);
     return TRUE;
 }
 

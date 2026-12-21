@@ -862,17 +862,27 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI get_status(LONG *s) override
     {
-        if (!s) return E_POINTER;
-        tt::ScopedLock l(mu);
-        *s = status;
-        return state == COMPLETE ? S_OK : (version >= 6 ? (HRESULT)0xc00c023f : E_FAIL);
+        if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER;
+        LONG st = 0;
+        HRESULT hr;
+        {
+            tt::ScopedLock l(mu);
+            st = status;
+            hr = state == COMPLETE ? S_OK : (version >= 6 ? (HRESULT)0xc00c023f : E_FAIL);
+        }
+        *s = st;
+        return hr;
     }
     HRESULT WINAPI get_statusText(BSTR *s) override
     {
-        if (!s) return E_POINTER;
-        tt::ScopedLock l(mu);
-        if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
-        *s = bstr(status_text);
+        if (!s || !tt_mem_writable(s, sizeof(BSTR))) return E_POINTER;
+        std::string txt;
+        {
+            tt::ScopedLock l(mu);
+            if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
+            txt = status_text;
+        }
+        *s = bstr(txt);
         return S_OK;
     }
     /* the charset of the Content-Type header, or "" */
@@ -977,10 +987,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI get_readyState(LONG *s) override
     {
-        if (!s) return E_POINTER;
+        if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER;
         deliver_if_polled();
-        tt::ScopedLock l(mu);
-        *s = state;
+        LONG st = 0;
+        {
+            tt::ScopedLock l(mu);
+            st = state;
+        }
+        *s = st;
         return S_OK;
     }
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override

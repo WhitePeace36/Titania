@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <new>
 #include <string>
@@ -1360,7 +1361,7 @@ struct SnmpApiState {
     std::unordered_map<void *, size_t> allocs;
     DWORD log_level = 0;
     DWORD log_type = 0;
-    std::vector<SnmpTrapRecord> trap_queue;
+    std::deque<SnmpTrapRecord> trap_queue;
     DWORD reported_events = 0;
     std::string last_debug_line;
 };
@@ -1488,31 +1489,33 @@ static WINAPI INT tt_SnmpUtilOidAppend(AsnObjectIdentifier_ *pOidDst, const AsnO
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (pOidSrc->idLength == 0 || !pOidSrc->ids) return 1;
+    AsnObjectIdentifier_ src = *pOidSrc;
+    if (src.idLength == 0 || !src.ids) return 1;
     if (!tt_mem_writable(pOidDst, sizeof(*pOidDst))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    AsnObjectIdentifier_ dst = *pOidDst;
     size_t src_bytes = 0, dst_bytes = 0, new_len = 0, total_bytes = 0;
-    if (!tt::checked_mul((size_t)pOidSrc->idLength, sizeof(UINT), &src_bytes) ||
-        !tt_mem_readable(pOidSrc->ids, src_bytes) ||
-        !tt::checked_add((size_t)pOidDst->idLength, (size_t)pOidSrc->idLength, &new_len) ||
+    if (!tt::checked_mul((size_t)src.idLength, sizeof(UINT), &src_bytes) ||
+        !tt_mem_readable(src.ids, src_bytes) ||
+        !tt::checked_add((size_t)dst.idLength, (size_t)src.idLength, &new_len) ||
         !tt::checked_mul(new_len, sizeof(UINT), &total_bytes) || total_bytes > (1u << 20)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (pOidDst->idLength > 0) {
-        if (!pOidDst->ids || !tt::checked_mul((size_t)pOidDst->idLength, sizeof(UINT), &dst_bytes) ||
-            !tt_mem_readable(pOidDst->ids, dst_bytes)) {
+    if (dst.idLength > 0) {
+        if (!dst.ids || !tt::checked_mul((size_t)dst.idLength, sizeof(UINT), &dst_bytes) ||
+            !tt_mem_readable(dst.ids, dst_bytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         }
     }
     UINT *nb = (UINT *)tt_SnmpUtilMemAlloc((UINT)total_bytes);
     if (!nb) return 0;
-    if (dst_bytes) memcpy(nb, pOidDst->ids, dst_bytes);
-    memcpy(nb + pOidDst->idLength, pOidSrc->ids, src_bytes);
-    if (pOidDst->ids) tt_SnmpUtilMemFree(pOidDst->ids);
+    if (dst_bytes) memcpy(nb, dst.ids, dst_bytes);
+    memcpy(nb + dst.idLength, src.ids, src_bytes);
+    if (dst.ids) tt_SnmpUtilMemFree(dst.ids);
     pOidDst->ids = nb;
     pOidDst->idLength = (UINT)new_len;
     return 1;
@@ -1740,16 +1743,17 @@ static WINAPI INT tt_SnmpUtilVarBindListCpy(SnmpVarBindList_ *pDst, const SnmpVa
 static WINAPI void tt_SnmpUtilVarBindListFree(SnmpVarBindList_ *pVbl)
 {
     if (!pVbl || !tt_mem_writable(pVbl, sizeof(*pVbl))) return;
-    if (pVbl->list) {
-        size_t bytes = 0;
-        if (tt::checked_mul((size_t)pVbl->len, sizeof(SnmpVarBind_), &bytes) &&
-            tt_mem_writable(pVbl->list, bytes)) {
-            for (UINT i = 0; i < pVbl->len; i++) tt_SnmpUtilVarBindFree(&pVbl->list[i]);
-        }
-        tt_SnmpUtilMemFree(pVbl->list);
-    }
+    SnmpVarBindList_ vbl = *pVbl;
     pVbl->list = nullptr;
     pVbl->len = 0;
+    if (vbl.list) {
+        size_t bytes = 0;
+        if (tt::checked_mul((size_t)vbl.len, sizeof(SnmpVarBind_), &bytes) &&
+            tt_mem_writable(vbl.list, bytes)) {
+            for (UINT i = 0; i < vbl.len; i++) tt_SnmpUtilVarBindFree(&vbl.list[i]);
+        }
+        tt_SnmpUtilMemFree(vbl.list);
+    }
 }
 
 static bool snmp_parse_hex_byte(char hi, char lo, BYTE *out)
@@ -1771,12 +1775,13 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
     SnmpTrapRecord rec;
     if (ent) {
         if (!tt_mem_readable(ent, sizeof(*ent))) return false;
-        if (ent->idLength > 0) {
+        AsnObjectIdentifier_ es = *ent;
+        if (es.idLength > 0) {
             size_t b = 0;
-            if (!ent->ids || !tt::checked_mul((size_t)ent->idLength, sizeof(UINT), &b) ||
-                b > (1u << 16) || !tt_mem_readable(ent->ids, b))
+            if (!es.ids || !tt::checked_mul((size_t)es.idLength, sizeof(UINT), &b) ||
+                b > (1u << 16) || !tt_mem_readable(es.ids, b))
                 return false;
-            rec.enterprise.assign(ent->ids, ent->ids + ent->idLength);
+            rec.enterprise.assign(es.ids, es.ids + es.idLength);
         }
     } else {
         rec.enterprise.assign(g_ms_enterprise_ids, g_ms_enterprise_ids + 12);
@@ -1786,13 +1791,14 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
     rec.timestamp = ts;
     if (vbl) {
         if (!tt_mem_readable(vbl, sizeof(*vbl))) return false;
-        if (vbl->len > 0) {
+        SnmpVarBindList_ vs = *vbl;
+        if (vs.len > 0) {
             size_t b = 0;
-            if (!vbl->list || !tt::checked_mul((size_t)vbl->len, sizeof(SnmpVarBind_), &b) ||
-                b > (1u << 20) || !tt_mem_readable(vbl->list, b))
+            if (!vs.list || !tt::checked_mul((size_t)vs.len, sizeof(SnmpVarBind_), &b) ||
+                b > (1u << 20) || !tt_mem_readable(vs.list, b))
                 return false;
-            for (UINT i = 0; i < vbl->len; i++) {
-                const SnmpVarBind_ &vb = vbl->list[i];
+            for (UINT i = 0; i < vs.len; i++) {
+                SnmpVarBind_ vb = vs.list[i];
                 SnmpTrapRecord::VbEntry ve;
                 if (vb.name.idLength > 0 && vb.name.ids) {
                     size_t nb = 0;
@@ -1841,7 +1847,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
     }
     auto &st = snmp_state();
     tt::ScopedLock lk(st.mu);
-    if (st.trap_queue.size() >= 64) st.trap_queue.erase(st.trap_queue.begin());
+    if (st.trap_queue.size() >= 64) st.trap_queue.pop_front();
     st.trap_queue.push_back(std::move(rec));
     return true;
 }
@@ -1852,7 +1858,7 @@ static bool snmp_pop_trap(SnmpTrapRecord &out)
     tt::ScopedLock lk(st.mu);
     if (st.trap_queue.empty()) return false;
     out = std::move(st.trap_queue.front());
-    st.trap_queue.erase(st.trap_queue.begin());
+    st.trap_queue.pop_front();
     return true;
 }
 
@@ -2615,7 +2621,7 @@ struct WinSnmpSession {
     void *cb = nullptr;
     void *cb_data = nullptr;
     DWORD last_error = 0;
-    std::vector<WinSnmpQueuedMsg> inbox;
+    std::deque<WinSnmpQueuedMsg> inbox;
     std::vector<WinSnmpReg> regs;
 };
 
@@ -2649,58 +2655,60 @@ static bool wsnmp_read_vb(const smiOID_ *name, const smiVALUE_ *val, WinSnmpVb &
     err_out = 0;
     out = WinSnmpVb{};
     if (!name || !tt_mem_readable(name, sizeof(*name))) { err_out = SNMPAPI_OID_INVALID_; return false; }
-    if (name->len > 0) {
+    smiOID_ n = *name;
+    if (n.len > 0) {
         size_t nb = 0;
-        if (!name->ptr || name->len > 128u || !tt::checked_mul((size_t)name->len, sizeof(uint32_t), &nb) ||
-            !tt_mem_readable(name->ptr, nb)) {
+        if (!n.ptr || n.len > 128u || !tt::checked_mul((size_t)n.len, sizeof(uint32_t), &nb) ||
+            !tt_mem_readable(n.ptr, nb)) {
             err_out = SNMPAPI_OID_INVALID_;
             return false;
         }
-        out.oid.assign(name->ptr, name->ptr + name->len);
+        out.oid.assign(n.ptr, n.ptr + n.len);
     }
     if (!val) {
         out.syntax = 0x05; /* SNMP_SYNTAX_NULL */
         return true;
     }
     if (!tt_mem_readable(val, sizeof(*val))) { err_out = SNMPAPI_SYNTAX_INVALID_; return false; }
-    out.syntax = val->syntax;
-    switch (val->syntax) {
+    smiVALUE_ v = *val;
+    out.syntax = v.syntax;
+    switch (v.syntax) {
     case 0x02: /* INT */
-        out.snum = val->value.sNumber;
+        out.snum = v.value.sNumber;
         break;
     case 0x41: /* CNTR32 */
     case 0x42: /* GAUGE32 */
     case 0x43: /* TIMETICKS */
     case 0x47: /* UINT32 */
-        out.unum = val->value.uNumber;
+        out.unum = v.value.uNumber;
         break;
     case 0x46: /* CNTR64 */
-        out.c64 = val->value.hNumber;
+        out.c64 = v.value.hNumber;
         break;
     case 0x03: /* BITS */
     case 0x04: /* OCTETS */
     case 0x40: /* IPADDR */
     case 0x44: /* OPAQUE */
     case 0x45: /* NSAPADDR */
-        if (val->value.string.len > 0) {
-            if (!val->value.string.ptr || val->value.string.len > (1u << 20) ||
-                !tt_mem_readable(val->value.string.ptr, val->value.string.len)) {
+        if (v.value.string.len > 0) {
+            if (!v.value.string.ptr || v.value.string.len > (1u << 20) ||
+                !tt_mem_readable(v.value.string.ptr, v.value.string.len)) {
                 err_out = SNMPAPI_SIZE_INVALID_;
                 return false;
             }
-            out.octets.assign(val->value.string.ptr, val->value.string.ptr + val->value.string.len);
+            out.octets.assign(v.value.string.ptr, v.value.string.ptr + v.value.string.len);
         }
         break;
     case 0x06: /* OID */
-        if (val->value.oid.len > 0) {
+        if (v.value.oid.len > 0) {
             size_t ob = 0;
-            if (!val->value.oid.ptr || val->value.oid.len > 128u ||
-                !tt::checked_mul((size_t)val->value.oid.len, sizeof(uint32_t), &ob) ||
-                !tt_mem_readable(val->value.oid.ptr, ob)) {
+            if (!v.value.oid.ptr || v.value.oid.len > 128u ||
+                !tt::checked_mul((size_t)v.value.oid.len, sizeof(uint32_t), &ob) ||
+                !tt_mem_readable(v.value.oid.ptr, ob)) {
                 err_out = SNMPAPI_OID_INVALID_;
                 return false;
             }
-            out.val_oid.assign(val->value.oid.ptr, val->value.oid.ptr + val->value.oid.len);
+            out.val_oid.assign(v.value.oid.ptr, v.value.oid.ptr + v.value.oid.len);
         }
         break;
     case 0x05: /* NULL */
@@ -3614,7 +3622,7 @@ static WINAPI DWORD tt_SnmpSendMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE c
     qm.dst_addr = dit->second.addr;
     qm.context = cit->second.data;
     qm.pdu = pit->second;
-    if (sit->second.inbox.size() >= 64) sit->second.inbox.erase(sit->second.inbox.begin());
+    if (sit->second.inbox.size() >= 64) sit->second.inbox.pop_front();
     sit->second.inbox.push_back(std::move(qm));
     return SNMPAPI_SUCCESS_;
 }
@@ -3637,7 +3645,7 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
             return SNMPAPI_FAILURE_;
         }
         WinSnmpQueuedMsg qm = std::move(sit->second.inbox.front());
-        sit->second.inbox.erase(sit->second.inbox.begin());
+        sit->second.inbox.pop_front();
         if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, qm.src_addr }; }
         if (pDst) { odst = (HANDLE)(st.next_handle++); st.entities[odst] = WinSnmpEntity{ sess, qm.dst_addr }; }
         if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::move(qm.context) }; }
@@ -3659,12 +3667,13 @@ static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE 
     std::vector<uint32_t> noid;
     if (notf) {
         if (!tt_mem_readable(notf, sizeof(*notf))) return SNMPAPI_FAILURE_;
-        if (notf->len > 0) {
+        smiOID_ ns = *notf;
+        if (ns.len > 0) {
             size_t nb = 0;
-            if (!notf->ptr || notf->len > 128u || !tt::checked_mul((size_t)notf->len, sizeof(uint32_t), &nb) ||
-                !tt_mem_readable(notf->ptr, nb))
+            if (!ns.ptr || ns.len > 128u || !tt::checked_mul((size_t)ns.len, sizeof(uint32_t), &nb) ||
+                !tt_mem_readable(ns.ptr, nb))
                 return SNMPAPI_FAILURE_;
-            noid.assign(notf->ptr, notf->ptr + notf->len);
+            noid.assign(ns.ptr, ns.ptr + ns.len);
         }
     }
     auto &st = wsnmp_state();
@@ -4728,7 +4737,7 @@ struct ClusNotifyEvent {
 struct ClusNotifyPort {
     struct Reg { DWORD filter; HANDLE obj; uintptr_t key; };
     std::vector<Reg> regs;
-    std::vector<ClusNotifyEvent> events;
+    std::deque<ClusNotifyEvent> events;
 };
 
 struct ClusState {
@@ -5018,7 +5027,7 @@ static WINAPI DWORD tt_GetClusterNotify(HANDLE hChange, uintptr_t *pKey, DWORD *
         if (nit == st.notifies.end()) return ERROR_INVALID_HANDLE;
         if (nit->second.events.empty()) return ERR_WAIT_TIMEOUT_;
         ev = std::move(nit->second.events.front());
-        nit->second.events.erase(nit->second.events.begin());
+        nit->second.events.pop_front();
     }
     if (pKey) *pKey = ev.key;
     if (pFilter) *pFilter = ev.filter;

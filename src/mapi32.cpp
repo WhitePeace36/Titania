@@ -880,8 +880,9 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     if (!lpDest || !lpSrc || !lpAllocMore) return MAPI_E_INVALID_PARAMETER;
     if (!tt_mem_writable(lpDest, sizeof(SPropValue)) || !tt_mem_readable(lpSrc, sizeof(SPropValue)))
         return MAPI_E_INVALID_PARAMETER;
-    *lpDest = *lpSrc;
-    USHORT pt = PROP_TYPE(lpSrc->ulPropTag);
+    SPropValue src = *lpSrc;
+    *lpDest = src;
+    USHORT pt = PROP_TYPE(src.ulPropTag);
     if (!is_valid_prop_type(pt)) return MAPI_E_INVALID_PARAMETER;
     auto alloc = [&](ULONG cb, LPVOID *out) -> SCODE {
         if (lpAllocMore == mapi_alloc_more_cb) return lpAllocMore(cb, lpObject, out);
@@ -922,19 +923,22 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
             lpDest->Value.lpszW = (LPWSTR)mem;
         }
         break;
-    case PT_BINARY:
-        if (lpSrc->Value.bin.cb) {
-            if (!lpSrc->Value.bin.lpb || !tt_mem_readable(lpSrc->Value.bin.lpb, lpSrc->Value.bin.cb))
+    case PT_BINARY: {
+        ULONG cb = src.Value.bin.cb;
+        const BYTE *lpb = src.Value.bin.lpb;
+        if (cb) {
+            if (!lpb || !tt_mem_readable(lpb, cb))
                 return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
-            SCODE sc = alloc(lpSrc->Value.bin.cb, &mem);
+            SCODE sc = alloc(cb, &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, lpSrc->Value.bin.lpb, lpSrc->Value.bin.cb);
+            memcpy(mem, lpb, cb);
             lpDest->Value.bin.lpb = (BYTE *)mem;
         } else {
             lpDest->Value.bin.lpb = nullptr;
         }
         break;
+    }
     default:
         if (pt & MV_FLAG) {
             ULONG c = lpSrc->Value.MVl.cValues;
