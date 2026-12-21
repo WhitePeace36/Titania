@@ -3721,12 +3721,12 @@ static void test_dup_access(void)
     HANDLE me_q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
     HANDLE me_dup = OpenProcess(PROCESS_DUP_HANDLE, FALSE, GetCurrentProcessId());
     CHECK(q && dup && me_q && me_dup);
-    /* into another process: the target handle lacks the right */
+    /* into another process: the target handle lacks the right (Win11 26100: NtDuplicateObject leaves *dst untouched on STATUS_ACCESS_DENIED) */
     SetLastError(0xdead);
-    CHECK(!DuplicateHandle(self_p, ev, q, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED && !d);
-    /* out of another process: the source handle lacks it (nothing is closed there or here) */
+    CHECK(!DuplicateHandle(self_p, ev, q, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED && d == (HANDLE)0x1234);
+    /* out of another process: the source handle lacks it (nothing is closed there or here; *dst untouched) */
     d = (HANDLE)0x1234; SetLastError(0xdead);
-    CHECK(!DuplicateHandle(q, (HANDLE)(ULONG_PTR)4, self_p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED && !d);
+    CHECK(!DuplicateHandle(q, (HANDLE)(ULONG_PTR)4, self_p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED && d == (HANDLE)0x1234);
     /* a real handle to ourselves without the right fails too, with one it works */
     SetLastError(0xdead);
     CHECK(!DuplicateHandle(me_q, ev, self_p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED);

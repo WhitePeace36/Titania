@@ -117,10 +117,15 @@ int main(int argc, char **argv)
     CHECK(!find(0x80, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"sxsfix.dll", &kd) && GetLastError() == ERROR_INVALID_PARAMETER);   /* an unknown flag */
     SetLastError(0xdeadbeef);
     CHECK(!FindActCtxSectionStringA(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, NULL, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
-    /* the Windows XP structure (without hActCtx and the roster index) is filled as far as it goes */
+    /* Win11 26100 minimum ACTCTX_SECTION_KEYED_DATA stops before ulAssemblyRosterIndex (36B i386 / 64B x64);
+     * smaller cbSize fails with ERROR_INVALID_PARAMETER, and ulAssemblyRosterIndex stays untouched at minimum size. */
     {
         struct { ACTCTX_SECTION_KEYED_DATA kd; } x; memset(&x, 0x55, sizeof x);
         x.kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, hActCtx);
+        SetLastError(0xdeadbeef);
+        CHECK(!FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"sxsfix.dll", &x.kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        memset(&x, 0x55, sizeof x);
+        x.kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, ulAssemblyRosterIndex);
         CHECK(FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"sxsfix.dll", &x.kd) && x.kd.ulDataFormatVersion == 1 &&
               x.kd.ulAssemblyRosterIndex == 0x55555555);
     }
@@ -146,18 +151,16 @@ int main(int argc, char **argv)
         CHECK(DeactivateActCtx(0, cookie));
         CHECK(!find(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"sxspriv.dll", &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
         ReleaseActCtx(h);
-        /* a context whose manifest names an assembly that does not exist redirects nothing */
+        /* Win11 26100: a manifest naming a missing non-optional dependency fails CreateActCtxA with ERROR_SXS_CANT_GEN_ACTCTX */
         char missing[MAX_PATH]; snprintf(missing, sizeof missing, "%s", argv[1]);
         char *dot = strrchr(missing, '.'); if (dot) strcpy(dot, "2.manifest");
         ac.lpSource = missing;
+        SetLastError(0xdeadbeef);
         h = CreateActCtxA(&ac);
-        CHECK(h != INVALID_HANDLE_VALUE);
-        CHECK(ActivateActCtx(h, &cookie));
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == 14001);
         SetLastError(0xdeadbeef);
         CHECK(!LoadLibraryA("sxsgone.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
         CHECK(!find(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"sxsgone.dll", &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
-        CHECK(DeactivateActCtx(0, cookie));
-        ReleaseActCtx(h);
 
         /* a DLL with a manifest of its own (resource 2): its import comes from the assembly that manifest names,
          * which no context of the program knows */

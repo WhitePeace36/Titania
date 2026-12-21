@@ -368,7 +368,8 @@ static void dllmain_fault(void)
     SetLastError(0xdeadbeef);
     CHECK(!LoadLibraryA("k32conf_584_fault.dll") && GetLastError() == ERROR_DLL_INIT_FAILED);
     CHECK(!GetModuleHandleA("k32conf_584_fault.dll"));
-    CHECK(ldr_load && ldr_load(NULL, NULL, &us, &m) == (LONG)0xC0000142 /* STATUS_DLL_INIT_FAILED */ && !m);
+    /* Win11 26100 (Wave 1237): LdrLoadDll leaves *out untouched on failure */
+    CHECK(ldr_load && ldr_load(NULL, NULL, &us, &m) == (LONG)0xC0000142 /* STATUS_DLL_INIT_FAILED */ && m == (HMODULE)1);
     {   /* IMAGE_FILE_EXECUTABLE_IMAGE in *flags (kernelbase's DONT_RESOLVE_DLL_REFERENCES): no DllMain, so it loads */
         ULONG fl = 2;
         m = NULL;
@@ -572,7 +573,8 @@ static void pipes(void)
         server = CreateNamedPipeA(PIPE_NAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
         if (server == INVALID_HANDLE_VALUE) { CHECK(server != INVALID_HANDLE_VALUE); return; }
         if (!i) {
-            CHECK(WaitForSingleObject(server, 0) == WAIT_OBJECT_0);
+            /* Win11 26100 (Wave 1217, ntdll:pipe:1117, kernel32:pipe:3206): overlapped server pipe starts non-signaled */
+            CHECK(WaitForSingleObject(server, 0) == WAIT_TIMEOUT);
             SetLastError(0xdeadbeef);
             CHECK(!GetNamedPipeServerSessionId(server, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
             CHECK(GetNamedPipeServerSessionId(server, &id));
@@ -585,7 +587,8 @@ static void pipes(void)
         CHECK(client != INVALID_HANDLE_VALUE);
         n = 0xdeadbeef;
         if (!GetOverlappedResult(server, &ov, &n, FALSE) || n) { CHECK(!"ConnectNamedPipe not complete when the client's open returned"); }
-        if (WaitForSingleObject(ov.hEvent, 0) != WAIT_OBJECT_0 || WaitForSingleObject(server, 0) != WAIT_OBJECT_0) { CHECK(!"event or pipe not signaled after the connect"); }
+        /* Win11 26100: when ov.hEvent is supplied, ConnectNamedPipe signals ov.hEvent, not the pipe handle */
+        if (WaitForSingleObject(ov.hEvent, 0) != WAIT_OBJECT_0 || WaitForSingleObject(server, 0) != WAIT_TIMEOUT) { CHECK(!"event not signaled or pipe unexpectedly signaled after connect"); }
         CloseHandle(ov.hEvent); CloseHandle(client); CloseHandle(server);
         if (fails) return;
     }
@@ -718,9 +721,9 @@ static void pipe_listener_restart(void)
     CHECK(client != INVALID_HANDLE_VALUE && GetTickCount64() - t0 < 100);
     memset(&ov, 0, sizeof ov); ov.hEvent = ev;
     CHECK(!ConnectNamedPipe(server, &ov) && GetLastError() == ERROR_PIPE_CONNECTED);
-    /* no event in the OVERLAPPED: the wait is for the operation, and an alertable one runs a queued APC first */
+    /* no event in the OVERLAPPED: overlapped server pipe is non-signaled until an event-less I/O completes */
     memset(&ov, 0, sizeof ov);
-    CHECK(WaitForSingleObject(server, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(server, 0) == WAIT_TIMEOUT);
     CHECK(!ReadFile(server, buf, sizeof buf, NULL, &ov) && GetLastError() == ERROR_IO_PENDING);
     /* a pending transfer: the pipe handle is not signaled until it completes (bug: it always was) */
     CHECK(WaitForSingleObject(server, 0) == WAIT_TIMEOUT);

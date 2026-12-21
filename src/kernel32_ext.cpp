@@ -196,7 +196,7 @@ static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD coun
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     SIZE_T need = offsetof(attr_list, a) + (SIZE_T)count * sizeof(proc_thread_attr_);
     if (!l || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    l->mask = 0; l->size = count; l->count = 0; l->pad = 0; l->unk = 0;
+    l->mask = 0; l->size = count; l->count = 0; l->unk = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD_PTR attr, void *value, SIZE_T size, void *prev, SIZE_T *ret)

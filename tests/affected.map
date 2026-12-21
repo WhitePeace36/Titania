@@ -7211,3 +7211,10 @@ src/shell_ext.cpp              ^wave_1429_conf_ldap_print_acc_ddraw\b
 src/ddraw.cpp                  ^wave_1429_conf_ldap_print_acc_ddraw\b
 src/wldap32.cpp                ^wave_1429_conf_ldap_print_acc_ddraw\b
 tests/wave_1429_conf_ldap_print_acc_ddraw.c ^wave_1429_conf_ldap_print_acc_ddraw\b
+src/actctx.cpp                 ^wave_1430_conf_kernel32\b
+src/kernel32_ext.cpp           ^wave_1430_conf_kernel32\b
+src/kernelbase_p3_ext.cpp      ^wave_1430_conf_kernel32\b
+src/nls.cpp                    ^wave_1430_conf_kernel32\b
+src/process.cpp                ^wave_1430_conf_kernel32\b
+src/process_suspend.cpp        ^wave_1430_conf_kernel32\b
+tests/wave_1430_conf_kernel32.c ^wave_1430_conf_kernel32\b

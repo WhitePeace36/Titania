@@ -60,17 +60,19 @@
 
 namespace {
 /* a resolved dependency: where its files are and which names it redirects */
-struct sxs_asm { std::string name, version, dir, manifest; std::vector<std::string> files; };
+struct sxs_asm { std::string name, version, dir, manifest, manifest_xml; std::vector<std::string> files; };
 /* registration-free COM/CLR/windowClass & assembly info: what FindActCtxSection* and QueryActCtxW hand out */
 struct sxs_class { GUID clsid, alias; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::string dll_name; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
+struct sxs_activatable { std::string orig, low, module; DWORD threading_model = 0; ULONG roster = 1; };
 struct sxs_typelib { GUID tlbid; std::string dll, helpdir; WORD langid = 0, flags = 0, major = 0, minor = 0; ULONG roster = 1; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wc_loc { uint32_t off = 0, len = 0; ULONG roster = 1; };
 struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; std::vector<std::string> files; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_set {
     bool resolved = false;
+    bool dep_failed = false;
     unsigned generation = 0;
     std::string root_manifest_win, app_dir_win;
     std::vector<std::string> own_files;
@@ -80,13 +82,15 @@ struct sxs_set {
     std::vector<sxs_proxy> proxies;
     std::vector<sxs_surrogate> surrogates;
     std::vector<sxs_wndclass> wndclasses;
+    std::vector<sxs_activatable> activatables;
     std::vector<sxs_typelib> typelibs;
-    std::vector<BYTE> class_sec, proxy_sec, surrogate_sec, progid_sec, dll_sec, wndclass_sec, asm_info_sec, tlib_sec;
+    std::vector<BYTE> class_sec, proxy_sec, surrogate_sec, progid_sec, dll_sec, wndclass_sec, asm_info_sec, tlib_sec, activatable_sec;
     uint32_t tlib_names_off = 0, tlib_names_len = 0;
     std::unordered_map<std::string, uint32_t> progid_map;   /* lowercase progid -> offset in progid_sec */
     std::unordered_map<std::string, ULONG> progid_roster;   /* lowercase progid -> assembly roster index */
     std::unordered_map<std::string, sxs_wc_loc> dll_map;    /* lowercase dll -> entry in dll_sec */
     std::unordered_map<std::string, sxs_wc_loc> wndclass_map; /* lowercase windowClass -> entry in wndclass_sec */
+    std::unordered_map<std::string, sxs_wc_loc> activatable_map; /* lowercase classId -> entry in activatable_sec */
 };
 struct actctx { DWORD magic; LONG refs; WCHAR *source; WCHAR *asm_dir; bool zombie; char *manifest; size_t manifest_len; sxs_set *sxs; };
 /* What the TEB shows of the thread's stack of activated contexts, Windows' layout: TEB.ActivationContextStackPointer
@@ -537,7 +541,7 @@ static const xmlNode *child_el(const xmlNode *n, const char *name, const xmlNode
         if (c->type == XML_ELEMENT_NODE && !strcmp((const char *)c->name, name) && asm_ns(c)) return c;
     return nullptr;
 }
-struct sxs_identity { std::string name, version, arch, token, type, lang; };
+struct sxs_identity { std::string name, version, arch, token, type, lang; bool optional = false; };
 static sxs_identity identity_of(const xmlNode *n)
 {
     sxs_identity id;
@@ -550,6 +554,80 @@ static xmlDocPtr parse_xml(const char *xml, size_t len)
 {
     if (!xml || !len || len > INT32_MAX) return nullptr;
     return xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+}
+static bool is_hex_str(const std::string &s)
+{
+    for (unsigned char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+    return true;
+}
+static bool validate_manifest_doc(xmlDocPtr d)
+{
+    xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
+    if (!root || strcmp((const char *)root->name, "assembly") || !asm_ns(root)) return false;
+    bool has_ver = false;
+    for (xmlAttr *a = root->properties; a; a = a->next) {
+        if (!strcmp((const char *)a->name, "manifestVersion")) {
+            xmlChar *v = xmlNodeListGetString(d, a->children, 1);
+            bool ok = v && !strcmp((const char *)v, "1.0");
+            if (v) xmlFree(v);
+            if (!ok) return false;
+            has_ver = true;
+        } else {
+            return false;
+        }
+    }
+    if (!has_ver) return false;
+    int exec_level_cnt = 0;
+    for (xmlNode *ch = root->children; ch; ch = ch->next) {
+        if (ch->type != XML_ELEMENT_NODE) continue;
+        const char *raw_nm = (const char *)ch->name;
+        const char *colon = strchr(raw_nm, ':');
+        const char *nm = colon ? colon + 1 : raw_nm;
+        if (!strcmp(nm, "assemblyIdentity") || !strcmp(nm, "dependency") || !strcmp(nm, "noInheritable") ||
+            !strcmp(nm, "noInherit") || !strcmp(nm, "comInterfaceExternalProxyStub") || !strcmp(nm, "clrClass") ||
+            !strcmp(nm, "clrSurrogate") || !strcmp(nm, "description")) {
+            continue;
+        } else if (!strcmp(nm, "file")) {
+            std::string fn = attr(ch, "name");
+            if (fn.empty()) return false;
+            std::string hash = attr(ch, "hash"), alg = lower(attr(ch, "hashalg"));
+            if (!hash.empty()) {
+                if (!is_hex_str(hash) || (hash.size() & 1)) return false;
+                if (alg == "sha1" && hash.size() != 40) return false;
+            }
+            for (xmlNode *fc = ch->children; fc; fc = fc->next) {
+                if (fc->type != XML_ELEMENT_NODE) continue;
+                if (!strcmp((const char *)fc->name, "activatableClass")) {
+                    if (!ns_is(fc, "urn:schemas-microsoft-com:winrt.v1")) return false;
+                }
+            }
+        } else if (!strcmp(nm, "application")) {
+            int ws_cnt = 0;
+            for (xmlNode *ws = ch->children; ws; ws = ws->next) {
+                if (ws->type == XML_ELEMENT_NODE && !strcmp((const char *)ws->name, "windowsSettings") && asm_ns(ws)) {
+                    if (++ws_cnt > 1) return false;
+                }
+            }
+        } else if (!strcmp(nm, "trustInfo")) {
+            for (xmlNode *sec = ch->children; sec; sec = sec->next) {
+                if (sec->type != XML_ELEMENT_NODE || strcmp((const char *)sec->name, "security")) continue;
+                for (xmlNode *rp = sec->children; rp; rp = rp->next) {
+                    if (rp->type != XML_ELEMENT_NODE || strcmp((const char *)rp->name, "requestedPrivileges")) continue;
+                    for (xmlNode *rel = rp->children; rel; rel = rel->next) {
+                        if (rel->type != XML_ELEMENT_NODE || strcmp((const char *)rel->name, "requestedExecutionLevel")) continue;
+                        if (attr(rel, "level").empty()) return false;
+                        if (++exec_level_cnt > 1) return false;
+                    }
+                }
+            }
+        } else if (!strcmp(nm, "compatibility")) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 /* a manifest's document: as it is (UTF-16 too), else without the NUL or blank padding resource tools leave, which is
  * then kept in m (ctx_sxs/manifest_deps/manifest_com parse it again later); NULL when malformed */
@@ -576,34 +654,116 @@ static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len)
     xmlDocPtr d = parse_xml(xml, len);
     const xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
     if (root && !strcmp((const char *)root->name, "assembly") && asm_ns(root))
-        for (const xmlNode *dep = child_el(root, "dependency"); dep; dep = child_el(root, "dependency", dep))
-            for (const xmlNode *da = child_el(dep, "dependentAssembly"); da; da = child_el(dep, "dependentAssembly", da))
+        for (const xmlNode *dep = child_el(root, "dependency"); dep; dep = child_el(root, "dependency", dep)) {
+            bool dep_opt = lower(attr(dep, "optional")) == "yes";
+            for (const xmlNode *da = child_el(dep, "dependentAssembly"); da; da = child_el(dep, "dependentAssembly", da)) {
+                bool da_opt = dep_opt || lower(attr(da, "allowDelayedBinding")) == "true";
                 if (const xmlNode *ai = child_el(da, "assemblyIdentity")) {
                     sxs_identity id = identity_of(ai);
+                    id.optional = da_opt;
                     if (!id.name.empty() && path_safe(id.name) && path_safe(id.version) && path_safe(id.token) && path_safe(id.arch) && path_safe(id.lang)) deps.push_back(id);
                     else if (!id.name.empty()) TT_TRACE("sxs: dependency name \"%s\" refused (a path)\n", id.name.c_str());
                 }
+            }
+        }
     if (d) xmlFreeDoc(d);
     return deps;
 }
-/* an assembly manifest's file names (lowercase); false when its identity is another assembly's */
-static bool manifest_files(const std::string &path, const sxs_identity &want, bool check_version, std::vector<std::string> &files)
+/* an assembly manifest's file names (lowercase); false when invalid or its identity is another assembly's */
+static bool manifest_files_xml(const std::string &xml, const sxs_identity &want, bool check_version, std::vector<std::string> &files)
 {
-    std::string xml;
-    if (!read_file(path, xml)) return false;
     xmlDocPtr d = parse_xml(xml.data(), xml.size());
-    const xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
     bool ok = false;
-    if (root && !strcmp((const char *)root->name, "assembly") && asm_ns(root)) {
+    if (d && validate_manifest_doc(d)) {
+        const xmlNode *root = xmlDocGetRootElement(d);
         const xmlNode *ai = child_el(root, "assemblyIdentity");
         sxs_identity id = ai ? identity_of(ai) : sxs_identity();
-        ok = ai && !strcasecmp(id.name.c_str(), want.name.c_str()) && (!check_version || id.version == want.version);
+        ok = ai && !strcasecmp(id.name.c_str(), want.name.c_str()) &&
+             (!check_version || want.version.empty() || id.version == want.version);
         for (const xmlNode *f = ok ? child_el(root, "file") : nullptr; f; f = child_el(root, "file", f)) {
             std::string n = lower(attr(f, "name"));
             if (!n.empty() && path_safe(n)) files.push_back(n);
         }
     }
     if (d) xmlFreeDoc(d);
+    return ok;
+}
+static bool manifest_files(const std::string &path, const sxs_identity &want, bool check_version, std::vector<std::string> &files)
+{
+    std::string xml;
+    if (!read_file(path, xml)) return false;
+    return manifest_files_xml(xml, want, check_version, files);
+}
+struct dll_res_pick { bool found_id = false; WORD min_id = 0xFFFF; bool found_lang = false; WORD best_lang = 0; int best_rank = 999; WORD ui_lang = 0x0409; };
+static WINAPI BOOL enum_rt_manifest_name_cb(HMODULE, LPCWSTR, LPWSTR name, LONG_PTR lp)
+{
+    dll_res_pick *p = (dll_res_pick *)(uintptr_t)lp;
+    if (((uintptr_t)name >> 16) == 0) {
+        WORD id = (WORD)(uintptr_t)name;
+        if (!p->found_id || id < p->min_id) { p->found_id = true; p->min_id = id; }
+    }
+    return TRUE;
+}
+static WINAPI BOOL enum_rt_manifest_lang_cb(HMODULE, LPCWSTR, LPCWSTR, WORD lang, LONG_PTR lp)
+{
+    dll_res_pick *p = (dll_res_pick *)(uintptr_t)lp;
+    int rank = 5;
+    if (lang == 0) rank = 0;
+    else if (lang == p->ui_lang) rank = 1;
+    else if ((lang & 0x3FF) == (p->ui_lang & 0x3FF) && (lang >> 10) == 0) rank = 2;
+    else if (lang == 0x0409) rank = 3;
+    if (!p->found_lang || rank < p->best_rank || (rank == p->best_rank && lang < p->best_lang)) {
+        p->found_lang = true; p->best_rank = rank; p->best_lang = lang;
+    }
+    return TRUE;
+}
+static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &xml_out)
+{
+    typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
+    typedef BOOL (WINAPI *free_t)(HMODULE);
+    typedef BOOL (WINAPI *en_t)(HMODULE, LPCWSTR, void *, LONG_PTR);
+    typedef BOOL (WINAPI *el_t)(HMODULE, LPCWSTR, LPCWSTR, void *, LONG_PTR);
+    typedef HANDLE (WINAPI *fre_t)(HMODULE, LPCWSTR, LPCWSTR, WORD);
+    typedef void *(WINAPI *load_t)(HMODULE, HANDLE);
+    typedef DWORD (WINAPI *sz_t)(HMODULE, HANDLE);
+    typedef WORD (WINAPI *uil_t)(void);
+    auto lle = (lle_t)tt_builtin_lookup("kernel32", "LoadLibraryExW");
+    auto fl = (free_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+    auto en = (en_t)tt_builtin_lookup("kernel32", "EnumResourceNamesW");
+    auto el = (el_t)tt_builtin_lookup("kernel32", "EnumResourceLanguagesW");
+    auto fre = (fre_t)tt_builtin_lookup("kernel32", "FindResourceExW");
+    auto load = (load_t)tt_builtin_lookup("kernel32", "LoadResource");
+    auto sz = (sz_t)tt_builtin_lookup("kernel32", "SizeofResource");
+    auto uil = (uil_t)tt_builtin_lookup("kernel32", "GetUserDefaultUILanguage");
+    if (!lle || !fl || !en || !el || !fre || !load || !sz) return false;
+    char *wtmp = tt_unix_to_win(unix_path.c_str());
+    if (!wtmp) return false;
+    WCHAR *wpath = tt_u2w(wtmp, -1);
+    free(wtmp);
+    if (!wpath) return false;
+    DWORD saved_err = tt_get_last_error();
+    HMODULE m = lle(wpath, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
+    free(wpath);
+    if (!m) { tt_set_last_error(saved_err); return false; }
+    dll_res_pick pick;
+    if (uil) pick.ui_lang = uil();
+    en(m, (LPCWSTR)(uintptr_t)24 /* RT_MANIFEST */, (void *)enum_rt_manifest_name_cb, (LONG_PTR)(uintptr_t)&pick);
+    bool ok = false;
+    if (pick.found_id) {
+        LPCWSTR rid = (LPCWSTR)(uintptr_t)pick.min_id;
+        el(m, (LPCWSTR)(uintptr_t)24, rid, (void *)enum_rt_manifest_lang_cb, (LONG_PTR)(uintptr_t)&pick);
+        if (pick.found_lang) {
+            HANDLE r = fre(m, (LPCWSTR)(uintptr_t)24, rid, pick.best_lang);
+            const void *data = r ? load(m, r) : nullptr;
+            DWORD n = data ? sz(m, r) : 0;
+            if (n > 0 && n <= 16u * 1024u * 1024u) {
+                xml_out.assign((const char *)data, n);
+                ok = true;
+            }
+        }
+    }
+    fl(m);
+    tt_set_last_error(saved_err);
     return ok;
 }
 static std::string winsxs_dir()
@@ -757,22 +917,38 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
         }
     }
     if (app_dir.empty()) return false;
-    /* private: when a specific language is requested, look under <dir>\<lang>\ first;
-     * otherwise <dir>\<name>.manifest, <dir>\<name>\<name>.manifest (the version is the manifest's own) */
+    /* private: when a specific language is requested, look under <dir>\<lang>\ only;
+     * probe <dir>\<name>.manifest, <dir>\<name>.dll (RT_MANIFEST), <dir>\<name>\<name>.manifest, <dir>\<name>\<name>.dll */
     std::string base_dir = app_dir;
     if (!id.lang.empty() && id.lang != "*") {
         base_dir = child_ci(app_dir, id.lang);
         if (base_dir.empty()) return false;
     }
-    std::string m = child_ci(base_dir, id.name + ".manifest"), dir = base_dir;
-    if (m.empty()) {
-        dir = child_ci(base_dir, id.name);
-        m = dir.empty() ? "" : child_ci(dir, id.name + ".manifest");
-    }
+    std::string sub_dir = child_ci(base_dir, id.name);
+    std::pair<std::string, bool> probes[4] = {
+        { child_ci(base_dir, id.name + ".manifest"), false },
+        { child_ci(base_dir, id.name + ".dll"), true },
+        { sub_dir.empty() ? "" : child_ci(sub_dir, id.name + ".manifest"), false },
+        { sub_dir.empty() ? "" : child_ci(sub_dir, id.name + ".dll"), true },
+    };
+    std::string probe_dirs[4] = { base_dir, base_dir, sub_dir, sub_dir };
     out.files.clear();
-    if (m.empty() || !manifest_files(m, id, false, out.files)) return false;
-    out.name = id.name; out.version = id.version; out.dir = dir; out.manifest = m;
-    return true;
+    out.manifest_xml.clear();
+    for (int pi = 0; pi < 4; pi++) {
+        if (probes[pi].first.empty()) continue;
+        std::string xml;
+        if (probes[pi].second) {
+            if (!dll_manifest_smallest_id(probes[pi].first, xml)) continue;
+        } else {
+            if (!read_file(probes[pi].first, xml)) continue;
+        }
+        out.files.clear();
+        if (!manifest_files_xml(xml, id, true, out.files)) return false;
+        out.name = id.name; out.version = id.version; out.dir = probe_dirs[pi];
+        out.manifest = probes[pi].first; out.manifest_xml = std::move(xml);
+        return true;
+    }
+    return false;
 }
 /* ---- registration-free COM ---- */
 static bool guid_of(const std::string &s, GUID *g)
@@ -1136,6 +1312,16 @@ static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::s
                     }
                     set.typelibs.push_back(std::move(t));
                 }
+                for (const xmlNode *ac = f->children; ac; ac = ac->next) {
+                    if (ac->type != XML_ELEMENT_NODE || strcmp((const char *)ac->name, "activatableClass") || !ns_is(ac, "urn:schemas-microsoft-com:winrt.v1")) continue;
+                    std::string cname = attr(ac, "name");
+                    if (cname.empty()) continue;
+                    std::string tm = lower(attr(ac, "threadingModel"));
+                    DWORD model = 0; /* WINRT_THREADING_MODEL_BOTH */
+                    if (tm == "sta") model = 1;
+                    else if (tm == "mta") model = 2;
+                    set.activatables.push_back({ cname, lower(cname.c_str()), dll, model, roster });
+                }
             }
             GUID g;
             for (const xmlNode *c = child_el(root, "clrClass"); c; c = child_el(root, "clrClass", c))
@@ -1399,6 +1585,40 @@ static void build_sxs_sections(sxs_set &set)
             memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
         }
     }
+    if (!set.activatables.empty()) {
+        struct activatable_class_rec { ULONG size; DWORD unk, module_len, module_offset, threading_model; };
+        std::vector<const sxs_activatable *> ac_items;
+        std::unordered_set<std::string> seen_ac;
+        for (const sxs_activatable &ac : set.activatables)
+            if (!ac.low.empty() && seen_ac.insert(ac.low).second) ac_items.push_back(&ac);
+        if (!ac_items.empty()) {
+            std::vector<BYTE> &sec = set.activatable_sec;
+            size_t hdr_end = sizeof(sxs_strsection_hdr) + ac_items.size() * sizeof(sxs_strsection_entry);
+            sec.assign(hdr_end, 0);
+            std::vector<sxs_strsection_entry> idx(ac_items.size());
+            for (size_t i = 0; i < ac_items.size(); i++) {
+                const sxs_activatable &ac = *ac_items[i];
+                WCHAR *kw = tt_u2w(ac.orig.c_str(), -1);
+                size_t kwn = kw ? tt_wcslen(kw) : 0;
+                ULONG h = kw ? sxs_str_hash(kw, kwn) : 0;
+                uint32_t name_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
+                free(kw);
+                ULONG mod_bytes = 0;
+                uint32_t mod_off = append_u16(sec, ac.module, &mod_bytes);
+                activatable_class_rec rec = { (ULONG)sizeof(activatable_class_rec), 0, mod_bytes, mod_off, ac.threading_model };
+                uint32_t data_off = append_pad4(sec, &rec, sizeof rec);
+                set.activatable_map[ac.low] = { data_off, (uint32_t)sizeof rec, ac.roster };
+                idx[i] = { h, name_off, (ULONG)(kwn * sizeof(WCHAR)), data_off, (ULONG)sizeof rec, ac.roster };
+            }
+            sxs_strsection_hdr hdr = {};
+            hdr.magic = 0x64487353u;   /* "SsHd" */
+            hdr.size = sizeof hdr;
+            hdr.count = (ULONG)ac_items.size();
+            hdr.index_offset = sizeof hdr;
+            memcpy(sec.data(), &hdr, sizeof hdr);
+            memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
+        }
+    }
     if (!set.asm_infos.empty()) {
         std::vector<BYTE> &sec = set.asm_info_sec;
         size_t hdr_end = sizeof(sxs_strsection_hdr) + set.asm_infos.size() * sizeof(sxs_strsection_entry);
@@ -1513,6 +1733,7 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     set.proxies.clear();
     set.surrogates.clear();
     set.wndclasses.clear();
+    set.activatables.clear();
     set.typelibs.clear();
     set.tlib_names_off = 0;
     set.tlib_names_len = 0;
@@ -1520,6 +1741,9 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     set.progid_roster.clear();
     set.dll_map.clear();
     set.wndclass_map.clear();
+    set.activatable_map.clear();
+    set.activatable_sec.clear();
+    set.dep_failed = false;
     set.root_manifest_win = root_manifest_win;
     set.app_dir_win = !app_dir_win_override.empty() ? app_dir_win_override : (!root_manifest_win.empty() ? win_dir_of(root_manifest_win) : unix_to_win_str(app_dir));
     if (!set.app_dir_win.empty() && set.app_dir_win.back() != '\\') set.app_dir_win += '\\';
@@ -1532,14 +1756,16 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
             std::string dep_win_m = unix_to_win_str(a.manifest);
             std::string dep_win_d = unix_to_win_str(a.dir);
             if (!dep_win_d.empty() && dep_win_d.back() != '\\') dep_win_d += '\\';
-            std::string text;
-            if (read_file(a.manifest, text))
+            std::string text = a.manifest_xml;
+            if (!text.empty() || read_file(a.manifest, text))
                 manifest_com(set, text.data(), text.size(), a.dir, false, roster, dep_win_m, dep_win_d);
             else
                 manifest_com(set, nullptr, 0, a.dir, false, roster, dep_win_m, dep_win_d);
             set.asms.push_back(a);
+        } else {
+            if (!dep.optional) set.dep_failed = true;
+            TT_TRACE("sxs: %s %s (%s) is not installed\n", dep.name.c_str(), dep.version.c_str(), dep.arch.c_str());
         }
-        else TT_TRACE("sxs: %s %s (%s) is not installed\n", dep.name.c_str(), dep.version.c_str(), dep.arch.c_str());
     }
     build_sxs_sections(set);
     set.resolved = true;
@@ -1859,23 +2085,9 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         tt_set_last_error(why ? why : (from_module ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */));
         return INVALID_HANDLE_VALUE;
     }
-    {   /* malformed: no context */
+    {   /* malformed or schema-invalid manifest: no context */
         xmlDocPtr d = parse_manifest(c->manifest, &c->manifest_len);
-        bool bad_ws = false;
-        if (d) {
-            /* Windows SxS rejects multiple <windowsSettings> elements inside a single <application> element (Win11 26100). */
-            xmlNode *root = xmlDocGetRootElement(d);
-            for (xmlNode *app = root ? root->children : nullptr; app && !bad_ws; app = app->next) {
-                if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application") || !asm_ns(app)) continue;
-                int ws_cnt = 0;
-                for (xmlNode *ws = app->children; ws; ws = ws->next) {
-                    if (ws->type == XML_ELEMENT_NODE && !strcmp((const char *)ws->name, "windowsSettings") && asm_ns(ws)) {
-                        if (++ws_cnt > 1) { bad_ws = true; break; }
-                    }
-                }
-            }
-        }
-        if (!d || bad_ws) {
+        if (!d || !validate_manifest_doc(d)) {
             if (d) xmlFreeDoc(d);
             free(c->manifest); free(c->asm_dir); free(c->source); free(c);
             tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
@@ -1885,15 +2097,21 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     }
     /* Resolve eagerly while dependent manifest files still exist on disk (Windows parses at CreateActCtx time).
      * Publish process_default_ctx under sxs_lock(wr) so readers holding sxs_lock(rd) never race with publication. */
-    bool proc_default_clash = false;
+    bool proc_default_clash = false, dep_failed = false;
     {
         tt::ScopedWrLock wl(sxs_lock);
-        ctx_sxs(c);
-        if (set_proc_default) {
+        const sxs_set &res = ctx_sxs(c);
+        dep_failed = res.dep_failed;
+        if (!dep_failed && set_proc_default) {
             actctx *expected = nullptr;
             if (!__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 proc_default_clash = true;
         }
+    }
+    if (dep_failed) {
+        delete c->sxs; free(c->manifest); free(c->asm_dir); free(c->source); free(c);
+        tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
+        return INVALID_HANDLE_VALUE;
     }
     if (set_proc_default) {
         if (proc_default_clash) {
@@ -2011,15 +2229,8 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
      * for cookies below the top even with FORCE_EARLY_DEACTIVATION (continuable when forced, non-continuable else). */
     if (i < 0) { tt_RaiseException(0xC0150010 /* STATUS_SXS_INVALID_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr); return FALSE; }
     if (i != act_depth - 1) {
-        if (flags & 1) {
-            /* Unwind stack BEFORE raising continuable STATUS_SXS_EARLY_DEACTIVATION so __except catchers see unwound stack. */
-            while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
-            act_publish();
-            tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, 0, 0, nullptr);
-            return TRUE;
-        }
-        tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, EXCEPTION_NONCONTINUABLE, 0, nullptr);
-        return FALSE;
+        tt_RaiseException(0xC015000F /* STATUS_SXS_EARLY_DEACTIVATION */, (flags & 1) ? 0 : EXCEPTION_NONCONTINUABLE, 0, nullptr);
+        if (!(flags & 1)) return FALSE;
     }
     while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
     act_publish();
@@ -2534,9 +2745,7 @@ static bool actctx_keyed_data_ok(DWORD flags, const void *ext, void *data, ULONG
     if (!tt_mem_readable(data, sizeof(ULONG)) || (ext && !tt_mem_readable(ext, 16))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
     ULONG cb = 0;
     memcpy(&cb, data, sizeof cb);
-    ULONG min_cb = (ULONG)offsetof(KEYED_DATA, hActCtx);
-    if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)
-        min_cb = (ULONG)(offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE));
+    ULONG min_cb = (ULONG)offsetof(KEYED_DATA, ulAssemblyRosterIndex);
     if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS)
         min_cb = (ULONG)(offsetof(KEYED_DATA, ulFlags) + sizeof(ULONG));
     if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA)
@@ -2612,7 +2821,8 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     if (ext || (id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
                 id != 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */ &&
-                id != 7 /* ACTIVATION_CONTEXT_SECTION_COM_PROGID_REDIRECTION */)) {
+                id != 7 /* ACTIVATION_CONTEXT_SECTION_COM_PROGID_REDIRECTION */ &&
+                id != 12 /* ACTIVATION_CONTEXT_SECTION_WINRT_ACTIVATABLE_CLASSES */)) {
         tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
         return FALSE;
     }
@@ -2715,6 +2925,30 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
             return false;
         });
         if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
+    } else if (id == 12) {
+        bool has_sec = false;
+        auto in_ac = [&](const sxs_set &set) -> bool {
+            if (set.activatable_sec.size() < sizeof(sxs_strsection_hdr)) return false;
+            has_sec = true;
+            auto it = set.activatable_map.find(lname);
+            if (it == set.activatable_map.end()) return false;
+            const sxs_strsection_hdr *hdr = (const sxs_strsection_hdr *)set.activatable_sec.data();
+            sec_base = set.activatable_sec.data();
+            sec_len = (ULONG)set.activatable_sec.size();
+            lp_data = set.activatable_sec.data() + it->second.off;
+            data_len = it->second.len;
+            global_data = set.activatable_sec.data() + hdr->global_offset;
+            global_len = hdr->global_len;
+            roster = it->second.roster;
+            fill_asm_meta(asm_meta, flags, size, set, roster);
+            return true;
+        };
+        with_sxs_sets(c, true, [&](const sxs_set *cs, const sxs_set *ps) {
+            if (cs && in_ac(*cs)) { found = true; owner = c; return true; }
+            if (ps && in_ac(*ps)) { found = true; return true; }
+            return false;
+        });
+        if (!found) { tt_set_last_error(has_sec ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
     } else {
         auto in_dll = [&](const sxs_set &set) -> bool {
             auto it = set.dll_map.find(lname);

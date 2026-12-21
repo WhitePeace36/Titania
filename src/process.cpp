@@ -1056,6 +1056,12 @@ static void thread_bind(tt_thread *t)
         pthread_attr_destroy(&a);
         void *sl = (uint8_t *)lo + 0x10000;   /* stay above the guard area */
         void *sb = (uint8_t *)lo + sz;
+#ifndef __x86_64__
+        if (t->init_sp && t->init_sp > (uintptr_t)sl + 0x10000u && t->init_sp < (uintptr_t)sb) {
+            uintptr_t top = (t->init_sp + 0xFFFu) & ~(uintptr_t)0xFFFu;
+            if (top <= (uintptr_t)sb) sb = (void *)top;
+        }
+#endif
         *(void **)(t->teb + TEB_StackBase) = sb;
         *(void **)(t->teb + TEB_StackLimit) = sl;
         *(void **)(t->teb + TEB_DeallocationStack) = lo;
@@ -1622,8 +1628,11 @@ static void *thread_trampoline(void *p)
         uintptr_t sb = (uintptr_t)t->win_stack + t->win_stack_size;
         t->init_sp = ((sb - 0x180u) & ~(uintptr_t)15) - sizeof(void *);
     } else
-#endif
     t->init_sp = (((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)15) - sizeof(void *);
+#else
+    uintptr_t i386_sb = ((uintptr_t)__builtin_frame_address(0) - 0x2000u) & ~(uintptr_t)0xFFFu;
+    t->init_sp = ((i386_sb - 0x80u) & ~(uintptr_t)15u) - sizeof(void *);
+#endif
     thread_bind(t);
     reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
@@ -1725,8 +1734,20 @@ static void *thread_trampoline(void *p)
                     code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
                 }
 #else
-                start_ymm(t);
-                tt_call_entry_noreturn((const void *)start, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD, arg, tt_thread_entry_ret);
+                if (i386_sb && (void *)i386_sb == __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE)) {
+                    struct i386_entry_arg { const void *start; unsigned kind; void *arg; } iea = {
+                        (const void *)start, t->crt_kind ? (unsigned)TT_ENTRY_BEGINTHREAD : (unsigned)TT_ENTRY_THREAD, arg
+                    };
+                    memset((void *)(i386_sb - 64), 0, 64);
+                    start_ymm(t);
+                    tt_call_at_sp([](void *p) {
+                        auto *a = (i386_entry_arg *)p;
+                        tt_call_entry_noreturn(a->start, a->kind, a->arg, tt_thread_entry_ret);
+                    }, &iea, (i386_sb - 0x40u) & ~(uintptr_t)15u);
+                } else {
+                    start_ymm(t);
+                    tt_call_entry_noreturn((const void *)start, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD, arg, tt_thread_entry_ret);
+                }
 #endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
 #ifdef __x86_64__

@@ -363,8 +363,10 @@ static void test_nls(void)
     CHECK(LCIDToLocaleName(0x0407, NULL, 0, 0) == 6);
     SetLastError(0xdeadbeef);
     CHECK(LCIDToLocaleName(0x0407, b, 5, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    /* Win10+/Win11 26100: LOCALE_CUSTOM_UNSPECIFIED (0x1000) resolves to user default locale; 0x0fff is invalid */
+    CHECK(LCIDToLocaleName(0x1000, b, 128, 0) > 0);
     SetLastError(0xdeadbeef);
-    CHECK(LCIDToLocaleName(0x1000, b, 128, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(LCIDToLocaleName(0x0fff, b, 128, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(IsValidLocale(0x0407, LCID_SUPPORTED) && IsValidLocale(0x0411, LCID_INSTALLED) && !IsValidLocale(0x0fff, LCID_SUPPORTED));
     CHECK(IsValidLocaleName(L"fr-CA") && IsValidLocaleName(L"") && IsValidLocaleName(L"xx-YY") && !IsValidLocaleName(L"zzzz") && !IsValidLocaleName(NULL));
     CHECK(ResolveLocaleName(L"de", b, 128) && !wcscmp(b, L"de-DE"));
@@ -531,8 +533,9 @@ static void test_nls(void)
         BYTE k1[256], k2[256];
         int n1 = LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, NULL, 0, NULL, NULL, 0);
         CHECK(n1 > 3 && LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, (WCHAR *)k1, n1, NULL, NULL, 0) == n1 && k1[n1 - 1] == 0);
+        BYTE ks[4];
         SetLastError(0xdeadbeef);
-        CHECK(LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, (WCHAR *)k1, 2, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        CHECK(LCMapStringEx(L"en-US", LCMAP_SORTKEY, L"abc", -1, (WCHAR *)ks, 2, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && ks[1] == 0x01);
         SetLastError(0xdeadbeef);
         CHECK(LCMapStringEx(L"en-US", LCMAP_SORTKEY | LCMAP_UPPERCASE, L"abc", -1, (WCHAR *)k1, 256, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
         CHECK(LCMapStringA(0x409, LCMAP_SORTKEY, "abc", -1, (char *)k2, 256) == n1 && !memcmp(k1, k2, n1));
@@ -6081,11 +6084,13 @@ static void test_core_299(void)
     }
     kd.cbSize = 4;
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
-    /* M1: cbSize validated against all 3 RETURN_* flags (0x7), full cbSize probed, and ulFlags/AssemblyMetadata zeroed */
+    /* M1: cbSize validated against Win11 minimum (ulAssemblyRosterIndex) + RETURN_* flags (0x7), full cbSize probed */
     {
-        kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, hActCtx);
+        kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, hActCtx);   /* 56 on x64, 32 on i386: below Win11 minimum */
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, ulAssemblyRosterIndex);   /* 64 on x64, 36 on i386 */
         SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
-        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
         SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
         kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, ulFlags);   /* 68 on x64, 40 on i386 */

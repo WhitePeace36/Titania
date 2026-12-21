@@ -792,10 +792,8 @@ static const int pe_gr[] = { 3, 5, 6, 7 };                      /* DWARF: ebx eb
  * the return. Its code, as its unwind table bounds it, is searched for a "ret imm16" behind an epilogue (pop,
  * leave, add/lea to esp); none: a cdecl function, 0. (A wrong guess costs only the stack pointer shown: one set is
  * applied relative to the real one.) */
-static unsigned ret_pop(uintptr_t ip)
+static unsigned ret_pop_in(const pc_range &r)
 {
-    pc_range r;
-    if (!fde_range(ip, &r) || r.hi - r.lo > (1u << 20)) return 0;
     const uint8_t *s = (const uint8_t *)r.lo;
     uint32_t range = (uint32_t)(r.hi - r.lo);
     for (uint32_t i = 1; i + 3 <= range; i++) {
@@ -808,6 +806,28 @@ static unsigned ret_pop(uintptr_t ip)
         if ((p >= 0x58 && p <= 0x5F) || p == 0xC9 || (i >= 5 && s[i - 5] == 0xE8) || (i >= 3 && ((s[i - 3] == 0x83 && s[i - 2] == 0xC4) || (s[i - 3] == 0x8D && (s[i - 2] & 0xF8) == 0x60)))
             || (i >= 6 && ((s[i - 6] == 0x81 && s[i - 5] == 0xC4) || (s[i - 6] == 0x8D && (s[i - 5] & 0xF8) == 0xA0))))
             return s[i + 1] | s[i + 2] << 8;
+    }
+    return 0;
+}
+static unsigned ret_pop(uintptr_t ip)
+{
+    pc_range r;
+    if (!fde_range(ip, &r) || r.hi - r.lo > (1u << 20)) return 0;
+    if (unsigned pop = ret_pop_in(r)) return pop;
+    /* GCC hot/cold split (.cold sub-FDE in .text.unlikely) ends in jmp rel32 back to the hot epilogue. */
+    const uint8_t *s = (const uint8_t *)r.lo;
+    uint32_t range = (uint32_t)(r.hi - r.lo);
+    uint32_t start = (ip >= r.lo && ip < r.hi) ? (uint32_t)(ip - r.lo) : 0;
+    for (uint32_t i = start; i + 5 <= range; i++) {
+        if (s[i] != 0xE9) continue;
+        int32_t disp = 0;
+        memcpy(&disp, s + i + 1, 4);
+        uintptr_t tgt = (uintptr_t)(r.lo + i + 5) + (intptr_t)disp;
+        if (tgt >= r.lo && tgt < r.hi) continue;
+        pc_range r2;
+        if (fde_range(tgt, &r2) && r2.hi - r2.lo <= (1u << 20)) {
+            if (unsigned pop = ret_pop_in(r2)) return pop;
+        }
     }
     return 0;
 }
@@ -983,7 +1003,7 @@ static void pe_xmm_frame(pe_walk *w, struct _Unwind_Context *uc, uintptr_t ip, b
  * outer one, as on Windows, and a fiber that goes on on another thread finds its own. state: generation << 2 | 0 free,
  * 1 being written or applied, 2 pending. Only the thread that runs the stack arms, shows and applies a record. */
 struct alignas(16) pe_ctx16 { CONTEXT c; };
-struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
+struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra, orig_slot; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
 enum { PE_RECS = 16 };
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
 static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_compare_exchange_n(&r->state, &v, (v & ~3u) | to, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
@@ -1318,7 +1338,7 @@ static void pe_arm(tt_thread *t, void *uc)
         susp_fatal_log(msg, sizeof msg - 1);
         return;
     }
-    r->slot = slot; r->ra = t->susp_pe_ra;
+    r->slot = slot; r->ra = t->susp_pe_ra; r->orig_slot = *slot;
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
     memcpy(&r->set.c, sctx, sizeof r->set.c);
     r->ymm = t->susp_ymm & 2 ? 1 : 0;
@@ -1360,10 +1380,16 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     tt_ucontext_to_context(uc, &live);
     CTX_PC(&live) = r->ra;
     pe_apply(&live, &r->set.c, &r->shown.c);
+    uintptr_t *orig_slot_ptr = r->slot;
+    uintptr_t orig_slot_val = r->orig_slot;
     alignas(16) uint8_t ymmh[256];
     bool ymm = r->ymm;
     if (ymm) memcpy(ymmh, r->ymmh, 256);
     __atomic_store_n(&r->state, bv & ~3u, __ATOMIC_RELEASE);
+    /* If SetThreadContext moved SP down to or below slot (e.g. pushing a synthetic call frame on i386),
+     * restore the word that lived at *slot before pe_arm planted tt_pe_ret_tramp. */
+    if (orig_slot_ptr && CTX_SP(&live) <= (uintptr_t)orig_slot_ptr && (uintptr_t)orig_slot_ptr < sp)
+        *orig_slot_ptr = orig_slot_val;
     tt_context_to_ucontext(&live, uc);
     if (uint8_t *y = ymm ? tt_uc_ymmh(uc, true) : NULL) memcpy(y, ymmh, 256);
     { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(uc)); }

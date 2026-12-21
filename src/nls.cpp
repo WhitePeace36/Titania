@@ -318,8 +318,12 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
     e = U_ZERO_ERROR; uloc_getCountry(icu, region, sizeof region, &e);
     if (!lang[0] || strchr(icu, '@')) return nullptr;          /* no extensions in Windows names */
     snprintf(base, sizeof base, "%s%s%s", lang, script[0] ? "_" : "", script);
+    if (script[0] && u_getPropertyValueEnum(UCHAR_SCRIPT, script) == UCHAR_INVALID_CODE) return nullptr;
     if (!is_available(base) && !is_available(lang)) return nullptr;
-    if (region[0] && (!uloc_getISO3Country(icu)[0] || strlen(region) != 2)) return nullptr;
+    if (region[0]) {
+        bool m49_ok = strlen(region) == 3 && (!strcmp(region, "001") || !strcmp(region, "029") || !strcmp(region, "150") || !strcmp(region, "419"));
+        if (!m49_ok && (!uloc_getISO3Country(icu)[0] || strlen(region) != 2)) return nullptr;
+    }
     if (coll) { size_t l = strlen(icu); snprintf(icu + l, sizeof icu - l, "@collation=%s", coll); }
     return from_icu(icu, 0);
 }
@@ -1011,7 +1015,7 @@ pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
  * characters made completely ignorable, so CompareString can hand both strings to ICU as they are.
  * shortcut: NULL (ICU's own punctuation order) when the locale's rules are too large to recompile at first use (ja, zh, ko);
  * a tailoring compiled at build time if their punctuation order matters. */
-UCollator *windows_collator(UCollator *base, bool word)
+UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic)
 {
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
@@ -1026,6 +1030,8 @@ UCollator *windows_collator(UCollator *base, bool word)
     put(u"&\\ ", u"!\"#$%&()*,./:;?@[\\]^_`{|}~");
     r += u"&ss=\u00DF";
     if (word) r += ignored;
+    /* Win11 orders dotless-i (U+0131) before dotted-I (U+0130) in Turkic locales without NORM_LINGUISTIC_CASING. */
+    if (non_ling_turkic) r += u"&\u0131<<\u0130";
     UParseError pe; UErrorCode e = U_ZERO_ERROR;
     UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
     if (U_FAILURE(e)) return nullptr;
@@ -1042,11 +1048,12 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = L->coll[i].key & NATIVE_WS; return L->coll[i].c; }
     UErrorCode e = U_ZERO_ERROR;
     /* Turkic dotted/dotless-I collation applies on Windows only with NORM_LINGUISTIC_CASING */
-    const char *icu_id = (L->invariant || (turkic(L) && !(key & 32))) ? "" : L->icu;
+    bool non_ling_turkic = turkic(L) && !(key & 32);
+    const char *icu_id = (L->invariant || non_ling_turkic) ? "" : L->icu;
     UCollator *c = ucol_open(icu_id, &e);
     if (U_FAILURE(e)) return nullptr;
     *native_ws = false;
-    if (UCollator *w = windows_collator(c, key & 16)) { ucol_close(c); c = w; *native_ws = key & 16; }
+    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic)) { ucol_close(c); c = w; *native_ws = key & 16; }
     e = U_ZERO_ERROR;
     ucol_setAttribute(c, UCOL_NORMALIZATION_MODE, UCOL_ON, &e);
     UColAttributeValue strength = (key & 2) ? UCOL_PRIMARY : (key & 1) ? UCOL_SECONDARY : UCOL_TERTIARY;
@@ -1345,13 +1352,31 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     int rs = nls_probe_w(s, len < 0 ? -1 : len, &ts);
     if (rs < 0 || ts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     len = rs;
+    /* Win11 omits default lowercase case weights so LCMAP_SORTKEY|NORM_IGNORECASE on uppercase
+     * equals LCMAP_SORTKEY on lowercase. Lowercase into the tertiary collator when ignoring case only. */
+    std::vector<WCHAR> lc_buf;
+    DWORD eff_flags = flags;
+    if ((flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) && !(flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC))) {
+        lc_buf.assign(s, s + len);
+        for (int i = 0; i < len; i++) {
+            WCHAR ch = lc_buf[i];
+            if (l && turkic(l) && (flags & NORM_LINGUISTIC_CASING)) {
+                if (ch == 'I') { lc_buf[i] = 0x131; continue; }
+                if (ch == 0x130) { lc_buf[i] = 'i'; continue; }
+            }
+            UChar32 lo = u_tolower(ch);
+            if (lo <= 0xFFFF && u_toupper(lo) == ch) lc_buf[i] = (WCHAR)lo;
+        }
+        s = lc_buf.data();
+        eff_flags &= ~(NORM_IGNORECASE | LINGUISTIC_IGNORECASE);
+    }
     bool native;
-    UCollator *c = collator(l, flags, &native);
+    UCollator *c = collator(l, eff_flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     prepared p;
-    prepare(flags, native, s, len, p);
+    prepare(eff_flags, native, s, len, p);
     specials w, sp;
-    collect_specials(flags, s, len, w, sp);
+    collect_specials(eff_flags, s, len, w, sp);
     uint8_t kbuf[512];
     int32_t kn = ucol_getSortKey(c, U(p.s), p.n, kbuf, sizeof kbuf);
     std::vector<uint8_t> big;
@@ -1360,7 +1385,19 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     /* ICU's key, then 1 and widths, then 1 and word-sort specials (whenever sp.n, write both 1s so sp never reads as widths) */
     int need = kn + (w.n || sp.n ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
     if (!outlen) return need;
-    if (outlen < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (outlen < need) {
+        /* Win11 fills the short buffer with the prefix of the sort key capped by a 0x01 sentinel. */
+        std::vector<BYTE> full((size_t)need);
+        memcpy(full.data(), k, (size_t)kn);
+        BYTE *fo = full.data() + kn - 1;
+        if (w.n || sp.n) { *fo++ = 1; if (w.n) { memcpy(fo, w.data(), (size_t)w.n); fo += w.n; } }
+        if (sp.n) { *fo++ = 1; memcpy(fo, sp.data(), (size_t)sp.n); fo += sp.n; }
+        *fo = 0;
+        if (outlen > 1) memcpy(out, full.data(), (size_t)(outlen - 1));
+        out[outlen - 1] = 0x01;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     memcpy(out, k, (size_t)kn);
     BYTE *o = out + kn - 1;
     if (w.n || sp.n) { *o++ = 1; if (w.n) { memcpy(o, w.data(), (size_t)w.n); o += w.n; } }
@@ -1525,7 +1562,35 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     case LCMAP_HIRAGANA | LCMAP_HALFWIDTH: case LCMAP_KATAKANA | LCMAP_HALFWIDTH:
     case LCMAP_HIRAGANA | LCMAP_FULLWIDTH: case LCMAP_KATAKANA | LCMAP_FULLWIDTH:
     case LCMAP_HALFWIDTH: case LCMAP_FULLWIDTH:
-        if (base & LCMAP_FULLWIDTH) transliterate(1, r);
+        if (base & LCMAP_FULLWIDTH) {
+            transliterate(1, r);
+            /* Win11 LCMAP_FULLWIDTH also maps Mathematical Alphanumeric (U+1D400..1D7FF)
+             * and Arabic Mathematical Alphabetic (U+1EE00..1EEFF) surrogates via NFKC. */
+            bool has_math = false;
+            for (size_t i = 0; i + 1 < r.size(); i++)
+                if (r[i] == 0xD835 || r[i] == 0xD83B) { has_math = true; break; }
+            if (has_math) {
+                UErrorCode e = U_ZERO_ERROR;
+                const UNormalizer2 *nfkc = unorm2_getNFKCInstance(&e);
+                if (U_SUCCESS(e) && nfkc) {
+                    ustr out;
+                    out.reserve(r.size());
+                    for (size_t i = 0; i < r.size(); ) {
+                        if (i + 1 < r.size() && (r[i] == 0xD835 || r[i] == 0xD83B) && r[i + 1] >= 0xDC00 && r[i + 1] <= 0xDFFF) {
+                            UChar tmp[8];
+                            e = U_ZERO_ERROR;
+                            int32_t dn = unorm2_normalize(nfkc, (const UChar *)&r[i], 2, tmp, 8, &e);
+                            if (U_SUCCESS(e) && dn > 0) out.append((const char16_t *)tmp, (size_t)dn);
+                            else out.append(&r[i], 2);
+                            i += 2;
+                        } else {
+                            out += r[i++];
+                        }
+                    }
+                    r = std::move(out);
+                }
+            }
+        }
         if (base & (LCMAP_HIRAGANA | LCMAP_KATAKANA)) for (auto &c : r) {
             if (base & LCMAP_HIRAGANA) { if (c >= 0x30A1 && c <= 0x30F6) c -= 0x60; else if (c == 0x30FD || c == 0x30FE) c -= 0x60; }
             else { if (c >= 0x3041 && c <= 0x3096) c += 0x60; else if (c == 0x309D || c == 0x309E) c += 0x60; }
@@ -1721,7 +1786,7 @@ static WINAPI int tt_GetSystemDefaultLocaleName(WCHAR *b, int n) { return give_n
 static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
 {
     if (flags & ~3u) return FALSE;
-    if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return TRUE;
+    if (lcid == 0x400 || lcid == 0x800 || lcid == 0) return FALSE;
     return tt_nls_from_lcid(lcid) != nullptr;
 }
 /* LOCALE_NAME_SYSTEM_DEFAULT is an alias, not a locale name (Windows: FALSE).
@@ -1794,7 +1859,7 @@ static const tt_nls_locale *specific(const tt_nls_locale *l)
     if (!l->neutral) return l;
     static const struct { const char16_t *neutral, *specific; } win_default[] = {
         { u"ar", u"ar-SA" }, { u"sr", u"sr-Latn-RS" }, { u"zh-Hant", u"zh-HK" }, { u"iu", u"iu-Latn-CA" },
-        { u"tzm", u"tzm-Latn-DZ" }, { u"ti", u"ti-ER" } };
+        { u"tzm", u"tzm-Latn-DZ" }, { u"ti", u"ti-ER" }, { u"ia", u"ia-001" } };
     for (const auto &d : win_default)
         if (ieq(l->name, (const WCHAR *)d.neutral))
             if (const tt_nls_locale *s = tt_nls_from_name((const WCHAR *)d.specific)) return s;
@@ -1815,7 +1880,7 @@ static WINAPI DWORD tt_LocaleNameToLCID(const WCHAR *name, DWORD flags)
 static WINAPI int tt_LCIDToLocaleName(DWORD lcid, WCHAR *b, int n, DWORD flags)
 {
     if (flags & ~ALLOW_NEUTRAL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    const tt_nls_locale *l = lcid_or_fail(lcid);
+    const tt_nls_locale *l = lcid_or_fail(lcid == 0x1000 ? 0x400 : lcid);
     if (!l) return 0;
     if (l->neutral && !(flags & ALLOW_NEUTRAL)) l = specific(l);
     return give_name(l, b, n);
@@ -1866,6 +1931,7 @@ static WINAPI int tt_ResolveLocaleName(const WCHAR *name, WCHAR *b, int n)
 static WINAPI DWORD tt_ConvertDefaultLocale(DWORD lcid)
 {
     if (lcid == 0x400 || lcid == 0x800 || lcid == 0 || lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED, Win10+ */) return tt_nls_user()->lcid;
+    if (lcid == 0x005Du) return 0x085Du;   /* LANG_INUKTITUT neutral -> iu-Latn-CA (Win11 26100) */
     const tt_nls_locale *l = tt_nls_from_lcid(lcid);
     if (l && l->neutral) l = specific(l);
     return l ? l->lcid : lcid;
@@ -1916,7 +1982,10 @@ struct wide_tmp {
 };
 static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int la, const char *b, int lb)
 {
-    if (!validate_compare(flags)) return 0;
+    if ((flags & SORT_DIGITSASNUMBERS) || !validate_compare(flags)) {
+        if (flags & SORT_DIGITSASNUMBERS) tt_set_last_error(ERROR_INVALID_FLAGS);
+        return 0;
+    }
     if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
@@ -2097,11 +2166,12 @@ static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v
     DWORD packed = (DWORD)ver[0] << 24 | (DWORD)ver[1] << 16 | (DWORD)ver[3] << 8 | ver[2];
     v->dwNLSVersion = packed; v->dwDefinedVersion = packed;
     if (v->dwNLSVersionInfoSize >= sizeof *v) {
-        v->dwEffectiveId = l->lcid;
+        const tt_nls_locale *eff = l->neutral ? specific(l) : l;
+        v->dwEffectiveId = eff->lcid;
         /* Windows NLS sort GUID: { sort_id, 0x57ee, 0x1e5c, {0x00,0xb4,0xd0,0x00,0x0b,0xb1,0xe1,0x1e} } */
         static const BYTE nls_guid_tail[12] = { 0xEE, 0x57, 0x5C, 0x1E, 0x00, 0xB4, 0xD0, 0x00, 0x0B, 0xB1, 0xE1, 0x1E };
         DWORD sort_id = 1;
-        WORD primary = (WORD)(l->lcid & 0x3FFu);
+        WORD primary = (WORD)(eff->lcid & 0x3FFu);
         if (primary == 0x0C /* LANG_FRENCH */) sort_id = 3;
         else if (primary == 0x11 /* LANG_JAPANESE */) sort_id = 0x46;
         memcpy(v->guidCustomVersion, &sort_id, 4);
