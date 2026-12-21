@@ -7353,3 +7353,13 @@ src/combase_winrt_co_ext.cpp   ^siblings_hardening_d_1435\b
 src/mfsource.cpp               ^siblings_hardening_d_1435\b
 src/mfsession.cpp              ^siblings_hardening_d_1435\b
 tests/test_siblings_hardening_d_1435.c ^siblings_hardening_d_1435\b
+# Wave 1435: Batch C COM vtable hardening + LogonUserA VIRTUAL
+src/shell32_pidl.cpp           ^(shellns_590|siblings_hardening_c_1435)\b
+src/uiautomation.cpp           ^(winrt_uia_616|siblings_hardening_c_1435)\b
+src/wic.cpp                    ^(wic|wic_conf_603|siblings_hardening_c_1435)\b
+src/wic_codecs.cpp             ^(wic|wic_conf_603|siblings_hardening_c_1435)\b
+src/avifil32.cpp               ^siblings_hardening_c_1435\b
+src/atl.cpp                    ^siblings_hardening_c_1435\b
+src/msxml.cpp                  ^(msxml|siblings_hardening_c_1435)\b
+src/security_access.cpp        ^(security|siblings_hardening_c_1435)\b
+tests/test_siblings_hardening_c_1435.c ^siblings_hardening_c_1435\b

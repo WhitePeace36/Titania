@@ -26,6 +26,7 @@
 #include "oleauto.h"
 #include "user.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 extern HWND tt_user_focus_window(void);
 #include <math.h>
 #include <pthread.h>
@@ -1067,12 +1068,12 @@ LONG g_event_listener_count = 0;
 struct ProviderHolder {
     LONG refs = 1;
     IRawElementProviderSimple_ *prov = nullptr;
-    explicit ProviderHolder(IRawElementProviderSimple_ *p) : prov(p) { if (prov) prov->AddRef(); }
+    explicit ProviderHolder(IRawElementProviderSimple_ *p) : prov(p) { if (prov) { tt::AppCall app; prov->AddRef(); } }
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (prov) prov->Release();
+            if (prov) { tt::AppCall app; prov->Release(); }
             delete this;
         }
     }
@@ -1131,14 +1132,14 @@ struct UiaEventSub {
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             if (root_prov_holder) root_prov_holder->release();
-            if (com_ev_handler) com_ev_handler->Release();
-            if (com_prop_handler) com_prop_handler->Release();
-            if (com_struct_handler) com_struct_handler->Release();
-            if (com_focus_handler) com_focus_handler->Release();
-            if (com_textedit_handler) com_textedit_handler->Release();
-            if (com_changes_handler) com_changes_handler->Release();
-            if (com_notif_handler) com_notif_handler->Release();
-            if (com_activetext_handler) com_activetext_handler->Release();
+            if (com_ev_handler) { tt::AppCall app; com_ev_handler->Release(); }
+            if (com_prop_handler) { tt::AppCall app; com_prop_handler->Release(); }
+            if (com_struct_handler) { tt::AppCall app; com_struct_handler->Release(); }
+            if (com_focus_handler) { tt::AppCall app; com_focus_handler->Release(); }
+            if (com_textedit_handler) { tt::AppCall app; com_textedit_handler->Release(); }
+            if (com_changes_handler) { tt::AppCall app; com_changes_handler->Release(); }
+            if (com_notif_handler) { tt::AppCall app; com_notif_handler->Release(); }
+            if (com_activetext_handler) { tt::AppCall app; com_activetext_handler->Release(); }
             delete this;
         }
     }
@@ -1223,7 +1224,8 @@ IRawElementProviderSimple_ *invoke_provider_callback(HWND hwnd, int prov_type)
     cb = g_provider_callback;
     pthread_mutex_unlock(&g_uia_lock);
     if (!cb || !hwnd) return nullptr;
-    SAFEARRAY *sa = cb(hwnd, prov_type);
+    SAFEARRAY *sa = nullptr;
+    { tt::AppCall app; sa = cb(hwnd, prov_type); }
     if (!sa) return nullptr;
     IRawElementProviderSimple_ *res = nullptr;
     if (tt_mem_readable(sa, sizeof(SAFEARRAY)) && sa->cDims == 1 &&
@@ -1231,10 +1233,14 @@ IRawElementProviderSimple_ *invoke_provider_callback(HWND hwnd, int prov_type)
         sa->rgsabound[0].cElements > 0) {
         tt::IUnknown *unk = nullptr;
         LONG idx = sa->rgsabound[0].lLbound;
-        if (sa_get_elem(sa, &idx, &unk) == S_OK && unk) {
-            if (unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res) != S_OK)
+        if (sa_get_elem(sa, &idx, &unk) == S_OK && tt_probe_com_iface(unk, 3, true)) {
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res); }
+            if (qhr != S_OK || !tt_probe_com_iface(res, 7, true)) {
+                if (qhr == S_OK && tt_probe_com_iface(res, 3, true)) { tt::AppCall app; res->Release(); }
                 res = nullptr;
-            unk->Release();
+            }
+            { tt::AppCall app; unk->Release(); }
         }
     }
     sa_destroy(sa);
@@ -2349,16 +2355,21 @@ IRawElementProviderSimple_ *query_hwnd_server_provider(HWND hwnd)
 HRESULT get_provider_property(IRawElementProviderSimple_ *prov, HWND fallback_hwnd, int prop_id, VARIANT *out)
 {
     tt_VariantInit(out);
-    if (prov) {
-        HRESULT hr = prov->GetPropertyValue(prop_id, out);
+    if (prov && tt_probe_com_iface(prov, 7, true)) {
+        HRESULT hr;
+        { tt::AppCall app; hr = prov->GetPropertyValue(prop_id, out); }
         if (hr < 0) return hr;
         if (out->vt != VT_EMPTY) return S_OK;
         /* Fallback to host provider if this provider didn't supply the property */
         IRawElementProviderSimple_ *host = nullptr;
-        if (prov->get_HostRawElementProvider(&host) == S_OK && host) {
-            hr = host->GetPropertyValue(prop_id, out);
-            host->Release();
+        HRESULT hhr = E_FAIL;
+        { tt::AppCall app; hhr = prov->get_HostRawElementProvider(&host); }
+        if (hhr == S_OK && tt_probe_com_iface(host, 7, true)) {
+            { tt::AppCall app; hr = host->GetPropertyValue(prop_id, out); }
+            { tt::AppCall app; host->Release(); }
             if (hr == S_OK && out->vt != VT_EMPTY) return S_OK;
+        } else if (hhr == S_OK && tt_probe_com_iface(host, 3, true)) {
+            tt::AppCall app; host->Release();
         }
     }
     if (fallback_hwnd && is_valid_hwnd(fallback_hwnd)) {
@@ -2487,20 +2498,27 @@ bool eval_condition(void *huianode, const UiaCondition_ *cond, int depth)
 /* Navigate one step from a HUIANODE, returning a newly AddRef'd HUIANODE or nullptr */
 static void *try_frag_nav(IRawElementProviderSimple_ *p, int dir, HWND parent_hwnd, int parent_layer)
 {
-    if (!p) return nullptr;
+    if (!tt_probe_com_iface(p, 3, true)) return nullptr;
     IRawElementProviderFragment_ *frag = nullptr;
-    if (p->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) != S_OK || !frag) return nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = p->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag); }
+    if (qhr != S_OK || !frag) return nullptr;
+    if (!tt_probe_com_iface(frag, 4, true)) {
+        if (tt_probe_com_iface(frag, 3, true)) { tt::AppCall app; frag->Release(); }
+        return nullptr;
+    }
     IRawElementProviderFragment_ *next_frag = nullptr;
-    HRESULT hr = frag->Navigate(dir, &next_frag);
-    frag->Release();
-    if (hr != S_OK || !next_frag) return nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = frag->Navigate(dir, &next_frag); }
+    { tt::AppCall app; frag->Release(); }
+    if (hr != S_OK || !tt_probe_com_iface(next_frag, 3, true)) return nullptr;
     IRawElementProviderSimple_ *next_simple = nullptr;
-    hr = next_frag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&next_simple);
-    next_frag->Release();
+    { tt::AppCall app; hr = next_frag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&next_simple); }
+    { tt::AppCall app; next_frag->Release(); }
     if (hr != S_OK || !next_simple) return nullptr;
     void *out_node = nullptr;
     tt_UiaNodeFromProvider(next_simple, &out_node);
-    next_simple->Release();
+    if (tt_probe_com_iface(next_simple, 3, true)) { tt::AppCall app; next_simple->Release(); }
     if (out_node && parent_hwnd && parent_layer >= 0) {
         UiaNode *un = static_cast<UiaNode *>(out_node);
         pthread_mutex_lock(&g_uia_lock);
@@ -2777,25 +2795,31 @@ static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8
 void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int> &out)
 {
     out.clear();
-    if (!prov) return;
+    if (!tt_probe_com_iface(prov, 3, true)) return;
     IRawElementProviderFragment_ *frag = nullptr;
-    if (prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
-        SAFEARRAY *sa = nullptr;
-        if (frag->GetRuntimeId(&sa) == S_OK && sa) {
-            size_t cnt = 0, bytes = 0;
-            if (sa_validate_1d(sa, sizeof(int), VT_I4, false, 64, &cnt, &bytes) && cnt > 0) {
-                int *d = nullptr;
-                if (sa_access(sa, (void **)&d) == S_OK && d && tt_mem_readable(d, bytes)) {
-                    out.resize(cnt);
-                    memcpy(out.data(), d, bytes);
-                    sa_unaccess(sa);
-                } else if (d) {
-                    sa_unaccess(sa);
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag); }
+    if (qhr == S_OK && frag) {
+        if (tt_probe_com_iface(frag, 5, true)) {
+            SAFEARRAY *sa = nullptr;
+            HRESULT rhr = E_FAIL;
+            { tt::AppCall app; rhr = frag->GetRuntimeId(&sa); }
+            if (rhr == S_OK && sa) {
+                size_t cnt = 0, bytes = 0;
+                if (sa_validate_1d(sa, sizeof(int), VT_I4, false, 64, &cnt, &bytes) && cnt > 0) {
+                    int *d = nullptr;
+                    if (sa_access(sa, (void **)&d) == S_OK && d && tt_mem_readable(d, bytes)) {
+                        out.resize(cnt);
+                        memcpy(out.data(), d, bytes);
+                        sa_unaccess(sa);
+                    } else if (d) {
+                        sa_unaccess(sa);
+                    }
                 }
+                sa_destroy(sa);
             }
-            sa_destroy(sa);
         }
-        frag->Release();
+        if (tt_probe_com_iface(frag, 3, true)) { tt::AppCall app; frag->Release(); }
     }
 }
 
@@ -2811,22 +2835,29 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     HWND prov_hwnd = nullptr;
     std::vector<HWND> prov_ancestors;
     std::vector<int> prov_rt_id;
-    if (provider) {
+    if (provider && tt_probe_com_iface(provider, 7, true)) {
         query_provider_runtime_id(provider, prov_rt_id);
         VARIANT hv = {};
-        if (provider->GetPropertyValue(PROP_NativeWindowHandle, &hv) == S_OK) {
+        HRESULT ghr = E_FAIL;
+        { tt::AppCall app; ghr = provider->GetPropertyValue(PROP_NativeWindowHandle, &hv); }
+        if (ghr == S_OK) {
             if (hv.vt == VT_I4 && hv.lVal) prov_hwnd = (HWND)(uintptr_t)(uint32_t)hv.lVal;
             tt_VariantClear(&hv);
         }
         if (!prov_hwnd) {
             IRawElementProviderSimple_ *host = nullptr;
-            if (provider->get_HostRawElementProvider(&host) == S_OK && host) {
+            HRESULT hhr = E_FAIL;
+            { tt::AppCall app; hhr = provider->get_HostRawElementProvider(&host); }
+            if (hhr == S_OK && tt_probe_com_iface(host, 7, true)) {
                 VARIANT hhv = {};
-                if (host->GetPropertyValue(PROP_NativeWindowHandle, &hhv) == S_OK) {
+                { tt::AppCall app; ghr = host->GetPropertyValue(PROP_NativeWindowHandle, &hhv); }
+                if (ghr == S_OK) {
                     if (hhv.vt == VT_I4 && hhv.lVal) prov_hwnd = (HWND)(uintptr_t)(uint32_t)hhv.lVal;
                     tt_VariantClear(&hhv);
                 }
-                host->Release();
+                { tt::AppCall app; host->Release(); }
+            } else if (hhr == S_OK && tt_probe_com_iface(host, 3, true)) {
+                tt::AppCall app; host->Release();
             }
         }
         HWND walk = prov_hwnd;
@@ -2928,58 +2959,58 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             BSTR ts = nullptr;
             if (sender_node) build_single_node_cache(sender_node, sub->cache_props, &req_sa, &ts);
             else ts = bstr_lit(u"");
-            sub->c_callback(args, req_sa, ts);
+            { tt::AppCall app; sub->c_callback(args, req_sa, ts); }
             if (req_sa) sa_destroy(req_sa);
             if (ts) tt_SysFreeString(ts);
         }
         if (sub->com_ev_handler) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node) : nullptr;
-            sub->com_ev_handler->HandleAutomationEvent(el, event_id);
+            { tt::AppCall app; sub->com_ev_handler->HandleAutomationEvent(el, event_id); }
             if (el) el->Release();
         }
         if (sub->com_prop_handler) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node) : nullptr;
             VARIANT vcopy = {};
             if (new_prop_val) tt_VariantCopy(&vcopy, new_prop_val);
-            sub->com_prop_handler->HandlePropertyChangedEvent(el, prop_id, vcopy);
+            { tt::AppCall app; sub->com_prop_handler->HandlePropertyChangedEvent(el, prop_id, vcopy); }
             tt_VariantClear(&vcopy);
             if (el) el->Release();
         }
         if (sub->com_struct_handler) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node) : nullptr;
             SAFEARRAY *sa = (rt_ids && rt_len > 0) ? make_int_safearray(rt_ids, (size_t)rt_len) : nullptr;
-            sub->com_struct_handler->HandleStructureChangedEvent(el, struct_change_type, sa);
+            { tt::AppCall app; sub->com_struct_handler->HandleStructureChangedEvent(el, struct_change_type, sa); }
             if (sa) sa_destroy(sa);
             if (el) el->Release();
         }
         if (sub->com_focus_handler) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
-            sub->com_focus_handler->HandleFocusChangedEvent(el);
+            { tt::AppCall app; sub->com_focus_handler->HandleFocusChangedEvent(el); }
             if (el) el->Release();
         }
         if (sub->com_textedit_handler && args && args->Type == EvArgs_TextEditTextChanged) {
             auto *ta = reinterpret_cast<UiaTextEditTextChangedEventArgs_ *>(args);
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
-            sub->com_textedit_handler->HandleTextEditTextChangedEvent(el, ta->TextEditChangeType, ta->pTextChange);
+            { tt::AppCall app; sub->com_textedit_handler->HandleTextEditTextChangedEvent(el, ta->TextEditChangeType, ta->pTextChange); }
             if (el) el->Release();
         }
         if (sub->com_changes_handler && args && args->Type == EvArgs_Changes) {
             auto *ca = reinterpret_cast<UiaChangesEventArgs_ *>(args);
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
-            sub->com_changes_handler->HandleChangesEvent(el, ca->pUiaChanges, ca->EventIdCount);
+            { tt::AppCall app; sub->com_changes_handler->HandleChangesEvent(el, ca->pUiaChanges, ca->EventIdCount); }
             if (el) el->Release();
         }
         if (sub->com_notif_handler && args && args->Type == EvArgs_Notification) {
             auto *na = reinterpret_cast<UiaNotificationEventArgs_ *>(args);
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
-            sub->com_notif_handler->HandleNotificationEvent(el, na->NotificationKind, na->NotificationProcessing,
-                                                            na->DisplayString, na->ActivityId);
+            { tt::AppCall app; sub->com_notif_handler->HandleNotificationEvent(el, na->NotificationKind, na->NotificationProcessing,
+                                                                               na->DisplayString, na->ActivityId); }
             if (el) el->Release();
         }
         if (sub->com_activetext_handler) {
             IUIAutomationElement_ *el = sender_node ? make_com_element_from_node(sender_node, sub->is_v8_sub) : nullptr;
             IUIAutomationTextRange_ *tr = active_tr ? tt_uia::make_com_text_range(active_tr, sub->is_v8_sub) : nullptr;
-            sub->com_activetext_handler->HandleActiveTextPositionChangedEvent(el, tr);
+            { tt::AppCall app; sub->com_activetext_handler->HandleActiveTextPositionChangedEvent(el, tr); }
             if (tr) tr->Release();
             if (el) el->Release();
         }
@@ -2999,13 +3030,17 @@ int g_uia_com_event_count = 0;
 
 void advise_provider_event_added(IRawElementProviderSimple_ *prov, int event_id, const std::vector<int> &props)
 {
-    if (!prov) return;
+    if (!tt_probe_com_iface(prov, 3, true)) return;
     IRawElementProviderAdviseEvents_ *ae = nullptr;
-    if (prov->QueryInterface(IID_IRawElementProviderAdviseEvents_, (void **)&ae) == S_OK && ae) {
-        SAFEARRAY *sa = props.empty() ? nullptr : make_int_safearray(props.data(), props.size());
-        ae->AdviseEventAdded(event_id, sa);
-        if (sa) sa_destroy(sa);
-        ae->Release();
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = prov->QueryInterface(IID_IRawElementProviderAdviseEvents_, (void **)&ae); }
+    if (qhr == S_OK && ae) {
+        if (tt_probe_com_iface(ae, 4, true)) {
+            SAFEARRAY *sa = props.empty() ? nullptr : make_int_safearray(props.data(), props.size());
+            { tt::AppCall app; ae->AdviseEventAdded(event_id, sa); }
+            if (sa) sa_destroy(sa);
+        }
+        if (tt_probe_com_iface(ae, 3, true)) { tt::AppCall app; ae->Release(); }
     }
 }
 
@@ -4257,9 +4292,10 @@ public:
         if (!areSame || !tt_mem_writable(areSame, sizeof *areSame)) return E_POINTER;
         *areSame = FALSE;
         if (!el1 || !el2) return E_POINTER;
+        if (!tt_probe_com_iface(el1, 5, true) || !tt_probe_com_iface(el2, 5, true)) return E_INVALIDARG;
         SAFEARRAY *r1 = nullptr, *r2 = nullptr;
-        el1->GetRuntimeId(&r1);
-        el2->GetRuntimeId(&r2);
+        { tt::AppCall app; el1->GetRuntimeId(&r1); }
+        { tt::AppCall app; el2->GetRuntimeId(&r2); }
         *areSame = (r1 && r2 && compare_int_safearrays(r1, r2)) ? TRUE : FALSE;
         if (r1) sa_destroy(r1);
         if (r2) sa_destroy(r2);
@@ -4417,12 +4453,15 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!c1 || !c2) return E_POINTER;
+        if (!tt_probe_com_iface(c1, 3, true) || !tt_probe_com_iface(c2, 3, true)) return E_INVALIDARG;
         IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
-        if (c1->QueryInterface(IID_IUIAutomationCondition_, (void **)&q1) != S_OK || !q1) return E_FAIL;
-        if (c2->QueryInterface(IID_IUIAutomationCondition_, (void **)&q2) != S_OK || !q2) { q1->Release(); return E_FAIL; }
+        HRESULT hr1 = E_FAIL, hr2 = E_FAIL;
+        { tt::AppCall app; hr1 = c1->QueryInterface(IID_IUIAutomationCondition_, (void **)&q1); }
+        if (hr1 != S_OK || !tt_probe_com_iface(q1, 3, true)) return E_FAIL;
+        { tt::AppCall app; hr2 = c2->QueryInterface(IID_IUIAutomationCondition_, (void **)&q2); }
+        if (hr2 != S_OK || !tt_probe_com_iface(q2, 3, true)) { { tt::AppCall app; q1->Release(); } return E_FAIL; }
         *out = new (std::nothrow) ComAndCondition({ q1, q2 });
-        q1->Release();
-        q2->Release();
+        { tt::AppCall app; q1->Release(); q2->Release(); }
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateAndConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
@@ -4441,13 +4480,17 @@ public:
             }
             for (size_t i = 0; i < cnt; ++i) {
                 IUIAutomationCondition_ *ci = nullptr;
-                if (data[i] && data[i]->QueryInterface(IID_IUIAutomationCondition_, (void **)&ci) == S_OK && ci)
+                HRESULT qhr = E_FAIL;
+                if (tt_probe_com_iface(data[i], 3, true)) {
+                    tt::AppCall app; qhr = data[i]->QueryInterface(IID_IUIAutomationCondition_, (void **)&ci);
+                }
+                if (qhr == S_OK && tt_probe_com_iface(ci, 3, true))
                     v.push_back(ci);
             }
             sa_unaccess(sa);
         }
         *out = new (std::nothrow) ComAndCondition(v);
-        for (auto *ci : v) ci->Release();
+        for (auto *ci : v) { tt::AppCall app; ci->Release(); }
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateAndConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
@@ -4460,6 +4503,7 @@ public:
             return E_INVALIDARG;
         std::vector<IUIAutomationCondition_ *> v((size_t)cnt);
         if (cnt > 0) memcpy(v.data(), arr, bytes);
+        for (auto *ci : v) if (ci && !tt_probe_com_iface(ci, 3, true)) return E_INVALIDARG;
         *out = new (std::nothrow) ComAndCondition(std::move(v));
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -4468,12 +4512,15 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!c1 || !c2) return E_POINTER;
+        if (!tt_probe_com_iface(c1, 3, true) || !tt_probe_com_iface(c2, 3, true)) return E_INVALIDARG;
         IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
-        if (c1->QueryInterface(IID_IUIAutomationCondition_, (void **)&q1) != S_OK || !q1) return E_FAIL;
-        if (c2->QueryInterface(IID_IUIAutomationCondition_, (void **)&q2) != S_OK || !q2) { q1->Release(); return E_FAIL; }
+        HRESULT hr1 = E_FAIL, hr2 = E_FAIL;
+        { tt::AppCall app; hr1 = c1->QueryInterface(IID_IUIAutomationCondition_, (void **)&q1); }
+        if (hr1 != S_OK || !tt_probe_com_iface(q1, 3, true)) return E_FAIL;
+        { tt::AppCall app; hr2 = c2->QueryInterface(IID_IUIAutomationCondition_, (void **)&q2); }
+        if (hr2 != S_OK || !tt_probe_com_iface(q2, 3, true)) { { tt::AppCall app; q1->Release(); } return E_FAIL; }
         *out = new (std::nothrow) ComOrCondition({ q1, q2 });
-        q1->Release();
-        q2->Release();
+        { tt::AppCall app; q1->Release(); q2->Release(); }
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateOrConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
@@ -4492,13 +4539,17 @@ public:
             }
             for (size_t i = 0; i < cnt; ++i) {
                 IUIAutomationCondition_ *ci = nullptr;
-                if (data[i] && data[i]->QueryInterface(IID_IUIAutomationCondition_, (void **)&ci) == S_OK && ci)
+                HRESULT qhr = E_FAIL;
+                if (tt_probe_com_iface(data[i], 3, true)) {
+                    tt::AppCall app; qhr = data[i]->QueryInterface(IID_IUIAutomationCondition_, (void **)&ci);
+                }
+                if (qhr == S_OK && tt_probe_com_iface(ci, 3, true))
                     v.push_back(ci);
             }
             sa_unaccess(sa);
         }
         *out = new (std::nothrow) ComOrCondition(v);
-        for (auto *ci : v) ci->Release();
+        for (auto *ci : v) { tt::AppCall app; ci->Release(); }
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateOrConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
@@ -4511,6 +4562,7 @@ public:
             return E_INVALIDARG;
         std::vector<IUIAutomationCondition_ *> v((size_t)cnt);
         if (cnt > 0) memcpy(v.data(), arr, bytes);
+        for (auto *ci : v) if (ci && !tt_probe_com_iface(ci, 3, true)) return E_INVALIDARG;
         *out = new (std::nothrow) ComOrCondition(std::move(v));
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -4519,22 +4571,26 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!c) return E_POINTER;
+        if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
         IUIAutomationCondition_ *q = nullptr;
-        if (c->QueryInterface(IID_IUIAutomationCondition_, (void **)&q) != S_OK || !q) return E_FAIL;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = c->QueryInterface(IID_IUIAutomationCondition_, (void **)&q); }
+        if (hr != S_OK || !tt_probe_com_iface(q, 3, true)) return E_FAIL;
         *out = new (std::nothrow) ComNotCondition(q);
-        q->Release();
+        { tt::AppCall app; q->Release(); }
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI AddAutomationEventHandler(int eventId, IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationEventHandler_ *handler) override
     {
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         if (eventId == EVT_AutomationFocusChanged) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = eventId;
         sub->scope = scope;
         sub->com_ev_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -4579,6 +4635,7 @@ public:
     {
         size_t bytes = 0;
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         if (cnt < 0 || cnt > 512 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
@@ -4588,7 +4645,7 @@ public:
         sub->scope = scope;
         if (cnt > 0) { sub->prop_ids.resize((size_t)cnt); memcpy(sub->prop_ids.data(), props, bytes); }
         sub->com_prop_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -4649,12 +4706,13 @@ public:
     HRESULT WINAPI AddStructureChangedEventHandler(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationStructureChangedEventHandler_ *handler) override
     {
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_StructureChanged;
         sub->scope = scope;
         sub->com_struct_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -4695,12 +4753,13 @@ public:
     HRESULT WINAPI AddFocusChangedEventHandler(IUIAutomationCacheRequest_ *, IUIAutomationFocusChangedEventHandler_ *handler) override
     {
         if (!handler) return E_POINTER;
+        if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_AutomationFocusChanged;
         sub->scope = Scope_Subtree;
         sub->com_focus_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (HWND fh = get_focus_hwnd()) sub->advised_focus_hwnds.insert(fh);
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -4843,11 +4902,14 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!factory) return E_POINTER;
+        if (!tt_probe_com_iface(factory, 3, true)) return E_INVALIDARG;
         IUIAutomationProxyFactory_ *pf = nullptr;
-        if (factory->QueryInterface(IID_IUIAutomationProxyFactory_, (void **)&pf) != S_OK || !pf)
+        HRESULT qhr = E_FAIL;
+        { tt::AppCall app; qhr = factory->QueryInterface(IID_IUIAutomationProxyFactory_, (void **)&pf); }
+        if (qhr != S_OK || !tt_probe_com_iface(pf, 3, true))
             return E_INVALIDARG;
         auto *e = new (std::nothrow) ComProxyFactoryEntry(pf);
-        pf->Release();
+        { tt::AppCall app; pf->Release(); }
         if (!e) return E_OUTOFMEMORY;
         *out = static_cast<IUnknown *>(e);
         return S_OK;
@@ -5029,6 +5091,7 @@ public:
                                                       IUIAutomationTextEditTextChangedEventHandler_ *handler) override
     {
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_TextEdit_TextChanged;
@@ -5036,7 +5099,7 @@ public:
         sub->textedit_change_type = changeType;
         sub->is_v8_sub = is_v8_;
         sub->com_textedit_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -5081,6 +5144,7 @@ public:
                                           IUIAutomationChangesEventHandler_ *handler) override
     {
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         size_t bytes = 0;
         if (changesCount < 0 || changesCount > 512 ||
             (changesCount > 0 && (__builtin_mul_overflow((size_t)changesCount, sizeof(int), &bytes) || !changeTypes || !tt_mem_readable(changeTypes, bytes))))
@@ -5092,7 +5156,7 @@ public:
         sub->is_v8_sub = is_v8_;
         if (changesCount > 0) { sub->change_types.resize((size_t)changesCount); memcpy(sub->change_types.data(), changeTypes, bytes); }
         sub->com_changes_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -5137,13 +5201,14 @@ public:
                                                IUIAutomationNotificationEventHandler_ *handler) override
     {
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_Notification;
         sub->scope = scope;
         sub->is_v8_sub = is_v8_;
         sub->com_notif_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -5268,13 +5333,14 @@ public:
                                                             IUIAutomationActiveTextPositionChangedEventHandler_ *handler) override
     {
         if (!el || !handler) return E_POINTER;
+        if (!tt_probe_com_iface(el, 3, true) || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_ActiveTextPositionChanged;
         sub->scope = scope;
         sub->is_v8_sub = is_v8_;
         sub->com_activetext_handler = handler;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
@@ -5427,7 +5493,7 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
         return 0;
     }
 
-    if ((LONG)lParam != (LONG)UiaRootObjectId_ || !elprov || !tt_mem_readable(elprov, sizeof(void *)))
+    if ((LONG)lParam != (LONG)UiaRootObjectId_ || !tt_probe_com_iface(elprov, 7, true))
         return 0;
 
     ProviderHolder *holder = new (std::nothrow) ProviderHolder(elprov);
@@ -5474,7 +5540,7 @@ static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG 
     if (!elprov) return E_POINTER;
     if (!tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
     *elprov = nullptr;
-    if (!acc || !tt_mem_readable(acc, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(acc, 28, true)) return E_INVALIDARG;
     if (flags != UIA_PFIA_DEFAULT_ && flags != UIA_PFIA_UNWRAP_BRIDGE_) return E_INVALIDARG;
     *elprov = new (std::nothrow) UiaIAccessibleProvider(acc, child_id);
     return *elprov ? S_OK : E_OUTOFMEMORY;
@@ -5490,8 +5556,9 @@ static WINAPI BOOL tt_UiaHasServerSideProvider(HWND hwnd)
     IRawElementProviderSimple_ *p = query_hwnd_server_provider(hwnd);
     if (!p) return FALSE;
     int opts = 0;
-    HRESULT hr = p->get_ProviderOptions(&opts);
-    p->Release();
+    HRESULT hr = E_FAIL;
+    if (tt_probe_com_iface(p, 4, true)) { tt::AppCall app; hr = p->get_ProviderOptions(&opts); }
+    { tt::AppCall app; p->Release(); }
     return (hr == S_OK && (opts & ProvOpt_ServerSideProvider)) ? TRUE : FALSE;
 }
 
@@ -5499,31 +5566,36 @@ static WINAPI HRESULT tt_UiaNodeFromProvider(IRawElementProviderSimple_ *elprov,
 {
     if (!huianode || !tt_mem_writable(huianode, sizeof *huianode)) return E_INVALIDARG;
     *huianode = nullptr;
-    if (!elprov || !tt_mem_readable(elprov, sizeof(void *))) return E_INVALIDARG;
-    void *vtbl = nullptr;
-    memcpy(&vtbl, elprov, sizeof(void *));
-    if (!vtbl || !tt_mem_readable(vtbl, 7 * sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(elprov, 7, true)) return E_INVALIDARG;
 
     /* Real Windows requires a successful get_ProviderOptions before creating a node (uiautomation.c:6508) */
     int opts = 0;
-    HRESULT ohr = elprov->get_ProviderOptions(&opts);
+    HRESULT ohr;
+    { tt::AppCall app; ohr = elprov->get_ProviderOptions(&opts); }
     if (ohr < 0) return ohr;
 
     HWND h = nullptr;
     VARIANT hv = {};
-    if (elprov->GetPropertyValue(PROP_NativeWindowHandle, &hv) == S_OK) {
+    HRESULT ghr = E_FAIL;
+    { tt::AppCall app; ghr = elprov->GetPropertyValue(PROP_NativeWindowHandle, &hv); }
+    if (ghr == S_OK) {
         if (hv.vt == VT_I4 && hv.lVal) h = (HWND)(uintptr_t)(uint32_t)hv.lVal;
         tt_VariantClear(&hv);
     }
     if (!h) {
         IRawElementProviderSimple_ *host = nullptr;
-        if (elprov->get_HostRawElementProvider(&host) == S_OK && host) {
+        HRESULT hhr = E_FAIL;
+        { tt::AppCall app; hhr = elprov->get_HostRawElementProvider(&host); }
+        if (hhr == S_OK && tt_probe_com_iface(host, 7, true)) {
             VARIANT hhv = {};
-            if (host->GetPropertyValue(PROP_NativeWindowHandle, &hhv) == S_OK) {
+            { tt::AppCall app; ghr = host->GetPropertyValue(PROP_NativeWindowHandle, &hhv); }
+            if (ghr == S_OK) {
                 if (hhv.vt == VT_I4 && hhv.lVal) h = (HWND)(uintptr_t)(uint32_t)hhv.lVal;
                 tt_VariantClear(&hhv);
             }
-            host->Release();
+            { tt::AppCall app; host->Release(); }
+        } else if (hhr == S_OK && tt_probe_com_iface(host, 3, true)) {
+            tt::AppCall app; host->Release();
         }
     }
 
@@ -5617,16 +5689,14 @@ static WINAPI HRESULT tt_UiaHUiaNodeFromVariant(VARIANT *in_val, void **huianode
 
     if (!raw) return S_OK;
     UiaNode *node = acquire_node(raw);
-    if (!node && v.vt == VT_UNKNOWN && v.punkVal && tt_mem_readable(v.punkVal, sizeof(void *))) {
-        void *vtbl = nullptr;
-        memcpy(&vtbl, v.punkVal, sizeof(void *));
-        if (vtbl && tt_mem_readable(vtbl, 3 * sizeof(void *))) {
-            IRawElementProviderSimple_ *p = nullptr;
-            if (v.punkVal->QueryInterface(IID_IRawElementProviderSimple_, (void **)&p) == S_OK && p) {
-                HRESULT hr = tt_UiaNodeFromProvider(p, huianode);
-                p->Release();
-                return hr;
-            }
+    if (!node && v.vt == VT_UNKNOWN && tt_probe_com_iface(v.punkVal, 3, true)) {
+        IRawElementProviderSimple_ *p = nullptr;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = v.punkVal->QueryInterface(IID_IRawElementProviderSimple_, (void **)&p); }
+        if (qhr == S_OK && p) {
+            HRESULT hr = tt_UiaNodeFromProvider(p, huianode);
+            if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
+            return hr;
         }
     }
     if (!node) return E_INVALIDARG;
@@ -6135,7 +6205,7 @@ static WINAPI HRESULT tt_UiaNodeFromFocus(UiaCacheRequest_ *cache_req, SAFEARRAY
 
 static WINAPI HRESULT tt_UiaDisconnectProvider(IRawElementProviderSimple_ *elprov)
 {
-    if (!elprov || !tt_mem_readable(elprov, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(elprov, 3, true)) return E_INVALIDARG;
 
     std::vector<ProviderHolder *> to_release;
     pthread_mutex_lock(&g_uia_lock);
@@ -6327,7 +6397,7 @@ static WINAPI HRESULT tt_UiaEventRemoveWindow(void *huiaevent, HWND hwnd)
 
 static WINAPI HRESULT tt_UiaRaiseAutomationEvent(IRawElementProviderSimple_ *provider, int id)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     UiaEventArgs_ args = { EvArgs_Simple, id };
     dispatch_uia_event(provider, id, 0, &args, nullptr, 0, nullptr, 0);
     return S_OK;
@@ -6336,7 +6406,7 @@ static WINAPI HRESULT tt_UiaRaiseAutomationEvent(IRawElementProviderSimple_ *pro
 static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(IRawElementProviderSimple_ *provider, int id,
                                                                 VARIANT oldVal, VARIANT newVal)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     UiaPropertyChangedEventArgs_ args = {};
     args.Type = EvArgs_PropertyChanged;
     args.EventId = EVT_AutomationPropertyChanged;
@@ -6351,7 +6421,7 @@ static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(IRawElementProvi
 static WINAPI HRESULT tt_UiaRaiseStructureChangedEvent(IRawElementProviderSimple_ *provider, int struct_change_type,
                                                        int *runtime_id, int runtime_id_len)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     size_t rt_bytes = 0;
     if (struct_change_type < 0 || struct_change_type > 5 || runtime_id_len < 0 || runtime_id_len > 1024) return E_INVALIDARG;
     if (runtime_id_len > 0 && (__builtin_mul_overflow((size_t)runtime_id_len, sizeof(int), &rt_bytes) ||
@@ -6373,7 +6443,7 @@ static WINAPI HRESULT tt_UiaRaiseStructureChangedEvent(IRawElementProviderSimple
 static WINAPI HRESULT tt_UiaRaiseAsyncContentLoadedEvent(IRawElementProviderSimple_ *provider,
                                                          int async_content_loaded_state, double percent_complete)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     if (async_content_loaded_state < 0 || async_content_loaded_state > 2 || !isfinite(percent_complete))
         return E_INVALIDARG;
 
@@ -6390,7 +6460,7 @@ static WINAPI HRESULT tt_UiaRaiseAsyncContentLoadedEvent(IRawElementProviderSimp
 static WINAPI HRESULT tt_UiaRaiseTextEditTextChangedEvent(IRawElementProviderSimple_ *provider,
                                                           int text_edit_change_type, SAFEARRAY *changed_data)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     if (text_edit_change_type < 0 || text_edit_change_type > 4) return E_INVALIDARG;
 
     UiaTextEditTextChangedEventArgs_ args = {};
@@ -6408,7 +6478,7 @@ static WINAPI HRESULT tt_UiaRaiseNotificationEvent(IRawElementProviderSimple_ *p
 {
     if (!provider) return E_INVALIDARG;
     if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) == 0) return S_OK;
-    if (!tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     if (notification_kind < 0 || notification_kind > 4 || notification_processing < 0 || notification_processing > 4)
         return E_INVALIDARG;
 
@@ -6429,7 +6499,7 @@ static WINAPI HRESULT tt_UiaRaiseChangesEvent(IRawElementProviderSimple_ *provid
 {
     if (!provider || event_id_count <= 0) return E_INVALIDARG;
     if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) == 0) return S_OK;
-    if (!tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     size_t bytes = 0;
     if (event_id_count > 1024 ||
         (__builtin_mul_overflow((size_t)event_id_count, sizeof(UiaChangeInfo_), &bytes) ||
@@ -6790,7 +6860,7 @@ static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *
     *pacc = nullptr;
     if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
     tt_VariantInit(pvarChild);
-    if (!prov || !tt_mem_readable(prov, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(prov, 7, true)) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 
@@ -6805,15 +6875,16 @@ static WINAPI HRESULT tt_UiaProviderForNonClient(HWND hwnd, LONG idObject, LONG 
 
 static WINAPI HRESULT tt_UiaRaiseActiveTextPositionChangedEvent(IRawElementProviderSimple_ *provider, void *textRange)
 {
-    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(provider, 7, true)) return E_INVALIDARG;
     ITextRangeProvider_ *trp = nullptr;
     if (textRange) {
-        if (!tt_mem_readable(textRange, sizeof(void *))) return E_INVALIDARG;
-        reinterpret_cast<IUnknown *>(textRange)->QueryInterface(IID_ITextRangeProvider_, (void **)&trp);
+        if (!tt_probe_com_iface(textRange, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; reinterpret_cast<IUnknown *>(textRange)->QueryInterface(IID_ITextRangeProvider_, (void **)&trp); }
+        if (trp && !tt_probe_com_iface(trp, 3, true)) trp = nullptr;
     }
     UiaEventArgs_ args = { EvArgs_Simple, EVT_ActiveTextPositionChanged };
     dispatch_uia_event(provider, EVT_ActiveTextPositionChanged, 0, &args, nullptr, 0, nullptr, 0, trp);
-    if (trp) trp->Release();
+    if (trp) { tt::AppCall app; trp->Release(); }
     return S_OK;
 }
 

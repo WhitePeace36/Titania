@@ -611,6 +611,10 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (prov == 4 /* LOGON32_PROVIDER_VIRTUAL */) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
 
     std::u16string uname = user_in;
     std::u16string dname = has_dom ? dom_in : std::u16string();
@@ -656,7 +660,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         return FALSE;
     }
     if (!tok_out) {
-        if (allow_null_tok) return TRUE;
+        if (allow_null_tok) { tt_set_last_error(0); return TRUE; }
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -675,6 +679,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         return FALSE;
     }
     memcpy(tok_out, &h, sizeof h);
+    tt_set_last_error(0);
     return TRUE;
 }
 } // namespace tt_sec

@@ -459,12 +459,7 @@ static bool safe_utf8(const WCHAR *w, std::string *out, size_t max_chars)
 }
 static bool probe_com_slots3(const void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    const void *vt = nullptr;
-    memcpy(&vt, p, sizeof(void *));
-    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
-    const void *const *slots = static_cast<const void *const *>(vt);
-    return slots[0] != nullptr && slots[1] != nullptr && slots[2] != nullptr;
+    return tt_probe_com_iface(p, 3, true);
 }
 std::string qname(xmlNodePtr n)
 {
@@ -528,6 +523,25 @@ std::string variant_string(const VARIANT &v)
 #define E_ACCESSDENIED_ ((HRESULT)0x80070005)
 HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 {
+    const VARIANT *cur = s;
+    for (int depth = 0; depth < 8 && cur; ++depth) {
+        if (!tt_mem_readable(cur, sizeof(VARIANT))) return E_INVALIDARG;
+        if (cur->vt == (VT_VARIANT | VT_BYREF)) {
+            if (!cur->byref) return E_INVALIDARG;
+            cur = (const VARIANT *)cur->byref;
+            continue;
+        }
+        if ((cur->vt == VT_UNKNOWN || cur->vt == VT_DISPATCH) && cur->punkVal) {
+            if (!probe_com_slots3(cur->punkVal)) return E_INVALIDARG;
+        } else if (cur->vt == (VT_UNKNOWN | VT_BYREF) || cur->vt == (VT_DISPATCH | VT_BYREF)) {
+            if (!cur->byref || !tt_mem_readable(cur->byref, sizeof(void *))) return E_INVALIDARG;
+            void *p = nullptr;
+            memcpy(&p, cur->byref, sizeof(void *));
+            if (p && !probe_com_slots3(p)) return E_INVALIDARG;
+        }
+        break;
+    }
+    tt::AppCall app;
     return tt_VariantCopyInd(d, s);
 }
 /* every live wrapper -> (NodeUnk*, Document*), so nodes from other COM implementations are never dereferenced as ours */
@@ -1439,10 +1453,15 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             *pdwCookie = 0;
             if (!pUnkSink || !probe_com_slots3(pUnkSink)) return E_POINTER;
             IUnknown *sink = nullptr;
-            if (pUnkSink->QueryInterface(iid, (void **)&sink) < 0 || !sink) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
-            LOCK;
-            DWORD ck = owner->cp_next_cookie++;
-            owner->cp_sinks.push_back({ iid, ck, sink });
+            HRESULT qhr;
+            { tt::AppCall app; qhr = pUnkSink->QueryInterface(iid, (void **)&sink); }
+            if (qhr < 0 || !sink || !probe_com_slots3(sink)) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            DWORD ck = 0;
+            {
+                LOCK;
+                ck = owner->cp_next_cookie++;
+                owner->cp_sinks.push_back({ iid, ck, sink });
+            }
             *pdwCookie = ck;
             return S_OK;
         }
@@ -1460,7 +1479,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 }
             }
             if (!drop) return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
-            drop->Release();
+            { tt::AppCall app; drop->Release(); }
             return S_OK;
         }
         HRESULT WINAPI EnumConnections(void **ppEnum) override
@@ -1511,7 +1530,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (s) {
                 nb = new (std::nothrow) SiteBox(s);
                 if (!nb) return E_OUTOFMEMORY;
-                s->AddRef();
+                { tt::AppCall app; s->AddRef(); }
                 nb->pin();
                 probe = nb;
             }
@@ -1523,26 +1542,34 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 IUnknown *su = probe->p;
                 auto probe_qi = [&](const GUID &g) {
                     void *p = NULL;
-                    if (su->QueryInterface(g, &p) >= 0 && p && probe_com_slots3(p))
+                    HRESULT qhr;
+                    { tt::AppCall app; qhr = su->QueryInterface(g, &p); }
+                    if (qhr >= 0 && p && probe_com_slots3(p)) {
+                        tt::AppCall app;
                         ((IUnknown *)p)->Release();
+                    }
                 };
                 probe_qi(IID_Document);
                 probe_qi(IID_IHTMLDocument2_);
                 probe_qi(IID_IOleClientSite_);
                 IServiceProvider_ *sp = NULL;
-                if (su->QueryInterface(IID_IServiceProvider_, (void **)&sp) >= 0 && sp && probe_com_slots3(sp)) {
-                    void *vt = nullptr;
-                    memcpy(&vt, sp, sizeof(vt));
-                    if (vt && tt_mem_readable(vt, sizeof(void *) * 4)) {
+                HRESULT sphr;
+                { tt::AppCall app; sphr = su->QueryInterface(IID_IServiceProvider_, (void **)&sp); }
+                if (sphr >= 0 && sp && probe_com_slots3(sp)) {
+                    if (tt_probe_com_iface(sp, 4, true)) {
                         auto probe_qs = [&](const GUID &sid, const GUID &iid) {
                             void *q = NULL;
-                            if (sp->QueryService(sid, iid, &q) >= 0 && q && probe_com_slots3(q))
+                            HRESULT qshr;
+                            { tt::AppCall app; qshr = sp->QueryService(sid, iid, &q); }
+                            if (qshr >= 0 && q && probe_com_slots3(q)) {
+                                tt::AppCall app;
                                 ((IUnknown *)q)->Release();
+                            }
                         };
                         probe_qs(SID_SContainerDispatch_, IID_IHTMLDocument2_);
                         probe_qs(SID_SInternetHostSecurityManager_, IID_Document);
                     }
-                    sp->Release();
+                    { tt::AppCall app; sp->Release(); }
                 }
                 probe->unpin();
             }
@@ -1558,7 +1585,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             SiteBox *b = nullptr;
             { LOCK; b = owner->site; if (b) b->pin(); }
             if (!b) return E_FAIL;
-            HRESULT hr = b->p->QueryInterface(g, out);
+            HRESULT hr;
+            { tt::AppCall app; hr = b->p->QueryInterface(g, out); }
             b->unpin();
             return hr;
         }
@@ -2180,12 +2208,16 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         IUnknown *next = nullptr;
         if (v.punkVal) {
             if (!probe_com_slots3(v.punkVal)) return E_INVALIDARG;
-            if (v.punkVal->QueryInterface(IID_IDispatch_, (void **)&next) < 0 || !next)
+            HRESULT qhr;
+            { tt::AppCall app; qhr = v.punkVal->QueryInterface(IID_IDispatch_, (void **)&next); }
+            if (qhr < 0 || !next || !tt_probe_com_iface(next, 7, true)) {
+                if (qhr >= 0 && next && probe_com_slots3(next)) { tt::AppCall app; next->Release(); }
                 return DISP_E_TYPEMISMATCH;
+            }
         }
         IUnknown *old = nullptr;
         { LOCK; old = this->*slot; this->*slot = next; }
-        if (old) old->Release();
+        if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
     HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return set_event_cb(v, &Document::onready_cb); }
@@ -6586,12 +6618,14 @@ static int xslt_mem_write(void *ctx, const char *buf, int len)
 static int xslt_mem_close(void *) { return 0; }
 static HRESULT write_stream_all(ISequentialStream_ *st, const std::string &data)
 {
+    if (!tt_probe_com_iface(st, 5, true)) return E_INVALIDARG;
     size_t off = 0;
     while (off < data.size()) {
         size_t rem = data.size() - off;
         ULONG chunk = rem > 0x40000000u ? 0x40000000u : (ULONG)rem;
         ULONG w = 0;
-        HRESULT hr = st->Write(data.data() + off, chunk, &w);
+        HRESULT hr;
+        { tt::AppCall app; hr = st->Write(data.data() + off, chunk, &w); }
         if (hr < 0) return hr;
         if (!w) break;
         if (w > chunk) w = chunk;
@@ -6749,8 +6783,15 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNodeToObject(IXMLDOMNode
         return hr;
     }
     /* foreign destination: QI and Write completely outside document locks */
+    if (!probe_com_slots3(dst.punkVal)) return E_INVALIDARG;
     ISequentialStream_ *st = NULL;
-    if (dst.punkVal->QueryInterface(IID_IStream_, (void **)&st) < 0 && dst.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st) < 0) return E_INVALIDARG;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = dst.punkVal->QueryInterface(IID_IStream_, (void **)&st); }
+    if (qhr < 0) { tt::AppCall app; qhr = dst.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st); }
+    if (qhr < 0 || !tt_probe_com_iface(st, 5, true)) {
+        if (qhr >= 0 && st && probe_com_slots3(st)) { tt::AppCall app; st->Release(); }
+        return E_INVALIDARG;
+    }
     std::string out_bytes;
     HRESULT hr;
     {
@@ -6761,7 +6802,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNodeToObject(IXMLDOMNode
         HRESULT whr = write_stream_all(st, out_bytes);
         if (whr < 0) hr = E_FAIL;
     }
-    st->Release();
+    { tt::AppCall app; st->Release(); }
     return hr;
 }
 
@@ -7390,12 +7431,19 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
         if (n) bytes.assign((const char *)s.parray->pvData, n);
         tt_VariantClear(&s);
     } else if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) {
+        if (!probe_com_slots3(s.punkVal)) { tt_VariantClear(&s); return E_INVALIDARG; }
         ISequentialStream_ *st = NULL;
-        if (s.punkVal->QueryInterface(IID_IStream_, (void **)&st) < 0 && s.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st) < 0) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = s.punkVal->QueryInterface(IID_IStream_, (void **)&st); }
+        if (qhr < 0) { tt::AppCall app; qhr = s.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st); }
+        if (qhr < 0 || !st) {
             /* another DOM document: copy its XML */
             IXMLDOMNode *n = NULL;
-            if (s.punkVal->QueryInterface(IID_Node, (void **)&n) >= 0) {
-                BSTR x = NULL; n->get_xml(&x); n->Release(); tt_VariantClear(&s);
+            { tt::AppCall app; qhr = s.punkVal->QueryInterface(IID_Node, (void **)&n); }
+            if (qhr >= 0 && tt_probe_com_iface(n, 3, true)) {
+                BSTR x = NULL;
+                { tt::AppCall app; n->get_xml(&x); n->Release(); }
+                tt_VariantClear(&s);
                 bytes = utf8(x); tt_SysFreeString(x);
                 force_utf8 = true;
             } else {
@@ -7403,7 +7451,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
                 return E_INVALIDARG;
             }
         } else {
-            st->Release();
+            if (probe_com_slots3(st)) { tt::AppCall app; st->Release(); }
             HRESULT hr = tt_msxml_read_stream(s.punkVal, &bytes);
             tt_VariantClear(&s);
             if (hr < 0) return hr;   /* *ok stays VARIANT_FALSE */
@@ -7469,13 +7517,20 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
         return ok ? S_OK : E_FAIL;
     }
     if ((dst.vt == VT_UNKNOWN || dst.vt == VT_DISPATCH) && dst.punkVal) {
+        if (!probe_com_slots3(dst.punkVal)) return E_INVALIDARG;
         ISequentialStream_ *st = NULL;
-        if (dst.punkVal->QueryInterface(IID_IStream_, (void **)&st) < 0 && dst.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st) < 0) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = dst.punkVal->QueryInterface(IID_IStream_, (void **)&st); }
+        if (qhr < 0) { tt::AppCall app; qhr = dst.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st); }
+        if (qhr < 0 || !tt_probe_com_iface(st, 5, true)) {
+            if (qhr >= 0 && st && probe_com_slots3(st)) { tt::AppCall app; st->Release(); }
             IXMLDOMDocument *other = NULL;
-            if (dst.punkVal->QueryInterface(IID_Document, (void **)&other) >= 0) {   /* save into another DOM document */
+            { tt::AppCall app; qhr = dst.punkVal->QueryInterface(IID_Document, (void **)&other); }
+            if (qhr >= 0 && probe_com_slots3(other)) {   /* save into another DOM document */
                 BSTR x = NULL; get_xml(&x);
-                VARIANT_BOOL ok; other->loadXML(x, &ok);
-                tt_SysFreeString(x); other->Release();
+                VARIANT_BOOL ok;
+                { tt::AppCall app; other->loadXML(x, &ok); other->Release(); }
+                tt_SysFreeString(x);
                 return S_OK;
             }
             return E_INVALIDARG;
@@ -7486,9 +7541,9 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
             LOCK;
             got = save_bytes(&crlf);
         }
-        if (!got) { st->Release(); return E_OUTOFMEMORY; }
+        if (!got) { { tt::AppCall app; st->Release(); } return E_OUTOFMEMORY; }
         HRESULT hr = write_stream_all(st, crlf);
-        st->Release();
+        { tt::AppCall app; st->Release(); }
         return hr;
     }
     return E_INVALIDARG;
@@ -7510,17 +7565,22 @@ HRESULT WINAPI Document::PersistTearOff::Save(IUnknown *st, BOOL clear_dirty)
 {
     if (!st || !probe_com_slots3(st)) return E_INVALIDARG;
     ISequentialStream_ *ss = NULL;
-    if (st->QueryInterface(IID_IStream_, (void **)&ss) < 0 && st->QueryInterface(IID_ISequentialStream_, (void **)&ss) < 0)
+    HRESULT qhr;
+    { tt::AppCall app; qhr = st->QueryInterface(IID_IStream_, (void **)&ss); }
+    if (qhr < 0) { tt::AppCall app; qhr = st->QueryInterface(IID_ISequentialStream_, (void **)&ss); }
+    if (qhr < 0 || !tt_probe_com_iface(ss, 5, true)) {
+        if (qhr >= 0 && ss && probe_com_slots3(ss)) { tt::AppCall app; ss->Release(); }
         return E_INVALIDARG;
+    }
     std::string crlf;
     bool got = false;
     {
         LOCK;
         got = owner->save_bytes(&crlf);
     }
-    if (!got) { ss->Release(); return E_OUTOFMEMORY; }
+    if (!got) { { tt::AppCall app; ss->Release(); } return E_OUTOFMEMORY; }
     HRESULT hr = write_stream_all(ss, crlf);
-    ss->Release();
+    { tt::AppCall app; ss->Release(); }
     if (hr >= 0 && clear_dirty) { LOCK; owner->dirty = false; }
     return hr;
 }
@@ -7745,7 +7805,10 @@ struct XslProcessor final : IXSLProcessor {
         if (tt_VariantCopyInd_(&s, &v) < 0) return E_INVALIDARG;
         IXMLDOMNode *n = NULL;
         HRESULT hr;
-        if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) hr = s.punkVal->QueryInterface(IID_Node, (void **)&n);
+        if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) {
+            if (!probe_com_slots3(s.punkVal)) hr = E_INVALIDARG;
+            else { tt::AppCall app; hr = s.punkVal->QueryInterface(IID_Node, (void **)&n); }
+        }
         else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
             Document *d;
             { LOCK; d = new (std::nothrow) Document(); }
@@ -7826,24 +7889,30 @@ struct XslProcessor final : IXSLProcessor {
                 if (!probe_com_slots3(v.punkVal)) return E_INVALIDARG;
                 bool is_doc = false;
                 if (Document *od = our_document_pinned(v.punkVal)) {
-                    o = v.punkVal; o->AddRef(); is_doc = true;
+                    o = v.punkVal; { tt::AppCall app; o->AddRef(); } is_doc = true;
                     od->Release();
                 }
                 if (!is_doc) {
                     void *p = NULL;
-                    HRESULT qhr = v.punkVal->QueryInterface(IID_IStream_, &p);
-                    if (qhr < 0) { p = NULL; qhr = v.punkVal->QueryInterface(IID_ISequentialStream_, &p); }
+                    HRESULT qhr;
+                    { tt::AppCall app; qhr = v.punkVal->QueryInterface(IID_IStream_, &p); }
+                    if (qhr < 0) { p = NULL; tt::AppCall app; qhr = v.punkVal->QueryInterface(IID_ISequentialStream_, &p); }
                     if (qhr >= 0) {
-                        if (!p || !probe_com_slots3(p)) return E_FAIL;
+                        if (!p || !tt_probe_com_iface(p, 5, true)) {
+                            if (p && probe_com_slots3(p)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                            return E_FAIL;
+                        }
                         o = (IUnknown *)p;
                         o_extra = o;
-                        o_extra->AddRef(); /* Windows MSXML holds 2 refs on stream output (domdoc.c:9941) */
+                        { tt::AppCall app; o_extra->AddRef(); } /* Windows MSXML holds 2 refs on stream output (domdoc.c:9941) */
                     } else {
                         p = NULL;
-                        if (v.punkVal->QueryInterface(IID_IResponse_, &p) >= 0 && p && probe_com_slots3(p)) {
+                        { tt::AppCall app; qhr = v.punkVal->QueryInterface(IID_IResponse_, &p); }
+                        if (qhr >= 0 && p && tt_probe_com_iface(p, 22, true)) {
                             o = (IUnknown *)p;
                             is_resp = true;
                         } else {
+                            if (qhr >= 0 && p && probe_com_slots3(p)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                             return E_FAIL;
                         }
                     }
@@ -7862,8 +7931,8 @@ struct XslProcessor final : IXSLProcessor {
             output_is_response = is_resp;
             wait_io_unpinned_locked(old, self);
         }
-        if (old_extra) old_extra->Release();
-        if (old) old->Release();
+        if (old_extra) { tt::AppCall app; old_extra->Release(); }
+        if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
     HRESULT WINAPI get_output(VARIANT *v) override
@@ -7878,7 +7947,7 @@ struct XslProcessor final : IXSLProcessor {
             if (out) io_pinners.push_back({ out, self });
         }
         if (out) {
-            out->AddRef();
+            { tt::AppCall app; out->AddRef(); }
             unpin_io(out, self);
             v->vt = VT_UNKNOWN; v->punkVal = out;
             return S_OK;
@@ -7904,7 +7973,7 @@ struct XslProcessor final : IXSLProcessor {
             if (in_ref) io_pinners.push_back({ in_ref, self });
         }
         if (!in_ref) return E_FAIL;
-        in_ref->AddRef();
+        { tt::AppCall app; in_ref->AddRef(); }
         unpin_io(in_ref, self);
         /* snapshot/pin output only after in_ref->AddRef() completes so a same-thread
          * reentrant put_output() inside in_ref->AddRef() cannot destroy out_ref first */
@@ -7915,17 +7984,22 @@ struct XslProcessor final : IXSLProcessor {
             out_is_resp = output_is_response;
             if (out_ref) io_pinners.push_back({ out_ref, self });
         }
-        if (out_ref) { out_ref->AddRef(); unpin_io(out_ref, self); }
+        if (out_ref) { { tt::AppCall app; out_ref->AddRef(); } unpin_io(out_ref, self); }
         struct Rel {
             IXMLDOMNode *in_r; IUnknown *out_r; ISequentialStream_ *st;
-            ~Rel() { if (st) st->Release(); if (out_r) out_r->Release(); if (in_r) in_r->Release(); }
+            ~Rel() {
+                if (st) { tt::AppCall app; st->Release(); }
+                if (out_r) { tt::AppCall app; out_r->Release(); }
+                if (in_r) { tt::AppCall app; in_r->Release(); }
+            }
         } rel = { in_ref, out_ref, NULL };
         NodeProbe inp(in_ref);
         Document *out_doc = (out_ref && !out_is_resp) ? our_document_pinned(out_ref) : NULL;
-        if (out_ref && !out_doc && !out_is_resp) out_ref->QueryInterface(IID_ISequentialStream_, (void **)&rel.st);
+        if (out_ref && !out_doc && !out_is_resp) { tt::AppCall app; out_ref->QueryInterface(IID_ISequentialStream_, (void **)&rel.st); }
         std::string out_bytes;
         BSTR doc_xml = NULL;
         HRESULT hr = S_OK;
+        bool done_direct = false;
         {
             DocMultiLock in_lock(nullptr, nullptr, inp.ptr);
             LOCK;
@@ -7941,16 +8015,17 @@ struct XslProcessor final : IXSLProcessor {
                 hr = xslt_transform(tpl->compiled, in, tpl->cfg, params, &s, NULL);
                 if (hr >= 0) { tt_SysFreeString(outstr); outstr = s; } else tt_SysFreeString(s);
             }
-            if (hr >= 0 && !out_doc && !rel.st && !out_is_resp) { state = 4; *ok = VARIANT_TRUE; }
+            if (hr >= 0 && !out_doc && !rel.st && !out_is_resp) { state = 4; done_direct = true; }
         }
+        if (done_direct) *ok = VARIANT_TRUE;
         if (out_doc) {
             if (hr >= 0) { VARIANT_BOOL b; hr = out_doc->loadXML(doc_xml, &b); }
             tt_SysFreeString(doc_xml);
             out_doc->Release();
-            if (hr >= 0) { LOCK; state = 4; *ok = VARIANT_TRUE; }
+            if (hr >= 0) { { LOCK; state = 4; } *ok = VARIANT_TRUE; }
         } else if (rel.st && hr >= 0) {
             if (!out_bytes.empty() && write_stream_all(rel.st, out_bytes) < 0) hr = E_FAIL;
-            if (hr >= 0) { LOCK; state = 4; *ok = VARIANT_TRUE; }
+            if (hr >= 0) { { LOCK; state = 4; } *ok = VARIANT_TRUE; }
         } else if (out_is_resp && out_ref && hr >= 0) {
             typedef SAFEARRAY *(WINAPI *create_fn)(VARTYPE, UINT, SAFEARRAYBOUND *);
             typedef HRESULT (WINAPI *destroy_fn)(SAFEARRAY *);
@@ -7964,10 +8039,9 @@ struct XslProcessor final : IXSLProcessor {
             VARIANT arg; tt_VariantInit(&arg);
             arg.vt = VT_ARRAY | VT_UI1;
             arg.parray = sa;
-            ((IResponse_ *)out_ref)->BinaryWrite(arg);
+            if (tt_probe_com_iface(out_ref, 22, true)) { tt::AppCall app; ((IResponse_ *)out_ref)->BinaryWrite(arg); }
             if (sa_destroy) sa_destroy(sa);
-            LOCK;
-            state = 4;
+            { LOCK; state = 4; }
             *ok = VARIANT_TRUE;
         }
         return hr < 0 ? hr : S_OK;
@@ -8749,26 +8823,44 @@ HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch
  * a Seek back to the start position failing: its error (the stream was left at its end). */
 HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
 {
+    if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
     IStream_ *is = nullptr;
     msx::ISequentialStream_ *st = nullptr;
-    if (u->QueryInterface(IID_IStream_, (void **)&is) >= 0) st = (msx::ISequentialStream_ *)is;
-    else if (u->QueryInterface(msx::IID_ISequentialStream_, (void **)&st) < 0) return E_INVALIDARG;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = u->QueryInterface(IID_IStream_, (void **)&is); }
+    if (qhr >= 0 && is) {
+        st = (msx::ISequentialStream_ *)is;
+    } else {
+        { tt::AppCall app; qhr = u->QueryInterface(msx::IID_ISequentialStream_, (void **)&st); }
+        if (qhr < 0 || !st) return E_INVALIDARG;
+    }
+    if (!tt_probe_com_iface(st, 4, true)) {
+        if (tt_probe_com_iface(st, 3, true)) { tt::AppCall app; st->Release(); }
+        return E_INVALIDARG;
+    }
     uint64_t left = ~0ull;   /* bytes still to read; ~0: unknown */
     bool exact = false;      /* left is the stream's end, no Read beyond it */
-    if (is) {
+    if (is && tt_probe_com_iface(is, 6, true)) {
         uint64_t pos = 0, end = 0, np = 0;
-        bool have_pos = is->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0;
+        HRESULT shr;
+        { tt::AppCall app; shr = is->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+        bool have_pos = shr >= 0;
         if (!have_pos) pos = 0;   /* whatever a failing Seek left there */
-        if (have_pos && is->Seek(0, 2 /* STREAM_SEEK_END */, &end) >= 0) {
-            HRESULT hr = is->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, &np);
-            if (hr < 0 && end >= pos) hr = is->Seek(-(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np);   /* SET refused */
-            if (hr < 0) { st->Release(); return hr; }
+        HRESULT ehr = E_FAIL;
+        if (have_pos) { tt::AppCall app; ehr = is->Seek(0, 2 /* STREAM_SEEK_END */, &end); }
+        if (have_pos && ehr >= 0) {
+            HRESULT hr;
+            { tt::AppCall app; hr = is->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, &np); }
+            if (hr < 0 && end >= pos) { tt::AppCall app; hr = is->Seek(-(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np); }   /* SET refused */
+            if (hr < 0) { { tt::AppCall app; st->Release(); } return hr; }
             left = end > pos ? end - pos : 0;
             exact = true;
-        } else {
+        } else if (tt_probe_com_iface(is, 13, true)) {
             /* no end position: Stat's size from the start as a hint (a stream without Seek: assume position 0) */
             STATSTG_ stat = {};
-            if (is->Stat(&stat, 1 /* STATFLAG_NONAME */) >= 0) {
+            HRESULT sthr;
+            { tt::AppCall app; sthr = is->Stat(&stat, 1 /* STATFLAG_NONAME */); }
+            if (sthr >= 0) {
                 if (stat.cbSize) left = stat.cbSize > pos ? stat.cbSize - pos : 0;
                 /* STATFLAG_NONAME ignored: the name is CoTaskMemAlloc'd */
                 if (stat.pwcsName) tt_CoTaskMemFree(stat.pwcsName);
@@ -8779,14 +8871,15 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
     std::vector<char> buf(65536);
     while (left) {
         ULONG want = left < buf.size() ? (ULONG)left : (ULONG)buf.size(), got = 0;
-        HRESULT hr = st->Read(buf.data(), want, &got);
+        HRESULT hr;
+        { tt::AppCall app; hr = st->Read(buf.data(), want, &got); }
         if (hr < 0 || !got) break;
         if (got > want) got = want;   /* a stream that reports more than it was asked for */
         out->append(buf.data(), got);
         if (hr == S_FALSE) break;
         if (left != ~0ull && !(left -= got) && !exact) left = ~0ull;   /* past a Stat hint: on to the real end */
     }
-    st->Release();
+    { tt::AppCall app; st->Release(); }
     return S_OK;
 }
 bool tt_msxml_doc_bytes(IUnknown *u, std::string *out)
@@ -8883,7 +8976,10 @@ static msx::Document *msxml_qi_doc(tt::IUnknown *unk)
     if (!unk) return nullptr;
     static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
     void *pv = nullptr;
-    if (unk->QueryInterface(kIID_TT_DOMDoc, &pv) < 0 || !pv) return nullptr;
+    if (!tt_probe_com_iface(unk, 3, true)) return nullptr;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = unk->QueryInterface(kIID_TT_DOMDoc, &pv); }
+    if (qhr < 0 || !pv) return nullptr;
     return static_cast<msx::Document *>(pv);
 }
 namespace tt_p2_web_script {
