@@ -125,7 +125,7 @@ struct Effect final : PropsT<ID2D1Effect> {
 };
 /* the effect whose interface (or whose output) this is, or NULL */
 struct VertexBufferCache {
-    std::vector<std::pair<GUID, tt::IUnknown *>> buffers;
+    std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> buffers;
     ~VertexBufferCache() { for (auto &kv : buffers) if (kv.second) kv.second->Release(); }
 };
 Effect *effect_of(tt::IUnknown *o);

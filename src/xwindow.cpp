@@ -237,34 +237,57 @@ static void sweep_stale_tables(void)
 }
 
 static int steal_hint;   /* tt_xwin_test_steal */
+static int alloc_hint = 1;   /* process-local rover in [1, TT_XWIN_MAX) for amortized O(1) alloc */
+static int free_hint;        /* recently freed slot for instant reuse without pulling rover back */
 
 HWND tt_xwin_alloc(uint32_t tid, int *index)
 {
     if (!table_ready()) return NULL;
     uint32_t me = (uint32_t)getpid();
+    auto try_slot = [&](int i, bool advance_rover) -> HWND {
+        if (i <= 0 || i >= TT_XWIN_MAX || i == RESERVED_DESKTOP) return NULL;
+        for (;;) {
+            uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+            if ((uint32_t)w) {
+                uint32_t tag = __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE);
+                if (slot_alive_as(w, tag)) return NULL;
+                /* the owner judged dead, by the tag judged (a slot taken meanwhile by a live process with that pid
+                 * has another tag, and stays) */
+                if (!(w & PENDING) && (uint32_t)w != me && __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE) == w) reclaim_owner((uint32_t)w, tag);
+                w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+                if ((uint32_t)w && slot_alive(i, w)) return NULL;
+            }
+            uint32_t gen = (uint32_t)(w >> 32) & 0xFFFF;
+            gen = gen % 0x7FFF + 1;   /* 1..0x7FFF: positive 32-bit values */
+            uint64_t n = me | ((uint64_t)gen << 32);
+            if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;   /* raced: look again */
+            __atomic_store_n(&table[i].tag, my_tag, __ATOMIC_RELEASE);
+            __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
+            __atomic_store_n(&table[i].word, n, __ATOMIC_RELEASE);
+            *index = i;
+            if (advance_rover) {
+                int next = i + 1;
+                if (next >= TT_XWIN_MAX) next = 1;
+                __atomic_store_n(&alloc_hint, next, __ATOMIC_RELAXED);
+            }
+            return (HWND)(uintptr_t)((gen << 16) | ((uint32_t)i << 2));
+        }
+    };
     /* the test hook's hint: read first, exchanged only when armed (no atomic write on every allocation) */
     int hint = __atomic_load_n(&steal_hint, __ATOMIC_RELAXED) ? __atomic_exchange_n(&steal_hint, 0, __ATOMIC_ACQ_REL) : 0;
-    for (int i = hint ? hint : 1; i < TT_XWIN_MAX; i = hint ? (hint = 0, 1) : i + 1) {
-        if (i == RESERVED_DESKTOP) continue;
-        uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-        if ((uint32_t)w) {
-            uint32_t tag = __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE);
-            if (slot_alive_as(w, tag)) continue;
-            /* the owner judged dead, by the tag judged (a slot taken meanwhile by a live process with that pid
-             * has another tag, and stays) */
-            if (!(w & PENDING) && (uint32_t)w != me && __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE) == w) reclaim_owner((uint32_t)w, tag);
-            w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-            if ((uint32_t)w && slot_alive(i, w)) continue;
-        }
-        uint32_t gen = (uint32_t)(w >> 32) & 0xFFFF;
-        gen = gen % 0x7FFF + 1;   /* 1..0x7FFF: positive 32-bit values */
-        uint64_t n = me | ((uint64_t)gen << 32);
-        if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { i--; continue; }   /* raced: look again */
-        __atomic_store_n(&table[i].tag, my_tag, __ATOMIC_RELEASE);
-        __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
-        __atomic_store_n(&table[i].word, n, __ATOMIC_RELEASE);
-        *index = i;
-        return (HWND)(uintptr_t)((gen << 16) | ((uint32_t)i << 2));
+    if (hint) {
+        if (HWND h = try_slot(hint, false)) return h;
+    }
+    int fh = __atomic_load_n(&free_hint, __ATOMIC_RELAXED) ? __atomic_exchange_n(&free_hint, 0, __ATOMIC_ACQ_REL) : 0;
+    if (fh) {
+        if (HWND h = try_slot(fh, false)) return h;
+    }
+    int start = __atomic_load_n(&alloc_hint, __ATOMIC_RELAXED);
+    if (start < 1 || start >= TT_XWIN_MAX) start = 1;
+    for (int step = 0; step < TT_XWIN_MAX - 1; step++) {
+        int i = start + step;
+        if (i >= TT_XWIN_MAX) i -= (TT_XWIN_MAX - 1);
+        if (HWND h = try_slot(i, true)) return h;
     }
     return NULL;
 }
@@ -314,7 +337,8 @@ void tt_xwin_free(HWND h)
     if (i <= 0 || !table_ready()) return;
     uint64_t w = ((uint64_t)((uint32_t)(uintptr_t)h >> 16) << 32) | (uint32_t)getpid();
     if (__atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE) != my_tag) return;   /* a dead namesake's */
-    __atomic_compare_exchange_n(&table[i].word, &w, w & ~0xFFFFFFFFull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (__atomic_compare_exchange_n(&table[i].word, &w, w & ~0xFFFFFFFFull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&free_hint, i, __ATOMIC_RELAXED);
 }
 
 pid_t tt_xwin_owner(HWND h, uint32_t *tid)

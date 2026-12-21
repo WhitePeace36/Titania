@@ -82,37 +82,54 @@ struct FormatData {
     DWRITE_AUTOMATIC_FONT_AXES_ auto_axes = DWRITE_AUTOMATIC_FONT_AXES_NONE_;
 };
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 /* a format's or layout's lock (review 139 L5): recursive, since the analysis calls the program (inline
  * objects, the trimming sign) and that may call the layout again; not a pthread mutex, so an uncontended
  * lock is one compare-and-swap and the getters cost what they did */
 __thread char lock_token;   /* its address names the thread */
+struct LayoutLock;
+static void WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l, uint32_t c);
+static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l);
 struct LayoutLock {
     std::atomic<uint32_t> state{0};   /* 0 free, 1 held, 2 held with waiters (futex word) */
     std::atomic<uintptr_t> owner{0};
     unsigned depth = 0;
-    void lock()
+    __attribute__((always_inline)) void lock()
     {
         uintptr_t self = (uintptr_t)&lock_token;
-        if (owner.load(std::memory_order_relaxed) == self) { depth++; return; }
+        if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return; }
         uint32_t c = 0;
-        if (!state.compare_exchange_strong(c, 1, std::memory_order_acquire)) {
-            if (c != 2) c = state.exchange(2, std::memory_order_acquire);
-            while (c) { tt_futex_wait((uint32_t *)&state, 2, NULL); c = state.exchange(2, std::memory_order_acquire); }
-        }
+        if (__builtin_expect(!state.compare_exchange_strong(c, 1, std::memory_order_acquire), 0))
+            layout_lock_slow(this, c);
         owner.store(self, std::memory_order_relaxed);
         depth = 1;
     }
-    void unlock()
+    __attribute__((always_inline)) void unlock()
     {
-        if (--depth) return;
+        if (__builtin_expect(--depth != 0, 0)) return;
         owner.store(0, std::memory_order_relaxed);
-        if (state.exchange(0, std::memory_order_release) == 2) tt_futex_wake((uint32_t *)&state, 1);
+        if (__builtin_expect(state.exchange(0, std::memory_order_release) == 2, 0))
+            layout_unlock_slow(this);
     }
 };
+static void WINAPI __attribute__((noinline, cold)) layout_lock_slow(LayoutLock *l, uint32_t c)
+{
+    if (c != 2) c = l->state.exchange(2, std::memory_order_acquire);
+    while (c) {
+        tt_futex_wait((uint32_t *)&l->state, 2, NULL);
+        c = l->state.exchange(2, std::memory_order_acquire);
+    }
+}
+static void WINAPI __attribute__((noinline, cold)) layout_unlock_slow(LayoutLock *l)
+{
+    tt_futex_wake((uint32_t *)&l->state, 1);
+}
 struct LayoutHold {
     LayoutLock &l;
-    explicit LayoutHold(LayoutLock &x) : l(x) { l.lock(); }
-    ~LayoutHold() { l.unlock(); }
+    __attribute__((always_inline)) explicit LayoutHold(LayoutLock &x) : l(x) { l.lock(); }
+    __attribute__((always_inline)) ~LayoutHold() { l.unlock(); }
 };
 struct LockGuard {
     LayoutHold hold;
@@ -129,12 +146,12 @@ template <class I> struct FormatImpl : I {
     bool dirty = true;      /* the layout's analysis is out of date */
     bool relayout = true;   /* its lines are */
     LayoutLock mu;          /* guards fd, the flags and a layout's state */
-    HRESULT WINAPI SetTextAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 3) return E_INVALIDARG; fd.align = a; relayout = true; return S_OK; }
-    HRESULT WINAPI SetParagraphAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 2) return E_INVALIDARG; fd.palign = a; relayout = true; return S_OK; }
-    HRESULT WINAPI SetWordWrapping(int w) override { LockGuard g(mu); if (w < 0 || w > 4) return E_INVALIDARG; fd.wrap = w; relayout = true; return S_OK; }
-    HRESULT WINAPI SetReadingDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.reading = d; dirty = true; return S_OK; }
-    HRESULT WINAPI SetFlowDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.flow = d; dirty = true; return S_OK; }
-    HRESULT WINAPI SetIncrementalTabStop(FLOAT t) override { LockGuard g(mu); if (!(t > 0)) return E_INVALIDARG; fd.tab = t; relayout = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetTextAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 3) return E_INVALIDARG; fd.align = a; relayout = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetParagraphAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 2) return E_INVALIDARG; fd.palign = a; relayout = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetWordWrapping(int w) override { LockGuard g(mu); if (w < 0 || w > 4) return E_INVALIDARG; fd.wrap = w; relayout = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetReadingDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.reading = d; dirty = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetFlowDirection(int d) override { LockGuard g(mu); if (d < 0 || d > 3) return E_INVALIDARG; fd.flow = d; dirty = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetIncrementalTabStop(FLOAT t) override { LockGuard g(mu); if (!(t > 0)) return E_INVALIDARG; fd.tab = t; relayout = true; return S_OK; }
     HRESULT WINAPI SetTrimming(const DWRITE_TRIMMING_ *t, IDWriteInlineObject *sign) override
     {
         if (!t) return E_INVALIDARG;
@@ -148,18 +165,18 @@ template <class I> struct FormatImpl : I {
         }
         return S_OK;
     }
-    HRESULT WINAPI SetLineSpacing(int method, FLOAT spacing, FLOAT baseline) override
+    HRESULT WINAPI TT_NOSP SetLineSpacing(int method, FLOAT spacing, FLOAT baseline) override
     { LockGuard g(mu);
         if (method < 0 || method > 2 || !(spacing >= 0) || isnan(baseline)) return E_INVALIDARG;
         fd.spacing_method = method; fd.spacing = spacing; fd.baseline = baseline; relayout = true;
         return S_OK;
     }
-    int WINAPI GetTextAlignment() override { LockGuard g(mu); return fd.align; }
-    int WINAPI GetParagraphAlignment() override { LockGuard g(mu); return fd.palign; }
-    int WINAPI GetWordWrapping() override { LockGuard g(mu); return fd.wrap; }
-    int WINAPI GetReadingDirection() override { LockGuard g(mu); return fd.reading; }
-    int WINAPI GetFlowDirection() override { LockGuard g(mu); return fd.flow; }
-    FLOAT WINAPI GetIncrementalTabStop() override { LockGuard g(mu); return fd.tab; }
+    int WINAPI TT_NOSP GetTextAlignment() override { LockGuard g(mu); return fd.align; }
+    int WINAPI TT_NOSP GetParagraphAlignment() override { LockGuard g(mu); return fd.palign; }
+    int WINAPI TT_NOSP GetWordWrapping() override { LockGuard g(mu); return fd.wrap; }
+    int WINAPI TT_NOSP GetReadingDirection() override { LockGuard g(mu); return fd.reading; }
+    int WINAPI TT_NOSP GetFlowDirection() override { LockGuard g(mu); return fd.flow; }
+    FLOAT WINAPI TT_NOSP GetIncrementalTabStop() override { LockGuard g(mu); return fd.tab; }
     HRESULT WINAPI GetTrimming(DWRITE_TRIMMING_ *t, IDWriteInlineObject **sign) override
     {
         if (!t || !sign) return E_INVALIDARG;
@@ -175,7 +192,7 @@ template <class I> struct FormatImpl : I {
         *sign = raw;
         return S_OK;
     }
-    HRESULT WINAPI GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) override
+    HRESULT WINAPI TT_NOSP GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) override
     {
         if (!method || !spacing || !baseline) return E_INVALIDARG;
         int m; FLOAT sp, bl;
@@ -222,21 +239,21 @@ template <class I> struct FormatImpl : I {
         *c = raw;
         return S_OK;
     }
-    UINT32 WINAPI GetFontFamilyNameLength() override { LockGuard g(mu); return (UINT32)fd.family.size(); }
+    UINT32 WINAPI TT_NOSP GetFontFamilyNameLength() override { LockGuard g(mu); return (UINT32)fd.family.size(); }
     HRESULT WINAPI GetFontFamilyName(WCHAR *name, UINT32 size) override { LockGuard g(mu); return copy_out(fd.family, name, size); }
-    int WINAPI GetFontWeight() override { LockGuard g(mu); return fd.weight; }
-    int WINAPI GetFontStyle() override { LockGuard g(mu); return fd.style; }
-    int WINAPI GetFontStretch() override { LockGuard g(mu); return fd.stretch; }
-    FLOAT WINAPI GetFontSize() override { LockGuard g(mu); return fd.size; }
-    UINT32 WINAPI GetLocaleNameLength() override { LockGuard g(mu); return (UINT32)fd.locale.size(); }
+    int WINAPI TT_NOSP GetFontWeight() override { LockGuard g(mu); return fd.weight; }
+    int WINAPI TT_NOSP GetFontStyle() override { LockGuard g(mu); return fd.style; }
+    int WINAPI TT_NOSP GetFontStretch() override { LockGuard g(mu); return fd.stretch; }
+    FLOAT WINAPI TT_NOSP GetFontSize() override { LockGuard g(mu); return fd.size; }
+    UINT32 WINAPI TT_NOSP GetLocaleNameLength() override { LockGuard g(mu); return (UINT32)fd.locale.size(); }
     HRESULT WINAPI GetLocaleName(WCHAR *name, UINT32 size) override { LockGuard g(mu); return copy_out(fd.locale, name, size); }
     /* IDWriteTextFormat1 */
-    HRESULT WINAPI SetVerticalGlyphOrientation(int o) override { LockGuard g(mu); if (o < 0 || o > 1) return E_INVALIDARG; fd.vorient = o; dirty = true; return S_OK; }
-    int WINAPI GetVerticalGlyphOrientation() override { LockGuard g(mu); return fd.vorient; }
-    HRESULT WINAPI SetLastLineWrapping(BOOL w) override { LockGuard g(mu); fd.last_wrap = w != 0; relayout = true; return S_OK; }
-    BOOL WINAPI GetLastLineWrapping() override { LockGuard g(mu); return fd.last_wrap; }
-    HRESULT WINAPI SetOpticalAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 1) return E_INVALIDARG; fd.optical = a; relayout = true; return S_OK; }
-    int WINAPI GetOpticalAlignment() override { LockGuard g(mu); return fd.optical; }
+    HRESULT WINAPI TT_NOSP SetVerticalGlyphOrientation(int o) override { LockGuard g(mu); if (o < 0 || o > 1) return E_INVALIDARG; fd.vorient = o; dirty = true; return S_OK; }
+    int WINAPI TT_NOSP GetVerticalGlyphOrientation() override { LockGuard g(mu); return fd.vorient; }
+    HRESULT WINAPI TT_NOSP SetLastLineWrapping(BOOL w) override { LockGuard g(mu); fd.last_wrap = w != 0; relayout = true; return S_OK; }
+    BOOL WINAPI TT_NOSP GetLastLineWrapping() override { LockGuard g(mu); return fd.last_wrap; }
+    HRESULT WINAPI TT_NOSP SetOpticalAlignment(int a) override { LockGuard g(mu); if (a < 0 || a > 1) return E_INVALIDARG; fd.optical = a; relayout = true; return S_OK; }
+    int WINAPI TT_NOSP GetOpticalAlignment() override { LockGuard g(mu); return fd.optical; }
     HRESULT WINAPI SetFontFallback(IDWriteFontFallback *f) override
     {
         tt::ComPtr<IDWriteFontFallback> old;   /* released after the lock */
@@ -265,7 +282,7 @@ template <class I> struct FormatImpl : I {
         dirty = true;
         return S_OK;
     }
-    UINT32 WINAPI GetFontAxisValueCount() override { LockGuard g(mu); return (UINT32)fd.axes.size(); }
+    UINT32 WINAPI TT_NOSP GetFontAxisValueCount() override { LockGuard g(mu); return (UINT32)fd.axes.size(); }
     HRESULT WINAPI GetFontAxisValues(DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
     {
         if (count && !values) return E_INVALIDARG;
@@ -284,8 +301,8 @@ template <class I> struct FormatImpl : I {
         if (!copy.empty()) memcpy(values, copy.data(), copy.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
         return S_OK;
     }
-    DWRITE_AUTOMATIC_FONT_AXES_ WINAPI GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
-    HRESULT WINAPI SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
+    DWRITE_AUTOMATIC_FONT_AXES_ WINAPI TT_NOSP GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
+    HRESULT WINAPI TT_NOSP SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
     { LockGuard g(mu);
         fd.auto_axes = axes;
         dirty = true;
@@ -643,8 +660,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
 
     /* ---------------- IDWriteTextLayout: formatting */
-    HRESULT WINAPI SetMaxWidth(FLOAT w) override { LockGuard g(mu); if (!(w >= 0)) return E_INVALIDARG; maxw = w; relayout = true; return S_OK; }
-    HRESULT WINAPI SetMaxHeight(FLOAT h) override { LockGuard g(mu); if (!(h >= 0)) return E_INVALIDARG; maxh = h; relayout = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetMaxWidth(FLOAT w) override { LockGuard g(mu); if (!(w >= 0)) return E_INVALIDARG; maxw = w; relayout = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP SetMaxHeight(FLOAT h) override { LockGuard g(mu); if (!(h >= 0)) return E_INVALIDARG; maxh = h; relayout = true; return S_OK; }
     HRESULT WINAPI SetFontCollection(IDWriteFontCollection *c, DWRITE_TEXT_RANGE_ r) override { return set_range(r, [&](Props &p) { p.coll = ref(c); }); }
     HRESULT WINAPI SetFontFamilyName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override { if (!name) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.family = W(name); }); }
     HRESULT WINAPI SetFontWeight(int w, DWRITE_TEXT_RANGE_ r) override { if (!valid_weight(w)) return E_INVALIDARG; return set_range(r, [&](Props &p) { p.weight = w; }); }
@@ -661,8 +678,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (!name || tt_wcslen(name) >= 85 /* LOCALE_NAME_MAX_LENGTH */) return E_INVALIDARG;
         return set_range(r, [&](Props &p) { p.locale = lower_locale(name); });
     }
-    FLOAT WINAPI GetMaxWidth() override { LockGuard g(mu); return maxw; }
-    FLOAT WINAPI GetMaxHeight() override { LockGuard g(mu); return maxh; }
+    FLOAT WINAPI TT_NOSP GetMaxWidth() override { LockGuard g(mu); return maxw; }
+    FLOAT WINAPI TT_NOSP GetMaxHeight() override { LockGuard g(mu); return maxh; }
     HRESULT WINAPI GetFontCollection(UINT32 pos, IDWriteFontCollection **c, DWRITE_TEXT_RANGE_ *r) override
     { LockGuard g(mu);
         if (!c) return E_INVALIDARG;
@@ -1615,7 +1632,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         m->heightIncludingTrailingWhitespace = L->height_ws;
         return S_OK;
     }
-    HRESULT WINAPI InvalidateLayout() override { LockGuard g(mu); dirty = true; return S_OK; }
+    HRESULT WINAPI TT_NOSP InvalidateLayout() override { LockGuard g(mu); dirty = true; return S_OK; }
     /* ---- IDWriteTextLayout4 */
     HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ r) override
     {

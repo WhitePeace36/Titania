@@ -39,6 +39,35 @@ static tt::IUnknown *dwrite_factory()
     return f;
 }
 
+struct GdiUserFns {
+    void *(WINAPI *SelectObject)(HDC, void *);
+    BOOL (WINAPI *DeleteObject)(void *);
+    BOOL (WINAPI *DeleteDC)(HDC);
+    BOOL (WINAPI *BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    HDC (WINAPI *CreateCompatibleDC)(HDC);
+    void *(WINAPI *CreateDIBSection)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    DWORD (WINAPI *GetObjectType)(void *);
+    BOOL (WINAPI *IsIconic)(HWND);
+    BOOL (WINAPI *IsWindow)(HWND);
+    BOOL (WINAPI *GetClientRect)(HWND, RECT *);
+};
+static const GdiUserFns &gdi_user()
+{
+    static const GdiUserFns f = {
+        (void *(WINAPI *)(HDC, void *))tt_builtin_lookup("gdi32", "SelectObject"),
+        (BOOL (WINAPI *)(void *))tt_builtin_lookup("gdi32", "DeleteObject"),
+        (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC"),
+        (BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD))tt_builtin_lookup("gdi32", "BitBlt"),
+        (HDC (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "CreateCompatibleDC"),
+        (void *(WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD))tt_builtin_lookup("gdi32", "CreateDIBSection"),
+        (DWORD (WINAPI *)(void *))tt_builtin_lookup("gdi32", "GetObjectType"),
+        (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsIconic"),
+        (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow"),
+        (BOOL (WINAPI *)(HWND, RECT *))tt_builtin_lookup("user32", "GetClientRect"),
+    };
+    return f;
+}
+
 struct TextRenderer;
 static void scratch_release(struct ContextObj *c);
 struct RT {
@@ -951,12 +980,10 @@ RT::~RT()
     d3d::release(staging);
     gdi_free();
     if (memdc) {
-        typedef void *(WINAPI *so_t)(HDC, void *);
-        typedef BOOL (WINAPI *dd_t)(HDC);
-        typedef BOOL (WINAPI *do_t)(void *);
-        ((so_t)tt_builtin_lookup("gdi32", "SelectObject"))(memdc, old_bmp);
-        ((do_t)tt_builtin_lookup("gdi32", "DeleteObject"))(dib);
-        ((dd_t)tt_builtin_lookup("gdi32", "DeleteDC"))(memdc);
+        const auto &gu = gdi_user();
+        gu.SelectObject(memdc, old_bmp);
+        gu.DeleteObject(dib);
+        gu.DeleteDC(memdc);
     }
     if (wic_lock) { wic_lock->Release(); wic_lock = nullptr; }
     if (wic) wic->Release();
@@ -1003,7 +1030,7 @@ void RT::begin_draw()
     if ((kind == RT_DC || kind == RT_WIC) && target) dev->submit();
     if (kind == RT_DC && hdc && memdc && target) {
         /* GDI content below the drawing: DC render targets compose over what the DC has */
-        ((bitblt_t)tt_builtin_lookup("gdi32", "BitBlt"))(memdc, 0, 0, dib_w, dib_h, hdc, dc_rect.left, dc_rect.top, SRCCOPY_);
+        gdi_user().BitBlt(memdc, 0, 0, dib_w, dib_h, hdc, dc_rect.left, dc_rect.top, SRCCOPY_);
         if (pf.alphaMode == D2D1_ALPHA_MODE_IGNORE)
             for (size_t i = 0; i < (size_t)dib_w * dib_h; i++) bits[i * 4 + 3] = 0xff;
         d3d::update(dev->ctx, target->tex, nullptr, bits, dib_w * 4);
@@ -1080,8 +1107,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
         if (frame_err == S_OK) { frame_err = hr; et1 = tag1; et2 = tag2; }
     };
     if (kind == RT_HWND && swapchain && target) {
-        typedef BOOL (WINAPI *ii_t)(HWND);
-        ii_t iconic = (ii_t)tt_builtin_lookup("user32", "IsIconic");
+        auto iconic = gdi_user().IsIconic;
         /* minimised: nothing to show and no waiting on a hidden surface; CheckWindowState asks
          * IsIconic itself, so the state ends when the window comes back */
         if (iconic && iconic(hwnd)) {}
@@ -1106,7 +1132,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
         }
     } else if (kind == RT_DC && hdc && memdc && target) {
         HRESULT hr = readback(bits, dib_w * 4);
-        if (SUCCEEDED(hr)) ((bitblt_t)tt_builtin_lookup("gdi32", "BitBlt"))(hdc, dc_rect.left, dc_rect.top, dib_w, dib_h, memdc, 0, 0, SRCCOPY_);
+        if (SUCCEEDED(hr)) gdi_user().BitBlt(hdc, dc_rect.left, dc_rect.top, dib_w, dib_h, memdc, 0, 0, SRCCOPY_);
         else note_err(hr);
     } else if (kind == RT_WIC) {
         if (wic_lock) {
@@ -1741,18 +1767,18 @@ template <class I> struct RTFront : I {
     { RTL; r->draw_text_layout(origin, layout, b, options); }
     void WINAPI DrawGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32 measuring) override
     { RTL; r->draw_glyphs(origin, run, nullptr, b, measuring); }
-    void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { RTL; if (m) r->xf = *m; }
-    void WINAPI GetTransform(D2D1_MATRIX_3X2_F *m) override { RTL; if (m) *m = r->xf; }
-    void WINAPI SetAntialiasMode(UINT32 m) override { RTL; if (m <= 1) r->aa = m; }
-    UINT32 WINAPI GetAntialiasMode() override { return r->aa; }
-    void WINAPI SetTextAntialiasMode(UINT32 m) override { RTL; if (m <= 3) r->text_aa = m; }
-    UINT32 WINAPI GetTextAntialiasMode() override { return r->text_aa; }
-    void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override
+    void WINAPI TT_NOSP SetTransform(const D2D1_MATRIX_3X2_F *m) override { RTL; if (m) r->xf = *m; }
+    void WINAPI TT_NOSP GetTransform(D2D1_MATRIX_3X2_F *m) override { RTL; if (m) *m = r->xf; }
+    void WINAPI TT_NOSP SetAntialiasMode(UINT32 m) override { RTL; if (m <= 1) r->aa = m; }
+    UINT32 WINAPI TT_NOSP GetAntialiasMode() override { return r->aa; }
+    void WINAPI TT_NOSP SetTextAntialiasMode(UINT32 m) override { RTL; if (m <= 3) r->text_aa = m; }
+    UINT32 WINAPI TT_NOSP GetTextAntialiasMode() override { return r->text_aa; }
+    void WINAPI TT_NOSP SetTextRenderingParams(IDWriteRenderingParams *p) override
     { RTL; if (p) p->AddRef(); if (r->params) r->params->Release(); r->params = p; }
-    void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override
+    void WINAPI TT_NOSP GetTextRenderingParams(IDWriteRenderingParams **p) override
     { RTL; if (!p) return; *p = r->params; if (r->params) r->params->AddRef(); }
-    void WINAPI SetTags(D2D1_TAG t1, D2D1_TAG t2) override { RTL; r->tag1 = t1; r->tag2 = t2; }
-    void WINAPI GetTags(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; if (t1) *t1 = r->tag1; if (t2) *t2 = r->tag2; }
+    void WINAPI TT_NOSP SetTags(D2D1_TAG t1, D2D1_TAG t2) override { RTL; r->tag1 = t1; r->tag2 = t2; }
+    void WINAPI TT_NOSP GetTags(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; if (t1) *t1 = r->tag1; if (t2) *t2 = r->tag2; }
     void WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override
     {
         RTL;
@@ -1792,13 +1818,13 @@ template <class I> struct RTFront : I {
         this->Release();
         return hr;
     }
-    D2D1_PIXEL_FORMAT *WINAPI GetPixelFormat(D2D1_PIXEL_FORMAT *ret) override { *ret = r->pf; return ret; }
-    void WINAPI SetDpi(FLOAT x, FLOAT y) override { RTL; r->set_dpi(x, y); }
-    void WINAPI GetDpi(FLOAT *x, FLOAT *y) override { if (x) *x = r->dpix; if (y) *y = r->dpiy; }
-    D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *ret) override { *ret = { r->width() * 96.f / r->dpix, r->height() * 96.f / r->dpiy }; return ret; }
-    D2D1_SIZE_U *WINAPI GetPixelSize(D2D1_SIZE_U *ret) override { *ret = { r->width(), r->height() }; return ret; }
-    UINT32 WINAPI GetMaximumBitmapSize() override { return MAX_BITMAP; }
-    BOOL WINAPI IsSupported(const D2D1_RENDER_TARGET_PROPERTIES *p) override
+    D2D1_PIXEL_FORMAT *WINAPI TT_NOSP GetPixelFormat(D2D1_PIXEL_FORMAT *ret) override { *ret = r->pf; return ret; }
+    void WINAPI TT_NOSP SetDpi(FLOAT x, FLOAT y) override { RTL; r->set_dpi(x, y); }
+    void WINAPI TT_NOSP GetDpi(FLOAT *x, FLOAT *y) override { if (x) *x = r->dpix; if (y) *y = r->dpiy; }
+    D2D1_SIZE_F *WINAPI TT_NOSP GetSize(D2D1_SIZE_F *ret) override { *ret = { r->width() * 96.f / r->dpix, r->height() * 96.f / r->dpiy }; return ret; }
+    D2D1_SIZE_U *WINAPI TT_NOSP GetPixelSize(D2D1_SIZE_U *ret) override { *ret = { r->width(), r->height() }; return ret; }
+    UINT32 WINAPI TT_NOSP GetMaximumBitmapSize() override { return MAX_BITMAP; }
+    BOOL WINAPI TT_NOSP IsSupported(const D2D1_RENDER_TARGET_PROPERTIES *p) override
     {
         if (!p) return FALSE;
         if (p->type > 2 || p->usage > 3) return FALSE;
@@ -2043,7 +2069,7 @@ template <class I> struct DCFront : RTFront<I> {
         path_sink_release(ps);
         return hr;
     }
-    void WINAPI GetDevice(ID2D1Device **d) override { *d = r->dev; r->dev->AddRef(); }
+    void WINAPI TT_NOSP GetDevice(ID2D1Device **d) override { *d = r->dev; r->dev->AddRef(); }
     void WINAPI SetTarget(ID2D1Image *img) override
     {
         Bitmap *old_target = nullptr;
@@ -2073,19 +2099,19 @@ template <class I> struct DCFront : RTFront<I> {
         if (old_list) old_list->Release();
         if (old_target) old_target->Release();
     }
-    void WINAPI GetTarget(ID2D1Image **img) override
+    void WINAPI TT_NOSP GetTarget(ID2D1Image **img) override
     {
         RTL;
         if (!img) return;
         *img = r->list ? (ID2D1Image *)r->list : r->target;
         if (*img) (*img)->AddRef();
     }
-    void WINAPI SetRenderingControls(const D2D1_RENDERING_CONTROLS *c) override { RTL; if (c) r->controls = *c; }
-    void WINAPI GetRenderingControls(D2D1_RENDERING_CONTROLS *c) override { RTL; if (c) *c = r->controls; }
-    void WINAPI SetPrimitiveBlend(UINT32 b) override { RTL; if (b <= 4) r->blend = b; }
-    UINT32 WINAPI GetPrimitiveBlend() override { return r->blend; }
-    void WINAPI SetUnitMode(UINT32 m) override { RTL; if (m <= 1) r->unit = m; }
-    UINT32 WINAPI GetUnitMode() override { return r->unit; }
+    void WINAPI TT_NOSP SetRenderingControls(const D2D1_RENDERING_CONTROLS *c) override { RTL; if (c) r->controls = *c; }
+    void WINAPI TT_NOSP GetRenderingControls(D2D1_RENDERING_CONTROLS *c) override { RTL; if (c) *c = r->controls; }
+    void WINAPI TT_NOSP SetPrimitiveBlend(UINT32 b) override { RTL; if (b <= 4) r->blend = b; }
+    UINT32 WINAPI TT_NOSP GetPrimitiveBlend() override { return r->blend; }
+    void WINAPI TT_NOSP SetUnitMode(UINT32 m) override { RTL; if (m <= 1) r->unit = m; }
+    UINT32 WINAPI TT_NOSP GetUnitMode() override { return r->unit; }
     void WINAPI DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring) override
     { RTL; r->draw_glyphs(origin, run, desc, b, measuring); }
     void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) override
@@ -2687,9 +2713,10 @@ typedef BOOL (WINAPI *gdi_dd_t)(HDC);
 void RT::gdi_free()
 {
     if (!gdi_dc) return;
-    if (gdi_old) ((gdi_so_t)tt_builtin_lookup("gdi32", "SelectObject"))(gdi_dc, gdi_old);
-    if (gdi_dib) ((gdi_do_t)tt_builtin_lookup("gdi32", "DeleteObject"))(gdi_dib);
-    ((gdi_dd_t)tt_builtin_lookup("gdi32", "DeleteDC"))(gdi_dc);
+    const auto &gu = gdi_user();
+    if (gdi_old) gu.SelectObject(gdi_dc, gdi_old);
+    if (gdi_dib) gu.DeleteObject(gdi_dib);
+    gu.DeleteDC(gdi_dc);
     gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
 }
 HRESULT RT::get_dc(UINT32 mode, HDC *out)
@@ -2703,15 +2730,14 @@ HRESULT RT::get_dc(UINT32 mode, HDC *out)
         (target->pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ && target->pf.format != DXGI_FORMAT_B8G8R8X8_UNORM_))
         return D2DERR_TARGET_NOT_GDI_COMPATIBLE;
     if (!drawing) return D2DERR_WRONG_STATE;
-    typedef HDC (WINAPI *ccdc_t)(HDC);
-    typedef void *(WINAPI *cds_t)(HDC, const BMIH *, UINT, void **, HANDLE, DWORD);
-    HDC dc = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(nullptr);
+    const auto &gu = gdi_user();
+    HDC dc = gu.CreateCompatibleDC(nullptr);
     if (!dc) return E_OUTOFMEMORY;
     BMIH bi = { sizeof bi, (LONG)width(), -(LONG)height(), 1, 32, 0, 0, 0, 0, 0, 0 };
     void *bits = nullptr;
-    void *dib = ((cds_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(dc, &bi, 0, &bits, nullptr, 0);
+    void *dib = gu.CreateDIBSection(dc, &bi, 0, &bits, nullptr, 0);
     gdi_dc = dc;
-    gdi_old = dib ? ((gdi_so_t)tt_builtin_lookup("gdi32", "SelectObject"))(dc, dib) : nullptr;
+    gdi_old = dib ? gu.SelectObject(dc, dib) : nullptr;
     gdi_dib = dib;
     gdi_bits = (BYTE *)bits;
     if (!dib || !bits) { gdi_free(); return E_OUTOFMEMORY; }
@@ -2824,8 +2850,7 @@ struct HwndRTObj final : tt::Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1HwndRenderTarget }); }
     UINT32 WINAPI CheckWindowState() override
     {
-        typedef BOOL (WINAPI *ii_t)(HWND);
-        ii_t iconic = (ii_t)tt_builtin_lookup("user32", "IsIconic");
+        auto iconic = gdi_user().IsIconic;
         return (iconic && iconic(core.hwnd)) || core.occluded ? 1 /* D2D1_WINDOW_STATE_OCCLUDED */ : 0;
     }
     HRESULT WINAPI Resize(const D2D1_SIZE_U *size) override
@@ -2985,23 +3010,17 @@ HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
     if (!dc || !rc) return E_INVALIDARG;
     RECT r = *rc;
     FLock l(core.factory);
-    typedef DWORD (WINAPI *got_t)(void *);
-    auto got = (got_t)tt_builtin_lookup("gdi32", "GetObjectType");
-    if (got) { DWORD ot = got(dc); if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */ && ot != 12 /* OBJ_ENHMETADC */) return E_INVALIDARG; }
+    const auto &gu = gdi_user();
+    if (gu.GetObjectType) { DWORD ot = gu.GetObjectType(dc); if (ot != 3 /* OBJ_DC */ && ot != 10 /* OBJ_MEMDC */ && ot != 12 /* OBJ_ENHMETADC */) return E_INVALIDARG; }
     if (core.drawing) return D2DERR_WRONG_STATE;
     LONG w = r.right - r.left, h = r.bottom - r.top;
     if (w < 0 || h < 0 || w > MAX_BITMAP || h > MAX_BITMAP) return E_INVALIDARG;
     core.hdc = dc;
     core.dc_rect = r;
     if ((UINT32)w == core.dib_w && (UINT32)h == core.dib_h && core.memdc) return S_OK;
-    typedef HDC (WINAPI *ccdc_t)(HDC);
-    typedef void *(WINAPI *cds_t)(HDC, const BMIH *, UINT, void **, HANDLE, DWORD);
-    typedef void *(WINAPI *so_t)(HDC, void *);
-    typedef BOOL (WINAPI *do_t)(void *);
-    auto so = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
-    if (!core.memdc) core.memdc = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(nullptr);
+    if (!core.memdc) core.memdc = gu.CreateCompatibleDC(nullptr);
     if (!core.memdc) return E_FAIL;
-    if (core.dib) { so(core.memdc, core.old_bmp); ((do_t)tt_builtin_lookup("gdi32", "DeleteObject"))(core.dib); core.dib = nullptr; }
+    if (core.dib) { gu.SelectObject(core.memdc, core.old_bmp); gu.DeleteObject(core.dib); core.dib = nullptr; }
     core.set_target(nullptr);
     d3d::release(core.staging);
     core.staging = nullptr;
@@ -3009,9 +3028,9 @@ HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
     if (!w || !h) return S_OK;
     BMIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
     void *bits = nullptr;
-    core.dib = ((cds_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(core.memdc, &bi, 0, &bits, nullptr, 0);
+    core.dib = gu.CreateDIBSection(core.memdc, &bi, 0, &bits, nullptr, 0);
     if (!core.dib || !bits) return E_OUTOFMEMORY;
-    core.old_bmp = so(core.memdc, core.dib);
+    core.old_bmp = gu.SelectObject(core.memdc, core.dib);
     core.bits = (BYTE *)bits;
     Bitmap *b = nullptr;
     HRESULT hr = bitmap_create(core.dev, { (UINT32)w, (UINT32)h }, nullptr, 0, core.pf, core.dpix, core.dpiy,
@@ -3136,9 +3155,8 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
     *out = nullptr;
     float dx, dy;
     if (!p || !hp || !rt_props(p, &dx, &dy)) return E_INVALIDARG;
-    typedef BOOL (WINAPI *iw_t)(HWND);
-    typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
-    if (!hp->hwnd || !((iw_t)tt_builtin_lookup("user32", "IsWindow"))(hp->hwnd)) return (HRESULT)0x80070578;   /* ERROR_INVALID_WINDOW_HANDLE */
+    const auto &gu = gdi_user();
+    if (!hp->hwnd || !gu.IsWindow(hp->hwnd)) return (HRESULT)0x80070578;   /* ERROR_INVALID_WINDOW_HANDLE */
     D2D1_PIXEL_FORMAT pf = p->pixelFormat;
     if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = D2D1_ALPHA_MODE_IGNORE;
@@ -3146,7 +3164,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
     D2D1_SIZE_U size = hp->pixelSize;
     if (!size.width || !size.height) {
         RECT rc = {};
-        ((gcr_t)tt_builtin_lookup("user32", "GetClientRect"))(hp->hwnd, &rc);
+        gu.GetClientRect(hp->hwnd, &rc);
         size = { (UINT32)std::max<LONG>(rc.right - rc.left, 0), (UINT32)std::max<LONG>(rc.bottom - rc.top, 0) };
     }
     /* Acquire shared_device outside FLock (it may LoadLibrary("d3d11.dll") + D3D11CreateDevice). */

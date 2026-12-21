@@ -273,6 +273,7 @@ struct ColumnDef {
 
 struct RowData {
     ULONG id = 0;
+    bool deleted = false;
     std::map<ULONG, std::vector<BYTE>> values;
     std::map<ULONG, std::vector<std::vector<BYTE>>> multi_values;
 };
@@ -305,9 +306,11 @@ struct TableData {
     uint64_t gen = 1;
     std::vector<ColumnDef> columns;
     std::vector<RowData> rows;
+    std::vector<size_t> free_rows; /* indices in rows[] with deleted == true */
     std::map<std::string, IndexDef> indexes; /* lower_name -> IndexDef */
     std::string primary_index;               /* lower_name of primary index */
     mutable IndexOrderCache default_cache;
+    size_t live_row_count() const { return rows.size() - free_rows.size(); }
 };
 
 struct DbIoState {
@@ -597,8 +600,9 @@ LONG serialize_database(const DatabaseData &db, std::vector<BYTE> &out)
             write_u32(out, (uint32_t)c.default_val.size());
             out.insert(out.end(), c.default_val.begin(), c.default_val.end());
         }
-        write_u32(out, (uint32_t)t.rows.size());
+        write_u32(out, (uint32_t)t.live_row_count());
         for (const RowData &r : t.rows) {
+            if (r.deleted) continue;
             write_u32(out, r.id);
             write_u32(out, (uint32_t)r.values.size());
             for (const auto &cv : r.values) {
@@ -1021,12 +1025,24 @@ std::vector<size_t> build_index_order(const TableData &t, const IndexDef *idx)
 {
     std::vector<const ColumnDef *> cols = resolve_index_cols(t, idx);
     std::vector<size_t> order;
-    order.reserve(t.rows.size());
+    order.reserve(t.live_row_count());
+    bool sorted_id = true;
+    ULONG prev_id = 0;
     for (size_t i = 0; i < t.rows.size(); i++) {
+        if (t.rows[i].deleted) continue;
         if (!row_included_in_index(t, idx, cols, i)) continue;
+        if (!order.empty() && t.rows[i].id < prev_id) sorted_id = false;
+        prev_id = t.rows[i].id;
         order.push_back(i);
     }
-    if (!idx || idx->cols.empty()) return order;
+    if (!idx || idx->cols.empty()) {
+        if (!sorted_id) {
+            std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+                return t.rows[ia].id < t.rows[ib].id;
+            });
+        }
+        return order;
+    }
     std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
         return compare_rows_by_index(t, idx, cols, ia, ib) < 0;
     });
@@ -1036,7 +1052,8 @@ std::vector<size_t> build_index_order(const TableData &t, const IndexDef *idx)
 static void index_on_row_insert(TableData &t, uint64_t prev_gen, size_t row_idx)
 {
     if (t.default_cache.gen == prev_gen) {
-        t.default_cache.pos.push_back(t.default_cache.order.size());
+        if (row_idx >= t.default_cache.pos.size()) t.default_cache.pos.resize(row_idx + 1, SIZE_MAX);
+        t.default_cache.pos[row_idx] = t.default_cache.order.size();
         t.default_cache.order.push_back(row_idx);
         t.default_cache.gen = t.gen;
     }
@@ -1046,25 +1063,21 @@ static void index_on_row_insert(TableData &t, uint64_t prev_gen, size_t row_idx)
         if (c.gen != prev_gen) continue;
         std::vector<const ColumnDef *> cols = resolve_index_cols(t, &idx);
         if (!row_included_in_index(t, &idx, cols, row_idx)) {
-            c.pos.push_back(SIZE_MAX);
+            if (row_idx >= c.pos.size()) c.pos.resize(row_idx + 1, SIZE_MAX);
+            else c.pos[row_idx] = SIZE_MAX;
             c.gen = t.gen;
             continue;
         }
         if (idx.cols.empty() || c.order.empty() ||
             compare_rows_by_index(t, &idx, cols, c.order.back(), row_idx) < 0) {
-            c.pos.push_back(c.order.size());
+            if (row_idx >= c.pos.size()) c.pos.resize(row_idx + 1, SIZE_MAX);
+            c.pos[row_idx] = c.order.size();
             c.order.push_back(row_idx);
             c.gen = t.gen;
             continue;
         }
-        auto it = std::lower_bound(c.order.begin(), c.order.end(), row_idx, [&](size_t a, size_t b) {
-            return compare_rows_by_index(t, &idx, cols, a, b) < 0;
-        });
-        size_t ins = (size_t)(it - c.order.begin());
-        c.order.insert(it, row_idx);
-        c.pos.push_back(ins);
-        for (size_t k = ins; k < c.order.size(); k++) c.pos[c.order[k]] = k;
-        c.gen = t.gen;
+        /* Non-append insert: invalidate and rebuild lazily once on next seek/move */
+        c.gen = 0;
     }
 }
 
@@ -1079,49 +1092,22 @@ static void index_on_row_replace(TableData &t, uint64_t prev_gen, size_t row_idx
         std::vector<const ColumnDef *> cols = resolve_index_cols(t, &idx);
         bool inc = row_included_in_index(t, &idx, cols, row_idx);
         size_t old_pos = row_idx < c.pos.size() ? c.pos[row_idx] : SIZE_MAX;
+        if (!inc && old_pos == SIZE_MAX) { c.gen = t.gen; continue; }
         if (inc && old_pos != SIZE_MAX) {
             bool ok_l = (old_pos == 0) || compare_rows_by_index(t, &idx, cols, c.order[old_pos - 1], row_idx) < 0;
             bool ok_r = (old_pos + 1 >= c.order.size()) || compare_rows_by_index(t, &idx, cols, row_idx, c.order[old_pos + 1]) < 0;
             if (ok_l && ok_r) { c.gen = t.gen; continue; }
         }
-        if (old_pos != SIZE_MAX) {
-            c.order.erase(c.order.begin() + (ptrdiff_t)old_pos);
-            c.pos[row_idx] = SIZE_MAX;
-        }
-        if (inc) {
-            auto it = std::lower_bound(c.order.begin(), c.order.end(), row_idx, [&](size_t a, size_t b) {
-                return compare_rows_by_index(t, &idx, cols, a, b) < 0;
-            });
-            size_t ins = (size_t)(it - c.order.begin());
-            c.order.insert(it, row_idx);
-            size_t lo = old_pos == SIZE_MAX ? ins : std::min(old_pos, ins);
-            size_t hi = old_pos == SIZE_MAX ? c.order.size() : std::min(c.order.size(), std::max(old_pos, ins) + 1);
-            for (size_t k = lo; k < hi; k++) c.pos[c.order[k]] = k;
-        } else if (old_pos != SIZE_MAX) {
-            for (size_t k = old_pos; k < c.order.size(); k++) c.pos[c.order[k]] = k;
-        }
-        c.gen = t.gen;
+        c.gen = 0;
     }
-}
-
-static void index_cache_on_delete(IndexOrderCache &c, uint64_t prev_gen, uint64_t new_gen, size_t del_idx)
-{
-    if (c.gen != prev_gen) return;
-    size_t old_pos = del_idx < c.pos.size() ? c.pos[del_idx] : SIZE_MAX;
-    if (old_pos != SIZE_MAX) c.order.erase(c.order.begin() + (ptrdiff_t)old_pos);
-    if (del_idx < c.pos.size()) c.pos.erase(c.pos.begin() + (ptrdiff_t)del_idx);
-    for (size_t k = 0; k < c.order.size(); k++) {
-        if (c.order[k] > del_idx) c.order[k]--;
-        c.pos[c.order[k]] = k;
-    }
-    c.gen = new_gen;
 }
 
 static void index_on_row_delete(TableData &t, uint64_t prev_gen, size_t del_idx)
 {
-    index_cache_on_delete(t.default_cache, prev_gen, t.gen, del_idx);
+    (void)prev_gen; (void)del_idx;
+    t.default_cache.gen = 0;
     for (auto &kv : t.indexes)
-        index_cache_on_delete(kv.second.cache, prev_gen, t.gen, del_idx);
+        kv.second.cache.gen = 0;
 }
 
 const IndexOrderCache &get_index_order(const TableData &t, const IndexDef *idx)
@@ -1878,7 +1864,7 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
             rid = c->deleted_rowid;
         } else if (c->row_index >= 0) {
             TableData *t = resolve_cursor_table(c, inst);
-            if (t && (size_t)c->row_index < t->rows.size()) rid = t->rows[(size_t)c->row_index].id;
+            if (t && (size_t)c->row_index < t->rows.size() && !t->rows[(size_t)c->row_index].deleted) rid = t->rows[(size_t)c->row_index].id;
         }
         saved_pos.push_back({ c, rid });
     }
@@ -1892,10 +1878,17 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
         switch (u.kind) {
         case TxUndoEntry::ROW_INSERT: {
             auto tit = db.tables.find(u.table_key);
-            if (tit != db.tables.end() && !tit->second.rows.empty()) {
-                tit->second.rows.pop_back();
-                tit->second.next_rowid = u.ulong_val;
-                tit->second.gen++;
+            if (tit != db.tables.end()) {
+                TableData &td = tit->second;
+                if (!u.flag && u.idx + 1 == td.rows.size()) {
+                    td.rows.pop_back();
+                } else if (u.idx < td.rows.size() && !td.rows[u.idx].deleted) {
+                    td.rows[u.idx] = {};
+                    td.rows[u.idx].deleted = true;
+                    td.free_rows.push_back(u.idx);
+                }
+                td.next_rowid = u.ulong_val;
+                td.gen++;
             }
             break;
         }
@@ -1903,15 +1896,24 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
             auto tit = db.tables.find(u.table_key);
             if (tit != db.tables.end() && u.idx < tit->second.rows.size()) {
                 tit->second.rows[u.idx] = std::move(u.old_row);
+                tit->second.rows[u.idx].deleted = false;
                 tit->second.gen++;
             }
             break;
         }
         case TxUndoEntry::ROW_DELETE: {
             auto tit = db.tables.find(u.table_key);
-            if (tit != db.tables.end() && u.idx <= tit->second.rows.size()) {
-                tit->second.rows.insert(tit->second.rows.begin() + (ptrdiff_t)u.idx, std::move(u.old_row));
-                tit->second.gen++;
+            if (tit != db.tables.end() && u.idx < tit->second.rows.size()) {
+                TableData &td = tit->second;
+                td.rows[u.idx] = std::move(u.old_row);
+                td.rows[u.idx].deleted = false;
+                if (!td.free_rows.empty() && td.free_rows.back() == u.idx) {
+                    td.free_rows.pop_back();
+                } else {
+                    auto fit = std::find(td.free_rows.begin(), td.free_rows.end(), u.idx);
+                    if (fit != td.free_rows.end()) td.free_rows.erase(fit);
+                }
+                td.gen++;
             }
             break;
         }
@@ -2001,7 +2003,7 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
         int64_t found = -1;
         if (t && sp.second) {
             for (size_t i = 0; i < t->rows.size(); i++) {
-                if (t->rows[i].id == sp.second) { found = (int64_t)i; break; }
+                if (!t->rows[i].deleted && t->rows[i].id == sp.second) { found = (int64_t)i; break; }
             }
         }
         if (found >= 0) {
@@ -2026,7 +2028,8 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
 static inline LONG cursor_row_err(const EseCursor *cur, const TableData *t)
 {
     if (cur->deleted) return JET_errRecordDeleted;
-    if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
+    if (cur->row_index < 0 || (size_t)cur->row_index >= t->rows.size() || t->rows[(size_t)cur->row_index].deleted)
+        return JET_errNoCurrentRecord;
     return JET_errSuccess;
 }
 
@@ -2191,10 +2194,20 @@ static WINAPI LONG tt_JetUpdate(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBook
         if (cur->update_mode == JET_prepInsert_) {
             ULONG prev_next_rowid = t->next_rowid;
             cur->update_buf.id = t->next_rowid++;
+            cur->update_buf.deleted = false;
             bm = make_bookmark(*t, cur->update_buf);
             uint64_t prev_gen = t->gen;
-            size_t row_idx = t->rows.size();
-            t->rows.push_back(std::move(cur->update_buf));
+            bool reused = !t->free_rows.empty();
+            size_t row_idx;
+            if (reused) {
+                row_idx = t->free_rows.back();
+                t->free_rows.pop_back();
+                t->rows[row_idx] = std::move(cur->update_buf);
+                t->rows[row_idx].deleted = false;
+            } else {
+                row_idx = t->rows.size();
+                t->rows.push_back(std::move(cur->update_buf));
+            }
             t->gen++;
             index_on_row_insert(*t, prev_gen, row_idx);
             if (db && !ses->tx_marks.empty()) {
@@ -2202,6 +2215,8 @@ static WINAPI LONG tt_JetUpdate(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBook
                 u.kind = TxUndoEntry::ROW_INSERT;
                 u.db_key = cur->db_key;
                 u.table_key = cur->table_key;
+                u.idx = row_idx;
+                u.flag = reused;
                 u.ulong_val = prev_next_rowid;
                 ses->tx_undo.push_back(std::move(u));
             }
@@ -2275,7 +2290,9 @@ static WINAPI LONG tt_JetDelete(ULONG_PTR sesid, ULONG_PTR tableid)
             ses->tx_undo.push_back(std::move(u));
         }
         uint64_t prev_gen = t->gen;
-        t->rows.erase(t->rows.begin() + del_idx);
+        t->rows[(size_t)del_idx] = {};
+        t->rows[(size_t)del_idx].deleted = true;
+        t->free_rows.push_back((size_t)del_idx);
         t->gen++;
         index_on_row_delete(*t, prev_gen, (size_t)del_idx);
         cur->deleted = true;
@@ -2297,8 +2314,6 @@ static WINAPI LONG tt_JetDelete(ULONG_PTR sesid, ULONG_PTR tableid)
                     oc->deleted_pos = del_pos;
                     oc->after_last = false;
                     oc->deleted_rowid = del_id;
-                } else if (oc->row_index > del_idx) {
-                    oc->row_index--;
                 }
             }
         }
@@ -3182,7 +3197,7 @@ static WINAPI LONG tt_JetDeleteColumn2W(ULONG_PTR sesid, ULONG_PTR tableid, cons
             }
             ULONG cid = it->columnid;
             t->columns.erase(it);
-            for (auto &row : t->rows) row.values.erase(cid);
+            for (auto &row : t->rows) if (!row.deleted) row.values.erase(cid);
             t->gen++;
             if (db) db->dirty = true;
             return JET_errSuccess;
@@ -3467,9 +3482,9 @@ static WINAPI LONG tt_JetCreateTableColumnIndex3A(ULONG_PTR sesid, ULONG dbid, v
 static WINAPI LONG tt_JetSetCurrentIndex4W(ULONG_PTR sesid, ULONG_PTR tableid, const WCHAR *szIndexName, void *pindexid, ULONG grbit, ULONG itagSequence)
 {
     (void)pindexid; (void)grbit; (void)itagSequence;
+    std::u16string idx_name;
     if (szIndexName) {
-        size_t tmp = 0;
-        if (!tt_safe_cwcsnlen(szIndexName, 65536, &tmp)) return JET_errInvalidParameter;
+        if (!tt_read_guest_wstr(szIndexName, idx_name, 65536)) return JET_errInvalidParameter;
     }
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
@@ -3479,10 +3494,10 @@ static WINAPI LONG tt_JetSetCurrentIndex4W(ULONG_PTR sesid, ULONG_PTR tableid, c
     EseCursor *cur = cit->second.get();
     TableData *t = resolve_cursor_table(cur, inst);
     if (!t) return JET_errInvalidTableId;
-    if (!szIndexName || !*szIndexName) {
+    if (idx_name.empty()) {
         cur->current_index.clear();
     } else {
-        std::string key = to_lower_ascii(wstr_to_utf8(szIndexName));
+        std::string key = to_lower_ascii(wstr_to_utf8((const WCHAR *)idx_name.c_str()));
         auto it = t->indexes.find(key);
         if (it == t->indexes.end()) return JET_errIndexNotFound;
         cur->current_index = it->second.name;
@@ -4036,6 +4051,7 @@ static WINAPI LONG tt_JetGotoBookmark(ULONG_PTR sesid, ULONG_PTR tableid, void *
     TableData *t = resolve_cursor_table(cur, inst);
     if (!t) return JET_errInvalidTableId;
     for (size_t i = 0; i < t->rows.size(); i++) {
+        if (t->rows[i].deleted) continue;
         if (make_bookmark(*t, t->rows[i]) == want) {
             cur->row_index = (int64_t)i;
             cur->deleted = false;
@@ -4078,10 +4094,13 @@ static WINAPI LONG tt_JetGetRecordPosition(ULONG_PTR sesid, ULONG_PTR tableid, J
     TableData *t = resolve_cursor_table(cit->second.get(), inst);
     if (!t) return JET_errNoCurrentRecord;
     if (LONG ce = cursor_row_err(cit->second.get(), t)) return ce;
+    const auto &ic = get_index_order(*t, active_index(*t, cit->second.get()));
+    size_t pos = ((size_t)cit->second->row_index < ic.pos.size()) ? ic.pos[(size_t)cit->second->row_index] : SIZE_MAX;
+    if (pos == SIZE_MAX) return JET_errNoCurrentRecord;
     precpos->cbStruct = sizeof(JET_RECPOS_);
-    precpos->centriesLT = (ULONG)cit->second->row_index;
+    precpos->centriesLT = (ULONG)pos;
     precpos->centriesInRange = 1;
-    precpos->centriesTotal = (ULONG)t->rows.size();
+    precpos->centriesTotal = (ULONG)ic.order.size();
     return JET_errSuccess;
 }
 
@@ -4094,10 +4113,12 @@ static WINAPI LONG tt_JetGotoPosition(ULONG_PTR sesid, ULONG_PTR tableid, JET_RE
     auto cit = g_cursors.find(tableid);
     if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
     TableData *t = resolve_cursor_table(cit->second.get(), inst);
-    if (!t || t->rows.empty()) return JET_errNoCurrentRecord;
-    ULONG idx = precpos->centriesTotal ? (ULONG)((uint64_t)precpos->centriesLT * t->rows.size() / precpos->centriesTotal) : 0;
-    if (idx >= t->rows.size()) idx = (ULONG)(t->rows.size() - 1);
-    cit->second->row_index = (int64_t)idx;
+    if (!t) return JET_errNoCurrentRecord;
+    const auto &order = get_index_order(*t, active_index(*t, cit->second.get())).order;
+    if (order.empty()) return JET_errNoCurrentRecord;
+    ULONG pos = precpos->centriesTotal ? (ULONG)((uint64_t)precpos->centriesLT * order.size() / precpos->centriesTotal) : 0;
+    if (pos >= order.size()) pos = (ULONG)(order.size() - 1);
+    cit->second->row_index = (int64_t)order[pos];
     cit->second->deleted = false;
     cit->second->after_last = false;
     return JET_errSuccess;
@@ -5363,7 +5384,7 @@ static WINAPI LONG tt_JetDatabaseScan(ULONG_PTR sesid, ULONG dbid, ULONG *pcsecM
         auto dit = inst->databases.find(oit->second);
         if (dit == inst->databases.end()) return JET_errInvalidDatabaseId;
         for (const auto &tkv : dit->second->tables)
-            rows_checked += (ULONG)tkv.second.rows.size();
+            rows_checked += (ULONG)tkv.second.live_row_count();
     }
     if (pcsecMax) *pcsecMax = 0;
     if (pfn) {

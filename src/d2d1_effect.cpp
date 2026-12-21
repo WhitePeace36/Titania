@@ -1616,9 +1616,8 @@ public:
             tt::IUnknown *found = nullptr;
             {
                 FLock l(dev_->factory);
-                for (auto &kv : dev_->resource_textures) {
-                    if (kv.first == id) { found = kv.second; found->AddRef(); break; }
-                }
+                auto it = dev_->resource_textures.find(id);
+                if (it != dev_->resource_textures.end()) { found = it->second; found->AddRef(); }
             }
             if (found) { *out = found; return S_OK; }
         }
@@ -1638,10 +1637,9 @@ public:
             tt::IUnknown *existing = nullptr;
             {
                 FLock l(dev_->factory);
-                for (auto &kv : dev_->resource_textures) {
-                    if (kv.first == id) { existing = kv.second; existing->AddRef(); break; }
-                }
-                if (!existing) { rt->AddRef(); dev_->resource_textures.push_back({ id, rt }); }
+                auto [it, inserted] = dev_->resource_textures.emplace(id, rt);
+                if (inserted) rt->AddRef();
+                else { existing = it->second; existing->AddRef(); }
             }
             if (existing) { rt->Release(); *out = existing; return S_OK; }
         }
@@ -1657,9 +1655,8 @@ public:
         tt::IUnknown *found = nullptr;
         {
             FLock l(dev_->factory);
-            for (auto &kv : dev_->resource_textures) {
-                if (kv.first == id) { found = kv.second; found->AddRef(); break; }
-            }
+            auto it = dev_->resource_textures.find(id);
+            if (it != dev_->resource_textures.end()) { found = it->second; found->AddRef(); }
         }
         if (found) { *out = found; return S_OK; }
         return (HRESULT)0x80070490u;
@@ -1683,9 +1680,8 @@ public:
             tt::IUnknown *found = nullptr;
             {
                 FLock l(dev_->factory);
-                for (auto &kv : vb_list) {
-                    if (kv.first == id) { found = kv.second; found->AddRef(); break; }
-                }
+                auto it = vb_list.find(id);
+                if (it != vb_list.end()) { found = it->second; found->AddRef(); }
             }
             if (found) { *out = found; return S_OK; }
         }
@@ -1698,17 +1694,9 @@ public:
             tt::IUnknown *existing = nullptr;
             {
                 FLock l(dev_->factory);
-                for (auto &kv : vb_list) {
-                    if (kv.first == id) {
-                        existing = kv.second;
-                        existing->AddRef();
-                        break;
-                    }
-                }
-                if (!existing) {
-                    vb->AddRef();
-                    vb_list.push_back({ id, vb });
-                }
+                auto [it, inserted] = vb_list.emplace(id, vb);
+                if (inserted) vb->AddRef();
+                else { existing = it->second; existing->AddRef(); }
             }
             if (existing) {
                 vb->Release();
@@ -1729,9 +1717,8 @@ public:
         auto &vb_list = vb_cache_ ? vb_cache_->buffers : dev_->vertex_buffers;
         {
             FLock l(dev_->factory);
-            for (auto &kv : vb_list) {
-                if (kv.first == id) { found = kv.second; found->AddRef(); break; }
-            }
+            auto it = vb_list.find(id);
+            if (it != vb_list.end()) { found = it->second; found->AddRef(); }
         }
         if (found) { *out = found; return S_OK; }
         return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */

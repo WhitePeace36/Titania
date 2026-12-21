@@ -785,10 +785,10 @@ struct usp_cache {
      * cache was taken again: a width from an earlier life serves a call with a DC (the font is the
      * same), but a NULL hdc gets E_PENDING as with a new cache on Windows. */
     struct abc_entry { ABC_ abc; unsigned life; };
-    std::unordered_map<WORD, abc_entry> abc;
-    std::unordered_map<WCHAR, abc_entry> char_abc;
+    std::unordered_map<WORD, abc_entry> abc, abc_old;
+    std::unordered_map<WCHAR, abc_entry> char_abc, char_abc_old;
     unsigned life = 0;
-    std::unordered_map<uint32_t, WORD> gdi_glyph;   /* fonts without a cmap table */
+    std::unordered_map<uint32_t, WORD> gdi_glyph, gdi_glyph_old;   /* fonts without a cmap table */
     int upem = 0, ppem = 0;
     SCRIPT_FONTPROPERTIES_ fp = {};
     WORD space_glyph = 0;
@@ -997,14 +997,17 @@ hb_blob_t *ref_table(hb_face_t *, hb_tag_t tag, void *user)
 }
 #endif
 
-/* glyph ABC widths: cached; missing ones come from the DC (E_PENDING without one) */
+/* glyph ABC widths: 2-generation hot/warm cache; missing ones come from the DC (E_PENDING without one) */
 HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
 {
     std::vector<WORD> miss;
+    std::vector<int> miss_at;
     for (int i = 0; i < n; i++) {
-        auto it = c->abc.find(g[i]);
-        if (it != c->abc.end() && (it->second.life == c->life || hdc)) { out[i] = it->second.abc; it->second.life = c->life; }
-        else miss.push_back(g[i]);
+        usp_cache::abc_entry *hit = nullptr;
+        if (auto it = c->abc.find(g[i]); it != c->abc.end()) hit = &it->second;
+        else if (auto it2 = c->abc_old.find(g[i]); it2 != c->abc_old.end()) hit = &it2->second;
+        if (hit && (hit->life == c->life || hdc)) { out[i] = hit->abc; hit->life = c->life; }
+        else { miss.push_back(g[i]); miss_at.push_back(i); }
     }
     if (miss.empty()) return S_OK;
     if (!hdc) return E_PENDING_;
@@ -1017,19 +1020,37 @@ HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
         if (!gdi.GetCharWidthI || !gdi.GetCharWidthI(hdc, 0, (UINT)miss.size(), miss.data(), widths.data())) return E_FAIL_;
         for (size_t i = 0; i < miss.size(); i++) got[i] = { 0, widths[i] > 0 ? (UINT)widths[i] : 0u, 0 };
     }
-    if (c->abc.size() > 65536) c->abc.clear();
+    if (c->abc.size() >= 16384) { c->abc_old.swap(c->abc); c->abc.clear(); }
     for (size_t i = 0; i < miss.size(); i++) c->abc[miss[i]] = { got[i], c->life };
-    for (int i = 0; i < n; i++) out[i] = c->abc[g[i]].abc;
+    for (int idx : miss_at) {
+        auto it = c->abc.find(g[idx]);
+        if (it != c->abc.end()) out[idx] = it->second.abc;
+    }
     return S_OK;
 }
 HRESULT char_abc(HDC hdc, usp_cache *c, WCHAR ch, ABC_ *out)
 {
-    auto it = c->char_abc.find(ch);
-    if (it != c->char_abc.end() && (it->second.life == c->life || hdc)) { *out = it->second.abc; it->second.life = c->life; return S_OK; }
+    usp_cache::abc_entry *hit = nullptr;
+    if (auto it = c->char_abc.find(ch); it != c->char_abc.end()) hit = &it->second;
+    else if (auto it2 = c->char_abc_old.find(ch); it2 != c->char_abc_old.end()) hit = &it2->second;
+    if (hit && (hit->life == c->life || hdc)) { *out = hit->abc; hit->life = c->life; return S_OK; }
     if (!hdc) return E_PENDING_;
     if (!gdi.GetCharABCWidthsW || !gdi.GetCharABCWidthsW(hdc, ch, ch, out)) return E_FAIL_;
-    if (c->char_abc.size() >= 16384) c->char_abc.clear();
+    if (c->char_abc.size() >= 8192) { c->char_abc_old.swap(c->char_abc); c->char_abc.clear(); }
     c->char_abc[ch] = { *out, c->life };
+    return S_OK;
+}
+HRESULT gdi_glyph_lookup(HDC hdc, usp_cache *c, uint32_t ch, WORD *out)
+{
+    if (auto it = c->gdi_glyph.find(ch); it != c->gdi_glyph.end()) { *out = it->second; return S_OK; }
+    if (auto it = c->gdi_glyph_old.find(ch); it != c->gdi_glyph_old.end()) { *out = it->second; return S_OK; }
+    if (!hdc) return E_PENDING_;
+    WCHAR w = (WCHAR)ch;
+    WORD g = 0;
+    if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0);
+    if (c->gdi_glyph.size() >= 8192) { c->gdi_glyph_old.swap(c->gdi_glyph); c->gdi_glyph.clear(); }
+    c->gdi_glyph[ch] = g;
+    *out = g;
     return S_OK;
 }
 
@@ -1264,16 +1285,8 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
             g = cmap_lookup(c, ch);
             if (!g && shaped[i] != s[i]) g = cmap_lookup(c, s[i]);   /* the font lacks the presentation form */
         } else {
-            auto it = c->gdi_glyph.find(ch);
-            if (it != c->gdi_glyph.end()) g = it->second;
-            else {
-                if (!hdc) return E_PENDING_;
-                WCHAR w[2] = { (WCHAR)ch, 0 };
-                g = 0;
-                if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, w, 1, &g, 0);
-                if (c->gdi_glyph.size() >= 16384) c->gdi_glyph.clear();
-                c->gdi_glyph[ch] = g;
-            }
+            HRESULT hr = gdi_glyph_lookup(hdc, c, ch, &g);
+            if (hr != S_OK) return hr;
         }
         sglyph sg = { g, i, mark, 0, 0, 0, 0 };
         if (mark) sg.cluster = gl.back().cluster;
@@ -1636,10 +1649,8 @@ static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, 
             WORD g = 0;
             if (c->sfnt) g = cmap_lookup(c, ch);
             else {
-                auto it = c->gdi_glyph.find(ch);
-                if (it != c->gdi_glyph.end()) g = it->second;
-                else if (!hdc) return E_PENDING_;
-                else { WCHAR w = (WCHAR)ch; if (ch < 0x10000) gdi.GetGlyphIndicesW(hdc, &w, 1, &g, 0); if (c->gdi_glyph.size() >= 16384) c->gdi_glyph.clear(); c->gdi_glyph[ch] = g; }
+                HRESULT lhr = gdi_glyph_lookup(hdc, c, ch, &g);
+                if (lhr != S_OK) return lhr;
             }
             glyphs[i] = g;
             if (!g) hr = S_FALSE;

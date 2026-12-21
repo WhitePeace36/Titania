@@ -717,22 +717,56 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     HRESULT internal_device(void **out);
     HRESULT shared_device(struct Device **out);
 };
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+/* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 so single-threaded WINAPI callers suffer 0 XMM spills */
+static void WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f)
+{
+    pthread_mutex_lock(&f->lock);
+    f->flock_depth++;
+}
+static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f)
+{
+    if (!--f->flock_depth && !f->dropped_faces.empty()) f->unlock_release_faces();
+    else pthread_mutex_unlock(&f->lock);
+}
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
 struct FLockHold {
     Factory *f;
-    explicit FLockHold(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr) { if (f) { pthread_mutex_lock(&f->lock); f->flock_depth++; } }
-    ~FLockHold()
+    __attribute__((always_inline)) explicit FLockHold(Factory *f_)
+        : f(__builtin_expect(f_ && f_->mt, 0) ? f_ : nullptr)
     {
-        if (!f) return;
-        if (!--f->flock_depth && !f->dropped_faces.empty()) f->unlock_release_faces();
-        else pthread_mutex_unlock(&f->lock);
+        if (__builtin_expect(f != nullptr, 0)) flock_enter_ms(f);
+    }
+    __attribute__((always_inline)) ~FLockHold()
+    {
+        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f);
     }
 };
 struct FLock {
     FLockHold hold;
-    tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) explicit FLock(Factory *f_)
-        : hold(f_), on_unwind(hold.f, [](void *p) { if (p) { ((Factory *)p)->flock_depth--; pthread_mutex_unlock(&((Factory *)p)->lock); } }) {}
+    unsigned at;
+    __attribute__((always_inline)) explicit FLock(Factory *f_) : hold(f_), at(0xFFFFFFFFu)
+    {
+        if (__builtin_expect(hold.f != nullptr, 0)) {
+            unsigned n = tt_unwind_locks.n;
+            at = n;
+            if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), hold.f,
+                    [](void *p) { if (p) { ((Factory *)p)->flock_depth--; pthread_mutex_unlock(&((Factory *)p)->lock); } } };
+                tt_unwind_locks.n = n + 1;
+            }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
+    }
+    __attribute__((always_inline)) ~FLock()
+    {
+        if (__builtin_expect(hold.f != nullptr, 0)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+        }
+    }
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };
@@ -871,8 +905,8 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     int replay_depth = 0;                /* command lists being drawn from inside each other */
     struct LoadedShader { GUID id; UINT16 stage; void *ps; };
     std::vector<LoadedShader> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
-    std::vector<std::pair<GUID, tt::IUnknown *>> resource_textures; /* cached by resourceId */
-    std::vector<std::pair<GUID, tt::IUnknown *>> vertex_buffers;    /* cached by resourceId */
+    std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> resource_textures; /* cached by resourceId */
+    std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> vertex_buffers;    /* cached by resourceId */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* Effects (src/d2d1_effect_render.cpp): texel fetches and bytes of new textures recorded since the last submit;

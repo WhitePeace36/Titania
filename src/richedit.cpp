@@ -2561,12 +2561,12 @@ void init(re *e, HWND h, int version)
     e->def_cf.weight = 400;
     e->def_cf.effects &= ~(DWORD)CFE_BOLD;
     e->d = doc();
-    e->d.cfs[0] = e->def_cf;
+    e->d.set_default_cf(e->def_cf);
     e->ins_cf = e->def_cf;
     e->def_pf = PF();
     if (st & 1 /* ES_CENTER */) e->def_pf.align = PFA_CENTER;
     else if (st & 2 /* ES_RIGHT */) e->def_pf.align = PFA_RIGHT;
-    e->d.pfs[0] = e->def_pf;
+    e->d.set_default_pf(e->def_pf);
     /* RichEdit 1.0 (riched32) wraps unless ES_AUTOHSCROLL; it is single-line only with ES_SINGLELINE? no: always multi-line capable */
 }
 
@@ -6622,7 +6622,7 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
         }
     }
     s->editor.d = doc();
-    s->editor.d.cfs[0] = s->editor.def_cf;
+    s->editor.d.set_default_cf(s->editor.def_cf);
     s->editor.ins_cf = s->editor.def_cf;
     s->editor.def_pf = PF();
     s->editor.wl_props = 0x1 | 0x2 | 0x400; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP */

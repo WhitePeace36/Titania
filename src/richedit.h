@@ -3,6 +3,7 @@
 #pragma once
 #include "titania.h"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 typedef DWORD COLORREF;
@@ -68,6 +69,31 @@ struct PF {
 uint16_t intern(const std::u16string &s);
 std::u16string interned(uint16_t i);
 
+struct CFHash {
+    size_t operator()(const CF &c) const
+    {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(c.face); mix((uint32_t)c.height); mix(c.effects); mix(c.color); mix(c.back);
+        mix(c.weight); mix((uint16_t)c.spacing); mix(c.kerning); mix(c.charset); mix(c.pitch);
+        mix((uint32_t)c.offset); mix(c.ultype); mix(c.url); mix(c.lcid);
+        return (size_t)h;
+    }
+};
+struct PFHash {
+    size_t operator()(const PF &p) const
+    {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix((uint32_t)p.start); mix((uint32_t)p.right); mix((uint32_t)p.offset); mix(p.align);
+        mix(p.numbering); mix(p.numstyle); mix(p.numstart); mix(p.numtab); mix(p.label);
+        mix((uint16_t)p.ntabs); mix((uint32_t)p.before); mix((uint32_t)p.after);
+        mix((uint32_t)p.spacing); mix(p.rule); mix(p.effects);
+        for (int i = 0; i < p.ntabs && i < 32; i++) mix((uint32_t)p.tabs[i]);
+        return (size_t)h;
+    }
+};
+
 /* text with formats: paragraphs end with '\r' (the last one has no stored mark, its format is end_pf).
  * cf/pf hold one table index per character; pf is meaningful at the '\r' characters. */
 struct doc {
@@ -75,20 +101,46 @@ struct doc {
     std::vector<uint16_t> cf, pf;
     std::vector<CF> cfs;
     std::vector<PF> pfs;
+    std::unordered_map<CF, uint16_t, CFHash> cf_map;
+    std::unordered_map<PF, uint16_t, PFHash> pf_map;
     uint16_t end_pf = 0;
     uint16_t end_cf = 0;          /* the format of the final paragraph mark */
-    doc() { cfs.push_back(CF()); pfs.push_back(PF()); }
+    doc()
+    {
+        cfs.push_back(CF()); cf_map.emplace(cfs[0], (uint16_t)0);
+        pfs.push_back(PF()); pf_map.emplace(pfs[0], (uint16_t)0);
+    }
+    void set_default_cf(const CF &c)
+    {
+        cfs[0] = c;
+        cf_map.clear();
+        for (size_t i = 0; i < cfs.size(); i++) cf_map.emplace(cfs[i], (uint16_t)i);
+    }
+    void set_default_pf(const PF &p)
+    {
+        pfs[0] = p;
+        pf_map.clear();
+        for (size_t i = 0; i < pfs.size(); i++) pf_map.emplace(pfs[i], (uint16_t)i);
+    }
     uint16_t cf_index(const CF &c)
     {
-        for (size_t i = 0; i < cfs.size(); i++) if (cfs[i] == c) return (uint16_t)i;
+        auto it = cf_map.find(c);
+        if (it != cf_map.end()) return it->second;
         if (cfs.size() >= 0xFFFF) return 0;
-        cfs.push_back(c); return (uint16_t)(cfs.size() - 1);
+        uint16_t idx = (uint16_t)cfs.size();
+        cfs.push_back(c);
+        cf_map.emplace(c, idx);
+        return idx;
     }
     uint16_t pf_index(const PF &p)
     {
-        for (size_t i = 0; i < pfs.size(); i++) if (pfs[i] == p) return (uint16_t)i;
+        auto it = pf_map.find(p);
+        if (it != pf_map.end()) return it->second;
         if (pfs.size() >= 0xFFFF) return 0;
-        pfs.push_back(p); return (uint16_t)(pfs.size() - 1);
+        uint16_t idx = (uint16_t)pfs.size();
+        pfs.push_back(p);
+        pf_map.emplace(p, idx);
+        return idx;
     }
     int size() const { return (int)text.size(); }
     /* the paragraph containing position p: [*ps, *pe), pe is the '\r' or size() */

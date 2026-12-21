@@ -23,6 +23,7 @@
 #include "dwrite.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/rwlock.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -330,7 +331,7 @@ void build_system(void)
     std::unordered_map<std::string, int> installed;   /* ASCII family names, lowercased -> index */
     for (size_t i = 0; i < c->families.size(); i++) {
         std::string n; bool ascii = true;
-        for (char16_t ch : c->families[i].name) { if (ch >= 0x80) ascii = false; n += (char)tolower((int)(ch & 0x7F)); }
+        for (char16_t ch : c->families[i].name) { if (ch >= 0x80) ascii = false; n += (char)tt_ascii_tolower((uint32_t)(ch & 0x7F)); }
         if (ascii) installed.emplace(n, (int)i);
     }
     for (const char *wf : windows_families) {
@@ -350,7 +351,7 @@ void build_system(void)
             for (int k = 0; target < 0 && FcPatternGetString(q, FC_FAMILY, k, &fam) == FcResultMatch; k++) {
                 std::string lf = (const char *)fam;
                 bool ascii = true;
-                for (char &ch : lf) { if ((unsigned char)ch >= 0x80) ascii = false; ch = (char)tolower((unsigned char)ch); }
+                for (char &ch : lf) { if ((unsigned char)ch >= 0x80) ascii = false; ch = (char)tt_ascii_tolower((unsigned char)ch); }
                 if (!ascii) { target = c->find_family(W((const char *)fam)); continue; }
                 auto it = installed.find(lf);
                 if (it != installed.end()) target = it->second;
@@ -469,7 +470,7 @@ struct LocalizedStrings final : tt::Com<LocalizedStrings, IDWriteLocalizedString
 IDWriteLocalizedStrings *strings_of(const ws &s) { auto *l = new LocalizedStrings(); l->items.push_back({ u"en-us", s }); return l; }
 
 struct MappedStream;
-pthread_mutex_t local_stream_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t local_stream_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<std::string, MappedStream *> &local_stream_cache()
 {
     static auto *m = new std::unordered_map<std::string, MappedStream *>();
@@ -495,7 +496,7 @@ struct MappedStream final : tt::Com<MappedStream, IDWriteFontFileStream> {
         LONG r = __atomic_sub_fetch(&m_refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             if (!cache_key.empty()) {
-                tt::ScopedLock l(local_stream_cache_lock);
+                tt::ScopedWrLock l(local_stream_cache_lock);
                 auto &m = local_stream_cache();
                 auto it = m.find(cache_key);
                 if (it != m.end() && it->second == this) m.erase(it);
@@ -539,7 +540,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         std::string ckey;
         if (key && size) ckey.assign((const char *)key, (size_t)size);
         if (!ckey.empty()) {
-            tt::ScopedLock l(local_stream_cache_lock);
+            tt::ScopedRdLock l(local_stream_cache_lock);
             auto &m = local_stream_cache();
             auto it = m.find(ckey);
             if (it != m.end() && it->second->try_addref()) {
@@ -560,7 +561,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         if (!ckey.empty()) {
             MappedStream *existing = nullptr;
             {
-                tt::ScopedLock l(local_stream_cache_lock);
+                tt::ScopedWrLock l(local_stream_cache_lock);
                 auto &m = local_stream_cache();
                 auto it = m.find(ckey);
                 if (it != m.end() && it->second->try_addref()) {
@@ -878,7 +879,7 @@ VMetrics vertical_metrics(FT_Face f, const DWRITE_FONT_METRICS_ &fm)
 TT_GUID(IID_TitaniaFontFace, 0x7469746e, 0x6466, 0x6163, 0x65, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
 std::atomic<const void *> font_face_vtable{ nullptr };
 struct FontFace;
-pthread_mutex_t font_face_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t font_face_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct FaceCacheKey {
     FaceData *data;
     int sims;
@@ -931,7 +932,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     ~FontFace()
     {
         if (cached && data) {
-            tt::ScopedLock l(font_face_cache_lock);
+            tt::ScopedWrLock l(font_face_cache_lock);
             auto &m = font_face_cache();
             auto it = m.find({ data.get(), sims, win32_family });
             if (it != m.end() && it->second == this) m.erase(it);
@@ -1652,7 +1653,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
     }
     bool use_cache = !req_axes || !req_axis_count;
     if (use_cache) {
-        tt::ScopedLock l(font_face_cache_lock);
+        tt::ScopedRdLock l(font_face_cache_lock);
         auto &m = font_face_cache();
         auto it = m.find({ d.get(), sims, win32_family });
         if (it != m.end() && it->second->try_addref()) {
@@ -1687,7 +1688,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
     if (use_cache) {
         FontFace *existing = nullptr;
         {
-            tt::ScopedLock l(font_face_cache_lock);
+            tt::ScopedWrLock l(font_face_cache_lock);
             auto &m = font_face_cache();
             FaceCacheKey fkey{ d.get(), sims, win32_family };
             auto it = m.find(fkey);
@@ -2376,7 +2377,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         if (!p || !gamma || !contrast || !cleartype) return E_INVALIDARG;
         if (render_mode == 2 /* GDI_CLASSIC */ || render_mode == 3 /* GDI_NATURAL */) {
             typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
-            auto spi = (spi_t)tt_builtin_lookup("user32", "SystemParametersInfoW");
+            static const auto spi = (spi_t)tt_builtin_lookup("user32", "SystemParametersInfoW");
             UINT val = 1200;
             if (spi) spi(0x200Cu /* SPI_GETFONTSMOOTHINGCONTRAST */, 0, &val, 0);
             *gamma = (FLOAT)(val / 1000.0);
@@ -4145,11 +4146,11 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
 namespace {
 struct FallbackList {
     std::vector<std::pair<FcCharSet *, int>> fonts;   /* charset (a reference), system font index */
-    std::unordered_map<UINT32, int> by_cp;             /* answers so far (under fallback_lock) */
+    std::unordered_map<UINT32, int> by_cp_cur, by_cp_prev;   /* 2-gen hot/warm cache (under fallback_lock) */
     ~FallbackList() { for (auto &f : fonts) if (f.first) FcCharSetDestroy(f.first); }
 };
 constexpr size_t kMaxFallbackLists = 128;
-constexpr size_t kMaxFallbackByCp = 4096;
+constexpr size_t kMaxFallbackByCpGen = 2048;
 struct FallbackEntry {
     std::string key;
     std::shared_ptr<FallbackList> list;
@@ -4158,8 +4159,12 @@ struct FallbackCache {
     std::list<FallbackEntry> lru;
     std::unordered_map<std::string, std::list<FallbackEntry>::iterator> map;
 };
-pthread_mutex_t fallback_lock = PTHREAD_MUTEX_INITIALIZER;
-FallbackCache *fallback_lists;   /* never freed: lookups may run at exit */
+pthread_rwlock_t fallback_lock = PTHREAD_RWLOCK_INITIALIZER;
+FallbackCache &fallback_cache()
+{
+    static auto *c = new FallbackCache();   /* never freed: lookups may run at exit */
+    return *c;
+}
 
 FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, const std::string &lang, int weight, int style)
 {
@@ -4210,39 +4215,39 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     std::string fam, lang;
     { char *u = tt_w2u(family ? family : (const WCHAR *)u"", -1); fam = u ? u : ""; free(u); }
     { char *u = tt_w2u(locale ? locale : (const WCHAR *)u"", -1); lang = u ? u : ""; free(u); }
-    for (char &c : lang) c = (char)tolower((unsigned char)c);
+    for (char &c : lang) c = (char)tt_ascii_tolower((unsigned char)c);
     std::string key = fam + "\n" + lang + "\n" + std::to_string(weight) + "/" + std::to_string(style == 0 ? 0 : style == 1 ? 1 : 2);
+    FallbackCache &fc = fallback_cache();
     std::shared_ptr<FallbackList> l;
     int fi = -1;
     {
-        tt::ScopedLock g(fallback_lock);
-        if (!fallback_lists) fallback_lists = new FallbackCache();
-        auto it = fallback_lists->map.find(key);
-        if (it != fallback_lists->map.end()) {
-            fallback_lists->lru.splice(fallback_lists->lru.begin(), fallback_lists->lru, it->second);
+        tt::ScopedRdLock g(fallback_lock);
+        auto it = fc.map.find(key);
+        if (it != fc.map.end()) {
             l = it->second->list;
-            auto c = l->by_cp.find(cp);
-            if (c != l->by_cp.end()) return c->second;
+            auto c = l->by_cp_cur.find(cp);
+            if (c != l->by_cp_cur.end()) return c->second;
+            c = l->by_cp_prev.find(cp);
+            if (c != l->by_cp_prev.end()) return c->second;
         }
     }
     if (!l) {
         std::shared_ptr<FallbackList> made(make_fallback_list(d, fam, lang, weight, style));
         std::vector<std::shared_ptr<FallbackList>> evicted;   /* FcCharSetDestroy runs outside fallback_lock */
         {
-            tt::ScopedLock g(fallback_lock);
-            auto it = fallback_lists->map.find(key);
-            if (it != fallback_lists->map.end()) {
-                fallback_lists->lru.splice(fallback_lists->lru.begin(), fallback_lists->lru, it->second);
+            tt::ScopedWrLock g(fallback_lock);
+            auto it = fc.map.find(key);
+            if (it != fc.map.end()) {
                 l = it->second->list;
             } else {
-                fallback_lists->lru.push_front({ key, made });
-                fallback_lists->map[key] = fallback_lists->lru.begin();
+                fc.lru.push_front({ key, made });
+                fc.map[key] = fc.lru.begin();
                 l = made;
-                while (fallback_lists->lru.size() > kMaxFallbackLists) {
-                    FallbackEntry &back = fallback_lists->lru.back();
-                    fallback_lists->map.erase(back.key);
+                while (fc.lru.size() > kMaxFallbackLists) {
+                    FallbackEntry &back = fc.lru.back();
+                    fc.map.erase(back.key);
                     evicted.push_back(std::move(back.list));
-                    fallback_lists->lru.pop_back();
+                    fc.lru.pop_back();
                 }
             }
         }
@@ -4250,9 +4255,12 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
     /* l is pinned by our local shared_ptr: safe to walk unlocked even if evicted concurrently */
     for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
     {
-        tt::ScopedLock g(fallback_lock);
-        if (l->by_cp.size() >= kMaxFallbackByCp) l->by_cp.clear();
-        l->by_cp[cp] = fi;
+        tt::ScopedWrLock g(fallback_lock);
+        if (l->by_cp_cur.size() >= kMaxFallbackByCpGen) {
+            l->by_cp_prev.swap(l->by_cp_cur);
+            l->by_cp_cur.clear();
+        }
+        l->by_cp_cur[cp] = fi;
     }
     return fi;
 }

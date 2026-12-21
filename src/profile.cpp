@@ -20,10 +20,11 @@
 #include "titania.h"
 #include "nls.h"
 #include "codepage.h"
+#include "util/rwlock.h"
 #include <sys/stat.h>
 #include <wctype.h>
-#include <list>
-#include <mutex>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -68,14 +69,18 @@ struct ini_file {
     off_t size = -1; time_t mtime = 0; long mtime_ns = 0; ino_t ino = 0; bool exists = false;
     bool indexed = false;
     std::unordered_map<ws, ini_sec_index> sec_map;
-    std::list<std::string>::iterator lru_it;
-    bool in_lru = false;
+};
+struct IniEntry {
+    pthread_mutex_t io_mu = PTHREAD_MUTEX_INITIALIZER;   /* serializes per-file miss reloads & writes off ini_rwlock */
+    std::shared_ptr<const ini_file> snap;                /* immutable indexed snapshot; accessed under ini_rwlock */
+    std::atomic<uint64_t> last_use{0};
+    ~IniEntry() { pthread_mutex_destroy(&io_mu); }
 };
 }
-static pthread_mutex_t ini_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t ini_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 static constexpr size_t INI_CACHE_MAX = 64;
-static std::unordered_map<std::string, ini_file> ini_cache;
-static std::list<std::string> ini_lru;
+static std::unordered_map<std::string, std::shared_ptr<IniEntry>> ini_cache;
+static std::atomic<uint64_t> ini_tick{1};
 
 static ws upcase_ws(const ws &s)
 {
@@ -262,38 +267,73 @@ static bool open_ini(const ws &full, bool write, ini_handle &fh)
                                     FILE_ATTRIBUTE_NORMAL_, nullptr);
     return fh.h != INVALID_HANDLE_VALUE;
 }
-/* the parsed file: from the cache while its size, write time and inode stay; read through the handle
- * (a write) or the host file */
-static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
+static void ensure_index(ini_file &f);
+
+static std::shared_ptr<const ini_file> empty_ini_snap()
 {
-    auto cit = ini_cache.find(key);
-    if (cit != ini_cache.end()) {
-        if (cit->second.in_lru) ini_lru.splice(ini_lru.begin(), ini_lru, cit->second.lru_it);
-    } else {
-        while (ini_cache.size() >= INI_CACHE_MAX && !ini_lru.empty()) {
-            ini_cache.erase(ini_lru.back());
-            ini_lru.pop_back();
+    static const auto empty = [] {
+        auto p = std::make_shared<ini_file>();
+        p->indexed = true;
+        return std::shared_ptr<const ini_file>(std::move(p));
+    }();
+    return empty;
+}
+static bool ini_fresh(const ini_file &f, const struct stat &st)
+{
+    return f.exists && f.size == st.st_size && f.mtime == st.st_mtim.tv_sec &&
+           f.mtime_ns == st.st_mtim.tv_nsec && f.ino == st.st_ino;
+}
+static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
+{
+    uint64_t now = ini_tick.fetch_add(1, std::memory_order_relaxed);
+    {
+        tt::ScopedRdLock rd(ini_rwlock);
+        auto it = ini_cache.find(key);
+        if (it != ini_cache.end()) {
+            it->second->last_use.store(now, std::memory_order_relaxed);
+            return it->second;
         }
-        auto [ins, ok] = ini_cache.emplace(key, ini_file{});
-        (void)ok;
-        ini_lru.push_front(key);
-        ins->second.lru_it = ini_lru.begin();
-        ins->second.in_lru = true;
-        cit = ins;
     }
-    ini_file &f = cit->second;
-    if (f.exists && f.size == st.st_size && f.mtime == st.st_mtim.tv_sec && f.mtime_ns == st.st_mtim.tv_nsec && f.ino == st.st_ino) return f;
-    std::string data((size_t)st.st_size, '\0');
-    size_t got = 0;
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD n = 0;
-        k32<sfp_t>("SetFilePointer")(h, 0, nullptr, 0 /* FILE_BEGIN */);
-        if (!data.empty() && k32<rf_t>("ReadFile")(h, &data[0], (DWORD)data.size(), &n, nullptr)) got = n;
-    } else if (FILE *fp = fopen(key.c_str(), "rbe")) {
-        got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
-        fclose(fp);
+    tt::ScopedWrLock wr(ini_rwlock);
+    auto it = ini_cache.find(key);
+    if (it != ini_cache.end()) {
+        it->second->last_use.store(now, std::memory_order_relaxed);
+        return it->second;
     }
-    data.resize(got);
+    if (ini_cache.size() >= INI_CACHE_MAX) {
+        auto victim = ini_cache.begin();
+        uint64_t oldest = victim->second->last_use.load(std::memory_order_relaxed);
+        for (auto i = std::next(victim); i != ini_cache.end(); ++i) {
+            uint64_t u = i->second->last_use.load(std::memory_order_relaxed);
+            if (u < oldest) { oldest = u; victim = i; }
+        }
+        ini_cache.erase(victim);
+    }
+    auto e = std::make_shared<IniEntry>();
+    e->last_use.store(now, std::memory_order_relaxed);
+    ini_cache.emplace(key, e);
+    return e;
+}
+static void flush_ini_cache(const ws *file)
+{
+    if (!file) {
+        tt::ScopedWrLock wr(ini_rwlock);
+        for (auto &kv : ini_cache) kv.second->snap.reset();
+        ini_cache.clear();
+        return;
+    }
+    ws full = win_path(*file);
+    std::string ck = cache_key(full);
+    if (ck.empty()) return;
+    tt::ScopedWrLock wr(ini_rwlock);
+    auto it = ini_cache.find(ck);
+    if (it != ini_cache.end()) {
+        it->second->snap.reset();
+        ini_cache.erase(it);
+    }
+}
+static void parse_file_data(ini_file &f, const std::string &data, const struct stat &st)
+{
     ws text;
     f.encoding = ENC_ANSI;
     if (data.size() >= 2 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xFE) {
@@ -318,7 +358,7 @@ static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
     }
     if (f.encoding == ENC_UTF16 || f.encoding == ENC_UTF16BE) parse(f, text);
     f.exists = true; f.size = st.st_size; f.mtime = st.st_mtim.tv_sec; f.mtime_ns = st.st_mtim.tv_nsec; f.ino = st.st_ino;
-    return f;
+    ensure_index(f);
 }
 static bool save(HANDLE h, ini_file &f)
 {
@@ -373,13 +413,12 @@ static void ensure_index(ini_file &f)
     f.indexed = true;
 }
 /* index range [begin, end) of a section's lines after its header; begin = -1 if missing */
-static const ini_sec_index *find_section(ini_file &f, const ws &sec)
+static const ini_sec_index *find_section(const ini_file &f, const ws &sec)
 {
-    ensure_index(f);
     auto it = f.sec_map.find(upcase_ws(sec));
     return it != f.sec_map.end() ? &it->second : nullptr;
 }
-static void section_range(ini_file &f, const ws &sec, int *begin, int *end)
+static void section_range(const ini_file &f, const ws &sec, int *begin, int *end)
 {
     if (const ini_sec_index *si = find_section(f, sec)) { *begin = si->begin; *end = si->end; }
     else { *begin = *end = -1; }
@@ -398,29 +437,89 @@ static ws unquote(const ws &v)
 }
 
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
-static ini_file empty_ini;
 /* the file for reading: missing, not a file or not readable now (another open denies reading, delete
- * pending) is an empty file */
-static ini_file &load_read(const ws &file)
+ * pending) is an empty snapshot. Fresh hits run under ScopedRdLock; misses serialize per file off ini_rwlock. */
+static std::shared_ptr<const ini_file> load_read(const ws &file)
 {
     ws full = win_path(file);
+    if (full.size() == 11 && ieq(full, u"C:\\windows\\")) return empty_ini_snap();
     std::string key = cache_key(full);
     struct stat st;
-    empty_ini = ini_file();
-    if (full.size() == 11 && ieq(full, u"C:\\windows\\")) return empty_ini;
-    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode)) return empty_ini;
-    if (tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 7 /* FILE_SHARE_READ | WRITE | DELETE */)) return empty_ini;
-    return load(key, st, INVALID_HANDLE_VALUE);
+    if (key.empty() || stat(key.c_str(), &st) || !S_ISREG(st.st_mode)) return empty_ini_snap();
+    if (tt_share_check(st.st_dev, st.st_ino, 1 /* FILE_READ_DATA */, 7 /* FILE_SHARE_READ | WRITE | DELETE */)) return empty_ini_snap();
+    std::shared_ptr<IniEntry> entry;
+    std::shared_ptr<const ini_file> snap;
+    {
+        tt::ScopedRdLock rd(ini_rwlock);
+        auto it = ini_cache.find(key);
+        if (it != ini_cache.end()) {
+            entry = it->second;
+            snap = entry->snap;
+        }
+    }
+    if (entry) {
+        entry->last_use.store(ini_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        if (snap && ini_fresh(*snap, st)) return snap;
+    } else {
+        entry = get_or_create_entry(key);
+    }
+    tt::ScopedLock io(entry->io_mu);
+    {
+        tt::ScopedRdLock rd(ini_rwlock);
+        snap = entry->snap;
+    }
+    if (snap && ini_fresh(*snap, st)) return snap;
+    FILE *fp = fopen(key.c_str(), "rbe");
+    if (!fp) return empty_ini_snap();
+    struct stat st2;
+    if (fstat(fileno(fp), &st2) || !S_ISREG(st2.st_mode)) { fclose(fp); return empty_ini_snap(); }
+    std::string data(st2.st_size > 0 ? (size_t)st2.st_size : 0, '\0');
+    size_t got = data.empty() ? 0 : fread(&data[0], 1, data.size(), fp);
+    fclose(fp);
+    data.resize(got);
+    auto nf = std::make_shared<ini_file>();
+    parse_file_data(*nf, data, st2);
+    {
+        tt::ScopedWrLock wr(ini_rwlock);
+        entry->snap = nf;
+        entry->last_use.store(ini_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    return nf;
 }
-/* the file for writing, opened (created) through kernel32; NULL with the error set */
-static ini_file *load_write(const ws &file, ini_handle &fh)
+/* opens the file for writing under entry->io_mu and loads a mutable working copy */
+static bool load_write_work(const ws &full, const std::string &key, const std::shared_ptr<IniEntry> &entry, ini_handle &fh, ini_file &work)
 {
-    ws full = win_path(file);
-    if (!open_ini(full, true, fh)) return nullptr;
-    std::string key = cache_key(full);
+    if (!open_ini(full, true, fh)) return false;
     struct stat st;
-    if (key.empty() || stat(key.c_str(), &st)) { empty_ini = ini_file(); return &empty_ini; }
-    return &load(key, st, fh.h);
+    if (key.empty() || stat(key.c_str(), &st)) { work = ini_file(); work.indexed = true; return true; }
+    if (entry) {
+        std::shared_ptr<const ini_file> snap;
+        {
+            tt::ScopedRdLock rd(ini_rwlock);
+            snap = entry->snap;
+        }
+        if (snap && ini_fresh(*snap, st)) {
+            work = *snap;
+            return true;
+        }
+    }
+    std::string data(st.st_size > 0 ? (size_t)st.st_size : 0, '\0');
+    size_t got = 0;
+    DWORD n = 0;
+    k32<sfp_t>("SetFilePointer")(fh.h, 0, nullptr, 0 /* FILE_BEGIN */);
+    if (!data.empty() && k32<rf_t>("ReadFile")(fh.h, &data[0], (DWORD)data.size(), &n, nullptr)) got = n;
+    data.resize(got);
+    parse_file_data(work, data, st);
+    return true;
+}
+static bool save_and_invalidate(HANDLE h, ini_file &f, const std::shared_ptr<IniEntry> &entry)
+{
+    bool ok = save(h, f);
+    if (entry) {
+        tt::ScopedWrLock wr(ini_rwlock);
+        entry->snap.reset();
+    }
+    return ok;
 }
 
 /* the lists (NUL-separated, double NUL at the end) with Windows' truncation: a list that does not fit,
@@ -632,8 +731,8 @@ void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_on
             }
         }
     } else {
-        tt::ScopedLock l(ini_lock);
-        ini_file &f = load_read(file);
+        auto fp = load_read(file);
+        const ini_file &f = *fp;
         int b, e; section_range(f, sec, &b, &e);
         if (b >= 0) for (int i = b; i < e; i++)
             if (f.lines[i].kind == 2 && (!keys_only || f.lines[i].has_eq) && !has_seen(f.lines[i].name))
@@ -659,9 +758,8 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
             std::vector<ws> msubs; reg_enum_subkeys(mk.h, msubs);
             for (auto &sn : msubs) add_uniq(sn);
             {
-                tt::ScopedLock l(ini_lock);
-                ini_file &f = load_read(file);
-                for (auto &ln : f.lines) if (ln.kind == 1) add_uniq(ln.name);
+                auto fp = load_read(file);
+                for (auto &ln : fp->lines) if (ln.kind == 1) add_uniq(ln.name);
             }
             return copy_names(names, out, size);
         }
@@ -702,8 +800,8 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
             }
         }
     }
-    tt::ScopedLock l(ini_lock);
-    ini_file &f = load_read(file);
+    auto fp = load_read(file);
+    const ini_file &f = *fp;
     if (!sec) {
         std::vector<ws> names;
         for (auto &ln : f.lines) if (ln.kind == 1) names.push_back(ln.name);
@@ -729,12 +827,13 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
     tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return copy_value(d, out, size);
 }
-static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &file)
+static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &file, bool file_given = true)
 {
     /* NULL section: all three NULL is the documented cache flush (TRUE for IniFileMapping, FALSE otherwise);
      * with a key or value it is ERROR_FILE_NOT_FOUND and the file is not created */
     if (!sec) {
         if (key || val) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        flush_ini_cache(file_given ? &file : nullptr);
         RegKey mk;
         return open_ini_map(file, mk) ? TRUE : FALSE;
     }
@@ -766,7 +865,6 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
                 }
                 if (has_def) return TRUE;
                 /* fall through to also delete unmapped keys in the .ini file if present */
-                tt::ScopedLock l(ini_lock);
                 ws full = win_path(file); std::string ck = cache_key(full); struct stat st;
                 if (ck.empty() || stat(ck.c_str(), &st)) return TRUE;
             } else {
@@ -778,17 +876,20 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
             }
         }
     }
-    tt::ScopedLock l(ini_lock);
+    ws full = win_path(file);
+    std::string ck = cache_key(full);
+    auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
+    static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
     ini_handle fh;
-    ini_file *fp = load_write(file, fh);   /* the file exists from here on, as on Windows, even if nothing changes */
-    if (!fp) return FALSE;
-    ini_file &f = *fp;
+    ini_file f;
+    if (!load_write_work(full, ck, entry, fh, f)) return FALSE;   /* the file exists from here on, as on Windows, even if nothing changes */
     const ini_sec_index *si = find_section(f, *sec);
     if (!key) {   /* delete the section */
         if (!si) return TRUE;
         int b = si->begin, e = si->end;
         f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-        return save(fh.h, f);
+        return save_and_invalidate(fh.h, f, entry);
     }
     if (si) {
         auto kit = si->first_key.find(upcase_ws(*key));
@@ -808,17 +909,17 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
                 ln.value = *val;
                 ln.has_eq = true;
             }
-            return save(fh.h, f);
+            return save_and_invalidate(fh.h, f, entry);
         }
         if (!val) return TRUE;
         int at = si->last_key_end;   /* after the section's last key (a comment or blank line before the next section stays there) */
         insert_lines(f, at, { ini_line{ *key + u"=" + *val, 2, *key, *val } });
-        return save(fh.h, f);
+        return save_and_invalidate(fh.h, f, entry);
     }
     if (!val) return TRUE;
     /* a new section goes at the end, directly after the last line (Windows adds no blank line) */
     insert_lines(f, (int)f.lines.size(), { ini_line{ u"[" + *sec + u"]", 1, *sec, {} }, ini_line{ *key + u"=" + *val, 2, *key, *val } });
-    return save(fh.h, f);
+    return save_and_invalidate(fh.h, f, entry);
 }
 /* the section's lines as "name=value" ("name" for a line without '='); ERROR_SUCCESS when the section
  * exists, ERROR_FILE_NOT_FOUND when not */
@@ -845,8 +946,8 @@ static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
             return copy_keys(items, out, size);
         }
     }
-    tt::ScopedLock l(ini_lock);
-    ini_file &f = load_read(file);
+    auto fp = load_read(file);
+    const ini_file &f = *fp;
     int b, e; section_range(f, sec, &b, &e);
     if (b < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
     std::vector<ws> items;
@@ -879,14 +980,17 @@ static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
             return TRUE;
         }
     }
-    tt::ScopedLock l(ini_lock);
+    ws full = win_path(file);
+    std::string ck = cache_key(full);
+    auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
+    static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
     ini_handle fh;
-    ini_file *fp = load_write(file, fh);
-    if (!fp) return FALSE;
-    ini_file &f = *fp;
+    ini_file f;
+    if (!load_write_work(full, ck, entry, fh, f)) return FALSE;
     int b, e; section_range(f, sec, &b, &e);
     if (b >= 0) f.lines.erase(f.lines.begin() + (b - 1), f.lines.begin() + e);
-    if (!list) return b >= 0 ? save(fh.h, f) : TRUE;
+    if (!list) return b >= 0 ? save_and_invalidate(fh.h, f, entry) : TRUE;
     int at = b >= 0 ? b - 1 : (int)f.lines.size();   /* in place, or at the end without a blank line */
     std::vector<ini_line> add{ ini_line{ u"[" + sec + u"]", 1, sec, {} } };
     for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) {
@@ -897,7 +1001,7 @@ static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
         add.push_back(ln);
     }
     insert_lines(f, at, add);
-    return save(fh.h, f);
+    return save_and_invalidate(fh.h, f, entry);
 }
 static UINT to_int(const ws &v, int def, bool found)
 {
@@ -952,7 +1056,7 @@ static WINAPI BOOL tt_WritePrivateProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWS
     if (!safe_from_w(sec, s) || !safe_from_w(key, k) || !safe_from_w(val, v) || !safe_from_w(file, f)) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? f : ws(u"win.ini"));
+    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? f : ws(u"win.ini"), file != nullptr);
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionW(LPCWSTR sec, LPWSTR buf, DWORD size, LPCWSTR file)
 {
@@ -964,7 +1068,13 @@ static WINAPI DWORD tt_GetPrivateProfileSectionW(LPCWSTR sec, LPWSTR buf, DWORD 
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionW(LPCWSTR sec, LPCWSTR list, LPCWSTR file)
 {
-    if (!sec) { if (list) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }   /* both NULL: the cache flush, FALSE */
+    if (!sec) {
+        if (list) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        ws f;
+        if (file && safe_from_w(file, f)) flush_ini_cache(&f);
+        else if (!file) flush_ini_cache(nullptr);
+        return FALSE;   /* both NULL: the cache flush, FALSE */
+    }
     ws s, f;
     std::vector<WCHAR> lcopy;
     if (!safe_from_w(sec, s) || !safe_from_w(file, f) || !safe_list_w(list, lcopy)) {
@@ -1091,7 +1201,7 @@ static WINAPI BOOL tt_WritePrivateProfileStringA(LPCSTR sec, LPCSTR key, LPCSTR 
     if (!safe_from_a(sec, s) || !safe_from_a(key, k) || !safe_from_a(val, v) || !safe_from_a(file, f)) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? f : ws(u"win.ini"));
+    return write_string(sec ? &s : nullptr, key ? &k : nullptr, val ? &v : nullptr, file ? f : ws(u"win.ini"), file != nullptr);
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionA(LPCSTR sec, LPSTR buf, DWORD size, LPCSTR file)
 {
@@ -1103,7 +1213,13 @@ static WINAPI DWORD tt_GetPrivateProfileSectionA(LPCSTR sec, LPSTR buf, DWORD si
 }
 static WINAPI BOOL tt_WritePrivateProfileSectionA(LPCSTR sec, LPCSTR list, LPCSTR file)
 {
-    if (!sec) { if (list) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!sec) {
+        if (list) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        ws f;
+        if (file && safe_from_a(file, f)) flush_ini_cache(&f);
+        else if (!file) flush_ini_cache(nullptr);
+        return FALSE;
+    }
     ws s, f, w;
     if (!safe_from_a(sec, s) || !safe_from_a(file, f) || !safe_list_a(list, w)) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;

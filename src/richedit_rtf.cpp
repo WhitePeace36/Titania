@@ -15,36 +15,49 @@
  */
 #include "richedit.h"
 #include "fingerprint.h"
+#include "util/ascii.h"
 #include <iconv.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <ctype.h>
+#include <deque>
+#include <string_view>
 #include <unordered_map>
 
 namespace tt_re {
 
+static inline bool ascii_isalpha(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+static inline bool ascii_isdigit(unsigned char c) { return c >= '0' && c <= '9'; }
+static inline bool ascii_isalnum(unsigned char c) { return ascii_isalpha(c) || ascii_isdigit(c); }
+static inline bool ascii_isxdigit(unsigned char c) { return ascii_isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
 /* ------------------------------------------------------------------ interned strings */
 
 static pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<std::u16string> *intern_tab;
-static std::unordered_map<std::u16string, uint16_t> *intern_idx;
+static std::deque<std::u16string> *intern_tab;
+static std::unordered_map<std::u16string_view, uint16_t> *intern_idx;
+static size_t intern_bytes;
+static constexpr size_t kInternMaxEntries = 16384;
+static constexpr size_t kInternMaxStrLen = 4096;
+static constexpr size_t kInternMaxBytes = 4u << 20;
 
 uint16_t intern(const std::u16string &s)
 {
-    if (s.empty()) return 0;
+    if (s.empty() || s.size() > kInternMaxStrLen) return 0;
     tt::ScopedLock l(intern_lock);
     if (!intern_tab) {
-        intern_tab = new std::vector<std::u16string>();
+        intern_tab = new std::deque<std::u16string>();
         intern_tab->push_back(u"");
-        intern_idx = new std::unordered_map<std::u16string, uint16_t>();
+        intern_idx = new std::unordered_map<std::u16string_view, uint16_t>();
     }
-    auto it = intern_idx->find(s);
+    auto it = intern_idx->find(std::u16string_view(s));
     if (it != intern_idx->end()) return it->second;
-    if (intern_tab->size() >= 0xFFFF) return 0;
+    size_t add_bytes = s.size() * sizeof(char16_t);
+    if (intern_tab->size() >= kInternMaxEntries || intern_bytes + add_bytes > kInternMaxBytes) return 0;
     uint16_t id = (uint16_t)intern_tab->size();
     intern_tab->push_back(s);
-    intern_idx->emplace(intern_tab->back(), id);
+    intern_bytes += add_bytes;
+    intern_idx->emplace(std::u16string_view(intern_tab->back()), id);
     return id;
 }
 std::u16string interned(uint16_t i)
@@ -86,10 +99,15 @@ static bool utf8_valid(const char *s, size_t n)
     size_t i = 0;
     while (i < n) {
         unsigned char c = (unsigned char)s[i];
-        int k = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
-        if (k < 0 || (k == 1 && c < 0xC2) || i + (size_t)k >= n + (k ? 0 : 1)) return false;
-        for (int j = 1; j <= k; j++) if (((unsigned char)s[i + (size_t)j] & 0xC0) != 0x80) return false;
-        i += (size_t)k + 1;
+        if (c < 0x80) { i++; continue; }
+        size_t len = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        if (!len || i + len > n) return false;
+        for (size_t j = 1; j < len; j++) if (((unsigned char)s[i + j] & 0xC0) != 0x80) return false;
+        unsigned char c1 = (unsigned char)s[i + 1];
+        if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0) ||
+            (c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90))
+            return false;
+        i += len;
     }
     return true;
 }
@@ -636,19 +654,19 @@ struct reader {
                 if (n == '\'') {   /* \'hh */
                     p++;
                     int v = 0, k = 0;
-                    while (k < 2 && p < end && isxdigit((unsigned char)*p)) { char x = *p++; v = v * 16 + (x <= '9' ? x - '0' : (x | 0x20) - 'a' + 10); k++; }
+                    while (k < 2 && p < end && ascii_isxdigit((unsigned char)*p)) { char x = *p++; v = v * 16 + (x <= '9' ? x - '0' : (x | 0x20) - 'a' + 10); k++; }
                     if (skip > 0) { skip--; continue; }
                     if (st.dest == D_PN || st.dest == D_COLORTBL) continue;
                     byte((unsigned char)v);
                     continue;
                 }
-                if (!isalpha(n)) {   /* control symbol */
+                if (!ascii_isalpha(n)) {   /* control symbol */
                     p++;
                     if (n == '\\' || n == '{' || n == '}') { if (skip > 0) { skip--; continue; } byte(n); continue; }
                     if (n == '*') {   /* an ignorable destination: skipped unless known */
                         if (p < end && *p == '\\') {
                             const char *q = p + 1; char word[32]; int k = 0;
-                            while (q < end && isalpha((unsigned char)*q) && k < 31) word[k++] = *q++;
+                            while (q < end && ascii_isalpha((unsigned char)*q) && k < 31) word[k++] = *q++;
                             word[k] = 0;
                             if (strcmp(word, "fldinst") && strcmp(word, "pn") && strcmp(word, "shppict") && strcmp(word, "listtext") && strcmp(word, "pntext") &&
                                 strcmp(word, "result"))
@@ -662,11 +680,11 @@ struct reader {
                     continue;
                 }
                 char word[33]; int k = 0;
-                while (p < end && isalpha((unsigned char)*p)) { if (k < 32) word[k++] = *p; p++; }
+                while (p < end && ascii_isalpha((unsigned char)*p)) { if (k < 32) word[k++] = *p; p++; }
                 word[k] = 0;
                 bool neg = false, has = false; long v = 0;
-                if (p < end && *p == '-' && p + 1 < end && isdigit((unsigned char)p[1])) { neg = true; p++; }
-                while (p < end && isdigit((unsigned char)*p)) { has = true; if (v < 100000000) v = v * 10 + (*p - '0'); p++; }
+                if (p < end && *p == '-' && p + 1 < end && ascii_isdigit((unsigned char)p[1])) { neg = true; p++; }
+                while (p < end && ascii_isdigit((unsigned char)*p)) { has = true; if (v < 100000000) v = v * 10 + (*p - '0'); p++; }
                 if (p < end && *p == ' ') p++;
                 if (neg) v = -v;
                 control(word, has, (int)v);
@@ -721,7 +739,7 @@ namespace {
 void put_text(std::string &o, char16_t c, bool &need_space)
 {
     auto word = [&](const char *w) { o += w; need_space = true; };
-    if (need_space && (c == ' ' || (c < 0x80 && isalnum(c)) || c == '-')) o += ' ';
+    if (need_space && (c == ' ' || (c < 0x80 && ascii_isalnum((unsigned char)c)) || c == '-')) o += ' ';
     need_space = false;
     switch (c) {
     case u'\\': o += "\\\\"; return;
