@@ -1157,17 +1157,20 @@ public:
     bool nested = false;
     bool as_writer = false;
     std::u16string location = u"/";
-    QueryReader()
+    QueryReader() = default;
+    void publish()
     {
         tt::ScopedLock l(wic_qr_live_lock);
         live_wic_qrs.insert(static_cast<IWICMetadataQueryReader_ *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(wic_qr_live_lock);
+        live_wic_qrs.erase(static_cast<IWICMetadataQueryReader_ *>(this));
+    }
     ~QueryReader()
     {
-        {
-            tt::ScopedLock l(wic_qr_live_lock);
-            live_wic_qrs.erase(static_cast<IWICMetadataQueryReader_ *>(this));
-        }
+        unreg();
         if (block_reader) block_reader->Release();
         for (auto *b : blocks) b->Release();
     }
@@ -1184,7 +1187,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     static QueryReader *acquire_own(IWICMetadataQueryReader_ *r)
@@ -1208,6 +1211,7 @@ public:
         if (!q) return nullptr;
         r->GetMetadataFormat(&q->container);
         r->AddRef(); q->blocks.push_back(r); q->nested = true; q->location = loc;
+        q->publish();
         return q;
     }
     std::vector<IWICMetadataReader_ *> snapshot_root_blocks() const
@@ -1493,17 +1497,20 @@ public:
     IWICMetadataReader_ *nested_reader = nullptr;
     std::u16string location = u"/";
     std::vector<std::pair<std::u16string, PROPVARIANT>> items;
-    QueryWriter()
+    QueryWriter() = default;
+    void publish()
     {
         tt::ScopedLock l(wic_qw_live_lock);
         live_wic_qws.insert(static_cast<IWICMetadataQueryReader_ *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(wic_qw_live_lock);
+        live_wic_qws.erase(static_cast<IWICMetadataQueryReader_ *>(this));
+    }
     ~QueryWriter()
     {
-        {
-            tt::ScopedLock l(wic_qw_live_lock);
-            live_wic_qws.erase(static_cast<IWICMetadataQueryReader_ *>(this));
-        }
+        unreg();
         if (block_writer) block_writer->Release();
         if (nested_reader) nested_reader->Release();
         for (auto &i : items) wic_pv_clear(&i.second);
@@ -1521,7 +1528,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     static QueryWriter *acquire_own(IWICMetadataQueryReader_ *r)
@@ -1540,6 +1547,7 @@ public:
         r->AddRef();
         q->nested_reader = r;
         q->location = loc;
+        q->publish();
         return q;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
@@ -1563,6 +1571,7 @@ public:
                 qr->container = c;
                 block_writer->AddRef();
                 qr->block_reader = block_writer;
+                qr->publish();
             } else {
                 qr = QueryReader::make_nested(nested_reader, location);
                 if (!qr) return E_OUTOFMEMORY;
@@ -1842,6 +1851,7 @@ IWICMetadataQueryReader_ *wic_query_reader(const GUID &container, std::vector<IW
 {
     QueryReader *q = new QueryReader();
     q->container = container; q->blocks = std::move(blocks);
+    q->publish();
     return q;
 }
 IWICMetadataBlockReader_ *wic_block_reader(tt::IUnknown *owner, const GUID &container, std::vector<IWICMetadataReader_ *> blocks)
@@ -1850,7 +1860,7 @@ IWICMetadataBlockReader_ *wic_block_reader(tt::IUnknown *owner, const GUID &cont
     owner->AddRef(); b->owner = owner; b->container = container; b->blocks = std::move(blocks);
     return b;
 }
-IWICMetadataQueryWriter_ *wic_query_writer(const GUID &container) { QueryWriter *w = new QueryWriter(); w->container = container; return w; }
+IWICMetadataQueryWriter_ *wic_query_writer(const GUID &container) { QueryWriter *w = new QueryWriter(); w->container = container; w->publish(); return w; }
 bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<std::u16string, PROPVARIANT>> &out)
 {
     out.clear();
@@ -2531,6 +2541,7 @@ HRESULT wic_query_reader_from_block_reader(IWICMetadataBlockReader_ *br, IWICMet
     q->container = container;
     br->AddRef();
     q->block_reader = br;
+    q->publish();
     *out = q;
     return S_OK;
 }
@@ -2546,6 +2557,7 @@ HRESULT wic_query_writer_from_block_writer(IWICMetadataBlockWriter_ *bw, IWICMet
     q->container = container;
     bw->AddRef();
     q->block_writer = bw;
+    q->publish();
     *out = q;
     return S_OK;
 }

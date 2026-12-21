@@ -650,13 +650,15 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
         live_flbs[static_cast<IFillLockBytes_ *>(this)] = this;
         live_flbs[static_cast<ILockBytes *>(this)] = this;
     }
+    void unreg()
+    {
+        tt::ScopedLock lk(flb_live_lock);
+        live_flbs.erase(static_cast<IFillLockBytes_ *>(this));
+        live_flbs.erase(static_cast<ILockBytes *>(this));
+    }
     ~FillLockBytes()
     {
-        {
-            tt::ScopedLock lk(flb_live_lock);
-            live_flbs.erase(static_cast<IFillLockBytes_ *>(this));
-            live_flbs.erase(static_cast<ILockBytes *>(this));
-        }
+        unreg();
         lb->Release();
         pthread_mutex_destroy(&append_lock);
         pthread_mutex_destroy(&lock);
@@ -686,7 +688,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     /* The array is a program's object and may call back into this one from WriteAt: it is written without the

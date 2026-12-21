@@ -508,12 +508,14 @@ public:
         tt::ScopedLock l(nvs_live_lock);
         live_nvs.insert(static_cast<ISWbemNamedValueSet *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(nvs_live_lock);
+        live_nvs.erase(static_cast<ISWbemNamedValueSet *>(this));
+    }
     ~SWbemNamedValueSet()
     {
-        {
-            tt::ScopedLock l(nvs_live_lock);
-            live_nvs.erase(static_cast<ISWbemNamedValueSet *>(this));
-        }
+        unreg();
         if (ctx_) ctx_->Release();
     }
     bool try_addref()
@@ -529,7 +531,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     IWbemContext *context() const { return ctx_; }
@@ -1161,12 +1163,14 @@ public:
         tt::ScopedLock l(swbem_obj_live_lock);
         live_swbem_objs.insert(static_cast<ISWbemObject *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(swbem_obj_live_lock);
+        live_swbem_objs.erase(static_cast<ISWbemObject *>(this));
+    }
     ~SWbemObject()
     {
-        {
-            tt::ScopedLock l(swbem_obj_live_lock);
-            live_swbem_objs.erase(static_cast<ISWbemObject *>(this));
-        }
+        unreg();
         obj_->Release();
         pthread_mutex_destroy(&dyn_lock_);
     }
@@ -1183,7 +1187,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     static SWbemObject *acquire_own(const void *p)

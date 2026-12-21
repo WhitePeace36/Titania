@@ -1782,7 +1782,8 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
             bool last = false;
             {
                 tt::ScopedLock l(prox_lock);
-                if (__atomic_load_n(&m->refs, __ATOMIC_ACQUIRE) == 1) {
+                LONG expected = 1;
+                if (__atomic_compare_exchange_n(&m->refs, &expected, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     last = true;
                     auto it = proxies.find(ProxyKey{ m->pid, m->oid, m->apt });
                     if (it != proxies.end() && it->second == m) proxies.erase(it);

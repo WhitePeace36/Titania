@@ -568,6 +568,10 @@ static void test_rtworkq(void)
         check(rc_before == rc_after, "RtwqEndRegisterWorkQueueWithMMCSS preserves real_op refcount");
         r2->lpVtbl->Release(r2);
 
+        /* Bad unwritable taskid pointer returns E_POINTER cleanly */
+        hr = pEndReg(cb.got_res, (DWORD *)(uintptr_t)0xdead0000u);
+        check(hr == E_POINTER, "RtwqEndRegisterWorkQueueWithMMCSS rejects unmapped taskid with E_POINTER");
+
         /* Legitimate EndRegister succeeds */
         hr = pEndReg(cb.got_res, &tid);
         check(hr == S_OK && tid != 0, "RtwqEndRegisterWorkQueueWithMMCSS real succeeds");
@@ -575,7 +579,6 @@ static void test_rtworkq(void)
         IUnknown_Release(real_op);
         cb.got_res->lpVtbl->Release(cb.got_res);
     }
-    CloseHandle(cb.ev);
 
     /* Hostile app-allocated IMFAsyncResult with invalid/unmapped pCallback pointer */
     HostileAsyncResult bad_ar;
@@ -584,6 +587,19 @@ static void test_rtworkq(void)
     bad_ar.bad_pCallback = (void *)(uintptr_t)0xdead0000u;
     hr = pInvoke((IMFAsyncResult_t *)&bad_ar);
     check(hr == E_INVALIDARG, "RtwqInvokeCallback rejects hostile RTWQASYNCRESULT with unmapped pCallback");
+
+    /* Hostile readable RTWQASYNCRESULT with valid pCallback but NULL / unmapped lpVtbl */
+    bad_ar.lpVtbl = NULL;
+    bad_ar.bad_pCallback = &cb;
+    hr = pInvoke((IMFAsyncResult_t *)&bad_ar);
+    check(hr == E_INVALIDARG, "RtwqInvokeCallback rejects RTWQASYNCRESULT with NULL lpVtbl and valid pCallback");
+
+    bad_ar.lpVtbl = (const IMFAsyncResultVtbl_t *)(uintptr_t)0xdead0000u;
+    bad_ar.bad_pCallback = &cb;
+    hr = pInvoke((IMFAsyncResult_t *)&bad_ar);
+    check(hr == E_INVALIDARG, "RtwqInvokeCallback rejects RTWQASYNCRESULT with unmapped lpVtbl and valid pCallback");
+
+    CloseHandle(cb.ev);
 
     check(pStop() == S_OK, "RtwqShutdown ok");
 }

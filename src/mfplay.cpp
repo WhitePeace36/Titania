@@ -808,11 +808,16 @@ public:
         }
         return false;
     }
+    void unreg()
+    {
+        tt::ScopedLock l(media_item_live_lock);
+        live_media_items.erase(static_cast<IMFPMediaItem_ *>(this));
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -2544,10 +2549,6 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
                      IMFPresentationDescriptor_ *pd, DWORD_PTR user_data)
     : player_(p), user_data_(user_data)
 {
-    {
-        tt::ScopedLock l(media_item_live_lock);
-        live_media_items.insert(static_cast<IMFPMediaItem_ *>(this));
-    }
     player_->ref();
     if (url) { url_.assign((const char16_t *)url); has_url_ = true; }
     ComRef<tt::IUnknown>::retain(orig_obj, orig_obj_);
@@ -2594,14 +2595,13 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
             sd->Release();
         }
     }
+    tt::ScopedLock l(media_item_live_lock);
+    live_media_items.insert(static_cast<IMFPMediaItem_ *>(this));
 }
 
 MediaItem::~MediaItem()
 {
-    {
-        tt::ScopedLock l(media_item_live_lock);
-        live_media_items.erase(static_cast<IMFPMediaItem_ *>(this));
-    }
+    unreg();
     stream_sinks_.clear();
     metadata_.reset();
     pd_.reset();

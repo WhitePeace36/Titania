@@ -40,12 +40,14 @@ struct HGlobalLockBytes final : ILockBytes_ {
         tt::ScopedLock l(live_lock);
         live_set.insert(static_cast<ILockBytes_ *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(live_lock);
+        live_set.erase(static_cast<ILockBytes_ *>(this));
+    }
     ~HGlobalLockBytes()
     {
-        {
-            tt::ScopedLock l(live_lock);
-            live_set.erase(static_cast<ILockBytes_ *>(this));
-        }
+        unreg();
         if (del) tt_global_free(hg);
         pthread_mutex_destroy(&lock);
     }
@@ -71,7 +73,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     /* the size change; the caller holds lock */

@@ -9490,12 +9490,14 @@ public:
         tt::ScopedLock l(ddas_live_lock);
         live_ddas.insert(static_cast<IMediaSample_ *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(ddas_live_lock);
+        live_ddas.erase(static_cast<IMediaSample_ *>(this));
+    }
     ~DDAllocatorSample()
     {
-        {
-            tt::ScopedLock l(ddas_live_lock);
-            live_ddas.erase(static_cast<IMediaSample_ *>(this));
-        }
+        unreg();
         ds::mt_free(&mt_);
         if (ds_) {
             if (ds_->surf_ && ptr_) ds_->surf_->Unlock(ptr_);
@@ -9541,7 +9543,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     void mark_received()

@@ -559,29 +559,39 @@ struct PartSlot { tt::IUnknown *unk; LONG *refs; PartRef *part; };
 pthread_mutex_t part_live_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const void *, PartSlot> live_parts;
 
+template <class T, class... Args>
+T *make_part(Args &&...args)
+{
+    T *x = new (std::nothrow) T(std::forward<Args>(args)...);
+    if (x) x->publish();
+    return x;
+}
+
 /* an object over a part of the tree, with typed accessors for its leaves */
 template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     LONG own_refs_ = 1;
     PartRef p;
-    Part(Node *root, const std::string &pre)
+    Part(Node *root, const std::string &pre) { p.root = root; p.pre = pre; node_ref(root); }
+    void publish()
     {
-        p.root = root; p.pre = pre; node_ref(root);
         tt::ScopedLock l(part_live_lock);
         live_parts[static_cast<tt::IUnknown *>(this)] = { static_cast<tt::IUnknown *>(this), &own_refs_, &p };
     }
+    void unreg()
+    {
+        tt::ScopedLock l(part_live_lock);
+        live_parts.erase(static_cast<tt::IUnknown *>(this));
+    }
     ~Part()
     {
-        {
-            tt::ScopedLock l(part_live_lock);
-            live_parts.erase(static_cast<tt::IUnknown *>(this));
-        }
+        unreg();
         node_unref(p.root);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Self *>(this);
+        if (!r) { unreg(); delete static_cast<Self *>(this); }
         return (ULONG)r;
     }
     HRESULT part_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
@@ -950,13 +960,13 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     }
     HRESULT WINAPI get_Hidden(VARIANT_BOOL *v) override { return gb("Hidden", false, v); }
     HRESULT WINAPI put_Hidden(VARIANT_BOOL v) override { return pb("Hidden", v); }
-    HRESULT WINAPI get_IdleSettings(IIdleSettings_ **out) override { if (!out) return E_POINTER; auto *s = new (std::nothrow) IdleSettings(p.root, "Settings/IdleSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_IdleSettings(IIdleSettings_ **out) override { if (!out) return E_POINTER; auto *s = make_part<IdleSettings>(p.root, "Settings/IdleSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
     HRESULT WINAPI put_IdleSettings(IIdleSettings_ *s) override { return copy_part(s, p.root, "Settings/IdleSettings"); }
     HRESULT WINAPI get_RunOnlyIfIdle(VARIANT_BOOL *v) override { return gb("RunOnlyIfIdle", false, v); }
     HRESULT WINAPI put_RunOnlyIfIdle(VARIANT_BOOL v) override { return pb("RunOnlyIfIdle", v); }
     HRESULT WINAPI get_WakeToRun(VARIANT_BOOL *v) override { return gb("WakeToRun", false, v); }
     HRESULT WINAPI put_WakeToRun(VARIANT_BOOL v) override { return pb("WakeToRun", v); }
-    HRESULT WINAPI get_NetworkSettings(INetworkSettings_ **out) override { if (!out) return E_POINTER; auto *s = new (std::nothrow) NetworkSettings(p.root, "Settings/NetworkSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_NetworkSettings(INetworkSettings_ **out) override { if (!out) return E_POINTER; auto *s = make_part<NetworkSettings>(p.root, "Settings/NetworkSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
     HRESULT WINAPI put_NetworkSettings(INetworkSettings_ *s) override { return copy_part(s, p.root, "Settings/NetworkSettings"); }
 };
 
@@ -1007,7 +1017,7 @@ template <class Self, class Base> struct TriggerT : Part<Self, Base> {
     }
     HRESULT WINAPI get_Id(BSTR *v) override { return this->gattr("id", v); }
     HRESULT WINAPI put_Id(BSTR v) override { return this->pattr("id", v); }
-    HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out) return E_POINTER; auto *r = new (std::nothrow) RepetitionPattern(this->p.root, "Repetition/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out) return E_POINTER; auto *r = make_part<RepetitionPattern>(this->p.root, "Repetition/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
     HRESULT WINAPI put_Repetition(IRepetitionPattern_ *r) override { return copy_part(r, this->p.root, "Repetition"); }
     HRESULT WINAPI get_ExecutionTimeLimit(BSTR *v) override { return this->gs("ExecutionTimeLimit", v); }
     HRESULT WINAPI put_ExecutionTimeLimit(BSTR v) override { return this->ps("ExecutionTimeLimit", v); }
@@ -1196,18 +1206,18 @@ struct RegistrationTrigger final : TriggerT<RegistrationTrigger, IRegistrationTr
 IDispatch *wrap_trigger(Node *n)
 {
     switch (trigger_type(n)) {
-    case TT_TIME: return new TimeTrigger(n);
-    case TT_DAILY: return new DailyTrigger(n);
-    case TT_WEEKLY: return new WeeklyTrigger(n);
-    case TT_MONTHLY: return new MonthlyTrigger(n);
-    case TT_MONTHLYDOW: return new MonthlyDOWTrigger(n);
-    case TT_IDLE: return new IdleTrigger(n);
-    case TT_REGISTRATION: return new RegistrationTrigger(n);
-    case TT_BOOT: return new BootTrigger(n);
-    case TT_LOGON: return new LogonTrigger(n);
-    case TT_SESSION: return new SessionTrigger(n);
-    case TT_EVENT: return new EventTrigger(n);
-    default: return new IdleTrigger(n);   /* an unknown kind: the base interface (custom triggers) */
+    case TT_TIME: return make_part<TimeTrigger>(n);
+    case TT_DAILY: return make_part<DailyTrigger>(n);
+    case TT_WEEKLY: return make_part<WeeklyTrigger>(n);
+    case TT_MONTHLY: return make_part<MonthlyTrigger>(n);
+    case TT_MONTHLYDOW: return make_part<MonthlyDOWTrigger>(n);
+    case TT_IDLE: return make_part<IdleTrigger>(n);
+    case TT_REGISTRATION: return make_part<RegistrationTrigger>(n);
+    case TT_BOOT: return make_part<BootTrigger>(n);
+    case TT_LOGON: return make_part<LogonTrigger>(n);
+    case TT_SESSION: return make_part<SessionTrigger>(n);
+    case TT_EVENT: return make_part<EventTrigger>(n);
+    default: return make_part<IdleTrigger>(n);   /* an unknown kind: the base interface (custom triggers) */
     }
 }
 
@@ -1349,9 +1359,9 @@ struct OtherAction final : ActionT<OtherAction, IAction_> {
 IDispatch *wrap_action(Node *n)
 {
     int t = action_type(n);
-    if (t == ACTION_EXEC) return new ExecAction(n);
-    if (t == ACTION_COM) return new ComHandlerAction(n);
-    return new OtherAction(n);
+    if (t == ACTION_EXEC) return make_part<ExecAction>(n);
+    if (t == ACTION_COM) return make_part<ComHandlerAction>(n);
+    return make_part<OtherAction>(n);
 }
 
 struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
@@ -1478,7 +1488,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     explicit TaskDefinition(Node *task) : Part(task, "") { node_unref(task); }   /* adopts the tree's reference */
     ~TaskDefinition() { if (triggers_) triggers_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
-    HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out) return E_POINTER; auto *r = new (std::nothrow) RegistrationInfo(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out) return E_POINTER; auto *r = make_part<RegistrationInfo>(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
     HRESULT WINAPI put_RegistrationInfo(IRegistrationInfo_ *v) override { return copy_part(v, p.root, "RegistrationInfo"); }
     HRESULT WINAPI get_Triggers(ITriggerCollection_ **out) override
     {
@@ -1486,7 +1496,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         TriggerCollection *tc = nullptr;
         {
             tt::ScopedLock l(tree_lock);
-            if (!triggers_) triggers_ = new (std::nothrow) TriggerCollection(p.root, "");
+            if (!triggers_) triggers_ = make_part<TriggerCollection>(p.root, "");
             tc = triggers_;
         }
         if (!tc) { *out = nullptr; return E_OUTOFMEMORY; }
@@ -1508,20 +1518,20 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         }
         return S_OK;
     }
-    HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!out) return E_POINTER; auto *s = new (std::nothrow) TaskSettings(p.root, "Settings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!out) return E_POINTER; auto *s = make_part<TaskSettings>(p.root, "Settings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
     HRESULT WINAPI put_Settings(ITaskSettings_ *v) override { return copy_part(v, p.root, "Settings"); }
     HRESULT WINAPI get_Data(BSTR *v) override { return gs("Data", v); }
     HRESULT WINAPI put_Data(BSTR v) override { return ps("Data", v); }
     HRESULT WINAPI get_Principal(IPrincipal_ **out) override
     {
         if (!out) return E_POINTER;
-        auto *pr = new (std::nothrow) Principal(p.root, "Principals/Principal/");
+        auto *pr = make_part<Principal>(p.root, "Principals/Principal/");
         if (!pr) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = pr;
         return S_OK;
     }
     HRESULT WINAPI put_Principal(IPrincipal_ *v) override { return copy_part(v, p.root, "Principals/Principal"); }
-    HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!out) return E_POINTER; auto *a = new (std::nothrow) ActionCollection(p.root, ""); if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
+    HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!out) return E_POINTER; auto *a = make_part<ActionCollection>(p.root, ""); if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
     HRESULT WINAPI put_Actions(IActionCollection_ *v) override
     {
         if (!v) return E_POINTER;
@@ -1732,7 +1742,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (!out) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        TaskDefinition *td = new (std::nothrow) TaskDefinition(t);
+        TaskDefinition *td = make_part<TaskDefinition>(t);
         if (!td) { node_unref(t); *out = nullptr; return E_OUTOFMEMORY; }
         *out = td;
         return S_OK;
@@ -2251,7 +2261,7 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
         *out = nullptr;
         if (flags) return E_INVALIDARG;   /* reserved */
         Node *t = new_task_tree();
-        TaskDefinition *td = new (std::nothrow) TaskDefinition(t);
+        TaskDefinition *td = make_part<TaskDefinition>(t);
         if (!td) { node_unref(t); return E_OUTOFMEMORY; }
         *out = td;
         return S_OK;

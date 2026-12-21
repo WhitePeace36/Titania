@@ -44,6 +44,8 @@ public:
     bool tracked_lock = false;
     AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
     ~AsyncResult();
+    void publish();
+    void unreg();
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -57,7 +59,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG n = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!n) delete this;
+        if (!n) { unreg(); delete this; }
         return n;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -133,7 +135,7 @@ IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
         own->Release();
         return cb;
     }
-    if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_))) return nullptr;
+    if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_)) || !tt_probe_com_iface(r, 8, true)) return nullptr;
     IMFAsyncCallback_ *cb = nullptr;
     memcpy(&cb, &((const RTWQASYNCRESULT_ *)r)->pCallback, sizeof(cb));
     if (!cb || !tt_probe_com_iface(cb, 5, true)) return nullptr;
@@ -167,22 +169,29 @@ int async_result_locks = 0;
 bool platform_starting_up = false;
 bool platform_shutting_down = false;
 
+void AsyncResult::publish()
+{
+    tt::ScopedLock l(async_result_live_lock);
+    live_async_results_set.insert(static_cast<IMFAsyncResult_ *>(this));
+}
+
+void AsyncResult::unreg()
+{
+    tt::ScopedLock l(async_result_live_lock);
+    live_async_results_set.erase(static_cast<IMFAsyncResult_ *>(this));
+}
+
 AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
     : pCallback(cb), object(o), state(s)
 {
     if (o) o->AddRef();
     if (s) s->AddRef();
     if (cb) cb->AddRef();
-    tt::ScopedLock l(async_result_live_lock);
-    live_async_results_set.insert(static_cast<IMFAsyncResult_ *>(this));
 }
 
 AsyncResult::~AsyncResult()
 {
-    {
-        tt::ScopedLock l(async_result_live_lock);
-        live_async_results_set.erase(static_cast<IMFAsyncResult_ *>(this));
-    }
+    unreg();
     if (tracked_lock) {
         tt::ScopedLock l(platform_lock_m);
         if (live_async_results > 0) live_async_results--;
@@ -280,11 +289,12 @@ public:
         tt::ScopedLock l(mmcss_op_live_lock);
         live_mmcss_ops.insert(static_cast<tt::IUnknown *>(this));
     }
-    ~MmcssOp()
+    void unreg()
     {
         tt::ScopedLock l(mmcss_op_live_lock);
         live_mmcss_ops.erase(static_cast<tt::IUnknown *>(this));
     }
+    ~MmcssOp() { unreg(); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
@@ -298,7 +308,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -635,6 +645,7 @@ void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority)
 {
     SerialStepCallback *cb = new SerialStepCallback(sq, inner);
     AsyncResult *wrap = new AsyncResult(nullptr, cb, nullptr);
+    wrap->publish();
     cb->Release();   /* wrap holds cb */
     HRESULT hr = put_result(sq->target_id, wrap, priority);
     if (hr < 0) wrap->Release();   /* ~SerialStepCallback releases inner & clears draining */
@@ -1124,6 +1135,7 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
             }
         }
     }
+    r->publish();
     *out = r;
     return S_OK;
 }
@@ -1171,6 +1183,7 @@ HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!cb) return E_INVALIDARG;
     AsyncResult *r = new AsyncResult(nullptr, cb, state);
+    r->publish();
     HRESULT hr = put_result(queue, r, priority);
     if (hr < 0) r->Release();
     return hr;
@@ -1310,7 +1323,8 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!cb) return E_INVALIDARG;
-    IMFAsyncResult_ *r = new AsyncResult(nullptr, cb, state);
+    AsyncResult *r = new AsyncResult(nullptr, cb, state);
+    r->publish();
     HRESULT hr = tt_rtwq_schedule_work_item(r, timeout, key);
     r->Release();
     return hr;
@@ -1490,6 +1504,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
     AsyncResult *r = new AsyncResult(op, cb, state);
     op->Release();
     r->SetStatus(S_OK);
+    r->publish();
     /* Complete asynchronously through the queue's / callback's work queue. */
     invoke_async_take(r);
     return S_OK;
@@ -1498,16 +1513,19 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
 HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWORD *taskid)
 {
     if (!result) return E_POINTER;
+    if (taskid && !tt_mem_writable(taskid, sizeof(*taskid))) return E_POINTER;
     if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
-    if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
+    HRESULT ghr;
+    { tt::AppCall ac; ghr = result->GetObject(&obj); }
+    if (ghr < 0 || !obj) return E_INVALIDARG;
     MmcssOp *op = acquire_own_mmcss_op(obj);
-    if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall ac; obj->Release(); }
     if (!op) return E_INVALIDARG;
     if (!op->is_register) { op->Release(); return E_INVALIDARG; }
     if (taskid) *taskid = op->task_id;
     op->Release();
-    return result->GetStatus();
+    { tt::AppCall ac; return result->GetStatus(); }
 }
 
 HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state)
@@ -1526,6 +1544,7 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
     AsyncResult *r = new AsyncResult(op, cb, state);
     op->Release();
     r->SetStatus(S_OK);
+    r->publish();
     invoke_async_take(r);
     return S_OK;
 }
@@ -1535,13 +1554,15 @@ HRESULT tt_rtwq_end_unregister_work_queue_with_mmcss(IMFAsyncResult_ *result)
     if (!result) return E_POINTER;
     if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
-    if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
+    HRESULT ghr;
+    { tt::AppCall ac; ghr = result->GetObject(&obj); }
+    if (ghr < 0 || !obj) return E_INVALIDARG;
     MmcssOp *op = acquire_own_mmcss_op(obj);
-    if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall ac; obj->Release(); }
     if (!op) return E_INVALIDARG;
     if (op->is_register) { op->Release(); return E_INVALIDARG; }
     op->Release();
-    return result->GetStatus();
+    { tt::AppCall ac; return result->GetStatus(); }
 }
 
 HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *taskid, LONG priority)

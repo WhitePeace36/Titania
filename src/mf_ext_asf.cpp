@@ -265,17 +265,20 @@ class StreamConfig final : public Attributes<StreamConfig, IMFASFStreamConfig_> 
     ObjRef<IMFMediaType_> *type_ = nullptr;
     std::vector<PayloadExt> exts_;
 public:
-    StreamConfig()
+    StreamConfig() = default;
+    void publish()
     {
         tt::ScopedLock l(stream_cfg_live_lock);
         live_stream_configs.insert(static_cast<IMFASFStreamConfig_ *>(this));
     }
+    void unreg()
+    {
+        tt::ScopedLock l(stream_cfg_live_lock);
+        live_stream_configs.erase(static_cast<IMFASFStreamConfig_ *>(this));
+    }
     ~StreamConfig()
     {
-        {
-            tt::ScopedLock l(stream_cfg_live_lock);
-            live_stream_configs.erase(static_cast<IMFASFStreamConfig_ *>(this));
-        }
+        unreg();
         if (type_) type_->drop();
     }
     bool try_addref()
@@ -291,7 +294,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -420,6 +423,7 @@ public:
             t->drop();
         }
         if (!ok) { c->Release(); return nullptr; }
+        c->publish();
         return c;
     }
     /* snapshot for the header writer and the mux */
@@ -488,6 +492,7 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
         if (hr >= 0) c->add_ext(std::move(e));
     }
     if (hr < 0) { c->Release(); return hr; }
+    c->publish();
     *out = c;
     return S_OK;
 }
@@ -781,6 +786,7 @@ public:
         if (!c) return E_OUTOFMEMORY;
         HRESULT hr = c->SetMediaType(type);
         if (hr < 0) { c->Release(); return hr; }
+        c->publish();
         *out = c;
         return S_OK;
     }
@@ -1132,17 +1138,20 @@ class ContentInfo final : public tt::Com<ContentInfo, IMFASFContentInfo_> {
     QWORD header_size_ = 0;   /* the parsed or last generated header section (with the Data Object header) */
     std::map<WORD, ObjRef<IPropertyStore_mfx> *> stores_;
 public:
-    ContentInfo()
+    ContentInfo() = default;
+    void publish()
     {
         tt::ScopedLock l(content_info_live_lock);
         live_content_infos[static_cast<IMFASFContentInfo_ *>(this)] = this;
     }
+    void unreg()
+    {
+        tt::ScopedLock l(content_info_live_lock);
+        live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(this));
+    }
     ~ContentInfo()
     {
-        {
-            tt::ScopedLock l(content_info_live_lock);
-            live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(this));
-        }
+        unreg();
         if (profile_) profile_->Release();
         for (auto &s : stores_) s.second->drop();
     }
@@ -1159,7 +1168,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1377,6 +1386,7 @@ public:
         c = new StreamConfig;
         c->set_number_unchecked(num);
         c->set_type_owned(t);
+        c->publish();
         return prof->add_stream(c);
     }
     static HRESULT parse_header_extension(tt::ByteReader r, Profile *prof)
@@ -1434,6 +1444,7 @@ public:
             c = new StreamConfig;
             c->set_number_unchecked(num);
             for (PayloadExt &e : exts) c->add_ext(std::move(e));
+            c->publish();
             hr = prof->add_stream(c);
         }
         if (hr >= 0 && r.remaining() >= 24) {   /* an embedded Stream Properties Object */
@@ -2692,16 +2703,18 @@ class ReadResult final : public tt::Com<ReadResult, tt::IUnknown> {
     LONG own_refs_ = 1;
 public:
     ULONG got = 0;
-    ReadResult()
+    ReadResult() = default;
+    void publish()
     {
         tt::ScopedLock l(read_result_live_lock);
         live_read_results.insert(static_cast<tt::IUnknown *>(this));
     }
-    ~ReadResult()
+    void unreg()
     {
         tt::ScopedLock l(read_result_live_lock);
         live_read_results.erase(static_cast<tt::IUnknown *>(this));
     }
+    ~ReadResult() { unreg(); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
@@ -2715,7 +2728,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
@@ -2801,6 +2814,7 @@ public:
         ReadResult *rr = new (std::nothrow) ReadResult;
         if (!rr) return E_OUTOFMEMORY;
         HRESULT read_hr = Read(buf, n, &rr->got);
+        rr->publish();
         IMFAsyncResult_ *r = nullptr;
         HRESULT hr = tt_mf_create_async_result(rr, cb, state, &r);
         rr->Release();
@@ -2813,17 +2827,20 @@ public:
     HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override
     {
         if (!r || !got) return E_INVALIDARG;
+        if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        if (!tt_probe_com_iface(r, 8, true)) return E_INVALIDARG;
         tt::IUnknown *obj = nullptr;
         ReadResult *rr = nullptr;
-        HRESULT hr = r->GetObject(&obj);
+        HRESULT hr;
+        { tt::AppCall ac; hr = r->GetObject(&obj); }
         if (hr >= 0 && obj) {
             rr = acquire_own_read_result(obj);
-            if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+            if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall ac; obj->Release(); }
         }
         if (!rr) return E_INVALIDARG;
         *got = rr->got;
         rr->Release();
-        return r->GetStatus();
+        { tt::AppCall ac; return r->GetStatus(); }
     }
     HRESULT WINAPI Write(const BYTE *, ULONG, ULONG *) override { return E_ACCESSDENIED_; }
     HRESULT WINAPI BeginWrite(const BYTE *, ULONG, IMFAsyncCallback_ *, tt::IUnknown *) override { return E_ACCESSDENIED_; }
@@ -3066,6 +3083,7 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
 public:
     AsfSink(IMFByteStream_ *bs, QWORD base, bool streaming) : ci_(new ContentInfo), bs_(bs), base_(base), streaming_(streaming)
     {
+        ci_->publish();
         clock_sink_.owner = this;
         ci_tearoff_.owner = this;
         bs_->AddRef();
@@ -3439,7 +3457,7 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
         if (!c) { hr = E_OUTOFMEMORY; break; }
         hr = c->SetMediaType(t);
         c->set_number_unchecked(num++);
-        if (hr >= 0) hr = p->add_stream(c);
+        if (hr >= 0) { c->publish(); hr = p->add_stream(c); }
         else c->Release();
     }
     AsfSink *sink = nullptr;
@@ -3457,6 +3475,7 @@ static WINAPI HRESULT tt_MFCreateASFContentInfo(IMFASFContentInfo_ **out)
     if (!out) return E_INVALIDARG;
     ContentInfo *ci = new (std::nothrow) ContentInfo;
     if (!ci) { *out = nullptr; return E_OUTOFMEMORY; }
+    ci->publish();
     *out = ci;
     return S_OK;
 }
@@ -3510,7 +3529,7 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
                 hr = sd->CopyAllItems(c);
                 if (hr >= 0) hr = c->SetMediaType(t);
                 c->set_number_unchecked(num);
-                if (hr >= 0) { hr = p->add_stream(c); c = nullptr; }
+                if (hr >= 0) { c->publish(); hr = p->add_stream(c); c = nullptr; }
             }
         }
         if (c) c->Release();

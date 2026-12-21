@@ -1347,16 +1347,18 @@ public:
     size_t size = 0;
     HRESULT status = E_PENDING_;
     static constexpr HRESULT E_PENDING_ = (HRESULT)0x8000000A;
-    HostLookup()
+    HostLookup() = default;
+    void publish()
     {
         tt::ScopedLock l(host_lookup_live_lock);
         live_host_lookups.insert(static_cast<tt::IUnknown *>(this));
     }
-    ~HostLookup()
+    void unreg()
     {
         tt::ScopedLock l(host_lookup_live_lock);
         live_host_lookups.erase(static_cast<tt::IUnknown *>(this));
     }
+    ~HostLookup() { unreg(); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
@@ -1370,7 +1372,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
@@ -1424,6 +1426,7 @@ static WINAPI HRESULT tt_MFBeginGetHostByName(const WCHAR *name, IMFAsyncCallbac
     if (!l) return E_OUTOFMEMORY;
     l->name.assign(name, name + len);
     l->name.push_back(0);
+    l->publish();
     IMFAsyncResult_ *r = nullptr;
     HRESULT hr = tt_mf_create_async_result(l, cb, state, &r);
     if (hr < 0) { l->Release(); return hr; }
@@ -1440,12 +1443,14 @@ static WINAPI HRESULT tt_MFEndGetHostByName(IMFAsyncResult_ *result, void *addr,
 {
     if (!result || !addr || !cb) return E_POINTER;
     if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
-    HRESULT hr = result->GetObject(&obj);
+    HRESULT hr;
+    { tt::AppCall ac; hr = result->GetObject(&obj); }
     if (hr < 0) return hr;
     if (!obj) return E_INVALIDARG;
     HostLookup *l = acquire_own_host_lookup(obj);
-    if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+    if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall ac; obj->Release(); }
     if (!l) return E_INVALIDARG;
     hr = __atomic_load_n(&l->status, __ATOMIC_ACQUIRE);
     if (hr >= 0) {

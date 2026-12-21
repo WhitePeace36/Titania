@@ -611,20 +611,22 @@ public:
     LONG held = 0;
     void hold() { __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED); AddRef(); }
     void unhold() { __atomic_sub_fetch(&held, 1, __ATOMIC_RELAXED); Release(); }
+    void unreg()
+    {
+        tt::ScopedLock l(storage_live_lock);
+        live_storages.erase(static_cast<IStorage *>(this));
+    }
     ULONG WINAPI Release() override
     {
         LONG h = __atomic_load_n(&held, __ATOMIC_RELAXED);
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { delete this; return 0; }
+        if (!r) { unreg(); delete this; return 0; }
         return (ULONG)r > (ULONG)h ? (ULONG)r - (ULONG)h : 0;
     }
     void *propset_ = nullptr;
     ~Storage()
     {
-        {
-            tt::ScopedLock l(storage_live_lock);
-            live_storages.erase(static_cast<IStorage *>(this));
-        }
+        unreg();
         if (propset_) { propset_destroy(propset_); propset_ = nullptr; }
         {
             Lock l(doc);

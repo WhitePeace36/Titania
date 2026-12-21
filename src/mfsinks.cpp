@@ -120,11 +120,12 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
         tt::ScopedLock l(sink_timer_live_lock);
         live_sink_timers.insert(static_cast<tt::IUnknown *>(this));
     }
-    ~SinkTimerState()
+    void unreg()
     {
         tt::ScopedLock l(sink_timer_live_lock);
         live_sink_timers.erase(static_cast<tt::IUnknown *>(this));
     }
+    ~SinkTimerState() { unreg(); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
@@ -138,7 +139,7 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unreg(); delete this; }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
