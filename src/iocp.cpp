@@ -1325,10 +1325,10 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
-        clear_busy(p);
-        close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
+        clear_busy(p);
+        close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
@@ -2232,9 +2232,9 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
             DWORD tracked = ((access & 0x02000000u) && granted_sd ? (granted_sd | (access & 0x01000000u)) : ((map_iocp_access(access) & ~0x00800000u) | (access & 0x01000000u))) | 0x00800000u;
             HANDLE h = tt_handle_alloc_access(existing.get(), tracked);
             if (!h) return (LONG)0xC0000017;
-            existing.release();
+            tt_object *expect = existing.release();
             if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-            memcpy(out, &h, sizeof h);
+            if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, expect); return (LONG)0xC0000005; }
             return (LONG)0x40000000; /* STATUS_OBJECT_NAME_EXISTS */
         }
         struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2) != 0 };

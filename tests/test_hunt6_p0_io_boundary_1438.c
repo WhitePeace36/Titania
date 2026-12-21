@@ -325,6 +325,52 @@ static void test_mailslot_thread_gone_and_past_timeout(void)
         CloseHandle(ms_async);
     }
 
+    /* 2d: IOCP-bound mailslot async NtReadFile from exited thread must also be cancelled on thread exit */
+    swprintf(wname, 128, L"\\Device\\Mailslot\\titania_hunt6_iocp_%lu", (unsigned long)GetCurrentProcessId());
+    init_ustr(&us, wname);
+    init_oa(&oa, &us);
+    memset(&iosb, 0, sizeof iosb);
+    HANDLE ms_iocp = NULL;
+    st = pCreateMS(&ms_iocp, GENERIC_READ, &oa, &iosb, 0 /* async */, 0, 0, &inf_to);
+    CHECK(st == 0 && ms_iocp != NULL, "NtCreateMailslotFile(iocp) st=0x%lx", (unsigned long)st);
+    if (st == 0 && ms_iocp) {
+        HANDLE iocp = CreateIoCompletionPort(ms_iocp, NULL, 0xCAFE, 0);
+        CHECK(iocp != NULL, "CreateIoCompletionPort(ms_iocp) failed err=%lu", (unsigned long)GetLastError());
+        if (iocp) {
+            struct ms_async_arg arg = { ms_iocp, pNtRead, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            HANDLE th = CreateThread(NULL, 0, ms_async_reader_thread, &arg, 0, NULL);
+            CHECK(th != NULL, "CreateThread ms_iocp failed");
+            if (th) {
+                CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "ms_iocp thread exit wait");
+                DWORD trc = 0;
+                GetExitCodeThread(th, &trc);
+                CHECK(trc == 0x00000103u /* STATUS_PENDING */, "ms_iocp thread rc=0x%lx", (unsigned long)trc);
+                CloseHandle(th);
+            }
+            CloseHandle(arg.ready_ev);
+
+            char cname[128];
+            snprintf(cname, sizeof cname, "\\\\.\\mailslot\\titania_hunt6_iocp_%lu", (unsigned long)GetCurrentProcessId());
+            HANDLE cli = CreateFileA(cname, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(cli != INVALID_HANDLE_VALUE, "open IOCP mailslot client err=%lu", (unsigned long)GetLastError());
+            if (cli != INVALID_HANDLE_VALUE) {
+                const char msg[] = "after-iocp-exit";
+                DWORD wr = 0;
+                CHECK(WriteFile(cli, msg, (DWORD)sizeof msg, &wr, NULL) && wr == sizeof msg,
+                      "WriteFile IOCP mailslot after thread exit failed err=%lu", (unsigned long)GetLastError());
+                BYTE rbuf[64];
+                IO_STATUS_BLOCK_ riosb;
+                memset(&riosb, 0, sizeof riosb);
+                NTSTATUS rst = pNtRead(ms_iocp, NULL, NULL, NULL, &riosb, rbuf, sizeof rbuf, NULL, NULL);
+                CHECK(rst == 0 && riosb.Information == sizeof msg && memcmp(rbuf, msg, sizeof msg) == 0,
+                      "post-exit IOCP mailslot read rst=0x%lx info=%lu", (unsigned long)rst, (unsigned long)riosb.Information);
+                CloseHandle(cli);
+            }
+            CloseHandle(iocp);
+        }
+        CloseHandle(ms_iocp);
+    }
+
     /* 2c: TerminateThread during blocking synchronous mailslot ReadFile -> zero dangling sync_waits crash */
     char sname[128];
     snprintf(sname, sizeof sname, "\\\\.\\mailslot\\titania_hunt6_term_%lu", (unsigned long)GetCurrentProcessId());

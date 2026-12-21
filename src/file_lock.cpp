@@ -847,12 +847,12 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             lk_wait *w = new (std::nothrow) lk_wait{ l, o.get(), ov, nt ? *nt : lk_nt{}, off, len, excl, key, me ? me->serial : 0, me_obj, false, false, evless };
             if (!w) {
                 fl_unlock();
-                fl_clear_busy(o.get(), evless);
-                if (me_obj) tt_object_release(me_obj);
                 if (ov_started) {
                     __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
                     tt_ov_wake_if_needed(ov);
                 }
+                fl_clear_busy(o.get(), evless);
+                if (me_obj) tt_object_release(me_obj);
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
             }

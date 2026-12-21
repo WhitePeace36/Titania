@@ -2130,15 +2130,17 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
         int rc = pthread_create(&th, &attr, xpw_watcher, spawn_op);
         pthread_attr_destroy(&attr);
         if (rc != 0) {
+            bool found_d = false;
             std::vector<PipeDone> orphan_done;
+            std::vector<tt_object *> orphan_rel;
             {
                 tt::ScopedLock l(p->fd_lock);
                 for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
                     xpw_deferred *qd = *it;
                     it = p->xpw_q.erase(it);
-                    if (qd == d) continue;
+                    if (qd == d) { found_d = true; continue; }
                     if (qd->ov) orphan_done.push_back({ qd->o, qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true });
-                    else if (qd->o) tt_object_release(qd->o);
+                    else if (qd->o) orphan_rel.push_back(qd->o);
                     delete qd;
                 }
                 if (p->xpw == spawn_op) p->xpw = nullptr;
@@ -2148,7 +2150,8 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
             delete spawn_op;
             tt_object_release(o);
             flush_pipe_done(orphan_done);
-            return false;
+            for (tt_object *ro : orphan_rel) tt_object_release(ro);
+            return !found_d;
         }
     }
     return true;
@@ -2431,6 +2434,8 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     pthread_attr_destroy(&attr);
     if (rc != 0) {
         bool already_read = false;
+        std::vector<PipeDone> orphan_done;
+        std::vector<tt_object *> orphan_rel;
         guard(p->n);
         if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == g) {
             if (__atomic_load_n(&sl->pw_off, __ATOMIC_ACQUIRE) == 0) {
@@ -2443,6 +2448,13 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         }
         {
             tt::ScopedLock l(p->fd_lock);
+            for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
+                xpw_deferred *qd = *it;
+                it = p->xpw_q.erase(it);
+                if (qd->ov) orphan_done.push_back({ qd->o, qd->ov, (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, qd->apc, qd->apc_thread, true });
+                else if (qd->o) orphan_rel.push_back(qd->o);
+                delete qd;
+            }
             if (p->xpw == op) p->xpw = nullptr;
             if (!p->xpw && p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
         }
@@ -2451,6 +2463,8 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         close(cfd); close(fd); delete op;
         if (!skip_done) tt_pipe_transfer_done(o);
         tt_object_release(o);
+        flush_pipe_done(orphan_done);
+        for (tt_object *ro : orphan_rel) tt_object_release(ro);
         if (already_read) {
             __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);

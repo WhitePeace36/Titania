@@ -2071,7 +2071,7 @@ void tt_mailslot_thread_gone(tt_thread *t)
             else ++it;
         }
         for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
-            if (it->issuer == serial && (!it->slot_obj || !it->slot_obj->port)) {
+            if (it->issuer == serial) {
                 hit.push_back(*it);
                 it = c->pending_reads.erase(it);
             } else {
