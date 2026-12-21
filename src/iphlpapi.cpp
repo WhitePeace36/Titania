@@ -863,9 +863,11 @@ static WINAPI DWORD tt_GetBestInterface(DWORD dst, DWORD *idx)
 static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
 {
     if (!dst || !idx) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_readable(dst, 2) || !tt_mem_writable(idx, sizeof *idx)) return ERR_INVALID_PARAMETER;
     sockaddr_storage s = {};
     uint16_t f = 0; memcpy(&f, dst, 2);
     if (f == WS_AF_INET6) {
+        if (!tt_mem_readable(dst, sizeof(sockaddr_in6))) return ERR_INVALID_PARAMETER;
         memcpy(&s, dst, sizeof(sockaddr_in6)); s.ss_family = AF_INET6;
         auto *a6 = (sockaddr_in6 *)&s;
         bool ll = a6->sin6_addr.s6_addr[0] == 0xFE && (a6->sin6_addr.s6_addr[1] & 0xC0) == 0x80;
@@ -884,6 +886,7 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
         return best_interface(s, sizeof(sockaddr_in6), idx);
     }
     if (f != AF_INET) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_readable(dst, sizeof(sockaddr_in))) return ERR_INVALID_PARAMETER;
     memcpy(&s, dst, sizeof(sockaddr_in));
     if (!((sockaddr_in *)&s)->sin_port) ((sockaddr_in *)&s)->sin_port = htons(9);
     return best_interface(s, sizeof(sockaddr_in), idx);
@@ -986,6 +989,19 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
 {
     (void)sort;
     if (!dest || !route || !best_src) return ERR_INVALID_PARAMETER;
+    if ((luid && !tt_mem_readable(luid, sizeof *luid)) ||
+        (source && !tt_mem_readable(source, sizeof *source)) ||
+        !tt_mem_readable(dest, sizeof *dest) ||
+        !tt_mem_writable(route, sizeof *route) ||
+        !tt_mem_writable(best_src, sizeof *best_src))
+        return ERR_INVALID_PARAMETER;
+    SOCKADDR_INET_ dest_snap = *dest;
+    SOCKADDR_INET_ src_snap = {};
+    if (source) src_snap = *source;
+    ULONG64 luid_snap = luid ? *luid : 0;
+    dest = &dest_snap;
+    if (source) source = &src_snap;
+    if (luid) luid = &luid_snap;
     int fam = dest->family == AF_INET ? AF_INET : dest->family == WS_AF_INET6 ? AF_INET6 : 0;
     if (!fam) return ERR_INVALID_PARAMETER;
     memset(route, 0, sizeof *route);
@@ -1028,6 +1044,17 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
         if (dst_lo && !(want->flags & IFF_LOOPBACK)) return ERR_INVALID_PARAMETER;
     }
     unsigned oif = src_if ? src_if->index : want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
+    if (!oif && fam == AF_INET6 && is_v6_ll(d)) {
+        /* Win11: link-local destination with unspecified scope and interface selects an active link-local interface */
+        for (const ifc &i : list) {
+            if ((i.flags & IFF_LOOPBACK) || !(i.flags & IFF_UP)) continue;
+            for (const uaddr &u : i.v6) {
+                const uint8_t *b = ((const sockaddr_in6 *)&u.a)->sin6_addr.s6_addr;
+                if (is_v6_ll(b)) { oif = i.index; break; }
+            }
+            if (oif) break;
+        }
+    }
     /* the loopback interface (named, or the source's) reaches only this host: Win11 ERROR_NETWORK_UNREACHABLE (Linux
      * would route out of another interface). Exception: Win11 returns NO_ERROR with zeroed route and best_src = *source
      * when a non-loopback LUID is given with a loopback IPv6 source and link-local destination (iphlpapi.c:3869). */
@@ -1822,7 +1849,7 @@ static WINAPI DWORD tt_GetIpForwardTable(void *buf, ULONG *size, BOOL order)
 /* GetBestRoute: the kernel's route lookup, as GetBestRoute2 */
 static WINAPI DWORD tt_GetBestRoute(DWORD dst, DWORD src, FWDROW *row)
 {
-    if (!row) return ERR_INVALID_PARAMETER;
+    if (!row || !tt_mem_writable(row, sizeof *row)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     if ((dst & 0xFFu) == 0 && dst != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
     route_info r = route_get(AF_INET, (const uint8_t *)&dst, src ? (const uint8_t *)&src : nullptr, 0, false);
@@ -2101,7 +2128,7 @@ static WINAPI DWORD tt_GetUnicastIpAddressTable(ULONG family, void **table)
 }
 static WINAPI DWORD tt_GetUnicastIpAddressEntry(UNIROW *row)
 {
-    if (!row) return ERR_INVALID_PARAMETER;
+    if (!row || !tt_mem_readable(row, sizeof *row) || !tt_mem_writable(row, sizeof *row)) return ERR_INVALID_PARAMETER;
     int fam = row->Address.family == AF_INET ? AF_INET : row->Address.family == WS_AF_INET6 ? AF_INET6 : 0;
     if (!fam) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces(); const ifc *want = nullptr;

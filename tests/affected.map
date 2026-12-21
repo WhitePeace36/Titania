@@ -7244,3 +7244,7 @@ src/ws2_32_ext.cpp             ^test_dplayx_ws2_1434\b
 src/ws2_32_sock.cpp            ^test_dplayx_ws2_1434\b
 src/ws2_32_dns.cpp             ^test_dplayx_ws2_1434\b
 tests/test_dplayx_ws2_1434.c   ^test_dplayx_ws2_1434\b
+src/p3_com_sat.cpp             ^test_conf_net_ldap_meta_1434\b
+src/iphlpapi.cpp               ^test_conf_net_ldap_meta_1434\b
+src/wldap32.cpp                ^test_conf_net_ldap_meta_1434\b
+tests/test_conf_net_ldap_meta_1434.c ^test_conf_net_ldap_meta_1434\b
