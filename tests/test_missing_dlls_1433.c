@@ -574,6 +574,43 @@ static void test_opcservices(void)
         IStream_Release(xzip);
     }
 
+    /* Stray '/' and truncated tag inside [Content_Types].xml must never infinite-loop */
+    {
+        const char *bad_xml =
+            "<Types / ><Default / Extension=\"bin\" ContentType=\"application/octet-stream\"/>"
+            "<Types /";
+        const char *body = "ok";
+        const char *names[2] = { "[Content_Types].xml", "d.bin" };
+        const uint8_t *datas[2] = { (const uint8_t *)bad_xml, (const uint8_t *)body };
+        const size_t lens[2] = { strlen(bad_xml), strlen(body) };
+        IStream *szip = build_stored_zip(names, datas, lens, NULL, 2);
+        IOpcPackage_t *spkg = NULL;
+        hr = fac->lpVtbl->ReadPackageFromStream(fac, szip, 0, &spkg);
+        CHECK(hr == S_OK && spkg != NULL, "stray-slash XML package hr=%#lx", hr);
+        if (spkg) {
+            IOpcPartUri_t *ub = NULL;
+            fac->lpVtbl->CreatePartUri(fac, L"/d.bin", &ub);
+            IOpcPartSet_t *sps = NULL;
+            spkg->lpVtbl->GetPartSet(spkg, &sps);
+            if (sps && ub) {
+                IOpcPart_t *pb = NULL;
+                if (sps->lpVtbl->GetPart(sps, ub, &pb) == S_OK && pb) {
+                    LPWSTR ct = NULL;
+                    pb->lpVtbl->GetContentType(pb, &ct);
+                    CHECK(ct && wcscmp(ct, L"application/octet-stream") == 0, "stray-slash ct mismatch");
+                    CoTaskMemFree(ct);
+                    pb->lpVtbl->Release(pb);
+                } else {
+                    CHECK(0, "GetPart(/d.bin) failed");
+                }
+            }
+            if (sps) sps->lpVtbl->Release(sps);
+            if (ub) IUri_Release((IUri *)ub);
+            spkg->lpVtbl->Release(spkg);
+        }
+        IStream_Release(szip);
+    }
+
     if (pu) IUri_Release((IUri *)pu);
     if (pu_empty) IUri_Release((IUri *)pu_empty);
     fac->lpVtbl->Release(fac);

@@ -1756,7 +1756,11 @@ static bool next_xml_element(const std::string &xml, size_t &pos, std::string &e
             while (i < n && isspace((unsigned char)xml[i])) i++;
             if (i >= n) break;
             if (xml[i] == '>') { i++; break; }
-            if (xml[i] == '/' && i + 1 < n && xml[i + 1] == '>') { i += 2; break; }
+            if (xml[i] == '/') {
+                if (i + 1 < n && xml[i + 1] == '>') { i += 2; break; }
+                i++;
+                continue;
+            }
             size_t ks = i;
             while (i < n && !isspace((unsigned char)xml[i]) && xml[i] != '=' && xml[i] != '>' && xml[i] != '/') i++;
             std::string key = xml.substr(ks, i - ks);
