@@ -43,23 +43,6 @@ static inline int tt_ascii_strncasecmp(const char *a, const char *b, size_t n)
     return 0;
 }
 
-static inline const char *tt_ascii_strcasestr(const char *hay, const char *needle)
-{
-    if (!*needle) return hay;
-    uint32_t first = tt_ascii_tolower(static_cast<unsigned char>(*needle));
-    for (; *hay; hay++) {
-        if (tt_ascii_tolower(static_cast<unsigned char>(*hay)) != first) continue;
-        const char *h = hay + 1, *n = needle + 1;
-        while (*n && tt_ascii_tolower(static_cast<unsigned char>(*h)) ==
-                     tt_ascii_tolower(static_cast<unsigned char>(*n))) {
-            h++;
-            n++;
-        }
-        if (!*n) return hay;
-    }
-    return nullptr;
-}
-
 static inline std::string tt_ascii_lower_str(std::string_view s)
 {
     std::string r(s);

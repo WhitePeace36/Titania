@@ -1033,10 +1033,7 @@ static WINAPI NTSTATUS tt_DisablePredefinedHandleTableInternal(HKEY hkey)
         g_predef_remap[idx] = nullptr;
         g_predef_remap_obj[idx] = nullptr;
     }
-    if (old_h) {
-        if (old_obj) tt_handle_close_if(old_h, old_obj);
-        else tt_handle_close(old_h);
-    }
+    if (old_h && old_obj) tt_handle_close_if(old_h, old_obj);
     if (old_obj) tt_object_release(old_obj);
     return 0;
 }
@@ -1051,6 +1048,7 @@ static WINAPI NTSTATUS tt_RemapPredefinedHandleInternal(HKEY hkey, HKEY override
         if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, override_key, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
             return (NTSTATUS)0xC0000008;
         dup_obj = tt_handle_get(dup, 0);
+        if (!dup_obj) return (NTSTATUS)0xC0000008;
     }
     HKEY old_h = nullptr;
     tt_object *old_obj = nullptr;
@@ -1061,10 +1059,7 @@ static WINAPI NTSTATUS tt_RemapPredefinedHandleInternal(HKEY hkey, HKEY override
         g_predef_remap[idx] = dup;
         g_predef_remap_obj[idx] = dup_obj;
     }
-    if (old_h) {
-        if (old_obj) tt_handle_close_if(old_h, old_obj);
-        else tt_handle_close(old_h);
-    }
+    if (old_h && old_obj) tt_handle_close_if(old_h, old_obj);
     if (old_obj) tt_object_release(old_obj);
     return 0;
 }

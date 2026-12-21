@@ -2338,8 +2338,8 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         explicit InspRef(InspBox *b) : b_(b) {}
         InspRef(const InspRef &o) : b_(o.b_) { if (b_) b_->pin(); }
         InspRef(InspRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
-        InspRef &operator=(const InspRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
-        InspRef &operator=(InspRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
+        InspRef &operator=(const InspRef &o) { if (b_ != o.b_) { InspBox *old = b_; b_ = o.b_; if (b_) b_->pin(); if (old) old->unpin(); } return *this; }
+        InspRef &operator=(InspRef &&o) noexcept { if (this != &o) { InspBox *old = b_; b_ = o.b_; o.b_ = nullptr; if (old) old->unpin(); } return *this; }
         ~InspRef() { reset(); }
         void reset() { InspBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
         explicit operator bool() const { return b_ != nullptr; }

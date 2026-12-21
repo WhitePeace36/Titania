@@ -481,6 +481,172 @@ static void test_nonregular_device_rejection(void)
     }
 }
 
+/* ---- 7. Review fixes #1-#3: ComBox::retain rejects bad vtables, D3DRM retain_com, swap-before-release ---- */
+typedef struct FakeUnkObj {
+    void **vtbl;
+    LONG refs;
+    int addref_mode;  /* 0 = normal, 1 = RaiseException in AddRef */
+    int release_mode; /* 0 = normal, 1 = RaiseException in Release */
+    int addref_calls;
+    int release_calls;
+} FakeUnkObj;
+
+static HRESULT STDMETHODCALLTYPE fuo_qi(FakeUnkObj *self, REFIID riid, void **ppv)
+{
+    (void)riid;
+    if (!ppv) return E_POINTER;
+    self->refs++;
+    *ppv = self;
+    return S_OK;
+}
+static ULONG STDMETHODCALLTYPE fuo_addref(FakeUnkObj *self)
+{
+    self->addref_calls++;
+    if (self->addref_mode == 1) RaiseException(0xE0001438u, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&self->refs);
+}
+static ULONG STDMETHODCALLTYPE fuo_release(FakeUnkObj *self)
+{
+    self->release_calls++;
+    if (self->release_mode == 1) RaiseException(0xE0001438u, 0, 0, NULL);
+    return (ULONG)InterlockedDecrement(&self->refs);
+}
+static void *g_fuo_vtbl[3] = { (void *)fuo_qi, (void *)fuo_addref, (void *)fuo_release };
+
+static void test_com_box_retain_and_assign(void)
+{
+    typedef HRESULT (STDMETHODCALLTYPE *set_site_t)(void *, void *, DWORD);
+    typedef HRESULT (STDMETHODCALLTYPE *get_site_t)(void *, void **, DWORD *);
+    typedef ULONG   (STDMETHODCALLTYPE *rel_t)(void *);
+    typedef HRESULT (WINAPI *d3drm_create_t)(void **);
+    typedef HRESULT (STDMETHODCALLTYPE *create_light_t)(void *, DWORD, DWORD, void **);
+    typedef HRESULT (STDMETHODCALLTYPE *set_frame_t)(void *, void *);
+    typedef HRESULT (STDMETHODCALLTYPE *get_frame_t)(void *, void **);
+
+    static const GUID kCLSID_StdHlink = { 0x79EAC9D0, 0xBAF9, 0x11CE, { 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B } };
+    static const GUID kIID_IHlink     = { 0x79EAC9C3, 0xBAF9, 0x11CE, { 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B } };
+
+    g_veh_tid = GetCurrentThreadId();
+    PVOID vh = AddVectoredExceptionHandler(1, com_box_veh);
+
+    /* Finding #1: ComBox::retain (via StdHlink::SetHlinkSite) rejects NULL-vtable & NULL-slot COM pointers */
+    if (SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) {
+        void *hl = NULL;
+        HRESULT hr = CoCreateInstance(&kCLSID_StdHlink, NULL, CLSCTX_INPROC_SERVER, &kIID_IHlink, &hl);
+        CHECK(hr == S_OK && hl != NULL, "CoCreateInstance(CLSID_StdHlink)");
+        if (hl) {
+            void **v = *(void ***)hl;
+            set_site_t pSetSite = (set_site_t)v[3];
+            get_site_t pGetSite = (get_site_t)v[4];
+            rel_t pRel = (rel_t)v[2];
+
+            FakeUnkObj bad_null_vtbl = { NULL, 1, 0, 0, 0, 0 };
+            CHECK(pSetSite(hl, &bad_null_vtbl, 42) == S_OK, "SetHlinkSite(NULL-vtbl) does not crash");
+            void *got_site = (void *)(uintptr_t)0x1;
+            DWORD got_data = 0;
+            CHECK(pGetSite(hl, &got_site, &got_data) == S_OK && got_site == NULL,
+                  "ComBox::retain rejected NULL-vtbl site (GetHlinkSite returns NULL)");
+
+            void *null_addref_vtbl[3] = { (void *)fuo_qi, NULL, (void *)fuo_release };
+            FakeUnkObj bad_null_ar = { null_addref_vtbl, 1, 0, 0, 0, 0 };
+            CHECK(pSetSite(hl, &bad_null_ar, 43) == S_OK, "SetHlinkSite(NULL-AddRef slot) does not crash");
+            got_site = (void *)(uintptr_t)0x1;
+            CHECK(pGetSite(hl, &got_site, &got_data) == S_OK && got_site == NULL,
+                  "ComBox::retain rejected NULL-AddRef-slot site");
+
+            /* Finding #2: swap-before-release on SEH unwind in Release() preserves new site */
+            FakeUnkObj throwing_rel = { g_fuo_vtbl, 1, 0, 1, 0, 0 };
+            FakeUnkObj good_site    = { g_fuo_vtbl, 1, 0, 0, 0, 0 };
+            CHECK(pSetSite(hl, &throwing_rel, 100) == S_OK && throwing_rel.refs == 2,
+                  "SetHlinkSite(throwing_rel) retained");
+            g_veh_code = 0;
+            if (setjmp(g_veh_jb) == 0) {
+                g_veh_armed = 1;
+                (void)pSetSite(hl, &good_site, 200);
+                g_veh_armed = 0;
+            }
+            CHECK(g_veh_code == 0xE0001438u && throwing_rel.release_calls == 1,
+                  "SetHlinkSite replacing SEH-Release site unwound cleanly");
+            got_site = NULL; got_data = 0;
+            CHECK(pGetSite(hl, &got_site, &got_data) == S_OK && got_site == &good_site && got_data == 200,
+                  "SetHlinkSite kept new site after old Release unwound");
+            if (got_site) ((rel_t)(*(void ***)got_site)[2])(got_site);
+
+            CHECK(pSetSite(hl, NULL, 0) == S_OK && good_site.refs == 1,
+                  "SetHlinkSite(NULL) released good_site cleanly");
+            pRel(hl);
+        }
+        CoUninitialize();
+    }
+
+    /* Finding #2 & #3: d3drm retain_com probes & AppCall-wraps AddRef, rejects bad vtable, swap-before-release */
+    HMODULE d3drm_mod = LoadLibraryW(L"d3drm.dll");
+    d3drm_create_t pCreateDrm = d3drm_mod ? (d3drm_create_t)GetProcAddress(d3drm_mod, "Direct3DRMCreate") : NULL;
+    CHECK(pCreateDrm != NULL, "Direct3DRMCreate resolved");
+    if (pCreateDrm) {
+        void *drm = NULL;
+        CHECK(pCreateDrm(&drm) == S_OK && drm != NULL, "Direct3DRMCreate succeeded");
+        if (drm) {
+            void **dv = *(void ***)drm;
+            void *light = NULL;
+            CHECK(((create_light_t)dv[11])(drm, 0 /* D3DRMLIGHT_AMBIENT */, 0xFFFFFFFFu, &light) == S_OK && light != NULL,
+                  "IDirect3DRM::CreateLight succeeded");
+            if (light) {
+                void **lv = *(void ***)light;
+                set_frame_t pSetFrame = (set_frame_t)lv[28];
+                get_frame_t pGetFrame = (get_frame_t)lv[29];
+
+                /* Corrupt NULL-vtable frame rejected without crash or wrapping */
+                FakeUnkObj bad_frame = { NULL, 1, 0, 0, 0, 0 };
+                CHECK(pSetFrame(light, &bad_frame) == E_OUTOFMEMORY,
+                      "d3drm retain_com rejects NULL-vtable frame");
+                void *got_f = (void *)(uintptr_t)0x1;
+                CHECK(pGetFrame(light, &got_f) == S_OK && got_f == NULL,
+                      "d3drm GetEnableFrame still NULL after rejected bad vtable");
+
+                /* SEH-raising guest AddRef() in retain_com unwinds via guest VEH without host crash */
+                FakeUnkObj seh_ar_frame = { g_fuo_vtbl, 1, 1, 0, 0, 0 };
+                g_veh_code = 0;
+                if (setjmp(g_veh_jb) == 0) {
+                    g_veh_armed = 1;
+                    (void)pSetFrame(light, &seh_ar_frame);
+                    g_veh_armed = 0;
+                }
+                CHECK(g_veh_code == 0xE0001438u && seh_ar_frame.addref_calls == 1,
+                      "d3drm retain_com SEH AddRef unwound cleanly via AppCall");
+                got_f = (void *)(uintptr_t)0x1;
+                CHECK(pGetFrame(light, &got_f) == S_OK && got_f == NULL,
+                      "d3drm GetEnableFrame still NULL after SEH AddRef");
+
+                /* SEH-raising Release() on replacement keeps new frame intact (swap-before-release) */
+                FakeUnkObj seh_rel_frame = { g_fuo_vtbl, 1, 0, 1, 0, 0 };
+                FakeUnkObj ok_frame      = { g_fuo_vtbl, 1, 0, 0, 0, 0 };
+                CHECK(pSetFrame(light, &seh_rel_frame) == S_OK && seh_rel_frame.refs == 2,
+                      "d3drm SetEnableFrame(seh_rel_frame) retained");
+                g_veh_code = 0;
+                if (setjmp(g_veh_jb) == 0) {
+                    g_veh_armed = 1;
+                    (void)pSetFrame(light, &ok_frame);
+                    g_veh_armed = 0;
+                }
+                CHECK(g_veh_code == 0xE0001438u && seh_rel_frame.release_calls == 1,
+                      "d3drm SetEnableFrame old Release SEH unwound cleanly");
+                got_f = NULL;
+                CHECK(pGetFrame(light, &got_f) == S_OK && got_f == &ok_frame,
+                      "d3drm SetEnableFrame kept ok_frame after old Release unwound");
+                if (got_f) ((rel_t)(*(void ***)got_f)[2])(got_f);
+                CHECK(pSetFrame(light, NULL) == S_OK && ok_frame.refs == 1,
+                      "d3drm SetEnableFrame(NULL) released ok_frame cleanly");
+
+                ((rel_t)lv[2])(light);
+            }
+            ((rel_t)dv[2])(drm);
+        }
+    }
+    if (d3drm_mod) FreeLibrary(d3drm_mod);
+    if (vh) RemoveVectoredExceptionHandler(vh);
+}
+
 int main(void)
 {
     test_bm_click_disabled();
@@ -489,6 +655,7 @@ int main(void)
     test_endupdateresource_and_ktm_noreplace();
     test_com_box_teardown();
     test_nonregular_device_rejection();
+    test_com_box_retain_and_assign();
 
     if (g_fail == 0) {
         printf("TEST_HUNT6_SIBS_BATCH3_1438 OK (%d checks)\n", g_pass);

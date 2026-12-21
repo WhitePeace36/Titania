@@ -30,16 +30,17 @@ inline void com_release_safe(T *p)
 }
 
 template <typename T>
-inline void com_addref_safe(T *p)
+inline bool com_addref_safe(T *p)
 {
-    if (!p || !tt_probe_com_iface(p, 3, false)) return;
+    if (!p || !tt_probe_com_iface(p, 3, false)) return false;
     const void *vtbl = nullptr;
     memcpy(&vtbl, p, sizeof(void *));
     const void *ar = nullptr;
     memcpy(&ar, static_cast<const uint8_t *>(vtbl) + sizeof(void *), sizeof(void *));
-    if (!ar || !tt_mem_readable(ar, 1)) return;
+    if (!ar || !tt_mem_readable(ar, 1)) return false;
     tt::AppCall app;
     p->AddRef();
+    return true;
 }
 
 template <typename T>
@@ -67,8 +68,7 @@ struct ComBoxNode {
     }
     static ComBoxNode *retain(T *p)
     {
-        if (!p) return nullptr;
-        com_addref_safe(p);
+        if (!com_addref_safe(p)) return nullptr;
         return adopt(p);
     }
 };
@@ -84,16 +84,22 @@ public:
     ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
     ComBox &operator=(const ComBox &o)
     {
-        if (this != &o) {
-            if (o.h_) o.h_->pin();
-            reset();
+        if (h_ != o.h_) {
+            ComBoxNode<T> *old = h_;
             h_ = o.h_;
+            if (h_) h_->pin();
+            if (old) old->release();
         }
         return *this;
     }
     ComBox &operator=(ComBox &&o) noexcept
     {
-        if (this != &o) { reset(); h_ = o.h_; o.h_ = nullptr; }
+        if (this != &o) {
+            ComBoxNode<T> *old = h_;
+            h_ = o.h_;
+            o.h_ = nullptr;
+            if (old) old->release();
+        }
         return *this;
     }
     ~ComBox() { reset(); }

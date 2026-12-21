@@ -45,16 +45,30 @@ public:
     ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
     ComBox &operator=(const ComBox &o)
     {
-        if (this != &o) {
-            if (o.h_) __atomic_add_fetch(&o.h_->refs, 1, __ATOMIC_RELAXED);
-            reset();
+        if (h_ != o.h_) {
+            ComHolder<T> *old = h_;
             h_ = o.h_;
+            if (h_) __atomic_add_fetch(&h_->refs, 1, __ATOMIC_RELAXED);
+            if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                T *p = old->ptr;
+                delete old;
+                tt::com_release_safe(p);
+            }
         }
         return *this;
     }
     ComBox &operator=(ComBox &&o) noexcept
     {
-        if (this != &o) { reset(); h_ = o.h_; o.h_ = nullptr; }
+        if (this != &o) {
+            ComHolder<T> *old = h_;
+            h_ = o.h_;
+            o.h_ = nullptr;
+            if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                T *p = old->ptr;
+                delete old;
+                tt::com_release_safe(p);
+            }
+        }
         return *this;
     }
     ~ComBox() { reset(); }
@@ -81,11 +95,8 @@ template <typename T> static ComBox<T> adopt_com(T *p)
 }
 template <typename T> static ComBox<T> retain_com(T *p)
 {
-    if (!p) return {};
-    auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) return {};
-    p->AddRef();
-    return ComBox<T>(h);
+    if (!tt::com_addref_safe(p)) return {};
+    return adopt_com(p);
 }
 
 /* ------------------------------------------------------------------ types & constants */

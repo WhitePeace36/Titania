@@ -41,6 +41,7 @@
 #include "mmcss.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guid.h"
 #include "util/random.h"
 #include <initializer_list>
@@ -315,8 +316,9 @@ template <class T> struct AudioComBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            T *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };
@@ -327,8 +329,26 @@ public:
     explicit AudioComRef(AudioComBox<T> *b) : b_(b) {}
     AudioComRef(const AudioComRef &o) : b_(o.b_) { if (b_) b_->pin(); }
     AudioComRef(AudioComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
-    AudioComRef &operator=(const AudioComRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
-    AudioComRef &operator=(AudioComRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
+    AudioComRef &operator=(const AudioComRef &o)
+    {
+        if (b_ != o.b_) {
+            AudioComBox<T> *old = b_;
+            b_ = o.b_;
+            if (b_) b_->pin();
+            if (old) old->unpin();
+        }
+        return *this;
+    }
+    AudioComRef &operator=(AudioComRef &&o) noexcept
+    {
+        if (this != &o) {
+            AudioComBox<T> *old = b_;
+            b_ = o.b_;
+            o.b_ = nullptr;
+            if (old) old->unpin();
+        }
+        return *this;
+    }
     ~AudioComRef() { reset(); }
     void reset() { AudioComBox<T> *old = b_; b_ = nullptr; if (old) old->unpin(); }
     AudioComBox<T> *operator->() const { return b_; }
