@@ -1731,7 +1731,8 @@ static WINAPI HRESULT tt_ClearHttpAcceptLanguageOptOut(void)
 static WINAPI HRESULT tt_GetHttpAcceptLanguageOptOut(BOOL *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    pthread_mutex_lock(&g_bcp47_lock); *out = g_bcp47_http_opt_out ? TRUE : FALSE; pthread_mutex_unlock(&g_bcp47_lock);
+    pthread_mutex_lock(&g_bcp47_lock); bool v = g_bcp47_http_opt_out; pthread_mutex_unlock(&g_bcp47_lock);
+    *out = v ? TRUE : FALSE;
     return S_OK;
 }
 static WINAPI HRESULT tt_SetHttpAcceptLanguageOptOut(BOOL val)
@@ -1768,7 +1769,8 @@ static WINAPI HRESULT tt_ClearUserLocaleFromLanguageProfileOptOut(void)
 static WINAPI HRESULT tt_GetUserLocaleFromLanguageProfileOptOut(BOOL *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    pthread_mutex_lock(&g_bcp47_lock); *out = g_bcp47_locale_opt_out ? TRUE : FALSE; pthread_mutex_unlock(&g_bcp47_lock);
+    pthread_mutex_lock(&g_bcp47_lock); bool v = g_bcp47_locale_opt_out; pthread_mutex_unlock(&g_bcp47_lock);
+    *out = v ? TRUE : FALSE;
     return S_OK;
 }
 static WINAPI HRESULT tt_SetUserLocaleFromLanguageProfileOptOut(BOOL val)

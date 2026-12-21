@@ -258,16 +258,13 @@ template <class T>
 inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
 {
     if (!p) return {};
-    if (addref) p->AddRef();
-    return std::shared_ptr<T>(p, [](T *q) { if (q) q->Release(); });
+    if (addref) { tt::AppCall app; p->AddRef(); }
+    return std::shared_ptr<T>(p, [](T *q) { if (q) { tt::AppCall app; q->Release(); } });
 }
 
-inline bool probe_com_obj(const void *p)
+inline bool probe_com_obj(const void *p, size_t min_slots = 3)
 {
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, p, sizeof vt);
-    return vt && tt_mem_readable(vt, sizeof(void *) * 3);
+    return tt_probe_com_iface(p, min_slots, true);
 }
 
 inline bool extract_variant_bstr(const VARIANT &v, BSTR *out)
@@ -1751,12 +1748,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
-            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             std::vector<uint8_t> raw;
             uint8_t chunk[4096];
             while (raw.size() < MAX_DOC_BYTES) {
                 ULONG got = 0;
-                HRESULT hr = pStm->Read(chunk, sizeof chunk, &got);
+                HRESULT hr;
+                { tt::AppCall app; hr = pStm->Read(chunk, sizeof chunk, &got); }
                 if (err_hr(hr)) return hr;
                 if (got == 0) break;
                 if (got > sizeof chunk) return E_FAIL;
@@ -1771,11 +1769,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
-            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
             std::u16string full = o_->serialize_html();
             std::string utf8 = u16_to_utf8(full);
             ULONG written = 0;
-            HRESULT hr = pStm->Write(utf8.data(), (ULONG)utf8.size(), &written);
+            HRESULT hr;
+            { tt::AppCall app; hr = pStm->Write(utf8.data(), (ULONG)utf8.size(), &written); }
             if (ok_hr(hr) && fClearDirty) {
                 pthread_mutex_lock(&o_->mu_); o_->dirty_ = false; pthread_mutex_unlock(&o_->mu_);
             }
@@ -1820,11 +1819,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI Load(BOOL, ttcom::IMoniker *pimkName, ttcom::IBindCtx *pibc, DWORD) override
         {
-            if (!probe_com_obj(pimkName)) return E_INVALIDARG;
+            if (!probe_com_obj(pimkName, 21)) return E_INVALIDARG;
             if (pibc && !probe_com_obj(pibc)) return E_INVALIDARG;
             WCHAR *disp = nullptr;
             std::u16string new_url;
-            if (ok_hr(pimkName->GetDisplayName(pibc, nullptr, &disp)) && disp) {
+            HRESULT ghr;
+            { tt::AppCall app; ghr = pimkName->GetDisplayName(pibc, nullptr, &disp); }
+            if (ok_hr(ghr) && disp) {
                 read_wstr(disp, new_url);
                 tt_CoTaskMemFree(disp);
             }
@@ -1962,19 +1963,22 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI SetExtent(DWORD, SIZE_m *psizel) override
         {
             if (!psizel || !tt_mem_readable(psizel, sizeof(SIZE_m))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); o_->extent_ = *psizel; pthread_mutex_unlock(&o_->mu_);
+            SIZE_m sz = *psizel;
+            pthread_mutex_lock(&o_->mu_); o_->extent_ = sz; pthread_mutex_unlock(&o_->mu_);
             return S_OK;
         }
         HRESULT WINAPI GetExtent(DWORD, SIZE_m *psizel) override
         {
             if (!psizel || !tt_mem_writable(psizel, sizeof(SIZE_m))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); *psizel = o_->extent_; pthread_mutex_unlock(&o_->mu_);
+            pthread_mutex_lock(&o_->mu_); SIZE_m sz = o_->extent_; pthread_mutex_unlock(&o_->mu_);
+            *psizel = sz;
             return S_OK;
         }
         HRESULT WINAPI Advise(tt::IUnknown *, DWORD *pdwConnection) override
         {
             if (!pdwConnection || !tt_mem_writable(pdwConnection, sizeof(DWORD))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); *pdwConnection = o_->next_advise_cookie_++; pthread_mutex_unlock(&o_->mu_);
+            pthread_mutex_lock(&o_->mu_); DWORD cookie = o_->next_advise_cookie_++; pthread_mutex_unlock(&o_->mu_);
+            *pdwConnection = cookie;
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD) override { return S_OK; }
@@ -2171,8 +2175,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER;
             pthread_mutex_lock(&o_->mu_);
-            *c = pos_cookie_;
+            DWORD val = pos_cookie_;
             pthread_mutex_unlock(&o_->mu_);
+            *c = val;
             return S_OK;
         }
     };
@@ -2207,7 +2212,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (pdwCookie && !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
             if (!probe_com_obj(pUnkSink)) return E_POINTER;
             void *disp = nullptr;
-            if (!ok_hr(pUnkSink->QueryInterface(IID_IDispatch_m, &disp)) || !disp) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = pUnkSink->QueryInterface(IID_IDispatch_m, &disp); }
+            if (!ok_hr(qhr) || !disp) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            if (!probe_com_obj(disp, 7)) {
+                if (probe_com_obj(disp, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(disp)->Release(); }
+                return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            }
             auto sink = make_com_ref(static_cast<IDispatch *>(disp), false);
             pthread_mutex_lock(&o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
@@ -2319,8 +2330,11 @@ public:
         static const GUID kGuidNull = {};
         DISPPARAMS dp = {};
         for (const auto &s : snap) {
-            if (s) s->Invoke(-609 /* DISPID_HTMLDOCUMENTEVENTS2_ONREADYSTATECHANGE */, kGuidNull, 0,
-                             1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+            if (s) {
+                tt::AppCall app;
+                s->Invoke(-609 /* DISPID_HTMLDOCUMENTEVENTS2_ONREADYSTATECHANGE */, kGuidNull, 0,
+                          1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+            }
         }
     }
 
@@ -3302,10 +3316,10 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI IsDirty() override { return S_FALSE; }
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
-            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             auto read_exact = [&](void *dst, ULONG n, HRESULT &hr_out) -> bool {
                 ULONG got = 0;
-                hr_out = pStm->Read(dst, n, &got);
+                { tt::AppCall app; hr_out = pStm->Read(dst, n, &got); }
                 return !err_hr(hr_out) && got == n;
             };
             uint32_t first = 0;
@@ -3383,7 +3397,7 @@ class CUriObj final : public IUri_m {
         }
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
-            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
             auto u = o_->acquire_inner();
             if (u) {
                 IPersistStream_m *ps = nullptr;
@@ -3396,6 +3410,7 @@ class CUriObj final : public IUri_m {
             /* Uninitialized CUri: 7-DWORD header + 0 property count (size 34 = 8*4 + 2). */
             DWORD hdr[8] = { 34, 0, 0, 0, 0, 0, 0, 0 };
             ULONG written = 0;
+            tt::AppCall app;
             return pStm->Write(hdr, sizeof hdr, &written);
         }
         HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
@@ -3455,7 +3470,7 @@ class CUriObj final : public IUri_m {
         }
         HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) override
         {
-            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
             auto u = o_->acquire_inner();
             if (u) {
@@ -3472,7 +3487,7 @@ class CUriObj final : public IUri_m {
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY;
             DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
             ULONG written = 0;
-            hr = pStm->Write(mhdr, sizeof mhdr, &written);
+            { tt::AppCall app; hr = pStm->Write(mhdr, sizeof mhdr, &written); }
             if (err_hr(hr)) return hr;
             return o_->persist_.Save(pStm, FALSE);
         }
@@ -3480,10 +3495,11 @@ class CUriObj final : public IUri_m {
         {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
-            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             DWORD mhdr[2] = {};
             ULONG got = 0;
-            HRESULT hr = pStm->Read(mhdr, sizeof mhdr, &got);
+            HRESULT hr;
+            { tt::AppCall app; hr = pStm->Read(mhdr, sizeof mhdr, &got); }
             if (err_hr(hr) || got != sizeof mhdr) return err_hr(hr) ? hr : E_FAIL;
             hr = o_->persist_.Load(pStm);
             if (err_hr(hr)) return hr;
@@ -3839,7 +3855,8 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         HRESULT WINAPI GetPriority(LONG *pnPriority) override
         {
             if (!pnPriority || !tt_mem_writable(pnPriority, sizeof(LONG))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); *pnPriority = o_->priority_; pthread_mutex_unlock(&o_->mu_);
+            pthread_mutex_lock(&o_->mu_); LONG val = o_->priority_; pthread_mutex_unlock(&o_->mu_);
+            *pnPriority = val;
             return S_OK;
         }
     };
@@ -4259,15 +4276,17 @@ public:
             *pcbRead = 0;
         }
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        std::vector<uint8_t> snap;
         pthread_mutex_lock(&mu_);
         size_t avail = (pos_ < data_.size()) ? (data_.size() - pos_) : 0;
         size_t n = (cb < avail) ? (size_t)cb : avail;
         if (n > 0) {
-            memcpy(pv, data_.data() + pos_, n);
+            snap.assign(data_.data() + pos_, data_.data() + pos_ + n);
             pos_ += n;
         }
         bool eof = (pos_ >= data_.size());
         pthread_mutex_unlock(&mu_);
+        if (n > 0) memcpy(pv, snap.data(), n);
         if (pcbRead) *pcbRead = (ULONG)n;
         if (kind_ == ProtoKind::File) return (n > 0 && !(n < cb && eof)) ? S_OK : S_FALSE;
         return (n > 0) ? S_OK : S_FALSE;

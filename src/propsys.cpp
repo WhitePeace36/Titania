@@ -3959,10 +3959,17 @@ struct PropSysStoreFactoryTearOff final : IDelayedPropertyStoreFactory {
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
         if (pUnkFactory) {
+            if (!tt_probe_com_iface(pUnkFactory, 3, true)) return E_INVALIDARG_;
             ICreateObject *co = nullptr;
-            if (pUnkFactory->QueryInterface(IID_ICreateObject, (void **)&co) == S_OK && co) {
-                HRESULT hr = co->CreateObject(&CLSID_InMemoryPropertyStore_, nullptr, riid, ppv);
-                co->Release();
+            HRESULT qhr;
+            { tt::AppCall app; qhr = pUnkFactory->QueryInterface(IID_ICreateObject, (void **)&co); }
+            if (qhr == S_OK && co) {
+                HRESULT hr = E_FAIL_;
+                if (tt_probe_com_iface(co, 4, true)) {
+                    tt::AppCall app;
+                    hr = co->CreateObject(&CLSID_InMemoryPropertyStore_, nullptr, riid, ppv);
+                }
+                if (tt_probe_com_iface(co, 3, true)) { tt::AppCall app; co->Release(); }
                 if (hr >= 0 && *ppv) return hr;
                 *ppv = nullptr;
             }
@@ -4262,14 +4269,16 @@ public:
 
 static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknown *ppss, DWORD grfMode, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    if (!ppss || !riid) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(ppss, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
     IPropertySetStorage_ps *pss = nullptr;
-    HRESULT hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss);
+    HRESULT hr;
+    { tt::AppCall app; hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE_;
+    if (!tt_probe_com_iface(pss, 3, true)) return E_INVALIDARG_;
     PropSetStoreAdapter *store = new (std::nothrow) PropSetStoreAdapter(pss, grfMode);
-    pss->Release();
+    { tt::AppCall app; pss->Release(); }
     if (!store) return E_OUTOFMEMORY_;
     hr = store->QueryInterface(*riid, ppv);
     store->Release();
@@ -4278,29 +4287,36 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknow
 
 static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWORD grfMode, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER_;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!punk) return E_POINTER_;
-    if (!riid) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(punk, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
     GUID target = read_guid(riid);
 
     /* If punk already implements IPropertyStore (or caller directly asks for IPropertyStoreCache /
      * INamedPropertyStore on it), return it directly without wrapping (M3). */
     IPropertyStore_ *ps = nullptr;
-    if (punk->QueryInterface(IID_IPropertyStore_, (void **)&ps) >= 0 && ps) {
-        HRESULT hr = ps->QueryInterface(target, ppv);
-        ps->Release();
+    HRESULT qhr;
+    { tt::AppCall app; qhr = punk->QueryInterface(IID_IPropertyStore_, (void **)&ps); }
+    if (qhr >= 0 && ps) {
+        HRESULT hr = E_FAIL_;
+        if (tt_probe_com_iface(ps, 3, true)) {
+            { tt::AppCall app; hr = ps->QueryInterface(target, ppv); }
+            { tt::AppCall app; ps->Release(); }
+        }
         return hr;
     }
     if (target == IID_IPropertyStoreCache_ || target == IID_INamedPropertyStore_) {
-        HRESULT hr = punk->QueryInterface(target, ppv);
+        HRESULT hr;
+        { tt::AppCall app; hr = punk->QueryInterface(target, ppv); }
         if (hr >= 0 && *ppv) return S_OK;
     }
 
     IPropertySetStorage_ps *pss = nullptr;
-    if (punk->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss) >= 0 && pss) {
+    { tt::AppCall app; qhr = punk->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
+    if (qhr >= 0 && pss) {
         HRESULT hr = tt_PSCreatePropertyStoreFromPropertySetStorage(pss, grfMode, riid, ppv);
-        pss->Release();
+        if (tt_probe_com_iface(pss, 3, true)) { tt::AppCall app; pss->Release(); }
         return hr;
     }
     return E_NOINTERFACE_;
@@ -4453,7 +4469,7 @@ class PropertyChangeArrayImpl final : public IPropertyChangeArray_ps {
     LONG refs_ = 1;
     std::vector<IPropertyChange_ps *> items_;
 public:
-    ~PropertyChangeArrayImpl() { for (auto *p : items_) if (p) p->Release(); }
+    ~PropertyChangeArrayImpl() { for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); } }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
@@ -4482,29 +4498,34 @@ public:
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(*riid)) || iIndex >= items_.size()) return E_INVALIDARG_;
+        tt::AppCall app;
         return items_[iIndex]->QueryInterface(*riid, ppv);
     }
     HRESULT WINAPI InsertAt(UINT iIndex, IPropertyChange_ps *ppropChange) override {
-        if (!ppropChange || iIndex > items_.size()) return E_INVALIDARG_;
-        ppropChange->AddRef();
+        if (!tt_probe_com_iface(ppropChange, 5, true) || iIndex > items_.size()) return E_INVALIDARG_;
+        { tt::AppCall app; ppropChange->AddRef(); }
         items_.insert(items_.begin() + iIndex, ppropChange);
         return S_OK;
     }
     HRESULT WINAPI Append(IPropertyChange_ps *ppropChange) override {
-        if (!ppropChange) return E_INVALIDARG_;
-        ppropChange->AddRef();
+        if (!tt_probe_com_iface(ppropChange, 5, true)) return E_INVALIDARG_;
+        { tt::AppCall app; ppropChange->AddRef(); }
         items_.push_back(ppropChange);
         return S_OK;
     }
     HRESULT WINAPI AppendOrReplace(IPropertyChange_ps *ppropChange) override {
-        if (!ppropChange) return E_INVALIDARG_;
+        if (!tt_probe_com_iface(ppropChange, 5, true)) return E_INVALIDARG_;
         PROPERTYKEY k{};
-        if (ppropChange->GetPropertyKey(&k) >= 0) {
+        HRESULT ghr;
+        { tt::AppCall app; ghr = ppropChange->GetPropertyKey(&k); }
+        if (ghr >= 0) {
             for (auto &it : items_) {
                 PROPERTYKEY ek{};
-                if (it->GetPropertyKey(&ek) >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid) {
-                    ppropChange->AddRef();
-                    it->Release();
+                HRESULT ehr;
+                { tt::AppCall app; ehr = it->GetPropertyKey(&ek); }
+                if (ehr >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid) {
+                    { tt::AppCall app; ppropChange->AddRef(); }
+                    { tt::AppCall app; it->Release(); }
                     it = ppropChange;
                     return S_OK;
                 }
@@ -4514,7 +4535,7 @@ public:
     }
     HRESULT WINAPI RemoveAt(UINT iIndex) override {
         if (iIndex >= items_.size()) return E_INVALIDARG_;
-        items_[iIndex]->Release();
+        { tt::AppCall app; items_[iIndex]->Release(); }
         items_.erase(items_.begin() + iIndex);
         return S_OK;
     }
@@ -4523,7 +4544,9 @@ public:
         PROPERTYKEY k = read_pkey(key);
         for (auto *it : items_) {
             PROPERTYKEY ek{};
-            if (it->GetPropertyKey(&ek) >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid) return S_OK;
+            HRESULT ehr;
+            { tt::AppCall app; ehr = it->GetPropertyKey(&ek); }
+            if (ehr >= 0 && ek.pid == k.pid && ek.fmtid == k.fmtid) return S_OK;
         }
         return E_FAIL_;
     }
@@ -5589,14 +5612,15 @@ static WINAPI HRESULT tt_PSFormatPropertyValue(IPropertyStore_ *pps, IPropertyDe
 {
     if (!ppszDisplay || !tt_mem_writable(ppszDisplay, sizeof(*ppszDisplay))) return E_POINTER_;
     *ppszDisplay = nullptr;
-    if (!pps || !ppd) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pps, 6, true) || !tt_probe_com_iface(ppd, 23, true)) return E_INVALIDARG_;
     PROPERTYKEY key{};
-    HRESULT hr = ppd->GetPropertyKey(&key);
+    HRESULT hr;
+    { tt::AppCall app; hr = ppd->GetPropertyKey(&key); }
     if (hr < 0) return hr;
     PROPVARIANT pv = {};
-    hr = pps->GetValue(&key, &pv);
+    { tt::AppCall app; hr = pps->GetValue(&key, &pv); }
     if (hr < 0) return hr;
-    hr = ppd->FormatForDisplay(&pv, pdff, ppszDisplay);
+    { tt::AppCall app; hr = ppd->FormatForDisplay(&pv, pdff, ppszDisplay); }
     pv_clear(&pv);
     return hr;
 }
@@ -5617,19 +5641,25 @@ static WINAPI HRESULT tt_PSGetPropertyValue(IPropertyStore_ *pps, IPropertyDescr
 {
     if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PV))) return E_POINTER_;
     PV empty = {}; write_pv(ppropvar, empty);
-    if (!pps || !ppd) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pps, 6, true) || !tt_probe_com_iface(ppd, 4, true)) return E_INVALIDARG_;
     PROPERTYKEY key{};
-    HRESULT hr = ppd->GetPropertyKey(&key);
+    HRESULT hr;
+    { tt::AppCall app; hr = ppd->GetPropertyKey(&key); }
     if (hr < 0) return hr;
+    tt::AppCall app;
     return pps->GetValue(&key, ppropvar);
 }
 
 static WINAPI HRESULT tt_PSSetPropertyValue(IPropertyStore_ *pps, IPropertyDescription_ *ppd, const PROPVARIANT *propvar)
 {
-    if (!pps || !ppd || !propvar) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pps, 7, true) || !tt_probe_com_iface(ppd, 4, true) ||
+        !propvar || !tt_mem_readable(propvar, sizeof(PV)))
+        return E_INVALIDARG_;
     PROPERTYKEY key{};
-    HRESULT hr = ppd->GetPropertyKey(&key);
+    HRESULT hr;
+    { tt::AppCall app; hr = ppd->GetPropertyKey(&key); }
     if (hr < 0) return hr;
+    tt::AppCall app;
     return pps->SetValue(&key, propvar);
 }
 
@@ -5637,7 +5667,8 @@ static WINAPI HRESULT tt_PSCreateAdapterFromPropertyStore(IPropertyStore_ *pps, 
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    if (!pps || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pps, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    tt::AppCall app;
     return pps->QueryInterface(*riid, ppv);
 }
 
@@ -5656,28 +5687,39 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
     if (!m) return E_OUTOFMEMORY_;
     for (DWORD i = 0; i < cStores; i++) {
         if (!prgpunkStores[i]) continue;
+        if (!tt_probe_com_iface(prgpunkStores[i], 3, true)) { m->Release(); return E_INVALIDARG_; }
         IPropertyStore_ *ps = nullptr;
-        if (prgpunkStores[i]->QueryInterface(IID_IPropertyStore_, (void **)&ps) >= 0 && ps) {
-            DWORD cnt = 0;
-            if (ps->GetCount(&cnt) >= 0) {
-                for (DWORD j = 0; j < cnt; j++) {
-                    PROPERTYKEY k{};
-                    if (ps->GetAt(j, &k) >= 0) {
-                        PROPVARIANT cur = {};
-                        m->GetValue(&k, &cur);
-                        PV cv = read_pv(&cur);
-                        pv_clear(&cur);
-                        if (cv.vt == VT_EMPTY) {
-                            PROPVARIANT val = {};
-                            if (ps->GetValue(&k, &val) >= 0) {
-                                m->SetValue(&k, &val);
-                                pv_clear(&val);
+        HRESULT qhr;
+        { tt::AppCall app; qhr = prgpunkStores[i]->QueryInterface(IID_IPropertyStore_, (void **)&ps); }
+        if (qhr >= 0 && ps) {
+            if (tt_probe_com_iface(ps, 6, true)) {
+                DWORD cnt = 0;
+                HRESULT chr;
+                { tt::AppCall app; chr = ps->GetCount(&cnt); }
+                if (chr >= 0) {
+                    for (DWORD j = 0; j < cnt; j++) {
+                        PROPERTYKEY k{};
+                        HRESULT ahr;
+                        { tt::AppCall app; ahr = ps->GetAt(j, &k); }
+                        if (ahr >= 0) {
+                            PROPVARIANT cur = {};
+                            m->GetValue(&k, &cur);
+                            PV cv = read_pv(&cur);
+                            pv_clear(&cur);
+                            if (cv.vt == VT_EMPTY) {
+                                PROPVARIANT val = {};
+                                HRESULT vhr;
+                                { tt::AppCall app; vhr = ps->GetValue(&k, &val); }
+                                if (vhr >= 0) {
+                                    m->SetValue(&k, &val);
+                                    pv_clear(&val);
+                                }
                             }
                         }
                     }
                 }
             }
-            ps->Release();
+            if (tt_probe_com_iface(ps, 3, true)) { tt::AppCall app; ps->Release(); }
         }
     }
     HRESULT hr = m->QueryInterface(*riid, ppv);
@@ -5746,8 +5788,9 @@ static WINAPI HRESULT tt_PSGetItemPropertyHandler(tt::IUnknown *punkItem, BOOL f
     (void)fReadWrite;
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
-    if (!punkItem || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
-    HRESULT hr = punkItem->QueryInterface(*riid, ppv);
+    if (!tt_probe_com_iface(punkItem, 3, true) || !riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
+    HRESULT hr;
+    { tt::AppCall app; hr = punkItem->QueryInterface(*riid, ppv); }
     if (hr >= 0) return hr;
     return tt_PSCreateMemoryPropertyStore(riid, ppv);
 }

@@ -2859,10 +2859,13 @@ static WINAPI DWORD tt_NetpOpenConfigData(LPVOID *config_handle, LPCWSTR unc_ser
     std::u16string sec;
     if (!read_guest_wstr(section_name, sec, 256)) return ERROR_NOACCESS;
     if (sec.empty()) return ERROR_INVALID_PARAMETER;
-    auto &es = ext_state();
-    tt::ScopedLock lk(es.mu);
-    uintptr_t h = (uintptr_t)(0x4E430000u + es.next_cfg_handle++);
-    es.cfg_handles[h] = upper_u16(sec);
+    uintptr_t h = 0;
+    {
+        auto &es = ext_state();
+        tt::ScopedLock lk(es.mu);
+        h = (uintptr_t)(0x4E430000u + es.next_cfg_handle++);
+        es.cfg_handles[h] = upper_u16(sec);
+    }
     *config_handle = (LPVOID)h;
     return NERR_Success_;
 }

@@ -303,10 +303,13 @@ static WINAPI BOOL tt_AuthzInitializeResourceManager(DWORD flags, PFN_AUTHZ_DYNA
     rm.free_groups_cb = free_dyn_groups;
     rm.name = std::move(name);
 
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.rms.emplace(h, std::move(rm));
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        h = (HANDLE)(st.next_id++);
+        st.rms.emplace(h, std::move(rm));
+    }
     *handle = h;
     return TRUE;
 }
@@ -730,18 +733,21 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
         added_restricted.push_back({ std::move(b), sa.Attributes ? sa.Attributes : SE_GROUP_ENABLED_ });
     }
 
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.ctxs.find(client_context);
-    if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    AuthzClientCtx nc = it->second;
-    nc.dyn_groups_ptr = nullptr;
-    nc.dyn_restricted_ptr = nullptr;
-    for (auto &e : added_groups) nc.groups.push_back(std::move(e));
-    for (auto &e : added_restricted) nc.restricted_sids.push_back(std::move(e));
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.ctxs[h] = std::move(nc);
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.ctxs.find(client_context);
+        if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        AuthzClientCtx nc = it->second;
+        nc.dyn_groups_ptr = nullptr;
+        nc.dyn_restricted_ptr = nullptr;
+        for (auto &e : added_groups) nc.groups.push_back(std::move(e));
+        for (auto &e : added_restricted) nc.restricted_sids.push_back(std::move(e));
+        h = (HANDLE)(st.next_id++);
+        st.ctxs[h] = std::move(nc);
+    }
     *new_context = h;
     return TRUE;
 }
@@ -812,18 +818,21 @@ static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE
         if (!tt_mem_readable(expiration_time, sizeof(exp))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         memcpy(&exp, expiration_time, sizeof(exp));
     }
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.ctxs.find(client_context);
-    if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    AuthzClientCtx nc = it->second;
-    nc.dyn_groups_ptr = nullptr;
-    nc.dyn_restricted_ptr = nullptr;
-    nc.id = identifier;
-    if (expiration_time) nc.expire_time = exp;
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.ctxs[h] = std::move(nc);
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.ctxs.find(client_context);
+        if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        AuthzClientCtx nc = it->second;
+        nc.dyn_groups_ptr = nullptr;
+        nc.dyn_restricted_ptr = nullptr;
+        nc.id = identifier;
+        if (expiration_time) nc.expire_time = exp;
+        h = (HANDLE)(st.next_id++);
+        st.ctxs[h] = std::move(nc);
+    }
     *new_context = h;
     return TRUE;
 }
@@ -984,11 +993,14 @@ static CDECL BOOL tt_AuthzInitializeObjectAccessAuditEvent(DWORD flags, HANDLE a
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    if (st.audit_events.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.audit_events.insert(h);
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        if (st.audit_events.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        h = (HANDLE)(st.next_id++);
+        st.audit_events.insert(h);
+    }
     *audit_event = h;
     return TRUE;
 }
@@ -1082,26 +1094,36 @@ static WINAPI BOOL tt_AuthzRegisterSecurityEventSource(DWORD flags, const WCHAR 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    if (st.event_providers.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.event_providers.insert(h);
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        if (st.event_providers.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        h = (HANDLE)(st.next_id++);
+        st.event_providers.insert(h);
+    }
     *provider = h;
     return TRUE;
 }
 
 static WINAPI BOOL tt_AuthzUnregisterSecurityEventSource(DWORD flags, HANDLE *provider)
 {
-    if (flags != 0 || !provider || !tt_mem_writable(provider, sizeof(*provider)) || !*provider) {
+    if (flags != 0 || !provider || !tt_mem_writable(provider, sizeof(*provider))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.event_providers.find(*provider);
-    if (it == st.event_providers.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    st.event_providers.erase(it);
+    HANDLE cur = *provider;
+    if (!cur) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        auto it = st.event_providers.find(cur);
+        if (it == st.event_providers.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        st.event_providers.erase(it);
+    }
     *provider = nullptr;
     return TRUE;
 }
@@ -1150,9 +1172,11 @@ static WINAPI BOOL tt_AuthziAllocateAuditParams(void **ppParams, USHORT num_para
     size_t sz = 32u + (size_t)num_params * 32u;
     void *mem = calloc(1, sz);
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    st.audit_params.insert(mem);
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        st.audit_params.insert(mem);
+    }
     *ppParams = mem;
     return TRUE;
 }
@@ -1202,11 +1226,14 @@ static WINAPI BOOL tt_AuthziInitializeAuditEventType(DWORD flags, USHORT categor
         return FALSE;
     }
     *event_type = nullptr;
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    if (st.audit_event_types.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.audit_event_types.insert(h);
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        if (st.audit_event_types.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        h = (HANDLE)(st.next_id++);
+        st.audit_event_types.insert(h);
+    }
     *event_type = h;
     return TRUE;
 }
@@ -1244,11 +1271,14 @@ static WINAPI BOOL tt_AuthziInitializeAuditQueue(HANDLE rm, DWORD flags, DWORD h
         return FALSE;
     }
     *queue = nullptr;
-    auto &st = authz_state();
-    tt::ScopedLock lk(st.mu);
-    if (st.audit_queues.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    HANDLE h = (HANDLE)(st.next_id++);
-    st.audit_queues.insert(h);
+    HANDLE h = nullptr;
+    {
+        auto &st = authz_state();
+        tt::ScopedLock lk(st.mu);
+        if (st.audit_queues.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        h = (HANDLE)(st.next_id++);
+        st.audit_queues.insert(h);
+    }
     *queue = h;
     return TRUE;
 }
@@ -3295,10 +3325,13 @@ static WINAPI DWORD tt_NPOpenEnum(DWORD scope, DWORD type, DWORD usage, void *lp
     (void)scope; (void)type; (void)usage;
     if (!lphEnum || !tt_mem_writable(lphEnum, sizeof(*lphEnum))) return ERROR_INVALID_PARAMETER;
     if (lpNetResource && !tt_mem_readable(lpNetResource, 32)) return ERROR_INVALID_PARAMETER;
-    auto &st = dav_state();
-    tt::ScopedLock lk(st.mu);
-    HANDLE h = (HANDLE)(uintptr_t)(st.next_enum++);
-    st.enums.insert(h);
+    HANDLE h = nullptr;
+    {
+        auto &st = dav_state();
+        tt::ScopedLock lk(st.mu);
+        h = (HANDLE)(uintptr_t)(st.next_enum++);
+        st.enums.insert(h);
+    }
     *lphEnum = h;
     return WN_SUCCESS_;
 }

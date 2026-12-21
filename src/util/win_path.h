@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <type_traits>
+#include <utility>
 #include "ascii.h"
 #include "guid.h"
 
@@ -186,4 +187,27 @@ static inline bool tt_win_path_is_root(const C *p)
     if (p[0] == '\\' && p[1] == '\\') return false;
     if (p[0] == '\\') return !p[1];
     return tt_win_path_is_drive(p) && p[2] == '\\' && !p[3];
+}
+
+/* Reject Linux/ext4 directory-entry names that cannot safely be joined into a Windows
+ * child path: empty, ".", "..", separators '\' or '/', control chars < 0x20, and (unless
+ * the caller promotes trailing '.' / ' ' to a verbatim "\\?\" path) trailing '.' / ' '. */
+template <typename C>
+static inline bool tt_is_safe_win_child_name(const C *p, size_t n, bool allow_trailing_dot_space = false)
+{
+    if (!p || !n) return false;
+    if ((n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) return false;
+    uint32_t last = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = static_cast<uint32_t>(static_cast<typename std::make_unsigned<C>::type>(p[i]));
+        if (c < 0x20u || c == '\\' || c == '/') return false;
+        last = c;
+    }
+    return allow_trailing_dot_space || (last != '.' && last != ' ');
+}
+
+template <typename S, typename = decltype(std::declval<const S &>().data(), std::declval<const S &>().size())>
+static inline bool tt_is_safe_win_child_name(const S &s, bool allow_trailing_dot_space = false)
+{
+    return tt_is_safe_win_child_name(s.data(), s.size(), allow_trailing_dot_space);
 }

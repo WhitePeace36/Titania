@@ -8,6 +8,8 @@
  * Exit code 0; 1 for a bad switch, a name that matches nothing or a change that failed.
  */
 #include "cli_internal.h"
+#include "util/win_path.h"
+#include <sys/stat.h>
 
 namespace cli {
 namespace {
@@ -21,6 +23,18 @@ const HANDLE BAD = (HANDLE)(LONG_PTR)-1;
 
 struct Op { DWORD set = 0, clear = 0; bool sub = false, dirs = false; };
 
+/* live file symlinks do not carry FILE_ATTRIBUTE_REPARSE_POINT; never follow them into SetFileAttributesW */
+bool is_unix_symlink(const ws &path)
+{
+    std::string u8 = to_u8(path);
+    char *u = u8.empty() ? nullptr : tt_win_to_unix(u8.c_str());
+    if (!u) return false;
+    struct stat st;
+    bool lnk = !lstat(u, &st) && S_ISLNK(st.st_mode);
+    free(u);
+    return lnk;
+}
+
 /* one name: its line, or the change; false when the change failed */
 bool apply(const Op &op, const ws &path, DWORD a)
 {
@@ -33,6 +47,7 @@ bool apply(const Op &op, const ws &path, DWORD a)
     }
     if ((a & 0x04) && !(both & 0x04)) { out(u"Not resetting system file - " + path + u"\n"); return true; }
     if ((a & 0x02) && !(both & 0x02)) { out(u"Not resetting hidden file - " + path + u"\n"); return true; }
+    if ((a & 0x400u) || is_unix_symlink(path)) { out(u"Access denied - " + path + u"\n"); return false; }
     DWORD n = ((a & SETTABLE) | op.set) & ~op.clear;
     if (SetFileAttributesW_()(W(path), n ? n : 0x80 /* FILE_ATTRIBUTE_NORMAL */)) return true;
     out(u"Access denied - " + path + u"\n");
@@ -48,7 +63,8 @@ int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed)
     if (h != BAD) {
         do {
             ws n((const char16_t *)fd.name);
-            if (n == u"." || n == u"..") continue;
+            if (!tt_is_safe_win_child_name(n)) continue;
+            if (fd.attr & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
             if ((fd.attr & 0x10) && !op.dirs && !named) continue;
             found++;
             if (!apply(op, dir + n, fd.attr)) failed = true;
@@ -59,7 +75,7 @@ int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed)
     std::vector<ws> subs;   /* closed before recursing: no open search per level of a deep tree */
     do {
         ws n((const char16_t *)fd.name);
-        if ((fd.attr & 0x10) && !(fd.attr & 0x400) && n != u"." && n != u"..") subs.push_back(dir + n + u"\\");
+        if ((fd.attr & 0x10) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) subs.push_back(dir + n + u"\\");
     } while (FindNextFileW_()(h, &fd));
     FindClose_()(h);
     for (const ws &d : subs) found += walk(op, d, pat, named, failed);

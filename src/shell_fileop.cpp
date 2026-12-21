@@ -9,6 +9,7 @@
 #include "user.h"
 #include "util/k32_alloc.h"
 #include "util/url_pct.h"
+#include "util/win_path.h"
 #include <dirent.h>
 #include <unistd.h>
 #include <fnmatch.h>
@@ -319,7 +320,7 @@ static ws join(const ws &d, const ws &n)
     return p;
 }
 static bool has_wild(const ws &p) { return leaf(p).find_first_of(u"*?") != ws::npos; }
-static bool no_windows_name(const ws &n) { return n.find('\\') != ws::npos; }   /* a host name that would lead elsewhere */
+static bool no_windows_name(const ws &n) { return !tt_is_safe_win_child_name(n, /*allow_trailing_dot_space=*/true); }   /* join() promotes trailing ./space to \\?\ */
 static std::string ux(const ws &w)
 {
     tt::U8 u(W(w));

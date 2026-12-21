@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
+#include "util/guest_probe.h"
 #include "com.h"
 #include "com_server.h"
 #include "com_moniker.h"
@@ -1120,12 +1121,13 @@ static HRESULT write_len_str(IStream_hl *stm, const std::u16string &s)
 {
     DWORD len = (DWORD)(s.size() + 1);
     ULONG wr = 0;
-    HRESULT hr = stm->Write(&len, sizeof len, &wr);
+    HRESULT hr;
+    { tt::AppCall app; hr = stm->Write(&len, sizeof len, &wr); }
     if (FAILED(hr) || wr != sizeof len) return FAILED(hr) ? hr : E_FAIL_;
     std::u16string tmp = s;
     tmp.push_back(0);
     DWORD bytes = (DWORD)(tmp.size() * sizeof(WCHAR));
-    hr = stm->Write(tmp.data(), bytes, &wr);
+    { tt::AppCall app; hr = stm->Write(tmp.data(), bytes, &wr); }
     return (FAILED(hr) || wr != bytes) ? (FAILED(hr) ? hr : E_FAIL_) : S_OK;
 }
 
@@ -1133,12 +1135,13 @@ static HRESULT read_len_str(IStream_hl *stm, std::u16string &out)
 {
     DWORD len = 0;
     ULONG rd = 0;
-    HRESULT hr = stm->Read(&len, sizeof len, &rd);
+    HRESULT hr;
+    { tt::AppCall app; hr = stm->Read(&len, sizeof len, &rd); }
     if (FAILED(hr) || rd != sizeof len) return FAILED(hr) ? hr : E_FAIL_;
     if (len == 0 || len > MAX_HL_STR) return E_FAIL_;
     std::u16string tmp(len, 0);
     DWORD bytes = (DWORD)(len * sizeof(WCHAR));
-    hr = stm->Read(tmp.data(), bytes, &rd);
+    { tt::AppCall app; hr = stm->Read(tmp.data(), bytes, &rd); }
     if (FAILED(hr) || rd != bytes) return FAILED(hr) ? hr : E_FAIL_;
     while (!tmp.empty() && tmp.back() == 0) tmp.pop_back();
     out = std::move(tmp);
@@ -1148,7 +1151,7 @@ static HRESULT read_len_str(IStream_hl *stm, std::u16string &out)
 HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
 {
     (void)fClearDirty;
-    if (!pStm) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG_;
     pthread_mutex_lock(&owner_->lock_);
     std::shared_ptr<ttcom::IMoniker> mk = owner_->moniker_;
     bool hf = owner_->has_friendly_, hl = owner_->has_location_, hfr = owner_->has_frame_;
@@ -1168,8 +1171,9 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
     if (hfr) flags |= 0x80;
 
     ULONG wr = 0;
-    HRESULT hr = pStm->Write(&ver, sizeof ver, &wr);
-    if (SUCCEEDED(hr)) hr = pStm->Write(&flags, sizeof flags, &wr);
+    HRESULT hr;
+    { tt::AppCall app; hr = pStm->Write(&ver, sizeof ver, &wr); }
+    if (SUCCEEDED(hr)) { tt::AppCall app; hr = pStm->Write(&flags, sizeof flags, &wr); }
     if (SUCCEEDED(hr) && hf) hr = write_len_str(pStm, fn);
     if (SUCCEEDED(hr) && hfr) hr = write_len_str(pStm, fr);
     if (SUCCEEDED(hr) && mk) hr = save(mk.get(), pStm);
@@ -1179,12 +1183,13 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
 
 HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
 {
-    if (!pStm) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pStm, 4, true)) return E_INVALIDARG_;
     DWORD ver = 0, flags = 0;
     ULONG rd = 0;
-    HRESULT hr = pStm->Read(&ver, sizeof ver, &rd);
+    HRESULT hr;
+    { tt::AppCall app; hr = pStm->Read(&ver, sizeof ver, &rd); }
     if (FAILED(hr) || rd != sizeof ver) return E_FAIL_;
-    hr = pStm->Read(&flags, sizeof flags, &rd);
+    { tt::AppCall app; hr = pStm->Read(&flags, sizeof flags, &rd); }
     if (FAILED(hr) || rd != sizeof flags) return E_FAIL_;
 
     std::u16string fn, fr, loc;
@@ -2477,21 +2482,25 @@ static WINAPI HRESULT tt_HlinkResolveStringForData(const WCHAR *pwzReference, DW
 
 static WINAPI HRESULT tt_OleSaveToStreamEx(tt::IUnknown *piunk, IStream_hl *pistm, BOOL fClearDirty)
 {
-    if (!piunk || !pistm) return E_INVALIDARG_;
-    if (!tt_mem_readable(piunk, sizeof(void *)) || !tt_mem_readable(pistm, sizeof(void *)))
+    if (!tt_probe_com_iface(piunk, 3, true) || !tt_probe_com_iface(pistm, 5, true))
         return E_INVALIDARG_;
     IPersistStream_hl *ps = nullptr;
-    HRESULT hr = piunk->QueryInterface(IID_IPersistStream_hl, (void **)&ps);
+    HRESULT hr;
+    { tt::AppCall app; hr = piunk->QueryInterface(IID_IPersistStream_hl, (void **)&ps); }
     if (FAILED(hr) || !ps) return FAILED(hr) ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(ps, 7, true)) {
+        if (tt_probe_com_iface(ps, 3, true)) { tt::AppCall app; ps->Release(); }
+        return E_FAIL_;
+    }
 
     GUID clsid{};
-    hr = ps->GetClassID(&clsid);
+    { tt::AppCall app; hr = ps->GetClassID(&clsid); }
     if (SUCCEEDED(hr)) {
         ULONG written = 0;
-        hr = pistm->Write(&clsid, sizeof(GUID), &written);
-        if (SUCCEEDED(hr)) hr = ps->Save(pistm, fClearDirty);
+        { tt::AppCall app; hr = pistm->Write(&clsid, sizeof(GUID), &written); }
+        if (SUCCEEDED(hr)) { tt::AppCall app; hr = ps->Save(pistm, fClearDirty); }
     }
-    ps->Release();
+    { tt::AppCall app; ps->Release(); }
     return hr;
 }
 
@@ -2501,8 +2510,8 @@ static WINAPI HRESULT tt_HlinkPreprocessMoniker(ttcom::IBindCtx *pibc, ttcom::IM
     (void)pibc;
     if (!ppimkOut || !tt_mem_writable(ppimkOut, sizeof(ttcom::IMoniker *))) return E_INVALIDARG_;
     *ppimkOut = nullptr;
-    if (!pimkIn || !tt_mem_readable(pimkIn, sizeof(void *))) return E_INVALIDARG_;
-    pimkIn->AddRef();
+    if (!tt_probe_com_iface(pimkIn, 3, true)) return E_INVALIDARG_;
+    { tt::AppCall app; pimkIn->AddRef(); }
     *ppimkOut = pimkIn;
     return S_OK;
 }

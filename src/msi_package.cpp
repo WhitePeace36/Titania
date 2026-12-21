@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <climits>
 #include "util/fnv1a.h"
+#include "util/win_path.h"
 
 namespace msi {
 
@@ -4084,7 +4085,7 @@ static UINT act_move_files(Package *p)
                     do {
                         if (fd.attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) continue;
                         ustr fn = wz(fd.name);
-                        if (fn == u"." || fn == u"..") continue;
+                        if (!tt_is_safe_win_child_name(fn) || !safe_component(fn)) continue;
                         ustr out = (!dname.empty() && !used_dname) ? dname : fn;
                         if (!dname.empty()) used_dname = true;
                         if (safe_component(out)) transfer(with_bs(sdir) + fn, ddir + out);

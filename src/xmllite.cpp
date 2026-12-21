@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "util/str_conv.h"
+#include "util/guest_probe.h"
 
 /* ================================================================== COM interfaces
  * (Outside anonymous namespace per CLAUDE.md: COM interfaces called on/by guest objects.) */
@@ -646,7 +647,11 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
 
     void reset_stream_state()
     {
-        if (stream_) { stream_->Release(); stream_ = nullptr; }
+        if (stream_) {
+            ISequentialStream_xl *s = stream_;
+            stream_ = nullptr;
+            if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+        }
         if (input_obj_) { input_obj_->Release(); input_obj_ = nullptr; }
         raw_bytes_.clear();
         buf_.clear();
@@ -938,7 +943,8 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         if (!stream_) return E_FAIL_;
         uint8_t chunk[16384];
         ULONG got = 0;
-        HRESULT hr = stream_->Read(chunk, sizeof chunk, &got);
+        HRESULT hr;
+        { tt::AppCall app; hr = stream_->Read(chunk, sizeof chunk, &got); }
         if (FAILED(hr)) return hr;
         if (got == 0) {
             stream_eof_ = true;
@@ -1052,30 +1058,58 @@ public:
             read_state_ = XMLREADSTATE_Initial;
             return S_OK;
         }
+        if (!tt_probe_com_iface(input, 3, true)) {
+            read_state_ = XMLREADSTATE_Closed;
+            return E_INVALIDARG_;
+        }
 
         tt::IUnknown *ri = nullptr;
-        if (SUCCEEDED(input->QueryInterface(IID_IXmlReaderInput_, (void **)&ri)) && ri) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = input->QueryInterface(IID_IXmlReaderInput_, (void **)&ri); }
+        if (SUCCEEDED(qhr) && ri) {
             tt::IUnknown *own = nullptr;
-            bool is_own = SUCCEEDED(ri->QueryInterface(IID_TT_XmlReaderInput_, (void **)&own)) && own;
-            ri->Release();
+            bool is_own = false;
+            if (tt_probe_com_iface(ri, 3, true)) {
+                HRESULT ohr;
+                { tt::AppCall app; ohr = ri->QueryInterface(IID_TT_XmlReaderInput_, (void **)&own); }
+                is_own = SUCCEEDED(ohr) && own;
+                { tt::AppCall app; ri->Release(); }
+            }
             if (is_own) {
                 auto *obj = static_cast<XmlReaderInputObj *>(own);
                 input_obj_ = obj; /* transfer ref */
                 base_uri_ = obj->base_uri();
                 tt::IUnknown *inner = obj->raw_input();
-                if (!inner) {
+                if (!inner || !tt_probe_com_iface(inner, 3, true)) {
                     read_state_ = XMLREADSTATE_Closed;
-                    return E_NOINTERFACE;
+                    return inner ? E_INVALIDARG_ : E_NOINTERFACE;
                 }
                 IStream_xl *stm = nullptr;
-                if (SUCCEEDED(inner->QueryInterface(IID_IStream_xl, (void **)&stm)) && stm) {
+                HRESULT shr;
+                { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
+                if (SUCCEEDED(shr) && stm) {
+                    if (!tt_probe_com_iface(stm, 4, true)) {
+                        if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+                        read_state_ = XMLREADSTATE_Closed;
+                        return E_INVALIDARG_;
+                    }
                     stream_ = stm;
-                } else if (SUCCEEDED(inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_)) && stream_) {
-                    /* ok */
                 } else {
-                    /* Win7+/Win11 retains input_obj_ ref even when inner stream QI fails */
-                    read_state_ = XMLREADSTATE_Closed;
-                    return E_NOINTERFACE;
+                    { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
+                    if (SUCCEEDED(shr) && stream_) {
+                        if (!tt_probe_com_iface(stream_, 4, true)) {
+                            ISequentialStream_xl *bad = stream_;
+                            stream_ = nullptr;
+                            if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+                            read_state_ = XMLREADSTATE_Closed;
+                            return E_INVALIDARG_;
+                        }
+                    } else {
+                        /* Win7+/Win11 retains input_obj_ ref even when inner stream QI fails */
+                        stream_ = nullptr;
+                        read_state_ = XMLREADSTATE_Closed;
+                        return E_NOINTERFACE;
+                    }
                 }
                 read_state_ = XMLREADSTATE_Initial;
                 return S_OK;
@@ -1083,13 +1117,30 @@ public:
         }
 
         IStream_xl *stm = nullptr;
-        if (SUCCEEDED(input->QueryInterface(IID_IStream_xl, (void **)&stm)) && stm) {
+        HRESULT shr;
+        { tt::AppCall app; shr = input->QueryInterface(IID_IStream_xl, (void **)&stm); }
+        if (SUCCEEDED(shr) && stm) {
+            if (!tt_probe_com_iface(stm, 4, true)) {
+                if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+                read_state_ = XMLREADSTATE_Closed;
+                return E_INVALIDARG_;
+            }
             stream_ = stm;
-        } else if (SUCCEEDED(input->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_)) && stream_) {
-            /* ok */
         } else {
-            read_state_ = XMLREADSTATE_Closed;
-            return E_NOINTERFACE;
+            { tt::AppCall app; shr = input->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
+            if (SUCCEEDED(shr) && stream_) {
+                if (!tt_probe_com_iface(stream_, 4, true)) {
+                    ISequentialStream_xl *bad = stream_;
+                    stream_ = nullptr;
+                    if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+                    read_state_ = XMLREADSTATE_Closed;
+                    return E_INVALIDARG_;
+                }
+            } else {
+                stream_ = nullptr;
+                read_state_ = XMLREADSTATE_Closed;
+                return E_NOINTERFACE;
+            }
         }
         read_state_ = XMLREADSTATE_Initial;
         return S_OK;
@@ -1880,7 +1931,11 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
 
     void reset_output()
     {
-        if (stream_) { stream_->Release(); stream_ = nullptr; }
+        if (stream_) {
+            ISequentialStream_xl *s = stream_;
+            stream_ = nullptr;
+            if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+        }
         if (output_obj_) { output_obj_->Release(); output_obj_ = nullptr; }
         codepage_ = 65001;
         encoding_invalid_ = false;
@@ -2040,14 +2095,16 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         if (bytes.empty()) {
             uint8_t zero = 0;
             ULONG wr = 0;
-            HRESULT hr = stream_->Write(&zero, 0, &wr);
+            HRESULT hr;
+            { tt::AppCall app; hr = stream_->Write(&zero, 0, &wr); }
             return FAILED(hr) ? hr : S_OK;
         }
         size_t off = 0;
         while (off < bytes.size()) {
             ULONG chunk = (bytes.size() - off > 0x100000) ? 0x100000 : (ULONG)(bytes.size() - off);
             ULONG wr = 0;
-            HRESULT hr = stream_->Write(bytes.data() + off, chunk, &wr);
+            HRESULT hr;
+            { tt::AppCall app; hr = stream_->Write(bytes.data() + off, chunk, &wr); }
             if (FAILED(hr)) return hr;
             if (wr == 0) return E_FAIL_;
             off += wr;
@@ -2255,12 +2312,20 @@ public:
         }
         reset_output();
         if (!pOutput) return S_OK;
+        if (!tt_probe_com_iface(pOutput, 3, true)) return E_INVALIDARG_;
 
         tt::IUnknown *wo = nullptr;
-        if (SUCCEEDED(pOutput->QueryInterface(IID_IXmlWriterOutput_, (void **)&wo)) && wo) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = pOutput->QueryInterface(IID_IXmlWriterOutput_, (void **)&wo); }
+        if (SUCCEEDED(qhr) && wo) {
             tt::IUnknown *own = nullptr;
-            bool is_own = SUCCEEDED(wo->QueryInterface(IID_TT_XmlWriterOutput_, (void **)&own)) && own;
-            wo->Release();
+            bool is_own = false;
+            if (tt_probe_com_iface(wo, 3, true)) {
+                HRESULT ohr;
+                { tt::AppCall app; ohr = wo->QueryInterface(IID_TT_XmlWriterOutput_, (void **)&own); }
+                is_own = SUCCEEDED(ohr) && own;
+                { tt::AppCall app; wo->Release(); }
+            }
             if (is_own) {
                 auto *obj = static_cast<XmlWriterOutputObj *>(own);
                 output_obj_ = obj;
@@ -2268,27 +2333,62 @@ public:
                 encoding_invalid_ = !is_supported_writer_codepage(codepage_);
                 enc_name_ = obj->enc_name().empty() ? codepage_to_encoding_name(codepage_) : obj->enc_name();
                 tt::IUnknown *inner = obj->raw_output();
-                if (!inner) { reset_output(); return E_NOINTERFACE; }
-                IStream_xl *stm = nullptr;
-                if (SUCCEEDED(inner->QueryInterface(IID_IStream_xl, (void **)&stm)) && stm) {
-                    stream_ = stm;
-                } else if (SUCCEEDED(inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_)) && stream_) {
-                    /* ok */
-                } else {
+                if (!inner || !tt_probe_com_iface(inner, 3, true)) {
                     reset_output();
-                    return E_NOINTERFACE;
+                    return inner ? E_INVALIDARG_ : E_NOINTERFACE;
+                }
+                IStream_xl *stm = nullptr;
+                HRESULT shr;
+                { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
+                if (SUCCEEDED(shr) && stm) {
+                    if (!tt_probe_com_iface(stm, 5, true)) {
+                        if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+                        reset_output();
+                        return E_INVALIDARG_;
+                    }
+                    stream_ = stm;
+                } else {
+                    { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
+                    if (SUCCEEDED(shr) && stream_) {
+                        if (!tt_probe_com_iface(stream_, 5, true)) {
+                            ISequentialStream_xl *bad = stream_;
+                            stream_ = nullptr;
+                            if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+                            reset_output();
+                            return E_INVALIDARG_;
+                        }
+                    } else {
+                        stream_ = nullptr;
+                        reset_output();
+                        return E_NOINTERFACE;
+                    }
                 }
                 return S_OK;
             }
         }
 
         IStream_xl *stm = nullptr;
-        if (SUCCEEDED(pOutput->QueryInterface(IID_IStream_xl, (void **)&stm)) && stm) {
+        HRESULT shr;
+        { tt::AppCall app; shr = pOutput->QueryInterface(IID_IStream_xl, (void **)&stm); }
+        if (SUCCEEDED(shr) && stm) {
+            if (!tt_probe_com_iface(stm, 5, true)) {
+                if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+                return E_INVALIDARG_;
+            }
             stream_ = stm;
-        } else if (SUCCEEDED(pOutput->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_)) && stream_) {
-            /* ok */
         } else {
-            return E_NOINTERFACE;
+            { tt::AppCall app; shr = pOutput->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
+            if (SUCCEEDED(shr) && stream_) {
+                if (!tt_probe_com_iface(stream_, 5, true)) {
+                    ISequentialStream_xl *bad = stream_;
+                    stream_ = nullptr;
+                    if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
+                    return E_INVALIDARG_;
+                }
+            } else {
+                stream_ = nullptr;
+                return E_NOINTERFACE;
+            }
         }
         return S_OK;
     }
@@ -2854,39 +2954,58 @@ public:
 
     HRESULT WINAPI WriteAttributes(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!pReader) return E_INVALIDARG_;
+        if (!tt_probe_com_iface(pReader, 20, true)) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
-        HRESULT hr = pReader->GetNodeType(&nt);
+        HRESULT hr;
+        { tt::AppCall app; hr = pReader->GetNodeType(&nt); }
         if (FAILED(hr)) return hr;
         if (nt == XMLNODE_Attribute) {
-            do {
-                if (fWriteDefaultAttributes || !pReader->IsDefault()) {
+            for (;;) {
+                BOOL is_def = FALSE;
+                if (!fWriteDefaultAttributes) { tt::AppCall app; is_def = pReader->IsDefault(); }
+                if (fWriteDefaultAttributes || !is_def) {
                     const WCHAR *pref = nullptr, *loc = nullptr, *ns = nullptr, *val = nullptr;
-                    pReader->GetPrefix(&pref, nullptr);
-                    pReader->GetLocalName(&loc, nullptr);
-                    pReader->GetNamespaceUri(&ns, nullptr);
-                    pReader->GetValue(&val, nullptr);
-                    hr = WriteAttributeString(pref, loc, ns, val);
-                    if (FAILED(hr)) return hr;
-                }
-            } while (pReader->MoveToNextAttribute() == S_OK);
-            return S_OK;
-        }
-        if (nt == XMLNODE_Element || nt == XMLNODE_XmlDeclaration) {
-            if (pReader->MoveToFirstAttribute() == S_OK) {
-                do {
-                    if (fWriteDefaultAttributes || !pReader->IsDefault()) {
-                        const WCHAR *pref = nullptr, *loc = nullptr, *ns = nullptr, *val = nullptr;
+                    {
+                        tt::AppCall app;
                         pReader->GetPrefix(&pref, nullptr);
                         pReader->GetLocalName(&loc, nullptr);
                         pReader->GetNamespaceUri(&ns, nullptr);
                         pReader->GetValue(&val, nullptr);
-                        hr = WriteAttributeString(pref, loc, ns, val);
-                        if (FAILED(hr)) { pReader->MoveToElement(); return hr; }
                     }
-                } while (pReader->MoveToNextAttribute() == S_OK);
-                pReader->MoveToElement();
+                    hr = WriteAttributeString(pref, loc, ns, val);
+                    if (FAILED(hr)) return hr;
+                }
+                HRESULT mhr;
+                { tt::AppCall app; mhr = pReader->MoveToNextAttribute(); }
+                if (mhr != S_OK) break;
+            }
+            return S_OK;
+        }
+        if (nt == XMLNODE_Element || nt == XMLNODE_XmlDeclaration) {
+            HRESULT fhr;
+            { tt::AppCall app; fhr = pReader->MoveToFirstAttribute(); }
+            if (fhr == S_OK) {
+                for (;;) {
+                    BOOL is_def = FALSE;
+                    if (!fWriteDefaultAttributes) { tt::AppCall app; is_def = pReader->IsDefault(); }
+                    if (fWriteDefaultAttributes || !is_def) {
+                        const WCHAR *pref = nullptr, *loc = nullptr, *ns = nullptr, *val = nullptr;
+                        {
+                            tt::AppCall app;
+                            pReader->GetPrefix(&pref, nullptr);
+                            pReader->GetLocalName(&loc, nullptr);
+                            pReader->GetNamespaceUri(&ns, nullptr);
+                            pReader->GetValue(&val, nullptr);
+                        }
+                        hr = WriteAttributeString(pref, loc, ns, val);
+                        if (FAILED(hr)) { { tt::AppCall app; pReader->MoveToElement(); } return hr; }
+                    }
+                    HRESULT mhr;
+                    { tt::AppCall app; mhr = pReader->MoveToNextAttribute(); }
+                    if (mhr != S_OK) break;
+                }
+                { tt::AppCall app; pReader->MoveToElement(); }
             }
             return S_OK;
         }
@@ -2895,54 +3014,72 @@ public:
 
     HRESULT WINAPI WriteNodeShallow(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!pReader) return E_INVALIDARG_;
+        if (!tt_probe_com_iface(pReader, 21, true)) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
-        HRESULT hr = pReader->GetNodeType(&nt);
+        HRESULT hr;
+        { tt::AppCall app; hr = pReader->GetNodeType(&nt); }
         if (FAILED(hr)) return hr;
         const WCHAR *pref = nullptr, *loc = nullptr, *ns = nullptr, *val = nullptr;
         switch (nt) {
-        case XMLNODE_Element:
-            pReader->GetPrefix(&pref, nullptr);
-            pReader->GetLocalName(&loc, nullptr);
-            pReader->GetNamespaceUri(&ns, nullptr);
+        case XMLNODE_Element: {
+            {
+                tt::AppCall app;
+                pReader->GetPrefix(&pref, nullptr);
+                pReader->GetLocalName(&loc, nullptr);
+                pReader->GetNamespaceUri(&ns, nullptr);
+            }
             hr = WriteStartElement(pref, loc, ns);
             if (FAILED(hr)) return hr;
             hr = WriteAttributes(pReader, fWriteDefaultAttributes);
             if (FAILED(hr)) return hr;
-            if (pReader->IsEmptyElement()) return WriteEndElement();
+            BOOL empty = FALSE;
+            { tt::AppCall app; empty = pReader->IsEmptyElement(); }
+            if (empty) return WriteEndElement();
             return S_OK;
+        }
         case XMLNODE_EndElement:
             return WriteFullEndElement();
         case XMLNODE_Text:
-            pReader->GetValue(&val, nullptr);
+            { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteString(val);
         case XMLNODE_Whitespace:
-            pReader->GetValue(&val, nullptr);
+            { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteWhitespace(val);
         case XMLNODE_CDATA:
-            pReader->GetValue(&val, nullptr);
+            { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteCData(val);
         case XMLNODE_Comment:
-            pReader->GetValue(&val, nullptr);
+            { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteComment(val);
         case XMLNODE_ProcessingInstruction:
-            pReader->GetLocalName(&loc, nullptr);
-            pReader->GetValue(&val, nullptr);
+            {
+                tt::AppCall app;
+                pReader->GetLocalName(&loc, nullptr);
+                pReader->GetValue(&val, nullptr);
+            }
             return WriteProcessingInstruction(loc, val);
         case XMLNODE_XmlDeclaration: {
             UINT standalone = XMLSTANDALONE_Omit;
-            if (pReader->MoveToFirstAttribute() == S_OK) {
-                do {
+            HRESULT fhr;
+            { tt::AppCall app; fhr = pReader->MoveToFirstAttribute(); }
+            if (fhr == S_OK) {
+                for (;;) {
                     const WCHAR *aname = nullptr, *aval = nullptr;
-                    pReader->GetLocalName(&aname, nullptr);
-                    pReader->GetValue(&aval, nullptr);
+                    {
+                        tt::AppCall app;
+                        pReader->GetLocalName(&aname, nullptr);
+                        pReader->GetValue(&aval, nullptr);
+                    }
                     std::u16string nm, vl;
                     if (aname && read_guest_wstr_xl(aname, nm) && nm == u"standalone" && aval && read_guest_wstr_xl(aval, vl)) {
                         if (vl == u"yes") standalone = XMLSTANDALONE_Yes;
                         else if (vl == u"no") standalone = XMLSTANDALONE_No;
                     }
-                } while (pReader->MoveToNextAttribute() == S_OK);
+                    HRESULT mhr;
+                    { tt::AppCall app; mhr = pReader->MoveToNextAttribute(); }
+                    if (mhr != S_OK) break;
+                }
                 /* Win11 xmllite intentionally leaves pReader positioned on XmlNodeType_Attribute (writer.c:3001,3018) */
             }
             return WriteStartDocument(standalone);
@@ -2954,14 +3091,17 @@ public:
 
     HRESULT WINAPI WriteNode(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!pReader) return E_INVALIDARG_;
+        if (!tt_probe_com_iface(pReader, 25, true)) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
-        HRESULT hr = pReader->GetNodeType(&nt);
+        HRESULT hr;
+        { tt::AppCall app; hr = pReader->GetNodeType(&nt); }
         if (FAILED(hr)) return hr;
         if (nt == XMLNODE_None) {
             HRESULT rhr;
-            while ((rhr = pReader->Read(&nt)) == S_OK) {
+            for (;;) {
+                { tt::AppCall app; rhr = pReader->Read(&nt); }
+                if (rhr != S_OK) break;
                 hr = WriteNodeShallow(pReader, fWriteDefaultAttributes);
                 if (FAILED(hr)) return hr;
             }
@@ -2971,11 +3111,17 @@ public:
             return WriteFullEndElement();
         }
         UINT start_depth = 0;
-        pReader->GetDepth(&start_depth);
-        if (nt != XMLNODE_Element || pReader->IsEmptyElement()) {
+        BOOL is_empty = FALSE;
+        {
+            tt::AppCall app;
+            pReader->GetDepth(&start_depth);
+            if (nt == XMLNODE_Element) is_empty = pReader->IsEmptyElement();
+        }
+        if (nt != XMLNODE_Element || is_empty) {
             hr = WriteNodeShallow(pReader, fWriteDefaultAttributes);
             if (FAILED(hr)) return hr;
-            HRESULT rhr = pReader->Read(nullptr);
+            HRESULT rhr;
+            { tt::AppCall app; rhr = pReader->Read(nullptr); }
             return FAILED(rhr) ? rhr : S_OK;
         }
         HRESULT rhr = S_OK;
@@ -2983,13 +3129,16 @@ public:
             hr = WriteNodeShallow(pReader, fWriteDefaultAttributes);
             if (FAILED(hr)) return hr;
             UINT cur_depth = 0;
-            pReader->GetDepth(&cur_depth);
-            pReader->GetNodeType(&nt);
+            {
+                tt::AppCall app;
+                pReader->GetDepth(&cur_depth);
+                pReader->GetNodeType(&nt);
+            }
             if (nt == XMLNODE_EndElement && cur_depth <= start_depth + 1) {
-                rhr = pReader->Read(nullptr);
+                { tt::AppCall app; rhr = pReader->Read(nullptr); }
                 return FAILED(rhr) ? rhr : S_OK;
             }
-            rhr = pReader->Read(&nt);
+            { tt::AppCall app; rhr = pReader->Read(&nt); }
             if (FAILED(rhr)) return rhr;
         } while (rhr == S_OK);
         return S_OK;

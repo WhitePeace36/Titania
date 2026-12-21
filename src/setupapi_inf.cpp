@@ -1734,14 +1734,23 @@ WINAPI BOOL tt_SetupGetFileQueueCount(void *h, UINT op, UINT *result)
     auto q = queue_of(h);
     if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!result || !tt_mem_writable(result, sizeof(*result))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock ql(q->mu);
-    switch (op) {
-    case FILEOP_COPY: *result = (UINT)q->copies.size(); return TRUE;
-    case FILEOP_RENAME: *result = (UINT)q->renames.size(); return TRUE;
-    case FILEOP_DELETE: *result = (UINT)q->deletes.size(); return TRUE;
+    UINT count = 0;
+    bool ok = true;
+    {
+        tt::ScopedLock ql(q->mu);
+        switch (op) {
+        case FILEOP_COPY: count = (UINT)q->copies.size(); break;
+        case FILEOP_RENAME: count = (UINT)q->renames.size(); break;
+        case FILEOP_DELETE: count = (UINT)q->deletes.size(); break;
+        default: ok = false; break;
+        }
     }
-    set_error(ERR_INVALID_PARAMETER);
-    return FALSE;
+    if (!ok) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *result = count;
+    return TRUE;
 }
 
 /* the FileVersion of a file (0: none) */
@@ -6154,22 +6163,31 @@ WINAPI DWORD tt_StringTableAddString(void *h, const WCHAR *str, DWORD flags)
 WINAPI BOOL tt_StringTableGetExtraData(void *h, DWORD id, void *extra, DWORD extra_size)
 {
     if (!h || (extra_size && (!extra || !tt_mem_writable(extra, extra_size)))) return FALSE;
-    tt::ScopedLock l(g_st_lock);
-    SetupStringTable *t = (SetupStringTable *)h;
-    if (!g_st_tables.count(t)) return FALSE;
-    size_t wlen = 0;
-    if (!st_valid_id(t, id, &wlen)) return FALSE;
-    if (extra_size < t->max_extra_size) return FALSE;
-    if (t->max_extra_size && extra) {
-        const char *ep = t->data + id + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
-        memcpy(extra, ep, t->max_extra_size);
+    std::vector<uint8_t> snap;
+    {
+        tt::ScopedLock l(g_st_lock);
+        SetupStringTable *t = (SetupStringTable *)h;
+        if (!g_st_tables.count(t)) return FALSE;
+        size_t wlen = 0;
+        if (!st_valid_id(t, id, &wlen)) return FALSE;
+        if (extra_size < t->max_extra_size) return FALSE;
+        if (t->max_extra_size && extra) {
+            const char *ep = t->data + id + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
+            snap.assign(reinterpret_cast<const uint8_t *>(ep), reinterpret_cast<const uint8_t *>(ep) + t->max_extra_size);
+        }
     }
+    if (!snap.empty()) memcpy(extra, snap.data(), snap.size());
     return TRUE;
 }
 
 WINAPI BOOL tt_StringTableSetExtraData(void *h, DWORD id, const void *extra, DWORD extra_size)
 {
-    if (!h || (extra_size && (!extra || !tt_mem_readable(extra, extra_size)))) return FALSE;
+    if (!h || (extra_size && (!extra || extra_size > ST_MAX_EXTRA || !tt_mem_readable(extra, extra_size)))) return FALSE;
+    std::vector<uint8_t> snap;
+    if (extra && extra_size) {
+        snap.resize(extra_size);
+        memcpy(snap.data(), extra, extra_size);
+    }
     tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return FALSE;
@@ -6178,7 +6196,7 @@ WINAPI BOOL tt_StringTableSetExtraData(void *h, DWORD id, const void *extra, DWO
     if (extra_size > t->max_extra_size) return FALSE;
     char *ep = t->data + id + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
     if (t->max_extra_size) memset(ep, 0, t->max_extra_size);
-    if (extra && extra_size) memcpy(ep, extra, extra_size);
+    if (!snap.empty()) memcpy(ep, snap.data(), snap.size());
     return TRUE;
 }
 

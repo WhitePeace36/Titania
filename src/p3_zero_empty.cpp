@@ -546,18 +546,19 @@ static WINAPI DWORD tt_OsThunkDdCreateSurface(HANDLE hDirectDraw, HANDLE *hSurfa
     (void)puSurfaceGlobalData; (void)puSurfaceLocalData; (void)puSurfaceMoreData;
     if (!puCreateSurfaceData || !tt_mem_writable(puCreateSurfaceData, sizeof(DD_CREATESURFACEDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    DWORD w = 64, h = 64;
+    if (puSurfaceDescription && tt_mem_readable(puSurfaceDescription, 16)) {
+        DWORD d[4];
+        memcpy(d, puSurfaceDescription, sizeof(d));
+        /* DDSURFACEDESC: dwSize[0], dwFlags[1], dwHeight[2], dwWidth[3] */
+        if (d[1] & 0x2u /* DDSD_HEIGHT */) h = std::clamp(d[2], 1u, 4096u);
+        if (d[1] & 0x4u /* DDSD_WIDTH */)  w = std::clamp(d[3], 1u, 4096u);
+    }
     pthread_mutex_lock(&g_ddthk_mu);
     auto oit = g_dd_objs.find(hDirectDraw);
     if (oit == g_dd_objs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
-    }
-    DWORD w = 64, h = 64;
-    if (puSurfaceDescription && tt_mem_readable(puSurfaceDescription, 16)) {
-        const DWORD *d = (const DWORD *)puSurfaceDescription;
-        /* DDSURFACEDESC: dwSize[0], dwFlags[1], dwHeight[2], dwWidth[3] */
-        if (d[1] & 0x2u /* DDSD_HEIGHT */) h = std::clamp(d[2], 1u, 4096u);
-        if (d[1] & 0x4u /* DDSD_WIDTH */)  w = std::clamp(d[3], 1u, 4096u);
     }
     auto surf = std::make_unique<DdThkSurface>();
     surf->dd = hDirectDraw;
@@ -662,9 +663,10 @@ static WINAPI DWORD tt_OsThunkDdLock(HANDLE hSurface, DD_LOCKDATA_ *puLockData, 
         return DDHAL_DRIVER_HANDLED_;
     }
     s.locked = true;
-    puLockData->lpSurfData = s.pixels.empty() ? nullptr : s.pixels.data();
-    puLockData->ddRVal = DD_OK_;
+    void *data_ptr = s.pixels.empty() ? nullptr : s.pixels.data();
     pthread_mutex_unlock(&g_ddthk_mu);
+    puLockData->lpSurfData = data_ptr;
+    puLockData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -685,8 +687,8 @@ static WINAPI DWORD tt_OsThunkDdUnlock(HANDLE hSurface, DD_UNLOCKDATA_ *puUnlock
         return DDHAL_DRIVER_HANDLED_;
     }
     s.locked = false;
-    puUnlockData->ddRVal = DD_OK_;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puUnlockData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -710,8 +712,9 @@ static WINAPI DWORD tt_OsThunkDdCreateD3DBuffer(HANDLE hDirectDraw, HANDLE *hSur
                                         puCreateSurfaceData, puhSurface);
     if (r == DDHAL_DRIVER_HANDLED_ && puCreateSurfaceData && puCreateSurfaceData->ddRVal == DD_OK_ &&
         hSurface && tt_mem_readable(hSurface, sizeof(HANDLE))) {
+        HANDLE sh = *hSurface;
         pthread_mutex_lock(&g_ddthk_mu);
-        auto it = g_dd_surfs.find(*hSurface);
+        auto it = g_dd_surfs.find(sh);
         if (it != g_dd_surfs.end()) it->second->is_d3d_buf = true;
         pthread_mutex_unlock(&g_ddthk_mu);
     }
@@ -766,8 +769,8 @@ static WINAPI DWORD tt_OsThunkDdFlip(HANDLE hSurfaceCurrent, HANDLE hSurfaceTarg
         return DDHAL_DRIVER_NOTHANDLED_;
     }
     std::swap(c->second->pixels, t->second->pixels);
-    puFlipData->ddRVal = DD_OK_;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puFlipData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -793,11 +796,13 @@ static WINAPI DWORD tt_OsThunkDdGetAvailDriverMemory(HANDLE hDirectDraw, DD_GETA
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    puData->dwTotal = it->second->vram_total;
-    puData->dwFree = (it->second->vram_used < it->second->vram_total)
+    DWORD total = it->second->vram_total;
+    DWORD free_mem = (it->second->vram_used < it->second->vram_total)
         ? (it->second->vram_total - it->second->vram_used) : 0u;
-    puData->ddRVal = DD_OK_;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puData->dwTotal = total;
+    puData->dwFree = free_mem;
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -963,17 +968,20 @@ static WINAPI DWORD tt_OsThunkDdSetColorKey(HANDLE hSurface, DD_SETCOLORKEYDATA_
 {
     if (!puData || !tt_mem_writable(puData, sizeof(DD_SETCOLORKEYDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    DWORD ck_flags = puData->dwFlags;
+    DWORD ck_low = puData->ckLow;
+    DWORD ck_high = puData->ckHigh;
     pthread_mutex_lock(&g_ddthk_mu);
     auto it = g_dd_surfs.find(hSurface);
     if (it == g_dd_surfs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    it->second->ck_flags = puData->dwFlags;
-    it->second->ck_low = puData->ckLow;
-    it->second->ck_high = puData->ckHigh;
-    puData->ddRVal = DD_OK_;
+    it->second->ck_flags = ck_flags;
+    it->second->ck_low = ck_low;
+    it->second->ck_high = ck_high;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -993,15 +1001,16 @@ static WINAPI DWORD tt_OsThunkDdSetExclusiveMode(HANDLE hDirectDraw, DD_SETEXCLU
 {
     if (!puData || !tt_mem_writable(puData, sizeof(DD_SETEXCLUSIVEMODEDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    BOOL excl = puData->dwEnterExcl ? TRUE : FALSE;
     pthread_mutex_lock(&g_ddthk_mu);
     auto it = g_dd_objs.find(hDirectDraw);
     if (it == g_dd_objs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    it->second->exclusive = puData->dwEnterExcl ? TRUE : FALSE;
-    puData->ddRVal = DD_OK_;
+    it->second->exclusive = excl;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1009,13 +1018,15 @@ static WINAPI BOOL tt_OsThunkDdSetGammaRamp(HANDLE hDirectDraw, HDC hdc, void *l
 {
     (void)hdc;
     if (!lpGammaRamp || !tt_mem_readable(lpGammaRamp, 3 * 256 * sizeof(uint16_t))) return FALSE;
+    uint16_t ramp[3 * 256];
+    memcpy(ramp, lpGammaRamp, sizeof(ramp));
     pthread_mutex_lock(&g_ddthk_mu);
     auto it = g_dd_objs.find(hDirectDraw);
     if (it == g_dd_objs.end()) {
         pthread_mutex_unlock(&g_ddthk_mu);
         return FALSE;
     }
-    memcpy(it->second->gamma, lpGammaRamp, sizeof(it->second->gamma));
+    memcpy(it->second->gamma, ramp, sizeof(it->second->gamma));
     pthread_mutex_unlock(&g_ddthk_mu);
     return TRUE;
 }
@@ -1025,6 +1036,7 @@ static WINAPI DWORD tt_OsThunkDdSetOverlayPosition(HANDLE hSurfaceSource, HANDLE
 {
     if (!puData || !tt_mem_writable(puData, sizeof(DD_SETOVERLAYPOSITIONDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    LONG ox = puData->lXPos, oy = puData->lYPos;
     pthread_mutex_lock(&g_ddthk_mu);
     auto sit = g_dd_surfs.find(hSurfaceSource);
     bool dok = g_dd_surfs.count(hSurfaceDestination) > 0;
@@ -1032,10 +1044,10 @@ static WINAPI DWORD tt_OsThunkDdSetOverlayPosition(HANDLE hSurfaceSource, HANDLE
         pthread_mutex_unlock(&g_ddthk_mu);
         return DDHAL_DRIVER_NOTHANDLED_;
     }
-    sit->second->ovl_x = puData->lXPos;
-    sit->second->ovl_y = puData->lYPos;
-    puData->ddRVal = DD_OK_;
+    sit->second->ovl_x = ox;
+    sit->second->ovl_y = oy;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1054,6 +1066,7 @@ static WINAPI DWORD tt_OsThunkD3dContextCreate(HANDLE hDirectDrawLocal, HANDLE h
 {
     if (!pdcci || !tt_mem_writable(pdcci, sizeof(D3DNTHAL_CONTEXTCREATEI_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    DWORD pid = pdcci->dwPID;
     pthread_mutex_lock(&g_ddthk_mu);
     if (!g_dd_objs.count(hDirectDrawLocal)) {
         pthread_mutex_unlock(&g_ddthk_mu);
@@ -1063,7 +1076,7 @@ static WINAPI DWORD tt_OsThunkD3dContextCreate(HANDLE hDirectDrawLocal, HANDLE h
     ctx->dd = hDirectDrawLocal;
     ctx->color_surf = hSurfColor;
     ctx->z_surf = hSurfZ;
-    ctx->pid = pdcci->dwPID;
+    ctx->pid = pid;
     ctx->id = (ULONG_PTR)alloc_dd_handle();
     ULONG_PTR id = ctx->id;
     g_dd_ctxs[id] = std::move(ctx);
@@ -1077,8 +1090,9 @@ static WINAPI DWORD tt_OsThunkD3dContextDestroy(D3DNTHAL_CONTEXTDESTROYDATA_ *pD
 {
     if (!pData || !tt_mem_writable(pData, sizeof(D3DNTHAL_CONTEXTDESTROYDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    ULONG_PTR ctx_id = pData->dwhContext;
     pthread_mutex_lock(&g_ddthk_mu);
-    size_t erased = g_dd_ctxs.erase(pData->dwhContext);
+    size_t erased = g_dd_ctxs.erase(ctx_id);
     pthread_mutex_unlock(&g_ddthk_mu);
     if (!erased) return DDHAL_DRIVER_NOTHANDLED_;
     pData->ddrval = DD_OK_;
@@ -1089,9 +1103,10 @@ static WINAPI DWORD tt_OsThunkD3dContextDestroyAll(D3DNTHAL_CONTEXTDESTROYALLDAT
 {
     if (!pdcdad || !tt_mem_writable(pdcdad, sizeof(D3DNTHAL_CONTEXTDESTROYALLDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    DWORD pid = pdcdad->dwPID;
     pthread_mutex_lock(&g_ddthk_mu);
     for (auto it = g_dd_ctxs.begin(); it != g_dd_ctxs.end(); ) {
-        if (pdcdad->dwPID == 0 || it->second->pid == pdcdad->dwPID) it = g_dd_ctxs.erase(it);
+        if (pid == 0 || it->second->pid == pid) it = g_dd_ctxs.erase(it);
         else ++it;
     }
     pthread_mutex_unlock(&g_ddthk_mu);
@@ -1103,8 +1118,9 @@ static WINAPI DWORD tt_OsThunkD3dValidateTextureStageState(D3DNTHAL_VALIDATETEXT
 {
     if (!pData || !tt_mem_writable(pData, sizeof(D3DNTHAL_VALIDATETEXTURESTAGESTATEDATA_)))
         return DDHAL_DRIVER_NOTHANDLED_;
+    ULONG_PTR ctx_id = pData->dwhContext;
     pthread_mutex_lock(&g_ddthk_mu);
-    bool ok = g_dd_ctxs.count(pData->dwhContext) > 0;
+    bool ok = g_dd_ctxs.count(ctx_id) > 0;
     pthread_mutex_unlock(&g_ddthk_mu);
     if (!ok) return DDHAL_DRIVER_NOTHANDLED_;
     pData->dwNumPasses = 1u;
@@ -1290,6 +1306,13 @@ static WINAPI DWORD tt_OsThunkDdGetInternalMoCompInfo(HANDLE hDirectDraw, DD_GET
 static WINAPI HANDLE tt_OsThunkDdCreateMoComp(HANDLE hDirectDraw, DD_CREATEMOCOMPDATA_ *puData)
 {
     if (!puData || !tt_mem_writable(puData, sizeof(DD_CREATEMOCOMPDATA_))) return nullptr;
+    GUID g{};
+    bool has_guid = false;
+    const GUID *pg = puData->lpGuid;
+    if (pg && tt_mem_readable(pg, sizeof(GUID))) {
+        memcpy(&g, pg, sizeof(g));
+        has_guid = true;
+    }
     pthread_mutex_lock(&g_ddthk_mu);
     if (!g_dd_objs.count(hDirectDraw)) {
         pthread_mutex_unlock(&g_ddthk_mu);
@@ -1298,7 +1321,7 @@ static WINAPI HANDLE tt_OsThunkDdCreateMoComp(HANDLE hDirectDraw, DD_CREATEMOCOM
     }
     auto mc = std::make_unique<DdThkMoComp>();
     mc->dd = hDirectDraw;
-    if (puData->lpGuid && tt_mem_readable(puData->lpGuid, sizeof(GUID))) mc->guid = *puData->lpGuid;
+    if (has_guid) mc->guid = g;
     HANDLE h = alloc_dd_handle();
     g_dd_mocomps[h] = std::move(mc);
     pthread_mutex_unlock(&g_ddthk_mu);
@@ -1329,8 +1352,8 @@ static WINAPI DWORD tt_OsThunkDdBeginMoCompFrame(HANDLE hMoComp, DD_BEGINMOCOMPF
         return DDHAL_DRIVER_NOTHANDLED_;
     }
     it->second->in_frame = true;
-    puData->ddRVal = DD_OK_;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 
@@ -1345,8 +1368,8 @@ static WINAPI DWORD tt_OsThunkDdEndMoCompFrame(HANDLE hMoComp, DD_ENDMOCOMPFRAME
         return DDHAL_DRIVER_NOTHANDLED_;
     }
     it->second->in_frame = false;
-    puData->ddRVal = DD_OK_;
     pthread_mutex_unlock(&g_ddthk_mu);
+    puData->ddRVal = DD_OK_;
     return DDHAL_DRIVER_HANDLED_;
 }
 

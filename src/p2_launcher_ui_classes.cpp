@@ -33,6 +33,7 @@
  *                              Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation)
  */
 #include "titania.h"
+#include "util/win_path.h"
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
 #include "user.h"
@@ -9895,7 +9896,12 @@ public:
                     if (h != INVALID_HANDLE_VALUE) {
                         do {
                             std::u16string nm((const char16_t *)fd.name);
-                            if (nm != u"." && nm != u"..") kids.push_back({ (fd.attrs & 0x10u) != 0, nm });
+                            if (nm == u"." || nm == u"..") continue;
+                            if (!tt_is_safe_win_child_name(nm) || (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) {
+                                any_aborted = TRUE;
+                                continue;
+                            }
+                            kids.push_back({ (fd.attrs & 0x10u) != 0, nm });
                         } while (fn_fnf(h, &fd));
                         fn_fc(h);
                     }
@@ -10549,7 +10555,7 @@ static bool kf_copy_tree(const std::u16string &src, const std::u16string &dst, i
     do {
         std::u16string nm((const char16_t *)fd.name);
         if (nm == u"." || nm == u"..") continue;
-        if (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) { ok = false; continue; }
+        if (!tt_is_safe_win_child_name(nm) || (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */)) { ok = false; continue; }
         std::u16string sp = src + u"\\" + nm;
         std::u16string dp = dst + u"\\" + nm;
         if (fd.attrs & 0x10u) {

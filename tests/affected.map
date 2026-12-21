@@ -7320,3 +7320,24 @@ src/qmgr.cpp                   ^conf_smalltail_1435\b
 src/richedit.cpp               ^(richedit|conf_smalltail_1435)\b
 src/shell_ext.cpp              ^conf_smalltail_1435\b
 tests/test_conf_smalltail_1435.c ^conf_smalltail_1435\b
+# Wave 1435: Batch A systemic sibling hardening (safe child names, off-lock guest pointers, COM vtable probes + AppCall)
+src/util/win_path.h            ^(pathcch|shlwapi|shfileop|siblings_hardening_a_1435)\b
+src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|siblings_hardening_a_1435)\b
+src/shell_fileop.cpp           ^(shfileop|siblings_hardening_a_1435)\b
+src/attrib_exe.cpp             ^(wave_1045_ninja_libarchive|builtinprog|siblings_hardening_a_1435)\b
+src/p2_web_script_classes.cpp  ^(p2_2_web_xml_script_486|conf_web_sec_wsd_1434|siblings_hardening_a_1435)\b
+src/msi_package.cpp            ^(msi|siblings_hardening_a_1435)\b
+src/p2_security_ext.cpp        ^(p2_sec_439|siblings_hardening_a_1435)\b
+src/setupapi_inf.cpp           ^(setupapi|siblings_hardening_a_1435)\b
+src/winrt_net.cpp              ^(netprofm|siblings_hardening_a_1435)\b
+src/netapi32_ext.cpp           ^(netapi32|siblings_hardening_a_1435)\b
+src/p3_kernel_sat.cpp          ^(p3_kernel_sat_445|siblings_hardening_a_1435)\b
+src/p2_web_ext.cpp             ^(p2_web_436|siblings_hardening_a_1435)\b
+src/p3_zero_empty.cpp          ^siblings_hardening_a_1435\b
+src/shlwapi_stream.cpp         ^(shlwapi|siblings_hardening_a_1435)\b
+src/shlwapi_com.cpp            ^(shlwapi|siblings_hardening_a_1435)\b
+src/p2_web_mshtml_classes.cpp  ^(p2_2_web_mshtml_487|conf_web_sec_wsd_1434|siblings_hardening_a_1435)\b
+src/xmllite.cpp                ^(p2_web_436|script_task_612|siblings_hardening_a_1435)\b
+src/hlink.cpp                  ^(p2_web_436|siblings_hardening_a_1435)\b
+src/propsys.cpp                ^(propsys|siblings_hardening_a_1435)\b
+tests/test_siblings_hardening_a_1435.c ^siblings_hardening_a_1435\b

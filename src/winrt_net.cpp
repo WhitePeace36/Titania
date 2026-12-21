@@ -16,6 +16,7 @@
 #include "iphlpapi_shared.h"
 #include "fingerprint.h"
 #include "orpc.h"
+#include "util/guest_probe.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -631,19 +632,26 @@ public:
     HRESULT WINAPI get_Size(UINT32 *v) override { if (!v) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
     HRESULT WINAPI IndexOf(IInspectable *item, UINT32 *idx, BYTE *found) override
     {
-        if (!idx || !found) return E_POINTER;
+        if (!idx || !found || !tt_mem_writable(idx, sizeof(*idx)) || !tt_mem_writable(found, sizeof(*found)))
+            return E_POINTER;
         *idx = 0; *found = 0;
         IUnknown *target = nullptr;
-        if (item && item->QueryInterface(IID_IUnknown, (void **)&target) < 0) target = nullptr;
+        if (item) {
+            if (!tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
+            tt::AppCall app;
+            if (item->QueryInterface(IID_IUnknown, (void **)&target) < 0) target = nullptr;
+        }
         for (UINT32 k = 0; k < items.size(); k++) {
             IUnknown *cur = nullptr;
-            if (items[k]->QueryInterface(IID_IUnknown, (void **)&cur) == S_OK) {
+            HRESULT qhr;
+            { tt::AppCall app; qhr = items[k]->QueryInterface(IID_IUnknown, (void **)&cur); }
+            if (qhr == S_OK) {
                 bool eq = (cur == target);
-                cur->Release();
+                { tt::AppCall app; cur->Release(); }
                 if (eq) { *idx = k; *found = 1; break; }
             }
         }
-        if (target) target->Release();
+        if (target && tt_probe_com_iface(target, 3, true)) { tt::AppCall app; target->Release(); }
         return S_OK;
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
@@ -1936,18 +1944,20 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI add_NetworkStatusChanged(INetworkStatusChangedEventHandler *handler, EventRegistrationToken *cookie) override
         {
-            if (!cookie) return E_POINTER;
+            if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
             cookie->value = 0;
-            if (!handler) return E_INVALIDARG;
+            if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
             long apt = tt_com_apartment();
             if (apt > 0) orpc::prepare_apartment();
             ComBox<INetworkStatusChangedEventHandler> box = retain_com(handler);
             if (!box) return E_OUTOFMEMORY;
+            decltype(cookie->value) tok = 0;
             {
                 tt::ScopedLock l(status_lock);
-                cookie->value = next_status_token++;
-                status_sinks().push_back({ cookie->value, std::move(box), apt });
+                tok = next_status_token++;
+                status_sinks().push_back({ tok, std::move(box), apt });
             }
+            cookie->value = tok;
             pthread_once(&status_listen_once, start_status_listener);
             return S_OK;
         }
@@ -2218,10 +2228,13 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(HANDLE *out_handle
 {
     if (!out_handle || !tt_mem_writable(out_handle, sizeof(*out_handle))) return E_POINTER;
     *out_handle = nullptr;
-    tt::ScopedLock l(teredo_lock);
-    uintptr_t h = next_teredo_handle++;
-    if (!h) { h = 0x54455201u; next_teredo_handle = 0x54455202u; }
-    teredo_handles.push_back(h);
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(teredo_lock);
+        h = next_teredo_handle++;
+        if (!h) { h = 0x54455201u; next_teredo_handle = 0x54455202u; }
+        teredo_handles.push_back(h);
+    }
     *out_handle = (HANDLE)h;
     return S_OK;
 }

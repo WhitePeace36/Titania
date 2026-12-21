@@ -26,6 +26,7 @@
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
+#include "util/win_path.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"
@@ -2409,7 +2410,7 @@ static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, b
     do {
         std::u16string nm(reinterpret_cast<const char16_t *>(fd.cFileName));
         /* "." and "..", and host names Windows cannot have: as a Win32 path they are another file or this folder again */
-        if (nm.empty() || nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != nm.npos) continue;
+        if (!tt_is_safe_win_child_name(nm)) continue;
         bool is_dir = (fd.dwFileAttributes & 0x10u) != 0;
         if (is_dir == want_dirs) res.push_back(fso_build_path(dir, nm));
     } while (fnf(h, &fd));
@@ -3088,7 +3089,7 @@ static std::vector<std::u16string> fso_glob_dirs(const std::u16string &pat)
     if (h == (HANDLE)(LONG_PTR)-1 || !h) return out;
     do {
         std::u16string nm(reinterpret_cast<const char16_t *>(fd.cFileName));
-        if (nm.empty() || nm == u"." || nm == u"..") continue;
+        if (!tt_is_safe_win_child_name(nm)) continue;
         if (fd.dwFileAttributes & 0x10u)
             out.push_back(parent.empty() ? nm : fso_build_path(parent, nm));
     } while (fnf(h, &fd));

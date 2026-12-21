@@ -10,6 +10,7 @@
 #include "istream.h"
 #include "util/k32_alloc.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include <vector>
 
 using namespace shl;
@@ -100,6 +101,9 @@ struct FileStream final : IStream_ {
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
+        if (rd && !tt_mem_writable(rd, sizeof(*rd))) return STG_E_INVALIDPOINTER_;
+        if (wr && !tt_mem_writable(wr, sizeof(*wr))) return STG_E_INVALIDPOINTER_;
+        if (dst && !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
         uint64_t in = 0, out = 0;
         std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
@@ -107,7 +111,8 @@ struct FileStream final : IStream_ {
             ULONG want = (ULONG)(n - in < buf.size() ? n - in : buf.size()), got = 0, put_ = 0;
             if (FAILED(hr = Read(buf.data(), want, &got)) || !got) break;
             in += got;
-            if (FAILED(hr = dst->Write(buf.data(), got, &put_))) break;
+            { tt::AppCall app; hr = dst->Write(buf.data(), got, &put_); }
+            if (FAILED(hr)) break;
             out += put_;
             if (put_ < got) break;
         }
@@ -260,7 +265,8 @@ static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
     if (!istream_slot_ok(s, 3)) return E_INVALIDARG;
     if (n && (!buf || !shl_probe_pages(buf, n, true))) return E_INVALIDARG;
     ULONG got = 0;
-    HRESULT hr = s->Read(buf, n, &got);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Read(buf, n, &got); }
     return SUCCEEDED(hr) && got != n ? E_FAIL : hr;
 }
 static WINAPI HRESULT tt_IStream_Write(IStream_ *s, const void *buf, ULONG n)
@@ -268,12 +274,14 @@ static WINAPI HRESULT tt_IStream_Write(IStream_ *s, const void *buf, ULONG n)
     if (!istream_slot_ok(s, 4)) return E_INVALIDARG;
     if (n && (!buf || !shl_probe_pages(buf, n, false))) return E_INVALIDARG;
     ULONG put_ = 0;
-    HRESULT hr = s->Write(buf, n, &put_);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Write(buf, n, &put_); }
     return SUCCEEDED(hr) && put_ != n ? E_FAIL : hr;
 }
 static WINAPI HRESULT tt_IStream_Reset(IStream_ *s)
 {
     if (!istream_slot_ok(s, 5)) return E_INVALIDARG;
+    tt::AppCall app;
     return s->Seek(0, 0, nullptr);
 }
 static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
@@ -281,7 +289,8 @@ static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
     if (!istream_slot_ok(s, 12)) return E_INVALIDARG;
     if (size && !shl_probe_pages(size, sizeof *size, true)) return E_POINTER;
     STATSTG_ st{};
-    HRESULT hr = s->Stat(&st, 1 /* STATFLAG_NONAME */);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
     if (SUCCEEDED(hr) && size) *size = st.cbSize;
     return hr;
 }
@@ -291,11 +300,15 @@ static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
 {
     if (!istream_slot_ok(s, 12)) return FALSE;
     STATSTG_ st{};
-    if (SUCCEEDED(s->Stat(&st, 1))) return st.cbSize == 0;
+    HRESULT shr;
+    { tt::AppCall app; shr = s->Stat(&st, 1); }
+    if (SUCCEEDED(shr)) return st.cbSize == 0;
     if (!istream_slot_ok(s, 3)) return TRUE;
     DWORD d; ULONG got = 0;
-    if (FAILED(s->Read(&d, sizeof d, &got)) || got != sizeof d) return TRUE;
-    if (istream_slot_ok(s, 5)) s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    HRESULT rhr;
+    { tt::AppCall app; rhr = s->Read(&d, sizeof d, &got); }
+    if (FAILED(rhr) || got != sizeof d) return TRUE;
+    if (istream_slot_ok(s, 5)) { tt::AppCall app; s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
     return FALSE;
 }
 
@@ -379,24 +392,26 @@ static WINAPI void tt_SHFreeDataBlockList(DBH *list) { if (list) tt_LocalFree(li
 /* each item as is (a contained item without its container), then a zero DWORD; a short write is E_FAIL (Win7..Win11 26100) */
 static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
 {
-    if (!s) return E_INVALIDARG;
+    if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
     ULONG put_ = 0;
     if (list)
         for (DBH *p = list; p->size; p = db_next(p)) {
             DBH *it = p->sig == DB_CONTAINER ? p + 1 : p;
-            HRESULT hr = s->Write(it, it->size, &put_);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->Write(it, it->size, &put_); }
             if (FAILED(hr)) return hr;
             if (put_ != it->size) return E_FAIL;
         }
     DWORD zero = 0;
-    HRESULT hr = s->Write(&zero, sizeof zero, &put_);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Write(&zero, sizeof zero, &put_); }
     return SUCCEEDED(hr) && put_ != sizeof zero ? E_FAIL : hr;
 }
 /* reads items up to a zero size, a short read or an item over 64 KB (the stream is put back before
  * its size, which is left for the caller); a read error is returned. Any list in *list is freed. */
 static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
 {
-    if (!s || !list) return E_INVALIDARG;
+    if (!tt_probe_com_iface(s, 4, true) || !list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
     if (*list) { tt_LocalFree(*list); *list = nullptr; }
     /* the items are laid out as SHAddDataBlock would (containers for odd sizes, ~0 signatures
      * dropped) in one buffer and allocated once at the end: linear in the item count (review M3;
@@ -406,18 +421,24 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
     for (;;) {
         DWORD size = 0;
         ULONG got = 0;
-        hr = s->Read(&size, sizeof size, &got);
+        { tt::AppCall app; hr = s->Read(&size, sizeof size, &got); }
         if (FAILED(hr) || got != sizeof size || !size) break;
         if (size > 0xffff) {
-            uint64_t pos = 0;
-            if (SUCCEEDED(s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos)))
-                s->Seek(pos >= 4 ? (int64_t)(pos - 4) : 0, 0 /* STREAM_SEEK_SET */, nullptr);
+            if (tt_probe_com_iface(s, 6, true)) {
+                uint64_t pos = 0;
+                HRESULT shr;
+                { tt::AppCall app; shr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
+                if (SUCCEEDED(shr)) {
+                    tt::AppCall app;
+                    s->Seek(pos >= 4 ? (int64_t)(pos - 4) : 0, 0 /* STREAM_SEEK_SET */, nullptr);
+                }
+            }
             break;
         }
         if (size < sizeof(DBH)) continue;
         buf.resize(size);
         ((DBH *)buf.data())->size = size;
-        hr = s->Read(buf.data() + 4, size - 4, &got);
+        { tt::AppCall app; hr = s->Read(buf.data() + 4, size - 4, &got); }
         if (FAILED(hr) || got != size - 4) break;
         if (((DBH *)buf.data())->sig == DB_CONTAINER) continue;   /* SHAddDataBlock refuses these */
         DWORD slot = size & 3 ? ((size + 3) & ~3u) + (DWORD)sizeof(DBH) : size;

@@ -2236,10 +2236,13 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
     if (ver != 2) return TBS_E_TPM_NOT_FOUND_;
     bool want_match = (tpm.version_major == 2 && (flags & 0x4u)) || (tpm.version_major == 1 && (flags & 0x2u));
     if (!want_match) return TBS_E_TPM_NOT_FOUND_;
-    tt::ScopedLock l(g_tbs_lock);
-    if (g_tbs_contexts.size() >= 1024) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
-    void *ctx = (void *)(g_tbs_next += 4u);
-    g_tbs_contexts.insert(ctx);
+    void *ctx = nullptr;
+    {
+        tt::ScopedLock l(g_tbs_lock);
+        if (g_tbs_contexts.size() >= 1024) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
+        ctx = (void *)(g_tbs_next += 4u);
+        g_tbs_contexts.insert(ctx);
+    }
     *phContext = ctx;
     return TBS_SUCCESS_;
 }

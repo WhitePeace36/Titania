@@ -3134,6 +3134,7 @@ run "test_conf_gfx_d3dkmt_gl_1434 (Wave 1434: Win11 26100 Wine conformance burn-
 run "conf_u32_dde_inp_mon_1435 (Wave 1435: Win11 26100 user32:dde, user32:input, and display orientation conformance fixes)" "CONF_U32_DDE_INP_MON_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_u32_dde_inp_mon_1435.exe
 run "test_conf_midtier_tail_1434 (Wave 1434: Win11 26100 mid-tier conformance — localui, prntvpt, lz32, fsutil, odbc32, dmloader, dpvoice/dpnet, services, combobox, wbemprox, windows.devices.enumeration)" "TEST_CONF_MIDTIER_TAIL_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_midtier_tail_1434.exe
 run "conf_smalltail_1435 (Wave 1435: Small-Tail Win11 26100 conformance — combase roapi/agile, marshal extconn, adsldp, advpack, msvcirt, pdh, riched20, qmgr BITS)" "CONF_SMALLTAIL_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_smalltail_1435.exe
+run "siblings_hardening_a_1435 (Wave 1435: Batch A systemic sibling hardening — safe child names/symlinks, off-lock guest pointers, COM vtable probes + AppCall)" "TEST_SIBLINGS_HARDENING_A_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_siblings_hardening_a_1435.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
