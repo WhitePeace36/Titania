@@ -106,6 +106,44 @@ static void test_d2d1_nonuniform_stroke(int nogpu)
             }
             ID2D1RoundedRectangleGeometry_Release(rg);
         }
+
+        /* ComputeArea must preserve D2DERR_BAD_NUMBER on Beziers with INFINITY or single-axis NAN control points */
+        {
+            static const struct { float x1, y1, x2, y2; const char *label; } bad_cases[] = {
+                { INFINITY, 10.0f, 30.0f, 10.0f, "INF" },
+                { NAN, 10.0f, 30.0f, 10.0f, "single-axis NAN-x" },
+                { 10.0f, NAN, 30.0f, 10.0f, "single-axis NAN-y" },
+            };
+            size_t bi;
+            for (bi = 0; bi < sizeof(bad_cases) / sizeof(bad_cases[0]); bi++) {
+                ID2D1PathGeometry *pg = NULL;
+                ID2D1GeometrySink *sink = NULL;
+                FLOAT bad_area = -1.0f;
+                hr = ID2D1Factory_CreatePathGeometry(factory, &pg);
+                CHECK(hr == S_OK && pg != NULL, "CreatePathGeometry(%s) hr=%#lx", bad_cases[bi].label, (unsigned long)hr);
+                if (pg) {
+                    hr = ID2D1PathGeometry_Open(pg, &sink);
+                    if (hr == S_OK && sink) {
+                        D2D1_POINT_2F p0 = { 0.0f, 0.0f };
+                        D2D1_BEZIER_SEGMENT bz = {
+                            { bad_cases[bi].x1, bad_cases[bi].y1 },
+                            { bad_cases[bi].x2, bad_cases[bi].y2 },
+                            { 40.0f, 40.0f }
+                        };
+                        ID2D1GeometrySink_BeginFigure(sink, p0, D2D1_FIGURE_BEGIN_FILLED);
+                        ID2D1GeometrySink_AddBezier(sink, &bz);
+                        ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+                        ID2D1GeometrySink_Close(sink);
+                        ID2D1GeometrySink_Release(sink);
+                    }
+                    hr = ID2D1PathGeometry_ComputeArea(pg, NULL, 0.25f, &bad_area);
+                    CHECK(hr == (HRESULT)0x88990011u /* D2DERR_BAD_NUMBER */,
+                          "ComputeArea(%s) expected D2DERR_BAD_NUMBER, got %#lx (area=%.2f)",
+                          bad_cases[bi].label, (unsigned long)hr, bad_area);
+                    ID2D1PathGeometry_Release(pg);
+                }
+            }
+        }
     }
 
     if (nogpu) goto done_factory;
@@ -191,6 +229,33 @@ static void test_d2d1_nonuniform_stroke(int nogpu)
             CHECK(is_fg(px[50 * 160 + 63]),   "7960 (50,63) expected FG");
             CHECK(is_fg(px[38 * 160 + 80]),   "7960 (38,80) expected FG");
             CHECK(!is_fg(px[80 * 160 + 80]),  "7960 (80,80) expected BG");
+
+            /* Case C2: Wide stroke on tight curve (rx=2, ry=2, w=40 -> hw=20) at 96x96 DPI.
+             * Outer corner must follow a round arc (radius rx+hw=22), NOT collapse into a 45-degree chamfer
+             * (chamfer cuts at distance 22*cos(45)=15.56 from corner center; (47,47) is at dist ~19.8 < 22). */
+            {
+                D2D1_COLOR_F bg = { 0.396f, 0.180f, 0.537f, 1.0f };
+                D2D1_ROUNDED_RECT tight = { { 60.0f, 60.0f, 100.0f, 100.0f }, 2.0f, 2.0f };
+                ID2D1RenderTarget_SetDpi(rt, 96.0f, 96.0f);
+                ID2D1RenderTarget_BeginDraw(rt);
+                ID2D1RenderTarget_Clear(rt, &bg);
+                ID2D1RenderTarget_DrawRoundedRectangle(rt, &tight, (ID2D1Brush *)brush, 40.0f, NULL);
+                hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                CHECK(hr == S_OK, "EndDraw tight wide stroke hr=%#lx", (unsigned long)hr);
+                hr = IWICBitmap_CopyPixels(wb, NULL, 160 * 4, 160 * 160 * 4, (BYTE *)px);
+                CHECK(hr == S_OK, "CopyPixels tight wide stroke hr=%#lx", (unsigned long)hr);
+                /* 45-degree outer arc points at dist ~19.8 from corner centers (62,62),(98,62),(62,98),(98,98) */
+                CHECK(is_fg(px[48 * 160 + 48]),   "tight wide (48,48) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[48 * 160 + 111]),  "tight wide (48,111) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[111 * 160 + 48]),  "tight wide (111,48) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[111 * 160 + 111]), "tight wide (111,111) expected FG (round arc, not chamfer)");
+                /* Just outside radius 22 (dist ~24.7 > 22) must be BG */
+                CHECK(!is_fg(px[44 * 160 + 44]),  "tight wide (44,44) expected BG");
+                CHECK(!is_fg(px[44 * 160 + 115]), "tight wide (44,115) expected BG");
+                CHECK(!is_fg(px[115 * 160 + 44]), "tight wide (115,44) expected BG");
+                CHECK(!is_fg(px[115 * 160 + 115]),"tight wide (115,115) expected BG");
+                ID2D1RenderTarget_SetDpi(rt, 192.0f, 48.0f);
+            }
 
             /* Case D: Cusp/self-loop cubic Bezier + NaN/Inf guard + G1 closed path */
             {

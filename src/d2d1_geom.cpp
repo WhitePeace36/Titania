@@ -143,8 +143,18 @@ static void simplify_bezier_rec(std::vector<Pt> &out, std::vector<uint8_t> *smoo
         d1 = { metric->_11 * d1.x + metric->_21 * d1.y, metric->_12 * d1.x + metric->_22 * d1.y };
         d2 = { metric->_11 * d2.x + metric->_21 * d2.y, metric->_12 * d2.x + metric->_22 * d2.y };
     }
+    bool finite = isfinite(d1.x) && isfinite(d1.y) && isfinite(d2.x) && isfinite(d2.y);
+    if (!finite) {
+        if (!smooth) out.push_back({ NAN, NAN });
+        out.push_back(p3);
+        if (smooth) {
+            smooth->push_back(0);
+            if (tan) tan->push_back({ 0, 0 });
+        }
+        return;
+    }
     float dd = fmaxf(fmaxf(fabsf(d1.x), fabsf(d1.y)), fmaxf(fabsf(d2.x), fabsf(d2.y)));
-    if (!isfinite(dd) || (dd <= tol && (!smooth || depth >= 1)) || depth >= 9) {
+    if ((dd <= tol && (!smooth || depth >= 1)) || depth >= 9) {
         out.push_back(p3);
         if (smooth) {
             if (is_last) {
@@ -402,7 +412,7 @@ static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool
         Pt v = p[i], o = perp(b.d) * hw;
         float cr = cross(a.d, b.d), dt = dot(a.d, b.d);
         if (fabsf(cr) < 1e-6f && dt > 0) { side[0].push_back(v - o); side[1].push_back(v + o); continue; }   /* straight on */
-        if (sm[i] && dt > 0.f && len(tn[i]) > 0.5f && dot(tn[i], a.d) > 0.f && dot(tn[i], b.d) > 0.f) {
+        if (sm[i] && dt > 0.f && len(tn[i]) > 0.5f && dot(tn[i], a.d) > 0.f && dot(tn[i], b.d) > 0.f && hw * (1.f - dt) * 0.25f <= tol) {
             Pt ot = perp(tn[i]) * hw;
             side[0].push_back(v - ot);
             side[1].push_back(v + ot);

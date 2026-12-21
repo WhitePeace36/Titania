@@ -555,7 +555,7 @@ $(BUILD)/tests/steamapps/common/game/wine_names.exe $(BUILD)/tests/SteamApps/com
 	mkdir -p $(dir $@)
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/d2d1.exe: TEST_LIBS += -ld2d1 -lwindowscodecs -ldxguid
-$(BUILD)/tests/test_wave_v_conf_tail_1439.exe: TEST_LIBS += -ld2d1 -lwindowscodecs -ldxguid -lole32 -luuid
+$(BUILD)/tests/test_wave_v_conf_tail_1439.exe: TEST_LIBS += -ld2d1 -lwindowscodecs -ldxguid
 $(BUILD)/tests/d2d1_geom.exe: TEST_LIBS += -ld2d1 -ldxguid
 $(BUILD)/tests/d2d1_effect.exe: TEST_LIBS += -ld2d1 -ldxguid
 $(BUILD)/tests/d2d1_factory7.exe: TEST_LIBS += -ld2d1 -ldxguid
