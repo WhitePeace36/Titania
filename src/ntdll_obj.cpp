@@ -1922,13 +1922,13 @@ static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_
 static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG info_class,
                                                        const void *info, ULONG len)
 {
+    NTSTATUS pst = 0;
+    if (len && !obj_probe_read_range(info, len, &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
     if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
     DWORD granted = tt_handle_access(link_handle);
     if (granted && !(granted & 0x0002u /* SYMBOLIC_LINK_SET */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (len && !obj_probe_read_range(info, len, &pst)) return pst;
 
     auto *so = (symlink_obj *)r->u.custom.data;
     if (!so) return ST_INVALID_HANDLE;
@@ -1965,10 +1965,12 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
         int target_dir = tt_session0 ? DIR_BNO_GLOBAL : DIR_BNO_SESS1;
         tt_object *o = dir_object_new(target_dir);
         if (!o) return ST_NO_MEMORY;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        tt::Ref o_hold(o);
         d = tt_handle_alloc_access(o, map_dir_access(0xF000F));
         if (!d) { tt_object_release(o); return ST_NO_MEMORY; }
         HANDLE expected = NULL;
-        if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close(d); d = expected; }
+        if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close_if(d, o_hold.get()); d = expected; }
         else tt_handle_set_flags(d, 2, 2);   /* HANDLE_FLAG_PROTECT_FROM_CLOSE: the program cannot close it */
     }
     memcpy(out, &d, sizeof d);
@@ -3041,15 +3043,14 @@ static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_s
                                                 ULONG event, ULONG new_state, ULONG prev_state,
                                                 const void *payload, ULONG payload_size)
 {
+    NTSTATUS pst = 0;
+    if (!obj_probe_read_range(timestamp, sizeof(int64_t), &pst)) return pst;
+    if (payload_size && !obj_probe_read_range(payload, payload_size, &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS hst = typed(session_h, TT_OBJ_CUSTOM, r)) return hst;
     if (r->u.custom.kind != SESSION_KIND || !r->u.custom.data) return ST_OBJECT_TYPE_MISMATCH;
     DWORD granted = tt_handle_access(session_h);
     if (granted && !(granted & SESSION_MODIFY_ACCESS_)) return ST_ACCESS_DENIED;
-
-    NTSTATUS pst = 0;
-    if (!obj_probe_read_range(timestamp, sizeof(int64_t), &pst)) return pst;
-    if (payload_size && !obj_probe_read_range(payload, payload_size, &pst)) return pst;
     if (event == 0 || event > 8 || new_state > 8 || prev_state > 8) return ST_INVALID_PARAMETER;
     if (!tt_privilege_enabled(7 /* SeTcbPrivilege */)) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 

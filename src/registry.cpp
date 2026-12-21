@@ -371,8 +371,19 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
 /* ---- change notifications (RegNotifyChangeKeyValue); reg.lock held ---- */
 enum : DWORD { NOTIFY_NAME = 1, NOTIFY_ATTRIBUTES = 2, NOTIFY_LAST_SET = 4, NOTIFY_SECURITY = 8 };
 /* key2: an HKCR key's other half (cr); one created after the call is looked for again when keys were made (key_births) */
+const NTSTATUS NOTIFY_CLEANUP = 0x10B, NOTIFY_ENUM_DIR = 0x10C;
+/* Refcounted heap state for synchronous RegNotifyChangeKeyValue/NtNotifyChangeKey waits so
+ * terminating or unwinding the waiting thread can never cause a stack UAF when fire_watch fires. */
+struct SyncWatchState {
+    uint32_t refs = 2;   /* 1 for tt_reg_notify caller, 1 for Watch */
+    NTSTATUS st = NOTIFY_ENUM_DIR;
+};
+static inline void sync_watch_release(SyncWatchState *s)
+{
+    if (s && __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) delete s;
+}
 /* what a call waits for besides its event (NtNotifyChangeKey): its IO_STATUS_BLOCK, its APC */
-struct NotifyDone { void *apc = nullptr, *ctx = nullptr, *io = nullptr; NTSTATUS *sync_st = nullptr; };
+struct NotifyDone { void *apc = nullptr, *ctx = nullptr, *io = nullptr; SyncWatchState *sync_st = nullptr; };
 struct Watch {
     Key *key, *key2; bool subtree; DWORD filter; tt_object *event; bool cr; uint32_t gen;
     const tt_object *handle;             /* the key's handle object: its last close ends the watch (tt_reg_key_closed) */
@@ -395,10 +406,12 @@ Key *counterpart(Key *k, int hive);
 bool copy_user(void *dst, const void *src, size_t n);
 struct KeyApc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *io; };
 WINAPI void key_apc(ULONG_PTR p) { KeyApc a = *(KeyApc *)p; free((void *)p); a.fn(a.ctx, a.io, 0); }
-const NTSTATUS NOTIFY_CLEANUP = 0x10B, NOTIFY_ENUM_DIR = 0x10C;
 void fire_watch(const Watch &w, NTSTATUS st = NOTIFY_ENUM_DIR)
 {
-    if (w.done.sync_st) __atomic_store_n(w.done.sync_st, st, __ATOMIC_RELEASE);
+    if (w.done.sync_st) {
+        __atomic_store_n(&w.done.sync_st->st, st, __ATOMIC_RELEASE);
+        sync_watch_release(w.done.sync_st);
+    }
     if (w.done.io && tt_mem_writable(w.done.io, 2 * sizeof(ULONG_PTR))) {
         tt_ov_store(w.done.io, (DWORD)st, 0);
         tt_ov_wake_if_needed(w.done.io);
@@ -998,18 +1011,20 @@ void hive_lock(int hive, bool exclusive)
             tt_nosuspend_enter();
             pthread_mutex_lock(&h.compact_mu);
             reg_unlock();
+            tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while ((exclusive && h.compacting) || h.flock_busy ||
                    (h.ex_owner_valid && !pthread_equal(h.ex_owner, self)))
                 pthread_cond_wait(&h.compact_cv, &h.compact_mu);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            tt_nosuspend_leave();
             pthread_mutex_unlock(&h.compact_mu);
             tt_nosuspend_leave();
             reg_wrlock();
             continue;
         }
-        if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; return; }
-        if (!exclusive && h.sh_depth) { h.sh_depth++; return; }
+        if (h.ex_depth) { if (exclusive) h.ex_depth++; else h.sh_depth++; tt_nosuspend_enter(); return; }
+        if (!exclusive && h.sh_depth) { h.sh_depth++; tt_nosuspend_enter(); return; }
         int fd = lock_fd(hive);
         if (fd >= 0) {
             int op = exclusive ? LOCK_EX : LOCK_SH;
@@ -1040,6 +1055,7 @@ void hive_lock(int hive, bool exclusive)
         } else {
             h.sh_depth++;
         }
+        tt_nosuspend_enter();
         return;
     }
 }
@@ -1075,9 +1091,11 @@ void hive_unlock(int hive, bool exclusive)
                 tt_nosuspend_leave();
             }
         }
+        tt_nosuspend_leave();
         return;
     }
     if (h.lock_fd >= 0) flock(h.lock_fd, LOCK_UN);
+    tt_nosuspend_leave();
 }
 /* [0] the futex word bumped with every change, [1] how many watcher threads wait on it */
 uint32_t *change_word() { return reg.gen ? (uint32_t *)&reg.gen[2] : nullptr; }
@@ -2669,6 +2687,7 @@ void ensure_loaded()
     for (;;) {
         if (__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
         if (!reg.init_busy) {
+            tt_nosuspend_enter();   /* hold across init_busy so nested hive_lock waits never park holding init_busy */
             pthread_mutex_lock(&reg.init_mu);
             reg.init_owner = self;
             reg.init_busy = true;
@@ -2679,9 +2698,11 @@ void ensure_loaded()
         tt_nosuspend_enter();
         pthread_mutex_lock(&reg.init_mu);
         reg_unlock();
+        tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         while (reg.init_busy) pthread_cond_wait(&reg.init_cv, &reg.init_mu);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
         pthread_mutex_unlock(&reg.init_mu);
         tt_nosuspend_leave();
         reg_wrlock();
@@ -2758,6 +2779,7 @@ void ensure_loaded()
     reg.init_busy = false;
     pthread_cond_broadcast(&reg.init_cv);
     pthread_mutex_unlock(&reg.init_mu);
+    tt_nosuspend_leave();
 }
 void refresh_all() { ensure_loaded(); refresh(0); refresh(1); }
 
@@ -4750,13 +4772,17 @@ bool save_tree(Key *k, const std::string &path, bool keep_vol, DWORD format = TT
 /* a hive file (Windows binary regf or legacy TITANIA REGISTRY 1 text) into a private tree (safe outside reg.lock) */
 LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool *saw_link = nullptr)
 {
-    FILE *f = fopen(path.c_str(), "rbe");
-    if (!f) return ERROR_FILE_NOT_FOUND;
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return ERROR_FILE_NOT_FOUND;
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4) {
+        close(fd);
         return 1009 /* ERROR_BADDB */;
     }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
     uint8_t head[18] = {};
     size_t got = fread(head, 1, sizeof head, f);
     if (got >= 4 && tt_regf_is_regf(head, got)) {
@@ -4925,9 +4951,11 @@ void wait_mount_io_idle(const std::string &path)
     }
     tt_nosuspend_enter();
     pthread_mutex_lock(&io->state_mu);
+    tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
     while (io->inflight > 0) pthread_cond_wait(&io->cv, &io->state_mu);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
     pthread_mutex_unlock(&io->state_mu);
     tt_nosuspend_leave();
 }
@@ -5319,8 +5347,13 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
         tt_nosuspend_leave();
     }
     struct stat st;
-    if (!stat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    if (rename(mfile.c_str(), op.c_str())) return ERROR_ACCESS_DENIED;
+    if (!lstat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
+    int rr = renameat2(AT_FDCWD, mfile.c_str(), AT_FDCWD, op.c_str(), RENAME_NOREPLACE);
+    if (rr != 0 && (errno == ENOSYS || errno == EINVAL)) {
+        if (!lstat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
+        rr = rename(mfile.c_str(), op.c_str());
+    }
+    if (rr != 0) return errno == EEXIST ? ERROR_ALREADY_EXISTS : ERROR_ACCESS_DENIED;
     if (rename(np.c_str(), mfile.c_str())) {
         rename(op.c_str(), mfile.c_str());   /* restore original hive on rollback */
         return ERROR_ACCESS_DENIED;
@@ -6451,7 +6484,9 @@ void tt_reg_thread_exit(tt_thread *t)
                 i++;
             } else {
                 Watch fired = watches[i];
-                fired.done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
+                fired.done.apc = nullptr;
+                fired.done.ctx = nullptr;
+                fired.done.io = nullptr;   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
                 watches.erase(watches.begin() + (long)i);
                 fire_watch(fired, NOTIFY_CLEANUP);
             }
@@ -6480,6 +6515,8 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
     HANDLE own = nullptr;
     tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref(), sync_ev;
     if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
+    tt::Ref own_hold;
+    SyncWatchState *sst = nullptr;
     if (!async) {   /* waits for an event of its own; the program's is set behind it */
         sync_ev = std::move(ev);
         if (sync_ev) tt_event_reset(sync_ev.get());
@@ -6487,17 +6524,27 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
         own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
         ev = tt::handle(own, TT_OBJ_EVENT);
+        if (!ev) return win32 | ERROR_NOT_ENOUGH_MEMORY;
+        __atomic_add_fetch(&ev.get()->refs, 1, __ATOMIC_ACQ_REL);
+        own_hold = tt::Ref(ev.get());
+        sst = new (std::nothrow) SyncWatchState();
+        if (!sst) {
+            tt_handle_close_if(own, own_hold.get());
+            return win32 | ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
-    NTSTATUS sync_st = NOTIFY_ENUM_DIR;
-    NotifyDone done = async ? NotifyDone{ apc, ctx, io, nullptr } : NotifyDone{ nullptr, nullptr, nullptr, &sync_st };
+    NotifyDone done = async ? NotifyDone{ apc, ctx, io, nullptr } : NotifyDone{ nullptr, nullptr, nullptr, sst };
     LONG e = add_watch(k, sub, subtree, filter, ev, done);
+    if (e && sst) sync_watch_release(sst);   /* watch was not registered: drop Watch's ref */
     if (own) {
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
         if (!e) ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(own, 0xFFFFFFFF);
-        tt_handle_close(own);
+        tt_handle_close_if(own, own_hold.get());
         if (!e && sync_ev) tt_event_set(sync_ev.get());
     }
-    return e ? win32 | (NTSTATUS)e : async ? 0x103 /* STATUS_PENDING */ : __atomic_load_n(&sync_st, __ATOMIC_ACQUIRE);
+    NTSTATUS sync_res = sst ? __atomic_load_n(&sst->st, __ATOMIC_ACQUIRE) : NOTIFY_ENUM_DIR;
+    if (sst) sync_watch_release(sst);
+    return e ? win32 | (NTSTATUS)e : async ? 0x103 /* STATUS_PENDING */ : sync_res;
 }
 
 /* key security (security_objects.cpp tt_key_sd/tt_key_store): a key reports what was set on it, what it

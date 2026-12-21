@@ -1349,7 +1349,8 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
             : (tt_dir_rights(access) | (access & 0x01000000u)));
     if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, req_access, inherit, &h))) return st;
     if (!create && (!access || (access & 0x0CE00000u) || ((access & 0x001FFFFFu) & ~0x000F000Fu))) {
-        tt_handle_close(h);
+        tt::Ref h_hold = tt::handle(h, 0);
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
         return ST_ACCESS_DENIED;
     }
     memcpy(out, &h, sizeof h);

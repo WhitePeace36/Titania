@@ -7864,3 +7864,16 @@ src/registry.cpp               ^hunt6_dcomp_sync_com_perf_1438\b
 src/misc.cpp                   ^hunt6_dcomp_sync_com_perf_1438\b
 src/services.cpp               ^hunt6_dcomp_sync_com_perf_1438\b
 tests/test_hunt6_dcomp_sync_com_perf_1438.c ^hunt6_dcomp_sync_com_perf_1438\b
+# Wave 1439 (Hunt-6 Wave Q): remaining P0/P1 siblings in Wave-F-adjacent files
+src/registry.cpp               ^test_hunt6_wave_q_1439\b
+src/services.cpp               ^test_hunt6_wave_q_1439\b
+src/sync.cpp                   ^test_hunt6_wave_q_1439\b
+src/spawn.cpp                  ^test_hunt6_wave_q_1439\b
+src/misc.cpp                   ^test_hunt6_wave_q_1439\b
+src/ole32_ext.cpp              ^test_hunt6_wave_q_1439\b
+src/kernel32.cpp               ^test_hunt6_wave_q_1439\b
+src/ntdll_obj.cpp              ^test_hunt6_wave_q_1439\b
+src/ntdll_sysadmin_syscalls.cpp ^test_hunt6_wave_q_1439\b
+src/ntdll_syscalls_ext.cpp     ^test_hunt6_wave_q_1439\b
+src/ole32_propset.cpp          ^test_hunt6_wave_q_1439\b
+tests/test_hunt6_wave_q_1439.c ^test_hunt6_wave_q_1439\b

@@ -3317,7 +3317,6 @@ pthread_mutex_t g_com_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 tt::IUnknown *g_activation_filter = nullptr;
 tt::IUnknown *g_malloc_spy = nullptr;
 bool g_malloc_spy_revoke_pending = false;
-int g_malloc_spy_active = 0;
 int g_malloc_spy_in_use = 0;
 std::unordered_set<void *> g_malloc_spy_ptrs;
 tt::IUnknown *g_surrogate = nullptr;
@@ -3440,6 +3439,8 @@ void *pma_alloc(PMemoryAllocator_ *pma, ULONG n)
 }
 
 } // namespace
+
+int tt_ole32_malloc_spy_active = 0;
 
 /* ================================================================== Shared COM Runtime (ole32 + combase) */
 
@@ -3780,7 +3781,7 @@ static WINAPI HRESULT tt_CoRegisterMallocSpy(tt::IUnknown *spy)
             g_malloc_spy = ms;
             g_malloc_spy_revoke_pending = false;
             g_malloc_spy_ptrs.clear();
-            __atomic_store_n(&g_malloc_spy_active, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_ole32_malloc_spy_active, 1, __ATOMIC_RELEASE);
         }
     }
     if (already) { { tt::AppCall app; ms->Release(); } return CO_E_OBJISREG_; }
@@ -3799,14 +3800,14 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
         old = g_malloc_spy;
         g_malloc_spy = nullptr;
         g_malloc_spy_revoke_pending = false;
-        __atomic_store_n(&g_malloc_spy_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_ole32_malloc_spy_active, 0, __ATOMIC_RELEASE);
     }
     { tt::AppCall app; old->Release(); }
     return S_OK;
 }
 tt::IUnknown *tt_ole32_pin_malloc_spy(bool is_alloc)
 {
-    if (!__atomic_load_n(&g_malloc_spy_active, __ATOMIC_ACQUIRE)) return nullptr;
+    if (!__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE)) return nullptr;
     tt::ScopedLock l(g_com_ext_lock);
     if (!g_malloc_spy || (is_alloc && g_malloc_spy_revoke_pending)) return nullptr;
     g_malloc_spy_in_use++;
@@ -3847,7 +3848,7 @@ void tt_ole32_unpin_malloc_spy(tt::IUnknown *s)
             drop = g_malloc_spy;
             g_malloc_spy = nullptr;
             g_malloc_spy_revoke_pending = false;
-            __atomic_store_n(&g_malloc_spy_active, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_ole32_malloc_spy_active, 0, __ATOMIC_RELEASE);
         }
     }
     if (drop) { tt::AppCall app; drop->Release(); }

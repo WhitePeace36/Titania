@@ -3178,6 +3178,7 @@ run "test_hunt6_wave_r_1439 (Wave R 1439: WS2 COW .bss recv EFAULT, getsockopt l
 run "wave_t_conf_win32u_wsd_1439 (Wave T: Phase 1 Win11 conformance ddraw exclusive focus restore, wsdapi, dmloader, inetmib1, win32u)" "TEST_WAVE_T_CONF_WIN32U_WSD_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_t_conf_win32u_wsd_1439.exe
 run "wave_p_u32_d3d9_1439 (Wave P: explorer IShellDispatch2 vtable + AppCall, user32_misc/nonclient/listbox/combobox Win11 parity)" "TEST_WAVE_P_U32_D3D9_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_p_u32_d3d9_1439.exe
 run "hunt6_dcomp_sync_com_perf_1438 (Hunt-6 Wave F: dcomp off-lock destroy/compose, sync RWLock/WCP/ABA, fd_io non-regular, COM probes, pthread_destroy, DWM/services)" "HUNT6_DCOMP_SYNC_COM_PERF_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_dcomp_sync_com_perf_1438.exe
+run "test_hunt6_wave_q_1439 (Hunt-6 Wave Q: reg sync-watch UAF/nosuspend/symlink, svc traversal, sync/spawn/misc/ntdll ABA, live PEB env, 0-XMM CoTaskMem/ErrorMode/PropVariant, PV depth cap)" "TEST_HUNT6_WAVE_Q_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_q_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

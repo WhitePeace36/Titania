@@ -181,29 +181,40 @@ bool pv_type_ok(USHORT vt)
     return automation || b == VT_EMPTY || b == VT_NULL || b == VT_LPSTR || b == VT_LPWSTR || (b >= VT_FILETIME_ && b <= VT_CLSID);
 }
 
-HRESULT pv_clear(PV *p);
+constexpr int PV_MAX_DEPTH = 16;
+
+HRESULT pv_clear(PV *p, int depth = 0);
 /* frees what one element owns */
-void elem_clear(USHORT vt, void *e)
+HRESULT elem_clear(USHORT vt, void *e, int depth = 0)
 {
     switch (vt) {
-    case VT_LPSTR: case VT_LPWSTR: co_free(*(void **)e); break;
-    case VT_BSTR: bstr_free(*(WCHAR **)e); break;
-    case VT_CF_: co_free(((CLIPDATA_ *)e)->pClipData); break;
-    case VT_VARIANT: pv_clear((PV *)e); break;
-    default: break;
+    case VT_LPSTR: case VT_LPWSTR: co_free(*(void **)e); return S_OK;
+    case VT_BSTR: bstr_free(*(WCHAR **)e); return S_OK;
+    case VT_CF_: co_free(((CLIPDATA_ *)e)->pClipData); return S_OK;
+    case VT_VARIANT: return pv_clear((PV *)e, depth);
+    default: return S_OK;
     }
 }
-HRESULT elem_copy(USHORT vt, void *d, const void *s);
+HRESULT elem_copy(USHORT vt, void *d, const void *s, int depth = 0);
 
-HRESULT pv_clear(PV *p)
+HRESULT pv_clear(PV *p, int depth)
 {
     if (!p) return S_OK;
+    if (depth > PV_MAX_DEPTH) return cfb::STG_E_INVALIDPARAMETER;
     USHORT vt = p->vt;
     if (!pv_type_ok(vt)) { memset(p, 0, sizeof *p); return cfb::STG_E_INVALIDPARAMETER; }
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
-        if (p->ca.p) { for (ULONG i = 0; i < p->ca.n; i++) elem_clear(b, (uint8_t *)p->ca.p + i * es); co_free(p->ca.p); }
+        if (p->ca.p) {
+            HRESULT hr = S_OK;
+            for (ULONG i = 0; i < p->ca.n; i++) {
+                HRESULT ehr = elem_clear(b, (uint8_t *)p->ca.p + i * es, depth + 1);
+                if (ehr < 0 && hr >= 0) hr = ehr;
+            }
+            if (hr < 0) return hr;   /* cyclic / over-deep vector: do not free potentially-cyclic storage */
+            co_free(p->ca.p);
+        }
     } else if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
         if (p->parray) { HRESULT hr = sa_destroy(p->parray); if (hr < 0) return hr; }
     } else switch (vt) {
@@ -224,7 +235,7 @@ HRESULT pv_clear(PV *p)
 bool pv_probe_readable(const PV &s, int depth = 0);
 bool elem_probe_readable(USHORT vt, const void *s, int depth = 0)
 {
-    if (depth > 8) return false;
+    if (depth > PV_MAX_DEPTH) return false;
     switch (vt) {
     case VT_LPSTR: {
         const char *x = *(char *const *)s;
@@ -271,9 +282,10 @@ bool pv_probe_readable(const PV &s, int depth)
     default: return true;
     }
 }
-HRESULT pv_copy(PV *d, const PV *s);
-HRESULT elem_copy(USHORT vt, void *d, const void *s)
+HRESULT pv_copy(PV *d, const PV *s, int depth = 0);
+HRESULT elem_copy(USHORT vt, void *d, const void *s, int depth)
 {
+    if (depth > PV_MAX_DEPTH) return E_INVALIDARG;
     switch (vt) {
     case VT_LPSTR: {
         const char *x = *(char *const *)s;
@@ -308,12 +320,13 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s)
         }
         return S_OK;
     }
-    case VT_VARIANT: return pv_copy((PV *)d, (const PV *)s);
+    case VT_VARIANT: return pv_copy((PV *)d, (const PV *)s, depth);
     default: memcpy(d, s, elem_size(vt)); return S_OK;
     }
 }
-HRESULT pv_copy(PV *d, const PV *s)
+HRESULT pv_copy(PV *d, const PV *s, int depth)
 {
+    if (depth > PV_MAX_DEPTH) return E_INVALIDARG;
     PV t;
     memcpy(&t, s, sizeof(t));
     USHORT vt = t.vt;
@@ -332,7 +345,7 @@ HRESULT pv_copy(PV *d, const PV *s)
             if (!tt_mem_readable(src_p, total)) return E_INVALIDARG;
             if (!(t.ca.p = co_alloc(total))) return E_OUTOFMEMORY;
             memset(t.ca.p, 0, total);
-            for (ULONG i = 0; i < cnt && hr >= 0; i++) hr = elem_copy(b, (uint8_t *)t.ca.p + i * es, (const uint8_t *)src_p + i * es);
+            for (ULONG i = 0; i < cnt && hr >= 0; i++) hr = elem_copy(b, (uint8_t *)t.ca.p + i * es, (const uint8_t *)src_p + i * es, depth + 1);
             if (hr < 0) { t.ca.n = cnt; pv_clear(&t); return hr; }
         }
         *d = t;
@@ -483,15 +496,16 @@ void put_bstr(Out &o, const WCHAR *s, UINT cp)
     o.pad();
 }
 
-void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed);
-void put_value(Out &o, const PV &v, UINT cp)
+void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed, int depth = 0);
+void put_value(Out &o, const PV &v, UINT cp, int depth = 0)
 {
+    if (depth > PV_MAX_DEPTH) { o.u16(VT_EMPTY); o.u16(0); return; }
     o.u16(v.vt); o.u16(0);
     if (v.vt & VT_VECTOR) {
         USHORT b = v.vt & ~VT_VECTOR;
         size_t es = elem_size(b);
         o.u32(v.ca.n);
-        for (ULONG i = 0; i < v.ca.n; i++) put_elem(o, b, (const uint8_t *)v.ca.p + i * es, cp, true);
+        for (ULONG i = 0; i < v.ca.n; i++) put_elem(o, b, (const uint8_t *)v.ca.p + i * es, cp, true, depth + 1);
         o.pad();
         return;
     }
@@ -499,13 +513,14 @@ void put_value(Out &o, const PV &v, UINT cp)
     case VT_EMPTY: case VT_NULL: break;
     case VT_BLOB: o.u32(v.blob.cb); if (v.blob.cb) o.raw(v.blob.p, v.blob.cb); o.pad(); break;
     case VT_CLSID: { GUID z = {}; o.raw(v.puuid ? v.puuid : &z, 16); break; }
-    case VT_CF_: { CLIPDATA_ z = {}; put_elem(o, VT_CF_, v.pclipdata ? v.pclipdata : &z, cp, false); break; }
-    default: put_elem(o, v.vt, &v.cVal, cp, false); o.pad(); break;
+    case VT_CF_: { CLIPDATA_ z = {}; put_elem(o, VT_CF_, v.pclipdata ? v.pclipdata : &z, cp, false, depth + 1); break; }
+    default: put_elem(o, v.vt, &v.cVal, cp, false, depth + 1); o.pad(); break;
     }
 }
-void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed)
+void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed, int depth)
 {
     (void)packed;
+    if (depth > PV_MAX_DEPTH) return;
     switch (vt) {
     case VT_I1: case VT_UI1: o.b.push_back(*(const uint8_t *)e); break;
     case VT_I2: case VT_UI2: case VT_BOOL: o.u16(*(const uint16_t *)e); break;
@@ -523,7 +538,7 @@ void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed)
         o.pad();
         break;
     }
-    case VT_VARIANT: put_value(o, *(const PV *)e, cp); break;
+    case VT_VARIANT: put_value(o, *(const PV *)e, cp, depth + 1); break;
     }
 }
 
@@ -1604,11 +1619,43 @@ static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
     return name_fmtid(wz(name), fmtid);
 }
 
-extern "C" WINAPI HRESULT tt_PropVariantClear(PROPVARIANT *p) { return pv_clear((PV *)p); }
-extern "C" WINAPI HRESULT tt_PropVariantCopy(PROPVARIANT *d, const PROPVARIANT *s)
+/* Pure scalar VARTYPEs that own no heap/COM/array resources and copy/clear with plain stores. */
+static inline bool pv_is_scalar_fast(USHORT vt)
+{
+    constexpr uint64_t mask =
+        (1ull << VT_EMPTY) | (1ull << VT_NULL) | (1ull << VT_I2) | (1ull << VT_I4) |
+        (1ull << VT_R4) | (1ull << VT_R8) | (1ull << VT_CY) | (1ull << VT_DATE) |
+        (1ull << VT_ERROR) | (1ull << VT_BOOL) | (1ull << VT_DECIMAL) |
+        (1ull << VT_I1) | (1ull << VT_UI1) | (1ull << VT_UI2) | (1ull << VT_UI4) |
+        (1ull << VT_I8) | (1ull << VT_UI8) | (1ull << VT_INT) | (1ull << VT_UINT) |
+        (1ull << VT_HRESULT);
+    return (vt < 64u && ((mask >> vt) & 1ull)) || vt == VT_FILETIME_;
+}
+static WINAPI __attribute__((noinline, cold)) HRESULT pv_clear_slow(PV *p) { return pv_clear(p); }
+static WINAPI __attribute__((noinline, cold)) HRESULT pv_copy_slow(PV *d, const PV *s) { return pv_copy(d, s); }
+
+extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_PropVariantClear(PROPVARIANT *p)
+{
+    if (!p) return S_OK;
+    USHORT vt = 0;
+    memcpy(&vt, p, sizeof vt);
+    if (__builtin_expect(pv_is_scalar_fast(vt), 1)) {
+        PV z{};
+        memcpy(p, &z, sizeof z);
+        return S_OK;
+    }
+    return pv_clear_slow((PV *)p);
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_PropVariantCopy(PROPVARIANT *d, const PROPVARIANT *s)
 {
     if (!d || !s) return E_INVALIDARG;
-    return pv_copy((PV *)d, (const PV *)s);
+    USHORT vt = 0;
+    memcpy(&vt, s, sizeof vt);
+    if (__builtin_expect(pv_is_scalar_fast(vt), 1)) {
+        memcpy(d, s, sizeof(PV));
+        return S_OK;
+    }
+    return pv_copy_slow((PV *)d, (const PV *)s);
 }
 static WINAPI HRESULT tt_FreePropVariantArray(ULONG n, PV *v)
 {

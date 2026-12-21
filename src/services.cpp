@@ -417,15 +417,23 @@ struct config { std::string name, display, binary, group, deps, account, descrip
                 DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0; };
 struct status { DWORD type = 0x10, state = SVC_STOPPED, controls = 0, exit = 0, specific = 0, checkpoint = 0, wait = 0, pid = 0; int connected = 0; uint64_t start = 0; bool has_start = false; };
 
+bool valid_svc_filename(const std::string &n)
+{
+    if (n.empty() || n.size() > 256 || n == "." || n == "..") return false;
+    for (unsigned char ch : n)
+        if (ch == '/' || ch == '\\' || ch == '\0') return false;
+    return true;
+}
 /* (no directory where its files' paths cannot fit: a prefix path too long gets nothing made in it) */
 std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; if (d.size() + sizeof "/svchost-99.lock" <= PATH_MAX) mkdir(d.c_str(), 0755); return d; }
-std::string conf_path(const std::string &n) { return dir() + "/" + lower(n) + ".conf"; }
-std::string state_path(const std::string &n) { return dir() + "/" + lower(n) + ".state"; }
-std::string args_path(const std::string &n) { return dir() + "/" + lower(n) + ".args"; }
+std::string conf_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".conf" : std::string(); }
+std::string state_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".state" : std::string(); }
+std::string args_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".args" : std::string(); }
 /* a standard service's stored descriptor (SetServiceObjectSecurity; it has no .conf), as the SCM's scm.sd */
-std::string sd_path(const std::string &n) { return dir() + "/" + lower(n) + ".sd"; }
+std::string sd_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".sd" : std::string(); }
 void write_atomic(const std::string &path, const std::string &data)
 {
+    if (path.empty()) return;
     (void)tt_write_file_atomic(path.c_str(), data.data(), data.size(), 0644, false);
 }
 std::string escape(const std::string &s) { std::string r; for (char c : s) { if (c == '\n') r += "\\n"; else if (c == '\\') r += "\\\\"; else r += c; } return r; }
@@ -443,7 +451,9 @@ std::vector<std::string> dep_list(const std::string &deps)
 }
 bool load_config(const std::string &name, config &c)
 {
-    FILE *f = fopen(conf_path(name).c_str(), "re");
+    std::string p = conf_path(name);
+    if (p.empty()) return false;
+    FILE *f = fopen(p.c_str(), "re");
     if (!f) return false;
     char line[8192];
     while (fgets(line, sizeof line, f)) {
@@ -485,7 +495,8 @@ bool alive(const status &s)
 status read_status(const std::string &name)
 {
     status s;
-    FILE *f = fopen(state_path(name).c_str(), "re");
+    std::string p = state_path(name);
+    FILE *f = p.empty() ? nullptr : fopen(p.c_str(), "re");
     if (f) {
         unsigned v[9] = { 0x10, SVC_STOPPED, 0, 0, 0, 0, 0, 0, 0 };
         unsigned long long start = 0;
@@ -635,9 +646,10 @@ std::set<std::string> g_marked_delete;
 void cancel_svc_watches_locked(svc_handle *sh);
 void finalize_delete_service(const std::string &name)
 {
-    unlink(conf_path(name).c_str());   /* a running service keeps running until it stops, as on Windows */
-    if (read_status(name).state == SVC_STOPPED) unlink(state_path(name).c_str());
-    unlink(args_path(name).c_str());
+    std::string cp = conf_path(name), sp = state_path(name), ap = args_path(name);
+    if (!cp.empty()) unlink(cp.c_str());   /* a running service keeps running until it stops, as on Windows */
+    if (!sp.empty() && read_status(name).state == SVC_STOPPED) unlink(sp.c_str());
+    if (!ap.empty()) unlink(ap.c_str());
     registry_delete(name);
 }
 void destroy_svc(void *p)
@@ -917,7 +929,7 @@ static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWOR
 static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (name.empty() || name.find_first_of("/\\") != std::string::npos) { tt_set_last_error(ERROR_INVALID_NAME_); return NULL; }
+    if (!valid_svc_filename(name)) { tt_set_last_error(ERROR_INVALID_NAME_); return NULL; }
     int b = find_builtin(name);
     config c;
     if (b < 0 && !load_config(name, c)) { TT_TRACE("OpenService(%s): no such service\n", name.c_str()); tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
@@ -965,7 +977,7 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     if (!(tt_handle_access(scm) & 2 /* SC_MANAGER_CREATE_SERVICE */) || (!tt_scm_system && tt_caller_rights() != 2)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* installing services needs a full administrator's token (M1: the caller's, also an impersonated one) */
-    if (c.name.empty() || c.name.find_first_of("/\\") != std::string::npos) {
+    if (!valid_svc_filename(c.name)) {
         tt_set_last_error(ERROR_INVALID_NAME_);
         return NULL;
     }

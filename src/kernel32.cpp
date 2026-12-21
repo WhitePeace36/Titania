@@ -47,7 +47,7 @@ static __attribute__((noinline)) UINT set_error_mode_via_nt(UINT m)
     }
     return old_win;
 }
-static __attribute__((noinline)) UINT get_error_mode_via_nt(void *fn)
+static WINAPI __attribute__((noinline, cold)) UINT get_error_mode_via_nt(void *fn)
 {
     tt::GuestScratch<ULONG> sc;
     if (sc && tt_hooked_nt(fn, (HANDLE)(LONG_PTR)-1, 12 /* ProcessDefaultHardErrorMode */, sc.get(), (ULONG)sizeof(ULONG), (ULONG *)NULL) >= 0)
@@ -61,13 +61,16 @@ static WINAPI UINT tt_SetErrorMode(UINT m)
         return set_error_mode_via_nt(m);
     return tt_error_mode_set(m);
 }
-static WINAPI UINT tt_GetErrorMode(void)
+static WINAPI __attribute__((no_stack_protector)) UINT tt_GetErrorMode(void)
 {
     static void *s_qip;
-    if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_error_mode_via_nt(fn);
-    return tt_error_mode_get();
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) != 0, 0)) {
+        if (void *fn = tt_ntdll_hooked_slow(&s_qip, "NtQueryInformationProcess"))
+            return get_error_mode_via_nt(fn);
+    }
+    return __atomic_load_n(&process_error_mode, __ATOMIC_RELAXED);
 }
-static DWORD rtl_err_to_win32(DWORD r)
+static inline DWORD rtl_err_to_win32(DWORD r)
 {
     DWORD w = 0;
     if (r & 0x10u) w |= 0x0001u;
@@ -85,10 +88,13 @@ static DWORD win32_err_to_rtl(DWORD w)
 }
 extern DWORD tt_rtl_get_thread_error_mode(void);
 extern NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out);
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: leaf ms_abi TLS check */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
-static WINAPI DWORD tt_GetThreadErrorMode(void)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetThreadErrorMode(void)
 {
-    return rtl_err_to_win32(tt_rtl_get_thread_error_mode());
+    if (__builtin_expect(!tt_thread_has_teb_ms(), 0)) return 0u;
+    DWORD r = *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28));
+    return rtl_err_to_win32(r);
 }
 static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 {
@@ -101,7 +107,6 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
 }
 /* NTSTATUS -> Win32 error with Windows' table; ERROR_MR_MID_NOT_FOUND (317) for unmapped codes */
 #include "ntstatus_map.inc"
-extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: leaf ms_abi TLS check */
 extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s)
 {
     uint32_t u = (uint32_t)s;

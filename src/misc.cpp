@@ -37,13 +37,82 @@ extern "C" bool tt_shell_known_is_virtual(const GUID *id);
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
+/* Create a directory and missing parents without traversing or accepting symlinks/non-dirs.
+ * Returns 0 on creation; -1 with *out_errno set (EEXIST iff final path is a real directory,
+ * ENOTDIR if a regular file blocks creation, ELOOP if any component is a symlink). */
+static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir = nullptr)
+{
+    if (final_nondir) *final_nondir = false;
+    if (!path || path[0] != '/') { if (out_errno) *out_errno = EINVAL; return -1; }
+    int cur = -1;
+    const char *p = path;
+    size_t plen = tt_prefix ? strlen(tt_prefix) : 0;
+    while (plen > 1 && tt_prefix[plen - 1] == '/') plen--;
+    if (plen > 0 && strncmp(path, tt_prefix, plen) == 0 && (path[plen] == '/' || path[plen] == '\0')) {
+        std::string root(tt_prefix, plen);
+        do { cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
+        if (cur >= 0) p = path + plen;
+    }
+    if (cur < 0) {
+        do { cur = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
+        if (cur < 0) { if (out_errno) *out_errno = errno; return -1; }
+    }
+    std::vector<std::string> comps;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        std::string comp(p, (size_t)(q - p));
+        if (comp == "..") { close(cur); if (out_errno) *out_errno = EACCES; return -1; }
+        if (comp != ".") comps.push_back(std::move(comp));
+        p = q;
+    }
+    if (comps.empty()) { close(cur); if (out_errno) *out_errno = EEXIST; return -1; }
+    for (size_t i = 0; i + 1 < comps.size(); i++) {
+        int next;
+        do { next = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+        if (next < 0 && errno == ENOENT) {
+            if (mkdirat(cur, comps[i].c_str(), 0755) == 0 || errno == EEXIST) {
+                do { next = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+            }
+        }
+        if (next < 0) { int e = errno; close(cur); if (out_errno) *out_errno = e; return -1; }
+        close(cur);
+        cur = next;
+    }
+    const std::string &last = comps.back();
+    if (mkdirat(cur, last.c_str(), 0755) == 0) { close(cur); return 0; }
+    int e = errno;
+    if (e == EEXIST) {
+        struct stat st = {};
+        if (fstatat(cur, last.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                close(cur);
+                if (out_errno) *out_errno = EEXIST;
+                return -1;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                e = ELOOP;
+            } else {
+                e = ENOTDIR;
+                if (final_nondir) *final_nondir = true;
+            }
+        } else {
+            e = errno;
+        }
+    }
+    close(cur);
+    if (out_errno) *out_errno = e;
+    return -1;
+}
+
 /* create a folder and its missing parents (CSIDL_FLAG_CREATE) */
 static void ensure_dir(const char *winpath)
 {
     char *u = tt_win_to_unix(winpath);
     if (!u) return;
-    for (char *p = u + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(u, 0755); *p = '/'; }
-    mkdir(u, 0755);
+    mkdir_p_nofollow(u, nullptr);
     free(u);
 }
 
@@ -446,11 +515,14 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     if (!a) { tt_set_last_error(8); return 8; }
     char *u = tt_win_to_unix(a); free(a);
     if (!u || !*u) { free(u); tt_set_last_error(161); return 161; }
-    for (char *c = u + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(u, 0755); *c = '/'; }
-    int r = mkdir(u, 0755);
-    int e = errno;
+    int e = 0;
+    bool final_file = false;
+    int r = mkdir_p_nofollow(u, &e, &final_file);
     free(u);
-    return r == 0 ? 0 : (e == EEXIST ? 183 : 3);
+    if (r == 0) return 0;
+    if (e == EEXIST) return 183;          /* ERROR_ALREADY_EXISTS */
+    if (final_file) return 80;            /* ERROR_FILE_EXISTS */
+    return 3;                             /* ERROR_PATH_NOT_FOUND */
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)
 {
@@ -1266,7 +1338,16 @@ struct MallocSpyGuard {
         }
     }
 };
-extern "C" WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
+extern int tt_ole32_malloc_spy_active;
+extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
+extern WINAPI void tt_heap_free_ms(void *p);
+extern WINAPI void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new);
+
+static WINAPI __attribute__((noinline, cold)) void co_set_oom_slow(void)
+{
+    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+}
+static WINAPI __attribute__((noinline, cold)) void *co_task_mem_alloc_slow(SIZE_T n)
 {
     MallocSpyGuard g(true);
     if (!g.spy) {
@@ -1281,9 +1362,8 @@ extern "C" WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
     tt_ole32_malloc_spy_track_alloc(p);
     return p;
 }
-extern "C" WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
+static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(void *p, SIZE_T n)
 {
-    if (!p) return tt_CoTaskMemAlloc(n);
     MallocSpyGuard g;
     if (!g.spy) {
         if (n == 0) { tt_heap_free(p); return nullptr; }
@@ -1309,9 +1389,8 @@ extern "C" WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
     if (freed_old || res) tt_ole32_malloc_spy_track_realloc(p, res, sp != FALSE);
     return res;
 }
-extern "C" WINAPI void tt_CoTaskMemFree(void *p)
+static WINAPI __attribute__((noinline, cold)) void co_task_mem_free_slow(void *p)
 {
-    if (!p) return;
     MallocSpyGuard g;
     if (!g.spy) { tt_heap_free(p); return; }
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
@@ -1319,6 +1398,33 @@ extern "C" WINAPI void tt_CoTaskMemFree(void *p)
     tt_heap_free(actual);
     tt_ole32_malloc_spy_track_free(p);
     g.spy->PostFree(sp);
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) void *tt_CoTaskMemAlloc(SIZE_T n)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE) != 0, 0))
+        return co_task_mem_alloc_slow(n);
+    void *p = tt_heap_alloc_ms(n ? n : 1, false);
+    if (__builtin_expect(!p, 0)) co_set_oom_slow();
+    return p;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
+{
+    if (!p) return tt_CoTaskMemAlloc(n);
+    if (__builtin_expect(__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE) != 0, 0))
+        return co_task_mem_realloc_slow(p, n);
+    if (n == 0) { tt_heap_free_ms(p); return nullptr; }
+    void *res = tt_heap_realloc_ms(p, n, false);
+    if (__builtin_expect(!res, 0)) co_set_oom_slow();
+    return res;
+}
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_CoTaskMemFree(void *p)
+{
+    if (!p) return;
+    if (__builtin_expect(__atomic_load_n(&tt_ole32_malloc_spy_active, __ATOMIC_ACQUIRE) != 0, 0)) {
+        co_task_mem_free_slow(p);
+        return;
+    }
+    tt_heap_free_ms(p);
 }
 extern "C" SIZE_T tt_CoTaskMemGetSize(void *p)
 {
@@ -2509,7 +2615,11 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     }
     if (rights == TT_PROCESS_ACCESS_TRACKED) {   /* no right asked for: refused, when there is such a process (one that has ended too, while a handle keeps it) */
         HANDLE h = tt_spawn_open_access(pid, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */ | TT_PROCESS_ACCESS_TRACKED);
-        if (h) { tt_handle_close(h); tt_set_last_error(ERROR_ACCESS_DENIED); }
+        if (h) {
+            tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
+            if (r) tt_handle_close_if(h, r.get());
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+        }
         return fail();
     }
     tt_scope scope = tt_process_scope(pid);
@@ -2519,9 +2629,10 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     HANDLE h = tt_spawn_open_access(pid, rights, pass_max);
     if (!h) return fail();   /* the last error is set */
     if (max && exp_rights) {
+        tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
         DWORD got = tt_handle_access(h);
         if ((got & TT_PROCESS_ACCESS_TRACKED) && (got & exp_rights) != exp_rights) {
-            tt_handle_close(h);
+            if (r) tt_handle_close_if(h, r.get());
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return fail();
         }

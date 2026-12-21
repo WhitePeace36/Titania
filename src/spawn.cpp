@@ -1607,6 +1607,41 @@ int fd_of(HANDLE h)
 }
 ws env_block_of_parent()
 {
+    /* Read the live guest PEB->ProcessParameters->Environment block (single source of truth on Win11);
+     * fall back to host tt_env[] only pre-PEB or if the guest pointer/block is unreadable. */
+    uint8_t *peb = tt_peb;
+    if (tt_thread_has_teb()) {
+        void *p = nullptr;
+        if (tt_peek_ptr(tt_teb() + TEB_Peb, &p) && p) peb = (uint8_t *)p;
+    }
+    if (peb) {
+        void *pp = nullptr, *env_ptr = nullptr;
+        if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp) && pp &&
+            tt_peek_ptr((const uint8_t *)pp + offsetof(RTL_USER_PROCESS_PARAMETERS, Environment), &env_ptr) && env_ptr) {
+            constexpr size_t MAX_ENV_CHARS = 1024u * 1024u;
+            ws b;
+            const uint8_t *cur = (const uint8_t *)env_ptr;
+            uint16_t ch = 0;
+            bool ok = false;
+            if (tt_peek_u16(cur, &ch)) {
+                if (ch == 0) {
+                    b.assign(2, u'\0');
+                    ok = true;
+                } else {
+                    b.push_back((char16_t)ch);
+                    uint16_t prev = ch;
+                    cur += 2;
+                    for (size_t i = 1; i < MAX_ENV_CHARS; i++, cur += 2) {
+                        if (!tt_peek_u16(cur, &ch)) break;
+                        b.push_back((char16_t)ch);
+                        if (prev == 0 && ch == 0) { ok = true; break; }
+                        prev = ch;
+                    }
+                }
+            }
+            if (ok) return b;
+        }
+    }
     ws b;
     pthread_mutex_lock(&tt_env_lock);
     for (int i = 0; i < tt_env_n; i++) { b += Wu(tt_env[i]); b += u'\0'; }
@@ -1810,7 +1845,7 @@ bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
     return true;
 }
 
-static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
+static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *proc_out = nullptr, tt::Ref *thr_out = nullptr)
 {
     if (opt.has_handle_list) {   /* a handle twice in PROC_THREAD_ATTRIBUTE_HANDLE_LIST: ERROR_INVALID_PARAMETER (Win11 26100) */
         std::vector<HANDLE> l = opt.handle_list;
@@ -2308,10 +2343,6 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     }
     if (opt.proc_inherit) tt_handle_set_flags(hproc, 1, 1);
     if (opt.thread_inherit) tt_handle_set_flags(hthr, 1, 1);
-    pi->hProcess = hproc;
-    pi->hThread = hthr;
-    pi->dwProcessId = (DWORD)pid;
-    pi->dwThreadId = t->u.thread.tid;
     bool dbg_ok = !debugged ? true
         : (has_explicit_dbg ? tt_dbg_created_port((DWORD)pid, hproc, opt.debug_port, dbg_only_this)
                             : tt_dbg_created((DWORD)pid, hproc, opt.debug_flags));
@@ -2320,9 +2351,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         tt_spawn_terminate(hproc, 0xC0000354u /* STATUS_DEBUGGER_INACTIVE */);
         tt_handle_close_if(hthr, t); tt_handle_close_if(hproc, o);
         discard_inh_sds();
-        memset(pi, 0, sizeof *pi);
         return e ? e : ERROR_ACCESS_DENIED;
     }
+    pi->hProcess = hproc;
+    pi->hThread = hthr;
+    pi->dwProcessId = (DWORD)pid;
+    pi->dwThreadId = t->u.thread.tid;
+    if (proc_out) *proc_out = std::move(o_hold);
+    if (thr_out) *thr_out = std::move(t_hold);
     return 0;
 }
 
@@ -2523,14 +2559,22 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.thread_sa = tattr;
     opt.proc_inherit = pattr && tt_sa_inherit(pattr);
     opt.thread_inherit = tattr && tt_sa_inherit(tattr);
-    DWORD err = spawn_child(opt, pi);
+    PROCESS_INFORMATION_ local_pi = {};
+    tt::Ref proc_hold, thr_hold;
+    DWORD err = spawn_child(opt, &local_pi, &proc_hold, &thr_hold);
     if (err) { tt_set_last_error(err); return FALSE; }
-    if (NTSTATUS jst = spawn_assign_jobs(pi->hProcess, job_list, breakaway)) {
-        tt_spawn_terminate(pi->hProcess, 0);
-        tt_handle_close(pi->hThread);
-        tt_handle_close(pi->hProcess);
-        memset(pi, 0, sizeof *pi);
+    if (NTSTATUS jst = spawn_assign_jobs(local_pi.hProcess, job_list, breakaway)) {
+        tt_spawn_terminate(local_pi.hProcess, 0);
+        tt_handle_close_if(local_pi.hThread, thr_hold.get());
+        tt_handle_close_if(local_pi.hProcess, proc_hold.get());
         tt_set_last_error(spawn_job_error(jst));
+        return FALSE;
+    }
+    if (!tt_poke_copy(pi, &local_pi, sizeof local_pi)) {
+        tt_spawn_terminate(local_pi.hProcess, 0);
+        tt_handle_close_if(local_pi.hThread, thr_hold.get());
+        tt_handle_close_if(local_pi.hProcess, proc_hold.get());
+        tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
     tt_set_last_error(0);
@@ -2698,7 +2742,7 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     tt::Ref po = ph ? tt::handle(ph, TT_OBJ_PROCESS) : tt::Ref();
     if (!po) {
         DWORD se = tt_get_last_error();
-        if (ph) tt_handle_close(ph);
+        /* !po means ph was not opened or was already closed/reused; never close ph without matching po. */
         tt_set_last_error(se == ERROR_NOT_ENOUGH_MEMORY ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return NULL;
     }
@@ -2712,7 +2756,7 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
                     !pidfd_readable(x->u.thread.end_fd, 0)) { t = x; __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); break; }
         }
         if (t) {
-            tt_handle_close(ph);
+            tt_handle_close_if(ph, po.get());
             HANDLE h = tt_handle_alloc_access(t, access);
             if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
             return h;
@@ -2720,13 +2764,13 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     }
     tt_rthread_info info = {}; DWORD out;
     DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
-    if (err || info.ended) { tt_handle_close(ph); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
+    if (err || info.ended) { tt_handle_close_if(ph, po.get()); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(ph);
     tt_object *t = tt_object_new(TT_OBJ_THREAD);
-    if (!t) { tt_handle_close(ph); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!t) { tt_handle_close_if(ph, po.get()); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     t->u.thread.proc = po.get(); __atomic_add_fetch(&po->refs, 1, __ATOMIC_ACQ_REL);
-    tt_handle_close(ph);
+    tt_handle_close_if(ph, po.get());
     t->u.thread.tid = tid; t->u.thread.byid = true;
     t->u.thread.machine = is32 > 0 ? 0x14C : is32 == 0 ? 0x8664 : (TT_64 ? 0x8664 : 0x14C);
     t->u.thread.end_fd = (int)syscall(SYS_pidfd_open, (pid_t)tid, 0x80 /* PIDFD_THREAD */);   /* readable when it ends */
@@ -5459,7 +5503,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         if (NTSTATUS st = tt_spawn_token_enter(token_handle, &tok_saved, &tok_held)) return st;
     }
     PROCESS_INFORMATION_ pi = {};
-    DWORD err = spawn_child(opt, &pi);
+    tt::Ref proc_hold, thr_hold;
+    DWORD err = spawn_child(opt, &pi, &proc_hold, &thr_hold);
     tt_spawn_token_leave(tok_saved, tok_held);
     if (err) {
         NTSTATUS st = win32_err_to_up_status(err);
@@ -5470,8 +5515,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     /* Inherit parent jobs and assign any requested job objects */
     if (NTSTATUS st = spawn_assign_jobs(pi.hProcess, job_list, breakaway)) {
         tt_spawn_terminate(pi.hProcess, 0);
-        tt_handle_close(pi.hThread);
-        tt_handle_close(pi.hProcess);
+        tt_handle_close_if(pi.hThread, thr_hold.get());
+        tt_handle_close_if(pi.hProcess, proc_hold.get());
         return st;
     }
 

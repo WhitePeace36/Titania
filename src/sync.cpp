@@ -869,15 +869,16 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             HANDLE self = tt_spawn_open_access((DWORD)me, want);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
             if (tpid == me) { if (inherit) tt_handle_set_flags(self, 1, 1); memcpy(dst, &self, sizeof self); return true; }
+            tt::Ref self_hold = tt::handle(self, TT_OBJ_PROCESS);
             if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
-                tt_handle_close(self);
+                if (self_hold) tt_handle_close_if(self, self_hold.get());
                 tt_spawn_sync_exited(tp, false);
                 tt_hb_peer_dead = true;
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return false;
             }
             uint32_t v = tt_hbroker_put_flags(tpid, self, want, inherit ? 1 : 0, &err);
-            tt_handle_close(self);
+            if (self_hold) tt_handle_close_if(self, self_hold.get());
             if (!v) {
                 if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
                 tt_set_last_error(err);
@@ -2984,6 +2985,8 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     }
     if (!own) { tt_thread_teardown(t); tt_apc_drain_free(t); }
     tt_proclist_thread_remove((DWORD)t->tid);
+    extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
+    if (t->reg_watches) tt_reg_thread_exit(t);
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
@@ -6239,7 +6242,7 @@ static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_f
 /* Direct WINAPI internal bridges for src/rtl_sync.cpp (avoids tt_cached_builtin / SysV XMM spills on hot ntdll paths). */
 extern "C" WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx) { return tt_InitOnceBeginInitialize((INIT_ONCE *)once, flags, pending, ctx); }
 extern "C" WINAPI BOOL tt_sync_init_once_complete(void *once, DWORD flags, void *ctx) { return tt_InitOnceComplete((INIT_ONCE *)once, flags, ctx); }
-extern "C" WINAPI BOOL tt_sync_init_once_execute(void *once, void *fn, void *param, void **ctx) { return tt_InitOnceExecuteOnce((INIT_ONCE *)once, (init_once_fn)fn, param, ctx); }
+extern "C" WINAPI TT_NOSP BOOL tt_sync_init_once_execute(void *once, void *fn, void *param, void **ctx) { return tt_InitOnceExecuteOnce((INIT_ONCE *)once, (init_once_fn)fn, param, ctx); }
 extern "C" WINAPI void tt_sync_init_cs(void *cs) { tt_InitializeCriticalSection((CRITICAL_SECTION *)cs); }
 extern "C" WINAPI BOOL tt_sync_init_cs_ex(void *cs, DWORD spin, DWORD flags) { return tt_InitializeCriticalSectionEx((CRITICAL_SECTION *)cs, spin, flags); }
 extern "C" WINAPI void tt_sync_delete_cs(void *cs) { tt_DeleteCriticalSection((CRITICAL_SECTION *)cs); }

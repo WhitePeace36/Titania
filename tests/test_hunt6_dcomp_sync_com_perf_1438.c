@@ -152,16 +152,21 @@ static void test_sync_and_zcache(void)
     HANDLE extra = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc2) && hc2 == hc1 + 1, "GetProcessHandleCount tracks +1");
 
-    /* DuplicateHandle(DUPLICATE_CLOSE_SOURCE) on protected handle rollback (ABA-safe close_if) */
+    /* DuplicateHandle(DUPLICATE_CLOSE_SOURCE) on protected handle (Win11 26100 parity):
+     * valid target succeeds keeping protected source open; close-only (NULL dst) fails with no handle leak. */
     CHECK(SetHandleInformation(extra, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE), "protect handle");
-    HANDLE dup = (HANDLE)(uintptr_t)0x1234;
+    HANDLE dup = NULL;
     SetLastError(0);
     BOOL dok = DuplicateHandle(GetCurrentProcess(), extra, GetCurrentProcess(), &dup,
                                0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
-    CHECK(!dok, "DuplicateHandle DUPLICATE_CLOSE_SOURCE fails on protected handle");
-    CHECK(dup == NULL, "DuplicateHandle rollback zeroes target handle");
+    CHECK(dok && dup != NULL && dup != extra, "DuplicateHandle DUPLICATE_CLOSE_SOURCE with target succeeds on Win11");
     DWORD hc3 = 0;
-    CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc3) && hc3 == hc2, "DuplicateHandle rollback leaves no leaked handle");
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc3) && hc3 == hc2 + 1, "DuplicateHandle with target adds 1 handle");
+    if (dup) CloseHandle(dup);
+    BOOL dok_close = DuplicateHandle(GetCurrentProcess(), extra, GetCurrentProcess(), NULL,
+                                     0, FALSE, DUPLICATE_CLOSE_SOURCE);
+    CHECK(!dok_close && GetLastError() == ERROR_INVALID_HANDLE, "DuplicateHandle close-only fails on protected handle");
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &hc3) && hc3 == hc2, "DuplicateHandle close-only leaves no leaked handle");
     CHECK(SetHandleInformation(extra, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0), "unprotect handle");
     CloseHandle(extra);
 
