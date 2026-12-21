@@ -532,7 +532,7 @@ static const BuiltinAddrIndex *builtin_addr_index_get()
     for (tt_export_table *t = head; t; t = t->next, order++) {
         bool is_w32 = !strcmp(t->dll, "win32u");
         size_t count = is_w32 ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
-        if (is_w32) { ni->w32_tab = t; ni->w32_count = count; }
+        if (is_w32 && count == 0) { ni->w32_tab = t; ni->w32_count = 0; }
         int pri = builtin_dll_priority(t->dll);
         for (size_t i = 0; i < count; i++) {
             const void *fn = t->exports[i].fn;

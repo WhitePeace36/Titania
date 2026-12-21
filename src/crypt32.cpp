@@ -63,12 +63,14 @@ struct cdata {
     BYTE sha1[20]; bool sha1_done = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 };
+struct context;
 struct prop { DWORD id; std::vector<BYTE> v; };
 /* properties, shared by a context and its links */
 struct cprops {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<prop> list;
+    std::vector<context *> idx_owners;     /* stored CT_CERT contexts indexed in their store's cert_idx */
     ULONG_PTR key_handle = 0; DWORD key_spec = 0; bool has_key_ctx = false, key_ncrypt = false, key_release = false;   /* CERT_KEY_CONTEXT */
 };
 struct Sha1Key {
@@ -487,27 +489,73 @@ void cert_idx_insert_locked(store *s, context *c)
                                    [](const context *x, uint64_t v) { return x->seq < v; });
         vec.insert(it, c);
     }
-    c->indexed = true;
+    if (!c->indexed) {
+        c->indexed = true;
+        if (c->p) { tt::ScopedLock pl(c->p->lock); c->p->idx_owners.push_back(c); }
+    }
 }
 void cert_idx_erase_locked(store *s, context *c)
 {
     if (!c->indexed) return;
     c->indexed = false;
     auto it = s->cert_idx.find(c->idx_hash);
-    if (it == s->cert_idx.end()) return;
-    auto &vec = it->second;
-    for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
-        if (*vit == c) { vec.erase(vit); break; }
+    if (it != s->cert_idx.end()) {
+        auto &vec = it->second;
+        for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+            if (*vit == c) { vec.erase(vit); break; }
+        }
+        if (vec.empty()) s->cert_idx.erase(it);
     }
-    if (vec.empty()) s->cert_idx.erase(it);
+    if (c->p) {
+        tt::ScopedLock pl(c->p->lock);
+        auto &v = c->p->idx_owners;
+        for (auto oit = v.begin(); oit != v.end(); ++oit) {
+            if (*oit == c) { v.erase(oit); break; }
+        }
+    }
 }
-void cert_idx_reindex(context *c)
+void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
 {
-    if (!c || !c->st || c->d->type != CT_CERT) return;
-    tt::ScopedLock l(c->st->lock);
-    if (!c->in_store) return;
-    cert_idx_erase_locked(c->st, c);
-    cert_idx_insert_locked(c->st, c);
+    for (context *c : s->items) {
+        if (c->indexed) {
+            c->indexed = false;
+            if (c->p) {
+                tt::ScopedLock pl(c->p->lock);
+                auto &v = c->p->idx_owners;
+                for (auto it = v.begin(); it != v.end(); ++it) {
+                    if (*it == c) { v.erase(it); break; }
+                }
+            }
+        }
+        c->in_store = false;
+        if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
+    }
+    s->items.clear();
+    s->cert_idx.clear();
+}
+void cert_idx_reindex_props(cprops *p)
+{
+    if (!p) return;
+    std::vector<std::pair<store_ref, context *>> owners;
+    {
+        tt::ScopedLock pl(p->lock);
+        for (context *x : p->idx_owners) {
+            store_ref sr = as_store(x->st);
+            if (sr) owners.emplace_back(std::move(sr), ctx_addref(x));
+        }
+    }
+    for (auto &o : owners) {
+        context *x = o.second;
+        store *s = o.first.get();
+        {
+            tt::ScopedLock l(s->lock);
+            if (x->in_store && x->indexed) {
+                cert_idx_erase_locked(s, x);
+                cert_idx_insert_locked(s, x);
+            }
+        }
+        ctx_release(x);
+    }
 }
 context *coll_wrap(store *coll, context *child);
 /* find an existing matching context across a store or sibling(s) of a collection; when writable_only
@@ -787,13 +835,9 @@ void store_free(store *s)
         file_save(s);
         __atomic_store_n(&s->refs, 0, __ATOMIC_RELEASE);
     }
-    std::vector<context *> items;
-    { tt::ScopedLock l(s->lock); items.swap(s->items); s->cert_idx.clear(); }
-    for (context *c : items) {
-        bool free_it;
-        { tt::ScopedLock l(s->lock); c->in_store = false; c->indexed = false; free_it = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); }
-        if (free_it) ctx_free(c);
-    }
+    std::vector<context *> to_free;
+    { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s, to_free); }
+    for (context *c : to_free) ctx_free(c);
     for (auto &sb : s->sibs) store_release(sb.s);
     if (s->hkey) api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(s->hkey);
     if (s->hfile) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->hfile);
@@ -874,6 +918,7 @@ void reg_write_ctx(store *s, context *c)
 {
     /* Windows caches CERT_HASH_PROP_ID on contexts persisted to a registry store */
     set_prop_raw(c->p, 3, data_sha1(c->d), 20);
+    cert_idx_reindex_props(c->p);
     if (!s->cert_dir.empty() && c->d->type == CT_CERT) {
         std::vector<BYTE> blob; serialize_ctx(c, false, blob);
         if (write_unix(s->cert_dir + "/" + hex_upper(data_sha1(c->d), 20), blob)) reg_delete_key(s, c);   /* moved off an older registry copy */
@@ -1546,9 +1591,9 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     switch (ctrl) {
     case 1: /* CERT_STORE_CTRL_RESYNC */
         if (s->kind == SK_REG) {
-            std::vector<context *> old;
-            { tt::ScopedLock l(s->lock); old.swap(s->items); s->cert_idx.clear(); }
-            for (context *c : old) { bool f; { tt::ScopedLock l(s->lock); c->in_store = false; c->indexed = false; f = !__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE); } if (f) ctx_free(c); }
+            std::vector<context *> to_free;
+            { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s.get(), to_free); }
+            for (context *c : to_free) ctx_free(c);
             reg_load(s.get());
             trust_changed();
             if (s->tls_trust) tls_trust_changed();
@@ -2240,10 +2285,7 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         set_prop_raw(p, id, b.pbData, b.cbData);
     }
     context *t = ctx_target(c);
-    if (id == 3) {
-        cert_idx_reindex(t);
-        if (c != t) cert_idx_reindex(c);
-    }
+    if (id == 3) cert_idx_reindex_props(p);
     /* bug: 0x80000000 (IGNORE_PERSIST_ERROR) was taken for INHIBIT_PERSIST (0x40000000) */
     if (t->st && t->in_store && !inhibit) persist_change(t->st, t, false);
     return TRUE;

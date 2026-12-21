@@ -265,11 +265,13 @@ static DWORD WINAPI ds_getobj_worker(void *arg)
 
 static void test_dsound_fxbox(void)
 {
+    HMODULE hu32 = LoadLibraryA("user32.dll");
+    HWND (WINAPI *pGetDesktopWindow)(void) = hu32 ? (HWND (WINAPI *)(void))GetProcAddress(hu32, "GetDesktopWindow") : NULL;
     IDirectSound8 *ds = NULL;
     HRESULT hr = DirectSoundCreate8(NULL, &ds, NULL);
     CHECK(SUCCEEDED(hr) && ds != NULL, "DirectSoundCreate8 failed: 0x%08lx", hr);
     if (FAILED(hr) || !ds) return;
-    hr = IDirectSound8_SetCooperativeLevel(ds, GetDesktopWindow(), DSSCL_PRIORITY);
+    hr = IDirectSound8_SetCooperativeLevel(ds, pGetDesktopWindow ? pGetDesktopWindow() : NULL, DSSCL_PRIORITY);
     CHECK(SUCCEEDED(hr), "SetCooperativeLevel failed: 0x%08lx", hr);
 
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
@@ -925,6 +927,196 @@ static void test_crypt32_index_and_rwlock(void)
     CHECK(CertCloseStore(st, CERT_CLOSE_STORE_CHECK_FLAG), "CertCloseStore(CHECK) failed: 0x%08lx", GetLastError());
 }
 
+/* ================================================================== 5b. Review #535 regressions */
+typedef struct { HCERTSTORE st; volatile LONG *stop; } ResyncArg;
+static DWORD WINAPI crypt_resync_thread(void *arg)
+{
+    ResyncArg *a = (ResyncArg *)arg;
+    for (int i = 0; i < 80 && !InterlockedCompareExchange(a->stop, 0, 0); i++) {
+        CertControlStore(a->st, 0, CERT_STORE_CTRL_RESYNC, NULL);
+    }
+    return 0;
+}
+static DWORD WINAPI crypt_hashprop_thread(void *arg)
+{
+    ResyncArg *a = (ResyncArg *)arg;
+    BYTE custom[20];
+    for (int i = 0; i < 160 && !InterlockedCompareExchange(a->stop, 0, 0); i++) {
+        PCCERT_CONTEXT c = CertEnumCertificatesInStore(a->st, NULL);
+        if (c) {
+            memset(custom, (BYTE)(i & 0xFF), sizeof(custom));
+            CRYPT_DATA_BLOB hb = { sizeof(custom), custom };
+            CertSetCertificateContextProperty(c, CERT_SHA1_HASH_PROP_ID, 0, &hb);
+            CertFreeCertificateContext(c);
+        }
+    }
+    return 0;
+}
+
+static void test_crypt32_review_regressions(void)
+{
+    /* Regression 1: Concurrent CERT_STORE_CTRL_RESYNC + CERT_SHA1_HASH_PROP_ID (no UAF/stale cert_idx) */
+    HKEY hResync = NULL;
+    LONG rc = RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaTest_W1395_Resync", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hResync, NULL);
+    CHECK(rc == ERROR_SUCCESS && hResync != NULL, "RegCreateKeyExA(Resync) failed: %ld", rc);
+    if (rc == ERROR_SUCCESS && hResync) {
+        HCERTSTORE rst = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, hResync);
+        CHECK(rst != NULL, "CertOpenStore(PROV_REG Resync) failed: 0x%08lx", GetLastError());
+        if (rst) {
+            BYTE der[sizeof(g_cert_tmpl)];
+            for (uint16_t i = 1; i <= 4; i++) {
+                make_der_cert(der, (uint16_t)(2000 + i), '2', '4');
+                CHECK(CertAddEncodedCertificateToStore(rst, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_REPLACE_EXISTING, NULL),
+                      "Resync seed cert %u failed", i);
+            }
+            volatile LONG stop = 0;
+            ResyncArg ra = { rst, &stop };
+            HANDLE t1 = CreateThread(NULL, 0, crypt_resync_thread, &ra, 0, NULL);
+            HANDLE t2 = CreateThread(NULL, 0, crypt_hashprop_thread, &ra, 0, NULL);
+            HANDLE ts[2] = { t1, t2 };
+            DWORD w = WaitForMultipleObjects(2, ts, TRUE, 10000);
+            CHECK(w == WAIT_OBJECT_0, "RESYNC + hashprop race timed out: %lu", w);
+            if (t1) CloseHandle(t1);
+            if (t2) CloseHandle(t2);
+            /* Verify store index is coherent after stress */
+            make_der_cert(der, 2001, '2', '4');
+            SetLastError(0);
+            BOOL dup = CertAddEncodedCertificateToStore(rst, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_NEW, NULL);
+            CHECK(!dup && GetLastError() == (DWORD)CRYPT_E_EXISTS,
+                  "Post-RESYNC ADD_NEW existing: ok=%d err=0x%08lx", dup, GetLastError());
+            make_der_cert(der, 2099, '2', '4');
+            CHECK(CertAddEncodedCertificateToStore(rst, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_NEW, NULL),
+                  "Post-RESYNC ADD_NEW fresh failed: 0x%08lx", GetLastError());
+            CHECK(CertCloseStore(rst, CERT_CLOSE_STORE_CHECK_FLAG), "Close Resync store failed");
+        }
+        RegCloseKey(hResync);
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaTest_W1395_Resync");
+    }
+
+    /* Regression 2: reg_write_ctx() resets CERT_SHA1_HASH_PROP_ID -> cert_idx stays synced */
+    HKEY hRegHash = NULL;
+    rc = RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaTest_W1395_RegHash", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hRegHash, NULL);
+    CHECK(rc == ERROR_SUCCESS && hRegHash != NULL, "RegCreateKeyExA(RegHash) failed: %ld", rc);
+    if (rc == ERROR_SUCCESS && hRegHash) {
+        HCERTSTORE rst = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, hRegHash);
+        CHECK(rst != NULL, "CertOpenStore(PROV_REG RegHash) failed: 0x%08lx", GetLastError());
+        if (rst) {
+            BYTE der[sizeof(g_cert_tmpl)];
+            make_der_cert(der, 3001, '2', '4');
+            PCCERT_CONTEXT det = CertCreateCertificateContext(X509_ASN_ENCODING, der, sizeof(der));
+            CHECK(det != NULL, "CertCreateCertificateContext failed");
+            if (det) {
+                BYTE custom[20];
+                memset(custom, 0xCC, sizeof(custom));
+                CRYPT_DATA_BLOB hb = { sizeof(custom), custom };
+                CHECK(CertSetCertificateContextProperty(det, CERT_SHA1_HASH_PROP_ID, 0, &hb), "Set custom SHA1 on detached failed");
+                PCCERT_CONTEXT stored = NULL;
+                CHECK(CertAddCertificateContextToStore(rst, det, CERT_STORE_ADD_NEW, &stored) && stored != NULL,
+                      "Add detached custom-SHA1 cert to reg store failed");
+                CertFreeCertificateContext(det);
+                /* reg_write_ctx persisted real data_sha1; cert_idx must match real SHA-1 now! */
+                SetLastError(0);
+                BOOL dup = CertAddEncodedCertificateToStore(rst, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_NEW, NULL);
+                CHECK(!dup && GetLastError() == (DWORD)CRYPT_E_EXISTS,
+                      "Reg store ADD_NEW after custom-SHA1 add: ok=%d err=0x%08lx", dup, GetLastError());
+                /* Also test modifying CERT_SHA1_HASH_PROP_ID directly on the stored reg cert */
+                if (stored) {
+                    memset(custom, 0xCD, sizeof(custom));
+                    CHECK(CertSetCertificateContextProperty(stored, CERT_SHA1_HASH_PROP_ID, 0, &hb),
+                          "Set custom SHA1 on stored reg cert failed");
+                    CertFreeCertificateContext(stored);
+                }
+                SetLastError(0);
+                BOOL dup2 = CertAddEncodedCertificateToStore(rst, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_NEW, NULL);
+                CHECK(!dup2 && GetLastError() == (DWORD)CRYPT_E_EXISTS,
+                      "Reg store ADD_NEW after set_prop custom SHA1: ok=%d err=0x%08lx", dup2, GetLastError());
+                CHECK(CertAddEncodedCertificateToStore(rst, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_REPLACE_EXISTING, NULL),
+                      "Reg store ADD_REPLACE_EXISTING failed");
+                int cnt = 0;
+                PCCERT_CONTEXT cur = NULL;
+                while ((cur = CertEnumCertificatesInStore(rst, cur)) != NULL) cnt++;
+                CHECK(cnt == 1, "Reg store expected 1 cert after ADD_REPLACE_EXISTING, got %d", cnt);
+            }
+            CHECK(CertCloseStore(rst, CERT_CLOSE_STORE_CHECK_FLAG), "Close RegHash store failed");
+        }
+        RegCloseKey(hRegHash);
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaTest_W1395_RegHash");
+    }
+
+    /* Regression 3: Linked cert in S2 re-indexes when CERT_SHA1_HASH_PROP_ID changes on S1 */
+    HCERTSTORE s1 = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    HCERTSTORE s2 = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(s1 != NULL && s2 != NULL, "Open S1/S2 failed");
+    if (s1 && s2) {
+        BYTE der[sizeof(g_cert_tmpl)];
+        make_der_cert(der, 4001, '2', '4');
+        PCCERT_CONTEXT c1 = NULL;
+        CHECK(CertAddEncodedCertificateToStore(s1, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_NEW, &c1) && c1 != NULL,
+              "Add cert to S1 failed");
+        if (c1) {
+            CHECK(CertAddCertificateLinkToStore(s2, c1, CERT_STORE_ADD_NEW, NULL), "CertAddCertificateLinkToStore S1->S2 failed");
+            /* Change CERT_SHA1_HASH_PROP_ID on c1 in S1 */
+            BYTE new_h[20];
+            memset(new_h, 0xDD, sizeof(new_h));
+            CRYPT_DATA_BLOB hb = { sizeof(new_h), new_h };
+            CHECK(CertSetCertificateContextProperty(c1, CERT_SHA1_HASH_PROP_ID, 0, &hb), "Set custom SHA1 on S1 cert failed");
+            /* S2's link no longer matches old SHA-1, so ADD_NEW of raw der into S2 must succeed */
+            CHECK(CertAddEncodedCertificateToStore(s2, X509_ASN_ENCODING, der, sizeof(der), CERT_STORE_ADD_NEW, NULL),
+                  "S2 ADD_NEW with old SHA-1 after S1 re-hash failed: 0x%08lx", GetLastError());
+            /* Meanwhile a detached cert carrying new_h MUST collide with S2's link! */
+            BYTE der2[sizeof(g_cert_tmpl)];
+            make_der_cert(der2, 4002, '2', '4');
+            PCCERT_CONTEXT probe = CertCreateCertificateContext(X509_ASN_ENCODING, der2, sizeof(der2));
+            if (probe) {
+                CHECK(CertSetCertificateContextProperty(probe, CERT_SHA1_HASH_PROP_ID, 0, &hb), "Set new_h on probe failed");
+                SetLastError(0);
+                BOOL dup = CertAddCertificateContextToStore(s2, probe, CERT_STORE_ADD_NEW, NULL);
+                CHECK(!dup && GetLastError() == (DWORD)CRYPT_E_EXISTS,
+                      "S2 ADD_NEW with new_h should collide with link: ok=%d err=0x%08lx", dup, GetLastError());
+                PCCERT_CONTEXT found = NULL;
+                CHECK(CertAddCertificateContextToStore(s2, probe, CERT_STORE_ADD_USE_EXISTING, &found) && found != NULL,
+                      "S2 ADD_USE_EXISTING with new_h should find link");
+                if (found) {
+                    /* Must be the linked cert (serial 4001), not probe (serial 4002) */
+                    CHECK(found->cbCertEncoded == sizeof(der) && memcmp(found->pbCertEncoded, der, sizeof(der)) == 0,
+                          "S2 ADD_USE_EXISTING returned wrong cert");
+                    CertFreeCertificateContext(found);
+                }
+                CertFreeCertificateContext(probe);
+            }
+            CertFreeCertificateContext(c1);
+        }
+    }
+    if (s2) CHECK(CertCloseStore(s2, CERT_CLOSE_STORE_CHECK_FLAG), "Close S2 failed");
+    if (s1) CHECK(CertCloseStore(s1, CERT_CLOSE_STORE_CHECK_FLAG), "Close S1 failed");
+}
+
+/* Regression 4 (#535): BuiltinAddrIndex built BEFORE win32u loads must rebuild after win32u_init */
+static void test_win32u_lazy_addr_index(void)
+{
+    HMODULE hk32 = GetModuleHandleA("kernel32.dll");
+    FARPROC pCreateFileW = GetProcAddress(hk32, "CreateFileW");
+    CHECK(GetModuleHandleA("win32u.dll") == NULL, "win32u.dll unexpectedly loaded before test_win32u_lazy_addr_index");
+    /* Force BuiltinAddrIndex creation while w32_export_tab.count == 0 */
+    HMODULE hm = NULL;
+    BOOL ok0 = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                  (LPCSTR)pCreateFileW, &hm);
+    CHECK(ok0 && hm == hk32, "Pre-win32u FROM_ADDRESS(CreateFileW) failed");
+    /* Now load win32u.dll (populates w32_export_tab.count from 0 -> N) */
+    HMODULE hw32 = LoadLibraryA("win32u.dll");
+    CHECK(hw32 != NULL, "LoadLibraryA(win32u.dll) failed: %lu", GetLastError());
+    if (!hw32) return;
+    FARPROC pNtUserGetDC = GetProcAddress(hw32, "NtUserGetDC");
+    CHECK(pNtUserGetDC != NULL, "GetProcAddress(win32u, NtUserGetDC) failed");
+    if (pNtUserGetDC) {
+        hm = NULL;
+        BOOL ok1 = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                      (LPCSTR)pNtUserGetDC, &hm);
+        CHECK(ok1 && hm == hw32, "Post-win32u FROM_ADDRESS(NtUserGetDC) ok=%d hm=%p want=%p", ok1, hm, hw32);
+    }
+    FreeLibrary(hw32);
+}
+
 /* ================================================================== 6. Hunt-3F hygiene */
 static void test_resource_hygiene(void)
 {
@@ -970,6 +1162,9 @@ static void test_vulkan_present_probe(void)
 
 int main(void)
 {
+    /* Run before CoInitializeEx / user32 load so win32u.dll is not loaded yet */
+    test_win32u_lazy_addr_index();
+
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(SUCCEEDED(hr), "CoInitializeEx failed: 0x%08lx", hr);
 
@@ -978,6 +1173,7 @@ int main(void)
     test_dmo_wrapper_no_abba();
     test_loader_reverse_and_miss_cap();
     test_crypt32_index_and_rwlock();
+    test_crypt32_review_regressions();
     test_resource_hygiene();
     test_vulkan_present_probe();
 
