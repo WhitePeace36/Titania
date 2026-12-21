@@ -23,6 +23,7 @@
 #include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <time.h>
@@ -118,6 +119,7 @@ constexpr const char *PROTO_TAG = "tts2";
 bool tt_sched_running(void) { return engine_running(); }   /* services.cpp: StartService("Schedule") */
 bool tt_sched_ensure_rpc(void)                             /* rpc_rt.cpp: demand-start Schedule on RPC lookup */
 {
+    if (tt_service_name && !strcasecmp(tt_service_name, "Schedule")) return false;
     if (engine_running()) return true;
     return tt_service_demand_start("Schedule", {}, engine_running, true);
 }
@@ -125,7 +127,7 @@ bool tt_sched_ensure_rpc(void)                             /* rpc_rt.cpp: demand
 std::string ts::request(const std::string &line, bool start)
 {
     int fd = engine_connect();
-    if (fd < 0 && start) {
+    if (fd < 0 && start && (!tt_service_name || strcasecmp(tt_service_name, "Schedule"))) {
         if (!tt_service_demand_start("Schedule", {}, engine_running, true)) return "";
         fd = engine_connect();
     }
@@ -1062,20 +1064,43 @@ WINAPI void rpc_SchRpcCreateFolder(RPC_MESSAGE_ *msg)
                     hr = TS_HR_WIN32(183 /* ERROR_ALREADY_EXISTS */);
                 } else {
                     std::string at = tasks_dir();
-                    if (at.empty()) hr = TS_HR_WIN32(206);
+                    int dirfd = at.empty() ? -1 : open(at.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    if (dirfd < 0) hr = at.empty() ? TS_HR_WIN32(206) : TS_HR_WIN32(5);
+                    std::vector<std::string> created;
                     for (size_t i = 0; hr == S_OK && i < parts.size(); i++) {
                         std::vector<std::string> sub(parts.begin(), parts.begin() + (long)i + 1);
                         std::string x = host_path(sub, &is_dir);
                         if (!x.empty() && !is_dir) { hr = TS_HR_WIN32(3 /* ERROR_PATH_NOT_FOUND */); break; }
+                        int next_fd = -1;
                         if (x.empty()) {
+                            /* Never ignore EEXIST: a pre-existing symlink or non-dir entry must fail, not traverse out of Tasks */
+                            if (mkdirat(dirfd, parts[i].c_str(), 0755) != 0) {
+                                hr = TS_HR_WIN32(5 /* ERROR_ACCESS_DENIED */);
+                                break;
+                            }
                             x = at + "/" + parts[i];
-                            if (mkdir(x.c_str(), 0755) && errno != EEXIST) { hr = TS_HR_WIN32(5); break; }
+                            next_fd = openat(dirfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            if (next_fd < 0) {
+                                unlinkat(dirfd, parts[i].c_str(), AT_REMOVEDIR);
+                                hr = TS_HR_WIN32(5);
+                                break;
+                            }
+                            created.push_back(x);
                         } else {
                             parts[i] = sub[i];
+                            next_fd = openat(dirfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            if (next_fd < 0) { hr = TS_HR_WIN32(5); break; }
                         }
+                        close(dirfd);
+                        dirfd = next_fd;
                         at = x;
                     }
-                    if (hr == S_OK && has_sddl && !sddl.empty()) set_folder_sd(join_path(parts), sddl);
+                    if (dirfd >= 0) close(dirfd);
+                    if (hr != S_OK) {
+                        for (size_t k = created.size(); k-- > 0;) rmdir(created[k].c_str());
+                    } else if (has_sddl && !sddl.empty()) {
+                        set_folder_sd(join_path(parts), sddl);
+                    }
                 }
             }
         }
@@ -1419,22 +1444,49 @@ WINAPI void rpc_SchRpcRename(RPC_MESSAGE_ *msg)
             if (sh.empty()) hr = TS_HR_WIN32(2);
             else if (!host_path(dst_p, &ddir).empty()) hr = TS_HR_WIN32(183);
             else {
+                std::vector<std::string> sparent(src_p.begin(), src_p.end() - 1);
                 std::vector<std::string> dparent(dst_p.begin(), dst_p.end() - 1);
-                bool dpdir = false;
+                bool spdir = false, dpdir = false;
+                std::string sph = host_path(sparent, &spdir);
                 std::string dph = host_path(dparent, &dpdir);
-                if (dph.empty() || !dpdir) hr = TS_HR_WIN32(3);
+                if (sph.empty() || !spdir || dph.empty() || !dpdir) hr = TS_HR_WIN32(3);
                 else {
+                    /* Reject any existing destination entry (including symlinks/non-regular files) case-insensitively */
+                    bool dst_conflict = false;
+                    if (DIR *dd = opendir(dph.c_str())) {
+                        while (dirent *e = readdir(dd)) {
+                            if (!strcasecmp(e->d_name, dst_p.back().c_str())) { dst_conflict = true; break; }
+                        }
+                        closedir(dd);
+                    }
+                    struct stat dst_st;
                     std::string dh = dph + "/" + dst_p.back();
-                    std::string old_tp = join_path(src_p), new_tp = join_path(dst_p);
-                    if (!sdir && (hr = may_change(old_tp)) != S_OK) {}
-                    else if (rename(sh.c_str(), dh.c_str())) hr = TS_HR_WIN32(5);
-                    else if (!sdir) {
-                        StateLock lk;
-                        TaskState st = load_state(old_tp);
-                        save_state(new_tp, st);
-                        drop_state(old_tp);
-                        update_armed();
-                        request("reload", false);
+                    if (dst_conflict || lstat(dh.c_str(), &dst_st) == 0) {
+                        hr = TS_HR_WIN32(183 /* ERROR_ALREADY_EXISTS */);
+                    } else {
+                        std::string old_tp = join_path(src_p), new_tp = join_path(dst_p);
+                        if (!sdir && (hr = may_change(old_tp)) != S_OK) {}
+                        else {
+                            int sdfd = open(sph.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            int ddfd = open(dph.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                            if (sdfd < 0 || ddfd < 0) {
+                                hr = TS_HR_WIN32(5);
+                            } else if (renameat2(sdfd, src_p.back().c_str(), ddfd, dst_p.back().c_str(), RENAME_NOREPLACE) != 0) {
+                                hr = (errno == EEXIST) ? TS_HR_WIN32(183 /* ERROR_ALREADY_EXISTS */) : TS_HR_WIN32(5);
+                            } else if (!sdir) {
+                                {
+                                    StateLock lk;
+                                    TaskState st = load_state(old_tp);
+                                    save_state(new_tp, st);
+                                    drop_state(old_tp);
+                                }
+                                /* Drop StateLock before update_armed()/request("reload") to avoid ABBA with service_main */
+                                update_armed();
+                                request("reload", false);
+                            }
+                            if (sdfd >= 0) close(sdfd);
+                            if (ddfd >= 0) close(ddfd);
+                        }
                     }
                 }
             }

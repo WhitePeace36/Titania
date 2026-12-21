@@ -442,6 +442,98 @@ static void test_schedsvc_rpc(void)
     st = rpc_call(h_sch, &kSchRpcIf, 13, &req, rep, &rlen);
     CHECK(st == RPC_X_BAD_STUB_DATA, "Hostile NDR expected RPC_X_BAD_STUB_DATA(1783), got %ld", st);
 
+    /* Review pins #1 & #2: SchRpcCreateFolder symlink escape & SchRpcRename symlink overwrite + ABBA deadlock */
+    {
+        const WCHAR *tasks_base = L"C:\\windows\\system32\\Tasks";
+        WCHAR probe[MAX_PATH];
+        wsprintfW(probe, L"%ls\\T1437", tasks_base);
+        if (GetFileAttributesW(probe) == INVALID_FILE_ATTRIBUTES)
+            tasks_base = L"C:\\windows\\sysnative\\Tasks";
+
+        WCHAR outside[MAX_PATH] = L"C:\\t1437_outside";
+        WCHAR outside_pwned[MAX_PATH] = L"C:\\t1437_outside\\Pwned";
+        WCHAR victim[MAX_PATH] = L"C:\\t1437_outside\\victim.txt";
+        WCHAR sym_dir[MAX_PATH], sym_dst[MAX_PATH];
+        wsprintfW(sym_dir, L"%ls\\T1437\\SymEsc", tasks_base);
+        wsprintfW(sym_dst, L"%ls\\T1437\\Sub\\SymDst", tasks_base);
+
+        RemoveDirectoryW(outside_pwned);
+        DeleteFileW(victim);
+        RemoveDirectoryW(sym_dir);
+        DeleteFileW(sym_dst);
+        CreateDirectoryW(outside, NULL);
+
+        /* Pin #1: pre-existing symlink inside Tasks must NOT allow SchRpcCreateFolder to escape */
+        BOOLEAN sl_dir = CreateSymbolicLinkW(sym_dir, outside, 1 /* SYMBOLIC_LINK_FLAG_DIRECTORY */ | 2 /* ALLOW_UNPRIVILEGED_CREATE */);
+        CHECK(sl_dir != 0, "CreateSymbolicLinkW(dir) failed (%lu)", GetLastError());
+        if (sl_dir) {
+            nw_init(&req); nw_wstr(&req, L"\\T1437\\SymEsc\\Pwned"); nw_uwstr(&req, NULL); nw_u32(&req, 0);
+            rlen = sizeof(rep);
+            st = rpc_call(h_sch, &kSchRpcIf, 3 /* SchRpcCreateFolder */, &req, rep, &rlen);
+            nr_init(&rr, rep, rlen);
+            uint32_t esc_hr = nr_u32(&rr);
+            CHECK(st == RPC_S_OK && FAILED((HRESULT)esc_hr),
+                  "SchRpcCreateFolder through symlink must fail, got hr=%#x", esc_hr);
+            CHECK(GetFileAttributesW(outside_pwned) == INVALID_FILE_ATTRIBUTES,
+                  "SchRpcCreateFolder escaped symlink and created outside dir!");
+            RemoveDirectoryW(outside_pwned);
+            RemoveDirectoryW(sym_dir);
+        }
+
+        /* Pin #1b: intermediate non-directory component fails cleanly with ERROR_PATH_NOT_FOUND */
+        nw_init(&req); nw_wstr(&req, L"\\T1437\\Sub\\Job1\\BadChild"); nw_uwstr(&req, NULL); nw_u32(&req, 0);
+        rlen = sizeof(rep);
+        st = rpc_call(h_sch, &kSchRpcIf, 3, &req, rep, &rlen);
+        nr_init(&rr, rep, rlen);
+        CHECK(st == RPC_S_OK && nr_u32(&rr) == (uint32_t)HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND),
+              "SchRpcCreateFolder under task file should return ERROR_PATH_NOT_FOUND");
+
+        /* Pin #2a: SchRpcRename must reject overwriting a pre-existing symlink target */
+        HANDLE vf = CreateFileW(victim, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (vf != INVALID_HANDLE_VALUE) {
+            DWORD bw = 0;
+            WriteFile(vf, "KEEP", 4, &bw, NULL);
+            CloseHandle(vf);
+        }
+        BOOLEAN sl_file = CreateSymbolicLinkW(sym_dst, victim, 2 /* ALLOW_UNPRIVILEGED_CREATE */);
+        CHECK(sl_file != 0, "CreateSymbolicLinkW(file) failed (%lu)", GetLastError());
+        if (sl_file) {
+            nw_init(&req); nw_wstr(&req, L"\\T1437\\Sub\\Job1"); nw_wstr(&req, L"SymDst"); nw_u32(&req, 0);
+            rlen = sizeof(rep);
+            st = rpc_call(h_sch, &kSchRpcIf, 14 /* SchRpcRename */, &req, rep, &rlen);
+            nr_init(&rr, rep, rlen);
+            uint32_t ren_hr = nr_u32(&rr);
+            CHECK(st == RPC_S_OK && ren_hr == (uint32_t)HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS),
+                  "SchRpcRename onto symlink must fail with ERROR_ALREADY_EXISTS, got hr=%#x", ren_hr);
+            DWORD attr = GetFileAttributesW(sym_dst);
+            CHECK(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+                  "Destination symlink was overwritten or removed (attr=%#lx)", attr);
+            DeleteFileW(sym_dst);
+        }
+        DeleteFileW(victim);
+        RemoveDirectoryW(outside);
+
+        /* Pin #2b: legitimate SchRpcRename succeeds without StateLock/reload ABBA deadlock */
+        nw_init(&req); nw_wstr(&req, L"\\T1437\\Sub\\Job1"); nw_wstr(&req, L"Job1Renamed"); nw_u32(&req, 0);
+        rlen = sizeof(rep);
+        st = rpc_call(h_sch, &kSchRpcIf, 14 /* SchRpcRename */, &req, rep, &rlen);
+        nr_init(&rr, rep, rlen);
+        CHECK(st == RPC_S_OK && nr_u32(&rr) == S_OK, "SchRpcRename Job1 -> Job1Renamed failed");
+
+        nw_init(&req); nw_wstr(&req, L"\\T1437\\Sub\\Job1Renamed"); nw_wstr(&req, L""); nw_u32(&req, 0);
+        rlen = sizeof(rep);
+        st = rpc_call(h_sch, &kSchRpcIf, 2 /* SchRpcRetrieveTask */, &req, rep, &rlen);
+        nr_init(&rr, rep, rlen);
+        nr_uwstr(&rr, &has_rx, rx, 1024);
+        CHECK(st == RPC_S_OK && nr_u32(&rr) == S_OK && has_rx, "SchRpcRetrieveTask after rename failed");
+
+        nw_init(&req); nw_wstr(&req, L"\\T1437\\Sub\\Job1Renamed"); nw_wstr(&req, L"Job1"); nw_u32(&req, 0);
+        rlen = sizeof(rep);
+        st = rpc_call(h_sch, &kSchRpcIf, 14 /* SchRpcRename */, &req, rep, &rlen);
+        nr_init(&rr, rep, rlen);
+        CHECK(st == RPC_S_OK && nr_u32(&rr) == S_OK, "SchRpcRename Job1Renamed -> Job1 failed");
+    }
+
     /* Clean up created task & folders (also proves server survived hostile NDR!) */
     nw_init(&req); nw_wstr(&req, L"\\T1437\\Sub\\Job1"); nw_u32(&req, 0);
     rlen = sizeof(rep); st = rpc_call(h_sch, &kSchRpcIf, 13, &req, rep, &rlen);
@@ -511,6 +603,15 @@ static void test_eku_oids(void)
     }
     PCCRYPT_OID_INFO by_name = CryptFindOIDInfo(CRYPT_OID_INFO_NAME_KEY, (void *)L"Code Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID);
     CHECK(by_name != NULL && strcmp(by_name->pszOID, "1.3.6.1.5.5.7.3.3") == 0, "CryptFindOIDInfo by name failed");
+
+    /* Review pin #4: "Windows Update" must resolve to 1.3.6.1.4.1.311.76.6.1, not bogus 1.3.6.1.4.1.311.73.1.1.1 */
+    PCCRYPT_OID_INFO wu_name = CryptFindOIDInfo(CRYPT_OID_INFO_NAME_KEY, (void *)L"Windows Update", CRYPT_ENHKEY_USAGE_OID_GROUP_ID);
+    CHECK(wu_name != NULL && strcmp(wu_name->pszOID, "1.3.6.1.4.1.311.76.6.1") == 0,
+          "Windows Update resolved to %s, expected 1.3.6.1.4.1.311.76.6.1", wu_name ? wu_name->pszOID : "(null)");
+    PCCRYPT_OID_INFO wu_real = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)"1.3.6.1.4.1.311.76.6.1", CRYPT_ENHKEY_USAGE_OID_GROUP_ID);
+    CHECK(wu_real != NULL && wu_real->dwGroupId == CRYPT_ENHKEY_USAGE_OID_GROUP_ID, "Real Windows Update OID missing");
+    PCCRYPT_OID_INFO wu_bogus = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)"1.3.6.1.4.1.311.73.1.1.1", CRYPT_ENHKEY_USAGE_OID_GROUP_ID);
+    CHECK(wu_bogus == NULL, "Bogus OID 1.3.6.1.4.1.311.73.1.1.1 should not be registered");
 }
 
 int main(void)

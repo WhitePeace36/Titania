@@ -2585,7 +2585,6 @@ const oid_info_row oid_table[] = {
     { "1.3.6.1.4.1.311.61.4.1", "Early Launch Antimalware Driver", 7, 0, { 0, 0 } },
     { "1.3.6.1.4.1.311.61.5.1", "HAL Extension", 7, 0, { 0, 0 } },
     { "1.3.6.1.4.1.311.64.1.1", "Domain Name System (DNS) Server Trust", 7, 0, { 0, 0 } },
-    { "1.3.6.1.4.1.311.73.1.1.1", "Windows Update", 7, 0, { 0, 0 } },
     { "1.3.6.1.4.1.311.76.3.1", "Windows Store", 7, 0, { 0, 0 } },
     { "1.3.6.1.4.1.311.76.5.1", "Dynamic Code Generator", 7, 0, { 0, 0 } },
     { "1.3.6.1.4.1.311.76.6.1", "Windows Update", 7, 0, { 0, 0 } },
