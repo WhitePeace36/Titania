@@ -1712,67 +1712,9 @@ HRESULT get_factory_mgr(const GUID &iid, void **out)
 
 } // namespace
 
-namespace tt_wgi {
-/* Titania has no Game Bar overlay: never visible, never redirecting input, so the change events never fire
- * (handlers are kept until removed) */
-struct IGameBarStatics : IInspectable {
-    virtual HRESULT WINAPI add_VisibilityChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
-    virtual HRESULT WINAPI remove_VisibilityChanged(EventRegistrationToken t) = 0;
-    virtual HRESULT WINAPI add_IsInputRedirectedChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
-    virtual HRESULT WINAPI remove_IsInputRedirectedChanged(EventRegistrationToken t) = 0;
-    virtual HRESULT WINAPI get_Visible(BYTE *v) = 0;
-    virtual HRESULT WINAPI get_IsInputRedirected(BYTE *v) = 0;
-};
-} // namespace tt_wgi
-
-namespace {
-TT_GUID(IID_IGameBarStatics, 0x1DB9A292, 0xCC78, 0x4173, 0xBE, 0x45, 0xB6, 0x1E, 0x67, 0x28, 0x3E, 0xA7);
-
-class GameBarFactory final : public tt::IActivationFactory {
-public:
-    Handlers visibility, redirect;
-    struct S final : Part<IGameBarStatics, GameBarFactory> {
-        using Part::Part;
-        HRESULT WINAPI add_VisibilityChanged(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(o_->visibility, h, t); }
-        HRESULT WINAPI remove_VisibilityChanged(EventRegistrationToken t) override { return remove_handler(o_->visibility, t); }
-        HRESULT WINAPI add_IsInputRedirectedChanged(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(o_->redirect, h, t); }
-        HRESULT WINAPI remove_IsInputRedirectedChanged(EventRegistrationToken t) override { return remove_handler(o_->redirect, t); }
-        HRESULT WINAPI get_Visible(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-        HRESULT WINAPI get_IsInputRedirected(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-    } statics{ this };
-    LONG refs_ = 1;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (*piid == IID_IGameBarStatics) *out = static_cast<IGameBarStatics *>(&statics);
-        else return E_NOINTERFACE;
-        AddRef();
-        return S_OK;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-        return (ULONG)(r > 1 ? r - 1 : 1);
-    }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IGameBarStatics }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
-    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* a static class */
-} gamebar;
-HRESULT get_gamebar(const GUID &iid, void **out) { return gamebar.QueryInterface(iid, out); }
-
-} // namespace
-
 TT_WINRT_CLASS(wgi_gamepad, u"Windows.Gaming.Input.Gamepad", get_factory<K_GAMEPAD>)
 TT_WINRT_CLASS(wgi_raw, u"Windows.Gaming.Input.RawGameController", get_factory<K_RAW>)
 TT_WINRT_CLASS(wgi_wheel, u"Windows.Gaming.Input.RacingWheel", get_factory<K_WHEEL>)
 TT_WINRT_CLASS(wgi_stick, u"Windows.Gaming.Input.FlightStick", get_factory<K_STICK>)
 TT_WINRT_CLASS(wgi_arcade, u"Windows.Gaming.Input.ArcadeStick", get_factory<K_ARCADE>)
 TT_WINRT_CLASS(wgi_factory_mgr, u"Windows.Gaming.Input.Custom.GameControllerFactoryManager", get_factory_mgr)
-TT_WINRT_CLASS(wgi_gamebar, u"Windows.Gaming.UI.GameBar", get_gamebar)

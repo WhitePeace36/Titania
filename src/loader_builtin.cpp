@@ -275,6 +275,9 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "inseng", "inseng" }, { "msdelta", "msdelta" }, { "olethk32", "olethk32" },
     { "qmgrprxy", "qmgrprxy" }, { "schedsvc", "schedsvc" }, { "svrapi", "svrapi" },
     { "wevtsvc", "wevtsvc" },
+    /* Wave 1433: comcat, mlang, opcservices, windows.gaming.ui.gamebar */
+    { "comcat", "comcat" }, { "mlang", "mlang" }, { "opcservices", "opcservices" },
+    { "windows.gaming.ui.gamebar", "windows.gaming.ui.gamebar" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

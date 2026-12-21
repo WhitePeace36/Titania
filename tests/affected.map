@@ -7232,3 +7232,9 @@ src/cli_sys_exe.cpp            ^cli_tools_1433\b
 src/cli_wscript_exe.cpp        ^cli_tools_1433\b
 src/builtin_programs.cpp       ^cli_tools_1433\b
 tests/test_cli_tools_1433.c    ^cli_tools_1433\b
+# Wave 1433: builtin comcat, mlang, opcservices, windows.gaming.ui.gamebar
+src/mlang.cpp                  ^test_missing_dlls_1433\b
+src/opcservices.cpp            ^test_missing_dlls_1433\b
+src/ole32_comcat.cpp           ^test_missing_dlls_1433\b
+src/winrt_gamebar.cpp          ^test_missing_dlls_1433\b
+tests/test_missing_dlls_1433.c ^test_missing_dlls_1433\b

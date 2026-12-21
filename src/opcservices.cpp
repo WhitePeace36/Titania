@@ -1,0 +1,2134 @@
+/*
+ * opcservices.dll: Windows Open Packaging Conventions (MSOPC) COM API.
+ *
+ * Implements CLSID_OpcFactory (IOpcFactory), IOpcUri / IOpcPartUri (RFC 3986 + ECMA-376 A.3
+ * normalization and relationship/relative URI resolution), IOpcPackage / IOpcPartSet / IOpcPart /
+ * IOpcRelationshipSet / IOpcRelationship + generation-checked enumerators, file streams, and
+ * zlib-backed ZIP32 package serialization/deserialization ([Content_Types].xml + *.rels).
+ */
+#include "titania.h"
+#include "com.h"
+#include "istream.h"
+#include "util/ascii.h"
+#include "util/com_alloc.h"
+#include "util/crc32.h"
+#include "util/endian.h"
+#include "util/guest_probe.h"
+#include "util/oleaut_decl.h"
+#include "util/str_conv.h"
+#include <zlib.h>
+#include <algorithm>
+#include <new>
+#include <pthread.h>
+#include <string>
+#include <vector>
+
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+
+/* Named namespace for all COM interfaces that may be invoked on guest objects (GCC IPA). */
+namespace tt_opc {
+
+using BSTR_ = WCHAR *;
+template <class T> static inline bool probe_out(T **p) { return tt_probe_out_ptr((void **)p); }
+
+TT_GUID(CLSID_OpcFactory,                0x6B2D6BA0, 0x9F3E, 0x4F27, 0x92, 0x0B, 0x31, 0x3C, 0xC4, 0x26, 0xA3, 0x9E);
+TT_GUID(IID_IUri,                        0xA39EE748, 0x6A27, 0x4817, 0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90);
+TT_GUID(IID_IOpcFactory,                 0x6D0B4446, 0xCD73, 0x4AB3, 0x94, 0xF4, 0x8C, 0xCD, 0xF6, 0x11, 0x61, 0x54);
+TT_GUID(IID_IOpcUri,                     0xBC9C1B9B, 0xD62C, 0x49EB, 0xAE, 0xF0, 0x3B, 0x4E, 0x0B, 0x28, 0xEB, 0xED);
+TT_GUID(IID_IOpcPartUri,                 0x7D3BABE7, 0x88B2, 0x46BA, 0x85, 0xCB, 0x42, 0x03, 0xCB, 0x01, 0x6C, 0x87);
+TT_GUID(IID_IOpcPackage,                 0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x70);
+TT_GUID(IID_IOpcPart,                    0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x71);
+TT_GUID(IID_IOpcRelationship,            0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x72);
+TT_GUID(IID_IOpcPartSet,                 0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x73);
+TT_GUID(IID_IOpcRelationshipSet,         0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x74);
+TT_GUID(IID_IOpcPartEnumerator,          0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x75);
+TT_GUID(IID_IOpcRelationshipEnumerator,  0x42195949, 0x3B79, 0x4FC8, 0x89, 0xC6, 0xFC, 0x7F, 0xB9, 0x79, 0xEE, 0x76);
+
+static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_       = (HRESULT)0x80040111;
+static constexpr HRESULT STG_E_INVALIDFUNCTION_           = (HRESULT)0x80030001;
+static constexpr HRESULT OPC_E_NONCONFORMING_URI_         = (HRESULT)0x80510001;
+static constexpr HRESULT OPC_E_RELATIONSHIP_URI_REQUIRED_ = (HRESULT)0x80510003;
+static constexpr HRESULT OPC_E_DUPLICATE_PART_            = (HRESULT)0x8051000B;
+static constexpr HRESULT OPC_E_INVALID_REL_TARGET_        = (HRESULT)0x80510012;
+static constexpr HRESULT OPC_E_DUPLICATE_RELATIONSHIP_    = (HRESULT)0x80510013;
+static constexpr HRESULT OPC_E_NO_SUCH_PART_              = (HRESULT)0x80510018;
+static constexpr HRESULT OPC_E_MISSING_CONTENT_TYPES_     = (HRESULT)0x80510019;
+static constexpr HRESULT OPC_E_NO_SUCH_RELATIONSHIP_      = (HRESULT)0x80510048;
+static constexpr HRESULT OPC_E_ENUM_COLLECTION_CHANGED_   = (HRESULT)0x80510050;
+static constexpr HRESULT OPC_E_ENUM_CANNOT_MOVE_NEXT_     = (HRESULT)0x80510051;
+static constexpr HRESULT OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_ = (HRESULT)0x80510052;
+static constexpr HRESULT OPC_E_ENUM_INVALID_POSITION_     = (HRESULT)0x80510053;
+static constexpr HRESULT OPC_E_ZIP_CORRUPTED_ARCHIVE_     = (HRESULT)0x80511002;
+static constexpr HRESULT OPC_E_ZIP_COMPRESSION_FAILED_    = (HRESULT)0x80511003;
+static constexpr HRESULT OPC_E_ZIP_MISSING_EOCD_          = (HRESULT)0x80511005;
+
+enum : DWORD {
+    OPC_STREAM_IO_READ_  = 1,
+    OPC_STREAM_IO_WRITE_ = 2,
+};
+
+enum : int32_t {
+    OPC_COMPRESSION_NONE_      = -1,
+    OPC_COMPRESSION_NORMAL_    = 0,
+    OPC_COMPRESSION_MAXIMUM_   = 1,
+    OPC_COMPRESSION_FAST_      = 2,
+    OPC_COMPRESSION_SUPERFAST_ = 3,
+};
+
+enum : DWORD {
+    OPC_URI_TARGET_MODE_INTERNAL_ = 0,
+    OPC_URI_TARGET_MODE_EXTERNAL_ = 1,
+};
+
+static constexpr DWORD URI_CREATE_ALLOW_RELATIVE_ = 0x00000001u;
+static constexpr DWORD URI_PROPERTY_SCHEME_NAME_  = 12u;
+
+struct IOpcPartUri;
+struct IOpcUri;
+struct IOpcPart;
+struct IOpcPartSet;
+struct IOpcPartEnumerator;
+struct IOpcRelationship;
+struct IOpcRelationshipSet;
+struct IOpcRelationshipEnumerator;
+struct IOpcPackage;
+
+struct IUri : tt::IUnknown {
+    virtual HRESULT WINAPI GetPropertyBSTR(DWORD uriProp, BSTR_ *pbstrProperty, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetPropertyLength(DWORD uriProp, DWORD *pcchProperty, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetPropertyDWORD(DWORD uriProp, DWORD *pdwProperty, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI HasProperty(DWORD uriProp, BOOL *pfHasProperty) = 0;
+    virtual HRESULT WINAPI GetAbsoluteUri(BSTR_ *pbstrAbsoluteUri) = 0;
+    virtual HRESULT WINAPI GetAuthority(BSTR_ *pbstrAuthority) = 0;
+    virtual HRESULT WINAPI GetDisplayUri(BSTR_ *pbstrDisplayString) = 0;
+    virtual HRESULT WINAPI GetDomain(BSTR_ *pbstrDomain) = 0;
+    virtual HRESULT WINAPI GetExtension(BSTR_ *pbstrExtension) = 0;
+    virtual HRESULT WINAPI GetFragment(BSTR_ *pbstrFragment) = 0;
+    virtual HRESULT WINAPI GetHost(BSTR_ *pbstrHost) = 0;
+    virtual HRESULT WINAPI GetPassword(BSTR_ *pbstrPassword) = 0;
+    virtual HRESULT WINAPI GetPath(BSTR_ *pbstrPath) = 0;
+    virtual HRESULT WINAPI GetPathAndQuery(BSTR_ *pbstrPathAndQuery) = 0;
+    virtual HRESULT WINAPI GetQuery(BSTR_ *pbstrQuery) = 0;
+    virtual HRESULT WINAPI GetRawUri(BSTR_ *pbstrRawUri) = 0;
+    virtual HRESULT WINAPI GetSchemeName(BSTR_ *pbstrSchemeName) = 0;
+    virtual HRESULT WINAPI GetUserInfo(BSTR_ *pbstrUserInfo) = 0;
+    virtual HRESULT WINAPI GetUserName(BSTR_ *pbstrUserName) = 0;
+    virtual HRESULT WINAPI GetHostType(DWORD *pdwHostType) = 0;
+    virtual HRESULT WINAPI GetPort(DWORD *pdwPort) = 0;
+    virtual HRESULT WINAPI GetScheme(DWORD *pdwScheme) = 0;
+    virtual HRESULT WINAPI GetZone(DWORD *pdwZone) = 0;
+    virtual HRESULT WINAPI GetProperties(DWORD *pdwFlags) = 0;
+    virtual HRESULT WINAPI IsEqual(IUri *pUri, BOOL *pfEqual) = 0;
+};
+
+struct IOpcUri : IUri {
+    virtual HRESULT WINAPI GetRelationshipsPartUri(IOpcPartUri **part_uri) = 0;
+    virtual HRESULT WINAPI GetRelativeUri(IOpcPartUri *part_uri, IUri **relative_uri) = 0;
+    virtual HRESULT WINAPI CombinePartUri(IUri *relative_uri, IOpcPartUri **combined) = 0;
+};
+
+struct IOpcPartUri : IOpcUri {
+    virtual HRESULT WINAPI ComparePartUri(IOpcPartUri *part_uri, int32_t *result) = 0;
+    virtual HRESULT WINAPI GetSourceUri(IOpcUri **source_uri) = 0;
+    virtual HRESULT WINAPI IsRelationshipsPartUri(BOOL *result) = 0;
+};
+
+struct IOpcPart : tt::IUnknown {
+    virtual HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) = 0;
+    virtual HRESULT WINAPI GetContentStream(IStream_ **stream) = 0;
+    virtual HRESULT WINAPI GetName(IOpcPartUri **name) = 0;
+    virtual HRESULT WINAPI GetContentType(WCHAR **type) = 0;
+    virtual HRESULT WINAPI GetCompressionOptions(int32_t *options) = 0;
+};
+
+struct IOpcPartEnumerator : tt::IUnknown {
+    virtual HRESULT WINAPI MoveNext(BOOL *has_next) = 0;
+    virtual HRESULT WINAPI MovePrevious(BOOL *has_previous) = 0;
+    virtual HRESULT WINAPI GetCurrent(IOpcPart **part) = 0;
+    virtual HRESULT WINAPI Clone(IOpcPartEnumerator **enumerator) = 0;
+};
+
+struct IOpcRelationship : tt::IUnknown {
+    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
+    virtual HRESULT WINAPI GetRelationshipType(WCHAR **type) = 0;
+    virtual HRESULT WINAPI GetSourceUri(IOpcUri **uri) = 0;
+    virtual HRESULT WINAPI GetTargetUri(IUri **target) = 0;
+    virtual HRESULT WINAPI GetTargetMode(DWORD *target_mode) = 0;
+};
+
+struct IOpcRelationshipEnumerator : tt::IUnknown {
+    virtual HRESULT WINAPI MoveNext(BOOL *has_next) = 0;
+    virtual HRESULT WINAPI MovePrevious(BOOL *has_previous) = 0;
+    virtual HRESULT WINAPI GetCurrent(IOpcRelationship **relationship) = 0;
+    virtual HRESULT WINAPI Clone(IOpcRelationshipEnumerator **enumerator) = 0;
+};
+
+struct IOpcPartSet : tt::IUnknown {
+    virtual HRESULT WINAPI GetPart(IOpcPartUri *name, IOpcPart **part) = 0;
+    virtual HRESULT WINAPI CreatePart(IOpcPartUri *name, const WCHAR *content_type, int32_t compression_options, IOpcPart **part) = 0;
+    virtual HRESULT WINAPI DeletePart(IOpcPartUri *name) = 0;
+    virtual HRESULT WINAPI PartExists(IOpcPartUri *name, BOOL *exists) = 0;
+    virtual HRESULT WINAPI GetEnumerator(IOpcPartEnumerator **enumerator) = 0;
+};
+
+struct IOpcRelationshipSet : tt::IUnknown {
+    virtual HRESULT WINAPI GetRelationship(const WCHAR *id, IOpcRelationship **relationship) = 0;
+    virtual HRESULT WINAPI CreateRelationship(const WCHAR *id, const WCHAR *type, IUri *target_uri, DWORD target_mode, IOpcRelationship **relationship) = 0;
+    virtual HRESULT WINAPI DeleteRelationship(const WCHAR *id) = 0;
+    virtual HRESULT WINAPI RelationshipExists(const WCHAR *id, BOOL *exists) = 0;
+    virtual HRESULT WINAPI GetEnumerator(IOpcRelationshipEnumerator **enumerator) = 0;
+    virtual HRESULT WINAPI GetEnumeratorForType(const WCHAR *type, IOpcRelationshipEnumerator **enumerator) = 0;
+    virtual HRESULT WINAPI GetRelationshipsContentStream(IStream_ **stream) = 0;
+};
+
+struct IOpcPackage : tt::IUnknown {
+    virtual HRESULT WINAPI GetPartSet(IOpcPartSet **part_set) = 0;
+    virtual HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) = 0;
+};
+
+struct IOpcFactory : tt::IUnknown {
+    virtual HRESULT WINAPI CreatePackageRootUri(IOpcUri **uri) = 0;
+    virtual HRESULT WINAPI CreatePartUri(const WCHAR *uri, IOpcPartUri **part_uri) = 0;
+    virtual HRESULT WINAPI CreateStreamOnFile(const WCHAR *filename, DWORD io_mode, void *sa, DWORD flags, IStream_ **stream) = 0;
+    virtual HRESULT WINAPI CreatePackage(IOpcPackage **package) = 0;
+    virtual HRESULT WINAPI ReadPackageFromStream(IStream_ *stream, DWORD flags, IOpcPackage **package) = 0;
+    virtual HRESULT WINAPI WritePackageToStream(IOpcPackage *package, DWORD flags, IStream_ *stream) = 0;
+    virtual HRESULT WINAPI CreateDigitalSignatureManager(IOpcPackage *package, void **signature_manager) = 0;
+};
+
+/* ================================================================== Helpers */
+
+static HRESULT urlmon_create_uri(const WCHAR *s, DWORD flags, IUri **out)
+{
+    auto fn = (HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri **))tt_builtin_lookup("urlmon", "CreateUri");
+    if (!fn) return E_FAIL;
+    return fn(s, flags, 0, out);
+}
+
+static HRESULT hr_from_win32(DWORD err)
+{
+    return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : S_OK;
+}
+
+static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
+{
+    if (!uri) return false;
+    BSTR_ b = nullptr;
+    if (uri->GetRawUri(&b) != S_OK || !b) {
+        if (b) tt_SysFreeString(b);
+        return false;
+    }
+    out.assign((const char16_t *)b, tt_SysStringLen(b));
+    tt_SysFreeString(b);
+    return true;
+}
+
+/* Normalize an OPC part path per RFC 3986 dot-segment removal + ECMA-376 A.3.
+ * Returns false if the input cannot form a conforming part URI (empty, root "/",
+ * trailing '/', empty segment, query/fragment, or scheme). */
+static bool normalize_part_uri(const std::u16string &in, std::u16string &out)
+{
+    if (in.empty()) return false;
+    for (char16_t c : in) {
+        if (c == u'?' || c == u'#' || c == u'\\' || c == u':') return false;
+    }
+    if (in.back() == u'/') return false;
+
+    std::vector<std::u16string> segs;
+    size_t i = 0;
+    if (in[0] == u'/') i = 1;
+    while (i <= in.size()) {
+        size_t slash = in.find(u'/', i);
+        std::u16string seg = (slash == std::u16string::npos) ? in.substr(i) : in.substr(i, slash - i);
+        if (seg.empty()) return false;
+        if (seg == u".") {
+            /* skip */
+        } else if (seg == u"..") {
+            if (!segs.empty()) segs.pop_back();
+        } else {
+            segs.push_back(std::move(seg));
+        }
+        if (slash == std::u16string::npos) break;
+        i = slash + 1;
+    }
+    if (segs.empty()) return false;
+    /* ECMA-376 A.3: segment cannot end with '.' */
+    for (const auto &s : segs) {
+        if (s.back() == u'.') return false;
+    }
+    out.clear();
+    for (const auto &s : segs) {
+        out.push_back(u'/');
+        out.append(s);
+    }
+    return true;
+}
+
+/* Check whether normalized part URI is a relationships part:
+ *   "/_rels/.rels" or "<prefix>/_rels/<name>.rels" (case-insensitive for _rels and .rels). */
+static bool is_rels_part_path(const std::u16string &path)
+{
+    if (path.empty() || path[0] != u'/') return false;
+    size_t last_slash = path.rfind(u'/');
+    if (last_slash == std::u16string::npos || last_slash == 0) return false;
+    std::u16string file = path.substr(last_slash + 1);
+    if (file.size() < 5) return false;
+    std::u16string ext = tt_u16_ascii_lower(file.substr(file.size() - 5));
+    if (ext != u".rels") return false;
+
+    size_t prev_slash = path.rfind(u'/', last_slash - 1);
+    if (prev_slash == std::u16string::npos) return false;
+    std::u16string parent = tt_u16_ascii_lower(path.substr(prev_slash + 1, last_slash - prev_slash - 1));
+    if (parent != u"_rels") return false;
+
+    /* "/_rels/.rels" is valid for root; "<prefix>/_rels/.rels" with non-empty prefix is not. */
+    if (file.size() == 5 && prev_slash != 0) return false;
+    /* Nested _rels inside _rels is invalid. */
+    if (prev_slash > 0) {
+        size_t p2 = path.rfind(u'/', prev_slash - 1);
+        std::u16string gp = tt_u16_ascii_lower(path.substr(p2 + 1, prev_slash - p2 - 1));
+        if (gp == u"_rels") return false;
+    }
+    return true;
+}
+
+static bool compute_rels_part_path(const std::u16string &src, bool is_root, std::u16string &out)
+{
+    if (is_root) {
+        out = u"/_rels/.rels";
+        return true;
+    }
+    if (is_rels_part_path(src)) return false;
+    size_t last_slash = src.rfind(u'/');
+    if (last_slash == std::u16string::npos) return false;
+    std::u16string dir = src.substr(0, last_slash);
+    std::u16string file = src.substr(last_slash + 1);
+    out = dir + u"/_rels/" + file + u".rels";
+    return true;
+}
+
+static bool compute_source_path(const std::u16string &rels, std::u16string &out, bool &out_is_root)
+{
+    if (!is_rels_part_path(rels)) return false;
+    size_t last_slash = rels.rfind(u'/');
+    size_t prev_slash = rels.rfind(u'/', last_slash - 1);
+    std::u16string file = rels.substr(last_slash + 1);
+    std::u16string base = file.substr(0, file.size() - 5);
+    if (prev_slash == 0 && base.empty()) {
+        out = u"/";
+        out_is_root = true;
+        return true;
+    }
+    out_is_root = false;
+    out = rels.substr(0, prev_slash) + u"/" + base;
+    return true;
+}
+
+static std::vector<std::u16string> split_segments(const std::u16string &p)
+{
+    std::vector<std::u16string> segs;
+    size_t i = (!p.empty() && p[0] == u'/') ? 1 : 0;
+    while (i < p.size()) {
+        size_t s = p.find(u'/', i);
+        if (s == std::u16string::npos) {
+            segs.push_back(p.substr(i));
+            break;
+        }
+        segs.push_back(p.substr(i, s - i));
+        i = s + 1;
+    }
+    return segs;
+}
+
+/* Compute relative URI from base_path (root "/" or part "/a/b") to target_path ("/a/b/c"). */
+static std::u16string compute_relative_uri(const std::u16string &base_path, bool base_is_root,
+                                           const std::u16string &target_path)
+{
+    if (base_is_root) {
+        return (!target_path.empty() && target_path[0] == u'/') ? target_path.substr(1) : target_path;
+    }
+    if (tt_u16_ascii_lower(base_path) == tt_u16_ascii_lower(target_path))
+        return std::u16string();
+
+    auto bsegs = split_segments(base_path);
+    auto tsegs = split_segments(target_path);
+    /* Base directory is all segments of base_path except the filename. */
+    if (!bsegs.empty()) bsegs.pop_back();
+
+    size_t common = 0;
+    while (common < bsegs.size() && common < tsegs.size() &&
+           tt_u16_ascii_lower(bsegs[common]) == tt_u16_ascii_lower(tsegs[common])) {
+        common++;
+    }
+    std::u16string rel;
+    for (size_t i = common; i < bsegs.size(); i++) {
+        if (!rel.empty()) rel.push_back(u'/');
+        rel.append(u"..");
+    }
+    for (size_t i = common; i < tsegs.size(); i++) {
+        if (!rel.empty()) rel.push_back(u'/');
+        rel.append(tsegs[i]);
+    }
+    return rel;
+}
+
+/* ================================================================== IOpcUri / IOpcPartUri */
+
+class OpcUriObj final : public tt::Com<OpcUriObj, IOpcPartUri> {
+    std::u16string raw_;
+    std::u16string lower_;
+    IUri *inner_ = nullptr;
+    bool is_part_ = false;
+
+public:
+    OpcUriObj(std::u16string raw, IUri *inner, bool is_part)
+        : raw_(std::move(raw)), lower_(tt_u16_ascii_lower(raw_)), inner_(inner), is_part_(is_part) {}
+    ~OpcUriObj() { if (inner_) inner_->Release(); }
+
+    const std::u16string &raw() const { return raw_; }
+    const std::u16string &lower() const { return lower_; }
+    bool is_part() const { return is_part_; }
+
+    static HRESULT create_root(IOpcUri **out)
+    {
+        if (!probe_out(out)) return E_POINTER;
+        IUri *inner = nullptr;
+        HRESULT hr = urlmon_create_uri((const WCHAR *)u"/", URI_CREATE_ALLOW_RELATIVE_, &inner);
+        if (hr < 0) return hr;
+        auto *u = new (std::nothrow) OpcUriObj(u"/", inner, false);
+        if (!u) { inner->Release(); return E_OUTOFMEMORY; }
+        *out = static_cast<IOpcUri *>(u);
+        return S_OK;
+    }
+
+    static HRESULT create_part_u16(const std::u16string &input, IOpcPartUri **out)
+    {
+        if (!probe_out(out)) return E_POINTER;
+        std::u16string norm;
+        if (!normalize_part_uri(input, norm)) return OPC_E_NONCONFORMING_URI_;
+        IUri *inner = nullptr;
+        HRESULT hr = urlmon_create_uri((const WCHAR *)norm.c_str(), URI_CREATE_ALLOW_RELATIVE_, &inner);
+        if (hr < 0) return hr;
+        auto *u = new (std::nothrow) OpcUriObj(std::move(norm), inner, true);
+        if (!u) { inner->Release(); return E_OUTOFMEMORY; }
+        *out = static_cast<IOpcPartUri *>(u);
+        return S_OK;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out(out)) return E_POINTER;
+        GUID id;
+        if (!tt_probe_guid_ref(iid, &id)) return E_POINTER;
+        if (id == IID_IUnknown || id == IID_IUri || id == IID_IOpcUri ||
+            (is_part_ && id == IID_IOpcPartUri)) {
+            AddRef();
+            *out = static_cast<IOpcPartUri *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    /* IUri delegations */
+    HRESULT WINAPI GetPropertyBSTR(DWORD p, BSTR_ *s, DWORD f) override { return inner_->GetPropertyBSTR(p, s, f); }
+    HRESULT WINAPI GetPropertyLength(DWORD p, DWORD *l, DWORD f) override { return inner_->GetPropertyLength(p, l, f); }
+    HRESULT WINAPI GetPropertyDWORD(DWORD p, DWORD *v, DWORD f) override { return inner_->GetPropertyDWORD(p, v, f); }
+    HRESULT WINAPI HasProperty(DWORD p, BOOL *h) override { return inner_->HasProperty(p, h); }
+    HRESULT WINAPI GetAbsoluteUri(BSTR_ *s) override { return inner_->GetAbsoluteUri(s); }
+    HRESULT WINAPI GetAuthority(BSTR_ *s) override { return inner_->GetAuthority(s); }
+    HRESULT WINAPI GetDisplayUri(BSTR_ *s) override { return inner_->GetDisplayUri(s); }
+    HRESULT WINAPI GetDomain(BSTR_ *s) override { return inner_->GetDomain(s); }
+    HRESULT WINAPI GetExtension(BSTR_ *s) override { return inner_->GetExtension(s); }
+    HRESULT WINAPI GetFragment(BSTR_ *s) override { return inner_->GetFragment(s); }
+    HRESULT WINAPI GetHost(BSTR_ *s) override { return inner_->GetHost(s); }
+    HRESULT WINAPI GetPassword(BSTR_ *s) override { return inner_->GetPassword(s); }
+    HRESULT WINAPI GetPath(BSTR_ *s) override { return inner_->GetPath(s); }
+    HRESULT WINAPI GetPathAndQuery(BSTR_ *s) override { return inner_->GetPathAndQuery(s); }
+    HRESULT WINAPI GetQuery(BSTR_ *s) override { return inner_->GetQuery(s); }
+    HRESULT WINAPI GetRawUri(BSTR_ *s) override
+    {
+        if (!probe_out(s)) return E_POINTER;
+        BSTR_ b = tt_SysAllocStringLen((const WCHAR *)raw_.c_str(), (UINT)raw_.size());
+        if (!b) return E_OUTOFMEMORY;
+        *s = b;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSchemeName(BSTR_ *s) override { return inner_->GetSchemeName(s); }
+    HRESULT WINAPI GetUserInfo(BSTR_ *s) override { return inner_->GetUserInfo(s); }
+    HRESULT WINAPI GetUserName(BSTR_ *s) override { return inner_->GetUserName(s); }
+    HRESULT WINAPI GetHostType(DWORD *v) override { return inner_->GetHostType(v); }
+    HRESULT WINAPI GetPort(DWORD *v) override { return inner_->GetPort(v); }
+    HRESULT WINAPI GetScheme(DWORD *v) override { return inner_->GetScheme(v); }
+    HRESULT WINAPI GetZone(DWORD *v) override { return inner_->GetZone(v); }
+    HRESULT WINAPI GetProperties(DWORD *v) override { return inner_->GetProperties(v); }
+
+    HRESULT WINAPI IsEqual(IUri *other, BOOL *pfEqual) override
+    {
+        if (!pfEqual || !tt_mem_writable(pfEqual, sizeof *pfEqual)) return E_POINTER;
+        if (!other) {
+            /* Win11: package root URI rejects NULL other with E_POINTER (leaving *pfEqual untouched);
+             * part URI returns S_OK with *pfEqual = FALSE. */
+            if (!is_part_) return E_POINTER;
+            *pfEqual = FALSE;
+            return S_OK;
+        }
+        if (other == static_cast<IUri *>(this)) { *pfEqual = TRUE; return S_OK; }
+        std::u16string oraw;
+        if (!get_uri_raw_u16(other, oraw)) { *pfEqual = FALSE; return S_OK; }
+        if (is_part_) {
+            *pfEqual = (tt_u16_ascii_lower(oraw) == lower_) ? TRUE : FALSE;
+        } else {
+            *pfEqual = (oraw == raw_) ? TRUE : FALSE;
+        }
+        return S_OK;
+    }
+
+    /* IOpcUri */
+    HRESULT WINAPI GetRelationshipsPartUri(IOpcPartUri **part_uri) override
+    {
+        if (!probe_out(part_uri)) return E_POINTER;
+        std::u16string rels;
+        if (!compute_rels_part_path(raw_, !is_part_, rels)) return OPC_E_NONCONFORMING_URI_;
+        return create_part_u16(rels, part_uri);
+    }
+
+    HRESULT WINAPI GetRelativeUri(IOpcPartUri *part_uri, IUri **relative_uri) override
+    {
+        if (!probe_out(relative_uri)) return E_POINTER;
+        if (!part_uri) return E_POINTER;
+        std::u16string target;
+        if (!get_uri_raw_u16(part_uri, target)) return E_INVALIDARG;
+        std::u16string rel = compute_relative_uri(raw_, !is_part_, target);
+        return urlmon_create_uri((const WCHAR *)rel.c_str(), URI_CREATE_ALLOW_RELATIVE_, relative_uri);
+    }
+
+    HRESULT WINAPI CombinePartUri(IUri *relative_uri, IOpcPartUri **combined) override
+    {
+        if (!probe_out(combined)) return E_POINTER;
+        if (!relative_uri) return E_POINTER;
+        std::u16string rel;
+        if (!get_uri_raw_u16(relative_uri, rel)) return E_INVALIDARG;
+        if (rel.empty()) return OPC_E_NONCONFORMING_URI_;
+        std::u16string joined;
+        if (rel[0] == u'/') {
+            joined = rel;
+        } else if (!is_part_) {
+            joined = u"/" + rel;
+        } else {
+            size_t slash = raw_.rfind(u'/');
+            joined = (slash == std::u16string::npos ? std::u16string(u"/") : raw_.substr(0, slash + 1)) + rel;
+        }
+        return create_part_u16(joined, combined);
+    }
+
+    /* IOpcPartUri */
+    HRESULT WINAPI ComparePartUri(IOpcPartUri *part_uri, int32_t *result) override
+    {
+        if (!result || !tt_mem_writable(result, sizeof *result)) return E_POINTER;
+        if (!part_uri) return E_POINTER;
+        std::u16string oraw;
+        if (!get_uri_raw_u16(part_uri, oraw)) return E_INVALIDARG;
+        std::u16string olow = tt_u16_ascii_lower(oraw);
+        int cmp = lower_.compare(olow);
+        *result = cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetSourceUri(IOpcUri **source_uri) override
+    {
+        if (!probe_out(source_uri)) return E_POINTER;
+        std::u16string src;
+        bool src_root = false;
+        if (!compute_source_path(raw_, src, src_root)) return OPC_E_RELATIONSHIP_URI_REQUIRED_;
+        if (src_root) return create_root(source_uri);
+        IOpcPartUri *pu = nullptr;
+        HRESULT hr = create_part_u16(src, &pu);
+        if (hr < 0) return hr;
+        *source_uri = pu;
+        return S_OK;
+    }
+
+    HRESULT WINAPI IsRelationshipsPartUri(BOOL *result) override
+    {
+        if (!result || !tt_mem_writable(result, sizeof *result)) return E_POINTER;
+        *result = is_rels_part_path(raw_) ? TRUE : FALSE;
+        return S_OK;
+    }
+};
+
+/* ================================================================== Streams (shared memory & file) */
+
+struct SharedBuf {
+    LONG refs = 1;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> data;
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_destroy(&lock);
+            delete this;
+        }
+    }
+};
+
+class PartContentStream final : public tt::Com<PartContentStream, IStream_> {
+    SharedBuf *buf_;
+    uint64_t pos_ = 0;
+
+public:
+    explicit PartContentStream(SharedBuf *b) : buf_(b) { buf_->addref(); }
+    ~PartContentStream() { buf_->release(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
+
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        ULONG got = 0;
+        {
+            tt::ScopedLock l(buf_->lock);
+            if (pos_ < buf_->data.size()) {
+                uint64_t avail = buf_->data.size() - pos_;
+                got = (ULONG)(cb < avail ? cb : avail);
+                if (got) memcpy(pv, buf_->data.data() + pos_, got);
+                pos_ += got;
+            }
+        }
+        if (pcbRead) *pcbRead = got;
+        return S_OK;
+    }
+
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
+        if (cb) {
+            tt::ScopedLock l(buf_->lock);
+            if (pos_ > SIZE_MAX - cb) return E_OUTOFMEMORY;
+            size_t end = (size_t)(pos_ + cb);
+            if (end > buf_->data.size()) buf_->data.resize(end, 0);
+            memcpy(buf_->data.data() + pos_, pv, cb);
+            pos_ += cb;
+        }
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+
+    HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *new_pos) override
+    {
+        if (new_pos && !tt_mem_writable(new_pos, sizeof *new_pos)) return E_POINTER;
+        tt::ScopedLock l(buf_->lock);
+        int64_t base = 0;
+        if (origin == 0 /* STREAM_SEEK_SET */) base = 0;
+        else if (origin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos_;
+        else if (origin == 2 /* STREAM_SEEK_END */) base = (int64_t)buf_->data.size();
+        else return STG_E_INVALIDFUNCTION_;
+        int64_t np = base + move;
+        if (np < 0) return STG_E_INVALIDFUNCTION_;
+        pos_ = (uint64_t)np;
+        if (new_pos) memcpy(new_pos, &pos_, sizeof pos_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetSize(uint64_t sz) override
+    {
+        if (sz > SIZE_MAX) return E_OUTOFMEMORY;
+        tt::ScopedLock l(buf_->lock);
+        buf_->data.resize((size_t)sz, 0);
+        return S_OK;
+    }
+
+    HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
+    {
+        if (!dst) return E_POINTER;
+        std::vector<uint8_t> tmp;
+        {
+            tt::ScopedLock l(buf_->lock);
+            if (pos_ < buf_->data.size()) {
+                uint64_t avail = buf_->data.size() - pos_;
+                uint64_t n = cb < avail ? cb : avail;
+                tmp.assign(buf_->data.begin() + (ptrdiff_t)pos_, buf_->data.begin() + (ptrdiff_t)(pos_ + n));
+                pos_ += n;
+            }
+        }
+        ULONG wr = 0;
+        HRESULT hr = tmp.empty() ? S_OK : dst->Write(tmp.data(), (ULONG)tmp.size(), &wr);
+        uint64_t rd64 = tmp.size(), wr64 = wr;
+        if (pcbRead && tt_mem_writable(pcbRead, sizeof *pcbRead)) memcpy(pcbRead, &rd64, sizeof rd64);
+        if (pcbWritten && tt_mem_writable(pcbWritten, sizeof *pcbWritten)) memcpy(pcbWritten, &wr64, sizeof wr64);
+        return hr;
+    }
+
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
+        memset(st, 0, sizeof *st);
+        st->type = 2; /* STGTY_STREAM */
+        tt::ScopedLock l(buf_->lock);
+        st->cbSize = buf_->data.size();
+        return S_OK;
+    }
+
+    HRESULT WINAPI Clone(IStream_ **out) override
+    {
+        if (!probe_out(out)) return E_POINTER;
+        auto *c = new (std::nothrow) PartContentStream(buf_);
+        if (!c) return E_OUTOFMEMORY;
+        c->pos_ = pos_;
+        *out = c;
+        return S_OK;
+    }
+};
+
+class OpcFileStream final : public tt::Com<OpcFileStream, IStream_> {
+    HANDLE h_;
+    DWORD mode_; /* OPC_STREAM_IO_READ_ or OPC_STREAM_IO_WRITE_ */
+
+    static DWORD last_err() { return ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))(); }
+
+public:
+    OpcFileStream(HANDLE h, DWORD mode) : h_(h), mode_(mode) {}
+    ~OpcFileStream()
+    {
+        if (h_ && h_ != (HANDLE)(LONG_PTR)-1)
+            ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h_);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
+
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
+        DWORD got = 0;
+        BOOL ok = ((BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "ReadFile"))(h_, pv, cb, &got, nullptr);
+        if (pcbRead) *pcbRead = got;
+        if (!ok) return hr_from_win32(last_err());
+        return got < cb ? S_FALSE : S_OK;
+    }
+
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
+        if (mode_ != OPC_STREAM_IO_WRITE_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
+        DWORD wr = 0;
+        BOOL ok = ((BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "WriteFile"))(h_, pv, cb, &wr, nullptr);
+        if (pcbWritten) *pcbWritten = wr;
+        return ok ? S_OK : hr_from_win32(last_err());
+    }
+
+    HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *new_pos) override
+    {
+        if (new_pos && !tt_mem_writable(new_pos, sizeof *new_pos)) return E_POINTER;
+        if (origin > 2) return STG_E_INVALIDFUNCTION_;
+        int64_t np = 0;
+        BOOL ok = ((BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx"))(h_, move, &np, origin);
+        if (!ok) return hr_from_win32(last_err());
+        uint64_t u = (uint64_t)np;
+        if (new_pos) memcpy(new_pos, &u, sizeof u);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetSize(uint64_t sz) override
+    {
+        if (mode_ != OPC_STREAM_IO_WRITE_) return hr_from_win32(5 /* ERROR_ACCESS_DENIED */);
+        auto sfpe = (BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD))tt_builtin_lookup("kernel32", "SetFilePointerEx");
+        auto seof = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEndOfFile");
+        int64_t cur = 0;
+        if (!sfpe(h_, 0, &cur, 1)) return hr_from_win32(last_err());
+        if (!sfpe(h_, (int64_t)sz, nullptr, 0)) return hr_from_win32(last_err());
+        BOOL ok = seof(h_);
+        DWORD err = ok ? 0 : last_err();
+        sfpe(h_, cur, nullptr, 0);
+        return ok ? S_OK : hr_from_win32(err);
+    }
+
+    HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
+    {
+        if (!dst) return E_POINTER;
+        if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5);
+        uint64_t tot_r = 0, tot_w = 0;
+        uint8_t buf[8192];
+        while (tot_r < cb) {
+            ULONG chunk = (ULONG)((cb - tot_r) < sizeof buf ? (cb - tot_r) : sizeof buf);
+            ULONG got = 0;
+            HRESULT hr = Read(buf, chunk, &got);
+            if (hr < 0) return hr;
+            if (!got) break;
+            tot_r += got;
+            ULONG wr = 0;
+            hr = dst->Write(buf, got, &wr);
+            tot_w += wr;
+            if (hr < 0) return hr;
+        }
+        if (pcbRead && tt_mem_writable(pcbRead, sizeof *pcbRead)) memcpy(pcbRead, &tot_r, sizeof tot_r);
+        if (pcbWritten && tt_mem_writable(pcbWritten, sizeof *pcbWritten)) memcpy(pcbWritten, &tot_w, sizeof tot_w);
+        return S_OK;
+    }
+
+    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+    HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    {
+        if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
+        memset(st, 0, sizeof *st);
+        st->type = 2; /* STGTY_STREAM */
+        st->grfMode = 0; /* STGM_READ (Win11 reports 0 for OPC file streams regardless of mode) */
+        int64_t sz = 0;
+        if (!((BOOL (WINAPI *)(HANDLE, int64_t *))tt_builtin_lookup("kernel32", "GetFileSizeEx"))(h_, &sz))
+            return hr_from_win32(last_err());
+        st->cbSize = (uint64_t)sz;
+        return S_OK;
+    }
+
+    HRESULT WINAPI Clone(IStream_ **out) override
+    {
+        if (probe_out(out)) *out = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
+/* ================================================================== XML escaping helpers */
+
+static void append_xml_escaped(std::string &out, const std::string &s)
+{
+    for (char c : s) {
+        switch (c) {
+        case '&': out.append("&amp;"); break;
+        case '<': out.append("&lt;"); break;
+        case '>': out.append("&gt;"); break;
+        case '"': out.append("&quot;"); break;
+        case '\'': out.append("&apos;"); break;
+        default: out.push_back(c); break;
+        }
+    }
+}
+
+static std::string xml_unescape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '&') {
+            if (s.compare(i, 5, "&amp;") == 0) { out.push_back('&'); i += 4; continue; }
+            if (s.compare(i, 4, "&lt;") == 0) { out.push_back('<'); i += 3; continue; }
+            if (s.compare(i, 4, "&gt;") == 0) { out.push_back('>'); i += 3; continue; }
+            if (s.compare(i, 6, "&quot;") == 0) { out.push_back('"'); i += 5; continue; }
+            if (s.compare(i, 6, "&apos;") == 0) { out.push_back('\''); i += 5; continue; }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+/* ================================================================== Relationships */
+
+class OpcRelationshipObj final : public tt::Com<OpcRelationshipObj, IOpcRelationship> {
+    std::u16string id_;
+    std::u16string type_;
+    IOpcUri *source_;
+    IUri *target_;
+    DWORD mode_;
+
+public:
+    OpcRelationshipObj(std::u16string id, std::u16string type, IOpcUri *src, IUri *tgt, DWORD mode)
+        : id_(std::move(id)), type_(std::move(type)), source_(src), target_(tgt), mode_(mode)
+    {
+        if (source_) source_->AddRef();
+        if (target_) target_->AddRef();
+    }
+    ~OpcRelationshipObj()
+    {
+        if (source_) source_->Release();
+        if (target_) target_->Release();
+    }
+
+    const std::u16string &id() const { return id_; }
+    const std::u16string &type() const { return type_; }
+    IUri *target() const { return target_; }
+    DWORD mode() const { return mode_; }
+    void retain() { OpcRelationshipObj::AddRef(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcRelationship }); }
+
+    HRESULT WINAPI GetId(WCHAR **id) override
+    {
+        if (!probe_out(id)) return E_POINTER;
+        *id = tt_co_wcsdup((const WCHAR *)id_.c_str());
+        return *id ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT WINAPI GetRelationshipType(WCHAR **type) override
+    {
+        if (!probe_out(type)) return E_POINTER;
+        *type = tt_co_wcsdup((const WCHAR *)type_.c_str());
+        return *type ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT WINAPI GetSourceUri(IOpcUri **uri) override
+    {
+        if (!probe_out(uri)) return E_POINTER;
+        source_->AddRef();
+        *uri = source_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetTargetUri(IUri **target) override
+    {
+        if (!probe_out(target)) return E_POINTER;
+        target_->AddRef();
+        *target = target_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetTargetMode(DWORD *target_mode) override
+    {
+        if (!target_mode || !tt_mem_writable(target_mode, sizeof *target_mode)) return E_POINTER;
+        *target_mode = mode_;
+        return S_OK;
+    }
+};
+
+class OpcRelationshipSetObj;
+
+class OpcRelationshipEnumObj final : public tt::Com<OpcRelationshipEnumObj, IOpcRelationshipEnumerator> {
+    OpcRelationshipSetObj *set_;
+    uint64_t gen_;
+    std::vector<OpcRelationshipObj *> items_;
+    int64_t pos_ = -1; /* -1 = before start, items_.size() = after end */
+
+public:
+    OpcRelationshipEnumObj(OpcRelationshipSetObj *set, uint64_t gen,
+                           std::vector<OpcRelationshipObj *> items, int64_t pos = -1);
+    ~OpcRelationshipEnumObj();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IOpcRelationshipEnumerator });
+    }
+    HRESULT WINAPI MoveNext(BOOL *has_next) override;
+    HRESULT WINAPI MovePrevious(BOOL *has_previous) override;
+    HRESULT WINAPI GetCurrent(IOpcRelationship **relationship) override;
+    HRESULT WINAPI Clone(IOpcRelationshipEnumerator **enumerator) override;
+};
+
+class OpcRelationshipSetObj final : public tt::Com<OpcRelationshipSetObj, IOpcRelationshipSet> {
+    IOpcUri *source_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<OpcRelationshipObj *> rels_;
+    uint64_t gen_ = 0;
+    uint32_t next_id_ = 1;
+
+public:
+    explicit OpcRelationshipSetObj(IOpcUri *source) : source_(source) { if (source_) source_->AddRef(); }
+    ~OpcRelationshipSetObj()
+    {
+        for (auto *r : rels_) r->Release();
+        if (source_) source_->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+
+    uint64_t generation()
+    {
+        tt::ScopedLock l(lock_);
+        return gen_;
+    }
+
+    bool empty()
+    {
+        tt::ScopedLock l(lock_);
+        return rels_.empty();
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IOpcRelationshipSet });
+    }
+
+    HRESULT WINAPI GetRelationship(const WCHAR *id, IOpcRelationship **relationship) override
+    {
+        if (!probe_out(relationship)) return E_POINTER;
+        if (!id) return E_POINTER;
+        std::u16string sid;
+        if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (auto *r : rels_) {
+            if (r->id() == sid) {
+                r->retain();
+                *relationship = r;
+                return S_OK;
+            }
+        }
+        return OPC_E_NO_SUCH_RELATIONSHIP_;
+    }
+
+    HRESULT WINAPI CreateRelationship(const WCHAR *id, const WCHAR *type, IUri *target_uri,
+                                      DWORD target_mode, IOpcRelationship **relationship) override
+    {
+        if (relationship) {
+            if (!probe_out(relationship)) return E_POINTER;
+        }
+        if (!type || !target_uri) return E_POINTER;
+        if (target_mode != OPC_URI_TARGET_MODE_INTERNAL_ && target_mode != OPC_URI_TARGET_MODE_EXTERNAL_)
+            return E_INVALIDARG;
+        std::u16string stype, sid;
+        if (!tt_read_guest_wstr(type, stype)) return E_INVALIDARG;
+        bool has_id = (id != nullptr);
+        if (has_id) {
+            if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
+            if (sid.empty()) return E_INVALIDARG;
+            /* Check duplicate ID before target validation (Win11 precedence). */
+            tt::ScopedLock l(lock_);
+            for (auto *r : rels_) {
+                if (r->id() == sid) return OPC_E_DUPLICATE_RELATIONSHIP_;
+            }
+        }
+        if (target_mode == OPC_URI_TARGET_MODE_INTERNAL_) {
+            BOOL has_scheme = FALSE;
+            if (target_uri->HasProperty(URI_PROPERTY_SCHEME_NAME_, &has_scheme) == S_OK && has_scheme)
+                return OPC_E_INVALID_REL_TARGET_;
+        }
+
+        tt::ScopedLock l(lock_);
+        if (has_id) {
+            for (auto *r : rels_) {
+                if (r->id() == sid) return OPC_E_DUPLICATE_RELATIONSHIP_;
+            }
+        } else {
+            for (;;) {
+                char buf[16];
+                snprintf(buf, sizeof buf, "R%08X", (unsigned)next_id_++);
+                sid = tt_ascii_to_u16(buf);
+                bool dup = false;
+                for (auto *r : rels_) if (r->id() == sid) { dup = true; break; }
+                if (!dup) break;
+            }
+        }
+        auto *obj = new (std::nothrow) OpcRelationshipObj(std::move(sid), std::move(stype), source_, target_uri, target_mode);
+        if (!obj) return E_OUTOFMEMORY;
+        rels_.push_back(obj);
+        gen_++;
+        if (relationship) {
+            obj->retain();
+            *relationship = obj;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI DeleteRelationship(const WCHAR *id) override
+    {
+        if (!id) return E_POINTER;
+        std::u16string sid;
+        if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
+        OpcRelationshipObj *victim = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < rels_.size(); i++) {
+                if (rels_[i]->id() == sid) {
+                    victim = rels_[i];
+                    rels_.erase(rels_.begin() + (ptrdiff_t)i);
+                    gen_++;
+                    break;
+                }
+            }
+        }
+        if (!victim) return OPC_E_NO_SUCH_RELATIONSHIP_;
+        victim->Release();
+        return S_OK;
+    }
+
+    HRESULT WINAPI RelationshipExists(const WCHAR *id, BOOL *exists) override
+    {
+        if (!exists || !tt_mem_writable(exists, sizeof *exists)) return E_POINTER;
+        if (!id) return E_POINTER;
+        std::u16string sid;
+        if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (auto *r : rels_) {
+            if (r->id() == sid) { *exists = TRUE; return S_OK; }
+        }
+        *exists = FALSE;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetEnumerator(IOpcRelationshipEnumerator **enumerator) override
+    {
+        if (!probe_out(enumerator)) return E_POINTER;
+        std::vector<OpcRelationshipObj *> snap;
+        uint64_t g = 0;
+        {
+            tt::ScopedLock l(lock_);
+            g = gen_;
+            snap = rels_;
+            for (auto *r : snap) r->retain();
+        }
+        auto *e = new (std::nothrow) OpcRelationshipEnumObj(this, g, std::move(snap));
+        if (!e) return E_OUTOFMEMORY;
+        *enumerator = e;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetEnumeratorForType(const WCHAR *type, IOpcRelationshipEnumerator **enumerator) override
+    {
+        if (!probe_out(enumerator)) return E_POINTER;
+        if (!type) return E_POINTER;
+        std::u16string stype;
+        if (!tt_read_guest_wstr(type, stype)) return E_INVALIDARG;
+        std::vector<OpcRelationshipObj *> snap;
+        uint64_t g = 0;
+        {
+            tt::ScopedLock l(lock_);
+            g = gen_;
+            for (auto *r : rels_) {
+                if (r->type() == stype) {
+                    r->retain();
+                    snap.push_back(r);
+                }
+            }
+        }
+        auto *e = new (std::nothrow) OpcRelationshipEnumObj(this, g, std::move(snap));
+        if (!e) return E_OUTOFMEMORY;
+        *enumerator = e;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetRelationshipsContentStream(IStream_ **stream) override
+    {
+        if (!probe_out(stream)) return E_POINTER;
+        std::vector<OpcRelationshipObj *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = rels_;
+            for (auto *r : snap) r->retain();
+        }
+        std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                          "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">";
+        for (auto *r : snap) {
+            std::u16string tgt;
+            get_uri_raw_u16(r->target(), tgt);
+            xml.append("<Relationship Id=\"");
+            append_xml_escaped(xml, tt_u16_to_utf8(r->id()));
+            xml.append("\" Type=\"");
+            append_xml_escaped(xml, tt_u16_to_utf8(r->type()));
+            xml.append("\" Target=\"");
+            append_xml_escaped(xml, tt_u16_to_utf8(tgt));
+            if (r->mode() == OPC_URI_TARGET_MODE_EXTERNAL_) xml.append("\" TargetMode=\"External\"/>");
+            else xml.append("\"/>");
+            r->Release();
+        }
+        xml.append("</Relationships>");
+        auto *sb = new (std::nothrow) SharedBuf();
+        if (!sb) return E_OUTOFMEMORY;
+        sb->data.assign(xml.begin(), xml.end());
+        auto *st = new (std::nothrow) PartContentStream(sb);
+        sb->release();
+        if (!st) return E_OUTOFMEMORY;
+        *stream = st;
+        return S_OK;
+    }
+};
+
+OpcRelationshipEnumObj::OpcRelationshipEnumObj(OpcRelationshipSetObj *set, uint64_t gen,
+                                               std::vector<OpcRelationshipObj *> items, int64_t pos)
+    : set_(set), gen_(gen), items_(std::move(items)), pos_(pos)
+{
+    set_->AddRef();
+}
+
+OpcRelationshipEnumObj::~OpcRelationshipEnumObj()
+{
+    for (auto *r : items_) r->Release();
+    set_->Release();
+}
+
+HRESULT WINAPI OpcRelationshipEnumObj::MoveNext(BOOL *has_next)
+{
+    if (!has_next || !tt_mem_writable(has_next, sizeof *has_next)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    int64_t n = (int64_t)items_.size();
+    if (pos_ >= n) return OPC_E_ENUM_CANNOT_MOVE_NEXT_;
+    pos_++;
+    *has_next = (pos_ < n) ? TRUE : FALSE;
+    return S_OK;
+}
+
+HRESULT WINAPI OpcRelationshipEnumObj::MovePrevious(BOOL *has_previous)
+{
+    if (!has_previous || !tt_mem_writable(has_previous, sizeof *has_previous)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (pos_ < 0) return OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_;
+    pos_--;
+    *has_previous = (pos_ >= 0) ? TRUE : FALSE;
+    return S_OK;
+}
+
+HRESULT WINAPI OpcRelationshipEnumObj::GetCurrent(IOpcRelationship **relationship)
+{
+    if (!probe_out(relationship)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (pos_ < 0 || pos_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
+    items_[(size_t)pos_]->AddRef();
+    *relationship = items_[(size_t)pos_];
+    return S_OK;
+}
+
+HRESULT WINAPI OpcRelationshipEnumObj::Clone(IOpcRelationshipEnumerator **enumerator)
+{
+    if (!probe_out(enumerator)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    std::vector<OpcRelationshipObj *> copy = items_;
+    for (auto *r : copy) r->AddRef();
+    auto *c = new (std::nothrow) OpcRelationshipEnumObj(set_, gen_, std::move(copy), pos_);
+    if (!c) {
+        for (auto *r : copy) r->Release();
+        return E_OUTOFMEMORY;
+    }
+    *enumerator = c;
+    return S_OK;
+}
+
+/* ================================================================== Parts & Package */
+
+class OpcPartObj final : public tt::Com<OpcPartObj, IOpcPart> {
+    IOpcPartUri *name_;
+    std::u16string name_lower_;
+    std::u16string content_type_;
+    int32_t compression_;
+    SharedBuf *buf_;
+    OpcRelationshipSetObj *rels_;
+
+public:
+    OpcPartObj(IOpcPartUri *name, std::u16string name_lower, std::u16string content_type,
+               int32_t compression, SharedBuf *buf, OpcRelationshipSetObj *rels)
+        : name_(name), name_lower_(std::move(name_lower)), content_type_(std::move(content_type)),
+          compression_(compression), buf_(buf), rels_(rels)
+    {
+        name_->AddRef();
+    }
+    ~OpcPartObj()
+    {
+        rels_->Release();
+        buf_->release();
+        name_->Release();
+    }
+
+    const std::u16string &name_lower() const { return name_lower_; }
+    SharedBuf *shared_buf() const { return buf_; }
+    OpcRelationshipSetObj *relset() const { return rels_; }
+    void retain() { OpcPartObj::AddRef(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcPart }); }
+
+    HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) override
+    {
+        if (!probe_out(relationship_set)) return E_POINTER;
+        rels_->AddRef();
+        *relationship_set = rels_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetContentStream(IStream_ **stream) override
+    {
+        if (!probe_out(stream)) return E_POINTER;
+        auto *s = new (std::nothrow) PartContentStream(buf_);
+        if (!s) return E_OUTOFMEMORY;
+        *stream = s;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetName(IOpcPartUri **name) override
+    {
+        if (!probe_out(name)) return E_POINTER;
+        name_->AddRef();
+        *name = name_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetContentType(WCHAR **type) override
+    {
+        if (!probe_out(type)) return E_POINTER;
+        *type = tt_co_wcsdup((const WCHAR *)content_type_.c_str());
+        return *type ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT WINAPI GetCompressionOptions(int32_t *options) override
+    {
+        if (!options || !tt_mem_writable(options, sizeof *options)) return E_POINTER;
+        *options = compression_;
+        return S_OK;
+    }
+};
+
+class OpcPartSetObj;
+
+class OpcPartEnumObj final : public tt::Com<OpcPartEnumObj, IOpcPartEnumerator> {
+    OpcPartSetObj *set_;
+    uint64_t gen_;
+    std::vector<OpcPartObj *> items_;
+    int64_t pos_ = -1;
+
+public:
+    OpcPartEnumObj(OpcPartSetObj *set, uint64_t gen, std::vector<OpcPartObj *> items, int64_t pos = -1);
+    ~OpcPartEnumObj();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcPartEnumerator }); }
+    HRESULT WINAPI MoveNext(BOOL *has_next) override;
+    HRESULT WINAPI MovePrevious(BOOL *has_previous) override;
+    HRESULT WINAPI GetCurrent(IOpcPart **part) override;
+    HRESULT WINAPI Clone(IOpcPartEnumerator **enumerator) override;
+};
+
+class OpcPartSetObj final : public tt::Com<OpcPartSetObj, IOpcPartSet> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<OpcPartObj *> parts_;
+    uint64_t gen_ = 0;
+
+    static bool uri_lower(IOpcPartUri *u, std::u16string &out)
+    {
+        std::u16string raw;
+        if (!get_uri_raw_u16(u, raw)) return false;
+        out = tt_u16_ascii_lower(raw);
+        return true;
+    }
+
+public:
+    ~OpcPartSetObj()
+    {
+        for (auto *p : parts_) p->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+
+    uint64_t generation()
+    {
+        tt::ScopedLock l(lock_);
+        return gen_;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcPartSet }); }
+
+    HRESULT WINAPI GetPart(IOpcPartUri *name, IOpcPart **part) override
+    {
+        if (!probe_out(part)) return E_POINTER;
+        if (!name) return E_POINTER;
+        std::u16string key;
+        if (!uri_lower(name, key)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (auto *p : parts_) {
+            if (p->name_lower() == key) {
+                p->retain();
+                *part = p;
+                return S_OK;
+            }
+        }
+        return OPC_E_NO_SUCH_PART_;
+    }
+
+    HRESULT WINAPI CreatePart(IOpcPartUri *name, const WCHAR *content_type, int32_t compression_options,
+                              IOpcPart **part) override
+    {
+        if (!probe_out(part)) return E_POINTER;
+        if (!name || !content_type) return E_POINTER;
+        std::u16string key, ctype;
+        if (!uri_lower(name, key) || !tt_read_guest_wstr(content_type, ctype)) return E_INVALIDARG;
+
+        auto *buf = new (std::nothrow) SharedBuf();
+        auto *rels = new (std::nothrow) OpcRelationshipSetObj(name);
+        if (!buf || !rels) {
+            if (buf) buf->release();
+            if (rels) rels->Release();
+            return E_OUTOFMEMORY;
+        }
+        auto *p = new (std::nothrow) OpcPartObj(name, std::move(key), std::move(ctype), compression_options, buf, rels);
+        if (!p) {
+            rels->Release();
+            buf->release();
+            return E_OUTOFMEMORY;
+        }
+        bool dup = false;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *ex : parts_) {
+                if (ex->name_lower() == p->name_lower()) { dup = true; break; }
+            }
+            if (!dup) {
+                parts_.push_back(p);
+                gen_++;
+                p->retain();
+            }
+        }
+        if (dup) {
+            p->Release();
+            return OPC_E_DUPLICATE_PART_;
+        }
+        *part = p;
+        return S_OK;
+    }
+
+    HRESULT WINAPI DeletePart(IOpcPartUri *name) override
+    {
+        if (!name) return E_POINTER;
+        std::u16string key;
+        if (!uri_lower(name, key)) return E_INVALIDARG;
+        OpcPartObj *victim = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < parts_.size(); i++) {
+                if (parts_[i]->name_lower() == key) {
+                    victim = parts_[i];
+                    parts_.erase(parts_.begin() + (ptrdiff_t)i);
+                    gen_++;
+                    break;
+                }
+            }
+        }
+        if (!victim) return OPC_E_NO_SUCH_PART_;
+        victim->Release();
+        return S_OK;
+    }
+
+    HRESULT WINAPI PartExists(IOpcPartUri *name, BOOL *exists) override
+    {
+        if (!exists || !tt_mem_writable(exists, sizeof *exists)) return E_POINTER;
+        if (!name) return E_POINTER;
+        std::u16string key;
+        if (!uri_lower(name, key)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        for (auto *p : parts_) {
+            if (p->name_lower() == key) { *exists = TRUE; return S_OK; }
+        }
+        *exists = FALSE;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetEnumerator(IOpcPartEnumerator **enumerator) override
+    {
+        if (!probe_out(enumerator)) return E_POINTER;
+        std::vector<OpcPartObj *> snap;
+        uint64_t g = 0;
+        {
+            tt::ScopedLock l(lock_);
+            g = gen_;
+            snap = parts_;
+            for (auto *p : snap) p->retain();
+        }
+        auto *e = new (std::nothrow) OpcPartEnumObj(this, g, std::move(snap));
+        if (!e) return E_OUTOFMEMORY;
+        *enumerator = e;
+        return S_OK;
+    }
+};
+
+OpcPartEnumObj::OpcPartEnumObj(OpcPartSetObj *set, uint64_t gen, std::vector<OpcPartObj *> items, int64_t pos)
+    : set_(set), gen_(gen), items_(std::move(items)), pos_(pos)
+{
+    set_->AddRef();
+}
+
+OpcPartEnumObj::~OpcPartEnumObj()
+{
+    for (auto *p : items_) p->Release();
+    set_->Release();
+}
+
+HRESULT WINAPI OpcPartEnumObj::MoveNext(BOOL *has_next)
+{
+    if (!has_next || !tt_mem_writable(has_next, sizeof *has_next)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    int64_t n = (int64_t)items_.size();
+    if (pos_ >= n) return OPC_E_ENUM_CANNOT_MOVE_NEXT_;
+    pos_++;
+    *has_next = (pos_ < n) ? TRUE : FALSE;
+    return S_OK;
+}
+
+HRESULT WINAPI OpcPartEnumObj::MovePrevious(BOOL *has_previous)
+{
+    if (!has_previous || !tt_mem_writable(has_previous, sizeof *has_previous)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (pos_ < 0) return OPC_E_ENUM_CANNOT_MOVE_PREVIOUS_;
+    pos_--;
+    *has_previous = (pos_ >= 0) ? TRUE : FALSE;
+    return S_OK;
+}
+
+HRESULT WINAPI OpcPartEnumObj::GetCurrent(IOpcPart **part)
+{
+    if (!probe_out(part)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    if (pos_ < 0 || pos_ >= (int64_t)items_.size()) return OPC_E_ENUM_INVALID_POSITION_;
+    items_[(size_t)pos_]->AddRef();
+    *part = items_[(size_t)pos_];
+    return S_OK;
+}
+
+HRESULT WINAPI OpcPartEnumObj::Clone(IOpcPartEnumerator **enumerator)
+{
+    if (!probe_out(enumerator)) return E_POINTER;
+    if (set_->generation() != gen_) return OPC_E_ENUM_COLLECTION_CHANGED_;
+    std::vector<OpcPartObj *> copy = items_;
+    for (auto *p : copy) p->AddRef();
+    auto *c = new (std::nothrow) OpcPartEnumObj(set_, gen_, std::move(copy), pos_);
+    if (!c) {
+        for (auto *p : copy) p->Release();
+        return E_OUTOFMEMORY;
+    }
+    *enumerator = c;
+    return S_OK;
+}
+
+class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
+    OpcPartSetObj *parts_;
+    OpcRelationshipSetObj *rels_;
+
+public:
+    OpcPackageObj(OpcPartSetObj *p, OpcRelationshipSetObj *r) : parts_(p), rels_(r) {}
+    ~OpcPackageObj() { rels_->Release(); parts_->Release(); }
+
+    static HRESULT create(OpcPackageObj **out)
+    {
+        IOpcUri *root = nullptr;
+        HRESULT hr = OpcUriObj::create_root(&root);
+        if (hr < 0) return hr;
+        auto *parts = new (std::nothrow) OpcPartSetObj();
+        auto *rels = new (std::nothrow) OpcRelationshipSetObj(root);
+        root->Release();
+        if (!parts || !rels) {
+            if (parts) parts->Release();
+            if (rels) rels->Release();
+            return E_OUTOFMEMORY;
+        }
+        auto *pkg = new (std::nothrow) OpcPackageObj(parts, rels);
+        if (!pkg) { rels->Release(); parts->Release(); return E_OUTOFMEMORY; }
+        *out = pkg;
+        return S_OK;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcPackage }); }
+
+    HRESULT WINAPI GetPartSet(IOpcPartSet **part_set) override
+    {
+        if (!probe_out(part_set)) return E_POINTER;
+        parts_->AddRef();
+        *part_set = parts_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetRelationshipSet(IOpcRelationshipSet **relationship_set) override
+    {
+        if (!probe_out(relationship_set)) return E_POINTER;
+        rels_->AddRef();
+        *relationship_set = rels_;
+        return S_OK;
+    }
+};
+
+/* ================================================================== ZIP32 package I/O */
+
+struct ZipEntry {
+    std::string name;
+    std::vector<uint8_t> raw;
+    int32_t compression = OPC_COMPRESSION_NORMAL_;
+};
+
+static HRESULT read_stream_all(IStream_ *st, std::vector<uint8_t> &out, size_t limit = 128u * 1024u * 1024u)
+{
+    out.clear();
+    uint8_t buf[16384];
+    for (;;) {
+        ULONG got = 0;
+        HRESULT hr = st->Read(buf, sizeof buf, &got);
+        if (hr < 0) return hr;
+        if (!got) break;
+        if (out.size() + got > limit) return E_OUTOFMEMORY;
+        out.insert(out.end(), buf, buf + got);
+    }
+    return S_OK;
+}
+
+static bool deflate_raw(const std::vector<uint8_t> &in, int level, std::vector<uint8_t> &out)
+{
+    z_stream zs = {};
+    if (deflateInit2(&zs, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
+    uLong bound = deflateBound(&zs, (uLong)in.size());
+    out.resize(bound);
+    zs.next_in = const_cast<Bytef *>(in.data());
+    zs.avail_in = (uInt)in.size();
+    zs.next_out = out.data();
+    zs.avail_out = (uInt)out.size();
+    int r = deflate(&zs, Z_FINISH);
+    size_t produced = zs.total_out;
+    deflateEnd(&zs);
+    if (r != Z_STREAM_END) return false;
+    out.resize(produced);
+    return true;
+}
+
+static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, std::vector<uint8_t> &out)
+{
+    if (expected_out > 128u * 1024u * 1024u) return false;
+    z_stream zs = {};
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+    out.resize(expected_out);
+    zs.next_in = const_cast<Bytef *>(in);
+    zs.avail_in = (uInt)in_len;
+    zs.next_out = out.empty() ? nullptr : out.data();
+    zs.avail_out = (uInt)out.size();
+    int r = inflate(&zs, Z_FINISH);
+    size_t produced = zs.total_out;
+    inflateEnd(&zs);
+    return (r == Z_STREAM_END && produced == expected_out);
+}
+
+static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &entries)
+{
+    struct CdRec {
+        std::string name;
+        uint16_t flags, method;
+        uint32_t crc, comp_sz, uncomp_sz, lfh_off;
+    };
+    std::vector<CdRec> cd;
+    cd.reserve(entries.size());
+    std::vector<uint8_t> archive;
+
+    auto push16 = [&](uint16_t v) { uint8_t b[2]; tt_wr16_le(b, v); archive.insert(archive.end(), b, b + 2); };
+    auto push32 = [&](uint32_t v) { uint8_t b[4]; tt_wr32_le(b, v); archive.insert(archive.end(), b, b + 4); };
+
+    for (const auto &e : entries) {
+        if (e.name.size() > 0xFFFFu || e.raw.size() > 0xFFFFFFFFu) return E_INVALIDARG;
+        uint32_t crc = tt_crc32(e.raw.data(), e.raw.size());
+        uint16_t method = 0, flags = 0;
+        const uint8_t *payload = e.raw.data();
+        size_t payload_sz = e.raw.size();
+        std::vector<uint8_t> comp;
+
+        if (e.compression != OPC_COMPRESSION_NONE_) {
+            int zlvl = Z_DEFAULT_COMPRESSION;
+            uint16_t gpbf = 0;
+            if (e.compression == OPC_COMPRESSION_MAXIMUM_) { zlvl = Z_BEST_COMPRESSION; gpbf = 0x0002; }
+            else if (e.compression == OPC_COMPRESSION_FAST_) { zlvl = 3; gpbf = 0x0004; }
+            else if (e.compression == OPC_COMPRESSION_SUPERFAST_) { zlvl = 1; gpbf = 0x0006; }
+            if (!deflate_raw(e.raw, zlvl, comp)) return OPC_E_ZIP_COMPRESSION_FAILED_;
+            method = 8;
+            flags = gpbf;
+            payload = comp.data();
+            payload_sz = comp.size();
+        }
+        if (archive.size() > 0xFFFFFFFFu || payload_sz > 0xFFFFFFFFu) return E_FAIL;
+        uint32_t lfh_off = (uint32_t)archive.size();
+        push32(0x04034B50u);
+        push16(20);
+        push16(flags);
+        push16(method);
+        push16(0); push16(0);
+        push32(crc);
+        push32((uint32_t)payload_sz);
+        push32((uint32_t)e.raw.size());
+        push16((uint16_t)e.name.size());
+        push16(0);
+        archive.insert(archive.end(), e.name.begin(), e.name.end());
+        archive.insert(archive.end(), payload, payload + payload_sz);
+        cd.push_back({ e.name, flags, method, crc, (uint32_t)payload_sz, (uint32_t)e.raw.size(), lfh_off });
+    }
+
+    uint32_t cd_off = (uint32_t)archive.size();
+    for (const auto &c : cd) {
+        push32(0x02014B50u);
+        push16(20); push16(20);
+        push16(c.flags);
+        push16(c.method);
+        push16(0); push16(0);
+        push32(c.crc);
+        push32(c.comp_sz);
+        push32(c.uncomp_sz);
+        push16((uint16_t)c.name.size());
+        push16(0); push16(0); push16(0); push16(0);
+        push32(0);
+        push32(c.lfh_off);
+        archive.insert(archive.end(), c.name.begin(), c.name.end());
+    }
+    uint32_t cd_sz = (uint32_t)(archive.size() - cd_off);
+    push32(0x06054B50u);
+    push16(0); push16(0);
+    push16((uint16_t)cd.size());
+    push16((uint16_t)cd.size());
+    push32(cd_sz);
+    push32(cd_off);
+    push16(0);
+
+    ULONG wr = 0;
+    return dst->Write(archive.data(), (ULONG)archive.size(), &wr);
+}
+
+static bool extract_xml_attr(const std::string &tag, const char *attr_name, std::string &out)
+{
+    size_t alen = strlen(attr_name);
+    for (size_t i = 0; i + alen + 2 < tag.size(); i++) {
+        if (i > 0 && !isspace((unsigned char)tag[i - 1])) continue;
+        if (strncasecmp(tag.c_str() + i, attr_name, alen) != 0) continue;
+        size_t j = i + alen;
+        while (j < tag.size() && isspace((unsigned char)tag[j])) j++;
+        if (j >= tag.size() || tag[j] != '=') continue;
+        j++;
+        while (j < tag.size() && isspace((unsigned char)tag[j])) j++;
+        if (j >= tag.size() || (tag[j] != '"' && tag[j] != '\'')) continue;
+        char q = tag[j++];
+        size_t start = j;
+        while (j < tag.size() && tag[j] != q) j++;
+        if (j >= tag.size()) return false;
+        out = xml_unescape(tag.substr(start, j - start));
+        return true;
+    }
+    return false;
+}
+
+static void parse_rels_xml(const std::string &xml, IOpcRelationshipSet *relset)
+{
+    size_t pos = 0;
+    while ((pos = xml.find("<Relationship", pos)) != std::string::npos) {
+        size_t after = pos + 13;
+        if (after < xml.size() && !isspace((unsigned char)xml[after]) && xml[after] != '/' && xml[after] != '>') {
+            pos = after;
+            continue;
+        }
+        size_t end = xml.find('>', after);
+        if (end == std::string::npos) break;
+        std::string tag = xml.substr(pos, end - pos + 1);
+        pos = end + 1;
+        std::string id, type, target, mode;
+        if (!extract_xml_attr(tag, "Id", id) || !extract_xml_attr(tag, "Type", type) ||
+            !extract_xml_attr(tag, "Target", target))
+            continue;
+        extract_xml_attr(tag, "TargetMode", mode);
+        DWORD tmode = (tt_ascii_ieq(mode.c_str(), "External"))
+                      ? OPC_URI_TARGET_MODE_EXTERNAL_ : OPC_URI_TARGET_MODE_INTERNAL_;
+        std::u16string uid = tt_utf8_to_u16(id), utype = tt_utf8_to_u16(type), utgt = tt_utf8_to_u16(target);
+        IUri *turi = nullptr;
+        if (urlmon_create_uri((const WCHAR *)utgt.c_str(), URI_CREATE_ALLOW_RELATIVE_, &turi) == S_OK && turi) {
+            IOpcRelationship *rel = nullptr;
+            if (relset->CreateRelationship((const WCHAR *)uid.c_str(), (const WCHAR *)utype.c_str(), turi, tmode, &rel) == S_OK && rel)
+                rel->Release();
+            turi->Release();
+        }
+    }
+}
+
+/* ================================================================== IOpcFactory */
+
+class OpcFactoryObj final : public tt::Com<OpcFactoryObj, IOpcFactory> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IOpcFactory }); }
+
+    HRESULT WINAPI CreatePackageRootUri(IOpcUri **uri) override
+    {
+        return OpcUriObj::create_root(uri);
+    }
+
+    HRESULT WINAPI CreatePartUri(const WCHAR *uri, IOpcPartUri **part_uri) override
+    {
+        if (!probe_out(part_uri)) return E_POINTER;
+        if (!uri) return E_POINTER;
+        std::u16string s;
+        if (!tt_read_guest_wstr(uri, s)) return E_INVALIDARG;
+        return OpcUriObj::create_part_u16(s, part_uri);
+    }
+
+    HRESULT WINAPI CreateStreamOnFile(const WCHAR *filename, DWORD io_mode, void *sa, DWORD flags, IStream_ **stream) override
+    {
+        if (!probe_out(stream)) return E_POINTER;
+        if (!filename) return E_POINTER;
+        if (io_mode != OPC_STREAM_IO_READ_ && io_mode != OPC_STREAM_IO_WRITE_) return E_INVALIDARG;
+        std::u16string path;
+        if (!tt_read_guest_wstr(filename, path)) return E_INVALIDARG;
+
+        DWORD access = (io_mode == OPC_STREAM_IO_READ_) ? 0x80000000u /* GENERIC_READ */ : 0x40000000u /* GENERIC_WRITE */;
+        DWORD share  = 0x00000001u /* FILE_SHARE_READ */;
+        DWORD disp   = (io_mode == OPC_STREAM_IO_READ_) ? 3u /* OPEN_EXISTING */ : 2u /* CREATE_ALWAYS */;
+        auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
+        HANDLE h = cf((const WCHAR *)path.c_str(), access, share, sa, disp, flags, nullptr);
+        if (h == (HANDLE)(LONG_PTR)-1) {
+            DWORD err = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
+            return hr_from_win32(err);
+        }
+        auto *st = new (std::nothrow) OpcFileStream(h, io_mode);
+        if (!st) {
+            ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
+            return E_OUTOFMEMORY;
+        }
+        *stream = st;
+        return S_OK;
+    }
+
+    HRESULT WINAPI CreatePackage(IOpcPackage **package) override
+    {
+        if (!probe_out(package)) return E_POINTER;
+        OpcPackageObj *pkg = nullptr;
+        HRESULT hr = OpcPackageObj::create(&pkg);
+        if (hr < 0) return hr;
+        *package = pkg;
+        return S_OK;
+    }
+
+    HRESULT WINAPI WritePackageToStream(IOpcPackage *package, DWORD, IStream_ *stream) override
+    {
+        if (!package || !stream) return E_POINTER;
+        IOpcPartSet *partset = nullptr;
+        HRESULT hr = package->GetPartSet(&partset);
+        if (hr < 0) return hr;
+        IOpcRelationshipSet *pkg_rels = nullptr;
+        hr = package->GetRelationshipSet(&pkg_rels);
+        if (hr < 0) { partset->Release(); return hr; }
+
+        std::vector<ZipEntry> entries;
+        std::string ct_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                             "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">";
+        bool has_rels = false;
+
+        auto collect_rels = [&](IOpcRelationshipSet *rs, const std::string &zip_path) -> HRESULT {
+            IOpcRelationshipEnumerator *re = nullptr;
+            HRESULT rhr = rs->GetEnumerator(&re);
+            if (rhr < 0) return rhr;
+            BOOL any = FALSE;
+            rhr = re->MoveNext(&any);
+            re->Release();
+            if (rhr < 0 || !any) return rhr;
+            IStream_ *rst = nullptr;
+            rhr = rs->GetRelationshipsContentStream(&rst);
+            if (rhr < 0) return rhr;
+            ZipEntry ze;
+            ze.name = zip_path;
+            ze.compression = OPC_COMPRESSION_NORMAL_;
+            rhr = read_stream_all(rst, ze.raw);
+            rst->Release();
+            if (rhr < 0) return rhr;
+            has_rels = true;
+            entries.push_back(std::move(ze));
+            return S_OK;
+        };
+
+        hr = collect_rels(pkg_rels, "_rels/.rels");
+        pkg_rels->Release();
+        if (hr < 0) { partset->Release(); return hr; }
+
+        IOpcPartEnumerator *pe = nullptr;
+        hr = partset->GetEnumerator(&pe);
+        partset->Release();
+        if (hr < 0) return hr;
+
+        for (;;) {
+            BOOL has_next = FALSE;
+            hr = pe->MoveNext(&has_next);
+            if (hr < 0 || !has_next) break;
+            IOpcPart *part = nullptr;
+            hr = pe->GetCurrent(&part);
+            if (hr < 0) break;
+
+            IOpcPartUri *puri = nullptr;
+            WCHAR *ctype_w = nullptr;
+            int32_t comp = OPC_COMPRESSION_NORMAL_;
+            IStream_ *cst = nullptr;
+            IOpcRelationshipSet *prels = nullptr;
+
+            hr = part->GetName(&puri);
+            if (hr >= 0) hr = part->GetContentType(&ctype_w);
+            if (hr >= 0) hr = part->GetCompressionOptions(&comp);
+            if (hr >= 0) hr = part->GetContentStream(&cst);
+            if (hr >= 0) {
+                std::u16string raw_u16;
+                if (get_uri_raw_u16(puri, raw_u16) && !raw_u16.empty()) {
+                    std::string uri_u8 = tt_u16_to_utf8(raw_u16);
+                    std::string zname = (uri_u8[0] == '/') ? uri_u8.substr(1) : uri_u8;
+                    ZipEntry ze;
+                    ze.name = zname;
+                    ze.compression = comp;
+                    hr = read_stream_all(cst, ze.raw);
+                    if (hr >= 0) {
+                        entries.push_back(std::move(ze));
+                        ct_xml.append("<Override PartName=\"");
+                        append_xml_escaped(ct_xml, uri_u8);
+                        ct_xml.append("\" ContentType=\"");
+                        append_xml_escaped(ct_xml, tt_u16_to_utf8(std::u16string((const char16_t *)ctype_w)));
+                        ct_xml.append("\"/>");
+                    }
+                    if (hr >= 0 && part->GetRelationshipSet(&prels) == S_OK && prels) {
+                        IOpcPartUri *ruri = nullptr;
+                        if (puri->GetRelationshipsPartUri(&ruri) == S_OK && ruri) {
+                            std::u16string rraw;
+                            if (get_uri_raw_u16(ruri, rraw) && !rraw.empty()) {
+                                std::string rname = tt_u16_to_utf8(rraw);
+                                if (!rname.empty() && rname[0] == '/') rname.erase(0, 1);
+                                hr = collect_rels(prels, rname);
+                            }
+                            ruri->Release();
+                        }
+                        prels->Release();
+                    }
+                }
+            }
+            if (cst) cst->Release();
+            if (ctype_w) tt_CoTaskMemFree(ctype_w);
+            if (puri) puri->Release();
+            part->Release();
+            if (hr < 0) break;
+        }
+        pe->Release();
+        if (hr < 0) return hr;
+
+        if (has_rels) {
+            ct_xml.append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+        }
+        ct_xml.append("</Types>");
+        ZipEntry ct;
+        ct.name = "[Content_Types].xml";
+        ct.compression = OPC_COMPRESSION_NORMAL_;
+        ct.raw.assign(ct_xml.begin(), ct_xml.end());
+        entries.insert(entries.begin(), std::move(ct));
+
+        return write_zip_entries(stream, entries);
+    }
+
+    HRESULT WINAPI ReadPackageFromStream(IStream_ *stream, DWORD, IOpcPackage **package) override
+    {
+        if (!probe_out(package)) return E_POINTER;
+        if (!stream) return E_POINTER;
+
+        std::vector<uint8_t> data;
+        HRESULT hr = read_stream_all(stream, data);
+        if (hr < 0) return hr;
+        if (data.size() < 22) return OPC_E_ZIP_MISSING_EOCD_;
+
+        /* Scan backward for End of Central Directory signature 0x06054b50 */
+        size_t min_off = data.size() > 65557 ? data.size() - 65557 : 0;
+        size_t eocd = SIZE_MAX;
+        for (size_t i = data.size() - 22; ; i--) {
+            if (tt_rd32_le(data.data() + i) == 0x06054B50u) {
+                uint16_t clen = tt_rd16_le(data.data() + i + 20);
+                if (i + 22 + clen == data.size()) { eocd = i; break; }
+            }
+            if (i == min_off) break;
+        }
+        if (eocd == SIZE_MAX) return OPC_E_ZIP_MISSING_EOCD_;
+
+        uint16_t cd_count = tt_rd16_le(data.data() + eocd + 10);
+        uint32_t cd_size  = tt_rd32_le(data.data() + eocd + 12);
+        uint32_t cd_off   = tt_rd32_le(data.data() + eocd + 16);
+        if ((uint64_t)cd_off + cd_size > eocd) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+
+        std::vector<ZipEntry> entries;
+        entries.reserve(cd_count);
+        size_t off = cd_off;
+        for (uint16_t i = 0; i < cd_count; i++) {
+            if (off + 46 > (size_t)cd_off + cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            const uint8_t *h = data.data() + off;
+            if (tt_rd32_le(h) != 0x02014B50u) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            uint16_t flags     = tt_rd16_le(h + 8);
+            uint16_t method    = tt_rd16_le(h + 10);
+            uint32_t crc       = tt_rd32_le(h + 16);
+            uint32_t comp_sz   = tt_rd32_le(h + 20);
+            uint32_t uncomp_sz = tt_rd32_le(h + 24);
+            uint16_t nlen      = tt_rd16_le(h + 28);
+            uint16_t elen      = tt_rd16_le(h + 30);
+            uint16_t clen      = tt_rd16_le(h + 32);
+            uint32_t lfh_off   = tt_rd32_le(h + 42);
+            if (off + 46 + nlen + elen + clen > (size_t)cd_off + cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            std::string name((const char *)h + 46, nlen);
+            off += 46 + nlen + elen + clen;
+
+            if ((uint64_t)lfh_off + 30 > data.size()) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            const uint8_t *lh = data.data() + lfh_off;
+            if (tt_rd32_le(lh) != 0x04034B50u) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            uint16_t lnlen = tt_rd16_le(lh + 26);
+            uint16_t lelen = tt_rd16_le(lh + 28);
+            uint64_t pay_off = (uint64_t)lfh_off + 30 + lnlen + lelen;
+            if (pay_off + comp_sz > data.size()) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+
+            ZipEntry ze;
+            ze.name = std::move(name);
+            if (method == 0) {
+                if (comp_sz != uncomp_sz) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+                ze.compression = OPC_COMPRESSION_NONE_;
+                ze.raw.assign(data.data() + pay_off, data.data() + pay_off + comp_sz);
+            } else if (method == 8) {
+                uint16_t bits = (flags >> 1) & 3u;
+                ze.compression = (bits == 0) ? OPC_COMPRESSION_NORMAL_
+                               : (bits == 1) ? OPC_COMPRESSION_MAXIMUM_
+                               : (bits == 2) ? OPC_COMPRESSION_FAST_
+                                             : OPC_COMPRESSION_SUPERFAST_;
+                if (!inflate_raw(data.data() + pay_off, comp_sz, uncomp_sz, ze.raw))
+                    return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            } else {
+                return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            }
+            if (tt_crc32(ze.raw.data(), ze.raw.size()) != crc) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            entries.push_back(std::move(ze));
+        }
+
+        /* Find and parse [Content_Types].xml */
+        std::vector<std::pair<std::string, std::string>> defaults;
+        std::vector<std::pair<std::string, std::string>> overrides;
+        bool found_ct = false;
+        for (const auto &e : entries) {
+            if (tt_ascii_ieq(e.name.c_str(), "[Content_Types].xml")) {
+                found_ct = true;
+                std::string xml((const char *)e.raw.data(), e.raw.size());
+                size_t pos = 0;
+                while ((pos = xml.find('<', pos)) != std::string::npos) {
+                    size_t end = xml.find('>', pos);
+                    if (end == std::string::npos) break;
+                    std::string tag = xml.substr(pos, end - pos + 1);
+                    pos = end + 1;
+                    if (tag.size() > 8 && strncasecmp(tag.c_str(), "<Default", 8) == 0 && isspace((unsigned char)tag[8])) {
+                        std::string ext, ct;
+                        if (extract_xml_attr(tag, "Extension", ext) && extract_xml_attr(tag, "ContentType", ct))
+                            defaults.push_back({ tt_ascii_lower_str(ext), ct });
+                    } else if (tag.size() > 9 && strncasecmp(tag.c_str(), "<Override", 9) == 0 && isspace((unsigned char)tag[9])) {
+                        std::string pn, ct;
+                        if (extract_xml_attr(tag, "PartName", pn) && extract_xml_attr(tag, "ContentType", ct))
+                            overrides.push_back({ tt_ascii_lower_str(pn), ct });
+                    }
+                }
+                break;
+            }
+        }
+        if (!found_ct) return OPC_E_MISSING_CONTENT_TYPES_;
+
+        auto resolve_ct = [&](const std::string &part_uri_slash) -> std::string {
+            std::string low = tt_ascii_lower_str(part_uri_slash);
+            for (const auto &kv : overrides) if (kv.first == low) return kv.second;
+            size_t dot = low.rfind('.');
+            size_t sl  = low.rfind('/');
+            if (dot != std::string::npos && (sl == std::string::npos || dot > sl)) {
+                std::string ext = low.substr(dot + 1);
+                for (const auto &kv : defaults) if (kv.first == ext) return kv.second;
+            }
+            return std::string();
+        };
+
+        OpcPackageObj *pkg = nullptr;
+        hr = OpcPackageObj::create(&pkg);
+        if (hr < 0) return hr;
+        IOpcPartSet *partset = nullptr;
+        pkg->GetPartSet(&partset);
+
+        std::vector<const ZipEntry *> rels_entries;
+        for (const auto &e : entries) {
+            if (tt_ascii_ieq(e.name.c_str(), "[Content_Types].xml")) continue;
+            std::u16string uname = tt_utf8_to_u16(e.name);
+            IOpcPartUri *puri = nullptr;
+            hr = OpcUriObj::create_part_u16(uname, &puri);
+            if (hr < 0) { partset->Release(); pkg->Release(); return hr; }
+
+            BOOL is_rel = FALSE;
+            puri->IsRelationshipsPartUri(&is_rel);
+            if (is_rel) {
+                rels_entries.push_back(&e);
+                puri->Release();
+                continue;
+            }
+
+            std::u16string norm;
+            get_uri_raw_u16(puri, norm);
+            std::string ctype = resolve_ct(tt_u16_to_utf8(norm));
+            std::u16string ctype_u16 = tt_utf8_to_u16(ctype);
+
+            IOpcPart *part = nullptr;
+            hr = partset->CreatePart(puri, (const WCHAR *)ctype_u16.c_str(), e.compression, &part);
+            puri->Release();
+            if (hr < 0) { partset->Release(); pkg->Release(); return hr; }
+
+            if (!e.raw.empty()) {
+                IStream_ *cst = nullptr;
+                hr = part->GetContentStream(&cst);
+                if (hr >= 0) {
+                    hr = cst->Write(e.raw.data(), (ULONG)e.raw.size(), nullptr);
+                    cst->Release();
+                }
+            }
+            part->Release();
+            if (hr < 0) { partset->Release(); pkg->Release(); return hr; }
+        }
+
+        /* Populate relationship sets from any .rels entries in the archive. */
+        for (const ZipEntry *re : rels_entries) {
+            IOpcPartUri *ruri = nullptr;
+            if (OpcUriObj::create_part_u16(tt_utf8_to_u16(re->name), &ruri) != S_OK) continue;
+            IOpcUri *src = nullptr;
+            if (ruri->GetSourceUri(&src) == S_OK && src) {
+                IOpcPartUri *src_part = nullptr;
+                IOpcRelationshipSet *rs = nullptr;
+                if (src->QueryInterface(IID_IOpcPartUri, (void **)&src_part) == S_OK && src_part) {
+                    IOpcPart *p = nullptr;
+                    if (partset->GetPart(src_part, &p) == S_OK && p) {
+                        p->GetRelationshipSet(&rs);
+                        p->Release();
+                    }
+                    src_part->Release();
+                } else {
+                    pkg->GetRelationshipSet(&rs);
+                }
+                if (rs) {
+                    std::string xml((const char *)re->raw.data(), re->raw.size());
+                    parse_rels_xml(xml, rs);
+                    rs->Release();
+                }
+                src->Release();
+            }
+            ruri->Release();
+        }
+
+        partset->Release();
+        *package = pkg;
+        return S_OK;
+    }
+
+    HRESULT WINAPI CreateDigitalSignatureManager(IOpcPackage *package, void **signature_manager) override
+    {
+        if (!tt_probe_out_ptr(signature_manager)) return E_POINTER;
+        if (!package) return E_POINTER;
+        return E_NOTIMPL;
+    }
+};
+
+static HRESULT create_opc_factory(const GUID &iid, void **out)
+{
+    auto *f = new (std::nothrow) OpcFactoryObj();
+    if (!f) return E_OUTOFMEMORY;
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+
+} // namespace tt_opc
+
+TT_COM_CLASS(OpcFactory, tt_opc::CLSID_OpcFactory, tt_opc::create_opc_factory)
+
+static WINAPI HRESULT tt_opc_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_opc_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_opc_DllUnregisterServer(void) { return S_OK; }
+
+static WINAPI HRESULT tt_opc_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (*rclsid == tt_opc::CLSID_OpcFactory)
+        return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    return tt_opc::CLASS_E_CLASSNOTAVAILABLE_;
+}
+
+TT_EXPORTS("opcservices", opcservices,
+    { "DllCanUnloadNow",     (void *)tt_opc_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_opc_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_opc_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_opc_DllUnregisterServer })

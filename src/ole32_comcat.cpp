@@ -288,3 +288,25 @@ HRESULT create_reset_event(const GUID &iid, void **out)
 }
 TT_COM_CLASS(StdComponentCategoriesMgr, CLSID_StdComponentCategoriesMgr, create_category_mgr)
 TT_COM_CLASS(ManualResetEvent, CLSID_ManualResetEvent, create_reset_event)
+
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+
+static WINAPI HRESULT tt_comcat_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_comcat_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_comcat_DllUnregisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_comcat_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (*rclsid == CLSID_StdComponentCategoriesMgr)
+        return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+TT_EXPORTS("comcat", comcat,
+    { "DllCanUnloadNow",     (void *)tt_comcat_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_comcat_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_comcat_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_comcat_DllUnregisterServer })
