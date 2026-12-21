@@ -280,7 +280,7 @@ struct sheet {
     HWND hwnd = nullptr, parent = nullptr, tab = nullptr;
     PROPSHEETHEADER_ h = {};
     DWORD flags = 0;
-    bool ansi = false, wizard = false, wizard97 = false, modeless = false, ended = false, active_valid = true, changed = false, initializing = true;
+    bool ansi = false, wizard = false, wizard97 = false, modeless = false, ended = false, active_valid = true, changed = false, initializing = true, shown = false;
     bool dead = false;   /* WM_NCDESTROY ran; a modeless sheet is freed once busy drops to 0 */
     int busy = 0;        /* sheet_proc frames (and property_sheet's creation) using this sheet */
     std::vector<sheet_page> pages;
@@ -385,7 +385,7 @@ HWND create_page_window(sheet *s, int i)
     }
     RECT r = s->page_rect;
     if (s->wizard97 && (pg->p()->dwFlags & PSP_HIDEHEADER)) r.top = 0;
-    set_window_pos(h, (HWND)1 /* HWND_BOTTOM */, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
+    set_window_pos(h, nullptr /* HWND_TOP */, r.left, r.top, r.right - r.left, r.bottom - r.top, 0);
     return h;
 }
 
@@ -404,9 +404,11 @@ void query_initial_focus(sheet *s, HWND page_hwnd)
     UI("user32", SetFocus, HWND (WINAPI *)(HWND));
     HWND def_ctrl = GetNextDlgTabItem_(page_hwnd, nullptr, FALSE);
     HWND target = (HWND)(ULONG_PTR)page_notify(s, page_hwnd, PSN_QUERYINITIALFOCUS, (LPARAM)def_ctrl);
+    if (s->dead) return;
     if (!target) target = def_ctrl;
     if (!target && s->wizard) {
         LRESULT d = send(s->hwnd, 0x0400 /* DM_GETDEFID */, 0, 0);
+        if (s->dead) return;
         if (UI_HIWORD(d) == 0x534B /* DC_HASDEFID */) target = item(s->hwnd, UI_LOWORD(d));
     }
     if (target) SetFocus_(target);
@@ -431,7 +433,7 @@ bool show_page(sheet *s, int i)
     }
     show(h, true);
     if (s->wizard) update_header(s);
-    query_initial_focus(s, h);
+    if (s->shown) query_initial_focus(s, h);
     return true;
 }
 
@@ -739,8 +741,17 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (s->active < 0 && !s->modeless) {
             s->ended = true;
             s->result = 0;
+        } else if (live(s) && s->pages[(size_t)s->active].hwnd) {
+            UI("user32", GetNextDlgTabItem, HWND (WINAPI *)(HWND, HWND, BOOL));
+            UI("user32", SetFocus, HWND (WINAPI *)(HWND));
+            HWND target = GetNextDlgTabItem_(s->pages[(size_t)s->active].hwnd, nullptr, FALSE);
+            if (!target && s->wizard) {
+                LRESULT d = send(h, 0x0400 /* DM_GETDEFID */, 0, 0);
+                if (!s->dead && UI_HIWORD(d) == 0x534B /* DC_HASDEFID */) target = item(h, UI_LOWORD(d));
+            }
+            if (!s->dead && target) { SetFocus_(target); return FALSE; }
         }
-        return FALSE;
+        return TRUE;
     }
     case 0x000F: { if (!s || !s->wizard97) return FALSE; painter p(h); if (p.dc) paint_header(s, p.dc); return TRUE; }
     case 0x0111: {   /* WM_COMMAND */
@@ -1023,12 +1034,12 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     t.w.push_back(0); t.w.push_back(0xFFFF); t.w.push_back(0x8002); t.w.push_back(0);   /* no menu, WC_DIALOG atom (#32770), empty title */
     t.w.push_back(8); t.str(u"MS Shell Dlg");
     if (s->wizard) {
+        t.control(0x10 /* SS_ETCHEDHORZ */, IDC_SUNKEN_LINE, nullptr, 0x0082, u"");
         t.control(0x00010000 | 0x00020000 /* WS_TABSTOP | WS_GROUP */, IDC_BACK_BUTTON, nullptr, 0x0080, u"< &Back");
         t.control(0x00010000 | 1 /* BS_DEFPUSHBUTTON */, IDC_NEXT_BUTTON, nullptr, 0x0080, u"&Next >");
         t.control(0x00010000, IDC_FINISH_BUTTON, nullptr, 0x0080, u"Finish");
         t.control(0x00010000, IDCANCEL_, nullptr, 0x0080, u"Cancel");
         t.control(0x00010000, IDHELP_, nullptr, 0x0080, u"&Help");
-        t.control(0x10 /* SS_ETCHEDHORZ */, IDC_SUNKEN_LINE, nullptr, 0x0082, u"");
     } else {
         t.control(0x00010000 | 0x00020000 | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x200 /* TCS_MULTILINE */, IDC_TABCONTROL, u"SysTabControl32", 0, u"");
         t.control(0x00010000 | 0x00020000 | 1, IDOK_, nullptr, 0x0080, u"OK");
@@ -1076,6 +1087,9 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     /* WM_SHOWWINDOW runs program code that may destroy a modeless sheet: it is freed here, not in sheet_proc */
     s->busy++;
     show(h, true);
+    s->shown = true;
+    if (!s->dead) update_window(h);
+    if (live(s) && s->pages[(size_t)s->active].hwnd) query_initial_focus(s, s->pages[(size_t)s->active].hwnd);
     bool gone = !--s->busy && s->dead;
     if (s->modeless) { if (gone) delete s; return (INT_PTR)h; }
     /* modal: the owner was disabled before WM_INITDIALOG and is re-enabled on exit */

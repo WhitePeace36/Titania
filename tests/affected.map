@@ -7907,3 +7907,6 @@ src/ntdll.cpp                  ^test_wave_x_cow_ntdll_1439\b
 src/atom.cpp                   ^test_wave_x_cow_ntdll_1439\b
 src/bcryptprimitives.cpp       ^test_wave_x_cow_ntdll_1439\b
 tests/test_wave_x_cow_ntdll_1439.c ^test_wave_x_cow_ntdll_1439\b
+src/propsheet.cpp              ^wave_y_comctl_advapi_1439\b
+src/treeview.cpp               ^wave_y_comctl_advapi_1439\b
+tests/test_wave_y_comctl_advapi_1439.c ^wave_y_comctl_advapi_1439\b

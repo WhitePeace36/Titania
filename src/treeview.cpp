@@ -495,14 +495,16 @@ bool expand_parents(treeview *t, node *n)
     }
     return any;
 }
-void ensure_visible(treeview *t, node *n)
+bool ensure_visible(treeview *t, node *n)
 {
-    expand_parents(t, n);
-    if (t->dead || !item_of(t, n)) return;
+    bool expanded_any = expand_parents(t, n);
+    if (t->dead || !item_of(t, n)) return expanded_any;
     int r = row_of(t, n), pp = rows_visible(t);
-    if (r < 0) return;
+    if (r < 0) return expanded_any;
+    int prev_top = t->top;
     if (r < t->top) scroll_to(t, r, t->xoff);
     else if (pp > 0 && r >= t->top + pp) scroll_to(t, r - pp + 1, t->xoff);
+    return expanded_any || t->top != prev_top;
 }
 bool inside(const node *n, const node *anc) { for (const node *p = n; p; p = p->parent) if (p == anc) return true; return false; }
 /* TVE_COLLAPSE 1, TVE_EXPAND 2, TVE_TOGGLE 3, TVE_COLLAPSERESET 0x8000, TVE_EXPANDPARTIAL 0x4000 */
@@ -589,10 +591,11 @@ bool select(treeview *t, node *n, UINT cause)
         if (n && !item_of(t, n)) return false;
     }
     t->sel = n;
+    bool paint_now = false;
     if (n) {
         tv_item_change_v6(t, n, n->state | TVIS_SELECTED);
         if (t->dead) return true;
-        if (item_of(t, n)) ensure_visible(t, n);
+        if (item_of(t, n)) paint_now = ensure_visible(t, n);
         if (t->dead) return true;
         if (!item_of(t, n)) { n = nullptr; memset(&nm.itemNew, 0, sizeof nm.itemNew); }   /* deleted by a TVN_ITEMEXPANDING handler; delete_node moved t->sel */
     }
@@ -618,7 +621,13 @@ bool select(treeview *t, node *n, UINT cause)
             if (t->dead) return true;
         }
     }
-    if (!t->dead) redraw(t);
+    if (!t->dead) {
+        redraw(t);
+        if (paint_now && t->redraw) {
+            UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+            if (IsWindowVisible_ && IsWindowVisible_(t->hwnd)) update_window(t->hwnd);
+        }
+    }
     return true;
 }
 
