@@ -10,15 +10,13 @@
 
 namespace d2d {
 
-CommandList *list_of(ID2D1Image *img)
+Pin<CommandList> list_of(ID2D1Image *img)
 {
-    CommandList *l = nullptr;
-    if (!safe_com_vtable(img) || FAILED(img->QueryInterface(IID_TT_D2D1CommandList, (void **)&l))) return nullptr;
-    l->Release();   /* the caller's reference keeps it */
-    return l;
+    return live_pin<CommandList>(img, ObjKind::CommandList);
 }
 CommandList::~CommandList()
 {
+    live_unreg(static_cast<ID2D1CommandList *>(this));
     for (tt::IUnknown *o : refs) o->Release();
     for (void *b : blocks) free(b);
     dev->Release();
@@ -54,14 +52,14 @@ void CommandList::sync(const ListState &s)
 /* a copy of the brush as it is now */
 HRESULT CommandList::brush(ID2D1Brush *b, void **out)
 {
-    BrushCore *c = brush_core(b);
+    auto c = brush_core(b);
     if (!c) return E_INVALIDARG;
     if (c->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (c->bmp && c->bmp->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     BrushCore k = *c;
     if (k.img) TRY(take_image(k.img));
     ID2D1Brush *n = brush_clone(k);
-    brush_core(n)->frozen = true;
+    if (auto nc = brush_core(n)) nc->frozen = true;
     refs.push_back(n);
     *out = n;
     return S_OK;
@@ -81,24 +79,24 @@ HRESULT CommandList::check_geometry(ID2D1Geometry *g)
 }
 static HRESULT check_bitmap(Device *dev, ID2D1Image *img)
 {
-    Bitmap *b = bitmap_of(img, dev->factory);
+    auto b = bitmap_of(img, dev->factory);
     return !b ? E_INVALIDARG : b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
 }
 HRESULT CommandList::take_image(ID2D1Image *&img)
 {
     if (bitmap_of(img, dev->factory)) return check_bitmap(dev, img);
-    if (Effect *e = effect_of(img)) {
+    if (auto e = effect_of(img)) {
         /* as it is now, like a brush: the list does not change with the effect */
         Effect *copy;
         int below = -1;   /* the deepest list in the graph */
-        TRY(effect_snapshot(e, dev, &copy, &below));
+        TRY(effect_snapshot(e.get(), dev, &copy, &below));
         refs.push_back(&copy->output);
         if (below >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
         depth = std::max(depth, below + 1);
         img = &copy->output;
         return S_OK;
     }
-    CommandList *l = list_of(img);
+    auto l = list_of(img);
     if (!l) return not_image(img, dev->factory);
     if (l->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;   /* its lock is not the one held */
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
@@ -302,7 +300,7 @@ HRESULT CommandList::fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *
 {
     void *br, *ob = nullptr;
     TRY(check_geometry(g));
-    BrushCore *c = brush_core(b);
+    auto c = brush_core(b);
     if (opacity && c && c->kind != BR_BITMAP) return D2DERR_INCOMPATIBLE_BRUSH_TYPES;
     TRY(brush(b, &br));
     if (opacity) TRY(brush(opacity, &ob));
@@ -625,7 +623,7 @@ struct Measure final : SinkT<Measure> {
     HRESULT WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT, UINT32, const D2D1_RECT_F *, const D2D1_MATRIX_4X4_F *) override
     {
         D2D1_RECT_F all = { 0, 0, 0, 0 };
-        if (Bitmap *b = bitmap_of(bmp)) all = { 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
+        if (auto b = bitmap_of(bmp)) all = { 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
         return put(bounds_of(xf(), dst ? *dst : all));
     }
     HRESULT WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32, UINT32) override
@@ -633,15 +631,15 @@ struct Measure final : SinkT<Measure> {
         D2D1_RECT_F b;
         float dx = (o ? o->x : 0) - (r ? r->left : 0), dy = (o ? o->y : 0) - (r ? r->top : 0);
         if (r) b = *r;
-        else if (Bitmap *bm = bitmap_of(img, factory)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
-        else if (CommandList *l = list_of(img)) {
+        else if (auto bm = bitmap_of(img, factory)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
+        else if (auto l = list_of(img)) {
             /* with its place in this list: its pens may not scale with it. xf() is for the unit now set, like
              * the one the context plays it under */
             Mat w = mul(Mat{ 1, 0, 0, 1, dx, dy }, xf());
-            HRESULT hr = list_bounds(l, unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
+            HRESULT hr = list_bounds(l.get(), unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
             return FAILED(hr) ? hr : put(b);
-        } else if (Effect *e = effect_of(img)) {
-            HRESULT hr = effect_bounds(EffectHost(e->dev, dpix, dpiy, unit != 0), e, &b);
+        } else if (auto e = effect_of(img)) {
+            HRESULT hr = effect_bounds(EffectHost(e->dev, dpix, dpiy, unit != 0), e.get(), &b);
             if (FAILED(hr)) return hr;
         } else return E_INVALIDARG;
         return put(bounds_of(mul(Mat{ 1, 0, 0, 1, dx, dy }, xf()), b));
@@ -666,7 +664,8 @@ struct Measure final : SinkT<Measure> {
     HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *sb, UINT32 a, UINT32 n, ID2D1Bitmap *, UINT32, UINT32) override
     {
         const Sprite *s;
-        HRESULT hr = sprites_of(sb, nullptr, a, n, &s);
+        tt::ComPtr<tt::IUnknown> pin;
+        HRESULT hr = sprites_of(sb, nullptr, a, n, &s, &pin);
         for (UINT32 i = 0; SUCCEEDED(hr) && i < n; i++) put(bounds_of(mul(s[i].xf, xf()), s[i].dst));
         return hr;
     }

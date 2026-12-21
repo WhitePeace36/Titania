@@ -296,12 +296,9 @@ template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties
 }
 
 /* ---- the effect ---- */
-Effect *effect_of(tt::IUnknown *o)
+Pin<Effect> effect_of(tt::IUnknown *o)
 {
-    Effect *e = nullptr;
-    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1Effect, (void **)&e))) return nullptr;
-    e->Release();   /* the caller's reference keeps it */
-    return e;
+    return live_pin<Effect>(o, ObjKind::Effect);
 }
 Effect::Effect(Device *d, const EffectDesc &k) : dev(d), desc(k), inputs(k.inputs)
 {
@@ -316,8 +313,19 @@ Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.des
     for (Entry &e : entries) if (e.type == T_IUNKNOWN && e.color) e.color->AddRef();
     dev->AddRef();
 }
+void Effect::publish()
+{
+    live_reg_obj(static_cast<ID2D1Effect *>(this), this, this, ObjKind::Effect);
+    live_reg_obj(static_cast<ID2D1Image *>(&output), this, this, ObjKind::Effect);
+}
+void Effect::unpublish()
+{
+    live_unreg(static_cast<ID2D1Effect *>(this));
+    live_unreg(static_cast<ID2D1Image *>(&output));
+}
 Effect::~Effect()
 {
+    unpublish();
     for (Entry &e : entries) if (e.type == T_IUNKNOWN && e.color) e.color->Release();
     for (ID2D1Image *i : inputs) if (i) i->Release();
     dev->Release();
@@ -326,6 +334,7 @@ ULONG Effect::Release()
 {
     ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     if (r) return r;
+    unpublish();
     /* an effect holds its inputs: a long chain is freed here one by one, not one inside the other */
     static thread_local std::vector<Effect *> *dying;
     if (dying) { dying->push_back(this); return 0; }
@@ -343,7 +352,6 @@ HRESULT Effect::QueryInterface(const GUID &iid, void **out)
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
     else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
-    else if (*piid == IID_TT_D2D1Effect) *out = this;
     else return E_NOINTERFACE;
     AddRef();
     return S_OK;
@@ -386,10 +394,13 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
             return S_OK;
         }
     }
-    /* Invoke external COM QI/Release outside FLock to avoid lock inversion. */
-    ColorContext *c = nullptr;
-    if (unk_in && (!safe_com_vtable(unk_in) || FAILED(unk_in->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c)))) return E_INVALIDARG;
-    if (c && c->factory != dev->factory) { c->Release(); return D2DERR_WRONG_FACTORY; }
+    /* Pin ColorContext via live map outside FLock (no untrusted guest QI). */
+    Pin<ColorContext> cpin;
+    if (unk_in) {
+        cpin = live_pin<ColorContext>(unk_in, ObjKind::ColorContext);
+        if (!cpin) return E_INVALIDARG;
+    }
+    if (cpin && cpin->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     ColorContext *old_color = nullptr;
     HRESULT hr = S_OK;
     {
@@ -399,12 +410,10 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         else if (frozen) hr = D2DERR_WRONG_STATE;
         else {
             old_color = e->color;
-            e->color = c;
-            c = nullptr;
+            e->color = cpin.detach();
             if (i != P_CACHED) { dirty_all = true; dirty.clear(); }
         }
     }
-    if (c) c->Release();
     if (old_color) old_color->Release();
     return hr;
 }
@@ -470,7 +479,7 @@ TT_GUID(IID_ID2D1DrawTransform,    0x36bfdcb6, 0x9739, 0x435d, 0xa3, 0x0d, 0xa6,
 TT_GUID(IID_ID2D1ComputeTransform, 0x0d85573c, 0x01e3, 0x4f7d, 0xbf, 0xd9, 0x0d, 0x60, 0x60, 0x8b, 0xf3, 0xc3);
 TT_GUID(IID_ID2D1SourceTransform,  0xdb1800dd, 0x0c34, 0x4cf9, 0xbe, 0x90, 0x31, 0xcc, 0x0a, 0x56, 0x53, 0xe1);
 TT_GUID(IID_ID2D1AnalysisTransform, 0x0359dc30, 0x95e6, 0x4568, 0x90, 0x55, 0x27, 0x72, 0x0d, 0x13, 0x0e, 0x93);
-TT_GUID(IID_TT_D2D1CustomEffect,   0x7a17a2e8, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+/* CustomEffect pinned via d2d::live_pin(..., ObjKind::CustomEffect) */
 
 typedef HRESULT (WINAPI *effect_factory_fn)(tt::IUnknown **effect_impl);
 typedef HRESULT (WINAPI *prop_set_fn)(tt::IUnknown *effect, const BYTE *data, UINT32 size);
@@ -1814,8 +1823,19 @@ public:
         entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, desc->min_inputs));
         entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, desc->max_inputs));
     }
+    void publish()
+    {
+        live_reg_obj(static_cast<ID2D1Effect *>(this), this, this, ObjKind::CustomEffect);
+        live_reg_obj(static_cast<ID2D1Image *>(&output), this, this, ObjKind::CustomEffect);
+    }
+    void unpublish()
+    {
+        live_unreg(static_cast<ID2D1Effect *>(this));
+        live_unreg(static_cast<ID2D1Image *>(&output));
+    }
     ~CustomEffect()
     {
+        unpublish();
         for (Entry &e : entries) {
             if (e.type == T_IUNKNOWN) {
                 tt::IUnknown *u = nullptr;
@@ -1829,13 +1849,21 @@ public:
         inputs.clear();
         dev->Release();
     }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_D2D1CustomEffect) { AddRef(); *out = this; return S_OK; }
         if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
         else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
         else return E_NOINTERFACE;
@@ -1846,7 +1874,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) { unpublish(); delete this; }
         return r;
     }
     UINT32 WINAPI GetValueSize(UINT32 i) override
@@ -2123,8 +2151,11 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
     GUID g = *pclsid;
     if (const EffectDesc *k = desc_of(g)) {
-        *out = new (std::nothrow) Effect(d, *k);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) Effect(d, *k);
+        if (!e) return E_OUTOFMEMORY;
+        e->publish();
+        *out = e;
+        return S_OK;
     }
     std::shared_ptr<CustomEffectDesc> cd;
     {
@@ -2162,6 +2193,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     }
     { tt::AppCall ac; hr = impl->Initialize(ectx, graph); }
     if (FAILED(hr)) { ce->Release(); return hr; }
+    ce->publish();
     *out = ce;
     return S_OK;
 }
@@ -2259,9 +2291,7 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
 
 static CustomEffect *custom_effect_pin(tt::IUnknown *o)
 {
-    CustomEffect *ce = nullptr;
-    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1CustomEffect, (void **)&ce))) return nullptr;
-    return ce;
+    return live_pin<CustomEffect>(o, ObjKind::CustomEffect).detach();
 }
 bool is_custom_effect(tt::IUnknown *o)
 {
@@ -2303,15 +2333,15 @@ static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_REC
 {
     *out = { 0, 0, 0, 0 };
     if (!img) return S_OK;
-    if (Bitmap *b = bitmap_of(img, h.dev->factory)) {
+    if (auto b = bitmap_of(img, h.dev->factory)) {
         *out = { 0, 0, (int32_t)b->w, (int32_t)b->h };
         return S_OK;
     }
     D2D1_RECT_F r = {};
     HRESULT hr = E_INVALIDARG;
-    if (Effect *e = effect_of(img)) hr = effect_bounds(h, e, &r);
+    if (auto e = effect_of(img)) hr = effect_bounds(h, e.get(), &r);
     else if (is_custom_effect(img)) hr = custom_effect_bounds(h, img, &r);
-    else if (CommandList *cl = list_of(img)) hr = list_bounds(cl, IDENTITY, h.dpix, h.dpiy, &r);
+    else if (auto cl = list_of(img)) hr = list_bounds(cl.get(), IDENTITY, h.dpix, h.dpiy, &r);
     if (FAILED(hr)) return hr;
     *out = rectf_to_rectl(r);
     return S_OK;
@@ -2477,8 +2507,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
                     if (s.id == node_ref->draw_info->ps_id_) { custom_ps = s.ps; break; }
             }
             if (!ce->inputs.empty() && ce->inputs[0] && ce->inputs[0]->img) {
-                in0 = bitmap_of(ce->inputs[0]->img, ce->dev->factory);
-                if (in0) in0->AddRef();
+                in0 = bitmap_of(ce->inputs[0]->img, ce->dev->factory).detach();
             }
         }
         int64_t w = (int64_t)out_r.right - (int64_t)out_r.left;

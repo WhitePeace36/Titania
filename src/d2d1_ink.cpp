@@ -23,11 +23,6 @@ TT_GUID(IID_ID2D1ImageSource, 0xc9b664e5, 0x74a1, 0x4378, 0x9a, 0xc2, 0xee, 0xfc
 TT_GUID(IID_ID2D1ImageSourceFromWic, 0x77395441, 0x1c8f, 0x4555, 0x86, 0x83, 0xf5, 0x0d, 0xab, 0x0f, 0xe7, 0x92);
 TT_GUID(IID_ID2D1TransformedImageSource, 0x7f1f79e5, 0x2796, 0x416c, 0x8f, 0x55, 0x70, 0x0f, 0x91, 0x14, 0x45, 0xe5);
 TT_GUID(CLSID_D2D12DAffineTransform_, 0x6aa97485, 0x6354, 0x4cfc, 0x90, 0x8c, 0xe4, 0xa7, 0x4f, 0x62, 0xc9, 0x6c);
-/* Titania's own: answered with the object */
-TT_GUID(IID_TT_D2D1Ink, 0x7a17a2e1, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
-TT_GUID(IID_TT_D2D1InkStyle, 0x7a17a2e2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
-TT_GUID(IID_TT_D2D1SpriteBatch, 0x7a17a2e3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
-TT_GUID(IID_TT_D2D1ImageSource, 0x7a17a2e4, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 
 namespace {
 constexpr size_t MAX_ITEMS = sizeof(void *) == 4 ? 1u << 20 : 1u << 22;          /* segments or sprites (72 bytes): an error code, not an abort */
@@ -35,14 +30,6 @@ constexpr size_t MAX_INK_POINTS = sizeof(void *) == 4 ? 1u << 21 : 1u << 24;    
 enum : UINT32 { NIB_ROUND = 0, NIB_SQUARE = 1 };
 enum : UINT32 { RELEASE_SOURCE = 1, CACHE_ON_DEMAND = 2 };   /* D2D1_IMAGE_SOURCE_LOADING_OPTIONS */
 
-/* Titania's object behind an application's pointer (the caller's reference keeps it), or NULL */
-template <class T> T *own(tt::IUnknown *o, const GUID &iid)
-{
-    T *r = nullptr;
-    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(iid, (void **)&r)) || !r) return nullptr;
-    r->Release();
-    return r;
-}
 /* n elements of `size` bytes, `stride` apart (0: the same one n times), can be read; n > 0 */
 bool readable(const void *p, UINT32 n, UINT32 stride, size_t size)
 {
@@ -51,18 +38,19 @@ bool readable(const void *p, UINT32 n, UINT32 stride, size_t size)
 }
 bool writable(void *p, UINT32 n, size_t size) { return p && (uint64_t)n * size <= SIZE_MAX && tt_mem_writable(p, (size_t)n * size); }
 
-struct InkStyle final : tt::Com<InkStyle, ID2D1InkStyle> {
+struct InkStyle final : Com<InkStyle, ID2D1InkStyle> {
     Factory *factory;
     UINT32 shape = NIB_ROUND;
     Mat xf = IDENTITY;
     explicit InkStyle(Factory *f) : factory(f) { f->AddRef(); }
-    ~InkStyle() { factory->Release(); }
+    void publish() { live_reg_obj(static_cast<ID2D1InkStyle *>(this), this, this, ObjKind::InkStyle); }
+    void unpublish() { live_unreg(static_cast<ID2D1InkStyle *>(this)); }
+    ~InkStyle() { unpublish(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_D2D1InkStyle) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1InkStyle });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
@@ -85,18 +73,19 @@ struct InkStyle final : tt::Com<InkStyle, ID2D1InkStyle> {
     UINT32 WINAPI GetNibShape() override { return shape; }
 };
 
-struct Ink final : tt::Com<Ink, ID2D1Ink> {
+struct Ink final : Com<Ink, ID2D1Ink> {
     Factory *factory;
     D2D1_INK_POINT start;
     std::vector<D2D1_INK_BEZIER_SEGMENT> segs;   /* each starts where the one before ends (the first: at start) */
     Ink(Factory *f, const D2D1_INK_POINT &p) : factory(f), start(p) { f->AddRef(); }
-    ~Ink() { factory->Release(); }
+    void publish() { live_reg_obj(static_cast<ID2D1Ink *>(this), this, this, ObjKind::Ink); }
+    void unpublish() { live_unreg(static_cast<ID2D1Ink *>(this)); }
+    ~Ink() { unpublish(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_D2D1Ink) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Ink });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
@@ -203,7 +192,7 @@ struct Ink final : tt::Com<Ink, ID2D1Ink> {
         {
             FLock l(factory);
             if (!segs.empty()) return false;
-            InkStyle *st = style ? own<InkStyle>(style, IID_TT_D2D1InkStyle) : nullptr;   /* checked by the caller */
+            auto st = style ? live_pin<InkStyle>(style, ObjKind::InkStyle) : Pin<InkStyle>{};   /* checked by the caller */
             p = start; shape = st ? st->shape : NIB_ROUND; nib = st ? st->xf : IDENTITY;
         }
         auto at = [&](float ux, float uy) { Pt q = apply(nib, { ux * p.radius, uy * p.radius }); Pt r = apply(m, { p.x + q.x, p.y + q.y }); return D2D1_POINT_2F{ r.x, r.y }; };
@@ -282,8 +271,8 @@ bool hull(std::vector<Pt> &pts, Poly &out)
 
 HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat &m, float tol, std::vector<Poly> *out, bool flat)
 {
-    Ink *k = own<Ink>(ink, IID_TT_D2D1Ink);
-    InkStyle *st = style ? own<InkStyle>(style, IID_TT_D2D1InkStyle) : nullptr;
+    auto k = live_pin<Ink>(ink, ObjKind::Ink);
+    auto st = style ? live_pin<InkStyle>(style, ObjKind::InkStyle) : Pin<InkStyle>{};
     if (!k || (style && !st)) return E_INVALIDARG;
     if ((f && k->factory != f) || (st && st->factory != k->factory)) return D2DERR_WRONG_FACTORY;
     if (!out) return S_OK;
@@ -332,6 +321,7 @@ HRESULT ink_create(Factory *f, const D2D1_INK_POINT *start, tt::IUnknown **out)
     if (!readable(start, 1, 0, sizeof *start)) return E_INVALIDARG;
     auto *k = new (std::nothrow) Ink(f, *start);
     if (!k) return E_OUTOFMEMORY;
+    k->publish();
     *out = static_cast<ID2D1Ink *>(k);
     return S_OK;
 }
@@ -344,23 +334,25 @@ HRESULT ink_style_create(Factory *f, const D2D1_INK_STYLE_PROPERTIES *p, tt::IUn
     auto *s = new (std::nothrow) InkStyle(f);
     if (!s) return E_OUTOFMEMORY;
     if (p) { s->shape = p->nibShape; s->xf = p->nibTransform; }
+    s->publish();
     *out = static_cast<ID2D1InkStyle *>(s);
     return S_OK;
 }
 
 /* ---- sprite batches ---- */
 namespace {
-struct SpriteBatch final : tt::Com<SpriteBatch, ID2D1SpriteBatch> {
+struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
     Device *dev;
     std::vector<Sprite> sprites;
     explicit SpriteBatch(Device *d) : dev(d) { dev->AddRef(); }
-    ~SpriteBatch() { dev->Release(); }
+    void publish() { live_reg_obj(static_cast<ID2D1SpriteBatch *>(this), this, this, ObjKind::SpriteBatch); }
+    void unpublish() { live_unreg(static_cast<ID2D1SpriteBatch *>(this)); }
+    ~SpriteBatch() { unpublish(); dev->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_D2D1SpriteBatch) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1SpriteBatch });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
@@ -450,35 +442,43 @@ HRESULT sprite_batch_create(Device *d, tt::IUnknown **out)
     *out = nullptr;
     auto *b = new (std::nothrow) SpriteBatch(d);
     if (!b) return E_OUTOFMEMORY;
+    b->publish();
     *out = static_cast<ID2D1SpriteBatch *>(b);
     return S_OK;
 }
 
-HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const Sprite **out)
+HRESULT sprites_of(tt::IUnknown *batch, Device *d, UINT32 start, UINT32 n, const Sprite **out,
+                   tt::ComPtr<tt::IUnknown> *pin)
 {
     *out = nullptr;
-    SpriteBatch *b = own<SpriteBatch>(batch, IID_TT_D2D1SpriteBatch);
+    if (pin) *pin = tt::ComPtr<tt::IUnknown>();
+    auto b = live_pin<SpriteBatch>(batch, ObjKind::SpriteBatch);
     if (!b) return E_INVALIDARG;
     if (d && b->dev->factory != d->factory) return D2DERR_WRONG_FACTORY;   /* and its lock is not the one held */
     if (d && b->dev->dev != d->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (!n) return S_OK;
     if (!b->there(start, n)) return E_INVALIDARG;
     *out = b->sprites.data() + start;
+    if (pin) *pin = tt::ComPtr<tt::IUnknown>(b.detach());
     return S_OK;
 }
 
 /* ---- image sources ---- */
 namespace {
-struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
+struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     Device *dev;
     IWICBitmapSource_ *src;   /* NULL once let go of (RELEASE_SOURCE); changes only while it is made */
     D2D1_PIXEL_FORMAT pf;     /* of the cache: the alpha mode asked for */
     Bitmap *cache = nullptr;  /* the decoded image (or the DXGI surface: never dropped); under the factory lock */
     bool offered = false;
     const bool wic;           /* an ID2D1ImageSourceFromWic */
-    ImageSource(Device *d, IWICBitmapSource_ *s, D2D1_PIXEL_FORMAT f) : dev(d), src(s), pf(f), wic(s != nullptr) { dev->AddRef(); if (src) src->AddRef(); }
+    ImageSource(Device *d, IWICBitmapSource_ *s, D2D1_PIXEL_FORMAT f) : dev(d), src(s), pf(f), wic(s != nullptr)
+    { dev->AddRef(); if (src) src->AddRef(); }
+    void publish() { live_reg_obj(static_cast<ID2D1ImageSourceFromWic *>(this), this, this, ObjKind::ImageSource); }
+    void unpublish() { live_unreg(static_cast<ID2D1ImageSourceFromWic *>(this)); }
     ~ImageSource()
     {
+        unpublish();
         if (cache) cache->Release();
         if (src) src->Release();
         dev->Release();
@@ -502,7 +502,6 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_D2D1ImageSource) { AddRef(); *out = this; return S_OK; }   /* image_source_bitmap: no lock */
         if (!wic && *piid == IID_ID2D1ImageSourceFromWic) { *out = nullptr; return E_NOINTERFACE; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1ImageSource, &IID_ID2D1ImageSourceFromWic });
     }
@@ -545,13 +544,14 @@ struct ImageSource final : tt::Com<ImageSource, ID2D1ImageSourceFromWic> {
 HRESULT image_source_bitmap(ID2D1Image *img, Factory *f, Bitmap **out)
 {
     if (out) *out = nullptr;
-    ImageSource *s = own<ImageSource>(img, IID_TT_D2D1ImageSource);
+    auto s = live_pin<ImageSource>(img, ObjKind::ImageSource);
     if (!s) return E_INVALIDARG;
     if (f && s->dev->factory != f) return D2DERR_WRONG_FACTORY;   /* never its lock under the caller's */
     if (!out || !f) return S_OK;
     FLock l(f);
     if (s->offered || FAILED(s->ensure())) return E_INVALIDARG;
     *out = s->cache;
+    if (*out) (*out)->AddRef();
     return S_OK;
 }
 
@@ -572,6 +572,7 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
         if (FAILED(hr)) { s->Release(); return hr; }
         if (options & RELEASE_SOURCE) { s->src->Release(); s->src = nullptr; }
     }
+    s->publish();
     *out = static_cast<ID2D1ImageSourceFromWic *>(s);
     return S_OK;
 }
@@ -672,24 +673,27 @@ HRESULT image_source_from_dxgi(Device *d, tt::IUnknown **surfaces, UINT32 n, UIN
     if (SUCCEEDED(hr) && !s) hr = E_OUTOFMEMORY;
     if (FAILED(hr)) { b->Release(); return hr; }
     s->cache = b;
+    s->publish();
     *out = static_cast<ID2D1ImageSource *>(s);
     return S_OK;
 }
 
 /* ---- transformed image sources ---- */
 namespace {
-struct TransformedImageSource final : tt::Com<TransformedImageSource, ID2D1TransformedImageSource> {
+struct TransformedImageSource final : Com<TransformedImageSource, ID2D1TransformedImageSource> {
     ID2D1ImageSource *src;
     tt::IUnknown *fx;   /* the 2D affine transform effect of src that draws it */
     D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES props;
-    TransformedImageSource(ID2D1ImageSource *s, tt::IUnknown *e, const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES &p) : src(s), fx(e), props(p) { src->AddRef(); }
-    ~TransformedImageSource() { fx->Release(); src->Release(); }
+    TransformedImageSource(ID2D1ImageSource *s, tt::IUnknown *e, const D2D1_TRANSFORMED_IMAGE_SOURCE_PROPERTIES &p) : src(s), fx(e), props(p)
+    { src->AddRef(); }
+    void publish(Effect *efx) { live_reg_obj(static_cast<ID2D1TransformedImageSource *>(this), efx, efx, ObjKind::Effect); }
+    void unpublish() { live_unreg(static_cast<ID2D1TransformedImageSource *>(this)); }
+    ~TransformedImageSource() { unpublish(); fx->Release(); src->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_D2D1Effect) return fx->QueryInterface(*piid, out);   /* effect_of: drawn as that effect */
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1TransformedImageSource });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { src->GetFactory(f); }
@@ -716,7 +720,7 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     if (p.orientation < 1 || p.orientation > 8 || !(p.scaleX > 0) || !(p.scaleY > 0) || !std::isfinite(p.scaleX) || !std::isfinite(p.scaleY) ||
         p.interpolationMode > 5 /* HIGH_QUALITY_CUBIC */ || p.options > 1 /* DISABLE_DPI_SCALE */)
         return E_INVALIDARG;
-    ImageSource *s = own<ImageSource>(img, IID_TT_D2D1ImageSource);
+    auto s = live_pin<ImageSource>(img, ObjKind::ImageSource);
     if (!s) return E_INVALIDARG;
     if (s->dev->factory != d->factory) return D2DERR_WRONG_FACTORY;   /* its cache is under that factory's lock */
     if (s->dev->dev != d->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
@@ -736,17 +740,20 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     D2D1_MATRIX_3X2_F m = { o[0] * p.scaleX, o[1] * p.scaleY, o[2] * p.scaleX, o[3] * p.scaleY, dx * p.scaleX, dy * p.scaleY };
     const UINT32 hard = 1;   /* D2D1_BORDER_MODE_HARD: edges clamp, the bounds are exact */
     tt::IUnknown *fx = nullptr;
+    Pin<Effect> epin;
     HRESULT hr = effect_create(d, CLSID_D2D12DAffineTransform_, &fx);
     if (SUCCEEDED(hr)) {
-        Effect *e = effect_of(fx);
-        e->SetInput(0, static_cast<ID2D1ImageSource *>(s), FALSE);
-        hr = e->SetValue(0 /* InterpolationMode */, 0, (const BYTE *)&p.interpolationMode, sizeof(UINT32));
-        if (SUCCEEDED(hr)) hr = e->SetValue(1 /* BorderMode */, 0, (const BYTE *)&hard, sizeof hard);
-        if (SUCCEEDED(hr)) hr = e->SetValue(2 /* TransformMatrix */, 0, (const BYTE *)&m, sizeof m);
+        epin = effect_of(fx);
+        epin->SetInput(0, static_cast<ID2D1ImageSource *>(s.get()), FALSE);
+        hr = epin->SetValue(0 /* InterpolationMode */, 0, (const BYTE *)&p.interpolationMode, sizeof(UINT32));
+        if (SUCCEEDED(hr)) hr = epin->SetValue(1 /* BorderMode */, 0, (const BYTE *)&hard, sizeof hard);
+        if (SUCCEEDED(hr)) hr = epin->SetValue(2 /* TransformMatrix */, 0, (const BYTE *)&m, sizeof m);
     }
-    auto *t = SUCCEEDED(hr) ? new (std::nothrow) TransformedImageSource(static_cast<ID2D1ImageSource *>(s), fx, p) : nullptr;
+    auto *t = SUCCEEDED(hr) ? new (std::nothrow) TransformedImageSource(static_cast<ID2D1ImageSource *>(s.get()), fx, p) : nullptr;
     if (SUCCEEDED(hr) && !t) hr = E_OUTOFMEMORY;
-    if (FAILED(hr)) { if (fx) fx->Release(); return hr; }
+    if (FAILED(hr)) { epin.reset(); if (fx) fx->Release(); return hr; }
+    t->publish(epin.get());
+    epin.reset();
     *out = static_cast<ID2D1TransformedImageSource *>(t);
     return S_OK;
 }

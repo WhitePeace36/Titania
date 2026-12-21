@@ -7503,3 +7503,18 @@ src/propsheet.cpp              ^conf_nls_comctl_gl_1437\b
 src/dialog.cpp                 ^conf_nls_comctl_gl_1437\b
 src/treeview.cpp               ^conf_nls_comctl_gl_1437\b
 tests/test_conf_nls_comctl_gl_1437.c ^conf_nls_comctl_gl_1437\b
+# Wave 1436: D2D1 live-map + DDraw live-set hostile downcast hardening
+src/d2d1.h                     ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_internal.h            ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1.cpp                   ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_effect.h              ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_effect.cpp            ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_effect_render.cpp     ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_geom.cpp              ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_ink.cpp               ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_list.cpp              ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_mesh.cpp              ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_svg.cpp               ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/d2d1_target.cpp            ^(d2d1|hostile_qi_d2d_ddraw_1436)\b
+src/ddraw.cpp                  ^hostile_qi_d2d_ddraw_1436\b
+tests/test_hostile_qi_d2d_ddraw_1436.c ^hostile_qi_d2d_ddraw_1436\b

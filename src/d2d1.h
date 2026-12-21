@@ -376,8 +376,119 @@ void mask_layer(const Mask &count, int layer, Mask &out);   /* where the count i
 void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r);
 bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol);
 
-/* geometry objects: Titania's own answer this IID with the object (AddRef'd) */
-TT_GUID(IID_TT_D2D1Geometry, 0x7a17a2d1, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+/* Reference-counted COM base with lock-free CAS try_addref() for safe live-map pinning. */
+extern thread_local void *t_qi_token;
+extern thread_local void *t_qi_released;
+
+template <class Derived, class I> class Com : public I {
+    LONG refs_ = 1;
+public:
+    void unpublish() {}
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        if (t_qi_token == static_cast<void *>(static_cast<I *>(this))) {
+            t_qi_token = nullptr;
+            t_qi_released = static_cast<void *>(static_cast<I *>(this));
+        }
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            static_cast<Derived *>(this)->unpublish();
+            delete static_cast<Derived *>(this);
+        }
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        bool match = *piid == IID_IUnknown;
+        for (const GUID *g : iids) match = match || *piid == *g;
+        if (!match) return E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<I *>(this);
+        return S_OK;
+    }
+};
+
+/* Direct live-instance registry (no untrusted guest QueryInterface downcasts or un-AddRef'd pointers). */
+enum class ObjKind : uint8_t {
+    ColorContext, Bitmap, GradientStops, Brush, Layer, StateBlock,
+    Realization, CommandList, SvgGlyphStyle, GradientMesh, GdiMetafile,
+    Effect, CustomEffect, Geometry, StrokeStyle, Ink, InkStyle,
+    SpriteBatch, ImageSource, Mesh, SvgAttr, SvgElem, SvgDoc, RenderTarget,
+};
+struct LiveEntry {
+    void *obj;
+    void *ref_obj;
+    bool (*try_ref)(void *);
+    void (*unref)(void *);
+    ObjKind kind;
+};
+void live_reg(const void *iface, LiveEntry e);
+void live_unreg(const void *iface);
+bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out);
+bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out);
+bool live_contains(const void *iface);
+
+template <class RefT>
+inline void live_reg_obj(const void *iface, void *obj, RefT *ref_obj, ObjKind kind)
+{
+    live_reg(iface, {
+        obj, ref_obj,
+        [](void *p) -> bool { return static_cast<RefT *>(p)->try_addref(); },
+        [](void *p) { static_cast<RefT *>(p)->Release(); },
+        kind,
+    });
+}
+template <class T> struct Pin {
+    T *p = nullptr;
+    void *ref_obj = nullptr;
+    void (*unref)(void *) = nullptr;
+    Pin() = default;
+    Pin(T *ptr, void *ro, void (*ur)(void *)) : p(ptr), ref_obj(ro), unref(ur) {}
+    Pin(const Pin &) = delete;
+    Pin &operator=(const Pin &) = delete;
+    Pin(Pin &&o) noexcept : p(o.p), ref_obj(o.ref_obj), unref(o.unref) { o.p = nullptr; o.ref_obj = nullptr; o.unref = nullptr; }
+    Pin &operator=(Pin &&o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; ref_obj = o.ref_obj; unref = o.unref; o.p = nullptr; o.ref_obj = nullptr; o.unref = nullptr; }
+        return *this;
+    }
+    ~Pin() { reset(); }
+    void reset() { if (ref_obj && unref) unref(ref_obj); p = nullptr; ref_obj = nullptr; unref = nullptr; }
+    T *get() const { return p; }
+    T *operator->() const { return p; }
+    T &operator*() const { return *p; }
+    explicit operator bool() const { return p != nullptr; }
+    T *detach() { T *r = p; p = nullptr; ref_obj = nullptr; unref = nullptr; return r; }
+};
+template <class T> inline Pin<T> live_pin(const void *iface, ObjKind kind)
+{
+    LiveEntry e{};
+    if (!iface || !live_pin_raw(iface, kind, &e)) return {};
+    return Pin<T>(static_cast<T *>(e.obj), e.ref_obj, e.unref);
+}
+template <class T> inline Pin<T> live_pin_or_qi(tt::IUnknown *u, const GUID &public_iid, ObjKind kind)
+{
+    LiveEntry e{};
+    if (!u || !live_pin_or_qi_raw(u, public_iid, kind, &e)) return {};
+    return Pin<T>(static_cast<T *>(e.obj), e.ref_obj, e.unref);
+}
+
+/* geometry objects: pinned via live_pin(..., ObjKind::Geometry) */
 struct GeometryImpl;
 GeometryImpl *geometry_impl(ID2D1Geometry *g);   /* AddRef'd, or NULL for a foreign object */
 const Path &geometry_path(GeometryImpl *g);       /* in the geometry's own coordinates (its transform applied) */

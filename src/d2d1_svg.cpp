@@ -33,9 +33,7 @@ TT_GUID(IID_ID2D1SvgPathData, 0xc095e4f4, 0xbb98, 0x43d6, 0x97, 0x45, 0x4d, 0x1b
 TT_GUID(IID_ID2D1SvgElement, 0xac7b67a6, 0x183e, 0x49c1, 0xa8, 0x23, 0x0e, 0xbe, 0x40, 0xb0, 0xdb, 0x29);
 TT_GUID(IID_ID2D1SvgDocument, 0x86b88e4d, 0xafa4, 0x4d7b, 0x88, 0xe4, 0x68, 0xa5, 0x1c, 0x4a, 0x0a, 0xec);
 /* Titania's own objects answer these with themselves (AddRef'd) */
-TT_GUID(IID_TT_D2D1SvgDoc, 0x7a17a2f0, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
-TT_GUID(IID_TT_D2D1SvgElem, 0x7a17a2f1, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
-TT_GUID(IID_TT_D2D1SvgAttr, 0x7a17a2f2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+/* SVG DOM objects are pinned via d2d::live_pin */
 
 struct ID2D1SvgElement;
 struct ID2D1SvgAttribute : ID2D1Resource {
@@ -655,14 +653,19 @@ struct AttrBase {   /* what the element knows of an attribute object */
     ID2D1SvgAttribute *self;
     Elem *elem = nullptr;   /* the element it is set on (weak: the element clears it) */
 };
-template <class D, class I> struct AttrT : tt::Com<D, I>, AttrBase {
+template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
     AttrT(DocLife *l, Kind k) : AttrBase{ l, k, this } { life_ref(l); }
-    ~AttrT() { life_unref(life); }
+    void publish() { live_reg_obj(static_cast<ID2D1SvgAttribute *>(this), static_cast<AttrBase *>(this), static_cast<D *>(this), ObjKind::SvgAttr); }
+    void unpublish() { live_unreg(static_cast<ID2D1SvgAttribute *>(this)); }
+    ~AttrT() { unpublish(); life_unref(life); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        const GUID *p = tt_refiid_ptr(iid);
-        if (out && p && *p == IID_TT_D2D1SvgAttr) { this->AddRef(); *out = static_cast<AttrBase *>(this); return S_OK; }
-        return this->qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgAttribute, &D::iid });
+        HRESULT hr = this->qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgAttribute, &D::iid });
+        if (SUCCEEDED(hr) && out && *out) {
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (piid && *piid == IID_ID2D1SvgAttribute) t_qi_token = *out;
+        }
+        return hr;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
     void WINAPI GetElement(ID2D1SvgElement **e) override;
@@ -676,6 +679,7 @@ template <class D, class I> struct AttrT : tt::Com<D, I>, AttrBase {
             if (!c) return E_OUTOFMEMORY;
             c->val = static_cast<D *>(this)->val;
         }
+        c->publish();
         *out = c;
         return S_OK;
     }
@@ -857,6 +861,15 @@ static AttrBase *new_attr(DocLife *l, Kind k)   /* NULL: out of memory */
     default: return new (std::nothrow) PathData(l);
     }
 }
+static void publish_attr(AttrBase *a)
+{
+    switch (a->kind) {
+    case K_PAINT: static_cast<Paint *>(a)->publish(); break;
+    case K_DASH: static_cast<Dashes *>(a)->publish(); break;
+    case K_POINTS: static_cast<Points *>(a)->publish(); break;
+    default: static_cast<PathData *>(a)->publish(); break;
+    }
+}
 /* strict: the whole text must be valid (SetAttributeValue); parsing a file keeps what comes before an error */
 static bool attr_parse(AttrBase *a, const std::string &s, bool strict)
 {
@@ -885,9 +898,7 @@ struct AttrPin {
 };
 static AttrBase *attr_of_ref(tt::IUnknown *u)   /* Titania's attribute object (AddRef'd), or NULL */
 {
-    void *p = nullptr;
-    if (!u || !safe_com_vtable(u) || FAILED(u->QueryInterface(IID_TT_D2D1SvgAttr, &p)) || !p) return nullptr;
-    return static_cast<AttrBase *>(p);
+    return live_pin_or_qi<AttrBase>(u, IID_ID2D1SvgAttribute, ObjKind::SvgAttr).detach();
 }
 
 /* elements Direct2D knows; title and desc hold text */
@@ -923,15 +934,30 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     std::vector<Elem *> kids;        /* referenced */
     std::vector<Attr> attrs;         /* in the order they were specified */
     Elem(DocLife *l, std::string t) : life(l), tag(std::move(t)) { life_ref(l); }
-    ~Elem() { life_unref(life); }
+    void publish() { live_reg_obj(static_cast<ID2D1SvgElement *>(this), this, this, ObjKind::SvgElem); }
+    void unpublish() { live_unreg(static_cast<ID2D1SvgElement *>(this)); }
+    ~Elem() { unpublish(); life_unref(life); }
     static void drop(Attr &a) { if (a.obj) { a.obj->elem = nullptr; a.obj->self->Release(); a.obj = nullptr; } }
     /* the last reference goes under the lock and the whole teardown happens in that same critical section, like
        Doc::Release: GetParent / GetElement never AddRef a dying element, and no kid or attribute ever looks free
        (adoptable) while this element still owns it; a kid's Release nests the (recursive) lock of the same factory */
     LONG refs = 1;
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
+        if (t_qi_token == static_cast<void *>(static_cast<ID2D1SvgElement *>(this))) {
+            t_qi_token = nullptr;
+            t_qi_released = static_cast<void *>(static_cast<ID2D1SvgElement *>(this));
+        }
         LONG r;
         {
             FLock l(life->f);
@@ -943,14 +969,17 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
                 kids.clear();
             }
         }
-        if (!r) delete this;
+        if (!r) { unpublish(); delete this; }
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        const GUID *p = tt_refiid_ptr(iid);
-        if (out && p && *p == IID_TT_D2D1SvgElem) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgElement });
+        HRESULT hr = qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgElement });
+        if (SUCCEEDED(hr) && out && *out) {
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (piid && *piid == IID_ID2D1SvgElement) t_qi_token = *out;
+        }
+        return hr;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
     void WINAPI GetDocument(ID2D1SvgDocument **d) override;
@@ -1036,8 +1065,10 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         if (k >= K_PAINT && v != "inherit") {
             Attr *a = find(name);
             AttrBase *o = a && a->obj ? a->obj : nullptr;
+            bool created = !o;
             if (!o && !(o = new_attr(life, k))) return E_OUTOFMEMORY;
-            if (!attr_parse(o, v, strict)) { if (!a || o != a->obj) o->self->Release(); return E_INVALIDARG; }
+            if (!attr_parse(o, v, strict)) { if (created) o->self->Release(); return E_INVALIDARG; }
+            if (created) publish_attr(o);
             Attr &s = slot(name);
             if (s.obj != o) { s.obj = o; o->elem = this; }
             s.val.clear();
@@ -1235,9 +1266,7 @@ struct ElemPin {
 };
 static Elem *elem_of_ref(ID2D1SvgElement *u)   /* Titania's element (AddRef'd), or NULL */
 {
-    void *p = nullptr;
-    if (!u || !safe_com_vtable(u) || FAILED(u->QueryInterface(IID_TT_D2D1SvgElem, &p)) || !p) return nullptr;
-    return static_cast<Elem *>(p);
+    return live_pin_or_qi<Elem>(u, IID_ID2D1SvgElement, ObjKind::SvgElem).detach();
 }
 static size_t height_of(const Elem *e) { size_t h = 0; for (const Elem *k : e->kids) h = std::max(h, height_of(k)); return h + 1; }
 
@@ -1247,13 +1276,25 @@ struct Doc final : ID2D1SvgDocument {
     Elem *root = nullptr;
     D2D1_SIZE_F vp;
     Doc(DocLife *l, D2D1_SIZE_F v) : life(l), vp(v) { l->doc = this; }
+    void publish() { live_reg_obj(static_cast<ID2D1SvgDocument *>(this), this, this, ObjKind::SvgDoc); }
+    void unpublish() { live_unreg(static_cast<ID2D1SvgDocument *>(this)); }
+    ~Doc() { unpublish(); }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p) return E_POINTER;
-        if (*p == IID_IUnknown || *p == IID_ID2D1Resource_ || *p == IID_ID2D1SvgDocument || *p == IID_TT_D2D1SvgDoc) { AddRef(); *out = this; return S_OK; }
+        if (*p == IID_IUnknown || *p == IID_ID2D1Resource_ || *p == IID_ID2D1SvgDocument) { AddRef(); *out = this; return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1267,7 +1308,7 @@ struct Doc final : ID2D1SvgDocument {
             r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
             if (!r) { life->doc = nullptr; old = root; root = nullptr; }
         }
-        if (!r) { if (old) old->Release(); life_unref(life); delete this; }
+        if (!r) { unpublish(); if (old) old->Release(); life_unref(life); delete this; }
         return (ULONG)r;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (f && tt_mem_writable(f, sizeof *f)) { *f = factory_iface(life->f); factory_addref(life->f); } }
@@ -1342,6 +1383,7 @@ struct Doc final : ID2D1SvgDocument {
         p->val.type = type;
         if (need_color) p->val.color = *c;
         p->val.id = std::move(s);
+        p->publish();
         *out = p;
         return S_OK;
     }
@@ -1353,6 +1395,7 @@ struct Doc final : ID2D1SvgDocument {
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdateDashesL(d, n, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
+        o->publish();
         *out = o;
         return S_OK;
     }
@@ -1364,6 +1407,7 @@ struct Doc final : ID2D1SvgDocument {
         if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->UpdatePoints(p, n, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
+        o->publish();
         *out = o;
         return S_OK;
     }
@@ -1376,6 +1420,7 @@ struct Doc final : ID2D1SvgDocument {
         HRESULT hr = o->UpdateSegmentData(d, nd, 0);
         if (SUCCEEDED(hr)) hr = o->UpdateCommands(c, nc, 0);
         if (FAILED(hr)) { o->Release(); return hr; }
+        o->publish();
         *out = o;
         return S_OK;
     }
@@ -1450,6 +1495,7 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
         kids.push_back(e);
         e->parent = this;
         e->AddRef();
+        e->publish();
     }
     *c = e;
     return S_OK;
@@ -1496,6 +1542,7 @@ static Elem *build(Builder &b, xmlNode *x, size_t depth)
         if (Elem *k = build(b, c, depth + 1)) { k->parent = e; e->kids.push_back(k); }
     }
     if (e->text.size() > MAX_STR) e->text.resize(MAX_STR);
+    e->publish();
     return e;
 }
 static HRESULT parse_xml(DocLife *life, const std::string &xml, Elem **out)
@@ -1589,9 +1636,11 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     factory_addref(f);
     Elem *root = nullptr;
     if (!stream && !(root = new (std::nothrow) Elem(d->life, "svg"))) hr = E_OUTOFMEMORY;
+    else if (!stream) root->publish();
     else if (stream && SUCCEEDED(hr = parse_xml(d->life, xml, &root)) && root->tag != "svg") hr = E_INVALIDARG;
     if (FAILED(hr)) { if (root) root->Release(); d->Release(); return hr; }
     d->root = root;
+    d->publish();
     *out = d;
     return S_OK;
 }
@@ -1903,9 +1952,8 @@ static void draw_body(Draw &d, const Elem *e, Style &s, Mat xf, bool referenced)
 
 HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *u)
 {
-    void *p = nullptr;
-    if (!u || !safe_com_vtable(u) || FAILED(u->QueryInterface(IID_TT_D2D1SvgDoc, &p)) || !p) return E_INVALIDARG;
-    Doc *doc = static_cast<Doc *>(p);
+    auto doc = live_pin<Doc>(u, ObjKind::SvgDoc);
+    if (!doc) return E_INVALIDARG;
     HRESULT hr = S_OK;
     if (doc->life->f != f) hr = D2DERR_WRONG_FACTORY;   /* compared before any lock: another factory's lock is not taken */
     else {
@@ -1915,14 +1963,13 @@ HRESULT svg_draw_document(ID2D1DeviceContext *dc, Factory *f, tt::IUnknown *u)
         if (doc->root && SUCCEEDED(hr = dc->CreateSolidColorBrush(&black, nullptr, &solid))) {
             Mat saved;
             dc->GetTransform(&saved);
-            Draw d{ dc, f, doc, solid, doc->vp, {} };
+            Draw d{ dc, f, doc.get(), solid, doc->vp, {} };
             index_ids(d, doc->root);
             draw_elem(d, doc->root, Style(), saved, false);
             dc->SetTransform(&saved);
             solid->Release();
         }
     }
-    doc->Release();
     return hr;
 }
 

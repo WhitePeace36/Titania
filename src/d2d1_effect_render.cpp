@@ -290,6 +290,9 @@ struct Node {
 };
 struct Graph {
     std::vector<Node> nodes;      /* inputs before their users: the output is the last one */
+    std::vector<Pin<Effect>> fx_pins;
+    std::vector<Pin<Bitmap>> bmp_pins;
+    std::vector<Pin<CommandList>> list_pins;
     HRESULT build(Effect *root, Device *dev, std::vector<Override> *given = nullptr)
     {
         /* with a stack of its own: graphs can be deeper than the thread's */
@@ -333,12 +336,15 @@ struct Graph {
             }
             ID2D1Image *img = s.e->inputs[i];
             if (!img) return D2DERR_INVALID_GRAPH_CONFIGURATION;
-            Effect *child = effect_of(img);
+            auto child_pin = effect_of(img);
+            Effect *child = child_pin.get();
             bool raw = s.raw || s.e->desc.kind == FX_COLOR_MANAGEMENT;
             const void *obj = child;
+            Pin<Bitmap> bpin;
+            Pin<CommandList> lpin;
             if (!child) {
-                if ((n.bmp = bitmap_of(img, dev->factory))) obj = n.bmp;
-                else if ((n.list = list_of(img))) obj = n.list;
+                if ((bpin = bitmap_of(img, dev->factory))) { n.bmp = bpin.get(); obj = n.bmp; }
+                else if ((lpin = list_of(img))) { n.list = lpin.get(); obj = n.list; }
                 else return not_image(img, dev->factory);
             }
             uintptr_t key = key_of(obj, raw);
@@ -346,8 +352,12 @@ struct Graph {
             if (it != seen.end()) {
                 if (it->second < 0) return D2DERR_CYCLIC_GRAPH;
                 s.in.push_back(it->second);
-            } else if (child) hr = enter(child, raw);
-            else {
+            } else if (child) {
+                fx_pins.push_back(std::move(child_pin));
+                hr = enter(child, raw);
+            } else {
+                if (bpin) bmp_pins.push_back(std::move(bpin));
+                if (lpin) list_pins.push_back(std::move(lpin));
                 n.raw = raw;
                 if (HRESULT bad = domain(n.bmp ? n.bmp->dev : n.list->dev)) return bad;
                 if (n.list) hr = n.list->usable();
@@ -904,6 +914,7 @@ HRESULT effect_snapshot(Effect *e, Device *dev, Effect **out, int *depth)
             copy[k]->inputs[i] = img;
         }
         copy[k]->frozen = true;
+        copy[k]->publish();
     }
     *out = copy.back();
     (*out)->AddRef();
@@ -944,10 +955,12 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
 HRESULT effect_required(const EffectHost &h, Effect *e, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n)
 {
     std::vector<Override> given;
+    std::vector<Pin<Effect>> given_pins;
     for (UINT32 i = 0; i < n; i++) {
-        Effect *t = effect_of(in[i].effect);
+        auto t = effect_of(in[i].effect);
         if (!t || in[i].index >= t->inputs.size()) return E_INVALIDARG;
-        given.push_back({ t, in[i].index, to_pixels(h, in[i].rect), -1 });
+        given.push_back({ t.get(), in[i].index, to_pixels(h, in[i].rect), -1 });
+        given_pins.push_back(std::move(t));
     }
     Graph g;
     HRESULT hr = g.build(e, h.dev, &given);

@@ -28,7 +28,6 @@ struct ID2D1Effect : ID2D1Properties {
 };
 TT_GUID(IID_ID2D1Properties, 0x483473d7, 0xcd46, 0x4f9d, 0x9d, 0x3a, 0x31, 0x12, 0xaa, 0x80, 0x15, 0x9d);
 TT_GUID(IID_ID2D1Effect, 0x28211a43, 0x7d89, 0x476f, 0x81, 0x81, 0x2d, 0x61, 0x59, 0xb2, 0x20, 0xad);
-TT_GUID(IID_TT_D2D1Effect, 0x7a17a2dc, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 
 /* ---- properties (src/d2d1_effect.cpp) ---- */
 enum : UINT32 {   /* D2D1_PROPERTY_TYPE */
@@ -107,6 +106,8 @@ struct Effect final : PropsT<ID2D1Effect> {
     bool dirty_all = true;
     Effect(Device *d, const EffectDesc &k);
     Effect(const Effect &o);               /* the same properties, no inputs */
+    void publish();
+    void unpublish();
     ~Effect();
     const float *f(UINT32 i) const { return entries[i].f; }
     UINT32 u(UINT32 i) const { return entries[i].u[0]; }
@@ -114,6 +115,15 @@ struct Effect final : PropsT<ID2D1Effect> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override;
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n) override;
     HRESULT WINAPI GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n) override { FLock l(dev->factory); return PropsT::GetValue(i, type, v, n); }
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override { FLock l(dev->factory); return PropsT::GetSubProperties(i, out); }
@@ -128,7 +138,7 @@ struct VertexBufferCache {
     std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> buffers;
     ~VertexBufferCache() { for (auto &kv : buffers) if (kv.second) kv.second->Release(); }
 };
-Effect *effect_of(tt::IUnknown *o);
+Pin<Effect> effect_of(tt::IUnknown *o);
 bool is_custom_effect(tt::IUnknown *o);
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache = {});
 /* a frozen copy of the effect and all effects below it, for a command list on `dev`; *depth: of the lists in it */

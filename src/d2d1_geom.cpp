@@ -695,7 +695,6 @@ TT_GUID(IID_ID2D1SimplifiedGeometrySink, 0x2cd9069e, 0x12e2, 0x11dc, 0x9f, 0xed,
 TT_GUID(IID_ID2D1GeometrySink, 0x2cd9069f, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
 TT_GUID(IID_ID2D1StrokeStyle, 0x2cd9069d, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
 TT_GUID(IID_ID2D1StrokeStyle1, 0x10a72a66, 0xe91c, 0x43f4, 0x99, 0x3f, 0xdd, 0xf4, 0xb8, 0x2b, 0x0b, 0x4a);
-TT_GUID(IID_TT_D2D1StrokeStyle, 0x7a17a2d2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 
 struct GeometryImpl {
     tt::IUnknown *self = nullptr;
@@ -710,8 +709,9 @@ struct GeometryImpl {
 static uint64_t next_geometry_id = 1;
 GeometryImpl *geometry_impl(ID2D1Geometry *g)
 {
-    GeometryImpl *r = nullptr;
-    if (!safe_com_vtable(g) || FAILED(g->QueryInterface(IID_TT_D2D1Geometry, (void **)&r)) || !r) return nullptr;
+    auto p = live_pin<GeometryImpl>(g, ObjKind::Geometry);
+    if (!p) return nullptr;
+    GeometryImpl *r = p.detach();
     r->sync();
     return r;
 }
@@ -721,18 +721,19 @@ Factory *geometry_factory(GeometryImpl *g) { return g->factory; }
 void geometry_release(GeometryImpl *g) { g->self->Release(); }
 
 namespace {
-struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
+struct StrokeStyle final : Com<StrokeStyle, ID2D1StrokeStyle1> {
     Factory *factory;
     StrokeProps p;
     explicit StrokeStyle(Factory *f) : factory(f) { factory_addref(f); }
-    ~StrokeStyle() { factory_release(factory); }
+    void publish() { live_reg_obj(static_cast<ID2D1StrokeStyle1 *>(this), this, this, ObjKind::StrokeStyle); }
+    void unpublish() { live_unreg(static_cast<ID2D1StrokeStyle1 *>(this)); }
+    ~StrokeStyle() { unpublish(); factory_release(factory); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_D2D1StrokeStyle) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource, &IID_ID2D1StrokeStyle, &IID_ID2D1StrokeStyle1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
@@ -778,10 +779,9 @@ struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
 }
 bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out)
 {
-    StrokeStyle *st = nullptr;
-    if (!safe_com_vtable(s) || FAILED(s->QueryInterface(IID_TT_D2D1StrokeStyle, (void **)&st)) || !st) return false;
+    auto st = live_pin<StrokeStyle>(s, ObjKind::StrokeStyle);
+    if (!st) return false;
     *out = st->p;
-    st->Release();
     return true;
 }
 HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out)
@@ -797,6 +797,7 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
     s->p.start_cap = p.startCap; s->p.end_cap = p.endCap; s->p.dash_cap = p.dashCap; s->p.join = p.lineJoin;
     s->p.miter_limit = p.miterLimit; s->p.dash_style = p.dashStyle; s->p.dash_offset = p.dashOffset; s->p.transform_type = p.transformType;
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM && dashes) s->p.dashes.assign(dashes, dashes + n);
+    s->publish();
     *out = s;
     return S_OK;
 }
@@ -859,20 +860,23 @@ void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sin
 namespace {
 
 /* the ID2D1Geometry methods, shared by every geometry class */
-template <class D, class I> struct Geom : tt::Com<D, I> {
+template <class D, class I> struct Geom : Com<D, I> {
     GeometryImpl core;
     explicit Geom(Factory *f)
     {
         core.self = this; core.factory = f; factory_addref(f);
         core.id = __atomic_fetch_add(&next_geometry_id, 1, __ATOMIC_RELAXED);
     }
-    ~Geom() { factory_release(core.factory); }
+    void publish() { live_reg_obj(static_cast<ID2D1Geometry *>(this), &core, static_cast<D *>(this), ObjKind::Geometry); }
+    void unpublish() { live_unreg(static_cast<ID2D1Geometry *>(this)); }
+    ~Geom() { unpublish(); factory_release(core.factory); }
     HRESULT geo_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
     {
-        if (out && iid == IID_TT_D2D1Geometry) { this->AddRef(); *out = &core; return S_OK; }
         if (!out) return E_POINTER;
-        if (iid == IID_ID2D1Resource || iid == IID_ID2D1Geometry) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
-        return this->qi(iid, out, extra);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_ID2D1Resource || *piid == IID_ID2D1Geometry) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
+        return this->qi(*piid, out, extra);
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
     HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
@@ -1320,10 +1324,10 @@ HRESULT WINAPI Sink::Close()
 }
 }
 
-HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out) { *out = new RectGeometry(f, r); return S_OK; }
-HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out) { *out = new RoundedRectGeometry(f, r); return S_OK; }
-HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out) { *out = new EllipseGeometry(f, e); return S_OK; }
-HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out) { *out = new PathGeometry(f); return S_OK; }
+HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out) { auto *g = new RectGeometry(f, r); g->publish(); *out = g; return S_OK; }
+HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out) { auto *g = new RoundedRectGeometry(f, r); g->publish(); *out = g; return S_OK; }
+HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out) { auto *g = new EllipseGeometry(f, e); g->publish(); *out = g; return S_OK; }
+HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out) { auto *g = new PathGeometry(f); g->publish(); *out = g; return S_OK; }
 HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out)
 {
     *out = nullptr;
@@ -1338,6 +1342,7 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
         g[i]->AddRef();
         grp->src.push_back(g[i]);
     }
+    grp->publish();
     *out = grp;
     return S_OK;
 }
@@ -1355,6 +1360,7 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
         x->synced = 1;
     }
     geometry_release(gi);
+    x->publish();
     *out = x;
     return S_OK;
 }

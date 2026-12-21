@@ -13,18 +13,19 @@ namespace d2d {
 TT_GUID(IID_ID2D1Resource, 0x2cd90691, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
 TT_GUID(IID_ID2D1TessellationSink, 0x2cd906c1, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
 TT_GUID(IID_ID2D1Mesh, 0x2cd906c2, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
-TT_GUID(IID_TT_D2D1Mesh, 0x7a17a2e0, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);   /* Titania's own: answered with the Mesh */
 
 namespace {
 constexpr size_t MAX_TRIANGLES = 1u << 26;   /* 1.5 GB */
 
-struct Mesh final : tt::Com<Mesh, ID2D1Mesh> {
+struct Mesh final : Com<Mesh, ID2D1Mesh> {
     Factory *factory;
     D2D1_TRIANGLE *triangles = nullptr;     /* malloc: a failure is an error code, not the end of the process; never change once closed */
     size_t count = 0, capacity = 0;
     enum { NEW, OPEN, CLOSED, BROKEN } state = NEW;   /* BROKEN: Close failed, or the sink was released without it */
     explicit Mesh(Factory *f) : factory(f) { factory_addref(f); }
-    ~Mesh() { free(triangles); factory_release(factory); }
+    void publish() { live_reg_obj(static_cast<ID2D1Mesh *>(this), this, this, ObjKind::Mesh); }
+    void unpublish() { live_unreg(static_cast<ID2D1Mesh *>(this)); }
+    ~Mesh() { unpublish(); free(triangles); factory_release(factory); }
     void drop() { free(triangles); triangles = nullptr; count = capacity = 0; }
     bool add(const D2D1_TRIANGLE *t, UINT32 n)
     {
@@ -47,7 +48,6 @@ struct Mesh final : tt::Com<Mesh, ID2D1Mesh> {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_D2D1Mesh) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource, &IID_ID2D1Mesh });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
@@ -95,14 +95,17 @@ HRESULT WINAPI Mesh::Open(ID2D1TessellationSink **out)
 HRESULT create_mesh(Factory *f, tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    *out = new Mesh(f);
+    auto *m = new Mesh(f);
+    m->publish();
+    *out = m;
     return S_OK;
 }
 
 HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out)
 {
-    Mesh *m = nullptr;
-    if (!safe_com_vtable(mesh) || FAILED(mesh->QueryInterface(IID_TT_D2D1Mesh, (void **)&m)) || !m) return E_INVALIDARG;
+    auto p = live_pin<Mesh>(mesh, ObjKind::Mesh);
+    if (!p) return E_INVALIDARG;
+    Mesh *m = p.detach();
     out.keep = tt::ComPtr<tt::IUnknown>(m);
     out.t = m->triangles;
     out.n = m->count;

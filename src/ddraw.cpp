@@ -907,12 +907,90 @@ struct Surface {
     std::vector<Surface *> parents;         /* surfaces it is explicitly attached to (a z-buffer may have several) */
     Tex1Iface tex1;                         /* IDirect3DTexture/2 for d7vk (references count on the surface) */
     Tex2Iface tex2;
+    ~Surface();
 };
-void *g_surf_vptr, *g_tex1_vptr, *g_tex2_vptr;
-Surface *to_surface(void *p)
+
+/* Direct live-instance registries + CAS try_addref() owning pins (no raw vptr checks). */
+static pthread_mutex_t g_dd_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, Surface *> &live_surfs()
 {
-    if (!p || !g_surf_vptr || !tt_mem_readable(p, sizeof(SurfIface)) || *(void **)p != g_surf_vptr) return nullptr;
-    return ((SurfIface *)p)->s;
+    static auto *m = new std::unordered_map<const void *, Surface *>();
+    return *m;
+}
+static std::unordered_map<const void *, Surface *> &live_texs()
+{
+    static auto *m = new std::unordered_map<const void *, Surface *>();
+    return *m;
+}
+static std::unordered_set<const void *> &live_pals()
+{
+    static auto *s = new std::unordered_set<const void *>();
+    return *s;
+}
+static std::unordered_set<const void *> &live_clips()
+{
+    static auto *s = new std::unordered_set<const void *>();
+    return *s;
+}
+ULONG surf_release(Surface *s);
+static bool surf_try_addref(Surface *s)
+{
+    Surface *r = __atomic_load_n(&s->root, __ATOMIC_ACQUIRE);
+    LONG c = __atomic_load_n(&r->refs, __ATOMIC_ACQUIRE);
+    while (c > 0) {
+        if (__atomic_compare_exchange_n(&r->refs, &c, c + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+    return false;
+}
+struct SurfPin {
+    Surface *p = nullptr;
+    SurfPin() = default;
+    explicit SurfPin(Surface *s) : p(s) {}
+    SurfPin(const SurfPin &) = delete;
+    SurfPin &operator=(const SurfPin &) = delete;
+    SurfPin(SurfPin &&o) noexcept : p(o.p) { o.p = nullptr; }
+    SurfPin &operator=(SurfPin &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    ~SurfPin() { reset(); }
+    void reset() { if (p) { Surface *q = p; p = nullptr; surf_release(q); } }
+    Surface *get() const { return p; }
+    Surface *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+static void surface_reg(Surface *s)
+{
+    tt::ScopedLock l(g_dd_live_lock);
+    auto &sm = live_surfs();
+    for (int i = 0; i < 5; i++) sm[static_cast<const ISurf *>(&s->ifs[i])] = s;
+    sm[static_cast<const ISurf *>(&s->ex_inner_ifs[0])] = s;
+    sm[static_cast<const ISurf *>(&s->ex_inner_ifs[1])] = s;
+    auto &tm = live_texs();
+    tm[static_cast<const ITex1 *>(&s->tex1)] = s;
+    tm[static_cast<const ITex2 *>(&s->tex2)] = s;
+}
+static void surface_unreg(Surface *s)
+{
+    tt::ScopedLock l(g_dd_live_lock);
+    auto &sm = live_surfs();
+    for (int i = 0; i < 5; i++) sm.erase(static_cast<const ISurf *>(&s->ifs[i]));
+    sm.erase(static_cast<const ISurf *>(&s->ex_inner_ifs[0]));
+    sm.erase(static_cast<const ISurf *>(&s->ex_inner_ifs[1]));
+    auto &tm = live_texs();
+    tm.erase(static_cast<const ITex1 *>(&s->tex1));
+    tm.erase(static_cast<const ITex2 *>(&s->tex2));
+}
+Surface::~Surface()
+{
+    surface_unreg(this);
+}
+SurfPin to_surface(void *p)
+{
+    if (!p) return {};
+    tt::ScopedLock l(g_dd_live_lock);
+    auto &m = live_surfs();
+    auto it = m.find(p);
+    if (it == m.end() || !surf_try_addref(it->second)) return {};
+    return SurfPin(it->second);
 }
 void *surf_iface(Surface *s, int ver) { return static_cast<ISurf *>(&s->ifs[ver_index(ver)]); }
 
@@ -933,6 +1011,19 @@ struct Palette final : public IPal {
     int count = 0;
     PALETTEENTRY e[256] = {};
     unsigned version = next_pal_version();
+    Palette() = default;
+    void publish() { tt::ScopedLock l(g_dd_live_lock); live_pals().insert(static_cast<const IPal *>(this)); }
+    void unpublish() { tt::ScopedLock l(g_dd_live_lock); live_pals().erase(static_cast<const IPal *>(this)); }
+    ~Palette() { unpublish(); }
+    bool try_addref()
+    {
+        LONG c = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (c > 0) {
+            if (__atomic_compare_exchange_n(&refs, &c, c + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override;
@@ -941,17 +1032,50 @@ struct Palette final : public IPal {
     HRESULT WINAPI Initialize(void *, DWORD, PALETTEENTRY *) override { return DDERR_ALREADYINITIALIZED; }
     HRESULT WINAPI SetEntries(DWORD flags, DWORD base, DWORD n, PALETTEENTRY *e) override;
 };
-void *g_pal_vptr;
-Palette *to_palette(void *p) { return p && g_pal_vptr && tt_mem_readable(p, sizeof(Palette)) && *(void **)p == g_pal_vptr ? (Palette *)p : nullptr; }
+struct PalPin {
+    Palette *p = nullptr;
+    PalPin() = default;
+    explicit PalPin(Palette *x) : p(x) {}
+    PalPin(const PalPin &) = delete;
+    PalPin &operator=(const PalPin &) = delete;
+    PalPin(PalPin &&o) noexcept : p(o.p) { o.p = nullptr; }
+    PalPin &operator=(PalPin &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    ~PalPin() { reset(); }
+    void reset() { if (p) { Palette *q = p; p = nullptr; q->Release(); } }
+    Palette *detach() { Palette *r = p; p = nullptr; return r; }
+    Palette *get() const { return p; }
+    Palette *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+PalPin to_palette(void *p)
+{
+    if (!p) return {};
+    tt::ScopedLock l(g_dd_live_lock);
+    if (!live_pals().count(p)) return {};
+    Palette *pal = static_cast<Palette *>(static_cast<IPal *>(p));
+    return pal->try_addref() ? PalPin(pal) : PalPin{};
+}
 
 struct Clipper final : public IClip {
     LONG refs = 1;
-    uint32_t magic = 0x434C4950u;
+    void *orig_vptr = nullptr;
     HWND hwnd = nullptr;
     bool initialized = true;
     std::vector<RECT> rects;
     bool has_list = false;
-    ~Clipper() { __atomic_store_n(&magic, 0u, __ATOMIC_RELEASE); }
+    Clipper() = default;
+    void publish() { tt::ScopedLock l(g_dd_live_lock); live_clips().insert(static_cast<const IClip *>(this)); }
+    void unpublish() { tt::ScopedLock l(g_dd_live_lock); live_clips().erase(static_cast<const IClip *>(this)); }
+    ~Clipper() { unpublish(); }
+    bool try_addref()
+    {
+        LONG c = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (c > 0) {
+            if (__atomic_compare_exchange_n(&refs, &c, c + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -964,13 +1088,35 @@ struct Clipper final : public IClip {
     /* the clip rectangles in screen coordinates (hwnd: its client area); false: no list at all */
     bool clip_rects(std::vector<RECT> &out) const;
 };
-void *g_clip_vptr;
+struct ClipPin {
+    Clipper *p = nullptr;
+    ClipPin() = default;
+    explicit ClipPin(Clipper *x) : p(x) {}
+    ClipPin(const ClipPin &) = delete;
+    ClipPin &operator=(const ClipPin &) = delete;
+    ClipPin(ClipPin &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ClipPin &operator=(ClipPin &&o) noexcept { if (this != &o) { reset(); p = o.p; o.p = nullptr; } return *this; }
+    ~ClipPin() { reset(); }
+    void reset() { if (p) { Clipper *q = p; p = nullptr; q->Release(); } }
+    Clipper *detach() { Clipper *r = p; p = nullptr; return r; }
+    Clipper *get() const { return p; }
+    Clipper *operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
 bool clipper_valid(const Clipper *c)
 {
-    return c && g_clip_vptr && tt_mem_readable(c, sizeof(Clipper)) && *(void *const *)c == g_clip_vptr &&
-           __atomic_load_n(&c->magic, __ATOMIC_ACQUIRE) == 0x434C4950u;
+    if (!c) return false;
+    tt::ScopedLock l(g_dd_live_lock);
+    return live_clips().count(static_cast<const IClip *>(c)) != 0;
 }
-Clipper *to_clipper(void *p) { return clipper_valid((const Clipper *)p) ? (Clipper *)p : nullptr; }
+ClipPin to_clipper(void *p)
+{
+    if (!p) return {};
+    tt::ScopedLock l(g_dd_live_lock);
+    if (!live_clips().count(p)) return {};
+    Clipper *cl = static_cast<Clipper *>(static_cast<IClip *>(p));
+    return cl->try_addref() ? ClipPin(cl) : ClipPin{};
+}
 
 template <class B> class DDImpl : public B {
 public:
@@ -2117,6 +2263,7 @@ void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_ch
                       std::vector<Palette *> *out_pals = nullptr,
                       std::vector<tt::IUnknown *> *out_unks = nullptr)
 {
+    surface_unreg(s);
     DirectDraw *d = s->dd;
     std::vector<std::pair<Surface *, int>> explicit_children;
     for (size_t i = 0; i < s->attached.size(); i++)
@@ -2188,7 +2335,6 @@ Surface *surface_new(DirectDraw *d, int ver)
     s->ex_inner_ifs[1].s = s; s->ex_inner_ifs[1].ver = 4; patch_rw_vtbl(&s->ex_inner_ifs[1], 49);
     s->tex1.s = s; s->tex2.s = s;
     patch_rw_vtbl(&s->tex1, 8); patch_rw_vtbl(&s->tex2, 6);
-    if (!g_surf_vptr) { g_surf_vptr = *(void **)&s->ifs[0]; g_tex1_vptr = *(void **)&s->tex1; g_tex2_vptr = *(void **)&s->tex2; }
     s->dd = d; s->root = s; s->creator_ver = ver;
     s->iface_refs[ver_index(ver < 4 ? 1 : ver)] = 1;
     dd_internal_addref(d);
@@ -2424,7 +2570,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         }
     }
     Surface *root = made[0];
-    for (size_t i = 1; i < made.size(); i++) made[i]->root = root;
+    for (size_t i = 1; i < made.size(); i++) __atomic_store_n(&made[i]->root, root, __ATOMIC_RELEASE);
     if (flip) {
         root->chain = made;
         DWORD n = (DWORD)made.size();
@@ -2454,6 +2600,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     }
     if (primary) { d->primary = root; d->gdi_surface = root; }
     if (ver == 4 || ver == 7) { root->dd_ref_ver = ver; dd_iface_addref(d, ver); }
+    for (Surface *m : made) surface_reg(m);
     *out = surf_iface(root, ver < 4 ? 1 : ver);
     return DD_OK;
 }
@@ -2741,8 +2888,9 @@ static void collect_manual_flip_chain(Surface *front, std::vector<Surface *> &ch
 }
 HRESULT SurfIface::AddAttachedSurface(void *p)
 {
+    auto ap = to_surface(p);
     Guard g;
-    Surface *a = to_surface(p);
+    Surface *a = ap.get();
     if (!a || a == s) return DDERR_INVALIDPARAMS;
     /* attached through this interface version already: SURFACEALREADYATTACHED; through another one: CANNOTATTACH */
     for (size_t i = 0; i < s->attached.size(); i++)
@@ -2810,11 +2958,12 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
 {
     Surface *rel = nullptr;
     HRESULT hr = DDERR_SURFACENOTATTACHED;
+    auto ap = p ? to_surface(p) : SurfPin{};
     {
         Guard g;
         if (flags) return DDERR_INVALIDPARAMS;
         if (!p) return DDERR_CANNOTDETACHSURFACE;   /* NULL detaches nothing (Wine's answer, the testable reference) */
-        Surface *a = to_surface(p);
+        Surface *a = ap.get();
         if (!a) return DDERR_INVALIDPARAMS;   /* bug: an invalid pointer was taken for NULL and detached the first surface */
         for (size_t i = 0; i < s->attached.size(); i++) {
             if (s->attached[i] != a) continue;
@@ -2938,11 +3087,11 @@ HRESULT SurfIface::Blt(RECT *dr, void *srcp, RECT *sr, DWORD flags, DDBLTFX *fx)
 {
     PresentJob pj;
     HRESULT hr;
+    auto sp = srcp ? to_surface(srcp) : SurfPin{};
+    if (srcp && !sp) return DDERR_INVALIDPARAMS;
     {
         Guard g;
-        Surface *src = srcp ? to_surface(srcp) : nullptr;
-        if (srcp && !src) return DDERR_INVALIDPARAMS;
-        hr = do_blt(s, dr, src, sr, flags, fx, ver, &pj);
+        hr = do_blt(s, dr, sp.get(), sr, flags, fx, ver, &pj);
     }
     pj.run();
     return hr;
@@ -2951,10 +3100,11 @@ HRESULT SurfIface::BltFast(DWORD x, DWORD y, void *srcp, RECT *psr, DWORD flags)
 {
     PresentJob pj;
     HRESULT hr;
+    auto sp = to_surface(srcp);
+    if (!sp) return DDERR_INVALIDPARAMS;
     {
         Guard g;
-        Surface *src = to_surface(srcp);
-        if (!src) return DDERR_INVALIDPARAMS;
+        Surface *src = sp.get();
         if (flags & ~(DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY | DDBLTFAST_WAIT | DDBLTFAST_DONOTWAIT)) return DDERR_INVALIDPARAMS;
         if ((flags & (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) == (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) return DDERR_INVALIDPARAMS;
         if (s->clip) return DDERR_BLTFASTCANTCLIP;
@@ -2976,6 +3126,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
 {
     int64_t wait_from = 0;
     int intervals = 0;
+    auto tp = target ? to_surface(target) : SurfPin{};
     {
         Guard g;
         Surface *r = s->root;
@@ -2999,7 +3150,7 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
         bool primary = is_primary_chain(s);
         if (primary && !(s->dd->coop & DDSCL_EXCLUSIVE)) return DDERR_NOEXCLUSIVEMODE;
         if (target) {
-            Surface *t = to_surface(target);
+            Surface *t = tp.get();
             if (!t) return DDERR_INVALIDPARAMS;
             if (t == s || std::find(ch.begin(), ch.end(), t) == ch.end()) return DDERR_NOTFLIPPABLE;
             std::swap(s->st, t->st);
@@ -3096,12 +3247,15 @@ HRESULT SurfIface::GetClipper(void **out)
 }
 HRESULT SurfIface::SetClipper(void *p)
 {
-    Guard g;
-    Clipper *c = p ? to_clipper(p) : nullptr;
+    ClipPin c = p ? to_clipper(p) : ClipPin{};
     if (p && !c) return DDERR_INVALIDPARAMS;
-    if (c) c->AddRef();
-    if (s->clip) s->clip->Release();
-    s->clip = c;
+    Clipper *old = nullptr;
+    {
+        Guard g;
+        old = s->clip;
+        s->clip = c.detach();
+    }
+    if (old) old->Release();
     return DD_OK;
 }
 HRESULT SurfIface::GetColorKey(DWORD flags, DDCOLORKEY *key)
@@ -3198,19 +3352,18 @@ HRESULT SurfIface::GetPalette(void **out)
 }
 HRESULT SurfIface::SetPalette(void *pp)
 {
+    PalPin p = pp ? to_palette(pp) : PalPin{};
+    if (pp && !p) return DDERR_INVALIDPARAMS;
     Palette *old_pal = nullptr;
     PresentJob pj;
     {
         Guard g;
-        Palette *p = pp ? to_palette(pp) : nullptr;
-        if (pp && !p) return DDERR_INVALIDPARAMS;
         if (ver == 7 && (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;   /* DD7: top level only */
         if (s->lost) return DDERR_SURFACELOST;
         if (p && (p->flags & DDPCAPS_ALPHA) && !(s->desc.caps.dwCaps & DDSCAPS_TEXTURE)) return DDERR_INVALIDSURFACETYPE;
         if (p && s->fmt.kind != K_PAL8 && s->fmt.kind != K_PAL4) return DDERR_INVALIDPIXELFORMAT;
-        if (p) p->AddRef();
         old_pal = s->pal;
-        s->pal = p;
+        s->pal = p.detach();
         s->uniq++;
         s->st->pal_applied = 0;
         if (is_primary_chain(s)) { for (Surface *c : s->root->chain) c->st->pal_applied = 0; front_of(s)->st->pal_applied = 0; pj = primary_damage(front_of(s), full_rect(s)); }
@@ -3609,11 +3762,14 @@ HRESULT texture_load(Surface *dst, Surface *src)
     if (src->desc.dwFlags & DDSD_CKSRCBLT) { dst->desc.dwFlags |= DDSD_CKSRCBLT; dst->desc.ckSrcBlt = src->desc.ckSrcBlt; }
     return DD_OK;
 }
-Surface *tex_surface(void *p)
+SurfPin tex_surface(void *p)
 {
-    if (p && g_tex1_vptr && *(void **)p == g_tex1_vptr) return ((Tex1Iface *)p)->s;
-    if (p && g_tex2_vptr && *(void **)p == g_tex2_vptr) return ((Tex2Iface *)p)->s;
-    return nullptr;
+    if (!p) return {};
+    tt::ScopedLock l(g_dd_live_lock);
+    auto &m = live_texs();
+    auto it = m.find(p);
+    if (it == m.end() || !surf_try_addref(it->second)) return {};
+    return SurfPin(it->second);
 }
 static int surf_tex_ref_ver(Surface *s)
 {
@@ -3623,11 +3779,11 @@ static int surf_tex_ref_ver(Surface *s)
 HRESULT Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].QueryInterface(iid, out); }
 ULONG Tex1Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex1Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
-HRESULT Tex1Iface::Load(void *src) { Guard g; return texture_load(s, tex_surface(src)); }
+HRESULT Tex1Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
 HRESULT Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].QueryInterface(iid, out); }
 ULONG Tex2Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex2Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
-HRESULT Tex2Iface::Load(void *src) { Guard g; return texture_load(s, tex_surface(src)); }
+HRESULT Tex2Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
 
 /* the device IDirect3D7::CreateDevice gives: its own reference count, holding the DirectDraw object and the target */
 class Device7 final : public IDev7 {
@@ -3671,10 +3827,10 @@ public:
     HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) override
     {
         if (flags) return DDERR_INVALIDPARAMS;   /* cube map faces: no cube maps here */
-        Guard g;
-        Surface *ds = to_surface(dst), *ss = to_surface(src);
+        auto ds = to_surface(dst), ss = to_surface(src);
         if ((dst && !ds) || (src && !ss)) return DDERR_INVALIDPARAMS;
-        return device_load(ds, dst_point, ss, src_rect);
+        Guard g;
+        return device_load(ds.get(), dst_point, ss.get(), src_rect);
     }
 };
 
@@ -3842,8 +3998,9 @@ HRESULT D3D7Iface::CreateDevice(const GUID &clsid, void *surface, void **out)
     *out = nullptr;
     if (clsid != IID_IDirect3DHALDevice && clsid != IID_IDirect3DTnLHalDevice && clsid != IID_IDirect3DRGBDevice &&
         clsid != IID_IDirect3DRefDevice && clsid != IID_IDirect3DMMXDevice) return DDERR_INVALIDPARAMS;
+    auto tp = to_surface(surface);
     Guard g;
-    Surface *t = to_surface(surface);
+    Surface *t = tp.get();
     if (!t || t->dd != d) return DDERR_INVALIDPARAMS;
     if (!(t->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
     if (t->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
@@ -3864,6 +4021,7 @@ ULONG Palette::Release()
 {
     LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     if (!r) {
+        unpublish();
         DirectDraw *d = dd;
         int rv = dd_ref_ver;
         delete this;
@@ -3932,14 +4090,32 @@ HRESULT Clipper::QueryInterface(const GUID &iid, void **out)
 }
 ULONG Clipper::AddRef()
 {
-    const void *self = this;
-    if (!tt_mem_readable(self, sizeof(Clipper)) || __atomic_load_n(&magic, __ATOMIC_ACQUIRE) != 0x434C4950u) return 0;
-    return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    tt::ScopedLock l(g_dd_live_lock);
+    if (!live_clips().count(static_cast<const IClip *>(this))) return 0;
+    LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+    while (r > 0) {
+        if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (ULONG)(r + 1);
+    }
+    return 0;
 }
 ULONG Clipper::Release()
 {
-    if (!clipper_valid(this)) return 0;
-    LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    LONG r = 0;
+    {
+        tt::ScopedLock l(g_dd_live_lock);
+        auto &clips = live_clips();
+        if (!clips.count(static_cast<const IClip *>(this)) || *(void *const *)this != orig_vptr) return 0;
+        r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                r -= 1;
+                if (!r) clips.erase(static_cast<const IClip *>(this));
+                break;
+            }
+        }
+        if (r < 0) return 0;
+    }
     if (!r) delete this;
     return (ULONG)r;
 }
@@ -4055,7 +4231,7 @@ Clipper *clipper_new()
     Clipper *c = new (std::nothrow) Clipper();
     if (!c) return nullptr;
     patch_rw_vtbl(c, 9);
-    if (!g_clip_vptr) g_clip_vptr = *(void **)c;
+    c->orig_vptr = *(void **)c;
     return c;
 }
 
@@ -4104,6 +4280,7 @@ template <class B> HRESULT DDImpl<B>::CreateClipper(DWORD flags, void **out, voi
     if (flags) return DDERR_INVALIDPARAMS;
     Clipper *c = clipper_new();
     if (!c) return DDERR_OUTOFMEMORY;
+    c->publish();
     *out = static_cast<IClip *>(c);
     return DD_OK;
 }
@@ -4122,7 +4299,6 @@ template <class B> HRESULT DDImpl<B>::CreatePalette(DWORD flags, PALETTEENTRY *e
     if (flags & ~(size | DDPCAPS_8BITENTRIES | DDPCAPS_INITIALIZE | DDPCAPS_PRIMARYSURFACE | DDPCAPS_ALLOW256 | DDPCAPS_VSYNC | DDPCAPS_ALPHA)) return DDERR_INVALIDPARAMS;
     Palette *p = new Palette();
     patch_rw_vtbl(p, 7);
-    if (!g_pal_vptr) g_pal_vptr = *(void **)p;
     p->dd = d; dd_internal_addref(d);
     if (ver == 4 || ver == 7) { p->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     p->flags = flags;
@@ -4133,6 +4309,7 @@ template <class B> HRESULT DDImpl<B>::CreatePalette(DWORD flags, PALETTEENTRY *e
         p->e[0] = { 0, 0, 0, 0 };
         p->e[255] = { 255, 255, 255, 0 };
     }
+    p->publish();
     *out = static_cast<IPal *>(p);
     return DD_OK;
 }
@@ -4145,14 +4322,16 @@ template <class B> HRESULT DDImpl<B>::DuplicateSurface(void *sp, void **out)
 {
     if (!out) return DDERR_INVALIDPARAMS;
     *out = nullptr;
+    auto pin = to_surface(sp);
     Guard g;
-    Surface *s = to_surface(sp);
+    Surface *s = pin.get();
     if (!s || s->dd != d) return DDERR_INVALIDPARAMS;
     if ((s->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX)) || s->client_mem) return DDERR_CANTDUPLICATE;
     Surface *n = surface_new(d, ver);
     if (ver == 4 || ver == 7) { n->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     n->desc = s->desc; n->fmt = s->fmt; n->st = s->st; s->st->refs++;
     n->desc.dwFlags &= ~(DDSD_CKSRCBLT | DDSD_CKDESTBLT);
+    surface_reg(n);
     *out = surf_iface(n, ver < 4 ? 1 : ver);
     return DD_OK;
 }
@@ -4232,7 +4411,7 @@ template <class B> HRESULT DDImpl<B>::EnumSurfaces(DWORD flags, DDSD2 *filter, v
             if (hr < 0 || !surf) continue;
             DDSD2 o = {};
             o.dwSize = ver >= 4 ? SD2_SIZE : SD1_SIZE;
-            { Guard g; desc_out(to_surface(surf), &o); }
+            if (auto sp = to_surface(surf)) { Guard g; desc_out(sp.get(), &o); }
             ((tt::IUnknown *)surf)->Release();
             if (!cb(nullptr, &o, ctx)) break;
         }
@@ -4763,6 +4942,7 @@ HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
     w32_load();
     Clipper *c = clipper_new();
     if (!c) return DDERR_OUTOFMEMORY;
+    c->publish();
     *out = static_cast<IClip *>(c);
     return DD_OK;
 }
@@ -4819,6 +4999,7 @@ public:
             Clipper *c = clipper_new();
             if (!c) return E_OUTOFMEMORY;
             c->initialized = false;
+            c->publish();
             HRESULT hr = c->QueryInterface(iid, out);
             c->Release();
             return hr;
@@ -4951,10 +5132,11 @@ static HRESULT WINAPI tt_DDInternalLock(void *lpSurfLcl, void **lpBits)
         *lpBits = nullptr;
     }
     void *bits = nullptr;
+    auto sp = to_surface(lpSurfLcl);
+    if (!sp) return DDERR_INVALIDPARAMS;
     {
         Guard g;
-        Surface *s = to_surface(lpSurfLcl);
-        if (!s) return DDERR_INVALIDPARAMS;
+        Surface *s = sp.get();
         if (s->lost) return DDERR_SURFACELOST;
         if (s->locked) return DDERR_SURFACEBUSY;
         s->locked = true;
@@ -4967,9 +5149,10 @@ static HRESULT WINAPI tt_DDInternalLock(void *lpSurfLcl, void **lpBits)
 static HRESULT WINAPI tt_DDInternalUnlock(void *lpSurfLcl)
 {
     if (!lpSurfLcl) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpSurfLcl);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpSurfLcl);
-    if (!s) return DDERR_INVALIDPARAMS;
+    Surface *s = sp.get();
     if (!s->locked) return DDERR_NOTLOCKED;
     s->locked = false;
     s->uniq++;
@@ -5094,10 +5277,12 @@ static HRESULT WINAPI tt_Direct3DCreateDevice(const GUID *rclsid, void *lpD3D, v
         clsid != IID_IDirect3DRefDevice && clsid != IID_IDirect3DMMXDevice)
         return DDERR_INVALIDPARAMS;
     void *out_dev = nullptr;
+    auto tp = to_surface(lpDDS);
+    if (!tp) return DDERR_INVALIDPARAMS;
     {
         Guard g;
-        Surface *t = to_surface(lpDDS);
-        if (!t || !t->dd) return DDERR_INVALIDPARAMS;
+        Surface *t = tp.get();
+        if (!t->dd) return DDERR_INVALIDPARAMS;
         if (!(t->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
         if (t->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
         Device7 *dev = new (std::nothrow) Device7(t->dd, t);
@@ -5116,10 +5301,11 @@ static HRESULT WINAPI tt_Direct3DCreateTexture(void *lpD3D, void *lpDDS, void **
     if (!lplpD3DTexture || !tt_mem_writable(lplpD3DTexture, sizeof(void *))) return DDERR_INVALIDPARAMS;
     *lplpD3DTexture = nullptr;
     void *out_tex = nullptr;
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     {
         Guard g;
-        Surface *s = to_surface(lpDDS);
-        if (!s) return DDERR_INVALIDPARAMS;
+        Surface *s = sp.get();
         s->tex1.AddRef();
         out_tex = static_cast<tt_ddraw_com::ITex1 *>(&s->tex1);
     }
@@ -5159,10 +5345,10 @@ static HRESULT WINAPI tt_Direct3D_HALCleanUp(void *pHalCallbacks, DWORD dwPid)
 static HRESULT WINAPI tt_FlushD3DDevices(void *lpDDS)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->uniq++;
+    sp->uniq++;
     return DD_OK;
 }
 
@@ -5175,15 +5361,13 @@ static HRESULT WINAPI tt_PaletteAssociateNotify(void *lpPal, DWORD dwPaletteHand
 {
     (void)dwPaletteHandle; (void)dwFlags;
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
+    auto pp = lpPal ? to_palette(lpPal) : PalPin{};
+    if (lpPal && !pp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    if (lpPal) {
-        Palette *p = to_palette(lpPal);
-        if (!p) return DDERR_INVALIDPARAMS;
-        p->version = next_pal_version();
-    }
-    s->uniq++;
+    if (pp) pp->version = next_pal_version();
+    sp->uniq++;
     return DD_OK;
 }
 
@@ -5198,66 +5382,66 @@ static HRESULT WINAPI tt_PaletteUpdateNotify(void *lpPal, DWORD dwPaletteHandle,
         if (!lpEntries || !tt_mem_readable(lpEntries, bytes)) return DDERR_INVALIDPARAMS;
         memcpy(tmp, lpEntries, bytes);
     }
+    auto pp = to_palette(lpPal);
+    if (!pp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Palette *p = to_palette(lpPal);
-    if (!p) return DDERR_INVALIDPARAMS;
-    if (dwCount) memcpy(&p->e[dwStart], tmp, (size_t)dwCount * sizeof(tt_ddraw_com::PALETTEENTRY));
-    p->version = next_pal_version();
+    if (dwCount) memcpy(&pp->e[dwStart], tmp, (size_t)dwCount * sizeof(tt_ddraw_com::PALETTEENTRY));
+    pp->version = next_pal_version();
     return DD_OK;
 }
 
 static HRESULT WINAPI tt_SurfaceFlipNotify(void *lpDDS)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->uniq++;
-    for (Surface *c : s->root->chain) c->uniq++;
+    sp->uniq++;
+    for (Surface *c : sp->root->chain) c->uniq++;
     return DD_OK;
 }
 
 static HRESULT WINAPI tt_d3dim700_CreateTexture(void *lpDDS)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->uniq++;
+    sp->uniq++;
     return DD_OK;
 }
 
 static HRESULT WINAPI tt_d3dim700_DestroyTexture(void *lpDDS)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->priority = 0;
-    s->lod = 0;
-    s->uniq++;
+    sp->priority = 0;
+    sp->lod = 0;
+    sp->uniq++;
     return DD_OK;
 }
 
 static HRESULT WINAPI tt_D3DTextureUpdate(void *lpDDS)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->uniq++;
+    sp->uniq++;
     return DD_OK;
 }
 
 static HRESULT WINAPI tt_D3DBreakVBLock(void *lpDDS)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    if (s->locked) {
-        s->locked = false;
-        s->uniq++;
+    if (sp->locked) {
+        sp->locked = false;
+        sp->uniq++;
     }
     return DD_OK;
 }
@@ -5266,12 +5450,12 @@ static HRESULT WINAPI tt_d3dim700_GetLOD(void *lpDDS, DWORD *lpdwLOD)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (!lpdwLOD || !tt_mem_writable(lpdwLOD, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     DWORD lod = 0;
     {
         Guard g;
-        Surface *s = to_surface(lpDDS);
-        if (!s) return DDERR_INVALIDPARAMS;
-        lod = s->lod;
+        lod = sp->lod;
     }
     *lpdwLOD = lod;
     return DD_OK;
@@ -5280,11 +5464,11 @@ static HRESULT WINAPI tt_d3dim700_GetLOD(void *lpDDS, DWORD *lpdwLOD)
 static HRESULT WINAPI tt_d3dim700_SetLOD(void *lpDDS, DWORD dwLOD)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->lod = dwLOD;
-    s->uniq++;
+    sp->lod = dwLOD;
+    sp->uniq++;
     return DD_OK;
 }
 
@@ -5292,12 +5476,12 @@ static HRESULT WINAPI tt_d3dim700_GetPriority(void *lpDDS, DWORD *lpdwPriority)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
     if (!lpdwPriority || !tt_mem_writable(lpdwPriority, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     DWORD prio = 0;
     {
         Guard g;
-        Surface *s = to_surface(lpDDS);
-        if (!s) return DDERR_INVALIDPARAMS;
-        prio = s->priority;
+        prio = sp->priority;
     }
     *lpdwPriority = prio;
     return DD_OK;
@@ -5306,11 +5490,11 @@ static HRESULT WINAPI tt_d3dim700_GetPriority(void *lpDDS, DWORD *lpdwPriority)
 static HRESULT WINAPI tt_d3dim700_SetPriority(void *lpDDS, DWORD dwPriority)
 {
     if (!lpDDS) { dd_raise_av(0, 0); return DDERR_INVALIDPARAMS; }
+    auto sp = to_surface(lpDDS);
+    if (!sp) return DDERR_INVALIDPARAMS;
     Guard g;
-    Surface *s = to_surface(lpDDS);
-    if (!s) return DDERR_INVALIDPARAMS;
-    s->priority = dwPriority;
-    s->uniq++;
+    sp->priority = dwPriority;
+    sp->uniq++;
     return DD_OK;
 }
 

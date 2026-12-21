@@ -25,7 +25,42 @@
  * (their ID2D1DeviceContext2..6 methods say E_NOTIMPL).
  */
 #include "d2d1_effect.h"
+#include "util/guest_probe.h"
+#include <unordered_map>
 namespace d2d {
+
+static pthread_mutex_t g_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, LiveEntry> &live_map()
+{
+    static auto *m = new std::unordered_map<const void *, LiveEntry>();
+    return *m;
+}
+void live_reg(const void *iface, LiveEntry e)
+{
+    tt::ScopedLock l(g_live_lock);
+    live_map()[iface] = e;
+}
+void live_unreg(const void *iface)
+{
+    tt::ScopedLock l(g_live_lock);
+    live_map().erase(iface);
+}
+bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
+{
+    tt::ScopedLock l(g_live_lock);
+    auto &m = live_map();
+    auto it = m.find(iface);
+    if (it == m.end() || it->second.kind != kind) return false;
+    if (!it->second.try_ref(it->second.ref_obj)) return false;
+    *out = it->second;
+    return true;
+}
+bool live_contains(const void *iface)
+{
+    if (!iface) return false;
+    tt::ScopedLock l(g_live_lock);
+    return live_map().count(iface) != 0;
+}
 
 /* ---- the factory ---- */
 void factory_addref(Factory *f) { f->AddRef(); }
@@ -371,6 +406,7 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
         if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) hr = d3d::create_rtv(d->dev, b->tex, &b->rtv);
         if (FAILED(hr)) { b->Release(); return hr; }
     }
+    b->publish();
     *out = b;
     return S_OK;
 }
@@ -393,6 +429,7 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
     if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) { hr = d3d::create_rtv(d->dev, tex, &b->rtv); b->options |= D2D1_BITMAP_OPTIONS_TARGET; }
     if (td.Usage == d3d::USAGE_STAGING && (td.CPUAccessFlags & d3d::CPU_READ)) b->options |= D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
     if (FAILED(hr)) { b->Release(); return hr; }
+    b->publish();
     *out = b;
     return S_OK;
 }
@@ -428,7 +465,7 @@ HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp
     D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
     D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
     FLock l(dev->factory);
-    Bitmap *s = bitmap_of(bmp);
+    auto s = bitmap_of(bmp);
     if (!s) return E_INVALIDARG;
     if (s->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (s->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
@@ -494,17 +531,44 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
     });
     g->gamma = gamma;
     g->extend = extend;
+    g->publish();
     *out = g;
     return S_OK;
 }
 
 /* ---- brushes ---- */
-BrushCore *brush_core(ID2D1Brush *b)
+thread_local void *t_qi_token = nullptr;
+thread_local void *t_qi_released = nullptr;
+bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out)
 {
-    BrushCore *c = nullptr;
-    if (!safe_com_vtable(b) || FAILED(b->QueryInterface(IID_TT_D2D1Brush, (void **)&c))) return nullptr;
-    c->self->Release();
-    return c;
+    if (live_pin_raw(u, kind, out)) return true;
+    /* Standard COM delegating-wrapper fallback via public IID + thread-local provenance token. */
+    if (!u || !tt_probe_com_iface(u, 3, true)) return false;
+    void *prev_tok = t_qi_token, *prev_rel = t_qi_released;
+    t_qi_token = nullptr;
+    t_qi_released = nullptr;
+    void *raw = nullptr;
+    HRESULT qhr;
+    { tt::AppCall ac; qhr = u->QueryInterface(public_iid, &raw); }
+    void *tok = t_qi_token, *rel = t_qi_released;
+    t_qi_token = prev_tok;
+    t_qi_released = prev_rel;
+    if (FAILED(qhr) || !raw) return false;
+    if (raw == tok) {
+        bool ok = live_pin_raw(raw, kind, out);
+        static_cast<tt::IUnknown *>(raw)->Release();
+        return ok;
+    }
+    /* Never Release() a rejected live host pointer (non-AddRef proxy) or a host pointer already released in QI. */
+    if (raw != rel && !live_contains(raw) && tt_probe_com_iface(raw, 3, true)) {
+        tt::AppCall ac;
+        static_cast<tt::IUnknown *>(raw)->Release();
+    }
+    return false;
+}
+Pin<BrushCore> brush_core(ID2D1Brush *b)
+{
+    return live_pin_or_qi<BrushCore>(b, IID_ID2D1Brush, ObjKind::Brush);
 }
 /* a brush of its own with the same properties (the application may change or release the original) */
 bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img) || is_custom_effect(img) || image_source_bitmap(img, nullptr, nullptr) == S_OK; }
@@ -512,11 +576,11 @@ ID2D1Brush *brush_clone(const BrushCore &c)
 {
     D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };
     switch (c.kind) {
-    case BR_SOLID: return new SolidBrush(c.factory, c.color, &p);
-    case BR_LINEAR: return new LinearBrush(c.factory, { c.p0, c.p1 }, &p, c.stops);
-    case BR_RADIAL: return new RadialBrush(c.factory, { c.p0, c.p1, c.rx, c.ry }, &p, c.stops);
-    case BR_IMAGE: return new ImageBrush(c.factory, c.img, { c.src, c.exx, c.exy, c.interp }, &p);
-    default: return new BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p);
+    case BR_SOLID: { auto *b = new SolidBrush(c.factory, c.color, &p); b->publish(); return b; }
+    case BR_LINEAR: { auto *b = new LinearBrush(c.factory, { c.p0, c.p1 }, &p, c.stops); b->publish(); return b; }
+    case BR_RADIAL: { auto *b = new RadialBrush(c.factory, { c.p0, c.p1, c.rx, c.ry }, &p, c.stops); b->publish(); return b; }
+    case BR_IMAGE: { auto *b = new ImageBrush(c.factory, c.img, { c.src, c.exx, c.exy, c.interp }, &p); b->publish(); return b; }
+    default: { auto *b = new BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p); b->publish(); return b; }
     }
 }
 /* ---- colour contexts ---- */
@@ -533,8 +597,11 @@ HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT
          * has there; what Windows takes for scRGB is not documented, so such a profile stays custom */
         if (!memcmp(p.data() + 52, "sRGB", 4)) space = D2D1_COLOR_SPACE_SRGB;
     } else if (space > D2D1_COLOR_SPACE_SCRGB) return E_INVALIDARG;   /* the others ignore the profile */
-    *out = new (std::nothrow) ColorContext(f, space, std::move(p));
-    return *out ? S_OK : E_OUTOFMEMORY;
+    auto *c = new (std::nothrow) ColorContext(f, space, std::move(p));
+    if (!c) return E_OUTOFMEMORY;
+    c->publish();
+    *out = c;
+    return S_OK;
 }
 /* ID2D1DeviceContext5: colour contexts without an ICC profile (GetProfileSize 0); drawing ignores them like the others */
 HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **out)
@@ -550,6 +617,7 @@ HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **o
     if (!c) return E_OUTOFMEMORY;
     c->type = D2D1_COLOR_CONTEXT_TYPE_DXGI;
     c->dxgi = space;
+    c->publish();
     *out = c;
     return S_OK;
 }
@@ -565,6 +633,7 @@ HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2
     if (!c) return E_OUTOFMEMORY;
     c->type = D2D1_COLOR_CONTEXT_TYPE_SIMPLE;
     c->simple = sp;
+    c->publish();
     *out = c;
     return S_OK;
 }
@@ -620,22 +689,19 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
 HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **b)
 {
     if (FAILED(hr) || !props || !props->colorContext) return hr;
-    ColorContext *c = nullptr;
     auto *bm = (Bitmap *)*b;
-    if (!safe_com_vtable(props->colorContext) || FAILED(props->colorContext->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c))) hr = E_INVALIDARG;
-    else if (c->factory != bm->dev->factory) { c->Release(); hr = D2DERR_WRONG_FACTORY; }
-    else { bm->color = c; return hr; }
+    auto c = live_pin<ColorContext>(props->colorContext, ObjKind::ColorContext);
+    if (!c) hr = E_INVALIDARG;
+    else if (c->factory != bm->dev->factory) hr = D2DERR_WRONG_FACTORY;
+    else { bm->color = c.detach(); return hr; }
     bm->Release();
     *b = nullptr;
     return hr;
 }
 /* ---- layers and drawing state blocks ---- */
-StateBlock *state_block_of(ID2D1DrawingStateBlock *b)
+Pin<StateBlock> state_block_of(ID2D1DrawingStateBlock *b)
 {
-    StateBlock *s = nullptr;
-    if (!safe_com_vtable(b) || FAILED(b->QueryInterface(IID_TT_D2D1StateBlock, (void **)&s))) return nullptr;
-    s->Release();
-    return s;
+    return live_pin<StateBlock>(b, ObjKind::StateBlock);
 }
 HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIPTION *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock **out)
 {
@@ -645,6 +711,7 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIP
     if (!s) return E_OUTOFMEMORY;
     s->SetDescription(d);
     s->SetTextRenderingParams(p);
+    s->publish();
     *out = s;
     return S_OK;
 }
@@ -656,12 +723,13 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRI
     if (!s) return E_OUTOFMEMORY;
     s->SetDescription1(d);
     s->SetTextRenderingParams(p);
+    s->publish();
     *out = s;
     return S_OK;
 }
 
 /* ---- ID2D1SvgGlyphStyle ---- */
-struct SvgGlyphStyle final : tt::Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
+struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     Factory *factory;
     ID2D1Brush *fill = nullptr;
     ID2D1Brush *stroke = nullptr;
@@ -669,21 +737,22 @@ struct SvgGlyphStyle final : tt::Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     std::vector<float> dashes;
     float dash_offset = 0.0f;
     explicit SvgGlyphStyle(Factory *f) : factory(f) { f->AddRef(); }
-    ~SvgGlyphStyle() { if (fill) fill->Release(); if (stroke) stroke->Release(); factory->Release(); }
+    void publish() { live_reg_obj(static_cast<ID2D1SvgGlyphStyle *>(this), this, this, ObjKind::SvgGlyphStyle); }
+    void unpublish() { live_unreg(static_cast<ID2D1SvgGlyphStyle *>(this)); }
+    ~SvgGlyphStyle() { unpublish(); if (fill) fill->Release(); if (stroke) stroke->Release(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_D2D1SvgGlyphStyle) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgGlyphStyle });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     HRESULT WINAPI SetFill(ID2D1Brush *b) override
     {
         if (b) {
-            BrushCore *c = brush_core(b);
+            auto c = brush_core(b);
             if (!c) return E_INVALIDARG;
             if (c->factory != factory) return D2DERR_WRONG_FACTORY;
             b->AddRef();
@@ -715,7 +784,7 @@ struct SvgGlyphStyle final : tt::Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
             for (float v : nd) if (!(v >= 0.0f) || !isfinite(v)) return E_INVALIDARG;
         }
         if (b) {
-            BrushCore *c = brush_core(b);
+            auto c = brush_core(b);
             if (!c) return E_INVALIDARG;
             if (c->factory != factory) return D2DERR_WRONG_FACTORY;
             b->AddRef();
@@ -771,6 +840,7 @@ HRESULT svg_glyph_style_create(Factory *f, tt::IUnknown **out)
     *out = nullptr;
     auto *s = new (std::nothrow) SvgGlyphStyle(f);
     if (!s) return E_OUTOFMEMORY;
+    s->publish();
     *out = s;
     return S_OK;
 }
@@ -778,27 +848,27 @@ HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill
 {
     if (fill_out) *fill_out = nullptr;
     if (!style) return S_OK;
-    SvgGlyphStyle *s = nullptr;
-    if (!safe_com_vtable(style) || FAILED(style->QueryInterface(IID_TT_D2D1SvgGlyphStyle, (void **)&s)) || !s) return E_INVALIDARG;
+    auto s = live_pin<SvgGlyphStyle>(style, ObjKind::SvgGlyphStyle);
+    if (!s) return E_INVALIDARG;
     HRESULT hr = (f && s->factory != f) ? D2DERR_WRONG_FACTORY : S_OK;
     if (SUCCEEDED(hr) && fill_out) s->GetFill(fill_out);
-    s->Release();
     return hr;
 }
 
 /* ---- ID2D1GradientMesh ---- */
-struct GradientMesh final : tt::Com<GradientMesh, ID2D1GradientMesh> {
+struct GradientMesh final : Com<GradientMesh, ID2D1GradientMesh> {
     Device *dev;
     std::vector<D2D1_GRADIENT_MESH_PATCH> patches;
     GradientMesh(Device *d, std::vector<D2D1_GRADIENT_MESH_PATCH> &&p) : dev(d), patches(std::move(p)) { d->AddRef(); }
-    ~GradientMesh() { dev->Release(); }
+    void publish() { live_reg_obj(static_cast<ID2D1GradientMesh *>(this), this, this, ObjKind::GradientMesh); }
+    void unpublish() { live_unreg(static_cast<ID2D1GradientMesh *>(this)); }
+    ~GradientMesh() { unpublish(); dev->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_D2D1GradientMesh) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientMesh });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
@@ -824,6 +894,7 @@ HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches,
     }
     auto *gm = new (std::nothrow) GradientMesh(d, std::move(vec));
     if (!gm) return E_OUTOFMEMORY;
+    gm->publish();
     *out = gm;
     return S_OK;
 }
@@ -833,8 +904,8 @@ HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT
     if (out) *out = nullptr;
     if (count) *count = 0;
     if (pin) *pin = tt::ComPtr<tt::IUnknown>();
-    GradientMesh *gm = nullptr;
-    if (!safe_com_vtable(mesh) || FAILED(mesh->QueryInterface(IID_TT_D2D1GradientMesh, (void **)&gm)) || !gm) return E_INVALIDARG;
+    auto gm = live_pin<GradientMesh>(mesh, ObjKind::GradientMesh);
+    if (!gm) return E_INVALIDARG;
     HRESULT hr = S_OK;
     if (d) {
         if (gm->dev->factory != d->factory) hr = D2DERR_WRONG_FACTORY;
@@ -843,9 +914,8 @@ HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT
     if (SUCCEEDED(hr)) {
         if (out) *out = gm->patches.data();
         if (count) *count = (UINT32)gm->patches.size();
-        if (pin) { *pin = tt::ComPtr<tt::IUnknown>(gm); return S_OK; }
+        if (pin) { *pin = tt::ComPtr<tt::IUnknown>(gm.detach()); return S_OK; }
     }
-    gm->Release();
     return hr;
 }
 static D2D1_POINT_2F eval_bicubic(const D2D1_POINT_2F cp[16], float u, float v)
@@ -896,7 +966,7 @@ struct D2DStream_ : tt::IUnknown {
     virtual HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) = 0;
     virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) = 0;
 };
-struct GdiMetafile final : tt::Com<GdiMetafile, ID2D1GdiMetafile1> {
+struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
     struct Rec { size_t off; DWORD type, size; };
     Factory *factory;
     std::vector<BYTE> data;
@@ -905,14 +975,15 @@ struct GdiMetafile final : tt::Com<GdiMetafile, ID2D1GdiMetafile1> {
     float dpix = 96.0f, dpiy = 96.0f;
     GdiMetafile(Factory *f, std::vector<BYTE> &&d, std::vector<Rec> &&r, D2D1_RECT_F b, float dx, float dy)
         : factory(f), data(std::move(d)), recs(std::move(r)), bounds(b), dpix(dx), dpiy(dy) { f->AddRef(); }
-    ~GdiMetafile() { factory->Release(); }
+    void publish() { live_reg_obj(static_cast<ID2D1GdiMetafile1 *>(this), this, this, ObjKind::GdiMetafile); }
+    void unpublish() { live_unreg(static_cast<ID2D1GdiMetafile1 *>(this)); }
+    ~GdiMetafile() { unpublish(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_D2D1GdiMetafile) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GdiMetafile, &IID_ID2D1GdiMetafile1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
@@ -1021,28 +1092,27 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     }
     auto *mf = new (std::nothrow) GdiMetafile(this, std::move(raw), std::move(recs), b, dx, dy);
     if (!mf) return E_OUTOFMEMORY;
+    mf->publish();
     *out = mf;
     return S_OK;
 }
 HRESULT gdi_metafile_check(tt::IUnknown *mf, Factory *f, D2D1_RECT_F *bounds)
 {
-    GdiMetafile *g = nullptr;
-    if (!safe_com_vtable(mf) || FAILED(mf->QueryInterface(IID_TT_D2D1GdiMetafile, (void **)&g)) || !g) return E_INVALIDARG;
+    auto g = live_pin<GdiMetafile>(mf, ObjKind::GdiMetafile);
+    if (!g) return E_INVALIDARG;
     HRESULT hr = (f && g->factory != f) ? D2DERR_WRONG_FACTORY : S_OK;
     if (SUCCEEDED(hr) && bounds) *bounds = g->bounds;
-    g->Release();
     return hr;
 }
 HRESULT gdi_metafile_play(tt::IUnknown *mf, Factory *f)
 {
-    GdiMetafile *g = nullptr;
-    if (!safe_com_vtable(mf) || FAILED(mf->QueryInterface(IID_TT_D2D1GdiMetafile, (void **)&g)) || !g) return E_INVALIDARG;
-    if (f && g->factory != f) { g->Release(); return D2DERR_WRONG_FACTORY; }
+    auto g = live_pin<GdiMetafile>(mf, ObjKind::GdiMetafile);
+    if (!g) return E_INVALIDARG;
+    if (f && g->factory != f) return D2DERR_WRONG_FACTORY;
     auto *sink = new (std::nothrow) MetafileNullSink();
-    if (!sink) { g->Release(); return E_OUTOFMEMORY; }
+    if (!sink) return E_OUTOFMEMORY;
     HRESULT hr = g->Stream(sink);
     sink->Release();
-    g->Release();
     return hr;
 }
 
@@ -1122,7 +1192,7 @@ struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
         if (!(page_size.width > 0.0f && page_size.height > 0.0f) || !isfinite(page_size.width) || !isfinite(page_size.height))
             return E_INVALIDARG;
         if (ticket && !safe_com_vtable(ticket)) return E_INVALIDARG;
-        CommandList *cl = list_of(cl_iface);
+        auto cl = list_of(cl_iface);
         if (!cl) return E_INVALIDARG;
         if (cl->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
         if (cl->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
