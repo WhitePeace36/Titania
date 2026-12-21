@@ -3143,6 +3143,7 @@ run "conf_phase1_tail_1435 (Wave 1435: Phase 1 Win11 26100 conformance tail — 
 run "conf_phase1_bails_1435 (Wave 1435: Phase 1 Win11 BAILs — HKLM CTF\\TIP seed, msctf full inputprocessor/TextStore/MTA, Control Panel .cpl enum, PROGMAN DDE server)" "CONF_PHASE1_BAILS_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_phase1_bails_1435.exe
 run "test_user32_win_msg_1434 (Wave 1434: Win11 26100 user32:win and user32:msg conformance burn-down)" "TEST_USER32_WIN_MSG_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_user32_win_msg_1434.exe
 run "test_conf_k32_ntdll_psapi_1434 (Wave 1434: Win11 26100 kernel32/ntdll/psapi conformance burn-down + spawn pipe-EOF exit race)" "TEST_CONF_K32_NTDLL_PSAPI_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_k32_ntdll_psapi_1434.exe
+run "siblings_hardening_e1_1436 (Wave 1436: p2_launcher_ui_classes & p2_web_script_classes off-lock/COM/hostile-QI hardening + kbdlayout FR 0x40c)" "SIBLINGS_HARDENING_E1_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_siblings_hardening_e1_1436.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

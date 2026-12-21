@@ -7438,3 +7438,9 @@ src/spawn.cpp                  ^test_conf_k32_ntdll_psapi_1434\b
 src/sync.cpp                   ^test_conf_k32_ntdll_psapi_1434\b
 src/uring.cpp                  ^test_conf_k32_ntdll_psapi_1434\b
 tests/test_conf_k32_ntdll_psapi_1434.c ^test_conf_k32_ntdll_psapi_1434\b
+
+# Wave 1436: siblings hardening E1 (p2_launcher_ui_classes, p2_web_script_classes, kbdlayout FR 0x40c)
+src/p2_launcher_ui_classes.cpp ^siblings_hardening_e1_1436\b
+src/p2_web_script_classes.cpp  ^siblings_hardening_e1_1436\b
+src/kbdlayout.cpp              ^siblings_hardening_e1_1436\b
+tests/test_siblings_hardening_e1_1436.c ^siblings_hardening_e1_1436\b

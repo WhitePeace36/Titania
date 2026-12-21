@@ -493,16 +493,16 @@ SHORT tt_kbd_vk_scan(HANDLE hkl, WCHAR ch)
     if (!l) return -1;
     static const BYTE mods[] = { 0, 1, 2, 3, 6, 7 };
     for (int pass = 0; pass < 2; pass++)   /* the main block first, then the keypad */
-        for (int e = 1; e < 256; e++) {
-            UINT vk = l->vk[e];
-            if (!vk || vk == 0xE7) continue;
-            bool pad = (e >= 71 && e <= 83) || e == 55 || e == 96 || e == 98;
-            if (pad != (pass == 1)) continue;
-            for (BYTE m : mods) {
-                BYTE st[256] = { 0 };
-                if (m & 1) st[0x10] = 0x80;
-                if (m & 2) st[0x11] = 0x80;
-                if (m & 4) st[0x12] = 0x80;
+        for (BYTE m : mods) {              /* lower shift state wins across all keys (e.g. unshifted ^/$ over AltGr on FR 0x40c) */
+            BYTE st[256] = { 0 };
+            if (m & 1) st[0x10] = 0x80;
+            if (m & 2) st[0x11] = 0x80;
+            if (m & 4) st[0x12] = 0x80;
+            for (int e = 1; e < 256; e++) {
+                UINT vk = l->vk[e];
+                if (!vk || vk == 0xE7) continue;
+                bool pad = (e >= 71 && e <= 83) || e == 55 || e == 96 || e == 98;
+                if (pad != (pass == 1)) continue;
                 WCHAR out[2]; bool dead;
                 int n = key_chars(l, e, vk, st, out, &dead);
                 if (n == 1 && out[0] == ch) return (SHORT)((m << 8) | vk);
