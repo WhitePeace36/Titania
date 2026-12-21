@@ -1022,6 +1022,7 @@ HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
     }
     if (c->abc.size() >= 16384) { c->abc_old.swap(c->abc); c->abc.clear(); }
     for (size_t i = 0; i < miss.size(); i++) c->abc[miss[i]] = { got[i], c->life };
+    /* miss is sorted & deduplicated, so map each miss_at position back via c->abc */
     for (int idx : miss_at) {
         auto it = c->abc.find(g[idx]);
         if (it != c->abc.end()) out[idx] = it->second.abc;

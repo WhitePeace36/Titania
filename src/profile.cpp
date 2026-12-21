@@ -73,6 +73,7 @@ struct ini_file {
 struct IniEntry {
     pthread_mutex_t io_mu = PTHREAD_MUTEX_INITIALIZER;   /* serializes per-file miss reloads & writes off ini_rwlock */
     std::shared_ptr<const ini_file> snap;                /* immutable indexed snapshot; accessed under ini_rwlock */
+    uint64_t flush_gen = 0;                              /* bumped under ini_rwlock on flush/write invalidation */
     std::atomic<uint64_t> last_use{0};
     ~IniEntry() { pthread_mutex_destroy(&io_mu); }
 };
@@ -300,13 +301,15 @@ static std::shared_ptr<IniEntry> get_or_create_entry(const std::string &key)
         it->second->last_use.store(now, std::memory_order_relaxed);
         return it->second;
     }
-    if (ini_cache.size() >= INI_CACHE_MAX) {
-        auto victim = ini_cache.begin();
-        uint64_t oldest = victim->second->last_use.load(std::memory_order_relaxed);
-        for (auto i = std::next(victim); i != ini_cache.end(); ++i) {
+    while (ini_cache.size() >= INI_CACHE_MAX) {
+        auto victim = ini_cache.end();
+        uint64_t oldest = UINT64_MAX;
+        for (auto i = ini_cache.begin(); i != ini_cache.end(); ++i) {
+            if (i->second.use_count() > 1) continue;   /* keep in-use entries so concurrent callers share io_mu */
             uint64_t u = i->second->last_use.load(std::memory_order_relaxed);
-            if (u < oldest) { oldest = u; victim = i; }
+            if (victim == ini_cache.end() || u < oldest) { oldest = u; victim = i; }
         }
+        if (victim == ini_cache.end()) break;
         ini_cache.erase(victim);
     }
     auto e = std::make_shared<IniEntry>();
@@ -318,8 +321,13 @@ static void flush_ini_cache(const ws *file)
 {
     if (!file) {
         tt::ScopedWrLock wr(ini_rwlock);
-        for (auto &kv : ini_cache) kv.second->snap.reset();
-        ini_cache.clear();
+        for (auto it = ini_cache.begin(); it != ini_cache.end(); ) {
+            it->second->snap.reset();
+            it->second->flush_gen++;
+            it->second->last_use.store(0, std::memory_order_relaxed);
+            if (it->second.use_count() == 1) it = ini_cache.erase(it);
+            else ++it;
+        }
         return;
     }
     ws full = win_path(*file);
@@ -329,7 +337,9 @@ static void flush_ini_cache(const ws *file)
     auto it = ini_cache.find(ck);
     if (it != ini_cache.end()) {
         it->second->snap.reset();
-        ini_cache.erase(it);
+        it->second->flush_gen++;
+        it->second->last_use.store(0, std::memory_order_relaxed);
+        if (it->second.use_count() == 1) ini_cache.erase(it);
     }
 }
 static void parse_file_data(ini_file &f, const std::string &data, const struct stat &st)
@@ -464,9 +474,11 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
         entry = get_or_create_entry(key);
     }
     tt::ScopedLock io(entry->io_mu);
+    uint64_t gen0 = 0;
     {
         tt::ScopedRdLock rd(ini_rwlock);
         snap = entry->snap;
+        gen0 = entry->flush_gen;
     }
     if (snap && ini_fresh(*snap, st)) return snap;
     FILE *fp = fopen(key.c_str(), "rbe");
@@ -481,8 +493,10 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     parse_file_data(*nf, data, st2);
     {
         tt::ScopedWrLock wr(ini_rwlock);
-        entry->snap = nf;
-        entry->last_use.store(ini_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        if (entry->flush_gen == gen0) {
+            entry->snap = nf;
+            entry->last_use.store(ini_tick.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        }
     }
     return nf;
 }
@@ -518,6 +532,7 @@ static bool save_and_invalidate(HANDLE h, ini_file &f, const std::shared_ptr<Ini
     if (entry) {
         tt::ScopedWrLock wr(ini_rwlock);
         entry->snap.reset();
+        entry->flush_gen++;
     }
     return ok;
 }

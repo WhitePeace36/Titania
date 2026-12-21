@@ -15,7 +15,6 @@
  */
 #include "richedit.h"
 #include "fingerprint.h"
-#include "util/ascii.h"
 #include <iconv.h>
 #include <string.h>
 #include <stdio.h>

@@ -1868,6 +1868,14 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
         }
         saved_pos.push_back({ c, rid });
     }
+    auto unfree_slot = [](TableData &td, size_t idx) {
+        if (!td.free_rows.empty() && td.free_rows.back() == idx) {
+            td.free_rows.pop_back();
+        } else {
+            auto fit = std::find(td.free_rows.begin(), td.free_rows.end(), idx);
+            if (fit != td.free_rows.end()) td.free_rows.erase(fit);
+        }
+    };
     while (ses->tx_undo.size() > target) {
         TxUndoEntry u = std::move(ses->tx_undo.back());
         ses->tx_undo.pop_back();
@@ -1880,12 +1888,14 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
             auto tit = db.tables.find(u.table_key);
             if (tit != db.tables.end()) {
                 TableData &td = tit->second;
-                if (!u.flag && u.idx + 1 == td.rows.size()) {
-                    td.rows.pop_back();
-                } else if (u.idx < td.rows.size() && !td.rows[u.idx].deleted) {
-                    td.rows[u.idx] = {};
-                    td.rows[u.idx].deleted = true;
-                    td.free_rows.push_back(u.idx);
+                if (u.idx < td.rows.size() && !td.rows[u.idx].deleted) {
+                    if (!u.flag && u.idx + 1 == td.rows.size()) {
+                        td.rows.pop_back();
+                    } else {
+                        td.rows[u.idx] = {};
+                        td.rows[u.idx].deleted = true;
+                        td.free_rows.push_back(u.idx);
+                    }
                 }
                 td.next_rowid = u.ulong_val;
                 td.gen++;
@@ -1895,9 +1905,12 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
         case TxUndoEntry::ROW_REPLACE: {
             auto tit = db.tables.find(u.table_key);
             if (tit != db.tables.end() && u.idx < tit->second.rows.size()) {
-                tit->second.rows[u.idx] = std::move(u.old_row);
-                tit->second.rows[u.idx].deleted = false;
-                tit->second.gen++;
+                TableData &td = tit->second;
+                bool was_deleted = td.rows[u.idx].deleted;
+                td.rows[u.idx] = std::move(u.old_row);
+                td.rows[u.idx].deleted = false;
+                if (was_deleted) unfree_slot(td, u.idx);
+                td.gen++;
             }
             break;
         }
@@ -1905,14 +1918,10 @@ static WINAPI LONG tt_JetRollback(ULONG_PTR sesid, ULONG grbit)
             auto tit = db.tables.find(u.table_key);
             if (tit != db.tables.end() && u.idx < tit->second.rows.size()) {
                 TableData &td = tit->second;
+                bool was_deleted = td.rows[u.idx].deleted;
                 td.rows[u.idx] = std::move(u.old_row);
                 td.rows[u.idx].deleted = false;
-                if (!td.free_rows.empty() && td.free_rows.back() == u.idx) {
-                    td.free_rows.pop_back();
-                } else {
-                    auto fit = std::find(td.free_rows.begin(), td.free_rows.end(), u.idx);
-                    if (fit != td.free_rows.end()) td.free_rows.erase(fit);
-                }
+                if (was_deleted) unfree_slot(td, u.idx);
                 td.gen++;
             }
             break;

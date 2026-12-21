@@ -110,7 +110,25 @@ static void test_usp10_cache_eviction(void)
     hr = pGetCMap(dc, &sc, many, 256, 0, gmany);
     CHECK(SUCCEEDED(hr) && gmany['A' - ' '] == glyphs[0], "ScriptGetCMap bulk match");
 
+    /* Unsorted + duplicate missing glyphs in a single ScriptPlace batch (fresh cache) */
+    ABC ref_w = { 0, 0, 0 };
+    hr = pGetABC(dc, &sc, glyphs[3], &ref_w);
+    int ref_w_adv = ref_w.abcA + (int)ref_w.abcB + ref_w.abcC;
+    CHECK(hr == S_OK && ref_w_adv > 0, "ref_w_adv=%d", ref_w_adv);
     pFree(&sc);
+
+    SCRIPT_CACHE sc2 = NULL;
+    WORD dup_batch[3] = { glyphs[3], glyphs[0], glyphs[3] };
+    SCRIPT_VISATTR va3[3];
+    memset(va3, 0, sizeof(va3));
+    int adv3[3] = { -1, -1, -1 };
+    GOFFSET goff3[3] = { {0, 0}, {0, 0}, {0, 0} };
+    ABC tot3 = { 0, 0, 0 };
+    hr = pPlace(dc, &sc2, dup_batch, 3, va3, &sa, adv3, goff3, &tot3);
+    CHECK(hr == S_OK && adv3[0] == ref_w_adv && adv3[1] == ref_a_adv && adv3[2] == ref_w_adv,
+          "unsorted/dup miss ScriptPlace got (%d,%d,%d) want (%d,%d,%d)",
+          adv3[0], adv3[1], adv3[2], ref_w_adv, ref_a_adv, ref_w_adv);
+    pFree(&sc2);
     SelectObject(dc, oldf);
     DeleteObject(hf);
     DeleteDC(dc);
@@ -148,6 +166,8 @@ static void test_esent_scale_tombstones(void)
     typedef LONG (WINAPI *fn_begin_ses_t)(ULONG_PTR, ULONG_PTR *, const WCHAR *, const WCHAR *);
     typedef LONG (WINAPI *fn_end_ses_t)(ULONG_PTR, ULONG);
     typedef LONG (WINAPI *fn_create_db_t)(ULONG_PTR, const WCHAR *, const WCHAR *, ULONG *, ULONG);
+    typedef LONG (WINAPI *fn_attach_db_t)(ULONG_PTR, const WCHAR *, ULONG);
+    typedef LONG (WINAPI *fn_open_db_t)(ULONG_PTR, const WCHAR *, const WCHAR *, ULONG *, ULONG);
     typedef LONG (WINAPI *fn_close_db_t)(ULONG_PTR, ULONG, ULONG);
     typedef LONG (WINAPI *fn_detach_db_t)(ULONG_PTR, const WCHAR *);
     typedef LONG (WINAPI *fn_create_tbl_t)(ULONG_PTR, ULONG, const WCHAR *, ULONG, ULONG, ULONG_PTR *);
@@ -176,7 +196,8 @@ static void test_esent_scale_tombstones(void)
 #define JP(t, n) t f_##n = (t)GetProcAddress(m, #n); CHECK(f_##n != NULL, #n); if (!f_##n) return
     JP(fn_create_inst_t, JetCreateInstanceW); JP(fn_init_t, JetInit); JP(fn_term_t, JetTerm);
     JP(fn_begin_ses_t, JetBeginSessionW); JP(fn_end_ses_t, JetEndSession);
-    JP(fn_create_db_t, JetCreateDatabaseW); JP(fn_close_db_t, JetCloseDatabase); JP(fn_detach_db_t, JetDetachDatabaseW);
+    JP(fn_create_db_t, JetCreateDatabaseW); JP(fn_attach_db_t, JetAttachDatabaseW);
+    JP(fn_open_db_t, JetOpenDatabaseW); JP(fn_close_db_t, JetCloseDatabase); JP(fn_detach_db_t, JetDetachDatabaseW);
     JP(fn_create_tbl_t, JetCreateTableW); JP(fn_open_tbl_t, JetOpenTableW); JP(fn_close_tbl_t, JetCloseTable);
     JP(fn_add_col_t, JetAddColumnW); JP(fn_create_idx_t, JetCreateIndexW); JP(fn_set_idx4_t, JetSetCurrentIndex4W);
     JP(fn_prep_t, JetPrepareUpdate); JP(fn_set_col_t, JetSetColumn); JP(fn_upd_t, JetUpdate);
@@ -331,6 +352,81 @@ static void test_esent_scale_tombstones(void)
     f_JetEndSession(ses, 0);
     f_JetTerm(inst);
     DeleteFileW(dbpath);
+
+    /* 2-session cross-session rollback invariant test:
+     *  (A) ROW_INSERT + other session delete of tail slot + rollback + subsequent inserts
+     *  (B) ROW_REPLACE + other session delete + rollback + subsequent insert + detach/reattach persistence */
+    WCHAR xdb[MAX_PATH];
+    wsprintfW(xdb, L"%s\\h5_xses.edb", g_dir);
+    DeleteFileW(xdb);
+    ULONG_PTR xinst = 0, s1 = 0, s2 = 0, t1 = 0, t2 = 0;
+    ULONG d1 = 0, d2 = 0;
+    CHECK(f_JetCreateInstanceW(&xinst, L"h5_xses") == 0 && f_JetInit(&xinst) == 0, "xses JetInit");
+    CHECK(f_JetBeginSessionW(xinst, &s1, NULL, NULL) == 0 && f_JetBeginSessionW(xinst, &s2, NULL, NULL) == 0, "xses sessions");
+    CHECK(f_JetCreateDatabaseW(s1, xdb, NULL, &d1, 0) == 0, "xses create db");
+    CHECK(f_JetCreateTableW(s1, d1, L"T", 1, 80, &t1) == 0, "xses create table");
+    ULONG xck = 0, xcv = 0;
+    CHECK(f_JetAddColumnW(s1, t1, L"K", &cd, NULL, 0, &xck) == 0 &&
+          f_JetAddColumnW(s1, t1, L"V", &cd, NULL, 0, &xcv) == 0, "xses cols");
+    CHECK(f_JetCreateIndexW(s1, t1, L"idx_k", 0, keydef, sizeof(keydef), 80) == 0, "xses idx");
+    CHECK(f_JetSetCurrentIndex4W(s1, t1, L"idx_k", NULL, 0, 1) == 0, "xses set idx t1");
+    CHECK(f_JetOpenDatabaseW(s2, xdb, NULL, &d2, 0) == 0 &&
+          f_JetOpenTableW(s2, d2, L"T", NULL, 0, 0, &t2) == 0 &&
+          f_JetSetCurrentIndex4W(s2, t2, L"idx_k", NULL, 0, 1) == 0, "xses open t2");
+
+    /* (A) s1 inserts tail row K=10 in tx; s2 deletes K=10; s1 rolls back; s1 inserts K=20, K=30 */
+    CHECK(f_JetBeginTransaction(s1) == 0, "xses A tx");
+    {
+        LONG k = 10, v = 10;
+        CHECK(f_JetPrepareUpdate(s1, t1, 0) == 0 && f_JetSetColumn(s1, t1, xck, &k, 4, 0, NULL) == 0 &&
+              f_JetSetColumn(s1, t1, xcv, &v, 4, 0, NULL) == 0 && f_JetUpdate(s1, t1, NULL, 0, NULL) == 0, "xses A ins 10");
+        CHECK(f_JetMakeKey(s2, t2, &k, 4, 1) == 0 && f_JetSeek(s2, t2, 1) == 0 && f_JetDelete(s2, t2) == 0, "xses A s2 del 10");
+    }
+    CHECK(f_JetRollback(s1, 0) == 0, "xses A rollback");
+    for (LONG kv = 20; kv <= 30; kv += 10) {
+        CHECK(f_JetPrepareUpdate(s1, t1, 0) == 0 && f_JetSetColumn(s1, t1, xck, &kv, 4, 0, NULL) == 0 &&
+              f_JetSetColumn(s1, t1, xcv, &kv, 4, 0, NULL) == 0 && f_JetUpdate(s1, t1, NULL, 0, NULL) == 0, "xses A ins %ld", kv);
+    }
+    ULONG xcnt = 0;
+    CHECK(f_JetMove(s1, t1, (LONG)0x80000000u, 0) == 0 && f_JetIndexRecordCount(s1, t1, &xcnt, 0) == 0 && xcnt == 2,
+          "xses A count=%lu want 2", xcnt);
+
+    /* (B) s1 replaces K=20 (V: 20->200) in tx; s2 deletes K=20; s1 rolls back; s1 inserts K=40 (must not clobber K=20!) */
+    CHECK(f_JetBeginTransaction(s1) == 0, "xses B tx");
+    {
+        LONG k20 = 20, v200 = 200;
+        CHECK(f_JetMakeKey(s1, t1, &k20, 4, 1) == 0 && f_JetSeek(s1, t1, 1) == 0 &&
+              f_JetPrepareUpdate(s1, t1, 2) == 0 && f_JetSetColumn(s1, t1, xcv, &v200, 4, 0, NULL) == 0 &&
+              f_JetUpdate(s1, t1, NULL, 0, NULL) == 0, "xses B s1 replace 20");
+        CHECK(f_JetMakeKey(s2, t2, &k20, 4, 1) == 0 && f_JetSeek(s2, t2, 1) == 0 && f_JetDelete(s2, t2) == 0, "xses B s2 del 20");
+    }
+    CHECK(f_JetRollback(s1, 0) == 0, "xses B rollback");
+    {
+        LONG k40 = 40, v40 = 40;
+        CHECK(f_JetPrepareUpdate(s1, t1, 0) == 0 && f_JetSetColumn(s1, t1, xck, &k40, 4, 0, NULL) == 0 &&
+              f_JetSetColumn(s1, t1, xcv, &v40, 4, 0, NULL) == 0 && f_JetUpdate(s1, t1, NULL, 0, NULL) == 0, "xses B ins 40");
+    }
+    CHECK(f_JetMove(s1, t1, (LONG)0x80000000u, 0) == 0 && f_JetIndexRecordCount(s1, t1, &xcnt, 0) == 0 && xcnt == 3,
+          "xses B count=%lu want 3", xcnt);
+    {
+        LONG k20 = 20, v = -1; ULONG act = 0;
+        CHECK(f_JetMakeKey(s1, t1, &k20, 4, 1) == 0 && f_JetSeek(s1, t1, 1) == 0 &&
+              f_JetRetrieveColumn(s1, t1, xcv, &v, 4, &act, 0, NULL) == 0 && v == 20,
+              "xses B restored K=20 clobbered: v=%ld want 20", v);
+    }
+
+    /* Detach & reattach to verify serialized live_row_count() matches actual rows on disk */
+    f_JetCloseTable(s2, t2); f_JetCloseDatabase(s2, d2, 0);
+    f_JetCloseTable(s1, t1); f_JetCloseDatabase(s1, d1, 0);
+    CHECK(f_JetDetachDatabaseW(s1, xdb) == 0, "xses detach");
+    CHECK(f_JetAttachDatabaseW(s1, xdb, 0) == 0 && f_JetOpenDatabaseW(s1, xdb, NULL, &d1, 0) == 0 &&
+          f_JetOpenTableW(s1, d1, L"T", NULL, 0, 0, &t1) == 0, "xses reattach");
+    xcnt = 0;
+    CHECK(f_JetMove(s1, t1, (LONG)0x80000000u, 0) == 0 && f_JetIndexRecordCount(s1, t1, &xcnt, 0) == 0 && xcnt == 3,
+          "xses persisted count=%lu want 3", xcnt);
+    f_JetCloseTable(s1, t1); f_JetCloseDatabase(s1, d1, 0); f_JetDetachDatabaseW(s1, xdb);
+    f_JetEndSession(s2, 0); f_JetEndSession(s1, 0); f_JetTerm(xinst);
+    DeleteFileW(xdb);
 }
 
 /* ================================================================== 3. Profile INI concurrency + flush + reload */
@@ -365,6 +461,52 @@ static DWORD WINAPI profile_worker(LPVOID arg)
         out[0] = 0;
         GetPrivateProfileStringW(L"Shared", key, L"DEF", out, 64, w->shared_ini);
         if (wcscmp(out, val) != 0) InterlockedIncrement(w->errs);
+    }
+    return 0;
+}
+
+typedef struct {
+    WCHAR hot_ini[MAX_PATH];
+    WCHAR dir[MAX_PATH];
+    int role; /* 0,1 = hot writer, 2 = flusher, 3 = >64-file LRU churn */
+    volatile LONG *stop;
+    volatile LONG *errs;
+} ProfileFlushWork;
+
+static DWORD WINAPI profile_flush_worker(LPVOID arg)
+{
+    ProfileFlushWork *w = (ProfileFlushWork *)arg;
+    WCHAR key[32], val[64], out[64], p[MAX_PATH];
+    if (w->role == 0 || w->role == 1) {
+        wsprintfW(key, L"w%d", w->role);
+        for (int i = 0; i < 80; i++) {
+            wsprintfW(val, L"w%d_%d", w->role, i);
+            if (!WritePrivateProfileStringW(L"Hot", key, val, w->hot_ini)) {
+                InterlockedIncrement(w->errs);
+                continue;
+            }
+            out[0] = 0;
+            GetPrivateProfileStringW(L"Hot", key, L"DEF", out, 64, w->hot_ini);
+            if (wcscmp(out, val) != 0) InterlockedIncrement(w->errs);
+        }
+    } else if (w->role == 2) {
+        while (!InterlockedCompareExchange(w->stop, 0, 0)) {
+            WritePrivateProfileStringW(NULL, NULL, NULL, w->hot_ini);
+            WritePrivateProfileStringW(NULL, NULL, NULL, NULL);
+        }
+    } else {
+        int iter = 0;
+        while (!InterlockedCompareExchange(w->stop, 0, 0) || iter < 80) {
+            int idx = iter % 80;
+            wsprintfW(p, L"%s\\h5_lru_%d.ini", w->dir, idx);
+            wsprintfW(val, L"v%d", iter);
+            if (!WritePrivateProfileStringW(L"L", L"K", val, p)) InterlockedIncrement(w->errs);
+            out[0] = 0;
+            GetPrivateProfileStringW(L"L", L"K", L"DEF", out, 64, p);
+            if (wcscmp(out, val) != 0) InterlockedIncrement(w->errs);
+            iter++;
+            if (iter >= 160 && InterlockedCompareExchange(w->stop, 0, 0)) break;
+        }
     }
     return 0;
 }
@@ -432,6 +574,43 @@ static void test_profile_mt_and_flush(void)
     DeleteFileW(ext_ini);
     DeleteFileW(shared_ini);
     for (int i = 0; i < 4; i++) DeleteFileW(work[i].own_ini);
+
+    /* Concurrent hot-file writers + targeted/global flushes + >64-file LRU eviction churn:
+     * verifies per-file io_mu serialization is never split by flush or LRU eviction */
+    WCHAR hot_ini[MAX_PATH];
+    wsprintfW(hot_ini, L"%s\\h5_flush_hot.ini", g_dir);
+    DeleteFileW(hot_ini);
+    volatile LONG fstop = 0, ferrs = 0;
+    ProfileFlushWork fw[4];
+    HANDLE fth[4];
+    for (int i = 0; i < 4; i++) {
+        wcscpy(fw[i].hot_ini, hot_ini);
+        wcscpy(fw[i].dir, g_dir);
+        fw[i].role = i;
+        fw[i].stop = &fstop;
+        fw[i].errs = &ferrs;
+        fth[i] = CreateThread(NULL, 0, profile_flush_worker, &fw[i], 0, NULL);
+        CHECK(fth[i] != NULL, "CreateThread profile_flush %d", i);
+    }
+    WaitForMultipleObjects(2, fth, TRUE, 30000);
+    InterlockedExchange(&fstop, 1);
+    WaitForMultipleObjects(2, fth + 2, TRUE, 30000);
+    for (int i = 0; i < 4; i++) CloseHandle(fth[i]);
+    CHECK(ferrs == 0, "profile concurrent flush+LRU errors=%ld", ferrs);
+
+    buf[0] = 0;
+    GetPrivateProfileStringW(L"Hot", L"w0", L"DEF", buf, 64, hot_ini);
+    CHECK(wcscmp(buf, L"w0_79") == 0, "hot_ini w0 lost write: got %ls", buf);
+    buf[0] = 0;
+    GetPrivateProfileStringW(L"Hot", L"w1", L"DEF", buf, 64, hot_ini);
+    CHECK(wcscmp(buf, L"w1_79") == 0, "hot_ini w1 lost write: got %ls", buf);
+
+    DeleteFileW(hot_ini);
+    for (int i = 0; i < 80; i++) {
+        WCHAR p[MAX_PATH];
+        wsprintfW(p, L"%s\\h5_lru_%d.ini", g_dir, i);
+        DeleteFileW(p);
+    }
 }
 
 /* ================================================================== 4. RichEdit UTF-8 validation & cf_index */
