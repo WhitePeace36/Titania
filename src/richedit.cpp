@@ -3943,9 +3943,11 @@ struct re_IRichEditOle {
 };
 
 struct TomDocAdapter;
-struct text_services {
+struct text_services_ifaces {
     re_IUnknown inner_unk;
     re_ITextServices ts_iface;
+};
+struct text_services : text_services_ifaces {
     re_IRichEditOle ole_iface;
     TomDocAdapter *doc_iface;
     re_IUnknown *outer_unk;
@@ -3957,8 +3959,8 @@ struct text_services {
     re editor;
 };
 
-text_services *ts_from_unk(re_IUnknown *u) { return (text_services *)((char *)u - offsetof(text_services, inner_unk)); }
-text_services *ts_from_ts(re_ITextServices *t) { return (text_services *)((char *)t - offsetof(text_services, ts_iface)); }
+text_services *ts_from_unk(re_IUnknown *u) { return static_cast<text_services *>((text_services_ifaces *)((char *)u - offsetof(text_services_ifaces, inner_unk))); }
+text_services *ts_from_ts(re_ITextServices *t) { return static_cast<text_services *>((text_services_ifaces *)((char *)t - offsetof(text_services_ifaces, ts_iface))); }
 
 bool guid_eq(const GUID *a, const GUID *b) { return a && b && !memcmp(a, b, sizeof(GUID)); }
 

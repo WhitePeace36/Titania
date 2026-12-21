@@ -431,6 +431,10 @@ static uint32_t self_cb_count_on_slot(uint32_t idx, uint32_t tag)
 struct ProviderSlot {
     uint32_t tag;             /* atomic: 0 = free */
     uint32_t enable_count;    /* atomic: count of active sessions enabling this provider */
+    uint32_t enable_seq;      /* seqlock (odd while updating single-session fast-path filter fields) */
+    UCHAR enable_level;       /* single-session fast-path level (valid when enable_count == 1) */
+    ULONGLONG enable_any;     /* single-session fast-path match_any */
+    ULONGLONG enable_all;     /* single-session fast-path match_all */
     uint32_t cb_active;       /* under etw_lock: number of in-flight callbacks on this slot */
     GUID guid;
     bool classic;
@@ -439,7 +443,29 @@ struct ProviderSlot {
     std::string name;         /* optional TraceLogging provider name from EventProviderSetTraits */
 };
 ProviderSlot providers[MAX_PROVIDERS];
+ULONG providers_hwm;          /* under etw_lock: exclusive upper bound of live/cb_active provider slots */
+ULONG providers_next_hint;    /* under etw_lock: next candidate free slot */
 uint32_t reg_next_tag;
+
+static inline void providers_release_hint_locked(ULONG idx)
+{
+    if (providers[idx].tag == 0 && providers[idx].cb_active == 0) {
+        if (idx < providers_next_hint) providers_next_hint = idx;
+        while (providers_hwm > 0 && providers[providers_hwm - 1].tag == 0 && providers[providers_hwm - 1].cb_active == 0)
+            providers_hwm--;
+    }
+}
+static inline void provider_publish_enable_locked(ProviderSlot &p, uint32_t cnt, UCHAR lvl, ULONGLONG any, ULONGLONG all)
+{
+    uint32_t sq = __atomic_load_n(&p.enable_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.enable_seq, sq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&p.enable_level, lvl, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.enable_any, any, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.enable_all, all, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.enable_count, cnt, __ATOMIC_RELAXED);
+    __atomic_store_n(&p.enable_seq, sq + 2, __ATOMIC_RELEASE);
+}
 
 struct ProviderEnable {
     GUID provider_guid;
@@ -647,24 +673,31 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
         {
             tt::ScopedLock lock(etw_lock);
             providers[c.slot_idx].cb_active--;
+            providers_release_hint_locked(c.slot_idx);
             pthread_cond_broadcast(&etw_cb_done);
         }
     }
 }
 
-/* Recompute enable_count for every provider slot matching guid; etw_lock held. */
+/* Recompute enable_count and single-session filter state for every provider slot matching guid; etw_lock held. */
 static void refresh_provider_enables_locked(const GUID &guid)
 {
     uint32_t cnt = 0;
+    UCHAR lvl = 0;
+    ULONGLONG any = 0, all = 0;
     for (ULONG s = 0; s < MAX_SESSIONS; s++) {
         if (!sessions[s].active) continue;
         for (const auto &e : sessions[s].enables) {
-            if (e.provider_guid == guid) { cnt++; break; }
+            if (e.provider_guid == guid) {
+                if (cnt == 0) { lvl = e.level; any = e.match_any; all = e.match_all; }
+                cnt++;
+                break;
+            }
         }
     }
-    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+    for (ULONG i = 0; i < providers_hwm; i++) {
         if (providers[i].tag && providers[i].guid == guid)
-            __atomic_store_n(&providers[i].enable_count, cnt, __ATOMIC_RELEASE);
+            provider_publish_enable_locked(providers[i], cnt, lvl, any, all);
     }
 }
 
@@ -937,13 +970,16 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
         uint32_t tag;
         do { tag = __atomic_add_fetch(&reg_next_tag, 1, __ATOMIC_RELAXED); } while (!tag);
         ULONG slot = MAX_PROVIDERS;
-        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        for (ULONG k = 0; k < MAX_PROVIDERS; k++) {
+            ULONG i = (providers_next_hint + k) % MAX_PROVIDERS;
             if (providers[i].tag == 0 && providers[i].cb_active == 0) { slot = i; break; }
         }
         if (slot == MAX_PROVIDERS) {
             *h = 0;
             return ERROR_NO_SYSTEM_RESOURCES;
         }
+        providers_next_hint = (slot + 1) % MAX_PROVIDERS;
+        if (slot + 1 > providers_hwm) providers_hwm = slot + 1;
         ProviderSlot &p = providers[slot];
         p.guid = g;
         p.classic = classic;
@@ -951,10 +987,13 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
         p.context = ctx;
         p.name.clear();
         uint32_t ecnt = 0;
+        UCHAR elvl = 0;
+        ULONGLONG eany = 0, eall = 0;
         for (ULONG s = 0; s < MAX_SESSIONS; s++) {
             if (!sessions[s].active) continue;
             for (const auto &e : sessions[s].enables) {
                 if (e.provider_guid == g) {
+                    if (ecnt == 0) { elvl = e.level; eany = e.match_any; eall = e.match_all; }
                     ecnt++;
                     if (cb) {
                         PendingCallback pc = {};
@@ -973,7 +1012,7 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
                 }
             }
         }
-        __atomic_store_n(&p.enable_count, ecnt, __ATOMIC_RELEASE);
+        provider_publish_enable_locked(p, ecnt, elvl, eany, eall);
         __atomic_store_n(&p.tag, tag, __ATOMIC_RELEASE);
         *h = ((ULONGLONG)tag << 32) | (slot + 1);
     }
@@ -988,13 +1027,14 @@ static bool unregister_provider(ULONGLONG h)
     tt::ScopedLock lock(etw_lock);
     if (providers[idx].tag != tag) return false;
     __atomic_store_n(&providers[idx].tag, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&providers[idx].enable_count, 0, __ATOMIC_RELEASE);
+    provider_publish_enable_locked(providers[idx], 0, 0, 0, 0);
     providers[idx].callback = nullptr;
     providers[idx].context = nullptr;
     providers[idx].name.clear();
     uint32_t self_depth = self_cb_count_on_slot(idx, tag);
     while (providers[idx].cb_active > self_depth)
         pthread_cond_wait(&etw_cb_done, &etw_lock);
+    providers_release_hint_locked(idx);
     return true;
 }
 
@@ -1114,10 +1154,30 @@ static bool provider_enabled_check(ULONGLONG h, UCHAR level, ULONGLONG keyword)
 {
     uint32_t idx = 0, tag = 0;
     if (!reg_valid_fast(h, &idx, &tag)) return false;
-    if (!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE)) return false;
+    ProviderSlot &ps = providers[idx];
+    uint32_t ec = __atomic_load_n(&ps.enable_count, __ATOMIC_ACQUIRE);
+    if (!ec) return false;
+    /* Lock-free seqlock fast path for single-session enabled providers (no etw_lock contention). */
+    if (ec == 1) {
+        uint32_t s0 = __atomic_load_n(&ps.enable_seq, __ATOMIC_ACQUIRE);
+        if (!(s0 & 1)) {
+            uint32_t t0 = __atomic_load_n(&ps.tag, __ATOMIC_RELAXED);
+            uint32_t c0 = __atomic_load_n(&ps.enable_count, __ATOMIC_RELAXED);
+            ProviderEnable snap = {};
+            snap.level = __atomic_load_n(&ps.enable_level, __ATOMIC_RELAXED);
+            snap.match_any = __atomic_load_n(&ps.enable_any, __ATOMIC_RELAXED);
+            snap.match_all = __atomic_load_n(&ps.enable_all, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&ps.enable_seq, __ATOMIC_RELAXED) == s0) {
+                if (t0 != tag) return false;
+                if (c0 == 0) return false;
+                if (c0 == 1) return enable_matches(snap, level, keyword);
+            }
+        }
+    }
     tt::ScopedLock lock(etw_lock);
-    if (providers[idx].tag != tag) return false;
-    const GUID pguid = providers[idx].guid;
+    if (ps.tag != tag) return false;
+    const GUID pguid = ps.guid;
     for (ULONG s = 0; s < MAX_SESSIONS; s++) {
         if (!sessions[s].active) continue;
         for (const auto &e : sessions[s].enables) {
@@ -1281,7 +1341,7 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
             pthread_cond_broadcast(&etw_trace_cv);
             for (const auto &e : old_enables) {
                 refresh_provider_enables_locked(e.provider_guid);
-                for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+                for (ULONG i = 0; i < providers_hwm; i++) {
                     if (providers[i].tag && providers[i].guid == e.provider_guid && providers[i].callback) {
                         PendingCallback pc = {};
                         pc.slot_idx = i;
@@ -1418,7 +1478,7 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
         /* CAPTURE_STATE (2) preserves current enable entries and invokes callbacks */
         refresh_provider_enables_locked(*provider);
 
-        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        for (ULONG i = 0; i < providers_hwm; i++) {
             if (providers[i].tag && providers[i].guid == *provider && providers[i].callback) {
                 PendingCallback pc = {};
                 pc.slot_idx = i;
@@ -1631,7 +1691,7 @@ std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
 {
     std::vector<tt_etw_provider_info> out;
     tt::ScopedLock lock(etw_lock);
-    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+    for (ULONG i = 0; i < providers_hwm; i++) {
         if (!providers[i].tag) continue;
         bool dup = false;
         for (auto &x : out) {
@@ -1649,7 +1709,7 @@ std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
 bool tt_etw_find_provider(const GUID &guid, tt_etw_provider_info *out)
 {
     tt::ScopedLock lock(etw_lock);
-    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+    for (ULONG i = 0; i < providers_hwm; i++) {
         if (providers[i].tag && providers[i].guid == guid) {
             if (out) *out = { providers[i].guid, providers[i].name, providers[i].classic };
             return true;
@@ -1935,7 +1995,7 @@ static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULON
     std::vector<etw_trace_guid_properties> list;
     {
         tt::ScopedLock lock(etw_lock);
-        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        for (ULONG i = 0; i < providers_hwm; i++) {
             if (!providers[i].tag) continue;
             bool dup = false;
             for (const auto &x : list) if (x.Guid == providers[i].guid) { dup = true; break; }
@@ -1980,7 +2040,7 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
     tt::ScopedLock lock(etw_lock);
     if (cls == 0 /* TraceGuidQueryList */ || cls == 2 /* TraceGuidQueryProcess */) {
         std::vector<GUID> guids;
-        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        for (ULONG i = 0; i < providers_hwm; i++) {
             if (!providers[i].tag) continue;
             bool dup = false;
             for (const auto &g : guids) if (g == providers[i].guid) { dup = true; break; }
@@ -1997,7 +2057,7 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
         GUID target;
         memcpy(&target, in, sizeof target);
         bool reg = false, classic = false;
-        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        for (ULONG i = 0; i < providers_hwm; i++) {
             if (providers[i].tag && providers[i].guid == target) {
                 reg = true;
                 if (providers[i].classic) classic = true;
@@ -2879,7 +2939,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                 pthread_cond_broadcast(&etw_trace_cv);
                 for (const auto &e : old_enables) {
                     refresh_provider_enables_locked(e.provider_guid);
-                    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+                    for (ULONG i = 0; i < providers_hwm; i++) {
                         if (providers[i].tag && providers[i].guid == e.provider_guid && providers[i].callback) {
                             PendingCallback pc = {};
                             pc.slot_idx = i;
@@ -2959,6 +3019,7 @@ static WINAPI ULONG tt_RemoveTraceCallback(const GUID *guid)
 static const ULONG MAX_WMI_BLOCKS = 512;
 static uint32_t wmi_block_tags[MAX_WMI_BLOCKS];
 static uint32_t wmi_block_seq;
+static uint32_t wmi_block_next_hint;
 
 static bool wmi_block_valid(HANDLE h)
 {
@@ -2977,9 +3038,12 @@ static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
     }
     uint32_t tag;
     do { tag = __atomic_add_fetch(&wmi_block_seq, 1, __ATOMIC_RELAXED) & 0x7FFF; } while (!tag);
-    for (uint32_t i = 0; i < MAX_WMI_BLOCKS; i++) {
+    uint32_t start = __atomic_load_n(&wmi_block_next_hint, __ATOMIC_RELAXED) % MAX_WMI_BLOCKS;
+    for (uint32_t k = 0; k < MAX_WMI_BLOCKS; k++) {
+        uint32_t i = (start + k) % MAX_WMI_BLOCKS;
         uint32_t zero = 0;
         if (__atomic_compare_exchange_n(&wmi_block_tags[i], &zero, tag, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&wmi_block_next_hint, (i + 1) % MAX_WMI_BLOCKS, __ATOMIC_RELAXED);
             *handle = (HANDLE)(uintptr_t)(((uintptr_t)tag << 16) | i);
             return ERROR_SUCCESS;
         }
@@ -2994,8 +3058,10 @@ static WINAPI ULONG tt_WmiCloseBlock(HANDLE h)
     uint32_t idx = (uint32_t)(v & 0xFFFFu);
     uint32_t tag = (uint32_t)(v >> 16);
     if (idx >= MAX_WMI_BLOCKS || !tag) return ERROR_INVALID_HANDLE;
-    return __atomic_compare_exchange_n(&wmi_block_tags[idx], &tag, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
-        ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    if (!__atomic_compare_exchange_n(&wmi_block_tags[idx], &tag, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return ERROR_INVALID_HANDLE;
+    __atomic_store_n(&wmi_block_next_hint, idx, __ATOMIC_RELAXED);
+    return ERROR_SUCCESS;
 }
 static WINAPI void tt_WmiFreeBuffer(void *buf) { if (buf) tt_heap_free(buf); }
 static WINAPI ULONG tt_WmiQueryAllDataA(HANDLE h, ULONG *size, void *buf)

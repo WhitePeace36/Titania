@@ -972,13 +972,52 @@ static void set_last_ntstatus(NTSTATUS st)
 {
     if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
 }
+extern "C" { int tt_vm_program_prot(const void *addr); }
+static inline bool dst_has_guard(const void *p, size_t n)
+{
+    int p0 = tt_vm_program_prot(p);
+    if (p0 >= 0 && (p0 & 0x100)) return true;
+    if (n > 1) {
+        int p1 = tt_vm_program_prot((const uint8_t *)p + n - 1);
+        if (p1 >= 0 && (p1 & 0x100)) return true;
+    }
+    return false;
+}
 static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
+    /* Validate sp / tp / src BEFORE probing dst so invalid-handle calls never lift PAGE_GUARD on dst. */
+    extern DWORD tt_spawn_pid(HANDLE h);
+    auto pid_of = [](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)tt_spawn_pid(p); };
+    pid_t spid = pid_of(sp), tpid = pid_of(tp), me = getpid();
+    if (!spid) { tt_set_last_nt_error((NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */); return FALSE; }
+    if (!tpid && (tp || dst || !(opts & 1))) {
+        if (opts & 1) {
+            /* DUPLICATE_CLOSE_SOURCE still closes src on bad target process without touching dst */
+            bool cok = tt_duplicate_handle_internal(sp, src, tp ? tp : (HANDLE)(LONG_PTR)-4, NULL, access, inherit, opts);
+            if (!cok) set_last_ntstatus(tp ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC000000D);
+            if (!tp) tt_set_last_nt_error((NTSTATUS)0xC000000D);
+            return FALSE;
+        }
+        tt_set_last_nt_error(tp ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC000000D);
+        return FALSE;
+    }
+    if (spid == me) {
+        LONG_PTR sv = (LONG_PTR)src;
+        if (sv != -1 && sv != -2 && !((uintptr_t)src - 0x4E00u < 64u)) {
+            if (!tt::handle(src, 0)) {
+                if (dst && !dst_has_guard(dst, sizeof(HANDLE))) {
+                    HANDLE zero_h = NULL;
+                    (void)tt_poke_copy(dst, &zero_h, sizeof zero_h);
+                }
+                tt_set_last_nt_error((NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */);
+                return FALSE;
+            }
+        }
+    }
     if (dst) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(dst, sizeof(HANDLE), &pst)) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
-            set_last_ntstatus((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+            tt_set_last_nt_error(pst);
             return FALSE;
         }
     }
@@ -3665,8 +3704,17 @@ static void timer_sched_locked(tt_object *o)
     }
     pthread_mutex_unlock(&timer_lock);
 }
+static size_t g_apc_timer_count;   /* atomic count of timers with non-null apc_thread */
+static inline void timer_set_apc_thread_locked(tt_object *o, tt_thread *th)
+{
+    tt_thread *old = o->u.timer.apc_thread;
+    __atomic_store_n(&o->u.timer.apc_thread, th, __ATOMIC_RELEASE);
+    if (!old && th) __atomic_add_fetch(&g_apc_timer_count, 1, __ATOMIC_SEQ_CST);
+    else if (old && !th) __atomic_sub_fetch(&g_apc_timer_count, 1, __ATOMIC_SEQ_CST);
+}
 void tt_timer_destroy(tt_object *o)   /* object_destroy: refs are 0 */
 {
+    timer_set_apc_thread_locked(o, NULL);
     pthread_mutex_lock(&timer_lock);
     timer_unlink_locked(o);
     pthread_mutex_unlock(&timer_lock);
@@ -3750,7 +3798,7 @@ static bool timer_ran_down_locked(tt_object *o)
     tt_thread *t = o->u.timer.apc_thread;
     if (!t || !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
     tt_timer_state *s = tt_tms(o);
-    __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED); o->u.timer.apc = NULL;
+    timer_set_apc_thread_locked(o, NULL); o->u.timer.apc = NULL;
     if (s->gen != o->u.timer.apc_gen || !s->armed) return false;   /* set again since (maybe elsewhere): not its timer */
     s->armed = false;
     s->gen++;
@@ -3761,6 +3809,7 @@ static bool timer_ran_down_locked(tt_object *o)
  * completion routine targets it (all with one, for NULL); a shared one stops in every process */
 void tt_timer_rundown(tt_thread *t)
 {
+    if (!__atomic_load_n(&g_apc_timer_count, __ATOMIC_ACQUIRE)) return;
     for (;;) {
         tt_object *v[32]; int n = 0;
         pthread_mutex_lock(&timer_lock);
@@ -3781,7 +3830,7 @@ void tt_timer_rundown(tt_thread *t)
             tt_thread *at = o->u.timer.apc_thread;
             if (at && (!t || at == t)) {
                 tt_timer_state *s = tt_tms(o);
-                __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED); o->u.timer.apc = NULL;
+                timer_set_apc_thread_locked(o, NULL); o->u.timer.apc = NULL;
                 if (s->gen == o->u.timer.apc_gen && s->armed) { s->armed = false; s->gen++; changed = true; }
                 timer_sched_locked(o);
             }
@@ -3971,7 +4020,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
-    __atomic_store_n(&o->u.timer.apc_thread, cb ? tt_current() : (tt_thread *)NULL, __ATOMIC_RELAXED);
+    timer_set_apc_thread_locked(o.get(), cb ? tt_current() : NULL);
     timer_sched_locked(o.get());
     if (due_ft && tt_clock_set_seq() != seq) {   /* set meanwhile: a handler may have missed it */
         s->due = tt_due_mono_ns(tt_due_100ns(due_ft, tt_timer_ft_now()), mono_ns());
@@ -4052,7 +4101,7 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
     s->period = period_ms;
     o->u.timer.period_ns = period_ns;
     if (o->sh) o->sh->p->tm_period_ns = period_ns;
-    o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; __atomic_store_n(&o->u.timer.apc_thread, (tt_thread *)NULL, __ATOMIC_RELAXED);
+    o->u.timer.apc = NULL; o->u.timer.apc_arg = NULL; timer_set_apc_thread_locked(o, NULL);
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     timer_sched_locked(o);
     if (due_ft && tt_clock_set_seq() != seq) {

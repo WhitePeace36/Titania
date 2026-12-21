@@ -13,6 +13,8 @@
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
+#include "util/rwlock.h"
+#include "util/fd_io.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -534,7 +536,7 @@ NTSTATUS view_access(ULONG prot, ULONG sec, DWORD *access)
 }
 struct known_sec_meta { dev_t dev; ino_t ino; std::u16string win_path; };
 struct image_view_meta { void *base; size_t size; std::u16string win_path; dev_t dev; ino_t ino; bool has_file; };
-pthread_mutex_t image_view_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t image_view_meta_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<tt_object *, known_sec_meta> *known_secs_map;
 std::map<uintptr_t, image_view_meta> *image_views_meta;
 
@@ -570,7 +572,7 @@ bool eq_u16_ci(const std::u16string &a, const std::u16string &b)
 }
 void forget_known_sec(tt_object *obj)
 {
-    tt::ScopedLock lk(image_view_meta_lock);
+    tt::ScopedWrLock lk(image_view_meta_lock);
     if (known_secs_map) known_secs_map->erase(obj);
 }
 void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
@@ -579,7 +581,7 @@ void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
     struct stat st;
     if (fstat(obj->u.mapping.fd, &st) != 0) return;
     std::u16string wp = known_dll_win_path(dll, wow64);
-    tt::ScopedLock lk(image_view_meta_lock);
+    tt::ScopedWrLock lk(image_view_meta_lock);
     if (!known_secs_map) known_secs_map = new std::unordered_map<tt_object *, known_sec_meta>();
     (*known_secs_map)[obj] = { st.st_dev, st.st_ino, std::move(wp) };
 }
@@ -591,7 +593,7 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     std::u16string wp;
     bool from_known = false;
     if (sec_obj && fst_ok) {
-        tt::ScopedLock lk(image_view_meta_lock);
+        tt::ScopedRdLock lk(image_view_meta_lock);
         if (known_secs_map) {
             auto it = known_secs_map->find(sec_obj);
             if (it != known_secs_map->end() && it->second.dev == fst.st_dev && it->second.ino == fst.st_ino) {
@@ -618,7 +620,7 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     }
     if (wp.empty() && !has_file) return;
     uintptr_t lo = (uintptr_t)base, hi = lo + size;
-    tt::ScopedLock lk(image_view_meta_lock);
+    tt::ScopedWrLock lk(image_view_meta_lock);
     if (!image_views_meta) image_views_meta = new std::map<uintptr_t, image_view_meta>();
     /* Erase any existing entries overlapping [lo, hi) in O(log N + overlaps); entries stay disjoint. */
     auto it = image_views_meta->lower_bound(lo);
@@ -636,7 +638,7 @@ void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
 }
 void forget_image_view_meta(const void *base)
 {
-    tt::ScopedLock lk(image_view_meta_lock);
+    tt::ScopedWrLock lk(image_view_meta_lock);
     if (!image_views_meta) return;
     image_views_meta->erase((uintptr_t)base);
 }
@@ -801,7 +803,7 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
     }
     bool found = false;
     {
-        tt::ScopedLock lk(image_view_meta_lock);
+        tt::ScopedRdLock lk(image_view_meta_lock);
         if (image_views_meta) {
             auto it = image_views_meta->find((uintptr_t)mbi.AllocationBase);
             if (it != image_views_meta->end()) {
@@ -897,13 +899,8 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             if (!in.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
             uint8_t dos[0x40] = {};
-            size_t got = 0;
-            while (got < sizeof dos) {
-                ssize_t r = pread(f->u.file.fd, dos + got, sizeof dos - got, (off_t)got);
-                if (r < 0) { if (errno == EINTR) continue; break; }
-                if (r == 0) break;
-                got += (size_t)r;
-            }
+            ssize_t got_r = tt_pread_some(f->u.file.fd, dos, sizeof dos, 0);
+            size_t got = got_r > 0 ? (size_t)got_r : 0;
             if (got < 2 || dos[0] != 'M' || dos[1] != 'Z') return finish(ST_INVALID_IMAGE_NOT_MZ);
             if (got < sizeof dos) return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
             uint32_t lfanew = 0;
@@ -911,12 +908,8 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             uint8_t sig[0x40] = {};
             size_t sgot = 0;
             if (lfanew <= (uint32_t)INT32_MAX) {
-                while (sgot < sizeof sig) {
-                    ssize_t r = pread(f->u.file.fd, sig + sgot, sizeof sig - sgot, (off_t)lfanew + (off_t)sgot);
-                    if (r < 0) { if (errno == EINTR) continue; break; }
-                    if (r == 0) break;
-                    sgot += (size_t)r;
-                }
+                ssize_t sr = tt_pread_some(f->u.file.fd, sig, sizeof sig, lfanew);
+                if (sr > 0) sgot = (size_t)sr;
             }
             if (sgot >= 2 && sig[0] == 'N' && sig[1] == 'E') {
                 uint8_t exetyp = sgot > 0x36 ? sig[0x36] : 0;
@@ -1226,23 +1219,9 @@ static USHORT section_image_machine(HANDLE sec)
 {
     tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
     if (!o || !(o->u.mapping.prot & SEC_IMAGE) || o->u.mapping.fd < 0) return 0;
-    auto rd = [&](void *p, size_t n, off_t at) {
-        uint8_t *dst = (uint8_t *)p;
-        size_t got = 0;
-        while (got < n) {
-            ssize_t r = pread(o->u.mapping.fd, dst + got, n - got, at + (off_t)got);
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            if (r == 0) break;
-            got += (size_t)r;
-        }
-        return got == n;
-    };
     uint32_t pe = 0;
     USHORT m = 0;
-    if (!rd(&pe, 4, 0x3C) || pe > 0x10000000u || !rd(&m, 2, (off_t)pe + 4)) return 0;
+    if (!tt_pread_all(o->u.mapping.fd, &pe, 4, 0x3C) || pe > 0x10000000u || !tt_pread_all(o->u.mapping.fd, &m, 2, (uint64_t)pe + 4)) return 0;
     return m;
 }
 static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
@@ -1363,7 +1342,7 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
     void *ebase = nullptr;
     std::u16string wp;
     {
-        tt::ScopedLock lk(image_view_meta_lock);
+        tt::ScopedRdLock lk(image_view_meta_lock);
         if (!image_views_meta) return false;
         auto it = image_views_meta->upper_bound((uintptr_t)addr);
         if (it != image_views_meta->begin()) {
@@ -1380,7 +1359,7 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
         if (out) *out = std::move(wp);
         return true;
     }
-    tt::ScopedLock lk(image_view_meta_lock);
+    tt::ScopedWrLock lk(image_view_meta_lock);
     if (image_views_meta) {
         auto it = image_views_meta->find((uintptr_t)ebase);
         if (it != image_views_meta->end() && it->second.win_path == wp)
@@ -2137,6 +2116,7 @@ static_assert(offsetof(NTPSS_MEMORY_BULK_INFORMATION_, NextValidAddress) == 8, "
 pthread_mutex_t g_awe_lock = PTHREAD_MUTEX_INITIALIZER;
 int g_awe_fd = -1;
 uint64_t g_awe_capacity_pages = 0;
+uint64_t g_awe_zeroing_slots = 0;
 std::vector<uint64_t> &awe_free_slots()
 {
     static std::vector<uint64_t> v;
@@ -2189,7 +2169,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
     tt::ScopedLock lk(g_awe_lock);
     auto &p2s = awe_pfn_to_slot();
     auto &slots = awe_free_slots();
-    uint64_t need = (uint64_t)p2s.size() + (uint64_t)want;
+    uint64_t need = (uint64_t)p2s.size() + g_awe_zeroing_slots + (uint64_t)want;
     if (!awe_ensure_fd_locked(need)) {
         ULONG_PTR z = 0;
         memcpy(num_pages, &z, sizeof z);
@@ -2294,11 +2274,12 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
 
     ULONG_PTR freed = 0;
     bool bad = false;
+    std::vector<uint64_t> freed_slots;
+    int awe_fd = -1;
     {
         tt::ScopedLock lk(g_awe_lock);
         auto &p2s = awe_pfn_to_slot();
         auto &v2p = awe_va_to_pfn();
-        auto &slots = awe_free_slots();
 
         std::unordered_set<ULONG_PTR> seen;
         seen.reserve((size_t)count);
@@ -2321,25 +2302,28 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
             if (!unmap_ops.empty())
                 (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
 
-            static const uint8_t zeros[4096] = {};
+            freed_slots.reserve(pfns.size());
+            awe_fd = g_awe_fd;
             for (ULONG_PTR pfn : pfns) {
                 auto it = p2s.find(pfn);
                 if (it == p2s.end()) continue;
-                uint64_t slot = it->second;
+                freed_slots.push_back(it->second);
                 p2s.erase(it);
-                if (g_awe_fd >= 0) {
-                    size_t zoff = 0;
-                    while (zoff < sizeof(zeros)) {
-                        ssize_t w = pwrite(g_awe_fd, zeros + zoff, sizeof(zeros) - zoff, (off_t)(slot * 4096ull + zoff));
-                        if (w < 0 && errno == EINTR) continue;
-                        if (w <= 0) break;
-                        zoff += (size_t)w;
-                    }
-                }
-                slots.push_back(slot);
                 freed++;
             }
+            g_awe_zeroing_slots += freed_slots.size();
         }
+    }
+    if (!bad && !freed_slots.empty()) {
+        if (awe_fd >= 0) {
+            static const uint8_t zeros[4096] = {};
+            for (uint64_t slot : freed_slots)
+                (void)tt_pwrite_all(awe_fd, zeros, sizeof(zeros), slot * 4096ull);
+        }
+        tt::ScopedLock lk(g_awe_lock);
+        auto &slots = awe_free_slots();
+        slots.insert(slots.end(), freed_slots.begin(), freed_slots.end());
+        g_awe_zeroing_slots -= freed_slots.size();
     }
     if (bad) {
         ULONG_PTR z = 0;

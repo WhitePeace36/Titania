@@ -4,6 +4,8 @@
 #include "util/pe_view.h"
 #include "util/endian.h"
 #include "util/random.h"
+#include "util/rwlock.h"
+#include "util/fd_io.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <link.h>
@@ -22,7 +24,8 @@
 
 /* ------------------------------------------------------------------ virtual memory */
 
-typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint8_t flags; uint64_t awe_gen; } region;
+typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint16_t flags; uint64_t awe_gen; } region;
+static constexpr uint16_t REG_F_WRITE_WATCH = 0x100u;
 static uint64_t g_awe_region_gen = 1;
 /* O(log N) AVL tree of non-overlapping VM regions backed by async-signal-safe mmap slabs.
  * Nodes live at stable addresses until freed onto region_free_head, so erasing a node never
@@ -734,7 +737,7 @@ static void region_merge_next(region_node *n)
 /* set the protection (and the state, unless 0) of [a, a+len) across however many regions it
  * covers: overlapping regions are split at the edges, each piece keeps its allocation, and
  * identical adjacent pieces are coalesced back together */
-static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint8_t flag_or = 0)
+static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t flag_or = 0)
 {
     if (!len) return;
     uint8_t *end = a + len;
@@ -746,7 +749,7 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint8_t 
         region r = n->r;
         uint8_t *rb = r.base, *re = r.base + r.size;
         DWORD ns = state ? state : r.state;
-        uint8_t nf = (uint8_t)(r.flags | flag_or);
+        uint16_t nf = (uint16_t)(r.flags | flag_or);
         if (r.prot == prot && r.state == ns && r.flags == nf) {
             last_mod = region_merge_prev(n);
             n = nxt;
@@ -1474,7 +1477,7 @@ struct vm_ref_ht {
     size_t cap = 0, live = 0, used = 0;
 };
 static void *vm_table_grow(void *old, size_t old_n, size_t n, size_t sz);
-static pthread_mutex_t mapped_files_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t mapped_files_lock = PTHREAD_RWLOCK_INITIALIZER;
 static vm_mapped_view *vm_mapped_views;
 static size_t vm_mapped_views_n, vm_mapped_views_cap;
 static vm_view_ht_slot *vm_view_ht;
@@ -1640,7 +1643,7 @@ static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev
 {
     if (!alloc_base || !ino) return;
     uint8_t *base = (uint8_t *)alloc_base;
-    tt::ScopedLock l(mapped_files_lock);
+    tt::ScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx != SIZE_MAX) {
         if (size > vm_mapped_views[idx].size) vm_mapped_views[idx].size = size;
@@ -1662,7 +1665,7 @@ static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
 {
     if (!alloc_base || !size) return;
     uint8_t *base = (uint8_t *)alloc_base;
-    tt::ScopedLock l(mapped_files_lock);
+    tt::ScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx != SIZE_MAX) {
         if (size > vm_mapped_views[idx].size) vm_mapped_views[idx].size = size;
@@ -1684,7 +1687,7 @@ static void vm_mapped_view_remove(void *alloc_base)
 {
     if (!alloc_base) return;
     uint8_t *base = (uint8_t *)alloc_base;
-    tt::ScopedLock l(mapped_files_lock);
+    tt::ScopedWrLock l(mapped_files_lock);
     size_t idx = vm_view_ht_find_locked(base);
     if (idx == SIZE_MAX) return;
     if (vm_mapped_views[idx].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[idx].dev, vm_mapped_views[idx].ino, vm_mapped_views[idx].approx_dev);
@@ -1715,7 +1718,7 @@ void tt_memory_mark_no_change(void *alloc_base)
 {
     mem_lock_enter();
     for (region_node *n = region_lower_bound((const uint8_t *)alloc_base); n && n->r.alloc_base == (uint8_t *)alloc_base; n = region_next(n))
-        rput(n->r.flags, (uint8_t)(n->r.flags | 1));
+        rput(n->r.flags, (uint16_t)(n->r.flags | 1));
     mem_lock_leave();
 }
 /* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
@@ -2038,7 +2041,16 @@ void tt_memory_unregister(void *base)
  * reservation. Without pools (32-bit, TITANIA_VM_LAYOUT=legacy, RLIMIT_AS) the kernel places everything. */
 struct vm_range { uintptr_t lo, hi; };
 static vm_range vm_pool[2048]; static int vm_npool;        /* what was reserved at start: sorted, fixed after it */
-static vm_range *vm_free; static int vm_nfree, vm_capfree; /* the unallocated parts of the pools, sorted (mem_lock) */
+/* Augmented AVL tree of unallocated pool ranges keyed by lo with subtree max_len (mem_lock).
+ * Slab-allocated via mmap + tt_vm_hide_range so nodes live at stable addresses and never call malloc. */
+struct vm_free_node {
+    uintptr_t lo, hi;
+    uintptr_t max_len;
+    vm_free_node *left, *right, *parent;
+    int height;
+};
+static vm_free_node *vm_free_root;
+static vm_free_node *vm_free_slab_head;
 static uintptr_t vm_start = 0x10000;                       /* where bottom-up placement begins */
 uint64_t tt_k32::vm_free_bytes;                             /* atomic: reserved and not allocated */
 bool tt_vm_low;                                            /* pools are in use: program memory lies below 8 TB */
@@ -2054,79 +2066,253 @@ static int vm_pool_of(uintptr_t a, uintptr_t e)
     return vm_pool[lo].lo <= a && e <= vm_pool[lo].hi ? lo : -2;
 }
 static bool vm_touches_pool(uintptr_t a, uintptr_t e) { return vm_npool && vm_pool_of(a, e) != -1; }
-/* the first free range that ends above a */
-static int vm_free_at(uintptr_t a)
+static bool vm_free_pool_grow(void)
 {
-    int lo = 0, hi = vm_nfree;
-    while (lo < hi) { int m = (lo + hi) / 2; if (vm_free[m].hi <= a) lo = m + 1; else hi = m; }
-    return lo;
-}
-static bool vm_free_room(void)
-{
-    if (vm_nfree < vm_capfree) return true;
-    int cap = vm_capfree ? vm_capfree * 2 : 256;
-    void *n = vm_table_grow(vm_free, (size_t)vm_capfree, (size_t)cap, sizeof(vm_range));
-    if (!n) return false;
-    vm_free = (vm_range *)n; vm_capfree = cap;
+    constexpr size_t slab_bytes = 64u << 10;
+    void *p = mmap(nullptr, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    tt_vm_hide_range(p, slab_bytes);
+    vm_free_node *arr = (vm_free_node *)p;
+    int count = (int)(slab_bytes / sizeof(vm_free_node));
+    for (int i = 0; i < count - 1; i++) arr[i].left = &arr[i + 1];
+    arr[count - 1].left = vm_free_slab_head;
+    vm_free_slab_head = &arr[0];
     return true;
 }
-/* take [a, e) out of free range i, which holds it */
-static bool vm_cut(int i, uintptr_t a, uintptr_t e)
+static vm_free_node *vm_free_node_alloc(void)
 {
-    vm_range r = vm_free[i];
-    if (r.lo < a && e < r.hi) {
-        if (!vm_free_room()) return false;
-        memmove(&vm_free[i + 2], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1));
-        vm_free[i].hi = a; vm_free[i + 1] = (vm_range){ e, r.hi }; vm_nfree++;
-    } else if (r.lo < a) vm_free[i].hi = a;
-    else if (e < r.hi) vm_free[i].lo = e;
-    else { memmove(&vm_free[i], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1)); vm_nfree--; }
+    if (!vm_free_slab_head && !vm_free_pool_grow()) return NULL;
+    vm_free_node *n = vm_free_slab_head;
+    vm_free_slab_head = n->left;
+    return n;
+}
+static inline void vm_free_node_free(vm_free_node *n)
+{
+    n->left = vm_free_slab_head;
+    vm_free_slab_head = n;
+}
+static inline int vm_free_h(const vm_free_node *n) { return n ? n->height : 0; }
+static inline void vm_free_update(vm_free_node *n)
+{
+    uintptr_t ml = n->hi - n->lo;
+    if (n->left && n->left->max_len > ml) ml = n->left->max_len;
+    if (n->right && n->right->max_len > ml) ml = n->right->max_len;
+    n->max_len = ml;
+    int lh = vm_free_h(n->left), rh = vm_free_h(n->right);
+    n->height = (lh > rh ? lh : rh) + 1;
+}
+static inline void vm_free_update_up(vm_free_node *n)
+{
+    while (n) { vm_free_update(n); n = n->parent; }
+}
+static inline int vm_free_bf(const vm_free_node *n) { return vm_free_h(n->left) - vm_free_h(n->right); }
+static vm_free_node *vm_free_rot_left(vm_free_node *x)
+{
+    vm_free_node *y = x->right, *p = x->parent;
+    x->right = y->left;
+    if (y->left) y->left->parent = x;
+    y->left = x; x->parent = y; y->parent = p;
+    if (!p) vm_free_root = y;
+    else if (p->left == x) p->left = y;
+    else p->right = y;
+    vm_free_update(x); vm_free_update(y);
+    return y;
+}
+static vm_free_node *vm_free_rot_right(vm_free_node *y)
+{
+    vm_free_node *x = y->left, *p = y->parent;
+    y->left = x->right;
+    if (x->right) x->right->parent = y;
+    x->right = y; y->parent = x; x->parent = p;
+    if (!p) vm_free_root = x;
+    else if (p->left == y) p->left = x;
+    else p->right = x;
+    vm_free_update(y); vm_free_update(x);
+    return x;
+}
+static void vm_free_rebalance(vm_free_node *n)
+{
+    while (n) {
+        vm_free_update(n);
+        int bf = vm_free_bf(n);
+        if (bf > 1) {
+            if (vm_free_bf(n->left) < 0) vm_free_rot_left(n->left);
+            n = vm_free_rot_right(n);
+        } else if (bf < -1) {
+            if (vm_free_bf(n->right) > 0) vm_free_rot_right(n->right);
+            n = vm_free_rot_left(n);
+        }
+        n = n->parent;
+    }
+}
+static void vm_free_insert_node(vm_free_node *n, uintptr_t lo, uintptr_t hi)
+{
+    n->lo = lo; n->hi = hi; n->max_len = hi - lo;
+    n->left = n->right = NULL; n->height = 1;
+    vm_free_node *p = NULL, *cur = vm_free_root;
+    while (cur) {
+        p = cur;
+        cur = lo < cur->lo ? cur->left : cur->right;
+    }
+    n->parent = p;
+    if (!p) vm_free_root = n;
+    else if (lo < p->lo) p->left = n;
+    else p->right = n;
+    vm_free_rebalance(p);
+}
+static bool vm_free_insert(uintptr_t lo, uintptr_t hi)
+{
+    vm_free_node *n = vm_free_node_alloc();
+    if (!n) return false;
+    vm_free_insert_node(n, lo, hi);
+    return true;
+}
+static void vm_free_erase(vm_free_node *z)
+{
+    vm_free_node *rebal = NULL;
+    if (!z->left || !z->right) {
+        vm_free_node *ch = z->left ? z->left : z->right, *p = z->parent;
+        if (ch) ch->parent = p;
+        if (!p) vm_free_root = ch;
+        else if (p->left == z) p->left = ch;
+        else p->right = ch;
+        rebal = p;
+    } else {
+        vm_free_node *s = z->right;
+        while (s->left) s = s->left;
+        if (s->parent == z) {
+            s->left = z->left; s->left->parent = s;
+            s->parent = z->parent;
+            rebal = s;
+        } else {
+            vm_free_node *sp = s->parent, *sr = s->right;
+            sp->left = sr;
+            if (sr) sr->parent = sp;
+            s->left = z->left; s->left->parent = s;
+            s->right = z->right; s->right->parent = s;
+            s->parent = z->parent;
+            rebal = sp;
+        }
+        if (!z->parent) vm_free_root = s;
+        else if (z->parent->left == z) z->parent->left = s;
+        else z->parent->right = s;
+    }
+    vm_free_node_free(z);
+    vm_free_rebalance(rebal);
+}
+static vm_free_node *vm_free_prev(vm_free_node *n)
+{
+    if (!n) return NULL;
+    if (n->left) { n = n->left; while (n->right) n = n->right; return n; }
+    while (n->parent && n == n->parent->left) n = n->parent;
+    return n->parent;
+}
+static vm_free_node *vm_free_last(void)
+{
+    vm_free_node *n = vm_free_root;
+    if (!n) return NULL;
+    while (n->right) n = n->right;
+    return n;
+}
+/* the first free range that ends above a */
+static vm_free_node *vm_free_at(uintptr_t a)
+{
+    vm_free_node *n = vm_free_root, *res = NULL;
+    while (n) {
+        if (n->hi > a) { res = n; n = n->left; }
+        else n = n->right;
+    }
+    return res;
+}
+/* take [a, e) out of free range n, which holds it */
+static bool vm_cut(vm_free_node *n, uintptr_t a, uintptr_t e)
+{
+    uintptr_t rlo = n->lo, rhi = n->hi;
+    if (rlo < a && e < rhi) {
+        vm_free_node *tail = vm_free_node_alloc();
+        if (!tail) return false;
+        n->hi = a;
+        vm_free_update_up(n);
+        vm_free_insert_node(tail, e, rhi);
+    } else if (rlo < a) {
+        n->hi = a;
+        vm_free_update_up(n);
+    } else if (e < rhi) {
+        n->lo = e;
+        vm_free_update_up(n);
+    } else {
+        vm_free_erase(n);
+    }
     __atomic_fetch_sub(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
     return true;
 }
 /* [a, e), inside one pool, is free again. A range that is (partly) free already is a caller's bug: left alone. */
 static void vm_give(uintptr_t a, uintptr_t e)
 {
-    int i = vm_free_at(a);
-    if (i < vm_nfree && vm_free[i].lo < e) {
+    vm_free_node *nxt = vm_free_at(a);
+    if (nxt && nxt->lo < e) {
         if (!mem_warn_kind) { mem_warn_kind = 1; mem_warn_lo = a; mem_warn_hi = e; }
         return;
     }
-    bool prev = i > 0 && vm_free[i - 1].hi == a, next = i < vm_nfree && vm_free[i].lo == e;
-    if (prev && next) { vm_free[i - 1].hi = vm_free[i].hi; memmove(&vm_free[i], &vm_free[i + 1], sizeof(vm_range) * (vm_nfree - i - 1)); vm_nfree--; }
-    else if (prev) vm_free[i - 1].hi = e;
-    else if (next) vm_free[i].lo = a;
-    else {
-        if (!vm_free_room()) return;   /* out of memory for the list: the range stays reserved, unused */
-        memmove(&vm_free[i + 1], &vm_free[i], sizeof(vm_range) * (vm_nfree - i));
-        vm_free[i] = (vm_range){ a, e }; vm_nfree++;
+    vm_free_node *prv = nxt ? vm_free_prev(nxt) : vm_free_last();
+    bool prev = prv && prv->hi == a, next = nxt && nxt->lo == e;
+    if (prev && next) {
+        prv->hi = nxt->hi;
+        vm_free_erase(nxt);
+        vm_free_update_up(prv);
+    } else if (prev) {
+        prv->hi = e;
+        vm_free_update_up(prv);
+    } else if (next) {
+        nxt->lo = a;
+        vm_free_update_up(nxt);
+    } else {
+        if (!vm_free_insert(a, e)) return;   /* out of memory for the tree: the range stays reserved, unused */
     }
     __atomic_fetch_add(&vm_free_bytes, e - a, __ATOMIC_RELAXED);
 }
-/* a free place for span bytes that starts at lo or above and ends at hi or below, aligned: the lowest
- * (Windows' default) or, top_down, the highest. 0: none. *idx: the free range it lies in. */
-static uintptr_t vm_place(size_t span, uintptr_t lo, uintptr_t hi, size_t align, bool top_down, int *idx)
+static uintptr_t vm_place_lo(vm_free_node *n, size_t span, uintptr_t lo, uintptr_t hi, size_t align, vm_free_node **out)
 {
-    if (!vm_nfree || !span || hi < lo) return 0;
-    if (hi > vm_free[vm_nfree - 1].hi - 1) hi = vm_free[vm_nfree - 1].hi - 1;
-    if (!top_down) {
-        for (int i = vm_free_at(lo); i < vm_nfree; i++) {
-            uintptr_t c = vm_free[i].lo > lo ? vm_free[i].lo : lo;
-            c = (c + align - 1) & ~(uintptr_t)(align - 1);
-            if (c < lo || c + span < c || c + span - 1 > hi) break;   /* nothing higher fits either */
-            if (c + span <= vm_free[i].hi) { *idx = i; return c; }
-        }
-        return 0;
+    if (!n || n->max_len < span) return 0;
+    if (n->lo > lo) {
+        if (uintptr_t r = vm_place_lo(n->left, span, lo, hi, align, out)) return r;
     }
-    int i = vm_free_at(hi);
-    if (i == vm_nfree) i--;
-    for (; i >= 0 && vm_free[i].hi > lo; i--) {
-        uintptr_t top = vm_free[i].hi - 1 > hi ? hi + 1 : vm_free[i].hi;
-        if (top < span) break;
-        uintptr_t c = (top - span) & ~(uintptr_t)(align - 1);
-        if (c >= vm_free[i].lo && c >= lo) { *idx = i; return c; }
+    if (n->lo > hi) return 0;
+    if (n->hi > lo && n->hi - n->lo >= span) {
+        uintptr_t start = n->lo > lo ? n->lo : lo;
+        uintptr_t c = (start + align - 1) & ~(uintptr_t)(align - 1);
+        if (c >= start && c + span >= c && c + span - 1 <= hi && c + span <= n->hi) { *out = n; return c; }
     }
+    if (n->hi <= hi) return vm_place_lo(n->right, span, lo, hi, align, out);
     return 0;
+}
+static uintptr_t vm_place_hi(vm_free_node *n, size_t span, uintptr_t lo, uintptr_t hi, size_t align, vm_free_node **out)
+{
+    if (!n || n->max_len < span) return 0;
+    if (n->hi <= hi) {
+        if (uintptr_t r = vm_place_hi(n->right, span, lo, hi, align, out)) return r;
+    }
+    if (n->hi <= lo) return 0;
+    if (n->lo <= hi && n->hi - n->lo >= span) {
+        uintptr_t top = n->hi - 1 > hi ? hi + 1 : n->hi;
+        if (top >= span) {
+            uintptr_t c = (top - span) & ~(uintptr_t)(align - 1);
+            if (c >= n->lo && c >= lo) { *out = n; return c; }
+        }
+    }
+    if (n->lo > lo) return vm_place_hi(n->left, span, lo, hi, align, out);
+    return 0;
+}
+/* a free place for span bytes that starts at lo or above and ends at hi or below, aligned: the lowest
+ * (Windows' default) or, top_down, the highest. 0: none. *out: the free node it lies in. */
+static uintptr_t vm_place(size_t span, uintptr_t lo, uintptr_t hi, size_t align, bool top_down, vm_free_node **out)
+{
+    vm_free_node *last = vm_free_last();
+    if (!last || !span || hi < lo) return 0;
+    if (hi > last->hi - 1) hi = last->hi - 1;
+    if (hi < lo) return 0;
+    return top_down ? vm_place_hi(vm_free_root, span, lo, hi, align, out)
+                    : vm_place_lo(vm_free_root, span, lo, hi, align, out);
 }
 
 static bool beyond_user_space(const void *a);
@@ -2233,30 +2419,30 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
     bool bounded = lo || hi;
     if (span < size) { errno = ENOMEM; return NULL; }
     if (vm_npool) {
-        int i = -1;
+        vm_free_node *fn = NULL;
         if (a) {
             int p = a + span < a ? -2 : vm_pool_of(a, a + span);
             if (p == -2) { errno = EEXIST; return NULL; }
             if (p >= 0) {
-                i = vm_free_at(a);
-                if (i == vm_nfree || vm_free[i].lo > a || a + span > vm_free[i].hi) {
+                fn = vm_free_at(a);
+                if (!fn || fn->lo > a || a + span > fn->hi) {
                     /* Support reserving inside a 64 KiB pool unit whose head/hole was partially released
                      * by NtFreeVirtualMemory(MEM_RELEASE, size != 0): every unit in [a, a + span) must
                      * either be in vm_free or partially occupied by another region without overlapping [a, a + size). */
                     if (!region_overlaps_locked(a, a + size)) {
                         bool ok = true;
                         for (uintptr_t u = a; u < a + span; u += 0x10000) {
-                            int fi = vm_free_at(u);
-                            bool in_free = fi < vm_nfree && vm_free[fi].lo <= u && u + 0x10000 <= vm_free[fi].hi;
+                            vm_free_node *un = vm_free_at(u);
+                            bool in_free = un && un->lo <= u && u + 0x10000 <= un->hi;
                             if (!in_free && !region_overlaps_locked(u, u + 0x10000)) { ok = false; break; }
                         }
                         if (ok) {
                             /* Cut any fully-free 64 KiB units spanned by [a, a + span). */
                             uintptr_t cut_end = a;
                             for (uintptr_t u = a; u < a + span; u += 0x10000) {
-                                int fi = vm_free_at(u);
-                                if (fi < vm_nfree && vm_free[fi].lo <= u && u + 0x10000 <= vm_free[fi].hi) {
-                                    if (!vm_cut(fi, u, u + 0x10000)) { ok = false; break; }
+                                vm_free_node *un = vm_free_at(u);
+                                if (un && un->lo <= u && u + 0x10000 <= un->hi) {
+                                    if (!vm_cut(un, u, u + 0x10000)) { ok = false; break; }
                                 }
                                 cut_end = u + 0x10000;
                             }
@@ -2283,12 +2469,12 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
         } else {
             uintptr_t max = tt_max_app_address();
             if (!hi || hi > max) hi = max;
-            if (!bounded && !top_down) a = vm_place(span, vm_start, hi, align, false, &i);   /* below the start only when all above is taken */
-            if (!a) a = vm_place(span, lo > 0x10000 ? lo : 0x10000, hi, align, top_down, &i);
+            if (!bounded && !top_down) a = vm_place(span, vm_start, hi, align, false, &fn);   /* below the start only when all above is taken */
+            if (!a) a = vm_place(span, lo > 0x10000 ? lo : 0x10000, hi, align, top_down, &fn);
             if (!a) { errno = ENOMEM; return NULL; }
         }
-        if (i >= 0) {
-            if (!vm_cut(i, a, a + span)) { errno = ENOMEM; return NULL; }
+        if (fn) {
+            if (!vm_cut(fn, a, a + span)) { errno = ENOMEM; return NULL; }
             /* a free range of a pool is a fresh reservation (never touched, no access: tt_address_space_init and
              * vm_unmap_locked map it so): a reservation costs no system call, a commit one mprotect. (Mapping
              * over it measured 0.4-1 us more per VirtualAlloc/VirtualFree pair than the kernel's own placement.) */
@@ -2410,11 +2596,11 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
                 /* Pick the highest free pool range holding [c, c + span) with >= 64 MiB contiguous free space
                  * immediately above it, so guest VirtualAlloc(hint, ...) right above ntdll.dll succeeds on
                  * the first probe regardless of where Linux ASLR placed [stack]/[vdso]. */
-                for (int i = vm_nfree - 1; i >= 0; i--) {
-                    uintptr_t rhi = vm_free[i].hi > max_top ? max_top : vm_free[i].hi;
-                    if (rhi <= vm_free[i].lo || rhi - vm_free[i].lo < HEADROOM) continue;
+                for (vm_free_node *n = vm_free_last(); n; n = vm_free_prev(n)) {
+                    uintptr_t rhi = n->hi > max_top ? max_top : n->hi;
+                    if (rhi <= n->lo || rhi - n->lo < HEADROOM) continue;
                     uintptr_t cap = (rhi - HEADROOM) & ~(uintptr_t)0xFFFF;
-                    if (cap >= span && cap - span >= vm_free[i].lo && cap > 0x10000) {
+                    if (cap >= span && cap - span >= n->lo && cap > 0x10000) {
                         vm_image_hi = cap - 1;
                         vm_builtin_hi = vm_image_hi;
                         break;
@@ -2587,9 +2773,9 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
 {
     if (!vm_npool) return (uintptr_t)-1;
-    uintptr_t max = tt_max_app_address(); int i;
+    uintptr_t max = tt_max_app_address(); vm_free_node *fn = NULL;
     mem_lock_enter();
-    uintptr_t a = vm_place(up64k(size), lo > 0x10000 ? lo : 0x10000, !hi || hi > max ? max : hi, align < 0x10000 ? 0x10000 : align, top_down, &i);
+    uintptr_t a = vm_place(up64k(size), lo > 0x10000 ? lo : 0x10000, !hi || hi > max ? max : hi, align < 0x10000 ? 0x10000 : align, top_down, &fn);
     mem_lock_leave();
     return a;
 }
@@ -2608,7 +2794,8 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             errno = ENOTSUP;
             return NULL;
         }
-        uint8_t rflags = (type & 0x400000) ? 2 : (type & 0x40000 /* MEM_RESERVE_PLACEHOLDER */) ? 4 : 0;   /* 2: AWE, 4: placeholder */
+        uint16_t rflags = (uint16_t)(((type & 0x400000) ? 2u : (type & 0x40000 /* MEM_RESERVE_PLACEHOLDER */) ? 4u : 0u) |
+                                     ((type & 0x200000) ? REG_F_WRITE_WATCH : 0u));   /* 2: AWE, 4: placeholder, 0x100: write-watch */
         uint64_t agen = (rflags & 2) ? __atomic_fetch_add(&g_awe_region_gen, 1, __ATOMIC_RELAXED) : 0;
         region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags, agen });
     }
@@ -2697,14 +2884,13 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
     struct pending_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool found; bool approx; };
     std::vector<pending_view> pending;
     {
-        tt::ScopedLock l(mapped_files_lock);
+        tt::ScopedRdLock l(mapped_files_lock);
         if (!vm_mapped_views_n) return false;
-        if (vm_mapped_unresolved > 0) {
-            pending.reserve(vm_mapped_unresolved);
-            for (size_t i = 0; i < vm_mapped_views_n; i++) {
-                const auto &v = vm_mapped_views[i];
-                if (!v.resolved) pending.push_back({ v.base, v.size, 0, 0, v.gen, false, false });
-            }
+        if (vm_mapped_unresolved == 0) return vm_mapped_has_ref_locked(dev, ino);
+        pending.reserve(vm_mapped_unresolved);
+        for (size_t i = 0; i < vm_mapped_views_n; i++) {
+            const auto &v = vm_mapped_views[i];
+            if (!v.resolved) pending.push_back({ v.base, v.size, 0, 0, v.gen, false, false });
         }
     }
     if (!pending.empty()) {
@@ -2762,7 +2948,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
                 }
             }
             fclose(f);
-            tt::ScopedLock l(mapped_files_lock);
+            tt::ScopedWrLock l(mapped_files_lock);
             for (const auto &p : pending) {
                 size_t idx = vm_view_ht_find_locked(p.base);
                 if (idx != SIZE_MAX) {
@@ -2782,7 +2968,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
             return vm_mapped_has_ref_locked(dev, ino);
         }
     }
-    tt::ScopedLock l(mapped_files_lock);
+    tt::ScopedRdLock l(mapped_files_lock);
     return vm_mapped_has_ref_locked(dev, ino);
 }
 /* MEM_RESET / MEM_RESET_UNDO (under mem_lock) on the committed private writable pages of [a, a + size): only those can
@@ -2923,7 +3109,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             if (type & MEM_COMMIT) placeholder_again();
             mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
         }
-        rput(n->r.flags, (uint8_t)8);   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
+        rput(n->r.flags, (uint16_t)(8u | ((type & 0x200000) ? REG_F_WRITE_WATCH : 0u)));   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
         rput(n->r.alloc_prot, prot);
         rput(n->r.state, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE));
         rput(n->r.prot, (DWORD)((type & MEM_COMMIT) ? prot : 0));
@@ -3172,8 +3358,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             if (mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
                 mem_lock_leave(); return (NTSTATUS)0xC0000017;
             }
-            extern void tt_write_watch_remove(void *base);
-            tt_write_watch_remove(ab);
+            if (n->r.flags & REG_F_WRITE_WATCH) {
+                extern void tt_write_watch_remove(void *base);
+                tt_write_watch_remove(ab);
+            }
             for (region_node *k = region_find(ab); k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
             region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
             wb_base = ab; wb_size = total;
@@ -3210,8 +3398,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                 vf_tr_kind = 1; vf_tr_ab = ab; vf_tr_total = total;
                 vf_tr_rbase = n->r.base; vf_tr_rsize = n->r.size; vf_tr_rtype = n->r.type;
             }
-            extern void tt_write_watch_remove(void *base);
-            tt_write_watch_remove(ab);
+            if (n->r.flags & REG_F_WRITE_WATCH) {
+                extern void tt_write_watch_remove(void *base);
+                tt_write_watch_remove(ab);
+            }
             for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
             vm_release_subrange_locked(ab, total, true);
             wb_base = ab; wb_size = total;
@@ -3223,8 +3413,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             if (!range_in_allocation(n, a_pg, sz, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
             if (a_pg == ab && sz == total) {
                 if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
-                extern void tt_write_watch_remove(void *base);
-                tt_write_watch_remove(ab);
+                if (n->r.flags & REG_F_WRITE_WATCH) {
+                    extern void tt_write_watch_remove(void *base);
+                    tt_write_watch_remove(ab);
+                }
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
                 vm_release_subrange_locked(ab, total, true);
                 wb_base = ab; wb_size = total;
@@ -3233,6 +3425,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                  * by releasing [a_pg, end) and re-anchoring any surviving tail regions at alloc_base = end.
                  * AWE (MEM_PHYSICAL, flags & 2) does not support partial release. */
                 if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
+                bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
                 uint8_t *end = a_pg + sz;
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                     region_node *nxt = region_next(k);
@@ -3246,8 +3439,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                     k = nxt;
                 }
                 vm_release_subrange_locked(a_pg, sz, true);
-                extern void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t rel_size);
-                tt_write_watch_on_partial_release(ab, a_pg, sz);
+                if (is_ww) {
+                    extern void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t rel_size);
+                    tt_write_watch_on_partial_release(ab, a_pg, sz);
+                }
                 wb_base = a_pg; wb_size = sz;
             }
         }
@@ -3281,8 +3476,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             mem_lock_leave();
             return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
         }
-        extern void tt_write_watch_rearm(void *addr, size_t size);
-        tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
+        if (n->r.flags & REG_F_WRITE_WATCH) {
+            extern void tt_write_watch_rearm(void *addr, size_t size);
+            tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
+        }
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
         if (__builtin_expect(tt_debug >= 2, 0)) {
             vf_tr_kind = 2; vf_tr_ab = a; vf_tr_total = (size_t)size; vf_tr_req = (size_t)req_size;
@@ -4448,6 +4645,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
     DWORD old_prot = n->r.prot, rtype = n->r.type;   /* (written to the caller's pointer once mem_lock is dropped) */
+    bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
     uint8_t *vp_tr_base = nullptr; size_t vp_tr_size = 0; DWORD vp_tr_state = 0;
     if (__builtin_expect(tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08, 0)) {
@@ -4498,8 +4696,10 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     if (rtype == MEM_PRIVATE) {
         maybe_shrink_stack_limit((uintptr_t)a, len, prot);
-        extern void tt_write_watch_on_protect(void *addr, size_t size);
-        tt_write_watch_on_protect(a, len);
+        if (is_ww) {
+            extern void tt_write_watch_on_protect(void *addr, size_t size);
+            tt_write_watch_on_protect(a, len);
+        }
     }
     if (__builtin_expect((prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
     if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
@@ -5541,22 +5741,6 @@ static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
  * file views, and what host libraries (Vulkan drivers: mapped buffers the program sees) map. What ld.so loaded
  * before stays where it is. Large-address-aware programs keep all 4 GiB. */
 bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
-static int64_t pread_full(int fd, void *buf, size_t n, off_t off)
-{
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        if (off < 0 || (uint64_t)off > (uint64_t)INT64_MAX - got) { errno = EOVERFLOW; return -1; }
-        ssize_t r = pread(fd, p + got, n - got, (off_t)((uint64_t)off + got));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    return (int64_t)got;
-}
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
 void tt_vm_seal_above_user_limit(void) {}
@@ -5611,10 +5795,15 @@ void tt_address_space_init(const char *exe, char **argv)
     fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     static char buf[1 << 20];
-    size_t n = 0; ssize_t r;
-    while (n < sizeof buf - 1 && (r = read(fd, buf + n, sizeof buf - 1 - n)) > 0) n += (size_t)r;
+    size_t n = 0; ssize_t r = 0;
+    while (n < sizeof buf - 1) {
+        r = read(fd, buf + n, sizeof buf - 1 - n);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
     close(fd);
-    if (n >= sizeof buf - 1) return;
+    if (r < 0 || n >= sizeof buf - 1) return;
     buf[n] = 0;
     const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
     /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
@@ -5690,12 +5879,11 @@ void tt_address_space_init(const char *exe, char **argv)
             tt_vm_hide_range((void *)a, e - a);
         }
     }
-    vm_capfree = vm_npool + 256;
-    vm_free = (vm_range *)vm_table_grow(nullptr, 0, (size_t)vm_capfree, sizeof(vm_range));
-    if (!vm_free) { vm_npool = 0; return; }
-    memcpy(vm_free, vm_pool, sizeof(vm_range) * vm_npool); vm_nfree = vm_npool;
     uint64_t total = 0;
-    for (int i = 0; i < vm_npool; i++) total += vm_pool[i].hi - vm_pool[i].lo;
+    for (int i = 0; i < vm_npool; i++) {
+        if (!vm_free_insert(vm_pool[i].lo, vm_pool[i].hi)) { vm_npool = 0; return; }
+        total += vm_pool[i].hi - vm_pool[i].lo;
+    }
     __atomic_store_n(&vm_free_bytes, total, __ATOMIC_RELAXED);
     tt_vm_low = true;
     { const char *tm = getenv("TITANIA_VM_TEST"); vm_test_remap_fail = tm && !strcmp(tm, "remapfail"); }
@@ -5714,9 +5902,9 @@ void tt_address_space_init(const char *exe, char **argv)
         extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: the program's kind, 0 unless its switch is on */
         const uintptr_t eos_lo = (uintptr_t)0x700100000000ull, eos_hi = eos_lo + 0x10000;
         if (exe && tt_anticheat_main_launcher() == 2) {
-            int i = vm_free_at(eos_lo);
+            vm_free_node *fn = vm_free_at(eos_lo);
             /* Keep [eos_lo, eos_hi) PROT_NONE during startup so host mmap(NULL)s stay in [6 TB, 8 TB); unmapped in tt_vm_release_eos_page() before guest entry. */
-            if (i < vm_nfree && vm_free[i].lo <= eos_lo && eos_hi <= vm_free[i].hi && vm_cut(i, eos_lo, eos_hi)) {
+            if (fn && fn->lo <= eos_lo && eos_hi <= fn->hi && vm_cut(fn, eos_lo, eos_hi)) {
                 eos_pending_lo = eos_lo;
                 eos_pending_sz = eos_hi - eos_lo;
             } else tt_log("vm: the range of the EOS bootstrapper's system-call page (%#lx) is not free\n", (unsigned long)eos_lo);
@@ -5732,8 +5920,8 @@ void tt_address_space_init(const char *exe, char **argv)
     fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     uint8_t h[0x40]; uint32_t pe = 0; uint8_t nt[24 + 72];
-    if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
-        pread_full(fd, nt, sizeof nt, (off_t)pe) == (int64_t)sizeof nt && !memcmp(nt, "PE\0\0", 4) && tt_rd16_le(nt + 24) == 0x20B &&
+    if (tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
+        tt_pread_all(fd, nt, sizeof nt, (uint64_t)pe) && !memcmp(nt, "PE\0\0", 4) && tt_rd16_le(nt + 24) == 0x20B &&
         (tt_rd16_le(nt + 24 + 70) & 0x20)) {
         uint32_t rnd = 0;
         if (!tt_getrandom_full(&rnd, sizeof rnd, 0)) rnd = (uint32_t)getpid() * 2654435761u;
@@ -5797,27 +5985,27 @@ static void preload_host_libraries(void)
 static bool imports_graphics(int fd)
 {
     uint8_t hdr[4096];
-    int64_t got = pread_full(fd, hdr, sizeof hdr, 0);
+    ssize_t got = tt_pread_some(fd, hdr, sizeof hdr, 0);
     if (got < 0x40) return false;
     tt_pe_view pe{};
     uint32_t imp_rva = 0, imp_size = 0;
     if (!tt_pe_parse(hdr, (size_t)got, &pe) || !tt_pe_dir(&pe, 1u, &imp_rva, &imp_size) || !imp_rva) return false;
     const uint8_t *sec = hdr + pe.sections_off;
-    auto off = [&](uint32_t rva) -> off_t {
+    auto off = [&](uint32_t rva) -> int64_t {
         for (uint16_t i = 0; i < pe.num_sections; i++) {
             uint32_t va = tt_pe_rd32(sec + i * 40u + 12u), raw = tt_pe_rd32(sec + i * 40u + 16u), ptr = tt_pe_rd32(sec + i * 40u + 20u);
-            if (rva >= va && (rva - va) < raw) return (off_t)((uint64_t)ptr + (rva - va));
+            if (rva >= va && (rva - va) < raw) return (int64_t)((uint64_t)ptr + (rva - va));
         }
         return -1;
     };
     static const char *const gfx[] = { "d3d8", "d3d9", "d3d10", "d3d11", "d3d12", "dxgi", "ddraw", "opengl32", "vulkan-1", "d3dx", "d2d1" };
     for (uint32_t i = 0; i < 512 && (i + 1) * 20 <= (imp_size ? imp_size : 512 * 20); i++) {
         uint8_t d[20]; char name[32] = "";
-        off_t o = off(imp_rva + i * 20);
+        int64_t o = off(imp_rva + i * 20);
         uint32_t name_rva = 0;
-        if (o < 0 || pread_full(fd, d, 20, o) != 20 || !(name_rva = tt_rd32_le(d + 12))) break;
-        off_t no = off(name_rva);
-        if (no < 0 || pread_full(fd, name, sizeof name - 1, no) <= 0) continue;
+        if (o < 0 || !tt_pread_all(fd, d, 20, (uint64_t)o) || !(name_rva = tt_rd32_le(d + 12))) break;
+        int64_t no = off(name_rva);
+        if (no < 0 || tt_pread_some(fd, name, sizeof name - 1, (uint64_t)no) <= 0) continue;
         for (const char *g : gfx) if (!strncasecmp(name, g, strlen(g))) return true;
     }
     return false;
@@ -5830,11 +6018,11 @@ void tt_address_space_init(const char *exe, char **argv)
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
-        if (pread_full(fd, h, sizeof h, 0) == (int64_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
-            pread_full(fd, fh, sizeof fh, (off_t)pe) == (int64_t)sizeof fh && !memcmp(fh, "PE\0\0", 4)) {
+        if (tt_pread_all(fd, h, sizeof h, 0) && h[0] == 'M' && h[1] == 'Z' && (pe = tt_rd32_le(h + 0x3C), true) &&
+            tt_pread_all(fd, fh, sizeof fh, (uint64_t)pe) && !memcmp(fh, "PE\0\0", 4)) {
             laa = laa || (tt_rd16_le(fh + 4 + 18) & 0x20);   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
             uint32_t base = 0, size = 0;   /* ImageBase, SizeOfImage (PE32 optional header +28, +56) */
-            if (pread_full(fd, &base, 4, (off_t)pe + 24 + 28) == 4 && pread_full(fd, &size, 4, (off_t)pe + 24 + 56) == 4 &&
+            if (tt_pread_all(fd, &base, 4, (uint64_t)pe + 24 + 28) && tt_pread_all(fd, &size, 4, (uint64_t)pe + 24 + 56) &&
                 base >= 0x10000u && size && size <= 0x80000000u - base) {
                 vm_exe_lo = base; vm_exe_hi = up64k((uintptr_t)base + size);
             }
@@ -5842,7 +6030,7 @@ void tt_address_space_init(const char *exe, char **argv)
         /* a GUI program: most engines load their renderer through a DLL of their own or by name, which the
          * program's import table does not show */
         uint16_t subsystem = 0;
-        bool gui = pe && pread_full(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
+        bool gui = pe && tt_pread_all(fd, &subsystem, 2, (uint64_t)pe + 24 + 68) && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
         const char *pre = getenv("TITANIA_PRELOAD_GPU");
         if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) {
             extern void tt_set_driver_exe_name_path(const char *path);   /* opengl.cpp */

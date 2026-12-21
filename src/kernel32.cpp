@@ -1070,7 +1070,7 @@ static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
 {
     if (!h || !p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool dbg, only;
-    if (!tt_dbg_query(h, &dbg, &only)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_dbg_query(h, &dbg, &only)) { tt_set_last_nt_error((NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */); return FALSE; }
     *p = dbg;
     return TRUE;
 }

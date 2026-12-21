@@ -862,9 +862,21 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  bool pipe_rd_pend = false;
                  bool skip_pipe_done = false;
                  tt_thread *issuer_th = nullptr;
-                 bool inflight_tracked = false; };
+                 bool inflight_tracked = false;
+                 size_t pend_idx = SIZE_MAX; };
 pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<pending *> pend;
+inline void pend_push_locked(pending *p) { p->pend_idx = pend.size(); pend.push_back(p); }
+inline void pend_erase_locked(pending *p)
+{
+    size_t i = p->pend_idx;
+    if (i >= pend.size() || pend[i] != p) return;
+    pending *last = pend.back();
+    pend[i] = last;
+    last->pend_idx = i;
+    pend.pop_back();
+    p->pend_idx = SIZE_MAX;
+}
 void inflight_begin(pending *p)
 {
     p->inflight_tracked = true;
@@ -1073,7 +1085,7 @@ void *worker(void *arg)
     bool cancelled;
     {
         tt::ScopedLock l(pend_lock);
-        for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; }
+        pend_erase_locked(p);
         if ((cancelled = p->cancelled)) tt_cancel_finishing(true);
     }
     complete_pending(p, status, bytes);
@@ -1262,7 +1274,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
-        if (!closed) pend.push_back(p);
+        if (!closed) pend_push_locked(p);
         else tt_cancel_finishing(true);
     }
     if (closed) {
@@ -1284,7 +1296,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
-        { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
+        { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
         close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
@@ -1339,7 +1351,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
-        if (!closed) pend.push_back(p);
+        if (!closed) pend_push_locked(p);
         else tt_cancel_finishing(true);
     }
     if (closed) {
@@ -1360,7 +1372,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     if (!ok) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
-        { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
+        { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
         close(p->cancel); inflight_end(p); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);

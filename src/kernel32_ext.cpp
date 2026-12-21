@@ -96,16 +96,8 @@ static WINAPI int tt_MulDiv(int a, int b, int c)
     if (q > (uint64_t)INT32_MAX + (neg ? 1 : 0)) return -1;
     return neg ? -(int)q : (int)q;
 }
-static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
+static WINAPI __attribute__((noinline, cold)) void get_thread_stack_limits_slow(ULONG_PTR *low, ULONG_PTR *high)
 {
-    /* Windows reads the TEB: DeallocationStack (the reservation's bottom, guard pages included) to StackBase, which
-     * also follows a fiber switch */
-    tt_thread *t = tt_current();
-    if (t && t->teb && *(ULONG_PTR *)(t->teb + TEB_StackBase)) {
-        if (low) *low = *(ULONG_PTR *)(t->teb + TEB_DeallocationStack);
-        if (high) *high = *(ULONG_PTR *)(t->teb + TEB_StackBase);
-        return;
-    }
     pthread_attr_t a; void *addr; size_t sz;
     if (!pthread_getattr_np(pthread_self(), &a) && !pthread_attr_getstack(&a, &addr, &sz)) {
         if (low) *low = (ULONG_PTR)addr;
@@ -115,6 +107,18 @@ static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *hig
     }
     if (low) *low = 0;
     if (high) *high = 0;
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
+{
+    /* Windows reads the TEB: DeallocationStack (the reservation's bottom, guard pages included) to StackBase, which
+     * also follows a fiber switch */
+    tt_thread *t = tt_current();
+    if (__builtin_expect(t && t->teb && *(ULONG_PTR *)(t->teb + TEB_StackBase), 1)) {
+        if (low) *low = *(ULONG_PTR *)(t->teb + TEB_DeallocationStack);
+        if (high) *high = *(ULONG_PTR *)(t->teb + TEB_StackBase);
+        return;
+    }
+    get_thread_stack_limits_slow(low, high);
 }
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -158,10 +162,18 @@ static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 |
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp: 0-XMM rdtscp/sched_getcpu */
+static WINAPI __attribute__((noinline, cold)) void proc_num_fault_ms(void *p, NTSTATUS st)
+{
+    ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
+    tt_RaiseException((DWORD)st, 0, 2, info);
+}
 static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p)
 {
-    NTSTATUS pst = 0;
-    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) return;
+    NTSTATUS pst = (NTSTATUS)0xC0000005;
+    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) {
+        proc_num_fault_ms(p, pst);
+        if (pst != (NTSTATUS)0x80000001) return;
+    }
     DWORD cpu = tt_current_cpu_rdtscp_ms();
     p->Group = 0;
     p->Number = (BYTE)cpu;

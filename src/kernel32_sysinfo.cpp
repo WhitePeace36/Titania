@@ -70,7 +70,7 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
     uint64_t xcr0 = 0;
     if (osxsave) { unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); xcr0 = ((uint64_t)hi << 32) | lo; }
     bool ymm = (xcr0 & 6) == 6, zmm = ymm && (xcr0 & 0xE0) == 0xE0;
-    uint64_t m = 1ull << 63;                               /* initialized sentinel */
+    uint64_t m = 0;
     m |= 1ull << 2;                                        /* PF_COMPARE_EXCHANGE_DOUBLE */
     if ((d >> 23) & 1) m |= 1ull << 3;                     /* MMX */
     if ((d >> 25) & 1) m |= 1ull << 6;                     /* XMMI (SSE) */
@@ -114,18 +114,28 @@ __attribute__((noinline)) static uint64_t compute_processor_features(void)
     __atomic_store_n(&proc_feature_mask, m, __ATOMIC_RELEASE);
     return m;
 }
-static WINAPI __attribute__((noinline, cold)) uint64_t ms_compute_processor_features(void)
+static WINAPI __attribute__((noinline, cold)) BOOL processor_feature_slow_ms(DWORD f)
 {
-    return compute_processor_features();
+    extern bool tt_kuser_page(void);
+    if (tt_kuser_page()) return *(const volatile uint8_t *)((uintptr_t)0x7FFE0274u + f);
+    uint64_t m = __atomic_load_n(&proc_feature_mask, __ATOMIC_ACQUIRE);
+    if (!m) m = compute_processor_features();
+    return (BOOL)((m >> f) & 1);
 }
 extern "C" WINAPI __attribute__((no_stack_protector)) BOOL tt_processor_feature_ms(DWORD f)
 {
-    if (f >= 63) return 0;
+    if (f >= 64) return 0;
+    if (__builtin_expect(__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 1))
+        return *(const volatile uint8_t *)((uintptr_t)0x7FFE0274u + f);
+    return processor_feature_slow_ms(f);
+}
+BOOL tt_processor_feature(DWORD f)
+{
+    if (f >= 64) return 0;
     uint64_t m = __atomic_load_n(&proc_feature_mask, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!m, 0)) m = ms_compute_processor_features();
+    if (__builtin_expect(!m, 0)) m = compute_processor_features();
     return (BOOL)((m >> f) & 1);
 }
-BOOL tt_processor_feature(DWORD f) { return tt_processor_feature_ms(f); }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_feature_ms(f); }
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
@@ -669,6 +679,11 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
 }
 /* the Linux CPU behind a logical processor index (-1: none) */
 int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 && index < t.n ? t.ids[index] : -1; }
+static uint64_t cached_clk_tck(void)
+{
+    static const uint64_t hz = [] { long v = sysconf(_SC_CLK_TCK); return v > 0 ? (uint64_t)v : 100ull; }();
+    return hz;
+}
 void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_out)
 {
     memset(out, 0, sizeof *out * (size_t)(n > 0 ? n : 0));
@@ -676,8 +691,7 @@ void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_ou
     FILE *f = fopen("/proc/stat", "re");
     if (!f) return;
     const topo &t = get_topo();
-    long hz = sysconf(_SC_CLK_TCK);
-    uint64_t hz_ = hz > 0 ? (uint64_t)hz : 100;
+    uint64_t hz_ = cached_clk_tck();
     auto ft = [hz_](unsigned long long ticks) { return (uint64_t)ticks / hz_ * 10000000ull + (uint64_t)ticks % hz_ * 10000000ull / hz_; };
     char line[512];
     while (fgets(line, sizeof line, f)) {
@@ -752,9 +766,9 @@ static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, 
         if (end == p) return false;
         p = end;
     }
-    long hz = sysconf(_SC_CLK_TCK);
-    *utime = v[14] * 10000000ull / (uint64_t)hz; *stime = v[15] * 10000000ull / (uint64_t)hz;
-    *start = v[22] * 10000000ull / (uint64_t)hz;
+    uint64_t hz = cached_clk_tck();
+    *utime = v[14] * 10000000ull / hz; *stime = v[15] * 10000000ull / hz;
+    *start = v[22] * 10000000ull / hz;
     return true;
 }
 /* a start time in ticks since boot as a FILETIME */

@@ -120,18 +120,28 @@ static size_t dyn_dead_count;
 static uint64_t dyn_seq;
 static std::unordered_map<RUNTIME_FUNCTION *, std::vector<dyn_table *>> dyn_by_table;
 static std::unordered_set<dyn_table *> dyn_growables;
-static dyn_snap *dyn_cur;         /* atomic RCU snapshot: read lock-free in lookup_entry / signal handlers */
-static dyn_retire *dyn_retired;   /* deferred frees (dyn_lock) while dyn_readers > 0 */
-static unsigned dyn_readers;      /* atomic active readers of dyn_cur */
+alignas(64) static dyn_snap *dyn_cur;         /* atomic RCU snapshot on its own cache line */
+static dyn_retire *dyn_retired;               /* deferred frees (dyn_lock) while any reader stripe > 0 */
+struct alignas(64) dyn_reader_stripe { unsigned n; };
+static dyn_reader_stripe dyn_reader_stripes[64];
 static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static inline unsigned dyn_stripe_idx(void)
+{
+    uintptr_t id = (uintptr_t)pthread_self();
+    id ^= id >> 16;
+    id *= 0x45d9f3bu;
+    return (unsigned)((id ^ (id >> 16)) & 63u);
+}
 static inline bool dyn_entry_less(const dyn_entry &a, const dyn_entry &b)
 {
     return a.start != b.start ? a.start < b.start : a.d->seq < b.d->seq;
 }
 static void dyn_reclaim_locked(void)
 {
-    if (!dyn_retired || __atomic_load_n(&dyn_readers, __ATOMIC_SEQ_CST) != 0) return;
+    if (!dyn_retired) return;
+    for (size_t i = 0; i < 64; i++)
+        if (__atomic_load_n(&dyn_reader_stripes[i].n, __ATOMIC_SEQ_CST) != 0) return;
     dyn_retire *r = dyn_retired;
     dyn_retired = NULL;
     while (r) { dyn_retire *next = r->retire_next; free(r); r = next; }
@@ -393,7 +403,8 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     if (mod_known) *known_code = true;
     if (mod_base) *base = mod_base;
     if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
-        __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
+        unsigned stripe = dyn_stripe_idx();
+        __atomic_fetch_add(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_SEQ_CST);
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
         struct dyn_cb_hit { RUNTIME_FUNCTION *(WINAPI *cb)(DWORD64, void *); void *ctx; DWORD64 base; } cbs[16];
         size_t ncbs = 0;
@@ -407,7 +418,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
             }
             return true;
         });
-        __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_RELEASE);
         if (!fe && allow_cb) {
             for (size_t i = 0; i < ncbs; i++) {
                 { tt::AppCall app; fe = cbs[i].cb(pc, cbs[i].ctx); }   /* guest JIT callback: never in signal context or under dyn_lock */
@@ -454,7 +465,8 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
     }
     bool hit_growable = false;
     if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
+        unsigned stripe = dyn_stripe_idx();
+        __atomic_fetch_add(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_SEQ_CST);
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
         RUNTIME_FUNCTION *tab = NULL;
         DWORD64 tab_base = 0;
@@ -477,7 +489,7 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
             }
             return true;
         });
-        __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_RELEASE);
         if (tab) {
             if (base) *base = tab_base;
             if (len) *len = tab_len;

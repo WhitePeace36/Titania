@@ -3,7 +3,9 @@
 #include "module_lookup.h"
 #include "util/pe_view.h"
 #include "util/rwlock.h"
+#include "util/fd_io.h"
 #include "nt_internal.h"
+#include <map>
 #include <unordered_map>
 extern bool tt_fd_path(int fd, std::string *out);
 
@@ -29,28 +31,12 @@ void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, v
 #define MFD_EXEC 0x0010U
 #endif
 namespace {
-int64_t pread_all(int fd, void *buf, size_t len, uint64_t off)
-{
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < len) {
-        if (off > (uint64_t)INT64_MAX - got) { errno = EOVERFLOW; return -1; }
-        ssize_t r = pread(fd, p + got, len - got, (off_t)(off + got));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    return (int64_t)got;
-}
 struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; bool pe64; };
 /* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
 bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
 {
     hdr.assign(4096, 0);
-    int64_t n = pread_all(fd, hdr.data(), hdr.size(), 0);
+    ssize_t n = tt_pread_some(fd, hdr.data(), hdr.size(), 0);
     if (n < 0x40) return false;
     tt_pe_view pe{};
     if (!tt_pe_parse(hdr.data(), (size_t)n, &pe, false)) return false;
@@ -59,7 +45,7 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
     if (!pe.sections_in_buf) {
         if ((uint64_t)n != hdr.size() || need > (16u << 20)) return false;
         hdr.assign(need, 0);
-        n = pread_all(fd, hdr.data(), need, 0);
+        n = tt_pread_some(fd, hdr.data(), need, 0);
         if (n < 0 || !tt_pe_parse(hdr.data(), (size_t)n, &pe, true)) return false;
     }
     l->pe64 = pe.is_pe64;
@@ -94,8 +80,8 @@ DWORD win_prot_of_rwx(uint8_t m)
     if (m & 2u) return 0x08;
     return (m & 1u) ? 0x02 : 0x01;
 }
-struct image_view { uint8_t *base; size_t size; };
-std::vector<image_view> image_views;
+std::map<uintptr_t, size_t> image_views;
+size_t image_views_n;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
@@ -168,7 +154,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
     auto fill_image = [&](uint8_t *dst) -> bool {
         size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), img_size);
-        if (pread_all(fd, dst, hbytes, 0) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+        if (tt_pread_some(fd, dst, hbytes, 0) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, rptr;
@@ -176,7 +162,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
             uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
             if (!rptr || !n || va >= img_size) continue;
             if (n > img_size - va) n = (uint32_t)(img_size - va);
-            if (pread_all(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+            if (tt_pread_some(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         }
         /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
          * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003). */
@@ -227,26 +213,36 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         }
     }
     tt::ScopedLock lk(image_views_lock);
-    image_views.push_back({ base, view_sz });
+    image_views[(uintptr_t)base] = view_sz;
+    __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
     return base;
 }
 /* the base and extent of a SEC_IMAGE view containing p (or starting at p when exact_base is true),
- * removed atomically from the list */
+ * removed atomically from the map */
 bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *size_out)
 {
+    if (!__atomic_load_n(&image_views_n, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock lk(image_views_lock);
+    if (image_views.empty()) return false;
     uintptr_t a = (uintptr_t)p;
-    for (size_t i = 0; i < image_views.size(); i++) {
-        uintptr_t lo = (uintptr_t)image_views[i].base;
-        size_t sz = image_views[i].size;
-        if (exact_base ? (a == lo) : (a >= lo && a - lo < sz)) {
-            *base_out = image_views[i].base;
-            *size_out = sz;
-            image_views.erase(image_views.begin() + i);
-            return true;
-        }
+    if (exact_base) {
+        auto it = image_views.find(a);
+        if (it == image_views.end()) return false;
+        *base_out = (void *)it->first;
+        *size_out = it->second;
+        image_views.erase(it);
+        __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
+        return true;
     }
-    return false;
+    auto it = image_views.upper_bound(a);
+    if (it == image_views.begin()) return false;
+    --it;
+    if (a - it->first >= it->second) return false;
+    *base_out = (void *)it->first;
+    *size_out = it->second;
+    image_views.erase(it);
+    __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
+    return true;
 }
 } // namespace
 

@@ -6962,3 +6962,23 @@ src/kernelbase_win10_sec.cpp   ^wave_1419_hunt5_sync\b
 src/process_suspend.cpp        ^wave_1419_hunt5_sync\b
 src/dshow_classes.cpp          ^wave_1419_hunt5_sync\b
 tests/wave_1419_hunt5_sync.c   ^wave_1419_hunt5_sync\b
+
+# test_hunt5_vm_sync: Wave 1422 (Hunt-5 VM, Sync, Contention, Scaling & Win11 Parity)
+src/writewatch.cpp             ^test_hunt5_vm_sync\b
+src/kernel32_vm.cpp            ^test_hunt5_vm_sync\b
+src/ntdll_vm.cpp               ^test_hunt5_vm_sync\b
+src/sync.cpp                   ^test_hunt5_vm_sync\b
+src/iocp.cpp                   ^test_hunt5_vm_sync\b
+src/process_env.cpp            ^test_hunt5_vm_sync\b
+src/atom.cpp                   ^test_hunt5_vm_sync\b
+src/etw.cpp                    ^test_hunt5_vm_sync\b
+src/seh.cpp                    ^test_hunt5_vm_sync\b
+src/cursoricon.cpp             ^test_hunt5_vm_sync\b
+src/debugapi.cpp               ^test_hunt5_vm_sync\b
+src/kernel32_ext.cpp           ^test_hunt5_vm_sync\b
+src/kernel32_sysinfo.cpp       ^test_hunt5_vm_sync\b
+src/kernel32.cpp               ^test_hunt5_vm_sync\b
+src/process_thread.cpp         ^test_hunt5_vm_sync\b
+src/file_map.cpp               ^test_hunt5_vm_sync\b
+src/richedit.cpp               ^test_hunt5_vm_sync\b
+tests/test_hunt5_vm_sync.c     ^test_hunt5_vm_sync\b

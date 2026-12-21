@@ -1526,20 +1526,6 @@ NTSTATUS convert_state_change(const DBGUI_WAIT_STATE_CHANGE_ *state, DEBUG_EVENT
     return DBG_ST_SUCCESS;
 }
 
-DWORD win32_from_dbg_nt(NTSTATUS st)
-{
-    switch (st) {
-    case DBG_ST_SUCCESS: return 0;
-    case DBG_ST_TIMEOUT: return 121; /* ERROR_SEM_TIMEOUT */
-    case DBG_ST_ACC_VIOL: return ERROR_NOACCESS;
-    case DBG_ST_BAD_HANDLE: case DBG_ST_TYPE_MIS: case DBG_ST_DEBUGGER_INACTIVE: return ERROR_INVALID_HANDLE;
-    case DBG_ST_ALERTED: case DBG_ST_USER_APC: return 995 /* ERROR_OPERATION_ABORTED */;
-    case DBG_ST_NO_MEM: return ERROR_NOT_ENOUGH_MEMORY;
-    case DBG_ST_ACC_DENIED: return ERROR_ACCESS_DENIED;
-    case DBG_ST_NOT_SUPP: return 50; /* ERROR_NOT_SUPPORTED */
-    default: return ERROR_INVALID_PARAMETER;
-    }
-}
 }   /* namespace */
 
 DWORD tt_dbg_rights(DWORD access) { return map_dbg_access(access); }   /* DuplicateHandle (sync.cpp) */
@@ -2045,19 +2031,20 @@ static BOOL wait_event_win(DEBUG_EVENT_ *ev, DWORD ms, bool ex)
 {
     tt::Ref dr;
     debug_object *d = nullptr;
-    if (dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_READ_EVENT, dr, &d) != DBG_ST_SUCCESS) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+    if (NTSTATUS st = dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_READ_EVENT, dr, &d)) {
+        tt_set_last_nt_error(st);
         return FALSE;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     bool has_timeout = ms != 0xFFFFFFFFu;
     uint64_t now = has_timeout ? tt_monotonic_100ns() : 0;
     uint64_t rel = (uint64_t)ms * 10000ull;
     uint64_t end = has_timeout ? (rel > UINT64_MAX - now ? UINT64_MAX : now + rel) : 0;
     DEBUG_EVENT_ out = {};
     NTSTATUS st = wait_dbg_obj(dr.get(), d, end, has_timeout, false, &out, ex, nullptr);
-    if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
+    if (st == DBG_ST_TIMEOUT) { tt_set_last_nt_error(st); tt_set_last_error(121 /* ERROR_SEM_TIMEOUT */); return FALSE; }
+    if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     memcpy(ev, &out, sizeof out);
     return TRUE;
 }
@@ -2073,24 +2060,24 @@ static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
         return FALSE;
     }
     HANDLE dbg = tt_DbgUiGetThreadDebugObject();
-    if (!dbg) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* NtDebugContinue(NULL): STATUS_INVALID_HANDLE */
+    if (!dbg) { tt_set_last_nt_error(DBG_ST_BAD_HANDLE); return FALSE; }   /* NtDebugContinue(NULL): STATUS_INVALID_HANDLE */
     DBG_CID_ cid = { (HANDLE)(ULONG_PTR)pid, (HANDLE)(ULONG_PTR)tid };
     NTSTATUS st = nt_debug_continue_impl(dbg, &cid, (NTSTATUS)status, false);
-    if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
+    if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
 {
     /* the thread's debug object first, as Windows: it stays when the process cannot be opened (a later
      * WaitForDebugEvent times out with ERROR_SEM_TIMEOUT, oracle p13.dbgloop.wait_empty_object) */
-    if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
-    if (pid == (DWORD)getpid()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_nt_error(st); return FALSE; }
+    if (pid == (DWORD)getpid()) { tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
     HANDLE hp = tt_spawn_open(pid);
     if (!hp) return FALSE;   /* (the last error is set: no process of that id, or one that is not a program's to change) */
-    if (!TT_64 && tt_process_is_32bit(hp) == 0) { tt_handle_close(hp); tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
+    if (!TT_64 && tt_process_is_32bit(hp) == 0) { tt_handle_close(hp); tt_set_last_nt_error(DBG_ST_NOT_SUPP); return FALSE; }
     NTSTATUS st = tt_DbgUiDebugActiveProcess(hp);
     tt_handle_close(hp);
-    if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
+    if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 /* Windows' order: the process (no such id: ERROR_INVALID_PARAMETER), the thread's debug object (none: ERROR_INVALID_HANDLE),
@@ -2102,13 +2089,13 @@ static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
     tt_handle_close(hp);
     tt::Ref dr;
     debug_object *d = nullptr;
-    if (dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_PROCESS_ASSIGN, dr, &d) != DBG_ST_SUCCESS) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+    if (NTSTATUS st = dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_PROCESS_ASSIGN, dr, &d)) {
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     pthread_mutex_lock(&d->mu);
     target *t = find_target_locked(d, pid);
-    if (!t) { pthread_mutex_unlock(&d->mu); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!t) { pthread_mutex_unlock(&d->mu); tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
     dbg_msg m = {}; m.op = DBGM_DETACH;
     if (!t->hung) send_rec(t->fd, m, -1, true);
     drop_from_obj_locked(d, t);
@@ -2118,10 +2105,10 @@ static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
 static WINAPI BOOL tt_DebugSetProcessKillOnExit(BOOL kill)
 {
     HANDLE dbg = tt_DbgUiGetThreadDebugObject();
-    if (!dbg) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dbg) { tt_set_last_nt_error(DBG_ST_BAD_HANDLE); return FALSE; }
     ULONG f = kill ? 1u : 0u;
     NTSTATUS st = nt_set_info_debug_object_impl(dbg, 1, &f, sizeof f, nullptr, false);
-    if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
+    if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_DebugBreakProcess(HANDLE h)
@@ -2152,13 +2139,13 @@ static bool dbg_created_impl(DWORD pid, HANDLE hproc, DWORD flags, HANDLE explic
     if (attach) {
         HANDLE dh = explicit_dbg;
         if (!dh) {
-            if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_error(win32_from_dbg_nt(st)); return false; }
+            if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_nt_error(st); return false; }
             dh = tt_DbgUiGetThreadDebugObject();
         }
         proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
-        if (!proc_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+        if (!proc_ref) { tt_set_last_nt_error(DBG_ST_BAD_HANDLE); return false; }
         if (NTSTATUS st = dbg_obj_ref(dh, DBG_PROCESS_ASSIGN, dr, &d)) {
-            tt_set_last_error(win32_from_dbg_nt(st)); return false;
+            tt_set_last_nt_error(st); return false;
         }
         __atomic_add_fetch(&proc_ref->refs, 1, __ATOMIC_ACQ_REL);
         own = tt_handle_alloc(proc_ref.get());

@@ -198,7 +198,6 @@ static bool is_current_process(HANDLE h)
 }
 /* another process's setting (ntdll.cpp tt_process_info_remote: through its handle broker); its Win32 error */
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
-static DWORD nt_error(LONG st) { return !st ? 0 : st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED; }
 static bool class_ok(DWORD c) { return c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80 || c == 0x100; }
 /* Windows kernelbase!SetPriorityClass extracts the first matching priority class bit, ignoring extra bits */
 static DWORD decode_priority_class(DWORD c)
@@ -324,7 +323,7 @@ static BOOL set_priority_class_local(HANDLE h, DWORD c)
             st = tt_process_info_remote(h, true, 18, d, &reached);
         }
         if (!reached) return TRUE;   /* non-Titania target: do not alter host nice */
-        if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+        if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
         return TRUE;
     }
     if (c == 0x100000 || c == 0x200000) {                                    /* PROCESS_MODE_BACKGROUND_BEGIN/END */
@@ -480,8 +479,8 @@ static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
     if (!m || (m & ~system_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!self) {   /* another process: set there (a process that does not answer: ERROR_ACCESS_DENIED) */
         uint8_t d[24] = {}; uint64_t m64 = m; memcpy(d, &m64, 8);
-        bool reached; DWORD e = nt_error(tt_process_info_remote(h, true, 21, d, &reached));
-        if (e) { tt_set_last_error(e); return FALSE; }
+        bool reached; LONG st = tt_process_info_remote(h, true, 21, d, &reached);
+        if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
         return TRUE;
     }
     set_affinity(m);
@@ -1493,8 +1492,8 @@ static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL disable)
     if (!tt_process_access_ok(h, 0x200 /* PROCESS_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!self) {
         uint8_t d[24] = {}; d[0] = disable != 0;
-        bool reached; DWORD e = nt_error(tt_process_info_remote(h, true, 22, d, &reached));
-        if (e) { tt_set_last_error(e); return FALSE; }
+        bool reached; LONG st = tt_process_info_remote(h, true, 22, d, &reached);
+        if (st) { tt_set_last_nt_error((NTSTATUS)st); return FALSE; }
         return TRUE;
     }
     __atomic_store_n(&proc_boost_disabled, disable != 0, __ATOMIC_RELAXED);

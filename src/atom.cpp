@@ -22,6 +22,7 @@
  *     User-table atoms are pinned (never deleted), as on Windows.
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "nls.h"
 bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <errno.h>
@@ -131,18 +132,18 @@ namespace {
 struct local_entry { std::u16string name; uint32_t refs; bool pinned; };
 struct local_table {
     uint32_t signature = TABLE_SIGNATURE;
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
     std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
     std::vector<uint16_t> free_slots;                    /* O(1) free-slot stack */
 };
-pthread_mutex_t g_atom_tables_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t g_atom_tables_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<local_table *> g_atom_tables;
 std::u16string upper(const char16_t *s, size_t n) { std::u16string r(s, n); for (auto &c : r) c = upcase(c); return r; }
 bool valid_table(local_table *t)
 {
     if (!t) return false;
-    tt::ScopedLock l(g_atom_tables_lock);
+    tt::ScopedRdLock l(g_atom_tables_lock);
     return g_atom_tables.count(t) && t->signature == TABLE_SIGNATURE;
 }
 local_entry *local_slot(local_table *t, ATOM_ a)
@@ -162,7 +163,7 @@ static NTST local_add(local_table *t, const WCHAR *name, ATOM_ *atom)
     std::u16string k = upper(orig.data(), orig.size());
     ATOM_ out = 0;
     {
-        tt::ScopedLock l(t->lock);
+        tt::ScopedWrLock l(t->lock);
         auto it = t->by_name.find(k);
         if (it != t->by_name.end()) {
             local_entry &e = t->slots[it->second - MAXINTATOM_];
@@ -196,7 +197,7 @@ static NTST local_find(local_table *t, const WCHAR *name, ATOM_ *atom)
     std::u16string k = upper((const char16_t *)name, len);
     ATOM_ out = 0;
     {
-        tt::ScopedLock l(t->lock);
+        tt::ScopedRdLock l(t->lock);
         auto it = t->by_name.find(k);
         if (it == t->by_name.end()) return ST_OBJECT_NAME_NOT_FOUND;
         out = it->second;
@@ -209,7 +210,7 @@ static NTST local_delete(local_table *t, ATOM_ a)
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
     if (!a) return ST_INVALID_HANDLE;
     if (a < MAXINTATOM_) return ST_SUCCESS;
-    tt::ScopedLock l(t->lock);
+    tt::ScopedWrLock l(t->lock);
     local_entry *e = local_slot(t, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
@@ -234,7 +235,7 @@ static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *
     if (a < MAXINTATOM_) {
         name_chars = int_name(a, snap_name, 16);
     } else {
-        tt::ScopedLock l(t->lock);
+        tt::ScopedRdLock l(t->lock);
         local_entry *e = local_slot(t, a);
         if (!e) return ST_INVALID_HANDLE;
         out_ref = e->refs;
@@ -280,9 +281,9 @@ static local_table *get_local_table()
     local_table *t = __atomic_load_n(&local_atoms, __ATOMIC_ACQUIRE);
     if (t) return t;
     local_table *n = new local_table, *expected = nullptr;
-    { tt::ScopedLock l(g_atom_tables_lock); g_atom_tables.insert(n); }
+    { tt::ScopedWrLock l(g_atom_tables_lock); g_atom_tables.insert(n); }
     if (!__atomic_compare_exchange_n(&local_atoms, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        { tt::ScopedLock l(g_atom_tables_lock); g_atom_tables.erase(n); }
+        { tt::ScopedWrLock l(g_atom_tables_lock); g_atom_tables.erase(n); }
         delete n;
         return expected;
     }
@@ -389,7 +390,7 @@ shared_file *shared_map()
  * is an older build's (or our test's): its pid counts if it is a process of ours that is no kernel thread, and
  * then only for 2 s of the same word (table operations take microseconds: a word held that long is a dead
  * namesake's, R2: a killed holder's word hung every atom call while any process had its pid). */
-const uint32_t WORD_NEW = 1u << 30, WORD_PID = (1u << 22) - 1;   /* (pid_max is at most 2^22) */
+const uint32_t WORD_WAITERS = 1u << 31, WORD_NEW = 1u << 30, WORD_PID = (1u << 22) - 1;   /* (pid_max is at most 2^22) */
 bool owner_alive(uint32_t word)
 {
     if (shared_fd < 0) return true;   /* a private table: this process's alone (the local mutex serializes) */
@@ -400,9 +401,8 @@ bool owner_alive(uint32_t word)
  * never one of ours, so it is a dead namesake's (R2: two counters raced and admitted two holders) */
 pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* the lock word holds the owner's pid; a dead owner's lock is taken over. A no-suspend region (titania.h): a
- * thread stopped by SuspendThread, or ended by TerminateThread, while it held the word blocked the atom tables
- * of every process of the session (its pid is alive: nobody takes the lock over). */
+/* 3-state cross-process futex lock: 0=free, pid|WORD_NEW=uncontended, pid|WORD_NEW|WORD_WAITERS=contended.
+ * Uncontended ops issue zero SYS_futex syscalls; dead owners are recovered via OFD byte lock. */
 struct shared_lock {
     shared_file *f;
     explicit shared_lock(shared_file *file) : f(file)
@@ -410,24 +410,33 @@ struct shared_lock {
         uint32_t me = (uint32_t)getpid() | WORD_NEW;
         pthread_mutex_lock(&local_lock);
         uint32_t seen = 0; uint64_t since = 0;
+        uint32_t want = me;
         for (int spin = 0;; spin++) {
             uint32_t cur = 0;
-            if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            bool stale = (cur & WORD_PID) == (me & WORD_PID) || !owner_alive(cur);
-            if (!stale && !(cur & WORD_NEW)) {   /* an older build's word: no longer than 2 s */
+            if (__atomic_compare_exchange_n(&f->lock, &cur, want, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            uint32_t owner = cur & ~WORD_WAITERS;
+            bool stale = (owner & WORD_PID) == (me & WORD_PID) || !owner_alive(owner);
+            if (!stale && !(owner & WORD_NEW)) {   /* an older build's word: no longer than 2 s */
                 struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
                 uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
-                if (cur != seen) { seen = cur; since = now; }
+                if (owner != seen) { seen = owner; since = now; }
                 else stale = now - since > 2000;
             }
             if (stale) {
-                if (__atomic_compare_exchange_n(&f->lock, &cur, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (__atomic_compare_exchange_n(&f->lock, &cur, me | (cur & WORD_WAITERS), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                     f->idx[0].built = 0; f->idx[1].built = 0;   /* dead owner may have crashed mid-index update */
                     return;
                 }
                 continue;
             }
             if (spin < 64) { __builtin_ia32_pause(); continue; }
+            if (!(cur & WORD_WAITERS)) {
+                uint32_t waited = cur | WORD_WAITERS;
+                if (!__atomic_compare_exchange_n(&f->lock, &cur, waited, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                    continue;
+                cur = waited;
+            }
+            want = me | WORD_WAITERS;
             struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
             tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
@@ -436,8 +445,9 @@ struct shared_lock {
     }
     ~shared_lock()
     {
-        __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);
-        syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
+        uint32_t old = __atomic_exchange_n(&f->lock, 0, __ATOMIC_RELEASE);
+        if (__builtin_expect((old & WORD_WAITERS) != 0, 0))
+            syscall(SYS_futex, &f->lock, FUTEX_WAKE, 1, NULL, NULL, 0);
         pthread_mutex_unlock(&local_lock);
     }
 };
@@ -665,14 +675,14 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
     if (*ret) return size ? ST_INVALID_PARAMETER : ST_SUCCESS;
     local_table *t = new (std::nothrow) local_table;
     if (!t) return ST_NO_MEMORY;
-    { tt::ScopedLock l(g_atom_tables_lock); g_atom_tables.insert(t); }
+    { tt::ScopedWrLock l(g_atom_tables_lock); g_atom_tables.insert(t); }
     *ret = t;
     return ST_SUCCESS;
 }
 static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)
 {
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
-    tt::ScopedLock l(t->lock);
+    tt::ScopedWrLock l(t->lock);
     if (pinned_too) {
         t->by_name.clear();
         t->slots.clear();
@@ -693,7 +703,7 @@ static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
 {
     if (!t || t == __atomic_load_n(&local_atoms, __ATOMIC_ACQUIRE)) return ST_INVALID_PARAMETER;   /* kernel32's own table stays */
     {
-        tt::ScopedLock l(g_atom_tables_lock);
+        tt::ScopedWrLock l(g_atom_tables_lock);
         if (!g_atom_tables.erase(t)) return ST_INVALID_PARAMETER;
     }
     tt::kill_magic(t->signature);
@@ -730,7 +740,7 @@ static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
     /* like delete (Win11 26100): atom 0 and unknown string atoms are invalid handles, integer atoms succeed */
     if (!a) return ST_INVALID_HANDLE;
     if (a < MAXINTATOM_) return ST_SUCCESS;
-    tt::ScopedLock l(t->lock);
+    tt::ScopedWrLock l(t->lock);
     local_entry *e = local_slot(t, a);
     if (!e) return ST_INVALID_HANDLE;
     e->pinned = true;

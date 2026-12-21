@@ -58,12 +58,13 @@ struct CiDirEntry {
     nlink_t nlink;
     off_t size;
     std::unordered_map<std::string, std::string> names;   /* ASCII-lowercase -> on-disk d_name */
+    uint8_t referenced = 0;                               /* atomic CLOCK bit set under ScopedRdLock */
 };
 struct CiDirCache {
     static constexpr size_t MAX_DIRS = 128;
     static constexpr size_t MAX_DIR_ENTRIES = 16384;
     static constexpr size_t MAX_TOTAL_ENTRIES = 65536;
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
     std::list<CiDirEntry> lru;
     std::unordered_map<CiDirKey, std::list<CiDirEntry>::iterator, CiDirKeyHash> map;
     size_t total_entries = 0;
@@ -203,16 +204,18 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     CiDirKey key{ dst.st_dev, dst.st_ino };
     CiDirCache &c = ci_cache();
     bool cache_short_hit = false;
+    bool stale_entry = false;
     std::vector<std::pair<std::string, std::string>> cached_entries;
     {
-        tt::ScopedLock l(c.mu);
+        tt::ScopedRdLock l(c.mu);
         auto it = c.map.find(key);
         if (it != c.map.end()) {
             CiDirEntry &e = *it->second;
             if (e.mtim.tv_sec == dst.st_mtim.tv_sec && e.mtim.tv_nsec == dst.st_mtim.tv_nsec &&
                 e.ctim.tv_sec == dst.st_ctim.tv_sec && e.ctim.tv_nsec == dst.st_ctim.tv_nsec &&
                 e.nlink == dst.st_nlink && e.size == dst.st_size) {
-                c.lru.splice(c.lru.begin(), c.lru, it->second);
+                if (!__atomic_load_n(&e.referenced, __ATOMIC_RELAXED))
+                    __atomic_store_n(&e.referenced, 1, __ATOMIC_RELAXED);
                 auto ni = e.names.find(low);
                 if (ni != e.names.end()) {
                     size_t rl = ni->second.size();
@@ -225,6 +228,18 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 cached_entries.assign(e.names.begin(), e.names.end());
                 cache_short_hit = true;
             } else {
+                stale_entry = true;
+            }
+        }
+    }
+    if (stale_entry) {
+        tt::ScopedWrLock l(c.mu);
+        auto it = c.map.find(key);
+        if (it != c.map.end()) {
+            const CiDirEntry &e = *it->second;
+            if (e.mtim.tv_sec != dst.st_mtim.tv_sec || e.mtim.tv_nsec != dst.st_mtim.tv_nsec ||
+                e.ctim.tv_sec != dst.st_ctim.tv_sec || e.ctim.tv_nsec != dst.st_ctim.tv_nsec ||
+                e.nlink != dst.st_nlink || e.size != dst.st_size) {
                 c.total_entries -= e.names.size();
                 c.lru.erase(it->second);
                 c.map.erase(it);
@@ -307,7 +322,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (cacheable) {
         CiDirKey fkey{ fdst.st_dev, fdst.st_ino };
         size_t add = names.size();
-        tt::ScopedLock l(c.mu);
+        tt::ScopedWrLock l(c.mu);
         auto it = c.map.find(fkey);
         if (it != c.map.end()) {
             c.total_entries -= it->second->names.size();
@@ -315,12 +330,17 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             c.map.erase(it);
         }
         while (!c.lru.empty() && (c.lru.size() >= CiDirCache::MAX_DIRS || c.total_entries + add > CiDirCache::MAX_TOTAL_ENTRIES)) {
+            size_t tries = c.lru.size();
+            while (tries-- > 0 && __atomic_load_n(&c.lru.back().referenced, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&c.lru.back().referenced, 0, __ATOMIC_RELAXED);
+                c.lru.splice(c.lru.begin(), c.lru, std::prev(c.lru.end()));
+            }
             auto &back = c.lru.back();
             c.total_entries -= back.names.size();
             c.map.erase(back.key);
             c.lru.pop_back();
         }
-        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names) });
+        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0 });
         c.map[fkey] = c.lru.begin();
         c.total_entries += add;
     }
@@ -969,7 +989,7 @@ char *tt_unix_to_win(const char *up)
         }
         struct dosdev_target { char drv; std::string target; };
         struct dosdev_cache {
-            pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+            pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
             std::string prefix;
             struct timespec mtim = { -1, -1 };
             struct timespec ctim = { -1, -1 };
@@ -985,18 +1005,30 @@ char *tt_unix_to_win(const char *up)
         if ((size_t)snprintf(dd_dir, sizeof dd_dir, "%s/dosdevices", tt_prefix) < sizeof dd_dir) {
             struct stat dst = {};
             bool have_dir = (stat(dd_dir, &dst) == 0 && S_ISDIR(dst.st_mode));
-            tt::ScopedLock lk(cache.mu);
-            bool fresh = cache.valid && cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
-                         cache.have_dir == have_dir &&
-                         (!have_dir || (dst.st_mtim.tv_sec == cache.mtim.tv_sec &&
-                                        dst.st_mtim.tv_nsec == cache.mtim.tv_nsec &&
-                                        dst.st_ctim.tv_sec == cache.ctim.tv_sec &&
-                                        dst.st_ctim.tv_nsec == cache.ctim.tv_nsec &&
-                                        dst.st_dev == cache.dev && dst.st_ino == cache.ino && dst.st_size == cache.size));
+            auto match_targets = [&](const std::vector<dosdev_target> &tgts) {
+                for (const auto &e : tgts) {
+                    size_t tl = e.target.size();
+                    if (tl > best_len && abs.size() >= tl && !abs.compare(0, tl, e.target) &&
+                        (abs.size() == tl || abs[tl] == '/')) {
+                        best_len = tl;
+                        best_drv = e.drv;
+                    }
+                }
+            };
+            bool fresh = false;
+            {
+                tt::ScopedRdLock lk(cache.mu);
+                fresh = cache.valid && cache.prefix.size() == plen && !memcmp(cache.prefix.data(), tt_prefix, plen) &&
+                        cache.have_dir == have_dir &&
+                        (!have_dir || (dst.st_mtim.tv_sec == cache.mtim.tv_sec &&
+                                       dst.st_mtim.tv_nsec == cache.mtim.tv_nsec &&
+                                       dst.st_ctim.tv_sec == cache.ctim.tv_sec &&
+                                       dst.st_ctim.tv_nsec == cache.ctim.tv_nsec &&
+                                       dst.st_dev == cache.dev && dst.st_ino == cache.ino && dst.st_size == cache.size));
+                if (fresh) match_targets(cache.targets);
+            }
             if (!fresh) {
-                cache.targets.clear();
-                cache.prefix.assign(tt_prefix, plen);
-                cache.have_dir = have_dir;
+                std::vector<dosdev_target> scanned;
                 bool cacheable = !have_dir;
                 if (have_dir) {
                     struct timespec now_ts;
@@ -1010,11 +1042,6 @@ char *tt_unix_to_win(const char *up)
                         cacheable = (now_ts.tv_sec >= dst.st_ctim.tv_sec) &&
                                     (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
                     }
-                    cache.mtim = dst.st_mtim;
-                    cache.ctim = dst.st_ctim;
-                    cache.dev = dst.st_dev;
-                    cache.ino = dst.st_ino;
-                    cache.size = dst.st_size;
                     for (char d = 'a'; d <= 'y'; d++) {
                         if (d == 'c') continue;
                         char link[PATH_MAX];
@@ -1025,18 +1052,22 @@ char *tt_unix_to_win(const char *up)
                         if (!realpath(link, tgt)) continue;
                         size_t tl = strlen(tgt);
                         while (tl > 1 && tgt[tl - 1] == '/') tgt[--tl] = '\0';
-                        if (tl > 1) cache.targets.push_back({ (char)(d - 'a' + 'A'), std::string(tgt, tl) });
+                        if (tl > 1) scanned.push_back({ (char)(d - 'a' + 'A'), std::string(tgt, tl) });
                     }
                 }
-                cache.valid = cacheable;
-            }
-            for (const auto &e : cache.targets) {
-                size_t tl = e.target.size();
-                if (tl > best_len && abs.size() >= tl && !abs.compare(0, tl, e.target) &&
-                    (abs.size() == tl || abs[tl] == '/')) {
-                    best_len = tl;
-                    best_drv = e.drv;
+                match_targets(scanned);
+                tt::ScopedWrLock lk(cache.mu);
+                cache.targets = std::move(scanned);
+                cache.prefix.assign(tt_prefix, plen);
+                cache.have_dir = have_dir;
+                if (have_dir) {
+                    cache.mtim = dst.st_mtim;
+                    cache.ctim = dst.st_ctim;
+                    cache.dev = dst.st_dev;
+                    cache.ino = dst.st_ino;
+                    cache.size = dst.st_size;
                 }
+                cache.valid = cacheable;
             }
         }
         if (best_drv) {
