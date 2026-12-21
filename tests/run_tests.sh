@@ -3085,6 +3085,7 @@ run "wave_1395_h3_deadlock_vk_leaks (Wave 1395: Hunt-3A deadlocks, Hunt-3C Vulka
 run "wave_1396_sib_recmutex_fl (Wave 1396: recursive-mutex tt_nosuspend siblings, Hunt-3E file_lock scaling, Hunt-3C TlsSetValue 0-XMM)" "WAVE_1396_SIB_RECMUTEX_FL OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1396_sib_recmutex_fl.exe
 run "wave_1397_h3d_unify_bugs (Wave 1397: Hunt-3D sid/random/poll_eintr/pe_view/winhttp unification & bug fixes + Hunt-3E RegExp global O(N) scaling)" "WAVE_1397_H3D_UNIFY_BUGS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1397_h3d_unify_bugs.exe
 run "wave_1400_preexist_urlpct (Wave 1400: Pre-existing Win11 26100 regression fixes, process.cpp lowered-SP attach_sp, Hunt-3D P1-8 url_pct.h across 8 files, P1-5 dib.h across 4 files)" "WAVE_1400_PREEXIST_URLPCT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1400_preexist_urlpct.exe
+run "wave_1399_conf_shell_crt (Wave 1399: Win11 26100 shell32 AutoComplete ANSI/Unicode/subclass, SHGetKnownFolderPath X64 on i386, SHBrowseForFolder headless rename, msvcrt __unDName 0x2800)" "WAVE_1399_CONF_SHELL_CRT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1399_conf_shell_crt.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

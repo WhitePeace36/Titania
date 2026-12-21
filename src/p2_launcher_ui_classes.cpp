@@ -7837,15 +7837,44 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         return false;
     }
 
-    void handle_char(HWND hwnd, WPARAM wp)
+    static void set_orig_text(void *orig, HWND hwnd, const std::u16string &txt, size_t sel_start_u16, size_t sel_end_u16, bool orig_unicode)
+    {
+        if (orig_unicode) {
+            auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
+            if (!cwp) return;
+            cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)txt.c_str());
+            cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)sel_start_u16, (LPARAM)sel_end_u16);
+            return;
+        }
+        auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcA");
+        if (!cwp) return;
+        char *a = tt_w2acp((const WCHAR *)txt.c_str(), -1);
+        if (!a) return;
+        size_t alen = strlen(a);
+        size_t s0 = alen, s1 = alen;
+        if (sel_start_u16 < txt.size()) {
+            char *p0 = tt_w2acp((const WCHAR *)txt.c_str(), (int)sel_start_u16);
+            s0 = p0 ? strlen(p0) : sel_start_u16;
+            free(p0);
+        }
+        if (sel_end_u16 < txt.size()) {
+            char *p1 = tt_w2acp((const WCHAR *)txt.c_str(), (int)sel_end_u16);
+            s1 = p1 ? strlen(p1) : sel_end_u16;
+            free(p1);
+        }
+        cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)a);
+        cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)s0, (LPARAM)s1);
+        free(a);
+    }
+
+    void handle_char(HWND hwnd, WPARAM wp, void *orig, bool orig_u)
     {
         auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
-        auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
         pthread_mutex_lock(&mu_);
         BOOL en = enabled_;
         DWORD opts = options_;
-        void *orig = orig_proc_;
         pthread_mutex_unlock(&mu_);
+        auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", orig_u ? "CallWindowProcW" : "CallWindowProcA");
         if (!en || !smw || !cwp || !orig) return;
         if (wp < 0x20 || wp == 0x7F) {
             pthread_mutex_lock(&mu_);
@@ -7889,14 +7918,19 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
 
         DWORD sel_start = 0, sel_end = 0;
         cwp(orig, hwnd, 0x00B0 /* EM_GETSEL */, (WPARAM)&sel_start, (LPARAM)&sel_end);
-        bool at_end = (sel_start == sel_end && sel_end == text.size());
+        size_t text_end = text.size();
+        if (!orig_u) {
+            if (char *ta = tt_w2acp((const WCHAR *)text.c_str(), -1)) {
+                text_end = strlen(ta);
+                free(ta);
+            }
+        }
+        bool at_end = (sel_start == sel_end && sel_end == text_end);
 
         if (!found.empty() && (opts & 0x2u /* ACO_AUTOAPPEND */) && at_end) {
             std::u16string comp = found[0].tail;
-            if (comp.size() > text.size()) {
-                cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)comp.c_str());
-                cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)text.size(), (LPARAM)comp.size());
-            }
+            if (comp.size() > text.size())
+                set_orig_text(orig, hwnd, comp, text.size(), comp.size(), orig_u);
         }
         pthread_mutex_lock(&mu_);
         user_text_ = text;
@@ -7931,6 +7965,7 @@ public:
         auto def = (wproc_t)tt_builtin_lookup("user32", "DefWindowProcW");
         AutoCompleteImpl *self = nullptr;
         void *orig = nullptr;
+        bool orig_u = true;
         pthread_mutex_lock(&g_ac_map_mu);
         auto it = g_ac_map.find(hwnd);
         if (it != g_ac_map.end()) {
@@ -7938,6 +7973,7 @@ public:
             if (cand && cand->orig_proc_ && cand->try_addref()) {
                 self = cand;
                 orig = cand->orig_proc_;
+                orig_u = cand->edit_unicode_;
             }
         }
         pthread_mutex_unlock(&g_ac_map_mu);
@@ -7981,11 +8017,7 @@ public:
             }
             pthread_mutex_unlock(&self->mu_);
             if (handled) {
-                auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "CallWindowProcW");
-                if (cwp) {
-                    cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)set_txt.c_str());
-                    cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)set_txt.size(), (LPARAM)set_txt.size());
-                }
+                set_orig_text(orig, hwnd, set_txt, set_txt.size(), set_txt.size(), orig_u);
                 self->Release();
                 return 0;
             }
@@ -7994,7 +8026,7 @@ public:
         }
         if (msg == 0x0102 /* WM_CHAR */) {
             LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
-            self->handle_char(hwnd, wp);
+            self->handle_char(hwnd, wp, orig, orig_u);
             self->Release();
             return r;
         }

@@ -400,9 +400,9 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     bool found = false, create = (f & 0x8000 /* KF_FLAG_CREATE */) != 0;
     for (const auto &k : kf) {
         if (memcmp(&k.id, id, sizeof(GUID)) != 0) continue;
-        /* review 79 F6: the X64 program folders are not supported for 32-bit programs on 64-bit Windows (they use
-         * %ProgramW6432%): the call fails */
-        if (sizeof(void *) == 4 && k.x64_only) return E_FAIL;
+        /* Win11 26100 (shell32:shellpath:1990,2001): the X64 program folders are not supported for 32-bit
+         * programs on 64-bit Windows: return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND). */
+        if (sizeof(void *) == 4 && k.x64_only) return (LONG)0x80070002u;
         if (k.reg && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
         else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p);
         else if (!strncmp(k.path, "USERPROFILE", 11)) { char *v = tt_env_get("USERPROFILE"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 11); free(v); found = true; } }

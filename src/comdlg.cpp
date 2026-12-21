@@ -1022,7 +1022,7 @@ void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, 
     if (!cw || !dw || !pm || !dm) return nullptr;
 
     wstr title = str_in(bi->lpszTitle, wide);
-    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, bi->hwndOwner, nullptr, nullptr, nullptr);
+    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x90000000u /* WS_POPUP | WS_VISIBLE */, 0, 0, 320, 240, bi->hwndOwner, nullptr, nullptr, nullptr);
     if (!w) return nullptr;
     BrowseDlgState st;
     st.root_path = root;

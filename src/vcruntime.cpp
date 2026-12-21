@@ -966,6 +966,33 @@ struct MsvcDemangler {
             char cv = *p++;
             pc = (((cv - 'A') & 1) != 0);
             pv = (((cv - 'A') & 2) != 0);
+        } else if (*p && !(*p >= 'A' && *p <= 'Z') && !(*p >= '0' && *p <= '9')) {
+            /* Win11 MSVC undname getDataIndirectType quirk (msvcrt:cpp:1111): out-of-range byte
+             * (e.g. 'l' in "BlaBla") with based bits (0x0C) consumes 1 based-type char, then
+             * parses a truncated scope into " ?? ::<scope>" when hitting NUL before '@'. */
+            unsigned char dit = (unsigned char)*p++;
+            if ((dit & 0x0Cu) == 0x0Cu && *p) p++;
+            if (dit >= (unsigned char)'Q' && *p) {
+                std::vector<std::string> parts;
+                size_t total = 0;
+                while (*p && *p != '@') {
+                    const char *s = p;
+                    while (*p && *p != '@') p++;
+                    if (p == s || total + (size_t)(p - s) + 2 > MAX_OUT) return fail_t();
+                    parts.emplace_back(s, (size_t)(p - s));
+                    total += parts.back().size() + 2;
+                    if (*p == '@') p++;
+                }
+                if (*p == '\0' && !parts.empty()) {
+                    std::string r = " ?? ";
+                    for (size_t i = parts.size(); i-- > 0; ) {
+                        r += "::";
+                        r += parts[i];
+                    }
+                    return { r, "" };
+                }
+            }
+            return fail_t();
         } else {
             return fail_t();
         }
