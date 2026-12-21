@@ -199,6 +199,12 @@ do_uninstall() {
     # then the directories it owns, deepest first, only when empty
     LC_ALL=C sort -r "$dirs" | while IFS= read -r d; do rmdir "$DESTDIR${d%/}" 2>/dev/null || true; done
     rm -f "$dirs"
+    # clean up icon theme dirs created during install if now empty
+    for d in "$DATADIR/icons/hicolor/scalable/apps" "$DATADIR/icons/hicolor/scalable" \
+             "$DATADIR/icons/hicolor/512x512/apps" "$DATADIR/icons/hicolor/512x512" \
+             "$DATADIR/icons/hicolor" "$DATADIR/icons"; do
+        rmdir "$DESTDIR$d" 2>/dev/null || true
+    done
     [ -n "$quiet" ] && return 0
     echo "removed Titania from ${DESTDIR}$PREFIX"
     cache=${XDG_CACHE_HOME:-${HOME:-}/.cache}/titania/images

@@ -1769,23 +1769,26 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
 {
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
         if (not_started()) return SOCKET_ERROR;
-        if (!val || !len || !user_writable(len, sizeof *len) || (*len >= 0 && *len < (int)sizeof(int)) || !user_writable(val, sizeof(int))) return fault();
+        if (!val || !len || !user_writable(len, sizeof *len)) return fault();
+        int cur_len = *len;
+        if ((cur_len >= 0 && cur_len < (int)sizeof(int)) || !user_writable(val, sizeof(int))) return fault();
         memcpy(val, &open_type, sizeof open_type);
         *len = sizeof(int);
         return 0;
     }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!len || !user_writable(len, sizeof *len)) return fault();
+    int in_len = *len;   /* snapshot guest in-out *len once to prevent TOCTOU */
     if (level == 0xFFFF && opt == 0x2004) {   /* SO_PROTOCOL_INFOA writes required size even when val==NULL */
         const int alen = 116 + 256;
-        if (!val || *len < alen) { *len = alen; return fault(); }
+        if (!val || in_len < alen) { *len = alen; return fault(); }
         if (!user_writable(val, (size_t)alen)) return fault();
         WSAPROTOCOL_INFOW_ p; protocol_info(&p, r.s->family, r.s->type, r.s->proto);
         memcpy(val, &p, 116);
         tt_utf16_to_utf8(p.szProtocol, -1, val + 116, 256);
         return 0;
     }
-    if (!val || *len <= 0 || !user_writable(val, (size_t)*len)) return fault();
+    if (!val || in_len <= 0 || !user_writable(val, (size_t)in_len)) return fault();
     auto kfail = [&](int e) { *len = 0; set_wsa(e); return SOCKET_ERROR; };
     auto ufail = [&](int e) { set_wsa(e); return SOCKET_ERROR; };
     if (level == IPPROTO_TCP && r.s->type != SOCK_STREAM) return kfail(WSAEINVAL);
@@ -1801,11 +1804,11 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     if (((level == 0 && opt == 73) || (level == 41 && opt == 72)) && r.s->state != ST_CONNECTED) return kfail(WSAENOTCONN);
     int s = r.fd, ho = d->ho, kind = d->kind;
     bool v6_emu = (level == 41 && r.s->family == AF_INET);
-    auto put_dword = [&](DWORD v) { if (*len < 4) return ofail(WSAEFAULT); *(DWORD *)val = v; *len = 4; return 0; };
-    auto put_dword_zval = [&](DWORD v) { if (*len < 4) { memset(val, 0, (size_t)*len); return ofail(WSAEFAULT); } *(DWORD *)val = v; *len = 4; return 0; };
+    auto put_dword = [&](DWORD v) { if (in_len < 4) return ofail(WSAEFAULT); *(DWORD *)val = v; *len = 4; return 0; };
+    auto put_dword_zval = [&](DWORD v) { if (in_len < 4) { memset(val, 0, (size_t)in_len); return ofail(WSAEFAULT); } *(DWORD *)val = v; *len = 4; return 0; };
     auto put_bool = [&](bool bv) {
-        if (*len >= 4) { DWORD d_ = bv ? 1u : 0u; memcpy(val, &d_, 4); *len = 4; return 0; }
-        if (*len >= 2) { WORD w = bv ? 1u : 0u; memcpy(val, &w, 2); *len = 1; return 0; }
+        if (in_len >= 4) { DWORD d_ = bv ? 1u : 0u; memcpy(val, &d_, 4); *len = 4; return 0; }
+        if (in_len >= 2) { WORD w = bv ? 1u : 0u; memcpy(val, &w, 2); *len = 1; return 0; }
         *val = bv ? 1 : 0; *len = 1; return 0;
     };
     auto put_val = [&](int v) -> int {
@@ -1817,7 +1820,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
             if (level == 0xFFFF && (opt == 0x1001 || opt == 0x1002)) return put_dword_zval((DWORD)v);
             return put_dword((DWORD)v);
         }
-        if (*len >= 4) { *(DWORD *)val = (DWORD)v; *len = 4; }
+        if (in_len >= 4) { *(DWORD *)val = (DWORD)v; *len = 4; }
         else { *val = (char)v; *len = 1; }
         return 0;
     };
@@ -1852,13 +1855,13 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     case K_LINGER: {
         struct linger l; socklen_t n = sizeof l;
         if (getsockopt(s, hl, ho, &l, &n)) return fail();
-        if (*len < 4) { memset(val, 0, (size_t)*len); return ofail(WSAEFAULT); }
+        if (in_len < 4) { memset(val, 0, (size_t)in_len); return ofail(WSAEFAULT); }
         int eo = 0;
         USHORT onoff = (l.l_onoff && emu_find(r.s, 0xFFFF, 0x0080, &eo) && eo) ? (USHORT)eo : (USHORT)l.l_onoff;
         ((USHORT *)val)[0] = onoff; ((USHORT *)val)[1] = (USHORT)l.l_linger; *len = 4;
         return 0;
     }
-    case K_RAW: { socklen_t n = (socklen_t)*len; if (getsockopt(s, hl, ho, val, &n)) return fail(); *len = (int)n; return 0; }
+    case K_RAW: { socklen_t n = (socklen_t)in_len; if (getsockopt(s, hl, ho, val, &n)) return fail(); *len = (int)n; return 0; }
     case K_INT: {
         if (ho == SO_ERROR && hl == SOL_SOCKET) {
             if (is_udp(r.s)) { udp_note(r.s, udp_errq_take(s, 0).cls); v = 0; }
@@ -1920,7 +1923,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     case 0x2005: {   /* SO_PROTOCOL_INFOW: does not overwrite *len on short buffer */
         WSAPROTOCOL_INFOW_ p; protocol_info(&p, r.s->family, r.s->type, r.s->proto);
-        if (*len < (int)sizeof p) return ufail(WSAEFAULT);
+        if (in_len < (int)sizeof p) return ufail(WSAEFAULT);
         memcpy(val, &p, sizeof p);
         return 0;
     }
@@ -1930,7 +1933,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         sockaddr_storage la, ra; socklen_t ll = sizeof la, rl = sizeof ra;
         bool hl_ = !getsockname(s, (sockaddr *)&la, &ll) && !unbound_addr(&la), hr = !getpeername(s, (sockaddr *)&ra, &rl);
         size_t need = hdr + 2 * alen;
-        if ((size_t)*len < need) return ufail(WSAEFAULT);
+        if ((size_t)in_len < need) return ufail(WSAEFAULT);
         memset(val, 0, need);
         char *a1 = val + hdr, *a2 = a1 + alen;
         if (hl_) { int n = (int)alen; addr_out(&la, ll, a1, &n); ci.l.lpSockaddr = a1; ci.l.iSockaddrLength = (INT)alen; }
@@ -1944,7 +1947,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_val(v);
     case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_val(m ? 1 : 0); }
-    case 19: return *len < 4 ? kfail(WSAEFAULT) : kfail(WSAEINVAL);   /* TCP_ICMP_ERROR_INFO: no ICMP error */
+    case 19: return in_len < 4 ? kfail(WSAEFAULT) : kfail(WSAEINVAL);   /* TCP_ICMP_ERROR_INFO: no ICMP error */
     }
     if (level == IPPROTO_UDP) {
         if (opt == WS_UDP_SEND_MSG_SIZE) { if (host_int(IPPROTO_UDP, UDP_SEGMENT, &v)) return SOCKET_ERROR; return put_val(v); }

@@ -7808,3 +7808,12 @@ src/ntdll_sysadmin_syscalls.cpp  ^test_hunt6_sibs_p0_b2_1438\b
 src/urlmon.cpp                   ^test_hunt6_sibs_p0_b2_1438\b
 src/activeds.cpp                 ^test_hunt6_sibs_p0_b2_1438\b
 tests/test_hunt6_sibs_p0_b2_1438.c ^test_hunt6_sibs_p0_b2_1438\b
+src/esent.cpp                    ^test_hunt6_wave_r_1439\b
+src/writewatch.cpp               ^test_hunt6_wave_r_1439\b
+src/pipe.cpp                     ^test_hunt6_wave_r_1439\b
+src/ws2_32.cpp                   ^test_hunt6_wave_r_1439\b
+src/ws2_32_sock.cpp              ^test_hunt6_wave_r_1439\b
+src/marshal.cpp                  ^test_hunt6_wave_r_1439\b
+src/mfreader.cpp                 ^test_hunt6_wave_r_1439\b
+packaging/install.sh             ^install\b
+tests/test_hunt6_wave_r_1439.c   ^test_hunt6_wave_r_1439\b

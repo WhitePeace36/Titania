@@ -61,12 +61,34 @@ bool tt_ws2::user_writable_noww(const void *p, size_t n)
     return ww_range_writable(p, n);
 }
 
+extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.cpp */
+
+/* Kernel recv/recvmsg returns EFAULT on armed PAGE_WRITECOPY (e.g. PE .bss) instead of delivering SIGSEGV. */
+static __attribute__((noinline, cold)) bool materialize_iov_cow(const msghdr *m)
+{
+    if (!m || !m->msg_iov || !m->msg_iovlen) return false;
+    bool any = false;
+    for (size_t i = 0; i < m->msg_iovlen; i++) {
+        if (m->msg_iov[i].iov_base && m->msg_iov[i].iov_len &&
+            tt_vm_cow_materialize(m->msg_iov[i].iov_base, m->msg_iov[i].iov_len))
+            any = true;
+    }
+    return any;
+}
+static inline ssize_t recvmsg_eintr_cow(int fd, msghdr *m, int flags)
+{
+    ssize_t r;
+    do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && materialize_iov_cow(m)) {
+        do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+    }
+    return r;
+}
+
 static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags)
 {
     if (!m || !m->msg_iov || !m->msg_iovlen || !tt_write_watch_overlaps_iov(m->msg_iov, m->msg_iovlen)) {
-        ssize_t r;
-        do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
-        return r;
+        return recvmsg_eintr_cow(fd, m, flags);
     }
     size_t total = 0;
     constexpr size_t MAX_BOUNCE = 4u << 20;
@@ -128,15 +150,11 @@ static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags)
 {
     if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         if (!m || !m->msg_iov || !m->msg_iovlen || (m->msg_iovlen == 1 && !ww_may_overlap(m->msg_iov[0].iov_base, m->msg_iov[0].iov_len))) {
-            ssize_t r;
-            do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
-            return r;
+            return recvmsg_eintr_cow(fd, m, flags);
         }
         return recvmsg_no_ww_slow(fd, m, flags);
     }
-    ssize_t r;
-    do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
-    return r;
+    return recvmsg_eintr_cow(fd, m, flags);
 }
 static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
 {
@@ -147,6 +165,9 @@ static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
     }
     ssize_t r;
     do r = recv(fd, buf, len, flags); while (r < 0 && errno == EINTR);
+    if (__builtin_expect(r < 0 && errno == EFAULT, 0) && buf && len && tt_vm_cow_materialize(buf, len)) {
+        do r = recv(fd, buf, len, flags); while (r < 0 && errno == EINTR);
+    }
     return r;
 }
 __thread int tt_ws2::wsa_error;

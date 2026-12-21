@@ -430,7 +430,8 @@ bool valid_vtbl_match(tt::IUnknown *u, void *orig_vtbl)
 {
     if (!u) return false;
     if (!orig_vtbl) return true;
-    return tt_mem_readable(u, sizeof(void *)) && *(void *const *)u == orig_vtbl;
+    void *vt = nullptr;
+    return tt_peek_ptr(u, &vt) && vt == orig_vtbl;
 }
 }   /* namespace */
 
@@ -635,7 +636,8 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
         has_ec = true;
         ec->Release();
     }
-    void *vtbl = tt_mem_readable(id, sizeof(void *)) ? *(void *const *)id : nullptr;
+    void *vtbl = nullptr;
+    (void)tt_peek_ptr(id, &vtbl);
     StubMgr *fresh = new (std::nothrow) StubMgr();
     if (!fresh) { safe_release(id); return nullptr; }
     fresh->identity = id;
@@ -2857,7 +2859,9 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::I
     memcpy(&local_iid, iid, sizeof(local_iid));
     IMarshal_ *custom = nullptr;
     if (unk->QueryInterface(IID_IMarshal_, (void **)&custom) >= 0 && custom) {
-        void *vt = *(void *const *)custom;
+        if (!tt_probe_com_iface(custom, 5, true)) return E_INVALIDARG;
+        void *vt = nullptr;
+        if (!tt_peek_ptr(custom, &vt)) return E_INVALIDARG;
         bool is_std = vt && (vt == __atomic_load_n(&g_stdmarshal_vtbl, __ATOMIC_ACQUIRE) ||
                              vt == __atomic_load_n(&g_proxymarshal_vtbl, __ATOMIC_ACQUIRE) ||
                              (vt == __atomic_load_n(&g_ftm_vtbl, __ATOMIC_ACQUIRE) &&

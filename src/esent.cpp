@@ -4673,6 +4673,23 @@ static void jet_call_status(void *pfn, ULONG_PTR sesid, ULONG snp, ULONG snt, JE
     ((pfn_status_t)pfn)(sesid, snp, snt, prog);
 }
 
+static std::string strip_trailing_slashes_ese(std::string p)
+{
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+static bool ensure_real_dir_ese(const std::string &path)
+{
+    std::string p = strip_trailing_slashes_ese(path);
+    if (p.empty()) return false;
+    if (mkdir(p.c_str(), 0777) != 0 && errno != EEXIST)
+        return false;
+    int dfd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return false;
+    close(dfd);
+    return true;
+}
+
 static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *szBackupPath, ULONG grbit, void *pfnStatus)
 {
     (void)grbit;
@@ -4706,13 +4723,9 @@ static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *s
     LONG ferr = flush_and_wait_db_barriers(saves, waits);
     if (qerr < 0) return qerr;
     if (ferr < 0) return ferr;
-    struct stat st{};
-    if (stat(backup_dir.c_str(), &st) != 0) {
-        if (mkdir(backup_dir.c_str(), 0777) != 0 && errno != EEXIST)
-            return JET_errNoBackupDirectory;
-    } else if (!S_ISDIR(st.st_mode)) {
+    backup_dir = strip_trailing_slashes_ese(backup_dir);
+    if (!ensure_real_dir_ese(backup_dir))
         return JET_errNoBackupDirectory;
-    }
     for (const auto &p : to_copy) {
         LONG ce = JET_errSuccess;
         if (!copy_host_file_atomic(p.first, backup_dir + "/" + p.second, ce))
@@ -5006,26 +5019,29 @@ static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szS
     if (!usrc) return JET_errNoBackupDirectory;
     std::string src_dir(usrc);
     free(usrc);
-    struct stat st{};
-    if (stat(src_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+    src_dir = strip_trailing_slashes_ese(src_dir);
+    int sdfd = open(src_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sdfd < 0)
         return JET_errNoBackupDirectory;
     if (szDest && !dst_s.empty()) {
         char *udst = tt_win_to_unix(dst_s.c_str());
-        if (!udst) return JET_errInvalidParameter;
-        std::string dst_dir(udst);
+        if (!udst) { close(sdfd); return JET_errInvalidParameter; }
+        std::string dst_dir = strip_trailing_slashes_ese(std::string(udst));
         free(udst);
-        struct stat dst_st{};
-        if (stat(dst_dir.c_str(), &dst_st) != 0)
-            mkdir(dst_dir.c_str(), 0777);
+        if (!ensure_real_dir_ese(dst_dir)) {
+            close(sdfd);
+            return JET_errNoBackupDirectory;
+        }
         if (dst_dir != src_dir) {
-            DIR *d = opendir(src_dir.c_str());
-            if (!d) return JET_errDiskIO;
+            DIR *d = fdopendir(sdfd);
+            if (!d) { close(sdfd); return JET_errDiskIO; }
+            sdfd = -1;
             struct dirent *ent = nullptr;
             while ((ent = readdir(d)) != nullptr) {
                 if (ent->d_name[0] == '.') continue;
-                std::string sp = src_dir + "/" + ent->d_name;
                 struct stat est{};
-                if (stat(sp.c_str(), &est) == 0 && S_ISREG(est.st_mode)) {
+                if (fstatat(dirfd(d), ent->d_name, &est, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(est.st_mode)) {
+                    std::string sp = src_dir + "/" + ent->d_name;
                     LONG ce = JET_errSuccess;
                     if (!copy_host_file_atomic(sp, dst_dir + "/" + ent->d_name, ce)) {
                         closedir(d);
@@ -5036,6 +5052,7 @@ static LONG jet_restore_impl(ULONG_PTR inst_h, bool check_inst, const WCHAR *szS
             closedir(d);
         }
     }
+    if (sdfd >= 0) close(sdfd);
     if (pfn) {
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
         jet_call_status(pfn, 0, 1 /* JET_snpRestore */, 2 /* JET_sntComplete */, &prog);

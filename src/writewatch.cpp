@@ -82,6 +82,13 @@ size_t lower_bound_base_locked(uintptr_t base)
     return lo;
 }
 
+int ioctl_eintr(int fd, unsigned long req, void *arg)
+{
+    int r;
+    do r = ioctl(fd, req, arg); while (r < 0 && errno == EINTR);
+    return r;
+}
+
 bool ww_init_locked()
 {
     if (uffd != -2) return uffd >= 0;
@@ -92,11 +99,11 @@ bool ww_init_locked()
     api.api = UFFD_API;
     api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
     int pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    if (ioctl(fd, UFFDIO_API, &api) || pm < 0) { close(fd); if (pm >= 0) close(pm); return false; }
+    if (ioctl_eintr(fd, UFFDIO_API, &api) || pm < 0) { close(fd); if (pm >= 0) close(pm); return false; }
     /* PAGEMAP_SCAN itself (Linux 6.7): a scan of nothing */
     struct pm_scan_arg a = {};
     a.size = sizeof a;
-    if (ioctl(pm, PAGEMAP_SCAN, &a) < 0) { close(fd); close(pm); return false; }
+    if (ioctl_eintr(pm, PAGEMAP_SCAN, &a) < 0) { close(fd); close(pm); return false; }
     uffd = fd; pagemap = pm;
     return true;
 }
@@ -104,13 +111,13 @@ bool protect(uintptr_t base, size_t size)
 {
     struct uffdio_writeprotect wp = {};
     wp.range.start = base; wp.range.len = size; wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
-    return !ioctl(uffd, UFFDIO_WRITEPROTECT, &wp);
+    return !ioctl_eintr(uffd, UFFDIO_WRITEPROTECT, &wp);
 }
 bool register_range(uintptr_t base, size_t size)
 {
     struct uffdio_register r = {};
     r.range.start = base; r.range.len = size; r.mode = UFFDIO_REGISTER_MODE_WP;
-    return !ioctl(uffd, UFFDIO_REGISTER, &r) && protect(base, size);
+    return !ioctl_eintr(uffd, UFFDIO_REGISTER, &r) && protect(base, size);
 }
 /* the watch holding [a, a+n), or null */
 watch *find_locked(uintptr_t a, size_t n)

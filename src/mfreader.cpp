@@ -19,6 +19,7 @@
 #include "util/guid.h"
 #include "util/unwind_lock.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -2498,7 +2499,7 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (!tt_mf_started() && tt_com_apartment() < 0) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     *out = nullptr;
-    if (!tt_mem_readable(source, sizeof(void *)) || !tt_mem_readable(*(void *const *)source, 3 * sizeof(void *)))
+    if (!tt_probe_com_iface(source, 3, true))
         return E_INVALIDARG;
     char *url = nullptr;
     IMFByteStream_ *bs = nullptr;

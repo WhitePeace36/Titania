@@ -3,6 +3,7 @@
  * called by slot so that the layout is tested too) and what they do. "nogpu": the factory part only. */
 #define COBJMACROS
 #define CINTERFACE
+#include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -150,6 +151,17 @@ static int near_px(DWORD a, DWORD b, int tol)
 #define ok_px(x, y, want, what) do { DWORD g_ = pix[(y) * W + (x)], w_ = (want); \
     ok(near_px(g_, w_, 2), "%s: pixel (%d,%d) = %08lx, want %08lx", what, x, y, (unsigned long)g_, (unsigned long)w_); } while (0)
 
+static volatile LONG g_f7_veh_armed;
+static volatile DWORD g_f7_veh_code;
+static jmp_buf g_f7_veh_jb;
+static LONG CALLBACK f7_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_f7_veh_armed) return EXCEPTION_CONTINUE_SEARCH;
+    g_f7_veh_armed = 0;
+    g_f7_veh_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_f7_veh_jb, 1);
+}
+
 static void test_devices(void)
 {
     /* every CreateDevice gives a device that is every version */
@@ -159,9 +171,20 @@ static void test_devices(void)
         HRESULT hr = ((create_t)SLOT(f, factory_create_device[v]))(f, dxgi, &d);
         ok(hr == S_OK && d && d != GARBAGE, "ID2D1Factory%d::CreateDevice: %#lx", v, hr);
         if (hr == S_OK) { check_chain(d, device_iids, COUNT(device_iids), "device"); REL(d); }
+        /* Win11 26100 (sweep101): Factory::CreateDevice*(NULL) raises STATUS_ACCESS_VIOLATION */
         d = GARBAGE;
-        hr = ((create_t)SLOT(f, factory_create_device[v]))(f, NULL, &d);
-        ok(hr == E_INVALIDARG && !d, "ID2D1Factory%d::CreateDevice(NULL): %#lx %p", v, hr, d);
+        {
+            PVOID vh = AddVectoredExceptionHandler(1, f7_veh);
+            g_f7_veh_code = 0;
+            if (setjmp(g_f7_veh_jb) == 0) {
+                g_f7_veh_armed = 1;
+                ((create_t)SLOT(f, factory_create_device[v]))(f, NULL, &d);
+                g_f7_veh_armed = 0;
+            }
+            if (vh) RemoveVectoredExceptionHandler(vh);
+            ok(g_f7_veh_code == EXCEPTION_ACCESS_VIOLATION && !d,
+               "ID2D1Factory%d::CreateDevice(NULL) AV: %#lx %p", v, (unsigned long)g_f7_veh_code, d);
+        }
         REL(f);
     }
     /* every CreateDeviceContext gives a context that is every version */

@@ -605,6 +605,7 @@ struct tt_pipe {
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
+    uint32_t accept_waiters = 0;     /* Dekker waiter count gating SYS_futex wake on accepts */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
     uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
@@ -651,10 +652,12 @@ bool client_dropped(tt_pipe *p)
  * not complete until DisconnectNamedPipe) */
 void wait_accepts(tt_pipe *p, tt_object *o)
 {
-    for (uint32_t v; (v = __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) && !(o && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) >= 0);) {
+    __atomic_add_fetch(&p->accept_waiters, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t v; (v = __atomic_load_n(&p->accepts, __ATOMIC_SEQ_CST)) && !(o && __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST) >= 0);) {
         struct timespec ts = { 0, 100000000 };
         syscall(SYS_futex, &p->accepts, FUTEX_WAIT_PRIVATE, v, &ts, NULL, 0);
     }
+    __atomic_sub_fetch(&p->accept_waiters, 1u, __ATOMIC_RELEASE);
 }
 void pipe_fd_unref(tt_pipe *p)
 {
@@ -1022,7 +1025,16 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
     int prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
     auto disarm = [&](bool fwd_prev) {
         __atomic_store_n(&me->msg_wake_fd1, prev, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST)) sched_yield();
+        for (unsigned spins = 0; __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST); ++spins) {
+            if (spins < 64) {
+                __builtin_ia32_pause();
+            } else if (spins < 128) {
+                sched_yield();
+            } else {
+                struct timespec ts = { 0, 50000 }; /* 50 us */
+                nanosleep(&ts, nullptr);
+            }
+        }
         close(efd);
         if (fwd_prev && prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
     };
@@ -1382,7 +1394,9 @@ void tt_pipe_accept_done(tt_object *o, int fd)
     if (!p) return;
     if (fd >= 0 && __atomic_load_n(&p->closed, __ATOMIC_SEQ_CST)) end_disconnect(o, p);   /* a connect that completed after the last CloseHandle */
     pipe_idle_wake(o, &p->accepts);
-    syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&p->accept_waiters, __ATOMIC_SEQ_CST))
+        syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
     slot_accept_drop(p);   /* the client that waits in its open for this completion (wait_accepted) */
 }
 /* A client's open returns when the server's pending ConnectNamedPipe has completed, as on Windows, where the open
