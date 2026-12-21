@@ -400,7 +400,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
         return false;
     }
     tt_thread *me = tt_ensure_thread();
-    if (w->thread == me) {
+    if (!w->thread || w->thread == me) {
         uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
         if (from) { cur_input_src_device = 0; cur_input_src_origin = 0; }
         if (from && __builtin_expect(sent_hooked(), 0)) *res = call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);

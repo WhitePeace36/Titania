@@ -22,7 +22,7 @@ static int g_pass = 0, g_fail = 0;
     else { g_fail++; printf("FAIL [%s:%d]: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); } \
 } while (0)
 
-/* ---- Child process mode for cross-process clipboard tests ---- */
+/* ---- Child process modes for cross-process clipboard tests ---- */
 static int run_child_clip_exit_open(void)
 {
     HWND h = CreateWindowA("STATIC", "child_clip", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
@@ -39,6 +39,65 @@ static int run_child_clip_exit_open(void)
     ExitProcess(0);
     return 0;
 }
+
+static int run_child_clip_hijack(void)
+{
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 8);
+    if (!g) return 20;
+    strcpy((char *)GlobalLock(g), "hijack");
+    GlobalUnlock(g);
+    SetLastError(0);
+    HANDLE r = SetClipboardData(CF_TEXT, g);
+    DWORD err = GetLastError();
+    if (r) return 21; /* MUST fail with ERROR_CLIPBOARD_NOT_OPEN */
+    GlobalFree(g);
+    return (err == ERROR_CLIPBOARD_NOT_OPEN) ? 0 : 22;
+}
+
+static int run_child_clip_dead_listeners(void)
+{
+    for (int i = 0; i < 16; i++) {
+        HWND h = CreateWindowA("STATIC", "dead_l", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        if (h) AddClipboardFormatListener(h);
+    }
+    /* Exit abruptly without removing listeners: parent must prune dead slots */
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
+static int g_cb_called = 0;
+static ULONG_PTR g_cb_data = 0;
+static void CALLBACK tray_send_cb(HWND h, UINT m, ULONG_PTR data, LRESULT res)
+{
+    (void)h; (void)m; (void)res;
+    g_cb_called++;
+    g_cb_data = data;
+}
+
+struct render_race_ctx {
+    HANDLE in_render_ev;
+    HANDLE go_ev;
+    BOOL set_failed;
+    DWORD set_err;
+};
+
+static DWORD WINAPI render_other_thread(void *arg)
+{
+    struct render_race_ctx *c = (struct render_race_ctx *)arg;
+    WaitForSingleObject(c->in_render_ev, 5000);
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 8);
+    strcpy((char *)GlobalLock(g), "race");
+    GlobalUnlock(g);
+    SetLastError(0);
+    HANDLE r = SetClipboardData(CF_TEXT, g);
+    c->set_err = GetLastError();
+    c->set_failed = (r == NULL);
+    if (!r) GlobalFree(g);
+    SetEvent(c->go_ev);
+    return 0;
+}
+
+static struct render_race_ctx *g_render_race = NULL;
 
 /* ---- 1. Clipboard Win11 parity ---- */
 static int g_destroy_clip_count = -1;
@@ -58,6 +117,10 @@ static LRESULT CALLBACK clip_owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     if (m == WM_RENDERFORMAT) {
         g_render_fmt_seen++;
+        if (g_render_race) {
+            SetEvent(g_render_race->in_render_ev);
+            WaitForSingleObject(g_render_race->go_ev, 5000);
+        }
         if (wp == CF_TEXT) {
             g_seq_before_render = GetClipboardSequenceNumber();
             HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 8);
@@ -172,15 +235,48 @@ static void test_clipboard(const char *self_exe)
     CHECK(seq_post_close > seq_pre_close, "CloseClipboard bumped seq for synthesized formats (%lu -> %lu)",
           seq_pre_close, seq_post_close);
 
+    /* Unrelated thread cannot SetClipboardData during another thread's WM_RENDERFORMAT (Finding 4) */
     CHECK(OpenClipboard(w1), "OpenClipboard(w1) render delayed");
+    struct render_race_ctx rctx = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL), FALSE, 0 };
+    g_render_race = &rctx;
+    HANDLE rth = CreateThread(NULL, 0, render_other_thread, &rctx, 0, NULL);
     g_render_fmt_seen = 0;
     HGLOBAL dr = GetClipboardData(CF_TEXT);
+    WaitForSingleObject(rth, 5000);
+    CloseHandle(rth);
+    CloseHandle(rctx.in_render_ev);
+    CloseHandle(rctx.go_ev);
+    g_render_race = NULL;
+    CHECK(rctx.set_failed && rctx.set_err == ERROR_CLIPBOARD_NOT_OPEN,
+          "other thread SetClipboardData during WM_RENDERFORMAT rejected (failed=%d err=%lu)", rctx.set_failed, rctx.set_err);
     CHECK(dr != NULL && g_render_fmt_seen == 1, "delayed CF_TEXT rendered");
     CHECK(g_seq_after_render_set == g_seq_before_render,
           "SetClipboardData inside WM_RENDERFORMAT kept seq (%lu == %lu)", g_seq_after_render_set, g_seq_before_render);
     CHECK(IsClipboardFormatAvailable(CF_UNICODETEXT), "synth CF_UNICODETEXT preserved during WM_RENDERFORMAT");
     CHECK(IsClipboardFormatAvailable(CF_LOCALE), "CF_LOCALE materialized");
     CloseClipboard();
+
+    /* Synthesized CF_BITMAP from CF_DIB is pinned against DeleteObject (Finding 8) */
+    {
+        size_t dsz = sizeof(BITMAPINFOHEADER) + 4 * 4 * 4;
+        HGLOBAL gdib = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, dsz);
+        BITMAPINFOHEADER *bih = (BITMAPINFOHEADER *)GlobalLock(gdib);
+        bih->biSize = sizeof(BITMAPINFOHEADER);
+        bih->biWidth = 4; bih->biHeight = 4; bih->biPlanes = 1; bih->biBitCount = 32;
+        GlobalUnlock(gdib);
+        CHECK(OpenClipboard(w1) && EmptyClipboard(), "Open+Empty for synth CF_BITMAP");
+        CHECK(SetClipboardData(CF_DIB, gdib) != NULL, "SetClipboardData(CF_DIB)");
+        CloseClipboard();
+        CHECK(OpenClipboard(w1), "Open for synth CF_BITMAP verify");
+        HBITMAP sbmp = (HBITMAP)GetClipboardData(CF_BITMAP);
+        CHECK(sbmp != NULL, "CF_BITMAP synthesized from CF_DIB");
+        if (sbmp) {
+            DeleteObject(sbmp);
+            BITMAP bm2 = {0};
+            CHECK(GetObjectA(sbmp, sizeof(bm2), &bm2) == sizeof(bm2), "synthesized CF_BITMAP survived DeleteObject");
+        }
+        CloseClipboard();
+    }
 
     /* CF_ENHMETAFILE <-> CF_METAFILEPICT synthesis */
     HDC emfdc = CreateEnhMetaFileA(NULL, NULL, NULL, NULL);
@@ -222,7 +318,38 @@ static void test_clipboard(const char *self_exe)
     CHECK(IsClipboardFormatAvailable(CF_LOCALE), "CF_LOCALE kept when delayed text dropped on owner DestroyWindow");
     ChangeClipboardChain(vw, prev_vw);
 
-    /* Cross-process clipboard + FLS cleanup + foreign-owner moveable->fixed conversion + listener notification */
+    /* Unrelated child cannot SetClipboardData when parent holds OpenClipboard(w1) with owner != w1 (Win11 clipboard.c:314) */
+    CHECK(OpenClipboard(w1), "OpenClipboard(w1) with owner != w1 for hijack check");
+    {
+        char cmd_h[MAX_PATH + 64];
+        snprintf(cmd_h, sizeof(cmd_h), "\"%s\" --child-clip-hijack", self_exe);
+        STARTUPINFOA sih = {0}; PROCESS_INFORMATION pih = {0}; sih.cb = sizeof(sih);
+        BOOL ok_h = CreateProcessA(self_exe, cmd_h, NULL, NULL, FALSE, 0, NULL, NULL, &sih, &pih);
+        CHECK(ok_h, "spawn child hijack helper");
+        if (ok_h) {
+            WaitForSingleObject(pih.hProcess, 10000);
+            DWORD ec = 99; GetExitCodeProcess(pih.hProcess, &ec);
+            CloseHandle(pih.hThread); CloseHandle(pih.hProcess);
+            CHECK(ec == 0, "unrelated child SetClipboardData rejected with ERROR_CLIPBOARD_NOT_OPEN (ec=%lu)", ec);
+        }
+    }
+    CloseClipboard();
+
+    /* Dead SHM listeners pruned so new listener still receives WM_CLIPBOARDUPDATE (Finding 7) */
+    {
+        char cmd_d[MAX_PATH + 64];
+        snprintf(cmd_d, sizeof(cmd_d), "\"%s\" --child-clip-dead-listeners", self_exe);
+        STARTUPINFOA sid = {0}; PROCESS_INFORMATION pid_d = {0}; sid.cb = sizeof(sid);
+        BOOL ok_d = CreateProcessA(self_exe, cmd_d, NULL, NULL, FALSE, 0, NULL, NULL, &sid, &pid_d);
+        CHECK(ok_d, "spawn dead-listeners child");
+        if (ok_d) {
+            WaitForSingleObject(pid_d.hProcess, 10000);
+            CloseHandle(pid_d.hThread); CloseHandle(pid_d.hProcess);
+        }
+    }
+
+    /* Cross-process clipboard + FLS cleanup + monotonic seq + listener notification (Findings 2, 3, 7) */
+    DWORD seq_before_child = GetClipboardSequenceNumber();
     CHECK(AddClipboardFormatListener(vw), "AddClipboardFormatListener");
     g_clip_update_seen = 0;
     char cmd[MAX_PATH + 64];
@@ -241,7 +368,10 @@ static void test_clipboard(const char *self_exe)
         CHECK(ec == 0, "child clip helper exit code %lu", ec);
         MSG msg;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
-        CHECK(g_clip_update_seen >= 1, "WM_CLIPBOARDUPDATE delivered after child FLS close (%d)", g_clip_update_seen);
+        CHECK(g_clip_update_seen >= 1, "WM_CLIPBOARDUPDATE delivered after dead-listener prune & child FLS close (%d)", g_clip_update_seen);
+        DWORD seq_after_child = GetClipboardSequenceNumber();
+        CHECK((int)(seq_after_child - seq_before_child) > 0,
+              "clipboard seq advanced monotonically across processes (%lu -> %lu)", seq_before_child, seq_after_child);
         CHECK(OpenClipboard(w1), "OpenClipboard succeeds after child exited without CloseClipboard");
         HGLOBAL cg = GetClipboardData(CF_TEXT);
         CHECK(cg != NULL, "GetClipboardData(CF_TEXT) from child");
@@ -388,6 +518,14 @@ static void test_dialog_and_comctl_blockers(void)
     SendMessageA(dlg, DM_REPOSITION, 0, 0);
     GetWindowRect(dlg, &rc);
     CHECK(rc.right <= wa.right && rc.bottom <= wa.bottom, "DM_REPOSITION clamped dialog into work area");
+
+    /* DM_REPOSITION must NOT move a minimized dialog (Finding 5) */
+    ShowWindow(dlg, SW_MINIMIZE);
+    RECT min_rc = {0}, after_min_rc = {0};
+    GetWindowRect(dlg, &min_rc);
+    SendMessageA(dlg, DM_REPOSITION, 0, 0);
+    GetWindowRect(dlg, &after_min_rc);
+    CHECK(EqualRect(&min_rc, &after_min_rc), "DM_REPOSITION left minimized dialog rect unchanged");
     DestroyWindow(dlg);
 
     /* Modal dialog WM_QUIT emits EVENT_SYSTEM_DIALOGEND without WM_SHOWWINDOW */
@@ -488,7 +626,30 @@ static void test_win_msg_and_tray(void)
     DestroyWindow(pop);
     DestroyWindow(p2);
 
-    /* Shell_TrayWnd (explorer:explorer + user32:win/msg) */
+    /* SetParent Win11 cycle parity (win.c:4962-4967): top-level owned cycle fails, child-of-owned succeeds */
+    {
+        HWND ca = CreateWindowA("STATIC", "ca", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, inst, NULL);
+        HWND cb = CreateWindowA("STATIC", "cb", WS_POPUP, 0, 0, 50, 50, ca, NULL, inst, NULL);
+        HWND cc = CreateWindowA("STATIC", "cc", WS_CHILD, 0, 0, 30, 30, cb, NULL, inst, NULL);
+        HWND cd = CreateWindowA("STATIC", "cd", WS_POPUP, 0, 0, 30, 30, cb, NULL, inst, NULL);
+        SetLastError(0);
+        HWND sp_top = SetParent(ca, cd);
+        CHECK(sp_top == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetParent rejected top-level owner-chain cycle (ret=%p err=%lu)", sp_top, GetLastError());
+        HWND sp_ch = SetParent(ca, cc);
+        CHECK(sp_ch != NULL, "SetParent(owner, child_of_owned) succeeded as on Win11");
+        SetLastError(0);
+        HWND sp_back = SetParent(cb, ca);
+        CHECK(sp_back == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetParent rejected parent-chain cycle (ret=%p err=%lu)", sp_back, GetLastError());
+        SetParent(ca, GetDesktopWindow());
+        DestroyWindow(cd);
+        DestroyWindow(cc);
+        DestroyWindow(cb);
+        DestroyWindow(ca);
+    }
+
+    /* Shell_TrayWnd (explorer:explorer + user32:win/msg + Finding 1 threadless guards) */
     HWND tray = FindWindowA("Shell_TrayWnd", NULL);
     CHECK(tray != NULL, "FindWindowA(Shell_TrayWnd) found");
     if (tray) {
@@ -500,6 +661,23 @@ static void test_win_msg_and_tray(void)
         SetLastError(0);
         CHECK(!RegisterHotKey(tray, 77, 0, 'Z') && GetLastError() == ERROR_WINDOW_OF_OTHER_THREAD,
               "RegisterHotKey(Shell_TrayWnd) -> ERROR_WINDOW_OF_OTHER_THREAD (err=%lu)", GetLastError());
+        SetLastError(0);
+        CHECK(!DestroyWindow(tray) && GetLastError() == ERROR_ACCESS_DENIED,
+              "DestroyWindow(Shell_TrayWnd) -> ERROR_ACCESS_DENIED (err=%lu)", GetLastError());
+        SetLastError(0);
+        CHECK(SetWindowLongPtrA(tray, GWLP_WNDPROC, (LONG_PTR)DefWindowProcA) == 0 && GetLastError() == ERROR_ACCESS_DENIED,
+              "SetWindowLongPtr(GWLP_WNDPROC) on Shell_TrayWnd -> ERROR_ACCESS_DENIED (err=%lu)", GetLastError());
+        SetLastError(0);
+        CHECK(SetWindowLongPtrA(tray, GWLP_HINSTANCE, (LONG_PTR)inst) == 0 && GetLastError() == ERROR_ACCESS_DENIED,
+              "SetWindowLongPtr(GWLP_HINSTANCE) on Shell_TrayWnd -> ERROR_ACCESS_DENIED (err=%lu)", GetLastError());
+        CHECK(PostMessageA(tray, WM_NULL, 0, 0), "PostMessageA(Shell_TrayWnd, WM_NULL) succeeded");
+        CHECK(SendNotifyMessageA(tray, WM_NULL, 0, 0), "SendNotifyMessageA(Shell_TrayWnd, WM_NULL) succeeded");
+        g_cb_called = 0; g_cb_data = 0;
+        CHECK(SendMessageCallbackA(tray, WM_NULL, 0, 0, tray_send_cb, 0x1234) && g_cb_called == 1 && g_cb_data == 0x1234,
+              "SendMessageCallbackA(Shell_TrayWnd) invoked callback (%d, %Ix)", g_cb_called, g_cb_data);
+        DWORD_PTR smto_res = 99;
+        CHECK(SendMessageTimeoutA(tray, WM_NULL, 0, 0, SMTO_NORMAL, 1000, &smto_res) && smto_res == 0,
+              "SendMessageTimeoutA(Shell_TrayWnd, WM_NULL) succeeded");
         ShowWindow(p1, SW_RESTORE);
         CHECK(!IsIconic(p1), "p1 not iconic before TRAY_MINIMIZE_ALL");
         SendMessageA(tray, WM_COMMAND, 419 /* TRAY_MINIMIZE_ALL */, 0);
@@ -514,6 +692,10 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--child-clip-exit-open") == 0)
         return run_child_clip_exit_open();
+    if (argc >= 2 && strcmp(argv[1], "--child-clip-hijack") == 0)
+        return run_child_clip_hijack();
+    if (argc >= 2 && strcmp(argv[1], "--child-clip-dead-listeners") == 0)
+        return run_child_clip_dead_listeners();
 
     char self_exe[MAX_PATH] = {0};
     GetModuleFileNameA(NULL, self_exe, MAX_PATH);

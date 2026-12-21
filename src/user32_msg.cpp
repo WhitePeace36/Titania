@@ -179,8 +179,6 @@ static WINAPI __attribute__((noinline, cold)) void broadcast_send(UINT m, WPARAM
 static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
     if (__builtin_expect(is_broadcast_hwnd(h), 0)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
-    if (tt_window *tw = tt_window_get(h); __builtin_expect(tw && !tw->thread, 0))
-        return tw->proc ? tw->proc(h, m, w, l) : 0;
     return send_message_from(h, m, w, l, from);
 }
 /* SendMessageA/W: the parameters translated for the window procedure's kind (bug: A was W) */
@@ -197,11 +195,6 @@ static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *
     if (r && !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     LRESULT x;
     if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
-    if (tt_window *tw = tt_window_get(h); tw && !tw->thread) {
-        x = tw->proc ? tw->proc(h, m, w, l) : 0;
-        if (r) *r = (DWORD_PTR)x;
-        return TRUE;
-    }
     if (!send_message_ex(h, m, w, l, from ? from : 2, f, t == XM_NO_TIMEOUT ? t - 1 : t, &x)) {
         if (r && tt_get_last_error() == ERROR_INVALID_WINDOW_HANDLE) *r = 0;
         return FALSE;
@@ -321,11 +314,12 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
     if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
-    if (win->thread == me && !(broadcast && kind == SENT_CALLBACK)) {
+    if ((!win->thread || win->thread == me) && !(broadcast && kind == SENT_CALLBACK)) {
         LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
         if (cb) cb(h, m, data, r);
         return TRUE;
     }
+    if (!win->thread) return TRUE;
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
     if (!s) return FALSE;
     /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
@@ -421,6 +415,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL post_message_slow(HWND h, UIN
         for (HWND t : others) xproc_post(t, m, wp, lp);
         return TRUE;
     }
+    if (tt_window *tw = tt_window_get(h); tw && !tw->thread) return TRUE;
     if (tt_xwin_owner(h, NULL)) return xproc_post(h, m, wp, lp);
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
 }

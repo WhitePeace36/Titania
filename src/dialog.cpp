@@ -522,7 +522,7 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         return id ? MAKELONG_(id, DC_HASDEFID) : 0;
     }
     case DM_REPOSITION: {
-        if (!(style_of(h) & WS_CHILD_)) {
+        if (!(style_of(h) & (WS_CHILD_ | 0x20000000u /* WS_MINIMIZE */))) {
             FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetWindowRect);
             FN("user32", BOOL (WINAPI *)(UINT, UINT, void *, UINT), SystemParametersInfoW);
             FN("user32", HANDLE (WINAPI *)(HWND, DWORD), MonitorFromWindow);
@@ -936,7 +936,7 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
         FN("user32", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), SetWindowPos);
         bool was_active = GetActiveWindow_ && GetActiveWindow_() == h;
         if (SetWindowPos_)
-            SetWindowPos_(h, nullptr, 0, 0, 0, 0, 0x0080 /* SWP_HIDEWINDOW */ | 0x0010 /* SWP_NOACTIVATE */ | 0x0002 /* SWP_NOMOVE */ | 0x0001 /* SWP_NOSIZE */);
+            SetWindowPos_(h, nullptr, 0, 0, 0, 0, 0x0080 /* SWP_HIDEWINDOW */ | 0x0010 /* SWP_NOACTIVATE */ | 0x0004 /* SWP_NOZORDER */ | 0x0002 /* SWP_NOMOVE */ | 0x0001 /* SWP_NOSIZE */);
         else
             show_window(h, 0 /* SW_HIDE */);
         if (was_active && SetActiveWindow_) {

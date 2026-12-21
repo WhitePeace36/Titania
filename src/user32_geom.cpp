@@ -2013,6 +2013,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
     }
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+    if (!w->thread && (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     LONG_PTR old = get_window_long(h, idx, size, unicode);
     switch (idx) {
     case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */

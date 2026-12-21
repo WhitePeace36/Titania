@@ -511,7 +511,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
      * gone, or a window made while the table was full has it): replacing it lost that window. The slot stays
      * ours, the next one is taken. */
     for (int tries = 0; hwnd && windows[idx] && tries < 64; tries++) {
-        tt_xwin_heal(windows[idx]->hwnd, (uint32_t)windows[idx]->thread->tid);   /* the slot names that window again */
+        tt_xwin_heal(windows[idx]->hwnd, windows[idx]->thread ? (uint32_t)windows[idx]->thread->tid : 1u);   /* the slot names that window again */
         hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);
     }
     if (hwnd && windows[idx]) hwnd = NULL;
@@ -1551,7 +1551,7 @@ WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
     tt_window *w = tt_window_get(h);
     /* another process's or another thread's window: Windows refuses (only its own thread may destroy it) */
     if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (w->thread && w->thread != tt_ensure_thread()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!w->thread || w->thread != tt_ensure_thread()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     return destroy_window(w, DESTROY_CALL);
 }
 
@@ -2202,6 +2202,8 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         tt_window *lpw = new_parent ? tt_window_get(new_parent) : nullptr;
         if (pw && !lpw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         local_parent = (lpw != nullptr);
+        /* Win11 cycle check (user32:win:4962-4967): reject parent-chain cycles, and reject owner-chain
+         * cycles only when new_parent is top-level (!lpw->parent); SetParent(parent, child_of_owned) succeeds. */
         tt_window *anc = lpw;
         for (int d = 0; anc && d < 1024; d++) {
             if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
@@ -2744,17 +2746,11 @@ static HWND ensure_shell_tray_wnd()
     tt_window *w = (tt_window *)calloc(1, sizeof *w);
     if (!w) return nullptr;
     int idx = -1;
-    HWND nh = tt_xwin_alloc(1, &idx);
     pthread_mutex_lock(&win_lock);
-    if (!nh || idx <= 0 || idx >= MAX_WINDOWS || windows[idx]) {
-        if (nh) tt_xwin_free(nh);
-        nh = nullptr;
-        idx = -1;
-        for (int i = 1; i < MAX_WINDOWS; i++) {
-            if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
-        }
-        if (idx > 0) nh = HWND_FROM_INDEX(idx);
+    for (int i = MAX_WINDOWS - 1; i >= 1; i--) {
+        if (!windows[i] && i != DESKTOP_INDEX && i != MESSAGE_INDEX) { idx = i; break; }
     }
+    HWND nh = (idx > 0) ? HWND_FROM_INDEX(idx) : nullptr;
     if (!nh || idx <= 0) {
         pthread_mutex_unlock(&win_lock);
         free(w);
