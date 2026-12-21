@@ -7919,3 +7919,6 @@ src/user32_input.cpp              ^wave_ac_u32_menu_sys_1439\b
 src/user32_misc.cpp               ^wave_ac_u32_menu_sys_1439\b
 src/user32_rawinput.cpp           ^wave_ac_u32_menu_sys_1439\b
 tests/test_wave_ac_u32_menu_sys_1439.c ^wave_ac_u32_menu_sys_1439\b
+src/process.cpp                ^wave_z_k32_preexist_1439\b
+src/actctx.cpp                 ^wave_z_k32_preexist_1439\b
+tests/test_wave_z_k32_preexist_1439.c ^wave_z_k32_preexist_1439\b

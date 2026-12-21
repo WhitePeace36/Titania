@@ -2896,7 +2896,8 @@ static void fill_asm_meta(KEYED_DATA_ASM_META &meta, DWORD flags, ULONG size, co
     meta.ulSectionLength = (ULONG)set.asm_info_sec.size();
 }
 
-/* Section 2 (DLL redirection), Section 3 (Window class redirection), and Section 7 (COM ProgID redirection). */
+/* Section 1 (Assembly information, keyed by full encoded assembly identity), Section 2 (DLL redirection),
+ * Section 3 (Window class redirection), Section 7 (COM ProgID redirection), and Section 12 (WinRT activatable classes). */
 static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULONG id, LPCWSTR str, void *data)
 {
     ULONG size = 0;
@@ -2905,7 +2906,8 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     const size_t n = slen;
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
-    if (ext || (id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
+    if (ext || (id != 1 /* ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION */ &&
+                id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
                 id != 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */ &&
                 id != 7 /* ACTIVATION_CONTEXT_SECTION_COM_PROGID_REDIRECTION */ &&
                 id != 12 /* ACTIVATION_CONTEXT_SECTION_WINRT_ACTIVATABLE_CLASSES */)) {
@@ -2934,9 +2936,8 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
             for (size_t i = 0; i < set.asm_infos.size(); i++) {
                 const sxs_asm_info &ai = set.asm_infos[i];
                 std::string eid = lower(ai.encoded_id.c_str());
-                size_t comma = eid.find(',');
-                std::string aname = (comma == std::string::npos) ? eid : eid.substr(0, comma);
-                if ((!eid.empty() && eid == lname) || (!aname.empty() && aname == lname)) {
+                /* Win11 10.0.26100 (kernel32:actctx:2774): Section 1 matches full encoded assembly identity, never bare short name */
+                if (!eid.empty() && eid == lname) {
                     sec_base = set.asm_info_sec.data();
                     sec_len = (ULONG)set.asm_info_sec.size();
                     lp_data = set.asm_info_sec.data() + ai.sec_off;

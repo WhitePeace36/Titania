@@ -387,7 +387,7 @@ static void test_monitor_dpi(void)
 static void test_metrics_for_dpi(void)
 {
     DPI_AWARENESS_CONTEXT orig = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
-    static const int linear[] = { SM_CXVSCROLL, SM_CYHSCROLL, SM_CYVTHUMB, SM_CXHTHUMB, SM_CXICON, SM_CYICON, SM_CYVSCROLL, SM_CXHSCROLL, SM_CXEDGE };
+    static const int linear[] = { SM_CXVSCROLL, SM_CYHSCROLL, SM_CYVTHUMB, SM_CXHTHUMB, SM_CXICON, SM_CYICON, SM_CYVSCROLL, SM_CXHSCROLL };
     for (unsigned k = 0; k < sizeof linear / sizeof linear[0]; k++) {
         int v = GetSystemMetrics(linear[k]);
         CHECK(GetSystemMetricsForDpi(linear[k], 96) == v);
@@ -401,8 +401,10 @@ static void test_metrics_for_dpi(void)
     CHECK(GetSystemMetricsForDpi(SM_CXCURSOR, 96) == 32 && GetSystemMetricsForDpi(SM_CXCURSOR, 120) == 32 && GetSystemMetricsForDpi(SM_CXCURSOR, 144) == 48);
     CHECK(GetSystemMetricsForDpi(SM_CYCURSOR, 192) == 64 && GetSystemMetricsForDpi(SM_CYCURSOR, 480) == 64);
     CHECK(GetSystemMetricsForDpi(SM_CXSMICON, 120) == 20 && GetSystemMetricsForDpi(SM_CXSMICON, 132) == 22 && GetSystemMetricsForDpi(SM_CYSMICON, 96) == 16);
-    /* no DPI in screen sizes and counts */
+    /* no DPI in screen sizes, counts, or 3D edges (Win11 10.0.26100 user32:sysparams:2880-2881) */
     CHECK(GetSystemMetricsForDpi(SM_CXSCREEN, 192) == GetSystemMetrics(SM_CXSCREEN) && GetSystemMetricsForDpi(SM_CMONITORS, 192) == GetSystemMetrics(SM_CMONITORS));
+    CHECK(GetSystemMetricsForDpi(SM_CXEDGE, 192) == GetSystemMetrics(SM_CXEDGE) && GetSystemMetricsForDpi(SM_CYEDGE, 192) == GetSystemMetrics(SM_CYEDGE));
+    CHECK(GetSystemMetricsForDpi(SM_CXEDGE, 144) == GetSystemMetrics(SM_CXEDGE) && GetSystemMetricsForDpi(SM_CYEDGE, 144) == GetSystemMetrics(SM_CYEDGE));
 
     NONCLIENTMETRICSW a = { sizeof a }, b = { sizeof b };
     CHECK(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof a, &a, 0));

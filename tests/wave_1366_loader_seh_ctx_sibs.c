@@ -357,10 +357,19 @@ static void test_loader_w3a(void)
             ULONG_PTR ck = 0;
             CHECK(ActivateActCtx(hctx, &ck), "ActivateActCtx failed");
 
-            /* #25: Section 1 (ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION) + RETURN_FLAGS */
+            /* #25: Section 1 (ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION) + RETURN_FLAGS:
+             * Win11 10.0.26100 (kernel32:actctx:2774) rejects bare short name with ERROR_SXS_KEY_NOT_FOUND
+             * and matches the full canonical encoded assembly identity. */
             ACTCTX_SECTION_KEYED_DATA kd = {};
             kd.cbSize = sizeof kd;
-            BOOL f1 = FindActCtxSectionStringW(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, 1, L"w1366_priv_asm", &kd);
+            SetLastError(0);
+            BOOL f1_bare = FindActCtxSectionStringW(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, 1, L"w1366_priv_asm", &kd);
+            CHECK(!f1_bare && GetLastError() == 14007 /* ERROR_SXS_KEY_NOT_FOUND */,
+                  "FindActCtxSectionStringW(sec=1 bare) f1=%d err=%lu", f1_bare, GetLastError());
+            memset(&kd, 0, sizeof kd);
+            kd.cbSize = sizeof kd;
+            BOOL f1 = FindActCtxSectionStringW(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, 1,
+                L"w1366_priv_asm,processorArchitecture=\"*\",type=\"win32\",version=\"1.0.0.0\"", &kd);
             CHECK(f1 && kd.lpData != NULL && kd.ulAssemblyRosterIndex == 2 && kd.ulFlags == 0,
                   "FindActCtxSectionStringW(sec=1) f1=%d data=%p roster=%lu flags=%lu", f1, kd.lpData, (unsigned long)kd.ulAssemblyRosterIndex, (unsigned long)kd.ulFlags);
 

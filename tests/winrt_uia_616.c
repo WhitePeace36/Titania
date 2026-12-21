@@ -563,7 +563,8 @@ static void test_rometadata(void)
         const char *tname = NULL, *sname = NULL;
         const BYTE *row = NULL, *blob = NULL;
         const GUID *g = NULL;
-        CHECK(((get_u_t)((ComObj *)tbl)->v[3])(tbl, &v) == S_OK && v == 16, "GetStringHeapSize == 16");
+        /* Win11 10.0.26100 rometadata trims trailing 4-byte stream padding NULs ("\0test.winmd\0" -> 12) */
+        CHECK(((get_u_t)((ComObj *)tbl)->v[3])(tbl, &v) == S_OK && v == 12, "GetStringHeapSize == 12");
         CHECK(((get_u_t)((ComObj *)tbl)->v[4])(tbl, &v) == S_OK && v == 8, "GetBlobHeapSize == 8");
         CHECK(((get_u_t)((ComObj *)tbl)->v[5])(tbl, &v) == S_OK && v == 16, "GetGuidHeapSize == 16");
         CHECK(((get_u_t)((ComObj *)tbl)->v[6])(tbl, &v) == S_OK && v == 8, "GetUserStringHeapSize == 8");
