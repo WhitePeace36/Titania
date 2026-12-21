@@ -964,6 +964,25 @@ tt_RtlDispatchException:
     ud2
     .cfi_endproc
 
+/* Jump to KiUserExceptionDispatcher (or an inline hook on it) from NtRaiseException/RtlRaiseException
+ * with Windows x64 entry state: %rsp = &ff.ctx (16-byte aligned), %r12 = ctx.R12. */
+    .globl tt_jump_kued
+    .type tt_jump_kued, @function
+tt_jump_kued:
+    movq %rdx, %r12
+    movq %rsi, %rsp
+    jmpq *%rdi
+
+/* Off-signal trampoline for __fastfail (int 0x29) when a debugger is attached: %rsp = &ff.ctx. */
+    .globl tt_fastfail_trampoline
+    .type tt_fastfail_trampoline, @function
+tt_fastfail_trampoline:
+    cld
+    leaq 0x4f0(%rsp), %rdi
+    movq %rsp, %rsi
+    call tt_fastfail_dispatch
+    ud2
+
 /* MS x64 _JUMP_BUFFER: Frame Rbx Rsp Rbp Rsi Rdi R12-R15 Rip MxCsr FpCsr Spare Xmm6-15 */
     .globl tt__setjmp
     .type tt__setjmp, @function
@@ -1301,7 +1320,8 @@ tt_capture_context_self:
     ret $4
 
 /* void WINAPI RtlCaptureContext(CONTEXT *): Windows' i386 one reports the caller's caller through the caller's EBP
- * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), and leaves the flags alone */
+ * frame (Ebp [ebp], Eip [ebp+4], Esp ebp+8; Win11 WOW64), stores 16-bit live segment selectors (preserving upper
+ * 16 bits of each Seg* field), and leaves EFLAGS alone. */
     .globl tt_RtlCaptureContext
     .type tt_RtlCaptureContext, @function
 tt_RtlCaptureContext:
@@ -1311,7 +1331,19 @@ tt_RtlCaptureContext:
     popl %ecx                          /* the caller's eax */
     movl %ecx, 0xb0(%eax)
     pushl %ecx
-    SAVE32
+    movl $0x10007, 0x00(%eax)          /* CONTEXT_FULL */
+    movl %edi, 0x9c(%eax)
+    movl %esi, 0xa0(%eax)
+    movl %ebx, 0xa4(%eax)
+    movl %edx, 0xa8(%eax)
+    pushfl
+    popl 0xc0(%eax)
+    movw %cs, 0xbc(%eax)
+    movw %ss, 0xc8(%eax)
+    movw %ds, 0x98(%eax)
+    movw %es, 0x94(%eax)
+    movw %fs, 0x90(%eax)
+    movw %gs, 0x8c(%eax)
     movl 0(%ebp), %ecx;  movl %ecx, 0xb4(%eax)
     movl 4(%ebp), %ecx;  movl %ecx, 0xb8(%eax)
     leal 8(%ebp), %ecx;  movl %ecx, 0xc4(%eax)
@@ -1545,6 +1577,29 @@ tt_KiUserExceptionDispatcher:
     call tt_dispatch_signal
     ud2
     .cfi_endproc
+
+/* Jump to KiUserExceptionDispatcher (or an inline hook on it) from NtRaiseException/RtlRaiseException (i386). */
+    .globl tt_jump_kued32
+    .type tt_jump_kued32, @function
+tt_jump_kued32:
+    movl 4(%esp), %eax
+    movl 8(%esp), %edx
+    movl %edx, %esp
+    jmpl *%eax
+
+/* Off-signal trampoline for __fastfail (int 0x29) when a debugger is attached (i386). */
+    .globl tt_fastfail_trampoline32
+    .type tt_fastfail_trampoline32, @function
+tt_fastfail_trampoline32:
+    cld
+    movl 0(%esp), %eax
+    movl 4(%esp), %ecx
+    andl $-16, %esp
+    subl $8, %esp
+    pushl %ecx
+    pushl %eax
+    call tt_fastfail_dispatch32
+    ud2
 
 /* MSVC x86 jmp_buf: Ebp, Ebx, Edi, Esi, Esp, Eip, Registration, TryLevel, Cookie, UnwindFunc, ... */
     .globl tt__setjmp

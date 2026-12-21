@@ -7924,3 +7924,7 @@ src/process_suspend.cpp        ^wave_z_k32_preexist_1439\b
 src/process_internal.h         ^wave_z_k32_preexist_1439\b
 src/actctx.cpp                 ^wave_z_k32_preexist_1439\b
 tests/test_wave_z_k32_preexist_1439.c ^wave_z_k32_preexist_1439\b
+src/seh.cpp                    ^(seh|seh_parity_577|seh_noaccess_unwind_509|privinsn_570|hostfault|cxxeh64|test_wave_ag_ntdll_seh_1439)\b
+src/seh32.cpp                  ^(seh32|seh_parity_577|seh_noaccess_unwind_509|privinsn_570|hostfault|test_wave_ag_ntdll_seh_1439)\b
+src/seh_asm.S                  ^(seh|seh32|seh_parity_577|seh_noaccess_unwind_509|privinsn_570|hostfault|cxxeh64|test_wave_ag_ntdll_seh_1439)\b
+tests/test_wave_ag_ntdll_seh_1439.c ^test_wave_ag_ntdll_seh_1439\b

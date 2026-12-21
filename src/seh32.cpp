@@ -49,6 +49,9 @@ extern "C" WINAPI void tt_RtlCaptureContext(CONTEXT *);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern "C" WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
+extern "C" void __attribute__((noreturn)) tt_jump_kued32(void *kued, void *esp);
+extern "C" void tt_fastfail_trampoline32(void);
+extern "C" void __attribute__((noreturn)) tt_fastfail_dispatch32(EXCEPTION_RECORD *rec, CONTEXT *ctx);
 extern "C" void __attribute__((noreturn)) tt_restore_context32(CONTEXT *);
 extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 extern "C" {
@@ -574,6 +577,34 @@ static bool float_save_nonempty(const FLOATING_SAVE_AREA *fpu)
 {
     return (fpu->ControlWord | fpu->StatusWord | fpu->TagWord) != 0;
 }
+/* Wrap tt_xstate_ymm_in with Win11 XRSTOR INIT_STATE semantics: when CONTEXT_XSTATE is set and AVX is
+ * covered by the XSTATE buffer (uncompacted, or compacted with AVX bit set) with Mask.AVX == 0,
+ * return a zeroed YMM-high buffer so restore resets upper YMM halves to 0 instead of keeping stale regs. */
+static const uint8_t *xstate_ymm_restore32(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
+{
+    const uint8_t *ymmh = tt_xstate_ymm_in(c, out, st);
+    if (ymmh || *st || !(tt_xstate_flags() & 1u)) return ymmh;
+    NTSTATUS pst = 0;
+    DWORD f = 0;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, &pst) || (f & (CONTEXT_i386 | 0x40u)) != (CONTEXT_i386 | 0x40u))
+        return nullptr;
+    struct { LONG off; ULONG len; } ex[3];
+    const uint8_t *ex_ptr = (const uint8_t *)(c + 1);
+    if (!tt_probe_read_range(ex_ptr, sizeof ex, &pst)) return nullptr;
+    memcpy(ex, ex_ptr, sizeof ex);
+    if (ex[2].off < (LONG)sizeof ex || ex[2].len < 64u) return nullptr;
+    uintptr_t xs_addr = (uintptr_t)ex_ptr + (uintptr_t)(uint32_t)ex[2].off;
+    if (xs_addr < (uintptr_t)ex_ptr || (xs_addr & 63u)) return nullptr;
+    const uint8_t *xs_ptr = (const uint8_t *)xs_addr;
+    uint64_t hdr[2];
+    if (!tt_probe_read_range(xs_ptr, sizeof hdr, &pst)) return nullptr;
+    memcpy(hdr, xs_ptr, sizeof hdr);
+    if (!(hdr[0] & 4u) && (!(hdr[1] & (1ull << 63)) || (hdr[1] & 4u))) {
+        memset(out, 0, 256);
+        return out;
+    }
+    return nullptr;
+}
 /* ymmh_pre: pre-read XSTATE YMM upper halves (NtContinue), or nullptr to read from xs ? xs : c */
 static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr, const uint8_t *ymmh_pre = nullptr, const CONTEXT *live_gp = nullptr)
 {
@@ -584,7 +615,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING
     }
     alignas(16) uint8_t ymmh_buf[256];
     NTSTATUS xst = 0;
-    const uint8_t *ymmh = ymmh_pre ? ymmh_pre : (xs ? tt_xstate_ymm_in(xs, ymmh_buf, &xst) : tt_xstate_ymm_in(c, ymmh_buf, &xst));
+    const uint8_t *ymmh = ymmh_pre ? ymmh_pre : (xs ? xstate_ymm_restore32(xs, ymmh_buf, &xst) : xstate_ymm_restore32(c, ymmh_buf, &xst));
     tt_seh_frames_left(sc.Esp);
     {
         uint8_t *teb = tt_teb();
@@ -870,8 +901,12 @@ static __attribute__((noinline, cold)) void trace_veh_disp32(DWORD code, DWORD o
            (unsigned)ctx->Eip, fn1,
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx);
 }
+static __thread const EXCEPTION_RECORD *kued_dbg_done_rec;
+static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh);
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
+    bool skip_dbg = (kued_dbg_done_rec == rec);
+    kued_dbg_done_rec = nullptr;
     tt_exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0),
                              TEB_FIELD(ULONG_PTR, TEB_StackLimit), TEB_FIELD(ULONG_PTR, TEB_StackBase));
     const FLOATING_SAVE_AREA orig_fp = ctx->FloatSave;
@@ -901,7 +936,10 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (rec->ExceptionCode != 0x406d1388u && getenv("TITANIA_RELAY") && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
-    if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    if (!skip_dbg && tt_dbg_on) {
+        if (tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+        ctx->ContextFlags &= ~0xF8000000u;   /* never leak CONTEXT_EXCEPTION_REQUEST/REPORTING into user handlers */
+    }
     DWORD orig_eip = ctx->Eip;
     void *veh_hit = nullptr;
     LONG veh_r = call_veh(&veh_list, rec, ctx, &veh_hit);
@@ -997,11 +1035,11 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
 }
 extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
-    alignas(16) uint8_t ymmh[256];
-    tt_xstate_raise(ctx, tt_xstate_raise_ymmh(ymmh));
+    alignas(16) uint8_t ymmh_buf[256];
+    const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
     capture_extra_context32(ctx);
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
-    dispatch_exception(rec, ctx);
+    raise_via_kued32(rec, ctx, ymmh);
 }
 static void __attribute__((noreturn)) unwind_raise(DWORD code, EXCEPTION_RECORD *rec)
 {
@@ -1023,6 +1061,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     EXCEPTION_RECORD local = {};
     if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
+    ctx->Eax = (DWORD)(uintptr_t)retval;   /* visible to unwind handlers, which may mutate it (Win11 RtlUnwind) */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     size_t steps = walk_limit();
     /* a NULL link is no chain end: frame_ok fails it (STATUS_BAD_STACK, bug: the unwind returned as if done) */
@@ -1070,7 +1109,6 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     if (!steps && f != REG_END && f != end) unwind_raise(0xC0000028u, rec);   /* walk limit: the chain did not end */
     if (end && f != end) unwind_raise(0xC0000029u, rec);   /* the chain ended below a target not on it */
     if (end) unwind_calls_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
-    ctx->Eax = (DWORD)(uintptr_t)retval;
     restore_context(ctx);
 }
 
@@ -1182,6 +1220,53 @@ static struct sigaction prev_actions[32];
 
 /* entered with a fake return address on the faulting thread's stack (cdecl) */
 extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == 0x80000003u && rec->NumberParameters == 1); }
+
+/* NtRaiseException / RtlRaiseException (first chance) on i386: deliver first-chance debug event with an
+ * isolated copy (SetThreadContext + DBG_EXCEPTION_NOT_HANDLED must not alter the handler's CONTEXT),
+ * apply STATUS_BREAKPOINT Eip fixup, and enter KiUserExceptionDispatcher with a Windows fault_frame. */
+static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
+{
+    if (tt_dbg_on) {
+        struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
+        tt_nosuspend = tt_ns_blocked = 0;
+        if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
+        EXCEPTION_RECORD dbg_rec = *rec;
+        alignas(16) CONTEXT dbg_ctx = *ctx;
+        const FLOATING_SAVE_AREA orig_fp = dbg_ctx.FloatSave;
+        if (tt_dbg_exception(&dbg_rec, &dbg_ctx, true, false)) {
+            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            restore_context(&dbg_ctx, &orig_fp, nullptr, ymmh);
+        }
+        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+    }
+    alignas(64) fault_frame ff = {};
+    ff.rec = *rec;
+    ff.ctx = *ctx;
+    ff.ctx.ContextFlags &= ~(DWORD)0x40u;
+    if (ff.rec.ExceptionCode == 0x80000003u /* STATUS_BREAKPOINT */)
+        ff.ctx.Eip--;
+    ff.ex[0] = -(LONG)sizeof(CONTEXT);
+    ff.ex[1] = (LONG)(sizeof(CONTEXT) + 24);
+    ff.ex[2] = -(LONG)sizeof(CONTEXT);
+    ff.ex[3] = (LONG)sizeof(CONTEXT);
+    ff.ex[4] = 0;
+    ff.ex[5] = 0;
+    tt_xstate_fault(&ff.ctx, ff.xs, ymmh);
+    ff.rec_arg = &ff.rec;
+    ff.ctx_arg = &ff.ctx;
+    kued_dbg_done_rec = &ff.rec;
+    void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    tt_jump_kued32(kued, &ff);
+}
+
+extern "C" void __attribute__((noreturn)) tt_fastfail_dispatch32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    tt_nosuspend = tt_ns_blocked = 0;
+    if (tt_dbg_on) tt_dbg_exception(rec, ctx, false, false);
+    tt_log("titania: __fastfail(0x%08lx): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n",
+           rec->NumberParameters ? (unsigned long)rec->ExceptionInformation[0] : 0ul);
+    tt_exit_process((int)0xC0000409);
+}
 
 extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: the _ftol family */
 extern "C" char tt_int64_begin[], tt_int64_end[];   /* src/msvcrt_math32.cpp: ntdll's _alldiv family dividing by zero */
@@ -1730,8 +1815,31 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
      * process died instead of getting STATUS_ACCESS_VIOLATION). */
     uint16_t insn;
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && g[REG_ERR] == 0x14a && tt_peek_u16((const void *)pc, &insn) && insn == 0x29CD) {
-        char msg[96] = "titania: __fastfail(0x", *p = msg + 22;   /* same text as x64; async-signal-safe */
         unsigned long code = (unsigned long)g[REG_ECX];
+        if (__atomic_load_n(&tt_dbg_on, __ATOMIC_ACQUIRE) && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
+            uintptr_t esp = (uintptr_t)g[REG_ESP];
+            uintptr_t ff_addr = (esp >= sizeof(fault_frame)) ? ((esp - sizeof(fault_frame)) & ~(uintptr_t)63u) : 0;
+            if (fault_frame_writable32(ff_addr, sizeof(fault_frame), tt_current(), esp)) {
+                fault_frame *ff = (fault_frame *)ff_addr;
+                memset(&ff->rec, 0, sizeof ff->rec);
+                ff->rec.ExceptionCode = 0xC0000409u;
+                ff->rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+                ff->rec.ExceptionAddress = (void *)pc;
+                ff->rec.NumberParameters = 1;
+                ff->rec.ExceptionInformation[0] = (ULONG_PTR)code;
+                tt_ucontext_to_context(uc, &ff->ctx);
+                ff->rec_arg = &ff->rec;
+                ff->ctx_arg = &ff->ctx;
+                g[REG_EFL] &= ~(greg_t)0x40500;
+                if (host_gs32 && (g[REG_GS] & 0xFFFF) != host_gs32) g[REG_GS] = host_gs32;
+                if (host_ds32 && (g[REG_DS] & 0xFFFF) != host_ds32) g[REG_DS] = host_ds32;
+                if (host_es32 && (g[REG_ES] & 0xFFFF) != host_es32) g[REG_ES] = host_es32;
+                g[REG_ESP] = (greg_t)(uintptr_t)ff;
+                g[REG_EIP] = (greg_t)(uintptr_t)tt_fastfail_trampoline32;
+                return;
+            }
+        }
+        char msg[96] = "titania: __fastfail(0x", *p = msg + 22;   /* same text as x64; async-signal-safe */
         for (int sh = 28; sh >= 0; sh -= 4) *p++ = "0123456789abcdef"[(code >> sh) & 15];
         for (const char *t = "): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n"; *t; ) *p++ = *t++;
         int fd = tt_process::tt_log_fd_cached();
@@ -2004,7 +2112,17 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
     et(code);
     __builtin_unreachable();
 }
-static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
+static CDECL void tt___fastfail(unsigned code)
+{
+    if (tt_dbg_on) {
+        alignas(16) CONTEXT c = {};
+        tt_capture_context_self(&c);
+        EXCEPTION_RECORD r = { 0xC0000409u, EXCEPTION_NONCONTINUABLE, nullptr, __builtin_return_address(0), 1, { code } };
+        tt_dbg_exception(&r, &c, false, false);
+    }
+    tt_log("__fastfail(%u)\n", code);
+    tt_exit_process((int)0xC0000409);
+}
 static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f)
 {
     (void)c; (void)f;
@@ -2049,7 +2167,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     alignas(16) uint8_t ymmh_buf[256];   /* read XSTATE BEFORE APCs run (avoid TOCTOU & propagate error) */
-    const uint8_t *ymmh = tt_xstate_ymm_in(ctx, ymmh_buf, &pst);
+    const uint8_t *ymmh = xstate_ymm_restore32(ctx, ymmh_buf, &pst);
     if (pst) return pst;
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
@@ -2106,15 +2224,18 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     EXCEPTION_RECORD local_rec;
     alignas(16) CONTEXT local_ctx;
     memcpy(&local_rec, rec, sizeof local_rec);
-    memcpy(&local_ctx, ctx, sizeof local_ctx);
-    local_ctx.ContextFlags &= ~0x40u;   /* plain stack copy has no CONTEXT_EX/XSTATE behind it */
     if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
+    memcpy(&local_ctx, ctx, sizeof local_ctx);
+    alignas(16) uint8_t ymmh_buf[256];
+    const uint8_t *ymmh = tt_xstate_ymm_in(ctx, ymmh_buf, &pst);
+    if (pst) return pst;
+    local_ctx.ContextFlags &= ~0x40u;   /* plain stack copy has no CONTEXT_EX/XSTATE behind it */
     if (first_chance) {
-        dispatch_exception(&local_rec, &local_ctx);
+        raise_via_kued32(&local_rec, &local_ctx, ymmh);
     } else {
         const FLOATING_SAVE_AREA orig_fp = local_ctx.FloatSave;
         if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
-            restore_context(&local_ctx, &orig_fp);
+            restore_context(&local_ctx, &orig_fp, nullptr, ymmh);
         tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }
