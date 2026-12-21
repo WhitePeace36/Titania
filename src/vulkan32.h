@@ -565,7 +565,13 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth
             memcpy(h + m->hoff, &outp, sizeof outp);
             break;
         }
-        case VK32_PNEXT: *(void **)(h + m->hoff) = walk_pnext ? vk32_chain_in(a, *(void *const *)(w + m->woff), depth) : NULL; break;
+        case VK32_PNEXT: {
+            void *wptr = NULL;
+            if (walk_pnext) memcpy(&wptr, w + m->woff, sizeof wptr);
+            void *hptr = walk_pnext ? vk32_chain_in(a, wptr, depth) : NULL;
+            memcpy(h + m->hoff, &hptr, sizeof hptr);
+            break;
+        }
         case VK32_UNION: {
             int32_t disc;
             memcpy(&disc, w + m->count_woff, sizeof disc);
@@ -577,9 +583,13 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth
                 case VK32_COPY: memcpy(h + m->hoff, w + m->woff, (size_t)arm->n); break;
                 case VK32_INLINE: vk32_conv_in(a, arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
                 case VK32_PTR:
-                case VK32_OUTPTR:
-                    *(void **)(h + m->hoff) = vk32_in_d(a, arm->aux, *(void *const *)(w + m->woff), 1, depth + 1);
+                case VK32_OUTPTR: {
+                    void *wptr = NULL;
+                    memcpy(&wptr, w + m->woff, sizeof wptr);
+                    void *hptr = vk32_in_d(a, arm->aux, wptr, 1, depth + 1);
+                    memcpy(h + m->hoff, &hptr, sizeof hptr);
                     break;
+                }
                 }
                 break;
             }
@@ -645,8 +655,10 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
         }
         case VK32_PNEXT: {   /* pair the chains by sType iteratively (cap 1024); nodes the host never saw are skipped */
             if (!walk_pnext) break;
-            vk32_base *wn = *(vk32_base **)(w + m->woff);
-            const vk32_base *hn = *(const vk32_base *const *)(h + m->hoff);
+            vk32_base *wn = NULL;
+            const vk32_base *hn = NULL;
+            memcpy(&wn, w + m->woff, sizeof wn);
+            memcpy(&hn, h + m->hoff, sizeof hn);
             int wsteps = 0;
             for (int steps = 0; wn && hn && steps < 1024; steps++) {
                 while (wn && wn->sType != hn->sType && wsteps < 1024) { wn = (vk32_base *)wn->pNext; wsteps++; }
@@ -670,8 +682,10 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
                 case VK32_COPY: memcpy(w + m->woff, h + m->hoff, (size_t)arm->n); break;
                 case VK32_INLINE: vk32_conv_out(arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
                 case VK32_OUTPTR: {
-                    void *wp = *(void **)(w + m->woff);
-                    const void *hp = *(const void *const *)(h + m->hoff);
+                    void *wp = NULL;
+                    const void *hp = NULL;
+                    memcpy(&wp, w + m->woff, sizeof wp);
+                    memcpy(&hp, h + m->hoff, sizeof hp);
                     if (wp && hp) vk32_out_d(arm->aux, wp, hp, 1, depth + 1);
                     break;
                 }
@@ -756,7 +770,13 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
             memcpy(w + m->woff, &outp, sizeof outp);
             break;
         }
-        case VK32_PNEXT: *(void **)(w + m->woff) = walk_pnext ? vk32_chain_to_win(a, *(void *const *)(h + m->hoff), depth) : NULL; break;
+        case VK32_PNEXT: {
+            void *hptr = NULL;
+            if (walk_pnext) memcpy(&hptr, h + m->hoff, sizeof hptr);
+            void *wptr = walk_pnext ? vk32_chain_to_win(a, hptr, depth) : NULL;
+            memcpy(w + m->woff, &wptr, sizeof wptr);
+            break;
+        }
         case VK32_UNION: {
             int32_t disc;
             memcpy(&disc, h + m->count_hoff, sizeof disc);
@@ -768,9 +788,13 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
                 case VK32_COPY: memcpy(w + m->woff, h + m->hoff, (size_t)arm->n); break;
                 case VK32_INLINE: vk32_conv_to_win(a, arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
                 case VK32_PTR:
-                case VK32_OUTPTR:
-                    *(void **)(w + m->woff) = vk32_to_win_d(a, arm->aux, *(void *const *)(h + m->hoff), 1, depth + 1);
+                case VK32_OUTPTR: {
+                    void *hptr = NULL;
+                    memcpy(&hptr, h + m->hoff, sizeof hptr);
+                    void *wptr = vk32_to_win_d(a, arm->aux, hptr, 1, depth + 1);
+                    memcpy(w + m->woff, &wptr, sizeof wptr);
                     break;
+                }
                 }
                 break;
             }

@@ -5711,10 +5711,6 @@ void tt_tls_init_peb(void)
     tls_bit_set_peb(tt_peb, 16, true);
     pthread_mutex_unlock(&tls_lock);
 }
-int *tt_tls_ntdll_errno_ptr(void)
-{
-    return (int *)&((void **)(tt_teb() + TEB_TlsSlots))[16];
-}
 static WINAPI DWORD tt_TlsAlloc(void)
 {
     constexpr DWORD TOTAL = TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS;

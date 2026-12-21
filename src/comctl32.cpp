@@ -310,24 +310,24 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         size_t fmt_off = is64 ? 24u : 12u, disp_off = is64 ? 48u : 32u, sz_off = is64 ? 56u : 36u;
         if (!tt_mem_writable(hdr, wsz)) return 0;
         uint8_t *base = (uint8_t *)hdr;
-        const WCHAR **pfmt = (const WCHAR **)(base + fmt_off);
-        const WCHAR *orig_fmt = *pfmt;
+        auto rd_ptr = [](const void *p) { void *v; memcpy(&v, p, sizeof v); return v; };
+        auto wr_ptr = [](void *p, const void *v) { memcpy(p, &v, sizeof v); };
+        const WCHAR *orig_fmt = (const WCHAR *)rd_ptr(base + fmt_off);
         std::string fmt_a;
-        if (orig_fmt) { fmt_a = pager_w2a(orig_fmt); *pfmt = (const WCHAR *)fmt_a.c_str(); }
-        WCHAR **pdisp = (WCHAR **)(base + disp_off);
+        if (orig_fmt) { fmt_a = pager_w2a(orig_fmt); wr_ptr(base + fmt_off, fmt_a.c_str()); }
         char *sz_a = (char *)(base + sz_off);
-        *pdisp = (WCHAR *)sz_a;
+        wr_ptr(base + disp_off, sz_a);
         hdr->code = (UINT)-756;
         LRESULT res = pSm(parent, 0x004E, wp, (LPARAM)hdr);
-        if (orig_fmt) *pfmt = orig_fmt;
-        const char *ret_p = (const char *)*pdisp;
+        if (orig_fmt) wr_ptr(base + fmt_off, orig_fmt);
+        const char *ret_p = (const char *)rd_ptr(base + disp_off);
         if (ret_p == sz_a) {
             auto wv = pager_a2w(sz_a);
             pager_copy_w_trunc((WCHAR *)sz_a, 64, wv);
-            *pdisp = (WCHAR *)sz_a;
+            wr_ptr(base + disp_off, sz_a);
         } else if (ret_p && alive()) {
             ps->ret_buf = pager_a2w(ret_p);
-            *pdisp = ps->ret_buf.data();
+            wr_ptr(base + disp_off, ps->ret_buf.data());
         }
         return res;
     }

@@ -956,7 +956,13 @@ static void child_il_record_locked(pid_t pid, DWORD il)
     extern uint64_t tt_proc_start(pid_t pid);
     uint64_t start = tt_proc_start(pid);
     auto it = child_ils.find(pid);
-    if (it != child_ils.end()) { it->second = { start, il }; return; }
+    if (it != child_ils.end()) {
+        it->second = { start, il };
+        auto q = std::find(child_il_order.begin(), child_il_order.end(), pid);
+        if (q != child_il_order.end()) child_il_order.erase(q);
+        child_il_order.push_back(pid);
+        return;
+    }
     while (child_ils.size() >= 4096 && !child_il_order.empty()) {
         child_ils.erase(child_il_order.front());
         child_il_order.pop_front();

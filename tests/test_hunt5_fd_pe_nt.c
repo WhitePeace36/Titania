@@ -583,7 +583,30 @@ static void test_wininet_url_pct(void)
     CHECK(ucw.nScheme == INTERNET_SCHEME_HTTPS, "nScheme HTTPS got %d", ucw.nScheme);
 }
 
-/* 6. Comctl32 MakeDragList/DestroyWindow & Threadpool lifecycle */
+/* 6. Comctl32 MakeDragList/DestroyWindow, unaligned SysPager DTN_FORMATW notify & Threadpool lifecycle */
+static int g_dtn_seen;
+static LRESULT CALLBACK pager_ansi_parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NOTIFY && lp) {
+        NMHDR hdr;
+        memcpy(&hdr, (const void *)lp, sizeof(hdr));
+        if (hdr.code == (UINT)-756 /* DTN_FORMATA */) {
+            const size_t fmt_off = sizeof(void *) == 8 ? 24 : 12;
+            const size_t disp_off = sizeof(void *) == 8 ? 48 : 32;
+            const char *fmt_a = NULL;
+            char *disp_a = NULL;
+            memcpy(&fmt_a, (const BYTE *)lp + fmt_off, sizeof(fmt_a));
+            memcpy(&disp_a, (const BYTE *)lp + disp_off, sizeof(disp_a));
+            if (fmt_a && strcmp(fmt_a, "XX") == 0 && disp_a) {
+                strcpy(disp_a, "OK42");
+                g_dtn_seen++;
+                return 77;
+            }
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
 static volatile LONG g_tp_ran;
 static VOID CALLBACK tp_work_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work)
 {
@@ -608,6 +631,44 @@ static void test_comctl32_and_threadpool(void)
 
     HWND h2 = CreateWindowExW(0, L"STATIC", L"s2", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     if (h2) CHECK(DestroyWindow(h2), "DestroyWindow STATIC post-draglist");
+
+    /* Unaligned (buf + 1) DTN_FORMATW through SysPager -> ANSI parent conversion */
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PAGESCROLLER_CLASS };
+    InitCommonControlsEx(&icc);
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = pager_ansi_parent_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "Hunt5PagerParentA";
+    RegisterClassA(&wc);
+    HWND hpar = CreateWindowExA(0, "Hunt5PagerParentA", "p", WS_POPUP, 0, 0, 100, 40, NULL, NULL, wc.hInstance, NULL);
+    HWND hpgr = hpar ? CreateWindowExW(0, L"SysPager", L"", WS_CHILD, 0, 0, 100, 40, hpar, NULL, wc.hInstance, NULL) : NULL;
+    CHECK(hpar && hpgr, "CreateWindow ANSI parent + SysPager");
+    if (hpar && hpgr) {
+        BYTE raw[256];
+        memset(raw, 0, sizeof(raw));
+        BYTE *nm = raw + 1; /* deliberately 1-byte unaligned */
+        NMHDR hdr = { hpgr, 1, (UINT)-743 /* DTN_FORMATW */ };
+        const WCHAR *fmt_w = L"XX";
+        const size_t fmt_off = sizeof(void *) == 8 ? 24 : 12;
+        const size_t disp_off = sizeof(void *) == 8 ? 48 : 32;
+        const size_t sz_off = sizeof(void *) == 8 ? 56 : 36;
+        memcpy(nm, &hdr, sizeof(hdr));
+        memcpy(nm + fmt_off, &fmt_w, sizeof(fmt_w));
+        g_dtn_seen = 0;
+        LRESULT r = SendMessageW(hpgr, WM_NOTIFY, 1, (LPARAM)nm);
+        const WCHAR *restored_fmt = NULL;
+        WCHAR *out_disp = NULL;
+        memcpy(&restored_fmt, nm + fmt_off, sizeof(restored_fmt));
+        memcpy(&out_disp, nm + disp_off, sizeof(out_disp));
+        WCHAR out_w[8];
+        memcpy(out_w, nm + sz_off, sizeof(out_w));
+        CHECK(r == 77 && g_dtn_seen == 1 && restored_fmt == fmt_w &&
+              out_disp == (WCHAR *)(nm + sz_off) && wcscmp(out_w, L"OK42") == 0,
+              "unaligned DTN_FORMATW pager convert r=%ld seen=%d", (long)r, g_dtn_seen);
+    }
+    if (hpgr) DestroyWindow(hpgr);
+    if (hpar) DestroyWindow(hpar);
 
     /* Threadpool create/work/close (exercises pe_view stack read + ~item_owner) */
     PTP_POOL pool = CreateThreadpool(NULL);
