@@ -987,6 +987,42 @@ struct AppBarEntry_ {
 static pthread_mutex_t appbar_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<AppBarEntry_> appbar_list;
 static uint32_t appbar_count = 0;
+static RECT appbar_work_rc = { 0, 0, 0, 0 };
+static int appbar_work_w = 0, appbar_work_h = 0;
+static bool appbar_work_init = false;
+static bool appbar_update_work_locked(int w, int h)
+{
+    if (w <= 0 || h <= 0) {
+        if (!appbar_work_init) return false;
+        w = appbar_work_w;
+        h = appbar_work_h;
+    }
+    RECT work = { 0, 0, w, h };
+    bool any_pos = false;
+    for (const auto &e : appbar_list) {
+        if (!e.positioned || !tt_window_get(e.hWnd)) continue;
+        any_pos = true;
+        if (e.edge == 0 /* ABE_LEFT */ && e.rc.right > work.left) work.left = e.rc.right;
+        else if (e.edge == 1 /* ABE_TOP */ && e.rc.bottom > work.top) work.top = e.rc.bottom;
+        else if (e.edge == 2 /* ABE_RIGHT */ && e.rc.left < work.right) work.right = e.rc.left;
+        else if (e.edge == 3 /* ABE_BOTTOM */ && e.rc.top < work.bottom) work.bottom = e.rc.top;
+    }
+    work.left = std::clamp<LONG>(work.left, 0, w);
+    work.right = std::clamp<LONG>(work.right, work.left, w);
+    work.top = std::clamp<LONG>(work.top, 0, h);
+    work.bottom = std::clamp<LONG>(work.bottom, work.top, h);
+    if (!appbar_work_init || appbar_work_w != w || appbar_work_h != h) {
+        appbar_work_rc = { 0, 0, w, h };
+        appbar_work_w = w;
+        appbar_work_h = h;
+        appbar_work_init = any_pos;
+    }
+    bool changed = work.left != appbar_work_rc.left || work.top != appbar_work_rc.top ||
+                   work.right != appbar_work_rc.right || work.bottom != appbar_work_rc.bottom;
+    appbar_work_rc = work;
+    if (!any_pos) appbar_work_init = false;
+    return changed;
+}
 static void appbar_notify_list(const std::vector<std::pair<HWND, UINT>> &notify)
 {
     if (notify.empty()) return;
@@ -1054,37 +1090,48 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
     case 11 /* ABM_GETAUTOHIDEBAREX */:
         return 0;   /* NULL: no autohide bar on any edge */
     case 5 /* ABM_GETTASKBARPOS */: {
-        if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        APPBARDATA_ in{};
+        if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_))) return 0;
+        memcpy(&in, d, sizeof in);
+        if (in.cbSize < sizeof(APPBARDATA_)) return 0;
         int w, h;
         appbar_screen_size(&w, &h);
         int tb_h = std::min(40, std::max(1, h / 4));
-        d->hWnd = (HWND)(uintptr_t)(uint32_t)(uintptr_t)d->hWnd;
-        d->uEdge = 3 /* ABE_BOTTOM */;
-        d->rc.left = 0;
-        d->rc.top = h - tb_h;
-        d->rc.right = w;
-        d->rc.bottom = h;
+        in.hWnd = (HWND)(uintptr_t)(uint32_t)(uintptr_t)in.hWnd;
+        in.uEdge = 3 /* ABE_BOTTOM */;
+        in.rc.left = 0;
+        in.rc.top = h - tb_h;
+        in.rc.right = w;
+        in.rc.bottom = h;
+        memcpy(d, &in, sizeof in);
         return 1;
     }
     case 0 /* ABM_NEW */: {
-        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_) || !d->hWnd || !tt_window_get(d->hWnd)) return 0;
+        APPBARDATA_ in{};
+        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_))) return 0;
+        memcpy(&in, d, sizeof in);
+        if (in.cbSize < sizeof(APPBARDATA_) || !in.hWnd || !tt_window_get(in.hWnd)) return 0;
         tt::ScopedLock l(appbar_lock);
-        for (const auto &e : appbar_list) if (e.hWnd == d->hWnd) return 0;
-        appbar_list.push_back({ d->hWnd, d->uCallbackMessage, 0, { 0, 0, 0, 0 }, false });
+        for (const auto &e : appbar_list) if (e.hWnd == in.hWnd) return 0;
+        appbar_list.push_back({ in.hWnd, in.uCallbackMessage, 0, { 0, 0, 0, 0 }, false });
         __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
         return 1;
     }
     case 1 /* ABM_REMOVE */: {
-        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        APPBARDATA_ in{};
+        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_))) return 0;
+        memcpy(&in, d, sizeof in);
+        if (in.cbSize < sizeof(APPBARDATA_)) return 0;
         std::vector<std::pair<HWND, UINT>> notify;
         {
             tt::ScopedLock l(appbar_lock);
             for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
-                if (it->hWnd == d->hWnd) {
+                if (it->hWnd == in.hWnd) {
                     bool was_pos = it->positioned;
                     appbar_list.erase(it);
                     __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
                     if (was_pos) {
+                        appbar_update_work_locked(0, 0);
                         for (const auto &e : appbar_list)
                             if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
                     }
@@ -1097,13 +1144,16 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
     }
     case 2 /* ABM_QUERYPOS */:
     case 3 /* ABM_SETPOS */: {
-        if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        APPBARDATA_ in{};
+        if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_))) return 0;
+        memcpy(&in, d, sizeof in);
+        if (in.cbSize < sizeof(APPBARDATA_)) return 0;
         int w, h;
         appbar_screen_size(&w, &h);
         bool set_pos = (msg == 3 /* ABM_SETPOS */);
-        const HWND hwnd = d->hWnd;
-        const UINT edge = d->uEdge;
-        RECT rc = d->rc;
+        const HWND hwnd = in.hWnd;
+        const UINT edge = in.uEdge;
+        RECT rc = in.rc;
         rc.left = std::clamp<LONG>(rc.left, 0, w);
         rc.right = std::clamp<LONG>(rc.right, set_pos ? rc.left : 0, w);
         rc.top = std::clamp<LONG>(rc.top, 0, h);
@@ -1125,20 +1175,30 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
                         break;
                     }
                 }
-                if (changed) {
+                bool work_changed = changed && appbar_update_work_locked(w, h);
+                if (work_changed) {
+                    /* Work-area change broadcasts ABN_POSCHANGED to all positioned appbars (as Explorer does on SPI_SETWORKAREA). */
+                    for (const auto &e : appbar_list)
+                        if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                } else if (changed) {
                     for (const auto &e : appbar_list)
                         if (e.hWnd != hwnd && e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
                 }
             }
         }
-        d->rc = rc;
+        in.rc = rc;
+        memcpy(&d->rc, &in.rc, sizeof in.rc);
         appbar_notify_list(notify);
         return 1;
     }
     case 6 /* ABM_ACTIVATE */:
     case 9 /* ABM_WINDOWPOSCHANGED */:
-    case 10 /* ABM_SETSTATE */:
-        return d && tt_mem_readable(d, sizeof(APPBARDATA_)) && d->cbSize >= sizeof(APPBARDATA_) ? 1 : 0;
+    case 10 /* ABM_SETSTATE */: {
+        APPBARDATA_ in{};
+        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_))) return 0;
+        memcpy(&in, d, sizeof in);
+        return in.cbSize >= sizeof(APPBARDATA_) ? 1 : 0;
+    }
     default:
         return 0;
     }
@@ -4188,6 +4248,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
                     appbar_list.erase(it);
                     __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
                     if (was_pos) {
+                        appbar_update_work_locked(0, 0);
                         for (const auto &e : appbar_list)
                             if (e.positioned) appbar_notify.push_back({ e.hWnd, e.cb_msg });
                     }

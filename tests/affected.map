@@ -7877,3 +7877,9 @@ src/ntdll_sysadmin_syscalls.cpp ^test_hunt6_wave_q_1439\b
 src/ntdll_syscalls_ext.cpp     ^test_hunt6_wave_q_1439\b
 src/ole32_propset.cpp          ^test_hunt6_wave_q_1439\b
 tests/test_hunt6_wave_q_1439.c ^test_hunt6_wave_q_1439\b
+src/shell_ext.cpp              ^wave_u_conf_shell_cmd_1439\b
+src/lzexpand.cpp               ^wave_u_conf_shell_cmd_1439\b
+src/cmd_exe.cpp                ^wave_u_conf_shell_cmd_1439\b
+src/wmi.cpp                    ^wave_u_conf_shell_cmd_1439\b
+src/winhttp.cpp                ^wave_u_conf_shell_cmd_1439\b
+tests/test_wave_u_conf_shell_cmd_1439.c ^wave_u_conf_shell_cmd_1439\b
