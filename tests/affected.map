@@ -7949,3 +7949,6 @@ src/debugapi.cpp               ^test_wave_af_k32_ws2_1439\b
 src/spawn.cpp                  ^test_wave_af_k32_ws2_1439\b
 src/nls.cpp                    ^test_wave_af_k32_ws2_1439\b
 tests/test_wave_af_k32_ws2_1439.c ^test_wave_af_k32_ws2_1439\b
+src/dmusic.cpp                   ^wave_ab_clis_dm_1439\b
+src/p2_web_script_classes.cpp    ^wave_ab_clis_dm_1439\b
+tests/test_wave_ab_clis_dm_1439.c ^wave_ab_clis_dm_1439\b
