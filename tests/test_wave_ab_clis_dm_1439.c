@@ -389,13 +389,36 @@ static void test_dmusic_i386(void)
             if (dm) IDirectMusic_Release(dm);
             IDirectMusicPerformance8_Release(perf);
         }
+
+        /* InitAudio PChannelCount round-up to multiple of 16 (5 -> 16) */
+        IDirectMusicPerformance8 *perf2 = NULL;
+        CHECK(CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER,
+                               &IID_IDirectMusicPerformance8, (void **)&perf2) == S_OK);
+        if (perf2) {
+            CHECK(IDirectMusicPerformance8_InitAudio(perf2, NULL, NULL, NULL,
+                                                     DMUS_APATH_SHARED_STEREOPLUSREVERB,
+                                                     5, DMUS_AUDIOF_ALL, NULL) == S_OK);
+            IDirectMusicAudioPath *ap = NULL;
+            CHECK(IDirectMusicPerformance8_GetDefaultAudioPath(perf2, &ap) == S_OK && ap != NULL);
+            if (ap) {
+                DWORD out_pc = 0xdeadbeef;
+                CHECK(IDirectMusicAudioPath_ConvertPChannel(ap, 15, &out_pc) == S_OK);
+                CHECK(FAILED(IDirectMusicAudioPath_ConvertPChannel(ap, 16, &out_pc)));
+                IDirectMusicAudioPath_Release(ap);
+            }
+            IDirectMusicPerformance8_CloseDown(perf2);
+            IDirectMusicPerformance8_Release(perf2);
+        }
     }
 }
 
 /* --- msscript.ocx minimal C vtables for i386 regression test --- */
 DEF_GUID(kCLSID_ScriptControl,           0x0E59F1D5, 0x1FBE, 0x11D0, 0x8F, 0xF2, 0x00, 0xA0, 0xD1, 0x00, 0x38, 0xBC);
 DEF_GUID(kIID_IScriptControl,            0x0E59F1D3, 0x1FBE, 0x11D0, 0x8F, 0xF2, 0x00, 0xA0, 0xD1, 0x00, 0x38, 0xBC);
+DEF_GUID(kIID_IActiveScript,             0xBB1A2AE1, 0xA4F9, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+DEF_GUID(kIID_IActiveScriptParse32,      0xBB1A2AE2, 0xA4F9, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
 DEF_GUID(kIID_IActiveScriptSiteWindow,   0xD10F6761, 0x83E9, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+DEF_GUID(kCLSID_WaveABCustomEngine,      0x77AB1439, 0x4C15, 0x4D39, 0x91, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
 
 typedef struct IScriptProcedure_T IScriptProcedure_T;
 typedef struct IScriptProcedureCollection_T IScriptProcedureCollection_T;
@@ -597,6 +620,28 @@ static void test_msscript_i386(void)
         VariantInit(&res);
         CHECK(sc->lpVtbl->Run(sc, fn, &psa0, &res) == DISP_E_BADINDEX);
         SysFreeString(fn);
+
+        /* Empty-2nd-dim 2D SAFEARRAY must not OOB-read or leak cLocks */
+        BSTR fn_nop = SysAllocString(L"nop");
+        SAFEARRAYBOUND b2e[2] = { { 2, 0 }, { 0, 0 } };
+        SAFEARRAY *sa2e = SafeArrayCreate(VT_VARIANT, 2, b2e);
+        CHECK(sa2e != NULL);
+        if (sa2e) {
+            VariantInit(&res);
+            CHECK(sc->lpVtbl->Run(sc, fn_nop, &sa2e, &res) == E_INVALIDARG);
+            CHECK(SafeArrayDestroy(sa2e) == S_OK);
+        }
+        /* 0-element dim-1 with lLbound == INT32_MIN must not wrap */
+        SAFEARRAYBOUND bmin = { 0, (LONG)0x80000000u };
+        SAFEARRAY *samin = SafeArrayCreate(VT_VARIANT, 1, &bmin);
+        CHECK(samin != NULL);
+        if (samin) {
+            VariantInit(&res);
+            CHECK(sc->lpVtbl->Run(sc, fn_nop, &samin, &res) == S_OK);
+            VariantClear(&res);
+            CHECK(SafeArrayDestroy(samin) == S_OK);
+        }
+        SysFreeString(fn_nop);
     }
 
     /* Duplicate AddObject -> E_INVALIDARG */
@@ -607,7 +652,7 @@ static void test_msscript_i386(void)
         SysFreeString(oname);
     }
 
-    /* get_Procedures caching + NumArgs */
+    /* get_Procedures caching + NumArgs + stale-cache invalidation after Reset() */
     {
         IScriptProcedureCollection_T *procs = NULL;
         CHECK(sc->lpVtbl->get_Procedures(sc, &procs) == S_OK && procs != NULL);
@@ -630,8 +675,35 @@ static void test_msscript_i386(void)
             if (p2) p2->lpVtbl->Release(p2);
             if (p1) p1->lpVtbl->Release(p1);
             VariantClear(&key);
+
+            /* Win11 msscript.c:4124-4131: Reset() keeps cached get_Count until AddCode updates code_gen */
+            CHECK(sc->lpVtbl->Reset(sc) == S_OK);
+            cnt = 99;
+            CHECK(procs->lpVtbl->get_Count(procs, &cnt) == S_OK && cnt == 2);
+            BSTR c2 = SysAllocString(L"function add2(x) { return x + 1; }");
+            CHECK(sc->lpVtbl->AddCode(sc, c2) == S_OK);
+            SysFreeString(c2);
+            cnt = 99;
+            CHECK(procs->lpVtbl->get_Count(procs, &cnt) == S_OK && cnt == 1);
             procs->lpVtbl->Release(procs);
         }
+    }
+
+    /* Win11 msscript.c:2408-2415: put_State(1) after execution stays Connected across subsequent AddCode / Eval */
+    {
+        CHECK(sc->lpVtbl->put_State(sc, 1) == S_OK);
+        LONG st_now = -1;
+        CHECK(sc->lpVtbl->get_State(sc, &st_now) == S_OK && st_now == 1);
+        BSTR c3 = SysAllocString(L"function add3(x) { return x + 2; }");
+        CHECK(sc->lpVtbl->AddCode(sc, c3) == S_OK);
+        SysFreeString(c3);
+        BSTR e2 = SysAllocString(L"add2(41)");
+        VariantInit(&res);
+        CHECK(sc->lpVtbl->Eval(sc, e2, &res) == S_OK && V_VT(&res) == VT_I4 && V_I4(&res) == 42);
+        VariantClear(&res);
+        SysFreeString(e2);
+        st_now = -1;
+        CHECK(sc->lpVtbl->get_State(sc, &st_now) == S_OK && st_now == 1);
     }
 
     /* get_Error clear NULL BSTR + populated on syntax error */
@@ -654,7 +726,7 @@ static void test_msscript_i386(void)
         }
     }
 
-    /* Module lookup & invalidation on language clear */
+    /* Module lookup, named-module procs invalidation & invalidation on language clear */
     if (mods) {
         VARIANT idx;
         VariantInit(&idx);
@@ -664,12 +736,45 @@ static void test_msscript_i386(void)
         CHECK(mods->lpVtbl->get_Item(mods, idx, &m) == (HRESULT)0x800A0005u);
         VariantClear(&idx);
 
+        /* Add named module, populate proc, hold procs across put_Language(NULL) -> E_FAIL */
+        BSTR mname = SysAllocString(L"NamedMod");
+        VARIANT opt_missing;
+        VariantInit(&opt_missing);
+        V_VT(&opt_missing) = VT_ERROR;
+        V_ERROR(&opt_missing) = DISP_E_PARAMNOTFOUND;
+        IScriptModule_T *nmod = NULL;
+        CHECK(mods->lpVtbl->Add(mods, mname, &opt_missing, &nmod) == S_OK && nmod != NULL);
+        SysFreeString(mname);
+        IScriptProcedureCollection_T *nprocs = NULL;
+        if (nmod) {
+            BSTR ncode = SysAllocString(L"function nf() { return 1; }");
+            CHECK(nmod->lpVtbl->AddCode(nmod, ncode) == S_OK);
+            SysFreeString(ncode);
+            CHECK(nmod->lpVtbl->get_Procedures(nmod, &nprocs) == S_OK && nprocs != NULL);
+            if (nprocs) {
+                LONG ncnt = -1;
+                CHECK(nprocs->lpVtbl->get_Count(nprocs, &ncnt) == S_OK && ncnt == 1);
+            }
+        }
+
         V_VT(&idx) = VT_I4;
         V_I4(&idx) = 1;
         CHECK(mods->lpVtbl->get_Item(mods, idx, &m) == S_OK && m != NULL);
         CHECK(sc->lpVtbl->put_Language(sc, NULL) == S_OK);
         LONG cnt_after = 99;
         CHECK(mods->lpVtbl->get_Count(mods, &cnt_after) == E_FAIL);
+        if (nprocs) {
+            LONG ncnt = 99;
+            IScriptProcedure_T *np = NULL;
+            IUnknown *nen = NULL;
+            VARIANT nidx;
+            VariantInit(&nidx); V_VT(&nidx) = VT_I4; V_I4(&nidx) = 1;
+            CHECK(nprocs->lpVtbl->get_Count(nprocs, &ncnt) == E_FAIL);
+            CHECK(nprocs->lpVtbl->get_Item(nprocs, nidx, &np) == E_FAIL);
+            CHECK(nprocs->lpVtbl->get__NewEnum(nprocs, &nen) == E_FAIL);
+            nprocs->lpVtbl->Release(nprocs);
+        }
+        if (nmod) nmod->lpVtbl->Release(nmod);
         if (m) {
             BSTR b = NULL;
             CHECK(m->lpVtbl->get_Name(m, &b) == E_FAIL);
@@ -679,6 +784,274 @@ static void test_msscript_i386(void)
     }
 
     sc->lpVtbl->Release(sc);
+}
+
+/* --- Custom in-process IActiveScript engine for cParams+cParamsOpt & Close-while-SiteWindow-alive --- */
+typedef struct IActiveScriptSiteWindow_T IActiveScriptSiteWindow_T;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IActiveScriptSiteWindow_T *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IActiveScriptSiteWindow_T *);
+    ULONG   (WINAPI *Release)(IActiveScriptSiteWindow_T *);
+    HRESULT (WINAPI *GetWindow)(IActiveScriptSiteWindow_T *, HWND *);
+    HRESULT (WINAPI *EnableModeless)(IActiveScriptSiteWindow_T *, BOOL);
+} IActiveScriptSiteWindow_Vtbl;
+struct IActiveScriptSiteWindow_T { const IActiveScriptSiteWindow_Vtbl *lpVtbl; };
+
+typedef struct IActiveScript_T IActiveScript_T;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IActiveScript_T *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IActiveScript_T *);
+    ULONG   (WINAPI *Release)(IActiveScript_T *);
+    HRESULT (WINAPI *SetScriptSite)(IActiveScript_T *, IUnknown *);
+    HRESULT (WINAPI *GetScriptSite)(IActiveScript_T *, REFIID, void **);
+    HRESULT (WINAPI *SetScriptState)(IActiveScript_T *, LONG);
+    HRESULT (WINAPI *GetScriptState)(IActiveScript_T *, LONG *);
+    HRESULT (WINAPI *Close)(IActiveScript_T *);
+    HRESULT (WINAPI *AddNamedItem)(IActiveScript_T *, LPCOLESTR, DWORD);
+    HRESULT (WINAPI *AddTypeLib)(IActiveScript_T *, REFGUID, DWORD, DWORD, DWORD);
+    HRESULT (WINAPI *GetScriptDispatch)(IActiveScript_T *, LPCOLESTR, IDispatch **);
+    HRESULT (WINAPI *GetCurrentScriptThreadID)(IActiveScript_T *, DWORD *);
+    HRESULT (WINAPI *GetScriptThreadID)(IActiveScript_T *, DWORD, DWORD *);
+    HRESULT (WINAPI *GetScriptThreadState)(IActiveScript_T *, DWORD, LONG *);
+    HRESULT (WINAPI *InterruptScriptThread)(IActiveScript_T *, DWORD, const EXCEPINFO *, DWORD);
+    HRESULT (WINAPI *Clone)(IActiveScript_T *, IActiveScript_T **);
+} IActiveScript_Vtbl;
+struct IActiveScript_T { const IActiveScript_Vtbl *lpVtbl; };
+
+typedef struct IActiveScriptParse_T IActiveScriptParse_T;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IActiveScriptParse_T *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IActiveScriptParse_T *);
+    ULONG   (WINAPI *Release)(IActiveScriptParse_T *);
+    HRESULT (WINAPI *InitNew)(IActiveScriptParse_T *);
+    HRESULT (WINAPI *AddScriptlet)(IActiveScriptParse_T *, LPCOLESTR, LPCOLESTR, LPCOLESTR, LPCOLESTR, LPCOLESTR, LPCOLESTR, DWORD, ULONG, DWORD, BSTR *, EXCEPINFO *);
+    HRESULT (WINAPI *ParseScriptText)(IActiveScriptParse_T *, LPCOLESTR, LPCOLESTR, IUnknown *, LPCOLESTR, DWORD, ULONG, DWORD, VARIANT *, EXCEPINFO *);
+} IActiveScriptParse_Vtbl;
+struct IActiveScriptParse_T { const IActiveScriptParse_Vtbl *lpVtbl; };
+
+static int g_custom_closed = 0;
+static LONG g_custom_state = 5; /* SCRIPTSTATE_INITIALIZED */
+static IActiveScriptSiteWindow_T *g_captured_site_win = NULL;
+
+static HRESULT WINAPI cti_qi(ITypeInfo *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_ITypeInfo)) { *p = i; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cti_ar(ITypeInfo *i) { (void)i; return 2; }
+static ULONG WINAPI cti_rel(ITypeInfo *i) { (void)i; return 1; }
+static HRESULT WINAPI cti_get_ta(ITypeInfo *i, TYPEATTR **pp)
+{
+    (void)i;
+    TYPEATTR *ta = (TYPEATTR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*ta));
+    ta->cFuncs = 2;
+    *pp = ta;
+    return S_OK;
+}
+static HRESULT WINAPI cti_get_tc(ITypeInfo *i, ITypeComp **p) { (void)i; *p = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI cti_get_fd(ITypeInfo *i, UINT idx, FUNCDESC **pp)
+{
+    (void)i;
+    if (idx >= 2) return TYPE_E_ELEMENTNOTFOUND;
+    FUNCDESC *fd = (FUNCDESC *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*fd));
+    fd->memid = (MEMBERID)(0x100 + idx);
+    fd->cParams = (idx == 0) ? 11 : 4;
+    fd->cParamsOpt = (idx == 0) ? 2 : -1;
+    fd->elemdescFunc.tdesc.vt = (idx == 0) ? VT_VOID : VT_I4;
+    *pp = fd;
+    return S_OK;
+}
+static HRESULT WINAPI cti_get_vd(ITypeInfo *i, UINT x, VARDESC **p) { (void)i; (void)x; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI cti_get_names(ITypeInfo *i, MEMBERID id, BSTR *rg, UINT mx, UINT *got)
+{
+    (void)i; (void)mx;
+    rg[0] = SysAllocString(id == 0x100 ? L"optPlus" : L"varArgMinus");
+    *got = 1;
+    return S_OK;
+}
+static HRESULT WINAPI cti_get_rt(ITypeInfo *i, UINT x, HREFTYPE *p) { (void)i; (void)x; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI cti_get_itf(ITypeInfo *i, UINT x, INT *p) { (void)i; (void)x; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI cti_get_ids(ITypeInfo *i, LPOLESTR *a, UINT b, MEMBERID *c) { (void)i; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI cti_inv(ITypeInfo *i, PVOID a, MEMBERID b, WORD c, DISPPARAMS *d, VARIANT *e, EXCEPINFO *f, UINT *g) { (void)i;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; return E_NOTIMPL; }
+static HRESULT WINAPI cti_doc(ITypeInfo *i, MEMBERID a, BSTR *b, BSTR *c, DWORD *d, BSTR *e) { (void)i;(void)a;(void)b;(void)c;(void)d;(void)e; return E_NOTIMPL; }
+static HRESULT WINAPI cti_dll(ITypeInfo *i, MEMBERID a, INVOKEKIND b, BSTR *c, BSTR *d, WORD *e) { (void)i;(void)a;(void)b;(void)c;(void)d;(void)e; return E_NOTIMPL; }
+static HRESULT WINAPI cti_rti(ITypeInfo *i, HREFTYPE a, ITypeInfo **b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
+static HRESULT WINAPI cti_ao(ITypeInfo *i, MEMBERID a, INVOKEKIND b, PVOID *c) { (void)i;(void)a;(void)b;(void)c; return E_NOTIMPL; }
+static HRESULT WINAPI cti_ci(ITypeInfo *i, IUnknown *a, REFIID b, PVOID *c) { (void)i;(void)a;(void)b;(void)c; return E_NOTIMPL; }
+static HRESULT WINAPI cti_mops(ITypeInfo *i, MEMBERID a, BSTR *b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
+static HRESULT WINAPI cti_ctl(ITypeInfo *i, ITypeLib **a, UINT *b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
+static void WINAPI cti_rel_ta(ITypeInfo *i, TYPEATTR *p) { (void)i; HeapFree(GetProcessHeap(), 0, p); }
+static void WINAPI cti_rel_fd(ITypeInfo *i, FUNCDESC *p) { (void)i; HeapFree(GetProcessHeap(), 0, p); }
+static void WINAPI cti_rel_vd(ITypeInfo *i, VARDESC *p) { (void)i; HeapFree(GetProcessHeap(), 0, p); }
+
+static const ITypeInfoVtbl g_cti_vtbl = {
+    cti_qi, cti_ar, cti_rel, cti_get_ta, cti_get_tc, cti_get_fd, cti_get_vd, cti_get_names,
+    cti_get_rt, cti_get_itf, cti_get_ids, cti_inv, cti_doc, cti_dll, cti_rti, cti_ao,
+    cti_ci, cti_mops, cti_ctl, cti_rel_ta, cti_rel_fd, cti_rel_vd
+};
+static ITypeInfo g_custom_ti = { (ITypeInfoVtbl *)&g_cti_vtbl };
+
+static HRESULT WINAPI cd_qi(IDispatch *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IDispatch)) { *p = i; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cd_ar(IDispatch *i) { (void)i; return 2; }
+static ULONG WINAPI cd_rel(IDispatch *i) { (void)i; return 1; }
+static HRESULT WINAPI cd_gtic(IDispatch *i, UINT *n) { (void)i; *n = 1; return S_OK; }
+static HRESULT WINAPI cd_gti(IDispatch *i, UINT x, LCID l, ITypeInfo **pp) { (void)i; (void)x; (void)l; *pp = &g_custom_ti; return S_OK; }
+static HRESULT WINAPI cd_gids(IDispatch *i, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)i;(void)r;(void)n;(void)c;(void)l;(void)d; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI cd_inv(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) { (void)i;(void)id;(void)r;(void)l;(void)f;(void)dp;(void)res;(void)ei;(void)ae; return E_NOTIMPL; }
+static const IDispatchVtbl g_cd_vtbl = { cd_qi, cd_ar, cd_rel, cd_gtic, cd_gti, cd_gids, cd_inv };
+static IDispatch g_custom_disp = { (IDispatchVtbl *)&g_cd_vtbl };
+
+static IActiveScriptParse_T g_custom_parse;
+static IActiveScript_T g_custom_eng;
+
+static HRESULT WINAPI cp_qi(IActiveScriptParse_T *i, REFIID r, void **p) { (void)i; return g_custom_eng.lpVtbl->QueryInterface(&g_custom_eng, r, p); }
+static ULONG WINAPI cp_ar(IActiveScriptParse_T *i) { (void)i; return 2; }
+static ULONG WINAPI cp_rel(IActiveScriptParse_T *i) { (void)i; return 1; }
+static HRESULT WINAPI cp_init(IActiveScriptParse_T *i) { (void)i; return S_OK; }
+static HRESULT WINAPI cp_add(IActiveScriptParse_T *i, LPCOLESTR a, LPCOLESTR b, LPCOLESTR c, LPCOLESTR d, LPCOLESTR e, LPCOLESTR f, DWORD g, ULONG h, DWORD j, BSTR *k, EXCEPINFO *l)
+{ (void)i;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)j;(void)k;(void)l; return E_NOTIMPL; }
+static HRESULT WINAPI cp_parse(IActiveScriptParse_T *i, LPCOLESTR a, LPCOLESTR b, IUnknown *c, LPCOLESTR d, DWORD e, ULONG f, DWORD g, VARIANT *h, EXCEPINFO *j)
+{ (void)i;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)j; return S_OK; }
+static const IActiveScriptParse_Vtbl g_cp_vtbl = { cp_qi, cp_ar, cp_rel, cp_init, cp_add, cp_parse };
+static IActiveScriptParse_T g_custom_parse = { &g_cp_vtbl };
+
+static HRESULT WINAPI ce_qi(IActiveScript_T *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &kIID_IActiveScript)) { *p = i; return S_OK; }
+    if (IsEqualGUID(r, &kIID_IActiveScriptParse32)) { *p = &g_custom_parse; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ce_ar(IActiveScript_T *i) { (void)i; return 2; }
+static ULONG WINAPI ce_rel(IActiveScript_T *i) { (void)i; return 1; }
+static HRESULT WINAPI ce_set_site(IActiveScript_T *i, IUnknown *site)
+{
+    (void)i;
+    if (site && !g_captured_site_win)
+        IUnknown_QueryInterface(site, &kIID_IActiveScriptSiteWindow, (void **)&g_captured_site_win);
+    return S_OK;
+}
+static HRESULT WINAPI ce_get_site(IActiveScript_T *i, REFIID r, void **p) { (void)i; (void)r; *p = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI ce_set_st(IActiveScript_T *i, LONG s) { (void)i; g_custom_state = s; return S_OK; }
+static HRESULT WINAPI ce_get_st(IActiveScript_T *i, LONG *s) { (void)i; *s = g_custom_state; return S_OK; }
+static HRESULT WINAPI ce_close(IActiveScript_T *i) { (void)i; g_custom_closed++; return S_OK; }
+static HRESULT WINAPI ce_add_item(IActiveScript_T *i, LPCOLESTR n, DWORD f) { (void)i; (void)n; (void)f; return S_OK; }
+static HRESULT WINAPI ce_add_tl(IActiveScript_T *i, REFGUID g, DWORD a, DWORD b, DWORD c) { (void)i;(void)g;(void)a;(void)b;(void)c; return E_NOTIMPL; }
+static HRESULT WINAPI ce_get_disp(IActiveScript_T *i, LPCOLESTR n, IDispatch **pp) { (void)i; (void)n; *pp = &g_custom_disp; return S_OK; }
+static HRESULT WINAPI ce_gct(IActiveScript_T *i, DWORD *p) { (void)i; *p = 0; return E_NOTIMPL; }
+static HRESULT WINAPI ce_gst(IActiveScript_T *i, DWORD a, DWORD *b) { (void)i;(void)a;*b = 0; return E_NOTIMPL; }
+static HRESULT WINAPI ce_gsts(IActiveScript_T *i, DWORD a, LONG *b) { (void)i;(void)a;*b = 0; return E_NOTIMPL; }
+static HRESULT WINAPI ce_int(IActiveScript_T *i, DWORD a, const EXCEPINFO *b, DWORD c) { (void)i;(void)a;(void)b;(void)c; return E_NOTIMPL; }
+static HRESULT WINAPI ce_clone(IActiveScript_T *i, IActiveScript_T **p) { (void)i; *p = NULL; return E_NOTIMPL; }
+static const IActiveScript_Vtbl g_ce_vtbl = {
+    ce_qi, ce_ar, ce_rel, ce_set_site, ce_get_site, ce_set_st, ce_get_st, ce_close,
+    ce_add_item, ce_add_tl, ce_get_disp, ce_gct, ce_gst, ce_gsts, ce_int, ce_clone
+};
+static IActiveScript_T g_custom_eng = { &g_ce_vtbl };
+
+static HRESULT WINAPI ccf_qi(IClassFactory *i, REFIID r, void **p)
+{
+    if (!p) return E_POINTER;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IClassFactory)) { *p = i; return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ccf_ar(IClassFactory *i) { (void)i; return 2; }
+static ULONG WINAPI ccf_rel(IClassFactory *i) { (void)i; return 1; }
+static HRESULT WINAPI ccf_ci(IClassFactory *i, IUnknown *o, REFIID r, void **p)
+{
+    (void)i;
+    if (o) return CLASS_E_NOAGGREGATION;
+    return g_custom_eng.lpVtbl->QueryInterface(&g_custom_eng, r, p);
+}
+static HRESULT WINAPI ccf_ls(IClassFactory *i, BOOL f) { (void)i; (void)f; return S_OK; }
+static const IClassFactoryVtbl g_ccf_vtbl = { ccf_qi, ccf_ar, ccf_rel, ccf_ci, ccf_ls };
+static IClassFactory g_custom_cf = { (IClassFactoryVtbl *)&g_ccf_vtbl };
+
+static void test_msscript_custom_engine_i386(void)
+{
+    HKEY hk = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\WaveABTestScript1439\\CLSID",
+                        0, NULL, 0, KEY_WRITE, NULL, &hk, NULL) != ERROR_SUCCESS) {
+        CHECK(0);
+        return;
+    }
+    const WCHAR clsid_str[] = L"{77AB1439-4C15-4D39-9122-334455667788}";
+    RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)clsid_str, sizeof(clsid_str));
+    RegCloseKey(hk);
+
+    DWORD cookie = 0;
+    CHECK(CoRegisterClassObject(&kCLSID_WaveABCustomEngine, (IUnknown *)&g_custom_cf,
+                                CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie) == S_OK);
+
+    HWND hwnd = CreateWindowExW(0, L"Static", L"wave_ab", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(hwnd != NULL);
+
+    g_custom_closed = 0;
+    g_custom_state = 5;
+    g_captured_site_win = NULL;
+
+    IScriptControl_T *sc = NULL;
+    CHECK(CoCreateInstance(&kCLSID_ScriptControl, NULL, CLSCTX_INPROC_SERVER,
+                           &kIID_IScriptControl, (void **)&sc) == S_OK && sc != NULL);
+    if (sc) {
+        if (hwnd) CHECK(sc->lpVtbl->put_SitehWnd(sc, (LONG)(INT_PTR)hwnd) == S_OK);
+        BSTR lang = SysAllocString(L"WaveABTestScript1439");
+        CHECK(sc->lpVtbl->put_Language(sc, lang) == S_OK);
+        SysFreeString(lang);
+
+        /* Custom engine cParams + cParamsOpt NumArgs (11+2=13, 4+(-1)=3) */
+        IScriptProcedureCollection_T *procs = NULL;
+        CHECK(sc->lpVtbl->get_Procedures(sc, &procs) == S_OK && procs != NULL);
+        if (procs) {
+            LONG cnt = 0;
+            CHECK(procs->lpVtbl->get_Count(procs, &cnt) == S_OK && cnt == 2);
+            VARIANT idx;
+            IScriptProcedure_T *p = NULL;
+            LONG nargs = -1;
+            VARIANT_BOOL hret = VARIANT_TRUE;
+
+            VariantInit(&idx); V_VT(&idx) = VT_I4; V_I4(&idx) = 1;
+            CHECK(procs->lpVtbl->get_Item(procs, idx, &p) == S_OK && p != NULL);
+            if (p) {
+                CHECK(p->lpVtbl->get_NumArgs(p, &nargs) == S_OK && nargs == 13);
+                CHECK(p->lpVtbl->get_HasReturnValue(p, &hret) == S_OK && hret == VARIANT_FALSE);
+                p->lpVtbl->Release(p);
+            }
+            p = NULL; nargs = -1; hret = VARIANT_FALSE;
+            V_I4(&idx) = 2;
+            CHECK(procs->lpVtbl->get_Item(procs, idx, &p) == S_OK && p != NULL);
+            if (p) {
+                CHECK(p->lpVtbl->get_NumArgs(p, &nargs) == S_OK && nargs == 3);
+                CHECK(p->lpVtbl->get_HasReturnValue(p, &hret) == S_OK && hret == VARIANT_TRUE);
+                p->lpVtbl->Release(p);
+            }
+            procs->lpVtbl->Release(procs);
+        }
+
+        /* Release IScriptControl while IActiveScriptSiteWindow is still held: Close MUST fire immediately */
+        CHECK(g_captured_site_win != NULL);
+        CHECK(g_custom_closed == 0);
+        sc->lpVtbl->Release(sc);
+        CHECK(g_custom_closed == 1);
+
+        if (g_captured_site_win) {
+            HWND got_w = NULL;
+            CHECK(g_captured_site_win->lpVtbl->GetWindow(g_captured_site_win, &got_w) == S_OK && got_w == hwnd);
+            g_captured_site_win->lpVtbl->Release(g_captured_site_win);
+            g_captured_site_win = NULL;
+        }
+    }
+
+    if (hwnd) DestroyWindow(hwnd);
+    if (cookie) CoRevokeClassObject(cookie);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\WaveABTestScript1439\\CLSID");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\WaveABTestScript1439");
 }
 #endif /* !defined(__x86_64__) */
 
@@ -729,6 +1102,7 @@ int main(void)
 #if !defined(__x86_64__)
     test_dmusic_i386();
     test_msscript_i386();
+    test_msscript_custom_engine_i386();
 #endif
     CoUninitialize();
     if (g_fails) {

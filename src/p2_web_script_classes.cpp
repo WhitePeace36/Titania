@@ -27075,6 +27075,7 @@ class ScriptProcedureCollectionObj final : public IScriptProcedureCollection_ {
     bool have_count_ = false;
     LONG cached_count_ = 0;
     ~ScriptProcedureCollectionObj();
+    bool is_mod_valid() const;
     ITypeInfo *get_type_info();
     HRESULT get_type_comp(ITypeInfo *ti, ITypeComp **out);
 public:
@@ -27137,6 +27138,7 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
+        if (!is_mod_valid()) return E_FAIL;
         VARIANT v;
         if (FAILED(unwrap_byref_readonly(&Index, &v))) return E_INVALIDARG;
         bool is_name = false;
@@ -27424,8 +27426,10 @@ struct ScriptHostState {
     }
     void ensure_started(IActiveScript_ *eng)
     {
-        if (eng && __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) == 0)
+        if (eng && probe_com_vtable(eng, 6) && __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) == 0) {
+            tt::AppCall app;
             (void)eng->SetScriptState(1 /* SCRIPTSTATE_STARTED */);
+        }
     }
     IActiveScript_ *get_engine()
     {
@@ -27436,7 +27440,7 @@ struct ScriptHostState {
         pthread_mutex_unlock(&mu_);
         if (!g) return nullptr;
         IActiveScript_ *e = g->ptr_;
-        e->AddRef();
+        guest_addref(e);
         g->drop();
         return e;
     }
@@ -27449,7 +27453,7 @@ struct ScriptHostState {
         pthread_mutex_unlock(&mu_);
         if (!g) return nullptr;
         IActiveScriptParse_ *p = g->ptr_;
-        p->AddRef();
+        guest_addref(p);
         g->drop();
         return p;
     }
@@ -27504,33 +27508,52 @@ struct ScriptHostState {
 
 static HRESULT script_extract_run_args(SAFEARRAY *sa, std::vector<VARIANT> &rev_args)
 {
-    auto sagd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
-    UINT dims = sagd ? sagd(sa) : sa->cDims;
+    if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY))) return E_POINTER;
+    SAFEARRAY hdr = {};
+    memcpy(&hdr, sa, sizeof(hdr));
+    UINT dims = hdr.cDims;
     if (dims == 0) return DISP_E_BADINDEX_;
-    if (!script_sa_is_variant(sa, dims)) return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
-    auto saglb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
-    auto sagub = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
+    size_t extra = 0, desc_sz = 0;
+    if (!tt::checked_mul((size_t)(dims - 1u), sizeof(SAFEARRAYBOUND), &extra) ||
+        !tt::checked_add(sizeof(SAFEARRAY), extra, &desc_sz) ||
+        !tt_mem_readable(sa, desc_sz))
+        return E_POINTER;
+    if ((hdr.fFeatures & 0x0800u /* FADF_VARIANT */) == 0)
+        return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
+    if (hdr.cbElements != sizeof(VARIANT))
+        return E_INVALIDARG;
+    size_t total_elems = 1;
+    ULONG dim1_cnt = 0;
+    for (UINT d = 0; d < dims; ++d) {
+        SAFEARRAYBOUND b = {};
+        memcpy(&b, &sa->rgsabound[d], sizeof(b));
+        if (!tt::checked_mul(total_elems, (size_t)b.cElements, &total_elems))
+            return E_INVALIDARG;
+        if (d == dims - 1u) dim1_cnt = b.cElements;
+    }
+    if (dim1_cnt == 0) return S_OK;
+    if (dim1_cnt > 256u || (size_t)dim1_cnt > total_elems)
+        return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)dim1_cnt, sizeof(VARIANT), &bytes))
+        return E_INVALIDARG;
     auto saad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
     auto sauad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
-    if (saglb && sagub && saad && sauad) {
-        LONG lb = 0, ub = -1;
-        if (SUCCEEDED(saglb(sa, 1, &lb)) && SUCCEEDED(sagub(sa, 1, &ub)) && ub >= lb) {
-            int64_t cnt = (int64_t)ub - (int64_t)lb + 1;
-            if (cnt > 256) return E_INVALIDARG;
-            void *data = nullptr;
-            if (SUCCEEDED(saad(sa, &data)) && data) {
-                size_t bytes = (size_t)cnt * sizeof(VARIANT);
-                if (tt_mem_readable(data, bytes)) {
-                    const VARIANT *arr = static_cast<const VARIANT *>(data);
-                    for (int64_t k = cnt - 1; k >= 0; --k) {
-                        VARIANT v;
-                        tt_VariantInit(&v);
-                        if (SUCCEEDED(tt_VariantCopy(&v, &arr[k]))) rev_args.push_back(v);
-                        else tt_VariantClear(&v);
-                    }
+    if (saad && sauad) {
+        void *data = nullptr;
+        if (SUCCEEDED(saad(sa, &data))) {
+            if (data && tt_mem_readable(data, bytes)) {
+                const VARIANT *arr = static_cast<const VARIANT *>(data);
+                for (size_t k = (size_t)dim1_cnt; k > 0; --k) {
+                    VARIANT v;
+                    tt_VariantInit(&v);
+                    HRESULT chr;
+                    { tt::AppCall app; chr = tt_VariantCopy(&v, &arr[k - 1u]); }
+                    if (SUCCEEDED(chr)) rev_args.push_back(v);
+                    else { tt::AppCall app; tt_VariantClear(&v); }
                 }
-                sauad(sa);
             }
+            sauad(sa);
         }
     }
     return S_OK;
@@ -27618,8 +27641,12 @@ public:
         const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
             : reinterpret_cast<const WCHAR *>(name_.c_str());
         IDispatch *disp = nullptr;
-        HRESULT hr = eng->GetScriptDispatch(item_nm, &disp);
-        eng->Release();
+        HRESULT hr = E_FAIL;
+        if (probe_com_vtable(eng, 11)) {
+            tt::AppCall app;
+            hr = eng->GetScriptDispatch(item_nm, &disp);
+        }
+        guest_release(eng);
         if (FAILED(hr) || !disp) return FAILED(hr) ? hr : E_FAIL;
         auto *nd = new (std::nothrow) GuestRef<IDispatch>(disp);
         if (nd) {
@@ -27670,8 +27697,12 @@ public:
         IDispatch *disp = nullptr;
         if (FAILED(get_cached_dispatch(&disp)) || !disp) return nullptr;
         ITypeInfo *ti = nullptr;
-        HRESULT hr = disp->GetTypeInfo(0, 0x0400 /* LOCALE_USER_DEFAULT */, &ti);
-        disp->Release();
+        HRESULT hr = E_FAIL;
+        if (probe_com_vtable(disp, 5)) {
+            tt::AppCall app;
+            hr = disp->GetTypeInfo(0, 0x0400 /* LOCALE_USER_DEFAULT */, &ti);
+        }
+        guest_release(disp);
         if (FAILED(hr) || !ti) return nullptr;
         auto *nti = new (std::nothrow) GuestRef<ITypeInfo>(ti);
         if (nti) {
@@ -27715,7 +27746,7 @@ public:
             return S_OK;
         }
         ITypeComp *tc = nullptr;
-        HRESULT hr = ti->QueryInterface(IID_ITypeComp_, (void **)&tc);
+        HRESULT hr = guest_qi(ti, IID_ITypeComp_, reinterpret_cast<void **>(&tc));
         if (FAILED(hr) || !tc) return FAILED(hr) ? hr : E_NOINTERFACE;
         auto *ntc = new (std::nothrow) GuestRef<ITypeComp>(tc);
         if (ntc) {
@@ -27799,18 +27830,22 @@ public:
             if (prs) {
                 if (IActiveScript_ *eng = host_->get_engine()) {
                     host_->ensure_started(eng);
-                    eng->Release();
+                    guest_release(eng);
                 }
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
                 EXCEPINFO ei = {};
-                HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(c.c_str()), item_nm,
-                                                  nullptr, nullptr, 0, 1, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
-                                                  nullptr, &ei);
+                HRESULT hr = E_FAIL;
+                if (probe_com_vtable(prs, 6)) {
+                    tt::AppCall app;
+                    hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(c.c_str()), item_nm,
+                                              nullptr, nullptr, 0, 1, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
+                                              nullptr, &ei);
+                }
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                 if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                 if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                prs->Release();
+                guest_release(prs);
                 if (SUCCEEDED(hr)) {
                     __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
                     if (procs_) procs_->add_from_code(c);
@@ -27835,18 +27870,22 @@ public:
             if (prs) {
                 if (IActiveScript_ *eng = host_->get_engine()) {
                     host_->ensure_started(eng);
-                    eng->Release();
+                    guest_release(eng);
                 }
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
                 EXCEPINFO ei = {};
-                HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(e.c_str()), item_nm,
-                                                  nullptr, nullptr, 0, 1, 0x20 /* SCRIPTTEXT_ISEXPRESSION */,
-                                                  pvarResult, &ei);
+                HRESULT hr = E_FAIL;
+                if (probe_com_vtable(prs, 6)) {
+                    tt::AppCall app;
+                    hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(e.c_str()), item_nm,
+                                              nullptr, nullptr, 0, 1, 0x20 /* SCRIPTTEXT_ISEXPRESSION */,
+                                              pvarResult, &ei);
+                }
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                 if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                 if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                prs->Release();
+                guest_release(prs);
                 return hr;
             }
         }
@@ -27864,17 +27903,21 @@ public:
             if (prs) {
                 if (IActiveScript_ *eng = host_->get_engine()) {
                     host_->ensure_started(eng);
-                    eng->Release();
+                    guest_release(eng);
                 }
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
                 EXCEPINFO ei = {};
-                HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(s.c_str()), item_nm,
-                                                  nullptr, nullptr, 0, 1, 0, nullptr, &ei);
+                HRESULT hr = E_FAIL;
+                if (probe_com_vtable(prs, 6)) {
+                    tt::AppCall app;
+                    hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(s.c_str()), item_nm,
+                                              nullptr, nullptr, 0, 1, 0, nullptr, &ei);
+                }
                 if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                 if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                 if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-                prs->Release();
+                guest_release(prs);
                 return hr;
             }
         }
@@ -27882,8 +27925,11 @@ public:
     }
     HRESULT WINAPI Run(BSTR ProcedureName, SAFEARRAY **Parameters, VARIANT *pvarResult) override
     {
-        if (!Parameters || !tt_mem_readable(Parameters, sizeof(SAFEARRAY *)) || !*Parameters ||
-            !tt_mem_readable(*Parameters, sizeof(SAFEARRAY)))
+        if (!Parameters || !tt_mem_readable(Parameters, sizeof(SAFEARRAY *)))
+            return E_POINTER;
+        SAFEARRAY *sa = nullptr;
+        memcpy(&sa, Parameters, sizeof(sa));
+        if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY)))
             return E_POINTER;
         if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT)))
             return E_POINTER;
@@ -27892,7 +27938,7 @@ public:
         std::u16string pn;
         if (!safe_read_wstr(ProcedureName, &pn, false) || pn.empty()) return E_INVALIDARG;
         std::vector<VARIANT> rev_args;
-        HRESULT hr = script_extract_run_args(*Parameters, rev_args);
+        HRESULT hr = script_extract_run_args(sa, rev_args);
         if (FAILED(hr)) return hr;
         if (host_) {
             host_->clear_error();
@@ -27900,32 +27946,39 @@ public:
             hr = get_cached_dispatch(&disp);
             if (SUCCEEDED(hr) && disp) {
                 IDispatchEx_ *dex = nullptr;
-                if (FAILED(disp->QueryInterface(IID_IDispatchEx_, reinterpret_cast<void **>(&dex))))
+                if (FAILED(guest_qi(disp, IID_IDispatchEx_, reinterpret_cast<void **>(&dex))))
                     dex = nullptr;
                 WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(pn.c_str()));
                 DISPID id = -1;
-                hr = disp->GetIDsOfNames(IID_NULL_, &wn, 1, 0x0400 /* LOCALE_USER_DEFAULT */, &id);
+                hr = E_FAIL;
+                if (probe_com_vtable(disp, 7)) {
+                    tt::AppCall app;
+                    hr = disp->GetIDsOfNames(IID_NULL_, &wn, 1, 0x0400 /* LOCALE_USER_DEFAULT */, &id);
+                }
                 if (SUCCEEDED(hr)) {
                     DISPPARAMS dp = {};
                     dp.rgvarg = rev_args.empty() ? nullptr : rev_args.data();
                     dp.cArgs = (UINT)rev_args.size();
                     EXCEPINFO ei = {};
-                    if (dex) {
+                    if (dex && probe_com_vtable(dex, 9)) {
                         auto *sp = new (std::nothrow) ScriptCallerServiceProvider();
-                        hr = dex->InvokeEx(id, 0x0400 /* LOCALE_USER_DEFAULT */, DISPATCH_METHOD_, &dp, pvarResult, &ei, sp);
+                        { tt::AppCall app; hr = dex->InvokeEx(id, 0x0400 /* LOCALE_USER_DEFAULT */, DISPATCH_METHOD_, &dp, pvarResult, &ei, sp); }
                         if (sp) sp->Release();
-                    } else {
+                    } else if (probe_com_vtable(disp, 7)) {
+                        tt::AppCall app;
                         hr = disp->Invoke(id, IID_NULL_, 0x0400 /* LOCALE_USER_DEFAULT */, DISPATCH_METHOD_, &dp, pvarResult, &ei, nullptr);
+                    } else {
+                        hr = E_FAIL;
                     }
                     if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                     if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                     if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 }
-                if (dex) dex->Release();
-                disp->Release();
+                guest_release(dex);
+                guest_release(disp);
             }
         }
-        for (auto &v : rev_args) tt_VariantClear(&v);
+        for (auto &v : rev_args) { tt::AppCall app; tt_VariantClear(&v); }
         return hr;
     }
 };
@@ -27972,6 +28025,11 @@ ScriptProcedureObj *ScriptProcedureCollectionObj::find_cached(const std::u16stri
     return hit;
 }
 
+bool ScriptProcedureCollectionObj::is_mod_valid() const
+{
+    return !mod_ || mod_->is_valid();
+}
+
 ITypeInfo *ScriptProcedureCollectionObj::get_type_info()
 {
     if (mod_) return mod_->get_cached_type_info();
@@ -27988,6 +28046,8 @@ HRESULT ScriptProcedureCollectionObj::get_type_comp(ITypeInfo *ti, ITypeComp **o
 HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
 {
     if (!plCount || !tt_mem_writable(plCount, sizeof(LONG))) return E_POINTER;
+    if (!is_mod_valid()) return E_FAIL;
+    /* Win11 msscript.c:4124-4131: Reset() uncaches disp/TI objects, not the cached count; only code_gen invalidates it. */
     LONG cgen = host_ ? __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE) : 0;
     pthread_mutex_lock(&ti_mu_);
     if (have_count_ && cached_code_gen_ == cgen) {
@@ -27999,11 +28059,15 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
     pthread_mutex_unlock(&ti_mu_);
     if (ITypeInfo *ti = get_type_info()) {
         TYPEATTR *ta = nullptr;
-        HRESULT hr = ti->GetTypeAttr(&ta);
+        HRESULT hr = E_FAIL;
+        if (probe_com_vtable(ti, 20)) {
+            tt::AppCall app;
+            hr = ti->GetTypeAttr(&ta);
+        }
         if (SUCCEEDED(hr) && ta) {
             LONG c = (LONG)ta->cFuncs;
-            ti->ReleaseTypeAttr(ta);
-            ti->Release();
+            { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+            guest_release(ti);
             pthread_mutex_lock(&ti_mu_);
             if (!host_ || __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE) == cgen) {
                 cached_count_ = c;
@@ -28014,7 +28078,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
             *plCount = c;
             return S_OK;
         }
-        ti->Release();
+        guest_release(ti);
     }
     LONG cnt = 0;
     if (store_) {
@@ -28030,19 +28094,24 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
 {
     if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
     *pp = nullptr;
+    if (!is_mod_valid()) return E_FAIL;
     if (ITypeInfo *ti = get_type_info()) {
         TYPEATTR *ta = nullptr;
-        HRESULT hr = ti->GetTypeAttr(&ta);
+        HRESULT hr = E_FAIL;
+        if (probe_com_vtable(ti, 20)) {
+            tt::AppCall app;
+            hr = ti->GetTypeAttr(&ta);
+        }
         if (SUCCEEDED(hr) && ta) {
             UINT cnt = ta->cFuncs;
-            ti->ReleaseTypeAttr(ta);
+            { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
             auto *en = new (std::nothrow) ScriptProcEnum(this, ti, cnt);
-            ti->Release();
+            guest_release(ti);
             if (!en) return E_OUTOFMEMORY;
             *pp = en;
             return S_OK;
         }
-        ti->Release();
+        guest_release(ti);
     }
     std::vector<ScriptProcInfo> snap;
     if (store_) {
@@ -28229,8 +28298,11 @@ public:
             IActiveScript_ *eng = host_->get_engine();
             if (eng) {
                 DWORD flags = obj_unk ? 0u : 0x200u /* SCRIPTITEM_CODEONLY */;
-                (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), flags);
-                eng->Release();
+                if (probe_com_vtable(eng, 9)) {
+                    tt::AppCall app;
+                    (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), flags);
+                }
+                guest_release(eng);
             }
         }
         return S_OK;
@@ -28365,6 +28437,7 @@ class ScriptErrorObj final : public IScriptError_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     GuestRef<IActiveScriptError_> *ase_ = nullptr;
+    uint64_t err_gen_ = 0;
     bool excep_fetched_ = false, text_fetched_ = false, pos_fetched_ = false;
     LONG num_ = 0, help_ctx_ = 0, line_ = 0, col_ = 0;
     bool has_src_ = false, has_desc_ = false, has_help_ = false, has_text_ = false;
@@ -28373,82 +28446,107 @@ class ScriptErrorObj final : public IScriptError_ {
     void ensure_excep()
     {
         GuestRef<IActiveScriptError_> *g = nullptr;
+        uint64_t snap_gen = 0;
         pthread_mutex_lock(&mu_);
         if (!excep_fetched_ && ase_) {
-            excep_fetched_ = true;
+            snap_gen = err_gen_;
             g = ase_;
             g->grab();
         }
         pthread_mutex_unlock(&mu_);
         if (!g) return;
         EXCEPINFO ei = {};
-        HRESULT hr = g->ptr_->GetExceptionInfo(&ei);
+        HRESULT hr = E_FAIL;
+        if (g->ptr_ && probe_com_vtable(g->ptr_, 6)) {
+            tt::AppCall app;
+            hr = g->ptr_->GetExceptionInfo(&ei);
+        }
         g->drop();
+        LONG num = 0, hctx = 0;
+        bool hs = false, hd = false, hh = false;
+        std::u16string s_src, s_desc, s_help;
         if (SUCCEEDED(hr)) {
-            if (ei.pfnDeferredFillIn) (void)ei.pfnDeferredFillIn(&ei);
-            LONG num = ((ei.scode & 0xFFFF0000u) == 0x800A0000u) ? (LONG)(ei.scode & 0xFFFFu) : (LONG)ei.scode;
-            std::u16string s_src, s_desc, s_help;
-            bool hs = ei.bstrSource != nullptr && safe_read_wstr(ei.bstrSource, &s_src, true);
-            bool hd = ei.bstrDescription != nullptr && safe_read_wstr(ei.bstrDescription, &s_desc, true);
-            bool hh = ei.bstrHelpFile != nullptr && safe_read_wstr(ei.bstrHelpFile, &s_help, true);
-            LONG hctx = (LONG)ei.dwHelpContext;
+            if (ei.pfnDeferredFillIn && tt_mem_readable(reinterpret_cast<const void *>(ei.pfnDeferredFillIn), 1)) {
+                tt::AppCall app;
+                (void)ei.pfnDeferredFillIn(&ei);
+            }
+            num = ((ei.scode & 0xFFFF0000u) == 0x800A0000u) ? (LONG)(ei.scode & 0xFFFFu) : (LONG)ei.scode;
+            hs = ei.bstrSource != nullptr && safe_read_wstr(ei.bstrSource, &s_src, true);
+            hd = ei.bstrDescription != nullptr && safe_read_wstr(ei.bstrDescription, &s_desc, true);
+            hh = ei.bstrHelpFile != nullptr && safe_read_wstr(ei.bstrHelpFile, &s_help, true);
+            hctx = (LONG)ei.dwHelpContext;
             if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
             if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
             if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-            pthread_mutex_lock(&mu_);
-            if (excep_fetched_) {
+        }
+        pthread_mutex_lock(&mu_);
+        if (err_gen_ == snap_gen) {
+            excep_fetched_ = true;
+            if (SUCCEEDED(hr)) {
                 num_ = num; help_ctx_ = hctx;
                 has_src_ = hs; src_ = std::move(s_src);
                 has_desc_ = hd; desc_ = std::move(s_desc);
                 has_help_ = hh; help_file_ = std::move(s_help);
             }
-            pthread_mutex_unlock(&mu_);
         }
+        pthread_mutex_unlock(&mu_);
     }
     void ensure_text()
     {
         GuestRef<IActiveScriptError_> *g = nullptr;
+        uint64_t snap_gen = 0;
         pthread_mutex_lock(&mu_);
         if (!text_fetched_ && ase_) {
-            text_fetched_ = true;
+            snap_gen = err_gen_;
             g = ase_;
             g->grab();
         }
         pthread_mutex_unlock(&mu_);
         if (!g) return;
         BSTR b = nullptr;
-        (void)g->ptr_->GetSourceLineText(&b);
-        g->drop();
-        if (b) {
-            std::u16string s;
-            bool ok = safe_read_wstr(b, &s, true);
-            tt_SysFreeString(b);
-            if (ok) {
-                pthread_mutex_lock(&mu_);
-                if (text_fetched_) { has_text_ = true; text_ = std::move(s); }
-                pthread_mutex_unlock(&mu_);
-            }
+        if (g->ptr_ && probe_com_vtable(g->ptr_, 6)) {
+            tt::AppCall app;
+            (void)g->ptr_->GetSourceLineText(&b);
         }
+        g->drop();
+        std::u16string s;
+        bool ok = false;
+        if (b) {
+            ok = safe_read_wstr(b, &s, true);
+            tt_SysFreeString(b);
+        }
+        pthread_mutex_lock(&mu_);
+        if (err_gen_ == snap_gen) {
+            text_fetched_ = true;
+            if (ok) { has_text_ = true; text_ = std::move(s); }
+        }
+        pthread_mutex_unlock(&mu_);
     }
     void ensure_pos()
     {
         GuestRef<IActiveScriptError_> *g = nullptr;
+        uint64_t snap_gen = 0;
         pthread_mutex_lock(&mu_);
         if (!pos_fetched_ && ase_) {
-            pos_fetched_ = true;
+            snap_gen = err_gen_;
             g = ase_;
             g->grab();
         }
         pthread_mutex_unlock(&mu_);
         if (!g) return;
         DWORD ctx = 0; ULONG ln = 0; LONG col = 0;
-        HRESULT hr = g->ptr_->GetSourcePosition(&ctx, &ln, &col);
-        g->drop();
-        if (SUCCEEDED(hr)) {
-            pthread_mutex_lock(&mu_);
-            if (pos_fetched_) { line_ = (LONG)ln; col_ = col; }
-            pthread_mutex_unlock(&mu_);
+        HRESULT hr = E_FAIL;
+        if (g->ptr_ && probe_com_vtable(g->ptr_, 6)) {
+            tt::AppCall app;
+            hr = g->ptr_->GetSourcePosition(&ctx, &ln, &col);
         }
+        g->drop();
+        pthread_mutex_lock(&mu_);
+        if (err_gen_ == snap_gen) {
+            pos_fetched_ = true;
+            if (SUCCEEDED(hr)) { line_ = (LONG)ln; col_ = col; }
+        }
+        pthread_mutex_unlock(&mu_);
     }
     ~ScriptErrorObj()
     {
@@ -28466,6 +28564,7 @@ public:
         GuestRef<IActiveScriptError_> *old = nullptr;
         pthread_mutex_lock(&mu_);
         old = ase_; ase_ = na;
+        ++err_gen_;
         excep_fetched_ = text_fetched_ = pos_fetched_ = false;
         num_ = help_ctx_ = line_ = col_ = 0;
         has_src_ = has_desc_ = has_help_ = has_text_ = false;
@@ -28526,7 +28625,10 @@ void ScriptHostState::close_engine()
     for (auto &kv : old_items) if (kv.second) kv.second->drop();
     if (op) op->drop();
     if (oe) {
-        if (oe->ptr_) oe->ptr_->Close();
+        if (oe->ptr_ && probe_com_vtable(oe->ptr_, 8)) {
+            tt::AppCall app;
+            (void)oe->ptr_->Close();
+        }
         oe->drop();
     }
 }
@@ -29065,7 +29167,7 @@ class ScriptControlObj final : public IScriptControl_ {
                     if ((dwReturnMask & 1u /* SCRIPTINFO_IUNKNOWN */) && ppi && tt_mem_writable(ppi, sizeof(void *))) {
                         *ppi = u;
                     } else {
-                        u->Release();
+                        guest_release(u);
                     }
                     return S_OK;
                 }
@@ -29083,9 +29185,9 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (err_ && pase && probe_com_ptr(pase)) {
                 IActiveScriptError_ *ase = nullptr;
-                if (SUCCEEDED(pase->QueryInterface(IID_IActiveScriptError_, reinterpret_cast<void **>(&ase))) && ase) {
+                if (SUCCEEDED(guest_qi(pase, IID_IActiveScriptError_, reinterpret_cast<void **>(&ase))) && ase) {
                     err_->set_active_error(ase);
-                    ase->Release();
+                    guest_release(ase);
                 }
             }
             return S_FALSE;
@@ -29218,6 +29320,7 @@ public:
     }
     HRESULT WINAPI put_Language(BSTR v) override
     {
+        if (!host_) return E_OUTOFMEMORY;
         std::u16string s;
         if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
         if (err_) err_->Clear();
@@ -29241,8 +29344,19 @@ public:
         auto cci = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
         if (!cci) return E_FAIL;
         IActiveScript_ *eng = nullptr;
-        HRESULT hr = cci(&clsid, nullptr, 3 /* CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER */, &IID_IActiveScript_, reinterpret_cast<void **>(&eng));
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = cci(&clsid, nullptr, 3 /* CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER */, &IID_IActiveScript_, reinterpret_cast<void **>(&eng));
+        }
         if (FAILED(hr) || !eng) return (HRESULT)0x800A017Cu;
+        if (!probe_com_vtable(eng, 11)) { guest_release(eng); return E_FAIL; }
+
+        auto close_and_release_eng = [](IActiveScript_ *e) {
+            if (!e) return;
+            if (probe_com_vtable(e, 8)) { tt::AppCall app; (void)e->Close(); }
+            guest_release(e);
+        };
 
         bool safe_sub = false;
         bool allow_ui = true;
@@ -29253,27 +29367,31 @@ public:
         site_hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_));
         pthread_mutex_unlock(&mu_);
         IObjectSafety_ *os = nullptr;
-        if (SUCCEEDED(eng->QueryInterface(IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
-            os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */, safe_sub ? 2u : 0u);
-            os->Release();
+        if (SUCCEEDED(guest_qi(eng, IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
+            if (probe_com_vtable(os, 5)) {
+                tt::AppCall app;
+                (void)os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */, safe_sub ? 2u : 0u);
+            }
+            guest_release(os);
         }
         auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd, allow_ui, host_, err_);
-        if (!site) { eng->Close(); eng->Release(); return E_OUTOFMEMORY; }
-        hr = eng->SetScriptSite(site);
-        if (FAILED(hr)) { site->Release(); eng->Close(); eng->Release(); return hr; }
+        if (!site) { close_and_release_eng(eng); return E_OUTOFMEMORY; }
+        { tt::AppCall app; hr = eng->SetScriptSite(site); }
+        if (FAILED(hr)) { site->Release(); close_and_release_eng(eng); return hr; }
 
         IActiveScriptParse_ *prs = nullptr;
-        hr = eng->QueryInterface(IID_IActiveScriptParse_, reinterpret_cast<void **>(&prs));
-        if (FAILED(hr) || !prs) { site->Release(); eng->Close(); eng->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
-        hr = prs->InitNew();
-        if (FAILED(hr)) { prs->Release(); site->Release(); eng->Close(); eng->Release(); return hr; }
+        hr = guest_qi(eng, IID_IActiveScriptParse_, reinterpret_cast<void **>(&prs));
+        if (FAILED(hr) || !prs) { site->Release(); close_and_release_eng(eng); return hr < 0 ? hr : E_NOINTERFACE; }
+        if (!probe_com_vtable(prs, 6)) { guest_release(prs); site->Release(); close_and_release_eng(eng); return E_FAIL; }
+        { tt::AppCall app; hr = prs->InitNew(); }
+        if (FAILED(hr)) { guest_release(prs); site->Release(); close_and_release_eng(eng); return hr; }
 
         GuestRef<IActiveScript_> *new_he = new (std::nothrow) GuestRef<IActiveScript_>(eng);
         GuestRef<IActiveScriptParse_> *new_hp = new (std::nothrow) GuestRef<IActiveScriptParse_>(prs);
         if (!new_he || !new_hp) {
             if (new_he) delete new_he;
             if (new_hp) delete new_hp;
-            prs->Release(); site->Release(); eng->Close(); eng->Release();
+            guest_release(prs); site->Release(); close_and_release_eng(eng);
             return E_OUTOFMEMORY;
         }
         GuestRef<IActiveScript_> *old_he = nullptr;
@@ -29283,21 +29401,20 @@ public:
         pthread_mutex_lock(&mu_);
         site->set_hwnd(reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_)));
         site->set_allow_ui(allow_ui_ != VARIANT_FALSE);
-        if (host_) {
-            host_->take_items(&old_items);
-            host_->exchange_engine(new_he, new_hp, &old_he, &old_hp);
-        } else {
-            old_he = new_he; old_hp = new_hp;
-        }
+        host_->take_items(&old_items);
+        host_->exchange_engine(new_he, new_hp, &old_he, &old_hp);
         old_site = site_; site_ = site;
         language_ = std::move(canon);
         pthread_mutex_unlock(&mu_);
         if (mods_) mods_->reset_for_language(true);
-        if (host_ && host_->global_procs) host_->global_procs->clear();
+        if (host_->global_procs) host_->global_procs->clear();
         for (auto &kv : old_items) if (kv.second) kv.second->drop();
         if (old_hp) old_hp->drop();
         if (old_he) {
-            if (old_he->ptr_) old_he->ptr_->Close();
+            if (old_he->ptr_ && probe_com_vtable(old_he->ptr_, 8)) {
+                tt::AppCall app;
+                (void)old_he->ptr_->Close();
+            }
             old_he->drop();
         }
         if (old_site) old_site->Release();
@@ -29309,8 +29426,12 @@ public:
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
         LONG ss = 0;
-        HRESULT hr = eng->GetScriptState(&ss);
-        eng->Release();
+        HRESULT hr = E_FAIL;
+        if (probe_com_vtable(eng, 7)) {
+            tt::AppCall app;
+            hr = eng->GetScriptState(&ss);
+        }
+        guest_release(eng);
         if (FAILED(hr)) return hr;
         if (ss == 5 /* SCRIPTSTATE_INITIALIZED */ || ss == 1 /* SCRIPTSTATE_STARTED */) {
             *v = 0; /* Initialized */
@@ -29327,12 +29448,17 @@ public:
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
         if (v != 0 && v != 1) {
-            eng->Release();
+            guest_release(eng);
             return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
         }
-        HRESULT hr = eng->SetScriptState(v == 1 ? 2 /* SCRIPTSTATE_CONNECTED */ : 1 /* SCRIPTSTATE_STARTED */);
-        eng->Release();
+        HRESULT hr = E_FAIL;
+        if (probe_com_vtable(eng, 6)) {
+            tt::AppCall app;
+            hr = eng->SetScriptState(v == 1 ? 2 /* SCRIPTSTATE_CONNECTED */ : 1 /* SCRIPTSTATE_STARTED */);
+        }
+        guest_release(eng);
         if (SUCCEEDED(hr)) {
+            /* Win11 msscript.c:2309-2317, 2396-2415: put_State does not set started; only first execution sets it. */
             pthread_mutex_lock(&mu_); state_ = v; pthread_mutex_unlock(&mu_);
         }
         return hr;
@@ -29402,12 +29528,15 @@ public:
         if (changed && host_) {
             if (IActiveScript_ *eng = host_->get_engine()) {
                 IObjectSafety_ *os = nullptr;
-                if (SUCCEEDED(eng->QueryInterface(IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
-                    os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */,
-                                                  nv ? 2u : 0u);
-                    os->Release();
+                if (SUCCEEDED(guest_qi(eng, IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
+                    if (probe_com_vtable(os, 5)) {
+                        tt::AppCall app;
+                        (void)os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */,
+                                                            nv ? 2u : 0u);
+                    }
+                    guest_release(os);
                 }
-                eng->Release();
+                guest_release(eng);
             }
         }
         return S_OK;
@@ -29463,8 +29592,12 @@ public:
         if (eng) {
             DWORD fl = 0x2u /* SCRIPTITEM_ISVISIBLE */ | 0x4u /* SCRIPTITEM_ISSOURCE */ |
                        (AddMembers ? 0x8u /* SCRIPTITEM_GLOBALMEMBERS */ : 0u);
-            HRESULT hr = eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), fl);
-            eng->Release();
+            HRESULT hr = E_FAIL;
+            if (probe_com_vtable(eng, 9)) {
+                tt::AppCall app;
+                hr = eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), fl);
+            }
+            guest_release(eng);
             return hr;
         }
         return S_OK;
@@ -29478,8 +29611,12 @@ public:
         __atomic_add_fetch(&host_->reset_gen, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&host_->started, 0, __ATOMIC_RELEASE);
         if (IActiveScript_ *eng = host_->get_engine()) {
-            HRESULT hr = eng->SetScriptState(5 /* SCRIPTSTATE_INITIALIZED */);
-            eng->Release();
+            HRESULT hr = E_FAIL;
+            if (probe_com_vtable(eng, 6)) {
+                tt::AppCall app;
+                hr = eng->SetScriptState(5 /* SCRIPTSTATE_INITIALIZED */);
+            }
+            guest_release(eng);
             return hr;
         }
         return S_OK;
@@ -29512,15 +29649,18 @@ public:
     }
     HRESULT WINAPI Run(BSTR ProcedureName, SAFEARRAY **Parameters, VARIANT *pvarResult) override
     {
-        if (!Parameters || !tt_mem_readable(Parameters, sizeof(SAFEARRAY *)) || !*Parameters ||
-            !tt_mem_readable(*Parameters, sizeof(SAFEARRAY)))
+        if (!Parameters || !tt_mem_readable(Parameters, sizeof(SAFEARRAY *)))
+            return E_POINTER;
+        SAFEARRAY *sa = nullptr;
+        memcpy(&sa, Parameters, sizeof(sa));
+        if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY)))
             return E_POINTER;
         if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT)))
             return E_POINTER;
         pvarResult->vt = VT_EMPTY;
         ScriptModuleObj *gm = mods_ ? mods_->get_global_module() : nullptr;
         if (!gm) return E_FAIL;
-        HRESULT hr = gm->Run(ProcedureName, Parameters, pvarResult);
+        HRESULT hr = gm->Run(ProcedureName, &sa, pvarResult);
         gm->Release();
         return hr;
     }

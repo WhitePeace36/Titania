@@ -715,12 +715,12 @@ struct GuidLess { bool operator()(const GUID &a, const GUID &b) const { return g
 /* Safe guest-memory IStream reader without holding locks */
 static HRESULT read_entire_stream(IStream_ *stm, std::vector<uint8_t> &out, size_t max_bytes = 32u * 1024u * 1024u)
 {
-    if (!stm || !tt_probe_com_iface(stm, 4, true)) return E_POINTER;
+    if (!tt_probe_com_iface(stm, 4, true)) return E_POINTER;
     out.clear();
     BYTE buf[4096];
     for (;;) {
         ULONG got = 0;
-        HRESULT hr;
+        HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
         if (hr < 0) return hr;
         if (got == 0) break;
@@ -789,10 +789,28 @@ struct IDirectSound_dm : DMUnknown {
 /* Thread-safe COM reference holder: copying bumps C++ atomic refcount under lock without calling guest AddRef;
  * destroying outside lock calls guest Release cleanly, preventing UAF and lock-reentrancy deadlocks. */
 template <class T>
+static inline void dm_guest_addref(T *p)
+{
+    if (p && tt_probe_com_iface(p, 3, true)) {
+        tt::AppCall app;
+        p->AddRef();
+    }
+}
+
+template <class T>
+static inline void dm_guest_release(T *p)
+{
+    if (p && tt_probe_com_iface(p, 3, true)) {
+        tt::AppCall app;
+        p->Release();
+    }
+}
+
+template <class T>
 struct ComBox {
     T *ptr;
     explicit ComBox(T *p) : ptr(p) {}
-    ~ComBox() { if (ptr) ptr->Release(); }
+    ~ComBox() { dm_guest_release(ptr); }
     ComBox(const ComBox &) = delete;
     ComBox &operator=(const ComBox &) = delete;
 };
@@ -809,7 +827,8 @@ struct ComRef {
     }
     static ComRef retain(T *p)
     {
-        if (p) p->AddRef();
+        if (!p || !tt_probe_com_iface(p, 3, true)) return ComRef();
+        dm_guest_addref(p);
         return adopt(p);
     }
     T *get() const { return box ? box->ptr : nullptr; }
@@ -1428,7 +1447,7 @@ struct DmObjectCore {
 
     HRESULT save_stream(IStream_ *pStm, BOOL fClearDirty)
     {
-        if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
+        if (!tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
         std::vector<uint8_t> snap;
         {
             tt::ScopedLock l(mtx);
@@ -1438,7 +1457,7 @@ struct DmObjectCore {
         while (off < snap.size()) {
             ULONG chunk = (ULONG)std::min<size_t>(snap.size() - off, 65536u);
             ULONG wrote = 0;
-            HRESULT hr;
+            HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = pStm->Write(snap.data() + off, chunk, &wrote); }
             if (hr < 0) return hr;
             if (wrote == 0 || wrote > chunk) return STG_E_MEDIUMFULL_;
@@ -1541,9 +1560,11 @@ public:
     {
         uint64_t start_pos = 0;
         bool has_start = false;
-        if (smf_pos_fix_ && pStm && tt_mem_readable(pStm, sizeof(void *))) {
+        if (smf_pos_fix_ && tt_probe_com_iface(pStm, 6, true)) {
             uint64_t cur = 0;
-            if (pStm->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur) == S_OK) { start_pos = cur; has_start = true; }
+            HRESULT shr = E_FAIL;
+            { tt::AppCall app; shr = pStm->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur); }
+            if (shr == S_OK) { start_pos = cur; has_start = true; }
         }
         std::vector<uint8_t> copy;
         HRESULT hr = core_->load_stream(pStm, (hook_ || smf_pos_fix_) ? &copy : nullptr);
@@ -1561,7 +1582,11 @@ public:
                     size_t avail = copy.size() - pos;
                     pos += (clen < avail ? (size_t)clen : avail);
                 }
-                (void)pStm->Seek((int64_t)(start_pos + pos), 0 /* STREAM_SEEK_SET */, nullptr);
+                if ((uint64_t)pos <= (uint64_t)INT64_MAX && start_pos <= (uint64_t)INT64_MAX - (uint64_t)pos &&
+                    tt_probe_com_iface(pStm, 6, true)) {
+                    tt::AppCall app;
+                    (void)pStm->Seek((int64_t)(start_pos + (uint64_t)pos), 0 /* STREAM_SEEK_SET */, nullptr);
+                }
             }
             if (hook_) hook_(hook_ctx_, copy);
         }
@@ -3866,7 +3891,10 @@ public:
     HRESULT WINAPI InitPlay(IDirectMusicSegmentState8_ *pSegSt, IDirectMusicPerformance8_ *pPerf, void **ppStateData, DWORD dwVirtualTrackID, DWORD dwFlags) override
     {
         if (kind_ == DmTrackKind::ChordMap || kind_ == DmTrackKind::Mute) {
-            if (ppStateData && tt_probe_out_ptr(ppStateData)) *ppStateData = &play_state_;
+            if (ppStateData) {
+                if (!tt_probe_out_ptr(ppStateData)) return E_POINTER;
+                *ppStateData = &play_state_;
+            }
             return S_OK;
         }
         if (!pSegSt || !pPerf) return E_POINTER;
@@ -4008,14 +4036,8 @@ public:
             }
             return S_OK;
         }
-        if (tt_guid_eq(g, GUID_TimeSignature_) && kind_ == DmTrackKind::TimeSig) {
-            if (!pParam || !tt_mem_readable(pParam, sizeof(DMUS_TIMESIGNATURE_))) return E_POINTER;
-            tt::ScopedLock l(mtx_);
-            memcpy(&timesig_, pParam, sizeof(timesig_));
-            return S_OK;
-        }
         if (tt_guid_eq(g, GUID_IDirectMusicChordMap_) && kind_ == DmTrackKind::ChordMap) {
-            if (!pParam || !tt_mem_readable(pParam, sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_iface(pParam, 3, true)) return E_POINTER;
             ComRef<IDirectMusicChordMap_> next = ComRef<IDirectMusicChordMap_>::retain((IDirectMusicChordMap_ *)pParam);
             ComRef<IDirectMusicChordMap_> old;
             { tt::ScopedLock l(mtx_); old = std::move(chordmap_); chordmap_ = std::move(next); }
@@ -4025,7 +4047,7 @@ public:
             if (!pParam || !tt_mem_readable(pParam, sizeof(DMUS_BAND_PARAM_))) return E_POINTER;
             DMUS_BAND_PARAM_ bp = {};
             memcpy(&bp, pParam, sizeof(bp));
-            if (!bp.pBand || !tt_mem_readable(bp.pBand, sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_iface(bp.pBand, 3, true)) return E_POINTER;
             ComRef<IDirectMusicBand_> ref = ComRef<IDirectMusicBand_>::retain(bp.pBand);
             tt::ScopedLock l(mtx_);
             auto pos = bands_.begin();
@@ -4034,7 +4056,7 @@ public:
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_IDirectMusicBand_)) {
-            if (!pParam || !tt_mem_readable(pParam, sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_iface(pParam, 3, true)) return E_POINTER;
             IDirectMusicBand_ *b = (IDirectMusicBand_ *)pParam;
             ComRef<IDirectMusicBand_> ref = ComRef<IDirectMusicBand_>::retain(b);
             tt::ScopedLock l(mtx_);
@@ -4196,12 +4218,12 @@ public:
             }
         }
         if (next_tool) {
-            next_tool.get()->AddRef();
+            dm_guest_addref(next_tool.get());
             if (!pPMSG->dwFlags) pPMSG->dwFlags = DMUS_PMSGF_TOOL_IMMEDIATE_;
         }
         IDirectMusicTool8_ *old_tool = (IDirectMusicTool8_ *)pPMSG->pTool;
         pPMSG->pTool = next_tool.get();
-        if (old_tool && tt_mem_readable(old_tool, sizeof(void *))) old_tool->Release();
+        dm_guest_release(old_tool);
         if (next_tool && !pPMSG->pGraph) {
             AddRef();
             pPMSG->pGraph = static_cast<IDirectMusicGraph_ *>(this);
@@ -4211,7 +4233,7 @@ public:
 
     HRESULT WINAPI InsertTool(IDirectMusicTool8_ *pTool, DWORD *pdwPChannels, DWORD cPChannels, LONG lIndex) override
     {
-        if (!pTool || !tt_mem_readable(pTool, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_iface(pTool, 4, true)) return E_POINTER;
         std::vector<DWORD> pch;
         if (cPChannels > 0) {
             if (cPChannels > 65536) return E_INVALIDARG;
@@ -4228,9 +4250,12 @@ public:
                 if (te.tool.get() == pTool) return DMUS_E_ALREADY_EXISTS_;
             }
             size_t pos = (lIndex < 0) ? 0u : ((size_t)lIndex < tools_.size() ? (size_t)lIndex : tools_.size());
-            tools_.insert(tools_.begin() + (ptrdiff_t)pos, { std::move(ref), std::move(pch) });
+            tools_.insert(tools_.begin() + (ptrdiff_t)pos, { ref, std::move(pch) });
         }
-        (void)pTool->Init(this);
+        if (tt_probe_com_iface(pTool, 4, true)) {
+            tt::AppCall app;
+            (void)pTool->Init(this);
+        }
         return S_OK;
     }
 
@@ -5181,29 +5206,33 @@ public:
             AddRef();
             pPMSG->pTool = static_cast<IDirectMusicTool8_ *>(&output_tool_);
             pPMSG->dwFlags = (pPMSG->dwFlags & ~(0x04u | 0x08u | 0x10u | 0x20u)) | 0x08u /* DMUS_PMSGF_TOOL_QUEUE */;
-            if (old_t && tt_mem_readable(old_t, sizeof(void *))) old_t->Release();
+            dm_guest_release(old_t);
             return S_OK;
         }
         if (pPMSG->pTool == static_cast<void *>(&output_tool_)) {
             IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
             pPMSG->pTool = nullptr;
-            if (old_t && tt_mem_readable(old_t, sizeof(void *))) old_t->Release();
+            dm_guest_release(old_t);
             return DMUS_S_LAST_TOOL_;
         }
-        HRESULT hr = gr.get()->StampPMsg(pPMSG);
+        HRESULT hr = E_FAIL;
+        if (tt_probe_com_iface(gr.get(), 4, true)) {
+            tt::AppCall app;
+            hr = gr.get()->StampPMsg(pPMSG);
+        }
         if (hr == S_OK && pPMSG->pGraph != static_cast<IDirectMusicGraph_ *>(&graph_tearoff_)) {
             IDirectMusicGraph_ *old_g = (IDirectMusicGraph_ *)pPMSG->pGraph;
             AddRef();
             pPMSG->pGraph = static_cast<IDirectMusicGraph_ *>(&graph_tearoff_);
-            if (old_g && tt_mem_readable(old_g, sizeof(void *))) old_g->Release();
+            dm_guest_release(old_g);
         } else if (hr == DMUS_S_LAST_TOOL_ && from_perf) {
             IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
             IDirectMusicGraph_ *old_g = (IDirectMusicGraph_ *)pPMSG->pGraph;
             AddRef();
             pPMSG->pTool = static_cast<IDirectMusicTool8_ *>(&output_tool_);
             pPMSG->pGraph = nullptr;
-            if (old_t && tt_mem_readable(old_t, sizeof(void *))) old_t->Release();
-            if (old_g && tt_mem_readable(old_g, sizeof(void *))) old_g->Release();
+            dm_guest_release(old_t);
+            dm_guest_release(old_g);
             return S_OK;
         }
         return hr;
@@ -5215,7 +5244,7 @@ public:
     HRESULT WINAPI Init(IDirectMusic8_ **ppDirectMusic, void *pDirectSound, HWND hWnd) override
     {
         if (ppDirectMusic && !tt_mem_writable(ppDirectMusic, sizeof(void *))) return E_POINTER;
-        if (pDirectSound && !tt_mem_readable(pDirectSound, sizeof(void *))) return E_POINTER;
+        if (pDirectSound && !tt_probe_com_iface(pDirectSound, 3, true)) return E_POINTER;
         {
             tt::ScopedLock l(mtx_);
             if (inited_) return DMUS_E_ALREADY_INITED_;
@@ -5223,7 +5252,7 @@ public:
         ComRef<IDirectMusic8_> dm;
         bool created_dm = false;
         if (ppDirectMusic && *ppDirectMusic) {
-            if (!tt_mem_readable(*ppDirectMusic, sizeof(void *))) return E_POINTER;
+            if (!tt_probe_com_iface(*ppDirectMusic, 12, true)) return E_POINTER;
             dm = ComRef<IDirectMusic8_>::retain(*ppDirectMusic);
         } else {
             IDirectMusic8_ *raw = new (std::nothrow) DirectMusicObj();
@@ -5232,15 +5261,24 @@ public:
             created_dm = true;
         }
         ComRef<DMUnknown> ds = ComRef<DMUnknown>::retain((DMUnknown *)pDirectSound);
-        (void)dm.get()->SetDirectSound(ds.get(), hWnd);
+        if (dm && tt_probe_com_iface(dm.get(), 12, true)) {
+            tt::AppCall app;
+            (void)dm.get()->SetDirectSound(ds.get(), hWnd);
+        }
         DMReferenceClock *raw_clk = nullptr;
-        (void)dm.get()->GetMasterClock(nullptr, &raw_clk);
+        if (dm && tt_probe_com_iface(dm.get(), 8, true)) {
+            tt::AppCall app;
+            (void)dm.get()->GetMasterClock(nullptr, &raw_clk);
+        }
         if (!raw_clk) raw_clk = new (std::nothrow) DmMasterClock();
         ComRef<DMReferenceClock> clk = ComRef<DMReferenceClock>::adopt(raw_clk);
 
         bool won = false;
         REFERENCE_TIME init_rt = 0;
-        if (clk) (void)clk.get()->GetTime(&init_rt);
+        if (clk && tt_probe_com_iface(clk.get(), 4, true)) {
+            tt::AppCall app;
+            (void)clk.get()->GetTime(&init_rt);
+        }
         else init_rt = monotonic_reftime();
         {
             tt::ScopedLock l(mtx_);
