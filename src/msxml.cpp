@@ -865,7 +865,7 @@ struct SiteBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            if (p) { tt::AppCall app; p->Release(); }
             delete this;
         }
     }
@@ -990,7 +990,7 @@ template <class I> struct NodeImpl : I {
             if (drop_site) drop_site->unpin();
             if (drop_schemas) drop_schemas->Release();
             if (drop_doc) drop_doc->Release();
-            for (IUnknown *u : drop_extra) if (u) u->Release();
+            for (IUnknown *u : drop_extra) if (u) { tt::AppCall app; u->Release(); }
         }
         return ret;
     }
@@ -1833,8 +1833,6 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             *out = static_cast<::IStream_ *>(s);
             return true;
         }
-        static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
-        if (same(iid, kIID_TT_DOMDoc)) { AddRef(); *out = this; return true; }
         if ((free_threaded || ver >= 6) && tt_com_qi_ftm(this, iid, out, ver >= 6) == S_OK) return true;
         return false;
     }
@@ -1918,6 +1916,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         xdoc = xmlNewDoc((const xmlChar *)"1.0");
         node = (xmlNodePtr)xdoc; xdoc->_private = this; doc_self_ = this;
         wrapper_add(this, nullptr, this);
+        wrapper_add(&doc_unk, nullptr, this);
     }
     ~Document() override { pthread_mutex_destroy(&mu); }
     bool try_addref()
@@ -1962,6 +1961,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         if (ontransform_cb) { drop_extra->push_back(ontransform_cb); ontransform_cb = nullptr; }
         for (auto &cs : cp_sinks) if (cs.unk) drop_extra->push_back(cs.unk);
         cp_sinks.clear();
+        wrapper_remove(&doc_unk);
         wrapper_remove(this);
         delete this;
     }
@@ -3106,8 +3106,6 @@ struct DocTearOff final : IXMLDOMDocument3 {
         }
         if (same(g, IID_IXTLRuntime)) { *out = create_xtl_runtime(this); return S_OK; }
         if (same(g, IID_IDSOControl_)) return tt_p2_web_create_dso_control_for_doc(this, g, out);
-        static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
-        if (same(g, kIID_TT_DOMDoc)) { d->AddRef(); *out = d; return S_OK; }
         if ((d->free_threaded || d->ver >= 6) && tt_com_qi_ftm(this, g, out, d->ver >= 6) == S_OK) return S_OK;
         return E_NOINTERFACE;
     }
@@ -7440,13 +7438,14 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
             /* another DOM document: copy its XML */
             IXMLDOMNode *n = NULL;
             { tt::AppCall app; qhr = s.punkVal->QueryInterface(IID_Node, (void **)&n); }
-            if (qhr >= 0 && tt_probe_com_iface(n, 3, true)) {
+            if (qhr >= 0 && tt_probe_com_iface(n, 35, true)) {
                 BSTR x = NULL;
                 { tt::AppCall app; n->get_xml(&x); n->Release(); }
                 tt_VariantClear(&s);
                 bytes = utf8(x); tt_SysFreeString(x);
                 force_utf8 = true;
             } else {
+                if (qhr >= 0 && probe_com_slots3(n)) { tt::AppCall app; n->Release(); }
                 tt_VariantClear(&s);
                 return E_INVALIDARG;
             }
@@ -7526,13 +7525,14 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
             if (qhr >= 0 && st && probe_com_slots3(st)) { tt::AppCall app; st->Release(); }
             IXMLDOMDocument *other = NULL;
             { tt::AppCall app; qhr = dst.punkVal->QueryInterface(IID_Document, (void **)&other); }
-            if (qhr >= 0 && probe_com_slots3(other)) {   /* save into another DOM document */
+            if (qhr >= 0 && tt_probe_com_iface(other, 66, true)) {   /* save into another DOM document */
                 BSTR x = NULL; get_xml(&x);
                 VARIANT_BOOL ok;
                 { tt::AppCall app; other->loadXML(x, &ok); other->Release(); }
                 tt_SysFreeString(x);
                 return S_OK;
             }
+            if (qhr >= 0 && probe_com_slots3(other)) { tt::AppCall app; other->Release(); }
             return E_INVALIDARG;
         }
         std::string crlf;
@@ -7789,9 +7789,9 @@ struct XslProcessor final : IXSLProcessor {
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            if (input) input->Release();
-            if (output_extra) output_extra->Release();
-            if (output) output->Release();
+            if (input) { tt::AppCall app; input->Release(); }
+            if (output_extra) { tt::AppCall app; output_extra->Release(); }
+            if (output) { tt::AppCall app; output->Release(); }
             tt_SysFreeString(outstr);
             tpl->Release();
             delete this;
@@ -7807,7 +7807,10 @@ struct XslProcessor final : IXSLProcessor {
         HRESULT hr;
         if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) {
             if (!probe_com_slots3(s.punkVal)) hr = E_INVALIDARG;
-            else { tt::AppCall app; hr = s.punkVal->QueryInterface(IID_Node, (void **)&n); }
+            else {
+                { tt::AppCall app; hr = s.punkVal->QueryInterface(IID_Node, (void **)&n); }
+                if (hr >= 0 && !probe_com_slots3(n)) { n = NULL; hr = E_INVALIDARG; }
+            }
         }
         else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
             Document *d;
@@ -7831,7 +7834,7 @@ struct XslProcessor final : IXSLProcessor {
             input = n;
             wait_io_unpinned_locked(old, self);
         }
-        if (old) old->Release();
+        if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
     HRESULT WINAPI get_input(VARIANT *v) override
@@ -7846,7 +7849,7 @@ struct XslProcessor final : IXSLProcessor {
             if (in) io_pinners.push_back({ in, self });
         }
         if (in) {
-            in->AddRef();
+            { tt::AppCall app; in->AddRef(); }
             unpin_io(in, self);
             v->vt = VT_DISPATCH; v->pdispVal = in;
         }
@@ -7995,7 +7998,11 @@ struct XslProcessor final : IXSLProcessor {
         } rel = { in_ref, out_ref, NULL };
         NodeProbe inp(in_ref);
         Document *out_doc = (out_ref && !out_is_resp) ? our_document_pinned(out_ref) : NULL;
-        if (out_ref && !out_doc && !out_is_resp) { tt::AppCall app; out_ref->QueryInterface(IID_ISequentialStream_, (void **)&rel.st); }
+        if (out_ref && !out_doc && !out_is_resp) {
+            HRESULT qhr;
+            { tt::AppCall app; qhr = out_ref->QueryInterface(IID_ISequentialStream_, (void **)&rel.st); }
+            if (qhr < 0 || !probe_com_slots3(rel.st)) rel.st = NULL;
+        }
         std::string out_bytes;
         BSTR doc_xml = NULL;
         HRESULT hr = S_OK;
@@ -8973,14 +8980,7 @@ __attribute__((constructor)) static void msxml_progids(void)
 
 static msx::Document *msxml_qi_doc(tt::IUnknown *unk)
 {
-    if (!unk) return nullptr;
-    static const GUID kIID_TT_DOMDoc = { 0x74746D78, 0x646F, 0x6D64, { 0x6F,0x63,0x31,0x33,0x34,0x33,0x00,0x01 } };
-    void *pv = nullptr;
-    if (!tt_probe_com_iface(unk, 3, true)) return nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = unk->QueryInterface(kIID_TT_DOMDoc, &pv); }
-    if (qhr < 0 || !pv) return nullptr;
-    return static_cast<msx::Document *>(pv);
+    return msx::our_document_pinned(unk);
 }
 namespace tt_p2_web_script {
 bool tt_msxml_is_domdoc(tt::IUnknown *unk)

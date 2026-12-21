@@ -652,13 +652,19 @@ public:
     HRESULT WINAPI EnterFolder(void *) override
     {
         auto ss = snap_sinks();
-        for (auto *b : ss) { if (b->ptr) b->ptr->UpdateTransferState(1 /* TS_PERFORMING */); b->unpin(); }
+        for (auto *b : ss) {
+            if (tt_probe_com_iface(b->ptr, 5, true)) { tt::AppCall app; b->ptr->UpdateTransferState(1 /* TS_PERFORMING */); }
+            b->unpin();
+        }
         return S_OK;
     }
     HRESULT WINAPI LeaveFolder(void *) override
     {
         auto ss = snap_sinks();
-        for (auto *b : ss) { if (b->ptr) b->ptr->UpdateTransferState(0 /* TS_NONE */); b->unpin(); }
+        for (auto *b : ss) {
+            if (tt_probe_com_iface(b->ptr, 5, true)) { tt::AppCall app; b->ptr->UpdateTransferState(0 /* TS_NONE */); }
+            b->unpin();
+        }
         return S_OK;
     }
     HRESULT WINAPI CreateItem(const WCHAR *, DWORD, uint64_t, DWORD, const GUID &, void **p1, const GUID &, void **p2) override

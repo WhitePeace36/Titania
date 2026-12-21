@@ -24,6 +24,7 @@
 #include <wctype.h>
 #include <algorithm>
 #include <new>
+#include <unordered_set>
 
 void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp: Titania's own lib/<arch>/<soname>, else the host's */
 
@@ -215,15 +216,76 @@ public:
 class FrameBlocks;
 class DdsFrame;
 
-class Decoder final : public tt::Com<Decoder, IWICBitmapDecoder_> {
+template <class Derived, class I> class PinCom : public I {
+    LONG refs_ = 1;
+public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete static_cast<Derived *>(this);
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        bool match = *piid == IID_IUnknown;
+        for (const GUID *g : iids) match = match || *piid == *g;
+        if (!match) return E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<I *>(this);
+        return S_OK;
+    }
+};
+
+static pthread_mutex_t g_wic_decoder_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> &wic_live_decoders()
+{
+    static auto *s = new std::unordered_set<const void *>();
+    return *s;
+}
+static pthread_mutex_t g_wic_frame_encode_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> &wic_live_frame_encodes()
+{
+    static auto *s = new std::unordered_set<const void *>();
+    return *s;
+}
+
+class Decoder final : public PinCom<Decoder, IWICBitmapDecoder_> {
 public:
     const wic_codec *codec;
     wic_decoder_backend *be;
     IStream_ *stream = nullptr;
     bool init = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b) {}
-    ~Decoder() { if (stream) { tt::AppCall app; stream->Release(); } delete be; pthread_mutex_destroy(&lock); }
+    Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b)
+    {
+        tt::ScopedLock l(g_wic_decoder_lock);
+        wic_live_decoders().insert(static_cast<const IWICBitmapDecoder_ *>(this));
+    }
+    ~Decoder()
+    {
+        {
+            tt::ScopedLock l(g_wic_decoder_lock);
+            wic_live_decoders().erase(static_cast<const IWICBitmapDecoder_ *>(this));
+        }
+        if (stream) { tt::AppCall app; stream->Release(); }
+        delete be;
+        pthread_mutex_destroy(&lock);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
     {
@@ -538,14 +600,11 @@ public:
     }
 };
 
-/* Titania-internal: the encoded bytes behind one of Titania's decoders (GDI+ reads the JPEG quantisation tables) */
-TT_GUID(IID_TitaniaDecoderSelf, 0x7d3c1f52, 0x8a41, 0x4b0e, 0x9a, 0x61, 0x2f, 0x5e, 0x0c, 0x93, 0x44, 0xd1);
 HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
 {
     if (!o) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *o = nullptr; return E_POINTER; }
-    if (*piid == IID_TitaniaDecoderSelf) { *o = this; return S_OK; }   /* no reference: see wic_decoder_bytes */
     if (*piid == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
         bool ok = false;
@@ -1253,9 +1312,7 @@ public:
     HRESULT WINAPI RemoveWriterByIndex(UINT i) override;
 };
 
-TT_GUID(IID_TitaniaWicFrameEncode, 0x71b3e9a1, 0x4c2d, 0x4e8f, 0x9a, 0x12, 0x5c, 0x8e, 0x3b, 0x7f, 0x04, 0x21);
-
-class FrameEncode final : public tt::Com<FrameEncode, IWICBitmapFrameEncode_> {
+class FrameEncode final : public PinCom<FrameEncode, IWICBitmapFrameEncode_> {
 public:
     Encoder *enc; std::shared_ptr<EncFrame> f;
     FrameEncodeBlockWriter bw{ this };
@@ -1267,7 +1324,6 @@ public:
         if (!o) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *o = nullptr; return E_POINTER; }
-        if (*piid == IID_TitaniaWicFrameEncode) { AddRef(); *o = this; return S_OK; }
         if ((*piid == IID_IWICMetadataBlockWriter || *piid == IID_IWICMetadataBlockReader) && kind()->has_meta) {
             AddRef();
             *o = static_cast<IWICMetadataBlockWriter_ *>(&bw);
@@ -1486,8 +1542,20 @@ public:
     }
 };
 
-FrameEncode::FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr) : enc(e), f(std::move(fr)) { e->AddRef(); }
-FrameEncode::~FrameEncode() { enc->Release(); }
+FrameEncode::FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr) : enc(e), f(std::move(fr))
+{
+    e->AddRef();
+    tt::ScopedLock l(g_wic_frame_encode_lock);
+    wic_live_frame_encodes().insert(static_cast<const IWICBitmapFrameEncode_ *>(this));
+}
+FrameEncode::~FrameEncode()
+{
+    {
+        tt::ScopedLock l(g_wic_frame_encode_lock);
+        wic_live_frame_encodes().erase(static_cast<const IWICBitmapFrameEncode_ *>(this));
+    }
+    enc->Release();
+}
 const EncKind *FrameEncode::kind() const { return enc->kind; }
 HRESULT WINAPI FrameEncode::Initialize(IPropertyBag2_ *opts)
 {
@@ -2181,28 +2249,38 @@ static HRESULT create_wmp_enc(void **o) { *o = new Encoder(&codecs[12], &wmp_kin
 /* the DIB decoder ICO uses for BMP entries */
 wic_decoder_backend *wic_new_dib_backend() { BmpBackend *b = new BmpBackend(); b->dib = true; return b; }
 
+static FrameEncode *wic_frame_encode_try_pin(IWICBitmapFrameEncode_ *iface)
+{
+    if (!iface) return nullptr;
+    tt::ScopedLock l(g_wic_frame_encode_lock);
+    auto &live = wic_live_frame_encodes();
+    if (!live.count(static_cast<const void *>(iface))) return nullptr;
+    FrameEncode *fe = static_cast<FrameEncode *>(iface);
+    return fe->try_addref() ? fe : nullptr;
+}
+
 HRESULT wic_frame_encode_write_source_proxy(IWICBitmapFrameEncode_ *iface, IWICBitmapSource_ *s, WICRect *prc)
 {
-    if (!prc || (prc->Width > 0 && prc->Height > 0)) return iface->WriteSource(s, prc);
-    FrameEncode *fe = nullptr;
-    if (SUCCEEDED(iface->QueryInterface(IID_TitaniaWicFrameEncode, (void **)&fe)) && fe) {
+    if (!tt_probe_com_iface(iface, 12, true)) return E_INVALIDARG;
+    if (!prc || (prc->Width > 0 && prc->Height > 0)) { tt::AppCall app; return iface->WriteSource(s, prc); }
+    if (FrameEncode *fe = wic_frame_encode_try_pin(iface)) {
         HRESULT hr = S_OK;
         if (!fe->f->w) {
             if (prc->Width < 0) {
                 hr = WIC_E_OVERFLOW;
             } else if (prc->Height < 0) {
-                hr = iface->WriteSource(s, nullptr);
+                hr = fe->WriteSource(s, nullptr);
                 if (SUCCEEDED(hr)) fe->f->unexpected_size = true;
             } else {
-                hr = iface->WriteSource(s, nullptr);
+                hr = fe->WriteSource(s, nullptr);
             }
         } else {
-            hr = iface->WriteSource(s, nullptr);
+            hr = fe->WriteSource(s, nullptr);
         }
         fe->Release();
         return hr;
     }
-    return iface->WriteSource(s, nullptr);
+    { tt::AppCall app; return iface->WriteSource(s, nullptr); }
 }
 
 const wic_codec *wic_codecs(size_t *n) { *n = sizeof codecs / sizeof codecs[0]; return codecs; }
@@ -2456,11 +2534,25 @@ HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
     return S_OK;
 }
 
+static Decoder *wic_decoder_try_pin(IWICBitmapDecoder_ *d)
+{
+    if (!d) return nullptr;
+    tt::ScopedLock l(g_wic_decoder_lock);
+    auto &live = wic_live_decoders();
+    if (!live.count(static_cast<const void *>(d))) return nullptr;
+    Decoder *dec = static_cast<Decoder *>(d);
+    return dec->try_addref() ? dec : nullptr;
+}
+
 std::shared_ptr<wic_bytes> wic_decoder_bytes(IWICBitmapDecoder_ *d)
 {
-    void *self = nullptr;
-    if (!d || d->QueryInterface(IID_TitaniaDecoderSelf, &self) != S_OK || !self) return nullptr;
-    Decoder *dec = (Decoder *)self;
-    tt::ScopedLock l(dec->lock);
-    return dec->init && dec->be ? dec->be->data : nullptr;
+    Decoder *dec = wic_decoder_try_pin(d);
+    if (!dec) return nullptr;
+    std::shared_ptr<wic_bytes> data;
+    {
+        tt::ScopedLock l(dec->lock);
+        if (dec->init && dec->be) data = dec->be->data;
+    }
+    dec->Release();
+    return data;
 }

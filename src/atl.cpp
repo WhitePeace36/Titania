@@ -873,10 +873,14 @@ public:
         tt::IUnknown *ctrl = nullptr;
         hr = cci ? cci(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, &IID_IUnknown, (void **)&ctrl) : E_FAIL;
         if (hr < 0 || !ctrl) return hr < 0 ? hr : E_FAIL;
-        AttachControl(ctrl, hWnd);
-        if (ppUnk) { ctrl->AddRef(); *ppUnk = ctrl; }
-        ctrl->Release();
-        return S_OK;
+        if (!tt_probe_com_iface(ctrl, 3, true)) return E_FAIL;
+        hr = AttachControl(ctrl, hWnd);
+        if (hr >= 0 && ppUnk) {
+            if (!tt_mem_writable(ppUnk, sizeof(*ppUnk))) hr = E_POINTER;
+            else { { tt::AppCall app; ctrl->AddRef(); } *ppUnk = ctrl; }
+        }
+        { tt::AppCall app; ctrl->Release(); }
+        return hr;
     }
     HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) override
     {
@@ -1010,7 +1014,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             auto it = g_ax_hosts.find(hwnd);
             if (it != g_ax_hosts.end()) ctrl = it->second.control;
         }
-        if (ctrl) ctrl->AddRef();
+        if (ctrl) { tt::AppCall app; ctrl->AddRef(); }
         return (LRESULT)ctrl.get();
     }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
@@ -1563,7 +1567,7 @@ static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, 
     }
     if (p) {
         for (ATL_OBJMAP_ENTRYW_ *e = p; e->pclsid; e++) {
-            if (e->pfnObjectMain) e->pfnObjectMain(TRUE);
+            if (e->pfnObjectMain) { tt::AppCall app; e->pfnObjectMain(TRUE); }
         }
     }
     return S_OK;
@@ -1585,7 +1589,7 @@ static WINAPI HRESULT tt_AtlModuleTerm(ATL_MODULEW_ *pM)
         pM->m_pTermFuncs = nullptr;
         while (cur) {
             ATL_TERMFUNC_ELEM_ *next = cur->pNext;
-            if (cur->pFunc) cur->pFunc(cur->dw);
+            if (cur->pFunc) { tt::AppCall app; cur->pFunc(cur->dw); }
             tt_heap_free(cur);
             cur = next;
         }
@@ -1936,6 +1940,8 @@ static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, 
         reg = new (std::nothrow) Registrar();
         if (!reg) return E_OUTOFMEMORY;
         owned = true;
+    } else if (!tt_probe_com_iface(reg, 13, true)) {
+        return E_INVALIDARG;
     }
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
     static void *s;
@@ -1944,16 +1950,18 @@ static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, 
     if (gmf) gmf(pM->m_hInst, modpath, MAX_PATH);
     static const WCHAR kmod[] = { 'M','O','D','U','L','E',0 };
     static const WCHAR ktype[] = { 'R','E','G','I','S','T','R','Y',0 };
-    reg->AddReplacement(kmod, modpath);
+    { tt::AppCall app; reg->AddReplacement(kmod, modpath); }
     if (pMapEntries) {
         for (ATL_REGMAP_ENTRY_ *e = pMapEntries; e->szKey; e++)
-            if (e->szData) reg->AddReplacement(e->szKey, e->szData);
+            if (e->szData) { tt::AppCall app; reg->AddReplacement(e->szKey, e->szData); }
     }
     HRESULT hr;
     if ((uintptr_t)lpszRes <= 0xFFFFu) {
+        tt::AppCall app;
         hr = bRegister ? reg->ResourceRegister(modpath, (UINT)(uintptr_t)lpszRes, ktype)
                        : reg->ResourceUnregister(modpath, (UINT)(uintptr_t)lpszRes, ktype);
     } else {
+        tt::AppCall app;
         hr = bRegister ? reg->ResourceRegisterSz(modpath, lpszRes, ktype)
                        : reg->ResourceUnregisterSz(modpath, lpszRes, ktype);
     }

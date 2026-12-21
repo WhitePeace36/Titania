@@ -21,8 +21,44 @@
 #include <limits.h>
 #include <pthread.h>
 #include <algorithm>
+#include <unordered_set>
 
-TT_GUID(IID_TitaniaWicStream, 0x7c1e5a02, 0x7f3b, 0x4d6e, 0x9b, 0x1a, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+namespace {
+template <class Derived, class I> class PinCom : public I {
+    LONG refs_ = 1;
+public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete static_cast<Derived *>(this);
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        bool match = *piid == IID_IUnknown;
+        for (const GUID *g : iids) match = match || *piid == *g;
+        if (!match) return E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<I *>(this);
+        return S_OK;
+    }
+};
+}
 
 HRESULT wic_copy_string(const WCHAR *s, UINT cch, WCHAR *out, UINT *actual)
 {
@@ -84,14 +120,30 @@ HRESULT wic_copy_rect(const BYTE *src, UINT sstride, UINT w, UINT h, UINT bpp, c
 typedef LONG (WINAPI *shcsof_fn)(const WCHAR *, DWORD, DWORD, BOOL, IStream_ *, IStream_ **);
 
 namespace {
-class WicStream final : public tt::Com<WicStream, IWICStream_> {
+static pthread_mutex_t g_wic_stream_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> &wic_live_streams()
+{
+    static auto *s = new std::unordered_set<const void *>();
+    return *s;
+}
+
+class WicStream final : public PinCom<WicStream, IWICStream_> {
 public:
     enum Kind { NONE, MEM, FILEMAP, INNER, REGION } kind = NONE;
     BYTE *mem = nullptr; size_t size = 0, pos = 0;
     IStream_ *inner = nullptr; uint64_t off = 0, max = 0, rpos = 0;
     BYTE *owned_buf = nullptr;   /* CreateDecoderFromFileHandle: the file's content */
+    WicStream()
+    {
+        tt::ScopedLock l(g_wic_stream_lock);
+        wic_live_streams().insert(static_cast<const IWICStream_ *>(this));
+    }
     ~WicStream()
     {
+        {
+            tt::ScopedLock l(g_wic_stream_lock);
+            wic_live_streams().erase(static_cast<const IWICStream_ *>(this));
+        }
         if (kind == FILEMAP && mem) munmap(mem, size);
         free(owned_buf);
         if (inner) { tt::AppCall app; inner->Release(); }
@@ -101,7 +153,6 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TitaniaWicStream) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_IWICStream, &IID_IStream_, &IID_ISequentialStream_ });
     }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
@@ -403,14 +454,20 @@ HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got)
     if (*got > want) *got = want;   /* a Read that reports more than it was asked for */
     return S_OK;
 }
+static WicStream *wic_stream_try_pin(IStream_ *s)
+{
+    if (!s) return nullptr;
+    tt::ScopedLock l(g_wic_stream_lock);
+    auto &live = wic_live_streams();
+    if (!live.count(static_cast<const void *>(s))) return nullptr;
+    WicStream *ws = static_cast<WicStream *>(static_cast<IWICStream_ *>(s));
+    return ws->try_addref() ? ws : nullptr;
+}
 HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exact_size)
 {
     if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
     auto b = std::make_shared<wic_bytes>();
-    WicStream *ws = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = s->QueryInterface(IID_TitaniaWicStream, (void **)&ws); }
-    if (qhr == S_OK && ws) {
+    if (WicStream *ws = wic_stream_try_pin(s)) {
         if (ws->kind == WicStream::MEM || ws->kind == WicStream::FILEMAP) {
             b->p = ws->mem; b->n = ws->size; b->keep = (tt::IUnknown *)(IWICStream_ *)ws;   /* keeps the reference */
             out = b;
@@ -1306,10 +1363,12 @@ public:
         WICRect r;
         HRESULT hr = wic_check_rect(rc, w, h, pf->bpp, stride, size, buf, &r);
         if (hr != S_OK || !r.Width || !r.Height) return hr;
+        bool ready = false;
         {
             tt::ScopedLock l(lock);
-            if (scaled) return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
+            ready = scaled;
         }
+        if (ready) return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
         SourceCache local_cache;
         if (FAILED(hr = local_cache.get(src, pf))) return hr;
         wic_buf local_out;

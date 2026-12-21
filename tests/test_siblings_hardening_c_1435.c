@@ -15,6 +15,21 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
+
+static volatile LONG g_av_armed = 0;
+static volatile DWORD g_av_code = 0;
+static DWORD g_av_tid = 0;
+static jmp_buf g_av_jb;
+
+static LONG CALLBACK test_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_av_armed || GetCurrentThreadId() != g_av_tid) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_av_armed = 0;
+    g_av_code = ep->ExceptionRecord->ExceptionCode;
+    longjmp(g_av_jb, 1);
+}
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -34,6 +49,22 @@ static ULONG WINAPI dummy_rl(void *t) { (void)t; return 1; }
 static HRESULT WINAPI dummy_ok(void *t) { (void)t; return S_OK; }
 
 typedef struct { void **vtbl; } FakeCom;
+
+/* Tracked 3-slot IUnknown (slots 3..15 NULL) for verifying short-vtable QI Release() balance. */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+} TrackedShort3;
+
+static HRESULT WINAPI ts3_qi(void *t, const GUID *iid, void **out)
+{
+    (void)t; (void)iid;
+    if (out) *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ts3_ar(void *t) { return InterlockedIncrement(&((TrackedShort3 *)t)->refs); }
+static ULONG WINAPI ts3_rl(void *t) { return InterlockedDecrement(&((TrackedShort3 *)t)->refs); }
+static void *g_ts3_vtbl[16] = { (void *)ts3_qi, (void *)ts3_ar, (void *)ts3_rl, NULL };
 
 /* Allocates a 1-page NOACCESS address for unmapped-vtable testing. */
 static void *alloc_unmapped_ptr(void)
@@ -127,6 +158,43 @@ static void test_shell32_pidl(void *unmapped)
     if (fBind) {
         BYTE child_pidl[6] = { 4, 0, 'a', 0, 0, 0 };
         CHECK(fBind((IShellFolder *)&fc_s5, (LPCITEMIDLIST)child_pidl, NULL, &IID_IUnknown, &out_obj) == E_INVALIDARG, "SHBindToObject NULL BindToObject");
+    }
+
+    /* Finding 3: TransferStub::EnterFolder/LeaveFolder with 3-slot ITransferAdviseSink (slot 4 NULL). */
+    typedef HRESULT (WINAPI *pSHCreateItemFromParsingName)(PCWSTR, IBindCtx *, REFIID, void **);
+    pSHCreateItemFromParsingName fFromParse = (pSHCreateItemFromParsingName)GetProcAddress(sh, "SHCreateItemFromParsingName");
+    if (fFromParse) {
+        static const GUID BHID_Transfer_ = { 0xd5e346a1, 0xf753, 0x4932, { 0xb4, 0x03, 0x45, 0x74, 0x80, 0x0e, 0x24, 0x98 } };
+        static const GUID IID_ITransferSource_ = { 0x00adb003, 0xbde9, 0x45c6, { 0x8e, 0x29, 0xd0, 0x9f, 0x93, 0x53, 0xe1, 0x08 } };
+        typedef struct IMinTransferSrc IMinTransferSrc;
+        typedef struct {
+            HRESULT (WINAPI *QueryInterface)(IMinTransferSrc *, REFIID, void **);
+            ULONG   (WINAPI *AddRef)(IMinTransferSrc *);
+            ULONG   (WINAPI *Release)(IMinTransferSrc *);
+            HRESULT (WINAPI *Advise)(IMinTransferSrc *, void *, DWORD *);
+            HRESULT (WINAPI *Unadvise)(IMinTransferSrc *, DWORD);
+            void *pad[9];
+            HRESULT (WINAPI *EnterFolder)(IMinTransferSrc *, void *);
+            HRESULT (WINAPI *LeaveFolder)(IMinTransferSrc *, void *);
+        } IMinTransferSrcVtbl;
+        struct IMinTransferSrc { const IMinTransferSrcVtbl *lpVtbl; };
+
+        IShellItem *item = NULL;
+        if (fFromParse(L"C:\\", NULL, &IID_IShellItem, (void **)&item) == S_OK && item) {
+            IMinTransferSrc *ts = NULL;
+            if (IShellItem_BindToHandler(item, NULL, &BHID_Transfer_, &IID_ITransferSource_, (void **)&ts) == S_OK && ts) {
+                DWORD cookie = 0;
+                CHECK(ts->lpVtbl->Advise(ts, &fc_s4, &cookie) == S_OK && cookie != 0,
+                      "TransferStub Advise accepts 3-slot sink");
+                CHECK(ts->lpVtbl->EnterFolder(ts, NULL) == S_OK,
+                      "TransferStub EnterFolder skips NULL UpdateTransferState slot");
+                CHECK(ts->lpVtbl->LeaveFolder(ts, NULL) == S_OK,
+                      "TransferStub LeaveFolder skips NULL UpdateTransferState slot");
+                CHECK(ts->lpVtbl->Unadvise(ts, cookie) == S_OK, "TransferStub Unadvise");
+                ts->lpVtbl->Release(ts);
+            }
+            IShellItem_Release(item);
+        }
     }
     FreeLibrary(sh);
 }
@@ -239,6 +307,77 @@ static const IStreamVtbl g_ors_vtbl = {
     ors_copyto, ors_commit, ors_revert, ors_lock, ors_unlock, ors_stat, ors_clone
 };
 
+/* Hostile-QI IStream: lies and returns an unmapped pointer for any unknown IID (e.g. old private IIDs). */
+typedef struct {
+    const IStreamVtbl *lpVtbl;
+    LONG refs;
+    void *poison;
+} HostileQiStream;
+
+static HRESULT WINAPI hqs_qi(IStream *iface, REFIID riid, void **out)
+{
+    HostileQiStream *s = (HostileQiStream *)iface;
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ISequentialStream) || IsEqualIID(riid, &IID_IStream)) {
+        *out = iface;
+        InterlockedIncrement(&s->refs);
+        return S_OK;
+    }
+    *out = s->poison;
+    return S_OK;
+}
+static ULONG WINAPI hqs_ar(IStream *iface) { return InterlockedIncrement(&((HostileQiStream *)iface)->refs); }
+static ULONG WINAPI hqs_rl(IStream *iface) { return InterlockedDecrement(&((HostileQiStream *)iface)->refs); }
+static HRESULT WINAPI hqs_read(IStream *iface, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    (void)iface; (void)pv; (void)cb;
+    if (pcbRead) *pcbRead = 0;
+    return S_FALSE;
+}
+static const IStreamVtbl g_hqs_vtbl = {
+    hqs_qi, hqs_ar, hqs_rl, hqs_read, ors_write, ors_seek, ors_setsize,
+    ors_copyto, ors_commit, ors_revert, ors_lock, ors_unlock, ors_stat, ors_clone
+};
+
+/* Hostile-QI IWICBitmapFrameEncode: lies on QI for private IIDs, tracks WriteSource. */
+typedef struct HostileFrameEnc HostileFrameEnc;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(HostileFrameEnc *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(HostileFrameEnc *);
+    ULONG   (WINAPI *Release)(HostileFrameEnc *);
+    void *pad[8];
+    HRESULT (WINAPI *WriteSource)(HostileFrameEnc *, IWICBitmapSource *, WICRect *);
+    void *tail[2];
+} HostileFrameEncVtbl;
+struct HostileFrameEnc {
+    const HostileFrameEncVtbl *lpVtbl;
+    LONG refs;
+    void *poison;
+    int write_source_calls;
+};
+static HRESULT WINAPI hfe_qi(HostileFrameEnc *self, REFIID riid, void **out)
+{
+    (void)riid;
+    if (!out) return E_POINTER;
+    *out = self->poison;
+    return S_OK;
+}
+static ULONG WINAPI hfe_ar(HostileFrameEnc *self) { return InterlockedIncrement(&self->refs); }
+static ULONG WINAPI hfe_rl(HostileFrameEnc *self) { return InterlockedDecrement(&self->refs); }
+static HRESULT WINAPI hfe_ws(HostileFrameEnc *self, IWICBitmapSource *src, WICRect *rc)
+{
+    (void)src; (void)rc;
+    self->write_source_calls++;
+    return S_OK;
+}
+static const HostileFrameEncVtbl g_hfe_vtbl = {
+    hfe_qi, hfe_ar, hfe_rl,
+    { (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok,
+      (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok },
+    hfe_ws,
+    { (void *)dummy_ok, (void *)dummy_ok }
+};
+
 static void test_wic(void *unmapped)
 {
     IWICImagingFactory *fac = NULL;
@@ -312,10 +451,79 @@ static void test_wic(void *unmapped)
         IWICBitmapEncoder_Release(enc);
     }
 
+    /* Finding 2: IWICBitmapScaler::CopyPixels cached fast path writes guest buf off-lock. */
+    IWICBitmap *sbmp = NULL;
+    if (IWICImagingFactory_CreateBitmap(fac, 2, 2, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad, &sbmp) == S_OK && sbmp) {
+        IWICBitmapScaler *scaler = NULL;
+        if (IWICImagingFactory_CreateBitmapScaler(fac, &scaler) == S_OK && scaler) {
+            if (IWICBitmapScaler_Initialize(scaler, (IWICBitmapSource *)sbmp, 2, 2, WICBitmapInterpolationModeNearestNeighbor) == S_OK) {
+                BYTE pxbuf[16] = { 0 };
+                CHECK(IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), pxbuf) == S_OK,
+                      "WIC Scaler CopyPixels #1 populates cache");
+                /* 2nd call hits cached fast path with unmapped buf: must AV cleanly without holding Scaler::lock */
+                g_av_tid = GetCurrentThreadId();
+                PVOID vh = AddVectoredExceptionHandler(1, test_av_veh);
+                g_av_code = 0;
+                if (setjmp(g_av_jb) == 0) {
+                    g_av_armed = 1;
+                    (void)IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), (BYTE *)unmapped);
+                    g_av_armed = 0;
+                }
+                if (vh) RemoveVectoredExceptionHandler(vh);
+                CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION, "WIC Scaler cached CopyPixels AV on unmapped buf");
+                /* 3rd call proves Scaler::lock was NOT held during the guest write (no deadlock!) */
+                CHECK(IWICBitmapScaler_CopyPixels(scaler, NULL, 8, sizeof(pxbuf), pxbuf) == S_OK,
+                      "WIC Scaler CopyPixels #3 succeeds after AV (lock not held)");
+            }
+            IWICBitmapScaler_Release(scaler);
+        }
+        IWICBitmap_Release(sbmp);
+    }
+
+    /* Bonus Hostile-QI: fake IStream & IWICBitmapFrameEncode lying on unknown IIDs must not cause type confusion. */
+    HostileQiStream hqs = { &g_hqs_vtbl, 1, unmapped };
+    dec = NULL;
+    hr = IWICImagingFactory_CreateDecoderFromStream(fac, (IStream *)&hqs, NULL, WICDecodeMetadataCacheOnDemand, &dec);
+    CHECK(FAILED(hr) && !dec, "WIC CreateDecoderFromStream ignores hostile-QI IStream");
+
+    HMODULE wic_mod = GetModuleHandleA("windowscodecs.dll");
+    if (wic_mod) {
+        typedef HRESULT (WINAPI *pFEWriteSourceProxy)(void *, IWICBitmapSource *, WICRect *);
+        pFEWriteSourceProxy fProxy = (pFEWriteSourceProxy)GetProcAddress(wic_mod, "IWICBitmapFrameEncode_WriteSource_Proxy");
+        if (fProxy) {
+            HostileFrameEnc hfe = { &g_hfe_vtbl, 1, unmapped, 0 };
+            WICRect neg = { 0, 0, -1, -1 };
+            CHECK(fProxy(&hfe, NULL, &neg) == S_OK && hfe.write_source_calls == 1,
+                  "WIC FrameEncode_WriteSource_Proxy ignores hostile-QI FrameEncode");
+        }
+    }
+
     IWICImagingFactory_Release(fac);
 }
 
 /* ---------------- 4. avifil32 ---------------- */
+/* Hostile/short-vtable QI guest IAVIStream for Finding 5 refcount balance check. */
+static const IID IID_IAVIStreaming_t = { 0x00020022, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const IID IID_IAVIEditStream_t = { 0x00020024, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+
+typedef struct {
+    void **vtbl;
+    TrackedShort3 *target;
+} AviShortQiStream;
+
+static HRESULT WINAPI avi_sqi_qi(void *t, const GUID *iid, void **out)
+{
+    AviShortQiStream *s = (AviShortQiStream *)t;
+    if (!out) return E_POINTER;
+    if (iid && (IsEqualIID(iid, &IID_IAVIEditStream_t) || IsEqualIID(iid, &IID_IAVIStreaming_t))) {
+        InterlockedIncrement(&s->target->refs);
+        *out = s->target;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
 static void test_avifil32(void *unmapped)
 {
     HMODULE avi = LoadLibraryA("avifil32.dll");
@@ -379,6 +587,34 @@ static void test_avifil32(void *unmapped)
     if (fSetInfo) {
         CHECK(fSetInfo((PAVISTREAM)&fc_s8, &si, sizeof(si)) == AVIERR_BADHANDLE, "EditStreamSetInfoW NULL SetInfo slot");
     }
+
+    /* Finding 5: QI returns valid 3-slot IUnknown failing higher slot probe -> must Release() without leak. */
+    typedef HRESULT (WINAPI *pEditStreamClone)(PAVISTREAM, PAVISTREAM *);
+    typedef LONG (WINAPI *pAVIStreamBeginStreaming)(PAVISTREAM, LONG, LONG, LONG);
+    typedef LONG (WINAPI *pAVIStreamEndStreaming)(PAVISTREAM);
+    pEditStreamClone fClone = (pEditStreamClone)GetProcAddress(avi, "EditStreamClone");
+    pAVIStreamBeginStreaming fBegin = (pAVIStreamBeginStreaming)GetProcAddress(avi, "AVIStreamBeginStreaming");
+    pAVIStreamEndStreaming fEnd = (pAVIStreamEndStreaming)GetProcAddress(avi, "AVIStreamEndStreaming");
+
+    TrackedShort3 avi_s3 = { g_ts3_vtbl, 1 };
+    void *avi_sqi_vtbl[16] = { (void *)avi_sqi_qi, (void *)dummy_ar, (void *)dummy_rl, (void *)dummy_ok,
+                               (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok,
+                               (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok,
+                               (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok, (void *)dummy_ok };
+    AviShortQiStream avi_sqi = { avi_sqi_vtbl, &avi_s3 };
+    if (fClone) {
+        PAVISTREAM cloned = NULL;
+        CHECK(fClone((PAVISTREAM)&avi_sqi, &cloned) == AVIERR_UNSUPPORTED && cloned == NULL && avi_s3.refs == 1,
+              "EditStreamClone releases short-vtable QI result");
+    }
+    if (fBegin) {
+        CHECK(fBegin((PAVISTREAM)&avi_sqi, 0, 10, 1000) == AVIERR_OK && avi_s3.refs == 1,
+              "AVIStreamBeginStreaming releases short-vtable QI result");
+    }
+    if (fEnd) {
+        CHECK(fEnd((PAVISTREAM)&avi_sqi) == AVIERR_OK && avi_s3.refs == 1,
+              "AVIStreamEndStreaming releases short-vtable QI result");
+    }
     FreeLibrary(avi);
 }
 
@@ -438,12 +674,43 @@ static void test_atl(void *unmapped)
         WORD maj = 0, min = 0;
         CHECK(fSrc((IUnknown *)&bad_vtbl, &libid, &iid, &maj, &min) == E_INVALIDARG, "AtlGetObjectSourceInterface unmapped vtbl");
     }
+
+    /* Finding 6: AtlModuleUpdateRegistryFromResourceD with unmapped or 3-slot IRegistrar*. */
+    typedef HRESULT (WINAPI *pAtlModUpdReg)(void *, const WCHAR *, BOOL, void *, void *);
+    pAtlModUpdReg fUpdReg = (pAtlModUpdReg)GetProcAddress(atl, "AtlModuleUpdateRegistryFromResourceD");
+    if (fUpdReg) {
+        BYTE fake_mod[256] = { 0 };
+        *(UINT *)fake_mod = sizeof(fake_mod);
+        CHECK(fUpdReg(fake_mod, L"RES", TRUE, NULL, &bad_vtbl) == E_INVALIDARG,
+              "AtlModuleUpdateRegistryFromResourceD unmapped IRegistrar");
+        CHECK(fUpdReg(fake_mod, L"RES", TRUE, NULL, &fc_s3) == E_INVALIDARG,
+              "AtlModuleUpdateRegistryFromResourceD 3-slot IRegistrar");
+    }
     FreeLibrary(atl);
 }
 
 /* ---------------- 6. msxml ---------------- */
 static const CLSID CLSID_DOMDoc30_ = { 0xf5078f32, 0xc551, 0x11d3, { 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21 } };
+static const IID IID_DOMNode_      = { 0x2933bf80, 0x7b36, 0x11d2, { 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60 } };
 static const IID IID_DOMDoc_       = { 0x2933bf81, 0x7b36, 0x11d2, { 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60 } };
+
+typedef struct {
+    void **vtbl;
+    TrackedShort3 *target;
+} MsxmlShortQiObj;
+
+static HRESULT WINAPI msx_sqi_qi(void *t, const GUID *iid, void **out)
+{
+    MsxmlShortQiObj *o = (MsxmlShortQiObj *)t;
+    if (!out) return E_POINTER;
+    if (iid && (IsEqualIID(iid, &IID_DOMNode_) || IsEqualIID(iid, &IID_DOMDoc_))) {
+        InterlockedIncrement(&o->target->refs);
+        *out = o->target;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
 
 typedef struct IMinDomDoc IMinDomDoc;
 typedef struct {
@@ -482,6 +749,17 @@ static void test_msxml(void *unmapped)
     v.punkVal = (IUnknown *)&fc_s0;
     CHECK(doc->lpVtbl->load(doc, v, &ok) == E_INVALIDARG, "MSXML load(NULL QI slot)");
     CHECK(doc->lpVtbl->save(doc, v) == E_INVALIDARG, "MSXML save(NULL QI slot)");
+
+    /* Finding 1: QI(IID_DOMNode / IID_DOMDoc) returns 3-slot vtable -> E_INVALIDARG and Release() balanced! */
+    TrackedShort3 msx_s3 = { g_ts3_vtbl, 1 };
+    void *msx_sqi_vtbl[4] = { (void *)msx_sqi_qi, (void *)dummy_ar, (void *)dummy_rl, NULL };
+    MsxmlShortQiObj msx_sqi = { msx_sqi_vtbl, &msx_s3 };
+    v.punkVal = (IUnknown *)&msx_sqi;
+    ok = VARIANT_TRUE;
+    CHECK(doc->lpVtbl->load(doc, v, &ok) == E_INVALIDARG && ok == VARIANT_FALSE && msx_s3.refs == 1,
+          "MSXML load rejects & releases 3-slot QI(IID_DOMNode)");
+    CHECK(doc->lpVtbl->save(doc, v) == E_INVALIDARG && msx_s3.refs == 1,
+          "MSXML save rejects & releases 3-slot QI(IID_DOMDoc)");
 
     IPersistStreamInit *psi = NULL;
     if (doc->lpVtbl->QueryInterface(doc, &IID_IPersistStreamInit, (void **)&psi) == S_OK && psi) {
