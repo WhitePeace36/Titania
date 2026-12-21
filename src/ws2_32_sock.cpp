@@ -662,10 +662,19 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 }
             }
             if (!peers.empty()) {
+                struct saved_peer { int fd, ra, rp; bool has_ra, has_rp; };
+                std::vector<saved_peer> saved;
+                saved.reserve(peers.size());
                 int one = 1;
                 for (auto &po : peers) {
                     int pfd = __atomic_load_n(&po->u.file.fd, __ATOMIC_ACQUIRE);
                     if (pfd >= 0) {
+                        saved_peer sp = { pfd, 0, 0, false, false };
+                        socklen_t sl = sizeof(int);
+                        sp.has_ra = !getsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, &sl);
+                        sl = sizeof(int);
+                        if (is_tcp_ip) sp.has_rp = !getsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, &sl);
+                        saved.push_back(sp);
                         setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
                         if (is_tcp_ip) setsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
                     }
@@ -673,7 +682,17 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
                 if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
                 if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
-                else e = errno;
+                else {
+                    e = errno;
+                    /* Restore peer and r.fd reuse options on failed retry so cross-process exclusivity is not weakened */
+                    for (const auto &sp : saved) {
+                        if (sp.has_ra) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, sizeof sp.ra);
+                        if (is_tcp_ip && sp.has_rp) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, sizeof sp.rp);
+                    }
+                    int opt = (win_reuse && !win_excl) ? 1 : 0;
+                    setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+                    if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
+                }
             }
         }
         if (e == EADDRINUSE && is_tcp_ip) {

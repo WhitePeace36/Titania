@@ -224,6 +224,62 @@ static void test_ws2_wildcard_specific_tcp(void)
           "excl must block specific bind err=%d", WSAGetLastError());
     closesocket(s2);
     closesocket(s1);
+
+    /* Failed wildcard+specific bind() retry must roll back peer SO_REUSEADDR/SO_REUSEPORT
+     * so cross-process exclusivity on the existing socket is not weakened. */
+    {
+        SOCKET s1 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        memset(&lo4, 0, sizeof(lo4));
+        lo4.sin_family = AF_INET;
+        lo4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        len = sizeof(lo4);
+        CHECK(bind(s1, (struct sockaddr *)&lo4, sizeof(lo4)) == 0, "rb s1 bind");
+        CHECK(getsockname(s1, (struct sockaddr *)&lo4, &len) == 0, "rb s1 getsockname");
+        CHECK(listen(s1, 1) == 0, "rb s1 listen");
+        WORD rport = ntohs(lo4.sin_port);
+
+        char ev_rdy_name[64], ev_go_name[64];
+        snprintf(ev_rdy_name, sizeof(ev_rdy_name), "Local\\w1413_rb_rdy_%lu", (unsigned long)GetCurrentProcessId());
+        snprintf(ev_go_name, sizeof(ev_go_name), "Local\\w1413_rb_go_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE ev_rdy = CreateEventA(NULL, TRUE, FALSE, ev_rdy_name);
+        HANDLE ev_go = CreateEventA(NULL, TRUE, FALSE, ev_go_name);
+        CHECK(ev_rdy && ev_go, "rb events");
+
+        char exe[MAX_PATH], cmd[MAX_PATH + 160];
+        GetModuleFileNameA(NULL, exe, sizeof(exe));
+        snprintf(cmd, sizeof(cmd), "\"%s\" --child-rb %u %s %s", exe, (unsigned)rport, ev_rdy_name, ev_go_name);
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        memset(&pi, 0, sizeof(pi));
+        si.cb = sizeof(si);
+        BOOL spawned = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(spawned, "rb CreateProcess err=%lu", GetLastError());
+        if (spawned) {
+            CHECK(WaitForSingleObject(ev_rdy, 5000) == WAIT_OBJECT_0, "rb child ready");
+            /* s2 tries to bind 0.0.0.0:rport -> overlaps s1 (in-process) AND child's 127.0.0.2:rport;
+             * kernel retry fails EADDRINUSE and MUST roll back s1's SO_REUSEADDR/SO_REUSEPORT before any
+             * deferred-bind fallback, preserving s1's cross-process exclusivity probed by child below. */
+            SOCKET s2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            memset(&any4, 0, sizeof(any4));
+            any4.sin_family = AF_INET;
+            any4.sin_addr.s_addr = htonl(INADDR_ANY);
+            any4.sin_port = htons(rport);
+            (void)bind(s2, (struct sockaddr *)&any4, sizeof(any4));
+            closesocket(s2);
+
+            SetEvent(ev_go);
+            CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "rb child exit");
+            DWORD code = 99;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CHECK(code == 0, "rb child exclusivity check failed (exit=%lu)", code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(ev_go);
+        CloseHandle(ev_rdy);
+        closesocket(s1);
+    }
 }
 
 /* ---- 3. ws2_32: SIO_KEEPALIVE_VALS sets STATUS_PENDING on short input with OVERLAPPED ---- */
@@ -256,7 +312,13 @@ struct srv_state {
     HANDLE ready;
     volatile LONG stop;
     int escape_raw_ok;
+    int escape_redir_hop1_ok;
+    int escape_redir_done_ok;
     int cookie3_ok;
+    int cookie3_scoped_ok;
+    int cookie3x_noleak_ok;
+    int redir_setck_ok;
+    int xhost_noleak_ok;
     int ws_headers_ok;
 };
 
@@ -292,16 +354,67 @@ static DWORD WINAPI http_server_thread(LPVOID arg)
         if (strstr(buf, "GET /no_headers")) {
             const char *raw = "Hello plain text without HTTP status line";
             send(c, raw, (int)strlen(raw), 0);
+        } else if (strstr(buf, "GET /escape_redir")) {
+            if (strstr(buf, "\x1f\x7f")) st->escape_redir_hop1_ok = 1;
+            const char *resp = "HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(c, resp, (int)strlen(resp), 0);
+        } else if (strstr(buf, "GET /done ")) {
+            st->escape_redir_done_ok = 1;
+            const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+            send(c, ok, (int)strlen(ok), 0);
         } else if (strstr(buf, "GET /escape")) {
             if (strstr(buf, "\x1f\x7f<%20%three?\x1f\x7f%20")) st->escape_raw_ok++;
             const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
             send(c, ok, (int)strlen(ok), 0);
+        } else if (strstr(buf, "GET /set_scoped")) {
+            const char *resp = "HTTP/1.1 200 OK\r\nSet-Cookie: scoped=yes; Path=/cookie3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(c, resp, (int)strlen(resp), 0);
+        } else if (strstr(buf, "GET /cookie3x")) {
+            const char *ck = strstr(buf, "Cookie: ");
+            if (ck && strncmp(ck, "Cookie: name=value2", 19) == 0 && !strstr(ck, "scoped=yes")) {
+                st->cookie3x_noleak_ok = 1;
+                const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                send(c, ok, (int)strlen(ok), 0);
+            } else {
+                const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(c, bad, (int)strlen(bad), 0);
+            }
         } else if (strstr(buf, "GET /cookie3")) {
             const char *ck = strstr(buf, "Cookie: ");
             if (ck && strncmp(ck, "Cookie: name=value2; ", 21) == 0 &&
                 strstr(ck, "NAME=value") && strstr(ck, "name=value") &&
                 !strstr(ck + 8, "\r\nCookie: ")) {
                 st->cookie3_ok = 1;
+                if (strstr(ck, "scoped=yes")) st->cookie3_scoped_ok = 1;
+                const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                send(c, ok, (int)strlen(ok), 0);
+            } else {
+                const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(c, bad, (int)strlen(bad), 0);
+            }
+        } else if (strstr(buf, "GET /redir_setck ")) {
+            const char *resp = "HTTP/1.1 302 Found\r\nLocation: /redir_setck_dst\r\nSet-Cookie: hop2=yes; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send(c, resp, (int)strlen(resp), 0);
+        } else if (strstr(buf, "GET /redir_setck_dst")) {
+            const char *ck = strstr(buf, "Cookie: ");
+            if (ck && strstr(ck, "app=1") && strstr(ck, "hop2=yes")) {
+                st->redir_setck_ok = 1;
+                const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                send(c, ok, (int)strlen(ok), 0);
+            } else {
+                const char *bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(c, bad, (int)strlen(bad), 0);
+            }
+        } else if (strstr(buf, "GET /redir_xhost")) {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 302 Found\r\nLocation: http://localhost:%u/xhost_dst\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                     (unsigned)st->port);
+            send(c, resp, (int)strlen(resp), 0);
+        } else if (strstr(buf, "GET /xhost_dst")) {
+            const char *ck = strstr(buf, "Cookie:");
+            if (!ck || (!strstr(ck, "secret=leak") && !strstr(ck, "name=value") && !strstr(ck, "hop2=yes"))) {
+                st->xhost_noleak_ok = 1;
                 const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 send(c, ok, (int)strlen(ok), 0);
             } else {
@@ -386,15 +499,49 @@ static void test_winhttp_fixes(struct srv_state *st)
     CHECK(st->escape_raw_ok == 1, "/escape server saw raw control bytes");
     WinHttpCloseHandle(req);
 
-    /* 4d. App Cookie: header prepended ahead of jar cookies on single Cookie line */
+    /* 4c2. CURLOPT_REQUEST_TARGET must be cleared across 302 redirect from raw-control URL */
+    static const WCHAR esc_redir[] = { '/','e','s','c','a','p','e','_','r','e','d','i','r',0x1f,0x7f,0 };
+    req = WinHttpOpenRequest(con, L"GET", esc_redir, NULL, NULL, NULL, WINHTTP_FLAG_ESCAPE_DISABLE);
+    CHECK(req != NULL, "OpenRequest /escape_redir");
+    CHECK(WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/escape_redir err=%lu", GetLastError());
+    status = 0; sz = sizeof(status);
+    CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL) && status == 200,
+          "/escape_redir status=%lu", status);
+    CHECK(st->escape_redir_hop1_ok == 1 && st->escape_redir_done_ok == 1,
+          "/escape_redir hop1=%d done=%d", st->escape_redir_hop1_ok, st->escape_redir_done_ok);
+    WinHttpCloseHandle(req);
+
+    /* 4d. App Cookie: merged with RFC 6265 Path=/cookie3 jar cookie, 302 Set-Cookie, and cross-host non-leak */
     req = WinHttpOpenRequest(con, L"GET", L"/cookie", NULL, NULL, NULL, 0);
     CHECK(WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/cookie");
+    WinHttpCloseHandle(req);
+    req = WinHttpOpenRequest(con, L"GET", L"/set_scoped", NULL, NULL, NULL, 0);
+    CHECK(WinHttpSendRequest(req, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/set_scoped");
     WinHttpCloseHandle(req);
     req = WinHttpOpenRequest(con, L"GET", L"/cookie3", NULL, NULL, NULL, 0);
     CHECK(WinHttpSendRequest(req, L"Cookie: name=value2\r\n", (DWORD)-1, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/cookie3");
     status = 0; sz = sizeof(status);
     CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL) && status == 200,
-          "/cookie3 status=%lu cookie3_ok=%d", status, st->cookie3_ok);
+          "/cookie3 status=%lu cookie3_ok=%d scoped=%d", status, st->cookie3_ok, st->cookie3_scoped_ok);
+    CHECK(st->cookie3_scoped_ok == 1, "RFC 6265 exact Path=/cookie3 cookie merged");
+    WinHttpCloseHandle(req);
+    req = WinHttpOpenRequest(con, L"GET", L"/cookie3x", NULL, NULL, NULL, 0);
+    CHECK(WinHttpSendRequest(req, L"Cookie: name=value2\r\n", (DWORD)-1, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/cookie3x");
+    status = 0; sz = sizeof(status);
+    CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL) && status == 200,
+          "/cookie3x status=%lu noleak=%d", status, st->cookie3x_noleak_ok);
+    WinHttpCloseHandle(req);
+    req = WinHttpOpenRequest(con, L"GET", L"/redir_setck", NULL, NULL, NULL, 0);
+    CHECK(WinHttpSendRequest(req, L"Cookie: app=1\r\n", (DWORD)-1, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/redir_setck");
+    status = 0; sz = sizeof(status);
+    CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL) && status == 200,
+          "/redir_setck status=%lu ok=%d", status, st->redir_setck_ok);
+    WinHttpCloseHandle(req);
+    req = WinHttpOpenRequest(con, L"GET", L"/redir_xhost", NULL, NULL, NULL, 0);
+    CHECK(WinHttpSendRequest(req, L"Cookie: secret=leak\r\n", (DWORD)-1, NULL, 0, 0, 0) && WinHttpReceiveResponse(req, NULL), "/redir_xhost");
+    status = 0; sz = sizeof(status);
+    CHECK(WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &sz, NULL) && status == 200,
+          "/redir_xhost status=%lu noleak=%d", status, st->xhost_noleak_ok);
     WinHttpCloseHandle(req);
 
     /* 4e. Passport 302 -> 401 Found without following redirect */
@@ -496,8 +643,54 @@ static void test_wininet_fixes(struct srv_state *st)
     InternetCloseHandle(ses);
 }
 
-int main(void)
+static int run_child_rb(int argc, char **argv)
 {
+    if (argc < 5) return 2;
+    WORD port = (WORD)atoi(argv[2]);
+    HANDLE ev_rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[3]);
+    HANDLE ev_go = OpenEventA(SYNCHRONIZE, FALSE, argv[4]);
+    if (!ev_rdy || !ev_go) return 3;
+
+    WSADATA wd;
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return 4;
+    /* Bind 127.0.0.2:port with default exclusivity so parent's 0.0.0.0:port retry fails EADDRINUSE */
+    SOCKET c1 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7F000002u);
+    a.sin_port = htons(port);
+    if (bind(c1, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(c1, 1) != 0) {
+        fprintf(stderr, "child-rb: c1 bind/listen 127.0.0.2:%u failed err=%d\n", port, WSAGetLastError());
+        return 5;
+    }
+    SetEvent(ev_rdy);
+    if (WaitForSingleObject(ev_go, 5000) != WAIT_OBJECT_0) return 6;
+
+    /* Probe parent's 127.0.0.1:port with SO_REUSEADDR=1: must STILL fail WSAEACCES */
+    SOCKET c2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int one = 1;
+    setsockopt(c2, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = bind(c2, (struct sockaddr *)&a, sizeof(a));
+    int err = WSAGetLastError();
+    closesocket(c2);
+    closesocket(c1);
+    WSACleanup();
+    CloseHandle(ev_go);
+    CloseHandle(ev_rdy);
+    if (rc != SOCKET_ERROR || err != WSAEACCES) {
+        fprintf(stderr, "child-rb: 127.0.0.1:%u bind rc=%d err=%d (want SOCKET_ERROR/WSAEACCES)\n", port, rc, err);
+        return 7;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--child-rb") == 0)
+        return run_child_rb(argc, argv);
+
     WSADATA wd;
     CHECK(WSAStartup(MAKEWORD(2, 2), &wd) == 0, "WSAStartup");
 
@@ -512,7 +705,7 @@ int main(void)
     int slen = sizeof(sa);
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
     CHECK(bind(st.ls, (struct sockaddr *)&sa, sizeof(sa)) == 0, "srv bind");
     CHECK(listen(st.ls, 16) == 0, "srv listen");
     CHECK(getsockname(st.ls, (struct sockaddr *)&sa, &slen) == 0, "srv getsockname");

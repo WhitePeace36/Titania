@@ -703,7 +703,7 @@ static std::string long_cookies_for(tt_http_share *s, const char *url)
     pthread_mutex_unlock(&s->jar_mu);
     return r;
 }
-std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok, const char *name)
+static std::string get_cookies_impl(tt_http_share *s, const char *url, bool httponly_ok, const char *name, bool rfc_path)
 {
     std::string r;
     if (!s || !cu_ready()) return r;
@@ -725,11 +725,16 @@ std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly
     }
     pthread_mutex_unlock(&s->jar_mu);
     for (const jar_cookie &c : all) {
-        if (!cookie_matches(c, host, secure, httponly_ok, now) || dir.compare(0, c.path.size(), c.path) || (name && c.name != name)) continue;
+        bool pok = rfc_path ? path_matches(c.path, path) : !dir.compare(0, c.path.size(), c.path);
+        if (!cookie_matches(c, host, secure, httponly_ok, now) || !pok || (name && c.name != name)) continue;
         if (!r.empty()) r += "; ";
         r += c.name.empty() ? c.value : c.name + "=" + c.value;
     }
     return r;
+}
+std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok, const char *name)
+{
+    return get_cookies_impl(s, url, httponly_ok, name, false);
 }
 
 /* ---- request ---- */
@@ -749,7 +754,7 @@ bool tt_http_available(void) { return cu_ready(); }
 namespace {
 struct xfer {
     tt_http_req *r; CURL *h; tt_http_share *sh;
-    bool full_in_mem = false, long_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true;
+    bool full_in_mem = false, long_ck = false, manual_ck = false, has_app_ck = false, ck_set = false, seen_https = false, jar_enabled = true;
     std::string ck, app_ck_val, orig_host;
 };
 
@@ -830,6 +835,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
                 pthread_mutex_unlock(&r->mu);
                 return 0;
             }
+            cu.easy_setopt(x->h, CURLOPT_REQUEST_TARGET, nullptr);
             if (r->status == 303)
                 cu.easy_setopt(x->h, CURLOPT_CUSTOMREQUEST, nullptr);
         } else if (!interim) {
@@ -972,7 +978,7 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
         }
     }
     if (x->long_ck) {   /* per hop, before libcurl builds the request: a redirect never carries them to another host or path */
-        std::string lc = eff ? long_cookies_for(x->sh, eff) : std::string();
+        std::string lc = eff ? (x->manual_ck ? get_cookies_impl(x->sh, eff, true, nullptr, true) : long_cookies_for(x->sh, eff)) : std::string();
         std::string combined;
         if (x->has_app_ck && eff && url_host(eff, nullptr, nullptr) == x->orig_host) {
             combined = x->app_ck_val;
@@ -1242,26 +1248,26 @@ void transfer_one(tt_http_req *r)
     x.jar_enabled = r->cookies && !manual_ck;
     curl_slist *hl = nullptr;
     bool has_ua = false, app_ck = false;
-    bool use_prereq_ck = x.jar_enabled && sh && cu_version >= 0x075000;
-    /* long cookies (not in libcurl's jar) must share the request's one Cookie line (RFC 6265 5.4; Apache joins
-     * repeated ones with ", "): on_prereq recomputes CURLOPT_COOKIE per hop (including any app Cookie header on
-     * the original host) so path-scoped long cookies never leak across same-host path redirects. */
+    bool use_prereq_ck = (x.jar_enabled || manual_ck) && sh && cu_version >= 0x075000;
+    /* long cookies (not in libcurl's jar) and caller+jar merged cookies (manual_ck) share one Cookie line
+     * (RFC 6265 5.4): on_prereq recomputes CURLOPT_COOKIE per hop so cookies never leak across redirects and
+     * redirect Set-Cookie headers apply to the next hop. */
     std::string lc = (x.jar_enabled && sh && !use_prereq_ck) ? long_cookies_for(sh, r->url.c_str()) : std::string();
     std::string manual_app_ck;
     for (auto &kv : r->headers) {
         if (ieq(kv.first, "Cookie")) {
-            if (manual_ck) {
-                if (!kv.second.empty()) {
-                    if (!manual_app_ck.empty()) manual_app_ck += "; ";
-                    manual_app_ck += kv.second;
-                }
-                continue;
-            }
             if (use_prereq_ck) {
                 x.has_app_ck = true;
                 if (!kv.second.empty()) {
                     if (!x.app_ck_val.empty()) x.app_ck_val += "; ";
                     x.app_ck_val += kv.second;
+                }
+                continue;
+            }
+            if (manual_ck) {
+                if (!kv.second.empty()) {
+                    if (!manual_app_ck.empty()) manual_app_ck += "; ";
+                    manual_app_ck += kv.second;
                 }
                 continue;
             }
@@ -1278,15 +1284,16 @@ void transfer_one(tt_http_req *r)
         hl = cu.slist_append(hl, line.c_str());
         if (ieq(kv.first, "User-Agent")) has_ua = true;
     }
-    if (manual_ck) {
-        /* Win11 sends caller-supplied Cookie header ahead of jar cookies on the same Cookie line */
-        std::string jar_ck = tt_http_get_cookies(sh, r->url.c_str(), true);
+    if (use_prereq_ck) {
+        x.long_ck = true;
+        x.manual_ck = manual_ck;
+        x.orig_host = url_host(r->url.c_str(), nullptr, nullptr);
+    } else if (manual_ck) {
+        /* fallback for libcurl < 7.80 (no PREREQFUNCTION): caller-supplied Cookie ahead of jar cookies */
+        std::string jar_ck = get_cookies_impl(sh, r->url.c_str(), true, nullptr, true);
         std::string combined = manual_app_ck;
         if (!jar_ck.empty()) combined = combined.empty() ? jar_ck : combined + "; " + jar_ck;
         hl = cu.slist_append(hl, (combined.empty() ? "Cookie;" : "Cookie: " + combined).c_str());
-    } else if (use_prereq_ck) {
-        x.long_ck = true;
-        x.orig_host = url_host(r->url.c_str(), nullptr, nullptr);
     } else if (x.jar_enabled && sh && !app_ck && !lc.empty()) {
         /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
         hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
