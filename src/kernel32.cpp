@@ -94,7 +94,7 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
     if (m & ~0x8003u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* FAILCRITICALERRORS | NOGPFAULTERRORBOX | NOOPENFILEERRORBOX */
     DWORD prev_r = 0;
     NTSTATUS st = tt_rtl_set_thread_error_mode(win32_err_to_rtl(m), &prev_r);
-    if (st < 0) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     if (old) *old = rtl_err_to_win32(prev_r);
     return TRUE;
 }
@@ -1696,7 +1696,7 @@ static BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)
     ULONG64 v[2] = {};
     NTSTATUS st = thread ? tt_nt_query_info_thread_internal(h, 23, v, sizeof v, nullptr)
                          : tt_nt_query_info_process_internal(h, 38, v, sizeof v, nullptr);
-    if (st) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     *c = v[0];
     return TRUE;
 }

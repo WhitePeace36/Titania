@@ -1517,6 +1517,8 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
     auto it = g_ac_cache.find(key);
     if (it != g_ac_cache.end()) {
         if (pdw_reason) *pdw_reason = it->second;
+        auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);   /* LRU: most recent last */
+        if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
         return TRUE;
     }
     if (pdw_reason) *pdw_reason = 0u;
@@ -1569,6 +1571,9 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
             g_ac_cache.erase(oldest);
         }
         g_ac_order.push_back(key);
+    } else {
+        auto o = std::find(g_ac_order.begin(), g_ac_order.end(), key);
+        if (o != g_ac_order.end()) std::rotate(o, o + 1, g_ac_order.end());
     }
     g_ac_cache[key] = 1u;
     return TRUE;

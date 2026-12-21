@@ -2240,7 +2240,6 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 /* TITANIA_DEBUG=2: a context call, with the debug registers it read or set (anti-tamper code checks for hardware breakpoints) */
 static __attribute__((noinline, cold)) void trace_thread_context(const char *what, HANDLE h, const CONTEXT *c, BOOL ok)
 {
@@ -2264,7 +2263,7 @@ static BOOL get_thread_context(HANDLE h, CONTEXT *c, tt_self_context *self)
     tt_ymm y; y.state = 0;   /* CONTEXT_XSTATE: the YMM upper halves into the XSTATE behind it */
     bool xs = (c->ContextFlags & (CONTEXT_ARCH | 0x40)) == (CONTEXT_ARCH | 0x40) && (tt_xstate_flags() & TT_XS_AVX);
     BOOL ok = tt_thread_context(h, c, false, self, xs ? &y : nullptr);
-    if (ok && xs) if (NTSTATUS st = tt_xstate_get(c, y.state ? y.h : nullptr)) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); ok = FALSE; }
+    if (ok && xs) if (NTSTATUS st = tt_xstate_get(c, y.state ? y.h : nullptr)) { tt_set_last_nt_error(st); ok = FALSE; }
     if (__builtin_expect(tt_debug >= 2, 0)) trace_thread_context("GetThreadContext", h, c, ok);
     return ok;
 }
@@ -2279,7 +2278,7 @@ static BOOL set_thread_context(HANDLE h, const CONTEXT *c, tt_self_context *self
         tt_ymm y;   /* CONTEXT_XSTATE with AVX in its Mask: the YMM upper halves to load (checked before anything applies) */
         NTSTATUS xst;
         y.state = tt_xstate_ymm_in(c, y.h, &xst) != nullptr;
-        if (xst) { tt_set_last_error(tt_ntstatus_to_dos_error(xst)); return FALSE; }
+        if (xst) { tt_set_last_nt_error(xst); return FALSE; }
         ok = tt_thread_context(h, (CONTEXT *)c, true, self, y.state ? &y : nullptr);
     }
     if (__builtin_expect(tt_debug >= 2, 0)) trace_thread_context("SetThreadContext", h, c, ok);
@@ -2342,7 +2341,7 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
     y.state = tt_xstate_ymm_in(c, y.h, &xst) != nullptr;
     if (xst) {
         if (nt_st_out) *nt_st_out = xst;
-        else tt_set_last_error(tt_ntstatus_to_dos_error(xst));
+        else tt_set_last_nt_error(xst);
         return true;
     }
     if (parts & 0x10) tt_dr_set(tt_current(), c);
@@ -2380,7 +2379,7 @@ static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
     NTSTATUS st = 0;
     if (tt_i386_set_self_context(h, c, &st)) {
         BOOL ok = st == 0;
-        if (!ok) tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        if (!ok) tt_set_last_nt_error(st);
         if (__builtin_expect(tt_debug >= 2, 0) && ok) trace_thread_context("SetThreadContext", h, c, ok);
         return ok;
     }

@@ -31,7 +31,6 @@
 #include <utility>
 #include <vector>
 
-extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 extern DWORD tt_get_process_affinity_update_mode(void);
 extern bool tt_is_wine_name(const char *n);
 extern bool tt_wine_name_allowed(const void *caller);
@@ -180,7 +179,7 @@ static WINAPI void *tt_CreateEnclave(HANDLE hProcess, void *lpAddress, SIZE_T dw
     NTSTATUS st = fn(hProcess, &base, 0, dwSize, dwInitialCommitment, flEnclaveType,
                      (void *)lpEnclaveInformation, dwInfoLength, lpEnclaveError);
     if (st != 0) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return nullptr;
     }
     return base;
@@ -197,7 +196,7 @@ static WINAPI BOOL tt_LoadEnclaveData(HANDLE hProcess, void *lpAddress, const vo
     NTSTATUS st = fn(hProcess, lpAddress, (void *)lpBuffer, nSize, flProtect,
                      (void *)lpPageInformation, dwInfoLength, lpNumberOfBytesWritten, lpEnclaveError);
     if (st != 0) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -212,7 +211,7 @@ static WINAPI BOOL tt_InitializeEnclave(HANDLE hProcess, void *lpAddress, const 
     if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     NTSTATUS st = fn(hProcess, lpAddress, (void *)lpEnclaveInformation, dwInfoLength, lpEnclaveError);
     if (st != 0) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -581,7 +580,7 @@ static WINAPI BOOL tt_GetCachedSigningLevel(HANDLE File, ULONG *Flags, ULONG *Si
     BYTE out_level = 0;
     NTSTATUS st = fn(File, &out_flags, &out_level, Thumbprint, ThumbprintSize, ThumbprintAlgorithm);
     if (st != 0) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     memcpy(Flags, &out_flags, sizeof out_flags);
@@ -1514,7 +1513,7 @@ static WINAPI BOOL tt_IsProcessCritical(HANDLE hProcess, BOOL *Critical)
     ULONG break_on_term = 0;
     NTSTATUS st = fn(hProcess, 29u /* ProcessBreakOnTermination */, &break_on_term, sizeof break_on_term, nullptr);
     if (st != 0) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     BOOL res = break_on_term ? TRUE : FALSE;
@@ -1625,7 +1624,7 @@ static WINAPI DWORD tt_Wow64SuspendThread(HANDLE hThread)
     ULONG prev = 0;
     NTSTATUS st = fn(hThread, &prev);
     if (st != 0) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return (DWORD)-1;
     }
     return prev;

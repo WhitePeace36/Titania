@@ -1366,6 +1366,15 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
 
 /* ---- ID2D1RenderTarget: every method forwards to the core (under the factory lock) ---- */
 #define RTL FLock lock_(r->factory)
+/* draws that can empty the glyph atlas: the font faces it let go are released after the factory lock (application objects) */
+struct GlyphLock {
+    struct Drop { std::vector<tt::IUnknown *> v; ~Drop() { for (tt::IUnknown *f : v) f->Release(); } } drop;
+    FLock lock;
+    RT *r;
+    __attribute__((always_inline)) explicit GlyphLock(RT *r_) : lock(r_->factory), r(r_) {}
+    ~GlyphLock() { if (r->dev) drop.v.swap(r->dev->dropped); }
+};
+#define RTLG GlyphLock lock_(r)
 /* while a command list is the target, the call goes into it instead */
 #define RECORD(call) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return r->list->call; }); return; } } while (0)
 template <class I> struct RTFront : I {
@@ -1736,11 +1745,11 @@ template <class I> struct RTFront : I {
         r->draw_bitmap(bmp, dst, opacity, interp == 1, src);
     }
     void WINAPI DrawText(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options, UINT32) override
-    { RTL; r->draw_text(s, n, fmt, rect, b, options); }
+    { RTLG; r->draw_text(s, n, fmt, rect, b, options); }
     void WINAPI DrawTextLayout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options) override
-    { RTL; r->draw_text_layout(origin, layout, b, options); }
+    { RTLG; r->draw_text_layout(origin, layout, b, options); }
     void WINAPI DrawGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32 measuring) override
-    { RTL; r->draw_glyphs(origin, run, nullptr, b, measuring); }
+    { RTLG; r->draw_glyphs(origin, run, nullptr, b, measuring); }
     void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { RTL; if (m) r->xf = *m; }
     void WINAPI GetTransform(D2D1_MATRIX_3X2_F *m) override { RTL; if (m) *m = r->xf; }
     void WINAPI SetAntialiasMode(UINT32 m) override { RTL; if (m <= 1) r->aa = m; }
@@ -2087,7 +2096,7 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI SetUnitMode(UINT32 m) override { RTL; if (m <= 1) r->unit = m; }
     UINT32 WINAPI GetUnitMode() override { return r->unit; }
     void WINAPI DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring) override
-    { RTL; r->draw_glyphs(origin, run, desc, b, measuring); }
+    { RTLG; r->draw_glyphs(origin, run, desc, b, measuring); }
     void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) override
     {
         D2D1_POINT_2F off_v = { 0, 0 };

@@ -122,7 +122,10 @@ struct store {
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
     std::string cert_dir;                  /* SK_REG: CurrentUser\My's certificates are files here (unix path) */
-    std::string path; HANDLE hfile = nullptr; bool commit = false, dirty = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
+    std::string path; HANDLE hfile = nullptr; bool commit = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
+    /* SK_FILE: changes made (persist_change) and saved; file_save runs one at a time under io_lock */
+    uint64_t dirty_gen = 0, flushed_gen = 0;
+    pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     std::vector<prop> props;               /* CertSetStoreProperty */
@@ -419,7 +422,8 @@ void copy_missing_props(cprops *to, cprops *from)
 
 void reg_write_ctx(store *s, context *c);
 void reg_delete_ctx(store *s, context *c);
-void file_save(store *s);
+void file_save(store *s, bool force);
+bool file_dirty(store *s) { return __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&s->flushed_gen, __ATOMIC_ACQUIRE); }
 void tls_trust_changed();
 void persist_change(store *s, context *c, bool removed)
 {
@@ -427,7 +431,7 @@ void persist_change(store *s, context *c, bool removed)
         if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c);
         trust_changed();
         if (s->tls_trust) tls_trust_changed();
-    } else if (s->kind == SK_FILE) { s->dirty = true; trust_changed(); }
+    } else if (s->kind == SK_FILE) { __atomic_add_fetch(&s->dirty_gen, 1, __ATOMIC_ACQ_REL); trust_changed(); }
 }
 /* the store a collection adds to: its first sibling that allows adding (returns a referenced store) */
 store *add_target(store *s)
@@ -798,10 +802,10 @@ std::vector<context *> all_of(store *s, ctype t)
 
 void store_free(store *s)
 {
-    if (s->kind == SK_FILE && s->commit && s->dirty) {
+    if (s->kind == SK_FILE && s->commit && file_dirty(s)) {
         /* the save enumerates the store: references taken and dropped there must not free it again */
         __atomic_store_n(&s->refs, 1, __ATOMIC_RELEASE);
-        file_save(s);
+        file_save(s, false);
         __atomic_store_n(&s->refs, 0, __ATOMIC_RELEASE);
     }
     std::vector<context *> to_free;
@@ -812,6 +816,7 @@ void store_free(store *s)
     if (s->hfile) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->hfile);
     tt::kill_magic(s->magic);
     pthread_mutex_destroy(&s->lock);
+    pthread_mutex_destroy(&s->io_lock);
     delete s;
 }
 
@@ -1174,11 +1179,16 @@ bool write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)
     if (rewrite) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(h);
     return true;
 }
-void file_save(store *s)
+/* saves run one at a time (the handle's file pointer); the generation is taken before the snapshot, so a change made
+ * after it keeps the store dirty */
+void file_save(store *s, bool force)
 {
+    tt::ScopedLock l(s->io_lock);
+    uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
+    if (!force && gen <= s->flushed_gen) return;
     std::vector<BYTE> d = s->file_fmt == 1 ? store_pkcs7(s) : store_serialized(s);
     bool ok = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d);
-    if (ok) s->dirty = false;
+    if (ok && gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
 }
 std::string unix_of(const std::string &win) { char *u = tt_win_to_unix(win.c_str()); std::string s(u ? u : ""); free(u); return s; }
 
@@ -1586,7 +1596,7 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (s->kind == SK_MEMORY) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         if (s->kind == SK_FILE) {
             if ((s->flags & OPEN_READONLY) || !s->commit) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-            if (s->dirty || (flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */)) file_save(s.get());
+            file_save(s.get(), flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */);
             return TRUE;
         }
         if (s->kind == SK_COLLECTION) {

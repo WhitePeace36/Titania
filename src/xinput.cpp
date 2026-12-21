@@ -1029,22 +1029,28 @@ static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTR
 {
     (void)reserved;
     if (!k || (i >= 4 && i != 0xFF)) return ERROR_BAD_ARGUMENTS;
-    NTSTATUS pst = 0;
-    bool writable = tt_probe_write_range(k, sizeof *k, &pst);
     XINPUT_KEYSTROKE ks = {};
-    pad_locked(0);
-    DWORD r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
-    for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
-        if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
-        if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
-        if (xi.enabled && !xi.keyq[s].empty()) {
-            ks = xi.keyq[s].front();
-            if (writable) xi.keyq[s].erase(xi.keyq[s].begin());
-            r = 0;
-            break;
+    DWORD r;
+    for (bool pop = false;; pop = true) {
+        pad_locked(0);
+        r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
+        for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
+            if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
+            if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
+            if (xi.enabled && !xi.keyq[s].empty()) {
+                ks = xi.keyq[s].front();
+                if (pop) xi.keyq[s].erase(xi.keyq[s].begin());
+                r = 0;
+                break;
+            }
         }
+        pthread_mutex_unlock(&xi.lock);
+        if (r || pop) break;
+        /* a keystroke is there: touch k first (no-op ORs, off the lock), so that a fault, PAGE_GUARD's too, reaches the
+         * program with the keystroke still queued; then take it (ERROR_EMPTY if another thread was quicker) */
+        __atomic_fetch_or((uint8_t *)k, 0, __ATOMIC_RELAXED);
+        __atomic_fetch_or((uint8_t *)k + sizeof *k - 1, 0, __ATOMIC_RELAXED);
     }
-    pthread_mutex_unlock(&xi.lock);
     if (r == 0) *k = ks;
     return r;
 }

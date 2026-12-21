@@ -145,7 +145,7 @@ static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *g
     ULONG got = 0;
     NTSTATUS st = tt_nt_query_info_process_internal(h, 47 /* ProcessGroupInformation */, g, *count ? sizeof g : 0, &got);
     if (st == (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) { *count = (USHORT)(got / 2); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    if (st) return set_error_ret(tt_ntstatus_to_dos_error(st), FALSE);
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     if (!groups) return set_error_ret(ERROR_NOACCESS, FALSE);
     *count = (USHORT)(got / 2);
     memcpy(groups, g, got);
@@ -4001,7 +4001,7 @@ static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_
     (void)flags;
     if (!n || !r) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     pid_t pid = 0;
-    if (DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return set_error_ret(e, FALSE);
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (pid) return TRUE;   /* remote advisory hint: never madvise caller's own address space */
     for (ULONG_PTR i = 0; r && i < n; i++) {
         uintptr_t a = (uintptr_t)r[i].VirtualAddress & ~(uintptr_t)4095;
@@ -4123,7 +4123,7 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
     if (size < sizeof(entry)) { tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */); return FALSE; }
     if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */); return FALSE; }
     pid_t pid = 0;
-    if (DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return set_error_ret(e, FALSE);
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (pid) {
         typedef NTSTATUS (WINAPI *qvm_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
         static void *qvm_slot_;

@@ -506,12 +506,8 @@ bool pkey_store_file(const std::string &path, EVP_PKEY *k, DWORD flags)
     if (!ok) return false;
     size_t slash = path.rfind('/');
     if (slash != std::string::npos) mkdir(path.substr(0, slash).c_str(), 0700);
-    std::string tmp = path + ".tmp";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
-    ok = write(fd, &flags, 4) == 4 && write(fd, sealed.data(), sealed.size()) == (ssize_t)sealed.size();
-    close(fd);
-    return ok && !rename(tmp.c_str(), path.c_str());
+    sealed.insert(sealed.begin(), (const BYTE *)&flags, (const BYTE *)&flags + 4);
+    return tt_write_file_atomic(path.c_str(), sealed.data(), sealed.size(), 0600, true);
 }
 EVP_PKEY *pkey_load_file(const std::string &path, DWORD *flags)
 {

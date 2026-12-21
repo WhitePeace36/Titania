@@ -59,7 +59,6 @@ extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
 extern int tt_ktm_tx_state(HANDLE h);
 
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 namespace {
 
 typedef LONG HRESULT;
@@ -3882,7 +3881,7 @@ static WINAPI BOOL tt_GetThreadSelectorEntry(HANDLE thread, DWORD selector, LDT_
     struct { ULONG Selector; LDT_ENTRY_K32 Entry; } tdi = { selector, {} };
     static_assert(sizeof tdi == 12, "THREAD_DESCRIPTOR_INFORMATION");
     if (NTSTATUS st = tt_nt_query_info_thread_internal(thread, 6 /* ThreadDescriptorTableEntry */, &tdi, sizeof tdi, nullptr)) {
-        tt_set_last_error(tt_ntstatus_to_dos_error(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
@@ -3899,7 +3898,7 @@ static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector,
     static_assert(sizeof tdi == 12, "THREAD_DESCRIPTOR_INFORMATION");
     typedef LONG (WINAPI *get_t)(HANDLE, void *, ULONG, ULONG *);
     LONG st = ((get_t)tt_builtin_lookup("ntdll", "RtlWow64GetThreadSelectorEntry"))(thread, &tdi, sizeof tdi, nullptr);
-    if (st) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
     return TRUE;
 }
@@ -3910,7 +3909,7 @@ static WINAPI BOOL tt_SetSearchPathMode(DWORD flags)
     auto fn = (set_t)tt_builtin_lookup("ntdll", "RtlSetSearchPathMode");
     if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     LONG st = fn(flags);
-    if (st) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 

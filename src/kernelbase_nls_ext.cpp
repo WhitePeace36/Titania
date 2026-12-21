@@ -2629,6 +2629,8 @@ static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey, c
     auto it = g_mui_cache_map.find(klow);
     if (it != g_mui_cache_map.end()) {
         it->second = std::move(val);
+        auto o = std::find(g_mui_cache_order.begin(), g_mui_cache_order.end(), klow);   /* LRU: most recent last */
+        if (o != g_mui_cache_order.end()) std::rotate(o, o + 1, g_mui_cache_order.end());
         return TRUE;
     }
     while (g_mui_cache_map.size() >= MAX_MUI_CACHE_ENTRIES && !g_mui_cache_order.empty()) {
@@ -2680,6 +2682,8 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
             return FALSE;
         }
         val = it->second;
+        auto o = std::find(g_mui_cache_order.begin(), g_mui_cache_order.end(), it->first);
+        if (o != g_mui_cache_order.end()) std::rotate(o, o + 1, g_mui_cache_order.end());
     }
 
     DWORD need = (DWORD)val.size() + 1u;

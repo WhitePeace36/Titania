@@ -3142,12 +3142,11 @@ static WINAPI NTSTATUS tt_RtlQueryHeapInformation(HANDLE h, ULONG cls, void *inf
     return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
 }
 /* HeapQueryInformation: RtlQueryHeapInformation and its status as the last error (bug: it said 2 for every handle) */
-DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T len, SIZE_T *ret)
 {
     NTSTATUS st = tt_RtlQueryHeapInformation(h, (ULONG)cls, info, len, ret);
     if (!st) return TRUE;
-    tt_set_last_error(tt_ntstatus_to_dos_error(st));
+    tt_set_last_nt_error(st);
     return FALSE;
 }
 

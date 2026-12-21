@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wctype.h>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -3570,9 +3571,10 @@ int ic_table_add(std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int ic
     wstr key;
     if (!ic_norm_path(path, key)) return -1;
     tt::ScopedLock l(g_icon_cache_lock);
-    for (auto &e : tbl) {
-        if (e.icon_id == icon_id && e.flags == flags && e.path_lc == key) {
-            e.sys_idx = idx;
+    for (auto it = tbl.begin(); it != tbl.end(); ++it) {
+        if (it->icon_id == icon_id && it->flags == flags && it->path_lc == key) {
+            it->sys_idx = idx;
+            std::rotate(it, it + 1, tbl.end());   /* most recently used last: the oldest goes first */
             return idx;
         }
     }
@@ -3580,14 +3582,17 @@ int ic_table_add(std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int ic
     tbl.push_back({ std::move(key), icon_id, flags, idx });
     return idx;
 }
-int ic_table_lookup(const std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int icon_id, UINT flags)
+int ic_table_lookup(std::vector<IconTableEntry_u32> &tbl, const WCHAR *path, int icon_id, UINT flags)
 {
     wstr key;
     if (!ic_norm_path(path, key)) return -1;
     tt::ScopedLock l(g_icon_cache_lock);
-    for (const auto &e : tbl) {
-        if (e.icon_id == icon_id && e.flags == flags && e.path_lc == key)
-            return e.sys_idx;
+    for (auto it = tbl.begin(); it != tbl.end(); ++it) {
+        if (it->icon_id == icon_id && it->flags == flags && it->path_lc == key) {
+            int idx = it->sys_idx;
+            std::rotate(it, it + 1, tbl.end());
+            return idx;
+        }
     }
     return -1;
 }

@@ -2287,8 +2287,7 @@ static WINAPI BOOL tt_CompareObjectHandles(HANDLE a, HANDLE b)
     cmp_t cmp = (cmp_t)tt_cached_builtin(&slot, "ntdll", "NtCompareObjects");
     NTSTATUS st = cmp ? cmp(a, b) : (NTSTATUS)0xC0000008;
     if (st == 0) return TRUE;
-    extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
-    tt_set_last_error(tt_ntstatus_to_dos_error(st));
+    tt_set_last_nt_error(st);
     return FALSE;
 }
 /* the interrupt time now (QueryInterruptTime reads it at the page's last tick): with the time spent suspended,

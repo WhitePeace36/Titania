@@ -2272,34 +2272,26 @@ bool is_custom_effect(tt::IUnknown *o)
     return ce.get() != nullptr;
 }
 
+/* the custom effects being bounded / drawn on this thread: a fault unwinding past a guard pops it through a
+ * tt_unwind_entry, which therefore points at the thread's stack object, never at a stack frame */
+struct EffectCycleStack { const CustomEffect *nodes[MAX_LIST_DEPTH]; size_t n; };
+static thread_local constinit EffectCycleStack tl_ce_bounds{}, tl_ce_draw{};
+static bool effect_cycle_push(EffectCycleStack *s, const CustomEffect *p)
+{
+    if (s->n >= MAX_LIST_DEPTH) return false;
+    for (size_t i = 0; i < s->n; i++) if (s->nodes[i] == p) return false;
+    s->nodes[s->n++] = p;
+    return true;
+}
 struct EffectCycleGuard {
-    const CustomEffect *node;
-    EffectCycleGuard *prev;
-    EffectCycleGuard **head;
-    bool ok = false;
+    EffectCycleStack *s;
+    bool ok;
     tt_unwind_entry on_unwind;
-    static void unwind_drop(void *p)
-    {
-        EffectCycleGuard *g = (EffectCycleGuard *)p;
-        if (g->ok) { *g->head = g->prev; g->ok = false; }
-    }
-    __attribute__((always_inline)) EffectCycleGuard(EffectCycleGuard **h, const CustomEffect *p)
-        : node(p), prev(*h), head(h), on_unwind(this, unwind_drop)
-    {
-        int depth = 0;
-        for (EffectCycleGuard *c = prev; c; c = c->prev) {
-            if (c->node == p || ++depth >= MAX_LIST_DEPTH) return;
-        }
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdangling-pointer"
-        *head = this;
-#pragma GCC diagnostic pop
-        ok = true;
-    }
-    __attribute__((always_inline)) ~EffectCycleGuard() { if (ok) *head = prev; }
+    __attribute__((always_inline)) EffectCycleGuard(EffectCycleStack *s_, const CustomEffect *p)
+        : s(s_), ok(effect_cycle_push(s_, p)),
+          on_unwind(ok ? s_ : nullptr, [](void *v) { EffectCycleStack *st = (EffectCycleStack *)v; if (st && st->n) st->n--; }) {}
+    __attribute__((always_inline)) ~EffectCycleGuard() { if (ok && s->n) s->n--; }
 };
-static __thread EffectCycleGuard *tl_ce_bounds_head = nullptr;
-static __thread EffectCycleGuard *tl_ce_draw_head = nullptr;
 
 static D2D1_RECT_L_ rectf_to_rectl(const D2D1_RECT_F &r)
 {
@@ -2334,7 +2326,7 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
     tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
     if (!ce || !out) return E_INVALIDARG;
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
-    EffectCycleGuard cg(&tl_ce_bounds_head, ce.get());
+    EffectCycleGuard cg(&tl_ce_bounds, ce.get());
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
     {
@@ -2403,7 +2395,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     if (!ce) return E_INVALIDARG;
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
     if (ce->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    EffectCycleGuard cg(&tl_ce_draw_head, ce.get());
+    EffectCycleGuard cg(&tl_ce_draw, ce.get());
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
     {

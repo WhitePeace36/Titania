@@ -708,13 +708,13 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
 /* CryptProtectMemory: RtlEncryptMemory with the same scopes (SAME_PROCESS 0, CROSS_PROCESS 1, SAME_LOGON 2), so either
  * undoes the other and any multiple of 8 bytes works (Win11 26100; bug: an own AES key and 16-byte blocks) */
 LONG tt_rtl_mem_crypt(void *memory, ULONG length, ULONG flags, bool enc);   /* crypto.cpp */
-DWORD tt_ntstatus_to_dos_error(LONG s);                                      /* kernel32.cpp */
 namespace {
 BOOL protect_memory(void *p, DWORD n, DWORD flags, bool enc)
 {
     if (flags > 2) return fail(ERROR_INVALID_PARAMETER);   /* RTL_ENCRYPT_OPTION_FOR_SYSTEM (4) is not CryptProtectMemory's */
     LONG st = tt_rtl_mem_crypt(p, n, flags, enc);
-    return st ? fail(tt_ntstatus_to_dos_error(st)) : TRUE;
+    if (st) tt_set_last_nt_error(st);
+    return !st;
 }
 }
 static WINAPI BOOL tt_CryptProtectMemory(void *p, DWORD n, DWORD flags) { return protect_memory(p, n, flags, true); }

@@ -313,12 +313,12 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
 
     NTSTATUS pst = 0;
     if (!sd || !probe_sd_read(sd, &pst)) {
-        tt_set_last_error(sd ? ntstatus_to_win32_sec(pst) : ERR_INVALID_PARAMETER_);
+        if (sd) tt_set_last_nt_error(pst); else tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (self_sid) {
         if (!probe_sid_read(self_sid, &pst)) {
-            tt_set_last_error(ntstatus_to_win32_sec(pst));
+            tt_set_last_nt_error(pst);
             return FALSE;
         }
         if (!sid_valid(self_sid)) {
@@ -397,7 +397,7 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
     if (self_sid) {
         NTSTATUS pst = 0;
         if (!probe_sid_read(self_sid, &pst)) {
-            tt_set_last_error(ntstatus_to_win32_sec(pst));
+            tt_set_last_nt_error(pst);
             return FALSE;
         }
         if (!sid_valid(self_sid)) {
@@ -419,7 +419,7 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
     NTSTATUS_S st = nt_access_check_result_list(sd, self_sid, tok_h, desired, list, nlist, mapping,
                                                 priv_buf, priv_len, granted_list, nt_st);
     if (st != 0) {
-        tt_set_last_error(ntstatus_to_win32_sec((NTSTATUS)st));
+        tt_set_last_nt_error((NTSTATUS)st);
         return FALSE;
     }
     for (DWORD i = 0; i < nlist; i++)
@@ -704,7 +704,7 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclA(const char *obj_type, ACL_ *p_acl)
     if (p_acl) {
         NTSTATUS pst = 0;
         if (!probe_acl_read(p_acl, &pst)) {
-            tt_set_last_error(ntstatus_to_win32_sec(pst));
+            tt_set_last_nt_error(pst);
             return FALSE;
         }
         if (!acl_ok(p_acl)) {
@@ -774,7 +774,7 @@ static WINAPI BOOL tt_MakeAbsoluteSD2(SD_ *sd, DWORD *buf_size)
     }
     NTSTATUS st = fn(sd, reinterpret_cast<ULONG *>(buf_size));
     if (st != 0) {
-        tt_set_last_error(ntstatus_to_win32_sec(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     return TRUE;
@@ -844,16 +844,17 @@ static WINAPI BOOL tt_GetStringConditionFromBinary(const BYTE *bin_cond, DWORD b
     return TRUE;
 }
 
-static bool probe_optional_sid(const void *sid, DWORD *err_out)
+/* an optional SID that is there must be readable and valid; false: the last error is set */
+static bool probe_optional_sid(const void *sid)
 {
     if (!sid) return true;
     NTSTATUS pst = 0;
     if (!probe_sid_read(sid, &pst)) {
-        *err_out = ntstatus_to_win32_sec(pst);
+        tt_set_last_nt_error(pst);
         return false;
     }
     if (!sid_valid(sid)) {
-        *err_out = ERR_INVALID_SID_;
+        tt_set_last_error(ERR_INVALID_SID_);
         return false;
     }
     return true;
@@ -863,14 +864,10 @@ static WINAPI BOOL tt_ConvertSDToStringSDDomainW(const void *dom_sid, const void
                                                  const SD_ *sd, DWORD rev, DWORD sec_info,
                                                  WCHAR **str_sd, ULONG *str_len)
 {
-    DWORD err = 0;
-    if (!probe_optional_sid(dom_sid, &err) || !probe_optional_sid(root_sid, &err)) {
-        tt_set_last_error(err);
-        return FALSE;
-    }
+    if (!probe_optional_sid(dom_sid) || !probe_optional_sid(root_sid)) return FALSE;
     NTSTATUS pst = 0;
     if (!sd || !probe_sd_read(sd, &pst)) {
-        tt_set_last_error(sd ? ntstatus_to_win32_sec(pst) : ERR_INVALID_PARAMETER_);
+        if (sd) tt_set_last_nt_error(pst); else tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (!str_sd || !tt_mem_writable(str_sd, sizeof(*str_sd)) ||
@@ -891,14 +888,10 @@ static WINAPI BOOL tt_ConvertSDToStringSDRootDomainA(const void *root_sid, const
                                                      DWORD rev, DWORD sec_info,
                                                      char **str_sd, ULONG *str_len)
 {
-    DWORD err = 0;
-    if (!probe_optional_sid(root_sid, &err)) {
-        tt_set_last_error(err);
-        return FALSE;
-    }
+    if (!probe_optional_sid(root_sid)) return FALSE;
     NTSTATUS pst = 0;
     if (!sd || !probe_sd_read(sd, &pst)) {
-        tt_set_last_error(sd ? ntstatus_to_win32_sec(pst) : ERR_INVALID_PARAMETER_);
+        if (sd) tt_set_last_nt_error(pst); else tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (!str_sd || !tt_mem_writable(str_sd, sizeof(*str_sd)) ||
@@ -918,11 +911,7 @@ static WINAPI BOOL tt_ConvertSDToStringSDRootDomainA(const void *root_sid, const
 static WINAPI BOOL tt_ConvertStringSDToSDRootDomainA(const void *root_sid, const char *str_sd,
                                                      DWORD rev, void **sd_out, ULONG *sd_size)
 {
-    DWORD err = 0;
-    if (!probe_optional_sid(root_sid, &err)) {
-        tt_set_last_error(err);
-        return FALSE;
-    }
+    if (!probe_optional_sid(root_sid)) return FALSE;
     std::string s;
     if (!safe_read_astr(str_sd, MAX_STR_CHARS_, s) ||
         !sd_out || !tt_mem_writable(sd_out, sizeof(*sd_out)) ||

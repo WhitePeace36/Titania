@@ -434,7 +434,11 @@ static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string
 {
     std::u16string key = fold_ascii_lower(user_sid) + u"|" + fold_ascii_lower(pkg_family);
     auto it = g_state_repos.find(key);
-    if (it != g_state_repos.end()) return it->second;
+    if (it != g_state_repos.end()) {
+        auto o = std::find(g_state_repo_order.begin(), g_state_repo_order.end(), key);   /* LRU: most recent last */
+        if (o != g_state_repo_order.end()) std::rotate(o, o + 1, g_state_repo_order.end());
+        return it->second;
+    }
 
     if (g_state_repos.size() >= MAX_STATE_REPOS_KB3) {
         /* Evict oldest idle repo (no live handle referencing it) */

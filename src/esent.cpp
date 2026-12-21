@@ -5216,11 +5216,17 @@ static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCH
     std::string src_u(usrc), dst_u(udst);
     free(usrc); free(udst);
     DatabaseData db;
-    LONG err = load_database_from_disk(src_u, db);
+    /* after the background saves of a detached/attached copy (src or dst), under each path's io_lock in turn */
+    auto src_io = db_io_for(src_u);
+    wait_db_io_idle(src_io);
+    LONG err;
+    { tt::ScopedLock io_lk(src_io->io_lock); err = load_database_from_disk(src_u, db); }
     if (err == JET_errFileNotFound) return JET_errDatabaseNotFound;
     if (err < 0) return err;
     db.unix_path = dst_u;
-    err = save_database_to_disk(db);
+    auto dst_io = db_io_for(dst_u);
+    wait_db_io_idle(dst_io);
+    { tt::ScopedLock io_lk(dst_io->io_lock); err = save_database_to_disk(db); }
     if (err < 0) return err;
     if (pfn) {
         JET_SNPROG_ prog = { sizeof(JET_SNPROG_), 100, 100 };
@@ -5318,6 +5324,9 @@ static WINAPI LONG tt_JetUpgradeDatabaseW(ULONG_PTR sesid, const WCHAR *szFile, 
     std::string upath(uf);
     free(uf);
     DatabaseData db;
+    auto io = db_io_for(upath);
+    wait_db_io_idle(io);   /* a detach's background save lands first */
+    tt::ScopedLock io_lk(io->io_lock);
     LONG err = load_database_from_disk(upath, db);
     if (err < 0) return err;
     db.unix_path = upath;
