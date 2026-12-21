@@ -735,15 +735,12 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     return d;
 }
 
-TT_GUID(IID_TitaniaFontFile, 0x7469746e, 0x6466, 0x696c, 0x65, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
-std::atomic<const void *> font_file_vtable{ nullptr };
-struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
+struct FontFile final : DWriteLiveCom<FontFile, IDWriteFontFile> {
     std::vector<uint8_t> key;
     tt::ComPtr<IDWriteFontFileLoader> loader;   /* null: the local loader */
     std::string unix_path;                       /* local files */
     std::shared_ptr<MemBlob> mem_pin; /* keeps GdiMemLoader entry alive */
-    FontFile() { font_file_vtable.store(*(void *const *)static_cast<IDWriteFontFile *>(this), std::memory_order_relaxed); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFile, &IID_TitaniaFontFile }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFile }); }
     HRESULT WINAPI GetReferenceKey(const void **k, UINT32 *size) override { if (!k || !size) return E_INVALIDARG; *k = key.data(); *size = (UINT32)key.size(); return S_OK; }
     HRESULT WINAPI GetLoader(IDWriteFontFileLoader **l) override
     {
@@ -790,11 +787,7 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
 };
 tt::ComPtr<FontFile> as_font_file(IDWriteFontFile *f)
 {
-    void *p = NULL;
-    if (!f || f->QueryInterface(IID_TitaniaFontFile, &p) != S_OK || !p) return {};
-    const void *vt = font_file_vtable.load(std::memory_order_relaxed);
-    if (!vt || *(void *const *)p != vt) { static_cast<tt::IUnknown *>(p)->Release(); return {}; }
-    return tt::ComPtr<FontFile>(static_cast<FontFile *>((IDWriteFontFile *)p));
+    return FontFile::live().acquire(f);
 }
 std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index, HRESULT *out_hr = nullptr)
 {
@@ -875,10 +868,12 @@ VMetrics vertical_metrics(FT_Face f, const DWRITE_FONT_METRICS_ &fm)
 }
 
 /* ---- font faces ---- */
-/* private: answers with the FontFace itself, so the text parts tell our faces from the program's */
-TT_GUID(IID_TitaniaFontFace, 0x7469746e, 0x6466, 0x6163, 0x65, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
-std::atomic<const void *> font_face_vtable{ nullptr };
 struct FontFace;
+DWriteLiveSet<FontFace, IDWriteFontFace> &font_face_live()
+{
+    static auto *s = new DWriteLiveSet<FontFace, IDWriteFontFace>();
+    return *s;
+}
 pthread_rwlock_t font_face_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct FaceCacheKey {
     FaceData *data;
@@ -911,26 +906,30 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     LONG f_refs = 1;
     bool try_addref()
     {
-        LONG cur = __atomic_load_n(&f_refs, __ATOMIC_RELAXED);
+        LONG cur = __atomic_load_n(&f_refs, __ATOMIC_ACQUIRE);
         while (cur > 0) {
-            if (__atomic_compare_exchange_n(&f_refs, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+            if (__atomic_compare_exchange_n(&f_refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
         }
         return false;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&f_refs, 1, __ATOMIC_RELAXED); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&f_refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG n = __atomic_sub_fetch(&f_refs, 1, __ATOMIC_ACQ_REL);
-        if (n == 0) delete this;
+        if (n == 0) {
+            font_face_live().remove(this);
+            delete this;
+        }
         return (ULONG)n;
     }
     FontFace()
     {
         face_ref_.p = this;
-        font_face_vtable.store(*(void *const *)static_cast<IDWriteFontFace *>(this), std::memory_order_relaxed);
+        font_face_live().add(this);
     }
     ~FontFace()
     {
+        font_face_live().remove(this);
         if (cached && data) {
             tt::ScopedWrLock l(font_face_cache_lock);
             auto &m = font_face_cache();
@@ -1055,7 +1054,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             return S_OK;
         }
         return qi(*piid, out, { &IID_IDWriteFontFace, &IID_IDWriteFontFace1, &IID_IDWriteFontFace2, &IID_IDWriteFontFace3,
-            &IID_IDWriteFontFace4, &IID_IDWriteFontFace5, &IID_IDWriteFontFace6, &IID_IDWriteFontFace7, &IID_TitaniaFontFace });
+            &IID_IDWriteFontFace4, &IID_IDWriteFontFace5, &IID_IDWriteFontFace6, &IID_IDWriteFontFace7 });
     }
     int WINAPI GetType() override { return type; }
     HRESULT WINAPI GetFiles(UINT32 *n, IDWriteFontFile **out) override
@@ -1602,11 +1601,7 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
 
 tt::ComPtr<FontFace> as_font_face(IDWriteFontFace *face)
 {
-    void *p = NULL;
-    if (!face || face->QueryInterface(IID_TitaniaFontFace, &p) != S_OK || !p) return {};
-    const void *vt = font_face_vtable.load(std::memory_order_relaxed);
-    if (!vt || *(void *const *)p != vt) { static_cast<tt::IUnknown *>(p)->Release(); return {}; }
-    return tt::ComPtr<FontFace>(static_cast<FontFace *>((IDWriteFontFace *)p));
+    return font_face_live().acquire(face);
 }
 BOOL WINAPI FontFace::Equals(IDWriteFontFace *other)
 {
@@ -1717,20 +1712,17 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
 }
 
 /* ---- collections, families, fonts ---- */
-TT_GUID(IID_TitaniaFont, 0x7469746e, 0x6466, 0x6f6e, 0x74, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
-std::atomic<const void *> font_vtable{ nullptr };
 struct Collection;
 struct Factory;
 void factory_detach_sys_coll(Factory *f, Collection *c);
 void factory_release(Factory *f);
-struct Font final : tt::Com<Font, IDWriteFont3> {
+struct Font final : DWriteLiveCom<Font, IDWriteFont3> {
     tt::ComPtr<IDWriteFontCollection> coll;
     tt::ComPtr<IDWriteFontFamily> fam;
     const CollectionData *data; int fi; int sims;
     std::shared_ptr<FaceData> held;   /* a custom-loaded file's face, from its first use (custom_face_lock) */
-    Font() { font_vtable.store(*(void *const *)static_cast<IDWriteFont *>(this), std::memory_order_relaxed); }
     const FontEntry &e() const { return data->fonts[fi]; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFont, &IID_IDWriteFont1, &IID_IDWriteFont2, &IID_TitaniaFont }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFont, &IID_IDWriteFont1, &IID_IDWriteFont2 }); }
     HRESULT WINAPI GetFontFamily(IDWriteFontFamily **family) override;
     int WINAPI GetWeight() override
     {
@@ -1899,11 +1891,7 @@ struct Font final : tt::Com<Font, IDWriteFont3> {
 };
 tt::ComPtr<Font> as_font(IDWriteFont *f)
 {
-    void *p = NULL;
-    if (!f || f->QueryInterface(IID_TitaniaFont, &p) != S_OK || !p) return {};
-    const void *vt = font_vtable.load(std::memory_order_relaxed);
-    if (!vt || *(void *const *)p != vt) { static_cast<tt::IUnknown *>(p)->Release(); return {}; }
-    return tt::ComPtr<Font>(static_cast<Font *>((IDWriteFont *)p));
+    return Font::live().acquire(f);
 }
 BOOL WINAPI Font::Equals(IDWriteFont *other)
 {

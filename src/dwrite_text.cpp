@@ -53,8 +53,6 @@ TT_GUID(IID_IDWriteTextAnalyzer1, 0x80dad800, 0xe21f, 0x4e83, 0x96, 0xce, 0xbf, 
 TT_GUID(IID_IDWriteTextAnalyzer2, 0x553a9ff3, 0x5693, 0x4df7, 0xb5, 0x2b, 0x74, 0x80, 0x6f, 0x7f, 0x2e, 0xb9);
 TT_GUID(IID_IDWriteNumberSubstitution, 0x14885cc9, 0xbab0, 0x4f90, 0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d);
 TT_GUID(IID_IDWriteTypography, 0x55f1112b, 0x1dc2, 0x4b3c, 0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6);
-/* private: our number substitution objects answer it with themselves */
-TT_GUID(IID_TitaniaNumberSubst, 0x7469746e, 0x6e73, 0x7562, 0x73, 0x74, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
 
 namespace {
 
@@ -218,11 +216,9 @@ void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, std::vector<U
 
 /* ================================================================== number substitution */
 
-std::atomic<const void *> number_subst_vtable{ nullptr };
-struct NumberSubst final : tt::Com<NumberSubst, IDWriteNumberSubstitution> {
+struct NumberSubst final : DWriteLiveCom<NumberSubst, IDWriteNumberSubstitution> {
     int method = 0; std::string locale; BOOL ignore = FALSE;
-    NumberSubst() { number_subst_vtable.store(*(void *const *)static_cast<IDWriteNumberSubstitution *>(this), std::memory_order_relaxed); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteNumberSubstitution, &IID_TitaniaNumberSubst }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteNumberSubstitution }); }
     /* the locale's native zero for this method (0: none) and whether it applies only in runs of its script */
     char16_t zero(bool *contextual) const
     {
@@ -246,11 +242,7 @@ struct NumberSubst final : tt::Com<NumberSubst, IDWriteNumberSubstitution> {
 };
 tt::ComPtr<NumberSubst> our_subst(IDWriteNumberSubstitution *s)
 {
-    void *p = NULL;
-    if (!s || s->QueryInterface(IID_TitaniaNumberSubst, &p) != S_OK || !p) return {};
-    const void *vt = number_subst_vtable.load(std::memory_order_relaxed);
-    if (!vt || *(void *const *)p != vt) { static_cast<tt::IUnknown *>(p)->Release(); return {}; }
-    return tt::ComPtr<NumberSubst>(static_cast<NumberSubst *>((IDWriteNumberSubstitution *)p));
+    return NumberSubst::live().acquire(s);
 }
 
 /* ================================================================== typography */

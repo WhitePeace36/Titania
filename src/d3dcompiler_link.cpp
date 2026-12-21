@@ -223,10 +223,72 @@ TT_GUID(IID_ID3D11Module_, 0xcac701ee, 0x80fc, 0x4122, 0x82, 0x42, 0x10, 0xb3, 0
 TT_GUID(IID_ID3D11Linker_, 0x59a6cd0e, 0xe10d, 0x4c1f, 0x88, 0xc0, 0x63, 0xab, 0xa1, 0xda, 0xf3, 0x0e);
 TT_GUID(IID_ID3D11LinkingNode_, 0xd80dd70c, 0x8d2f, 0x4751, 0x94, 0xa1, 0x03, 0xc7, 0x9b, 0x35, 0x56, 0xdb);
 TT_GUID(IID_ID3D11FunctionLinkingGraph_, 0x54133220, 0x1ce8, 0x43d3, 0x82, 0x36, 0x98, 0x55, 0xc5, 0xce, 0xec, 0xff);
-/* Private internal IIDs for safely downcasting our own Module / ModuleInstance / LinkingNode objects */
-TT_GUID(IID_TT_ModuleImpl_, 0x7f391b2a, 0x441c, 0x4e79, 0x91, 0x55, 0x3a, 0x0d, 0xc4, 0x92, 0x11, 0x01);
-TT_GUID(IID_TT_ModuleInstanceImpl_, 0x7f391b2a, 0x441c, 0x4e79, 0x91, 0x55, 0x3a, 0x0d, 0xc4, 0x92, 0x11, 0x02);
-TT_GUID(IID_TT_LinkingNodeImpl_, 0x7f391b2a, 0x441c, 0x4e79, 0x91, 0x55, 0x3a, 0x0d, 0xc4, 0x92, 0x11, 0x03);
+
+/* Live-instance registry for d3dcompiler COM classes (no guest QI downcast). */
+template <class Derived, class I> class LiveCom : public I {
+    LONG refs_ = 1;
+    struct LiveMap {
+        pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        std::unordered_map<const void *, Derived *> map;
+    };
+    static LiveMap &live_map() { static auto *m = new LiveMap(); return *m; }
+    void unreg()
+    {
+        tt::ScopedLock l(live_map().lock);
+        auto &m = live_map().map;
+        auto it = m.find(static_cast<const void *>(static_cast<I *>(this)));
+        if (it != m.end() && it->second == static_cast<Derived *>(this)) m.erase(it);
+    }
+public:
+    LiveCom()
+    {
+        tt::ScopedLock l(live_map().lock);
+        live_map().map[static_cast<const void *>(static_cast<I *>(this))] = static_cast<Derived *>(this);
+    }
+    ~LiveCom() { unreg(); }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static tt::ComPtr<Derived> acquire(const void *p)
+    {
+        if (!p) return {};
+        tt::ScopedLock l(live_map().lock);
+        auto &m = live_map().map;
+        auto it = m.find(p);
+        if (it == m.end() || !it->second->try_addref()) return {};
+        return tt::ComPtr<Derived>(it->second);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            unreg();
+            delete static_cast<Derived *>(this);
+        }
+        return (ULONG)r;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        bool match = *piid == IID_IUnknown;
+        for (const GUID *g : iids) match = match || *piid == *g;
+        if (!match) return E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<I *>(this);
+        return S_OK;
+    }
+};
 
 inline uint32_t rd32(const unsigned char *p) { return tt_rd32_le(p); }
 inline void wr32(unsigned char *p, uint32_t v) { tt_wr32_le(p, v); }
@@ -1995,7 +2057,7 @@ struct ModuleData {
     std::vector<parsed_func> lib_funcs;
 };
 
-struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
+struct ModuleInstance final : LiveCom<ModuleInstance, ID3D11ModuleInstance_> {
     std::shared_ptr<ModuleData> mod; /* null if created by FunctionLinkingGraph */
     std::string ns;
     /* FLG-originated module instance */
@@ -2013,15 +2075,7 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_ModuleInstanceImpl_) {
-            AddRef();
-            *out = this;
-            return S_OK;
-        }
-        return qi(*piid, out, { &IID_ID3D11ModuleInstance_ });
+        return qi(iid, out, { &IID_ID3D11ModuleInstance_ });
     }
 
     static bool binding_matches_kind(UINT bind_type, int kind)
@@ -2125,19 +2179,11 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
     { return bind_range_by_name(srv_as_uav_map, 1, 128, 64, name, dst_slot, count); }
 };
 
-struct Module final : tt::Com<Module, ID3D11Module_> {
+struct Module final : LiveCom<Module, ID3D11Module_> {
     std::shared_ptr<ModuleData> data;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_ModuleImpl_) {
-            AddRef();
-            *out = this;
-            return S_OK;
-        }
-        return qi(*piid, out, { &IID_ID3D11Module_ });
+        return qi(iid, out, { &IID_ID3D11Module_ });
     }
     HRESULT WINAPI CreateInstance(const char *ns, ID3D11ModuleInstance_ **out) override
     {
@@ -2486,12 +2532,11 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             return E_INVALIDARG;
         }
 
-        ModuleInstance *mi = nullptr;
-        if (entry_inst->QueryInterface(IID_TT_ModuleInstanceImpl_, (void **)&mi) != S_OK || !mi) {
+        auto mi = ModuleInstance::acquire(entry_inst);
+        if (!mi) {
             if (messages) { const char *e = "error: unrecognized ID3D11ModuleInstance\n"; new_blob(e, strlen(e) + 1, messages); }
             return E_INVALIDARG;
         }
-        struct release_guard { ModuleInstance *p; ~release_guard() { if (p) p->Release(); } } guard{ mi };
 
         bool has_rebinds = !mi->cb_map.empty() || !mi->srv_map.empty() || !mi->samp_map.empty() ||
                            !mi->uav_map.empty() || !mi->srv_as_uav_map.empty();
@@ -2570,7 +2615,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                 new_blob(e, strlen(e) + 1, messages);
             }
             if (hr != S_OK || !has_rebinds) return hr;
-            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), *mi, shader, messages);
+            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), *mi.get(), shader, messages);
             compiled->Release();
             return hr;
         }
@@ -2626,7 +2671,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         if (!has_rebinds) return new_blob(src_bytes, src_len, shader);
 
         /* Rebuild DXBC with patched RDEF and SHDR/SHEX chunks and freshly computed MD5 checksum */
-        return patch_dxbc_bindings(src_bytes, src_len, *mi, shader, messages);
+        return patch_dxbc_bindings(src_bytes, src_len, *mi.get(), shader, messages);
     }
 };
 
@@ -2652,19 +2697,11 @@ struct FlgNodeData {
     ~FlgNodeData() { if (module) module->Release(); }
 };
 
-struct LinkingNode final : tt::Com<LinkingNode, ID3D11LinkingNode_> {
+struct LinkingNode final : LiveCom<LinkingNode, ID3D11LinkingNode_> {
     std::shared_ptr<FlgNodeData> data;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_TT_LinkingNodeImpl_) {
-            AddRef();
-            *out = this;
-            return S_OK;
-        }
-        return qi(*piid, out, { &IID_ID3D11LinkingNode_ });
+        return qi(iid, out, { &IID_ID3D11LinkingNode_ });
     }
 };
 
@@ -2819,8 +2856,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         nd->module = mod;
 
         /* If the module is one of ours with library reflection data, inspect the function signature */
-        Module *m = nullptr;
-        if (mod->QueryInterface(IID_TT_ModuleImpl_, (void **)&m) == S_OK && m) {
+        if (auto m = Module::acquire(mod)) {
             bool is_lib = (m->data && m->data->is_library);
             bool found_fn = false;
             if (is_lib) {
@@ -2851,7 +2887,6 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                     }
                 }
             }
-            m->Release();
             if (is_lib && !found_fn)
                 return fail(E_FAIL, "error: function not found in library module\n");
         }
@@ -2872,16 +2907,10 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                                         ID3D11LinkingNode_ *dst, INT dst_idx, const char *dst_sw) override
     {
         if (!src || !dst) return fail(E_INVALIDARG, "error: NULL linking node\n");
-        LinkingNode *sn = nullptr, *dn = nullptr;
-        if (src->QueryInterface(IID_TT_LinkingNodeImpl_, (void **)&sn) != S_OK || !sn ||
-            dst->QueryInterface(IID_TT_LinkingNodeImpl_, (void **)&dn) != S_OK || !dn) {
-            if (sn) sn->Release();
-            if (dn) dn->Release();
-            return fail(E_INVALIDARG, "error: foreign linking node\n");
-        }
+        auto sn = LinkingNode::acquire(src);
+        auto dn = LinkingNode::acquire(dst);
+        if (!sn || !dn) return fail(E_INVALIDARG, "error: foreign linking node\n");
         auto sdata = sn->data, ddata = dn->data;
-        sn->Release();
-        dn->Release();
 
         if (!sdata || !ddata || sdata->graph_id != id || ddata->graph_id != id)
             return fail(E_INVALIDARG, "error: linking node does not belong to this graph\n");

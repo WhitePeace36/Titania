@@ -1213,7 +1213,18 @@ struct EffectPoolView final : ID3D10EffectPool_ {
     ID3D10Effect_ *WINAPI AsEffect() override;
 };
 
-struct EffectImpl final : tt::Com<EffectImpl, ID3D10Effect_> {
+struct EffectPoolLiveMap {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<const void *, EffectImpl *> map;
+};
+static EffectPoolLiveMap &live_effect_pools()
+{
+    static auto *m = new EffectPoolLiveMap();
+    return *m;
+}
+
+struct EffectImpl final : ID3D10Effect_ {
+    LONG refs_ = 1;
     tt::IUnknown *dev = nullptr;
     EffectImpl *pool_fx = nullptr; /* AddRef'd parent pool effect for child effects */
     bool is_pool = false, is_child = false, is_fx41 = false, optimized = false;
@@ -1239,12 +1250,45 @@ struct EffectImpl final : tt::Com<EffectImpl, ID3D10Effect_> {
     std::vector<std::vector<FxDynAssign>> sampler_dyn;
     std::vector<void *> d3d_sampler_states;
 
+    void unreg_pool()
+    {
+        if (!is_pool) return;
+        tt::ScopedLock l(live_effect_pools().lock);
+        auto &m = live_effect_pools().map;
+        auto it = m.find(static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v)));
+        if (it != m.end() && it->second == this) m.erase(it);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            unreg_pool();
+            delete this;
+        }
+        return (ULONG)r;
+    }
+
     explicit EffectImpl(void *d, bool pool) : dev((tt::IUnknown *)d), is_pool(pool), pool_v(this)
     {
         if (dev) dev->AddRef();
+        if (is_pool) {
+            tt::ScopedLock l(live_effect_pools().lock);
+            live_effect_pools().map[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
+        }
     }
     ~EffectImpl()
     {
+        unreg_pool();
         for (auto &s : shaders) if (s.d3d_shader) ((tt::IUnknown *)s.d3d_shader)->Release();
         for (void *p : d3d_blend_states) if (p) ((tt::IUnknown *)p)->Release();
         for (void *p : d3d_ds_states) if (p) ((tt::IUnknown *)p)->Release();
@@ -3213,6 +3257,16 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     return S_OK;
 }
 
+static tt::ComPtr<EffectImpl> acquire_pool(const void *pool)
+{
+    if (!pool) return {};
+    tt::ScopedLock l(live_effect_pools().lock);
+    auto &m = live_effect_pools().map;
+    auto it = m.find(pool);
+    if (it == m.end() || !it->second->try_addref()) return {};
+    return tt::ComPtr<EffectImpl>(it->second);
+}
+
 } /* namespace d3d10_fx */
 
 static HRESULT create_effect_common(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, bool allow_fx41_blend, void **out)
@@ -3227,13 +3281,13 @@ static HRESULT create_effect_common(void *data, SIZE_T len, UINT fx_flags, void 
     if (!user_readable(dev, sizeof(void *))) return E_NOTIMPL;
     if (pool && !user_readable(pool, sizeof(void *))) return E_INVALIDARG;
     if (!user_readable(data, len)) return E_FAIL;
-    d3d10_fx::EffectImpl *pfx = nullptr;
+    tt::ComPtr<d3d10_fx::EffectImpl> pfx;
     if (pool) {
-        auto *ep = static_cast<d3d10_fx::ID3D10EffectPool_ *>(pool);
-        pfx = static_cast<d3d10_fx::EffectImpl *>(ep->AsEffect());
+        pfx = d3d10_fx::acquire_pool(pool);
+        if (!pfx) return E_INVALIDARG;
     }
     d3d10_fx::EffectImpl *fx = nullptr;
-    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, false, allow_fx41_blend, pfx, &fx);
+    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, false, allow_fx41_blend, pfx.get(), &fx);
     if (hr < 0) return hr;
     *out = static_cast<d3d10_fx::ID3D10Effect_ *>(fx);
     return S_OK;

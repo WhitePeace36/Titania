@@ -104,20 +104,16 @@ struct Choice {
     bool operator==(const Choice &) const = default;
 };
 
-/* private: answers with the FontFallback itself, so AddMappings tells ours from the program's */
-TT_GUID(IID_TitaniaFontFallback, 0x7469746e, 0x6662, 0x6163, 0x6b, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
-std::atomic<const void *> fallback_vtable{ nullptr };
-struct FontFallback final : tt::Com<FontFallback, IDWriteFontFallback1> {
+struct FontFallback final : DWriteLiveCom<FontFallback, IDWriteFontFallback1> {
     const Mappings maps;   /* never changes: no lock */
     tt::ComPtr<tt::IUnknown> owner_factory;
     explicit FontFallback(Mappings m, tt::IUnknown *owner = nullptr) : maps(std::move(m))
     {
         if (owner) { owner->AddRef(); owner_factory = tt::ComPtr<tt::IUnknown>(owner); }
-        fallback_vtable.store(*(void *const *)static_cast<IDWriteFontFallback *>(this), std::memory_order_relaxed);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDWriteFontFallback, &IID_IDWriteFontFallback1, &IID_TitaniaFontFallback });
+        return qi(iid, out, { &IID_IDWriteFontFallback, &IID_IDWriteFontFallback1 });
     }
     HRESULT WINAPI MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
         int weight, int style, int stretch, UINT32 *mapped_len, IDWriteFont **mapped_font, FLOAT *scale) override;
@@ -285,11 +281,9 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     }
     HRESULT WINAPI AddMappings(IDWriteFontFallback *fallback) override
     {
-        void *p = nullptr;
-        if (!fallback || fallback->QueryInterface(IID_TitaniaFontFallback, &p) || !p) return E_INVALIDARG;
-        tt::ComPtr<tt::IUnknown> held(static_cast<tt::IUnknown *>(p));
-        if (*(void *const *)p != fallback_vtable.load(std::memory_order_relaxed)) return E_INVALIDARG;   /* the program's own object */
-        const Mappings &add = static_cast<FontFallback *>((IDWriteFontFallback *)p)->maps;
+        auto fb = FontFallback::live().acquire(fallback);
+        if (!fb) return E_INVALIDARG;
+        const Mappings &add = fb->maps;
         tt::ScopedLock l(lock);
         maps.insert(maps.end(), add.begin(), add.end());
         return S_OK;

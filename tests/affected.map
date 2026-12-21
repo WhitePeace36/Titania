@@ -7444,3 +7444,14 @@ src/p2_launcher_ui_classes.cpp ^siblings_hardening_e1_1436\b
 src/p2_web_script_classes.cpp  ^siblings_hardening_e1_1436\b
 src/kbdlayout.cpp              ^siblings_hardening_e1_1436\b
 tests/test_siblings_hardening_e1_1436.c ^siblings_hardening_e1_1436\b
+src/dcomp.cpp                  ^hostile_qi_a_1436\b
+src/dcomp_effects.inc          ^hostile_qi_a_1436\b
+src/dcomp_xform.inc            ^hostile_qi_a_1436\b
+src/dwrite.h                   ^hostile_qi_a_1436\b
+src/dwrite.cpp                 ^hostile_qi_a_1436\b
+src/dwrite_fallback.cpp        ^hostile_qi_a_1436\b
+src/dwrite_fontset.cpp         ^hostile_qi_a_1436\b
+src/dwrite_text.cpp            ^hostile_qi_a_1436\b
+src/d3d10.cpp                  ^hostile_qi_a_1436\b
+src/d3dcompiler_link.cpp       ^hostile_qi_a_1436\b
+tests/test_hostile_qi_a_1436.c ^hostile_qi_a_1436\b

@@ -40,6 +40,7 @@
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
 #include <vector>
+#include <unordered_map>
 #include <algorithm>
 #include <math.h>
 #include <new>
@@ -99,7 +100,6 @@ TT_GUID(IID_IDCompositionArithmeticCompositeEffect, 0x3b67dfa8, 0xe3dd, 0x4e61, 
 TT_GUID(IID_IDCompositionAffineTransform2DEffect, 0x0b74b9e8, 0xcdd6, 0x492f, 0xbb, 0xbc, 0x5e, 0xd3, 0x21, 0x57, 0x02, 0x6d);
 TT_GUID(IID_IDCompositionSurfaceFactory, 0xe334bc12, 0x3937, 0x4e02, 0x85, 0xeb, 0xfc, 0xf4, 0xeb, 0x30, 0xd2, 0xc8);
 TT_GUID(IID_IDCompositionAnimation, 0xcbfd91d9, 0x51b2, 0x45e4, 0xb3, 0xde, 0xd1, 0x9c, 0xcf, 0xb8, 0x63, 0xc5);
-TT_GUID(IID_tt_dcomp_surface_handle, 0x44435348, 0x1234, 0x4567, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67);
 constexpr int DCOMP_SURFACE_HANDLE_KIND = 0x44435348;   /* "DCSH": TT_OBJ_CUSTOM kind for DCompositionCreateSurfaceHandle */
 constexpr DWORD COMPOSITIONOBJECT_READ_ = 0x0001;
 constexpr DWORD COMPOSITIONOBJECT_WRITE_ = 0x0002;
@@ -109,13 +109,6 @@ struct DcompSurfaceHandleState {
     uint64_t id;
 };
 uint64_t next_surface_handle_id = 1;
-/* ours: which object a pointer the program hands back really is (never answered to anyone else) */
-TT_GUID(IID_tt_dcomp_object, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x01);
-/* ours too: an animation object, an effect group; the Xform behind a transform object */
-TT_GUID(IID_tt_dcomp_effect_group, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x05);
-TT_GUID(IID_tt_dcomp_filter_effect, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x06);
-TT_GUID(IID_tt_dcomp_animation, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x04);
-TT_GUID(IID_tt_dcomp_xform, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x03);
 
 } // namespace
 
@@ -555,7 +548,52 @@ TT_GUID(IID_IDXGISwapChain2, 0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59,
 TT_GUID(IID_IDXGISwapChain3, 0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
 TT_GUID(IID_IDXGISwapChain4, 0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
 TT_GUID(IID_IDXGIFactory1, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87);
-TT_GUID(IID_tt_dcomp_swapchain, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x02);
+/* live-instance registry: validates guest-supplied COM pointers without calling guest QI */
+enum class DCompKind : uint8_t {
+    None = 0, SwapChain, Animation, Xform, EffectGroup, RectClip,
+    Surface, SurfaceFactory, SurfaceHandle, FilterEffect, Visual, Target
+};
+struct DCompLiveEntry {
+    void *obj;
+    LONG *refs;
+    DCompKind kind;
+};
+struct DCompLiveMap {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<const void *, DCompLiveEntry> map;
+};
+DCompLiveMap &dcomp_live()
+{
+    static auto *m = new DCompLiveMap();
+    return *m;
+}
+void dcomp_live_reg(const void *iface, void *obj, LONG *refs, DCompKind kind)
+{
+    tt::ScopedLock l(dcomp_live().lock);
+    dcomp_live().map[iface] = { obj, refs, kind };
+}
+void dcomp_live_unreg(const void *iface, const LONG *refs)
+{
+    tt::ScopedLock l(dcomp_live().lock);
+    auto &m = dcomp_live().map;
+    auto it = m.find(iface);
+    if (it != m.end() && it->second.refs == refs) m.erase(it);
+}
+template <class T> T *dcomp_live_ref(const void *iface, DCompKind kind)
+{
+    if (!iface) return NULL;
+    tt::ScopedLock l(dcomp_live().lock);
+    auto &m = dcomp_live().map;
+    auto it = m.find(iface);
+    if (it == m.end() || it->second.kind != kind) return NULL;
+    LONG *rp = it->second.refs;
+    LONG cur = __atomic_load_n(rp, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(rp, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return static_cast<T *>(it->second.obj);
+    }
+    return NULL;
+}
 constexpr HRESULT DXGI_ERROR_INVALID_CALL_ = (HRESULT)0x887A0001;
 constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
 constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
@@ -612,11 +650,14 @@ struct SwapChain final : IDXGISwapChain4_ {
     };
     struct Priv { GUID g; std::vector<uint8_t> data; PrivBox *u; };
     std::vector<Priv> priv;
+    SwapChain() { dcomp_live_reg(static_cast<IDXGISwapChain4_ *>(this), this, &refs, DCompKind::SwapChain); }
+    ~SwapChain() { dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs);
             for (Priv &p : priv) if (p.u) p.u->unpin();
             if (d12) d12_free(d12);
             rel(back); rel(front); rel(output); rel(factory); rel(dev);
@@ -631,7 +672,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = NULL; return E_POINTER; }
         if (*piid == IID_IUnknown || *piid == IID_IDXGIObject || *piid == IID_IDXGIDeviceSubObject || *piid == IID_IDXGISwapChain || *piid == IID_IDXGISwapChain1
-            || *piid == IID_IDXGISwapChain2 || *piid == IID_IDXGISwapChain3 || *piid == IID_IDXGISwapChain4 || *piid == IID_tt_dcomp_swapchain) {
+            || *piid == IID_IDXGISwapChain2 || *piid == IID_IDXGISwapChain3 || *piid == IID_IDXGISwapChain4) {
             AddRef(); *out = static_cast<IDXGISwapChain4_ *>(this); return S_OK;
         }
         *out = NULL;
@@ -916,13 +957,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         return S_OK;   /* not used: composed as SDR */
     }
 };
-SwapChain *as_swapchain(tt::IUnknown *p)
-{
-    void *o = NULL;
-    if (!p || p->QueryInterface(IID_tt_dcomp_swapchain, &o) < 0 || !o) return NULL;
-    ((tt::IUnknown *)o)->Release();
-    return static_cast<SwapChain *>((IDXGISwapChain4_ *)o);
-}
+SwapChain *as_swapchain_ref(tt::IUnknown *p) { return dcomp_live_ref<SwapChain>(p, DCompKind::SwapChain); }
 /* ------------------------------------------------------------------ D3D12 (see D12) */
 TT_GUID(IID_ID3D12CommandQueue, 0x0ec870a6, 0x5d7e, 0x4c22, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed);
 TT_GUID(IID_ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7);
@@ -1188,15 +1223,26 @@ void core_release(Core *c)
 }
 
 /* ------------------------------------------------------------------ objects of a device */
-template <class I> struct Obj : I {
+template <class I, DCompKind K> struct Obj : I {
     LONG refs = 1;
     Core *core;
-    explicit Obj(Core *c) : core(c) { __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); }
+    explicit Obj(Core *c) : core(c)
+    {
+        __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+        if constexpr (K != DCompKind::None)
+            dcomp_live_reg(static_cast<I *>(this), static_cast<I *>(this), &refs, K);
+    }
+    ~Obj() { dcomp_live_unreg(static_cast<I *>(this), &refs); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { Core *c = core; destroy(); if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c); }
+        if (!r) {
+            dcomp_live_unreg(static_cast<I *>(this), &refs);
+            Core *c = core;
+            destroy();
+            if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
+        }
         return (ULONG)r;
     }
     virtual void destroy() = 0;   /* after the interface's methods: not part of the COM vtable the program sees */
@@ -1216,7 +1262,7 @@ template <class I> struct Obj : I {
         if (!out) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
-        bool m = gid == IID_IUnknown || gid == IID_tt_dcomp_object;
+        bool m = gid == IID_IUnknown;
         for (const GUID *g : iids) m = m || gid == *g;
         if (!m) { *out = NULL; return E_NOINTERFACE; }
         AddRef();
@@ -1227,7 +1273,7 @@ template <class I> struct Obj : I {
 
 #include "dcomp_xform.inc"
 
-struct RectClip final : Obj<IDCompRectClip> {
+struct RectClip final : Obj<IDCompRectClip, DCompKind::RectClip> {
     Val v[12] = { { -8388608.0f }, { -8388608.0f }, { 8388608.0f }, { 8388608.0f } };   /* l t r b (unset: unbounded), then the corners' radii x y: tl tr bl br */
     using Obj::Obj;
     void destroy() override { delete this; }
@@ -1239,7 +1285,7 @@ struct RectClip final : Obj<IDCompRectClip> {
 #undef TT_CLIPPROP
 };
 
-struct Surface final : Obj<IDCompVirtualSurface> {
+struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     void *d3d = NULL, *tex = NULL;   /* referenced: the ID3D11Device that draws it (the device's or its factory's), an ID3D11Texture2D there */
     UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false;
@@ -1336,7 +1382,7 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     return S_OK;
 }
 /* IDCompositionSurfaceFactory: surfaces of the same composition device drawn with another D3D11 device */
-struct SurfaceFactory final : Obj<IDCompSurfaceFactory> {
+struct SurfaceFactory final : Obj<IDCompSurfaceFactory, DCompKind::SurfaceFactory> {
     void *d3d;   /* referenced */
     SurfaceFactory(Core *c, void *d) : Obj(c), d3d(d) {}
     void destroy() override { rel(d3d); delete this; }
@@ -1367,7 +1413,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     return S_OK;
 }
 
-struct SurfaceHandleContent final : Obj<tt::IUnknown> {
+struct SurfaceHandleContent final : Obj<tt::IUnknown, DCompKind::SurfaceHandle> {
     tt_object *obj = NULL;
     SurfaceHandleContent(Core *c, tt_object *o) : Obj(c), obj(o) {}
     void destroy() override
@@ -1379,27 +1425,33 @@ struct SurfaceHandleContent final : Obj<tt::IUnknown> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return answer(iid, out, { &IID_tt_dcomp_surface_handle });
+        return answer(iid, out, {});
     }
 };
 
-/* one of ours (of any device), as the program hands it back, with an owned COM ref; NULL: not ours */
-template <class T> T *ours_ref(tt::IUnknown *p)
+/* typed live-object lookups returning an owned COM ref (NULL: not ours, wrong subclass, or another device) */
+RectClip *as_rect_clip_ref(tt::IUnknown *p, Core *owner)
 {
-    void *o = NULL;
-    if (!dcomp_vtable_ok(p) || p->QueryInterface(IID_tt_dcomp_object, &o) < 0 || !o) return NULL;
-    return static_cast<T *>(static_cast<tt::IUnknown *>(o));   /* caller owns the QI ref */
+    RectClip *rc = static_cast<RectClip *>(dcomp_live_ref<IDCompRectClip>(p, DCompKind::RectClip));
+    if (rc && rc->core != owner) { rc->Release(); return NULL; }
+    return rc;
 }
-template <class T> T *ours(tt::IUnknown *p)
+Surface *as_surface_ref(tt::IUnknown *p, Core *owner)
 {
-    T *r = ours_ref<T>(p);
-    if (r) r->Release();
-    return r;
+    Surface *s = static_cast<Surface *>(dcomp_live_ref<IDCompVirtualSurface>(p, DCompKind::Surface));
+    if (s && s->core != owner) { s->Release(); return NULL; }
+    return s;
+}
+SurfaceHandleContent *as_surface_handle_ref(tt::IUnknown *p, Core *owner)
+{
+    SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(dcomp_live_ref<tt::IUnknown>(p, DCompKind::SurfaceHandle));
+    if (hc && hc->core != owner) { hc->Release(); return NULL; }
+    return hc;
 }
 
 #include "dcomp_effects.inc"
 
-struct Visual final : Obj<IDCompVisual> {
+struct Visual final : Obj<IDCompVisual, DCompKind::Visual> {
     Val ox, oy, opacity = { 1 };
     M3x2 m = { 1, 0, 0, 1, 0, 0 };
     Xform *xf = NULL;             /* the transform object instead of m; referenced */
@@ -1509,7 +1561,7 @@ struct Visual final : Obj<IDCompVisual> {
     }
     HRESULT WINAPI SetVisible(BOOL v) override { Lock l; touch(); visible = v != FALSE; return S_OK; }
 };
-Visual *as_visual_ref(IDCompVisual *v) { return v ? static_cast<Visual *>(ours_ref<IDCompVisual>(v)) : NULL; }
+Visual *as_visual_ref(IDCompVisual *v) { return static_cast<Visual *>(dcomp_live_ref<IDCompVisual>(v, DCompKind::Visual)); }
 
 /* What a target shows: its tree as the last Commit found it, since a present composes at any time and must not
  * show changes the program has not committed. Flat, parents before their children. */
@@ -1546,7 +1598,7 @@ struct Scene {
     ~Scene() { for (Node &n : nodes) if (n.content) n.content->Release(); }
     bool shows(void *content) const { for (const Node &n : nodes) if (n.content == content) return true; return false; }
 };
-struct Target final : Obj<IDCompTarget> {
+struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     HWND hwnd = NULL; bool topmost = false;
     Visual *root = NULL;
     void *chain = NULL, *chain_dev = NULL;   /* our swapchain on hwnd, and the D3D11 device it was made with */
@@ -1665,12 +1717,8 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 {
     RectClip *rc = NULL;
     if (c) {
-        if (!dcomp_vtable_ok(c)) return E_INVALIDARG;
-        void *x = NULL;
-        if (c->QueryInterface(IID_IDCompositionRectangleClip, &x) < 0 || !x) return E_INVALIDARG;
-        ((tt::IUnknown *)x)->Release();
-        rc = static_cast<RectClip *>(ours_ref<IDCompRectClip>(c));
-        if (!rc || rc->core != core) { if (rc) rc->Release(); return E_INVALIDARG; }   /* another device's clip: refused, as on Windows (review 107 R-L5) */
+        rc = as_rect_clip_ref(c, core);
+        if (!rc) return E_INVALIDARG;   /* not ours, wrong subclass, or another device's clip (review 107 R-L5) */
     }
     RectClip *old = NULL;
     { Lock l; touch(); old = clipobj; clipobj = rc; has_clip = false; }
@@ -1679,36 +1727,29 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 }
 HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
+    tt::IUnknown *nc = NULL;
     bool sc = false, sh = false;
     if (c) {
-        if (!dcomp_vtable_ok(c)) return E_INVALIDARG;
-        void *x = NULL;
-        Surface *s = NULL;
-        if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) {
-            ((tt::IUnknown *)x)->Release();
-            s = static_cast<Surface *>(ours<IDCompVirtualSurface>(c));
-            if (!s || s->core != core) return E_INVALIDARG;   /* (R-L5) */
-        } else if (c->QueryInterface(IID_tt_dcomp_surface_handle, &x) >= 0 && x) {
-            SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(x);
-            bool ok = hc->core == core;
-            hc->Release();
-            if (!ok) return E_INVALIDARG;
+        if (Surface *s = as_surface_ref(c, core)) {
+            nc = static_cast<IDCompVirtualSurface *>(s);
+        } else if (SurfaceHandleContent *hc = as_surface_handle_ref(c, core)) {
+            nc = static_cast<tt::IUnknown *>(hc);
             sh = true;
-        } else if (as_swapchain(c)) {
+        } else if (SwapChain *sw = as_swapchain_ref(c)) {
+            nc = static_cast<IDXGISwapChain4_ *>(sw);
             sc = true;
         } else {
             return E_INVALIDARG;   /* a swapchain not made for composition (a window's, or another DXGI's): shown by nobody (review 107 H2) */
         }
-        c->AddRef();
     }
     tt::IUnknown *old = NULL;
     {
         Lock l;
-        if (c == content) {
-            old = c;   /* release our extra ref outside the lock */
+        if (nc == content) {
+            old = nc;   /* release our extra ref outside the lock */
         } else {
             old = content;
-            content = c;
+            content = nc;
             content_sc = sc;
             content_handle = sh;
             touch();
@@ -1921,7 +1962,7 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
         Hom m = n.g;
         UINT w = 0, h = 0;
         if (n.content_sc) {
-            SwapChain *sc = as_swapchain(n.content);
+            SwapChain *sc = static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content));
             if (sc && sc->presents && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
                 tex = sc->front; ref(tex); d = sc->dev; ref(d);
                 opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
@@ -1930,7 +1971,7 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
                 m = then(affine(sc->matrix.m11, 0, 0, sc->matrix.m22, sc->matrix.dx, sc->matrix.dy), n.g);
             }
         } else if (!n.content_handle) {
-            Surface *f = static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content));
+            Surface *f = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content));
             if (f && f->drawing) *busy = true;
             else if (f && f->tex) { tex = f->tex; ref(tex); d = f->d3d; ref(d); opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
         }
@@ -1963,8 +2004,8 @@ void *Target::device() const
     for (size_t i = 0; !d && i < scene.nodes.size(); i++) {
         const Node &n = scene.nodes[i];
         if (!n.content || n.content_handle) continue;
-        if (!n.content_sc) d = static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content))->d3d;
-        else if (SwapChain *sc = as_swapchain(n.content)) d = sc->dev;   /* (D3D12: none) */
+        if (!n.content_sc) d = static_cast<Surface *>(static_cast<IDCompVirtualSurface *>(n.content))->d3d;
+        else d = static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content))->dev;   /* (D3D12: none) */
     }
     ref(d);
     return d;

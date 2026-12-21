@@ -25,10 +25,8 @@ struct FilterBase {
 
 FilterBase *as_filter_effect_ref(tt::IUnknown *o, Core *c)
 {
-    void *x = NULL;
-    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_filter_effect, &x) < 0 || !x) return NULL;
-    FilterBase *f = (FilterBase *)x;
-    if (f->owner != c) { f->self->Release(); return NULL; }
+    FilterBase *f = dcomp_live_ref<FilterBase>(o, DCompKind::FilterEffect);
+    if (f && f->owner != c) { f->self->Release(); return NULL; }
     return f;
 }
 
@@ -53,19 +51,19 @@ bool filter_reaches_locked(const FilterBase *from, const FilterBase *target)
     return false;
 }
 
-template <class I> struct FilterObj : Obj<I>, FilterBase {
+template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
     const GUID *iid;
     FilterObj(Core *c, FilterKind k, const GUID *g, UINT max_in)
-        : Obj<I>(c), FilterBase(static_cast<I *>(this), c, k, max_in), iid(g) {}
+        : Obj<I, DCompKind::None>(c), FilterBase(static_cast<I *>(this), c, k, max_in), iid(g)
+    {
+        dcomp_live_reg(static_cast<I *>(this), static_cast<FilterBase *>(this), &this->refs, DCompKind::FilterEffect);
+    }
     virtual ~FilterObj() {}
     void destroy() override { release_inputs(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        GUID gid;
-        if (!dcomp_read_ref(g, &gid)) { *out = NULL; return E_POINTER; }
-        if (gid == IID_tt_dcomp_filter_effect) { this->AddRef(); *out = static_cast<FilterBase *>(this); return S_OK; }
-        return this->answer(gid, out, { &IID_IDCompositionEffect, &IID_IDCompositionFilterEffect, iid });
+        return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionFilterEffect, iid });
     }
     HRESULT WINAPI SetInput(UINT index, tt::IUnknown *input, UINT flags) override
     {
@@ -73,27 +71,16 @@ template <class I> struct FilterObj : Obj<I>, FilterBase {
         tt::IUnknown *in_ref = NULL;
         FilterBase *in_fe = NULL;
         if (input) {
-            if (!dcomp_vtable_ok(input)) return E_INVALIDARG;
-            in_fe = as_filter_effect_ref(input, owner);
-            if (in_fe) {
+            if ((in_fe = as_filter_effect_ref(input, owner))) {
                 in_ref = in_fe->self;
+            } else if (Surface *s = as_surface_ref(input, owner)) {
+                in_ref = static_cast<IDCompVirtualSurface *>(s);
+            } else if (SurfaceHandleContent *hc = as_surface_handle_ref(input, owner)) {
+                in_ref = static_cast<tt::IUnknown *>(hc);
+            } else if (SwapChain *sw = as_swapchain_ref(input)) {
+                in_ref = static_cast<IDXGISwapChain4_ *>(sw);
             } else {
-                void *x = NULL;
-                if (input->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) {
-                    ((tt::IUnknown *)x)->Release();
-                    Surface *s = static_cast<Surface *>(ours_ref<IDCompVirtualSurface>(input));
-                    if (!s || s->core != owner) { if (s) s->Release(); return E_INVALIDARG; }
-                    in_ref = s;
-                } else if (input->QueryInterface(IID_tt_dcomp_surface_handle, &x) >= 0 && x) {
-                    SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(x);
-                    if (hc->core != owner) { hc->Release(); return E_INVALIDARG; }
-                    in_ref = hc;
-                } else if (as_swapchain(input)) {
-                    input->AddRef();
-                    in_ref = input;
-                } else {
-                    return E_INVALIDARG;
-                }
+                return E_INVALIDARG;
             }
         }
         tt::IUnknown *old = NULL;

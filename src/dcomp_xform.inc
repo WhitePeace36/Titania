@@ -1,11 +1,11 @@
 /* dcomp.cpp's animation, transform and effect group objects. */
 
 /* IDCompositionAnimation: builds a curve; a property that follows it keeps the curve as it was then */
-struct Animation final : Obj<IDCompAnimation> {
+struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     std::shared_ptr<Curve> c = std::make_shared<Curve>();
     using Obj::Obj;
     void destroy() override { delete this; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation, &IID_tt_dcomp_animation }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation }); }
     Curve &edit() { if (c.use_count() > 1) c = std::make_shared<Curve>(*c); return *c; }   /* under the lock */
     HRESULT add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
     {
@@ -31,13 +31,11 @@ HRESULT core_animation(Core *c, void **out)
     *out = static_cast<IDCompAnimation *>(new Animation(c));
     return S_OK;
 }
-/* the curve of an animation object the program hands in (QI outside lock, snapshot under lock); NULL: not ours or empty */
+/* the curve of an animation object the program hands in (snapshot under lock); NULL: not ours or empty */
 std::shared_ptr<const Curve> curve_of(void *animation, Core *c)
 {
-    void *x = NULL;
-    tt::IUnknown *o = (tt::IUnknown *)animation;
-    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_animation, &x) < 0 || !x) return NULL;
-    Animation *a = static_cast<Animation *>((IDCompAnimation *)x);
+    Animation *a = static_cast<Animation *>(dcomp_live_ref<IDCompAnimation>(animation, DCompKind::Animation));
+    if (!a) return NULL;
     std::shared_ptr<const Curve> cv;
     if (a->core == c) {
         Lock l;
@@ -103,24 +101,22 @@ struct Xform {
 /* the transform behind an object the program hands in, with an owned COM ref on self; NULL: not ours or another device's */
 Xform *as_xform_ref(tt::IUnknown *o, Core *c)
 {
-    void *x = NULL;
-    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_xform, &x) < 0 || !x) return NULL;
-    Xform *xf = (Xform *)x;
-    if (xf->owner != c) { xf->self->Release(); return NULL; }
+    Xform *xf = dcomp_live_ref<Xform>(o, DCompKind::Xform);
+    if (xf && xf->owner != c) { xf->self->Release(); return NULL; }
     return xf;
 }
-template <class I> struct XObj : Obj<I>, Xform {
+template <class I> struct XObj : Obj<I, DCompKind::None>, Xform {
     const GUID *iid;
-    XObj(Core *c, XKind k, const GUID *g, bool d = false) : Obj<I>(c), Xform(static_cast<I *>(this), c, k, d), iid(g) {}
+    XObj(Core *c, XKind k, const GUID *g, bool d = false)
+        : Obj<I, DCompKind::None>(c), Xform(static_cast<I *>(this), c, k, d), iid(g)
+    {
+        dcomp_live_reg(static_cast<I *>(this), static_cast<Xform *>(this), &this->refs, DCompKind::Xform);
+    }
     virtual ~XObj() {}
     void destroy() override { for (Xform *x : members) x->self->Release(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID gid;
-        if (!dcomp_read_ref(g, &gid)) { *out = NULL; return E_POINTER; }
-        if (gid == IID_tt_dcomp_xform) { this->AddRef(); *out = static_cast<Xform *>(this); return S_OK; }
-        return this->answer(gid, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
+        return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
     }
 };
 #define TT_XPROP(n, i) HRESULT WINAPI n##A(void *a) override { return follow(p[i], a); } HRESULT WINAPI n(float v) override { return set(p[i], v); }
@@ -184,12 +180,12 @@ struct Matrix3 final : XObj<IDCompMatrixTransform3D> {
 struct Group final : XObj<IDCompTransform> { Group(Core *c, bool d) : XObj(c, X_GROUP, d ? &IID_IDCompositionTransform3D : &IID_IDCompositionTransform, d) {} };
 
 /* IDCompositionEffectGroup: an opacity and a 3D transform for a visual's subtree */
-struct EffectGroup final : Obj<IDCompEffectGroup> {
+struct EffectGroup final : Obj<IDCompEffectGroup, DCompKind::EffectGroup> {
     Val opacity = { 1 };
     Xform *xf = NULL;   /* referenced */
     using Obj::Obj;
     void destroy() override { if (xf) xf->self->Release(); delete this; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionEffect, &IID_IDCompositionEffectGroup, &IID_tt_dcomp_effect_group }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionEffect, &IID_IDCompositionEffectGroup }); }
     HRESULT WINAPI SetOpacityA(void *a) override { return follow(opacity, a); }
     HRESULT WINAPI SetOpacity(float v) override { return set(opacity, v); }
     HRESULT WINAPI SetTransform3D(tt::IUnknown *t) override
@@ -211,10 +207,8 @@ HRESULT core_effect_group(Core *c, void **out)
 /* the effect group the program hands in, with an owned COM ref; NULL: not one of this device */
 EffectGroup *as_effect_group_ref(tt::IUnknown *o, Core *c)
 {
-    void *x = NULL;
-    if (!dcomp_vtable_ok(o) || o->QueryInterface(IID_tt_dcomp_effect_group, &x) < 0 || !x) return NULL;
-    EffectGroup *g = static_cast<EffectGroup *>((IDCompEffectGroup *)x);
-    if (g->core != c) { g->Release(); return NULL; }
+    EffectGroup *g = static_cast<EffectGroup *>(dcomp_live_ref<IDCompEffectGroup>(o, DCompKind::EffectGroup));
+    if (g && g->core != c) { g->Release(); return NULL; }
     return g;
 }
 
