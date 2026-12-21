@@ -7290,3 +7290,9 @@ src/opengl.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
 src/vulkan.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
 src/d3dkmt.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
 tests/test_conf_gfx_d3dkmt_gl_1434.c ^test_conf_gfx_d3dkmt_gl_1434\b
+# Wave 1435: Win11 26100 user32:dde, user32:input, and display orientation conformance fixes
+src/dde.cpp                    ^(conf_u32_dde_inp_mon_1435|user32ext|wave_1382_p4_ui_imm_dde)\b
+src/user32_input.cpp           ^(conf_u32_dde_inp_mon_1435|keyboard|rawinput)\b
+src/user32_rawinput.cpp        ^(conf_u32_dde_inp_mon_1435|keyboard|rawinput)\b
+src/user32_display.cpp         ^(conf_u32_dde_inp_mon_1435|display)\b
+tests/test_conf_u32_dde_inp_mon_1435.c ^conf_u32_dde_inp_mon_1435\b

@@ -148,6 +148,20 @@ static int device_monitor(const WCHAR *dev)
     for (int i = 0; i < tt_wl_monitor_count(); i++) if (!wcscmp_ci(tt_wl_monitor(i)->device, dev)) return i;
     return -1;
 }
+#define DM_DISPLAYORIENTATION_ 0x00000080u
+#define EDS_ROTATEDMODE_ 0x00000004u
+
+static DWORD mode_count(int mon)
+{
+    tt_monitor *m = tt_wl_monitor(mon);
+    int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
+    DWORD k = 0;
+    for (size_t i = 0; i < sizeof std_modes / sizeof std_modes[0]; i++) {
+        if (std_modes[i][0] > nw || std_modes[i][1] > nh || (std_modes[i][0] == nw && std_modes[i][1] == nh)) continue;
+        k++;
+    }
+    return k + 1;
+}
 static bool mode_at(int mon, DWORD idx, int *w, int *h)
 {
     tt_monitor *m = tt_wl_monitor(mon);
@@ -163,7 +177,7 @@ static bool mode_at(int mon, DWORD idx, int *w, int *h)
 /* EnumDisplaySettings writes the display part of DEVMODE (up to dmICMMethod) whatever dmSize says and reports
  * that size with dmDriverExtra 0, as Windows does (Wine's monitor tests). Bug: dmSize, dmSpecVersion, dmDriverExtra
  * and the fields in between were left as the caller had them (uninitialised in most callers) */
-static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
+static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32, DWORD orient = 0)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     RECT r = monitor_rect(mon);
@@ -171,12 +185,12 @@ static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
     memset(dm, 0, disp_sz);
     dm->dmSpecVersion = dm->dmDriverVersion = 0x401 /* DM_SPECVERSION */;
     dm->dmSize = (WORD)disp_sz;
-    dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION | 0x00000080u /* DM_DISPLAYORIENTATION */ | 0x00200000u /* DM_DISPLAYFLAGS */;
+    dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION | DM_DISPLAYORIENTATION_ | 0x00200000u /* DM_DISPLAYFLAGS */;
     dm->dmBitsPerPel = (DWORD)bpp; dm->dmPelsWidth = (DWORD)w; dm->dmPelsHeight = (DWORD)h;
     dm->dmDisplayFrequency = (DWORD)((m->refresh_mhz + 500) / 1000);
     if (!dm->dmDisplayFrequency) dm->dmDisplayFrequency = 60;
     dm->dmPosition.x = r.left; dm->dmPosition.y = r.top;
-    dm->dmDisplayOrientation = 0;
+    dm->dmDisplayOrientation = orient;
     memcpy(dm->dmDeviceName, m->device, 64);
 }
 static ULONG display_uniqueness = 1;
@@ -187,7 +201,7 @@ struct disp_shm_mon {
     int32_t reg_w, reg_h, reg_bpp;
     uint32_t fs_tag;
     int32_t fs_pid;
-    uint32_t pad;
+    uint16_t cur_orient, reg_orient;
 };
 struct disp_shm_table {
     uint64_t cookie;
@@ -197,6 +211,7 @@ static disp_shm_table disp_local = {};
 static disp_shm_table *disp_shm = nullptr;
 static int disp_shm_fd = -1;
 static uint32_t disp_my_tag = 0;
+static uint32_t mon_orient[16] = {};
 
 static bool disp_shm_flock(int fd, short type)
 {
@@ -273,8 +288,8 @@ static void disp_sync_mon_locked(int mon)
         if (!tt_proc_alive_tag((pid_t)sm.fs_pid, sm.fs_tag)) {
             /* Fullscreen process exited: Win11 restores display to saved registry mode (or native). */
             sm.fs_pid = 0; sm.fs_tag = 0;
-            if (sm.reg_valid) { sm.cur_w = sm.reg_w; sm.cur_h = sm.reg_h; sm.cur_bpp = sm.reg_bpp == 32 ? 0 : sm.reg_bpp; }
-            else { sm.cur_w = sm.cur_h = sm.cur_bpp = 0; }
+            if (sm.reg_valid) { sm.cur_w = sm.reg_w; sm.cur_h = sm.reg_h; sm.cur_bpp = sm.reg_bpp == 32 ? 0 : sm.reg_bpp; sm.cur_orient = sm.reg_orient; }
+            else { sm.cur_w = sm.cur_h = sm.cur_bpp = 0; sm.cur_orient = 0; }
         }
     }
     tt_monitor *m = tt_wl_monitor(mon);
@@ -282,26 +297,29 @@ static void disp_sync_mon_locked(int mon)
     int ew = (sm.cur_w == nw && sm.cur_h == nh) ? 0 : sm.cur_w;
     int eh = (sm.cur_w == nw && sm.cur_h == nh) ? 0 : sm.cur_h;
     int eb = sm.cur_bpp == 32 ? 0 : sm.cur_bpp;
-    if (m->emu_w != ew || m->emu_h != eh || m->emu_bpp != eb) {
+    uint32_t eo = sm.cur_orient <= 3 ? sm.cur_orient : 0;
+    if (m->emu_w != ew || m->emu_h != eh || m->emu_bpp != eb || mon_orient[mon] != eo) {
         __atomic_store_n(&m->emu_w, ew, __ATOMIC_RELAXED);
         __atomic_store_n(&m->emu_h, eh, __ATOMIC_RELAXED);
         __atomic_store_n(&m->emu_bpp, eb, __ATOMIC_RELAXED);
+        __atomic_store_n(&mon_orient[mon], eo, __ATOMIC_RELAXED);
         __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
     }
 }
 static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags)
 {
-    (void)flags;
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int mon = device_monitor(dev);
     if (mon < 0) return FALSE;
     tt_monitor *m = tt_wl_monitor(mon);
     int w, h, bpp = 32;
+    DWORD orient = 0;
     if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) {
         { disp_shm_guard g; disp_sync_mon_locked(mon); }
         w = monitor_w(m); h = monitor_h(m);
         int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
         if (eb) bpp = eb;
+        if (mon >= 0 && mon < 16) orient = __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED);
     } else if (idx == (DWORD)-2 /* ENUM_REGISTRY_SETTINGS: saved registry mode, else native mode */) {
         int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
         w = nw; h = nh; bpp = 32;
@@ -309,13 +327,26 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
         if (mon >= 0 && mon < 16 && disp_shm->mon[mon].reg_valid) {
             if (disp_shm->mon[mon].reg_w > 0 && disp_shm->mon[mon].reg_h > 0) { w = disp_shm->mon[mon].reg_w; h = disp_shm->mon[mon].reg_h; }
             if (disp_shm->mon[mon].reg_bpp > 0) bpp = disp_shm->mon[mon].reg_bpp;
+            orient = disp_shm->mon[mon].reg_orient <= 3 ? disp_shm->mon[mon].reg_orient : 0;
         }
+    } else if (flags & EDS_ROTATEDMODE_) {
+        DWORD n = mode_count(mon);
+        if (idx >= n * 4u) { tt_set_last_error(18); return FALSE; }
+        orient = idx / n;
+        if (!mode_at(mon, idx % n, &w, &h)) { tt_set_last_error(18); return FALSE; }
+        if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
+    } else {
+        if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
+        if (mon >= 0 && mon < 16) {
+            { disp_shm_guard g; disp_sync_mon_locked(mon); }
+            orient = __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED);
+        }
+        if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     }
-    else if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
     constexpr size_t disp_sz = offsetof(DEVMODEW, dmICMMethod);
     WORD orig_sz = dm->dmSize;
     DEVMODEW tmp = {};
-    fill_devmode(&tmp, mon, w, h, bpp);
+    fill_devmode(&tmp, mon, w, h, bpp, orient);
     if (orig_sz > 0 && orig_sz < disp_sz) {
         tmp.dmSize = orig_sz;
         memcpy(dm, &tmp, orig_sz);
@@ -325,12 +356,12 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_EnumDisplaySettingsExW(dev, idx, dm, 0); }
-static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
+static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags)
 {
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL;
     DEVMODEW d = {}; d.dmSize = sizeof d;
-    BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, 0); free(w);
+    BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, flags); free(w);
     if (!ok) return FALSE;
     constexpr size_t disp_sz = offsetof(DEVMODEA, dmICMMethod);
     WORD orig_sz = dm->dmSize;
@@ -347,7 +378,7 @@ static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
     }
     return TRUE;
 }
-static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD f) { (void)f; return tt_EnumDisplaySettingsA(dev, idx, dm); }
+static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm) { return tt_EnumDisplaySettingsExA(dev, idx, dm, 0); }
 
 /* gdi32 GdiEntry13 (DdQueryDisplaySettingsUniqueness, exported under that name only): a value that changes with every
  * display mode change; WPF's renderer (wpfgfx) calls it unchecked, through GetProcAddress (bug: no export, a call of
@@ -355,12 +386,13 @@ static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm
 static WINAPI ULONG tt_GdiEntry13(void) { return __atomic_load_n(&display_uniqueness, __ATOMIC_RELAXED); }
 TT_EXPORTS("gdi32", gdi_ddraw, TT_X(GdiEntry13))
 
-static void apply_emu_mode(int mon, int w, int hh, int bpp, bool fullscreen = false)
+static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bool fullscreen = false)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     if (w == nw && hh == nh) w = hh = 0;
     if (bpp == 32) bpp = 0;
+    if (orient > 3) orient = 0;
     int eff_w = w ? w : nw, eff_h = hh ? hh : nh, eff_bpp = bpp ? bpp : 32;
     bool changed = false;
     {
@@ -368,20 +400,22 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, bool fullscreen = fa
         disp_sync_mon_locked(mon);
         if (mon >= 0 && mon < 16) {
             disp_shm_mon &sm = disp_shm->mon[mon];
-            sm.cur_w = w; sm.cur_h = hh; sm.cur_bpp = bpp;
+            sm.cur_w = w; sm.cur_h = hh; sm.cur_bpp = bpp; sm.cur_orient = (uint16_t)orient;
             if (fullscreen) { sm.fs_pid = (int32_t)getpid(); sm.fs_tag = disp_my_tag; }
             else { sm.fs_pid = 0; sm.fs_tag = 0; }
         }
-        changed = (m->emu_w != w || m->emu_h != hh || m->emu_bpp != bpp);
+        uint32_t prev_orient = (mon >= 0 && mon < 16) ? __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED) : 0;
+        changed = (m->emu_w != w || m->emu_h != hh || m->emu_bpp != bpp || prev_orient != orient);
         if (changed) {
             __atomic_store_n(&m->emu_w, w, __ATOMIC_RELAXED);
             __atomic_store_n(&m->emu_h, hh, __ATOMIC_RELAXED);
             __atomic_store_n(&m->emu_bpp, bpp, __ATOMIC_RELAXED);
+            if (mon >= 0 && mon < 16) __atomic_store_n(&mon_orient[mon], orient, __ATOMIC_RELAXED);
             __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
         }
     }
     if (!changed) return;
-    TT_TRACE("display mode on %s: %dx%d %d bpp (emulated via viewport)\n", m->name, eff_w, eff_h, eff_bpp);
+    TT_TRACE("display mode on %s: %dx%d %d bpp orient=%u (emulated via viewport)\n", m->name, eff_w, eff_h, eff_bpp, orient);
     std::vector<HWND> tops;
     FOR_WINDOWS(c) if (!c->destroyed && !tt_is_child(c)) tops.push_back(c->hwnd);
     LPARAM dc_lp = (LPARAM)((eff_h << 16) | (eff_w & 0xFFFF));
@@ -402,11 +436,13 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     int w = 0, hh = 0, bpp = 0;
+    DWORD orient = 0;
     if (!dm) {
         disp_shm_guard g;
         disp_sync_mon_locked(mon);
         if (mon >= 0 && mon < 16 && disp_shm->mon[mon].reg_valid) {
             w = disp_shm->mon[mon].reg_w; hh = disp_shm->mon[mon].reg_h; bpp = disp_shm->mon[mon].reg_bpp;
+            orient = disp_shm->mon[mon].reg_orient <= 3 ? disp_shm->mon[mon].reg_orient : 0;
         }
     } else {
         { disp_shm_guard g; disp_sync_mon_locked(mon); }
@@ -440,6 +476,12 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
         } else {
             bpp = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
         }
+        if (dm->dmFields & DM_DISPLAYORIENTATION_) {
+            if (dm->dmDisplayOrientation > 3u) return -2;   /* DISP_CHANGE_BADMODE */
+            orient = dm->dmDisplayOrientation;
+        } else if (mon >= 0 && mon < 16) {
+            orient = __atomic_load_n(&mon_orient[mon], __ATOMIC_RELAXED);
+        }
     }
     if (flags & CDS_TEST_) return 0;
     if ((flags & CDS_UPDATEREGISTRY_) && dm && mon >= 0 && mon < 16) {
@@ -448,8 +490,9 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
         disp_shm->mon[mon].reg_w = w ? w : nw;
         disp_shm->mon[mon].reg_h = hh ? hh : nh;
         disp_shm->mon[mon].reg_bpp = bpp ? bpp : 32;
+        disp_shm->mon[mon].reg_orient = (uint16_t)orient;
     }
-    if (!(flags & CDS_NORESET_)) apply_emu_mode(mon, w, hh, bpp, (flags & CDS_FULLSCREEN_) != 0 && dm != nullptr);
+    if (!(flags & CDS_NORESET_)) apply_emu_mode(mon, w, hh, bpp, orient, (flags & CDS_FULLSCREEN_) != 0 && dm != nullptr);
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
 }
 /* the non-Ex forms reset dmDriverExtra to 0 (the Ex forms leave it; Wine's monitor tests) */
@@ -458,7 +501,7 @@ static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h,
 {
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
     d.dmSize = sizeof d;   /* the ANSI forms accept any dmSize, 0 included */
-    if (dm) { d.dmFields = dm->dmFields; d.dmPelsWidth = dm->dmPelsWidth; d.dmPelsHeight = dm->dmPelsHeight; d.dmBitsPerPel = dm->dmBitsPerPel; d.dmDisplayFrequency = dm->dmDisplayFrequency; }
+    if (dm) { d.dmFields = dm->dmFields; d.dmPelsWidth = dm->dmPelsWidth; d.dmPelsHeight = dm->dmPelsHeight; d.dmBitsPerPel = dm->dmBitsPerPel; d.dmDisplayFrequency = dm->dmDisplayFrequency; d.dmDisplayOrientation = dm->dmDisplayOrientation; }
     LONG r = tt_ChangeDisplaySettingsExW(w, dm ? &d : NULL, h, f, p); free(w); return r;
 }
 static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f) { if (dm) dm->dmDriverExtra = 0; return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL); }
@@ -627,7 +670,9 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         p->tgt.adapterId = dc_luid; p->tgt.id = i;
         p->tgt.modeInfoIdx = virt ? (((2 * i + 1) << 16) | (2 * n + i)) : (2 * i + 1);
         p->tgt.outputTechnology = (UINT)dm.otech;
-        p->tgt.rotation = 1; p->tgt.scaling = 1;   /* identity */
+        { disp_shm_guard g; disp_sync_mon_locked((int)i); }
+        p->tgt.rotation = (i < 16 ? __atomic_load_n(&mon_orient[i], __ATOMIC_RELAXED) : 0u) + 1u;
+        p->tgt.scaling = 1;   /* identity */
         p->tgt.refreshRate = { m->refresh_mhz ? (UINT)m->refresh_mhz : 60000, 1000 };
         p->tgt.scanLineOrdering = 1;
         p->tgt.targetAvailable = TRUE;
@@ -732,7 +777,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
         if (!num_paths) return ERROR_INVALID_PARAMETER;
         if (!num_modes && !(flags & SDC_ALLOW_CHANGES)) return ERROR_INVALID_PARAMETER;
         bool virt = (flags & SDC_VIRTUAL_MODE_AWARE) != 0;
-        struct pending_mode { int mon, w, h, bpp; };
+        struct pending_mode { int mon, w, h, bpp; DWORD orient; };
         std::vector<pending_mode> updates;
         std::vector<uint8_t> seen_tgt(n, 0), seen_src(n, 0);
         UINT active = 0;
@@ -779,7 +824,9 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
                     return ERROR_INVALID_PARAMETER;
                 if (sm.u.source.pixelFormat < 1 || sm.u.source.pixelFormat > 5) return ERROR_INVALID_PARAMETER;
                 int bpp = sm.u.source.pixelFormat == 1 ? 8 : sm.u.source.pixelFormat == 2 ? 16 : sm.u.source.pixelFormat == 3 ? 24 : 32;
-                updates.push_back({ (int)p.src.id, (int)sm.u.source.width, (int)sm.u.source.height, bpp });
+                DWORD rot = (p.tgt.rotation >= 1 && p.tgt.rotation <= 4) ? (p.tgt.rotation - 1u)
+                          : (p.src.id < 16 ? __atomic_load_n(&mon_orient[p.src.id], __ATOMIC_RELAXED) : 0u);
+                updates.push_back({ (int)p.src.id, (int)sm.u.source.width, (int)sm.u.source.height, bpp, rot });
             } else if (!(flags & SDC_ALLOW_CHANGES)) {
                 return ERROR_INVALID_PARAMETER;
             }
@@ -795,7 +842,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
         }
         if (!active) return ERROR_INVALID_PARAMETER;
         if (apply) {
-            for (const auto &u : updates) apply_emu_mode(u.mon, u.w, u.h, u.bpp);
+            for (const auto &u : updates) apply_emu_mode(u.mon, u.w, u.h, u.bpp, u.orient);
         }
         return ERROR_SUCCESS;
     }

@@ -139,7 +139,10 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
         if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
     std::vector<RAWINPUTDEVICE> notify;
     bool joy_notify = false;
+    bool drop_coalesced_mm = false;
+    HWND mm_target = nullptr;
     pthread_mutex_lock(&raw_lock);
+    bool was_mouse_nolegacy = raw_nolegacy(raw_mouse_rt);
     for (const RAWINPUTDEVICE &e : in) {
         if (!(e.dwFlags & RIDEV_REMOVE) && (e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) notify.push_back(e);
         raw_apply_entry(raw_regs, e);
@@ -151,8 +154,38 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_joy_rt[1], raw_route_word(pad), __ATOMIC_RELEASE);
     raw_sync_targeted_locked();
+    drop_coalesced_mm = !was_mouse_nolegacy && mouse.on && (mouse.flags & 0x30) == RIDEV_NOLEGACY;
+    mm_target = mouse.target;
     joy_notify = (joy.on && (joy.flags & RIDEV_DEVNOTIFY)) || (pad.on && (pad.flags & RIDEV_DEVNOTIFY));
     pthread_mutex_unlock(&raw_lock);
+    if (drop_coalesced_mm) {
+        /* Win11: enabling RIDEV_NOLEGACY for mouse discards pending coalescible WM_MOUSEMOVE. */
+        tt_window *tw = mm_target ? tt_window_get(mm_target) : nullptr;
+        tt_thread *th = (tw && tw->thread) ? tw->thread : tt_current();
+        struct tt_msgq *q = th ? __atomic_load_n(&th->msgq, __ATOMIC_ACQUIRE) : nullptr;
+        if (q && q != &dead_queue) {
+            msgq_lock(q);
+            int idx = q->coalesce_mm_idx;
+            if (idx >= 0 && q->head != q->tail && q->ring[idx].message == WM_MOUSEMOVE) {
+                int w = q->head;
+                bool has_mm = false;
+                for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+                    if (r == idx) continue;
+                    if (q->qs[r] & QS_MOUSEMOVE_) has_mm = true;
+                    if (w != r) {
+                        q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
+                        q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
+                        q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
+                    }
+                    w = (w + 1) % QMAX;
+                }
+                q->coalesce_mm_idx = -1;
+                __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+                if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
+            }
+            msgq_unlock(q);
+        }
+    }
     if (joy_notify) raw_joy_listen();
     for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r);
     TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", mouse.on, (unsigned)mouse.flags, kbd.on, (unsigned)kbd.flags);

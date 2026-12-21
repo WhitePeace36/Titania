@@ -225,13 +225,6 @@ static WINAPI BOOL tt_GetKeyboardState(BYTE *s)
         for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
         return TRUE;
     }
-    for (int i = 0; i < 256; i++) {
-        uint64_t aseq = __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE);
-        if (__builtin_expect(__atomic_load_n(&q->sync_key_seq[i], __ATOMIC_ACQUIRE) != aseq, 0)) {
-            q->sync_keys[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
-            __atomic_store_n(&q->sync_key_seq[i], aseq, __ATOMIC_RELEASE);
-        }
-    }
     memcpy(s, q->sync_keys, 256);
     return TRUE;
 }
@@ -292,7 +285,8 @@ static UINT map_vk_ex_w(UINT c, UINT t, HANDLE l)
 {
     HANDLE eff = l ? l : tt_user_thread_hkl();
     UINT r = (t == 3 /* MAPVK_VSC_TO_VK_EX */ && c == 0xE11Du) ? 0x13u /* VK_PAUSE */ :
-             ((t == 3 || t == 1) && c == 0xE046u) ? 0x03u /* VK_CANCEL */ : tt_kbd_map_vk(eff, c, t);
+             ((t == 3 || t == 1) && c == 0xE046u) ? 0x03u /* VK_CANCEL */ :
+             (t == 4 /* MAPVK_VK_TO_VSC_EX */ && c == 0x03u /* VK_CANCEL */) ? 0xE046u : tt_kbd_map_vk(eff, c, t);
     if (!r && t == 2) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* MAPVK_VK_TO_CHAR without a character, as Windows */
     if (__builtin_expect(tt_debug >= 1, 0)) log_map_vk(c, t, eff, r);
     return r;
