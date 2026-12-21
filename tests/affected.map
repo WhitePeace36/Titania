@@ -7223,3 +7223,5 @@ src/setupapi_inf.cpp           ^test_p1p2_misc_1433\b
 tests/test_p1p2_misc_1433.c    ^test_p1p2_misc_1433\b
 src/winrt_classes_ext.cpp      ^test_p2_winrt_1433\b
 tests/test_p2_winrt_1433.c     ^test_p2_winrt_1433\b
+src/ordinals_win26100.cpp      ^test_p3_shell_1433\b
+tests/test_p3_shell_1433.c     ^test_p3_shell_1433\b

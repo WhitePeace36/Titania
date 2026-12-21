@@ -3119,6 +3119,7 @@ run "wave_1429_conf_ldap_print_acc_ddraw (Wave 1429: Win11 26100 Wine conformanc
 run "wave_1430_conf_kernel32 (Wave 1430: Win11 26100 Wine conformance burn-down — kernel32)" "WAVE_1430_CONF_KERNEL32 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1430_conf_kernel32.exe
 run "test_p1p2_misc_1433 (Wave 1433: P1/P2 misc missing exports — fusion PreBindAssembly/Ex, updspapi UpdSpSetDynamicStringW/ExA/ExW + UpdSpStringTableEnum, Win11 26100 oracle invariants)" "TEST_P1P2_MISC_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p1p2_misc_1433.exe
 run "test_p2_winrt_1433 (Wave 1433: 98 P2 WinRT DLL native exports — windows.ui.xaml, windows.devices.radios, windows.perception.stub, windows.storage.applicationdata, appxdeploymentclient)" "TEST_P2_WINRT_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_winrt_1433.exe
+run "test_p3_shell_1433 (Wave 1433: Win11 26100 shell32 ordinal-only closure #76/#160/#177/#187/#197/#206/#211/#212/#643/#646/#648, i386 stdcall arity)" "TEST_P3_SHELL_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p3_shell_1433.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -20,6 +20,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/k32_alloc.h"
+#include <vector>
 
 namespace {
 
@@ -459,6 +460,259 @@ static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int 
     return (LONG)need;
 }
 
+/* Safe PIDL validator for ordinal helpers: walks SHITEMID chain without faulting on bad pointers. */
+static bool s32_valid_pidl(const void *pidl)
+{
+    if (!pidl) return false;
+    const BYTE *p = (const BYTE *)pidl;
+    size_t total = 0;
+    for (;;) {
+        if (!tt_mem_readable(p, 2)) return false;
+        uint16_t cb = 0;
+        memcpy(&cb, p, 2);
+        if (cb == 0) return true;
+        if (cb < 2 || total + cb > 65536u || !tt_mem_readable(p, cb)) return false;
+        p += cb;
+        total += cb;
+    }
+}
+
+/* #76 DragQueryInfo: fills DRAGINFOW from an HDROP (DROPFILES), allocating a double-NUL Unicode file list via SHAlloc. */
+struct point_w { LONG x, y; };
+static_assert(sizeof(point_w) == 8);
+struct draginfo_w {
+    UINT uSize;
+    point_w pt;
+    BOOL fNC;
+    WCHAR *lpFileList;
+    DWORD grfKeyState;
+};
+static_assert(sizeof(draginfo_w) == (TT_64 ? 32 : 24));
+
+static WINAPI BOOL ord_s32_DragQueryInfo(HANDLE hDrop, draginfo_w *pdi)
+{
+    if (!hDrop || !pdi || !tt_mem_writable(pdi, sizeof *pdi)) return FALSE;
+    UINT uSize = 0;
+    memcpy(&uSize, &pdi->uSize, sizeof uSize);
+    if (uSize != sizeof(draginfo_w)) return FALSE;
+    const BYTE *base = (const BYTE *)tt_GlobalLock(hDrop);
+    SIZE_T sz = tt_GlobalSize(hDrop);
+    if (!base || sz < 20) {
+        if (base) tt_GlobalUnlock(hDrop);
+        return FALSE;
+    }
+    DWORD pFiles = 0;
+    LONG x = 0, y = 0;
+    BOOL fNC = FALSE, fWide = FALSE;
+    memcpy(&pFiles, base + 0, 4);
+    memcpy(&x, base + 4, 4);
+    memcpy(&y, base + 8, 4);
+    memcpy(&fNC, base + 12, 4);
+    memcpy(&fWide, base + 16, 4);
+    if (pFiles < 20 || pFiles >= sz) {
+        tt_GlobalUnlock(hDrop);
+        return FALSE;
+    }
+    std::vector<WCHAR> wlist;
+    if (fWide) {
+        SIZE_T o = pFiles;
+        while (o + 1 < sz) {
+            WCHAR c = (WCHAR)(base[o] | (base[o + 1] << 8));
+            o += 2;
+            if (!c) {
+                wlist.push_back(0);
+                if (o + 1 >= sz) break;
+                WCHAR next = (WCHAR)(base[o] | (base[o + 1] << 8));
+                if (!next) break;
+            } else {
+                wlist.push_back(c);
+            }
+        }
+    } else {
+        auto mb2wc = TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
+        SIZE_T o = pFiles;
+        while (o < sz && base[o]) {
+            SIZE_T start = o;
+            while (o < sz && base[o]) o++;
+            int alen = (int)(o - start);
+            if (o < sz) o++;
+            int wlen = mb2wc ? mb2wc(0 /* CP_ACP */, 0, (const char *)(base + start), alen, nullptr, 0) : 0;
+            if (wlen > 0) {
+                size_t pos = wlist.size();
+                wlist.resize(pos + (size_t)wlen);
+                mb2wc(0, 0, (const char *)(base + start), alen, wlist.data() + pos, wlen);
+                wlist.push_back(0);
+            }
+        }
+    }
+    tt_GlobalUnlock(hDrop);
+    if (wlist.empty()) wlist.push_back(0);
+    if (wlist.back() != 0) wlist.push_back(0);
+    wlist.push_back(0); /* double-NUL terminator */
+    size_t bytes = 0;
+    if (!tt::checked_mul(wlist.size(), sizeof(WCHAR), &bytes)) return FALSE;
+    auto sh_alloc = TT_BUILTIN_FN("shell32", SHAlloc, void *, size_t);
+    WCHAR *out = sh_alloc ? (WCHAR *)sh_alloc(bytes) : nullptr;
+    if (!out) return FALSE;
+    memcpy(out, wlist.data(), bytes);
+    pdi->pt = { x, y };
+    pdi->fNC = fNC;
+    pdi->lpFileList = out;
+    pdi->grfKeyState = 0;
+    return TRUE;
+}
+
+/* #160 SHNetConnectionDialog: validates optional remote name and delegates to mpr!WNetConnectionDialog. */
+static WINAPI DWORD ord_s32_SHNetConnectionDialog(HWND hwnd, const WCHAR *pszRemoteName, DWORD dwType)
+{
+    if (pszRemoteName && !tt_safe_cwcsnlen(pszRemoteName, 0x8000, nullptr)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    auto wnet = TT_BUILTIN_FN("mpr", WNetConnectionDialog, DWORD, HWND, DWORD);
+    return wnet ? wnet(hwnd, dwType) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* #177 DAD_SetDragImageFromListView: creates a drag image from the ListView's selected/focused item and activates DAD drag. */
+static WINAPI BOOL ord_s32_DAD_SetDragImageFromListView(HWND hwndLV, point_w ptOffset)
+{
+    auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+    auto send_w = TT_BUILTIN_FN("user32", SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM);
+    auto dad_set = TT_BUILTIN_FN("shell32", DAD_SetDragImage, BOOL, void *, point_w *);
+    auto il_destroy = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *);
+    if (!hwndLV || !is_win || !is_win(hwndLV) || !send_w || !dad_set) return FALSE;
+    int item = (int)send_w(hwndLV, 0x100C /* LVM_GETNEXTITEM */, (WPARAM)-1, 0x0002 /* LVNI_SELECTED */);
+    if (item < 0) item = (int)send_w(hwndLV, 0x100C, (WPARAM)-1, 0x0001 /* LVNI_FOCUSED */);
+    if (item < 0) return FALSE;
+    point_w ptItem = { 0, 0 };
+    void *himl = (void *)send_w(hwndLV, 0x1021 /* LVM_CREATEDRAGIMAGE */, (WPARAM)item, (LPARAM)&ptItem);
+    if (!himl) return FALSE;
+    point_w ptHot = { ptOffset.x - ptItem.x, ptOffset.y - ptItem.y };
+    BOOL ok = dad_set(himl, &ptHot);
+    if (il_destroy) il_destroy(himl);
+    return ok;
+}
+
+/* #187 ILGetPseudoNameW: resolves a MAX_PATH display/pseudo name for pidl1 (+ optional child pidl2). */
+static WINAPI BOOL ord_s32_ILGetPseudoNameW(const void *pidl1, const void *pidl2, WCHAR *pszName, int fType)
+{
+    if (!pszName || !tt_mem_writable(pszName, 260 * sizeof(WCHAR))) return FALSE;
+    pszName[0] = 0;
+    if (!pidl1 && !pidl2) return FALSE;
+    if ((pidl1 && !s32_valid_pidl(pidl1)) || (pidl2 && !s32_valid_pidl(pidl2))) return FALSE;
+    void *combined = nullptr;
+    const void *target = pidl1 ? pidl1 : pidl2;
+    if (pidl1 && pidl2) {
+        auto comb = TT_BUILTIN_FN("shell32", ILCombine, void *, const void *, const void *);
+        if (!comb) return FALSE;
+        combined = comb(pidl1, pidl2);
+        if (!combined) return FALSE;
+        target = combined;
+    }
+    static void *slot_186 = nullptr;
+    auto disp = ::tt::builtin_fn<BOOL (WINAPI *)(void *, const void *, WCHAR *, int)>(slot_186, "shell32", "#186");
+    BOOL ok = disp && disp(nullptr, target, pszName, (fType >= 0 && fType <= 2) ? fType : 0) && pszName[0] != 0;
+    if (combined) {
+        if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(combined);
+    }
+    return ok;
+}
+
+/* #197 SHGlobalDefect: retired internal diagnostic hook (1-arg stdcall no-op on Win10/11). */
+static WINAPI void ord_s32_SHGlobalDefect(DWORD dwHndIfRelevant) { (void)dwHndIfRelevant; }
+
+/* #206 Link_AddExtraDataSection: adds a DATABLOCK_HEADER section to a data block list via shlwapi!SHAddDataBlock. */
+static WINAPI BOOL ord_s32_Link_AddExtraDataSection(void **ppData, const void *pSection)
+{
+    if (!ppData || !tt_mem_writable(ppData, sizeof *ppData)) return FALSE;
+    if (!pSection || !tt_mem_readable(pSection, 8)) return FALSE;
+    DWORD cb = 0;
+    memcpy(&cb, pSection, sizeof cb);
+    if (cb < 8 || cb > 0x7fffff00u || !tt_mem_readable(pSection, cb)) return FALSE;
+    if (*ppData && !tt_mem_readable(*ppData, 4)) return FALSE;
+    auto add = TT_BUILTIN_FN("shlwapi", SHAddDataBlock, BOOL, void **, const void *);
+    return add ? add(ppData, pSection) : FALSE;
+}
+
+/* #211 Printers_GetPidl: returns a PIDL for the Printers folder or a named printer child (caller frees with ILFree). */
+static WINAPI void *ord_s32_Printers_GetPidl(const void *pidlParent, const WCHAR *pszName)
+{
+    size_t nlen = 0;
+    if (pszName && !tt_safe_cwcsnlen(pszName, 4096, &nlen)) return nullptr;
+    if (pidlParent && !s32_valid_pidl(pidlParent)) return nullptr;
+    void *base = nullptr;
+    if (pidlParent) {
+        auto cl = TT_BUILTIN_FN("shell32", ILClone, void *, const void *);
+        base = cl ? cl(pidlParent) : nullptr;
+    } else {
+        auto special = TT_BUILTIN_FN("shell32", SHGetSpecialFolderLocation, HRESULT, HWND, int, void **);
+        if (!special || special(nullptr, 0x04 /* CSIDL_PRINTERS */, &base) < 0) base = nullptr;
+    }
+    if (!base || !pszName || !nlen) return base;
+    /* Build a child SHITEMID carrying the printer name and combine with the parent Printers PIDL. */
+    size_t item_bytes = 4 + (nlen + 1) * sizeof(WCHAR);
+    if (item_bytes > 0xFFF0u) {
+        if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
+        return nullptr;
+    }
+    std::vector<BYTE> child(item_bytes + 2, 0);
+    uint16_t cb = (uint16_t)item_bytes;
+    memcpy(child.data(), &cb, 2);
+    child[2] = 0x32; /* Unicode item marker */
+    memcpy(child.data() + 4, pszName, (nlen + 1) * sizeof(WCHAR));
+    auto comb = TT_BUILTIN_FN("shell32", ILCombine, void *, const void *, const void *);
+    void *full = comb ? comb(base, child.data()) : nullptr;
+    if (auto il_free = TT_BUILTIN_FN("shell32", ILFree, void, void *)) il_free(base);
+    return full;
+}
+
+/* #212 Printers_AddPrinterPropPages: validates PROPSHEETHEADERW and enumerates Printers shell prop-sheet extensions. */
+static WINAPI LONG ord_s32_Printers_AddPrinterPropPages(const void *pPrinter, void *lpsh)
+{
+    if (!lpsh || !tt_mem_readable(lpsh, 4)) return 0;
+    DWORD dwSize = 0;
+    memcpy(&dwSize, lpsh, sizeof dwSize);
+    constexpr DWORD kMinPsh = TT_64 ? 72u : 40u;
+    if (dwSize < kMinPsh || dwSize > 1024u || !tt_mem_writable(lpsh, dwSize)) return 0;
+    if (pPrinter && !tt_mem_readable(pPrinter, 2)) return 0;
+    auto create_psxa = TT_BUILTIN_FN("shell32", SHCreatePropSheetExtArray, HANDLE, HANDLE, const WCHAR *, UINT);
+    auto destroy_psxa = TT_BUILTIN_FN("shell32", SHDestroyPropSheetExtArray, void, HANDLE);
+    if (create_psxa) {
+        HANDLE h = create_psxa((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, (const WCHAR *)u"Printers", 8);
+        if (h && destroy_psxa) destroy_psxa(h);
+    }
+    return 0;
+}
+
+/* #643 SHChangeNotifyReceive: dispatches a received shell change notification through SHChangeNotify. */
+static WINAPI void ord_s32_SHChangeNotifyReceive(LONG lEvent, UINT uFlags, const void *dwItem1, const void *dwItem2)
+{
+    if (auto fn = TT_BUILTIN_FN("shell32", SHChangeNotify, void, LONG, UINT, const void *, const void *))
+        fn(lEvent, uFlags, dwItem1, dwItem2);
+}
+
+/* #646 SHChangeRegistrationReceive: locks and validates a shared change-registration block. */
+static WINAPI BOOL ord_s32_SHChangeRegistrationReceive(HANDLE hChangeRegistration, DWORD dwProcId)
+{
+    if (!hChangeRegistration) return FALSE;
+    auto lock_fn = TT_BUILTIN_FN("shlwapi", SHLockShared, void *, HANDLE, DWORD);
+    auto unlock_fn = TT_BUILTIN_FN("shlwapi", SHUnlockShared, BOOL, void *);
+    void *ptr = lock_fn ? lock_fn(hChangeRegistration, dwProcId) : nullptr;
+    if (!ptr) return FALSE;
+    if (unlock_fn) unlock_fn(ptr);
+    return TRUE;
+}
+
+/* #648 SHWaitOp_Operate: locks and releases a shared shell wait-operation block. */
+static WINAPI void ord_s32_SHWaitOp_Operate(HANDLE hWaitOp, DWORD dwProcId)
+{
+    if (!hWaitOp) return;
+    auto lock_fn = TT_BUILTIN_FN("shlwapi", SHLockShared, void *, HANDLE, DWORD);
+    auto unlock_fn = TT_BUILTIN_FN("shlwapi", SHUnlockShared, BOOL, void *);
+    void *ptr = lock_fn ? lock_fn(hWaitOp, dwProcId) : nullptr;
+    if (ptr && unlock_fn) unlock_fn(ptr);
+}
+
 } /* namespace */
 
 #define ORD_X(n, fn) { "#" #n, (void *)(fn) }
@@ -547,7 +801,7 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(46, ord_s32_PathMatchSpecW), ORD_X(48, ord_s32_PathSetDlgItemPathW), ORD_X(50, ord_s32_PathStripToRootW), ORD_X(52, ord_s32_PathGetArgsW),
     ORD_X(54, ord_s32_LogoffWindowsDialog), ORD_X(55, ord_s32_PathQuoteSpacesW), ORD_X(56, ord_s32_PathUnquoteSpacesW), ORD_X(57, ord_s32_PathGetDriveNumberW),
     ORD_X(58, ord_s32_ParseField), ORD_X(60, ord_hr_1), ORD_X(61, ord_hr_6), ORD_X(65, ord_s32_InvalidateDriveType),
-    ORD_X(69, ord_hr_0), ORD_X(70, ord_s32_SHCreateDefClassObject), ORD_X(76, ord_hr_0), ORD_X(78, ord_s32_OleStrToStrN),
+    ORD_X(69, ord_hr_0), ORD_X(70, ord_s32_SHCreateDefClassObject), ORD_X(76, ord_s32_DragQueryInfo), ORD_X(78, ord_s32_OleStrToStrN),
     ORD_X(79, ord_s32_StrToOleStrN), ORD_X(82, ord_hr_0), ORD_X(84, ord_s32_SHIsBadInterfacePtr), ORD_X(86, ord_s32_SHRegisterDragDrop),
     ORD_X(87, ord_s32_SHRevokeDragDrop), ORD_X(91, ord_s32_SHFindComputer), ORD_X(93, ord_s32_Win32CreateDirectory), ORD_X(94, ord_s32_Win32RemoveDirectory),
     ORD_X(95, ord_s32_SHLogILFromFSIL), ORD_X(97, ord_hr_3), ORD_X(99, ord_hr_2),
@@ -560,13 +814,13 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(130, ord_hr_1), ORD_X(140, ord_hr_2), ORD_X(141, ord_hr_2), ORD_X(142, ord_hr_1),
     ORD_X(143, ord_hr_3), ORD_X(144, ord_hr_2), ORD_X(145, ord_s32_PathFindOnPathW), ORD_X(146, ord_hr_0),
     ORD_X(148, ord_hr_9), ORD_X(151, ord_s32_SHLoadOLE), ORD_X(156, ord_s32_ILGlobalFree), ORD_X(158, ord_s32_PathGetExtension),
-    ORD_X(159, ord_s32_PathIsDirectoryW), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_2), ORD_X(163, ord_s32_StrToOleStr),
-    ORD_X(166, ord_hr_6), ORD_X(172, ord_hr_5), ORD_X(175, ord_s32_SHGetSpecialFolderPathW), ORD_X(177, ord_hr_0),
+    ORD_X(159, ord_s32_PathIsDirectoryW), ORD_X(160, ord_s32_SHNetConnectionDialog), ORD_X(161, ord_hr_2), ORD_X(163, ord_s32_StrToOleStr),
+    ORD_X(166, ord_hr_6), ORD_X(172, ord_hr_5), ORD_X(175, ord_s32_SHGetSpecialFolderPathW), ORD_X(177, ord_s32_DAD_SetDragImageFromListView),
     ORD_X(181, ord_s32_RegisterShellHook), ORD_X(184, ord_hr_5), ORD_X(185, ord_s32_SHHandleDiskFull),
-    ORD_X(187, ord_hr_0), ORD_X(188, ord_hr_1), ORD_X(197, ord_hr_0),
+    ORD_X(187, ord_s32_ILGetPseudoNameW), ORD_X(188, ord_hr_1), ORD_X(197, ord_s32_SHGlobalDefect),
     ORD_X(198, ord_hr_0), ORD_X(200, ord_s32_SHLocalAlloc), ORD_X(201, ord_s32_SHLocalFree), ORD_X(202, ord_s32_SHLocalReAlloc),
-    ORD_X(203, ord_s32_AddCommasW), ORD_X(204, ord_s32_ShortSizeFormatW), ORD_X(206, ord_hr_0), ORD_X(209, ord_s32_Int64ToString),
-    ORD_X(210, ord_s32_LargeIntegerToString), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0), ORD_X(215, ord_hr_3),
+    ORD_X(203, ord_s32_AddCommasW), ORD_X(204, ord_s32_ShortSizeFormatW), ORD_X(206, ord_s32_Link_AddExtraDataSection), ORD_X(209, ord_s32_Int64ToString),
+    ORD_X(210, ord_s32_LargeIntegerToString), ORD_X(211, ord_s32_Printers_GetPidl), ORD_X(212, ord_s32_Printers_AddPrinterPropPages), ORD_X(215, ord_hr_3),
     ORD_X(216, ord_hr_0), ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0),
     ORD_X(220, ord_hr_0), ORD_X(221, ord_hr_0), ORD_X(222, ord_hr_0), ORD_X(223, ord_hr_0),
     ORD_X(224, ord_hr_0), ORD_X(225, ord_hr_0), ORD_X(227, ord_hr_0), ORD_X(230, ord_hr_0),
@@ -578,7 +832,7 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(260, ord_hr_0), ORD_X(261, ord_hr_0), ORD_X(262, ord_hr_0),
     ORD_X(264, ord_hr_0), ORD_X(265, ord_hr_0), ORD_X(266, ord_hr_0), ORD_X(270, ord_hr_0),
     ORD_X(271, ord_hr_0), ORD_X(525, ord_s32_RealDriveTypeFlags), ORD_X(640, ord_s32_NTSHChangeNotifyRegister), ORD_X(641, ord_s32_NTSHChangeNotifyDeregister),
-    ORD_X(643, ord_hr_0), ORD_X(646, ord_hr_0), ORD_X(648, ord_hr_0), ORD_X(650, ord_s32_PathIsSameRootW),
+    ORD_X(643, ord_s32_SHChangeNotifyReceive), ORD_X(646, ord_s32_SHChangeRegistrationReceive), ORD_X(648, ord_s32_SHWaitOp_Operate), ORD_X(650, ord_s32_PathIsSameRootW),
     ORD_X(653, ord_s32_PathProcessCommand), ORD_X(681, ord_hr_0), ORD_X(683, ord_hr_0),
     ORD_X(684, ord_hr_0), ORD_X(690, ord_hr_0), ORD_X(691, ord_hr_0), ORD_X(700, ord_hr_0),
     ORD_X(702, ord_hr_0), ORD_X(703, ord_s32_GUIDFromStringA), ORD_X(707, ord_hr_0), ORD_X(708, ord_hr_0),
