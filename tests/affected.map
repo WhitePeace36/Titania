@@ -7227,3 +7227,8 @@ src/ordinals_win26100.cpp      ^test_p3_shell_1433\b
 src/listview.cpp               ^test_p3_shell_1433\b
 src/shlwapi_stream.cpp         ^test_p3_shell_1433\b
 tests/test_p3_shell_1433.c     ^test_p3_shell_1433\b
+src/cli_text_exe.cpp           ^cli_tools_1433\b
+src/cli_sys_exe.cpp            ^cli_tools_1433\b
+src/cli_wscript_exe.cpp        ^cli_tools_1433\b
+src/builtin_programs.cpp       ^cli_tools_1433\b
+tests/test_cli_tools_1433.c    ^cli_tools_1433\b

@@ -1,0 +1,692 @@
+/*
+ * Builtin Windows Script Host executables: wscript.exe (GUI) and cscript.exe (CUI).
+ * Runs JScript and VBScript files via Titania's IActiveScript engines with full WScript/WSH host object.
+ * COM interfaces are placed in named namespace cli_wsh (never anonymous namespace: GCC IPA devirtualization).
+ */
+#include "cli_internal.h"
+#include "com.h"
+#include "oaidl.h"
+#include "util/oleaut_decl.h"
+#include <atomic>
+#include <new>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+namespace cli_wsh {
+
+using cli::ws;
+using cli::W;
+using cli::ieq;
+using cli::istarts;
+using cli::upper;
+using cli::num;
+using cli::out;
+using cli::err;
+
+CLI_API(ole32, CoInitializeEx, HRESULT, (void *, DWORD))
+CLI_API(ole32, CoUninitialize, void, (void))
+CLI_API(ole32, CoCreateInstance, HRESULT, (const GUID *, IUnknown *, DWORD, const GUID *, void **))
+CLI_API(ole32, CLSIDFromProgID, HRESULT, (const WCHAR *, GUID *))
+CLI_API(oleaut32, VariantChangeType, HRESULT, (VARIANT *, const VARIANT *, USHORT, VARTYPE))
+CLI_API(kernel32, Sleep, void, (DWORD))
+CLI_API(kernel32, ExitProcess, void, (UINT))
+
+static const GUID IID_IDispatch_         = { 0x00020400, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID CLSID_VBScript_        = { 0xB54F3741, 0x5B07, 0x11CF, { 0xA4, 0xB0, 0x00, 0xAA, 0x00, 0x4A, 0x55, 0xE8 } };
+static const GUID CLSID_JScript_         = { 0xF414C260, 0x6AC0, 0x11CF, { 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58 } };
+static const GUID IID_IActiveScript_     = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+static const GUID IID_IActiveScriptSite_ = { 0xDB01A1E3, 0xA42B, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+static const GUID IID_IActiveScriptErr_  = { 0xEAE1BA61, 0xA4ED, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+#if TT_64
+static const GUID IID_IActiveScriptParse_ = { 0xC7EF7658, 0xE1EE, 0x480E, { 0x97, 0xEA, 0xD5, 0x2C, 0xB4, 0xD7, 0x6D, 0x17 } };
+#else
+static const GUID IID_IActiveScriptParse_ = { 0xBB1A2AE2, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+#endif
+
+struct WshActiveScriptSite : IUnknown {
+    virtual HRESULT WINAPI GetLCID(LCID *) = 0;
+    virtual HRESULT WINAPI GetItemInfo(const WCHAR *, DWORD, IUnknown **, ITypeInfo **) = 0;
+    virtual HRESULT WINAPI GetDocVersionString(BSTR *) = 0;
+    virtual HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) = 0;
+    virtual HRESULT WINAPI OnStateChange(LONG) = 0;
+    virtual HRESULT WINAPI OnScriptError(IUnknown *) = 0;
+    virtual HRESULT WINAPI OnEnterScript() = 0;
+    virtual HRESULT WINAPI OnLeaveScript() = 0;
+};
+
+struct WshActiveScript : IUnknown {
+    virtual HRESULT WINAPI SetScriptSite(WshActiveScriptSite *) = 0;
+    virtual HRESULT WINAPI GetScriptSite(const GUID &, void **) = 0;
+    virtual HRESULT WINAPI SetScriptState(LONG) = 0;
+    virtual HRESULT WINAPI GetScriptState(LONG *) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI AddNamedItem(const WCHAR *, DWORD) = 0;
+    virtual HRESULT WINAPI AddTypeLib(const GUID &, DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI GetScriptDispatch(const WCHAR *, IDispatch **) = 0;
+    virtual HRESULT WINAPI GetCurrentScriptThreadID(DWORD *) = 0;
+    virtual HRESULT WINAPI GetScriptThreadID(DWORD, DWORD *) = 0;
+    virtual HRESULT WINAPI GetScriptThreadState(DWORD, LONG *) = 0;
+    virtual HRESULT WINAPI InterruptScriptThread(DWORD, const EXCEPINFO *, DWORD) = 0;
+    virtual HRESULT WINAPI Clone(WshActiveScript **) = 0;
+};
+
+struct WshActiveScriptParse : IUnknown {
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI AddScriptlet(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *,
+                                        const WCHAR *, DWORD_PTR, ULONG, DWORD, BSTR *, EXCEPINFO *) = 0;
+    virtual HRESULT WINAPI ParseScriptText(const WCHAR *, const WCHAR *, IUnknown *, const WCHAR *,
+                                           DWORD_PTR, ULONG, DWORD, VARIANT *, EXCEPINFO *) = 0;
+};
+
+struct WshActiveScriptError : IUnknown {
+    virtual HRESULT WINAPI GetExceptionInfo(EXCEPINFO *) = 0;
+    virtual HRESULT WINAPI GetSourcePosition(DWORD *, ULONG *, LONG *) = 0;
+    virtual HRESULT WINAPI GetSourceLineText(BSTR *) = 0;
+};
+
+static bool var_to_ws(const VARIANT &v, ws &out_s, int depth = 0)
+{
+    if (depth >= 8) return false;
+    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_ws(*v.pvarVal, out_s, depth + 1);
+    if (v.vt == VT_BSTR) { out_s = v.bstrVal ? ws((const char16_t *)v.bstrVal) : ws(); return true; }
+    if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out_s.clear(); return true; }
+    VARIANT tmp = {};
+    if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BSTR) >= 0) {
+        out_s = tmp.bstrVal ? ws((const char16_t *)tmp.bstrVal) : ws();
+        if (tmp.bstrVal) tt_SysFreeString(tmp.bstrVal);
+        return true;
+    }
+    return false;
+}
+
+static bool var_to_i4(const VARIANT &v, LONG &out_v, int depth = 0)
+{
+    if (depth >= 8) return false;
+    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_i4(*v.pvarVal, out_v, depth + 1);
+    if (v.vt == VT_I4) { out_v = v.lVal; return true; }
+    if (v.vt == VT_I2) { out_v = v.iVal; return true; }
+    VARIANT tmp = {};
+    if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_I4) >= 0) {
+        out_v = tmp.lVal;
+        return true;
+    }
+    return false;
+}
+
+static bool var_to_bool(const VARIANT &v, bool &out_b, int depth = 0)
+{
+    if (depth >= 8) return false;
+    if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) return var_to_bool(*v.pvarVal, out_b, depth + 1);
+    if (v.vt == VT_BOOL) { out_b = (v.boolVal != 0); return true; }
+    VARIANT tmp = {};
+    if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BOOL) >= 0) {
+        out_b = (tmp.boolVal != 0);
+        return true;
+    }
+    return false;
+}
+
+/* TextStream for WScript.StdIn / StdOut / StdErr */
+struct WshTextStream : IDispatch {
+    std::atomic<LONG> refs{1};
+    HANDLE h;
+    bool is_in;
+    bool eof = false;
+    WshTextStream(HANDLE handle, bool input) : h(handle), is_in(input) {}
+    virtual ~WshTextStream() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *iid = tt_refiid_ptr(riid);
+        if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+        if (*iid == IID_IUnknown || *iid == IID_IDispatch_) { *ppv = static_cast<IDispatch *>(this); AddRef(); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
+        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        ws n((const char16_t *)names[0]);
+        if (ieq(n, u"Write"))              { ids[0] = 1; return S_OK; }
+        if (ieq(n, u"WriteLine"))          { ids[0] = 2; return S_OK; }
+        if (ieq(n, u"WriteBlankLines"))    { ids[0] = 3; return S_OK; }
+        if (ieq(n, u"ReadLine"))           { ids[0] = 4; return S_OK; }
+        if (ieq(n, u"ReadAll"))            { ids[0] = 5; return S_OK; }
+        if (ieq(n, u"AtEndOfStream"))      { ids[0] = 6; return S_OK; }
+        if (ieq(n, u"Close"))              { ids[0] = 7; return S_OK; }
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
+        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        switch (id) {
+        case 1: case 2: {
+            ws s;
+            if (argc >= 1) var_to_ws(dp->rgvarg[0], s);
+            if (id == 2) s += u"\n";
+            cli::write_to(h, s);
+            if (res) res->vt = VT_EMPTY;
+            return S_OK;
+        }
+        case 3: {
+            LONG n = 1;
+            if (argc >= 1) var_to_i4(dp->rgvarg[0], n);
+            for (LONG i = 0; i < n; i++) cli::write_to(h, u"\n");
+            if (res) res->vt = VT_EMPTY;
+            return S_OK;
+        }
+        case 4: {
+            std::string line;
+            char c = 0; DWORD nr = 0;
+            while (cli::ReadFile_()(h, &c, 1, &nr, nullptr) && nr == 1) {
+                if (c == '\n') break;
+                if (c != '\r') line.push_back(c);
+            }
+            if (nr == 0) eof = true;
+            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(cli::from_u8(line.c_str()))); }
+            return S_OK;
+        }
+        case 5: {
+            std::string all;
+            char buf[1024]; DWORD nr = 0;
+            while (cli::ReadFile_()(h, buf, sizeof buf, &nr, nullptr) && nr > 0) all.append(buf, nr);
+            eof = true;
+            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(cli::from_u8(all.c_str()))); }
+            return S_OK;
+        }
+        case 6:
+            if (res) { res->vt = VT_BOOL; res->boolVal = eof ? (VARIANT_BOOL)-1 : 0; }
+            return S_OK;
+        case 7:
+            if (res) res->vt = VT_EMPTY;
+            return S_OK;
+        default: return DISP_E_MEMBERNOTFOUND;
+        }
+    }
+};
+
+/* WScript.Arguments */
+struct WshArguments : IDispatch {
+    std::atomic<LONG> refs{1};
+    std::vector<ws> items;
+    explicit WshArguments(std::vector<ws> v) : items(std::move(v)) {}
+    virtual ~WshArguments() = default;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *iid = tt_refiid_ptr(riid);
+        if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+        if (*iid == IID_IUnknown || *iid == IID_IDispatch_) { *ppv = static_cast<IDispatch *>(this); AddRef(); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
+        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        ws n((const char16_t *)names[0]);
+        if (ieq(n, u"Item"))   { ids[0] = 0; return S_OK; }
+        if (ieq(n, u"Count"))  { ids[0] = 1; return S_OK; }
+        if (ieq(n, u"length")) { ids[0] = 2; return S_OK; }
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
+        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        if (id == 0) { /* Item(i) / DISPID_VALUE */
+            if (argc < 1) return (HRESULT)0x8002000Eu /* DISP_E_BADPARAMCOUNT */;
+            LONG idx = -1;
+            if (!var_to_i4(dp->rgvarg[0], idx)) return DISP_E_TYPEMISMATCH;
+            if (idx < 0 || (size_t)idx >= items.size()) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */;
+            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(items[(size_t)idx])); }
+            return S_OK;
+        }
+        if (id == 1 || id == 2) { /* Count / length */
+            if (res) { res->vt = VT_I4; res->lVal = (LONG)items.size(); }
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+};
+
+/* WScript / WSH global host object */
+struct WshHostObj : IDispatch {
+    std::atomic<LONG> refs{1};
+    bool is_cscript;
+    bool interactive;
+    LONG timeout_sec;
+    ws full_name, host_path, script_name, script_full;
+    WshArguments *arguments;
+    WshActiveScript *engine = nullptr;
+    bool quitted = false;
+    int quit_code = 0;
+
+    WshHostObj(bool csc, bool inter, LONG tmo, ws fn, ws hp, ws sn, ws sf, std::vector<ws> sargs)
+        : is_cscript(csc), interactive(inter), timeout_sec(tmo),
+          full_name(std::move(fn)), host_path(std::move(hp)),
+          script_name(std::move(sn)), script_full(std::move(sf)),
+          arguments(new WshArguments(std::move(sargs))) {}
+    virtual ~WshHostObj() { if (arguments) arguments->Release(); }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *iid = tt_refiid_ptr(riid);
+        if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+        if (*iid == IID_IUnknown || *iid == IID_IDispatch_) { *ppv = static_cast<IDispatch *>(this); AddRef(); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
+        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        static const struct { const char16_t *n; DISPID id; } map[] = {
+            { u"Name", 1 }, { u"Application", 2 }, { u"FullName", 3 }, { u"Path", 4 },
+            { u"Interactive", 5 }, { u"Arguments", 6 }, { u"ScriptFullName", 7 },
+            { u"ScriptName", 8 }, { u"Version", 9 }, { u"BuildVersion", 10 },
+            { u"Timeout", 11 }, { u"Echo", 12 }, { u"Quit", 13 }, { u"Sleep", 14 },
+            { u"CreateObject", 15 }, { u"StdIn", 16 }, { u"StdOut", 17 }, { u"StdErr", 18 },
+        };
+        ws n((const char16_t *)names[0]);
+        for (const auto &m : map) if (ieq(n, m.n)) { ids[0] = m.id; return S_OK; }
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
+        bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
+        UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        auto set_bstr = [&](const ws &s) {
+            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(s)); }
+        };
+        switch (id) {
+        case 1: set_bstr(u"Windows Script Host"); return S_OK;
+        case 2: /* Application */
+            if (res) { res->vt = VT_DISPATCH; res->pdispVal = this; AddRef(); }
+            return S_OK;
+        case 3: set_bstr(full_name); return S_OK;
+        case 4: set_bstr(host_path); return S_OK;
+        case 5: /* Interactive */
+            if (is_put) {
+                if (argc < 1) return (HRESULT)0x8002000Eu;
+                bool b = false;
+                if (!var_to_bool(dp->rgvarg[0], b)) return DISP_E_TYPEMISMATCH;
+                interactive = b;
+                return S_OK;
+            }
+            if (res) { res->vt = VT_BOOL; res->boolVal = interactive ? (VARIANT_BOOL)-1 : 0; }
+            return S_OK;
+        case 6: /* Arguments */
+            if (res) { res->vt = VT_DISPATCH; res->pdispVal = arguments; arguments->AddRef(); }
+            return S_OK;
+        case 7: set_bstr(script_full); return S_OK;
+        case 8: set_bstr(script_name); return S_OK;
+        case 9: set_bstr(u"5.812"); return S_OK;
+        case 10: /* BuildVersion */
+            if (res) { res->vt = VT_I4; res->lVal = 16384; }
+            return S_OK;
+        case 11: /* Timeout */
+            if (is_put) {
+                if (argc < 1) return (HRESULT)0x8002000Eu;
+                LONG v = 0;
+                if (!var_to_i4(dp->rgvarg[0], v)) return DISP_E_TYPEMISMATCH;
+                if (v < 0) return (HRESULT)0x800A0005u /* CTL_E_ILLEGALFUNCTIONCALL (VBScript Err 5) */;
+                timeout_sec = v;
+                return S_OK;
+            }
+            if (res) { res->vt = VT_I4; res->lVal = timeout_sec; }
+            return S_OK;
+        case 12: { /* Echo(...) */
+            ws msg;
+            for (UINT i = argc; i > 0; i--) {
+                ws part;
+                var_to_ws(dp->rgvarg[i - 1], part);
+                if (!msg.empty()) msg += u" ";
+                msg += part;
+            }
+            if (is_cscript) {
+                out(msg + u"\n");
+            }
+            if (res) res->vt = VT_EMPTY;
+            return S_OK;
+        }
+        case 13: { /* Quit([code]) */
+            LONG code = 0;
+            if (argc >= 1) var_to_i4(dp->rgvarg[0], code);
+            quit_code = (int)code;
+            quitted = true;
+            ExitProcess_()((UINT)code);
+            if (res) res->vt = VT_EMPTY;
+            return S_OK;
+        }
+        case 14: { /* Sleep(ms) */
+            if (argc < 1) return (HRESULT)0x8002000Eu;
+            LONG ms = 0;
+            if (!var_to_i4(dp->rgvarg[0], ms)) return DISP_E_TYPEMISMATCH;
+            if (ms < 0) return E_INVALIDARG;
+            if (ms > 0) Sleep_()((DWORD)ms);
+            if (res) res->vt = VT_EMPTY;
+            return S_OK;
+        }
+        case 15: { /* CreateObject(progid [, prefix]) */
+            if (argc < 1) return (HRESULT)0x8002000Eu;
+            ws progid;
+            if (!var_to_ws(dp->rgvarg[argc - 1], progid) || progid.empty()) return E_INVALIDARG;
+            GUID clsid = {};
+            HRESULT hr = CLSIDFromProgID_() ? CLSIDFromProgID_()(W(progid), &clsid) : E_FAIL;
+            if (hr < 0) return hr;
+            IDispatch *disp = nullptr;
+            hr = CoCreateInstance_() ? CoCreateInstance_()(&clsid, nullptr, 5 /* CLSCTX_SERVER */, &IID_IDispatch_, (void **)&disp) : E_FAIL;
+            if (hr < 0 || !disp) return hr < 0 ? hr : E_FAIL;
+            if (res) { res->vt = VT_DISPATCH; res->pdispVal = disp; }
+            else disp->Release();
+            return S_OK;
+        }
+        case 16: case 17: case 18: { /* StdIn / StdOut / StdErr */
+            if (!is_cscript) return E_FAIL;
+            DWORD sh = (id == 16) ? (DWORD)-10 : (id == 17) ? (DWORD)-11 : (DWORD)-12;
+            auto *ts = new (std::nothrow) WshTextStream(cli::GetStdHandle_()(sh), id == 16);
+            if (!ts) return E_OUTOFMEMORY;
+            if (res) { res->vt = VT_DISPATCH; res->pdispVal = ts; }
+            else ts->Release();
+            return S_OK;
+        }
+        default:
+            return DISP_E_MEMBERNOTFOUND;
+        }
+    }
+};
+
+struct WshSite : WshActiveScriptSite {
+    std::atomic<LONG> refs{1};
+    WshHostObj *host;
+    bool is_cscript;
+    WshSite(WshHostObj *h, bool csc) : host(h), is_cscript(csc) { if (host) host->AddRef(); }
+    virtual ~WshSite() { if (host) host->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *iid = tt_refiid_ptr(riid);
+        if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+        if (*iid == IID_IUnknown || *iid == IID_IActiveScriptSite_) { *ppv = static_cast<WshActiveScriptSite *>(this); AddRef(); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetLCID(LCID *plcid) override { if (plcid) *plcid = 0x0409; return S_OK; }
+    HRESULT WINAPI GetItemInfo(const WCHAR *name, DWORD mask, IUnknown **ppunk, ITypeInfo **ppti) override {
+        if (ppti) *ppti = nullptr;
+        if (ppunk) *ppunk = nullptr;
+        if (name && (ieq(ws((const char16_t *)name), u"WScript") || ieq(ws((const char16_t *)name), u"WSH"))) {
+            if ((mask & 1 /* SCRIPTINFO_IUNKNOWN */) && ppunk && host) {
+                *ppunk = static_cast<IDispatch *>(host);
+                host->AddRef();
+            }
+            return S_OK;
+        }
+        return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */;
+    }
+    HRESULT WINAPI GetDocVersionString(BSTR *pbstr) override { if (pbstr) *pbstr = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
+    HRESULT WINAPI OnStateChange(LONG) override { return S_OK; }
+    HRESULT WINAPI OnScriptError(IUnknown *punk) override {
+        if (host && host->quitted) return S_OK;
+        ULONG line = 0; LONG col = 0;
+        ws src, desc;
+        if (punk) {
+            WshActiveScriptError *se = nullptr;
+            if (punk->QueryInterface(IID_IActiveScriptErr_, (void **)&se) >= 0 && se) {
+                DWORD ctx = 0;
+                se->GetSourcePosition(&ctx, &line, &col);
+                EXCEPINFO ei = {};
+                if (se->GetExceptionInfo(&ei) >= 0) {
+                    if (ei.bstrSource) { src = ws((const char16_t *)ei.bstrSource); tt_SysFreeString(ei.bstrSource); }
+                    if (ei.bstrDescription) { desc = ws((const char16_t *)ei.bstrDescription); tt_SysFreeString(ei.bstrDescription); }
+                    if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                }
+                se->Release();
+            }
+        }
+        if (src.empty()) src = u"Windows Script Host";
+        if (desc.empty()) desc = u"Script error";
+        ws msg = (host ? host->script_full : ws()) + u"(" + num((unsigned long long)line + 1) + u", " +
+                 num((unsigned long long)(col < 0 ? 0 : col) + 1) + u") " + src + u": " + desc + u"\n";
+        if (is_cscript) err(msg);
+        return S_OK;
+    }
+    HRESULT WINAPI OnEnterScript() override { return S_OK; }
+    HRESULT WINAPI OnLeaveScript() override { return S_OK; }
+};
+
+static bool read_script_file(const ws &path, ws &code)
+{
+    HANDLE h = cli::CreateFileW_()(W(path), 0x80000000u, 3, nullptr, 3, 0x80u, nullptr);
+    if (h == (HANDLE)(LONG_PTR)-1) return false;
+    std::string raw;
+    char buf[8192];
+    for (;;) {
+        DWORD nr = 0;
+        if (!cli::ReadFile_()(h, buf, sizeof buf, &nr, nullptr) || !nr) break;
+        raw.append(buf, nr);
+    }
+    cli::CloseHandle_()(h);
+
+    code.clear();
+    if (raw.empty()) return true;
+    /* UTF-16LE with BOM */
+    if (raw.size() >= 2 && (uint8_t)raw[0] == 0xFF && (uint8_t)raw[1] == 0xFE) {
+        size_t n = (raw.size() - 2) / 2;
+        code.resize(n);
+        for (size_t i = 0; i < n; i++)
+            code[i] = (char16_t)((uint8_t)raw[2 + i * 2] | ((uint16_t)(uint8_t)raw[3 + i * 2] << 8));
+    } else if (raw.size() >= 3 && (uint8_t)raw[0] == 0xEF && (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF) {
+        /* UTF-8 with BOM */
+        int n = cli::MultiByteToWideChar_()(65001, 0, raw.data() + 3, (int)(raw.size() - 3), nullptr, 0);
+        if (n > 0) {
+            code.resize((size_t)n);
+            cli::MultiByteToWideChar_()(65001, 0, raw.data() + 3, (int)(raw.size() - 3), (WCHAR *)&code[0], n);
+        }
+    } else if (raw.size() >= 2 && (raw.size() % 2) == 0 && raw[0] != 0 && raw[1] == 0) {
+        /* UTF-16LE without BOM (matches Windows WSH IsTextUnicode detection) */
+        size_t n = raw.size() / 2;
+        code.resize(n);
+        for (size_t i = 0; i < n; i++)
+            code[i] = (char16_t)((uint8_t)raw[i * 2] | ((uint16_t)(uint8_t)raw[i * 2 + 1] << 8));
+    } else {
+        int n = cli::MultiByteToWideChar_()(0 /* CP_ACP */, 0, raw.data(), (int)raw.size(), nullptr, 0);
+        if (n > 0) {
+            code.resize((size_t)n);
+            cli::MultiByteToWideChar_()(0, 0, raw.data(), (int)raw.size(), (WCHAR *)&code[0], n);
+        }
+    }
+    while (!code.empty() && code.back() == u'\0') code.pop_back();
+    return true;
+}
+
+static void print_cscript_banner()
+{
+    out(u"Microsoft (R) Windows Script Host Version 5.812\n"
+        u"Copyright (C) Microsoft Corporation. All rights reserved.\n\n");
+}
+
+static void print_usage(bool is_cscript)
+{
+    if (is_cscript) print_cscript_banner();
+    out(u"Usage: " + ws(is_cscript ? u"CScript" : u"WScript") + u" scriptname.extension [option...] [arguments...]\n\n"
+        u"Options:\n"
+        u" //B         Batch mode: Suppresses script errors and prompts from displaying\n"
+        u" //E:engine  Use engine for executing script\n"
+        u" //I         Interactive mode (default, opposite of //B)\n"
+        u" //Logo      Display logo (default)\n"
+        u" //Nologo    Prevent logo display\n"
+        u" //T:nn      Time out in seconds\n");
+}
+
+static int wsh_main(bool is_cscript)
+{
+    int argc = 0;
+    WCHAR **argv = cli::CommandLineToArgvW_()(cli::GetCommandLineW_()(), &argc);
+    if (!argv) return 1;
+    std::vector<ws> raw_args;
+    for (int i = 1; i < argc; i++) raw_args.emplace_back((const char16_t *)argv[i]);
+    cli::LocalFree_()(argv);
+
+    if (raw_args.empty()) {
+        if (is_cscript) print_usage(true);
+        return 0;
+    }
+
+    bool interactive = true, show_logo = is_cscript, show_help = false;
+    LONG timeout_sec = 0;
+    ws engine_opt, script_arg, bad_opt;
+    std::vector<ws> script_args;
+
+    /* Pass 1: parse host options (//...) anywhere on the command line, plus script filename & script args */
+    for (const ws &a : raw_args) {
+        if (a.size() >= 2 && a[0] == u'/' && a[1] == u'/') {
+            ws opt = a.substr(2);
+            ws uopt = upper(opt);
+            if (uopt == u"B") interactive = false;
+            else if (uopt == u"I") interactive = true;
+            else if (uopt == u"NOLOGO") show_logo = false;
+            else if (uopt == u"LOGO") show_logo = true;
+            else if (uopt == u"?") show_help = true;
+            else if (uopt == u"X" || uopt == u"D" || uopt == u"U" || uopt == u"S") {}
+            else if (istarts(uopt, u"T:")) {
+                LONG v = (LONG)strtol(cli::to_u8(opt.substr(2)).c_str(), nullptr, 10);
+                if (v < 0) { bad_opt = a; break; }
+                timeout_sec = v;
+            } else if (istarts(uopt, u"E:")) {
+                engine_opt = upper(opt.substr(2));
+            } else if (istarts(uopt, u"H:") || istarts(uopt, u"JOB:")) {
+                /* accepted */
+            } else {
+                bad_opt = a;
+                break;
+            }
+            continue;
+        }
+        if (script_arg.empty()) {
+            if (!a.empty() && a[0] == u'/') {
+                if (a == u"/?") { show_help = true; continue; }
+                bad_opt = a;
+                break;
+            }
+            script_arg = a;
+        } else {
+            script_args.push_back(a);
+        }
+    }
+
+    if (show_help) {
+        print_usage(is_cscript);
+        return 0;
+    }
+    if (!bad_opt.empty()) {
+        if (is_cscript && show_logo) print_cscript_banner();
+        if (is_cscript) out(u"Input Error: Unknown option \"" + bad_opt + u"\" specified.\n");
+        return 1;
+    }
+    if (script_arg.empty()) {
+        if (is_cscript && show_logo) print_cscript_banner();
+        if (is_cscript) out(u"Input Error: There is no script file specified.\n");
+        return 1;
+    }
+
+    if (is_cscript && show_logo) print_cscript_banner();
+
+    WCHAR full_buf[1024] = {};
+    WCHAR *file_part = nullptr;
+    DWORD fl = cli::GetFullPathNameW_()(W(script_arg), 1024, full_buf, &file_part);
+    ws script_full = (fl && fl < 1024) ? ws((const char16_t *)full_buf, fl) : script_arg;
+    ws script_name = file_part ? ws((const char16_t *)file_part) : script_arg;
+
+    ws code;
+    if (!read_script_file(script_full, code)) {
+        if (is_cscript) out(u"Input Error: Can not find script file \"" + script_full + u"\".\n");
+        return 1;
+    }
+
+    /* Select scripting engine CLSID */
+    GUID clsid = {};
+    bool have_clsid = false;
+    if (!engine_opt.empty()) {
+        if (engine_opt == u"JSCRIPT") { clsid = CLSID_JScript_; have_clsid = true; }
+        else if (engine_opt == u"VBSCRIPT") { clsid = CLSID_VBScript_; have_clsid = true; }
+        else if (CLSIDFromProgID_() && CLSIDFromProgID_()(W(engine_opt), &clsid) >= 0) have_clsid = true;
+    } else {
+        size_t dot = script_name.find_last_of(u'.');
+        ws ext = (dot == ws::npos) ? ws() : upper(script_name.substr(dot));
+        if (ext == u".JS" || ext == u".JSE") { clsid = CLSID_JScript_; have_clsid = true; }
+        else if (ext == u".VBS" || ext == u".VBE") { clsid = CLSID_VBScript_; have_clsid = true; }
+    }
+    if (!have_clsid) {
+        if (is_cscript) out(u"Input Error: There is no script engine for file extension.\n");
+        return 1;
+    }
+
+    WCHAR exe_buf[1024] = {};
+    DWORD el = cli::GetModuleFileNameW_()(nullptr, exe_buf, 1024);
+    ws full_name = (el && el < 1024) ? ws((const char16_t *)exe_buf, el) : ws(is_cscript ? u"C:\\Windows\\System32\\cscript.exe" : u"C:\\Windows\\System32\\wscript.exe");
+    size_t sl = full_name.find_last_of(u"\\/");
+    ws host_path = (sl == ws::npos) ? ws() : full_name.substr(0, sl);
+
+    if (CoInitializeEx_()) CoInitializeEx_()(nullptr, 2 /* COINIT_APARTMENTTHREADED */);
+
+    int exit_code = 0;
+    WshActiveScript *as = nullptr;
+    HRESULT hr = CoCreateInstance_() ? CoCreateInstance_()(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IActiveScript_, (void **)&as) : E_FAIL;
+    if (hr >= 0 && as) {
+        WshActiveScriptParse *asp = nullptr;
+        hr = as->QueryInterface(IID_IActiveScriptParse_, (void **)&asp);
+        if (hr >= 0 && asp) {
+            auto *host = new (std::nothrow) WshHostObj(is_cscript, interactive, timeout_sec,
+                                                       full_name, host_path, script_name, script_full,
+                                                       std::move(script_args));
+            auto *site = host ? new (std::nothrow) WshSite(host, is_cscript) : nullptr;
+            if (host && site) {
+                host->engine = as;
+                hr = as->SetScriptSite(site);
+                if (hr >= 0) hr = asp->InitNew();
+                if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"WScript", 2 /* SCRIPTITEM_ISVISIBLE */);
+                if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"WSH", 2 /* SCRIPTITEM_ISVISIBLE */);
+                if (hr >= 0) {
+                    EXCEPINFO ei = {};
+                    hr = asp->ParseScriptText(W(code), nullptr, nullptr, nullptr, 0, 0, 0, nullptr, &ei);
+                    if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                    if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                    if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                }
+                if (hr >= 0 && !host->quitted) {
+                    as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */);
+                }
+                if (host->quitted) exit_code = host->quit_code;
+                host->engine = nullptr;
+                as->Close();
+            }
+            if (site) site->Release();
+            if (host) host->Release();
+            asp->Release();
+        } else {
+            as->Close();
+            exit_code = 1;
+        }
+        as->Release();
+    } else {
+        if (is_cscript) out(u"Input Error: Failed to initialize script engine.\n");
+        exit_code = 1;
+    }
+
+    if (CoUninitialize_()) CoUninitialize_()();
+    return exit_code;
+}
+
+} // namespace cli_wsh
+
+int tt_wscript_main(void) { return cli_wsh::wsh_main(false); }
+int tt_cscript_main(void) { return cli_wsh::wsh_main(true); }

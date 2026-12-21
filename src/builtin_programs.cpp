@@ -72,6 +72,17 @@ extern int tt_regedit_main(void);     /* regedit.cpp: .reg import and export */
 extern int tt_reg_main(void);         /* reg_exe.cpp */
 extern int tt_cmd_main(void);         /* cmd_exe.cpp */
 extern int tt_attrib_main(void);      /* attrib_exe.cpp */
+extern int tt_xcopy_main(void);       /* cli_text_exe.cpp */
+extern int tt_find_main(void);        /* cli_text_exe.cpp */
+extern int tt_findstr_main(void);     /* cli_text_exe.cpp */
+extern int tt_fc_main(void);          /* cli_text_exe.cpp */
+extern int tt_net_main(void);         /* cli_sys_exe.cpp */
+extern int tt_sc_main(void);          /* cli_sys_exe.cpp */
+extern int tt_tasklist_main(void);    /* cli_sys_exe.cpp */
+extern int tt_timeout_main(void);     /* cli_sys_exe.cpp */
+extern int tt_conhost_main(void);     /* cli_sys_exe.cpp */
+extern int tt_wscript_main(void);     /* cli_wscript_exe.cpp */
+extern int tt_cscript_main(void);     /* cli_wscript_exe.cpp */
 
 static int tt_rundll32_main(void)
 {
@@ -165,7 +176,9 @@ const char *const driver_stubs[] = {
  * std handles (spawn.cpp is_cui), so "cmd /c ... 1>&2" with STARTF_USESTDHANDLES keeps its stderr */
 bool is_console_program(const char *file)
 {
-    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe", "fsutil.exe", "hostname.exe", "mountvol.exe" })
+    for (const char *c : { "cmd.exe", "attrib.exe", "reg.exe", "netsh.exe", "schtasks.exe", "fsutil.exe", "hostname.exe", "mountvol.exe",
+                           "xcopy.exe", "find.exe", "findstr.exe", "fc.exe", "net.exe", "sc.exe", "tasklist.exe", "timeout.exe",
+                           "conhost.exe", "cscript.exe" })
         if (!strcasecmp(file, c)) return true;
     return false;
 }
@@ -449,7 +462,10 @@ const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "services", tt_services_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
                              { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "attrib", tt_attrib_main }, { "winver", tt_winver_main }, { "rundll32", tt_rundll32_main }, { "notepad", tt_notepad_main }, { "msinfo32", tt_msinfo32_main }, { "fsutil", tt_fsutil_main },
-                             { "hostname", tt_hostname_main }, { "mountvol", tt_mountvol_main } };
+                             { "hostname", tt_hostname_main }, { "mountvol", tt_mountvol_main },
+                             { "xcopy", tt_xcopy_main }, { "find", tt_find_main }, { "findstr", tt_findstr_main }, { "fc", tt_fc_main },
+                             { "net", tt_net_main }, { "sc", tt_sc_main }, { "tasklist", tt_tasklist_main }, { "timeout", tt_timeout_main },
+                             { "conhost", tt_conhost_main }, { "wscript", tt_wscript_main }, { "cscript", tt_cscript_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };
