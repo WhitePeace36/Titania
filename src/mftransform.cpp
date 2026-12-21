@@ -510,7 +510,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     bool mp3_first_ = true;                          /* skip 528 priming samples on first mp3 frame */
     std::vector<uint8_t> wma_first_pkt_;             /* first complete WMAv2 packet for trailing-frame peek */
     uint32_t wma_pkts_fed_ = 0;
-    size_t wma_skip_bytes_ = 0;                      /* already-emitted WMAv2 trailing bytes to skip on next packet/drain */
+    size_t wma_skip_frames_ = 0;                     /* already-emitted WMAv2 trailing sample-frames to skip on next packet/drain */
     std::vector<uint8_t> fifo_;                      /* audio converted but not yet output */
     size_t fifo_head_ = 0;                           /* head offset into fifo_ (compacted at >= size / 2) */
     LONGLONG fifo_ts_ = 0;
@@ -560,7 +560,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         mp3_first_ = true;
         wma_first_pkt_.clear();
         wma_pkts_fed_ = 0;
-        wma_skip_bytes_ = 0;
+        wma_skip_frames_ = 0;
         fifo_.clear();
         fifo_head_ = 0;
         if (dec_) av.avcodec_flush_buffers(dec_);
@@ -929,7 +929,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 int r = av.avcodec_send_packet(dec_, pkt);
                 av.av_packet_unref(pkt);
                 sent = (r != AVERROR(EAGAIN));
-                if (sent && dec_->codec_id == AV_CODEC_ID_WMAV2) {
+                if (r >= 0 && dec_->codec_id == AV_CODEC_ID_WMAV2) {
                     if (wma_pkts_fed_ < 2) ++wma_pkts_fed_;
                     /* FFmpeg wmav2 holds the final frame of a bit-reservoir superframe in last_superframe until the next packet;
                      * snapshot the first zero-padded superframe packet so we can emit its complete final frame immediately like Windows. */
@@ -991,9 +991,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                             if (tf->nb_samples > 0) {
                                 tf->pts = AV_NOPTS_VALUE;
                                 tf->best_effort_timestamp = AV_NOPTS_VALUE;
+                                int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
                                 size_t before_tail = fifo_size();
-                                if (convert_audio_to_fifo(tf) >= 0)
-                                    wma_skip_bytes_ += fifo_size() - before_tail;
+                                if (convert_audio_to_fifo(tf) >= 0 && bps > 0)
+                                    wma_skip_frames_ += (fifo_size() - before_tail) / (size_t)bps;
                             }
                             av.av_frame_unref(tf);
                         }
@@ -1047,7 +1048,16 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 r = av.avcodec_receive_frame(dec_, f);
             }
             if (r < 0) {
-                if (r == AVERROR_EOF) { av.avcodec_flush_buffers(dec_); draining_ = false; }
+                if (r == AVERROR_EOF) {
+                    av.avcodec_flush_buffers(dec_);
+                    draining_ = false;
+                    if (is_wmadec()) {
+                        wma_first_pkt_.clear();
+                        wma_pkts_fed_ = 0;
+                        wma_skip_frames_ = 0;
+                        conv_.next_ts = -1;
+                    }
+                }
                 return MF_E_TRANSFORM_NEED_MORE_INPUT;
             }
             has_pending_ = true;
@@ -1055,6 +1065,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         size_t before = fifo_size();
         LONGLONG prev_next_ts = conv_.next_ts;
+        int64_t f_pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         HRESULT hr = convert_audio_to_fifo(f);
         if (hr >= 0 && is_mp3dec() && mp3_first_) {
             mp3_first_ = false;
@@ -1064,32 +1075,38 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             size_t skip = (size_t)528u * ba;
             if (fifo_size() > before + skip) fifo_head_ += skip;
         }
-        if (hr >= 0 && is_wmadec()) {
-            if (wma_skip_bytes_ > 0) {
-                size_t added = fifo_size() - before;
-                size_t skip = std::min(added, wma_skip_bytes_);
-                if (skip > 0) {
-                    if (before == 0) {
-                        fifo_head_ += skip;
-                        if (fifo_head_ == fifo_.size()) { fifo_.clear(); fifo_head_ = 0; }
-                    } else {
-                        size_t tail_keep = added - skip;
-                        if (tail_keep) memmove(fifo_.data() + fifo_head_ + before, fifo_.data() + fifo_head_ + before + skip, tail_keep);
-                        fifo_.resize(fifo_head_ + before + tail_keep);
-                    }
-                    wma_skip_bytes_ -= skip;
-                    if (prev_next_ts >= 0) {
-                        if (before == 0) fifo_ts_ = prev_next_ts;
-                        int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
-                        if (bps > 0 && conv_.rate > 0) {
-                            size_t kept_frames = (added - skip) / (size_t)bps;
-                            conv_.next_ts = prev_next_ts + ((LONGLONG)kept_frames * 10000000 + conv_.rate / 2) / conv_.rate;
+        if (is_wmadec()) {
+            if (hr < 0) {
+                wma_first_pkt_.clear();
+            } else {
+                if (wma_skip_frames_ > 0) {
+                    int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
+                    size_t added = fifo_size() - before;
+                    size_t added_frames = bps > 0 ? (added / (size_t)bps) : 0;
+                    size_t skip_frames = std::min(added_frames, wma_skip_frames_);
+                    if (skip_frames > 0) {
+                        size_t skip = skip_frames * (size_t)bps;
+                        if (before == 0) {
+                            fifo_head_ += skip;
+                            if (fifo_head_ == fifo_.size()) { fifo_.clear(); fifo_head_ = 0; }
+                        } else {
+                            size_t tail_keep = added - skip;
+                            if (tail_keep) memmove(fifo_.data() + fifo_head_ + before, fifo_.data() + fifo_head_ + before + skip, tail_keep);
+                            fifo_.resize(fifo_head_ + before + tail_keep);
+                        }
+                        wma_skip_frames_ -= skip_frames;
+                        LONGLONG base_ts = f_pts != AV_NOPTS_VALUE ? tt_av_to_100ns(f_pts, TB_100NS)
+                                         : (prev_next_ts >= 0 ? prev_next_ts : 0);
+                        if (before == 0) fifo_ts_ = base_ts;
+                        if (conv_.rate > 0) {
+                            size_t kept_frames = added_frames - skip_frames;
+                            conv_.next_ts = base_ts + ((LONGLONG)kept_frames * 10000000 + conv_.rate / 2) / conv_.rate;
                         }
                     }
                 }
+                if (!wma_first_pkt_.empty())
+                    append_wma_tail_frame();
             }
-            if (!wma_first_pkt_.empty())
-                append_wma_tail_frame();
         }
         av.av_frame_unref(f);
         has_pending_ = false;

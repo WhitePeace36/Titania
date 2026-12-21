@@ -1243,7 +1243,13 @@ static void test_transforms(void)
         IMFSample_Release(in);
         DWORD total = 0;
         while (pull_output(t, 48000 * 8, &o) == S_OK) { DWORD len = 0; IMFSample_GetTotalLength(o, &len); total += len; IMFSample_Release(o); }
-        CHECK(total >= 4700 * 8 && total <= 4800 * 8);   /* 100 ms (the resampler keeps a few frames of delay) */
+        /* Win11 CResamplerMediaObject defaults to HalfFilterLength=30..32 (64-tap FIR at in_rate=8 kHz, matching mf:transform test_audio_convert):
+         * 6x upsampling holds 30..32 input frames (180..192 output frames -> 4608..4620 frames before DRAIN). */
+        CHECK(total >= 4600 * 8 && total <= 4620 * 8);
+        CHECK(IMFTransform_ProcessMessage(t, MFT_MESSAGE_COMMAND_DRAIN, 0) == S_OK);
+        while (pull_output(t, 48000 * 8, &o) == S_OK) { DWORD len = 0; IMFSample_GetTotalLength(o, &len); total += len; IMFSample_Release(o); }
+        /* After DRAIN, full 100 ms up to the last input sample boundary ((800 - 1) * 6 + 1 = 4795..4800 frames). */
+        CHECK(total >= 4795 * 8 && total <= 4800 * 8);
         IMFMediaType_Release(in_t); IMFMediaType_Release(out_t);
         IMFTransform_Release(t);
     }

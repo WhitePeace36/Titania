@@ -53,11 +53,30 @@ static IMFSample *make_sample(const BYTE *data, DWORD len, DWORD cap)
     return s;
 }
 
+static HRESULT set_out_pcm_or_float(IMFTransform *mft, BOOL is_float)
+{
+    IMFMediaType *out_mt = NULL;
+    HRESULT hr = MFCreateMediaType(&out_mt);
+    if (FAILED(hr) || !out_mt) return hr;
+    UINT32 bits = is_float ? 32u : 16u;
+    UINT32 align = 2u * (bits / 8u);
+    IMFMediaType_SetGUID(out_mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(out_mt, &MF_MT_SUBTYPE, is_float ? &MFAudioFormat_Float : &MFAudioFormat_PCM);
+    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 22050);
+    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 22050u * align);
+    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, align);
+    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
+    hr = IMFTransform_SetOutputType(mft, 0, out_mt, 0);
+    IMFMediaType_Release(out_mt);
+    return hr;
+}
+
 static HRESULT setup_wmadec(IMFTransform **out_mft, DWORD block_align)
 {
     static const BYTE wma_ext[10] = { 0x00, 0x44, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00 };
     IMFTransform *mft = NULL;
-    IMFMediaType *in_mt = NULL, *out_mt = NULL;
+    IMFMediaType *in_mt = NULL;
     HRESULT hr = CoCreateInstance(&kCLSID_CWMADecMediaObject, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&mft);
     if (FAILED(hr) || !mft) return hr;
 
@@ -76,18 +95,7 @@ static HRESULT setup_wmadec(IMFTransform **out_mft, DWORD block_align)
     IMFMediaType_Release(in_mt);
     if (FAILED(hr)) { IMFTransform_Release(mft); return hr; }
 
-    hr = MFCreateMediaType(&out_mt);
-    if (FAILED(hr)) { IMFTransform_Release(mft); return hr; }
-    IMFMediaType_SetGUID(out_mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
-    IMFMediaType_SetGUID(out_mt, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
-    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_NUM_CHANNELS, 2);
-    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 22050);
-    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 22050 * 4);
-    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
-    IMFMediaType_SetUINT32(out_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-
-    hr = IMFTransform_SetOutputType(mft, 0, out_mt, 0);
-    IMFMediaType_Release(out_mt);
+    hr = set_out_pcm_or_float(mft, FALSE);
     if (FAILED(hr)) { IMFTransform_Release(mft); return hr; }
 
     *out_mft = mft;
@@ -235,7 +243,77 @@ static void test_wmadec_superframe_tail(void)
           "drain after pkt0 should emit 0 dup samples, got count=%d hr=%#lx",
           dr_drain.count, (unsigned long)dr_drain.end_hr);
 
-    /* Subtest 4: Non-zero-padded tail does NOT trigger zero-padded tail peek (emits 3 samples = 24576B) */
+    /* Subtest 4 (Finding 1): Fresh pkt0 directly after DRAIN without FLUSH emits all 4 samples / 28672B from ts=0 */
+    s_p0 = make_sample(pkt0, BA, BA);
+    CHECK(IMFTransform_ProcessInput(mft, 0, s_p0, 0) == S_OK, "pkt0 after DRAIN without FLUSH");
+    IMFSample_Release(s_p0);
+
+    DrainResult dr_after_drain;
+    pull_all(mft, &dr_after_drain);
+    CHECK(dr_after_drain.count == 4 && dr_after_drain.total_bytes == 28672u && dr_after_drain.times[0] == 0,
+          "post-DRAIN without FLUSH count=%d bytes=%lu ts0=%lld (expect 4 / 28672 / 0)",
+          dr_after_drain.count, (unsigned long)dr_after_drain.total_bytes, (long long)dr_after_drain.times[0]);
+
+    /* Subtest 5 (Finding 2): Mid-stream SetOutputType PCM16 -> Float32 between pkt0 and pkt1 */
+    CHECK(set_out_pcm_or_float(mft, TRUE) == S_OK, "SetOutputType PCM16->Float32");
+    s_p1 = make_sample(pkt1, BA, BA);
+    CHECK(IMFTransform_ProcessInput(mft, 0, s_p1, 0) == S_OK, "pkt1 after PCM16->Float32");
+    IMFSample_Release(s_p1);
+
+    DrainResult dr_p2f;
+    pull_all(mft, &dr_p2f);
+    CHECK(dr_p2f.count == 7 && dr_p2f.total_bytes == 57344u && dr_p2f.times[0] == 0,
+          "PCM16->Float32 pkt1 count=%d bytes=%lu ts0=%lld (expect 7 / 57344 / 0)",
+          dr_p2f.count, (unsigned long)dr_p2f.total_bytes, (long long)dr_p2f.times[0]);
+
+    /* Subtest 6 (Finding 2): Mid-stream SetOutputType Float32 -> PCM16 between pkt0 and pkt1 */
+    CHECK(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK, "FLUSH before Float32->PCM16");
+    s_p0 = make_sample(pkt0, BA, BA);
+    CHECK(IMFTransform_ProcessInput(mft, 0, s_p0, 0) == S_OK, "pkt0 in Float32");
+    IMFSample_Release(s_p0);
+
+    DrainResult dr_f0;
+    pull_all(mft, &dr_f0);
+    CHECK(dr_f0.count == 7 && dr_f0.total_bytes == 57344u,
+          "Float32 pkt0 count=%d bytes=%lu (expect 7 / 57344)", dr_f0.count, (unsigned long)dr_f0.total_bytes);
+
+    CHECK(set_out_pcm_or_float(mft, FALSE) == S_OK, "SetOutputType Float32->PCM16");
+    s_p1 = make_sample(pkt1, BA, BA);
+    CHECK(IMFTransform_ProcessInput(mft, 0, s_p1, 0) == S_OK, "pkt1 after Float32->PCM16");
+    IMFSample_Release(s_p1);
+
+    DrainResult dr_f2p;
+    pull_all(mft, &dr_f2p);
+    CHECK(dr_f2p.count == 4 && dr_f2p.total_bytes == 28672u && dr_f2p.times[0] == 0,
+          "Float32->PCM16 pkt1 count=%d bytes=%lu ts0=%lld (expect 4 / 28672 / 0)",
+          dr_f2p.count, (unsigned long)dr_f2p.total_bytes, (long long)dr_f2p.times[0]);
+
+    /* Subtest 7 (Finding 3): Explicit non-contiguous SampleTime (50000000) on pkt1 preserved on output */
+    CHECK(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK, "FLUSH before explicit ts");
+    s_p0 = make_sample(pkt0, BA, BA);
+    CHECK(IMFTransform_ProcessInput(mft, 0, s_p0, 0) == S_OK, "pkt0 before explicit ts pkt1");
+    IMFSample_Release(s_p0);
+    pull_all(mft, &dr0);
+    CHECK(dr0.count == 4 && dr0.total_bytes == 28672u, "pkt0 before explicit ts");
+
+    s_p1 = make_sample(pkt1, BA, BA);
+    IMFSample_SetSampleTime(s_p1, 50000000LL);
+    CHECK(IMFTransform_ProcessInput(mft, 0, s_p1, 0) == S_OK, "pkt1 with explicit SampleTime");
+    IMFSample_Release(s_p1);
+
+    DrainResult dr_ts;
+    pull_all(mft, &dr_ts);
+    CHECK(dr_ts.count == 4 && dr_ts.total_bytes == 28672u,
+          "explicit-ts pkt1 count=%d bytes=%lu (expect 4 / 28672)", dr_ts.count, (unsigned long)dr_ts.total_bytes);
+    if (dr_ts.count == 4) {
+        CHECK(dr_ts.times[0] == 50000000LL && dr_ts.times[1] == 50000000LL + 928798LL &&
+              dr_ts.times[2] == 50000000LL + 1857596LL && dr_ts.times[3] == 50000000LL + 2786394LL,
+              "explicit-ts pkt1 times=%lld,%lld,%lld,%lld",
+              (long long)dr_ts.times[0], (long long)dr_ts.times[1],
+              (long long)dr_ts.times[2], (long long)dr_ts.times[3]);
+    }
+
+    /* Subtest 8: Non-zero-padded tail does NOT trigger zero-padded tail peek (emits 3 samples = 24576B) */
     CHECK(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK, "FLUSH before unpadded");
     IMFSample *s_unp = make_sample(pkt_unpadded, BA, BA);
     CHECK(IMFTransform_ProcessInput(mft, 0, s_unp, 0) == S_OK, "unpadded pkt0 ProcessInput");
