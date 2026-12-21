@@ -25,6 +25,12 @@ class LruMap {
     std::unordered_map<K, Entry, Hash> map_;
 
 public:
+    LruMap() = default;
+    LruMap(const LruMap &) = delete;
+    LruMap &operator=(const LruMap &) = delete;
+    LruMap(LruMap &&) noexcept = default;
+    LruMap &operator=(LruMap &&) noexcept = default;
+
     size_t size() const { return map_.size(); }
     bool empty() const { return map_.empty(); }
     void clear() { map_.clear(); order_.clear(); }
@@ -45,7 +51,7 @@ public:
             order_.splice(order_.end(), order_, it->second.it);
             return it->second.val;
         }
-        if (max_entries && map_.size() >= max_entries && !order_.empty()) {
+        while (max_entries && map_.size() >= max_entries && !order_.empty()) {
             map_.erase(order_.front());
             order_.pop_front();
         }

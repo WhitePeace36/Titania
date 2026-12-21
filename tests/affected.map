@@ -7168,6 +7168,7 @@ src/orpc.cpp                   ^test_hunt5_unify_lru\b
 src/usp10.cpp                  ^test_hunt5_unify_lru\b
 src/msi_package.cpp            ^test_hunt5_unify_lru\b
 src/pipe.cpp                   ^test_hunt5_unify_lru\b
+src/richedit.h                 ^test_hunt5_unify_lru\b
 src/services.cpp               ^test_hunt5_unify_lru\b
 src/d2d1_internal.h            ^test_hunt5_unify_lru\b
 src/loader_image.cpp           ^test_hunt5_unify_lru\b

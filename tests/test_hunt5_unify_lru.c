@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <objbase.h>
+#include <activscp.h>
 #include <wincred.h>
 #include <rpc.h>
 #include <stdio.h>
@@ -653,6 +654,111 @@ static void test_fnv_rpc_and_destructors(void)
     }
 }
 
+/* ---- 5. JScript encodeURI/encodeURIComponent/decodeURI/decodeURIComponent ---- */
+
+typedef struct {
+    IActiveScriptSiteVtbl *lpVtbl;
+    LONG refs;
+} JsTestSite;
+
+static HRESULT STDMETHODCALLTYPE jss_qi(IActiveScriptSite *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IActiveScriptSite)) {
+        InterlockedIncrement(&((JsTestSite *)self)->refs);
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE jss_addref(IActiveScriptSite *self) { return (ULONG)InterlockedIncrement(&((JsTestSite *)self)->refs); }
+static ULONG STDMETHODCALLTYPE jss_release(IActiveScriptSite *self) { return (ULONG)InterlockedDecrement(&((JsTestSite *)self)->refs); }
+static HRESULT STDMETHODCALLTYPE jss_get_lcid(IActiveScriptSite *s, LCID *p) { (void)s; *p = 0x0409; return S_OK; }
+static HRESULT STDMETHODCALLTYPE jss_get_item(IActiveScriptSite *s, LPCOLESTR n, DWORD m, IUnknown **u, ITypeInfo **t) { (void)s; (void)n; (void)m; if (u) *u = NULL; if (t) *t = NULL; return TYPE_E_ELEMENTNOTFOUND; }
+static HRESULT STDMETHODCALLTYPE jss_get_doc(IActiveScriptSite *s, BSTR *v) { (void)s; *v = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE jss_on_term(IActiveScriptSite *s, const VARIANT *r, const EXCEPINFO *e) { (void)s; (void)r; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE jss_on_state(IActiveScriptSite *s, SCRIPTSTATE st) { (void)s; (void)st; return S_OK; }
+static HRESULT STDMETHODCALLTYPE jss_on_err(IActiveScriptSite *s, IActiveScriptError *e) { (void)s; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE jss_on_enter(IActiveScriptSite *s) { (void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE jss_on_leave(IActiveScriptSite *s) { (void)s; return S_OK; }
+
+static IActiveScriptSiteVtbl g_jss_vtbl = {
+    jss_qi, jss_addref, jss_release,
+    jss_get_lcid, jss_get_item, jss_get_doc,
+    jss_on_term, jss_on_state, jss_on_err, jss_on_enter, jss_on_leave
+};
+
+static void test_jscript_uri_pct(void)
+{
+    static const GUID CLSID_JScript_l = { 0xF414C260, 0x6AC0, 0x11CF, { 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58 } };
+    static const GUID IID_IActiveScript_l = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
+    static const GUID IID_IActiveScriptParse_l = {
+#ifdef _WIN64
+        0xC7EF7658, 0xE1EE, 0x480E, { 0x97, 0xEA, 0xD5, 0x2C, 0xB4, 0xD7, 0x6D, 0x17 }
+#else
+        0xBB1A2AE2, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 }
+#endif
+    };
+    IActiveScript *as = NULL;
+    IActiveScriptParse *parse = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_JScript_l, NULL, CLSCTX_INPROC_SERVER, &IID_IActiveScript_l, (void **)&as);
+    CHECK(SUCCEEDED(hr) && as, "CoCreateInstance(JScript) hr=%#lx", (unsigned long)hr);
+    if (!as) return;
+    hr = as->lpVtbl->QueryInterface(as, &IID_IActiveScriptParse_l, (void **)&parse);
+    CHECK(SUCCEEDED(hr) && parse, "QI(IActiveScriptParse) hr=%#lx", (unsigned long)hr);
+    if (!parse) { as->lpVtbl->Release(as); return; }
+
+    JsTestSite site = { &g_jss_vtbl, 1 };
+    CHECK(as->lpVtbl->SetScriptSite(as, (IActiveScriptSite *)&site) == S_OK, "JScript SetScriptSite");
+    CHECK(parse->lpVtbl->InitNew(parse) == S_OK, "JScript InitNew");
+    CHECK(as->lpVtbl->SetScriptState(as, SCRIPTSTATE_STARTED) == S_OK, "JScript SetScriptState");
+
+    static const WCHAR kJsUriTests[] =
+        L"(function(){\n"
+        L"  var errs = [];\n"
+        L"  function eq(n, a, b) { if (a !== b) errs.push(n + ':' + a + '!=' + b); }\n"
+        L"  function throws(n, fn) { try { fn(); errs.push(n + ':no-throw'); } catch (e) {} }\n"
+        L"  eq('encURI-res', encodeURI('http://a.b/c?d=1&e=2#f g'), 'http://a.b/c?d=1&e=2#f%20g');\n"
+        L"  eq('encURI-sur', encodeURI('\\uD83D\\uDE80'), '%F0%9F%9A%80');\n"
+        L"  eq('encComp-res', encodeURIComponent('a/b?c#d e'), 'a%2Fb%3Fc%23d%20e');\n"
+        L"  eq('encComp-sur', encodeURIComponent('\\uD83D\\uDE80'), '%F0%9F%9A%80');\n"
+        L"  throws('encURI-lone-hi', function(){ encodeURI('\\uD83D'); });\n"
+        L"  throws('encURI-lone-lo', function(){ encodeURI('\\uDE80'); });\n"
+        L"  throws('encComp-rev', function(){ encodeURIComponent('\\uDE80\\uD83D'); });\n"
+        L"  /* decodeURI MUST preserve reserved ;/?:@&=+$,# verbatim (including hex case) */\n"
+        L"  eq('decURI-res', decodeURI('a%3bb%2fc%3Fd%3ae%40f%26g%3dh%2bi%24j%2ck%23l%20m'),\n"
+        L"                   'a%3bb%2fc%3Fd%3ae%40f%26g%3dh%2bi%24j%2ck%23l m');\n"
+        L"  eq('decURI-utf8-res', decodeURI('%C3%A9%2f%F0%9F%9A%80'), '\\u00E9%2f\\uD83D\\uDE80');\n"
+        L"  eq('decComp-res', decodeURIComponent('a%2fb%3Fc%23d%20%C3%A9%F0%9F%9A%80'), 'a/b?c#d \\u00E9\\uD83D\\uDE80');\n"
+        L"  throws('decURI-trunc-before-res', function(){ decodeURI('%C3%2F'); });\n"
+        L"  throws('decURI-overlong', function(){ decodeURI('%C0%AF'); });\n"
+        L"  throws('decURI-sur', function(){ decodeURI('%ED%A0%80'); });\n"
+        L"  throws('decURI-gt10ffff', function(){ decodeURI('%F4%90%80%80'); });\n"
+        L"  throws('decURI-badpct', function(){ decodeURI('%2'); });\n"
+        L"  throws('decComp-overlong', function(){ decodeURIComponent('%C0%AF'); });\n"
+        L"  throws('decComp-sur', function(){ decodeURIComponent('%ED%A0%80'); });\n"
+        L"  return errs.length ? errs.join('; ') : 'OK';\n"
+        L"})()";
+
+    VARIANT out;
+    EXCEPINFO ei;
+    memset(&ei, 0, sizeof ei);
+    VariantInit(&out);
+    hr = parse->lpVtbl->ParseScriptText(parse, kJsUriTests, NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &out, &ei);
+    CHECK(SUCCEEDED(hr) && out.vt == VT_BSTR && out.bstrVal && wcscmp(out.bstrVal, L"OK") == 0,
+          "JScript URI tests hr=%#lx res=%ls", (unsigned long)hr,
+          (out.vt == VT_BSTR && out.bstrVal) ? out.bstrVal : L"<non-bstr>");
+    VariantClear(&out);
+    if (ei.bstrSource) SysFreeString(ei.bstrSource);
+    if (ei.bstrDescription) SysFreeString(ei.bstrDescription);
+    if (ei.bstrHelpFile) SysFreeString(ei.bstrHelpFile);
+
+    as->lpVtbl->Close(as);
+    parse->lpVtbl->Release(parse);
+    as->lpVtbl->Release(as);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -664,6 +770,7 @@ int main(void)
     test_user32_rim_lru();
     test_shell_gdi_apphelp_lru();
     test_fnv_rpc_and_destructors();
+    test_jscript_uri_pct();
     CoUninitialize();
 
     if (g_fail) {

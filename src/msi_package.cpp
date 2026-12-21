@@ -2002,7 +2002,7 @@ static UINT act_assemblies(Package *p, bool remove)
         }
         bool in_place = !key.empty();
         if (!in_place) {
-            uint64_t h = TT_FNV1A_64_OFFSET;
+            uint64_t h = TT_FNV1A_64_LEGACY_OFFSET; /* persisted WinSxS assembly dir/manifest name; keep legacy offset */
             for (char16_t ch : stem) { h ^= ch; h *= TT_FNV1A_64_PRIME; }
             char hex[20]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
             key = stem + S(hex);

@@ -2,6 +2,7 @@
  * and the RTF reader/writer (src/richedit_rtf.cpp). */
 #pragma once
 #include "titania.h"
+#include "util/fnv1a.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -72,8 +73,8 @@ std::u16string interned(uint16_t i);
 struct CFHash {
     size_t operator()(const CF &c) const
     {
-        uint64_t h = 1469598103934665603ull;
-        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        uint64_t h = TT_FNV1A_64_OFFSET;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * TT_FNV1A_64_PRIME; };
         mix(c.face); mix((uint32_t)c.height); mix(c.effects); mix(c.color); mix(c.back);
         mix(c.weight); mix((uint16_t)c.spacing); mix(c.kerning); mix(c.charset); mix(c.pitch);
         mix((uint32_t)c.offset); mix(c.ultype); mix(c.url); mix(c.lcid);
@@ -83,8 +84,8 @@ struct CFHash {
 struct PFHash {
     size_t operator()(const PF &p) const
     {
-        uint64_t h = 1469598103934665603ull;
-        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        uint64_t h = TT_FNV1A_64_OFFSET;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * TT_FNV1A_64_PRIME; };
         mix((uint32_t)p.start); mix((uint32_t)p.right); mix((uint32_t)p.offset); mix(p.align);
         mix(p.numbering); mix(p.numstyle); mix(p.numstart); mix(p.numtab); mix(p.label);
         mix((uint16_t)p.ntabs); mix((uint32_t)p.before); mix((uint32_t)p.after);

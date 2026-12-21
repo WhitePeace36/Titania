@@ -12172,16 +12172,8 @@ static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
 
 static bool script_uri_encode(const std::u16string &in, bool is_comp, std::u16string *res_out)
 {
-    for (size_t i = 0; i < in.size(); i++) {
-        char16_t c = in[i];
-        if (c >= 0xD800 && c <= 0xDBFF) {
-            if (i + 1 >= in.size() || in[i + 1] < 0xDC00 || in[i + 1] > 0xDFFF) return false;
-            i++;
-        } else if (c >= 0xDC00 && c <= 0xDFFF) {
-            return false;
-        }
-    }
-    std::string utf8 = tt_u16_to_utf8(in);
+    std::string utf8;
+    if (!tt_u16_to_utf8_strict(in, utf8)) return false;
     std::string out = tt_pct_encode_pred(utf8, [is_comp](char ch) {
         unsigned char c = (unsigned char)ch;
         if (tt_pct_is_unreserved(c) || c == '!' || c == '*' || c == '\'' || c == '(' || c == ')')
@@ -12195,27 +12187,41 @@ static bool script_uri_encode(const std::u16string &in, bool is_comp, std::u16st
     return true;
 }
 
-static bool script_uri_decode(const std::u16string &in, std::u16string *res_out)
+static bool script_uri_decode(const std::u16string &in, bool is_comp, std::u16string *res_out)
 {
     std::string utf8 = tt_u16_to_utf8(in);
     std::string out;
     out.reserve(utf8.size());
+    auto is_uri_reserved = [](uint8_t b) {
+        return b == ';' || b == '/' || b == '?' || b == ':' || b == '@' ||
+               b == '&' || b == '=' || b == '+' || b == '$' || b == ',' || b == '#';
+    };
+    std::string run;
+    auto flush_run = [&]() -> bool {
+        if (run.empty()) return true;
+        std::u16string tmp;
+        if (!tt_utf8_to_u16_strict(run.data(), run.size(), tmp)) return false;
+        out.append(run);
+        run.clear();
+        return true;
+    };
     for (size_t i = 0; i < utf8.size(); ) {
         if (utf8[i] == '%') {
-            std::string run;
-            while (i < utf8.size() && utf8[i] == '%') {
-                uint8_t b = 0;
-                if (!tt_pct_decode_byte(utf8.data(), utf8.size(), i, &b)) return false;
+            uint8_t b = 0;
+            if (!tt_pct_decode_byte(utf8.data(), utf8.size(), i, &b)) return false;
+            if (!is_comp && is_uri_reserved(b)) {
+                if (!flush_run()) return false;
+                out.append(utf8, i, 3);
+            } else {
                 run.push_back((char)b);
-                i += 3;
             }
-            std::u16string tmp;
-            if (!tt_utf8_to_u16_strict(run.data(), run.size(), tmp)) return false;
-            out.append(run);
+            i += 3;
         } else {
+            if (!flush_run()) return false;
             out.push_back(utf8[i++]);
         }
     }
+    if (!flush_run()) return false;
     *res_out = tt_utf8_to_u16(out);
     return true;
 }
@@ -12332,7 +12338,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_DECODEURI:
     case JSB_DECODEURICOMP: {
         std::u16string dec;
-        if (!script_uri_decode(arg_str(0, u"undefined"), &dec))
+        if (!script_uri_decode(arg_str(0, u"undefined"), bid == JSB_DECODEURICOMP, &dec))
             return (HRESULT)0x800A13A1u; /* URIError: invalid coding */
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(dec);
         return S_OK;
