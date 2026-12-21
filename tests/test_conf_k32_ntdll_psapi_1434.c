@@ -212,22 +212,30 @@ static void test_system_pid_info(void)
     ULONG ret = 0xdeadbeef;
     NTSTATUS_ st = pNtQuerySystemInformation(88 /* SystemProcessIdInformation */, &pii, sizeof(pii), &ret);
     CHECK(st == (NTSTATUS_)0xC0000004, "SystemProcessIdInformation(0) st=0x%lx", (unsigned long)st);
+#ifdef _WIN64
     CHECK(pii.ImageName.Length == 0 && pii.ImageName.MaximumLength > 2,
           "SystemProcessIdInformation(0) len=%u max=%u", pii.ImageName.Length, pii.ImageName.MaximumLength);
+#else
+    CHECK(pii.ImageName.Length == 0 && pii.ImageName.MaximumLength == 0,
+          "SystemProcessIdInformation(0) len=%u max=%u", pii.ImageName.Length, pii.ImageName.MaximumLength);
+#endif
     CHECK(ret == sizeof(pii), "SystemProcessIdInformation(0) ret=%lu exp %lu", (unsigned long)ret, (unsigned long)sizeof(pii));
 
-#ifdef _WIN64
-    /* Faulting Buffer on x64 still reports needed Length/MaximumLength/*ret */
+    /* Faulting Buffer: Win11 26100 x64 writes needed Length/MaximumLength/*ret; WoW64 preserves caller's ImageName and sets *ret */
     pii.ImageName.Length = 0;
     pii.ImageName.MaximumLength = 512;
     pii.ImageName.Buffer = (PWSTR)(ULONG_PTR)0x1000;
     ret = 0xdeadbeef;
     st = pNtQuerySystemInformation(88, &pii, sizeof(pii), &ret);
     CHECK(st == (NTSTATUS_)0xC0000005, "SystemProcessIdInformation(fault) st=0x%lx", (unsigned long)st);
+#ifdef _WIN64
     CHECK(pii.ImageName.Length > 0 && pii.ImageName.MaximumLength == pii.ImageName.Length + 2,
           "SystemProcessIdInformation(fault) len=%u max=%u", pii.ImageName.Length, pii.ImageName.MaximumLength);
-    CHECK(ret == sizeof(pii), "SystemProcessIdInformation(fault) ret=%lu", (unsigned long)ret);
+#else
+    CHECK(pii.ImageName.Length == 0 && pii.ImageName.MaximumLength == 512,
+          "SystemProcessIdInformation(fault) len=%u max=%u", pii.ImageName.Length, pii.ImageName.MaximumLength);
 #endif
+    CHECK(ret == sizeof(pii), "SystemProcessIdInformation(fault) ret=%lu", (unsigned long)ret);
 
     WCHAR namebuf[512];
     pii.ImageName.Length = 0;
@@ -235,7 +243,9 @@ static void test_system_pid_info(void)
     pii.ImageName.Buffer = namebuf;
     ret = 0;
     st = pNtQuerySystemInformation(88, &pii, sizeof(pii), &ret);
-    CHECK(st == 0 && pii.ImageName.Length > 0 && ret == sizeof(pii), "SystemProcessIdInformation(ok) st=0x%lx len=%u ret=%lu", (unsigned long)st, pii.ImageName.Length, (unsigned long)ret);
+    CHECK(st == 0 && pii.ImageName.Length > 0 && pii.ImageName.MaximumLength == pii.ImageName.Length + 2 && ret == sizeof(pii),
+          "SystemProcessIdInformation(ok) st=0x%lx len=%u max=%u ret=%lu",
+          (unsigned long)st, pii.ImageName.Length, pii.ImageName.MaximumLength, (unsigned long)ret);
 }
 
 /* 3. ProcessImageInformation on CREATE_SUSPENDED child + NtSuspendProcess + NtResumeThread */

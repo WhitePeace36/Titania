@@ -455,7 +455,7 @@ static void test_sysinfo_process_id_info(void)
     CHECK(pNtQSI != NULL);
     if (!pNtQSI) return;
 
-    /* 1. Success MUST preserve caller's ImageName.MaximumLength (NOT shrink it!) */
+    /* 1. Success sets ImageName.MaximumLength = Length + 2 (Win11 10.0.26100 x64 & WoW64) */
     WCHAR nb[260];
     memset(nb, 0, sizeof nb);
     PII_ pii;
@@ -468,10 +468,10 @@ static void test_sysinfo_process_id_info(void)
     CHECK(st == 0);
     CHECK(ret == sizeof pii);
     CHECK(pii.ImageName.Length > 0 && pii.ImageName.Length < sizeof nb);
-    CHECK(pii.ImageName.MaximumLength == sizeof nb);   /* preserved! */
+    CHECK(pii.ImageName.MaximumLength == pii.ImageName.Length + 2);
     CHECK(pii.ImageName.Buffer == nb);
 
-    /* 2. STATUS_INFO_LENGTH_MISMATCH leaves Length == 0 */
+    /* 2. STATUS_INFO_LENGTH_MISMATCH leaves Length == 0 and sets *ret = sizeof pii */
     pii.ProcessId = (HANDLE)(ULONG_PTR)GetCurrentProcessId();
     pii.ImageName.Length = 0;
     pii.ImageName.MaximumLength = 4;
@@ -479,6 +479,7 @@ static void test_sysinfo_process_id_info(void)
     ret = 0;
     st = pNtQSI(88, &pii, sizeof pii, &ret);
     CHECK(st == (NTSTATUS_)0xC0000004);
+    CHECK(ret == sizeof pii);
     CHECK(pii.ImageName.Length == 0);
 #ifdef _WIN64
     CHECK(pii.ImageName.MaximumLength > 4);
@@ -486,8 +487,9 @@ static void test_sysinfo_process_id_info(void)
     CHECK(pii.ImageName.MaximumLength == 4);
 #endif
 
-    /* 3. Bad ImageName.Buffer (read-only page & NULL) MUST return STATUS_ACCESS_VIOLATION
-     *    WITHOUT mutating pii.ImageName.Length, MaximumLength, Buffer, or ret! */
+    /* 3. Bad ImageName.Buffer (read-only page & NULL) returns STATUS_ACCESS_VIOLATION:
+     *    Win11 26100 x64 sets Length/MaximumLength (= Length + 2)/*ret before writing Buffer;
+     *    WoW64 preserves caller's Length/MaximumLength and still sets *ret = sizeof pii. */
     void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
     CHECK(ro != NULL);
     if (ro) {
@@ -498,10 +500,13 @@ static void test_sysinfo_process_id_info(void)
         ret = 0xDEADBEEFu;
         st = pNtQSI(88, &pii, sizeof pii, &ret);
         CHECK(st == (NTSTATUS_)0xC0000005);
-        CHECK(pii.ImageName.Length == 0);
-        CHECK(pii.ImageName.MaximumLength == 1024);
+#ifdef _WIN64
+        CHECK(pii.ImageName.Length > 0 && pii.ImageName.MaximumLength == pii.ImageName.Length + 2);
+#else
+        CHECK(pii.ImageName.Length == 0 && pii.ImageName.MaximumLength == 1024);
+#endif
         CHECK(pii.ImageName.Buffer == (WCHAR *)ro);
-        CHECK(ret == 0xDEADBEEFu);
+        CHECK(ret == sizeof pii);
         VirtualFree(ro, 0, MEM_RELEASE);
     }
 
@@ -512,10 +517,13 @@ static void test_sysinfo_process_id_info(void)
     ret = 0xCAFEBABEu;
     st = pNtQSI(88, &pii, sizeof pii, &ret);
     CHECK(st == (NTSTATUS_)0xC0000005);
-    CHECK(pii.ImageName.Length == 0);
-    CHECK(pii.ImageName.MaximumLength == 1024);
+#ifdef _WIN64
+    CHECK(pii.ImageName.Length > 0 && pii.ImageName.MaximumLength == pii.ImageName.Length + 2);
+#else
+    CHECK(pii.ImageName.Length == 0 && pii.ImageName.MaximumLength == 1024);
+#endif
     CHECK(pii.ImageName.Buffer == NULL);
-    CHECK(ret == 0xCAFEBABEu);
+    CHECK(ret == sizeof pii);
 
     /* 4. PID 4 (System): empty image name, preserves MaximumLength & Buffer */
     pii.ProcessId = (HANDLE)(ULONG_PTR)4;
