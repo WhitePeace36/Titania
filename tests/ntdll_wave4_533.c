@@ -1146,7 +1146,7 @@ static void test_proc_obj_session(void)
     US_ d2n; INIT_US(d2n, L"\\BaseNamedObjects\\Wave4Dir2");
     OA_ d2oa; INIT_OA(d2oa); d2oa.ObjectName = &d2n;
     CHECKX(pCDOx(&d2, 0x000F000F, &d2oa, d1, 1), ST_SUCCESS);
-    CHECKX(pCDOx(&d2, 0x000F000F, &d2oa, d1, 0x80), ST_INVALID_PARAMETER);
+    CHECKX(pCDOx(&d2, 0x000F000F, &d2oa, d1, 0x80), (NTSTATUS)0xC00000F3u /* STATUS_INVALID_PARAMETER_5 */);
     CHECKX(pCDOx(&d2, 0x000F000F, &d2oa, (HANDLE)(LONG_PTR)-1, 0), ST_OBJECT_TYPE_MISMATCH);
     arm_guard(guard_page);
     CHECKX(pCDOx((HANDLE *)guard_page, 0x000F000F, &d2oa, NULL, 0), ST_GUARD);

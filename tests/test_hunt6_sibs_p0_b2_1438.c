@@ -13,7 +13,7 @@
  *  4. Deeply nested MSXML DOM getElementsByTagName (5000 levels) & deep GDI+ GdipCombineRegionRectI -> GdipGetRegionData without stack overflow
  *  5. mmioRenameA refusing to clobber an existing file
  *  6. Eventless overlapped ReadDirectoryChangesW keeping WaitForSingleObject(hDir, 0) == WAIT_TIMEOUT while pending
- *  7. NtSubmitIoRing probe-before-handle precedence (bad timeout ptr + invalid handle -> STATUS_ACCESS_VIOLATION)
+ *  7. NtSubmitIoRing handle-before-optional-timeout precedence (Win11 10.0.26100)
  *  8. AtlMarshalPtrInProc / AtlAxAttachControl (wave_873:171-172)
  */
 #define COBJMACROS
@@ -796,24 +796,38 @@ static void test_dirwatch_eventless_ov(void)
     RemoveDirectoryA(dpath);
 }
 
-/* ===================================================================== 7. NtSubmitIoRing probe-before-handle */
+/* ===================================================================== 7. NtSubmitIoRing handle-before-timeout */
 static void test_nt_submit_ioring_probe_order(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     CHECK(nt != NULL, "GetModuleHandleA(ntdll.dll)");
     if (!nt) return;
+    typedef LONG (WINAPI *nt_create_t)(HANDLE *, ULONG, const void *, ULONG, PVOID);
     typedef LONG (WINAPI *nt_submit_t)(HANDLE, ULONG, ULONG, const LONGLONG *);
-    nt_submit_t pSubmit = (nt_submit_t)GetProcAddress(nt, "NtSubmitIoRing");
-    CHECK(pSubmit != NULL, "NtSubmitIoRing exported");
-    if (!pSubmit) return;
+    nt_create_t pCreate = (nt_create_t)(void *)GetProcAddress(nt, "NtCreateIoRing");
+    nt_submit_t pSubmit = (nt_submit_t)(void *)GetProcAddress(nt, "NtSubmitIoRing");
+    CHECK(pCreate != NULL && pSubmit != NULL, "NtCreateIoRing & NtSubmitIoRing exported");
+    if (!pCreate || !pSubmit) return;
 
-    /* Bad timeout pointer + invalid handle -> STATUS_ACCESS_VIOLATION (0xC0000005), NOT STATUS_INVALID_HANDLE */
+    /* Win11 10.0.26100 validates handles before probing the optional timeout pointer */
     LONG st = pSubmit((HANDLE)(uintptr_t)0xdeadbeef, 0, 0, (const LONGLONG *)(uintptr_t)0x1000);
-    CHECK((DWORD)st == 0xC0000005u, "NtSubmitIoRing(bad handle, bad timeout) -> STATUS_ACCESS_VIOLATION");
+    CHECK((DWORD)st == 0xC0000008u, "NtSubmitIoRing(bad handle, bad timeout) -> STATUS_INVALID_HANDLE");
 
-    /* NULL timeout + invalid handle -> STATUS_INVALID_HANDLE (0xC0000008) */
+    st = pSubmit((HANDLE)(LONG_PTR)-2, 0, 0, (const LONGLONG *)(uintptr_t)0x1000);
+    CHECK((DWORD)st == 0xC0000024u, "NtSubmitIoRing(pseudo -2, bad timeout) -> STATUS_OBJECT_TYPE_MISMATCH");
+
     st = pSubmit((HANDLE)(uintptr_t)0xdeadbeef, 0, 0, NULL);
     CHECK((DWORD)st == 0xC0000008u, "NtSubmitIoRing(bad handle, NULL timeout) -> STATUS_INVALID_HANDLE");
+
+    HANDLE hRing = NULL;
+    ULONG ver = 300;
+    st = pCreate(&hRing, sizeof(ver), &ver, 0, NULL);
+    CHECK(st == 0 && hRing != NULL, "NtCreateIoRing succeeded");
+    if (hRing) {
+        st = pSubmit(hRing, 0, 0, (const LONGLONG *)(uintptr_t)0x1000);
+        CHECK((DWORD)st == 0xC0000005u, "NtSubmitIoRing(valid handle, bad timeout) -> STATUS_ACCESS_VIOLATION");
+        CloseHandle(hRing);
+    }
 }
 
 int main(void)

@@ -249,7 +249,7 @@ NTSTATUS open_hive_root(const void *oa, HANDLE *h, tt::Ref &ref_out, std::string
 {
     *h = nullptr;
     ref_out = tt::Ref();
-    if (NTSTATUS st = tt_nt_open_key_ex_internal(h, KEY_READ_, oa, 0, true)) return st;
+    if (NTSTATUS st = tt_nt_open_key_ex_internal(h, KEY_READ_ | 0x0100u /* KEY_WOW64_64KEY */, oa, 0, true)) return st;
     tt::Ref r = tt::handle(*h, TT_OBJ_KEY);
     NTSTATUS st = !r || !key_path(r, path) ? ST_INVALID_PARAMETER : is_hive_root_path(path) ? ST_OK : ST_INVALID_PARAMETER;
     if (st) {
@@ -1655,8 +1655,6 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
 static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, const int64_t *timeout)
 {
     (void)wait_ops;
-    NTSTATUS st = 0;
-    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
@@ -1666,6 +1664,8 @@ static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, 
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x0002u /* IORING_WRITE */)) return ST_ACCESS_DENIED;
     }
+    NTSTATUS st = 0;
+    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (flags & ~1u) return ST_INVALID_PARAMETER;
     auto *io = (IoRingObj *)r->u.custom.data;
     pthread_mutex_lock(&io->mu);
