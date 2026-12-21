@@ -1955,27 +1955,22 @@ struct WvtPacker {
 pthread_mutex_t known_usages_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<void *> *g_known_usage_allocs;
 
+static WINAPI BOOL collect_known_usage_cb(const void *info, void *arg)
+{
+    if (info && arg) static_cast<std::vector<const void *> *>(arg)->push_back(info);
+    return TRUE;
+}
+
 static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
 {
     if (!usages || !tt_mem_writable(usages, sizeof *usages)) return fail(ERROR_INVALID_PARAMETER);
     if (action == 1) {
-        typedef const void *(WINAPI *find_oid_t)(DWORD, void *, DWORD);
-        auto fn_find = (find_oid_t)tt_builtin_lookup("crypt32", "CryptFindOIDInfo");
-        if (!fn_find) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-        static const char *const eku_oids[] = {
-            "1.3.6.1.5.5.7.3.1", /* Server Authentication */
-            "1.3.6.1.5.5.7.3.2", /* Client Authentication */
-            "1.3.6.1.5.5.7.3.3", /* Code Signing */
-            "1.3.6.1.5.5.7.3.4", /* Secure Email */
-            "1.3.6.1.5.5.7.3.8", /* Time Stamping */
-            "1.3.6.1.5.5.7.3.9", /* OCSP Signing */
-            "1.3.6.1.4.1.311.10.3.4", /* Encrypting File System */
-        };
+        typedef BOOL (WINAPI *enum_oid_cb_t)(const void *, void *);
+        typedef BOOL (WINAPI *enum_oid_t)(DWORD, DWORD, void *, enum_oid_cb_t);
+        auto fn_enum = (enum_oid_t)tt_builtin_lookup("crypt32", "CryptEnumOIDInfo");
+        if (!fn_enum) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         std::vector<const void *> list;
-        for (const char *oid : eku_oids) {
-            const void *info = fn_find(1 /* CRYPT_OID_INFO_OID_KEY */, (void *)oid, 7 /* CRYPT_ENHKEY_USAGE_OID_GROUP_ID */);
-            if (info) list.push_back(info);
-        }
+        fn_enum(7 /* CRYPT_ENHKEY_USAGE_OID_GROUP_ID */, 0, &list, collect_known_usage_cb);
         size_t alloc_bytes = (list.size() + 1) * sizeof(const void *);
         const void **arr = (const void **)tt_heap_alloc(alloc_bytes, true);
         if (!arr) return fail(14 /* ERROR_OUTOFMEMORY */);

@@ -2712,8 +2712,62 @@ static HRESULT create_still_image(const GUID &, const GUID &riid, void **ppv)
     return create_still_image_agg(nullptr, riid, ppv);
 }
 
-TT_GUID(CLSID_WiaDevMgr_, 0xa1f4e726, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
-TT_GUID(IID_IWiaDevMgr_,  0x5eb2502a, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
+TT_GUID(CLSID_WiaDevMgr_,       0xa1f4e726, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
+TT_GUID(IID_IWiaDevMgr_,        0x5eb2502a, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
+TT_GUID(CLSID_WiaDevMgr2_,      0xb6c292bc, 0x7c88, 0x41ee, 0x8b, 0x54, 0x8e, 0xc9, 0x26, 0x17, 0xe5, 0x99);
+TT_GUID(IID_IWiaDevMgr2_,       0x79c07cf1, 0xcbdd, 0x41ee, 0x8e, 0xc3, 0xf0, 0x00, 0x80, 0xca, 0xda, 0x7a);
+TT_GUID(IID_IEnumWIA_DEV_INFO_, 0x5e38b83c, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
+
+static constexpr HRESULT WIA_ERROR_OFFLINE_         = (HRESULT)0x80210005;
+static constexpr HRESULT WIA_S_NO_DEVICE_AVAILABLE_ = (HRESULT)0x80210015;
+
+struct IEnumWIA_DEV_INFO_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(void **ppIEnum) = 0;
+    virtual HRESULT WINAPI GetCount(ULONG *celt) = 0;
+};
+
+struct EnumWiaDevInfoImpl final : IEnumWIA_DEV_INFO_sat {
+    std::atomic<ULONG> ref_{1};
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IEnumWIA_DEV_INFO_) {
+            AddRef(); *ppv = static_cast<IEnumWIA_DEV_INFO_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *pceltFetched) override {
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_POINTER;
+        if (celt > 0) {
+            size_t bytes = 0;
+            if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes))
+                return E_POINTER;
+        }
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (pceltFetched) *pceltFetched = 0;
+        return celt == 0 ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override { return celt == 0 ? S_OK : S_FALSE; }
+    HRESULT WINAPI Reset() override { return S_OK; }
+    HRESULT WINAPI Clone(void **ppIEnum) override {
+        if (!ppIEnum || !tt_mem_writable(ppIEnum, sizeof(void *))) return E_POINTER;
+        auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
+        if (!e) { *ppIEnum = nullptr; return E_OUTOFMEMORY; }
+        *ppIEnum = static_cast<IEnumWIA_DEV_INFO_sat *>(e);
+        return S_OK;
+    }
+    HRESULT WINAPI GetCount(ULONG *celt) override {
+        if (!celt || !tt_mem_writable(celt, sizeof(ULONG))) return E_POINTER;
+        *celt = 0;
+        return S_OK;
+    }
+};
 
 struct IWiaDevMgr_sat : tt::IUnknown {
     virtual HRESULT WINAPI EnumDeviceInfo(LONG lFlag, void **ppIEnum) = 0;
@@ -2740,30 +2794,152 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
-    HRESULT WINAPI CreateDevice(BSTR, void **pp) override { if (pp) *pp = nullptr; return (HRESULT)0x80210005; /* WIA_ERROR_OFFLINE */ }
-    HRESULT WINAPI SelectDeviceDlg(HWND, LONG, LONG, BSTR *id, void **pp) override { if (id) *id = nullptr; if (pp) *pp = nullptr; return S_FALSE; }
-    HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override { if (id) *id = nullptr; return S_FALSE; }
-    HRESULT WINAPI GetImageDlg(HWND, LONG, LONG, LONG, void *, BSTR, GUID *) override { return S_FALSE; }
-    HRESULT WINAPI RegisterEventCallbackProgram(LONG, BSTR, const GUID *, BSTR, BSTR, BSTR, BSTR) override { return S_OK; }
+    HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
+        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = static_cast<IEnumWIA_DEV_INFO_sat *>(e);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateDevice(BSTR id, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        if (!id) return E_INVALIDARG;
+        return WIA_ERROR_OFFLINE_;
+    }
+    HRESULT WINAPI SelectDeviceDlg(HWND, LONG, LONG, BSTR *id, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (id && !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
+        if (id) *id = nullptr;
+        *pp = nullptr;
+        return WIA_S_NO_DEVICE_AVAILABLE_;
+    }
+    HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override {
+        if (!id || !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
+        *id = nullptr;
+        return WIA_S_NO_DEVICE_AVAILABLE_;
+    }
+    HRESULT WINAPI GetImageDlg(HWND, LONG, LONG, LONG, void *, BSTR, GUID *fmt) override {
+        if (fmt && !tt_mem_writable(fmt, sizeof(GUID))) return E_POINTER;
+        return WIA_S_NO_DEVICE_AVAILABLE_;
+    }
+    HRESULT WINAPI RegisterEventCallbackProgram(LONG, BSTR, const GUID *ev, BSTR, BSTR, BSTR, BSTR) override {
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID))) return E_INVALIDARG;
+        return S_OK;
+    }
     HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *ev, tt::IUnknown *cb, tt::IUnknown **pp) override {
         if (pp) {
             if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
         }
-        if (!ev || !cb) return E_INVALIDARG;
-        return (HRESULT)0x80210005; /* WIA_ERROR_OFFLINE */
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !cb || !sat_unk_vtable_ok(cb)) return E_INVALIDARG;
+        return WIA_ERROR_OFFLINE_;
     }
-    HRESULT WINAPI RegisterEventCallbackCLSID(LONG, BSTR, const GUID *, const GUID *, BSTR, BSTR, BSTR) override { return S_OK; }
+    HRESULT WINAPI RegisterEventCallbackCLSID(LONG, BSTR, const GUID *ev, const GUID *clsid, BSTR, BSTR, BSTR) override {
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
+        return S_OK;
+    }
     HRESULT WINAPI AddDeviceDlg(HWND, LONG) override { return S_FALSE; }
+};
+
+struct IWiaDevMgr2_sat : tt::IUnknown {
+    virtual HRESULT WINAPI EnumDeviceInfo(LONG lFlags, void **ppIEnum) = 0;
+    virtual HRESULT WINAPI CreateDevice(LONG lFlags, BSTR bstrDeviceID, void **ppWiaItem2Root) = 0;
+    virtual HRESULT WINAPI SelectDeviceDlg(HWND hwndParent, LONG lDeviceType, LONG lFlags, BSTR *pbstrDeviceID, void **ppItemRoot) = 0;
+    virtual HRESULT WINAPI SelectDeviceDlgID(HWND hwndParent, LONG lDeviceType, LONG lFlags, BSTR *pbstrDeviceID) = 0;
+    virtual HRESULT WINAPI RegisterEventCallbackInterface(LONG lFlags, BSTR bstrDeviceID, const GUID *pEventGUID, tt::IUnknown *pIWiaEventCallback, tt::IUnknown **pEventObject) = 0;
+    virtual HRESULT WINAPI RegisterEventCallbackProgram(LONG lFlags, BSTR bstrDeviceID, const GUID *pEventGUID, BSTR bstrFullAppName, BSTR bstrCommandLineArg, BSTR bstrName, BSTR bstrDescription, BSTR bstrIcon) = 0;
+    virtual HRESULT WINAPI RegisterEventCallbackCLSID(LONG lFlags, BSTR bstrDeviceID, const GUID *pEventGUID, const GUID *pClsID, BSTR bstrName, BSTR bstrDescription, BSTR bstrIcon) = 0;
+    virtual HRESULT WINAPI GetImageDlg(LONG lFlags, BSTR bstrDeviceID, HWND hwndParent, BSTR bstrFolderName, BSTR bstrFilename, LONG *plNumFiles, BSTR **ppbstrFilePaths, void **ppItem) = 0;
+};
+
+struct WiaDevMgr2Impl final : IWiaDevMgr2_sat {
+    std::atomic<ULONG> ref_{1};
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr2_) {
+            AddRef(); *ppv = static_cast<IWiaDevMgr2_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI EnumDeviceInfo(LONG, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        auto *e = new (std::nothrow) EnumWiaDevInfoImpl();
+        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = static_cast<IEnumWIA_DEV_INFO_sat *>(e);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateDevice(LONG, BSTR id, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        if (!id) return E_INVALIDARG;
+        return WIA_ERROR_OFFLINE_;
+    }
+    HRESULT WINAPI SelectDeviceDlg(HWND, LONG, LONG, BSTR *id, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (id && !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
+        if (id) *id = nullptr;
+        *pp = nullptr;
+        return WIA_S_NO_DEVICE_AVAILABLE_;
+    }
+    HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override {
+        if (!id || !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
+        *id = nullptr;
+        return WIA_S_NO_DEVICE_AVAILABLE_;
+    }
+    HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *ev, tt::IUnknown *cb, tt::IUnknown **pp) override {
+        if (pp) {
+            if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+        }
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !cb || !sat_unk_vtable_ok(cb)) return E_INVALIDARG;
+        return WIA_ERROR_OFFLINE_;
+    }
+    HRESULT WINAPI RegisterEventCallbackProgram(LONG, BSTR, const GUID *ev, BSTR, BSTR, BSTR, BSTR, BSTR) override {
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID))) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI RegisterEventCallbackCLSID(LONG, BSTR, const GUID *ev, const GUID *clsid, BSTR, BSTR, BSTR) override {
+        if (!ev || !tt_mem_readable(ev, sizeof(GUID)) || !clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI GetImageDlg(LONG, BSTR, HWND, BSTR, BSTR, LONG *nfiles, BSTR **paths, void **item) override {
+        if (nfiles && !tt_mem_writable(nfiles, sizeof(LONG))) return E_POINTER;
+        if (paths && !tt_mem_writable(paths, sizeof(BSTR *))) return E_POINTER;
+        if (item && !tt_mem_writable(item, sizeof(void *))) return E_POINTER;
+        if (nfiles) *nfiles = 0;
+        if (paths) *paths = nullptr;
+        if (item) *item = nullptr;
+        return WIA_S_NO_DEVICE_AVAILABLE_;
+    }
 };
 
 static HRESULT create_wia_devmgr(const GUID &riid, void **ppv)
 {
-    if (!ppv) return E_POINTER;
+    HRESULT err = E_POINTER;
+    const GUID *piid = sat_probe_qi(riid, ppv, &err);
+    if (!piid) return err;
+    *ppv = nullptr;
     WiaDevMgrImpl *w = new (std::nothrow) WiaDevMgrImpl();
     if (!w) return E_OUTOFMEMORY;
-    HRESULT hr = w->QueryInterface(riid, ppv);
+    HRESULT hr = w->QueryInterface(*piid, ppv);
+    w->Release();
+    return hr;
+}
+
+static HRESULT create_wia_devmgr2(const GUID &riid, void **ppv)
+{
+    HRESULT err = E_POINTER;
+    const GUID *piid = sat_probe_qi(riid, ppv, &err);
+    if (!piid) return err;
+    *ppv = nullptr;
+    WiaDevMgr2Impl *w = new (std::nothrow) WiaDevMgr2Impl();
+    if (!w) return E_OUTOFMEMORY;
+    HRESULT hr = w->QueryInterface(*piid, ppv);
     w->Release();
     return hr;
 }
@@ -3568,6 +3744,7 @@ __attribute__((constructor)) static void tt_reg_mime_html_cf(void) {
 }
 TT_COM_CLASS_AGG(StillImage,      CLSID_StillImage_,          create_still_image_agg)
 TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
+TT_COM_CLASS(WiaDevMgr2,          CLSID_WiaDevMgr2_,          create_wia_devmgr2)
 
 /* ==================================================================
  * EXPORTED FUNCTIONS: 1. NDDEAPI (26 exports)
@@ -4963,9 +5140,92 @@ static WINAPI LPWSTR tt_BrandingFormatString(LPCWSTR format)
 }
 
 /* wiaservc (1) & srvsvc (1) */
+static void *g_wia_svc_status = nullptr;
+static HANDLE g_wia_stop_event = nullptr;
+static DWORD g_wia_svc_state = 1; /* SERVICE_STOPPED */
+
+static void wia_svc_report(DWORD state, DWORD exit_code, DWORD wait_hint)
+{
+    auto set_stat = sat_api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus");
+    void *h = __atomic_load_n(&g_wia_svc_status, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_wia_svc_state, state, __ATOMIC_RELEASE);
+    DWORD accepted = (state == 4 /* SERVICE_RUNNING */) ? (1u /* STOP */ | 4u /* SHUTDOWN */) : 0u;
+    DWORD st[7] = { 0x20u /* SERVICE_WIN32_SHARE_PROCESS */, state, accepted, exit_code, 0u, 0u, wait_hint };
+    if (set_stat && h) set_stat(h, st);
+}
+
+static WINAPI DWORD wia_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
+{
+    if (ctrl == 1 /* STOP */ || ctrl == 5 /* SHUTDOWN */) {
+        wia_svc_report(3 /* SERVICE_STOP_PENDING */, 0, 0);
+        HANDLE ev = __atomic_load_n(&g_wia_stop_event, __ATOMIC_ACQUIRE);
+        auto set_ev = sat_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent");
+        if (set_ev && ev) set_ev(ev);
+        return 0;
+    }
+    if (ctrl == 4 /* INTERROGATE */) {
+        wia_svc_report(__atomic_load_n(&g_wia_svc_state, __ATOMIC_ACQUIRE), 0, 0);
+        return 0;
+    }
+    return 120; /* ERROR_CALL_NOT_IMPLEMENTED */
+}
+
+static HRESULT create_wia_dispatch(const GUID &clsid, const GUID &riid, void **ppv)
+{
+    if (clsid == CLSID_WiaDevMgr2_) return create_wia_devmgr2(riid, ppv);
+    return create_wia_devmgr(riid, ppv);
+}
+
 static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
 {
-    if (argc && argv && tt_mem_readable(argv, sizeof(LPWSTR))) (void)argv[0];
+    const WCHAR *name = (const WCHAR *)u"stisvc";
+    if (argc) {
+        size_t n = 0;
+        if (!argv || !tt_mem_readable(argv, sizeof(*argv)) || !argv[0] || !tt_safe_cwcsnlen(argv[0], 256, &n) || !n)
+            return;
+        name = argv[0];
+    }
+    auto reg_ctrl = sat_api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
+        "advapi32", "RegisterServiceCtrlHandlerExW");
+    void *h = reg_ctrl ? reg_ctrl(name, wia_svc_ctrl, nullptr) : nullptr;
+    if (!h) return; /* Not started by the SCM */
+    __atomic_store_n(&g_wia_svc_status, h, __ATOMIC_RELEASE);
+    wia_svc_report(2 /* SERVICE_START_PENDING */, 0, 3000);
+
+    auto create_ev = sat_api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+    auto wait_one = sat_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+    auto close_h = sat_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    HANDLE ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    if (!ev) {
+        wia_svc_report(1 /* SERVICE_STOPPED */, tt_get_last_error(), 0);
+        return;
+    }
+
+    auto co_init = sat_api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx");
+    auto co_uninit = sat_api<void (WINAPI *)(void)>("ole32", "CoUninitialize");
+    auto co_reg = sat_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *)>("ole32", "CoRegisterClassObject");
+    auto co_rev = sat_api<HRESULT (WINAPI *)(DWORD)>("ole32", "CoRevokeClassObject");
+    bool com_inited = co_init && SUCCEEDED(co_init(nullptr, 0 /* COINIT_MULTITHREADED */));
+    DWORD cookie1 = 0, cookie2 = 0;
+    if (com_inited && co_reg) {
+        auto *cf1 = new (std::nothrow) GenericClassFactory(CLSID_WiaDevMgr_, create_wia_dispatch);
+        if (cf1) { co_reg(&CLSID_WiaDevMgr_, cf1, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie1); cf1->Release(); }
+        auto *cf2 = new (std::nothrow) GenericClassFactory(CLSID_WiaDevMgr2_, create_wia_dispatch);
+        if (cf2) { co_reg(&CLSID_WiaDevMgr2_, cf2, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie2); cf2->Release(); }
+    }
+
+    __atomic_store_n(&g_wia_stop_event, ev, __ATOMIC_RELEASE);
+    wia_svc_report(4 /* SERVICE_RUNNING */, 0, 0);
+    if (wait_one) wait_one(ev, 0xFFFFFFFFu /* INFINITE */);
+
+    __atomic_store_n(&g_wia_stop_event, nullptr, __ATOMIC_RELEASE);
+    if (co_rev) {
+        if (cookie1) co_rev(cookie1);
+        if (cookie2) co_rev(cookie2);
+    }
+    if (com_inited && co_uninit) co_uninit();
+    if (close_h) close_h(ev);
+    wia_svc_report(1 /* SERVICE_STOPPED */, 0, 0);
 }
 static WINAPI void tt_srvsvc_ServiceMain(DWORD argc, LPWSTR *argv)
 {

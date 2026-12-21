@@ -213,18 +213,21 @@ struct LogFile {
                 h = { 48, LFLE, 1, 1, 48, 48, 1, 1, 0, 0, 0, 48 };   /* new: the first record will be number 1 */
                 ELFEOF e = eof_of(h);
                 if (!pwrite_all(fd, &h, sizeof h, 0) || !pwrite_all(fd, &e, sizeof e, 48)) { close(); err = ERROR_ACCESS_DENIED; return false; }
-                if (log == "System") {
-                    /* Seed initial Windows System boot records (incl. EVENT_EventlogStarted 0x80001775). */
+                if (log == "System" || log == "Application") {
+                    /* Seed initial Windows startup records (System: incl. EVENT_EventlogStarted 0x80001775; Application: 1 startup record). */
                     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
                     WCHAR comp[64] = { 0 }; DWORD cn = 64;
                     if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
                     uint8_t zeros[24] = {};
                     std::vector<std::u16string> empty_strs;
                     DWORD now = (DWORD)time(NULL);
-                    for (int k = 0; k < 10; k++) {
+                    int nseed = (log == "System") ? 10 : 1;
+                    for (int k = 0; k < nseed; k++) {
                         EVREC r = {};
                         r.TimeGenerated = r.TimeWritten = now;
-                        r.EventID = k == 0 ? 0x80001775u /* EVENT_EventlogStarted */ : (0x40001776u + (DWORD)k);
+                        r.EventID = (log == "System")
+                            ? (k == 0 ? 0x80001775u /* EVENT_EventlogStarted */ : (0x40001776u + (DWORD)k))
+                            : 0x40000001u;
                         r.EventType = 4 /* EVENTLOG_INFORMATION_TYPE */;
                         std::vector<uint8_t> rec = build(false, r, u"EventLog", (const char16_t *)comp, nullptr, 0, empty_strs, zeros, sizeof zeros);
                         append(rec, 20u << 20, 0);

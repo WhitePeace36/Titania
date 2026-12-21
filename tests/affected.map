@@ -7456,3 +7456,7 @@ src/d3d10.cpp                  ^hostile_qi_a_1436\b
 src/d3dcompiler_link.cpp       ^hostile_qi_a_1436\b
 src/util/live_com.h            ^hostile_qi_a_1436\b
 tests/test_hostile_qi_a_1436.c ^hostile_qi_a_1436\b
+src/p4_satellites.cpp          ^conf_wia_sched_advapi_1436\b
+src/eventlog.cpp               ^conf_wia_sched_advapi_1436\b
+src/wintrust_cat.cpp           ^conf_wia_sched_advapi_1436\b
+tests/test_conf_wia_sched_advapi_1436.c ^conf_wia_sched_advapi_1436\b
