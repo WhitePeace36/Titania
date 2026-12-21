@@ -19,6 +19,7 @@ static int fails;
 static volatile LONG g_walk_ready;
 static volatile ULONG_PTR g_seen_bx;
 static volatile LONG g_alt_ran;
+static volatile LONG g_detour_ran;
 
 static __attribute__((noinline)) DWORD WINAPI stack_walk_worker(void *arg)
 {
@@ -57,6 +58,15 @@ static void alt_target(void)
 {
     InterlockedExchange(&g_alt_ran, 1);
     ExitThread(77);
+}
+
+/* Detour matching SuspendThread(HANDLE)'s ABI: called via PC-only SetThreadContext redirect while
+ * self-suspended (SP untouched at w->slot, *w->slot restored to return address in stack_walk_worker). */
+static DWORD WINAPI pc_only_detour(HANDLE h)
+{
+    (void)h;
+    InterlockedExchange(&g_detour_ran, 1);
+    return 0;
 }
 
 static void wait_suspended(HANDLE th)
@@ -205,6 +215,29 @@ static void test_self_suspend_stack_walk(void)
     CHECK(GetExitCodeThread(th, &code) && code == 77 && g_alt_ran == 1,
           "redirect failed: code=%lu alt_ran=%ld", (unsigned long)code, (long)g_alt_ran);
     CloseHandle(th);
+
+    /* 1d. PC-only redirect via SetThreadContext (SP untouched) while self-suspended:
+     * detour must run at shown SP (w->slot with restored return address) and return cleanly to caller */
+    g_walk_ready = 0;
+    g_detour_ran = 0;
+    th = CreateThread(NULL, 0, stack_walk_worker, (void *)0, 0, NULL);
+    CHECK(th != NULL, "CreateThread pc-only redirect failed");
+    wait_suspended(th);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    CHECK(GetThreadContext(th, &ctx), "GetThreadContext pc-only redirect failed");
+#ifdef _WIN64
+    ctx.Rip = (DWORD64)(ULONG_PTR)pc_only_detour;
+#else
+    ctx.Eip = (DWORD)(ULONG_PTR)pc_only_detour;
+#endif
+    CHECK(SetThreadContext(th, &ctx), "SetThreadContext pc-only redirect failed");
+    CHECK(ResumeThread(th) == 1, "ResumeThread pc-only redirect failed");
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "pc-only redirect worker did not exit");
+    code = 0;
+    CHECK(GetExitCodeThread(th, &code) && code == 42 && g_detour_ran == 1,
+          "pc-only redirect failed: code=%lu detour_ran=%ld", (unsigned long)code, (long)g_detour_ran);
+    CloseHandle(th);
 }
 
 #ifdef _WIN64
@@ -257,13 +290,15 @@ static void test_wow64_symopt_32bit(void)
     typedef BOOL (WINAPI *pSymCleanup_t)(HANDLE);
     typedef BOOL (WINAPI *pEnumLoadedW64_t)(HANDLE, PENUMLOADED_MODULES_CALLBACKW64, PVOID);
     typedef BOOL (WINAPI *pSymEnumW64_t)(HANDLE, PSYM_ENUMMODULES_CALLBACKW64, PVOID);
+    typedef BOOL (WINAPI *pSymRefresh_t)(HANDLE);
     pSymGetOptions_t pGetOpt = (pSymGetOptions_t)GetProcAddress(hdbg, "SymGetOptions");
     pSymSetOptions_t pSetOpt = (pSymSetOptions_t)GetProcAddress(hdbg, "SymSetOptions");
     pSymInitialize_t pInit   = (pSymInitialize_t)GetProcAddress(hdbg, "SymInitialize");
     pSymCleanup_t pClean     = (pSymCleanup_t)GetProcAddress(hdbg, "SymCleanup");
     pEnumLoadedW64_t pEnumL  = (pEnumLoadedW64_t)GetProcAddress(hdbg, "EnumerateLoadedModulesW64");
     pSymEnumW64_t pSymEnum   = (pSymEnumW64_t)GetProcAddress(hdbg, "SymEnumerateModulesW64");
-    if (!pGetOpt || !pSetOpt || !pInit || !pClean || !pEnumL || !pSymEnum) return;
+    pSymRefresh_t pRefresh   = (pSymRefresh_t)GetProcAddress(hdbg, "SymRefreshModuleList");
+    if (!pGetOpt || !pSetOpt || !pInit || !pClean || !pEnumL || !pSymEnum || !pRefresh) return;
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -288,6 +323,13 @@ static void test_wow64_symopt_32bit(void)
     CHECK(pInit(pi.hProcess, NULL, TRUE), "SymInitialize (default) failed: %lu", GetLastError());
     CHECK(pSymEnum(pi.hProcess, sym_cb_w, &sc0), "SymEnumerateModulesW64 (default) failed");
     CHECK(sc0.exe == 1 && sc0.total == 1, "default sym: total=%u exe=%u (want 1/1)", sc0.total, sc0.exe);
+
+    /* Toggle SYMOPT_INCLUDE_32BIT_MODULES on and SymRefreshModuleList on same initialized handle */
+    pSetOpt(old_opt | SYMOPT_INCLUDE_32BIT_MODULES);
+    CHECK(pRefresh(pi.hProcess), "SymRefreshModuleList (+32bit) failed: %lu", GetLastError());
+    struct mod_counts scr = {0, 0, ec0.exe_base};
+    CHECK(pSymEnum(pi.hProcess, sym_cb_w, &scr), "SymEnumerateModulesW64 (refresh +32bit) failed");
+    CHECK(scr.exe == 1 && scr.total > 2, "refresh +32bit sym: total=%u exe=%u (want >2/1)", scr.total, scr.exe);
     pClean(pi.hProcess);
 
     /* With SYMOPT_INCLUDE_32BIT_MODULES: all 32-bit modules, enum visits .exe twice, sym once */

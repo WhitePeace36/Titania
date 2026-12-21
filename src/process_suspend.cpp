@@ -1297,6 +1297,7 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c, bool self_susp =
 static void pe_apply(CONTEXT *live, const CONTEXT *set, const CONTEXT *shown)
 {
     uintptr_t sp = CTX_SP(live);
+    bool leaf = CTX_PC(live) != CTX_PC(shown);   /* self-suspend showed an ntdll leaf frame at w->slot */
 #ifdef __x86_64__
     DWORD64 ret_ax = live->Rax;
 #else
@@ -1319,8 +1320,10 @@ static void pe_apply(CONTEXT *live, const CONTEXT *set, const CONTEXT *shown)
     live->Ecx = set->Ecx;
 #endif
     live->EFlags = set->EFlags;
-    if (CTX_SP(set) != CTX_SP(shown))
-        CTX_SP(live) = same_pc ? (sp + (CTX_SP(set) - CTX_SP(shown))) : CTX_SP(set);
+    if (!same_pc && (leaf || CTX_SP(set) != CTX_SP(shown)))
+        CTX_SP(live) = CTX_SP(set);
+    else if (CTX_SP(set) != CTX_SP(shown))
+        CTX_SP(live) = sp + (CTX_SP(set) - CTX_SP(shown));
 }
 static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
 {
