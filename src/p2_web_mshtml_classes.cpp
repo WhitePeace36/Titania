@@ -4080,13 +4080,74 @@ public:
             query_bind_info(pOIBindInfo);
             if (!starts_with_ci(url, u"mk:")) return INET_E_INVALID_URL_m;
             if (pOIProtSink) {
-                static const WCHAR kEmpty[] = { 0 };
-                static const WCHAR kMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
-                pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, kEmpty);
-                pOIProtSink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, kMime);
-                pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 2 /* ERROR_FILE_NOT_FOUND */, nullptr);
+                pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr);
+                pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, nullptr);
             }
-            return INET_E_RESOURCE_NOT_FOUND_m;
+            std::u16string rest = url.substr(3);
+            std::u16string cache_name = rest;
+            std::u16string parse_name = rest;
+            if (!rest.empty() && rest[0] == u'@') {
+                size_t col = rest.find(u':', 1);
+                if (col != std::u16string::npos) {
+                    cache_name = rest.substr(col + 1);
+                    parse_name = rest.substr(1);
+                }
+            }
+            auto fmd = lookup_api<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
+            if (fmd && pOIProtSink) {
+                WCHAR *mime_alloc = nullptr;
+                if (!err_hr(fmd(nullptr, (const WCHAR *)cache_name.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0)) && mime_alloc && *mime_alloc) {
+                    pOIProtSink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, mime_alloc);
+                    tt_CoTaskMemFree(mime_alloc);
+                }
+            }
+            auto cbc = lookup_api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+            auto mkp = lookup_api<HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **)>("ole32", "MkParseDisplayName");
+            std::vector<uint8_t> body;
+            bool ok = false;
+            if (cbc && mkp && !parse_name.empty()) {
+                ttcom::IBindCtx *bctx = nullptr;
+                if (!err_hr(cbc(0, &bctx)) && bctx) {
+                    ULONG eaten = 0;
+                    ttcom::IMoniker *mon = nullptr;
+                    if (!err_hr(mkp(bctx, (const WCHAR *)parse_name.c_str(), &eaten, &mon)) && mon) {
+                        IStream_m *stm = nullptr;
+                        if (!err_hr(mon->BindToStorage(bctx, nullptr, IID_IStream_m, (void **)&stm)) && stm) {
+                            uint8_t chunk[16384];
+                            ok = true;
+                            for (;;) {
+                                ULONG got = 0;
+                                HRESULT rhr = stm->Read(chunk, sizeof chunk, &got);
+                                if (err_hr(rhr)) { ok = false; break; }
+                                if (got == 0) break;
+                                if (body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
+                                body.insert(body.end(), chunk, chunk + got);
+                                if (rhr == S_FALSE) break;
+                            }
+                            stm->Release();
+                        }
+                        mon->Release();
+                    }
+                    bctx->Release();
+                }
+            }
+            if (!ok) {
+                if (pOIProtSink) pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 2 /* ERROR_FILE_NOT_FOUND */, nullptr);
+                return INET_E_RESOURCE_NOT_FOUND_m;
+            }
+            ULONG sz = (ULONG)body.size();
+            pthread_mutex_lock(&mu_);
+            data_ = std::move(body);
+            pos_ = 0;
+            aborted_ = false;
+            file_started_ = true;
+            pthread_mutex_unlock(&mu_);
+            if (pOIProtSink) {
+                pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_name.c_str());
+                pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz);
+                pOIProtSink->ReportResult(S_OK, 0, nullptr);
+            }
+            return S_OK;
         }
 
         if (kind_ == ProtoKind::Js || kind_ == ProtoKind::Mailto || kind_ == ProtoKind::Sysimage ||
@@ -4174,6 +4235,12 @@ public:
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
+        if (kind_ == ProtoKind::Mk) {
+            pthread_mutex_lock(&mu_);
+            bool started = file_started_;
+            pthread_mutex_unlock(&mu_);
+            if (!started) return E_FAIL;
+        }
         if (pcbRead) {
             if (!tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
             *pcbRead = 0;

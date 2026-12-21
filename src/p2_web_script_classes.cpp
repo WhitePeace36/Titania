@@ -21,11 +21,13 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "com.h"
+#include "com_moniker.h"
 #include "oleauto.h"
 #include "oaidl.h"
 #include "p2_web_ifaces.h"
@@ -21379,9 +21381,29 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             if (SUCCEEDED(base.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &pid)))
                                 hr = base.pdispVal->Invoke(pid, IID_NULL_, 0, pf, &dp, nullptr, &ei, nullptr);
                         }
-                        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
-                        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
-                        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                        if (hr == DISP_E_EXCEPTION_) {
+                            HRESULT sc = ei.scode ? ei.scode : E_FAIL;
+                            std::u16string s_src, s_desc, s_help;
+                            bool has_src = ei.bstrSource != nullptr;
+                            bool has_desc = ei.bstrDescription != nullptr;
+                            if (has_src) safe_read_wstr(ei.bstrSource, &s_src, true);
+                            if (has_desc) safe_read_wstr(ei.bstrDescription, &s_desc, true);
+                            if (ei.bstrHelpFile) safe_read_wstr(ei.bstrHelpFile, &s_help, true);
+                            if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                            if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                            if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                            hr = script_raise_error(st, sc, s_src, has_src, s_desc, has_desc, s_help, ei.dwHelpContext);
+                        } else {
+                            if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                            if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                            if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                            if (FAILED(hr) && st && st->is_vbscript) {
+                                HRESULT mapped = vbs_map_host_hr(hr);
+                                bool is_vb = ((uint32_t)mapped & 0xFFFF0000u) == 0x800A0000u;
+                                hr = script_raise_error(st, mapped, u"Microsoft VBScript runtime error", is_vb,
+                                                        u"Runtime error", is_vb);
+                            }
+                        }
                     }
                 } else if (SUCCEEDED(hr) && !(st && __atomic_load_n(&st->err_seq, __ATOMIC_ACQUIRE) != eseq)) {
                     hr = script_raise_error(st, (HRESULT)0x800A01A8u /* MAKE_VBSERROR(424) */,
@@ -33503,6 +33525,99 @@ static HRESULT create_its_protocol_cf(const GUID &iid, void **out)
     return hr;
 }
 
+TT_GUID(IID_IMoniker_ITSS_, 0x0000000F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream_ITSS_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersist_ITSS_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+class MsitMonikerObj final : public ttcom::IMoniker {
+    LONG refs_ = 1;
+    std::u16string chm_path_;
+    std::string norm_obj_;
+    std::u16string disp_name_;
+    ~MsitMonikerObj() = default;
+public:
+    MsitMonikerObj(std::u16string chm, std::string obj, std::u16string disp)
+        : chm_path_(std::move(chm)), norm_obj_(std::move(obj)), disp_name_(std::move(disp)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IMoniker_ITSS_ ||
+            *riid == IID_IPersistStream_ITSS_ || *riid == IID_IPersist_ITSS_) {
+            AddRef(); *out = static_cast<ttcom::IMoniker *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetClassID(GUID *pclsid) override
+    {
+        if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER;
+        *pclsid = CLSID_MSITStore_; return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BindToObject(ttcom::IBindCtx *, ttcom::IMoniker *, const GUID &, void **ppv) override
+    {
+        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI BindToStorage(ttcom::IBindCtx *, ttcom::IMoniker *, const GUID &iid, void **ppv) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, ppv, &hr)) return hr;
+        if (!(*riid == IID_IStream_ || *riid == IID_IUnknown)) return E_NOINTERFACE;
+        std::vector<uint8_t> content;
+        if (!chm_read_object(chm_path_, norm_obj_, &content)) return (HRESULT)0x80030002u /* STG_E_FILENOTFOUND */;
+        auto csoh = lookup_fn<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal");
+        if (!csoh) return E_FAIL;
+        HANDLE hg = tt_GlobalAlloc(0x0002u /* GMEM_MOVEABLE */, content.size());
+        if (!hg) return E_OUTOFMEMORY;
+        if (!content.empty()) {
+            void *p = tt_GlobalLock(hg);
+            if (!p || tt_GlobalSize(hg) < content.size()) {
+                if (p) tt_GlobalUnlock(hg);
+                tt_GlobalFree(hg);
+                return E_OUTOFMEMORY;
+            }
+            memcpy(p, content.data(), content.size());
+            tt_GlobalUnlock(hg);
+        }
+        hr = csoh(hg, TRUE, ppv);
+        if (FAILED(hr)) tt_GlobalFree(hg);
+        return hr;
+    }
+    HRESULT WINAPI Reduce(ttcom::IBindCtx *, DWORD, ttcom::IMoniker **, ttcom::IMoniker **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        AddRef(); *out = this; return (HRESULT)0x000401E2u /* MK_S_REDUCED_TO_SELF */;
+    }
+    HRESULT WINAPI ComposeWith(ttcom::IMoniker *, BOOL, ttcom::IMoniker **) override { return E_NOTIMPL; }
+    HRESULT WINAPI Enum(BOOL, ttcom::IEnumMoniker **out) override { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI IsEqual(ttcom::IMoniker *other) override { return other == this ? S_OK : S_FALSE; }
+    HRESULT WINAPI Hash(DWORD *out) override { if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER; *out = 0; return S_OK; }
+    HRESULT WINAPI IsRunning(ttcom::IBindCtx *, ttcom::IMoniker *, ttcom::IMoniker *) override { return S_FALSE; }
+    HRESULT WINAPI GetTimeOfLastChange(ttcom::IBindCtx *, ttcom::IMoniker *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Inverse(ttcom::IMoniker **) override { return E_NOTIMPL; }
+    HRESULT WINAPI CommonPrefixWith(ttcom::IMoniker *, ttcom::IMoniker **) override { return E_NOTIMPL; }
+    HRESULT WINAPI RelativePathTo(ttcom::IMoniker *, ttcom::IMoniker **) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        size_t bytes = (disp_name_.size() + 1) * sizeof(WCHAR);
+        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
+        if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+        memcpy(p, disp_name_.c_str(), bytes);
+        *out = p; return S_OK;
+    }
+    HRESULT WINAPI ParseDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR *, ULONG *, ttcom::IMoniker **) override { return E_NOTIMPL; }
+    HRESULT WINAPI IsSystemMoniker(DWORD *out) override { if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER; *out = 0; return S_FALSE; }
+};
+
 class MSITStoreObj final : public IParseDisplayName_ {
     LONG refs_ = 1;
     ~MSITStoreObj() = default;
@@ -33519,11 +33634,28 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI ParseDisplayName(void *, WCHAR *, ULONG *pchEaten, void **ppmkOut) override
+    HRESULT WINAPI ParseDisplayName(void *, WCHAR *pszDisplayName, ULONG *pchEaten, void **ppmkOut) override
     {
-        if (pchEaten && tt_mem_writable(pchEaten, sizeof(ULONG))) *pchEaten = 0;
-        if (ppmkOut && tt_mem_writable(ppmkOut, sizeof(void *))) *ppmkOut = nullptr;
-        return E_NOTIMPL;
+        if (pchEaten && !tt_mem_writable(pchEaten, sizeof(ULONG))) return E_POINTER;
+        if (ppmkOut && !tt_mem_writable(ppmkOut, sizeof(void *))) return E_POINTER;
+        if (pchEaten) *pchEaten = 0;
+        if (ppmkOut) *ppmkOut = nullptr;
+        if (!pszDisplayName || !ppmkOut) return E_INVALIDARG;
+        std::u16string name;
+        if (!safe_read_wstr(pszDisplayName, &name, false)) return E_POINTER;
+        size_t pos = (!name.empty() && name[0] == u'@') ? 1 : 0;
+        size_t colon = name.find(u':', pos);
+        if (colon == std::u16string::npos) return (HRESULT)0x800401E4u /* MK_E_SYNTAX */;
+        std::u16string after = name.substr(colon + 1);
+        size_t sep = after.find(u"::");
+        if (sep == std::u16string::npos || sep == 0) return (HRESULT)0x800401E4u /* MK_E_SYNTAX */;
+        std::u16string chm_path = after.substr(0, sep);
+        std::string norm_obj = chm_normalize_obj_path(after.substr(sep + 2));
+        auto *mk = new (std::nothrow) MsitMonikerObj(std::move(chm_path), std::move(norm_obj), name);
+        if (!mk) return E_OUTOFMEMORY;
+        if (pchEaten) *pchEaten = (ULONG)name.size();
+        *ppmkOut = static_cast<ttcom::IMoniker *>(mk);
+        return S_OK;
     }
 };
 
@@ -35134,6 +35266,7 @@ __attribute__((constructor)) static void p2_web_script_progids(void)
     tt_com_register_progid("Msxml2.XMLParser.3.0", &CLSID_XMLParser30_);
     tt_com_register_progid("MSITFS", &CLSID_MSITStore_);
     tt_com_register_progid("MSITFS1.0", &CLSID_MSITStore_);
+    tt_com_register_progid("MSITStore", &CLSID_MSITStore_);
     tt_com_register_class_object(&CLSID_ITSProtocol_, create_its_protocol_cf);
     tt_com_register_progid("Internet.HHCtrl", &CLSID_HHCtrl_);
     tt_com_register_progid("Internet.HHCtrl.1", &CLSID_HHCtrl_);

@@ -484,7 +484,7 @@ void fill_ndis_ifinfo(const ifc &i, ULONG64 *key, NSI_NDIS_IFINFO_RW *rw,
     if (stat) {
         memset(stat, 0, sizeof *stat);
         stat->if_index = i.index;
-        init_counted_str(&stat->descr, i.name);
+        init_counted_str(&stat->descr, i.desc.empty() ? i.name : i.desc);
         stat->type = (UINT)i.iftype;
         stat->access_type = i.iftype == 24 ? 1 : 2;
         stat->conn_type = 1;

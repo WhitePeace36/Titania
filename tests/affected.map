@@ -7251,3 +7251,12 @@ tests/test_conf_net_ldap_meta_1434.c ^test_conf_net_ldap_meta_1434\b
 # Wave 1434: Vulkan WSI conformance fixes (supportedUsageFlags, dead-window unpresented acquire, dead Wayland caps/swapchain, 0x0 minimized clamp)
 src/vulkan.cpp                 ^(vkinfo|vkclear|vkwsi|conf_d3d_vk_1434)\b
 tests/test_conf_d3d_vk_1434.c  ^conf_d3d_vk_1434\b
+# Wave 1434: Win11 26100 Wine conformance burn-down (web/sec/wsd/snmp/itss/wscript)
+src/snmp_net_ext.cpp           ^conf_web_sec_wsd_1434\b
+src/httpapi.cpp                ^conf_web_sec_wsd_1434\b
+src/nsi.cpp                    ^conf_web_sec_wsd_1434\b
+src/webservices_xml.cpp        ^conf_web_sec_wsd_1434\b
+src/p2_web_mshtml_classes.cpp  ^conf_web_sec_wsd_1434\b
+src/p2_web_script_classes.cpp  ^conf_web_sec_wsd_1434\b
+src/wintrust_cat.cpp           ^conf_web_sec_wsd_1434\b
+tests/test_conf_web_sec_wsd_1434.c ^conf_web_sec_wsd_1434\b

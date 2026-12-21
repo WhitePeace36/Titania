@@ -1161,7 +1161,12 @@ int64_t mono_ms()
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+struct DrainingFd {
+    int fd;
+    int64_t deadline_ms;
+};
 std::vector<int> g_fds_to_close;
+std::vector<DrainingFd> g_draining_fds;
 
 enum class FlushRes { Pending, Drained, DestroyedOk, DestroyedErr };
 
@@ -2329,7 +2334,15 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
     bool can_keep_alive = conn->keep_alive && !conn->disconnect_after_tx && !conn->close_after_response &&
                           !conn->peer_eof && !conn->body_error && conn->body_eof;
     if (!can_keep_alive) {
-        if (conn->fd >= 0) shutdown(conn->fd, SHUT_WR);
+        if (conn->fd >= 0) {
+            shutdown(conn->fd, SHUT_WR);
+            if (!conn->peer_eof && g_io_running && g_draining_fds.size() < 256) {
+                /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
+                g_draining_fds.push_back({ conn->fd, mono_ms() + 2000 });
+                conn->fd = -1;
+                wake_io_locked();
+            }
+        }
         destroy_conn_locked(conn, done);
         return true;
     }
@@ -2471,8 +2484,25 @@ void *io_thread_main(void *)
             if (left > 0) poll_ms = left > INT_MAX ? INT_MAX : (int)left;
             else g_accept_resume_ms = 0;
         }
+        if (!g_draining_fds.empty()) {
+            int64_t now = mono_ms();
+            for (size_t di = 0; di < g_draining_fds.size(); ) {
+                int64_t left = g_draining_fds[di].deadline_ms - now;
+                if (left <= 0) {
+                    close(g_draining_fds[di].fd);
+                    g_draining_fds.erase(g_draining_fds.begin() + (ptrdiff_t)di);
+                } else {
+                    int lim = left > INT_MAX ? INT_MAX : (int)left;
+                    if (poll_ms < 0 || lim < poll_ms) poll_ms = lim;
+                    pfds.push_back({ g_draining_fds[di].fd, POLLIN, 0 });
+                    pfd_kind.push_back(3);
+                    pfd_id.push_back((uint64_t)(uint32_t)g_draining_fds[di].fd);
+                    di++;
+                }
+            }
+        }
         for (HttpListener *l : g_listeners) {
-            if (poll_ms >= 0) break;
+            if (g_accept_resume_ms) break;
             pfds.push_back({ l->fd, POLLIN, 0 });
             pfd_kind.push_back(1);
             pfd_id.push_back(l->id);
@@ -2508,6 +2538,8 @@ void *io_thread_main(void *)
             pthread_mutex_lock(&g_mu);
             for (int fd : g_fds_to_close) close(fd);
             g_fds_to_close.clear();
+            for (const auto &d : g_draining_fds) close(d.fd);
+            g_draining_fds.clear();
             if (!g_io_stopping) g_io_running = false;
             pthread_cond_broadcast(&g_io_cv);
             pthread_mutex_unlock(&g_mu);
@@ -2579,6 +2611,28 @@ void *io_thread_main(void *)
                         }
                     }
                 }
+            } else if (pfd_kind[i] == 3) {
+                int dfd = pfds[i].fd;
+                bool done_drain = (rev & (POLLNVAL | POLLERR)) != 0;
+                if (!done_drain && (rev & (POLLIN | POLLHUP))) {
+                    char discard[4096];
+                    for (;;) {
+                        ssize_t r;
+                        do r = recv(dfd, discard, sizeof discard, 0); while (r < 0 && errno == EINTR);
+                        if (r > 0) continue;
+                        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) done_drain = true;
+                        break;
+                    }
+                }
+                if (done_drain) {
+                    for (size_t di = 0; di < g_draining_fds.size(); di++) {
+                        if (g_draining_fds[di].fd == dfd) {
+                            close(dfd);
+                            g_draining_fds.erase(g_draining_fds.begin() + (ptrdiff_t)di);
+                            break;
+                        }
+                    }
+                }
             }
         }
         unlock_and_flush_done(done);
@@ -2591,6 +2645,8 @@ void *io_thread_main(void *)
         g_fds_to_close.clear();
         pthread_cond_broadcast(&g_io_cv);
     }
+    for (const auto &d : g_draining_fds) close(d.fd);
+    g_draining_fds.clear();
     unlock_and_flush_done(done);
     return nullptr;
 }

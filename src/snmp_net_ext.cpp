@@ -16,7 +16,16 @@
 #include "util/guid.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
+#include "util/poll_eintr.h"
+#include "util/random.h"
+#include "util/str_conv.h"
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -24,8 +33,10 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <map>
 #include <memory>
 #include <new>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1045,17 +1056,776 @@ public:
     }
 };
 
+struct WSD_APP_SEQUENCE_T {
+    alignas(8) uint64_t InstanceId;
+    const WCHAR *SequenceId;
+    alignas(8) uint64_t MessageNumber;
+};
+static_assert(sizeof(WSD_APP_SEQUENCE_T) == 24);
+static_assert(offsetof(WSD_APP_SEQUENCE_T, InstanceId) == 0);
+static_assert(offsetof(WSD_APP_SEQUENCE_T, SequenceId) == 8);
+static_assert(offsetof(WSD_APP_SEQUENCE_T, MessageNumber) == 16);
+
+struct WSD_NAME_LIST_T {
+    WSD_NAME_LIST_T *Next;
+    WSDXML_NAME_T *Element;
+};
+
+struct WSD_URI_LIST_T {
+    WSD_URI_LIST_T *Next;
+    const WCHAR *Element;
+};
+
+struct WSD_HEADER_RELATESTO_T {
+    WSDXML_NAME_T *RelationshipType;
+    const WCHAR *MessageID;
+};
+
+struct WSD_SOAP_HEADER_T {
+    const WCHAR *To;
+    const WCHAR *Action;
+    const WCHAR *MessageID;
+    WSD_HEADER_RELATESTO_T RelatesTo;
+    void *ReplyTo;
+    void *From;
+    void *FaultTo;
+    WSD_APP_SEQUENCE_T *AppSequence;
+    WSDXML_ELEMENT_T *AnyHeaders;
+};
+
+struct WSD_SOAP_MESSAGE_T {
+    WSD_SOAP_HEADER_T Header;
+    void *Body;
+    void *BodyType;
+};
+
+struct WSD_SCOPES_T {
+    const WCHAR *MatchBy;
+    WSD_URI_LIST_T *Scopes;
+};
+
+struct WSD_PROBE_T {
+    WSD_NAME_LIST_T *Types;
+    WSD_SCOPES_T *Scopes;
+    WSDXML_ELEMENT_T *Any;
+};
+
+struct IWSDiscoveryPublisherNotifyObj : public IWSDUnknown {
+    virtual HRESULT WINAPI ProbeHandler(const WSD_SOAP_MESSAGE_T *pSoap, IWSDUdpMessageParametersObj *pMessageParameters) = 0;
+    virtual HRESULT WINAPI ResolveHandler(const WSD_SOAP_MESSAGE_T *pSoap, IWSDUdpMessageParametersObj *pMessageParameters) = 0;
+};
+
+static bool com_ptr_readable_slots(const void *p, size_t nslots)
+{
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    const void *vtbl = *(const void *const *)p;
+    return vtbl && tt_mem_readable(vtbl, nslots * sizeof(void *));
+}
+
+static std::string wsd_xml_escape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '&') out += "&amp;";
+        else if (c == '<') out += "&lt;";
+        else if (c == '>') out += "&gt;";
+        else if (c == '"') out += "&quot;";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static std::string wsd_gen_uuid_urn()
+{
+    uint8_t b[16] = {};
+    tt_getrandom_full(b, sizeof b);
+    b[6] = (uint8_t)((b[6] & 0x0Fu) | 0x40u);
+    b[8] = (uint8_t)((b[8] & 0x3Fu) | 0x80u);
+    char buf[64];
+    snprintf(buf, sizeof buf, "urn:uuid:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return buf;
+}
+
+static bool wsd_is_builtin_ns(const std::string &uri)
+{
+    return uri == "http://www.w3.org/2003/05/soap-envelope" ||
+           uri == "http://schemas.xmlsoap.org/ws/2004/08/addressing" ||
+           uri == "http://schemas.xmlsoap.org/ws/2005/04/discovery";
+}
+
+static void wsd_collect_ns_from_name(const WSDXML_NAME_T *nm, std::vector<std::pair<std::string, std::string>> &ns_out)
+{
+    if (!nm || !tt_mem_readable(nm, sizeof(*nm)) || !nm->Space || !tt_mem_readable(nm->Space, sizeof(*nm->Space))) return;
+    std::u16string u16, p16;
+    if (!nm->Space->Uri || !read_wstr_wsd(nm->Space->Uri, u16) || u16.empty()) return;
+    std::string uri = tt_u16_to_utf8(u16);
+    if (wsd_is_builtin_ns(uri)) return;
+    std::string pref;
+    if (nm->Space->PreferredPrefix && read_wstr_wsd(nm->Space->PreferredPrefix, p16))
+        pref = tt_u16_to_utf8(p16);
+    if (pref.empty()) pref = "ns" + std::to_string(ns_out.size());
+    for (const auto &kv : ns_out) {
+        if (kv.second == uri) return;
+    }
+    ns_out.push_back({ pref, uri });
+}
+
+static void wsd_collect_ns_from_elem(const WSDXML_ELEMENT_T *el, std::vector<std::pair<std::string, std::string>> &ns_out, int depth = 0)
+{
+    if (!el || depth > 16) return;
+    int count = 0;
+    for (const WSDXML_NODE_T *cur = &el->Node; cur && count < 64 && tt_mem_readable(cur, sizeof(*cur)); cur = cur->Next, count++) {
+        if (cur->Type != 0) continue;
+        const auto *e = (const WSDXML_ELEMENT_T *)cur;
+        if (!tt_mem_readable(e, sizeof(*e))) break;
+        wsd_collect_ns_from_name(e->Name, ns_out);
+        if (e->FirstChild) wsd_collect_ns_from_elem((const WSDXML_ELEMENT_T *)e->FirstChild, ns_out, depth + 1);
+    }
+}
+
+static std::string wsd_prefix_for_ns(const WSDXML_NAME_T *nm, const std::vector<std::pair<std::string, std::string>> &ns_list)
+{
+    if (!nm || !tt_mem_readable(nm, sizeof(*nm)) || !nm->Space || !tt_mem_readable(nm->Space, sizeof(*nm->Space))) return "";
+    std::u16string u16;
+    if (nm->Space->Uri && read_wstr_wsd(nm->Space->Uri, u16) && !u16.empty()) {
+        std::string uri = tt_u16_to_utf8(u16);
+        if (uri == "http://www.w3.org/2003/05/soap-envelope") return "soap";
+        if (uri == "http://schemas.xmlsoap.org/ws/2004/08/addressing") return "wsa";
+        if (uri == "http://schemas.xmlsoap.org/ws/2005/04/discovery") return "wsd";
+        for (const auto &kv : ns_list) if (kv.second == uri) return kv.first;
+    }
+    std::u16string p16;
+    if (nm->Space->PreferredPrefix && read_wstr_wsd(nm->Space->PreferredPrefix, p16) && !p16.empty())
+        return tt_u16_to_utf8(p16);
+    return "";
+}
+
+static void wsd_serialize_elem(const WSDXML_ELEMENT_T *el, const std::vector<std::pair<std::string, std::string>> &ns_list,
+                               std::string &out, int depth = 0)
+{
+    if (!el || depth > 16) return;
+    int count = 0;
+    for (const WSDXML_NODE_T *cur = &el->Node; cur && count < 64 && tt_mem_readable(cur, sizeof(*cur)); cur = cur->Next, count++) {
+        if (cur->Type == 1) {
+            const auto *tx = (const WSDXML_TEXT_T *)cur;
+            if (!tt_mem_readable(tx, sizeof(*tx)) || !tx->Text) continue;
+            std::u16string t16;
+            if (read_wstr_wsd(tx->Text, t16, 16384)) out += wsd_xml_escape(tt_u16_to_utf8(t16));
+            continue;
+        }
+        if (cur->Type != 0) continue;
+        const auto *e = (const WSDXML_ELEMENT_T *)cur;
+        if (!tt_mem_readable(e, sizeof(*e)) || !e->Name || !tt_mem_readable(e->Name, sizeof(*e->Name))) continue;
+        std::u16string l16;
+        if (!e->Name->LocalName || !read_wstr_wsd(e->Name->LocalName, l16) || l16.empty()) continue;
+        std::string pref = wsd_prefix_for_ns(e->Name, ns_list);
+        std::string qname = pref.empty() ? tt_u16_to_utf8(l16) : (pref + ":" + tt_u16_to_utf8(l16));
+        out += "<" + qname;
+        int acnt = 0;
+        for (const WSDXML_ATTRIBUTE_T *a = e->FirstAttribute; a && acnt < 32 && tt_mem_readable(a, sizeof(*a)); a = a->Next, acnt++) {
+            if (!a->Name || !tt_mem_readable(a->Name, sizeof(*a->Name)) || !a->Name->LocalName) continue;
+            std::u16string an16, av16;
+            if (!read_wstr_wsd(a->Name->LocalName, an16) || an16.empty()) continue;
+            if (a->Value) read_wstr_wsd(a->Value, av16, 4096);
+            std::string ap = wsd_prefix_for_ns(a->Name, ns_list);
+            std::string aq = ap.empty() ? tt_u16_to_utf8(an16) : (ap + ":" + tt_u16_to_utf8(an16));
+            out += " " + aq + "=\"" + wsd_xml_escape(tt_u16_to_utf8(av16)) + "\"";
+        }
+        out += ">";
+        if (e->FirstChild) wsd_serialize_elem((const WSDXML_ELEMENT_T *)e->FirstChild, ns_list, out, depth + 1);
+        out += "</" + qname + ">";
+    }
+}
+
+static std::string wsd_build_soap_message(const char *action_name, const char *body_tag, bool wrap_probe_match,
+                                          const std::string &to_uri, const std::string &relates_to,
+                                          const std::string &id, uint64_t ver, bool has_ver,
+                                          uint64_t inst, uint64_t msg, const std::string &sess,
+                                          const WSD_NAME_LIST_T *types, const WSD_URI_LIST_T *scopes,
+                                          const WSD_URI_LIST_T *xaddrs,
+                                          const WSDXML_ELEMENT_T *hAny, const WSDXML_ELEMENT_T *rpAny,
+                                          const WSDXML_ELEMENT_T *pAny, const WSDXML_ELEMENT_T *epAny,
+                                          const WSDXML_ELEMENT_T *bAny)
+{
+    std::vector<std::pair<std::string, std::string>> ns_list;
+    wsd_collect_ns_from_elem(hAny, ns_list);
+    wsd_collect_ns_from_elem(rpAny, ns_list);
+    wsd_collect_ns_from_elem(pAny, ns_list);
+    wsd_collect_ns_from_elem(epAny, ns_list);
+    wsd_collect_ns_from_elem(bAny, ns_list);
+    int tcnt = 0;
+    for (const WSD_NAME_LIST_T *t = types; t && tcnt < 64 && tt_mem_readable(t, sizeof(*t)); t = t->Next, tcnt++)
+        wsd_collect_ns_from_name(t->Element, ns_list);
+
+    std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                      "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" "
+                      "xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+                      "xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\"";
+    for (const auto &kv : ns_list)
+        xml += " xmlns:" + kv.first + "=\"" + wsd_xml_escape(kv.second) + "\"";
+    xml += "><soap:Header>";
+    xml += "<wsa:To>" + wsd_xml_escape(to_uri) + "</wsa:To>";
+    xml += std::string("<wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/") + action_name + "</wsa:Action>";
+    xml += "<wsa:MessageID>" + wsd_gen_uuid_urn() + "</wsa:MessageID>";
+    if (!relates_to.empty())
+        xml += "<wsa:RelatesTo>" + wsd_xml_escape(relates_to) + "</wsa:RelatesTo>";
+    xml += "<wsd:AppSequence InstanceId=\"" + std::to_string(inst) + "\"";
+    if (!sess.empty()) xml += " SequenceId=\"" + wsd_xml_escape(sess) + "\"";
+    xml += " MessageNumber=\"" + std::to_string(msg) + "\"></wsd:AppSequence>";
+    wsd_serialize_elem(hAny, ns_list, xml);
+    xml += "</soap:Header><soap:Body><wsd:";
+    xml += body_tag;
+    xml += ">";
+    if (wrap_probe_match) xml += "<wsd:ProbeMatch>";
+    xml += "<wsa:EndpointReference><wsa:Address>" + wsd_xml_escape(id) + "</wsa:Address>";
+    if (rpAny) {
+        xml += "<wsa:ReferenceParameters>";
+        wsd_serialize_elem(rpAny, ns_list, xml);
+        xml += "</wsa:ReferenceParameters>";
+    }
+    if (pAny) {
+        xml += "<wsa:ReferenceProperties>";
+        wsd_serialize_elem(pAny, ns_list, xml);
+        xml += "</wsa:ReferenceProperties>";
+    }
+    if (epAny) wsd_serialize_elem(epAny, ns_list, xml);
+    xml += "</wsa:EndpointReference>";
+    if (types) {
+        std::string ts;
+        int n = 0;
+        for (const WSD_NAME_LIST_T *t = types; t && n < 64 && tt_mem_readable(t, sizeof(*t)); t = t->Next, n++) {
+            if (!t->Element || !tt_mem_readable(t->Element, sizeof(*t->Element)) || !t->Element->LocalName) continue;
+            std::u16string l16;
+            if (!read_wstr_wsd(t->Element->LocalName, l16) || l16.empty()) continue;
+            std::string p = wsd_prefix_for_ns(t->Element, ns_list);
+            if (!ts.empty()) ts += ' ';
+            ts += p.empty() ? tt_u16_to_utf8(l16) : (p + ":" + tt_u16_to_utf8(l16));
+        }
+        if (!ts.empty()) xml += "<wsd:Types>" + wsd_xml_escape(ts) + "</wsd:Types>";
+    }
+    if (scopes) {
+        std::string ss;
+        int n = 0;
+        for (const WSD_URI_LIST_T *u = scopes; u && n < 64 && tt_mem_readable(u, sizeof(*u)); u = u->Next, n++) {
+            if (!u->Element) continue;
+            std::u16string s16;
+            if (!read_wstr_wsd(u->Element, s16) || s16.empty()) continue;
+            if (!ss.empty()) ss += ' ';
+            ss += tt_u16_to_utf8(s16);
+        }
+        if (!ss.empty()) xml += "<wsd:Scopes>" + wsd_xml_escape(ss) + "</wsd:Scopes>";
+    }
+    if (xaddrs) {
+        std::string xs;
+        int n = 0;
+        for (const WSD_URI_LIST_T *u = xaddrs; u && n < 64 && tt_mem_readable(u, sizeof(*u)); u = u->Next, n++) {
+            if (!u->Element) continue;
+            std::u16string s16;
+            if (!read_wstr_wsd(u->Element, s16) || s16.empty()) continue;
+            if (!xs.empty()) xs += ' ';
+            xs += tt_u16_to_utf8(s16);
+        }
+        if (!xs.empty()) xml += "<wsd:XAddrs>" + wsd_xml_escape(xs) + "</wsd:XAddrs>";
+    }
+    if (has_ver) xml += "<wsd:MetadataVersion>" + std::to_string(ver) + "</wsd:MetadataVersion>";
+    if (bAny) wsd_serialize_elem(bAny, ns_list, xml);
+    if (wrap_probe_match) xml += "</wsd:ProbeMatch>";
+    xml += "</wsd:";
+    xml += body_tag;
+    xml += "></soap:Body></soap:Envelope>";
+    return xml;
+}
+
+static void wsd_send_multicast(DWORD af, const std::string &payload)
+{
+    if (payload.empty()) return;
+    if (af & 1u) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(3702);
+        inet_pton(AF_INET, "239.255.255.250", &dst.sin_addr);
+        std::vector<in_addr> ifaces;
+        struct ifaddrs *ifa = nullptr;
+        if (getifaddrs(&ifa) == 0 && ifa) {
+            for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+                if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
+                in_addr a = ((const sockaddr_in *)p->ifa_addr)->sin_addr;
+                bool dup = false;
+                for (const auto &e : ifaces) if (e.s_addr == a.s_addr) { dup = true; break; }
+                if (!dup) ifaces.push_back(a);
+            }
+            freeifaddrs(ifa);
+        }
+        if (ifaces.empty()) {
+            in_addr lo{};
+            lo.s_addr = htonl(INADDR_LOOPBACK);
+            ifaces.push_back(lo);
+        }
+        for (const auto &ia : ifaces) {
+            int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+            if (s < 0) continue;
+            int v4_loop = 1, v4_ttl = 1;
+            setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &v4_loop, sizeof v4_loop);
+            setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &v4_ttl, sizeof v4_ttl);
+            setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
+            ssize_t r;
+            do r = sendto(s, payload.data(), payload.size(), 0, (const sockaddr *)&dst, sizeof dst);
+            while (r < 0 && errno == EINTR);
+            /* shortcut: Linux drops 239.255.255.250 datagrams on sockets bound to a unicast IP:3702
+             * (Windows Winsock delivers them); remove once ws2_32 rebinds multicast-joined sockets to INADDR_ANY. */
+            sockaddr_in ucast{};
+            ucast.sin_family = AF_INET;
+            ucast.sin_port = htons(3702);
+            ucast.sin_addr = ia;
+            do r = sendto(s, payload.data(), payload.size(), 0, (const sockaddr *)&ucast, sizeof ucast);
+            while (r < 0 && errno == EINTR);
+            (void)r;
+            close(s);
+        }
+    }
+    if (af & 2u) {
+        sockaddr_in6 dst{};
+        dst.sin6_family = AF_INET6;
+        dst.sin6_port = htons(3702);
+        inet_pton(AF_INET6, "ff02::c", &dst.sin6_addr);
+        int s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+        if (s >= 0) {
+            int loop = 1, hops = 1;
+            setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof loop);
+            setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof hops);
+            ssize_t r;
+            do r = sendto(s, payload.data(), payload.size(), 0, (const sockaddr *)&dst, sizeof dst);
+            while (r < 0 && errno == EINTR);
+            (void)r;
+            close(s);
+        }
+    }
+}
+
+static bool wsd_send_unicast(const BYTE win_sa[128], const std::string &payload)
+{
+    WORD fam = 0;
+    memcpy(&fam, win_sa, 2);
+    if (fam == 2 /* Win AF_INET */) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        memcpy(&dst.sin_port, win_sa + 2, 2);
+        memcpy(&dst.sin_addr, win_sa + 4, 4);
+        int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+        if (s < 0) return false;
+        ssize_t r;
+        do r = sendto(s, payload.data(), payload.size(), 0, (const sockaddr *)&dst, sizeof dst);
+        while (r < 0 && errno == EINTR);
+        close(s);
+        return r >= 0;
+    }
+    if (fam == 23 /* Win AF_INET6 */) {
+        sockaddr_in6 dst{};
+        dst.sin6_family = AF_INET6;
+        memcpy(&dst.sin6_port, win_sa + 2, 2);
+        memcpy(&dst.sin6_flowinfo, win_sa + 4, 4);
+        memcpy(&dst.sin6_addr, win_sa + 8, 16);
+        memcpy(&dst.sin6_scope_id, win_sa + 24, 4);
+        int s = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP);
+        if (s < 0) return false;
+        ssize_t r;
+        do r = sendto(s, payload.data(), payload.size(), 0, (const sockaddr *)&dst, sizeof dst);
+        while (r < 0 && errno == EINTR);
+        close(s);
+        return r >= 0;
+    }
+    return false;
+}
+
+/* Minimal XML DOM for incoming WS-Discovery SOAP Probe datagrams */
+struct WsdSimpleXmlNode {
+    std::string prefix;
+    std::string local;
+    std::map<std::string, std::string> attrs;
+    std::string text;
+    std::vector<WsdSimpleXmlNode> children;
+};
+
+static bool wsd_parse_xml_elem(const std::string &s, size_t &pos, WsdSimpleXmlNode &out, int depth = 0)
+{
+    if (depth > 16) return false;
+    while (pos < s.size()) {
+        size_t lt = s.find('<', pos);
+        if (lt == std::string::npos) return false;
+        pos = lt;
+        if (pos + 1 < s.size() && (s[pos + 1] == '?' || s[pos + 1] == '!')) {
+            size_t end = s.find('>', pos + 2);
+            if (end == std::string::npos) return false;
+            pos = end + 1;
+            continue;
+        }
+        break;
+    }
+    if (pos >= s.size() || s[pos] != '<' || (pos + 1 < s.size() && s[pos + 1] == '/')) return false;
+    pos++;
+    size_t name_start = pos;
+    while (pos < s.size() && s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n' && s[pos] != '/' && s[pos] != '>') pos++;
+    std::string qname = s.substr(name_start, pos - name_start);
+    if (qname.empty()) return false;
+    size_t col = qname.find(':');
+    if (col != std::string::npos) { out.prefix = qname.substr(0, col); out.local = qname.substr(col + 1); }
+    else { out.prefix.clear(); out.local = qname; }
+
+    while (pos < s.size()) {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++;
+        if (pos >= s.size()) return false;
+        if (s[pos] == '/' && pos + 1 < s.size() && s[pos + 1] == '>') { pos += 2; return true; }
+        if (s[pos] == '>') { pos++; break; }
+        size_t as = pos;
+        while (pos < s.size() && s[pos] != '=' && s[pos] != '>' && s[pos] != ' ') pos++;
+        std::string an = s.substr(as, pos - as);
+        while (pos < s.size() && s[pos] == ' ') pos++;
+        if (pos >= s.size() || s[pos] != '=') return false;
+        pos++;
+        while (pos < s.size() && s[pos] == ' ') pos++;
+        if (pos >= s.size() || (s[pos] != '"' && s[pos] != '\'')) return false;
+        char q = s[pos++];
+        size_t vs = pos;
+        size_t ve = s.find(q, pos);
+        if (ve == std::string::npos) return false;
+        out.attrs[an] = s.substr(vs, ve - vs);
+        pos = ve + 1;
+    }
+    while (pos < s.size()) {
+        size_t lt = s.find('<', pos);
+        if (lt == std::string::npos) return false;
+        if (lt > pos) out.text += s.substr(pos, lt - pos);
+        pos = lt;
+        if (pos + 1 < s.size() && s[pos + 1] == '/') {
+            size_t gt = s.find('>', pos + 2);
+            if (gt == std::string::npos) return false;
+            pos = gt + 1;
+            return true;
+        }
+        if (pos + 1 < s.size() && (s[pos + 1] == '?' || s[pos + 1] == '!')) {
+            size_t gt = s.find('>', pos + 2);
+            if (gt == std::string::npos) return false;
+            pos = gt + 1;
+            continue;
+        }
+        WsdSimpleXmlNode ch;
+        if (!wsd_parse_xml_elem(s, pos, ch, depth + 1)) return false;
+        out.children.push_back(std::move(ch));
+    }
+    return false;
+}
+
 class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     std::atomic<ULONG> refs_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IWSDXMLContextObj *ctx_ = nullptr;
     DWORD af_ = 1;
+    bool af_set_ = false;
+    std::vector<std::shared_ptr<IWSDiscoveryPublisherNotifyObj>> sinks_;
+    int wake_pipe_[2] = { -1, -1 };
+    int listen_fd_ = -1;
+    HANDLE listen_thread_ = nullptr;
+    std::atomic<bool> stop_{false};
+
+    static void addref_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->AddRef(); } }
+    static void release_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->Release(); } }
+
+    void dispatch_incoming_probe(const std::string &datagram, const sockaddr_storage &src) {
+        size_t pos = 0;
+        WsdSimpleXmlNode env;
+        if (!wsd_parse_xml_elem(datagram, pos, env)) return;
+        std::map<std::string, std::string> ns_map;
+        auto collect_xmlns = [&](const WsdSimpleXmlNode &n) {
+            for (const auto &kv : n.attrs) {
+                if (kv.first.rfind("xmlns:", 0) == 0) {
+                    std::string u = kv.second;
+                    while (u.size() > 1 && u.back() == '/') u.pop_back();
+                    ns_map[kv.first.substr(6)] = std::move(u);
+                }
+            }
+        };
+        collect_xmlns(env);
+        const WsdSimpleXmlNode *hdr_n = nullptr, *body_n = nullptr;
+        for (const auto &ch : env.children) {
+            collect_xmlns(ch);
+            if (ch.local == "Header") hdr_n = &ch;
+            else if (ch.local == "Body") body_n = &ch;
+        }
+        if (!hdr_n || !body_n) return;
+        const WsdSimpleXmlNode *probe_n = nullptr;
+        for (const auto &ch : body_n->children) {
+            collect_xmlns(ch);
+            if (ch.local == "Probe") { probe_n = &ch; break; }
+        }
+        if (!probe_n) return;
+
+        /* Arena for lifetime of synchronous ProbeHandler dispatch */
+        std::deque<std::u16string> strs;
+        std::deque<WSDXML_NAMESPACE_T> nss;
+        std::deque<WSDXML_NAME_T> names;
+        std::deque<WSDXML_ELEMENT_T> elems;
+        std::deque<WSDXML_TEXT_T> texts;
+        std::deque<WSD_NAME_LIST_T> nlists;
+        auto keep_w = [&](const std::string &u8) -> const WCHAR * {
+            strs.push_back(tt_utf8_to_u16(u8));
+            return reinterpret_cast<const WCHAR *>(strs.back().c_str());
+        };
+        auto make_name = [&](const std::string &pref, const std::string &local) -> WSDXML_NAME_T * {
+            auto it = ns_map.find(pref);
+            std::string uri = (it != ns_map.end()) ? it->second : "";
+            nss.push_back(WSDXML_NAMESPACE_T{ keep_w(uri), keep_w(pref), nullptr, 0, 0 });
+            names.push_back(WSDXML_NAME_T{ &nss.back(), const_cast<WCHAR *>(keep_w(local)) });
+            return &names.back();
+        };
+        auto make_any_elem = [&](const WsdSimpleXmlNode &n) -> WSDXML_ELEMENT_T * {
+            elems.push_back(WSDXML_ELEMENT_T{});
+            WSDXML_ELEMENT_T *e = &elems.back();
+            e->Node.Type = 0;
+            e->Node.Parent = nullptr;
+            e->Node.Next = nullptr;
+            e->Name = make_name(n.prefix, n.local);
+            if (!n.text.empty()) {
+                texts.push_back(WSDXML_TEXT_T{});
+                WSDXML_TEXT_T *t = &texts.back();
+                t->Node.Type = 1;
+                t->Node.Parent = e;
+                t->Node.Next = nullptr;
+                t->Text = const_cast<WCHAR *>(keep_w(n.text));
+                e->FirstChild = &t->Node;
+            }
+            return e;
+        };
+
+        WSD_SOAP_MESSAGE_T soap{};
+        WSD_APP_SEQUENCE_T appseq{};
+        bool has_appseq = false;
+        WSDXML_ELEMENT_T *hdr_any_head = nullptr, *hdr_any_tail = nullptr;
+        for (const auto &ch : hdr_n->children) {
+            collect_xmlns(ch);
+            if (ch.local == "To") soap.Header.To = keep_w(ch.text);
+            else if (ch.local == "Action") soap.Header.Action = keep_w(ch.text);
+            else if (ch.local == "MessageID") soap.Header.MessageID = keep_w(ch.text);
+            else if (ch.local == "AppSequence") {
+                has_appseq = true;
+                auto iit = ch.attrs.find("InstanceId");
+                if (iit != ch.attrs.end()) appseq.InstanceId = strtoull(iit->second.c_str(), nullptr, 10);
+                auto sit = ch.attrs.find("SequenceId");
+                if (sit != ch.attrs.end()) appseq.SequenceId = keep_w(sit->second);
+                auto mit = ch.attrs.find("MessageNumber");
+                if (mit != ch.attrs.end()) appseq.MessageNumber = strtoull(mit->second.c_str(), nullptr, 10);
+            } else if (ch.local != "RelatesTo" && ch.local != "ReplyTo" && ch.local != "From" && ch.local != "FaultTo") {
+                WSDXML_ELEMENT_T *ae = make_any_elem(ch);
+                if (!hdr_any_head) hdr_any_head = hdr_any_tail = ae;
+                else { hdr_any_tail->Node.Next = &ae->Node; hdr_any_tail = ae; }
+            }
+        }
+        if (has_appseq) soap.Header.AppSequence = &appseq;
+        soap.Header.AnyHeaders = hdr_any_head;
+
+        WSD_PROBE_T probe{};
+        WSD_NAME_LIST_T *t_head = nullptr, *t_tail = nullptr;
+        WSDXML_ELEMENT_T *b_any_head = nullptr, *b_any_tail = nullptr;
+        for (const auto &ch : probe_n->children) {
+            collect_xmlns(ch);
+            if (ch.local == "Types") {
+                size_t k = 0;
+                while (k < ch.text.size()) {
+                    while (k < ch.text.size() && (ch.text[k] == ' ' || ch.text[k] == '\t' || ch.text[k] == '\r' || ch.text[k] == '\n')) k++;
+                    if (k >= ch.text.size()) break;
+                    size_t e = k;
+                    while (e < ch.text.size() && ch.text[e] != ' ' && ch.text[e] != '\t' && ch.text[e] != '\r' && ch.text[e] != '\n') e++;
+                    std::string tok = ch.text.substr(k, e - k);
+                    k = e;
+                    size_t c = tok.find(':');
+                    std::string tp = (c != std::string::npos) ? tok.substr(0, c) : "";
+                    std::string tl = (c != std::string::npos) ? tok.substr(c + 1) : tok;
+                    nlists.push_back(WSD_NAME_LIST_T{ nullptr, make_name(tp, tl) });
+                    if (!t_head) t_head = t_tail = &nlists.back();
+                    else { t_tail->Next = &nlists.back(); t_tail = &nlists.back(); }
+                }
+            } else if (ch.local != "Scopes") {
+                WSDXML_ELEMENT_T *ae = make_any_elem(ch);
+                if (!b_any_head) b_any_head = b_any_tail = ae;
+                else { b_any_tail->Node.Next = &ae->Node; b_any_tail = ae; }
+            }
+        }
+        probe.Types = t_head;
+        probe.Scopes = nullptr;
+        probe.Any = b_any_head;
+        soap.Body = &probe;
+
+        auto *addr = new (std::nothrow) WsdUdpAddressImpl();
+        auto *params = new (std::nothrow) WsdUdpMsgParamsImpl();
+        if (!addr || !params) {
+            if (addr) addr->Release();
+            if (params) params->Release();
+            return;
+        }
+        BYTE win_sa[128] = {};
+        if (src.ss_family == AF_INET) {
+            const auto *s4 = (const sockaddr_in *)&src;
+            WORD fam = 2;
+            memcpy(win_sa, &fam, 2);
+            memcpy(win_sa + 2, &s4->sin_port, 2);
+            memcpy(win_sa + 4, &s4->sin_addr, 4);
+            addr->SetSockaddr(win_sa);
+        } else if (src.ss_family == AF_INET6) {
+            const auto *s6 = (const sockaddr_in6 *)&src;
+            WORD fam = 23;
+            memcpy(win_sa, &fam, 2);
+            memcpy(win_sa + 2, &s6->sin6_port, 2);
+            memcpy(win_sa + 4, &s6->sin6_flowinfo, 4);
+            memcpy(win_sa + 8, &s6->sin6_addr, 16);
+            memcpy(win_sa + 24, &s6->sin6_scope_id, 4);
+            addr->SetSockaddr(win_sa);
+        }
+        params->SetRemoteAddress(addr);
+        addr->Release();
+
+        std::vector<std::shared_ptr<IWSDiscoveryPublisherNotifyObj>> snap;
+        { tt::ScopedLock lk(mu_); snap = sinks_; }
+        for (const auto &s : snap) {
+            if (stop_.load(std::memory_order_acquire)) break;
+            if (s && com_ptr_readable_slots(s.get(), 5)) {
+                tt::AppCall ac;
+                s->ProbeHandler(&soap, params);
+            }
+        }
+        params->Release();
+    }
+
+    static int open_multicast_listener() {
+        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_UDP);
+        if (fd < 0) return -1;
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef SO_REUSEPORT
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+#endif
+        sockaddr_in ba{};
+        ba.sin_family = AF_INET;
+        ba.sin_port = htons(3702);
+        ba.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(fd, (const sockaddr *)&ba, sizeof ba) != 0) {
+            close(fd);
+            return -1;
+        }
+        ip_mreq mr{};
+        inet_pton(AF_INET, "239.255.255.250", &mr.imr_multiaddr);
+        struct ifaddrs *ifa = nullptr;
+        bool joined_any = false;
+        if (getifaddrs(&ifa) == 0 && ifa) {
+            for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+                if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
+                mr.imr_interface = ((const sockaddr_in *)p->ifa_addr)->sin_addr;
+                if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr) == 0) joined_any = true;
+            }
+            freeifaddrs(ifa);
+        }
+        if (!joined_any) {
+            mr.imr_interface.s_addr = htonl(INADDR_ANY);
+            setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mr, sizeof mr);
+        }
+        return fd;
+    }
+
+    static WINAPI DWORD listener_entry(void *arg) {
+        auto *self = static_cast<WsdDiscoveryPublisherImpl *>(arg);
+        int fd = self->listen_fd_;
+        std::vector<char> buf(65536);
+        while (!self->stop_.load(std::memory_order_acquire)) {
+            struct pollfd pfds[2];
+            nfds_t nf = 0;
+            pfds[nf++] = { self->wake_pipe_[0], POLLIN, 0 };
+            if (fd >= 0) pfds[nf++] = { fd, POLLIN, 0 };
+            int pr = tt_poll_eintr(pfds, nf, -1);
+            if (pr <= 0) break;
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
+            if (nf > 1 && (pfds[1].revents & POLLIN)) {
+                for (;;) {
+                    sockaddr_storage src{};
+                    socklen_t slen = sizeof src;
+                    ssize_t n;
+                    do n = recvfrom(fd, buf.data(), buf.size(), 0, (sockaddr *)&src, &slen);
+                    while (n < 0 && errno == EINTR);
+                    if (n <= 0) break;
+                    std::string pkt(buf.data(), (size_t)n);
+                    if (pkt.find("discovery/Probe") != std::string::npos &&
+                        pkt.find("discovery/ProbeMatches") == std::string::npos) {
+                        self->dispatch_incoming_probe(pkt, src);
+                    }
+                }
+            }
+        }
+        if (fd >= 0) close(fd);
+        return 0;
+    }
+
+    void ensure_listener_started() {
+        tt::ScopedLock lk(mu_);
+        if (listen_thread_ || stop_.load(std::memory_order_acquire)) return;
+        if (pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+            wake_pipe_[0] = wake_pipe_[1] = -1;
+            return;
+        }
+        listen_fd_ = open_multicast_listener();
+        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        static const ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+        if (!ct) {
+            if (listen_fd_ >= 0) { close(listen_fd_); listen_fd_ = -1; }
+            close(wake_pipe_[0]); close(wake_pipe_[1]);
+            wake_pipe_[0] = wake_pipe_[1] = -1;
+            return;
+        }
+        listen_thread_ = ct(nullptr, 0, listener_entry, this, 0, nullptr);
+        if (!listen_thread_) {
+            if (listen_fd_ >= 0) { close(listen_fd_); listen_fd_ = -1; }
+            close(wake_pipe_[0]); close(wake_pipe_[1]);
+            wake_pipe_[0] = wake_pipe_[1] = -1;
+        }
+    }
+
 public:
     explicit WsdDiscoveryPublisherImpl(IWSDXMLContextObj *ctx) : ctx_(ctx) {
         if (ctx_) ctx_->AddRef();
         else ctx_ = new WsdXmlContextImpl();
     }
-    ~WsdDiscoveryPublisherImpl() { if (ctx_) ctx_->Release(); }
+    ~WsdDiscoveryPublisherImpl() {
+        HANDLE th = nullptr;
+        int wfd = -1, rfd = -1;
+        std::vector<std::shared_ptr<IWSDiscoveryPublisherNotifyObj>> old_sinks;
+        {
+            tt::ScopedLock lk(mu_);
+            stop_.store(true, std::memory_order_release);
+            th = listen_thread_;
+            listen_thread_ = nullptr;
+            wfd = wake_pipe_[1];
+            rfd = wake_pipe_[0];
+            wake_pipe_[0] = wake_pipe_[1] = -1;
+            old_sinks.swap(sinks_);
+        }
+        if (wfd >= 0) {
+            char b = 1;
+            ssize_t r;
+            do r = write(wfd, &b, 1); while (r < 0 && errno == EINTR);
+            (void)r;
+        }
+        if (th) {
+            typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            if (wfso) wfso(th, 0xFFFFFFFFu);
+            if (ch) ch(th);
+        }
+        if (wfd >= 0) close(wfd);
+        if (rfd >= 0) close(rfd);
+        old_sinks.clear();
+        if (ctx_) ctx_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
         *ppv = nullptr;
@@ -1075,54 +1845,135 @@ public:
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
         if (dwAf == 0 || (dwAf & ~3u) != 0) return HR_E_INVALIDARG_;
         tt::ScopedLock lk(mu_);
+        if (af_set_) return (HRESULT)0x80030001u /* STG_E_INVALIDFUNCTION */;
         af_ = dwAf;
+        af_set_ = true;
         return HR_OK_;
     }
-    HRESULT WINAPI RegisterNotificationSink(void *pSink) override { return pSink ? HR_OK_ : HR_E_INVALIDARG_; }
-    HRESULT WINAPI UnRegisterNotificationSink(void *pSink) override { return pSink ? HR_OK_ : HR_E_INVALIDARG_; }
+    HRESULT WINAPI RegisterNotificationSink(void *pSink) override {
+        if (!pSink || !com_ptr_readable_slots(pSink, 5)) return HR_E_INVALIDARG_;
+        auto *snk = static_cast<IWSDiscoveryPublisherNotifyObj *>(pSink);
+        addref_sink(snk);
+        std::shared_ptr<IWSDiscoveryPublisherNotifyObj> holder(snk, release_sink);
+        {
+            tt::ScopedLock lk(mu_);
+            for (const auto &s : sinks_) {
+                if (s.get() == snk) return HR_OK_;
+            }
+            sinks_.push_back(std::move(holder));
+        }
+        ensure_listener_started();
+        return HR_OK_;
+    }
+    HRESULT WINAPI UnRegisterNotificationSink(void *pSink) override {
+        if (!pSink) return HR_E_INVALIDARG_;
+        std::shared_ptr<IWSDiscoveryPublisherNotifyObj> removed;
+        {
+            tt::ScopedLock lk(mu_);
+            for (auto it = sinks_.begin(); it != sinks_.end(); ++it) {
+                if (it->get() == pSink) {
+                    removed = std::move(*it);
+                    sinks_.erase(it);
+                    break;
+                }
+            }
+        }
+        return removed ? HR_OK_ : HR_E_FAIL_;
+    }
     HRESULT WINAPI Publish(const WCHAR *id, uint64_t ver, uint64_t inst, uint64_t msg, const WCHAR *sess,
                            const void *types, const void *scopes, const void *xaddrs) override {
-        (void)ver; (void)inst; (void)msg; (void)sess; (void)types; (void)scopes; (void)xaddrs;
-        std::u16string s;
-        return (id && read_wstr_wsd(id, s) && !s.empty()) ? HR_OK_ : HR_E_INVALIDARG_;
+        return PublishEx(id, ver, inst, msg, sess, types, scopes, xaddrs, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     HRESULT WINAPI UnPublish(const WCHAR *id, uint64_t inst, uint64_t msg, const WCHAR *sess, const void *any) override {
-        (void)inst; (void)msg; (void)sess; (void)any;
-        std::u16string s;
-        return (id && read_wstr_wsd(id, s) && !s.empty()) ? HR_OK_ : HR_E_INVALIDARG_;
+        std::u16string id16, sess16;
+        if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
+        if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
+        DWORD af;
+        { tt::ScopedLock lk(mu_); af = af_; }
+        std::string xml = wsd_build_soap_message(
+            "Bye", "Bye", false, "urn:schemas-xmlsoap-org:ws:2005:04:discovery", "",
+            tt_u16_to_utf8(id16), 0, false, inst, msg, tt_u16_to_utf8(sess16),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            static_cast<const WSDXML_ELEMENT_T *>(any));
+        wsd_send_multicast(af, xml);
+        return HR_OK_;
     }
     HRESULT WINAPI MatchProbe(const void *probe, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                               uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs) override {
-        (void)probe; (void)params; (void)id; (void)ver; (void)inst; (void)msg; (void)sess; (void)types; (void)scopes; (void)xaddrs;
-        return HR_OK_;
+        return MatchProbeEx(probe, params, id, ver, inst, msg, sess, types, scopes, xaddrs,
+                            nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     HRESULT WINAPI MatchResolve(const void *res, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                                 uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs) override {
-        (void)res; (void)params; (void)id; (void)ver; (void)inst; (void)msg; (void)sess; (void)types; (void)scopes; (void)xaddrs;
-        return HR_OK_;
+        return MatchResolveEx(res, params, id, ver, inst, msg, sess, types, scopes, xaddrs,
+                              nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     HRESULT WINAPI PublishEx(const WCHAR *id, uint64_t ver, uint64_t inst, uint64_t msg, const WCHAR *sess,
                              const void *types, const void *scopes, const void *xaddrs,
                              const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
-        (void)hAny; (void)rpAny; (void)pAny; (void)epAny; (void)any;
-        return Publish(id, ver, inst, msg, sess, types, scopes, xaddrs);
+        std::u16string id16, sess16;
+        if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
+        if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
+        DWORD af;
+        { tt::ScopedLock lk(mu_); af = af_; }
+        std::string xml = wsd_build_soap_message(
+            "Hello", "Hello", false, "urn:schemas-xmlsoap-org:ws:2005:04:discovery", "",
+            tt_u16_to_utf8(id16), ver, true, inst, msg, tt_u16_to_utf8(sess16),
+            static_cast<const WSD_NAME_LIST_T *>(types), static_cast<const WSD_URI_LIST_T *>(scopes),
+            static_cast<const WSD_URI_LIST_T *>(xaddrs),
+            static_cast<const WSDXML_ELEMENT_T *>(hAny), static_cast<const WSDXML_ELEMENT_T *>(rpAny),
+            static_cast<const WSDXML_ELEMENT_T *>(pAny), static_cast<const WSDXML_ELEMENT_T *>(epAny),
+            static_cast<const WSDXML_ELEMENT_T *>(any));
+        wsd_send_multicast(af, xml);
+        return HR_OK_;
     }
     HRESULT WINAPI MatchProbeEx(const void *probe, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                                 uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs,
                                 const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
-        (void)hAny; (void)rpAny; (void)pAny; (void)epAny; (void)any;
-        return MatchProbe(probe, params, id, ver, inst, msg, sess, types, scopes, xaddrs);
+        std::u16string id16, sess16, rel16;
+        if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
+        if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
+        if (probe && tt_mem_readable(probe, sizeof(WSD_SOAP_MESSAGE_T))) {
+            const auto *pm = static_cast<const WSD_SOAP_MESSAGE_T *>(probe);
+            if (pm->Header.MessageID) read_wstr_wsd(pm->Header.MessageID, rel16);
+        }
+        std::string xml = wsd_build_soap_message(
+            "ProbeMatches", "ProbeMatches", true, "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous",
+            tt_u16_to_utf8(rel16), tt_u16_to_utf8(id16), ver, true, inst, msg, tt_u16_to_utf8(sess16),
+            static_cast<const WSD_NAME_LIST_T *>(types), static_cast<const WSD_URI_LIST_T *>(scopes),
+            static_cast<const WSD_URI_LIST_T *>(xaddrs),
+            static_cast<const WSDXML_ELEMENT_T *>(hAny), static_cast<const WSDXML_ELEMENT_T *>(rpAny),
+            static_cast<const WSDXML_ELEMENT_T *>(pAny), static_cast<const WSDXML_ELEMENT_T *>(epAny),
+            static_cast<const WSDXML_ELEMENT_T *>(any));
+        if (params && com_ptr_readable_slots(params, 6)) {
+            auto *mp = static_cast<IWSDUdpMessageParametersObj *>(params);
+            IWSDUdpAddressObj *ra = nullptr;
+            HRESULT hr = HR_E_FAIL_;
+            { tt::AppCall ac; hr = mp->GetRemoteAddress(&ra); }
+            if (hr == HR_OK_ && ra && com_ptr_readable_slots(ra, 12)) {
+                BYTE win_sa[128] = {};
+                HRESULT ghr = HR_E_FAIL_;
+                { tt::AppCall ac; ghr = ra->GetSockaddr(win_sa); }
+                { tt::AppCall ac; ra->Release(); }
+                if (ghr == HR_OK_) wsd_send_unicast(win_sa, xml);
+            } else if (ra && com_ptr_readable_slots(ra, 3)) {
+                tt::AppCall ac; ra->Release();
+            }
+        }
+        return HR_OK_;
     }
     HRESULT WINAPI MatchResolveEx(const void *res, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                                   uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs,
                                   const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
-        (void)hAny; (void)rpAny; (void)pAny; (void)epAny; (void)any;
-        return MatchResolve(res, params, id, ver, inst, msg, sess, types, scopes, xaddrs);
+        (void)res; (void)params; (void)id; (void)ver; (void)inst; (void)msg; (void)sess;
+        (void)types; (void)scopes; (void)xaddrs; (void)hAny; (void)rpAny; (void)pAny; (void)epAny; (void)any;
+        return HR_OK_;
     }
     HRESULT WINAPI RegisterScopeMatchingRule(void *rule) override { return rule ? HR_OK_ : HR_E_INVALIDARG_; }
     HRESULT WINAPI UnRegisterScopeMatchingRule(void *rule) override { return rule ? HR_OK_ : HR_E_INVALIDARG_; }
     HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) override {
-        if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
+        if (!ppCtx) return HR_E_INVALIDARG_;
+        if (!tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
         *ppCtx = ctx_;
         if (ctx_) ctx_->AddRef();
         return HR_OK_;
@@ -3713,7 +4564,175 @@ static WINAPI DWORD tt_SnmpCancelMsg(HANDLE sess, DWORD req)
  * 3. inetmib1.dll (4/4) & 4. mgmtapi.dll (9/9)
  * ============================================================================ */
 
-static UINT g_mib2_ids[] = { 1, 3, 6, 1, 2, 1 };
+static UINT g_mib2_ids[] = { 1, 3, 6, 1, 2, 1, 1 };
+
+struct MibEntry {
+    std::vector<UINT> oid;
+    BYTE type = ASN_INTEGER_;
+    int32_t ival = 0;
+    std::vector<BYTE> bytes;
+};
+
+static std::vector<MibEntry> inetmib1_build_entries()
+{
+    std::vector<MibEntry> out;
+    struct IfRec { UINT idx; std::string name; unsigned flags; };
+    std::map<UINT, IfRec> ifaces;
+    struct IpRec { uint8_t ip[4]; uint8_t mask[4]; UINT idx; };
+    std::map<uint32_t, IpRec> ipaddrs;
+    struct RouteRec { uint8_t dest[4]; uint8_t gw[4]; uint8_t mask[4]; UINT idx; };
+    std::map<uint32_t, RouteRec> routes;
+
+    struct ifaddrs *ifa = nullptr;
+    if (getifaddrs(&ifa) == 0 && ifa) {
+        UINT fallback_idx = 1;
+        for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+            if (!p->ifa_name) continue;
+            UINT idx = if_nametoindex(p->ifa_name);
+            if (idx == 0) idx = fallback_idx++;
+            if (!ifaces.count(idx))
+                ifaces[idx] = IfRec{ idx, p->ifa_name, p->ifa_flags };
+            if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET) {
+                const auto *s4 = (const sockaddr_in *)p->ifa_addr;
+                uint32_t key = ntohl(s4->sin_addr.s_addr);
+                IpRec r{};
+                memcpy(r.ip, &s4->sin_addr.s_addr, 4);
+                if (p->ifa_netmask && p->ifa_netmask->sa_family == AF_INET)
+                    memcpy(r.mask, &((const sockaddr_in *)p->ifa_netmask)->sin_addr.s_addr, 4);
+                else { r.mask[0] = 255; r.mask[1] = 255; r.mask[2] = 255; r.mask[3] = 255; }
+                r.idx = idx;
+                ipaddrs[key] = r;
+                /* Seed local/subnet route so loopback-only sandboxes still report active local routes */
+                uint8_t net[4];
+                for (int k = 0; k < 4; k++) net[k] = (uint8_t)(r.ip[k] & r.mask[k]);
+                uint32_t rkey = ((uint32_t)net[0] << 24) | ((uint32_t)net[1] << 16) | ((uint32_t)net[2] << 8) | net[3];
+                if (!routes.count(rkey)) {
+                    RouteRec rr{};
+                    memcpy(rr.dest, net, 4);
+                    memcpy(rr.gw, r.ip, 4);
+                    memcpy(rr.mask, r.mask, 4);
+                    rr.idx = idx;
+                    routes[rkey] = rr;
+                }
+            }
+        }
+        freeifaddrs(ifa);
+    }
+
+    if (FILE *fp = fopen("/proc/net/route", "r")) {
+        char line[512];
+        bool first = true;
+        while (fgets(line, sizeof line, fp)) {
+            if (first) { first = false; continue; }
+            char ifn[64] = {};
+            unsigned int dest = 0, gw = 0, flags = 0, ref = 0, use = 0, metric = 0, mask = 0;
+            if (sscanf(line, "%63s %x %x %x %u %u %u %x", ifn, &dest, &gw, &flags, &ref, &use, &metric, &mask) >= 8) {
+                if (!(flags & 1u)) continue; /* RTF_UP */
+                uint32_t d_be = (uint32_t)dest;
+                uint8_t db[4]; memcpy(db, &d_be, 4);
+                uint32_t rkey = ((uint32_t)db[0] << 24) | ((uint32_t)db[1] << 16) | ((uint32_t)db[2] << 8) | db[3];
+                RouteRec rr{};
+                memcpy(rr.dest, &d_be, 4);
+                uint32_t g_be = (uint32_t)gw, m_be = (uint32_t)mask;
+                memcpy(rr.gw, &g_be, 4);
+                memcpy(rr.mask, &m_be, 4);
+                rr.idx = if_nametoindex(ifn);
+                routes[rkey] = rr;
+            }
+        }
+        fclose(fp);
+    }
+
+    /* 1.3.6.1.2.1.2.1.0: ifNumber */
+    out.push_back({ { 1, 3, 6, 1, 2, 1, 2, 1, 0 }, ASN_INTEGER_, (int32_t)ifaces.size(), {} });
+    /* 1.3.6.1.2.1.2.2.1.{1,2,3,7,8}.<ifIndex> */
+    for (const auto &kv : ifaces) {
+        UINT idx = kv.first;
+        const IfRec &ir = kv.second;
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 2, 2, 1, 1, idx }, ASN_INTEGER_, (int32_t)idx, {} });
+        std::vector<BYTE> d(ir.name.begin(), ir.name.end());
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 2, 2, 1, 2, idx }, ASN_OCTETSTRING_, 0, std::move(d) });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 2, 2, 1, 3, idx }, ASN_INTEGER_, (ir.flags & IFF_LOOPBACK) ? 24 : 6, {} });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 2, 2, 1, 7, idx }, ASN_INTEGER_, (ir.flags & IFF_UP) ? 1 : 2, {} });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 2, 2, 1, 8, idx }, ASN_INTEGER_, ((ir.flags & IFF_UP) && (ir.flags & IFF_RUNNING)) ? 1 : 2, {} });
+    }
+    /* 1.3.6.1.2.1.4.20.1.{1..4}.<a>.<b>.<c>.<d>: ipAddrTable */
+    for (const auto &kv : ipaddrs) {
+        const IpRec &r = kv.second;
+        std::vector<BYTE> ipb(r.ip, r.ip + 4), mb(r.mask, r.mask + 4);
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 20, 1, 1, r.ip[0], r.ip[1], r.ip[2], r.ip[3] }, ASN_IPADDRESS_, 0, ipb });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 20, 1, 2, r.ip[0], r.ip[1], r.ip[2], r.ip[3] }, ASN_INTEGER_, (int32_t)r.idx, {} });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 20, 1, 3, r.ip[0], r.ip[1], r.ip[2], r.ip[3] }, ASN_IPADDRESS_, 0, mb });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 20, 1, 4, r.ip[0], r.ip[1], r.ip[2], r.ip[3] }, ASN_INTEGER_, 1, {} });
+    }
+    /* 1.3.6.1.2.1.4.21.1.{1,2,7,11}.<a>.<b>.<c>.<d>: ipRouteTable */
+    for (const auto &kv : routes) {
+        const RouteRec &r = kv.second;
+        std::vector<BYTE> db(r.dest, r.dest + 4), gb(r.gw, r.gw + 4), mb(r.mask, r.mask + 4);
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 21, 1, 1, r.dest[0], r.dest[1], r.dest[2], r.dest[3] }, ASN_IPADDRESS_, 0, db });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 21, 1, 2, r.dest[0], r.dest[1], r.dest[2], r.dest[3] }, ASN_INTEGER_, (int32_t)r.idx, {} });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 21, 1, 7, r.dest[0], r.dest[1], r.dest[2], r.dest[3] }, ASN_IPADDRESS_, 0, gb });
+        out.push_back({ { 1, 3, 6, 1, 2, 1, 4, 21, 1, 11, r.dest[0], r.dest[1], r.dest[2], r.dest[3] }, ASN_IPADDRESS_, 0, mb });
+    }
+    /* 1.3.6.1.2.1.7.5.1.{1,2}.<a>.<b>.<c>.<d>.<port>: udpTable */
+    if (FILE *fp = fopen("/proc/net/udp", "r")) {
+        char line[512];
+        bool first = true;
+        std::set<std::pair<uint32_t, UINT>> seen;
+        while (fgets(line, sizeof line, fp)) {
+            if (first) { first = false; continue; }
+            unsigned int sl = 0, laddr = 0, lport = 0;
+            if (sscanf(line, "%u: %x:%x", &sl, &laddr, &lport) == 3) {
+                uint32_t ip_be = (uint32_t)laddr;
+                uint8_t ab[4]; memcpy(ab, &ip_be, 4);
+                uint32_t k = ((uint32_t)ab[0] << 24) | ((uint32_t)ab[1] << 16) | ((uint32_t)ab[2] << 8) | ab[3];
+                if (!seen.insert({ k, (UINT)lport }).second) continue;
+                std::vector<BYTE> ib(ab, ab + 4);
+                out.push_back({ { 1, 3, 6, 1, 2, 1, 7, 5, 1, 1, ab[0], ab[1], ab[2], ab[3], (UINT)lport }, ASN_IPADDRESS_, 0, ib });
+                out.push_back({ { 1, 3, 6, 1, 2, 1, 7, 5, 1, 2, ab[0], ab[1], ab[2], ab[3], (UINT)lport }, ASN_INTEGER_, (int32_t)lport, {} });
+            }
+        }
+        fclose(fp);
+    }
+
+    std::sort(out.begin(), out.end(), [](const MibEntry &a, const MibEntry &b) { return a.oid < b.oid; });
+    out.erase(std::unique(out.begin(), out.end(), [](const MibEntry &a, const MibEntry &b) { return a.oid == b.oid; }), out.end());
+    return out;
+}
+
+static bool inetmib1_assign_value(AsnAny_ &dst, const MibEntry &e)
+{
+    tt_SnmpUtilAsnAnyFree(&dst);
+    dst.asnType = e.type;
+    if (e.type == ASN_INTEGER_) {
+        dst.asnValue.number = e.ival;
+        return true;
+    }
+    if (e.type == ASN_OCTETSTRING_ || e.type == ASN_IPADDRESS_) {
+        BYTE *buf = nullptr;
+        if (!e.bytes.empty()) {
+            buf = (BYTE *)tt_SnmpUtilMemAlloc((UINT)e.bytes.size());
+            if (!buf) { dst.asnType = ASN_NULL_; return false; }
+            memcpy(buf, e.bytes.data(), e.bytes.size());
+        }
+        dst.asnValue.string.stream = buf;
+        dst.asnValue.string.length = (UINT)e.bytes.size();
+        dst.asnValue.string.dynamic = buf ? TRUE : FALSE;
+        return true;
+    }
+    dst.asnType = ASN_NULL_;
+    return true;
+}
+
+static int inetmib1_cmp_vec_oid(const std::vector<UINT> &a, const AsnObjectIdentifier_ &b)
+{
+    UINT n = std::min<UINT>((UINT)a.size(), b.idLength);
+    for (UINT i = 0; i < n; i++) {
+        if (a[i] != b.ids[i]) return a[i] < b.ids[i] ? -1 : 1;
+    }
+    if (a.size() != b.idLength) return a.size() < b.idLength ? -1 : 1;
+    return 0;
+}
 
 static WINAPI BOOL tt_SnmpExtensionInit(DWORD dwUptimeReference, HANDLE *phTrapEvent, AsnObjectIdentifier_ *pFirstRegion)
 {
@@ -3724,7 +4743,7 @@ static WINAPI BOOL tt_SnmpExtensionInit(DWORD dwUptimeReference, HANDLE *phTrapE
     }
     if (pFirstRegion) {
         if (!tt_mem_writable(pFirstRegion, sizeof(*pFirstRegion))) return FALSE;
-        pFirstRegion->idLength = 6;
+        pFirstRegion->idLength = 7;
         pFirstRegion->ids = g_mib2_ids;
     }
     return TRUE;
@@ -3765,32 +4784,51 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
         *pErrorIndex = 1;
         return TRUE;
     }
-    static const UINT oid_ifNumber[] = { 1, 3, 6, 1, 2, 1, 2, 1, 0 };
     static const UINT oid_mib2[] = { 1, 3, 6, 1, 2, 1 };
-    AsnObjectIdentifier_ o_ifn{ 9, (UINT *)oid_ifNumber };
+    static const UINT oid_past_mib2[] = { 1, 3, 6, 1, 2, 2 };
     AsnObjectIdentifier_ o_mib2{ 6, (UINT *)oid_mib2 };
+    AsnObjectIdentifier_ o_past{ 6, (UINT *)oid_past_mib2 };
+    std::vector<MibEntry> entries = inetmib1_build_entries();
+
     for (UINT i = 0; i < pVarBindList->len; i++) {
         SnmpVarBind_ &vb = pVarBindList->list[i];
+        size_t obytes = 0;
+        if (vb.name.idLength > 0 && (!vb.name.ids || !tt::checked_mul((size_t)vb.name.idLength, sizeof(UINT), &obytes) ||
+                                     !tt_mem_readable(vb.name.ids, obytes))) {
+            *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
+        }
         if (bPduType == 0xA1 /* GETNEXT */) {
-            if (tt_SnmpUtilOidNCmp(&vb.name, &o_mib2, 6) == 0 && tt_SnmpUtilOidCmp(&vb.name, &o_ifn) < 0) {
+            const MibEntry *next = nullptr;
+            for (const auto &e : entries) {
+                if (inetmib1_cmp_vec_oid(e.oid, vb.name) > 0) { next = &e; break; }
+            }
+            if (next) {
+                AsnObjectIdentifier_ src{ (UINT)next->oid.size(), const_cast<UINT *>(next->oid.data()) };
                 tt_SnmpUtilOidFree(&vb.name);
-                if (!tt_SnmpUtilOidCpy(&vb.name, &o_ifn)) {
+                if (!tt_SnmpUtilOidCpy(&vb.name, &src) || !inetmib1_assign_value(vb.value, *next)) {
+                    *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
+                }
+            } else {
+                tt_SnmpUtilOidFree(&vb.name);
+                if (!tt_SnmpUtilOidCpy(&vb.name, &o_past)) {
                     *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
                 }
                 tt_SnmpUtilAsnAnyFree(&vb.value);
-                vb.value.asnType = ASN_INTEGER_;
-                vb.value.asnValue.number = 1;
-                continue;
+                vb.value.asnType = ASN_NULL_;
             }
-            *pErrorStatus = 2; /* SNMP_ERRORSTATUS_NOSUCHNAME */
-            *pErrorIndex = (int32_t)(i + 1);
-            return TRUE;
+            continue;
         }
-        /* Win11 inetmib1 serves MIB-II interfaces (not system 1.3.6.1.2.1.1.*). */
-        if (tt_SnmpUtilOidCmp(&vb.name, &o_ifn) == 0) {
-            tt_SnmpUtilAsnAnyFree(&vb.value);
-            vb.value.asnType = ASN_INTEGER_;
-            vb.value.asnValue.number = 1;
+        /* GET: Win11 inetmib1 ignores out-of-region OIDs with NOERROR & unchanged OID. */
+        if (vb.name.idLength < 6 || tt_SnmpUtilOidNCmp(&vb.name, &o_mib2, 6) != 0)
+            continue;
+        const MibEntry *hit = nullptr;
+        for (const auto &e : entries) {
+            if (inetmib1_cmp_vec_oid(e.oid, vb.name) == 0) { hit = &e; break; }
+        }
+        if (hit) {
+            if (!inetmib1_assign_value(vb.value, *hit)) {
+                *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
+            }
         } else {
             *pErrorStatus = 2; /* SNMP_ERRORSTATUS_NOSUCHNAME */
             *pErrorIndex = (int32_t)(i + 1);

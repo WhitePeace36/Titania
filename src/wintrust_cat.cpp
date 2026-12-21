@@ -2769,7 +2769,7 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     s->version = dwPublicVersion ? dwPublicVersion : 0x100;
     s->encoding = dwEncodingType ? dwEncodingType : 0x10001;
     if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && !existing.empty()) {
-        if (!load_catalog_into_store(s, existing)) {
+        if (!load_catalog_into_store(s, existing) && mode == 4 /* CRYPTCAT_OPEN_EXISTING */) {
             delete s;
             tt_set_last_error(ERROR_INVALID_DATA_);
             return (HANDLE)(intptr_t)-1;
