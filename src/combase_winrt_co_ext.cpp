@@ -647,7 +647,7 @@ struct DeactivationCookieImpl final : tt::IUnknown {
 
     explicit DeactivationCookieImpl(tt::IUnknown *t) : target(t)
     {
-        if (target) target->AddRef();
+        if (target) { tt::AppCall app; target->AddRef(); }
         tt::ScopedLock l(g_cookie_lock);
         g_live_cookies.insert(this);
     }
@@ -657,7 +657,7 @@ struct DeactivationCookieImpl final : tt::IUnknown {
             tt::ScopedLock l(g_cookie_lock);
             g_live_cookies.erase(this);
         }
-        if (target) target->Release();
+        if (target) { tt::AppCall app; target->Release(); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1052,7 +1052,7 @@ void unpin_cancel_entry(uint64_t serial, uint64_t id)
             maybe_prune_cancel_thread_locked(serial);
         }
     }
-    if (drop) drop->Release();
+    if (drop) { tt::AppCall app; drop->Release(); }
 }
 
 /* Returns an AddRef'd pointer to the top live cancel object on serial (0 locks held on return). */
@@ -1081,7 +1081,7 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
     }
     if (!obj) return nullptr;
     if (out_id) *out_id = id;
-    obj->AddRef();
+    { tt::AppCall app; obj->AddRef(); }
     unpin_cancel_entry(serial, id);
     return obj;
 }
@@ -1168,11 +1168,15 @@ bool same_com_identity(tt::IUnknown *a, tt::IUnknown *b)
     if (a == b) return true;
     if (!a || !b) return false;
     void *ia = nullptr, *ib = nullptr;
-    HRESULT ha = a->QueryInterface(IID_IUnknown, &ia);
-    HRESULT hb = b->QueryInterface(IID_IUnknown, &ib);
+    HRESULT ha, hb;
+    {
+        tt::AppCall app;
+        ha = a->QueryInterface(IID_IUnknown, &ia);
+        hb = b->QueryInterface(IID_IUnknown, &ib);
+    }
     bool eq = (ha >= 0 && hb >= 0 && ia == ib);
-    if (ha >= 0 && ia) ((tt::IUnknown *)ia)->Release();
-    if (hb >= 0 && ib) ((tt::IUnknown *)ib)->Release();
+    if (ha >= 0 && probe_com_obj(ia)) { tt::AppCall app; ((tt::IUnknown *)ia)->Release(); }
+    if (hb >= 0 && probe_com_obj(ib)) { tt::AppCall app; ((tt::IUnknown *)ib)->Release(); }
     return eq;
 }
 
@@ -1855,7 +1859,7 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
     uint64_t serial = tt_issuer();
     if (pUnk) {
         if (!probe_com_obj(pUnk)) return E_INVALIDARG;
-        pUnk->AddRef();
+        { tt::AppCall app; pUnk->AddRef(); }
         uint64_t id = __atomic_fetch_add(&g_next_cancel_id, 1, __ATOMIC_RELAXED);
         tt::ScopedLock l(g_state_lock);
         g_cancel_threads[serial].stack.push_back({ pUnk, id, 0, false, false, 0 });
@@ -1881,7 +1885,7 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
             maybe_prune_cancel_thread_locked(serial);
         }
     }
-    if (popped) popped->Release();
+    if (popped) { tt::AppCall app; popped->Release(); }
     return S_OK;
 }
 
@@ -1897,8 +1901,12 @@ static WINAPI HRESULT tt_CoGetCancelObject(DWORD dwThreadId, const GUID *iid, vo
     uint64_t serial = serial_for_tid(dwThreadId);
     tt::IUnknown *obj = acquire_top_cancel_obj(serial, nullptr, nullptr);
     if (!obj) return E_NOINTERFACE;
-    HRESULT hr = obj->QueryInterface(giid, ppUnk);
-    obj->Release();
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = obj->QueryInterface(giid, ppUnk);
+        obj->Release();
+    }
     return hr;
 }
 
@@ -1910,12 +1918,19 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
     if (!obj) return CO_E_CANCEL_DISABLED_;
 
     ICancelMethodCalls_ *cmc = nullptr;
-    HRESULT hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
-    obj->Release();
-    if (hr < 0 || !cmc) return E_NOINTERFACE;
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
+        obj->Release();
+    }
+    if (hr < 0 || !tt_probe_com_iface(cmc, 5, true)) return E_NOINTERFACE;
 
-    hr = cmc->Cancel(ulTimeout);
-    cmc->Release();
+    {
+        tt::AppCall app;
+        hr = cmc->Cancel(ulTimeout);
+        cmc->Release();
+    }
     if (hr >= 0) {
         tt::ScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
@@ -1939,9 +1954,14 @@ static WINAPI HRESULT tt_CoTestCancel(void)
     tt::IUnknown *obj = acquire_top_cancel_obj(serial, nullptr, &entry_canceled);
     if (obj) {
         ICancelMethodCalls_ *cmc = nullptr;
-        HRESULT hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
-        obj->Release();
-        if (hr >= 0 && cmc) {
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = obj->QueryInterface(IID_ICancelMethodCalls_, (void **)&cmc);
+            obj->Release();
+        }
+        if (hr >= 0 && tt_probe_com_iface(cmc, 5, true)) {
+            tt::AppCall app;
             hr = cmc->TestCancel();
             cmc->Release();
             return hr;
@@ -2066,7 +2086,7 @@ static WINAPI HRESULT tt_CoPushServiceDomain(tt::IUnknown *pObjContext)
 {
     if (!probe_com_obj(pObjContext)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
-    pObjContext->AddRef();
+    { tt::AppCall app; pObjContext->AddRef(); }
     uint64_t serial = tt_issuer();
     tt::ScopedLock l(g_state_lock);
     g_service_domains[serial].push_back(pObjContext);
@@ -2114,7 +2134,8 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
         pushed = true;
     }
 
-    HRESULT hr = pUnk->QueryInterface(giid, ppv);
+    HRESULT hr;
+    { tt::AppCall app; hr = pUnk->QueryInterface(giid, ppv); }
 
     if (pushed) {
         tt::IUnknown *popped = nullptr;
@@ -2128,7 +2149,7 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
                 maybe_prune_service_domain_locked(serial);
             }
         }
-        if (popped) popped->Release();
+        if (popped) { tt::AppCall app; popped->Release(); }
     }
     return hr;
 }
@@ -2152,7 +2173,9 @@ static WINAPI HRESULT tt_CoReactivateObject(tt::IUnknown *pUnk, tt::IUnknown *pC
     if (!probe_com_obj(pUnk) || !probe_com_obj(pCookie)) return E_INVALIDARG;
 
     void *raw = nullptr;
-    if (pCookie->QueryInterface(IID_TT_DeactivationCookie_, &raw) < 0 || !raw)
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pCookie->QueryInterface(IID_TT_DeactivationCookie_, &raw); }
+    if (qhr < 0 || !raw)
         return E_INVALIDARG;
 
     /* Validate raw is a genuine live DeactivationCookieImpl before casting (prevents type confusion) */
@@ -2163,7 +2186,7 @@ static WINAPI HRESULT tt_CoReactivateObject(tt::IUnknown *pUnk, tt::IUnknown *pC
         if (it != g_live_cookies.end()) cookie = *it;
     }
     if (!cookie) {
-        if (probe_com_obj(raw)) ((tt::IUnknown *)raw)->Release();
+        if (probe_com_obj(raw)) { tt::AppCall app; ((tt::IUnknown *)raw)->Release(); }
         return E_INVALIDARG;
     }
 

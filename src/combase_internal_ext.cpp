@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 extern "C" void tt_com_safe_release(void *);
 #include "user.h"
 #include "com.h"
@@ -37,6 +38,7 @@ extern "C" void tt_com_safe_release(void *);
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <new>
+#include <unordered_set>
 #include <vector>
 
 long tt_com_apartment(void);                 /* src/misc.cpp */
@@ -127,21 +129,11 @@ inline bool safe_read_range(const void *p, size_t n)
     return tt_peek_u8((const void *)end, &b);
 }
 
-/* Probe COM object pointer and verify at least min_slots non-NULL vtable slots
+/* Probe COM object pointer and verify at least min_slots non-NULL readable vtable slots
  * (default 3 = QueryInterface/AddRef/Release; 5 = IStream/IRpcChannelBuffer; 6 = IRpcStubBuffer). */
 inline bool probe_com_obj(const void *p, size_t min_slots = 3)
 {
-    if (!p || min_slots == 0) return false;
-    void *vtbl = nullptr;
-    if (!tt_peek_ptr(p, &vtbl) || !vtbl) return false;
-    uintptr_t base = (uintptr_t)vtbl;
-    if (min_slots > (~(uintptr_t)0 - base) / sizeof(void *)) return false;
-    for (size_t i = 0; i < min_slots; i++) {
-        void *fn = nullptr;
-        if (!tt_peek_ptr((const void *)(base + i * sizeof(void *)), &fn) || !fn)
-            return false;
-    }
-    return true;
+    return tt_probe_com_iface(p, min_slots, true);
 }
 
 inline bool probe_fn_ptr(const void *p)
@@ -325,6 +317,12 @@ struct StdIdentityMarshalTearOff final : IMarshal_ {
 TT_GUID(IID_StdIdentityHandlerPriv_, 0x8a1e4d92, 0x3c71, 0x4b85, 0x9f, 0x20, 0x6d, 0x41, 0x7b, 0x9c, 0x3e, 0x11);
 TT_GUID(IID_AggIdHandlerPriv_,       0x9b2f5ea3, 0x4d82, 0x4c96, 0xa0, 0x31, 0x7e, 0x52, 0x8c, 0xad, 0x4f, 0x22);
 
+struct StdIdentityHandler;
+struct AggIdHandler;
+static pthread_mutex_t g_live_id_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<StdIdentityHandler *> g_live_std_ids;
+static std::unordered_set<AggIdHandler *> g_live_agg_ids;
+
 struct StdIdentityHandler final : tt::IUnknown {
     LONG refs = 1;
     tt::IUnknown *outer = nullptr;   /* Non-owning when aggregated (zero refcount cycle) */
@@ -338,10 +336,16 @@ struct StdIdentityHandler final : tt::IUnknown {
         : outer(pUnkOuter), flags(fl), server_ctx(pCtx), apt_id(dwApt)
     {
         marshal_tearoff.owner = this;
+        tt::ScopedLock l(g_live_id_lock);
+        g_live_std_ids.insert(this);
     }
 
     ~StdIdentityHandler()
     {
+        {
+            tt::ScopedLock l(g_live_id_lock);
+            g_live_std_ids.erase(this);
+        }
         if (stdm) stdm->Release();
     }
 
@@ -504,11 +508,17 @@ struct AggIdHandler final : tt::IUnknown {
         : clsid(c), flags(fl), outer(pUnkOuter)
     {
         marshal_tearoff.owner = this;
+        tt::ScopedLock l(g_live_id_lock);
+        g_live_agg_ids.insert(this);
     }
 
     ~AggIdHandler()
     {
-        if (handler) handler->Release();
+        {
+            tt::ScopedLock l(g_live_id_lock);
+            g_live_agg_ids.erase(this);
+        }
+        if (handler) { tt::AppCall app; handler->Release(); }
         if (stdm) stdm->Release();
     }
 
@@ -1019,7 +1029,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     if (!found) return FALSE;
 
     if (pinned && punk) {
-        punk->AddRef();
+        { tt::AppCall app; punk->AddRef(); }
         tt::IUnknown *drop = nullptr;
         {
             tt::ScopedLock l(g_state_lock);
@@ -1032,7 +1042,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
                 break;
             }
         }
-        if (drop) drop->Release();
+        if (drop) { tt::AppCall app; drop->Release(); }
     }
 
     DDECLASSINFO_ out = in;
@@ -1081,7 +1091,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     }
     if (found) {
         if (pinned && punk) {
-            punk->AddRef();
+            { tt::AppCall app; punk->AddRef(); }
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(g_state_lock);
@@ -1094,7 +1104,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
                     break;
                 }
             }
-            if (drop) drop->Release();
+            if (drop) { tt::AppCall app; drop->Release(); }
         }
         DDECLASSINFO_ out = in;
         out.dwContext         = ctx;
@@ -1121,7 +1131,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     if (in.fClaimFactory) {
         out.punk = cf;
     } else {
-        cf->Release();
+        { tt::AppCall app; cf->Release(); }
         out.punk = nullptr;
     }
     *lpDdeInfo = out;
@@ -1146,7 +1156,8 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
 
     /* Query snapshotted giid (no TOCTOU re-read of *riid) and probe returned COM pointer */
     tt::IUnknown *itf = nullptr;
-    HRESULT hr = punk->QueryInterface(giid, (void **)&itf);
+    HRESULT hr;
+    { tt::AppCall app; hr = punk->QueryInterface(giid, (void **)&itf); }
     if (hr < 0 || !probe_com_obj(itf, 3)) return hr < 0 ? hr : E_NOINTERFACE;
 
     DWORD pid = current_pid();
@@ -1192,11 +1203,12 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
     }
     if (!inserted) {
         if (has_remote) orpc::drop_ref(remote_ref);
-        itf->Release();
+        { tt::AppCall app; itf->Release(); }
         return E_OUTOFMEMORY;
     }
     if (is_weak) {
         /* Weak table marshal holds no strong reference */
+        tt::AppCall app;
         itf->Release();
     }
 
@@ -1263,7 +1275,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
     if (normal_do_drop_remote) orpc::drop_ref(normal_drop_remote);
 
     if (pinned) {
-        itf->AddRef();
+        { tt::AppCall app; itf->AddRef(); }
         tt::IUnknown *drop = nullptr;
         orpc::ObjRef drop_remote{};
         bool do_drop_remote = false;
@@ -1285,8 +1297,11 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
     }
 
     /* Use snapshotted hdr.iid (never re-read guest objref->iid) */
-    hr = itf->QueryInterface(hdr.iid, ppv);
-    itf->Release();
+    {
+        tt::AppCall app;
+        hr = itf->QueryInterface(hdr.iid, ppv);
+        itf->Release();
+    }
     if (hr < 0) *ppv = nullptr;
     return hr;
 }
@@ -1479,6 +1494,7 @@ static WINAPI HRESULT tt_InternalCMLSendReceive(RPCOLEMESSAGE_ *pMsg, ULONG *pul
     if (!probe_com_obj(pChnl, 5)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
+    tt::AppCall app;
     return pChnl->SendReceive(pMsg, pulStatus);
 }
 
@@ -1606,6 +1622,7 @@ static WINAPI HRESULT tt_InternalSTAInvoke(RPCOLEMESSAGE_ *pMsg, DWORD CallCatIn
     if (!probe_com_obj(pStub, 6) || !probe_com_obj(pChnl, 3)) return E_INVALIDARG;
 
     CallCatGuard guard(CallCatIn);
+    tt::AppCall app;
     return pStub->Invoke(pMsg, pChnl);
 }
 
@@ -1633,6 +1650,7 @@ static WINAPI HRESULT tt_InternalSbufInvoke(RPCOLEMESSAGE_ *pMsg, void *pStdId, 
     if (!pMsg || !tt_probe_write_range(pMsg, sizeof(RPCOLEMESSAGE_), &st)) return E_INVALIDARG;
     if (!probe_com_obj(pStub, 6) || !probe_com_obj(pChnl, 3)) return E_INVALIDARG;
 
+    tt::AppCall app;
     return pStub->Invoke(pMsg, pChnl);
 }
 
@@ -1666,8 +1684,10 @@ static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObjec
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
     tt::IUnknown *id = nullptr;
-    if (pObject->QueryInterface(IID_IUnknown, (void **)&id) < 0 || !probe_com_obj(id, 3)) {
-        pObject->AddRef();
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pObject->QueryInterface(IID_IUnknown, (void **)&id); }
+    if (qhr < 0 || !probe_com_obj(id, 3)) {
+        { tt::AppCall app; pObject->AddRef(); }
         id = pObject;
     }
 
@@ -1684,12 +1704,12 @@ static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObjec
         }
     }
     if (dup) {
-        id->Release();
+        { tt::AppCall app; id->Release(); }
         __atomic_store_n(&g_is_surrogate_proc, 1, __ATOMIC_RELEASE);
         return S_OK;
     }
     if (full) {
-        id->Release();
+        { tt::AppCall app; id->Release(); }
         return E_OUTOFMEMORY;
     }
     __atomic_store_n(&g_is_surrogate_proc, 1, __ATOMIC_RELEASE);
@@ -1712,7 +1732,7 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
     uintptr_t cid = (uintptr_t)__atomic_fetch_add(&g_next_disconnect_cookie, 1, __ATOMIC_RELAXED);
     if (!cid) cid = (uintptr_t)__atomic_fetch_add(&g_next_disconnect_cookie, 1, __ATOMIC_RELAXED);
 
-    pUnk->AddRef();
+    { tt::AppCall app; pUnk->AddRef(); }
     bool added = false;
     {
         tt::ScopedLock l(g_state_lock);
@@ -1722,7 +1742,7 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
         }
     }
     if (!added) {
-        pUnk->Release();
+        { tt::AppCall app; pUnk->Release(); }
         return E_OUTOFMEMORY;
     }
     *ppvCookie = (void *)cid;
@@ -1749,7 +1769,7 @@ static WINAPI HRESULT tt_InternalCoUnregisterDisconnectCallback(void *pvCookie)
     }
     if (!found) return E_INVALIDARG;
 
-    if (punk) punk->Release();
+    if (punk) { tt::AppCall app; punk->Release(); }
     return S_OK;
 }
 
@@ -1846,6 +1866,7 @@ static WINAPI void tt_InternalSetOleThunkWowPtr(void *pOleThunkWow)
 static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
 {
     if (!pAggId || !probe_com_obj(pAggId, 3)) return 0;
+    tt::AppCall app;
     return pAggId->Release();
 }
 
@@ -1854,11 +1875,22 @@ static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnk
     if (!pAggId || !probe_com_obj(pAggId, 3)) return E_INVALIDARG;
     if (pHandler && !probe_com_obj(pHandler, 3)) return E_INVALIDARG;
     void *priv = nullptr;
-    if (pAggId->QueryInterface(IID_AggIdHandlerPriv_, &priv) < 0 || !priv) return E_INVALIDARG;
-    auto *agg = static_cast<AggIdHandler *>(priv);
-    if (pHandler) pHandler->AddRef();
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pAggId->QueryInterface(IID_AggIdHandlerPriv_, &priv); }
+    if (qhr < 0 || !priv) return E_INVALIDARG;
+    AggIdHandler *agg = nullptr;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_agg_ids.find(static_cast<AggIdHandler *>(priv));
+        if (it != g_live_agg_ids.end()) agg = *it;
+    }
+    if (!agg) {
+        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
+        return E_INVALIDARG;
+    }
+    if (pHandler) { tt::AppCall app; pHandler->AddRef(); }
     tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
-    if (old) old->Release();
+    if (old) { tt::AppCall app; old->Release(); }
     agg->Release();
     return S_OK;
 }
@@ -1875,12 +1907,23 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetIProxyManager(tt::IUnknown *pStd
     *ppProxyMgr = nullptr;
     if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
     void *priv = nullptr;
-    if (pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv) == S_OK && priv) {
-        auto *h = static_cast<StdIdentityHandler *>(priv);
-        HRESULT hr = h->QueryInterface(IID_IMarshal_, ppProxyMgr);
-        h->Release();
-        return hr;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
+    if (qhr == S_OK && priv) {
+        StdIdentityHandler *h = nullptr;
+        {
+            tt::ScopedLock l(g_live_id_lock);
+            auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
+            if (it != g_live_std_ids.end()) h = *it;
+        }
+        if (h) {
+            HRESULT hr = h->QueryInterface(IID_IMarshal_, ppProxyMgr);
+            h->Release();
+            return hr;
+        }
+        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
     }
+    tt::AppCall app;
     return pStdId->QueryInterface(IID_IMarshal_, ppProxyMgr);
 }
 
@@ -1891,10 +1934,22 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId
     *ppUnk = nullptr;
     if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
     void *priv = nullptr;
-    if (pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv) == S_OK && priv) {
-        *ppUnk = static_cast<tt::IUnknown *>(priv);
-        return S_OK;
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
+    if (qhr == S_OK && priv) {
+        StdIdentityHandler *h = nullptr;
+        {
+            tt::ScopedLock l(g_live_id_lock);
+            auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
+            if (it != g_live_std_ids.end()) h = *it;
+        }
+        if (h) {
+            *ppUnk = static_cast<tt::IUnknown *>(h);
+            return S_OK;
+        }
+        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
     }
+    tt::AppCall app;
     return pStdId->QueryInterface(IID_IUnknown, (void **)ppUnk);
 }
 
@@ -1902,8 +1957,19 @@ static WINAPI HRESULT tt_InternalCStdIdentityUpdateFlags(tt::IUnknown *pStdId, D
 {
     if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
     void *priv = nullptr;
-    if (pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv) < 0 || !priv) return E_INVALIDARG;
-    auto *h = static_cast<StdIdentityHandler *>(priv);
+    HRESULT qhr;
+    { tt::AppCall app; qhr = pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv); }
+    if (qhr < 0 || !priv) return E_INVALIDARG;
+    StdIdentityHandler *h = nullptr;
+    {
+        tt::ScopedLock l(g_live_id_lock);
+        auto it = g_live_std_ids.find(static_cast<StdIdentityHandler *>(priv));
+        if (it != g_live_std_ids.end()) h = *it;
+    }
+    if (!h) {
+        if (probe_com_obj(priv, 3)) { tt::AppCall app; static_cast<tt::IUnknown *>(priv)->Release(); }
+        return E_INVALIDARG;
+    }
     __atomic_fetch_or(&h->flags, dwFlags, __ATOMIC_ACQ_REL);
     h->Release();
     return S_OK;

@@ -2698,6 +2698,9 @@ static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *time
     (void)hLdap; (void)timeout;
     if (!res || !tt_mem_writable(res, sizeof(*res))) return E_POINTER_;
     *res = nullptr;
+    ULONG total = 0;
+    bool exhausted = false;
+    std::unique_ptr<AdsLdapMsg> m;
     pthread_mutex_lock(&g_ldap_mu);
     auto it = g_pages.find(hSearch);
     if (it == g_pages.end()) {
@@ -2705,18 +2708,21 @@ static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *time
         return E_INVALIDARG_;
     }
     auto &ps = *it->second;
-    if (total_count && tt_mem_writable(total_count, sizeof(ULONG)))
-        *total_count = (ULONG)ps.all_results.size();
+    total = (ULONG)ps.all_results.size();
     if (ps.offset >= ps.all_results.size()) {
-        pthread_mutex_unlock(&g_ldap_mu);
-        return (HRESULT)(0x80072000u + LDAP_NO_RESULTS_RETURNED_);
+        exhausted = true;
+    } else {
+        size_t take = page_size ? std::min<size_t>(page_size, ps.all_results.size() - ps.offset)
+                                : (ps.all_results.size() - ps.offset);
+        m = std::make_unique<AdsLdapMsg>();
+        m->results.assign(ps.all_results.begin() + ps.offset, ps.all_results.begin() + ps.offset + take);
+        ps.offset += take;
     }
-    size_t take = page_size ? std::min<size_t>(page_size, ps.all_results.size() - ps.offset)
-                            : (ps.all_results.size() - ps.offset);
-    auto m = std::make_unique<AdsLdapMsg>();
-    m->results.assign(ps.all_results.begin() + ps.offset, ps.all_results.begin() + ps.offset + take);
-    ps.offset += take;
     pthread_mutex_unlock(&g_ldap_mu);
+    if (total_count && tt_mem_writable(total_count, sizeof(ULONG)))
+        *total_count = total;
+    if (exhausted)
+        return (HRESULT)(0x80072000u + LDAP_NO_RESULTS_RETURNED_);
     *res = store_msg(std::move(m));
     return S_OK_;
 }

@@ -1021,24 +1021,26 @@ static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_inf
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(wim_lock);
-    auto it = wim_handles.find((uintptr_t)wim);
-    if (it == wim_handles.end()) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
     WIM_INFO_ out{};
-    size_t n = std::min<size_t>(it->second->path.size(), MAX_PATH - 1);
-    if (n) memcpy(out.WimPath, it->second->path.data(), n * sizeof(WCHAR));
-    out.WimPath[n] = 0;
-    out.Guid = it->second->hdr.gWIMGuid;
-    out.ImageCount = it->second->hdr.dwImageCount;
-    out.CompressionType = it->second->compression;
-    out.PartNumber = it->second->hdr.usPartNumber;
-    out.TotalParts = it->second->hdr.usTotalParts;
-    out.BootIndex = it->second->hdr.dwBootIndex;
-    out.WimAttributes = it->second->hdr.dwFlags;
-    out.WimFlagsAndAttr = it->second->flags;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)wim);
+        if (it == wim_handles.end()) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        size_t n = std::min<size_t>(it->second->path.size(), MAX_PATH - 1);
+        if (n) memcpy(out.WimPath, it->second->path.data(), n * sizeof(WCHAR));
+        out.WimPath[n] = 0;
+        out.Guid = it->second->hdr.gWIMGuid;
+        out.ImageCount = it->second->hdr.dwImageCount;
+        out.CompressionType = it->second->compression;
+        out.PartNumber = it->second->hdr.usPartNumber;
+        out.TotalParts = it->second->hdr.usTotalParts;
+        out.BootIndex = it->second->hdr.dwBootIndex;
+        out.WimAttributes = it->second->hdr.dwFlags;
+        out.WimFlagsAndAttr = it->second->flags;
+    }
     memcpy(info, &out, sizeof(out));
     tt_set_last_error(0);
     return TRUE;
@@ -1050,13 +1052,14 @@ static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_in
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::vector<uint8_t> xml((const uint8_t *)info, (const uint8_t *)info + cb_info);
     tt::ScopedLock l(wim_lock);
     auto it = wim_handles.find((uintptr_t)wim);
     if (it == wim_handles.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    it->second->custom_xml.assign((const uint8_t *)info, (const uint8_t *)info + cb_info);
+    it->second->custom_xml = std::move(xml);
     return TRUE;
 }
 
@@ -2356,22 +2359,27 @@ static WINAPI DWORD tt_NetrJobAdd(const WCHAR *server, const AT_INFO_ *info, DWO
     if (!is_local_server_name(server)) return ERROR_INVALID_PARAMETER;
     if (!info || !job_id || !tt_mem_readable(info, sizeof(*info)) || !tt_mem_writable(job_id, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
+    AT_INFO_ ai{};
+    memcpy(&ai, info, sizeof(ai));
     u16str cmd;
-    if (!probe_wstr(info->Command, cmd) || cmd.empty())
+    if (!probe_wstr(ai.Command, cmd) || cmd.empty())
         return ERROR_INVALID_PARAMETER;
-    if (info->JobTime >= 86400000u)
+    if (ai.JobTime >= 86400000u)
         return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(mstask_lock);
-    DWORD id = next_at_job_id++;
-    if (!id) id = next_at_job_id++;
-    AtJobRecord rec;
-    rec.id = id;
-    rec.job_time = info->JobTime;
-    rec.days_of_month = info->DaysOfMonth;
-    rec.days_of_week = info->DaysOfWeek;
-    rec.flags = info->Flags;
-    rec.command = cmd;
-    at_jobs[id] = std::move(rec);
+    DWORD id = 0;
+    {
+        tt::ScopedLock l(mstask_lock);
+        id = next_at_job_id++;
+        if (!id) id = next_at_job_id++;
+        AtJobRecord rec;
+        rec.id = id;
+        rec.job_time = ai.JobTime;
+        rec.days_of_month = ai.DaysOfMonth;
+        rec.days_of_week = ai.DaysOfWeek;
+        rec.flags = ai.Flags;
+        rec.command = std::move(cmd);
+        at_jobs[id] = std::move(rec);
+    }
     *job_id = id;
     return NERR_Success_;
 }
@@ -2603,19 +2611,21 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
 
     HRESULT WINAPI SetTrigger(const TASK_TRIGGER_ *t) override
     {
-        if (!t || !tt_mem_readable(t, sizeof(*t)) || t->cbTriggerSize != sizeof(*t)) return E_INVALIDARG;
-        if (!mstask_valid_date(t->wBeginYear, t->wBeginMonth, t->wBeginDay)) return E_INVALIDARG;
-        if ((t->rgFlags & 1u /* TASK_TRIGGER_FLAG_HAS_END_DATE */) &&
-            !mstask_valid_date(t->wEndYear, t->wEndMonth, t->wEndDay))
+        if (!t || !tt_mem_readable(t, sizeof(*t))) return E_INVALIDARG;
+        TASK_TRIGGER_ clean{};
+        memcpy(&clean, t, sizeof(clean));
+        if (clean.cbTriggerSize != sizeof(clean)) return E_INVALIDARG;
+        if (!mstask_valid_date(clean.wBeginYear, clean.wBeginMonth, clean.wBeginDay)) return E_INVALIDARG;
+        if ((clean.rgFlags & 1u /* TASK_TRIGGER_FLAG_HAS_END_DATE */) &&
+            !mstask_valid_date(clean.wEndYear, clean.wEndMonth, clean.wEndDay))
             return E_INVALIDARG;
-        if (t->wStartHour > 23 || t->wStartMinute > 59) return E_INVALIDARG;
-        if (t->MinutesInterval > 0 && t->MinutesInterval >= t->MinutesDuration) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        if (idx_ >= rec_->triggers.size()) return E_FAIL;
-        TASK_TRIGGER_ clean = *t;
+        if (clean.wStartHour > 23 || clean.wStartMinute > 59) return E_INVALIDARG;
+        if (clean.MinutesInterval > 0 && clean.MinutesInterval >= clean.MinutesDuration) return E_INVALIDARG;
         clean.Reserved1 = 0;
         clean.Reserved2 = 0;
         clean.wRandomMinutesInterval = 0;
+        tt::ScopedLock l(mstask_lock);
+        if (idx_ >= rec_->triggers.size()) return E_FAIL;
         rec_->triggers[idx_] = clean;
         rec_->dirty = true;
         return S_OK;
@@ -2623,9 +2633,12 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
     HRESULT WINAPI GetTrigger(TASK_TRIGGER_ *t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        if (idx_ >= rec_->triggers.size()) return E_FAIL;
-        const TASK_TRIGGER_ &src = rec_->triggers[idx_];
+        TASK_TRIGGER_ src{};
+        {
+            tt::ScopedLock l(mstask_lock);
+            if (idx_ >= rec_->triggers.size()) return E_FAIL;
+            src = rec_->triggers[idx_];
+        }
         t->cbTriggerSize = sizeof(*t);
         t->Reserved1 = 0;
         t->wBeginYear = src.wBeginYear;
@@ -2839,13 +2852,17 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         def.rgFlags = 4u /* TASK_TRIGGER_FLAG_DISABLED */;
         def.TriggerType = 1u /* TASK_TIME_TRIGGER_DAILY */;
         def.Type.Daily.DaysInterval = 1;
-        tt::ScopedLock l(mstask_lock);
-        if (rec_->triggers.size() >= 65535) return E_OUTOFMEMORY;
-        WORD idx = (WORD)rec_->triggers.size();
-        auto *tr = new (std::nothrow) MsTaskTriggerImpl(this, rec_, idx);
-        if (!tr) return E_OUTOFMEMORY;
-        rec_->triggers.push_back(def);
-        rec_->dirty = true;
+        WORD idx = 0;
+        MsTaskTriggerImpl *tr = nullptr;
+        {
+            tt::ScopedLock l(mstask_lock);
+            if (rec_->triggers.size() >= 65535) return E_OUTOFMEMORY;
+            idx = (WORD)rec_->triggers.size();
+            tr = new (std::nothrow) MsTaskTriggerImpl(this, rec_, idx);
+            if (!tr) return E_OUTOFMEMORY;
+            rec_->triggers.push_back(def);
+            rec_->dirty = true;
+        }
         *pidx = idx;
         *pp = tr;
         return S_OK;
@@ -2861,16 +2878,19 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI GetTriggerCount(WORD *cnt) override
     {
         if (!cnt || !tt_mem_writable(cnt, sizeof(WORD))) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        *cnt = (WORD)rec_->triggers.size();
+        WORD n = 0;
+        { tt::ScopedLock l(mstask_lock); n = (WORD)rec_->triggers.size(); }
+        *cnt = n;
         return S_OK;
     }
     HRESULT WINAPI GetTrigger(WORD idx, ITaskTrigger_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
-        tt::ScopedLock l(mstask_lock);
-        if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
+        {
+            tt::ScopedLock l(mstask_lock);
+            if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
+        }
         auto *tr = new (std::nothrow) MsTaskTriggerImpl(this, rec_, idx);
         if (!tr) return E_OUTOFMEMORY;
         *pp = tr;
@@ -2938,8 +2958,9 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI GetIdleWait(WORD *idle, WORD *dl) override
     {
         if (!idle || !dl || !tt_mem_writable(idle, sizeof(WORD)) || !tt_mem_writable(dl, sizeof(WORD))) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        *idle = rec_->idle_mins; *dl = rec_->idle_deadline;
+        WORD mins = 0, deadline = 0;
+        { tt::ScopedLock l(mstask_lock); mins = rec_->idle_mins; deadline = rec_->idle_deadline; }
+        *idle = mins; *dl = deadline;
         return S_OK;
     }
     HRESULT WINAPI Run() override
@@ -2960,17 +2981,22 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI GetStatus(HRESULT *phr) override
     {
         if (!phr || !tt_mem_writable(phr, sizeof(HRESULT))) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        *phr = (rec_->saved && !rec_->triggers.empty() && !rec_->app_name.empty())
-                   ? (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */
-                   : (HRESULT)0x00041305u /* SCHED_S_TASK_NOT_SCHEDULED */;
+        HRESULT st = 0;
+        {
+            tt::ScopedLock l(mstask_lock);
+            st = (rec_->saved && !rec_->triggers.empty() && !rec_->app_name.empty())
+                     ? (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */
+                     : (HRESULT)0x00041305u /* SCHED_S_TASK_NOT_SCHEDULED */;
+        }
+        *phr = st;
         return S_OK;
     }
     HRESULT WINAPI GetExitCode(DWORD *code) override
     {
         if (!code || !tt_mem_writable(code, sizeof(DWORD))) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        *code = rec_->exit_code;
+        DWORD ec = 0;
+        { tt::ScopedLock l(mstask_lock); ec = rec_->exit_code; }
+        *code = ec;
         return (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */;
     }
     HRESULT WINAPI SetComment(const WCHAR *s) override
@@ -2997,9 +3023,10 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (cb == 0 && data != nullptr) return E_INVALIDARG;
         if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
+        std::vector<BYTE> tmp;
+        if (cb) tmp.assign(data, data + cb);
         tt::ScopedLock l(mstask_lock);
-        if (cb) rec_->work_item_data.assign(data, data + cb);
-        else rec_->work_item_data.clear();
+        rec_->work_item_data = std::move(tmp);
         rec_->dirty = true;
         return S_OK;
     }
@@ -3024,7 +3051,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI SetErrorRetryInterval(WORD n) override { (void)n; return E_NOTIMPL; }
     HRESULT WINAPI GetErrorRetryInterval(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; return E_NOTIMPL; }
     HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f & 0x7FFFu; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *f = rec_->flags; return S_OK; }
+    HRESULT WINAPI GetFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->flags; } *f = v; return S_OK; }
     HRESULT WINAPI SetAccountInformation(const WCHAR *acct, const WCHAR *pwd) override
     { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = w; rec_->has_account = true; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetAccountInformation(WCHAR **pp) override
@@ -3087,11 +3114,11 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetPriority(DWORD p) override { tt::ScopedLock l(mstask_lock); rec_->priority = p; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetPriority(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *p = rec_->priority; return S_OK; }
+    HRESULT WINAPI GetPriority(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->priority; } *p = v; return S_OK; }
     HRESULT WINAPI SetTaskFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->task_flags = f; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetTaskFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *f = rec_->task_flags; return S_OK; }
+    HRESULT WINAPI GetTaskFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->task_flags; } *f = v; return S_OK; }
     HRESULT WINAPI SetMaxRunTime(DWORD ms) override { tt::ScopedLock l(mstask_lock); rec_->max_run_time = ms; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetMaxRunTime(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *ms = rec_->max_run_time; return S_OK; }
+    HRESULT WINAPI GetMaxRunTime(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(DWORD))) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->max_run_time; } *ms = v; return S_OK; }
 };
 
 struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_> {

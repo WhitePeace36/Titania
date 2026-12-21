@@ -254,6 +254,8 @@ struct IAssemblyEnum_ : tt::IUnknown {
     virtual HRESULT WINAPI Clone(IAssemblyEnum_ **ppEnum) = 0;
 };
 
+bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
+
 namespace {
 
 constexpr HRESULT HR_INSUFFICIENT_BUFFER = (HRESULT)0x8007007A; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
@@ -547,25 +549,48 @@ static bool mkdir_p_unix(const std::string &path)
     return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
-static void remove_dir_contents(const std::string &dir, int depth = 0)
+static void remove_dir_contents_fd(int dirfd, int depth = 0)
 {
-    if (depth > 32) return;
-    DIR *d = opendir(dir.c_str());
-    if (!d) return;
+    if (dirfd < 0 || depth > 32) {
+        if (dirfd >= 0) close(dirfd);
+        return;
+    }
+    DIR *d = fdopendir(dirfd);
+    if (!d) { close(dirfd); return; }
     struct dirent *de;
     while ((de = readdir(d)) != nullptr) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        std::string child = dir + "/" + de->d_name;
         struct stat st;
-        if (lstat(child.c_str(), &st) != 0) continue;
+        if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            remove_dir_contents(child, depth + 1);
-            rmdir(child.c_str());
+            int sub = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub >= 0) {
+                remove_dir_contents_fd(sub, depth + 1);
+                unlinkat(dirfd, de->d_name, AT_REMOVEDIR);
+            }
         } else {
-            unlink(child.c_str());
+            unlinkat(dirfd, de->d_name, 0);
         }
     }
-    closedir(d);
+    closedir(d); /* also closes dirfd */
+}
+
+static bool is_real_nonlink_dir(const std::string &win_path)
+{
+    char *u = tt_win_to_unix(win_path.c_str());
+    if (!u) return false;
+    struct stat st;
+    bool ok = (lstat(u, &st) == 0 && S_ISDIR(st.st_mode));
+    free(u);
+    return ok;
+}
+
+static void remove_dir_contents(const std::string &dir)
+{
+    struct stat st;
+    if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) remove_dir_contents_fd(fd);
 }
 
 /* ------------------------------------------------------------------ path helpers */
@@ -1203,22 +1228,33 @@ public:
         if (!pcbValue || !tt_mem_writable(pcbValue, sizeof(DWORD))) return E_INVALIDARG;
 
         DWORD cap = rd_u32(pcbValue);
+        bool found = false;
+        DWORD req = 0;
+        ByteBuf snap;
+        bool oom = false;
         pthread_mutex_lock(&lock_);
         for (const auto &e : props_) {
             if (u16_icmp(e.key, key) == 0) {
-                DWORD req = (DWORD)e.data.size();
-                wr_u32(pcbValue, req);
-                if (req == 0) { pthread_mutex_unlock(&lock_); return S_OK; }
-                if (!pvValue || cap < req) { pthread_mutex_unlock(&lock_); return HR_INSUFFICIENT_BUFFER; }
-                if (!tt_mem_writable(pvValue, req)) { pthread_mutex_unlock(&lock_); return E_POINTER; }
-                memcpy(pvValue, e.data.data(), req);
-                pthread_mutex_unlock(&lock_);
-                return S_OK;
+                found = true;
+                req = (DWORD)e.data.size();
+                if (req > 0 && pvValue && cap >= req) {
+                    if (!snap.copy_from(e.data)) oom = true;
+                }
+                break;
             }
         }
         pthread_mutex_unlock(&lock_);
-        wr_u32(pcbValue, 0);
-        return E_NOTFOUND;
+        if (!found) {
+            wr_u32(pcbValue, 0);
+            return E_NOTFOUND;
+        }
+        if (oom) return E_OUTOFMEMORY;
+        wr_u32(pcbValue, req);
+        if (req == 0) return S_OK;
+        if (!pvValue || cap < req) return HR_INSUFFICIENT_BUFFER;
+        if (!tt_mem_writable(pvValue, req)) return E_POINTER;
+        memcpy(pvValue, snap.data(), req);
+        return S_OK;
     }
 
     HRESULT WINAPI GetDynamicDirectory(WCHAR *wzDynamicDir, DWORD *pdwSize) override
@@ -1350,8 +1386,14 @@ static std::u16string u16_from_uint(unsigned v)
     return out;
 }
 
+class AssemblyNameImpl;
+static pthread_mutex_t g_live_asm_names_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<AssemblyNameImpl *> g_live_asm_names;
+
 class AssemblyNameImpl final : public tt::Com<AssemblyNameImpl, IAssemblyName_> {
 public:
+    static constexpr uint64_t kMagic = 0x545441534D4E414DULL; /* "TTASMNAM" */
+    uint64_t magic_ = kMagic;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool finalized_ = false;
 
@@ -1387,19 +1429,42 @@ public:
     ByteBuf extra_[ASM_NAME_MAX_PARAMS_];
     bool has_extra_[ASM_NAME_MAX_PARAMS_] = {};
 
-    AssemblyNameImpl() = default;
-    ~AssemblyNameImpl() { pthread_mutex_destroy(&lock_); }
+    AssemblyNameImpl()
+    {
+        pthread_mutex_lock(&g_live_asm_names_lock);
+        g_live_asm_names.insert(this);
+        pthread_mutex_unlock(&g_live_asm_names_lock);
+    }
+    ~AssemblyNameImpl()
+    {
+        pthread_mutex_lock(&g_live_asm_names_lock);
+        g_live_asm_names.erase(this);
+        pthread_mutex_unlock(&g_live_asm_names_lock);
+        magic_ = 0;
+        pthread_mutex_destroy(&lock_);
+    }
 
     static AssemblyNameImpl *try_cast(IAssemblyName_ *iface)
     {
-        if (!com_slot_readable(iface, 0)) return nullptr;
+        if (!tt_probe_com_iface(iface, 3, true)) return nullptr;
         void *raw = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = iface->QueryInterface(IID_TitaniaAsmNameInt_, &raw); }
         if (hr == S_OK && raw) {
-            auto *impl = static_cast<AssemblyNameImpl *>(raw);
-            impl->Release(); /* drop QI ref; caller holds iface */
-            return impl;
+            AssemblyNameImpl *impl = nullptr;
+            pthread_mutex_lock(&g_live_asm_names_lock);
+            auto it = g_live_asm_names.find(static_cast<AssemblyNameImpl *>(raw));
+            if (it != g_live_asm_names.end() && (*it)->magic_ == kMagic)
+                impl = *it;
+            pthread_mutex_unlock(&g_live_asm_names_lock);
+            if (impl) {
+                impl->Release(); /* drop QI ref; caller holds iface */
+                return impl;
+            }
+            if (tt_probe_com_iface(raw, 3, true)) {
+                tt::AppCall app;
+                static_cast<tt::IUnknown *>(raw)->Release();
+            }
         }
         return nullptr;
     }
@@ -1638,6 +1703,17 @@ public:
         if (cbProperty > 0 && (!pvProperty || !tt_mem_readable(pvProperty, cbProperty)))
             return E_INVALIDARG;
 
+        ByteBuf in_bytes;
+        if (cbProperty > 0 && pvProperty) {
+            if (cbProperty > kMaxPropBlobBytes) {
+                pthread_mutex_lock(&lock_);
+                bool fin = finalized_;
+                pthread_mutex_unlock(&lock_);
+                return fin ? HR_UNEXPECTED : E_OUTOFMEMORY;
+            }
+            if (!in_bytes.assign(pvProperty, cbProperty)) return E_OUTOFMEMORY;
+        }
+
         pthread_mutex_lock(&lock_);
         if (finalized_) { pthread_mutex_unlock(&lock_); return HR_UNEXPECTED; }
 
@@ -1668,16 +1744,12 @@ public:
             return S_OK;
         }
 
-        if (cbProperty > kMaxPropBlobBytes) {
-            pthread_mutex_unlock(&lock_);
-            return E_OUTOFMEMORY;
-        }
-
+        const uint8_t *src = in_bytes.data();
         auto read_u16_prop = [&](std::u16string &dst) -> HRESULT {
             if (cbProperty < sizeof(WCHAR) || (cbProperty & 1) != 0) return E_INVALIDARG;
             size_t chars = cbProperty / sizeof(WCHAR);
             std::u16string tmp(chars, u'\0');
-            memcpy(tmp.data(), pvProperty, cbProperty);
+            memcpy(tmp.data(), src, cbProperty);
             size_t nul = tmp.find(u'\0');
             if (nul != std::u16string::npos) tmp.resize(nul);
             dst = std::move(tmp);
@@ -1691,19 +1763,19 @@ public:
             break;
         case ASM_NAME_MAJOR_VERSION_:
             if (cbProperty != sizeof(WORD)) { hr = E_INVALIDARG; break; }
-            version_[0] = rd_u16(pvProperty); ver_mask_ |= 1;
+            version_[0] = rd_u16(src); ver_mask_ |= 1;
             break;
         case ASM_NAME_MINOR_VERSION_:
             if (cbProperty != sizeof(WORD)) { hr = E_INVALIDARG; break; }
-            version_[1] = rd_u16(pvProperty); ver_mask_ |= 2;
+            version_[1] = rd_u16(src); ver_mask_ |= 2;
             break;
         case ASM_NAME_BUILD_NUMBER_:
             if (cbProperty != sizeof(WORD)) { hr = E_INVALIDARG; break; }
-            version_[2] = rd_u16(pvProperty); ver_mask_ |= 4;
+            version_[2] = rd_u16(src); ver_mask_ |= 4;
             break;
         case ASM_NAME_REVISION_NUMBER_:
             if (cbProperty != sizeof(WORD)) { hr = E_INVALIDARG; break; }
-            version_[3] = rd_u16(pvProperty); ver_mask_ |= 8;
+            version_[3] = rd_u16(src); ver_mask_ |= 8;
             break;
         case ASM_NAME_CULTURE_: {
             std::u16string c;
@@ -1716,14 +1788,12 @@ public:
         }
         case ASM_NAME_PUBLIC_KEY_TOKEN_:
             if (cbProperty != 8) { hr = E_INVALIDARG; break; }
-            memcpy(pubkey_token_, pvProperty, 8);
+            memcpy(pubkey_token_, src, 8);
             has_pubkey_token_ = true;
             null_pubkey_token_ = false;
             break;
         case ASM_NAME_PUBLIC_KEY_: {
-            ByteBuf tmp;
-            if (!tmp.assign(pvProperty, cbProperty)) { hr = E_OUTOFMEMORY; break; }
-            pubkey_ = std::move(tmp);
+            pubkey_ = std::move(in_bytes);
             has_pubkey_ = true;
             null_pubkey_ = false;
             if (compute_pubkey_token(pubkey_.data(), pubkey_.size(), pubkey_token_)) {
@@ -1733,15 +1803,13 @@ public:
             break;
         }
         case ASM_NAME_CUSTOM_: {
-            ByteBuf tmp;
-            if (!tmp.assign(pvProperty, cbProperty)) { hr = E_OUTOFMEMORY; break; }
-            custom_ = std::move(tmp);
+            custom_ = std::move(in_bytes);
             has_custom_ = true;
             break;
         }
         case ASM_NAME_ARCHITECTURE_: {
             if (cbProperty != sizeof(DWORD)) { hr = E_INVALIDARG; break; }
-            DWORD v = rd_u32(pvProperty);
+            DWORD v = rd_u32(src);
             if (v > peARM_) { hr = E_INVALIDARG; break; }
             pekind_ = (PEKIND_)v;
             const char16_t *cn = pekind_canonical_name(pekind_);
@@ -1750,7 +1818,7 @@ public:
         }
         case ASM_NAME_RETARGET_:
             if (cbProperty != sizeof(BOOL)) { hr = E_INVALIDARG; break; }
-            retarget_ = rd_u32(pvProperty) ? 1 : 0;
+            retarget_ = rd_u32(src) ? 1 : 0;
             has_retarget_ = true;
             break;
         case ASM_NAME_NULL_PUBLIC_KEY_:
@@ -1763,9 +1831,7 @@ public:
             has_custom_ = false; custom_.clear();
             break;
         default: {
-            ByteBuf tmp;
-            if (!tmp.assign(pvProperty, cbProperty)) { hr = E_OUTOFMEMORY; break; }
-            extra_[PropertyId] = std::move(tmp);
+            extra_[PropertyId] = std::move(in_bytes);
             has_extra_[PropertyId] = true;
             break;
         }
@@ -1780,6 +1846,14 @@ public:
         if (PropertyId >= ASM_NAME_MAX_PARAMS_) return E_INVALIDARG;
 
         DWORD cap = rd_u32(pcbProperty);
+        bool is_u16 = false;
+        bool present = false;
+        bool oom = false;
+        std::u16string u16_snap;
+        ByteBuf bytes_snap;
+        uint8_t small_buf[8] = {};
+        DWORD req = 0;
+
         pthread_mutex_lock(&lock_);
 
         if (PropertyId == ASM_NAME_NULL_PUBLIC_KEY_) {
@@ -1798,65 +1872,82 @@ public:
             return hr;
         }
 
-        auto return_bytes = [&](const void *src, DWORD req) -> HRESULT {
-            wr_u32(pcbProperty, req);
-            if (req == 0) { pthread_mutex_unlock(&lock_); return S_OK; }
-            if (!pvProperty || cap < req) { pthread_mutex_unlock(&lock_); return HR_INSUFFICIENT_BUFFER; }
-            if (!tt_mem_writable(pvProperty, req)) { pthread_mutex_unlock(&lock_); return E_POINTER; }
-            memcpy(pvProperty, src, req);
-            pthread_mutex_unlock(&lock_);
-            return S_OK;
+        auto snap_bytes = [&](const void *src, DWORD n) {
+            present = true;
+            req = n;
+            if (n == 0 || !pvProperty || cap < n) return;
+            if (n <= sizeof(small_buf)) memcpy(small_buf, src, n);
+            else if (!bytes_snap.assign(src, n)) oom = true;
         };
 
-        auto return_u16 = [&](bool present, const std::u16string &s) -> HRESULT {
-            if (!present) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            if (s.size() >= (size_t)0x3ffffffeu) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
-            DWORD req = (DWORD)((s.size() + 1) * sizeof(WCHAR));
-            wr_u32(pcbProperty, req);
-            if (!pvProperty || cap < req) { pthread_mutex_unlock(&lock_); return HR_INSUFFICIENT_BUFFER; }
-            if (!tt_mem_writable(pvProperty, req)) { pthread_mutex_unlock(&lock_); return E_POINTER; }
-            if (!s.empty()) memcpy(pvProperty, s.data(), s.size() * sizeof(WCHAR));
-            wr_u16((uint8_t *)pvProperty + s.size() * sizeof(WCHAR), 0);
-            pthread_mutex_unlock(&lock_);
-            return S_OK;
+        auto snap_u16 = [&](bool has, const std::u16string &s) {
+            is_u16 = true;
+            present = has;
+            if (!has) return;
+            if (s.size() >= (size_t)0x3ffffffeu) { oom = true; return; }
+            req = (DWORD)((s.size() + 1) * sizeof(WCHAR));
+            if (pvProperty && cap >= req) u16_snap = s;
         };
 
         switch (PropertyId) {
         case ASM_NAME_NAME_:
-            return return_u16(has_name_, name_);
+            snap_u16(has_name_, name_);
+            break;
         case ASM_NAME_MAJOR_VERSION_:
-            if (!(ver_mask_ & 1)) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(&version_[0], sizeof(WORD));
+            if (ver_mask_ & 1) snap_bytes(&version_[0], sizeof(WORD));
+            break;
         case ASM_NAME_MINOR_VERSION_:
-            if (!(ver_mask_ & 2)) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(&version_[1], sizeof(WORD));
+            if (ver_mask_ & 2) snap_bytes(&version_[1], sizeof(WORD));
+            break;
         case ASM_NAME_BUILD_NUMBER_:
-            if (!(ver_mask_ & 4)) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(&version_[2], sizeof(WORD));
+            if (ver_mask_ & 4) snap_bytes(&version_[2], sizeof(WORD));
+            break;
         case ASM_NAME_REVISION_NUMBER_:
-            if (!(ver_mask_ & 8)) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(&version_[3], sizeof(WORD));
+            if (ver_mask_ & 8) snap_bytes(&version_[3], sizeof(WORD));
+            break;
         case ASM_NAME_CULTURE_:
-            return return_u16(has_culture_, culture_);
+            snap_u16(has_culture_, culture_);
+            break;
         case ASM_NAME_PUBLIC_KEY_TOKEN_:
-            if (!has_pubkey_token_) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(pubkey_token_, 8);
+            if (has_pubkey_token_) snap_bytes(pubkey_token_, 8);
+            break;
         case ASM_NAME_PUBLIC_KEY_:
-            if (!has_pubkey_) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(pubkey_.data(), (DWORD)pubkey_.size());
+            if (has_pubkey_) snap_bytes(pubkey_.data(), (DWORD)pubkey_.size());
+            break;
         case ASM_NAME_CUSTOM_:
-            if (!has_custom_) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(custom_.data(), (DWORD)custom_.size());
+            if (has_custom_) snap_bytes(custom_.data(), (DWORD)custom_.size());
+            break;
         case ASM_NAME_ARCHITECTURE_:
-            if (pekind_ == peNone_) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(&pekind_, sizeof(DWORD));
+            if (pekind_ != peNone_) snap_bytes(&pekind_, sizeof(DWORD));
+            break;
         case ASM_NAME_RETARGET_:
-            if (!has_retarget_) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(&retarget_, sizeof(BOOL));
+            if (has_retarget_) snap_bytes(&retarget_, sizeof(BOOL));
+            break;
         default:
-            if (!has_extra_[PropertyId]) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
-            return return_bytes(extra_[PropertyId].data(), (DWORD)extra_[PropertyId].size());
+            if (has_extra_[PropertyId])
+                snap_bytes(extra_[PropertyId].data(), (DWORD)extra_[PropertyId].size());
+            break;
         }
+        pthread_mutex_unlock(&lock_);
+
+        if (oom) return E_OUTOFMEMORY;
+        if (!present) {
+            wr_u32(pcbProperty, 0);
+            return S_OK;
+        }
+        wr_u32(pcbProperty, req);
+        if (!is_u16 && req == 0) return S_OK;
+        if (!pvProperty || cap < req) return HR_INSUFFICIENT_BUFFER;
+        if (!tt_mem_writable(pvProperty, req)) return E_POINTER;
+        if (is_u16) {
+            if (!u16_snap.empty()) memcpy(pvProperty, u16_snap.data(), u16_snap.size() * sizeof(WCHAR));
+            wr_u16((uint8_t *)pvProperty + u16_snap.size() * sizeof(WCHAR), 0);
+        } else if (req <= sizeof(small_buf)) {
+            memcpy(pvProperty, small_buf, req);
+        } else {
+            memcpy(pvProperty, bytes_snap.data(), req);
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI Finalize() override
@@ -3617,11 +3708,23 @@ static WINAPI HRESULT tt_ClearDownloadCache(void)
 {
     TT_TRACE("fusion: ClearDownloadCache()\n");
     std::string dl = get_download_cache_win();
+    /* Refuse protected host directories and never follow symlinks on LOCALAPPDATA / assembly / dl3. */
+    std::u16string dl_w = tt_utf8_to_u16(dl);
+    if (tt_host_protected((const WCHAR *)dl_w.c_str()))
+        return S_OK;
+    static constexpr const char kSuffix[] = "\\assembly\\dl3";
+    if (dl.size() > sizeof(kSuffix) - 1 &&
+        dl.compare(dl.size() - (sizeof(kSuffix) - 1), sizeof(kSuffix) - 1, kSuffix) == 0) {
+        std::string base = dl.substr(0, dl.size() - (sizeof(kSuffix) - 1));
+        std::u16string base_w = tt_utf8_to_u16(base);
+        if (tt_host_protected((const WCHAR *)base_w.c_str()))
+            return S_OK;
+        if (!is_real_nonlink_dir(base) || !is_real_nonlink_dir(base + "\\assembly"))
+            return S_OK;
+    }
     char *u = tt_win_to_unix(dl.c_str());
     if (!u) return S_OK;
-    struct stat st;
-    if (stat(u, &st) == 0 && S_ISDIR(st.st_mode))
-        remove_dir_contents(u);
+    remove_dir_contents(u);
     free(u);
     return S_OK;
 }
