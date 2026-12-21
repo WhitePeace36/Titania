@@ -296,6 +296,33 @@ void tt_ws2::excl_bind_remove(tt_sock *s, uint16_t *out_port)
     excl_bind_sock_key.erase(kit);
     __atomic_store_n(&s->in_excl_binds, false, __ATOMIC_RELEASE);
 }
+/* Windows allows bind()/listen() over a prior connection's TIME_WAIT without SO_REUSEADDR;
+ * retry briefly with SO_REUSEADDR=1 (keeping SO_REUSEPORT=0) then clear it back to 0. */
+static int tcp_bind_retry_tw(int fd, const sockaddr *sa, socklen_t len)
+{
+    int one = 1, zero = 0;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int rc = bind(fd, sa, len);
+    int e = rc ? errno : 0;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
+    errno = e;
+    return rc;
+}
+static int tcp_listen_retry_tw(int fd, int backlog)
+{
+    int old_ra = 0; socklen_t sl = sizeof old_ra;
+    if (!getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &old_ra, &sl) && old_ra) {
+        errno = EADDRINUSE;
+        return -1;
+    }
+    int one = 1, zero = 0;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int rc = listen(fd, backlog);
+    int e = rc ? errno : 0;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
+    errno = e;
+    return rc;
+}
 void tt_ws2::excl_bind_promote_port(uint16_t port)
 {
     if (!port) return;
@@ -337,7 +364,10 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
             int opt = (c.reuse && !c.excl) ? 1 : 0;
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
             setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
-            if (!bind(fd, (const sockaddr *)&c.ss, c.ss_len)) {
+            int brc = bind(fd, (const sockaddr *)&c.ss, c.ss_len);
+            if (brc && errno == EADDRINUSE && c.s->type == SOCK_STREAM && !c.reuse && !c.excl)
+                brc = tcp_bind_retry_tw(fd, (const sockaddr *)&c.ss, c.ss_len);
+            if (!brc) {
                 bound_ok = true;
                 mark_bound(c.s, fd);
                 tt::ScopedLock lk(excl_bind_m);
@@ -362,7 +392,10 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
                     int one = 1;
                     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
                 }
-                if (listen(fd, c.backlog)) {
+                int lrc = listen(fd, c.backlog);
+                if (lrc && errno == EADDRINUSE && !c.reuse && !c.excl)
+                    lrc = tcp_listen_retry_tw(fd, c.backlog);
+                if (lrc) {
                     tt::ScopedLock lk(excl_bind_m);
                     if (tcp_bind_ent *e = excl_bind_find_locked(c.s)) e->active_listener = false;
                 }
@@ -715,13 +748,8 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 tcp_bind_update(bent);
                 e = 0;
             } else if (!win_reuse && !win_excl) {
-                /* Windows allows binding over a prior connection's TIME_WAIT without SO_REUSEADDR;
-                 * retry briefly with SO_REUSEADDR=1 (keeping SO_REUSEPORT=0) then clear it back to 0. */
-                int one = 1, zero = 0;
-                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-                if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
+                if (!tcp_bind_retry_tw(r.fd, (sockaddr *)&ss, n)) e = 0;
                 else e = errno;
-                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &zero, sizeof zero);
             }
         }
         if (e == EADDRINUSE) {
@@ -789,11 +817,19 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     }
     if (listen(r.fd, bl)) {
         int e = errno;
-        if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6) && __atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE)) {
-            tt::ScopedLock lk(excl_bind_m);
-            if (tcp_bind_ent *ent = excl_bind_find_locked(r.s)) { ent->listening = false; ent->active_listener = false; }
+        bool is_tcp_ip = r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6);
+        /* Linux inet_csk_listen_start re-checks SO_REUSEADDR against TIME_WAIT sockets; match tt_bind's retry. */
+        if (e == EADDRINUSE && is_tcp_ip && !emu_get(r.s, 0xFFFF, 0x0004) && !emu_get(r.s, 0xFFFF, ~0x0004)) {
+            if (!tcp_listen_retry_tw(r.fd, bl)) e = 0;
+            else e = errno;
         }
-        errno = e; return fail();
+        if (e) {
+            if (is_tcp_ip && __atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE)) {
+                tt::ScopedLock lk(excl_bind_m);
+                if (tcp_bind_ent *ent = excl_bind_find_locked(r.s)) { ent->listening = false; ent->active_listener = false; }
+            }
+            errno = e; return fail();
+        }
     }
     set_state(r.s, ST_LISTENING);
     return wsa_ok(0);

@@ -7238,3 +7238,8 @@ src/opcservices.cpp            ^test_missing_dlls_1433\b
 src/ole32_comcat.cpp           ^test_missing_dlls_1433\b
 src/winrt_gamebar.cpp          ^test_missing_dlls_1433\b
 tests/test_missing_dlls_1433.c ^test_missing_dlls_1433\b
+src/writewatch.cpp             ^test_dplayx_ws2_1434\b
+src/ws2_32.cpp                 ^test_dplayx_ws2_1434\b
+src/ws2_32_sock.cpp            ^test_dplayx_ws2_1434\b
+src/ws2_32_dns.cpp             ^test_dplayx_ws2_1434\b
+tests/test_dplayx_ws2_1434.c   ^test_dplayx_ws2_1434\b

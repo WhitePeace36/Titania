@@ -19,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <linux/fs.h>
 #include <linux/userfaultfd.h>
@@ -31,6 +32,12 @@ struct watch { uintptr_t base; size_t size; uint64_t *latched; size_t latched_by
 /* pages, not the heap: tt_write_watch_add runs under kernel32_vm.cpp's mem_lock, which no malloc may happen under
  * (its fault handlers take it; a guarded heap page or glibc's arena lock would end the process or deadlock) */
 watch *watches; size_t nwatches, capwatches;
+} // namespace
+
+/* Exported atomic count so hot I/O paths skip write-watch handling with a single load when unused. */
+size_t tt_write_watch_count = 0;
+
+namespace {
 
 bool ww_init_locked()
 {
@@ -122,6 +129,7 @@ bool tt_write_watch_add(void *base, size_t size)
     if (!register_range((uintptr_t)base, size)) return false;
     watches[nwatches] = { (uintptr_t)base, size, nullptr, 0 };
     __atomic_store_n(&nwatches, nwatches + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_write_watch_count, nwatches, __ATOMIC_RELEASE);
     return true;
 }
 void tt_write_watch_remove(void *base)
@@ -137,6 +145,7 @@ void tt_write_watch_remove(void *base)
             size_t nn = nwatches - 1;
             memmove(&watches[i], &watches[i + 1], (nn - i) * sizeof(watch));
             __atomic_store_n(&nwatches, nn, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_write_watch_count, nn, __ATOMIC_RELEASE);
             return;
         }
 }
@@ -167,6 +176,7 @@ void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t 
             size_t nn = nwatches - 1;
             memmove(&watches[i], &watches[i + 1], (nn - i) * sizeof(watch));
             __atomic_store_n(&nwatches, nn, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_write_watch_count, nn, __ATOMIC_RELEASE);
         } else if (have_lo && have_hi) {
             if (nwatches == capwatches) {
                 size_t nc = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
@@ -181,6 +191,7 @@ void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t 
             if (nwatches < capwatches) {
                 fill_sub(watches[nwatches], re, we);
                 __atomic_store_n(&nwatches, nwatches + 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&tt_write_watch_count, nwatches, __ATOMIC_RELEASE);
             }
         } else {
             fill_sub(watches[i], have_lo ? wb : re, have_lo ? rb : we);
@@ -268,6 +279,107 @@ static bool ww_page_bounds(void *base, SIZE_T size, uintptr_t *lo, uintptr_t *hi
     uintptr_t e = (end_raw + 0xFFF) & ~(uintptr_t)0xFFF;
     if (e <= a) return false;
     *lo = a; *hi = e;
+    return true;
+}
+
+bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n)
+{
+    if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) || !iov || !n) return false;
+    ww_pretouch_stack();
+    tt::ScopedLock l(ww_lock);
+    if (uffd < 0 || !nwatches) return false;
+    for (size_t k = 0; k < n; k++) {
+        if (!iov[k].iov_len || !iov[k].iov_base) continue;
+        uintptr_t lo = (uintptr_t)iov[k].iov_base;
+        uintptr_t hi = lo + iov[k].iov_len;
+        if (hi < lo) hi = ~(uintptr_t)0;
+        for (size_t i = 0; i < nwatches; i++)
+            if (lo < watches[i].base + watches[i].size && hi > watches[i].base) return true;
+    }
+    return false;
+}
+
+/* Copy received I/O data into guest memory without marking clean MEM_WRITE_WATCH pages dirty
+ * (Win11 AFD writes via kernel MDL mappings, bypassing user PTE write-watch tracking). */
+bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
+{
+    if (!len) return true;
+    uintptr_t a = 0, e = 0;
+    if (!ww_page_bounds(dst, len, &a, &e)) { errno = EFAULT; return false; }
+    size_t npages = (size_t)((e - a) >> 12);
+    size_t nwords = (npages + 63) >> 6;
+    uint64_t dirty_stk[8] = {};
+    std::vector<uint64_t> dirty_heap;
+    uint64_t *dirty = dirty_stk;
+    if (nwords > 8) {
+        dirty_heap.assign(nwords, 0);
+        dirty = dirty_heap.data();
+    }
+    struct page_region out[64];
+    ww_pretouch_stack();
+    tt::ScopedLock l(ww_lock);
+    bool watched = false, scan_ok = true;
+    if (uffd >= 0) {
+        for (size_t i = 0; i < nwatches && scan_ok; i++) {
+            uintptr_t wb = watches[i].base, we = wb + watches[i].size;
+            uintptr_t lo = a > wb ? a : wb, hi = e < we ? e : we;
+            if (lo >= hi) continue;
+            watched = true;
+            uintptr_t at = lo;
+            while (at < hi) {
+                struct pm_scan_arg s = {};
+                s.size = sizeof s;
+                s.start = at; s.end = hi;
+                s.vec = (uintptr_t)out; s.vec_len = 64;
+                s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
+                long n;
+                do { n = ioctl(pagemap, PAGEMAP_SCAN, &s); } while (n < 0 && errno == EINTR);
+                if (n < 0) { scan_ok = false; break; }
+                for (long j = 0; j < n; j++)
+                    for (uintptr_t p = out[j].start; p < out[j].end; p += 0x1000) {
+                        size_t idx = (size_t)((p - a) >> 12);
+                        dirty[idx >> 6] |= (uint64_t)1 << (idx & 63);
+                    }
+                if (s.walk_end <= at) break;
+                at = s.walk_end;
+            }
+        }
+    }
+    /* process_vm_writev returns EFAULT without raising SIGSEGV -> tt_vm_fault -> mem_lock under ww_lock. */
+    pid_t self = getpid();
+    size_t off = 0;
+    while (off < len) {
+        struct iovec li = { const_cast<char *>((const char *)src + off), len - off };
+        struct iovec ri = { (char *)dst + off, len - off };
+        ssize_t w = process_vm_writev(self, &li, 1, &ri, 1, 0);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (watched && scan_ok && uffd >= 0 && off > 0) {
+        uintptr_t wrote_end = ((uintptr_t)dst + off + 0xFFF) & ~(uintptr_t)0xFFF;
+        if (wrote_end > e || wrote_end < a) wrote_end = e;
+        for (size_t i = 0; i < nwatches; i++) {
+            uintptr_t wb = watches[i].base, we = wb + watches[i].size;
+            uintptr_t lo = a > wb ? a : wb, hi = wrote_end < we ? wrote_end : we;
+            if (lo >= hi) continue;
+            uintptr_t run = 0;
+            for (uintptr_t p = lo; p < hi; p += 0x1000) {
+                size_t idx = (size_t)((p - a) >> 12);
+                bool was_dirty = (dirty[idx >> 6] & ((uint64_t)1 << (idx & 63))) != 0;
+                if (!was_dirty) {
+                    if (!run) run = p;
+                } else if (run) {
+                    protect(run, p - run);
+                    run = 0;
+                }
+            }
+            if (run) protect(run, hi - run);
+        }
+    }
+    if (off < len) { errno = EFAULT; return false; }
     return true;
 }
 

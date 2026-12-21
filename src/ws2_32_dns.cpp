@@ -33,10 +33,26 @@ static int ai_flags_from_win(int f)
     if (f & 0x0800) r |= AI_V4MAPPED;
     return r;
 }
+static bool has_connected_non_loopback()
+{
+    struct ifaddrs *ifs = nullptr;
+    if (getifaddrs(&ifs)) return true;
+    bool found = false;
+    for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+        if (i->ifa_addr && (i->ifa_addr->sa_family == AF_INET || i->ifa_addr->sa_family == AF_INET6) &&
+            (i->ifa_flags & IFF_UP) && (i->ifa_flags & IFF_RUNNING) && !(i->ifa_flags & IFF_LOOPBACK)) {
+            found = true;
+            break;
+        }
+    }
+    freeifaddrs(ifs);
+    return found;
+}
 int tt_ws2::eai_to_wsa(int e)
 {
     switch (e) {
-    case EAI_AGAIN: return WSATRY_AGAIN;
+    /* Win11 returns WSAHOST_NOT_FOUND (not WSATRY_AGAIN) when offline with no connected non-loopback adapter. */
+    case EAI_AGAIN: return has_connected_non_loopback() ? WSATRY_AGAIN : WSAHOST_NOT_FOUND;
     case EAI_BADFLAGS: return WSAEINVAL;
     case EAI_FAIL: return WSANO_RECOVERY;
     case EAI_FAMILY: return WSAEAFNOSUPPORT;

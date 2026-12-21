@@ -17,6 +17,78 @@
 #include "nt_io.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
+extern size_t tt_write_watch_count;                    /* writewatch.cpp */
+extern bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n);
+extern bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len);
+
+static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, int flags)
+{
+    if (!m || !m->msg_iov || !m->msg_iovlen || !tt_write_watch_overlaps_iov(m->msg_iov, m->msg_iovlen)) {
+        ssize_t r;
+        do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+        return r;
+    }
+    size_t total = 0;
+    constexpr size_t MAX_BOUNCE = 4u << 20;
+    for (size_t i = 0; i < m->msg_iovlen; i++) {
+        if (m->msg_iov[i].iov_len >= MAX_BOUNCE - total) { total = MAX_BOUNCE; break; }
+        total += m->msg_iov[i].iov_len;
+    }
+    if (!total) {
+        ssize_t r;
+        do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+        return r;
+    }
+    char stk[4096];
+    std::vector<char> heap;
+    char *buf = stk;
+    if (total > sizeof stk) {
+        heap.resize(total);
+        buf = heap.data();
+    }
+    msghdr bm = *m;
+    iovec biov = { buf, total };
+    bm.msg_iov = &biov;
+    bm.msg_iovlen = 1;
+    ssize_t r;
+    do r = recvmsg(fd, &bm, flags); while (r < 0 && errno == EINTR);
+    int e = errno;
+    m->msg_namelen = bm.msg_namelen;
+    m->msg_controllen = bm.msg_controllen;
+    m->msg_flags = bm.msg_flags;
+    if (r <= 0) { errno = e; return r; }
+    size_t off = 0, rem = std::min<size_t>((size_t)r, total);
+    for (size_t i = 0; i < m->msg_iovlen && rem > 0; i++) {
+        size_t chunk = std::min(rem, m->msg_iov[i].iov_len);
+        if (!chunk) continue;
+        if (!tt_write_watch_copy_no_trigger(m->msg_iov[i].iov_base, buf + off, chunk)) {
+            errno = EFAULT;
+            return -1;
+        }
+        off += chunk;
+        rem -= chunk;
+    }
+    return r;
+}
+static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0))
+        return recvmsg_no_ww_slow(fd, m, flags);
+    ssize_t r;
+    do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+    return r;
+}
+static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        iovec iv = { buf, len };
+        msghdr m = {}; m.msg_iov = &iv; m.msg_iovlen = 1;
+        return recvmsg_no_ww_slow(fd, &m, flags);
+    }
+    ssize_t r;
+    do r = recv(fd, buf, len, flags); while (r < 0 && errno == EINTR);
+    return r;
+}
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
 
@@ -1442,7 +1514,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
                 cap_iov_for_ghost(vp, vn, ghost_cap, si, sl, sn);
                 msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = iov_cap(vn);
                 ssize_t r;
-                do r = recvmsg(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                do r = recvmsg_no_ww(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
                 if (r > 0) {
                     if (__atomic_load_n(&s->oob_used, __ATOMIC_RELAXED)) oob_advance_after_recv_locked(s, fd, (size_t)r);
                     complete_connecting_locked(s);
@@ -1492,7 +1564,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             return 1;
         }
         for (;;) {
-            do r = recvmsg(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            do r = recvmsg_no_ww(fd, &m, (op->flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -1563,7 +1635,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
     case OP_ACCEPT: {
         if (op->accepted) {   /* AcceptEx's first data, on the accepted socket */
             ssize_t r;
-            do r = recv(fd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            do r = recv_no_ww(fd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == EAGAIN) return 0;
             if (r < 0) { int e = send_epipe_errno(s, fd, errno); note_stream_rst(s, e); *st = errno_status(e); return 1; }
             op->done = (size_t)r; *st = 0;
@@ -1621,7 +1693,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         reenable_locked(s, WS_FD_ACCEPT, true, true);
         if (!op->rlen) { update_interest(as); pthread_mutex_unlock(&as->m); *st = 0; return 1; }
         ssize_t r;
-        do r = recv(nfd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+        do r = recv_no_ww(nfd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
         if (r >= 0) { update_interest(as); pthread_mutex_unlock(&as->m); op->done = (size_t)r; *st = 0; return 1; }
         if (errno != EAGAIN) { int e = errno; update_interest(as); pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
         op->tracked = true;
@@ -2158,7 +2230,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
         for (;;) {
-            do r = recvmsg(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r >= 0) break;
             int u = udp_icmp_recv(s, fd, errno);
             if (u == 1) errno = ECONNRESET;
@@ -2278,7 +2350,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     iovec v[16]; std::vector<iovec> vheap; iovec *vp = nullptr; size_t vn = 0;
                     slice_iov(iov_stk, n, got, v, 16, vheap, &vp, &vn);
                     msghdr m = {}; m.msg_iov = vp; m.msg_iovlen = vn;
-                    do r = recvmsg(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                    do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
                     if (r > 0) {
                         complete_connecting_locked(s, &afd_done);
                         got += (size_t)r;
@@ -2346,7 +2418,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
             ssize_t r;
             for (;;) {
-                do r = recvmsg(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+                do r = recvmsg_no_ww(fd, &m, (flags & ~MSG_WAITALL) | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
                 if (r >= 0) break;
                 int u = udp_icmp_recv(s, fd, errno);
                 if (u == 1) errno = ECONNRESET;
@@ -3338,7 +3410,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         }
     }
     for (;;) {
-        n = recvmsg(r.fd, m, flags | MSG_DONTWAIT);
+        n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT);
         if (n >= 0) break;
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }

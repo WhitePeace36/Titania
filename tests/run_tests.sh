@@ -3122,6 +3122,7 @@ run "test_p2_winrt_1433 (Wave 1433: 98 P2 WinRT DLL native exports — windows.u
 run "test_p3_shell_1433 (Wave 1433: Win11 26100 shell32 ordinal-only closure #76/#160/#177/#187/#197/#206/#211/#212/#643/#646/#648, i386 stdcall arity)" "TEST_P3_SHELL_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p3_shell_1433.exe
 run "cli_tools_1433 (Wave 1433: builtin Windows CLIs — xcopy, find, findstr, fc, net, sc, tasklist, timeout, wscript/cscript, conhost)" "CLI_TOOLS_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_cli_tools_1433.exe
 run "test_missing_dlls_1433 (Wave 1433: builtin comcat, mlang, opcservices, windows.gaming.ui.gamebar)" "MISSING_DLLS_1433 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_missing_dlls_1433.exe
+run "test_dplayx_ws2_1434 (Wave 1434: TIME_WAIT TCP re-listen, Win11 MEM_WRITE_WATCH no-trigger socket recv, offline DNS WSAHOST_NOT_FOUND)" "TEST_DPLAYX_WS2_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dplayx_ws2_1434.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
