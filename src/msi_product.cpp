@@ -13,6 +13,7 @@
 #include "fingerprint.h"
 #include "lnk.h"
 #include "util/file_url.h"
+#include "util/k32_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
@@ -3284,7 +3285,7 @@ static bool sid_string_ok(const ustr &s)
 {
     void *psid = nullptr;
     if (s.empty() || !api<BOOL (WINAPI *)(const WCHAR *, void **)>("advapi32", "ConvertStringSidToSidW")(wc(s), &psid)) return false;
-    api<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(psid);
+    tt_LocalFree(psid);
     return true;
 }
 static UINT notify_sid_change(const ustr &old_sid, const ustr &new_sid)
@@ -4024,9 +4025,7 @@ static UINT get_patch_file_list_impl(const ustr &product, const ustr &patches_st
     if (files.empty()) return ERROR_SUCCESS;
     size_t bytes = 0;
     if (__builtin_mul_overflow(files.size(), sizeof(DWORD), &bytes)) return 14 /* ERROR_OUTOFMEMORY */;
-    typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-    auto pAlloc = api<lalloc_t>("kernel32", "LocalAlloc");
-    DWORD *arr = pAlloc ? (DWORD *)pAlloc(0 /* LMEM_FIXED */, bytes) : nullptr;
+    DWORD *arr = (DWORD *)tt_LocalAlloc(0 /* LMEM_FIXED */, bytes);
     if (!arr) return 14 /* ERROR_OUTOFMEMORY */;
     for (size_t i = 0; i < files.size(); i++) {
         Ptr<Record> rec(new Record(1));

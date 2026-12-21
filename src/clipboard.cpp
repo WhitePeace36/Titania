@@ -31,6 +31,7 @@
 #include "util/dib.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
+#include "util/k32_alloc.h"
 #include <fcntl.h>
 #include <png.h>
 #include <string>
@@ -86,11 +87,11 @@ bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the even
 int64_t foreign_ns;   /* when the last of them came (CLOCK_MONOTONIC: one clock for every process) */
 
 /* ---- memory ---- */
-HANDLE global_alloc(size_t n) { return k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(2 /* GMEM_MOVEABLE */, n ? n : 1); }
-void global_free(HANDLE h) { if (h) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(h); }
-void *global_lock(HANDLE h) { return k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(h); }
-void global_unlock(HANDLE h) { k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock")(h); }
-size_t global_size(HANDLE h) { return k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(h); }
+HANDLE global_alloc(size_t n) { return tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, n ? n : 1); }
+void global_free(HANDLE h) { if (h) tt_GlobalFree(h); }
+void *global_lock(HANDLE h) { return tt_GlobalLock(h); }
+void global_unlock(HANDLE h) { tt_GlobalUnlock(h); }
+size_t global_size(HANDLE h) { return tt_GlobalSize(h); }
 HANDLE global_from(const void *p, size_t n)
 {
     HANDLE g = global_alloc(n);
@@ -103,7 +104,7 @@ HANDLE global_from(const void *p, size_t n)
 }
 HANDLE global_from_fixed(const void *p, size_t n)
 {
-    HANDLE g = k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(0 /* GMEM_FIXED */, n ? n : 1);
+    HANDLE g = tt_GlobalAlloc(0 /* GMEM_FIXED */, n ? n : 1);
     if (!g) return nullptr;
     if (global_size(g) < n) { global_free(g); return nullptr; }
     if (n) memcpy(g, p, n);
@@ -1662,13 +1663,13 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     /* Windows forces NUL termination on the final char/WCHAR of stored text handles; probe and write outside clip_lock */
     if (h && is_text(fmt)) {
         tt_set_last_error(0);
-        SIZE_T sz = k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(h);
+        SIZE_T sz = tt_GlobalSize(h);
         if (!sz && tt_get_last_error() == ERROR_INVALID_HANDLE) {
             tt_set_last_error(ERROR_NOACCESS);
             return nullptr;
         }
         if (sz) {
-            void *p = k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(h);
+            void *p = tt_GlobalLock(h);
             if (!p) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
             bool ok = true;
             if (fmt == CF_UNICODETEXT) {
@@ -1682,7 +1683,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
                 if (tt_mem_writable(tail, 1)) *tail = 0;
                 else ok = false;
             }
-            k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock")(h);
+            tt_GlobalUnlock(h);
             if (!ok) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
         }
     }

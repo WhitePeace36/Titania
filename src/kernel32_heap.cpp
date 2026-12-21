@@ -3386,7 +3386,7 @@ static void *heap_alloc_moveable_backing(size_t n, bool zero)
     return p;
 }
 
-static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n)
+extern "C" WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n)
 {
     if (f & ~0x0F72u /* LMEM_VALID_FLAGS */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (!(f & LMEM_MOVEABLE_)) {
@@ -3407,7 +3407,7 @@ static WINAPI void *tt_LocalAlloc(UINT f, SIZE_T n)
     if (!m) { if (p) tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return mem_handle_of(m);
 }
-static WINAPI void *tt_LocalFree(void *h)
+extern "C" WINAPI void *tt_LocalFree(void *h)
 {
     if (!h) return NULL;
     if (mem_handle_shaped(h)) {
@@ -3471,7 +3471,7 @@ static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
     return p;
 }
 /* the block of a handle, locked (LocalLock): a fixed block is its own pointer */
-static WINAPI TT_NOSP void *tt_LocalLock(void *h)
+extern "C" WINAPI TT_NOSP void *tt_LocalLock(void *h)
 {
     if (__builtin_expect(!h, 0)) return NULL;
     if (__builtin_expect(mem_ptr_shaped(h), 1)) {   /* a pointer is returned when there is memory behind it (Windows probes it) */
@@ -3494,7 +3494,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL local_unlock_moveable(void *h
 }
 /* LocalUnlock: TRUE while the block is still locked; FALSE with NO_ERROR when this was the last
  * lock, with ERROR_NOT_LOCKED when there was none (and for a fixed block) */
-static WINAPI TT_NOSP BOOL tt_LocalUnlock(void *h)
+extern "C" WINAPI TT_NOSP BOOL tt_LocalUnlock(void *h)
 {
     if (__builtin_expect(mem_ptr_shaped(h), 1)) { tt_set_last_error(ERROR_NOT_LOCKED_); return FALSE; }
     return local_unlock_moveable(h);
@@ -3513,7 +3513,7 @@ static WINAPI __attribute__((noinline, cold)) SIZE_T local_size_moveable(void *h
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return 0;
 }
-static WINAPI TT_NOSP SIZE_T tt_LocalSize(void *h)
+extern "C" WINAPI TT_NOSP SIZE_T tt_LocalSize(void *h)
 {
     if (__builtin_expect(!mem_handle_shaped(h), 1)) {
         if (__builtin_expect(mem_fixed_valid_fast(h), 1)) return tt_heap_size_ms(h);
@@ -3563,7 +3563,7 @@ static void *mem_block_realloc(void *p, size_t n, bool zero, bool in_place)
     if (z && n > old) heap_zero((uint8_t *)p + old, n - old);
     return p;
 }
-static WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
+extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
 {
     void *ret = NULL; DWORD err = 0;
     bool zero = f & LMEM_ZEROINIT_;
@@ -3806,7 +3806,7 @@ static WINAPI void *tt_GlobalHandle(const void *p)
     return NULL;
 }
 /* GlobalAlloc: a fixed block is never empty (LocalAlloc's may be); GMEM_DDESHARE is remembered */
-static WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n)
+extern "C" WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n)
 {
     if (f & ~0x7F72u /* GMEM_VALID_FLAGS */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (!(f & LMEM_MOVEABLE_) && !n) n = 1;
@@ -3818,11 +3818,11 @@ static WINAPI void *tt_GlobalAlloc(UINT f, SIZE_T n)
     }
     return h;
 }
-static WINAPI void *tt_GlobalFree(void *h) { return tt_LocalFree(h); }
+extern "C" WINAPI void *tt_GlobalFree(void *h) { return tt_LocalFree(h); }
 /* GlobalReAlloc: LocalReAlloc, except that a locked block cannot be discarded or made
  * discardable (NULL, no error set), and GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a
  * moveable one (a new handle for the same memory) */
-static WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
+extern "C" WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
 {
     if (!(f & LMEM_MODIFY_) && mem_handle_shaped(h)) {
         mem_handles_enter();
@@ -3848,11 +3848,11 @@ static WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
     }
     return h;
 }
-static WINAPI SIZE_T tt_GlobalSize(void *h) { return tt_LocalSize(h); }
+extern "C" WINAPI SIZE_T tt_GlobalSize(void *h) { return tt_LocalSize(h); }
 /* GlobalLock of a pointer to nowhere sets ERROR_INVALID_HANDLE (LocalLock leaves the last error alone) */
-static WINAPI void *tt_GlobalLock(void *h) { void *p = tt_LocalLock(h); if (!p && h && mem_ptr_shaped(h)) tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
+extern "C" WINAPI void *tt_GlobalLock(void *h) { void *p = tt_LocalLock(h); if (!p && h && mem_ptr_shaped(h)) tt_set_last_error(ERROR_INVALID_HANDLE); return p; }
 /* GlobalUnlock of a fixed block or invalid moveable handle returns TRUE (keeping ERROR_INVALID_HANDLE on the latter) */
-static WINAPI BOOL tt_GlobalUnlock(void *h)
+extern "C" WINAPI BOOL tt_GlobalUnlock(void *h)
 {
     if (mem_ptr_shaped(h)) return TRUE;
     if (tt_LocalUnlock(h)) return TRUE;

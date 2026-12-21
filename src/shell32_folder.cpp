@@ -7,6 +7,7 @@
 #include "shell32_ns.h"
 #include "lnk.h"
 #include "nls.h"
+#include "util/com_alloc.h"
 
 #include <string.h>
 #include <wctype.h>
@@ -338,8 +339,7 @@ Pidl pidl_copy(const void *pidl)
 void *pidl_dup(const Pidl &p)
 {
     if (p.size() < 2) return nullptr;
-    auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
-    void *r = alloc ? alloc(p.size()) : nullptr;
+    void *r = tt_CoTaskMemAlloc(p.size());
     if (r) memcpy(r, p.data(), p.size());
     return r;
 }
@@ -802,9 +802,8 @@ static HRESULT parse_shell_url(const wstr &rest, void *pbc, Pidl &out)
     bool found = false;
     if (!icmp(folder, W(u"Downloads"))) {
         auto fn = TT_BUILTIN_FN("shell32", SHGetKnownFolderPath, HRESULT, const GUID *, DWORD, HANDLE, WCHAR **);
-        auto cofree = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *);
         WCHAR *p = nullptr;
-        if (fn && fn(&KF_Downloads_, 0, nullptr, &p) >= 0 && p) { path = p; found = true; if (cofree) cofree(p); }
+        if (fn && fn(&KF_Downloads_, 0, nullptr, &p) >= 0 && p) { path = p; found = true; tt_CoTaskMemFree(p); }
     }
     for (const auto &n : names) {
         if (found || icmp(folder, W(n.name))) continue;
@@ -984,8 +983,7 @@ struct SHELLDETAILS_s32 { int fmt, width; STRRET_s32 str; };
 
 static bool dup_text(const wstr &s, STRRET_s32 *out)
 {
-    auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
-    WCHAR *p = alloc ? (WCHAR *)alloc((s.size() + 1) * 2) : nullptr;
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc((s.size() + 1) * 2);
     if (!p) return false;
     memcpy(p, s.c_str(), (s.size() + 1) * 2);
     out->uType = 0 /* STRRET_WSTR */;
@@ -1454,8 +1452,7 @@ HRESULT WINAPI ShellFolderNameLimits::GetValidCharacters(WCHAR **validchars, WCH
         if (!can_write(invalidchars, sizeof(*invalidchars))) return E_POINTER;
         *invalidchars = nullptr;
         static const char16_t kInv[] = u"\\/:*?\"<>|";
-        auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
-        WCHAR *p = alloc ? (WCHAR *)alloc(sizeof(kInv)) : nullptr;
+        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(sizeof(kInv));
         if (!p) return E_OUTOFMEMORY;
         memcpy(p, kInv, sizeof(kInv));
         *invalidchars = p;

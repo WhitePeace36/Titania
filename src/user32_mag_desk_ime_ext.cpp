@@ -9,6 +9,7 @@
 #include "user32_internal.h"
 #include "util/guest_probe.h"
 #include "proclist.h"
+#include "util/k32_alloc.h"
 #include <cmath>
 #include <limits.h>
 #include <pthread.h>
@@ -915,15 +916,6 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-    typedef void *(WINAPI *lfree_t)(void *);
-    static void *s_alloc = nullptr, *s_free = nullptr;
-    auto pAlloc = cached_fn<lalloc_t>(&s_alloc, "kernel32", "LocalAlloc");
-    auto pFree = cached_fn<lfree_t>(&s_free, "kernel32", "LocalFree");
-    if (!pAlloc || !pFree) {
-        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
 
     std::vector<const BuiltinReasonDef *> selected;
     for (const auto &def : k_builtin_reasons) {
@@ -941,7 +933,7 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
         tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    auto **arr = (REASON_U32_ **)pAlloc(0x0040u /* LPTR */, arr_bytes);
+    auto **arr = (REASON_U32_ **)tt_LocalAlloc(0x0040u /* LPTR */, arr_bytes);
     if (!arr) {
         tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
@@ -949,10 +941,10 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
     std::vector<void *> tracked_items;
     tracked_items.reserve(selected.size());
     for (size_t i = 0; i < selected.size(); i++) {
-        auto *item = (REASON_U32_ *)pAlloc(0x0040u /* LPTR */, sizeof(REASON_U32_));
+        auto *item = (REASON_U32_ *)tt_LocalAlloc(0x0040u /* LPTR */, sizeof(REASON_U32_));
         if (!item) {
-            for (void *prev : tracked_items) pFree(prev);
-            pFree(arr);
+            for (void *prev : tracked_items) tt_LocalFree(prev);
+            tt_LocalFree(arr);
             tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -1006,14 +998,10 @@ static WINAPI void tt_DestroyReasons(REASONDATA_U32_ *pData)
     }
     if (!found) return;
 
-    typedef void *(WINAPI *lfree_t)(void *);
-    static void *s_free = nullptr;
-    auto pFree = cached_fn<lfree_t>(&s_free, "kernel32", "LocalFree");
-    if (!pFree) return;
     for (void *item : tracked_items) {
-        if (item) pFree(item);
+        if (item) tt_LocalFree(item);
     }
-    pFree(arr);
+    tt_LocalFree(arr);
 }
 
 static WINAPI BOOL tt_CancelShutdown(void)
@@ -2058,13 +2046,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
             tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
             return 0;
         }
-        typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-        typedef void *(WINAPI *lfree_t)(void *);
-        static void *s_alloc = nullptr, *s_free = nullptr;
-        auto pAlloc = cached_fn<lalloc_t>(&s_alloc, "kernel32", "LocalAlloc");
-        auto pFree = cached_fn<lfree_t>(&s_free, "kernel32", "LocalFree");
-        if (!pAlloc) return 0;
-        LPWSTR out = (LPWSTR)pAlloc(0x0040u /* LPTR */, alloc_bytes);
+        LPWSTR out = (LPWSTR)tt_LocalAlloc(0x0040u /* LPTR */, alloc_bytes);
         if (!out) {
             tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
             return 0;
@@ -2072,7 +2054,7 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
         int written = pM2w(cp, 0, pMBString, nMBCount, out, needed);
         if (written <= 0) {
             DWORD err = tt_get_last_error();
-            if (pFree) pFree(out);
+            tt_LocalFree(out);
             tt_set_last_error(err);
             return 0;
         }
@@ -2164,13 +2146,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
             return 0;
         }
         size_t alloc_bytes = (nUnicodeCount == -1) ? (size_t)needed : (size_t)needed + 1u;
-        typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-        typedef void *(WINAPI *lfree_t)(void *);
-        static void *s_alloc = nullptr, *s_free = nullptr;
-        auto pAlloc = cached_fn<lalloc_t>(&s_alloc, "kernel32", "LocalAlloc");
-        auto pFree = cached_fn<lfree_t>(&s_free, "kernel32", "LocalFree");
-        if (!pAlloc) return 0;
-        LPSTR out = (LPSTR)pAlloc(0x0040u /* LPTR */, alloc_bytes);
+        LPSTR out = (LPSTR)tt_LocalAlloc(0x0040u /* LPTR */, alloc_bytes);
         if (!out) {
             tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
             return 0;
@@ -2178,7 +2154,7 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
         int written = pW2m(cp, 0, pUnicodeString, nUnicodeCount, out, needed, nullptr, nullptr);
         if (written <= 0) {
             DWORD err = tt_get_last_error();
-            if (pFree) pFree(out);
+            tt_LocalFree(out);
             tt_set_last_error(err);
             return 0;
         }

@@ -24,6 +24,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "com.h"
+#include "util/k32_alloc.h"
 
 #include <openssl/evp.h>
 #include <dirent.h>
@@ -977,9 +978,7 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
         xml.push_back(0);
         xml.push_back(0);
     }
-    typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-    auto pAlloc = lookup_api<lalloc_t>("kernel32", "LocalAlloc");
-    void *buf = pAlloc ? pAlloc(0 /* LMEM_FIXED */, xml.size()) : nullptr;
+    void *buf = tt_LocalAlloc(0 /* LMEM_FIXED */, xml.size());
     if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(buf, xml.data(), xml.size());
     *pp_info = buf;

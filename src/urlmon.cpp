@@ -26,6 +26,8 @@
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include <map>
 #include <memory>
 #include <new>
@@ -849,8 +851,7 @@ HRESULT dup_co_wstr(const WCHAR *s, WCHAR **out)
     size_t len = wlen(s);
     if (len >= SIZE_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY_;
     size_t n = (len + 1) * sizeof(WCHAR);
-    auto alloc = (void *(WINAPI *)(size_t))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    WCHAR *p = alloc ? (WCHAR *)alloc(n) : nullptr;
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(n);
     if (!p) return E_OUTOFMEMORY_;
     memcpy(p, s, n);
     *out = p;
@@ -5389,10 +5390,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                 const WCHAR *report_mime = (SUCCEEDED(mhr) && sniffed) ? sniffed :
                                            (prop_copy.empty() ? nullptr : (const WCHAR *)prop_copy.c_str());
                 if (report_mime) s->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, report_mime);
-                if (sniffed) {
-                    auto ctmf = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-                    if (ctmf) ctmf(sniffed);
-                }
+                if (sniffed) tt_CoTaskMemFree(sniffed);
                 return call_outer_report_data(s.get(), out_bscf, prog, maxp);
             }
 
@@ -6209,14 +6207,11 @@ public:
         if (FAILED(hr)) return hr;
         st.pwcsName = nullptr;
         if (grfStatFlag == 0 /* STATFLAG_DEFAULT */ && !cache_name_.empty()) {
-            auto alloc = api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-            if (alloc) {
-                size_t cb = (cache_name_.size() + 1) * sizeof(WCHAR);
-                WCHAR *buf = (WCHAR *)alloc(cb);
-                if (buf) {
-                    memcpy(buf, cache_name_.c_str(), cb);
-                    st.pwcsName = buf;
-                }
+            size_t cb = (cache_name_.size() + 1) * sizeof(WCHAR);
+            WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(cb);
+            if (buf) {
+                memcpy(buf, cache_name_.c_str(), cb);
+                st.pwcsName = buf;
             }
         }
         if (async_stream_) st.cbSize = 0;
@@ -6340,22 +6335,18 @@ IBindStatusCallback_ *get_bsc_from_bc(ttcom::IBindCtx *pbc)
 
 static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const std::u16string &cache_name = {}, bool async_stream = false)
 {
-    auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-    auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    auto gu = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    auto gf = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
     auto csh = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_um **)>("ole32", "CreateStreamOnHGlobal");
-    if (!ga || !gl || !gu || !gf || !csh) return nullptr;
-    HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, body.empty() ? 1 : body.size());
+    if (!csh) return nullptr;
+    HANDLE hMem = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, body.empty() ? 1 : body.size());
     if (!hMem) return nullptr;
     if (!body.empty()) {
-        void *ptr = gl(hMem);
-        if (!ptr) { gf(hMem); return nullptr; }
+        void *ptr = tt_GlobalLock(hMem);
+        if (!ptr) { tt_GlobalFree(hMem); return nullptr; }
         memcpy(ptr, body.data(), body.size());
-        gu(hMem);
+        tt_GlobalUnlock(hMem);
     }
     IStream_um *raw = nullptr;
-    if (FAILED(csh(hMem, TRUE, &raw)) || !raw) { gf(hMem); return nullptr; }
+    if (FAILED(csh(hMem, TRUE, &raw)) || !raw) { tt_GlobalFree(hMem); return nullptr; }
     if (body.empty()) raw->SetSize(0);
     IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name, {}, async_stream);
     if (!stm) { raw->Release(); return nullptr; }
@@ -6572,9 +6563,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                     return E_INVALIDARG_;
                 *ppwzStr = nullptr;
                 *pcElFetched = 0;
-                auto alloc = api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-                if (!alloc) return E_OUTOFMEMORY_;
-                WCHAR *s = (WCHAR *)alloc(4 * sizeof(WCHAR));
+                WCHAR *s = (WCHAR *)tt_CoTaskMemAlloc(4 * sizeof(WCHAR));
                 if (!s) return E_OUTOFMEMORY_;
                 s[0] = '*'; s[1] = '/'; s[2] = '*'; s[3] = 0;
                 *ppwzStr = s;
@@ -8093,12 +8082,8 @@ public:
             auto gfs = api<DWORD (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetFileSize");
             auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
             auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-            auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-            auto gu = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-            auto gf = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
             auto csh = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_um **)>("ole32", "CreateStreamOnHGlobal");
-            if (!cf || !gfs || !rf || !ch || !ga || !gl || !gu || !gf || !csh) {
+            if (!cf || !gfs || !rf || !ch || !csh) {
                 if (bsc) bsc->Release();
                 return E_FAIL_;
             }
@@ -8120,21 +8105,21 @@ public:
                 if (!stm) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
                 got = ulong_size(fsz);
             } else {
-                HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, lo ? lo : 1);
+                HANDLE hMem = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, lo ? lo : 1);
                 if (!hMem) { ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
                 BOOL ok = TRUE;
                 if (lo > 0) {
-                    void *ptr = gl(hMem);
-                    if (!ptr) { gf(hMem); ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+                    void *ptr = tt_GlobalLock(hMem);
+                    if (!ptr) { tt_GlobalFree(hMem); ch(hFile); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
                     ok = rf(hFile, ptr, lo, &got, nullptr);
-                    gu(hMem);
+                    tt_GlobalUnlock(hMem);
                 }
                 ch(hFile);
-                if (!ok) { gf(hMem); if (bsc) bsc->Release(); return INET_E_RESOURCE_NOT_FOUND_; }
+                if (!ok) { tt_GlobalFree(hMem); if (bsc) bsc->Release(); return INET_E_RESOURCE_NOT_FOUND_; }
 
                 IStream_um *raw_stm = nullptr;
                 HRESULT hr = csh(hMem, TRUE, &raw_stm);
-                if (FAILED(hr) || !raw_stm) { gf(hMem); if (bsc) bsc->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
+                if (FAILED(hr) || !raw_stm) { tt_GlobalFree(hMem); if (bsc) bsc->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
                 if (lo == 0 || got != lo) raw_stm->SetSize(got);
                 stm = new (std::nothrow) UrlBindStream(raw_stm);
                 if (!stm) { raw_stm->Release(); if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
@@ -9963,27 +9948,21 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
         return S_OK;
     case TYMED_HGLOBAL_:
         if (src.h) {
-            auto gs = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize");
-            auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-            auto gu = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-            auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-            auto gf = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
             auto sle = api<void (WINAPI *)(DWORD)>("kernel32", "SetLastError");
             auto gle = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
-            if (!gs || !gl || !gu || !ga || !gf) return E_FAIL_;
             if (sle) sle(0);
-            SIZE_T sz = gs(src.h);
+            SIZE_T sz = tt_GlobalSize(src.h);
             if (sz == 0 && gle && gle() != 0) return E_INVALIDARG_;
-            HANDLE nh = ga(0 /* GMEM_FIXED */, sz);
+            HANDLE nh = tt_GlobalAlloc(0 /* GMEM_FIXED */, sz);
             if (!nh) return E_OUTOFMEMORY_;
             if (sz > 0) {
-                void *sp = gl(src.h);
-                if (!sp) { gf(nh); return E_OUTOFMEMORY_; }
-                void *dp = gl(nh);
-                if (!dp) { gu(src.h); gf(nh); return E_OUTOFMEMORY_; }
+                void *sp = tt_GlobalLock(src.h);
+                if (!sp) { tt_GlobalFree(nh); return E_OUTOFMEMORY_; }
+                void *dp = tt_GlobalLock(nh);
+                if (!dp) { tt_GlobalUnlock(src.h); tt_GlobalFree(nh); return E_OUTOFMEMORY_; }
                 memcpy(dp, sp, sz);
-                gu(nh);
-                gu(src.h);
+                tt_GlobalUnlock(nh);
+                tt_GlobalUnlock(src.h);
             }
             dst.h = nh;
         }
@@ -11816,9 +11795,7 @@ static WINAPI HRESULT tt_GetComponentIDFromCLSSPEC(uCLSSPEC_ *pClassspec, char *
     } else {
         return E_INVALIDARG_;
     }
-    auto alloc = api<void *(WINAPI *)(size_t)>("ole32", "CoTaskMemAlloc");
-    if (!alloc) return E_OUTOFMEMORY_;
-    char *out = (char *)alloc(id.size() + 1);
+    char *out = (char *)tt_CoTaskMemAlloc(id.size() + 1);
     if (!out) return E_OUTOFMEMORY_;
     memcpy(out, id.c_str(), id.size() + 1);
     *ppszComponentID = out;
@@ -11836,9 +11813,7 @@ static WINAPI HRESULT tt_GetMarkOfTheWeb(const char *pszUrl, const char *pszFile
     char hdr[64];
     snprintf(hdr, sizeof hdr, "<!-- saved from url=(%04u)", (unsigned)url.size());
     std::string mark = std::string(hdr) + url + " -->\r\n";
-    auto alloc = api<void *(WINAPI *)(size_t)>("ole32", "CoTaskMemAlloc");
-    if (!alloc) return E_OUTOFMEMORY_;
-    char *out = (char *)alloc(mark.size() + 1);
+    char *out = (char *)tt_CoTaskMemAlloc(mark.size() + 1);
     if (!out) return E_OUTOFMEMORY_;
     memcpy(out, mark.c_str(), mark.size() + 1);
     *ppszMark = out;
@@ -12352,7 +12327,6 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         HRESULT hr = is_ex ? target_ex_->GetBindInfoEx(grfBINDF, &stub_bi, grfBINDF2, pdwReserved)
                            : target_->GetBindInfo(grfBINDF, &stub_bi);
 
-        auto ctmf = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
         auto rsm  = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium");
         if (SUCCEEDED(hr)) {
             BINDINFO_ out_bi = orig;
@@ -12384,10 +12358,8 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
             if (rsm) rsm(&stub_bi.stgmedData);
         }
         /* Free only the final [in, out] stub_bi string pointers (callee owns replacing/freeing originals). */
-        if (ctmf) {
-            if (stub_bi.szExtraInfo) ctmf(stub_bi.szExtraInfo);
-            if (stub_bi.szCustomVerb) ctmf(stub_bi.szCustomVerb);
-        }
+        if (stub_bi.szExtraInfo) tt_CoTaskMemFree(stub_bi.szExtraInfo);
+        if (stub_bi.szCustomVerb) tt_CoTaskMemFree(stub_bi.szCustomVerb);
         return hr;
     }
 

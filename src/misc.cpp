@@ -335,7 +335,7 @@ static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c
     if (!ok) tt_set_last_error(0);
     return ok;
 }
-static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
+extern "C" WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
 static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, LPWSTR *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
@@ -1257,7 +1257,7 @@ struct MallocSpyGuard {
         }
     }
 };
-static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
+extern "C" WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
 {
     MallocSpyGuard g(true);
     if (!g.spy) {
@@ -1272,7 +1272,7 @@ static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
     tt_ole32_malloc_spy_track_alloc(p);
     return p;
 }
-static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
+extern "C" WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
 {
     if (!p) return tt_CoTaskMemAlloc(n);
     MallocSpyGuard g;
@@ -1300,7 +1300,7 @@ static WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n)
     if (freed_old || res) tt_ole32_malloc_spy_track_realloc(p, res, sp != FALSE);
     return res;
 }
-static WINAPI void tt_CoTaskMemFree(void *p)
+extern "C" WINAPI void tt_CoTaskMemFree(void *p)
 {
     if (!p) return;
     MallocSpyGuard g;

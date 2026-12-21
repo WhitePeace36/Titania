@@ -13,6 +13,8 @@
 #include "istream.h"
 #include "lnk.h"
 #include "nls.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
@@ -124,7 +126,7 @@ struct FILE_ATTR_DATA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_l
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 void set_error(DWORD e) { k32<void (WINAPI *)(DWORD)>("SetLastError")(e); }
 DWORD last_error() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
-void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
+void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 
 tt_wstr wz(const WCHAR *s) { return s ? tt_wstr(s) : tt_wstr(); }
 bool get_attrs(const tt_wstr &p, FILE_ATTR_DATA &d)
@@ -574,8 +576,7 @@ HRESULT WINAPI DataList::CopyDataBlock(DWORD sig, void **block)
     tt::ScopedLock g(o->lock);
     std::vector<uint8_t> b = tt_lnk_block(o->l, sig);
     if (b.empty()) return E_FAIL;
-    auto alloc = k32<void *(WINAPI *)(UINT, SIZE_T)>("LocalAlloc");
-    if (!(*block = alloc(0, b.size()))) return E_OUTOFMEMORY;
+    if (!(*block = tt_LocalAlloc(0, b.size()))) return E_OUTOFMEMORY;
     memcpy(*block, b.data(), b.size());
     return S_OK;
 }

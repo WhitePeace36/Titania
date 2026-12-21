@@ -17,6 +17,8 @@
 #include "mf_dxva_ifaces.h"
 #include "util/file_url.h"
 #include "util/guid.h"
+#include "util/unwind_lock.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -103,14 +105,7 @@ static const GUID *decoder_mft_clsid(const GUID &sub)
 
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    struct UnwindLock {
-        tt::ScopedLock hold;
-        tt_unwind_entry on_unwind;
-        __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &m)
-            : hold(m), on_unwind(&m, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); }) {}
-        UnwindLock(const UnwindLock &) = delete;
-        UnwindLock &operator=(const UnwindLock &) = delete;
-    };
+    using UnwindLock = tt::UnwindLock;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
     IMFByteStream_ *bytes_ = nullptr;
@@ -1774,9 +1769,7 @@ public:
             } else if (native_ref && cur_ref) {
                 struct MFT_RTI_ { GUID major, sub; };
                 typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
-                typedef void (WINAPI *free_t)(void *);
                 auto pEnumEx = (enum_ex_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
-                auto pCoFree = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
                 auto try_decoder_cand = [&](IMFTransform_ *cand, bool allow_chain) -> bool {
                     attach_d3d(cand);
                     if (cand->SetInputType(0, native_ref, 0) < 0) return false;
@@ -1829,7 +1822,7 @@ public:
                             }
                             if (acts[i]) acts[i]->Release();
                         }
-                        if (pCoFree) pCoFree(acts);
+                        tt_CoTaskMemFree(acts);
                     }
                     if (!mft && tt_guid_eq(nmajor_saved, MFMediaType_Video)) {
                         acts = nullptr; nacts = 0;
@@ -1843,7 +1836,7 @@ public:
                                 }
                                 if (acts[i]) acts[i]->Release();
                             }
-                            if (pCoFree) pCoFree(acts);
+                            tt_CoTaskMemFree(acts);
                         }
                     }
                 }

@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include "codepage.h"
 #include "fingerprint.h"
 #include "module_lookup.h"
@@ -600,20 +601,9 @@ struct SID_RAW {
 
 static size_t sid_byte_len(BYTE count) { return 8u + (size_t)count * 4u; }
 
-static void *local_alloc_zero(SIZE_T n)
-{
-    static void *s_la;
-    auto pLA = k32_fn<void *(WINAPI *)(UINT, SIZE_T)>(&s_la, "LocalAlloc");
-    return pLA ? pLA(0x40u /* LMEM_FIXED | LMEM_ZEROINIT */, n) : nullptr;
-}
+static void *local_alloc_zero(SIZE_T n) { return tt_LocalAlloc(0x40u /* LMEM_FIXED | LMEM_ZEROINIT */, n); }
 
-static void local_free_ptr(void *p)
-{
-    if (!p) return;
-    static void *s_lf;
-    auto pLF = k32_fn<void *(WINAPI *)(void *)>(&s_lf, "LocalFree");
-    if (pLF) pLF(p);
-}
+static void local_free_ptr(void *p) { if (p) tt_LocalFree(p); }
 
 static WINAPI BOOL tt_DeriveCapabilitySidsFromName(const WCHAR *cap_name, void ***cap_group_sids,
                                                    DWORD *cap_group_sid_count, void ***cap_sids,

@@ -10,6 +10,7 @@
  * and leave the bytes of multi-byte sequences alone.
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "user.h"
 #include "lnk.h"
 #include <dirent.h>
@@ -94,10 +95,10 @@ static WINAPI LPARAM tt_PackDDElParam(UINT m, UINT_PTR lo, UINT_PTR hi)
 {
     if (m == WM_DDE_EXECUTE_) return (LPARAM)hi;
     if (!dde_packed(m)) return (LPARAM)(int32_t)(((DWORD)hi << 16) | (WORD)lo);
-    void *g = api<void *(WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, 2 * sizeof(UINT_PTR));
+    void *g = tt_GlobalAlloc(0x0042 /* GHND */, 2 * sizeof(UINT_PTR));
     if (!g) return 0;
-    UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")(g);
-    if (!p) { api<void *(WINAPI *)(void *)>("kernel32", "GlobalFree")(g); return 0; }
+    UINT_PTR *p = (UINT_PTR *)tt_GlobalLock(g);
+    if (!p) { tt_GlobalFree(g); return 0; }
     p[0] = lo; p[1] = hi;
     /* Windows leaves the packed HGLOBAL locked once (FreeDDElParam releases it) */
     return (LPARAM)g;
@@ -119,27 +120,27 @@ static WINAPI BOOL tt_UnpackDDElParam(UINT m, LPARAM l, UINT_PTR *lo, UINT_PTR *
         return TRUE;
     }
     if (!l) { if (lo) *lo = 0; if (hi) *hi = 0; return FALSE; }
-    SIZE_T sz = api<SIZE_T (WINAPI *)(void *)>("kernel32", "GlobalSize")((void *)l);
+    SIZE_T sz = tt_GlobalSize((void *)l);
     if (sz < 2 * sizeof(UINT_PTR)) { if (lo) *lo = 0; if (hi) *hi = 0; return FALSE; }
-    UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")((void *)l);
+    UINT_PTR *p = (UINT_PTR *)tt_GlobalLock((void *)l);
     if (!p) { if (lo) *lo = 0; if (hi) *hi = 0; return FALSE; }
     if (lo) *lo = p[0];
     if (hi) *hi = p[1];
-    api<BOOL (WINAPI *)(void *)>("kernel32", "GlobalUnlock")((void *)l);
+    tt_GlobalUnlock((void *)l);
     return TRUE;
 }
 static WINAPI BOOL tt_FreeDDElParam(UINT m, LPARAM l)
 {
     if (!dde_packed(m) || !l) return TRUE;
-    return api<void *(WINAPI *)(void *)>("kernel32", "GlobalFree")((void *)l) == nullptr;
+    return tt_GlobalFree((void *)l) == nullptr;
 }
 static WINAPI LPARAM tt_ReuseDDElParam(LPARAM l, UINT in, UINT out, UINT_PTR lo, UINT_PTR hi)
 {
     if (dde_packed(in) && dde_packed(out) && l) {   /* the same handle, new contents */
-        SIZE_T sz = api<SIZE_T (WINAPI *)(void *)>("kernel32", "GlobalSize")((void *)l);
+        SIZE_T sz = tt_GlobalSize((void *)l);
         if (sz >= 2 * sizeof(UINT_PTR)) {
-            UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")((void *)l);
-            if (p) { p[0] = lo; p[1] = hi; api<BOOL (WINAPI *)(void *)>("kernel32", "GlobalUnlock")((void *)l); return l; }
+            UINT_PTR *p = (UINT_PTR *)tt_GlobalLock((void *)l);
+            if (p) { p[0] = lo; p[1] = hi; tt_GlobalUnlock((void *)l); return l; }
         }
     }
     tt_FreeDDElParam(in, l);

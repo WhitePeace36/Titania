@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "util/k32_alloc.h"
 #include <dirent.h>
 #include <unistd.h>
 #include <fnmatch.h>
@@ -1096,8 +1097,6 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
 }
 /* hNameMappings: a DSA as Windows hands out ({ count, SHNAMEMAPPING *items, ... }), from LocalAlloc as comctl32's
  * (dpa.cpp): the header and one block of the items and their strings, so DSA_Destroy frees it as well (review 227 L5) */
-typedef void *(WINAPI *local_alloc_t)(UINT, SIZE_T);
-typedef void *(WINAPI *local_free_t)(void *);
 struct mappings_hdr { UINT count; void *items; INT max, item_size, grow; };
 static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ansi)
 {
@@ -1109,10 +1108,9 @@ static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ans
         if (ansi) { char *a = tt_w2acp(W(*s), -1); conv.push_back(a ? a : ""); free(a); bytes += conv.back().size() + 1; }
         else bytes += (s->size() + 1) * 2;
     }
-    local_alloc_t la = api<local_alloc_t>("kernel32", "LocalAlloc");
-    mappings_hdr *h = (mappings_hdr *)la(0x40 /* LMEM_ZEROINIT */, sizeof(mappings_hdr));
-    mapping *mp = h ? (mapping *)la(0x40, bytes) : nullptr;
-    if (!mp) { if (h) api<local_free_t>("kernel32", "LocalFree")(h); return nullptr; }
+    mappings_hdr *h = (mappings_hdr *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, sizeof(mappings_hdr));
+    mapping *mp = h ? (mapping *)tt_LocalAlloc(0x40, bytes) : nullptr;
+    if (!mp) { if (h) tt_LocalFree(h); return nullptr; }
     h->count = (UINT)maps.size(); h->items = mp; h->max = (INT)maps.size(); h->item_size = sizeof(mapping); h->grow = 1;
     char *s = (char *)(mp + maps.size());
     size_t ci = 0;
@@ -1194,9 +1192,8 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 static WINAPI void tt_SHFreeNameMappings(void *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(fileop::mappings_hdr))) return;
-    fileop::local_free_t lf = api<fileop::local_free_t>("kernel32", "LocalFree");
-    lf(((fileop::mappings_hdr *)h)->items);
-    lf(h);
+    tt_LocalFree(((fileop::mappings_hdr *)h)->items);
+    tt_LocalFree(h);
 }
 /* SHBrowseForFolder: comdlg.cpp (the portal's folder picker) */
 

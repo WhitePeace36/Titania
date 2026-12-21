@@ -9,6 +9,7 @@
  * HH_GET_LAST_ERROR, HH_PRETRANSLATEMESSAGE, and HH_SET_GLOBAL_PROPERTY.
  */
 #include "titania.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <ctype.h>
 #include <map>
@@ -632,11 +633,8 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         pthread_mutex_unlock(&g_hh_mu);
         le->hr = hr;
         le->description = nullptr;
-        if (!desc.empty()) {
-            typedef WCHAR *(WINAPI *sys_alloc_t)(const WCHAR *);
-            auto fn = (sys_alloc_t)tt_builtin_lookup("oleaut32", "SysAllocString");
-            if (fn) le->description = fn((const WCHAR *)desc.c_str());
-        }
+        if (!desc.empty())
+            le->description = tt_SysAllocString((const WCHAR *)desc.c_str());
         return (HANDLE)(uintptr_t)1;
     }
     case HH_DISPLAY_TEXT_POPUP:

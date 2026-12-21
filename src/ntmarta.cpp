@@ -4,6 +4,7 @@
  * MARTA provider/rewrite/conversion entry points for Win26100 100% coverage (50 exports).
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 
 #include <cstring>
@@ -112,10 +113,7 @@ static WINAPI DWORD tt_AccConvertSDToAccess(int type, void *sd, void **access, v
 static WINAPI DWORD tt_AccFreeIndexArray(void *arr, ULONG cnt, void *unused)
 {
     (void)cnt; (void)unused;
-    if (arr) {
-        auto lf = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "LocalFree");
-        if (lf) lf(arr);
-    }
+    if (arr) tt_LocalFree(arr);
     return 0;
 }
 static WINAPI DWORD tt_AccGetAccessForTrustee(void *al, void *trustee, DWORD *allowed, DWORD *denied)
@@ -224,10 +222,7 @@ static WINAPI DWORD tt_EventGuidToName(const GUID *g, WCHAR **name)
 }
 static WINAPI void tt_EventNameFree(WCHAR *name)
 {
-    if (name) {
-        auto lf = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "LocalFree");
-        if (lf) lf(name);
-    }
+    if (name) tt_LocalFree(name);
 }
 
 } /* namespace */

@@ -13,6 +13,7 @@
  *    InternalTlsAllocData, InternalIsProcessInitialized, InternalCoStdMarshalObject, InternalIrot*)
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 #include "winrt.h"
 #include "com.h"
 #include "orpc.h"
@@ -91,7 +92,7 @@ uint32_t g_ro_error_flags = 0x4u; /* RO_ERROR_REPORTING_USESETERRORINFO */
 InterfaceData_ *alloc_iface_data(const std::vector<BYTE> &v)
 {
     size_t sz = sizeof(ULONG) + (v.empty() ? 1 : v.size());
-    InterfaceData_ *d = (InterfaceData_ *)api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(sz);
+    InterfaceData_ *d = (InterfaceData_ *)tt_CoTaskMemAlloc(sz);
     if (!d) return nullptr;
     d->ulCntData = (ULONG)v.size();
     if (!v.empty()) memcpy(d->abData, v.data(), v.size());
@@ -557,7 +558,6 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
         }
     }
     if (!ok) return E_INVALIDARG;
-    typedef void (WINAPI *co_free_t)(void *);
     InterfaceData_ *od = nullptr, *md = nullptr;
     if (obj) {
         od = alloc_iface_data(found.object);
@@ -566,7 +566,7 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
     if (mk) {
         md = alloc_iface_data(found.moniker);
         if (!md) {
-            if (od) api<co_free_t>("ole32", "CoTaskMemFree")(od);
+            if (od) tt_CoTaskMemFree(od);
             return E_OUTOFMEMORY;
         }
     }
@@ -679,17 +679,15 @@ static WINAPI HRESULT tt_InternalIrotEnumRunning(InterfaceList_ **list_out)
     if (slots > (SIZE_MAX - offsetof(InterfaceList_, interfaces)) / sizeof(InterfaceData_ *))
         return E_OUTOFMEMORY;
     size_t sz = offsetof(InterfaceList_, interfaces) + slots * sizeof(InterfaceData_ *);
-    InterfaceList_ *lst = (InterfaceList_ *)api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(sz);
+    InterfaceList_ *lst = (InterfaceList_ *)tt_CoTaskMemAlloc(sz);
     if (!lst) return E_OUTOFMEMORY;
     memset(lst, 0, sz);
     lst->size = (ULONG)mks.size();
-    typedef void (WINAPI *co_free_t)(void *);
-    co_free_t co_free_fn = api<co_free_t>("ole32", "CoTaskMemFree");
     for (size_t i = 0; i < mks.size(); i++) {
         lst->interfaces[i] = alloc_iface_data(mks[i]);
         if (!lst->interfaces[i]) {
-            for (size_t j = 0; j < i; j++) co_free_fn(lst->interfaces[j]);
-            co_free_fn(lst);
+            for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(lst->interfaces[j]);
+            tt_CoTaskMemFree(lst);
             return E_OUTOFMEMORY;
         }
     }

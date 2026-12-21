@@ -26,6 +26,7 @@
 #include "winrt.h"
 #include "joystick.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include <dirent.h>
 #include <limits.h>
 #include <string>
@@ -1179,7 +1180,7 @@ public:
                 for (const GUID &e : list) if (e == ng[i]) { dup = true; break; }
                 if (!dup) list.push_back(ng[i]);
             }
-            api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(ng);
+            tt_CoTaskMemFree(ng);
         }
         GUID *out = (GUID *)tt_heap_alloc(sizeof(GUID) * list.size(), false);
         if (!out) return E_OUTOFMEMORY;

@@ -29,6 +29,8 @@
 #include "winrt.h"
 #include "com.h"
 #include "util/guest_probe.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include "oaidl.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -184,8 +186,7 @@ inline bool probe_hstring(HSTRING h, const WCHAR **out_buf, uint32_t *out_len)
 
 inline BSTR alloc_bstr_u16(const std::u16string &s)
 {
-    auto fn = cb_api<BSTR (WINAPI *)(const WCHAR *, UINT)>("oleaut32", "SysAllocStringLen");
-    return fn ? fn((const WCHAR *)s.c_str(), (UINT)s.size()) : nullptr;
+    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
 }
 
 inline std::u16string format_hr_desc(HRESULT hr)
@@ -1191,8 +1192,7 @@ void pv_safe_co_free(void *p)
     if (!p) return;
     NTSTATUS st = 0;
     if (!tt_probe_read_range(p, 1, &st)) return;
-    auto fn = cb_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-    if (fn) fn(p);
+    tt_CoTaskMemFree(p);
 }
 
 void pv_safe_bstr_free(WCHAR *b)
@@ -1200,8 +1200,7 @@ void pv_safe_bstr_free(WCHAR *b)
     if (!b) return;
     NTSTATUS st = 0;
     if (!tt_probe_read_range(b, sizeof(WCHAR), &st)) return;
-    auto fn = cb_api<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
-    if (fn) fn(b);
+    tt_SysFreeString(b);
 }
 
 HRESULT pv_clear_safe(PV_ *p, int depth, const void **active, int active_n)
@@ -1518,14 +1517,13 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
 
     auto get_rei = cb_api<HRESULT (WINAPI *)(IRestrictedErrorInfo_ **)>("combase", "GetRestrictedErrorInfo");
     auto set_rei = cb_api<HRESULT (WINAPI *)(IRestrictedErrorInfo_ *)>("combase", "SetRestrictedErrorInfo");
-    auto free_bstr = cb_api<void (WINAPI *)(BSTR)>("oleaut32", "SysFreeString");
     if (get_rei) {
         IRestrictedErrorInfo_ *cur = nullptr;
         if (get_rei(&cur) == S_OK && cur) {
             BSTR d = nullptr, r = nullptr, sid = nullptr;
             HRESULT cur_hr = S_OK;
             HRESULT qh = cur->GetErrorDetails(&d, &cur_hr, &r, &sid);
-            if (free_bstr) { free_bstr(d); free_bstr(r); free_bstr(sid); }
+            tt_SysFreeString(d); tt_SysFreeString(r); tt_SysFreeString(sid);
             if (qh >= 0 && cur_hr == hrIn) {
                 /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
                 if (set_rei) set_rei(cur);
@@ -2617,11 +2615,7 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     if (nfuncs == 0) return S_OK;
     if ((size_t)nfuncs > SIZE_MAX / sizeof(FUNCDESC *)) return E_OUTOFMEMORY;
 
-    auto co_alloc = cb_api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-    auto co_free = cb_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-    if (!co_alloc || !co_free) return E_FAIL;
-
-    FUNCDESC **arr = (FUNCDESC **)co_alloc((size_t)nfuncs * sizeof(FUNCDESC *));
+    FUNCDESC **arr = (FUNCDESC **)tt_CoTaskMemAlloc((size_t)nfuncs * sizeof(FUNCDESC *));
     if (!arr) return E_OUTOFMEMORY;
     memset(arr, 0, (size_t)nfuncs * sizeof(FUNCDESC *));
 
@@ -2631,7 +2625,7 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
             for (ULONG j = 0; j < i; j++) {
                 if (arr[j]) pTypeInfo->ReleaseFuncDesc(arr[j]);
             }
-            co_free(arr);
+            tt_CoTaskMemFree(arr);
             return hr;
         }
     }
@@ -2681,10 +2675,7 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
         }
     }
     /* Only CoTaskMemFree arrays tracked from GetFuncDescs (never free untrusted guest pointers) */
-    if (found) {
-        auto co_free = cb_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-        if (co_free) co_free(ppFuncDescs);
-    }
+    if (found) tt_CoTaskMemFree(ppFuncDescs);
     return S_OK;
 }
 

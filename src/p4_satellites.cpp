@@ -20,6 +20,8 @@
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include "wmi_internal.h"
 #include <ctype.h>
 #include <errno.h>
@@ -1291,10 +1293,7 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
             for (const auto &e : kTags) if ((e.id & 0x3FFu) == (lcid & 0x3FFu)) { tag = e.tag; break; }
         }
         if (!tag) return E_FAIL;
-        using sas_t = WCHAR *(WINAPI *)(const WCHAR *);
-        auto sas = (sas_t)tt_builtin_lookup("oleaut32", "SysAllocString");
-        if (!sas) return E_OUTOFMEMORY;
-        *p = sas((const WCHAR *)tag);
+        *p = tt_SysAllocString((const WCHAR *)tag);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetLcidFromRfc1766(LCID *p, WCHAR *rfc) override {
@@ -3322,11 +3321,9 @@ struct PStoreImpl final : IPStore_sat {
     HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        typedef void *(WINAPI *coalloc_t)(SIZE_T);
-        auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
         static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };
         size_t sz = sizeof(PST_PROVIDERINFO_) + sizeof(pname);
-        PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)(coalloc ? coalloc(sz) : tt_heap_alloc(sz, true));
+        PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)tt_CoTaskMemAlloc(sz);
         if (!info) return E_OUTOFMEMORY;
         info->cbSize = sizeof(PST_PROVIDERINFO_);
         info->ID = CLSID_PStoreBase_;
@@ -3396,9 +3393,7 @@ struct PStoreImpl final : IPStore_sat {
         if (it == g_pstore_items.end()) { pthread_mutex_unlock(&g_pstore_mu); return (HRESULT)0x800C0008; }
         std::vector<uint8_t> data = it->second;
         pthread_mutex_unlock(&g_pstore_mu);
-        typedef void *(WINAPI *coalloc_t)(SIZE_T);
-        auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
-        BYTE *out = (BYTE *)(coalloc ? coalloc(data.size() ? data.size() : 1) : tt_heap_alloc(data.size() ? data.size() : 1, true));
+        BYTE *out = (BYTE *)tt_CoTaskMemAlloc(data.size() ? data.size() : 1);
         if (!out) return E_OUTOFMEMORY;
         if (!data.empty()) memcpy(out, data.data(), data.size());
         *pcb = (DWORD)data.size();
@@ -3443,11 +3438,9 @@ struct IEnumPStoreProviders_sat : tt::IUnknown {
 
 static PST_PROVIDERINFO_ *alloc_pstore_base_info()
 {
-    typedef void *(WINAPI *coalloc_t)(SIZE_T);
-    auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
     static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };
     size_t sz = sizeof(PST_PROVIDERINFO_) + sizeof(pname);
-    PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)(coalloc ? coalloc(sz) : tt_heap_alloc(sz, true));
+    PST_PROVIDERINFO_ *info = (PST_PROVIDERINFO_ *)tt_CoTaskMemAlloc(sz);
     if (!info) return nullptr;
     info->cbSize = sizeof(PST_PROVIDERINFO_);
     info->ID = CLSID_PStoreBase_;
@@ -4516,8 +4509,7 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
 
     std::u16string orig;
     bool ok_str = sat_read_u16(disp, orig);
-    auto cofree = sat_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-    if (cofree) cofree(disp);
+    tt_CoTaskMemFree(disp);
     if (!ok_str) return E_INVALIDARG;
 
     std::u16string mhtml_url;
@@ -5275,14 +5267,12 @@ static WINAPI DWORD tt_RouterGetErrorStringW(DWORD dwError, LPWSTR *lplpErrorStr
     if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPWSTR))) return ERROR_INVALID_PARAMETER;
     *lplpErrorString = NULL;
     typedef DWORD (WINAPI *ras_err_w_t)(UINT, WCHAR *, DWORD);
-    typedef void *(WINAPI *local_alloc_t)(UINT, SIZE_T);
     auto ras_err = sat_api<ras_err_w_t>("rasapi32", "RasGetErrorStringW");
-    auto lalloc = sat_api<local_alloc_t>("kernel32", "LocalAlloc");
-    if (!ras_err || !lalloc) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    if (!ras_err) return 317u /* ERROR_MR_MID_NOT_FOUND */;
     WCHAR buf[512] = {};
     if (ras_err(dwError, buf, 512) != 0 || !buf[0]) return 317u /* ERROR_MR_MID_NOT_FOUND */;
     size_t len = tt_wcslen(buf);
-    WCHAR *out = (WCHAR *)lalloc(0x0040u /* LPTR */, (len + 1) * sizeof(WCHAR));
+    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, (len + 1) * sizeof(WCHAR));
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(out, buf, (len + 1) * sizeof(WCHAR));
     *lplpErrorString = out;
@@ -5294,14 +5284,12 @@ static WINAPI DWORD tt_RouterGetErrorStringA(DWORD dwError, LPSTR *lplpErrorStri
     if (!lplpErrorString || !tt_mem_writable(lplpErrorString, sizeof(LPSTR))) return ERROR_INVALID_PARAMETER;
     *lplpErrorString = NULL;
     typedef DWORD (WINAPI *ras_err_a_t)(UINT, char *, DWORD);
-    typedef void *(WINAPI *local_alloc_t)(UINT, SIZE_T);
     auto ras_err = sat_api<ras_err_a_t>("rasapi32", "RasGetErrorStringA");
-    auto lalloc = sat_api<local_alloc_t>("kernel32", "LocalAlloc");
-    if (!ras_err || !lalloc) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    if (!ras_err) return 317u /* ERROR_MR_MID_NOT_FOUND */;
     char buf[512] = {};
     if (ras_err(dwError, buf, 512) != 0 || !buf[0]) return 317u /* ERROR_MR_MID_NOT_FOUND */;
     size_t len = strlen(buf);
-    char *out = (char *)lalloc(0x0040u /* LPTR */, len + 1);
+    char *out = (char *)tt_LocalAlloc(0x0040u /* LPTR */, len + 1);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(out, buf, len + 1);
     *lplpErrorString = out;
@@ -5418,10 +5406,8 @@ static WINAPI LPWSTR tt_BrandingFormatString(LPCWSTR format)
     rep(u"%WINDOWS_PRODUCT%",   u"Windows 11");
     rep(u"%WINDOWS_GENERIC%",   u"Windows");
     rep(u"%WINDOWS_COPYRIGHT%", u"Copyright Microsoft Corporation. All rights reserved.");
-    typedef HANDLE (WINAPI *galloc_t)(UINT, SIZE_T);
-    auto fn = sat_api<galloc_t>("kernel32", "GlobalAlloc");
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
-    LPWSTR out = (LPWSTR)(fn ? fn(0x0040 /* GPTR */, bytes) : tt_heap_alloc(bytes, true));
+    LPWSTR out = (LPWSTR)tt_GlobalAlloc(0x0040 /* GPTR */, bytes);
     if (!out) return nullptr;
     memcpy(out, s.c_str(), s.size() * sizeof(WCHAR));
     out[s.size()] = 0;

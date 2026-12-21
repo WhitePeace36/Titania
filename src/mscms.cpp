@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 #include <sys/stat.h>
 #include <dirent.h>
@@ -1212,11 +1213,7 @@ void write_bm_pixel_xyz(const ColorSpaceModel &m, const double xyz[3], BYTE alph
 
 void *global_alloc_copy(const void *src, size_t len)
 {
-    typedef HANDLE (WINAPI *ga_t)(UINT, SIZE_T);
-    static void *ga_slot_;
-    ga_t ga = (ga_t)tt_cached_builtin(&ga_slot_, "kernel32", "GlobalAlloc");
-    if (!ga) return nullptr;
-    void *mem = ga(0x0040 /* GPTR */, len);
+    void *mem = tt_GlobalAlloc(0x0040 /* GPTR */, len);
     if (mem && src && len) memcpy(mem, src, len);
     return mem;
 }

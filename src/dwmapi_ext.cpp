@@ -3,6 +3,7 @@
  * MIL content attachment, transport/graphics-stream queries, composition toggle, touch contacts).
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "user.h"
 #include "xwindow.h"
 #include "com.h"
@@ -444,14 +445,12 @@ static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
         return DWM_E_INVALIDARG;
     }
     *ppSD = nullptr;
-    auto lalloc = TT_BUILTIN_FN("kernel32", LocalAlloc, void *, UINT, SIZE_T);
-    auto lfree = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE);
     auto initsd = TT_BUILTIN_FN("advapi32", InitializeSecurityDescriptor, BOOL, void *, DWORD);
-    if (!lalloc || !lfree || !initsd) return (LONG)E_OUTOFMEMORY;
-    void *sd = lalloc(0x0040u /* LPTR */, 40u);
+    if (!initsd) return (LONG)E_OUTOFMEMORY;
+    void *sd = tt_LocalAlloc(0x0040u /* LPTR */, 40u);
     if (!sd) return (LONG)E_OUTOFMEMORY;
     if (!initsd(sd, 1u /* SECURITY_DESCRIPTOR_REVISION */)) {
-        lfree(sd);
+        tt_LocalFree(sd);
         return (LONG)E_FAIL;
     }
     {
@@ -469,10 +468,7 @@ static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)
         tt::ScopedLock l(dwm_lock);
         owned = g_dwm_sds.erase(pSD) > 0;
     }
-    if (owned) {
-        auto lfree = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE);
-        if (lfree) lfree(pSD);
-    }
+    if (owned) tt_LocalFree(pSD);
     return DWM_S_OK;
 }
 

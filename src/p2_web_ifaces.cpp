@@ -33,6 +33,7 @@
 #include "util/url_pct.h"
 #include "com.h"
 #include "com_moniker.h"
+#include "util/com_alloc.h"
 #include "oaidl.h"
 #include "oleauto.h"
 #include <libxml/parser.h>
@@ -149,11 +150,9 @@ static BSTR alloc_bstr_utf8(const std::string &s)
 
 static WCHAR *alloc_cotask_wstr(const std::u16string &s)
 {
-    auto alloc_fn = reinterpret_cast<void *(WINAPI *)(SIZE_T)>(tt_builtin_lookup("ole32", "CoTaskMemAlloc"));
-    if (!alloc_fn) return nullptr;
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = static_cast<WCHAR *>(alloc_fn(bytes));
+    WCHAR *p = static_cast<WCHAR *>(tt_CoTaskMemAlloc(bytes));
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;

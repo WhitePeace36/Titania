@@ -27,6 +27,7 @@
 #include "istream.h"
 #include "com_server.h"
 #include "util/random.h"
+#include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <errno.h>
 #include <arpa/inet.h>
@@ -263,11 +264,9 @@ template <class Src> HRESULT pv_get_string(Src &s, USHORT vt, void **out)
     if (cb == PV_NULL) return S_OK;
     if (cb > PV_MAX_BYTES || !take_budget(s, cb)) return E_INVALIDDATA_;
     if (vt == VT_BSTR) {
-        static const sysalloc_t sysalloc = (sysalloc_t)tt_mfx_fn("oleaut32", "SysAllocStringByteLen");
-        if (!sysalloc) return E_FAIL;
         std::vector<uint8_t> tmp(cb);
         if (cb && !s.read(tmp.data(), cb)) return E_INVALIDDATA_;
-        *out = (void *)sysalloc((const char *)tmp.data(), cb);
+        *out = (void *)tt_SysAllocStringByteLen((const char *)tmp.data(), cb);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     size_t unit = vt == VT_LPWSTR ? 2 : 1;

@@ -1,5 +1,6 @@
 /* user32_xproc.cpp: messages to other processes' windows, the watcher of other processes, their windows in the window tree (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/k32_alloc.h"
 #include <limits.h>
 
 /* ------------------------------------------------------------------ messages to other processes' windows
@@ -743,16 +744,11 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 typedef BOOL (WINAPI *flp_t)(UINT, LPARAM);
                 if (auto flp = (flp_t)tt_builtin_lookup("user32", "FreeDDElParam")) flp(q->msg, post_lp);
             }
-            if (alloc_g) {
-                typedef void *(WINAPI *gf_t)(void *);
-                if (auto gf = (gf_t)tt_builtin_lookup("kernel32", "GlobalFree")) gf(alloc_g);
-            }
+            if (alloc_g) tt_GlobalFree(alloc_g);
         };
         if (n) {
             typedef LPARAM (WINAPI *pack_t)(UINT, UINT_PTR, UINT_PTR);
-            typedef void *(WINAPI *ga_t)(UINT, SIZE_T);
             auto pack = (pack_t)tt_builtin_lookup("user32", "PackDDElParam");
-            auto ga = (ga_t)tt_builtin_lookup("kernel32", "GlobalAlloc");
             if (q->msg == 0x03E4 /* WM_DDE_ACK */ && n == 16 && pack) {
                 uint64_t pair[2]; memcpy(pair, d, 16);
                 post_lp = pack(q->msg, (UINT_PTR)pair[0], (UINT_PTR)pair[1]);
@@ -761,9 +757,9 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             } else if ((q->msg == 0x03E2 || q->msg == 0x03E5 || q->msg == 0x03E7) && n >= 24 && n <= 24u + (16u << 20) && pack) {
                 uint64_t hdr[3]; memcpy(hdr, d, 24);
                 UINT_PTR new_lo = (UINT_PTR)hdr[2];
-                if (hdr[1] == 1 && ga) {
+                if (hdr[1] == 1) {
                     size_t sz = n - 24;
-                    void *g = ga(0 /* GMEM_FIXED: safe on host xm_thread without TEB */, sz);
+                    void *g = tt_GlobalAlloc(0 /* GMEM_FIXED: safe on host xm_thread without TEB */, sz);
                     if (!g) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                     if (sz > 0) memcpy(g, d + 24, sz);
                     alloc_g = g;
@@ -772,9 +768,9 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 post_lp = pack(q->msg, new_lo, (UINT_PTR)hdr[0]);
                 if (!post_lp) { cleanup_dde(); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                 alloc_packed = true;
-            } else if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */ && n >= 8 && n <= 8u + (16u << 20) && ga) {
+            } else if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */ && n >= 8 && n <= 8u + (16u << 20)) {
                 size_t sz = n - 8;
-                void *g = ga(0 /* GMEM_FIXED: safe on host xm_thread without TEB */, sz);
+                void *g = tt_GlobalAlloc(0 /* GMEM_FIXED: safe on host xm_thread without TEB */, sz);
                 if (!g) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                 if (sz > 0) memcpy(g, d + 8, sz);
                 alloc_g = g;

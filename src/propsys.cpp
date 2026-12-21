@@ -14,6 +14,8 @@
 #include "util/guid.h"
 #include "com.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 #include <ctype.h>
 #include <math.h>
@@ -372,33 +374,13 @@ HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src)
     return fn(dst, src);
 }
 
-WCHAR *bstr_alloc_len(const WCHAR *s, UINT len)
-{
-    typedef WCHAR *(WINAPI *fn_t)(const WCHAR *, UINT);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SysAllocStringLen");
-    return fn(s, len);
-}
+WCHAR *bstr_alloc_len(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
 
-UINT bstr_len(const WCHAR *s)
-{
-    typedef UINT (WINAPI *fn_t)(const WCHAR *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "SysStringLen");
-    return s ? fn(s) : 0;
-}
+UINT bstr_len(const WCHAR *s) { return s ? tt_SysStringLen(const_cast<WCHAR *>(s)) : 0; }
 
-HRESULT var_clear(void *v)
-{
-    typedef HRESULT (WINAPI *fn_t)(void *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "VariantClear");
-    return fn(v);
-}
+HRESULT var_clear(void *v) { return tt_VariantClear((VARIANT *)v); }
 
-HRESULT var_copy_ind(void *dst, const void *src)
-{
-    typedef HRESULT (WINAPI *fn_t)(void *, const void *);
-    static const fn_t fn = lookup_api<fn_t>("oleaut32", "VariantCopyInd");
-    return fn(dst, src);
-}
+HRESULT var_copy_ind(void *dst, const void *src) { return tt_VariantCopyInd((VARIANT *)dst, (const VARIANT *)src); }
 
 HRESULT var_change_type(void *dst, const void *src, USHORT flags, USHORT vt)
 {
@@ -5876,8 +5858,7 @@ static HRESULT pb_read_var(IPropertyBag_ps *bag, const WCHAR *name, USHORT vt, P
     if (vt != VT_EMPTY && out->vt != vt) {
         PROPVARIANT conv{};
         HRESULT chr = tt_PropVariantChangeType(&conv, out, 0, vt);
-        auto vc = (HRESULT (WINAPI *)(void *))tt_builtin_lookup("oleaut32", "VariantClear");
-        if (vc) vc(out);
+        tt_VariantClear((VARIANT *)out);
         if (chr < 0) { memset(out, 0, sizeof(*out)); return chr; }
         *out = conv;
     }
@@ -5894,9 +5875,7 @@ static HRESULT pb_write_var(IPropertyBag_ps *bag, const WCHAR *name, PROPVARIANT
 }
 static void pb_var_clear(PROPVARIANT *v)
 {
-    auto vc = (HRESULT (WINAPI *)(void *))tt_builtin_lookup("oleaut32", "VariantClear");
-    if (vc) vc(v);
-    else memset(v, 0, sizeof(*v));
+    tt_VariantClear((VARIANT *)v);
 }
 
 static WINAPI HRESULT tt_PSPropertyBag_ReadType(IPropertyBag_ps *bag, const WCHAR *name, PROPVARIANT *pvar, USHORT vt)
@@ -6033,8 +6012,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
     size_t n = v.pwszVal ? tt_wcslen(v.pwszVal) : 0;
-    auto ca = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    WCHAR *out = ca ? (WCHAR *)ca((n + 1) * sizeof(WCHAR)) : nullptr;
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((n + 1) * sizeof(WCHAR));
     if (!out) { pb_var_clear(&v); return E_OUTOFMEMORY; }
     if (n) memcpy(out, v.pwszVal, n * sizeof(WCHAR));
     out[n] = 0;
@@ -6048,14 +6026,11 @@ static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHA
         size_t len = 0;
         if (!tt_safe_wcsnlen(val, 65536, &len)) return E_INVALIDARG;
     }
-    auto sa = (WCHAR *(WINAPI *)(const WCHAR *))tt_builtin_lookup("oleaut32", "SysAllocString");
-    auto sf = (void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString");
-    if (!sa || !sf) return E_NOTIMPL;
-    WCHAR *b = val ? sa(val) : nullptr;
+    WCHAR *b = val ? tt_SysAllocString(val) : nullptr;
     if (val && !b) return E_OUTOFMEMORY;
     PROPVARIANT v{}; v.vt = VT_BSTR; v.pwszVal = b;
     HRESULT hr = pb_write_var(bag, name, &v);
-    if (b) sf(b);
+    if (b) tt_SysFreeString(b);
     return hr;
 }
 static WINAPI HRESULT tt_PSPropertyBag_ReadGUID(IPropertyBag_ps *bag, const WCHAR *name, GUID *val)

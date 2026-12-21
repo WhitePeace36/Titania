@@ -33,6 +33,7 @@
 #include "titania.h"
 #include "util/endian.h"
 #include "com.h"
+#include "util/com_alloc.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -228,7 +229,7 @@ HRESULT open_session(Session &ss, bool first)
     if (hr == S_OK && first && !g.engine) {
         WAVEFORMATEX_ *mix = nullptr;
         g.rate = ss.client->GetMixFormat(&mix) == S_OK && mix ? mix->nSamplesPerSec : 48000;
-        if (mix) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(mix);
+        if (mix) tt_CoTaskMemFree(mix);
         g.engine = tt_midi::create_engine(g.rate);   /* a SoundFont loads here: before the thread is realtime */
         TT_TRACE("midi: %s synthesiser at %u Hz\n", g.engine->name(), g.rate);
     }

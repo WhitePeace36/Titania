@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "com.h"
 #include "winrt.h"
+#include "util/com_alloc.h"
 #include <atomic>
 #include <algorithm>
 #include <map>
@@ -896,10 +897,8 @@ static inline std::u16string lower_u16(const std::u16string &s)
 
 static inline WCHAR *cotask_dup(const std::u16string &s)
 {
-    auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    if (!alloc) return nullptr;
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
-    WCHAR *p = (WCHAR *)alloc(bytes);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
@@ -908,9 +907,7 @@ static inline WCHAR *cotask_dup(const std::u16string &s)
 
 static inline void cotask_free(void *p)
 {
-    if (!p) return;
-    auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree");
-    if (fn) fn(p);
+    if (p) tt_CoTaskMemFree(p);
 }
 
 static HRESULT ws_cocreate(const GUID &clsid, tt::IUnknown *outer, const GUID *riid, void **ppv)
@@ -3426,9 +3423,7 @@ static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSetti
             return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
         data = it->second;
     }
-    auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    if (!alloc) return E_FAIL;
-    void *buf = alloc(data.size());
+    void *buf = tt_CoTaskMemAlloc(data.size());
     if (!buf) return E_OUTOFMEMORY;
     memcpy(buf, data.data(), data.size());
     *ppSettings = buf;

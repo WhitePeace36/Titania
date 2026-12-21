@@ -14,6 +14,8 @@
  */
 #include "titania.h"
 #include "util/guid.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include <arpa/inet.h>
 #include <algorithm>
 #include <atomic>
@@ -6220,9 +6222,7 @@ static QueryState &query_state() { static QueryState s; return s; }
 
 static DBCOMMANDTREE_ *query_alloc_node(WORD op, WORD kind)
 {
-    using co_alloc_t = void *(WINAPI *)(size_t);
-    auto pCA = (co_alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    auto *n = (DBCOMMANDTREE_ *)(pCA ? pCA(sizeof(DBCOMMANDTREE_)) : calloc(1, sizeof(DBCOMMANDTREE_)));
+    auto *n = (DBCOMMANDTREE_ *)tt_CoTaskMemAlloc(sizeof(DBCOMMANDTREE_));
     if (!n) return nullptr;
     memset(n, 0, sizeof(*n));
     n->op = op;
@@ -6717,9 +6717,7 @@ static WINAPI DWORD tt_MprAdminGetErrorString(DWORD dwError, WCHAR **lplpwsError
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "RRAS error %u", (unsigned)dwError);
     size_t len = strlen(tmp) + 1;
-    using local_alloc_t = void *(WINAPI *)(UINT, size_t);
-    auto pLA = (local_alloc_t)tt_builtin_lookup("kernel32", "LocalAlloc");
-    WCHAR *buf = pLA ? (WCHAR *)pLA(0x0040u /* LPTR */, len * sizeof(WCHAR)) : (WCHAR *)calloc(len, sizeof(WCHAR));
+    WCHAR *buf = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, len * sizeof(WCHAR));
     if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < len; i++) buf[i] = (WCHAR)(unsigned char)tmp[i];
     *lplpwsErrorString = buf;

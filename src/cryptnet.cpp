@@ -11,6 +11,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/url_pct.h"
+#include "util/k32_alloc.h"
 #include <cstring>
 #include <dirent.h>
 #include <errno.h>
@@ -1655,10 +1656,7 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
         tt_raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-    auto lalloc = (lalloc_t)tt_builtin_lookup("kernel32", "LocalAlloc");
-    if (!lalloc) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    WCHAR *out = (WCHAR *)lalloc(0x0040u /* LPTR */, (len + 1u) * sizeof(WCHAR));
+    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, (len + 1u) * sizeof(WCHAR));
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (len) memcpy(out, pwszInput, len * sizeof(WCHAR));
     out[len] = 0;

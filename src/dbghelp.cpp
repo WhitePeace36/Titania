@@ -16,6 +16,8 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -2485,10 +2487,7 @@ WCHAR *alloc_dbg_wstr(const std::string &s)
 {
     int need = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
     if (need <= 0) return nullptr;
-    typedef void *(WINAPI *la_t)(UINT, SIZE_T);
-    la_t la = api<la_t>("kernel32", "LocalAlloc");
-    if (!la) return nullptr;
-    WCHAR *w = (WCHAR *)la(0 /* LMEM_FIXED */, (SIZE_T)need * sizeof(WCHAR));
+    WCHAR *w = (WCHAR *)tt_LocalAlloc(0 /* LMEM_FIXED */, (SIZE_T)need * sizeof(WCHAR));
     if (!w) return nullptr;
     tt_utf8_to_utf16(s.c_str(), -1, w, need);
     return w;
@@ -5684,12 +5683,11 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             t.teb = (ULONG64)tbi.TebBaseAddress;
             {
                 typedef LONG (WINAPI *gtd_t)(HANDLE, WCHAR **);
-                typedef void *(WINAPI *lf_t)(void *);
                 WCHAR *desc = nullptr;
                 if (auto gtd = api<gtd_t>("kernel32", "GetThreadDescription")) {
                     if (gtd(h, &desc) >= 0 && desc) {
                         if (*desc) t.name.assign((const char16_t *)desc);
-                        if (auto lf = api<lf_t>("kernel32", "LocalFree")) lf(desc);
+                        tt_LocalFree(desc);
                     }
                 }
             }
@@ -7772,14 +7770,12 @@ static WINAPI void *tt_SymFunctionTableAccess64AccessRoutines(HANDLE process, DW
 static WINAPI WCHAR *tt_SymAllocDiaString(const WCHAR *str)
 {
     if (!str) return nullptr;
-    auto fn = (WCHAR *(WINAPI *)(const WCHAR *))tt_builtin_lookup("oleaut32", "SysAllocString");
-    return fn ? fn(str) : nullptr;
+    return tt_SysAllocString(str);
 }
 static WINAPI void tt_SymFreeDiaString(WCHAR *str)
 {
     if (!str) return;
-    auto fn = (void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString");
-    if (fn) fn(str);
+    tt_SysFreeString(str);
 }
 
 static WINAPI BOOL tt_SymGetDiaSession(HANDLE process, DWORD64 base, void **session)

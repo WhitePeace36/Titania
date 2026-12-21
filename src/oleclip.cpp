@@ -17,13 +17,14 @@
 #include "user.h"
 #include "com.h"
 #include "istream.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include <new>
 #include <vector>
 #include <string.h>
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 #define U32(name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_; name##_t const name##_ = tt::builtin_fn<name##_t>(name##_slot_, "user32", #name)
-#define K32(name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_; name##_t const name##_ = tt::builtin_fn<name##_t>(name##_slot_, "kernel32", #name)
 
 #define CLIPBRD_E_CANT_OPEN ((HRESULT)0x800401D0)
 #define CLIPBRD_E_CANT_EMPTY ((HRESULT)0x800401D1)
@@ -151,21 +152,16 @@ DWORD tymed_for(UINT cf)
 }
 HANDLE copy_global(HANDLE h)
 {
-    K32(GlobalSize, SIZE_T (WINAPI *)(HANDLE));
-    K32(GlobalLock, void *(WINAPI *)(HANDLE));
-    K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-    K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-    K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
-    SIZE_T n = GlobalSize_(h);
-    void *s = GlobalLock_(h);
+    SIZE_T n = tt_GlobalSize(h);
+    void *s = tt_GlobalLock(h);
     if (!s) return nullptr;
-    HANDLE r = GlobalAlloc_(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n ? n : 1);
-    if (!r) { GlobalUnlock_(h); return nullptr; }
-    void *d = GlobalLock_(r);
-    if (!d) { GlobalUnlock_(h); GlobalFree_(r); return nullptr; }
+    HANDLE r = tt_GlobalAlloc(0x0042 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n ? n : 1);
+    if (!r) { tt_GlobalUnlock(h); return nullptr; }
+    void *d = tt_GlobalLock(r);
+    if (!d) { tt_GlobalUnlock(h); tt_GlobalFree(r); return nullptr; }
     if (n) memcpy(d, s, n);
-    GlobalUnlock_(h);
-    GlobalUnlock_(r);
+    tt_GlobalUnlock(h);
+    tt_GlobalUnlock(r);
     return r;
 }
 /* a CF_METAFILEPICT block holds a metafile handle: a copy gets its own metafile (bug: copy_global shared it between
@@ -182,7 +178,7 @@ void free_clip_handle(DWORD tymed, HANDLE h)
     } else if (tymed == TYMED_ENHMF_) {
         if (auto fn = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteEnhMetaFile")) fn(h);
     } else {
-        if (auto fn = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")) fn(h);
+        tt_GlobalFree(h);
     }
 }
 /* a medium from the data object -> a handle the clipboard can own (caller retains STGMEDIUM ownership) */
@@ -211,17 +207,13 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
             if (left != ~0ull) left -= got;
         }
         if (have_old) s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr);
-        K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-        K32(GlobalLock, void *(WINAPI *)(HANDLE));
-        K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-        K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
-        h = GlobalAlloc_(0x0042, buf.size() ? buf.size() : 1);
+        h = tt_GlobalAlloc(0x0042, buf.size() ? buf.size() : 1);
         if (h) {
-            void *d = GlobalLock_(h);
-            if (!d) { GlobalFree_(h); h = nullptr; }
+            void *d = tt_GlobalLock(h);
+            if (!d) { tt_GlobalFree(h); h = nullptr; }
             else {
                 if (!buf.empty()) memcpy(d, buf.data(), buf.size());
-                GlobalUnlock_(h);
+                tt_GlobalUnlock(h);
             }
         }
         break;
@@ -241,7 +233,7 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
             api<HRESULT (WINAPI *)(void *, HANDLE *)>("ole32", "GetHGlobalFromILockBytes")(lb, &hg);
             ((tt::IUnknown *)lb)->Release();
             if (chr >= 0 && hg) h = hg;
-            else if (hg) api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+            else if (hg) tt_GlobalFree(hg);
         }
         break;
     }
@@ -285,10 +277,10 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
             ((tt::IUnknown *)lb)->Release();
             if (ghr >= 0 && hg) {
                 if (SetClipboardData_(f.cfFormat, hg)) return true;
-                api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+                tt_GlobalFree(hg);
                 return false;
             }
-            if (hg) api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+            if (hg) tt_GlobalFree(hg);
         }
     }
     /* For TYMED_ISTREAM-only formats, Windows creates an HGLOBAL stream and asks GetDataHere first. */
@@ -306,10 +298,10 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
             ((IStream_ *)stm)->Release();
             if (ghr >= 0 && hg) {
                 if (SetClipboardData_(f.cfFormat, hg)) return true;
-                api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+                tt_GlobalFree(hg);
                 return false;
             }
-            if (hg) api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+            if (hg) tt_GlobalFree(hg);
         }
     }
     STGMEDIUM_ m = {};
@@ -525,7 +517,7 @@ public:
         if (ty == TYMED_ISTREAM_) {
             void *s = nullptr;
             hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal")(r, TRUE, &s);
-            if (hr < 0) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(r); return hr; }
+            if (hr < 0) { tt_GlobalFree(r); return hr; }
             m->tymed = TYMED_ISTREAM_; m->h = (HANDLE)s;
             return S_OK;
         }
@@ -533,7 +525,7 @@ public:
             void *lb = nullptr;
             IStorage_ *stg = nullptr;
             hr = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal")(r, TRUE, &lb);
-            if (hr < 0 || !lb) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(r); return E_FAIL; }
+            if (hr < 0 || !lb) { tt_GlobalFree(r); return E_FAIL; }
             hr = api<HRESULT (WINAPI *)(void *, void *, DWORD, void *, DWORD, IStorage_ **)>("ole32", "StgOpenStorageOnILockBytes")(
                 lb, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, nullptr, 0, &stg);
             ((tt::IUnknown *)lb)->Release();
@@ -578,26 +570,23 @@ public:
             api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
             return E_FAIL;
         }
-        K32(GlobalSize, SIZE_T (WINAPI *)(HANDLE));
-        K32(GlobalLock, void *(WINAPI *)(HANDLE));
-        K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-        SIZE_T n = GlobalSize_(tmp.h);
-        void *s = GlobalLock_(tmp.h);
+        SIZE_T n = tt_GlobalSize(tmp.h);
+        void *s = tt_GlobalLock(tmp.h);
         if (!s) {
             api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
             return E_OUTOFMEMORY;
         }
         if (m->tymed == TYMED_HGLOBAL_) {
-            if (GlobalSize_(m->h) < n) hr = STG_E_MEDIUMFULL;
+            if (tt_GlobalSize(m->h) < n) hr = STG_E_MEDIUMFULL;
             else {
-                void *d = GlobalLock_(m->h);
+                void *d = tt_GlobalLock(m->h);
                 if (!d) hr = E_OUTOFMEMORY;
-                else { memcpy(d, s, n); GlobalUnlock_(m->h); }
+                else { memcpy(d, s, n); tt_GlobalUnlock(m->h); }
             }
         } else {
             ULONG w = 0; hr = ((IStream_ *)m->h)->Write(s, (ULONG)n, &w);
         }
-        GlobalUnlock_(tmp.h);
+        tt_GlobalUnlock(tmp.h);
         api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
         return hr < 0 ? hr : S_OK;
     }
@@ -724,20 +713,16 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     HRESULT hr = data->EnumFormatEtc(1 /* DATADIR_GET */, &e);
     if (hr < 0 || !e) { CloseClipboard_(); return hr < 0 ? hr : E_FAIL; }
     /* Windows' order: "DataObject" (the owner window handle), the offered formats, then "Ole Private Data" */
-    K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-    K32(GlobalLock, void *(WINAPI *)(HANDLE));
-    K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-    K32(GlobalFree, HANDLE (WINAPI *)(HANDLE));
-    HANDLE dobj_h = GlobalAlloc_(0x0042, sizeof(HWND));
+    HANDLE dobj_h = tt_GlobalAlloc(0x0042, sizeof(HWND));
     if (dobj_h) {
-        HWND *hp = (HWND *)GlobalLock_(dobj_h);
-        if (hp) { *hp = w; GlobalUnlock_(dobj_h); SetClipboardData_(data_object_format(), dobj_h); }
-        else GlobalFree_(dobj_h);
+        HWND *hp = (HWND *)tt_GlobalLock(dobj_h);
+        if (hp) { *hp = w; tt_GlobalUnlock(dobj_h); SetClipboardData_(data_object_format(), dobj_h); }
+        else tt_GlobalFree(dobj_h);
     }
     FORMATETC_ f;
     std::vector<UINT> placed_cfs;
     for (ULONG got = 0; fmts.size() < 4096 && (got = 0, e->Next(1, &f, &got) == S_OK && got == 1); ) {
-        if (f.ptd) { api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd); f.ptd = nullptr; }
+        if (f.ptd) { tt_CoTaskMemFree(f.ptd); f.ptd = nullptr; }
         fmts.push_back(f);
         if (!(f.tymed & (TYMED_HGLOBAL_ | TYMED_ISTREAM_ | TYMED_ISTORAGE_ | TYMED_GDI_ | TYMED_MFPICT_ | TYMED_ENHMF_))) continue;
         bool dup = false;
@@ -749,16 +734,16 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     }
     e->Release();
     /* "Ole Private Data": the FORMATETCs, so OLE knows how the formats were offered */
-    HANDLE priv = GlobalAlloc_(0x0042, 8 + fmts.size() * 16);
+    HANDLE priv = tt_GlobalAlloc(0x0042, 8 + fmts.size() * 16);
     if (priv) {
-        uint32_t *p = (uint32_t *)GlobalLock_(priv);
+        uint32_t *p = (uint32_t *)tt_GlobalLock(priv);
         if (p) {
             p[0] = (uint32_t)fmts.size(); p[1] = 0;
             for (size_t i = 0; i < fmts.size(); i++) { p[2 + i * 4] = fmts[i].cfFormat; p[3 + i * 4] = fmts[i].dwAspect; p[4 + i * 4] = (uint32_t)fmts[i].lindex; p[5 + i * 4] = fmts[i].tymed; }
-            GlobalUnlock_(priv);
+            tt_GlobalUnlock(priv);
             SetClipboardData_(ole_private_format(), priv);
         } else {
-            GlobalFree_(priv);
+            tt_GlobalFree(priv);
         }
     }
     data->AddRef();

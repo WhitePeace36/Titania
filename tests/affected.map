@@ -6719,3 +6719,15 @@ src/usp10.cpp                  ^wave_1406_h4_k32_crt_net\b
 src/ole32_git.cpp              ^wave_1406_h4_k32_crt_net\b
 src/vfw_codecs.cpp             ^wave_1406_h4_k32_crt_net\b
 tests/wave_1406_h4_k32_crt_net.c ^wave_1406_h4_k32_crt_net\b
+src/util/k32_alloc.h           ^wave_1408_h4_alloc_unify\b
+src/util/com_alloc.h           ^wave_1408_h4_alloc_unify\b
+src/util/oleaut_decl.h         ^wave_1408_h4_alloc_unify\b
+src/util/unwind_lock.h         ^wave_1408_h4_alloc_unify\b
+src/kernel32_heap.cpp          ^wave_1408_h4_alloc_unify\b
+src/misc.cpp                   ^wave_1408_h4_alloc_unify\b
+src/shell32_pidl.cpp           ^wave_1408_h4_alloc_unify\b
+src/rpcrt4_ext.cpp             ^wave_1408_h4_alloc_unify\b
+src/mf_attr.h                  ^wave_1408_h4_alloc_unify\b
+src/mfreader.cpp               ^wave_1408_h4_alloc_unify\b
+src/quartz.cpp                 ^wave_1408_h4_alloc_unify\b
+tests/wave_1408_h4_alloc_unify.c ^wave_1408_h4_alloc_unify\b

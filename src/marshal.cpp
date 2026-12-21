@@ -19,6 +19,7 @@
 #include "com_server.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/com_alloc.h"
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -1515,9 +1516,8 @@ struct InprocProxyManager {
             pthread_mutex_unlock(&m->lock);
             if (pServerPrincName) {
                 *pServerPrincName = nullptr;
-                auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
                 size_t bytes = (princ.size() + 1) * sizeof(WCHAR);
-                WCHAR *buf = alloc ? (WCHAR *)alloc(bytes) : nullptr;
+                WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(bytes);
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, princ.c_str(), bytes);
                 *pServerPrincName = buf;

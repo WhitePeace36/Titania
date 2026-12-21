@@ -7,6 +7,7 @@
 #include "nls.h"
 #include "titania.h"
 #include "util/url_pct.h"
+#include "util/com_alloc.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -158,11 +159,9 @@ bool safe_read_a(const char *p, std::string &out, size_t max_chars = 32760)
 
 WCHAR *co_dup_w(const wstr &s)
 {
-    auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
-    if (!alloc) return nullptr;
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = (WCHAR *)alloc(bytes);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (p) memcpy(p, s.c_str(), bytes);
     return p;
 }
@@ -280,12 +279,13 @@ public:
         if (other->GetClassID(&g) != S_OK || !(g == CLSID_ClassMoniker_s32)) return S_FALSE;
         WCHAR *a = nullptr, *b = nullptr;
         if (GetDisplayName(nullptr, nullptr, &a) != S_OK || other->GetDisplayName(nullptr, nullptr, &b) != S_OK) {
-            auto fr = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *);
-            if (fr) { if (a) fr(a); if (b) fr(b); }
+            if (a) tt_CoTaskMemFree(a);
+            if (b) tt_CoTaskMemFree(b);
             return S_FALSE;
         }
         bool eq = (wstr(a) == wstr(b));
-        if (auto fr = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) { fr(a); fr(b); }
+        tt_CoTaskMemFree(a);
+        tt_CoTaskMemFree(b);
         return eq ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *pdwHash) override
@@ -1264,16 +1264,13 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
     wstr cmdline = wstr(W(u"\"")) + app + W(u"\"");
     if (!params.empty()) { cmdline.push_back(u' '); cmdline += params; }
 
-    auto co_free = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *);
     WCHAR *out_app = co_dup_w(app);
     WCHAR *out_cmd = ppszCommandLine ? co_dup_w(cmdline) : nullptr;
     WCHAR *out_par = ppszParameters  ? co_dup_w(params)  : nullptr;
     if (!out_app || (ppszCommandLine && !out_cmd) || (ppszParameters && !out_par)) {
-        if (co_free) {
-            if (out_app) co_free(out_app);
-            if (out_cmd) co_free(out_cmd);
-            if (out_par) co_free(out_par);
-        }
+        if (out_app) tt_CoTaskMemFree(out_app);
+        if (out_cmd) tt_CoTaskMemFree(out_cmd);
+        if (out_par) tt_CoTaskMemFree(out_par);
         return E_OUTOFMEMORY;
     }
     *ppszApplication = out_app;

@@ -16,6 +16,7 @@
 #include "crypt_int.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include <atomic>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -198,9 +199,7 @@ std::atomic<uint64_t> g_tmp_seq{ 1 };
 
 void *alloc_tracked_local(size_t n)
 {
-    typedef void *(WINAPI *lalloc_t)(UINT, size_t);
-    auto fn = (lalloc_t)tt_builtin_lookup("kernel32", "LocalAlloc");
-    void *p = fn ? fn(0x0040 /* LPTR */, n ? n : 1u) : calloc(1, n ? n : 1u);
+    void *p = tt_LocalAlloc(0x0040 /* LPTR */, n ? n : 1u);
     if (!p) return nullptr;
     tt::ScopedLock l(g_sign_lock);
     g_owned_local_ptrs.insert(p);
@@ -220,10 +219,7 @@ void free_tracked_local(void *p)
         }
     }
     if (!owned) return;
-    typedef void *(WINAPI *lfree_t)(void *);
-    auto fn = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
-    if (fn) fn(p);
-    else free(p);
+    tt_LocalFree(p);
 }
 
 /* Safe LE readers/writers */

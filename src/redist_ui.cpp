@@ -20,6 +20,7 @@
  * window asks, TITANIA_REDIST_UI_DIE=1 kills the window (SIGKILL) when an installer starts.
  */
 #include "user.h"
+#include "util/k32_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -561,7 +562,7 @@ int redist_ui_main()
         else if (a == "--failed" && i + 2 < argc) { std::string id = tt::U8(argv[i + 1]).c_str(); failed.push_back({ id, tt::U8(argv[i + 2]).c_str() }); i += 2; }
         else idlist = a;
     }
-    api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "LocalFree")(argv);
+    tt_LocalFree(argv);
     const char *pfx = getenv("TITANIA_PREFIX");
     char self[4096]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
     if (idlist.empty() || !pfx || sl <= 0) { fprintf(stderr, "titania: usage: titania --redist-ui [--for NAME] [--failed ID REASON]... IDS PREFIX\n"); return 2; }

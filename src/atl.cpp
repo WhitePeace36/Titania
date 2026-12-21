@@ -22,6 +22,8 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include "com.h"
 #include "com_server.h"
 #include <algorithm>
@@ -1396,9 +1398,7 @@ static WINAPI HRESULT tt_AtlIPersistPropertyBag_Load(IPropertyBag_ *pPropBag, vo
 {
     (void)pUnk;
     if (!pPropBag || !pMap || !pThis) return E_INVALIDARG;
-    typedef HRESULT (WINAPI *vc_t)(void *);
-    static void *vc_slot;
-    auto vc = (vc_t)tt_cached_builtin(&vc_slot, "oleaut32", "VariantClear");
+    /* direct tt_VariantClear */
     for (ATL_PROPMAP_ENTRY_ *e = pMap; e->pclsidPropPage != nullptr; e++) {
         if (!e->szDesc) continue;
         PROPVARIANT var = {};
@@ -1417,7 +1417,7 @@ static WINAPI HRESULT tt_AtlIPersistPropertyBag_Load(IPropertyBag_ *pPropBag, vo
             }
         }
         if (!transferred && var.vt != VT_EMPTY) {
-            if (vc) vc(&var);
+            tt_VariantClear((VARIANT *)&var);
         }
     }
     return S_OK;
@@ -1656,17 +1656,15 @@ static WINAPI HRESULT tt_AtlModuleLoadTypeLib(ATL_MODULEW_ *pM, const WCHAR *lps
     *ppTypeLib = nullptr;
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
     typedef HRESULT (WINAPI *ltl_t)(const WCHAR *, ITypeLib_ **);
-    typedef WCHAR *(WINAPI *sas_t)(const WCHAR *);
-    static void *gmf_s, *ltl_s, *sas_s;
+    static void *gmf_s, *ltl_s;
     auto gmf = (gmf_t)tt_cached_builtin(&gmf_s, "kernel32", "GetModuleFileNameW");
     auto ltl = (ltl_t)tt_cached_builtin(&ltl_s, "oleaut32", "LoadTypeLib");
-    auto sas = (sas_t)tt_cached_builtin(&sas_s, "oleaut32", "SysAllocString");
     WCHAR path[MAX_PATH + 32] = {};
     if (!gmf || !gmf(pM->m_hInstTypeLib, path, MAX_PATH)) { tt_set_last_error(0); return TYPE_E_CANTLOADLIBRARY_; }
     std::u16string full((const char16_t *)path);
     if (lpszIndex && lpszIndex[0]) full += (const char16_t *)lpszIndex;
     HRESULT hr = ltl ? ltl((const WCHAR *)full.c_str(), ppTypeLib) : TYPE_E_CANTLOADLIBRARY_;
-    if (hr == S_OK && sas) *pbstrPath = sas((const WCHAR *)full.c_str());
+    if (hr == S_OK) *pbstrPath = tt_SysAllocString((const WCHAR *)full.c_str());
     else if (hr == TYPE_E_CANTLOADLIBRARY_) tt_set_last_error(0);
     return hr;
 }
@@ -1679,13 +1677,11 @@ static WINAPI HRESULT tt_AtlModuleRegisterTypeLib(ATL_MODULEW_ *pM, const WCHAR 
     HRESULT hr = tt_AtlModuleLoadTypeLib(pM, lpszIndex, &bstr, &tl);
     if (hr < 0) return hr;
     typedef HRESULT (WINAPI *rtl_t)(ITypeLib_ *, const WCHAR *, const WCHAR *);
-    typedef void (WINAPI *sfs_t)(WCHAR *);
-    static void *rtl_s, *sfs_s;
+    static void *rtl_s;
     auto rtl = (rtl_t)tt_cached_builtin(&rtl_s, "oleaut32", "RegisterTypeLib");
-    auto sfs = (sfs_t)tt_cached_builtin(&sfs_s, "oleaut32", "SysFreeString");
     if (rtl) hr = rtl(tl, bstr, nullptr);
     if (tl) tl->Release();
-    if (bstr && sfs) sfs(bstr);
+    if (bstr) tt_SysFreeString(bstr);
     return hr;
 }
 
@@ -1698,10 +1694,8 @@ static WINAPI HRESULT tt_AtlModuleUnRegisterTypeLib(ATL_MODULEW_ *pM, const WCHA
     HRESULT hr = tt_AtlModuleLoadTypeLib(pM, lpszIndex, &bstr, &tl);
     if (hr < 0) return hr;
     typedef HRESULT (WINAPI *urtl_t)(const GUID *, WORD, WORD, DWORD, int);
-    typedef void (WINAPI *sfs_t)(WCHAR *);
-    static void *urtl_s, *sfs_s;
+    static void *urtl_s;
     auto urtl = (urtl_t)tt_cached_builtin(&urtl_s, "oleaut32", "UnRegisterTypeLib");
-    auto sfs = (sfs_t)tt_cached_builtin(&sfs_s, "oleaut32", "SysFreeString");
     void *raw_attr = nullptr;
     if (tl) {
         hr = tl->GetLibAttr(&raw_attr);
@@ -1712,7 +1706,7 @@ static WINAPI HRESULT tt_AtlModuleUnRegisterTypeLib(ATL_MODULEW_ *pM, const WCHA
         }
         tl->Release();
     }
-    if (bstr && sfs) sfs(bstr);
+    if (bstr) tt_SysFreeString(bstr);
     return hr;
 }
 
@@ -1779,14 +1773,12 @@ static WINAPI HRESULT tt_AtlSetErrorInfo(const GUID *pclsid, const WCHAR *lpszDe
     typedef HRESULT (WINAPI *cei_t)(ICreateErrorInfo_ **);
     typedef HRESULT (WINAPI *sei_t)(ULONG, tt::IUnknown *);
     typedef HRESULT (WINAPI *pfc_t)(const GUID *, WCHAR **);
-    typedef void    (WINAPI *ctmf_t)(void *);
     typedef int     (WINAPI *lsw_t)(HINSTANCE, UINT, WCHAR *, int);
     typedef DWORD   (WINAPI *fmw_t)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
-    static void *cei_s, *sei_s, *pfc_s, *ctmf_s, *lsw_s, *fmw_s;
+    static void *cei_s, *sei_s, *pfc_s, *lsw_s, *fmw_s;
     auto cei  = (cei_t)tt_cached_builtin(&cei_s, "oleaut32", "CreateErrorInfo");
     auto sei  = (sei_t)tt_cached_builtin(&sei_s, "oleaut32", "SetErrorInfo");
     auto pfc  = (pfc_t)tt_cached_builtin(&pfc_s, "ole32", "ProgIDFromCLSID");
-    auto ctmf = (ctmf_t)tt_cached_builtin(&ctmf_s, "ole32", "CoTaskMemFree");
     auto lsw  = (lsw_t)tt_cached_builtin(&lsw_s, "user32", "LoadStringW");
     auto fmw  = (fmw_t)tt_cached_builtin(&fmw_s, "kernel32", "FormatMessageW");
 
@@ -1801,7 +1793,7 @@ static WINAPI HRESULT tt_AtlSetErrorInfo(const GUID *pclsid, const WCHAR *lpszDe
         WCHAR *progid = nullptr;
         if (pfc(pclsid, &progid) == S_OK && progid) {
             pcei->SetSource(progid);
-            if (ctmf) ctmf(progid);
+            tt_CoTaskMemFree(progid);
         }
     }
 

@@ -11,6 +11,7 @@
 #include "oaidl.h"
 #include "nls.h"
 #include "util/filetime.h"
+#include "util/com_alloc.h"
 #include <atomic>
 #include <math.h>
 #include <new>
@@ -334,8 +335,8 @@ static WINAPI SAFEARRAY *tt_SafeArrayCreate(VARTYPE vt, UINT dims, const SAFEARR
 
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
 template <class F> static F ole32(const char *n) { return (F)tt_builtin_lookup("ole32", n); }
-static void *task_alloc(size_t n) { return ole32<void *(WINAPI *)(SIZE_T)>("CoTaskMemAlloc")(n); }
-static void task_free(void *p) { if (p) ole32<void (WINAPI *)(void *)>("CoTaskMemFree")(p); }
+static void *task_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
+static void task_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 /* a VT_RECORD's own copy of src's record (Windows: GetSize, CoTaskMemAlloc, RecordCopy; not RecordCreate) */
 static HRESULT record_copy(const VARIANT *src, VARIANT *out)
 {

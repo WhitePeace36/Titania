@@ -6,6 +6,7 @@
 #include "mf.h"
 #include "mf_attr.h"
 #include "mf_d3d.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <vector>
 
@@ -1117,18 +1118,8 @@ static GUID am_subtype_of_mf(const GUID &g)
     return g;
 }
 
-static void *am_co_alloc(size_t n)
-{
-    typedef void *(WINAPI *alloc_t)(SIZE_T);
-    static const alloc_t fn = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    return fn ? fn(n) : nullptr;
-}
-static void am_co_free(void *p)
-{
-    typedef void (WINAPI *free_t)(void *);
-    static const free_t fn = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
-    if (fn && p) fn(p);
-}
+static void *am_co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
+static void am_co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 
 static void fill_vih_common(RECT_ *src, RECT_ *dst, DWORD *bitrate, DWORD *err_rate, LONGLONG *avg_time,
                             BITMAPINFOHEADER_ *bmi, const GUID &sub, IMFMediaType_ *t)
@@ -3139,11 +3130,7 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
         ts = p_->frame_ts_;
         copy = p_->frame_rgb32_;
     }
-    typedef void *(WINAPI *alloc_t)(SIZE_T);
-    static void *alloc_slot;
-    auto pAlloc = (alloc_t)tt_cached_builtin(&alloc_slot, "ole32", "CoTaskMemAlloc");
-    if (!pAlloc) return E_FAIL;
-    BYTE *mem = (BYTE *)pAlloc(copy.size());
+    BYTE *mem = (BYTE *)tt_CoTaskMemAlloc(copy.size());
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, copy.data(), copy.size());
     memset(bih, 0, sizeof *bih);

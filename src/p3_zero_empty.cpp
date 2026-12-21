@@ -19,6 +19,7 @@
 #include "util/str_conv.h"
 #include "com.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include "util/file_url.h"
 #include <openssl/evp.h>
 #include <pthread.h>
@@ -2824,8 +2825,7 @@ static WINAPI HRESULT tt_ConvertObjDescriptor(const OLE_OBJECTDESCRIPTOR_ *pSrc,
     ULONG cb = pSrc->cbSize;
     if (cb < sizeof(OLE_OBJECTDESCRIPTOR_) || cb > 1024u * 1024u || !tt_mem_readable(pSrc, cb))
         return E_INVALIDARG_;
-    auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    void *dst = alloc ? alloc(cb) : malloc(cb);
+    void *dst = tt_CoTaskMemAlloc(cb);
     if (!dst) return E_OUTOFMEMORY_;
     memcpy(dst, pSrc, cb);
     *ppDst = (OLE_OBJECTDESCRIPTOR_ *)dst;
@@ -3410,8 +3410,7 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (!ok) return E_FAIL_;
-        auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-        char *p = (char *)(alloc ? alloc(found.size() + 1) : malloc(found.size() + 1));
+        char *p = (char *)tt_CoTaskMemAlloc(found.size() + 1);
         if (!p) return E_OUTOFMEMORY_;
         memcpy(p, found.c_str(), found.size() + 1);
         *id = p;

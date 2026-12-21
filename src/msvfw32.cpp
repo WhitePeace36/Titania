@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "util/dib.h"
 #include "util/str_conv.h"
+#include "util/k32_alloc.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -2835,12 +2836,6 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
     if (!in_hdr_sz) return nullptr;
     if (!lpBits) lpBits = (uint8_t *)lpbiIn + in_hdr_sz;
 
-    auto g_alloc = lookup_api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-    auto g_lock = lookup_api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    auto g_unlock = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-    if (!g_alloc || !g_lock || !g_unlock || !g_free) return nullptr;
-
     bool opened_here = false;
     if (!hic) {
         hic = tt_ICLocate(ICTYPE_VIDEO_, 0, &lpbiIn->bmiHeader, lpbiOut ? &lpbiOut->bmiHeader : nullptr, ICMODE_DECOMPRESS_);
@@ -2881,14 +2876,14 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
         return nullptr;
     }
 
-    HANDLE hmem = g_alloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, (SIZE_T)total_sz);
+    HANDLE hmem = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, (SIZE_T)total_sz);
     if (!hmem) {
         if (opened_here) tt_ICClose(hic);
         return nullptr;
     }
-    uint8_t *dst = (uint8_t *)g_lock(hmem);
+    uint8_t *dst = (uint8_t *)tt_GlobalLock(hmem);
     if (!dst) {
-        g_free(hmem);
+        tt_GlobalFree(hmem);
         if (opened_here) tt_ICClose(hic);
         return nullptr;
     }
@@ -2900,10 +2895,10 @@ static WINAPI HANDLE tt_ICImageDecompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ 
     DWORD dr = (br == ICERR_OK_) ? tt_ICDecompress(hic, 0, &lpbiIn->bmiHeader, lpBits, dst_bi, dst_bits) : (DWORD)br;
     if (br == ICERR_OK_) tt_ICSendMessage(hic, ICM_DECOMPRESS_END_, 0, 0);
 
-    g_unlock(hmem);
+    tt_GlobalUnlock(hmem);
     if (opened_here) tt_ICClose(hic);
     if (dr != ICERR_OK_) {
-        g_free(hmem);
+        tt_GlobalFree(hmem);
         return nullptr;
     }
     return hmem;
@@ -2917,12 +2912,6 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
     size_t in_hdr_sz = dib_header_bytes(&lpbiIn->bmiHeader);
     if (!in_hdr_sz) return nullptr;
     if (!lpBits) lpBits = (uint8_t *)lpbiIn + in_hdr_sz;
-
-    auto g_alloc = lookup_api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-    auto g_lock = lookup_api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    auto g_unlock = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-    if (!g_alloc || !g_lock || !g_unlock || !g_free) return nullptr;
 
     std::vector<uint8_t> out_hdr_buf;
     if (lpbiOut) {
@@ -2946,10 +2935,10 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
     uint64_t total_sz = (uint64_t)out_hdr_sz + (uint64_t)max_sz;
     if (total_sz > MAX_DIB_BYTES + 65536ull) return nullptr;
 
-    HANDLE hmem = g_alloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, (SIZE_T)total_sz);
+    HANDLE hmem = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, (SIZE_T)total_sz);
     if (!hmem) return nullptr;
-    uint8_t *dst = (uint8_t *)g_lock(hmem);
-    if (!dst) { g_free(hmem); return nullptr; }
+    uint8_t *dst = (uint8_t *)tt_GlobalLock(hmem);
+    if (!dst) { tt_GlobalFree(hmem); return nullptr; }
     memcpy(dst, out_hdr_buf.data(), out_hdr_sz);
     auto *dst_bi = (BITMAPINFOHEADER_ *)dst;
     void *dst_bits = dst + out_hdr_sz;
@@ -2966,9 +2955,9 @@ static WINAPI HANDLE tt_ICImageCompress(HANDLE hic, UINT uiFlags, BITMAPINFO_ *l
     if (br == ICERR_OK_) tt_ICSendMessage(hic, ICM_COMPRESS_END_, 0, 0);
 
     DWORD final_sz = dst_bi->biSizeImage;
-    g_unlock(hmem);
+    tt_GlobalUnlock(hmem);
     if (cr != ICERR_OK_) {
-        g_free(hmem);
+        tt_GlobalFree(hmem);
         return nullptr;
     }
     if (plSize) *plSize = (LONG)final_sz;
@@ -2995,11 +2984,7 @@ static WINAPI BOOL tt_ICSeqCompressFrameStart(COMPVARS_ *pc, BITMAPINFO_ *lpbiIn
         tt_ICSeqCompressFrameEnd(pc);
     }
 
-    auto g_alloc = lookup_api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-    auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-    if (!g_alloc || !g_free) return FALSE;
-
-    auto *bi_in = (BITMAPINFO_ *)g_alloc(GPTR_, in_hdr_sz);
+    auto *bi_in = (BITMAPINFO_ *)tt_GlobalAlloc(GPTR_, in_hdr_sz);
     if (!bi_in) return FALSE;
     memcpy(bi_in, lpbiIn, in_hdr_sz);
 
@@ -3007,35 +2992,35 @@ static WINAPI BOOL tt_ICSeqCompressFrameStart(COMPVARS_ *pc, BITMAPINFO_ *lpbiIn
     bool alloc_out = false;
     if (!bi_out) {
         LRESULT sz = tt_ICSendMessage(pc->hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)&bi_in->bmiHeader, 0);
-        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) { g_free(bi_in); return FALSE; }
-        bi_out = (BITMAPINFO_ *)g_alloc(GPTR_, (SIZE_T)sz);
-        if (!bi_out) { g_free(bi_in); return FALSE; }
+        if (sz < (LRESULT)sizeof(BITMAPINFOHEADER_) || sz > 65536) { tt_GlobalFree(bi_in); return FALSE; }
+        bi_out = (BITMAPINFO_ *)tt_GlobalAlloc(GPTR_, (SIZE_T)sz);
+        if (!bi_out) { tt_GlobalFree(bi_in); return FALSE; }
         alloc_out = true;
         if (tt_ICSendMessage(pc->hic, ICM_COMPRESS_GET_FORMAT_, (DWORD_PTR)&bi_in->bmiHeader, (DWORD_PTR)&bi_out->bmiHeader) != ICERR_OK_) {
-            g_free(bi_out);
-            g_free(bi_in);
+            tt_GlobalFree(bi_out);
+            tt_GlobalFree(bi_in);
             return FALSE;
         }
     }
 
     LRESULT max_sz = tt_ICSendMessage(pc->hic, ICM_COMPRESS_GET_SIZE_, (DWORD_PTR)&bi_in->bmiHeader, (DWORD_PTR)&bi_out->bmiHeader);
     if (max_sz <= 0 || (uint64_t)max_sz > MAX_DIB_BYTES) {
-        if (alloc_out) g_free(bi_out);
-        g_free(bi_in);
+        if (alloc_out) tt_GlobalFree(bi_out);
+        tt_GlobalFree(bi_in);
         return FALSE;
     }
 
-    void *bits_out = (void *)g_alloc(GPTR_, (SIZE_T)max_sz);
+    void *bits_out = (void *)tt_GlobalAlloc(GPTR_, (SIZE_T)max_sz);
     if (!bits_out) {
-        if (alloc_out) g_free(bi_out);
-        g_free(bi_in);
+        if (alloc_out) tt_GlobalFree(bi_out);
+        tt_GlobalFree(bi_in);
         return FALSE;
     }
 
     if (tt_ICSendMessage(pc->hic, ICM_COMPRESS_BEGIN_, (DWORD_PTR)&bi_in->bmiHeader, (DWORD_PTR)&bi_out->bmiHeader) != ICERR_OK_) {
-        g_free(bits_out);
-        if (alloc_out) g_free(bi_out);
-        g_free(bi_in);
+        tt_GlobalFree(bits_out);
+        if (alloc_out) tt_GlobalFree(bi_out);
+        tt_GlobalFree(bi_in);
         return FALSE;
     }
 
@@ -3076,12 +3061,9 @@ static WINAPI void tt_ICSeqCompressFrameEnd(COMPVARS_ *pc)
 {
     if (!pc) return;
     if (pc->hic && (pc->lpbiIn || pc->lpBitsOut)) tt_ICSendMessage(pc->hic, ICM_COMPRESS_END_, 0, 0);
-    auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-    if (g_free) {
-        if (pc->lpbiIn) { g_free(pc->lpbiIn); pc->lpbiIn = nullptr; }
-        if (pc->lpBitsOut) { g_free(pc->lpBitsOut); pc->lpBitsOut = nullptr; }
-        if (pc->lpBitsPrev) { g_free(pc->lpBitsPrev); pc->lpBitsPrev = nullptr; }
-    }
+    if (pc->lpbiIn) { tt_GlobalFree(pc->lpbiIn); pc->lpbiIn = nullptr; }
+    if (pc->lpBitsOut) { tt_GlobalFree(pc->lpBitsOut); pc->lpBitsOut = nullptr; }
+    if (pc->lpBitsPrev) { tt_GlobalFree(pc->lpBitsPrev); pc->lpBitsPrev = nullptr; }
 }
 
 static WINAPI void tt_ICCompressorFree(COMPVARS_ *pc)
@@ -3089,11 +3071,8 @@ static WINAPI void tt_ICCompressorFree(COMPVARS_ *pc)
     if (!pc) return;
     tt_ICSeqCompressFrameEnd(pc);
     if (pc->hic) { tt_ICClose(pc->hic); pc->hic = nullptr; }
-    auto g_free = lookup_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-    if (g_free) {
-        if (pc->lpbiOut) { g_free(pc->lpbiOut); pc->lpbiOut = nullptr; }
-        if (pc->lpState) { g_free(pc->lpState); pc->lpState = nullptr; pc->cbState = 0; }
-    }
+    if (pc->lpbiOut) { tt_GlobalFree(pc->lpbiOut); pc->lpbiOut = nullptr; }
+    if (pc->lpState) { tt_GlobalFree(pc->lpState); pc->lpState = nullptr; pc->cbState = 0; }
     pc->dwFlags &= ~ICMF_COMPVARS_VALID_;
 }
 

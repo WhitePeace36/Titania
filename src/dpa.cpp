@@ -7,6 +7,7 @@
  * Memory comes from LocalAlloc, as comctl32's own heap functions do on Windows.
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 #include "merge_sort.h"
 #include <algorithm>
@@ -15,31 +16,10 @@
 
 namespace {
 
-void *mem_alloc(size_t n)
-{
-    typedef void *(WINAPI *la_t)(UINT, SIZE_T);
-    static void *la_slot_; la_t const la = (la_t)tt_cached_builtin(&la_slot_, "kernel32", "LocalAlloc");
-    return la(0x40 /* LMEM_ZEROINIT */, n);
-}
-void *mem_realloc(void *p, size_t n)
-{
-    typedef void *(WINAPI *lr_t)(void *, SIZE_T, UINT);
-    if (!p) return mem_alloc(n);
-    static void *lr_slot_; lr_t const lr = (lr_t)tt_cached_builtin(&lr_slot_, "kernel32", "LocalReAlloc");
-    return lr(p, n, 0x40 | 0x2 /* LMEM_ZEROINIT | LMEM_MOVEABLE */);
-}
-void mem_free(void *p)
-{
-    typedef void *(WINAPI *lf_t)(void *);
-    static void *lf_slot_; lf_t const lf = (lf_t)tt_cached_builtin(&lf_slot_, "kernel32", "LocalFree");
-    if (p) lf(p);
-}
-size_t mem_size(void *p)
-{
-    typedef SIZE_T (WINAPI *ls_t)(void *);
-    static void *ls_slot_; ls_t const ls = (ls_t)tt_cached_builtin(&ls_slot_, "kernel32", "LocalSize");
-    return p ? ls(p) : 0;
-}
+void *mem_alloc(size_t n) { return tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, n); }
+void *mem_realloc(void *p, size_t n) { return p ? tt_LocalReAlloc(p, n, 0x40 | 0x2 /* LMEM_ZEROINIT | LMEM_MOVEABLE */) : mem_alloc(n); }
+void mem_free(void *p) { if (p) tt_LocalFree(p); }
+size_t mem_size(void *p) { return p ? tt_LocalSize(p) : 0; }
 
 void *heap_default(void)
 {

@@ -12,6 +12,7 @@
  */
 #include "msi.h"
 #include "util/pe_view.h"
+#include "util/oleaut_decl.h"
 #include "cab.h"
 #include "com_server.h"
 #include "oaidl.h"
@@ -3553,8 +3554,7 @@ struct MsiScriptSession : IDispatch {
         auto vc = api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
         if (vc && vc(&tmp, &v, 0, VT_BSTR) >= 0) {
             out = tmp.bstrVal ? wz(tmp.bstrVal) : ustr();
-            auto sf = api<void (WINAPI *)(BSTR)>("oleaut32", "SysFreeString");
-            if (sf && tmp.bstrVal) sf(tmp.bstrVal);
+            if (tmp.bstrVal) tt_SysFreeString(tmp.bstrVal);
             return true;
         }
         return false;
@@ -3571,7 +3571,6 @@ struct MsiScriptSession : IDispatch {
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
         if (!p) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
-        auto sa = api<BSTR (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
         constexpr HRESULT E_BADPARAM = (HRESULT)0x8002000Eu;
         constexpr HRESULT E_EXC = (HRESULT)0x80020009u;
         bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
@@ -3588,7 +3587,7 @@ struct MsiScriptSession : IDispatch {
             if (!is_put && argc >= 1) {
                 ustr k;
                 if (!var_to_ustr(dp->rgvarg[0], k)) return DISP_E_TYPEMISMATCH;
-                if (res && sa) { res->vt = VT_BSTR; res->bstrVal = sa(wc(p->prop(k))); }
+                if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(wc(p->prop(k))); }
                 return S_OK;
             }
             return E_BADPARAM;
@@ -3641,7 +3640,7 @@ struct MsiScriptSession : IDispatch {
             if (!is_put && argc >= 1) {
                 ustr k;
                 if (!var_to_ustr(dp->rgvarg[0], k)) return DISP_E_TYPEMISMATCH;
-                if (res && sa) { res->vt = VT_BSTR; res->bstrVal = sa(wc(p->target_path(k))); }
+                if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(wc(p->target_path(k))); }
                 return S_OK;
             }
             return E_BADPARAM;
@@ -3757,11 +3756,9 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
         if (hr >= 0) hr = asp->InitNew();
         if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"Session", 0x02 /* SCRIPTITEM_ISVISIBLE */);
         auto free_excep = [](EXCEPINFO &ei) {
-            auto sf = api<void (WINAPI *)(BSTR)>("oleaut32", "SysFreeString");
-            if (!sf) return;
-            if (ei.bstrSource) sf(ei.bstrSource);
-            if (ei.bstrDescription) sf(ei.bstrDescription);
-            if (ei.bstrHelpFile) sf(ei.bstrHelpFile);
+            if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+            if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+            if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
         };
         if (hr >= 0) {
             EXCEPINFO ei = {};
@@ -3791,8 +3788,7 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                                 else if (rv == 4) ret = E_INSTALL_SUSPEND;
                                 else ret = E_INSTALL_FAILURE;
                             }
-                            auto vc = api<HRESULT (WINAPI *)(VARIANT *)>("oleaut32", "VariantClear");
-                            if (vc) vc(&vr);
+                            tt_VariantClear(&vr);
                         }
                     } else ret = E_INSTALL_FAILURE;
                     disp->Release();

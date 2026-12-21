@@ -13,6 +13,8 @@
 #include "istream.h"
 #include "ndr.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <unordered_set>
 #include <vector>
@@ -257,9 +259,7 @@ extern "C" WINAPI void tt_WdtpInterfacePointer_UserFree(tt::IUnknown *unk) { if 
 
 /* ================================================================== BSTR */
 
-typedef BSTR (WINAPI *bstr_bytelen_t)(const char *, UINT);
-typedef UINT (WINAPI *bytelen_t)(BSTR);
-static UINT bstr_bytes(BSTR b) { return b ? api<bytelen_t>("oleaut32", "SysStringByteLen")(b) : 0; }
+static UINT bstr_bytes(BSTR b) { return b ? tt_SysStringByteLen(b) : 0; }
 
 static ULONG bstr_size_e(ULONG *flags, ULONG start, BSTR *s, DWORD *err)
 {
@@ -317,7 +317,7 @@ static void bstr_unmarshal_w(Wire &w, BSTR *s)
         tt_SysFreeString(*s);
         *s = nullptr;
     } else {
-        BSTR nb = api<bstr_bytelen_t>("oleaut32", "SysAllocStringByteLen")((const char *)w.p, bytes);
+        BSTR nb = tt_SysAllocStringByteLen((const char *)w.p, bytes);
         if (!nb) { w.fail(RPC_X_NO_MEMORY); return; }
         tt_SysFreeString(*s);
         *s = nb;
@@ -1187,11 +1187,6 @@ extern "C" WINAPI void tt_CLIPFORMAT_UserFree(ULONG *flags, WORD *cf)
 }
 
 /* ---- HGLOBAL: the handle in-process, the contents otherwise ---- */
-typedef SIZE_T (WINAPI *gsize_t)(HANDLE);
-typedef void *(WINAPI *glock_t)(HANDLE);
-typedef BOOL (WINAPI *gunlock_t)(HANDLE);
-typedef HANDLE (WINAPI *galloc_t)(UINT, SIZE_T);
-typedef HANDLE (WINAPI *gfree_t)(HANDLE);
 extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
     if (!h) return start;
@@ -1204,7 +1199,7 @@ extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h
         size = add_len_checked(size, sizeof(HANDLE), &err);
     } else {
         size = add_len_checked(size, 4 + sizeof(HANDLE), &err);   /* Win11 reserves +4 (x86) / +8 (x64) extra unused bytes */
-        if (!err && *h) size = add_len_checked(size, 12ull + (uint64_t)api<gsize_t>("kernel32", "GlobalSize")(*h), &err);
+        if (!err && *h) size = add_len_checked(size, 12ull + (uint64_t)tt_GlobalSize(*h), &err);
     }
     if (err) raise(err);
     return size;
@@ -1233,15 +1228,15 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned c
     }
     if (!ww.put<DWORD>(WDT_REMOTE_CALL) || !ww.put<DWORD>(rid)) { raise(ww.err); return ww.p; }
     if (!*h) return ww.p;
-    SIZE_T sz = api<gsize_t>("kernel32", "GlobalSize")(*h);
+    SIZE_T sz = tt_GlobalSize(*h);
     if (sz > 0xFFFFFFFFu) { raise(RPC_S_INVALID_BOUND); return ww.p; }
     DWORD n = (DWORD)sz;
     if (!ww.put<DWORD>(n) || !ww.put<DWORD>(rid) || !ww.put<DWORD>(n) || !ww.need(n)) { raise(ww.err); return ww.p; }
     if (n) {
-        void *mem = api<glock_t>("kernel32", "GlobalLock")(*h);
+        void *mem = tt_GlobalLock(*h);
         if (!mem) { raise(RPC_X_BAD_STUB_DATA); return ww.p; }
         memcpy(ww.p, mem, n);
-        api<gunlock_t>("kernel32", "GlobalUnlock")(*h);
+        tt_GlobalUnlock(*h);
         ww.p += n;
     }
     return ww.p;
@@ -1264,7 +1259,7 @@ static void hglobal_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     DWORD handle = 0;
     if (!w.get(handle)) return;
     if (!handle) {
-        if (*h) api<gfree_t>("kernel32", "GlobalFree")(*h);
+        if (*h) tt_GlobalFree(*h);
         *h = nullptr;
         return;
     }
@@ -1273,15 +1268,15 @@ static void hglobal_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     if (handle2 != handle || n2 != n) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.end && n > MAX_UNMARSHAL_ALLOC) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.need(n)) return;
-    HANDLE nh = api<galloc_t>("kernel32", "GlobalAlloc")(0x2 /* GMEM_MOVEABLE */, n);
+    HANDLE nh = tt_GlobalAlloc(0x2 /* GMEM_MOVEABLE */, n);
     if (!nh) { w.fail(RPC_X_NO_MEMORY); return; }
     if (n) {
-        void *mem = api<glock_t>("kernel32", "GlobalLock")(nh);
-        if (!mem) { api<gfree_t>("kernel32", "GlobalFree")(nh); w.fail(RPC_X_NO_MEMORY); return; }
+        void *mem = tt_GlobalLock(nh);
+        if (!mem) { tt_GlobalFree(nh); w.fail(RPC_X_NO_MEMORY); return; }
         memcpy(mem, w.p, n);
-        api<gunlock_t>("kernel32", "GlobalUnlock")(nh);
+        tt_GlobalUnlock(nh);
     }
-    if (*h) api<gfree_t>("kernel32", "GlobalFree")(*h);
+    if (*h) tt_GlobalFree(*h);
     *h = nh;
     w.p += n;
 }
@@ -1300,7 +1295,7 @@ extern "C" WINAPI void tt_HGLOBAL_UserFree(ULONG *flags, HANDLE *h)
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
-        api<gfree_t>("kernel32", "GlobalFree")(*h);   /* only remote data made a copy */
+        tt_GlobalFree(*h);   /* only remote data made a copy */
         *h = nullptr;
     }
 }

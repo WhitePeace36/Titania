@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/guid.h"
+#include "util/k32_alloc.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include "display.h"
@@ -3714,10 +3715,8 @@ static WINAPI void *tt_GetAdapterOrderMap(void)
 {
     std::vector<ifc> list, all = interfaces();
     for (const ifc &i : all) if (i.iftype != 24) list.push_back(i);
-    static void *(WINAPI *lalloc)(UINT, SIZE_T) = (void *(WINAPI *)(UINT, SIZE_T))tt_builtin_lookup("kernel32", "LocalAlloc");
-    if (!lalloc) return nullptr;
     size_t slots = list.empty() ? 1 : list.size();
-    ULONG *map = (ULONG *)lalloc(0x0040 /* LMEM_FIXED | LMEM_ZEROINIT */, (1 + slots) * sizeof(ULONG));
+    ULONG *map = (ULONG *)tt_LocalAlloc(0x0040 /* LMEM_FIXED | LMEM_ZEROINIT */, (1 + slots) * sizeof(ULONG));
     if (!map) return nullptr;
     map[0] = (ULONG)list.size();
     for (size_t k = 0; k < list.size(); k++) map[1 + k] = list[k].index;

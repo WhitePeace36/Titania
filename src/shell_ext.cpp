@@ -13,6 +13,9 @@
 #include "shell32_ns.h"
 #include "lnk.h"
 #include "fingerprint.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -371,7 +374,7 @@ static std::vector<std::u16string> split_command(const std::u16string &cmd)
     int n = 0;
     WCHAR **av = ((c2a_t)tt_builtin_lookup("shell32", "CommandLineToArgvW"))((LPCWSTR)cmd.c_str(), &n);
     for (int k = 0; av && k < n; k++) r.push_back((const char16_t *)av[k]);
-    if (av) k32<void *(WINAPI *)(void *)>("LocalFree")(av);
+    if (av) tt_LocalFree(av);
     return r;
 }
 /* the builtin hostopen.exe, by its full path (review F9: a program's own hostopen.exe elsewhere was
@@ -871,11 +874,10 @@ static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR 
 static UINT drop_files(HANDLE drop, UINT want, std::u16string *file, POINT *pt, BOOL *nc)
 {
     UINT k = 0;
-    typedef void *(WINAPI *gl_t)(HANDLE); typedef BOOL (WINAPI *gu_t)(HANDLE); typedef SIZE_T (WINAPI *gs_t)(HANDLE);
-    const BYTE *p = drop ? (const BYTE *)k32<gl_t>("GlobalLock")(drop) : nullptr;
+    const BYTE *p = drop ? (const BYTE *)tt_GlobalLock(drop) : nullptr;
     if (!p) return 0;
-    SIZE_T size = k32<gs_t>("GlobalSize")(drop);
-    if (size < 20) { k32<gu_t>("GlobalUnlock")(drop); return 0; }
+    SIZE_T size = tt_GlobalSize(drop);
+    if (size < 20) { tt_GlobalUnlock(drop); return 0; }
     DWORD off; LONG x, y; BOOL fnc, wide;
     memcpy(&off, p, 4); memcpy(&x, p + 4, 4); memcpy(&y, p + 8, 4); memcpy(&fnc, p + 12, 4); memcpy(&wide, p + 16, 4);
     if (pt) { pt->x = x; pt->y = y; }
@@ -900,7 +902,7 @@ static UINT drop_files(HANDLE drop, UINT want, std::u16string *file, POINT *pt, 
             if (hit) { k++; break; }
         }
     }
-    k32<gu_t>("GlobalUnlock")(drop);
+    tt_GlobalUnlock(drop);
     return k;
 }
 /* DragQueryFile: 0xFFFFFFFF counts the files; no buffer gives the length of file i, else it is copied */
@@ -947,7 +949,7 @@ static WINAPI void tt_DragAcceptFiles(HWND h, BOOL accept)
     LONG_PTR ex = gwl(h, -20 /* GWL_EXSTYLE */);
     swl(h, -20, accept ? (ex | 0x10) : (ex & ~(LONG_PTR)0x10));
 }
-static WINAPI void tt_DragFinish(HANDLE drop) { if (drop) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(drop); }
+static WINAPI void tt_DragFinish(HANDLE drop) { if (drop) tt_GlobalFree(drop); }
 /* SHAppBarMessage: primary monitor taskbar geometry and appbar registration */
 struct APPBARDATA_ {
     DWORD cbSize;
@@ -1206,9 +1208,7 @@ static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
     void *pidl = tt_pidl_from_path(use);
     if (!pidl) return {};
     std::vector<uint8_t> out = tt_shell::pidl_copy(pidl);
-    typedef void (WINAPI *free_t)(void *);
-    static void *free_slot_;
-    if (auto fr = (free_t)tt_cached_builtin(&free_slot_, "ole32", "CoTaskMemFree")) fr(pidl);
+    tt_CoTaskMemFree(pidl);
     return out;
 }
 static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item, bool *valid_out)
@@ -1660,7 +1660,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
 
 static WINAPI HRESULT tt_SHQueryUserNotificationState(int *state) { if (!state) return E_INVALIDARG_; *state = 5; /* QUNS_ACCEPTS_NOTIFICATIONS */ return 0; }
 /* item ID lists for file system paths: comdlg.cpp */
-static WINAPI void tt_ILFree(void *pidl) { if (pidl) if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(pidl); }
+static WINAPI void tt_ILFree(void *pidl) { if (pidl) tt_CoTaskMemFree(pidl); }
 #define SHELL_NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { return E_NOTIMPL_; }
 extern HRESULT tt_shell32_get_desktop_folder(void **out);   /* shell32_pidl.cpp */
 static WINAPI HRESULT tt_SHGetDesktopFolder(void **out) { return tt_shell32_get_desktop_folder(out); }
@@ -1834,9 +1834,9 @@ struct TaskMalloc final : IMalloc_ {
     }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object */
     ULONG WINAPI Release() override { return 1; }
-    void *WINAPI Alloc(SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T); return fn ? fn(n) : nullptr; }
-    void *WINAPI Realloc(void *p, SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemRealloc, void *, void *, SIZE_T); return fn ? fn(p, n) : nullptr; }
-    void WINAPI Free(void *p) override { if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(p); }
+    void *WINAPI Alloc(SIZE_T n) override { return tt_CoTaskMemAlloc(n); }
+    void *WINAPI Realloc(void *p, SIZE_T n) override { return tt_CoTaskMemRealloc(p, n); }
+    void WINAPI Free(void *p) override { tt_CoTaskMemFree(p); }
     SIZE_T WINAPI GetSize(void *p) override { return p ? tt_heap_size(p) : (SIZE_T)-1; }
     int WINAPI DidAlloc(void *p) override { return p ? (tt_heap_size(p) != (SIZE_T)-1 ? 1 : 0) : -1; }
     void WINAPI HeapMinimize() override {}
@@ -1854,19 +1854,19 @@ static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
     if (!m) return;
     if (m->pUnkForRelease) m->pUnkForRelease->Release();
     else switch (m->tymed) {
-    case 1: if (m->ptr) k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(m->ptr); break;                 /* TYMED_HGLOBAL */
-    case 2: if (m->ptr) { k32<BOOL (WINAPI *)(LPCWSTR)>("DeleteFileW")((LPCWSTR)m->ptr); if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(m->ptr); } break;   /* TYMED_FILE: CoTaskMem name (IMallocSpy) */
+    case 1: if (m->ptr) tt_GlobalFree(m->ptr); break;                 /* TYMED_HGLOBAL */
+    case 2: if (m->ptr) { k32<BOOL (WINAPI *)(LPCWSTR)>("DeleteFileW")((LPCWSTR)m->ptr); tt_CoTaskMemFree(m->ptr); } break;   /* TYMED_FILE: CoTaskMem name (IMallocSpy) */
     case 4: case 8: if (m->ptr) ((tt::IUnknown *)m->ptr)->Release(); break;                         /* ISTREAM, ISTORAGE */
     case 16: if (m->ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteObject"))(m->ptr); break;   /* TYMED_GDI */
     case 32: if (m->ptr) {                                                                          /* TYMED_MFPICT: DeleteMetaFile(hMF), GlobalFree */
         struct MFP { LONG mm, xExt, yExt; HANDLE hMF; };
-        if (k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(m->ptr) >= sizeof(MFP))
-            if (auto *mp = (MFP *)k32<void *(WINAPI *)(HANDLE)>("GlobalLock")(m->ptr)) {
+        if (tt_GlobalSize(m->ptr) >= sizeof(MFP))
+            if (auto *mp = (MFP *)tt_GlobalLock(m->ptr)) {
                 HANDLE hm = mp->hMF;
-                k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock")(m->ptr);
+                tt_GlobalUnlock(m->ptr);
                 if (hm) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteMetaFile"))(hm);
             }
-        k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree")(m->ptr);
+        tt_GlobalFree(m->ptr);
     } break;
     case 64: if (m->ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteEnhMetaFile"))(m->ptr); break;   /* TYMED_ENHMF */
     }
@@ -1895,16 +1895,11 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
         return lp.count ? ((HANDLE (WINAPI *)(const void *))gdi("CreatePalette"))(&lp) : nullptr;
     }
     }
-    auto size = k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize");
-    auto alloc = k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc");
-    auto lock = k32<void *(WINAPI *)(HANDLE)>("GlobalLock");
-    auto unlock = k32<BOOL (WINAPI *)(HANDLE)>("GlobalUnlock");
-    auto gfree = k32<HANDLE (WINAPI *)(HANDLE)>("GlobalFree");
-    SIZE_T n = size(src);
+    SIZE_T n = tt_GlobalSize(src);
     if (!n) return nullptr;   /* not global memory, or discarded */
-    HANDLE dst = alloc(flags, n);
+    HANDLE dst = tt_GlobalAlloc(flags, n);
     if (!dst) return nullptr;
-    void *s = lock(src), *d = lock(dst);
+    void *s = tt_GlobalLock(src), *d = tt_GlobalLock(dst);
     bool ok = s && d;
     if (ok) memcpy(d, s, n);
     if (ok && fmt == 3 /* CF_METAFILEPICT */) {
@@ -1917,16 +1912,16 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
             ok = m->mf != nullptr;
         }
     }
-    if (s) unlock(src);
-    if (d) unlock(dst);
-    if (!ok) { gfree(dst); return nullptr; }
+    if (s) tt_GlobalUnlock(src);
+    if (d) tt_GlobalUnlock(dst);
+    if (!ok) { tt_GlobalFree(dst); return nullptr; }
     return dst;
 }
 /* PROPVARIANT: 8 bytes of header, two pointers of value (24 bytes on x64, 16 on x86: copying 24
  * there overwrote the next 8 bytes of the caller's memory) */
 typedef struct { WORD vt, r1, r2, r3; union { struct { void *p; ULONG_PTR n; }; uint8_t raw[2 * sizeof(void *)]; }; } PROPVARIANT_;
 static_assert(sizeof(PROPVARIANT_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
-static void *co_alloc(size_t n) { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T); return fn ? fn(n) : nullptr; }
+static void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
 {
     if (!g || !out) return E_INVALIDARG_;
@@ -4501,21 +4496,9 @@ void acc_parse_accel(const WCHAR *src, int len, std::vector<WCHAR> *stripped, WC
     }
 }
 
-WCHAR *acc_alloc_bstr(const WCHAR *s, UINT len)
-{
-    typedef WCHAR *(WINAPI *fn_t)(const WCHAR *, UINT);
-    static void *slot_;
-    auto fn = (fn_t)tt_cached_builtin(&slot_, "oleaut32", "SysAllocStringLen");
-    return fn ? fn(s, len) : nullptr;
-}
+WCHAR *acc_alloc_bstr(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
 
-void acc_var_clear(AccVar_ *v)
-{
-    typedef HRESULT (WINAPI *fn_t)(void *);
-    static void *slot_;
-    auto fn = (fn_t)tt_cached_builtin(&slot_, "oleaut32", "VariantClear");
-    if (fn && v) fn(v);
-}
+void acc_var_clear(AccVar_ *v) { if (v) tt_VariantClear((VARIANT *)v); }
 
 class StdAccessible;
 struct AccOleWindowTearOff final : IOleWindow_acc {

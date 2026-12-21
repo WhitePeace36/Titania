@@ -16,6 +16,8 @@
 #include "sxs_com.h"
 #include "user.h"
 #include "util/guid.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 #include <vector>
 #include <string>
@@ -163,7 +165,7 @@ const GUID CLSID_NULL_ = {};
 WCHAR *co_strdup(const WCHAR *s)
 {
     size_t n = (tt_wcslen(s) + 1) * sizeof(WCHAR);
-    WCHAR *r = (WCHAR *)api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(n);
+    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(n);
     if (r) memcpy(r, s, n);
     return r;
 }
@@ -477,7 +479,7 @@ static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHA
     FN("ole32", ProgIDFromCLSID, HRESULT (WINAPI *)(const GUID *, WCHAR **));
     if (!tt_guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
         progid = (const char16_t *)pid;
-        api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(pid);
+        tt_CoTaskMemFree(pid);
     }
     std::vector<uint8_t> b;
     put32(b, 0xFFFE0001); put32(b, 0x00000A03); put32(b, 0xFFFFFFFF);
@@ -776,10 +778,10 @@ struct ole_menu { HANDLE combined; LONG widths[6]; HWND frame, object; IOleInPla
 const WCHAR menu_prop[] = { 'T', 'T', 'O', 'l', 'e', 'M', 'e', 'n', 'u', 0 };
 template <class T> T *lock(HANDLE h)
 {
-    if (!h || api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(h) < sizeof(T)) return nullptr;
-    return (T *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h);
+    if (!h || tt_GlobalSize(h) < sizeof(T)) return nullptr;
+    return (T *)tt_GlobalLock(h);
 }
-void unlock(HANDLE h) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h); }
+void unlock(HANDLE h) { tt_GlobalUnlock(h); }
 /* which group a top-level popup of the combined menu belongs to: odd groups are the object's */
 bool popup_is_object(const ole_menu &m, HANDLE popup)
 {
@@ -823,9 +825,9 @@ TT_IMAGE_PROCS("ole32", wndproc_olemenu, (void *)frame_hook)
 static WINAPI HANDLE tt_OleCreateMenuDescriptor(HANDLE combined, const LONG *widths)
 {
     if (!combined || !widths || !tt_mem_readable(widths, 6 * sizeof(LONG))) return nullptr;
-    HANDLE h = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(ole_menu));
+    HANDLE h = tt_GlobalAlloc(0x0042, sizeof(ole_menu));
     ole_menu *m = h ? lock<ole_menu>(h) : nullptr;
-    if (!m) { if (h) api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(h); return nullptr; }
+    if (!m) { if (h) tt_GlobalFree(h); return nullptr; }
     m->combined = combined;
     memcpy(m->widths, widths, sizeof m->widths);
     unlock(h);
@@ -840,7 +842,7 @@ static WINAPI HRESULT tt_OleDestroyMenuDescriptor(HANDLE h)
     if (ole_menu *m = lock<ole_menu>(h)) { frame = m->frame; installed = m->old_proc != 0; unlock(h); }
     FN("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
     if (installed && frame && GetPropW_(frame, menu_prop) == h) tt_OleSetMenuDescriptor(nullptr, frame, nullptr, nullptr, nullptr);
-    api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(h);
+    tt_GlobalFree(h);
     return S_OK;
 }
 static WINAPI HRESULT tt_OleSetMenuDescriptor(HANDLE holemenu, HWND frame, HWND object, IOleInPlaceFrame_ *ipframe, void *active)
@@ -953,7 +955,7 @@ template <class F> HRESULT each_format(IDataObject_ *d, F f)
     if (hr < 0 || !e) return hr < 0 ? hr : E_FAIL;
     FORMATETC_ fe; ULONG got = 0;
     while (e->Next(1, &fe, &got) == S_OK && got == 1) {
-        if (fe.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(fe.ptd);
+        if (fe.ptd) tt_CoTaskMemFree(fe.ptd);
         WCHAR name[128] = {};
         if (fe.cfFormat >= 0xC000) api<int (WINAPI *)(UINT, WCHAR *, int)>("user32", "GetClipboardFormatNameW")(fe.cfFormat, name, 128);
         if (f(fe.cfFormat, name)) break;

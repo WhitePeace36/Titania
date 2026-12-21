@@ -17,6 +17,8 @@
 #include "user.h"
 #include "com.h"
 #include "util/file_url.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -819,7 +821,7 @@ public:
                     memcpy(lpwszSearchURL, bstr, (len + 1) * sizeof(WCHAR));
                     hr = S_OK;
                 }
-                if (auto sf = (void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString")) sf(bstr);
+                tt_SysFreeString(bstr);
                 if (hr == S_OK) return S_OK;
             }
         }
@@ -967,11 +969,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
                 copy = o_->pidl_;
             }
             if (copy.empty()) return S_FALSE;
-            typedef void *(WINAPI *cta_t)(size_t);
-            static void *cta_s;
-            auto cta = shdoc_fn<cta_t>(&cta_s, "ole32", "CoTaskMemAlloc");
-            if (!cta) return E_OUTOFMEMORY;
-            void *buf = cta(copy.size());
+            void *buf = tt_CoTaskMemAlloc(copy.size());
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, copy.data(), copy.size());
             *ppidl = buf;

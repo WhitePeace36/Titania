@@ -13,6 +13,7 @@
  *    UpdateDCOMSettings (5, registered in ole32 -> inherited by combase)
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 #include "winrt.h"
 #include "com.h"
 #include "ndr.h"
@@ -572,11 +573,7 @@ static WINAPI HRESULT tt_CoQueryAuthenticationServices(DWORD *pcAuthSvc, SOLE_AU
     *asAuthSvc = nullptr;
 
     constexpr DWORD k_count = 2;
-    typedef void *(WINAPI *alloc_t)(SIZE_T);
-    alloc_t task_alloc = api<alloc_t>("ole32", "CoTaskMemAlloc");
-    if (!task_alloc) return E_OUTOFMEMORY;
-
-    SOLE_AUTHENTICATION_SERVICE_ *arr = (SOLE_AUTHENTICATION_SERVICE_ *)task_alloc(k_count * sizeof(*arr));
+    SOLE_AUTHENTICATION_SERVICE_ *arr = (SOLE_AUTHENTICATION_SERVICE_ *)tt_CoTaskMemAlloc(k_count * sizeof(*arr));
     if (!arr) return E_OUTOFMEMORY;
     memset(arr, 0, k_count * sizeof(*arr));
 

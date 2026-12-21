@@ -6,6 +6,7 @@
 #pragma once
 #include "mf.h"
 #include "util/guid.h"
+#include "util/unwind_lock.h"
 #include <pthread.h>
 #include <vector>
 
@@ -142,14 +143,7 @@ inline HRESULT to_prop(const Value &v, PROPVARIANT *p)
     return S_OK;
 }
 
-struct UnwindLock {
-    tt::ScopedLock hold;
-    tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &m)
-        : hold(m), on_unwind(&m, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); }) {}
-    UnwindLock(const UnwindLock &) = delete;
-    UnwindLock &operator=(const UnwindLock &) = delete;
-};
+using tt::UnwindLock;
 
 /* the attribute store behind every IMFAttributes-derived object */
 template <class Derived, class I> class Attributes : public tt::Com<Derived, I> {

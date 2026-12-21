@@ -7,6 +7,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/k32_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -5633,11 +5634,8 @@ static WINAPI BOOL tt_MsCatConstructHashTag(DWORD cbDigest, BYTE *pbDigest, WCHA
     *ppwszHashTag = nullptr;
     if (!cbDigest || cbDigest > 4096u || !pbDigest || !tt_mem_readable(pbDigest, cbDigest))
         return fail(ERROR_INVALID_PARAMETER);
-    typedef void *(WINAPI *lalloc_t)(UINT, SIZE_T);
-    auto pAlloc = (lalloc_t)tt_builtin_lookup("kernel32", "LocalAlloc");
-    if (!pAlloc) return fail(ERROR_NOT_ENOUGH_MEMORY);
     size_t chars = (size_t)cbDigest * 2u + 1u;
-    WCHAR *out = (WCHAR *)pAlloc(0x0040u /* LPTR */, chars * sizeof(WCHAR));
+    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, chars * sizeof(WCHAR));
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
     static const char hex[] = "0123456789ABCDEF";
     for (DWORD i = 0; i < cbDigest; i++) {
@@ -5652,9 +5650,7 @@ static WINAPI BOOL tt_MsCatConstructHashTag(DWORD cbDigest, BYTE *pbDigest, WCHA
 static WINAPI void tt_MsCatFreeHashTag(WCHAR *pwszHashTag)
 {
     if (!pwszHashTag) return;
-    typedef void *(WINAPI *lfree_t)(void *);
-    auto pFree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
-    if (pFree) pFree(pwszHashTag);
+    tt_LocalFree(pwszHashTag);
 }
 
 static WINAPI BOOL tt_CatalogCompactHashDatabase(const WCHAR *pwszDbPath, const WCHAR *pwszDbName,
@@ -5803,9 +5799,7 @@ static WINAPI void tt_TrustFreeDecode(void *pfnFree, void *pvStructInfo)
         tt::AppCall app;
         ((free_fn_t)pfnFree)(pvStructInfo);
     } else {
-        typedef void *(WINAPI *lfree_t)(void *);
-        auto pFree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
-        if (pFree) pFree(pvStructInfo);
+        tt_LocalFree(pvStructInfo);
     }
 }
 

@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <map>
 #include <pthread.h>
@@ -244,10 +245,7 @@ void pv_free_owned(PROPVARIANT_ &v)
     case VT_BLOB_:   if (v.blob.p) tt_heap_free(v.blob.p); break;
     case VT_CLSID_:  if (v.puuid) tt_heap_free(v.puuid); break;
     case VT_BSTR_:
-        if (v.pwszVal) {
-            API(sfs, "oleaut32", SysFreeString, void (WINAPI *SysFreeString_t)(WCHAR *));
-            if (sfs) sfs(v.pwszVal);
-        }
+        if (v.pwszVal) tt_SysFreeString(v.pwszVal);
         break;
     default: break;
     }
@@ -314,9 +312,7 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         if (!src.pwszVal) return true;
         UINT n = 0;
         if (!probe_bstr_wlen(src.pwszVal, &n)) return false;
-        API(salloc, "oleaut32", SysAllocStringLen, WCHAR *(WINAPI *SysAllocStringLen_t)(const WCHAR *, UINT));
-        if (!salloc) return false;
-        dst.pwszVal = salloc(src.pwszVal, n);
+        dst.pwszVal = tt_SysAllocStringLen(src.pwszVal, n);
         return dst.pwszVal != nullptr;
     }
     default:
@@ -620,8 +616,6 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        API(salloc, "oleaut32", SysAllocStringLen, WCHAR *(WINAPI *SysAllocStringLen_t)(const WCHAR *, UINT));
-        if (!salloc) { pvar->vt = VT_EMPTY_; return FALSE; }
         if (n == 0) {
             pvar->pwszVal = nullptr;
             return TRUE;
@@ -630,7 +624,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             UINT wlen = n / 2u;
             const auto *ws = reinterpret_cast<const WCHAR *>(d + 4);
             if (wlen > 0 && ws[wlen - 1] == 0) wlen--;
-            pvar->pwszVal = salloc(ws, wlen);
+            pvar->pwszVal = tt_SysAllocStringLen(ws, wlen);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
             return TRUE;
         }
@@ -639,7 +633,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
         if (slen > 0 && d[4 + slen - 1] == 0) slen--;
         if (slen == 0) {
             WCHAR empty = 0;
-            pvar->pwszVal = salloc(&empty, 0);
+            pvar->pwszVal = tt_SysAllocStringLen(&empty, 0);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
             return TRUE;
         }
@@ -652,7 +646,7 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             pvar->vt = VT_EMPTY_;
             return FALSE;
         }
-        pvar->pwszVal = salloc(tmp.data(), (UINT)wn);
+        pvar->pwszVal = tt_SysAllocStringLen(tmp.data(), (UINT)wn);
         if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
         return TRUE;
     }
@@ -1187,12 +1181,8 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
                 break;
             case VT_BSTR_:
                 if (s.has_ptr) {
-                    API(salloc, "oleaut32", SysAllocStringLen, WCHAR *(WINAPI *SysAllocStringLen_t)(const WCHAR *, UINT));
-                    if (!salloc) ok = false;
-                    else {
-                        out.pwszVal = salloc(reinterpret_cast<const WCHAR *>(s.wstr.data()), (UINT)s.wstr.size());
-                        if (!out.pwszVal) ok = false;
-                    }
+                    out.pwszVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.wstr.data()), (UINT)s.wstr.size());
+                    if (!out.pwszVal) ok = false;
                 }
                 break;
             default:

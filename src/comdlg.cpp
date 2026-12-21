@@ -9,6 +9,7 @@
 #include "portal.h"
 #include "nls.h"
 #include "com.h"
+#include "util/com_alloc.h"
 #include "shell32_ns.h"
 #include <map>
 #include <string>
@@ -37,7 +38,7 @@ static wstr full_path(const WCHAR *p)
     DWORD n = ((gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW"))(p, 1024, buf, nullptr);
     return n && n < 1024 ? wstr(buf) : wstr(p);
 }
-static void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
+static void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 static WCHAR *co_str(const wstr &s) { WCHAR *r = (WCHAR *)co_alloc((s.size() + 1) * 2); if (r) memcpy(r, s.c_str(), (s.size() + 1) * 2); return r; }
 
 /* ================================================================== item ID lists */
@@ -303,7 +304,7 @@ wstr item_path(IShellItem_ *si)
     WCHAR *p = nullptr;
     if (si->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &p) < 0 || !p) return wstr();
     wstr r = p;
-    ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(p);
+    tt_CoTaskMemFree(p);
     return r;
 }
 
@@ -883,7 +884,7 @@ struct BrowseDlgState {
 static void browse_free_pidl(void *p)
 {
     if (!p) return;
-    if (auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree")) fn(p);
+    tt_CoTaskMemFree(p);
 }
 
 static void browse_commit_rename(BrowseDlgState *st)

@@ -13,6 +13,7 @@
  */
 #include "crypt_int.h"
 #include "util/filetime.h"
+#include "util/k32_alloc.h"
 #include <wctype.h>
 #include <time.h>
 #include <algorithm>
@@ -3692,10 +3693,8 @@ void *installed_coder(const char *set, DWORD enc, const char *type) { return loo
 static WINAPI void *tt_CryptMemAlloc(ULONG n) { return tt_local_alloc(n ? n : 1, false); }
 static WINAPI void *tt_CryptMemRealloc(void *p, ULONG n)
 {
-    typedef void *(WINAPI *realloc_t)(void *, SIZE_T, UINT);
-    realloc_t r = (realloc_t)tt_builtin_lookup("kernel32", "LocalReAlloc");
     if (!p) return tt_CryptMemAlloc(n);
-    return r(p, n ? n : 1, 2 /* LMEM_MOVEABLE */);
+    return tt_LocalReAlloc(p, n ? n : 1, 2 /* LMEM_MOVEABLE */);
 }
 static WINAPI void tt_CryptMemFree(void *p) { if (p) tt_heap_free(p); }
 

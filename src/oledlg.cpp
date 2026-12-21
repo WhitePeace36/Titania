@@ -5,6 +5,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_alloc.h"
 #include <stdarg.h>
 #include <string.h>
 #include <string>
@@ -57,14 +58,12 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     typedef HANDLE (WINAPI *create_popup_t)(void);
     typedef BOOL (WINAPI *append_menu_t)(HANDLE, UINT, UINT_PTR, LPCWSTR);
     typedef BOOL (WINAPI *destroy_menu_t)(HANDLE);
-    typedef void (WINAPI *co_free_t)(void *);
-    static void *s_del, *s_ins, *s_pop, *s_app, *s_dst, *s_free;
+    static void *s_del, *s_ins, *s_pop, *s_app, *s_dst;
     auto pDeleteMenu = (del_menu_t)tt_cached_builtin(&s_del, "user32", "DeleteMenu");
     auto pInsertMenuW = (ins_menu_t)tt_cached_builtin(&s_ins, "user32", "InsertMenuW");
     auto pCreatePopupMenu = (create_popup_t)tt_cached_builtin(&s_pop, "user32", "CreatePopupMenu");
     auto pAppendMenuW = (append_menu_t)tt_cached_builtin(&s_app, "user32", "AppendMenuW");
     auto pDestroyMenu = (destroy_menu_t)tt_cached_builtin(&s_dst, "user32", "DestroyMenu");
-    auto pCoTaskMemFree = (co_free_t)tt_cached_builtin(&s_free, "ole32", "CoTaskMemFree");
     if (!pDeleteMenu || !pInsertMenuW) return FALSE;
 
     pDeleteMenu(hMenu, uPos, 0x0400 /* MF_BYPOSITION */);
@@ -91,7 +90,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
             if (tt_safe_strnlen(alloc_type, 2, 256, &n)) short_type.assign((const char16_t *)alloc_type, n);
         }
     }
-    auto free_ut = [&]() { if (alloc_type && pCoTaskMemFree) pCoTaskMemFree(alloc_type); alloc_type = nullptr; };
+    auto free_ut = [&]() { if (alloc_type) tt_CoTaskMemFree(alloc_type); alloc_type = nullptr; };
 
     void *enum_v = nullptr;
     typedef HRESULT (WINAPI *enum_v_t)(void *, void **);
@@ -119,7 +118,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
                         verbs.push_back({ v.lVerb, std::u16string((const char16_t *)v.lpszVerbName, n), v.fuFlags });
                     }
                 }
-                if (v.lpszVerbName && pCoTaskMemFree) pCoTaskMemFree(v.lpszVerbName);
+                if (v.lpszVerbName) tt_CoTaskMemFree(v.lpszVerbName);
             }
         }
         if (evt[2]) { typedef ULONG (WINAPI *rel_t)(void *); ((rel_t)evt[2])(enum_v); }

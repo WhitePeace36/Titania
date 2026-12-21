@@ -20,6 +20,7 @@
 #include "titania.h"
 #include "oaidl.h"
 #include "util/guid.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <deque>
@@ -755,7 +756,7 @@ HRESULT cust_all(TypeLibImpl *lib, int32_t head, CUSTDATA *c)
     cust_walk(lib->L, head, [&](const GUID &g, int32_t val) { items.push_back({ g, val }); return true; });
     c->cCustData = (DWORD)items.size();
     c->prgCustData = items.empty() ? nullptr
-                                   : (CUSTDATAITEM *)fn<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(items.size() * sizeof(CUSTDATAITEM));
+                                   : (CUSTDATAITEM *)tt_CoTaskMemAlloc(items.size() * sizeof(CUSTDATAITEM));
     if (!items.empty() && !c->prgCustData) { c->cCustData = 0; return E_OUTOFMEMORY; }
     Reader rd(lib->L);
     for (size_t i = 0; i < items.size(); i++) { c->prgCustData[i].guid = items[i].first; rd.value(items[i].second, &c->prgCustData[i].varValue); }
@@ -1761,7 +1762,7 @@ HRESULT automation_string(VARIANT *v)
         int n = a2w(0 /* CP_ACP */, 0, (const char *)p, -1, nullptr, 0);
         if (n > 0 && (b = tt_SysAllocStringLen(nullptr, (UINT)(n - 1)))) a2w(0, 0, (const char *)p, -1, b, n);
     }
-    fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p);
+    tt_CoTaskMemFree(p);
     v->vt = VT_BSTR; v->bstrVal = b;
     return p && !b ? E_OUTOFMEMORY : S_OK;
 }
@@ -2555,7 +2556,7 @@ static WINAPI void tt_ClearCustData(CUSTDATA *c)
 {
     if (!c) return;
     for (DWORD i = 0; i < c->cCustData && c->prgCustData; i++) tt_VariantClear(&c->prgCustData[i].varValue);
-    fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(c->prgCustData);
+    tt_CoTaskMemFree(c->prgCustData);
     c->prgCustData = nullptr; c->cCustData = 0;
 }
 static WINAPI HRESULT tt_DispGetIDsOfNames(ITypeInfo *ti, WCHAR **names, UINT n, DISPID *ids)

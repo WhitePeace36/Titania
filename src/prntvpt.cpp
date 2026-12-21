@@ -6,6 +6,7 @@
  */
 #include "print.h"
 #include "com.h"
+#include "util/oleaut_decl.h"
 #include "ui.h"
 #include <mutex>
 #include <set>
@@ -766,10 +767,7 @@ static WINAPI HRESULT tt_GetDeviceNamespacesThunk(void *provider, INT *pcb_names
     *pbstr_namespaces = nullptr;
     static const char16_t kNs[] = u"http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords\n";
     UINT len = (UINT)(sizeof(kNs) / sizeof(kNs[0]) - 1);
-    typedef WCHAR *(WINAPI *sas_t)(const WCHAR *, UINT);
-    auto sas = (sas_t)tt_builtin_lookup("oleaut32", "SysAllocStringLen");
-    if (!sas) return E_FAIL;
-    WCHAR *bstr = sas((const WCHAR *)kNs, len);
+    WCHAR *bstr = tt_SysAllocStringLen((const WCHAR *)kNs, len);
     if (!bstr) return E_OUTOFMEMORY;
     *pbstr_namespaces = bstr;
     *pcb_namespaces = (INT)(len * sizeof(WCHAR));

@@ -21,6 +21,7 @@
 #include "dshow.h"
 #include "com_server.h"
 #include "util/guid.h"
+#include "util/unwind_lock.h"
 #include <optional>
 #include <deque>
 #include <math.h>
@@ -412,14 +413,7 @@ public:
 class Graph final : public tt::AggCom<Graph, IFilterGraph2_> {
 public:
     pthread_mutex_t lock_;
-    struct UnwindLock {
-        tt::ScopedLock hold;
-        tt_unwind_entry on_unwind;
-        __attribute__((always_inline)) explicit UnwindLock(pthread_mutex_t &m)
-            : hold(m), on_unwind(&m, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); }) {}
-        UnwindLock(const UnwindLock &) = delete;
-        UnwindLock &operator=(const UnwindLock &) = delete;
-    };
+    using UnwindLock = tt::UnwindLock;
     pthread_mutex_t ev_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t ev_cond_ = PTHREAD_COND_INITIALIZER;
     MediaControl mc_{ this, this };

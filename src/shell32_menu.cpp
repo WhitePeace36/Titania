@@ -7,6 +7,8 @@
  * SHFileOperation from its CF_HDROP.
  */
 #include "shell32_ns.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 
 #include <string.h>
 
@@ -313,7 +315,7 @@ private:
             void *p = nullptr;
             if (pf->GetCurFolder(&p) >= 0 && p) {
                 folder_ = tt_shell::pidl_copy(p);
-                if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(p);
+                tt_CoTaskMemFree(p);
             }
             pf->Release();
         }
@@ -404,17 +406,15 @@ private:
     HRESULT to_clipboard(HWND hwnd, DWORD effect)
     {
         auto set = TT_BUILTIN_FN("ole32", OleSetClipboard, HRESULT, IDataObject_s32 *);
-        auto alloc = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
-        auto free_ = TT_BUILTIN_FN("kernel32", GlobalFree, HANDLE, HANDLE);
-        IDataObject_s32 *d = set && alloc && free_ ? data_object(hwnd) : nullptr;
+        IDataObject_s32 *d = set ? data_object(hwnd) : nullptr;
         if (!d) return E_FAIL;
         FORMATETC_s32 f = format_of(drop_effect_format());
-        STGMEDIUM_s32 m = { 1 /* TYMED_HGLOBAL */, alloc(0 /* GMEM_FIXED */, sizeof effect), nullptr };
+        STGMEDIUM_s32 m = { 1 /* TYMED_HGLOBAL */, tt_GlobalAlloc(0 /* GMEM_FIXED */, sizeof effect), nullptr };
         HRESULT hr = m.hGlobal ? S_OK : E_OUTOFMEMORY;
         if (m.hGlobal) {
             memcpy(m.hGlobal, &effect, sizeof effect);
             hr = d->SetData(&f, &m, TRUE);
-            if (hr < 0) free_(m.hGlobal);
+            if (hr < 0) tt_GlobalFree(m.hGlobal);
         }
         if (hr >= 0) hr = set(d);
         d->Release();
@@ -432,15 +432,12 @@ private:
         auto get = TT_BUILTIN_FN("ole32", OleGetClipboard, HRESULT, IDataObject_s32 **);
         auto set = TT_BUILTIN_FN("ole32", OleSetClipboard, HRESULT, IDataObject_s32 *);
         auto release = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
-        auto lock = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
-        auto unlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
-        auto size = TT_BUILTIN_FN("kernel32", GlobalSize, SIZE_T, HANDLE);
         auto query = TT_BUILTIN_FN("shell32", DragQueryFileW, UINT, HANDLE, UINT, WCHAR *, UINT);
         auto op = TT_BUILTIN_FN("shell32", SHFileOperationW, int, SHFILEOPSTRUCTW_ *);
         auto seq = TT_BUILTIN_FN("user32", GetClipboardSequenceNumber, DWORD);
         auto compare = TT_BUILTIN_FN("kernel32", lstrcmpiW, int, const WCHAR *, const WCHAR *);
         IDataObject_s32 *d = nullptr;
-        HRESULT hr = get && set && release && lock && unlock && size && query && op ? get(&d) : E_FAIL;
+        HRESULT hr = get && set && release && query && op ? get(&d) : E_FAIL;
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
         FORMATETC_s32 f = format_of(CF_HDROP_);
         STGMEDIUM_s32 m = {};
@@ -463,8 +460,8 @@ private:
         f = format_of(drop_effect_format());
         m = {};
         if (!from.empty() && d->GetData(&f, &m) >= 0) {
-            const void *p = m.tymed == 1 && size(m.hGlobal) >= sizeof effect ? lock(m.hGlobal) : nullptr;
-            if (p) { memcpy(&effect, p, sizeof effect); unlock(m.hGlobal); }
+            const void *p = m.tymed == 1 && tt_GlobalSize(m.hGlobal) >= sizeof effect ? tt_GlobalLock(m.hGlobal) : nullptr;
+            if (p) { memcpy(&effect, p, sizeof effect); tt_GlobalUnlock(m.hGlobal); }
             release(&m);
         }
         d->Release();

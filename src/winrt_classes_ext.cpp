@@ -16,6 +16,7 @@
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "com_server.h"
+#include "util/k32_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -9764,21 +9765,17 @@ public:
             'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x80,0x3E,0,0, 0x00,0x7D,0,0, 2,0, 16,0,
             'd','a','t','a', 32,0,0,0
         };
-        auto galloc = (void *(WINAPI *)(UINT, SIZE_T))tt_builtin_lookup("kernel32", "GlobalAlloc");
-        auto glock  = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalLock");
-        auto gunlck = (BOOL (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalUnlock");
-        auto gfree  = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalFree");
         auto mkstm  = (HRESULT (WINAPI *)(void *, BOOL, tt::IUnknown **))tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
         auto mkras  = (HRESULT (WINAPI *)(tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("shcore", "CreateRandomAccessStreamOverStream");
-        if (!galloc || !glock || !gunlck || !gfree || !mkstm || !mkras) return nullptr;
-        void *hg = galloc(2 /* GMEM_MOVEABLE */, sizeof(kWav));
+        if (!mkstm || !mkras) return nullptr;
+        void *hg = tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, sizeof(kWav));
         if (!hg) return nullptr;
-        void *gp = glock(hg);
-        if (!gp) { gfree(hg); return nullptr; }
+        void *gp = tt_GlobalLock(hg);
+        if (!gp) { tt_GlobalFree(hg); return nullptr; }
         memcpy(gp, kWav, sizeof(kWav));
-        gunlck(hg);
+        tt_GlobalUnlock(hg);
         tt::IUnknown *istm = nullptr;
-        if (mkstm(hg, TRUE, &istm) < 0 || !istm) { gfree(hg); return nullptr; }
+        if (mkstm(hg, TRUE, &istm) < 0 || !istm) { tt_GlobalFree(hg); return nullptr; }
         IRandomAccessStream_wr_ *ras = nullptr;
         HRESULT hr = mkras(istm, 0, &IID_IRandomAccessStream_wr_, (void **)&ras);
         istm->Release();

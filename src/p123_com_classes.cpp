@@ -20,6 +20,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/k32_alloc.h"
 #include "fingerprint.h"
 #include "com.h"
 #include "com_server.h"
@@ -1719,19 +1720,14 @@ public:
             HRESULT hr = mk_stm(nullptr, TRUE, &stm);
             if (hr < 0) return hr;
         } else {
-            auto g_alloc = api_fn<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-            auto g_lock  = api_fn<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-            auto g_unlock= api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-            auto g_free  = api_fn<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-            if (!g_alloc || !g_lock || !g_unlock || !g_free) return E_UNEXPECTED_;
-            HANDLE hg = g_alloc(0x0002 /* GMEM_MOVEABLE */, bytes.size());
+            HANDLE hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, bytes.size());
             if (!hg) return E_OUTOFMEMORY;
-            void *p = g_lock(hg);
-            if (!p) { g_free(hg); return E_OUTOFMEMORY; }
+            void *p = tt_GlobalLock(hg);
+            if (!p) { tt_GlobalFree(hg); return E_OUTOFMEMORY; }
             memcpy(p, bytes.data(), bytes.size());
-            g_unlock(hg);
+            tt_GlobalUnlock(hg);
             HRESULT hr = mk_stm(hg, TRUE, &stm);
-            if (hr < 0) { g_free(hg); return hr; }
+            if (hr < 0) { tt_GlobalFree(hg); return hr; }
         }
         body->vt = VT_UNKNOWN;
         body->punkVal = static_cast<IUnknown *>(stm);

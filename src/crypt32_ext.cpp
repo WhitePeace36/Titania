@@ -3,6 +3,7 @@
  * key-prov discovery, key identifier properties, I_CertUpdateStore, and I_Crypt* internal helpers.
  */
 #include "crypt_int.h"
+#include "util/k32_alloc.h"
 #include <algorithm>
 #include <climits>
 #include <openssl/evp.h>
@@ -2051,8 +2052,7 @@ namespace {
 void cr_local_free(void *p)
 {
     if (!p) return;
-    auto lf = api<void *(WINAPI *)(void *)>("kernel32", "LocalFree");
-    if (lf) lf(p);
+    tt_LocalFree(p);
 }
 
 struct ObjLocator {

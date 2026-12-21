@@ -4,6 +4,7 @@
  * fail with REGDB_E_CLASSNOTREG, as on a Windows without them.
  */
 #include "winrt.h"
+#include "util/oleaut_decl.h"
 #include <string>
 #include <vector>
 #include <new>
@@ -225,7 +226,7 @@ namespace {
 using tt_winrt_com::IErrorInfo_;
 BSTR_ bstr(const std::u16string &s)
 {
-    return api<BSTR_ (WINAPI *)(const WCHAR *, UINT)>("oleaut32", "SysAllocStringLen")((const WCHAR *)s.c_str(), (UINT)s.size());
+    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
 }
 /* the system text for an HRESULT (FormatMessage), as Windows puts in the description (keeps trailing CRLF) */
 std::u16string system_text(HRESULT hr)
@@ -286,10 +287,9 @@ struct RestrictedError final : IErrorInfo_ {
         if (app) {   /* the program's restricted error: its own description */
             BSTR_ x = nullptr, r = nullptr, sid = nullptr; HRESULT e = 0;
             HRESULT h = app->GetErrorDetails(&x, &e, &r, &sid);
-            auto fr = api<void (WINAPI *)(BSTR_)>("oleaut32", "SysFreeString");
             if (h != S_OK) { *d = nullptr; return h; }
-            if (r && *(const WCHAR *)r) { fr(x); *d = r; } else { fr(r); *d = x; }
-            fr(sid);
+            if (r && *(const WCHAR *)r) { tt_SysFreeString(x); *d = r; } else { tt_SysFreeString(r); *d = x; }
+            tt_SysFreeString(sid);
             return S_OK;
         }
         *d = bstr(restricted.empty() ? desc : restricted);

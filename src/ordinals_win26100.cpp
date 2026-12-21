@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/k32_alloc.h"
 
 namespace {
 
@@ -81,9 +82,9 @@ static WINAPI HRESULT ord_s32_SHFlushClipboard(void) { auto fn = TT_BUILTIN_FN("
 static WINAPI void ord_s32_SHFreeUnusedLibraries(void) { if (auto fn = TT_BUILTIN_FN("ole32", CoFreeUnusedLibraries, void)) fn(); }
 /* the shell's "OLE got loaded/unloaded" notification: COM is always resident here; Windows returns S_OK */
 static WINAPI HRESULT ord_s32_SHLoadOLE(LPARAM lParam) { (void)lParam; return S_OK; }
-static WINAPI HANDLE ord_s32_SHLocalAlloc(UINT flags, size_t cb) { auto fn = TT_BUILTIN_FN("kernel32", LocalAlloc, HANDLE, UINT, size_t); return fn ? fn(flags, cb) : nullptr; }
-static WINAPI HANDLE ord_s32_SHLocalFree(HANDLE h) { auto fn = TT_BUILTIN_FN("kernel32", LocalFree, HANDLE, HANDLE); return fn ? fn(h) : h; }
-static WINAPI HANDLE ord_s32_SHLocalReAlloc(HANDLE h, size_t cb, UINT flags) { auto fn = TT_BUILTIN_FN("kernel32", LocalReAlloc, HANDLE, HANDLE, size_t, UINT); return fn ? fn(h, cb, flags) : nullptr; }
+static WINAPI HANDLE ord_s32_SHLocalAlloc(UINT flags, size_t cb) { return tt_LocalAlloc(flags, cb); }
+static WINAPI HANDLE ord_s32_SHLocalFree(HANDLE h) { return tt_LocalFree(h); }
+static WINAPI HANDLE ord_s32_SHLocalReAlloc(HANDLE h, size_t cb, UINT flags) { return tt_LocalReAlloc(h, cb, flags); }
 /* SHChangeNotifyRegister that always delivers through SHChangeNotification_Lock handles (SHCNRF_NewDelivery) */
 static WINAPI ULONG ord_s32_NTSHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg, int n, const void *entries)
 {

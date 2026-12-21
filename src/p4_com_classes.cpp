@@ -32,6 +32,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/com_alloc.h"
 #include "display.h"
 #include "user.h"
 #include "fingerprint.h"
@@ -15475,8 +15476,6 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
             {
                 WAVEFORMATEX_ wfx = default_pcm_wfx();
                 GUID fmt = SPDFID_WaveFormatEx_;
-                using fn_cotaskfree = void (WINAPI *)(void *);
-                auto co_free = lookup_fn<fn_cotaskfree>("ole32", "CoTaskMemFree");
 
                 WAVEFORMATEX_ out_wfx = wfx;
                 bool have_out_wfx = false;
@@ -15488,7 +15487,7 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
                             out_wfx = *ow;
                             have_out_wfx = true;
                         }
-                        if (co_free) co_free(ow); else tt_heap_free(ow);
+                        tt_CoTaskMemFree(ow);
                     }
                 }
                 GUID eng_fmt = fmt;
@@ -15499,7 +15498,7 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
                         wfx = *ew;
                         fmt = eng_fmt;
                     }
-                    if (co_free) co_free(ew); else tt_heap_free(ew);
+                    tt_CoTaskMemFree(ew);
                 }
                 bool resample = have_out_wfx &&
                                 wfx.wFormatTag == 1 && out_wfx.wFormatTag == 1 &&

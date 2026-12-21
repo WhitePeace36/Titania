@@ -20,6 +20,7 @@
 #include "util/base64.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/k32_alloc.h"
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
@@ -2561,10 +2562,7 @@ static WINAPI HRESULT tt_CryptXmlGetAlgorithmInfo(const CRYPT_XML_ALGORITHM_ *pX
     const CRYPT_XML_ALGORITHM_INFO_ *found = tt_CryptXmlFindAlgorithmInfo(CRYPT_XML_FIND_BY_URI_, alg.wszAlgorithm, 0, dwFlags);
     if (!found) return HR_CRYPT_XML_E_ALGORITHM;
 
-    typedef void *(WINAPI *local_alloc_t)(UINT, SIZE_T);
-    auto fn_alloc = (local_alloc_t)tt_builtin_lookup("kernel32", "LocalAlloc");
-    if (!fn_alloc) return HR_E_OUTOFMEMORY;
-    CRYPT_XML_ALGORITHM_INFO_ *copy = (CRYPT_XML_ALGORITHM_INFO_ *)fn_alloc(0x40 /* LPTR */, sizeof(CRYPT_XML_ALGORITHM_INFO_));
+    CRYPT_XML_ALGORITHM_INFO_ *copy = (CRYPT_XML_ALGORITHM_INFO_ *)tt_LocalAlloc(0x40 /* LPTR */, sizeof(CRYPT_XML_ALGORITHM_INFO_));
     if (!copy) return HR_E_OUTOFMEMORY;
     memcpy(copy, found, sizeof(CRYPT_XML_ALGORITHM_INFO_));
     *ppAlgInfo = copy;

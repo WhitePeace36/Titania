@@ -20,6 +20,8 @@
 #include "oleauto.h"
 #include "com_moniker.h"
 #include "util/guest_probe.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1620,19 +1622,17 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
     var.vt = VT_BSTR;
     HRESULT hr = ppb->Read(pszPropName, &var, nullptr);
     if (hr < 0) return hr;
-    static void *s_vct, *s_vc, *s_alloc;
+    static void *s_vct;
     auto pVct = (HRESULT (WINAPI *)(VARIANT *, VARIANT *, USHORT, VARTYPE))tt_cached_builtin(&s_vct, "oleaut32", "VariantChangeType");
-    auto pVc  = (HRESULT (WINAPI *)(VARIANT *))tt_cached_builtin(&s_vc, "oleaut32", "VariantClear");
-    auto pAlloc = (void *(WINAPI *)(SIZE_T))tt_cached_builtin(&s_alloc, "ole32", "CoTaskMemAlloc");
     if (var.vt != VT_BSTR) {
         if (!pVct || (hr = pVct(&var, &var, 0, VT_BSTR)) < 0) {
-            if (pVc) pVc(&var);
+            tt_VariantClear(&var);
             return hr < 0 ? hr : E_FAIL;
         }
     }
     const WCHAR *src = var.bstrVal ? var.bstrVal : W_("");
     size_t cch = tt_wcslen(src);
-    WCHAR *out = pAlloc ? (WCHAR *)pAlloc((cch + 1u) * sizeof(WCHAR)) : nullptr;
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((cch + 1u) * sizeof(WCHAR));
     if (out) {
         memcpy(out, src, (cch + 1u) * sizeof(WCHAR));
         *ppszValue = out;
@@ -1640,7 +1640,7 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
     } else {
         hr = E_OUTOFMEMORY;
     }
-    if (pVc) pVc(&var);
+    tt_VariantClear(&var);
     return hr;
 }
 
@@ -1730,14 +1730,13 @@ static WINAPI HRESULT tt_SHRunIndirectRegClientCommand(HWND hwnd, const WCHAR *p
 static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWND hWnd,
                                              const void *lpcText, const void *lpcTitle, UINT fuStyle, void *va)
 {
-    static void *s_lsw, *s_lsa, *s_mb, *s_gwt, *s_fmw, *s_fma, *s_lf;
+    static void *s_lsw, *s_lsa, *s_mb, *s_gwt, *s_fmw, *s_fma;
     auto pLsw = (int (WINAPI *)(HINSTANCE, UINT, WCHAR *, int))tt_cached_builtin(&s_lsw, "user32", "LoadStringW");
     auto pLsa = (int (WINAPI *)(HINSTANCE, UINT, char *, int))tt_cached_builtin(&s_lsa, "user32", "LoadStringA");
     auto pMb  = (int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT))tt_cached_builtin(&s_mb, "user32", "MessageBoxW");
     auto pGwt = (int (WINAPI *)(HWND, WCHAR *, int))tt_cached_builtin(&s_gwt, "user32", "GetWindowTextW");
     auto pFmw = (DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))tt_cached_builtin(&s_fmw, "kernel32", "FormatMessageW");
     auto pFma = (DWORD (WINAPI *)(DWORD, const void *, DWORD, DWORD, char *, DWORD, void *))tt_cached_builtin(&s_fma, "kernel32", "FormatMessageA");
-    auto pLf  = (void *(WINAPI *)(void *))tt_cached_builtin(&s_lf, "kernel32", "LocalFree");
     if (!pMb) return 0;
     void *va_safe = (va && tt_mem_readable(va, sizeof(void *))) ? va : nullptr;
     DWORD fm_flags = 0x500u /* FORMAT_MESSAGE_FROM_STRING | ALLOCATE_BUFFER */ | (va_safe ? 0u : 0x200u /* IGNORE_INSERTS */);
@@ -1767,7 +1766,7 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
         WCHAR *msg = nullptr;
         if (t && pFmw) pFmw(fm_flags, t, 0, 0, (WCHAR *)&msg, 0, va_safe ? &va_safe : nullptr);
         int r = pMb(hWnd, msg ? msg : (t ? t : W_("")), c, fuStyle);
-        if (msg && pLf) pLf(msg);
+        if (msg) tt_LocalFree(msg);
         return r;
     }
     char tbuf[1024] = {}, cbuf[256] = {};
@@ -1788,7 +1787,7 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
     if (t && pFma) pFma(fm_flags, t, 0, 0, (char *)&msg, 0, va_safe ? &va_safe : nullptr);
     tt::A16 tw(msg ? msg : (t ? t : ""));
     tt::A16 cw(c ? c : "");
-    if (msg && pLf) pLf(msg);
+    if (msg) tt_LocalFree(msg);
     return pMb(hWnd, tw.c_str() ? tw.c_str() : W_(""), caption_or_owner(c ? cw.c_str() : nullptr), fuStyle);
 }
 

@@ -16,6 +16,7 @@
 #include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/k32_alloc.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <new>
@@ -463,13 +464,11 @@ bool valid_sddl(const std::string &sd)
     for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
     if (sd.find(':') == std::string::npos) return false;
     typedef BOOL (WINAPI *cvt_t)(const char *, DWORD, void **, ULONG *);
-    typedef void *(WINAPI *lfree_t)(void *);
     cvt_t cvt = fn<cvt_t>("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
-    lfree_t lf = fn<lfree_t>("kernel32", "LocalFree");
     if (!cvt) return false;
     void *raw = nullptr; ULONG len = 0;
     if (!cvt(sd.c_str(), 1 /* SDDL_REVISION_1 */, &raw, &len)) return false;
-    if (raw && lf) lf(raw);
+    if (raw) tt_LocalFree(raw);
     return true;
 }
 std::string new_guid(void)

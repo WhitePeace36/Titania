@@ -1,5 +1,6 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/k32_alloc.h"
 #include <list>
 #include <new>
 #include <unordered_map>
@@ -361,50 +362,38 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
     } else if (m == 0x03E2 /* WM_DDE_ADVISE */ || m == 0x03E5 /* WM_DDE_DATA */ || m == 0x03E7 /* WM_DDE_POKE */) {
         typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
         typedef BOOL (WINAPI *free_t)(UINT, LPARAM);
-        typedef SIZE_T (WINAPI *gsz_t)(void *);
-        typedef void *(WINAPI *glk_t)(void *);
-        typedef BOOL (WINAPI *gun_t)(void *);
         auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
         auto free_lp = (free_t)tt_builtin_lookup("user32", "FreeDDElParam");
-        auto gsz = (gsz_t)tt_builtin_lookup("kernel32", "GlobalSize");
-        auto glk = (glk_t)tt_builtin_lookup("kernel32", "GlobalLock");
-        auto gun = (gun_t)tt_builtin_lookup("kernel32", "GlobalUnlock");
         UINT_PTR lo = 0, hi = 0;
         if (unpack && unpack(m, lp, &lo, &hi)) {
-            SIZE_T sz = (lo && gsz) ? gsz((void *)lo) : 0;
+            SIZE_T sz = lo ? tt_GlobalSize((HANDLE)lo) : 0;
             if (sz > (16u << 20)) sz = 0;
-            void *p = (sz && glk) ? glk((void *)lo) : nullptr;
+            void *p = sz ? tt_GlobalLock((HANDLE)lo) : nullptr;
             if (!p) sz = 0;
             size_t total = 24 + (size_t)sz;
             uint8_t *buf = (uint8_t *)malloc(total);
-            if (!buf) { if (p && gun) gun((void *)lo); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!buf) { if (p) tt_GlobalUnlock((HANDLE)lo); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             uint64_t hdr[3] = { (uint64_t)hi, p ? 1ull : 0ull, (uint64_t)lo };
             memcpy(buf, hdr, 24);
             if (p && sz) memcpy(buf + 24, p, (size_t)sz);
-            if (p && gun) gun((void *)lo);
+            if (p) tt_GlobalUnlock((HANDLE)lo);
             BOOL ok = xm_call(h, &req, buf, (uint32_t)total, &rp, &out, SMTO_BLOCK_, 5000);
             free(buf);
             if (ok && free_lp) free_lp(m, lp);
             return ok;
         }
     } else if (m == 0x03E8 /* WM_DDE_EXECUTE */ && lp) {
-        typedef SIZE_T (WINAPI *gsz_t)(void *);
-        typedef void *(WINAPI *glk_t)(void *);
-        typedef BOOL (WINAPI *gun_t)(void *);
-        auto gsz = (gsz_t)tt_builtin_lookup("kernel32", "GlobalSize");
-        auto glk = (glk_t)tt_builtin_lookup("kernel32", "GlobalLock");
-        auto gun = (gun_t)tt_builtin_lookup("kernel32", "GlobalUnlock");
-        SIZE_T sz = gsz ? gsz((void *)lp) : 0;
+        SIZE_T sz = tt_GlobalSize((HANDLE)lp);
         if (sz > 0 && sz <= (16u << 20)) {
-            void *p = glk ? glk((void *)lp) : nullptr;
+            void *p = tt_GlobalLock((HANDLE)lp);
             if (p) {
                 size_t total = 8 + (size_t)sz;
                 uint8_t *buf = (uint8_t *)malloc(total);
-                if (!buf) { if (gun) gun((void *)lp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!buf) { tt_GlobalUnlock((HANDLE)lp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 uint64_t orig = (uint64_t)(uintptr_t)lp;
                 memcpy(buf, &orig, 8);
                 memcpy(buf + 8, p, (size_t)sz);
-                if (gun) gun((void *)lp);
+                tt_GlobalUnlock((HANDLE)lp);
                 BOOL ok = xm_call(h, &req, buf, (uint32_t)total, &rp, &out, SMTO_BLOCK_, 5000);
                 free(buf);
                 return ok;

@@ -33,6 +33,8 @@
  *                              Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation)
  */
 #include "titania.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/guest_probe.h"
 #include "com.h"
@@ -4745,8 +4747,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
 
     static void co_free(void *p)
     {
-        if (!p) return;
-        if (auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree")) fn(p);
+        if (p) tt_CoTaskMemFree(p);
     }
 
     static std::u16string item_display_name(IShellItem_ *psi, DWORD sigdn)
@@ -7624,8 +7625,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
                 if (!tt_probe_out_ptr((void **)ppwszString)) return E_POINTER;
                 *ppwszString = nullptr;
                 if (flags && !sel.empty()) {
-                    auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-                    WCHAR *buf = alloc ? (WCHAR *)alloc((sel.size() + 1) * sizeof(WCHAR)) : nullptr;
+                    WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc((sel.size() + 1) * sizeof(WCHAR));
                     if (!buf) return E_OUTOFMEMORY;
                     memcpy(buf, sel.c_str(), (sel.size() + 1) * sizeof(WCHAR));
                     *ppwszString = buf;
@@ -7749,19 +7749,18 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
             auto *es = static_cast<IEnumString_ac *>(es_box->ptr);
             if (es) {
                 es->Reset();
-                auto cfree = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree");
                 for (int guard = 0; guard < 4096; ++guard) {
                     WCHAR *s = nullptr;
                     ULONG got = 0;
                     HRESULT hr = es->Next(1, &s, &got);
                     if (hr != S_OK) {
-                        if (s && cfree) cfree(s);
+                        if (s) tt_CoTaskMemFree(s);
                         break;
                     }
                     if (s) {
                         std::u16string u;
                         if (tt_read_guest_wstr(s, u)) fetched_items.push_back(std::move(u));
-                        if (cfree) cfree(s);
+                        tt_CoTaskMemFree(s);
                     } else {
                         break;
                     }
@@ -12602,8 +12601,7 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
                     pthread_mutex_unlock(&owner_->mu_);
                     if (old) old->unpin();
                 }
-                auto sfs = lookup_api<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
-                if (sfs) sfs(v.bstrVal);
+                tt_SysFreeString(v.bstrVal);
                 return S_OK;
             }
             return S_OK;
@@ -12739,8 +12737,7 @@ public:
             std::u16string tp = target_path_;
             pthread_mutex_unlock(&mu_);
             if (!tp.empty()) {
-                auto alloc = lookup_api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-                WCHAR *buf = alloc ? (WCHAR *)alloc((tp.size() + 1) * sizeof(WCHAR)) : nullptr;
+                WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc((tp.size() + 1) * sizeof(WCHAR));
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, tp.c_str(), (tp.size() + 1) * sizeof(WCHAR));
                 auto *sr = (StrRetOut *)pName;
@@ -12780,9 +12777,8 @@ public:
             static const char16_t *const kCols[6] = { u"Name", u"Documents", u"Status", u"Comments", u"Location", u"Model" };
             struct ShellDetailsOut { int fmt; int cxChar; UINT uType; union { WCHAR *pOleStr; UINT uOffset; char cStr[260]; }; };
             if (!psd || !tt_mem_writable(psd, sizeof(ShellDetailsOut))) return E_INVALIDARG;
-            auto alloc = lookup_api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
             size_t len = std::char_traits<char16_t>::length(kCols[iColumn]);
-            WCHAR *buf = alloc ? (WCHAR *)alloc((len + 1) * sizeof(WCHAR)) : nullptr;
+            WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc((len + 1) * sizeof(WCHAR));
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, kCols[iColumn], (len + 1) * sizeof(WCHAR));
             auto *d = (ShellDetailsOut *)psd;

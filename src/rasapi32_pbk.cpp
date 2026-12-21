@@ -22,6 +22,7 @@
 #include "rasapi32_pbk.h"
 #include "fingerprint.h"
 #include "util/flock_ns.h"
+#include "util/k32_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -491,9 +492,7 @@ secret::~secret() { wipe(user); wipe(password); wipe(domain); wipe(psk); wipe(ca
 bool secret_get(bool all_users, DWORD uid, secret *s)
 {
     typedef BOOL (WINAPI *unprot_t)(blob *, WCHAR **, blob *, void *, void *, DWORD, blob *);
-    typedef HANDLE (WINAPI *lfree_t)(HANDLE);
     static const unprot_t unprot = (unprot_t)tt_builtin_lookup("crypt32", "CryptUnprotectData");
-    static const lfree_t lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
     std::string stored;
     if (!tt_reg_private_blob_get(scope(all_users), record_name(all_users, uid).c_str(), &stored) ||
         stored.size() > 0x400000)   /* above 1 MiB EAP data + DPAPI framing */
@@ -503,7 +502,7 @@ bool secret_get(bool all_users, DWORD uid, secret *s)
     /* "RAS1", have, then user, password, domain, psk, callback (UTF-16) and eap (bytes), each with a u32 length */
     std::string plain((const char *)out.pb, out.cb);
     explicit_bzero(out.pb, out.cb);
-    lfree(out.pb);
+    tt_LocalFree(out.pb);
     bool ok = plain.size() >= 8 && !memcmp(plain.data(), "RAS1", 4);
     size_t at = 8;
     auto field = [&](std::string *dst) {
@@ -532,9 +531,7 @@ bool secret_get(bool all_users, DWORD uid, secret *s)
 DWORD secret_put(bool all_users, DWORD uid, const secret &s)
 {
     typedef BOOL (WINAPI *prot_t)(blob *, const WCHAR *, blob *, void *, void *, DWORD, blob *);
-    typedef HANDLE (WINAPI *lfree_t)(HANDLE);
     static const prot_t prot = (prot_t)tt_builtin_lookup("crypt32", "CryptProtectData");
-    static const lfree_t lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
     std::u16string name = record_name(all_users, uid);
     if (!s.have) return tt_reg_private_blob_set(scope(all_users), name.c_str(), nullptr, 0) ? 0 : ERROR_CANNOT_WRITE_PHONEBOOK;
     const std::u16string *w[5] = { &s.user, &s.password, &s.domain, &s.psk, &s.callback };
@@ -553,7 +550,7 @@ DWORD secret_put(bool all_users, DWORD uid, const secret &s)
     wipe(plain);
     if (!ok) return ERROR_ACCESS_DENIED;
     bool stored = tt_reg_private_blob_set(scope(all_users), name.c_str(), out.pb, out.cb);
-    lfree(out.pb);
+    tt_LocalFree(out.pb);
     return stored ? 0 : ERROR_CANNOT_WRITE_PHONEBOOK;
 }
 

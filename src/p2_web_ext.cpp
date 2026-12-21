@@ -13,6 +13,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "com_moniker.h"
+#include "util/com_alloc.h"
 #include <cstring>
 #include <pthread.h>
 #include <stddef.h>
@@ -1131,12 +1132,11 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
     }
 
     auto cbc = api_web<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
-    auto cofree = api_web<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
     ttcom::IBindCtx *bc = nullptr;
     if (cbc) cbc(0, &bc);
     WCHAR *dn = nullptr;
     HRESULT hr = pMk->GetDisplayName(bc, nullptr, &dn);
-    if (dn && cofree) cofree(dn);
+    if (dn) tt_CoTaskMemFree(dn);
     if (bc) bc->Release();
     if (FAILED(hr)) return hr;
     return E_NOTIMPL;

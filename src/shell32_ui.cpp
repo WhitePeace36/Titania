@@ -8,6 +8,7 @@
 #include "nls.h"
 #include "titania.h"
 #include "user.h"
+#include "util/com_alloc.h"
 
 #include <atomic>
 #include <ctype.h>
@@ -524,11 +525,9 @@ bool w_to_acp(const wstr &w, char *dst, size_t cap)
 
 WCHAR *co_dup_w(const wstr &s)
 {
-    auto alloc = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
-    if (!alloc) return nullptr;
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = (WCHAR *)alloc(bytes);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (p) memcpy(p, s.c_str(), bytes);
     return p;
 }

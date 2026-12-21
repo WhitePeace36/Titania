@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <new>
 #include <string>
@@ -129,9 +130,7 @@ public:
         if (hResult != BG_E_NOT_FOUND_) msg = u"Background Intelligent Transfer Service error.";
         size_t len = 0;
         while (msg[len]) len++;
-        auto alloc = api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-        if (!alloc) return E_OUTOFMEMORY;
-        WCHAR *buf = (WCHAR *)alloc((len + 1) * sizeof(WCHAR));
+        WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc((len + 1) * sizeof(WCHAR));
         if (!buf) return E_OUTOFMEMORY;
         for (size_t i = 0; i <= len; i++) buf[i] = (WCHAR)msg[i];
         *pErrorDescription = buf;

@@ -14,6 +14,7 @@
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
+#include "util/k32_alloc.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -2203,19 +2204,15 @@ struct OlePictureImpl final : IPicture_ {
 
         /* 5. Fallback via GDI+ (PNG / JPEG / GIF / TIFF) */
         auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
-        auto galloc = ext_api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-        auto glock = ext_api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-        auto gunlock = ext_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-        auto gfree = ext_api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
         auto gcb = ext_api<int (WINAPI *)(IStream_ *, void **)>("gdiplus", "GdipCreateBitmapFromStream");
         auto gch = ext_api<int (WINAPI *)(void *, HANDLE *, DWORD)>("gdiplus", "GdipCreateHBITMAPFromBitmap");
         auto gdi = ext_api<int (WINAPI *)(void *)>("gdiplus", "GdipDisposeImage");
-        if (csohg && galloc && glock && gunlock && gcb && gch && gdi) {
+        if (csohg && gcb && gch && gdi) {
             pthread_once(&g_gdip_once, init_gdip_once);
-            HANDLE hg = galloc(0x0002 /* GMEM_MOVEABLE */, sz);
+            HANDLE hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, sz);
             if (hg) {
-                void *p = glock(hg);
-                if (p) { memcpy(p, data, sz); gunlock(hg); }
+                void *p = tt_GlobalLock(hg);
+                if (p) { memcpy(p, data, sz); tt_GlobalUnlock(hg); }
                 IStream_ *stm = nullptr;
                 if (csohg(hg, TRUE, &stm) == S_OK && stm) {
                     void *bmp = nullptr;
@@ -2235,8 +2232,8 @@ struct OlePictureImpl final : IPicture_ {
                     } else {
                         stm->Release();
                     }
-                } else if (gfree) {
-                    gfree(hg);
+                } else {
+                    tt_GlobalFree(hg);
                 }
             }
         }

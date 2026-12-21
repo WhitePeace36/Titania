@@ -37,6 +37,7 @@
  *      WerpNotifyLoadStringResourceEx, WerpStringLookup
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "codepage.h"
@@ -793,9 +794,7 @@ static WINAPI BOOL tt_DosPathToSessionPathA(DWORD SessionId, const char *InPath,
     }
     int got_a = tt_utf16_to_acp(reinterpret_cast<const WCHAR *>(res_w.c_str()), -1, buf, need_a);
     if (got_a <= 0) {
-        static void *s_lf;
-        typedef HANDLE (WINAPI *LocalFree_t)(HANDLE);
-        if (auto pLF = builtin_fn<LocalFree_t>(&s_lf, "kernel32", "LocalFree")) pLF((HANDLE)buf);
+        tt_LocalFree((HANDLE)buf);
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);
         return FALSE;
     }

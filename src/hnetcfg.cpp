@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "util/random.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -551,14 +552,11 @@ bool plain_value_variant(const VARIANT &v)
  * releasing a refused copy may run program code. */
 HRESULT capture_value_variant(const VARIANT &src, SharedVariant &out)
 {
-    typedef HRESULT (WINAPI *vci_t)(VARIANT *, const VARIANT *);
-    static const vci_t copy_ind = (vci_t)tt_builtin_lookup("oleaut32", "VariantCopyInd");
     OwnedVariant tmp;
     HRESULT hr;
     if (src.vt & VT_BYREF) {
         if (!src.byref) return E_INVALIDARG;
-        if (!copy_ind) return E_INVALIDARG;
-        hr = copy_ind(&tmp.v, &src);
+        hr = tt_VariantCopyInd(&tmp.v, &src);
     } else {
         hr = tt_VariantCopy(&tmp.v, &src);
     }

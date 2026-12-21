@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
+#include "util/com_alloc.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
@@ -2786,9 +2787,7 @@ static void collect_vfw_video_compressors(const GUID &cat, std::vector<DeviceMon
 static void collect_dmo_monikers(const GUID &dmo_cat, std::vector<DeviceMonikerImpl *> &out)
 {
     typedef HRESULT (WINAPI *dmo_enum_t)(const GUID *, DWORD, DWORD, const void *, DWORD, const void *, IEnumDMO_devenum **);
-    typedef void (WINAPI *co_free_t)(void *);
     auto fn_enum = (dmo_enum_t)tt_builtin_lookup("msdmo", "DMOEnum");
-    auto fn_free = (co_free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
     if (!fn_enum) return;
     IEnumDMO_devenum *en = nullptr;
     if (fn_enum(&dmo_cat, 0, 0, nullptr, 0, nullptr, &en) < 0 || !en) return;
@@ -2801,7 +2800,7 @@ static void collect_dmo_monikers(const GUID &dmo_cat, std::vector<DeviceMonikerI
         std::u16string disp = u"@device:dmo:" + guid_to_u16(clsid) + cat_s;
         if (auto *m = new (std::nothrow) DeviceMonikerImpl(dmo_cat, clsid, std::move(disp), {}, true))
             out.push_back(m);
-        if (name) { if (fn_free) fn_free(name); else tt_heap_free(name); }
+        if (name) tt_CoTaskMemFree(name);
     }
     en->Release();
 }

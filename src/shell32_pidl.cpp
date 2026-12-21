@@ -6,6 +6,8 @@
 #include "shell32_ns.h"
 #include "nls.h"
 #include "util/guest_probe.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -14,6 +16,7 @@
 #include <string.h>
 #include <wctype.h>
 #include <algorithm>
+#include <list>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -26,16 +29,8 @@ namespace {
 
 static constexpr size_t PIDL_MAX_BYTES = 65536;
 
-void *sh_alloc_mem(size_t n)
-{
-    auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T);
-    return fn ? fn(n) : nullptr;
-}
-void sh_free_mem(void *p)
-{
-    if (!p) return;
-    if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(p);
-}
+void *sh_alloc_mem(size_t n) { return tt_CoTaskMemAlloc(n); }
+void sh_free_mem(void *p) { if (p) tt_CoTaskMemFree(p); }
 WCHAR *co_dup_wstr(const wstr &s)
 {
     size_t bytes = 0;
@@ -218,8 +213,14 @@ public:
     ~TempPropRef() { if (b_) b_->unpin(); }
 };
 pthread_mutex_t temp_props_lock = PTHREAD_MUTEX_INITIALIZER;
+constexpr size_t TEMP_PROPS_MAX = 1024;
+std::list<std::string> temp_props_lru;
+struct TempPropEntry {
+    TempPropBox *box;
+    std::list<std::string>::iterator lru_it;
+};
 /* Raw TempPropBox* values so process exit never runs COM Release() from a global destructor. */
-std::unordered_map<std::string, TempPropBox *> temp_props_by_path;
+std::unordered_map<std::string, TempPropEntry> temp_props_by_path;
 
 std::string temp_prop_key(const wstr &path)
 {
@@ -236,7 +237,8 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
         tt::ScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
-            hit = it->second;
+            temp_props_lru.splice(temp_props_lru.begin(), temp_props_lru, it->second.lru_it);
+            hit = it->second.box;
             hit->pin();
         }
     }
@@ -255,17 +257,29 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
     TempPropBox *nb = new (std::nothrow) TempPropBox(ps);
     if (!nb) { ps->Release(); ps->Release(); return nullptr; }
     TempPropBox *win = nullptr;
+    std::vector<TempPropBox *> evicted;
     {
         tt::ScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
-            win = it->second;
+            temp_props_lru.splice(temp_props_lru.begin(), temp_props_lru, it->second.lru_it);
+            win = it->second.box;
             win->pin();
         } else {
-            temp_props_by_path.emplace(std::move(key), nb);
+            while (temp_props_by_path.size() >= TEMP_PROPS_MAX && !temp_props_lru.empty()) {
+                auto oit = temp_props_by_path.find(temp_props_lru.back());
+                if (oit != temp_props_by_path.end()) {
+                    evicted.push_back(oit->second.box);
+                    temp_props_by_path.erase(oit);
+                }
+                temp_props_lru.pop_back();
+            }
+            temp_props_lru.push_front(key);
+            temp_props_by_path.emplace(std::move(key), TempPropEntry{ nb, temp_props_lru.begin() });
             nb = nullptr;
         }
     }
+    for (TempPropBox *ev : evicted) ev->unpin();
     if (!win) return ps;
     if (nb) nb->unpin();
     ps->Release();
@@ -1280,14 +1294,11 @@ public:
     {
         if (!fmt || !med || !tt_shell::can_read(fmt, sizeof(*fmt)) || !tt_shell::can_read(med, sizeof(*med))) return E_INVALIDARG;
         if (!release || med->tymed != 1 /* TYMED_HGLOBAL */ || !(fmt->tymed & 1)) return E_NOTIMPL;
-        auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
-        auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
-        auto gsize   = TT_BUILTIN_FN("kernel32", GlobalSize, SIZE_T, HANDLE);
         auto relmed  = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
-        const uint8_t *src = glock && gunlock && gsize && med->hGlobal ? (const uint8_t *)glock(med->hGlobal) : nullptr;
+        const uint8_t *src = med->hGlobal ? (const uint8_t *)tt_GlobalLock(med->hGlobal) : nullptr;
         if (!src) return E_INVALIDARG;
-        std::vector<uint8_t> data(src, src + gsize(med->hGlobal));
-        gunlock(med->hGlobal);
+        std::vector<uint8_t> data(src, src + tt_GlobalSize(med->hGlobal));
+        tt_GlobalUnlock(med->hGlobal);
         {
             tt::ScopedLock g(lock_);
             Extra *slot = nullptr;
@@ -1383,19 +1394,14 @@ private:
     }
     static HRESULT to_medium(const std::vector<uint8_t> &data, STGMEDIUM_s32 *med)
     {
-        auto galloc  = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
-        auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
-        auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
-        auto gfree   = TT_BUILTIN_FN("kernel32", GlobalFree, HANDLE, HANDLE);
-        if (!galloc || !glock || !gunlock || !gfree) return E_FAIL;
-        HANDLE hg = galloc(0x0042 /* GHND */, data.size());
-        void *dst = hg ? glock(hg) : nullptr;
+        HANDLE hg = tt_GlobalAlloc(0x0042 /* GHND */, data.size());
+        void *dst = hg ? tt_GlobalLock(hg) : nullptr;
         if (!dst) {
-            if (hg) gfree(hg);
+            if (hg) tt_GlobalFree(hg);
             return E_OUTOFMEMORY;
         }
         memcpy(dst, data.data(), data.size());
-        gunlock(hg);
+        tt_GlobalUnlock(hg);
         med->tymed = 1 /* TYMED_HGLOBAL */;
         med->hGlobal = hg;
         med->pUnkForRelease = nullptr;
@@ -2354,17 +2360,14 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     HRESULT hr = pdo->GetData(&fmt, &med);
     if (hr < 0) return hr;
     auto rel_med = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
-    auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
-    auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
-    auto gsize   = TT_BUILTIN_FN("kernel32", GlobalSize, SIZE_T, HANDLE);
-    if (!glock || !gunlock || !gsize || med.tymed != 1 || !med.hGlobal) {
+    if (med.tymed != 1 || !med.hGlobal) {
         if (rel_med) rel_med(&med);
         return E_FAIL;
     }
-    SIZE_T gbytes = gsize(med.hGlobal);
-    const uint8_t *base = (const uint8_t *)glock(med.hGlobal);
+    SIZE_T gbytes = tt_GlobalSize(med.hGlobal);
+    const uint8_t *base = (const uint8_t *)tt_GlobalLock(med.hGlobal);
     if (!base || gbytes < sizeof(CIDA_s32)) {
-        if (base) gunlock(med.hGlobal);
+        if (base) tt_GlobalUnlock(med.hGlobal);
         if (rel_med) rel_med(&med);
         return E_FAIL;
     }
@@ -2373,14 +2376,14 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     size_t need_hdr = 0;
     if (cidl == 0 || !tt::checked_mul((size_t)cidl + 1, sizeof(UINT), &need_hdr) ||
         !tt::checked_add(sizeof(UINT), need_hdr, &need_hdr) || need_hdr > gbytes) {
-        gunlock(med.hGlobal);
+        tt_GlobalUnlock(med.hGlobal);
         if (rel_med) rel_med(&med);
         return E_FAIL;
     }
     UINT parent_off = 0;
     memcpy(&parent_off, base + sizeof(UINT), sizeof(UINT));
     if (parent_off >= gbytes || !safe_pidl_size_bounded(base + parent_off, (size_t)(gbytes - parent_off))) {
-        gunlock(med.hGlobal);
+        tt_GlobalUnlock(med.hGlobal);
         if (rel_med) rel_med(&med);
         return E_FAIL;
     }
@@ -2395,7 +2398,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
         if (hr < 0 || !it) break;
         items.push_back(it);
     }
-    gunlock(med.hGlobal);
+    tt_GlobalUnlock(med.hGlobal);
     if (rel_med) rel_med(&med);
     if (hr < 0) {
         for (auto *it : items) it->Release();

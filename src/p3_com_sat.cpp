@@ -13,6 +13,7 @@
  *   - rometadata(1): MetaDataGetDispenser with real COM IMetaDataDispenserEx / IMetaDataImport
  */
 #include "oleauto.h"
+#include "util/com_alloc.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
 #include "winrt.h"
@@ -254,17 +255,8 @@ namespace {
 
 template <class F> F sat_api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
-void *sat_cotask_alloc(size_t n)
-{
-    auto fn = sat_api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-    return fn ? fn(n) : nullptr;
-}
-void sat_cotask_free(void *p)
-{
-    if (!p) return;
-    auto fn = sat_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-    if (fn) fn(p);
-}
+void *sat_cotask_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
+void sat_cotask_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 
 /* ================================================================== olecli32 (56 exports) */
 

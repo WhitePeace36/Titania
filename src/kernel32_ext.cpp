@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "util/filetime.h"
+#include "util/com_alloc.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -5059,9 +5060,7 @@ static WINAPI LONG tt_GetAppContainerFolderPath(const WCHAR *pszAppContainerSid,
         return (LONG)0x80070057u;
     static const WCHAR la[] = { 'L','O','C','A','L','A','P','P','D','A','T','A',0 };
     std::u16string dir = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local") + u"\\Packages\\" + std::u16string((const char16_t *)pszAppContainerSid, len);
-    auto ca = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    if (!ca) return (LONG)0x8007000Eu;
-    WCHAR *out = (WCHAR *)ca((dir.size() + 1) * sizeof(WCHAR));
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((dir.size() + 1) * sizeof(WCHAR));
     if (!out) return (LONG)0x8007000Eu;
     memcpy(out, dir.data(), dir.size() * sizeof(WCHAR));
     out[dir.size()] = 0;

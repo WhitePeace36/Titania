@@ -13,6 +13,8 @@
 #include "security_internal.h"
 #include "util/guest_probe.h"
 #include "util/sid.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include <atomic>
 #include <memory>
 #include <new>
@@ -62,11 +64,9 @@ static std::unordered_set<void *> g_ads_sd_live;
 
 static WCHAR *ads_alloc_bstr(const std::u16string &s)
 {
-    auto fn = (WCHAR *(WINAPI *)(const WCHAR *))tt_builtin_lookup("oleaut32", "SysAllocString");
-    if (!fn) return nullptr;
     std::vector<WCHAR> tmp(s.size() + 1, 0);
     for (size_t i = 0; i < s.size(); i++) tmp[i] = (WCHAR)s[i];
-    return fn(tmp.data());
+    return tt_SysAllocString(tmp.data());
 }
 
 static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
@@ -489,7 +489,7 @@ static WINAPI void *tt_AllocADsMem(DWORD cb)
 }
 static WINAPI BOOL tt_FreeADsMem(void *p)
 {
-    return !api<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(p);
+    return !tt_LocalFree(p);
 }
 /* ReallocADsMem: a new block of cbNew bytes with the first min(cbOld, cbNew) of the old one; the old block is freed
  * on success only */
@@ -639,12 +639,10 @@ static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
     case ADSTYPE_PRINTABLE_STRING_:
     case ADSTYPE_NUMERIC_STRING_:
     case ADSTYPE_OBJECT_CLASS_: {
-        auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
-        if (!alloc) return E_FAIL;
         size_t slen = 0;
         if (av.strVal && !tt_safe_cwcsnlen(av.strVal, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
-        v.bstrVal = av.strVal ? alloc(av.strVal) : alloc((const WCHAR *)u"");
+        v.bstrVal = av.strVal ? tt_SysAllocString(av.strVal) : tt_SysAllocString((const WCHAR *)u"");
         return v.bstrVal ? S_OK : E_OUTOFMEMORY;
     }
     case ADSTYPE_BOOLEAN_:
@@ -816,15 +814,14 @@ static WINAPI HRESULT tt_AdsTypeToPropVariant(ADSVALUE_ *vals, DWORD count, VARI
     auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
     auto put = api<HRESULT (WINAPI *)(void *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
     auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
-    auto vclear = api<HRESULT (WINAPI *)(VARIANT_ *)>("oleaut32", "VariantClear");
-    if (!create || !put || !destroy || !vclear) return E_FAIL;
+    if (!create || !put || !destroy) return E_FAIL;
     void *sa = create(VT_VARIANT, 0, count);
     if (!sa) return E_OUTOFMEMORY;
     for (LONG i = 0; i < (LONG)count; i++) {
         VARIANT_ v = {};
         HRESULT hr = single_ads_to_variant(vals[i], v);
         if (hr == S_OK) hr = put(sa, &i, &v);
-        vclear(&v);
+        tt_VariantClear((VARIANT *)&v);
         if (hr != S_OK) { destroy(sa); return hr; }
     }
     memset(out_var, 0, sizeof(*out_var));
@@ -912,14 +909,13 @@ template <class F> static HRESULT var_array(DWORD count, VARIANT_ *var, F item)
     auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
     auto put = api<HRESULT (WINAPI *)(void *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
     auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
-    auto vclear = api<HRESULT (WINAPI *)(VARIANT_ *)>("oleaut32", "VariantClear");
     void *sa = create(VT_VARIANT, 0, count);
     if (!sa) { tt_set_last_error(ERROR_SUCCESS); return E_FAIL; }
     for (LONG i = 0; i < (LONG)count; i++) {
         VARIANT_ v = {};
         HRESULT hr = item(i, v);
         if (hr == S_OK) hr = put(sa, &i, &v);   /* a copy */
-        vclear(&v);
+        tt_VariantClear((VARIANT *)&v);
         if (hr != S_OK) { destroy(sa); tt_set_last_error(ERROR_SUCCESS); return hr; }
     }
     var->vt = VT_ARRAY | VT_VARIANT;
@@ -930,14 +926,13 @@ template <class F> static HRESULT var_array(DWORD count, VARIANT_ *var, F item)
 static WINAPI HRESULT tt_ADsBuildVarArrayStr(WCHAR **strs, DWORD count, VARIANT_ *var)
 {
     if (count && !strs) return E_ADS_BAD_PARAMETER;
-    auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
     return var_array(count, var, [&](LONG i, VARIANT_ &v) {
         if (!tt_mem_readable(&strs[i], sizeof(WCHAR *))) return E_ADS_BAD_PARAMETER;
         WCHAR *s = strs[i];
         size_t slen = 0;
         if (s && !tt_safe_cwcsnlen(s, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
-        v.bstrVal = alloc(s);
+        v.bstrVal = tt_SysAllocString(s);
         return v.bstrVal || !s ? S_OK : E_OUTOFMEMORY;
     });
 }
@@ -1019,13 +1014,11 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
         &clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IADsOpenDSObject, &opener);
     if (hr != S_OK) return hr;
-    auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
-    auto sfree = api<void (WINAPI *)(BSTR_)>("oleaut32", "SysFreeString");
-    BSTR_ bp = alloc(path), bu = user ? alloc(user) : nullptr, bw = password ? alloc(password) : nullptr;
+    BSTR_ bp = tt_SysAllocString(path), bu = user ? tt_SysAllocString(user) : nullptr, bw = password ? tt_SysAllocString(password) : nullptr;
     void *disp = nullptr;
     /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
     hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))vtbl(opener)[7])(opener, bp, bu, bw, (LONG)flags, &disp);
-    sfree(bp); sfree(bu); sfree(bw);
+    tt_SysFreeString(bp); tt_SysFreeString(bu); tt_SysFreeString(bw);
     com_release(opener);
     if (hr != S_OK) return hr;
     if (!disp) return E_FAIL;

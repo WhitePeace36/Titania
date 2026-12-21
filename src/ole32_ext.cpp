@@ -21,6 +21,9 @@
 #include "orpc.h"
 #include "ndr.h"
 #include "util/base64.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include <new>
 #include <pthread.h>
 #include <string.h>
@@ -308,8 +311,8 @@ constexpr DWORD WDT_INPROC_CALL_ = 0x48746457u;
 constexpr DWORD WDT_REMOTE_CALL_ = 0x52746457u;
 constexpr DWORD WDT_INPROC64_CALL_ = 0x50746457u;
 
-inline void *co_alloc(size_t n) { return api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(n ? n : 1); }
-inline void co_free(void *p) { if (p) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p); }
+inline void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
+inline void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 inline WCHAR *co_dup_utf8(const char *s)
 {
     int n = tt_utf8_to_utf16(s ? s : "", -1, nullptr, 0);
@@ -1032,21 +1035,21 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         switch (src.tymed) {
         case 1: /* TYMED_HGLOBAL */
             if (src.u.hGlobal) {
-                SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(src.u.hGlobal);
-                HANDLE h = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, sz ? sz : 1);
+                SIZE_T sz = tt_GlobalSize(src.u.hGlobal);
+                HANDLE h = tt_GlobalAlloc(0x0042 /* GHND */, sz ? sz : 1);
                 if (!h) return false;
                 if (sz) {
-                    void *sp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(src.u.hGlobal);
-                    void *dp = sp ? api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h) : nullptr;
+                    void *sp = tt_GlobalLock(src.u.hGlobal);
+                    void *dp = sp ? tt_GlobalLock(h) : nullptr;
                     if (!sp || !dp) {
-                        if (dp) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h);
-                        if (sp) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(src.u.hGlobal);
-                        api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(h);
+                        if (dp) tt_GlobalUnlock(h);
+                        if (sp) tt_GlobalUnlock(src.u.hGlobal);
+                        tt_GlobalFree(h);
                         return false;
                     }
                     memcpy(dp, sp, sz);
-                    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(src.u.hGlobal);
-                    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h);
+                    tt_GlobalUnlock(src.u.hGlobal);
+                    tt_GlobalUnlock(h);
                 }
                 dst.u.hGlobal = h;
             }
@@ -1154,14 +1157,12 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         if (m.tymed == 64 /* TYMED_ENHMF */ && m.u.hEnhMetaFile)
             return api<BOOL (WINAPI *)(HDC, HANDLE, const RECT_ *)>("gdi32", "PlayEnhMetaFile")(hdc, m.u.hEnhMetaFile, rc) ? S_OK : E_FAIL;
         if (m.tymed == 32 /* TYMED_MFPICT */ && m.u.hMetaFilePict) {
-            auto lock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-            auto unlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-            if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(m.u.hMetaFilePict) < sizeof(METAFILEPICT_dc)) return E_FAIL;
-            void *p = lock(m.u.hMetaFilePict);
+            if (tt_GlobalSize(m.u.hMetaFilePict) < sizeof(METAFILEPICT_dc)) return E_FAIL;
+            void *p = tt_GlobalLock(m.u.hMetaFilePict);
             if (!p) return E_FAIL;
             METAFILEPICT_dc mfp;
             memcpy(&mfp, p, sizeof mfp);
-            unlock(m.u.hMetaFilePict);
+            tt_GlobalUnlock(m.u.hMetaFilePict);
             int saved = api<int (WINAPI *)(HDC)>("gdi32", "SaveDC")(hdc);
             api<int (WINAPI *)(HDC, int)>("gdi32", "SetMapMode")(hdc, mfp.mm);
             api<BOOL (WINAPI *)(HDC, int, int, void *)>("gdi32", "SetWindowExtEx")(hdc, mfp.xExt, mfp.yExt, nullptr);
@@ -1172,10 +1173,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             return ok ? S_OK : E_FAIL;
         }
         if (m.tymed == 1 /* TYMED_HGLOBAL: a packed DIB */ && m.u.hGlobal) {
-            auto lock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-            auto unlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-            SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(m.u.hGlobal);
-            const uint8_t *p = (const uint8_t *)lock(m.u.hGlobal);
+            SIZE_T sz = tt_GlobalSize(m.u.hGlobal);
+            const uint8_t *p = (const uint8_t *)tt_GlobalLock(m.u.hGlobal);
             if (!p) return E_FAIL;
             HRESULT hr = E_FAIL;
             uint32_t hsz = 0, ncol = 0, comp = 0;
@@ -1201,7 +1200,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                                                    0 /* DIB_RGB_COLORS */, 0x00CC0020 /* SRCCOPY */) != 0)
                     hr = S_OK;
             }
-            unlock(m.u.hGlobal);
+            tt_GlobalUnlock(m.u.hGlobal);
             return hr;
         }
         if (m.tymed == 16 /* TYMED_GDI */ && m.u.hBitmap) {
@@ -1251,10 +1250,10 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         if (!tt::checked_mul(stride, (size_t)abs_h, &pix_sz)) return nullptr;
         if (pix_sz > MAX_PRES_BYTES || sizeof(BITMAPINFOHEADER_dc) + clr_sz + pix_sz > MAX_PRES_BYTES) return nullptr;
         size_t total = sizeof(BITMAPINFOHEADER_dc) + clr_sz + pix_sz;
-        HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, total);
+        HANDLE hg = tt_GlobalAlloc(0x0042 /* GHND */, total);
         if (!hg) return nullptr;
-        uint8_t *p = (uint8_t *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
-        if (!p) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg); return nullptr; }
+        uint8_t *p = (uint8_t *)tt_GlobalLock(hg);
+        if (!p) { tt_GlobalFree(hg); return nullptr; }
         BITMAPINFOHEADER_dc bih{};
         bih.biSize = sizeof(bih);
         bih.biWidth = bm.bmWidth;
@@ -1267,8 +1266,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         HDC hdc = create_dc(nullptr);
         int lines = hdc ? get_dibits(hdc, hbm, 0, abs_h, p + sizeof(bih) + clr_sz, p, 0 /* DIB_RGB_COLORS */) : 0;
         if (hdc) delete_dc(hdc);
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
-        if (!lines) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg); return nullptr; }
+        tt_GlobalUnlock(hg);
+        if (!lines) { tt_GlobalFree(hg); return nullptr; }
         return hg;
     }
 
@@ -1279,9 +1278,9 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         auto delete_dc = api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC");
         auto create_dib = api<HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT)>("gdi32", "CreateDIBitmap");
         if (!create_dc || !delete_dc || !create_dib) return nullptr;
-        SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(hglob);
+        SIZE_T sz = tt_GlobalSize(hglob);
         if (sz < sizeof(BITMAPINFOHEADER_dc)) return nullptr;
-        const uint8_t *p = (const uint8_t *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hglob);
+        const uint8_t *p = (const uint8_t *)tt_GlobalLock(hglob);
         if (!p) return nullptr;
         BITMAPINFOHEADER_dc bih{};
         memcpy(&bih, p, sizeof(bih));
@@ -1300,7 +1299,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 }
             }
         }
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hglob);
+        tt_GlobalUnlock(hglob);
         return hbm;
     }
 
@@ -1337,12 +1336,12 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     {
         SIZE_ sz = { 0, 0 };
         if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict &&
-            api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(med.u.hMetaFilePict) >= sizeof(METAFILEPICT_dc)) {
-            void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hMetaFilePict);
+            tt_GlobalSize(med.u.hMetaFilePict) >= sizeof(METAFILEPICT_dc)) {
+            void *p = tt_GlobalLock(med.u.hMetaFilePict);
             if (p) {
                 METAFILEPICT_dc mfp;
                 memcpy(&mfp, p, sizeof mfp);
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(med.u.hMetaFilePict);
+                tt_GlobalUnlock(med.u.hMetaFilePict);
                 if (mfp.xExt > 0 && mfp.yExt > 0) { sz.cx = mfp.xExt; sz.cy = mfp.yExt; }
             }
         }
@@ -1377,13 +1376,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             ext_out->cx = orig_xppm > 0 ? (LONG)((w * 100000 + orig_xppm / 2) / orig_xppm) : (LONG)((w * 2540) / logpx);
             ext_out->cy = orig_yppm > 0 ? (LONG)((h * 100000 + orig_yppm / 2) / orig_yppm) : (LONG)((h * 2540) / logpy);
         }
-        HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, dib_sz);
+        HANDLE hg = tt_GlobalAlloc(0x0042 /* GHND */, dib_sz);
         if (!hg) return false;
-        void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
-        if (!dp) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg); return false; }
+        void *dp = tt_GlobalLock(hg);
+        if (!dp) { tt_GlobalFree(hg); return false; }
         memcpy(dp, raw.data() + 14, dib_sz);
         memcpy(dp, &bih, sizeof bih);
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+        tt_GlobalUnlock(hg);
         STGMEDIUM_ m{};
         m.tymed = 1 /* TYMED_HGLOBAL */;
         m.u.hGlobal = hg;
@@ -1406,11 +1405,11 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         memcpy(&inch, raw.data() + 14, 2);
         HANDLE hmf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetMetaFileBitsEx")((UINT)(raw.size() - 22), raw.data() + 22);
         if (!hmf) return false;
-        HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_dc));
+        HANDLE hg = tt_GlobalAlloc(0x0042, sizeof(METAFILEPICT_dc));
         if (!hg) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf); return false; }
-        void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+        void *dp = tt_GlobalLock(hg);
         if (!dp) {
-            api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+            tt_GlobalFree(hg);
             api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf);
             return false;
         }
@@ -1418,7 +1417,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         LONG h = inch ? (LONG)((int64_t)(bottom - top) * 2540 / inch) : 0;
         METAFILEPICT_dc mfp = { 8 /* MM_ANISOTROPIC */, w, h, hmf };
         memcpy(dp, &mfp, sizeof mfp);
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+        tt_GlobalUnlock(hg);
         STGMEDIUM_ m{};
         m.tymed = 32;
         m.u.hMetaFilePict = hg;
@@ -1501,17 +1500,17 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         if (cf == 3 /* CF_METAFILEPICT */) {
             HANDLE hmf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetMetaFileBitsEx")(data_sz, payload);
             if (!hmf) return false;
-            HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_dc));
+            HANDLE hg = tt_GlobalAlloc(0x0042, sizeof(METAFILEPICT_dc));
             if (!hg) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf); return false; }
-            void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+            void *dp = tt_GlobalLock(hg);
             if (!dp) {
-                api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+                tt_GlobalFree(hg);
                 api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf);
                 return false;
             }
             METAFILEPICT_dc mfp = { 8 /* MM_ANISOTROPIC */, (LONG)w, (LONG)h, hmf };
             memcpy(dp, &mfp, sizeof mfp);
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+            tt_GlobalUnlock(hg);
             m.tymed = 32;
             m.u.hMetaFilePict = hg;
         } else if (cf == 14 /* CF_ENHMETAFILE */) {
@@ -1523,15 +1522,15 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             m.tymed = 64;
             m.u.hEnhMetaFile = hemf;
         } else {
-            HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, data_sz);
+            HANDLE hg = tt_GlobalAlloc(0x0042, data_sz);
             if (!hg) return false;
-            void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+            void *dp = tt_GlobalLock(hg);
             if (!dp) {
-                api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+                tt_GlobalFree(hg);
                 return false;
             }
             memcpy(dp, payload, data_sz);
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+            tt_GlobalUnlock(hg);
             m.tymed = 1;
             m.u.hGlobal = hg;
         }
@@ -1547,13 +1546,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     {
         out.clear();
         if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict) {
-            if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(med.u.hMetaFilePict) < sizeof(METAFILEPICT_dc))
+            if (tt_GlobalSize(med.u.hMetaFilePict) < sizeof(METAFILEPICT_dc))
                 return false;
-            void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hMetaFilePict);
+            void *p = tt_GlobalLock(med.u.hMetaFilePict);
             if (!p) return false;
             METAFILEPICT_dc mfp;
             memcpy(&mfp, p, sizeof mfp);
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(med.u.hMetaFilePict);
+            tt_GlobalUnlock(med.u.hMetaFilePict);
             if (!mfp.hMF) return false;
             if (mfp.xExt > 0 && mfp.yExt > 0) { ext.cx = mfp.xExt; ext.cy = mfp.yExt; }
             UINT sz = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetMetaFileBitsEx")(mfp.hMF, 0, nullptr);
@@ -1568,13 +1567,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             return api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileBits")(med.u.hEnhMetaFile, sz, out.data()) == sz;
         }
         if (med.tymed == 1 /* TYMED_HGLOBAL */ && med.u.hGlobal) {
-            SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(med.u.hGlobal);
+            SIZE_T sz = tt_GlobalSize(med.u.hGlobal);
             if (sz > MAX_PRES_BYTES) return false;
-            void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hGlobal);
+            void *p = tt_GlobalLock(med.u.hGlobal);
             if (!p && sz) return false;
             out.resize(sz);
             if (sz) memcpy(out.data(), p, sz);
-            if (p) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(med.u.hGlobal);
+            if (p) tt_GlobalUnlock(med.u.hGlobal);
             return true;
         }
         return false;
@@ -3772,11 +3771,11 @@ static WINAPI HRESULT tt_OleInitializeWOW(DWORD x, DWORD y)
 }
 static WINAPI WCHAR *tt_PropSysAllocString(const WCHAR *s)
 {
-    return api<WCHAR *(WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString")(s);
+    return tt_SysAllocString(s);
 }
 static WINAPI void tt_PropSysFreeString(WCHAR *s)
 {
-    if (s) api<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString")(s);
+    if (s) tt_SysFreeString(s);
 }
 
 /* ================================================================== Monikers */
@@ -4116,11 +4115,11 @@ static WINAPI HANDLE tt_OleMetafilePictFromIconAndLabel(HANDLE hicon, const WCHA
     }
     HANDLE hmf = api<HANDLE (WINAPI *)(HDC)>("gdi32", "CloseMetaFile")(mf);
     if (!hmf) return nullptr;
-    HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, sizeof(METAFILEPICT_));
+    HANDLE hg = tt_GlobalAlloc(0x0042 /* GHND */, sizeof(METAFILEPICT_));
     if (!hg) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf); return nullptr; }
-    METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+    METAFILEPICT_ *mp = (METAFILEPICT_ *)tt_GlobalLock(hg);
     if (!mp) {
-        api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+        tt_GlobalFree(hg);
         api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf);
         return nullptr;
     }
@@ -4128,7 +4127,7 @@ static WINAPI HANDLE tt_OleMetafilePictFromIconAndLabel(HANDLE hicon, const WCHA
     mp->xExt = 1000;
     mp->yExt = 1000;
     mp->hMF = hmf;
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+    tt_GlobalUnlock(hg);
     return hg;
 }
 static WINAPI HANDLE tt_OleGetIconOfClass(const GUID *clsid, const WCHAR *label, BOOL use_type_as_label)
@@ -4358,8 +4357,6 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
         if (!tt_mem_readable(d, 4)) return FALSE;
         DWORD n = 0; memcpy(&n, d, 4);
         if (n > (16u << 20) || (n && !tt_mem_readable(d + 4, n))) return FALSE;
-        typedef WCHAR *(WINAPI *sys_alloc_len_t)(const WCHAR *, UINT);
-        sys_alloc_len_t sys_alloc = api<sys_alloc_len_t>("oleaut32", "SysAllocStringLen");
         if (!n) {
             pvar->pwszVal = nullptr;
             return TRUE;
@@ -4369,7 +4366,7 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
             UINT wlen = n / 2;
             const WCHAR *ws = (const WCHAR *)(d + 4);
             if (wlen > 0 && ws[wlen - 1] == 0) wlen--;
-            pvar->pwszVal = sys_alloc(ws, wlen);
+            pvar->pwszVal = tt_SysAllocStringLen(ws, wlen);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
             return TRUE;
         }
@@ -4378,7 +4375,7 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
         if (src_len > 0 && d[4 + src_len - 1] == 0) src_len--;
         if (src_len == 0) {
             WCHAR empty = 0;
-            pvar->pwszVal = sys_alloc(&empty, 0);
+            pvar->pwszVal = tt_SysAllocStringLen(&empty, 0);
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
             return TRUE;
         }
@@ -4391,7 +4388,7 @@ static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMe
             pvar->vt = VT_EMPTY;
             return FALSE;
         }
-        pvar->pwszVal = sys_alloc(tmp.data(), (UINT)wn);
+        pvar->pwszVal = tt_SysAllocStringLen(tmp.data(), (UINT)wn);
         if (!pvar->pwszVal) { pvar->vt = VT_EMPTY; return FALSE; }
         return TRUE;
     }
@@ -4454,11 +4451,10 @@ static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PM
         PV_ v = {};
         if (!ok || !prop_value(t, d, codepage, &v, pma)) {
             /* what the earlier elements allocated */
-            auto sysfree = api<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
             while (i--) {
                 PV_ e = {};
                 if (string) { e.vt = base; memcpy(&e.ptr, out + i * mem, sizeof e.ptr); } else memcpy(&e, out + i * mem, sizeof e);
-                if (e.vt == VT_BSTR) sysfree(e.pwszVal);
+                if (e.vt == VT_BSTR) tt_SysFreeString(e.pwszVal);
                 else if (e.vt == VT_BLOB) pma_free(pma, e.blob.p);
                 else if (e.vt == VT_LPSTR || e.vt == VT_LPWSTR || e.vt == VT_CLSID) pma_free(pma, e.ptr);
             }
@@ -4541,7 +4537,7 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
     case VT_BSTR: {
         if (var.pwszVal) {
             if ((uintptr_t)var.pwszVal < 4 || !tt_mem_readable((const BYTE *)var.pwszVal - 4, 4)) return nullptr;
-            bstr_wlen = api<UINT (WINAPI *)(const WCHAR *)>("oleaut32", "SysStringLen")(var.pwszVal);
+            bstr_wlen = tt_SysStringLen(var.pwszVal);
             if (bstr_wlen > (8u << 20)) return nullptr;
             if (bstr_wlen) {
                 if (!tt_mem_readable(var.pwszVal, (size_t)bstr_wlen * sizeof(WCHAR))) return nullptr;
@@ -4735,12 +4731,12 @@ static ULONG hmetafilepict_size_e(ULONG *flags, ULONG start, HANDLE *h, DWORD *e
     }
     sz = add_len_checked(sz, 8ull, err);
     if (!*err && h && *h &&
-        api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(*h) >= sizeof(METAFILEPICT_)) {
-        METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(*h);
+        tt_GlobalSize(*h) >= sizeof(METAFILEPICT_)) {
+        METAFILEPICT_ *mp = (METAFILEPICT_ *)tt_GlobalLock(*h);
         if (mp) {
             sz = add_len_checked(sz, 16ull, err); /* mm, xExt, yExt, "User" ptr prefix */
             HANDLE hm = mp->hMF;
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(*h);
+            tt_GlobalUnlock(*h);
             sz = hmetafile_size_e(flags, sz, &hm, err);
         }
     }
@@ -4765,8 +4761,8 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserMarshal(ULONG *flags, unsigned
         return buf;
     }
     /* Lock hv BEFORE writing the ref id so a failed lock emits a consistent NULL ref id */
-    METAFILEPICT_ *mp = (hv && api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(hv) >= sizeof(METAFILEPICT_))
-        ? (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hv) : nullptr;
+    METAFILEPICT_ *mp = (hv && tt_GlobalSize(hv) >= sizeof(METAFILEPICT_))
+        ? (METAFILEPICT_ *)tt_GlobalLock(hv) : nullptr;
     um_put<DWORD>(buf, WDT_REMOTE_CALL_);
     DWORD ref = mp ? (DWORD)(ULONG_PTR)hv : 0u;
     if (mp && !ref) ref = 0x52656631u;
@@ -4777,7 +4773,7 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserMarshal(ULONG *flags, unsigned
     um_put<LONG>(buf, mp->yExt);
     um_put<DWORD>(buf, 0x72657355u /* "User" USER_MARSHAL_PTR_PREFIX */);
     HANDLE hm = mp->hMF;
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hv);
+    tt_GlobalUnlock(hv);
     return tt_HMETAFILE_UserMarshal(flags, buf, &hm);
 }
 static void hmetafilepict_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
@@ -4812,21 +4808,21 @@ static void hmetafilepict_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
         if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
         return;
     }
-    HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_));
+    HANDLE hg = tt_GlobalAlloc(0x0042, sizeof(METAFILEPICT_));
     if (!hg) {
         if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
         w.fail(ndr::RPC_S_OUT_OF_MEMORY);
         return;
     }
-    METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+    METAFILEPICT_ *mp = (METAFILEPICT_ *)tt_GlobalLock(hg);
     if (!mp) {
-        api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+        tt_GlobalFree(hg);
         if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
         w.fail(ndr::RPC_S_OUT_OF_MEMORY);
         return;
     }
     mp->mm = mm; mp->xExt = xe; mp->yExt = ye; mp->hMF = hm;
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+    tt_GlobalUnlock(hg);
     *h = hg;
 }
 static WINAPI unsigned char *tt_HMETAFILEPICT_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
@@ -4839,15 +4835,15 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserUnmarshal(ULONG *flags, unsign
 static WINAPI void tt_HMETAFILEPICT_UserFree(ULONG *flags, HANDLE *h)
 {
     if (um_ctx(flags) != MSHCTX_INPROC_ && h && *h) {
-        if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(*h) >= sizeof(METAFILEPICT_)) {
-            METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(*h);
+        if (tt_GlobalSize(*h) >= sizeof(METAFILEPICT_)) {
+            METAFILEPICT_ *mp = (METAFILEPICT_ *)tt_GlobalLock(*h);
             if (mp) {
                 HANDLE hm = mp->hMF;
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(*h);
+                tt_GlobalUnlock(*h);
                 tt_HMETAFILE_UserFree(flags, &hm);
             }
         }
-        api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(*h);
+        tt_GlobalFree(*h);
         *h = nullptr;
     }
 }
@@ -5976,7 +5972,7 @@ static WINAPI HRESULT tt_ReadStringStream(IStream *pstm, WCHAR **ppsz)
     got = 0;
     hr = pstm->Read(s, cb, &got);
     if (hr < 0 || got != cb) {
-        api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(s);
+        tt_CoTaskMemFree(s);
         return hr < 0 ? hr : (HRESULT)0x8003001E;
     }
     s[cb / sizeof(WCHAR) - 1] = 0;
@@ -6130,20 +6126,16 @@ static WINAPI HRESULT tt_StgOpenStorageOnHandle(HANDLE hStream, DWORD grfMode, v
     auto get_size = api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx");
     auto set_pos = api<BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD)>("kernel32", "SetFilePointerEx");
     auto read_file = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
-    auto g_alloc = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-    auto g_lock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    auto g_unlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    auto g_free = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
     auto create_lb = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal");
     auto open_lb = api<HRESULT (WINAPI *)(void *, void *, DWORD, void *, DWORD, IStorage **)>("ole32", "StgOpenStorageOnILockBytes");
-    if (!get_size || !set_pos || !read_file || !g_alloc || !g_lock || !g_unlock || !g_free || !create_lb || !open_lb)
+    if (!get_size || !set_pos || !read_file || !create_lb || !open_lb)
         return E_NOTIMPL;
     int64_t fsz = 0;
     if (!get_size(hStream, &fsz) || fsz < 0 || fsz > (64ll << 20)) return (HRESULT)0x80030006; /* STG_E_INVALIDHANDLE */
-    HANDLE hmem = g_alloc(0x0002 /* GMEM_MOVEABLE */, (SIZE_T)(fsz ? fsz : 1));
+    HANDLE hmem = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, (SIZE_T)(fsz ? fsz : 1));
     if (!hmem) return E_OUTOFMEMORY;
-    void *ptr = g_lock(hmem);
-    if (!ptr) { g_free(hmem); return E_OUTOFMEMORY; }
+    void *ptr = tt_GlobalLock(hmem);
+    if (!ptr) { tt_GlobalFree(hmem); return E_OUTOFMEMORY; }
     int64_t orig = 0;
     set_pos(hStream, 0, &orig, 1 /* FILE_CURRENT */);
     set_pos(hStream, 0, nullptr, 0 /* FILE_BEGIN */);
@@ -6155,10 +6147,10 @@ static WINAPI HRESULT tt_StgOpenStorageOnHandle(HANDLE hStream, DWORD grfMode, v
         total += got;
     }
     set_pos(hStream, orig, nullptr, 0 /* FILE_BEGIN */);
-    g_unlock(hmem);
+    tt_GlobalUnlock(hmem);
     void *lb = nullptr;
     HRESULT hr = create_lb(hmem, TRUE, &lb);
-    if (hr < 0 || !lb) { g_free(hmem); return hr < 0 ? hr : E_OUTOFMEMORY; }
+    if (hr < 0 || !lb) { tt_GlobalFree(hmem); return hr < 0 ? hr : E_OUTOFMEMORY; }
     IStorage *stg = nullptr;
     hr = open_lb(lb, nullptr, grfMode, nullptr, 0, &stg);
     ((tt::IUnknown *)lb)->Release();

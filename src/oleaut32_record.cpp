@@ -10,6 +10,8 @@
  * other fields matches, other GUIDs do not). Fixed arrays and pointers inside a record are plain bytes.
  */
 #include "oaidl.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -24,13 +26,12 @@ constexpr WORD TYPEFLAG_FDISPATCHABLE = 0x1000, INVOKE_PROPERTYPUT = 4, INVOKE_P
 constexpr int MAX_NEST = 16;
 TT_GUID(IID_IRecordInfo, 0x0000002F, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 
-void *task_alloc(size_t n) { return fn<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(n); }
-void task_free(void *p) { if (p) fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p); }
+void *task_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
+void task_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 BSTR bstr_copy(BSTR s)
 {
     if (!s) return nullptr;
-    UINT n = fn<UINT (WINAPI *)(BSTR)>("oleaut32", "SysStringByteLen")(s);
-    return fn<BSTR (WINAPI *)(const char *, UINT)>("oleaut32", "SysAllocStringByteLen")((const char *)s, n);
+    return tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s));
 }
 HRESULT sa_copy(void *sa, void **out) { return fn<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayCopy")(sa, out); }
 void sa_destroy(void *sa) { if (sa) fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy")(sa); }
@@ -207,7 +208,7 @@ public:
         if (f->vt == VT_VARIANT) {
             if (!copy) { tt_VariantClear((VARIANT *)p); *(VARIANT *)p = *src; return S_OK; }
             VARIANT t; tt_VariantInit(&t);
-            if ((hr = fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *)>("oleaut32", "VariantCopyInd")(&t, src)) < 0) return hr;
+            if ((hr = tt_VariantCopyInd(&t, src)) < 0) return hr;
             tt_VariantClear((VARIANT *)p); *(VARIANT *)p = t;
             return S_OK;
         }

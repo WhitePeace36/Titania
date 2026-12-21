@@ -24,6 +24,8 @@
 #include "rtworkq.h"
 #include "wasapi_com.h"
 #include "util/clock_sync.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -3583,9 +3585,7 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
 
     /* Enumerate active capture endpoints via mmdevapi so MF matches WASAPI 1:1. */
     typedef HRESULT (WINAPI *gco_t)(const GUID *, const GUID *, void **);
-    typedef void (WINAPI *cotaskfree_t)(void *);
     static const gco_t mm_gco = (gco_t)tt_builtin_lookup("mmdevapi", "DllGetClassObject");
-    static const cotaskfree_t co_free_fn = (cotaskfree_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
 
     *sources = nullptr;
     *count = 0;
@@ -3630,7 +3630,7 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
         DeviceSourceActivate *act = new (std::nothrow) DeviceSourceActivate();
         if (!act) {
             for (UINT k = 0; k < out_n; k++) arr[k]->Release();
-            co_free_fn(arr);
+            tt_CoTaskMemFree(arr);
             for (size_t k = di; k < devs.size(); k++) devs[k]->Release();
             return E_OUTOFMEMORY;
         }
@@ -3643,7 +3643,7 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
             sym.append((const char16_t *)id, tt_wcslen(id));
             sym.append(u"#{2eef81be-33fa-4800-9670-1cd474972c3f}");
             act->SetString(MF_DEVSOURCE_ATTR_AUDCAP_SYMLINK, (const WCHAR *)sym.c_str());
-            co_free_fn(id);
+            tt_CoTaskMemFree(id);
         }
         IPropertyStore_mf *ps = nullptr;
         if (d->OpenPropertyStore(0 /* STGM_READ */, &ps) >= 0 && ps) {
@@ -5023,12 +5023,7 @@ HRESULT WINAPI SequencerSourceIface::GetPresentationContext(IMFPresentationDescr
 HRESULT WINAPI SequencerSourceIface::UpdateTopology(DWORD dwId, IMFTopology_ *pTopology) { return owner_->update_topology(dwId, pTopology); }
 HRESULT WINAPI SequencerSourceIface::UpdateTopologyFlags(DWORD dwId, DWORD dwFlags) { return owner_->update_topology_flags(dwId, dwFlags); }
 
-WCHAR *mf_bstr_alloc_len(const WCHAR *s, UINT len)
-{
-    typedef WCHAR *(WINAPI *fn_t)(const WCHAR *, UINT);
-    static const fn_t fn = (fn_t)tt_builtin_lookup("oleaut32", "SysAllocStringLen");
-    return fn ? fn(s, len) : nullptr;
-}
+WCHAR *mf_bstr_alloc_len(const WCHAR *s, UINT len) { return tt_SysAllocStringLen(s, len); }
 
 class NamedPropertyStore final : public tt::Com<NamedPropertyStore, INamedPropertyStore_mf> {
     struct PropBox {

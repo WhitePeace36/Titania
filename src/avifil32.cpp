@@ -13,6 +13,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guid.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 #include "ffmpeg_libs.h"
 #ifdef TT_HAVE_FFMPEG
@@ -4753,10 +4754,10 @@ static pthread_once_t g_kglobal_once = PTHREAD_ONCE_INIT;
 
 static void init_kglobal()
 {
-    g_kglobal.GlobalLock   = (decltype(g_kglobal.GlobalLock))tt_builtin_lookup("kernel32", "GlobalLock");
-    g_kglobal.GlobalUnlock = (decltype(g_kglobal.GlobalUnlock))tt_builtin_lookup("kernel32", "GlobalUnlock");
-    g_kglobal.GlobalSize   = (decltype(g_kglobal.GlobalSize))tt_builtin_lookup("kernel32", "GlobalSize");
-    g_kglobal.GlobalFree   = (decltype(g_kglobal.GlobalFree))tt_builtin_lookup("kernel32", "GlobalFree");
+    g_kglobal.GlobalLock   = tt_GlobalLock;
+    g_kglobal.GlobalUnlock = tt_GlobalUnlock;
+    g_kglobal.GlobalSize   = tt_GlobalSize;
+    g_kglobal.GlobalFree   = tt_GlobalFree;
 }
 
 } // anonymous namespace

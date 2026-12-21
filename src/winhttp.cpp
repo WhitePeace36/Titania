@@ -20,6 +20,7 @@
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
+#include "util/k32_alloc.h"
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <atomic>
@@ -745,34 +746,28 @@ static WINAPI DWORD tt_WinHttpGetProxyResultEx(void *resolver, PROXY_RESULT_EX *
 static WINAPI void tt_WinHttpFreeProxyResult(PROXY_RESULT *result)
 {
     if (!result || !tt_mem_writable(result, sizeof *result)) return;
-    typedef void *(WINAPI *local_free_t)(void *);
-    local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");   /* wdup's allocator */
-    if (!lf) return;
     if (result->pEntries) {
         size_t bytes = 0;
         if (result->cEntries &&
             !__builtin_mul_overflow((size_t)result->cEntries, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
             tt_mem_readable(result->pEntries, bytes)) {
-            for (DWORD i = 0; i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
+            for (DWORD i = 0; i < result->cEntries; i++) tt_LocalFree(result->pEntries[i].pwszProxy);
         }
-        lf(result->pEntries);
+        tt_LocalFree(result->pEntries);
     }
     result->cEntries = 0; result->pEntries = nullptr;
 }
 static WINAPI void tt_WinHttpFreeProxyResultEx(PROXY_RESULT_EX *result)
 {
     if (!result || !tt_mem_writable(result, sizeof *result)) return;
-    typedef void *(WINAPI *local_free_t)(void *);
-    local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
-    if (!lf) return;
     if (result->pEntries) {
         size_t bytes = 0;
         if (result->cEntries &&
             !__builtin_mul_overflow((size_t)result->cEntries, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
             tt_mem_readable(result->pEntries, bytes)) {
-            for (DWORD i = 0; i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
+            for (DWORD i = 0; i < result->cEntries; i++) tt_LocalFree(result->pEntries[i].pwszProxy);
         }
-        lf(result->pEntries);
+        tt_LocalFree(result->pEntries);
     }
     result->cEntries = 0;
     result->pEntries = nullptr;
@@ -793,18 +788,14 @@ static WINAPI DWORD tt_WinHttpGetProxySettingsVersion(void *session, DWORD *vers
 static WINAPI void tt_WinHttpFreeProxySettings(PROXY_SETTINGS *settings)
 {
     if (!settings || !tt_mem_writable(settings, sizeof *settings)) return;
-    typedef void *(WINAPI *local_free_t)(void *);
-    local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
-    if (lf) {
-        if (settings->pwszConnectionName) lf(settings->pwszConnectionName);
-        if (settings->pwszProxy) lf(settings->pwszProxy);
-        if (settings->pwszProxyBypass) lf(settings->pwszProxyBypass);
-        if (settings->pwszAutoconfigUrl) lf(settings->pwszAutoconfigUrl);
-        if (settings->pwszAutoconfigSecondaryUrl) lf(settings->pwszAutoconfigSecondaryUrl);
-        if (settings->pwszLastKnownGoodAutoConfigUrl) lf(settings->pwszLastKnownGoodAutoConfigUrl);
-        if (settings->pdwDetectedInterfaceIp) lf(settings->pdwDetectedInterfaceIp);
-        if (settings->pNetworkKeys) lf(settings->pNetworkKeys);
-    }
+    if (settings->pwszConnectionName) tt_LocalFree(settings->pwszConnectionName);
+    if (settings->pwszProxy) tt_LocalFree(settings->pwszProxy);
+    if (settings->pwszProxyBypass) tt_LocalFree(settings->pwszProxyBypass);
+    if (settings->pwszAutoconfigUrl) tt_LocalFree(settings->pwszAutoconfigUrl);
+    if (settings->pwszAutoconfigSecondaryUrl) tt_LocalFree(settings->pwszAutoconfigSecondaryUrl);
+    if (settings->pwszLastKnownGoodAutoConfigUrl) tt_LocalFree(settings->pwszLastKnownGoodAutoConfigUrl);
+    if (settings->pdwDetectedInterfaceIp) tt_LocalFree(settings->pdwDetectedInterfaceIp);
+    if (settings->pNetworkKeys) tt_LocalFree(settings->pNetworkKeys);
     memset(settings, 0, sizeof *settings);
 }
 static WINAPI DWORD tt_WinHttpReadProxySettings(void *session, const WCHAR *connection, BOOL use_defaults,
@@ -1773,9 +1764,8 @@ static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
         ci.dwKeySize = t.bits;   /* protocol, signature and encryption names: "not used", always null on Windows */
         cr::cert_free(leaf);
         if (!ci.lpszSubjectInfo || !ci.lpszIssuerInfo) {
-            typedef void *(WINAPI *local_free_t)(void *);
-            static const local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
-            if (lf) { lf(ci.lpszSubjectInfo); lf(ci.lpszIssuerInfo); }
+            tt_LocalFree(ci.lpszSubjectInfo);
+            tt_LocalFree(ci.lpszIssuerInfo);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
         }
         memcpy(buf, &ci, sizeof ci); *len = need; return TRUE;
@@ -3388,11 +3378,7 @@ void *g_wh_svchost_globals;
 
 void wh_local_free(void *p)
 {
-    if (!p) return;
-    typedef void *(WINAPI *lf_t)(void *);
-    static void *slot;
-    auto lf = (lf_t)tt_cached_builtin(&slot, "kernel32", "LocalFree");
-    if (lf) lf(p);
+    if (p) tt_LocalFree(p);
 }
 void notify_proxy_change(uint64_t flags)
 {

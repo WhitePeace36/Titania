@@ -12,6 +12,7 @@
  * re-acquiring the lock so reentrant callbacks cannot cause deadlocks or use-after-free.
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "nls.h"
 #include "user.h"
 #include <pthread.h>
@@ -907,20 +908,16 @@ static LRESULT WINAPI raw_dde_srv_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (m == 0x03E8 /* WM_DDE_EXECUTE */) {
         HWND cli = (HWND)wp;
         HANDLE hMem = (HANDLE)lp;
-        auto gl  = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalLock");
-        auto gu  = (BOOL (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalUnlock");
-        auto gf  = (void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalFree");
-        auto gsz = (SIZE_T (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GlobalSize");
         auto pack = (LPARAM (WINAPI *)(UINT, UINT_PTR, UINT_PTR))tt_builtin_lookup("user32", "PackDDElParam");
         auto pm  = (BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "PostMessageW");
 
         std::vector<uint8_t> bytes;
-        if (hMem && gl && gu && gsz) {
-            SIZE_T sz = gsz(hMem);
+        if (hMem) {
+            SIZE_T sz = tt_GlobalSize(hMem);
             if (sz > 0 && sz <= (16u << 20)) {
-                if (void *p = gl(hMem)) {
+                if (void *p = tt_GlobalLock(hMem)) {
                     bytes.assign((const uint8_t *)p, (const uint8_t *)p + sz);
-                    gu(hMem);
+                    tt_GlobalUnlock(hMem);
                 }
             }
         }
@@ -953,7 +950,7 @@ static LRESULT WINAPI raw_dde_srv_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             LPARAM ack_lp = pack(0x03E4 /* WM_DDE_ACK */, status, (UINT_PTR)hMem);
             pm(cli, 0x03E4, (WPARAM)h, ack_lp);
         }
-        if (foreign_cli && hMem && gf) gf(hMem);
+        if (foreign_cli && hMem) tt_GlobalFree(hMem);
         pthread_mutex_lock(&dde_lock);
         if (hData) data_handles.erase((uintptr_t)hData);
         if (hszTop) hsz_release_internal_ref_locked(hszTop);
@@ -1090,11 +1087,6 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
 
     typedef WORD (WINAPI *gaa_t)(const WCHAR *);
     typedef WORD (WINAPI *gda_t)(WORD);
-    typedef void *(WINAPI *ga_t)(UINT, SIZE_T);
-    typedef void *(WINAPI *gl_t)(void *);
-    typedef BOOL (WINAPI *gu_t)(void *);
-    typedef void *(WINAPI *gf_t)(void *);
-    typedef SIZE_T (WINAPI *gsz_t)(void *);
     typedef LPARAM (WINAPI *pack_t)(UINT, UINT_PTR, UINT_PTR);
     typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
     typedef BOOL (WINAPI *free_lp_t)(UINT, LPARAM);
@@ -1105,11 +1097,6 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
     auto gaa = (gaa_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
     auto gda = (gda_t)tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
-    auto ga = (ga_t)tt_builtin_lookup("kernel32", "GlobalAlloc");
-    auto gl = (gl_t)tt_builtin_lookup("kernel32", "GlobalLock");
-    auto gu = (gu_t)tt_builtin_lookup("kernel32", "GlobalUnlock");
-    auto gf = (gf_t)tt_builtin_lookup("kernel32", "GlobalFree");
-    auto gsz = (gsz_t)tt_builtin_lookup("kernel32", "GlobalSize");
     auto pack = (pack_t)tt_builtin_lookup("user32", "PackDDElParam");
     auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
     auto free_lp = (free_lp_t)tt_builtin_lookup("user32", "FreeDDElParam");
@@ -1118,7 +1105,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     auto peek = (peek_t)tt_builtin_lookup("user32", "PeekMessageW");
     auto disp = (disp_t)tt_builtin_lookup("user32", "DispatchMessageW");
     auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
-    if (!gaa || !gda || !ga || !gl || !gu || !gf || !gsz || !pack || !unpack || !free_lp || !pm || !swl || !peek || !disp || !mwmo) {
+    if (!gaa || !gda || !pack || !unpack || !free_lp || !pm || !swl || !peek || !disp || !mwmo) {
         pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SYS_ERROR_); pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
@@ -1134,34 +1121,34 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         posted = pm(srv_hwnd, 0x03E6 /* WM_DDE_REQUEST */, (WPARAM)cli_hwnd, lp);
     } else if (base_type == XTYP_POKE_) {
         aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
-        void *hg = ga(0x0002 /* GMEM_MOVEABLE */, 4 + in_len);
+        void *hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, 4 + in_len);
         if (hg) {
-            BYTE *p = (BYTE *)gl(hg);
+            BYTE *p = (BYTE *)tt_GlobalLock(hg);
             if (p) {
                 WORD flags = 0x2000; /* fRelease = TRUE */
                 SHORT fmt = (SHORT)wFmt;
                 memcpy(p, &flags, 2);
                 memcpy(p + 2, &fmt, 2);
                 if (in_len) memcpy(p + 4, in_bytes, in_len);
-                gu(hg);
+                tt_GlobalUnlock(hg);
                 LPARAM lp = pack(0x03E7 /* WM_DDE_POKE */, (UINT_PTR)hg, aItem);
                 posted = pm(srv_hwnd, 0x03E7 /* WM_DDE_POKE */, (WPARAM)cli_hwnd, lp);
                 if (posted) sent_hg = hg;
-                else { free_lp(0x03E7, lp); gf(hg); }
-            } else gf(hg);
+                else { free_lp(0x03E7, lp); tt_GlobalFree(hg); }
+            } else tt_GlobalFree(hg);
         }
     } else if (base_type == XTYP_EXECUTE_) {
-        void *hg = ga(0x0002 /* GMEM_MOVEABLE */, in_len ? in_len : 1);
+        void *hg = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, in_len ? in_len : 1);
         if (hg) {
-            BYTE *p = (BYTE *)gl(hg);
+            BYTE *p = (BYTE *)tt_GlobalLock(hg);
             if (p) {
                 if (in_len) memcpy(p, in_bytes, in_len);
                 else p[0] = 0;
-                gu(hg);
+                tt_GlobalUnlock(hg);
                 posted = pm(srv_hwnd, 0x03E8 /* WM_DDE_EXECUTE */, (WPARAM)cli_hwnd, (LPARAM)hg);
                 if (posted) sent_hg = hg;
-                else gf(hg);
-            } else gf(hg);
+                else tt_GlobalFree(hg);
+            } else tt_GlobalFree(hg);
         }
     }
     if (!posted) {
@@ -1189,7 +1176,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
 
     if (!st.got_reply) {
-        if (sent_hg) gf(sent_hg);
+        if (sent_hg) tt_GlobalFree(sent_hg);
         if (aItem) gda(aItem);
         pthread_mutex_lock(&dde_lock);
         DWORD err = base_type == XTYP_POKE_ ? DMLERR_POKEACKTIMEOUT_ : base_type == XTYP_EXECUTE_ ? DMLERR_EXECACKTIMEOUT_ : DMLERR_DATAACKTIMEOUT_;
@@ -1203,8 +1190,8 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         free_lp(0x03E5, st.reply_lp);
         HANDLE res_h = nullptr;
         if (lo) {
-            SIZE_T sz = gsz((void *)lo);
-            BYTE *p = (BYTE *)gl((void *)lo);
+            SIZE_T sz = tt_GlobalSize((void *)lo);
+            BYTE *p = (BYTE *)tt_GlobalLock((void *)lo);
             if (p && sz >= 4) {
                 WORD flags = 0; SHORT fmt = 0;
                 memcpy(&flags, p, 2);
@@ -1212,7 +1199,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                 pthread_mutex_lock(&dde_lock);
                 res_h = data_alloc_locked(cli_inst_id, p + 4, (size_t)(sz - 4), 0, (UINT)(USHORT)fmt, false);
                 pthread_mutex_unlock(&dde_lock);
-                gu((void *)lo);
+                tt_GlobalUnlock((void *)lo);
                 if (flags & 0x8000 /* fAckReq */) {
                     LPARAM ack_lp = pack(0x03E4 /* WM_DDE_ACK */, 0x8000 /* DDE_FACK */, hi);
                     if (pm(srv_hwnd, 0x03E4 /* WM_DDE_ACK */, (WPARAM)cli_hwnd, ack_lp)) {
@@ -1221,8 +1208,8 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                         free_lp(0x03E4, ack_lp);
                     }
                 }
-                if (flags & 0x2000 /* fRelease */) gf((void *)lo);
-            } else if (p) gu((void *)lo);
+                if (flags & 0x2000 /* fRelease */) tt_GlobalFree((void *)lo);
+            } else if (p) tt_GlobalUnlock((void *)lo);
         }
         if (aItem) gda(aItem);
         if (pdwResult) *pdwResult = 0 /* DDE_FNOTPROCESSED */;
@@ -1238,7 +1225,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         free_lp(0x03E4, st.reply_lp);
         DWORD status = (DWORD)(WORD)lo;
         if (sent_hg && (base_type == XTYP_EXECUTE_ || (base_type == XTYP_POKE_ && !(status & 0x8000 /* DDE_FACK */))))
-            gf(sent_hg);
+            tt_GlobalFree(sent_hg);
         if (pdwResult) *pdwResult = status;
         if (base_type == XTYP_REQUEST_) {
             pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
@@ -1248,7 +1235,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (sent_hg) gf(sent_hg);
+    if (sent_hg) tt_GlobalFree(sent_hg);
     pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SERVER_DIED_); pthread_mutex_unlock(&dde_lock);
     return nullptr;
 }

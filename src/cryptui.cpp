@@ -6,6 +6,7 @@
  * invoke caller callbacks where applicable, and cancel cleanly without hanging in headless mode.
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "crypt_int.h"
 #include <cstdio>
 #include <cstdlib>
@@ -1680,9 +1681,7 @@ static WINAPI LONG tt_RetrievePKCS7FromCA(const WCHAR *pwszCALocation, const WCH
 static WINAPI void tt_WizardFree(void *pv)
 {
     if (!pv) return;
-    using local_free_t = void *(WINAPI *)(void *);
-    if (auto fn = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree"))
-        fn(pv);
+    tt_LocalFree(pv);
 }
 
 TT_EXPORTS("cryptui", cryptui,

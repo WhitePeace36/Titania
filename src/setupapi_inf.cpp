@@ -27,6 +27,7 @@
 #include "msi.h"
 #include "cab.h"
 #include "com_server.h"
+#include "util/k32_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -4536,9 +4537,8 @@ WINAPI DWORD tt_SetupGetFileCompressionInfoW(const WCHAR *src, WCHAR **actual_ou
     DWORD ssz = 0, dsz = 0, err = 0;
     UINT ct = 0;
     if (!probe_compression_info(s, actual, ssz, dsz, ct, err)) { set_error(err); return err; }
-    typedef void *(WINAPI *la_t)(UINT, SIZE_T);
     size_t bytes = (actual.size() + 1) * sizeof(WCHAR);
-    WCHAR *p = (WCHAR *)k32<la_t>("LocalAlloc")(0 /* LMEM_FIXED */, bytes);
+    WCHAR *p = (WCHAR *)tt_LocalAlloc(0 /* LMEM_FIXED */, bytes);
     if (!p) return ERR_NOT_ENOUGH_MEMORY;
     memcpy(p, actual.c_str(), bytes);
     *actual_out = p;
@@ -4563,8 +4563,7 @@ WINAPI DWORD tt_SetupGetFileCompressionInfoA(const char *src, char **actual_out,
     UINT ct = 0;
     if (!probe_compression_info(s, actual, ssz, dsz, ct, err)) { set_error(err); return err; }
     std::string a = u16_to_ansi(actual);
-    typedef void *(WINAPI *la_t)(UINT, SIZE_T);
-    char *p = (char *)k32<la_t>("LocalAlloc")(0, a.size() + 1);
+    char *p = (char *)tt_LocalAlloc(0, a.size() + 1);
     if (!p) return ERR_NOT_ENOUGH_MEMORY;
     memcpy(p, a.c_str(), a.size() + 1);
     *actual_out = p;

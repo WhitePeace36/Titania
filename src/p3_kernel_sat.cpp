@@ -14,6 +14,8 @@
 #include "fingerprint.h"
 #include "util/tpm.h"
 #include "com.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include "proclist.h"
 #include <sys/stat.h>
 #include <unistd.h>
@@ -235,12 +237,7 @@ static WINAPI BOOLEAN tt_WinStationEnumerateW(HANDLE hServer, SESSIONIDW_ **ppSe
 
 static WINAPI BOOLEAN tt_WinStationFreeMemory(void *pBuffer)
 {
-    if (pBuffer) {
-        typedef HANDLE (WINAPI *lf_t)(HANDLE);
-        static void *s;
-        auto lf = (lf_t)tt_cached_builtin(&s, "kernel32", "LocalFree");
-        if (lf) lf(pBuffer);
-    }
+    if (pBuffer) tt_LocalFree(pBuffer);
     return TRUE;
 }
 
@@ -1995,17 +1992,12 @@ static WINAPI HRESULT tt_ShouldBlockRevert(const WCHAR *wszVolumeName, BOOLEAN *
 static WINAPI void tt_VssFreeSnapshotPropertiesInternal(VSS_SNAPSHOT_PROP_ *pProp)
 {
     if (!pProp || !tt_mem_writable(pProp, sizeof(VSS_SNAPSHOT_PROP_))) return;
-    typedef void (WINAPI *free_t)(void *);
-    static void *s_;
-    auto cofree = (free_t)tt_cached_builtin(&s_, "ole32", "CoTaskMemFree");
-    if (cofree) {
-        if (pProp->m_pwszSnapshotDeviceObject) cofree(pProp->m_pwszSnapshotDeviceObject);
-        if (pProp->m_pwszOriginalVolumeName) cofree(pProp->m_pwszOriginalVolumeName);
-        if (pProp->m_pwszOriginatingMachine) cofree(pProp->m_pwszOriginatingMachine);
-        if (pProp->m_pwszServiceMachine) cofree(pProp->m_pwszServiceMachine);
-        if (pProp->m_pwszExposedName) cofree(pProp->m_pwszExposedName);
-        if (pProp->m_pwszExposedPath) cofree(pProp->m_pwszExposedPath);
-    }
+    if (pProp->m_pwszSnapshotDeviceObject) tt_CoTaskMemFree(pProp->m_pwszSnapshotDeviceObject);
+    if (pProp->m_pwszOriginalVolumeName) tt_CoTaskMemFree(pProp->m_pwszOriginalVolumeName);
+    if (pProp->m_pwszOriginatingMachine) tt_CoTaskMemFree(pProp->m_pwszOriginatingMachine);
+    if (pProp->m_pwszServiceMachine) tt_CoTaskMemFree(pProp->m_pwszServiceMachine);
+    if (pProp->m_pwszExposedName) tt_CoTaskMemFree(pProp->m_pwszExposedName);
+    if (pProp->m_pwszExposedPath) tt_CoTaskMemFree(pProp->m_pwszExposedPath);
     memset(pProp, 0, sizeof(VSS_SNAPSHOT_PROP_));
 }
 

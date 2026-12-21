@@ -18,6 +18,7 @@
  *    STGM_CONVERT wraps an existing file's bytes in a "\1CONTENTS" stream (STG_S_CONVERTED).
  */
 #include "ole32_storage.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <string.h>
 #include <algorithm>
@@ -1431,7 +1432,7 @@ static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, D
     HRESULT hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */);
     if (hr < 0) return hr;
     ustr path = wstr(st.pwcsName ? st.pwcsName : name);
-    api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(st.pwcsName);
+    tt_CoTaskMemFree(st.pwcsName);
     priority->Release();
     return open_docfile((const WCHAR *)path.c_str(), mode, exclude, out);
 }

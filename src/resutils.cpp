@@ -3,6 +3,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/k32_alloc.h"
 #include <atomic>
 #include <ctype.h>
 #include <set>
@@ -100,11 +101,7 @@ struct SERVICE_STATUS_ {
 
 static void resutil_local_free(void *p)
 {
-    if (!p) return;
-    typedef HANDLE (WINAPI *lf_t)(HANDLE);
-    static void *s_;
-    auto lf = (lf_t)tt_cached_builtin(&s_, "kernel32", "LocalFree");
-    if (lf) lf(p);
+    if (p) tt_LocalFree(p);
 }
 
 static bool wstr_ieq_n(const WCHAR *a, size_t alen, const WCHAR *b, size_t blen)

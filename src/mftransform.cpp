@@ -19,6 +19,7 @@
 #include "mf_dxva_ifaces.h"
 #include "com_server.h"
 #include "util/mpeg_audio.h"
+#include "util/com_alloc.h"
 #include <deque>
 #include <new>
 
@@ -2577,12 +2578,7 @@ static_assert(sizeof(BITMAPINFOHEADER_mft) == 40, "BITMAPINFOHEADER ABI size");
 static_assert(sizeof(VIDEOINFOHEADER_mft) == 88, "VIDEOINFOHEADER ABI size");
 static_assert(sizeof(VIDEOINFOHEADER2_mft) == 112, "VIDEOINFOHEADER2 ABI size");
 
-static void *co_task_alloc_mft(size_t sz)
-{
-    typedef void *(WINAPI *alloc_t)(SIZE_T);
-    static const alloc_t fn = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    return fn ? fn(sz) : nullptr;
-}
+static void *co_task_alloc_mft(size_t sz) { return tt_CoTaskMemAlloc(sz); }
 
 static HRESULT copy_stored_dmo_mt(const DMO_MEDIA_TYPE_ &src, const std::vector<BYTE> &fmt, DMO_MEDIA_TYPE_ *out)
 {

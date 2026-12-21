@@ -23,6 +23,7 @@
  *      InternalRegisterWindowPropInterface, InternalSetOleThunkWowPtr
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 extern "C" void tt_com_safe_release(void *);
 #include "user.h"
 #include "com.h"
@@ -2015,7 +2016,6 @@ static WINAPI HRESULT tt_InternalOle1ClassFromCLSID2(const GUID *rclsid, WCHAR *
     if (!pszClass || cbMax < sizeof(WCHAR) || !tt_probe_write_range(pszClass, cbMax, &st)) return E_INVALIDARG;
     pszClass[0] = 0;
     auto progid = cb_api<HRESULT (WINAPI *)(const GUID *, WCHAR **)>("ole32", "ProgIDFromCLSID");
-    auto co_free = cb_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
     if (!progid) return REGDB_E_CLASSNOTREG;
     WCHAR *str = nullptr;
     HRESULT hr = progid(&g, &str);
@@ -2024,7 +2024,7 @@ static WINAPI HRESULT tt_InternalOle1ClassFromCLSID2(const GUID *rclsid, WCHAR *
     size_t i = 0;
     while (i + 1 < max_cch && str[i]) { pszClass[i] = str[i]; i++; }
     pszClass[i] = 0;
-    if (co_free) co_free(str);
+    tt_CoTaskMemFree(str);
     return S_OK;
 }
 

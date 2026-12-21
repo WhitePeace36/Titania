@@ -6,6 +6,8 @@
  * IHttpNegotiate), and all 16 hlink.dll APIs integrated with urlmon monikers and ole32.
  */
 #include "titania.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include "com.h"
 #include "com_server.h"
 #include "com_moniker.h"
@@ -281,23 +283,16 @@ bool read_guest_wstr_hl(const WCHAR *p, std::u16string &out)
 
 WCHAR *co_dup_u16(const std::u16string &s)
 {
-    auto alloc = api_hl<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = alloc ? (WCHAR *)alloc(bytes) : (WCHAR *)tt_heap_alloc(bytes, false);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
     return p;
 }
 
-void co_free_hl(void *p)
-{
-    if (!p) return;
-    auto fn = api_hl<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-    if (fn) fn(p);
-    else tt_heap_free(p);
-}
+void co_free_hl(void *p) { if (p) tt_CoTaskMemFree(p); }
 
 bool is_ascii_alpha_hl(char16_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 
@@ -2002,11 +1997,7 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
 {
     if (!pDataObj) return false;
     auto regcf = api_hl<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
-    auto glock = api_hl<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    auto gunlock = api_hl<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    auto gsize = api_hl<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize");
     auto relstg = api_hl<void (WINAPI *)(STGMEDIUM_hl *)>("ole32", "ReleaseStgMedium");
-    if (!glock || !gunlock || !gsize) return false;
 
     WORD cf_urlw = regcf ? (WORD)regcf("UniformResourceLocatorW") : 0;
     WORD cf_urla = regcf ? (WORD)regcf("UniformResourceLocator") : 0;
@@ -2019,8 +2010,8 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
         if (SUCCEEDED(pDataObj->GetData(&fe, &stg))) {
             bool ok = false;
             if (stg.tymed == 1 && stg.h) {
-                SIZE_T sz = gsize(stg.h);
-                void *ptr = glock(stg.h);
+                SIZE_T sz = tt_GlobalSize(stg.h);
+                void *ptr = tt_GlobalLock(stg.h);
                 if (ptr && sz > 0) {
                     if (cf == cf_urlw || cf == 13) {
                         size_t nchars = sz / sizeof(WCHAR);
@@ -2046,7 +2037,7 @@ static bool extract_url_from_data_object(IDataObject_hl *pDataObj, std::u16strin
                         }
                     }
                 }
-                if (ptr) gunlock(stg.h);
+                if (ptr) tt_GlobalUnlock(stg.h);
             }
             if (relstg) relstg(&stg);
             if (ok) return true;
@@ -2315,8 +2306,7 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
         return *ppwzReference ? S_OK : E_OUTOFMEMORY_;
     }
 
-    auto alloc = api_hl<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-    WCHAR *buf = alloc ? (WCHAR *)alloc(bytes + sizeof(WCHAR)) : (WCHAR *)tt_heap_alloc(bytes + sizeof(WCHAR), false);
+    WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(bytes + sizeof(WCHAR));
     if (!buf) return E_OUTOFMEMORY_;
     memset(buf, 0, bytes + sizeof(WCHAR));
     r = regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002, nullptr, buf, &bytes);

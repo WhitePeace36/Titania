@@ -24,6 +24,7 @@
  *     SelectFontLocal, pstackConnect
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include "gdi_internal.h"
 #include "display.h"
 #include "user.h"
@@ -2160,30 +2161,19 @@ static WINAPI HANDLE tt_GdiConvertMetaFilePict(HANDLE hmf)
         gdi_guard g;
         if (gdi_get((HGDIOBJ)hmf, G_METAFILE)) return hmf;
     }
-    typedef SIZE_T (WINAPI *gsz_t)(HANDLE);
-    typedef void *(WINAPI *glk_t)(HANDLE);
-    typedef BOOL (WINAPI *gul_t)(HANDLE);
-    static void *s_gsz, *s_glk, *s_gul;
-    auto pGsz = cached_fn<gsz_t>(&s_gsz, "kernel32", "GlobalSize");
-    auto pGlk = cached_fn<glk_t>(&s_glk, "kernel32", "GlobalLock");
-    auto pGul = cached_fn<gul_t>(&s_gul, "kernel32", "GlobalUnlock");
-    if (!pGsz || !pGlk || !pGul) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
-    SIZE_T sz = pGsz(hmf);
+    SIZE_T sz = tt_GlobalSize(hmf);
     if (sz < sizeof(METAFILEPICT_GDI_)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    void *ptr = pGlk(hmf);
+    void *ptr = tt_GlobalLock(hmf);
     if (!ptr) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
     METAFILEPICT_GDI_ mfp = {};
     memcpy(&mfp, ptr, sizeof mfp);
-    pGul(hmf);
+    tt_GlobalUnlock(hmf);
 
     bool ok = false;
     {
@@ -2339,20 +2329,6 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         return (HANDLE)hbm;
     }
 
-    typedef HANDLE (WINAPI *ga_t)(UINT, SIZE_T);
-    typedef void *(WINAPI *glk_t)(HANDLE);
-    typedef BOOL (WINAPI *gul_t)(HANDLE);
-    typedef HANDLE (WINAPI *gf_t)(HANDLE);
-    static void *s_ga, *s_glk, *s_gul, *s_gf;
-    auto pGa = cached_fn<ga_t>(&s_ga, "kernel32", "GlobalAlloc");
-    auto pGlk = cached_fn<glk_t>(&s_glk, "kernel32", "GlobalLock");
-    auto pGul = cached_fn<gul_t>(&s_gul, "kernel32", "GlobalUnlock");
-    auto pGf = cached_fn<gf_t>(&s_gf, "kernel32", "GlobalFree");
-    if (!pGa || !pGlk || !pGul || !pGf) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
-
     if (iFormat == CF_DIB_) {
         size_t dst_masks = has_bitfields ? 12u : 0u;
         size_t prefix = 0, dst_size = 0;
@@ -2361,11 +2337,11 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
-        HANDLE hg = pGa(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, dst_size);
+        HANDLE hg = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, dst_size);
         if (!hg) return nullptr;
-        uint8_t *dst = (uint8_t *)pGlk(hg);
+        uint8_t *dst = (uint8_t *)tt_GlobalLock(hg);
         if (!dst) {
-            pGf(hg);
+            tt_GlobalFree(hg);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
@@ -2378,7 +2354,7 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         if (dst_masks) memcpy(dst + 40u, masks, 12u);
         if (table_bytes) memcpy(dst + 40u + dst_masks, src.data() + table_off, table_bytes);
         memcpy(dst + prefix, src.data() + bits_off, img_bytes);
-        pGul(hg);
+        tt_GlobalUnlock(hg);
         return hg;
     }
 
@@ -2390,11 +2366,11 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    HANDLE hg = pGa(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, dst_size);
+    HANDLE hg = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, dst_size);
     if (!hg) return nullptr;
-    uint8_t *dst = (uint8_t *)pGlk(hg);
+    uint8_t *dst = (uint8_t *)tt_GlobalLock(hg);
     if (!dst) {
-        pGf(hg);
+        tt_GlobalFree(hg);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2414,7 +2390,7 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
     write_off<DWORD>(dst, 116u, 0u);
     if (table_bytes) memcpy(dst + v5_hdr_sz, src.data() + table_off, table_bytes);
     memcpy(dst + prefix, src.data() + bits_off, img_bytes);
-    pGul(hg);
+    tt_GlobalUnlock(hg);
     return hg;
 }
 
@@ -2513,21 +2489,11 @@ static WINAPI HANDLE tt_GdiCreateLocalMetaFilePict(HANDLE hmf)
         return nullptr;
     }
     typedef HGDIOBJ (WINAPI *cmf_t)(HGDIOBJ, LPCWSTR);
-    typedef HANDLE (WINAPI *ga_t)(UINT, SIZE_T);
-    typedef SIZE_T (WINAPI *gsz_t)(HANDLE);
-    typedef void *(WINAPI *glk_t)(HANDLE);
-    typedef BOOL (WINAPI *gul_t)(HANDLE);
-    typedef HANDLE (WINAPI *gf_t)(HANDLE);
     typedef BOOL (WINAPI *dmf_t)(HGDIOBJ);
-    static void *s_cmf, *s_ga, *s_gsz, *s_glk, *s_gul, *s_gf, *s_dmf;
+    static void *s_cmf, *s_dmf;
     auto pCmf = cached_fn<cmf_t>(&s_cmf, "gdi32", "CopyMetaFileW");
-    auto pGa = cached_fn<ga_t>(&s_ga, "kernel32", "GlobalAlloc");
-    auto pGsz = cached_fn<gsz_t>(&s_gsz, "kernel32", "GlobalSize");
-    auto pGlk = cached_fn<glk_t>(&s_glk, "kernel32", "GlobalLock");
-    auto pGul = cached_fn<gul_t>(&s_gul, "kernel32", "GlobalUnlock");
-    auto pGf = cached_fn<gf_t>(&s_gf, "kernel32", "GlobalFree");
     auto pDmf = cached_fn<dmf_t>(&s_dmf, "gdi32", "DeleteMetaFile");
-    if (!pCmf || !pGa || !pGsz || !pGlk || !pGul || !pGf || !pDmf) {
+    if (!pCmf || !pDmf) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2540,18 +2506,18 @@ static WINAPI HANDLE tt_GdiCreateLocalMetaFilePict(HANDLE hmf)
         if (gdi_get((HGDIOBJ)hmf, G_METAFILE)) src_mf = (HGDIOBJ)hmf;
     }
     if (!src_mf) {
-        SIZE_T sz = pGsz(hmf);
+        SIZE_T sz = tt_GlobalSize(hmf);
         if (sz < sizeof(METAFILEPICT_GDI_)) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return nullptr;
         }
-        void *ptr = pGlk(hmf);
+        void *ptr = tt_GlobalLock(hmf);
         if (!ptr) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return nullptr;
         }
         memcpy(&mfp, ptr, sizeof mfp);
-        pGul(hmf);
+        tt_GlobalUnlock(hmf);
         {
             gdi_guard g;
             if (mfp.hMF && gdi_get(mfp.hMF, G_METAFILE)) src_mf = mfp.hMF;
@@ -2565,21 +2531,21 @@ static WINAPI HANDLE tt_GdiCreateLocalMetaFilePict(HANDLE hmf)
     HGDIOBJ dup = pCmf(src_mf, nullptr);
     if (!dup) return nullptr;
 
-    HANDLE hg = pGa(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, sizeof(METAFILEPICT_GDI_));
+    HANDLE hg = tt_GlobalAlloc(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, sizeof(METAFILEPICT_GDI_));
     if (!hg) {
         pDmf(dup);
         return nullptr;
     }
-    void *dst = pGlk(hg);
+    void *dst = tt_GlobalLock(hg);
     if (!dst) {
-        pGf(hg);
+        tt_GlobalFree(hg);
         pDmf(dup);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     mfp.hMF = dup;
     memcpy(dst, &mfp, sizeof mfp);
-    pGul(hg);
+    tt_GlobalUnlock(hg);
     return hg;
 }
 

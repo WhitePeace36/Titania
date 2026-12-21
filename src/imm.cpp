@@ -21,6 +21,7 @@
  *    thread's hidden "IME" window.
  */
 #include "user.h"
+#include "util/k32_alloc.h"
 #include "xwindow.h"
 #include <string>
 #include <unordered_map>
@@ -3136,31 +3137,24 @@ static WINAPI BOOL tt_ImmLoadIME(void *hkl)
 static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
 {
     if (dwSize > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    auto galloc = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
-    if (!galloc) return nullptr;
-    return galloc(0x0042u /* GHND = GMEM_MOVEABLE | GMEM_ZEROINIT */, dwSize < 4u ? 4u : dwSize);
+    return tt_GlobalAlloc(0x0042u /* GHND = GMEM_MOVEABLE | GMEM_ZEROINIT */, dwSize < 4u ? 4u : dwSize);
 }
 
 static WINAPI HANDLE tt_ImmDestroyIMCC(HANDLE hIMCC)
 {
-    if (!hIMCC) return nullptr;
-    auto gfree = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
-    return gfree ? gfree(hIMCC) : nullptr;
+    return hIMCC ? tt_GlobalFree(hIMCC) : nullptr;
 }
 
 static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC)
 {
-    if (!hIMCC) return nullptr;
-    auto glock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    return glock ? glock(hIMCC) : nullptr;
+    return hIMCC ? tt_GlobalLock(hIMCC) : nullptr;
 }
 
 static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return FALSE;
     /* LocalUnlock as Windows: a destroyed IMCC is FALSE (GlobalUnlock says TRUE, imm32:imm32:2480) */
-    auto lunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "LocalUnlock");
-    return lunlock ? lunlock(hIMCC) : FALSE;
+    return tt_LocalUnlock(hIMCC);
 }
 
 static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
@@ -3174,17 +3168,12 @@ static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
 
 static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC)
 {
-    if (!hIMCC) return 0;
-    auto gsize = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize");
-    return gsize ? (DWORD)gsize(hIMCC) : 0;
+    return hIMCC ? (DWORD)tt_GlobalSize(hIMCC) : 0;
 }
 
 static WINAPI HANDLE tt_ImmReSizeIMCC(HANDLE hIMCC, DWORD dwSize)
 {
-    if (!hIMCC) return nullptr;
-    auto grealloc = api<HANDLE (WINAPI *)(HANDLE, SIZE_T, UINT)>("kernel32", "GlobalReAlloc");
-    if (!grealloc) return nullptr;
-    return grealloc(hIMCC, dwSize < 4u ? 4u : dwSize, 0x0042u /* GHND */);
+    return hIMCC ? tt_GlobalReAlloc(hIMCC, dwSize < 4u ? 4u : dwSize, 0x0042u /* GHND */) : nullptr;
 }
 
 namespace {
@@ -3726,14 +3715,10 @@ static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode
         if (is_win && !is_win(hWnd)) return 0;
     }
     if (!lParam) return 0;
-    auto gsize = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize");
-    auto glock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
-    auto gunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
-    if (!gsize || !glock || !gunlock) return 0;
     struct IMESTRUCT_HDR_ { UINT fnc; WPARAM wParam; };
     HANDLE hmem = (HANDLE)(uintptr_t)lParam;
-    if (gsize(hmem) < sizeof(IMESTRUCT_HDR_)) return 0;
-    void *p = glock(hmem);
+    if (tt_GlobalSize(hmem) < sizeof(IMESTRUCT_HDR_)) return 0;
+    void *p = tt_GlobalLock(hmem);
     if (!p) return 0;
     if (tt_mem_writable(p, sizeof(IMESTRUCT_HDR_))) {
         IMESTRUCT_HDR_ hdr = {};
@@ -3741,7 +3726,7 @@ static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode
         hdr.wParam = 1u; /* IME_RS_ERROR: legacy Win3.1 IME subfunction unsupported */
         memcpy(p, &hdr, sizeof(hdr));
     }
-    gunlock(hmem);
+    tt_GlobalUnlock(hmem);
     return 0;
 }
 

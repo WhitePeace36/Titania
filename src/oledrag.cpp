@@ -21,6 +21,8 @@
  */
 #include "user.h"
 #include "com.h"
+#include "util/com_alloc.h"
+#include "util/k32_alloc.h"
 #include <new>
 #include <string>
 #include <vector>
@@ -181,13 +183,13 @@ std::vector<UINT> formats_of(IDataObject_ *d)
         FORMATETC_ f;
         int n = 0;
         for (; n < 256 && en->Next(1, &f, nullptr) == S_OK; n++) {
-            if (f.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd);
+            if (f.ptd) tt_CoTaskMemFree(f.ptd);
             if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
         }
         if (n > 0 && SUCCEEDED(en->Reset())) {
             out.clear();
             for (int k = 0; k < 256 && en->Next(1, &f, nullptr) == S_OK; k++) {
-                if (f.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd);
+                if (f.ptd) tt_CoTaskMemFree(f.ptd);
                 if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
             }
         }
@@ -203,24 +205,24 @@ std::vector<UINT> formats_of(IDataObject_ *d)
 }
 std::string global_bytes(HANDLE h)
 {
-    void *p = h ? api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(h) : nullptr;
+    void *p = h ? tt_GlobalLock(h) : nullptr;
     if (!p) return std::string();
-    std::string s((const char *)p, api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(h));
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(h);
+    std::string s((const char *)p, tt_GlobalSize(h));
+    tt_GlobalUnlock(h);
     return s;
 }
 HANDLE global_from(const std::string &b)
 {
-    HANDLE g = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, b.size() ? b.size() : 1);
+    HANDLE g = tt_GlobalAlloc(0x0042 /* GHND */, b.size() ? b.size() : 1);
     if (!g) return nullptr;
     if (!b.empty()) {
-        void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(g);
+        void *p = tt_GlobalLock(g);
         if (!p) {
-            api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(g);
+            tt_GlobalFree(g);
             return nullptr;
         }
         memcpy(p, b.data(), b.size());
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(g);
+        tt_GlobalUnlock(g);
     }
     return g;
 }

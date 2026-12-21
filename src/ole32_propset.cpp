@@ -12,6 +12,7 @@
  * BSTRs and dictionary names. Everything read is bounds-checked; sizes come from what the stream holds.
  */
 #include "ole32_storage.h"
+#include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <string.h>
 #include <map>
@@ -97,10 +98,8 @@ using namespace tt_propset_com;
 
 void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
 void co_free(void *p) { if (p) tt_heap_free(p); }
-typedef WCHAR *(WINAPI *sas_t)(const WCHAR *, UINT);
-typedef void (WINAPI *sfs_t)(WCHAR *);
-WCHAR *bstr_alloc(const WCHAR *s, UINT n) { static const sas_t f = api<sas_t>("oleaut32", "SysAllocStringLen"); return f(s, n); }
-void bstr_free(WCHAR *s) { static const sfs_t f = api<sfs_t>("oleaut32", "SysFreeString"); if (s) f(s); }
+WCHAR *bstr_alloc(const WCHAR *s, UINT n) { return tt_SysAllocStringLen(s, n); }
+void bstr_free(WCHAR *s) { if (s) tt_SysFreeString(s); }
 UINT bstr_len(const WCHAR *s) { return s ? ((const UINT *)s)[-1] / 2 : 0; }
 HRESULT sa_destroy(void *p) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayDestroy, HRESULT, void *); return (p && f) ? f(p) : S_OK; }
 HRESULT sa_copy(void *p, void **out) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayCopy, HRESULT, void *, void **); return f ? f(p, out) : E_FAIL; }

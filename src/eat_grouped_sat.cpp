@@ -31,6 +31,7 @@
 #include "fingerprint.h"
 #include "util/base64.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -3279,14 +3280,7 @@ void *sechost_local_alloc(size_t n)
 {
     return tt_local_alloc(n, true);
 }
-void sechost_local_free(void *p)
-{
-    if (!p) return;
-    typedef void *(WINAPI *lf_t)(void *);
-    static void *slot;
-    auto lf = (lf_t)tt_cached_builtin(&slot, "kernel32", "LocalFree");
-    if (lf) lf(p);
-}
+void sechost_local_free(void *p) { if (p) tt_LocalFree(p); }
 
 struct IsoContainerEntry {
     std::u16string name;

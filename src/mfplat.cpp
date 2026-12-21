@@ -11,6 +11,7 @@
 #include "mf_d3d.h"
 #include "rtworkq.h"
 #include "istream.h"
+#include "util/com_alloc.h"
 #include <pthread.h>
 #include <deque>
 #include <math.h>
@@ -144,11 +145,7 @@ public:
         bool is_video = guid_eq(major, MFMediaType_Video);
         if ((is_vi || is_vi2) && !is_video) return E_INVALIDARG;
         if (!is_audio && !is_video) return MF_E_UNSUPPORTED_REPRESENTATION;
-        typedef void *(WINAPI *alloc_t)(SIZE_T);
-        typedef void (WINAPI *free_t)(void *);
-        static alloc_t co_alloc = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-        static free_t co_free = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
-        if (!co_alloc || !co_free) return E_FAIL;
+        /* direct tt_CoTaskMemAlloc / tt_CoTaskMemFree */
         struct AM_MEDIA_TYPE_rep {
             GUID majortype, subtype;
             BOOL bFixedSizeSamples, bTemporalCompression;
@@ -158,7 +155,7 @@ public:
             ULONG cbFormat;
             BYTE *pbFormat;
         };
-        AM_MEDIA_TYPE_rep *am = (AM_MEDIA_TYPE_rep *)co_alloc(sizeof(*am));
+        AM_MEDIA_TYPE_rep *am = (AM_MEDIA_TYPE_rep *)tt_CoTaskMemAlloc(sizeof(*am));
         if (!am) return E_OUTOFMEMORY;
         memset(am, 0, sizeof(*am));
         am->majortype = major;
@@ -172,8 +169,8 @@ public:
             am->formattype = FMT_WaveFormatEx;
             struct [[gnu::packed]] WFX_rep { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
             static_assert(sizeof(WFX_rep) == 18);
-            WFX_rep *wfx = (WFX_rep *)co_alloc(sizeof(*wfx));
-            if (!wfx) { co_free(am); return E_OUTOFMEMORY; }
+            WFX_rep *wfx = (WFX_rep *)tt_CoTaskMemAlloc(sizeof(*wfx));
+            if (!wfx) { tt_CoTaskMemFree(am); return E_OUTOFMEMORY; }
             memset(wfx, 0, sizeof(*wfx));
             wfx->wFormatTag = (WORD)sub.d1;
             if (GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &u) >= 0) wfx->nChannels = (WORD)u;
@@ -204,8 +201,8 @@ public:
             struct VIH2_rep { RECT rcSource, rcTarget; DWORD dwBitRate, dwBitErrorRate; LONGLONG AvgTimePerFrame; DWORD dwInterlaceFlags, dwCopyProtectFlags, dwPictAspectRatioX, dwPictAspectRatioY, dwControlFlags, dwReserved2; BITMAPINFOHEADER_ bmiHeader; };
             am->formattype = is_vi2 ? FMT_VideoInfo2 : FMT_VideoInfo;
             ULONG cb = is_vi2 ? (ULONG)sizeof(VIH2_rep) : (ULONG)sizeof(VIH_rep);
-            BYTE *buf = (BYTE *)co_alloc(cb);
-            if (!buf) { co_free(am); return E_OUTOFMEMORY; }
+            BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(cb);
+            if (!buf) { tt_CoTaskMemFree(am); return E_OUTOFMEMORY; }
             memset(buf, 0, cb);
             ULONGLONG fs = 0, fr = 0;
             LONG w = 0, h = 0;
@@ -242,22 +239,18 @@ public:
     HRESULT WINAPI FreeRepresentation(GUID, void *rep) override
     {
         if (!rep) return S_OK;
-        typedef void (WINAPI *free_t)(void *);
-        static free_t co_free = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
-        if (co_free) {
-            struct AM_MEDIA_TYPE_rep {
-                GUID majortype, subtype;
-                BOOL bFixedSizeSamples, bTemporalCompression;
-                ULONG lSampleSize;
-                GUID formattype;
-                tt::IUnknown *pUnk;
-                ULONG cbFormat;
-                BYTE *pbFormat;
-            };
-            AM_MEDIA_TYPE_rep *am = (AM_MEDIA_TYPE_rep *)rep;
-            if (am->pbFormat) co_free(am->pbFormat);
-            co_free(am);
-        }
+        struct AM_MEDIA_TYPE_rep {
+            GUID majortype, subtype;
+            BOOL bFixedSizeSamples, bTemporalCompression;
+            ULONG lSampleSize;
+            GUID formattype;
+            tt::IUnknown *pUnk;
+            ULONG cbFormat;
+            BYTE *pbFormat;
+        };
+        AM_MEDIA_TYPE_rep *am = (AM_MEDIA_TYPE_rep *)rep;
+        if (am->pbFormat) tt_CoTaskMemFree(am->pbFormat);
+        tt_CoTaskMemFree(am);
         return S_OK;
     }
 };
@@ -713,10 +706,8 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
     if (ret_path) *ret_path = nullptr;
     if (!url || !ret_path) return E_POINTER;
     typedef HRESULT (WINAPI *pcfu_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
-    typedef void *(WINAPI *alloc_t)(SIZE_T);
     static const pcfu_t pcfu = (pcfu_t)tt_builtin_lookup("shlwapi", "PathCreateFromUrlW");
-    static const alloc_t co_alloc = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
-    if (!pcfu || !co_alloc) return E_FAIL;
+    if (!pcfu) return E_FAIL;
     WCHAR stack_buf[512];
     DWORD len = (DWORD)(sizeof stack_buf / sizeof stack_buf[0]);
     HRESULT hr = pcfu(url, stack_buf, &len, 0);
@@ -727,7 +718,7 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
         hr = pcfu(url, big.data(), &cap, 0);
         if (hr < 0) return hr;
         if (cap >= len) return E_FAIL;
-        WCHAR *out = (WCHAR *)co_alloc(((size_t)cap + 1) * sizeof(WCHAR));
+        WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(((size_t)cap + 1) * sizeof(WCHAR));
         if (!out) return E_OUTOFMEMORY;
         memcpy(out, big.data(), ((size_t)cap + 1) * sizeof(WCHAR));
         *ret_path = out;
@@ -735,7 +726,7 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
     }
     if (hr < 0) return hr;
     if (len >= sizeof stack_buf / sizeof stack_buf[0]) return E_FAIL;
-    WCHAR *out = (WCHAR *)co_alloc(((size_t)len + 1) * sizeof(WCHAR));
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(((size_t)len + 1) * sizeof(WCHAR));
     if (!out) return E_OUTOFMEMORY;
     memcpy(out, stack_buf, ((size_t)len + 1) * sizeof(WCHAR));
     *ret_path = out;

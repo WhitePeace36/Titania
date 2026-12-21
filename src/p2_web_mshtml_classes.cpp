@@ -27,6 +27,7 @@
 #include "com_moniker.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
+#include "util/com_alloc.h"
 
 #include <cstring>
 #include <memory>
@@ -3995,7 +3996,6 @@ public:
             ULONG sz = (ULONG)body.size();
             WCHAR *mime_alloc = nullptr;
             auto fmd = lookup_api<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
-            auto ctf = lookup_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
             if (fmd) {
                 if (err_hr(fmd(nullptr, (const WCHAR *)p.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0)) || !mime_alloc)
                     fmd(nullptr, (const WCHAR *)p.c_str(), body.empty() ? nullptr : body.data(), sz < 256u ? sz : 256u, nullptr, 0, &mime_alloc, 0);
@@ -4014,7 +4014,7 @@ public:
                 pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz);
                 pOIProtSink->ReportResult(S_OK, 0, nullptr);
             }
-            if (mime_alloc && ctf) ctf(mime_alloc);
+            if (mime_alloc) tt_CoTaskMemFree(mime_alloc);
             return S_OK;
         }
 

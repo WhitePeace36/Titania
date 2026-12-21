@@ -21,6 +21,8 @@
  */
 #include "titania.h"
 #include "orpc.h"
+#include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <string>
 #include <unistd.h>
@@ -35,12 +37,6 @@ constexpr HRESULT BAD_STUB_DATA = (HRESULT)0x800706F7, DISP_E_BADVARTYPE_ = (HRE
 constexpr uint32_t PTR = sizeof(void *);
 
 struct Api {
-    void *(WINAPI *alloc)(SIZE_T);
-    void (WINAPI *free)(void *);
-    WCHAR *(WINAPI *sysbytes)(const char *, UINT);
-    void (WINAPI *sysfree)(WCHAR *);
-    UINT (WINAPI *syslen)(WCHAR *);
-    HRESULT (WINAPI *varclear)(void *);
     void *(WINAPI *sacreate)(USHORT, UINT, void *);
     HRESULT (WINAPI *savt)(void *, USHORT *);
     HRESULT (WINAPI *sadestroy)(void *);
@@ -50,12 +46,6 @@ bool api_ok;
 const Api &A()
 {
     if (!__atomic_load_n(&api_ok, __ATOMIC_ACQUIRE)) {   /* idempotent: racing threads store the same values */
-        api_.alloc = fn<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
-        api_.free = fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-        api_.sysbytes = fn<WCHAR *(WINAPI *)(const char *, UINT)>("oleaut32", "SysAllocStringByteLen");
-        api_.sysfree = fn<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
-        api_.syslen = fn<UINT (WINAPI *)(WCHAR *)>("oleaut32", "SysStringByteLen");
-        api_.varclear = fn<HRESULT (WINAPI *)(void *)>("oleaut32", "VariantClear");
         api_.sacreate = fn<void *(WINAPI *)(USHORT, UINT, void *)>("oleaut32", "SafeArrayCreate");
         api_.savt = fn<HRESULT (WINAPI *)(void *, USHORT *)>("oleaut32", "SafeArrayGetVartype");
         api_.sadestroy = fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
@@ -63,7 +53,7 @@ const Api &A()
     }
     return api_;
 }
-void *zalloc(size_t n) { void *p = A().alloc(n ? n : 1); if (p) memset(p, 0, n ? n : 1); return p; }
+void *zalloc(size_t n) { void *p = tt_CoTaskMemAlloc(n ? n : 1); if (p) memset(p, 0, n ? n : 1); return p; }
 
 TT_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
@@ -123,7 +113,7 @@ static const GUID &iid_of(const Type *t, const Ctx &c)
 static void put_bstr(Wr &w, WCHAR *s)
 {
     if (!s) { w.v<uint32_t>(~0u); return; }
-    uint32_t n = A().syslen(s);
+    uint32_t n = tt_SysStringByteLen(s);
     if (n == ~0u) n = 0;
     w.v(n); w.put(s, n);
 }
@@ -132,7 +122,7 @@ static WCHAR *get_bstr(Rd &r)
     uint32_t n = r.v<uint32_t>();
     if (n == ~0u || r.err) return nullptr;
     if (n > (size_t)(r.e - r.p)) { r.err = BAD_STUB_DATA; return nullptr; }
-    WCHAR *s = A().sysbytes((const char *)r.p, n);
+    WCHAR *s = tt_SysAllocStringByteLen((const char *)r.p, n);
     r.p += n;
     return s;
 }
@@ -392,7 +382,7 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         size_t unit = t->kind == K_WSTR ? 2 : 1;
         if (n == ~0u || r.err) { *(void **)mem = nullptr; break; }
         if (!n || n > (size_t)(r.e - r.p) / unit) { r.err = BAD_STUB_DATA; *(void **)mem = nullptr; break; }
-        uint8_t *s = (uint8_t *)A().alloc(n * unit);
+        uint8_t *s = (uint8_t *)tt_CoTaskMemAlloc(n * unit);
         if (!s) { r.err = E_OUTOFMEMORY; *(void **)mem = nullptr; break; }
         r.get(s, n * unit);
         memset(s + (n - 1) * unit, 0, unit);   /* terminated whatever the sender wrote */
@@ -449,14 +439,14 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         d->cArgs = na; d->cNamedArgs = nn;
         if (na) {
             d->rgvarg = (VAR *)zalloc(na * sizeof(VAR));
-            if (!d->rgvarg) { A().free(d); r.err = E_OUTOFMEMORY; break; }
+            if (!d->rgvarg) { tt_CoTaskMemFree(d); r.err = E_OUTOFMEMORY; break; }
         }
         for (uint32_t i = 0; i < na && !r.err; i++) get_variant(r, &d->rgvarg[i], c);
         if (nn && !r.err) {
             d->rgdispidNamedArgs = (LONG *)zalloc(nn * 4);
             if (!d->rgdispidNamedArgs) {
                 for (uint32_t i = 0; i < na; i++) release(&T_VARIANT, &d->rgvarg[i]);
-                A().free(d->rgvarg); A().free(d);
+                tt_CoTaskMemFree(d->rgvarg); tt_CoTaskMemFree(d);
                 r.err = E_OUTOFMEMORY; break;
             }
             r.get(d->rgdispidNamedArgs, nn * 4);
@@ -471,20 +461,20 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
 void orpc::release(const Type *t, void *mem)
 {
     switch (t->kind) {
-    case K_BSTR: if (*(WCHAR **)mem) A().sysfree(*(WCHAR **)mem); *(WCHAR **)mem = nullptr; break;
-    case K_WSTR: case K_CSTR: if (*(void **)mem) A().free(*(void **)mem); *(void **)mem = nullptr; break;
+    case K_BSTR: if (*(WCHAR **)mem) tt_SysFreeString(*(WCHAR **)mem); *(WCHAR **)mem = nullptr; break;
+    case K_WSTR: case K_CSTR: if (*(void **)mem) tt_CoTaskMemFree(*(void **)mem); *(void **)mem = nullptr; break;
     case K_IFACE: if (*(tt::IUnknown **)mem) (*(tt::IUnknown **)mem)->Release(); *(void **)mem = nullptr; break;
     case K_VARIANT: {
         VAR *v = (VAR *)mem;
         if (v->vt & VT_BYREF) {   /* a by-reference variant the marshaller made: it owns the target */
-            if (v->p) { release_vval(v->vt & ~VT_BYREF, v->p); A().free(v->p); }
+            if (v->p) { release_vval(v->vt & ~VT_BYREF, v->p); tt_CoTaskMemFree(v->p); }
             memset(v, 0, sizeof *v);
-        } else A().varclear(v);
+        } else tt_VariantClear((VARIANT *)v);
         break;
     }
     case K_PTR: {
         void *p = *(void **)mem;
-        if (p) { release(t->sub, p); A().free(p); }
+        if (p) { release(t->sub, p); tt_CoTaskMemFree(p); }
         *(void **)mem = nullptr;
         break;
     }
@@ -501,7 +491,7 @@ void orpc::release(const Type *t, void *mem)
             size_t bytes = tt_heap_size(p);
             for (size_t o = 0; e->mem && o + e->mem <= bytes; o += e->mem) release(e, p + o);
         }
-        A().free(p);
+        tt_CoTaskMemFree(p);
         *(void **)mem = nullptr;
         break;
     }
@@ -510,7 +500,7 @@ void orpc::release(const Type *t, void *mem)
         DISPPARAMS_ *d = *(DISPPARAMS_ **)mem;
         if (!d) break;
         for (uint32_t i = 0; i < d->cArgs && d->rgvarg; i++) release(&T_VARIANT, &d->rgvarg[i]);
-        A().free(d->rgvarg); A().free(d->rgdispidNamedArgs); A().free(d);
+        tt_CoTaskMemFree(d->rgvarg); tt_CoTaskMemFree(d->rgdispidNamedArgs); tt_CoTaskMemFree(d);
         *(void **)mem = nullptr;
         break;
     }

@@ -8,6 +8,7 @@
  * entry point, 5 the entry point failed. Without /s the result is a message box (headless Titania logs it).
  */
 #include "titania.h"
+#include "util/k32_alloc.h"
 #include <string>
 #include <vector>
 
@@ -98,7 +99,7 @@ int regsvr32_main()
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FreeLibrary")(m);
     }
     api<void (WINAPI *)(void)>("ole32", "OleUninitialize")();
-    api<HANDLE (WINAPI *)(void *)>("kernel32", "LocalFree")(argv);
+    tt_LocalFree(argv);
     return rc;
 }
 

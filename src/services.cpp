@@ -19,6 +19,7 @@
 #include "proclist.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
+#include "util/k32_alloc.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -757,7 +758,7 @@ std::vector<BYTE> sddl_bytes(const char *sddl)
     void *p = nullptr; ULONG n = 0;
     if (adv<BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *)>("ConvertStringSecurityDescriptorToSecurityDescriptorA")(sddl, 1, &p, &n) && p) {
         sd.assign((BYTE *)p, (BYTE *)p + n);
-        k32<void *(WINAPI *)(void *)>("LocalFree")(p);
+        tt_LocalFree(p);
     }
     return sd;
 }

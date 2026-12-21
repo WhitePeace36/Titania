@@ -8,6 +8,7 @@
  */
 #include "shlwapi_int.h"
 #include "istream.h"
+#include "util/k32_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -320,8 +321,8 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
     if (!tt::checked_add(used, (size_t)size, &total) || !tt::checked_add(total, (size_t)4, &total) || total > 0xffffffffu)
         return FALSE;
     DBH *l = *list
-        ? (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, total, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
-        : (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, total);
+        ? (DBH *)tt_LocalReAlloc(*list, total, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
+        : (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, total);
     if (!l) return FALSE;
     *list = l;
     DBH *at = (DBH *)((BYTE *)l + used), *dst = at;
@@ -347,11 +348,11 @@ static WINAPI BOOL tt_SHRemoveDataBlock(DBH **list, DWORD sig)
     size_t used = db_used(*list), gone = p->size;
     BYTE *next = (BYTE *)db_next(p);
     memmove(p, next, (size_t)((BYTE *)*list + used + 4 - next));
-    if (used - gone == 0) { K32(LocalFree, void *, void *)(*list); *list = nullptr; return TRUE; }
-    if (DBH *l = (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, used - gone + 4, 0x42)) *list = l;
+    if (used - gone == 0) { tt_LocalFree(*list); *list = nullptr; return TRUE; }
+    if (DBH *l = (DBH *)tt_LocalReAlloc(*list, used - gone + 4, 0x42)) *list = l;
     return TRUE;
 }
-static WINAPI void tt_SHFreeDataBlockList(DBH *list) { if (list) K32(LocalFree, void *, void *)(list); }
+static WINAPI void tt_SHFreeDataBlockList(DBH *list) { if (list) tt_LocalFree(list); }
 /* each item as is (a contained item without its container), then a zero DWORD; a short write is E_FAIL (Win7..Win11 26100) */
 static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
 {
@@ -373,7 +374,7 @@ static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
 static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
 {
     if (!s || !list) return E_INVALIDARG;
-    if (*list) { K32(LocalFree, void *, void *)(*list); *list = nullptr; }
+    if (*list) { tt_LocalFree(*list); *list = nullptr; }
     /* the items are laid out as SHAddDataBlock would (containers for odd sizes, ~0 signatures
      * dropped) in one buffer and allocated once at the end: linear in the item count (review M3;
      * bug: one SHAddDataBlock per item walked and reallocated the whole list, 80k items took seconds) */
@@ -409,7 +410,7 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         memcpy(dst, buf.data(), size);
     }
     if (!out.empty() && out.size() <= 0xffffffffu - 4) {
-        if (DBH *l = (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, out.size() + 4)) {
+        if (DBH *l = (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, out.size() + 4)) {
             memcpy(l, out.data(), out.size());
             *list = l;
         } else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
