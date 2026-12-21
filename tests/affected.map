@@ -7296,3 +7296,15 @@ src/user32_input.cpp           ^(conf_u32_dde_inp_mon_1435|keyboard|rawinput)\b
 src/user32_rawinput.cpp        ^(conf_u32_dde_inp_mon_1435|keyboard|rawinput)\b
 src/user32_display.cpp         ^(conf_u32_dde_inp_mon_1435|display)\b
 tests/test_conf_u32_dde_inp_mon_1435.c ^conf_u32_dde_inp_mon_1435\b
+src/winspool_ext.cpp           ^test_conf_midtier_tail_1434\b
+src/prntvpt.cpp                ^test_conf_midtier_tail_1434\b
+src/lzexpand.cpp               ^test_conf_midtier_tail_1434\b
+src/builtin_programs.cpp       ^test_conf_midtier_tail_1434\b
+src/odbc32.cpp                 ^test_conf_midtier_tail_1434\b
+src/dmusic.cpp                 ^test_conf_midtier_tail_1434\b
+src/dplay.cpp                  ^test_conf_midtier_tail_1434\b
+src/services.cpp               ^test_conf_midtier_tail_1434\b
+src/combobox.cpp               ^test_conf_midtier_tail_1434\b
+src/wmi.cpp                    ^test_conf_midtier_tail_1434\b
+src/winrt_classes_ext.cpp      ^test_conf_midtier_tail_1434\b
+tests/test_conf_midtier_tail_1434.c ^test_conf_midtier_tail_1434\b

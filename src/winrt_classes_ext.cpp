@@ -6662,7 +6662,14 @@ public:
 
 TT_GUID(IID_IDeviceAccessInformation_,        0x0baa9a73, 0x6de5, 0x4915, 0x8d,0xdd, 0x9a,0x05,0x54,0xa6,0xf5,0x45);
 TT_GUID(IID_IDeviceAccessInformationStatics_, 0x574bd3d3, 0x5f30, 0x45cd, 0x8a,0x94, 0x72,0x4f,0xe5,0x97,0x30,0x84);
+TT_GUID(IID_IDeviceInformation_,              0xaba0fb95, 0x4398, 0x489d, 0x8e,0x44, 0xe6,0x13,0x09,0x27,0x01,0x1f);
+TT_GUID(IID_IDeviceWatcher_,                  0xc9eab97d, 0x8f6b, 0x4f96, 0xa9,0xf4, 0xab,0xc8,0x14,0xe2,0x22,0x71);
 TT_GUID(IID_IDeviceInformationStatics_,       0xc17f100e, 0x3a46, 0x4a78, 0x80,0x13, 0x76,0x9d,0xc9,0xb9,0x73,0x90);
+TT_GUID(IID_IDeviceInformationStatics2_,      0x493b4f34, 0xa84f, 0x45fd, 0x91,0x67, 0x15,0xd1,0xcb,0x1b,0xd1,0xf9);
+TT_GUID(IID_DevMapView_HStr_Insp_,            0xbb78502a, 0xf79d, 0x54fa, 0x92,0xc9, 0x90,0xc5,0x03,0x9f,0xdf,0x7e);
+TT_GUID(IID_DevIterable_KVP_HStr_Insp_,       0xfe2f3d47, 0x5d47, 0x5499, 0x83,0x74, 0x43,0x0c,0x7c,0xda,0x02,0x04);
+TT_GUID(IID_DevIterator_KVP_HStr_Insp_,       0x5db5fa32, 0x707c, 0x5849, 0xa0,0x6b, 0x91,0xc8,0xeb,0x9d,0x10,0xe8);
+TT_GUID(IID_DevKVP_HStr_Insp_,                0x09335560, 0x6c6b, 0x5a26, 0x93,0x48, 0x97,0xb7,0x81,0x13,0x2b,0x20);
 TT_GUID(IID_IRadioStatics_,                   0x5fb6a12e, 0x67cb, 0x46ae, 0xaa,0xe9, 0x65,0x91,0x9f,0x86,0xef,0xf4);
 
 struct IDeviceAccessInformation_ : tt::IInspectable {
@@ -6714,8 +6721,8 @@ class DeviceAccessInformationFactory final : public tt::IActivationFactory {
         HRESULT WINAPI CreateFromDeviceClass(int32_t, IDeviceAccessInformation_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = new (std::nothrow) DeviceAccessInformationImpl(); return *v ? S_OK : E_OUTOFMEMORY; }
     };
     S1 s1_;
-    ~DeviceAccessInformationFactory() = default;
 public:
+    ~DeviceAccessInformationFactory() = default;
     DeviceAccessInformationFactory() { s1_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -6728,13 +6735,61 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDeviceAccessInformationStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l, 1); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
 
+struct IDevKVP_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Key(HSTRING *key) = 0;
+    virtual HRESULT WINAPI get_Value(tt::IInspectable **value) = 0;
+};
+struct IDevIterKVP_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Current(IDevKVP_ **current) = 0;
+    virtual HRESULT WINAPI get_HasCurrent(uint8_t *hasCurrent) = 0;
+    virtual HRESULT WINAPI MoveNext(uint8_t *hasCurrent) = 0;
+    virtual HRESULT WINAPI GetMany(uint32_t cap, IDevKVP_ **items, uint32_t *actual) = 0;
+};
+struct IDevIterableKVP_ : tt::IInspectable {
+    virtual HRESULT WINAPI First(IDevIterKVP_ **first) = 0;
+};
+struct IDevMapView_ : tt::IInspectable {
+    virtual HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_Size(uint32_t *size) = 0;
+    virtual HRESULT WINAPI HasKey(HSTRING key, uint8_t *found) = 0;
+    virtual HRESULT WINAPI Split(IDevMapView_ **first, IDevMapView_ **second) = 0;
+};
+struct IDeviceInformation_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Id(HSTRING *value) = 0;
+    virtual HRESULT WINAPI get_Name(HSTRING *value) = 0;
+    virtual HRESULT WINAPI get_IsEnabled(uint8_t *value) = 0;
+    virtual HRESULT WINAPI get_IsDefault(uint8_t *value) = 0;
+    virtual HRESULT WINAPI get_EnclosureLocation(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_Properties(IDevMapView_ **value) = 0;
+    virtual HRESULT WINAPI Update(tt::IInspectable *info) = 0;
+    virtual HRESULT WINAPI GetThumbnailAsync(tt::IInspectable **op) = 0;
+    virtual HRESULT WINAPI GetGlyphThumbnailAsync(tt::IInspectable **op) = 0;
+};
+struct IDevWatcherHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *sender, tt::IInspectable *args) = 0;
+};
+struct IDeviceWatcher_ : tt::IInspectable {
+    virtual HRESULT WINAPI add_Added(IDevWatcherHandler_ *handler, EventRegistrationToken *token) = 0;
+    virtual HRESULT WINAPI remove_Added(EventRegistrationToken token) = 0;
+    virtual HRESULT WINAPI add_Updated(IDevWatcherHandler_ *handler, EventRegistrationToken *token) = 0;
+    virtual HRESULT WINAPI remove_Updated(EventRegistrationToken token) = 0;
+    virtual HRESULT WINAPI add_Removed(IDevWatcherHandler_ *handler, EventRegistrationToken *token) = 0;
+    virtual HRESULT WINAPI remove_Removed(EventRegistrationToken token) = 0;
+    virtual HRESULT WINAPI add_EnumerationCompleted(IDevWatcherHandler_ *handler, EventRegistrationToken *token) = 0;
+    virtual HRESULT WINAPI remove_EnumerationCompleted(EventRegistrationToken token) = 0;
+    virtual HRESULT WINAPI add_Stopped(IDevWatcherHandler_ *handler, EventRegistrationToken *token) = 0;
+    virtual HRESULT WINAPI remove_Stopped(EventRegistrationToken token) = 0;
+    virtual HRESULT WINAPI get_Status(int32_t *status) = 0;
+    virtual HRESULT WINAPI Start() = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+};
 struct IDeviceInformationStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI CreateFromIdAsync(HSTRING id, IAsyncOperation_<tt::IInspectable *> **op) = 0;
     virtual HRESULT WINAPI CreateFromIdAsyncAdditionalProperties(HSTRING id, tt::IInspectable *props, IAsyncOperation_<tt::IInspectable *> **op) = 0;
@@ -6742,27 +6797,1156 @@ struct IDeviceInformationStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI FindAllAsyncDeviceClass(int32_t cls, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) = 0;
     virtual HRESULT WINAPI FindAllAsyncAqsFilter(HSTRING filter, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) = 0;
     virtual HRESULT WINAPI FindAllAsyncAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) = 0;
-    virtual HRESULT WINAPI CreateWatcher(tt::IInspectable **watcher) = 0;
-    virtual HRESULT WINAPI CreateWatcherDeviceClass(int32_t cls, tt::IInspectable **watcher) = 0;
-    virtual HRESULT WINAPI CreateWatcherAqsFilter(HSTRING filter, tt::IInspectable **watcher) = 0;
-    virtual HRESULT WINAPI CreateWatcherAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, tt::IInspectable **watcher) = 0;
+    virtual HRESULT WINAPI CreateWatcher(IDeviceWatcher_ **watcher) = 0;
+    virtual HRESULT WINAPI CreateWatcherDeviceClass(int32_t cls, IDeviceWatcher_ **watcher) = 0;
+    virtual HRESULT WINAPI CreateWatcherAqsFilter(HSTRING filter, IDeviceWatcher_ **watcher) = 0;
+    virtual HRESULT WINAPI CreateWatcherAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, IDeviceWatcher_ **watcher) = 0;
+};
+struct IDeviceInformationStatics2_ : tt::IInspectable {
+    virtual HRESULT WINAPI GetAqsFilterFromDeviceClass(int32_t device_class, HSTRING *filter) = 0;
+    virtual HRESULT WINAPI CreateFromIdAsyncWithKindAndAdditionalProperties(HSTRING id, tt::IInspectable *props, int32_t kind, IAsyncOperation_<tt::IInspectable *> **op) = 0;
+    virtual HRESULT WINAPI FindAllAsyncWithKindAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, int32_t kind, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) = 0;
+    virtual HRESULT WINAPI CreateWatcherWithKindAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, int32_t kind, IDeviceWatcher_ **watcher) = 0;
+};
+
+struct DevPropKey_ { GUID fmtid; DWORD pid; };
+struct DevPropCompKey_ { DevPropKey_ Key; DWORD Store; const WCHAR *LocaleName; };
+struct DevProperty_ { DevPropCompKey_ CompKey; DWORD Type; ULONG BufferSize; void *Buffer; };
+struct DevObject_ { DWORD ObjectType; const WCHAR *pszObjectId; ULONG cPropertyCount; const DevProperty_ *pProperties; };
+
+struct DevPropItem {
+    std::u16string name;
+    tt::IInspectable *val = nullptr;
+    DevPropItem() = default;
+    DevPropItem(std::u16string n, tt::IInspectable *v) : name(std::move(n)), val(v) { if (val) val->AddRef(); }
+    DevPropItem(const DevPropItem &o) : name(o.name), val(o.val) { if (val) val->AddRef(); }
+    DevPropItem(DevPropItem &&o) noexcept : name(std::move(o.name)), val(o.val) { o.val = nullptr; }
+    DevPropItem &operator=(const DevPropItem &o) {
+        if (this == &o) return *this;
+        if (o.val) o.val->AddRef();
+        if (val) val->Release();
+        name = o.name; val = o.val; return *this;
+    }
+    ~DevPropItem() { if (val) val->Release(); }
+};
+
+class DevKvpImpl final : public IDevKVP_ {
+    LONG refs_ = 1;
+    DevPropItem item_;
+    ~DevKvpImpl() = default;
+public:
+    explicit DevKvpImpl(const DevPropItem &it) : item_(it) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_DevKVP_HStr_Insp_) {
+            AddRef(); *ppv = static_cast<IDevKVP_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_DevKVP_HStr_Insp_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IKeyValuePair`2<String,Object>", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Key(HSTRING *k) override { return make_hstring_u16_out(item_.name, k); }
+    HRESULT WINAPI get_Value(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = item_.val;
+        if (*v) (*v)->AddRef();
+        return S_OK;
+    }
+};
+
+class DevIterKvpImpl final : public IDevIterKVP_ {
+    LONG refs_ = 1;
+    std::vector<DevPropItem> items_;
+    size_t idx_ = 0;
+    ~DevIterKvpImpl() = default;
+public:
+    explicit DevIterKvpImpl(std::vector<DevPropItem> items) : items_(std::move(items)) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_DevIterator_KVP_HStr_Insp_) {
+            AddRef(); *ppv = static_cast<IDevIterKVP_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_DevIterator_KVP_HStr_Insp_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator`1<IKeyValuePair`2<String,Object>>", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Current(IDevKVP_ **cur) override
+    {
+        if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
+        if (idx_ >= items_.size()) return E_BOUNDS;
+        *cur = new (std::nothrow) DevKvpImpl(items_[idx_]);
+        return *cur ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = idx_ < items_.size() ? 1 : 0; return S_OK; }
+    HRESULT WINAPI MoveNext(uint8_t *has) override
+    {
+        if (!tt_probe_write_obj(has)) return E_POINTER;
+        if (idx_ < items_.size()) ++idx_;
+        *has = idx_ < items_.size() ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMany(uint32_t cap, IDevKVP_ **out, uint32_t *actual) override
+    {
+        if (!tt_probe_write_obj(actual)) return E_POINTER;
+        *actual = 0;
+        if (cap && (!out || !tt_mem_writable(out, (size_t)cap * sizeof(void *)))) return E_POINTER;
+        uint32_t n = 0;
+        while (n < cap && idx_ < items_.size()) {
+            out[n] = new (std::nothrow) DevKvpImpl(items_[idx_]);
+            if (!out[n]) { for (uint32_t j = 0; j < n; j++) out[j]->Release(); return E_OUTOFMEMORY; }
+            ++idx_; ++n;
+        }
+        *actual = n;
+        return S_OK;
+    }
+};
+
+class DevPropMapView final : public IDevMapView_ {
+    LONG refs_ = 1;
+    std::vector<DevPropItem> items_;
+    struct IterTearOff final : IDevIterableKVP_ {
+        DevPropMapView *outer;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI First(IDevIterKVP_ **it) override
+        {
+            if (!tt_probe_out_ptr((void **)it)) return E_POINTER;
+            *it = new (std::nothrow) DevIterKvpImpl(outer->items_);
+            return *it ? S_OK : E_OUTOFMEMORY;
+        }
+    } iter_;
+    ~DevPropMapView() = default;
+public:
+    explicit DevPropMapView(std::vector<DevPropItem> items) : items_(std::move(items)) { iter_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_DevMapView_HStr_Insp_) {
+            AddRef(); *ppv = static_cast<IDevMapView_ *>(this); return S_OK;
+        }
+        if (id == IID_DevIterable_KVP_HStr_Insp_) {
+            AddRef(); *ppv = static_cast<IDevIterableKVP_ *>(&iter_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_DevMapView_HStr_Insp_, &IID_DevIterable_KVP_HStr_Insp_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IMapView`2<String,Object>", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **val) override
+    {
+        if (!tt_probe_out_ptr((void **)val)) return E_POINTER;
+        std::u16string k;
+        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
+        for (const auto &it : items_) {
+            if (it.name == k) {
+                *val = it.val;
+                if (*val) (*val)->AddRef();
+                return S_OK;
+            }
+        }
+        return E_BOUNDS;
+    }
+    HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; *sz = (uint32_t)items_.size(); return S_OK; }
+    HRESULT WINAPI HasKey(HSTRING key, uint8_t *found) override
+    {
+        if (!tt_probe_write_obj(found)) return E_POINTER;
+        *found = 0;
+        std::u16string k;
+        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
+        for (const auto &it : items_) if (it.name == k) { *found = 1; break; }
+        return S_OK;
+    }
+    HRESULT WINAPI Split(IDevMapView_ **a, IDevMapView_ **b) override
+    {
+        if (!tt_probe_out_ptr((void **)a) || !tt_probe_out_ptr((void **)b)) return E_POINTER;
+        return S_OK;
+    }
+};
+
+class DeviceInformationImpl final : public IDeviceInformation_ {
+    LONG refs_ = 1;
+    std::u16string id_, name_;
+    bool enabled_ = true;
+    std::vector<DevPropItem> props_;
+    ~DeviceInformationImpl() = default;
+public:
+    DeviceInformationImpl(std::u16string id, std::u16string name, bool enabled, std::vector<DevPropItem> props)
+        : id_(std::move(id)), name_(std::move(name)), enabled_(enabled), props_(std::move(props)) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeviceInformation_) {
+            AddRef(); *ppv = static_cast<IDeviceInformation_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDeviceInformation_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Enumeration.DeviceInformation", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Id(HSTRING *v) override { return make_hstring_u16_out(id_, v); }
+    HRESULT WINAPI get_Name(HSTRING *v) override { return make_hstring_u16_out(name_, v); }
+    HRESULT WINAPI get_IsEnabled(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = enabled_ ? 1 : 0; return S_OK; }
+    HRESULT WINAPI get_IsDefault(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_EnclosureLocation(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI get_Properties(IDevMapView_ **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) DevPropMapView(props_);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI Update(tt::IInspectable *) override { return S_OK; }
+    HRESULT WINAPI GetThumbnailAsync(tt::IInspectable **op) override { if (!tt_probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI GetGlyphThumbnailAsync(tt::IInspectable **op) override { if (!tt_probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
+};
+
+class DeviceVectorIterator final : public IIterator_<tt::IInspectable *> {
+    LONG refs_ = 1;
+    std::vector<DeviceInformationImpl *> items_;
+    size_t idx_ = 0;
+    ~DeviceVectorIterator() { for (auto *p : items_) if (p) p->Release(); }
+public:
+    explicit DeviceVectorIterator(const std::vector<DeviceInformationImpl *> &items) : items_(items) {
+        for (auto *p : items_) if (p) p->AddRef();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IIterator_DeviceInfo) {
+            AddRef(); *ppv = static_cast<IIterator_<tt::IInspectable *> *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IIterator_DeviceInfo }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator`1<Windows.Devices.Enumeration.DeviceInformation>", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Current(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        if (idx_ >= items_.size()) return E_BOUNDS;
+        items_[idx_]->AddRef();
+        *v = items_[idx_];
+        return S_OK;
+    }
+    HRESULT WINAPI get_HasCurrent(uint8_t *h) override { if (!tt_probe_write_obj(h)) return E_POINTER; *h = idx_ < items_.size() ? 1 : 0; return S_OK; }
+    HRESULT WINAPI MoveNext(uint8_t *h) override
+    {
+        if (!tt_probe_write_obj(h)) return E_POINTER;
+        if (idx_ < items_.size()) ++idx_;
+        *h = idx_ < items_.size() ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
+    {
+        if (!tt_probe_write_obj(actual)) return E_POINTER;
+        *actual = 0;
+        if (cap && (!out || !tt_mem_writable(out, (size_t)cap * sizeof(void *)))) return E_POINTER;
+        uint32_t n = 0;
+        while (n < cap && idx_ < items_.size()) { items_[idx_]->AddRef(); out[n++] = items_[idx_++]; }
+        *actual = n;
+        return S_OK;
+    }
+};
+
+class DeviceVectorView final : public IVectorView_<tt::IInspectable *> {
+    LONG refs_ = 1;
+    std::vector<DeviceInformationImpl *> items_;
+    struct IterTearOff final : IIterable_<tt::IInspectable *> {
+        DeviceVectorView *outer;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI First(IIterator_<tt::IInspectable *> **it) override
+        {
+            if (!tt_probe_out_ptr((void **)it)) return E_POINTER;
+            *it = new (std::nothrow) DeviceVectorIterator(outer->items_);
+            return *it ? S_OK : E_OUTOFMEMORY;
+        }
+    } iter_;
+    ~DeviceVectorView() { for (auto *p : items_) if (p) p->Release(); }
+public:
+    explicit DeviceVectorView(std::vector<DeviceInformationImpl *> items) : items_(std::move(items)) { iter_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IVectorView_DeviceInfo) {
+            AddRef(); *ppv = static_cast<IVectorView_<tt::IInspectable *> *>(this); return S_OK;
+        }
+        if (id == IID_IIterable_DeviceInfo) {
+            AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IVectorView_DeviceInfo, &IID_IIterable_DeviceInfo }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Enumeration.DeviceInformationCollection", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI GetAt(uint32_t index, tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        if (index >= items_.size()) return E_BOUNDS;
+        items_[index]->AddRef();
+        *v = items_[index];
+        return S_OK;
+    }
+    HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; *sz = (uint32_t)items_.size(); return S_OK; }
+    HRESULT WINAPI IndexOf(tt::IInspectable *v, uint32_t *idx, uint8_t *found) override
+    {
+        if (!tt_probe_write_obj(idx) || !tt_probe_write_obj(found)) return E_POINTER;
+        *idx = 0; *found = 0;
+        for (size_t i = 0; i < items_.size(); i++) {
+            if (static_cast<tt::IInspectable *>(items_[i]) == v) { *idx = (uint32_t)i; *found = 1; break; }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
+    {
+        if (!tt_probe_write_obj(actual)) return E_POINTER;
+        *actual = 0;
+        if (cap && (!out || !tt_mem_writable(out, (size_t)cap * sizeof(void *)))) return E_POINTER;
+        uint32_t n = 0;
+        for (size_t i = start; i < items_.size() && n < cap; i++) { items_[i]->AddRef(); out[n++] = items_[i]; }
+        *actual = n;
+        return S_OK;
+    }
+};
+
+struct DevReqProp {
+    DevPropKey_ key{};
+    std::u16string name;
+};
+
+static bool dev_key_eq(const DevPropKey_ &a, const DevPropKey_ &b)
+{
+    return a.pid == b.pid && memcmp(&a.fmtid, &b.fmtid, sizeof(GUID)) == 0;
+}
+
+static bool dev_u16_ieq(const std::u16string &a, const char16_t *b)
+{
+    size_t i = 0;
+    while (b[i]) {
+        if (i >= a.size()) return false;
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+        ++i;
+    }
+    return i == a.size();
+}
+
+static bool dev_parse_guid_u16(const std::u16string &s, GUID &out)
+{
+    if (s.size() != 38 || s[0] != u'{' || s[37] != u'}' ||
+        s[9] != u'-' || s[14] != u'-' || s[19] != u'-' || s[24] != u'-') return false;
+    auto hex4 = [](char16_t c) -> int {
+        if (c >= u'0' && c <= u'9') return c - u'0';
+        if (c >= u'a' && c <= u'f') return c - u'a' + 10;
+        if (c >= u'A' && c <= u'F') return c - u'A' + 10;
+        return -1;
+    };
+    auto read_hex = [&](size_t pos, size_t n, uint32_t &v) -> bool {
+        v = 0;
+        for (size_t i = 0; i < n; i++) {
+            int d = hex4(s[pos + i]);
+            if (d < 0) return false;
+            v = (v << 4) | (uint32_t)d;
+        }
+        return true;
+    };
+    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
+    if (!read_hex(1, 8, d1) || !read_hex(10, 4, d2) || !read_hex(15, 4, d3)) return false;
+    uint8_t raw[16];
+    uint16_t w2 = (uint16_t)d2, w3 = (uint16_t)d3;
+    memcpy(raw, &d1, 4); memcpy(raw + 4, &w2, 2); memcpy(raw + 6, &w3, 2);
+    const size_t offs[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
+    for (int i = 0; i < 8; i++) {
+        if (!read_hex(offs[i], 2, b)) return false;
+        raw[8 + i] = (uint8_t)b;
+    }
+    memcpy(&out, raw, 16);
+    return true;
+}
+
+enum class AqsPropType { Unknown, Bool, Guid, String };
+
+static bool dev_resolve_aqs_prop(const std::u16string &raw, DevPropKey_ &key, AqsPropType &ptype)
+{
+    typedef HRESULT (WINAPI *pk_fn)(const WCHAR *, DevPropKey_ *);
+    auto pFromName = (pk_fn)tt_builtin_lookup("propsys", "PSGetPropertyKeyFromName");
+    if (!pFromName) return false;
+    static const struct { const char16_t *canon; AqsPropType pt; } kKnown[] = {
+        { u"System.Devices.InterfaceEnabled",   AqsPropType::Bool },
+        { u"System.Devices.InterfaceClassGuid", AqsPropType::Guid },
+        { u"System.Devices.DeviceInstanceId",   AqsPropType::String },
+        { u"System.ItemNameDisplay",            AqsPropType::String },
+        { u"System.Devices.ContainerId",        AqsPropType::Guid },
+        { u"System.Devices.ClassGuid",          AqsPropType::Guid },
+    };
+    for (const auto &k : kKnown) {
+        if (dev_u16_ieq(raw, k.canon)) {
+            if (pFromName((const WCHAR *)k.canon, &key) == S_OK) { ptype = k.pt; return true; }
+        }
+    }
+    if (pFromName((const WCHAR *)raw.c_str(), &key) == S_OK) {
+        ptype = AqsPropType::String;
+        return true;
+    }
+    return false;
+}
+
+struct AqsExpr {
+    enum Kind { All, Or, And, Not, Pred } kind = All;
+    std::unique_ptr<AqsExpr> lhs, rhs;
+    enum Op { Eq, Ne, Lt, Gt } op = Eq;
+    enum RhsKind { Empty, Bool, Guid, String } rhs_kind = Empty;
+    DevPropKey_ prop_key{};
+    AqsPropType prop_type = AqsPropType::Unknown;
+    bool bval = false;
+    GUID gval{};
+    std::u16string sval;
+
+    bool eval(const DevObject_ &obj) const
+    {
+        switch (kind) {
+        case All: return true;
+        case Or:  return lhs->eval(obj) || rhs->eval(obj);
+        case And: return lhs->eval(obj) && rhs->eval(obj);
+        case Not: return !lhs->eval(obj);
+        case Pred: {
+            const DevProperty_ *found = nullptr;
+            for (ULONG i = 0; i < obj.cPropertyCount; i++) {
+                if (dev_key_eq(obj.pProperties[i].CompKey.Key, prop_key)) { found = &obj.pProperties[i]; break; }
+            }
+            bool present = found && found->Type != 0 && found->Buffer && found->BufferSize > 0;
+            if (rhs_kind == Empty) return (op == Eq) ? !present : present;
+            if (!present) return (op == Ne);
+            if (rhs_kind == Bool) {
+                bool v = (found->Type == 17 /* DEVPROP_TYPE_BOOLEAN */) && (*(const uint8_t *)found->Buffer != 0);
+                return (op == Eq) ? (v == bval) : (op == Ne) ? (v != bval) : false;
+            }
+            if (rhs_kind == Guid) {
+                if (op == Lt || op == Gt) return false;
+                if (found->Type != 13 /* DEVPROP_TYPE_GUID */ || found->BufferSize < sizeof(GUID)) return (op == Ne);
+                GUID g{}; memcpy(&g, found->Buffer, sizeof(GUID));
+                bool eq = (memcmp(&g, &gval, sizeof(GUID)) == 0);
+                return (op == Eq) ? eq : !eq;
+            }
+            if (rhs_kind == String) {
+                if ((found->Type != 18 && found->Type != 19) || found->BufferSize < 2) return (op == Ne);
+                size_t chars = found->BufferSize / 2;
+                const char16_t *w = (const char16_t *)found->Buffer;
+                while (chars > 0 && w[chars - 1] == 0) --chars;
+                std::u16string sv(w, chars);
+                bool eq = dev_u16_ieq(sv, sval.c_str());
+                return (op == Eq) ? eq : (op == Ne) ? !eq : false;
+            }
+            return false;
+        }
+        }
+        return false;
+    }
+};
+
+struct AqsParseResult {
+    HRESULT hr = S_OK;
+    bool ws_only = false;
+    std::unique_ptr<AqsExpr> expr;
+};
+
+static AqsParseResult parse_aqs_filter(const std::u16string &s)
+{
+    AqsParseResult res;
+    if (s.empty()) { res.expr = std::make_unique<AqsExpr>(); return res; }
+    size_t i = 0;
+    auto is_ws = [](char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; };
+    auto skip_ws = [&]() { while (i < s.size() && is_ws(s[i])) ++i; };
+    skip_ws();
+    if (i >= s.size()) { res.ws_only = true; res.expr = std::make_unique<AqsExpr>(); return res; }
+
+    auto peek_word = [&]() -> std::u16string {
+        skip_ws();
+        size_t p = i;
+        while (p < s.size() && !is_ws(s[p]) && s[p] != u'(' && s[p] != u')' && s[p] != u':') ++p;
+        return s.substr(i, p - i);
+    };
+    auto consume_kw = [&](const char16_t *kw) -> bool {
+        skip_ws();
+        size_t len = 0; while (kw[len]) ++len;
+        if (i + len > s.size()) return false;
+        for (size_t k = 0; k < len; k++) if (s[i + k] != kw[k]) return false;
+        if (i + len < s.size() && !is_ws(s[i + len]) && s[i + len] != u'(' && s[i + len] != u')') return false;
+        i += len;
+        return true;
+    };
+
+    bool bad = false;
+    auto parse_pred = [&]() -> std::unique_ptr<AqsExpr> {
+        skip_ws();
+        if (i >= s.size() || s[i] == u':' || s[i] == u')') { bad = true; return nullptr; }
+        size_t pstart = i;
+        while (i < s.size() && !is_ws(s[i]) && s[i] != u':' && s[i] != u'(' && s[i] != u')') ++i;
+        std::u16string pname = s.substr(pstart, i - pstart);
+        DevPropKey_ pkey{};
+        AqsPropType ptype = AqsPropType::Unknown;
+        if (pname.empty() || !dev_resolve_aqs_prop(pname, pkey, ptype)) { bad = true; return nullptr; }
+
+        skip_ws();
+        if (i >= s.size() || s[i] != u':') { bad = true; return nullptr; }
+        ++i;
+        AqsExpr::Op op = AqsExpr::Eq;
+        if (i < s.size() && s[i] == u'=') { op = AqsExpr::Eq; ++i; }
+        else if (i + 1 < s.size() && s[i] == u'<' && s[i + 1] == u'>') { op = AqsExpr::Ne; i += 2; }
+        else if (i < s.size() && s[i] == u'-') { op = AqsExpr::Ne; ++i; }
+        else if (i < s.size() && s[i] == 0x2260) { op = AqsExpr::Ne; ++i; }
+        else if (i < s.size() && s[i] == u'<') { op = AqsExpr::Lt; ++i; }
+        else if (i < s.size() && s[i] == u'>') { op = AqsExpr::Gt; ++i; }
+        else if (i + 3 <= s.size() && s[i] == u'N' && s[i + 1] == u'O' && s[i + 2] == u'T' &&
+                 (i + 3 == s.size() || is_ws(s[i + 3]) || s[i + 3] == u'[' || s[i + 3] == u'"' || s[i + 3] == u'{')) {
+            op = AqsExpr::Ne; i += 3;
+        } else if (i < s.size() && !is_ws(s[i]) && s[i] != u'[' && s[i] != u'"' && s[i] != u'{') {
+            bad = true; return nullptr;
+        }
+
+        skip_ws();
+        if (i >= s.size() || s[i] == u')' || s[i] == u':') { bad = true; return nullptr; }
+        auto node = std::make_unique<AqsExpr>();
+        node->kind = AqsExpr::Pred;
+        node->op = op;
+        node->prop_key = pkey;
+        node->prop_type = ptype;
+
+        if (i + 1 < s.size() && s[i] == u'[' && s[i + 1] == u']') {
+            i += 2;
+            node->rhs_kind = AqsExpr::Empty;
+        } else if (s[i] == u'"') {
+            ++i;
+            std::u16string v;
+            bool closed = false;
+            while (i < s.size()) {
+                if (s[i] == u'"') { ++i; closed = true; break; }
+                v.push_back(s[i++]);
+            }
+            if (!closed || ptype != AqsPropType::String) { bad = true; return nullptr; }
+            node->rhs_kind = AqsExpr::String;
+            node->sval = std::move(v);
+        } else {
+            size_t vs = i;
+            while (i < s.size() && !is_ws(s[i]) && s[i] != u')' && s[i] != u'(' && s[i] != u':') ++i;
+            std::u16string tok = s.substr(vs, i - vs);
+            if (tok.empty()) { bad = true; return nullptr; }
+            GUID g{};
+            if (dev_u16_ieq(tok, u"System.StructuredQueryType.Boolean#True")) {
+                if (ptype != AqsPropType::Bool) { bad = true; return nullptr; }
+                node->rhs_kind = AqsExpr::Bool; node->bval = true;
+            } else if (dev_u16_ieq(tok, u"System.StructuredQueryType.Boolean#False")) {
+                if (ptype != AqsPropType::Bool) { bad = true; return nullptr; }
+                node->rhs_kind = AqsExpr::Bool; node->bval = false;
+            } else if (dev_parse_guid_u16(tok, g)) {
+                if (ptype != AqsPropType::Guid) { bad = true; return nullptr; }
+                node->rhs_kind = AqsExpr::Guid; node->gval = g;
+            } else {
+                if (ptype != AqsPropType::String) { bad = true; return nullptr; }
+                node->rhs_kind = AqsExpr::String; node->sval = std::move(tok);
+            }
+        }
+        return node;
+    };
+
+    auto parse_or = [&](auto &self_or, int depth) -> std::unique_ptr<AqsExpr> {
+        if (depth > 64) { bad = true; return nullptr; }
+        auto parse_not = [&](auto &self_not, int d) -> std::unique_ptr<AqsExpr> {
+            if (d > 64) { bad = true; return nullptr; }
+            skip_ws();
+            if (consume_kw(u"NOT")) {
+                auto sub = self_not(self_not, d + 1);
+                if (!sub || bad) { bad = true; return nullptr; }
+                auto n = std::make_unique<AqsExpr>();
+                n->kind = AqsExpr::Not; n->lhs = std::move(sub);
+                return n;
+            }
+            if (i < s.size() && s[i] == u'(') {
+                ++i;
+                auto sub = self_or(self_or, d + 1);
+                skip_ws();
+                if (!sub || bad || i >= s.size() || s[i] != u')') { bad = true; return nullptr; }
+                ++i;
+                return sub;
+            }
+            return parse_pred();
+        };
+        auto parse_and = [&](int d) -> std::unique_ptr<AqsExpr> {
+            auto left = parse_not(parse_not, d + 1);
+            if (!left || bad) return nullptr;
+            for (;;) {
+                skip_ws();
+                if (i >= s.size() || s[i] == u')') break;
+                if (peek_word() == u"OR") break;
+                consume_kw(u"AND");
+                auto right = parse_not(parse_not, d + 1);
+                if (!right || bad) { bad = true; return nullptr; }
+                auto n = std::make_unique<AqsExpr>();
+                n->kind = AqsExpr::And; n->lhs = std::move(left); n->rhs = std::move(right);
+                left = std::move(n);
+            }
+            return left;
+        };
+        auto left = parse_and(depth + 1);
+        if (!left || bad) return nullptr;
+        while (consume_kw(u"OR")) {
+            auto right = parse_and(depth + 1);
+            if (!right || bad) { bad = true; return nullptr; }
+            auto n = std::make_unique<AqsExpr>();
+            n->kind = AqsExpr::Or; n->lhs = std::move(left); n->rhs = std::move(right);
+            left = std::move(n);
+        }
+        return left;
+    };
+
+    res.expr = parse_or(parse_or, 0);
+    skip_ws();
+    if (bad || !res.expr || i != s.size()) { res.hr = E_INVALIDARG; res.expr.reset(); }
+    return res;
+}
+
+static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vector<DevReqProp> &out)
+{
+    if (!props_unk) return S_OK;
+    if (!tt_probe_com_iface(props_unk, 3)) return E_INVALIDARG;
+    IIterable_<HSTRING> *iterable = nullptr;
+    HRESULT hr = props_unk->QueryInterface(IID_IIterable_HSTRING, (void **)&iterable);
+    if (hr < 0 || !iterable) return E_INVALIDARG;
+    if (!tt_probe_com_iface(iterable, 7)) { iterable->Release(); return E_INVALIDARG; }
+    IIterator_<HSTRING> *it = nullptr;
+    hr = iterable->First(&it);
+    iterable->Release();
+    if (hr < 0 || !it) return hr < 0 ? hr : E_INVALIDARG;
+    if (!tt_probe_com_iface(it, 10)) { it->Release(); return E_INVALIDARG; }
+
+    typedef HRESULT (WINAPI *pk_name_fn)(const WCHAR *, DevPropKey_ *);
+    typedef HRESULT (WINAPI *pk_str_fn)(const WCHAR *, DevPropKey_ *);
+    typedef HRESULT (WINAPI *name_pk_fn)(const DevPropKey_ *, WCHAR **);
+    auto pFromName = (pk_name_fn)tt_builtin_lookup("propsys", "PSGetPropertyKeyFromName");
+    auto pFromStr  = (pk_str_fn)tt_builtin_lookup("propsys", "PSPropertyKeyFromString");
+    auto pToName   = (name_pk_fn)tt_builtin_lookup("propsys", "PSGetNameFromPropertyKey");
+
+    uint8_t has = 0;
+    hr = it->get_HasCurrent(&has);
+    while (hr >= 0 && has) {
+        HSTRING hs = nullptr;
+        hr = it->get_Current(&hs);
+        if (hr < 0) break;
+        std::u16string s;
+        bool ok = read_hstring_u16(hs, s);
+        tt_hstring_delete(hs);
+        if (!ok) { hr = E_INVALIDARG; break; }
+        DevPropKey_ key{};
+        if (!s.empty() && s[0] == u'{') {
+            if (!pFromStr || pFromStr((const WCHAR *)s.c_str(), &key) != S_OK) { hr = E_INVALIDARG; break; }
+        } else {
+            if (!pFromName || pFromName((const WCHAR *)s.c_str(), &key) != S_OK) { hr = (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; break; }
+        }
+        std::u16string canon = s;
+        if (pToName) {
+            WCHAR *nm = nullptr;
+            if (pToName(&key, &nm) == S_OK && nm) {
+                size_t len = 0; while (nm[len]) ++len;
+                canon.assign((const char16_t *)nm, len);
+                tt_CoTaskMemFree(nm);
+            }
+        }
+        bool dup = false;
+        for (const auto &e : out) if (e.name == canon) { dup = true; break; }
+        if (!dup) out.push_back({ key, std::move(canon) });
+        has = 0;
+        hr = it->MoveNext(&has);
+    }
+    it->Release();
+    return hr;
+}
+
+static tt::IInspectable *devprop_to_inspectable(const DevProperty_ &p)
+{
+    if (p.Type == 0 || !p.Buffer || p.BufferSize == 0) return nullptr;
+    switch (p.Type) {
+    case 17 /* DEVPROP_TYPE_BOOLEAN */: {
+        auto *pv = new (std::nothrow) PropertyValueImpl(PT_Boolean);
+        if (pv) pv->set_bool(*(const uint8_t *)p.Buffer != 0);
+        return pv;
+    }
+    case 18 /* DEVPROP_TYPE_STRING */:
+    case 19 /* DEVPROP_TYPE_STRING_INDIRECT */: {
+        size_t n = p.BufferSize / 2;
+        const char16_t *w = (const char16_t *)p.Buffer;
+        while (n > 0 && w[n - 1] == 0) --n;
+        std::u16string sv(w, n);
+        HSTRING hs = nullptr;
+        if (make_hstring_u16_out(sv, &hs) < 0) return nullptr;
+        auto *pv = new (std::nothrow) PropertyValueImpl(PT_String);
+        if (pv) { if (pv->set_hstr(hs) < 0) { pv->Release(); pv = nullptr; } }
+        tt_hstring_delete(hs);
+        return pv;
+    }
+    case 13 /* DEVPROP_TYPE_GUID */: {
+        if (p.BufferSize < sizeof(GUID)) return nullptr;
+        GUID g{}; memcpy(&g, p.Buffer, sizeof(GUID));
+        auto *pv = new (std::nothrow) PropertyValueImpl(PT_Guid);
+        if (pv) pv->set_guid(g);
+        return pv;
+    }
+    case 7 /* DEVPROP_TYPE_UINT32 */: {
+        if (p.BufferSize < 4) return nullptr;
+        uint32_t v = 0; memcpy(&v, p.Buffer, 4);
+        auto *pv = new (std::nothrow) PropertyValueImpl(PT_UInt32);
+        if (pv) pv->set_u32(v);
+        return pv;
+    }
+    case 0x1003 /* DEVPROP_TYPEMOD_ARRAY | DEVPROP_TYPE_BYTE */: {
+        auto *pv = new (std::nothrow) PropertyValueImpl(PT_UInt8Array);
+        if (pv && pv->set_pod_array<uint8_t>(p.BufferSize, (const uint8_t *)p.Buffer) < 0) { pv->Release(); pv = nullptr; }
+        return pv;
+    }
+    default:
+        return nullptr;
+    }
+}
+
+static DWORD dev_kind_to_obj_type(int32_t kind)
+{
+    switch (kind) {
+    case 0: case 1: return 8; /* DevObjectTypeDeviceInterfaceDisplay */
+    case 2: return 2;
+    case 3: return 3;
+    case 4: return 4;
+    case 5: return 5;
+    case 6: return 6;
+    case 7: return 7;
+    default: return 8;
+    }
+}
+
+static HRESULT enum_winrt_devices(int32_t kind, const AqsExpr *filter, const std::vector<DevReqProp> &extra_props,
+                                  std::vector<DeviceInformationImpl *> &out)
+{
+    typedef HRESULT (WINAPI *dgo_fn)(DWORD, ULONG, ULONG, const DevPropCompKey_ *, ULONG, const void *, ULONG *, const DevObject_ **);
+    typedef void (WINAPI *dfo_fn)(ULONG, const DevObject_ *);
+    typedef HRESULT (WINAPI *pk_fn)(const WCHAR *, DevPropKey_ *);
+    auto pGetObjs = (dgo_fn)tt_builtin_lookup("cfgmgr32", "DevGetObjects");
+    auto pFreeObjs = (dfo_fn)tt_builtin_lookup("cfgmgr32", "DevFreeObjects");
+    auto pFromName = (pk_fn)tt_builtin_lookup("propsys", "PSGetPropertyKeyFromName");
+    if (!pGetObjs || !pFreeObjs || !pFromName) return S_OK;
+
+    std::vector<DevReqProp> want;
+    DevPropKey_ k_en{}, k_inst{}, k_name{};
+    if (pFromName((const WCHAR *)u"System.Devices.InterfaceEnabled", &k_en) == S_OK)
+        want.push_back({ k_en, u"System.Devices.InterfaceEnabled" });
+    if (pFromName((const WCHAR *)u"System.Devices.DeviceInstanceId", &k_inst) == S_OK)
+        want.push_back({ k_inst, u"System.Devices.DeviceInstanceId" });
+    bool has_name_key = (pFromName((const WCHAR *)u"System.ItemNameDisplay", &k_name) == S_OK);
+    for (const auto &ep : extra_props) {
+        bool dup = false;
+        for (const auto &w : want) if (w.name == ep.name) { dup = true; break; }
+        if (!dup) want.push_back(ep);
+    }
+
+    ULONG cnt = 0;
+    const DevObject_ *objs = nullptr;
+    HRESULT hr = pGetObjs(dev_kind_to_obj_type(kind), 2 /* DQ_FLAG_ALL_PROPERTIES */, 0, nullptr, 0, nullptr, &cnt, &objs);
+    if (hr < 0 || !objs) return S_OK;
+
+    for (ULONG i = 0; i < cnt; i++) {
+        const DevObject_ &o = objs[i];
+        if (!o.pszObjectId) continue;
+        if (filter && !filter->eval(o)) continue;
+        size_t idlen = 0; while (o.pszObjectId[idlen]) ++idlen;
+        std::u16string id((const char16_t *)o.pszObjectId, idlen);
+        std::u16string dname = id;
+        bool enabled = true;
+        std::vector<DevPropItem> pitems;
+        for (ULONG j = 0; j < o.cPropertyCount; j++) {
+            const DevProperty_ &dp = o.pProperties[j];
+            if (dev_key_eq(dp.CompKey.Key, k_en) && dp.Type == 17 && dp.Buffer && dp.BufferSize >= 1)
+                enabled = (*(const uint8_t *)dp.Buffer != 0);
+            if (has_name_key && dev_key_eq(dp.CompKey.Key, k_name) && (dp.Type == 18 || dp.Type == 19) && dp.Buffer && dp.BufferSize >= 2) {
+                size_t n = dp.BufferSize / 2;
+                const char16_t *w = (const char16_t *)dp.Buffer;
+                while (n > 0 && w[n - 1] == 0) --n;
+                if (n) dname.assign(w, n);
+            }
+        }
+        for (const auto &rp : want) {
+            tt::IInspectable *pv = nullptr;
+            for (ULONG j = 0; j < o.cPropertyCount; j++) {
+                if (dev_key_eq(o.pProperties[j].CompKey.Key, rp.key)) {
+                    pv = devprop_to_inspectable(o.pProperties[j]);
+                    break;
+                }
+            }
+            pitems.emplace_back(rp.name, pv);
+            if (pv) pv->Release();
+        }
+        auto *di = new (std::nothrow) DeviceInformationImpl(std::move(id), std::move(dname), enabled, std::move(pitems));
+        if (di) out.push_back(di);
+    }
+    pFreeObjs(cnt, objs);
+    return S_OK;
+}
+
+class DeviceWatcherImpl final : public IDeviceWatcher_ {
+    struct HandlerBox {
+        LONG refs = 1;
+        IDevWatcherHandler_ *ptr = nullptr;
+        explicit HandlerBox(IDevWatcherHandler_ *p) : ptr(p) {}
+        void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void drop()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (ptr) ptr->Release();
+                delete this;
+            }
+        }
+    };
+    struct HandlerEntry {
+        int64_t token = 0;
+        HandlerBox *box = nullptr;
+    };
+    struct Core {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        int32_t status = 0; /* Created */
+        bool stop_req = false;
+        bool destroyed = false;
+        bool ws_only = false;
+        int32_t kind = 1;
+        std::u16string filter_str;
+        std::vector<DevReqProp> extra_props;
+        WeakRefControl *weak = nullptr;
+        std::vector<HandlerEntry> added, updated, removed, enum_done, stopped;
+        Core()
+        {
+            pthread_condattr_t attr;
+            pthread_condattr_init(&attr);
+            pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+            pthread_cond_init(&cv, &attr);
+            pthread_condattr_destroy(&attr);
+        }
+        ~Core()
+        {
+            for (auto *v : { &added, &updated, &removed, &enum_done, &stopped })
+                for (auto &e : *v) if (e.box) e.box->drop();
+            if (weak) weak->Release();
+            pthread_cond_destroy(&cv);
+            pthread_mutex_destroy(&mu);
+        }
+    };
+    LONG refs_ = 1;
+    WeakRefSourceTearOff weak_;
+    std::shared_ptr<Core> core_;
+
+    static HRESULT add_handler(std::shared_ptr<Core> &c, std::vector<HandlerEntry> &list, IDevWatcherHandler_ *h, EventRegistrationToken *tok)
+    {
+        auto *box = new (std::nothrow) HandlerBox(h);
+        if (!box) return E_OUTOFMEMORY;
+        h->AddRef();
+        int64_t t = next_event_token();
+        { tt::ScopedLock l(c->mu); list.push_back({ t, box }); }
+        tok->value = t;
+        return S_OK;
+    }
+    static void remove_handler(std::shared_ptr<Core> &c, std::vector<HandlerEntry> &list, EventRegistrationToken tok)
+    {
+        HandlerBox *drop = nullptr;
+        {
+            tt::ScopedLock l(c->mu);
+            for (auto it = list.begin(); it != list.end(); ++it) {
+                if (it->token == tok.value) { drop = it->box; list.erase(it); break; }
+            }
+        }
+        if (drop) drop->drop();
+    }
+    static void fire_handlers(std::shared_ptr<Core> &c, std::vector<HandlerEntry> Core::*member, tt::IInspectable *sender, tt::IInspectable *arg)
+    {
+        std::vector<HandlerBox *> snap;
+        {
+            tt::ScopedLock l(c->mu);
+            for (const auto &e : c.get()->*member) {
+                if (e.box) { e.box->retain(); snap.push_back(e.box); }
+            }
+        }
+        for (auto *b : snap) {
+            if (b->ptr && tt_probe_com_iface(b->ptr, 4)) b->ptr->Invoke(sender, arg);
+            b->drop();
+        }
+    }
+    static DWORD WINAPI worker_proc(void *ctx)
+    {
+        std::shared_ptr<Core> core(*static_cast<std::shared_ptr<Core> *>(ctx));
+        delete static_cast<std::shared_ptr<Core> *>(ctx);
+
+        /* Brief window so an immediate Stop() sees Started -> Stopped directly without racing EnumerationCompleted */
+        bool stopped_early = false;
+        {
+            tt::ScopedLock l(core->mu);
+            struct timespec dl{};
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_nsec += 15000000L;
+            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+            while (!core->stop_req && !core->destroyed) {
+                int rc = pthread_cond_clockwait(&core->cv, &core->mu, CLOCK_MONOTONIC, &dl);
+                if (rc == ETIMEDOUT) break;
+                if (rc == EINTR) continue;
+            }
+            stopped_early = core->stop_req || core->destroyed;
+        }
+
+        auto resolve_self = [&]() -> tt::IInspectable * {
+            tt::IInspectable *self = nullptr;
+            if (core->weak) (void)core->weak->Resolve(IID_IDeviceWatcher_, &self);
+            return self;
+        };
+
+        if (!stopped_early) {
+            AqsParseResult pr = parse_aqs_filter(core->filter_str);
+            std::vector<DeviceInformationImpl *> devs;
+            if (pr.hr == S_OK && !pr.ws_only)
+                enum_winrt_devices(core->kind, pr.expr.get(), core->extra_props, devs);
+            for (auto *d : devs) {
+                bool abort = false;
+                { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
+                if (!abort) {
+                    if (tt::IInspectable *sender = resolve_self()) {
+                        fire_handlers(core, &Core::added, sender, d);
+                        sender->Release();
+                    }
+                }
+                d->Release();
+            }
+            bool do_enum_done = false;
+            {
+                tt::ScopedLock l(core->mu);
+                if (!core->stop_req && !core->destroyed) {
+                    core->status = 2; /* EnumerationCompleted */
+                    do_enum_done = true;
+                }
+            }
+            if (do_enum_done) {
+                if (tt::IInspectable *sender = resolve_self()) {
+                    fire_handlers(core, &Core::enum_done, sender, nullptr);
+                    sender->Release();
+                }
+            }
+            {
+                tt::ScopedLock l(core->mu);
+                while (!core->stop_req && !core->destroyed)
+                    pthread_cond_wait(&core->cv, &core->mu);
+            }
+        }
+
+        bool fire_stop = false;
+        {
+            tt::ScopedLock l(core->mu);
+            core->status = 4; /* Stopped */
+            fire_stop = !core->destroyed;
+        }
+        if (fire_stop) {
+            if (tt::IInspectable *sender = resolve_self()) {
+                fire_handlers(core, &Core::stopped, sender, nullptr);
+                sender->Release();
+            }
+        }
+        return 0;
+    }
+
+    ~DeviceWatcherImpl()
+    {
+        if (core_) {
+            tt::ScopedLock l(core_->mu);
+            core_->destroyed = true;
+            core_->stop_req = true;
+            pthread_cond_broadcast(&core_->cv);
+        }
+        weak_.destroy();
+    }
+public:
+    DeviceWatcherImpl(int32_t kind, std::u16string filter, bool ws_only, std::vector<DevReqProp> extra)
+        : core_(std::make_shared<Core>())
+    {
+        weak_.init(static_cast<IDeviceWatcher_ *>(this), &refs_);
+        core_->kind = kind;
+        core_->filter_str = std::move(filter);
+        core_->ws_only = ws_only;
+        core_->extra_props = std::move(extra);
+        IWeakReference_ *wr = nullptr;
+        if (weak_.GetWeakReference(&wr) == S_OK && wr)
+            core_->weak = static_cast<WeakRefControl *>(wr);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeviceWatcher_) {
+            AddRef(); *ppv = static_cast<IDeviceWatcher_ *>(this); return S_OK;
+        }
+        if (id == IID_IWeakReferenceSource_) {
+            AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDeviceWatcher_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Enumeration.DeviceWatcher", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI add_Added(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
+    {
+        if (!h || !tt_probe_com_iface(h, 4) || !tt_probe_write_obj(t)) return E_POINTER;
+        return add_handler(core_, core_->added, h, t);
+    }
+    HRESULT WINAPI remove_Added(EventRegistrationToken t) override { remove_handler(core_, core_->added, t); return S_OK; }
+    HRESULT WINAPI add_Updated(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
+    {
+        if (!h || !tt_probe_com_iface(h, 4) || !tt_probe_write_obj(t)) return E_POINTER;
+        return add_handler(core_, core_->updated, h, t);
+    }
+    HRESULT WINAPI remove_Updated(EventRegistrationToken t) override { remove_handler(core_, core_->updated, t); return S_OK; }
+    HRESULT WINAPI add_Removed(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
+    {
+        if (!h || !tt_probe_com_iface(h, 4) || !tt_probe_write_obj(t)) return E_POINTER;
+        return add_handler(core_, core_->removed, h, t);
+    }
+    HRESULT WINAPI remove_Removed(EventRegistrationToken t) override { remove_handler(core_, core_->removed, t); return S_OK; }
+    HRESULT WINAPI add_EnumerationCompleted(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
+    {
+        if (!h || !tt_probe_com_iface(h, 4) || !tt_probe_write_obj(t)) return E_POINTER;
+        return add_handler(core_, core_->enum_done, h, t);
+    }
+    HRESULT WINAPI remove_EnumerationCompleted(EventRegistrationToken t) override { remove_handler(core_, core_->enum_done, t); return S_OK; }
+    HRESULT WINAPI add_Stopped(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
+    {
+        if (!h || !tt_probe_com_iface(h, 4) || !tt_probe_write_obj(t)) return E_POINTER;
+        return add_handler(core_, core_->stopped, h, t);
+    }
+    HRESULT WINAPI remove_Stopped(EventRegistrationToken t) override { remove_handler(core_, core_->stopped, t); return S_OK; }
+    HRESULT WINAPI get_Status(int32_t *st) override
+    {
+        if (!tt_probe_write_obj(st)) return E_POINTER;
+        tt::ScopedLock l(core_->mu);
+        *st = core_->status;
+        return S_OK;
+    }
+    HRESULT WINAPI Start() override
+    {
+        {
+            tt::ScopedLock l(core_->mu);
+            if (core_->status == 1 || core_->status == 2 || core_->status == 3)
+                return E_ILLEGAL_METHOD_CALL_;
+            if (core_->ws_only) return E_INVALIDARG;
+            core_->status = 1; /* Started */
+            core_->stop_req = false;
+        }
+        typedef HANDLE (WINAPI *ct_fn)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        typedef BOOL (WINAPI *ch_fn)(HANDLE);
+        auto pCT = (ct_fn)tt_builtin_lookup("kernel32", "CreateThread");
+        auto pCH = (ch_fn)tt_builtin_lookup("kernel32", "CloseHandle");
+        auto *arg = new (std::nothrow) std::shared_ptr<Core>(core_);
+        if (!arg || !pCT) {
+            delete arg;
+            tt::ScopedLock l(core_->mu);
+            core_->status = 4;
+            return E_OUTOFMEMORY;
+        }
+        HANDLE th = pCT(nullptr, 0, &worker_proc, arg, 0, nullptr);
+        if (!th) {
+            delete arg;
+            tt::ScopedLock l(core_->mu);
+            core_->status = 4;
+            return E_FAIL;
+        }
+        if (pCH) pCH(th);
+        return S_OK;
+    }
+    HRESULT WINAPI Stop() override
+    {
+        bool was_idle = false;
+        {
+            tt::ScopedLock l(core_->mu);
+            if (core_->status == 0 || core_->status == 4 || core_->status == 5) {
+                was_idle = true;
+            } else {
+                core_->stop_req = true;
+                pthread_cond_broadcast(&core_->cv);
+            }
+        }
+        return was_idle ? E_ILLEGAL_METHOD_CALL_ : S_OK;
+    }
 };
 
 class DeviceInformationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
+    static HRESULT find_all_impl(HSTRING filter, tt::IInspectable *props, int32_t kind,
+                                 IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op)
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        std::u16string fstr;
+        if (filter && !read_hstring_u16(filter, fstr)) return E_INVALIDARG;
+        AqsParseResult pr = parse_aqs_filter(fstr);
+        if (pr.hr < 0 || pr.ws_only) return E_INVALIDARG;
+        std::vector<DevReqProp> extra;
+        HRESULT phr = validate_additional_props(props, extra);
+        if (phr < 0) return phr;
+        std::vector<DeviceInformationImpl *> devs;
+        enum_winrt_devices(kind, pr.expr.get(), extra, devs);
+        auto *coll = new (std::nothrow) DeviceVectorView(std::move(devs));
+        if (!coll) return E_OUTOFMEMORY;
+        auto *a = new (std::nothrow) CompletedAsyncOp<IVectorView_<tt::IInspectable *> *>(IID_IAsyncOp_DeviceInfoColl, coll, S_OK, true);
+        coll->Release();
+        if (!a) return E_OUTOFMEMORY;
+        *op = a;
+        return S_OK;
+    }
+    static HRESULT create_watcher_impl(HSTRING filter, tt::IInspectable *props, int32_t kind, IDeviceWatcher_ **w)
+    {
+        if (!tt_probe_out_ptr((void **)w)) return E_POINTER;
+        std::u16string fstr;
+        if (filter && !read_hstring_u16(filter, fstr)) return E_INVALIDARG;
+        AqsParseResult pr = parse_aqs_filter(fstr);
+        if (pr.hr < 0) return pr.hr;
+        std::vector<DevReqProp> extra;
+        HRESULT phr = validate_additional_props(props, extra);
+        if (phr < 0) return phr;
+        *w = new (std::nothrow) DeviceWatcherImpl(kind, std::move(fstr), pr.ws_only, std::move(extra));
+        return *w ? S_OK : E_OUTOFMEMORY;
+    }
     struct S1 final : IDeviceInformationStatics_ {
         DeviceInformationFactory *outer;
-        static HRESULT make_empty_coll_op(IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op)
-        {
-            if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            auto *coll = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVectorView_DeviceInfo, IID_IIterable_DeviceInfo, IID_IIterator_DeviceInfo);
-            if (!coll) return E_OUTOFMEMORY;
-            auto *a = new (std::nothrow) CompletedAsyncOp<IVectorView_<tt::IInspectable *> *>(IID_IAsyncOp_DeviceInfoColl, coll, S_OK, true);
-            coll->Release();
-            if (!a) return E_OUTOFMEMORY;
-            *op = a;
-            return S_OK;
-        }
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
@@ -6776,19 +7960,33 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
             return *op ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI CreateFromIdAsyncAdditionalProperties(HSTRING id, tt::IInspectable *, IAsyncOperation_<tt::IInspectable *> **op) override { return CreateFromIdAsync(id, op); }
-        HRESULT WINAPI FindAllAsync(IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return make_empty_coll_op(op); }
-        HRESULT WINAPI FindAllAsyncDeviceClass(int32_t, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return make_empty_coll_op(op); }
-        HRESULT WINAPI FindAllAsyncAqsFilter(HSTRING, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return make_empty_coll_op(op); }
-        HRESULT WINAPI FindAllAsyncAqsFilterAndAdditionalProperties(HSTRING, tt::IInspectable *, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return make_empty_coll_op(op); }
-        HRESULT WINAPI CreateWatcher(tt::IInspectable **w) override { if (!tt_probe_out_ptr((void **)w)) return E_POINTER; return E_NOTIMPL; }
-        HRESULT WINAPI CreateWatcherDeviceClass(int32_t, tt::IInspectable **w) override { if (!tt_probe_out_ptr((void **)w)) return E_POINTER; return E_NOTIMPL; }
-        HRESULT WINAPI CreateWatcherAqsFilter(HSTRING, tt::IInspectable **w) override { if (!tt_probe_out_ptr((void **)w)) return E_POINTER; return E_NOTIMPL; }
-        HRESULT WINAPI CreateWatcherAqsFilterAndAdditionalProperties(HSTRING, tt::IInspectable *, tt::IInspectable **w) override { if (!tt_probe_out_ptr((void **)w)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI FindAllAsync(IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return find_all_impl(nullptr, nullptr, 1, op); }
+        HRESULT WINAPI FindAllAsyncDeviceClass(int32_t, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return find_all_impl(nullptr, nullptr, 1, op); }
+        HRESULT WINAPI FindAllAsyncAqsFilter(HSTRING filter, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return find_all_impl(filter, nullptr, 1, op); }
+        HRESULT WINAPI FindAllAsyncAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return find_all_impl(filter, props, 1, op); }
+        HRESULT WINAPI CreateWatcher(IDeviceWatcher_ **w) override { return create_watcher_impl(nullptr, nullptr, 1, w); }
+        HRESULT WINAPI CreateWatcherDeviceClass(int32_t, IDeviceWatcher_ **w) override { return create_watcher_impl(nullptr, nullptr, 1, w); }
+        HRESULT WINAPI CreateWatcherAqsFilter(HSTRING filter, IDeviceWatcher_ **w) override { return create_watcher_impl(filter, nullptr, 1, w); }
+        HRESULT WINAPI CreateWatcherAqsFilterAndAdditionalProperties(HSTRING filter, tt::IInspectable *props, IDeviceWatcher_ **w) override { return create_watcher_impl(filter, props, 1, w); }
+    };
+    struct S2 final : IDeviceInformationStatics2_ {
+        DeviceInformationFactory *outer;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI GetAqsFilterFromDeviceClass(int32_t, HSTRING *f) override { return make_hstring_out(u"", f); }
+        HRESULT WINAPI CreateFromIdAsyncWithKindAndAdditionalProperties(HSTRING id, tt::IInspectable *p, int32_t, IAsyncOperation_<tt::IInspectable *> **op) override { return outer->s1_.CreateFromIdAsyncAdditionalProperties(id, p, op); }
+        HRESULT WINAPI FindAllAsyncWithKindAqsFilterAndAdditionalProperties(HSTRING f, tt::IInspectable *p, int32_t kind, IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op) override { return find_all_impl(f, p, kind, op); }
+        HRESULT WINAPI CreateWatcherWithKindAqsFilterAndAdditionalProperties(HSTRING f, tt::IInspectable *p, int32_t kind, IDeviceWatcher_ **w) override { return create_watcher_impl(f, p, kind, w); }
     };
     S1 s1_;
-    ~DeviceInformationFactory() = default;
+    S2 s2_;
 public:
-    DeviceInformationFactory() { s1_.outer = this; }
+    ~DeviceInformationFactory() = default;
+    DeviceInformationFactory() { s1_.outer = this; s2_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -6797,11 +7995,12 @@ public:
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         if (id == IID_IDeviceInformationStatics_) { AddRef(); *ppv = static_cast<IDeviceInformationStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IDeviceInformationStatics2_) { AddRef(); *ppv = static_cast<IDeviceInformationStatics2_ *>(&s2_); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDeviceInformationStatics_ }); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDeviceInformationStatics_, &IID_IDeviceInformationStatics2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
@@ -14040,8 +15239,8 @@ TT_WINRT_CLASS(BluetoothAdapter,                u"Windows.Devices.Bluetooth.Blue
 TT_WINRT_CLASS(BluetoothDevice,                 u"Windows.Devices.Bluetooth.BluetoothDevice",                                        create_obj<BluetoothDeviceFactory>)
 TT_WINRT_CLASS(BluetoothLEAdvWatcher,           u"Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher",          create_obj<BluetoothLEAdvWatcherFactory>)
 TT_WINRT_CLASS(BluetoothLEDevice,               u"Windows.Devices.Bluetooth.BluetoothLEDevice",                                      create_obj<BluetoothLEDeviceFactory>)
-TT_WINRT_CLASS(DeviceAccessInformation,         u"Windows.Devices.Enumeration.DeviceAccessInformation",                              create_obj<DeviceAccessInformationFactory>)
-TT_WINRT_CLASS(DeviceInformation,               u"Windows.Devices.Enumeration.DeviceInformation",                                    create_obj<DeviceInformationFactory>)
+TT_WINRT_CLASS(DeviceAccessInformation,         u"Windows.Devices.Enumeration.DeviceAccessInformation",                              get_singleton_obj<DeviceAccessInformationFactory>)
+TT_WINRT_CLASS(DeviceInformation,               u"Windows.Devices.Enumeration.DeviceInformation",                                    get_singleton_obj<DeviceInformationFactory>)
 TT_WINRT_CLASS(Radio,                           u"Windows.Devices.Radios.Radio",                                                     create_obj<RadioFactory>)
 TT_WINRT_CLASS(UsbDevice,                       u"Windows.Devices.Usb.UsbDevice",                                                    get_singleton_obj<UsbDeviceFactory>)
 TT_WINRT_CLASS(ApplicationLanguages,            u"Windows.Globalization.ApplicationLanguages",                                       get_singleton_obj<ApplicationLanguagesFactory>)
@@ -14165,8 +15364,8 @@ DEFINE_WINRT_DLL_AF(win_dev_bt,
     { u"Windows.Devices.Bluetooth.BluetoothLEDevice", create_obj<BluetoothLEDeviceFactory> })
 
 DEFINE_WINRT_DLL_AF(win_dev_enum,
-    { u"Windows.Devices.Enumeration.DeviceAccessInformation", create_obj<DeviceAccessInformationFactory> },
-    { u"Windows.Devices.Enumeration.DeviceInformation", create_obj<DeviceInformationFactory> })
+    { u"Windows.Devices.Enumeration.DeviceAccessInformation", get_singleton_obj<DeviceAccessInformationFactory> },
+    { u"Windows.Devices.Enumeration.DeviceInformation", get_singleton_obj<DeviceInformationFactory> })
 
 DEFINE_WINRT_DLL_AF(win_dev_radios,
     { u"Windows.Devices.Radios.Radio", create_obj<RadioFactory> })

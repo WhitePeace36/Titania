@@ -226,7 +226,15 @@ static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
         typedef DWORD (WINAPI *sp_t)(const char *, const char *, const char *, DWORD, char *, char **);
         char found[1024];
         DWORD n = api<sp_t>("SearchPathA")(nullptr, want.c_str(), nullptr, sizeof found, found, nullptr);
-        if (!n || n >= sizeof found) { if (n) tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
+        if (!n) {
+            DWORD err = tt_get_last_error();
+            std::string fp = full_path(want.c_str());
+            if (!fp.empty() && fp.size() < sizeof ofs->szPathName)
+                memcpy(ofs->szPathName, fp.c_str(), fp.size() + 1);
+            tt_set_last_error(err);
+            goto fail;
+        }
+        if (n >= sizeof found) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); goto fail; }
         if (!set_path(ofs, found)) goto fail;
         if (mode & OF_DELETE) {
             typedef BOOL (WINAPI *df_t)(const char *);

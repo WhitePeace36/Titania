@@ -1408,7 +1408,6 @@ static WINAPI SQLRETURN tt_SQLGetEnvAttr(SQLHENV EnvironmentHandle, SQLINTEGER A
         }
         memcpy(Value, &out, sizeof(out));
     }
-    if (StringLength && tt_probe_write(StringLength, sizeof(SQLINTEGER))) *StringLength = sizeof(SQLUINTEGER);
     return SQL_SUCCESS_;
 }
 
@@ -2334,7 +2333,7 @@ static SQLRETURN get_info_impl(
         ? write_u16_bytes_s16(static_cast<SQLWCHAR *>(InfoValuePtr), BufferLength, str_val, StringLengthPtr)
         : write_a_buf_s16(static_cast<SQLCHAR *>(InfoValuePtr), BufferLength, u16_to_a(str_val), StringLengthPtr);
     if (wr == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
-    if (wr == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
+    if (wr == WriteStrRes::Truncated && InfoValuePtr) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
     return SQL_SUCCESS_;
 }
 
@@ -2409,6 +2408,14 @@ static void finalize_dbc_connected(SQLHDBC hdbc, const std::shared_ptr<OdbcDrive
                 SQLPOINTER val = pa.is_buf ? static_cast<SQLPOINTER>(pa.buf.data()) : reinterpret_cast<SQLPOINTER>(pa.raw);
                 odbc_call_drv(drv->pSQLSetConnectAttr, drv->drv_dbc, pa.attr, val, pa.str_len);
             }
+        }
+        if (drv->pSQLGetDiagRec) {
+            SQLCHAR state[6] = {};
+            SQLSMALLINT dlen = 0;
+            odbc_call_drv(drv->pSQLGetDiagRec,
+                static_cast<SQLSMALLINT>(SQL_HANDLE_DBC_), drv->drv_dbc, static_cast<SQLSMALLINT>(1),
+                state, static_cast<SQLINTEGER *>(nullptr), static_cast<SQLCHAR *>(nullptr),
+                static_cast<SQLSMALLINT>(0), &dlen);
         }
         if (drv->pSQLGetInfo) {
             SQLUSMALLINT info16 = 0;

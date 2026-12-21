@@ -335,19 +335,39 @@ static int tt_fsutil_main(void)
         }
     };
     std::vector<std::string> args;
+    std::vector<std::basic_string<WCHAR>> wargs;
     const WCHAR *p = gcl ? gcl() : nullptr;
     while (p && *p) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
         std::string a;
+        std::basic_string<WCHAR> wa;
         if (*p == '"') {
             p++;
-            while (*p && *p != '"') a.push_back((char)(*p++ & 0xFF));
+            while (*p && *p != '"') { wa.push_back(*p); a.push_back((char)(*p++ & 0xFF)); }
             if (*p == '"') p++;
         } else {
-            while (*p && *p != ' ' && *p != '\t') a.push_back((char)(*p++ & 0xFF));
+            while (*p && *p != ' ' && *p != '\t') { wa.push_back(*p); a.push_back((char)(*p++ & 0xFF)); }
         }
         args.push_back(std::move(a));
+        wargs.push_back(std::move(wa));
+    }
+    if (args.size() >= 2 && !strcasecmp(args[1].c_str(), "hardlink")) {
+        if (args.size() == 2 || !strcmp(args[2].c_str(), "/?")) {
+            write_str("---- HARDLINK Commands Supported ----\r\ncreate          Create a hardlink\r\n");
+            return 0;
+        }
+        if (!strcasecmp(args[2].c_str(), "create") && args.size() == 5) {
+            auto chl = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateHardLinkW");
+            if (chl && chl(wargs[3].c_str(), wargs[4].c_str(), nullptr)) {
+                write_str("Hardlink created for " + args[3] + " <<===>> " + args[4] + "\r\n");
+                return 0;
+            }
+            write_str("Error: failed to create hardlink.\r\n");
+            return 1;
+        }
+        write_str("The parameter is incorrect.\r\n");
+        return 1;
     }
     if (args.size() >= 3 && !strcasecmp(args[1].c_str(), "volume") && !strcasecmp(args[2].c_str(), "list")) {
         std::string buf = "Possible values for VolumeName include:\r\n\r\n";

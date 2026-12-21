@@ -3132,6 +3132,7 @@ run "test_conf_dev_dbg_cmd_1434 (Wave 1434: compstui PSPINFO/child UI, serialui 
 run "conf_media_sapi_1434 (Wave 1434: Win11 26100 Media/DirectShow/SAPI conformance burn-down — SAPI stream/MMAudioOut, MFPlay, WAVE sink, MFMediaEngine, VMR-7/9, VideoProcessorMFT)" "CONF_MEDIA_SAPI_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_media_sapi_1434.exe
 run "test_conf_gfx_d3dkmt_gl_1434 (Wave 1434: Win11 26100 Wine conformance burn-down — win32u:d3dkmt, opengl32, ddraw, d2d1)" "TEST_CONF_GFX_D3DKMT_GL_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_gfx_d3dkmt_gl_1434.exe
 run "conf_u32_dde_inp_mon_1435 (Wave 1435: Win11 26100 user32:dde, user32:input, and display orientation conformance fixes)" "CONF_U32_DDE_INP_MON_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_u32_dde_inp_mon_1435.exe
+run "test_conf_midtier_tail_1434 (Wave 1434: Win11 26100 mid-tier conformance — localui, prntvpt, lz32, fsutil, odbc32, dmloader, dpvoice/dpnet, services, combobox, wbemprox, windows.devices.enumeration)" "TEST_CONF_MIDTIER_TAIL_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_midtier_tail_1434.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

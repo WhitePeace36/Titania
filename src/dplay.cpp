@@ -158,7 +158,9 @@ constexpr HRESULT DPNHERR_PORTALREADYREGISTERED_ = make_hr(1, 0x015, 0xF080);
 constexpr HRESULT DV_OK_                   = S_OK;
 constexpr HRESULT DV_FULLDUPLEX_           = make_hr(0, 0x015, 0x0005);
 constexpr HRESULT DVERR_BUFFERTOOSMALL_    = make_hr(1, 0x015, 0x001E);
+constexpr HRESULT DVERR_INVALIDFLAGS_      = make_hr(1, 0x015, 0x0078);
 constexpr HRESULT DVERR_NOTINITIALIZED_    = make_hr(1, 0x015, 0x0169);
+constexpr HRESULT DVERR_NOTRANSPORT_       = make_hr(1, 0x015, 0x0188);
 
 constexpr DWORD DPNA_DATATYPE_STRING_      = 1;
 constexpr DWORD DPNA_DATATYPE_DWORD_       = 2;
@@ -1212,7 +1214,46 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
     }
     return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */
 }
-static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
+struct DPNMSG_CONNECT_COMPLETE_ {
+    DWORD   dwSize;
+    DWORD   hAsyncOp;
+    void   *pvUserContext;
+    HRESULT hResultCode;
+    void   *pvApplicationReplyData;
+    DWORD   dwApplicationReplyDataSize;
+    DWORD   dpnidLocal;
+};
+static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *pAppDesc, void *pHostAddr, void *pDevAddr,
+                                           const void *, const void *, const void *, DWORD, void *pvAsyncCtx,
+                                           DWORD *phAsyncHandle, DWORD dwFlags)
+{
+    if (!pAppDesc || !pHostAddr || !pDevAddr) return E_POINTER;
+    PFNDPNMESSAGEHANDLER_ handler = nullptr;
+    void *uctx = nullptr;
+    DWORD op = 0;
+    {
+        tt::ScopedLock l(s->mtx);
+        if (!s->initialized) return DPNERR_UNINITIALIZED_;
+        handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
+        uctx = s->user_ctx;
+        op = ++s->next_id;
+    }
+    bool sync = (dwFlags & 0x80000000u /* DPNOP_SYNC */) != 0;
+    if (!sync && phAsyncHandle) {
+        if (!tt_mem_writable(phAsyncHandle, sizeof(DWORD))) return E_POINTER;
+        *phAsyncHandle = op;
+    }
+    if (handler) {
+        DPNMSG_CONNECT_COMPLETE_ cc = {};
+        cc.dwSize = sizeof(cc);
+        cc.hAsyncOp = sync ? 0 : op;
+        cc.pvUserContext = pvAsyncCtx;
+        cc.hResultCode = DPN_OK_;
+        cc.dpnidLocal = 2;
+        handler(uctx, 0xFFFF0005u /* DPN_MSGID_CONNECT_COMPLETE */, &cc);
+    }
+    return sync ? DPN_OK_ : (HRESULT)0x0015800E; /* DPNSUCCESS_PENDING */
+}
 static HRESULT WINAPI dp8net_ConnectPeer(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_SendClient(DP8NetObj *s, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_SendTo(DP8NetObj *s, DWORD, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
@@ -4365,7 +4406,13 @@ static HRESULT WINAPI dpv_QI(DPVObj *self, const GUID *riid, void **ppv)
 }
 static ULONG WINAPI dpv_AddRef(DPVObj *s) { return (ULONG)s->ref.fetch_add(1, std::memory_order_relaxed) + 1; }
 static ULONG WINAPI dpv_Release(DPVObj *s) { LONG r = s->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete s; return (ULONG)r; }
-static HRESULT WINAPI dpv_Initialize(DPVObj *s, void *, void *, void *, DWORD *, DWORD) { tt::ScopedLock l(s->mtx); s->initialized = true; return DV_OK_; }
+static HRESULT WINAPI dpv_Initialize(DPVObj *s, void *pTransport, void *, void *, DWORD *, DWORD)
+{
+    if (!pTransport) return DVERR_NOTRANSPORT_;
+    tt::ScopedLock l(s->mtx);
+    s->initialized = true;
+    return DV_OK_;
+}
 static HRESULT WINAPI dpv_Connect(DPVObj *s, void *, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
 static HRESULT WINAPI dpv_Disconnect(DPVObj *s, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
 static HRESULT WINAPI dpv_StartSession(DPVObj *s, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DV_OK_ : DVERR_NOTINITIALIZED_; }
@@ -4384,17 +4431,19 @@ static HRESULT WINAPI dpv_GetCaps(DPVObj *, DVCAPS_ *pcaps)
     memcpy(pcaps, &caps, sizeof(caps));
     return DV_OK_;
 }
-static HRESULT WINAPI dpv_GetCompTypes(DPVObj *, void *buf, DWORD *pcb, DWORD *pcElems, DWORD)
+static HRESULT WINAPI dpv_GetCompTypes(DPVObj *, void *buf, DWORD *pcb, DWORD *pcElems, DWORD dwFlags)
 {
     if (!pcb || !pcElems || !tt_mem_writable(pcb, 4) || !tt_mem_writable(pcElems, 4)) return E_POINTER;
+    if (dwFlags != 0) return DVERR_INVALIDFLAGS_;
     static const char16_t n0[] = u"PCM Uncompressed", n1[] = u"MS-ADPCM", n2[] = u"GSM 6.10";
     DWORD strs = (DWORD)(sizeof(n0) + sizeof(n1) + sizeof(n2));
     DWORD need = 3u * (DWORD)sizeof(DVCOMPRESSIONINFO_) + strs;
+    /* Win11 writes *pcElems before reading *pcb so aliasing pcb == pcElems yields BUFFERTOOSMALL with *pcb = need */
+    *pcElems = 3;
     DWORD have = *pcb;
     *pcb = need;
-    *pcElems = 3;
-    if (!buf || have < need) return DVERR_BUFFERTOOSMALL_;
-    if (!tt_mem_writable(buf, need)) return E_POINTER;
+    if (have < need) return DVERR_BUFFERTOOSMALL_;
+    if (!buf || !tt_mem_writable(buf, need)) return E_POINTER;
     BYTE *sp = (BYTE *)buf + 3u * sizeof(DVCOMPRESSIONINFO_);
     const GUID *gs[3] = { &DPVCTGUID_NONE_, &DPVCTGUID_ADPCM_, &DPVCTGUID_GSM_ };
     const char16_t *ns[3] = { n0, n1, n2 };
@@ -4403,10 +4452,10 @@ static HRESULT WINAPI dpv_GetCompTypes(DPVObj *, void *buf, DWORD *pcb, DWORD *p
     for (int i = 0; i < 3; i++) {
         memcpy(sp, ns[i], nsz[i]);
         DVCOMPRESSIONINFO_ info = {};
-        info.dwSize = sizeof(DVCOMPRESSIONINFO_);
+        info.dwSize = 80; /* Win11 dpvoice.dll always reports dwSize = 80 */
         info.guidType = *gs[i];
         info.lpszName = (WCHAR *)sp;
-        info.lpszDescription = (WCHAR *)sp;
+        info.lpszDescription = nullptr;
         info.dwFlags = 0;
         info.dwMaxBitsPerSecond = bps[i];
         memcpy((BYTE *)buf + (size_t)i * sizeof(DVCOMPRESSIONINFO_), &info, sizeof(info));
@@ -4422,7 +4471,7 @@ static HRESULT WINAPI dpv_Create3DBuf(DPVObj *, DWORD, void *, DWORD, DWORD, voi
 static HRESULT WINAPI dpv_Delete3DBuf(DPVObj *, DWORD, void **) { return E_NOTIMPL; }
 static HRESULT WINAPI dpv_SetNotifyMask(DPVObj *, DWORD *, DWORD) { return DV_OK_; }
 static HRESULT WINAPI dpv_GetSoundDevCfg(DPVObj *, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DVERR_NOTINITIALIZED_; }
-static HRESULT WINAPI dpv_CheckAudioSetup(DPVObj *, const GUID *, const GUID *, HANDLE, DWORD) { return DV_FULLDUPLEX_; }
+static HRESULT WINAPI dpv_CheckAudioSetup(DPVObj *, const GUID *, const GUID *, HANDLE, DWORD) { return DV_OK_; }
 
 static const void *const k_dpvcli_vtbl[] = {
     (const void *)dpv_QI, (const void *)dpv_AddRef, (const void *)dpv_Release,

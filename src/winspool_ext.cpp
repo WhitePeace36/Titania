@@ -3227,8 +3227,10 @@ WINAPI BOOL localui_add_port(LPCWSTR srv, HWND hwnd, LPCWSTR monitor, LPWSTR *ou
 WINAPI BOOL localui_configure_port(LPCWSTR srv, HWND hwnd, LPCWSTR port)
 {
     if (!is_local_server(srv)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!port || !*port) { tt_set_last_error(ERR_UNKNOWN_PORT_); return FALSE; }
-    return configure_port_impl(srv, hwnd, port);
+    if (!port || !tt_mem_readable(port, sizeof(WCHAR)) || !*port) { tt_set_last_error(ERR_UNKNOWN_PORT_); return FALSE; }
+    BOOL r = configure_port_impl(srv, hwnd, port);
+    if (!r && tt_get_last_error() == ERR_NOT_SUPPORTED_) tt_set_last_error(ERR_UNKNOWN_PORT_);
+    return r;
 }
 WINAPI BOOL localui_delete_port(LPCWSTR srv, HWND hwnd, LPCWSTR port)
 {

@@ -1282,6 +1282,11 @@ struct DmObjectCore {
             } else if (!memcmp(fcc, "vers", 4) && ck_sz >= 8) {
                 memcpy(&out.vVersion, bytes.data() + pos, 8);
                 out.dwValidData |= DMUS_OBJ_VERSION_;
+            } else if (!dls_mode && !memcmp(fcc, "catg", 4) && ck_sz >= 2) {
+                size_t chars = std::min<size_t>(ck_sz / 2, DMUS_MAX_CATEGORY_ - 1);
+                memcpy(out.wszCategory, bytes.data() + pos, chars * 2);
+                out.wszCategory[chars] = 0;
+                out.dwValidData |= DMUS_OBJ_CATEGORY_;
             } else if (!memcmp(fcc, "LIST", 4) && ck_sz >= 4) {
                 bool is_info = !unfo_only && !memcmp(bytes.data() + pos, "INFO", 4);
                 bool is_unfo = !info_only && !memcmp(bytes.data() + pos, "UNFO", 4);
@@ -7273,9 +7278,7 @@ public:
         GUID cls = {};
         if (!read_guid(rguidClass, cls)) return E_POINTER;
         std::u16string path;
-        if (pwzPath) {
-            if (!read_wstr_safe(pwzPath, DMUS_MAX_FILENAME_, path)) return E_POINTER;
-        }
+        if (!pwzPath || !read_wstr_safe(pwzPath, DMUS_MAX_FILENAME_, path)) return E_POINTER;
         if (!path.empty()) {
             std::string u8 = tt_u16_to_utf8(path);
             char *unix_dir = tt_win_to_unix(u8.c_str());
@@ -7285,8 +7288,11 @@ public:
             if (!ok) return DMUS_E_LOADER_BADPATH_;
         }
         std::vector<ComRef<IDirectMusicObject_>> to_rel;
+        bool same = false;
         {
             tt::ScopedLock l(mtx_);
+            auto it = search_dirs_.find(cls);
+            same = (it != search_dirs_.end() && to_lower_u16(it->second) == to_lower_u16(path));
             search_dirs_[cls] = path;
             if (fClear) {
                 bool all = tt_guid_eq(cls, GUID_DirectMusicAllTypes_);
@@ -7298,13 +7304,15 @@ public:
                 }
             }
         }
-        return S_OK;
+        return same ? S_FALSE : S_OK;
     }
 
     HRESULT WINAPI ScanDirectory(const GUID *rguidClass, WCHAR *pwzExt, WCHAR *) override
     {
         GUID cls = {};
         if (!read_guid(rguidClass, cls)) return E_POINTER;
+        if (tt_guid_eq(cls, GUID_DirectMusicAllTypes_) || tt_guid_eq(cls, GUID_NULL_))
+            return (HRESULT)0x80040154u; /* REGDB_E_CLASSNOTREG */
         std::u16string ext;
         if (pwzExt && !read_wstr_safe(pwzExt, 64, ext)) return E_POINTER;
         std::u16string dir;
@@ -7423,7 +7431,6 @@ public:
             cache_enabled_[cls] = want;
             if (tt_guid_eq(cls, GUID_DirectMusicAllTypes_)) {
                 for (auto &kv : cache_enabled_) {
-                    if (kv.second != want) already = false;
                     kv.second = want;
                 }
             }

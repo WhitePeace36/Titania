@@ -15,12 +15,14 @@
  */
 #include "wmi_internal.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/tpm.h"
 #include "com_server.h"
 #include "proclist.h"
 #include "user.h"
 #include "fingerprint.h"
+#include "print.h"
 #include "display.h"
 #include "iphlpapi_shared.h"
 #include <pthread.h>
@@ -98,6 +100,7 @@ struct object {
     std::vector<prop> props;
     std::vector<qual_item> quals;
     bool quals_init = false;
+    bool null_server = false;      /* projected SELECT without __SERVER/__PATH */
     std::string relpath_override;  /* preserves __RELPATH across projected SELECT queries */
 };
 std::vector<unsigned char> smbios_table();
@@ -105,6 +108,7 @@ std::vector<unsigned char> smbios_table();
 static void add_s(object &o, const char *n, const std::string &v, int cim = CIM_STRING) { o.props.push_back({ n, cim, v, 0, false, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {}, 0, false, {}, {}, {} }); }
+static void add_r32(object &o, const char *n, float v) { o.props.push_back({ n, CIM_REAL32, "", 0, false, (double)v, {}, 0, false, {}, {}, {} }); }
 static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_u8_arr(object &o, const char *n, std::vector<uint8_t> v) { o.props.push_back({ n, CIM_UINT8 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, std::move(v), {}, {} }); }
@@ -246,11 +250,13 @@ static const char *primary_key_prop(const std::string &cls)
         ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice") ||
         ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
         ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
-        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity"))
+        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity") ||
+        ieq(cls, "Win32_Printer"))
         return "DeviceID";
     if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_PhysicalMemory") ||
-        ieq(cls, "Win32_SystemEnclosure"))
+        ieq(cls, "Win32_PhysicalMemoryArray") || ieq(cls, "Win32_SystemEnclosure"))
         return "Tag";
+    if (ieq(cls, "Win32_WinSAT")) return "TimeTaken";
     if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem") ||
         ieq(cls, "Win32_SystemDriver") || ieq(cls, "Win32_PageFileUsage") ||
         ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory"))
@@ -272,10 +278,13 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
         ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice") ||
         ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
         ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
-        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity"))
+        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity") ||
+        ieq(cls, "Win32_Printer"))
         return ieq(name, "DeviceID");
-    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_SystemEnclosure"))
+    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_PhysicalMemoryArray") ||
+        ieq(cls, "Win32_SystemEnclosure"))
         return ieq(name, "Tag");
+    if (ieq(cls, "Win32_WinSAT")) return ieq(name, "TimeTaken");
     if (ieq(cls, "Win32_PhysicalMemory")) return ieq(name, "Tag");
     if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem") ||
         ieq(cls, "Win32_SystemDriver") || ieq(cls, "Win32_PageFileUsage") ||
@@ -733,6 +742,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_BaseBoard")) {
         object o; o.cls = "Win32_BaseBoard";
         add_s(o, "Manufacturer", dmi("board_vendor"));
+        add_null(o, "Model", CIM_STRING);
         add_s(o, "Product", dmi("board_name"));
         add_s(o, "Version", dmi("board_version"));
         add_s(o, "SerialNumber", serial_or("board_serial", "board"));
@@ -752,6 +762,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Caption", dmi("bios_version"));
         add_s(o, "Description", dmi("bios_version"));
         add_null(o, "BuildNumber", CIM_STRING);
+        add_null(o, "IdentificationCode", CIM_STRING);
         add_s(o, "SerialNumber", serial_or("product_serial", "product"));
         add_s(o, "ReleaseDate", wmi_date(dmi("bios_date")), CIM_DATETIME);
         add_i(o, "SMBIOSMajorVersion", 3, CIM_UINT16); add_i(o, "SMBIOSMinorVersion", 0, CIM_UINT16);   /* as the RSMB table below */
@@ -767,7 +778,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "IdentifyingNumber", serial_or("product_serial", "product"));
         add_s(o, "Caption", "Computer System Product");
         add_s(o, "Description", "Computer System Product");
-        add_s(o, "SKUNumber", dmi("product_sku"));
+        add_null(o, "SKUNumber", CIM_STRING);
         out.push_back(o);
     } else if (ieq(cls, "Win32_ComputerSystem")) {
         object o; o.cls = "Win32_ComputerSystem";
@@ -986,6 +997,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             } else {
                 add_b(o, "IPEnabled", up);
                 add_b(o, "DHCPEnabled", true);
+                add_null(o, "DNSDomain", CIM_STRING);
                 std::vector<std::string> ips;
                 if (ifas) {
                     auto add_ip = [&](const char *s) {
@@ -1075,6 +1087,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "DriverVersion", drv.version);
             add_s(o, "DriverDate", drv.cim_date, CIM_DATETIME);
             add_s(o, "InfFilename", drv.inf);
+            add_s(o, "InstalledDisplayDrivers", drv.inf);
+            add_i(o, "ConfigManagerErrorCode", 0, CIM_UINT32);
             add_i(o, "AdapterRAM", a.vram_total >= 0xFFFFFFFFull ? 0xFFF00000ll : (long long)a.vram_total);
             add_i(o, "CurrentHorizontalResolution", m ? m->logical_w : 1920);
             add_i(o, "CurrentVerticalResolution", m ? m->logical_h : 1080);
@@ -1126,7 +1140,57 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "DeviceID", "HDAUDIO\\FUNC_01&VEN_0000&DEV_0000\\0");
         add_s(o, "PNPDeviceID", "HDAUDIO\\FUNC_01&VEN_0000&DEV_0000\\0");
         add_s(o, "Status", "OK");
+        add_i(o, "StatusInfo", 3, CIM_UINT16);
         out.push_back(o);
+    } else if (ieq(cls, "Win32_PhysicalMemoryArray")) {
+        std::vector<dimm> ds = memory_modules(total);
+        unsigned long long max_kb = std::max<unsigned long long>(total / 1024ull, 1024ull * 1024ull);
+        object o; o.cls = "Win32_PhysicalMemoryArray";
+        add_s(o, "Tag", "Physical Memory Array 0");
+        add_s(o, "Name", "Physical Memory Array");
+        add_s(o, "Caption", "Physical Memory Array");
+        add_s(o, "Description", "Physical Memory Array");
+        add_null(o, "Model", CIM_STRING);
+        add_null(o, "Status", CIM_STRING);
+        add_i(o, "MaxCapacity", (long long)std::min<unsigned long long>(max_kb, 0x7FFFFFFFull), CIM_UINT32);
+        add_u64(o, "MaxCapacityEx", max_kb);
+        add_i(o, "MemoryDevices", (long long)std::max<size_t>(ds.size(), 1), CIM_UINT16);
+        add_i(o, "Use", 3, CIM_UINT16);
+        add_i(o, "Location", 3, CIM_UINT16);
+        out.push_back(std::move(o));
+    } else if (ieq(cls, "Win32_Printer")) {
+        for (const tt_printer_desc &p : tt_printers()) {
+            std::string nm = u8(p.name.c_str());
+            std::string port = u8(p.port.c_str());
+            std::string loc = u8(p.location.c_str());
+            object o; o.cls = "Win32_Printer";
+            add_s(o, "DeviceID", nm);
+            add_s(o, "Name", nm);
+            add_s(o, "Caption", nm);
+            add_s(o, "Description", nm);
+            add_i(o, "Attributes", (long long)(p.attributes ? p.attributes : 0x40u /* PRINTER_ATTRIBUTE_LOCAL */), CIM_UINT32);
+            add_i(o, "HorizontalResolution", 600, CIM_UINT32);
+            add_i(o, "VerticalResolution", 600, CIM_UINT32);
+            if (!loc.empty()) add_s(o, "Location", loc); else add_null(o, "Location", CIM_STRING);
+            add_s(o, "PortName", port.empty() ? "PORTPROMPT:" : port);
+            add_b(o, "Default", p.is_default);
+            add_b(o, "Local", true);
+            out.push_back(std::move(o));
+        }
+    } else if (ieq(cls, "Win32_WinSAT")) {
+        object o; o.cls = "Win32_WinSAT";
+        add_s(o, "TimeTaken", "MostRecentAssessment");
+        add_r32(o, "CPUScore", 8.5f);
+        add_r32(o, "D3DScore", 9.9f);
+        add_r32(o, "DiskScore", 8.1f);
+        add_r32(o, "GraphicsScore", 9.9f);
+        add_r32(o, "MemoryScore", 8.5f);
+        add_i(o, "WinSATAssessmentState", 1, CIM_UINT32);
+        add_r32(o, "WinSPRLevel", 8.1f);
+        out.push_back(std::move(o));
+    } else if (ieq(cls, "StdRegProv")) {
+        object o; o.cls = "StdRegProv"; o.genus = WBEM_GENUS_CLASS;
+        out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_Process")) {   /* the processes every enumeration reports (proclist.h) */
         std::string comp = hostname_upper();
         for (const tt_procinfo &p : tt_visible_processes()) {
@@ -2130,7 +2194,9 @@ static query parse_wql(const std::string &q)
                     while (i < q.size()) {
                         char ch = q[i++];
                         if (ch == '\\' && i < q.size()) {
-                            val += q[i++];
+                            char esc = q[i++];
+                            if (esc != '\\' && esc != '"' && esc != '\'') { bad = true; return nullptr; }
+                            val += esc;
                         } else if (ch == qc) {
                             closed = true;
                             break;
@@ -2851,8 +2917,8 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     {
         is_derivation = false;
         if (ieq(n, "__CLASS"))          { tmp = { "__CLASS", CIM_STRING, o_.cls, 0, o_.cls.empty(), 0.0, {} }; return true; }
-        if (ieq(n, "__NAMESPACE"))      { tmp = { "__NAMESPACE", CIM_STRING, o_.ns, 0, false, 0.0, {} }; return true; }
-        if (ieq(n, "__SERVER"))         { tmp = { "__SERVER", CIM_STRING, hostname_upper(), 0, false, 0.0, {} }; return true; }
+        if (ieq(n, "__NAMESPACE"))      { tmp = { "__NAMESPACE", CIM_STRING, o_.ns, 0, o_.ns.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__SERVER"))         { tmp = { "__SERVER", CIM_STRING, o_.null_server ? "" : hostname_upper(), 0, o_.null_server, 0.0, {} }; return true; }
         if (ieq(n, "__GENUS"))          { tmp = { "__GENUS", CIM_SINT32, "", o_.genus, false, 0.0, {} }; return true; }
         if (ieq(n, "__PROPERTY_COUNT")) { tmp = { "__PROPERTY_COUNT", CIM_SINT32, "", (long long)o_.props.size(), false, 0.0, {} }; return true; }
         if (ieq(n, "__SUPERCLASS"))     { auto d = class_derivation(o_); tmp = { "__SUPERCLASS", CIM_STRING, d.empty() ? "" : d[0], 0, d.empty(), 0.0, {} }; return true; }
@@ -3115,18 +3181,26 @@ public:
         std::vector<std::string> deriv;
         LONG fl = WBEM_FLAVOR_ORIGIN_PROPAGATED;
         lock_obj();
-        if ((iter_flags_ & WBEM_MASK_CONDITION_ORIGIN) == WBEM_FLAG_SYSTEM_ONLY) {
-            static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
-            if (!((iter_flags_ & WBEM_FLAG_KEYS_ONLY) || iter_ >= 10)) {
+        LONG origin = iter_flags_ & WBEM_MASK_CONDITION_ORIGIN;
+        bool keys_only = (iter_flags_ & WBEM_FLAG_KEYS_ONLY) != 0;
+        static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
+        if (origin == WBEM_FLAG_SYSTEM_ONLY) {
+            if (!keys_only && iter_ < 10) {
                 sn = sys[iter_++];
                 is_sys = true;
                 found = get_system_prop(sn, snap, is_deriv);
                 if (is_deriv) deriv = class_derivation(o_);
             }
+        } else if (origin == 0 && !keys_only && iter_ < 10) {
+            sn = sys[iter_++];
+            is_sys = true;
+            found = get_system_prop(sn, snap, is_deriv);
+            if (is_deriv) deriv = class_derivation(o_);
         } else {
-            while (iter_ < o_.props.size()) {
-                const prop &p = o_.props[iter_++];
-                if ((iter_flags_ & WBEM_FLAG_KEYS_ONLY) && !is_key_prop(o_.cls, p.name)) continue;
+            size_t base = (origin == 0 && !keys_only) ? 10 : 0;
+            while (iter_ >= base && iter_ - base < o_.props.size()) {
+                const prop &p = o_.props[(iter_++) - base];
+                if (keys_only && !is_key_prop(o_.cls, p.name)) continue;
                 snap = copy_prop_value(p);
                 if (flavor) fl = class_prop_flavor(o_, p.name);
                 found = true;
@@ -3980,6 +4054,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
     std::string ns_;
     pthread_mutex_t async_lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::shared_ptr<async_op>> active_ops_;
+    std::vector<IWbemObjectSink *> notif_sinks_;
     ClientSecurity sec_{ static_cast<IWbemServices *>(this) };
 
     HRESULT run_assoc(const query &q, std::vector<object> &out)
@@ -4141,6 +4216,10 @@ class Services final : public tt::Com<Services, IWbemServices> {
                 };
                 if (is_selected("__RELPATH") || is_selected("__PATH"))
                     o.relpath_override = make_relpath(o);
+                if (!is_selected("__NAMESPACE") && !is_selected("__PATH"))
+                    o.ns.clear();
+                if (!is_selected("__SERVER") && !is_selected("__PATH"))
+                    o.null_server = true;
                 for (prop &p : o.props) if (!is_selected(p.name)) set_null(p);
                 for (const auto &n : q.props) {
                     if (n.size() >= 2 && n[0] == '_' && n[1] == '_') continue;   /* system properties are synthesized on Get() */
@@ -4190,6 +4269,9 @@ class Services final : public tt::Com<Services, IWbemServices> {
         size_t sep = p.find_first_of(".=");
         query q; q.cls = p.substr(0, sep);
         if (q.cls.empty()) return WBEM_E_INVALID_OBJECT_PATH;
+        for (unsigned char ch : q.cls) {
+            if (!isalnum(ch) && ch != '_') return WBEM_E_INVALID_OBJECT_PATH;
+        }
 
         auto parse_val = [](const std::string &s, size_t &vp, bool allow_comma, std::string &out) -> bool {
             while (vp < s.size() && isspace((unsigned char)s[vp])) vp++;
@@ -4333,7 +4415,15 @@ class Services final : public tt::Com<Services, IWbemServices> {
     }
 public:
     explicit Services(bool cimv2, std::string ns = "ROOT\\CIMV2") : cimv2_(cimv2), ns_(std::move(ns)) {}
-    ~Services() { pthread_mutex_destroy(&async_lock_); }
+    ~Services()
+    {
+        std::vector<IWbemObjectSink *> rem;
+        pthread_mutex_lock(&async_lock_);
+        rem.swap(notif_sinks_);
+        pthread_mutex_unlock(&async_lock_);
+        for (IWbemObjectSink *s : rem) s->Release();
+        pthread_mutex_destroy(&async_lock_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -4380,9 +4470,15 @@ public:
     HRESULT WINAPI CancelAsyncCall(IWbemObjectSink *sink) override
     {
         if (!sink) return WBEM_E_INVALID_PARAMETER;
+        std::vector<IWbemObjectSink *> to_rel;
         pthread_mutex_lock(&async_lock_);
         for (const auto &op : active_ops_) if (op->sink == sink) op->cancelled = true;
+        for (auto it = notif_sinks_.begin(); it != notif_sinks_.end(); ) {
+            if (*it == sink) { to_rel.push_back(*it); it = notif_sinks_.erase(it); }
+            else ++it;
+        }
         pthread_mutex_unlock(&async_lock_);
+        for (IWbemObjectSink *s : to_rel) s->Release();
         return S_OK;
     }
     HRESULT WINAPI QueryObjectSink(LONG, IWbemObjectSink **s) override { if (s) *s = nullptr; return WBEM_E_NOT_SUPPORTED; }
@@ -4600,10 +4696,16 @@ public:
         return S_OK;
     }
     HRESULT WINAPI ExecNotificationQuery(BSTR, BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI ExecNotificationQueryAsync(BSTR, BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    HRESULT WINAPI ExecNotificationQueryAsync(BSTR lang, BSTR text, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
-        return E_NOTIMPL;
+        if (!sink || !tt_probe_com_iface(sink, 5) || !lang || !*lang || !text || !*text) return WBEM_E_INVALID_PARAMETER;
+        if (!ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (!parse_wql(u8(text)).ok) return WBEM_E_INVALID_QUERY;
+        sink->AddRef();
+        pthread_mutex_lock(&async_lock_);
+        notif_sinks_.push_back(sink);
+        pthread_mutex_unlock(&async_lock_);
+        return S_OK;
     }
     /* a Win32_Process instance's ProcessId (0: none) */
     static DWORD process_id_of(ClassObject *target)

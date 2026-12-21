@@ -436,10 +436,19 @@ void paint(Combo *c)
     if (!dc) return;
     bool enabled = IsWindowEnabled_(c->hwnd);
     RECT all = { 0, 0, width(c), closed_h(c) };
-    if (!drops(c)) client(c->hwnd, &all), all.bottom = closed_h(c);
+    RECT cli = all;
+    if (!drops(c)) { client(c->hwnd, &cli); all = cli; all.bottom = closed_h(c); }
     HANDLE bg = c->parent ? (HANDLE)send(c->parent, has_edit(c) ? 0x0133 /* WM_CTLCOLOREDIT */ : 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)c->hwnd) : nullptr;
     if (c->dead) { EndPaint_(c->hwnd, &ps); return; }
     FillRect_(dc, &all, bg ? bg : GetSysColorBrush_(5 /* COLOR_WINDOW */));
+    if (!drops(c) && c->parent) {
+        HANDLE lbg = (HANDLE)send(c->parent, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)(c->list ? c->list : c->hwnd));
+        if (c->dead) { EndPaint_(c->hwnd, &ps); return; }
+        if (cli.bottom > all.bottom) {
+            RECT low = { cli.left, all.bottom, cli.right, cli.bottom };
+            FillRect_(dc, &low, lbg ? lbg : GetSysColorBrush_(5 /* COLOR_WINDOW */));
+        }
+    }
     DrawEdge_(dc, &all, 0xA /* EDGE_SUNKEN */, 0xF /* BF_RECT */);
     if (drops(c)) {
         RECT b = button_rect(c);

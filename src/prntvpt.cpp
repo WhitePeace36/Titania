@@ -509,16 +509,20 @@ static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD
     return S_OK;
 }
 
-static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version, bool probe_used)
+static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version, bool probe_used, bool exact_version)
 {
     if (!printer || !tt_mem_readable(printer, sizeof(WCHAR)) ||
         !provider || !tt_mem_writable(provider, sizeof(void *)) ||
         !used_version || (probe_used && !tt_mem_writable(used_version, sizeof(DWORD)))) return E_INVALIDARG;
     *provider = nullptr;
     *used_version = 0;
-    if (max_version < 1 || pref_version < 1 || pref_version > max_version) {
+    if (max_version < 1 || pref_version < 1) {
         tt_set_last_error(ERROR_SUCCESS);
         return E_INVALIDARG;
+    }
+    if (exact_version && max_version > 1) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return (HRESULT)0x80040001u; /* E_VERSION_NOT_SUPPORTED */
     }
     tt_printer_desc d;
     if (!*printer || !tt_printer_find(printer, &d)) {
@@ -536,13 +540,13 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
 
 static WINAPI HRESULT tt_PTOpenProviderEx(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version)
 {
-    return pt_open_provider_impl(printer, max_version, pref_version, provider, used_version, true);
+    return pt_open_provider_impl(printer, max_version, pref_version, provider, used_version, true, false);
 }
 
 static WINAPI HRESULT tt_PTOpenProvider(const WCHAR *printer, DWORD version, void **provider)
 {
     DWORD used = 0;
-    return pt_open_provider_impl(printer, version, version, provider, &used, false);
+    return pt_open_provider_impl(printer, version, version, provider, &used, false, true);
 }
 
 static WINAPI HRESULT tt_PTCloseProvider(void *provider)

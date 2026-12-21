@@ -497,7 +497,7 @@ status read_status(const std::string &name)
     }
     if (s.state != SVC_STOPPED && !alive(s)) {   /* the process is gone */
         if (s.state != SVC_STOP_PENDING && !s.exit) s.exit = 1067;   /* ERROR_PROCESS_ABORTED */
-        s.state = SVC_STOPPED; s.controls = 0; s.pid = 0; s.connected = 0;
+        s.state = SVC_STOPPED; s.controls = 0; s.checkpoint = 0; s.wait = 0; s.pid = 0; s.connected = 0;
     }
     return s;
 }
@@ -2351,7 +2351,11 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
     uint64_t gen;
     {
         tt::ScopedLock l(r->lock);
-        r->st.type = local[0]; r->st.state = local[1]; r->st.controls = local[2]; r->st.exit = local[3]; r->st.specific = local[4]; r->st.checkpoint = local[5]; r->st.wait = local[6];
+        bool pending = (local[1] == SVC_START_PENDING || local[1] == SVC_STOP_PENDING ||
+                        local[1] == SVC_CONTINUE_PENDING || local[1] == SVC_PAUSE_PENDING);
+        r->st.type = local[0]; r->st.state = local[1]; r->st.controls = local[2]; r->st.exit = local[3]; r->st.specific = local[4];
+        r->st.checkpoint = pending ? local[5] : 0;
+        r->st.wait = pending ? local[6] : 0;
         r->st.pid = (DWORD)getpid(); r->st.connected = local[1] != SVC_STOPPED;
         snap = r->st;
         gen = ++r->state_gen;
