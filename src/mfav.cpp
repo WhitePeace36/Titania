@@ -144,6 +144,7 @@ bool tt_av_load(void) { pthread_once(&av_once, av_load); return av.ok; }
  * A stream that cannot seek (SetCurrentPosition(0) fails at open: a live or pipe wrapper) is read straight through
  * from where it is, as before; FFmpeg is told so and only jumps by reading. */
 namespace {
+constexpr QWORD kAvIoBlock = 0x40000ull; /* 256 KiB alignment matching Windows MF media source byte-stream reads */
 struct AvIo {
     IMFByteStream_ *bs;
     QWORD len;            /* where reads stop: the reported length, or the shorter end a Read found (~0: unknown) */
@@ -151,6 +152,9 @@ struct AvIo {
     QWORD pos;            /* FFmpeg's position */
     QWORD stream_pos;     /* where the program's stream is (~0: unknown) */
     bool seekable;
+    QWORD blk_off = ~0ull;
+    ULONG blk_len = 0;
+    std::vector<uint8_t> blk;
 };
 }
 static QWORD io_length(IMFByteStream_ *b)
@@ -175,6 +179,35 @@ static int io_read(void *opaque, uint8_t *buf, int n)
     }
     ULONG want = (ULONG)n;
     if (io->len != ~0ull && want > io->len - io->pos) want = (ULONG)(io->len - io->pos);
+    if (io->seekable && io->len != ~0ull) {
+        QWORD b_off = io->pos & ~(kAvIoBlock - 1ull);
+        QWORD in_blk = io->pos - b_off;
+        if (io->blk_off != b_off || in_blk >= io->blk_len) {
+            if (io->blk.size() < kAvIoBlock) io->blk.resize((size_t)kAvIoBlock);
+            if (io->stream_pos != b_off) {
+                if (io->bs->SetCurrentPosition(b_off) < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+                io->stream_pos = b_off;
+            }
+            ULONG req = (ULONG)kAvIoBlock;
+            if (io->len != ~0ull && io->len > b_off && io->len - b_off < req) req = (ULONG)(io->len - b_off);
+            ULONG got = 0;
+            HRESULT hr = io->bs->Read(io->blk.data(), req, &got);
+            if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
+            if (got > req) got = req;
+            io->stream_pos = b_off + got;
+            io->blk_off = b_off;
+            io->blk_len = got;
+            if (in_blk >= got) {
+                if (io->len != ~0ull && !got) io->len = b_off;
+                return AVERROR_EOF;
+            }
+        }
+        ULONG avail = io->blk_len - (ULONG)in_blk;
+        ULONG take = want < avail ? want : avail;
+        memcpy(buf, io->blk.data() + in_blk, take);
+        io->pos += take;
+        return (int)take;
+    }
     if (io->stream_pos != io->pos) {
         if (!io->seekable) return AVERROR(EIO);   /* a real jump on a stream that cannot seek */
         if (io->bs->SetCurrentPosition(io->pos) < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
@@ -217,7 +250,9 @@ HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, A
     if (!*fmt) return E_OUTOFMEMORY;
     if (bs) {
         /* the container starts at the beginning, wherever the stream was left; one that cannot seek starts where it is */
-        bool seekable = bs->SetCurrentPosition(0) >= 0;
+        DWORD bscaps = 0;
+        bool cap_seek = bs->GetCapabilities(&bscaps) < 0 || (bscaps & 4 /* MFBYTESTREAM_IS_SEEKABLE */) != 0;
+        bool seekable = (bs->SetCurrentPosition(0) >= 0) && cap_seek;
         QWORD len = io_length(bs);
         AvIo *ctx = new (std::nothrow) AvIo{ bs, len, len, 0, 0, seekable };
         unsigned char *buf = ctx ? (unsigned char *)av.av_malloc(65536) : nullptr;
@@ -448,7 +483,8 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
         t->SetUINT64(MF_MT_FRAME_SIZE, (ULONGLONG)cp->width << 32 | (UINT)cp->height);
         AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
         if (fr.num && fr.den) t->SetUINT64(MF_MT_FRAME_RATE, (ULONGLONG)fr.num << 32 | (UINT)fr.den);
-        AVRational par = cp->sample_aspect_ratio.num ? cp->sample_aspect_ratio : AVRational{ 1, 1 };
+        AVRational par = st->sample_aspect_ratio.num ? st->sample_aspect_ratio
+                       : (cp->sample_aspect_ratio.num ? cp->sample_aspect_ratio : AVRational{ 1, 1 });
         t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)par.num << 32 | (UINT)par.den);
         t->SetUINT32(MF_MT_INTERLACE_MODE, 2 /* MFVideoInterlace_Progressive */);
         if (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) {
@@ -668,7 +704,12 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
             av.sws_freeContext(o.sws); o.sws = nullptr;
         }
         if (!o.sws) {
-            o.sws = av.sws_getContext(sw, sh, (AVPixelFormat)f->format, dw, dh, o.pix, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            bool unscaled_to_rgb = (sw == dw && sh == dh) &&
+                (o.pix == AV_PIX_FMT_BGRA || o.pix == AV_PIX_FMT_BGR0 || o.pix == AV_PIX_FMT_RGBA ||
+                 o.pix == AV_PIX_FMT_RGB0 || o.pix == AV_PIX_FMT_BGR24 || o.pix == AV_PIX_FMT_RGB24 ||
+                 o.pix == AV_PIX_FMT_RGB555LE || o.pix == AV_PIX_FMT_RGB565LE);
+            o.sws = av.sws_getContext(sw, sh, (AVPixelFormat)f->format, dw, dh, o.pix,
+                unscaled_to_rgb ? SWS_POINT : SWS_BILINEAR, nullptr, nullptr, nullptr);
             o.sws_w = sw; o.sws_h = sh; o.sws_dw = dw; o.sws_dh = dh; o.sws_fmt = f->format;
         }
         if (!o.sws) return E_FAIL;

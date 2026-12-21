@@ -2370,7 +2370,7 @@ public:
     enum Pending { P_NONE, P_START, P_PAUSE, P_STOP } pending_ = P_NONE;
     int pending_count_ = 0;
     LONGLONG start_pos_ = 0;
-    bool seek_ = false, first_start_ = true, ended_ = false;
+    bool seek_ = false, has_start_pos_ = false, first_start_ = true, ended_ = false;
     float rate_ = 1.0f;
     struct Command { int op; IMFTopology_ *topo; DWORD flags; PROPVARIANT pos; float rate; };
     struct EventItem { EventListener *l; uint64_t ev_gen; IMFMediaEvent_ *e; };
@@ -2973,7 +2973,7 @@ public:
             }
             set_exec_state(STARTED);
             ended_ = false;
-            clock_->Start(seek_ || first_start_ ? start_pos_ : PRESENTATION_CURRENT_POSITION);
+            clock_->Start(has_start_pos_ || seek_ || first_start_ ? start_pos_ : PRESENTATION_CURRENT_POSITION);
             first_start_ = false;
             IMFMediaEvent_ *e;
             static const GUID null = {};
@@ -3064,6 +3064,7 @@ public:
         case C_START: {
             if (!topo_ || exec_state_ == CLOSED) { session_event(MESessionStarted, MF_E_INVALIDREQUEST); break; }
             bool has_pos = c.pos.vt == VT_I8;
+            has_start_pos_ = has_pos;
             seek_ = has_pos && (exec_state_ == STARTED || exec_state_ == PAUSED);
             start_pos_ = has_pos ? c.pos.hVal : 0;
             if (exec_state_ == STARTED && !has_pos) { session_event(MESessionStarted, S_OK); break; }

@@ -1626,11 +1626,13 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return;
-            rate_ = r;
             item = current_item_;
-            if (item) item->grab_ref();
+            if (item) {
+                rate_ = r;
+                item->grab_ref();
+            }
         }
-        apply_rate_control();
+        if (item) apply_rate_control();
         MFP_RATE_SET_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_RATE_SET_;
         ev.header.hrEvent = S_OK;
@@ -1972,13 +1974,15 @@ public:
     }
     HRESULT WINAPI SetRate(float flRate) override
     {
-        if (std::isnan(flRate) || std::isinf(flRate) || flRate <= 0.0f || flRate > 8.0f) {
+        {
             tt::ScopedLock l(lock_);
-            return shutdown_ ? MF_E_SHUTDOWN : MF_E_UNSUPPORTED_RATE;
+            if (shutdown_) return MF_E_SHUTDOWN;
         }
+        if (std::isnan(flRate) || std::isinf(flRate) || flRate == 0.0f) return MF_E_OUT_OF_RANGE;
+        if (flRate < 0.0f || flRate > 8.0f) return MF_E_UNSUPPORTED_RATE;
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
-        rate_ = flRate;
+        if (current_item_) rate_ = flRate;
         Cmd c; c.kind = C_RATE; c.rate = flRate;
         cmds_.push_back(std::move(c));
         pthread_cond_broadcast(&cond_);
@@ -2032,12 +2036,13 @@ public:
     {
         if (ppMediaItem) *ppMediaItem = nullptr;
         if (!pwszURL) return E_POINTER;
-        if (fSync && !ppMediaItem) return E_POINTER;
-        if (!fSync && ppMediaItem) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!fSync && !callback_) return MF_E_INVALIDREQUEST;
         }
+        if (fSync && !ppMediaItem) return E_POINTER;
+        if (!fSync && ppMediaItem) return E_INVALIDARG;
         if (fSync) {
             MediaItem *item = nullptr;
             HRESULT hr = create_item_sync(pwszURL, nullptr, dwUserData, &item);
@@ -2054,12 +2059,13 @@ public:
     {
         if (ppMediaItem) *ppMediaItem = nullptr;
         if (!pIUnknownObj) return E_POINTER;
-        if (fSync && !ppMediaItem) return E_POINTER;
-        if (!fSync && ppMediaItem) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!fSync && !callback_) return MF_E_INVALIDREQUEST;
         }
+        if (fSync && !ppMediaItem) return E_POINTER;
+        if (!fSync && ppMediaItem) return E_INVALIDARG;
         if (fSync) {
             MediaItem *item = nullptr;
             HRESULT hr = create_item_sync(nullptr, pIUnknownObj, dwUserData, &item);
@@ -2191,18 +2197,18 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!current_item_) return MF_E_INVALIDREQUEST;
             vdc = vdc_;
-            item = current_item_; if (item) item->grab_ref();
+            item = current_item_; item->grab_ref();
         }
         if (vdc) {
             HRESULT hr = vdc.get()->GetNativeVideoSize(pszVideo, pszARVideo);
             vdc.reset();
             if (hr >= 0) {
-                if (item) item->Release();
+                item->Release();
                 return hr;
             }
         }
-        if (!item) return MF_E_NOT_FOUND;
         UINT w = 0, h = 0, pn = 1, pd = 1;
         {
             tt::ScopedLock l(item->lock_);
@@ -2225,23 +2231,22 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!current_item_) return MF_E_INVALIDREQUEST;
             vdc = vdc_;
-            item = current_item_; if (item) item->grab_ref();
+            item = current_item_; item->grab_ref();
         }
         if (vdc) {
             HRESULT hr = vdc.get()->GetIdealVideoSize(pszMin, pszMax);
             vdc.reset();
-            if (item) item->Release();
+            item->Release();
             return hr;
         }
         UINT w = 0, h = 0;
-        if (item) {
-            {
-                tt::ScopedLock l(item->lock_);
-                w = item->vw_; h = item->vh_;
-            }
-            item->Release();
+        {
+            tt::ScopedLock l(item->lock_);
+            w = item->vw_; h = item->vh_;
         }
+        item->Release();
         if (!w || !h) return MF_E_NOT_FOUND;
         if (pszMin) { pszMin->cx = 1; pszMin->cy = 1; }
         if (pszMax) { pszMax->cx = (LONG)w; pszMax->cy = (LONG)h; }
@@ -2249,6 +2254,12 @@ public:
     }
     HRESULT WINAPI SetVideoSourceRect(const MFVideoNormalizedRect_ *pnrcSource) override
     {
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!hwnd_) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+            if (!current_item_) return MF_E_INVALIDREQUEST;
+        }
         if (!pnrcSource) return E_POINTER;
         MFVideoNormalizedRect_ rc = *pnrcSource;
         if (std::isnan(rc.left) || std::isnan(rc.top) ||
@@ -2259,6 +2270,8 @@ public:
             return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
+        if (!hwnd_) return (HRESULT)0x80070578;
+        if (!current_item_) return MF_E_INVALIDREQUEST;
         src_rect_ = rc;
         Cmd c; c.kind = C_VIDEO_CFG;
         cmds_.push_back(std::move(c));
@@ -2272,6 +2285,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!current_item_) return MF_E_INVALIDREQUEST;
             rc = src_rect_;
         }
         *pnrcSource = rc;
@@ -2282,6 +2296,7 @@ public:
         if (dwAspectRatioMode & ~0xFu) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_) return MF_E_INVALIDREQUEST;
         ar_mode_ = dwAspectRatioMode;
         Cmd c; c.kind = C_VIDEO_CFG;
         cmds_.push_back(std::move(c));
@@ -2295,6 +2310,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!current_item_) return MF_E_INVALIDREQUEST;
             m = ar_mode_;
         }
         *pdwAspectRatioMode = m;
@@ -2306,7 +2322,6 @@ public:
         HWND hw = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
             hw = hwnd_;
         }
         *phwndVideo = hw;
@@ -2318,6 +2333,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!current_item_) return MF_E_INVALIDREQUEST;
             vdc = vdc_;
         }
         if (vdc) return vdc.get()->RepaintVideo();
@@ -2327,6 +2343,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_) return MF_E_INVALIDREQUEST;
         border_color_ = Clr;
         Cmd c; c.kind = C_VIDEO_CFG;
         cmds_.push_back(std::move(c));
@@ -2340,6 +2357,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
+            if (!current_item_) return MF_E_INVALIDREQUEST;
             clr = border_color_;
         }
         *pClr = clr;
@@ -2627,7 +2645,6 @@ HRESULT WINAPI MediaItem::GetObject(tt::IUnknown **ppIUnknown)
 HRESULT WINAPI MediaItem::GetUserData(DWORD_PTR *pdwUserData)
 {
     if (!pdwUserData) return E_POINTER;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     DWORD_PTR ud = 0;
     {
         tt::ScopedLock l(lock_);
@@ -2638,7 +2655,6 @@ HRESULT WINAPI MediaItem::GetUserData(DWORD_PTR *pdwUserData)
 }
 HRESULT WINAPI MediaItem::SetUserData(DWORD_PTR dwUserData)
 {
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ScopedLock l(lock_);
     user_data_ = dwUserData;
     return S_OK;
@@ -2748,7 +2764,7 @@ HRESULT WINAPI MediaItem::IsProtected(BOOL *pfProtected)
     if (!pfProtected) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     *pfProtected = FALSE;
-    return S_OK;
+    return S_FALSE;
 }
 HRESULT WINAPI MediaItem::GetDuration(const GUID *guidPositionType, PROPVARIANT *pvDurationValue)
 {

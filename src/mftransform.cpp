@@ -2283,6 +2283,7 @@ public:
             bool had_discont = false;
             AVPixelFormat conv_pix = AV_PIX_FMT_NONE;
             int conv_w = 0, conv_h = 0;
+            int conv_dx = 0, conv_dy = 0, conv_dw = 0, conv_dh = 0;
             bool conv_swap_uv = false;
             DWORD out_sz = 0;
             {
@@ -2307,6 +2308,10 @@ public:
                         conv_pix = conv_.pix;
                         conv_w = conv_.w;
                         conv_h = conv_.h;
+                        conv_dx = conv_.dst_x;
+                        conv_dy = conv_.dst_y;
+                        conv_dw = conv_.dst_w;
+                        conv_dh = conv_.dst_h;
                         conv_swap_uv = conv_.swap_uv;
                         out_sz = out_sample_size_;
                     }
@@ -2345,9 +2350,20 @@ public:
                                     (dst_cap && (uint64_t)abs_pitch * (uint64_t)conv_h > dst_cap)) {
                                     copy_ok = false;
                                 } else {
-                                    int cp = row_bytes < abs_pitch ? row_bytes : (int)abs_pitch;
-                                    for (int y = 0; y < conv_h; y++)
-                                        memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch, splanes[0] + (ptrdiff_t)y * slines[0], (size_t)cp);
+                                    int bpp = conv_w > 0 ? row_bytes / conv_w : 0;
+                                    int x0 = 0, y0 = 0, copy_w = conv_w, copy_h = conv_h;
+                                    if (conv_dw > 0 && conv_dh > 0 && conv_dx >= 0 && conv_dy >= 0 &&
+                                        conv_dx + conv_dw <= conv_w && conv_dy + conv_dh <= conv_h && bpp > 0) {
+                                        x0 = conv_dx; y0 = conv_dy; copy_w = conv_dw; copy_h = conv_dh;
+                                    }
+                                    int x_off = x0 * bpp;
+                                    int cp = (x0 == 0 && copy_w == conv_w) ? row_bytes : copy_w * bpp;
+                                    if (x_off + cp > abs_pitch) cp = (int)abs_pitch - x_off;
+                                    if (cp > 0) {
+                                        for (int y = y0; y < y0 + copy_h; y++)
+                                            memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch + x_off,
+                                                   splanes[0] + (ptrdiff_t)y * slines[0] + x_off, (size_t)cp);
+                                    }
                                 }
                             } else {
                                 int ch = (conv_h + 1) / 2, cw = (conv_w + 1) / 2;

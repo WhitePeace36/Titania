@@ -1471,7 +1471,9 @@ public:
         f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)channels_; f.Format.nSamplesPerSec = rate_; f.Format.wBitsPerSample = 32;
         f.Format.nBlockAlign = (WORD)(4 * channels_); f.Format.nAvgBytesPerSec = rate_ * 4 * channels_; f.Format.cbSize = 22;
         f.wValidBitsPerSample = 32; f.dwChannelMask = mask_; f.SubFormat = MFAudioFormat_Float;
-        hr = client_->Initialize(0 /* shared */, 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */, 10000000 /* 1 s */, 0, &f.Format, nullptr);
+        GUID sid = {};
+        const GUID *psid = (attrs && attrs->GetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, &sid) >= 0) ? &sid : nullptr;
+        hr = client_->Initialize(0 /* shared */, 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */, 10000000 /* 1 s */, 0, &f.Format, psid);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
@@ -2313,6 +2315,19 @@ public:
     HRESULT WINAPI OnClockSetRate(LONGLONG system, float rate) override;
 };
 
+class ArchiveSinkEventGen final : public IMFMediaEventGenerator_ {
+public:
+    ArchiveMediaSink *sink_;
+    explicit ArchiveSinkEventGen(ArchiveMediaSink *s) : sink_(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override;
+    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override;
+    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override;
+    HRESULT WINAPI QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *v) override;
+};
+
 class ArchiveMediaSink final : public tt::Com<ArchiveMediaSink, IMFFinalizableMediaSink_> {
 public:
     enum State { STOPPED, RUNNING, PAUSED };
@@ -2321,7 +2336,9 @@ public:
     ArchiveKind kind_;
     ComRef<IMFByteStream_> bs_;
     ComRef<IMFPresentationClock_> clock_;
+    ComRef<IMFMediaEventQueue_> event_queue_;
     ArchiveClockSink clock_sink_{ this };
+    ArchiveSinkEventGen event_gen_{ this };
     std::vector<ArchiveStreamSink *> streams_;
     State state_ = STOPPED;
     bool shutdown_ = false;
@@ -2352,6 +2369,9 @@ public:
     ArchiveMediaSink(ArchiveKind kind, IMFByteStream_ *bs) : kind_(kind)
     {
         ComRef<IMFByteStream_>::retain(bs, bs_);
+        IMFMediaEventQueue_ *q = nullptr;
+        if (tt_mf_create_event_queue(&q) >= 0 && q)
+            ComRef<IMFMediaEventQueue_>::adopt(q, event_queue_);
     }
     ~ArchiveMediaSink()
     {
@@ -2784,6 +2804,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (guid_eq(*piid, IID_IMFClockStateSink)) { *out = static_cast<IMFClockStateSink_ *>(&clock_sink_); AddRef(); return S_OK; }
+        if (guid_eq(*piid, IID_IMFMediaEventGenerator)) { *out = static_cast<IMFMediaEventGenerator_ *>(&event_gen_); AddRef(); return S_OK; }
         return qi(*piid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
@@ -2901,6 +2922,7 @@ public:
     {
         ComRef<IMFPresentationClock_> clock;
         ComRef<IMFByteStream_> bs;
+        ComRef<IMFMediaEventQueue_> sink_q;
         std::vector<ComRef<IMFMediaEventQueue_>> queues;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
@@ -2911,6 +2933,7 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
             clock.swap(clock_);
+            sink_q = event_queue_;
             queues = snapshot_queues_locked();
             if (io_busy_) {
                 if (pthread_equal(pthread_self(), io_tid_)) {
@@ -2934,6 +2957,7 @@ public:
                 bs.swap(bs_);
             }
         }
+        if (sink_q) { sink_q.get()->Shutdown(); sink_q.reset(); }
         for (const auto &q : queues) q.get()->Shutdown();
         queues.clear();
         if (clock) { clock.get()->RemoveClockStateSink(&clock_sink_); clock.reset(); }
@@ -3096,11 +3120,39 @@ HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
     GUID g;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
-        if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+        if (stream_->sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
         g = stream_->major_;
     }
     *major = g;
     return S_OK;
+}
+
+HRESULT WINAPI ArchiveSinkEventGen::QueryInterface(const GUID &iid, void **out) { return sink_->QueryInterface(iid, out); }
+ULONG WINAPI ArchiveSinkEventGen::AddRef() { return sink_->AddRef(); }
+ULONG WINAPI ArchiveSinkEventGen::Release() { return sink_->Release(); }
+HRESULT WINAPI ArchiveSinkEventGen::GetEvent(DWORD flags, IMFMediaEvent_ **ev)
+{
+    ComRef<IMFMediaEventQueue_> q;
+    { tt::ScopedLock l(sink_->lock_); if (sink_->shutdown_) return MF_E_SHUTDOWN; q = sink_->event_queue_; }
+    return q ? q.get()->GetEvent(flags, ev) : MF_E_SHUTDOWN;
+}
+HRESULT WINAPI ArchiveSinkEventGen::BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state)
+{
+    ComRef<IMFMediaEventQueue_> q;
+    { tt::ScopedLock l(sink_->lock_); if (sink_->shutdown_) return MF_E_SHUTDOWN; q = sink_->event_queue_; }
+    return q ? q.get()->BeginGetEvent(cb, state) : MF_E_SHUTDOWN;
+}
+HRESULT WINAPI ArchiveSinkEventGen::EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev)
+{
+    ComRef<IMFMediaEventQueue_> q;
+    { tt::ScopedLock l(sink_->lock_); if (sink_->shutdown_) return MF_E_SHUTDOWN; q = sink_->event_queue_; }
+    return q ? q.get()->EndGetEvent(res, ev) : MF_E_SHUTDOWN;
+}
+HRESULT WINAPI ArchiveSinkEventGen::QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *v)
+{
+    ComRef<IMFMediaEventQueue_> q;
+    { tt::ScopedLock l(sink_->lock_); if (sink_->shutdown_) return MF_E_SHUTDOWN; q = sink_->event_queue_; }
+    return q ? q.get()->QueueEventParamVar(type, ext, status, v) : MF_E_SHUTDOWN;
 }
 
 HRESULT WINAPI ArchiveStreamSink::QueryInterface(const GUID &iid, void **out)
@@ -3342,11 +3394,11 @@ HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMedia
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!bs) return E_INVALIDARG;
-    if (audio_required && !audio) return E_INVALIDARG;
+    if (!bs) return kind == ARCHIVE_WAVE ? E_POINTER : E_INVALIDARG;
+    if (audio_required && !audio) return kind == ARCHIVE_WAVE ? E_POINTER : E_INVALIDARG;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
-    sink->add_fixed_stream(MFMediaType_Audio, audio, 0);
+    sink->add_fixed_stream(MFMediaType_Audio, audio, kind == ARCHIVE_WAVE ? 1 : 0);
     *out = sink;
     return S_OK;
 }

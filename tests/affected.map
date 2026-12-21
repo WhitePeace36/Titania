@@ -7267,3 +7267,15 @@ src/devenum.cpp                ^test_conf_dev_dbg_cmd_1434\b
 src/hid.cpp                    ^test_conf_dev_dbg_cmd_1434\b
 src/cmd_exe.cpp                ^test_conf_dev_dbg_cmd_1434\b
 tests/test_conf_dev_dbg_cmd_1434.c ^test_conf_dev_dbg_cmd_1434\b
+src/dshow_render.cpp           ^conf_media_sapi_1434\b
+src/dshow_classes.cpp          ^conf_media_sapi_1434\b
+src/p4_com_classes.cpp         ^conf_media_sapi_1434\b
+src/mfplay.cpp                 ^conf_media_sapi_1434\b
+src/mfsource.cpp               ^conf_media_sapi_1434\b
+src/mfsinks.cpp                ^conf_media_sapi_1434\b
+src/mfav.cpp                   ^conf_media_sapi_1434\b
+src/mfsession.cpp              ^conf_media_sapi_1434\b
+src/mfengine.cpp               ^conf_media_sapi_1434\b
+src/mftransform.cpp            ^conf_media_sapi_1434\b
+src/wmvcore.cpp                ^conf_media_sapi_1434\b
+tests/test_conf_media_sapi_1434.c ^conf_media_sapi_1434\b

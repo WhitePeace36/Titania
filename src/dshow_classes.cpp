@@ -12966,6 +12966,8 @@ public:
     bool eos_ = false;
     bool stopping_ = false;
     uint32_t snap_inflight_ = 0;
+    uint32_t receive_inflight_ = 0;
+    pthread_t receive_tid_{};
     pthread_mutex_t state_lock_;
 
     DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter)
@@ -13089,6 +13091,14 @@ public:
         std::vector<OutPinSnap> outs = snap_outputs(nullptr);
         for (auto &s : outs) if (s.alloc) s.alloc->Decommit();
         release_snaps(outs);
+
+        /* Wait for any in-flight Receive() (including downstream Receive()) on another thread to finish. */
+        pthread_t cur_tid = pthread_self();
+        {
+            tt::ScopedLock l(lock_);
+            while (receive_inflight_ > 0 && !pthread_equal(receive_tid_, cur_tid))
+                cond_wait();
+        }
 
         {
             tt::UnwindLock stl(stream_lock_);
@@ -13250,6 +13260,17 @@ public:
         if (!pin || !sample) return E_POINTER;
         DWORD in_idx = 0;
         DWORD nout = 0;
+        struct RecvGuard {
+            DmoWrapperFilter *f;
+            ~RecvGuard()
+            {
+                tt::ScopedLock l(f->lock_);
+                if (--f->receive_inflight_ == 0) {
+                    f->receive_tid_ = {};
+                    f->cond_broadcast();
+                }
+            }
+        };
         {
             tt::ScopedLock l(lock_);
             if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
@@ -13259,7 +13280,10 @@ public:
                 if (p == pin) break;
                 if (p->dir_ == PINDIR_INPUT) in_idx++;
             }
+            receive_inflight_++;
+            receive_tid_ = pthread_self();
         }
+        RecvGuard rguard{ this };
         std::vector<OutPinSnap> outs = snap_outputs(&nout);
 
         HRESULT hr = S_OK;

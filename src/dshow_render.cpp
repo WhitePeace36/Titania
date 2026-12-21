@@ -19,6 +19,7 @@
 #include "dshow.h"
 #include <atomic>
 #include <deque>
+#include <dlfcn.h>
 #include <math.h>
 
 /* Direct3D 9 slices the VMR calls (SDK vtable order up to the last method used) */
@@ -1351,14 +1352,20 @@ public:
                               mt->subtype == MEDIASUBTYPE_RGB555);
             bool known_yuv = (mt->subtype == MEDIASUBTYPE_UYVY_r) ||
                              (mode_ == VMRMode_Renderless && mt->subtype == MEDIASUBTYPE_YUY2);
-            if (!known_rgb && !known_yuv) return S_FALSE;
-            if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
+            if (b->biCompression == 0 /* BI_RGB */ || b->biCompression == 3 /* BI_BITFIELDS */) {
+                if (b->biBitCount == 0 && b->biWidth >= 0 && b->biHeight != INT32_MIN) return S_OK;
+                if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
+                LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
+                if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
+                if (b->biBitCount == 32 || b->biBitCount == 24) return S_OK;
+                if (known_rgb && (b->biBitCount == 16 || b->biBitCount == 15)) return S_OK;
+                return S_FALSE;
+            }
+            if (!known_yuv) return S_FALSE;
             if (b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
             LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
             if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
-            if (known_rgb && (b->biBitCount == 32 || b->biBitCount == 24 || b->biBitCount == 16 || b->biBitCount == 15)) return S_OK;
-            if (known_yuv && b->biBitCount == 16) return S_OK;
-            return S_FALSE;
+            return b->biBitCount == 16 ? S_OK : S_FALSE;
         }
         if (kind_ == KIND_VMR9) {
             bool ok_sub = (mt->subtype == MEDIASUBTYPE_RGB32) || (mt->subtype == MEDIASUBTYPE_ARGB32) ||
@@ -2363,6 +2370,13 @@ public:
             }
         }
     }
+    static bool host_is_lavapipe()
+    {
+        void *h = dlopen("libvulkan_lvp.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (!h) return false;
+        dlclose(h);
+        return true;
+    }
     IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const std::vector<uint8_t> &pixels,
                                const std::vector<uint8_t> &raw, const GUID &raw_sub,
                                size_t raw_stride, LONG raw_src_h, bool raw_bottom_up, LONG fw, LONG fh)
@@ -2370,11 +2384,18 @@ public:
         D3DSURFACE_DESC_ d = {};
         if (surf->GetDesc(&d) < 0) return nullptr;
         if (!can_upload_surface(d.Format, pixels, raw, raw_sub)) return nullptr;
+        /* Mesa 26.3 lavapipe SIGSEGVs in handle_compute_pipeline when DXVK runs YUV unpack compute shaders
+         * on D3DPOOL_DEFAULT NV12/YV12/YUY2/UYVY surfaces; skip YUV GPU upload only on lavapipe. */
+        if ((d.Format == D3DFMT_NV12 || d.Format == D3DFMT_YV12 || d.Format == D3DFMT_YUY2 || d.Format == D3DFMT_UYVY) &&
+            host_is_lavapipe())
+            return nullptr;
         LONG w = (LONG)d.Width < fw ? (LONG)d.Width : fw, h = (LONG)d.Height < fh ? (LONG)d.Height : fh;
         if (w <= 0 || h <= 0) return nullptr;
         D3DLOCKED_RECT_ lr;
-        /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
-        if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
+        /* Lock directly when supported (non-default pool, dynamic textures, and lockable default-pool offscreen surfaces);
+         * fall back to a system-memory staging surface + UpdateSurface for non-lockable default-pool targets/textures. */
+        if ((d.Pool != D3DPOOL_DEFAULT || (d.Usage & 0x200 /* D3DUSAGE_DYNAMIC */) || !(d.Usage & 1 /* D3DUSAGE_RENDERTARGET */)) &&
+            surf->LockRect(&lr, nullptr, 0) >= 0) {
             write_surface_bits((BYTE *)lr.pBits, lr.Pitch, d.Format, d.Height, w, h, pixels, raw, raw_sub, raw_stride, raw_src_h, raw_bottom_up);
             surf->UnlockRect();
             return nullptr;

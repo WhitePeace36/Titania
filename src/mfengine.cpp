@@ -25,6 +25,8 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/guest_probe.h"
+#include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -295,13 +297,30 @@ public:
 
 enum Mode { MODE_AUDIO, MODE_FRAME_SERVER, MODE_RENDERING };
 enum SessionState { SS_NONE, SS_STOPPED, SS_RUNNING, SS_PAUSED };
-enum CmdKind { C_LOAD, C_PLAY, C_PAUSE, C_SEEK, C_SCRUB_DONE, C_SCRUB_TIMEOUT, C_EVENT, C_VOLUME, C_RATE, C_DEFRATE, C_BALANCE, C_APPLY_STREAMS, C_FRAMESTEP, C_UNLOAD, C_SHUTDOWN };
+enum CmdKind { C_LOAD, C_PLAY, C_PAUSE, C_SEEK, C_SCRUB_DONE, C_SCRUB_TIMEOUT, C_FIRST_FRAME, C_EVENT, C_VOLUME, C_RATE, C_DEFRATE, C_BALANCE, C_APPLY_STREAMS, C_FRAMESTEP, C_UNLOAD, C_SHUTDOWN };
 struct Cmd { CmdKind kind; unsigned gen; LONGLONG arg; IMFMediaEvent_ *ev; };
 
-struct SwsSlot { void *ctx = nullptr; int sw = 0, sh = 0, sf = -1, dw = 0, dh = 0, df = -1; };
+struct SwsSlot { void *ctx = nullptr; int sw = 0, sh = 0, sf = -1, dw = 0, dh = 0, df = -1, flags = 0; };
+struct EffectEntry { tt_mf_ifaces::ComRef<tt::IUnknown> *obj; bool optional; };
+
+class EngineGetService final : public IMFGetService_ {
+    Engine *e_;
+public:
+    explicit EngineGetService(Engine *e) : e_(e) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetService(const GUID &, const GUID &, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return MF_E_UNSUPPORTED_SERVICE;
+    }
+};
 
 class Engine final : public IMFMediaEngineEx_ {
 public:
+    EngineGetService get_service_{ this };
     LONG app_refs_ = 1, refs_ = 1;   /* the application's COM references; internal references (+1 while app_refs_) */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
@@ -310,8 +329,11 @@ public:
     DWORD flags_ = 0;
     IMFMediaEngineNotify_ *notify_ = nullptr;
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;
+    tt_mf_ifaces::IMFMediaEngineExtension_ *ext_ = nullptr;
+    GUID session_id_ = {};
+    tt_wasapi::IAudioSessionControl *audio_sess_ = nullptr;
     HWND hwnd_ = nullptr;
-    UINT out_format_ = 0, category_ = 0, role_ = 0;
+    UINT out_format_ = 0, category_ = 0, role_ = 1 /* eMultimedia */;
     /* HTML media element state */
     bool shutdown_ = false, worker_done_ = false;
     DWORD worker_tid_ = 0;
@@ -327,6 +349,7 @@ public:
     DWORD packing_ = 0, render3d_ = 0;
     double duration_ = NAN;
     LONGLONG pos_ = 0;           /* the current position while not playing (100 ns) */
+    unsigned pos_gen_ = 0;       /* bumped on explicit position changes so async do_pause never clobbers a newer seek */
     LONGLONG played_end_ = 0;
     bool loaded_ = false, has_video_ = false, has_audio_ = false, seekable_ = false;
     UINT vw_ = 0, vh_ = 0, par_n_ = 1, par_d_ = 1;
@@ -335,6 +358,7 @@ public:
     DWORD characteristics_ = 0;
     unsigned gen_ = 0;           /* bumped by every load: events of older sessions are dropped */
     std::deque<Cmd> cmds_;
+    std::vector<EffectEntry> video_effects_, audio_effects_;
     /* the playback graph (worker thread) */
     tt_mf_ifaces::ComRef<IMFMediaSession_> *session_ = nullptr;
     tt_mf_ifaces::ComRef<IMFMediaSource_> *source_ = nullptr;
@@ -345,6 +369,8 @@ public:
     SessionState ss_ = SS_NONE;
     bool playing_ = false;       /* the session runs for the application (not a scrub) */
     bool want_playing_ = false, play_pending_ = false, scrub_ = false, step_ = false;
+    bool first_frame_sent_ = false;
+    int pending_starts_ = 0;     /* non-scrub session starts whose MESessionStarted is still to come */
     int scrub_starts_ = 0;      /* session starts issued for scrubs whose MESessionStarted is still to come */
     /* the newest scrub (a seek while paused): it ends with the frame that shows scrub_target_ (or, with no
      * such frame, the first one after it). scrub_started_: its own MESessionStarted came, so every newer
@@ -390,14 +416,24 @@ public:
         if (sws_nv12_.ctx) av.sws_freeContext((SwsContext *)sws_nv12_.ctx);
 #endif
         for (auto &c : cmds_) if (c.ev) c.ev->Release();
+        for (auto &e : video_effects_) if (e.obj) e.obj->drop();
+        for (auto &e : audio_effects_) if (e.obj) e.obj->drop();
         delete frame_;
         delete held_;
         for (FrameBuf *b : spare_) delete b;
+        if (audio_sess_) audio_sess_->Release();
+        if (ext_) ext_->Release();
         if (notify_) notify_->Release();
         if (dxgi_) dxgi_->Release();
         if (bytes_) bytes_->drop();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
+    }
+    void release_audio_session()
+    {
+        tt_wasapi::IAudioSessionControl *s = nullptr;
+        { tt::ScopedLock l(lock_); s = audio_sess_; audio_sess_ = nullptr; }
+        if (s) s->Release();
     }
 
     /* ---- worker ---- */
@@ -463,7 +499,7 @@ public:
     double current_time_locked()
     {
         if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
-        if (playing_ && clock_) { LONGLONG t = 0; if (clock_->ptr->GetTime(&t) >= 0) return (double)t / 1e7; }
+        if (!paused_ && playing_ && clock_) { LONGLONG t = 0; if (clock_->ptr->GetTime(&t) >= 0) return (double)t / 1e7; }
         return (double)pos_ / 1e7;
     }
 
@@ -472,10 +508,11 @@ public:
         switch (c.kind) {
         case C_LOAD: load(c.gen); break;
         case C_PLAY: do_play(); break;
-        case C_PAUSE: do_pause(); break;
+        case C_PAUSE: do_pause((unsigned)c.arg); break;
         case C_SEEK: do_seek(c.arg); break;
         case C_SCRUB_DONE: { bool now; { tt::ScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_; } if (now) finish_scrub(false); break; }
         case C_SCRUB_TIMEOUT: { bool now; { tt::ScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_ && scrub_ && scrub_started_ && !scrub_done_; } if (now) finish_scrub(false, true); break; }
+        case C_FIRST_FRAME: { bool ok; { tt::ScopedLock l(lock_); ok = c.gen == gen_ && !shutdown_; } if (ok) notify(EV_FIRSTFRAMEREADY); break; }
         case C_EVENT: session_event(c.ev); break;
         case C_VOLUME: apply_volume(); notify(EV_VOLUMECHANGE); break;
         case C_RATE: apply_rate(); notify(EV_RATECHANGE); break;
@@ -484,7 +521,7 @@ public:
         case C_APPLY_STREAMS: apply_streams(); break;
         case C_FRAMESTEP: do_seek(c.arg); step_ = true; break;
         case C_UNLOAD: unload(); break;
-        case C_SHUTDOWN: teardown(); break;
+        case C_SHUTDOWN: teardown(); release_audio_session(); break;
         }
     }
 
@@ -532,6 +569,7 @@ public:
             s = session_; src = source_; pd = pd_; clk = clock_; v = vol_; rc = ratectl_;
             session_ = nullptr; source_ = nullptr; pd_ = nullptr; clock_ = nullptr; vol_ = nullptr; ratectl_ = nullptr;
             ss_ = SS_NONE; playing_ = false; scrub_ = false; loaded_ = false;
+            pending_starts_ = 0; scrub_starts_ = 0; first_frame_sent_ = false;
         }
         if (v) v->drop();
         if (rc) rc->drop();
@@ -547,7 +585,7 @@ public:
         teardown();
         {
             tt::ScopedLock l(lock_);
-            ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; pos_ = 0;
+            ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; pos_ = 0; pos_gen_++;
         }
         clear_frame();
         if (had) notify(EV_EMPTIED);
@@ -686,15 +724,18 @@ public:
             had = loaded_ || ready_ != READY_NOTHING;
         }
         teardown();
+        bool has_vid_fx = false;
         {
             tt::ScopedLock l(lock_);
             ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; seeking_ = false;
-            err_code_ = ERR_NOERROR; err_ext_ = S_OK; net_ = NET_LOADING; pos_ = 0; played_end_ = 0;
+            err_code_ = ERR_NOERROR; err_ext_ = S_OK; net_ = NET_LOADING; pos_ = 0; pos_gen_++; played_end_ = 0;
+            first_frame_sent_ = false;
+            has_vid_fx = !video_effects_.empty();
         }
         clear_frame();
         if (had) notify(EV_EMPTIED);
         notify(EV_LOADSTART);
-        HRESULT hr = probe(url, bs ? bs->ptr : nullptr, mode_ == MODE_FRAME_SERVER);
+        HRESULT hr = probe(url, bs ? bs->ptr : nullptr, mode_ == MODE_FRAME_SERVER && !has_vid_fx);
         if (hr < 0) { if (bs) bs->drop(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
         bool stale = false;
         {
@@ -722,15 +763,24 @@ public:
             autoplay = autoplay_ && paused_ && gen == gen_;
             if (autoplay) paused_ = false;
         }
-        { tt::ScopedLock l(frame_lock_); frame = frame_serial_ != 0; }
+        {
+            tt::ScopedLock l(frame_lock_);
+            frame = frame_serial_ != 0;
+        }
+        if (frame) { tt::ScopedLock l(lock_); first_frame_sent_ = true; }
         notify(EV_LOADEDDATA);
         if (frame) notify(EV_FIRSTFRAMEREADY);
         notify(EV_CANPLAY);
         notify(EV_CANPLAYTHROUGH);
         if (autoplay) notify(EV_PLAY);
-        bool start;
-        { tt::ScopedLock l(lock_); start = (play || !paused_) && gen == gen_; }
+        bool start, need_fx_frame = false;
+        {
+            tt::ScopedLock l(lock_);
+            start = (play || !paused_) && gen == gen_;
+            need_fx_frame = !start && !first_frame_sent_ && has_video_ && mode_ == MODE_FRAME_SERVER && gen == gen_;
+        }
         if (start) start_session(false);
+        else if (need_fx_frame) do_seek(0);
     }
 
     HRESULT open_session(const std::u16string &url, IMFByteStream_ *bs, unsigned gen)
@@ -768,11 +818,15 @@ public:
     HRESULT build_graph(unsigned gen)
     {
         tt_mf_ifaces::ComRef<IMFMediaSource_> *src_ref; tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd_ref;
-        Mode mode; HWND hwnd; bool vid_ok;
+        Mode mode; HWND hwnd; bool vid_ok; UINT role; GUID sess_id;
+        std::vector<EffectEntry> vid_fx, aud_fx;
         {
             tt::ScopedLock l(lock_);
             src_ref = source_; pd_ref = pd_; mode = mode_; hwnd = hwnd_; vid_ok = !(flags_ & CREATE_AUDIOONLY);
+            role = role_; sess_id = session_id_;
             src_ref->grab(); pd_ref->grab();
+            for (const auto &e : video_effects_) { e.obj->grab(); vid_fx.push_back(e); }
+            for (const auto &e : audio_effects_) { e.obj->grab(); aud_fx.push_back(e); }
         }
         IMFMediaSource_ *src = src_ref->ptr;
         IMFPresentationDescriptor_ *pd = pd_ref->ptr;
@@ -788,10 +842,13 @@ public:
             IMFMediaTypeHandler_ *th = nullptr;
             if (sd->GetMediaTypeHandler(&th) >= 0) { th->GetMajorType(&major); th->Release(); }
             IMFActivate_ *act = nullptr;
+            const std::vector<EffectEntry> *fx = nullptr;
             if (sel && major == MFMediaType_Audio && !got_audio) {
                 if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0) {
                     got_audio = true;
-                    if (role_) act->SetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, role_);
+                    act->SetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, role);
+                    act->SetGUID(MF_AUDIO_RENDERER_ATTRIBUTE_SESSION_ID, sess_id);
+                    fx = &aud_fx;
                 }
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_FRAME_SERVER) {
                 bool use_nv12;
@@ -801,12 +858,17 @@ public:
                 t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
                 t->SetGUID(MF_MT_SUBTYPE, use_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
                 FrameSink *fs = new FrameSink(this, gen, use_nv12);
-                if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0)
+                if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0) {
                     got_video = true;
+                    fx = &vid_fx;
+                }
                 fs->Release();
                 t->Release();
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_RENDERING) {
-                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0) got_video = true;
+                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0) {
+                    got_video = true;
+                    fx = &vid_fx;
+                }
             }
             if (!act) { pd->DeselectStream(i); sd->Release(); continue; }
             IMFTopologyNode_ *sn = nullptr, *on = nullptr;
@@ -818,9 +880,27 @@ public:
             sn->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd);
             on->SetObject(act);
             topo->AddNode(sn); topo->AddNode(on);
-            sn->ConnectOutput(0, on, 0);
+            IMFTopologyNode_ *prev = sn;
+            std::vector<IMFTopologyNode_ *> fx_nodes;
+            if (fx) {
+                for (const auto &e : *fx) {
+                    IMFTopologyNode_ *tn = nullptr;
+                    if (node(MF_TOPOLOGY_TRANSFORM_NODE, &tn) >= 0 && tn) {
+                        tn->SetObject(e.obj->ptr);
+                        if (e.optional) tn->SetUINT32(MF_TOPONODE_CONNECT_METHOD, 0x20003u /* MF_CONNECT_AS_OPTIONAL | ALLOW_DECODER */);
+                        topo->AddNode(tn);
+                        prev->ConnectOutput(0, tn, 0);
+                        prev = tn;
+                        fx_nodes.push_back(tn);
+                    }
+                }
+            }
+            prev->ConnectOutput(0, on, 0);
+            for (auto *tn : fx_nodes) tn->Release();
             sn->Release(); on->Release(); act->Release(); sd->Release();
         }
+        for (auto &e : vid_fx) e.obj->drop();
+        for (auto &e : aud_fx) e.obj->drop();
         IMFMediaSession_ *s = nullptr;
         if (hr >= 0 && !got_audio && !got_video) hr = MF_E_TOPO_UNSUPPORTED;
         if (hr >= 0) hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
@@ -880,6 +960,7 @@ public:
             if (ss_ != SS_PAUSED || at_pos || resume_at_pos_) { pv.vt = VT_I8; pv.hVal = pos_; }
             resume_at_pos_ = false;
             want_playing_ = true;
+            pending_starts_++;
             ss_ = SS_RUNNING;
             s = session_;
             s->grab();
@@ -890,7 +971,7 @@ public:
     void do_play()
     {
         notify(EV_PLAY);
-        bool scrubbing, started = false, restart_at = false;
+        bool scrubbing, started = false, restart_at = false, already_running = false, emit_playing = false;
         {
             tt::ScopedLock l(lock_);
             if (paused_) return;   /* paused again before the worker got here */
@@ -901,18 +982,26 @@ public:
             if (scrub_ && !scrubbing) { scrub_ = false; scrub_starts_ = 0; restart_at = true; }
             if (scrubbing) {
                 started = scrub_started_;   /* its MESessionStarted came already: playing now */
+                int ss = scrub_starts_;
                 scrub_ = false; scrub_starts_ = 0;
                 if (started) playing_ = true;
-                else want_playing_ = true;
+                else { want_playing_ = true; pending_starts_ += (ss > 0 ? ss : 1); }
+            } else if (!restart_at && ss_ == SS_RUNNING) {
+                already_running = true;
+                if (!playing_ && !want_playing_) {
+                    if (pending_starts_ > 0) want_playing_ = true;
+                    else { playing_ = true; emit_playing = true; }
+                }
             }
         }
         if (scrubbing) { apply_volume(); if (started) notify(EV_PLAYING); return; }
+        if (already_running) { if (emit_playing) notify(EV_PLAYING); return; }
         if (restart_at) apply_volume();
         bool restart;
         { tt::ScopedLock l(lock_); restart = restart_at || ss_ == SS_STOPPED || ss_ == SS_NONE; }
         start_session(restart);
     }
-    void do_pause()
+    void do_pause(unsigned pause_pos_gen)
     {
         notify(EV_PAUSE);
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
@@ -922,7 +1011,7 @@ public:
             if (!paused_ || !session_ || ss_ != SS_RUNNING) return;
             if (scrub_) { playing_ = want_playing_ = false; return; }   /* a paused seek runs (muted) and pauses itself */
             /* with a start still pending the clock is not there yet: pos_ is */
-            if (clock_ && !want_playing_) { clk = clock_; clk->grab(); }
+            if (clock_ && !want_playing_ && pos_gen_ == pause_pos_gen) { clk = clock_; clk->grab(); }
             playing_ = false; want_playing_ = false;
             ss_ = SS_PAUSED;
             s = session_;
@@ -932,7 +1021,7 @@ public:
             LONGLONG t = 0;
             if (clk->ptr->GetTime(&t) >= 0) {
                 tt::ScopedLock l(lock_);
-                pos_ = t;
+                if (pos_gen_ == pause_pos_gen) pos_ = t;
             }
             clk->drop();
         }
@@ -949,8 +1038,9 @@ public:
             tt::ScopedLock l(lock_);
             if (!session_) return;
             resume_at_pos_ = false;
-            if (playing_ || (!paused_ && ss_ == SS_RUNNING)) {
+            if (playing_ || !paused_) {
                 seeking_ = true;
+                pending_starts_++;
                 ss_ = SS_RUNNING;
                 s = session_;
                 s->grab();
@@ -1022,10 +1112,9 @@ public:
             bool seeked, playing, scrub;
             {
                 tt::ScopedLock l(lock_);
-                seeked = seeking_; seeking_ = false;
                 scrub = scrub_;
-                if (scrub && scrub_starts_ > 0 && --scrub_starts_ > 0) break;   /* a later scrub's start follows */
                 if (scrub) {
+                    if (scrub_starts_ > 0 && --scrub_starts_ > 0) break;   /* a later scrub's start follows */
                     scrub_started_ = true;
                     if (!scrub_done_ && has_video_ && mode_ == MODE_FRAME_SERVER) {   /* on_sample finishes it, or the worker's timeout */
                         clock_gettime(CLOCK_MONOTONIC, &scrub_deadline_);
@@ -1034,9 +1123,13 @@ public:
                         pthread_cond_broadcast(&cond_);
                         break;
                     }
+                    seeked = false; playing = false;
+                } else {
+                    if (pending_starts_ > 0 && --pending_starts_ > 0) break;   /* a newer start/seek follows */
+                    seeked = seeking_; seeking_ = false;
+                    playing = want_playing_; want_playing_ = false;
+                    if (playing && !paused_) playing_ = true;
                 }
-                playing = want_playing_ && !scrub; want_playing_ = false;
-                if (!scrub && !paused_) playing_ = true;
             }
             if (scrub) { finish_scrub(false); break; }
             if (seeked) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
@@ -1044,15 +1137,16 @@ public:
             break;
         }
         case MESessionEnded: {
-            bool loop, scrub, later;
-            { tt::ScopedLock l(lock_); loop = loop_; scrub = scrub_; later = scrub_starts_ > 0; }
+            bool loop, scrub, later, ignore;
+            { tt::ScopedLock l(lock_); loop = loop_; scrub = scrub_; later = scrub_starts_ > 0; ignore = seeking_ || pending_starts_ > 0; }
             if (scrub) { if (!later) finish_scrub(true); break; }   /* later: an older start's end, a newer start follows */
+            if (ignore) break;
             if (loop) {
                 notify(EV_SEEKING);
                 tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
                 {
                     tt::ScopedLock l(lock_);
-                    pos_ = 0; seeking_ = true;
+                    pos_ = 0; pos_gen_++; seeking_ = true; pending_starts_++;
                     if (session_) { ss_ = SS_RUNNING; s = session_; s->grab(); }
                 }
                 if (s) {
@@ -1107,6 +1201,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*piid == IID_IUnknown || *piid == IID_IMFMediaEngine || *piid == IID_IMFMediaEngineEx) { AddRef(); *out = this; return S_OK; }
+        if (*piid == IID_IMFGetService) { AddRef(); *out = &get_service_; return S_OK; }
         if (*piid == tt_mf_ifaces::IID_IMFTimedText) {
             tt::ScopedLock l(ext_lock_);
             if (!tt_state_) tt_state_ = tt_mf_ifaces::new_timed_text_state(this);
@@ -1296,9 +1391,23 @@ public:
     }
     HRESULT WINAPI CanPlayType(BSTR type, DWORD *answer) override
     {
-        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        tt_mf_ifaces::IMFMediaEngineExtension_ *ext = nullptr;
+        BOOL audio_only = FALSE;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            ext = ext_;
+            audio_only = (flags_ & CREATE_AUDIOONLY) != 0;
+        }
         if (!answer) return E_POINTER;
         *answer = 0;
+        static thread_local bool in_ext = false;
+        if (ext && !in_ext && tt_probe_com_iface(ext)) {
+            in_ext = true;
+            HRESULT ehr = ext->CanPlayType(audio_only, type, answer);
+            in_ext = false;
+            return ehr;
+        }
         if (!type || !*type) return S_OK;
         tt::U8 m(type);
         *answer = can_play(m);
@@ -1322,6 +1431,7 @@ public:
                 return S_OK;
             }
             pos_ = (LONGLONG)(clamped * 1e7);
+            pos_gen_++;
             ended_ = false;
         }
         notify(EV_SEEKING);   /* from inside the call, as Windows */
@@ -1378,7 +1488,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
-        if (ended_) { ended_ = false; pos_ = 0; if (ss_ == SS_PAUSED) ss_ = SS_STOPPED; }
+        if (ended_) { ended_ = false; pos_ = 0; pos_gen_++; if (ss_ == SS_PAUSED) ss_ = SS_STOPPED; }
         if (!paused_) return S_OK;
         paused_ = false;
         cmds_.push_back({ C_PLAY, gen_, 0, nullptr });
@@ -1387,13 +1497,27 @@ public:
     }
     HRESULT WINAPI Pause() override
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (paused_) return S_OK;
-        paused_ = true;
-        play_pending_ = false;
-        cmds_.push_back({ C_PAUSE, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
+        unsigned pgen = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (paused_) return S_OK;
+            paused_ = true;
+            play_pending_ = false;
+            pgen = pos_gen_;
+            if (playing_ && clock_ && !want_playing_) { clk = clock_; clk->grab(); }
+            cmds_.push_back({ C_PAUSE, gen_, (LONGLONG)pgen, nullptr });
+            pthread_cond_broadcast(&cond_);
+        }
+        if (clk) {
+            LONGLONG t = 0;
+            if (clk->ptr->GetTime(&t) >= 0) {
+                tt::ScopedLock l(lock_);
+                if (pos_gen_ == pgen) pos_ = t;
+            }
+            clk->drop();
+        }
         return S_OK;
     }
     BOOL WINAPI GetMuted() override { tt::ScopedLock l(lock_); return muted_; }
@@ -1492,6 +1616,14 @@ public:
             }
         }
         store_frame(buf, size, t, scrub && !mark, nv12);
+        {
+            tt::ScopedLock l(lock_);
+            if (gen == gen_ && !shutdown_ && !first_frame_sent_ && (!scrub || mark)) {
+                first_frame_sent_ = true;
+                cmds_.push_back({ C_FIRST_FRAME, gen_, 0, nullptr });
+                pthread_cond_broadcast(&cond_);
+            }
+        }
         if (!mark) return;
         tt::ScopedLock l(lock_);
         if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
@@ -1517,10 +1649,12 @@ public:
 #ifdef TT_HAVE_FFMPEG
     SwsContext *sws(SwsSlot &s, int sw, int sh, int sf, int dw, int dh, int df)
     {
-        if (s.ctx && (s.sw != sw || s.sh != sh || s.sf != sf || s.dw != dw || s.dh != dh || s.df != df)) { av.sws_freeContext((SwsContext *)s.ctx); s.ctx = nullptr; }
+        int flags = (sw == dw && sh == dh && sf == AV_PIX_FMT_NV12 && (df == AV_PIX_FMT_BGRA || df == AV_PIX_FMT_RGBA))
+            ? SWS_POINT : SWS_BILINEAR;
+        if (s.ctx && (s.sw != sw || s.sh != sh || s.sf != sf || s.dw != dw || s.dh != dh || s.df != df || s.flags != flags)) { av.sws_freeContext((SwsContext *)s.ctx); s.ctx = nullptr; }
         if (!s.ctx) {
-            s.ctx = av.sws_getContext(sw, sh, (AVPixelFormat)sf, dw, dh, (AVPixelFormat)df, SWS_BILINEAR, nullptr, nullptr, nullptr);
-            s.sw = sw; s.sh = sh; s.sf = sf; s.dw = dw; s.dh = dh; s.df = df;
+            s.ctx = av.sws_getContext(sw, sh, (AVPixelFormat)sf, dw, dh, (AVPixelFormat)df, flags, nullptr, nullptr, nullptr);
+            s.sw = sw; s.sh = sh; s.sf = sf; s.dw = dw; s.dh = dh; s.df = df; s.flags = flags;
         }
         return (SwsContext *)s.ctx;
     }
@@ -2087,9 +2221,38 @@ public:
         *prot = FALSE;
         return S_OK;
     }
-    HRESULT WINAPI InsertVideoEffect(tt::IUnknown *, BOOL) override { TT_FIXME("IMFMediaEngineEx::InsertVideoEffect\n"); return E_NOTIMPL; }
-    HRESULT WINAPI InsertAudioEffect(tt::IUnknown *, BOOL) override { TT_FIXME("IMFMediaEngineEx::InsertAudioEffect\n"); return E_NOTIMPL; }
-    HRESULT WINAPI RemoveAllEffects() override { tt::ScopedLock l(lock_); return shutdown_ ? MF_E_SHUTDOWN : S_OK; }
+    HRESULT insert_effect(std::vector<EffectEntry> &list, tt::IUnknown *effect, BOOL optional)
+    {
+        if (!effect) return E_POINTER;
+        if (!tt_probe_com_iface(effect)) return E_INVALIDARG;
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        effect->AddRef();
+        auto *ref = new (std::nothrow) tt_mf_ifaces::ComRef<tt::IUnknown>(effect, false);
+        if (!ref) { effect->Release(); return E_OUTOFMEMORY; }
+        bool raced = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) raced = true;
+            else list.push_back({ ref, optional != 0 });
+        }
+        if (raced) { ref->drop(); return MF_E_SHUTDOWN; }
+        return S_OK;
+    }
+    HRESULT WINAPI InsertVideoEffect(tt::IUnknown *effect, BOOL optional) override { return insert_effect(video_effects_, effect, optional); }
+    HRESULT WINAPI InsertAudioEffect(tt::IUnknown *effect, BOOL optional) override { return insert_effect(audio_effects_, effect, optional); }
+    HRESULT WINAPI RemoveAllEffects() override
+    {
+        std::vector<EffectEntry> drop_v, drop_a;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            drop_v.swap(video_effects_);
+            drop_a.swap(audio_effects_);
+        }
+        for (auto &e : drop_v) if (e.obj) e.obj->drop();
+        for (auto &e : drop_a) if (e.obj) e.obj->drop();
+        return S_OK;
+    }
     HRESULT WINAPI SetTimelineMarkerTimer(double t) override
     {
         tt::ScopedLock l(lock_);
@@ -2157,6 +2320,9 @@ public:
 };
 
 SessionEvents::SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g) : e(eng), session(s), gen(g) { e->ref(); s->AddRef(); }
+HRESULT WINAPI EngineGetService::QueryInterface(const GUID &iid, void **out) { return e_->QueryInterface(iid, out); }
+ULONG WINAPI EngineGetService::AddRef() { return e_->AddRef(); }
+ULONG WINAPI EngineGetService::Release() { return e_->Release(); }
 SessionEvents::~SessionEvents() { session->Release(); e->unref(); }
 HRESULT WINAPI SessionEvents::Invoke(IMFAsyncResult_ *r)
 {
@@ -2229,8 +2395,35 @@ public:
         ULONGLONG hwnd = 0;
         UINT fmt = 0;
         attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
+        attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&e->ext_);
         attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, &e->category_);
         attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, &e->role_);
+        static pthread_mutex_t sid_lock = PTHREAD_MUTEX_INITIALIZER;
+        static GUID proc_session_id = {};
+        static bool proc_session_init = false;
+        {
+            tt::ScopedLock sl(sid_lock);
+            if (!proc_session_init) {
+                if (auto ccg = (HRESULT (WINAPI *)(GUID *))tt_builtin_lookup("ole32", "CoCreateGuid")) ccg(&proc_session_id);
+                proc_session_init = true;
+            }
+            e->session_id_ = proc_session_id;
+        }
+        {
+            tt_wasapi::IMMDeviceEnumerator *en = nullptr;
+            if (tt_com_create(tt_wasapi::CLSID_MMDeviceEnumerator, tt_wasapi::IID_IMMDeviceEnumerator, (void **)&en) >= 0 && en) {
+                tt_wasapi::IMMDevice *dev = nullptr;
+                if (en->GetDefaultAudioEndpoint(0 /* eRender */, (int)e->role_, &dev) >= 0 && dev) {
+                    tt_wasapi::IAudioSessionManager2 *mgr = nullptr;
+                    if (dev->Activate(tt_wasapi::IID_IAudioSessionManager2, 1, nullptr, (void **)&mgr) >= 0 && mgr) {
+                        mgr->GetAudioSessionControl(&e->session_id_, 0, &e->audio_sess_);
+                        mgr->Release();
+                    }
+                    dev->Release();
+                }
+                en->Release();
+            }
+        }
         if (attrs->GetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, &hwnd) >= 0 && hwnd) { e->mode_ = MODE_RENDERING; e->hwnd_ = (HWND)(uintptr_t)hwnd; }
         else if (attrs->GetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, &fmt) >= 0) { e->mode_ = MODE_FRAME_SERVER; e->out_format_ = fmt; }
         if (flags & CREATE_AUDIOONLY) e->mode_ = MODE_AUDIO;

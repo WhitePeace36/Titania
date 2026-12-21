@@ -77,6 +77,7 @@ static constexpr HRESULT DXDIAG_E_INSUFFICIENT_BUF_  = (HRESULT)0x8007007A;
 static constexpr HRESULT STG_E_INVALIDFUNCTION_      = (HRESULT)0x80030001;
 static constexpr HRESULT STG_E_FILENOTFOUND_         = (HRESULT)0x80030002;
 static constexpr HRESULT STG_E_SEEKERROR_            = (HRESULT)0x80030019;
+static constexpr HRESULT STG_E_ACCESSDENIED_         = (HRESULT)0x80030005;
 static constexpr HRESULT STG_E_INVALIDPOINTER_       = (HRESULT)0x80030009;
 static constexpr HRESULT DMO_E_INVALIDSTREAMINDEX_   = (HRESULT)0x80040201;
 static constexpr HRESULT DMO_E_INVALIDTYPE_          = (HRESULT)0x80040202;
@@ -86,6 +87,7 @@ static constexpr HRESULT DMO_E_NO_MORE_ITEMS_        = (HRESULT)0x80040206;
 static constexpr HRESULT MF_E_NO_MORE_TYPES_         = (HRESULT)0xC00D36B9;
 static constexpr HRESULT MF_E_TRANSFORM_TYPE_NOT_SET_= (HRESULT)0xC00D6D60;
 static constexpr HRESULT MF_E_TRANSFORM_NEED_MORE_INPUT_ = (HRESULT)0xC00D6D72;
+static constexpr HRESULT SPERR_STREAM_CLOSED_        = (HRESULT)0x80045038;
 static constexpr HRESULT SPERR_NOT_FOUND_            = (HRESULT)0x8004503A;
 static constexpr HRESULT SPERR_NO_MORE_ITEMS_        = (HRESULT)0x80045039;
 static constexpr HRESULT SPERR_UNINITIALIZED_        = (HRESULT)0x80045001;
@@ -14372,13 +14374,25 @@ static WAVEFORMATEX_ *alloc_wfx_blob(const std::vector<uint8_t> &blob)
 }
 
 class SpStreamObj final : public tt::Com<SpStreamObj, ISpStream_> {
+    enum class State { Uninitialized, Open, Closed };
     bool is_file_stream_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    State state_ = State::Uninitialized;
     std::vector<uint8_t> data_;
     size_t pos_ = 0;
     GUID fmt_id_ = SPDFID_WaveFormatEx_;
     std::vector<uint8_t> wfx_blob_ = default_pcm_wfx_blob();
     ComBox<IStream_> base_stream_;
+
+    HRESULT snap_open_stream(ComBox<IStream_> *out_bs)
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == State::Uninitialized) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
+        if (state_ == State::Closed) { pthread_mutex_unlock(&mu_); return SPERR_STREAM_CLOSED_; }
+        if (out_bs) *out_bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
 
     class SpeechFileTearOff final : public ISpeechFileStream_ {
         SpStreamObj *p_;
@@ -14443,19 +14457,22 @@ public:
     {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        pthread_mutex_lock(&mu_);
-        ComBox<IStream_> bs = base_stream_;
-        pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
         if (bs && bs->ptr) return bs->ptr->Read(pv, cb, pcbRead);
         ULONG got = 0;
+        std::vector<uint8_t> tmp;
         pthread_mutex_lock(&mu_);
+        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         if (pos_ < data_.size()) {
             size_t avail = data_.size() - pos_;
             got = (ULONG)std::min(avail, (size_t)cb);
-            if (got > 0) memcpy(pv, data_.data() + pos_, got);
+            if (got > 0) tmp.assign(data_.begin() + (ptrdiff_t)pos_, data_.begin() + (ptrdiff_t)(pos_ + got));
             pos_ += got;
         }
         pthread_mutex_unlock(&mu_);
+        if (got > 0) memcpy(pv, tmp.data(), got);
         if (pcbRead) *pcbRead = got;
         return (got == cb) ? S_OK : S_FALSE;
     }
@@ -14463,18 +14480,21 @@ public:
     {
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        pthread_mutex_lock(&mu_);
-        ComBox<IStream_> bs = base_stream_;
-        pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
         if (bs && bs->ptr) return bs->ptr->Write(pv, cb, pcbWritten);
+        std::vector<uint8_t> tmp;
+        if (cb > 0) tmp.assign((const uint8_t *)pv, (const uint8_t *)pv + cb);
         pthread_mutex_lock(&mu_);
+        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         size_t end_pos = 0;
         if (!tt::checked_add(pos_, (size_t)cb, &end_pos) || end_pos > kMaxStreamBytes) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
         if (end_pos > data_.size()) data_.resize(end_pos, 0);
-        if (cb > 0) memcpy(data_.data() + pos_, pv, cb);
+        if (cb > 0) memcpy(data_.data() + pos_, tmp.data(), cb);
         pos_ = end_pos;
         pthread_mutex_unlock(&mu_);
         if (pcbWritten) *pcbWritten = cb;
@@ -14483,11 +14503,12 @@ public:
     HRESULT WINAPI Seek(LONGLONG move, DWORD origin, ULONGLONG *new_pos) override
     {
         if (new_pos && !tt_mem_writable(new_pos, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
-        pthread_mutex_lock(&mu_);
-        ComBox<IStream_> bs = base_stream_;
-        pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
         if (bs && bs->ptr) return bs->ptr->Seek(move, origin, new_pos);
         pthread_mutex_lock(&mu_);
+        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         int64_t base = 0;
         if (origin == 0) base = 0;
         else if (origin == 1) base = (int64_t)pos_;
@@ -14505,43 +14526,76 @@ public:
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override
     {
-        pthread_mutex_lock(&mu_);
-        ComBox<IStream_> bs = base_stream_;
-        pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
         if (bs && bs->ptr) return bs->ptr->SetSize(sz);
         if (sz > kMaxStreamBytes) return E_OUTOFMEMORY;
-        pthread_mutex_lock(&mu_); data_.resize((size_t)sz, 0); pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
+        data_.resize((size_t)sz, 0);
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI CopyTo(IStream_ *, ULONGLONG, ULONGLONG *r, ULONGLONG *w) override
+    HRESULT WINAPI CopyTo(IStream_ *dst, ULONGLONG cb, ULONGLONG *r, ULONGLONG *w) override
     {
         if (r && !tt_mem_writable(r, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
         if (w && !tt_mem_writable(w, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
+        if (bs && bs->ptr) return bs->ptr->CopyTo(dst, cb, r, w);
         if (r) *r = 0;
         if (w) *w = 0;
         return E_NOTIMPL;
     }
     HRESULT WINAPI Commit(DWORD fl) override
     {
-        pthread_mutex_lock(&mu_);
-        ComBox<IStream_> bs = base_stream_;
-        pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
         if (bs && bs->ptr) return bs->ptr->Commit(fl);
         return S_OK;
     }
-    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
-    HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
-    HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI Revert() override
+    {
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
+        if (bs && bs->ptr) return bs->ptr->Revert();
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI LockRegion(ULONGLONG off, ULONGLONG cb, DWORD lt) override
+    {
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
+        if (bs && bs->ptr) return bs->ptr->LockRegion(off, cb, lt);
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI UnlockRegion(ULONGLONG off, ULONGLONG cb, DWORD lt) override
+    {
+        ComBox<IStream_> bs;
+        HRESULT st = snap_open_stream(&bs);
+        if (st < 0) return st;
+        if (bs && bs->ptr) return bs->ptr->UnlockRegion(off, cb, lt);
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD fl) override
     {
         if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
-        pthread_mutex_lock(&mu_);
-        ComBox<IStream_> bs = base_stream_;
-        pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> bs;
+        HRESULT shr = snap_open_stream(&bs);
+        if (shr < 0) return shr;
         if (bs && bs->ptr) return bs->ptr->Stat(st, fl);
+        ULONGLONG sz = 0;
+        pthread_mutex_lock(&mu_);
+        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
+        sz = data_.size();
+        pthread_mutex_unlock(&mu_);
         memset(st, 0, sizeof(*st));
         st->type = 2; /* STGTY_STREAM */
-        pthread_mutex_lock(&mu_); st->cbSize = data_.size(); pthread_mutex_unlock(&mu_);
+        st->cbSize = sz;
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **pp) override
@@ -14554,36 +14608,59 @@ public:
     {
         if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !wave || !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *)))
             return E_POINTER;
+        *wave = nullptr;
+        GUID fid{};
         std::vector<uint8_t> blob;
         pthread_mutex_lock(&mu_);
-        *fmt = fmt_id_;
+        if (state_ == State::Uninitialized) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
+        if (state_ == State::Closed) { pthread_mutex_unlock(&mu_); return SPERR_STREAM_CLOSED_; }
+        fid = fmt_id_;
         blob = wfx_blob_;
         pthread_mutex_unlock(&mu_);
+        if (blob.empty()) {
+            *fmt = fid;
+            *wave = nullptr;
+            return S_OK;
+        }
         WAVEFORMATEX_ *copy = alloc_wfx_blob(blob);
         if (!copy) { *wave = nullptr; return E_OUTOFMEMORY; }
+        *fmt = fid;
         *wave = copy;
         return S_OK;
     }
     HRESULT WINAPI SetBaseStream(IStream_ *s, const GUID &fmt, const WAVEFORMATEX_ *w) override
     {
-        if (s && !tt_probe_com_iface(s)) return E_INVALIDARG;
         if (!tt_mem_readable(tt_refiid_ptr(fmt), sizeof(GUID))) return E_INVALIDARG;
+        GUID fid{};
+        memcpy(&fid, tt_refiid_ptr(fmt), sizeof(GUID));
+        pthread_mutex_lock(&mu_);
+        if (state_ != State::Uninitialized) { pthread_mutex_unlock(&mu_); return SPERR_ALREADY_INITIALIZED_; }
+        pthread_mutex_unlock(&mu_);
+        if (!s || !tt_probe_com_iface(s)) return E_INVALIDARG;
+        if (fid == SPDFID_WaveFormatEx_ && !w) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
-        if (s) s->AddRef();
-        ComBox<IStream_> nb = adopt_com(s), old;
+        s->AddRef();
+        ComBox<IStream_> nb = adopt_com(s), drop;
         pthread_mutex_lock(&mu_);
-        old = std::move(base_stream_);
+        if (state_ != State::Uninitialized) {
+            drop = std::move(nb);
+            pthread_mutex_unlock(&mu_);
+            return SPERR_ALREADY_INITIALIZED_;
+        }
         base_stream_ = std::move(nb);
-        fmt_id_ = fmt;
-        if (w) wfx_blob_ = std::move(blob);
+        fmt_id_ = fid;
+        wfx_blob_ = std::move(blob);
+        state_ = State::Open;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetBaseStream(IStream_ **s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(IStream_ *))) return E_POINTER;
-        pthread_mutex_lock(&mu_); ComBox<IStream_> b = base_stream_; pthread_mutex_unlock(&mu_);
+        ComBox<IStream_> b;
+        HRESULT st = snap_open_stream(&b);
+        if (st < 0) return st;
         if (b && b->ptr) b->ptr->AddRef();
         *s = b ? b->ptr : nullptr;
         return S_OK;
@@ -14592,19 +14669,34 @@ public:
     {
         std::u16string p; if (!safe_read_wstr(filename, &p, false) || p.empty()) return E_INVALIDARG;
         if (fmt && !tt_mem_readable(fmt, sizeof(GUID))) return E_INVALIDARG;
+        GUID fid = SPDFID_WaveFormatEx_;
+        if (fmt) memcpy(&fid, fmt, sizeof(GUID));
         std::vector<uint8_t> blob;
         if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        if (fmt) fmt_id_ = *fmt;
+        if (state_ == State::Open || (!is_file_stream_ && state_ == State::Closed)) {
+            pthread_mutex_unlock(&mu_);
+            return SPERR_ALREADY_INITIALIZED_;
+        }
+        fmt_id_ = fid;
         if (w) wfx_blob_ = std::move(blob);
+        else if (fid == SPDFID_WaveFormatEx_) wfx_blob_ = default_pcm_wfx_blob();
+        else wfx_blob_.clear();
         data_.clear(); pos_ = 0;
+        state_ = State::Open;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Close() override
     {
         ComBox<IStream_> old;
-        pthread_mutex_lock(&mu_); old = std::move(base_stream_); pos_ = 0; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        if (state_ == State::Uninitialized) { pthread_mutex_unlock(&mu_); return SPERR_UNINITIALIZED_; }
+        if (state_ == State::Closed) { pthread_mutex_unlock(&mu_); return SPERR_STREAM_CLOSED_; }
+        old = std::move(base_stream_);
+        pos_ = 0;
+        state_ = State::Closed;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
 };
@@ -14807,7 +14899,7 @@ public:
     {
         if (r && !tt_mem_writable(r, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
         if (r) *r = 0;
-        return S_OK;
+        return is_in_ ? S_OK : STG_E_ACCESSDENIED_;
     }
     HRESULT WINAPI Write(const void *, ULONG cb, ULONG *w) override
     {
@@ -14851,12 +14943,12 @@ public:
         if (w && !tt_mem_writable(w, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
         if (r) *r = 0;
         if (w) *w = 0;
-        return E_NOTIMPL;
+        return is_in_ ? E_NOTIMPL : STG_E_ACCESSDENIED_;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return E_NOTIMPL; }
-    HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
-    HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
+    HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override { if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_; memset(st, 0, sizeof(*st)); st->type = 2; return S_OK; }
     HRESULT WINAPI Clone(IStream_ **pp) override
     {

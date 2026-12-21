@@ -24,9 +24,12 @@
 #include "istream.h"
 #include "util/file_url.h"
 #include "util/unwind_lock.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include <algorithm>
 #include <deque>
 #include <string>
@@ -710,11 +713,13 @@ public:
 
 class StreamBytes final : public tt::Com<StreamBytes, IMFByteStream_> {
     IStream_ *s_;
+    QWORD pos_ = 0;
 public:
+    std::vector<BYTE> head;
     explicit StreamBytes(IStream_ *s) : s_(s) { s->AddRef(); }
     ~StreamBytes() { s_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
-    HRESULT WINAPI GetCapabilities(DWORD *caps) override { *caps = 1 | 2; return S_OK; }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override { *caps = 1 | 4; return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         STATSTG_ st{};
@@ -727,7 +732,12 @@ public:
     }
     HRESULT WINAPI SetLength(QWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { uint64_t p = 0; HRESULT hr = s_->Seek(0, 1, &p); *pos = p; return hr; }
-    HRESULT WINAPI SetCurrentPosition(QWORD pos) override { return s_->Seek((int64_t)pos, 0, nullptr); }
+    HRESULT WINAPI SetCurrentPosition(QWORD pos) override
+    {
+        HRESULT hr = s_->Seek((int64_t)pos, 0, nullptr);
+        if (hr >= 0) pos_ = pos;
+        return hr;
+    }
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         QWORD p = 0, l = 0;
@@ -739,6 +749,12 @@ public:
     {
         ULONG g = 0;
         HRESULT hr = s_->Read(buf, n, &g);
+        if (hr >= 0 && g > 0 && pos_ < 65536) {
+            size_t end = (size_t)std::min<QWORD>(pos_ + g, 65536);
+            if (head.size() < end) head.resize(end);
+            memcpy(head.data() + pos_, buf, end - (size_t)pos_);
+        }
+        if (hr >= 0) pos_ += g;
         if (got) *got = g;
         return hr < 0 ? hr : S_OK;
     }
@@ -780,7 +796,7 @@ public:
     std::vector<size_t> outputs;     /* output number -> index in streams */
     std::vector<Attr> attrs;         /* file attributes (stream 0) */
     std::vector<Marker> markers;
-    LONGLONG duration = 0, range_start = 0, range_end = -1;
+    LONGLONG duration = 0, asf_duration = 0, range_start = 0, range_end = -1;
     bool seekable = false, async = false;
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
@@ -800,15 +816,61 @@ public:
         streams.clear(); outputs.clear(); attrs.clear(); markers.clear();
         if (mf) mf->Release();
         mf = nullptr;
-        duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
+        duration = asf_duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
+    }
+
+    static LONGLONG parse_asf_duration(const std::vector<BYTE> &buf)
+    {
+        static const GUID kAsfHeader    = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
+        static const GUID kAsfFileProps = { 0x8cabdca1, 0xa947, 0x11cf, { 0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
+        if (buf.size() < 30) return 0;
+        GUID top{};
+        memcpy(&top, buf.data(), 16);
+        if (!(top == kAsfHeader)) return 0;
+        uint64_t hdr_sz = 0;
+        memcpy(&hdr_sz, buf.data() + 16, 8);
+        if (hdr_sz < 30) return 0;
+        size_t hdr_end = hdr_sz < buf.size() ? (size_t)hdr_sz : buf.size();
+        for (size_t pos = 30; pos + 24 <= hdr_end; ) {
+            GUID g{};
+            uint64_t osz = 0;
+            memcpy(&g, buf.data() + pos, 16);
+            memcpy(&osz, buf.data() + pos + 16, 8);
+            if (osz < 24 || osz > hdr_end - pos) break;
+            if (g == kAsfFileProps && osz >= 104) {
+                uint64_t play_dur = 0, preroll_ms = 0;
+                memcpy(&play_dur, buf.data() + pos + 64, 8);
+                memcpy(&preroll_ms, buf.data() + pos + 80, 8);
+                uint64_t pre_100ns = preroll_ms <= UINT64_MAX / 10000 ? preroll_ms * 10000 : UINT64_MAX;
+                if (play_dur > pre_100ns && play_dur - pre_100ns <= (uint64_t)INT64_MAX)
+                    return (LONGLONG)(play_dur - pre_100ns);
+                return 0;
+            }
+            pos += (size_t)osz;
+        }
+        return 0;
     }
 
     /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs */
     HRESULT open(const char *path, IStream_ *stm, bool decode)
     {
-        IMFByteStream_ *bs = stm ? new StreamBytes(stm) : nullptr;
-        HRESULT hr = tt_mf_create_reader(path, bs, &mf);
-        if (bs) bs->Release();
+        asf_duration = 0;
+        if (path && *path) {
+            int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                std::vector<BYTE> buf(65536);
+                ssize_t r;
+                do { r = ::read(fd, buf.data(), buf.size()); } while (r < 0 && errno == EINTR);
+                ::close(fd);
+                if (r > 0) { buf.resize((size_t)r); asf_duration = parse_asf_duration(buf); }
+            }
+        }
+        StreamBytes *sb = stm ? new StreamBytes(stm) : nullptr;
+        HRESULT hr = tt_mf_create_reader(path, sb, &mf);
+        if (sb) {
+            if (hr >= 0 && !asf_duration && !sb->head.empty()) asf_duration = parse_asf_duration(sb->head);
+            sb->Release();
+        }
         if (hr < 0) { mf = nullptr; return hr == (HRESULT)0x80070002 ? hr : NS_E_UNRECOGNIZED_STREAM_TYPE; }
         if (!scan()) { close(); return NS_E_UNRECOGNIZED_STREAM_TYPE; }
         /* outputs: audio streams first, then video (Windows' numbering) */
@@ -1045,6 +1107,9 @@ public:
             UINT key = 0;
             smp->GetUINT32(MFSampleExtension_CleanPoint, &key);
             if (range_end >= 0 && ts >= range_end) { x.eos = true; smp->Release(); return NS_E_NO_MORE_SAMPLES; }
+            if (!x.compressed && !x.video && asf_duration > 0 && dur > 0 && ts + (dur / 10000) * 10000 > asf_duration) {
+                x.eos = true; smp->Release(); return NS_E_NO_MORE_SAMPLES;
+            }
             bool drop = false;
             if (!x.compressed && ts + std::max<LONGLONG>(dur, 1) <= range_start) drop = true;
             if (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !key) drop = true;
@@ -1260,7 +1325,7 @@ private:
         if (!ok) for (size_t i = 0; i < streams.size(); i++) streams[i].number = (WORD)(i + 1);
         std::stable_sort(streams.begin(), streams.end(), [](const WmStream &a, const WmStream &b) { return a.number < b.number; });
 
-        duration = fc->duration != AV_NOPTS_VALUE ? fc->duration * 10 : 0;
+        duration = asf_duration > 0 ? asf_duration : (fc->duration != AV_NOPTS_VALUE ? fc->duration * 10 : 0);
         seekable = fc->pb && (fc->pb->seekable & AVIO_SEEKABLE_NORMAL) && duration > 0;
         bool audio = false, video = false;
         for (auto &s : streams) (s.video ? video : audio) = true;

@@ -1369,6 +1369,31 @@ public:
         if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         if (url) url_ = url;
         if (bs) { bytes_ = bs; bs->AddRef(); }
+        /* Probe up to 64 KiB at offset 0 BEFORE tt_av_open so byte-stream reads stay 0x40000-aligned and AvIo position stays in sync. */
+        std::vector<uint8_t> hdr_buf;
+        {
+            constexpr size_t kMaxProbe = 65536;
+            if (url && url[0]) {
+                int fd = ::open(url, O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    hdr_buf.resize(kMaxProbe);
+                    ssize_t r;
+                    do { r = ::read(fd, hdr_buf.data(), kMaxProbe); } while (r < 0 && errno == EINTR);
+                    ::close(fd);
+                    hdr_buf.resize(r > 0 ? (size_t)r : 0);
+                }
+            } else if (bs) {
+                DWORD bscaps = 0;
+                bool cap_seek = bs->GetCapabilities(&bscaps) < 0 || (bscaps & 4 /* MFBYTESTREAM_IS_SEEKABLE */) != 0;
+                QWORD blen = 0;
+                if (cap_seek && bs->GetLength(&blen) >= 0 && blen > 0 && blen <= 4u * 1024u * 1024u && bs->SetCurrentPosition(0) >= 0) {
+                    ULONG want = (ULONG)(blen < kMaxProbe ? blen : kMaxProbe), got = 0;
+                    hdr_buf.resize(want);
+                    if (bs->Read(hdr_buf.data(), want, &got) >= 0 && got <= want) hdr_buf.resize(got);
+                    else hdr_buf.clear();
+                }
+            }
+        }
         HRESULT hr = tt_av_open(url, bs, &fmt_, &io_);
         if (hr < 0) return hr;
         std::vector<IMFStreamDescriptor_ *> sds;
@@ -1382,6 +1407,114 @@ public:
             if (st->id <= 0) ids_ok = false;
             ids.push_back((unsigned)st->id);
         }
+        const char *fmt_name = (fmt_->iformat && fmt_->iformat->name) ? fmt_->iformat->name : "";
+        bool is_asf = strstr(fmt_name, "asf") != nullptr;
+        bool is_mp4 = strstr(fmt_name, "mp4") != nullptr || strstr(fmt_name, "mov") != nullptr;
+        /* Parse ASF Language List Object & Extended Stream Properties language indices. */
+        std::vector<std::u16string> asf_langs;
+        std::vector<std::pair<DWORD, WORD>> asf_stream_lang_idx;
+        if (is_asf && hdr_buf.size() >= 30) {
+            static const GUID kAsfHdr    = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
+            static const GUID kAsfHdrExt = { 0x5fbf03b5, 0xa92e, 0x11cf, { 0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
+            static const GUID kAsfLang   = { 0x7c4346a9, 0xefe0, 0x4bfc, { 0xb2, 0x29, 0x39, 0x3e, 0xde, 0x41, 0x5c, 0x85 } };
+            static const GUID kAsfExtSp  = { 0x14e6a5cb, 0xc672, 0x4332, { 0x83, 0x99, 0xa9, 0x69, 0x52, 0x06, 0x5b, 0x5a } };
+            GUID top{}; memcpy(&top, hdr_buf.data(), 16);
+            uint64_t hsz = 0; memcpy(&hsz, hdr_buf.data() + 16, 8);
+            if (top == kAsfHdr && hsz >= 30) {
+                size_t hend = hsz < hdr_buf.size() ? (size_t)hsz : hdr_buf.size();
+                auto scan_asf_sub = [&](size_t start, size_t end) {
+                    for (size_t p = start; p + 24 <= end; ) {
+                        GUID g{}; uint64_t osz = 0;
+                        memcpy(&g, hdr_buf.data() + p, 16);
+                        memcpy(&osz, hdr_buf.data() + p + 16, 8);
+                        if (osz < 24 || osz > end - p) break;
+                        if (g == kAsfLang && osz >= 26) {
+                            WORD cnt = 0; memcpy(&cnt, hdr_buf.data() + p + 24, 2);
+                            size_t q = p + 26;
+                            for (WORD k = 0; k < cnt && q < p + (size_t)osz; ++k) {
+                                uint8_t bl = hdr_buf[q++];
+                                if (bl > p + (size_t)osz - q) break;
+                                std::u16string s16;
+                                for (size_t j = 0; j + 1 < bl; j += 2) {
+                                    uint16_t ch = (uint16_t)(hdr_buf[q + j] | (hdr_buf[q + j + 1] << 8));
+                                    if (!ch) break;
+                                    s16.push_back((char16_t)ch);
+                                }
+                                asf_langs.push_back(std::move(s16));
+                                q += bl;
+                            }
+                        } else if (g == kAsfExtSp && osz >= 76) {
+                            WORD sn = 0, li = 0;
+                            memcpy(&sn, hdr_buf.data() + p + 72, 2);
+                            memcpy(&li, hdr_buf.data() + p + 74, 2);
+                            asf_stream_lang_idx.push_back({ (DWORD)sn, li });
+                        }
+                        p += (size_t)osz;
+                    }
+                };
+                for (size_t p = 30; p + 24 <= hend; ) {
+                    GUID g{}; uint64_t osz = 0;
+                    memcpy(&g, hdr_buf.data() + p, 16);
+                    memcpy(&osz, hdr_buf.data() + p + 16, 8);
+                    if (osz < 24 || osz > hend - p) break;
+                    if (g == kAsfHdrExt && osz >= 46) {
+                        uint32_t extsz = 0; memcpy(&extsz, hdr_buf.data() + p + 42, 4);
+                        size_t eend = (extsz <= osz - 46) ? (p + 46 + extsz) : (p + (size_t)osz);
+                        scan_asf_sub(p + 46, eend);
+                    }
+                    p += (size_t)osz;
+                }
+            }
+        }
+        /* Parse MP4 moov/trak/{tkhd, udta/name} for stream names (MF_SD_STREAM_NAME). */
+        std::vector<std::pair<DWORD, std::string>> mp4_track_names;
+        if (is_mp4 && hdr_buf.size() >= 16) {
+            auto be32 = [&](size_t o) -> uint32_t {
+                return ((uint32_t)hdr_buf[o] << 24) | ((uint32_t)hdr_buf[o + 1] << 16) |
+                       ((uint32_t)hdr_buf[o + 2] << 8) | (uint32_t)hdr_buf[o + 3];
+            };
+            for (size_t p = 0; p + 8 <= hdr_buf.size(); ) {
+                uint32_t bsz = be32(p);
+                if (bsz < 8 || bsz > hdr_buf.size() - p) break;
+                if (!memcmp(hdr_buf.data() + p + 4, "moov", 4)) {
+                    size_t mend = p + bsz;
+                    for (size_t tp = p + 8; tp + 8 <= mend; ) {
+                        uint32_t tsz = be32(tp);
+                        if (tsz < 8 || tsz > mend - tp) break;
+                        if (!memcmp(hdr_buf.data() + tp + 4, "trak", 4)) {
+                            size_t tend = tp + tsz;
+                            DWORD tid = 0;
+                            std::string tname;
+                            for (size_t cp = tp + 8; cp + 8 <= tend; ) {
+                                uint32_t csz = be32(cp);
+                                if (csz < 8 || csz > tend - cp) break;
+                                if (!memcmp(hdr_buf.data() + cp + 4, "tkhd", 4) && csz >= 24) {
+                                    uint8_t ver = hdr_buf[cp + 8];
+                                    if (ver == 0 && csz >= 24) tid = be32(cp + 20);
+                                    else if (ver == 1 && csz >= 32) tid = be32(cp + 28);
+                                } else if (!memcmp(hdr_buf.data() + cp + 4, "udta", 4)) {
+                                    size_t uend = cp + csz;
+                                    for (size_t up = cp + 8; up + 8 <= uend; ) {
+                                        uint32_t usz = be32(up);
+                                        if (usz < 8 || usz > uend - up) break;
+                                        if (!memcmp(hdr_buf.data() + up + 4, "name", 4) && usz > 8) {
+                                            size_t nlen = usz - 8;
+                                            while (nlen > 0 && hdr_buf[up + 8 + nlen - 1] == 0) nlen--;
+                                            if (nlen > 0) tname.assign((const char *)hdr_buf.data() + up + 8, nlen);
+                                        }
+                                        up += usz;
+                                    }
+                                }
+                                cp += csz;
+                            }
+                            if (tid && !tname.empty()) mp4_track_names.push_back({ tid, std::move(tname) });
+                        }
+                        tp += tsz;
+                    }
+                }
+                p += bsz;
+            }
+        }
         for (unsigned i = 0, n = 0; i < fmt_->nb_streams; i++) {
             AVStream *st = fmt_->streams[i];
             AVCodecParameters *cp = st->codecpar;
@@ -1394,28 +1527,61 @@ public:
             IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
             DWORD id = ids_ok ? (DWORD)st->id : n;   /* MP4 track IDs, like Windows' MPEG-4 source */
             tt_mf_create_stream_descriptor(id, 1, &t, &s->sd);
+            bool lang_set = false;
+            if (is_asf && !asf_langs.empty()) {
+                WORD lidx = 0;
+                for (const auto &kv : asf_stream_lang_idx) if (kv.first == id) { lidx = kv.second; break; }
+                if (lidx < asf_langs.size() && !asf_langs[lidx].empty()) {
+                    s->sd->SetString(MF_SD_LANGUAGE, (const WCHAR *)asf_langs[lidx].c_str());
+                    lang_set = true;
+                }
+            }
             if (st->metadata) {
-                if (AVDictionaryEntry *le = av.av_dict_get(st->metadata, "language", nullptr, 0)) {
-                    if (le->value && le->value[0] && strcasecmp(le->value, "und") != 0) {
-                        /* Windows MP4/MF sources report ISO 639-1 2-letter BCP-47 tags where defined. */
-                        static const struct { const char *iso2; const char *iso1; } kLang[] = {
-                            { "eng", "en" }, { "fre", "fr" }, { "fra", "fr" }, { "ger", "de" }, { "deu", "de" },
-                            { "spa", "es" }, { "ita", "it" }, { "jpn", "ja" }, { "kor", "ko" }, { "zho", "zh" },
-                            { "chi", "zh" }, { "rus", "ru" }, { "por", "pt" }, { "nld", "nl" }, { "dut", "nl" },
-                            { "pol", "pl" }, { "swe", "sv" }, { "nor", "no" }, { "dan", "da" }, { "fin", "fi" },
-                            { "ces", "cs" }, { "cze", "cs" }, { "tur", "tr" }, { "ara", "ar" }, { "hin", "hi" },
-                            { "heb", "he" }, { "tha", "th" }, { "vie", "vi" }, { "ukr", "uk" }, { "ell", "el" },
-                            { "gre", "el" }, { "hun", "hu" }, { "ron", "ro" }, { "rum", "ro" }, { "ind", "id" },
-                        };
-                        const char *tag = le->value;
-                        for (const auto &k : kLang) if (!strcasecmp(tag, k.iso2)) { tag = k.iso1; break; }
-                        if (WCHAR *w = tt_u2w(tag, -1)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
+                if (!lang_set) {
+                    if (AVDictionaryEntry *le = av.av_dict_get(st->metadata, "language", nullptr, 0)) {
+                        if (le->value && le->value[0]) {
+                            if (is_asf) {
+                                if (WCHAR *w = tt_u2w(le->value, -1)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
+                            } else if (strcasecmp(le->value, "und") != 0) {
+                                /* Windows MP4/MF sources report ISO 639-1 2-letter BCP-47 tags where defined;
+                                 * 3-letter codes without an ISO 639-1 mapping (e.g. "ang") are omitted. */
+                                static const struct { const char *iso2; const char *iso1; } kLang[] = {
+                                    { "eng", "en" }, { "fre", "fr" }, { "fra", "fr" }, { "ger", "de" }, { "deu", "de" },
+                                    { "spa", "es" }, { "ita", "it" }, { "jpn", "ja" }, { "kor", "ko" }, { "zho", "zh" },
+                                    { "chi", "zh" }, { "rus", "ru" }, { "por", "pt" }, { "nld", "nl" }, { "dut", "nl" },
+                                    { "pol", "pl" }, { "swe", "sv" }, { "nor", "no" }, { "dan", "da" }, { "fin", "fi" },
+                                    { "ces", "cs" }, { "cze", "cs" }, { "tur", "tr" }, { "ara", "ar" }, { "hin", "hi" },
+                                    { "heb", "he" }, { "tha", "th" }, { "vie", "vi" }, { "ukr", "uk" }, { "ell", "el" },
+                                    { "gre", "el" }, { "hun", "hu" }, { "ron", "ro" }, { "rum", "ro" }, { "ind", "id" },
+                                };
+                                const char *tag = nullptr;
+                                for (const auto &k : kLang) if (!strcasecmp(le->value, k.iso2)) { tag = k.iso1; break; }
+                                if (!tag && strlen(le->value) == 2) tag = le->value;
+                                if (!tag && !is_mp4) tag = le->value;
+                                if (tag) {
+                                    if (WCHAR *w = tt_u2w(tag, -1)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
+                                }
+                            }
+                        }
                     }
                 }
-                AVDictionaryEntry *ne = av.av_dict_get(st->metadata, "title", nullptr, 0);
-                if (!ne || !ne->value || !ne->value[0]) ne = av.av_dict_get(st->metadata, "handler_name", nullptr, 0);
-                if (ne && ne->value && ne->value[0]) {
-                    if (WCHAR *w = tt_u2w(ne->value, -1)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
+                bool name_set = false;
+                if (is_mp4) {
+                    for (const auto &kv : mp4_track_names) {
+                        if (kv.first == id) {
+                            if (WCHAR *w = tt_u2w(kv.second.c_str(), -1)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
+                            name_set = true;
+                            break;
+                        }
+                    }
+                }
+                if (!name_set) {
+                    AVDictionaryEntry *ne = av.av_dict_get(st->metadata, "title", nullptr, 0);
+                    if (!is_mp4 && (!ne || !ne->value || !ne->value[0]))
+                        ne = av.av_dict_get(st->metadata, "handler_name", nullptr, 0);
+                    if (ne && ne->value && ne->value[0]) {
+                        if (WCHAR *w = tt_u2w(ne->value, -1)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
+                    }
                 }
             }
             IMFMediaTypeHandler_ *h;
@@ -1576,7 +1742,12 @@ public:
                 SourceStream *s = by_id(id);
                 if (s && sel) s->active = true;
             }
-            for (auto *s : streams_) {
+            for (size_t si = 0; si < streams_.size(); ++si) {
+                SourceStream *s = streams_[si];
+                if (pd_) {
+                    if (s->active) pd_->SelectStream((DWORD)si);
+                    else pd_->DeselectStream((DWORD)si);
+                }
                 if (!s->active) { s->clear(); continue; }
                 if (was == STOPPED) s->eos = false;
                 event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
@@ -1613,15 +1784,26 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        state_ = SHUTDOWN;
-        queue_->Shutdown();
-        for (auto *s : streams_) {
-            s->clear();
-            s->shutdown();
-            s->detach_source();
+        AVFormatContext *drop_fmt = nullptr;
+        AVIOContext *drop_io = nullptr;
+        IMFByteStream_ *drop_bs = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            state_ = SHUTDOWN;
+            queue_->Shutdown();
+            for (auto *s : streams_) {
+                s->clear();
+                s->shutdown();
+                s->detach_source();
+                s->st = nullptr;
+            }
+            drop_fmt = fmt_; fmt_ = nullptr;
+            drop_io = io_; io_ = nullptr;
+            drop_bs = bytes_; bytes_ = nullptr;
         }
+        tt_av_close(&drop_fmt, &drop_io);
+        if (drop_bs) drop_bs->Release();
         return S_OK;
     }
 
@@ -1633,6 +1815,7 @@ public:
     }
     void demux()
     {
+        if (!fmt_) { demux_eof_ = true; return; }
         AVPacket *p = av.av_packet_alloc();
         if (!p || av.av_read_frame(fmt_, p) < 0) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM ends it too */
         for (auto *s : streams_)

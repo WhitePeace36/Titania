@@ -2281,7 +2281,7 @@ static void test_mfplay(void)
             CHECK(ha == TRUE && sa == TRUE);
             CHECKHR(IMFPMediaItem_HasVideo(item, &hv, &sv), S_OK);
             CHECK(hv == FALSE && sv == FALSE);
-            CHECKHR(IMFPMediaItem_IsProtected(item, &prot), S_OK);
+            CHECKHR(IMFPMediaItem_IsProtected(item, &prot), S_FALSE);
             CHECK(prot == FALSE);
 
             PROPVARIANT pv;
@@ -2403,7 +2403,7 @@ static void test_mfplay(void)
 
             CHECKHR(IMFPMediaPlayer_GetSupportedRates(p, TRUE, &slow, &fast), S_OK);
             CHECK(fast >= 1.0f);
-            CHECKHR(IMFPMediaPlayer_SetRate(p, 0.0f), MF_E_UNSUPPORTED_RATE);
+            CHECKHR(IMFPMediaPlayer_SetRate(p, 0.0f), MF_E_OUT_OF_RANGE);
             ev_from = cb1.n;
             CHECKHR(IMFPMediaPlayer_SetRate(p, 1.5f), S_OK);
             int ri = mfp_cb_wait(&cb1, MFP_EVENT_TYPE_RATE_SET, ev_from, 5000);
