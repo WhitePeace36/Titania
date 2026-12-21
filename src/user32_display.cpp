@@ -661,6 +661,7 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         tt_display_mon dm;
         tt_display_monitor((int)i, &dm);
         if (dm.otech == 6 || dm.otech == 11 || dm.otech == (int)0x80000000) internal = true;
+        { disp_shm_guard g; disp_sync_mon_locked((int)i); }
         RECT r = monitor_rect((int)i);
         DC_PATH *p = &pi[i];
         memset(p, 0, sizeof *p);
@@ -670,7 +671,6 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         p->tgt.adapterId = dc_luid; p->tgt.id = i;
         p->tgt.modeInfoIdx = virt ? (((2 * i + 1) << 16) | (2 * n + i)) : (2 * i + 1);
         p->tgt.outputTechnology = (UINT)dm.otech;
-        { disp_shm_guard g; disp_sync_mon_locked((int)i); }
         p->tgt.rotation = (i < 16 ? __atomic_load_n(&mon_orient[i], __ATOMIC_RELAXED) : 0u) + 1u;
         p->tgt.scaling = 1;   /* identity */
         p->tgt.refreshRate = { m->refresh_mhz ? (UINT)m->refresh_mhz : 60000, 1000 };

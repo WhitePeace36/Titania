@@ -15,6 +15,7 @@
 #include "util/k32_alloc.h"
 #include "nls.h"
 #include "user.h"
+#include "xwindow.h"
 #include <pthread.h>
 #include <unistd.h>
 #include <wctype.h>
@@ -371,15 +372,19 @@ static void hsz_release_internal_ref_locked(HANDLE h)
     }
 }
 
-    /* Intern without incrementing per-instance refcount (caller owns an internal ref). */
-static HANDLE hsz_intern_internal_locked(const std::u16string &text)
+static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text, bool internal = false)
 {
     std::u16string low = to_lower_u16(text);
     auto it = strings_by_lower.find(low);
     if (it != strings_by_lower.end()) {
         auto sit = strings_by_handle.find(it->second);
         if (sit != strings_by_handle.end()) {
-            if (sit->second->internal_refs < UINT32_MAX) sit->second->internal_refs++;
+            if (internal) {
+                if (sit->second->internal_refs < UINT32_MAX) sit->second->internal_refs++;
+            } else {
+                uint32_t &rc = sit->second->inst_refs[inst_id];
+                if (rc < UINT32_MAX) rc++;
+            }
             return sit->second->handle;
         }
         strings_by_lower.erase(it);
@@ -401,44 +406,8 @@ static HANDLE hsz_intern_internal_locked(const std::u16string &text)
         if (auto aa = (aa_t)tt_builtin_lookup("kernel32", "AddAtomW"))
             entry->local_atom = aa(reinterpret_cast<const WCHAR *>(text.c_str()));
     }
-    entry->internal_refs = 1;
-    HANDLE res = entry->handle;
-    strings_by_lower[low] = hval;
-    strings_by_handle[hval] = std::move(entry);
-    return res;
-}
-
-static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text)
-{
-    std::u16string low = to_lower_u16(text);
-    auto it = strings_by_lower.find(low);
-    if (it != strings_by_lower.end()) {
-        auto sit = strings_by_handle.find(it->second);
-        if (sit != strings_by_handle.end()) {
-            uint32_t &rc = sit->second->inst_refs[inst_id];
-            if (rc < UINT32_MAX) rc++;
-            return sit->second->handle;
-        }
-        strings_by_lower.erase(it);
-    }
-    uintptr_t hval = 0;
-    for (uint32_t tries = 0; tries < 0x100000u; tries++) {
-        uint32_t seq = next_hsz_id++;
-        if ((seq & 0xFFFFFu) == 0) seq = next_hsz_id++;
-        uintptr_t cand = make_tag_handle(0x535u, seq);
-        if (strings_by_handle.find(cand) == strings_by_handle.end()) { hval = cand; break; }
-    }
-    if (!hval) return nullptr;
-    auto entry = std::make_unique<DdeString>();
-    entry->handle = (HANDLE)hval;
-    entry->text = text;
-    entry->lower = low;
-    {
-        typedef WORD (WINAPI *aa_t)(const WCHAR *);
-        if (auto aa = (aa_t)tt_builtin_lookup("kernel32", "AddAtomW"))
-            entry->local_atom = aa(reinterpret_cast<const WCHAR *>(text.c_str()));
-    }
-    entry->inst_refs[inst_id] = 1;
+    if (internal) entry->internal_refs = 1;
+    else entry->inst_refs[inst_id] = 1;
     HANDLE res = entry->handle;
     strings_by_lower[low] = hval;
     strings_by_handle[hval] = std::move(entry);
@@ -938,12 +907,12 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                 cb = in->cb;
                 af_cmd = in->af_cmd;
                 unicode = in->unicode;
-                hszSvc = svc_str.empty() ? in->services[0] : hsz_intern_internal_locked(svc_str);
+                hszSvc = svc_str.empty() ? in->services[0] : hsz_intern_locked(0, svc_str, true);
                 if (svc_str.empty() && hszSvc) {
                     hsz_add_internal_ref_locked(hszSvc);
                     if (DdeString *ds = find_hsz_locked(hszSvc)) svc_str = ds->text;
                 }
-                hszTop = top_str.empty() ? nullptr : hsz_intern_internal_locked(top_str);
+                hszTop = top_str.empty() ? nullptr : hsz_intern_locked(0, top_str, true);
             }
         }
         pthread_mutex_unlock(&dde_lock);
@@ -1014,7 +983,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                     hConv = kv.second->handle;
                     hszTop = kv.second->hsz_topic;
                     hsz_add_internal_ref_locked(hszTop);
-                    hszItem = item_str.empty() ? nullptr : hsz_intern_internal_locked(item_str);
+                    hszItem = item_str.empty() ? nullptr : hsz_intern_locked(0, item_str, true);
                     cb = in->cb;
                     break;
                 }
@@ -1047,7 +1016,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                         memcpy(p + 2, &fmt, 2);
                         if (!dbytes.empty()) memcpy(p + 4, dbytes.data(), dbytes.size());
                         tt_GlobalUnlock(hg);
-                        bool foreign_cli = !tt_window_get(cli);
+                        bool foreign_cli = cli && tt_xwin_owner(cli, nullptr) != 0;
                         LPARAM data_lp = pack(0x03E5 /* WM_DDE_DATA */, (UINT_PTR)hg, aItem);
                         if (pm(cli, 0x03E5, (WPARAM)h, data_lp)) {
                             sent_data = true;
@@ -1063,7 +1032,10 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
         if (!sent_data && pack && pm) {
             LPARAM ack_lp = pack(0x03E4 /* WM_DDE_ACK */, 0 /* DDE_FNOTPROCESSED */, aItem);
-            pm(cli, 0x03E4, (WPARAM)h, ack_lp);
+            if (!pm(cli, 0x03E4, (WPARAM)h, ack_lp)) {
+                if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))tt_builtin_lookup("user32", "FreeDDElParam"))
+                    flp(0x03E4, ack_lp);
+            }
         }
         pthread_mutex_lock(&dde_lock);
         if (hszTop) hsz_release_internal_ref_locked(hszTop);
@@ -1082,16 +1054,17 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         if (unpack) unpack(0x03E7, lp, &lo, &hi);
         HANDLE hPoke = (HANDLE)lo;
         WORD aItem = (WORD)hi;
-        bool foreign_cli = !tt_window_get(cli);
+        bool foreign_cli = cli && tt_xwin_owner(cli, nullptr) != 0;
         if (!cli) {
             if (free_lp) free_lp(0x03E7, lp);
-            if (foreign_cli && hPoke) tt_GlobalFree(hPoke);
             return 0;
         }
         if (!hPoke) {
             if (reuse && pm) {
                 LPARAM ack_lp = reuse(lp, 0x03E7, 0x03E4, 0, aItem);
-                pm(cli, 0x03E4, (WPARAM)h, ack_lp);
+                if (!pm(cli, 0x03E4, (WPARAM)h, ack_lp) && free_lp) free_lp(0x03E4, ack_lp);
+            } else if (free_lp) {
+                free_lp(0x03E7, lp);
             }
             return 0;
         }
@@ -1126,7 +1099,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                         hConv = kv.second->handle;
                         hszTop = kv.second->hsz_topic;
                         hsz_add_internal_ref_locked(hszTop);
-                        hszItem = item_str.empty() ? nullptr : hsz_intern_internal_locked(item_str);
+                        hszItem = item_str.empty() ? nullptr : hsz_intern_locked(0, item_str, true);
                         cb = in->cb;
                         hData = data_alloc_locked(inst_id, bytes.empty() ? nullptr : bytes.data(), bytes.size(), 0, wFmt, false);
                         break;
@@ -1145,7 +1118,9 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         if (foreign_cli || ((status & DDE_FACK_) && (pflags & 0x2000 /* fRelease */))) tt_GlobalFree(hPoke);
         if (reuse && pm) {
             LPARAM ack_lp = reuse(lp, 0x03E7, 0x03E4, status, aItem);
-            pm(cli, 0x03E4, (WPARAM)h, ack_lp);
+            if (!pm(cli, 0x03E4, (WPARAM)h, ack_lp) && free_lp) free_lp(0x03E4, ack_lp);
+        } else if (free_lp) {
+            free_lp(0x03E7, lp);
         }
         pthread_mutex_lock(&dde_lock);
         if (hData) data_handles.erase((uintptr_t)hData);
@@ -1163,7 +1138,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         UINT_PTR lo = 0, hi = 0;
         if (lp && unpack) unpack(0x03E8, lp, &lo, &hi);
         HANDLE hMem = (HANDLE)hi;
-        bool foreign_cli = !tt_window_get(cli);
+        bool foreign_cli = cli && tt_xwin_owner(cli, nullptr) != 0;
         if (!cli || !hMem) {
             if (foreign_cli && hMem) tt_GlobalFree(hMem);
             return 0;
@@ -1221,7 +1196,10 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
         if (reuse && pm) {
             LPARAM ack_lp = reuse(lp, 0x03E8, 0x03E4, status, (UINT_PTR)hMem);
-            pm(cli, 0x03E4, (WPARAM)h, ack_lp);
+            if (!pm(cli, 0x03E4, (WPARAM)h, ack_lp)) {
+                if (auto flp = (BOOL (WINAPI *)(UINT, LPARAM))tt_builtin_lookup("user32", "FreeDDElParam"))
+                    flp(0x03E4, ack_lp);
+            }
         }
         if (foreign_cli && hMem) tt_GlobalFree(hMem);
         pthread_mutex_lock(&dde_lock);
@@ -1252,7 +1230,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         pthread_mutex_unlock(&dde_lock);
         if (cb && hConv && !(af_cmd & CBF_SKIP_DISCONNECTS_))
             cb(XTYP_DISCONNECT_, 0, hConv, nullptr, nullptr, nullptr, 0, 0);
-        if (pm && cli) pm(cli, 0x03E1, (WPARAM)h, 0);
+        if (hConv && pm && cli) pm(cli, 0x03E1, (WPARAM)h, 0);
         return 0;
     }
     return dwp ? dwp(h, m, wp, lp) : 0;
@@ -2224,7 +2202,7 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
         snprintf(suf, sizeof suf, "(0x%0*llx)", (int)(2 * sizeof(ULONG_PTR)), (unsigned long long)(uintptr_t)srv_hwnd);
         std::u16string inst_name = ds->text;
         for (const char *p = suf; *p; p++) inst_name.push_back((char16_t)(unsigned char)*p);
-        HANDLE h = hsz_intern_internal_locked(inst_name);
+        HANDLE h = hsz_intern_locked(0, inst_name, true);
         return h ? h : svc;
     };
 
@@ -2236,6 +2214,11 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
     }
 
     if (afCmd & DNS_REGISTER_) {
+        if (!hsz1 || !find_hsz_locked(hsz1)) {
+            in->last_error = DMLERR_INVALIDPARAMETER_;
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
         if (!inst_has_service_locked(in, hsz1)) {
             hsz_add_internal_ref_locked(hsz1);
             in->services.push_back(hsz1);

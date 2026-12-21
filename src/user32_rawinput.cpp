@@ -162,28 +162,31 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
         /* Win11: enabling RIDEV_NOLEGACY for mouse discards pending coalescible WM_MOUSEMOVE. */
         tt_window *tw = mm_target ? tt_window_get(mm_target) : nullptr;
         tt_thread *th = (tw && tw->thread) ? tw->thread : tt_current();
-        struct tt_msgq *q = th ? __atomic_load_n(&th->msgq, __ATOMIC_ACQUIRE) : nullptr;
-        if (q && q != &dead_queue) {
-            msgq_lock(q);
-            int idx = q->coalesce_mm_idx;
-            if (idx >= 0 && q->head != q->tail && q->ring[idx].message == WM_MOUSEMOVE) {
-                int w = q->head;
-                bool has_mm = false;
-                for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
-                    if (r == idx) continue;
-                    if (q->qs[r] & QS_MOUSEMOVE_) has_mm = true;
-                    if (w != r) {
-                        q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
-                        q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
-                        q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
+        if (th && __atomic_load_n(&th->msgq, __ATOMIC_ACQUIRE)) {
+            queue_ref ref(th);
+            struct tt_msgq *q = ref.q;
+            if (q && q != &dead_queue) {
+                msgq_lock(q);
+                int idx = q->coalesce_mm_idx;
+                if (idx >= 0 && idx < QMAX && q->head != q->tail && q->ring[idx].message == WM_MOUSEMOVE) {
+                    int w = q->head;
+                    bool has_mm = false;
+                    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+                        if (r == idx) continue;
+                        if (q->qs[r] & QS_MOUSEMOVE_) has_mm = true;
+                        if (w != r) {
+                            q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
+                            q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
+                            q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
+                        }
+                        w = (w + 1) % QMAX;
                     }
-                    w = (w + 1) % QMAX;
+                    q->coalesce_mm_idx = -1;
+                    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+                    if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
                 }
-                q->coalesce_mm_idx = -1;
-                __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
-                if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
+                msgq_unlock(q);
             }
-            msgq_unlock(q);
         }
     }
     if (joy_notify) raw_joy_listen();

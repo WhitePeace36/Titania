@@ -73,6 +73,36 @@ static void test_display_orientation(void)
         free(mi);
     }
 
+    /* Set DMDO_90 with swapped dimensions: QueryDisplayConfig must sync mode BEFORE monitor_rect (Finding 5) */
+    dm = orig;
+    dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+    dm.dmDisplayOrientation = DMDO_90;
+    dm.dmPelsWidth = orig.dmPelsHeight;
+    dm.dmPelsHeight = orig.dmPelsWidth;
+    res = ChangeDisplaySettingsExW(NULL, &dm, NULL, 0, NULL);
+    CHECK(res == DISP_CHANGE_SUCCESSFUL, "DMDO_90 change returned %ld", (long)res);
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np > 0 && nm > 0) {
+        pi = (DISPLAYCONFIG_PATH_INFO *)calloc(np, sizeof(*pi));
+        mi = (DISPLAYCONFIG_MODE_INFO *)calloc(nm, sizeof(*mi));
+        CHECK(pi && mi, "alloc dc 90");
+        if (pi && mi) {
+            UINT32 si;
+            CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, pi, &nm, mi, NULL) == ERROR_SUCCESS, "QDC 90 failed");
+            CHECK(pi[0].targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE90,
+                  "QDC 90 rotation=%u expected 2", (unsigned)pi[0].targetInfo.rotation);
+            si = pi[0].sourceInfo.modeInfoIdx;
+            CHECK(si < nm && mi[si].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, "QDC 90 bad source idx %u", (unsigned)si);
+            if (si < nm) {
+                CHECK(mi[si].sourceMode.width == orig.dmPelsHeight && mi[si].sourceMode.height == orig.dmPelsWidth,
+                      "QDC 90 sourceMode %ux%u expected %lux%lu",
+                      (unsigned)mi[si].sourceMode.width, (unsigned)mi[si].sourceMode.height,
+                      (unsigned long)orig.dmPelsHeight, (unsigned long)orig.dmPelsWidth);
+            }
+        }
+        free(pi);
+        free(mi);
+    }
+
     /* EDS_ROTATEDMODE enumerates all 4 orientations with w/h swapped on 90/270 */
     memset(&dma, 0, sizeof(dma));
     dma.dmSize = sizeof(dma);
@@ -301,6 +331,7 @@ static HDDEDATA CALLBACK dummy_cli_cb(UINT uType, UINT uFmt, HCONV hconv, HSZ hs
 }
 
 static DWORD g_ddeml_srv_inst = 0;
+static HCONV g_ddeml_srv_conv = NULL;
 static int g_reg_seen = 0, g_conn_seen = 0, g_req_seen = 0, g_poke_seen = 0, g_exec_seen = 0;
 static ULONG_PTR g_conn_d1 = 0xdeadbeef;
 static char g_exec_srv_got[64];
@@ -310,7 +341,7 @@ static HDDEDATA CALLBACK ddeml_srv_a_cb(UINT uType, UINT uFmt, HCONV hconv, HSZ 
 {
     char buf[128] = {0};
     DWORD sz = 0;
-    (void)hconv; (void)hsz1; (void)d2;
+    (void)hsz1; (void)d2;
     switch (uType) {
     case XTYP_REGISTER:
         g_reg_seen++;
@@ -324,6 +355,7 @@ static HDDEDATA CALLBACK ddeml_srv_a_cb(UINT uType, UINT uFmt, HCONV hconv, HSZ 
         g_conn_d1 = d1;
         return (HDDEDATA)TRUE;
     case XTYP_CONNECT_CONFIRM:
+        g_ddeml_srv_conv = hconv;
         return (HDDEDATA)TRUE;
     case XTYP_REQUEST:
         g_req_seen++;
@@ -347,7 +379,7 @@ static HDDEDATA CALLBACK ddeml_srv_a_cb(UINT uType, UINT uFmt, HCONV hconv, HSZ 
 }
 
 static HWND g_raw_cli_srv = NULL;
-static int g_raw_cli_acks = 0, g_raw_cli_datas = 0;
+static int g_raw_cli_acks = 0, g_raw_cli_datas = 0, g_raw_cli_terms = 0;
 static UINT_PTR g_last_ack_lo = 0, g_last_ack_hi = 0;
 static char g_last_data_val[64];
 
@@ -376,6 +408,12 @@ static LRESULT CALLBACK raw_dde_cli_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         }
         GlobalFree((HGLOBAL)lo);
         g_raw_cli_datas++;
+        return 0;
+    }
+    if (msg == WM_DDE_TERMINATE) {
+        g_raw_cli_terms++;
+        if (g_raw_cli_terms <= 3 && wp)
+            PostMessageA((HWND)wp, WM_DDE_TERMINATE, (WPARAM)hwnd, 0);
         return 0;
     }
     return DefWindowProcA(hwnd, msg, wp, lp);
@@ -533,12 +571,42 @@ static void test_dde_fixes(void)
         CHECK(g_poke_seen == 1 && g_raw_cli_acks == 1 && (g_last_ack_lo & DDE_FACK) != 0 && g_last_ack_hi == aItem,
               "valid POKE mismatch: seen=%d acks=%d lo=0x%Ix hi=0x%Ix", g_poke_seen, g_raw_cli_acks, g_last_ack_lo, g_last_ack_hi);
 
-        /* WM_DDE_EXECUTE with NULL lParam or NULL hwnd ignored */
-        g_raw_cli_acks = 0;
-        PostMessageA(g_raw_cli_srv, WM_DDE_EXECUTE, (WPARAM)cli_hwnd, 0);
-        PostMessageA(g_raw_cli_srv, WM_DDE_EXECUTE, 0, 0);
-        pump_ms(30);
-        CHECK(g_exec_seen == 0 && g_raw_cli_acks == 0, "NULL EXECUTE should be ignored: seen=%d acks=%d", g_exec_seen, g_raw_cli_acks);
+        /* WM_DDE_POKE with wParam == 0 must leave same-process caller HGLOBAL intact (Finding 2) */
+        {
+            HGLOBAL hg_nullcli = GlobalAlloc(GMEM_MOVEABLE, sizeof(DDEPOKE) + 8);
+            DDEPOKE *pk0 = (DDEPOKE *)GlobalLock(hg_nullcli);
+            memset(pk0, 0, sizeof(DDEPOKE) + 8);
+            pk0->fRelease = TRUE;
+            pk0->cfFormat = CF_TEXT;
+            strcpy((char *)pk0->Value, "keep_pk");
+            GlobalUnlock(hg_nullcli);
+            PostMessageA(g_raw_cli_srv, WM_DDE_POKE, 0, PackDDElParam(WM_DDE_POKE, (UINT_PTR)hg_nullcli, aItem));
+            pump_ms(30);
+            CHECK(g_poke_seen == 1, "NULL-cli POKE should not invoke callback: %d", g_poke_seen);
+            CHECK(GlobalSize(hg_nullcli) >= sizeof(DDEPOKE) + 8, "NULL-cli POKE freed caller HGLOBAL");
+            pk0 = (DDEPOKE *)GlobalLock(hg_nullcli);
+            CHECK(pk0 != NULL && strcmp((char *)pk0->Value, "keep_pk") == 0, "NULL-cli POKE corrupted caller HGLOBAL");
+            if (pk0) GlobalUnlock(hg_nullcli);
+            CHECK(GlobalFree(hg_nullcli) == NULL, "NULL-cli POKE GlobalFree failed");
+        }
+
+        /* WM_DDE_EXECUTE with NULL lParam or NULL hwnd ignored, leaving caller HGLOBAL intact (Finding 2) */
+        {
+            HGLOBAL hg_nullcli = GlobalAlloc(GMEM_MOVEABLE, 16);
+            char *p0 = (char *)GlobalLock(hg_nullcli);
+            strcpy(p0, "keep_exec");
+            GlobalUnlock(hg_nullcli);
+            g_raw_cli_acks = 0;
+            PostMessageA(g_raw_cli_srv, WM_DDE_EXECUTE, (WPARAM)cli_hwnd, 0);
+            PostMessageA(g_raw_cli_srv, WM_DDE_EXECUTE, 0, (LPARAM)hg_nullcli);
+            pump_ms(30);
+            CHECK(g_exec_seen == 0 && g_raw_cli_acks == 0, "NULL EXECUTE should be ignored: seen=%d acks=%d", g_exec_seen, g_raw_cli_acks);
+            CHECK(GlobalSize(hg_nullcli) >= 16, "NULL-cli EXECUTE freed caller HGLOBAL");
+            p0 = (char *)GlobalLock(hg_nullcli);
+            CHECK(p0 != NULL && strcmp(p0, "keep_exec") == 0, "NULL-cli EXECUTE corrupted caller HGLOBAL");
+            if (p0) GlobalUnlock(hg_nullcli);
+            CHECK(GlobalFree(hg_nullcli) == NULL, "NULL-cli EXECUTE GlobalFree failed");
+        }
 
         /* WM_DDE_EXECUTE with UTF-16 ASCII command to ANSI DDEML server -> heuristic converts W->A */
         hg = GlobalAlloc(GMEM_DDESHARE, sizeof(wide_exec));
@@ -551,6 +619,13 @@ static void test_dde_fixes(void)
               "EXECUTE mismatch: seen=%d acks=%d hi=%p exp=%p", g_exec_seen, g_raw_cli_acks, (void *)g_last_ack_hi, (void *)hg);
         CHECK(strcmp(g_exec_srv_got, "wide_to_ansi_exec") == 0, "server A exec heuristic got '%s'", g_exec_srv_got);
         GlobalFree(hg);
+
+        /* Server-initiated DdeDisconnect + client WM_DDE_TERMINATE reply must NOT ping-pong (Finding 3) */
+        g_raw_cli_terms = 0;
+        CHECK(g_ddeml_srv_conv != NULL, "missing server HCONV");
+        CHECK(DdeDisconnect(g_ddeml_srv_conv), "server DdeDisconnect failed");
+        pump_ms(60);
+        CHECK(g_raw_cli_terms == 1, "expected exactly 1 WM_DDE_TERMINATE on server DdeDisconnect, got %d", g_raw_cli_terms);
 
         GlobalDeleteAtom(aSvc);
         GlobalDeleteAtom(aTop);
