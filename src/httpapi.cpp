@@ -1164,7 +1164,10 @@ int64_t mono_ms()
 struct DrainingFd {
     int fd;
     int64_t deadline_ms;
+    size_t drained;
 };
+constexpr size_t MAX_DRAIN_BYTES = 65536;
+constexpr int MAX_DRAIN_ITERS_PER_TICK = 16;
 std::vector<int> g_fds_to_close;
 std::vector<DrainingFd> g_draining_fds;
 
@@ -2336,9 +2339,9 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
     if (!can_keep_alive) {
         if (conn->fd >= 0) {
             shutdown(conn->fd, SHUT_WR);
-            if (!conn->peer_eof && g_io_running && g_draining_fds.size() < 256) {
+            if (!conn->peer_eof && g_io_running && !g_io_stopping && g_draining_fds.size() < 256) {
                 /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
-                g_draining_fds.push_back({ conn->fd, mono_ms() + 2000 });
+                g_draining_fds.push_back({ conn->fd, mono_ms() + 2000, 0 });
                 conn->fd = -1;
                 wake_io_locked();
             }
@@ -2613,25 +2616,32 @@ void *io_thread_main(void *)
                 }
             } else if (pfd_kind[i] == 3) {
                 int dfd = pfds[i].fd;
+                size_t idx = g_draining_fds.size();
+                for (size_t di = 0; di < g_draining_fds.size(); di++) {
+                    if (g_draining_fds[di].fd == dfd) { idx = di; break; }
+                }
+                if (idx >= g_draining_fds.size()) continue;
                 bool done_drain = (rev & (POLLNVAL | POLLERR)) != 0;
                 if (!done_drain && (rev & (POLLIN | POLLHUP))) {
                     char discard[4096];
-                    for (;;) {
+                    for (int it = 0; it < MAX_DRAIN_ITERS_PER_TICK; it++) {
                         ssize_t r;
                         do r = recv(dfd, discard, sizeof discard, 0); while (r < 0 && errno == EINTR);
-                        if (r > 0) continue;
+                        if (r > 0) {
+                            g_draining_fds[idx].drained += (size_t)r;
+                            if (g_draining_fds[idx].drained >= MAX_DRAIN_BYTES) {
+                                done_drain = true;
+                                break;
+                            }
+                            continue;
+                        }
                         if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) done_drain = true;
                         break;
                     }
                 }
                 if (done_drain) {
-                    for (size_t di = 0; di < g_draining_fds.size(); di++) {
-                        if (g_draining_fds[di].fd == dfd) {
-                            close(dfd);
-                            g_draining_fds.erase(g_draining_fds.begin() + (ptrdiff_t)di);
-                            break;
-                        }
-                    }
+                    close(dfd);
+                    g_draining_fds.erase(g_draining_fds.begin() + (ptrdiff_t)idx);
                 }
             }
         }
@@ -2906,6 +2916,10 @@ void maybe_stop_io_thread_locked()
     if (!g_fds_to_close.empty()) {
         for (int fd : g_fds_to_close) close(fd);
         g_fds_to_close.clear();
+    }
+    if (!g_draining_fds.empty()) {
+        for (const auto &d : g_draining_fds) close(d.fd);
+        g_draining_fds.clear();
     }
     pthread_cond_broadcast(&g_io_cv);
 }

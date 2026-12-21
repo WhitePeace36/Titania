@@ -221,6 +221,30 @@ static void test_httpapi_bad_request_fin(void)
         CHECK(r == 0, "expected graceful FIN recv==0, got %d (wsa=%d)", r, WSAGetLastError());
         CHECK(WSAGetLastError() == 0, "expected WSAGetLastError()==0, got %d", WSAGetLastError());
         closesocket(s);
+
+        /* Review finding 4: flooding peer after 400 is capped/closed and cannot stall subsequent requests */
+        SOCKET flood = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(connect(flood, (struct sockaddr *)&sa, sizeof(sa)) == 0, "connect flood");
+        CHECK(send(flood, "bad\r\n", 5, 0) == 5, "send flood bad req");
+        memset(buf, 0, sizeof(buf));
+        r = recv(flood, buf, sizeof(buf) - 1, 0);
+        CHECK(r > 0 && strncmp(buf, "HTTP/1.1 400 Bad Request\r\n", 26) == 0, "flood 400 status");
+        char junk[4096];
+        memset(junk, 'A', sizeof(junk));
+        for (int k = 0; k < 24; k++) {
+            if (send(flood, junk, sizeof(junk), 0) <= 0) break;
+        }
+        SOCKET s2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        DWORD rto = 2000;
+        setsockopt(s2, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rto, sizeof(rto));
+        CHECK(connect(s2, (struct sockaddr *)&sa, sizeof(sa)) == 0, "connect s2 while flood open");
+        CHECK(send(s2, "bar\r\n", 5, 0) == 5, "send s2");
+        memset(buf, 0, sizeof(buf));
+        r = recv(s2, buf, sizeof(buf) - 1, 0);
+        CHECK(r > 0 && strncmp(buf, "HTTP/1.1 400 Bad Request\r\n", 26) == 0, "s2 responsive r=%d", r);
+        closesocket(s2);
+        closesocket(flood);
+
         CHECK(pRem(q, url) == 0, "HttpRemoveUrl");
     }
     CloseHandle(q);
@@ -330,6 +354,18 @@ static void test_inetmib1_tables(void)
         if (seen_rt > 128) break;
     }
     CHECK(seen_rt >= 1 && err == 0 && idx == 0, "ipRoute walk seen=%d err=%ld idx=%ld", seen_rt, err, idx);
+    pVbFree(&w);
+
+    /* Review finding 5: GETNEXT past MIB-II (1.3.6.1.4.1) must NOT rewind to 1.3.6.1.2.2 */
+    UINT ent[] = { 1, 3, 6, 1, 4, 1 };
+    TEST_OID ent_oid = { 6, ent };
+    memset(&w, 0, sizeof(w));
+    pOidCpy(&w.name, &ent_oid);
+    err = -1; idx = -1;
+    CHECK(pQuery(0xA1 /* GETNEXT */, &vbl, &err, &idx) && err == 2 /* NOSUCHNAME */ && idx == 1,
+          "GETNEXT past MIB-II err=%ld idx=%ld", err, idx);
+    CHECK(strcmp(pOidToA(&w.name), "1.3.6.1.4.1") == 0,
+          "GETNEXT past MIB-II must stay 1.3.6.1.4.1, got %s", pOidToA(&w.name));
     pVbFree(&w);
 
     FreeLibrary(hm);
@@ -466,8 +502,30 @@ static void test_wsdapi_discovery(void)
     closesocket(ps);
 
     CHECK(WaitForSingleObject(sink.ev, 3000) == WAIT_OBJECT_0 && sink.got_probe == 1, "ProbeHandler fired");
+
+    /* Review finding 3: reject COM sink & msgparams with NULL vtable slots via tt_probe_com_iface */
+    void *bad_vtbl[6] = { (void *)wsd_n_qi, (void *)wsd_n_addref, (void *)wsd_n_release, NULL, (void *)wsd_n_resolve, NULL };
+    void *bad_obj = bad_vtbl;
+    CHECK(vt->RegisterNotificationSink(pub, &bad_obj) == E_INVALIDARG, "bad-vtable sink rejected");
+    CHECK(vt->MatchProbeEx(pub, NULL, &bad_obj, L"urn:uuid:11111111-2222-3333-4444-555555555555",
+                           1, 1, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == S_OK,
+          "bad-vtable msgparams ignored safely");
+
     CHECK(vt->Release(pub) == 0, "publisher Release == 0");
     CHECK(sink.ref == 1, "publisher released sink ref=%ld", sink.ref);
+
+    /* Review finding 1: rapid register+release teardown loop must not race or deadlock */
+    for (int it = 0; it < 12; it++) {
+        void *p2 = NULL;
+        CHECK(pCreatePub(NULL, &p2) == S_OK && p2 != NULL, "rapid pub[%d]", it);
+        if (p2) {
+            const TestWsdPubVtbl *vt2 = *(const TestWsdPubVtbl **)p2;
+            CHECK(vt2->RegisterNotificationSink(p2, &sink) == S_OK, "rapid reg[%d]", it);
+            CHECK(vt2->Release(p2) == 0, "rapid rel[%d]", it);
+            CHECK(sink.ref == 1, "rapid sink ref[%d]=%ld", it, sink.ref);
+        }
+    }
+
     CloseHandle(sink.ev);
     FreeLibrary(m);
 }
@@ -546,6 +604,17 @@ static void test_itss_mk_protocol(void)
     CHECK(sink.got_sending_null == 1, "MkProtocol SENDINGREQUEST NULL");
     CHECK(sink.got_mime == 1, "MkProtocol MIMETYPEAVAILABLE text/html");
     CHECK(sink.result_hr == (HRESULT)0x800C0005u && sink.result_err == 2, "MkProtocol ReportResult");
+
+    /* Review finding 2: missing CHM & empty mk: URL fail cleanly via probed moniker path */
+    TestMkSink sink2 = { &g_mk_sink_vtbl, 0, 0, S_OK, 0 };
+    CHECK(vt->Start(proto, L"mk:@MSITStore:no_such_1434.chm::/a.html", &sink2, NULL, 0, 0) == (HRESULT)0x800C0005u &&
+          sink2.got_sending_null == 1 && sink2.got_mime == 1 && sink2.result_hr == (HRESULT)0x800C0005u,
+          "MkProtocol missing CHM clean fail");
+    TestMkSink sink3 = { &g_mk_sink_vtbl, 0, 0, S_OK, 0 };
+    CHECK(vt->Start(proto, L"mk:", &sink3, NULL, 0, 0) == (HRESULT)0x800C0005u &&
+          sink3.got_sending_null == 1 && sink3.got_mime == 0,
+          "MkProtocol empty mk: clean fail");
+
     vt->Release(proto);
 }
 

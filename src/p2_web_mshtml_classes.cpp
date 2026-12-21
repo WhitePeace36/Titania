@@ -26,6 +26,7 @@
 #include "p2_web_ifaces.h"
 #include "com_moniker.h"
 #include "util/str_conv.h"
+#include "util/guest_probe.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 
@@ -4096,10 +4097,11 @@ public:
             auto fmd = lookup_api<HRESULT (WINAPI *)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
             if (fmd && pOIProtSink) {
                 WCHAR *mime_alloc = nullptr;
-                if (!err_hr(fmd(nullptr, (const WCHAR *)cache_name.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0)) && mime_alloc && *mime_alloc) {
+                HRESULT mhr = fmd(nullptr, (const WCHAR *)cache_name.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0);
+                if (!err_hr(mhr) && mime_alloc && *mime_alloc) {
                     pOIProtSink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, mime_alloc);
-                    tt_CoTaskMemFree(mime_alloc);
                 }
+                if (mime_alloc) tt_CoTaskMemFree(mime_alloc);
             }
             auto cbc = lookup_api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
             auto mkp = lookup_api<HRESULT (WINAPI *)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **)>("ole32", "MkParseDisplayName");
@@ -4107,28 +4109,39 @@ public:
             bool ok = false;
             if (cbc && mkp && !parse_name.empty()) {
                 ttcom::IBindCtx *bctx = nullptr;
-                if (!err_hr(cbc(0, &bctx)) && bctx) {
+                if (!err_hr(cbc(0, &bctx)) && bctx && tt_probe_com_iface(bctx, 3, true)) {
                     ULONG eaten = 0;
                     ttcom::IMoniker *mon = nullptr;
                     if (!err_hr(mkp(bctx, (const WCHAR *)parse_name.c_str(), &eaten, &mon)) && mon) {
-                        IStream_m *stm = nullptr;
-                        if (!err_hr(mon->BindToStorage(bctx, nullptr, IID_IStream_m, (void **)&stm)) && stm) {
-                            uint8_t chunk[16384];
-                            ok = true;
-                            for (;;) {
-                                ULONG got = 0;
-                                HRESULT rhr = stm->Read(chunk, sizeof chunk, &got);
-                                if (err_hr(rhr)) { ok = false; break; }
-                                if (got == 0) break;
-                                if (body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
-                                body.insert(body.end(), chunk, chunk + got);
-                                if (rhr == S_FALSE) break;
+                        if (tt_probe_com_iface(mon, 10, true)) {
+                            IStream_m *stm = nullptr;
+                            HRESULT bhr = E_FAIL;
+                            { tt::AppCall ac; bhr = mon->BindToStorage(bctx, nullptr, IID_IStream_m, (void **)&stm); }
+                            if (!err_hr(bhr) && stm) {
+                                if (tt_probe_com_iface(stm, 4, true)) {
+                                    uint8_t chunk[16384];
+                                    ok = true;
+                                    for (;;) {
+                                        ULONG got = 0;
+                                        HRESULT rhr = E_FAIL;
+                                        { tt::AppCall ac; rhr = stm->Read(chunk, sizeof chunk, &got); }
+                                        if (err_hr(rhr)) { ok = false; break; }
+                                        if (got == 0) break;
+                                        if (got > sizeof chunk || body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
+                                        body.insert(body.end(), chunk, chunk + got);
+                                        if (rhr == S_FALSE) break;
+                                    }
+                                    { tt::AppCall ac; stm->Release(); }
+                                } else if (tt_probe_com_iface(stm, 3, true)) {
+                                    tt::AppCall ac; stm->Release();
+                                }
                             }
-                            stm->Release();
+                            { tt::AppCall ac; mon->Release(); }
+                        } else if (tt_probe_com_iface(mon, 3, true)) {
+                            tt::AppCall ac; mon->Release();
                         }
-                        mon->Release();
                     }
-                    bctx->Release();
+                    { tt::AppCall ac; bctx->Release(); }
                 }
             }
             if (!ok) {

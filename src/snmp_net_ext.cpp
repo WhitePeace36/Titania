@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "util/guid.h"
+#include "util/guest_probe.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
@@ -1115,13 +1116,6 @@ struct IWSDiscoveryPublisherNotifyObj : public IWSDUnknown {
     virtual HRESULT WINAPI ResolveHandler(const WSD_SOAP_MESSAGE_T *pSoap, IWSDUdpMessageParametersObj *pMessageParameters) = 0;
 };
 
-static bool com_ptr_readable_slots(const void *p, size_t nslots)
-{
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    const void *vtbl = *(const void *const *)p;
-    return vtbl && tt_mem_readable(vtbl, nslots * sizeof(void *));
-}
-
 static std::string wsd_xml_escape(const std::string &s)
 {
     std::string out;
@@ -1527,7 +1521,14 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     int wake_pipe_[2] = { -1, -1 };
     int listen_fd_ = -1;
     HANDLE listen_thread_ = nullptr;
+    bool listen_starting_ = false;
     std::atomic<bool> stop_{false};
+
+    struct ListenerStartArgs {
+        WsdDiscoveryPublisherImpl *self;
+        int wake_fd;
+        int listen_fd;
+    };
 
     static void addref_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->AddRef(); } }
     static void release_sink(IWSDiscoveryPublisherNotifyObj *p) { if (p) { tt::AppCall ac; p->Release(); } }
@@ -1688,7 +1689,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         { tt::ScopedLock lk(mu_); snap = sinks_; }
         for (const auto &s : snap) {
             if (stop_.load(std::memory_order_acquire)) break;
-            if (s && com_ptr_readable_slots(s.get(), 5)) {
+            if (s && tt_probe_com_iface(s.get(), 5, true)) {
                 tt::AppCall ac;
                 s->ProbeHandler(&soap, params);
             }
@@ -1732,18 +1733,31 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     }
 
     static WINAPI DWORD listener_entry(void *arg) {
-        auto *self = static_cast<WsdDiscoveryPublisherImpl *>(arg);
-        int fd = self->listen_fd_;
+        auto *a = static_cast<ListenerStartArgs *>(arg);
+        WsdDiscoveryPublisherImpl *self = a->self;
+        int wake_fd = a->wake_fd;
+        int fd = a->listen_fd;
+        delete a;
         std::vector<char> buf(65536);
         while (!self->stop_.load(std::memory_order_acquire)) {
             struct pollfd pfds[2];
             nfds_t nf = 0;
-            pfds[nf++] = { self->wake_pipe_[0], POLLIN, 0 };
+            pfds[nf++] = { wake_fd, POLLIN, 0 };
             if (fd >= 0) pfds[nf++] = { fd, POLLIN, 0 };
             int pr = tt_poll_eintr(pfds, nf, -1);
             if (pr <= 0) break;
-            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) break;
-            if (nf > 1 && (pfds[1].revents & POLLIN)) {
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) break;
+            if (nf > 1 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+                if (pfds[1].revents & POLLNVAL) {
+                    close(fd);
+                    fd = -1;
+                    continue;
+                }
+                if (pfds[1].revents & POLLERR) {
+                    int soerr = 0;
+                    socklen_t sl = sizeof soerr;
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+                }
                 for (;;) {
                     sockaddr_storage src{};
                     socklen_t slen = sizeof src;
@@ -1764,26 +1778,57 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     }
 
     void ensure_listener_started() {
-        tt::ScopedLock lk(mu_);
-        if (listen_thread_ || stop_.load(std::memory_order_acquire)) return;
-        if (pipe2(wake_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
-            wake_pipe_[0] = wake_pipe_[1] = -1;
+        {
+            tt::ScopedLock lk(mu_);
+            if (listen_thread_ || listen_starting_ || stop_.load(std::memory_order_acquire)) return;
+            listen_starting_ = true;
+        }
+        int p[2] = { -1, -1 };
+        if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+            tt::ScopedLock lk(mu_);
+            listen_starting_ = false;
             return;
         }
-        listen_fd_ = open_multicast_listener();
+        int lfd = open_multicast_listener();
         typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
         static const ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
-        if (!ct) {
-            if (listen_fd_ >= 0) { close(listen_fd_); listen_fd_ = -1; }
-            close(wake_pipe_[0]); close(wake_pipe_[1]);
-            wake_pipe_[0] = wake_pipe_[1] = -1;
+        auto *args = ct ? new (std::nothrow) ListenerStartArgs{ this, p[0], lfd } : nullptr;
+        HANDLE th = args ? ct(nullptr, 0, listener_entry, args, 0, nullptr) : nullptr;
+        if (!th) {
+            delete args;
+            if (lfd >= 0) close(lfd);
+            close(p[0]);
+            close(p[1]);
+            tt::ScopedLock lk(mu_);
+            listen_starting_ = false;
             return;
         }
-        listen_thread_ = ct(nullptr, 0, listener_entry, this, 0, nullptr);
-        if (!listen_thread_) {
-            if (listen_fd_ >= 0) { close(listen_fd_); listen_fd_ = -1; }
-            close(wake_pipe_[0]); close(wake_pipe_[1]);
-            wake_pipe_[0] = wake_pipe_[1] = -1;
+        bool raced_stop = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (stop_.load(std::memory_order_acquire) || listen_thread_) {
+                raced_stop = true;
+            } else {
+                wake_pipe_[0] = p[0];
+                wake_pipe_[1] = p[1];
+                listen_fd_ = lfd;
+                listen_thread_ = th;
+            }
+            listen_starting_ = false;
+        }
+        if (raced_stop) {
+            char b = 1;
+            ssize_t r;
+            do r = write(p[1], &b, 1); while (r < 0 && errno == EINTR);
+            (void)r;
+            typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            static const wfso_t wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+            static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            if (wfso) wfso(th, 0xFFFFFFFFu);
+            if (ch) ch(th);
+            close(p[1]);
+            close(p[0]);
         }
     }
 
@@ -1803,7 +1848,7 @@ public:
             listen_thread_ = nullptr;
             wfd = wake_pipe_[1];
             rfd = wake_pipe_[0];
-            wake_pipe_[0] = wake_pipe_[1] = -1;
+            wake_pipe_[1] = -1;
             old_sinks.swap(sinks_);
         }
         if (wfd >= 0) {
@@ -1820,6 +1865,8 @@ public:
             if (wfso) wfso(th, 0xFFFFFFFFu);
             if (ch) ch(th);
         }
+        wake_pipe_[0] = -1;
+        listen_fd_ = -1;
         if (wfd >= 0) close(wfd);
         if (rfd >= 0) close(rfd);
         old_sinks.clear();
@@ -1851,7 +1898,7 @@ public:
         return HR_OK_;
     }
     HRESULT WINAPI RegisterNotificationSink(void *pSink) override {
-        if (!pSink || !com_ptr_readable_slots(pSink, 5)) return HR_E_INVALIDARG_;
+        if (!pSink || !tt_probe_com_iface(pSink, 5, true)) return HR_E_INVALIDARG_;
         auto *snk = static_cast<IWSDiscoveryPublisherNotifyObj *>(pSink);
         addref_sink(snk);
         std::shared_ptr<IWSDiscoveryPublisherNotifyObj> holder(snk, release_sink);
@@ -1945,18 +1992,18 @@ public:
             static_cast<const WSDXML_ELEMENT_T *>(hAny), static_cast<const WSDXML_ELEMENT_T *>(rpAny),
             static_cast<const WSDXML_ELEMENT_T *>(pAny), static_cast<const WSDXML_ELEMENT_T *>(epAny),
             static_cast<const WSDXML_ELEMENT_T *>(any));
-        if (params && com_ptr_readable_slots(params, 6)) {
+        if (params && tt_probe_com_iface(params, 6, true)) {
             auto *mp = static_cast<IWSDUdpMessageParametersObj *>(params);
             IWSDUdpAddressObj *ra = nullptr;
             HRESULT hr = HR_E_FAIL_;
             { tt::AppCall ac; hr = mp->GetRemoteAddress(&ra); }
-            if (hr == HR_OK_ && ra && com_ptr_readable_slots(ra, 12)) {
+            if (hr == HR_OK_ && ra && tt_probe_com_iface(ra, 12, true)) {
                 BYTE win_sa[128] = {};
                 HRESULT ghr = HR_E_FAIL_;
                 { tt::AppCall ac; ghr = ra->GetSockaddr(win_sa); }
                 { tt::AppCall ac; ra->Release(); }
                 if (ghr == HR_OK_) wsd_send_unicast(win_sa, xml);
-            } else if (ra && com_ptr_readable_slots(ra, 3)) {
+            } else if (ra && tt_probe_com_iface(ra, 3, true)) {
                 tt::AppCall ac; ra->Release();
             }
         }
@@ -4808,13 +4855,17 @@ static WINAPI BOOL tt_SnmpExtensionQuery(BYTE bPduType, SnmpVarBindList_ *pVarBi
                 if (!tt_SnmpUtilOidCpy(&vb.name, &src) || !inetmib1_assign_value(vb.value, *next)) {
                     *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
                 }
-            } else {
+            } else if (tt_SnmpUtilOidCmp(&vb.name, &o_past) < 0) {
                 tt_SnmpUtilOidFree(&vb.name);
                 if (!tt_SnmpUtilOidCpy(&vb.name, &o_past)) {
                     *pErrorStatus = 5; *pErrorIndex = (int32_t)(i + 1); return FALSE;
                 }
                 tt_SnmpUtilAsnAnyFree(&vb.value);
                 vb.value.asnType = ASN_NULL_;
+            } else {
+                *pErrorStatus = 2; /* SNMP_ERRORSTATUS_NOSUCHNAME */
+                *pErrorIndex = (int32_t)(i + 1);
+                return TRUE;
             }
             continue;
         }
