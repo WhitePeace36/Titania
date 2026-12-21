@@ -352,6 +352,8 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "Verified Windows/Wine parity: CreateAsyncBindCtxEx leaves *ppBC untouched on E_INVALIDARG (urlmon Wine conformance)",
     ("com-outparam-stale-on-fail", "src/urlmon.cpp", "tt_CreateAsyncBindCtx:ppBC"):
         "Verified Windows/Wine parity: CreateAsyncBindCtx leaves *ppBC untouched on E_INVALIDARG (urlmon Wine conformance)",
+    ("com-outparam-stale-on-fail", "src/comdlg.cpp", "DialogBase::GetResult:si"):
+        "Verified Windows/Wine parity: IFileDialog::GetResult leaves *ppsi untouched on E_UNEXPECTED before Show (comdlg32 itemdlg.c:616,620)",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)

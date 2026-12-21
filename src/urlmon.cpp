@@ -28,6 +28,7 @@
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 #include <map>
 #include <memory>
 #include <new>
@@ -509,6 +510,7 @@ TT_GUID(IID_IEnumFORMATETC_, 0x00000103, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMarshal_um, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_MkProtocol_um, 0x79EAC9E6, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_HttpProtocol_um, 0x79EAC9E2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_FtpProtocol_um, 0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_HttpsProtocol_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -5534,8 +5536,18 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
 
         if (!proto) {
             tt::IUnknown *cf_unk = nullptr;
-            if (!session_find_namespace(*sess_, scheme_lo, &cf_unk, &clsid))
-                return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
+            if (!session_find_namespace(*sess_, scheme_lo, &cf_unk, &clsid)) {
+                const GUID *builtin = nullptr;
+                if (scheme_lo == "http")       builtin = &CLSID_HttpProtocol_um;
+                else if (scheme_lo == "https") builtin = &CLSID_HttpsProtocol_um;
+                else if (scheme_lo == "ftp")   builtin = &CLSID_FtpProtocol_um;
+                else if (scheme_lo == "file")  builtin = &CLSID_FileProtocol_um;
+                else if (scheme_lo == "about") builtin = &CLSID_AboutProtocol_um;
+                else if (scheme_lo == "mk")    builtin = &CLSID_MkProtocol_um;
+                if (!builtin || FAILED(::tt_com_builtin_class_object(*builtin, IID_IClassFactory_um, (void **)&cf_unk)) || !cf_unk)
+                    return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
+                clsid = *builtin;
+            }
             auto *cf = reinterpret_cast<IClassFactory_um *>(cf_unk);
             HRESULT hr = cf->CreateInstance(static_cast<IInternetBindInfo_um *>(&bi_to_), IID_IUnknown, (void **)&agg_unk);
             if (SUCCEEDED(hr) && agg_unk) {

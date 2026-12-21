@@ -6896,3 +6896,10 @@ src/rtl_sync.cpp               ^wave_1417_conf_kernel32\b
 src/share.cpp                  ^wave_1417_conf_kernel32\b
 src/sync.cpp                   ^wave_1417_conf_kernel32\b
 tests/wave_1417_conf_kernel32.c ^wave_1417_conf_kernel32\b
+src/comdlg.cpp                 ^wave_1418_conf_url_setup\b
+src/devenum.cpp                ^wave_1418_conf_url_setup\b
+src/mscms.cpp                  ^wave_1418_conf_url_setup\b
+src/p2_web_mshtml_classes.cpp  ^wave_1418_conf_url_setup\b
+src/setupapi_inf.cpp           ^wave_1418_conf_url_setup\b
+src/urlmon.cpp                 ^wave_1418_conf_url_setup\b
+tests/wave_1418_conf_url_setup.c ^wave_1418_conf_url_setup\b

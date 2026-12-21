@@ -4097,9 +4097,16 @@ public:
             return S_OK;
         }
 
-        /* Network protocols (http/https/ftp/gopher): connect via wininet so unreachable hosts fail instead of faking S_OK */
+        /* Network protocols (http/https/ftp/gopher): query bind info, then connect via wininet so unreachable hosts fail instead of faking S_OK */
         std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
         if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
+        if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+            DWORD bindf = 0;
+            uint8_t bi[128] = {};
+            ULONG cb = TT_64 ? 128 : 84;
+            memcpy(bi, &cb, sizeof cb);
+            pOIBindInfo->GetBindInfo(&bindf, bi);
+        }
         auto iopen = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
         auto isetopt = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD)>("wininet", "InternetSetOptionW");
         auto iopenurl = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");

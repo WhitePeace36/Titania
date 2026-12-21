@@ -414,17 +414,46 @@ std::vector<BYTE> build_srgb_icc_profile(const double *xyz = nullptr, const doub
         return b;
     };
 
+    auto make_sig_tag = [](const char *sig4) {
+        std::vector<BYTE> b(12, 0);
+        memcpy(b.data(), "sig ", 4);
+        memcpy(b.data() + 8, sig4, 4);
+        return b;
+    };
+    auto make_view_tag = []() {
+        std::vector<BYTE> b(36, 0);
+        memcpy(b.data(), "view", 4);
+        write_be32(b.data() + 32, 1); /* D50 */
+        return b;
+    };
+    auto make_meas_tag = []() {
+        std::vector<BYTE> b(36, 0);
+        memcpy(b.data(), "meas", 4);
+        write_be32(b.data() + 8, 1);  /* CIE 1931 2-deg */
+        write_be32(b.data() + 32, 2); /* D65 */
+        return b;
+    };
+
     double gr = gamma_rgb ? gamma_rgb[0] : 2.2;
     double gg = gamma_rgb ? gamma_rgb[1] : 2.2;
     double gb = gamma_rgb ? gamma_rgb[2] : 2.2;
 
+    /* Standard 17-tag IEC 61966-2.1 ICC v2.1 sRGB profile layout */
     std::vector<std::pair<DWORD, std::vector<BYTE>>> tags = {
+        { TAG_cprt, make_text_tag("Copyright (c) 1998 IEC 61966-2.1") },
         { TAG_desc, make_desc_tag(desc) },
-        { TAG_cprt, make_text_tag("Public Domain") },
         { TAG_wtpt, make_xyz_tag(0.9642, 1.0000, 0.8249) },
+        { 0x626B7074u /* 'bkpt' */, make_xyz_tag(0.0, 0.0, 0.0) },
         { TAG_rXYZ, make_xyz_tag(m[0], m[3], m[6]) },
         { TAG_gXYZ, make_xyz_tag(m[1], m[4], m[7]) },
         { TAG_bXYZ, make_xyz_tag(m[2], m[5], m[8]) },
+        { 0x646D6E64u /* 'dmnd' */, make_desc_tag("IEC http://www.iec.ch") },
+        { 0x646D6464u /* 'dmdd' */, make_desc_tag("IEC 61966-2.1 Default RGB colour space - sRGB") },
+        { 0x76756564u /* 'vued' */, make_desc_tag("Reference Viewing Condition in IEC61966-2.1") },
+        { 0x76696577u /* 'view' */, make_view_tag() },
+        { 0x6C756D69u /* 'lumi' */, make_xyz_tag(76.03647, 80.0, 87.12462) },
+        { 0x6D656173u /* 'meas' */, make_meas_tag() },
+        { 0x74656368u /* 'tech' */, make_sig_tag("CRT ") },
         { TAG_rTRC, make_trc_tag(gr) },
         { TAG_gTRC, make_trc_tag(gg) },
         { TAG_bTRC, make_trc_tag(gb) },
@@ -471,16 +500,8 @@ char *srgb_path(void)
     std::string p = dir + "/" SRGB_NAME;
     struct stat st;
     if (stat(p.c_str(), &st)) {
-        static const char *const host[] = {
-            "/usr/share/color/icc/colord/sRGB.icc",
-            "/usr/share/color/icc/sRGB.icc",
-            "/usr/share/ghostscript/iccprofiles/srgb.icc",
-            "/usr/share/color/icc/OpenICC/sRGB.icc",
-            nullptr
-        };
-        std::vector<BYTE> d;
-        for (int i = 0; host[i] && d.empty(); i++) read_file_raw(host[i], d);
-        if (d.empty()) d = build_srgb_icc_profile();
+        /* Synthesize standard ICC v2.1 sRGB profile rather than copying variable host v4 profiles */
+        std::vector<BYTE> d = build_srgb_icc_profile();
         /* atomic stage so concurrent prefix starts never read a half-written profile */
         static uint64_t seq;
         char tmp_name[64];
@@ -1147,12 +1168,12 @@ void write_bm_pixel_xyz(const ColorSpaceModel &m, const double xyz[3], BYTE alph
     }
     case BM_xRGBQUADS_: {
         double rgb[3]; xyz_to_rgb(m, xyz, rgb);
-        px[0] = b8(rgb[2]); px[1] = b8(rgb[1]); px[2] = b8(rgb[0]); px[3] = alpha;
+        px[0] = b8(rgb[2]); px[1] = b8(rgb[1]); px[2] = b8(rgb[0]); px[3] = 0;
         break;
     }
     case BM_xBGRQUADS_: {
         double rgb[3]; xyz_to_rgb(m, xyz, rgb);
-        px[0] = b8(rgb[0]); px[1] = b8(rgb[1]); px[2] = b8(rgb[2]); px[3] = alpha;
+        px[0] = b8(rgb[0]); px[1] = b8(rgb[1]); px[2] = b8(rgb[2]); px[3] = 0;
         break;
     }
     case BM_565RGB_: {
@@ -1308,6 +1329,10 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
             return nullptr;
         }
     } else if (pcopy.dwType == PROFILE_FILENAME_) {
+        if (create < 1 || create > 5 || !(access & (PROFILE_READ_ | PROFILE_READWRITE_))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
         size_t name_len = 0;
         if (!tt_safe_cwcsnlen((const WCHAR *)pcopy.pProfileData, 32768, &name_len)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1820,13 +1845,13 @@ static WINAPI BOOL tt_UninstallColorProfileA(LPCSTR machine, LPCSTR profile_name
 
 static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR profile_name, LPCWSTR device_name)
 {
-    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!profile_name || !device_name ||
         !tt_mem_readable(profile_name, sizeof(WCHAR)) || !tt_mem_readable(device_name, sizeof(WCHAR)) ||
         !profile_name[0] || !device_name[0]) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     tt::U8 up(profile_name), ud(device_name);
     std::string bn = basename_win(up.c_str());
     std::string dkey = lower_ascii(ud.c_str());
@@ -1840,23 +1865,23 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR 
 
 static WINAPI BOOL tt_AssociateColorProfileWithDeviceA(LPCSTR machine, LPCSTR profile_name, LPCSTR device_name)
 {
-    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!profile_name || !device_name || !tt_mem_readable(profile_name, 1) || !tt_mem_readable(device_name, 1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     tt::A16 wp(profile_name), wd(device_name);
     return tt_AssociateColorProfileWithDeviceW(nullptr, wp.c_str(), wd.c_str());
 }
 
 static WINAPI BOOL tt_DisassociateColorProfileFromDeviceW(LPCWSTR machine, LPCWSTR profile_name, LPCWSTR device_name)
 {
-    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!profile_name || !device_name ||
         !tt_mem_readable(profile_name, sizeof(WCHAR)) || !tt_mem_readable(device_name, sizeof(WCHAR))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     tt::U8 up(profile_name), ud(device_name);
     std::string lbn = lower_ascii(basename_win(up.c_str()));
     std::string dkey = lower_ascii(ud.c_str());
@@ -1871,11 +1896,11 @@ static WINAPI BOOL tt_DisassociateColorProfileFromDeviceW(LPCWSTR machine, LPCWS
 
 static WINAPI BOOL tt_DisassociateColorProfileFromDeviceA(LPCSTR machine, LPCSTR profile_name, LPCSTR device_name)
 {
-    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!profile_name || !device_name || !tt_mem_readable(profile_name, 1) || !tt_mem_readable(device_name, 1)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     tt::A16 wp(profile_name), wd(device_name);
     return tt_DisassociateColorProfileFromDeviceW(nullptr, wp.c_str(), wd.c_str());
 }
@@ -2517,6 +2542,14 @@ static WINAPI HANDLE tt_CreateMultiProfileTransform(HANDLE *profiles, DWORD npro
         if (i == nprofiles - 1) last = std::move(p);
     }
     if (!first || !last) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (nprofiles == 1) {
+        tt::ScopedLock plk(first->mu);
+        DWORD cls = first->data.size() >= 128 ? read_be32(first->data.data() + 12) : 0;
+        if (cls != ICC_CLASS_LINK && cls != 0x61627374u /* 'abst' */) {
+            tt_set_last_error(2020 /* ERROR_INVALID_TRANSFORM */);
+            return nullptr;
+        }
+    }
     std::shared_ptr<TransformObj> t(new (std::nothrow) TransformObj());
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();

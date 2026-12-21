@@ -178,6 +178,7 @@ struct Node {
     bool removed = false;         /* true after SetupDiRemoveDevice on K_CUSTOM: ID may be recreated */
     bool disabled = false;        /* true after SetupDiChangeState(DICS_DISABLE) */
     bool seeded_reg = false;      /* true once built-in Enum/Class registry keys are seeded */
+    int live_set_refs = 0;        /* number of live HDEVINFO sets currently referencing this node */
     std::shared_ptr<const HwInfo> hw;   /* K_DISK, K_NET */
 };
 struct CustomIface {
@@ -1633,7 +1634,9 @@ DWORD dev_reg_prop_set(int ni, DWORD spdrp, const BYTE *buf, DWORD size, bool wi
     Node n = node_copy(ni);
     DWORD res;
     if (!buf) {
-        res = (DWORD)reg_delete_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(n), sp.name);
+        bool existed = false;
+        res = (DWORD)reg_delete_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(n), sp.name, &existed);
+        if (res == 0 && !existed) res = ERROR_INVALID_DATA;
     } else {
         std::vector<uint8_t> d;
         DWORD perr = prep_reg_prop_bytes(sp.reg_type, buf, size, wide, d);
@@ -2322,6 +2325,7 @@ struct InstallParams {
     HANDLE FileQueue = NULL;
     ULONG_PTR ClassInstallReserved = 0;
     DWORD Reserved = 0;
+    bool msg_handler_ansi = false;
     std::string DriverPath;
 };
 struct DriverEntry {
@@ -2449,6 +2453,11 @@ void prune_deleted_custom_nodes()
 }
 void destroy_devset(DevSet *s)
 {
+    {
+        tt::ScopedLock l(nodes_lock);
+        for (int ni : s->nodes)
+            if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].live_set_refs > 0) nodes[ni].live_set_refs--;
+    }
     for (int ni : s->nodes) retire_unregistered_custom_node(ni);
     tt::kill_magic(s->magic);
     pthread_mutex_destroy(&s->lock);
@@ -2508,7 +2517,14 @@ struct SetRef {
     DevSet *operator->() const { return s; }
     explicit operator bool() const { return s != nullptr; }
 };
-void add_to_set(DevSet *s, int ni) { if (std::find(s->nodes.begin(), s->nodes.end(), ni) == s->nodes.end()) s->nodes.push_back(ni); }
+void add_to_set(DevSet *s, int ni)
+{
+    if (std::find(s->nodes.begin(), s->nodes.end(), ni) == s->nodes.end()) {
+        s->nodes.push_back(ni);
+        tt::ScopedLock l(nodes_lock);
+        if (ni >= 0 && (size_t)ni < nodes.size()) nodes[ni].live_set_refs++;
+    }
+}
 void fill_devinfo(SP_DEVINFO_DATA *d, int ni)
 {
     Info i; node_info(node_copy(ni), i);
@@ -2613,7 +2629,9 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
     sync_nodes();
     prune_deleted_custom_nodes();
     int n = node_count();
-    std::vector<std::pair<std::string, int>> matched;
+    struct MatchedNode { std::string uid; int ni; bool live; };
+    std::vector<MatchedNode> matched;
+    bool any_live = false;
     for (int i = 1; i < n; i++) {
         Node nd = node_copy(i);
         if (!nd.registered || nd.removed) continue;
@@ -2635,11 +2653,14 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
         }
         std::string uid = nd.id;
         for (char &ch : uid) if ((unsigned char)ch < 128) ch = (char)toupper((unsigned char)ch);
-        matched.push_back({ std::move(uid), i });
+        if (nd.live_set_refs > 0) any_live = true;
+        matched.push_back({ std::move(uid), i, nd.live_set_refs > 0 });
     }
-    std::sort(matched.begin(), matched.end());
-    for (const auto &kv : matched) {
-        int i = kv.second;
+    /* Live devnodes held in an open HDEVINFO keep creation order; registry-only devices enumerate alphabetically. */
+    if (!any_live)
+        std::sort(matched.begin(), matched.end(), [](const MatchedNode &a, const MatchedNode &b) { return a.uid < b.uid; });
+    for (const auto &m : matched) {
+        int i = m.ni;
         add_to_set(ref.get(), i);
         if (flags & DIGCF_DEVICEINTERFACE) {
             Node nd = node_copy(i);
@@ -2866,7 +2887,12 @@ static WINAPI BOOL tt_SetupDiDeleteDeviceInfo(HANDLE h, SP_DEVINFO_DATA *dev)
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
     if (ni < 0) return FALSE;
+    auto old_sz = ref->nodes.size();
     ref->nodes.erase(std::remove(ref->nodes.begin(), ref->nodes.end(), ni), ref->nodes.end());
+    if (ref->nodes.size() < old_sz) {
+        tt::ScopedLock l(nodes_lock);
+        if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].live_set_refs > 0) nodes[ni].live_set_refs--;
+    }
     if (ref->selected_node == ni) ref->selected_node = -1;
     ref->dev_params.erase(ni);
     ref->dev_cls_params.erase(ni);
@@ -3396,7 +3422,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, 4 /* REG_DWORD */, (const BYTE *)&dw, 4);
             } else if (want == DEVPROP_TYPE_GUID && reg_sp->reg_type == 1 && size == sizeof(GUID)) {
                 GUID g{}; memcpy(&g, buf, sizeof g);
-                std::string gs = guid_str(g, true);
+                std::string gs = guid_str(g, false);
                 DWORD wn = put_w(gs, NULL, 0);
                 std::vector<WCHAR> w(wn);
                 put_w(gs, w.data(), wn);
@@ -4460,6 +4486,7 @@ static WINAPI BOOL tt_SetupDiSetDeviceInstallParamsW(HANDLE h, SP_DEVINFO_DATA *
     ip->Flags = p.Flags; ip->FlagsEx = p.FlagsEx; ip->hwndParent = p.hwndParent;
     ip->InstallMsgHandler = p.InstallMsgHandler; ip->InstallMsgHandlerContext = p.InstallMsgHandlerContext;
     ip->FileQueue = p.FileQueue; ip->ClassInstallReserved = p.ClassInstallReserved; ip->Reserved = p.Reserved;
+    ip->msg_handler_ansi = false;
     WCHAR dp[261]{}; memcpy(dp, p.DriverPath, sizeof p.DriverPath);
     ip->DriverPath = w2s(dp);
     return TRUE;
@@ -4477,6 +4504,7 @@ static WINAPI BOOL tt_SetupDiSetDeviceInstallParamsA(HANDLE h, SP_DEVINFO_DATA *
     ip->Flags = p.Flags; ip->FlagsEx = p.FlagsEx; ip->hwndParent = p.hwndParent;
     ip->InstallMsgHandler = p.InstallMsgHandler; ip->InstallMsgHandlerContext = p.InstallMsgHandlerContext;
     ip->FileQueue = p.FileQueue; ip->ClassInstallReserved = p.ClassInstallReserved; ip->Reserved = p.Reserved;
+    ip->msg_handler_ansi = true;
     char dp[261]{}; memcpy(dp, p.DriverPath, sizeof p.DriverPath);
     ip->DriverPath = a2s(dp);
     return TRUE;
@@ -5075,13 +5103,121 @@ static WINAPI BOOL tt_SetupDiSelectBestCompatDrv(HANDLE h, SP_DEVINFO_DATA *dev)
     if (!ref) return FALSE;
     return select_best_compat_drv_locked(ref.get(), dev);
 }
+static bool install_selected_driver_files_impl(const DriverEntry &sel, const InstallParams *ip)
+{
+    if (sel.inf_file.empty() || sel.section.empty()) return true;
+    typedef HANDLE (WINAPI *oif_t)(const WCHAR *, const WCHAR *, UINT, UINT *);
+    typedef void (WINAPI *cif_t)(HANDLE);
+    typedef BOOL (WINAPI *ffl_t)(HANDLE, const WCHAR *, const WCHAR *, INFCONTEXT_ *);
+    typedef BOOL (WINAPI *ifisw_t)(HWND, HANDLE, const WCHAR *, UINT, HANDLE, const WCHAR *, UINT, void *, void *, HANDLE, void *);
+    typedef BOOL (WINAPI *ifisa_t)(HWND, HANDLE, const char *, UINT, HANDLE, const char *, UINT, void *, void *, HANDLE, void *);
+    typedef LONG (WINAPI *dsf_t)(const WCHAR *, void *, void *, WORD, void *, WCHAR *, DWORD *);
+    typedef void (WINAPI *gsi_t)(void *);
+    auto oif = (oif_t)tt_builtin_lookup("setupapi", "SetupOpenInfFileW");
+    auto cif = (cif_t)tt_builtin_lookup("setupapi", "SetupCloseInfFile");
+    auto ffl = (ffl_t)tt_builtin_lookup("setupapi", "SetupFindFirstLineW");
+    auto ifisw = (ifisw_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionW");
+    auto ifisa = (ifisa_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionA");
+    auto dsf = (dsf_t)tt_builtin_lookup("setupapi", "DriverStoreFindDriverPackageW");
+    if (!oif || !cif || !ffl || !ifisw) return true;
+
+    std::string inf_to_open = sel.inf_file;
+    std::string src_root;
+    /* If the selected INF is a published C:\windows\inf\oem*.inf, resolve its DriverStore package dir for source files. */
+    if (dsf) {
+        struct { WORD arch; WORD res; DWORD ps; void *min, *max; ULONG_PTR am; DWORD np, pt, ag; WORD pl, pr; } si{};
+        if (auto gsi = (gsi_t)tt_builtin_lookup("kernel32", "GetSystemInfo")) gsi(&si);
+        tt::U16 winf_orig(sel.inf_file.c_str());
+        WCHAR staged[520]{};
+        DWORD slen = 520;
+        if (dsf(winf_orig.c_str(), nullptr, nullptr, si.arch, nullptr, staged, &slen) == 0 && staged[0]) {
+            inf_to_open = w2s(staged);
+        }
+    }
+    size_t sl = inf_to_open.find_last_of("\\/");
+    if (sl != std::string::npos) src_root = inf_to_open.substr(0, sl);
+
+    tt::U16 winf(inf_to_open.c_str());
+    HANDLE hinf = oif(winf.c_str(), NULL, 3 /* INF_STYLE_OLDNT | INF_STYLE_WIN4 */, NULL);
+    if (hinf == INVALID_HANDLE_VALUE) return true;
+
+    /* Pick decorated install section (.ntamd64 -> .nt -> plain) */
+    std::string chosen = sel.section;
+    const std::string cands[3] = { sel.section + ".ntamd64", sel.section + ".nt", sel.section };
+    for (const auto &c : cands) {
+        tt::U16 wc(c.c_str());
+        INFCONTEXT_ ic{};
+        if (ffl(hinf, wc.c_str(), NULL, &ic)) { chosen = c; break; }
+    }
+
+    typedef void *(WINAPI *init_cb_t)(HWND);
+    typedef void (WINAPI *term_cb_t)(void *);
+    auto init_cb = (init_cb_t)tt_builtin_lookup("setupapi", "SetupInitDefaultQueueCallback");
+    auto term_cb = (term_cb_t)tt_builtin_lookup("setupapi", "SetupTermDefaultQueueCallback");
+    void *def_cb_fn = tt_builtin_lookup("setupapi", "SetupDefaultQueueCallbackW");
+    void *def_ctx = (!ip || !ip->InstallMsgHandler) && init_cb ? init_cb(NULL) : NULL;
+
+    auto run_sec = [&](const std::string &sec) -> bool {
+        tt::U16 wsec(sec.c_str());
+        INFCONTEXT_ ic{};
+        if (!ffl(hinf, wsec.c_str(), NULL, &ic)) return true;
+        BOOL ok;
+        if (ip && ip->InstallMsgHandler && ip->msg_handler_ansi && ifisa) {
+            ok = ifisa(ip->hwndParent, hinf, sec.c_str(), 0x10 /* SPINST_FILES */, NULL,
+                       src_root.empty() ? NULL : src_root.c_str(), 0,
+                       ip->InstallMsgHandler, ip->InstallMsgHandlerContext, NULL, NULL);
+        } else {
+            tt::U16 wroot(src_root.c_str());
+            void *cb = (ip && ip->InstallMsgHandler) ? ip->InstallMsgHandler : def_cb_fn;
+            void *ctx = (ip && ip->InstallMsgHandler) ? ip->InstallMsgHandlerContext : def_ctx;
+            ok = ifisw(ip ? ip->hwndParent : NULL, hinf, wsec.c_str(), 0x10 /* SPINST_FILES */, NULL,
+                       src_root.empty() ? NULL : wroot.c_str(), 0,
+                       cb, ctx, NULL, NULL);
+        }
+        return ok != FALSE;
+    };
+
+    bool ok = run_sec(chosen);
+    if (ok) ok = run_sec(chosen + ".CoInstallers");
+    if (ok && chosen != sel.section) ok = run_sec(sel.section + ".CoInstallers");
+    if (def_ctx && term_cb) term_cb(def_ctx);
+    cif(hinf);
+    if (!ok) {
+        DWORD e = tt_get_last_error();
+        if (e == 1223 /* ERROR_CANCELLED */ || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 0)
+            tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+        return false;
+    }
+    return true;
+}
+
+static bool get_selected_driver_copy(DevSet *s, SP_DEVINFO_DATA *dev, DriverEntry &out, InstallParams &ip_out)
+{
+    const DriverState *ds = find_driver_state(s, dev);
+    const DriverState *use = (ds && ds->sel_type != SPDIT_NODRIVER) ? ds : (dev && s->set_drivers.sel_type != SPDIT_NODRIVER ? &s->set_drivers : nullptr);
+    if (!use) return false;
+    const auto &vec = (use->sel_type == SPDIT_CLASSDRIVER) ? use->class_drvs : use->compat_drvs;
+    if (use->sel_idx >= vec.size()) return false;
+    out = vec[use->sel_idx];
+    if (const InstallParams *ip = find_install_params(s, dev)) ip_out = *ip;
+    return true;
+}
+
 static WINAPI BOOL tt_SetupDiInstallDevice(HANDLE h, SP_DEVINFO_DATA *dev)
 {
     if (!h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    SetRef ref(h);
-    if (!ref) return FALSE;
-    int ni = devinfo_node(ref.get(), dev);
-    if (ni < 0) return FALSE;
+    DriverEntry sel{};
+    InstallParams ip{};
+    bool has_sel = false;
+    int ni = -1;
+    {
+        SetRef ref(h);
+        if (!ref) return FALSE;
+        ni = devinfo_node(ref.get(), dev);
+        if (ni < 0) return FALSE;
+        has_sel = get_selected_driver_copy(ref.get(), dev, sel, ip);
+    }
+    if (has_sel && !install_selected_driver_files_impl(sel, &ip)) return FALSE;
     PendingInstallGuard guard_;
     {
         tt::ScopedLock l(nodes_lock);
@@ -5106,17 +5242,18 @@ static WINAPI BOOL tt_SetupDiInstallDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *
 static WINAPI BOOL tt_SetupDiInstallDriverFiles(HANDLE h, SP_DEVINFO_DATA *dev)
 {
     if (!h && !dev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    SetRef ref(h);
-    if (!ref) return FALSE;
-    if (dev && devinfo_node(ref.get(), dev) < 0) return FALSE;
-    const DriverState *ds = find_driver_state(ref.get(), dev);
-    if (!ds || ds->sel_type == SPDIT_NODRIVER) {
-        if (!dev || ref->set_drivers.sel_type == SPDIT_NODRIVER) {
+    DriverEntry sel{};
+    InstallParams ip{};
+    {
+        SetRef ref(h);
+        if (!ref) return FALSE;
+        if (dev && devinfo_node(ref.get(), dev) < 0) return FALSE;
+        if (!get_selected_driver_copy(ref.get(), dev, sel, ip)) {
             tt_set_last_error(ERROR_NO_DRIVER_SELECTED);
             return FALSE;
         }
     }
-    return TRUE;
+    return install_selected_driver_files_impl(sel, &ip) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_SetupDiRegisterCoDeviceInstallers(HANDLE h, SP_DEVINFO_DATA *dev)
 {
