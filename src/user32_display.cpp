@@ -2424,12 +2424,19 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (p && p != (void *)(intptr_t)-1) {
             if (ansi) {
                 const char *s = (const char *)p;
-                if (!tt_mem_readable(s, 1)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-                wp = s;
+                size_t slen = 0;
+                if (!tt_safe_cstrnlen(s, 32768, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+                WCHAR *wbuf = tt_acp2w(s, (int)slen);
+                if (wbuf) {
+                    char *u = tt_w2u(wbuf, -1);
+                    free(wbuf);
+                    if (u) { wp = u; free(u); }
+                }
             } else {
                 const WCHAR *ws = (const WCHAR *)p;
-                if (!tt_mem_readable(ws, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-                char *u = tt_w2u(ws, -1);
+                size_t wlen = 0;
+                if (!tt_safe_cwcsnlen(ws, 32768, &wlen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+                char *u = tt_w2u(ws, (int)wlen);
                 if (u) { wp = u; free(u); }
             }
         }
@@ -2447,10 +2454,35 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         wp = spi_wallpaper;
         pthread_mutex_unlock(&access_lock);
         if (b > 0) {
-            size_t elem = ansi ? 1 : sizeof(WCHAR);
-            if (!tt_mem_writable(p, (size_t)b * elem)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-            if (ansi) snprintf((char *)p, b, "%s", wp.c_str());
-            else tt_utf8_to_utf16(wp.c_str(), -1, (WCHAR *)p, (int)b);
+            WCHAR *wbuf = tt_u2w(wp.c_str(), -1);
+            if (ansi) {
+                char *abuf = wbuf ? tt_w2acp(wbuf, -1) : nullptr;
+                free(wbuf);
+                const char *src = abuf ? abuf : "";
+                size_t len = strlen(src);
+                size_t copy_len = std::min<size_t>((size_t)b - 1, len);
+                if (!tt_mem_writable(p, copy_len + 1)) {
+                    free(abuf);
+                    tt_set_last_error(ERROR_NOACCESS_);
+                    return FALSE;
+                }
+                if (copy_len) memcpy(p, src, copy_len);
+                ((char *)p)[copy_len] = '\0';
+                free(abuf);
+            } else {
+                size_t len = 0;
+                if (wbuf) while (wbuf[len]) len++;
+                size_t copy_len = std::min<size_t>((size_t)b - 1, len);
+                size_t bytes = 0;
+                if (!tt::checked_mul(copy_len + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(p, bytes)) {
+                    free(wbuf);
+                    tt_set_last_error(ERROR_NOACCESS_);
+                    return FALSE;
+                }
+                if (copy_len) memcpy(p, wbuf, copy_len * sizeof(WCHAR));
+                ((WCHAR *)p)[copy_len] = 0;
+                free(wbuf);
+            }
         }
         return TRUE;
     }

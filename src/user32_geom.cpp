@@ -469,7 +469,7 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 static void update_now(tt_window *w, UINT f, int depth = 0);
 static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr);
 static bool foreground(tt_window *w, bool flash);
-WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move)
+WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: its thread moves it (SWP_ASYNCWINDOWPOS: without waiting) */
@@ -479,6 +479,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         if (!xcall(h, XC_SETWINDOWPOS, (uint64_t)(intptr_t)after, flags & ~0x4000u, (uint32_t)x | ((uint64_t)(uint32_t)y << 32),
                    (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32), &r, async)) return FALSE;
         return async ? TRUE : (BOOL)r;
+    }
+    if (check_unlinked && is_unlinked_window(w)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     /* Validate hwndInsertAfter when changing z-order (Win11):
      * - HWND_TOPMOST/HWND_NOTOPMOST on a child or message-only window does nothing and returns TRUE.
@@ -715,11 +719,7 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
 }
 WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
-    if (tt_window *w = tt_window_get(h); w && is_unlinked_window(w)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    return set_window_pos_internal(h, after, x, y, cx, cy, flags, false);
+    return set_window_pos_internal(h, after, x, y, cx, cy, flags, false, true);
 }
 void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); }
 void tt_window_redraw_frame(HWND h)
@@ -738,7 +738,7 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
     *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
-static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE, false); }
+static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE, false, false); }
 /* w becomes the active window and the compositor is asked to give it the keyboard focus (tt_wl_activate: with our
  * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
  * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
@@ -1585,7 +1585,7 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
                 }
                 if (apply) {
                     if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))
-                        redraw_locked(tw, have ? &sub : nullptr, f | ((f & RDW_INVALIDATE_) ? RDW_FRAME_ : 0u));
+                        redraw_locked(tw, have ? &sub : nullptr, f | ((f & RDW_INVALIDATE_) ? (UINT)RDW_FRAME_ : 0u));
                     if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(tw, f);
                 }
                 pixman_region32_fini(&sub);

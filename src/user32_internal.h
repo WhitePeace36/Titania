@@ -365,7 +365,7 @@ void pointer_window_destroyed(HWND h);
 void rawinput_window_destroyed(HWND h);
 void pointer_defwndproc_touch(LPARAM lp);
 void pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id);
-void pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags);
+void pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags, DWORD mouse_data = 0);
 bool hwnd_matches(HWND filter, HWND h);
 extern __thread ULONG_PTR injected_extra;
 extern __thread LPARAM last_msg_extra;
@@ -475,7 +475,6 @@ void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool same_input_queue(DWORD a, DWORD b);
 bool is_interactive_winsta(void);
 void clip_cursor_reset(void);
-bool is_ncdestroying(HWND h);
 bool is_unlinked_window(const tt_window *w);
 void attached_queue_tids(DWORD tid, std::vector<DWORD> &out);
 void cursor_on_attach(DWORD from, DWORD to);
@@ -514,7 +513,7 @@ static inline LONG_PTR extra_read(tt_window *w, int idx, size_t n)
 }
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
 void activate_change(tt_window *nw, bool click_active = false);
-WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move);
+WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked = true);
 void placement_forget(HWND h);
 void placement_on_show(tt_window *w, bool was_min, bool was_max);
 bool placement_get_min_pos(HWND h, POINT *pt);

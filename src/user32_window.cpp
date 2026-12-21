@@ -1147,18 +1147,12 @@ void tt_user32::windows_thread_exit(tt_thread *t)
             destroy_window(c, DESTROY_THREAD_END);
     }
 }
-static __thread HWND ncdestroy_stack[16];
-static __thread int ncdestroy_depth;
-bool tt_user32::is_ncdestroying(HWND h)
-{
-    for (int i = 0; i < ncdestroy_depth; i++) if (ncdestroy_stack[i] == h) return true;
-    return false;
-}
 bool tt_user32::is_unlinked_window(const tt_window *w)
 {
     if (!w) return false;
-    if (is_ncdestroying(w->hwnd)) return true;
-    return w->parent && !tt_window_get(w->parent) && !tt_xwin_owner(w->parent, NULL);
+    if (__atomic_load_n(&w->ncdestroying, __ATOMIC_ACQUIRE)) return true;
+    return w->parent && w->parent != tt_GetDesktopWindow() && w->parent != HWND_FROM_INDEX(MESSAGE_INDEX) &&
+           !tt_window_get(w->parent) && !tt_xwin_owner(w->parent, NULL);
 }
 static tt_window *next_active_zorder(tt_window *skip, bool allow_other_thread, bool skip_minimized)
 {
@@ -1241,16 +1235,24 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     bool top_owner = !w->parent && !tt_is_child(w);
     if (messages) { if (top_owner) destroy_children(h, true, true); }   /* owned windows of top-level first */
-    else FOR_WINDOWS(c) if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->thread != w->thread) {
-        if (c->parent == h) {
-            /* Other-thread children survive parent thread exit as hidden orphaned windows until
-             * the child's thread next pumps messages (Win11 user32:win:867,990; user32_585). */
-            c->visible = false;
-            c->style &= ~WS_VISIBLE;
-            destroy_on_thread(c->thread, c->hwnd);
-        } else if (top_owner && c->owner == h && (!c->parent || c->parent == tt_GetDesktopWindow())) {
-            destroy_on_thread(c->thread, c->hwnd);
+    else {
+        HWND desk = tt_GetDesktopWindow();
+        std::vector<std::pair<tt_thread *, HWND>> xdestroy;
+        pthread_mutex_lock(&win_lock);
+        for (tt_window *c = win_first; c; c = c->lnext) {
+            if (__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) || c->thread == w->thread) continue;
+            if (c->parent == h) {
+                /* Other-thread children survive parent thread exit as hidden orphaned windows until
+                 * the child's thread next pumps messages (Win11 user32:win:867,990; user32_585). */
+                c->visible = false;
+                __atomic_and_fetch(&c->style, ~(DWORD)WS_VISIBLE, __ATOMIC_RELEASE);
+                xdestroy.push_back({ c->thread, c->hwnd });
+            } else if (top_owner && c->owner == h && (!c->parent || c->parent == desk)) {
+                xdestroy.push_back({ c->thread, c->hwnd });
+            }
         }
+        pthread_mutex_unlock(&win_lock);
+        for (auto &o : xdestroy) destroy_on_thread(o.first, o.second);
     }
     w->in_create = false;
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
@@ -1262,10 +1264,8 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     if (messages) {
         destroy_children(h, false, top_owner);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
-        bool pushed = ncdestroy_depth < 16;
-        if (pushed) ncdestroy_stack[ncdestroy_depth++] = h;
+        __atomic_store_n(&w->ncdestroying, true, __ATOMIC_RELEASE);
         call_wndproc(w, WM_NCDESTROY, 0, 0);
-        if (pushed) ncdestroy_depth--;
     }
     bool uncover = was_vis && (tt_is_child(w));
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one

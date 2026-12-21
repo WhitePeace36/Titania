@@ -533,12 +533,255 @@ static void test_win_and_msg(void)
     UnregisterClassW(L"W1416NcPaint", wnp.hInstance);
 }
 
+/* 5. Review follow-ups (#622): desktop-parented WS_CHILD, cross-thread WM_NCDESTROY,
+ *    SPI_GET/SETDESKWALLPAPER safety & ACP, timer QS/SetTimer reset, concurrent thread-exit
+ *    style update, pointer query ERROR_NOACCESS, two-thread PT_MOUSE isolation & X-buttons. */
+static HANDLE g_xncd_in, g_xncd_done;
+static HWND g_xncd_hwnd;
+static int g_xncd_swp_ok, g_xncd_sp_ok, g_xncd_cw_ok;
+static LRESULT CALLBACK xncd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NCDESTROY) {
+        SetEvent(g_xncd_in);
+        WaitForSingleObject(g_xncd_done, 5000);
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static DWORD WINAPI xncd_worker(void *arg)
+{
+    (void)arg;
+    WaitForSingleObject(g_xncd_in, 5000);
+    SetLastError(0);
+    g_xncd_swp_ok = (!SetWindowPos(g_xncd_hwnd, HWND_TOPMOST, 0, 0, 20, 20, SWP_NOMOVE | SWP_NOSIZE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    g_xncd_sp_ok = (!SetParent(g_xncd_hwnd, GetDesktopWindow()) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    g_xncd_cw_ok = (!CreateWindowExW(0, L"static", L"", WS_CHILD, 0, 0, 10, 10, g_xncd_hwnd, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetEvent(g_xncd_done);
+    return 0;
+}
+struct te_ctx { HANDLE ready, go; HWND top; };
+static DWORD WINAPI te_parent_thread(void *arg)
+{
+    struct te_ctx *c = (struct te_ctx *)arg;
+    c->top = CreateWindowExW(0, L"static", L"", WS_POPUP | WS_VISIBLE, 0, 0, 60, 60, NULL, NULL, NULL, NULL);
+    SetEvent(c->ready);
+    WaitForSingleObject(c->go, 5000);
+    return 0;
+}
+struct mip_t2_ctx { HANDLE go, done; HWND w2; BOOL ok; HWND target; };
+static DWORD WINAPI mip_thread2(void *arg)
+{
+    struct mip_t2_ctx *c = (struct mip_t2_ctx *)arg;
+    typedef BOOL (WINAPI *gpi_t)(UINT32, POINTER_INFO *);
+    gpi_t pGpi = (gpi_t)GetProcAddress(GetModuleHandleA("user32.dll"), "GetPointerInfo");
+    c->w2 = CreateWindowExW(0, L"static", L"", WS_POPUP | WS_VISIBLE, 300, 300, 100, 100, NULL, NULL, NULL, NULL);
+    SetCursorPos(350, 350);
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    POINTER_INFO pi = { 0 };
+    c->ok = pGpi && pGpi(1, &pi);
+    c->target = pi.hwndTarget;
+    SetEvent(c->done);
+    WaitForSingleObject(c->go, 5000);
+    DestroyWindow(c->w2);
+    return 0;
+}
+static void CALLBACK dummy_tproc(HWND h, UINT m, UINT_PTR id, DWORD t) { (void)h; (void)m; (void)id; (void)t; }
+
+static void test_review_followups(void)
+{
+    /* #1a: desktop-parented WS_CHILD is NOT unlinked */
+    HWND dch = CreateWindowExW(0, L"static", L"", WS_CHILD, 5, 5, 40, 40, GetDesktopWindow(), NULL, NULL, NULL);
+    CHECK(dch != NULL);
+    CHECK(SetWindowPos(dch, NULL, 10, 10, 50, 50, SWP_NOZORDER | SWP_NOACTIVATE));
+    HWND sub = CreateWindowExW(0, L"static", L"", WS_CHILD, 0, 0, 10, 10, dch, NULL, NULL, NULL);
+    CHECK(sub != NULL);
+    HWND host = CreateWindowExW(0, L"static", L"", WS_POPUP, 0, 0, 80, 80, NULL, NULL, NULL, NULL);
+    CHECK(SetParent(dch, host) != NULL);
+    DestroyWindow(sub);
+    DestroyWindow(dch);
+    DestroyWindow(host);
+
+    /* #1b: cross-thread WM_NCDESTROY rejection */
+    WNDCLASSW wxc = { 0 };
+    wxc.lpfnWndProc = xncd_proc;
+    wxc.hInstance = GetModuleHandleW(NULL);
+    wxc.lpszClassName = L"W1416XNcd";
+    RegisterClassW(&wxc);
+    g_xncd_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_xncd_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_xncd_hwnd = CreateWindowExW(0, L"W1416XNcd", L"", WS_POPUP, 0, 0, 40, 40, NULL, NULL, wxc.hInstance, NULL);
+    HANDLE xth = CreateThread(NULL, 0, xncd_worker, NULL, 0, NULL);
+    DestroyWindow(g_xncd_hwnd);
+    WaitForSingleObject(xth, 5000);
+    CloseHandle(xth);
+    CloseHandle(g_xncd_in);
+    CloseHandle(g_xncd_done);
+    UnregisterClassW(L"W1416XNcd", wxc.hInstance);
+    CHECK(g_xncd_swp_ok && g_xncd_sp_ok && g_xncd_cw_ok);
+
+    /* #2: SPI_GETDESKWALLPAPER short wide NUL, ACP round-trip, page-straddling fault guard */
+    CHECK(SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void *)L"C:\\w1416_long.bmp", 0));
+    WCHAR wshort[6];
+    memset(wshort, 0xCC, sizeof(wshort));
+    CHECK(SystemParametersInfoW(SPI_GETDESKWALLPAPER, 4, wshort, 0));
+    CHECK(wshort[3] == 0 && wcscmp(wshort, L"C:\\") == 0);
+    wshort[0] = L'X';
+    CHECK(SystemParametersInfoW(SPI_GETDESKWALLPAPER, 1, wshort, 0));
+    CHECK(wshort[0] == 0);
+    /* Non-ASCII ACP -> UTF-16 round-trip (Windows-1252: 0xE9 == U+00E9 'é') */
+    if (GetACP() == 1252) {
+        CHECK(SystemParametersInfoA(SPI_SETDESKWALLPAPER, 0, (void *)"C:\\caf\xe9.bmp", 0));
+        WCHAR wout[32] = { 0 };
+        CHECK(SystemParametersInfoW(SPI_GETDESKWALLPAPER, 32, wout, 0));
+        CHECK(wcscmp(wout, L"C:\\caf\u00e9.bmp") == 0);
+        char aout[32] = { 0 };
+        CHECK(SystemParametersInfoA(SPI_GETDESKWALLPAPER, 32, aout, 0));
+        CHECK(strcmp(aout, "C:\\caf\xe9.bmp") == 0);
+    }
+    /* Page-straddling non-terminated string into PAGE_NOACCESS guard page */
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    char *pages = (char *)VirtualAlloc(NULL, si.dwPageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pages != NULL);
+    if (pages) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(pages + si.dwPageSize, si.dwPageSize, PAGE_NOACCESS, &oldp));
+        memset(pages + si.dwPageSize - 8, 'A', 8);
+        SetLastError(0);
+        CHECK(!SystemParametersInfoA(SPI_SETDESKWALLPAPER, 0, pages + si.dwPageSize - 8, 0));
+        CHECK(GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        CHECK(!SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, pages + si.dwPageSize - 8, 0));
+        CHECK(GetLastError() == ERROR_NOACCESS);
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
+    CHECK(SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, (void *)L"", 0));
+
+    /* #3: GetQueueStatus(QS_POSTMESSAGE|QS_TIMER) after PM_NOREMOVE + SetTimer interval/proc reset */
+    HWND tw = CreateWindowExW(0, L"static", L"", WS_POPUP, 0, 0, 20, 20, NULL, NULL, NULL, NULL);
+    pump();
+    GetQueueStatus(QS_ALLINPUT);
+    CHECK(SetTimer(tw, 99, 10, NULL) == 99);
+    Sleep(35);
+    MSG tm = { 0 };
+    CHECK(PeekMessageW(&tm, tw, WM_TIMER, WM_TIMER, PM_NOREMOVE) && tm.wParam == 99);
+    DWORD qs = GetQueueStatus(QS_POSTMESSAGE | QS_TIMER);
+    /* GetQueueStatus: HIWORD = currently in queue, LOWORD = newly added since last look */
+    CHECK(LOWORD(qs) == 0);
+    CHECK((HIWORD(qs) & QS_TIMER) != 0 && (HIWORD(qs) & QS_POSTMESSAGE) == 0);
+    /* Resetting existing timer with long interval + new proc purges materialized entry */
+    CHECK(SetTimer(tw, 99, 60000, dummy_tproc) == 99);
+    CHECK(!PeekMessageW(&tm, tw, WM_TIMER, WM_TIMER, PM_REMOVE));
+    DWORD qs2 = GetQueueStatus(QS_POSTMESSAGE | QS_TIMER);
+    CHECK((HIWORD(qs2) & QS_TIMER) == 0 && (LOWORD(qs2) & QS_TIMER) == 0);
+    KillTimer(tw, 99);
+    DestroyWindow(tw);
+
+    /* #4: concurrent child style updates during parent thread exit */
+    struct te_ctx tc = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+    HANDLE pth = CreateThread(NULL, 0, te_parent_thread, &tc, 0, NULL);
+    WaitForSingleObject(tc.ready, 5000);
+    HWND xch = CreateWindowExW(0, L"static", L"", WS_CHILD | WS_VISIBLE, 0, 0, 20, 20, tc.top, NULL, NULL, NULL);
+    CHECK(xch != NULL);
+    SetEvent(tc.go);
+    while (WaitForSingleObject(pth, 0) == WAIT_TIMEOUT)
+        SetWindowLongW(xch, GWL_STYLE, (GetWindowLongW(xch, GWL_STYLE) & ~(LONG)WS_BORDER) | WS_CLIPSIBLINGS);
+    CloseHandle(pth);
+    CloseHandle(tc.ready);
+    CloseHandle(tc.go);
+    CHECK(IsWindow(xch));
+    /* Ensure PeekMessage reaps the orphaned child cleanly */
+    MSG rm;
+    PeekMessageW(&rm, xch, 0, 0, PM_REMOVE);
+    CHECK(!IsWindow(xch));
+
+    /* #6 & #7: pointer query ERROR_NOACCESS, two-thread PT_MOUSE isolation, X-button & combined flags */
+    typedef BOOL (WINAPI *gpi_t)(UINT32, POINTER_INFO *);
+    typedef BOOL (WINAPI *gpih_t)(UINT32, UINT32 *, POINTER_INFO *);
+    typedef BOOL (WINAPI *gpfi_t)(UINT32, UINT32 *, POINTER_INFO *);
+    typedef BOOL (WINAPI *gpfih_t)(UINT32, UINT32 *, UINT32 *, POINTER_INFO *);
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    gpi_t pGpi = (gpi_t)GetProcAddress(u32, "GetPointerInfo");
+    gpih_t pGpih = (gpih_t)GetProcAddress(u32, "GetPointerInfoHistory");
+    gpfi_t pGpfi = (gpfi_t)GetProcAddress(u32, "GetPointerFrameInfo");
+    gpfih_t pGpfih = (gpfih_t)GetProcAddress(u32, "GetPointerFrameInfoHistory");
+    if (pGpi && pGpih && pGpfi && pGpfih) {
+        UINT32 ec = 1, pc = 1;
+        POINTER_INFO *bad = (POINTER_INFO *)(uintptr_t)0xdeadbeef;
+        SetLastError(0);
+        CHECK(!pGpih(1, &ec, bad) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        CHECK(!pGpfi(1, &pc, bad) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        CHECK(!pGpfih(1, &ec, &pc, bad) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        CHECK(!pGpih(1, (UINT32 *)(uintptr_t)0xdeadbeef, NULL) && GetLastError() == ERROR_NOACCESS);
+
+        /* Two-thread PT_MOUSE isolation */
+        HWND w1 = CreateWindowExW(0, L"static", L"", WS_POPUP | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        SetCursorPos(50, 50);
+        pump();
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        pump();
+        struct mip_t2_ctx m2 = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL), NULL, FALSE, NULL };
+        HANDLE t2 = CreateThread(NULL, 0, mip_thread2, &m2, 0, NULL);
+        WaitForSingleObject(m2.done, 5000);
+        POINTER_INFO pi1 = { 0 };
+        CHECK(m2.ok && m2.target == m2.w2);
+        CHECK(pGpi(1, &pi1) && pi1.hwndTarget == w1);
+        SetEvent(m2.go);
+        WaitForSingleObject(t2, 5000);
+        CloseHandle(t2);
+        CloseHandle(m2.go);
+        CloseHandle(m2.done);
+
+        /* Combined button flags (LEFTDOWN | RIGHTDOWN) + XBUTTON1 down/up */
+        SetCursorPos(50, 50);
+        pump();
+        INPUT inp[2] = { 0 };
+        inp[0].type = INPUT_MOUSE;
+        inp[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN;
+        inp[1].type = INPUT_MOUSE;
+        inp[1].mi.dwFlags = MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP;
+        SendInput(1, &inp[0], sizeof(INPUT));
+        pump();
+        POINTER_INFO pic = { 0 };
+        CHECK(pGpi(1, &pic));
+        CHECK((pic.pointerFlags & (POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_SECONDBUTTON)) == (POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_SECONDBUTTON));
+        SendInput(1, &inp[1], sizeof(INPUT));
+        pump();
+        INPUT xinp[2] = { 0 };
+        xinp[0].type = INPUT_MOUSE;
+        xinp[0].mi.dwFlags = MOUSEEVENTF_XDOWN;
+        xinp[0].mi.mouseData = XBUTTON1;
+        xinp[1].type = INPUT_MOUSE;
+        xinp[1].mi.dwFlags = MOUSEEVENTF_XUP;
+        xinp[1].mi.mouseData = XBUTTON1;
+        SendInput(1, &xinp[0], sizeof(INPUT));
+        pump();
+        POINTER_INFO pix = { 0 };
+        CHECK(pGpi(1, &pix));
+        CHECK((pix.pointerFlags & POINTER_FLAG_FOURTHBUTTON) != 0 && pix.ButtonChangeType == POINTER_CHANGE_FOURTHBUTTON_DOWN);
+        SendInput(1, &xinp[1], sizeof(INPUT));
+        pump();
+        CHECK(pGpi(1, &pix));
+        CHECK((pix.pointerFlags & POINTER_FLAG_FOURTHBUTTON) == 0 && pix.ButtonChangeType == POINTER_CHANGE_FOURTHBUTTON_UP);
+        DestroyWindow(w1);
+    }
+}
+
 int main(void)
 {
     test_dinput_scancode0();
     test_sysparams();
     test_input();
     test_win_and_msg();
+    test_review_followups();
     if (fails) {
         printf("WAVE_1416_CONF_USER32_DINPUT FAIL (%d/%d failed)\n", fails, checks);
         return 1;

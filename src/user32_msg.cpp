@@ -708,7 +708,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
                 if (pass != ((c & QS_KEY_) ? 1 : 0)) continue;   /* any filter; input-ordered ones with the input */
                 if ((c & QS_KEY_) && key_skipped < pos) continue;
             } else {
-                if (pass == 0 ? !(c & QS_POSTED_) : (c & QS_POSTED_)) continue;
+                if (pass == 0 ? !(c & (QS_POSTED_ | QS_TIMER_)) : (c & (QS_POSTED_ | QS_TIMER_))) continue;
                 if (!(c & mask) || !hwnd_matches(filter, m->hwnd) || !range_matches(fmin, fmax, m->message)) {
                     if (key_class(c, m->message) && pos < key_skipped) key_skipped = pos;
                     continue;
@@ -825,13 +825,12 @@ paint:
                         int slot = q->tail;
                         q->ring[slot] = *out;
                         q->hw[slot] = false;
-                        q->qs[slot] = QS_POSTED_ | QS_TIMER_;
+                        q->qs[slot] = QS_TIMER_;
                         q->xc[slot] = 0;
                         q->pointer_frame_id[slot] = 0;
                         q->extra[slot] = 0;
                         q->input_src[slot] = 0;
                         __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
-                        __atomic_or_fetch(&q->changed, qs_report(QS_TIMER_), __ATOMIC_RELEASE);
                         hit->due = now + (uint64_t)(hit->ms ? hit->ms : 1) * 10000ull;
                         heap_update(ts->heap, hit->heap_idx, old_due);
                         timers_changed_locked(q);
@@ -1734,6 +1733,30 @@ static WINAPI BOOL tt_IsGUIThread(BOOL convert)
  * TIMERV_DEFAULT_COALESCING (0), TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX
  * (0x7FFFFFF5) with clamped_ms + tol <= USER_TIMER_MAXIMUM (0x7FFFFFFF). */
 static constexpr int MAX_QUEUE_TIMERS = 10000;
+static void purge_materialized_timer_locked(struct tt_msgq *q, HWND h, UINT_PTR id, bool sys)
+{
+    UINT tmsg = sys ? 0x0118u : (UINT)WM_TIMER;
+    bool dropped = false;
+    int w = q->head;
+    int new_mm = -1;
+    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+        if (q->qs[r] == QS_TIMER_ && q->ring[r].message == tmsg && q->ring[r].hwnd == h && q->ring[r].wParam == id) {
+            dropped = true;
+            continue;
+        }
+        if (r == q->coalesce_mm_idx) new_mm = w;
+        if (w != r) {
+            q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r];
+            q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
+        }
+        w = (w + 1) % QMAX;
+    }
+    if (dropped) {
+        q->coalesce_mm_idx = new_mm;
+        __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+        internal_left_locked(q, QS_TIMER_);
+    }
+}
 WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
 {
     if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
@@ -1806,6 +1829,7 @@ WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG 
         t->ms = ms;
         t->due = due;
         heap_update(ts->heap, t->heap_idx, prev_due);
+        purge_materialized_timer_locked(q, h, id, sys);
     }
     timers_changed_locked(q);
     msgq_unlock(q);
@@ -1837,22 +1861,7 @@ WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
             heap_remove(ts->heap, t->heap_idx);
             free(t);
             if (q->timer_count > 0) q->timer_count--;
-            /* Purge any materialized (PM_NOREMOVE-cached) WM_TIMER for this timer without touching PostMessage(WM_TIMER). */
-            UINT tmsg = sys ? 0x0118u : (UINT)WM_TIMER;
-            int w = q->head;
-            int new_mm = -1;
-            for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
-                if ((q->qs[r] & (QS_POSTED_ | QS_TIMER_)) == (QS_POSTED_ | QS_TIMER_) && q->ring[r].message == tmsg && q->ring[r].hwnd == h && q->ring[r].wParam == id)
-                    continue;
-                if (r == q->coalesce_mm_idx) new_mm = w;
-                if (w != r) {
-                    q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r];
-                    q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
-                }
-                w = (w + 1) % QMAX;
-            }
-            q->coalesce_mm_idx = new_mm;
-            __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+            purge_materialized_timer_locked(q, h, id, sys);
             timers_changed_locked(q);
             removed = true;
         }

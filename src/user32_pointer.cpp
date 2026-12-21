@@ -761,14 +761,16 @@ static BOOL query_single_pointer(UINT32 id, DWORD query_type, void *out)
 
 static BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *entriesCount, void *out)
 {
-    if (!id || !entriesCount || !tt_mem_writable(entriesCount, sizeof *entriesCount)) return no_pointer();
+    if (!id || !entriesCount) return no_pointer();
+    if (!tt_mem_writable(entriesCount, sizeof *entriesCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 cap = 0;
     memcpy(&cap, entriesCount, sizeof cap);
     if (cap && !out) return no_pointer();
     size_t esz = elem_size_for(query_type);
     if (out && cap) {
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cap, esz, &bytes) || !tt_mem_writable(out, bytes)) return no_pointer();
+        if (!tt::checked_mul((size_t)cap, esz, &bytes)) return no_pointer();
+        if (!tt_mem_writable(out, bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
 
     pthread_mutex_lock(&pointer_lock);
@@ -788,14 +790,16 @@ static BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *entriesCo
 
 static BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *pointerCount, void *out)
 {
-    if (!id || !pointerCount || !tt_mem_writable(pointerCount, sizeof *pointerCount)) return no_pointer();
+    if (!id || !pointerCount) return no_pointer();
+    if (!tt_mem_writable(pointerCount, sizeof *pointerCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 cap = 0;
     memcpy(&cap, pointerCount, sizeof cap);
     if (cap && !out) return no_pointer();
     size_t esz = elem_size_for(query_type);
     if (out && cap) {
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cap, esz, &bytes) || !tt_mem_writable(out, bytes)) return no_pointer();
+        if (!tt::checked_mul((size_t)cap, esz, &bytes)) return no_pointer();
+        if (!tt_mem_writable(out, bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
 
     pthread_mutex_lock(&pointer_lock);
@@ -829,9 +833,9 @@ static BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *pointerCoun
 
 static BOOL query_pointer_frame_history(UINT32 id, DWORD query_type, UINT32 *entriesCount, UINT32 *pointerCount, void *out)
 {
-    if (!id || !entriesCount || !pointerCount ||
-        !tt_mem_writable(entriesCount, sizeof *entriesCount) ||
-        !tt_mem_writable(pointerCount, sizeof *pointerCount)) return no_pointer();
+    if (!id || !entriesCount || !pointerCount) return no_pointer();
+    if (!tt_mem_writable(entriesCount, sizeof *entriesCount) ||
+        !tt_mem_writable(pointerCount, sizeof *pointerCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 ecap = 0, pcap = 0;
     memcpy(&ecap, entriesCount, sizeof ecap);
     memcpy(&pcap, pointerCount, sizeof pcap);
@@ -840,8 +844,8 @@ static BOOL query_pointer_frame_history(UINT32 id, DWORD query_type, UINT32 *ent
     if (out && ecap && pcap) {
         size_t total = 0, bytes = 0;
         if (!tt::checked_mul((size_t)ecap, (size_t)pcap, &total) ||
-            !tt::checked_mul(total, esz, &bytes) ||
-            !tt_mem_writable(out, bytes)) return no_pointer();
+            !tt::checked_mul(total, esz, &bytes)) return no_pointer();
+        if (!tt_mem_writable(out, bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
 
     pthread_mutex_lock(&pointer_lock);
@@ -991,9 +995,12 @@ void tt_user32::pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id)
     tls_ptr_id = pointer_id;
 }
 
-void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags)
+void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags, DWORD mouse_data)
 {
     if (__atomic_load_n(&mouse_in_pointer_state, __ATOMIC_ACQUIRE) != 1) return;
+    if ((mouse_flags & (0x0080u | 0x0100u)) && !(mouse_data & 3u) &&
+        !(mouse_flags & (0x0001u | 0x0002u | 0x0004u | 0x0008u | 0x0010u | 0x0020u | 0x0040u)))
+        return;
     if (!target) target = window_from_point(pt);
     uint64_t now_qpc = tt_qpc_fast_100ns();
     DWORD now_ms = (DWORD)((now_qpc + tt_tick_offset_100ns) / 10000);
@@ -1015,11 +1022,19 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags)
     DWORD old_btn = mip_buttons;
     DWORD bchg = 0;
     if (mouse_flags & 0x0002u) { mip_buttons |= 0x0010u; bchg = 1; }
-    else if (mouse_flags & 0x0004u) { mip_buttons &= ~0x0010u; bchg = 2; }
-    else if (mouse_flags & 0x0008u) { mip_buttons |= 0x0020u; bchg = 3; }
-    else if (mouse_flags & 0x0010u) { mip_buttons &= ~0x0020u; bchg = 4; }
-    else if (mouse_flags & 0x0020u) { mip_buttons |= 0x0040u; bchg = 5; }
-    else if (mouse_flags & 0x0040u) { mip_buttons &= ~0x0040u; bchg = 6; }
+    if (mouse_flags & 0x0004u) { mip_buttons &= ~0x0010u; bchg = 2; }
+    if (mouse_flags & 0x0008u) { mip_buttons |= 0x0020u; bchg = 3; }
+    if (mouse_flags & 0x0010u) { mip_buttons &= ~0x0020u; bchg = 4; }
+    if (mouse_flags & 0x0020u) { mip_buttons |= 0x0040u; bchg = 5; }
+    if (mouse_flags & 0x0040u) { mip_buttons &= ~0x0040u; bchg = 6; }
+    if (mouse_flags & 0x0080u) {
+        if (mouse_data & 1u) { mip_buttons |= 0x0080u; bchg = 7; }
+        if (mouse_data & 2u) { mip_buttons |= 0x0100u; bchg = 9; }
+    }
+    if (mouse_flags & 0x0100u) {
+        if (mouse_data & 1u) { mip_buttons &= ~0x0080u; bchg = 8; }
+        if (mouse_data & 2u) { mip_buttons &= ~0x0100u; bchg = 10; }
+    }
     bool was_c = old_btn != 0, now_c = mip_buttons != 0;
     UINT wm;
     DWORD pflags = 0x00000002u /* POINTER_FLAG_INRANGE */ | mip_buttons;
@@ -1056,8 +1071,9 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags)
     fc.cursorId = 0;
     fc.transform = { { {1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1} } };
     frame.contacts.push_back(fc);
+    DWORD owner_tid = frame.owner_tid;
     frame_ring.erase(std::remove_if(frame_ring.begin(), frame_ring.end(),
-        [](const PointerFrame &f) { return f.pointerType == PT_MOUSE_; }), frame_ring.end());
+        [owner_tid](const PointerFrame &f) { return f.pointerType == PT_MOUSE_ && f.owner_tid == owner_tid; }), frame_ring.end());
     if (frame_ring.size() >= MAX_POINTER_FRAMES) frame_ring.erase(frame_ring.begin());
     frame_ring.push_back(std::move(frame));
     pthread_mutex_unlock(&pointer_lock);

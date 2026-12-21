@@ -79,6 +79,7 @@ typedef struct tt_window {
     bool owns_windows;         /* wlhints: a window it owns was mapped (EnableWindow updates their modal state) */
     bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
     bool destroy_sent;         /* had its WM_DESTROY (a child: along with its parent's) */
+    bool ncdestroying;         /* in WM_NCDESTROY: unlinked from window tree (rejects SetWindowPos/SetParent/CreateWindowEx) */
     bool hidden_by_owner;      /* hidden by ShowOwnedPopups(FALSE): ShowOwnedPopups(TRUE) shows it again */
     bool dwm_cloaked;          /* DwmSetWindowAttribute(DWMWA_CLOAK): DWMWA_CLOAKED reports DWM_CLOAKED_APP */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
