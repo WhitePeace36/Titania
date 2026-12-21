@@ -3259,7 +3259,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (dpiy <= 0) dpiy = 96;
         int tpp_x = std::max(1, 1440 / dpix);
         int tpp_y = std::max(1, 1440 / dpiy);
-        int avail_w = (int)std::clamp<int64_t>(((int64_t)fr->rc.right - (int64_t)fr->rc.left) / tpp_x, 1, 0x3FFFFFFF);
+        int raw_w = (int)std::clamp<int64_t>(((int64_t)fr->rc.right - (int64_t)fr->rc.left) / tpp_x, 1, 0x3FFFFFFF);
+        int avail_w = std::max(1, raw_w - (2 + e->lmargin + e->rmargin));
         int avail_h = (int)std::clamp<int64_t>(((int64_t)fr->rc.bottom - (int64_t)fr->rc.top) / tpp_y, 0, 0x3FFFFFFF);
         int n = len(e);
         int start = std::max(0, (int)fr->chrg.cpMin);

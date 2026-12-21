@@ -2713,9 +2713,13 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
     if (!c) return PDH_INVALID_HANDLE_;
     if (type) *type = c->desc->perf_type;
     if (c->instances.empty() || !c->instances[0].samples) {
-        v->CStatus = 0xC0000BFAu;   /* Win11 26100 before the first PdhCollectQueryData (observed) */
-        v->largeValue = 0;
-        return PDH_INVALID_DATA_;
+        if (c->desc->needs_two_samples) {
+            v->CStatus = 0xC0000BFAu;   /* Win11 26100 before the first PdhCollectQueryData on rate counters */
+            v->largeValue = 0;
+            return PDH_INVALID_DATA_;
+        }
+        store_fmt_value(fmt, 0.0, v);
+        return PDH_CSTATUS_VALID_DATA_;
     }
     const inst_sample &is = c->instances[0];
     const PDH_RAW_COUNTER_ *r2 = (is.samples >= 2) ? &is.prev : nullptr;

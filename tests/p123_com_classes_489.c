@@ -857,8 +857,8 @@ static void test_activeds_and_adsldp(void)
     CHECK(CoCreateInstance(&CLSID_ADSystemInfo_, NULL, CLSCTX_INPROC_SERVER, &IID_IADsADSystemInfo_, (void **)&si) == S_OK);
     if (si) {
         BSTR b = NULL;
-        CHECK(si->lpVtbl->get_UserName(si, &b) == S_OK && b && wcsncmp(b, L"CN=", 3) == 0); SysFreeString(b);
-        CHECK(si->lpVtbl->get_ComputerName(si, &b) == S_OK && b && wcsncmp(b, L"CN=", 3) == 0); SysFreeString(b);
+        CHECK(si->lpVtbl->get_UserName(si, &b) == HRESULT_FROM_WIN32(ERROR_NONE_MAPPED) && b == NULL);
+        CHECK(si->lpVtbl->get_ComputerName(si, &b) == HRESULT_FROM_WIN32(ERROR_CANT_ACCESS_DOMAIN_INFO) && b == NULL);
         CHECK(si->lpVtbl->get_SiteName(si, &b) == S_OK && b && wcslen(b) > 0); SysFreeString(b);
         CHECK(si->lpVtbl->get_DomainShortName(si, &b) == S_OK && b && wcslen(b) > 0); SysFreeString(b);
         VARIANT_BOOL nm = VARIANT_FALSE;

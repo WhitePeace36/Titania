@@ -1416,6 +1416,7 @@ static IRT_MEMBER streampos strstreambuf_seekoff(strstreambuf *self, streamoff o
             rel += pos;
         }
         if (rel > (uint64_t)INT32_MAX) return IRT_EOF;
+        char *orig_pbase = self->base.pbase;
         if (rel > cap) {
             if (!self->dynamic) return IRT_EOF;
             uint64_t need = rel - cap;
@@ -1427,6 +1428,9 @@ static IRT_MEMBER streampos strstreambuf_seekoff(strstreambuf *self, streamoff o
             cap = (uintptr_t)self->base.epptr >= (uintptr_t)self->base.pbase
                   ? (uint64_t)((uintptr_t)self->base.epptr - (uintptr_t)self->base.pbase) : 0;
             if (rel > cap) return IRT_EOF;
+            /* Win11 msvcirt.dll computes target pointer before doallocate() and does not rebase it. */
+            self->base.pptr = orig_pbase + (size_t)rel;
+            return (streampos)rel;
         }
         self->base.pptr = self->base.pbase + (size_t)rel;
         result = (streampos)rel;

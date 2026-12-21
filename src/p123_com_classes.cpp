@@ -5700,15 +5700,6 @@ static std::u16string query_host_computer_name()
     return u"DESKTOP-PC";
 }
 
-static std::u16string query_host_user_name()
-{
-    auto gun = api_fn<BOOL (WINAPI *)(WCHAR *, DWORD *)>("advapi32", "GetUserNameW");
-    WCHAR buf[256] = {};
-    DWORD sz = 256;
-    if (gun && gun(buf, &sz) && sz > 1) return std::u16string((const char16_t *)buf, sz - 1);
-    return u"User";
-}
-
 class ADSystemInfoObj final : public IADsADSystemInfo_ {
     LONG refs_ = 1;
 public:
@@ -5785,16 +5776,29 @@ public:
     HRESULT WINAPI get_UserName(BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
-        std::u16string s = u"CN=" + query_host_user_name() + u",CN=Users,DC=" + query_host_computer_name();
-        *retval = alloc_bstr_u16(s);
+        *retval = nullptr;
+        auto gune = api_fn<BOOLEAN (WINAPI *)(int, WCHAR *, ULONG *)>("secur32", "GetUserNameExW");
+        WCHAR buf[1024] = {};
+        ULONG sz = 1024;
+        if (!gune || !gune(1 /* NameFullyQualifiedDN */, buf, &sz)) {
+            DWORD err = tt_get_last_error();
+            return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : (HRESULT)0x80070534u /* ERROR_NONE_MAPPED */;
+        }
+        *retval = alloc_bstr_u16(std::u16string((const char16_t *)buf));
         return *retval ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_ComputerName(BSTR *retval) override
     {
         if (!retval || !tt_mem_writable(retval, sizeof(BSTR))) return E_POINTER;
-        std::u16string cn = query_host_computer_name();
-        std::u16string s = u"CN=" + cn + u",CN=Computers,DC=" + cn;
-        *retval = alloc_bstr_u16(s);
+        *retval = nullptr;
+        auto gcon = api_fn<BOOLEAN (WINAPI *)(int, WCHAR *, ULONG *)>("secur32", "GetComputerObjectNameW");
+        WCHAR buf[1024] = {};
+        ULONG sz = 1024;
+        if (!gcon || !gcon(1 /* NameFullyQualifiedDN */, buf, &sz)) {
+            DWORD err = tt_get_last_error();
+            return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : (HRESULT)0x80070547u /* ERROR_CANT_ACCESS_DOMAIN_INFO */;
+        }
+        *retval = alloc_bstr_u16(std::u16string((const char16_t *)buf));
         return *retval ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_SiteName(BSTR *retval) override

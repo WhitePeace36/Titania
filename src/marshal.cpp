@@ -1080,17 +1080,15 @@ public:
         bool strong = !(flags & MSHLFLAGS_TABLEWEAK);
         bool add_weak = !strong && !from_proxy_; /* Marshaling a client proxy TABLEWEAK does not add a server weak ref (marshal.c:1170) */
         uint64_t cookie = 0;
-        if (strong) {
-            if (!stub_add_strong(sm)) { sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
-        }
         bool disc = false;
+        bool reused = false;
+        bool need_add_strong = false;
         {
             tt::ScopedLock l(table_lock);
             if (sm->disconnected) {
                 disc = true;
             } else {
                 if (add_weak) sm->weak_refs++;
-                bool reused = false;
                 if (flags == MSHLFLAGS_NORMAL) {
                     for (auto &e : table) {
                         if (e.oid == sm->oid && e.iid == iid && e.flags == MSHLFLAGS_NORMAL && e.apt == apt) {
@@ -1104,10 +1102,23 @@ public:
                 if (!reused) {
                     cookie = next_cookie++;
                     table_push({ cookie, sm->oid, iid, flags, apt, 1 });
+                    need_add_strong = strong;
                 }
             }
         }
         if (disc) { sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
+        if (need_add_strong && !stub_add_strong(sm)) {
+            {
+                tt::ScopedLock l(table_lock);
+                size_t idx = 0;
+                if (Entry *e = table_find(cookie, &idx)) {
+                    if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
+                    else table_erase_at(idx);
+                }
+            }
+            sm->release_cpp();
+            return CO_E_OBJNOTCONNECTED;
+        }
         StdObjRefWire std_ref{};
         std_ref.flags = 0;
         std_ref.cPublicRefs = (flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)) ? 0u : 5u;
@@ -1131,15 +1142,16 @@ public:
             hr = write_all(st, &sw, sizeof sw);
         }
         if (hr < 0) {
+            bool drop_strong = false;
             {
                 tt::ScopedLock l(table_lock);
                 size_t idx = 0;
                 if (Entry *e = table_find(cookie, &idx)) {
                     if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
-                    else table_erase_at(idx);
+                    else { table_erase_at(idx); drop_strong = strong; }
                 }
             }
-            if (strong) stub_release_strong(sm, true);
+            if (drop_strong) stub_release_strong(sm, true);
             else if (add_weak) stub_release_weak(sm);
         }
         sm->release_cpp();
@@ -1202,8 +1214,10 @@ public:
                         sm->addref_cpp();
                         if (normal) {
                             if (e->marshals > 1) e->marshals--;
-                            else table_erase_at(idx);
-                            adopted_strong = true;
+                            else {
+                                table_erase_at(idx);
+                                adopted_strong = true;
+                            }
                         }
                     } else if (normal) {
                         table_erase_at(idx);
@@ -1282,6 +1296,7 @@ public:
             return CO_E_OBJNOTCONNECTED;
         StubMgr *sm = nullptr;
         DWORD entry_flags = 0;
+        bool drop_ref = false;
         {
             tt::ScopedLock l(table_lock);
             size_t idx = 0;
@@ -1291,11 +1306,16 @@ public:
             sm = stub_find_by_oid_locked(e->oid);
             if (sm) sm->addref_cpp();
             if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
-            else table_erase_at(idx);
+            else {
+                table_erase_at(idx);
+                drop_ref = true;
+            }
         }
         if (sm) {
-            if (entry_flags & MSHLFLAGS_TABLEWEAK) stub_release_weak(sm);
-            else stub_release_strong(sm, true);
+            if (drop_ref) {
+                if (entry_flags & MSHLFLAGS_TABLEWEAK) stub_release_weak(sm);
+                else stub_release_strong(sm, true);
+            }
             sm->release_cpp();
         }
         return S_OK;

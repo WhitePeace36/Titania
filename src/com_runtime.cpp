@@ -677,7 +677,19 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
         HRESULT hr = builtin_or_dll_class_object(clsid, iid, out);
         if (hr != REGDB_E_CLASSNOTREG) return hr;
     }
-    return inproc_from_registry(clsid, ctx, iid, out);
+    HRESULT hr = inproc_from_registry(clsid, ctx, iid, out);
+    if (hr == REGDB_E_CLASSNOTREG && (ctx & CLSCTX_LOCAL_SERVER)) {
+        /* Windows BITS (BackgroundCopyManager 1.0/1.5/2.0) is activated with CLSCTX_LOCAL_SERVER. */
+        static const GUID kBitsClsids[] = {
+            { 0x4991D34B, 0x80A1, 0x4291, { 0x83, 0xB6, 0x33, 0x28, 0x36, 0x6B, 0x90, 0x97 } },
+            { 0xF087771F, 0xD74F, 0x4C1A, { 0xBB, 0x8A, 0xE1, 0x6A, 0xCA, 0x91, 0x24, 0xEA } },
+            { 0x6D18AD12, 0xBDE3, 0x4393, { 0xB3, 0x11, 0x09, 0x9C, 0x34, 0x6E, 0x6D, 0xF9 } },
+        };
+        for (const GUID &bg : kBitsClsids) {
+            if (clsid == bg) return tt_com_builtin_class_object(clsid, iid, out);
+        }
+    }
+    return hr;
 }
 
 static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kind, const GUID &clsid, HRESULT hr, const void *caller)

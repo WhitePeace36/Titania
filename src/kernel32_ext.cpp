@@ -4636,7 +4636,7 @@ static WINAPI LONG tt_RoInitialize(int type)
     typedef LONG (WINAPI *coinit_t)(void *, DWORD);
     if (type != 0 && type != 1) return (LONG)0x80070057;   /* E_INVALIDARG: only RO_INIT_SINGLETHREADED / MULTITHREADED */
     static void *ci_slot_; coinit_t const ci = (coinit_t)tt_cached_builtin(&ci_slot_, "ole32", "CoInitializeEx");
-    return ci ? ci(NULL, type == 1 ? 0 /* COINIT_MULTITHREADED */ : 2 /* COINIT_APARTMENTTHREADED */) : 0;
+    return ci ? ci(NULL, (type == 1 ? 0 /* COINIT_MULTITHREADED */ : 2 /* COINIT_APARTMENTTHREADED */) | 4 /* COINIT_DISABLE_OLE1DDE */) : 0;
 }
 static WINAPI void tt_RoUninitialize(void)
 {

@@ -1749,7 +1749,7 @@ LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_i
         else info.working_dir = join_path(win_dir(), u"INF");
     }
     info.inf_path = join_path(info.working_dir, info.inf_filename);
-    const ustr &open_path = (sl != ustr::npos) ? inf_in : info.inf_path;
+    const ustr &open_path = (sl != ustr::npos || !search_wdir) ? inf_in : info.inf_path;
 
     info.hinf = sp<void *(WINAPI *)(const WCHAR *, const WCHAR *, UINT, UINT *)>("SetupOpenInfFileW")(
         wc(open_path), nullptr, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);

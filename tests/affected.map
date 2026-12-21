@@ -7308,3 +7308,15 @@ src/combobox.cpp               ^test_conf_midtier_tail_1434\b
 src/wmi.cpp                    ^test_conf_midtier_tail_1434\b
 src/winrt_classes_ext.cpp      ^test_conf_midtier_tail_1434\b
 tests/test_conf_midtier_tail_1434.c ^test_conf_midtier_tail_1434\b
+# Wave 1435: Small-Tail Win11 26100 conformance burn-down
+src/advpack.cpp                ^conf_smalltail_1435\b
+src/com_runtime.cpp            ^conf_smalltail_1435\b
+src/kernel32_ext.cpp           ^conf_smalltail_1435\b
+src/marshal.cpp                ^(marshal|conf_smalltail_1435)\b
+src/msvcirt.cpp                ^conf_smalltail_1435\b
+src/p123_com_classes.cpp       ^(p123_com_classes_489|conf_smalltail_1435)\b
+src/pdh.cpp                    ^conf_smalltail_1435\b
+src/qmgr.cpp                   ^conf_smalltail_1435\b
+src/richedit.cpp               ^(richedit|conf_smalltail_1435)\b
+src/shell_ext.cpp              ^conf_smalltail_1435\b
+tests/test_conf_smalltail_1435.c ^conf_smalltail_1435\b
