@@ -4,6 +4,7 @@
 #include "nt_hook_call.h"
 #include <sys/vfs.h>
 #include <limits>
+#include <unordered_map>
 
 /* ---- byte-range locks (LockFile/LockFileEx, NtLockFile) with Windows' rules, kept process-wide per file (device
  * and inode) so they hold across every handle of the process:
@@ -40,7 +41,14 @@
  *    the end of off_t's range and beyond), as Wine's server does;
  *  - exclusive locks on files the process may not open for writing (held as shared: other processes can
  *    still take shared locks there and read the range), and files on file systems without locks (ENOLCK, ...). */
-struct tt_flock_rec { tt_object *owner; uint64_t off, len; bool excl; ULONG key; };   /* off + len may be 2^64 */
+struct kpt {
+    uint64_t v;
+    bool top;   /* v + 2^64 when top: an end at 2^64 */
+    bool operator<(const kpt &o) const { return top != o.top ? o.top : v < o.v; }
+    bool operator==(const kpt &o) const { return top == o.top && v == o.v; }
+};
+static inline kpt kend(uint64_t off, uint64_t len) { return off && len == 0 - off ? kpt{ 0, true } : kpt{ off + len, false }; }
+struct tt_flock_rec { tt_object *owner; uint64_t off, len; bool excl; ULONG key; kpt max_end; };   /* off + len may be 2^64 */
 struct tt_flocks {
     dev_t dev;
     ino_t ino;
@@ -136,7 +144,75 @@ static void fl_wait_hint(uint32_t sg)   /* flocks_m held, and held again on retu
     syscall(SYS_futex, &hint_sweep_gen, FUTEX_WAIT_PRIVATE, sg, &ts, NULL, 0);
     fl_lock();
 }
-static std::vector<tt_flocks *> flocks_files;                  /* files with a handle that ever locked */
+struct FlockKey {
+    dev_t dev;
+    ino_t ino;
+    bool operator==(const FlockKey &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct FlockKeyHash {
+    size_t operator()(const FlockKey &k) const
+    {
+        uint64_t x = (uint64_t)k.dev * 0x9E3779B97F4A7C15ull ^ (uint64_t)k.ino;
+        x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull;
+        return (size_t)(x ^ (x >> 32));
+    }
+};
+static std::unordered_map<FlockKey, tt_flocks *, FlockKeyHash> flocks_files;   /* files with a handle that ever locked */
+static inline tt_flocks *fl_find_file(dev_t dev, ino_t ino)
+{
+    auto it = flocks_files.find({ dev, ino });
+    return it != flocks_files.end() ? it->second : nullptr;
+}
+/* l->r is sorted by off ascending with prefix-max max_end = max_{j<=i} kend(r[j]):
+ * binary search narrows any overlap check to [lo, hi) in O(log N) + O(overlaps). */
+static void fl_overlap_bounds(const std::vector<tt_flock_rec> &v, uint64_t off, uint64_t len, size_t &lo, size_t &hi)
+{
+    const kpt start = { off, false }, end = kend(off, len);
+    lo = (size_t)(std::upper_bound(v.begin(), v.end(), start,
+        [](const kpt &s, const tt_flock_rec &r) { return s < r.max_end; }) - v.begin());
+    if (!end.top) {
+        hi = (size_t)(std::lower_bound(v.begin() + (ptrdiff_t)lo, v.end(), end.v,
+            [](const tt_flock_rec &r, uint64_t e) { return r.off < e; }) - v.begin());
+    } else {
+        hi = v.size();
+    }
+}
+static size_t fl_insert(std::vector<tt_flock_rec> &v, tt_flock_rec rec)
+{
+    auto it = std::upper_bound(v.begin(), v.end(), rec.off,
+        [](uint64_t o, const tt_flock_rec &r) { return o < r.off; });
+    size_t pos = (size_t)(it - v.begin());
+    kpt prev = pos ? v[pos - 1].max_end : kpt{ 0, false };
+    kpt e = kend(rec.off, rec.len);
+    rec.max_end = prev < e ? e : prev;
+    v.insert(it, rec);
+    for (size_t i = pos + 1; i < v.size(); i++) {
+        if (!(v[i].max_end < v[i - 1].max_end)) break;
+        v[i].max_end = v[i - 1].max_end;
+    }
+    return pos;
+}
+static void fl_erase(std::vector<tt_flock_rec> &v, size_t pos)
+{
+    v.erase(v.begin() + (ptrdiff_t)pos);
+    kpt prev = pos ? v[pos - 1].max_end : kpt{ 0, false };
+    for (size_t i = pos; i < v.size(); i++) {
+        kpt e = kend(v[i].off, v[i].len);
+        kpt m = prev < e ? e : prev;
+        if (m == v[i].max_end) break;
+        v[i].max_end = m;
+        prev = m;
+    }
+}
+static void fl_rebuild_max_end(std::vector<tt_flock_rec> &v)
+{
+    kpt prev = { 0, false };
+    for (auto &r : v) {
+        kpt e = kend(r.off, r.len);
+        if (prev < e) prev = e;
+        r.max_end = prev;
+    }
+}
 static std::vector<lk_wait *> flocks_waits;
 static std::vector<sync_lk_wait *> flocks_sync_waits;
 static int flocks_nwaits;                                       /* waits.size() + sync_waits.size(), read without lock */
@@ -369,11 +445,16 @@ __attribute__((noinline)) bool tt_file::io_lock_conflict(tt_object *o, int fd, c
     {
         FLock g;
         tt_flocks *l = o->u.file.locks;
-        if (!l) for (tt_flocks *f : flocks_files) if (f->dev == st.st_dev && f->ino == st.st_ino) { l = f; break; }
-        if (l) for (auto &r : l->r) {
-            if (!lk_overlap(off, len, r.off, r.len)) continue;
-            bool own = r.owner == o && r.key == key;
-            if (write ? !r.excl || !own : r.excl && !own) return true;
+        if (!l) l = fl_find_file(st.st_dev, st.st_ino);
+        if (l) {
+            size_t lo, hi;
+            fl_overlap_bounds(l->r, off, len, lo, hi);
+            for (size_t i = lo; i < hi; i++) {
+                const tt_flock_rec &r = l->r[i];
+                if (!lk_overlap(off, len, r.off, r.len)) continue;
+                bool own = r.owner == o && r.key == key;
+                if (write ? !r.excl || !own : r.excl && !own) return true;
+            }
         }
         struct flock fl;
         if (others && kernel_range(off, len, &fl)) {
@@ -409,47 +490,59 @@ static int kset(tt_flocks *l, uint64_t off, uint64_t len, short type)
  * another process to take (bug: an unlock dropped the whole range and re-applied the remaining records; a shared
  * lock over the process's own exclusive one downgraded it for a moment). EAGAIN when another process holds a
  * conflicting lock on a piece that had to go up. */
-namespace { struct kpt { uint64_t v; bool top; /* v + 2^64 when top: an end at 2^64 */ bool operator<(const kpt &o) const { return top != o.top ? o.top : v < o.v; } bool operator==(const kpt &o) const { return top == o.top && v == o.v; } }; }
-static kpt kend(uint64_t off, uint64_t len) { return off && len == 0 - off ? kpt{ 0, true } : kpt{ off + len, false }; }
 static int kapply(tt_flocks *l, uint64_t off, uint64_t len)
 {
     if (l->kfd < 0 || !len) return 0;
     const kpt start = { off, false }, end = kend(off, len);
-    std::vector<kpt> pts = { start, end };
-    for (auto &r : l->r) {
+    struct kev { kpt p; int32_t d_excl, d_sh; };
+    std::vector<kev> evs;
+    size_t lo, hi;
+    fl_overlap_bounds(l->r, off, len, lo, hi);
+    int64_t excl_cnt = 0, sh_cnt = 0;
+    for (size_t i = lo; i < hi; i++) {
+        const tt_flock_rec &r = l->r[i];
         if (!r.len || !lk_overlap(off, len, r.off, r.len)) continue;
         kpt a = { r.off, false }, b = kend(r.off, r.len);
-        if (start < a) pts.push_back(a);
-        if (b < end) pts.push_back(b);
+        int32_t de = r.excl ? 1 : 0, ds = r.excl ? 0 : 1;
+        if (start < a) evs.push_back({ a, de, ds });
+        else { excl_cnt += de; sh_cnt += ds; }
+        if (b < end) evs.push_back({ b, -de, -ds });
     }
-    std::sort(pts.begin(), pts.end());
-    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    std::sort(evs.begin(), evs.end(), [](const kev &x, const kev &y) { return x.p < y.p; });
     int res = 0;
-    uint64_t run = pts[0].v;                                /* interval starts are never at 2^64 */
-    short run_type = -1;
-    for (size_t i = 0; i < pts.size(); i++) {
-        short t = -2;                                       /* at the end: flushes the last run */
-        if (i + 1 < pts.size()) {
-            t = F_UNLCK;
-            for (auto &r : l->r)
-                if (r.len && pts[i].v >= r.off && !lk_after(pts[i].v, r.off, r.len)) { if (r.excl) { t = F_WRLCK; break; } t = F_RDLCK; }
+    uint64_t run = off;
+    short run_type = excl_cnt > 0 ? F_WRLCK : (sh_cnt > 0 ? F_RDLCK : F_UNLCK);
+    for (size_t i = 0; i < evs.size(); ) {
+        kpt p = evs[i].p;
+        while (i < evs.size() && evs[i].p == p) {
+            excl_cnt += evs[i].d_excl;
+            sh_cnt += evs[i].d_sh;
+            i++;
         }
+        short t = excl_cnt > 0 ? F_WRLCK : (sh_cnt > 0 ? F_RDLCK : F_UNLCK);
         if (t != run_type) {
-            if (run_type >= 0 && kset(l, run, pts[i].v - run /* wraps to 2^64 - run at the top */, run_type)) res = EAGAIN;
-            run = pts[i].v; run_type = t;
+            if (kset(l, run, p.v - run, run_type)) res = EAGAIN;
+            run = p.v;
+            run_type = t;
         }
     }
+    /* end.v - run wraps to 2^64 - run when end.top is true */
+    if (kset(l, run, end.v - run, run_type)) res = EAGAIN;
     return res;
 }
 /* flocks_m held: 0 granted, 1 held by a handle of this process, 2 held by another process, 3 hint byte busy */
 static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool excl, ULONG key, int *hint_retries, uint32_t *sweep_gen)
 {
-    for (auto &r : l->r)
+    size_t lo, hi;
+    fl_overlap_bounds(l->r, off, len, lo, hi);
+    for (size_t i = lo; i < hi; i++) {
+        const tt_flock_rec &r = l->r[i];
         if (lk_overlap(off, len, r.off, r.len) && (excl || (r.excl && (r.owner != o || r.key != key)))) return 1;
+    }
     if (!hint_set_on(l, hint_retries, sweep_gen)) return 3;   /* sweeper holds counter byte: caller drops lock and retries */
-    l->r.push_back({ o, off, len, excl, key });
+    size_t pos = fl_insert(l->r, { o, off, len, excl, key, { 0, false } });
     if (kapply(l, off, len)) {                              /* another process: back to what the others say */
-        l->r.pop_back();
+        fl_erase(l->r, pos);
         kapply(l, off, len);
         if (l->r.empty()) hint_set_off(l);
         return 2;
@@ -467,17 +560,39 @@ void tt_flocks_release(tt_object *o)
         if (!l) return;
         o->u.file.locks = nullptr;
         std::vector<tt_flock_rec> gone;
-        for (size_t i = 0; i < l->r.size();) if (l->r[i].owner == o) { gone.push_back(l->r[i]); l->r.erase(l->r.begin() + (long)i); } else i++;
+        l->r.erase(std::remove_if(l->r.begin(), l->r.end(), [&](const tt_flock_rec &r) {
+            if (r.owner == o) { gone.push_back(r); return true; }
+            return false;
+        }), l->r.end());
+        if (!gone.empty() && !l->r.empty()) fl_rebuild_max_end(l->r);
         wake = fl_mark_wake(l);
         if (!--l->handles) {
-            for (size_t i = 0; i < flocks_files.size(); i++) if (flocks_files[i] == l) { flocks_files.erase(flocks_files.begin() + (long)i); break; }
+            flocks_files.erase({ l->dev, l->ino });
             if (l->kfd >= 0) { close(l->kfd); l->kfd = -1; }   /* drops its kernel locks */
             hint_set_off(l);
             l->dead = true;
             drop = l;
+        } else if (l->r.empty()) {
+            if (!gone.empty() && l->kfd >= 0) kset(l, 0, UINT64_MAX, F_UNLCK);
+            hint_set_off(l);
         } else {
-            for (auto &r : gone) kapply(l, r.off, r.len);
-            if (l->r.empty()) hint_set_off(l);
+            /* gone is sorted by off: coalesce contiguous/overlapping ranges (never across gaps) */
+            for (size_t i = 0; i < gone.size(); ) {
+                if (!gone[i].len) { i++; continue; }
+                uint64_t coff = gone[i].off;
+                kpt cend = kend(coff, gone[i].len);
+                i++;
+                while (i < gone.size()) {
+                    if (!gone[i].len) { i++; continue; }
+                    kpt ns = { gone[i].off, false };
+                    kpt ne = kend(gone[i].off, gone[i].len);
+                    /* Never form [0, 2^64): its length 2^64 wraps to 0 in uint64_t */
+                    if (cend < ns || (coff == 0 && ne.top)) break;
+                    if (cend < ne) cend = ne;
+                    i++;
+                }
+                kapply(l, coff, cend.v - coff);
+            }
         }
     }
     fl_wake_now(wake);
@@ -636,7 +751,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
     fl_lock();
     tt_flocks *l = o->u.file.locks;
     if (!l) {
-        for (tt_flocks *f : flocks_files) if (f->dev == st.st_dev && f->ino == st.st_ino) { l = f; break; }
+        l = fl_find_file(st.st_dev, st.st_ino);
         if (!l) {
             /* Open the private OFD outside flocks_m (which is a tt_nosuspend lock) */
             fl_unlock();
@@ -646,7 +761,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             fl_lock();
             l = o->u.file.locks;
             if (!l) {
-                for (tt_flocks *f : flocks_files) if (f->dev == st.st_dev && f->ino == st.st_ino) { l = f; break; }
+                l = fl_find_file(st.st_dev, st.st_ino);
                 if (!l) {
                     l = new (std::nothrow) tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false };
                     if (!l) {
@@ -655,7 +770,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                         return FALSE;
                     }
-                    flocks_files.push_back(l);
+                    flocks_files.emplace(FlockKey{ st.st_dev, st.st_ino }, l);
                     kfd = -1;
                 }
                 l->handles++;
@@ -760,12 +875,18 @@ static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key = 0)
         FLock g;
         tt_flocks *l = o->u.file.locks;
         long hit = -1;   /* an exclusive lock goes before a shared one on the same range (Windows) */
-        for (size_t i = 0; l && i < l->r.size(); i++) {
-            tt_flock_rec &r = l->r[i];
-            if (r.owner == o.get() && r.off == off && r.len == len && r.key == key && (hit < 0 || r.excl)) { hit = (long)i; if (r.excl) break; }
+        if (l) {
+            auto it = std::lower_bound(l->r.begin(), l->r.end(), off,
+                [](const tt_flock_rec &r, uint64_t o) { return r.off < o; });
+            for (; it != l->r.end() && it->off == off; ++it) {
+                if (it->owner == o.get() && it->len == len && it->key == key && (hit < 0 || it->excl)) {
+                    hit = (long)(it - l->r.begin());
+                    if (it->excl) break;
+                }
+            }
         }
         if (hit >= 0) {
-            l->r.erase(l->r.begin() + hit);
+            fl_erase(l->r, (size_t)hit);
             kapply(l, off, len);
             if (l->r.empty()) hint_set_off(l);
             wake = fl_mark_wake(l);

@@ -142,7 +142,7 @@ struct Record : Obj {
     struct Table *table = nullptr;
     std::vector<std::pair<ustr, std::shared_ptr<struct Row>>> join_rows;
     DWORD host = 0;                       /* custom action server: the installer's handle of the fetched record */
-    mutable pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    mutable pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     explicit Record(size_t n = 0) : Obj(O_RECORD), f(n + 1) {}
     ~Record() override { if (host && record_host_release) record_host_release(host); pthread_mutex_destroy(&lock); }
     UINT count() const { return (UINT)f.size() - 1; }
@@ -248,7 +248,7 @@ struct Database : Obj {
     std::function<void(std::vector<std::pair<ustr, ustr>> &)> pkg_props_cb;
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
     uint8_t clsid[16] = {};
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Database() : Obj(O_DB) {}
     ~Database() override;
 
@@ -274,6 +274,7 @@ struct Database : Obj {
     UINT commit();
     /* run a query: SELECT rows into out (if given); others modify the database */
     UINT run(const ustr &sql, const Record *params, std::vector<Ptr<Record>> *out);
+    UINT run_locked(const ustr &sql, const Record *params, std::vector<Ptr<Record>> *out);
 };
 
 /* ------------------------------------------------------------------ summary information */
@@ -306,12 +307,13 @@ struct View : Obj {
     bool executed = false;
     int last_error_col = -1;
     UINT last_error = 0;    /* MSIDBERROR */
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     View() : Obj(O_VIEW) {}
     ~View() override { pthread_mutex_destroy(&lock); }
 };
 UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q);
 UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out);
+UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out);
 /* column names and type strings of a prepared SELECT ("s72", "I2", ...) */
 bool sql_columns(Database *db, Query &q, std::vector<ustr> &names, std::vector<ustr> &types);
 bool sql_is_select(const Query &q);
@@ -433,7 +435,7 @@ struct Package : Obj {
     ustr action_name, action_template;       /* cached from INSTALLMESSAGE_ACTIONSTART for ACTIONDATA */
     ustr last_action_rc;                     /* reused field 2 for action start/end INSTALLMESSAGE_INFO */
     std::vector<void *> async_threads;       /* async DLL custom action thread handles */
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     struct LogFile {                         /* Package::log's open log (no open/close per line) */
         FILE *fp = nullptr;
         std::string path;
@@ -446,14 +448,19 @@ struct Package : Obj {
     ~Package() override;                     /* a journal no sequence ended is kept (its backups go) */
 
     ustr prop(const ustr &n);
+    ustr prop_locked(const ustr &n) const;
     void set_prop(const ustr &n, const ustr &v);
     ustr format(const ustr &s);
     int eval_condition(const ustr &cond);    /* MSICONDITION: 0 false, 1 true, 2 none, 3 error */
+    int eval_condition_locked(const ustr &cond);
     UINT do_action(const ustr &action);
     UINT sequence(const ustr &table);
     void resolve_dirs();
+    void resolve_dirs_locked();
     ustr target_path(const ustr &dir);
+    ustr target_path_locked(const ustr &dir);
     ustr source_path(const ustr &dir);
+    ustr source_path_locked(const ustr &dir);
     UINT costing();
     void log(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     int message(int type, Record *rec);      /* MsiProcessMessage */

@@ -93,7 +93,7 @@ ustr db_property(Database *db, const char *name)
     Ptr<Record> prm(new Record(1));
     prm->f[1] = Field::of(S(name));
     std::vector<Ptr<Record>> rows;
-    if (db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) || rows.empty()) return ustr();
+    if (db->run_locked(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) || rows.empty()) return ustr();
     return rows[0]->str(1);
 }
 
@@ -750,7 +750,7 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
             for (; fi < files.size() && (files[fi].first <= last || k + 1 == added.size()); fi++) {
                 Ptr<Record> prm(new Record(2));
                 prm->f[1] = Field::of(next); prm->f[2] = Field::of(files[fi].second);
-                db->run(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
+                db->run_locked(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
                 next++;
             }
             if (cd >= 0) {

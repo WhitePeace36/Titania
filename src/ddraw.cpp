@@ -541,6 +541,7 @@ bool dd_code_ptr_ok(const void *p)
 }
 
 pthread_mutex_t g_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void ddraw_lock_region(void) { tt_mutex_region(&g_lock); }
 struct dd_lock_hold { dd_lock_hold() { pthread_mutex_lock(&g_lock); } ~dd_lock_hold() { pthread_mutex_unlock(&g_lock); } };
 struct Guard {
     dd_lock_hold lock;
@@ -4786,8 +4787,8 @@ HRESULT WINAPI tt_ddraw_DllGetClassObject(const GUID *clsid, const GUID *iid, vo
     return g_factories[k].QueryInterface(*iid, out);
 }
 HRESULT WINAPI tt_ddraw_DllCanUnloadNow(void) { return S_FALSE; }
-void WINAPI tt_AcquireDDThreadLock(void) { pthread_mutex_lock(&g_lock); }
-void WINAPI tt_ReleaseDDThreadLock(void) { pthread_mutex_unlock(&g_lock); }
+void WINAPI tt_AcquireDDThreadLock(void) { tt_mutex_lock_plain(&g_lock); }
+void WINAPI tt_ReleaseDDThreadLock(void) { tt_mutex_unlock_plain(&g_lock); }
 HRESULT WINAPI tt_SetAppCompatData(DWORD, DWORD) { return DD_OK; }
 /* GetSurfaceFromDC (the export): the IDirectDrawSurface (v1) a DC of ours belongs to */
 HRESULT WINAPI tt_ddraw_GetSurfaceFromDC(HDC dc, void **out, HDC *hdc)

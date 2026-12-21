@@ -19,15 +19,6 @@ namespace {
 
 TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
-static void init_rec_mutex(pthread_mutex_t *m)
-{
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(m, &a);
-    pthread_mutexattr_destroy(&a);
-}
-
 static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)
 {
     if (!len) return WBEM_E_INVALID_PARAMETER;
@@ -233,7 +224,7 @@ public:
 
 class WbemDefPath final : public tt::Com<WbemDefPath, IWbemPath> {
     friend class PathKeyList;
-    pthread_mutex_t lock_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string orig_;
     std::u16string server_;
     bool has_server_ = false;
@@ -272,7 +263,7 @@ class WbemDefPath final : public tt::Com<WbemDefPath, IWbemPath> {
     }
 
 public:
-    WbemDefPath() { init_rec_mutex(&lock_); }
+    WbemDefPath() = default;
     ~WbemDefPath()
     {
         if (ftm_) ftm_->Release();

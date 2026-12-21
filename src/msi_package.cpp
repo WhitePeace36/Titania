@@ -177,15 +177,19 @@ ustr version_string(uint64_t v)
 
 /* ------------------------------------------------------------------ properties */
 
-ustr Package::prop(const ustr &n)
+ustr Package::prop_locked(const ustr &n) const
 {
-    tt::ScopedLock l(lock);
     if (in_deferred) {
         auto d = deferred_props.find(n);
         return d == deferred_props.end() ? ustr() : d->second;
     }
     auto it = props.find(n);
     return it == props.end() ? ustr() : it->second;
+}
+ustr Package::prop(const ustr &n)
+{
+    tt::ScopedLock l(lock);
+    return prop_locked(n);
 }
 void Package::set_prop(const ustr &n, const ustr &v)
 {
@@ -197,7 +201,7 @@ void Package::set_prop(const ustr &n, const ustr &v)
     if (dirs.count(n)) dir_set[n] = !v.empty();
     if (costed && (dirs.count(n) || n == u"SourceDir" || n == u"SOURCEDIR")) {
         for (auto &d : dirs) d.second.resolved = false;
-        resolve_dirs();
+        resolve_dirs_locked();
     }
 }
 bool Package::per_machine()
@@ -641,6 +645,7 @@ struct CVal { enum { INT, LIT, SYM } t = LIT; int i = 0; ustr s; };
 struct Cond {
     Package *p;
     const ustr &s;
+    bool locked = false;
     size_t i = 0;
     bool err = false;
     /* '(' and NOT depth: msi.dll's yacc parser has a bounded stack and fails deeper conditions with MSICONDITION_ERROR;
@@ -682,7 +687,7 @@ struct Cond {
         while (i < s.size() && idch(s[i])) i++;
         if (i == b) return false;
         ustr name = s.substr(b, i - b);
-        if (!pre) { v.t = CVal::SYM; v.s = p ? p->prop(name) : ustr(); return true; }
+        if (!pre) { v.t = CVal::SYM; v.s = p ? (locked ? p->prop_locked(name) : p->prop(name)) : ustr(); return true; }
         if (pre == u'%') { v.t = CVal::SYM; v.s = env(name); return true; }
         if (!p) { v.t = CVal::SYM; v.s.clear(); return true; }
         if (pre == u'$' || pre == u'?') {
@@ -786,12 +791,23 @@ struct Cond {
 };
 } // namespace
 
+int Package::eval_condition_locked(const ustr &c)
+{
+    size_t k = 0;
+    while (k < c.size() && (c[k] == u' ' || c[k] == u'\t' || c[k] == u'\r' || c[k] == u'\n')) k++;
+    if (k == c.size()) return 2;   /* MSICONDITION_NONE */
+    Cond e{ this, c, true };
+    bool r = e.expr();
+    e.ws();
+    if (e.err || e.i != c.size()) return 3;
+    return r ? 1 : 0;
+}
 int Package::eval_condition(const ustr &c)
 {
     size_t k = 0;
     while (k < c.size() && (c[k] == u' ' || c[k] == u'\t' || c[k] == u'\r' || c[k] == u'\n')) k++;
     if (k == c.size()) return 2;   /* MSICONDITION_NONE */
-    Cond e{ this, c };
+    Cond e{ this, c, false };
     bool r = e.expr();
     e.ws();
     if (e.err || e.i != c.size()) return 3;
@@ -800,7 +816,7 @@ int Package::eval_condition(const ustr &c)
 
 /* ------------------------------------------------------------------ directories */
 
-void Package::resolve_dirs()
+void Package::resolve_dirs_locked()
 {
     /* resolves one row whose parent is already resolved (or busy: a cycle, or missing) */
     auto one = [&](const ustr &id, Dir &d) {
@@ -809,8 +825,8 @@ void Package::resolve_dirs()
         ustr src_parent, tgt_parent;
         if (!root) { tgt_parent = dirs[d.parent].target; src_parent = dirs[d.parent].source; }
         else {
-            src_parent = with_bs(prop(u"SourceDir"));
-            if (src_parent.empty()) src_parent = with_bs(prop(u"SOURCEDIR"));
+            src_parent = with_bs(prop_locked(u"SourceDir"));
+            if (src_parent.empty()) src_parent = with_bs(prop_locked(u"SOURCEDIR"));
             if (src_parent.empty()) {
                 ustr bp = !package_path.empty() ? package_path : (db ? db->path : ustr());
                 if (!bp.empty()) {
@@ -826,7 +842,7 @@ void Package::resolve_dirs()
             }
         }
         if (pv != props.end() && !pv->second.empty() && dir_set[id]) d.target = with_bs(pv->second);
-        else if (root) d.target = with_bs(id == u"TARGETDIR" ? (prop(u"ROOTDRIVE").empty() ? ustr(u"C:\\") : prop(u"ROOTDRIVE")) : prop(id));
+        else if (root) d.target = with_bs(id == u"TARGETDIR" ? (prop_locked(u"ROOTDRIVE").empty() ? ustr(u"C:\\") : prop_locked(u"ROOTDRIVE")) : prop_locked(id));
         else if (d.target_name == u"." || d.target_name.empty()) d.target = tgt_parent;
         else if (!tgt_parent.empty() && safe_component(d.target_name)) d.target = tgt_parent + d.target_name + u"\\";
         else d.target.clear();
@@ -857,19 +873,34 @@ void Package::resolve_dirs()
     }
     dirs_resolved = true;
 }
-ustr Package::target_path(const ustr &dir)
+void Package::resolve_dirs()
+{
+    tt::ScopedLock l(lock);
+    resolve_dirs_locked();
+}
+ustr Package::target_path_locked(const ustr &dir)
 {
     auto it = dirs.find(dir);
     if (it == dirs.end()) return ustr();
-    if (!it->second.resolved) resolve_dirs();
+    if (!it->second.resolved) resolve_dirs_locked();
     return it->second.target;
+}
+ustr Package::target_path(const ustr &dir)
+{
+    tt::ScopedLock l(lock);
+    return target_path_locked(dir);
+}
+ustr Package::source_path_locked(const ustr &dir)
+{
+    auto it = dirs.find(dir);
+    if (it == dirs.end()) return ustr();
+    if (!it->second.resolved) resolve_dirs_locked();
+    return it->second.source;
 }
 ustr Package::source_path(const ustr &dir)
 {
-    auto it = dirs.find(dir);
-    if (it == dirs.end()) return ustr();
-    if (!it->second.resolved) resolve_dirs();
-    return it->second.source;
+    tt::ScopedLock l(lock);
+    return source_path_locked(dir);
 }
 
 /* ------------------------------------------------------------------ loading tables */
@@ -970,9 +1001,9 @@ UINT Package::costing()
     cost_initialized = true;
     costed = true;
     for (auto &dk : dirs) dk.second.resolved = false;
-    resolve_dirs();
-    ustr pc = product_code(this);
-    bool installed = !prop(u"Installed").empty();
+    resolve_dirs_locked();
+    ustr pc = prop_locked(u"ProductCode");
+    bool installed = !prop_locked(u"Installed").empty();
     /* installed states */
     for (auto &kv : features) kv.second.installed = installed ? feature_registered_state(pc, kv.first) : IS_ABSENT;
     bool any_reg_dir = false;
@@ -1000,12 +1031,12 @@ UINT Package::costing()
     }
     if (any_reg_dir) {
         for (auto &dk : dirs) dk.second.resolved = false;
-        resolve_dirs();
+        resolve_dirs_locked();
     }
     /* feature levels from the Condition table */
     for (auto &r : cond_rows) {
         auto it = features.find(r->str(1));
-        if (it != features.end() && eval_condition(r->str(3)) == 1) it->second.level = r->integer(2);
+        if (it != features.end() && eval_condition_locked(r->str(3)) == 1) it->second.level = r->integer(2);
     }
     std::set<ustr> comp_compressed;
     for (const auto &fl : files)
@@ -1020,13 +1051,13 @@ UINT Package::costing()
         }
     }
     int install_level = 1;
-    { int v; if (stoi_strict(prop(u"INSTALLLEVEL"), v)) install_level = v; }
+    { int v; if (stoi_strict(prop_locked(u"INSTALLLEVEL"), v)) install_level = v; }
     std::vector<ustr> addlocal, remove, reinstall, addsource, adddefault;
-    split_list(prop(u"ADDLOCAL"), addlocal);
-    split_list(prop(u"REMOVE"), remove);
-    split_list(prop(u"REINSTALL"), reinstall);
-    split_list(prop(u"ADDSOURCE"), addsource);
-    split_list(prop(u"ADDDEFAULT"), adddefault);
+    split_list(prop_locked(u"ADDLOCAL"), addlocal);
+    split_list(prop_locked(u"REMOVE"), remove);
+    split_list(prop_locked(u"REINSTALL"), reinstall);
+    split_list(prop_locked(u"ADDSOURCE"), addsource);
+    split_list(prop_locked(u"ADDDEFAULT"), adddefault);
     auto listed = [](const std::vector<ustr> &l, const ustr &f) { for (auto &x : l) if (x == u"ALL" || x == f) return true; return false; };
     bool explicit_sel = !addlocal.empty() || !remove.empty() || !reinstall.empty() || !addsource.empty() || !adddefault.empty();
     for (auto &n : feature_order) {
@@ -1095,7 +1126,7 @@ UINT Package::costing()
             else if (it->second.action == IS_UNKNOWN && (it->second.installed == IS_LOCAL || it->second.installed == IS_SOURCE)) keep = true;
             if (listed(reinstall, fn)) feat_reinstall = true;
         }
-        bool cond_ok = c.condition.empty() || eval_condition(c.condition) != 0;
+        bool cond_ok = c.condition.empty() || eval_condition_locked(c.condition) != 0;
         c.enabled = cond_ok;
         bool c_inst = c.installed == IS_LOCAL || c.installed == IS_SOURCE;
         if ((want_local || want_source) && cond_ok) {
@@ -1119,7 +1150,7 @@ UINT Package::costing()
     for (auto &f : files) {
         auto it = comps.find(f.comp);
         if (it != comps.end() && safe_component(f.name)) {
-            ustr dir = target_path(it->second.dir);
+            ustr dir = target_path_locked(it->second.dir);
             ustr t = dir.empty() ? ustr() : dir + f.name;
             f.target = under_drive_c(t) ? t : ustr();
             if (it->second.action == IS_LOCAL && f.size > 0) req_bytes += (uint64_t)f.size;
@@ -1127,7 +1158,7 @@ UINT Package::costing()
     }
     {
         uint64_t avail = 0, total = 0, freeb = 0;
-        ustr root = prop(u"ROOTDRIVE");
+        ustr root = prop_locked(u"ROOTDRIVE");
         if (root.size() < 2 || root[1] != u':') root = u"C:\\";
         if (k32<BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *)>("GetDiskFreeSpaceExW")(wc(root), &avail, &total, &freeb)) {
             uint64_t avail_512 = avail / 512, req_512 = (req_bytes + 511) / 512;
@@ -4657,11 +4688,11 @@ UINT Package::do_action(const ustr &a)
     if (a == u"CCPSearch") return act_ccp_search(this);
     if (a == u"LaunchConditions") return act_launch_conditions(this);
     if (a == u"FindRelatedProducts") return act_find_related(this);
-    if (a == u"CostInitialize") { tt::ScopedLock l(lock); cost_initialized = true; costed = false; resolve_dirs(); return ERROR_SUCCESS; }
+    if (a == u"CostInitialize") { tt::ScopedLock l(lock); cost_initialized = true; costed = false; resolve_dirs_locked(); return ERROR_SUCCESS; }
     if (a == u"ResolveSource") {
         tt::ScopedLock l(lock);
-        ustr sd = with_bs(prop(u"SourceDir"));
-        if (sd.empty()) sd = with_bs(prop(u"SOURCEDIR"));
+        ustr sd = with_bs(prop_locked(u"SourceDir"));
+        if (sd.empty()) sd = with_bs(prop_locked(u"SOURCEDIR"));
         if (sd.empty()) {
             ustr bp = !package_path.empty() ? package_path : (db ? db->path : ustr());
             if (!bp.empty()) {
@@ -4677,14 +4708,14 @@ UINT Package::do_action(const ustr &a)
         }
         if (!sd.empty()) { props[u"SourceDir"] = sd; props[u"SOURCEDIR"] = sd; }
         for (auto &dk : dirs) dk.second.resolved = false;
-        resolve_dirs();
+        resolve_dirs_locked();
         return ERROR_SUCCESS;
     }
     if (a == u"CostFinalize") return costing();
     if (a == u"InstallValidate") {
         tt::ScopedLock l(lock);
         install_validated = true;
-        ustr root = prop(u"ROOTDRIVE");
+        ustr root = prop_locked(u"ROOTDRIVE");
         if (root.size() >= 2 && root[1] == u':') props[u"PrimaryVolumePath"] = root.substr(0, 2);
         else props[u"PrimaryVolumePath"] = u"C:";
         return ERROR_SUCCESS;
@@ -5620,11 +5651,11 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
             cur = pit->second.parent;
         }
     }
-    p->resolve_dirs();
+    p->resolve_dirs_locked();
     for (auto &f : p->files) {
         auto it = p->comps.find(f.comp);
         if (it != p->comps.end() && safe_component(f.name)) {
-            ustr dir = p->target_path(it->second.dir);
+            ustr dir = p->target_path_locked(it->second.dir);
             ustr t = dir.empty() ? ustr() : dir + f.name;
             f.target = under_drive_c(t) ? t : ustr();
         } else f.target.clear();
@@ -5754,7 +5785,7 @@ static UINT set_feature_attributes_impl(DWORD h, const ustr &feat, DWORD attrs)
     if (!p) return ERROR_INVALID_HANDLE;
     if (feat.empty()) return E_UNKNOWN_FEATURE;
     tt::ScopedLock l(p->lock);
-    if (!p->cost_initialized || p->costed || p->prop(u"CostingComplete") == u"1")
+    if (!p->cost_initialized || p->costed || p->prop_locked(u"CostingComplete") == u"1")
         return E_FUNCTION_FAILED;
     auto it = p->features.find(feat);
     if (it == p->features.end()) return E_UNKNOWN_FEATURE;
@@ -5974,7 +6005,7 @@ static UINT verify_disk_space(Package *p)
         if (!p->cost_initialized) return E_INVALID_HANDLE_STATE;
         for (const auto &ckv : p->comps) {
             if (ckv.second.action != IS_LOCAL) continue;
-            ustr t = p->target_path(ckv.second.dir);
+            ustr t = p->target_path_locked(ckv.second.dir);
             if (t.size() < 3 || t[1] != u':' || t[2] != u'\\') continue;   /* UNC targets: not a local volume */
             need[upper(t.substr(0, 3))] += (uint64_t)comp_cost_sectors(p, ckv.first) * 512u;
         }
@@ -6092,7 +6123,7 @@ static ustr read_product_property_val(Package *p, const ustr &name)
             if (prm) {
                 prm->f[1] = Field::of(name);
                 std::vector<Ptr<Record>> rows;
-                if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
+                if (!p->db->run_locked(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
                     val = rows[0]->str(1);
             }
         }

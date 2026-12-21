@@ -1285,6 +1285,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *vp_mft = nullptr;
         bool video = false;
+        bool audio = false;
         bool eos = false;
         bool has_ts = false;
         LONGLONG last_ts = 0;
@@ -1292,7 +1293,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     pthread_mutex_t start_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t start_cv_ = PTHREAD_COND_INITIALIZER;
     bool starting_ = false;
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFMediaSource_ *source_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
     IMFAttributes_ *attrs_ = nullptr;
@@ -1423,10 +1424,9 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     StreamInfo *stream_of(DWORD index, DWORD *out_idx = nullptr)
     {
         if (index == FIRST_VIDEO || index == FIRST_AUDIO) {
-            const GUID &want = index == FIRST_VIDEO ? MFMediaType_Video : MFMediaType_Audio;
+            bool want_video = index == FIRST_VIDEO;
             for (size_t i = 0; i < streams_.size(); i++) {
-                GUID maj = {};
-                if (streams_[i].native && streams_[i].native->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0 && maj == want) {
+                if (want_video ? streams_[i].video : streams_[i].audio) {
                     if (out_idx) *out_idx = (DWORD)i;
                     return &streams_[i];
                 }
@@ -1505,8 +1505,10 @@ public:
             }
             if (si.native) {
                 GUID maj = {};
-                if (si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0 && tt_guid_eq(maj, MFMediaType_Video))
-                    si.video = true;
+                if (si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
+                    si.video = tt_guid_eq(maj, MFMediaType_Video);
+                    si.audio = tt_guid_eq(maj, MFMediaType_Audio);
+                }
                 si.native->AddRef();
                 si.current = new (std::nothrow) MtBox(si.native);
                 if (!si.current) si.native->Release();

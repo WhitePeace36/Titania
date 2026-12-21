@@ -1027,7 +1027,7 @@ public:
     bool alloc9_terminated_ = false;
     /* renderless: the allocator-presenter, device and surfaces against the game's thread changing them
      * (bug: ChangeD3DDevice after a device reset freed the staging surface under the streaming thread).
-     * Recursive (the allocator calls AllocateSurfaceHelper from InitializeDevice); taken after lock_,
+     * Non-recursive (never held across allocator/presenter callbacks); taken after lock_,
      * before frame_lock_, never lock_ inside it: SetD3DDevice and ChangeD3DDevice take only this lock
      * (bug: they took lock_ inside it when the SDK allocator calls ChangeD3DDevice from PresentImage on
      * a lost device, and deadlocked against Run: lock_ -> started()). All the renderless state is
@@ -1171,11 +1171,7 @@ public:
                    k == KIND_VR ? DSW("In") : nullptr),
           kind_(k), mode_(VMRMode_Windowed)
     {
-        pthread_mutexattr_t a;
-        pthread_mutexattr_init(&a);
-        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&present_lock_, &a);
-        pthread_mutexattr_destroy(&a);
+        pthread_mutex_init(&present_lock_, nullptr);
         notify9_state_ = std::make_shared<Notify9State>();
         notify9_state_->r = this;
         if (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9) create_window();

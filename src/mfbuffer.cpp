@@ -109,7 +109,7 @@ public:
 
 class Buffer2D final : public tt::Com<Buffer2D, IMFMediaBuffer_> {
 public:
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     TwoD twod_{ this };
     GetService2D svc_{ this };
     BYTE *raw_ = nullptr, *data_ = nullptr;   /* data_: the first byte in memory (the last row if bottom-up) */

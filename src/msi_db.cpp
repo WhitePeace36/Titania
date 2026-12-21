@@ -1904,9 +1904,8 @@ bool sql_single_table(Query &q, Table **t, Database *db)
     return *t != nullptr;
 }
 
-UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out)
+UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out)
 {
-    tt::ScopedLock l(db->lock);
     if (q.nparams && (!params || params->count() < (UINT)q.nparams) && q.kind != Query::SELECT) return E_BAD_QUERY_SYNTAX;
     if (q.resolved && !resolve(db, q)) return E_BAD_QUERY_SYNTAX;   /* tables of virtual views are rebuilt */
     switch (q.kind) {
@@ -2170,12 +2169,24 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
     return E_BAD_QUERY_SYNTAX;
 }
 
-UINT Database::run(const ustr &sql, const Record *params, std::vector<Ptr<Record>> *out)
+UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<Record>> *out)
+{
+    tt::ScopedLock l(db->lock);
+    return sql_execute_locked(db, q, params, out);
+}
+
+UINT Database::run_locked(const ustr &sql, const Record *params, std::vector<Ptr<Record>> *out)
 {
     std::shared_ptr<Query> q;
     UINT r = sql_prepare(this, sql, q);
     if (r) return r;
-    return sql_execute(this, *q, params, out);
+    return sql_execute_locked(this, *q, params, out);
+}
+
+UINT Database::run(const ustr &sql, const Record *params, std::vector<Ptr<Record>> *out)
+{
+    tt::ScopedLock l(lock);
+    return run_locked(sql, params, out);
 }
 
 /* MsiViewModify */

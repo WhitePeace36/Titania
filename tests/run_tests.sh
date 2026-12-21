@@ -3082,6 +3082,7 @@ run "wave_1393_h3c_core_hotpath (Wave 1393: Hunt-3C hot-path 0-XMM & syscall lat
 run "wave_1392_h3e_core_scale (Wave 1392: Hunt-3E algorithmic scaling, Hunt-3C pipe eventfd pool, Hunt-3A/3F core fixes)" "WAVE_1392_H3E_CORE_SCALE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1392_h3e_core_scale.exe
 run "wave_1392_h3e_core_scale (Wave 1392: Hunt-3E algorithmic scaling, Hunt-3C pipe eventfd pool, Hunt-3A/3F core fixes)" "WAVE_1392_H3E_CORE_SCALE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wave_1392_h3e_core_scale.exe
 run "wave_1395_h3_deadlock_vk_leaks (Wave 1395: Hunt-3A deadlocks, Hunt-3C Vulkan WSI cache, Hunt-3B/E loader/crypt32 scaling, Hunt-3F leaks)" "WAVE_1395_H3_DEADLOCK_VK_LEAKS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1395_h3_deadlock_vk_leaks.exe
+run "wave_1396_sib_recmutex_fl (Wave 1396: recursive-mutex tt_nosuspend siblings, Hunt-3E file_lock scaling, Hunt-3C TlsSetValue 0-XMM)" "WAVE_1396_SIB_RECMUTEX_FL OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1396_sib_recmutex_fl.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

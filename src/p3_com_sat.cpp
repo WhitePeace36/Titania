@@ -2319,7 +2319,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         InspBox *operator->() const { return b_; }
     };
     LONG refs = 1;
-    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::map<std::u16string, InspRef> entries;
     ~RoPropertySetImpl()
     {

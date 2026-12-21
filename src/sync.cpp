@@ -5666,16 +5666,22 @@ static WINAPI void *tt_TlsGetValue(DWORD i)
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return NULL;
 }
-static WINAPI BOOL tt_TlsSetValue(DWORD i, void *v)
+TT_COLD_FN static TT_NOSP uintptr_t tls_alloc_expansion_slow(uintptr_t teb_p, uintptr_t)
+{
+    void **exp = (void **)tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
+    if (!exp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    *(void ***)((uint8_t *)teb_p + TEB_TlsExpansionSlots) = exp;
+    return (uintptr_t)exp;
+}
+static WINAPI TT_NOSP BOOL tt_TlsSetValue(DWORD i, void *v)
 {
     uint8_t *teb = tt_teb();
     if (i < TLS_MINIMUM_AVAILABLE) { ((void **)(teb + TEB_TlsSlots))[i] = v; return TRUE; }
     if (i < TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS) {
         void **exp = *(void ***)(teb + TEB_TlsExpansionSlots);
-        if (!exp) {
-            exp = (void **)tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
-            if (!exp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            *(void ***)(teb + TEB_TlsExpansionSlots) = exp;
+        if (__builtin_expect(!exp, 0)) {
+            exp = (void **)TT_COLD_CALL(tls_alloc_expansion_slow, (uintptr_t)teb, 0);
+            if (!exp) return FALSE;
         }
         exp[i - TLS_MINIMUM_AVAILABLE] = v;
         return TRUE;

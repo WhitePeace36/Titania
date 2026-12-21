@@ -1766,7 +1766,7 @@ struct ClockTimerKey;
 class PresentationClock;
 struct IClock : IMFPresentationClock_ { PresentationClock *self; };
 class PresentationClock final : public tt::Com<PresentationClock, IClock> {
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ComRef<IMFPresentationTimeSource_> source_;
     std::vector<ComRef<IMFClockStateSink_>> sinks_;
     std::vector<ClockTimerKey *> timers_;
