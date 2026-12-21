@@ -151,6 +151,8 @@ public:
         if (file_) w32.CloseHandle(file_);
         if (path_) tt_heap_free(path_);
         mt_free(&type_);
+        pthread_cond_destroy(&io_cond_);
+        pthread_mutex_destroy(&io_lock_);
     }
     HRESULT WINAPI EnumPins(IEnumPins_ **out) override
     {
@@ -637,6 +639,8 @@ public:
     {
         for (auto *p : dead_) delete p;
         close();
+        pthread_cond_destroy(&q_cond_);
+        pthread_mutex_destroy(&q_lock_);
     }
     void destroy() override { stop_streaming(); }
     void close()

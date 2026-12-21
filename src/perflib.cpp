@@ -761,24 +761,26 @@ static WINAPI ULONG tt_PerfQueryCounterInfo(HANDLE hQuery, PerfCounterIdentifier
                                             DWORD cbCounters, DWORD *pcbCountersActual)
 {
     if (!pcbCountersActual || (cbCounters && !pCounters)) return ERR_INVALID_PARAMETER;
-    tt::ScopedLock l(perf_lock);
-    Query *q = query_locked(hQuery);
-    if (!q) return ERR_INVALID_HANDLE;
-
     std::vector<BYTE> out;
-    for (const QueryItem &item : q->items) {
-        size_t name_bytes = item.instance_name.empty() ? 0 : (item.instance_name.size() + 1) * sizeof(WCHAR);
-        ULONG sz = (ULONG)align8(sizeof(PerfCounterIdentifier) + name_bytes);
-        PerfCounterIdentifier id = {};
-        id.CounterSetGuid = item.set_guid;
-        id.Status = ERROR_SUCCESS;
-        id.Size = sz;
-        id.CounterId = item.counter_id;
-        id.InstanceId = item.instance_id;
-        id.Index = item.index;
-        append_bytes(out, &id, sizeof id);
-        if (name_bytes) append_bytes(out, item.instance_name.c_str(), name_bytes);
-        pad_to_8(out);
+    {
+        tt::ScopedLock l(perf_lock);
+        Query *q = query_locked(hQuery);
+        if (!q) return ERR_INVALID_HANDLE;
+
+        for (const QueryItem &item : q->items) {
+            size_t name_bytes = item.instance_name.empty() ? 0 : (item.instance_name.size() + 1) * sizeof(WCHAR);
+            ULONG sz = (ULONG)align8(sizeof(PerfCounterIdentifier) + name_bytes);
+            PerfCounterIdentifier id = {};
+            id.CounterSetGuid = item.set_guid;
+            id.Status = ERROR_SUCCESS;
+            id.Size = sz;
+            id.CounterId = item.counter_id;
+            id.InstanceId = item.instance_id;
+            id.Index = item.index;
+            append_bytes(out, &id, sizeof id);
+            if (name_bytes) append_bytes(out, item.instance_name.c_str(), name_bytes);
+            pad_to_8(out);
+        }
     }
     *pcbCountersActual = (DWORD)out.size();
     if (out.size() > cbCounters || (!pCounters && !out.empty())) return ERR_NOT_ENOUGH_MEMORY;
@@ -959,13 +961,15 @@ static WINAPI ULONG tt_PerfEnumerateCounterSet(const WCHAR *szMachine, GUID *pCo
     if (!pcCounterSetIdsActual || (cCounterSetIds && !pCounterSetIds)) return ERR_INVALID_PARAMETER;
     if (ULONG err = check_local_machine(szMachine)) return err;
 
-    tt::ScopedLock l(perf_lock);
     std::vector<GUID> guids;
-    for (Provider *p : providers) {
-        for (Counterset *s : p->sets) {
-            bool dup = false;
-            for (const GUID &g : guids) if (g == s->info.CounterSetGuid) { dup = true; break; }
-            if (!dup) guids.push_back(s->info.CounterSetGuid);
+    {
+        tt::ScopedLock l(perf_lock);
+        for (Provider *p : providers) {
+            for (Counterset *s : p->sets) {
+                bool dup = false;
+                for (const GUID &g : guids) if (g == s->info.CounterSetGuid) { dup = true; break; }
+                if (!dup) guids.push_back(s->info.CounterSetGuid);
+            }
         }
     }
     *pcCounterSetIdsActual = (DWORD)guids.size();
@@ -980,15 +984,19 @@ static WINAPI ULONG tt_PerfEnumerateCounterSetInstances(const WCHAR *szMachine, 
 {
     if (!pCounterSetId || !pcbInstancesActual || (cbInstances && !pInstances)) return ERR_INVALID_PARAMETER;
     if (ULONG err = check_local_machine(szMachine)) return err;
-
-    tt::ScopedLock l(perf_lock);
-    if (!find_any_set_locked(*pCounterSetId)) return ERR_WMI_GUID_NOT_FOUND;
+    if (!tt_mem_readable(pCounterSetId, sizeof(GUID))) return ERR_INVALID_PARAMETER;
+    GUID set_guid = *pCounterSetId;
 
     std::vector<BYTE> out;
-    for (Provider *p : providers) {
-        for (PerfCountersetInstance *inst : p->instances) {
-            if (inst->CounterSetGuid == *pCounterSetId)
-                append_instance_header(out, inst);
+    {
+        tt::ScopedLock l(perf_lock);
+        if (!find_any_set_locked(set_guid)) return ERR_WMI_GUID_NOT_FOUND;
+
+        for (Provider *p : providers) {
+            for (PerfCountersetInstance *inst : p->instances) {
+                if (inst->CounterSetGuid == set_guid)
+                    append_instance_header(out, inst);
+            }
         }
     }
     *pcbInstancesActual = (DWORD)out.size();
@@ -1004,104 +1012,108 @@ static WINAPI ULONG tt_PerfQueryCounterSetRegistrationInfo(const WCHAR *szMachin
 {
     if (!pCounterSetId || !pcbRegInfoActual || (cbRegInfo && !pbRegInfo)) return ERR_INVALID_PARAMETER;
     if (ULONG err = check_local_machine(szMachine)) return err;
-
-    tt::ScopedLock l(perf_lock);
-    Counterset *cs = find_any_set_locked(*pCounterSetId);
-    if (!cs) return ERR_WMI_GUID_NOT_FOUND;
-
-    auto make_counter_reg = [](const PerfCounterInfo &c) {
-        PerfCounterRegInfo ri = {};
-        ri.CounterId = c.CounterId;
-        ri.Type = c.Type;
-        ri.Attrib = c.Attrib;
-        ri.DetailLevel = c.DetailLevel;
-        ri.DefaultScale = c.Scale;
-        ri.BaseCounterId = PERF_WILDCARD_COUNTER;
-        ri.PerfTimeId = PERF_WILDCARD_COUNTER;
-        ri.PerfFreqId = PERF_WILDCARD_COUNTER;
-        ri.MultiId = PERF_WILDCARD_COUNTER;
-        return ri;
-    };
+    if (!tt_mem_readable(pCounterSetId, sizeof(GUID))) return ERR_INVALID_PARAMETER;
+    GUID set_guid = *pCounterSetId;
 
     std::vector<BYTE> out;
-    switch (requestCode) {
-    case PERF_REG_COUNTERSET_STRUCT: {
-        PerfCountersetRegInfo sri = {};
-        sri.CounterSetGuid = cs->info.CounterSetGuid;
-        sri.CounterSetType = cs->info.InstanceType;
-        sri.DetailLevel = 100; /* PERF_DETAIL_NOVICE */
-        sri.NumCounters = (ULONG)cs->counters.size();
-        sri.InstanceType = cs->info.InstanceType;
-        append_bytes(out, &sri, sizeof sri);
-        for (const PerfCounterInfo &c : cs->counters) {
-            PerfCounterRegInfo cri = make_counter_reg(c);
-            append_bytes(out, &cri, sizeof cri);
-        }
-        break;
-    }
-    case PERF_REG_COUNTER_STRUCT: {
-        const PerfCounterInfo *found = nullptr;
-        for (const PerfCounterInfo &c : cs->counters)
-            if (c.CounterId == requestLangId) { found = &c; break; }
-        if (!found) return ERR_NOT_FOUND;
-        PerfCounterRegInfo cri = make_counter_reg(*found);
-        append_bytes(out, &cri, sizeof cri);
-        break;
-    }
-    case PERF_REG_COUNTERSET_NAME_STRING:
-    case PERF_REG_COUNTERSET_ENGLISH_NAME: {
-        std::u16string nm = guid_to_u16(cs->info.CounterSetGuid);
-        append_bytes(out, nm.c_str(), (nm.size() + 1) * sizeof(WCHAR));
-        break;
-    }
-    case PERF_REG_COUNTERSET_HELP_STRING: {
-        WCHAR empty = 0;
-        append_bytes(out, &empty, sizeof empty);
-        break;
-    }
-    case PERF_REG_COUNTER_NAME_STRINGS:
-    case PERF_REG_COUNTER_ENGLISH_NAMES:
-    case PERF_REG_COUNTER_HELP_STRINGS: {
-        bool help = (requestCode == PERF_REG_COUNTER_HELP_STRINGS);
-        std::vector<std::u16string> strs;
-        strs.reserve(cs->counters.size());
-        for (const PerfCounterInfo &c : cs->counters) {
-            if (help) {
-                strs.push_back(u"");
-            } else {
-                char buf[32];
-                snprintf(buf, sizeof buf, "Counter_%lu", (unsigned long)c.CounterId);
-                std::u16string ws;
-                for (const char *p = buf; *p; p++) ws.push_back((char16_t)(unsigned char)*p);
-                strs.push_back(std::move(ws));
+    {
+        tt::ScopedLock l(perf_lock);
+        Counterset *cs = find_any_set_locked(set_guid);
+        if (!cs) return ERR_WMI_GUID_NOT_FOUND;
+
+        auto make_counter_reg = [](const PerfCounterInfo &c) {
+            PerfCounterRegInfo ri = {};
+            ri.CounterId = c.CounterId;
+            ri.Type = c.Type;
+            ri.Attrib = c.Attrib;
+            ri.DetailLevel = c.DetailLevel;
+            ri.DefaultScale = c.Scale;
+            ri.BaseCounterId = PERF_WILDCARD_COUNTER;
+            ri.PerfTimeId = PERF_WILDCARD_COUNTER;
+            ri.PerfFreqId = PERF_WILDCARD_COUNTER;
+            ri.MultiId = PERF_WILDCARD_COUNTER;
+            return ri;
+        };
+
+        switch (requestCode) {
+        case PERF_REG_COUNTERSET_STRUCT: {
+            PerfCountersetRegInfo sri = {};
+            sri.CounterSetGuid = cs->info.CounterSetGuid;
+            sri.CounterSetType = cs->info.InstanceType;
+            sri.DetailLevel = 100; /* PERF_DETAIL_NOVICE */
+            sri.NumCounters = (ULONG)cs->counters.size();
+            sri.InstanceType = cs->info.InstanceType;
+            append_bytes(out, &sri, sizeof sri);
+            for (const PerfCounterInfo &c : cs->counters) {
+                PerfCounterRegInfo cri = make_counter_reg(c);
+                append_bytes(out, &cri, sizeof cri);
             }
+            break;
         }
-        size_t hdr_sz = sizeof(PerfStringBufferHeader) + cs->counters.size() * sizeof(PerfStringCounterHeader);
-        size_t str_off = hdr_sz;
-        PerfStringBufferHeader sbh = { 0, (DWORD)cs->counters.size() };
-        append_bytes(out, &sbh, sizeof sbh);
-        for (size_t i = 0; i < cs->counters.size(); i++) {
-            PerfStringCounterHeader sch = { cs->counters[i].CounterId, (DWORD)str_off };
-            append_bytes(out, &sch, sizeof sch);
-            str_off += (strs[i].size() + 1) * sizeof(WCHAR);
+        case PERF_REG_COUNTER_STRUCT: {
+            const PerfCounterInfo *found = nullptr;
+            for (const PerfCounterInfo &c : cs->counters)
+                if (c.CounterId == requestLangId) { found = &c; break; }
+            if (!found) return ERR_NOT_FOUND;
+            PerfCounterRegInfo cri = make_counter_reg(*found);
+            append_bytes(out, &cri, sizeof cri);
+            break;
         }
-        for (const auto &s : strs)
-            append_bytes(out, s.c_str(), (s.size() + 1) * sizeof(WCHAR));
-        pad_to_8(out);
-        sbh.dwSize = (DWORD)out.size();
-        memcpy(out.data(), &sbh, sizeof sbh);
-        break;
-    }
-    case PERF_REG_PROVIDER_NAME: {
-        std::u16string nm = guid_to_u16(cs->info.ProviderGuid);
-        append_bytes(out, nm.c_str(), (nm.size() + 1) * sizeof(WCHAR));
-        break;
-    }
-    case PERF_REG_PROVIDER_GUID:
-        append_bytes(out, &cs->info.ProviderGuid, sizeof(GUID));
-        break;
-    default:
-        return ERR_INVALID_PARAMETER;
+        case PERF_REG_COUNTERSET_NAME_STRING:
+        case PERF_REG_COUNTERSET_ENGLISH_NAME: {
+            std::u16string nm = guid_to_u16(cs->info.CounterSetGuid);
+            append_bytes(out, nm.c_str(), (nm.size() + 1) * sizeof(WCHAR));
+            break;
+        }
+        case PERF_REG_COUNTERSET_HELP_STRING: {
+            WCHAR empty = 0;
+            append_bytes(out, &empty, sizeof empty);
+            break;
+        }
+        case PERF_REG_COUNTER_NAME_STRINGS:
+        case PERF_REG_COUNTER_ENGLISH_NAMES:
+        case PERF_REG_COUNTER_HELP_STRINGS: {
+            bool help = (requestCode == PERF_REG_COUNTER_HELP_STRINGS);
+            std::vector<std::u16string> strs;
+            strs.reserve(cs->counters.size());
+            for (const PerfCounterInfo &c : cs->counters) {
+                if (help) {
+                    strs.push_back(u"");
+                } else {
+                    char buf[32];
+                    snprintf(buf, sizeof buf, "Counter_%lu", (unsigned long)c.CounterId);
+                    std::u16string ws;
+                    for (const char *p = buf; *p; p++) ws.push_back((char16_t)(unsigned char)*p);
+                    strs.push_back(std::move(ws));
+                }
+            }
+            size_t hdr_sz = sizeof(PerfStringBufferHeader) + cs->counters.size() * sizeof(PerfStringCounterHeader);
+            size_t str_off = hdr_sz;
+            PerfStringBufferHeader sbh = { 0, (DWORD)cs->counters.size() };
+            append_bytes(out, &sbh, sizeof sbh);
+            for (size_t i = 0; i < cs->counters.size(); i++) {
+                PerfStringCounterHeader sch = { cs->counters[i].CounterId, (DWORD)str_off };
+                append_bytes(out, &sch, sizeof sch);
+                str_off += (strs[i].size() + 1) * sizeof(WCHAR);
+            }
+            for (const auto &s : strs)
+                append_bytes(out, s.c_str(), (s.size() + 1) * sizeof(WCHAR));
+            pad_to_8(out);
+            sbh.dwSize = (DWORD)out.size();
+            memcpy(out.data(), &sbh, sizeof sbh);
+            break;
+        }
+        case PERF_REG_PROVIDER_NAME: {
+            std::u16string nm = guid_to_u16(cs->info.ProviderGuid);
+            append_bytes(out, nm.c_str(), (nm.size() + 1) * sizeof(WCHAR));
+            break;
+        }
+        case PERF_REG_PROVIDER_GUID:
+            append_bytes(out, &cs->info.ProviderGuid, sizeof(GUID));
+            break;
+        default:
+            return ERR_INVALID_PARAMETER;
+        }
     }
 
     *pcbRegInfoActual = (DWORD)out.size();

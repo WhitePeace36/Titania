@@ -1241,6 +1241,7 @@ public:
         if (pres7_box_) pres7_box_->unpin();
         if (alloc7_box_) alloc7_box_->unpin();
         if (ddraw7_) ddraw7_->Release();
+        pthread_mutex_destroy(&present_lock_);
     }
     bool windowed() const { return kind_ != KIND_EVR && mode_ == VMRMode_Windowed; }
     bool track_current_position() const override { return kind_ == KIND_VR; }

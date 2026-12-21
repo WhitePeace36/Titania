@@ -282,6 +282,14 @@ static uint32_t unaligned_barrier_lock;
 static WINAPI __attribute__((noinline, cold)) BOOL barrier_claim_locked(BARRIER *b, uint32_t total, uint32_t *mine)
 {
     uint32_t *phase = (uint32_t *)&b->state, *left = phase + 1;
+    /* Probe b->state writable (zero-syscall atomic) outside tt_nosuspend + unaligned_barrier_lock so a
+     * bad/RO guest pointer raises a controlled guest SEH fault matching the aligned path instead of wedging. */
+    NTSTATUS probe_st = 0;
+    if (__builtin_expect(!tt_probe_write_range(&b->state, sizeof(b->state), &probe_st), 0)) {
+        volatile uint8_t *p = (volatile uint8_t *)&b->state;
+        for (size_t i = 0; i < sizeof(b->state); i++)
+            if (!tt_touch_write_byte((void *)(p + i))) p[i] = p[i];
+    }
     tt_nosuspend_enter();
     while (__atomic_exchange_n(&unaligned_barrier_lock, 1u, __ATOMIC_ACQUIRE))
         while (__atomic_load_n(&unaligned_barrier_lock, __ATOMIC_RELAXED)) __builtin_ia32_pause();

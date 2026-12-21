@@ -2,6 +2,7 @@
 #include "process_internal.h"
 #include "nls.h"
 #include "util/ascii.h"
+#include "util/flock_ns.h"
 #include "util/rwlock.h"
 #include <list>
 #include <unordered_map>
@@ -1461,20 +1462,19 @@ static void wow64_twin_merge(const char *prefix)
     };
     if (!twin()) return;   /* (Wine names it syswow64; a Titania-made prefix has the alias symlink there; a casefolded file system one entry) */
     std::string lock = std::string(prefix) + "/.titania-twin-merge";
-    int lfd = open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
-    int fl = -1;
-    if (lfd >= 0) do { fl = flock(lfd, LOCK_EX); } while (fl < 0 && errno == EINTR);
-    if (lfd < 0 || fl) { if (lfd >= 0) close(lfd); return; }
+    tt::ScopedFlockFd lfk(open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644));
+    if (lfk.fd() < 0 || lfk.lock(LOCK_EX) != 0) return;
+    int lfd = lfk.fd();
     char id[96], had[96] = "";
     ssize_t hl;
     do { hl = pread(lfd, had, sizeof had - 1, 0); } while (hl < 0 && errno == EINTR);
     if (hl > 0) had[hl] = 0;
-    if (!twin()) { close(lfd); return; }   /* another process merged it meanwhile (review 220 R-L1) */
+    if (!twin()) return;   /* another process merged it meanwhile (review 220 R-L1) */
     /* the two directories' identities (not their times: what this start writes into the twin after a failed merge,
      * Titania's stubs, would make every start try again) */
     snprintf(id, sizeof id, "%llu:%llu %llu:%llu\n", (unsigned long long)t0.st_dev, (unsigned long long)t0.st_ino,
              (unsigned long long)k0.st_dev, (unsigned long long)k0.st_ino);
-    if (!strcmp(had, id)) { close(lfd); return; }   /* could not finish before */
+    if (!strcmp(had, id)) return;   /* could not finish before */
     int tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     int kfd = open(kdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     twin_merge m;
@@ -1509,7 +1509,6 @@ static void wow64_twin_merge(const char *prefix)
             (void)pw;
         }
     } else if (hl > 0 && ftruncate(lfd, 0)) {}
-    close(lfd);
 }
 
 /* the prefix's path as given: TITANIA_PREFIX, unset or empty the default (review 117 L7: one lookup for prefix_init,

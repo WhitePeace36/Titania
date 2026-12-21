@@ -515,6 +515,9 @@ public:
         if (ev_handle_) w32.CloseHandle(ev_handle_);
         pthread_cond_destroy(&async_cond_);
         pthread_mutex_destroy(&async_lock_);
+        pthread_cond_destroy(&ev_cond_);
+        pthread_mutex_destroy(&ev_lock_);
+        pthread_mutex_destroy(&lock_);
     }
     tt::IUnknown *ensure_mapper()
     {

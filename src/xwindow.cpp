@@ -1939,7 +1939,7 @@ bool wev_ready()
         if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
             tt_fd_fill(fd, 4096))
             p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the page is in use) */
-        else if (fd >= 0) close(fd);
+        if (fd >= 0 && p == MAP_FAILED) close(fd);
     }
     if (p == MAP_FAILED) { __atomic_store_n(&wev_state, -1, __ATOMIC_RELEASE); return false; }
     wev_page = (wev_slot *)p;

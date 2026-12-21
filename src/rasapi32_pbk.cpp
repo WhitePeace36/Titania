@@ -21,6 +21,7 @@
  */
 #include "rasapi32_pbk.h"
 #include "fingerprint.h"
+#include "util/flock_ns.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -333,13 +334,13 @@ DWORD lock_load(file &f, bool create, int *out)
             if (fd < 0 && errno == EEXIST) continue;
         }
         if (fd < 0) return ERROR_CANNOT_OPEN_PHONEBOOK;
-        int r;
-        while ((r = flock(fd, LOCK_EX)) && errno == EINTR) {}
+        int r = tt_flock_lock_ns(fd, LOCK_EX);
+        if (r) { close(fd); return ERROR_CANNOT_OPEN_PHONEBOOK; }
         struct stat a, b;
-        if (r || fstat(fd, &a)) { close(fd); return ERROR_CANNOT_OPEN_PHONEBOOK; }
+        if (fstat(fd, &a)) { tt_flock_close_ns(fd); return ERROR_CANNOT_OPEN_PHONEBOOK; }
         /* replaced (or removed) by another writer while this one waited: lock the file the path names now */
-        if (stat(path, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) { close(fd); continue; }
-        if (DWORD e = read_fd(fd, f)) { close(fd); return e; }
+        if (stat(path, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) { tt_flock_close_ns(fd); continue; }
+        if (DWORD e = read_fd(fd, f)) { tt_flock_close_ns(fd); return e; }
         *out = fd;
         return 0;
     }
@@ -399,7 +400,7 @@ DWORD commit(file &f)
 
 void unlock(int fd)
 {
-    if (fd >= 0) close(fd);   /* drops the flock */
+    if (fd >= 0) tt_flock_close_ns(fd);   /* drops the flock and leaves tt_nosuspend */
 }
 
 /* ---- blocks of an entry's lines ---- */

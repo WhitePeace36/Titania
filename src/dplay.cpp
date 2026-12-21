@@ -18,6 +18,7 @@
  *   - dpwsockx.dll : SPInit (#1)
  */
 #include "titania.h"
+#include "util/url_pct.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -193,36 +194,16 @@ static std::vector<WCHAR> utf8_to_wvec(const std::string &s)
 
 static std::string url_escape(const std::string &s)
 {
-    std::string out;
-    for (unsigned char c : s) {
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':')
-            out.push_back((char)c);
-        else {
-            char h[4];
-            snprintf(h, sizeof h, "%%%02X", (unsigned)c);
-            out += h;
-        }
-    }
-    return out;
+    return tt_pct_encode_pred(s, [](char ch) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        return !(alnum || c == '-' || c == '_' || c == '.' || c == ':');
+    });
 }
 
 static std::string url_unescape(const std::string &s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '%' && i + 2 < s.size()) {
-            int hi = tt_hex_val(static_cast<unsigned char>(s[i + 1]));
-            int lo = tt_hex_val(static_cast<unsigned char>(s[i + 2]));
-            if (hi >= 0 && lo >= 0) {
-                out.push_back((char)((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(s[i]);
-    }
-    return out;
+    return tt_pct_decode_units(s);
 }
 
 /* ================================================================== IDirectPlay8Address / IDirectPlay8AddressIP */
@@ -3427,29 +3408,62 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
 
     /* Parse initial remote players/groups and keep session sockets alive! */
     dp4_parse_super_enum_players(s, reply.data() + sizeof(DP_SpHeader_), reply.size() - sizeof(DP_SpHeader_));
-    {
-        tt::ScopedLock rl(s->recv_mtx);
-        while (s->recv_joining) pthread_cond_wait(&s->recv_cv, &s->recv_mtx);
+    for (;;) {
+        pthread_t old_th = {};
+        bool need_join = false;
         {
-            tt::ScopedLock sl(s->send_mtx);
-            if (s->host_fd >= 0) close(s->host_fd);
-            s->host_fd = csock;
-            s->has_host_conn.store(true, std::memory_order_release);
+            tt::ScopedLock rl(s->recv_mtx);
+            if (s->recv_joining) {
+                while (s->recv_joining) pthread_cond_wait(&s->recv_cv, &s->recv_mtx);
+                continue;
+            }
+            if (s->recv_thread_valid) {
+                s->recv_stop.store(true, std::memory_order_release);
+                if (s->wake_pipe[1] >= 0) {
+                    char b = 1;
+                    ssize_t r = write(s->wake_pipe[1], &b, 1);
+                    (void)r;
+                }
+                old_th = s->recv_thread;
+                s->recv_thread_valid = false;
+                s->recv_joining = true;
+                need_join = true;
+            } else {
+                if (s->wake_pipe[0] >= 0) { close(s->wake_pipe[0]); s->wake_pipe[0] = -1; }
+                if (s->wake_pipe[1] >= 0) { close(s->wake_pipe[1]); s->wake_pipe[1] = -1; }
+                {
+                    tt::ScopedLock sl(s->send_mtx);
+                    if (s->host_fd >= 0) close(s->host_fd);
+                    s->host_fd = csock;
+                    s->has_host_conn.store(true, std::memory_order_release);
+                }
+                {
+                    tt::ScopedLock l(s->mtx);
+                    s->sys_player_id = id_rep.id;
+                    s->host_addr_be = dst.sin_addr.s_addr;
+                    s->host_port_be = dst.sin_port;
+                    for (int fd : peers) s->peer_fds.push_back(fd);
+                }
+                if (pipe2(s->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+                    s->wake_pipe[0] = s->wake_pipe[1] = -1;
+                }
+                s->recv_stop.store(false, std::memory_order_release);
+                if (pthread_create(&s->recv_thread, nullptr, dp4_recv_worker, s) == 0) {
+                    s->recv_thread_valid = true;
+                    s->recv_active.store(true, std::memory_order_release);
+                } else {
+                    if (s->wake_pipe[0] >= 0) { close(s->wake_pipe[0]); s->wake_pipe[0] = -1; }
+                    if (s->wake_pipe[1] >= 0) { close(s->wake_pipe[1]); s->wake_pipe[1] = -1; }
+                }
+                break;
+            }
         }
-        {
-            tt::ScopedLock l(s->mtx);
-            s->sys_player_id = id_rep.id;
-            s->host_addr_be = dst.sin_addr.s_addr;
-            s->host_port_be = dst.sin_port;
-            for (int fd : peers) s->peer_fds.push_back(fd);
-        }
-        if (pipe2(s->wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
-            s->wake_pipe[0] = s->wake_pipe[1] = -1;
-        }
-        s->recv_stop.store(false, std::memory_order_release);
-        if (pthread_create(&s->recv_thread, nullptr, dp4_recv_worker, s) == 0) {
-            s->recv_thread_valid = true;
-            s->recv_active.store(true, std::memory_order_release);
+        if (need_join) {
+            pthread_join(old_th, nullptr);
+            tt::ScopedLock rl(s->recv_mtx);
+            s->recv_joining = false;
+            if (!s->recv_thread_valid) s->recv_active.store(false, std::memory_order_release);
+            pthread_cond_broadcast(&s->recv_cv);
         }
     }
     return DP_OK_;

@@ -8,6 +8,7 @@
  */
 #include "dshow.h"
 #include "oaidl.h"
+#include "util/rwlock.h"
 #include <sched.h>
 #include <time.h>
 #include <deque>
@@ -64,10 +65,11 @@ public:
     DShowBox *operator->() const { return b_; }
 };
 
-static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_slot_mu = PTHREAD_RWLOCK_INITIALIZER;
 /* Immortal heap-allocated slot table: never runs ~unordered_map() / COM Release() at host exit(). */
 static std::unordered_map<const void *, DShowBox *> *g_slots = nullptr;
-static LONG g_graph_qfi_inflight[64] = {};
+struct alignas(64) QfiStripe { LONG count; };
+static QfiStripe g_graph_qfi_inflight[64] = {};
 
 static std::unordered_map<const void *, DShowBox *> *slots_map_locked()
 {
@@ -85,21 +87,22 @@ static DShowRef slot_swap(const void *key, DShowRef next)
 {
     DShowBox *old = nullptr;
     DShowBox *nb = next.detach();
-    pthread_mutex_lock(&g_slot_mu);
-    auto *m = slots_map_locked();
-    if (m) {
-        auto it = m->find(key);
-        if (it != m->end()) {
-            old = it->second;
-            if (nb) it->second = nb;
-            else m->erase(it);
+    {
+        tt::ScopedWrLock l(g_slot_mu);
+        auto *m = slots_map_locked();
+        if (m) {
+            auto it = m->find(key);
+            if (it != m->end()) {
+                old = it->second;
+                if (nb) it->second = nb;
+                else m->erase(it);
+            } else if (nb) {
+                m->emplace(key, nb);
+            }
         } else if (nb) {
-            m->emplace(key, nb);
+            old = nb;
         }
-    } else if (nb) {
-        old = nb;
     }
-    pthread_mutex_unlock(&g_slot_mu);
     return DShowRef(old);
 }
 static DShowRef slot_take(const void *key)
@@ -109,15 +112,16 @@ static DShowRef slot_take(const void *key)
 static DShowRef slot_pin(const void *key)
 {
     DShowBox *b = nullptr;
-    pthread_mutex_lock(&g_slot_mu);
-    if (g_slots) {
-        auto it = g_slots->find(key);
-        if (it != g_slots->end() && it->second) {
-            b = it->second;
-            b->pin();
+    {
+        tt::ScopedRdLock l(g_slot_mu);
+        if (g_slots) {
+            auto it = g_slots->find(key);
+            if (it != g_slots->end() && it->second) {
+                b = it->second;
+                b->pin();
+            }
         }
     }
-    pthread_mutex_unlock(&g_slot_mu);
     return DShowRef(b);
 }
 static tt::IUnknown *slot_addref(const void *key)
@@ -403,7 +407,7 @@ public:
     bool committed_ = false, decommit_pending_ = false;
     std::vector<Sample *> all_, free_;
     std::vector<BYTE *> mem_;
-    ~Allocator() { free_buffers(); }
+    ~Allocator() { free_buffers(); pthread_cond_destroy(&cond_); pthread_mutex_destroy(&lock_); }
     /* guard bytes after each buffer: a filter writing past its sample is reported (fatal with TITANIA_STRICT) */
     static constexpr size_t GUARD = 16;
     static constexpr BYTE GUARD_BYTE = 0xFD;
@@ -523,8 +527,10 @@ public:
         check_guard(s);
         pthread_mutex_lock(&lock_);
         free_.push_back(s);
-        if (decommit_pending_ && free_.size() == all_.size()) free_buffers();
-        pthread_cond_broadcast(&cond_);
+        bool decommit_done = decommit_pending_ && free_.size() == all_.size();
+        if (decommit_done) free_buffers();
+        if (decommit_done) pthread_cond_broadcast(&cond_);
+        else pthread_cond_signal(&cond_);
         pthread_mutex_unlock(&lock_);
         Release();
         return S_OK;
@@ -1102,6 +1108,9 @@ BaseFilter::~BaseFilter()
     old_clk.reset();
     pthread_mutex_destroy(&stream_lock_);
     pthread_mutex_destroy(&lock_);
+    pthread_cond_destroy(&cond_cv_);
+    pthread_mutex_destroy(&cond_mu_);
+    pthread_mutex_destroy(&sink_lock_);
 }
 ULONG BaseFilter::inner_release()
 {
@@ -1244,11 +1253,11 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
         tt::ScopedLock l(lock_);
         wcopy(info->achName, 128, name_);
         g = graph_;
-        if (g) __atomic_add_fetch(&g_graph_qfi_inflight[stripe], 1, __ATOMIC_ACQ_REL);
+        if (g) __atomic_add_fetch(&g_graph_qfi_inflight[stripe].count, 1, __ATOMIC_ACQ_REL);
     }
     if (g) {
         g->AddRef();
-        __atomic_sub_fetch(&g_graph_qfi_inflight[stripe], 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&g_graph_qfi_inflight[stripe].count, 1, __ATOMIC_RELEASE);
     }
     info->pGraph = g;
     return S_OK;
@@ -1270,7 +1279,7 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     }
     if (had_prev) {
         size_t stripe = ((uintptr_t)this >> 6) & 63u;
-        while (__atomic_load_n(&g_graph_qfi_inflight[stripe], __ATOMIC_ACQUIRE) > 0)
+        while (__atomic_load_n(&g_graph_qfi_inflight[stripe].count, __ATOMIC_ACQUIRE) > 0)
             sched_yield();
     }
     if (had_prev_sink) {
@@ -1734,6 +1743,8 @@ public:
         pthread_cond_broadcast(&cond_);
         pthread_mutex_unlock(&lock_);
         thread_join(thread_);
+        pthread_cond_destroy(&cond_);
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {

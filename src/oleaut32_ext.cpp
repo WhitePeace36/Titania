@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "istream.h"
 #include "snap_enum.h"
+#include "util/dib.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
 #include <math.h>
@@ -1907,8 +1908,8 @@ static std::vector<uint8_t> packed_dib(HANDLE hbm, UINT max_bpp = 0)
     UINT bpp = bm.bmBitsPixel == 1 || bm.bmBitsPixel == 4 || bm.bmBitsPixel == 8 ? bm.bmBitsPixel : 24;
     if (max_bpp && bpp > max_bpp) bpp = max_bpp;
     size_t ncol = bpp <= 8 ? (size_t)1 << bpp : 0;
-    uint64_t img = (((uint64_t)w * bpp + 31) / 32) * 4 * (uint64_t)h;
-    if (img > (64ull << 20)) return {};
+    uint64_t img = 0;
+    if (!tt_dib_size((uint64_t)w, (uint64_t)h, bpp, nullptr, &img, 64ull << 20)) return {};
     struct { uint32_t sz; int32_t w, h; uint16_t pl, bpp; uint32_t comp, isz; int32_t xp, yp; uint32_t cu, ci; uint32_t colors[256]; } bih = {
         40, (int32_t)w, (int32_t)h, 1, (uint16_t)bpp, 0, (uint32_t)img, 0, 0, 0, 0, {}
     };
@@ -4375,27 +4376,37 @@ HRESULT WINAPI CreateTypeInfoView::GetImplTypeFlags(UINT index, INT *out)
 HRESULT WINAPI CreateTypeInfoView::GetTypeKind(int *out)
 {
     if (!out) return E_INVALIDARG;
-    tt::ScopedLock l(parent->lock);
-    *out = parent->tkind;
+    int k;
+    { tt::ScopedLock l(parent->lock); k = parent->tkind; }
+    *out = k;
     return S_OK;
 }
 HRESULT WINAPI CreateTypeInfoView::GetTypeFlags(ULONG *out)
 {
     if (!out) return E_INVALIDARG;
-    tt::ScopedLock l(parent->lock);
-    *out = parent->flags;
+    ULONG fl;
+    { tt::ScopedLock l(parent->lock); fl = parent->flags; }
+    *out = fl;
     return S_OK;
 }
 HRESULT WINAPI CreateTypeInfoView::GetCustData(const GUID &g, VARIANT *v)
 {
     const GUID *pg = tt_refiid_ptr(g);
     if (!pg || !v) return E_INVALIDARG;
+    GUID key = *pg;
     tt_VariantInit(v);
-    tt::ScopedLock l(parent->lock);
-    for (const auto &cd : parent->custdata) {
-        if (cd.first == *pg) return tt_VariantCopy(v, &cd.second);
+    VARIANT tmp;
+    tt_VariantInit(&tmp);
+    HRESULT hr = S_OK;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (const auto &cd : parent->custdata) {
+            if (cd.first == key) { hr = tt_VariantCopy(&tmp, &cd.second); found = true; break; }
+        }
     }
-    return S_OK;
+    if (found && hr >= 0) *v = tmp;
+    return hr;
 }
 HRESULT WINAPI CreateTypeInfoView::GetMops(MEMBERID memid, BSTR *out)
 {
@@ -5366,9 +5377,13 @@ HRESULT WINAPI CreateTypeLibView::GetTypeInfo(UINT index, ITypeInfo **out)
 HRESULT WINAPI CreateTypeLibView::GetTypeInfoType(UINT index, int *out)
 {
     if (!out) return E_INVALIDARG;
-    tt::ScopedLock l(parent->lock);
-    if (index >= parent->types.size()) return (HRESULT)0x8002802B;
-    *out = parent->types[index]->tkind;
+    int k;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (index >= parent->types.size()) return (HRESULT)0x8002802B;
+        k = parent->types[index]->tkind;
+    }
+    *out = k;
     return S_OK;
 }
 HRESULT WINAPI CreateTypeLibView::GetTypeInfoOfGuid(const GUID &g, ITypeInfo **out)
@@ -5377,12 +5392,13 @@ HRESULT WINAPI CreateTypeLibView::GetTypeInfoOfGuid(const GUID &g, ITypeInfo **o
     *out = nullptr;
     const GUID *pg = tt_refiid_ptr(g);
     if (!pg) return E_INVALIDARG;
+    GUID key = *pg;
     CreateTypeInfo2Impl *t = nullptr;
     {
         tt::ScopedLock l(parent->lock);
         for (auto *x : parent->types) {
             tt::ScopedLock tl(x->lock);
-            if (x->guid == *pg) { x->pin_ref_locked(); t = x; break; }
+            if (x->guid == key) { x->pin_ref_locked(); t = x; break; }
         }
     }
     if (!t) return (HRESULT)0x8002802B;
@@ -5396,13 +5412,15 @@ HRESULT WINAPI CreateTypeLibView::GetLibAttr(TLIBATTR **out)
     *out = nullptr;
     TLIBATTR *la = (TLIBATTR *)tt_heap_alloc(sizeof(TLIBATTR), true);
     if (!la) return E_OUTOFMEMORY;
-    tt::ScopedLock l(parent->lock);
-    la->guid = parent->guid;
-    la->lcid = parent->lcid;
-    la->syskind = parent->syskind;
-    la->wMajorVerNum = parent->major;
-    la->wMinorVerNum = parent->minor;
-    la->wLibFlags = parent->libflags;
+    {
+        tt::ScopedLock l(parent->lock);
+        la->guid = parent->guid;
+        la->lcid = parent->lcid;
+        la->syskind = parent->syskind;
+        la->wMajorVerNum = parent->major;
+        la->wMinorVerNum = parent->minor;
+        la->wLibFlags = parent->libflags;
+    }
     *out = la;
     return S_OK;
 }

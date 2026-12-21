@@ -17,6 +17,8 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "proclist.h"
+#include "util/flock_ns.h"
+#include "util/poll_eintr.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -550,9 +552,8 @@ bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
         if (now >= end) return false;
         pollfd p = { fd, POLLIN, 0 };
         uint64_t rem = end - now;
-        int pr = poll(&p, 1, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
-        if (pr < 0) { if (errno == EINTR) continue; return false; }
-        if (pr == 0) return false;
+        int pr = tt_poll_eintr(&p, 1, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
+        if (pr <= 0) return false;
         char c;
         ssize_t r;
         do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR);
@@ -1408,19 +1409,17 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
 {
     int b = find_builtin(name);
     if (b < 0 || !builtins[b].host) return false;
-    int fd = open_lock(lower(name) + ".lock");
-    if (fd < 0) return false;
-    int fl;
-    do fl = flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB); while (fl < 0 && errno == EINTR);
-    if (fl) { close(fd); return !wait; }   /* (no wait: another process starts it) */
-    if (running()) { close(fd); return true; }
+    tt::ScopedFlockFd lfk(open_lock(lower(name) + ".lock"));
+    if (lfk.fd() < 0) return false;
+    if (lfk.lock(wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0) return !wait;   /* (no wait: another process starts it) */
+    if (running()) return true;
     std::string a;
     for (const std::string &x : args) a += x + '\n';
     write_atomic(args_path(name), a);
     pid_t pid;
     char *exe = nullptr;
     DWORD parent = host_pid(-1, true);   /* services.exe's child, as on Windows (up before it: it names its parent at its start) */
-    int r = spawn_service_host(builtins[b].host, builtins[b].name, fd, -1, &pid, &exe);
+    int r = spawn_service_host(builtins[b].host, builtins[b].name, lfk.fd(), -1, &pid, &exe);
     if (!r) {
         tt::U16 cmd(builtins[b].host);
         tt_proclist_register_child(pid, 0, exe, cmd.c_str(), true, parent);
@@ -1428,7 +1427,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     free(exe);
     status st; st.type = builtins[b].type; st.state = r ? SVC_STOPPED : SVC_START_PENDING; st.wait = r ? 0 : 30000; st.pid = r ? 0 : (DWORD)pid;
     write_status(builtins[b].name, st);
-    if (r) { tt_log("%s: cannot start the service process (%s)\n", builtins[b].name, strerror(r)); close(fd); return false; }
+    if (r) { tt_log("%s: cannot start the service process (%s)\n", builtins[b].name, strerror(r)); return false; }
     TT_TRACE("%s: service process %d\n", builtins[b].name, (int)pid);
     bool ok = true;
     if (wait) {
@@ -1441,7 +1440,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
         if (!ok && pid) TT_TRACE("%s: the service process does not serve\n", builtins[b].name);
         ok = ok || running();
     }
-    close(fd);
+    lfk.close();
     if (pid) reap_later(pid);
     return ok;
 }
@@ -1658,7 +1657,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         if (session_alive()) { close_all(); return false; }
         uint64_t now = tt_tick_ms();
         if (now >= deadline) break;
-        poll(pfds.data(), pfds.size(), (int)std::min<uint64_t>(deadline - now, 100));
+        tt_poll_eintr(pfds.data(), pfds.size(), (int)std::min<uint64_t>(deadline - now, 100));
     }
 
     if (session_alive()) { close_all(); return false; }
@@ -1681,7 +1680,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
                 for (target &t : live) if (still_alive(t)) syscall(SYS_pidfd_send_signal, t.pidfd, SIGKILL, NULL, 0);
                 break;
             }
-            poll(pfds.data(), pfds.size(), (int)std::min<uint64_t>(kill_dl - now, 50));
+            tt_poll_eintr(pfds.data(), pfds.size(), (int)std::min<uint64_t>(kill_dl - now, 50));
         }
     }
     close_all();
@@ -2228,7 +2227,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
          * close, took a live instance's file away) */
         lockf_ = open((std::string(a.sun_path) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (lockf_ >= 0 && lockf_ < 3) { int d = fcntl(lockf_, F_DUPFD_CLOEXEC, 3); close(lockf_); lockf_ = d; }   /* never a std fd */
-        if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
+        bool lockf_held = lockf_ >= 0 && tt_flock_lock_ns(lockf_, LOCK_EX) == 0;
         int b = -1;
         for (int i = 0; i < 100; i++) {
             mode_t um = umask(077);
@@ -2240,9 +2239,9 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             int e = errno;
             if (t >= 0) close(t);
             if (!live && e == ECONNREFUSED) { unlink(a.sun_path); continue; }
-            if (lockf_ >= 0) flock(lockf_, LOCK_UN);   /* (the live one may want the lock to exit) */
+            if (lockf_held) { tt_flock_unlock_ns(lockf_); lockf_held = false; }   /* (the live one may want the lock to exit) */
             usleep(20000);
-            if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
+            if (lockf_ >= 0) lockf_held = tt_flock_lock_ns(lockf_, LOCK_EX) == 0;
         }
         struct stat st;
         bool bound = !b;
@@ -2252,7 +2251,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             if (bound) unlink(a.sun_path);
             ls = -1;
         } else if (!lstat(a.sun_path, &st)) bound_ino = st.st_ino;
-        if (lockf_ >= 0) flock(lockf_, LOCK_UN);
+        if (lockf_held) { tt_flock_unlock_ns(lockf_); lockf_held = false; }
     }
     write_status(me, r->st);   /* connected: StartService returns */
     TT_TRACE("service %s: dispatcher connected, starting ServiceMain\n", me.c_str());
@@ -2262,7 +2261,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     /* control requests until the service reports SERVICE_STOPPED */
     while (!__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         pollfd p = { ls, POLLIN, 0 };
-        if (ls < 0 || poll(&p, 1, 200) <= 0) { if (ls < 0) usleep(200000); continue; }
+        if (ls < 0 || tt_poll_eintr(&p, 1, 200) <= 0) { if (ls < 0) usleep(200000); continue; }
         int c;
         do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
@@ -2291,11 +2290,11 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         close(c);
     }
     if (ls >= 0) {   /* our file, unless a newer instance replaced it: removed while we still listen, then closed */
-        if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
+        bool exit_held = lockf_ >= 0 && tt_flock_lock_ns(lockf_, LOCK_EX) == 0;
         struct stat st;
         if (bound_ino && !lstat(a.sun_path, &st) && st.st_ino == bound_ino) unlink(a.sun_path);
         close(ls);
-        if (lockf_ >= 0) flock(lockf_, LOCK_UN);
+        if (exit_held) tt_flock_unlock_ns(lockf_);
     }
     if (lockf_ >= 0) close(lockf_);
     TT_TRACE("service %s: stopped, dispatcher returns\n", me.c_str());

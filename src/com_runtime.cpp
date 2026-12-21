@@ -18,6 +18,8 @@
  */
 #include "sxs_com.h"
 #include "titania.h"
+#include "util/rwlock.h"
+#include <unordered_map>
 #include "util/filetime.h"
 #include <new>
 #include "com.h"
@@ -64,11 +66,37 @@ using namespace ttcom;
 /* ------------------------------------------------------------------ registered class objects */
 
 namespace {
+struct GuidHash {
+    size_t operator()(const GUID &g) const noexcept
+    {
+        uint64_t a, b;
+        memcpy(&a, &g, 8);
+        memcpy(&b, (const char *)&g + 8, 8);
+        uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ull);
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+        return (size_t)h;
+    }
+};
 struct reg_class { GUID clsid; tt::IUnknown *obj; DWORD ctx, flags, cookie; long apt; bool used; int in_use = 0; bool revoked = false; };
-pthread_mutex_t classes_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<reg_class> classes;
+pthread_rwlock_t classes_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::unordered_map<DWORD, reg_class> classes;
+std::unordered_map<GUID, std::vector<DWORD>, GuidHash> classes_by_clsid;
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
+
+void classes_erase_locked(std::unordered_map<DWORD, reg_class>::iterator it)
+{
+    DWORD ck = it->first;
+    auto git = classes_by_clsid.find(it->second.clsid);
+    if (git != classes_by_clsid.end()) {
+        auto &v = git->second;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i] == ck) { v.erase(v.begin() + (long)i); break; }
+        }
+        if (v.empty()) classes_by_clsid.erase(git);
+    }
+    classes.erase(it);
+}
 
 static bool com_av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
 static void com_release_thunk(void *arg)
@@ -128,17 +156,25 @@ void disconnect_and_release(tt::IUnknown *o)
 /* unpin a reg_class by cookie after unlocked AddRef(); classes_lock must NOT be held */
 void unpin_class(DWORD cookie)
 {
-    tt::IUnknown *drop = nullptr;
-    pthread_mutex_lock(&classes_lock);
-    for (size_t i = 0; i < classes.size(); i++) {
-        if (classes[i].cookie != cookie) continue;
-        if (--classes[i].in_use == 0 && classes[i].revoked) {
-            drop = classes[i].obj;
-            classes.erase(classes.begin() + (long)i);
-        }
-        break;
+    bool maybe_dead = false;
+    {
+        tt::ScopedRdLock l(classes_lock);
+        auto it = classes.find(cookie);
+        if (it != classes.end() &&
+            __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 &&
+            it->second.revoked)
+            maybe_dead = true;
     }
-    pthread_mutex_unlock(&classes_lock);
+    if (!maybe_dead) return;
+    tt::IUnknown *drop = nullptr;
+    {
+        tt::ScopedWrLock l(classes_lock);
+        auto it = classes.find(cookie);
+        if (it != classes.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+            drop = it->second.obj;
+            classes_erase_locked(it);
+        }
+    }
     if (drop) disconnect_and_release(drop);
 }
 /* a registration activations can still get: CoSuspendClassObjects (and CoReleaseServerProcess at 0) hides a local
@@ -150,8 +186,14 @@ bool active_locked(const reg_class &c)
 /* whether another live local-server registration of clsid remains; classes_lock held */
 bool local_registered_locked(const GUID &clsid)
 {
-    for (reg_class &c : classes)
-        if (!c.revoked && c.clsid == clsid && (c.ctx & CLSCTX_LOCAL_SERVER) && !(c.flags & REGCLS_SUSPENDED) && !c.used) return true;
+    auto git = classes_by_clsid.find(clsid);
+    if (git == classes_by_clsid.end()) return false;
+    for (DWORD ck : git->second) {
+        auto it = classes.find(ck);
+        if (it == classes.end()) continue;
+        const reg_class &c = it->second;
+        if (!c.revoked && (c.ctx & CLSCTX_LOCAL_SERVER) && !(c.flags & REGCLS_SUSPENDED) && !c.used) return true;
+    }
     return false;
 }
 /* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
@@ -161,22 +203,53 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     DWORD cookie = 0;
     long found_apt = apt;
     bool unpublish = false;
-    pthread_mutex_lock(&classes_lock);
-    for (reg_class &c : classes) {
-        if (!active_locked(c) || !(c.clsid == clsid) || !(c.ctx & ctx)) continue;
-        bool local = c.ctx & ctx & CLSCTX_LOCAL_SERVER;
-        if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
-        if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
-            c.used = true;
-            if ((c.ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
+    bool need_wr = false;
+    {
+        tt::ScopedRdLock l(classes_lock);
+        auto git = classes_by_clsid.find(clsid);
+        if (git != classes_by_clsid.end()) {
+            for (DWORD ck : git->second) {
+                auto it = classes.find(ck);
+                if (it == classes.end()) continue;
+                reg_class &c = it->second;
+                if (!active_locked(c) || !(c.ctx & ctx)) continue;
+                bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) != 0;
+                if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
+                if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
+                    need_wr = true;
+                    break;
+                }
+                __atomic_add_fetch(&c.in_use, 1, __ATOMIC_ACQ_REL);
+                obj = c.obj;
+                cookie = c.cookie;
+                found_apt = c.apt;
+                break;
+            }
         }
-        c.in_use++;
-        obj = c.obj;
-        cookie = c.cookie;
-        found_apt = c.apt;
-        break;
     }
-    pthread_mutex_unlock(&classes_lock);
+    if (need_wr) {
+        tt::ScopedWrLock l(classes_lock);
+        auto git = classes_by_clsid.find(clsid);
+        if (git != classes_by_clsid.end()) {
+            for (DWORD ck : git->second) {
+                auto it = classes.find(ck);
+                if (it == classes.end()) continue;
+                reg_class &c = it->second;
+                if (!active_locked(c) || !(c.ctx & ctx)) continue;
+                bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) != 0;
+                if (c.apt != apt && !local) continue;
+                if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) {
+                    c.used = true;
+                    if ((c.ctx & CLSCTX_LOCAL_SERVER) && !local_registered_locked(clsid)) unpublish = true;
+                }
+                __atomic_add_fetch(&c.in_use, 1, __ATOMIC_ACQ_REL);
+                obj = c.obj;
+                cookie = c.cookie;
+                found_apt = c.apt;
+                break;
+            }
+        }
+    }
     if (unpublish) orpc::publish_class(clsid, false);
     if (!obj) return nullptr;
     if (reg_apt_out) *reg_apt_out = found_apt;
@@ -191,19 +264,26 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
 tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt, HRESULT *hr)
 {
     (void)iid;
-    pthread_mutex_lock(&classes_lock);
     tt::IUnknown *obj = nullptr;
     DWORD cookie = 0;
     bool unpublish = false;
-    for (reg_class &c : classes) {
-        if (!active_locked(c) || !(c.clsid == clsid) || !(c.ctx & CLSCTX_LOCAL_SERVER)) continue;
-        if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) c.used = true;
-        c.in_use++;
-        obj = c.obj; cookie = c.cookie; *apt = c.apt;
-        unpublish = !local_registered_locked(clsid);
-        break;
+    {
+        tt::ScopedWrLock l(classes_lock);
+        auto git = classes_by_clsid.find(clsid);
+        if (git != classes_by_clsid.end()) {
+            for (DWORD ck : git->second) {
+                auto it = classes.find(ck);
+                if (it == classes.end()) continue;
+                reg_class &c = it->second;
+                if (!active_locked(c) || !(c.ctx & CLSCTX_LOCAL_SERVER)) continue;
+                if ((c.flags & (REGCLS_MULTIPLEUSE | REGCLS_MULTI_SEPARATE)) == REGCLS_SINGLEUSE) c.used = true;
+                __atomic_add_fetch(&c.in_use, 1, __ATOMIC_ACQ_REL);
+                obj = c.obj; cookie = c.cookie; *apt = c.apt;
+                unpublish = !local_registered_locked(clsid);
+                break;
+            }
+        }
     }
-    pthread_mutex_unlock(&classes_lock);
     if (obj) {
         obj->AddRef();
         unpin_class(cookie);
@@ -219,19 +299,22 @@ void tt_com_revoke_apartment(long apt)
     tt_winrt_apartment_ended(apt);
     std::vector<tt::IUnknown *> drop;
     std::vector<GUID> unpublish;
-    pthread_mutex_lock(&classes_lock);
-    for (size_t i = 0; i < classes.size();)
-        if (!classes[i].revoked && classes[i].apt == apt) {
-            classes[i].revoked = true;
-            GUID g = classes[i].clsid;
-            bool local = classes[i].ctx & CLSCTX_LOCAL_SERVER;
-            if (classes[i].in_use == 0) {
-                drop.push_back(classes[i].obj);
-                classes.erase(classes.begin() + (long)i);
-            } else i++;
-            if (local && !local_registered_locked(g)) unpublish.push_back(g);
-        } else i++;
-    pthread_mutex_unlock(&classes_lock);
+    {
+        tt::ScopedWrLock l(classes_lock);
+        for (auto it = classes.begin(); it != classes.end();) {
+            if (!it->second.revoked && it->second.apt == apt) {
+                it->second.revoked = true;
+                GUID g = it->second.clsid;
+                bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
+                if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+                    drop.push_back(it->second.obj);
+                    auto cur = it++;
+                    classes_erase_locked(cur);
+                } else ++it;
+                if (local && !local_registered_locked(g)) unpublish.push_back(g);
+            } else ++it;
+        }
+    }
     for (const GUID &g : unpublish) orpc::publish_class(g, false);
     orpc::apartment_ended(apt);
     { extern void tt_marshal_revoke_apartment(long apt); tt_marshal_revoke_apartment(apt); }
@@ -249,14 +332,26 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     *cookie = 0;
     if (flags & REGCLS_MULTIPLEUSE) ctx |= CLSCTX_INPROC_SERVER;   /* MULTIPLEUSE implies in-process use */
     obj->AddRef();
-    pthread_mutex_lock(&classes_lock);
-    for (reg_class &c : classes)
-        if (!c.revoked && c.clsid == *clsid && c.apt == apt && (c.ctx & ctx)) { pthread_mutex_unlock(&classes_lock); obj->Release(); return CO_E_OBJISREG; }
-    DWORD k = ++next_cookie;
-    if (!k) k = ++next_cookie;
-    classes.push_back({ *clsid, obj, ctx, flags, k, apt, false, 0, false });
-    bool publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
-    pthread_mutex_unlock(&classes_lock);
+    DWORD k = 0;
+    bool publish = false;
+    {
+        tt::ScopedWrLock l(classes_lock);
+        auto git = classes_by_clsid.find(*clsid);
+        if (git != classes_by_clsid.end()) {
+            for (DWORD ck : git->second) {
+                auto it = classes.find(ck);
+                if (it != classes.end() && !it->second.revoked && it->second.apt == apt && (it->second.ctx & ctx)) {
+                    l.unlock();
+                    obj->Release();
+                    return CO_E_OBJISREG;
+                }
+            }
+        }
+        do { k = ++next_cookie; } while (!k || classes.count(k));
+        classes.emplace(k, reg_class{ *clsid, obj, ctx, flags, k, apt, false, 0, false });
+        classes_by_clsid[*clsid].push_back(k);
+        publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
+    }
     if (ctx & CLSCTX_LOCAL_SERVER) orpc::prepare_apartment();   /* activations from other processes run in this apartment */
     if (publish) orpc::publish_class(*clsid, true);
     *cookie = k;
@@ -265,38 +360,40 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 {
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    pthread_mutex_lock(&classes_lock);
-    for (size_t i = 0; i < classes.size(); i++) {
-        if (classes[i].cookie != cookie || classes[i].revoked) continue;
+    tt::IUnknown *o = nullptr;
+    GUID g = {};
+    bool unpublish = false;
+    {
+        tt::ScopedWrLock l(classes_lock);
+        auto it = classes.find(cookie);
+        if (it == classes.end() || it->second.revoked) return S_OK;
         /* any apartment may revoke since Win8 (Wine's compobj.c expects XP's RPC_E_WRONG_THREAD) */
-        classes[i].revoked = true;
-        tt::IUnknown *o = nullptr;
-        GUID g = classes[i].clsid;
-        bool local = classes[i].ctx & CLSCTX_LOCAL_SERVER;
-        if (classes[i].in_use == 0) {
-            o = classes[i].obj;
-            classes.erase(classes.begin() + (long)i);
+        it->second.revoked = true;
+        g = it->second.clsid;
+        bool local = (it->second.ctx & CLSCTX_LOCAL_SERVER) != 0;
+        if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+            o = it->second.obj;
+            classes_erase_locked(it);
         }
-        bool unpublish = local && !local_registered_locked(g);
-        pthread_mutex_unlock(&classes_lock);
-        if (unpublish) orpc::publish_class(g, false);
-        if (o) disconnect_and_release(o);
-        return S_OK;
+        unpublish = local && !local_registered_locked(g);
     }
-    pthread_mutex_unlock(&classes_lock);
+    if (unpublish) orpc::publish_class(g, false);
+    if (o) disconnect_and_release(o);
     return S_OK;
 }
 static WINAPI HRESULT tt_CoResumeClassObjects(void)
 {
     std::vector<GUID> pub;
-    pthread_mutex_lock(&classes_lock);
-    for (reg_class &c : classes) {
-        if (c.revoked) continue;
-        c.flags &= ~REGCLS_SUSPENDED;
-        if ((c.ctx & CLSCTX_LOCAL_SERVER) && !c.used) pub.push_back(c.clsid);
+    {
+        tt::ScopedWrLock l(classes_lock);
+        for (auto &kv : classes) {
+            reg_class &c = kv.second;
+            if (c.revoked) continue;
+            c.flags &= ~REGCLS_SUSPENDED;
+            if ((c.ctx & CLSCTX_LOCAL_SERVER) && !c.used) pub.push_back(c.clsid);
+        }
+        local_suspended = false;
     }
-    local_suspended = false;
-    pthread_mutex_unlock(&classes_lock);
     for (const GUID &g : pub) orpc::publish_class(g, true);
     return S_OK;
 }
@@ -304,10 +401,14 @@ static WINAPI HRESULT tt_CoResumeClassObjects(void)
 static WINAPI HRESULT tt_CoSuspendClassObjects(void)
 {
     std::vector<GUID> pub;
-    pthread_mutex_lock(&classes_lock);
-    local_suspended = true;
-    for (reg_class &c : classes) if (!c.revoked && (c.ctx & CLSCTX_LOCAL_SERVER)) pub.push_back(c.clsid);
-    pthread_mutex_unlock(&classes_lock);
+    {
+        tt::ScopedWrLock l(classes_lock);
+        local_suspended = true;
+        for (auto &kv : classes) {
+            reg_class &c = kv.second;
+            if (!c.revoked && (c.ctx & CLSCTX_LOCAL_SERVER)) pub.push_back(c.clsid);
+        }
+    }
     for (const GUID &g : pub) orpc::publish_class(g, false);
     return S_OK;
 }
@@ -793,16 +894,15 @@ static bool is_sta_only_class(const GUID &clsid)
 
 static bool is_registered_in_mta(const GUID &clsid, DWORD ctx)
 {
-    pthread_mutex_lock(&classes_lock);
-    bool hit = false;
-    for (const reg_class &c : classes) {
-        if (active_locked(c) && c.clsid == clsid && c.apt == 0 && (c.ctx & ctx)) {
-            hit = true;
-            break;
-        }
+    tt::ScopedRdLock l(classes_lock);
+    auto git = classes_by_clsid.find(clsid);
+    if (git == classes_by_clsid.end()) return false;
+    for (DWORD ck : git->second) {
+        auto it = classes.find(ck);
+        if (it != classes.end() && active_locked(it->second) && it->second.apt == 0 && (it->second.ctx & ctx))
+            return true;
     }
-    pthread_mutex_unlock(&classes_lock);
-    return hit;
+    return false;
 }
 
 static bool is_sta_proxy_iid(const GUID &iid)
@@ -981,10 +1081,39 @@ static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL
  * GetActiveObject use the name "!{CLSID}" (Windows' item moniker) without a moniker object. */
 namespace {
 struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; WCHAR *display; std::string file; orpc::ObjRef ref; int in_use = 0; bool revoked = false; };
-pthread_mutex_t rot_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<rot_entry> rot;
+pthread_rwlock_t rot_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::unordered_map<DWORD, rot_entry> rot;
+std::unordered_map<uint64_t, std::vector<DWORD>> rot_by_hash;
+std::unordered_map<IMoniker *, std::vector<DWORD>> rot_by_moniker;
 DWORD rot_next;
 
+uint64_t name_hash(const WCHAR *d)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (; d && *d; d++) { WCHAR c = *d >= 'a' && *d <= 'z' ? *d - 32 : *d; h = (h ^ c) * 1099511628211ull; }
+    return h;
+}
+void rot_erase_locked(std::unordered_map<DWORD, rot_entry>::iterator it)
+{
+    DWORD ck = it->first;
+    if (it->second.display) {
+        auto hit = rot_by_hash.find(name_hash(it->second.display));
+        if (hit != rot_by_hash.end()) {
+            auto &v = hit->second;
+            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v.erase(v.begin() + (long)i); break; }
+            if (v.empty()) rot_by_hash.erase(hit);
+        }
+    }
+    if (it->second.name) {
+        auto mit = rot_by_moniker.find(it->second.name);
+        if (mit != rot_by_moniker.end()) {
+            auto &v = mit->second;
+            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v.erase(v.begin() + (long)i); break; }
+            if (v.empty()) rot_by_moniker.erase(mit);
+        }
+    }
+    rot.erase(it);
+}
 void rot_unpublish(rot_entry &e);
 void rot_destroy_unlocked(rot_entry &e)
 {
@@ -997,19 +1126,28 @@ void rot_destroy_unlocked(rot_entry &e)
 void rot_unpin(const std::vector<DWORD> &cookies)
 {
     if (cookies.empty()) return;
-    std::vector<rot_entry> dead;
-    pthread_mutex_lock(&rot_lock);
-    for (DWORD ck : cookies) {
-        for (size_t i = 0; i < rot.size(); i++) {
-            if (rot[i].cookie != ck) continue;
-            if (--rot[i].in_use == 0 && rot[i].revoked) {
-                dead.push_back(std::move(rot[i]));
-                rot.erase(rot.begin() + (long)i);
-            }
-            break;
+    std::vector<DWORD> maybe_dead;
+    {
+        tt::ScopedRdLock l(rot_lock);
+        for (DWORD ck : cookies) {
+            auto it = rot.find(ck);
+            if (it == rot.end()) continue;
+            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
+                maybe_dead.push_back(ck);
         }
     }
-    pthread_mutex_unlock(&rot_lock);
+    if (maybe_dead.empty()) return;
+    std::vector<rot_entry> dead;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        for (DWORD ck : maybe_dead) {
+            auto it = rot.find(ck);
+            if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+                dead.push_back(std::move(it->second));
+                rot_erase_locked(it);
+            }
+        }
+    }
     for (rot_entry &e : dead) rot_destroy_unlocked(e);
 }
 
@@ -1062,21 +1200,37 @@ DWORD rot_find_cookie(IMoniker *name, const WCHAR *display)
 {
     std::vector<std::pair<DWORD, IMoniker *>> cand;
     std::vector<DWORD> pinned;
-    pthread_mutex_lock(&rot_lock);
-    for (rot_entry &e : rot) {
-        if (e.revoked) continue;
-        if (name && e.name == name) { DWORD ck = e.cookie; pthread_mutex_unlock(&rot_lock); return ck; }
-        if (display && e.display && !wcs_cmp(e.display, display)) { DWORD ck = e.cookie; pthread_mutex_unlock(&rot_lock); return ck; }
-    }
-    if (name) {
-        for (rot_entry &e : rot) {
-            if (e.revoked || !e.name) continue;
-            e.in_use++;
-            cand.push_back({ e.cookie, e.name });
-            pinned.push_back(e.cookie);
+    {
+        tt::ScopedRdLock l(rot_lock);
+        if (name) {
+            auto mit = rot_by_moniker.find(name);
+            if (mit != rot_by_moniker.end()) {
+                for (DWORD ck : mit->second) {
+                    auto it = rot.find(ck);
+                    if (it != rot.end() && !it->second.revoked) return ck;
+                }
+            }
+        }
+        if (display) {
+            auto hit = rot_by_hash.find(name_hash(display));
+            if (hit != rot_by_hash.end()) {
+                for (DWORD ck : hit->second) {
+                    auto it = rot.find(ck);
+                    if (it != rot.end() && !it->second.revoked && it->second.display && !wcs_cmp(it->second.display, display))
+                        return ck;
+                }
+            }
+        }
+        if (name) {
+            for (auto &kv : rot) {
+                rot_entry &e = kv.second;
+                if (e.revoked || !e.name) continue;
+                __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
+                cand.push_back({ e.cookie, e.name });
+                pinned.push_back(e.cookie);
+            }
         }
     }
-    pthread_mutex_unlock(&rot_lock);
     DWORD hit = 0;
     for (auto &[ck, m] : cand) {
         if (m->IsEqual(name) == S_OK) { hit = ck; break; }
@@ -1090,22 +1244,19 @@ bool rot_lookup_obj(IMoniker *name, const WCHAR *display, tt::IUnknown **out)
     DWORD ck = rot_find_cookie(name, display);
     if (!ck) return false;
     tt::IUnknown *obj = nullptr;
-    pthread_mutex_lock(&rot_lock);
-    for (rot_entry &e : rot) {
-        if (e.cookie == ck && !e.revoked) { e.in_use++; obj = e.obj; break; }
+    {
+        tt::ScopedRdLock l(rot_lock);
+        auto it = rot.find(ck);
+        if (it != rot.end() && !it->second.revoked) {
+            __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
+            obj = it->second.obj;
+        }
     }
-    pthread_mutex_unlock(&rot_lock);
     if (!obj) return false;
     obj->AddRef();
     rot_unpin({ ck });
     *out = obj;
     return true;
-}
-uint64_t name_hash(const WCHAR *d)
-{
-    uint64_t h = 1469598103934665603ull;
-    for (; d && *d; d++) { WCHAR c = *d >= 'a' && *d <= 'z' ? *d - 32 : *d; h = (h ^ c) * 1099511628211ull; }
-    return h;
 }
 /* "": out-of-process COM is off (no private directory) */
 std::string rot_dir(void)
@@ -1129,7 +1280,7 @@ void rot_publish(rot_entry &e, bool strong)
     unlink(tmp.c_str());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);   /* never through a symlink (review 103 F6) */
     FILE *o = fd >= 0 ? fdopen(fd, "wb") : nullptr;
-    if (!o) { if (fd >= 0) close(fd); orpc::drop_ref(e.ref); return; }
+    if (!o) { if (fd >= 0) { close(fd); unlink(tmp.c_str()); } orpc::drop_ref(e.ref); return; }
     uint32_t len = (uint32_t)tt_wcslen(e.display);
     bool ok = fwrite(&e.ref, sizeof e.ref, 1, o) == 1 && fwrite(&len, 4, 1, o) == 1 && fwrite(e.display, 2, len, o) == len;
     if (fclose(o) || !ok || rename(tmp.c_str(), f.c_str())) { unlink(tmp.c_str()); orpc::drop_ref(e.ref); return; }
@@ -1178,14 +1329,17 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, WCHAR *disp
     bool dup = rot_find_cookie(name, display) != 0;
     obj->AddRef(); if (name) name->AddRef();
     rot_entry copy;
-    DWORD k;
-    pthread_mutex_lock(&rot_lock);
-    k = ++rot_next; if (!k) k = ++rot_next;
-    rot_entry e = { k, obj, name, {}, display, {}, {}, 1 /* pinned during rot_publish */, false };
-    now_filetime(&e.changed);
-    rot.push_back(e);
-    copy = e;
-    pthread_mutex_unlock(&rot_lock);
+    DWORD k = 0;
+    {
+        tt::ScopedWrLock l(rot_lock);
+        do { k = ++rot_next; } while (!k || rot.count(k));
+        rot_entry e = { k, obj, name, {}, display, {}, {}, 1 /* pinned during rot_publish */, false };
+        now_filetime(&e.changed);
+        copy = e;
+        rot.emplace(k, std::move(e));
+        if (display) rot_by_hash[name_hash(display)].push_back(k);
+        if (name) rot_by_moniker[name].push_back(k);
+    }
     if (!dup) {
         bool other = false;
         rot_remote(display, true, &other);
@@ -1196,18 +1350,18 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, WCHAR *disp
     rot_publish(copy, (flags & 1u /* ROTFLAGS_REGISTRATIONKEEPSALIVE */) != 0);
     bool drop_pub = false;
     std::vector<rot_entry> dead;
-    pthread_mutex_lock(&rot_lock);
-    for (size_t i = 0; i < rot.size(); i++) {
-        if (rot[i].cookie != k) continue;
-        if (!rot[i].revoked) { rot[i].file = copy.file; rot[i].ref = copy.ref; }
-        else drop_pub = true;
-        if (--rot[i].in_use == 0 && rot[i].revoked) {
-            dead.push_back(std::move(rot[i]));
-            rot.erase(rot.begin() + (long)i);
+    {
+        tt::ScopedWrLock l(rot_lock);
+        auto it = rot.find(k);
+        if (it != rot.end()) {
+            if (!it->second.revoked) { it->second.file = copy.file; it->second.ref = copy.ref; }
+            else drop_pub = true;
+            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked) {
+                dead.push_back(std::move(it->second));
+                rot_erase_locked(it);
+            }
         }
-        break;
     }
-    pthread_mutex_unlock(&rot_lock);
     if (drop_pub) rot_unpublish(copy);
     for (rot_entry &d : dead) rot_destroy_unlocked(d);
     *cookie = k;
@@ -1217,21 +1371,19 @@ HRESULT rot_revoke(DWORD cookie)
 {
     rot_entry dead;
     bool destroy_now = false;
-    pthread_mutex_lock(&rot_lock);
-    for (size_t i = 0; i < rot.size(); i++) {
-        if (rot[i].cookie != cookie || rot[i].revoked) continue;
-        rot[i].revoked = true;
-        if (rot[i].in_use == 0) {
-            dead = std::move(rot[i]);
-            rot.erase(rot.begin() + (long)i);
+    {
+        tt::ScopedWrLock l(rot_lock);
+        auto it = rot.find(cookie);
+        if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
+        it->second.revoked = true;
+        if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
+            dead = std::move(it->second);
+            rot_erase_locked(it);
             destroy_now = true;
         }
-        pthread_mutex_unlock(&rot_lock);
-        if (destroy_now) rot_destroy_unlocked(dead);
-        return S_OK;
     }
-    pthread_mutex_unlock(&rot_lock);
-    return E_INVALIDARG;
+    if (destroy_now) rot_destroy_unlocked(dead);
+    return S_OK;
 }
 HRESULT rot_get(IMoniker *name, const WCHAR *display, tt::IUnknown **out)
 {
@@ -1297,9 +1449,9 @@ public:
         if (!t || !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
         FILETIME ft;
         memcpy(&ft, t, sizeof(ft));
-        pthread_mutex_lock(&rot_lock);
-        for (rot_entry &e : rot) if (e.cookie == cookie && !e.revoked) { e.changed = ft; pthread_mutex_unlock(&rot_lock); return S_OK; }
-        pthread_mutex_unlock(&rot_lock);
+        tt::ScopedWrLock l(rot_lock);
+        auto it = rot.find(cookie);
+        if (it != rot.end() && !it->second.revoked) { it->second.changed = ft; return S_OK; }
         return E_INVALIDARG;
     }
     HRESULT WINAPI GetTimeOfLastChange(IMoniker *name, FILETIME *t) override
@@ -1309,9 +1461,11 @@ public:
         if (!ck) return MK_E_UNAVAILABLE;
         bool ok = false;
         FILETIME ft = {};
-        pthread_mutex_lock(&rot_lock);
-        for (rot_entry &e : rot) if (e.cookie == ck && !e.revoked) { ft = e.changed; ok = true; break; }
-        pthread_mutex_unlock(&rot_lock);
+        {
+            tt::ScopedRdLock l(rot_lock);
+            auto it = rot.find(ck);
+            if (it != rot.end() && !it->second.revoked) { ft = it->second.changed; ok = true; }
+        }
         if (!ok) return MK_E_UNAVAILABLE;
         memcpy(t, &ft, sizeof(ft));
         return S_OK;
@@ -1321,9 +1475,17 @@ public:
         if (!out) return E_INVALIDARG;
         std::vector<IMoniker *> names;
         std::vector<DWORD> pinned;
-        pthread_mutex_lock(&rot_lock);
-        for (rot_entry &e : rot) if (!e.revoked && e.name) { e.in_use++; names.push_back(e.name); pinned.push_back(e.cookie); }
-        pthread_mutex_unlock(&rot_lock);
+        {
+            tt::ScopedRdLock l(rot_lock);
+            for (auto &kv : rot) {
+                rot_entry &e = kv.second;
+                if (!e.revoked && e.name) {
+                    __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
+                    names.push_back(e.name);
+                    pinned.push_back(e.cookie);
+                }
+            }
+        }
         *out = new (std::nothrow) MonikerEnum(names);       /* AddRefs each name outside rot_lock while entries are pinned */
         rot_unpin(pinned);
         return *out ? S_OK : E_OUTOFMEMORY;

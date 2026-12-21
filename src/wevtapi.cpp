@@ -8,7 +8,9 @@
  */
 #include "titania.h"
 #include "util/crc32.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
+#include "util/flock_ns.h"
 #include "util/guid.h"
 #include "com.h"
 #include <errno.h>
@@ -1436,28 +1438,12 @@ void build_empty_evtx_header(uint8_t out[4096])
 
 bool pread_all(int fd, void *buf, size_t n, off_t off)
 {
-    uint8_t *p = (uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = ::pread(fd, p + done, n - done, off + (off_t)done);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        done += (size_t)r;
-    }
-    return true;
+    return off >= 0 && tt_pread_all(fd, buf, n, (uint64_t)off);
 }
 
 bool pwrite_all(int fd, const void *buf, size_t n, off_t off)
 {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t w = ::pwrite(fd, p + done, n - done, off + (off_t)done);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return false;
-        done += (size_t)w;
-    }
-    return true;
+    return off >= 0 && tt_pwrite_all(fd, buf, n, (uint64_t)off);
 }
 
 std::string classic_evt_path(const std::u16string &canonical)
@@ -1580,21 +1566,15 @@ void inspect_channel_log(const std::u16string &canonical, LogInfoData &info)
     /* If classic eventlog.cpp has a backing .evt file for this channel, reflect its live metadata. */
     std::string path = classic_evt_path(canonical);
     for (int tries = 0; tries < 8; tries++) {
-        int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return;
-        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        tt::ScopedFlockFd lk(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (lk.fd() < 0) return;
+        if (lk.lock(LOCK_SH) != 0) return;
         struct stat st = {}, ps = {};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return;
-        }
-        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) {
-            ::close(fd);
-            continue;
-        }
+        if (fstat(lk.fd(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) continue;
         uint32_t hdr[12] = {};
-        bool ok = st.st_size >= 88 && pread_all(fd, hdr, sizeof(hdr), 0);
-        ::close(fd);
+        bool ok = st.st_size >= 88 && pread_all(lk.fd(), hdr, sizeof(hdr), 0);
+        lk.close();
         if (ok && hdr[0] == 48 && hdr[1] == 0x654c664cu /* LfLe */ && hdr[11] == 48) {
             info.creation_time = timespec_to_ft(st.st_ctim);
             info.last_access_time = timespec_to_ft(st.st_atim);
@@ -1614,23 +1594,17 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
 {
     std::string path = classic_evt_path(canonical);
     for (int tries = 0; tries < 8; tries++) {
-        int fd = ::open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
+        tt::ScopedFlockFd lk(::open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (lk.fd() < 0) {
             if (errno == ENOENT) return ERROR_SUCCESS;
             return ERROR_ACCESS_DENIED;
         }
-        while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+        if (lk.lock(LOCK_EX) != 0) return ERROR_ACCESS_DENIED;
         struct stat st = {}, ps = {};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return ERROR_ACCESS_DENIED;
-        }
-        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) {
-            ::close(fd);
-            continue;
-        }
+        if (fstat(lk.fd(), &st) != 0 || !S_ISREG(st.st_mode)) return ERROR_ACCESS_DENIED;
+        if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) continue;
         uint32_t hdr[12] = {};
-        if (st.st_size >= 88 && pread_all(fd, hdr, sizeof(hdr), 0) &&
+        if (st.st_size >= 88 && pread_all(lk.fd(), hdr, sizeof(hdr), 0) &&
             hdr[0] == 48 && hdr[1] == 0x654c664cu && hdr[11] == 48) {
             uint32_t cur_rec = hdr[6] >= 1 ? hdr[6] : 1u;
             hdr[4] = 48; /* StartOffset */
@@ -1639,13 +1613,11 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
             hdr[7] = cur_rec; /* OldestRecordNumber */
             uint32_t eof[10] = { 40, 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
                                  48, 48, cur_rec, cur_rec, 40 };
-            bool ok = pwrite_all(fd, hdr, sizeof(hdr), 0) &&
-                      pwrite_all(fd, eof, sizeof(eof), 48) &&
-                      ftruncate(fd, 88) == 0;
-            ::close(fd);
+            bool ok = pwrite_all(lk.fd(), hdr, sizeof(hdr), 0) &&
+                      pwrite_all(lk.fd(), eof, sizeof(eof), 48) &&
+                      ftruncate(lk.fd(), 88) == 0;
             return ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
         }
-        ::close(fd);
         return ERROR_SUCCESS;
     }
     return ERROR_ACCESS_DENIED;
@@ -1740,36 +1712,27 @@ std::u16string build_event_xml(const EvtEventData &ev)
 void load_classic_evt_records(const std::u16string &canonical, bool reverse, std::vector<EvtEventData> &out)
 {
     std::string path = classic_evt_path(canonical);
-    int fd = -1;
+    tt::ScopedFlockFd lk;
     struct stat st = {};
     for (int tries = 0; tries < 8; tries++) {
-        fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return;
-        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        lk.reset(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        if (lk.fd() < 0) return;
+        if (lk.lock(LOCK_SH) != 0) return;
         struct stat ps = {};
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
-            return;
-        }
+        if (fstat(lk.fd(), &st) != 0 || !S_ISREG(st.st_mode)) return;
         if (lstat(path.c_str(), &ps) != 0 || st.st_ino != ps.st_ino || st.st_dev != ps.st_dev) {
-            ::close(fd);
-            fd = -1;
+            lk.close();
             continue;
         }
         break;
     }
+    int fd = lk.fd();
     if (fd < 0) return;
-    if (st.st_size < 88 || st.st_size > 64 * 1024 * 1024) {
-        ::close(fd);
-        return;
-    }
+    if (st.st_size < 88 || st.st_size > 64 * 1024 * 1024) return;
     uint32_t hdr[12] = {};
     if (!pread_all(fd, hdr, sizeof(hdr), 0) ||
         hdr[0] != 48 || hdr[1] != 0x654c664cu || hdr[11] != 48 ||
-        hdr[4] < 48 || hdr[4] > hdr[5] || (uint64_t)hdr[5] > (uint64_t)st.st_size) {
-        ::close(fd);
-        return;
-    }
+        hdr[4] < 48 || hdr[4] > hdr[5] || (uint64_t)hdr[5] > (uint64_t)st.st_size) return;
     uint32_t off = hdr[4], end = hdr[5];
     std::vector<uint8_t> rec_buf;
     while (off + 56 <= end && out.size() < 4096) {
@@ -1818,7 +1781,7 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
         out.push_back(std::move(ev));
         off += len;
     }
-    ::close(fd);
+    lk.close();
     if (reverse && out.size() > 1) {
         for (size_t i = 0, j = out.size() - 1; i < j; i++, j--) std::swap(out[i], out[j]);
     }

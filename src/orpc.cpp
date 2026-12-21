@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "orpc.h"
 #include "ndr.h"
+#include "util/flock_ns.h"
 #include "util/random.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1908,9 +1909,9 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     }
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
-    int lfd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (lfd >= 0) while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
-    if (ask_running(clsid, iid, out, &hr)) { if (lfd >= 0) close(lfd); return hr; }   /* another client started it meanwhile */
+    tt::ScopedFlockFd lfk(open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (lfk.fd() >= 0) lfk.lock(LOCK_EX);
+    if (ask_running(clsid, iid, out, &hr)) return hr;   /* another client started it meanwhile */
     size_t n = tt_wcslen(cmd);
     const char *arg = " -Embedding";
     for (int i = 0; arg[i]; i++) cmd[n++] = (WCHAR)arg[i];
@@ -1950,7 +1951,6 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
         close_h(pi.thread);
         if (!exited) break;
     }
-    if (lfd >= 0) close(lfd);
     return hr;
 }
 

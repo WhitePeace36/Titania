@@ -20,6 +20,8 @@
  * service's message files (EventMessageFile) are not read: nothing here formats messages.
  */
 #include "titania.h"
+#include "util/fd_io.h"
+#include "util/flock_ns.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -135,8 +137,8 @@ std::string path_of(const std::string &log)
     for (char c : log) f += (c == '/' || c == '\\' || c == '.') ? '_' : c;
     return dir + "/" + f + ".evt";
 }
-bool pread_all(int fd, void *p, size_t n, uint64_t at) { size_t d = 0; while (d < n) { ssize_t k = pread(fd, (char *)p + d, n - d, (off_t)(at + d)); if (k < 0 && errno == EINTR) continue; if (k <= 0) return false; d += (size_t)k; } return true; }
-bool pwrite_all(int fd, const void *p, size_t n, uint64_t at) { size_t d = 0; while (d < n) { ssize_t k = pwrite(fd, (const char *)p + d, n - d, (off_t)(at + d)); if (k < 0 && errno == EINTR) continue; if (k <= 0) return false; d += (size_t)k; } return true; }
+bool pread_all(int fd, void *p, size_t n, uint64_t at) { return tt_pread_all(fd, p, n, at); }
+bool pwrite_all(int fd, const void *p, size_t n, uint64_t at) { return tt_pwrite_all(fd, p, n, at); }
 ELFEOF eof_of(const ELFHDR &h) { return { 40, 0x11111111, 0x22222222, 0x33333333, 0x44444444, h.StartOffset, h.EndOffset, h.CurrentRecordNumber, h.OldestRecordNumber, 40 }; }
 const DWORD MAX_RECORD = 0x40000;   /* one record at most (the strings' 31,839-character limit allows ~64 KiB each) */
 enum { ERROR_EVENTLOG_FILE_CORRUPT_ = 1500, ERROR_LOG_FILE_FULL_ = 1502 };
@@ -152,7 +154,7 @@ std::vector<uint8_t> build(bool ansi, const EVREC &base, const char16_t *source,
  * header that is not right is never wiped: readers fail (ERROR_EVENTLOG_FILE_CORRUPT), a writer puts the file
  * aside as <log>.evt.corrupt (for whoever wants to look at it) and starts a new log. */
 struct LogFile {
-    int fd = -1; ELFHDR h = {}; DWORD err = 0;
+    int fd = -1; bool locked = false; ELFHDR h = {}; DWORD err = 0;
     std::string log;
     /* (under LOCK_EX) the file as <log>.evt.corrupt; rename moves a symlink itself */
     bool set_aside()
@@ -167,7 +169,8 @@ struct LogFile {
     {
         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) { err = (errno == ENOENT || errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; return false; }
-        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        if (tt_flock_lock_ns(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+        locked = true;
         struct stat st;
         if (fstat(fd, &st) || st.st_size < (off_t)(sizeof(ELFHDR) + sizeof(ELFEOF)) ||
             !pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
@@ -186,7 +189,8 @@ struct LogFile {
                 /* Read-only fast path: O_RDONLY + LOCK_SH allows concurrent readers without serializing on LOCK_EX. */
                 fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
                 if (fd >= 0) {
-                    while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+                    if (tt_flock_lock_ns(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                    locked = true;
                     struct stat st, ps;
                     if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                     if (st.st_size > 0) {
@@ -201,7 +205,8 @@ struct LogFile {
             }
             fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
-            while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+            if (tt_flock_lock_ns(fd, LOCK_EX) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
+            locked = true;
             struct stat st, ps;
             if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }   /* put aside meanwhile: the new one */
             if (st.st_size == 0) {
@@ -233,7 +238,7 @@ struct LogFile {
             if (!exclusive) {
                 /* downgraded once the header is known to be there. That is not atomic: a writer may have
                  * appended, cleared or put the file aside meanwhile, so the header is read again */
-                while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+                if (tt_flock_eintr_blocked(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                 if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                 if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
             }
@@ -242,7 +247,14 @@ struct LogFile {
         err = ERROR_ACCESS_DENIED;
         return false;
     }
-    void close() { if (fd >= 0) { ::close(fd); fd = -1; } }
+    void close()
+    {
+        if (fd >= 0) {
+            if (locked) { locked = false; tt_flock_close_ns(fd); }
+            else ::close(fd);
+            fd = -1;
+        }
+    }
     ~LogFile() { close(); }
     /* the head of the record at off, if it is record num and lies inside the log */
     bool head_at(DWORD off, DWORD num, DWORD *len)

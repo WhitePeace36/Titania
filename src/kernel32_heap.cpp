@@ -1812,6 +1812,9 @@ static bool xheap_destroy(HANDLE hh)
             tt_vm_unhide_range(h->lfh->slab_set, ss_sz);
             munmap(h->lfh->slab_set, ss_sz);
         }
+        for (unsigned ci = 0; ci < LFH_NCLASSES; ci++)
+            pthread_mutex_destroy(&h->lfh->cls[ci].lock);
+        pthread_mutex_destroy(&h->lfh->slabs_lock);
         size_t lfh_sz = (sizeof(lfh_state) + 4095u) & ~(size_t)4095u;
         tt_vm_unhide_range(h->lfh, lfh_sz);
         munmap(h->lfh, lfh_sz);
@@ -3428,14 +3431,30 @@ static WINAPI void *tt_LocalFree(void *h)
     return h;
 }
 void *tt_local_alloc(size_t n, bool zero) { return heap_alloc(n, zero); }
-/* the block of a handle, locked (LocalLock): a fixed block is its own pointer */
-static WINAPI void *tt_LocalLock(void *h)
+static inline __attribute__((always_inline)) bool heap_peek_word_fast(const void *a, size_t *out)
 {
-    if (!h) return NULL;
-    if (mem_ptr_shaped(h)) {   /* a pointer is returned when there is memory behind it (Windows probes it) */
-        size_t w;
-        return tt_peek_word((const size_t *)h, &w) ? h : NULL;
-    }
+#ifdef __x86_64__
+    int64_t v;
+    if (!tt_peek_i64(a, &v)) return false;
+    *out = (size_t)v;
+    return true;
+#else
+    uint32_t v;
+    if (!tt_peek_u32(a, &v)) return false;
+    *out = (size_t)v;
+    return true;
+#endif
+}
+static inline __attribute__((always_inline)) bool mem_fixed_valid_fast(const void *p)
+{
+    size_t w;
+    if (!mem_ptr_shaped(p) || (uintptr_t)p < 0x10000 || !heap_peek_word_fast((const size_t *)p - 1, &w)) return false;
+    if (w == heap_magic(p) || w == xheap_magic(p)) return true;
+    size_t sz = w & ~(size_t)7;
+    return !((uintptr_t)p & 15) && sz >= 32 && (uint64_t)sz <= ((uint64_t)1 << 40);
+}
+static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
+{
     void *p = NULL;
     DWORD err = 0;
     for (;;) {
@@ -3451,11 +3470,18 @@ static WINAPI void *tt_LocalLock(void *h)
     if (err) tt_set_last_error(err);
     return p;
 }
-/* LocalUnlock: TRUE while the block is still locked; FALSE with NO_ERROR when this was the last
- * lock, with ERROR_NOT_LOCKED when there was none (and for a fixed block) */
-static WINAPI BOOL tt_LocalUnlock(void *h)
+/* the block of a handle, locked (LocalLock): a fixed block is its own pointer */
+static WINAPI TT_NOSP void *tt_LocalLock(void *h)
 {
-    if (mem_ptr_shaped(h)) { tt_set_last_error(ERROR_NOT_LOCKED_); return FALSE; }
+    if (__builtin_expect(!h, 0)) return NULL;
+    if (__builtin_expect(mem_ptr_shaped(h), 1)) {   /* a pointer is returned when there is memory behind it (Windows probes it) */
+        size_t w;
+        return heap_peek_word_fast(h, &w) ? h : NULL;
+    }
+    return local_lock_moveable(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL local_unlock_moveable(void *h)
+{
     BOOL ret = FALSE; DWORD err;
     mem_handles_enter();
     mem_entry *m = mem_from_handle(h);
@@ -3466,21 +3492,35 @@ static WINAPI BOOL tt_LocalUnlock(void *h)
     if (!ret) tt_set_last_error(err);
     return ret;
 }
-static WINAPI SIZE_T tt_LocalSize(void *h)
+/* LocalUnlock: TRUE while the block is still locked; FALSE with NO_ERROR when this was the last
+ * lock, with ERROR_NOT_LOCKED when there was none (and for a fixed block) */
+static WINAPI TT_NOSP BOOL tt_LocalUnlock(void *h)
 {
-    if (mem_handle_shaped(h)) {
-        for (;;) {
-            mem_handles_enter();
-            mem_entry *m = mem_from_handle(h);
-            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
-            SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
-            mem_handles_leave();
-            if (m) return n;
-            break;
-        }
-    } else if (mem_fixed_valid(h)) return tt_heap_size(h);
+    if (__builtin_expect(mem_ptr_shaped(h), 1)) { tt_set_last_error(ERROR_NOT_LOCKED_); return FALSE; }
+    return local_unlock_moveable(h);
+}
+static WINAPI __attribute__((noinline, cold)) SIZE_T local_size_moveable(void *h)
+{
+    for (;;) {
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle(h);
+        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); sched_yield(); continue; }
+        SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
+        mem_handles_leave();
+        if (m) return n;
+        break;
+    }
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return 0;
+}
+static WINAPI TT_NOSP SIZE_T tt_LocalSize(void *h)
+{
+    if (__builtin_expect(!mem_handle_shaped(h), 1)) {
+        if (__builtin_expect(mem_fixed_valid_fast(h), 1)) return tt_heap_size_ms(h);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return local_size_moveable(h);
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static bool mem_probe_fault(const void *p, size_t n, bool write, NTSTATUS *st_out, const void **addr_out)

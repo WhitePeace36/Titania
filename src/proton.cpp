@@ -56,6 +56,7 @@
  */
 #include "titania.h"
 #include "amd_gpu.h"
+#include "util/flock_ns.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -357,7 +358,7 @@ struct StageLock {
         if (prefix && *prefix) {
             std::string lp = std::string(prefix) + "/.titania-stage.lock";
             fd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
-            if (fd >= 0) while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+            if (fd >= 0) tt_flock_eintr_blocked(fd, LOCK_EX);
         }
     }
     ~StageLock() {

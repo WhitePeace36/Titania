@@ -47,6 +47,9 @@
 #include "titania.h"
 #include "proclist.h"
 #include "ms_roots.h"
+#include "util/fd_io.h"
+#include "util/flock_ns.h"
+#include "util/poll_eintr.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -161,28 +164,11 @@ bool fresh_temp(const std::string &prefix, const char *name)
     close(t);
     return ok;
 }
-bool write_all(int fd, const void *buf, size_t len)
-{
-    const char *p = (const char *)buf;
-    size_t o = 0;
-    while (o < len) {
-        ssize_t w = write(fd, p + o, len - o);
-        if (w < 0) { if (errno == EINTR) continue; return false; }
-        if (w == 0) return false;
-        o += (size_t)w;
-    }
-    return true;
-}
+bool write_all(int fd, const void *buf, size_t len) { return tt_write_all_fd(fd, buf, len); }
 ssize_t pread_all(int fd, void *buf, size_t len, off_t off)
 {
-    size_t got = 0;
-    while (got < len) {
-        ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
-        if (r < 0) { if (errno == EINTR) continue; return -1; }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    return (ssize_t)got;
+    if (off < 0) { errno = EINVAL; return -1; }
+    return tt_pread_some(fd, buf, len, (uint64_t)off);
 }
 bool read_text(const std::string &path, std::string &out)
 {
@@ -545,21 +531,27 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
         }
         close(pfd[0]);
     }
-    time_t start = time(nullptr);
+    struct timespec ts0;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    auto elapsed_sec = [&]() -> int64_t {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        return (int64_t)(now.tv_sec - ts0.tv_sec) - (now.tv_nsec < ts0.tv_nsec ? 1 : 0);
+    };
     int st = 0;
     bool timed = o.timeout || o.detach_after || o.tick;
     for (;;) {
         pid_t w = waitpid(pid, &st, timed ? WNOHANG : 0);
         if (w == pid) break;
         if (w < 0 && errno != EINTR) { fg_child_group = 0; return -1; }
-        if (o.detach_after && time(nullptr) - start >= o.detach_after) { kill(pid, SIGUSR1); return -2; }
-        if (o.timeout && o.own_group && time(nullptr) - start > o.timeout) {
+        if (o.detach_after && elapsed_sec() >= o.detach_after) { kill(pid, SIGUSR1); return -2; }
+        if (o.timeout && o.own_group && elapsed_sec() > o.timeout) {
             kill(-pid, SIGKILL);
             while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
             fg_child_group = 0;
             return 128 + SIGKILL;
         }
-        if (timed) poll(nullptr, 0, 200);
+        if (timed) tt_poll_eintr(nullptr, 0, 200);
         if (o.tick) o.tick();
     }
     fg_child_group = 0;
@@ -1881,8 +1873,7 @@ int wait_lock(int lk, const Entry &e, const std::string &prefix, bool fg)
     if (!fg) {
         /* review 73b N1: SIGUSR1 at the loader's limit interrupted this wait (EINTR) and the install went on without
          * the lock, beside the install that held it. Never install without it. */
-        while ((lr = flock(lk, LOCK_EX)) && errno == EINTR) {}
-        return lr;
+        return tt_flock_eintr_blocked(lk, LOCK_EX);
     }
     std::string path = job_progress_path(e, prefix), part;
     int fd = -1;
@@ -1968,7 +1959,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     if (!fg) {   /* this job's events for a program that waits for it (wait_lock); a new file: the old job's are stale */
         if (job_events_fd >= 0) close(job_events_fd);
         job_events_fd = open(job_progress_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
-        if (job_events_fd >= 0) while (flock(job_events_fd, LOCK_SH) && errno == EINTR) {}   /* unlocked: waiters see a stale file */
+        if (job_events_fd >= 0) tt_flock_eintr_blocked(job_events_fd, LOCK_SH);   /* unlocked: waiters see a stale file */
     }
     Out out; out.fg = fg;
     std::string logp = log_path(e, prefix);

@@ -27,6 +27,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/flock_ns.h"
 #include "util/random.h"
 #include "nls.h"
 #include <dlfcn.h>
@@ -297,12 +298,10 @@ struct file_lock {
     {
         fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) { err = errno; return; }
-        int r;
-        do r = flock(fd, LOCK_EX); while (r < 0 && errno == EINTR);
-        if (r == 0) locked = true;
+        if (tt_flock_lock_ns(fd, LOCK_EX) == 0) locked = true;
         else err = errno;
     }
-    ~file_lock() { if (fd >= 0) close(fd); }
+    ~file_lock() { if (fd >= 0) { if (locked) tt_flock_close_ns(fd); else close(fd); } }
 };
 
 std::string prefix_root()

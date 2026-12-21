@@ -2184,31 +2184,50 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
     wlan_if_snap snap;
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
-    std::u16string name = extract_xml_tag(strProfileXml, u"<name>", u"</name>");
+    if (!tt_mem_writable(pdwReasonCode, sizeof(*pdwReasonCode))) return ERR_INVALID_PARAMETER_;
+    std::u16string xml_copy((const char16_t *)strProfileXml, xml_len);
+    std::u16string name = extract_xml_tag((const WCHAR *)xml_copy.c_str(), u"<name>", u"</name>");
     if (name.empty() || name.size() >= WLAN_MAX_NAME_LEN) {
         *pdwReasonCode = WLAN_REASON_INVALID_PROFILE_SCHEMA;
         return ERR_BAD_CONFIGURATION_;
     }
-    wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
-    wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
-    for (auto &p : c.profiles) {
-        if (p.name == name) {
-            if (!bOverwrite) { *pdwReasonCode = WLAN_REASON_SUCCESS; return ERR_ALREADY_EXISTS_; }
-            p.xml.assign((const char16_t *)strProfileXml, xml_len);
-            p.flags = dwFlags;
-            *pdwReasonCode = WLAN_REASON_SUCCESS;
-            return ERR_SUCCESS_;
+    DWORD reason = WLAN_REASON_SUCCESS;
+    DWORD rc = ERR_SUCCESS_;
+    bool write_reason = false;
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
+        bool found = false;
+        for (auto &p : c.profiles) {
+            if (p.name == name) {
+                found = true;
+                if (!bOverwrite) { reason = WLAN_REASON_SUCCESS; write_reason = true; rc = ERR_ALREADY_EXISTS_; break; }
+                p.xml = std::move(xml_copy);
+                p.flags = dwFlags;
+                reason = WLAN_REASON_SUCCESS;
+                write_reason = true;
+                rc = ERR_SUCCESS_;
+                break;
+            }
+        }
+        if (!found) {
+            if (c.profiles.size() >= WLAN_MAX_PROFILES) {
+                rc = ERR_NOT_ENOUGH_MEMORY_;
+            } else {
+                wlan_profile np;
+                np.name = std::move(name);
+                np.xml = std::move(xml_copy);
+                np.flags = dwFlags;
+                c.profiles.push_back(std::move(np));
+                reason = WLAN_REASON_SUCCESS;
+                write_reason = true;
+                rc = ERR_SUCCESS_;
+            }
         }
     }
-    if (c.profiles.size() >= WLAN_MAX_PROFILES) return ERR_NOT_ENOUGH_MEMORY_;
-    wlan_profile np;
-    np.name = std::move(name);
-    np.xml.assign((const char16_t *)strProfileXml, xml_len);
-    np.flags = dwFlags;
-    c.profiles.push_back(std::move(np));
-    *pdwReasonCode = WLAN_REASON_SUCCESS;
-    return ERR_SUCCESS_;
+    if (write_reason) *pdwReasonCode = reason;
+    return rc;
 }
 
 static WINAPI DWORD tt_WlanDeleteProfile(HANDLE hClientHandle, const GUID *pInterfaceGuid,
@@ -2299,13 +2318,17 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     std::u16string want((const char16_t *)strProfileName);
+    std::vector<BYTE> data_copy;
+    if (dwDataSize) {
+        if (!tt_mem_readable(pData, dwDataSize)) return ERR_INVALID_PARAMETER_;
+        data_copy.assign(pData, pData + dwDataSize);
+    }
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
     for (auto &p : c.profiles) {
         if (p.name == want) {
-            if (dwDataSize) p.custom_data.assign(pData, pData + dwDataSize);
-            else p.custom_data.clear();
+            p.custom_data = std::move(data_copy);
             return ERR_SUCCESS_;
         }
     }
@@ -2317,8 +2340,18 @@ static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInt
 {
     if (!hClientHandle || !pInterfaceGuid || pReserved || (dwItems && !strProfileNames) || dwItems > 4096)
         return ERR_INVALID_PARAMETER_;
-    for (DWORD i = 0; i < dwItems; i++) {
-        if (!strProfileNames[i]) return ERR_INVALID_PARAMETER_;
+    std::vector<std::u16string> names;
+    if (dwItems) {
+        if (!tt_mem_readable(strProfileNames, (size_t)dwItems * sizeof(const WCHAR *)))
+            return ERR_INVALID_PARAMETER_;
+        names.reserve(dwItems);
+        for (DWORD i = 0; i < dwItems; i++) {
+            const WCHAR *p = strProfileNames[i];
+            if (!p) return ERR_INVALID_PARAMETER_;
+            size_t len = 0;
+            if (!tt_safe_wcsnlen(p, WLAN_MAX_NAME_LEN, &len)) return ERR_INVALID_PARAMETER_;
+            names.emplace_back((const char16_t *)p, len);
+        }
     }
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2330,8 +2363,7 @@ static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInt
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
     std::vector<wlan_profile> reordered;
     std::vector<bool> used(c.profiles.size(), false);
-    for (DWORD i = 0; i < dwItems; i++) {
-        std::u16string want((const char16_t *)strProfileNames[i]);
+    for (const std::u16string &want : names) {
         for (size_t j = 0; j < c.profiles.size(); j++) {
             if (!used[j] && c.profiles[j].name == want) {
                 used[j] = true;
@@ -2386,13 +2418,17 @@ static WINAPI DWORD tt_WlanSetProfileEapUserData(HANDLE hClientHandle, const GUI
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     std::u16string want((const char16_t *)strProfileName);
+    std::vector<BYTE> eap_copy;
+    if (dwEapUserDataSize) {
+        if (!tt_mem_readable(pbEapUserData, dwEapUserDataSize)) return ERR_INVALID_PARAMETER_;
+        eap_copy.assign(pbEapUserData, pbEapUserData + dwEapUserDataSize);
+    }
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
     for (auto &p : c.profiles) {
         if (p.name == want) {
-            if (dwEapUserDataSize) p.eap_data.assign(pbEapUserData, pbEapUserData + dwEapUserDataSize);
-            else p.eap_data.clear();
+            p.eap_data = std::move(eap_copy);
             return ERR_SUCCESS_;
         }
     }
@@ -2413,12 +2449,13 @@ static WINAPI DWORD tt_WlanSetProfileEapXmlUserData(HANDLE hClientHandle, const 
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
 
     std::u16string want((const char16_t *)strProfileName);
+    std::u16string eap_xml_copy((const char16_t *)strEapXmlUserData, xml_len);
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
     for (auto &p : c.profiles) {
         if (p.name == want) {
-            p.eap_xml.assign((const char16_t *)strEapXmlUserData, xml_len);
+            p.eap_xml = std::move(eap_xml_copy);
             return ERR_SUCCESS_;
         }
     }
@@ -2507,14 +2544,23 @@ static WINAPI DWORD tt_WlanSetFilterList(HANDLE hClientHandle, DWORD wlanFilterL
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
 
-    wlan_state &st = state();
-    tt::ScopedLock l(st.lock);
-    if (!pNetworkList || pNetworkList->dwNumberOfItems == 0) {
-        st.filters[wlanFilterListType].clear();
-        return ERR_SUCCESS_;
+    std::vector<DOT11_NETWORK_> items;
+    if (pNetworkList) {
+        if (!tt_mem_readable(pNetworkList, offsetof(DOT11_NETWORK_LIST_, Network)))
+            return ERR_INVALID_PARAMETER_;
+        DWORD n = pNetworkList->dwNumberOfItems;
+        if (n > 4096) return ERR_INVALID_PARAMETER_;
+        if (n > 0) {
+            if (!tt_mem_readable(pNetworkList->Network, (size_t)n * sizeof(DOT11_NETWORK_)))
+                return ERR_INVALID_PARAMETER_;
+            items.assign(pNetworkList->Network, pNetworkList->Network + n);
+        }
     }
-    if (pNetworkList->dwNumberOfItems > 4096) return ERR_INVALID_PARAMETER_;
-    st.filters[wlanFilterListType].assign(pNetworkList->Network, pNetworkList->Network + pNetworkList->dwNumberOfItems);
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        st.filters[wlanFilterListType] = std::move(items);
+    }
     return ERR_SUCCESS_;
 }
 
@@ -2553,9 +2599,10 @@ static WINAPI DWORD tt_WlanSetSecuritySettings(HANDLE hClientHandle, DWORD Secur
     if (!bounded_wcslen(strModifiedSDDL, WLAN_MAX_STR_CHARS, &sddl_len)) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
+    std::u16string sddl_copy((const char16_t *)strModifiedSDDL, sddl_len);
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
-    st.sddls[SecurableObject].assign((const char16_t *)strModifiedSDDL, sddl_len);
+    st.sddls[SecurableObject] = std::move(sddl_copy);
     return ERR_SUCCESS_;
 }
 

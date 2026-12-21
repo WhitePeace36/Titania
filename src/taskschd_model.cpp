@@ -8,6 +8,8 @@
  * scheduler service's running instances in <prefix>/tasksched/run (src/taskschd_engine.cpp).
  */
 #include "taskschd.h"
+#include "util/ascii.h"
+#include "util/flock_ns.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -758,9 +760,17 @@ static bool read_all(const std::string &p, std::vector<uint8_t> *out, size_t cap
     int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > cap) { close(fd); return false; }
-    uint8_t b[16384]; ssize_t n;
-    while ((n = read(fd, b, sizeof b)) > 0) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > cap) { close(fd); return false; }
+    uint8_t b[16384];
+    ssize_t n;
+    for (;;) {
+        n = read(fd, b, sizeof b);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
         out->insert(out->end(), b, b + n);
         if (out->size() > cap) { close(fd); return false; }   /* (grew while read) */
     }
@@ -866,8 +876,9 @@ static std::string key(const std::string &path)
 {
     std::string k;
     for (unsigned char c : path) {
-        c = (unsigned char)tolower(c);
-        if (isalnum(c) || c == '-' || c == '_' || c == ' ') k += (char)c;
+        c = (unsigned char)tt_ascii_tolower(c);
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (alnum || c == '-' || c == '_' || c == ' ') k += (char)c;
         else { char b[4]; snprintf(b, sizeof b, "%%%02X", c); k += b; }
     }
     if (k.size() > 160) {
@@ -916,9 +927,9 @@ bool save_state(const std::string &path, const TaskState &s)
 }
 StateLock::StateLock() : fd(open((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
 {
-    if (fd >= 0) while (flock(fd, LOCK_EX) && errno == EINTR) {}
+    if (fd >= 0 && tt_flock_lock_ns(fd, LOCK_EX) != 0) { close(fd); fd = -1; }
 }
-StateLock::~StateLock() { if (fd >= 0) close(fd); }
+StateLock::~StateLock() { if (fd >= 0) tt_flock_close_ns(fd); }
 void drop_state(const std::string &path) { unlink((state_dir("state") + "/" + key(path)).c_str()); }
 std::string folder_sd(const std::string &path)
 {

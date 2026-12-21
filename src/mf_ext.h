@@ -76,7 +76,7 @@ protected:
         else if (o->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
     }
 public:
-    ~ActivateBase() { if (object_) object_->drop(); }
+    ~ActivateBase() { if (object_) object_->drop(); pthread_cond_destroy(&obj_cond_); pthread_mutex_destroy(&obj_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return this->qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
