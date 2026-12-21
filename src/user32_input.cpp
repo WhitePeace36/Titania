@@ -1,6 +1,8 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
 #include <fcntl.h>
+#include <sched.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -390,15 +392,25 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
-static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
-static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(tt_user_thread_hkl(), c); }
+static SHORT vk_scan_w(HANDLE l, WCHAR c)
+{
+    HANDLE eff = l ? l : tt_user_thread_hkl();
+    if (c == u'<') {
+        uintptr_t h = (uintptr_t)eff;
+        uint16_t lid = (uint16_t)((h >> 16) ? (h >> 16) : (h & 0xFFFF));
+        if (lid == 0x0409) return 0x01BC; /* Win11 kbdus: '<' is Shift+VK_OEM_COMMA, never pc105 VK_OEM_102 */
+    }
+    return tt_kbd_vk_scan(eff, c);
+}
+static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return vk_scan_w(l, c); }
+static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return vk_scan_w(NULL, c); }
 static SHORT vk_scan_a(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     static void *m2w_s;
     if (((m2w_t)tt_cached_builtin(&m2w_s, "kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
-    return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), w);
+    return vk_scan_w(l, w);
 }
 static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, tt_user_thread_hkl()); }
 static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
@@ -597,10 +609,153 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
 }
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
+/* Session-wide ClipCursor & cursor position shared across processes in the same prefix/PID namespace. */
+struct shm_input_state {
+    uint64_t cookie;
+    uint32_t clip_seq;
+    uint32_t clip_active;
+    int32_t  clip_left, clip_top, clip_right, clip_bottom;
+    uint32_t cur_seq;
+    uint32_t pad;
+    int32_t  cur_x, cur_y;
+};
+static_assert(sizeof(shm_input_state) == 48, "fixed 32/64-bit shm_input_state layout");
+static shm_input_state shm_inp_fallback;
+static shm_input_state *shm_inp_ptr;
+static int shm_inp_fd = -1;
+static pthread_once_t shm_inp_once = PTHREAD_ONCE_INIT;
+static uint32_t local_cur_seq;
+
+static void shm_inp_init_once(void)
+{
+    char name[96];
+    uint64_t cookie = 0;
+    int fd = tt_session_shm_name(name, sizeof name, "u32input", &cookie) ? tt_session_shm_open(name) : -1;
+    if (fd < 0) { __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
+    if (!tt_fd_fill(fd, sizeof(shm_input_state))) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
+    void *p = mmap(nullptr, sizeof(shm_input_state), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
+    shm_input_state *t = (shm_input_state *)p;
+    const uint64_t INIT_COOKIE = ~0ull;
+    for (int tries = 0; tries < 1000; tries++) {
+        uint64_t c = __atomic_load_n(&t->cookie, __ATOMIC_ACQUIRE);
+        if (c == cookie) break;
+        if (c == INIT_COOKIE) { usleep(1000); continue; }
+        if (__atomic_compare_exchange_n(&t->cookie, &c, INIT_COOKIE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            memset((char *)t + sizeof(uint64_t), 0, sizeof(shm_input_state) - sizeof(uint64_t));
+            __atomic_store_n(&t->cookie, cookie, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    shm_inp_fd = fd; /* pin fd open for process lifetime so LOCK_SH protects the table */
+    __atomic_store_n(&shm_inp_ptr, t, __ATOMIC_RELEASE);
+}
+static shm_input_state *shm_inp_get(void)
+{
+    shm_input_state *t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) {
+        pthread_once(&shm_inp_once, shm_inp_init_once);
+        t = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    }
+    return t == &shm_inp_fallback ? nullptr : t;
+}
+static void shm_clip_write(bool active, const RECT &r)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    uint32_t s = __atomic_load_n(&t->clip_seq, __ATOMIC_ACQUIRE);
+    for (int spin = 0; spin < 10000; spin++) {
+        if (s & 1u) { sched_yield(); s = __atomic_load_n(&t->clip_seq, __ATOMIC_ACQUIRE); continue; }
+        if (__atomic_compare_exchange_n(&t->clip_seq, &s, s + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&t->clip_active, active ? 1u : 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->clip_left, (int32_t)r.left, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->clip_top, (int32_t)r.top, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->clip_right, (int32_t)r.right, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->clip_bottom, (int32_t)r.bottom, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->clip_seq, s + 2u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+static bool shm_clip_read(bool *out_active, RECT *out_rect)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return false;
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = __atomic_load_n(&t->clip_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) { sched_yield(); continue; }
+        uint32_t act = __atomic_load_n(&t->clip_active, __ATOMIC_RELAXED);
+        RECT r = {
+            (LONG)__atomic_load_n(&t->clip_left, __ATOMIC_RELAXED),
+            (LONG)__atomic_load_n(&t->clip_top, __ATOMIC_RELAXED),
+            (LONG)__atomic_load_n(&t->clip_right, __ATOMIC_RELAXED),
+            (LONG)__atomic_load_n(&t->clip_bottom, __ATOMIC_RELAXED),
+        };
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&t->clip_seq, __ATOMIC_RELAXED);
+        if (s1 == s2) { *out_active = (act != 0); *out_rect = r; return true; }
+    }
+    return false;
+}
+static void shm_cur_write(LONG x, LONG y)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    uint32_t s = __atomic_load_n(&t->cur_seq, __ATOMIC_ACQUIRE);
+    for (int spin = 0; spin < 10000; spin++) {
+        if (s & 1u) { sched_yield(); s = __atomic_load_n(&t->cur_seq, __ATOMIC_ACQUIRE); continue; }
+        if (__atomic_compare_exchange_n(&t->cur_seq, &s, s + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&t->cur_x, (int32_t)x, __ATOMIC_RELAXED);
+            __atomic_store_n(&t->cur_y, (int32_t)y, __ATOMIC_RELAXED);
+            uint32_t next = s + 2u;
+            if (next == 0) next = 2u; /* reserve 0 for never-written */
+            __atomic_store_n(&t->cur_seq, next, __ATOMIC_RELEASE);
+            __atomic_store_n(&local_cur_seq, next, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+static POINT shm_cur_sync_local(void)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return cursor_pos_get();
+    uint32_t lseq = __atomic_load_n(&local_cur_seq, __ATOMIC_ACQUIRE);
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = __atomic_load_n(&t->cur_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0 || s1 == lseq) return cursor_pos_get();
+        if (s1 & 1u) { sched_yield(); continue; }
+        LONG x = (LONG)__atomic_load_n(&t->cur_x, __ATOMIC_RELAXED);
+        LONG y = (LONG)__atomic_load_n(&t->cur_y, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&t->cur_seq, __ATOMIC_RELAXED);
+        if (s1 == s2) {
+            pthread_mutex_lock(&input_state_lock);
+            vcur_x = (double)x; vcur_y = (double)y;
+            cursor_pos_store(x, y);
+            __atomic_store_n(&local_cur_seq, s1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&input_state_lock);
+            return POINT{ x, y };
+        }
+    }
+    return cursor_pos_get();
+}
+extern "C" {
+void tt_shm_cursor_publish(LONG x, LONG y) { shm_cur_write(x, y); }
+void tt_shm_cursor_sync(POINT *out) { *out = shm_cur_sync_local(); }
+}
+static WINAPI __attribute__((noinline, cold)) POINT get_cursor_pos_sync_slow(void)
+{
+    return shm_cur_sync_local();
+}
 static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
 {
     NTSTATUS pst = 0;
     if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    shm_input_state *s = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!s || __atomic_load_n(&s->cur_seq, __ATOMIC_ACQUIRE) != __atomic_load_n(&local_cur_seq, __ATOMIC_RELAXED), 0)) {
+        *p = get_cursor_pos_sync_slow();
+        return TRUE;
+    }
     *p = cursor_pos_get();
     return TRUE;
 }
@@ -744,8 +899,12 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
     RECT v = monitor_rect(0);
     for (int i = 1; i < tt_wl_monitor_count(); i++) { RECT m = monitor_rect(i); v.left = std::min(v.left, m.left); v.top = std::min(v.top, m.top); v.right = std::max(v.right, m.right); v.bottom = std::max(v.bottom, m.bottom); }
+    bool shm_ca = false;
+    RECT shm_cr = {};
+    bool have_shm_clip = shm_clip_read(&shm_ca, &shm_cr);
     POINT old, cur;
     pthread_mutex_lock(&input_state_lock);
+    if (have_shm_clip) { clip_active = shm_ca; if (shm_ca) clip_rect = shm_cr; }
     old = cursor_pos_get();
     vcur_x = std::clamp((LONG)x, v.left, v.right - 1); vcur_y = std::clamp((LONG)y, v.top, v.bottom - 1);
     clamp_clip();
@@ -753,6 +912,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     cursor_pos_store(cur.x, cur.y);
     if (cur.x != old.x || cur.y != old.y) cursor_moved_by_program();   /* else the user's waiting motion still counts */
     pthread_mutex_unlock(&input_state_lock);
+    shm_cur_write(cur.x, cur.y);
     cursor_moved(old, cur);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
      * virtual cursor (a warp each frame would race the user's motion) */
@@ -836,8 +996,9 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
             }
         }
         pthread_mutex_unlock(&input_state_lock);
+        shm_clip_write(true, c);
         if (skip_mode) {
-            if (clamped) cursor_moved(old, cur);
+            if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur); }
             return TRUE;
         }
     } else {
@@ -860,6 +1021,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
             skip_mode = true;
         }
         pthread_mutex_unlock(&input_state_lock);
+        shm_clip_write(false, RECT{});
         if (skip_mode) return TRUE;
     }
     if (__builtin_expect(tt_debug, 0) && changed) log_clip_cursor(r ? &c : NULL, true);
@@ -876,7 +1038,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         }
     }
     pthread_mutex_unlock(&input_state_lock);
-    if (clamped) cursor_moved(old, cur);
+    if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur); }
     return TRUE;
 }
 void tt_user32::clip_cursor_reset(void)
@@ -889,16 +1051,21 @@ void tt_user32::clip_cursor_reset(void)
         had = true;
     }
     pthread_mutex_unlock(&input_state_lock);
+    shm_clip_write(false, RECT{});
     if (had) update_pointer_mode();
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r)
 {
     NTSTATUS pst = 0;
     if (!r || !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    pthread_mutex_lock(&input_state_lock);
-    bool ca = clip_active;
-    RECT cr = clip_rect;
-    pthread_mutex_unlock(&input_state_lock);
+    bool ca = false;
+    RECT cr = {};
+    if (!shm_clip_read(&ca, &cr)) {
+        pthread_mutex_lock(&input_state_lock);
+        ca = clip_active;
+        cr = clip_rect;
+        pthread_mutex_unlock(&input_state_lock);
+    }
     *r = ca ? cr : virtual_desktop_rect();
     return TRUE;
 }

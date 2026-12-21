@@ -662,21 +662,27 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
 static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
 {
     ensure_user_objects_init();
-    tt::ScopedWrLock l(user_objects_lock);
-    user_handle *uh = user_handle_locked(h);
-    if (!uh || !user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!(uh->access & 0x0100u /* DESKTOP_SWITCHDESKTOP */)) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return FALSE;
+    int prev_obj = 0, new_obj = 0;
+    {
+        tt::ScopedWrLock l(user_objects_lock);
+        user_handle *uh = user_handle_locked(h);
+        if (!uh || !user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!(uh->access & 0x0100u /* DESKTOP_SWITCHDESKTOP */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        int ws = user_objects[uh->obj].winsta_id;
+        if (ws < 0 || ws >= 128 || !user_objects[ws].used || !user_objects[ws].interactive) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        prev_obj = input_desktop_obj;
+        new_obj = uh->obj;
+        input_desktop_obj = new_obj;
+        input_desktop_handle = h;
+        if (new_obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     }
-    int ws = user_objects[uh->obj].winsta_id;
-    if (ws < 0 || ws >= 128 || !user_objects[ws].used || !user_objects[ws].interactive) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return FALSE;
-    }
-    input_desktop_obj = uh->obj;
-    input_desktop_handle = h;
-    if (uh->obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
+    if (new_obj != prev_obj) clip_cursor_reset(); /* Win11: switching input desktop resets cursor clipping */
     return TRUE;
 }
 HANDLE tt_user32::get_input_desktop(void)
@@ -2133,10 +2139,6 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return false;
-    if (tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
-        retarget(m, c);
-        return !(hooked(WH_MOUSE_) && mouse_hook_eats(m, 1 /* HTCLIENT */, remove, extra));
-    }
     struct src_guard {
         uint32_t dev, org;
         src_guard(uint16_t s) : dev(cur_input_src_device), org(cur_input_src_origin)
@@ -2145,7 +2147,15 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             cur_input_src_origin = (s >> 8) & 0xFFu;
         }
         ~src_guard() { cur_input_src_device = dev; cur_input_src_origin = org; }
-    } sg(input_src);
+    };
+    auto mouse_hook_eats_src = [&](MSG *mm, LRESULT htr) -> bool {
+        src_guard sg(input_src);
+        return mouse_hook_eats(mm, htr, remove, extra);
+    };
+    if (tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
+        retarget(m, c);
+        return !(hooked(WH_MOUSE_) && mouse_hook_eats_src(m, 1 /* HTCLIENT */));
+    }
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
     for (int depth = 0;; depth++) {
@@ -2179,7 +2189,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
         m->hwnd = w->hwnd;
-        if (hooked(WH_MOUSE_) && mouse_hook_eats(m, ht, remove, extra)) return false;
+        if (hooked(WH_MOUSE_) && mouse_hook_eats_src(m, ht)) return false;
         send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
         return false;
     }
@@ -2205,8 +2215,24 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
         m->wParam = (WPARAM)(UINT)ht | (msg >= WM_XBUTTONDOWN ? (m->wParam & 0xFFFF0000) : 0);
         m->lParam = spt;
     }
-    if (hooked(WH_MOUSE_) && mouse_hook_eats(m, ht, remove, extra)) return false;
-    if (!remove) return true;
+    if (hooked(WH_MOUSE_) && mouse_hook_eats_src(m, ht)) return false;
+    if (!remove) {
+        /* Win11: once PeekMessage(PM_NOREMOVE) exposes WM_MOUSEMOVE, materialize it out of the
+         * coalescable slot so RIDEV_NOLEGACY won't drop it and MsgWaitForMultipleObjects sees it. */
+        if (msg == WM_MOUSEMOVE) {
+            struct tt_msgq *q = my_queue();
+            if (q && q != &dead_queue) {
+                msgq_lock(q);
+                if (q->coalesce_mm_idx >= 0 && q->coalesce_mm_idx < QMAX &&
+                    q->ring[q->coalesce_mm_idx].message == WM_MOUSEMOVE) {
+                    q->coalesce_mm_idx = -1;
+                    __atomic_or_fetch(&q->changed, (uint32_t)QS_MOUSEMOVE_, __ATOMIC_RELEASE);
+                }
+                msgq_unlock(q);
+            }
+        }
+        return true;
+    }
     bool eat = false;
     if (press) {
         send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
@@ -2478,26 +2504,31 @@ size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DW
     return n;
 }
 }
-void tt_user32::attached_queue_tids(DWORD tid, std::vector<DWORD> &out)
+static void attached_queue_tids_locked(DWORD tid, std::vector<DWORD> &out)
 {
     out.clear();
     if (!tid) return;
     out.push_back(tid);
-    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return;
-    pthread_mutex_lock(&attach_lock);
-    if (!attach_edges.empty()) {
-        size_t head = 0;
-        while (head < out.size() && out.size() < 64) {
-            DWORD cur = out[head++];
-            for (const attach_edge &e : attach_edges) {
-                DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
-                if (!nxt) continue;
-                bool seen = false;
-                for (DWORD x : out) if (x == nxt) { seen = true; break; }
-                if (!seen && out.size() < 64) out.push_back(nxt);
-            }
+    if (attach_edges.empty()) return;
+    size_t head = 0;
+    while (head < out.size() && out.size() < 64) {
+        DWORD cur = out[head++];
+        for (const attach_edge &e : attach_edges) {
+            DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
+            if (!nxt) continue;
+            bool seen = false;
+            for (DWORD x : out) if (x == nxt) { seen = true; break; }
+            if (!seen && out.size() < 64) out.push_back(nxt);
         }
     }
+}
+void tt_user32::attached_queue_tids(DWORD tid, std::vector<DWORD> &out)
+{
+    out.clear();
+    if (!tid) return;
+    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) { out.push_back(tid); return; }
+    pthread_mutex_lock(&attach_lock);
+    attached_queue_tids_locked(tid, out);
     pthread_mutex_unlock(&attach_lock);
 }
 extern "C" void tt_user32_focus_thread_exit(DWORD tid);
@@ -2546,6 +2577,10 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         return FALSE;
     }
     if (attach) {
+        std::vector<DWORD> from_tids, to_tids;
+        attached_queue_tids_locked(from, from_tids);
+        attached_queue_tids_locked(to, to_tids);
+        bool already = std::find(to_tids.begin(), to_tids.end(), from) != to_tids.end();
         bool inc = false;
         for (attach_edge &e : attach_edges) {
             if (e.a == lo && e.b == hi) { e.count++; inc = true; break; }
@@ -2554,15 +2589,27 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         __atomic_add_fetch(&attach_count, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&attach_lock);
         cursor_on_attach(from, to);
+        if (!already) {
+            for (DWORD t : to_tids) if (t != to) tt_user32_on_attach_input(to, t, true);
+        }
         tt_user32_on_attach_input(from, to, true);
+        if (!already) {
+            for (DWORD t : from_tids) if (t != from) tt_user32_on_attach_input(t, to, true);
+        }
         return TRUE;
     }
     for (size_t i = 0; i < attach_edges.size(); i++) {
         if (attach_edges[i].a == lo && attach_edges[i].b == hi) {
-            if (--attach_edges[i].count == 0) attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
+            std::vector<DWORD> comp_tids;
+            bool dropped = (--attach_edges[i].count == 0);
+            if (dropped) {
+                attached_queue_tids_locked(from, comp_tids);
+                attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
+            }
             __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&attach_lock);
             tt_user32_on_attach_input(from, to, false);
+            if (dropped) for (DWORD t : comp_tids) if (t != from && t != to) tt_user32_on_attach_input(t, t, false);
             return TRUE;
         }
     }

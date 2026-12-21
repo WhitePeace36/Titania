@@ -967,12 +967,17 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
     if (tt_xembed_route_key(focus_hwnd, km, msg_vk, lp, xc)) return;
     queue_input(f->thread, f->hwnd, km, msg_vk, lp, false, xc);
 }
+extern "C" {
+void tt_shm_cursor_publish(LONG x, LONG y);
+void tt_shm_cursor_sync(POINT *out);
+}
 static void inject_mouse(const MOUSEINPUT_ &m)
 {
     DWORD f = m.dwFlags;
     tt_window *w = tt_window_get(capture_hwnd);
     if ((f & 0x1 /* MOUSEEVENTF_MOVE */) && ((f & 0x8000 /* ABSOLUTE */) || m.dx || m.dy)) {
-        POINT cur = cursor_pos_get();
+        POINT cur;
+        tt_shm_cursor_sync(&cur);
         LONG nx, ny;
         if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
             RECT r;
@@ -994,6 +999,8 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             pthread_mutex_unlock(&input_state_lock);
             track_motion();
         }
+        POINT after = cursor_pos_get();
+        if (after.x != cur.x || after.y != cur.y) tt_shm_cursor_publish(after.x, after.y);
         tt_dinput_mouse_move(ddx, ddy);
         if (raw_on(raw_mouse_rt) && (ddx || ddy)) {
             RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
