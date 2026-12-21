@@ -63,7 +63,52 @@ static const GUID kIID_IXmlReader = { 0x7279FC81, 0x709D, 0x4095, { 0xB6,0x3D,0x
 static const GUID kIID_IXmlWriter = { 0x7279FC88, 0x709D, 0x4095, { 0xB6,0x3D,0x69,0xFE,0x4B,0x0D,0x90,0x30 } };
 static const GUID kIID_IHlink = { 0x79EAC9C3, 0xBAF9, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
 static const GUID kIID_IPropertyStore = { 0x886D8EEB, 0x8CF2, 0x4446, { 0x8D,0x02,0xCD,0xBA,0x1D,0xBD,0xCF,0x99 } };
+static const GUID kIID_IPropertySetStorage = { 0x0000013A, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kIID_IPropertyChangeArray = { 0x380F5CAD, 0x1B5E, 0x42F2, { 0x80,0x5D,0x63,0x7F,0xD3,0x92,0xD3,0x1E } };
+static const GUID kIID_INetworkInformationStatics = { 0x5074F851, 0x950D, 0x4165, { 0x9C,0x15,0x36,0x56,0x19,0x48,0x1E,0xEA } };
+
+/* 3-slot-only object that answers QI(IID_IPropertySetStorage) with itself (slots 3..6 are NULL) */
+typedef struct ShortPSS {
+    void **lpVtbl;
+    LONG refs;
+} ShortPSS;
+static HRESULT WINAPI spss_qi(void *self, const GUID *riid, void **ppv)
+{
+    ShortPSS *p = (ShortPSS *)self;
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualGUID(riid, &kIID_IUnknown) || IsEqualGUID(riid, &kIID_IPropertySetStorage)) {
+        InterlockedIncrement(&p->refs);
+        *ppv = p;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI spss_addref(void *self) { return (ULONG)InterlockedIncrement(&((ShortPSS *)self)->refs); }
+static ULONG WINAPI spss_release(void *self) { return (ULONG)InterlockedDecrement(&((ShortPSS *)self)->refs); }
+
+/* Guest WinRT IAsyncOperationCompletedHandler */
+typedef struct GuestAsyncHandler {
+    void **lpVtbl;
+    LONG refs;
+    int invoke_calls;
+} GuestAsyncHandler;
+static HRESULT WINAPI gah_qi(void *self, const GUID *riid, void **ppv)
+{
+    (void)riid;
+    if (!ppv) return E_POINTER;
+    InterlockedIncrement(&((GuestAsyncHandler *)self)->refs);
+    *ppv = self;
+    return S_OK;
+}
+static ULONG WINAPI gah_addref(void *self) { return (ULONG)InterlockedIncrement(&((GuestAsyncHandler *)self)->refs); }
+static ULONG WINAPI gah_release(void *self) { return (ULONG)InterlockedDecrement(&((GuestAsyncHandler *)self)->refs); }
+static HRESULT WINAPI gah_invoke(void *self, void *op, int status)
+{
+    (void)op; (void)status;
+    ((GuestAsyncHandler *)self)->invoke_calls++;
+    return S_OK;
+}
 
 static HRESULT WINAPI gs_qi(void *self, const GUID *riid, void **ppv)
 {
@@ -564,9 +609,20 @@ static void test_class3_com_hardening(void *ro_page, void *na_page)
             }
         }
         /* shlwapi_com bad vtable safety */
+        typedef HRESULT (WINAPI *pConnCP)(void *, const GUID *, BOOL, void *, DWORD *, void **);
+        typedef HRESULT (WINAPI *pSimDrop)(void *, void *, DWORD, const POINTL *, DWORD *);
+        typedef HRESULT (WINAPI *pExpFld)(void *, const void *);
+        typedef HRESULT (WINAPI *pInvCmd)(HWND, void *, const void *, const char *);
+        pConnCP fnConnCP = (pConnCP)GetProcAddress(hShl, "ConnectToConnectionPoint");
+        pSimDrop fnSimDrop = (pSimDrop)GetProcAddress(hShl, (LPCSTR)186);
+        pExpFld fnExpFld = (pExpFld)GetProcAddress(hShl, (LPCSTR)195);
+        pInvCmd fnInvCmd = (pInvCmd)GetProcAddress(hShl, (LPCSTR)363);
+
         HWND hw = NULL;
         GUID g = { 0 };
         void *outp = NULL;
+        DWORD cookie = 0;
+        BYTE fake_pidl[4] = { 0, 0, 0, 0 };
         if (fnGetWin) CHECK(fnGetWin(&bad_vptr, &hw) == E_FAIL, "IUnknown_GetWindow(bad_vptr)");
         if (fnMod) CHECK(fnMod(&bad_vptr, TRUE) == E_FAIL, "IUnknown_EnableModeless(bad_vptr)");
         if (fnClsid) CHECK(fnClsid(&bad_vptr, &g) == E_FAIL, "IUnknown_GetClassID(bad_vptr)");
@@ -576,6 +632,28 @@ static void test_class3_com_hardening(void *ro_page, void *na_page)
             void *pbad = &bad_vptr;
             fnWeakRel(&bad_vptr, &pbad);
         }
+        if (fnConnCP) {
+            CHECK(fnConnCP(&bad_vptr, &kIID_IUnknown, TRUE, &bad_vptr, &cookie, &outp) == E_FAIL,
+                  "ConnectToConnectionPoint(bad container)");
+            CHECK(fnConnCP(&null_slots, &kIID_IUnknown, TRUE, &null_slots, (DWORD *)ro_page, &outp) == E_FAIL,
+                  "ConnectToConnectionPoint(ro cookie)");
+            CHECK(fnConnCP(&null_slots, &kIID_IUnknown, TRUE, &null_slots, &cookie, (void **)ro_page) == E_POINTER,
+                  "ConnectToConnectionPoint(ro out)");
+        }
+        if (fnSimDrop) {
+            CHECK(fnSimDrop(&bad_vptr, NULL, 0, NULL, NULL) == E_INVALIDARG, "SHSimulateDrop(bad_vptr)");
+            CHECK(fnSimDrop(&null_slots, NULL, 0, NULL, NULL) == E_INVALIDARG, "SHSimulateDrop(null_slots)");
+            CHECK(fnSimDrop(&gs, &bad_vptr, 0, NULL, NULL) == E_INVALIDARG, "SHSimulateDrop(bad data)");
+        }
+        if (fnExpFld) {
+            CHECK(fnExpFld(&bad_vptr, fake_pidl) == E_INVALIDARG, "SHIsExpandableFolder(bad_vptr)");
+            CHECK(fnExpFld(&null_slots, fake_pidl) == E_INVALIDARG, "SHIsExpandableFolder(null_slots)");
+            CHECK(fnExpFld(&gs, na_page) == E_INVALIDARG, "SHIsExpandableFolder(na pidl)");
+        }
+        if (fnInvCmd) {
+            CHECK(fnInvCmd(NULL, &bad_vptr, fake_pidl, NULL) == E_FAIL, "SHInvokeCommand(bad_vptr)");
+            CHECK(fnInvCmd(NULL, &null_slots, fake_pidl, NULL) == E_FAIL, "SHInvokeCommand(null_slots)");
+        }
     }
 
     /* 2. xmllite.dll */
@@ -584,14 +662,38 @@ static void test_class3_com_hardening(void *ro_page, void *na_page)
     if (hXml) {
         typedef HRESULT (WINAPI *pCreateXmlR)(const GUID *, void **, void *);
         typedef HRESULT (WINAPI *pCreateXmlW)(const GUID *, void **, void *);
+        typedef HRESULT (WINAPI *pCreateRInCP)(void *, void *, UINT, BOOL, const WCHAR *, void **);
+        typedef HRESULT (WINAPI *pCreateWOutCP)(void *, void *, UINT, void **);
         pCreateXmlR fnCR = (pCreateXmlR)GetProcAddress(hXml, "CreateXmlReader");
         pCreateXmlW fnCW = (pCreateXmlW)GetProcAddress(hXml, "CreateXmlWriter");
+        pCreateRInCP fnRIn = (pCreateRInCP)GetProcAddress(hXml, "CreateXmlReaderInputWithEncodingCodePage");
+        pCreateWOutCP fnWOut = (pCreateWOutCP)GetProcAddress(hXml, "CreateXmlWriterOutputWithEncodingCodePage");
         if (fnCR && fnCW) {
+            void *bad_out = NULL;
+            CHECK(fnCR(&kIID_IXmlReader, &bad_out, &bad_vptr) == E_INVALIDARG && bad_out == NULL,
+                  "CreateXmlReader(bad malloc) != E_INVALIDARG");
+            CHECK(fnCW(&kIID_IXmlWriter, &bad_out, &bad_vptr) == E_INVALIDARG && bad_out == NULL,
+                  "CreateXmlWriter(bad malloc) != E_INVALIDARG");
+            if (fnRIn) {
+                GuestStream gs_ok; gs_init(&gs_ok);
+                CHECK(fnRIn(&bad_vptr, NULL, 65001, FALSE, NULL, &bad_out) == E_INVALIDARG,
+                      "CreateXmlReaderInputWithEncodingCodePage(bad stream)");
+                CHECK(fnRIn(&gs_ok, &bad_vptr, 65001, FALSE, NULL, &bad_out) == E_INVALIDARG,
+                      "CreateXmlReaderInputWithEncodingCodePage(bad malloc)");
+            }
+            if (fnWOut) {
+                GuestStream gs_ok; gs_init(&gs_ok);
+                CHECK(fnWOut(&bad_vptr, NULL, 65001, &bad_out) == E_INVALIDARG,
+                      "CreateXmlWriterOutputWithEncodingCodePage(bad stream)");
+                CHECK(fnWOut(&gs_ok, &bad_vptr, 65001, &bad_out) == E_INVALIDARG,
+                      "CreateXmlWriterOutputWithEncodingCodePage(bad malloc)");
+            }
             void *rdr = NULL, *wtr = NULL;
             CHECK(fnCR(&kIID_IXmlReader, &rdr, NULL) == S_OK && rdr != NULL, "CreateXmlReader failed");
             CHECK(fnCW(&kIID_IXmlWriter, &wtr, NULL) == S_OK && wtr != NULL, "CreateXmlWriter failed");
             if (rdr && wtr) {
                 typedef HRESULT (WINAPI *pSetIO)(void *, void *);
+                typedef HRESULT (WINAPI *pSetProp)(void *, UINT, LONG_PTR);
                 typedef HRESULT (WINAPI *pReadNode)(void *, UINT *);
                 typedef HRESULT (WINAPI *pWriteReader)(void *, void *, BOOL);
                 typedef HRESULT (WINAPI *pFlush)(void *);
@@ -601,6 +703,12 @@ static void test_class3_com_hardening(void *ro_page, void *na_page)
 
                 CHECK(((pSetIO)rvt[3])(rdr, &bad_vptr) == E_INVALIDARG, "IXmlReader::SetInput(bad_vptr) != E_INVALIDARG");
                 CHECK(((pSetIO)wvt[3])(wtr, &bad_vptr) == E_INVALIDARG, "IXmlWriter::SetOutput(bad_vptr) != E_INVALIDARG");
+                CHECK(((pSetProp)rvt[5])(rdr, 0 /* MultiLanguage */, (LONG_PTR)&bad_vptr) == E_INVALIDARG,
+                      "IXmlReader::SetProperty(MultiLanguage, bad_vptr)");
+                CHECK(((pSetProp)rvt[5])(rdr, 3 /* XmlResolver */, (LONG_PTR)&bad_vptr) == E_INVALIDARG,
+                      "IXmlReader::SetProperty(XmlResolver, bad_vptr)");
+                CHECK(((pSetProp)wvt[5])(wtr, 0 /* MultiLanguage */, (LONG_PTR)&bad_vptr) == E_INVALIDARG,
+                      "IXmlWriter::SetProperty(MultiLanguage, bad_vptr)");
 
                 /* Set up guest streams for round-trip + bad pReader tests */
                 GuestStream in_s, out_s;
@@ -711,7 +819,13 @@ static void test_class3_com_hardening(void *ro_page, void *na_page)
         void *outp = NULL;
         WCHAR *disp = NULL;
         BYTE pvbuf[32] = { 0 };
-        if (fnFromPSS) CHECK(fnFromPSS(&bad_vptr, 0, &kIID_IPropertyStore, &outp) == E_INVALIDARG, "PSCreateFromPSS(bad_vptr)");
+        if (fnFromPSS) {
+            CHECK(fnFromPSS(&bad_vptr, 0, &kIID_IPropertyStore, &outp) == E_INVALIDARG, "PSCreateFromPSS(bad_vptr)");
+            static void *spss_vtbl[8] = { (void *)spss_qi, (void *)spss_addref, (void *)spss_release, NULL, NULL, NULL, NULL, NULL };
+            ShortPSS spss = { spss_vtbl, 1 };
+            CHECK(fnFromPSS(&spss, 0, &kIID_IPropertyStore, &outp) == E_INVALIDARG && outp == NULL && spss.refs == 1,
+                  "PSCreateFromPSS(3-slot IPropertySetStorage): refs=%ld", (long)spss.refs);
+        }
         if (fnFromObj) CHECK(fnFromObj(&bad_vptr, 0, &kIID_IPropertyStore, &outp) == E_INVALIDARG, "PSCreateFromObj(bad_vptr)");
         if (fnFmt) {
             CHECK(fnFmt(&bad_vptr, &null_slots, 0, &disp) == E_INVALIDARG, "PSFormatPropertyValue(bad_vptr)");
@@ -777,6 +891,58 @@ static void test_class3_com_hardening(void *ro_page, void *na_page)
             ((pRel)ovt[2])(ole);
         }
         ((pRel)pvt[2])(doc);
+    }
+
+    /* 6. winrt_net: NetworkInformation::add_NetworkStatusChanged & CompletedAsyncObj::put_Completed */
+    HMODULE hCombase = LoadLibraryA("combase.dll");
+    if (hCombase) {
+        typedef HRESULT (WINAPI *pCreateStr)(const WCHAR *, UINT32, void **);
+        typedef HRESULT (WINAPI *pDeleteStr)(void *);
+        typedef HRESULT (WINAPI *pRoGetAF)(void *, const GUID *, void **);
+        pCreateStr fnWCS = (pCreateStr)GetProcAddress(hCombase, "WindowsCreateString");
+        pDeleteStr fnWDS = (pDeleteStr)GetProcAddress(hCombase, "WindowsDeleteString");
+        pRoGetAF fnRoAF = (pRoGetAF)GetProcAddress(hCombase, "RoGetActivationFactory");
+        if (fnWCS && fnWDS && fnRoAF) {
+            const WCHAR cls[] = L"Windows.Networking.Connectivity.NetworkInformation";
+            void *hcls = NULL;
+            if (fnWCS(cls, (UINT32)(sizeof(cls) / sizeof(cls[0]) - 1), &hcls) == S_OK && hcls) {
+                void *netinfo = NULL;
+                if (fnRoAF(hcls, &kIID_INetworkInformationStatics, &netinfo) == S_OK && netinfo) {
+                    typedef HRESULT (WINAPI *pGetProxy)(void *, void *, void **);
+                    typedef HRESULT (WINAPI *pAddStat)(void *, void *, int64_t *);
+                    typedef HRESULT (WINAPI *pPutComp)(void *, void *);
+                    typedef HRESULT (WINAPI *pGetComp)(void *, void **);
+                    typedef ULONG (WINAPI *pRel)(void *);
+                    void **nvt = *(void ***)netinfo;
+                    int64_t tok = 0;
+                    CHECK(((pAddStat)nvt[12])(netinfo, &bad_vptr, &tok) == E_INVALIDARG,
+                          "NetworkInformation::add_NetworkStatusChanged(bad_vptr)");
+                    CHECK(((pAddStat)nvt[12])(netinfo, &null_slots, &tok) == E_INVALIDARG,
+                          "NetworkInformation::add_NetworkStatusChanged(null_slots)");
+                    GuestStream dummy_uri; gs_init(&dummy_uri);
+                    CHECK(((pAddStat)nvt[12])(netinfo, &dummy_uri, (int64_t *)ro_page) == E_POINTER,
+                          "NetworkInformation::add_NetworkStatusChanged(ro cookie)");
+                    void *op = NULL;
+                    if (((pGetProxy)nvt[10])(netinfo, &dummy_uri, &op) == S_OK && op) {
+                        void **ovt = *(void ***)op;
+                        CHECK(((pPutComp)ovt[6])(op, &bad_vptr) == E_INVALIDARG,
+                              "CompletedAsyncObj::put_Completed(bad_vptr)");
+                        CHECK(((pPutComp)ovt[6])(op, &null_slots) == E_INVALIDARG,
+                              "CompletedAsyncObj::put_Completed(null_slots)");
+                        CHECK(((pGetComp)ovt[7])(op, (void **)ro_page) == E_POINTER,
+                              "CompletedAsyncObj::get_Completed(ro_page)");
+                        static void *gah_vtbl[4] = { (void *)gah_qi, (void *)gah_addref, (void *)gah_release, (void *)gah_invoke };
+                        GuestAsyncHandler gah = { gah_vtbl, 1, 0 };
+                        CHECK(((pPutComp)ovt[6])(op, &gah) == S_OK && gah.invoke_calls == 1,
+                              "CompletedAsyncObj::put_Completed(valid guest handler): calls=%d", gah.invoke_calls);
+                        ((pRel)ovt[2])(op);
+                        CHECK(gah.refs == 1, "CompletedAsyncObj did not release guest handler: refs=%ld", (long)gah.refs);
+                    }
+                    ((pRel)nvt[2])(netinfo);
+                }
+                fnWDS(hcls);
+            }
+        }
     }
     CoUninitialize();
 }

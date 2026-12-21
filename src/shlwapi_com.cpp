@@ -359,20 +359,31 @@ static WINAPI void tt_SHWeakReleaseInterface(IUnknown *outer, IUnknown **inner)
 /* connection points */
 static WINAPI HRESULT tt_ConnectToConnectionPoint(IUnknown *sink, const GUID *iid, BOOL connect, IUnknown *container, DWORD *cookie, void **out)
 {
-    if (out) *out = nullptr;
-    if (!container || !iid || !cookie) return E_FAIL;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+    }
+    if (!tt_probe_com_iface(container, 3, true) || !iid || !tt_mem_readable(iid, sizeof(*iid)) ||
+        !cookie || !tt_mem_writable(cookie, sizeof(*cookie)))
+        return E_FAIL;
+    if (connect && sink && !tt_probe_com_iface(sink, 3, true)) return E_INVALIDARG;
     void *point = nullptr;
     HRESULT hr = find_point(container, *iid, &point);
     if (failed(hr) || !point) return failed(hr) ? hr : E_FAIL;
+    if (!tt_probe_com_iface(point, connect ? 6u : 7u, true)) {
+        release_safe(point);
+        return E_FAIL;
+    }
     if (connect) hr = sink ? call<HRESULT>(point, 5 /* Advise */, sink, cookie) : E_INVALIDARG;
     else { hr = call<HRESULT>(point, 6 /* Unadvise */, *cookie); *cookie = 0; }
     if (out && !failed(hr)) *out = point;
-    else ((IUnknown *)point)->Release();
+    else release_safe(point);
     return hr;
 }
 static WINAPI HRESULT tt_IConnectionPoint_SimpleInvoke(void *point, DISPID id, DISPPARAMS *params)
 {
     if (!tt_probe_com_iface(point, 4, true)) return E_INVALIDARG;
+    if (params && !tt_mem_readable(params, sizeof(*params))) return E_INVALIDARG;
     GUID iid;
     bool have = call<HRESULT>(point, 3 /* GetConnectionInterface */, &iid) >= 0;
     return simple_invoke(point, have ? &iid : nullptr, id, params);
@@ -383,6 +394,8 @@ static WINAPI HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID i
 {
     (void)cancel_obj;
     if (!tt_probe_com_iface(point, 4, true)) return E_INVALIDARG;
+    if (params && !tt_mem_readable(params, sizeof(*params))) return E_INVALIDARG;
+    if (cancel && !tt_mem_readable(cancel, sizeof(*cancel))) return E_INVALIDARG;
     GUID iid;
     bool have = call<HRESULT>(point, 3 /* GetConnectionInterface */, &iid) >= 0;
     DISPPARAMS empty = { nullptr, nullptr, 0, 0 };
@@ -395,17 +408,20 @@ static WINAPI HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID i
 }
 static WINAPI HRESULT tt_IConnectionPoint_OnChanged(void *point, DISPID id)
 {
-    if (!point) return E_INVALIDARG;
-    return for_each_sink(point, &IID_IPropertyNotifySink_, nullptr, [&](void *s) { call<HRESULT>(s, 3 /* OnChanged */, id); });
+    if (!tt_probe_com_iface(point, 8, true)) return E_INVALIDARG;
+    return for_each_sink(point, &IID_IPropertyNotifySink_, nullptr, [&](void *s) {
+        if (!tt_probe_com_iface(s, 4, true)) return;
+        call<HRESULT>(s, 3 /* OnChanged */, id);
+    });
 }
 static WINAPI HRESULT tt_IUnknown_CPContainerOnChanged(IUnknown *container, DISPID id)
 {
-    if (!container) return E_NOINTERFACE;
+    if (!tt_probe_com_iface(container, 3, true)) return E_NOINTERFACE;
     void *point = nullptr;
     HRESULT hr = find_point(container, IID_IPropertyNotifySink_, &point);
     if (failed(hr) || !point) return failed(hr) ? hr : E_FAIL;
     hr = tt_IConnectionPoint_OnChanged(point, id);
-    ((IUnknown *)point)->Release();
+    release_safe(point);
     return hr;
 }
 static CDECL HRESULT tt_SHPackDispParams(DISPPARAMS *params, VARIANT *vars, UINT n, ...)
@@ -417,7 +433,7 @@ static CDECL HRESULT tt_SHPackDispParams(DISPPARAMS *params, VARIANT *vars, UINT
 }
 static CDECL HRESULT tt_IUnknown_CPContainerInvokeParam(IUnknown *container, const GUID *iid, DISPID id, VARIANT *vars, UINT n, ...)
 {
-    if (!container || !iid) return E_NOINTERFACE;
+    if (!tt_probe_com_iface(container, 3, true) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return E_NOINTERFACE;
     DISPPARAMS params;
     tt_va_list ap; tt_va_start(ap, n);
     HRESULT hr = pack_params(&params, vars, n, ap);
@@ -427,7 +443,7 @@ static CDECL HRESULT tt_IUnknown_CPContainerInvokeParam(IUnknown *container, con
     hr = find_point(container, *iid, &point);
     if (failed(hr) || !point) return failed(hr) ? hr : E_FAIL;
     hr = simple_invoke(point, iid, id, &params);
-    ((IUnknown *)point)->Release();
+    release_safe(point);
     return hr;
 }
 /* SHPropertyBag_* (#493-#535; ReadLONG also by name): typed IPropertyBag::Read (slot 3) / Write (slot 4). A bag
@@ -707,7 +723,8 @@ static WINAPI HRESULT tt_SHPropertyBag_WriteRECTL(IUnknown *bag, const WCHAR *na
  * effects back and its HRESULT is returned, else DragLeave and TRUE (1). */
 static WINAPI HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
 {
-    if (!target) return E_INVALIDARG;
+    if (!tt_probe_com_iface(target, 7, true)) return E_INVALIDARG;
+    if (data && !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
     if ((pt && !tt_mem_readable(pt, sizeof *pt)) || (effect && !tt_mem_writable(effect, sizeof *effect))) return E_INVALIDARG;
     POINTL_ at = pt ? *pt : POINTL_{ 0, 0 };
     DWORD own = 1 | 2 | 4;   /* DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK */
@@ -760,14 +777,15 @@ TT_GUID(IID_IContextMenu_, 0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0
 }
 static WINAPI HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
 {
-    if (!folder || !pidl) return E_INVALIDARG;
+    if (!tt_probe_com_iface(folder, 11, true) || !pidl || !tt_mem_readable(pidl, 2)) return E_INVALIDARG;
     void *qi = nullptr;
     if (failed(call<HRESULT>(folder, 10 /* IShellFolder::GetUIObjectOf */, (HWND)nullptr, (UINT)1, &pidl, &IID_IQueryInfo_,
                              (UINT *)nullptr, &qi)) || !qi)
         return S_FALSE;
+    if (!tt_probe_com_iface(qi, 5, true)) { release_safe(qi); return S_FALSE; }
     DWORD flags = 0;
     HRESULT hr = call<HRESULT>(qi, 4 /* IQueryInfo::GetInfoFlags */, &flags);
-    ((IUnknown *)qi)->Release();
+    release_safe(qi);
     return failed(hr) ? hr : (flags & 2) ? S_OK : S_FALSE;
 }
 
@@ -777,11 +795,12 @@ static WINAPI HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
 namespace { struct CMINVOKECOMMANDINFO_ { DWORD cbSize, fMask; HWND hwnd; const char *verb, *params, *dir; int show; DWORD hotkey; HANDLE icon; }; }
 static WINAPI HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pidl, const char *verb)
 {
-    if (!folder) return E_FAIL;
+    if (!tt_probe_com_iface(folder, 11, true)) return E_FAIL;
     if ((ULONG_PTR)verb >> 16 && !tt_safe_cstrnlen(verb, 4096, nullptr)) return E_INVALIDARG;
     void *cm = nullptr;
     HRESULT hr = call<HRESULT>(folder, 10 /* GetUIObjectOf */, hwnd, (UINT)1, &pidl, &IID_IContextMenu_, (UINT *)nullptr, &cm);
     if (failed(hr) || !cm) return failed(hr) ? hr : E_FAIL;
+    if (!tt_probe_com_iface(cm, 5, true)) { release_safe(cm); return E_FAIL; }
     HMENU menu = SHL_API("user32", CreatePopupMenu, HMENU)();
     if (!menu) hr = E_OUTOFMEMORY;
     else {
@@ -801,7 +820,7 @@ static WINAPI HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pi
         }
         SHL_API("user32", DestroyMenu, BOOL, HMENU)(menu);
     }
-    ((IUnknown *)cm)->Release();
+    release_safe(cm);
     return hr;
 }
 static WINAPI HRESULT tt_SHInvokeDefaultCommand(HWND hwnd, void *folder, const void *pidl) { return tt_SHInvokeCommand(hwnd, folder, pidl, nullptr); }

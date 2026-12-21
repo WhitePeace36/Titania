@@ -4143,52 +4143,78 @@ class PropSetStoreAdapter final : public IPropertyStore_ {
     IPropertySetStorage_ps *pss_;
     DWORD mode_;
 
+    static void release_safe(tt::IUnknown *p)
+    {
+        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
+    }
+
     ~PropSetStoreAdapter()
     {
-        if (pss_) pss_->Release();
+        release_safe(pss_);
     }
 
     std::vector<PROPERTYKEY> collect_keys()
     {
         std::vector<PROPERTYKEY> keys;
+        if (!tt_probe_com_iface(pss_, 7, true)) return keys;
         IEnumSTATPROPSETSTG_ps *enum_sets = nullptr;
-        if (!pss_ || pss_->Enum(&enum_sets) < 0 || !enum_sets) return keys;
+        HRESULT ehr;
+        { tt::AppCall app; ehr = pss_->Enum(&enum_sets); }
+        if (ehr < 0 || !enum_sets) return keys;
+        if (!tt_probe_com_iface(enum_sets, 4, true)) {
+            release_safe(enum_sets);
+            return keys;
+        }
         STATPROPSETSTG_ps set_st = {};
         ULONG got = 0;
-        while (enum_sets->Next(1, &set_st, &got) == S_OK && got == 1) {
+        for (;;) {
+            HRESULT nhr;
+            { tt::AppCall app; nhr = enum_sets->Next(1, &set_st, &got); }
+            if (nhr != S_OK || got != 1) break;
             IPropertyStorage_ps *pstg = nullptr;
-            if (pss_->Open(set_st.fmtid, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &pstg) >= 0 && pstg) {
-                IEnumSTATPROPSTG_ps *enum_props = nullptr;
-                if (pstg->Enum(&enum_props) >= 0 && enum_props) {
-                    STATPROPSTG_ps prop_st = {};
-                    ULONG pgot = 0;
-                    while (enum_props->Next(1, &prop_st, &pgot) == S_OK && pgot == 1) {
-                        if (prop_st.lpwstrName) co_free(prop_st.lpwstrName);
-                        if (prop_st.propid >= 2) {
-                            PROPERTYKEY k = {};
-                            k.fmtid = set_st.fmtid;
-                            k.pid = prop_st.propid;
-                            keys.push_back(k);
+            HRESULT ohr;
+            { tt::AppCall app; ohr = pss_->Open(set_st.fmtid, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &pstg); }
+            if (ohr >= 0 && pstg) {
+                if (tt_probe_com_iface(pstg, 12, true)) {
+                    IEnumSTATPROPSTG_ps *enum_props = nullptr;
+                    HRESULT pehr;
+                    { tt::AppCall app; pehr = pstg->Enum(&enum_props); }
+                    if (pehr >= 0 && enum_props) {
+                        if (tt_probe_com_iface(enum_props, 4, true)) {
+                            STATPROPSTG_ps prop_st = {};
+                            ULONG pgot = 0;
+                            for (;;) {
+                                HRESULT pnhr;
+                                { tt::AppCall app; pnhr = enum_props->Next(1, &prop_st, &pgot); }
+                                if (pnhr != S_OK || pgot != 1) break;
+                                if (prop_st.lpwstrName) co_free(prop_st.lpwstrName);
+                                if (prop_st.propid >= 2) {
+                                    PROPERTYKEY k = {};
+                                    k.fmtid = set_st.fmtid;
+                                    k.pid = prop_st.propid;
+                                    keys.push_back(k);
+                                }
+                            }
                         }
+                        release_safe(enum_props);
                     }
-                    enum_props->Release();
                 }
-                pstg->Release();
+                release_safe(pstg);
             }
         }
-        enum_sets->Release();
+        release_safe(enum_sets);
         return keys;
     }
 
 public:
     PropSetStoreAdapter(IPropertySetStorage_ps *pss, DWORD mode) : pss_(pss), mode_(mode)
     {
-        if (pss_) pss_->AddRef();
+        if (pss_) { tt::AppCall app; pss_->AddRef(); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         GUID g = read_guid(&iid);
         if (g == IID_IUnknown || g == IID_IPropertyStore_) {
             *out = static_cast<IPropertyStore_ *>(this);
@@ -4208,7 +4234,7 @@ public:
 
     HRESULT WINAPI GetCount(DWORD *cProps) override
     {
-        if (!cProps) return E_POINTER_;
+        if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER_;
         std::vector<PROPERTYKEY> keys = collect_keys();
         DWORD n = (DWORD)keys.size();
         memcpy(cProps, &n, sizeof n);
@@ -4216,7 +4242,7 @@ public:
     }
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
-        if (!pkey) return E_POINTER_;
+        if (!pkey || !tt_mem_writable(pkey, sizeof(*pkey))) return E_POINTER_;
         std::vector<PROPERTYKEY> keys = collect_keys();
         if (iProp >= keys.size()) return E_INVALIDARG_;
         memcpy(pkey, &keys[iProp], sizeof(PROPERTYKEY));
@@ -4224,42 +4250,48 @@ public:
     }
     HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
     {
-        if (!pv) return E_POINTER_;
+        if (!pv || !tt_mem_writable(pv, sizeof(PV))) return E_POINTER_;
         PV empty = {};
         write_pv(pv, empty);
-        if (!key) return E_POINTER_;
+        if (!key || !tt_mem_readable(key, sizeof(*key))) return E_POINTER_;
+        if (!tt_probe_com_iface(pss_, 7, true)) return E_FAIL_;
         PROPERTYKEY k = read_pkey(key);
         IPropertyStorage_ps *pstg = nullptr;
-        HRESULT hr = pss_->Open(k.fmtid, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &pstg);
+        HRESULT hr;
+        { tt::AppCall app; hr = pss_->Open(k.fmtid, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, &pstg); }
         if (hr == STG_E_FILENOTFOUND_) return S_OK;
         if (hr < 0 || !pstg) return hr < 0 ? hr : E_FAIL_;
+        if (!tt_probe_com_iface(pstg, 4, true)) { release_safe(pstg); return E_FAIL_; }
         PROPSPEC_ps spec = {};
         spec.ulKind = 1; /* PRSPEC_PROPID */
         spec.propid = k.pid;
-        hr = pstg->ReadMultiple(1, &spec, pv);
-        pstg->Release();
+        { tt::AppCall app; hr = pstg->ReadMultiple(1, &spec, pv); }
+        release_safe(pstg);
         return (hr == S_FALSE) ? S_OK : hr;
     }
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
-        if (!key || !pv) return E_POINTER_;
+        if (!key || !pv || !tt_mem_readable(key, sizeof(*key)) || !tt_mem_readable(pv, sizeof(PV))) return E_POINTER_;
         if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED_;
+        if (!tt_probe_com_iface(pss_, 7, true)) return E_FAIL_;
         PROPERTYKEY k = read_pkey(key);
         DWORD open_mode = 0x12; /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
         IPropertyStorage_ps *pstg = nullptr;
-        HRESULT hr = pss_->Open(k.fmtid, open_mode, &pstg);
+        HRESULT hr;
+        { tt::AppCall app; hr = pss_->Open(k.fmtid, open_mode, &pstg); }
         if (hr == STG_E_FILENOTFOUND_) {
-            hr = pss_->Create(k.fmtid, nullptr, 0, open_mode, &pstg);
+            { tt::AppCall app; hr = pss_->Create(k.fmtid, nullptr, 0, open_mode, &pstg); }
         }
         if (hr < 0 || !pstg) return hr < 0 ? hr : E_FAIL_;
+        if (!tt_probe_com_iface(pstg, 10, true)) { release_safe(pstg); return E_FAIL_; }
         PROPSPEC_ps spec = {};
         spec.ulKind = 1; /* PRSPEC_PROPID */
         spec.propid = k.pid;
         PV v = read_pv(pv);
-        if (v.vt == VT_EMPTY) hr = pstg->DeleteMultiple(1, &spec);
-        else hr = pstg->WriteMultiple(1, &spec, pv, 2);
-        if (hr >= 0) pstg->Commit(0);
-        pstg->Release();
+        if (v.vt == VT_EMPTY) { tt::AppCall app; hr = pstg->DeleteMultiple(1, &spec); }
+        else { tt::AppCall app; hr = pstg->WriteMultiple(1, &spec, pv, 2); }
+        if (hr >= 0) { tt::AppCall app; pstg->Commit(0); }
+        release_safe(pstg);
         return hr;
     }
     HRESULT WINAPI Commit() override { return S_OK; }
@@ -4276,7 +4308,10 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknow
     HRESULT hr;
     { tt::AppCall app; hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE_;
-    if (!tt_probe_com_iface(pss, 3, true)) return E_INVALIDARG_;
+    if (!tt_probe_com_iface(pss, 7, true)) {
+        if (tt_probe_com_iface(pss, 3, true)) { tt::AppCall app; pss->Release(); }
+        return E_INVALIDARG_;
+    }
     PropSetStoreAdapter *store = new (std::nothrow) PropSetStoreAdapter(pss, grfMode);
     { tt::AppCall app; pss->Release(); }
     if (!store) return E_OUTOFMEMORY_;

@@ -454,7 +454,7 @@ public:
         ComHolder<T> *old = h_;
         h_ = nullptr;
         if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (old->ptr) old->ptr->Release();
+            if (old->ptr && tt_probe_com_iface(old->ptr, 3, true)) { tt::AppCall app; old->ptr->Release(); }
             delete old;
         }
     }
@@ -466,7 +466,10 @@ template <typename T> static ComBox<T> adopt_com(T *p)
 {
     if (!p) return {};
     auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) { p->Release(); return {}; }
+    if (!h) {
+        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
+        return {};
+    }
     return ComBox<T>(h);
 }
 template <typename T> static ComBox<T> retain_com(T *p)
@@ -474,7 +477,7 @@ template <typename T> static ComBox<T> retain_com(T *p)
     if (!p) return {};
     auto *h = new (std::nothrow) ComHolder<T>(p);
     if (!h) return {};
-    p->AddRef();
+    { tt::AppCall app; p->AddRef(); }
     return ComBox<T>(h);
 }
 
@@ -524,6 +527,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI put_Completed(IAsyncOpHandler *h) override
     {
+        if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         ComBox<IAsyncOpHandler> box = retain_com(h);
         if (h && !box) return E_OUTOFMEMORY;
         HRESULT err = S_OK;
@@ -536,14 +540,14 @@ public:
         if (err < 0) return err;
         if (box) {
             AddRef();
-            box->ptr->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */);
+            { tt::AppCall app; box->ptr->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */); }
             Release();
         }
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncOpHandler **h) override
     {
-        if (!h) return E_POINTER;
+        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         *h = nullptr;
         ComBox<IAsyncOpHandler> cur;
         {
@@ -552,7 +556,7 @@ public:
             cur = handler_;
         }
         if (cur) {
-            cur->ptr->AddRef();
+            { tt::AppCall app; cur->ptr->AddRef(); }
             *h = cur->ptr;
         }
         return S_OK;
@@ -1758,7 +1762,10 @@ void deliver_status(void *arg)
     status_delivery *d = (status_delivery *)arg;
     bool live = d->apt <= 0 || tt_com_apartment() == d->apt;
     if (!live) drop_ended_sink(d->token);
-    else if (status_registered(d->token) && d->handler) d->handler->ptr->Invoke(nullptr);
+    else if (status_registered(d->token) && d->handler) {
+        tt::AppCall app;
+        d->handler->ptr->Invoke(nullptr);
+    }
     delete d;
 }
 
