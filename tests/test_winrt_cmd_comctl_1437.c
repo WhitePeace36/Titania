@@ -541,7 +541,7 @@ static int run_cmd_capture(const char *cmdline, char *out, size_t out_cap)
     si.hStdOutput = wr;
     si.hStdError = wr;
     PROCESS_INFORMATION pi = {0};
-    char buf[1024];
+    char buf[2048];
     snprintf(buf, sizeof(buf), "%s", cmdline);
     BOOL ok = CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     CloseHandle(wr);
@@ -586,6 +586,7 @@ static void test_cmd_batch_fixes(void)
         "C: garbage\r\n"
         "echo DRV_EC=%ErrorLevel%\r\n"
         "echo pipe_ok | more\r\n"
+        "(echo blk_ok & echo blk_err 1>&2) 2>nul | more\r\n"
         "call if 1==1 echo BAD_CALL_IF 2>nul\r\n"
         "echo CALL_IF_EC=%ErrorLevel%\r\n"
         "echo hello^\r\n"
@@ -617,10 +618,24 @@ static void test_cmd_batch_fixes(void)
     CHECK(strstr(out, "DRV_EC=0") != NULL, "C: garbage drive change failed in [%s]", out);
     CHECK(strstr(out, "pipe_ok \r\n\r\n") != NULL || strstr(out, "pipe_ok \n\n") != NULL,
           "more pipe output wrong in [%s]", out);
+    CHECK(strstr(out, "blk_ok") != NULL && strstr(out, "blk_err") == NULL,
+          "piped block redir 2>nul failed in [%s]", out);
     CHECK(strstr(out, "BAD_CALL_IF") == NULL && strstr(out, "CALL_IF_EC=1") != NULL,
           "call if should fail with 1 in [%s]", out);
     CHECK(strstr(out, "hello\r\nworld") != NULL || strstr(out, "hello\nworld") != NULL,
           "caret empty-line continuation failed in [%s]", out);
+
+    /* Deeply nested blocks (>256) must fail cleanly with syntax error (no stack overflow) */
+    char deep_cmd[1024], deep_out[512];
+    size_t p = (size_t)snprintf(deep_cmd, sizeof(deep_cmd), "cmd.exe /c \"");
+    for (int k = 0; k < 300; k++) deep_cmd[p++] = '(';
+    p += (size_t)snprintf(deep_cmd + p, sizeof(deep_cmd) - p, "echo DEEP_OK");
+    for (int k = 0; k < 300; k++) deep_cmd[p++] = ')';
+    deep_cmd[p++] = '"';
+    deep_cmd[p] = '\0';
+    int deep_ec = run_cmd_capture(deep_cmd, deep_out, sizeof(deep_out));
+    CHECK(deep_ec == 255 && strstr(deep_out, "DEEP_OK") == NULL,
+          "deeply nested parens expected syntax error ec=255, got ec=%d out=[%s]", deep_ec, deep_out);
 }
 
 int main(void)

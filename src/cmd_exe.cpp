@@ -449,9 +449,10 @@ ws subst_for(const ws &s, const std::vector<std::pair<char16_t, ws>> &vars)
 /* ---------------------------------------------------------------- parser */
 
 struct Parser {
+    static constexpr int MAX_DEPTH = 256;
     const ws &s;
     size_t i = 0;
-    int depth = 0;
+    int depth = 0, rec = 0;
     bool incomplete = false, bad = false;
     explicit Parser(const ws &src) : s(src) {}
 
@@ -529,6 +530,7 @@ struct Parser {
     NodeP seq(bool one_line = false)
     {
         NodeP n = andor(one_line);
+        if (bad) return nullptr;
         for (;;) {
             blanks();
             if (i < s.size() && s[i] == '&' && !(i + 1 < s.size() && s[i + 1] == '&')) {
@@ -557,13 +559,14 @@ struct Parser {
     NodeP andor(bool one_line)
     {
         NodeP n = pipe(one_line);
+        if (bad) return nullptr;
         for (;;) {
             blanks();
             if (i + 1 < s.size() && ((s[i] == '&' && s[i + 1] == '&') || (s[i] == '|' && s[i + 1] == '|'))) {
                 Node::Kind k = s[i] == '&' ? Node::AND : Node::OR;
                 i += 2;
                 NodeP r = pipe(one_line);
-                if (!n || !r) { bad = true; return n; }
+                if (bad || !n || !r) { bad = true; return n; }
                 n = join(k, std::move(n), std::move(r));
             } else return n;
         }
@@ -571,18 +574,21 @@ struct Parser {
     NodeP pipe(bool one_line)
     {
         NodeP n = command(one_line);
+        if (bad) return nullptr;
         for (;;) {
             blanks();
             if (i < s.size() && s[i] == '|' && !(i + 1 < s.size() && s[i + 1] == '|')) {
                 i++;
                 NodeP r = command(one_line);
-                if (!n || !r) { bad = true; return n; }
+                if (bad || !n || !r) { bad = true; return n; }
                 n = join(Node::PIPE, std::move(n), std::move(r));
             } else return n;
         }
     }
     NodeP command(bool one_line)
     {
+        if (rec >= MAX_DEPTH) { bad = true; return nullptr; }
+        struct RecGuard { int &r; explicit RecGuard(int &x) : r(x) { ++r; } ~RecGuard() { --r; } } rg(rec);
         blanks();
         bool quiet = false;
         while (i < s.size() && (s[i] == '@' || is_sp(s[i]))) { if (s[i] == '@') quiet = true; i++; }
@@ -597,6 +603,7 @@ struct Parser {
             n->l = seq();
             while (i < s.size() && (s[i] == '\n' || is_sp(s[i]))) i++;
             depth--;
+            if (bad) return nullptr;
             if (i >= s.size()) { incomplete = true; return n; }
             if (s[i] != ')') { bad = true; return n; }
             i++;
@@ -2159,11 +2166,26 @@ int exec_for(Node *n, IO io)
 
 ws src_of(Node *n, const ws &src) { return src.substr(n->sb, n->se - n->sb); }
 
+ws pipe_redirs_text(const std::vector<Redir> &rs)
+{
+    ws s;
+    for (const Redir &r : rs) {
+        s += u" ";
+        if (r.fd >= 0 && r.fd <= 9) s += (char16_t)('0' + r.fd);
+        if (r.mode == '&') { s += (r.fd == 0 ? u"<&" : u">&") + r.target; continue; }
+        s += (r.mode == '<') ? u"<" : (r.mode == 'a') ? u">>" : u">";
+        bool need_q = r.target.find_first_of(u" \t&|<>()^") != ws::npos;
+        s += need_q ? (u"\"" + r.target + u"\"") : r.target;
+    }
+    return s;
+}
+
 /* Deparse AST for a spawned pipe side (matches Windows cmd.exe pipe reconstruction). */
-ws pipe_cmd_text(Node *n, const ws &src, bool in_block)
+ws pipe_cmd_text(Node *n, const ws &src, bool in_block, int depth = 0)
 {
     if (!n) return ws();
     ws q = n->quiet ? ws(u"@") : ws();
+    if (depth > Parser::MAX_DEPTH) return q + src_of(n, src);
     switch (n->kind) {
     case Node::CMD: {
         ws s = src_of(n, src);
@@ -2172,17 +2194,17 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block)
         return q + s;
     }
     case Node::BLOCK:
-        return q + u"(" + pipe_cmd_text(n->l.get(), src, true) + u")";
+        return q + u"(" + pipe_cmd_text(n->l.get(), src, true, depth + 1) + u")" + pipe_redirs_text(n->redirs);
     case Node::PIPE: {
-        ws l = pipe_cmd_text(n->l.get(), src, in_block);
-        return l + (!l.empty() && is_sp(l.back()) ? u"| " : u" | ") + pipe_cmd_text(n->r.get(), src, in_block);
+        ws l = pipe_cmd_text(n->l.get(), src, in_block, depth + 1);
+        return l + (!l.empty() && is_sp(l.back()) ? u"| " : u" | ") + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
     }
     case Node::SEQ:
-        return pipe_cmd_text(n->l.get(), src, in_block) + u" & " + pipe_cmd_text(n->r.get(), src, in_block);
+        return pipe_cmd_text(n->l.get(), src, in_block, depth + 1) + u" & " + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
     case Node::AND:
-        return pipe_cmd_text(n->l.get(), src, in_block) + u" && " + pipe_cmd_text(n->r.get(), src, in_block);
+        return pipe_cmd_text(n->l.get(), src, in_block, depth + 1) + u" && " + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
     case Node::OR:
-        return pipe_cmd_text(n->l.get(), src, in_block) + u" || " + pipe_cmd_text(n->r.get(), src, in_block);
+        return pipe_cmd_text(n->l.get(), src, in_block, depth + 1) + u" || " + pipe_cmd_text(n->r.get(), src, in_block, depth + 1);
     case Node::IF: {
         ws s = q + u"if ";
         if (n->icase) s += u"/I ";
@@ -2191,8 +2213,8 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block)
         else if (n->cond == 'x') s += u"exist " + n->a + u" ";
         else if (n->cond == 'd') s += u"defined " + n->a + u" ";
         else s += n->a + u" " + n->op + u" " + n->b + u" ";
-        s += pipe_cmd_text(n->l.get(), src, true);
-        if (n->r) s += u" else " + pipe_cmd_text(n->r.get(), src, true);
+        s += pipe_cmd_text(n->l.get(), src, true, depth + 1);
+        if (n->r) s += u" else " + pipe_cmd_text(n->r.get(), src, true, depth + 1);
         return s;
     }
     case Node::FOR: {
@@ -2204,7 +2226,7 @@ ws pipe_cmd_text(Node *n, const ws &src, bool in_block)
         Parser bp(n->body);
         NodeP bn = bp.seq();
         if (bn && !bp.bad) {
-            ws bs = pipe_cmd_text(bn.get(), n->body, true);
+            ws bs = pipe_cmd_text(bn.get(), n->body, true, depth + 1);
             if (bn->kind == Node::CMD) bs += u" ";
             return s + bs;
         }

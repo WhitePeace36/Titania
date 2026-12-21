@@ -729,7 +729,7 @@ class CompletedAsyncAction final : public IAsyncAction_ {
     AsyncInfoTearOff info_;
     ~CompletedAsyncAction()
     {
-        if (handler_) handler_->Release();
+        if (handler_) { tt::AppCall app; handler_->Release(); }
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -1366,7 +1366,7 @@ class InspectableSnapshotIterator final : public IIterator_<tt::IInspectable *> 
     GUID iid_;
     std::vector<tt::IInspectable *> items_;
     size_t idx_ = 0;
-    ~InspectableSnapshotIterator() { for (auto *p : items_) if (p) p->Release(); }
+    ~InspectableSnapshotIterator() { for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); } }
 public:
     InspectableSnapshotIterator(const GUID &iid, std::vector<tt::IInspectable *> items) : iid_(iid), items_(std::move(items)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -1389,7 +1389,7 @@ public:
         if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
         *cur = nullptr;
         if (idx_ >= items_.size()) return E_BOUNDS;
-        if ((*cur = items_[idx_])) (*cur)->AddRef();
+        if ((*cur = items_[idx_])) { tt::AppCall app; (*cur)->AddRef(); }
         return S_OK;
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = idx_ < items_.size(); return S_OK; }
@@ -1408,7 +1408,7 @@ public:
         if (cap && (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
         uint32_t n = 0;
         for (; n < cap && idx_ < items_.size(); n++, idx_++)
-            if ((val[n] = items_[idx_])) val[n]->AddRef();
+            if ((val[n] = items_[idx_])) { tt::AppCall app; val[n]->AddRef(); }
         *actual = n;
         return S_OK;
     }
@@ -1419,7 +1419,7 @@ static HRESULT inspectable_first_out(const GUID &iid, std::vector<tt::IInspectab
     /* C++17: the initializer (the move from snap) runs only once the allocation succeeded */
     *first = new (std::nothrow) InspectableSnapshotIterator(iid, std::move(snap));
     if (*first) return S_OK;
-    for (auto *p : snap) if (p) p->Release();
+    for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); }
     return E_OUTOFMEMORY;
 }
 
@@ -2625,7 +2625,7 @@ class PropertyValueImpl final : public IPropertyValue_ {
     {
         if (hstr_) tt_hstring_delete(hstr_);
         for (HSTRING h : hstr_arr_) if (h) tt_hstring_delete(h);
-        for (auto *o : obj_arr_) if (o) o->Release();
+        for (auto *o : obj_arr_) if (o) { tt::AppCall app; o->Release(); }
     }
 public:
     explicit PropertyValueImpl(int32_t t = PT_Empty) : type_(t) { ref_if_.outer = this; }
@@ -2895,7 +2895,7 @@ public:
         memset(dst, 0, bytes);
         for (size_t i = 0; i < obj_arr_.size(); ++i) {
             dst[i] = obj_arr_[i];
-            if (dst[i]) dst[i]->AddRef();
+            if (dst[i]) { tt::AppCall app; dst[i]->AddRef(); }
         }
         *sz = (uint32_t)obj_arr_.size();
         *v = dst;
@@ -11142,7 +11142,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechRecognizer_, &IID_ISpeechRecognizer2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_CurrentLanguage(ILanguage_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; if (lang_) { lang_->AddRef(); *v = lang_; } return S_OK; }
+    HRESULT WINAPI get_CurrentLanguage(ILanguage_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; if (lang_) { { tt::AppCall app; lang_->AddRef(); } *v = lang_; } return S_OK; }
     HRESULT WINAPI get_Constraints(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
@@ -13485,7 +13485,7 @@ public:
                 if (it->first == cookie.value) { drop = it->second; handlers_.erase(it); break; }
             }
         }
-        if (drop) drop->Release();
+        if (drop) { tt::AppCall app; drop->Release(); }
         return S_OK;
     }
 };
