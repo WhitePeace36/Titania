@@ -521,7 +521,25 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         UINT id = find_default(h);
         return id ? MAKELONG_(id, DC_HASDEFID) : 0;
     }
-    case DM_REPOSITION: return 0;
+    case DM_REPOSITION: {
+        tt_window *w = tt_window_get(h);
+        if (!w || w->destroyed || (w->style & (WS_CHILD_ | 0x20000000u /* WS_MINIMIZE */))) return 0;
+        FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetWindowRect);
+        FN("user32", BOOL (WINAPI *)(UINT, UINT, void *, UINT), SystemParametersInfoW);
+        FN("user32", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), SetWindowPos);
+        RECT wr = {}, wa = {};
+        if (!GetWindowRect_(h, &wr)) return 0;
+        int nx = wr.left, ny = wr.top;
+        if (SystemParametersInfoW_(0x0030 /* SPI_GETWORKAREA */, 0, &wa, 0) && wa.right > wa.left && wa.bottom > wa.top) {
+            int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+            if (nx + ww > wa.right) nx = wa.right - ww;
+            if (ny + wh > wa.bottom) ny = wa.bottom - wh;
+            if (nx < wa.left) nx = wa.left;
+            if (ny < wa.top) ny = wa.top;
+        }
+        SetWindowPos_(h, nullptr, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+        return 0;
+    }
     case WM_NEXTDLGCTL_: {
         if (!d) { dr = ensure_info(h); d = dr.get(); }
         HWND target = lp ? (HWND)wp : next_tab(h, get_focus(), wp != 0);

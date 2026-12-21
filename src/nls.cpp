@@ -1013,13 +1013,14 @@ pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
  * characters made completely ignorable, so CompareString can hand both strings to ICU as they are.
  * shortcut: NULL (ICU's own punctuation order) when the locale's rules are too large to recompile at first use (ja, zh, ko);
  * a tailoring compiled at build time if their punctuation order matters. */
-UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bool expand_ae)
+UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic)
 {
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
     if (n > 8192) return nullptr;
     static const char16_t ignored[] = u"&[last tertiary ignorable]=\\-=\\'=\uFF0D=\uFF07";
     std::u16string r((const char16_t *)rules, (size_t)n);
+    bool expand_ae = r.find(u'\u00E6') == std::u16string::npos && r.find(u'\u00C6') == std::u16string::npos;
     auto put = [&](const char16_t *at, const char16_t *chars) {
         r += at;
         for (; *chars; chars++) { const char16_t w[] = { u'<', u'\\', *chars, u'<', u'<', u'<', (char16_t)(*chars + 0xFEE0) }; r.append(w, 7); }
@@ -1035,13 +1036,6 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bo
     UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
     if (U_FAILURE(e)) return nullptr;
     return c;
-}
-inline bool is_nordic_ae(const tt_nls_locale *l)
-{
-    WCHAR a = l->name[0], b = l->name[1], c = l->name[2];
-    if (c && c != '-') return false;
-    return (a == 'd' && b == 'a') || (a == 'n' && (b == 'b' || b == 'n' || b == 'o')) ||
-           (a == 'i' && b == 's') || (a == 'f' && b == 'o') || (a == 'k' && b == 'l');
 }
 inline bool is_french(const tt_nls_locale *l)
 {
@@ -1063,7 +1057,7 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     UCollator *c = ucol_open(icu_id, &e);
     if (U_FAILURE(e)) return nullptr;
     *native_ws = false;
-    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic, !is_nordic_ae(L))) { ucol_close(c); c = w; *native_ws = key & 16; }
+    if (UCollator *w = windows_collator(c, key & 16, non_ling_turkic)) { ucol_close(c); c = w; *native_ws = key & 16; }
     e = U_ZERO_ERROR;
     ucol_setAttribute(c, UCOL_NORMALIZATION_MODE, UCOL_ON, &e);
     if (is_french(L)) ucol_setAttribute(c, UCOL_FRENCH_COLLATION, UCOL_ON, &e);
@@ -1183,7 +1177,7 @@ void collect_specials(DWORD flags, const WCHAR *s, int n, specials &kana, specia
         WCHAR orig = s[i];
         WCHAR c = fold ? fold_char(flags, orig) : orig;
         if (word && is_special(c)) { sp.add_char(kept, c, (flags & NORM_IGNOREWIDTH) != 0); continue; }
-        if (!ign_sym && is_ctrl_tie(orig)) { sp.add_ctrl(kept, orig); continue; }
+        if (is_ctrl_tie(orig)) { if (!ign_sym) sp.add_ctrl(kept, orig); continue; }
         if (want_kana) kana.add_width(kept, kana_of(flags, orig));
         if (want_width) width.add_width(kept, width_of(flags, orig));
         const char16_t *lig = fold ? width_ligature(flags, orig) : nullptr;

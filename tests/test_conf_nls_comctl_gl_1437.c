@@ -100,11 +100,14 @@ static void check_cmp(const char *tag, const WCHAR *loc, DWORD flags, const WCHA
 
 static void test_collation(void)
 {
-    /* NORM_IGNORESYMBOLS suppresses C0 control tie-breakers */
+    /* NORM_IGNORESYMBOLS suppresses C0 control tie-breakers without shifting kana/width positions */
     check_cmp("ignsym ctrl1", L"en-US", NORM_IGNORESYMBOLS, L"\x207b", L"\x0008", CSTR_EQUAL);
     check_cmp("ignsym ctrl2", L"en-US", NORM_IGNORESYMBOLS, L"\x0004", L"\x0011", CSTR_EQUAL);
     check_cmp("ignsym strsort ctrl1", L"en-US", NORM_IGNORESYMBOLS | SORT_STRINGSORT, L"\x207b", L"\x0008", CSTR_EQUAL);
     check_cmp("ignsym strsort ctrl2", L"en-US", NORM_IGNORESYMBOLS | SORT_STRINGSORT, L"\x0004", L"\x0011", CSTR_EQUAL);
+    check_cmp("ignsym ctrl before kana", L"en-US", NORM_IGNORESYMBOLS, L"\x0008\x3042", L"\x3042", CSTR_EQUAL);
+    check_cmp("ignsym ctrl before hw kata", L"en-US", NORM_IGNORESYMBOLS, L"\x0008\xff80", L"\xff80", CSTR_EQUAL);
+    check_cmp("ignsym ctrl before hira vs kata", L"en-US", NORM_IGNORESYMBOLS, L"\x0008\x3042", L"\x30a2", CSTR_GREATER_THAN);
 
     /* fr-FR reversed diacritics vs en-US forward diacritics */
     check_cmp("en-US diacritics", L"en-US", 0, L"\x00e9\x00e8", L"\x00e8\x00e9", CSTR_LESS_THAN);
@@ -118,9 +121,11 @@ static void test_collation(void)
     check_cmp("tr-TR i==I ignorecase", L"tr-TR", NORM_IGNORECASE, L"i", L"I", CSTR_EQUAL);
     check_cmp("tr-TR dotless-i < dotted-I", L"tr-TR", 0, L"\x0131", L"\x0130", CSTR_LESS_THAN);
 
-    /* en-US AE expansion vs da-DK distinct letter */
+    /* en-US AE expansion vs tailored locales (da-DK, sv-SE, fi-FI) */
     check_cmp("en-US AE==AE", L"en-US", 0, L"\x00c6", L"AE", CSTR_EQUAL);
     check_cmp("da-DK AE>AE", L"da-DK", 0, L"\x00c6", L"AE", CSTR_GREATER_THAN);
+    check_cmp("sv-SE AE>z", L"sv-SE", 0, L"\x00c6", L"z", CSTR_GREATER_THAN);
+    check_cmp("fi-FI AE>z", L"fi-FI", 0, L"\x00c6", L"z", CSTR_GREATER_THAN);
 
     /* Kana type (katakana < hiragana), width (half < full), priority (kana > width), small katakana, Hangul */
     check_cmp("kata < hira", L"en-US", 0, L"\x30d5", L"\x3075", CSTR_LESS_THAN);
@@ -145,11 +150,28 @@ static int g_page_child_activate;
 static int g_sheet_settext_after_setactive;
 static int g_page_setactive;
 
+static int g_swallow_dm_reposition;
+static int g_destroy_on_dm_reposition;
+static int g_destroy_on_settext;
+static int g_wpc_after_dm_reposition;
+static int g_seen_dm_reposition;
+
 static LRESULT CALLBACK wiz_sheet_subproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_WINDOWPOSCHANGING && !g_page_created) g_sheet_wpc_before_page++;
+    if (m == DM_REPOSITION) {
+        g_seen_dm_reposition++;
+        if (g_destroy_on_dm_reposition) { DestroyWindow(h); return 0; }
+        if (g_swallow_dm_reposition) return 0;
+    }
+    if (m == WM_WINDOWPOSCHANGING && !g_page_created) {
+        g_sheet_wpc_before_page++;
+        if (g_seen_dm_reposition) g_wpc_after_dm_reposition++;
+    }
     if (m == WM_PARENTNOTIFY && LOWORD(wp) == WM_CREATE) g_page_created = 1;
-    if (m == WM_SETTEXT && g_page_setactive) g_sheet_settext_after_setactive++;
+    if (m == WM_SETTEXT && g_page_setactive) {
+        g_sheet_settext_after_setactive++;
+        if (g_destroy_on_settext) { DestroyWindow(h); return 0; }
+    }
     return CallWindowProcW(g_old_sheet_proc, h, m, wp, lp);
 }
 
@@ -216,6 +238,72 @@ static void test_propsheet(void)
         CHECK(wcscmp(cap, L"Wiz Page Title") == 0, "propsheet wizard caption got '%ls'", cap);
         DestroyWindow(hdlg);
     }
+
+    /* DM_REPOSITION via DefDlgProc clamps off-screen top-level dialog into work area */
+    {
+        struct {
+            DLGTEMPLATE dt;
+            WORD menu;
+            WORD cls;
+            WCHAR title[8];
+        } dtmpl;
+        memset(&dtmpl, 0, sizeof(dtmpl));
+        dtmpl.dt.style = WS_POPUP | WS_CAPTION;
+        dtmpl.dt.cx = 80;
+        dtmpl.dt.cy = 40;
+        wcscpy(dtmpl.title, L"Clamp");
+        HWND d = CreateDialogIndirectParamW(GetModuleHandleW(NULL), &dtmpl.dt, NULL, NULL, 0);
+        CHECK(d != NULL, "CreateDialogIndirectParamW for DM_REPOSITION");
+        if (d) {
+            RECT wa = {}, wr = {};
+            if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0) && wa.right > wa.left && wa.bottom > wa.top) {
+                SetWindowPos(d, NULL, wa.right + 500, wa.bottom + 500, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                SendMessageW(d, DM_REPOSITION, 0, 0);
+                GetWindowRect(d, &wr);
+                CHECK(wr.right <= wa.right && wr.bottom <= wa.bottom && wr.left >= wa.left && wr.top >= wa.top,
+                      "DM_REPOSITION failed to clamp (%ld,%ld,%ld,%ld) into (%ld,%ld,%ld,%ld)",
+                      wr.left, wr.top, wr.right, wr.bottom, wa.left, wa.top, wa.right, wa.bottom);
+            }
+            DestroyWindow(d);
+        }
+    }
+
+    /* Subclass swallowing DM_REPOSITION suppresses post-layout WM_WINDOWPOSCHANGING */
+    g_sheet_wpc_before_page = g_page_created = g_page_child_activate = g_sheet_settext_after_setactive = g_page_setactive = 0;
+    g_seen_dm_reposition = g_wpc_after_dm_reposition = g_destroy_on_dm_reposition = g_destroy_on_settext = 0;
+    g_swallow_dm_reposition = 1;
+    hp = CreatePropertySheetPageW(&psp);
+    psh.phpage = &hp;
+    hdlg = (HWND)PropertySheetW(&psh);
+    CHECK(hdlg != NULL && hdlg != INVALID_HANDLE_VALUE, "PropertySheetW swallow DM_REPOSITION");
+    CHECK(g_seen_dm_reposition == 1 && g_wpc_after_dm_reposition == 0,
+          "swallowed DM_REPOSITION must not emit WM_WINDOWPOSCHANGING (seen=%d wpc=%d)",
+          g_seen_dm_reposition, g_wpc_after_dm_reposition);
+    if (hdlg && hdlg != INVALID_HANDLE_VALUE) DestroyWindow(hdlg);
+    g_swallow_dm_reposition = 0;
+
+    /* Subclass destroying sheet inside DM_REPOSITION must not UAF */
+    g_sheet_wpc_before_page = g_page_created = g_page_setactive = g_seen_dm_reposition = 0;
+    g_destroy_on_dm_reposition = 1;
+    hp = CreatePropertySheetPageW(&psp);
+    psh.phpage = &hp;
+    hdlg = (HWND)PropertySheetW(&psh);
+    CHECK(g_seen_dm_reposition == 1 && g_page_created == 0,
+          "destroy in DM_REPOSITION must abort init cleanly (seen=%d page=%d)",
+          g_seen_dm_reposition, g_page_created);
+    if (hdlg && hdlg != INVALID_HANDLE_VALUE && IsWindow(hdlg)) DestroyWindow(hdlg);
+    g_destroy_on_dm_reposition = 0;
+
+    /* Subclass destroying sheet inside wizard WM_SETTEXT must not UAF */
+    g_sheet_wpc_before_page = g_page_created = g_page_setactive = g_sheet_settext_after_setactive = g_seen_dm_reposition = 0;
+    g_destroy_on_settext = 1;
+    hp = CreatePropertySheetPageW(&psp);
+    psh.phpage = &hp;
+    hdlg = (HWND)PropertySheetW(&psh);
+    CHECK(g_sheet_settext_after_setactive == 1,
+          "destroy in wizard WM_SETTEXT must abort cleanly (settext=%d)", g_sheet_settext_after_setactive);
+    if (hdlg && hdlg != INVALID_HANDLE_VALUE && IsWindow(hdlg)) DestroyWindow(hdlg);
+    g_destroy_on_settext = 0;
 }
 
 /* ------------------------------------------------------------------ 4. TreeView */

@@ -7500,5 +7500,6 @@ tests/test_services_schedsvc_asn1_1437.c ^services_schedsvc_asn1_1437\b
 src/nls.cpp                    ^conf_nls_comctl_gl_1437\b
 src/rtl.cpp                    ^conf_nls_comctl_gl_1437\b
 src/propsheet.cpp              ^conf_nls_comctl_gl_1437\b
+src/dialog.cpp                 ^conf_nls_comctl_gl_1437\b
 src/treeview.cpp               ^conf_nls_comctl_gl_1437\b
 tests/test_conf_nls_comctl_gl_1437.c ^conf_nls_comctl_gl_1437\b

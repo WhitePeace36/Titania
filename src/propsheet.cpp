@@ -427,7 +427,7 @@ bool show_page(sheet *s, int i)
     if (s->wizard) {
         std::u16string t = pg->title;
         if (t.empty()) { size_t lim = MAX_TEMPLATE_BYTES_; const BYTE *tp = page_template(pg, &lim); if (tp) t = template_caption(tp, lim); }
-        if (!t.empty()) set_text(s->hwnd, t);
+        if (!t.empty()) { set_text(s->hwnd, t); if (s->dead) return false; }
     }
     show(h, true);
     if (s->wizard) update_header(s);
@@ -716,21 +716,9 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!s->dead && (s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(h, PSCB_INITIALIZED, 0);
         if (s->dead) return FALSE;
         layout(s);
+        if (s->dead) return FALSE;
         send(h, 0x0402 /* DM_REPOSITION */, 0, 0);
-        {
-            RECT wr = {}, wa = {};
-            window_rect(h, &wr);
-            UI("user32", SystemParametersInfoW, BOOL (WINAPI *)(UINT, UINT, void *, UINT));
-            int nx = wr.left, ny = wr.top;
-            if (SystemParametersInfoW_(0x0030 /* SPI_GETWORKAREA */, 0, &wa, 0) && wa.right > wa.left && wa.bottom > wa.top) {
-                int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-                if (nx + ww > wa.right) nx = wa.right - ww;
-                if (ny + wh > wa.bottom) ny = wa.bottom - wh;
-                if (nx < wa.left) nx = wa.left;
-                if (ny < wa.top) ny = wa.top;
-            }
-            set_window_pos(h, nullptr, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
-        }
+        if (s->dead) return FALSE;
         for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].pg->p()->dwFlags & PSP_PREMATURE) create_page_window(s, (int)i);
         enable(item(h, IDC_APPLY_BUTTON), false);
         if (s->wizard) wizard_buttons(s, PSWIZB_BACK | PSWIZB_NEXT);
