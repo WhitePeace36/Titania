@@ -103,13 +103,25 @@ def scope_prefix():
     return SCOPE if ok else []
 
 
+SIBLING_DIR = {'build': 'build32', 'build32': 'build', 'x86_64': 'i386', 'i386': 'x86_64'}
+
+
 def sandbox(titania, exe, unit, weston, hosts=None):
     bwrap = require_bwrap()
     titania = os.path.realpath(titania)
     tdir = os.path.dirname(titania)
+    sib_name = SIBLING_DIR.get(os.path.basename(tdir))
+    sib = None
+    if sib_name:
+        cand = os.path.join(os.path.dirname(tdir), sib_name)
+        if os.path.isfile(os.path.join(cand, 'titania')):
+            sib = (os.path.realpath(cand), cand)
     homes = _real_homes()
     forbidden = set(homes) | {'/', '/home', '/run', '/tmp', '/dev', '/proc', '/tmp/wtest'}
-    for label, d in [('titania dir', tdir)] + [('bind dir', os.path.realpath(x)) for x in BINDS]:
+    check_dirs = [('titania dir', tdir)] + [('bind dir', os.path.realpath(x)) for x in BINDS]
+    if sib:
+        check_dirs += [('sibling titania dir', sib[0]), ('sibling titania mount', sib[1])]
+    for label, d in check_dirs:
         if (d in forbidden or any(h == d or h.startswith(d + '/') for h in homes)
                 or d.startswith(('/run/', '/dev/', '/proc/', '/tmp/wtest/'))):
             sys.exit('refusing to bind-mount %s (%s) into sandbox' % (label, d))
@@ -127,8 +139,10 @@ def sandbox(titania, exe, unit, weston, hosts=None):
            '--size', small, '--tmpfs', '/run', '--size', str(1 << 30), '--tmpfs', '/tmp']
     for h in homes:
         cmd += ['--size', str(1 << 20), '--tmpfs', h]
-    cmd += ['--ro-bind', tdir, tdir,
-            '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
+    cmd += ['--ro-bind', tdir, tdir]
+    if sib:
+        cmd += ['--ro-bind', sib[0], sib[1]]
+    cmd += ['--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
             '--die-with-parent', '--new-session', '--chdir', '/tmp/wtest', '--clearenv']
     for d in BINDS:
         d = os.path.realpath(d)
@@ -379,6 +393,16 @@ def cmd_selftest(args):
                 raise AssertionError('sandbox accepted forbidden bind dir: ' + bad_bind)
     finally:
         BINDS[:] = saved_binds
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='titania-wtest-sib-') as td:
+        b64, b32 = os.path.join(td, 'build'), os.path.join(td, 'build32')
+        os.makedirs(b64); os.makedirs(b32)
+        for p in (os.path.join(b64, 'titania'), os.path.join(b32, 'titania')):
+            open(p, 'wb').close()
+        c64 = sandbox(os.path.join(b64, 'titania'), '/bin/true', 'u', False)
+        c32 = sandbox(os.path.join(b32, 'titania'), '/bin/true', 'u', False)
+        assert ['--ro-bind', os.path.realpath(b32), os.path.realpath(b32)] in [c64[i:i + 3] for i in range(len(c64) - 2)]
+        assert ['--ro-bind', os.path.realpath(b64), os.path.realpath(b64)] in [c32[i:i + 3] for i in range(len(c32) - 2)]
     print('selftest ok')
 
 

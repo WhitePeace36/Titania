@@ -7341,3 +7341,7 @@ src/xmllite.cpp                ^(p2_web_436|script_task_612|siblings_hardening_a
 src/hlink.cpp                  ^(p2_web_436|siblings_hardening_a_1435)\b
 src/propsys.cpp                ^(propsys|siblings_hardening_a_1435)\b
 tests/test_siblings_hardening_a_1435.c ^siblings_hardening_a_1435\b
+# Wave 1435: WoW64 harness bind, self-suspend StackWalk64 ntdll leaf frame, WoW64 SYMOPT_INCLUDE_32BIT_MODULES
+src/process_suspend.cpp        ^(process|wow64_dbghelp_1435)\b
+src/dbghelp.cpp                ^(dbghelp|wow64_dbghelp_1435)\b
+tests/test_wow64_dbghelp_1435.c ^wow64_dbghelp_1435\b

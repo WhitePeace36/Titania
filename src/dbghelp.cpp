@@ -337,7 +337,7 @@ struct remote_mod_dbg {
 };
 extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out);
 
-bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out, DWORD *err_out)
+bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out, DWORD *err_out, bool for_enum = false, DWORD opts = 0xFFFFFFFFu)
 {
     out.clear();
     if (!process) { if (err_out) *err_out = 0xC0000008u /* STATUS_INVALID_HANDLE */; return false; }
@@ -383,6 +383,28 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
         if (err_out) *err_out = err;
         return false;
     }
+#ifdef __x86_64__
+    /* Windows 64-bit dbghelp filters 32-bit WoW64 DLLs unless SYMOPT_INCLUDE_32BIT_MODULES (0x2000) is set,
+     * keeping only 64-bit modules plus the main executable; with it set, EnumerateLoadedModules* visits the
+     * main .exe in both the 64-bit and 32-bit module lists. */
+    auto is_wow = api<BOOL (WINAPI *)(HANDLE, BOOL *)>("kernel32", "IsWow64Process");
+    BOOL wow64 = FALSE;
+    if (is_wow && is_wow(process, &wow64) && wow64 && !out.empty()) {
+        DWORD eff_opts = (opts == 0xFFFFFFFFu) ? __atomic_load_n(&global_options, __ATOMIC_RELAXED) : opts;
+        if (!(eff_opts & 0x00002000u)) {
+            std::vector<remote_mod_dbg> filt;
+            filt.reserve(out.size());
+            for (size_t i = 0; i < out.size(); i++) {
+                if (i == 0 || out[i].machine != 0x14Cu) filt.push_back(std::move(out[i]));
+            }
+            out.swap(filt);
+        } else if (for_enum) {
+            out.push_back(out[0]);
+        }
+    }
+#else
+    (void)for_enum; (void)opts;
+#endif
     return true;
 }
 void add_remote_modules(sym_process *p, const std::vector<remote_mod_dbg> &rmods)
@@ -687,13 +709,16 @@ static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
 static WINAPI BOOL tt_SymRefreshModuleList(HANDLE process)
 {
     if (!is_self(process)) {
+        DWORD popts = 0;
         {
             tt::ScopedLock l(sym_lock);
-            if (!find_proc(process)) return FALSE;
+            sym_process *p = find_proc(process);
+            if (!p) return FALSE;
+            popts = p->options;
         }
         std::vector<remote_mod_dbg> rmods;
         DWORD rerr = 0;
-        if (!collect_remote_modules_dbg(process, rmods, &rerr)) {
+        if (!collect_remote_modules_dbg(process, rmods, &rerr, false, popts)) {
             tt_set_last_error(rerr ? rerr : 0xC000000Bu);
             return FALSE;
         }
@@ -5317,9 +5342,14 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
         if (!f->AddrStack.Offset) f->AddrStack.Offset = ctx->Esp;
         if (!f->AddrFrame.Offset) f->AddrFrame.Offset = ctx->Ebp;
         if (!f->AddrPC.Offset) { f->AddrReturn.Offset = 0; return FALSE; }
-    } else {                                                            /* the EBP chain */
+    } else {                                                            /* leaf builtin/syscall frame, then EBP chain */
+        DWORD ret_pc = 0;
         DWORD ebp = (DWORD)f->AddrFrame.Offset, link[2];
-        if (ebp && !(ebp & 3) && read_mem(process, rd, ebp, link, 8) && link[0] > ebp && link[1]) {
+        if (!in_pe_code32((DWORD)f->AddrPC.Offset) && f->AddrStack.Offset && !(f->AddrStack.Offset & 3) &&
+            read_mem(process, rd, f->AddrStack.Offset, &ret_pc, 4) && in_pe_code32(ret_pc)) {
+            f->AddrPC.Offset = ret_pc; f->AddrStack.Offset += 4;
+            ctx->Eip = ret_pc; ctx->Esp = (DWORD)f->AddrStack.Offset;
+        } else if (ebp && !(ebp & 3) && read_mem(process, rd, ebp, link, 8) && link[0] > ebp && link[1]) {
             f->AddrPC.Offset = link[1]; f->AddrStack.Offset = ebp + 8; f->AddrFrame.Offset = link[0];
             ctx->Eip = link[1]; ctx->Esp = ebp + 8; ctx->Ebp = link[0];
         } else if (!in_pe_code32((DWORD)f->AddrPC.Offset)) {
@@ -5337,8 +5367,11 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
         }
     }
     f->AddrPC.Mode = f->AddrStack.Mode = f->AddrFrame.Mode = f->AddrReturn.Mode = 3;
-    DWORD link[2] = {};
-    if (f->AddrFrame.Offset && !(f->AddrFrame.Offset & 3) && read_mem(process, rd, f->AddrFrame.Offset, link, 8) && link[0] > (DWORD)f->AddrFrame.Offset && link[1])
+    DWORD link[2] = {}, leaf_ret = 0;
+    if (!in_pe_code32((DWORD)f->AddrPC.Offset) && f->AddrStack.Offset && !(f->AddrStack.Offset & 3) &&
+        read_mem(process, rd, f->AddrStack.Offset, &leaf_ret, 4) && in_pe_code32(leaf_ret))
+        f->AddrReturn.Offset = leaf_ret;
+    else if (f->AddrFrame.Offset && !(f->AddrFrame.Offset & 3) && read_mem(process, rd, f->AddrFrame.Offset, link, 8) && link[0] > (DWORD)f->AddrFrame.Offset && link[1])
         f->AddrReturn.Offset = link[1];
     else if (!in_pe_code32((DWORD)f->AddrPC.Offset)) {
         DWORD pe_pc = 0, pe_sp = 0;
@@ -5414,7 +5447,7 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
     } else {
         std::vector<remote_mod_dbg> rmods;
         DWORD rerr = 0;
-        if (!collect_remote_modules_dbg(process, rmods, &rerr)) {
+        if (!collect_remote_modules_dbg(process, rmods, &rerr, true)) {
             tt_set_last_error(rerr ? rerr : 0xC000000Bu);
             return FALSE;
         }
@@ -5433,7 +5466,7 @@ static WINAPI BOOL tt_EnumerateLoadedModulesW64(HANDLE process, enum_modw64_t cb
     if (!is_self(process)) {
         std::vector<remote_mod_dbg> rmods;
         DWORD rerr = 0;
-        if (!collect_remote_modules_dbg(process, rmods, &rerr)) {
+        if (!collect_remote_modules_dbg(process, rmods, &rerr, true)) {
             tt_set_last_error(rerr ? rerr : 0xC000000Bu);
             return FALSE;
         }

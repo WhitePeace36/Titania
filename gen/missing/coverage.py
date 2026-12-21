@@ -48,7 +48,31 @@ NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              # Wine spec typos / Win9x-Vista ghosts absent from Win11 26100 (real winspool.drv exports *Devmode lowercase 'm')
              ('winspool.drv', 'ConvertAnsiDevModeToUnicodeDevMode'),
              ('winspool.drv', 'ConvertUnicodeDevModeToAnsiDevMode'),
-             ('d3d10', 'RevertToOldImplementation'), ('d3d10_1', 'RevertToOldImplementation')}
+             ('d3d10', 'RevertToOldImplementation'), ('d3d10_1', 'RevertToOldImplementation'),
+             # Wave 1433 Win11 10.0.26100 x64 oracle-verified absent named exports
+             ('msftedit', 'RichComboBoxWndProc'), ('msftedit', 'RichListBoxWndProc'),
+             ('comctl32', 'Cctl1632_ThunkData32'), ('comctl32_v6', 'Cctl1632_ThunkData32'),
+             ('ole32', 'CoGetTIDFromIPID'), ('ole32', 'I_RemoteMain'),
+             ('glu32', 'gluCheckExtension')} | {('oleaut32', 'User%s_%s' % (t, op))
+             for t in ('HWND', 'BSTR', 'VARIANT', 'EXCEPINFO', 'MSG')
+             for op in ('from_local', 'to_local', 'free_inst', 'free_local')} | {('shell32', n) for n in (
+             # Absent on Win11 10.0.26100 x64 (legacy Win9x/NT4/Briefcase/16-bit thunks)
+             'SheRemoveQuotesA', 'SheRemoveQuotesW', 'SheShortenPathA', 'SheShortenPathW',
+             'Desktop_UpdateBriefcaseOnEvent', 'SHGetFileIcon', 'Link_ReadExtraDataSection',
+             'Link_RemoveExtraDataSection', 'ReceiveAddToRecentDocs', 'FOOBAR1217',
+             'ExtractIconResInfoA', 'ExtractIconResInfoW', 'FindExeDlgProc',
+             'FixupOptionalComponents', 'OCInstall', 'SHGetFreeDiskSpace', 'SheConvertPathW',
+             'SheFullPathA', 'SheFullPathW', 'SheGetDirExW', 'SheGetPathOffsetW',
+             'Shl1632_ThunkData32', 'Shl3216_ThunkData32',
+             # Win11 10.0.26100 ordinal-only (-noname) exports where Wine's stub lines omitted -noname
+             # (all 23 are implemented by ordinal in src/ordinals_win26100.cpp)
+             'LogoffWindowsDialog', 'DragQueryInfo', 'SHIsBadInterfacePtr', 'SHFindComputer',
+             'SHNetConnectionDialog', 'DAD_SetDragImageFromListView', 'SHHandleDiskFull',
+             'ILGetPseudoNameW', 'SHGlobalDefect', 'SHLocalAlloc', 'SHLocalFree', 'SHLocalReAlloc',
+             'AddCommasW', 'ShortSizeFormatW', 'Link_AddExtraDataSection', 'Int64ToString',
+             'LargeIntegerToString', 'Printers_GetPidl', 'Printers_AddPrinterPropPages',
+             'RealDriveTypeFlags', 'SHChangeNotifyReceive', 'SHChangeRegistrationReceive',
+             'SHWaitOp_Operate')}
 # Windows 11 26100 itself returns a constant / ignores these functions' arguments (clr.dll 4.8.1, oracle matrix / pass 28 / Wave 814):
 # a body that does the same is the implementation, not a stub; the tests pin the answer.
 WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
@@ -69,7 +93,24 @@ WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirec
              ('rpcrt4', 'I_RpcNsBindingSetEntryName'), ('rpcrt4', 'I_RpcNsBindingSetEntryNameA'),
              ('rpcrt4', 'I_RpcNsBindingSetEntryNameW'),
              ('bluetoothapis', 'BthpFindPnpInfo'), ('bthprops.cpl', 'BthpFindPnpInfo'),
-             ('bluetoothapis', 'BthpGATTCloseSession')} | {('nddeapi', n) for n in (
+             ('bluetoothapis', 'BthpGATTCloseSession'),
+             # Wave 1433 Win11 10.0.26100 oracle-verified constant-return behaviors
+             ('schannel', 'SslGetMaximumKeySize'),
+             ('sspicli', 'SspiGetComputerNameForSPN'),
+             ('msv1_0', 'MsvSamLogoff'),
+             ('spoolss', 'PrinterMessageBoxW'), ('winspool.drv', 'PrinterMessageBoxW'),
+             ('wininet', 'InternetQueryFortezzaStatus'),
+             ('wininet', 'ParseX509EncodedCertificateForListBoxEntry'),
+             ('kernel32', 'VerifyConsoleIoHandle'),
+             ('dwmapi', 'DwmGetGraphicsStreamTransformHint'),
+             ('twinapi.appcore', 'PsmIsProcessInApplication'),
+             ('twinapi.appcore', 'ValidateSystemShutdown'),
+             ('urlmon', 'CoInternetGetProtocolFlags'),
+             ('faultrep', 'CreateMinidumpA'), ('faultrep', 'CreateMinidumpW'),
+             ('msctf', 'TF_InitSystem')} | {('netapi32', n) for n in (
+             'I_NetDatabaseRedo', 'I_NetLogonUasLogoff', 'I_NetServerAuthenticate',
+             'I_NetServerPasswordSet', 'I_NetServerReqChallenge', 'RxNetAccessDel',
+             'RxNetUserPasswordSet')} | {('nddeapi', n) for n in (
              'NDdeGetErrorStringA', 'NDdeGetErrorStringW', 'NDdeShareAddA', 'NDdeShareAddW',
              'NDdeShareDelA', 'NDdeShareDelW', 'NDdeShareEnumA', 'NDdeShareEnumW',
              'NDdeShareGetInfoA', 'NDdeShareGetInfoW', 'NDdeShareSetInfoA', 'NDdeShareSetInfoW',

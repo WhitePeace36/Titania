@@ -498,7 +498,7 @@ __asm__(".pushsection .text\n.type tt_susp_ret_tramp,@function\n"
         "    popl %eax\n    .cfi_adjust_cfa_offset -4\n"
         "    ret\n    .cfi_endproc\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
 #endif
-static void stop_signal(pid_t tid, bool force);
+static void stop_signal(pid_t tid, bool force, bool self = false);
 /* a fatal message: into TITANIA_LOG when set (Steam's logs hold no stderr), else stderr; no locks or allocation, and
  * the log is opened here when a constructor gets here before process start opened it */
 static void susp_fatal_log(const char *msg, size_t n)
@@ -666,11 +666,13 @@ static void suspend_at_return(void *uc, bool dl)
     *w.slot = (uintptr_t)tt_susp_ret_tramp;
 }
 #define SUSP_FORCE 0x5454   /* si_value of a stop that is taken wherever the thread is (its own, or the last resort) */
-static void stop_signal(pid_t tid, bool force)
+#define SUSP_SELF  0x5455   /* si_value of SuspendThread(GetCurrentThread()): show ntdll leaf frame above caller */
+static void stop_signal(pid_t tid, bool force, bool self)
 {
-    if (!force) { syscall(SYS_tgkill, getpid(), tid, SIG_SUSPEND); return; }
+    if (!force && !self) { syscall(SYS_tgkill, getpid(), tid, SIG_SUSPEND); return; }
     siginfo_t si; memset(&si, 0, sizeof si);
-    si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid(); si.si_value.sival_int = SUSP_FORCE;
+    si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid();
+    si.si_value.sival_int = self ? SUSP_SELF : SUSP_FORCE;
     syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIG_SUSPEND, &si);
 }
 /* A thread stopped right at a return whose address the stack-overflow code replaced (kernel32.cpp: the overflow
@@ -1257,8 +1259,9 @@ static bool mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
         CTX_SP(c) = (hi - lo >= 128) ? ((hi - 64) & ~(uintptr_t)15) : lo;
     return true;
 }
-/* susp_ctx (just taken from the stop) becomes the program's last frame w found */
-static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
+/* susp_ctx (just taken from the stop) becomes the program's last frame w found; for self-suspend
+ * (SuspendThread(GetCurrentThread())), show an ntdll leaf frame at [w->slot] so StackWalk64 sees the caller as frame 1 */
+static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c, bool self_susp = false)
 {
     if (w->pend) {   /* a SetThreadContext is still pending there: what it set */
         const pe_rec *r = &pe_recs[w->rec];
@@ -1268,14 +1271,17 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
         if (r->ymm) { memcpy(t->susp_ymmh, r->ymmh, 256); t->susp_ymm = 1; }
         t->susp_pe_slot = w->slot; t->susp_pe_ra = r->ra; t->susp_pe_rec = w->rec;
     } else {
+        uintptr_t svc = self_susp ? (uintptr_t)tt_ntdll_svc_thread_start() : 0;
 #ifdef __x86_64__
-        c->Rip = w->ra; c->Rsp = w->gr[7]; c->Rbx = w->gr[3]; c->Rsi = w->gr[4]; c->Rdi = w->gr[5]; c->Rbp = w->gr[6];
+        c->Rip = svc ? svc : w->ra; c->Rsp = svc ? (uintptr_t)w->slot : w->gr[7];
+        c->Rbx = w->gr[3]; c->Rsi = w->gr[4]; c->Rdi = w->gr[5]; c->Rbp = w->gr[6];
         c->R12 = w->gr[12]; c->R13 = w->gr[13]; c->R14 = w->gr[14]; c->R15 = w->gr[15];
         c->EFlags &= ~0x100u;
-        c->Rcx = w->ra; c->R11 = c->EFlags; c->Rdx = c->R8 = c->R9 = c->R10 = 0;
+        c->Rcx = c->Rip; c->R11 = c->EFlags; c->Rdx = c->R8 = c->R9 = c->R10 = 0;
         for (unsigned i = 0; i < 10; i++) if (w->xmm_set >> i & 1) c->FltSave.XmmRegisters[6 + i] = w->xmm[i];
 #else
-        c->Eip = w->ra; c->Esp = w->gr[4]; c->Ebx = w->gr[3]; c->Ebp = w->gr[5]; c->Esi = w->gr[6]; c->Edi = w->gr[7];
+        c->Eip = svc ? svc : w->ra; c->Esp = svc ? (uintptr_t)w->slot : w->gr[4];
+        c->Ebx = w->gr[3]; c->Ebp = w->gr[5]; c->Esi = w->gr[6]; c->Edi = w->gr[7];
         c->EFlags &= ~0x100u;
         c->Ecx = 0;   /* (edx: the high half of a 64-bit result) */
 #endif
@@ -1297,20 +1303,24 @@ static void pe_apply(CONTEXT *live, const CONTEXT *set, const CONTEXT *shown)
     DWORD ret_ax = live->Eax, ret_dx = live->Edx;
 #endif
     context_merge(live, set, shown);
-    if (CTX_PC(set) == CTX_PC(shown)) {
+    bool same_pc = CTX_PC(set) == CTX_PC(shown);
+    if (same_pc) {
 #ifdef __x86_64__
         live->Rax = ret_ax;
 #else
         live->Eax = ret_ax; live->Edx = ret_dx;
 #endif
+    } else {
+        CTX_PC(live) = CTX_PC(set);
     }
 #ifdef __x86_64__
     live->Rcx = set->Rcx; live->Rdx = set->Rdx; live->R8 = set->R8; live->R9 = set->R9; live->R10 = set->R10; live->R11 = set->R11;
 #else
     live->Ecx = set->Ecx;
 #endif
-    CTX_PC(live) = CTX_PC(set); live->EFlags = set->EFlags;
-    CTX_SP(live) = sp + (CTX_SP(set) - CTX_SP(shown));
+    live->EFlags = set->EFlags;
+    if (CTX_SP(set) != CTX_SP(shown))
+        CTX_SP(live) = same_pc ? (sp + (CTX_SP(set) - CTX_SP(shown))) : CTX_SP(set);
 }
 static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
 {
@@ -1443,7 +1453,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     if (si && tt_signal_foreign(sig, si, ucv)) return;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
     tt_thread *t = tt_current();
-    bool force = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE;
+    bool self_susp = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_SELF;
+    bool force = self_susp || (si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE);
     if (tt_nosuspend > 0) {
         /* Waiting in the kernel for the one region lock it has asked for (a contended mutex, a namespace file's
          * flock, the atom lock): it holds nothing and stops right here. Anywhere else in a region it stops when
@@ -1494,7 +1505,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     bool fresh = sctx && !t->susp_dirty && !t->susp_seen;
     if (fresh) { tt_ucontext_to_context(ucv, sctx); susp_ymm_take(t, ucv); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
-    if (fresh && pe && sshown) { pe_show(t, &pw, sctx); memcpy(sshown, sctx, sizeof *sshown); }
+    if (fresh && pe && sshown) { pe_show(t, &pw, sctx, self_susp); memcpy(sshown, sctx, sizeof *sshown); }
     else if (fresh && !at_overflow_return && sshown && mask_host_context(t, ucv, sctx)) {
         memcpy(sshown, sctx, sizeof *sshown);
         t->susp_rgn = true;
@@ -1824,7 +1835,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
     if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
-        if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
+        if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true, true); return prev; }   /* sleeps here until resumed */
         bool signalled = suspend_signal(t);
         if (signalled) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
         if (!signalled || (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
