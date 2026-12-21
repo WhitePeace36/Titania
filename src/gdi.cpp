@@ -20,6 +20,7 @@ static thread_local int gdi_lock_depth = 0;
 __attribute__((constructor)) static void gdi_lock_region(void) { tt_mutex_region(&lock); }
 void gdi_lock(void) { pthread_mutex_lock(&lock); gdi_lock_depth++; }
 void gdi_unlock(void) { if (gdi_lock_depth > 0) { gdi_lock_depth--; pthread_mutex_unlock(&lock); } }
+void gdi_unlock_unwind(void) { if (gdi_lock_depth > 0) { gdi_lock_depth--; tt_mutex_unlock_unwind(&lock); } }
 int gdi_unlock_all(void)
 {
     int d = gdi_lock_depth;
@@ -137,12 +138,7 @@ HGDIOBJ gdi_add(gdi_obj *o)
         o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
         __atomic_store_n(&gdi_fast_meta[i], ((uint32_t)unique << 16) | (uint32_t)(uint8_t)o->type, __ATOMIC_RELEASE);
         if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
-            static uint32_t cached_pid = 0;
-            uint32_t pid = __atomic_load_n(&cached_pid, __ATOMIC_RELAXED);
-            if (__builtin_expect(!pid, 0)) {
-                pid = (uint32_t)getpid();
-                __atomic_store_n(&cached_pid, pid, __ATOMIC_RELAXED);
-            }
+            DWORD pid = tt_self_pid();
             gdi_handle_entry_ &e = shared[i];
             /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
             e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;

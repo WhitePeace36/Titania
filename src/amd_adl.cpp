@@ -171,7 +171,7 @@ struct Held {   /* enter() .. leave() */
     ADLContextImpl *&c;
     int &err;
     __attribute__((always_inline)) explicit Held(void *h)
-        : core(h), on_unwind(core.c, [](void *p) { if (p) { adl_depth--; leave(); } }), c(core.c), err(core.err) {}
+        : core(h), on_unwind(core.c, [](void *p) { if (p) { adl_depth--; tt_mutex_unlock_unwind(&adl_lock); } }), c(core.c), err(core.err) {}
     Held(const Held &) = delete;
     Held &operator=(const Held &) = delete;
 };

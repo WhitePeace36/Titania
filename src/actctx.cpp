@@ -411,50 +411,42 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWOR
  * or one installed via CreateActCtx(ACTCTX_FLAG_SET_PROCESS_DEFAULT), read once */
 static char *process_manifest;
 static size_t process_manifest_len;
-static int process_manifest_state;   /* 0 not read, 1 reading, 2 done */
+static pthread_once_t process_manifest_once = PTHREAD_ONCE_INIT;
 static actctx *process_default_ctx;  /* atomic: set once by ACTCTX_FLAG_SET_PROCESS_DEFAULT */
 static xmlDocPtr parse_manifest(char *m, size_t *len);
+static void load_process_manifest(void)
+{
+    typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
+    gmh_t gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    size_t n = 0;
+    char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
+    if (!m && tt_main_module && tt_main_module->unix_path) {
+        std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
+        FILE *mf = fopen(mpath.c_str(), "rbe");
+        if (mf) {
+            fseek(mf, 0, SEEK_END);
+            long sz = ftell(mf);
+            if (sz > 0 && sz < (64 << 20)) {
+                m = (char *)malloc((size_t)sz + 1);
+                if (m) {
+                    fseek(mf, 0, SEEK_SET);
+                    if (fread(m, 1, (size_t)sz, mf) == (size_t)sz) { m[sz] = 0; n = (size_t)sz; }
+                    else { free(m); m = nullptr; }
+                }
+            }
+            fclose(mf);
+        }
+    }
+    if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
+    process_manifest = m; process_manifest_len = n;
+}
 static const char *default_manifest(size_t *len)
 {
     if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) {
         *len = pd->manifest_len;
         return pd->manifest;
     }
-    int st = __atomic_load_n(&process_manifest_state, __ATOMIC_ACQUIRE);
-    if (st != 2) {
-        tt_nosuspend_enter();
-        int zero = 0;
-        if (__atomic_compare_exchange_n(&process_manifest_state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            typedef HMODULE (WINAPI *gmh_t)(LPCWSTR);
-            gmh_t gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
-            size_t n = 0;
-            char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
-            if (!m && tt_main_module && tt_main_module->unix_path) {
-                std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
-                FILE *mf = fopen(mpath.c_str(), "rbe");
-                if (mf) {
-                    fseek(mf, 0, SEEK_END);
-                    long sz = ftell(mf);
-                    if (sz > 0 && sz < (64 << 20)) {
-                        m = (char *)malloc((size_t)sz + 1);
-                        if (m) {
-                            fseek(mf, 0, SEEK_SET);
-                            if (fread(m, 1, (size_t)sz, mf) == (size_t)sz) { m[sz] = 0; n = (size_t)sz; }
-                            else { free(m); m = nullptr; }
-                        }
-                    }
-                    fclose(mf);
-                }
-            }
-            if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
-            process_manifest = m; process_manifest_len = n;
-            __atomic_store_n(&process_manifest_state, 2, __ATOMIC_RELEASE);
-            tt_nosuspend_leave();
-        } else {
-            tt_nosuspend_leave();
-            while (__atomic_load_n(&process_manifest_state, __ATOMIC_ACQUIRE) != 2) sched_yield();
-        }
-    }
+    pthread_once(&process_manifest_once, load_process_manifest);
     *len = process_manifest_len;
     return process_manifest;
 }

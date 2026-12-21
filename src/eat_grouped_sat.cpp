@@ -38,7 +38,6 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
-#include <mutex>
 #include <set>
 #include <string>
 #include <sys/syscall.h>
@@ -201,9 +200,9 @@ WCHAR *local_dup_wstr(const std::u16string &s)
 
 void get_process_secret_key(uint8_t out[32])
 {
-    static std::once_flag once;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
     static uint8_t key[32];
-    std::call_once(once, []() {
+    pthread_once(&once, []() {
         if (syscall(SYS_getrandom, key, sizeof(key), 0) != (long)sizeof(key)) {
             uint64_t seed = (uint64_t)(uintptr_t)&key ^ ((uint64_t)getpid() << 32) ^ 0x9E3779B97F4A7C15ULL;
             for (size_t i = 0; i < sizeof(key); i++) {

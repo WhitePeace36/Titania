@@ -2932,7 +2932,11 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay = false)
         tt_nosuspend_leave();
     } else {
         tt_nosuspend_leave();
-        while ((st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE)) != 2) syscall(SYS_futex, &d.state, FUTEX_WAIT_PRIVATE, st, NULL, NULL, 0);
+        while ((st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE)) != 2) {
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            syscall(SYS_futex, &d.state, FUTEX_WAIT_PRIVATE, st, NULL, NULL, 0);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+        }
     }
 }
 /* [addr, addr + len) touches a directory/thunk/pdata/reloc/table page not built yet: build it (true: the caller may

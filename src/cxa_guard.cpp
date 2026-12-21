@@ -88,3 +88,44 @@ __attribute__((visibility("hidden"))) void __cxa_guard_release(int64_t *guard)
 /* only an initialiser that throws calls this (never with -fno-exceptions): the next caller retries */
 __attribute__((visibility("hidden"))) void __cxa_guard_abort(int64_t *guard) { unlock(guard); tt_nosuspend_leave(); }
 }
+
+static_assert(sizeof(pthread_once_t) == sizeof(uint32_t) && PTHREAD_ONCE_INIT == 0, "glibc pthread_once_t layout");
+
+int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void))
+{
+    for (;;) {
+        int st = __atomic_load_n(o, __ATOMIC_ACQUIRE);
+        if (st == 2) return 0;
+        if (st == 0) {
+            /* Enter no-suspend before winning the CAS so SuspendThread cannot park the runner before fn(). */
+            tt_nosuspend_enter();
+            int zero = 0;
+            if (__atomic_compare_exchange_n(o, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                fn();
+                if (__atomic_exchange_n(o, 2, __ATOMIC_RELEASE) == 3) futex_wake_all((uint32_t *)o);
+                tt_nosuspend_leave();
+                return 0;
+            }
+            tt_nosuspend_leave();
+            continue;
+        }
+        if (st == 1) {
+            if (!__atomic_compare_exchange_n(o, &st, 3, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+            st = 3;
+        }
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        futex_wait((uint32_t *)o, (uint32_t)st);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+    }
+}
+
+__attribute__((visibility("hidden"))) DWORD tt_self_pid_cache;
+static void self_pid_atfork_child(void) { __atomic_store_n(&tt_self_pid_cache, 0, __ATOMIC_RELAXED); }
+WINAPI __attribute__((noinline, cold)) DWORD tt_self_pid_slow(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { pthread_atfork(NULL, NULL, self_pid_atfork_child); });
+    DWORD p = (DWORD)getpid();
+    __atomic_store_n(&tt_self_pid_cache, p, __ATOMIC_RELEASE);
+    return p;
+}

@@ -198,6 +198,7 @@ bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx,
 void tt_mf_grow(gdi_dc *dc, int x, int y);
 void gdi_lock(void);
 void gdi_unlock(void);
+void gdi_unlock_unwind(void);
 int  gdi_unlock_all(void);
 void gdi_relock_all(int depth);
 struct gdi_unlock_scope {
@@ -213,7 +214,7 @@ struct gdi_lock_hold { gdi_lock_hold() { gdi_lock(); } ~gdi_lock_hold() { gdi_un
 struct gdi_guard {
     gdi_lock_hold lock;
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) gdi_guard() : on_unwind(nullptr, [](void *) { gdi_unlock(); }) {}   /* (it takes the caller's frame) */
+    __attribute__((always_inline)) gdi_guard() : on_unwind(nullptr, [](void *) { gdi_unlock_unwind(); }) {}   /* (it takes the caller's frame) */
 };
 
 /* ---- 32 bpp drawing views */

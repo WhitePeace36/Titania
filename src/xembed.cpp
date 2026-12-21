@@ -85,7 +85,7 @@ bool send_locked(client *c, const tt_xp_msg &m, bool keep = false)
     if (c->closed) return false;
     if (flush_backlog(c) && send_now(c, m)) return true;
     if (!keep) return false;
-    if (c->backlog.size() >= 4096) { c->closed = true; shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
+    if (c->backlog.size() >= 4096) { c->closed = true; c->backlog.clear(); shutdown(c->sock, SHUT_RDWR); return false; }   /* never read: given up */
     c->backlog.push_back(m);
     return true;
 }
@@ -137,6 +137,7 @@ void close_client(client *c)
 {
     pthread_mutex_lock(&c->lock);
     if (!c->closed) { c->closed = true; shutdown(c->sock, SHUT_RDWR); }   /* the reader closes it */
+    c->backlog.clear();
     __atomic_sub_fetch(&nsubs, (int)c->subs.size(), __ATOMIC_RELAXED);   /* the host drops the nested children with E */
     c->subs.clear();
     pthread_mutex_unlock(&c->lock);
@@ -206,13 +207,13 @@ void *reader(void *arg)
     }
     /* the parent's process ended or dropped E (its parent was destroyed): E is not embedded any more */
     pthread_mutex_lock(&c->lock);
-    bool was = !c->closed;
     c->closed = true;
+    c->backlog.clear();
     for (sbuf &b : c->bufs) { if (b.live) { munmap(b.px, (size_t)b.w * b.h * 4); close(b.fd); } b = {}; b.fd = -1; }
     __atomic_sub_fetch(&nsubs, (int)c->subs.size(), __ATOMIC_RELAXED);
     c->subs.clear();
     pthread_mutex_unlock(&c->lock);
-    if (was) close_client(c);
+    close_client(c);
     close(c->sock);
     return NULL;
 }

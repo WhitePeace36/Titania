@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <atomic>
 #include <limits.h>
-#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1671,11 +1670,11 @@ static WINAPI void tt_TerminateProcessOnMemoryExhaustion(SIZE_T FailedAllocation
  * ============================================================================ */
 
 static uint64_t g_ptr_cookie_seed = 0;
-static std::once_flag g_ptr_cookie_once;
+static pthread_once_t g_ptr_cookie_once = PTHREAD_ONCE_INIT;
 
 static uintptr_t remote_ptr_cookie(DWORD pid, unsigned *rot_out)
 {
-    std::call_once(g_ptr_cookie_once, []() {
+    pthread_once(&g_ptr_cookie_once, []() {
         uint64_t s = 0;
         if (!tt_getrandom_full(&s, sizeof s, 0))
             s = ((uint64_t)time(nullptr) << 32) ^ (uint64_t)(uintptr_t)&g_ptr_cookie_seed ^ 0xA5A55A5AF00D1234ull;

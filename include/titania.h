@@ -1610,6 +1610,14 @@ static inline int tt_mutex_unlock_ns(pthread_mutex_t *m)
 static inline int tt_mutex_lock_plain(pthread_mutex_t *m) { return pthread_mutex_lock(m); }
 static inline int tt_mutex_trylock_plain(pthread_mutex_t *m) { return pthread_mutex_trylock(m); }
 static inline int tt_mutex_unlock_plain(pthread_mutex_t *m) { return pthread_mutex_unlock(m); }
+/* SEH-unwind drop callback: dispatch_exception zeroes tt_nosuspend before phase-2 unwind, so only leave if > 0. */
+static inline int tt_mutex_unlock_unwind(pthread_mutex_t *m)
+{
+    bool region = tt_mutex_is_region(m);
+    int r = tt_mutex_unlock_plain(m);
+    if (region && !r && tt_nosuspend > 0) tt_nosuspend_leave();
+    return r;
+}
 #define pthread_mutex_lock(m) tt_mutex_lock_ns(m)
 #define pthread_mutex_trylock(m) tt_mutex_trylock_ns(m)
 #define pthread_mutex_unlock(m) tt_mutex_unlock_ns(m)
@@ -1620,6 +1628,26 @@ static inline int tt_cond_signal_ns(pthread_cond_t *c) { tt_cond_wake(c, false);
 static inline int tt_cond_broadcast_ns(pthread_cond_t *c) { tt_cond_wake(c, true); return 0; }
 #define pthread_cond_signal(c) tt_cond_signal_ns(c)
 #define pthread_cond_broadcast(c) tt_cond_broadcast_ns(c)
+/* Suspend-safe pthread_once (cxa_guard.cpp): fast-path acquire load (state 2 = done), slow-path runs fn under
+ * tt_nosuspend and parks waiters in futex_wait with nested tt_nosuspend + tt_ns_blocked. */
+int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void)) __attribute__((noinline, cold));
+static inline int tt_pthread_once_ns(pthread_once_t *o, void (*fn)(void))
+{
+    if (__builtin_expect(__atomic_load_n(o, __ATOMIC_ACQUIRE) == 2, 1)) return 0;
+    return tt_pthread_once_slow(o, fn);
+}
+#ifdef pthread_once
+#undef pthread_once
+#endif
+#define pthread_once(...) tt_pthread_once_ns(__VA_ARGS__)
+/* Fork-safe cached process ID (cxa_guard.cpp): inline atomic load, WINAPI cold slow path (zero XMM spills). */
+extern __attribute__((visibility("hidden"))) DWORD tt_self_pid_cache;
+WINAPI __attribute__((noinline, cold)) DWORD tt_self_pid_slow(void);
+static inline DWORD tt_self_pid(void)
+{
+    DWORD p = __atomic_load_n(&tt_self_pid_cache, __ATOMIC_RELAXED);
+    return __builtin_expect(p != 0, 1) ? p : tt_self_pid_slow();
+}
 /* Calls that run other code under libc's locks are regions: a thread start (libc's stack cache and TLS locks:
  * the new thread's setup), dlopen/dlclose (constructors and destructors of the library run under the dynamic
  * linker's lock, outside libc, where the stop signal would otherwise take the thread). */

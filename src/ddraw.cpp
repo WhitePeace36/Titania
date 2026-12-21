@@ -547,7 +547,7 @@ struct dd_lock_hold { dd_lock_hold() { pthread_mutex_lock(&g_lock); } ~dd_lock_h
 struct Guard {
     dd_lock_hold lock;
     tt_unwind_entry on_unwind;
-    __attribute__((always_inline)) Guard() : on_unwind(nullptr, [](void *) { pthread_mutex_unlock(&g_lock); }) {}
+    __attribute__((always_inline)) Guard() : on_unwind(nullptr, [](void *) { tt_mutex_unlock_unwind(&g_lock); }) {}
 };
 
 int64_t now_ns() { return tt_vblank_now(); }

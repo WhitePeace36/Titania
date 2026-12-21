@@ -160,8 +160,8 @@ bool write_missing_at(int dfd, const std::string &name, const char *data, size_t
     if (close(fd)) ok = false;
     /* never over a file another process made meanwhile: link fails with EEXIST then */
     if (ok && linkat(dfd, tmp, dfd, name.c_str(), 0) && errno != EEXIST) {
-        ok = !renameat2(dfd, tmp, dfd, name.c_str(), RENAME_NOREPLACE) || errno == EEXIST;
-        if (ok) return true;   /* renamed: no temporary left */
+        if (!renameat2(dfd, tmp, dfd, name.c_str(), RENAME_NOREPLACE)) return true;   /* renamed: no temporary left */
+        ok = errno == EEXIST;
     }
     unlinkat(dfd, tmp, 0);
     return ok;

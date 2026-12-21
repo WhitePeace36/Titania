@@ -125,22 +125,24 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
             clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 500000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            while (sf->obj && !sf->done && ww->win == w) {
+            while (ww && ww->win == w && sf && sf->obj && !sf->done) {
                 pthread_mutex_lock(&dfb_wait_lock);
                 tt_wl_unlock();
                 int r = pthread_cond_clockwait(&dfb_wait_cond, &dfb_wait_lock, CLOCK_MONOTONIC, &ts);
                 pthread_mutex_unlock(&dfb_wait_lock);
                 tt_wl_lock();
+                ww = (w && !w->destroyed) ? w->wl : NULL;
+                sf = ww ? ww->content_fb : NULL;
                 if (r == ETIMEDOUT) break;
             }
         }
-        if (sf && (ww->win != w || !sf->done)) sf = NULL;   /* the window went meanwhile, or no answer: the default list */
+        if (sf && (!ww || ww->win != w || !sf->done)) sf = NULL;   /* the window went meanwhile, or no answer: the default list */
     }
     if (sf) *out = sf->current;
     else if (wl.dmabuf_version >= 4) *out = dmabuf_default.current;
     else for (auto &p : dmabuf_mods) out->push_back({ p.first, 0, p.second });
     /* scan-out only means something while the window covers its output */
-    bool fs = sf && ww->fullscreen;
+    bool fs = sf && ww && ww->fullscreen;
     uint64_t key = 0xcbf29ce484222325ull;
     if (wl.test_scanout & 4) std::reverse(out->begin(), out->end());
     for (tt_dmabuf_fmt &e : *out) {

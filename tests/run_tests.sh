@@ -3107,6 +3107,7 @@ run "wave_1417_conf_kernel32 (Wave 1417: Win11 26100 Wine conformance burn-down 
 run "wave_1418_conf_url_setup (Wave 1418: Win11 26100 Wine conformance burn-down — mscms/comdlg32/setupapi/urlmon)" "WAVE_1418_CONF_URL_SETUP OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1418_conf_url_setup.exe
 run "test_hunt5_perf_scale (Wave 1421: Hunt-5 P0 perf/scale — D2D1/DWrite 0-XMM locks, Profile rwlock, XWindow O(1) alloc, ESENT tombstones/TOCTOU, RichEdit cf_map/UTF-8, USP10 ABC eviction)" "TEST_HUNT5_PERF_SCALE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_perf_scale.exe
 run "test_hunt5_boundary (Wave 1420: guest-boundary safety — unprobed derefs under locks, TOCTOU snapshots, SEH unwind lock/condvar cleanup)" "TEST_HUNT5_BOUNDARY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_boundary.exe
+run "wave_1419_hunt5_sync (Wave 1419: Hunt-5 core deadlocks, suspend safety & sync hygiene)" "WAVE_1419_HUNT5_SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wave_1419_hunt5_sync.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

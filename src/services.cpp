@@ -2166,6 +2166,8 @@ typedef DWORD (WINAPI *handler_ex)(DWORD, DWORD, void *, void *);
 typedef void (WINAPI *handler_plain)(DWORD);
 struct running {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t state_gen = 0, flushed_gen = 0;
     std::string name;
     handler_ex hex = nullptr; handler_plain h = nullptr; void *ctx = nullptr;
     status st;
@@ -2175,6 +2177,7 @@ struct running {
     std::vector<WCHAR *> argv;
     service_main_w main = nullptr;
     bool wide = true;
+    ~running() { pthread_mutex_destroy(&io_lock); pthread_mutex_destroy(&lock); }
 };
 running *current;   /* one service per process (SERVICE_WIN32_OWN_PROCESS; shared processes run their first match) */
 WINAPI DWORD service_thread(void *p)
@@ -2344,13 +2347,21 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
     DWORD local[7];
     memcpy(local, st, sizeof local);
     status snap;
+    uint64_t gen;
     {
         tt::ScopedLock l(r->lock);
         r->st.type = local[0]; r->st.state = local[1]; r->st.controls = local[2]; r->st.exit = local[3]; r->st.specific = local[4]; r->st.checkpoint = local[5]; r->st.wait = local[6];
         r->st.pid = (DWORD)getpid(); r->st.connected = local[1] != SVC_STOPPED;
         snap = r->st;
+        gen = ++r->state_gen;
     }
-    write_status(r->name, snap);
+    {
+        tt::ScopedLock io(r->io_lock);
+        if (gen > r->flushed_gen) {
+            write_status(r->name, snap);
+            r->flushed_gen = gen;
+        }
+    }
     if (__builtin_expect(tt_debug > 1, 0)) TT_TRACE("service %s: state %u controls %#x\n", r->name.c_str(), local[1], local[2]);
     if (local[1] == SVC_STOPPED) __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
     return TRUE;

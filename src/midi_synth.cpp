@@ -19,7 +19,6 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
-#include <mutex>
 
 namespace tt_midi {
 namespace {
@@ -503,8 +502,8 @@ Engine *create_fluid(unsigned rate)
 
 Engine *create_engine(unsigned rate)
 {
-    static std::once_flag tables_once;
-    std::call_once(tables_once, init_tables);
+    static pthread_once_t tables_once = PTHREAD_ONCE_INIT;
+    pthread_once(&tables_once, init_tables);
     static pthread_mutex_t create_mtx = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock lock(create_mtx);
     const char *want = getenv("TITANIA_MIDI_SYNTH");

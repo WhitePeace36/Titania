@@ -13,6 +13,7 @@
 #include "shlwapi_int.h"
 #include "istream.h"
 #include "winrt.h"
+#include "util/unwind_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -734,7 +735,7 @@ struct PositionedInputStream final : IInputStream_ {
             } else if (count > 0 && (!dst || !tt_mem_writable(dst, count))) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
-                tt::ScopedLock ig(shared_io_mu->mu);
+                tt::UnwindLock ig(shared_io_mu->mu);
                 uint64_t saved = 0;
                 bool have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
                 hr = s->Seek((int64_t)cur_pos, 0 /* STREAM_SEEK_SET */, nullptr);
@@ -858,7 +859,7 @@ struct PositionedOutputStream final : IOutputStream_ {
             } else if (len > 0 && (!src || !tt_mem_readable(src, len))) {
                 hr = E_POINTER;
             } else if (shared_io_mu) {
-                tt::ScopedLock ig(shared_io_mu->mu);
+                tt::UnwindLock ig(shared_io_mu->mu);
                 uint64_t saved = 0;
                 bool have_saved = (s->Seek(0, 1 /* STREAM_SEEK_CUR */, &saved) >= 0);
                 hr = s->Seek((int64_t)cur_pos, 0, nullptr);
@@ -1049,7 +1050,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!s) return RO_E_CLOSED_;
         HRESULT hr;
         {
-            tt::ScopedLock ig(io_mu->mu);
+            tt::UnwindLock ig(io_mu->mu);
             hr = s->SetSize(value);
         }
         s->Release();
@@ -1099,7 +1100,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         uint64_t cur = 0;
         HRESULT hr;
         {
-            tt::ScopedLock ig(io_mu->mu);
+            tt::UnwindLock ig(io_mu->mu);
             hr = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &cur);
         }
         s->Release();
@@ -1113,7 +1114,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!s) return RO_E_CLOSED_;
         HRESULT hr;
         {
-            tt::ScopedLock ig(io_mu->mu);
+            tt::UnwindLock ig(io_mu->mu);
             hr = s->Seek((int64_t)position, 0 /* STREAM_SEEK_SET */, nullptr);
         }
         s->Release();
@@ -1184,7 +1185,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             } else {
                 ULONG got = 0;
                 {
-                    tt::ScopedLock ig(io_mu->mu);
+                    tt::UnwindLock ig(io_mu->mu);
                     hr = s->Read(dst, count, &got);
                 }
                 if (hr >= 0) hr = buffer->put_Length(got);
@@ -1223,7 +1224,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (hr >= 0) {
             if (len > 0 && (!src || !tt_mem_readable(src, len))) hr = E_POINTER;
             else {
-                tt::ScopedLock ig(io_mu->mu);
+                tt::UnwindLock ig(io_mu->mu);
                 hr = s->Write(src, len, &written);
             }
         }
@@ -1241,7 +1242,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!s) return RO_E_CLOSED_;
         HRESULT hr;
         {
-            tt::ScopedLock ig(io_mu->mu);
+            tt::UnwindLock ig(io_mu->mu);
             hr = s->Commit(0);
         }
         s->Release();
@@ -1307,6 +1308,7 @@ struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
     HANDLE ev;
     std::atomic<int> status{ASYNC_STARTED_};
     explicit SyncCompletedWaiter(HANDLE e) : ev(e) {}
+    ~SyncCompletedWaiter() { if (ev) K32(CloseHandle, BOOL, HANDLE)(ev); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -1355,7 +1357,6 @@ HRESULT wait_winrt_op(OpT *op)
                     st = waiter->status.load(std::memory_order_acquire);
                 }
                 waiter->Release();
-                K32(CloseHandle, BOOL, HANDLE)(ev);
             }
             ai->get_Status(&st);
         }

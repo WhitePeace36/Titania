@@ -1374,8 +1374,8 @@ static WINAPI CONFIGRET tt_CM_Get_Global_State(ULONG *pulState, ULONG ulFlags)
 
 void ensure_hwprofile_reg_key()
 {
-    static std::once_flag once;
-    std::call_once(once, []() {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, []() {
         tt_reg_system reg_sys_;   /* the system's own key, also for an unelevated caller (titania.h) */
         typedef LONG (WINAPI *create_t)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *);
         typedef LONG (WINAPI *setv_t)(HKEY_, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);

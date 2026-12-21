@@ -320,15 +320,21 @@ bool tt_vk_has_device(void)
                 struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                 int64_t rem = (int64_t)(dl.tv_sec - now.tv_sec) * 1000 + (dl.tv_nsec - now.tv_nsec) / 1000000;
                 if (rem <= 0) break;
+                tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 int pr = tt_poll_fd_eintr(fd[0], POLLIN, (int)rem);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
                 if (pr <= 0) break;
                 ssize_t r;
+                tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 do { r = read(fd[0], buf + n, sizeof buf - 1 - n); } while (r < 0 && errno == EINTR);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
                 if (r <= 0) { eof = true; break; }
                 n += (size_t)r;
             }
             if (!eof) kill(pid, SIGKILL);   /* our own child, hung (or more output than a number) */
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
             while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}   /* ECHILD when a SIGCHLD handler reaped it: the output decides */
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (eof && n && buf[0] >= '0' && buf[0] <= '9') c = atoi(buf) > 0;
             TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");
         }

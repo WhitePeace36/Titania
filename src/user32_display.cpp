@@ -1031,7 +1031,7 @@ static WINAPI BOOL tt_SetDisplayAutoRotationPreferences(UINT32 orientation)
 #define DPI_CTX_PROCESS_FLAG 0x80000000u
 #define DPI_CTX_PMV1 0x12u
 #define DPI_CTX_PMV2 0x22u
-static int proc_dpi_manifest;                 /* 0 not read, 1 reading, 2 done */
+static pthread_once_t proc_dpi_once = PTHREAD_ONCE_INIT;
 static bool proc_dpi_api;                     /* the program made the process aware by API (not the manifest, not unaware) */
 static UINT real_system_dpi(void) { UINT d = (UINT)lround(96 * tt_wl_monitor(0)->scale); return d ? d : 96; }
 /* the system DPI the process sees: the output's only once it is aware by API (see above) */
@@ -1102,21 +1102,16 @@ static uint32_t manifest_dpi_ctx(void)
     tt_set_last_error(err);
     return r;
 }
+static void dpi_init_once(void)
+{
+    uint32_t m = manifest_dpi_ctx(), z = 0;
+    if (m) __atomic_compare_exchange_n(&proc_dpi_ctx, &z, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 static void dpi_init(void)
 {
-    if (__builtin_expect(__atomic_load_n(&proc_dpi_manifest, __ATOMIC_ACQUIRE) == 2, 1)) return;
+    if (__builtin_expect(__atomic_load_n(&proc_dpi_once, __ATOMIC_ACQUIRE) == 2, 1)) return;
     if (!tt_thread_has_teb()) return;   /* the Wayland thread: reading the manifest touches the TEB (last error); a Windows thread does it */
-    tt_nosuspend_enter();
-    int zero = 0;
-    if (__atomic_compare_exchange_n(&proc_dpi_manifest, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        uint32_t m = manifest_dpi_ctx(), z = 0;
-        if (m) __atomic_compare_exchange_n(&proc_dpi_ctx, &z, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&proc_dpi_manifest, 2, __ATOMIC_RELEASE);
-        tt_nosuspend_leave();
-    } else {
-        tt_nosuspend_leave();
-        while (__atomic_load_n(&proc_dpi_manifest, __ATOMIC_ACQUIRE) != 2) sched_yield();
-    }
+    pthread_once(&proc_dpi_once, dpi_init_once);
 }
 static uint32_t process_dpi_ctx(void)
 {
