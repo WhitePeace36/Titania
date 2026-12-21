@@ -991,10 +991,13 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
     if (get_buffer(&smp) < 0 || !smp) return 1;
     /* Honor dynamic downstream format changes (e.g. DirectDrawMediaStream's top-down pitched surface sample). */
     AM_MEDIA_TYPE *dmt = nullptr;
-    if (smp->GetMediaType(&dmt) == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
-        const OutFormat *df = video_format(dmt->subtype);
+    HRESULT ghr = S_FALSE;
+    { tt::AppCall ac; ghr = smp->GetMediaType(&dmt); }
+    if (ghr == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+        const OutFormat *df = (dmt->majortype == MEDIATYPE_Video) ? video_format(dmt->subtype) : nullptr;
         const BITMAPINFOHEADER_ *db = mt_bih(dmt);
-        if (df && db && db->biWidth > 0 && db->biHeight != 0 && db->biHeight != INT32_MIN) {
+        if (df && db && db->biWidth > 0 && db->biHeight != 0 && db->biHeight != INT32_MIN &&
+            db->biBitCount == df->bpp) {
             LONG dh = db->biHeight < 0 ? -db->biHeight : db->biHeight;
             LONG ds = plane_stride(df, db->biWidth);
             LONG dsz = image_size(df, db->biWidth, dh);
@@ -1007,6 +1010,8 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
                 dst_w_ = db->biWidth;
                 dst_h_ = dh;
                 off_x_ = 0; off_y_ = 0;
+                LONG tw = (st_ && st_->codecpar->width > 0 && st_->codecpar->width <= dst_w_) ? st_->codecpar->width : dst_w_;
+                LONG th = (st_ && st_->codecpar->height > 0 && st_->codecpar->height <= dst_h_) ? st_->codecpar->height : dst_h_;
                 if ((df->rgb || df->bpp == 16) && dmt->formattype == FORMAT_VideoInfo &&
                     dmt->pbFormat && dmt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
                     tt_mem_readable(dmt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
@@ -1016,17 +1021,17 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
                         dv->rcTarget.right <= dst_w_ && dv->rcTarget.bottom <= dst_h_) {
                         off_x_ = dv->rcTarget.left;
                         off_y_ = dv->rcTarget.top;
-                        LONG tw = dv->rcTarget.right - dv->rcTarget.left;
-                        LONG th = dv->rcTarget.bottom - dv->rcTarget.top;
-                        if (tw != ow_ || th != oh_) {
-                            if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
-                            ow_ = tw; oh_ = th;
-                        }
+                        tw = dv->rcTarget.right - dv->rcTarget.left;
+                        th = dv->rcTarget.bottom - dv->rcTarget.top;
                     }
+                }
+                if (tw != ow_ || th != oh_) {
+                    if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
+                    ow_ = tw; oh_ = th;
                 }
             }
         }
-        mt_delete(dmt);
+        if (tt_mem_writable(dmt, sizeof(*dmt))) mt_delete(dmt);
     }
     if (sws_ && (sws_w_ != f->width || sws_h_ != f->height || sws_f_ != f->format)) { av.sws_freeContext(sws_); sws_ = nullptr; }
     if (!sws_) {
@@ -1044,7 +1049,7 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
     BYTE *p = nullptr;
     if (smp->GetPointer(&p) < 0 || !p) { smp->Release(); return 1; }
     LONG h = oh_, s = ostride_, need = osize_;
-    if (need <= 0 || need > smp->GetSize() || off_x_ < 0 || off_y_ < 0 ||
+    if (need <= 0 || need > smp->GetSize() || ow_ <= 0 || h <= 0 || off_x_ < 0 || off_y_ < 0 ||
         ow_ > dst_w_ - off_x_ || h > dst_h_ - off_y_) {
         /* the downstream allocator's buffers are too small: an error, and the end of this stream (bug: the
          * thread just stopped, so the graph never completed) */
@@ -1054,14 +1059,14 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
     }
     uint8_t *planes[4] = {}; int lines[4] = {};
     if (of_->rgb || of_->bpp == 16) {
-        uint8_t *base = p + (size_t)off_y_ * (size_t)s + (size_t)off_x_ * (size_t)(of_->bpp / 8);
-        if (bottom_up_) { planes[0] = base + (size_t)s * (size_t)(h - 1); lines[0] = -s; }
-        else { planes[0] = base; lines[0] = s; }
+        size_t xoff = (size_t)off_x_ * (size_t)(of_->bpp / 8);
+        if (bottom_up_) { planes[0] = p + (size_t)(dst_h_ - 1 - off_y_) * (size_t)s + xoff; lines[0] = -s; }
+        else { planes[0] = p + (size_t)off_y_ * (size_t)s + xoff; lines[0] = s; }
     } else if (of_->pix == AV_PIX_FMT_NV12) {
-        planes[0] = p; lines[0] = s; planes[1] = p + (size_t)s * h; lines[1] = s;
+        planes[0] = p; lines[0] = s; planes[1] = p + (size_t)s * (size_t)dst_h_; lines[1] = s;
     } else {
-        LONG cs = (s + 1) / 2, ch = (h + 1) / 2;
-        uint8_t *a = p + (size_t)s * h, *b = a + (size_t)cs * ch;
+        LONG cs = (s + 1) / 2, ch = (dst_h_ + 1) / 2;
+        uint8_t *a = p + (size_t)s * (size_t)dst_h_, *b = a + (size_t)cs * (size_t)ch;
         bool yv12 = *of_->sub == MEDIASUBTYPE_YV12;
         planes[0] = p; lines[0] = s;
         planes[1] = yv12 ? b : a; planes[2] = yv12 ? a : b; lines[1] = lines[2] = cs;

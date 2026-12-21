@@ -5834,6 +5834,23 @@ public:
     GUID time_fmt_ = TIME_FORMAT_MEDIA_TIME;
     PullSplitSeeking seek_{ this };
     ds::PassThruPosition pos_;
+    /* Latched dynamic downstream RGB format (e.g. DirectDrawMediaStream's direct-surface allocator). */
+    bool has_dyn_fmt_ = false;
+    bool dst_top_down_ = false;
+    LONG dst_w_ = 0, dst_h_ = 0;
+    uint64_t dst_stride_ = 0;
+    RECT dst_rc_{};
+
+    void reset_dyn_fmt()
+    {
+        has_dyn_fmt_ = false;
+        dst_top_down_ = false;
+        dst_w_ = dst_h_ = 0;
+        dst_stride_ = 0;
+        dst_rc_ = {};
+    }
+    HRESULT on_connect(IPin_ *peer) override { reset_dyn_fmt(); return ds::OutputPin::on_connect(peer); }
+    void on_disconnect() override { reset_dyn_fmt(); ds::OutputPin::on_disconnect(); }
 
     PullSplitterOutPin(PullSplitterFilter *sf, const WCHAR *name);
     ~PullSplitterOutPin() override
@@ -6439,10 +6456,6 @@ public:
                     has_rgb_src = true;
                 }
             }
-            bool has_dyn_fmt = false, dst_top_down = src_top_down;
-            LONG dst_w = src_w, dst_h = src_h;
-            uint64_t dst_stride = src_stride;
-            RECT dst_rc = { 0, 0, src_w, src_h };
             for (const auto &pkt : op->packets_) {
                 if (__atomic_load_n(&self->stop_worker_, __ATOMIC_ACQUIRE)) break;
                 if (!op->alloc_) break;
@@ -6452,45 +6465,54 @@ public:
                  * a top-down / pitched VIDEOINFO via GetMediaType on the first sample of a surface. */
                 if (has_rgb_src) {
                     AM_MEDIA_TYPE *dmt = nullptr;
-                    if (s->GetMediaType(&dmt) == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+                    HRESULT ghr = S_FALSE;
+                    { tt::AppCall ac; ghr = s->GetMediaType(&dmt); }
+                    if (ghr == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
                         const BITMAPINFOHEADER_ *dbih = ds::mt_bih(dmt);
                         uint64_t dstride = 0;
-                        if (dbih && dbih->biWidth > 0 && dbih->biHeight != 0 && dbih->biHeight != INT32_MIN &&
+                        if (dmt->majortype == MEDIATYPE_Video && dmt->subtype == op->mt_.subtype &&
+                            dbih && dbih->biCompression == 0 /* BI_RGB */ &&
+                            dbih->biWidth > 0 && dbih->biHeight != 0 && dbih->biHeight != INT32_MIN &&
                             dbih->biBitCount == src_bpp &&
                             tt_dib_stride((uint64_t)dbih->biWidth, (uint32_t)dbih->biBitCount, &dstride) && dstride > 0) {
-                            dst_top_down = dbih->biHeight < 0;
-                            dst_w = dbih->biWidth;
-                            dst_h = dst_top_down ? -dbih->biHeight : dbih->biHeight;
-                            dst_stride = dstride;
+                            LONG dw = dbih->biWidth;
+                            LONG dh = dbih->biHeight < 0 ? -dbih->biHeight : dbih->biHeight;
+                            op->dst_top_down_ = dbih->biHeight < 0;
+                            op->dst_w_ = dw;
+                            op->dst_h_ = dh;
+                            op->dst_stride_ = dstride;
+                            op->dst_rc_ = { 0, 0, dw, dh };
                             if (dmt->formattype == FORMAT_VideoInfo && dmt->pbFormat &&
                                 dmt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
                                 tt_mem_readable(dmt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
                                 const auto *dvih = (const VIDEOINFOHEADER_ *)dmt->pbFormat;
-                                if (dvih->rcTarget.right > dvih->rcTarget.left && dvih->rcTarget.bottom > dvih->rcTarget.top)
-                                    dst_rc = dvih->rcTarget;
-                                else
-                                    dst_rc = { 0, 0, dst_w, dst_h };
-                            } else {
-                                dst_rc = { 0, 0, dst_w, dst_h };
+                                if (dvih->rcTarget.left >= 0 && dvih->rcTarget.top >= 0 &&
+                                    dvih->rcTarget.right > dvih->rcTarget.left &&
+                                    dvih->rcTarget.bottom > dvih->rcTarget.top &&
+                                    dvih->rcTarget.right <= dw && dvih->rcTarget.bottom <= dh) {
+                                    op->dst_rc_ = dvih->rcTarget;
+                                }
                             }
-                            has_dyn_fmt = true;
+                            op->has_dyn_fmt_ = true;
                         }
-                        ds::mt_free(dmt);
-                        tt_CoTaskMemFree(dmt);
+                        if (tt_mem_writable(dmt, sizeof(*dmt))) ds::mt_delete(dmt);
                     }
                 }
                 BYTE *dst = nullptr;
                 LONG cap = s->GetSize();
                 LONG len = (LONG)pkt.data.size();
                 if (len > cap) len = cap;
-                if (has_dyn_fmt && (dst_top_down != src_top_down || dst_stride != src_stride || dst_rc.left > 0 || dst_rc.top > 0) &&
+                if (has_rgb_src && op->has_dyn_fmt_ &&
+                    (op->dst_top_down_ != src_top_down || op->dst_stride_ != src_stride ||
+                     op->dst_h_ != src_h || op->dst_rc_.left > 0 || op->dst_rc_.top > 0 ||
+                     op->dst_rc_.right < src_w || op->dst_rc_.bottom < src_h) &&
                     cap > 0 && s->GetPointer(&dst) >= 0 && dst) {
-                    LONG off_x = dst_rc.left > 0 ? dst_rc.left : 0;
-                    LONG off_y = dst_rc.top > 0 ? dst_rc.top : 0;
-                    LONG rc_w = (dst_rc.right > off_x) ? (dst_rc.right - off_x) : dst_w;
-                    LONG rc_h = (dst_rc.bottom > off_y) ? (dst_rc.bottom - off_y) : dst_h;
-                    LONG avail_w = dst_w > off_x ? (dst_w - off_x) : 0;
-                    LONG avail_h = dst_h > off_y ? (dst_h - off_y) : 0;
+                    LONG off_x = op->dst_rc_.left > 0 ? op->dst_rc_.left : 0;
+                    LONG off_y = op->dst_rc_.top > 0 ? op->dst_rc_.top : 0;
+                    LONG rc_w = (op->dst_rc_.right > off_x) ? (op->dst_rc_.right - off_x) : op->dst_w_;
+                    LONG rc_h = (op->dst_rc_.bottom > off_y) ? (op->dst_rc_.bottom - off_y) : op->dst_h_;
+                    LONG avail_w = op->dst_w_ > off_x ? (op->dst_w_ - off_x) : 0;
+                    LONG avail_h = op->dst_h_ > off_y ? (op->dst_h_ - off_y) : 0;
                     LONG copy_w = src_w < rc_w ? src_w : rc_w;
                     if (copy_w > avail_w) copy_w = avail_w;
                     LONG copy_h = src_h < rc_h ? src_h : rc_h;
@@ -6498,12 +6520,13 @@ public:
                     uint64_t bpp_bytes = (uint64_t)(src_bpp / 8);
                     uint64_t row_bytes = (copy_w > 0) ? (uint64_t)copy_w * bpp_bytes : 0;
                     uint64_t dst_x_off = (uint64_t)off_x * bpp_bytes;
-                    if (row_bytes > 0 && row_bytes <= src_stride && dst_x_off <= dst_stride && row_bytes <= dst_stride - dst_x_off) {
-                        bool flip = (dst_top_down != src_top_down);
+                    if (row_bytes > 0 && row_bytes <= src_stride &&
+                        dst_x_off <= op->dst_stride_ && row_bytes <= op->dst_stride_ - dst_x_off) {
                         for (LONG y = 0; y < copy_h; ++y) {
-                            LONG sy = flip ? (src_h - 1 - y) : y;
+                            LONG sy = src_top_down ? y : (src_h - 1 - y);
+                            LONG dy = op->dst_top_down_ ? (off_y + y) : (op->dst_h_ - 1 - (off_y + y));
                             uint64_t soff = (uint64_t)sy * src_stride;
-                            uint64_t doff = (uint64_t)(off_y + y) * dst_stride + dst_x_off;
+                            uint64_t doff = (uint64_t)dy * op->dst_stride_ + dst_x_off;
                             if (soff <= pkt.data.size() && row_bytes <= pkt.data.size() - soff &&
                                 doff <= (uint64_t)cap && row_bytes <= (uint64_t)cap - doff)
                                 memcpy(dst + (size_t)doff, pkt.data.data() + (size_t)soff, (size_t)row_bytes);

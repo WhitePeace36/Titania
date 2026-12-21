@@ -9,6 +9,7 @@
 #include "dshow.h"
 #include "oaidl.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include <sched.h>
@@ -218,9 +219,9 @@ __attribute__((noinline)) HRESULT null_arg_fault(ULONG_PTR write)
 }
 void mt_free(AM_MEDIA_TYPE *mt)
 {
-    if (!mt) return;
+    if (!mt || !tt_mem_writable(mt, sizeof *mt)) return;
     if (mt->pbFormat) tt_CoTaskMemFree(mt->pbFormat);
-    if (mt->pUnk) mt->pUnk->Release();
+    if (mt->pUnk && tt_probe_com_iface(mt->pUnk)) { tt::AppCall ac; mt->pUnk->Release(); }
     mt->pbFormat = nullptr; mt->cbFormat = 0; mt->pUnk = nullptr;
 }
 HRESULT mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
@@ -250,7 +251,10 @@ AM_MEDIA_TYPE *mt_dup(const AM_MEDIA_TYPE *src)
     if (m && mt_copy(m, src) < 0) { tt_CoTaskMemFree(m); m = nullptr; }
     return m;
 }
-void mt_delete(AM_MEDIA_TYPE *mt) { if (mt) { mt_free(mt); tt_CoTaskMemFree(mt); } }
+void mt_delete(AM_MEDIA_TYPE *mt)
+{
+    if (mt && tt_mem_writable(mt, sizeof *mt)) { mt_free(mt); tt_CoTaskMemFree(mt); }
+}
 bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
 {
     if (!p) return true;
@@ -275,15 +279,27 @@ HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULON
 const BITMAPINFOHEADER_ *mt_bih(const AM_MEDIA_TYPE *mt)
 {
     if (!mt || !mt->pbFormat) return nullptr;
-    if ((mt->formattype == FORMAT_VideoInfo || mt->formattype == FORMAT_MPEGVideo) && mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) return &((VIDEOINFOHEADER_ *)mt->pbFormat)->bmiHeader;
-    if (mt->formattype == FORMAT_VideoInfo2 && mt->cbFormat >= sizeof(VIDEOINFOHEADER2_)) return &((VIDEOINFOHEADER2_ *)mt->pbFormat)->bmiHeader;
+    if ((mt->formattype == FORMAT_VideoInfo || mt->formattype == FORMAT_MPEGVideo) &&
+        mt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+        return &((VIDEOINFOHEADER_ *)mt->pbFormat)->bmiHeader;
+    if (mt->formattype == FORMAT_VideoInfo2 &&
+        mt->cbFormat >= sizeof(VIDEOINFOHEADER2_) &&
+        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER2_)))
+        return &((VIDEOINFOHEADER2_ *)mt->pbFormat)->bmiHeader;
     return nullptr;
 }
 REFERENCE_TIME mt_frame_time(const AM_MEDIA_TYPE *mt)
 {
     if (!mt || !mt->pbFormat) return 0;
-    if (mt->formattype == FORMAT_VideoInfo && mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) return ((VIDEOINFOHEADER_ *)mt->pbFormat)->AvgTimePerFrame;
-    if (mt->formattype == FORMAT_VideoInfo2 && mt->cbFormat >= sizeof(VIDEOINFOHEADER2_)) return ((VIDEOINFOHEADER2_ *)mt->pbFormat)->AvgTimePerFrame;
+    if (mt->formattype == FORMAT_VideoInfo &&
+        mt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+        return ((VIDEOINFOHEADER_ *)mt->pbFormat)->AvgTimePerFrame;
+    if (mt->formattype == FORMAT_VideoInfo2 &&
+        mt->cbFormat >= sizeof(VIDEOINFOHEADER2_) &&
+        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER2_)))
+        return ((VIDEOINFOHEADER2_ *)mt->pbFormat)->AvgTimePerFrame;
     return 0;
 }
 

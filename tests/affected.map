@@ -7778,6 +7778,7 @@ src/loader_internal.h          ^test_conf_phase1_wave_o_1439\b
 src/p3_com_sat.cpp             ^test_conf_phase1_wave_o_1439\b
 tests/test_conf_phase1_wave_o_1439.c ^test_conf_phase1_wave_o_1439\b
 src/file_map.cpp               ^test_conf_phase1_wave_o_1439\b
+src/dshow_base.cpp             ^wave_s_conf_media_gl_1439\b
 src/dshow_classes.cpp          ^wave_s_conf_media_gl_1439\b
 src/dshow_source.cpp           ^wave_s_conf_media_gl_1439\b
 tests/test_wave_s_conf_media_gl_1439.c ^wave_s_conf_media_gl_1439\b
