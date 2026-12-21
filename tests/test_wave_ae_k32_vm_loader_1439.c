@@ -206,6 +206,121 @@ static void test_sec_image_dynamic_base_case(int dyn_base, int is_dll)
     DeleteFileA(path);
 }
 
+/* Review follow-up: self-overlapping .reloc rejected atomically (earlier target + ImageBase untouched)
+ * AND sec_reloc_base rolled back so a subsequent map after freeing pref_base lands at pref_base (STATUS_SUCCESS). */
+static void test_sec_image_invalid_reloc_rollback(void)
+{
+    typedef NTSTATUS (WINAPI *map_t)(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *unmap_t)(HANDLE, PVOID);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    map_t pMap = (map_t)(void *)GetProcAddress(nt, "NtMapViewOfSection");
+    unmap_t pUnmap = (unmap_t)(void *)GetProcAddress(nt, "NtUnmapViewOfSection");
+    CHECK(pMap && pUnmap, "resolved NtMapViewOfSection/NtUnmapViewOfSection");
+    if (!pMap || !pUnmap) return;
+
+    char tmp[MAX_PATH], path[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(path, sizeof path, "%swave_ae_badreloc_%lu.dll", tmp, (unsigned long)GetCurrentProcessId());
+
+    const ULONG_PTR pref_base = (ULONG_PTR)(sizeof(void *) == 8 ? 0x123500000ULL : 0x12350000U);
+    const WORD rel_type = sizeof(void *) == 8 ? IMAGE_REL_BASED_DIR64 : IMAGE_REL_BASED_HIGHLOW;
+    const DWORD page_sz = 0x1000;
+    const DWORD sec_rva = page_sz;
+    const DWORD ptr_off = 0x100;
+    const DWORD tgt_off = 0x200;
+    const DWORD rel_off = 0x400;
+
+    BYTE *buf = (BYTE *)calloc(1, 0x2000);
+    CHECK(buf != NULL, "calloc bad-reloc PE buffer");
+    if (!buf) return;
+
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)buf;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = sizeof(*dos);
+
+    IMAGE_NT_HEADERS *nth = (IMAGE_NT_HEADERS *)(buf + dos->e_lfanew);
+    nth->Signature = IMAGE_NT_SIGNATURE;
+    nth->FileHeader.Machine = sizeof(void *) == 8 ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386;
+    nth->FileHeader.NumberOfSections = 1;
+    nth->FileHeader.SizeOfOptionalHeader = sizeof(nth->OptionalHeader);
+    nth->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL;
+    nth->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
+    nth->OptionalHeader.ImageBase = pref_base;
+    nth->OptionalHeader.SectionAlignment = page_sz;
+    nth->OptionalHeader.FileAlignment = 0x200;
+    nth->OptionalHeader.MajorOperatingSystemVersion = 6;
+    nth->OptionalHeader.MajorSubsystemVersion = 6;
+    nth->OptionalHeader.SizeOfImage = sec_rva + page_sz;
+    nth->OptionalHeader.SizeOfHeaders = 0x200;
+    nth->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    nth->OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_NX_COMPAT | IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+    nth->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+
+    /* Entry 0 targets ptr_off (valid); Entry 1 targets rel_off (self-overlapping inside .reloc!). */
+    struct { DWORD page, size; WORD e[2]; } blk = {
+        sec_rva, 12,
+        { (WORD)((rel_type << 12) | ptr_off), (WORD)((rel_type << 12) | rel_off) }
+    };
+    nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = sec_rva + rel_off;
+    nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = sizeof(blk);
+
+    IMAGE_SECTION_HEADER *sh = IMAGE_FIRST_SECTION(nth);
+    memcpy(sh->Name, ".data", 5);
+    sh->Misc.VirtualSize = page_sz;
+    sh->VirtualAddress = sec_rva;
+    sh->SizeOfRawData = page_sz;
+    sh->PointerToRawData = 0x200;
+    sh->Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+
+    ULONG_PTR raw_ptr = pref_base + sec_rva + tgt_off;
+    memcpy(buf + 0x200 + ptr_off, &raw_ptr, sizeof(raw_ptr));
+    memcpy(buf + 0x200 + rel_off, &blk, sizeof(blk));
+
+    HANDLE hf = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create bad-reloc PE");
+    DWORD wr = 0;
+    CHECK(WriteFile(hf, buf, 0x200 + page_sz, &wr, NULL) && wr == 0x200 + page_sz, "write bad-reloc PE");
+    CloseHandle(hf);
+    free(buf);
+
+    hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE sec = CreateFileMappingA(hf, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(hf);
+    CHECK(sec != NULL, "CreateFileMappingA bad-reloc SEC_IMAGE");
+
+    void *blocker = VirtualAlloc((void *)pref_base, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(blocker == (void *)pref_base, "occupy pref_base %p", (void *)pref_base);
+
+    void *mod = NULL;
+    SIZE_T sz = 0;
+    LARGE_INTEGER off;
+    off.QuadPart = 0;
+    NTSTATUS st = pMap(sec, GetCurrentProcess(), &mod, 0, 0, &off, &sz, 1, 0, PAGE_READONLY);
+    CHECK(st == (NTSTATUS)0x40000003u, "self-overlapping .reloc -> STATUS_IMAGE_NOT_AT_BASE (got 0x%08lx)", (unsigned long)st);
+    CHECK(mod != NULL && (ULONG_PTR)mod != pref_base, "bad-reloc view mapped away from pref_base");
+    if (mod) {
+        const IMAGE_NT_HEADERS *mnt = (const IMAGE_NT_HEADERS *)((const BYTE *)mod + ((const IMAGE_DOS_HEADER *)mod)->e_lfanew);
+        ULONG_PTR got_ptr = 0;
+        memcpy(&got_ptr, (const BYTE *)mod + sec_rva + ptr_off, sizeof(got_ptr));
+        CHECK((ULONG_PTR)mnt->OptionalHeader.ImageBase == pref_base, "self-overlapping .reloc leaves ImageBase untouched");
+        CHECK(got_ptr == raw_ptr, "self-overlapping .reloc leaves earlier target untouched (got=%p want=%p)", (void *)got_ptr, (void *)raw_ptr);
+        CHECK(pUnmap(GetCurrentProcess(), mod) == 0, "unmap bad-reloc view 1");
+    }
+
+    if (blocker) VirtualFree(blocker, 0, MEM_RELEASE);
+
+    /* Second map after releasing blocker must land at pref_base with STATUS_SUCCESS (sec_reloc_base rolled back). */
+    void *mod2 = NULL;
+    SIZE_T sz2 = 0;
+    NTSTATUS st2 = pMap(sec, GetCurrentProcess(), &mod2, 0, 0, &off, &sz2, 1, 0, PAGE_READONLY);
+    CHECK(st2 == 0, "second map after failed reloc rollback -> STATUS_SUCCESS (got 0x%08lx)", (unsigned long)st2);
+    CHECK((ULONG_PTR)mod2 == pref_base, "second map lands at preferred ImageBase (%p vs %p)", mod2, (void *)pref_base);
+    if (mod2) CHECK(pUnmap(GetCurrentProcess(), mod2) == 0, "unmap bad-reloc view 2");
+
+    if (sec) CloseHandle(sec);
+    DeleteFileA(path);
+}
+
 typedef struct {
     ULONG64 Type;
     HANDLE  Handle;
@@ -293,6 +408,7 @@ int main(void)
     test_sec_image_dynamic_base_case(1, 1);
     test_sec_image_dynamic_base_case(1, 0);
     test_sec_image_dynamic_base_case(0, 1);
+    test_sec_image_invalid_reloc_rollback();
     test_ntloadkey3_and_permanent();
     if (g_fail) {
         fprintf(stderr, "TEST_WAVE_AE_K32_VM_LOADER_1439 FAILED (%d failures)\n", g_fail);

@@ -109,6 +109,7 @@ bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_
     if (reloc_rva > img_size || reloc_size > img_size - reloc_rva) return false;
     uint64_t sec_end = (uint64_t)pe + 24u + ohsize + 40ull * nsec;
     uint64_t hdr_end = std::max<uint64_t>(0x40u, hdr_size);
+    uint64_t reloc_end = (uint64_t)reloc_rva + reloc_size;
     static const uint8_t width[16] = { 0, 2, 2, 4, 2, 0, 0, 0, 0, 0, 8 };
     for (int pass = 0; pass < 2; pass++) {
         const uint8_t *p = dst + reloc_rva, *end = p + reloc_size;
@@ -118,28 +119,28 @@ bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_
             if (!blk) break;
             if (blk < 8u || blk > (size_t)(end - p) || page >= img_size) return false;
             uint32_t count = (blk - 8u) / 2u;
-            uint16_t sbuf[256];
-            std::vector<uint16_t> vbuf;
-            uint16_t *e = count <= 256u ? sbuf : (vbuf.resize(count), vbuf.data());
-            if (count) memcpy(e, p + 8, (size_t)count * 2u);
             for (uint32_t k = 0; k < count; k++) {
-                uint8_t ty = (uint8_t)(e[k] >> 12);
-                uint32_t off = e[k] & 0xFFFu;
+                uint16_t ent = 0;
+                memcpy(&ent, p + 8 + (size_t)k * 2u, 2);
+                uint8_t ty = (uint8_t)(ent >> 12);
+                uint32_t off = ent & 0xFFFu;
                 uint8_t w = width[ty];
                 if (ty != 0 && !w) return false;
                 if (ty == 4 && k + 1u >= count) return false;
                 if (w) {
                     if (off + w > img_size - page) return false;
                     uint64_t lo = (uint64_t)page + off, hi = lo + w;
-                    if (lo < hdr_end || (lo < sec_end && hi > pe)) return false;
+                    if (lo < hdr_end || (lo < sec_end && hi > pe) || (lo < reloc_end && hi > reloc_rva)) return false;
                     if (pass == 1) {
                         uint8_t *at = dst + page + off;
                         if (ty == 1) { uint16_t v; memcpy(&v, at, 2); v = (uint16_t)(v + (uint16_t)((uint64_t)delta >> 16)); memcpy(at, &v, 2); }
                         else if (ty == 2) { uint16_t v; memcpy(&v, at, 2); v = (uint16_t)(v + (uint16_t)(delta & 0xFFFF)); memcpy(at, &v, 2); }
                         else if (ty == 3) { uint32_t v; memcpy(&v, at, 4); v += (uint32_t)delta; memcpy(at, &v, 4); }
                         else if (ty == 4) {
-                            uint16_t hi16; memcpy(&hi16, at, 2);
-                            uint32_t v = ((uint32_t)hi16 << 16) + (uint32_t)(int32_t)(int16_t)e[k + 1] + (uint32_t)delta + 0x8000u;
+                            uint16_t hi16, low_adj = 0;
+                            memcpy(&hi16, at, 2);
+                            memcpy(&low_adj, p + 8 + (size_t)(k + 1u) * 2u, 2);
+                            uint32_t v = ((uint32_t)hi16 << 16) + (uint32_t)(int32_t)(int16_t)low_adj + (uint32_t)delta + 0x8000u;
                             hi16 = (uint16_t)(v >> 16);
                             memcpy(at, &hi16, 2);
                         } else if (ty == 10) { uint64_t v; memcpy(&v, at, 8); v += (uint64_t)delta; memcpy(at, &v, 8); }
@@ -231,17 +232,32 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     }
     uint64_t reloc_target = pref_base;
     const uint64_t base_u64 = (uint64_t)(uintptr_t)base;
+    bool inserted_sec_base = false;
+    bool reloc_failed = false;
     if (dyn_reloc && !already_loaded && !want && !off && !have_sec_base &&
         (l.pe64 || base_u64 <= 0xFFFFFFFFull)) {
         if (sec_obj) {
             tt::ScopedWrLock lk(sec_reloc_lock);
             auto [it, ins] = sec_reloc_base.try_emplace(sec_obj, base_u64);
-            if (ins) __atomic_add_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
+            if (ins) {
+                __atomic_add_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
+                inserted_sec_base = true;
+            }
             reloc_target = it->second;
         } else {
             reloc_target = base_u64;
         }
     }
+    auto rollback_sec_base = [&]() {
+        if (!inserted_sec_base) return;
+        tt::ScopedWrLock lk(sec_reloc_lock);
+        auto it = sec_reloc_base.find(sec_obj);
+        if (it != sec_reloc_base.end() && it->second == base_u64) {
+            sec_reloc_base.erase(it);
+            __atomic_sub_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
+        }
+        inserted_sec_base = false;
+    };
     uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
     auto fill_image = [&](uint8_t *dst) -> bool {
@@ -269,21 +285,24 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
                     uint32_t b32 = (uint32_t)reloc_target;
                     if ((size_t)pe + 24u + 32u <= img_size) memcpy(dst + pe + 24u + 28u, &b32, 4);
                 }
+            } else {
+                reloc_failed = true;
             }
         }
         return true;
     };
     if (!off && view_sz == img_size) {
-        if (!fill_image(base)) { tt_vm_unmap(base, view_sz); return NULL; }
+        if (!fill_image(base)) { rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
     } else {
         /* Non-zero offset or partial image view: materialize full image transiently and copy requested slice. */
         uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (tmp == MAP_FAILED) { tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+        if (tmp == MAP_FAILED) { rollback_sec_base(); tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
         bool ok = fill_image(tmp);
         if (ok) memcpy(base, tmp + off, view_sz);
         munmap(tmp, img_size);
-        if (!ok) { tt_vm_unmap(base, view_sz); return NULL; }
+        if (!ok) { rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
     }
+    if (reloc_failed) rollback_sec_base();
     /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows.
      * Tag SEC_IMAGE view regions with flags=8 atomically on registration so tt_memory_claim_view never claims them
      * (only image_view_take owns SEC_IMAGE unmapping). */
