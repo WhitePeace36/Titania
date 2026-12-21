@@ -785,17 +785,15 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         if (wl.output_names[i] != name) continue;
         tt_monitor *m = wl.monitors[i];
         if (wl.xdg_outputs[i]) { zxdg_output_v1_destroy(wl.xdg_outputs[i]); wl.xdg_outputs[i] = NULL; }
-        if (m && m->output) {
-            struct wl_output *o = (struct wl_output *)m->output;
-            tt_vblank_remove(o);
-            if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
-            else wl_output_destroy(o);
-            m->output = NULL;
-        }
+        struct wl_output *o = NULL;
         bool was_primary = m && m->primary;
         if (m && m->name[0] && !strcmp(m->name, wl.order_first)) wl.order_first[0] = 0;
         {
             tt::ScopedLock lk(mon_lock);
+            if (m && m->output) {
+                o = (struct wl_output *)m->output;
+                __atomic_store_n(&m->output, (void *)NULL, __ATOMIC_RELEASE);
+            }
             for (int k = i; k + 1 < wl.nmonitors; k++) {
                 wl.monitors[k] = wl.monitors[k + 1];
                 wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
@@ -806,6 +804,11 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
             wl.xdg_outputs[wl.nmonitors] = NULL;
             wl.output_names[wl.nmonitors] = 0;
             if (was_primary && wl.nmonitors > 0) wl.monitors[0]->primary = true;
+        }
+        if (o) {
+            tt_vblank_remove(o);
+            if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
+            else wl_output_destroy(o);
         }
         if (was_primary && wl.nmonitors > 0) apply_primary();
         removed = true;

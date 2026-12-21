@@ -331,6 +331,21 @@ static void test_vk_acquire_safety(void)
     LOAD(NULL, vkCreateInstance);
     if (!vkCreateInstance) { printf("vk acquire test: skipped (no vkCreateInstance)\n"); return; }
 
+    /* vkCreateInstance TOCTOU / bounds validation sanity */
+    {
+        const char *bad_layer = "VK_LAYER_NONEXISTENT_1438";
+        VkInstanceCreateInfo lci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, NULL, 1, &bad_layer, 0, NULL };
+        VkInstance tmp_inst = VK_NULL_HANDLE;
+        VkResult lr = vkCreateInstance(&lci, NULL, &tmp_inst);
+        CHECK(lr == VK_ERROR_LAYER_NOT_PRESENT && tmp_inst == VK_NULL_HANDLE,
+              "vkCreateInstance explicit layer expected VK_ERROR_LAYER_NOT_PRESENT, got %d", lr);
+
+        VkInstanceCreateInfo bci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, NULL, 0, NULL, (1u << 20) + 1u, NULL };
+        VkResult br = vkCreateInstance(&bci, NULL, &tmp_inst);
+        CHECK(br == VK_ERROR_OUT_OF_HOST_MEMORY && tmp_inst == VK_NULL_HANDLE,
+              "vkCreateInstance huge enabledExtensionCount expected VK_ERROR_OUT_OF_HOST_MEMORY, got %d", br);
+    }
+
     const char *exts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "hunt6", 1, "t", 1, VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, exts };
@@ -497,6 +512,125 @@ static void test_vk_acquire_safety(void)
     vkDestroyInstance(inst, NULL);
 }
 
+/* ---- 6. Concurrent vblank query/wait (DwmFlush / D3DKMTWaitForVerticalBlankEvent) & DPI-aware sizing ---- */
+typedef struct {
+    UINT hAdapter;
+    UINT hDevice;
+    UINT VidPnSourceId;
+} D3DKMT_WAITFORVERTICALBLANKEVENT_T;
+
+typedef struct {
+    UINT hAdapter;
+    UINT VidPnSourceId;
+    BOOL InVerticalBlank;
+    UINT ScanLine;
+} D3DKMT_GETSCANLINE_T;
+
+typedef struct {
+    LUID AdapterLuid;
+    UINT hAdapter;
+} D3DKMT_OPENADAPTERFROMLUID_T;
+
+typedef struct {
+    UINT hAdapter;
+} D3DKMT_CLOSEADAPTER_T;
+
+static DWORD WINAPI vblank_worker(void *arg)
+{
+    HRESULT (WINAPI *pDwmFlush)(void) = (HRESULT (WINAPI *)(void))arg;
+    for (int i = 0; i < 4; i++) {
+        HRESULT hr = pDwmFlush();
+        CHECK(SUCCEEDED(hr), "DwmFlush iter %d failed: 0x%08lx", i, (unsigned long)hr);
+    }
+    return 0;
+}
+
+static void test_vblank_and_dpi(void)
+{
+    /* Concurrent DwmFlush + D3DKMTWaitForVerticalBlankEvent / GetScanLine: no SIGFPE or hang */
+    HMODULE dwm = LoadLibraryA("dwmapi.dll");
+    if (dwm) {
+        HRESULT (WINAPI *pDwmFlush)(void) = (HRESULT (WINAPI *)(void))GetProcAddress(dwm, "DwmFlush");
+        CHECK(pDwmFlush != NULL, "GetProcAddress(dwmapi, DwmFlush) failed");
+        if (pDwmFlush) {
+            HANDLE th[2];
+            for (int i = 0; i < 2; i++) {
+                th[i] = CreateThread(NULL, 0, vblank_worker, (void *)pDwmFlush, 0, NULL);
+                CHECK(th[i] != NULL, "CreateThread vblank %d failed", i);
+            }
+            DWORD w = WaitForMultipleObjects(2, th, TRUE, 5000);
+            CHECK(w == WAIT_OBJECT_0, "vblank DwmFlush threads hung/failed: %lu", (unsigned long)w);
+            for (int i = 0; i < 2; i++) CloseHandle(th[i]);
+        }
+    }
+
+    HMODULE gdi = LoadLibraryA("gdi32.dll");
+    if (gdi) {
+        LONG (WINAPI *pOpen)(D3DKMT_OPENADAPTERFROMLUID_T *) =
+            (LONG (WINAPI *)(D3DKMT_OPENADAPTERFROMLUID_T *))GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
+        LONG (WINAPI *pClose)(const D3DKMT_CLOSEADAPTER_T *) =
+            (LONG (WINAPI *)(const D3DKMT_CLOSEADAPTER_T *))GetProcAddress(gdi, "D3DKMTCloseAdapter");
+        LONG (WINAPI *pWait)(const D3DKMT_WAITFORVERTICALBLANKEVENT_T *) =
+            (LONG (WINAPI *)(const D3DKMT_WAITFORVERTICALBLANKEVENT_T *))GetProcAddress(gdi, "D3DKMTWaitForVerticalBlankEvent");
+        LONG (WINAPI *pScan)(D3DKMT_GETSCANLINE_T *) =
+            (LONG (WINAPI *)(D3DKMT_GETSCANLINE_T *))GetProcAddress(gdi, "D3DKMTGetScanLine");
+        if (pOpen && pClose && pWait && pScan) {
+            D3DKMT_OPENADAPTERFROMLUID_T oa;
+            memset(&oa, 0, sizeof oa);
+            oa.AdapterLuid.LowPart = 1;
+            if (pOpen(&oa) == 0 && oa.hAdapter) {
+                D3DKMT_GETSCANLINE_T sl = { oa.hAdapter, 0, FALSE, 0 };
+                CHECK(pScan(&sl) == 0, "D3DKMTGetScanLine failed");
+                D3DKMT_WAITFORVERTICALBLANKEVENT_T we = { oa.hAdapter, 0, 0 };
+                ULONGLONG t0 = GetTickCount64();
+                CHECK(pWait(&we) == 0, "D3DKMTWaitForVerticalBlankEvent failed");
+                CHECK(GetTickCount64() - t0 < 2000, "D3DKMTWaitForVerticalBlankEvent hung");
+                D3DKMT_CLOSEADAPTER_T ca = { oa.hAdapter };
+                pClose(&ca);
+            }
+        }
+    }
+
+    /* DPI-aware floating window creation & resize keeps exact requested client size */
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32) {
+        BOOL (WINAPI *pSetDpiCtx)(HANDLE) =
+            (BOOL (WINAPI *)(HANDLE))GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (pSetDpiCtx) {
+            /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
+            pSetDpiCtx((HANDLE)(intptr_t)-4);
+        }
+    }
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = vk_wproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"hunt6_dpi_1438";
+    RegisterClassW(&wc);
+
+    RECT r = { 0, 0, 320, 240 };
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND h = CreateWindowW(L"hunt6_dpi_1438", L"dpi", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                           50, 50, r.right - r.left, r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(h != NULL, "DPI-aware CreateWindowW failed");
+    if (h) {
+        RECT cr = { 0 };
+        CHECK(GetClientRect(h, &cr), "GetClientRect failed");
+        CHECK(cr.right - cr.left == 320 && cr.bottom - cr.top == 240,
+              "DPI-aware initial client rect expected 320x240, got %ldx%ld",
+              (long)(cr.right - cr.left), (long)(cr.bottom - cr.top));
+
+        RECT r2 = { 0, 0, 480, 300 };
+        AdjustWindowRect(&r2, WS_OVERLAPPEDWINDOW, FALSE);
+        CHECK(SetWindowPos(h, NULL, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER),
+              "SetWindowPos resize failed");
+        CHECK(GetClientRect(h, &cr), "GetClientRect after resize failed");
+        CHECK(cr.right - cr.left == 480 && cr.bottom - cr.top == 300,
+              "DPI-aware resized client rect expected 480x300, got %ldx%ld",
+              (long)(cr.right - cr.left), (long)(cr.bottom - cr.top));
+        DestroyWindow(h);
+    }
+}
+
 int main(void)
 {
     InitializeCriticalSection(&g_log_cs);
@@ -505,6 +639,7 @@ int main(void)
     test_tz_env_mt();
     test_locale_getters_xmm();
     test_vk_acquire_safety();
+    test_vblank_and_dpi();
     DeleteCriticalSection(&g_log_cs);
 
     if (g_fails) {

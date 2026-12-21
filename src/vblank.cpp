@@ -171,7 +171,7 @@ void tt_vblank_remove(void *output)
         s->anchor_ns = 0; s->anchor_count = s->floor_count = s->anchor_msc = 0;
         s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
         s->period_ns = mhz_period(60000);
-        s->mode_mhz = 0;
+        s->mode_mhz = 60000;
         __atomic_store_n(&s->used, false, __ATOMIC_RELEASE);
         write_end(s);
         removed = true;
@@ -269,7 +269,7 @@ void tt_vblank_query(int mon, int64_t now_ns, tt_vblank_info *out)
     int mhz = sane_mhz(m->refresh_mhz);
     /* the count comes from the slot alone (its period, its base), never from the monitor's mode */
     snapshot s = {};
-    if (slot *sl = slot_for(m->output, mhz)) read_slot(sl, &s);
+    if (slot *sl = slot_for(__atomic_load_n(&m->output, __ATOMIC_ACQUIRE), mhz)) read_slot(sl, &s);
     else { s.period_ns = mhz_period(mhz); s.mode_mhz = mhz; }   /* no slot left: the mode's grid at phase zero */
     int64_t p = s.period_ns;
     int64_t k = floor_div(now_ns - s.anchor_ns, p);
@@ -308,11 +308,13 @@ void tt_vblank_wait(int mon, int64_t after_ns)
     int slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
     if (slack > 1000) prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
     tt_vblank_info v;
+    void *orig_out = __atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE);
     tt_vblank_query(mon, after_ns, &v);
     const uint64_t count0 = v.count;
     __atomic_add_fetch(&vblank_waiters, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t w = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE) != orig_out) break;
         int64_t now = mono_ns();
         tt_vblank_query(mon, now, &v);
         if (v.count > count0) break;

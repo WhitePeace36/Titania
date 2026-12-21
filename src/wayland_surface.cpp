@@ -1781,7 +1781,7 @@ double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
     }
     if (!m && wl.nmonitors > 0) m = wl.monitors[0];
     if (m && m->scale > 1.0) mon_scale = m->scale;
-    return ww->scale > 1.0 ? ww->scale : mon_scale;
+    return ww->scale > 0.0 ? (ww->scale > 1.0 ? ww->scale : 1.0) : mon_scale;
 }
 
 bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface && ww->shown; }
@@ -1975,7 +1975,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     if (!ww) return NULL;   /* out of memory: the window has no surface, as without a compositor */
     ww->win = w;
     ww->cached_title = tt_user32_dup_title_utf8(w);
-    ww->scale = 1.0;
+    ww->scale = 0.0;   /* 0: no fractional scale received yet (dpi_scale_locked falls back to monitor scale) */
     ww->gdi_last = -1;
     ww->c_alpha = 255; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
     for (int i = 0; i < 3; i++) ww->gdi[i].owner = ww;

@@ -1345,21 +1345,24 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     (void)a;
     if (!ci || !out) return VK_ERROR_INITIALIZATION_FAILED;
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
-    if (ci->enabledLayerCount) {
-        TT_TRACE("vkCreateInstance: explicit layers not supported (%u requested) -> VK_ERROR_LAYER_NOT_PRESENT\n", ci->enabledLayerCount);
+    VkInstanceCreateInfo c = *ci;
+    if (c.enabledLayerCount) {
+        TT_TRACE("vkCreateInstance: explicit layers not supported (%u requested) -> VK_ERROR_LAYER_NOT_PRESENT\n", c.enabledLayerCount);
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
-    if (ci->enabledExtensionCount > (1u << 20)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint32_t in_ext_count = c.enabledExtensionCount;
+    const char *const *in_exts = c.ppEnabledExtensionNames;
+    const void *orig_pnext = c.pNext;
+    if (in_ext_count > (1u << 20)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     bool wayland = tt_wl_available();
-    VkInstanceCreateInfo c = *ci;
     c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
-    const char **exts = ((const char**)calloc((size_t)ci->enabledExtensionCount + 2, sizeof(char *)));
+    const char **exts = ((const char**)calloc((size_t)in_ext_count + 2, sizeof(char *)));
     if (!exts) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t n = 0;
     bool need_surface = false;
-    if (ci->ppEnabledExtensionNames) {
-        for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
-            const char *e = ci->ppEnabledExtensionNames[i];
+    if (in_exts) {
+        for (uint32_t i = 0; i < in_ext_count; i++) {
+            const char *e = in_exts[i];
             if (!e) continue;
             if (hidden_ext(e)) { free(exts); return VK_ERROR_EXTENSION_NOT_PRESENT; }
             if (!strcmp(e, "VK_KHR_win32_surface")) { exts[n++] = wayland ? "VK_KHR_wayland_surface" : "VK_EXT_headless_surface"; need_surface = true; }
@@ -1383,7 +1386,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
      * any tail after the last debug struct is linked directly. Because the host loader may also invoke
      * create-time debug callbacks during vkDestroyInstance, keep wraps until vkDestroyInstance on success. */
     int last_dbg = -1, node_idx = 0;
-    for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && node_idx < 1024; s = s->pNext, node_idx++) {
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)orig_pnext; s && node_idx < 1024; s = s->pNext, node_idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT ||
             s->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT)
             last_dbg = node_idx;
@@ -1397,7 +1400,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
         const void **tail = &c.pNext;
         const void *after_last = NULL;
         int idx = 0;
-        for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && idx <= last_dbg; s = s->pNext, idx++) {
+        for (const VkBaseInStructure *s = (const VkBaseInStructure *)orig_pnext; s && idx <= last_dbg; s = s->pNext, idx++) {
             if (idx == last_dbg) after_last = s->pNext;
             if (s->sType == VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT) {
                 dbg_utils_copies.push_back(*(const VkDebugUtilsMessengerCreateInfoEXT *)s);
@@ -1450,7 +1453,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     } else {
         for (cb_wrap *w : ci_wraps) free(w);
     }
-    if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateInstance", r, wayland ? "wayland" : "headless", ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
+    if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateInstance", r, wayland ? "wayland" : "headless", in_exts, in_ext_count);
     return r;
 }
 static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a)

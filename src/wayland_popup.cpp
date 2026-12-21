@@ -357,7 +357,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); if (ngrab == 0) clear_grab_focus_loss_locked(); ksi_focus_lost(ww); }
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
-    ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
+    ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL; ww->scale = 0.0;
     ww->surf_role = 0;
     ww->geom_w = ww->geom_h = 0;
     ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
