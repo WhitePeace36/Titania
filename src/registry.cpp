@@ -5268,7 +5268,7 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     /* the current file becomes oldfile; newfile is what the key holds when it is loaded next */
     std::string mfile = m->file;
     save_mounts();
-    if (mount_io_has_inflight(mfile)) {
+    while (mount_io_has_inflight(mfile)) {
         tt_nosuspend_enter();
         reg_unlock();
         wait_mount_io_idle(mfile);

@@ -4628,6 +4628,7 @@ static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *s
     std::vector<std::pair<std::string, std::string>> to_copy;
     std::vector<PendingDbSave> saves;
     std::vector<std::shared_ptr<DbIoState>> waits;
+    LONG qerr = JET_errSuccess;
     {
         tt::ScopedLock lk(g_ese_lock);
         EseInstance *inst = resolve_inst_or_default(inst_h, allow_default);
@@ -4635,12 +4636,14 @@ static LONG jet_backup_impl(ULONG_PTR inst_h, bool allow_default, const WCHAR *s
         if (inst->backup_active) return JET_errBackupInProgress;
         for (auto &kv : inst->databases) {
             LONG se = collect_db_barrier(kv.second, saves, waits);
-            if (se < 0) return se;
+            if (se < 0) { qerr = se; break; }
             if (!kv.second->unix_path.empty())
                 to_copy.emplace_back(kv.second->unix_path, host_basename(kv.second->unix_path));
         }
     }
-    if (LONG se = flush_and_wait_db_barriers(saves, waits); se < 0) return se;
+    LONG ferr = flush_and_wait_db_barriers(saves, waits);
+    if (qerr < 0) return qerr;
+    if (ferr < 0) return ferr;
     struct stat st{};
     if (stat(backup_dir.c_str(), &st) != 0) {
         if (mkdir(backup_dir.c_str(), 0777) != 0 && errno != EEXIST)
