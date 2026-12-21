@@ -7454,4 +7454,5 @@ src/dwrite_fontset.cpp         ^hostile_qi_a_1436\b
 src/dwrite_text.cpp            ^hostile_qi_a_1436\b
 src/d3d10.cpp                  ^hostile_qi_a_1436\b
 src/d3dcompiler_link.cpp       ^hostile_qi_a_1436\b
+src/util/live_com.h            ^hostile_qi_a_1436\b
 tests/test_hostile_qi_a_1436.c ^hostile_qi_a_1436\b

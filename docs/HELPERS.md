@@ -37,6 +37,7 @@ All reusable internal helpers live under `src/util/` (included from `src/*.cpp` 
 | `src/util/unwind_lock.h` | SEH-unwind-safe mutex guard (`always_inline` constructor capturing caller frame for `tt_unwind_entry`) | `tt::UnwindLock` |
 | `src/util/fnv1a.h` | Canonical 32-bit and 64-bit FNV-1a hash constants and inline helpers (plus `TT_FNV1A_64_LEGACY_OFFSET` strictly for persisted prefix/on-disk keys) | `TT_FNV1A_32_OFFSET`, `TT_FNV1A_32_PRIME`, `TT_FNV1A_64_OFFSET`, `TT_FNV1A_64_PRIME`, `TT_FNV1A_64_LEGACY_OFFSET`, `tt_fnv1a_32_update`, `tt_fnv1a_32`, `tt_fnv1a_64_update`, `tt_fnv1a_64`, `tt_fnv1a_64_seed` |
 | `src/util/lru_map.h` | Small bounded O(1) LRU map (`std::unordered_map` + `std::list` with stored iterators) for bounded runtime caches and tracking tables | `tt::LruMap` |
+| `src/util/live_com.h` | Live-instance COM registry and CRTP base (`publish()` after init, `unreg()` before delete, atomic CAS `try_addref()` under lock) preventing hostile-QI / raw-vtable downcasts | `tt::LiveSet`, `tt::LiveCom` |
 
 ## Adding New Helpers
 - Whenever you implement new shareable logic (e.g. UTF-8/UTF-16 conversion, parsing, encoding, bounds-checked readers), put it directly in `src/util/` from the start and reuse/migrate callers across `src/` rather than keeping a local copy in one `.cpp` file.

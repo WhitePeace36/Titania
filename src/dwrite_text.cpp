@@ -216,7 +216,7 @@ void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, std::vector<U
 
 /* ================================================================== number substitution */
 
-struct NumberSubst final : DWriteLiveCom<NumberSubst, IDWriteNumberSubstitution> {
+struct NumberSubst final : tt::LiveCom<NumberSubst, IDWriteNumberSubstitution> {
     int method = 0; std::string locale; BOOL ignore = FALSE;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteNumberSubstitution }); }
     /* the locale's native zero for this method (0: none) and whether it applies only in runs of its script */
@@ -928,6 +928,7 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
     std::string tag = locale ? utf8(locale) : std::string();
     auto *s = new NumberSubst();
     s->method = method; s->locale = tag; s->ignore = ignore;
+    s->publish();
     *out = static_cast<IDWriteNumberSubstitution *>(s);
     return S_OK;
 }

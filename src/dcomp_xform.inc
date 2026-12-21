@@ -28,7 +28,9 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
 HRESULT core_animation(Core *c, void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = static_cast<IDCompAnimation *>(new Animation(c));
+    auto *a = new Animation(c);
+    a->publish();
+    *out = static_cast<IDCompAnimation *>(a);
     return S_OK;
 }
 /* the curve of an animation object the program hands in (snapshot under lock); NULL: not ours or empty */
@@ -108,10 +110,8 @@ Xform *as_xform_ref(tt::IUnknown *o, Core *c)
 template <class I> struct XObj : Obj<I, DCompKind::None>, Xform {
     const GUID *iid;
     XObj(Core *c, XKind k, const GUID *g, bool d = false)
-        : Obj<I, DCompKind::None>(c), Xform(static_cast<I *>(this), c, k, d), iid(g)
-    {
-        dcomp_live_reg(static_cast<I *>(this), static_cast<Xform *>(this), &this->refs, DCompKind::Xform);
-    }
+        : Obj<I, DCompKind::None>(c), Xform(static_cast<I *>(this), c, k, d), iid(g) {}
+    void publish() { dcomp_live_reg(static_cast<I *>(this), static_cast<Xform *>(this), &this->refs, DCompKind::Xform); }
     virtual ~XObj() {}
     void destroy() override { for (Xform *x : members) x->self->Release(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
@@ -201,7 +201,9 @@ struct EffectGroup final : Obj<IDCompEffectGroup, DCompKind::EffectGroup> {
 HRESULT core_effect_group(Core *c, void **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = static_cast<IDCompEffectGroup *>(new EffectGroup(c));
+    auto *eg = new EffectGroup(c);
+    eg->publish();
+    *out = static_cast<IDCompEffectGroup *>(eg);
     return S_OK;
 }
 /* the effect group the program hands in, with an owned COM ref; NULL: not one of this device */
@@ -212,16 +214,22 @@ EffectGroup *as_effect_group_ref(tt::IUnknown *o, Core *c)
     return g;
 }
 
+template <class T> IDCompTransform *make_xform(Core *c)
+{
+    T *o = new T(c);
+    o->publish();
+    return o;
+}
 HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
 {
     if (!out) return E_INVALIDARG;
     IDCompTransform *x = NULL;
     switch (kind) {
-    case X_TRANSLATE: if (d3) x = new Translate3(c); else x = new Translate2(c); break;
-    case X_SCALE: if (d3) x = new Scale3(c); else x = new Scale2(c); break;
-    case X_ROTATE: if (d3) x = new Rotate3(c); else x = new Rotate2(c); break;
-    case X_SKEW: x = new Skew2(c); break;
-    case X_MATRIX: if (d3) x = new Matrix3(c); else x = new Matrix2(c); break;
+    case X_TRANSLATE: x = d3 ? make_xform<Translate3>(c) : make_xform<Translate2>(c); break;
+    case X_SCALE:     x = d3 ? make_xform<Scale3>(c)     : make_xform<Scale2>(c);     break;
+    case X_ROTATE:    x = d3 ? make_xform<Rotate3>(c)    : make_xform<Rotate2>(c);    break;
+    case X_SKEW:      x = make_xform<Skew2>(c); break;
+    case X_MATRIX:    x = d3 ? make_xform<Matrix3>(c)    : make_xform<Matrix2>(c);    break;
     case X_GROUP: break;   /* core_xform_group */
     }
     *out = x;
@@ -249,6 +257,7 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out
     }
     Group *g = new Group(c, d3);
     g->members = std::move(m); g->depth = depth;
+    g->publish();
     *out = static_cast<IDCompTransform *>(g);
     return S_OK;
 }

@@ -54,10 +54,8 @@ bool filter_reaches_locked(const FilterBase *from, const FilterBase *target)
 template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
     const GUID *iid;
     FilterObj(Core *c, FilterKind k, const GUID *g, UINT max_in)
-        : Obj<I, DCompKind::None>(c), FilterBase(static_cast<I *>(this), c, k, max_in), iid(g)
-    {
-        dcomp_live_reg(static_cast<I *>(this), static_cast<FilterBase *>(this), &this->refs, DCompKind::FilterEffect);
-    }
+        : Obj<I, DCompKind::None>(c), FilterBase(static_cast<I *>(this), c, k, max_in), iid(g) {}
+    void publish() { dcomp_live_reg(static_cast<I *>(this), static_cast<FilterBase *>(this), &this->refs, DCompKind::FilterEffect); }
     virtual ~FilterObj() {}
     void destroy() override { release_inputs(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
@@ -382,25 +380,32 @@ struct AffineTransform2DEffect final : FilterObj<IDCompAffineTransform2DEffect> 
     HRESULT WINAPI SetSharpness(float v) override { return set_unit(sharpness, v); }
 };
 
+template <class T> IDCompFilterEffect *make_filter(Core *c)
+{
+    T *o = new (std::nothrow) T(c);
+    if (o) o->publish();
+    return o;
+}
+
 HRESULT core_filter_effect(Core *c, FilterKind kind, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
     IDCompFilterEffect *fx = NULL;
     switch (kind) {
-    case F_GAUSSIAN_BLUR:       fx = new (std::nothrow) GaussianBlurEffect(c); break;
-    case F_BRIGHTNESS:          fx = new (std::nothrow) BrightnessEffect(c); break;
-    case F_COLOR_MATRIX:        fx = new (std::nothrow) ColorMatrixEffect(c); break;
-    case F_SHADOW:              fx = new (std::nothrow) ShadowEffect(c); break;
-    case F_HUE_ROTATION:        fx = new (std::nothrow) HueRotationEffect(c); break;
-    case F_SATURATION:          fx = new (std::nothrow) SaturationEffect(c); break;
-    case F_TURBULENCE:          fx = new (std::nothrow) TurbulenceEffect(c); break;
-    case F_LINEAR_TRANSFER:     fx = new (std::nothrow) LinearTransferEffect(c); break;
-    case F_TABLE_TRANSFER:      fx = new (std::nothrow) TableTransferEffect(c); break;
-    case F_COMPOSITE:           fx = new (std::nothrow) CompositeEffect(c); break;
-    case F_BLEND:               fx = new (std::nothrow) BlendEffect(c); break;
-    case F_ARITHMETIC_COMPOSITE:fx = new (std::nothrow) ArithmeticCompositeEffect(c); break;
-    case F_AFFINE_TRANSFORM_2D: fx = new (std::nothrow) AffineTransform2DEffect(c); break;
+    case F_GAUSSIAN_BLUR:       fx = make_filter<GaussianBlurEffect>(c); break;
+    case F_BRIGHTNESS:          fx = make_filter<BrightnessEffect>(c); break;
+    case F_COLOR_MATRIX:        fx = make_filter<ColorMatrixEffect>(c); break;
+    case F_SHADOW:              fx = make_filter<ShadowEffect>(c); break;
+    case F_HUE_ROTATION:        fx = make_filter<HueRotationEffect>(c); break;
+    case F_SATURATION:          fx = make_filter<SaturationEffect>(c); break;
+    case F_TURBULENCE:          fx = make_filter<TurbulenceEffect>(c); break;
+    case F_LINEAR_TRANSFER:     fx = make_filter<LinearTransferEffect>(c); break;
+    case F_TABLE_TRANSFER:      fx = make_filter<TableTransferEffect>(c); break;
+    case F_COMPOSITE:           fx = make_filter<CompositeEffect>(c); break;
+    case F_BLEND:               fx = make_filter<BlendEffect>(c); break;
+    case F_ARITHMETIC_COMPOSITE:fx = make_filter<ArithmeticCompositeEffect>(c); break;
+    case F_AFFINE_TRANSFORM_2D: fx = make_filter<AffineTransform2DEffect>(c); break;
     }
     if (!fx) return E_OUTOFMEMORY;
     *out = fx;

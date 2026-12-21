@@ -735,7 +735,7 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     return d;
 }
 
-struct FontFile final : DWriteLiveCom<FontFile, IDWriteFontFile> {
+struct FontFile final : tt::LiveCom<FontFile, IDWriteFontFile> {
     std::vector<uint8_t> key;
     tt::ComPtr<IDWriteFontFileLoader> loader;   /* null: the local loader */
     std::string unix_path;                       /* local files */
@@ -815,6 +815,7 @@ IDWriteFontFile *local_file(const std::string &unix_path)
     int64_t t = file_time(st);
     memcpy(f->key.data(), &t, 8);
     memcpy(f->key.data() + 8, wp.c_str(), (wp.size() + 1) * 2);
+    f->publish();
     return f;
 }
 
@@ -869,9 +870,9 @@ VMetrics vertical_metrics(FT_Face f, const DWRITE_FONT_METRICS_ &fm)
 
 /* ---- font faces ---- */
 struct FontFace;
-DWriteLiveSet<FontFace, IDWriteFontFace> &font_face_live()
+tt::LiveSet<FontFace, IDWriteFontFace> &font_face_live()
 {
-    static auto *s = new DWriteLiveSet<FontFace, IDWriteFontFace>();
+    static auto *s = new tt::LiveSet<FontFace, IDWriteFontFace>();
     return *s;
 }
 pthread_rwlock_t font_face_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
@@ -925,7 +926,6 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     FontFace()
     {
         face_ref_.p = this;
-        font_face_live().add(this);
     }
     ~FontFace()
     {
@@ -1691,14 +1691,17 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
                 existing = it->second;
             } else {
                 f->cached = true;
+                font_face_live().add(f);
                 m[std::move(fkey)] = f;
             }
         }
         if (existing) {
-            delete f;
+            f->Release();
             *out = existing;
             return S_OK;
         }
+    } else {
+        font_face_live().add(f);
     }
     *out = f;
     return S_OK;
@@ -1716,10 +1719,10 @@ struct Collection;
 struct Factory;
 void factory_detach_sys_coll(Factory *f, Collection *c);
 void factory_release(Factory *f);
-struct Font final : DWriteLiveCom<Font, IDWriteFont3> {
+struct Font final : tt::LiveCom<Font, IDWriteFont3> {
     tt::ComPtr<IDWriteFontCollection> coll;
     tt::ComPtr<IDWriteFontFamily> fam;
-    const CollectionData *data; int fi; int sims;
+    const CollectionData *data = nullptr; int fi = 0; int sims = 0;
     std::shared_ptr<FaceData> held;   /* a custom-loaded file's face, from its first use (custom_face_lock) */
     const FontEntry &e() const { return data->fonts[fi]; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFont, &IID_IDWriteFont1, &IID_IDWriteFont2 }); }
@@ -1906,6 +1909,7 @@ Font *new_font_obj(IDWriteFontCollection *c, const CollectionData *d, int fi, in
     if (fam) { fam->AddRef(); f->fam = tt::ComPtr<IDWriteFontFamily>(fam); }
     else { c->AddRef(); f->coll = tt::ComPtr<IDWriteFontCollection>(c); }
     f->data = d; f->fi = fi; f->sims = sims;
+    f->publish();
     return f;
 }
 IDWriteFont *new_font(IDWriteFontCollection *c, const CollectionData *d, int fi, int sims, IDWriteFontFamily *fam = nullptr) { return new_font_obj(c, d, fi, sims, fam); }
@@ -2875,6 +2879,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                         memcpy(ff->key.data(), &id, sizeof id);
                         ff->loader = tt::ComPtr<IDWriteFontFileLoader>(&gdi_mem_loader);
                         ff->mem_pin = std::move(data);
+                        ff->publish();
                         HRESULT hr = make_face(ff, std::string(), 0, 0, face, std::move(fd));
                         ff->Release();
                         return hr;
@@ -3117,6 +3122,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         ff->key.resize(8 + (norm.size() + 1) * 2);
         memcpy(ff->key.data(), t, 8);
         memcpy(ff->key.data() + 8, norm.c_str(), (norm.size() + 1) * 2);
+        ff->publish();
         *f = ff;
         return S_OK;
     }
@@ -3138,6 +3144,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!file) return E_OUTOFMEMORY;
         file->key.assign((const uint8_t *)key, (const uint8_t *)key + size);
         l->AddRef(); file->loader = tt::ComPtr<IDWriteFontFileLoader>(l);
+        file->publish();
         *f = file;
         return S_OK;
     }
@@ -3643,6 +3650,7 @@ IDWriteFontFile *dwrite_clone_font_file(IDWriteFontFile *src, const std::string 
         if (ff->loader) { ff->loader->AddRef(); nf->loader = tt::ComPtr<IDWriteFontFileLoader>(ff->loader.get()); }
         nf->unix_path = ff->unix_path;
         nf->mem_pin = ff->mem_pin;
+        nf->publish();
         return nf;
     }
     const void *k = NULL; UINT32 ks = 0;
@@ -3650,6 +3658,7 @@ IDWriteFontFile *dwrite_clone_font_file(IDWriteFontFile *src, const std::string 
     IDWriteFontFileLoader *ldr = NULL;
     if (!FAILED(src->GetLoader(&ldr)) && ldr) nf->loader = tt::ComPtr<IDWriteFontFileLoader>(ldr);
     nf->unix_path = unix_path;
+    nf->publish();
     return nf;
 }
 std::string dwrite_font_file_unix_path(IDWriteFontFile *file)

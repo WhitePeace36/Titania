@@ -8,6 +8,7 @@
  */
 #include "d3dcompiler_int.h"
 #include "util/endian.h"
+#include "util/live_com.h"
 #include "com.h"
 #include <algorithm>
 #include <cctype>
@@ -223,72 +224,6 @@ TT_GUID(IID_ID3D11Module_, 0xcac701ee, 0x80fc, 0x4122, 0x82, 0x42, 0x10, 0xb3, 0
 TT_GUID(IID_ID3D11Linker_, 0x59a6cd0e, 0xe10d, 0x4c1f, 0x88, 0xc0, 0x63, 0xab, 0xa1, 0xda, 0xf3, 0x0e);
 TT_GUID(IID_ID3D11LinkingNode_, 0xd80dd70c, 0x8d2f, 0x4751, 0x94, 0xa1, 0x03, 0xc7, 0x9b, 0x35, 0x56, 0xdb);
 TT_GUID(IID_ID3D11FunctionLinkingGraph_, 0x54133220, 0x1ce8, 0x43d3, 0x82, 0x36, 0x98, 0x55, 0xc5, 0xce, 0xec, 0xff);
-
-/* Live-instance registry for d3dcompiler COM classes (no guest QI downcast). */
-template <class Derived, class I> class LiveCom : public I {
-    LONG refs_ = 1;
-    struct LiveMap {
-        pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-        std::unordered_map<const void *, Derived *> map;
-    };
-    static LiveMap &live_map() { static auto *m = new LiveMap(); return *m; }
-    void unreg()
-    {
-        tt::ScopedLock l(live_map().lock);
-        auto &m = live_map().map;
-        auto it = m.find(static_cast<const void *>(static_cast<I *>(this)));
-        if (it != m.end() && it->second == static_cast<Derived *>(this)) m.erase(it);
-    }
-public:
-    LiveCom()
-    {
-        tt::ScopedLock l(live_map().lock);
-        live_map().map[static_cast<const void *>(static_cast<I *>(this))] = static_cast<Derived *>(this);
-    }
-    ~LiveCom() { unreg(); }
-    bool try_addref()
-    {
-        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-    static tt::ComPtr<Derived> acquire(const void *p)
-    {
-        if (!p) return {};
-        tt::ScopedLock l(live_map().lock);
-        auto &m = live_map().map;
-        auto it = m.find(p);
-        if (it == m.end() || !it->second->try_addref()) return {};
-        return tt::ComPtr<Derived>(it->second);
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unreg();
-            delete static_cast<Derived *>(this);
-        }
-        return (ULONG)r;
-    }
-protected:
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
-        if (!match) return E_NOINTERFACE;
-        AddRef();
-        *out = static_cast<I *>(this);
-        return S_OK;
-    }
-};
 
 inline uint32_t rd32(const unsigned char *p) { return tt_rd32_le(p); }
 inline void wr32(unsigned char *p, uint32_t v) { tt_wr32_le(p, v); }
@@ -2057,7 +1992,7 @@ struct ModuleData {
     std::vector<parsed_func> lib_funcs;
 };
 
-struct ModuleInstance final : LiveCom<ModuleInstance, ID3D11ModuleInstance_> {
+struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_> {
     std::shared_ptr<ModuleData> mod; /* null if created by FunctionLinkingGraph */
     std::string ns;
     /* FLG-originated module instance */
@@ -2179,7 +2114,7 @@ struct ModuleInstance final : LiveCom<ModuleInstance, ID3D11ModuleInstance_> {
     { return bind_range_by_name(srv_as_uav_map, 1, 128, 64, name, dst_slot, count); }
 };
 
-struct Module final : LiveCom<Module, ID3D11Module_> {
+struct Module final : tt::LiveCom<Module, ID3D11Module_> {
     std::shared_ptr<ModuleData> data;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2193,6 +2128,7 @@ struct Module final : LiveCom<Module, ID3D11Module_> {
         if (!inst) return E_OUTOFMEMORY;
         inst->mod = data;
         if (ns) inst->ns = ns;
+        inst->publish();
         *out = static_cast<ID3D11ModuleInstance_ *>(inst);
         return S_OK;
     }
@@ -2697,7 +2633,7 @@ struct FlgNodeData {
     ~FlgNodeData() { if (module) module->Release(); }
 };
 
-struct LinkingNode final : LiveCom<LinkingNode, ID3D11LinkingNode_> {
+struct LinkingNode final : tt::LiveCom<LinkingNode, ID3D11LinkingNode_> {
     std::shared_ptr<FlgNodeData> data;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2829,6 +2765,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         node->data = nd;
         if (kind == FlgNodeKind::Input) input_node = nd;
         else output_node = nd;
+        node->publish();
         *out_node = static_cast<ID3D11LinkingNode_ *>(node);
         last_error.clear();
         return S_OK;
@@ -2895,6 +2832,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!node) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         node->data = nd;
         call_nodes.push_back(nd);
+        node->publish();
         *out_node = static_cast<ID3D11LinkingNode_ *>(node);
         last_error.clear();
         return S_OK;
@@ -3123,6 +3061,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             if (to_lower_ascii(p.semantic) == "sv_position") { mi->flg_pos_field = p.name; break; }
         }
         mi->flg_hlsl_body = std::move(hlsl);
+        mi->publish();
         *instance = static_cast<ID3D11ModuleInstance_ *>(mi);
         last_error.clear();
         return S_OK;
@@ -3188,6 +3127,7 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     auto *m = new (std::nothrow) Module();
     if (!m) return E_OUTOFMEMORY;
     m->data = std::move(md);
+    m->publish();
     *module = static_cast<ID3D11Module_ *>(m);
     return S_OK;
 }

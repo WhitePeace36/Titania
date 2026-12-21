@@ -1250,6 +1250,12 @@ struct EffectImpl final : ID3D10Effect_ {
     std::vector<std::vector<FxDynAssign>> sampler_dyn;
     std::vector<void *> d3d_sampler_states;
 
+    void reg_pool()
+    {
+        if (!is_pool) return;
+        tt::ScopedLock l(live_effect_pools().lock);
+        live_effect_pools().map[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
+    }
     void unreg_pool()
     {
         if (!is_pool) return;
@@ -1281,10 +1287,6 @@ struct EffectImpl final : ID3D10Effect_ {
     explicit EffectImpl(void *d, bool pool) : dev((tt::IUnknown *)d), is_pool(pool), pool_v(this)
     {
         if (dev) dev->AddRef();
-        if (is_pool) {
-            tt::ScopedLock l(live_effect_pools().lock);
-            live_effect_pools().map[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
-        }
     }
     ~EffectImpl()
     {
@@ -3252,6 +3254,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
 
     if (is_pool) {
         for (auto *v : fx->all_vars) if (!v->is_inline) v->flags |= 1u /* D3D10_EFFECT_VARIABLE_POOLED */;
+        fx->reg_pool();
     }
     *out_fx = fx;
     return S_OK;

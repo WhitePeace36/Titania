@@ -10,6 +10,7 @@
 #pragma GCC diagnostic ignored "-Woverloaded-virtual"   /* IDWriteTextLayout's getters overload IDWriteTextFormat's */
 #include "titania.h"
 #include "com.h"
+#include "util/live_com.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <memory>
@@ -1324,73 +1325,3 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
 /* measuring mode: 0 NATURAL, 1 GDI_CLASSIC, 2 GDI_NATURAL (with ppd and transform) */
 HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, int mode, FLOAT ppd, const DWRITE_MATRIX_ *t, void **out);
 HRESULT dwrite_create_ellipsis_sign(void *format, void **out);
-
-/* Live-instance registry for DirectWrite COM classes (no guest QI or vtable probing). */
-template <class T, class I> struct DWriteLiveSet {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_map<const void *, T *> map;
-    void add(T *obj)
-    {
-        tt::ScopedLock l(lock);
-        map[static_cast<const void *>(static_cast<I *>(obj))] = obj;
-    }
-    void remove(T *obj)
-    {
-        tt::ScopedLock l(lock);
-        auto it = map.find(static_cast<const void *>(static_cast<I *>(obj)));
-        if (it != map.end() && it->second == obj) map.erase(it);
-    }
-    tt::ComPtr<T> acquire(const void *p)
-    {
-        if (!p) return {};
-        tt::ScopedLock l(lock);
-        auto it = map.find(p);
-        if (it == map.end() || !it->second->try_addref()) return {};
-        return tt::ComPtr<T>(it->second);
-    }
-};
-
-template <class Derived, class I> class DWriteLiveCom : public I {
-    LONG refs_ = 1;
-public:
-    static DWriteLiveSet<Derived, I> &live()
-    {
-        static auto *s = new DWriteLiveSet<Derived, I>();
-        return *s;
-    }
-    DWriteLiveCom() { live().add(static_cast<Derived *>(this)); }
-    ~DWriteLiveCom() { live().remove(static_cast<Derived *>(this)); }
-    bool try_addref()
-    {
-        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            live().remove(static_cast<Derived *>(this));
-            delete static_cast<Derived *>(this);
-        }
-        return (ULONG)r;
-    }
-protected:
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
-        if (!match) return E_NOINTERFACE;
-        AddRef();
-        *out = static_cast<I *>(this);
-        return S_OK;
-    }
-};

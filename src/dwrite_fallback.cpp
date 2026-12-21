@@ -104,7 +104,7 @@ struct Choice {
     bool operator==(const Choice &) const = default;
 };
 
-struct FontFallback final : DWriteLiveCom<FontFallback, IDWriteFontFallback1> {
+struct FontFallback final : tt::LiveCom<FontFallback, IDWriteFontFallback1> {
     const Mappings maps;   /* never changes: no lock */
     tt::ComPtr<tt::IUnknown> owner_factory;
     explicit FontFallback(Mappings m, tt::IUnknown *owner = nullptr) : maps(std::move(m))
@@ -293,7 +293,8 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (!fallback || !tt_mem_writable(fallback, sizeof *fallback)) return E_INVALIDARG;
         Mappings copy;
         { tt::ScopedLock l(lock); copy = maps; }
-        IDWriteFontFallback *res = new (std::nothrow) FontFallback(std::move(copy), owner_factory.get());
+        auto *res = new (std::nothrow) FontFallback(std::move(copy), owner_factory.get());
+        if (res) res->publish();
         *fallback = res;
         return res ? S_OK : E_OUTOFMEMORY;
     }
@@ -304,7 +305,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 {
     if (!out) return E_INVALIDARG;
-    static tt_dwrite_fallback::FontFallback *system = [] { auto m = std::make_shared<tt_dwrite_fallback::Mapping>(); m->system = true; return new tt_dwrite_fallback::FontFallback({ m }); }();
+    static tt_dwrite_fallback::FontFallback *system = [] { auto m = std::make_shared<tt_dwrite_fallback::Mapping>(); m->system = true; auto *fb = new tt_dwrite_fallback::FontFallback({ m }); fb->publish(); return fb; }();
     system->AddRef();
     *out = system;
     return S_OK;

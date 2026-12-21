@@ -150,7 +150,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
 
 /* ================================================================== IDWriteFontFaceReference */
 
-struct FontFaceReference final : DWriteLiveCom<FontFaceReference, IDWriteFontFaceReference1> {
+struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceReference1> {
     std::atomic<IDWriteFontFile *> file{ nullptr };
     std::string unix_path;
     UINT32 index = 0;
@@ -620,9 +620,9 @@ const std::pair<ws, ws> &pick_preferred_value(const std::vector<std::pair<ws, ws
 }
 
 struct FontSet;
-DWriteLiveSet<FontSet, IDWriteFontSet> &font_set_live()
+tt::LiveSet<FontSet, IDWriteFontSet> &font_set_live()
 {
-    static auto *s = new DWriteLiveSet<FontSet, IDWriteFontSet>();
+    static auto *s = new tt::LiveSet<FontSet, IDWriteFontSet>();
     return *s;
 }
 
@@ -635,10 +635,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     void (*detach_fn)(void *, IDWriteFontSet2 *) = nullptr;
     void *detach_ctx = nullptr;
 
-    FontSet()
-    {
-        font_set_live().add(this);
-    }
+    FontSet() = default;
+    void publish() { font_set_live().add(this); }
     bool try_addref()
     {
         LONG cur = __atomic_load_n(&fs_refs, __ATOMIC_ACQUIRE);
@@ -811,6 +809,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries.reserve(scored.size());
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -836,6 +835,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             }
             if (matched == needed) fs->entries.push_back(e);
         }
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -857,6 +857,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries.reserve(scored.size());
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -927,6 +928,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 }
             }
         }
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -944,6 +946,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries.reserve(num_indices);
         for (UINT32 i = 0; i < num_indices; i++) fs->entries.push_back(entries[indices[i]]);
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -964,6 +967,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             }
             if (ok) fs->entries.push_back(e);
         }
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -986,6 +990,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             }
             if (ok) fs->entries.push_back(e);
         }
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -1180,6 +1185,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries.reserve(scored.size());
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
+        fs->publish();
         *fonts = fs;
         return S_OK;
     }
@@ -1341,6 +1347,7 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             tt::ScopedLock g(lock);
             fs->entries = entries;
         }
+        fs->publish();
         *fontset = fs;
         return S_OK;
     }
@@ -1437,6 +1444,7 @@ void build_system_fontset(void)
     fs->is_system = true;
     fs->entries.reserve(descs.size());
     for (const DWriteFontDesc &d : descs) fs->entries.push_back(entry_from_desc(d));
+    fs->publish();
     system_fontset = fs;
 }
 
@@ -1462,6 +1470,7 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     r->index = index;
     r->sims = sims;
     if (num_axes) r->axis_values.assign(axes, axes + num_axes);
+    r->publish();
     *out = r;
     return S_OK;
 }
@@ -1484,6 +1493,7 @@ HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &de
     if (!fs) return E_OUTOFMEMORY;
     fs->entries.reserve(descs.size());
     for (const DWriteFontDesc &d : descs) fs->entries.push_back(tt_dwrite_fontset::entry_from_desc(d));
+    fs->publish();
     *out = fs;
     return S_OK;
 }
@@ -1515,6 +1525,7 @@ HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnkno
     if (owner) { owner->AddRef(); fs->owner = owner; }
     fs->detach_fn = detach;
     fs->detach_ctx = detach_ctx;
+    fs->publish();
     *out = fs;
     return S_OK;
 }

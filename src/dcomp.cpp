@@ -650,8 +650,9 @@ struct SwapChain final : IDXGISwapChain4_ {
     };
     struct Priv { GUID g; std::vector<uint8_t> data; PrivBox *u; };
     std::vector<Priv> priv;
-    SwapChain() { dcomp_live_reg(static_cast<IDXGISwapChain4_ *>(this), this, &refs, DCompKind::SwapChain); }
+    SwapChain() = default;
     ~SwapChain() { dcomp_live_unreg(static_cast<IDXGISwapChain4_ *>(this), &refs); }
+    void publish() { dcomp_live_reg(static_cast<IDXGISwapChain4_ *>(this), this, &refs, DCompKind::SwapChain); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -1070,6 +1071,7 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
     }
     if (d->flags & 0x40) sc->waitable = k32<HANDLE (WINAPI *)(void *, LONG, LONG, const WCHAR *)>("CreateSemaphoreW")(NULL, 1, 16, NULL);
     if ((d->flags & 0x40) && !sc->waitable) { sc->Release(); return E_OUTOFMEMORY; }
+    sc->publish();
     *out = static_cast<IDXGISwapChain4_ *>(sc);
     TT_TRACE("dcomp: composition swapchain %p %ux%u format %u\n", (void *)sc, d->w, d->h, d->format);
     return S_OK;
@@ -1226,13 +1228,13 @@ void core_release(Core *c)
 template <class I, DCompKind K> struct Obj : I {
     LONG refs = 1;
     Core *core;
-    explicit Obj(Core *c) : core(c)
+    explicit Obj(Core *c) : core(c) { __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); }
+    ~Obj() { dcomp_live_unreg(static_cast<I *>(this), &refs); }
+    void publish()
     {
-        __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
         if constexpr (K != DCompKind::None)
             dcomp_live_reg(static_cast<I *>(this), static_cast<I *>(this), &refs, K);
     }
-    ~Obj() { dcomp_live_unreg(static_cast<I *>(this), &refs); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -1396,7 +1398,9 @@ HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
     *out = NULL;
     void *d3d = NULL;
     if (!dev || qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* as DCompositionCreateDevice2: only D3D11 rendering devices */
-    *out = static_cast<IDCompSurfaceFactory *>(new SurfaceFactory(c, d3d));
+    auto *sf = new SurfaceFactory(c, d3d);
+    sf->publish();
+    *out = static_cast<IDCompSurfaceFactory *>(sf);
     return S_OK;
 }
 HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
@@ -2694,14 +2698,18 @@ HRESULT core_visual(Core *c, IDCompVisual **out)
 {
     if (!out) return E_INVALIDARG;
     Lock l;
-    *out = new Visual(c);
+    auto *v = new Visual(c);
+    v->publish();
+    *out = v;
     return S_OK;
 }
 HRESULT core_clip(Core *c, IDCompRectClip **out)
 {
     if (!out) return E_INVALIDARG;
     Lock l;
-    *out = new RectClip(c);
+    auto *rc = new RectClip(c);
+    rc->publish();
+    *out = rc;
     return S_OK;
 }
 HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out)
@@ -2719,6 +2727,7 @@ HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, b
     Surface *s = new Surface(c);
     s->d3d = d3d; ref(d3d);
     s->tex = t; s->w = w; s->h = h; s->fmt = fmt; s->virt = virt; s->alpha = alpha;
+    s->publish();
     *out = static_cast<IDCompVirtualSurface *>(s);
     return S_OK;
 }
@@ -2732,6 +2741,7 @@ HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
     for (Target *t : targets) if (t->hwnd == h && t->topmost == (topmost != FALSE)) return DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED;
     Target *t = new Target(c);
     t->hwnd = h; t->topmost = topmost != FALSE;
+    t->publish();
     targets.push_back(t);
     *out = t;
     return S_OK;
@@ -2747,6 +2757,7 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     SurfaceHandleContent *hc = new (std::nothrow) SurfaceHandleContent(c, o.get());
     if (!hc) return E_OUTOFMEMORY;
     o.release();   /* ownership of the object reference transferred to hc */
+    hc->publish();
     *out = hc;
     return S_OK;
 }

@@ -220,6 +220,10 @@ static void fake_init_spoofing(void *real_obj)
 
 static const GUID IID_IDCompDesktopDevice_ = { 0x5f4633fe, 0x1e08, 0x4cb8, { 0x8c,0x75,0xce,0x24,0x33,0x3f,0x56,0x02 } };
 static const GUID IID_IDCompDevice3_       = { 0x0987cb06, 0xf916, 0x48bf, { 0x8d,0x35,0xce,0x76,0x41,0x78,0x1b,0xd9 } };
+static const GUID IID_IDCompVisual3_       = { 0x2775f462, 0xb6c1, 0x4015, { 0xb0,0xbe,0xb3,0xe7,0xd6,0xa4,0x97,0x6d } };
+static const GUID IID_IDCompClip_          = { 0x64ac3703, 0x9d3f, 0x45ec, { 0xa1,0x09,0x7c,0xac,0x0e,0x7a,0x13,0xa7 } };
+static const GUID IID_IDCompTransform3D_   = { 0x71185722, 0x246b, 0x41f2, { 0xaa,0xd1,0x04,0x43,0xf7,0xf4,0xbf,0xc2 } };
+static const GUID IID_IDCompFilterEffect_  = { 0x30c421d5, 0x8cb2, 0x4e9f, { 0xb1,0x33,0x37,0xbe,0x27,0x0d,0x4a,0xc2 } };
 
 typedef HRESULT (WINAPI *FnDCompCreate2)(void *, const GUID *, void **);
 typedef HRESULT (WINAPI *FnDCompCreateSurfHandle)(DWORD, void *, HANDLE *);
@@ -296,6 +300,47 @@ static void test_dcomp(void)
     void *xarr[1] = { xf2 };
     CHECK(VT(dev, 15, FnCreateXformGroup)(dev, xarr, 1, &tg) == S_OK && tg, "CreateTransformGroup(real xf2)");
     if (tg) com_rel(tg);
+
+    /* Secondary-QI positive checks: QI'd base/derived interfaces work in setters and groups */
+    {
+        void *vis2_v3 = NULL, *clip_base = NULL, *xf3_base = NULL, *blur_fe = NULL, *blur2 = NULL;
+        CHECK(com_qi(vis2, &IID_IDCompVisual3_, &vis2_v3) == S_OK && vis2_v3, "QI IDCompositionVisual3");
+        CHECK(com_qi(clip, &IID_IDCompClip_, &clip_base) == S_OK && clip_base, "QI IDCompositionClip");
+        CHECK(com_qi(xf3, &IID_IDCompTransform3D_, &xf3_base) == S_OK && xf3_base, "QI IDCompositionTransform3D");
+        if (vis2_v3) {
+            CHECK(VT(vis, 16, FnAddVis)(vis, vis2_v3, TRUE, NULL) == S_OK, "AddVisual(QI Visual3)");
+            CHECK(VT(vis, 17, FnSetPtr)(vis, vis2_v3) == S_OK, "RemoveVisual(QI Visual3)");
+            com_rel(vis2_v3);
+        }
+        if (clip_base) {
+            CHECK(VT(vis, 13, FnSetPtr)(vis, clip_base) == S_OK, "SetClipO(QI Clip)");
+            CHECK(VT(vis, 13, FnSetPtr)(vis, NULL) == S_OK, "SetClipO(NULL) after QI Clip");
+            com_rel(clip_base);
+        }
+        if (xf3_base) {
+            void *tg3 = NULL;
+            void *x3arr[1] = { xf3_base };
+            CHECK(VT(eg, 5, FnSetPtr)(eg, xf3_base) == S_OK, "EffectGroup::SetTransform3D(QI Transform3D)");
+            CHECK(VT(eg, 5, FnSetPtr)(eg, NULL) == S_OK, "EffectGroup::SetTransform3D(NULL)");
+            CHECK(VT(dev, 20, FnCreateXformGroup)(dev, x3arr, 1, &tg3) == S_OK && tg3, "CreateTransform3DGroup(QI Transform3D)");
+            if (tg3) com_rel(tg3);
+            com_rel(xf3_base);
+        }
+        if (blur && dev3) {
+            CHECK(com_qi(blur, &IID_IDCompFilterEffect_, &blur_fe) == S_OK && blur_fe, "QI IDCompositionFilterEffect");
+            CHECK(VT(dev3, 24, FnOut)(dev3, &blur2) == S_OK && blur2, "CreateGaussianBlurEffect 2");
+            if (blur_fe) {
+                CHECK(VT(vis, 10, FnSetPtr)(vis, blur_fe) == S_OK, "SetEffect(QI FilterEffect)");
+                CHECK(VT(vis, 10, FnSetPtr)(vis, NULL) == S_OK, "SetEffect(NULL)");
+                if (blur2) {
+                    CHECK(VT(blur2, 3, FnSetInput)(blur2, 0, blur_fe, 0) == S_OK, "Blur2::SetInput(QI FilterEffect)");
+                    CHECK(VT(blur2, 3, FnSetInput)(blur2, 0, NULL, 0) == S_OK, "Blur2::SetInput(NULL)");
+                }
+                com_rel(blur_fe);
+            }
+            if (blur2) com_rel(blur2);
+        }
+    }
 
     /* Real-subclass confusion checks */
     CHECK(VT(vis, 13, FnSetPtr)(vis, vis2) == E_INVALIDARG, "SetClipO(Visual) rejected");
@@ -763,12 +808,149 @@ static void test_d3dcompiler(void)
     com_rel(linker);
 }
 
+/* ================================================================== 5. Concurrent lifecycle stress */
+
+typedef struct {
+    void *dcomp_dev;
+    IDWriteFactory3 *dw_fac;
+    IDWriteFont *dw_font;
+    IDWriteFontFace5 *dw_face5;
+    IDWriteFontSet *dw_fset;
+    FnD3DCreateFLG pCreateFLG;
+    volatile LONG stop;
+    void *volatile shared_clip;
+    void *volatile shared_face;
+    void *volatile shared_node;
+} StressCtx;
+
+static DWORD WINAPI stress_churn_thread(LPVOID arg)
+{
+    StressCtx *ctx = (StressCtx *)arg;
+    T_D3D11_PARAM_DESC in_desc = { "p", "POSITION", 3, 1, 1, 4, 2, 1, 0, 0, 0, 0 };
+    for (int i = 0; i < 200; i++) {
+        /* DComp: create/publish/release RectClip while reader races SetClipO */
+        void *c = NULL;
+        if (VT(ctx->dcomp_dev, 22, FnOut)(ctx->dcomp_dev, &c) == S_OK && c) {
+            InterlockedExchangePointer(&ctx->shared_clip, c);
+            Sleep(0);
+            InterlockedExchangePointer(&ctx->shared_clip, NULL);
+            com_rel(c);
+        }
+        /* DWrite: create/release FontFace & FontSet concurrently (cache + live_set) */
+        if (ctx->dw_font) {
+            IDWriteFontFace *ff = NULL;
+            if (IDWriteFont_CreateFontFace(ctx->dw_font, &ff) == S_OK && ff) {
+                InterlockedExchangePointer(&ctx->shared_face, ff);
+                Sleep(0);
+                InterlockedExchangePointer(&ctx->shared_face, NULL);
+                IDWriteFontFace_Release(ff);
+            }
+        }
+        /* D3DCompiler: create/release FLG LinkingNode while reader races PassValue */
+        void *flg = NULL, *nd = NULL;
+        if (ctx->pCreateFLG && ctx->pCreateFLG(0, &flg) == S_OK && flg) {
+            if (VT(flg, 4, FnFlgSetSig)(flg, &in_desc, 1, &nd) == S_OK && nd) {
+                InterlockedExchangePointer(&ctx->shared_node, nd);
+                Sleep(0);
+                InterlockedExchangePointer(&ctx->shared_node, NULL);
+                com_rel(nd);
+            }
+            com_rel(flg);
+        }
+    }
+    InterlockedExchange(&ctx->stop, 1);
+    return 0;
+}
+
+static DWORD WINAPI stress_lookup_thread(LPVOID arg)
+{
+    StressCtx *ctx = (StressCtx *)arg;
+    void *vis = NULL, *flg = NULL, *out_nd = NULL;
+    T_D3D11_PARAM_DESC out_desc = { "o", "SV_Target", 3, 1, 1, 4, 2, 2, 0, 0, 0, 0 };
+    VT(ctx->dcomp_dev, 6, FnOut)(ctx->dcomp_dev, &vis);
+    if (ctx->pCreateFLG && ctx->pCreateFLG(0, &flg) == S_OK && flg)
+        VT(flg, 5, FnFlgSetSig)(flg, &out_desc, 1, &out_nd);
+
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        void *c = InterlockedCompareExchangePointer(&ctx->shared_clip, NULL, NULL);
+        if (vis && c) {
+            HRESULT hr = VT(vis, 13, FnSetPtr)(vis, c);
+            if (hr == S_OK) VT(vis, 13, FnSetPtr)(vis, NULL);
+        }
+        void *ff = InterlockedCompareExchangePointer(&ctx->shared_face, NULL, NULL);
+        if (ctx->dw_face5 && ff) {
+            (void)IDWriteFontFace5_Equals(ctx->dw_face5, (IDWriteFontFace *)ff);
+        }
+        void *nd = InterlockedCompareExchangePointer(&ctx->shared_node, NULL, NULL);
+        if (flg && out_nd && nd) {
+            /* Foreign-graph or freed node: must return E_INVALIDARG cleanly without crash */
+            (void)VT(flg, 7, FnFlgPassVal)(flg, nd, 0, out_nd, 0);
+        }
+    }
+    if (vis) com_rel(vis);
+    if (out_nd) com_rel(out_nd);
+    if (flg) com_rel(flg);
+    return 0;
+}
+
+static void test_concurrent_lifecycle(void)
+{
+    HMODULE hdcomp = LoadLibraryA("dcomp.dll");
+    HMODULE hdw = LoadLibraryA("dwrite.dll");
+    HMODULE hd3dc = LoadLibraryA("d3dcompiler_47.dll");
+    if (!hdcomp || !hdw || !hd3dc) return;
+
+    FnDCompCreate2 pDComp2 = (FnDCompCreate2)(void *)GetProcAddress(hdcomp, "DCompositionCreateDevice2");
+    FnDWriteCreateFactory pDW = (FnDWriteCreateFactory)(void *)GetProcAddress(hdw, "DWriteCreateFactory");
+    FnD3DCreateFLG pFLG = (FnD3DCreateFLG)(void *)GetProcAddress(hd3dc, "D3DCreateFunctionLinkingGraph");
+    if (!pDComp2 || !pDW || !pFLG) return;
+
+    StressCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pCreateFLG = pFLG;
+    if (pDComp2(NULL, &IID_IDCompDesktopDevice_, &ctx.dcomp_dev) != S_OK || !ctx.dcomp_dev) return;
+
+    IDWriteFontCollection *coll = NULL;
+    IDWriteFontFamily *fam = NULL;
+    IDWriteFontFace *face = NULL;
+    if (pDW(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWriteFactory3, (void **)&ctx.dw_fac) == S_OK && ctx.dw_fac) {
+        if (IDWriteFactory_GetSystemFontCollection((IDWriteFactory *)ctx.dw_fac, &coll, FALSE) == S_OK && coll &&
+            IDWriteFontCollection_GetFontFamilyCount(coll) > 0 &&
+            IDWriteFontCollection_GetFontFamily(coll, 0, &fam) == S_OK && fam &&
+            IDWriteFontFamily_GetFontCount(fam) > 0 &&
+            IDWriteFontFamily_GetFont(fam, 0, &ctx.dw_font) == S_OK && ctx.dw_font) {
+            if (IDWriteFont_CreateFontFace(ctx.dw_font, &face) == S_OK && face)
+                IDWriteFontFace_QueryInterface(face, &IID_IDWriteFontFace5, (void **)&ctx.dw_face5);
+        }
+    }
+
+    HANDLE th[2];
+    th[0] = CreateThread(NULL, 0, stress_churn_thread, &ctx, 0, NULL);
+    th[1] = CreateThread(NULL, 0, stress_lookup_thread, &ctx, 0, NULL);
+    CHECK(th[0] != NULL && th[1] != NULL, "CreateThread stress workers");
+    if (th[0] && th[1]) {
+        DWORD wr = WaitForMultipleObjects(2, th, TRUE, 30000);
+        CHECK(wr == WAIT_OBJECT_0, "concurrent stress finished cleanly wr=%lu", (unsigned long)wr);
+    }
+    if (th[0]) CloseHandle(th[0]);
+    if (th[1]) CloseHandle(th[1]);
+
+    if (ctx.dw_face5) IDWriteFontFace5_Release(ctx.dw_face5);
+    if (face) IDWriteFontFace_Release(face);
+    if (ctx.dw_font) IDWriteFont_Release(ctx.dw_font);
+    if (fam) IDWriteFontFamily_Release(fam);
+    if (coll) IDWriteFontCollection_Release(coll);
+    if (ctx.dw_fac) IDWriteFactory3_Release(ctx.dw_fac);
+    com_rel(ctx.dcomp_dev);
+}
+
 int main(void)
 {
     test_dcomp();
     test_dwrite();
     test_d3d10();
     test_d3dcompiler();
+    test_concurrent_lifecycle();
 
     if (g_fails) {
         fprintf(stderr, "HOSTILE_QI_A_1436 FAILED (%d failures)\n", g_fails);
