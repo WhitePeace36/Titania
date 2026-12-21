@@ -1,6 +1,7 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
 #include "process_internal.h"
+#include "util/unwind_lock.h"
 
 /* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
  * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
@@ -2099,6 +2100,22 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
         (void)arg;
         return 0;
 #endif
+    }
+    if (op == 48 || op == 49 || op == 51) {
+        /* Region-mutex UnwindLock test hook: 48 sets callback low32, 49 sets high32 and invokes under
+         * tt::UnwindLock on a region mutex, 51 checks the mutex is unlocked and returns tt_nosuspend. */
+        static pthread_mutex_t rgn_mu = PTHREAD_MUTEX_INITIALIZER;
+        static __thread uint64_t cb_addr;
+        if (op == 48) { cb_addr = (uint64_t)arg; return 0; }
+        if (op == 49) {
+            cb_addr = (cb_addr & 0xFFFFFFFFull) | ((uint64_t)arg << 32);
+            tt::UnwindLock l(rgn_mu);
+            ((void (WINAPI *)(void))(uintptr_t)cb_addr)();
+            return 0;
+        }
+        if (pthread_mutex_trylock(&rgn_mu) != 0) return -999;
+        pthread_mutex_unlock(&rgn_mu);
+        return tt_nosuspend;
     }
     return -1;
 }

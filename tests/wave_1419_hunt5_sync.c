@@ -1,6 +1,7 @@
 /*
  * Wave 1419 (Hunt-5): Core Deadlocks, Suspend Safety & Sync Hygiene regression test.
- *   1. GDI SEH unwind out of gdi_guard -> tt_nosuspend must not underflow to -1; GDI + SuspendThread work.
+ *   1. tt_mutex_unlock_unwind on a region mutex across both SEH RaiseException (tt_nosuspend==0) and direct
+ *      longjmp (tt_nosuspend>0), plus GDI gdi_guard + tt_self_pid under concurrent SuspendThread.
  *   2. shcore_ext SharedMutex UnwindLock on guest IStream SEH unwind + SyncCompletedWaiter ev ownership.
  *   3. Concurrent pthread_once (actctx, user32 dpi_init, kernelbase EncodeRemotePointer, cfgmgr32) under SuspendThread.
  *   4. SetServiceStatus concurrent rapid transitions (monotonic generation io_lock flush).
@@ -41,6 +42,55 @@ static LONG CALLBACK veh_catch_unwind(PEXCEPTION_POINTERS ep)
         longjmp(g_seh_jmp, 1);
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void WINAPI cb_raise_unwind(void)
+{
+    RaiseException(0xE0001419u, 0, 0, NULL);
+}
+
+static void WINAPI cb_longjmp_unwind(void)
+{
+    longjmp(g_seh_jmp, 2);
+}
+
+static void test_region_mutex_unwind(void)
+{
+    if (!g_region_test) {
+        CHECK(0, "TitaniaRegionTest unavailable (run with TITANIA_TEST_HOOKS=1)");
+        return;
+    }
+    /* Path 1: SEH RaiseException under region-mutex UnwindLock -> dispatch_exception zeroes tt_nosuspend
+     * before phase-2 unwind; tt_mutex_unlock_unwind must unlock mutex without underflowing tt_nosuspend to -1. */
+    uintptr_t fn1 = (uintptr_t)cb_raise_unwind;
+    PVOID vh = AddVectoredExceptionHandler(1, veh_catch_unwind);
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_want_code = 0xE0001419u;
+    g_region_test(48, (DWORD)(fn1 & 0xFFFFFFFFu));
+    if (setjmp(g_seh_jmp) == 0) {
+        g_region_test(49, (DWORD)((uint64_t)fn1 >> 32));
+    }
+    g_seh_want_code = 0;
+    g_seh_tid = 0;
+    RemoveVectoredExceptionHandler(vh);
+    CHECK(g_seh_caught == 1, "SEH unwind from region-mutex UnwindLock was not caught");
+    LONGLONG rc1 = g_region_test(51, 0);
+    CHECK(rc1 == 0, "region mutex locked or tt_nosuspend underflowed after SEH unwind: got %lld", (long long)rc1);
+
+    /* Path 2: direct longjmp under region-mutex UnwindLock -> tt_nosuspend > 0 during unwind;
+     * tt_mutex_unlock_unwind must unlock mutex AND leave the no-suspend region back to 0. */
+    uintptr_t fn2 = (uintptr_t)cb_longjmp_unwind;
+    int jumped = 0;
+    g_region_test(48, (DWORD)(fn2 & 0xFFFFFFFFu));
+    if (setjmp(g_seh_jmp) == 0) {
+        g_region_test(49, (DWORD)((uint64_t)fn2 >> 32));
+    } else {
+        jumped = 1;
+    }
+    CHECK(jumped == 1, "direct longjmp unwind from region-mutex UnwindLock did not jump");
+    LONGLONG rc2 = g_region_test(51, 0);
+    CHECK(rc2 == 0, "region mutex locked or tt_nosuspend leaked after direct longjmp unwind: got %lld", (long long)rc2);
 }
 
 struct gdi_suspend_ctx {
@@ -233,6 +283,7 @@ typedef struct LateAsyncOp {
     HANDLE after_return_ev;
     HANDLE worker_done_ev;
     HRESULT late_invoke_hr;
+    DWORD late_invoke_err;
 } LateAsyncOp;
 
 static DWORD WINAPI late_op_worker(void *param)
@@ -249,7 +300,9 @@ static DWORD WINAPI late_op_worker(void *param)
     WaitForSingleObject(op->after_return_ev, 10000);
     /* Invoke a second time while still holding our COM ref: waiter->ev must still be valid (not closed early). */
     if (op->handler) {
+        SetLastError(0);
         op->late_invoke_hr = ((pInvoke_t)op->handler->vtbl[3])(op->handler, op, 1);
+        op->late_invoke_err = GetLastError();
         ((pRel_t)op->handler->vtbl[2])(op->handler);
         op->handler = NULL;
     }
@@ -463,7 +516,9 @@ static void test_shcore_unwind_and_waiter(void)
               (unsigned long)hr, (unsigned long)got);
         SetEvent(fr.op.after_return_ev);
         CHECK(WaitForSingleObject(fr.op.worker_done_ev, 5000) == WAIT_OBJECT_0, "late_op_worker timed out");
-        CHECK(SUCCEEDED(fr.op.late_invoke_hr), "late Invoke on SyncCompletedWaiter failed");
+        CHECK(SUCCEEDED(fr.op.late_invoke_hr) && fr.op.late_invoke_err != ERROR_INVALID_HANDLE,
+              "late Invoke on SyncCompletedWaiter failed hr=0x%lx err=%lu",
+              (unsigned long)fr.op.late_invoke_hr, (unsigned long)fr.op.late_invoke_err);
         stm->lpVtbl->Release(stm);
     }
     CloseHandle(fr.op.after_return_ev);
@@ -647,6 +702,7 @@ int main(int argc, char **argv)
 
     g_region_test = (pTitaniaRegionTest_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "TitaniaRegionTest");
 
+    test_region_mutex_unwind();
     test_gdi_suspend_and_self_pid();
     test_shcore_unwind_and_waiter();
     test_pthread_once_suspend_race();

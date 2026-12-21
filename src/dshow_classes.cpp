@@ -9083,8 +9083,7 @@ public:
             (w.wBitsPerSample != 8 && w.wBitsPerSample != 16) ||
             w.cbSize != 0)
             return E_INVALIDARG;
-        pthread_mutex_lock(&lock_);
-        tt_unwind_entry on_unwind(&lock_, [](void *p) { pthread_mutex_unlock((pthread_mutex_t *)p); });
+        tt::ScopedLock l(lock_);
         if (pin_.peer_ || has_fmt_) {
             bool same = (w.wFormatTag == fmt_.wFormatTag &&
                          w.nChannels == fmt_.nChannels &&
@@ -9093,12 +9092,10 @@ public:
                          w.nBlockAlign == fmt_.nBlockAlign &&
                          w.wBitsPerSample == fmt_.wBitsPerSample &&
                          w.cbSize == fmt_.cbSize);
-            pthread_mutex_unlock(&lock_);
             return same ? S_OK : E_INVALIDARG;
         }
         fmt_ = w;
         has_fmt_ = true;
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI CreateSample(IAudioData_ *pAudioData, DWORD dwFlags, IAudioStreamSample_ **ppSample) override

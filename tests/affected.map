@@ -6959,4 +6959,6 @@ src/midi_synth.cpp             ^wave_1419_hunt5_sync\b
 src/cfgmgr32_ext.cpp           ^wave_1419_hunt5_sync\b
 src/eat_grouped_sat.cpp        ^wave_1419_hunt5_sync\b
 src/kernelbase_win10_sec.cpp   ^wave_1419_hunt5_sync\b
+src/process_suspend.cpp        ^wave_1419_hunt5_sync\b
+src/dshow_classes.cpp          ^wave_1419_hunt5_sync\b
 tests/wave_1419_hunt5_sync.c   ^wave_1419_hunt5_sync\b
