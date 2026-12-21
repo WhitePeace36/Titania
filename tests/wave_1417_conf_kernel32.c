@@ -195,6 +195,23 @@ static void test_module_apiset(void)
         BOOLEAN pr = FALSE;
         NTSTATUS st = pPres(&u1, &pr);
         CHECK(st == 0 && pr == TRUE, "ApiSetQueryApiSetPresence(.dll) st=0x%08lx pr=%d", (unsigned long)st, pr);
+        /* Hosted contract at higher revision -> TRUE */
+        WCHAR n1hi[] = L"api-ms-win-core-synch-l1-1-99";
+        UNICODE_STRING_ u1hi = { (USHORT)(wcslen(n1hi) * 2), (USHORT)((wcslen(n1hi) + 1) * 2), n1hi };
+        pr = FALSE;
+        st = pPres(&u1hi, &pr);
+        CHECK(st == 0 && pr == TRUE, "ApiSetQueryApiSetPresence(hosted rev 99) st=0x%08lx pr=%d", (unsigned long)st, pr);
+        /* Unhosted AS_NONE contract: BOTH -0 and -99 MUST return FALSE (Review Finding 3) */
+        WCHAR nun0[] = L"api-ms-win-containers-cmclient-l1-1-0";
+        UNICODE_STRING_ uun0 = { (USHORT)(wcslen(nun0) * 2), (USHORT)((wcslen(nun0) + 1) * 2), nun0 };
+        pr = TRUE;
+        st = pPres(&uun0, &pr);
+        CHECK(st == 0 && pr == FALSE, "ApiSetQueryApiSetPresence(AS_NONE rev 0) st=0x%08lx pr=%d", (unsigned long)st, pr);
+        WCHAR nun99[] = L"api-ms-win-containers-cmclient-l1-1-99";
+        UNICODE_STRING_ uun99 = { (USHORT)(wcslen(nun99) * 2), (USHORT)((wcslen(nun99) + 1) * 2), nun99 };
+        pr = TRUE;
+        st = pPres(&uun99, &pr);
+        CHECK(st == 0 && pr == FALSE, "ApiSetQueryApiSetPresence(AS_NONE rev 99) st=0x%08lx pr=%d", (unsigned long)st, pr);
         WCHAR n2[] = L"api-ms-win-core-synch-l1-1";
         UNICODE_STRING_ u2 = { (USHORT)(wcslen(n2) * 2), (USHORT)((wcslen(n2) + 1) * 2), n2 };
         pr = TRUE;
@@ -376,6 +393,38 @@ static void test_locale(void)
     n = GetNumberFormatA(0x040C, LOCALE_NOUSEROVERRIDE, "-12345", NULL, abuf, sizeof(abuf));
     CHECK(n == 11 && memcmp(abuf, "-12\xa0" "345,00", 11) == 0, "GetNumberFormatA(fr-FR) n=%d", n);
 
+    /* LOCALE_SGROUPING trailing zeros (Win11 26100, Review Finding 6) */
+    {
+        WCHAR sg[32], sthou[16], sdec[16], sdig[16], slz[16];
+        if (GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SGROUPING, sg, 32) &&
+            GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, sthou, 16) &&
+            GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, sdec, 16) &&
+            GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IDIGITS, sdig, 16) &&
+            GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_ILZERO, slz, 16)) {
+            SetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, ",");
+            SetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, ".");
+            SetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_IDIGITS, "5");
+            SetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_ILZERO, "0");
+
+            static const struct { const char *g, *exp; } gcases[] = {
+                { "2;0;0",   "12345678,90.54321" },
+                { "2;0;0;0", "12345678,,90.54321" },
+                { "3;0;0;0", "1234567,,890.54321" },
+            };
+            for (size_t gi = 0; gi < sizeof(gcases) / sizeof(gcases[0]); gi++) {
+                SetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_SGROUPING, gcases[gi].g);
+                n = GetNumberFormatA(LOCALE_USER_DEFAULT, 0, "1234567890.54321", NULL, abuf, sizeof(abuf));
+                CHECK(n == (int)strlen(gcases[gi].exp) + 1 && strcmp(abuf, gcases[gi].exp) == 0,
+                      "SGROUPING '%s' expected '%s' got '%s'", gcases[gi].g, gcases[gi].exp, abuf);
+            }
+            SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SGROUPING, sg);
+            SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, sthou);
+            SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SDECIMAL, sdec);
+            SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IDIGITS, sdig);
+            SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_ILZERO, slz);
+        }
+    }
+
     /* LCMapStringA rejects LCMAP_LOWERCASE | LCMAP_UPPERCASE */
     SetLastError(0);
     n = LCMapStringA(LOCALE_USER_DEFAULT, LCMAP_LOWERCASE | LCMAP_UPPERCASE, "Abc", -1, abuf, sizeof(abuf));
@@ -453,8 +502,274 @@ static void test_locale(void)
     }
 }
 
-int main(void)
+/* =========================================================================
+ * 9. High-risk Loader paths (Review Finding 2, hardlink inode, sharing,
+ *    BaseAddressIndexNode BST, DONT_RESOLVE_DLL_REFERENCES)
+ * ========================================================================= */
+static BOOL write_tiny_dll(const char *path, BOOL dllmain_ret_true)
 {
+    uint8_t img[0x400];
+    memset(img, 0, sizeof(img));
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)img;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(img + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.ImageBase = 0x180000000ULL;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    nt->OptionalHeader.ImageBase = 0x10000000U;
+#endif
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER);
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.MajorOperatingSystemVersion = 6;
+    nt->OptionalHeader.MajorSubsystemVersion = 6;
+    nt->OptionalHeader.SizeOfImage = 0x2000;
+    nt->OptionalHeader.SizeOfHeaders = 0x200;
+    nt->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    nt->OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+    nt->OptionalHeader.AddressOfEntryPoint = 0x1000;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+
+    IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER));
+    memcpy(sec->Name, ".text", 5);
+    sec->Misc.VirtualSize = 0x100;
+    sec->VirtualAddress = 0x1000;
+    sec->SizeOfRawData = 0x200;
+    sec->PointerToRawData = 0x200;
+    sec->Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+    /* DllMain stub at file offset 0x200 (RVA 0x1000) */
+    uint8_t *code = img + 0x200;
+#ifdef _WIN64
+    if (dllmain_ret_true) {
+        const uint8_t c[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 }; /* mov eax, 1; ret */
+        memcpy(code, c, sizeof(c));
+    } else {
+        const uint8_t c[] = { 0x31, 0xC0, 0xC3 }; /* xor eax, eax; ret */
+        memcpy(code, c, sizeof(c));
+    }
+#else
+    if (dllmain_ret_true) {
+        const uint8_t c[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 }; /* mov eax, 1; ret 12 */
+        memcpy(code, c, sizeof(c));
+    } else {
+        const uint8_t c[] = { 0x31, 0xC0, 0xC2, 0x0C, 0x00 }; /* xor eax, eax; ret 12 */
+        memcpy(code, c, sizeof(c));
+    }
+#endif
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hf, img, sizeof(img), &wr, NULL) && wr == sizeof(img);
+    CloseHandle(hf);
+    return ok;
+}
+
+typedef struct { void *Left, *Right; ULONG_PTR ParentValue; } RTL_BNODE_;
+static BOOL bst_contains_base(HMODULE target)
+{
+    /* Walk PEB->Ldr->InLoadOrderModuleList to find kernel32's BaseAddressIndexNode, ascend to root, search BST */
+#ifdef _WIN64
+    uint8_t *peb = (uint8_t *)__readgsqword(0x60);
+    uint8_t *ldr = *(uint8_t **)(peb + 0x18);
+    LIST_ENTRY *head = (LIST_ENTRY *)(ldr + 0x10);
+    const size_t dll_off = 0x30, node_off = 0xC8;
+#else
+    uint8_t *peb = (uint8_t *)__readfsdword(0x30);
+    uint8_t *ldr = *(uint8_t **)(peb + 0x0C);
+    LIST_ENTRY *head = (LIST_ENTRY *)(ldr + 0x0C);
+    const size_t dll_off = 0x18, node_off = 0x68;
+#endif
+    if (!head || head->Flink == head) return FALSE;
+    uint8_t *first_entry = (uint8_t *)head->Flink;
+    RTL_BNODE_ *cur = (RTL_BNODE_ *)(first_entry + node_off);
+    int guard = 0;
+    while ((cur->ParentValue & ~(ULONG_PTR)3) && ++guard < 256)
+        cur = (RTL_BNODE_ *)(cur->ParentValue & ~(ULONG_PTR)3);
+    /* Binary search from root */
+    uintptr_t want = (uintptr_t)target;
+    guard = 0;
+    while (cur && ++guard < 256) {
+        uint8_t *ent = (uint8_t *)cur - node_off;
+        uintptr_t base = *(uintptr_t *)(ent + dll_off);
+        if (base == want) return TRUE;
+        cur = (RTL_BNODE_ *)(want < base ? cur->Left : cur->Right);
+    }
+    return FALSE;
+}
+
+static void test_loader_paths(void)
+{
+    char tmp[MAX_PATH], dll_ok[MAX_PATH], dll_noext[MAX_PATH], dll_hl[MAX_PATH], dll_fail[MAX_PATH];
+    DWORD pid = GetCurrentProcessId();
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(dll_ok, sizeof(dll_ok), "%sw1417_ok_%lu.dll", tmp, (unsigned long)pid);
+    snprintf(dll_noext, sizeof(dll_noext), "%sw1417_ok_%lu", tmp, (unsigned long)pid);
+    snprintf(dll_hl, sizeof(dll_hl), "%sw1417_hl_%lu.dll", tmp, (unsigned long)pid);
+    snprintf(dll_fail, sizeof(dll_fail), "%sw1417_fail_%lu.dll", tmp, (unsigned long)pid);
+    DeleteFileA(dll_hl); DeleteFileA(dll_ok); DeleteFileA(dll_fail);
+
+    CHECK(write_tiny_dll(dll_ok, TRUE), "write_tiny_dll(ok) failed");
+    CHECK(write_tiny_dll(dll_fail, FALSE), "write_tiny_dll(fail) failed");
+
+    /* Review Finding 2: LoadLibrary by extensionless full path must preserve ".dll" in GetModuleFileNameW */
+    HMODULE h1 = LoadLibraryA(dll_noext);
+    CHECK(h1 != NULL, "LoadLibraryA(extensionless) failed err=%lu", GetLastError());
+    if (h1) {
+        WCHAR fn[MAX_PATH] = { 0 };
+        DWORD n = GetModuleFileNameW(h1, fn, MAX_PATH);
+        CHECK(n > 4 && _wcsicmp(fn + n - 4, L".dll") == 0,
+              "extensionless LoadLibrary GetModuleFileNameW missing .dll (len=%lu)", n);
+        /* BaseAddressIndexNode BST contains h1 while loaded */
+        CHECK(bst_contains_base(h1), "BaseAddressIndexNode BST missing loaded module");
+
+        /* Hardlink inode dedup: CreateHardLinkA + LoadLibrary returns same HMODULE */
+        if (CreateHardLinkA(dll_hl, dll_ok, NULL)) {
+            HMODULE h2 = LoadLibraryA(dll_hl);
+            CHECK(h2 == h1, "hardlink LoadLibrary expected same HMODULE %p got %p err=%lu", h1, h2, GetLastError());
+            if (h2) FreeLibrary(h2);
+        }
+        CHECK(FreeLibrary(h1), "FreeLibrary(h1) failed");
+        CHECK(!bst_contains_base(h1), "BaseAddressIndexNode BST still contains unloaded module");
+    }
+
+    /* tt_share_image_can_map: exclusive-write open blocks LoadLibrary with ERROR_SHARING_VIOLATION */
+    HANDLE hlock = CreateFileA(dll_ok, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hlock != INVALID_HANDLE_VALUE, "CreateFileA(exclusive write) failed err=%lu", GetLastError());
+    if (hlock != INVALID_HANDLE_VALUE) {
+        SetLastError(0);
+        HMODULE hsh = LoadLibraryA(dll_ok);
+        CHECK(hsh == NULL && GetLastError() == ERROR_SHARING_VIOLATION,
+              "LoadLibrary on exclusive-write DLL h=%p err=%lu", hsh, GetLastError());
+        if (hsh) FreeLibrary(hsh);
+        CloseHandle(hlock);
+    }
+
+    /* DONT_RESOLVE_DLL_REFERENCES skips DllMain (which returns FALSE here) */
+    SetLastError(0);
+    HMODULE hf_norm = LoadLibraryA(dll_fail);
+    CHECK(hf_norm == NULL, "LoadLibraryA(DllMain->FALSE) should fail");
+    if (hf_norm) FreeLibrary(hf_norm);
+    HMODULE hf_nores = LoadLibraryExA(dll_fail, NULL, DONT_RESOLVE_DLL_REFERENCES);
+    CHECK(hf_nores != NULL, "LoadLibraryExA(DONT_RESOLVE_DLL_REFERENCES) failed err=%lu", GetLastError());
+    if (hf_nores) FreeLibrary(hf_nores);
+
+    DeleteFileA(dll_hl); DeleteFileA(dll_ok); DeleteFileA(dll_fail);
+}
+
+/* =========================================================================
+ * 10. Console cross-process sync + qlock/sess_cnt_lock order (Findings 1 & 4)
+ * ========================================================================= */
+static volatile LONG g_con_stop = 0;
+static DWORD WINAPI con_reader_thread(LPVOID arg)
+{
+    HANDLE hin = (HANDLE)arg;
+    while (!InterlockedCompareExchange(&g_con_stop, 0, 0)) {
+        DWORD mode = 0, evs = 0;
+        GetConsoleMode(hin, &mode);
+        GetNumberOfConsoleInputEvents(hin, &evs);
+        GetConsoleOutputCP();
+        GetConsoleCP();
+    }
+    return 0;
+}
+
+static int run_con_child(void)
+{
+    UINT ocp = GetConsoleOutputCP();
+    UINT icp = GetConsoleCP();
+    DWORD imode = 0;
+    HANDLE hin = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE hout = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    BOOL gok = hin != INVALID_HANDLE_VALUE && GetConsoleMode(hin, &imode);
+    CHECK(ocp == 1251, "child GetConsoleOutputCP expected 1251 got %u", ocp);
+    CHECK(icp == 1251, "child GetConsoleCP expected 1251 got %u", icp);
+    CHECK(gok && !(imode & ENABLE_ECHO_INPUT), "child in_mode gok=%d mode=0x%lx", gok, imode);
+    /* Exercise WriteConsoleA (uses tt_console_cp(true)) in child with inherited CP 1251 */
+    DWORD wr = 0;
+    const char cyr[] = "\xCF\xF0\xE8\xE2\xE5\xF2"; /* CP1251 */
+    if (hout != INVALID_HANDLE_VALUE) { WriteConsoleA(hout, cyr, 6, &wr, NULL); CloseHandle(hout); }
+    if (hin != INVALID_HANDLE_VALUE) CloseHandle(hin);
+    return g_fails ? 1 : 0;
+}
+
+static void test_console_xproc_sync(void)
+{
+    BOOL allocated = FALSE;
+    HANDLE hin = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD orig_mode = 0;
+    if (hin == INVALID_HANDLE_VALUE || !GetConsoleMode(hin, &orig_mode)) {
+        if (hin != INVALID_HANDLE_VALUE) CloseHandle(hin);
+        if (!AllocConsole()) return;
+        allocated = TRUE;
+        hin = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (hin == INVALID_HANDLE_VALUE || !GetConsoleMode(hin, &orig_mode)) {
+            if (hin != INVALID_HANDLE_VALUE) CloseHandle(hin);
+            FreeConsole();
+            return;
+        }
+    }
+    HANDLE hout = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    UINT orig_icp = GetConsoleCP();
+    UINT orig_ocp = GetConsoleOutputCP();
+
+    CHECK(SetConsoleCP(1251), "SetConsoleCP(1251) failed err=%lu", GetLastError());
+    CHECK(SetConsoleOutputCP(1251), "SetConsoleOutputCP(1251) failed err=%lu", GetLastError());
+    CHECK(SetConsoleMode(hin, orig_mode & ~(DWORD)ENABLE_ECHO_INPUT), "SetConsoleMode failed err=%lu", GetLastError());
+
+    /* Concurrent qlock + sess_cnt_lock stress (Finding 1 deadlock regression check) */
+    g_con_stop = 0;
+    HANDLE th = CreateThread(NULL, 0, con_reader_thread, hin, 0, NULL);
+    for (int i = 0; i < 50; i++) {
+        SetConsoleMode(hin, orig_mode & ~(DWORD)ENABLE_ECHO_INPUT);
+        SetConsoleOutputCP(1251);
+        DWORD wr = 0;
+        if (hout != INVALID_HANDLE_VALUE) WriteConsoleA(hout, ".", 1, &wr, NULL);
+    }
+    InterlockedExchange(&g_con_stop, 1);
+    if (th) {
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "console stress thread deadlocked");
+        CloseHandle(th);
+    }
+
+    /* Spawn child sharing this console to verify cross-process propagation */
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --con-child", exe);
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    if (CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0, "con-child timed out");
+        DWORD rc = 99;
+        GetExitCodeProcess(pi.hProcess, &rc);
+        CHECK(rc == 0, "con-child failed rc=%lu", rc);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        CHECK(0, "CreateProcessW(--con-child) failed err=%lu", GetLastError());
+    }
+
+    SetConsoleMode(hin, orig_mode);
+    if (orig_icp) SetConsoleCP(orig_icp);
+    if (orig_ocp) SetConsoleOutputCP(orig_ocp);
+    if (hout != INVALID_HANDLE_VALUE) CloseHandle(hout);
+    CloseHandle(hin);
+    if (allocated) FreeConsole();
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--con-child") == 0)
+        return run_con_child();
+
     test_fiber_fls();
     test_process_access();
     test_pipe_msg_zero();
@@ -463,6 +778,8 @@ int main(void)
     test_loader_section();
     test_time();
     test_locale();
+    test_loader_paths();
+    test_console_xproc_sync();
 
     if (g_fails) {
         fprintf(stderr, "WAVE_1417_CONF_KERNEL32 FAILED (%d failures)\n", g_fails);

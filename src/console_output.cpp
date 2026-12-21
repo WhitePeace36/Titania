@@ -1498,20 +1498,35 @@ bool tt_console_buffer_mode(HANDLE h, DWORD *get_mode, const DWORD *set_mode)
 }
 bool tt_console_input_mode_io(DWORD *get, const DWORD *set)
 {
+    if (!set) {
+        /* Read-only path: use leaf sess_cnt_lock (never acquire `lock` under `qlock` from console_input.cpp). */
+        pthread_mutex_lock(&sess_cnt_lock);
+        bool ok = g_sess && g_sess->shm;
+        if (ok && get) *get = __atomic_load_n(&g_sess->shm->in_mode, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&sess_cnt_lock);
+        return ok;
+    }
     tt_console_sess *s = tt_console_sess_current();
     if (!s || !s->shm) { if (s) tt_console_sess_release(s); return false; }
     if (get) *get = __atomic_load_n(&s->shm->in_mode, __ATOMIC_ACQUIRE);
-    if (set) __atomic_store_n(&s->shm->in_mode, *set, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->shm->in_mode, *set, __ATOMIC_RELEASE);
     tt_console_sess_release(s);
     return true;
 }
 bool tt_console_cp_io(bool output, UINT *get, const UINT *set)
 {
+    if (!set) {
+        pthread_mutex_lock(&sess_cnt_lock);
+        bool ok = g_sess && g_sess->shm;
+        if (ok && get) *get = __atomic_load_n(output ? &g_sess->shm->out_cp : &g_sess->shm->in_cp, __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&sess_cnt_lock);
+        return ok;
+    }
     tt_console_sess *s = tt_console_sess_current();
     if (!s || !s->shm) { if (s) tt_console_sess_release(s); return false; }
     uint32_t *slot = output ? &s->shm->out_cp : &s->shm->in_cp;
     if (get) *get = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (set) __atomic_store_n(slot, *set, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, *set, __ATOMIC_RELEASE);
     tt_console_sess_release(s);
     return true;
 }

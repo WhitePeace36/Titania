@@ -5327,6 +5327,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
+    bool direct_by_path = false;
     if (!only_builtin) {
         bool sys_path = false;
         bool rel_subpath = by_path && name[0] != '\\' && name[0] != '/' && !(isalpha((unsigned char)name[0]) && name[1] == ':');
@@ -5344,6 +5345,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
              * system directories loads whatever is there, as the program said (DECISIONS 46). */
             if (have_file && sys_path && tt_wine_builtin_file(path) && !wine_dll_allowed(strrchr(path, '/') ? strrchr(path, '/') + 1 : path))
                 have_file = false;
+            direct_by_path = have_file;
             /* this file is loaded already: an in-memory hit, before the redist scan and its PE parsing (review 138 F1) */
             if (have_file) {
                 if (char *rp = realpath(path, NULL)) {
@@ -5457,10 +5459,17 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             if (char *wp = tt_unix_to_win(stands_for)) { tt_heap_free(m->win_path); m->win_path = tt_ldr_dup_win_path(wp); free(wp); }
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
+        bool had_stands_for = stands_for != nullptr;
         free(stands_for);
-        if (m && by_path && !sxs_redirect && !stands_for && name[0] != '/') {
-            /* Preserve caller's 8.3 short name or hardlink name in FullDllName (Win11 GetModuleFileName parity). */
-            WCHAR *wn = tt_u2w(name, -1);
+        if (m && direct_by_path && !sxs_redirect && !had_stands_for && name[0] != '/') {
+            /* Preserve caller's 8.3 short name or hardlink name in FullDllName (Win11 GetModuleFileName parity).
+             * If caller omitted ".dll" on a path whose basename has no '.', append ".dll" before normalizing. */
+            const char *sep = strrchr(name, '\\'), *sep2 = strrchr(name, '/');
+            if (sep2 && (!sep || sep2 > sep)) sep = sep2;
+            const char *base = sep ? sep + 1 : name;
+            std::string caller_name(name);
+            if (*base && !strchr(base, '.')) caller_name += ".dll";
+            WCHAR *wn = tt_u2w(caller_name.c_str(), -1);
             if (wn) {
                 typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
                 auto gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");

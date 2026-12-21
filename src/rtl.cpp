@@ -198,6 +198,9 @@ std::u16string group_from_str(const std::string &ip, const std::u16string &gstr,
     std::vector<int> sizes;
     for (char16_t c : gstr) if (c >= u'0' && c <= u'9') sizes.push_back((int)(c - u'0'));
     while (!sizes.empty() && sizes.front() == 0) sizes.erase(sizes.begin());
+    /* Win11 10.0.26100 LOCALE_SGROUPING: a single trailing ";0" repeats the preceding group size
+     * ("3;0"), whereas ";0;0" stops repeating and each additional ";0" emits an empty group separator
+     * ("2;0;0" -> "12345678,90", "2;0;0;0" -> "12345678,,90", "2;0;0;0;0" -> "12345678,,,90", locale.c:1598-1600). */
     bool repeat = false;
     if (!sizes.empty() && sizes.back() == 0) {
         sizes.pop_back();

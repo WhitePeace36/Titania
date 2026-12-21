@@ -1952,7 +1952,6 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
 {
     if (!s || !sl || dl < 0 || (dl && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if ((flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
-    if ((flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) == (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
     if (dl && s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }

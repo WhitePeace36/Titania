@@ -334,7 +334,7 @@ static const apiset_entry apiset_schema[] = {
 
 /* Binary search apiset_schema[] (strictly sorted by major-minor prefix before last '-') in O(log N),
  * enforcing Windows 10 revision upper bound (req_rev <= entry_rev, matching ApiSetpSearchForApiSet). */
-static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_high = nullptr)
+static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_high = nullptr, bool ignore_rev = false)
 {
     if (rev_too_high) *rev_too_high = false;
     if (!lname) return nullptr;
@@ -360,7 +360,7 @@ static const apiset_entry *apiset_schema_find(const char *lname, bool *rev_too_h
                     return nullptr;
                 if (r_req > r_ent) {
                     if (rev_too_high) *rev_too_high = true;
-                    return nullptr;
+                    if (!ignore_rev) return nullptr;
                 }
             }
             return &apiset_schema[mid];
@@ -1044,11 +1044,8 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresence(const UNICODE_STRING *ns, BO
         base_name_lower(name, lname, sizeof lname, false);
         bool has_rev = false;
         if ((!strncmp(lname, "api-", 4) || !strncmp(lname, "ext-", 4)) && contract_suffix(lname, &has_rev) && has_rev) {
-            bool rev_too_high = false;
-            const apiset_entry *e = apiset_schema_find(lname, &rev_too_high);
-            if (e) p = e->host != nullptr;
-            else if (rev_too_high) p = TRUE;
-            else p = apiset_resolve_host(lname) != nullptr;
+            const apiset_entry *e = apiset_schema_find(lname, nullptr, true);
+            p = e ? (e->host != nullptr) : (apiset_resolve_host(lname) != nullptr);
         }
     }
     memcpy(present, &p, sizeof p);
