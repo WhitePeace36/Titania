@@ -355,6 +355,14 @@ static HRESULT WINAPI hostile_get_clsid(void *self, CLSID *out) { (void)self; if
 static HRESULT WINAPI hostile_is_sys(void *self, DWORD *out) { (void)self; if (out) *out = g_hostile_mksys; return S_OK; }
 static HRESULT WINAPI hostile_stub(void *self) { (void)self; return E_NOTIMPL; }
 
+static void *g_fake_bc_param = NULL;
+static HRESULT WINAPI fake_bc_get_param(void *self, LPOLESTR key, IUnknown **out)
+{
+    (void)self; (void)key;
+    if (out) *out = (IUnknown *)g_fake_bc_param;
+    return S_OK;
+}
+
 struct FakeCom {
     void *vtbl;
     char pad[128];
@@ -545,7 +553,7 @@ static void test_com_vtable_hardening(void)
         fmk = NULL;
     }
 
-    /* 4. BindStatusCallbackHolder must reject hostile QI in _BSCB_Holder_ bindctx param */
+    /* 4. BindStatusCallbackHolder must reject hostile QI & bad-vtable cur in _BSCB_Holder_ */
     IBindCtx *bc = NULL;
     if (SUCCEEDED(CreateBindCtx(0, &bc)) && bc) {
         IBindCtx_RegisterObjectParam(bc, (LPOLESTR)L"_BSCB_Holder_", (IUnknown *)&hostile_obj);
@@ -553,6 +561,19 @@ static void test_com_vtable_hardening(void)
         CHECK(hr == E_FAIL || hr == S_OK, "RevokeBindStatusCallback(hostile _BSCB_Holder_) crashed or unexpected %#lx", (unsigned long)hr);
         IBindCtx_Release(bc);
     }
+    /* Fake IBindCtx returning null_slot0_obj for _BSCB_Holder_: RevokeBindStatusCallback must not crash on cur->Release() */
+    void *fake_bc_vtbl[16];
+    for (int i = 0; i < 16; i++) fake_bc_vtbl[i] = (void *)hostile_stub;
+    fake_bc_vtbl[0] = (void *)dummy_qi;
+    fake_bc_vtbl[1] = (void *)dummy_addref;
+    fake_bc_vtbl[2] = (void *)dummy_release;
+    fake_bc_vtbl[10] = (void *)fake_bc_get_param; /* IBindCtx::GetObjectParam */
+    struct FakeCom fake_bc_obj;
+    memset(&fake_bc_obj, 0, sizeof(fake_bc_obj));
+    fake_bc_obj.vtbl = fake_bc_vtbl;
+    g_fake_bc_param = &null_slot0_obj;
+    hr = RevokeBindStatusCallback((IBindCtx *)&fake_bc_obj, (IBindStatusCallback *)&null_slot3_obj);
+    CHECK(hr == E_FAIL, "RevokeBindStatusCallback(null_slot0 _BSCB_Holder_) expected E_FAIL got %#lx", (unsigned long)hr);
 
     CoUninitialize();
 }

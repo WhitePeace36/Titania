@@ -5259,7 +5259,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         HRESULT hr = E_FAIL_;
         if (com_vtbl_ok(cf, 4)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&fp); }
         if (com_vtbl_ok(cf, 3)) { tt::AppCall app; cf->Release(); }
-        if (FAILED(hr) || !fp || !com_vtbl_ok(fp, 11)) {
+        if (FAILED(hr) || !fp || !com_vtbl_ok(fp, 13)) {
             if (fp && com_vtbl_ok(fp, 3)) { tt::AppCall app; fp->Release(); }
             return false;
         }
@@ -5646,7 +5646,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             if (com_vtbl_ok(cf, 3)) { tt::AppCall app; cf->Release(); }
             if (FAILED(hr) || !proto) return FAILED(hr) ? hr : E_FAIL_;
         }
-        if (!com_vtbl_ok(proto, 11)) {
+        if (!com_vtbl_ok(proto, 13)) {
             if (proto && com_vtbl_ok(proto, 3)) { tt::AppCall app; proto->Release(); }
             if (agg_unk && com_vtbl_ok(agg_unk, 3)) { tt::AppCall app; agg_unk->Release(); }
             return E_FAIL_;
@@ -5701,7 +5701,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         tt::IUnknown *qtarget = sp_agg ? sp_agg.get() : static_cast<tt::IUnknown *>(sp_proto.get());
         HRESULT qex = E_NOINTERFACE;
         if (com_vtbl_ok(qtarget, 3)) { tt::AppCall app; qex = qtarget->QueryInterface(IID_IInternetProtocolEx_um, (void **)&proto_ex); }
-        if (SUCCEEDED(qex) && proto_ex && com_vtbl_ok(proto_ex, 12)) {
+        if (SUCCEEDED(qex) && proto_ex && com_vtbl_ok(proto_ex, 14)) {
             IUri_ *use_uri = pUri;
             IUri_ *created_uri = nullptr;
             if (!use_uri) {
@@ -10672,15 +10672,15 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
 
     auto *holder = new (std::nothrow) BindStatusCallbackHolder(pBSCb);
     if (!holder) {
-        if (prev_bsc) prev_bsc->Release();
+        if (prev_bsc && com_vtbl_ok(prev_bsc, 3)) { tt::AppCall app; prev_bsc->Release(); }
         return E_OUTOFMEMORY_;
     }
     HRESULT hr = pBC->RegisterObjectParam((WCHAR *)key, static_cast<IBindStatusCallbackHolder_um *>(holder));
     holder->Release();
     if (SUCCEEDED(hr)) {
         if (ppBSCBPrev) *ppBSCBPrev = prev_bsc;
-    } else if (prev_bsc) {
-        prev_bsc->Release();
+    } else if (prev_bsc && com_vtbl_ok(prev_bsc, 3)) {
+        tt::AppCall app; prev_bsc->Release();
     }
     return hr;
 }
@@ -10699,7 +10699,7 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     } else {
         match = com_same_object(cur, pBSCb);
     }
-    cur->Release();
+    if (com_vtbl_ok(cur, 3)) { tt::AppCall app; cur->Release(); }
     if (!match) return E_FAIL_;
     return pBC->RevokeObjectParam((WCHAR *)key);
 }

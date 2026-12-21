@@ -252,20 +252,6 @@ template <class D> class MonikerBase : public IMoniker {
     };
     ROTData rot_{ this };
     Marshal marshal_{ this };
-protected:
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
-        if (!match) return E_NOINTERFACE;
-        AddRef();
-        *out = static_cast<IMoniker *>(this);
-        return S_OK;
-    }
 public:
     MonikerBase()
     {
@@ -509,7 +495,10 @@ public:
         hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
             &clsid, nullptr, o.dwClassContext ? o.dwClassContext : 0x15, &IID_IPersistFile, (void **)&pf);
         if (hr < 0) return hr;
-        if (!pf || !tt_probe_com_iface(pf, 6, true)) return E_UNEXPECTED_;
+        if (!pf || !tt_probe_com_iface(pf, 6, true)) {
+            if (pf && tt_probe_com_iface(pf, 3, true)) { tt::AppCall app; pf->Release(); }
+            return E_UNEXPECTED_;
+        }
         { tt::AppCall app; hr = pf->Load((const WCHAR *)path.c_str(), o.grfMode); }
         if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(iid, out); }
         if (hr >= 0) { tt::AppCall app; bc->RegisterObjectBound((tt::IUnknown *)*out); }
@@ -791,7 +780,10 @@ public:
         IOleItemContainer *c = nullptr;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        if (!c || !tt_probe_com_iface(c, 7, true)) return E_UNEXPECTED_;
+        if (!c || !tt_probe_com_iface(c, 7, true)) {
+            if (c && tt_probe_com_iface(c, 3, true)) { tt::AppCall app; c->Release(); }
+            return E_UNEXPECTED_;
+        }
         DWORD spd = item_bind_speed(bc);
         { tt::AppCall app; hr = c->GetObject((WCHAR *)item.c_str(), spd, bc, iid, out); c->Release(); }
         return hr;
@@ -804,7 +796,10 @@ public:
         IOleItemContainer *c = nullptr;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        if (!c || !tt_probe_com_iface(c, 8, true)) return E_UNEXPECTED_;
+        if (!c || !tt_probe_com_iface(c, 8, true)) {
+            if (c && tt_probe_com_iface(c, 3, true)) { tt::AppCall app; c->Release(); }
+            return E_UNEXPECTED_;
+        }
         { tt::AppCall app; hr = c->GetObjectStorage((WCHAR *)item.c_str(), bc, iid, out); c->Release(); }
         return hr;
     }
@@ -854,7 +849,10 @@ public:
         IOleItemContainer *c = nullptr;
         { tt::AppCall app; hr = left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)&c); }
         if (hr < 0 || !c) return hr == E_NOINTERFACE ? S_FALSE : (hr < 0 ? hr : S_FALSE);
-        if (!tt_probe_com_iface(c, 9, true)) return E_UNEXPECTED_;
+        if (!tt_probe_com_iface(c, 9, true)) {
+            if (tt_probe_com_iface(c, 3, true)) { tt::AppCall app; c->Release(); }
+            return E_UNEXPECTED_;
+        }
         { tt::AppCall app; hr = c->IsRunning((WCHAR *)item.c_str()); c->Release(); }
         return hr;
     }
@@ -888,12 +886,18 @@ public:
         IOleItemContainer *c = nullptr;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        if (!c || !tt_probe_com_iface(c, 7, true)) return E_UNEXPECTED_;
+        if (!c || !tt_probe_com_iface(c, 7, true)) {
+            if (c && tt_probe_com_iface(c, 3, true)) { tt::AppCall app; c->Release(); }
+            return E_UNEXPECTED_;
+        }
         IParseDisplayName *pdn = nullptr;
         DWORD spd = item_bind_speed(bc);
         { tt::AppCall app; hr = c->GetObject((WCHAR *)item.c_str(), spd, bc, IID_IParseDisplayName, (void **)&pdn); c->Release(); }
         if (hr < 0 || !pdn) return hr;
-        if (!tt_probe_com_iface(pdn, 4, true)) return E_UNEXPECTED_;
+        if (!tt_probe_com_iface(pdn, 4, true)) {
+            if (tt_probe_com_iface(pdn, 3, true)) { tt::AppCall app; pdn->Release(); }
+            return E_UNEXPECTED_;
+        }
         { tt::AppCall app; hr = pdn->ParseDisplayName(bc, name, eaten, out); pdn->Release(); }
         return hr;
     }
