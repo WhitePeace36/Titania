@@ -773,7 +773,7 @@ static std::string normalize_conn_str(const std::string &s)
         }
         size_t ve = i;
         if (ke > ks) {
-            if (ke - ks == 3 && strncasecmp(s.c_str() + ks, "DSN", 3) == 0) out += "DSN";
+            if (ke - ks == 3 && tt_ascii_strncasecmp(s.c_str() + ks, "DSN", 3) == 0) out += "DSN";
             else out.append(s.c_str() + ks, ke - ks);
             out.push_back('=');
             out.append(s.c_str() + vs, ve - vs);
@@ -804,14 +804,14 @@ static void parse_conn_str_dsn_drv(const std::string &s, std::string &dsn_out, s
                 size_t ve = i;
                 if (i < s.size() && s[i] == '}') ++i;
                 while (i < s.size() && s[i] != ';') ++i;
-                if (ke - ks == 3 && strncasecmp(s.c_str() + ks, "DSN", 3) == 0 && dsn_out.empty()) dsn_out.assign(s.c_str() + vs, ve - vs);
-                else if (ke - ks == 6 && strncasecmp(s.c_str() + ks, "DRIVER", 6) == 0 && drv_out.empty()) drv_out.assign(s.c_str() + vs, ve - vs);
+                if (ke - ks == 3 && tt_ascii_strncasecmp(s.c_str() + ks, "DSN", 3) == 0 && dsn_out.empty()) dsn_out.assign(s.c_str() + vs, ve - vs);
+                else if (ke - ks == 6 && tt_ascii_strncasecmp(s.c_str() + ks, "DRIVER", 6) == 0 && drv_out.empty()) drv_out.assign(s.c_str() + vs, ve - vs);
             } else {
                 while (i < s.size() && s[i] != ';') ++i;
                 size_t ve = i;
                 while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t')) --ve;
-                if (ke - ks == 3 && strncasecmp(s.c_str() + ks, "DSN", 3) == 0 && dsn_out.empty()) dsn_out.assign(s.c_str() + vs, ve - vs);
-                else if (ke - ks == 6 && strncasecmp(s.c_str() + ks, "DRIVER", 6) == 0 && drv_out.empty()) drv_out.assign(s.c_str() + vs, ve - vs);
+                if (ke - ks == 3 && tt_ascii_strncasecmp(s.c_str() + ks, "DSN", 3) == 0 && dsn_out.empty()) dsn_out.assign(s.c_str() + vs, ve - vs);
+                else if (ke - ks == 6 && tt_ascii_strncasecmp(s.c_str() + ks, "DRIVER", 6) == 0 && drv_out.empty()) drv_out.assign(s.c_str() + vs, ve - vs);
             }
         }
         if (i < s.size() && s[i] == ';') ++i;
@@ -2494,7 +2494,7 @@ static bool conn_str_has_filedsn(const std::string &s)
         size_t start = i;
         while (i < s.size() && s[i] != '=' && s[i] != ';') ++i;
         if (i < s.size() && s[i] == '=' && (i - start) == 7) {
-            if (strncasecmp(s.c_str() + start, "FILEDSN", 7) == 0) return true;
+            if (tt_ascii_strncasecmp(s.c_str() + start, "FILEDSN", 7) == 0) return true;
         }
         while (i < s.size() && s[i] != ';') ++i;
     }

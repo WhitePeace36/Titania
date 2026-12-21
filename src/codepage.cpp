@@ -18,6 +18,7 @@
  */
 #include "codepage.h"
 #include "nls.h"
+#include "util/ascii.h"
 #include "util/base64.h"
 #include <atomic>
 #include <ctype.h>
@@ -597,8 +598,8 @@ static __attribute__((noinline)) acp_ctype *build_acp_ctype()
     return c;
 }
 static inline acp_ctype *acp_ct() { acp_ctype *c = acp_ctype_tab.load(std::memory_order_acquire); return c ? c : build_acp_ctype(); }
-unsigned char tt_acp_upper(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->up[b] : (unsigned char)toupper(b); }
-unsigned char tt_acp_lower(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->lo[b] : (unsigned char)tolower(b); }
+unsigned char tt_acp_upper(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->up[b] : (unsigned char)tt_ascii_toupper(b); }
+unsigned char tt_acp_lower(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->lo[b] : (unsigned char)tt_ascii_tolower(b); }
 unsigned tt_acp_class(unsigned char b) { acp_ctype *c = acp_ct(); return c ? c->cls[b] : 0; }
 /* CharUpperA / CharLowerA / CharUpperBuffA / CharLowerBuffA on an ANSI string: double-byte characters stay */
 void tt_acp_case(char *s, size_t n, bool upper)
@@ -619,7 +620,7 @@ static unsigned locale_oemcp(const char *v)
     if (!v || !*v || !strcmp(v, "C") || !strcmp(v, "POSIX") || !strncmp(v, "C.", 2)) v = "en-US";
     char name[64];
     size_t n = 0;
-    for (; v[n] && v[n] != '.' && v[n] != '@' && n + 1 < sizeof name; n++) name[n] = v[n] == '_' ? '-' : (char)tolower((unsigned char)v[n]);
+    for (; v[n] && v[n] != '.' && v[n] != '@' && n + 1 < sizeof name; n++) name[n] = v[n] == '_' ? '-' : (char)tt_ascii_tolower((unsigned char)v[n]);
     name[n] = 0;
     const char *at = strchr(v, '@');
     if (at && !strncmp(at, "@latin", 6) && n + 6 < sizeof name) {   /* sr_RS@latin: sr-Latn-RS */
@@ -684,7 +685,7 @@ static bool manifest_wants_utf8(const char *m, size_t n)
         if (j >= n || m[j] != '>' || m[j - 1] == '/') continue;   /* a closing tag or an empty element */
         j++;
         while (j < n && (m[j] == ' ' || m[j] == '\t' || m[j] == '\r' || m[j] == '\n')) j++;
-        if (n - j >= 5 && !strncasecmp(m + j, "UTF-8", 5)) {
+        if (n - j >= 5 && !tt_ascii_strncasecmp(m + j, "UTF-8", 5)) {
             size_t k = j + 5;
             while (k < n && (m[k] == ' ' || m[k] == '\t' || m[k] == '\r' || m[k] == '\n')) k++;
             if (k < n && m[k] == '<') return true;
@@ -705,7 +706,7 @@ static void code_pages(bool utf8_manifest, bool log, unsigned *acp_out, unsigned
     if (const char *v = getenv("TITANIA_ACP"); v && *v) {
         char *end;
         unsigned long c = strtoul(v, &end, 10);
-        if (!strcasecmp(v, "utf8") || !strcasecmp(v, "utf-8")) acp = oem = 65001;
+        if (!tt_ascii_strcasecmp(v, "utf8") || !tt_ascii_strcasecmp(v, "utf-8")) acp = oem = 65001;
         else if (!*end && (c == 65001 || tt_cp_find((unsigned)c))) {
             acp = (unsigned)c;
             if (ansi_of_oem(oem) != acp) oem = acp == 65001 ? 65001 : oem_of_ansi(acp);

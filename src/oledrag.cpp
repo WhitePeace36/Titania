@@ -22,6 +22,7 @@
 #include "user.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/k32_alloc.h"
 #include <new>
 #include <string>
@@ -95,8 +96,9 @@ struct DropBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IDropTarget_ *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };
@@ -383,9 +385,11 @@ struct IncomingRefs {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (t) t->Release();
-            if (data) data->Release();
+            IDropTarget_ *ut = t;
+            IDataObject_ *ud = data;
             delete this;
+            tt::com_release_safe(ut);
+            tt::com_release_safe(ud);
         }
     }
 };

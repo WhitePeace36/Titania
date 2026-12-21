@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "com.h"
@@ -266,11 +267,10 @@ Fn api_hl(const char *dll, const char *name)
 }
 
 template <class T>
-std::shared_ptr<T> make_com_ref_hl(T *p, bool addref = true)
+tt::ComBox<T> make_com_ref_hl(T *p, bool addref = true)
 {
     if (!p) return {};
-    if (addref) p->AddRef();
-    return std::shared_ptr<T>(p, [](T *q) { q->Release(); });
+    return addref ? tt::ComBox<T>::retain(p) : tt::ComBox<T>::adopt(p);
 }
 
 bool read_guest_wstr_hl(const WCHAR *p, std::u16string &out)
@@ -426,9 +426,9 @@ TT_GUID(IID_IBindStatusCallback_hl, 0x79EAC9C1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00
 class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl> {
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
     StdHlink *hlink_ = nullptr;
-    std::shared_ptr<IHlinkBrowseContext_hl> bc_ctx_;
-    std::shared_ptr<IBindStatusCallback_hl> inner_;
-    std::shared_ptr<IHlinkSite_hl> site_;
+    tt::ComBox<IHlinkBrowseContext_hl> bc_ctx_;
+    tt::ComBox<IBindStatusCallback_hl> inner_;
+    tt::ComBox<IHlinkSite_hl> site_;
     DWORD site_data_ = 0;
     DWORD grf_ = 0;
     std::u16string loc_;
@@ -439,17 +439,17 @@ class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl
     bool obj_handled_ = false;   /* OnObjectAvailable navigated: StdHlink::Navigate must not again (H1) */
     bool stop_handled_ = false;  /* OnStopBinding reported OnNavigationComplete */
 
-    std::shared_ptr<IBindStatusCallback_hl> snap_inner()
+    tt::ComBox<IBindStatusCallback_hl> snap_inner()
     {
         pthread_mutex_lock(&cb_lock_);
-        std::shared_ptr<IBindStatusCallback_hl> p = inner_;
+        tt::ComBox<IBindStatusCallback_hl> p = inner_;
         pthread_mutex_unlock(&cb_lock_);
         return p;
     }
 
 public:
     HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
-                  std::shared_ptr<IHlinkSite_hl> site, DWORD site_data,
+                  tt::ComBox<IHlinkSite_hl> site, DWORD site_data,
                   DWORD grf, std::u16string loc, bool has_loc, uint32_t nav_seq);
     ~HlinkAsyncBSC();
     void detach(bool *start_handled = nullptr, bool *obj_handled = nullptr, bool *stop_handled = nullptr);
@@ -471,7 +471,7 @@ public:
     {
         pthread_mutex_lock(&cb_lock_);
         start_handled_ = true;
-        std::shared_ptr<IBindStatusCallback_hl> in = inner_;
+        tt::ComBox<IBindStatusCallback_hl> in = inner_;
         pthread_mutex_unlock(&cb_lock_);
         return in ? in->OnStartBinding(dwReserved, pib) : S_OK;
     }
@@ -503,8 +503,8 @@ public:
     }
     HRESULT WINAPI OnObjectAvailable(const GUID &riid, tt::IUnknown *punk) override
     {
-        std::shared_ptr<IBindStatusCallback_hl> in;
-        std::shared_ptr<IHlinkBrowseContext_hl> bc;
+        tt::ComBox<IBindStatusCallback_hl> in;
+        tt::ComBox<IHlinkBrowseContext_hl> bc;
         DWORD grf = 0;
         std::u16string loc;
         bool hl = false, nav = false;
@@ -529,9 +529,9 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
     friend class StdHlinkPersist;
     friend class HlinkAsyncBSC;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::shared_ptr<IHlinkSite_hl> site_;
+    tt::ComBox<IHlinkSite_hl> site_;
     DWORD site_data_ = 0;
-    std::shared_ptr<ttcom::IMoniker> moniker_;
+    tt::ComBox<ttcom::IMoniker> moniker_;
     std::u16string location_;
     bool has_location_ = false;
     std::u16string friendly_;
@@ -553,8 +553,8 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
     {
         *out = nullptr;
         pthread_mutex_lock(&lock_);
-        std::shared_ptr<ttcom::IMoniker> mk = moniker_;
-        std::shared_ptr<IHlinkSite_hl> site = site_;
+        tt::ComBox<ttcom::IMoniker> mk = moniker_;
+        tt::ComBox<IHlinkSite_hl> site = site_;
         DWORD sd = site_data_;
         bool is_abs = absolute_;
         pthread_mutex_unlock(&lock_);
@@ -620,9 +620,9 @@ public:
 
     HRESULT WINAPI SetHlinkSite(IHlinkSite_hl *pihlSite, DWORD dwSiteData) override
     {
-        std::shared_ptr<IHlinkSite_hl> next = make_com_ref_hl(pihlSite);
+        tt::ComBox<IHlinkSite_hl> next = make_com_ref_hl(pihlSite);
         pthread_mutex_lock(&lock_);
-        std::shared_ptr<IHlinkSite_hl> old = std::move(site_);
+        tt::ComBox<IHlinkSite_hl> old = std::move(site_);
         site_ = std::move(next);
         site_data_ = dwSiteData;
         pthread_mutex_unlock(&lock_);
@@ -636,7 +636,7 @@ public:
         *ppihlSite = nullptr;
         if (!pdwSiteData || !tt_mem_writable(pdwSiteData, sizeof(DWORD))) return E_INVALIDARG_;
         pthread_mutex_lock(&lock_);
-        std::shared_ptr<IHlinkSite_hl> s = site_;
+        tt::ComBox<IHlinkSite_hl> s = site_;
         DWORD d = site_data_;
         pthread_mutex_unlock(&lock_);
         if (s) {
@@ -658,13 +658,13 @@ public:
                 has_loc = !loc.empty();
             }
         }
-        std::shared_ptr<ttcom::IMoniker> next_mk;
+        tt::ComBox<ttcom::IMoniker> next_mk;
         bool abs = false;
         if ((grfHLSETF & HLINKSETF_TARGET_) && pimkTarget) {
             next_mk = make_com_ref_hl(pimkTarget);
             abs = probe_moniker_absolute(next_mk.get(), true);
         }
-        std::shared_ptr<ttcom::IMoniker> old;
+        tt::ComBox<ttcom::IMoniker> old;
         pthread_mutex_lock(&lock_);
         if (grfHLSETF & HLINKSETF_TARGET_) {
             old = std::move(moniker_);
@@ -698,7 +698,7 @@ public:
                 if (FAILED(rhr)) return rhr;
             } else {
                 pthread_mutex_lock(&lock_);
-                std::shared_ptr<ttcom::IMoniker> mk = moniker_;
+                tt::ComBox<ttcom::IMoniker> mk = moniker_;
                 pthread_mutex_unlock(&lock_);
                 if (mk) mk->AddRef();
                 *ppimkTarget = mk.get();
@@ -724,7 +724,7 @@ public:
     HRESULT WINAPI SetStringReference(DWORD grfHLSETF, const WCHAR *pwzTarget, const WCHAR *pwzLocation) override
     {
         if (!(grfHLSETF & (HLINKSETF_TARGET_ | HLINKSETF_LOCATION_))) return E_INVALIDARG_;
-        std::shared_ptr<ttcom::IMoniker> next_mk;
+        tt::ComBox<ttcom::IMoniker> next_mk;
         bool abs = false;
         if (grfHLSETF & HLINKSETF_TARGET_) {
             if (pwzTarget) {
@@ -747,7 +747,7 @@ public:
                 has_loc = !loc.empty();
             }
         }
-        std::shared_ptr<ttcom::IMoniker> old;
+        tt::ComBox<ttcom::IMoniker> old;
         pthread_mutex_lock(&lock_);
         if (grfHLSETF & HLINKSETF_TARGET_) {
             old = std::move(moniker_);
@@ -900,7 +900,7 @@ public:
             pthread_mutex_unlock(&lock_);
             return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
         }
-        std::shared_ptr<IHlinkSite_hl> site = site_;
+        tt::ComBox<IHlinkSite_hl> site = site_;
         DWORD sd = site_data_;
         std::u16string loc = location_;
         bool hl = has_location_;
@@ -1037,7 +1037,7 @@ StdHlinkPersist::StdHlinkPersist(StdHlink *owner) : owner_(owner) { owner_->AddR
 StdHlinkPersist::~StdHlinkPersist() { owner_->Release(); }
 
 HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
-                             std::shared_ptr<IHlinkSite_hl> site, DWORD site_data,
+                             tt::ComBox<IHlinkSite_hl> site, DWORD site_data,
                              DWORD grf, std::u16string loc, bool has_loc, uint32_t nav_seq)
     : hlink_(hl), bc_ctx_(make_com_ref_hl(bc)), inner_(make_com_ref_hl(inner)),
       site_(std::move(site)), site_data_(site_data), grf_(grf),
@@ -1049,9 +1049,9 @@ HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStat
 void HlinkAsyncBSC::detach(bool *start_handled, bool *obj_handled, bool *stop_handled)
 {
     StdHlink *hl = nullptr;
-    std::shared_ptr<IHlinkBrowseContext_hl> bc;
-    std::shared_ptr<IBindStatusCallback_hl> in;
-    std::shared_ptr<IHlinkSite_hl> site;
+    tt::ComBox<IHlinkBrowseContext_hl> bc;
+    tt::ComBox<IBindStatusCallback_hl> in;
+    tt::ComBox<IHlinkSite_hl> site;
     bool was_active = false;
     {
         pthread_mutex_lock(&cb_lock_);
@@ -1079,9 +1079,9 @@ HlinkAsyncBSC::~HlinkAsyncBSC()
 HRESULT WINAPI HlinkAsyncBSC::OnStopBinding(HRESULT hresult, const WCHAR *szError)
 {
     StdHlink *hl = nullptr;
-    std::shared_ptr<IHlinkBrowseContext_hl> bc;
-    std::shared_ptr<IBindStatusCallback_hl> in;
-    std::shared_ptr<IHlinkSite_hl> site;
+    tt::ComBox<IHlinkBrowseContext_hl> bc;
+    tt::ComBox<IBindStatusCallback_hl> in;
+    tt::ComBox<IHlinkSite_hl> site;
     DWORD sd = 0;
     bool was_active = false;
     {
@@ -1153,7 +1153,7 @@ HRESULT WINAPI StdHlinkPersist::Save(IStream_hl *pStm, BOOL fClearDirty)
     (void)fClearDirty;
     if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG_;
     pthread_mutex_lock(&owner_->lock_);
-    std::shared_ptr<ttcom::IMoniker> mk = owner_->moniker_;
+    tt::ComBox<ttcom::IMoniker> mk = owner_->moniker_;
     bool hf = owner_->has_friendly_, hl = owner_->has_location_, hfr = owner_->has_frame_;
     std::u16string fn = owner_->friendly_, loc = owner_->location_, fr = owner_->frame_;
     bool abs = owner_->absolute_;
@@ -1194,7 +1194,7 @@ HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
 
     std::u16string fn, fr, loc;
     bool hf = false, hfr = false, hl = false;
-    std::shared_ptr<ttcom::IMoniker> mk;
+    tt::ComBox<ttcom::IMoniker> mk;
 
     if (flags & 0x10) { hr = read_len_str(pStm, fn); if (FAILED(hr)) return hr; hf = true; }
     if (flags & 0x80) { hr = read_len_str(pStm, fr); if (FAILED(hr)) return hr; hfr = true; }
@@ -1212,7 +1212,7 @@ HRESULT WINAPI StdHlinkPersist::Load(IStream_hl *pStm)
         hl = true;
     }
 
-    std::shared_ptr<ttcom::IMoniker> old;
+    tt::ComBox<ttcom::IMoniker> old;
     pthread_mutex_lock(&owner_->lock_);
     old = std::move(owner_->moniker_);
     owner_->moniker_ = std::move(mk);
@@ -1314,12 +1314,12 @@ public:
 class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlinkBrowseContext_hl> {
     struct RegEntry {
         DWORD cookie;
-        std::shared_ptr<tt::IUnknown> unk;
-        std::shared_ptr<ttcom::IMoniker> mk;
+        tt::ComBox<tt::IUnknown> unk;
+        tt::ComBox<ttcom::IMoniker> mk;
     };
     struct StackEntry {
         ULONG hlid;
-        std::shared_ptr<IHlink_hl> link;
+        tt::ComBox<IHlink_hl> link;
     };
 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1347,7 +1347,7 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
         }
     }
 
-    static HRESULT make_hlink(ttcom::IMoniker *mk, const WCHAR *loc, const WCHAR *fn, std::shared_ptr<IHlink_hl> &out)
+    static HRESULT make_hlink(ttcom::IMoniker *mk, const WCHAR *loc, const WCHAR *fn, tt::ComBox<IHlink_hl> &out)
     {
         StdHlink *hl = new StdHlink();
         HRESULT hr = hl->SetMonikerReference(HLINKSETF_TARGET_ | HLINKSETF_LOCATION_, mk, loc);
@@ -1403,8 +1403,8 @@ public:
         (void)reserved;
         if (!piunk || !pimk || !pdwRegister) return E_INVALIDARG_;
         if (!tt_mem_writable(pdwRegister, sizeof(DWORD))) return E_POINTER;
-        std::shared_ptr<tt::IUnknown> u = make_com_ref_hl(piunk);
-        std::shared_ptr<ttcom::IMoniker> m = make_com_ref_hl(pimk);
+        tt::ComBox<tt::IUnknown> u = make_com_ref_hl(piunk);
+        tt::ComBox<ttcom::IMoniker> m = make_com_ref_hl(pimk);
         pthread_mutex_lock(&lock_);
         DWORD c = next_cookie_++;
         regs_.push_back({ c, std::move(u), std::move(m) });
@@ -1436,8 +1436,8 @@ public:
 
     HRESULT WINAPI Revoke(DWORD dwRegister) override
     {
-        std::shared_ptr<tt::IUnknown> u;
-        std::shared_ptr<ttcom::IMoniker> m;
+        tt::ComBox<tt::IUnknown> u;
+        tt::ComBox<ttcom::IMoniker> m;
         bool found = false;
         pthread_mutex_lock(&lock_);
         for (size_t i = 0; i < regs_.size(); i++) {
@@ -1498,7 +1498,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
 
-        std::shared_ptr<IHlink_hl> hl;
+        tt::ComBox<IHlink_hl> hl;
         HRESULT hr = make_hlink(pimkTarget, pwzLocation, pwzFriendlyName, hl);
         if (FAILED(hr)) return hr;
         pthread_mutex_lock(&lock_);
@@ -1521,10 +1521,10 @@ public:
             if (puHLID) { ULONG z = HLID_INVALID_; memcpy(puHLID, &z, sizeof z); }
             return S_OK;
         }
-        std::shared_ptr<IHlink_hl> hl;
+        tt::ComBox<IHlink_hl> hl;
         HRESULT hr = make_hlink(pimkTarget, pwzLocation, pwzFriendlyName, hl);
         if (FAILED(hr)) return hr;
-        std::vector<std::shared_ptr<IHlink_hl>> dropped;
+        std::vector<tt::ComBox<IHlink_hl>> dropped;
         ULONG id = 0;
         pthread_mutex_lock(&lock_);
         if (current_idx_ >= 0 && current_idx_ + 1 < (int)stack_.size()) {
@@ -1546,7 +1546,7 @@ public:
     {
         pthread_mutex_lock(&lock_);
         int idx = resolve_idx_locked(uHLID);
-        std::shared_ptr<IHlink_hl> hl = (idx >= 0) ? stack_[(size_t)idx].link : nullptr;
+        tt::ComBox<IHlink_hl> hl = (idx >= 0) ? stack_[(size_t)idx].link : nullptr;
         pthread_mutex_unlock(&lock_);
         if (!hl) return E_INVALIDARG_;
         HRESULT hr = hl->SetMonikerReference(HLINKSETF_TARGET_ | HLINKSETF_LOCATION_, pimkTarget, pwzLocation);
@@ -1599,7 +1599,7 @@ public:
         *ppihl = nullptr;
         pthread_mutex_lock(&lock_);
         int idx = resolve_idx_locked(uHLID);
-        std::shared_ptr<IHlink_hl> hl = (idx >= 0) ? stack_[(size_t)idx].link : nullptr;
+        tt::ComBox<IHlink_hl> hl = (idx >= 0) ? stack_[(size_t)idx].link : nullptr;
         pthread_mutex_unlock(&lock_);
         if (!hl) return E_FAIL_;
         hl->AddRef();

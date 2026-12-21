@@ -2996,13 +2996,18 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     if (!upath) return kErrPathNotFound;
     bool is_import = (ulFlags & 0x01u /* CREATE_FOR_IMPORT */) != 0;
     int fd = is_import
-        ? open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
-        : open(upath, O_RDONLY | O_CLOEXEC);
+        ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
+        : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     int saved_errno = errno;
     free(upath);
     if (fd < 0) {
         return (saved_errno == ENOENT) ? kErrAccessDenied
              : (saved_errno == ENOTDIR) ? kErrPathNotFound : kErrAccessDenied;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (is_import && ftruncate(fd, 0) != 0)) {
+        close(fd);
+        return kErrAccessDenied;
     }
     auto *ctx = new (std::nothrow) FeRawCtx();
     if (!ctx) { close(fd); return kErrNotEnoughMemory; }
@@ -4629,17 +4634,33 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
     if (!upath) return BCP_FAIL;
     LONG rows = 0;
     if (dir == BCP_DB_IN) {
-        FILE *f = fopen(upath, "rbe");
+        int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         free(upath);
-        if (!f) return BCP_FAIL;
+        if (fd < 0) return BCP_FAIL;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (64ull << 20)) {
+            close(fd);
+            return BCP_FAIL;
+        }
+        FILE *f = fdopen(fd, "rb");
+        if (!f) { close(fd); return BCP_FAIL; }
         char line[4096];
-        while (fgets(line, sizeof(line), f)) rows++;
+        uint64_t seen = 0;
+        while (seen < (64ull << 20) && fgets(line, sizeof(line), f)) {
+            seen += strlen(line);
+            rows++;
+        }
         fclose(f);
     } else {
-        FILE *f = fopen(upath, "wbe");
+        int fd = open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
         free(upath);
-        if (!f) return BCP_FAIL;
-        fclose(f);
+        if (fd < 0) return BCP_FAIL;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ftruncate(fd, 0) != 0) {
+            close(fd);
+            return BCP_FAIL;
+        }
+        close(fd);
     }
     {
         tt::ScopedLock lk(g_bcp_lock);
@@ -4664,9 +4685,16 @@ static WINAPI INT tt_bcp_writefmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
-    FILE *f = fopen(upath, "wbe");
+    int fd = open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     free(upath);
-    if (!f) return BCP_FAIL;
+    if (fd < 0) return BCP_FAIL;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ftruncate(fd, 0) != 0) {
+        close(fd);
+        return BCP_FAIL;
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); return BCP_FAIL; }
     fprintf(f, "10.0\n%zu\n", fmts.size());
     for (size_t i = 0; i < fmts.size(); i++) {
         fprintf(f, "%zu %u %d %ld %d\n", i + 1, (unsigned)fmts[i].data_type,
@@ -4695,9 +4723,16 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     std::string utf8 = tt_u16_to_utf8(path);
     char *upath = tt_win_to_unix(utf8.c_str());
     if (!upath) return BCP_FAIL;
-    FILE *f = fopen(upath, "rbe");
+    int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     free(upath);
-    if (!f) return BCP_FAIL;
+    if (fd < 0) return BCP_FAIL;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (4ull << 20)) {
+        close(fd);
+        return BCP_FAIL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return BCP_FAIL; }
     char ver[64] = {};
     unsigned long ncols = 0;
     if (!fgets(ver, sizeof(ver), f) || fscanf(f, "%lu", &ncols) != 1 || ncols > 4096) {

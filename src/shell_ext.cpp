@@ -15,6 +15,7 @@
 #include "lnk.h"
 #include "fingerprint.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
@@ -300,10 +301,15 @@ static int host_open_path(const std::u16string &win, int depth)
                                                 ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".cpl", ".msc", ".jar", ".reg", ".inf", ".dll", ".sys" };
     for (const char *x : win_programs) if (!strcasecmp(ext, x)) return 1155;
     if (S_ISREG(st.st_mode)) {   /* a host program by content, whatever its name and mode (review R4) */
-        int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         char m[64] = {};
         ssize_t n = 0;
-        if (fd >= 0) { do { n = read(fd, m, sizeof m - 1); } while (n < 0 && errno == EINTR); close(fd); }
+        if (fd >= 0) {
+            struct stat fst = {};
+            if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); return 1155; }
+            do { n = read(fd, m, sizeof m - 1); } while (n < 0 && errno == EINTR);
+            close(fd);
+        }
         const char *b = m;
         if (n >= 3 && !memcmp(b, "\xEF\xBB\xBF", 3)) b += 3;
         while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
@@ -313,9 +319,17 @@ static int host_open_path(const std::u16string &win, int depth)
     }
     if (S_ISREG(st.st_mode) && !strcasecmp(ext, ".url")) {
         if (depth) return 1155;   /* a shortcut to a shortcut */
-        FILE *f = fopen(target.c_str(), "rbe");
+        int ufd = open(target.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        struct stat ust = {};
+        FILE *f = nullptr;
+        if (ufd >= 0) {
+            if (fstat(ufd, &ust) == 0 && S_ISREG(ust.st_mode) && ust.st_size <= (1ll << 20))
+                f = fdopen(ufd, "rb");
+            if (!f) close(ufd);
+        }
         char line[4096]; bool sect = false; std::string url;
-        while (f && fgets(line, sizeof line, f)) {
+        size_t total_lines = 0;
+        while (f && ++total_lines <= 4096 && fgets(line, sizeof line, f)) {
             char *s = line; while (*s == ' ' || *s == '\t') s++;
             size_t n = strcspn(s, "\r\n"); s[n] = 0;
             if (*s == '[') { sect = !strncasecmp(s, "[InternetShortcut]", 18); continue; }
@@ -675,11 +689,11 @@ static int shell_execute(SEIW *e, int depth = 0)
             char *up = tt_win_to_unix(f8.c_str());
             std::vector<uint8_t> bytes;
             if (up) {
-                int fd = open(up, O_RDONLY | O_CLOEXEC);
+                int fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
                 free(up);
                 if (fd >= 0) {
                     struct stat st = {};
-                    if (!fstat(fd, &st) && st.st_size > 0 && st.st_size <= 4 * 1024 * 1024) {
+                    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 4 * 1024 * 1024) {
                         bytes.resize((size_t)st.st_size);
                         size_t got = 0;
                         while (got < bytes.size()) {
@@ -1506,8 +1520,9 @@ struct PropStoreBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            tt::IUnknown *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };

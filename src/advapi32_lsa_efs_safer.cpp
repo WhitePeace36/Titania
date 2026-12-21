@@ -2334,8 +2334,14 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
     ini_path += "desktop.ini";
 
     std::string existing;
-    int rfd = open(ini_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int rfd = open(ini_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (rfd >= 0) {
+        struct stat rst{};
+        if (fstat(rfd, &rst) != 0 || !S_ISREG(rst.st_mode)) {
+            close(rfd);
+            tt_set_last_error(ERR_ACCESS_DENIED_);
+            return FALSE;
+        }
         char buf[4096];
         for (;;) {
             ssize_t n = read(rfd, buf, sizeof(buf));
@@ -2355,8 +2361,14 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
     }
 
     std::string updated = update_desktop_ini_encryption(existing, disable);
-    int fd = open(ini_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+    int fd = open(ini_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) {
+        tt_set_last_error(ERR_ACCESS_DENIED_);
+        return FALSE;
+    }
+    struct stat wst{};
+    if (fstat(fd, &wst) != 0 || !S_ISREG(wst.st_mode) || ftruncate(fd, 0) != 0) {
+        close(fd);
         tt_set_last_error(ERR_ACCESS_DENIED_);
         return FALSE;
     }

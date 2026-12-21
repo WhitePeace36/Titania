@@ -169,6 +169,7 @@ struct TxStagedFile {
     std::string stage_unix;
     std::u16string stage_win;
     bool deleted = false;
+    bool noreplace = false;
 };
 
 struct tx_state {

@@ -26,6 +26,7 @@
 #include "oleauto.h"
 #include "user.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 extern HWND tt_user_focus_window(void);
 #include <math.h>
@@ -1073,8 +1074,9 @@ struct ProviderHolder {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (prov) { tt::AppCall app; prov->Release(); }
+            IRawElementProviderSimple_ *p = prov;
             delete this;
+            tt::com_release_safe(p);
         }
     }
 };
@@ -1131,16 +1133,25 @@ struct UiaEventSub {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (root_prov_holder) root_prov_holder->release();
-            if (com_ev_handler) { tt::AppCall app; com_ev_handler->Release(); }
-            if (com_prop_handler) { tt::AppCall app; com_prop_handler->Release(); }
-            if (com_struct_handler) { tt::AppCall app; com_struct_handler->Release(); }
-            if (com_focus_handler) { tt::AppCall app; com_focus_handler->Release(); }
-            if (com_textedit_handler) { tt::AppCall app; com_textedit_handler->Release(); }
-            if (com_changes_handler) { tt::AppCall app; com_changes_handler->Release(); }
-            if (com_notif_handler) { tt::AppCall app; com_notif_handler->Release(); }
-            if (com_activetext_handler) { tt::AppCall app; com_activetext_handler->Release(); }
+            ProviderHolder *rph = root_prov_holder;
+            auto *ev = com_ev_handler;
+            auto *pr = com_prop_handler;
+            auto *st = com_struct_handler;
+            auto *fo = com_focus_handler;
+            auto *te = com_textedit_handler;
+            auto *ch = com_changes_handler;
+            auto *no = com_notif_handler;
+            auto *at = com_activetext_handler;
             delete this;
+            if (rph) rph->release();
+            tt::com_release_safe(ev);
+            tt::com_release_safe(pr);
+            tt::com_release_safe(st);
+            tt::com_release_safe(fo);
+            tt::com_release_safe(te);
+            tt::com_release_safe(ch);
+            tt::com_release_safe(no);
+            tt::com_release_safe(at);
         }
     }
 };
@@ -6577,8 +6588,8 @@ public:
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (r == 0) {
-            if (old) old->Release();
             delete this;
+            tt::com_release_safe(old);
         }
         return (ULONG)r;
     }
@@ -6625,8 +6636,8 @@ public:
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (r == 0) {
-            if (old) old->Release();
             delete this;
+            tt::com_release_safe(old);
         }
         return (ULONG)r;
     }

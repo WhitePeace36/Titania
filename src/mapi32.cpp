@@ -8,6 +8,7 @@
  * namespace) so GCC -O2 cannot IPA-devirtualize guest vtable calls.
  */
 #include "titania.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "nls.h"
 #include "com.h"
@@ -1637,13 +1638,13 @@ struct MapiMemoryStream final : IStream_ {
     std::string path_;
     bool delete_on_close_ = false;
     bool writable_ = true;
-    std::shared_ptr<IStream_> rtf_backing_; /* non-null when opened with WrapCompressedRTFStream(MAPI_MODIFY) */
+    tt::ComBox<IStream_> rtf_backing_; /* non-null when opened with WrapCompressedRTFStream(MAPI_MODIFY) */
     bool rtf_dirty_ = false;
 
     HRESULT flush_rtf_locked() {
         if (!rtf_backing_ || !rtf_dirty_) return S_OK;
         std::vector<uint8_t> copy = data_;
-        std::shared_ptr<IStream_> back = rtf_backing_;
+        tt::ComBox<IStream_> back = rtf_backing_;
         rtf_dirty_ = false;
         pthread_mutex_unlock(&mu_);
         HRESULT hr = S_OK;
@@ -1663,7 +1664,7 @@ struct MapiMemoryStream final : IStream_ {
     }
 
     ~MapiMemoryStream() {
-        std::shared_ptr<IStream_> drop_back;
+        tt::ComBox<IStream_> drop_back;
         pthread_mutex_lock(&mu_);
         if (rtf_backing_) {
             (void)flush_rtf_locked();
@@ -2228,8 +2229,7 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     MapiMemoryStream *out = new (std::nothrow) MapiMemoryStream();
     if (!out) return MAPI_E_NOT_ENOUGH_MEMORY;
     if (modify) {
-        src->AddRef();
-        out->rtf_backing_ = std::shared_ptr<IStream_>(src, [](IStream_ *s) { if (s) s->Release(); });
+        out->rtf_backing_ = tt::ComBox<IStream_>::retain(src);
     } else if (!raw.empty()) {
         if (!decompress_lzfu(raw.data(), raw.size(), out->data_)) {
             delete out;

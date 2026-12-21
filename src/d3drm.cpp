@@ -4,6 +4,7 @@
  * devices, viewports, wraps, animations, and typed object arrays).
  */
 #include "titania.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
@@ -62,8 +63,9 @@ public:
         ComHolder<T> *old = h_;
         h_ = nullptr;
         if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (old->ptr) old->ptr->Release();
+            T *p = old->ptr;
             delete old;
+            tt::com_release_safe(p);
         }
     }
     void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
@@ -74,7 +76,7 @@ template <typename T> static ComBox<T> adopt_com(T *p)
 {
     if (!p) return {};
     auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) { p->Release(); return {}; }
+    if (!h) { tt::com_release_safe(p); return {}; }
     return ComBox<T>(h);
 }
 template <typename T> static ComBox<T> retain_com(T *p)
@@ -4025,8 +4027,9 @@ class D3DRM_D3DDevice1 final {
         void drop()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (ptr) ptr->Release();
+                tt::IUnknown *p = ptr;
                 delete this;
+                tt::com_release_safe(p);
             }
         }
     };

@@ -22,6 +22,44 @@ static inline constexpr uint32_t tt_ascii_toupper(uint32_t c)
     return (c >= 'a' && c <= 'z') ? (c - 32u) : c;
 }
 
+static inline int tt_ascii_strcasecmp(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        uint32_t ca = tt_ascii_tolower(static_cast<unsigned char>(*a));
+        uint32_t cb = tt_ascii_tolower(static_cast<unsigned char>(*b));
+        if (ca != cb) return static_cast<int>(ca) - static_cast<int>(cb);
+        if (!ca) return 0;
+    }
+}
+
+static inline int tt_ascii_strncasecmp(const char *a, const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint32_t ca = tt_ascii_tolower(static_cast<unsigned char>(a[i]));
+        uint32_t cb = tt_ascii_tolower(static_cast<unsigned char>(b[i]));
+        if (ca != cb) return static_cast<int>(ca) - static_cast<int>(cb);
+        if (!ca) return 0;
+    }
+    return 0;
+}
+
+static inline const char *tt_ascii_strcasestr(const char *hay, const char *needle)
+{
+    if (!*needle) return hay;
+    uint32_t first = tt_ascii_tolower(static_cast<unsigned char>(*needle));
+    for (; *hay; hay++) {
+        if (tt_ascii_tolower(static_cast<unsigned char>(*hay)) != first) continue;
+        const char *h = hay + 1, *n = needle + 1;
+        while (*n && tt_ascii_tolower(static_cast<unsigned char>(*h)) ==
+                     tt_ascii_tolower(static_cast<unsigned char>(*n))) {
+            h++;
+            n++;
+        }
+        if (!*n) return hay;
+    }
+    return nullptr;
+}
+
 static inline std::string tt_ascii_lower_str(std::string_view s)
 {
     std::string r(s);

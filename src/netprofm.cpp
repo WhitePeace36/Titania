@@ -12,6 +12,7 @@
  * INetworkCostManager reports an unrestricted network.
  */
 #include "titania.h"
+#include "util/com_box.h"
 #include "util/filetime.h"
 #include "com.h"
 #include "oleauto.h"
@@ -310,8 +311,9 @@ struct SinkBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IUnknown *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };

@@ -11,11 +11,14 @@
 #include "user.h"
 #include "util/endian.h"
 #include "util/k32_alloc.h"
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <math.h>
 #include <string>
 #include <unordered_map>
@@ -1238,9 +1241,16 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
     std::u16string wp((const char16_t *)p, n);
     tt::U8 u8((const WCHAR *)wp.c_str());
     char *up = tt_win_to_unix(u8.c_str());
-    FILE *fp = up ? fopen(up, "rbe") : nullptr;
+    int fd = up ? open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
     free(up);
-    if (!fp) return false;
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 12 || (uint64_t)st.st_size > (64ull << 20)) {
+        close(fd);
+        return false;
+    }
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) { close(fd); return false; }
     uint8_t hdr[12];
     if (fread(hdr, 1, 12, fp) != 12) { fclose(fp); return false; }
     uint32_t sfnt = tt_rd32_be(hdr);

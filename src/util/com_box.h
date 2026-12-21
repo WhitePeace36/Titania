@@ -1,0 +1,120 @@
+/*
+ * Hardened refcounted box for guest/host COM interface pointers.
+ * Always deletes the host box BEFORE calling Release() inside tt::AppCall so
+ * SEH unwinds in guest Release() never leak host boxes and faulting vtables
+ * never escalate to tt_host_fault_fatal.
+ */
+#ifndef TT_COM_BOX_H
+#define TT_COM_BOX_H
+
+#include "titania.h"
+#include "guest_probe.h"
+#include <cstddef>
+#include <new>
+#include <stdint.h>
+#include <string.h>
+
+namespace tt {
+
+template <typename T>
+inline void com_release_safe(T *p)
+{
+    if (!p || !tt_probe_com_iface(p, 3, false)) return;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, p, sizeof(void *));
+    const void *rel = nullptr;
+    memcpy(&rel, static_cast<const uint8_t *>(vtbl) + 2 * sizeof(void *), sizeof(void *));
+    if (!rel || !tt_mem_readable(rel, 1)) return;
+    tt::AppCall app;
+    p->Release();
+}
+
+template <typename T>
+inline void com_addref_safe(T *p)
+{
+    if (!p || !tt_probe_com_iface(p, 3, false)) return;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, p, sizeof(void *));
+    const void *ar = nullptr;
+    memcpy(&ar, static_cast<const uint8_t *>(vtbl) + sizeof(void *), sizeof(void *));
+    if (!ar || !tt_mem_readable(ar, 1)) return;
+    tt::AppCall app;
+    p->AddRef();
+}
+
+template <typename T>
+struct ComBoxNode {
+    LONG refs = 1;
+    T *ptr = nullptr;
+    explicit ComBoxNode(T *p) : ptr(p) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void addref() { pin(); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr;
+            delete this;
+            com_release_safe(p);
+        }
+    }
+    void unpin() { release(); }
+    static ComBoxNode *adopt(T *owned)
+    {
+        if (!owned) return nullptr;
+        auto *n = new (std::nothrow) ComBoxNode(owned);
+        if (!n) com_release_safe(owned);
+        return n;
+    }
+    static ComBoxNode *retain(T *p)
+    {
+        if (!p) return nullptr;
+        com_addref_safe(p);
+        return adopt(p);
+    }
+};
+
+template <typename T>
+class ComBox {
+    ComBoxNode<T> *h_ = nullptr;
+public:
+    ComBox() = default;
+    ComBox(std::nullptr_t) noexcept {}
+    explicit ComBox(ComBoxNode<T> *h) noexcept : h_(h) {}
+    ComBox(const ComBox &o) : h_(o.h_) { if (h_) h_->pin(); }
+    ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
+    ComBox &operator=(const ComBox &o)
+    {
+        if (this != &o) {
+            if (o.h_) o.h_->pin();
+            reset();
+            h_ = o.h_;
+        }
+        return *this;
+    }
+    ComBox &operator=(ComBox &&o) noexcept
+    {
+        if (this != &o) { reset(); h_ = o.h_; o.h_ = nullptr; }
+        return *this;
+    }
+    ~ComBox() { reset(); }
+    void reset()
+    {
+        ComBoxNode<T> *old = h_;
+        h_ = nullptr;
+        if (old) old->release();
+    }
+    void swap(ComBox &o) noexcept { ComBoxNode<T> *t = h_; h_ = o.h_; o.h_ = t; }
+    explicit operator bool() const { return h_ != nullptr; }
+    bool operator==(std::nullptr_t) const { return !h_; }
+    bool operator!=(std::nullptr_t) const { return h_ != nullptr; }
+    bool operator==(const ComBox &o) const { return get() == o.get(); }
+    bool operator!=(const ComBox &o) const { return get() != o.get(); }
+    T *get() const { return h_ ? h_->ptr : nullptr; }
+    T *operator->() const { return h_ ? h_->ptr : nullptr; }
+    static ComBox adopt(T *owned) { return ComBox(ComBoxNode<T>::adopt(owned)); }
+    static ComBox retain(T *p) { return ComBox(ComBoxNode<T>::retain(p)); }
+};
+
+} /* namespace tt */
+
+#endif

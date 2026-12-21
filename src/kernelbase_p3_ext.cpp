@@ -1004,6 +1004,7 @@ static WINAPI BOOL tt_QuirkIsEnabled3(void *unk1, void *unk2)
 
 static pthread_mutex_t g_predef_lock = PTHREAD_MUTEX_INITIALIZER;
 static HKEY g_predef_remap[8] = {};
+static tt_object *g_predef_remap_obj[8] = {};
 static bool g_predef_disabled[8] = {};
 
 static int predef_key_index(HKEY hkey)
@@ -1022,12 +1023,21 @@ static WINAPI NTSTATUS tt_DisablePredefinedHandleTableInternal(HKEY hkey)
 {
     int idx = predef_key_index(hkey);
     if (idx < 0) return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
-    tt::ScopedLock lk(g_predef_lock);
-    g_predef_disabled[idx] = true;
-    if (g_predef_remap[idx]) {
-        tt_handle_close(g_predef_remap[idx]);
+    HKEY old_h = nullptr;
+    tt_object *old_obj = nullptr;
+    {
+        tt::ScopedLock lk(g_predef_lock);
+        g_predef_disabled[idx] = true;
+        old_h = g_predef_remap[idx];
+        old_obj = g_predef_remap_obj[idx];
         g_predef_remap[idx] = nullptr;
+        g_predef_remap_obj[idx] = nullptr;
     }
+    if (old_h) {
+        if (old_obj) tt_handle_close_if(old_h, old_obj);
+        else tt_handle_close(old_h);
+    }
+    if (old_obj) tt_object_release(old_obj);
     return 0;
 }
 
@@ -1036,13 +1046,26 @@ static WINAPI NTSTATUS tt_RemapPredefinedHandleInternal(HKEY hkey, HKEY override
     int idx = predef_key_index(hkey);
     if (idx < 0) return (NTSTATUS)0xC0000008;
     HKEY dup = nullptr;
+    tt_object *dup_obj = nullptr;
     if (override_key) {
         if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, override_key, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
             return (NTSTATUS)0xC0000008;
+        dup_obj = tt_handle_get(dup, 0);
     }
-    tt::ScopedLock lk(g_predef_lock);
-    if (g_predef_remap[idx]) tt_handle_close(g_predef_remap[idx]);
-    g_predef_remap[idx] = dup;
+    HKEY old_h = nullptr;
+    tt_object *old_obj = nullptr;
+    {
+        tt::ScopedLock lk(g_predef_lock);
+        old_h = g_predef_remap[idx];
+        old_obj = g_predef_remap_obj[idx];
+        g_predef_remap[idx] = dup;
+        g_predef_remap_obj[idx] = dup_obj;
+    }
+    if (old_h) {
+        if (old_obj) tt_handle_close_if(old_h, old_obj);
+        else tt_handle_close(old_h);
+    }
+    if (old_obj) tt_object_release(old_obj);
     return 0;
 }
 
@@ -1639,7 +1662,7 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     std::string path(unix_path);
     free(unix_path);
 
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     struct stat st{};
     if (fstat(fd, &st) != 0) { DWORD e = tt_errno_to_win(errno); close(fd); tt_set_last_error(e); return nullptr; }
@@ -2022,7 +2045,9 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         sent += (size_t)w;
     }
     if (close(fd) != 0) write_ok = false;
-    if (!write_ok || rename(tmp_path.c_str(), ctx->unix_path.c_str()) != 0) {
+    struct stat dst_st{};
+    if (!write_ok || lstat(ctx->unix_path.c_str(), &dst_st) != 0 || !S_ISREG(dst_st.st_mode) ||
+        rename(tmp_path.c_str(), ctx->unix_path.c_str()) != 0) {
         unlink(tmp_path.c_str());
         delete ctx;
         tt_set_last_error(ERROR_WRITE_FAULT);
@@ -2381,7 +2406,7 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
 
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *upath = u.c_str() ? tt_win_to_unix(u.c_str()) : nullptr;
-    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC) : -1;
+    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
     free(upath);
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {

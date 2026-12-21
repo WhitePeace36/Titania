@@ -3535,8 +3535,8 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
     if (!upath) { tt_set_last_error(ERR_PATH_NOT_FOUND_); return ERR_PATH_NOT_FOUND_; }
     bool is_import = (flags & 1u /* CREATE_FOR_IMPORT */) != 0;
     int fd = is_import
-        ? open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
-        : open(upath, O_RDONLY | O_CLOEXEC);
+        ? open(upath, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600)
+        : open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     int saved_errno = errno;
     free(upath);
     if (fd < 0) {
@@ -3544,6 +3544,12 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
                 : (saved_errno == ENOTDIR) ? ERR_PATH_NOT_FOUND_ : ERR_ACCESS_DENIED_;
         tt_set_last_error(e);
         return e;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (is_import && ftruncate(fd, 0) != 0)) {
+        close(fd);
+        tt_set_last_error(ERR_ACCESS_DENIED_);
+        return ERR_ACCESS_DENIED_;
     }
     auto *c = new efs_raw_ctx();
     c->fd = fd;

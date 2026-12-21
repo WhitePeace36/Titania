@@ -18,6 +18,7 @@
 #include "com.h"
 #include "istream.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/k32_alloc.h"
 #include <new>
 #include <vector>
@@ -93,8 +94,9 @@ struct ClipBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IDataObject_ *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };

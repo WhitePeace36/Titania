@@ -16,6 +16,7 @@
 #include "iphlpapi_shared.h"
 #include "fingerprint.h"
 #include "orpc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -454,8 +455,9 @@ public:
         ComHolder<T> *old = h_;
         h_ = nullptr;
         if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (old->ptr && tt_probe_com_iface(old->ptr, 3, true)) { tt::AppCall app; old->ptr->Release(); }
+            T *p = old->ptr;
             delete old;
+            tt::com_release_safe(p);
         }
     }
     void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
@@ -467,7 +469,7 @@ template <typename T> static ComBox<T> adopt_com(T *p)
     if (!p) return {};
     auto *h = new (std::nothrow) ComHolder<T>(p);
     if (!h) {
-        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
+        tt::com_release_safe(p);
         return {};
     }
     return ComBox<T>(h);

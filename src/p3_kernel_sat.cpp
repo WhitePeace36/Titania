@@ -17,6 +17,7 @@
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "proclist.h"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -2546,16 +2547,18 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
     tt::U8 u(path);
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return ERROR_FILE_NOT_FOUND;
-    struct stat st;
-    int rc = stat(up, &st);
-    if (rc != 0 || !S_ISREG(st.st_mode)) {
-        free(up);
+    /* Inspect VHD ("conectix" at EOF-512) or VHDX ("vhdxfile" at offset 0) */
+    int fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int saved_errno = errno;
+    free(up);
+    if (fd < 0) return (saved_errno == ENOENT || saved_errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         return ERROR_FILE_NOT_FOUND;
     }
-    /* Inspect VHD ("conectix" at EOF-512) or VHDX ("vhdxfile" at offset 0) */
-    FILE *f = fopen(up, "rbe");
-    free(up);
-    if (!f) return ERROR_ACCESS_DENIED;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); return ERROR_ACCESS_DENIED; }
     BYTE hdr[8] = {}, ftr[8] = {};
     bool valid = false;
     if (fread(hdr, 1, 8, f) == 8 && memcmp(hdr, "vhdxfile", 8) == 0) valid = true;

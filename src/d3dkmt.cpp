@@ -5411,7 +5411,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     if (bundle_fd < 0) return nullptr;
 
     kmt_wire_hdr hdr = {};
-    char cbuf[CMSG_SPACE(7 * sizeof(int))] = {};
+    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(7 * sizeof(int))] = {};
     struct iovec iov = { &hdr, sizeof hdr };
     struct msghdr m = {};
     m.msg_iov = &iov;
@@ -5428,7 +5428,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     int rx_fds[7] = { -1, -1, -1, -1, -1, -1, -1 };
     int rx_n = 0;
     bool fd_overflow = false;
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+    for (struct cmsghdr *c = (r >= 0 ? CMSG_FIRSTHDR(&m) : nullptr); c; c = CMSG_NXTHDR(&m, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
             size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
             for (size_t i = 0; i < n; i++) {

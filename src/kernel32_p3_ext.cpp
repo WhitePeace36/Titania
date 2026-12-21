@@ -1085,7 +1085,8 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                 } else {
                     if (it != t->staged_files.end())
                         old_stage = std::move(it->second.stage_unix);
-                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false };
+                    bool noreplace = (!was_deleted && disp == DISP_CREATE_NEW);
+                    t->staged_files[key] = { target_unix, stage_unix, stage_win, false, noreplace };
                 }
             }
         }
@@ -1395,7 +1396,8 @@ static BOOL tx_move_file_w(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTIN
                         sent.stage_unix.clear();
                         sent.stage_win.clear();
                         sent.deleted = true;
-                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false };
+                        bool noreplace = (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
+                        t->staged_files[dst_key] = { dst_unix, new_stage_unix, new_stage_win, false, noreplace };
                     }
                 }
             }

@@ -8,6 +8,7 @@
  * allocator's buffers when the output is connected (Null Renderer, a video renderer).
  */
 #include "dshow.h"
+#include "util/com_box.h"
 #include <new>
 
 struct ISampleGrabberCB_ : tt::IUnknown {
@@ -36,8 +37,9 @@ struct GrabCbBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (cb) cb->Release();
+            ISampleGrabberCB_ *c = cb;
             delete this;
+            tt::com_release_safe(c);
         }
     }
 };

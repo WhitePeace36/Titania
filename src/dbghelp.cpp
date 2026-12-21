@@ -2179,7 +2179,7 @@ void parse_tpi_stream(const std::vector<uint8_t> &tpi, module_info &mi)
 
 bool parse_pdb_file(const char *unix_path, module_info &mi)
 {
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 56 || st.st_size > 256ll * 1024 * 1024) {
@@ -3003,7 +3003,7 @@ bool write_guest_str_w(WCHAR *dst, size_t cap, const std::string &src)
 /* Read MSF 7.00 PDB Stream 1 signature (timestamp), age, and 16-byte GUID */
 bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, uint8_t out_guid[16])
 {
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 56 || st.st_size > 256ll * 1024 * 1024) {
@@ -3092,7 +3092,7 @@ bool read_pe_sig_info(const char *unix_path, DWORD *out_ts, DWORD *out_imgsz,
                       std::string *out_pdb_name, uint8_t out_pdb_guid[16], DWORD *out_pdb_age, bool *out_has_rsds)
 {
     if (out_has_rsds) *out_has_rsds = false;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x80 || st.st_size > 256ll * 1024 * 1024) {
@@ -4606,7 +4606,7 @@ static bool read_dbg_file_info(const char *unix_path, DWORD *out_ts, DWORD *out_
     if (out_has_rsds) *out_has_rsds = false;
     if (out_has_nb10) *out_has_nb10 = false;
     if (out_has_dbgdir) *out_has_dbgdir = false;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 48 || st.st_size > 256ll * 1024 * 1024) {
@@ -4673,7 +4673,7 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
     memset(pdb_guid, 0, 16); pdb_sig = 0; pdb_age = 0; has_rsds = false; has_nb10 = false; has_debug_dir = false;
     if (!read_pe_sig_info(unix_path, &ts, &imgsz, nullptr, nullptr, nullptr, nullptr))
         return false;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return true;
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0x80 && st.st_size <= 256ll * 1024 * 1024) {
@@ -6221,7 +6221,7 @@ DWORD tt_path_error(const char *unix_path, int e);   /* src/file.cpp */
  * trailing separator 3, a plain directory ERROR_ACCESS_DENIED) */
 static DWORD map_and_sum(const char *unix_path, DWORD *header_sum, DWORD *check_sum, bool trailing_sep)
 {
-    int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC) : -1;
+    int fd = unix_path ? open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
     if (fd < 0) { tt_set_last_error(unix_path ? tt_path_error(unix_path, errno) : 3 /* ERROR_PATH_NOT_FOUND */); return 1; }
     struct stat st = {};
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > 0xFFFFFFFFll) {
@@ -6410,7 +6410,7 @@ static BOOL add_source_stream_impl(HANDLE process, ULONG64 base, const std::stri
     } else if (stream_file && !stream_file->empty()) {
         char *up = tt_win_to_unix(stream_file->c_str());
         if (!up) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
-        int fd = open(up, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = open(up, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         free(up);
         if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
         struct stat st;

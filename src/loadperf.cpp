@@ -167,7 +167,7 @@ bool read_file_safe(const std::string &unix_path, std::vector<uint8_t> &out, siz
     out.clear();
     if (unix_path.empty()) { err = LP_ERR_PATH_NOT_FOUND; return false; }
     int fd;
-    do { fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    do { fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         if (errno == EACCES || errno == EPERM || errno == ELOOP) err = LP_ERR_ACCESS_DENIED;
         else if (errno == ENOTDIR) err = LP_ERR_PATH_NOT_FOUND;

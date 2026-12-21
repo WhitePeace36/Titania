@@ -2813,7 +2813,7 @@ static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
     auto check_unix_file = [](const char *upath, bool &found_out) -> bool {
         found_out = false;
         if (!upath) return false;
-        int fd = open(upath, O_RDONLY | O_CLOEXEC);
+        int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) return false;
         struct stat st{};
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {

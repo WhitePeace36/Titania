@@ -660,11 +660,10 @@ bool serve(int c, bool need_pidfd)
                 a.ntst = err == ERROR_ACCESS_DENIED ? 0xC0000022u : err == ERROR_INVALID_PARAMETER ? 0xC000000Du : 0xC0000017u;
                 break;
             }
-            if (q.prot & 1u /* HIDE_FROM_DEBUGGER */) {
-                tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
-                if (tr && tr->u.thread.t) tr->u.thread.t->dbg_hidden = true;
-            }
-            tt_handle_close(th);
+            tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
+            if ((q.prot & 1u /* HIDE_FROM_DEBUGGER */) && tr && tr->u.thread.t)
+                tr->u.thread.t->dbg_hidden = true;
+            if (tr) tt_handle_close_if(th, tr.get());
             a.addr = (uint64_t)tid;
             break;
         }

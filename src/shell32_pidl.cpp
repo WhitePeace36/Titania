@@ -7,6 +7,7 @@
 #include "nls.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/k32_alloc.h"
 
 #include <ctype.h>
@@ -199,8 +200,9 @@ struct TempPropBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IPropertyStore_s32 *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };
@@ -548,8 +550,9 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (ptr) { tt::AppCall app; ptr->Release(); }
+                ITransferAdviseSink *p = ptr;
                 delete this;
+                tt::com_release_safe(p);
             }
         }
     };

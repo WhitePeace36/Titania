@@ -20,6 +20,7 @@
 #include <vector>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <strings.h>
 
 namespace {
@@ -722,12 +723,21 @@ int netsh_main()
         else if (ieq(a[0], "-r")) { say("\nThe RPC server is unavailable.\n\n"); flush_out(); return 1; }
         else {
             char *x = tt_win_to_unix(a[1].c_str());
-            FILE *f = x ? fopen(x, "re") : nullptr; free(x);
+            int fd = x ? open(x, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1; free(x);
+            struct stat st{};
+            FILE *f = nullptr;
+            if (fd >= 0) {
+                if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= (4ull << 20))
+                    f = fdopen(fd, "rb");
+                if (!f) close(fd);
+            }
             if (!f) { say("The system cannot find the file specified.\n\n"); flush_out(); return 1; }
             a.clear();
             /* a script: one command per line */
             char line[4096]; int rc = 0;
-            while (fgets(line, sizeof line, f)) {
+            uint64_t seen = 0;
+            while (seen < (4ull << 20) && fgets(line, sizeof line, f)) {
+                seen += strlen(line);
                 std::vector<str> words; str cur; bool q = false;
                 for (char *p = line; *p && *p != '\r' && *p != '\n'; p++) {
                     if (*p == '"') q = !q;

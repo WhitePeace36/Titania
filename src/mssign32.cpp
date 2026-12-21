@@ -262,10 +262,12 @@ bool read_win_file_nofollow(const WCHAR *win_path, std::vector<uint8_t> &out, si
     if (!unix_path) return false;
     int fd = -1;
     do {
-        fd = open(unix_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        fd = open(unix_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     } while (fd < 0 && errno == EINTR);
     free(unix_path);
     if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     bool ok = read_all_fd(fd, out, max_bytes);
     close(fd);
     return ok;

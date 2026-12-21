@@ -153,7 +153,7 @@ bool verify_inf_file(const ustr &inf_w)
         return false;
     }
     int fd;
-    do { fd = open(unix_p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    do { fd = open(unix_p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         DWORD err = (errno == EACCES || errno == EPERM || errno == ELOOP) ? ND_ERR_ACCESS_DENIED :
                     (errno == ENOTDIR) ? ND_ERR_PATH_NOT_FOUND : ND_ERR_FILE_NOT_FOUND;

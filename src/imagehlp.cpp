@@ -2337,8 +2337,13 @@ static std::string replace_ext_dbg(const std::string &fname)
 static bool write_host_file_exact(const std::string &unix_path, const uint8_t *data, size_t len)
 {
     int fd;
-    do { fd = open(unix_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644); } while (fd < 0 && errno == EINTR);
+    do { fd = open(unix_path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ftruncate(fd, 0) != 0) {
+        close(fd);
+        return false;
+    }
     bool ok = tt_write_all_fd(fd, data, len);
     close(fd);
     return ok;
@@ -2558,8 +2563,13 @@ static BOOL update_debug_info_file_impl(const char *ImageFileName, const char *S
     DWORD new_csum = rd32(nt + 24 + 64);
 
     int fd;
-    do { fd = open(found_unix.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    do { fd = open(found_unix.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return fail(ERROR_ACCESS_DENIED);
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return fail(ERROR_ACCESS_DENIED);
+    }
 
     IMAGE_SEPARATE_DEBUG_HEADER_ hdr = {};
     if (!tt_pread_all(fd, &hdr, sizeof hdr, 0) || hdr.Signature != IMAGE_SEPARATE_DEBUG_SIG_) {

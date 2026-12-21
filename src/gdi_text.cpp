@@ -15,6 +15,7 @@
 #include "gdi.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -3938,18 +3939,28 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, uint
     pthread_once(&ft_once, ft_init);
     std::string load_path = unix_path ? unix_path : "";
     if (!mem && unix_path) {
-        FILE *fp = fopen(unix_path, "rbe");
-        if (fp) {
-            uint8_t hdr[64] = {};
-            if (fread(hdr, 1, sizeof hdr, fp) == sizeof hdr && hdr[0] == 'M' && hdr[1] == 'Z' && hdr[4] == 'F' && hdr[5] == 'O' && hdr[6] == 'T' && hdr[7] == 0) {
-                char target[4096] = {};
-                size_t got = fread(target, 1, sizeof target - 1, fp);
-                target[got] = 0;
-                if (hdr[2]) { enumerable = false; priv = true; }
-                char *tu = target[0] ? tt_win_to_unix(target) : nullptr;
-                if (tu) { load_path = tu; free(tu); }
+        int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            struct stat st{};
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                return 0;
             }
-            fclose(fp);
+            FILE *fp = fdopen(fd, "rb");
+            if (!fp) {
+                close(fd);
+            } else {
+                uint8_t hdr[64] = {};
+                if (fread(hdr, 1, sizeof hdr, fp) == sizeof hdr && hdr[0] == 'M' && hdr[1] == 'Z' && hdr[4] == 'F' && hdr[5] == 'O' && hdr[6] == 'T' && hdr[7] == 0) {
+                    char target[4096] = {};
+                    size_t got = fread(target, 1, sizeof target - 1, fp);
+                    target[got] = 0;
+                    if (hdr[2]) { enumerable = false; priv = true; }
+                    char *tu = target[0] ? tt_win_to_unix(target) : nullptr;
+                    if (tu) { load_path = tu; free(tu); }
+                }
+                fclose(fp);
+            }
         }
     }
     int added = 0;

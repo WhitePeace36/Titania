@@ -532,7 +532,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     if (!extra_headers.empty()) tt_http_add_headers(h->headers, extra_headers, 0xA0000000u /* ADD | REPLACE */);
     if (h->flags & 0x00400000 /* KEEP_CONNECTION */) {   /* Win11 asks for it only then, unless the app set its own (ADD_IF_NEW) */
         bool have = false;
-        for (auto &kv : h->headers) have = have || !strcasecmp(kv.first.c_str(), "Connection");
+        for (auto &kv : h->headers) have = have || !tt_ascii_strcasecmp(kv.first.c_str(), "Connection");
         if (!have) h->headers.emplace_back("Connection", "Keep-Alive");
     }
     pthread_mutex_unlock(&h->mu);
@@ -588,7 +588,7 @@ std::map<std::string, SecEntry> *g_sec_cache = nullptr;
  * "" for any other scheme */
 std::string https_host(const std::string &u, std::string *port = nullptr)
 {
-    if (u.size() < 9 || strncasecmp(u.c_str(), "https://", 8)) return {};
+    if (u.size() < 9 || tt_ascii_strncasecmp(u.c_str(), "https://", 8)) return {};
     size_t e = u.find_first_of("/?#", 8);
     std::string a = u.substr(8, e == std::string::npos ? std::string::npos : e - 8);
     size_t at = a.rfind('@');
@@ -597,7 +597,7 @@ std::string https_host(const std::string &u, std::string *port = nullptr)
     std::string p = "443";
     if (c != std::string::npos && a[0] == '[') { if (c + 1 < a.size() && a[c + 1] == ':' && c + 2 < a.size()) p = a.substr(c + 2); a = a.substr(1, c - 1); }
     else if (c != std::string::npos) { if (c + 1 < a.size()) p = a.substr(c + 1); a.erase(c); }
-    for (char &ch : a) ch = (char)tolower((unsigned char)ch);
+    for (char &ch : a) ch = (char)tt_ascii_tolower((unsigned char)ch);
     if (port) *port = p.find_first_not_of('0') == std::string::npos ? p : p.substr(p.find_first_not_of('0'));
     return a;
 }
@@ -1058,7 +1058,7 @@ void ftp_parse_list_line(const std::string &raw, std::vector<FtpFindItem> &out)
         }
         while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
         if (tok.size() == 3 && pos < line.size() && tok[0].find('-') != std::string::npos) {
-            if (!strcasecmp(tok[2].c_str(), "<DIR>")) item.attrs = 0x10u;
+            if (!tt_ascii_strcasecmp(tok[2].c_str(), "<DIR>")) item.attrs = 0x10u;
             else { item.attrs = 0x80u; item.size = strtoull(tok[2].c_str(), nullptr, 10); }
             item.name = line.substr(pos);
             if (!item.name.empty() && item.name != "." && item.name != "..") out.push_back(std::move(item));
@@ -2607,7 +2607,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
         return nullptr;
     }
     std::string scheme = url.substr(0, p.scheme[1]);
-    for (char &c : scheme) c = (char)tolower((unsigned char)c);
+    for (char &c : scheme) c = (char)tt_ascii_tolower((unsigned char)c);
     if (scheme != "http" && scheme != "https") { TT_FIXME("InternetOpenUrl: %s not implemented\n", scheme.c_str()); tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return nullptr; }
     inet *c = create_internal(K_CONNECT, sh.get(), ctx);
     c->host = url.substr(p.host[0], p.host[1] - p.host[0]);
@@ -2884,7 +2884,7 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
         scheme = s_names[uc->nScheme];
     }
     std::string lscheme = scheme;
-    for (char &ch : lscheme) ch = (char)tolower((unsigned char)ch);
+    for (char &ch : lscheme) ch = (char)tt_ascii_tolower((unsigned char)ch);
     std::vector<C> v_scheme = uc->lpszScheme ? comp_raw(uc->lpszScheme, uc->dwSchemeLength) : std::vector<C>{};
     if (v_scheme.empty()) append_ascii(v_scheme, scheme);
     std::vector<C> v_host = comp_raw(uc->lpszHostName, uc->dwHostNameLength);
@@ -2942,7 +2942,7 @@ static WINAPI BOOL tt_InternetCreateUrlA(url_components<char> *uc, DWORD f, char
 static DWORD cookie_url_error(const std::string &url)
 {
     DWORD e = url_scheme_error(url);
-    return e || !strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8) ? e : (DWORD)ERROR_INVALID_PARAMETER;
+    return e || !tt_ascii_strncasecmp(url.c_str(), "http://", 7) || !tt_ascii_strncasecmp(url.c_str(), "https://", 8) ? e : (DWORD)ERROR_INVALID_PARAMETER;
 }
 /* ---- cookies ---- */
 static DWORD set_cookie(bool url_null, const std::string &url, const std::string &name, const void *data_ptr, const std::string &data, DWORD flags)
@@ -3137,7 +3137,7 @@ static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st
         while (*w == ' ' || *w == '\t') w++;
         static const char *const wd[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
         for (int i = 0; i < 7; i++) {
-            if (!strncasecmp(w, wd[i], wl)) {
+            if (!tt_ascii_strncasecmp(w, wd[i], wl)) {
                 tt_http_parse_time_api(s, st);
                 st->wDayOfWeek = (WORD)i;
                 return TRUE;
@@ -3190,7 +3190,7 @@ static std::string canonical_authority(std::string s)
     size_t p = s.find("://");
     if (p == std::string::npos) return s;
     std::string scheme = s.substr(0, p);
-    for (char &c : scheme) c = (char)tolower((unsigned char)c);
+    for (char &c : scheme) c = (char)tt_ascii_tolower((unsigned char)c);
     const char *def = scheme == "http" ? "80" : scheme == "https" ? "443" : scheme == "ftp" ? "21" : nullptr;
     if (!def) return s;
     size_t a = p + 3, e = s.find_first_of("/?#", a);
@@ -3198,8 +3198,8 @@ static std::string canonical_authority(std::string s)
     size_t at = s.rfind('@', e), h = at != std::string::npos && at >= a ? at + 1 : a;
     size_t colon = s.find(':', s[h] == '[' ? s.find(']', h) : h);   /* an IPv6 literal's colons are not the port's */
     if (colon < e && !s.compare(colon + 1, e - colon - 1, def)) { s.erase(colon, e - colon); e = colon; }
-    for (size_t i = h; i < e; i++) s[i] = (char)tolower((unsigned char)s[i]);
-    for (size_t i = 0; i < p; i++) s[i] = (char)tolower((unsigned char)s[i]);
+    for (size_t i = h; i < e; i++) s[i] = (char)tt_ascii_tolower((unsigned char)s[i]);
+    for (size_t i = 0; i < p; i++) s[i] = (char)tt_ascii_tolower((unsigned char)s[i]);
     return s;
 }
 /* a wide URL's U+0080..U+00FF as one byte each, which the escaping writes as one %XX ("\x00fc" is "%FC", Win11 26100).
@@ -3242,7 +3242,7 @@ static std::string canonical_url(const std::string &in, DWORD f, bool wide = fal
             }
         }
         s.swap(d);
-        if (s.size() > 10 && !strncasecmp(s.c_str(), "file:///", 8) && isalpha((unsigned char)s[8]) && s[9] == ':') {
+        if (s.size() > 10 && !tt_ascii_strncasecmp(s.c_str(), "file:///", 8) && ((s[8] >= 'A' && s[8] <= 'Z') || (s[8] >= 'a' && s[8] <= 'z')) && s[9] == ':') {
             std::string fp = "file://" + s.substr(8);
             for (size_t i = 7; i < fp.size(); i++) if (fp[i] == '/') fp[i] = '\\';
             s.swap(fp);
@@ -3263,7 +3263,7 @@ static std::string canonical_url(const std::string &in, DWORD f, bool wide = fal
         for (char c : head + frag) { if (c == ' ') t += "%20"; else t += c; }
         return t;
     }
-    if (!strncasecmp(head.c_str(), "file:", 5)) {   /* a file URL keeps its backslashes ("file://C:\\dir\\f.txt", Win11 26100) */
+    if (!tt_ascii_strncasecmp(head.c_str(), "file:", 5)) {   /* a file URL keeps its backslashes ("file://C:\\dir\\f.txt", Win11 26100) */
         std::string t;
         for (size_t a = 0;;) {
             size_t b = head.find('\\', a);
@@ -3447,7 +3447,7 @@ std::string norm_site_host(const std::string &in)
     std::string s = in;
     while (!s.empty() && isspace((unsigned char)s.front())) s.erase(s.begin());
     while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
-    for (char &c : s) c = (char)tolower((unsigned char)c);
+    for (char &c : s) c = (char)tt_ascii_tolower((unsigned char)c);
     return s;
 }
 
@@ -3841,7 +3841,7 @@ static WINAPI BOOL tt_IsHostInProxyBypassList(int scheme, const char *host, DWOR
     if (h.find('\\') != std::string::npos || h.find(':') != std::string::npos) {
         if (h != "::1" && h != "[::1]") { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
     }
-    for (char &c : h) c = (char)tolower((unsigned char)c);
+    for (char &c : h) c = (char)tt_ascii_tolower((unsigned char)c);
     if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]") return TRUE;
     std::string np_s = win_or_host_env("no_proxy");
     if (np_s.empty()) np_s = win_or_host_env("NO_PROXY");
@@ -3853,7 +3853,7 @@ static WINAPI BOOL tt_IsHostInProxyBypassList(int scheme, const char *host, DWOR
         while (*e && *e != ',' && *e != ';' && *e != ' ') e++;
         if (e > p) {
             std::string entry(p, (size_t)(e - p));
-            for (char &c : entry) c = (char)tolower((unsigned char)c);
+            for (char &c : entry) c = (char)tt_ascii_tolower((unsigned char)c);
             if (entry == "*" || entry == h) return TRUE;
             if (entry[0] == '.' && h.size() >= entry.size() && h.compare(h.size() - entry.size(), entry.size(), entry) == 0) return TRUE;
             if (entry[0] != '.' && h.size() > entry.size() && h[h.size() - entry.size() - 1] == '.' &&
@@ -4322,12 +4322,19 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
     if (!fh) return FALSE;
     href fref = get(fh, K_FTP_FILE);
 
-    int oflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (fail_if_exists ? O_EXCL : O_TRUNC);
+    int oflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (fail_if_exists ? O_EXCL : 0);
     int lfd = open(local_unix.c_str(), oflags, 0644);
     if (lfd < 0) {
         int saved_errno = errno;
         tt_InternetCloseHandle(fh);
         tt_set_last_error(saved_errno == EEXIST ? ERROR_FILE_EXISTS : ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    struct stat lst;
+    if (fstat(lfd, &lst) != 0 || !S_ISREG(lst.st_mode) || (!fail_if_exists && ftruncate(lfd, 0) != 0)) {
+        close(lfd);
+        tt_InternetCloseHandle(fh);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
 
@@ -5144,7 +5151,10 @@ bool ensure_dir_p(const std::string &path)
             cur.append(path.data() + i, end - i);
             struct stat st;
             if (stat(cur.c_str(), &st) != 0) {
-                if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+                if (mkdir(cur.c_str(), 0755) != 0) {
+                    if (errno != EEXIST || stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                        return false;
+                }
             } else if (!S_ISDIR(st.st_mode)) {
                 return false;
             }
@@ -5230,8 +5240,8 @@ bool cache_encode_url_w(const WCHAR *w, std::string &key, std::string &orig_utf8
     if (!w || !safe_u8(w, orig_utf8, 8192)) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return false; }
     size_t p = orig_utf8.find("://");
     if (p != std::string::npos && (p == 4 || p == 5) &&
-        ((p == 4 && !strncasecmp(orig_utf8.c_str(), "http", 4)) ||
-         (p == 5 && !strncasecmp(orig_utf8.c_str(), "https", 5)))) {
+        ((p == 4 && !tt_ascii_strncasecmp(orig_utf8.c_str(), "http", 4)) ||
+         (p == 5 && !tt_ascii_strncasecmp(orig_utf8.c_str(), "https", 5)))) {
         size_t hstart = p + 3;
         size_t auth_end = orig_utf8.find_first_of("/?#", hstart);
         if (auth_end == std::string::npos) auth_end = orig_utf8.size();
@@ -6335,12 +6345,12 @@ bool match_search_pattern(const CacheEntry &e, const std::string &pat)
     auto istarts = [](const std::string &s, const std::string &pre) {
         if (s.size() < pre.size()) return false;
         for (size_t i = 0; i < pre.size(); i++)
-            if (tolower((unsigned char)s[i]) != tolower((unsigned char)pre[i])) return false;
+            if (tt_ascii_tolower((unsigned char)s[i]) != tt_ascii_tolower((unsigned char)pre[i])) return false;
         return true;
     };
-    if (!strcasecmp(pat.c_str(), "cookie:"))
+    if (!tt_ascii_strcasecmp(pat.c_str(), "cookie:"))
         return (e.entry_type & UC_COOKIE_ENTRY) != 0 || istarts(e.url, "cookie:");
-    if (!strcasecmp(pat.c_str(), "visited:"))
+    if (!tt_ascii_strcasecmp(pat.c_str(), "visited:"))
         return (e.entry_type & UC_URLHISTORY_ENTRY) != 0 || istarts(e.url, "visited:");
     return istarts(e.url, pat);
 }
@@ -7710,7 +7720,7 @@ static bool dav_lists(const std::string &dav, const std::string &want)
         size_t a = i, b = e;
         while (a < b && (dav[a] == ' ' || dav[a] == '\t')) a++;
         while (b > a && (dav[b - 1] == ' ' || dav[b - 1] == '\t')) b--;
-        if (b - a == want.size() && !strncasecmp(dav.c_str() + a, want.c_str(), want.size())) return true;
+        if (b - a == want.size() && !tt_ascii_strncasecmp(dav.c_str() + a, want.c_str(), want.size())) return true;
         i = e + 1;
     }
     return false;
@@ -8510,8 +8520,10 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryStream(void *h_appcache, const WCHAR
     std::string local_path = it->second.local_file_unix;
     CacheEntry copy = it->second;
     pthread_mutex_unlock(&g_cache_mu);
-    int fd = open(local_path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+    int fd = open(local_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (fd >= 0) close(fd);
         pthread_mutex_lock(&g_cache_mu);
         cache_unpin_entry_unlock(u, entry_id);
         return ERROR_FILE_NOT_FOUND;

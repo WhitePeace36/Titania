@@ -14,16 +14,19 @@
  */
 #include "oleauto.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
 #include "winrt.h"
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <wctype.h>
 #include <map>
 #include <memory>
@@ -2322,8 +2325,9 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) p->Release();
+                tt::IInspectable *u = p;
                 delete this;
+                tt::com_release_safe(u);
             }
         }
     };
@@ -4714,19 +4718,24 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         free(u);
         uint8_t *buf = nullptr;
         size_t rd = 0;
-        FILE *fp = up ? fopen(up, "rbe") : nullptr;
+        int fd = up ? open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
         free(up);
-        if (fp) {
+        if (fd >= 0) {
             struct stat st;
-            if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > ROMD_MAX_SCOPE_BYTES) {
-                fclose(fp);
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > ROMD_MAX_SCOPE_BYTES) {
+                close(fd);
                 return CLDB_E_FILE_CORRUPT_;
             }
             size_t sz = (size_t)st.st_size;
             buf = (uint8_t *)malloc(sz);
-            if (!buf) { fclose(fp); return E_OUTOFMEMORY; }
-            rd = fread(buf, 1, sz, fp);
-            fclose(fp);
+            if (!buf) { close(fd); return E_OUTOFMEMORY; }
+            while (rd < sz) {
+                ssize_t r = read(fd, buf + rd, sz - rd);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                rd += (size_t)r;
+            }
+            close(fd);
             if (rd == 0) { free(buf); return CLDB_E_FILE_CORRUPT_; }
         } else if (is_system_foundation_winmd(scope_snap.c_str())) {
             buf = build_windows_foundation_winmd(&rd);

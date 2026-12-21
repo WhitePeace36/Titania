@@ -52,9 +52,9 @@ public:
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (r == 0) {
-            if (old_p2) old_p2->Release();
-            if (old_p) old_p->Release();
             delete this;
+            tt::com_release_safe(old_p2);
+            tt::com_release_safe(old_p);
         }
         return (ULONG)r;
     }
@@ -1660,8 +1660,9 @@ class ComProxyFactoryMapping final : public tt::Com<ComProxyFactoryMapping, IUIA
         void dec()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (e) e->Release();
+                IUIAutomationProxyFactoryEntry_ *p = e;
                 delete this;
+                tt::com_release_safe(p);
             }
         }
     };

@@ -63,8 +63,10 @@ void mkdirs(const std::string &p)
 }
 bool read_file(const std::string &p, std::string &out, size_t max = 16u << 20)
 {
-    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     out.clear();
     std::vector<char> b(65536);
     ssize_t n;
@@ -393,7 +395,7 @@ std::string icon_png(const Blob &img, int *px)
 /* the icon of a file: an .ico, or the index-th icon group of a PE (negative: resource id -index) */
 std::string extract_icon(const std::string &file, int index, int *px)
 {
-    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return "";
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 6 || st.st_size > (1ll << 31)) { close(fd); return ""; }

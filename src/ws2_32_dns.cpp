@@ -3,6 +3,7 @@
 #include "iphlpapi_shared.h"
 #include "util/idn.h"
 #include "util/rwlock.h"
+#include <limits>
 #include <new>
 #include <unordered_map>
 
@@ -1137,18 +1138,32 @@ static void *gai_lookup(void *p)   /* native thread: no TEB */
 static WINAPI DWORD gai_thread(void *p)
 {
     gai_req *q = (gai_req *)p;
-    timespec end; clock_gettime(CLOCK_MONOTONIC, &end);
-    if (q->timeout_ms >= 0) { end.tv_sec += q->timeout_ms / 1000; end.tv_nsec += (q->timeout_ms % 1000) * 1000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; } }
+    timespec end = {};
+    bool has_deadline = q->timeout_ms >= 0;
+    if (has_deadline) {
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        int64_t ns = (int64_t)end.tv_nsec + (q->timeout_ms % 1000) * 1000000LL;
+        int64_t add_sec = (q->timeout_ms / 1000) + (ns / 1000000000LL);
+        if (end.tv_sec < 0 || add_sec > (int64_t)std::numeric_limits<time_t>::max() - (int64_t)end.tv_sec) {
+            /* Timeout exceeds representable time_t (e.g. i386 32-bit time_t): wait unbounded */
+            has_deadline = false;
+        } else {
+            end.tv_sec += (time_t)add_sec;
+            end.tv_nsec = (long)(ns % 1000000000LL);
+        }
+    }
     pthread_mutex_lock(&q->m);
     int r = 0; ws_addrinfoexw *res = nullptr;
     for (;;) {
         if (q->looked_up) { r = q->err; res = q->res; break; }
         if (q->cancelled) { r = 10111; /* WSA_E_CANCELLED */ q->abandoned = true; break; }
-        if (q->timeout_ms >= 0) {
+        if (has_deadline) {
             /* the deadline is CLOCK_MONOTONIC: so must the wait be (bug: pthread_cond_timedwait on a
              * default condition variable took it as CLOCK_REALTIME, a moment in 1970, so every timeout
              * expired at once and a lookup that had not finished by then failed with WSAETIMEDOUT) */
-            if (pthread_cond_clockwait(&q->c, &q->m, CLOCK_MONOTONIC, &end) == ETIMEDOUT && !q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
+            int cr = pthread_cond_clockwait(&q->c, &q->m, CLOCK_MONOTONIC, &end);
+            if (cr == ETIMEDOUT && !q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
+            if (cr == EINVAL) has_deadline = false;
         } else pthread_cond_wait(&q->c, &q->m);
     }
     pthread_mutex_unlock(&q->m);
@@ -1187,6 +1202,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (timeout) {
         if (!user_readable(timeout, sizeof *timeout)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
         memcpy(&to_snap, timeout, sizeof to_snap);
+        if (to_snap.tv_sec < 0 || to_snap.tv_usec < 0) { *result = nullptr; set_wsa(WSAEINVAL); return WSAEINVAL; }
     }
     if (cancel && !user_writable(cancel, sizeof *cancel)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {

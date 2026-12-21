@@ -92,7 +92,7 @@ bool read_file_by_wname(const WCHAR *wname, std::vector<uint8_t> &out)
     char *upath = tt_win_to_unix(u8);
     free(u8);
     if (!upath) return false;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     free(upath);
     if (fd < 0) return false;
     struct stat st{};

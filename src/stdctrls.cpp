@@ -547,6 +547,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x00F5:                                                                               /* BM_CLICK */
+        if (!enabled(h)) return 0;
         send(h, WM_LBUTTONDOWN_, 0, 0);
         if (!b->dead) send(h, WM_LBUTTONUP_, 0, 0);
         return 0;

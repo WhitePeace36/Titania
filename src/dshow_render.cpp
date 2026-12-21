@@ -17,6 +17,7 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include "util/com_box.h"
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>
@@ -997,16 +998,16 @@ public:
         tt::IUnknown *p;
         explicit ApBox(tt::IUnknown *u) : p(u) {}
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { if (p) p->Release(); delete this; } }
-        static ApBox *adopt(tt::IUnknown *owned) { auto *b = owned ? new (std::nothrow) ApBox(owned) : nullptr; if (!b && owned) owned->Release(); return b; }
+        void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { tt::IUnknown *u = p; delete this; tt::com_release_safe(u); } }
+        static ApBox *adopt(tt::IUnknown *owned) { auto *b = owned ? new (std::nothrow) ApBox(owned) : nullptr; if (!b && owned) tt::com_release_safe(owned); return b; }
     };
     struct Surfaces9Box {
         std::vector<IDirect3DSurface9_ *> v;
-        ~Surfaces9Box() { for (auto *s : v) if (s) s->Release(); }
+        ~Surfaces9Box() { for (auto *s : v) tt::com_release_safe(s); }
     };
     struct Surfaces7Box {
         std::vector<IDirectDrawSurface7_r_ *> v; /* [0] unowned (AllocateSurface does not AddRef), [1..] AddRef'd via GetAttachedSurface */
-        ~Surfaces7Box() { for (size_t i = 1; i < v.size(); ++i) if (v[i]) v[i]->Release(); }
+        ~Surfaces7Box() { for (size_t i = 1; i < v.size(); ++i) tt::com_release_safe(v[i]); }
     };
     ApBox *alloc9_box_ = nullptr;
     ApBox *presenter_box_ = nullptr;

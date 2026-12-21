@@ -19,6 +19,7 @@
  */
 #include "crypt_int.h"
 #include "ms_roots.h"
+#include "util/ascii.h"
 #include "util/rwlock.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
@@ -930,7 +931,7 @@ void load_element(store *s, ctype t, const BYTE *blob, size_t size, const std::s
     ctype et; cdata *d = nullptr; std::vector<prop> props; DWORD err;
     if (!parse_element(blob, size, nullptr, &et, &d, props, &err) || et != t) { if (d) data_release(d); return; }
     for (auto &pr : props)
-        if (pr.id == 3 && strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0) { data_release(d); return; }
+        if (pr.id == 3 && tt_ascii_strcasecmp(hex_upper(pr.v.data(), pr.v.size()).c_str(), key_hex.c_str()) != 0) { data_release(d); return; }
     add_loaded(s, d, props);
 }
 void reg_load(store *s)
@@ -944,7 +945,7 @@ void reg_load(store *s)
                 if (!is_sha1_name(e->d_name) || !read_unix(s->cert_dir + "/" + e->d_name, blob, true)) continue;
                 load_element(s, CT_CERT, blob.data(), blob.size(), e->d_name);
                 std::string u = e->d_name;
-                for (char &ch : u) ch = (char)toupper((unsigned char)ch);
+                for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
                 from_files.push_back(u);
             }
             closedir(dir);
@@ -957,7 +958,7 @@ void reg_load(store *s)
             if (api<reg_enum_t>("advapi32", "RegEnumKeyExW")(sub, i, name, &nl, nullptr, nullptr, nullptr, nullptr)) break;
             if (t == CT_CERT && !from_files.empty()) {
                 std::string u = w2u(name);
-                for (char &ch : u) ch = (char)toupper((unsigned char)ch);
+                for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
                 if (std::find(from_files.begin(), from_files.end(), u) != from_files.end()) continue;
             }
             HANDLE k = nullptr;
@@ -1243,7 +1244,7 @@ const char *loc_path(DWORD loc)
 std::string canon_name(const std::string &n)
 {
     static const char *known[] = { "MY", "Root", "CA", "Trust", "TrustedPublisher", "Disallowed", "AuthRoot", "TrustedPeople", "SmartCardRoot", "AddressBook", "UserDS", "Request", "TrustedDevices", "ClientAuthIssuer" };
-    for (const char *k : known) if (!strcasecmp(k, n.c_str())) return k;
+    for (const char *k : known) if (!tt_ascii_strcasecmp(k, n.c_str())) return k;
     return n;
 }
 bool is_tls_trust_name(const std::string &canon)
@@ -1281,7 +1282,7 @@ store *physical_shared(DWORD loc, const std::string &name, DWORD flags, DWORD *e
 {
     char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
     std::string k = key + canon_name(name);
-    for (auto &c : k) c = (char)tolower((unsigned char)c);
+    for (auto &c : k) c = (char)tt_ascii_tolower((unsigned char)c);
     {
         tt::ScopedRdLock l(phys_lock);
         if (phys_cache)
@@ -1308,7 +1309,7 @@ void physical_forget(DWORD loc, const std::string &name)
 {
     char key[16]; snprintf(key, sizeof key, "%u|", (unsigned)loc);
     std::string k = key + canon_name(name);
-    for (auto &c : k) c = (char)tolower((unsigned char)c);
+    for (auto &c : k) c = (char)tt_ascii_tolower((unsigned char)c);
     store *drop = nullptr;
     {
         tt::ScopedWrLock l(phys_lock);
@@ -1391,7 +1392,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             { "Msg", 1 }, { "Memory", 2 }, { "File", 8 }, { "Reg", 4 }, { "PKCS7", 5 }, { "Serialized", 6 }, { "Collection", 11 },
             { "System", 10 }, { "SystemRegistry", 13 }, { "Physical", 14 }, { "SmartCard", 15 }, { "Ldap", 16 }, { "PKCS12", 17 } };
         uintptr_t m = 0;
-        for (auto &n : names) if (!strcasecmp(n.n, provider)) m = n.id;
+        for (auto &n : names) if (!tt_ascii_strcasecmp(n.n, provider)) m = n.id;
         if (!m) { *err = ERROR_FILE_NOT_FOUND; return nullptr; }
         id = m;
     }
@@ -1438,10 +1439,10 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         std::string full = w2u((const WCHAR *)para);
         size_t bs = full.find('\\');
         std::string name = full.substr(0, bs), phys = bs == std::string::npos ? ".Default" : full.substr(bs + 1);
-        if (!strcasecmp(phys.c_str(), ".AuthRoot") || (!strcasecmp(phys.c_str(), ".Default") && !strcasecmp(name.c_str(), "AuthRoot"))) return host_root_store();
-        if (!strcasecmp(phys.c_str(), ".LocalMachine")) loc = LOC_LM;
-        else if (!strcasecmp(phys.c_str(), ".GroupPolicy")) loc = loc == LOC_LM ? LOC_LM_GP : LOC_CU_GP;
-        else if (!strcasecmp(phys.c_str(), ".Enterprise")) loc = LOC_LM_ENT;
+        if (!tt_ascii_strcasecmp(phys.c_str(), ".AuthRoot") || (!tt_ascii_strcasecmp(phys.c_str(), ".Default") && !tt_ascii_strcasecmp(name.c_str(), "AuthRoot"))) return host_root_store();
+        if (!tt_ascii_strcasecmp(phys.c_str(), ".LocalMachine")) loc = LOC_LM;
+        else if (!tt_ascii_strcasecmp(phys.c_str(), ".GroupPolicy")) loc = loc == LOC_LM ? LOC_LM_GP : LOC_CU_GP;
+        else if (!tt_ascii_strcasecmp(phys.c_str(), ".Enterprise")) loc = LOC_LM_ENT;
         else if (!loc) loc = LOC_CU;
         return physical_store(loc, name, flags & ~0x00FF0000u, err);
     }
@@ -1505,7 +1506,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             if (exists && !read_unix(s->path, f)) { store_release(s); *err = ERROR_ACCESS_DENIED; return nullptr; }
             if (!exists && !s->readonly && s->commit) { std::vector<BYTE> none; if (!write_unix(s->path, store_serialized(s))) { store_release(s); *err = ERROR_PATH_NOT_FOUND; return nullptr; } (void)none; }
             size_t dot = win.rfind('.');
-            if (dot != std::string::npos && (!strcasecmp(win.c_str() + dot, ".p7c") || !strcasecmp(win.c_str() + dot, ".spc") || !strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
+            if (dot != std::string::npos && (!tt_ascii_strcasecmp(win.c_str() + dot, ".p7c") || !tt_ascii_strcasecmp(win.c_str() + dot, ".spc") || !tt_ascii_strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
         }
         int fmt = s->file_fmt;
         bool ok = load_any(s, f, &fmt, err);

@@ -8,6 +8,7 @@
  *    and RegisterAppConstrainedChangeNotification / UnregisterAppConstrainedChangeNotification.
  */
 #include "winrt.h"
+#include "util/com_box.h"
 #include <new>
 #include <pthread.h>
 #include <stdint.h>
@@ -251,8 +252,9 @@ struct HandlerNode {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (handler) handler->Release();
+            auto *h = handler;
             delete this;
+            tt::com_release_safe(h);
         }
     }
 };
@@ -264,8 +266,9 @@ struct AsyncHandlerNode {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (handler) handler->Release();
+            auto *h = handler;
             delete this;
+            tt::com_release_safe(h);
         }
     }
 };

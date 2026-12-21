@@ -18,6 +18,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "winrt.h"
 #include "winmm_int.h"
 #include <string>
@@ -548,8 +549,9 @@ struct EvBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            ITypedEventHandler *h = p;
             delete this;
+            tt::com_release_safe(h);
         }
     }
 };

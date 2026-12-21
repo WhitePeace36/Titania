@@ -33,9 +33,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
+#include <fcntl.h>
 #include <new>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
 #include <utility>
 
 struct SD_;
@@ -544,7 +549,10 @@ void tx_apply_staged_commit(std::unordered_map<std::string, TxStagedFile> &stage
             if (!sf.target_unix.empty()) (void)unlink(sf.target_unix.c_str());
             if (!sf.stage_unix.empty()) (void)unlink(sf.stage_unix.c_str());
         } else if (!sf.stage_unix.empty() && !sf.target_unix.empty()) {
-            if (rename(sf.stage_unix.c_str(), sf.target_unix.c_str()) != 0)
+            int rr = sf.noreplace
+                ? (int)syscall(SYS_renameat2, AT_FDCWD, sf.stage_unix.c_str(), AT_FDCWD, sf.target_unix.c_str(), (unsigned)RENAME_NOREPLACE)
+                : rename(sf.stage_unix.c_str(), sf.target_unix.c_str());
+            if (rr != 0)
                 (void)unlink(sf.stage_unix.c_str());
         }
     }
