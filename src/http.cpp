@@ -1563,7 +1563,7 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
     pthread_mutex_unlock(&r->mu);
     if (!h) { box_unref(bx); share_unref(sh); return nullptr; }
     curl_socket_t fd = CURL_SOCKET_BAD;
-    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { cu.easy_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
+    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { ws_curl_cleanup(h); cu.slist_free_all(hl); box_unref(bx); share_unref(sh); return nullptr; }
     tt_ws_conn *c = new tt_ws_conn;
     c->h = h; c->hl = hl; c->share = sh; c->box = bx; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     return c;

@@ -955,9 +955,13 @@ void AviFileImpl::reset_state_locked()
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::GetClassID(GUID *pClassID)
 {
-    if (!pClassID) return E_POINTER;
-    MutexGuard lk(&parent_->mutex_);
-    *pClassID = parent_->is_wav_ ? CLSID_WAVFile_ : CLSID_AVIFile_;
+    if (!pClassID || !tt_mem_writable(pClassID, sizeof(*pClassID))) return E_POINTER;
+    bool is_wav = false;
+    {
+        MutexGuard lk(&parent_->mutex_);
+        is_wav = parent_->is_wav_;
+    }
+    *pClassID = is_wav ? CLSID_WAVFile_ : CLSID_AVIFile_;
     return S_OK;
 }
 
@@ -974,16 +978,22 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Load(const WCHAR *pszFileName, DWORD
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL fRemember)
 {
+    std::u16string fname_w;
+    char *unix_path = nullptr;
+    if (pszFileName) {
+        if (!tt_read_guest_wstr(pszFileName, fname_w)) return AVIERR_BADPARAM_;
+        char *u8 = tt_w2u((const WCHAR *)fname_w.c_str(), (int)fname_w.size());
+        if (!u8) return AVIERR_MEMORY_;
+        unix_path = tt_win_to_unix(u8);
+        free(u8);
+        if (!unix_path) return AVIERR_FILEOPEN_;
+    }
+
     MutexGuard lk(&parent_->mutex_);
     if (!pszFileName) {
         if (!parent_->writable_ || parent_->fd_ < 0) return AVIERR_READONLY_;
         return parent_->flush_locked();
     }
-    char *u8 = tt_w2u(pszFileName, -1);
-    if (!u8) return AVIERR_MEMORY_;
-    char *unix_path = tt_win_to_unix(u8);
-    free(u8);
-    if (!unix_path) return AVIERR_FILEOPEN_;
 
     bool same_file = false;
     if (parent_->fd_ >= 0) {
@@ -1014,8 +1024,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
                 parent_->writable_ = true;
                 parent_->dirty_ = false;
                 parent_->cur_file_unix_ = unix_path;
-                size_t wlen = tt_wcslen(pszFileName);
-                parent_->cur_file_w_.assign(pszFileName, pszFileName + wlen + 1);
+                const WCHAR *fw = (const WCHAR *)fname_w.c_str();
+                parent_->cur_file_w_.assign(fw, fw + fname_w.size() + 1);
             } else {
                 close(out_fd);
             }
@@ -1040,8 +1050,8 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
         parent_->writable_ = true;
         parent_->dirty_ = false;
         parent_->cur_file_unix_ = unix_path;
-        size_t wlen = tt_wcslen(pszFileName);
-        parent_->cur_file_w_.assign(pszFileName, pszFileName + wlen + 1);
+        const WCHAR *fw = (const WCHAR *)fname_w.c_str();
+        parent_->cur_file_w_.assign(fw, fw + fname_w.size() + 1);
     } else {
         close(out_fd);
     }
@@ -1051,7 +1061,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL 
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::GetCurFile(WCHAR **ppszFileName)
 {
-    if (!ppszFileName) return E_POINTER;
+    if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(*ppszFileName))) return E_POINTER;
     std::vector<WCHAR> cur;
     {
         MutexGuard lk(&parent_->mutex_);
@@ -1142,9 +1152,11 @@ void AviFileImpl::recompute_file_info_locked()
 
 HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_load)
 {
-    if (!path || !path[0]) return AVIERR_BADPARAM_;
+    std::u16string path_w;
+    if (!path || !tt_read_guest_wstr(path, path_w) || path_w.empty()) return AVIERR_BADPARAM_;
+    const WCHAR *pw = (const WCHAR *)path_w.c_str();
 
-    char *u8 = tt_w2u(path, -1);
+    char *u8 = tt_w2u(pw, (int)path_w.size());
     if (!u8) return AVIERR_MEMORY_;
     char *unix_path = tt_win_to_unix(u8);
     free(u8);
@@ -1181,11 +1193,10 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
     writable_ = write;
     cur_file_unix_ = unix_path;
     free(unix_path);
-    size_t wlen = tt_wcslen(path);
-    cur_file_w_.assign(path, path + wlen + 1);
+    cur_file_w_.assign(pw, pw + path_w.size() + 1);
 
     if (create) {
-        if (!is_wav_ && has_wav_extension(path)) is_wav_ = true;
+        if (!is_wav_ && has_wav_extension(pw)) is_wav_ = true;
         dirty_ = true;
         file_info_.dwFlags = AVIF_HASINDEX_;
         recompute_file_info_locked();
@@ -3667,29 +3678,34 @@ public:
 
     HRESULT WINAPI ReadFormat(LONG lPos, void *lpFormat, LONG *lpcbFormat) override
     {
-        if (!lpcbFormat) return AVIERR_BADPARAM_;
+        if (!lpcbFormat || !tt_mem_writable(lpcbFormat, sizeof(*lpcbFormat))) return AVIERR_BADPARAM_;
         IAVIStream_ *target = nullptr;
         LONG target_pos = 0;
+        bool empty = false;
         {
             MutexGuard lk(&mutex_);
-            if (segs_.empty()) { *lpcbFormat = 0; return AVIERR_NODATA_; }
-            int64_t rel = (int64_t)lPos - (int64_t)info_.dwStart;
-            if (rel < 0) rel = 0;
-            int64_t cur = 0;
-            for (const auto &s : segs_) {
-                if (rel < cur + s.length) {
-                    target = s.src;
-                    target_pos = (LONG)(s.src_start + (rel - cur));
-                    break;
+            if (segs_.empty()) {
+                empty = true;
+            } else {
+                int64_t rel = (int64_t)lPos - (int64_t)info_.dwStart;
+                if (rel < 0) rel = 0;
+                int64_t cur = 0;
+                for (const auto &s : segs_) {
+                    if (rel < cur + s.length) {
+                        target = s.src;
+                        target_pos = (LONG)(s.src_start + (rel - cur));
+                        break;
+                    }
+                    cur += s.length;
                 }
-                cur += s.length;
+                if (!target) {
+                    target = segs_.back().src;
+                    target_pos = segs_.back().src_start;
+                }
+                if (target) target->AddRef();
             }
-            if (!target) {
-                target = segs_.back().src;
-                target_pos = segs_.back().src_start;
-            }
-            if (target) target->AddRef();
         }
+        if (empty) { *lpcbFormat = 0; return AVIERR_NODATA_; }
         if (!target) return AVIERR_NODATA_;
         HRESULT hr = target->ReadFormat(target_pos, lpFormat, lpcbFormat);
         target->Release();

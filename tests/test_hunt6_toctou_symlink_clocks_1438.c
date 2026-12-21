@@ -156,8 +156,40 @@ static void test_avifil32(void *unmapped)
                   "AVIStreamRead valid round-trip matches");
             fnSRel(ps);
         }
+
+        /* Review Must-Fix #1: IPersistFile::{GetClassID,Save,Load} off-lock probing */
+        IPersistFile *ppf = NULL;
+        HRESULT qhr = IUnknown_QueryInterface((IUnknown *)pf, &IID_IPersistFile, (void **)&ppf);
+        CHECK(SUCCEEDED(qhr) && ppf != NULL, "IAVIFile QI IPersistFile succeeds");
+        if (SUCCEEDED(qhr) && ppf) {
+            CHECK(IPersistFile_GetClassID(ppf, (CLSID *)unmapped) == E_POINTER,
+                  "IPersistFile::GetClassID unmapped pClassID -> E_POINTER");
+            CHECK(FAILED(IPersistFile_Save(ppf, (LPCOLESTR)unmapped, FALSE)),
+                  "IPersistFile::Save unmapped pszFileName fails cleanly");
+            CHECK(FAILED(IPersistFile_Load(ppf, (LPCOLESTR)unmapped, OF_READ)),
+                  "IPersistFile::Load unmapped pszFileName fails cleanly");
+            IPersistFile_Release(ppf);
+        }
         fnFRel(pf);
     }
+
+    /* Review Must-Fix #1: empty EditableStreamImpl::ReadFormat off-lock probing */
+    typedef HRESULT (WINAPI *pCreateEditableStream)(PAVISTREAM *, PAVISTREAM);
+    pCreateEditableStream fnEdit = (pCreateEditableStream)GetProcAddress(avi, "CreateEditableStream");
+    CHECK(fnEdit != NULL, "CreateEditableStream loaded");
+    if (fnEdit) {
+        PAVISTREAM pedit = NULL;
+        CHECK(SUCCEEDED(fnEdit(&pedit, NULL)) && pedit != NULL, "CreateEditableStream empty succeeds");
+        if (pedit) {
+            CHECK(FAILED(fnRdFmt(pedit, 0, NULL, (LONG *)unmapped)),
+                  "empty EditableStreamImpl::ReadFormat unmapped lpcbFormat fails cleanly");
+            LONG zcb = 123;
+            CHECK(fnRdFmt(pedit, 0, NULL, &zcb) == AVIERR_NODATA && zcb == 0,
+                  "empty EditableStreamImpl::ReadFormat valid lpcbFormat zeroes and returns AVIERR_NODATA");
+            fnSRel(pedit);
+        }
+    }
+
     DeleteFileW(avi_path);
     fnExit();
 }
@@ -364,22 +396,53 @@ static void test_parsers_toctou(GuardPages gp)
         }
     }
 
-    /* 5c. webservices WsAddErrorString */
+    /* 5c. webservices WsAddErrorString / WsEncodeUrl / WsCombineUrl / WsSetFaultErrorProperty */
     HMODULE ws = LoadLibraryA("webservices.dll");
     CHECK(ws != NULL, "load webservices.dll");
     if (ws) {
         typedef struct { ULONG length; WCHAR *chars; } WS_STRING_;
+        typedef struct { ULONG length; BYTE *bytes; void *dictionary; ULONG id; } WS_XML_STRING_;
+        typedef struct {
+            uint32_t scheme;
+            WS_STRING_ host;
+            USHORT port;
+            WS_STRING_ portAsString;
+            WS_STRING_ path;
+            WS_STRING_ query;
+            WS_STRING_ fragment;
+        } WS_HTTP_URL_;
+        typedef struct { WS_STRING_ text; WS_STRING_ lang; } WS_FAULT_REASON_;
+        typedef struct {
+            void *code;
+            WS_FAULT_REASON_ *reasons;
+            ULONG reasonCount;
+            WS_STRING_ actor;
+            WS_STRING_ node;
+            void *detail;
+        } WS_FAULT_;
+
         typedef HRESULT (WINAPI *pWsCreateError)(void *, ULONG, void **);
         typedef void    (WINAPI *pWsFreeError)(void *);
         typedef HRESULT (WINAPI *pWsAddErrorString)(void *, const WS_STRING_ *);
         typedef HRESULT (WINAPI *pWsGetErrorString)(void *, ULONG, WS_STRING_ *);
+        typedef HRESULT (WINAPI *pWsSetFaultErrorProperty)(void *, uint32_t, const void *, ULONG);
+        typedef HRESULT (WINAPI *pWsCreateHeap)(SIZE_T, SIZE_T, void *, ULONG, void **, void *);
+        typedef void    (WINAPI *pWsFreeHeap)(void *);
+        typedef HRESULT (WINAPI *pWsEncodeUrl)(const void *, ULONG, void *, WS_STRING_ *, void *);
+        typedef HRESULT (WINAPI *pWsCombineUrl)(const WS_STRING_ *, const WS_STRING_ *, ULONG, void *, WS_STRING_ *, void *);
 
         pWsCreateError fnCre = (pWsCreateError)GetProcAddress(ws, "WsCreateError");
         pWsFreeError fnFree = (pWsFreeError)GetProcAddress(ws, "WsFreeError");
         pWsAddErrorString fnAdd = (pWsAddErrorString)GetProcAddress(ws, "WsAddErrorString");
         pWsGetErrorString fnGet = (pWsGetErrorString)GetProcAddress(ws, "WsGetErrorString");
-        CHECK(fnCre && fnFree && fnAdd && fnGet, "webservices exports loaded");
-        if (fnCre && fnFree && fnAdd && fnGet) {
+        pWsSetFaultErrorProperty fnSetFP = (pWsSetFaultErrorProperty)GetProcAddress(ws, "WsSetFaultErrorProperty");
+        pWsCreateHeap fnCreHeap = (pWsCreateHeap)GetProcAddress(ws, "WsCreateHeap");
+        pWsFreeHeap fnFreeHeap = (pWsFreeHeap)GetProcAddress(ws, "WsFreeHeap");
+        pWsEncodeUrl fnEncUrl = (pWsEncodeUrl)GetProcAddress(ws, "WsEncodeUrl");
+        pWsCombineUrl fnCombUrl = (pWsCombineUrl)GetProcAddress(ws, "WsCombineUrl");
+        CHECK(fnCre && fnFree && fnAdd && fnGet && fnSetFP && fnCreHeap && fnFreeHeap && fnEncUrl && fnCombUrl,
+              "webservices exports loaded");
+        if (fnCre && fnFree && fnAdd && fnGet && fnSetFP && fnCreHeap && fnFreeHeap && fnEncUrl && fnCombUrl) {
             void *err = NULL;
             CHECK(SUCCEEDED(fnCre(NULL, 0, &err)) && err != NULL, "WsCreateError succeeds");
             if (err) {
@@ -396,7 +459,49 @@ static void test_parsers_toctou(GuardPages gp)
                 WS_STRING_ got_s = { 0, NULL };
                 CHECK(fnAdd(err, &ok_s) == S_OK && fnGet(err, 0, &got_s) == S_OK && got_s.length == 5,
                       "WsAddErrorString valid round-trip succeeds");
+
+                /* Review Must-Fix #2: WsSetFaultErrorProperty invalid/guard-page string descriptors */
+                WS_XML_STRING_ bad_act = { 32, gp.noaccess_page, NULL, 0 };
+                CHECK(fnSetFP(err, 1 /* WS_FAULT_ERROR_PROPERTY_ACTION */, &bad_act, (ULONG)sizeof(bad_act)) == E_INVALIDARG,
+                      "WsSetFaultErrorProperty(ACTION) unmapped bytes -> E_INVALIDARG");
+                WS_XML_STRING_ guard_act = { 32, gp.noaccess_page - 8, NULL, 0 };
+                CHECK(fnSetFP(err, 1 /* WS_FAULT_ERROR_PROPERTY_ACTION */, &guard_act, (ULONG)sizeof(guard_act)) == E_INVALIDARG,
+                      "WsSetFaultErrorProperty(ACTION) guard-straddling bytes -> E_INVALIDARG");
+
+                WS_FAULT_REASON_ bad_reason;
+                memset(&bad_reason, 0, sizeof(bad_reason));
+                bad_reason.text.length = 16;
+                bad_reason.text.chars = (WCHAR *)(gp.noaccess_page - 4);
+                WS_FAULT_ bad_fault;
+                memset(&bad_fault, 0, sizeof(bad_fault));
+                bad_fault.reasons = &bad_reason;
+                bad_fault.reasonCount = 1;
+                CHECK(fnSetFP(err, 0 /* WS_FAULT_ERROR_PROPERTY_FAULT */, &bad_fault, (ULONG)sizeof(bad_fault)) == E_INVALIDARG,
+                      "WsSetFaultErrorProperty(FAULT) guard-straddling reason -> E_INVALIDARG");
+
                 fnFree(err);
+            }
+
+            void *heap = NULL;
+            CHECK(SUCCEEDED(fnCreHeap(65536, 0, NULL, 0, &heap, NULL)) && heap != NULL, "WsCreateHeap succeeds");
+            if (heap) {
+                WS_STRING_ out_url = { 0, NULL };
+                WS_HTTP_URL_ bad_url;
+                memset(&bad_url, 0, sizeof(bad_url));
+                bad_url.scheme = 0 /* WS_URL_HTTP_SCHEME_TYPE */;
+                bad_url.host.length = 16;
+                bad_url.host.chars = (WCHAR *)(gp.noaccess_page - 4);
+                CHECK(fnEncUrl(&bad_url, 0, heap, &out_url, NULL) == E_INVALIDARG,
+                      "WsEncodeUrl guard-straddling host -> E_INVALIDARG");
+
+                WCHAR base_w[] = L"http://example.com/a/b";
+                WS_STRING_ base_s = { 22, base_w };
+                WS_STRING_ bad_ref = { 16, (WCHAR *)(gp.noaccess_page - 4) };
+                CHECK(fnCombUrl(&base_s, &bad_ref, 0, heap, &out_url, NULL) == E_INVALIDARG,
+                      "WsCombineUrl guard-straddling referenceUrl -> E_INVALIDARG");
+                CHECK(fnCombUrl(&bad_ref, &base_s, 0, heap, &out_url, NULL) == E_INVALIDARG,
+                      "WsCombineUrl guard-straddling baseUrl -> E_INVALIDARG");
+                fnFreeHeap(heap);
             }
         }
     }

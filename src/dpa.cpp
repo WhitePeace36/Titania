@@ -230,15 +230,33 @@ static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp
     return TRUE;
 }
 
+static bool snapshot_dpa_stream_vtbl(void *pstream, dpa_IStreamVtbl *out)
+{
+    if (!pstream || !tt_mem_readable(pstream, sizeof(void *))) return false;
+    const dpa_IStreamVtbl *lpVtbl = nullptr;
+    memcpy(&lpVtbl, pstream, sizeof lpVtbl);
+    if (!lpVtbl || !tt_mem_readable(lpVtbl, sizeof *out)) return false;
+    dpa_IStreamVtbl v{};
+    memcpy(&v, lpVtbl, sizeof v);
+    const void *slots[6] = {
+        (const void *)v.QueryInterface, (const void *)v.AddRef, (const void *)v.Release,
+        (const void *)v.Read, (const void *)v.Write, (const void *)v.Seek
+    };
+    for (const void *s : slots) {
+        if (!s || !tt_mem_readable(s, 1)) return false;
+    }
+    *out = v;
+    return true;
+}
+
 static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pstream, void *inst)
 {
     if (!phdpa || !pfn || !pstream) return E_INVALIDARG;
     if (!tt_mem_writable(phdpa, sizeof *phdpa) || !tt_mem_readable((const void *)pfn, 1)) return E_INVALIDARG;
     *phdpa = nullptr;
-    if (!tt_probe_com_iface(pstream, 6, true)) return E_INVALIDARG;
-    dpa_IStream *stm = (dpa_IStream *)pstream;
     dpa_IStreamVtbl vtbl{};
-    memcpy(&vtbl, stm->lpVtbl, sizeof vtbl);
+    if (!snapshot_dpa_stream_vtbl(pstream, &vtbl)) return E_INVALIDARG;
+    dpa_IStream *stm = (dpa_IStream *)pstream;
 
     uint64_t start_pos = 0;
     HRESULT shr;
@@ -298,10 +316,9 @@ static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream,
     if (cnt < 0 || (cnt > 0 && (!ptrs || (size_t)cnt > SIZE_MAX / sizeof(void *) ||
         !tt_mem_readable(ptrs, (size_t)cnt * sizeof(void *)))))
         return E_INVALIDARG;
-    if (!tt_probe_com_iface(pstream, 6, true)) return E_INVALIDARG;
-    dpa_IStream *stm = (dpa_IStream *)pstream;
     dpa_IStreamVtbl vtbl{};
-    memcpy(&vtbl, stm->lpVtbl, sizeof vtbl);
+    if (!snapshot_dpa_stream_vtbl(pstream, &vtbl)) return E_INVALIDARG;
+    dpa_IStream *stm = (dpa_IStream *)pstream;
 
     std::vector<void *> items;
     if (cnt > 0) {

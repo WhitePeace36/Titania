@@ -531,19 +531,38 @@ static bool ensure_fault_heap_locked(WS_ERROR *e) {
     return SUCCEEDED(WsCreateHeap(16u * 1024u * 1024u, 0, nullptr, 0, &e->faultHeap, nullptr));
 }
 
+static bool snap_ws_string(const WS_STRING *s, WS_STRING &out) {
+    if (!probe_read_t(s)) return false;
+    memcpy(&out, s, sizeof out);
+    if (out.length == 0) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)out.length, sizeof(WCHAR), &bytes)) return false;
+    return probe_read(out.chars, bytes);
+}
+
+static bool snap_xml_string(const WS_XML_STRING *s, WS_XML_STRING &out) {
+    if (!probe_read_t(s)) return false;
+    memcpy(&out, s, sizeof out);
+    if (out.length == 0) return true;
+    return probe_read(out.bytes, out.length);
+}
+
 static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst, int depth = 0) {
     if (!src) { *dst = nullptr; return S_OK; }
     if (depth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     if (!probe_read_t(src)) return E_INVALIDARG;
+    WS_FAULT_CODE snap{};
+    memcpy(&snap, src, sizeof snap);
+    WS_XML_STRING localName{}, ns{};
+    if (!snap_xml_string(&snap.value.localName, localName) || !snap_xml_string(&snap.value.ns, ns))
+        return E_INVALIDARG;
     WS_FAULT_CODE *c = (WS_FAULT_CODE *)heap_alloc_zero(heap, sizeof(WS_FAULT_CODE));
     if (!c) return WS_E_QUOTA_EXCEEDED;
-    if (!probe_xml_string(&src->value.localName) || !probe_xml_string(&src->value.ns))
-        return E_INVALIDARG;
-    HRESULT hr = heap_dup_xml_string(heap, src->value.localName, &c->value.localName);
+    HRESULT hr = heap_dup_xml_string(heap, localName, &c->value.localName);
     if (FAILED(hr)) return hr;
-    hr = heap_dup_xml_string(heap, src->value.ns, &c->value.ns);
+    hr = heap_dup_xml_string(heap, ns, &c->value.ns);
     if (FAILED(hr)) return hr;
-    hr = deep_copy_fault_code(heap, src->subCode, &c->subCode, depth + 1);
+    hr = deep_copy_fault_code(heap, snap.subCode, &c->subCode, depth + 1);
     if (FAILED(hr)) return hr;
     *dst = c;
     return S_OK;
@@ -568,38 +587,45 @@ static HRESULT deep_copy_xml_buffer(WS_HEAP *heap, WS_XML_BUFFER *src, WS_XML_BU
 
 static HRESULT deep_copy_fault(WS_HEAP *heap, const WS_FAULT *src, WS_FAULT *dst) {
     if (!probe_read_t(src) || !dst) return E_INVALIDARG;
+    WS_FAULT snap{};
+    memcpy(&snap, src, sizeof snap);
     memset(dst, 0, sizeof(*dst));
-    HRESULT hr = deep_copy_fault_code(heap, src->code, &dst->code);
+    HRESULT hr = deep_copy_fault_code(heap, snap.code, &dst->code);
     if (FAILED(hr)) return hr;
-    if (src->reasonCount > 0) {
-        if (!probe_read_t(src->reasons, src->reasonCount)) return E_INVALIDARG;
+    if (snap.reasonCount > 0) {
+        if (!probe_read_t(snap.reasons, snap.reasonCount)) return E_INVALIDARG;
         size_t sz = 0;
-        if (!tt::checked_mul((size_t)src->reasonCount, sizeof(WS_FAULT_REASON), &sz))
+        if (!tt::checked_mul((size_t)snap.reasonCount, sizeof(WS_FAULT_REASON), &sz))
             return E_INVALIDARG;
         dst->reasons = (WS_FAULT_REASON *)heap_alloc_zero(heap, sz);
         if (!dst->reasons) return WS_E_QUOTA_EXCEEDED;
-        dst->reasonCount = src->reasonCount;
-        for (ULONG i = 0; i < src->reasonCount; ++i) {
-            if (!probe_ws_string(&src->reasons[i].text) || !probe_ws_string(&src->reasons[i].lang))
+        dst->reasonCount = snap.reasonCount;
+        for (ULONG i = 0; i < snap.reasonCount; ++i) {
+            WS_FAULT_REASON rsnap{};
+            memcpy(&rsnap, &snap.reasons[i], sizeof rsnap);
+            WS_STRING text{}, lang{};
+            if (!snap_ws_string(&rsnap.text, text) || !snap_ws_string(&rsnap.lang, lang))
                 return E_INVALIDARG;
-            hr = heap_dup_ws_string(heap, src->reasons[i].text, &dst->reasons[i].text, true);
+            hr = heap_dup_ws_string(heap, text, &dst->reasons[i].text, true);
             if (FAILED(hr)) return hr;
-            hr = heap_dup_ws_string(heap, src->reasons[i].lang, &dst->reasons[i].lang, true);
+            hr = heap_dup_ws_string(heap, lang, &dst->reasons[i].lang, true);
             if (FAILED(hr)) return hr;
         }
     }
-    if (src->actor.length > 0) {
-        if (!probe_ws_string(&src->actor)) return E_INVALIDARG;
-        hr = heap_dup_ws_string(heap, src->actor, &dst->actor, true);
+    if (snap.actor.length > 0) {
+        WS_STRING actor{};
+        if (!snap_ws_string(&snap.actor, actor)) return E_INVALIDARG;
+        hr = heap_dup_ws_string(heap, actor, &dst->actor, true);
         if (FAILED(hr)) return hr;
     }
-    if (src->node.length > 0) {
-        if (!probe_ws_string(&src->node)) return E_INVALIDARG;
-        hr = heap_dup_ws_string(heap, src->node, &dst->node, true);
+    if (snap.node.length > 0) {
+        WS_STRING node{};
+        if (!snap_ws_string(&snap.node, node)) return E_INVALIDARG;
+        hr = heap_dup_ws_string(heap, node, &dst->node, true);
         if (FAILED(hr)) return hr;
     }
-    if (src->detail) {
-        hr = deep_copy_xml_buffer(heap, src->detail, &dst->detail);
+    if (snap.detail) {
+        hr = deep_copy_xml_buffer(heap, snap.detail, &dst->detail);
         if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -754,22 +780,6 @@ HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string)
     return S_OK;
 }
 
-static bool snap_ws_string(const WS_STRING *s, WS_STRING &out) {
-    if (!probe_read_t(s)) return false;
-    memcpy(&out, s, sizeof out);
-    if (out.length == 0) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)out.length, sizeof(WCHAR), &bytes)) return false;
-    return probe_read(out.chars, bytes);
-}
-
-static bool snap_xml_string(const WS_XML_STRING *s, WS_XML_STRING &out) {
-    if (!probe_read_t(s)) return false;
-    memcpy(&out, s, sizeof out);
-    if (out.length == 0) return true;
-    return probe_read(out.bytes, out.length);
-}
-
 HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
     WS_STRING snap{};
     if (!valid_error(error) || !snap_ws_string(string, snap)) return E_INVALIDARG;
@@ -814,6 +824,22 @@ HRESULT WINAPI WsGetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
 HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_ID id,
                                        const void *value, ULONG valueSize) {
     if (!valid_error(error) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    /* Snapshot guest descriptors off-lock before acquiring error->lock */
+    WS_XML_STRING actionSnap{};
+    std::string actionBytes;
+    WS_XML_BUFFER *hdrSnap = nullptr;
+    if (id == WS_FAULT_ERROR_PROPERTY_ACTION) {
+        if (valueSize != sizeof(WS_XML_STRING)) return E_INVALIDARG;
+        if (!snap_xml_string((const WS_XML_STRING *)value, actionSnap)) return E_INVALIDARG;
+        if (actionSnap.length > 0) {
+            actionBytes.assign((const char *)actionSnap.bytes, actionSnap.length);
+            actionSnap.bytes = (BYTE *)actionBytes.data();
+        }
+    } else if (id == WS_FAULT_ERROR_PROPERTY_HEADER) {
+        if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
+        memcpy(&hdrSnap, value, sizeof(hdrSnap));
+    }
+
     pthread_mutex_lock(&error->lock);
     HRESULT hr = S_OK;
     if (!ensure_fault_heap_locked(error)) {
@@ -838,17 +864,11 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
             break;
         }
         case WS_FAULT_ERROR_PROPERTY_ACTION: {
-            if (valueSize != sizeof(WS_XML_STRING)) { hr = E_INVALIDARG; break; }
-            const WS_XML_STRING *src = (const WS_XML_STRING *)value;
-            if (!probe_xml_string(src)) { hr = E_INVALIDARG; break; }
-            hr = heap_dup_xml_string(error->faultHeap, *src, &error->faultAction);
+            hr = heap_dup_xml_string(error->faultHeap, actionSnap, &error->faultAction);
             break;
         }
         case WS_FAULT_ERROR_PROPERTY_HEADER: {
-            if (valueSize != sizeof(WS_XML_BUFFER *)) { hr = E_INVALIDARG; break; }
-            WS_XML_BUFFER *src = nullptr;
-            memcpy(&src, value, sizeof(src));
-            hr = deep_copy_xml_buffer(error->faultHeap, src, &error->faultHeader);
+            hr = deep_copy_xml_buffer(error->faultHeap, hdrSnap, &error->faultHeader);
             break;
         }
         default:
@@ -865,8 +885,20 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
                                      void *value, ULONG valueSize) {
     if (!valid_error(error) || !probe_read_t(faultDetailDescription) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
-    if (!probe_read_t(faultDetailDescription->detailElementDescription))
+    WS_FAULT_DETAIL_DESCRIPTION descSnap{};
+    memcpy(&descSnap, faultDetailDescription, sizeof descSnap);
+    if (!probe_read_t(descSnap.detailElementDescription))
         return E_INVALIDARG;
+    WS_XML_STRING actionSnap{};
+    std::string actionBytes;
+    bool haveAction = false;
+    if (descSnap.action && snap_xml_string(descSnap.action, actionSnap)) {
+        haveAction = true;
+        if (actionSnap.length > 0) {
+            actionBytes.assign((const char *)actionSnap.bytes, actionSnap.length);
+            actionSnap.bytes = (BYTE *)actionBytes.data();
+        }
+    }
 
     pthread_mutex_lock(&error->lock);
     if (!error->hasFault || !error->fault.detail) {
@@ -880,8 +912,8 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
         return WS_E_INVALID_FORMAT;
     }
     /* Optional action check */
-    if (faultDetailDescription->action && probe_xml_string(faultDetailDescription->action)) {
-        if (error->faultAction.length > 0 && !xml_str_eq(&error->faultAction, faultDetailDescription->action)) {
+    if (haveAction) {
+        if (error->faultAction.length > 0 && !xml_str_eq(&error->faultAction, &actionSnap)) {
             pthread_mutex_unlock(&error->lock);
             if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
                 if (valueSize < sizeof(void *)) return E_INVALIDARG;
@@ -1324,62 +1356,67 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
         return E_INVALIDARG;
     if (!is_valid_url_flags(flags)) return E_INVALIDARG;
 
-    const char *schemeName = scheme_prefix_str(url->scheme);
-    if (!schemeName) return E_INVALIDARG;
-
     const WS_HTTP_URL *u = (const WS_HTTP_URL *)url;
     if (!probe_read_t(u)) return E_INVALIDARG;
-    if (!probe_ws_string(&u->host) || !probe_ws_string(&u->portAsString) ||
-        !probe_ws_string(&u->path) || !probe_ws_string(&u->query) || !probe_ws_string(&u->fragment))
+    WS_HTTP_URL usnap{};
+    memcpy(&usnap, u, sizeof usnap);
+
+    const char *schemeName = scheme_prefix_str(usnap.url.scheme);
+    if (!schemeName) return E_INVALIDARG;
+
+    WS_STRING host{}, portStr{}, path{}, query{}, fragment{};
+    if (!snap_ws_string(&usnap.host, host) || !snap_ws_string(&usnap.portAsString, portStr) ||
+        !snap_ws_string(&usnap.path, path) || !snap_ws_string(&usnap.query, query) ||
+        !snap_ws_string(&usnap.fragment, fragment))
         return E_INVALIDARG;
 
     bool allowWild = (flags & WS_URL_FLAGS_ALLOW_HOST_WILDCARDS) != 0;
-    for (ULONG i = 0; i < u->host.length; ++i) {
-        WCHAR ch = u->host.chars[i];
-        if ((ch == '*' || ch == '+') && !(allowWild && u->host.length == 1))
+    for (ULONG i = 0; i < host.length; ++i) {
+        WCHAR ch = host.chars[i];
+        if ((ch == '*' || ch == '+') && !(allowWild && host.length == 1))
             return WS_E_INVALID_FORMAT;
     }
 
     std::u16string res = utf8_to_utf16(schemeName, strlen(schemeName));
     res += u"://";
-    if (u->host.length > 0)
-        res += url_percent_encode_u16(u->host.chars, u->host.length);
+    if (host.length > 0)
+        res += url_percent_encode_u16(host.chars, host.length);
 
-    USHORT defPort = default_port_for_scheme(u->url.scheme);
-    if (u->portAsString.length > 0) {
-        if (u->url.scheme == WS_URL_NETPIPE_SCHEME_TYPE) return WS_E_INVALID_FORMAT;
-        if (u->portAsString.length > 5) return WS_E_INVALID_FORMAT;
+    USHORT defPort = default_port_for_scheme(usnap.url.scheme);
+    if (portStr.length > 0) {
+        if (usnap.url.scheme == WS_URL_NETPIPE_SCHEME_TYPE) return WS_E_INVALID_FORMAT;
+        if (portStr.length > 5) return WS_E_INVALID_FORMAT;
         uint32_t pv = 0;
-        for (ULONG i = 0; i < u->portAsString.length; ++i) {
-            WCHAR ch = u->portAsString.chars[i];
+        for (ULONG i = 0; i < portStr.length; ++i) {
+            WCHAR ch = portStr.chars[i];
             if (ch < '0' || ch > '9') return WS_E_INVALID_FORMAT;
             pv = pv * 10u + (uint32_t)(ch - '0');
             if (pv > 65535u) return WS_E_INVALID_FORMAT;
         }
-        if (u->port != 0 && u->port != (USHORT)pv) return E_INVALIDARG;
+        if (usnap.port != 0 && usnap.port != (USHORT)pv) return E_INVALIDARG;
         res.push_back(u':');
-        res.append((const char16_t *)u->portAsString.chars, u->portAsString.length);
-    } else if (u->port != 0 && u->port != defPort) {
-        if (u->url.scheme == WS_URL_NETPIPE_SCHEME_TYPE) return WS_E_INVALID_FORMAT;
+        res.append((const char16_t *)portStr.chars, portStr.length);
+    } else if (usnap.port != 0 && usnap.port != defPort) {
+        if (usnap.url.scheme == WS_URL_NETPIPE_SCHEME_TYPE) return WS_E_INVALID_FORMAT;
         char pbuf[16];
-        snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)u->port);
+        snprintf(pbuf, sizeof(pbuf), ":%u", (unsigned)usnap.port);
         res += utf8_to_utf16(pbuf, strlen(pbuf));
     }
 
-    if (u->path.length > 0) {
-        std::u16string pstr = url_percent_encode_u16(u->path.chars, u->path.length);
+    if (path.length > 0) {
+        std::u16string pstr = url_percent_encode_u16(path.chars, path.length);
         if (pstr[0] != u'/') pstr.insert(pstr.begin(), u'/');
         if (!(flags & WS_URL_FLAGS_NO_PATH_COLLAPSE))
             pstr = collapse_path_u16(pstr);
         res += pstr;
     }
-    if (u->query.length > 0) {
+    if (query.length > 0) {
         res.push_back(u'?');
-        res += url_percent_encode_u16(u->query.chars, u->query.length);
+        res += url_percent_encode_u16(query.chars, query.length);
     }
-    if (u->fragment.length > 0) {
+    if (fragment.length > 0) {
         res.push_back(u'#');
-        res += url_percent_encode_u16(u->fragment.chars, u->fragment.length);
+        res += url_percent_encode_u16(fragment.chars, fragment.length);
     }
 
     bool zterm = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0;
@@ -1401,22 +1438,23 @@ static SIZE_T url_temp_heap_size(ULONG lenA, ULONG lenB) {
 
 HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *referenceUrl,
                             ULONG flags, WS_HEAP *heap, WS_STRING *resultUrl, WS_ERROR *error) {
-    if (!probe_ws_string(baseUrl) || !probe_ws_string(referenceUrl) ||
+    WS_STRING baseSnap{}, refSnap{};
+    if (!snap_ws_string(baseUrl, baseSnap) || !snap_ws_string(referenceUrl, refSnap) ||
         !valid_heap(heap) || !probe_write_t(resultUrl))
         return E_INVALIDARG;
     if (!is_valid_url_flags(flags)) return E_INVALIDARG;
 
     /* Check if referenceUrl is already absolute (contains "://") */
     std::u16string ref;
-    if (referenceUrl->chars && referenceUrl->length > 0)
-        ref.assign((const char16_t *)referenceUrl->chars, referenceUrl->length);
-    SIZE_T tmpSz = url_temp_heap_size(baseUrl->length, referenceUrl->length);
+    if (refSnap.chars && refSnap.length > 0)
+        ref.assign((const char16_t *)refSnap.chars, refSnap.length);
+    SIZE_T tmpSz = url_temp_heap_size(baseSnap.length, refSnap.length);
     if (ref.find(u"://") != std::u16string::npos) {
         WS_URL *decoded = nullptr;
         WS_HEAP *tmp = nullptr;
         HRESULT hr = WsCreateHeap(tmpSz, 0, nullptr, 0, &tmp, nullptr);
         if (FAILED(hr)) return hr;
-        hr = WsDecodeUrl(referenceUrl, flags & ~WS_URL_FLAGS_ZERO_TERMINATE, tmp, &decoded, error);
+        hr = WsDecodeUrl(&refSnap, flags & ~WS_URL_FLAGS_ZERO_TERMINATE, tmp, &decoded, error);
         if (SUCCEEDED(hr)) hr = WsEncodeUrl(decoded, flags, heap, resultUrl, error);
         WsFreeHeap(tmp);
         return hr;
@@ -1427,7 +1465,7 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
     HRESULT hr = WsCreateHeap(tmpSz, 0, nullptr, 0, &tmp, nullptr);
     if (FAILED(hr)) return hr;
     WS_URL *decodedBase = nullptr;
-    hr = WsDecodeUrl(baseUrl, flags & ~WS_URL_FLAGS_ZERO_TERMINATE, tmp, &decodedBase, error);
+    hr = WsDecodeUrl(&baseSnap, flags & ~WS_URL_FLAGS_ZERO_TERMINATE, tmp, &decodedBase, error);
     if (FAILED(hr)) {
         WsFreeHeap(tmp);
         return hr;
