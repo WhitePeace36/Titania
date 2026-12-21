@@ -22,6 +22,13 @@
 #include <unordered_map>
 
 using namespace tt_ui;
+extern uint32_t tt_richedit_dirty_scroll_count;
+WINAPI __attribute__((noinline, cold)) void tt_richedit_flush_scroll_if_dirty(HWND h);
+static inline void flush_deferred_scroll(HWND h)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
+        tt_richedit_flush_scroll_if_dirty(h);
+}
 
 #define SB_HORZ 0
 #define SB_VERT 1
@@ -474,6 +481,7 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
         if ((mask & SIF_TRACKPOS) && cb == sizeof *si) si->nTrackPos = got.nTrackPos;
         return (mask & SIF_ALL) != 0;
     }
+    flush_deferred_scroll(h);
     sb_info now, *s = &now;
     int track_pos;
     {
@@ -501,7 +509,9 @@ static WINAPI int tt_SetScrollPos(HWND h, int bar, int pos, BOOL redraw_now)
 }
 static int get_pos(HWND h, int bar)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (w) flush_deferred_scroll(h);
     tt::ScopedLock l(sb_lock);
     sb_info *s = info_of(h, bar, false);
     return s ? s->pos : 0;
@@ -517,8 +527,10 @@ static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redra
 }
 static BOOL get_range(HWND h, int bar, int *lo, int *hi)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (bar < 0 || bar > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (w) flush_deferred_scroll(h);
     int min = 0, max = 0;   /* no state yet: 0..0 */
     {
         tt::ScopedLock l(sb_lock);
@@ -592,6 +604,7 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
         *o = got;
         return TRUE;
     }
+    flush_deferred_scroll(h);
     int bar = obj == (LONG)0xFFFFFFFB /* OBJID_VSCROLL */ ? SB_VERT : obj == (LONG)0xFFFFFFFA /* OBJID_HSCROLL */ ? SB_HORZ : obj == (LONG)0xFFFFFFFC /* OBJID_CLIENT */ ? SB_CTL : -1;
     if (bar < 0 || !o || o->cbSize != sizeof *o) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (bar == SB_CTL) { tt::ScopedLock l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }

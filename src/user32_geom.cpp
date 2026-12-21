@@ -301,6 +301,8 @@ static WINAPI TT_NOSP BOOL tt_GetClientRect(HWND h, RECT *r)
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return get_client_rect_cold(h, r);
     if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
+    if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
+        tt_richedit_flush_scroll_if_dirty(h);
     RECT rc = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
     if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
         window_dpi_scale_rect_cold(w, &rc, FALSE);
@@ -1524,6 +1526,8 @@ static WINAPI LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicod
     case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent && w->parent != tt_GetDesktopWindow() ? w->parent : w->owner);
     case GWL_ID: return w->id;
     case GWL_STYLE:
+        if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
+            tt_richedit_flush_scroll_if_dirty(h);
         if (__builtin_expect(w->wl_popup != 0, 0)) return get_window_long_proc(w, idx, size, unicode);
         return (DWORD)w->style;   /* zero-extended on x64 like Windows (WS_POPUP is bit 31) */
     case GWL_EXSTYLE: return (DWORD)w->exstyle;

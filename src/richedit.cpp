@@ -44,10 +44,13 @@
 #include <cmath>
 #include <deque>
 #include <new>
+#include <unordered_set>
 #include <wctype.h>
 
 using namespace tt_ui;
 using namespace tt_re;
+
+extern uint32_t tt_richedit_dirty_scroll_count;
 
 namespace {
 
@@ -227,7 +230,8 @@ struct re {
     /* layout */
     bool dirty = true;
     uint32_t layout_gen = 0;
-    bool redraw = true, scroll_dirty = false, scroll_caret_pending = false;
+    bool redraw = true, scroll_dirty = false, scroll_dirty_counted = false;
+    uint8_t scroll_caret_pending = 0;   /* 0: none, 1: auto-scroll if focused, 2: unconditional explicit scroll (EM_SETSEL) */
     std::vector<line> lines;
     std::vector<int> xs, cw;       /* per character: left edge (document x) and width */
     int doc_h = 0, doc_w = 0, doc_w_raw = 0;
@@ -740,7 +744,10 @@ void layout(re *e)
     g.select(old);
 }
 
+static pthread_mutex_t g_dirty_scroll_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<HWND> g_dirty_scroll_hwnds;
 void ensure_layout(re *e);
+void set_scroll_dirty(re *e, bool dirty);
 
 int line_of(re *e, int p)
 {
@@ -888,7 +895,7 @@ void update_scrollbars(re *e, bool force_show_v = false)
 void relayout(re *e)
 {
     e->dirty = true;
-    if (!e->windowless) e->scroll_dirty = true;
+    if (!e->windowless) set_scroll_dirty(e, true);
 }
 void set_yscroll(re *e, int y, bool notify, bool force_show = false)
 {
@@ -948,7 +955,7 @@ void ensure_layout(re *e)
             e->scroll_dirty = false;
         } else {
             e->in_relayout = true;
-            e->scroll_dirty = false;
+            set_scroll_dirty(e, false);
             layout(e);
             /* a scroll bar that appeared or vanished changes the width: lay out again */
             int w = e->layout_width;
@@ -958,11 +965,11 @@ void ensure_layout(re *e)
             e->in_relayout = false;
         }
     }
-    if (e->scroll_caret_pending) {
-        e->scroll_caret_pending = false;
-        if (!e->windowless && e->focused) {
+    if (uint8_t pend = e->scroll_caret_pending) {
+        e->scroll_caret_pending = 0;
+        if (!e->windowless && (pend == 2 || e->focused)) {
             scroll_to(e, std::min(e->caret, len(e)));
-            caret_update(e);
+            if (e->focused) caret_update(e);
         }
     }
 }
@@ -1150,7 +1157,7 @@ void sel_changed(re *e, bool scroll)
     e->typing = false;
     if (e->windowless) return;
     if (scroll) {
-        if (e->dirty || e->scroll_dirty || !e->redraw) e->scroll_caret_pending = true;
+        if (e->dirty || e->scroll_dirty || !e->redraw) e->scroll_caret_pending = 2;
         else scroll_to(e, e->caret);
     }
     if (!e->dirty && !e->scroll_dirty && !e->scroll_caret_pending) caret_update(e);
@@ -1243,7 +1250,10 @@ void push_undo_range(re *e, int lo, int hi, int ins_len, bool typing, std::vecto
 void push_undo_full_move(re *e, std::vector<re_ole_item> *dead_out)
 {
     if (e->undo_suspended) {
+        /* set_document replaces d.cfs/d.pfs: drop prior UNDO_RANGE records whose format indices would dangle */
         re_ole_detach_vec(e->ole_objs, *dead_out);
+        re_ole_detach_snaps(e->undo, *dead_out);
+        re_ole_detach_snaps(e->redo, *dead_out);
         return;
     }
     e->typing = false;
@@ -1273,7 +1283,7 @@ void doc_changed(re *e, bool notify = true)
     if (e->fonts.size() > e->d.cfs.size()) free_fonts(e);
     e->dirty = true;
     if (e->windowless) return;
-    e->scroll_dirty = true;
+    set_scroll_dirty(e, true);
     if (e->redraw) invalidate(e->hwnd);
     if (notify) { notify_changed(e); request_resize(e); }
 }
@@ -1370,7 +1380,7 @@ bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check
     if (e->auto_url) auto_detect_range(e, lo, np);
     doc_changed(e);
     if (!typing) e->typing = false;
-    if (!e->windowless) e->scroll_caret_pending = true;
+    if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
     notify_selchange(e);
     re_ole_release_items(dead);
     return true;
@@ -1396,7 +1406,7 @@ void delete_sel(re *e, bool undoable, bool typing = false)
     e->modified = true;
     if (e->auto_url) auto_detect_range(e, lo, lo);
     doc_changed(e);
-    if (!e->windowless) e->scroll_caret_pending = true;
+    if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
     notify_selchange(e);
     re_ole_release_items(dead);
 }
@@ -1457,6 +1467,9 @@ void auto_detect(re *e, int from, int to)
 /* the whole document from a fragment (WM_SETTEXT, EM_SETTEXTEX without ST_SELECTION, stream-in) */
 void set_document(re *e, doc nd, bool keep_undo)
 {
+    /* Preserve scrollbar state transitions (e.g. WM_SETTEXT(long) -> WM_SETTEXT(0, 0) hiding WS_VSCROLL) */
+    if (!e->windowless && e->redraw && e->dirty && e->want_vscroll && !e->vscroll_shown && e->d.size() > 0)
+        ensure_layout(e);
     std::vector<re_ole_item> dead;
     if (!is_multiline(e)) {
         size_t cut = nd.text.find(u'\r');
@@ -1479,7 +1492,7 @@ void set_document(re *e, doc nd, bool keep_undo)
     e->anchor = e->caret = 0;
     set_sel_raw(e, 0, 0);
     e->yscroll = e->xscroll = 0;
-    e->scroll_caret_pending = false;
+    e->scroll_caret_pending = 0;
     e->zoom_num = e->zoom_den = 0;
     if (e->auto_url) auto_detect(e);
     doc_changed(e);
@@ -1541,7 +1554,7 @@ int load_rtf(re *e, const char *data, size_t n, bool selection, bool keep_undo, 
         set_sel_raw(e, np, np);
         e->modified = true;
         if (e->auto_url) auto_detect_range(e, lo, np);
-        if (!e->windowless) e->scroll_caret_pending = true;
+        if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
         doc_changed(e);
         re_ole_release_items(dead);
         return nd.size();
@@ -2174,13 +2187,17 @@ bool do_undo(re *e, bool redo)
                 e->ole_objs.insert(e->ole_objs.begin() + (ptrdiff_t)ins_at, s.ole_objs.begin(), s.ole_objs.end());
             }
         }
+        uint16_t max_cf = d.cfs.empty() ? 0 : (uint16_t)(d.cfs.size() - 1);
+        uint16_t max_pf = d.pfs.empty() ? 0 : (uint16_t)(d.pfs.size() - 1);
+        for (uint16_t &c : s.old_cf) if (c > max_cf) c = 0;
+        for (uint16_t &p : s.old_pf) if (p > max_pf) p = 0;
         d.text.replace((size_t)pos, (size_t)cur_len, s.old_text);
         d.cf.erase(d.cf.begin() + pos, d.cf.begin() + pos + cur_len);
         d.cf.insert(d.cf.begin() + pos, s.old_cf.begin(), s.old_cf.end());
         d.pf.erase(d.pf.begin() + pos, d.pf.begin() + pos + cur_len);
         d.pf.insert(d.pf.begin() + pos, s.old_pf.begin(), s.old_pf.end());
-        d.end_cf = s.old_end_cf;
-        d.end_pf = s.old_end_pf;
+        d.end_cf = s.old_end_cf <= max_cf ? s.old_end_cf : 0;
+        d.end_pf = s.old_end_pf <= max_pf ? s.old_end_pf : 0;
         tom_on_replace(e, pos, pos + cur_len, old_len);
         to.push_back(std::move(inv));
     }
@@ -2189,7 +2206,7 @@ bool do_undo(re *e, bool redo)
     set_sel_raw(e, s.anchor, s.caret);
     e->modified = true;
     doc_changed(e);
-    if (!e->windowless) e->scroll_caret_pending = true;
+    if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
     notify_selchange(e);
     if (redo) e->last_redo_status = true;
     else e->last_undo_status = true;
@@ -2594,10 +2611,11 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         }
         return 0;
     }
-    case 0x0082: tt::ctl_detach<re>(h); re_ole_cleanup(e); free_fonts(e); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
+    case 0x0082: set_scroll_dirty(e, false); tt::ctl_detach<re>(h); re_ole_cleanup(e); free_fonts(e); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
     case 0x0014: return 1;   /* WM_ERASEBKGND */
     case 0x000B: {   /* WM_SETREDRAW */
         e->redraw = wp != 0;
+        if (!wp) set_scroll_dirty(e, e->scroll_dirty);
         LRESULT r = defproc(h, m, wp, lp);
         if (wp) { relayout(e); ensure_layout(e); invalidate(h); }
         return r;
@@ -3026,9 +3044,9 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (e->yscroll == old) moved = 0;
         return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)moved, 1);
     }
-    case EM_SCROLLCARET_: e->scroll_caret_pending = false; ensure_layout(e); scroll_to(e, std::min(e->caret, len(e))); caret_update(e); return 0;
+    case EM_SCROLLCARET_: e->scroll_caret_pending = 0; ensure_layout(e); scroll_to(e, std::min(e->caret, len(e))); caret_update(e); return 0;
     case EM_GETSCROLLPOS_: { ensure_layout(e); POINT *p = (POINT *)lp; if (p && tt_mem_writable(p, sizeof *p)) { p->x = e->xscroll; p->y = e->yscroll; } return 1; }
-    case EM_SETSCROLLPOS_: { const POINT *p = (const POINT *)lp; if (p && tt_mem_readable(p, sizeof *p)) { e->scroll_caret_pending = false; ensure_layout(e); set_xscroll(e, p->x, false); set_yscroll(e, p->y, false); caret_update(e); } return 1; }
+    case EM_SETSCROLLPOS_: { const POINT *p = (const POINT *)lp; if (p && tt_mem_readable(p, sizeof *p)) { e->scroll_caret_pending = 0; ensure_layout(e); set_xscroll(e, p->x, false); set_yscroll(e, p->y, false); caret_update(e); } return 1; }
     case EM_GETTHUMB_: ensure_layout(e); return e->yscroll;
     case EM_POSFROMCHAR_: {
         /* 2.0: wParam the character, returns MAKELONG(x, y); 1.0 (and 3.0+): wParam a POINTL *, lParam the character */
@@ -3321,7 +3339,57 @@ void register_one(const char *name, wndproc_t proc, bool unicode)
     }
 }
 
+void set_scroll_dirty(re *e, bool dirty)
+{
+    e->scroll_dirty = dirty;
+    bool want = dirty && !e->windowless && e->hwnd != nullptr && e->redraw;
+    if (want == e->scroll_dirty_counted) return;
+    e->scroll_dirty_counted = want;
+    tt::ScopedLock lk(g_dirty_scroll_mu);
+    if (want) {
+        if (g_dirty_scroll_hwnds.insert(e->hwnd).second)
+            __atomic_add_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
+    } else {
+        if (g_dirty_scroll_hwnds.erase(e->hwnd))
+            __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
+    }
+}
 }   // namespace
+
+uint32_t tt_richedit_dirty_scroll_count = 0;
+WINAPI __attribute__((noinline, cold)) void tt_richedit_flush_scroll_if_dirty(HWND h)
+{
+    if (!h) return;
+    {
+        tt::ScopedLock lk(g_dirty_scroll_mu);
+        if (!g_dirty_scroll_hwnds.count(h)) return;
+    }
+    DWORD saved_err = tt_get_last_error();
+    tt_window *w = tt_window_get(h);
+    if (!w) {
+        tt::ScopedLock lk(g_dirty_scroll_mu);
+        if (g_dirty_scroll_hwnds.erase(h))
+            __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
+        tt_set_last_error(saved_err);
+        return;
+    }
+    if (tt_thread_has_teb() && w->thread == tt_current()) {
+        tt::CtlRef<re> pin = tt::ctl_pin<re>(h);
+        if (pin.alive() && (pin->dirty || pin->scroll_dirty) && !pin->in_relayout && pin->redraw)
+            ensure_layout(pin.get());
+        else if (pin.alive() && !pin->redraw)
+            set_scroll_dirty(pin.get(), pin->scroll_dirty);
+        else if (!pin.alive()) {
+            tt::ScopedLock lk(g_dirty_scroll_mu);
+            if (g_dirty_scroll_hwnds.erase(h))
+                __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
+        }
+    } else {
+        UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+        SendMessageW_(h, EM_GETLINECOUNT_, 0, 0);
+    }
+    tt_set_last_error(saved_err);
+}
 
 static int g_re_done_20, g_re_done_32, g_re_done_50;
 

@@ -15,6 +15,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
 #include <commctrl.h>
 #include <richedit.h>
 #include <stdio.h>
@@ -638,6 +639,99 @@ static void test_richedit_scale_and_delta_undo(void)
     re_get_text(re, buf, 256);
     CHECK(wcscmp(buf, L"Hello RTF") == 0, "RTF intern_tab text: %ls", buf);
     free(rtf);
+
+    /* Review #554-1: Immediate WS_VSCROLL & GetScrollInfo after WM_SETTEXT/EM_REPLACESEL and clear (no WM_PAINT/EM_GETLINECOUNT) */
+    HWND re_sb = CreateWindowExW(0, L"RichEdit20W", L"",
+                                 WS_CHILD | WS_VISIBLE | ES_MULTILINE | WS_VSCROLL | ES_AUTOVSCROLL | ES_DISABLENOSCROLL,
+                                 0, 0, 200, 80, parent, (HMENU)2, GetModuleHandleW(NULL), NULL);
+    HWND re_sb2 = CreateWindowExW(0, L"RichEdit20W", L"",
+                                  WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL,
+                                  0, 0, 200, 80, parent, (HMENU)3, GetModuleHandleW(NULL), NULL);
+    CHECK(re_sb && re_sb2, "create scroll test RichEdits");
+    if (re_sb && re_sb2) {
+        WCHAR big[4096];
+        int boff = 0;
+        for (int i = 0; i < 50; i++) boff += swprintf(big + boff, 4096 - boff, L"Scroll line %02d\r\n", i);
+        SendMessageW(re_sb, WM_SETTEXT, 0, (LPARAM)big);
+        SCROLLINFO si = { sizeof(si), SIF_ALL };
+        CHECK(GetScrollInfo(re_sb, SB_VERT, &si) && si.nMax > (int)si.nPage,
+              "immediate GetScrollInfo after WM_SETTEXT: max=%d page=%u", si.nMax, si.nPage);
+        CHECK((GetWindowLongW(re_sb, GWL_STYLE) & WS_VSCROLL) != 0, "WS_VSCROLL set immediately after WM_SETTEXT");
+        /* Clear with WM_SETTEXT(0, 0) and immediately re-check WS_VSCROLL on dynamic scrollbar + GetScrollPos */
+        SendMessageW(re_sb, WM_SETTEXT, 0, 0);
+        CHECK(GetScrollPos(re_sb, SB_VERT) == 0, "immediate GetScrollPos after clear=%d", GetScrollPos(re_sb, SB_VERT));
+
+        /* Also test dynamic WS_VSCROLL on EM_REPLACESEL with ES_AUTOVSCROLL | WS_VSCROLL (without ES_DISABLENOSCROLL) */
+        HWND re_dyn = CreateWindowExW(0, L"RichEdit20W", L"",
+                                      WS_CHILD | WS_VISIBLE | ES_MULTILINE | WS_VSCROLL | ES_AUTOVSCROLL,
+                                      0, 0, 200, 80, parent, (HMENU)4, GetModuleHandleW(NULL), NULL);
+        SendMessageW(re_dyn, WM_SETTEXT, 0, 0);
+        CHECK((GetWindowLongW(re_dyn, GWL_STYLE) & WS_VSCROLL) == 0, "WS_VSCROLL hidden when empty");
+        SendMessageW(re_dyn, EM_REPLACESEL, TRUE, (LPARAM)big);
+        CHECK((GetWindowLongW(re_dyn, GWL_STYLE) & WS_VSCROLL) != 0, "WS_VSCROLL shown immediately after EM_REPLACESEL");
+        SendMessageW(re_dyn, WM_SETTEXT, 0, 0);
+        CHECK((GetWindowLongW(re_dyn, GWL_STYLE) & WS_VSCROLL) == 0, "WS_VSCROLL hidden immediately after WM_SETTEXT clear");
+        /* Back-to-back WM_SETTEXT(long) -> WM_SETTEXT(0, 0) on fresh control (riched20:editor:3294-3302) */
+        HWND re_bb = CreateWindowExW(0, L"RichEdit20W", L"",
+                                     WS_CHILD | WS_VISIBLE | ES_MULTILINE | WS_VSCROLL | ES_AUTOVSCROLL,
+                                     0, 0, 200, 80, parent, (HMENU)5, GetModuleHandleW(NULL), NULL);
+        SendMessageW(re_bb, WM_SETTEXT, 0, (LPARAM)big);
+        SendMessageW(re_bb, WM_SETTEXT, 0, 0);
+        SCROLLINFO si_bb = { sizeof(si_bb), SIF_PAGE | SIF_RANGE };
+        GetScrollInfo(re_bb, SB_VERT, &si_bb);
+        CHECK((GetWindowLongW(re_bb, GWL_STYLE) & WS_VSCROLL) == 0 && si_bb.nPage > 0 && si_bb.nMax > 0,
+              "back-to-back WM_SETTEXT(long)->clear: vscroll=%d page=%u max=%d",
+              (GetWindowLongW(re_bb, GWL_STYLE) & WS_VSCROLL) != 0, si_bb.nPage, si_bb.nMax);
+        DestroyWindow(re_bb);
+        DestroyWindow(re_dyn);
+
+        /* Review #554-2: Unfocused WM_SETTEXT(50 lines) + EM_SETSEL(len, len) -> non-zero scroll */
+        SetFocus(NULL);
+        SendMessageW(re_sb, WM_SETTEXT, 0, (LPARAM)big);
+        LRESULT tlen = SendMessageW(re_sb, WM_GETTEXTLENGTH, 0, 0);
+        SendMessageW(re_sb, EM_SETSEL, (WPARAM)tlen, (LPARAM)tlen);
+        int fvl = (int)SendMessageW(re_sb, EM_GETFIRSTVISIBLELINE, 0, 0);
+        POINT spos = {0, 0};
+        SendMessageW(re_sb, EM_GETSCROLLPOS, 0, (LPARAM)&spos);
+        CHECK(fvl > 0 && spos.y > 0, "unfocused EM_SETSEL scroll: fvl=%d y=%ld", fvl, (long)spos.y);
+
+        /* Review #554-3: Formatted edit -> ITextDocument::Undo(tomSuspend) -> EM_SETTEXTEX(ST_KEEPUNDO) -> Undo(tomResume) -> EM_UNDO (no OOB) */
+        IUnknown *ole_unk = NULL;
+        if (SendMessageW(re_sb, EM_GETOLEINTERFACE, 0, (LPARAM)&ole_unk) && ole_unk) {
+            static const GUID IID_ITextDocument_ = { 0x8CC497C0, 0xA1DF, 0x11CE, { 0x80, 0x98, 0x00, 0xAA, 0x00, 0x47, 0xBE, 0x5D } };
+            void *tdoc = NULL;
+            if (ole_unk->lpVtbl->QueryInterface(ole_unk, &IID_ITextDocument_, &tdoc) == S_OK && tdoc) {
+                /* ITextDocument::Undo is vtable slot 22 (0..2 IUnknown, 3..6 IDispatch, 7..21 methods, 22 Undo) */
+                typedef HRESULT (WINAPI *tom_undo_t)(void *, LONG, LONG *);
+                void **vtbl = *(void ***)tdoc;
+                tom_undo_t fn_undo = (tom_undo_t)vtbl[22];
+                SendMessageW(re_sb, WM_SETTEXT, 0, (LPARAM)L"Alpha Beta");
+                SendMessageW(re_sb, EM_EMPTYUNDOBUFFER, 0, 0);
+                CHARRANGE crf = { 0, 5 };
+                SendMessageW(re_sb, EM_EXSETSEL, 0, (LPARAM)&crf);
+                CHARFORMAT2W cf2 = {0}; cf2.cbSize = sizeof(cf2);
+                cf2.dwMask = CFM_BOLD | CFM_COLOR | CFM_SIZE;
+                cf2.dwEffects = CFE_BOLD; cf2.crTextColor = RGB(255, 0, 0); cf2.yHeight = 320;
+                SendMessageW(re_sb, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf2);
+                cf2.crTextColor = RGB(0, 128, 0); cf2.yHeight = 360;
+                SendMessageW(re_sb, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf2);
+                LONG cnt = 0;
+                CHECK(SUCCEEDED(fn_undo(tdoc, -9999995 /* tomSuspend */, &cnt)), "ITextDocument::Undo(tomSuspend)");
+                SETTEXTEX stx = { ST_KEEPUNDO, 1200 };
+                SendMessageW(re_sb, EM_SETTEXTEX, (WPARAM)&stx, (LPARAM)L"FreshDoc");
+                CHECK(SUCCEEDED(fn_undo(tdoc, -9999994 /* tomResume */, &cnt)), "ITextDocument::Undo(tomResume)");
+                /* Must NOT crash or OOB on EM_UNDO + layout/query */
+                SendMessageW(re_sb, EM_UNDO, 0, 0);
+                (void)SendMessageW(re_sb, EM_GETLINECOUNT, 0, 0);
+                re_get_text(re_sb, buf, 256);
+                CHECK(wcscmp(buf, L"FreshDoc") == 0, "after suspended set_document undo: %ls", buf);
+                ((IUnknown *)tdoc)->lpVtbl->Release((IUnknown *)tdoc);
+            }
+            ole_unk->lpVtbl->Release(ole_unk);
+        }
+        DestroyWindow(re_sb);
+        DestroyWindow(re_sb2);
+    }
 
     DestroyWindow(parent);
     FreeLibrary(re_mod);
