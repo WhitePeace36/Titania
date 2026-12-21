@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "user.h"
 #include "util/endian.h"
+#include "util/k32_alloc.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2806,16 +2807,13 @@ static WINAPI HANDLE tt_NtUserGetClipboardData(UINT format, W32_GET_CLIPBOARD_PA
         params->seqno = p_GetClipboardSequenceNumber ? p_GetClipboardSequenceNumber() : 0;
         params->data_size = 0;
         if (h) {
-            W32_FN2(SIZE_T, "kernel32", GlobalSize, HANDLE);
-            W32_FN2(void *, "kernel32", GlobalLock, HANDLE);
-            W32_FN2(BOOL, "kernel32", GlobalUnlock, HANDLE);
-            SIZE_T sz = p_GlobalSize ? p_GlobalSize(h) : 0;
+            SIZE_T sz = tt_GlobalSize(h);
             params->data_size = sz;
-            if (sz && params->data && params->size >= sz && w32_probe_w(params->data, sz) && p_GlobalLock) {
-                void *src = p_GlobalLock(h);
+            if (sz && params->data && params->size >= sz && w32_probe_w(params->data, sz)) {
+                void *src = tt_GlobalLock(h);
                 if (src) {
                     memcpy(params->data, src, sz);
-                    if (p_GlobalUnlock) p_GlobalUnlock(h);
+                    tt_GlobalUnlock(h);
                 }
             }
         }
@@ -3656,38 +3654,27 @@ static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32
     bool allocated = false;
     if (!h && params && params->data && params->size) {
         if (!w32_probe_r(params->data, params->size)) return W32_ST_ACCESS_VIOLATION;
-        W32_FN(HANDLE, "kernel32", GlobalAlloc, UINT, SIZE_T);
-        W32_FN2(void *, "kernel32", GlobalLock, HANDLE);
-        W32_FN2(BOOL, "kernel32", GlobalUnlock, HANDLE);
-        if (!fn || !p_GlobalLock) return W32_ST_UNSUCCESSFUL;
-        h = fn(0x0002 /* GMEM_MOVEABLE */, params->size);
+        h = tt_GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, params->size);
         if (!h) return W32_ST_NO_MEMORY;
-        void *dst = p_GlobalLock(h);
+        void *dst = tt_GlobalLock(h);
         if (!dst) {
-            W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
-            if (p_GlobalFree) p_GlobalFree(h);
+            tt_GlobalFree(h);
             return W32_ST_NO_MEMORY;
         }
         memcpy(dst, params->data, params->size);
-        if (p_GlobalUnlock) p_GlobalUnlock(h);
+        tt_GlobalUnlock(h);
         allocated = true;
     }
     W32_FN2(HANDLE, "user32", SetClipboardData, UINT, HANDLE);
     if (!p_SetClipboardData) {
-        if (allocated && h) {
-            W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
-            if (p_GlobalFree) p_GlobalFree(h);
-        }
+        if (allocated && h) tt_GlobalFree(h);
         return W32_ST_UNSUCCESSFUL;
     }
     tt_set_last_error(0);
     HANDLE r = p_SetClipboardData(format, h);
     DWORD err = tt_get_last_error();
     if (!r && (h || err != 0)) {
-        if (allocated && h) {
-            W32_FN2(HANDLE, "kernel32", GlobalFree, HANDLE);
-            if (p_GlobalFree) p_GlobalFree(h);
-        }
+        if (allocated && h) tt_GlobalFree(h);
         return W32_ST_UNSUCCESSFUL;
     }
     if (params) {

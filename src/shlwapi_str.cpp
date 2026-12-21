@@ -7,6 +7,7 @@
  * StrFormat*, wnsprintf and StrCmpLogicalW stay in src/shlwapi.cpp.
  */
 #include "shlwapi_int.h"
+#include "util/com_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -306,8 +307,8 @@ struct FILETIME_ { DWORD lo, hi; };
 /* STRRET (shtypes.h) */
 struct STRRET_ { UINT type; union { WCHAR *ole; UINT offset; char cstr[260]; }; };
 enum { STRRET_WSTR_ = 0, STRRET_OFFSET_ = 1, STRRET_CSTR_ = 2 };
-void co_free(void *p) { SHL_API("ole32", CoTaskMemFree, void, void *)(p); }
-void *co_alloc(size_t n) { return SHL_API("ole32", CoTaskMemAlloc, void *, size_t)(n); }
+void co_free(void *p) { tt_CoTaskMemFree(p); }
+void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 /* the STRRET's text as UTF-16 (taking ownership of a WSTR); false: no string */
 bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
 {

@@ -80,8 +80,7 @@ void set_bstr_err(WCHAR **pbstr, const char16_t *msg)
     NTSTATUS st = 0;
     if (!tt_probe_write_range(pbstr, sizeof(WCHAR *), &st)) return;
     if (!msg) { *pbstr = nullptr; return; }
-    UI("oleaut32", SysAllocString, WCHAR *(WINAPI *)(const WCHAR *));
-    *pbstr = SysAllocString_ ? SysAllocString_((const WCHAR *)msg) : nullptr;
+    *pbstr = tt_SysAllocString((const WCHAR *)msg);
 }
 
 void normalize_xml_bytes(const uint8_t *raw, size_t n, std::string &out)

@@ -13,6 +13,7 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nls.h"
+#include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
@@ -2165,9 +2166,8 @@ static BOOL query_tls_opt(inet *h, DWORD opt, void *buf, DWORD *len)
         ci.lpszIssuerInfo = local_astr(issa);
         ci.dwKeySize = t.bits;
         if (!ci.lpszSubjectInfo || !ci.lpszIssuerInfo) {
-            using local_free_t = void *(WINAPI *)(void *);
-            static const local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
-            if (lf) { lf(ci.lpszSubjectInfo); lf(ci.lpszIssuerInfo); }
+            tt_LocalFree(ci.lpszSubjectInfo);
+            tt_LocalFree(ci.lpszIssuerInfo);
             *len = 0; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
         }
         memcpy(buf, &ci, need); *len = need; tt_set_last_error(0); return TRUE;
@@ -7980,11 +7980,7 @@ DWORD uc2_build_entry_info(const CacheEntry &e, UrlCacheEntryInfo_ *out)
 }
 void uc2_local_free(void *p)
 {
-    if (!p) return;
-    typedef void *(WINAPI *lf_t)(void *);
-    static void *slot;
-    auto lf = (lf_t)tt_cached_builtin(&slot, "kernel32", "LocalFree");
-    if (lf) lf(p);
+    if (p) tt_LocalFree(p);
 }
 
 /* ---- Cookies2, ProxyList, Dependency, Push, WebSocket ---- */

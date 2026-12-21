@@ -784,7 +784,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     complete_all_unlocked(comps);
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
-    if ((LONG)sstatus < 0) { tt_set_last_error(tt_ntstatus_to_dos_error(sstatus)); return FALSE; }   /* 995, 5 (deleted) */
+    if ((LONG)sstatus < 0) { tt_set_last_nt_error(sstatus); return FALSE; }   /* 995, 5 (deleted) */
     if (ret && tt_mem_writable(ret, sizeof *ret)) *ret = sbytes;
     return TRUE;
 }

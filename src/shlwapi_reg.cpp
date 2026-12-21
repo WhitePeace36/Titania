@@ -7,6 +7,7 @@
  * (shreg.c, ordinal.c).
  */
 #include "shlwapi_int.h"
+#include "util/k32_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -374,7 +375,7 @@ static WINAPI HRESULT tt_SKAllocValueW(DWORD flags, const WCHAR *sub, const WCHA
     if (r) return hr_from(r);
     void *buf = tt_local_alloc(size + 2, true);
     if (!buf) return E_OUTOFMEMORY;
-    if ((r = query_value(key.h, v, t, buf, &size))) { SHL_API("kernel32", LocalFree, void *, void *)(buf); return hr_from(r); }
+    if ((r = query_value(key.h, v, t, buf, &size))) { tt_LocalFree(buf); return hr_from(r); }
     *d = buf;
     if (n) *n = size;
     return S_OK;

@@ -2524,7 +2524,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         done.flush();
         conn_unref(c);
         if (st && st != ST_BUFFER_OVERFLOW) {
-            tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st));
+            tt_set_last_nt_error(st);
+            if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_);
             return 0;
         }
         if (apc && ov) {
@@ -4091,7 +4092,7 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
         (hacc && !(hacc & (write ? 6u : 1u)))) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
     PipeFdPin pin;
     NTSTATUS st = end_fd_pin(o, p, pin);
-    if (st) { tt_set_last_error(status_error(st)); return fail_trace(); }
+    if (st) { tt_set_last_nt_error(st); return fail_trace(); }
     if (ov) { tt_overlapped_start(ov); __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     BOOL r = pipe_io_on(h, o, pin.fd, buf, n, done, ov, write);
     return r ? TRUE : fail_trace();
@@ -4109,7 +4110,7 @@ BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (
         (hacc && !(hacc & (write ? 6u : 1u)))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     PipeFdPin pin;
     NTSTATUS st = end_fd_pin(o, p, pin);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     DWORD sync_woff = 0;
     int cr = conn_try_io(o, p, pin.fd, buf, n, nullptr, ov, write, false, &sync_woff, h, cb);
     if (cr == 1) { tt_set_last_error(saved_last); return TRUE; }
@@ -4136,7 +4137,8 @@ BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;
     if (st && st != ST_BUFFER_OVERFLOW) {
         tt_pipe_peer_sync_end(psync, false);
-        tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st));
+        tt_set_last_nt_error(st);
+        if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_);
         return FALSE;
     }
     pipe_complete_apc(ov, st, got, cb, tt_current(), write);
@@ -4168,7 +4170,7 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
                : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio, o);
     if (write && sync_woff > 0) got += sync_woff;
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
-    if (st && st != ST_BUFFER_OVERFLOW) { tt_pipe_peer_sync_end(psync, false); tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
+    if (st && st != ST_BUFFER_OVERFLOW) { tt_pipe_peer_sync_end(psync, false); tt_set_last_nt_error(st); if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_); return FALSE; }
     bool skip_done = ov_skip_pipe_done(ov);
     if (ov) tt_overlapped_complete(o, ov, (DWORD)st, got, !st);
     if (!skip_done) tt_pipe_transfer_done(o);
@@ -4193,7 +4195,7 @@ BOOL tt_pipe_flush(tt_object *o)
     NTSTATUS st = end_fd_pin(o, p, pin);
     if (st) {
         if (p->server && (st == ST_PIPE_LISTENING || st == ST_PIPE_DISCONNECTED)) return TRUE;
-        tt_set_last_error(status_error(st));
+        tt_set_last_nt_error(st);
         return FALSE;
     }
     int fd = pin.fd;
@@ -4481,11 +4483,11 @@ static BOOL peek_out(bool buf_fault, DWORD *read, DWORD got, DWORD *avail, DWORD
 }
 static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
 {
-    if (p->server && slot_state(p) != S_CONNECTED && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) < 0) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
-    if (p->server && slot_state(p) == S_DISCONNECTED) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
+    if (p->server && slot_state(p) != S_CONNECTED && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) < 0) { tt_set_last_nt_error((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */); return FALSE; }
+    if (p->server && slot_state(p) == S_DISCONNECTED) { tt_set_last_nt_error((NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */); return FALSE; }
     PipeFdPin pin;
     NTSTATUS st = end_fd_pin(o, p, pin);
-    if (st) { tt_set_last_error(p->server ? ERROR_BAD_PIPE_ : status_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(p->server ? (NTSTATUS)0xC00000AD /* STATUS_INVALID_PIPE_STATE */ : st); return FALSE; }
     int fd = pin.fd;
     DWORD total = 0, msg = 0, got = 0;
     bool bad = false;
@@ -4499,7 +4501,7 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
             struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
             if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP)) && (ioctl(fd, FIONREAD, &q) < 0 || !(total = (DWORD)q))) {   /* eof_recheck */
                 NTSTATUS e = eof_status(p);
-                tt_set_last_error(status_error(e));
+                tt_set_last_nt_error(e);
                 return FALSE;
             }
         }
@@ -4656,7 +4658,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
      * completion: Win11 returns FALSE/ERROR_IO_PENDING and completes the OVERLAPPED with the error (event, port packet) */
     OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
     auto refuse = [&](NTSTATUS rst) -> BOOL {
-        if (!o || !ref->u.file.overlapped) { tt_set_last_error(status_error(rst)); return fail_trace(); }
+        if (!o || !ref->u.file.overlapped) { tt_set_last_nt_error(rst); return fail_trace(); }
         tt_overlapped_start(o);
         tt_overlapped_complete(ref.get(), o, (DWORD)rst, 0, false);
         tt_set_last_error(ERROR_IO_PENDING);

@@ -18,6 +18,7 @@
 #include "util/base64.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/oleaut_decl.h"
 #include "util/rwlock.h"
 #include <cmath>
 #include <libxml/parser.h>
@@ -524,9 +525,7 @@ std::string variant_string(const VARIANT &v)
 #define E_ACCESSDENIED_ ((HRESULT)0x80070005)
 HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 {
-    typedef HRESULT (WINAPI *fn)(VARIANT *, const VARIANT *);
-    static void *f_slot_; fn const f = (fn)tt_cached_builtin(&f_slot_, "oleaut32", "VariantCopyInd");
-    return f(d, s);
+    return tt_VariantCopyInd(d, s);
 }
 /* every live wrapper -> (NodeUnk*, Document*), so nodes from other COM implementations are never dereferenced as ours */
 std::unordered_map<const void *, std::pair<NodeUnk *, Document *>> *wrappers;

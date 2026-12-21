@@ -6,6 +6,7 @@
 #pragma once
 #include "titania.h"
 #include "nls.h"
+#include "util/k32_alloc.h"
 #include "util/str_conv.h"
 #include <string>
 #include <vector>
@@ -33,7 +34,7 @@ CLI_API(kernel32, GetCommandLineW, const WCHAR *, (void))
 CLI_API(kernel32, GetLastError, DWORD, (void))
 CLI_API(kernel32, SetFilePointer, DWORD, (HANDLE, LONG, LONG *, DWORD))
 CLI_API(shell32, CommandLineToArgvW, WCHAR **, (const WCHAR *, int *))
-CLI_API(kernel32, LocalFree, HANDLE, (void *))
+static inline HANDLE (WINAPI *LocalFree_())(void *) { return tt_LocalFree; }
 CLI_API(advapi32, RegOpenKeyExW, LONG, (HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))
 CLI_API(advapi32, RegCreateKeyExW, LONG, (HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))
 CLI_API(advapi32, RegCloseKey, LONG, (HANDLE))

@@ -19,6 +19,7 @@
 #include "nls.h"
 #include "user.h"
 #include "controls_ref.h"
+#include "util/k32_alloc.h"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -1090,14 +1091,9 @@ struct edit : ctl_base {
 void edit_sync_to_hloc(edit *e)
 {
     if (!e->hloc) return;
-    FN("kernel32", HANDLE (WINAPI *)(HANDLE, SIZE_T, UINT), LocalReAlloc);
-    FN("kernel32", void *(WINAPI *)(HANDLE), LocalLock);
-    FN("kernel32", BOOL (WINAPI *)(HANDLE), LocalUnlock);
-    FN("kernel32", SIZE_T (WINAPI *)(HANDLE), LocalSize);
-    if (!LocalReAlloc_ || !LocalLock_ || !LocalUnlock_ || !LocalSize_) return;
     DWORD saved = tt_get_last_error();
     tt_set_last_error(0);
-    SIZE_T cur_sz = LocalSize_(e->hloc);
+    SIZE_T cur_sz = tt_LocalSize(e->hloc);
     if (!cur_sz && tt_get_last_error() == ERROR_INVALID_HANDLE) {
         e->hloc = nullptr;
         tt_set_last_error(saved);
@@ -1106,26 +1102,26 @@ void edit_sync_to_hloc(edit *e)
     if (e->hloc_unicode) {
         size_t need = (e->text.size() + 1) * sizeof(WCHAR);
         if (cur_sz < need) {
-            HANDLE r = LocalReAlloc_(e->hloc, need, 0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */);
+            HANDLE r = tt_LocalReAlloc(e->hloc, need, 0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */);
             if (!r) { tt_set_last_error(saved); return; }
             e->hloc = r;
         }
-        if (void *p = LocalLock_(e->hloc)) {
+        if (void *p = tt_LocalLock(e->hloc)) {
             memcpy(p, e->text.c_str(), need);
-            LocalUnlock_(e->hloc);
+            tt_LocalUnlock(e->hloc);
         }
     } else {
         char *a = tt_w2acp((const WCHAR *)e->text.c_str(), -1);
         if (!a) { tt_set_last_error(saved); return; }
         size_t need = strlen(a) + 1;
         if (cur_sz < need) {
-            HANDLE r = LocalReAlloc_(e->hloc, need, 0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */);
+            HANDLE r = tt_LocalReAlloc(e->hloc, need, 0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */);
             if (!r) { free(a); tt_set_last_error(saved); return; }
             e->hloc = r;
         }
-        if (void *p = LocalLock_(e->hloc)) {
+        if (void *p = tt_LocalLock(e->hloc)) {
             memcpy(p, a, need);
-            LocalUnlock_(e->hloc);
+            tt_LocalUnlock(e->hloc);
         }
         free(a);
     }
@@ -1135,14 +1131,10 @@ void edit_sync_to_hloc(edit *e)
 void edit_sync_from_hloc(HWND h, edit *e)
 {
     if (!e->hloc) return;
-    FN("kernel32", void *(WINAPI *)(HANDLE), LocalLock);
-    FN("kernel32", BOOL (WINAPI *)(HANDLE), LocalUnlock);
-    FN("kernel32", SIZE_T (WINAPI *)(HANDLE), LocalSize);
-    if (!LocalLock_ || !LocalUnlock_ || !LocalSize_) return;
     DWORD saved = tt_get_last_error();
     tt_set_last_error(0);
-    SIZE_T sz = LocalSize_(e->hloc);
-    void *p = LocalLock_(e->hloc);
+    SIZE_T sz = tt_LocalSize(e->hloc);
+    void *p = tt_LocalLock(e->hloc);
     if (!p) {
         if (tt_get_last_error() == ERROR_INVALID_HANDLE) e->hloc = nullptr;
         tt_set_last_error(saved);
@@ -1161,7 +1153,7 @@ void edit_sync_from_hloc(HWND h, edit *e)
         std::string tmp(a, len);
         if (WCHAR *w = tt_acp2w(tmp.c_str(), -1)) { cur = (const char16_t *)w; free(w); }
     }
-    LocalUnlock_(e->hloc);
+    tt_LocalUnlock(e->hloc);
     tt_set_last_error(saved);
     if (cur != e->text) {
         e->text = std::move(cur);
@@ -1425,21 +1417,17 @@ void clipboard_set(HWND h, const std::u16string &s)
     FN("user32", BOOL (WINAPI *)(void), EmptyClipboard);
     FN("user32", HANDLE (WINAPI *)(UINT, HANDLE), SetClipboardData);
     FN("user32", BOOL (WINAPI *)(void), CloseClipboard);
-    FN("kernel32", HANDLE (WINAPI *)(UINT, SIZE_T), GlobalAlloc);
-    FN("kernel32", void *(WINAPI *)(HANDLE), GlobalLock);
-    FN("kernel32", BOOL (WINAPI *)(HANDLE), GlobalUnlock);
-    FN("kernel32", HANDLE (WINAPI *)(HANDLE), GlobalFree);
     if (!OpenClipboard_(h)) return;
     EmptyClipboard_();
     size_t bytes = (s.size() + 1) * sizeof(char16_t);
-    HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, bytes);
+    HANDLE g = tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, bytes);
     if (g) {
-        if (void *p = GlobalLock_(g)) {
+        if (void *p = tt_GlobalLock(g)) {
             memcpy(p, s.c_str(), bytes);
-            GlobalUnlock_(g);
-            if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) GlobalFree_(g);
+            tt_GlobalUnlock(g);
+            if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) tt_GlobalFree(g);
         } else {
-            GlobalFree_(g);
+            tt_GlobalFree(g);
         }
     }
     CloseClipboard_();
@@ -1449,19 +1437,16 @@ std::u16string clipboard_get(HWND h)
     FN("user32", BOOL (WINAPI *)(HWND), OpenClipboard);
     FN("user32", HANDLE (WINAPI *)(UINT), GetClipboardData);
     FN("user32", BOOL (WINAPI *)(void), CloseClipboard);
-    FN("kernel32", SIZE_T (WINAPI *)(HANDLE), GlobalSize);
-    FN("kernel32", void *(WINAPI *)(HANDLE), GlobalLock);
-    FN("kernel32", BOOL (WINAPI *)(HANDLE), GlobalUnlock);
     std::u16string s;
     if (!OpenClipboard_(h)) return s;
     if (HANDLE g = GetClipboardData_(13)) {
-        SIZE_T bytes = GlobalSize_(g);
+        SIZE_T bytes = tt_GlobalSize(g);
         if (bytes >= sizeof(char16_t)) {
-            if (const char16_t *p = (const char16_t *)GlobalLock_(g)) {
+            if (const char16_t *p = (const char16_t *)tt_GlobalLock(g)) {
                 size_t max_chars = bytes / sizeof(char16_t), len = 0;
                 while (len < max_chars && p[len] != 0) len++;
                 s.assign(p, len);
-                GlobalUnlock_(g);
+                tt_GlobalUnlock(g);
             }
         }
     }
@@ -1673,8 +1658,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_NCDESTROY_:
         if (e->hloc) {
             DWORD saved = tt_get_last_error();
-            FN("kernel32", HANDLE (WINAPI *)(HANDLE), LocalFree);
-            if (LocalFree_) LocalFree_(e->hloc);
+            tt_LocalFree(e->hloc);
             tt_set_last_error(saved);
             e->hloc = nullptr;
         }
@@ -1934,10 +1918,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00BD: {                                                                           /* EM_GETHANDLE */
         if (!multiline(h)) return 0;
         if (!e->hloc) {
-            FN("kernel32", HANDLE (WINAPI *)(UINT, SIZE_T), LocalAlloc);
-            if (!LocalAlloc_) return 0;
             size_t init_sz = e->hloc_unicode ? (e->text.size() + 1) * sizeof(WCHAR) : std::max<size_t>(e->text.size() + 1, 32);
-            e->hloc = LocalAlloc_(0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */, init_sz);
+            e->hloc = tt_LocalAlloc(0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */, init_sz);
             if (!e->hloc) return 0;
             edit_sync_to_hloc(e);
         }

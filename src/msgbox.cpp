@@ -22,6 +22,7 @@
  * shows the dialog even without a compositor (tests drive it). Every box is logged either way.
  */
 #include "ui.h"
+#include "util/k32_alloc.h"
 
 using namespace tt_ui;
 void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message box */
@@ -118,17 +119,13 @@ void copy_text(HWND dlg)
     UI("user32", EmptyClipboard, BOOL (WINAPI *)(void));
     UI("user32", SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
     UI("user32", CloseClipboard, BOOL (WINAPI *)(void));
-    UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-    UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
-    UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-    UI("kernel32", GlobalFree, HANDLE (WINAPI *)(HANDLE));
     if (!OpenClipboard_(dlg)) return;
     EmptyClipboard_();
-    HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, (s.size() + 1) * 2);
-    if (void *p = g ? GlobalLock_(g) : nullptr) {
+    HANDLE g = tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, (s.size() + 1) * 2);
+    if (void *p = g ? tt_GlobalLock(g) : nullptr) {
         memcpy(p, s.c_str(), (s.size() + 1) * 2);
-        GlobalUnlock_(g);
-        if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) GlobalFree_(g);
+        tt_GlobalUnlock(g);
+        if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) tt_GlobalFree(g);
     }
     CloseClipboard_();
 }

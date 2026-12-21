@@ -40,6 +40,8 @@
 #include "richedit.h"
 #include "controls_ref.h"
 #include "util/ascii.h"
+#include "util/k32_alloc.h"
+#include "util/oleaut_decl.h"
 #include <algorithm>
 #include <cmath>
 #include <deque>
@@ -2094,17 +2096,14 @@ void copy_sel(re *e)
     UI("user32", EmptyClipboard, BOOL (WINAPI *)(void));
     UI("user32", SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
     UI("user32", CloseClipboard, BOOL (WINAPI *)(void));
-    UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-    UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
-    UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
     if (!OpenClipboard_(e->hwnd)) return;
     EmptyClipboard_();
     std::u16string s = range_text(e, lo, hi, true, false);   /* the final paragraph mark is not copied as text (Windows) */
-    HANDLE g = GlobalAlloc_(2, (s.size() + 1) * 2);
-    if (g) { memcpy(GlobalLock_(g), s.c_str(), (s.size() + 1) * 2); GlobalUnlock_(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
+    HANDLE g = tt_GlobalAlloc(2, (s.size() + 1) * 2);
+    if (g) { memcpy(tt_GlobalLock(g), s.c_str(), (s.size() + 1) * 2); tt_GlobalUnlock(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
     std::string r = rtf_write(e->d, lo, hi);
-    HANDLE g2 = GlobalAlloc_(2, r.size() + 1);
-    if (g2) { memcpy(GlobalLock_(g2), r.c_str(), r.size() + 1); GlobalUnlock_(g2); SetClipboardData_(rtf_format(), g2); }
+    HANDLE g2 = tt_GlobalAlloc(2, r.size() + 1);
+    if (g2) { memcpy(tt_GlobalLock(g2), r.c_str(), r.size() + 1); tt_GlobalUnlock(g2); SetClipboardData_(rtf_format(), g2); }
     CloseClipboard_();
 }
 bool can_paste()
@@ -2118,18 +2117,15 @@ void paste(re *e, UINT format)
     UI("user32", OpenClipboard, BOOL (WINAPI *)(HWND));
     UI("user32", GetClipboardData, HANDLE (WINAPI *)(UINT));
     UI("user32", CloseClipboard, BOOL (WINAPI *)(void));
-    UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
-    UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-    UI("kernel32", GlobalSize, SIZE_T (WINAPI *)(HANDLE));
     if (!OpenClipboard_(e->hwnd)) return;
     std::string rtf;
     std::u16string text;
     bool have_text = false;
     if ((!format || format == rtf_format()) && (e->text_mode & TM_RICHTEXT)) {
-        if (HANDLE g = GetClipboardData_(rtf_format())) if (const char *p = (const char *)GlobalLock_(g)) { rtf.assign(p, strnlen(p, GlobalSize_(g))); GlobalUnlock_(g); }
+        if (HANDLE g = GetClipboardData_(rtf_format())) if (const char *p = (const char *)tt_GlobalLock(g)) { rtf.assign(p, strnlen(p, tt_GlobalSize(g))); tt_GlobalUnlock(g); }
     }
     if (rtf.empty()) {
-        if (HANDLE g = GetClipboardData_(13)) if (const char16_t *p = (const char16_t *)GlobalLock_(g)) { text = p; have_text = true; GlobalUnlock_(g); }
+        if (HANDLE g = GetClipboardData_(13)) if (const char16_t *p = (const char16_t *)tt_GlobalLock(g)) { text = p; have_text = true; tt_GlobalUnlock(g); }
     }
     CloseClipboard_();
     if (!rtf.empty() && is_rtf(rtf.data(), rtf.size())) { load_rtf(e, rtf.data(), rtf.size(), true, true); e->modified = true; return; }
@@ -4429,9 +4425,7 @@ HRESULT RE_THISCALL ts_TxGetText(re_ITextServices *iface, WCHAR **pbstrText)
     *pbstrText = nullptr;
     text_services *s = ts_from_ts(iface);
     std::u16string t = range_text(&s->editor, 0, len(&s->editor), false, false);
-    UI("oleaut32", SysAllocStringLen, WCHAR *(WINAPI *)(const WCHAR *, UINT));
-    if (!SysAllocStringLen_) return (HRESULT)0x80004005;
-    WCHAR *b = SysAllocStringLen_((const WCHAR *)t.data(), (UINT)t.size());
+    WCHAR *b = tt_SysAllocStringLen((const WCHAR *)t.data(), (UINT)t.size());
     if (!b) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
     *pbstrText = b;
     return 0;
@@ -4545,8 +4539,7 @@ static constexpr HRESULT E_DISP_UNKNOWNNAME = (HRESULT)0x80020006;
 
 static WCHAR *re_alloc_bstr(const char16_t *p, size_t n)
 {
-    UI("oleaut32", SysAllocStringLen, WCHAR *(WINAPI *)(const WCHAR *, UINT));
-    return SysAllocStringLen_ ? SysAllocStringLen_((const WCHAR *)p, (UINT)n) : nullptr;
+    return tt_SysAllocStringLen((const WCHAR *)p, (UINT)n);
 }
 
 static void re_tom_reg(re *e, void *child) { if (e && child) e->tom_children.push_back(child); }
@@ -5415,8 +5408,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         HRESULT hr = r->GetText(&txt);
         if (hr < 0) return hr;
         hr = SetText(txt);
-        UI("oleaut32", SysFreeString, void (WINAPI *)(WCHAR *));
-        if (SysFreeString_ && txt) SysFreeString_(txt);
+        if (txt) tt_SysFreeString(txt);
         return hr;
     }
     HRESULT WINAPI GetStart(LONG *cp) override { if (!ed) return E_CO_RELEASED; if (!cp) return E_INVALIDARG; LONG lo, hi; get_bounds(lo, hi); *cp = lo; return S_OK; }
@@ -5503,8 +5495,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         WCHAR *nm = nullptr;
         if (tf->GetName(&nm) == S_OK && nm) {
             if (nm[0]) { mask |= TF_NAME; src.face = intern((const char16_t *)nm); }
-            UI("oleaut32", SysFreeString, void (WINAPI *)(WCHAR *));
-            if (SysFreeString_) SysFreeString_(nm);
+            tt_SysFreeString(nm);
         }
         tf->Release();
         if (!ed) return E_CO_RELEASED;
@@ -6365,11 +6356,6 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
         memset(m, 0, sizeof(*m));
         HRESULT hr = check_fmt(f);
         if (hr < 0) return hr;
-        UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
-        UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
-        UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
-        UI("kernel32", GlobalFree, HANDLE (WINAPI *)(HANDLE));
-        if (!GlobalAlloc_ || !GlobalLock_ || !GlobalUnlock_ || !GlobalFree_) return E_FAIL;
         const void *src = nullptr;
         size_t sz = 0;
         if (f->cfFormat == 13) {
@@ -6382,12 +6368,12 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
             src = rtf.c_str();
             sz = rtf.size() + 1;
         }
-        HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, sz);
+        HANDLE g = tt_GlobalAlloc(2 /* GMEM_MOVEABLE */, sz);
         if (!g) return E_OUTOFMEMORY;
-        void *p = GlobalLock_(g);
-        if (!p) { GlobalFree_(g); return E_OUTOFMEMORY; }
+        void *p = tt_GlobalLock(g);
+        if (!p) { tt_GlobalFree(g); return E_OUTOFMEMORY; }
         memcpy(p, src, sz);
-        GlobalUnlock_(g);
+        tt_GlobalUnlock(g);
         m->tymed = 1 /* TYMED_HGLOBAL */;
         m->h = g;
         m->pUnkForRelease = nullptr;

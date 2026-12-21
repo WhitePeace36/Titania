@@ -208,6 +208,10 @@ WINAPI __attribute__((noinline, cold)) DWORD status_to_error(DWORD st)
 {
     return tt_ntstatus_to_dos_error((NTSTATUS)st);
 }
+WINAPI __attribute__((noinline, cold)) void ms_set_last_nt_error(DWORD st)
+{
+    tt_set_last_nt_error((NTSTATUS)st);
+}
 WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
 WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
 WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
@@ -756,7 +760,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
         return FALSE;
     }
     *bytes = (DWORD)pk.bytes; *key = pk.key; *ov = (OVERLAPPED_ *)pk.ov;
-    if (__builtin_expect((int32_t)pk.status < 0, 0)) { tt_set_last_error(status_to_error(pk.status)); return FALSE; }
+    if (__builtin_expect((int32_t)pk.status < 0, 0)) { ms_set_last_nt_error(pk.status); return FALSE; }
     return TRUE;
 }
 struct OVERLAPPED_ENTRY_ { ULONG_PTR lpCompletionKey; OVERLAPPED_ *lpOverlapped; ULONG_PTR Internal; DWORD dwNumberOfBytesTransferred; };
@@ -1156,7 +1160,13 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 set_err(234 /* ERROR_MORE_DATA */);
                 return 0;
             }
-            if (status) { tt_pipe_peer_sync_end(psync, false); set_err(write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING) ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
+            if (status) {
+                tt_pipe_peer_sync_end(psync, false);
+                bool pipe_nodata = write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING);
+                if (err_out) *err_out = pipe_nodata ? 232 /* ERROR_NO_DATA */ : status_to_error(status);
+                else if (tt_thread_has_teb()) { tt_set_last_nt_error((NTSTATUS)status); if (pipe_nodata) tt_set_last_error(232 /* ERROR_NO_DATA */); }
+                return 0;
+            }
             if (apc) complete_pending(&probe, 0, bytes);
             else tt_overlapped_complete(o, ov, 0, bytes, !already_pending);
             transfer_done(o, skip_pipe_done);
@@ -1189,7 +1199,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                     set_err(234 /* ERROR_MORE_DATA */);
                     return 0;
                 }
-                if (status) { set_err(status_to_error(status)); return 0; }
+                if (status) {
+                    if (err_out) *err_out = status_to_error(status);
+                    else tt_set_last_nt_error((NTSTATUS)status);
+                    return 0;
+                }
                 if (apc) complete_pending(&probe, 0, bytes);
                 else tt_overlapped_complete(o, ov, 0, bytes, !already_pending);
                 transfer_done(o, skip_pipe_done);
@@ -1807,7 +1821,8 @@ static WINAPI NTSTATUS tt_NtCancelSynchronousIoFile(HANDLE th, void *iosb, sio_s
 
 static WINAPI __attribute__((noinline, cold)) BOOL ov_fail_status(DWORD st)
 {
-    tt_set_last_error(st == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status_to_error(st));
+    tt_set_last_nt_error((NTSTATUS)st);
+    if (st == ST_END_OF_FILE) tt_set_last_error(38 /* ERROR_HANDLE_EOF */);
     return FALSE;
 }
 /* Windows waits on hEvent, without one on the handle. true: *res is the function's result (the wait failed, timed

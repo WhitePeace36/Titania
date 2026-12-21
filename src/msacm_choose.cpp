@@ -8,6 +8,7 @@
  * as Windows does when no driver offers a filter.
  */
 #include "ui.h"
+#include "util/k32_alloc.h"
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -334,8 +335,6 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
 {
     UI("user32", DialogBoxParamW, INT_PTR (WINAPI *)(HINSTANCE, const WCHAR *, HWND, void *, LPARAM));
     UI("user32", DialogBoxParamA, INT_PTR (WINAPI *)(HINSTANCE, const char *, HWND, void *, LPARAM));
-    UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
-    UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
     State s{ c, {}, {} };
     if (MMRESULT r = list_formats(s)) return r;
     INT_PTR r;
@@ -347,12 +346,12 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
         bool locked = false;
         size_t limit = SIZE_MAX;
         if (tt_global_is_handle_table(c->hInstance)) {
-            t = GlobalLock_((HANDLE)c->hInstance);
+            t = tt_GlobalLock((HANDLE)c->hInstance);
             if (!t) return INVALHANDLE;
             locked = true;
             limit = tt_heap_size(t);
             if (limit == (size_t)-1) {
-                GlobalUnlock_((HANDLE)c->hInstance);
+                tt_GlobalUnlock((HANDLE)c->hInstance);
                 return INVALHANDLE;
             }
         } else {
@@ -361,11 +360,11 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
             t = c->hInstance;
         }
         if (!tt_dialog_template_valid(t, limit)) {
-            if (locked) GlobalUnlock_((HANDLE)c->hInstance);
+            if (locked) tt_GlobalUnlock((HANDLE)c->hInstance);
             return INVALHANDLE;
         }
         r = run_dialog_indirect(t, c->hwndOwner, (LPARAM)&s, ansi);
-        if (locked) GlobalUnlock_((HANDLE)c->hInstance);
+        if (locked) tt_GlobalUnlock((HANDLE)c->hInstance);
     } else if (c->fdwStyle & S_TEMPLATE) {
         r = ansi ? DialogBoxParamA_(c->hInstance, ansi_tpl, c->hwndOwner, (void *)choose_proc, (LPARAM)&s)
                  : DialogBoxParamW_(c->hInstance, c->pszTemplateName, c->hwndOwner, (void *)choose_proc, (LPARAM)&s);

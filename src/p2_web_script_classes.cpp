@@ -20,7 +20,9 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "com.h"
 #include "oleauto.h"
@@ -10347,7 +10349,6 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
 {
     auto clsid_from = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
     auto co_create = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
-    auto co_free = lookup_fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
     GUID clsid = {};
     if (!clsid_from || !co_create ||
         FAILED(clsid_from(reinterpret_cast<const WCHAR *>(progid.c_str()), &clsid)))
@@ -10417,7 +10418,7 @@ static HRESULT script_create_activex_object(const std::shared_ptr<ScriptRuntimeS
             memcpy(&cpol, pbuf, sizeof(DWORD));
             ok_pol = (cpol == 0 /* URLPOLICY_ALLOW */);
         }
-        if (pbuf && co_free) co_free(pbuf);
+        if (pbuf) tt_CoTaskMemFree(pbuf);
         if (!ok_pol) {
             unk->Release();
             return (HRESULT)0x800A01ADu;
@@ -15130,8 +15131,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (args.empty()) return vbs_err(450, u"Wrong number of arguments");
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         if (args[0].vt == VT_BSTR) {
-            auto ssbl = lookup_fn<UINT (WINAPI *)(BSTR)>("oleaut32", "SysStringByteLen");
-            return ret_i4(args[0].bstrVal && ssbl ? (LONG)ssbl(args[0].bstrVal) : 0);
+            return ret_i4(args[0].bstrVal ? (LONG)tt_SysStringByteLen(args[0].bstrVal) : 0);
         }
         return ret_i4((LONG)(a_str(0).size() * 2));
     }
@@ -15140,11 +15140,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (args[1].vt == VT_NULL) return vbs_err(94, u"Invalid use of Null");
         if (args.size() >= 3 && args[2].vt == VT_NULL) return vbs_err(94, u"Invalid use of Null");
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
-        auto ssbl = lookup_fn<UINT (WINAPI *)(BSTR)>("oleaut32", "SysStringByteLen");
-        auto sabl = lookup_fn<BSTR (WINAPI *)(const char *, UINT)>("oleaut32", "SysAllocStringByteLen");
         std::string bytes;
-        if (args[0].vt == VT_BSTR && args[0].bstrVal && ssbl) {
-            UINT bl = ssbl(args[0].bstrVal);
+        if (args[0].vt == VT_BSTR && args[0].bstrVal) {
+            UINT bl = tt_SysStringByteLen(args[0].bstrVal);
             bytes.assign(reinterpret_cast<const char *>(args[0].bstrVal), bl);
         } else {
             std::u16string s = a_str(0);
@@ -15175,7 +15173,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         }
         if (out) {
             out->vt = VT_BSTR;
-            out->bstrVal = sabl ? sabl(cnt ? (bytes.data() + off) : "", (UINT)cnt) : tt_SysAllocStringLen(nullptr, 0);
+            out->bstrVal = tt_SysAllocStringByteLen(cnt ? (bytes.data() + off) : "", (UINT)cnt);
         }
         return true;
     }
@@ -15191,10 +15189,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         }
         if (start < 1) return vbs_err(5, u"Invalid procedure call or argument");
         if (args[s1i].vt == VT_NULL || args[s2i].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
-        auto ssbl = lookup_fn<UINT (WINAPI *)(BSTR)>("oleaut32", "SysStringByteLen");
         auto get_bytes = [&](size_t idx) -> std::string {
-            if (args[idx].vt == VT_BSTR && args[idx].bstrVal && ssbl)
-                return std::string(reinterpret_cast<const char *>(args[idx].bstrVal), ssbl(args[idx].bstrVal));
+            if (args[idx].vt == VT_BSTR && args[idx].bstrVal)
+                return std::string(reinterpret_cast<const char *>(args[idx].bstrVal), tt_SysStringByteLen(args[idx].bstrVal));
             std::u16string s = a_str(idx);
             return std::string(reinterpret_cast<const char *>(s.data()), s.size() * 2);
         };
@@ -15207,9 +15204,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"ascb")) {
         if (args.empty()) return vbs_err(450, u"Wrong number of arguments");
         if (args[0].vt == VT_NULL) return vbs_err(94, u"Invalid use of Null");
-        auto ssbl = lookup_fn<UINT (WINAPI *)(BSTR)>("oleaut32", "SysStringByteLen");
         if (args[0].vt == VT_BSTR) {
-            UINT bl = (args[0].bstrVal && ssbl) ? ssbl(args[0].bstrVal) : 0;
+            UINT bl = args[0].bstrVal ? tt_SysStringByteLen(args[0].bstrVal) : 0;
             if (bl == 0) return vbs_err(5, u"Invalid procedure call or argument");
             if (out) { out->vt = VT_UI1; out->bVal = reinterpret_cast<const BYTE *>(args[0].bstrVal)[0]; }
             return true;
@@ -15225,10 +15221,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         double dv = std::nearbyint(a_num(0));
         if (!(dv >= 0.0 && dv <= 255.0)) return vbs_err(6, u"Overflow");
         char b = (char)(uint8_t)(int)dv;
-        auto sabl = lookup_fn<BSTR (WINAPI *)(const char *, UINT)>("oleaut32", "SysAllocStringByteLen");
         if (out) {
             out->vt = VT_BSTR;
-            out->bstrVal = sabl ? sabl(&b, 1) : tt_SysAllocStringLen(nullptr, 0);
+            out->bstrVal = tt_SysAllocStringByteLen(&b, 1);
         }
         return true;
     }
@@ -33439,7 +33434,7 @@ public:
             WCHAR *mime = nullptr;
             if (fmd && fmd(nullptr, reinterpret_cast<const WCHAR *>(req_u16.c_str()), nullptr, 0, nullptr, 0, &mime, 0) >= 0 && mime) {
                 sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime);
-                if (auto co_free = lookup_fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")) co_free(mime);
+                tt_CoTaskMemFree(mime);
             } else {
                 static const WCHAR kHtml[] = { 't','e','x','t','/','h','t','m','l', 0 };
                 sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, kHtml);

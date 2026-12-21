@@ -7,6 +7,7 @@
  * SHGetObjectCompatFlags, GetUIVersion, WhichPlatform, SHIsLowMemoryMachine.
  */
 #include "shlwapi_int.h"
+#include "util/k32_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -431,7 +432,7 @@ static int shell_message_box(HINSTANCE inst, HWND h, const WCHAR *text, const WC
     if (t) SHL_API("kernel32", FormatMessageW, DWORD, DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, tt_va_list *)(
         0x500 /* FORMAT_MESSAGE_FROM_STRING | ALLOCATE_BUFFER */, t, 0, 0, (WCHAR *)&msg, 0, &ap);
     int r = U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, msg ? msg : t, c, type);
-    if (msg) SHL_API("kernel32", LocalFree, void *, void *)(msg);
+    if (msg) tt_LocalFree(msg);
     return r;
 }
 static CDECL int tt_ShellMessageBoxW(HINSTANCE inst, HWND h, const WCHAR *text, const WCHAR *caption, UINT type, ...)
@@ -456,7 +457,7 @@ static CDECL int tt_ShellMessageBoxA(HINSTANCE inst, HWND h, const char *text, c
         0x500 /* FORMAT_MESSAGE_FROM_STRING | ALLOCATE_BUFFER */, t, 0, 0, (char *)&msg, 0, &ap);
     tt_va_end(ap);
     wstr tw = to_w(msg ? msg : t), cw = to_w(c);
-    if (msg) SHL_API("kernel32", LocalFree, void *, void *)(msg);
+    if (msg) tt_LocalFree(msg);
     WCHAR title[256] = {};
     return U32(MessageBoxW, int, HWND, const WCHAR *, const WCHAR *, UINT)(h, t ? tw.c_str() : nullptr, caption_or_title(h, c ? cw.c_str() : nullptr, title), type);
 }

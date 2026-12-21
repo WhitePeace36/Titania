@@ -2292,16 +2292,16 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
-        if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
         /* shortcut: no YMM upper halves across processes (a Get reports them in their initial state, a Set's are not
          * loaded); upgrade when a debugger of another process needs them (the broker would carry them) */
         return tt_rthread_context(href.get(), c, set);
     }
-    if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!t || !c) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
+    if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
     /* WOW64 rejects CONTEXT_i386 combined with unsupported/other-arch flags (e.g. 0xFFFFFFFF) */
     if (!TT_64 && (c->ContextFlags & CONTEXT_ARCH) == CONTEXT_ARCH && (c->ContextFlags & ~0xF801007Fu)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
         return FALSE;
     }
     if (t == tt_current()) {

@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_probe.h"
+#include "util/k32_alloc.h"
 #include <cstring>
 #include <string>
 #include <vector>
@@ -161,9 +162,7 @@ static WINAPI HRESULT tt_TranslateURLA(const char *pcszURL, DWORD dwInFlags, cha
     if (hr < 0) return hr;
 
     size_t len = strlen(out_buf);
-    auto la = URL_API("kernel32", LocalAlloc, void *, UINT, size_t);
-    if (!la) return E_FAIL;
-    char *copy = (char *)la(0 /* LMEM_FIXED */, len + 1);
+    char *copy = (char *)tt_LocalAlloc(0 /* LMEM_FIXED */, len + 1);
     if (!copy) return E_OUTOFMEMORY;
     memcpy(copy, out_buf, len + 1);
     *ppszTranslatedURL = copy;
@@ -191,9 +190,7 @@ static WINAPI HRESULT tt_TranslateURLW(const WCHAR *pcszURL, DWORD dwInFlags, WC
     if (hr < 0) return hr;
 
     size_t len = tt_wcslen(out_buf);
-    auto la = URL_API("kernel32", LocalAlloc, void *, UINT, size_t);
-    if (!la) return E_FAIL;
-    WCHAR *copy = (WCHAR *)la(0 /* LMEM_FIXED */, (len + 1) * sizeof(WCHAR));
+    WCHAR *copy = (WCHAR *)tt_LocalAlloc(0 /* LMEM_FIXED */, (len + 1) * sizeof(WCHAR));
     if (!copy) return E_OUTOFMEMORY;
     memcpy(copy, out_buf, (len + 1) * sizeof(WCHAR));
     *ppszTranslatedURL = copy;

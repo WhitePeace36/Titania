@@ -11,6 +11,7 @@
 #include "print.h"
 #include "ui.h"
 #include "com.h"
+#include "util/k32_alloc.h"
 
 void tt_comdlg_set_error(DWORD e);
 
@@ -112,11 +113,11 @@ void warn(HWND d, const char16_t *text)
     UI("user32", MessageBoxW, int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT));
     MessageBoxW_(d, (const WCHAR *)text, (const WCHAR *)u"Print", 0x30 /* MB_ICONWARNING */);
 }
-HANDLE galloc(size_t n) { UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, size_t)); return GlobalAlloc_(0x42 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n); }
-void *glock(HANDLE h) { UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE)); return h ? GlobalLock_(h) : nullptr; }
-void gunlock(HANDLE h) { UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE)); GlobalUnlock_(h); }
-void gfree(HANDLE h) { UI("kernel32", GlobalFree, HANDLE (WINAPI *)(HANDLE)); if (h) GlobalFree_(h); }
-size_t gsize(HANDLE h) { UI("kernel32", GlobalSize, size_t (WINAPI *)(HANDLE)); return h ? GlobalSize_(h) : 0; }
+HANDLE galloc(size_t n) { return tt_GlobalAlloc(0x42 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n); }
+void *glock(HANDLE h) { return h ? tt_GlobalLock(h) : nullptr; }
+void gunlock(HANDLE h) { tt_GlobalUnlock(h); }
+void gfree(HANDLE h) { if (h) tt_GlobalFree(h); }
+size_t gsize(HANDLE h) { return h ? tt_GlobalSize(h) : 0; }
 
 tt_wstr wstr_of(const char16_t *s) { return tt_wstr((const WCHAR *)s); }
 tt_wstr from_acp(const char *s) { tt::A16 w(s); return w.c_str() ? tt_wstr(w.c_str()) : tt_wstr(); }

@@ -10,6 +10,7 @@
  * no association (HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)), as on a Windows without that handler.
  */
 #include "shlwapi_int.h"
+#include "util/com_alloc.h"
 #include <vector>
 
 extern "C" WINAPI void tt_RaiseException(DWORD code, DWORD flags, DWORD n, const ULONG_PTR *args);
@@ -723,7 +724,7 @@ static WINAPI HRESULT tt_AssocGetPerceivedType(const WCHAR *ext, int *type, int 
     if (!k->name) return E_FAIL;   /* known, but no type (.lnk) */
     if (name) {
         wstr n = L<WCHAR>(k->name);
-        WCHAR *p = (WCHAR *)SHL_API("ole32", CoTaskMemAlloc, void *, size_t)((n.size() + 1) * sizeof(WCHAR));
+        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc((n.size() + 1) * sizeof(WCHAR));
         if (!p) return E_OUTOFMEMORY;
         put(p, n.c_str(), n.size(), n.size() + 1);
         *name = p;

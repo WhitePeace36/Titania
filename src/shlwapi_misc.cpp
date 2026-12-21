@@ -4,6 +4,7 @@
  * environment expansion wrappers, GetAcceptLanguages and IsInternetESCEnabled.
  */
 #include "shlwapi_int.h"
+#include "util/k32_alloc.h"
 #include <new>
 #include <unordered_set>
 
@@ -145,7 +146,7 @@ static WINAPI BOOL tt_FDSA_Initialize(DWORD block_size, DWORD inc, FDSA_info_ *i
 static WINAPI BOOL tt_FDSA_Destroy(FDSA_info_ *info)
 {
     if (!info || !tt_mem_readable(info, sizeof(*info)) || !(info->flags & 1)) return TRUE;
-    SHL_API("kernel32", LocalFree, void *, void *)(info->mem);
+    tt_LocalFree(info->mem);
     return FALSE;
 }
 static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void *block)
@@ -169,7 +170,7 @@ static WINAPI DWORD tt_FDSA_InsertItem(FDSA_info_ *info, DWORD where, const void
         BYTE *mem = (BYTE *)tt_local_alloc(alloc_total, true);
         if (!mem) return (DWORD)-1;
         if (copy_bytes) memcpy(mem, info->mem, copy_bytes);
-        if (info->flags & 1) SHL_API("kernel32", LocalFree, void *, void *)(info->mem);
+        if (info->flags & 1) tt_LocalFree(info->mem);
         info->mem = mem;
         info->blocks_alloced = blocks;
         info->flags |= 1;
@@ -483,9 +484,7 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     auto init_sd = SHL_API("advapi32", InitializeSecurityDescriptor, BOOL, void *, DWORD);
     auto set_dacl = SHL_API("advapi32", SetSecurityDescriptorDacl, BOOL, void *, BOOL, void *, BOOL);
     auto get_ace = SHL_API("advapi32", GetAce, BOOL, void *, DWORD, void **);
-    auto lalloc = SHL_API("kernel32", LocalAlloc, void *, UINT, size_t);
-    auto lfree = SHL_API("kernel32", LocalFree, void *, void *);
-    if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !get_ace || !lalloc || !lfree)
+    if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !get_ace)
         return nullptr;
     void **sids = (void **)calloc((size_t)count, sizeof(void *));
     BYTE *owned_malloc = (BYTE *)calloc((size_t)count, 1);
@@ -526,7 +525,7 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
         if (acl_sz > 0xFFFFu) { ok = false; break; }
     }
     const size_t sd_sz = sizeof(void *) * 5; /* sizeof(SECURITY_DESCRIPTOR) = 40 (x64) / 20 (x86) */
-    void *buf = ok ? lalloc(0x0040 /* LPTR */, sd_sz + acl_sz) : nullptr;
+    void *buf = ok ? tt_LocalAlloc(0x0040 /* LPTR */, sd_sz + acl_sz) : nullptr;
     if (buf) {
         void *acl = (BYTE *)buf + sd_sz;
         ok = init_sd(buf, 1 /* SECURITY_DESCRIPTOR_REVISION */) && init_acl(acl, acl_sz, 2 /* ACL_REVISION */);
@@ -544,7 +543,7 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
             }
         }
         if (ok) ok = set_dacl(buf, TRUE, acl, FALSE) != 0;
-        if (!ok) { lfree(buf); buf = nullptr; }
+        if (!ok) { tt_LocalFree(buf); buf = nullptr; }
     }
     for (int i = 0; i < count; i++) if (sids[i]) { if (owned_malloc[i]) free(sids[i]); else free_sid(sids[i]); }
     free(owned_malloc);

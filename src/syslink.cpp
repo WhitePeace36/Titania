@@ -16,6 +16,7 @@
 #include "controls_ref.h"
 #include "nls.h"
 #include "com.h"
+#include "util/oleaut_decl.h"
 #include <atomic>
 #include <vector>
 
@@ -454,8 +455,7 @@ TT_GUID(IID_IOleWindow_sl, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0
 
 static WCHAR *alloc_bstr(const std::u16string &s)
 {
-    UI("oleaut32", SysAllocStringLen, WCHAR *(WINAPI *)(const WCHAR *, UINT));
-    return SysAllocStringLen_ ? SysAllocStringLen_((const WCHAR *)s.c_str(), (UINT)s.size()) : nullptr;
+    return tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
 }
 
 class SysLinkAccessible final : public IAccessible_sl, public IOleWindow_sl {

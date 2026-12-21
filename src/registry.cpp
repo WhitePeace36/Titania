@@ -360,7 +360,7 @@ void append_now(int hive, const std::string &rec);
 struct Mount;
 Mount *mount_of(Key *k);
 void mark_dirty(Key *k);
-void save_mounts();
+void save_mounts(bool wait_inflight = false);
 void record(OpKind kind, Key *k, const Value *v = nullptr)
 {
     mark_dirty(k);   /* a loaded hive's file is written back */
@@ -4900,23 +4900,33 @@ void wait_mount_io_idle(const std::string &path)
     pthread_mutex_unlock(&io->state_mu);
     tt_nosuspend_leave();
 }
-void save_mounts()
+void save_mounts(bool wait_inflight)
 {
-    std::vector<PendingMountSave> pending;
-    for (auto &m : mounts) {
-        if (m.dirty && !m.root->deleted) {
-            queue_mount_save(m.root, m.file, pending);
-            m.dirty = false;
+    for (;;) {
+        std::vector<PendingMountSave> pending;
+        for (auto &m : mounts) {
+            if (m.dirty && !m.root->deleted) {
+                queue_mount_save(m.root, m.file, pending);
+                m.dirty = false;
+            }
         }
-    }
-    if (!pending.empty()) {
+        std::vector<std::string> inflight;
+        if (wait_inflight) {
+            for (auto &m : mounts) {
+                if (!m.root->deleted && mount_io_has_inflight(m.file))
+                    inflight.push_back(m.file);
+            }
+        }
+        if (pending.empty() && inflight.empty()) break;
         /* Keep tt_nosuspend >= 1 while dropping reg.lock so SuspendThread never parks a thread
          * holding h.ex_owner + flock(LOCK_EX) inside ~Txn(). */
         tt_nosuspend_enter();
         reg_unlock();
-        flush_mount_saves(pending);
+        if (!pending.empty()) flush_mount_saves(pending);
+        for (const auto &p : inflight) wait_mount_io_idle(p);
         reg_wrlock();
         tt_nosuspend_leave();
+        if (!wait_inflight) break;
     }
 }
 void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
@@ -5064,9 +5074,11 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
         if (!k) return ERROR_INVALID_HANDLE;
         if (LONG e = need(h, k, KEY_SET)) return e;
     }
+    std::string path = host_path(file);
+    wait_mount_io_idle(path);
     Key tree;
     bool saw_sd = false, saw_link = false;
-    LONG r = load_tree(host_path(file), &tree, &saw_sd, &saw_link);
+    LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
     if (r) return r;
     RegLock l;
     Key *k = key_of(h);
@@ -5872,7 +5884,7 @@ void tt_registry_flush(void)
 {
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
-    save_mounts();
+    save_mounts(true);
     for (int h = 0; h < 2; h++) {
         if (!reg.hv[h].pending.empty() || reg.hv[h].log_off >= COMPACT_AT) {
             Txn t(h);
@@ -5889,7 +5901,7 @@ void tt_registry_save(void)
     if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     RegLock l;
     if (!mounts.empty()) refresh_all();   /* other processes' last writes under a loaded hive (apply marks it dirty) */
-    save_mounts();
+    save_mounts(true);
     for (int h = 0; h < 2; h++) {
         if (!reg.hv[h].wrote && reg.hv[h].log_off < COMPACT_AT) continue;
         /* epoch skip: another process compacted after this one's last append (a new log, not yet large), so this
@@ -6061,7 +6073,7 @@ static WINAPI LONG tt_RegFlushKey(HANDLE k)
         Key *key = key_of(k);
         if (!key) return no_key();
         if (reg.hv[key->hive].log_fd >= 0) fd = fcntl(reg.hv[key->hive].log_fd, F_DUPFD_CLOEXEC, 0);
-        save_mounts();
+        save_mounts(true);
     }
     /* the sync without the registry lock (it can take 10-500 ms): other threads' registry calls go on. A dup, so a
      * compaction meanwhile closing the log cannot make it sync another file */
