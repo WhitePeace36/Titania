@@ -589,7 +589,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_cpu_fallback_ms(void)
     return c < 0 ? 0 : (DWORD)c;
 }
 #endif
-static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetCurrentProcessorNumber(void)
+extern "C" WINAPI __attribute__((no_stack_protector)) DWORD tt_current_cpu_rdtscp_ms(void)
 {
 #ifdef __x86_64__
     if (__builtin_expect(__atomic_load_n(&rdtscp_cpu_state, __ATOMIC_RELAXED) > 0, 1)) {
@@ -602,6 +602,10 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetCurrentProcessorNu
     int c = sched_getcpu();
     return c < 0 ? 0 : (DWORD)c;
 #endif
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetCurrentProcessorNumber(void)
+{
+    return tt_current_cpu_rdtscp_ms();
 }
 /* descriptions are kept per thread (GetThreadDescription) and become the host thread name
  * (15 characters: what tools like top and gdb show) */

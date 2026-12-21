@@ -696,11 +696,13 @@ static inline __attribute__((always_inline)) NTSTATUS ldr_get_proc_fast(HMODULE 
                         if (__builtin_expect(!tt_peek_u8(as.Buffer + i, &c) || c == 0, 0)) { bad = true; break; }
                         nbuf[i] = (char)c;
                     }
-                    if (__builtin_expect(!bad && !(nbuf[0] == 'w' && nbuf[1] == 'g'), 1)) {
+                    if (__builtin_expect(!bad, 1)) {
                         nbuf[as.Length] = '\0';
-                        if (FARPROC p = tt_gpa_builtin_cache_hit(m, nbuf)) {
-                            *out = (void *)p;
-                            return ST_SUCCESS;
+                        if (__builtin_expect(!(as.Length >= 2 && nbuf[0] == 'w' && nbuf[1] == 'g'), 1)) {
+                            if (FARPROC p = tt_gpa_builtin_cache_hit(m, nbuf)) {
+                                *out = (void *)p;
+                                return ST_SUCCESS;
+                            }
                         }
                     }
                 }

@@ -265,7 +265,8 @@ static TT_K32_AI bool ticks_to_systemtime_inline(int64_t t, WORD *f)
 }
 /* Lock-free minute-keyed UTC->local offset cache: high 32 bits = UTC minute since 1601 (0 = invalid),
  * low 32 bits = signed tm_gmtoff in seconds. Cleared by tt_tz_invalidate_cache(). */
-static uint64_t g_local_tz_cache;
+alignas(8) static uint64_t g_local_tz_cache;
+static_assert(alignof(g_local_tz_cache) >= 8, "g_local_tz_cache must be 8-byte aligned");
 static WINAPI __attribute__((noinline, cold)) int64_t local_gmtoff_100ns_slow(uint64_t utc_ticks, uint32_t min_key)
 {
     int64_t unix_sec = (int64_t)(utc_ticks / 10000000ULL) - 11644473600LL;

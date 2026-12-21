@@ -591,6 +591,16 @@ static void test_ldr_and_gmhex(void)
         out = NULL;
         CHECK(pLdrFC(k32, &as, 0, &out, 0, NULL) == 0 && out == (void *)exp_gtc, "LdrGetProcedureAddressForCaller hot hit");
 
+        /* 1-byte "w" ANSI_STRING must not read uninitialized nbuf[1] */
+        char one_w[2] = { 'w', 'g' };
+        MY_ANSI_STRING as_w = { 1, 1, one_w };
+        out = (void *)0x1;
+        CHECK(pLdr(k32, &as_w, 0, &out) == (LONG)0xC0000139 && out == NULL, "1-byte \"w\" -> STATUS_PROCEDURE_NOT_FOUND");
+        out = (void *)0x1;
+        CHECK(pLdrEx(k32, &as_w, 0, &out, 0) == (LONG)0xC0000139 && out == NULL, "Ex 1-byte \"w\" -> STATUS_PROCEDURE_NOT_FOUND");
+        out = (void *)0x1;
+        CHECK(pLdrFC(k32, &as_w, 0, &out, 0, NULL) == (LONG)0xC0000139 && out == NULL, "ForCaller 1-byte \"w\" -> STATUS_PROCEDURE_NOT_FOUND");
+
         /* Embedded NUL rejected with STATUS_PROCEDURE_NOT_FOUND */
         char nul_in[16] = "Get\0TickCount";
         MY_ANSI_STRING as_nul = { 12, 12, nul_in };
