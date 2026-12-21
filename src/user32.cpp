@@ -15,6 +15,7 @@ struct tt_msgq tt_user32::dead_queue;
 int tt_user32::queues_live;   /* allocated and not freed yet (a test hook reads it) */
 struct tt_msgq *tt_user32::queue_of(tt_thread *t)
 {
+    if (!t) return &dead_queue;
     if (!__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE)) {
         struct tt_msgq *q = ((tt_msgq*)calloc(1, sizeof *q));
         if (!q) return &dead_queue;
@@ -896,7 +897,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     tt_class *c = resolved ? find_class_by_ver_locked(ver, k.inst, false) : nullptr;
     if (!c || (c->system && server)) err = ERROR_CLASS_DOES_NOT_EXIST;
     else for (tt_window *w = win_first; w && !err; w = w->lnext) if (w->cls == c) {   /* (one being destroyed is linked until its end) */
-        if (__atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) orphan = true;
+        if (w->thread && __atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) orphan = true;
         else err = 1412 /* ERROR_CLASS_HAS_WINDOWS */;
     }
     if (!err && c->system && n_sys_unregistered < 24) {

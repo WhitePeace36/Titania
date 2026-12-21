@@ -522,22 +522,28 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         return id ? MAKELONG_(id, DC_HASDEFID) : 0;
     }
     case DM_REPOSITION: {
-        tt_window *w = tt_window_get(h);
-        if (!w || w->destroyed || (w->style & (WS_CHILD_ | 0x20000000u /* WS_MINIMIZE */))) return 0;
-        FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetWindowRect);
-        FN("user32", BOOL (WINAPI *)(UINT, UINT, void *, UINT), SystemParametersInfoW);
-        FN("user32", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), SetWindowPos);
-        RECT wr = {}, wa = {};
-        if (!GetWindowRect_(h, &wr)) return 0;
-        int nx = wr.left, ny = wr.top;
-        if (SystemParametersInfoW_(0x0030 /* SPI_GETWORKAREA */, 0, &wa, 0) && wa.right > wa.left && wa.bottom > wa.top) {
-            int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-            if (nx + ww > wa.right) nx = wa.right - ww;
-            if (ny + wh > wa.bottom) ny = wa.bottom - wh;
-            if (nx < wa.left) nx = wa.left;
-            if (ny < wa.top) ny = wa.top;
+        if (!(style_of(h) & WS_CHILD_)) {
+            FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetWindowRect);
+            FN("user32", BOOL (WINAPI *)(UINT, UINT, void *, UINT), SystemParametersInfoW);
+            FN("user32", HANDLE (WINAPI *)(HWND, DWORD), MonitorFromWindow);
+            FN("user32", BOOL (WINAPI *)(HANDLE, void *), GetMonitorInfoW);
+            FN("user32", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), SetWindowPos);
+            RECT r = {}, wa = {};
+            if (GetWindowRect_ && GetWindowRect_(h, &r)) {
+                struct MI_ { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; } mi = { sizeof(MI_) };
+                HANDLE mon = MonitorFromWindow_ ? MonitorFromWindow_(h, 1 /* MONITOR_DEFAULTTOPRIMARY */) : nullptr;
+                if (mon && GetMonitorInfoW_ && GetMonitorInfoW_(mon, &mi)) wa = mi.rcWork;
+                else if (SystemParametersInfoW_) SystemParametersInfoW_(0x0030 /* SPI_GETWORKAREA */, 0, &wa, 0);
+                int x = r.left, y = r.top;
+                if (wa.right > wa.left && wa.bottom > wa.top) {
+                    if (r.right > wa.right) x -= (r.right - wa.right);
+                    if (x < wa.left) x = wa.left;
+                    if (r.bottom > wa.bottom) y -= (r.bottom - wa.bottom);
+                    if (y < wa.top) y = wa.top;
+                }
+                if (SetWindowPos_) SetWindowPos_(h, nullptr, x, y, 0, 0, 0x0001 /* SWP_NOSIZE */ | 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);
+            }
         }
-        SetWindowPos_(h, nullptr, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
         return 0;
     }
     case WM_NEXTDLGCTL_: {
@@ -602,9 +608,10 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     int w = r.right - r.left, hgt = r.bottom - r.top, x = dlu_x(d, t.x), y = dlu_y(d, t.y);
     if (style & WS_CHILD_) { /* child dialogs (property pages): template position inside the parent */ }
     else if (style & (DS_CENTER | DS_CENTERMOUSE)) {
-        RECT ref;
+        RECT ref = {};
         FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetWindowRect);
-        if (!owner || !GetWindowRect_(owner, &ref)) GetWindowRect_(nullptr, &ref);
+        FN("user32", HWND (WINAPI *)(void), GetDesktopWindow);
+        if (!owner || !GetWindowRect_(owner, &ref)) GetWindowRect_(GetDesktopWindow_(), &ref);
         x = ref.left + (ref.right - ref.left - w) / 2; y = ref.top + (ref.bottom - ref.top - hgt) / 2;
     } else if (owner && !(style & DS_ABSALIGN)) {
         FN("user32", BOOL (WINAPI *)(HWND, POINT *), ClientToScreen);
@@ -627,10 +634,11 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
             if (!up || up == modal_owner || !is_window(up)) break;
             modal_owner = up;
         }
+        owner = modal_owner;
+        d->owner = modal_owner;
         if (modal_owner && enabled(modal_owner)) {
             enable_window(modal_owner, false);
             d->owner_disabled = true;
-            d->owner = modal_owner;
         }
     }
     auto bail = [&]() -> HWND {
@@ -780,7 +788,6 @@ INT_PTR modal_loop(HWND h, HWND owner)
         }
         idle_sent = false;
         if (m.message == WM_QUIT_) {
-            if (!shown && !d->ended && is_window(h)) { shown = true; show_window(h, 5 /* SW_SHOW */); }
             PostQuitMessage_((int)m.wParam);
             quit_exit = true;
             break;
@@ -792,6 +799,8 @@ INT_PTR modal_loop(HWND h, HWND owner)
         }
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
+    FN("user32", void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
+    if (NotifyWinEvent_ && is_window(h)) NotifyWinEvent_(0x0011 /* EVENT_SYSTEM_DIALOGEND */, h, 0, 0);
     INT_PTR r = d->ended ? d->result : (quit_exit ? 1 : 0);
     if (d->owner_disabled) {
         HWND reenable = d->owner;
@@ -914,15 +923,28 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* not a dialog */
     d->result = result;
     d->ended = true;
-    /* Windows enables the dialog's current owner, or parent for a child dialog (GWLP_HWNDPARENT), whoever disabled
-     * it: a nested dialog that ends enables an owner an outer one had disabled (Wine user32:win test_dialog_parent) */
+    /* Windows enables the dialog's current top-level owner (walking up WS_CHILD chains, matching create()),
+     * whoever disabled it: a nested dialog that ends enables an owner an outer one had disabled (Wine user32:win) */
     d->owner_disabled = false;
     tt_window *tw = tt_window_get(h);
     HWND reenable = tw ? (tw->parent ? tw->parent : tw->owner) : nullptr;
     if (reenable && is_window(reenable))
         enable_window(reenable, true);   /* before hiding: ShowWindow(SW_HIDE) returns activation to the owner */
     if (!d->dead && is_window(h)) {
-        show_window(h, 0 /* SW_HIDE */);
+        FN("user32", HWND (WINAPI *)(void), GetActiveWindow);
+        FN("user32", HWND (WINAPI *)(HWND), SetActiveWindow);
+        FN("user32", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), SetWindowPos);
+        bool was_active = GetActiveWindow_ && GetActiveWindow_() == h;
+        if (SetWindowPos_)
+            SetWindowPos_(h, nullptr, 0, 0, 0, 0, 0x0080 /* SWP_HIDEWINDOW */ | 0x0010 /* SWP_NOACTIVATE */ | 0x0002 /* SWP_NOMOVE */ | 0x0001 /* SWP_NOSIZE */);
+        else
+            show_window(h, 0 /* SW_HIDE */);
+        if (was_active && SetActiveWindow_) {
+            if (reenable && is_window(reenable) && visible(reenable) && enabled(reenable))
+                SetActiveWindow_(reenable);
+            else if (GetActiveWindow_() == h)
+                SetActiveWindow_(nullptr);
+        }
         if (!d->dead && is_window(h)) {
             FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
             PostMessageW_(h, 0 /* WM_NULL: wake the modal loop */, 0, 0);

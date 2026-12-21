@@ -17,6 +17,7 @@ extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessD
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
+extern "C" { void tt_clip_window_destroyed(HWND h); }
 extern "C" void tt_user32_focus_window_destroyed(HWND h);
 extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h);
 uint32_t tt_user32::win_live_count = 0;
@@ -548,6 +549,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         tt_window *ow = tt_window_get(parent);
         for (int d = 0; ow && d < 64 && tt_is_child_style(ow->style) && ow->parent; d++) { tt_window *up = tt_window_get(ow->parent); if (!up) break; ow = up; }
         w->owner = ow ? ow->hwnd : parent == tt_GetDesktopWindow() ? nullptr : parent;   /* owned by the desktop: not owned (user32:win:154) */
+        if (ow && !w->message_only && (ow->exstyle & WS_EX_TOPMOST)) {
+            norm_ex |= WS_EX_TOPMOST;
+            w->exstyle |= WS_EX_TOPMOST;
+        }
     }
     {   /* DPI context: a child takes its parent's, anything else the creating thread's */
         tt_window *pw = (tt_is_child_style(style)) ? tt_window_get(parent) : nullptr;
@@ -749,7 +754,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     if ((style & WS_VISIBLE) && !w->visible) {
         w->style &= ~WS_VISIBLE;
-        show_window(w->hwnd, 5 /* SW_SHOW */, false, nullptr);
+        show_window(w->hwnd, 5 /* SW_SHOW */, false, nullptr, true);
     }
     else if (w->wl && w->visible && !w->wl_parked) {
         /* Shown during WM_CREATE before w->wl existed: sync fullscreen/maximized state and map once. */
@@ -1462,6 +1467,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     { tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     placement_forget(h);
     tt_menu_window_destroyed(h, tt_is_child(w) ? NULL : w->menu);   /* a window takes its menu with it */
+    tt_clip_window_destroyed(h);
     tt_shell_window_destroyed(h);
     tt_user32_focus_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
     tt_user32_purge_window_msgs(w->thread, h);
@@ -1677,7 +1683,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) ? (BOOL)r : FALSE;
     }
-    if (!from_swp && from_api && !tt_is_child(w)) {
+    bool startup_applies = !tt_is_child(w) && !w->owner &&
+                           (!(w->style & WS_POPUP) || (w->style & WS_CAPTION) == WS_CAPTION);
+    if (!from_swp && from_api && startup_applies) {
         if (!__atomic_load_n(&g_startup_inited, __ATOMIC_ACQUIRE)) {
             uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
             if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) peb = tt_peb;
@@ -1689,13 +1697,12 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
         }
-        int orig_cmd = cmd;
-        if (cmd == 10 /* SW_SHOWDEFAULT */ || cmd == SW_SHOWNORMAL) {
+        if (cmd == 10 /* SW_SHOWDEFAULT */ || cmd == SW_SHOWNORMAL || cmd == 5 /* SW_SHOW */) {
             if (__atomic_fetch_and(&g_startup_flags, ~1u, __ATOMIC_ACQ_REL) & 1u /* STARTF_USESHOWWINDOW */)
                 cmd = (int)__atomic_load_n(&g_startup_show, __ATOMIC_ACQUIRE);
             else if (cmd == 10 /* SW_SHOWDEFAULT */)
                 cmd = SW_SHOWNORMAL;
-        } else if (orig_cmd != SW_HIDE) {
+        } else {
             __atomic_fetch_and(&g_startup_flags, ~1u, __ATOMIC_ACQ_REL);
         }
     }
@@ -1878,11 +1885,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     bool no_act = (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == SW_MINIMIZE || cmd == 11 /* SW_FORCEMINIMIZE */ ||
                    w->overlay || w->wl_popup || w->message_only || (w->exstyle & 0x08000000u) || (w->style & WS_DISABLED));
     UINT sf = 0x8000u /* SWP_STATECHANGED */ | SWP_FRAMECHANGED;
-    if (!was || (cmd == SW_MINIMIZE && !tt_is_child(w))) sf |= SWP_SHOWWINDOW;
+    if (!was || cmd == SW_MINIMIZE) sf |= SWP_SHOWWINDOW;
     if (new_min || was_min) sf |= 0x0100u /* SWP_NOCOPYBITS */;
     if (no_act) sf |= SWP_NOACTIVATE;
     if (new_min && (tt_is_child(w) || no_act)) sf |= SWP_NOZORDER;
-    if (tt_is_child(w) && new_min && cmd == SW_MINIMIZE) sf &= ~SWP_NOACTIVATE;   /* child SW_MINIMIZE allows WM_CHILDACTIVATE */
 
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, target.left, target.top, target.right - target.left, target.bottom - target.top, sf, false, false);
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
@@ -1896,13 +1902,24 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             if (focus_within(h) && w->parent) {
                 if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
             }
-        } else if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-            if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
-                tt_window *next_w = next_active_zorder(w, true, true);
-                if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
-                activate_change(next_w);
-            } else if (cmd == SW_SHOWMINIMIZED && focus_within(h)) {
-                tt_SetFocus(NULL);
+        } else {
+            HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+            bool owned_active = (cur_act == h);
+            if (!owned_active && cur_act && (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11)) {
+                tt_window *aw = tt_window_get(cur_act);
+                for (int d = 0; aw && d < 32 && aw->owner; d++) {
+                    if (aw->owner == h) { owned_active = true; break; }
+                    aw = tt_window_get(aw->owner);
+                }
+            }
+            if (owned_active) {
+                if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
+                    tt_window *next_w = next_active_zorder(w, true, true);
+                    if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
+                    activate_change(next_w);
+                } else if (cmd == SW_SHOWMINIMIZED && focus_within(h)) {
+                    tt_SetFocus(NULL);
+                }
             }
         }
     } else if (was_min && !w->minimized && !tt_is_child(w) && !no_act && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
@@ -2188,9 +2205,17 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         tt_window *anc = lpw;
         for (int d = 0; anc && d < 1024; d++) {
             if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-            anc = anc->parent ? tt_window_get(anc->parent) : ((anc->style & WS_POPUP) && anc->owner ? tt_window_get(anc->owner) : nullptr);
+            anc = anc->parent ? tt_window_get(anc->parent) : nullptr;
         }
         if (anc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        if (lpw && !lpw->parent) {
+            anc = lpw;
+            for (int d = 0; anc && d < 1024; d++) {
+                if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+                anc = anc->owner ? tt_window_get(anc->owner) : nullptr;
+            }
+            if (anc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        }
         o = w->parent;
         was_msg = w->message_only;
         w->parent = new_parent;
@@ -2214,7 +2239,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         if (old_ww) tt_wl_sync_gl_children(old_ww);
         window_event(0x800Fu /* EVENT_OBJECT_PARENTCHANGE */, w);
         if (!tt_window_get(h) || w->destroyed) return NULL;
-        if (new_parent && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+        if (new_parent && tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
             tt_window *next_w = next_active_zorder(w, true, true);
             if (!next_w) next_w = next_active_zorder(w, true, false);
             activate_change(next_w);
@@ -2637,6 +2662,13 @@ static WINAPI HWND tt_GetLastActivePopup(HWND h)
 }
 static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id_cold(HWND h, DWORD *pid)
 {
+    if (tt_window *w = tt_window_get(h); w && !w->thread) {
+        if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
+            DWORD p = 1;
+            memcpy(pid, &p, sizeof p);
+        }
+        return 1;
+    }
     if (h == tt_GetDesktopWindow() || h == message_window()) {
         if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
             DWORD p = tt_self_pid();
@@ -2652,9 +2684,94 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id
 static WINAPI TT_NOSP DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
-    if (__builtin_expect(!w, 0)) return get_window_thread_process_id_cold(h, pid);
+    if (__builtin_expect(!w || !w->thread, 0)) return get_window_thread_process_id_cold(h, pid);
     if (pid) *pid = tt_self_pid();
     return (DWORD)w->thread->tid;
+}
+
+static std::vector<HWND> g_tray_minimized;
+static pthread_mutex_t g_tray_lock = PTHREAD_MUTEX_INITIALIZER;
+static HWND g_shell_tray_hwnd = nullptr;
+static LRESULT WINAPI shell_tray_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == 0x0111 /* WM_COMMAND */) {
+        WORD id = (WORD)(wp & 0xFFFFu);
+        if (id == 419 /* TRAY_MINIMIZE_ALL */) {
+            std::vector<HWND> to_min;
+            pthread_mutex_lock(&win_lock);
+            for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
+                if (!c->destroyed && c->visible && !c->minimized && !c->message_only && !tt_is_child(c))
+                    to_min.push_back(c->hwnd);
+            }
+            pthread_mutex_unlock(&win_lock);
+            {
+                tt::ScopedLock tl(g_tray_lock);
+                g_tray_minimized = to_min;
+            }
+            for (HWND th : to_min) tt_ShowWindow(th, SW_MINIMIZE);
+            return 0;
+        }
+        if (id == 416 /* TRAY_MINIMIZE_ALL_UNDO */) {
+            std::vector<HWND> to_res;
+            {
+                tt::ScopedLock tl(g_tray_lock);
+                to_res = std::move(g_tray_minimized);
+                g_tray_minimized.clear();
+            }
+            for (HWND th : to_res) {
+                if (tt_window *c = tt_window_get(th); c && !c->destroyed && c->minimized)
+                    tt_ShowWindow(th, SW_RESTORE);
+            }
+            return 0;
+        }
+    }
+    return tt_DefWindowProcW(h, m, wp, lp);
+}
+static HWND ensure_shell_tray_wnd()
+{
+    HWND existing = __atomic_load_n(&g_shell_tray_hwnd, __ATOMIC_ACQUIRE);
+    if (existing) return existing;
+    tt::ScopedLock tl(g_tray_lock);
+    if (g_shell_tray_hwnd) return g_shell_tray_hwnd;
+    static tt_class tray_cls = {};
+    static const WCHAR tray_name[] = { 'S','h','e','l','l','_','T','r','a','y','W','n','d',0 };
+    if (!tray_cls.name[0]) {
+        memcpy(tray_cls.name, tray_name, sizeof tray_name);
+        tray_cls.atom = tt_user_atom_add(tray_name);
+        tray_cls.proc = shell_tray_wndproc;
+        tray_cls.unicode = true;
+    }
+    tt_window *w = (tt_window *)calloc(1, sizeof *w);
+    if (!w) return nullptr;
+    int idx = -1;
+    HWND nh = tt_xwin_alloc(1, &idx);
+    pthread_mutex_lock(&win_lock);
+    if (!nh || idx <= 0 || idx >= MAX_WINDOWS || windows[idx]) {
+        if (nh) tt_xwin_free(nh);
+        nh = nullptr;
+        idx = -1;
+        for (int i = 1; i < MAX_WINDOWS; i++) {
+            if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
+        }
+        if (idx > 0) nh = HWND_FROM_INDEX(idx);
+    }
+    if (!nh || idx <= 0) {
+        pthread_mutex_unlock(&win_lock);
+        free(w);
+        return nullptr;
+    }
+    w->hwnd = nh;
+    w->cls = &tray_cls;
+    w->proc = shell_tray_wndproc;
+    w->style = WS_POPUP;
+    w->exstyle = WS_EX_TOOLWINDOW;
+    w->unicode = w->proc_unicode = true;
+    w->enabled = true;
+    w->title = (WCHAR *)calloc(1, sizeof(WCHAR));
+    __atomic_store_n(&windows[idx], w, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&win_lock);
+    __atomic_store_n(&g_shell_tray_hwnd, nh, __ATOMIC_RELEASE);
+    return nh;
 }
 
 int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_upcase16_hot(*a) == tt_upcase16_hot(*b); a++, b++) {} return tt_upcase16_hot(*a) - tt_upcase16_hot(*b); }
@@ -2723,6 +2840,10 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
             if (!started) { started = w.hwnd == after; continue; }
             if (foreign_match(w, cls, title, unicode)) return w.hwnd;
         }
+        if (!msg && top && !after && cls && !k.atom && wcscmp_ci(k.name, (const WCHAR *)u"Shell_TrayWnd") == 0 &&
+            (!has_title || !want_title[0])) {
+            return ensure_shell_tray_wnd();
+        }
     }
     return NULL;
 }
@@ -2751,7 +2872,7 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
     std::vector<HWND> all, list;
     pthread_mutex_lock(&win_lock);
     sorted_children(NULL, all); sorted_children(NULL, all, true);
-    for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && (DWORD)w->thread->tid == tid) list.push_back(h); }
+    for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && w->thread && (DWORD)w->thread->tid == tid) list.push_back(h); }
     pthread_mutex_unlock(&win_lock);
     size_t local = list.size();
     if (list.empty()) foreign_thread_toplevels(tid, list);   /* a thread of another process */

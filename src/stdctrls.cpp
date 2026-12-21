@@ -420,7 +420,30 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_PAINT_: button_paint(h, b, false, (HDC)wp); return 0;
     case 0x0318 /* WM_PRINTCLIENT */: if (wp) button_paint(h, b, false, (HDC)wp); return 0;
     case WM_ENABLE_: invalidate(h); return 0;
-    case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); if (!b->dead) button_redraw(h, b); return r; }
+    case WM_SETTEXT_: {
+        bool classic_vis = !b->v6 && is_visible(h);
+        auto prep_ctlcolor = [&](UINT cmsg) {
+            FN("user32", HDC (WINAPI *)(HWND), GetDC);
+            FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) {
+                ctl_brush(h, dc, cmsg, COLOR_BTNFACE);
+                if (ReleaseDC_) ReleaseDC_(h, dc);
+            }
+        };
+        if (classic_vis && t == BS_GROUPBOX) prep_ctlcolor(WM_CTLCOLORSTATIC_);
+        if (b->dead) return 0;
+        LRESULT r = def(h, m, wp, lp);
+        if (!b->dead) {
+            if (classic_vis) {
+                UINT cmsg = (t == BS_GROUPBOX || is_check(t) || is_radio(t) || t == BS_PUSHBOX) ? WM_CTLCOLORSTATIC_ : WM_CTLCOLORBTN_;
+                prep_ctlcolor(cmsg);
+                if (!b->dead) button_paint(h, b, true, nullptr);
+            } else {
+                button_redraw(h, b);
+            }
+        }
+        return r;
+    }
     case WM_SETFONT_: b->font = (HANDLE)wp; if (lp && is_visible(h)) invalidate(h); return 0;
     case WM_GETFONT_: return (LRESULT)b->font;
     case WM_SETFOCUS_: {
@@ -1686,6 +1709,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0001: /* WM_CREATE */
         e->created = true;
+        if (!multiline(h) && !e->text.empty()) { notify(h, EN_UPDATE); if (!e->dead) notify(h, EN_CHANGE); }
         return 0;
     case 0x0002: /* WM_DESTROY */
         return e->v6 ? 1 : 0;
@@ -1833,11 +1857,11 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN_: case WM_LBUTTONDBLCLK_: case WM_MOUSEMOVE_: {
         if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
         if (m != WM_MOUSEMOVE_) {
-            set_focus(h);
-            if (e->dead) return 0;
             set_capture(h);
             if (e->dead) return 0;
             e->mouse = true;
+            set_focus(h);
+            if (e->dead) return 0;
         }
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;

@@ -247,6 +247,12 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_NCCALCSIZE: if (w && lp) nc_calc(w, w->style, w->exstyle, (RECT *)lp); return 0;
     case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h, wp); return 0;
     case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
+        if (m == 0x00A1 /* WM_NCLBUTTONDOWN */ && wp == 2 /* HTCAPTION */ && w && !tt_is_child(w) && !(w->style & WS_DISABLED) && get_active_window() != h) {
+            typedef HWND (WINAPI *saw_t)(HWND);
+            static void *s_saw;
+            if (auto saw = (saw_t)tt_cached_builtin(&s_saw, "user32", "SetActiveWindow")) saw(h);
+            if (!tt_window_get(h) || w->destroyed) return 0;
+        }
         return tt_nc_mouse(h, m, wp, lp);
     case WM_NCCREATE:
         if (w && (w->style & (WS_HSCROLL | WS_VSCROLL)))

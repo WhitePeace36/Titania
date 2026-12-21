@@ -350,7 +350,7 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     tt_window *w = tt_window_get(h);
     if (!w) return false;
     memset(i, 0, sizeof *i);
-    i->tid = (uint32_t)w->thread->tid; i->style = w->style; i->exstyle = w->exstyle; i->visible = shown_on_screen(w);
+    i->tid = w->thread ? (uint32_t)w->thread->tid : 1; i->style = w->style; i->exstyle = w->exstyle; i->visible = shown_on_screen(w);
     i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized && !w->minimized; i->unicode = w->proc_unicode;
     i->window = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&i->window, x, y); }
@@ -552,6 +552,18 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
     if (!(flags & SWP_NOZORDER)) {
         bool no_own = (flags & 0x0200 /* SWP_NOOWNERZORDER */) != 0;
+        if (!no_own && !(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
+            !w->parent && !tt_is_child(w) && !w->message_only && w->owner &&
+            wp.hwndInsertAfter == (HWND)0 /* HWND_TOP */ && (w->visible || (flags & SWP_SHOWWINDOW))) {
+            if (tt_window *ow = tt_window_get(w->owner); ow && !ow->destroyed && ow != w) {
+                WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
+                                  ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
+                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
+                if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                else send_message(ow->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            }
+        }
         HWND eff_after = wp.hwndInsertAfter;
         if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) && !w->parent && !tt_is_child(w) && !w->message_only &&
             tt_can_activate_window(w) && (w->visible || (flags & SWP_SHOWWINDOW)) &&
@@ -632,7 +644,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     } else if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
-               tt_can_activate_window(w) &&
+               (tt_can_activate_window(w) ||
+                (!tt_is_child(w) && w->parent && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && !w->destroying &&
+                 !w->minimized && !w->message_only && !w->overlay && !w->wl_popup &&
+                 !(w->exstyle & 0x08000000u) && !(w->style & 0x08000000u))) &&
                __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) {
         foreground(w, false);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -695,6 +710,7 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
          * DefWindowProc's WM_MOVE and WM_SIZE follow (Windows) */
         bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
         UINT wp_flags = flags & ~(UINT)(SWP_NOMOVE | SWP_NOSIZE | 0x1800);
+        if (was_visible) wp_flags &= ~(UINT)SWP_SHOWWINDOW;
         if (!moved) wp_flags |= SWP_NOMOVE;
         if (!resized) wp_flags |= SWP_NOSIZE;
         if (!z_changed) wp_flags |= SWP_NOZORDER;
@@ -788,7 +804,7 @@ void tt_window_redraw_frame(HWND h)
     if (!w) return;
     w->needs_ncpaint = true;
     mark_needs_paint(w);
-    tt_thread_wake(w->thread);
+    if (w->thread) tt_thread_wake(w->thread);
 }
 void tt_window_surface_rect(tt_window *top, RECT *r)
 {
@@ -901,6 +917,17 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
     }
     nw = tt_window_get(nh);
     if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+    if (!nw->parent && !tt_is_child(nw) && !nw->message_only && nw->owner) {
+        if (tt_window *ow = tt_window_get(nw->owner); ow && !ow->destroyed && ow != nw && ow->visible) {
+            WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
+                              ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
+                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
+            if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            else send_message(ow->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+            nw = tt_window_get(nh);
+            if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+        }
+    }
 
     if (!had_prev) {
         send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)prev_tid);
@@ -1270,20 +1297,10 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     if (!own_input_queue(w)) return NULL;
     if (hooked(WH_CBT_) && h != prev && cbt_refuses_activation(h, false)) return NULL;
     if (!fg_mine) {
-        /* DD3: SetActiveWindow from a background thread updates only this thread's active window, never global foreground */
-        if (prev && prev != h) {
-            if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
-                send_notify(prev, WM_NCACTIVATE, FALSE, (LPARAM)h);
-                if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
-                    send_notify(prev, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0, (LPARAM)h);
-            }
-        }
+        /* DD3: SetActiveWindow from a background thread updates only this thread's active window,
+         * never global foreground and never sends foreground WM_NCACTIVATE/WM_ACTIVATE (which would
+         * also call SetFocus via DefWindowProc and pre-populate bg_focus). */
         set_thread_active(w, h);
-        if (prev != h) {
-            send_notify(h, WM_NCACTIVATE, TRUE, (LPARAM)prev);
-            if (tt_window *nw2 = tt_window_get(h); nw2 && !nw2->destroyed)
-                send_notify(h, WM_ACTIVATE, (nw2->minimized ? 0x10000u : 0u) | 1u, (LPARAM)prev);
-        }
         return prev;
     }
     if (!w->minimized && !w->message_only && !tt_is_child(w)) set_zorder(w, (HWND)0 /* HWND_TOP */, false, nullptr);
