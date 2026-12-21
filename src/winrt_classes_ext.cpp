@@ -14307,12 +14307,53 @@ static inline HRESULT hr_from_win32_ext(uint32_t err)
 static inline bool is_safe_pkg_token(const std::u16string &s)
 {
     if (s.empty() || s.size() > 256) return false;
+    if (s.front() == u' ' || s.back() == u'.' || s.back() == u' ') return false;
     for (char16_t c : s) {
-        if (c == u'\\' || c == u'/' || c == u':' || c == u'*' || c == u'?' || c == u'"' || c == u'<' || c == u'>' || c == u'|')
+        if (c < 0x20u || c == u'\\' || c == u'/' || c == u':' || c == u'*' || c == u'?' || c == u'"' || c == u'<' || c == u'>' || c == u'|')
             return false;
     }
     if (s == u"." || s == u".." || s.find(u"..") != std::u16string::npos) return false;
     return true;
+}
+
+static inline bool has_dotdot_component(const std::u16string &p)
+{
+    size_t i = 0, n = p.size();
+    while (i < n) {
+        while (i < n && (p[i] == u'\\' || p[i] == u'/')) i++;
+        size_t start = i;
+        while (i < n && p[i] != u'\\' && p[i] != u'/') {
+            if (p[i] < 0x20u) return true;
+            i++;
+        }
+        size_t len = i - start;
+        if (len == 2 && p[start] == u'.' && p[start + 1] == u'.') return true;
+    }
+    return false;
+}
+
+static inline bool is_safe_child_name(const char16_t *nm)
+{
+    if (!nm || !nm[0]) return false;
+    if ((nm[0] == u'.' && nm[1] == 0) || (nm[0] == u'.' && nm[1] == u'.' && nm[2] == 0)) return false;
+    for (size_t i = 0; nm[i]; i++) {
+        if (nm[i] < 0x20u || nm[i] == u'\\' || nm[i] == u'/') return false;
+    }
+    return true;
+}
+
+/* Allocate a tagged handle `(tag << 24) | low24` (low24 in 1..0x00FFFFFF): never 0, never -1, disjoint across tables. */
+template <class Map>
+static uintptr_t alloc_tagged_handle(uint32_t &seq, uint32_t tag_byte, const Map &table)
+{
+    const uintptr_t tag = (uintptr_t)(tag_byte & 0x7Fu) << 24;
+    for (uint32_t tries = 0; tries < 0x00FFFFFFu; tries++) {
+        uint32_t low = (++seq) & 0x00FFFFFFu;
+        if (low == 0) low = (++seq) & 0x00FFFFFFu;
+        uintptr_t h = tag | (uintptr_t)low;
+        if (h != 0 && h != (uintptr_t)-1 && table.find(h) == table.end()) return h;
+    }
+    return 0;
 }
 
 /* Convert a package full name (Name_Ver_Arch_Res_PubId) to family name (Name_PubId), or keep family name. */
@@ -14462,8 +14503,8 @@ struct RadioState {
 
 static pthread_mutex_t g_radio_mu = PTHREAD_MUTEX_INITIALIZER;
 static RadioState *g_radio_state = nullptr;
-static uintptr_t g_radio_dev_seq = 0x52440000u;
-static uintptr_t g_radio_mon_seq = 0x524D0000u;
+static uint32_t g_radio_dev_seq = 0;
+static uint32_t g_radio_mon_seq = 0;
 
 static RadioState *ensure_radio_state_locked()
 {
@@ -14506,13 +14547,17 @@ static bool get_local_appdata_u16(std::u16string &out)
 static void cleanup_dir_contents(const std::u16string &dir, int depth)
 {
     if (depth > 16) return;
+    auto attrs      = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto find_first = lookup_api<HANDLE (WINAPI *)(const WCHAR *, Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
     auto find_next  = lookup_api<BOOL (WINAPI *)(HANDLE, Win32FindDataW_ *)>("kernel32", "FindNextFileW");
     auto find_close = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
     auto set_attrs  = lookup_api<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
     auto del_file   = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
     auto rm_dir     = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
-    if (!find_first || !find_next || !find_close || !del_file || !rm_dir) return;
+    if (!attrs || !find_first || !find_next || !find_close || !del_file || !rm_dir) return;
+
+    DWORD da = attrs((const WCHAR *)dir.c_str());
+    if (da == 0xFFFFFFFFu || !(da & 0x10u) || (da & 0x400u)) return;
 
     std::u16string pat = dir + u"\\*";
     Win32FindDataW_ fd{};
@@ -14520,14 +14565,16 @@ static void cleanup_dir_contents(const std::u16string &dir, int depth)
     if (h == (HANDLE)(intptr_t)-1) return;
     do {
         const char16_t *nm = (const char16_t *)fd.cFileName;
-        if ((nm[0] == u'.' && nm[1] == 0) || (nm[0] == u'.' && nm[1] == u'.' && nm[2] == 0)) continue;
+        if (!is_safe_child_name(nm)) continue;
         if (fd.dwFileAttributes & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
         std::u16string child = dir + u"\\" + nm;
-        if (fd.dwFileAttributes & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) {
+        DWORD ca = attrs((const WCHAR *)child.c_str());
+        if (ca == 0xFFFFFFFFu || (ca & 0x400u)) continue;
+        if ((fd.dwFileAttributes & 0x10u) || (ca & 0x10u)) {
             cleanup_dir_contents(child, depth + 1);
             rm_dir((const WCHAR *)child.c_str());
         } else {
-            if ((fd.dwFileAttributes & 0x1u /* FILE_ATTRIBUTE_READONLY */) && set_attrs)
+            if ((ca & 0x1u /* FILE_ATTRIBUTE_READONLY */) && set_attrs)
                 set_attrs((const WCHAR *)child.c_str(), 0x80u /* FILE_ATTRIBUTE_NORMAL */);
             del_file((const WCHAR *)child.c_str());
         }
@@ -14598,8 +14645,8 @@ struct AppxDeployState {
     std::unordered_map<uintptr_t, AppxDownloadEntry> downloads;
     std::unordered_map<uintptr_t, AppxDataSourceEntry> datasources;
     uint64_t next_notif_cookie = 0;
-    uintptr_t next_dl_handle = 0x41500000u;
-    uintptr_t next_ds_handle = 0x44530000u;
+    uint32_t next_dl_seq = 0;
+    uint32_t next_ds_seq = 0;
     uint32_t maintenance_runs = 0;
     uint32_t recovery_runs = 0;
     bool prestage_cleanup_armed = false;
@@ -14612,6 +14659,16 @@ static AppxDeployState *ensure_appx_state_locked()
 {
     if (!g_appx_state) g_appx_state = new (std::nothrow) AppxDeployState();
     return g_appx_state;
+}
+
+static HRESULT bump_appx_counter(bool recovery)
+{
+    tt::ScopedLock l(g_appx_mu);
+    auto *st = ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    if (recovery) st->recovery_runs++;
+    else st->maintenance_runs++;
+    return S_OK;
 }
 
 static bool lookup_kbase_pkg_path(const std::u16string &full, std::u16string &path_out)
@@ -14678,24 +14735,95 @@ static void add_unique_ci(std::vector<std::u16string> &vec, const std::u16string
     vec.push_back(val);
 }
 
-static bool create_shared_local_dir(const std::u16string &family, std::u16string *dir_out = nullptr)
+static bool is_non_reparse_dir(DWORD (WINAPI *attrs)(const WCHAR *), const std::u16string &p)
 {
-    if (!is_safe_pkg_token(family)) return false;
+    DWORD a = attrs((const WCHAR *)p.c_str());
+    return a != 0xFFFFFFFFu && (a & 0x10u) && !(a & 0x400u);
+}
+
+static bool ensure_non_reparse_dir(BOOL (WINAPI *mk)(const WCHAR *, void *), DWORD (WINAPI *attrs)(const WCHAR *),
+                                   const std::u16string &p, DWORD *err_out)
+{
+    DWORD a = attrs((const WCHAR *)p.c_str());
+    if (a != 0xFFFFFFFFu) {
+        if ((a & 0x10u) && !(a & 0x400u)) return true;
+        if (err_out) *err_out = 5u /* ERROR_ACCESS_DENIED */;
+        return false;
+    }
+    if (!mk((const WCHAR *)p.c_str(), nullptr)) {
+        DWORD e = tt_get_last_error();
+        if (e != 183u /* ERROR_ALREADY_EXISTS */) {
+            if (err_out) *err_out = e ? e : 5u;
+            return false;
+        }
+    }
+    if (!is_non_reparse_dir(attrs, p)) {
+        if (err_out) *err_out = 5u;
+        return false;
+    }
+    return true;
+}
+
+static bool create_shared_local_dir(const std::u16string &family, bool *has_local_out, DWORD *err_out)
+{
+    if (has_local_out) *has_local_out = false;
+    if (err_out) *err_out = 0;
+    if (!is_safe_pkg_token(family)) { if (err_out) *err_out = 87u; return false; }
     std::u16string local_app;
-    if (!get_local_appdata_u16(local_app)) return false;
+    if (!get_local_appdata_u16(local_app)) return true;
+    if (has_local_out) *has_local_out = true;
+    if (has_dotdot_component(local_app)) { if (err_out) *err_out = 87u; return false; }
     auto mk = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
     auto attrs = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-    if (!mk || !attrs) return false;
+    if (!mk || !attrs) { if (err_out) *err_out = 5u; return false; }
+    if (!is_non_reparse_dir(attrs, local_app)) { if (err_out) *err_out = 3u /* ERROR_PATH_NOT_FOUND */; return false; }
     std::u16string p1 = local_app + u"\\Packages";
     std::u16string p2 = p1 + u"\\" + family;
     std::u16string p3 = p2 + u"\\SharedLocal";
-    mk((const WCHAR *)p1.c_str(), nullptr);
-    mk((const WCHAR *)p2.c_str(), nullptr);
-    mk((const WCHAR *)p3.c_str(), nullptr);
-    DWORD a = attrs((const WCHAR *)p3.c_str());
-    if (a == 0xFFFFFFFFu || !(a & 0x10u)) return false;
-    if (dir_out) *dir_out = p3;
-    return true;
+    return ensure_non_reparse_dir(mk, attrs, p1, err_out) &&
+           ensure_non_reparse_dir(mk, attrs, p2, err_out) &&
+           ensure_non_reparse_dir(mk, attrs, p3, err_out);
+}
+
+static uint32_t query_pkg_reg_status(const std::u16string &sid, const std::u16string &full)
+{
+    bool registered = false;
+    {
+        tt::ScopedLock l(g_appx_mu);
+        if (g_appx_state) {
+            auto it = g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != g_appx_state->packages.end() && it->second.registered) {
+                if (sid.empty() || it->second.users.empty()) {
+                    registered = true;
+                } else {
+                    for (const auto &u : it->second.users) {
+                        if (tt_u16_ieq(u, sid)) { registered = true; break; }
+                    }
+                }
+            }
+        }
+    }
+    if (registered) return 1u;
+    std::u16string path;
+    return lookup_kbase_pkg_path(full, path) ? 1u : 0u;
+}
+
+static bool query_family_registered(const std::u16string &sid, const std::u16string &fam)
+{
+    std::u16string lf = tt_u16_ascii_lower(fam);
+    std::u16string ls = tt_u16_ascii_lower(sid);
+    bool found = false;
+    {
+        tt::ScopedLock l(g_appx_mu);
+        if (g_appx_state) {
+            if (g_appx_state->registered_families.count(ls + u"|" + lf) ||
+                g_appx_state->registered_families.count(u"|" + lf))
+                found = true;
+        }
+    }
+    if (found) return true;
+    std::u16string full;
+    return lookup_kbase_family_first(fam, full);
 }
 
 } // namespace tt_winrt_ext
@@ -14778,6 +14906,7 @@ static WINAPI HRESULT tt_xaml_CreateXamlUIPresenter(tt::IUnknown *presentSite, t
 static WINAPI HRESULT tt_xaml_DisableDeferredInvoke(void)
 {
     __atomic_store_n(&tt_winrt_ext::g_xaml_deferred_invoke_disabled, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_winrt_ext::g_xaml_module_params.deferredInvokeDisabled, 1u, __ATOMIC_RELEASE);
     return S_OK;
 }
 
@@ -14808,6 +14937,7 @@ static WINAPI uint32_t tt_xaml_GetErrorContextIndex(void)
     uint32_t expected = 0xFFFFFFFFu;
     if (__atomic_compare_exchange_n(&tt_winrt_ext::g_xaml_error_context_tls, &expected, (uint32_t)fresh,
                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&tt_winrt_ext::g_xaml_module_params.errorContextTlsIndex, (uint32_t)fresh, __ATOMIC_RELEASE);
         return (uint32_t)fresh;
     }
     if (tls_free) tls_free(fresh);
@@ -14860,11 +14990,15 @@ static WINAPI HRESULT tt_RadioDeviceCreate(const WCHAR *deviceId, void *callback
     if (!tt_probe_out_ptr((void **)radioHandle)) return E_POINTER;
     std::u16string id;
     if (!tt_read_guest_wstr(deviceId, id, 1024, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
-    auto *st = tt_winrt_ext::ensure_radio_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    uintptr_t h = ++tt_winrt_ext::g_radio_dev_seq;
-    st->devices.emplace(h, tt_winrt_ext::RadioDeviceEntry{ 0u, std::move(id), callback, context });
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+        auto *st = tt_winrt_ext::ensure_radio_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        h = tt_winrt_ext::alloc_tagged_handle(tt_winrt_ext::g_radio_dev_seq, 0x52u, st->devices);
+        if (!h) return E_OUTOFMEMORY;
+        st->devices.emplace(h, tt_winrt_ext::RadioDeviceEntry{ 0u, std::move(id), callback, context });
+    }
     *radioHandle = (HANDLE)h;
     return S_OK;
 }
@@ -14904,11 +15038,15 @@ static WINAPI HRESULT tt_RadioDeviceDelete(HANDLE radioHandle)
 static WINAPI HRESULT tt_StartRadioMonitor(void *callback, void *context, HANDLE *monitorHandle)
 {
     if (!tt_probe_out_ptr((void **)monitorHandle)) return E_POINTER;
-    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
-    auto *st = tt_winrt_ext::ensure_radio_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    uintptr_t h = ++tt_winrt_ext::g_radio_mon_seq;
-    st->monitors.emplace(h, tt_winrt_ext::RadioMonitorEntry{ true, callback, context });
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+        auto *st = tt_winrt_ext::ensure_radio_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        h = tt_winrt_ext::alloc_tagged_handle(tt_winrt_ext::g_radio_mon_seq, 0x53u, st->monitors);
+        if (!h) return E_OUTOFMEMORY;
+        st->monitors.emplace(h, tt_winrt_ext::RadioMonitorEntry{ true, callback, context });
+    }
     *monitorHandle = (HANDLE)h;
     return S_OK;
 }
@@ -14947,15 +15085,16 @@ static WINAPI HRESULT tt_appdata_CleanupTemporaryState(void)
 {
     std::u16string local_app;
     if (!tt_winrt_ext::get_local_appdata_u16(local_app)) return S_OK;
+    if (tt_winrt_ext::has_dotdot_component(local_app)) return E_INVALIDARG;
     auto find_first = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(const WCHAR *, tt_winrt_ext::Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
     auto find_next  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE, tt_winrt_ext::Win32FindDataW_ *)>("kernel32", "FindNextFileW");
     auto find_close = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
     auto attrs      = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     if (!find_first || !find_next || !find_close || !attrs) return S_OK;
 
+    if (!tt_winrt_ext::is_non_reparse_dir(attrs, local_app)) return S_OK;
     std::u16string pkgs = local_app + u"\\Packages";
-    DWORD pa = attrs((const WCHAR *)pkgs.c_str());
-    if (pa == 0xFFFFFFFFu || !(pa & 0x10u) || (pa & 0x400u)) return S_OK;
+    if (!tt_winrt_ext::is_non_reparse_dir(attrs, pkgs)) return S_OK;
 
     std::u16string pat = pkgs + u"\\*";
     tt_winrt_ext::Win32FindDataW_ fd{};
@@ -14963,11 +15102,14 @@ static WINAPI HRESULT tt_appdata_CleanupTemporaryState(void)
     if (h == (HANDLE)(intptr_t)-1) return S_OK;
     do {
         const char16_t *nm = (const char16_t *)fd.cFileName;
-        if ((nm[0] == u'.' && nm[1] == 0) || (nm[0] == u'.' && nm[1] == u'.' && nm[2] == 0)) continue;
+        if (!tt_winrt_ext::is_safe_child_name(nm)) continue;
+        std::u16string pkg_dir(nm);
+        if (!tt_winrt_ext::is_safe_pkg_token(pkg_dir)) continue;
         if (!(fd.dwFileAttributes & 0x10u) || (fd.dwFileAttributes & 0x400u)) continue;
-        std::u16string ts = pkgs + u"\\" + nm + u"\\TempState";
-        DWORD ta = attrs((const WCHAR *)ts.c_str());
-        if (ta != 0xFFFFFFFFu && (ta & 0x10u) && !(ta & 0x400u))
+        std::u16string p_pkg = pkgs + u"\\" + pkg_dir;
+        if (!tt_winrt_ext::is_non_reparse_dir(attrs, p_pkg)) continue;
+        std::u16string ts = p_pkg + u"\\TempState";
+        if (tt_winrt_ext::is_non_reparse_dir(attrs, ts))
             tt_winrt_ext::cleanup_dir_contents(ts, 0);
     } while (find_next(h, &fd));
     find_close(h);
@@ -14983,18 +15125,20 @@ static WINAPI HRESULT tt_appx_IsPackageInstalled(const WCHAR *packageFullName, B
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(full);
+    bool installed = false;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(key);
-            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.registered || it->second.staged)) {
-                *isInstalled = TRUE;
-                return S_OK;
-            }
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.registered || it->second.staged))
+                installed = true;
         }
     }
-    std::u16string path;
-    if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) *isInstalled = TRUE;
+    if (!installed) {
+        std::u16string path;
+        installed = tt_winrt_ext::lookup_kbase_pkg_path(full, path);
+    }
+    *isInstalled = installed ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -15008,7 +15152,9 @@ static WINAPI HRESULT tt_appx_AppxGetPackageInstalledLocation(const WCHAR *packa
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
-            if (it != tt_winrt_ext::g_appx_state->packages.end() && !it->second.install_location.empty())
+            if (it != tt_winrt_ext::g_appx_state->packages.end() &&
+                (it->second.staged || it->second.registered) &&
+                !it->second.install_location.empty())
                 path = it->second.install_location;
         }
     }
@@ -15051,15 +15197,21 @@ static WINAPI HRESULT tt_appx_AppxIsStagedPackageStoreSigned(const WCHAR *packag
     *isStoreSigned = FALSE;
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    bool found = false;
+    bool store_signed = false;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
-            if (it != tt_winrt_ext::g_appx_state->packages.end()) {
-                *isStoreSigned = it->second.store_signed ? TRUE : FALSE;
-                return S_OK;
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
+                found = true;
+                store_signed = it->second.store_signed;
             }
         }
+    }
+    if (found) {
+        *isStoreSigned = store_signed ? TRUE : FALSE;
+        return S_OK;
     }
     std::u16string path;
     if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) return S_OK;
@@ -15073,23 +15225,7 @@ static WINAPI HRESULT tt_appx_GetPackageRegistrationStatusForUser(const WCHAR *u
     std::u16string sid, full;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
-    {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-        if (tt_winrt_ext::g_appx_state) {
-            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
-            if (it != tt_winrt_ext::g_appx_state->packages.end() && it->second.registered) {
-                if (sid.empty() || it->second.users.empty()) {
-                    *status = 1u;
-                    return S_OK;
-                }
-                for (const auto &u : it->second.users) {
-                    if (tt_u16_ieq(u, sid)) { *status = 1u; return S_OK; }
-                }
-            }
-        }
-    }
-    std::u16string path;
-    if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) *status = 1u;
+    *status = tt_winrt_ext::query_pkg_reg_status(sid, full);
     return S_OK;
 }
 
@@ -15099,17 +15235,22 @@ static WINAPI HRESULT tt_appx_GetPackageRegistrationStatusForUserAndDefaultAccou
     if (!tt_probe_write_obj(userStatus) || !tt_probe_write_obj(defaultAccountStatus)) return E_POINTER;
     *userStatus = 0u;
     *defaultAccountStatus = 0u;
-    HRESULT hr = tt_appx_GetPackageRegistrationStatusForUser(userSid, packageFullName, userStatus);
-    if (hr < 0) return hr;
-    std::u16string full;
-    if (tt_read_guest_wstr(packageFullName, full, 512, false)) {
+    std::u16string sid, full;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    uint32_t u_st = tt_winrt_ext::query_pkg_reg_status(sid, full);
+    uint32_t def_st = 0u;
+    {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
-            if (it != tt_winrt_ext::g_appx_state->packages.end() && it->second.all_users_pbr)
-                *defaultAccountStatus = 1u;
+            if (it != tt_winrt_ext::g_appx_state->packages.end() &&
+                (it->second.staged || it->second.registered) && it->second.all_users_pbr)
+                def_st = 1u;
         }
     }
+    *userStatus = u_st;
+    *defaultAccountStatus = def_st;
     return S_OK;
 }
 
@@ -15120,20 +15261,7 @@ static WINAPI HRESULT tt_appx_HasPackageFamilyBeenRegisteredForUser(const WCHAR 
     std::u16string sid, fam;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
-    std::u16string lf = tt_u16_ascii_lower(fam);
-    std::u16string ls = tt_u16_ascii_lower(sid);
-    {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-        if (tt_winrt_ext::g_appx_state) {
-            if (tt_winrt_ext::g_appx_state->registered_families.count(ls + u"|" + lf) ||
-                tt_winrt_ext::g_appx_state->registered_families.count(u"|" + lf)) {
-                *hasBeenRegistered = TRUE;
-                return S_OK;
-            }
-        }
-    }
-    std::u16string full;
-    if (tt_winrt_ext::lookup_kbase_family_first(fam, full)) *hasBeenRegistered = TRUE;
+    *hasBeenRegistered = tt_winrt_ext::query_family_registered(sid, fam) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -15147,10 +15275,9 @@ static WINAPI HRESULT tt_appx_GetMetadataRootForPackage(const WCHAR *packageFull
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
-            if (it != tt_winrt_ext::g_appx_state->packages.end()) {
-                root = !it->second.metadata_root.empty()
-                    ? it->second.metadata_root
-                    : (it->second.install_location + u"\\AppxMetadata");
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
+                if (!it->second.metadata_root.empty()) root = it->second.metadata_root;
+                else if (!it->second.install_location.empty()) root = it->second.install_location + u"\\AppxMetadata";
             }
         }
     }
@@ -15224,7 +15351,10 @@ static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCH
         }
     }
     if (pending.empty()) return S_OK;
-    WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(pending.size() * sizeof(WCHAR *));
+    if (pending.size() > 65536u) return E_OUTOFMEMORY;
+    size_t bytes = 0;
+    if (!tt::checked_mul(pending.size(), sizeof(WCHAR *), &bytes)) return E_OUTOFMEMORY;
+    WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(bytes);
     if (!arr) return E_OUTOFMEMORY;
     for (size_t i = 0; i < pending.size(); i++) {
         arr[i] = tt_co_wcsdup_alloc((const WCHAR *)pending[i].c_str());
@@ -15258,9 +15388,11 @@ static WINAPI HRESULT tt_appx_VerifyPackage(const WCHAR *packagePath, uint32_t f
     if (!tt_read_guest_wstr(packagePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-        if (tt_winrt_ext::g_appx_state &&
-            tt_winrt_ext::g_appx_state->packages.count(tt_u16_ascii_lower(path)))
-            return S_OK;
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(path));
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered))
+                return S_OK;
+        }
     }
     auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     if (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu) return S_OK;
@@ -15336,11 +15468,7 @@ static WINAPI HRESULT tt_appx_AppxPreRegisterAllInboxPackages(const WCHAR *userS
 {
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->maintenance_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(false);
 }
 
 static WINAPI HRESULT tt_appx_AppxDestagePackage(const WCHAR *packageFullName)
@@ -15368,8 +15496,9 @@ static WINAPI HRESULT tt_appx_AppxRemovePackageForUserSid(const WCHAR *packageFu
         it->second.registered = false;
     } else {
         auto &u = it->second.users;
+        bool had_users = !u.empty();
         u.erase(std::remove_if(u.begin(), u.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, sid); }), u.end());
-        if (u.empty()) it->second.registered = false;
+        if (had_users && u.empty()) it->second.registered = false;
     }
     return S_OK;
 }
@@ -15398,8 +15527,9 @@ static WINAPI HRESULT tt_appx_AppxRemoveAllPackagesForUserSid(const WCHAR *userS
     if (tt_winrt_ext::g_appx_state) {
         for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
             auto &u = kv.second.users;
+            bool had_users = !u.empty();
             u.erase(std::remove_if(u.begin(), u.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, sid); }), u.end());
-            if (u.empty()) kv.second.registered = false;
+            if (had_users && u.empty()) kv.second.registered = false;
         }
     }
     return S_OK;
@@ -15460,7 +15590,7 @@ static WINAPI HRESULT tt_appx_EnsurePackageFamilyIsRegisteredBeforeActivation(co
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
-                if (tt_u16_ieq(kv.second.family_name, fam)) {
+                if ((kv.second.staged || kv.second.registered) && tt_u16_ieq(kv.second.family_name, fam)) {
                     kv.second.registered = true;
                     if (!sid.empty()) tt_winrt_ext::add_unique_ci(kv.second.users, sid);
                     tt_winrt_ext::g_appx_state->registered_families[tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam)] = true;
@@ -15484,12 +15614,15 @@ static WINAPI HRESULT tt_appx_PreRegisterPackagesInContainer(const WCHAR *contai
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     for (const auto &full : names) {
+        std::u16string fam = tt_winrt_ext::extract_family_name(full);
         auto &rec = st->packages[tt_u16_ascii_lower(full)];
         rec.full_name = full;
-        rec.family_name = tt_winrt_ext::extract_family_name(full);
+        rec.family_name = fam;
+        if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + full;
         rec.staged = true;
         rec.registered = true;
         tt_winrt_ext::add_unique_ci(rec.containers, cid);
+        st->registered_families[u"|" + tt_u16_ascii_lower(fam)] = true;
     }
     return S_OK;
 }
@@ -15533,11 +15666,16 @@ static WINAPI HRESULT tt_appx_AppxCreateSharedLocalFolderForFamilyName(const WCH
     std::u16string fam;
     if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || !tt_winrt_ext::is_safe_pkg_token(fam))
         return E_INVALIDARG;
-    tt_winrt_ext::create_shared_local_dir(fam);
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->shared_local_folders[tt_u16_ascii_lower(fam)] = true;
+    bool has_local = false;
+    DWORD err = 0;
+    if (!tt_winrt_ext::create_shared_local_dir(fam, &has_local, &err))
+        return tt_winrt_ext::hr_from_win32_ext(err ? err : 5u);
+    if (!has_local) {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        auto *st = tt_winrt_ext::ensure_appx_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        st->shared_local_folders[tt_u16_ascii_lower(fam)] = true;
+    }
     return S_OK;
 }
 
@@ -15557,22 +15695,28 @@ static WINAPI HRESULT tt_appx_AppxDoesSharedLocalFolderExistForFamilyName(const 
     std::u16string fam;
     if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || !tt_winrt_ext::is_safe_pkg_token(fam))
         return E_INVALIDARG;
-    {
-        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-        if (tt_winrt_ext::g_appx_state && tt_winrt_ext::g_appx_state->shared_local_folders.count(tt_u16_ascii_lower(fam))) {
-            *exists = TRUE;
-            return S_OK;
-        }
-    }
     std::u16string local_app;
     if (tt_winrt_ext::get_local_appdata_u16(local_app)) {
+        if (tt_winrt_ext::has_dotdot_component(local_app)) return E_INVALIDARG;
         auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
-        std::u16string p = local_app + u"\\Packages\\" + fam + u"\\SharedLocal";
-        if (attrs) {
-            DWORD a = attrs((const WCHAR *)p.c_str());
-            if (a != 0xFFFFFFFFu && (a & 0x10u)) *exists = TRUE;
+        if (attrs && tt_winrt_ext::is_non_reparse_dir(attrs, local_app)) {
+            std::u16string p1 = local_app + u"\\Packages";
+            std::u16string p2 = p1 + u"\\" + fam;
+            std::u16string p3 = p2 + u"\\SharedLocal";
+            if (tt_winrt_ext::is_non_reparse_dir(attrs, p1) &&
+                tt_winrt_ext::is_non_reparse_dir(attrs, p2) &&
+                tt_winrt_ext::is_non_reparse_dir(attrs, p3))
+                *exists = TRUE;
         }
+        return S_OK;
     }
+    bool found = false;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state && tt_winrt_ext::g_appx_state->shared_local_folders.count(tt_u16_ascii_lower(fam)))
+            found = true;
+    }
+    *exists = found ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -15646,7 +15790,11 @@ static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePat
     bool exists = (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu);
     if (!exists) {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-        exists = tt_winrt_ext::g_appx_state && tt_winrt_ext::g_appx_state->packages.count(tt_u16_ascii_lower(path));
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(path));
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered))
+                exists = true;
+        }
     }
     if (!exists) return tt_winrt_ext::HRESULT_FILE_NOT_FOUND_;
     WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(sizeof(WCHAR *));
@@ -15677,11 +15825,14 @@ static WINAPI HRESULT tt_appx_RegisterNotificationForUser(
     std::u16string sid, type;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    uint64_t c = ++st->next_notif_cookie;
-    st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, tt_u16_ascii_lower(sid), tt_u16_ascii_lower(type), callback, context });
+    uint64_t c = 0;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        auto *st = tt_winrt_ext::ensure_appx_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        c = ++st->next_notif_cookie;
+        st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, tt_u16_ascii_lower(sid), tt_u16_ascii_lower(type), callback, context });
+    }
     *cookie = c;
     return S_OK;
 }
@@ -15763,11 +15914,15 @@ static WINAPI HRESULT tt_appx_UpdateAgentCreateDownload(const WCHAR *packageFull
     std::u16string full, uri;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(sourceUri, uri, 4096, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    uintptr_t h = ++st->next_dl_handle;
-    st->downloads.emplace(h, tt_winrt_ext::AppxDownloadEntry{ std::move(full), std::move(uri), true, {} });
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        auto *st = tt_winrt_ext::ensure_appx_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        h = tt_winrt_ext::alloc_tagged_handle(st->next_dl_seq, 0x41u, st->downloads);
+        if (!h) return E_OUTOFMEMORY;
+        st->downloads.emplace(h, tt_winrt_ext::AppxDownloadEntry{ std::move(full), std::move(uri), true, {} });
+    }
     *downloadHandle = (HANDLE)h;
     return S_OK;
 }
@@ -15830,11 +15985,15 @@ static WINAPI HRESULT tt_appx_UpdateDataSourceRegister(const WCHAR *sourceName, 
     if (!tt_probe_out_ptr((void **)dataSourceHandle)) return E_POINTER;
     std::u16string name;
     if (!tt_read_guest_wstr(sourceName, name, 512, false) || name.empty()) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    uintptr_t h = ++st->next_ds_handle;
-    st->datasources.emplace(h, tt_winrt_ext::AppxDataSourceEntry{ std::move(name), callback, context, false, {} });
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        auto *st = tt_winrt_ext::ensure_appx_state_locked();
+        if (!st) return E_OUTOFMEMORY;
+        h = tt_winrt_ext::alloc_tagged_handle(st->next_ds_seq, 0x44u, st->datasources);
+        if (!h) return E_OUTOFMEMORY;
+        st->datasources.emplace(h, tt_winrt_ext::AppxDataSourceEntry{ std::move(name), callback, context, false, {} });
+    }
     *dataSourceHandle = (HANDLE)h;
     return S_OK;
 }
@@ -15889,15 +16048,22 @@ static WINAPI HRESULT tt_appx_RequestContentGroups(const WCHAR *packageFullName,
     std::vector<std::u16string> groups;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     if (groupCount == 0 || !tt_winrt_ext::read_wstr_array(groupNames, groupCount, groups)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    auto &rec = st->packages[tt_u16_ascii_lower(full)];
-    if (rec.full_name.empty()) {
-        rec.full_name = full;
-        rec.family_name = tt_winrt_ext::extract_family_name(full);
+    std::u16string key = tt_u16_ascii_lower(full);
+    bool updated = false;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(key);
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
+                for (const auto &g : groups) tt_winrt_ext::add_unique_ci(it->second.content_groups, g);
+                updated = true;
+            }
+        }
     }
-    for (const auto &g : groups) tt_winrt_ext::add_unique_ci(rec.content_groups, g);
+    if (updated) return S_OK;
+    std::u16string path;
+    if (!tt_winrt_ext::lookup_kbase_pkg_path(full, path))
+        return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     return S_OK;
 }
 
@@ -15930,7 +16096,9 @@ static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, c
     BOOL ok = writef(hf, kPriHdr, (DWORD)sizeof(kPriHdr), &written, nullptr);
     DWORD err = ok ? 0u : tt_get_last_error();
     closeh(hf);
-    return ok ? S_OK : tt_winrt_ext::hr_from_win32_ext(err);
+    if (!ok) return tt_winrt_ext::hr_from_win32_ext(err ? err : 29u /* ERROR_WRITE_FAULT */);
+    if (written != (DWORD)sizeof(kPriHdr)) return tt_winrt_ext::hr_from_win32_ext(29u);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_appx_GeneratePreInstalledPriFiles(const WCHAR *packageFullName)
@@ -15941,18 +16109,14 @@ static WINAPI HRESULT tt_appx_GeneratePreInstalledPriFiles(const WCHAR *packageF
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     auto it = st->packages.find(tt_u16_ascii_lower(full));
-    if (it != st->packages.end()) it->second.pri_generated = true;
+    if (it != st->packages.end() && (it->second.staged || it->second.registered)) it->second.pri_generated = true;
     st->maintenance_runs++;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_appx_AppInstallerUpdateAllTask(void)
 {
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->maintenance_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(false);
 }
 
 static WINAPI HRESULT tt_appx_CheckAppInstallerUpdateAvailability(const WCHAR *packageFamilyName, uint32_t *availability)
@@ -15961,8 +16125,7 @@ static WINAPI HRESULT tt_appx_CheckAppInstallerUpdateAvailability(const WCHAR *p
     *availability = 0u; /* PackageUpdateAvailability_Unknown */
     std::u16string fam;
     if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
-    BOOL reg = FALSE;
-    if (tt_appx_HasPackageFamilyBeenRegisteredForUser(nullptr, packageFamilyName, &reg) == S_OK && reg)
+    if (tt_winrt_ext::query_family_registered(u"", fam))
         *availability = 1u; /* PackageUpdateAvailability_NoUpdates */
     return S_OK;
 }
@@ -15972,11 +16135,7 @@ static WINAPI HRESULT tt_appx_CheckForUpdatesAndWaitForInstallerIfNeeded(const W
     (void)timeoutMs;
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->maintenance_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(false);
 }
 
 static WINAPI HRESULT tt_appx_AppxCleanupOrphanPackages(void)
@@ -15994,53 +16153,33 @@ static WINAPI HRESULT tt_appx_AppxCleanupOrphanPackages(void)
 
 static WINAPI HRESULT tt_appx_AppxCleanupSystemAppsMigratedToFOD(void)
 {
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->maintenance_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(false);
 }
 
 static WINAPI HRESULT tt_appx_AppxCleanupWCIReparsePoints(const WCHAR *rootPath)
 {
     std::u16string root;
     if (!tt_read_guest_wstr(rootPath, root, 4096, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->maintenance_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(false);
 }
 
 static WINAPI HRESULT tt_appx_AppxPackageRepositoryRecoverStagedPackages(void)
 {
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->recovery_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(true);
 }
 
 static WINAPI HRESULT tt_appx_AppxPackageRepositoryRecoverUserInstalls(const WCHAR *userSid)
 {
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->recovery_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(true);
 }
 
 static WINAPI HRESULT tt_appx_AppxRecoverUserInstallsForUpgrade(const WCHAR *userSid)
 {
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->recovery_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(true);
 }
 
 static WINAPI HRESULT tt_appx_AppxPreStageCleanupRunTask(void)
@@ -16071,8 +16210,9 @@ static WINAPI HRESULT tt_appx_CleanupProfileForUser(const WCHAR *userSid)
     if (tt_winrt_ext::g_appx_state) {
         for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
             auto &u = kv.second.users;
+            bool had_users = !u.empty();
             u.erase(std::remove_if(u.begin(), u.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, sid); }), u.end());
-            if (u.empty()) kv.second.registered = false;
+            if (had_users && u.empty()) kv.second.registered = false;
         }
         for (auto it = tt_winrt_ext::g_appx_state->notifications.begin(); it != tt_winrt_ext::g_appx_state->notifications.end(); ) {
             if (it->second.user_sid == ls) it = tt_winrt_ext::g_appx_state->notifications.erase(it);
@@ -16087,11 +16227,7 @@ static WINAPI HRESULT tt_appx_FixJunctionsForAppsIfNecessary(const WCHAR *userSi
 {
     std::u16string sid;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->maintenance_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(false);
 }
 
 static WINAPI HRESULT tt_appx_PopulateProtocolAndFTA(const WCHAR *packageFullName)
@@ -16102,18 +16238,14 @@ static WINAPI HRESULT tt_appx_PopulateProtocolAndFTA(const WCHAR *packageFullNam
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
     auto it = st->packages.find(tt_u16_ascii_lower(full));
-    if (it != st->packages.end()) it->second.fta_populated = true;
+    if (it != st->packages.end() && (it->second.staged || it->second.registered)) it->second.fta_populated = true;
     st->maintenance_runs++;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_appx_RDSRecoverRequests(void)
 {
-    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
-    auto *st = tt_winrt_ext::ensure_appx_state_locked();
-    if (!st) return E_OUTOFMEMORY;
-    st->recovery_runs++;
-    return S_OK;
+    return tt_winrt_ext::bump_appx_counter(true);
 }
 
 static WINAPI HRESULT tt_appx_RepairPackageFileAcls(const WCHAR *packageFullName)
@@ -16124,7 +16256,7 @@ static WINAPI HRESULT tt_appx_RepairPackageFileAcls(const WCHAR *packageFullName
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
-            if (it != tt_winrt_ext::g_appx_state->packages.end()) {
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
                 it->second.acls_repaired = true;
                 return S_OK;
             }

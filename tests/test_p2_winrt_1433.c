@@ -206,16 +206,16 @@ static void test_xaml(void)
     void *params_ptr = NULL;
     CHECK(pGetParams(NULL) == E_POINTER, "GetGlobalModuleParams NULL");
     CHECK(pGetParams(&params_ptr) == S_OK && params_ptr != NULL, "GetGlobalModuleParams ok");
-    if (params_ptr) {
-        XamlGlobalModuleParamsT *p = (XamlGlobalModuleParamsT *)params_ptr;
-        CHECK(p->cbSize == sizeof(XamlGlobalModuleParamsT), "params cbSize");
-        CHECK(p->errorContextTlsIndex == tls_idx, "params tls index");
-        CHECK(p->deferredInvokeDisabled == 0, "deferredInvoke initially 0");
+    XamlGlobalModuleParamsT *cached_params = (XamlGlobalModuleParamsT *)params_ptr;
+    if (cached_params) {
+        CHECK(cached_params->cbSize == sizeof(XamlGlobalModuleParamsT), "params cbSize");
+        CHECK(cached_params->errorContextTlsIndex == tls_idx, "params tls index");
+        CHECK(cached_params->deferredInvokeDisabled == 0, "deferredInvoke initially 0");
     }
     CHECK(pDisDef() == S_OK, "DisableDeferredInvoke");
-    CHECK(pGetParams(&params_ptr) == S_OK && params_ptr != NULL, "GetGlobalModuleParams after disable");
-    if (params_ptr) {
-        CHECK(((XamlGlobalModuleParamsT *)params_ptr)->deferredInvokeDisabled == 1, "deferredInvokeDisabled == 1");
+    if (cached_params) {
+        CHECK(cached_params->deferredInvokeDisabled == 1,
+              "DisableDeferredInvoke updates cached GetGlobalModuleParams pointer in place");
     }
 
     /* OverrideXamlMetadataProvider / OverrideXamlResourcePropertyBag */
@@ -326,13 +326,34 @@ static void test_applicationdata(void)
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
     if (n > 0 && n < MAX_PATH - 96) {
         WCHAR p_pkgs[MAX_PATH], p_fam[MAX_PATH], p_ts[MAX_PATH], p_file[MAX_PATH];
+        WCHAR p_ext[MAX_PATH], p_keep[MAX_PATH], p_link[MAX_PATH];
+        DWORD pid = GetCurrentProcessId();
         swprintf(p_pkgs, MAX_PATH, L"%ls\\Packages", local_app);
-        swprintf(p_fam, MAX_PATH, L"%ls\\TitaniaTest1433_8wekyb3d8bbwe", p_pkgs);
+        swprintf(p_fam, MAX_PATH, L"%ls\\TitaniaTest1433_%lu_8wekyb3d8bbwe", p_pkgs, (unsigned long)pid);
         swprintf(p_ts, MAX_PATH, L"%ls\\TempState", p_fam);
         swprintf(p_file, MAX_PATH, L"%ls\\stale.tmp", p_ts);
+        swprintf(p_ext, MAX_PATH, L"%ls\\TitaniaExtTarget1433_%lu", local_app, (unsigned long)pid);
+        swprintf(p_keep, MAX_PATH, L"%ls\\keep.txt", p_ext);
+        swprintf(p_link, MAX_PATH, L"%ls\\extlink", p_ts);
         CreateDirectoryW(p_pkgs, NULL);
         CreateDirectoryW(p_fam, NULL);
         CreateDirectoryW(p_ts, NULL);
+        CreateDirectoryW(p_ext, NULL);
+
+        HANDLE hkeep = CreateFileW(p_keep, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hkeep != INVALID_HANDLE_VALUE, "created external keep.txt");
+        if (hkeep != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(hkeep, "keep", 4, &w, NULL);
+            CloseHandle(hkeep);
+        }
+        /* Create a directory symlink inside TempState pointing outside to p_ext */
+        typedef BOOLEAN (WINAPI *CreateSymlinkW_t)(const WCHAR *, const WCHAR *, DWORD);
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        CreateSymlinkW_t pSym = k32 ? (CreateSymlinkW_t)GetProcAddress(k32, "CreateSymbolicLinkW") : NULL;
+        BOOL made_link = pSym ? pSym(p_link, p_ext, 0x1u /* DIRECTORY */ | 0x2u /* ALLOW_UNPRIVILEGED */) : FALSE;
+        CHECK(made_link, "CreateSymbolicLinkW inside TempState failed (%lu)", GetLastError());
+
         HANDLE hf = CreateFileW(p_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(hf != INVALID_HANDLE_VALUE, "created TempState stale.tmp");
         if (hf != INVALID_HANDLE_VALUE) {
@@ -343,7 +364,12 @@ static void test_applicationdata(void)
             CHECK(pCleanup() == S_OK, "CleanupTemporaryState");
             CHECK(GetFileAttributesW(p_file) == INVALID_FILE_ATTRIBUTES, "stale.tmp deleted by CleanupTemporaryState");
             CHECK(GetFileAttributesW(p_ts) != INVALID_FILE_ATTRIBUTES, "TempState dir preserved");
+            CHECK(GetFileAttributesW(p_keep) != INVALID_FILE_ATTRIBUTES,
+                  "CleanupTemporaryState must skip symlink and preserve external target file");
         }
+        if (made_link) RemoveDirectoryW(p_link);
+        DeleteFileW(p_keep);
+        RemoveDirectoryW(p_ext);
         RemoveDirectoryW(p_ts);
         RemoveDirectoryW(p_fam);
     } else {
@@ -471,6 +497,16 @@ static void test_appxdeploymentclient(void)
     typedef HRESULT (WINAPI *AddRange_t)(HANDLE, uint64_t, uint64_t);
     typedef HRESULT (WINAPI *RegDs_t)(const WCHAR *, void *, void *, HANDLE *);
     typedef HRESULT (WINAPI *DsHandleFn_t)(HANDLE);
+    typedef HRESULT (WINAPI *RegPkg_t)(const WCHAR *, const WCHAR *const *, uint32_t, uint32_t);
+    typedef HRESULT (WINAPI *PreRegContainer_t)(const WCHAR *, const WCHAR *const *, uint32_t);
+    typedef HRESULT (WINAPI *ReqContentGroups_t)(const WCHAR *, const WCHAR *const *, uint32_t);
+    typedef HRESULT (WINAPI *VerifyPkg_t)(const WCHAR *, uint32_t);
+
+    RegPkg_t pRegPkg = (RegPkg_t)GetProcAddress(mod, "AppxRegisterPackage");
+    SingleStr_t pRemAllForSid = (SingleStr_t)GetProcAddress(mod, "AppxRemoveAllPackagesForUserSid");
+    PreRegContainer_t pPreRegCont = (PreRegContainer_t)GetProcAddress(mod, "PreRegisterPackagesInContainer");
+    ReqContentGroups_t pReqCG = (ReqContentGroups_t)GetProcAddress(mod, "RequestContentGroups");
+    VerifyPkg_t pVerify = (VerifyPkg_t)GetProcAddress(mod, "VerifyPackage");
 
     IsPkgInstalled_t pIsInst = (IsPkgInstalled_t)GetProcAddress(mod, "IsPackageInstalled");
     StagePkg_t pStage = (StagePkg_t)GetProcAddress(mod, "AppxStagePackage");
@@ -560,6 +596,9 @@ static void test_appxdeploymentclient(void)
     BOOL sl_exists = TRUE;
     CHECK(pDoesShared(fam_sl, &sl_exists) == S_OK && !sl_exists, "SharedLocal initially FALSE");
     CHECK(pCreateShared(L"..\\bad") == E_INVALIDARG, "SharedLocal rejects traversal");
+    CHECK(pCreateShared(L". ") == E_INVALIDARG, "SharedLocal rejects trailing space/dot '. '");
+    CHECK(pCreateShared(L" leading_8wekyb3d8bbwe") == E_INVALIDARG, "SharedLocal rejects leading space");
+    CHECK(pCreateShared(L"trailing._8wekyb3d8bbwe.") == E_INVALIDARG, "SharedLocal rejects trailing dot");
     CHECK(pCreateShared(fam_sl) == S_OK, "AppxCreateSharedLocalFolderForFamilyName");
     CHECK(pDoesShared(fam_sl, &sl_exists) == S_OK && sl_exists, "SharedLocal TRUE after create");
     {
@@ -569,9 +608,53 @@ static void test_appxdeploymentclient(void)
             WCHAR p_sl[MAX_PATH], p_fam[MAX_PATH];
             swprintf(p_fam, MAX_PATH, L"%ls\\Packages\\%ls", local_app, fam_sl);
             swprintf(p_sl, MAX_PATH, L"%ls\\SharedLocal", p_fam);
-            RemoveDirectoryW(p_sl);
+            CHECK(RemoveDirectoryW(p_sl), "RemoveDirectoryW(SharedLocal)");
+            CHECK(pDoesShared(fam_sl, &sl_exists) == S_OK && !sl_exists,
+                  "AppxDoesSharedLocalFolderExistForFamilyName returns FALSE after RemoveDirectoryW");
             RemoveDirectoryW(p_fam);
         }
+    }
+
+    /* Container pre-registration populates install_location & metadata root + family history */
+    {
+        const WCHAR *cpkg = L"Titania.ContApp_1.0.0.0_neutral__8wekyb3d8bbwe";
+        const WCHAR *cfam = L"Titania.ContApp_8wekyb3d8bbwe";
+        CHECK(pPreRegCont(L"Cont-1433", &cpkg, 1) == S_OK, "PreRegisterPackagesInContainer");
+        out_str = NULL;
+        CHECK(pGetLoc(cpkg, &out_str) == S_OK && out_str && wcsstr(out_str, cpkg) != NULL,
+              "PreRegisterPackagesInContainer -> AppxGetPackageInstalledLocation");
+        if (out_str) CoTaskMemFree(out_str);
+        out_str = NULL;
+        CHECK(pGetMeta(cpkg, &out_str) == S_OK && out_str && wcsstr(out_str, L"AppxMetadata") != NULL,
+              "PreRegisterPackagesInContainer -> GetMetadataRootForPackage");
+        if (out_str) CoTaskMemFree(out_str);
+        BOOL cfam_reg = FALSE;
+        CHECK(pHasFam(sid, cfam, &cfam_reg) == S_OK && cfam_reg, "PreRegisterPackagesInContainer -> HasPackageFamilyBeenRegisteredForUser");
+        CHECK(pRemAll(cpkg) == S_OK, "cleanup container pkg");
+    }
+
+    /* RequestContentGroups on an unstaged package must fail and NOT create a ghost record for VerifyPackage */
+    {
+        const WCHAR *ghost = L"Titania.GhostApp_1.0.0.0_neutral__8wekyb3d8bbwe";
+        const WCHAR *grp[1] = { L"Level1" };
+        CHECK(pReqCG(ghost, grp, 1) == (HRESULT)0x80070490, "RequestContentGroups on unstaged pkg -> ERROR_NOT_FOUND");
+        CHECK(pVerify(ghost, 0) == (HRESULT)0x80070002, "VerifyPackage on unstaged pkg still FILE_NOT_FOUND");
+        BOOL g_inst = TRUE;
+        CHECK(pIsInst(ghost, &g_inst) == S_OK && !g_inst, "IsPackageInstalled on unstaged pkg still FALSE");
+    }
+
+    /* AppxRemoveAllPackagesForUserSid must preserve a globally registered package while removing a per-user one */
+    {
+        const WCHAR *gpkg = L"Titania.GlobalApp_1.0.0.0_neutral__8wekyb3d8bbwe";
+        const WCHAR *upkg = L"Titania.UserApp_1.0.0.0_neutral__8wekyb3d8bbwe";
+        CHECK(pRegPkg(gpkg, NULL, 0, 0) == S_OK, "AppxRegisterPackage global");
+        CHECK(pPreReg(upkg, sid) == S_OK, "AppxPreRegisterPackage per-user");
+        CHECK(pRemAllForSid(sid) == S_OK, "AppxRemoveAllPackagesForUserSid");
+        uint32_t gst = 0, ust = 99;
+        CHECK(pRegStat(sid, gpkg, &gst) == S_OK && gst == 1, "globally registered package preserved across per-user removal");
+        CHECK(pRegStat(sid, upkg, &ust) == S_OK && ust == 0, "per-user package unregistered by AppxRemoveAllPackagesForUserSid");
+        CHECK(pRemAll(gpkg) == S_OK, "cleanup global pkg");
+        CHECK(pRemAll(upkg) == S_OK, "cleanup user pkg");
     }
 
     /* Applicability & capabilities */
