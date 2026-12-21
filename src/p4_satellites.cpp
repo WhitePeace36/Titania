@@ -544,15 +544,6 @@ struct IMalloc_sat : tt::IUnknown {
     virtual void WINAPI HeapMinimize() = 0;
 };
 
-static IMalloc_sat *mime_task_malloc()
-{
-    typedef HRESULT (WINAPI *fn_t)(DWORD, void **);
-    static const fn_t pCoGetMalloc = (fn_t)tt_builtin_lookup("ole32", "CoGetMalloc");
-    IMalloc_sat *m = nullptr;
-    if (pCoGetMalloc && pCoGetMalloc(1 /* MEMCTX_TASK */, (void **)&m) == S_OK) return m;
-    return nullptr;
-}
-
 /* Complete-vtable COM interfaces for inetcomm services */
 struct IMimeAllocator_sat : IMalloc_sat {
     /* IMimeAllocator */
@@ -598,21 +589,9 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
         return tt_CoTaskMemRealloc(pv, cb);
     }
     void WINAPI Free(LPVOID pv) override { if (pv) tt_CoTaskMemFree(pv); }
-    SIZE_T WINAPI GetSize(LPVOID pv) override {
-        IMalloc_sat *m = mime_task_malloc();
-        if (!m) return (SIZE_T)-1;
-        SIZE_T sz = m->GetSize(pv);
-        m->Release();
-        return sz;
-    }
-    int WINAPI DidAlloc(LPVOID pv) override {
-        IMalloc_sat *m = mime_task_malloc();
-        if (!m) return -1;
-        int r = m->DidAlloc(pv);
-        m->Release();
-        return r;
-    }
-    void WINAPI HeapMinimize() override {}
+    SIZE_T WINAPI GetSize(LPVOID pv) override { return tt_CoTaskMemGetSize(pv); }
+    int WINAPI DidAlloc(LPVOID pv) override { return tt_CoTaskMemDidAlloc(pv); }
+    void WINAPI HeapMinimize() override { tt_CoTaskMemHeapMinimize(); }
     HRESULT WINAPI FreeParamInfoArray(ULONG cParams, MIMEPARAMINFO_ *prgParam, BYTE fFreeArray) override {
         if (prgParam) {
             for (ULONG i = 0; i < cParams; i++) {

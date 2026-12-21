@@ -10,6 +10,9 @@ extern "C" {
 WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
 WINAPI void *tt_CoTaskMemRealloc(void *p, SIZE_T n);
 WINAPI void tt_CoTaskMemFree(void *p);
+SIZE_T tt_CoTaskMemGetSize(void *p);
+int tt_CoTaskMemDidAlloc(void *p);
+void tt_CoTaskMemHeapMinimize(void);
 WINAPI LONG tt_PropVariantClear(PROPVARIANT *p);
 WINAPI LONG tt_PropVariantCopy(PROPVARIANT *d, const PROPVARIANT *s);
 }

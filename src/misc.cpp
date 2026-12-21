@@ -18,6 +18,7 @@
 #include "istream.h"
 #include "nls.h"
 #include "util/com_alloc.h"
+#include "util/random.h"
 #include <initializer_list>
 #include <algorithm>
 #include <unistd.h>
@@ -1311,10 +1312,37 @@ extern "C" WINAPI void tt_CoTaskMemFree(void *p)
     tt_ole32_malloc_spy_track_free(p);
     g.spy->PostFree(sp);
 }
+extern "C" SIZE_T tt_CoTaskMemGetSize(void *p)
+{
+    if (!p) return (SIZE_T)-1;
+    MallocSpyGuard g;
+    if (!g.spy) return tt_heap_size(p);
+    BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
+    void *actual = g.spy->PreGetSize(p, sp);
+    SIZE_T sz = actual ? tt_heap_size(actual) : (SIZE_T)-1;
+    return g.spy->PostGetSize(sz, sp);
+}
+extern "C" int tt_CoTaskMemDidAlloc(void *p)
+{
+    if (!p) return -1;
+    MallocSpyGuard g;
+    if (!g.spy) return tt_heap_size(p) != (SIZE_T)-1 ? 1 : 0;
+    BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
+    void *actual = g.spy->PreDidAlloc(p, sp);
+    int r = (actual && tt_heap_size(actual) != (SIZE_T)-1) ? 1 : 0;
+    return g.spy->PostDidAlloc(p, sp, r);
+}
+extern "C" void tt_CoTaskMemHeapMinimize(void)
+{
+    MallocSpyGuard g;
+    if (!g.spy) return;
+    g.spy->PreHeapMinimize();
+    g.spy->PostHeapMinimize();
+}
 static WINAPI LONG tt_CoCreateGuid(GUID *g)
 {
     if (!g) return E_INVALIDARG;
-    syscall(SYS_getrandom, g, sizeof *g, 0);
+    if (!tt_getrandom_full(g, sizeof *g)) return E_FAIL;
     g->d3 = (WORD)((g->d3 & 0x0FFF) | 0x4000);
     g->d4[0] = (BYTE)((g->d4[0] & 0x3F) | 0x80);
     return S_OK;

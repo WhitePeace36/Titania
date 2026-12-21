@@ -65,13 +65,16 @@ static_assert(sizeof(PROPVARIANT) == (TT_64 ? 24 : 16));
 struct PROPERTYKEY { GUID fmtid; DWORD pid; };
 inline bool operator==(const PROPERTYKEY &a, const PROPERTYKEY &b) { return a.fmtid == b.fmtid && a.pid == b.pid; }
 
-/* CoTaskMemAlloc'd UTF-16 copy (callers free it with CoTaskMemFree: the process heap) */
+/* CoTaskMemAlloc'd UTF-16 copy (callers free it with CoTaskMemFree; IMallocSpy-aware) */
+extern "C" {
+WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
+}
 inline WCHAR *tt_co_wcsdup(const WCHAR *s)
 {
     size_t len = tt_wcslen(s);
     if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
     size_t n = (len + 1) * sizeof(WCHAR);
-    WCHAR *r = (WCHAR *)tt_heap_alloc(n, false);
+    WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc(n);
     if (!r) return nullptr;
     memcpy(r, s, n);
     return r;

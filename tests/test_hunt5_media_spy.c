@@ -40,7 +40,15 @@ static volatile LONG g_spy_allocs = 0;
 static volatile LONG g_spy_frees = 0;
 static volatile LONG g_spy_bad_hdr = 0;
 static volatile LONG g_spy_unspied_free = 0;
+static volatile LONG g_spy_pre_getsize = 0;
+static volatile LONG g_spy_post_getsize = 0;
+static volatile LONG g_spy_pre_didalloc = 0;
+static volatile LONG g_spy_post_didalloc = 0;
+static volatile LONG g_spy_didalloc_ptr_mismatch = 0;
+static volatile LONG g_spy_pre_heapmin = 0;
+static volatile LONG g_spy_post_heapmin = 0;
 static DWORD g_tls_req = TLS_OUT_OF_INDEXES;
+static DWORD g_tls_didalloc_req = TLS_OUT_OF_INDEXES;
 
 typedef struct {
     IMallocSpy iface;
@@ -135,12 +143,56 @@ static void *WINAPI spy_post_realloc(IMallocSpy *This, void *p, BOOL fSpyed)
     hdr[1] = (uint64_t)req;
     return (BYTE *)p + SPY_HDR;
 }
-static void *WINAPI spy_pre_getsize(IMallocSpy *This, void *p, BOOL f) { (void)This; return (p && f) ? ((BYTE *)p - SPY_HDR) : p; }
-static SIZE_T WINAPI spy_post_getsize(IMallocSpy *This, SIZE_T cb, BOOL f) { (void)This; return (f && cb >= SPY_HDR) ? (cb - SPY_HDR) : cb; }
-static void *WINAPI spy_pre_didalloc(IMallocSpy *This, void *p, BOOL f) { (void)This; return (p && f) ? ((BYTE *)p - SPY_HDR) : p; }
-static int WINAPI spy_post_didalloc(IMallocSpy *This, void *p, BOOL f, int r) { (void)This; (void)p; (void)f; return r; }
-static void WINAPI spy_pre_heapmin(IMallocSpy *This) { (void)This; }
-static void WINAPI spy_post_heapmin(IMallocSpy *This) { (void)This; }
+static void *WINAPI spy_pre_getsize(IMallocSpy *This, void *p, BOOL f)
+{
+    (void)This;
+    InterlockedIncrement(&g_spy_pre_getsize);
+    if (!p || !f) return p;
+    uint64_t *hdr = (uint64_t *)((BYTE *)p - SPY_HDR);
+    if (hdr[0] != SPY_MAGIC) {
+        InterlockedIncrement(&g_spy_bad_hdr);
+        return p;
+    }
+    return hdr;
+}
+static SIZE_T WINAPI spy_post_getsize(IMallocSpy *This, SIZE_T cb, BOOL f)
+{
+    (void)This;
+    InterlockedIncrement(&g_spy_post_getsize);
+    return (f && cb != (SIZE_T)-1 && cb >= SPY_HDR) ? (cb - SPY_HDR) : cb;
+}
+static void *WINAPI spy_pre_didalloc(IMallocSpy *This, void *p, BOOL f)
+{
+    (void)This;
+    InterlockedIncrement(&g_spy_pre_didalloc);
+    if (g_tls_didalloc_req != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_didalloc_req, p);
+    if (!p || !f) return p;
+    uint64_t *hdr = (uint64_t *)((BYTE *)p - SPY_HDR);
+    if (hdr[0] != SPY_MAGIC) {
+        InterlockedIncrement(&g_spy_bad_hdr);
+        return p;
+    }
+    return hdr;
+}
+static int WINAPI spy_post_didalloc(IMallocSpy *This, void *p, BOOL f, int r)
+{
+    (void)This;
+    (void)f;
+    InterlockedIncrement(&g_spy_post_didalloc);
+    if (g_tls_didalloc_req != TLS_OUT_OF_INDEXES && p != TlsGetValue(g_tls_didalloc_req))
+        InterlockedIncrement(&g_spy_didalloc_ptr_mismatch);
+    return r;
+}
+static void WINAPI spy_pre_heapmin(IMallocSpy *This)
+{
+    (void)This;
+    InterlockedIncrement(&g_spy_pre_heapmin);
+}
+static void WINAPI spy_post_heapmin(IMallocSpy *This)
+{
+    (void)This;
+    InterlockedIncrement(&g_spy_post_heapmin);
+}
 
 static IMallocSpyVtbl g_spy_vtbl = {
     spy_qi, spy_addref, spy_release,
@@ -543,13 +595,9 @@ static void test_audio_spy(void)
         }
     }
 
-    /* Every spied allocation in audio.cpp (GetMixFormat, ContainerId, DeviceFormat) must be freed cleanly with 0 header corruption.
-     * (tt_co_wcsdup lives in include/com.h owned by a sibling wave, so unspied frees from tt_co_wcsdup are tolerated here.) */
-    CHECK(g_spy_allocs - a0 >= 3, "audio: expected >=3 spied allocs, got %ld", (long)(g_spy_allocs - a0));
-    CHECK((g_spy_allocs - a0) == (g_spy_frees - f0), "audio: spied alloc/free mismatch (allocs=%ld frees=%ld)",
-          (long)(g_spy_allocs - a0), (long)(g_spy_frees - f0));
-    CHECK(g_spy_bad_hdr - bad0 == 0, "audio: spy header corruption (%ld)", (long)(g_spy_bad_hdr - bad0));
-    (void)uns0;
+    /* Every allocation in audio.cpp (including include/com.h tt_co_wcsdup strings) must be spied & balanced with 0 unspied frees. */
+    CHECK(g_spy_allocs - a0 >= 5, "audio: expected >=5 spied allocs, got %ld", (long)(g_spy_allocs - a0));
+    check_spy_balanced("audio", a0, f0, bad0, uns0);
 }
 
 /* ================================================================ 4. winrt */
@@ -804,9 +852,32 @@ static void test_p1234_satellites_spy(void)
             arr[0].pszData = (char *)ma->lpVtbl->Alloc(ma, 8);
             CHECK(ma->lpVtbl->FreeParamInfoArray(ma, 1, arr, 1) == S_OK, "IMimeAllocator::FreeParamInfoArray");
         }
-        /* GetSize / DidAlloc delegated through CoGetMalloc */
-        CHECK(ma->lpVtbl->GetSize(ma, NULL) == (SIZE_T)-1, "IMimeAllocator::GetSize(NULL) == -1");
-        CHECK(ma->lpVtbl->DidAlloc(ma, NULL) == -1, "IMimeAllocator::DidAlloc(NULL) == -1");
+        /* GetSize / DidAlloc / HeapMinimize delegated through IMallocSpy */
+        {
+            LONG pgs0 = g_spy_pre_getsize, pogs0 = g_spy_post_getsize;
+            LONG pda0 = g_spy_pre_didalloc, poda0 = g_spy_post_didalloc;
+            LONG phm0 = g_spy_pre_heapmin, pohm0 = g_spy_post_heapmin;
+            CHECK(ma->lpVtbl->GetSize(ma, NULL) == (SIZE_T)-1, "IMimeAllocator::GetSize(NULL) == -1");
+            CHECK(ma->lpVtbl->DidAlloc(ma, NULL) == -1, "IMimeAllocator::DidAlloc(NULL) == -1");
+            CHECK(g_spy_pre_getsize == pgs0 && g_spy_pre_didalloc == pda0,
+                  "IMimeAllocator::GetSize/DidAlloc(NULL) skips IMallocSpy");
+            void *mp = ma->lpVtbl->Alloc(ma, 64);
+            CHECK(mp != NULL, "IMimeAllocator::Alloc(64)");
+            if (mp) {
+                SIZE_T msz = ma->lpVtbl->GetSize(ma, mp);
+                CHECK(msz >= 64 && msz != (SIZE_T)-1, "IMimeAllocator::GetSize(64) >= 64 (got %lu)", (unsigned long)msz);
+                CHECK(ma->lpVtbl->DidAlloc(ma, mp) == 1, "IMimeAllocator::DidAlloc(64) == 1");
+                ma->lpVtbl->HeapMinimize(ma);
+                ma->lpVtbl->Free(ma, mp);
+                CHECK(g_spy_pre_getsize == pgs0 + 1 && g_spy_post_getsize == pogs0 + 1,
+                      "IMimeAllocator::GetSize invoked Pre/PostGetSize");
+                CHECK(g_spy_pre_didalloc == pda0 + 1 && g_spy_post_didalloc == poda0 + 1,
+                      "IMimeAllocator::DidAlloc invoked Pre/PostDidAlloc");
+                CHECK(g_spy_pre_heapmin == phm0 + 1 && g_spy_post_heapmin == pohm0 + 1,
+                      "IMimeAllocator::HeapMinimize invoked Pre/PostHeapMinimize");
+                CHECK(g_spy_didalloc_ptr_mismatch == 0, "IMimeAllocator::PostDidAlloc pRequest matched");
+            }
+        }
         /* PropVariantClear delegates to tt_PropVariantClear (VT_LPWSTR + VT_UNKNOWN refcount drop) */
         CHECK(ma->lpVtbl->PropVariantClear(ma, NULL) == S_OK, "IMimeAllocator::PropVariantClear(NULL)");
         {
@@ -1014,10 +1085,67 @@ static void test_p1234_satellites_spy(void)
     check_spy_balanced("p1234_satellites", a0, f0, bad0, uns0);
 }
 
+/* ================================================================ 6. CoGetMalloc + CoCreateGuid */
+static void test_task_malloc_and_guid(void)
+{
+    LONG a0 = g_spy_allocs, f0 = g_spy_frees, bad0 = g_spy_bad_hdr, uns0 = g_spy_unspied_free;
+    LONG pgs0 = g_spy_pre_getsize, pogs0 = g_spy_post_getsize;
+    LONG pda0 = g_spy_pre_didalloc, poda0 = g_spy_post_didalloc;
+    LONG phm0 = g_spy_pre_heapmin, pohm0 = g_spy_post_heapmin;
+
+    IMalloc *m = NULL;
+    HRESULT hr = CoGetMalloc(MEMCTX_TASK, &m);
+    CHECK(hr == S_OK && m != NULL, "CoGetMalloc(MEMCTX_TASK) hr=%#lx", (unsigned long)hr);
+    if (m) {
+        CHECK(IMalloc_GetSize(m, NULL) == (SIZE_T)-1, "IMalloc::GetSize(NULL) == -1");
+        CHECK(IMalloc_DidAlloc(m, NULL) == -1, "IMalloc::DidAlloc(NULL) == -1");
+        CHECK(g_spy_pre_getsize == pgs0 && g_spy_pre_didalloc == pda0,
+              "IMalloc::GetSize/DidAlloc(NULL) skips IMallocSpy");
+
+        void *p = IMalloc_Alloc(m, 64);
+        CHECK(p != NULL, "IMalloc::Alloc(64)");
+        if (p) {
+            SIZE_T sz = IMalloc_GetSize(m, p);
+            CHECK(sz >= 64 && sz != (SIZE_T)-1, "IMalloc::GetSize(64) >= 64 (got %lu)", (unsigned long)sz);
+            CHECK(IMalloc_DidAlloc(m, p) == 1, "IMalloc::DidAlloc(64) == 1");
+            int stack_dummy = 0;
+            CHECK(IMalloc_DidAlloc(m, &stack_dummy) == 0, "IMalloc::DidAlloc(stack) == 0");
+            IMalloc_HeapMinimize(m);
+            IMalloc_Free(m, p);
+            CHECK(g_spy_pre_getsize == pgs0 + 1 && g_spy_post_getsize == pogs0 + 1,
+                  "IMalloc::GetSize invoked Pre/PostGetSize");
+            CHECK(g_spy_pre_didalloc == pda0 + 2 && g_spy_post_didalloc == poda0 + 2,
+                  "IMalloc::DidAlloc invoked Pre/PostDidAlloc");
+            CHECK(g_spy_pre_heapmin == phm0 + 1 && g_spy_post_heapmin == pohm0 + 1,
+                  "IMalloc::HeapMinimize invoked Pre/PostHeapMinimize");
+            CHECK(g_spy_didalloc_ptr_mismatch == 0, "IMalloc::PostDidAlloc pRequest matched");
+        }
+        IMalloc_Release(m);
+    }
+    check_spy_balanced("task_malloc", a0, f0, bad0, uns0);
+
+    /* CoCreateGuid: NULL guard + non-zero RFC 4122 v4 GUIDs */
+    CHECK(CoCreateGuid(NULL) == E_INVALIDARG, "CoCreateGuid(NULL) == E_INVALIDARG");
+    GUID zero, g1, g2;
+    memset(&zero, 0, sizeof(zero));
+    memset(&g1, 0, sizeof(g1));
+    memset(&g2, 0, sizeof(g2));
+    CHECK(CoCreateGuid(&g1) == S_OK, "CoCreateGuid(&g1)");
+    CHECK(CoCreateGuid(&g2) == S_OK, "CoCreateGuid(&g2)");
+    CHECK(memcmp(&g1, &zero, sizeof(GUID)) != 0, "CoCreateGuid g1 non-zero");
+    CHECK(memcmp(&g2, &zero, sizeof(GUID)) != 0, "CoCreateGuid g2 non-zero");
+    CHECK((g1.Data3 & 0xF000u) == 0x4000u && (g1.Data4[0] & 0xC0u) == 0x80u,
+          "CoCreateGuid g1 RFC 4122 v4 (Data3=%04x Data4[0]=%02x)", g1.Data3, g1.Data4[0]);
+    CHECK((g2.Data3 & 0xF000u) == 0x4000u && (g2.Data4[0] & 0xC0u) == 0x80u,
+          "CoCreateGuid g2 RFC 4122 v4 (Data3=%04x Data4[0]=%02x)", g2.Data3, g2.Data4[0]);
+    CHECK(memcmp(&g1, &g2, sizeof(GUID)) != 0, "CoCreateGuid produces distinct GUIDs");
+}
+
 int main(void)
 {
     g_tls_req = TlsAlloc();
-    CHECK(g_tls_req != TLS_OUT_OF_INDEXES, "TlsAlloc");
+    g_tls_didalloc_req = TlsAlloc();
+    CHECK(g_tls_req != TLS_OUT_OF_INDEXES && g_tls_didalloc_req != TLS_OUT_OF_INDEXES, "TlsAlloc");
     CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK, "CoInitializeEx");
 
     ShiftMallocSpy spy = { { &g_spy_vtbl }, 1 };
@@ -1029,6 +1157,7 @@ int main(void)
     test_audio_spy();
     test_winrt_spy();
     test_p1234_satellites_spy();
+    test_task_malloc_and_guid();
 
     hr = CoRevokeMallocSpy();
     CHECK(hr == S_OK, "CoRevokeMallocSpy hr=%#lx (allocs=%ld frees=%ld bad=%ld unspied=%ld)",
@@ -1036,6 +1165,7 @@ int main(void)
 
     CoUninitialize();
     TlsFree(g_tls_req);
+    TlsFree(g_tls_didalloc_req);
 
     if (g_fail) {
         fprintf(stderr, "TEST_HUNT5_MEDIA_SPY FAILED (%ld failures)\n", (long)g_fail);

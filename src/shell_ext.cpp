@@ -1838,9 +1838,9 @@ struct TaskMalloc final : IMalloc_ {
     void *WINAPI Alloc(SIZE_T n) override { return tt_CoTaskMemAlloc(n); }
     void *WINAPI Realloc(void *p, SIZE_T n) override { return tt_CoTaskMemRealloc(p, n); }
     void WINAPI Free(void *p) override { tt_CoTaskMemFree(p); }
-    SIZE_T WINAPI GetSize(void *p) override { return p ? tt_heap_size(p) : (SIZE_T)-1; }
-    int WINAPI DidAlloc(void *p) override { return p ? (tt_heap_size(p) != (SIZE_T)-1 ? 1 : 0) : -1; }
-    void WINAPI HeapMinimize() override {}
+    SIZE_T WINAPI GetSize(void *p) override { return tt_CoTaskMemGetSize(p); }
+    int WINAPI DidAlloc(void *p) override { return tt_CoTaskMemDidAlloc(p); }
+    void WINAPI HeapMinimize() override { tt_CoTaskMemHeapMinimize(); }
 };
 TaskMalloc task_malloc;
 }
