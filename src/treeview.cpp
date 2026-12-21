@@ -407,19 +407,21 @@ void update_scroll(treeview *t)
     BOOL vis = IsWindowVisible_(t->hwnd);
     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, n ? n - 1 : 0, (UINT)(pp > 0 ? pp : 1), t->top, 0 };
     SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, vis);
-    int maxw = 0, lim = n < 4096 ? n : 4096;
+    if (t->dead) { t->in_scroll = false; return; }
+    const std::vector<node *> &v2 = visible_cached(t);
+    int maxw = 0, lim = (int)v2.size() < 4096 ? (int)v2.size() : 4096;
     bool rl = root_lines(t);
     int extra_x = state_w(t) + image_w(t);
     bool need_dc = false;
-    for (int r = 0; r < lim; r++) if (v[(size_t)r]->cb || v[(size_t)r]->cached_w < 0) { need_dc = true; break; }
+    for (int r = 0; r < lim; r++) if (v2[(size_t)r]->cb || v2[(size_t)r]->cached_w < 0) { need_dc = true; break; }
     if (!need_dc) {
         for (int r = 0; r < lim; r++) {
-            node *nd = v[(size_t)r];
+            node *nd = v2[(size_t)r];
             int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + nd->cached_w;
             if (right > maxw) maxw = right;
         }
     } else {
-        std::vector<node *> snap(v.begin(), v.begin() + lim);
+        std::vector<node *> snap(v2.begin(), v2.begin() + lim);
         window_dc d(t->hwnd, false);
         HANDLE base = t->font ? t->font : default_font();
         HANDLE bold = nullptr, orig = nullptr;

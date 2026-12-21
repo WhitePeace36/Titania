@@ -180,6 +180,49 @@ static void test_copyfileex_aba(void)
     DeleteFileW(dst);
 }
 
+/* 2b. CopyFileW with non-TT_OBJ_FILE console devices (CONOUT$/CONIN$) must not leak handles */
+static void test_copyfile_console_device_no_leak(void)
+{
+    WCHAR tmp_dir[MAX_PATH] = { 0 }, src[MAX_PATH] = { 0 }, dst[MAX_PATH] = { 0 };
+    DWORD n = GetTempPathW(MAX_PATH, tmp_dir);
+    if (!n || n >= MAX_PATH - 40) return;
+    DWORD pid = GetCurrentProcessId();
+    wsprintfW(src, L"%stt_waven_con_src_%lu.bin", tmp_dir, (unsigned long)pid);
+    wsprintfW(dst, L"%stt_waven_con_dst_%lu.bin", tmp_dir, (unsigned long)pid);
+
+    HANDLE hf = CreateFileW(src, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create console-copy src");
+    DWORD w = 0;
+    WriteFile(hf, "hello", 5, &w, NULL);
+    CloseHandle(hf);
+
+    /* Ensure CONOUT$ opens a TT_OBJ_CUSTOM console screen buffer on both tty and headless runners */
+    HANDLE csb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                           NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    CHECK(csb != INVALID_HANDLE_VALUE, "CreateConsoleScreenBuffer");
+    if (csb != INVALID_HANDLE_VALUE) SetConsoleActiveScreenBuffer(csb);
+
+    /* Warm up once so any lazy init handles are already allocated */
+    CopyFileW(L"CONOUT$", dst, FALSE);
+    CopyFileW(src, L"CONOUT$", FALSE);
+
+    DWORD h_before = 0, h_after = 0;
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &h_before), "GetProcessHandleCount before");
+    int fail_src = 0, fail_dst = 0;
+    for (int i = 0; i < 32; i++) {
+        if (!CopyFileW(L"CONOUT$", dst, FALSE) && GetLastError() == ERROR_ACCESS_DENIED) fail_src++;
+        if (!CopyFileW(src, L"CONOUT$", FALSE) && GetLastError() == ERROR_ACCESS_DENIED) fail_dst++;
+    }
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &h_after), "GetProcessHandleCount after");
+    CHECK(fail_src == 32 && fail_dst == 32, "CONOUT$ CopyFileW src/dst failed with ERROR_ACCESS_DENIED (%d, %d)", fail_src, fail_dst);
+    CHECK(h_after == h_before, "no handle leak on CONOUT$ CopyFileW (before=%lu after=%lu)",
+          (unsigned long)h_before, (unsigned long)h_after);
+
+    if (csb != INVALID_HANDLE_VALUE) CloseHandle(csb);
+    DeleteFileW(src);
+    DeleteFileW(dst);
+}
+
 /* ------------------------------------------------------------------ 3. TreeView visibility cache */
 
 static void test_treeview_large_cache(void)
@@ -291,6 +334,85 @@ static void test_treeview_large_cache(void)
           "after delete parents[0], parents[1] is at top=0 (got %ld)", r1.top);
 
     DestroyWindow(tv);
+}
+
+/* 3b. TreeView reentrant mutation/destruction inside SetScrollInfo_ (WM_NCCALCSIZE) */
+typedef struct {
+    WNDPROC orig_proc;
+    HTREEITEM items[64];
+    int n_items;
+    int armed;
+    int fired;
+    int destroy_mode;
+} TvScrollReentry;
+
+static LRESULT CALLBACK tv_scroll_reentry_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    TvScrollReentry *st = (TvScrollReentry *)(LONG_PTR)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    WNDPROC orig = st ? st->orig_proc : DefWindowProcW;
+    if (st && st->armed && (msg == WM_NCCALCSIZE || msg == WM_NCPAINT)) {
+        st->armed = 0;
+        st->fired = 1;
+        if (st->destroy_mode) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        /* Delete 50 items mid-SetScrollInfo_ so previous vis_cache & lim become stale */
+        for (int i = 10; i < st->n_items; i++) {
+            SendMessageW(hwnd, TVM_DELETEITEM, 0, (LPARAM)st->items[i]);
+            st->items[i] = NULL;
+        }
+    }
+    return CallWindowProcW(orig, hwnd, msg, wp, lp);
+}
+
+static void test_treeview_scroll_reentrancy(void)
+{
+    for (int mode = 0; mode < 2; mode++) {
+        HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_POPUP | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT,
+                                  0, 0, 200, 120, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(tv != NULL, "create reentrant treeview mode=%d", mode);
+        if (!tv) continue;
+
+        TvScrollReentry st;
+        memset(&st, 0, sizeof(st));
+        st.destroy_mode = mode;
+        SetWindowLongPtrW(tv, GWLP_USERDATA, (LONG_PTR)&st);
+        st.orig_proc = (WNDPROC)(LONG_PTR)SetWindowLongPtrW(tv, GWLP_WNDPROC, (LONG_PTR)tv_scroll_reentry_proc);
+
+        /* Insert 1 parent with 60 children (collapsed -> fits without scrollbar) */
+        TVINSERTSTRUCTW tvis;
+        memset(&tvis, 0, sizeof(tvis));
+        tvis.hParent = TVI_ROOT;
+        tvis.hInsertAfter = TVI_LAST;
+        tvis.item.mask = TVIF_TEXT;
+        tvis.item.pszText = (LPWSTR)L"Root";
+        HTREEITEM root = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&tvis);
+        for (int i = 0; i < 60; i++) {
+            WCHAR buf[32];
+            wsprintfW(buf, L"Child_%02d", i);
+            tvis.hParent = root;
+            tvis.item.pszText = buf;
+            st.items[st.n_items++] = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&tvis);
+        }
+
+        /* Arm subclass hook and expand root -> SetScrollInfo_ adds WS_VSCROLL -> synchronous WM_NCCALCSIZE */
+        st.armed = 1;
+        SendMessageW(tv, TVM_EXPAND, TVE_EXPAND, (LPARAM)root);
+        CHECK(st.fired == 1, "SetScrollInfo_ reentrancy hook fired (mode=%d)", mode);
+
+        if (mode == 0) {
+            CHECK((int)SendMessageW(tv, TVM_GETCOUNT, 0, 0) == 11, "11 items remain after reentrant delete (got %d)",
+                  (int)SendMessageW(tv, TVM_GETCOUNT, 0, 0));
+            RECT rc;
+            *(HTREEITEM *)&rc = st.items[9];
+            CHECK(SendMessageW(tv, TVM_GETITEMRECT, FALSE, (LPARAM)&rc) == TRUE, "remaining item rect valid after reentrant delete");
+            SetWindowLongPtrW(tv, GWLP_WNDPROC, (LONG_PTR)st.orig_proc);
+            DestroyWindow(tv);
+        } else {
+            CHECK(!IsWindow(tv), "treeview destroyed cleanly mid-SetScrollInfo_");
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ 4. ORPC cross-apt + STA teardown + TerminateThread */
@@ -623,7 +745,9 @@ int main(void)
 {
     test_peb_std_handles();
     test_copyfileex_aba();
+    test_copyfile_console_device_no_leak();
     test_treeview_large_cache();
+    test_treeview_scroll_reentrancy();
     test_orpc_cross_apt_and_teardown();
     test_ole32_forged_filllockbytes();
 

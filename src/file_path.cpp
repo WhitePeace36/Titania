@@ -797,9 +797,9 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
-    tt::Ref s = tt::handle(h1, TT_OBJ_FILE);
+    tt::Ref s = tt::handle(h1);
     struct stat ss;
-    if (!s || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { if (s) tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!s || s->type != TT_OBJ_FILE || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { if (s) tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     char *ub = nullptr;
     if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(eb); return FALSE; }
     struct stat ds;
@@ -813,8 +813,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
         h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
     }
     if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close_if(h1, s.get()); tt_set_last_error(e); return FALSE; }
-    tt::Ref d = tt::handle(h2, TT_OBJ_FILE);
-    if (!d || d->u.file.fd < 0) {
+    tt::Ref d = tt::handle(h2);
+    if (!d || d->type != TT_OBJ_FILE || d->u.file.fd < 0) {
         if (d) tt_handle_close_if(h2, d.get());
         tt_handle_close_if(h1, s.get());
         tt_set_last_error(d ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE);
