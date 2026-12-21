@@ -602,16 +602,17 @@ void tt_vk_window_destroyed(HWND hwnd)
 }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { if (wls_out) *wls_out = surfaces[i].wls; if (ww_out) *ww_out = surfaces[i].ww; if (child_out) *child_out = surfaces[i].child; surfaces[i] = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); break; } pthread_mutex_unlock(&vk_lock); }
-/* a headless surface of this process whose HWND is not (or no longer) a window: Windows drivers create one
- * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
+/* a local surface (Wayland or headless) whose HWND is not (or no longer) a live window, or whose
+ * kept wl_surface was orphaned by DestroyWindow: Windows drivers create a surface for a NULL or
+ * dead HWND, then report it lost to capability queries and refuse swapchains on it */
 static bool surface_is_windowless(VkSurfaceKHR s)
 {
     if (!s) return false;
-    bool local = false; HWND h = NULL;
+    bool local = false; HWND h = NULL; void *wls = NULL;
     pthread_mutex_lock(&vk_lock);
-    for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { local = !surfaces[i].remote; h = surfaces[i].hwnd; break; }
+    for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { local = !surfaces[i].remote; h = surfaces[i].hwnd; wls = surfaces[i].wls; break; }
     pthread_mutex_unlock(&vk_lock);
-    return local && !tt_window_get(h);
+    return local && (!tt_window_get(h) || (wls && __builtin_expect(tt_wl_vulkan_any_dead(), 0) && tt_wl_vulkan_surface_dead(wls)));
 }
 
 static void *host_gipa_live(VkInstance inst, const char *name)
@@ -3854,9 +3855,11 @@ static __attribute__((noinline, cold)) void wsi_mark_presented_slow(const VkSwap
     memcpy(local_scs, scs, (size_t)n * sizeof(VkSwapchainKHR));
     {
         tt::ScopedLock l(wsi_lock);
-        for (uint32_t i = 0; i < n; i++)
+        for (uint32_t i = 0; i < n; i++) {
+            if (!local_scs[i] || local_scs[i] == WSI_PENDING) continue;
             for (auto &c : wsi_chains)
                 if (c.sc == local_scs[i]) { c.presented = true; break; }
+        }
     }
     if (n == 1 && local_scs[0] == wsi_ext_cache.sc) wsi_ext_cache.presented = true;
 }
@@ -3979,7 +3982,6 @@ static __attribute__((noinline, cold)) bool wsi_window_gone_slow(const VkSwapcha
                             any_dead_allowed = true;
                             break;
                         }
-                        if (!for_acquire) c.presented = true;
                         return true;
                     }
                     if (n == 1) matched_dev = c.dev;
@@ -4000,6 +4002,7 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
     VkPresentInfoKHR pi_copy = {};
     if (!pi || !tt_probe_read_val(pi, &pi_copy, &pst) || pi_copy.swapchainCount > 64u || pi_copy.waitSemaphoreCount > 65536u)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    wsi_mark_presented_slow(pi_copy.pSwapchains, pi_copy.swapchainCount);
     VkSwapchainPresentFenceInfoKHR pf_copy = {};
     bool have_pf = false;
     int depth = 0;
@@ -4275,12 +4278,16 @@ static VkResult local_queue_present(VkQueue q, const VkPresentInfoKHR *pi, const
                 x = hdr.pNext;
             }
             *tail = &pti_copy;
+            wsi_mark_presented(pi_copy.pSwapchains, pi_copy.swapchainCount);
             { vk_nosuspend ns; res = real_fn(q, &pi_copy); }
             called = true;
         }
     }
-    if (!called) { vk_nosuspend ns; res = real_fn(q, pi); }
-    wsi_mark_presented(pi_copy.pSwapchains, pi_copy.swapchainCount);
+    if (!called) {
+        wsi_mark_presented(pi_copy.pSwapchains, pi_copy.swapchainCount);
+        vk_nosuspend ns;
+        res = real_fn(q, pi);
+    }
     if ((res == VK_SUCCESS || (pi_copy.pResults && (res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR || res == VK_ERROR_SURFACE_LOST_KHR))) &&
         pi_copy.swapchainCount && pi_copy.pSwapchains) {
         uint32_t cnt = pi_copy.swapchainCount <= 64u ? pi_copy.swapchainCount : 64u;
@@ -5224,6 +5231,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     VkPresentInfoKHR pi_copy = {};
     if (!pi || !tt_probe_read_val(pi, &pi_copy, &pst) || pi_copy.swapchainCount > 64u || pi_copy.waitSemaphoreCount > 65536u)
         return VK_ERROR_OUT_OF_HOST_MEMORY;
+    wsi_mark_presented_slow(pi_copy.pSwapchains, pi_copy.swapchainCount);
     size_t sc_bytes = 0, idx_bytes = 0, res_bytes = 0;
     if (pi_copy.swapchainCount) {
         if (!pi_copy.pSwapchains || !tt::checked_mul((size_t)pi_copy.swapchainCount, sizeof(VkSwapchainKHR), &sc_bytes) ||

@@ -60,6 +60,7 @@ struct vk_ctx {
     PFN_vkAcquireNextImageKHR AcquireNextImageKHR;
     PFN_vkAcquireNextImage2KHR AcquireNextImage2KHR;
     PFN_vkQueuePresentKHR QueuePresentKHR;
+    PFN_vkGetSwapchainStatusKHR GetSwapchainStatusKHR;
     PFN_vkResetCommandBuffer ResetCommandBuffer;
     PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer;
@@ -249,6 +250,7 @@ int main(int argc, char **argv)
 #define GD(name) v.name = (PFN_vk##name)gdpa(v.dev, "vk" #name)
     GD(CreateSwapchainKHR); GD(DestroySwapchainKHR); GD(GetSwapchainImagesKHR);
     GD(AcquireNextImageKHR); GD(AcquireNextImage2KHR); GD(QueuePresentKHR);
+    GD(GetSwapchainStatusKHR);
     GD(ResetCommandBuffer); GD(BeginCommandBuffer); GD(EndCommandBuffer);
     GD(CmdPipelineBarrier); GD(QueueSubmit); GD(WaitForFences); GD(ResetFences);
     GD(DeviceWaitIdle); GD(DestroyDevice); GD(DestroyFence); GD(DestroyCommandPool);
@@ -362,6 +364,42 @@ int main(int argc, char **argv)
             CHECK(r2 == VK_ERROR_SURFACE_LOST_KHR, "dead_double_acquire 2nd on Wayland: %d", r2);
         } else if (r2 >= 0) {
             v.WaitForFences(v.dev, 1, &v.fence, VK_TRUE, 5000000000ull);
+            v.ResetFences(v.dev, 1, &v.fence);
+        }
+        v.DeviceWaitIdle(v.dev);
+        v.DestroySwapchainKHR(v.dev, sc, NULL);
+        v.DestroySurfaceKHR(v.inst, s, NULL);
+    }
+
+    /* Test 2c: Read-only vkGetSwapchainStatusKHR after DestroyWindow BEFORE first acquire must NOT
+     * poison c.presented (the subsequent first vkAcquireNextImageKHR must still succeed & signal fence). */
+    if (v.GetSwapchainStatusKHR) {
+        HWND hwnd = make_window(L"dead_status_then_acquire", 180, 180);
+        VkSurfaceKHR s = make_surface(&v, hwnd);
+        VkSurfaceCapabilitiesKHR caps;
+        CHECK(v.Caps(v.pd, s, &caps) == VK_SUCCESS, "Caps(dead_status_then_acquire)");
+        VkSwapchainKHR sc = VK_NULL_HANDLE;
+        CHECK(make_swapchain_ext(&v, s, caps.currentExtent, caps.minImageCount, &sc) == VK_SUCCESS,
+              "CreateSwapchain(dead_status_then_acquire)");
+        CHECK(DestroyWindow(hwnd), "DestroyWindow(dead_status_then_acquire)");
+        for (int i = 0; i < 4; i++) { pump(); Sleep(5); }
+
+        VkResult sr = v.GetSwapchainStatusKHR(v.dev, sc);
+        if (on_wayland) {
+            CHECK(sr == VK_ERROR_SURFACE_LOST_KHR, "GetSwapchainStatusKHR after DestroyWindow on Wayland: %d", sr);
+        } else {
+            CHECK(sr == VK_SUCCESS || sr == VK_SUBOPTIMAL_KHR || sr == VK_ERROR_SURFACE_LOST_KHR,
+                  "GetSwapchainStatusKHR after DestroyWindow headless: %d", sr);
+        }
+
+        uint32_t idx = 0xdeadbeefu;
+        v.ResetFences(v.dev, 1, &v.fence);
+        VkResult ar = v.AcquireNextImageKHR(v.dev, sc, 2000000000ull, VK_NULL_HANDLE, v.fence, &idx);
+        CHECK(ar == VK_SUCCESS && idx != 0xdeadbeefu,
+              "1st Acquire after GetSwapchainStatusKHR on dead unpresented swapchain: r=%d idx=%u", ar, idx);
+        if (ar >= 0) {
+            CHECK(v.WaitForFences(v.dev, 1, &v.fence, VK_TRUE, 5000000000ull) == VK_SUCCESS,
+                  "WaitForFences after GetSwapchainStatusKHR + dead acquire");
             v.ResetFences(v.dev, 1, &v.fence);
         }
         v.DeviceWaitIdle(v.dev);
