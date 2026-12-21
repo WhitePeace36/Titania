@@ -33,6 +33,7 @@
  *                              Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation)
  */
 #include "titania.h"
+#include "user.h"
 #include "util/guest_probe.h"
 #include "com.h"
 #include "com_server.h"
@@ -7837,6 +7838,17 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         return false;
     }
 
+    static LRESULT call_orig(void *orig, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, bool orig_u)
+    {
+        using wproc_t = LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM);
+        if (((uintptr_t)orig & ~(uintptr_t)0xFFFFu) == 0xFFFF0000u) {
+            bool use_w = orig_u || msg == 0x0102 /* WM_CHAR: runtime_takes_unicode delivers UTF-16 */;
+            auto cwp = (LRESULT (WINAPI *)(void *, HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", use_w ? "CallWindowProcW" : "CallWindowProcA");
+            if (cwp) return cwp(orig, hwnd, msg, wp, lp);
+        }
+        return ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+    }
+
     static void set_orig_text(void *orig, HWND hwnd, const std::u16string &txt, size_t sel_start_u16, size_t sel_end_u16, bool orig_unicode)
     {
         if (orig_unicode) {
@@ -7850,20 +7862,8 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         if (!cwp) return;
         char *a = tt_w2acp((const WCHAR *)txt.c_str(), -1);
         if (!a) return;
-        size_t alen = strlen(a);
-        size_t s0 = alen, s1 = alen;
-        if (sel_start_u16 < txt.size()) {
-            char *p0 = tt_w2acp((const WCHAR *)txt.c_str(), (int)sel_start_u16);
-            s0 = p0 ? strlen(p0) : sel_start_u16;
-            free(p0);
-        }
-        if (sel_end_u16 < txt.size()) {
-            char *p1 = tt_w2acp((const WCHAR *)txt.c_str(), (int)sel_end_u16);
-            s1 = p1 ? strlen(p1) : sel_end_u16;
-            free(p1);
-        }
         cwp(orig, hwnd, 0x000C /* WM_SETTEXT */, 0, (LPARAM)a);
-        cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)s0, (LPARAM)s1);
+        cwp(orig, hwnd, 0x00B1 /* EM_SETSEL */, (WPARAM)sel_start_u16, (LPARAM)sel_end_u16);
         free(a);
     }
 
@@ -7918,14 +7918,7 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
 
         DWORD sel_start = 0, sel_end = 0;
         cwp(orig, hwnd, 0x00B0 /* EM_GETSEL */, (WPARAM)&sel_start, (LPARAM)&sel_end);
-        size_t text_end = text.size();
-        if (!orig_u) {
-            if (char *ta = tt_w2acp((const WCHAR *)text.c_str(), -1)) {
-                text_end = strlen(ta);
-                free(ta);
-            }
-        }
-        bool at_end = (sel_start == sel_end && sel_end == text_end);
+        bool at_end = (sel_start == sel_end && sel_end == text.size());
 
         if (!found.empty() && (opts & 0x2u /* ACO_AUTOAPPEND */) && at_end) {
             std::u16string comp = found[0].tail;
@@ -7981,12 +7974,12 @@ public:
 
         if (msg == 0x0082 /* WM_NCDESTROY */) {
             self->detach_subclass();
-            LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
             self->Release();
             return r;
         }
         if (msg == 0x000C /* WM_SETTEXT */) {
-            LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
             pthread_mutex_lock(&self->mu_);
             self->dd_visible_ = false;
             self->dd_sel_ = -1;
@@ -8022,15 +8015,15 @@ public:
                 return 0;
             }
             self->Release();
-            return ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            return call_orig(orig, hwnd, msg, wp, lp, orig_u);
         }
         if (msg == 0x0102 /* WM_CHAR */) {
-            LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+            LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
             self->handle_char(hwnd, wp, orig, orig_u);
             self->Release();
             return r;
         }
-        LRESULT r = ::tt_call_proc_raw((wproc_t)orig, hwnd, msg, wp, lp);
+        LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
         self->Release();
         return r;
     }
@@ -8093,7 +8086,11 @@ public:
         if (old) old->Release();
 
         auto iwu = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindowUnicode");
-        bool is_u = iwu ? (iwu(hwndEdit) != 0) : true;
+        tt_window *tw = tt_window_get(hwndEdit);
+        /* ac_edit_wndproc is a runtime proc (TT_IMAGE_PROCS), so for dual system classes like Edit
+         * user32 delivers messages in w->unicode; match that kind when subclassing so cross-kind
+         * guest subclasses receive a WNDPROC handle and translate cleanly. */
+        bool is_u = (tw && tw->cls && tw->cls->dual) ? tw->unicode : (iwu ? (iwu(hwndEdit) != 0) : true);
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", is_u ? "SetWindowLongPtrW" : "SetWindowLongPtrA");
         pthread_mutex_lock(&g_ac_map_mu);
         auto it = g_ac_map.find(hwndEdit);

@@ -117,6 +117,14 @@ static LRESULT CALLBACK hijack_w_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return CallWindowProcW(g_prev_hijack, hwnd, msg, wp, lp);
 }
 
+static WNDPROC g_prev_ansi_sub = NULL;
+static int g_ansi_sub_settext_hits = 0;
+static LRESULT CALLBACK ansi_pass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_SETTEXT && lp) g_ansi_sub_settext_hits++;
+    return CallWindowProcA(g_prev_ansi_sub, hwnd, msg, wp, lp);
+}
+
 static void pump_msgs(void)
 {
     MSG m;
@@ -135,6 +143,8 @@ static void test_autocomplete(void)
         L"https://www.ac",
         L"hfoo",
         L"https://hta",
+        L"\x00E9lan",
+        L"\xD83D\xDE00" L"auto",
     };
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = DefWindowProcA;
@@ -191,11 +201,24 @@ static void test_autocomplete(void)
     SendMessageW(edit_a, WM_GETTEXT, 64, (LPARAM)buf);
     CHECK(wcscmp(buf, L"auto complete") == 0, "ANSI+SetWindowLongPtrW expected L\"auto complete\" got L\"%ls\"", buf);
 
+    /* Non-ASCII ANSI Edit auto-append + UTF-16 selection range */
+    SendMessageW(edit_a, EM_SETSEL, 0, -1);
+    SendMessageW(edit_a, WM_CHAR, '\b', 1);
+    pump_msgs();
+    SendMessageW(edit_a, WM_CHAR, 0x00E9, 1);
+    pump_msgs();
+    SendMessageW(edit_a, WM_GETTEXT, 64, (LPARAM)buf);
+    DWORD s0 = 0, s1 = 0;
+    SendMessageW(edit_a, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+    CHECK(wcscmp(buf, L"\x00E9lan") == 0 && s0 == 1 && s1 == 4,
+          "ANSI non-ASCII expected U+00E9+'lan' sel(1,4) got [%04x %04x %04x %04x] sel(%lu,%lu)",
+          (unsigned)buf[0], (unsigned)buf[1], (unsigned)buf[2], (unsigned)buf[3], s0, s1);
+
     IAutoCompleteDropDown_Release(dd);
     IAutoComplete2_Release(ac);
     DestroyWindow(edit_a);
 
-    /* Unicode Edit control */
+    /* Unicode Edit control (including surrogate pair UTF-16 selection range) */
     HWND edit_w = CreateWindowW(L"Edit", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 10, 45, 220, 24, host, NULL, wc.hInstance, NULL);
     CHECK(edit_w != NULL && IsWindowUnicode(edit_w), "Unicode Edit created");
     ac = NULL; dd = NULL;
@@ -215,10 +238,58 @@ static void test_autocomplete(void)
     SendMessageW(edit_w, WM_GETTEXT, 64, (LPARAM)buf);
     CHECK(wcscmp(buf, L"auto complete") == 0, "Unicode VK_DOWN expected L\"auto complete\" got L\"%ls\"", buf);
 
+    SendMessageW(edit_w, WM_SETTEXT, 0, (LPARAM)L"\xD83D\xDE00");
+    SendMessageW(edit_w, EM_SETSEL, 2, 2);
+    SendMessageW(edit_w, WM_CHAR, 'a', 1);
+    pump_msgs();
+    SendMessageW(edit_w, WM_GETTEXT, 64, (LPARAM)buf);
+    s0 = s1 = 0;
+    SendMessageW(edit_w, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+    CHECK(wcscmp(buf, L"\xD83D\xDE00" L"auto") == 0 && s0 == 3 && s1 == 6,
+          "Unicode surrogate pair expected sel(3,6) got sel(%lu,%lu)", s0, s1);
+
+    IAutoCompleteDropDown_Release(dd);
+    IAutoComplete2_Release(ac);
+    DestroyWindow(edit_w);
+
+    /* Unicode Edit subclassed via SetWindowLongPtrA before IAutoComplete::Init */
+    HWND edit_wa = CreateWindowExW(0, L"Edit", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 10, 75, 220, 24, host, NULL, wc.hInstance, NULL);
+    CHECK(edit_wa != NULL && IsWindowUnicode(edit_wa), "Unicode Edit for ANSI subclass");
+    g_ansi_sub_settext_hits = 0;
+    g_prev_ansi_sub = (WNDPROC)SetWindowLongPtrA(edit_wa, GWLP_WNDPROC, (LONG_PTR)ansi_pass_proc);
+    CHECK(g_prev_ansi_sub != NULL && !IsWindowUnicode(edit_wa), "SetWindowLongPtrA flipped IsWindowUnicode");
+    ac = NULL; dd = NULL;
+    CHECK(CoCreateInstance(&MY_CLSID_AutoComplete, NULL, CLSCTX_INPROC_SERVER, &MY_IID_IAutoComplete2, (void **)&ac) == S_OK, "CoCreate WA");
+    CHECK(IAutoComplete2_QueryInterface(ac, &MY_IID_IAutoCompleteDropDown, (void **)&dd) == S_OK, "QI WA");
+    CHECK(IAutoComplete2_SetOptions(ac, ACO_AUTOSUGGEST | ACO_AUTOAPPEND) == S_OK, "SetOptions WA");
+    CHECK(IAutoComplete2_Init(ac, edit_wa, en, NULL, NULL) == S_OK, "Init WA");
+
+    SendMessageW(edit_wa, WM_CHAR, 'a', 1);
+    SendMessageW(edit_wa, WM_CHAR, 'u', 1);
+    pump_msgs();
+    SendMessageW(edit_wa, WM_GETTEXT, 64, (LPARAM)buf);
+    s0 = s1 = 0;
+    SendMessageW(edit_wa, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+    CHECK(wcscmp(buf, L"auto complete") == 0 && s0 == 2 && s1 == 13 && g_ansi_sub_settext_hits >= 1,
+          "ANSI-subclassed Unicode Edit expected L\"auto complete\" sel(2,13) got [%04x %04x] sel(%lu,%lu) hits=%d",
+          (unsigned)buf[0], (unsigned)buf[1], s0, s1, g_ansi_sub_settext_hits);
+
+    SendMessageW(edit_wa, EM_SETSEL, 0, -1);
+    SendMessageW(edit_wa, WM_CHAR, '\b', 1);
+    pump_msgs();
+    SendMessageW(edit_wa, WM_CHAR, 0x00E9, 1);
+    pump_msgs();
+    SendMessageW(edit_wa, WM_GETTEXT, 64, (LPARAM)buf);
+    s0 = s1 = 0;
+    SendMessageW(edit_wa, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+    CHECK(wcscmp(buf, L"\x00E9lan") == 0 && s0 == 1 && s1 == 4,
+          "ANSI-subclassed Unicode Edit non-ASCII expected U+00E9+'lan' sel(1,4) got [%04x %04x %04x %04x] sel(%lu,%lu)",
+          (unsigned)buf[0], (unsigned)buf[1], (unsigned)buf[2], (unsigned)buf[3], s0, s1);
+
     IAutoCompleteDropDown_Release(dd);
     IAutoComplete2_Release(ac);
     IUnknown_Release(en);
-    DestroyWindow(edit_w);
+    DestroyWindow(edit_wa);
     DestroyWindow(host);
 }
 
@@ -260,6 +331,7 @@ static void test_known_folders_x64(void)
 /* ---- 3. SHBrowseForFolderA headless Make New Folder rename ---- */
 static int g_bff_step = 0;
 static HWND g_bff_focus_after_new = NULL;
+static BOOL g_bff_visible_at_init = TRUE;
 static void CALLBACK bff_timer_cb(HWND hwnd, UINT msg, UINT_PTR id, DWORD t)
 {
     (void)msg; (void)t;
@@ -285,6 +357,7 @@ static int CALLBACK bff_cb(HWND hwnd, UINT msg, LPARAM lp, LPARAM data)
 {
     (void)lp; (void)data;
     if (msg == BFFM_INITIALIZED) {
+        g_bff_visible_at_init = IsWindowVisible(hwnd);
         SetTimer(hwnd, 1, 30, bff_timer_cb);
         return 1;
     }
@@ -293,6 +366,20 @@ static int CALLBACK bff_cb(HWND hwnd, UINT msg, LPARAM lp, LPARAM data)
 
 static void test_brsfolder_rename(void)
 {
+    /* Activate another top-level window right before SHBrowseForFolderA so activating
+     * the headless popup during IDD_MAKENEWFOLDER triggers WM_ACTIVATE -> WM_SETFOCUS. */
+    WNDCLASSA bwc = { 0 };
+    bwc.lpfnWndProc = DefWindowProcA;
+    bwc.hInstance = GetModuleHandleA(NULL);
+    bwc.lpszClassName = "W1399BffOther";
+    RegisterClassA(&bwc);
+    HWND other = CreateWindowExA(0, "W1399BffOther", "other", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                 0, 0, 120, 80, NULL, NULL, bwc.hInstance, NULL);
+    if (other) {
+        SetActiveWindow(other);
+        SetFocus(other);
+    }
+
     char tmp[MAX_PATH], root[MAX_PATH], expect[MAX_PATH], got[MAX_PATH];
     DWORD n = GetTempPathA(MAX_PATH - 40, tmp);
     CHECK(n > 0, "GetTempPathA");
@@ -304,12 +391,13 @@ static void test_brsfolder_rename(void)
     IShellFolder *desk = NULL;
     LPITEMIDLIST root_pidl = NULL;
     CHECK(SHGetDesktopFolder(&desk) == S_OK && desk != NULL, "SHGetDesktopFolder");
-    if (!desk) return;
+    if (!desk) { if (other) DestroyWindow(other); return; }
     CHECK(IShellFolder_ParseDisplayName(desk, NULL, NULL, rootW, NULL, &root_pidl, NULL) == S_OK && root_pidl != NULL,
           "ParseDisplayName root");
 
     g_bff_step = 0;
     g_bff_focus_after_new = NULL;
+    g_bff_visible_at_init = TRUE;
     char disp[MAX_PATH] = { 0 };
     BROWSEINFOA bi = { 0 };
     bi.pszDisplayName = disp;
@@ -318,6 +406,7 @@ static void test_brsfolder_rename(void)
     bi.lpfn = bff_cb;
     bi.pidlRoot = root_pidl;
     LPITEMIDLIST pidl = SHBrowseForFolderA(&bi);
+    CHECK(!g_bff_visible_at_init, "headless SHBrowseForFolder dialog must not be WS_VISIBLE");
     CHECK(g_bff_focus_after_new != NULL, "IDD_MAKENEWFOLDER edit received focus");
     CHECK(pidl != NULL, "SHBrowseForFolderA returned pidl");
 
@@ -339,6 +428,7 @@ static void test_brsfolder_rename(void)
     RemoveDirectoryA(root);
     CoTaskMemFree(root_pidl);
     IShellFolder_Release(desk);
+    if (other) DestroyWindow(other);
 }
 
 /* ---- 4. msvcrt!__unDName datatype 0x2800 parity ---- */
