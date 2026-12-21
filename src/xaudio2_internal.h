@@ -7,6 +7,7 @@
 #include <deque>
 #include <math.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 /* src/xaudio2_codec.cpp: xWMA/XMA2 packets -> interleaved float (nullptr/-1 without FFmpeg) */
@@ -379,7 +380,6 @@ struct Voice {
      * no more callbacks or processing, freed at the end of the pass (Engine::doomed) */
     bool dead = false;
     uint32_t send_refcount = 0;        /* number of active sends targeting this voice */
-    size_t voice_idx = (size_t)-1;     /* slot index inside Engine::voices for O(1) lookup & swap-pop */
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
     Voice() { for (float &v : chvol) v = 1.0f; }
 };
@@ -402,18 +402,23 @@ inline void SendList::erase_at(size_t i)
 inline SendList::~SendList() { clear(); }
 struct VoiceList {
     std::vector<Voice *> v;
-    void push_back(Voice *x) { x->voice_idx = v.size(); v.push_back(x); }
+    std::unordered_map<const Voice *, size_t> idx;
+    void push_back(Voice *x) { idx[x] = v.size(); v.push_back(x); }
     void swap_pop(Voice *x)
     {
-        size_t idx = x->voice_idx;
-        if (idx >= v.size() || v[idx] != x) return;
+        auto it = idx.find(x);
+        if (it == idx.end()) return;
+        size_t pos = it->second;
+        idx.erase(it);
         Voice *last = v.back();
-        v[idx] = last;
-        last->voice_idx = idx;
         v.pop_back();
-        x->voice_idx = (size_t)-1;
+        if (pos < v.size()) {
+            v[pos] = last;
+            idx[last] = pos;
+        }
     }
-    bool contains(const Voice *x) const { return x && x->voice_idx < v.size() && v[x->voice_idx] == x; }
+    void clear() { v.clear(); idx.clear(); }
+    bool contains(const Voice *x) const { return idx.find(x) != idx.end(); }
     bool empty() const { return v.empty(); }
     size_t size() const { return v.size(); }
     Voice *back() const { return v.back(); }

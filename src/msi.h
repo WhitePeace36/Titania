@@ -182,12 +182,14 @@ ustr stream_encode(const ustr &name, bool table);
 
 struct Column { ustr name; int type = 0; };
 struct Row { std::vector<Field> v; bool temporary = false; };
+struct Database;
 struct Table {
     ustr name;
     std::vector<Column> cols;
     std::vector<std::shared_ptr<Row>> rows;
     bool temporary = false;     /* CREATE TABLE ... HOLD with only temporary columns, or a table made at run time */
     int hold = 0;
+    uint8_t rows_dirty = 0;     /* 1 = add_row/remove_row sort, 2 = DB PK sort */
     mutable std::unordered_map<ustr, std::shared_ptr<Row>> pk_index;
     mutable std::vector<size_t> pk_cols;
     mutable bool pk_cols_built = false;
@@ -195,6 +197,8 @@ struct Table {
     int col(const ustr &n) const { for (size_t i = 0; i < cols.size(); i++) if (cols[i].name == n) return (int)i; return -1; }
     int nkeys() const { int n = 0; for (auto &c : cols) if (c.type & T_KEY) n++; return n; }
     void invalidate_index() { pk_index.clear(); pk_cols.clear(); pk_cols_built = false; pk_built = false; }
+    void mark_dirty(uint8_t kind) { if (kind > rows_dirty) rows_dirty = kind; }
+    void ensure_sorted(Database *db = nullptr);
     const std::vector<size_t> &ensure_pk_cols() const;
     void ensure_index() const;
     void add_row(const std::shared_ptr<Row> &r);

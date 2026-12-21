@@ -278,6 +278,7 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
     if (file_unix.empty()) return E_FUNCTION_FAILED;
 
     /* Line 4+: rows */
+    t->ensure_sorted(db.get());
     for (const auto &r : t->rows) {
         if (r->temporary) continue;
         for (size_t i = 0; i < pcols.size(); i++) {
@@ -568,6 +569,7 @@ UINT db_merge_impl(DWORD hdb, DWORD hmerge, const ustr *err_table)
     for (const ustr &tname : src->table_order) {
         Table *st = src->table(tname);
         if (!st || st->temporary) continue;
+        st->ensure_sorted(src.get());
 
         std::vector<size_t> scols;
         for (size_t c = 0; c < st->cols.size(); c++) {
@@ -781,6 +783,7 @@ UINT db_generate_transform_impl(DWORD hmod, DWORD href, const ustr *xform_path, 
         auto &ops = table_ops[tn];
         /* Deleted rows (in ref but not mod) */
         if (rt) {
+            rt->ensure_sorted(ref.get());
             for (const auto &rr : rt->rows) {
                 if (rr->temporary) continue;
                 std::vector<Field> keys;
@@ -797,6 +800,7 @@ UINT db_generate_transform_impl(DWORD hmod, DWORD href, const ustr *xform_path, 
             }
         }
         /* Inserted or updated rows */
+        mt->ensure_sorted(mod.get());
         for (const auto &mr : mt->rows) {
             if (mr->temporary) continue;
             std::vector<Field> keys;

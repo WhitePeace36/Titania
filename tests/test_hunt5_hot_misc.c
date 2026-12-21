@@ -20,9 +20,11 @@
 #include <stdint.h>
 #include <errno.h>
 #include <windows.h>
+#include <initguid.h>
 #include <commctrl.h>
 #include <oleauto.h>
 #include <xaudio2.h>
+#include <xapo.h>
 #include <msi.h>
 #include <msiquery.h>
 
@@ -467,6 +469,40 @@ static void test_hot_win32_paths(void)
     int sc1 = ShowCursor(TRUE);
     CHECK(sc1 == sc0 + 1, "ShowCursor delta %d -> %d", sc0, sc1);
 
+    /* 2-thread AttachThreadInput + TLS GetCursor invalidation */
+    {
+        struct cursor_sync_s {
+            HANDLE ev_ready, ev_check;
+            HCURSOR cur_init, cur_seen;
+            DWORD tid_b;
+        };
+        /* thread proc declared below via helper */
+        extern DWORD WINAPI cursor_attach_thread_b(LPVOID param);
+        struct cursor_sync_s cs;
+        cs.ev_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        cs.ev_check = CreateEventW(NULL, TRUE, FALSE, NULL);
+        cs.cur_init = cur1;
+        cs.cur_seen = NULL;
+        cs.tid_b = 0;
+        HANDLE th = CreateThread(NULL, 0, cursor_attach_thread_b, &cs, 0, &cs.tid_b);
+        CHECK(th != NULL, "CreateThread cursor_attach_thread_b");
+        if (th) {
+            CHECK(WaitForSingleObject(cs.ev_ready, 5000) == WAIT_OBJECT_0, "thread B ready");
+            HCURSOR cur_hand = LoadCursorA(NULL, IDC_HAND);
+            CHECK(AttachThreadInput(GetCurrentThreadId(), cs.tid_b, TRUE) != 0, "AttachThreadInput TRUE");
+            SetCursor(cur_hand);
+            CHECK(GetCursor() == cur_hand, "thread A GetCursor == IDC_HAND");
+            SetEvent(cs.ev_check);
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "thread B exit");
+            CHECK(cs.cur_seen == cur_hand, "thread B GetCursor after AttachThreadInput+SetCursor: got=%p want=%p",
+                  (void *)cs.cur_seen, (void *)cur_hand);
+            AttachThreadInput(GetCurrentThreadId(), cs.tid_b, FALSE);
+            CloseHandle(th);
+        }
+        CloseHandle(cs.ev_ready);
+        CloseHandle(cs.ev_check);
+    }
+
     CHECK(MapVirtualKeyA('A', MAPVK_VK_TO_CHAR) == 'A', "MapVirtualKeyA('A')");
     CHECK(MapVirtualKeyW('A', MAPVK_VK_TO_CHAR) == 'A', "MapVirtualKeyW('A')");
 
@@ -565,6 +601,7 @@ static void test_msi_lazy_pk_sort(void)
     typedef UINT (WINAPI *set_str_t)(MSIHANDLE, UINT, LPCWSTR);
     typedef int  (WINAPI *get_int_t)(MSIHANDLE, UINT);
     typedef UINT (WINAPI *commit_t)(MSIHANDLE);
+    typedef UINT (WINAPI *export_t)(MSIHANDLE, LPCWSTR, LPCWSTR, LPCWSTR);
     typedef UINT (WINAPI *close_h_t)(MSIHANDLE);
 
     open_db_t    pOpenDb    = (open_db_t)GetProcAddress(msi, "MsiOpenDatabaseW");
@@ -577,10 +614,11 @@ static void test_msi_lazy_pk_sort(void)
     set_str_t    pSetStr    = (set_str_t)GetProcAddress(msi, "MsiRecordSetStringW");
     get_int_t    pGetInt    = (get_int_t)GetProcAddress(msi, "MsiRecordGetInteger");
     commit_t     pCommit    = (commit_t)GetProcAddress(msi, "MsiDatabaseCommit");
+    export_t     pExport    = (export_t)GetProcAddress(msi, "MsiDatabaseExportW");
     close_h_t    pClose     = (close_h_t)GetProcAddress(msi, "MsiCloseHandle");
-    CHECK(pOpenDb && pOpenView && pExec && pFetch && pMod && pCreateRec && pSetInt && pSetStr && pGetInt && pCommit && pClose,
+    CHECK(pOpenDb && pOpenView && pExec && pFetch && pMod && pCreateRec && pSetInt && pSetStr && pGetInt && pCommit && pExport && pClose,
           "msi.dll exports");
-    if (!pOpenDb || !pOpenView || !pExec || !pFetch || !pMod || !pCreateRec || !pSetInt || !pSetStr || !pGetInt || !pCommit || !pClose)
+    if (!pOpenDb || !pOpenView || !pExec || !pFetch || !pMod || !pCreateRec || !pSetInt || !pSetStr || !pGetInt || !pCommit || !pExport || !pClose)
         return;
 
     WCHAR tmpdir[MAX_PATH], dbpath[MAX_PATH];
@@ -640,6 +678,73 @@ static void test_msi_lazy_pk_sort(void)
     }
     CHECK(count == 198, "expected 198 rows, got %d", count);
     pClose(v);
+
+    /* Out-of-order inserts followed directly by MsiDatabaseExportW (no prior SELECT!) must export in ascending PK order */
+    CHECK(pOpenView(db, L"CREATE TABLE `ExpItems` (`Id` SHORT NOT NULL, `Val` CHAR(32) PRIMARY KEY `Id`)", &v) == ERROR_SUCCESS &&
+          pExec(v, 0) == ERROR_SUCCESS, "CREATE TABLE ExpItems");
+    pClose(v);
+    CHECK(pOpenView(db, L"INSERT INTO `ExpItems` (`Id`, `Val`) VALUES (2, 'b')", &v) == ERROR_SUCCESS &&
+          pExec(v, 0) == ERROR_SUCCESS, "INSERT ExpItems (2,b)");
+    pClose(v);
+    CHECK(pOpenView(db, L"INSERT INTO `ExpItems` (`Id`, `Val`) VALUES (1, 'a')", &v) == ERROR_SUCCESS &&
+          pExec(v, 0) == ERROR_SUCCESS, "INSERT ExpItems (1,a)");
+    pClose(v);
+    CHECK(pOpenView(db, L"INSERT INTO `ExpItems` (`Id`, `Val`) VALUES (3, 'c')", &v) == ERROR_SUCCESS &&
+          pExec(v, 0) == ERROR_SUCCESS, "INSERT ExpItems (3,c)");
+    pClose(v);
+
+    {
+        WCHAR expdir[MAX_PATH], expfile[MAX_PATH];
+        GetTempPathW(MAX_PATH, expdir);
+        wsprintfW(expfile, L"%sexp_h5_1.idt", expdir);
+        DeleteFileW(expfile);
+        CHECK(pExport(db, L"ExpItems", expdir, L"exp_h5_1.idt") == ERROR_SUCCESS, "MsiDatabaseExportW #1");
+        HANDLE ef = CreateFileW(expfile, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(ef != INVALID_HANDLE_VALUE, "open exported idt #1");
+        if (ef != INVALID_HANDLE_VALUE) {
+            char buf[512];
+            DWORD rd = 0;
+            memset(buf, 0, sizeof(buf));
+            ReadFile(ef, buf, sizeof(buf) - 1, &rd, NULL);
+            CloseHandle(ef);
+            char *p1 = strstr(buf, "1\ta");
+            char *p2 = strstr(buf, "2\tb");
+            char *p3 = strstr(buf, "3\tc");
+            CHECK(p1 && p2 && p3 && p1 < p2 && p2 < p3,
+                  "MsiDatabaseExportW #1 PK order: got:\n%s", buf);
+        }
+        DeleteFileW(expfile);
+
+        /* Delete Id=1 via MSIMODIFY_DELETE (triggers swap-pop dirty) + insert Id=0, then export directly without SELECT */
+        CHECK(pOpenView(db, L"SELECT `Id`, `Val` FROM `ExpItems` WHERE `Id` = 1", &v) == ERROR_SUCCESS &&
+              pExec(v, 0) == ERROR_SUCCESS, "SELECT ExpItems id=1");
+        MSIHANDLE dr = 0;
+        CHECK(pFetch(v, &dr) == ERROR_SUCCESS && pMod(v, MSIMODIFY_DELETE, dr) == ERROR_SUCCESS, "MSIMODIFY_DELETE ExpItems id=1");
+        pClose(dr);
+        pClose(v);
+        CHECK(pOpenView(db, L"INSERT INTO `ExpItems` (`Id`, `Val`) VALUES (0, 'z')", &v) == ERROR_SUCCESS &&
+              pExec(v, 0) == ERROR_SUCCESS, "INSERT ExpItems (0,z)");
+        pClose(v);
+
+        wsprintfW(expfile, L"%sexp_h5_2.idt", expdir);
+        DeleteFileW(expfile);
+        CHECK(pExport(db, L"ExpItems", expdir, L"exp_h5_2.idt") == ERROR_SUCCESS, "MsiDatabaseExportW #2");
+        ef = CreateFileW(expfile, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(ef != INVALID_HANDLE_VALUE, "open exported idt #2");
+        if (ef != INVALID_HANDLE_VALUE) {
+            char buf[512];
+            DWORD rd = 0;
+            memset(buf, 0, sizeof(buf));
+            ReadFile(ef, buf, sizeof(buf) - 1, &rd, NULL);
+            CloseHandle(ef);
+            char *p0 = strstr(buf, "0\tz");
+            char *p2 = strstr(buf, "2\tb");
+            char *p3 = strstr(buf, "3\tc");
+            CHECK(p0 && p2 && p3 && !strstr(buf, "1\ta") && p0 < p2 && p2 < p3,
+                  "MsiDatabaseExportW #2 post-delete PK order: got:\n%s", buf);
+        }
+        DeleteFileW(expfile);
+    }
 
     /* Insert one more out-of-order row right before Commit & verify persisted PK order after reopen */
     CHECK(pOpenView(db, L"INSERT INTO `Items` (`Id`, `Val`) VALUES (10, 'readded')", &v) == ERROR_SUCCESS &&
@@ -733,8 +838,128 @@ static void test_xaudio2_churn(void)
     }
     /* Now send_refcount == 0: submix and master destroy cleanly */
     if (sub) IXAudio2SubmixVoice_DestroyVoice(sub);
+
+    /* Rollback target-voice destroy liveness test (pins VoiceList::contains against freed Voice* UAF):
+     * source voice has an XAPO that succeeds at 48000 Hz, and when relocked at 44100 Hz during
+     * SetOutputVoices(&sub44), destroys sub48 (while Engine::lock is dropped!) and fails LockForProcess,
+     * forcing SetOutputVoices rollback to call en->alive(sub48) on the freed Voice*! */
+    {
+        extern IXAPO *xa2_make_rollback_xapo(IXAudio2SubmixVoice **victim_slot, LONG *destroyed_flag);
+        IXAudio2SubmixVoice *sub48 = NULL, *sub44 = NULL;
+        CHECK(SUCCEEDED(IXAudio2_CreateSubmixVoice(eng, &sub48, 2, 48000, 0, 0, NULL, NULL)) && sub48, "create sub48");
+        CHECK(SUCCEEDED(IXAudio2_CreateSubmixVoice(eng, &sub44, 2, 44100, 0, 0, NULL, NULL)) && sub44, "create sub44");
+        if (sub48 && sub44) {
+            IXAudio2SubmixVoice *victim = sub48;
+            LONG victim_destroyed = 0;
+            IXAPO *xapo = xa2_make_rollback_xapo(&victim, &victim_destroyed);
+            XAUDIO2_EFFECT_DESCRIPTOR ed = { (IUnknown *)xapo, TRUE, 2 };
+            XAUDIO2_EFFECT_CHAIN chain = { 1, &ed };
+            XAUDIO2_SEND_DESCRIPTOR sd48 = { 0, (IXAudio2Voice *)sub48 };
+            XAUDIO2_VOICE_SENDS vs48 = { 1, &sd48 };
+            XAUDIO2_SEND_DESCRIPTOR sd44 = { 0, (IXAudio2Voice *)sub44 };
+            XAUDIO2_VOICE_SENDS vs44 = { 1, &sd44 };
+            IXAudio2SourceVoice *sv = NULL;
+            hr = IXAudio2_CreateSourceVoice(eng, &sv, &wf, 0, 2.0f, NULL, &vs48, &chain);
+            CHECK(SUCCEEDED(hr) && sv != NULL, "CreateSourceVoice with rollback XAPO hr=%#lx", (unsigned long)hr);
+            if (sv) {
+                /* Triggers off-lock LockForProcess(44100) -> destroys sub48 -> returns E_FAIL ->
+                 * rollback calls en->alive(freed_sub48) via VoiceList::contains without UAF! */
+                hr = IXAudio2SourceVoice_SetOutputVoices(sv, &vs44);
+                CHECK(FAILED(hr) && victim_destroyed == 1 && victim == NULL,
+                      "SetOutputVoices rollback after victim destroy hr=%#lx destroyed=%ld",
+                      (unsigned long)hr, (long)victim_destroyed);
+                IXAudio2SourceVoice_DestroyVoice(sv);
+            }
+            if (victim) IXAudio2SubmixVoice_DestroyVoice(victim);
+            IXAudio2SubmixVoice_DestroyVoice(sub44);
+        }
+    }
+
     IXAudio2MasteringVoice_DestroyVoice(master);
     IXAudio2_Release(eng);
+}
+
+/* Helper thread for 2-thread AttachThreadInput + TLS GetCursor invalidation test */
+struct cursor_sync_helper_s {
+    HANDLE ev_ready, ev_check;
+    HCURSOR cur_init, cur_seen;
+    DWORD tid_b;
+};
+DWORD WINAPI cursor_attach_thread_b(LPVOID param)
+{
+    struct cursor_sync_helper_s *cs = (struct cursor_sync_helper_s *)param;
+    MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    SetCursor(cs->cur_init);
+    (void)GetCursor();
+    (void)GetCursor(); /* warm TLS tls_cursor */
+    SetEvent(cs->ev_ready);
+    WaitForSingleObject(cs->ev_check, 5000);
+    cs->cur_seen = GetCursor();
+    return 0;
+}
+
+/* Minimal XAPO for XAudio2 SetOutputVoices rollback UAF test */
+typedef struct {
+    IXAPO iface;
+    IXAudio2SubmixVoice **victim_slot;
+    LONG *destroyed_flag;
+} RollbackXapo;
+
+static HRESULT WINAPI rx_qi(IXAPO *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IXAPO)) { *out = This; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rx_ref(IXAPO *This) { (void)This; return 1; }
+static HRESULT WINAPI rx_props(IXAPO *This, XAPO_REGISTRATION_PROPERTIES **p)
+{
+    (void)This;
+    *p = (XAPO_REGISTRATION_PROPERTIES *)CoTaskMemAlloc(sizeof **p);
+    memset(*p, 0, sizeof **p);
+    (*p)->Flags = XAPO_FLAG_INPLACE_REQUIRED | XAPO_FLAG_CHANNELS_MUST_MATCH;
+    (*p)->MinInputBufferCount = (*p)->MaxInputBufferCount = 1;
+    (*p)->MinOutputBufferCount = (*p)->MaxOutputBufferCount = 1;
+    return S_OK;
+}
+static HRESULT WINAPI rx_fmt(IXAPO *This, const WAVEFORMATEX *a, const WAVEFORMATEX *b, WAVEFORMATEX **c)
+{ (void)This; (void)a; (void)b; if (c) *c = NULL; return S_OK; }
+static HRESULT WINAPI rx_init(IXAPO *This, const void *d, UINT32 n) { (void)This; (void)d; (void)n; return S_OK; }
+static void WINAPI rx_reset(IXAPO *This) { (void)This; }
+static HRESULT WINAPI rx_lock(IXAPO *This, UINT32 ni, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in,
+                              UINT32 no, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out)
+{
+    RollbackXapo *r = (RollbackXapo *)This;
+    (void)no; (void)out;
+    if (ni == 1 && in && in->pFormat && in->pFormat->nSamplesPerSec == 44100) {
+        if (r->victim_slot && *r->victim_slot) {
+            IXAudio2SubmixVoice *v = *r->victim_slot;
+            *r->victim_slot = NULL;
+            IXAudio2SubmixVoice_DestroyVoice(v);
+            if (r->destroyed_flag) *r->destroyed_flag = 1;
+        }
+        return E_FAIL;
+    }
+    return S_OK;
+}
+static void WINAPI rx_unlock(IXAPO *This) { (void)This; }
+static void WINAPI rx_proc(IXAPO *This, UINT32 ni, const XAPO_PROCESS_BUFFER_PARAMETERS *in,
+                           UINT32 no, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL en)
+{ (void)This; (void)ni; (void)no; (void)en; if (in && out) out->ValidFrameCount = in->ValidFrameCount; }
+static UINT32 WINAPI rx_calc(IXAPO *This, UINT32 n) { (void)This; return n; }
+
+static IXAPOVtbl g_rx_vtbl = {
+    rx_qi, rx_ref, rx_ref, rx_props, rx_fmt, rx_fmt, rx_init, rx_reset, rx_lock, rx_unlock, rx_proc, rx_calc, rx_calc
+};
+static RollbackXapo g_rx_inst;
+
+IXAPO *xa2_make_rollback_xapo(IXAudio2SubmixVoice **victim_slot, LONG *destroyed_flag)
+{
+    g_rx_inst.iface.lpVtbl = &g_rx_vtbl;
+    g_rx_inst.victim_slot = victim_slot;
+    g_rx_inst.destroyed_flag = destroyed_flag;
+    return &g_rx_inst.iface;
 }
 
 int main(void)

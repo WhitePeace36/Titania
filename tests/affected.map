@@ -7005,6 +7005,8 @@ src/cryptxml.cpp               ^test_hunt5_hot_misc\b
 src/orpc.cpp                   ^test_hunt5_hot_misc\b
 src/xaudio2.cpp                ^test_hunt5_hot_misc\b
 src/xaudio2_internal.h         ^test_hunt5_hot_misc\b
+src/msi.h                      ^test_hunt5_hot_misc\b
 src/msi_db.cpp                 ^test_hunt5_hot_misc\b
+src/msi_ext.cpp                ^test_hunt5_hot_misc\b
 src/msi_package.cpp            ^test_hunt5_hot_misc\b
 tests/test_hunt5_hot_misc.c    ^test_hunt5_hot_misc\b
