@@ -13,6 +13,7 @@
  * also restores the product it removed.
  */
 #include "msi.h"
+#include "util/random.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -158,9 +159,17 @@ void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 
 static bool copy_file(const std::string &from, const std::string &to, mode_t mode)
 {
-    int in = open(from.c_str(), O_RDONLY | O_CLOEXEC);
+    int in;
+    do { in = open(from.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (in < 0 && errno == EINTR);
     if (in < 0) return false;
-    int out = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode & 07777);
+    struct stat ist;
+    if (fstat(in, &ist) != 0 || !S_ISREG(ist.st_mode)) { close(in); return false; }
+    { int fl = fcntl(in, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(in, F_SETFL, fl & ~O_NONBLOCK); }
+    int out;
+    do { out = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode & 07777); } while (out < 0 && errno == EINTR);
+    struct stat ost;
+    if (out >= 0 && (fstat(out, &ost) != 0 || !S_ISREG(ost.st_mode))) { close(out); out = -1; }
+    if (out >= 0) { int fl = fcntl(out, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(out, F_SETFL, fl & ~O_NONBLOCK); }
     bool ok = out >= 0;
     std::vector<char> buf(65536);
     while (ok) {
@@ -214,27 +223,69 @@ struct ExecuteLock {
 static std::string backup_dir(Journal *j)
 {
     if (!j->dir.empty()) return j->dir;
-    std::string root = unix_path(u"C:\\Config.Msi");
-    if (root.empty()) return root;
+    std::string c_root = unix_path(u"C:\\");
+    if (c_root.empty()) return std::string();
     ExecuteLock x;
-    mkdir(root.c_str(), 0755);
-    std::string t = root + "/ttXXXXXX";
-    if (!mkdtemp(&t[0])) return std::string();
-    int fd = open(t.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd >= 0) { flock(fd, LOCK_EX | LOCK_NB); j->locks.push_back(fd); }
-    return j->dir = t;
+    int c_fd = open(c_root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (c_fd < 0) return std::string();
+    std::string cfg_name = "Config.Msi";
+    int cfg_fd = openat(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfg_fd < 0 && errno == ENOENT) {
+        int dup_fd = fcntl(c_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd >= 0) {
+            if (DIR *cd = fdopendir(dup_fd)) {
+                while (struct dirent *e = readdir(cd)) {
+                    if (!strcasecmp(e->d_name, "Config.Msi")) { cfg_name = e->d_name; break; }
+                }
+                closedir(cd);
+            } else close(dup_fd);
+        }
+        cfg_fd = openat(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (cfg_fd < 0 && errno == ENOENT) {
+            if (mkdirat(c_fd, cfg_name.c_str(), 0755) == 0 || errno == EEXIST)
+                cfg_fd = openat(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+    }
+    close(c_fd);
+    if (cfg_fd < 0) return std::string();
+    std::string sub;
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; attempt++) {
+        uint8_t rnd[6];
+        if (!tt_getrandom_full(rnd, sizeof rnd)) break;
+        static const char kAlpha[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        char nm[10] = { 't', 't' };
+        for (int i = 0; i < 6; i++) nm[2 + i] = kAlpha[rnd[i] % (sizeof(kAlpha) - 1)];
+        nm[8] = '\0';
+        if (mkdirat(cfg_fd, nm, 0700) == 0) {
+            fd = openat(cfg_fd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) { sub = nm; break; }
+            unlinkat(cfg_fd, nm, AT_REMOVEDIR);
+            break;
+        }
+        if (errno != EEXIST) break;
+    }
+    close(cfg_fd);
+    if (fd < 0) return std::string();
+    flock(fd, LOCK_EX | LOCK_NB);
+    j->locks.push_back(fd);
+    while (!c_root.empty() && c_root.back() == '/') c_root.pop_back();
+    return j->dir = c_root + "/" + cfg_name + "/" + sub;
 }
 void rb_sweep()
 {
     std::string root = unix_path(u"C:\\Config.Msi");
     if (root.empty()) return;
     ExecuteLock x;
-    DIR *d = opendir(root.c_str());
-    if (!d) return;
+    int rfd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd < 0) return;
+    int rdup = fcntl(rfd, F_DUPFD_CLOEXEC, 0);
+    if (rdup < 0) { close(rfd); return; }
+    DIR *d = fdopendir(rdup);
+    if (!d) { close(rdup); close(rfd); return; }
     while (struct dirent *e = readdir(d)) {
         if (strncmp(e->d_name, "tt", 2)) continue;
-        std::string sub = root + "/" + e->d_name;
-        int fd = open(sub.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = openat(rfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         if (!flock(fd, LOCK_EX | LOCK_NB)) {   /* its run is gone: what it saved cannot be restored any more */
             int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
@@ -246,11 +297,12 @@ void rb_sweep()
                     close(dfd);
                 }
             }
-            rmdir(sub.c_str());
+            unlinkat(rfd, e->d_name, AT_REMOVEDIR);
         }
         close(fd);
     }
     closedir(d);
+    close(rfd);
     rmdir(root.c_str());
 }
 static void move_back(const std::string &b, const std::string &u, mode_t mode)

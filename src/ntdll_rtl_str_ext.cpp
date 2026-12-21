@@ -29,6 +29,7 @@ constexpr NTSTATUS ST_NO_MEMORY               = (NTSTATUS)0xC0000017;
 constexpr NTSTATUS ST_BUFFER_TOO_SMALL        = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS ST_OBJECT_NAME_INVALID     = (NTSTATUS)0xC0000033;
 constexpr NTSTATUS ST_OBJECT_PATH_NOT_FOUND   = (NTSTATUS)0xC000003A;
+constexpr NTSTATUS ST_NOT_A_DIRECTORY         = (NTSTATUS)0xC0000103;
 constexpr NTSTATUS ST_BUFFER_OVERFLOW         = (NTSTATUS)0x80000005;
 constexpr NTSTATUS ST_NAME_TOO_LONG           = (NTSTATUS)0xC0000106;
 constexpr NTSTATUS ST_INVALID_COMPUTER_NAME   = (NTSTATUS)0xC0000122;
@@ -174,35 +175,38 @@ static std::string bsd_default_unix_path()
     return s;
 }
 
-static void bsd_load_file_locked(const std::string &path)
+static size_t bsd_read_file_offlock(const std::string &path, BYTE *out, size_t max_len)
 {
-    bsd_init_defaults_locked();
-    if (path.empty()) return;
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    BYTE tmp[BSD_FILE_SIZE];
+    if (path.empty()) return 0;
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return 0; }
+    { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
     size_t got = 0;
-    while (got < sizeof(tmp)) {
-        ssize_t r = read(fd, tmp + got, sizeof(tmp) - got);
+    while (got < max_len) {
+        ssize_t r = read(fd, out + got, max_len - got);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) break;
         got += (size_t)r;
     }
     close(fd);
-    if (got >= 16) {
-        memset(g_bsd_data, 0, sizeof(g_bsd_data));
-        memcpy(g_bsd_data, tmp, got);
-    }
+    return got;
 }
 
-static void bsd_flush_file_locked(const std::string &path)
+static void bsd_write_file_offlock(const std::string &path, const BYTE *data, size_t len)
 {
     if (path.empty()) return;
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd;
+    do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
+    { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
     size_t written = 0;
-    while (written < sizeof(g_bsd_data)) {
-        ssize_t r = write(fd, g_bsd_data + written, sizeof(g_bsd_data) - written);
+    while (written < len) {
+        ssize_t r = write(fd, data + written, len - written);
         if (r < 0) { if (errno == EINTR) continue; break; }
         if (r == 0) break;
         written += (size_t)r;
@@ -997,9 +1001,13 @@ static WINAPI NTSTATUS tt_RtlCreateBootStatusDataFile(const UNICODE_STRING *file
         }
     }
     if (upath.empty()) upath = bsd_default_unix_path();
-    tt::ScopedLock lk(g_bsd_lock);
-    bsd_init_defaults_locked();
-    bsd_flush_file_locked(upath);
+    BYTE snap[BSD_FILE_SIZE];
+    {
+        tt::ScopedLock lk(g_bsd_lock);
+        bsd_init_defaults_locked();
+        memcpy(snap, g_bsd_data, sizeof(snap));
+    }
+    bsd_write_file_offlock(upath, snap, sizeof(snap));
     return ST_SUCCESS;
 }
 
@@ -1009,9 +1017,15 @@ static WINAPI NTSTATUS tt_RtlLockBootStatusData(HANDLE *file_handle)
     if (!file_handle) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_val(file_handle, (HANDLE)nullptr, &st)) return st;
     std::string upath = bsd_default_unix_path();
+    BYTE tmp[BSD_FILE_SIZE];
+    size_t got = bsd_read_file_offlock(upath, tmp, sizeof(tmp));
     {
         tt::ScopedLock lk(g_bsd_lock);
-        bsd_load_file_locked(upath);
+        bsd_init_defaults_locked();
+        if (got >= 16) {
+            memset(g_bsd_data, 0, sizeof(g_bsd_data));
+            memcpy(g_bsd_data, tmp, got);
+        }
     }
     bsd_handle_state *bs = new (std::nothrow) bsd_handle_state{ upath };
     if (!bs) return ST_NO_MEMORY;
@@ -1068,10 +1082,14 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
         BYTE tmp[64];
         memcpy(tmp, buffer, desc.size);
         bsd_handle_state *bs = static_cast<bsd_handle_state *>(o->u.custom.data);
-        tt::ScopedLock lk(g_bsd_lock);
-        bsd_init_defaults_locked();
-        memcpy(g_bsd_data + desc.offset, tmp, desc.size);
-        bsd_flush_file_locked(bs->unix_path);
+        BYTE snap[BSD_FILE_SIZE];
+        {
+            tt::ScopedLock lk(g_bsd_lock);
+            bsd_init_defaults_locked();
+            memcpy(g_bsd_data + desc.offset, tmp, desc.size);
+            memcpy(snap, g_bsd_data, sizeof(snap));
+        }
+        bsd_write_file_offlock(bs->unix_path, snap, sizeof(snap));
     }
     tt_object_release(o);
     return ST_SUCCESS;
@@ -1086,10 +1104,13 @@ static WINAPI NTSTATUS tt_RtlUnlockBootStatusData(HANDLE file_handle)
         return ST_INVALID_HANDLE;
     }
     bsd_handle_state *bs = static_cast<bsd_handle_state *>(o->u.custom.data);
+    BYTE snap[BSD_FILE_SIZE];
     {
         tt::ScopedLock lk(g_bsd_lock);
-        bsd_flush_file_locked(bs->unix_path);
+        bsd_init_defaults_locked();
+        memcpy(snap, g_bsd_data, sizeof(snap));
     }
+    bsd_write_file_offlock(bs->unix_path, snap, sizeof(snap));
     bool closed = tt_handle_close_if(file_handle, o);
     tt_object_release(o);
     return closed ? ST_SUCCESS : ST_INVALID_HANDLE;
@@ -1108,14 +1129,20 @@ static WINAPI NTSTATUS tt_RtlCreateSystemVolumeInformationFolder(const UNICODE_S
     if (win.empty()) return ST_OBJECT_NAME_INVALID;
     char *root_u = tt_win_to_unix(win.c_str());
     if (!root_u) return ST_OBJECT_PATH_NOT_FOUND;
-    struct stat sb = {};
-    bool root_ok = (stat(root_u, &sb) == 0 && S_ISDIR(sb.st_mode));
-    std::string target(root_u);
+    int root_fd = open(root_u, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     free(root_u);
-    if (!root_ok) return ST_OBJECT_PATH_NOT_FOUND;
-    if (!target.empty() && target.back() != '/') target.push_back('/');
-    target += "System Volume Information";
-    if (mkdir(target.c_str(), 0755) == 0 || errno == EEXIST) return ST_SUCCESS;
+    if (root_fd < 0) return ST_OBJECT_PATH_NOT_FOUND;
+    if (mkdirat(root_fd, "System Volume Information", 0755) == 0) {
+        close(root_fd);
+        return ST_SUCCESS;
+    }
+    if (errno == EEXIST) {
+        struct stat st = {};
+        bool is_dir = (fstatat(root_fd, "System Volume Information", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode));
+        close(root_fd);
+        return is_dir ? ST_SUCCESS : ST_NOT_A_DIRECTORY;
+    }
+    close(root_fd);
     return ST_UNSUCCESSFUL;
 }
 

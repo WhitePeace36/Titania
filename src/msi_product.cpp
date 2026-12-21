@@ -435,7 +435,13 @@ static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
         api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW")(1024, tmp);
         if (api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW")(tmp, (const WCHAR *)u"msi", 0, file)) {
             std::string u = unix_path(wz(file));
-            int fd = u.empty() ? -1 : open(u.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+            int fd = -1;
+            if (!u.empty()) {
+                do { fd = open(u.c_str(), O_WRONLY | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+                struct stat st;
+                if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+                if (fd >= 0) { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
+            }
             bool ok = fd >= 0;
             std::vector<char> buf(65536);
             DWORD n = 0;
@@ -836,7 +842,13 @@ void publish_product(Package *p)
                     if (!blob) continue;
                     std::string up = unix_path(base + iname);
                     if (up.empty()) continue;
-                    int fd = open(up.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+                    int fd;
+                    do { fd = open(up.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
+                    if (fd >= 0) {
+                        struct stat st;
+                        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
+                        else { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
+                    }
                     if (fd >= 0) {
                         size_t done = 0;
                         while (done < blob->data.size()) {
@@ -1326,18 +1338,41 @@ static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *
 }
 static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path, bool check_create = false)
 {
-    tt::ScopedLock l(ui_lock);
-    ui.log_gen++;   /* open package logs reopen (this call may truncate their file) */
-    if (!have_path || path.empty() || !mode) { ui.log_path.clear(); ui.log_mode = 0; return ERROR_SUCCESS; }
+    if (!have_path || path.empty() || !mode) {
+        tt::ScopedLock l(ui_lock);
+        ui.log_gen++;   /* open package logs reopen (this call may truncate their file) */
+        ui.log_path.clear(); ui.log_mode = 0;
+        return ERROR_SUCCESS;
+    }
     std::string u = unix_path(path);
     if (u.empty()) {
+        tt::ScopedLock l(ui_lock);
+        ui.log_gen++;
         if (check_create) return ERROR_INVALID_PARAMETER;
-        ui.log_path.clear(); ui.log_mode = mode; return ERROR_SUCCESS;
+        ui.log_path.clear(); ui.log_mode = mode;
+        return ERROR_SUCCESS;
     }
-    int fd = open(u.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | ((attrs & 1) ? O_APPEND : O_TRUNC), 0644);
-    if (fd < 0) {
-        if (check_create) return E_INSTALL_LOG_FAILURE;
-    } else close(fd);
+    /* Open off-lock with O_NONBLOCK|O_NOFOLLOW + S_ISREG so a FIFO cannot deadlock ui_lock */
+    int flags = O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | ((attrs & 1) ? O_APPEND : O_TRUNC);
+    int fd;
+    do { fd = open(u.c_str(), flags, 0644); } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
+        else {
+            int fl = fcntl(fd, F_GETFL);
+            if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+            close(fd);
+            fd = 0;
+        }
+    }
+    if (fd < 0 && check_create) {
+        tt::ScopedLock l(ui_lock);
+        ui.log_gen++;
+        return E_INSTALL_LOG_FAILURE;
+    }
+    tt::ScopedLock l(ui_lock);
+    ui.log_gen++;
     ui.log_path = u; ui.log_mode = mode; ui.log_append = attrs & 1;
     return ERROR_SUCCESS;
 }
@@ -2468,7 +2503,13 @@ static WINAPI UINT tt_MsiGetFileHashW(const WCHAR *path, DWORD opts, MSIFILEHASH
         return ERROR_INVALID_PARAMETER;
     if (pw.empty()) return ERROR_PATH_NOT_FOUND;
     std::string u = unix_path(pw);
-    int fd = u.empty() ? -1 : open(u.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = -1;
+    if (!u.empty()) {
+        do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        struct stat st;
+        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+        if (fd >= 0) { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
+    }
     if (fd < 0) return ERROR_FILE_NOT_FOUND;
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     EVP_DigestInit_ex(c, EVP_md5(), nullptr);
@@ -3636,8 +3677,12 @@ static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD
     if (patch && !tt_mem_writable(patch, 39)) return ERROR_INVALID_PARAMETER;
     if (target && !tt_mem_writable(target, 39)) return ERROR_INVALID_PARAMETER;
     if (octx && !tt_mem_writable(octx, sizeof(int))) return ERROR_INVALID_PARAMETER;
-    if (sidlen && !tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    if (osid && sidlen && *sidlen > 0 && !tt_mem_writable(osid, std::min<size_t>(*sidlen, 256)))
+    DWORD cap = 0;
+    if (sidlen) {
+        if (!tt_mem_writable(sidlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+        cap = *sidlen;
+    }
+    if (osid && sidlen && cap > 0 && !tt_mem_writable(osid, std::min<size_t>(cap, 256)))
         return ERROR_INVALID_PARAMETER;
     ustr c = code ? ansi_to_u16(ca.c_str()) : ustr(), s = sid ? ansi_to_u16(sa.c_str()) : ustr();
     PatchRef pr;
@@ -3649,11 +3694,11 @@ static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD
     if (sidlen) {
         std::string s8 = u8(pr.sid);
         if (!osid) { *sidlen = (DWORD)(s8.size() * 2); return ERROR_SUCCESS; }
-        if (*sidlen <= s8.size()) {
-            if (*sidlen > 0) {
-                if (!tt_mem_writable(osid, *sidlen)) return ERROR_INVALID_PARAMETER;
-                memcpy(osid, s8.data(), *sidlen - 1);
-                osid[*sidlen - 1] = 0;
+        if (cap <= s8.size()) {
+            if (cap > 0) {
+                if (!tt_mem_writable(osid, cap)) return ERROR_INVALID_PARAMETER;
+                memcpy(osid, s8.data(), cap - 1);
+                osid[cap - 1] = 0;
             }
             *sidlen = (DWORD)(s8.size() * 2);
             return ERROR_MORE_DATA;
@@ -3871,7 +3916,7 @@ static UINT get_shortcut_target_impl(const ustr &lnk_path, ustr &prod, ustr &fea
     std::string u = unix_path(lnk_path);
     if (u.empty()) return E_FUNCTION_FAILED;
     int fd;
-    do { fd = open(u.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return E_FUNCTION_FAILED;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > 4u * 1024u * 1024u) {
@@ -4707,7 +4752,7 @@ static UINT advertise_script_impl(const ustr &script_path, DWORD flags, HKEY_ *p
     std::string u = unix_path(script_path);
     if (u.empty()) return ERROR_FILE_NOT_FOUND;
     int fd;
-    do { fd = open(u.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return ERROR_FILE_NOT_FOUND;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 8 || (uint64_t)st.st_size > 4u * 1024u * 1024u) {

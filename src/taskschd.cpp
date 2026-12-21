@@ -17,7 +17,11 @@
 #include "com.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <new>
@@ -505,14 +509,15 @@ HRESULT disp_typeinfo(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
             }
             if (hr < 0) return hr;
             TsTypeLib *prev = nullptr;
-            if (!__atomic_compare_exchange_n(&type_lib, &prev, tl, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tl->Release(); tl = prev; }
+            if (!__atomic_compare_exchange_n(&type_lib, &prev, tl, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { { tt::AppCall app; tl->Release(); } tl = prev; }
         }
-        HRESULT hr = tl->GetTypeInfoOfGuid(iid, &ti);
+        HRESULT hr;
+        { tt::AppCall app; hr = tl->GetTypeInfoOfGuid(iid, &ti); }
         if (hr < 0) return hr;
         tt::IUnknown *prev = nullptr;
-        if (!__atomic_compare_exchange_n(cache, &prev, ti, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { ti->Release(); ti = prev; }
+        if (!__atomic_compare_exchange_n(cache, &prev, ti, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { { tt::AppCall app; ti->Release(); } ti = prev; }
     }
-    ti->AddRef();
+    { tt::AppCall app; ti->AddRef(); }
     *out = ti;
     return S_OK;
 }
@@ -534,7 +539,7 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
         if (hr < 0) return hr;
         hr = fn<HRESULT (WINAPI *)(tt::IUnknown *, WCHAR **, UINT, DISPID *)>("oleaut32", "DispGetIDsOfNames")(ti, names, n, ids);
-        ti->Release();
+        { tt::AppCall app; ti->Release(); }
         return hr;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
@@ -547,7 +552,7 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
         Base *self = static_cast<Self *>(this);
         hr = fn<HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *)>("oleaut32", "DispInvoke")(
             self, ti, id, flags, dp, res, ei, argerr);
-        ti->Release();
+        { tt::AppCall app; ti->Release(); }
         return hr;
     }
 };
@@ -794,8 +799,8 @@ HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
 /* ------------------------------------------------------------------ IEnumVARIANT over dispatch objects */
 struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
     std::vector<IDispatch *> items; ULONG at = 0;
-    explicit EnumVariant(const std::vector<IDispatch *> &v) : items(v) { for (auto *i : items) i->AddRef(); }
-    ~EnumVariant() { for (auto *i : items) i->Release(); }
+    explicit EnumVariant(const std::vector<IDispatch *> &v) : items(v) { for (auto *i : items) { tt::AppCall app; i->AddRef(); } }
+    ~EnumVariant() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG n, VARIANT *v, ULONG *got) override
     {
@@ -806,7 +811,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
             return E_POINTER;
         }
         ULONG k = 0;
-        while (k < n && at < items.size()) { tt_VariantInit(&v[k]); v[k].vt = VT_DISPATCH; v[k].pdispVal = items[at++]; v[k].pdispVal->AddRef(); k++; }
+        while (k < n && at < items.size()) { tt_VariantInit(&v[k]); v[k].vt = VT_DISPATCH; v[k].pdispVal = items[at++]; { tt::AppCall app; v[k].pdispVal->AddRef(); } k++; }
         if (got) *got = k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -1270,7 +1275,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             if (Node *t = find(p.root, "Triggers")) for (Node *k : t->kids) v.push_back(wrap_trigger(k));
         }
         EnumVariant *ev = new (std::nothrow) EnumVariant(v);
-        for (auto *d : v) d->Release();
+        for (auto *d : v) { tt::AppCall app; d->Release(); }
         if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = ev;
         return S_OK;
@@ -1403,7 +1408,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             if (Node *t = find(p.root, "Actions")) for (Node *k : t->kids) v.push_back(wrap_action(k));
         }
         EnumVariant *ev = new (std::nothrow) EnumVariant(v);
-        for (auto *d : v) d->Release();
+        for (auto *d : v) { tt::AppCall app; d->Release(); }
         if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = ev;
         return S_OK;
@@ -1486,7 +1491,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     static const GUID &iid() { return IID_ITaskDefinition_; }
     TriggerCollection *triggers_ = nullptr;
     explicit TaskDefinition(Node *task) : Part(task, "") { node_unref(task); }   /* adopts the tree's reference */
-    ~TaskDefinition() { if (triggers_) triggers_->Release(); }
+    ~TaskDefinition() { if (triggers_) { tt::AppCall app; triggers_->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
     HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out) return E_POINTER; auto *r = make_part<RegistrationInfo>(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
     HRESULT WINAPI put_RegistrationInfo(IRegistrationInfo_ *v) override { return copy_part(v, p.root, "RegistrationInfo"); }
@@ -1500,7 +1505,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
             tc = triggers_;
         }
         if (!tc) { *out = nullptr; return E_OUTOFMEMORY; }
-        tc->AddRef();
+        { tt::AppCall app; tc->AddRef(); }
         *out = tc;
         return S_OK;
     }
@@ -1604,12 +1609,12 @@ struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCol
         if (!c) return nullptr;
         for (auto &i : v) {
             RunningTask *rt = new (std::nothrow) RunningTask(i);
-            if (!rt) { c->Release(); return nullptr; }
+            if (!rt) { { tt::AppCall app; c->Release(); } return nullptr; }
             c->items.push_back(rt);
         }
         return c;
     }
-    ~RunningTaskCollection() { for (auto *i : items) i->Release(); }
+    ~RunningTaskCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRunningTaskCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRunningTask_ **out) override
@@ -1617,7 +1622,7 @@ struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCol
         if (!out) return E_POINTER;
         LONG i; std::string name;
         if (index_of(index, &i, &name) || !name.empty() || i < 1 || (size_t)i > items.size()) return E_INVALIDARG;
-        *out = items[(size_t)i - 1]; (*out)->AddRef();
+        *out = items[(size_t)i - 1]; { tt::AppCall app; (*out)->AddRef(); }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RunningTask, IDispatch>(items, out); }
@@ -1822,7 +1827,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
 struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegisteredTaskCollection_> {
     static const GUID &iid() { return IID_IRegisteredTaskCollection_; }
     std::vector<RegisteredTask *> items;
-    ~RegisteredTaskCollection() { for (auto *i : items) i->Release(); }
+    ~RegisteredTaskCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRegisteredTaskCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRegisteredTask_ **out) override
@@ -1831,13 +1836,100 @@ struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegister
         LONG i; std::string name;
         if (index_of(index, &i, &name)) return E_INVALIDARG;
         for (size_t k = 0; k < items.size(); k++)
-            if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str())) { *out = items[k]; items[k]->AddRef(); return S_OK; }
+            if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str())) { *out = items[k]; { tt::AppCall app; items[k]->AddRef(); } return S_OK; }
         return name.empty() ? E_INVALIDARG : ERR_FILE_NOT_FOUND;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RegisteredTask, IDispatch>(items, out); }
 };
 
 /* ------------------------------------------------------------------ folders */
+/* Case-insensitive entry lookup in an already-opened directory FD (no symlink traversal). */
+std::string find_ci_entry_fd(int dir_fd, const std::string &want)
+{
+    int dup_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return {};
+    DIR *d = fdopendir(dup_fd);
+    if (!d) { close(dup_fd); return {}; }
+    std::string match;
+    while (dirent *e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!strcasecmp(e->d_name, want.c_str())) {
+            match = e->d_name;
+            if (match == want) break;
+        }
+    }
+    closedir(d);
+    return match;
+}
+
+struct TaskDirWalk {
+    std::vector<int> fds;
+    std::vector<std::pair<int, std::string>> made;
+    int leaf_fd = -1;
+    std::string leaf_host;
+    bool created_any = false;
+    ~TaskDirWalk() { close_all(); }
+    void rollback()
+    {
+        for (auto it = made.rbegin(); it != made.rend(); ++it)
+            unlinkat(it->first, it->second.c_str(), AT_REMOVEDIR);
+        made.clear();
+    }
+    void close_all()
+    {
+        for (int fd : fds) close(fd);
+        fds.clear();
+        leaf_fd = -1;
+    }
+    /* Walk and create components p[0..count) anchored at tasks_dir() with O_DIRECTORY|O_NOFOLLOW.
+     * Existing non-dir regular file returns reg_err; symlinks/errors return TS_HR_WIN32(5). */
+    HRESULT walk(const std::string &root, std::vector<std::string> &p, size_t count, HRESULT reg_err)
+    {
+        if (count > 64) return TS_HR_WIN32(206);
+        int cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (cur < 0) return TS_HR_WIN32(5);
+        fds.push_back(cur);
+        std::string cur_path = root;
+        for (size_t i = 0; i < count; i++) {
+            std::string match = find_ci_entry_fd(cur, p[i]);
+            if (!match.empty()) {
+                int nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (nxt < 0) {
+                    struct stat st = {};
+                    bool is_reg = (fstatat(cur, match.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode));
+                    rollback();
+                    close_all();
+                    return is_reg ? reg_err : TS_HR_WIN32(5);
+                }
+                p[i] = match;
+                fds.push_back(nxt);
+                cur = nxt;
+                cur_path += "/" + match;
+            } else {
+                if (mkdirat(cur, p[i].c_str(), 0755) != 0) {
+                    rollback();
+                    close_all();
+                    return TS_HR_WIN32(5);
+                }
+                made.emplace_back(cur, p[i]);
+                created_any = true;
+                int nxt = openat(cur, p[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (nxt < 0) {
+                    rollback();
+                    close_all();
+                    return TS_HR_WIN32(5);
+                }
+                fds.push_back(nxt);
+                cur = nxt;
+                cur_path += "/" + p[i];
+            }
+        }
+        leaf_fd = cur;
+        leaf_host = std::move(cur_path);
+        return S_OK;
+    }
+};
+
 struct FolderCollection;
 struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     static const GUID &iid() { return IID_ITaskFolder_; }
@@ -1867,26 +1959,15 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
         if (p.empty()) return E_INVALIDARG;
         std::string sd;
         if (!var_str(sddl, &sd) || !valid_sddl(sd)) return E_INVALIDARG;
-        std::string h = tasks_dir();
-        if (h.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE: the prefix's path is too long */
-        bool created = false;
-        std::vector<std::string> made_dirs;
-        auto rollback_dirs = [&]() {
-            for (auto it = made_dirs.rbegin(); it != made_dirs.rend(); ++it) rmdir(it->c_str());
-        };
-        for (size_t i = 0; i < p.size(); i++) {
-            std::vector<std::string> sub(p.begin(), p.begin() + (long)i + 1);
-            bool dir; std::string x = host_path(sub, &dir);
-            if (!x.empty() && !dir) { rollback_dirs(); return ERR_ALREADY_EXISTS; }   /* a task of that name */
-            if (x.empty()) { x = h + "/" + p[i]; if (mkdir(x.c_str(), 0755)) { rollback_dirs(); return TS_HR_WIN32(5); } made_dirs.push_back(x); created = true; }
-            else p[i] = sub[i];
-            h = x;
-        }
-        if (!created) return ERR_ALREADY_EXISTS;
-        if (!sd.empty() && !set_folder_sd(join_path(p), sd)) { rollback_dirs(); return TS_HR_WIN32(5); }
+        std::string root = tasks_dir();
+        if (root.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE: the prefix's path is too long */
+        TaskDirWalk walk;
+        if (HRESULT hr = walk.walk(root, p, p.size(), ERR_ALREADY_EXISTS)) return hr;
+        if (!walk.created_any) return ERR_ALREADY_EXISTS;
+        if (!sd.empty() && !set_folder_sd(join_path(p), sd)) { walk.rollback(); return TS_HR_WIN32(5); }
         if (out) {
             TaskFolder *tf = new (std::nothrow) TaskFolder(p, rooted);
-            if (!tf) { *out = nullptr; return E_OUTOFMEMORY; }
+            if (!tf) { walk.rollback(); *out = nullptr; return E_OUTOFMEMORY; }
             *out = tf;
         }
         return S_OK;
@@ -1949,7 +2030,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
             if (hidden && !(flags & 1 /* TASK_ENUM_HIDDEN */)) continue;
             std::vector<std::string> p = parts; p.push_back(f);
             RegisteredTask *rt = new (std::nothrow) RegisteredTask(p);
-            if (!rt) { c->Release(); return E_OUTOFMEMORY; }
+            if (!rt) { { tt::AppCall app; c->Release(); } return E_OUTOFMEMORY; }
             c->items.push_back(rt);
         }
         *out = c;
@@ -2013,7 +2094,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
 struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
     static const GUID &iid() { return IID_ITaskFolderCollection_; }
     std::vector<TaskFolder *> items;
-    ~FolderCollection() { for (auto *i : items) i->Release(); }
+    ~FolderCollection() { for (auto *i : items) { tt::AppCall app; i->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolderCollection_ }); }
     HRESULT WINAPI get_Count(LONG *v) override { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, ITaskFolder_ **out) override
@@ -2023,7 +2104,7 @@ struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
         if (index_of(index, &i, &name)) return E_INVALIDARG;
         for (size_t k = 0; k < items.size(); k++)
             if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str()) || !strcasecmp(items[k]->path().c_str(), name.c_str())) {
-                *out = items[k]; items[k]->AddRef(); return S_OK;
+                *out = items[k]; { tt::AppCall app; items[k]->AddRef(); } return S_OK;
             }
         return name.empty() ? E_INVALIDARG : ERR_FILE_NOT_FOUND;
     }
@@ -2077,7 +2158,7 @@ HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
     for (auto &d : dirs) {
         std::vector<std::string> p = parts; p.push_back(d);
         TaskFolder *tf = new (std::nothrow) TaskFolder(p);
-        if (!tf) { c->Release(); return E_OUTOFMEMORY; }
+        if (!tf) { { tt::AppCall app; c->Release(); } return E_OUTOFMEMORY; }
         c->items.push_back(tf);
     }
     *out = c;
@@ -2150,18 +2231,21 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     bool exists = !h.empty();
     if (exists && !(flags & UPDATE)) return ERR_ALREADY_EXISTS;
     if (!exists && (flags & UPDATE) && !(flags & CREATE)) return ERR_FILE_NOT_FOUND;
-    /* the folders on the way are made */
+    /* the folders on the way are made via O_DIRECTORY|O_NOFOLLOW with unlinkat rollback on failure */
     std::string at = tasks_dir();
     if (at.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE */
-    for (size_t i = 0; i + 1 < p.size(); i++) {
-        std::vector<std::string> sub(p.begin(), p.begin() + (long)i + 1);
-        std::string x = host_path(sub, &dir);
-        if (!x.empty() && !dir) return ERR_PATH_NOT_FOUND;
-        if (x.empty()) { x = at + "/" + p[i]; if (mkdir(x.c_str(), 0755)) return TS_HR_WIN32(5); }
-        else p[i] = sub[i];
-        at = x;
+    TaskDirWalk walk;
+    if (HRESULT hr = walk.walk(at, p, p.size() - 1, ERR_PATH_NOT_FOUND)) return hr;
+    std::string leaf_match = find_ci_entry_fd(walk.leaf_fd, p.back());
+    if (!leaf_match.empty()) {
+        struct stat st = {};
+        if (fstatat(walk.leaf_fd, leaf_match.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+            walk.rollback();
+            return TS_HR_WIN32(5);
+        }
+        p.back() = leaf_match;
     }
-    if (!exists) h = at + "/" + p.back();
+    h = walk.leaf_host + "/" + p.back();
     std::string tp = join_path(p);
     /* what Windows adds: the URI, the author principal, the user and logon type given */
     if (!attr(task, "version")) set_attr(task, "version", "1.2");
@@ -2171,7 +2255,7 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (!usr.empty()) set_text(pr, "UserId", usr);
     if (logon) set_text(pr, "LogonType", LOGON_NAMES[logon]);
     if (flags & DISABLE) set_text(task, "Settings/Enabled", "false");
-    if (!save_task(h, task)) return TS_HR_WIN32(5);
+    if (!save_task(h, task)) { walk.rollback(); return TS_HR_WIN32(5); }
     {
         StateLock lk;
         TaskState cur = load_state(tp), st = exists ? cur : TaskState{};
@@ -2180,10 +2264,12 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
         st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
         st.registered = time(nullptr);
         if (!save_state(tp, st)) {
-            if (!exists) { unlink(h.c_str()); drop_state(tp); }
+            if (!exists) { unlinkat(walk.leaf_fd, p.back().c_str(), 0); drop_state(tp); }
+            walk.rollback();
             return TS_HR_WIN32(5);
         }
     }
+    walk.close_all();
     update_armed();
     bool reg = false;
     if (Node *tr = find(task, "Triggers")) for (Node *k : tr->kids) if (trigger_type(k) == TT_REGISTRATION && !(flags & IGNORE_REGISTRATION_TRIGGERS)) {
@@ -2295,8 +2381,8 @@ HRESULT create_service(const GUID &iid, void **out)
 {
     TaskService *s = new (std::nothrow) TaskService;
     if (!s) { if (out) *out = nullptr; return E_OUTOFMEMORY; }
-    HRESULT hr = s->QueryInterface(iid, out);
-    s->Release();
+    HRESULT hr;
+    { tt::AppCall app; hr = s->QueryInterface(iid, out); s->Release(); }
     return hr;
 }
 

@@ -2700,56 +2700,37 @@ HttpConn *find_conn_by_req_locked(HttpQueue *q, uint64_t req_id)
     return nullptr;
 }
 
-void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::vector<AsyncDone> &done, bool &any)
+void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::vector<AsyncDone> &done, bool &any, bool thread_exit = false)
 {
-    for (auto it = q->recv_ops.begin(); it != q->recv_ops.end();) {
-        PendingOp *op = *it;
-        bool match = (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
-        /* CancelIo (only_issuer != 0) or CancelIoEx(h, ov) only targets matching ops; CancelIoEx(h, NULL) / shutdown cancels all */
-        if (match && (ov || !only_issuer || op->ov)) {
-            it = q->recv_ops.erase(it);
-            complete_op_locked(op, ERR_OPERATION_ABORTED, ST_CANCELLED, 0, done);
-            any = true;
-        } else {
-            ++it;
+    auto sweep = [&](std::deque<PendingOp *> &list, bool check_queue) {
+        for (auto it = list.begin(); it != list.end();) {
+            PendingOp *op = *it;
+            bool match = (!check_queue || op->queue == q) && (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
+            /* CancelIo (only_issuer != 0) or CancelIoEx(h, ov) only targets matching ops;
+             * CancelIoEx(h, NULL) / shutdown cancels all; thread_exit also unlinks dying stack-local sync ops. */
+            if (match && (ov || !only_issuer || op->ov || thread_exit)) {
+                it = list.erase(it);
+                if (thread_exit && !op->ov) {
+                    if (op->sync_efd >= 0) {
+                        close(op->sync_efd);
+                        op->sync_efd = -1;
+                    }
+                } else {
+                    complete_op_locked(op, ERR_OPERATION_ABORTED, ST_CANCELLED, 0, done);
+                }
+                any = true;
+            } else {
+                ++it;
+            }
         }
-    }
+    };
+    sweep(q->recv_ops, false);
     for (const auto &kv : g_conns) {
         HttpConn *c = kv.second;
-        for (auto it = c->disc_ops.begin(); it != c->disc_ops.end();) {
-            PendingOp *op = *it;
-            bool match = op->queue == q && (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
-            if (match && (ov || !only_issuer || op->ov)) {
-                it = c->disc_ops.erase(it);
-                complete_op_locked(op, ERR_OPERATION_ABORTED, ST_CANCELLED, 0, done);
-                any = true;
-            } else {
-                ++it;
-            }
-        }
+        sweep(c->disc_ops, true);
         if (c->queue != q) continue;
-        for (auto it = c->body_ops.begin(); it != c->body_ops.end();) {
-            PendingOp *op = *it;
-            bool match = (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
-            if (match && (ov || !only_issuer || op->ov)) {
-                it = c->body_ops.erase(it);
-                complete_op_locked(op, ERR_OPERATION_ABORTED, ST_CANCELLED, 0, done);
-                any = true;
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = c->tx_ops.begin(); it != c->tx_ops.end();) {
-            PendingOp *op = *it;
-            bool match = (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
-            if (match && (ov || !only_issuer || op->ov)) {
-                it = c->tx_ops.erase(it);
-                complete_op_locked(op, ERR_OPERATION_ABORTED, ST_CANCELLED, 0, done);
-                any = true;
-            } else {
-                ++it;
-            }
-        }
+        sweep(c->body_ops, false);
+        sweep(c->tx_ops, false);
     }
 }
 
@@ -2955,7 +2936,7 @@ void tt_http_thread_gone(tt_thread *t)
     bool any = false;
     pthread_mutex_lock(&g_mu);
     for (HttpQueue *q : g_queues)
-        cancel_queue_ops_locked(q, nullptr, t->serial, done, any);
+        cancel_queue_ops_locked(q, nullptr, t->serial, done, any, true);
     if (any || g_flushing > 0) wait_flush_barrier_locked();
     unlock_and_flush_done(done);
 }

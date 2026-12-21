@@ -20,6 +20,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -500,9 +501,16 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
     if (p.empty()) return FETCH_FAILED;
     char *u = tt_win_to_unix(p.c_str());
     if (!u) return FETCH_FAILED;
-    int fd = open(u, O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(u, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     free(u);
     if (fd < 0) return FETCH_FAILED;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > MAX) {
+        close(fd);
+        return FETCH_FAILED;
+    }
+    { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
     BYTE buf[4096]; ssize_t got = 0;
     while (out.size() <= MAX) {
         got = read(fd, buf, sizeof buf);

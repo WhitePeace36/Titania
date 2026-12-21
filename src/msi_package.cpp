@@ -116,16 +116,100 @@ static bool under_drive_c(const ustr &win)
 }
 static bool file_exists(const ustr &win) { struct stat st; std::string u = unix_path(win); return !u.empty() && !stat(u.c_str(), &st) && S_ISREG(st.st_mode); }
 static bool dir_exists(const ustr &win) { struct stat st; std::string u = unix_path(win); return !u.empty() && !stat(u.c_str(), &st) && S_ISDIR(st.st_mode); }
-/* create a Windows directory and its parents */
+static int open_reg_ro_nb(const std::string &path, struct stat *st_out = nullptr)
+{
+    if (path.empty()) return -1;
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return -1; }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (st_out) *st_out = st;
+    return fd;
+}
+static int open_log_fd_safe(const std::string &path)
+{
+    if (path.empty()) return -1;
+    int fd;
+    do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return -1; }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    return fd;
+}
+static std::string find_ci_entry_fd(int dir_fd, const std::string &want)
+{
+    int dup_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
+    if (dup_fd < 0) return {};
+    DIR *d = fdopendir(dup_fd);
+    if (!d) { close(dup_fd); return {}; }
+    std::string match;
+    while (dirent *e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!strcasecmp(e->d_name, want.c_str())) {
+            match = e->d_name;
+            if (match == want) break;
+        }
+    }
+    closedir(d);
+    return match;
+}
+/* create a Windows directory and its parents iteratively without following symlinks */
 static bool make_dirs(const ustr &win)
 {
     ustr p = win;
+    for (char16_t &ch : p) if (ch == u'/') ch = u'\\';
     while (ends_with_bs(p) && p.size() > 3) p.pop_back();
-    if (dir_exists(p)) return true;
-    size_t s = p.find_last_of(u'\\');
-    if (s != ustr::npos && s > 2) make_dirs(p.substr(0, s));
-    if (k32<BOOL (WINAPI *)(const WCHAR *, void *)>("CreateDirectoryW")(wc(p), nullptr)) { rb_dir_created(p); return true; }
-    return dir_exists(p);
+    if (p.size() < 3 || p[1] != u':' || p[2] != u'\\') return false;
+    ustr root_w = p.substr(0, 3);
+    std::vector<ustr> comps;
+    for (size_t pos = 3; pos < p.size(); ) {
+        while (pos < p.size() && p[pos] == u'\\') pos++;
+        size_t end = p.find(u'\\', pos);
+        if (end == ustr::npos) end = p.size();
+        if (end > pos) {
+            ustr seg = p.substr(pos, end - pos);
+            if (!safe_component(seg)) return false;
+            comps.push_back(std::move(seg));
+            if (comps.size() > 128) return false;
+        }
+        pos = end;
+    }
+    std::string root_u = unix_path(root_w);
+    if (root_u.empty()) return false;
+    int cur = open(root_u.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur < 0) return false;
+    ustr cur_w = root_w;
+    for (const ustr &seg_w : comps) {
+        std::string seg = u8(seg_w);
+        if (seg.empty()) { close(cur); return false; }
+        int nxt = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nxt < 0 && errno == ENOENT) {
+            std::string match = find_ci_entry_fd(cur, seg);
+            if (!match.empty()) {
+                nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            } else {
+                if (mkdirat(cur, seg.c_str(), 0755) == 0) {
+                    ustr next_w = cur_w.size() == 3 ? (cur_w + seg_w) : (cur_w + u"\\" + seg_w);
+                    rb_dir_created(next_w);
+                } else if (errno != EEXIST) {
+                    close(cur);
+                    return false;
+                }
+                nxt = openat(cur, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+        }
+        close(cur);
+        if (nxt < 0) return false;
+        cur = nxt;
+        cur_w = cur_w.size() == 3 ? (cur_w + seg_w) : (cur_w + u"\\" + seg_w);
+    }
+    close(cur);
+    return true;
 }
 static ustr full_path(const ustr &p)
 {
@@ -222,8 +306,10 @@ static void log_write(bool raw, const char *text)
         path = ui.log_path;
     }
     if (path.empty()) return;
-    FILE *f = fopen(path.c_str(), "ae");
-    if (!f) return;
+    int fd = open_log_fd_safe(path);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "a");
+    if (!f) { close(fd); return; }
     time_t t = time(nullptr);
     struct tm tm;
     localtime_r(&t, &tm);
@@ -246,26 +332,62 @@ void Package::log(const char *fmt, ...)
         path = ui.log_path;
         gen = ui.log_gen;
     }
-    tt::ScopedLock fl(log_file.lock);
-    if (path.empty()) {
-        if (log_file.fp) { fclose(log_file.fp); log_file.fp = nullptr; log_file.path.clear(); }
-        return;
+    FILE *old_fp = nullptr;
+    bool need_open = false;
+    {
+        tt::ScopedLock fl(log_file.lock);
+        if (path.empty()) {
+            old_fp = log_file.fp;
+            log_file.fp = nullptr;
+            log_file.path.clear();
+        } else if (!log_file.fp || log_file.path != path || log_file.gen != gen) {
+            need_open = true;
+        }
     }
-    /* reopened after MsiEnableLog, even for the same path: it may have truncated the file */
-    if (!log_file.fp || log_file.path != path || log_file.gen != gen) {
-        if (log_file.fp) { fclose(log_file.fp); log_file.fp = nullptr; }
-        log_file.fp = fopen(path.c_str(), "ae");
-        if (!log_file.fp) { log_file.path.clear(); return; }
-        log_file.path = path;
-        log_file.gen = gen;
+    if (old_fp) { fclose(old_fp); return; }
+    if (path.empty()) return;
+    /* reopen off-lock with O_NONBLOCK|O_NOFOLLOW + S_ISREG so a FIFO cannot deadlock under log_file.lock */
+    FILE *new_fp = nullptr;
+    if (need_open) {
+        int fd = open_log_fd_safe(path);
+        if (fd >= 0) {
+            new_fp = fdopen(fd, "a");
+            if (!new_fp) close(fd);
+        }
+        if (!new_fp) {
+            tt::ScopedLock fl(log_file.lock);
+            old_fp = log_file.fp;
+            log_file.fp = nullptr;
+            log_file.path.clear();
+            fl.unlock();
+            if (old_fp) fclose(old_fp);
+            return;
+        }
     }
-    time_t t = time(nullptr);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
-    /* every line out now: the frame lines (log_write), nested runs and custom actions write the file
-     * through their own streams, and programs read the log while the package is open */
-    fflush(log_file.fp);
+    FILE *drop_fp = nullptr;
+    {
+        tt::ScopedLock fl(log_file.lock);
+        if (new_fp) {
+            if (!log_file.fp || log_file.path != path || log_file.gen != gen) {
+                drop_fp = log_file.fp;
+                log_file.fp = new_fp;
+                log_file.path = path;
+                log_file.gen = gen;
+            } else {
+                drop_fp = new_fp;
+            }
+        }
+        if (log_file.fp) {
+            time_t t = time(nullptr);
+            struct tm tm;
+            localtime_r(&t, &tm);
+            fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
+            /* every line out now: the frame lines (log_write), nested runs and custom actions write the file
+             * through their own streams, and programs read the log while the package is open */
+            fflush(log_file.fp);
+        }
+    }
+    if (drop_fp) fclose(drop_fp);
 }
 
 /* Windows' verbose log frames every engine run, failed ones too: "=== Verbose logging started: ... Calling
@@ -1315,7 +1437,7 @@ static int open_external_cab(Package *p, const ustr &srcdir, const InstallJob &j
 {
     path = srcdir + job.cabinet;
     std::string u = unix_path(path);
-    int fd = u.empty() ? -1 : open(u.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open_reg_ro_nb(u);
     if (fd >= 0 || job.label.empty()) return fd;
     ustr rel = srcdir.size() > 3 && srcdir[1] == u':' ? srcdir.substr(3) : ustr();
     DWORD drives = k32<DWORD (WINAPI *)(void)>("GetLogicalDrives")();
@@ -1329,7 +1451,7 @@ static int open_external_cab(Package *p, const ustr &srcdir, const InstallJob &j
         if (upper(wz(label)) != upper(job.label)) continue;
         for (const ustr &c : { root + rel + job.cabinet, root + job.cabinet }) {
             u = unix_path(c);
-            if (!u.empty() && (fd = open(u.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) { path = c; p->log("Cabinet %s: on disk %s", u8(job.cabinet).c_str(), u8(wz(label)).c_str()); break; }
+            if ((fd = open_reg_ro_nb(u)) >= 0) { path = c; p->log("Cabinet %s: on disk %s", u8(job.cabinet).c_str(), u8(wz(label)).c_str()); break; }
         }
     }
     return fd;
@@ -1481,7 +1603,7 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
         ~ActiveOut() { abort_close(); }
     };
     auto copy_file_atomic = [&](const std::string &src, const std::string &dst) -> bool {
-        int rfd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
+        int rfd = open_reg_ro_nb(src);
         if (rfd < 0) return false;
         std::string tmp = dst + ".tt-msi";
         unlink(tmp.c_str());
@@ -1791,13 +1913,21 @@ static NetAsmInfo net_asm_info(const ustr &file)
 {
     NetAsmInfo r;
     std::string u = unix_path(file);
-    FILE *f = u.empty() ? nullptr : fopen(u.c_str(), "rbe");
-    if (!f) return r;
+    struct stat st = {};
+    int fd = open_reg_ro_nb(u, &st);
+    if (fd < 0) return r;
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (64u << 20)) { close(fd); return r; }
     std::vector<uint8_t> d;
+    d.reserve((size_t)st.st_size);
     std::vector<uint8_t> buf(65536);
-    size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0 && d.size() < (64u << 20)) d.insert(d.end(), buf.data(), buf.data() + n);
-    fclose(f);
+    while (d.size() < (64u << 20)) {
+        ssize_t n;
+        do { n = read(fd, buf.data(), buf.size()); } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+        size_t take = std::min<size_t>((size_t)n, (64u << 20) - d.size());
+        d.insert(d.end(), buf.data(), buf.data() + take);
+    }
+    close(fd);
     tt_pe_view pe{};
     uint32_t cor_rva = 0;
     if (!tt_pe_parse(d.data(), d.size(), &pe) || !tt_pe_dir(&pe, 14u, &cor_rva, nullptr) || !cor_rva) return r;
@@ -1840,8 +1970,16 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
     if (manifest.empty() && !files.empty()) manifest = files[0].first;
     ustr arch = lower_ascii(get_id(u"processorarchitecture"));
     ustr win = with_bs(p->prop(u"WindowsFolder"));
+    if (win.empty() || !under_drive_c(win)) {
+        p->log("Assembly of component %s: WindowsFolder (%s) is outside C:\\: not %s", u8(comp).c_str(), u8(win).c_str(), remove ? "removed" : "installed");
+        return;
+    }
     schedule(p, [p, files, manifest, arch, win, name, ver, culture, token, remove]() {
-        NetAsmInfo info = net_asm_info(manifest);
+        if (!under_drive_c(win)) {
+            p->log("Assembly %s: WindowsFolder (%s) is outside C:\\", u8(name).c_str(), u8(win).c_str());
+            return (UINT)E_FUNCTION_FAILED;
+        }
+        NetAsmInfo info = (!manifest.empty() && under_drive_c(manifest)) ? net_asm_info(manifest) : NetAsmInfo{};
         /* removal: both caches may hold it (the file is gone by now); installation: the one its runtime uses */
         std::vector<ustr> dirs;
         for (int v4 = 1; v4 >= 0; v4--) {
@@ -1856,8 +1994,12 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
         }
         auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
         for (const ustr &dir : dirs) {
+            if (!under_drive_c(dir)) {
+                p->log("Assembly %s: target path %s is outside C:\\", u8(name).c_str(), u8(dir).c_str());
+                return (UINT)E_FUNCTION_FAILED;
+            }
             if (remove) {
-                for (auto &f : files) if (file_exists(dir + f.second)) delete_file(p, dir + f.second);
+                for (auto &f : files) if (safe_component(f.second) && under_drive_c(dir + f.second) && file_exists(dir + f.second)) delete_file(p, dir + f.second);
                 std::string u = unix_path(dir);
                 if (!u.empty() && rmdir(u.c_str()) == 0) {
                     while (!u.empty() && u.back() == '/') u.pop_back();
@@ -1865,8 +2007,15 @@ static void net_assembly(Package *p, const ustr &comp, const ustr &mkey, bool re
                 }
                 continue;
             }
-            make_dirs(dir);
+            if (!make_dirs(dir)) {
+                p->log("Assembly %s: cannot create %s", u8(name).c_str(), u8(dir).c_str());
+                return (UINT)E_FUNCTION_FAILED;
+            }
             for (auto &f : files) {
+                if (!safe_component(f.second) || !under_drive_c(dir + f.second) || !under_drive_c(f.first)) {
+                    p->log("Assembly %s: invalid file path", u8(name).c_str());
+                    return (UINT)E_FUNCTION_FAILED;
+                }
                 /* review 75 F10: as the assembly cache does, a file of the same identity that is there already stays
                  * when its file version is higher (a serviced assembly against an older package) */
                 if (file_exists(f.first) && file_exists(dir + f.second) && file_version(dir + f.second) > file_version(f.first)) {
@@ -1917,7 +2066,12 @@ static UINT act_assemblies(Package *p, bool remove)
     static const std::map<ustr, ustr> empty_names;
     static const std::vector<const File *> empty_files;
     ustr win = p->prop(u"WindowsFolder");
-    ustr sxs = win.empty() ? ustr() : with_bs(win) + u"winsxs\\";
+    ustr sxs;
+    if (!win.empty()) {
+        ustr w = with_bs(win);
+        if (under_drive_c(w) && under_drive_c(w + u"winsxs\\")) sxs = w + u"winsxs\\";
+        else p->log("WindowsFolder (%s) is outside C:\\: skipping global assembly publication", u8(win).c_str());
+    }
     ustr prod_b85 = encode_base85_guid(p->prop(u"ProductCode"));
     bool multi_feat = p->features.size() > 1;
     bool pm = p->per_machine();
@@ -1973,7 +2127,7 @@ static UINT act_assemblies(Package *p, bool remove)
                 });
             }
         }
-        if (local_app || win.empty()) continue;
+        if (local_app || sxs.empty()) continue;
         auto nit = asm_names.find(c->first);
         const std::map<ustr, ustr> &id_map = nit == asm_names.end() ? empty_names : nit->second;
         auto fit = files_by_comp.find(c->first);
@@ -2009,35 +2163,51 @@ static UINT act_assemblies(Package *p, bool remove)
             key = stem + S(hex);
         }
         ustr adir = sxs + key + u"\\", manifest = sxs + u"Manifests\\" + key + u".manifest";
+        if (!under_drive_c(adir) || !under_drive_c(manifest)) {
+            p->log("Assembly %s: WinSxS target is outside C:\\: not %s", u8(key).c_str(), remove ? "unpublished" : "published");
+            continue;
+        }
         std::vector<std::pair<ustr, ustr>> copies;   /* installed file -> its place in the assembly directory */
         ustr msrc;
+        bool bad_copy = false;
         for (const File *fp : comp_files) {
             if (fp->key == mkey) msrc = fp->target;
-            if (!in_place) copies.emplace_back(fp->target, adir + fp->name);
+            if (!in_place) {
+                if (!safe_component(fp->name) || !under_drive_c(adir + fp->name)) { bad_copy = true; break; }
+                copies.emplace_back(fp->target, adir + fp->name);
+            }
         }
+        if (bad_copy) { p->log("Assembly %s: file target outside C:\\", u8(key).c_str()); continue; }
         if (remove) {
-            schedule(p, [p, manifest, copies, adir]() {
+            schedule(p, [p, sxs, manifest, copies, adir]() {
+                if (!under_drive_c(sxs) || !under_drive_c(adir) || !under_drive_c(manifest)) return (UINT)E_FUNCTION_FAILED;
                 delete_file(p, manifest);
-                for (auto &cp : copies) delete_file(p, cp.second);
+                for (auto &cp : copies) if (under_drive_c(cp.second)) delete_file(p, cp.second);
                 if (!copies.empty()) { std::string u = unix_path(adir); if (!u.empty()) rmdir(u.c_str()); }
                 return (UINT)ERROR_SUCCESS;
             });
             continue;
         }
-        if (msrc.empty()) { p->log("Assembly %s: no manifest file (%s): not published", u8(key).c_str(), u8(mkey).c_str()); continue; }
+        if (msrc.empty() || !under_drive_c(msrc)) { p->log("Assembly %s: no valid manifest file (%s): not published", u8(key).c_str(), u8(mkey).c_str()); continue; }
         schedule(p, [p, sxs, adir, manifest, copies, msrc, key]() {
+            if (!under_drive_c(sxs) || !under_drive_c(sxs + u"Manifests\\") || !under_drive_c(adir) || !under_drive_c(manifest) || !under_drive_c(msrc)) {
+                p->log("Assembly %s: WinSxS target is outside C:\\", u8(key).c_str());
+                return (UINT)E_FUNCTION_FAILED;
+            }
             auto copy = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW");
             auto move = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW");
-            make_dirs(sxs + u"Manifests\\");
+            if (!make_dirs(sxs + u"Manifests\\")) { p->log("Assembly %s: cannot create Manifests dir", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
             if (!file_exists(msrc)) return (UINT)ERROR_SUCCESS;   /* InstallFiles kept what is there (same version): published before */
             if (!copy(wc(msrc), wc(manifest), FALSE)) { p->log("Assembly %s: cannot write its manifest %s", u8(key).c_str(), u8(manifest).c_str()); return (UINT)E_FUNCTION_FAILED; }
             /* a global assembly's files live in WinSxS only: they leave the component's directory */
-            if (!copies.empty()) make_dirs(adir);
-            for (auto &cp : copies)
+            if (!copies.empty() && !make_dirs(adir)) { p->log("Assembly %s: cannot create %s", u8(key).c_str(), u8(adir).c_str()); return (UINT)E_FUNCTION_FAILED; }
+            for (auto &cp : copies) {
+                if (!under_drive_c(cp.first) || !under_drive_c(cp.second)) { p->log("Assembly %s: file path outside C:\\", u8(key).c_str()); return (UINT)E_FUNCTION_FAILED; }
                 if (file_exists(cp.first) && !move(wc(cp.first), wc(cp.second), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
                     p->log("Assembly %s: cannot move %s", u8(key).c_str(), u8(cp.first).c_str());
                     return (UINT)E_FUNCTION_FAILED;
                 }
+            }
             p->log("Assembly %s published", u8(key).c_str());
             return (UINT)ERROR_SUCCESS;
         });
@@ -2758,16 +2928,23 @@ static UINT act_ini(Package *p, bool remove)
     auto clean_empty_ini = [](const ustr &file) {
         std::string up = unix_path(file);
         if (up.empty()) return;
+        int fd;
+        do { fd = open(up.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) return;
         struct stat st;
-        if (stat(up.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
-        if (st.st_size == 0) { unlink(up.c_str()); return; }
-        if (st.st_size > 4096) return;
-        FILE *f = fopen(up.c_str(), "rbe");
-        if (!f) return;
-        std::string data((size_t)st.st_size, '\0');
-        size_t n = fread(data.data(), 1, data.size(), f);
-        fclose(f);
-        data.resize(n);
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
+        if (st.st_size == 0) { close(fd); unlink(up.c_str()); return; }
+        if (st.st_size > 4096) { close(fd); return; }
+        std::string data;
+        char buf[4096];
+        for (;;) {
+            ssize_t r;
+            do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
+            if (r <= 0) break;
+            if (data.size() + (size_t)r > 4096) { close(fd); return; }
+            data.append(buf, (size_t)r);
+        }
+        close(fd);
         bool any_nonws = false;
         for (unsigned char ch : data) if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { any_nonws = true; break; }
         if (!any_nonws) unlink(up.c_str());
@@ -3358,7 +3535,7 @@ static UINT run_exe(Package *p, const ustr &cmdline, const ustr &dir, bool async
 static WORD pe_machine(const ustr &path)
 {
     std::string u = unix_path(path);
-    int fd = u.empty() ? -1 : open(u.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open_reg_ro_nb(u);
     if (fd < 0) return 0;
     uint8_t h[0x40];
     uint32_t pe = 0;
@@ -3719,14 +3896,17 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
         auto fi = p->file_index.find(source);
         if (fi != p->file_index.end()) {
             std::string up = unix_path(p->files[fi->second].target);
-            int fd = up.empty() ? -1 : open(up.c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
+            struct stat st = {};
+            int fd = open_reg_ro_nb(up, &st);
+            if (fd >= 0 && st.st_size >= 0 && (uint64_t)st.st_size <= (16u << 20)) {
                 std::string raw;
                 char buf[4096];
                 for (;;) {
                     ssize_t n = read(fd, buf, sizeof buf);
-                    if (n > 0) raw.append(buf, (size_t)n);
-                    else if (n < 0 && errno == EINTR) continue;
+                    if (n > 0) {
+                        if (raw.size() + (size_t)n > (16u << 20)) { raw.clear(); break; }
+                        raw.append(buf, (size_t)n);
+                    } else if (n < 0 && errno == EINTR) continue;
                     else break;
                 }
                 close(fd);
@@ -3734,6 +3914,8 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                     code.assign((const char16_t *)(raw.data() + 2), (raw.size() - 2) / 2);
                 else
                     code = ansi_to_u16(raw.c_str());
+            } else if (fd >= 0) {
+                close(fd);
             }
         }
         entry = target;

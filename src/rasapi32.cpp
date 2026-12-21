@@ -902,38 +902,42 @@ template <typename C> bool is_pw_handle(const C *s, size_t cap)
 template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD *count)
 {
     if (!cb || !count || !writable(cb, sizeof *cb) || !writable(count, sizeof *count)) return ERROR_INVALID_PARAMETER;
-    if (buf && !readable(buf, sizeof(DWORD))) return ERROR_INVALID_SIZE;
-    if (buf && (!conn_size<C>(buf->dwSize) || *cb < buf->dwSize)) return ERROR_INVALID_SIZE;
-    pthread_mutex_lock(&ras_conn_lock);
-    DWORD n = (DWORD)ras_conns.size();
+    DWORD in_cb = *cb;
+    DWORD esz = (DWORD)sizeof(rasconn<C>);
+    if (buf) {
+        if (!readable(buf, sizeof(DWORD))) return ERROR_INVALID_SIZE;
+        esz = buf->dwSize;
+        if (!conn_size<C>(esz) || in_cb < esz) return ERROR_INVALID_SIZE;
+    }
+    std::vector<ras_active_conn> snap;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        snap = ras_conns;
+    }
+    DWORD n = (DWORD)snap.size();
     if (!n) {
-        pthread_mutex_unlock(&ras_conn_lock);
         *cb = 0;
         *count = 0;
         return 0;
     }
-    DWORD esz = buf ? buf->dwSize : (DWORD)sizeof(rasconn<C>);
-    DWORD need = n * esz;
-    if (!buf || *cb < need) {
-        pthread_mutex_unlock(&ras_conn_lock);
+    uint64_t need64 = (uint64_t)n * (uint64_t)esz;
+    if (need64 > 0xFFFFFFFFu) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD need = (DWORD)need64;
+    if (!buf || in_cb < need) {
         *cb = need;
         *count = n;
         return ERROR_BUFFER_TOO_SMALL;
     }
-    if (!writable(buf, need)) {
-        pthread_mutex_unlock(&ras_conn_lock);
-        return ERROR_INVALID_PARAMETER;
-    }
+    if (!writable(buf, need)) return ERROR_INVALID_PARAMETER;
     for (DWORD i = 0; i < n; i++) {
         auto *dst = (rasconn<C> *)((BYTE *)buf + (size_t)i * esz);
         memset(dst, 0, esz);
         dst->dwSize = esz;
-        dst->hrasconn = ras_conns[i].handle;
-        copy_wstr_to(dst->szEntryName, MAX_ENTRY + 1, ras_conns[i].entry_name);
-        copy_wstr_to(dst->szDeviceType, MAX_DEVTYPE + 1, ras_conns[i].device_type);
-        copy_wstr_to(dst->szDeviceName, MAX_DEVNAME + 1, ras_conns[i].device_name);
+        dst->hrasconn = snap[i].handle;
+        copy_wstr_to(dst->szEntryName, MAX_ENTRY + 1, snap[i].entry_name);
+        copy_wstr_to(dst->szDeviceType, MAX_DEVTYPE + 1, snap[i].device_type);
+        copy_wstr_to(dst->szDeviceName, MAX_DEVNAME + 1, snap[i].device_name);
     }
-    pthread_mutex_unlock(&ras_conn_lock);
     *cb = need;
     *count = n;
     return 0;
@@ -945,8 +949,13 @@ template <typename C> static DWORD enum_entries(const C *reserved, const C *book
 {
     if (reserved) return ERROR_NOT_SUPPORTED;
     if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
-    if (e && !readable(e, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    if (e && (!entry_size<C>(e->dwSize) || *cb < sizeof(DWORD))) return ERROR_INVALID_SIZE;
+    DWORD in_cb = *cb;
+    DWORD esz = (DWORD)sizeof *e;
+    if (e) {
+        if (!readable(e, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+        esz = e->dwSize;
+        if (!entry_size<C>(esz) || in_cb < sizeof(DWORD)) return ERROR_INVALID_SIZE;
+    }
     wstr wb(book);
     if (wb.invalid) return ERROR_INVALID_PARAMETER;
     std::vector<pbk::file> books;
@@ -958,11 +967,10 @@ template <typename C> static DWORD enum_entries(const C *reserved, const C *book
             std::u16string nm = f.name((int)i);
             if (!nm.empty()) all.push_back({ &f, std::move(nm) });
         }
-    DWORD esz = e ? e->dwSize : (DWORD)sizeof *e;
     uint64_t need = (uint64_t)esz * all.size();
     if (need > 0xFFFFFFFFu) return ERROR_NOT_ENOUGH_MEMORY;
     if (all.empty()) { *cb = 0; *n = 0; return 0; }
-    if (!e || *cb < need) { *cb = (DWORD)need; *n = (DWORD)all.size(); return ERROR_BUFFER_TOO_SMALL; }
+    if (!e || in_cb < need) { *cb = (DWORD)need; *n = (DWORD)all.size(); return ERROR_BUFFER_TOO_SMALL; }
     if (!writable(e, (size_t)need)) return ERROR_INVALID_PARAMETER;
     for (size_t i = 0; i < all.size(); i++) {
         auto *d = (rasentryname<C> *)((BYTE *)e + i * esz);
@@ -993,10 +1001,14 @@ template <typename C> static DWORD enum_devices(rasdevinfo<C> *d, DWORD *cb, DWO
     };
     constexpr DWORD kCount = (DWORD)(sizeof(kDevs) / sizeof(kDevs[0]));
     if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
-    if (d && !readable(d, sizeof(DWORD))) return ERROR_INVALID_SIZE;
-    if (d && (d->dwSize != sizeof *d || *cb < sizeof *d)) return ERROR_INVALID_SIZE;
+    DWORD in_cb = *cb;
+    if (d) {
+        if (!readable(d, sizeof(DWORD))) return ERROR_INVALID_SIZE;
+        DWORD dsz = d->dwSize;
+        if (dsz != sizeof *d || in_cb < sizeof *d) return ERROR_INVALID_SIZE;
+    }
     DWORD need = kCount * (DWORD)sizeof(*d);
-    if (!d || *cb < need) { *cb = need; *n = kCount; return ERROR_BUFFER_TOO_SMALL; }
+    if (!d || in_cb < need) { *cb = need; *n = kCount; return ERROR_BUFFER_TOO_SMALL; }
     if (!writable(d, need)) return ERROR_INVALID_PARAMETER;
     for (DWORD i = 0; i < kCount; i++) {
         memset(&d[i], 0, sizeof(d[i]));
@@ -1013,27 +1025,33 @@ static WINAPI DWORD tt_RasEnumDevicesA(rasdevinfo<char> *d, DWORD *cb, DWORD *n)
 template <typename C> static DWORD conn_status(HANDLE h, rasconnstatus<C> *s)
 {
     if (!h) return ERROR_INVALID_HANDLE;
-    if (!s) return ERROR_INVALID_PARAMETER;
-    if (!status_size<C>(s->dwSize)) return ERROR_INVALID_SIZE;
+    if (!s || !readable(s, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD sz = s->dwSize;
+    if (!status_size<C>(sz)) return ERROR_INVALID_SIZE;
+    if (!writable(s, sz)) return ERROR_INVALID_PARAMETER;
     if (h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    pthread_mutex_lock(&ras_conn_lock);
-    for (const auto &c : ras_conns) {
-        if (c.handle == h) {
-            DWORD sz = s->dwSize;
-            memset(s, 0, sz);
-            s->dwSize = sz;
-            s->rasconnstate = c.state;
-            s->dwError = c.err;
-            copy_wstr_to(s->szDeviceType, MAX_DEVTYPE + 1, c.device_type);
-            copy_wstr_to(s->szDeviceName, MAX_DEVNAME + 1, c.device_name);
-            if (sz >= offsetof(rasconnstatus<C>, szPhoneNumber) + sizeof(s->szPhoneNumber))
-                copy_wstr_to(s->szPhoneNumber, MAX_PHONE + 1, c.phone_number);
-            pthread_mutex_unlock(&ras_conn_lock);
-            return 0;
+    ras_active_conn rec = {};
+    bool found = false;
+    {
+        tt::ScopedLock lk(ras_conn_lock);
+        for (const auto &c : ras_conns) {
+            if (c.handle == h) {
+                rec = c;
+                found = true;
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&ras_conn_lock);
-    return ERROR_INVALID_HANDLE;
+    if (!found) return ERROR_INVALID_HANDLE;
+    memset(s, 0, sz);
+    s->dwSize = sz;
+    s->rasconnstate = rec.state;
+    s->dwError = rec.err;
+    copy_wstr_to(s->szDeviceType, MAX_DEVTYPE + 1, rec.device_type);
+    copy_wstr_to(s->szDeviceName, MAX_DEVNAME + 1, rec.device_name);
+    if (sz >= offsetof(rasconnstatus<C>, szPhoneNumber) + sizeof(s->szPhoneNumber))
+        copy_wstr_to(s->szPhoneNumber, MAX_PHONE + 1, rec.phone_number);
+    return 0;
 }
 static WINAPI DWORD tt_RasGetConnectStatusW(HANDLE h, rasconnstatus<WCHAR> *s) { return conn_status(h, s); }
 static WINAPI DWORD tt_RasGetConnectStatusA(HANDLE h, rasconnstatus<char> *s) { return conn_status(h, s); }
@@ -1042,7 +1060,7 @@ static WINAPI DWORD tt_RasHangUpA(HANDLE h) { return ras_hangup(h); }
 static WINAPI DWORD tt_RasGetConnectionStatistics(HANDLE h, ras_stats *s)
 {
     (void)h;
-    if (!s) return ERROR_INVALID_PARAMETER;
+    if (!s || !readable(s, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     return s->dwSize != sizeof *s ? ERROR_INVALID_SIZE : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_RasGetLinkStatistics(HANDLE h, DWORD sub, ras_stats *s) { (void)sub; return tt_RasGetConnectionStatistics(h, s); }

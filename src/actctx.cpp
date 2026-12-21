@@ -310,7 +310,7 @@ void tt_actctx_fiber_free(void *state)
 
 /* the live contexts: a handle is looked up, never dereferenced first (a probe of the memory cost
  * ~500 ns per Activate/Deactivate pair, and a readable block holding the magic passed) */
-static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const actctx *> &live()
 {
     static std::unordered_set<const actctx *> *s = new std::unordered_set<const actctx *>;
@@ -324,10 +324,9 @@ static actctx *ctx_ref(HANDLE h)
 {
     actctx *c = (actctx *)h;
     if (!c || c == (actctx *)INVALID_HANDLE_VALUE) return nullptr;
-    pthread_mutex_lock(&live_lock);
+    tt::ScopedRdLock lk(live_lock);
     bool ok = live().count(c) != 0;
     if (ok) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-    pthread_mutex_unlock(&live_lock);
     return ok ? c : nullptr;
 }
 static void ctx_release(actctx *c)
@@ -335,10 +334,12 @@ static void ctx_release(actctx *c)
     if (!c) return;
     for (LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE); r > 1; )   /* not the last: no lock */
         if (__atomic_compare_exchange_n(&c->refs, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
-    pthread_mutex_lock(&live_lock);
-    bool last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-    if (last) live().erase(c);
-    pthread_mutex_unlock(&live_lock);
+    bool last = false;
+    {
+        tt::ScopedWrLock lk(live_lock);
+        last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+        if (last) live().erase(c);
+    }
     if (last) { tt::kill_magic(c->magic); free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs; free(c); }
 }
 /* ReleaseActCtx on a handle: the lookup and the release are one step too */
@@ -346,10 +347,11 @@ static void ctx_release_handle(HANDLE h)
 {
     actctx *c = (actctx *)h;
     if (!c || c == (actctx *)INVALID_HANDLE_VALUE) return;
-    pthread_mutex_lock(&live_lock);
     bool last = false;
-    if (live().count(c) && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
-    pthread_mutex_unlock(&live_lock);
+    {
+        tt::ScopedWrLock lk(live_lock);
+        if (live().count(c) && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
+    }
     if (last) { tt::kill_magic(c->magic); free(c->source); free(c->asm_dir); free(c->manifest); delete c->sxs; free(c); }
 }
 
@@ -377,17 +379,37 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len, DWORD *why 
     *len = n;
     return m;
 }
+static int open_reg_ro_nb(const char *path, struct stat *st_out)
+{
+    if (!path || !path[0]) return -1;
+    int fd;
+    do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (st_out) *st_out = st;
+    return fd;
+}
 static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why = nullptr)
 {
     tt::U8 u(path);
     char *p = tt_win_to_unix(u.c_str());
-    FILE *f = p ? fopen(p, "rbe") : nullptr;
+    struct stat st = {};
+    int fd = open_reg_ro_nb(p, &st);
     free(p);
-    if (!f) { if (why) *why = ERROR_FILE_NOT_FOUND; return nullptr; }
+    if (fd < 0) { if (why) *why = ERROR_FILE_NOT_FOUND; return nullptr; }
     char head[2] = {};
-    size_t got = fread(head, 1, 2, f);
+    size_t got = 0;
+    while (got < 2) {
+        ssize_t r = read(fd, head + got, 2 - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
     if (got == 2 && head[0] == 'M' && head[1] == 'Z') {   /* a PE file: its manifest resource */
-        fclose(f);
+        close(fd);
         typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
         typedef BOOL (WINAPI *free_t)(HMODULE);
         lle_t lle = (lle_t)tt_builtin_lookup("kernel32", "LoadLibraryExW");
@@ -401,15 +423,13 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWOR
         if (!r && why) *why = rwhy ? rwhy : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */;
         return r;
     }
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    char *m = n > 0 && n < (64 << 20) ? (char *)malloc((size_t)n + 1) : nullptr;
+    char *m = st.st_size > 0 && (uint64_t)st.st_size < (64u << 20) ? (char *)malloc((size_t)st.st_size + 1) : nullptr;
     if (m) {
-        fseek(f, 0, SEEK_SET);
-        if (fread(m, 1, (size_t)n, f) != (size_t)n) { free(m); m = nullptr; }
-        else { m[n] = 0; *len = (size_t)n; }
+        size_t n = (size_t)st.st_size;
+        if (!tt_pread_all(fd, m, n, 0)) { free(m); m = nullptr; }
+        else { m[n] = 0; *len = n; }
     }
-    fclose(f);
+    close(fd);
     if (!m && why) *why = 14001 /* ERROR_SXS_CANT_GEN_ACTCTX */;
     return m;
 }
@@ -428,19 +448,18 @@ static void load_process_manifest(void)
     char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
     if (!m && tt_main_module && tt_main_module->unix_path) {
         std::string mpath = std::string(tt_main_module->unix_path) + ".manifest";
-        FILE *mf = fopen(mpath.c_str(), "rbe");
-        if (mf) {
-            fseek(mf, 0, SEEK_END);
-            long sz = ftell(mf);
-            if (sz > 0 && sz < (64 << 20)) {
-                m = (char *)malloc((size_t)sz + 1);
+        struct stat st = {};
+        int fd = open_reg_ro_nb(mpath.c_str(), &st);
+        if (fd >= 0) {
+            if (st.st_size > 0 && (uint64_t)st.st_size < (64u << 20)) {
+                size_t sz = (size_t)st.st_size;
+                m = (char *)malloc(sz + 1);
                 if (m) {
-                    fseek(mf, 0, SEEK_SET);
-                    if (fread(m, 1, (size_t)sz, mf) == (size_t)sz) { m[sz] = 0; n = (size_t)sz; }
+                    if (tt_pread_all(fd, m, sz, 0)) { m[sz] = 0; n = sz; }
                     else { free(m); m = nullptr; }
                 }
             }
-            fclose(mf);
+            close(fd);
         }
     }
     if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
@@ -515,12 +534,22 @@ static std::string child_ci(const std::string &dir, const std::string &name)
 }
 static bool read_file(const std::string &path, std::string &out)
 {
-    FILE *f = fopen(path.c_str(), "rbe");
-    if (!f) return false;
-    char buf[8192]; size_t n;
+    struct stat st = {};
+    int fd = open_reg_ro_nb(path.c_str(), &st);
+    if (fd < 0) return false;
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (16u << 20)) { close(fd); return false; }
     out.clear();
-    while ((n = fread(buf, 1, sizeof buf, f)) > 0) { out.append(buf, n); if (out.size() > (16u << 20)) break; }
-    fclose(f);
+    out.reserve((size_t)st.st_size);
+    char buf[8192];
+    for (;;) {
+        ssize_t n;
+        do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
+        if (n < 0) { close(fd); out.clear(); return false; }
+        if (n == 0) break;
+        if (out.size() > (16u << 20) - (size_t)n) { close(fd); out.clear(); return false; }
+        out.append(buf, (size_t)n);
+    }
+    close(fd);
     return !out.empty() && out.size() <= (16u << 20);
 }
 static bool parse_version(const char *v, uint64_t *out)
@@ -717,10 +746,10 @@ static bool manifest_files(const std::string &path, const sxs_identity &want, bo
 /* Lock-free PE .rsrc reader for private assembly DLLs (avoids LoadLibraryExW/tt_loader_lock under sxs_lock). */
 static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &xml_out)
 {
-    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st = {};
+    int fd = open_reg_ro_nb(unix_path.c_str(), &st);
     if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x40) { close(fd); return false; }
+    if (st.st_size < 0x40) { close(fd); return false; }
     uint64_t fsize = (uint64_t)st.st_size;
     size_t hdr_len = fsize < 65536u ? (size_t)fsize : 65536u;
     std::vector<uint8_t> hdr(hdr_len);
@@ -2174,15 +2203,17 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
             tt_set_last_error(ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET);
             return INVALID_HANDLE_VALUE;
         }
-        pthread_mutex_lock(&live_lock);
-        live().insert(c);
-        pthread_mutex_unlock(&live_lock);
+        {
+            tt::ScopedWrLock lk(live_lock);
+            live().insert(c);
+        }
         tt_set_last_error(0);
         return nullptr;   /* Win11: CreateActCtx(ACTCTX_FLAG_SET_PROCESS_DEFAULT) returns NULL on success */
     }
-    pthread_mutex_lock(&live_lock);
-    live().insert(c);
-    pthread_mutex_unlock(&live_lock);
+    {
+        tt::ScopedWrLock lk(live_lock);
+        live().insert(c);
+    }
     tt_set_last_error(0);
     return (HANDLE)c;
 }
@@ -3186,9 +3217,10 @@ static WINAPI NTSTATUS tt_RtlCreateActivationContext(ULONG Flags, const void *Da
         actctx *c = (actctx *)calloc(1, sizeof *c);
         if (!c) return (NTSTATUS)0xC0000017;
         c->magic = ACTCTX_MAGIC; c->refs = 1;
-        pthread_mutex_lock(&live_lock);
-        live().insert(c);
-        pthread_mutex_unlock(&live_lock);
+        {
+            tt::ScopedWrLock lk(live_lock);
+            live().insert(c);
+        }
         *ActCtx = (HANDLE)c;
         return 0;
     }

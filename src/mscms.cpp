@@ -362,14 +362,41 @@ bool write_file_raw(const char *path, const std::vector<BYTE> &data)
 
 void ensure_color_dir_exists(std::string &out_dir)
 {
-    char *dir = tt_win_to_unix(COLOR_DIR);
-    if (!dir) return;
-    for (char *c = dir + 1; *c; c++) {
-        if (*c == '/') { *c = 0; mkdir(dir, 0755); *c = '/'; }
+    char *c_root = tt_win_to_unix("C:\\");
+    if (!c_root) return;
+    int cur = open(c_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    std::string built(c_root);
+    free(c_root);
+    if (cur < 0) return;
+    while (!built.empty() && built.back() == '/') built.pop_back();
+    static const char *const kParts[] = { "windows", "system32", "spool", "drivers", "color" };
+    for (const char *seg : kParts) {
+        std::string name = seg;
+        int nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nxt < 0 && errno == ENOENT) {
+            int dup_fd = fcntl(cur, F_DUPFD_CLOEXEC, 0);
+            if (dup_fd >= 0) {
+                if (DIR *d = fdopendir(dup_fd)) {
+                    while (dirent *e = readdir(d)) {
+                        if (!strcasecmp(e->d_name, seg)) { name = e->d_name; break; }
+                    }
+                    closedir(d);
+                } else close(dup_fd);
+            }
+            nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (nxt < 0 && errno == ENOENT) {
+                if (mkdirat(cur, name.c_str(), 0755) == 0 || errno == EEXIST)
+                    nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+        }
+        close(cur);
+        if (nxt < 0) return;
+        cur = nxt;
+        built += "/";
+        built += name;
     }
-    mkdir(dir, 0755);
-    out_dir = dir;
-    free(dir);
+    close(cur);
+    out_dir = std::move(built);
 }
 
 /* Build a valid minimal ICC v2 sRGB profile when no host sRGB file is present */
@@ -1568,34 +1595,47 @@ static WINAPI BOOL tt_GetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock plk(p->mu);
-    IccTagEntry e;
+    DWORD in_sz = *size;
     bool is_ref = false;
-    if (!find_icc_tag(p->data, tag, e, &is_ref)) {
-        tt_set_last_error(2012 /* ERROR_TAG_NOT_FOUND */);
-        return FALSE;
+    DWORD tag_size = 0;
+    DWORD avail = 0;
+    DWORD copy = 0;
+    std::vector<BYTE> snap;
+    {
+        tt::ScopedLock plk(p->mu);
+        IccTagEntry e;
+        if (!find_icc_tag(p->data, tag, e, &is_ref)) {
+            tt_set_last_error(2012 /* ERROR_TAG_NOT_FOUND */);
+            return FALSE;
+        }
+        tag_size = e.size;
+        if (offset <= e.size) {
+            avail = e.size - offset;
+            if (buf) {
+                copy = in_sz < avail ? in_sz : avail;
+                if (copy) snap.assign(p->data.data() + e.offset + offset, p->data.data() + e.offset + offset + copy);
+            }
+        }
     }
     if (ref) *ref = is_ref ? TRUE : FALSE;
-    if (offset > e.size) {
+    if (offset > tag_size) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    DWORD avail = e.size - offset;
     if (!buf) {
-        *size = e.size;
+        *size = tag_size;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (*size < avail) {
-        DWORD copy = *size;
+    if (in_sz < avail) {
         if (copy && !tt_mem_writable(buf, copy)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (copy) memcpy(buf, p->data.data() + e.offset + offset, copy);
+        if (copy) memcpy(buf, snap.data(), copy);
         *size = avail;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     if (avail && !tt_mem_writable(buf, avail)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (avail) memcpy(buf, p->data.data() + e.offset + offset, avail);
+    if (avail) memcpy(buf, snap.data(), avail);
     *size = avail;
     return TRUE;
 }
