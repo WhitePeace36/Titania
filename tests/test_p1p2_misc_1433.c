@@ -48,6 +48,59 @@ typedef struct IAppCtxFullVtbl {
 } IAppCtxFullVtbl;
 struct IAppCtxFull { const IAppCtxFullVtbl *lpVtbl; };
 
+/* Minimal guest-implemented COM IApplicationContext and IAssemblyName to exercise tt::AppCall + slot probing. */
+typedef struct {
+    const IAppCtxFullVtbl *lpVtbl;
+    const WCHAR *appbase;
+    int get_calls;
+} GuestAppCtx;
+
+static HRESULT STDMETHODCALLTYPE gctx_qi(IAppCtxFull *s, REFIID r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG   STDMETHODCALLTYPE gctx_ar(IAppCtxFull *s) { (void)s; return 1; }
+static ULONG   STDMETHODCALLTYPE gctx_rl(IAppCtxFull *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE gctx_get(IAppCtxFull *s, LPCWSTR key, LPVOID pv, LPDWORD pcb, DWORD flags)
+{
+    (void)flags;
+    GuestAppCtx *g = (GuestAppCtx *)s;
+    g->get_calls++;
+    if (!key || !pcb || _wcsicmp(key, L"APPBASE") != 0 || !g->appbase) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    DWORD need = (DWORD)((wcslen(g->appbase) + 1) * sizeof(WCHAR));
+    DWORD cap = *pcb;
+    *pcb = need;
+    if (!pv || cap < need) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(pv, g->appbase, need);
+    return S_OK;
+}
+static const IAppCtxFullVtbl kGuestAppCtxVtbl = {
+    gctx_qi, gctx_ar, gctx_rl, NULL, NULL, NULL, gctx_get, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+typedef struct {
+    const IAssemblyNameVtbl *lpVtbl;
+    const WCHAR *name;
+    int getprop_calls;
+} GuestAsmName;
+
+static HRESULT STDMETHODCALLTYPE gnm_qi(IAssemblyName *s, REFIID r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG   STDMETHODCALLTYPE gnm_ar(IAssemblyName *s) { (void)s; return 1; }
+static ULONG   STDMETHODCALLTYPE gnm_rl(IAssemblyName *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE gnm_getprop(IAssemblyName *s, DWORD id, LPVOID pv, LPDWORD pcb)
+{
+    GuestAsmName *g = (GuestAsmName *)s;
+    g->getprop_calls++;
+    if (id == ASM_NAME_NAME && g->name && pv && pcb) {
+        DWORD need = (DWORD)((wcslen(g->name) + 1) * sizeof(WCHAR));
+        if (*pcb < need) { *pcb = need; return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER); }
+        memcpy(pv, g->name, need);
+        *pcb = need;
+        return S_OK;
+    }
+    return S_FALSE;
+}
+static const IAssemblyNameVtbl kGuestAsmNameVtbl = {
+    gnm_qi, gnm_ar, gnm_rl, NULL, gnm_getprop, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
 static BOOL write_min_clr_dll(const WCHAR *path, const char *asm_name,
                               WORD v0, WORD v1, WORD v2, WORD v3,
                               const char *clr_ver, BOOL signed_pk)
@@ -179,6 +232,31 @@ static void test_fusion_prebind(void *noaccess, const WCHAR *tmpdir)
     post = (IAssemblyName *)(uintptr_t)0xdead;
     CHECK(pPreBindEx(ctx, empty_nm, NULL, L"v4.0.30319", &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx empty name");
 
+    /* Readable zeroed / bad-vtable / bad-slot COM objects (must fail cleanly without faulting) */
+    void *zero_obj = NULL;
+    void *bad_vtbl_obj = noaccess;
+    void *bad_slots[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    void *bad_slot_obj = bad_slots;
+    void *noaccess_slots[8] = { noaccess, noaccess, noaccess, noaccess, noaccess, noaccess, noaccess, noaccess };
+    void *noaccess_slot_obj = noaccess_slots;
+
+    post = (IAssemblyName *)(uintptr_t)0xdead;
+    CHECK(pPreBindEx((IAppCtxFull *)&zero_obj, nm, NULL, NULL, &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx zero-vtbl ctx");
+    post = (IAssemblyName *)(uintptr_t)0xdead;
+    CHECK(pPreBindEx((IAppCtxFull *)&bad_vtbl_obj, nm, NULL, NULL, &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx noaccess-vtbl ctx");
+    post = (IAssemblyName *)(uintptr_t)0xdead;
+    CHECK(pPreBindEx((IAppCtxFull *)&bad_slot_obj, nm, NULL, NULL, &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx null-slot ctx");
+    post = (IAssemblyName *)(uintptr_t)0xdead;
+    CHECK(pPreBindEx((IAppCtxFull *)&noaccess_slot_obj, nm, NULL, NULL, &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx noaccess-slot ctx");
+    post = (IAssemblyName *)(uintptr_t)0xdead;
+    CHECK(pPreBindEx(ctx, (IAssemblyName *)&zero_obj, NULL, NULL, &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx zero-vtbl name");
+    post = (IAssemblyName *)(uintptr_t)0xdead;
+    CHECK(pPreBindEx(ctx, (IAssemblyName *)&bad_slot_obj, NULL, NULL, &post, NULL) == E_INVALIDARG && post == NULL, "PreBindEx null-slot name");
+    CHECK(ctx->lpVtbl->SetContextNameObject(ctx, (IAssemblyName *)&zero_obj) == E_POINTER, "SetContextNameObject zero-vtbl -> E_POINTER");
+    CHECK(ctx->lpVtbl->SetContextNameObject(ctx, (IAssemblyName *)&bad_slot_obj) == E_POINTER, "SetContextNameObject null-slot -> E_POINTER");
+    CHECK(IAssemblyName_IsEqual(nm, (IAssemblyName *)&zero_obj, ASM_CMPF_NAME) == S_FALSE, "IsEqual zero-vtbl -> S_FALSE");
+    CHECK(IAssemblyName_IsEqual(nm, (IAssemblyName *)&bad_slot_obj, ASM_CMPF_NAME) == S_FALSE, "IsEqual null-slot -> S_FALSE");
+
     /* Not-found assembly */
     post = (IAssemblyName *)(uintptr_t)0xdead;
     CHECK(pPreBindEx(ctx, nm, NULL, L"v4.0.30319", &post, NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && post == NULL,
@@ -187,18 +265,21 @@ static void test_fusion_prebind(void *noaccess, const WCHAR *tmpdir)
     CHECK(pPreBind(ctx, nm, NULL, &post, NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && post == NULL,
           "PreBind missing -> FILE_NOT_FOUND");
 
-    /* Path-traversal simple name rejected */
-    IAssemblyName *trav = NULL;
-    if (pCreateName(&trav, NULL, 0, NULL) == S_OK && trav) {
-        const WCHAR *bad_stem = L"..\\evil";
-        IAssemblyName_SetProperty(trav, ASM_NAME_NAME, (void *)bad_stem, (DWORD)((wcslen(bad_stem) + 1) * sizeof(WCHAR)));
-        post = (IAssemblyName *)(uintptr_t)0xdead;
-        CHECK(pPreBind(ctx, trav, NULL, &post, NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && post == NULL,
-              "PreBind path traversal rejected");
-        IAssemblyName_Release(trav);
+    /* Path-traversal and unsafe path components rejected via is_safe_path_component */
+    static const WCHAR *const kUnsafeStems[] = { L"..\\evil", L"foo*", L"foo." };
+    for (size_t ui = 0; ui < sizeof(kUnsafeStems) / sizeof(kUnsafeStems[0]); ui++) {
+        IAssemblyName *trav = NULL;
+        if (pCreateName(&trav, NULL, 0, NULL) == S_OK && trav) {
+            IAssemblyName_SetProperty(trav, ASM_NAME_NAME, (void *)kUnsafeStems[ui],
+                                      (DWORD)((wcslen(kUnsafeStems[ui]) + 1) * sizeof(WCHAR)));
+            post = (IAssemblyName *)(uintptr_t)0xdead;
+            CHECK(pPreBind(ctx, trav, NULL, &post, NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && post == NULL,
+                  "PreBind unsafe stem rejected (%u)", (unsigned)ui);
+            IAssemblyName_Release(trav);
+        }
     }
 
-    /* Private assembly resolution via APPBASE */
+    /* Private assembly resolution via APPBASE (both builtin and guest-implemented COM objects via tt::AppCall) */
     WCHAR priv_path[MAX_PATH];
     swprintf(priv_path, MAX_PATH, L"%ls\\TitaniaPriv1433.dll", tmpdir);
     CHECK(write_min_clr_dll(priv_path, "TitaniaPriv1433", 2, 3, 4, 5, "v4.0.30319", FALSE), "write private CLR dll");
@@ -221,16 +302,27 @@ static void test_fusion_prebind(void *noaccess, const WCHAR *tmpdir)
         IAssemblyName_Release(priv_ref);
     }
 
-    /* Strong-named GAC resolution via InstallAssembly -> PreBindAssembly & PreBindAssemblyEx */
-    WCHAR gac_src[MAX_PATH];
+    GuestAppCtx gctx_obj = { &kGuestAppCtxVtbl, tmpdir, 0 };
+    GuestAsmName gnm_obj = { &kGuestAsmNameVtbl, L"TitaniaPriv1433", 0 };
+    post = NULL;
+    HRESULT ghr = pPreBindEx((IAppCtxFull *)&gctx_obj, (IAssemblyName *)&gnm_obj, NULL, L"v4.0.30319", &post, NULL);
+    CHECK(ghr == S_OK && post != NULL && gctx_obj.get_calls > 0 && gnm_obj.getprop_calls > 0,
+          "PreBindEx guest COM objects hr=0x%08lx get=%d prop=%d", (unsigned long)ghr, gctx_obj.get_calls, gnm_obj.getprop_calls);
+    if (post) IAssemblyName_Release(post);
+
+    /* Strong-named GAC resolution via InstallAssembly -> PreBindAssembly & PreBindAssemblyEx + v2 vs v10.0 preference */
+    WCHAR gac_src[MAX_PATH], gac_v2_src[MAX_PATH];
     swprintf(gac_src, MAX_PATH, L"%ls\\TitaniaGac1433.dll", tmpdir);
-    CHECK(write_min_clr_dll(gac_src, "TitaniaGac1433", 3, 1, 4, 1, "v4.0.30319", TRUE), "write signed CLR dll");
+    swprintf(gac_v2_src, MAX_PATH, L"%ls\\TitaniaGac1433_v2.dll", tmpdir);
+    CHECK(write_min_clr_dll(gac_src, "TitaniaGac1433", 4, 1, 0, 0, "v4.0.30319", TRUE), "write signed v4 CLR dll");
+    CHECK(write_min_clr_dll(gac_v2_src, "TitaniaGac1433", 2, 0, 0, 0, "v2.0.50727", TRUE), "write signed v2 CLR dll");
     IAssemblyCache *cache = NULL;
     CHECK(pCreateCache(&cache, 0) == S_OK && cache != NULL, "CreateAssemblyCache");
     if (cache) {
         HRESULT ihr = IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, gac_src, NULL);
-        CHECK(ihr == S_OK, "InstallAssembly GAC hr=0x%08lx", (unsigned long)ihr);
-        if (ihr == S_OK) {
+        HRESULT ihr2 = IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, gac_v2_src, NULL);
+        CHECK(ihr == S_OK && ihr2 == S_OK, "InstallAssembly GAC v4/v2 hr=0x%08lx/0x%08lx", (unsigned long)ihr, (unsigned long)ihr2);
+        if (ihr == S_OK && ihr2 == S_OK) {
             IAssemblyName *gac_ref = NULL;
             CHECK(pCreateName(&gac_ref, L"TitaniaGac1433", CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK, "create GAC partial ref");
             if (gac_ref) {
@@ -245,17 +337,26 @@ static void test_fusion_prebind(void *noaccess, const WCHAR *tmpdir)
                         WCHAR disp[256] = { 0 };
                         DWORD cch = 256;
                         CHECK(IAssemblyName_GetDisplayName(post, disp, &cch, ASM_DISPLAYF_FULL) == S_OK, "GetDisplayName GAC");
-                        CHECK(wcsstr(disp, L"TitaniaGac1433") != NULL && wcsstr(disp, L"Version=3.1.4.1") != NULL,
+                        CHECK(wcsstr(disp, L"TitaniaGac1433") != NULL && wcsstr(disp, L"Version=4.1.0.0") != NULL,
                               "GAC display name: %ls", disp);
                         IAssemblyName_Release(post);
                     }
                     post = NULL;
-                    HRESULT hr2 = pPreBindEx(gctx, gac_ref, NULL, L"v4.0.30319", &post, NULL);
-                    CHECK(hr2 == S_OK && post != NULL, "PreBindAssemblyEx GAC hr=0x%08lx", (unsigned long)hr2);
+                    HRESULT hr2 = pPreBindEx(gctx, gac_ref, NULL, L"v2.0.50727", &post, NULL);
+                    CHECK(hr2 == S_OK && post != NULL, "PreBindAssemblyEx v2 legacy hr=0x%08lx", (unsigned long)hr2);
                     if (post) {
                         DWORD hi = 0, lo = 0;
-                        CHECK(IAssemblyName_GetVersion(post, &hi, &lo) == S_OK && hi == ((3u << 16) | 1u) && lo == ((4u << 16) | 1u),
-                              "GAC version hi=0x%lx lo=0x%lx", (unsigned long)hi, (unsigned long)lo);
+                        CHECK(IAssemblyName_GetVersion(post, &hi, &lo) == S_OK && hi == (2u << 16) && lo == 0,
+                              "v2.0.50727 selects legacy GAC hi=0x%lx lo=0x%lx", (unsigned long)hi, (unsigned long)lo);
+                        IAssemblyName_Release(post);
+                    }
+                    post = NULL;
+                    HRESULT hr3 = pPreBindEx(gctx, gac_ref, NULL, L"v10.0.0", &post, NULL);
+                    CHECK(hr3 == S_OK && post != NULL, "PreBindAssemblyEx v10.0 non-legacy hr=0x%08lx", (unsigned long)hr3);
+                    if (post) {
+                        DWORD hi = 0, lo = 0;
+                        CHECK(IAssemblyName_GetVersion(post, &hi, &lo) == S_OK && hi == ((4u << 16) | 1u) && lo == 0,
+                              "v10.0.0 must NOT be treated as legacy v1 hi=0x%lx lo=0x%lx", (unsigned long)hi, (unsigned long)lo);
                         IAssemblyName_Release(post);
                     }
                     gctx->lpVtbl->Release(gctx);
@@ -263,13 +364,15 @@ static void test_fusion_prebind(void *noaccess, const WCHAR *tmpdir)
                 IAssemblyName_Release(gac_ref);
             }
             ULONG udisp = 0;
-            IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaGac1433, Version=3.1.4.1", NULL, &udisp);
+            IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaGac1433, Version=4.1.0.0", NULL, &udisp);
+            IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaGac1433, Version=2.0.0.0", NULL, &udisp);
         }
         IAssemblyCache_Release(cache);
     }
 
     DeleteFileW(priv_path);
     DeleteFileW(gac_src);
+    DeleteFileW(gac_v2_src);
     IAssemblyName_Release(empty_nm);
     IAssemblyName_Release(nm);
     ctx->lpVtbl->Release(ctx);

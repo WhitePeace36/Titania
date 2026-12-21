@@ -303,6 +303,17 @@ static inline void wr_u16(void *p, uint16_t v) { memcpy(p, &v, sizeof v); }
 static inline void wr_u32(void *p, uint32_t v) { memcpy(p, &v, sizeof v); }
 static inline void wr_ptr(void *p, const void *v) { memcpy(p, &v, sizeof v); }
 
+static bool com_slot_readable(const void *obj, size_t slot)
+{
+    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(vtbl));
+    if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
+    const void *fn = nullptr;
+    memcpy(&fn, (const uint8_t *)vtbl + slot * sizeof(void *), sizeof(fn));
+    return fn && tt_mem_readable(fn, 1);
+}
+
 static HRESULT safe_qi(const GUID &iid, void **out, void *self, tt::IUnknown *unk,
                        std::initializer_list<const GUID *> iids)
 {
@@ -1081,7 +1092,7 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) p->Release();
+                if (p && com_slot_readable(p, 2)) { tt::AppCall app; p->Release(); }
                 delete this;
             }
         }
@@ -1123,12 +1134,12 @@ public:
 
     HRESULT WINAPI SetContextNameObject(IAssemblyName_ *pName) override
     {
-        if (pName && !tt_mem_readable(pName, sizeof(void *))) return E_POINTER;
+        if (pName && (!com_slot_readable(pName, 1) || !com_slot_readable(pName, 2))) return E_POINTER;
         NameRef next;
         if (pName) {
-            pName->AddRef();
+            { tt::AppCall app; pName->AddRef(); }
             NameBox *raw = new (std::nothrow) NameBox(pName);
-            if (!raw) { pName->Release(); return E_OUTOFMEMORY; }
+            if (!raw) { { tt::AppCall app; pName->Release(); } return E_OUTOFMEMORY; }
             next = NameRef(raw);
         }
         NameRef old;
@@ -1148,7 +1159,7 @@ public:
         cur = name_;
         pthread_mutex_unlock(&lock_);
         IAssemblyName_ *n = cur ? cur->p : nullptr;
-        if (n) n->AddRef();
+        if (n && com_slot_readable(n, 1)) { tt::AppCall app; n->AddRef(); }
         wr_ptr(ppName, n);
         return S_OK;
     }
@@ -1381,9 +1392,11 @@ public:
 
     static AssemblyNameImpl *try_cast(IAssemblyName_ *iface)
     {
-        if (!iface || !tt_mem_readable(iface, sizeof(void *))) return nullptr;
+        if (!com_slot_readable(iface, 0)) return nullptr;
         void *raw = nullptr;
-        if (iface->QueryInterface(IID_TitaniaAsmNameInt_, &raw) == S_OK && raw) {
+        HRESULT hr;
+        { tt::AppCall app; hr = iface->QueryInterface(IID_TitaniaAsmNameInt_, &raw); }
+        if (hr == S_OK && raw) {
             auto *impl = static_cast<AssemblyNameImpl *>(raw);
             impl->Release(); /* drop QI ref; caller holds iface */
             return impl;
@@ -2020,7 +2033,11 @@ public:
             s = impl->snapshot();
             return true;
         }
-        if (!iface || !tt_mem_readable(iface, sizeof(void *))) return false;
+        if (!com_slot_readable(iface, 4)) return false;
+        auto get_prop = [&](DWORD id, void *pv, DWORD *pcb) -> HRESULT {
+            tt::AppCall app;
+            return iface->GetProperty(id, pv, pcb);
+        };
         WCHAR buf[512] = {};
         auto copy_wbuf_clamped = [](const WCHAR *src, DWORD cb_bytes, std::u16string &out) -> bool {
             out.clear();
@@ -2032,38 +2049,38 @@ public:
             return true;
         };
         DWORD cb = sizeof buf;
-        if (iface->GetProperty(ASM_NAME_NAME_, buf, &cb) == S_OK && cb >= sizeof(WCHAR)) {
+        if (get_prop(ASM_NAME_NAME_, buf, &cb) == S_OK && cb >= sizeof(WCHAR)) {
             s.has_name = copy_wbuf_clamped(buf, cb, s.name);
         }
         for (int i = 0; i < 4; i++) {
             WORD v = 0;
             cb = sizeof v;
-            if (iface->GetProperty((DWORD)(ASM_NAME_MAJOR_VERSION_ + i), &v, &cb) == S_OK && cb == sizeof(WORD)) {
+            if (get_prop((DWORD)(ASM_NAME_MAJOR_VERSION_ + i), &v, &cb) == S_OK && cb == sizeof(WORD)) {
                 s.version[i] = v;
                 s.ver_mask |= (uint8_t)(1u << i);
             }
         }
         memset(buf, 0, sizeof buf);
         cb = sizeof buf;
-        if (iface->GetProperty(ASM_NAME_CULTURE_, buf, &cb) == S_OK && cb >= sizeof(WCHAR)) {
+        if (get_prop(ASM_NAME_CULTURE_, buf, &cb) == S_OK && cb >= sizeof(WCHAR)) {
             s.has_culture = copy_wbuf_clamped(buf, cb, s.culture);
         }
         cb = sizeof s.pubkey_token;
-        if (iface->GetProperty(ASM_NAME_PUBLIC_KEY_TOKEN_, s.pubkey_token, &cb) == S_OK && cb == 8) {
+        if (get_prop(ASM_NAME_PUBLIC_KEY_TOKEN_, s.pubkey_token, &cb) == S_OK && cb == 8) {
             s.has_pubkey_token = true;
         } else {
             DWORD zcb = 0;
-            if (iface->GetProperty(ASM_NAME_NULL_PUBLIC_KEY_TOKEN_, nullptr, &zcb) == S_OK)
+            if (get_prop(ASM_NAME_NULL_PUBLIC_KEY_TOKEN_, nullptr, &zcb) == S_OK)
                 s.null_pubkey_token = true;
         }
         DWORD pk = 0;
         cb = sizeof pk;
-        if (iface->GetProperty(ASM_NAME_ARCHITECTURE_, &pk, &cb) == S_OK && cb == sizeof(DWORD)) {
+        if (get_prop(ASM_NAME_ARCHITECTURE_, &pk, &cb) == S_OK && cb == sizeof(DWORD)) {
             s.pekind = (PEKIND_)pk;
         }
         BOOL rt = 0;
         cb = sizeof rt;
-        if (iface->GetProperty(ASM_NAME_RETARGET_, &rt, &cb) == S_OK && cb == sizeof(BOOL)) {
+        if (get_prop(ASM_NAME_RETARGET_, &rt, &cb) == S_OK && cb == sizeof(BOOL)) {
             s.has_retarget = true;
             s.retarget = rt ? 1 : 0;
         }
@@ -2668,14 +2685,17 @@ static bool parse_gac_subdir_name(const char *sub, const char *ver_prefix,
 static bool matches_filter(const AssemblyNameImpl *cand, const AssemblyNameImpl::Snapshot *flt)
 {
     if (!flt) return true;
-    if (flt->null_pubkey_token) return false;
     if (flt->has_name && u16_icmp(cand->name_, flt->name) != 0) return false;
     for (int i = 0; i < 4; i++) {
         if ((flt->ver_mask & (1u << i)) && cand->version_[i] != flt->version[i])
             return false;
     }
     if (flt->has_culture && u16_icmp(cand->culture_, flt->culture) != 0) return false;
-    if (flt->has_pubkey_token && memcmp(cand->pubkey_token_, flt->pubkey_token, 8) != 0) return false;
+    if (flt->has_pubkey_token) {
+        if (!cand->has_pubkey_token_ || memcmp(cand->pubkey_token_, flt->pubkey_token, 8) != 0) return false;
+    } else if (flt->null_pubkey_token && cand->has_pubkey_token_) {
+        return false;
+    }
     if (flt->pekind != peNone_ && cand->pekind_ != flt->pekind) return false;
     return true;
 }
@@ -3767,22 +3787,6 @@ static AssemblyNameImpl *make_assembly_name_from_meta(const ParsedAssemblyMeta &
     return obj;
 }
 
-static bool matches_private_filter(const AssemblyNameImpl *cand, const AssemblyNameImpl::Snapshot &flt)
-{
-    if (flt.has_name && u16_icmp(cand->name_, flt.name) != 0) return false;
-    for (int i = 0; i < 4; i++) {
-        if ((flt.ver_mask & (1u << i)) && cand->version_[i] != flt.version[i]) return false;
-    }
-    if (flt.has_culture && u16_icmp(cand->culture_, flt.culture) != 0) return false;
-    if (flt.has_pubkey_token) {
-        if (!cand->has_pubkey_token_ || memcmp(cand->pubkey_token_, flt.pubkey_token, 8) != 0) return false;
-    } else if (flt.null_pubkey_token && cand->has_pubkey_token_) {
-        return false;
-    }
-    if (flt.pekind != peNone_ && cand->pekind_ != flt.pekind) return false;
-    return true;
-}
-
 static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, const GUID *riid,
                                                      tt::IUnknown **ppIdentity)
 {
@@ -3825,8 +3829,8 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
              pAppCtx, pName, pAsmParent, pwzRuntimeVersion, ppNamePostPolicy, pvReserved);
     if (!ppNamePostPolicy || !tt_mem_writable(ppNamePostPolicy, sizeof(void *))) return E_INVALIDARG;
     wr_ptr(ppNamePostPolicy, nullptr);
-    if (!pAppCtx || !tt_mem_readable(pAppCtx, sizeof(void *))) return E_INVALIDARG;
-    if (!pName || !tt_mem_readable(pName, sizeof(void *))) return E_INVALIDARG;
+    if (!com_slot_readable(pAppCtx, 6)) return E_INVALIDARG;
+    if (!com_slot_readable(pName, 0) || !com_slot_readable(pName, 4)) return E_INVALIDARG;
     if (pvReserved != nullptr) return E_INVALIDARG;
 
     std::u16string rt_ver;
@@ -3844,7 +3848,8 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
         AssemblyNameImpl *best = nullptr;
         if (!matches.empty()) {
             bool prefer_legacy = rt_ver.size() >= 2 && (rt_ver[0] == u'v' || rt_ver[0] == u'V') &&
-                                 (rt_ver[1] == u'1' || rt_ver[1] == u'2' || rt_ver[1] == u'3');
+                                 (rt_ver[1] == u'1' || rt_ver[1] == u'2' || rt_ver[1] == u'3') &&
+                                 (rt_ver.size() == 2 || rt_ver[2] == u'.');
             best = matches[0];
             for (size_t i = 1; i < matches.size(); i++) {
                 if (prefer_legacy) {
@@ -3865,20 +3870,19 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
     }
 
     /* Fall back to private assembly probing under APPBASE when the simple name is a safe file stem. */
-    bool safe_stem = flt.name != u"." && flt.name != u".." &&
-                     flt.name.find(u'\\') == std::u16string::npos &&
-                     flt.name.find(u'/') == std::u16string::npos &&
-                     flt.name.find(u':') == std::u16string::npos;
-    if (safe_stem) {
+    if (is_safe_path_component(tt_u16_to_utf8(flt.name))) {
         static const char16_t kAppBase[] = u"APPBASE";
+        auto ctx_get = [&](void *pv, DWORD *pcb) -> HRESULT {
+            tt::AppCall app;
+            return pAppCtx->Get((const WCHAR *)kAppBase, pv, pcb, 0);
+        };
         DWORD cb_base = 0;
-        HRESULT hr_base = pAppCtx->Get((const WCHAR *)kAppBase, nullptr, &cb_base, 0);
+        HRESULT hr_base = ctx_get(nullptr, &cb_base);
         if ((hr_base == S_OK || hr_base == HR_INSUFFICIENT_BUFFER) &&
             cb_base >= sizeof(WCHAR) && cb_base <= 65536) {
             std::vector<WCHAR> wbuf((cb_base + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1, 0);
             DWORD cb_read = (DWORD)(wbuf.size() * sizeof(WCHAR));
-            if (pAppCtx->Get((const WCHAR *)kAppBase, wbuf.data(), &cb_read, 0) == S_OK &&
-                cb_read >= sizeof(WCHAR)) {
+            if (ctx_get(wbuf.data(), &cb_read) == S_OK && cb_read >= sizeof(WCHAR)) {
                 size_t wchars = std::min<size_t>(wbuf.size() - 1, cb_read / sizeof(WCHAR));
                 size_t len = 0;
                 while (len < wchars && wbuf[len] != 0) len++;
@@ -3901,7 +3905,7 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
                         if (hr_ok(phr)) {
                             auto *cand = make_assembly_name_from_meta(meta);
                             if (!cand) return E_OUTOFMEMORY;
-                            if (matches_private_filter(cand, flt)) {
+                            if (matches_filter(cand, &flt)) {
                                 wr_ptr(ppNamePostPolicy, static_cast<IAssemblyName_ *>(cand));
                                 return S_OK;
                             }
