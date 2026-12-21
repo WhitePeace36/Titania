@@ -207,6 +207,11 @@ static void test_shell_window(void)
     CHECK(!pSetShellWindow(sh2));
     SetWindowPos(sh1, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     CHECK(GetWindow(sh1, GW_HWNDNEXT) == NULL);
+    /* SetWindowPos(other, HWND_BOTTOM) and (other, sh1) must keep shell window at bottom */
+    SetWindowPos(sh2, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(GetWindow(sh1, GW_HWNDNEXT) == NULL);
+    SetWindowPos(sh2, sh1, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(GetWindow(sh1, GW_HWNDNEXT) == NULL);
     DestroyWindow(sh1);
     CHECK(GetShellWindow() == NULL);
     DestroyWindow(sh2);
@@ -324,10 +329,16 @@ static void test_rtl_and_nccalc(void)
 static void test_input_msg_redraw(void)
 {
     RECT empty = { 50, 60, 50, 60 };
+    SetCursorPos(10, 10);
     CHECK(ClipCursor(&empty));
     POINT pt;
     GetCursorPos(&pt);
     CHECK(pt.x == 50 && pt.y == 60);
+    ClipCursor(NULL);
+    SetCursorPos(50, 60);
+    CHECK(ClipCursor(&empty));
+    GetCursorPos(&pt);
+    CHECK(pt.x == 49 && pt.y == 59);
     ClipCursor(NULL);
 
     CHECK(MapVirtualKeyExW(0xE11D, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0)) == VK_PAUSE);
@@ -388,6 +399,32 @@ static DWORD WINAPI no_queue_worker(LPVOID p)
     WaitForSingleObject(c->go, 5000);
     return 0;
 }
+static DWORD WINAPI bg_focus_worker(LPVOID p)
+{
+    struct ati_ctx *c = (struct ati_ctx *)p;
+    c->tid = GetCurrentThreadId();
+    c->hwnd = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 10, 10, 80, 80, NULL, NULL, NULL, NULL);
+    SetActiveWindow(c->hwnd);
+    SetFocus(c->hwnd);
+    SetEvent(c->ready);
+    WaitForSingleObject(c->go, 5000);
+    /* After detach from b1, b2 must still keep its own background focus */
+    CHECK(GetFocus() == c->hwnd);
+    CHECK(GetActiveWindow() == c->hwnd);
+    DestroyWindow(c->hwnd);
+    return 0;
+}
+static DWORD WINAPI bg_idle_worker(LPVOID p)
+{
+    struct ati_ctx *c = (struct ati_ctx *)p;
+    c->tid = GetCurrentThreadId();
+    c->hwnd = CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 10, 10, 80, 80, NULL, NULL, NULL, NULL);
+    SetEvent(c->ready);
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m);
+    DestroyWindow(c->hwnd);
+    return 0;
+}
 static void test_attach_thread_input(void)
 {
     struct ati_ctx nq = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0 };
@@ -419,6 +456,49 @@ static void test_attach_thread_input(void)
     WaitForSingleObject(t1, 5000);
     CHECK(GetActiveWindow() == NULL);
     CHECK(GetFocus() == NULL);
+
+    /* Background AttachThreadInput must not steal global foreground, and detach preserves own bg focus */
+    HWND fg = CreateWindowExW(0, L"STATIC", L"FG", WS_POPUP | WS_VISIBLE, 10, 10, 80, 80, NULL, NULL, NULL, NULL);
+    SetForegroundWindow(fg);
+    SetActiveWindow(fg);
+    SetFocus(fg);
+    struct ati_ctx b1 = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0 };
+    struct ati_ctx b2 = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0 };
+    HANDLE tb1 = CreateThread(NULL, 0, bg_idle_worker, &b1, 0, NULL);
+    HANDLE tb2 = CreateThread(NULL, 0, bg_focus_worker, &b2, 0, NULL);
+    WaitForSingleObject(b1.ready, 5000);
+    WaitForSingleObject(b2.ready, 5000);
+    CHECK(GetForegroundWindow() == fg);
+    CHECK(AttachThreadInput(b1.tid, b2.tid, TRUE));
+    CHECK(GetForegroundWindow() == fg);
+    CHECK(GetActiveWindow() == fg);
+    CHECK(GetFocus() == fg);
+    CHECK(AttachThreadInput(b1.tid, b2.tid, FALSE));
+    CHECK(GetForegroundWindow() == fg);
+    CHECK(GetActiveWindow() == fg);
+    CHECK(GetFocus() == fg);
+    SetEvent(b2.go);
+    PostThreadMessageW(b1.tid, WM_QUIT, 0, 0);
+    WaitForSingleObject(tb1, 5000);
+    WaitForSingleObject(tb2, 5000);
+    CloseHandle(tb1); CloseHandle(tb2);
+    CloseHandle(b1.ready); CloseHandle(b2.ready);
+    CloseHandle(b1.go); CloseHandle(b2.go);
+    DestroyWindow(fg);
+
+    /* Concurrent thread exit + AttachThreadInput/GetActiveWindow race check */
+    for (int iter = 0; iter < 8; iter++) {
+        struct ati_ctx rx = { CreateEventW(NULL, TRUE, FALSE, NULL), NULL, NULL, 0 };
+        HANDLE trx = CreateThread(NULL, 0, ati_worker, &rx, 0, NULL);
+        WaitForSingleObject(rx.ready, 5000);
+        AttachThreadInput(GetCurrentThreadId(), rx.tid, TRUE);
+        PostThreadMessageW(rx.tid, WM_QUIT, 0, 0);
+        (void)GetActiveWindow();
+        (void)GetFocus();
+        WaitForSingleObject(trx, 5000);
+        CloseHandle(trx);
+        CloseHandle(rx.ready);
+    }
 
     PostThreadMessageW(c3.tid, WM_QUIT, 0, 0);
     WaitForSingleObject(t3, 5000);
@@ -465,6 +545,15 @@ static void test_capture_dialog_quit(void)
     SetCapture(w);
     CHECK(cap_changed_count == 1);
     ReleaseCapture();
+
+    /* DestroyWindow purges non-quit posted msgs and clears stale QS_POSTMESSAGE */
+    pump();
+    GetQueueStatus(QS_POSTMESSAGE);
+    HWND wq = CreateWindowExW(0, L"W1415Cap", L"", WS_OVERLAPPEDWINDOW, 10, 10, 80, 80, NULL, NULL, wc.hInstance, NULL);
+    PostMessageW(wq, WM_USER + 2, 1, 2);
+    CHECK((HIWORD(GetQueueStatus(QS_POSTMESSAGE)) & QS_POSTMESSAGE) != 0);
+    DestroyWindow(wq);
+    CHECK((HIWORD(GetQueueStatus(QS_POSTMESSAGE)) & QS_POSTMESSAGE) == 0);
 
     /* DestroyWindow converts first posted WM_QUIT for that window into thread WM_QUIT and drops other posted msgs */
     pump();

@@ -709,7 +709,7 @@ void tt_user32::handle_internal(MSG *m)
         if (w->wl) {
             if (w->custom_frame != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
             RECT sr2 = surface_of(w);
-            tt_wl_set_content_offset(w->wl, w->client.left - sr2.left, w->client.top - sr2.top);
+            tt_wl_set_content_offset(w->wl, std::max<LONG>(0, w->client.left - sr2.left), std::max<LONG>(0, w->client.top - sr2.top));
         }
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);

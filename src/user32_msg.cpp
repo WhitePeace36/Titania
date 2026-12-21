@@ -629,24 +629,6 @@ static void remove_entry(struct tt_msgq *q, int i)
     for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; q->input_src[j] = q->input_src[p]; j = p; }
     __atomic_store_n(&q->head, (q->head + 1) % QMAX, __ATOMIC_RELEASE);
 }
-extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
-{
-    if (!t || !h) return;
-    queue_ref ref(t);
-    struct tt_msgq *q = ref.q;
-    if (!q || q == &dead_queue) return;
-    msgq_lock(q);
-    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
-        if ((q->qs[i] & QS_INTERNAL_) || q->ring[i].hwnd != h) continue;
-        if (q->ring[i].message == WM_QUIT && !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE)) {
-            q->quit_code = (int)q->ring[i].wParam;
-            __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);
-            __atomic_or_fetch(&q->changed, QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_, __ATOMIC_ACQ_REL);
-        }
-        remove_entry(q, i);
-    }
-    msgq_unlock(q);
-}
 /* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
  * unless another entry of that class is still there (bug: the bit outlived the entry, and a wait whose
  * peeks never covered that class returned at once for ever: MsgWait + PeekMessage(PM_QS_POSTMESSAGE)
@@ -657,6 +639,27 @@ static void internal_left_locked(struct tt_msgq *q, uint16_t qs)
     for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) rem |= qs_report(q->qs[i]);
     uint32_t drop = qs_report(qs) & ~rem;
     if (drop) __atomic_and_fetch(&q->changed, ~drop, __ATOMIC_ACQ_REL);
+}
+extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
+{
+    if (!t || !h) return;
+    queue_ref ref(t);
+    struct tt_msgq *q = ref.q;
+    if (!q || q == &dead_queue) return;
+    msgq_lock(q);
+    uint16_t dropped_qs = 0;
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+        if ((q->qs[i] & QS_INTERNAL_) || q->ring[i].hwnd != h) continue;
+        if (q->ring[i].message == WM_QUIT && !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE)) {
+            q->quit_code = (int)q->ring[i].wParam;
+            __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);
+            __atomic_or_fetch(&q->changed, QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_, __ATOMIC_ACQ_REL);
+        }
+        dropped_qs |= q->qs[i];
+        remove_entry(q, i);
+    }
+    if (dropped_qs) internal_left_locked(q, dropped_qs);
+    msgq_unlock(q);
 }
 /* fetch the next message; returns false if nothing available. Windows' order: posted messages, the
  * quit flag, hardware input, WM_PAINT, WM_TIMER (sent messages are handled before any of them).

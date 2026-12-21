@@ -2215,9 +2215,11 @@ void tt_user32::attached_queue_tids(DWORD tid, std::vector<DWORD> &out)
     }
     pthread_mutex_unlock(&attach_lock);
 }
+extern "C" void tt_user32_focus_thread_exit(DWORD tid);
 void tt_user32::attach_thread_exit(DWORD tid)
 {
     cursor_thread_exit(tid);
+    tt_user32_focus_thread_exit(tid);
     if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return;
     pthread_mutex_lock(&attach_lock);
     uint32_t removed = 0;

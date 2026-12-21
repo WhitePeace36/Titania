@@ -1970,48 +1970,52 @@ static void spi_reg_set_twips(const WCHAR *valname, int px)
     spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", valname, buf);
 }
 static int wm_reg_seeded = 0;
+static pthread_mutex_t wm_reg_seed_lock = PTHREAD_MUTEX_INITIALIZER;
 static void ncm_seed_reg_once(const ncm_state &s)
 {
     if (__atomic_load_n(&wm_reg_seeded, __ATOMIC_ACQUIRE)) return;
-    int z = 0;
-    if (!__atomic_compare_exchange_n(&wm_reg_seeded, &z, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
-    DWORD saved_err = tt_get_last_error();
-    typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
-    typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
-    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
-    typedef LONG (WINAPI *rclose_t)(HANDLE);
-    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (rck && rqv && rsv && rclose) {
-        HANDLE hk = nullptr;
-        const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";
-        if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u, wm, 0, nullptr, 0, 0x2001Fu /* KEY_READ|KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
-            auto seed_twips = [&](const WCHAR *name, int px) {
-                DWORD cb = 0;
-                if (rqv(hk, name, nullptr, nullptr, nullptr, &cb) == 0) return;
-                char buf[24];
-                int n = snprintf(buf, sizeof buf, "%lld", -15LL * px);
-                WCHAR wbuf[24];
-                for (int i = 0; i <= n && i < 23; i++) wbuf[i] = (WCHAR)(unsigned char)buf[i];
-                wbuf[23] = 0;
-                rsv(hk, name, 0, 1 /* REG_SZ */, (const BYTE *)wbuf, (DWORD)((n + 1) * sizeof(WCHAR)));
-            };
-            seed_twips((const WCHAR *)u"BorderWidth", s.iBorderWidth);
-            seed_twips((const WCHAR *)u"ScrollWidth", s.iScrollWidth);
-            seed_twips((const WCHAR *)u"ScrollHeight", s.iScrollHeight);
-            seed_twips((const WCHAR *)u"CaptionWidth", s.iCaptionWidth);
-            seed_twips((const WCHAR *)u"CaptionHeight", s.iCaptionHeight);
-            seed_twips((const WCHAR *)u"SmCaptionWidth", s.iSmCaptionWidth);
-            seed_twips((const WCHAR *)u"SmCaptionHeight", s.iSmCaptionHeight);
-            seed_twips((const WCHAR *)u"MenuWidth", s.iMenuWidth);
-            seed_twips((const WCHAR *)u"MenuHeight", s.iMenuHeight);
-            seed_twips((const WCHAR *)u"PaddedBorderWidth", s.iPaddedBorderWidth);
-            rclose(hk);
+    pthread_mutex_lock(&wm_reg_seed_lock);
+    if (!__atomic_load_n(&wm_reg_seeded, __ATOMIC_RELAXED)) {
+        DWORD saved_err = tt_get_last_error();
+        typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
+        typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+        typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+        typedef LONG (WINAPI *rclose_t)(HANDLE);
+        auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+        auto rqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+        auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+        auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        if (rck && rqv && rsv && rclose) {
+            HANDLE hk = nullptr;
+            const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";
+            if (rck((HANDLE)(LONG_PTR)(LONG)0x80000001u, wm, 0, nullptr, 0, 0x2001Fu /* KEY_READ|KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+                auto seed_twips = [&](const WCHAR *name, int px) {
+                    DWORD cb = 0;
+                    if (rqv(hk, name, nullptr, nullptr, nullptr, &cb) == 0) return;
+                    char buf[24];
+                    int n = snprintf(buf, sizeof buf, "%lld", -15LL * px);
+                    WCHAR wbuf[24];
+                    for (int i = 0; i <= n && i < 23; i++) wbuf[i] = (WCHAR)(unsigned char)buf[i];
+                    wbuf[23] = 0;
+                    rsv(hk, name, 0, 1 /* REG_SZ */, (const BYTE *)wbuf, (DWORD)((n + 1) * sizeof(WCHAR)));
+                };
+                seed_twips((const WCHAR *)u"BorderWidth", s.iBorderWidth);
+                seed_twips((const WCHAR *)u"ScrollWidth", s.iScrollWidth);
+                seed_twips((const WCHAR *)u"ScrollHeight", s.iScrollHeight);
+                seed_twips((const WCHAR *)u"CaptionWidth", s.iCaptionWidth);
+                seed_twips((const WCHAR *)u"CaptionHeight", s.iCaptionHeight);
+                seed_twips((const WCHAR *)u"SmCaptionWidth", s.iSmCaptionWidth);
+                seed_twips((const WCHAR *)u"SmCaptionHeight", s.iSmCaptionHeight);
+                seed_twips((const WCHAR *)u"MenuWidth", s.iMenuWidth);
+                seed_twips((const WCHAR *)u"MenuHeight", s.iMenuHeight);
+                seed_twips((const WCHAR *)u"PaddedBorderWidth", s.iPaddedBorderWidth);
+                rclose(hk);
+            }
         }
+        tt_set_last_error(saved_err);
+        __atomic_store_n(&wm_reg_seeded, 1, __ATOMIC_RELEASE);
     }
-    tt_set_last_error(saved_err);
+    pthread_mutex_unlock(&wm_reg_seed_lock);
 }
 /* NONCLIENTMETRICSW live state at 96 DPI, all 504 bytes (cbSize excluded) */
 static void fill_ncm_w(BYTE *o)

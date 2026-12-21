@@ -1022,18 +1022,30 @@ extern "C" void tt_user32_focus_window_destroyed(HWND h)
     __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&bg_focus_lock);
 }
-static tt_thread *find_thread_by_tid(DWORD tid)
+extern "C" void tt_user32_focus_thread_exit(DWORD tid)
 {
-    tt_thread *found = nullptr;
+    if (!tid || !__atomic_load_n(&bg_focus_nonempty, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&bg_focus_lock);
+    bg_focus_map.erase(tid);
+    __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&bg_focus_lock);
+}
+static HWND thread_active_load_raw(DWORD tid)
+{
+    if (!tid) return NULL;
+    HWND res = NULL;
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-            found = t;
+            __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+            struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);
+            if (q && q != &dead_queue) res = __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE);
+            __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
             break;
         }
     }
     pthread_mutex_unlock(&tt_threads_lock);
-    return found;
+    return res;
 }
 static HWND thread_active_get(DWORD tid)
 {
@@ -1042,45 +1054,53 @@ static HWND thread_active_get(DWORD tid)
         tt_window *gw = tt_window_get(g);
         if (gw && !gw->destroyed && gw->thread && (DWORD)gw->thread->tid == tid) return g;
     }
-    if (tt_thread *t = find_thread_by_tid(tid)) {
-        struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-        if (q && q != &dead_queue) {
-            HWND th = __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE);
-            if (th) {
-                tt_window *tw = tt_window_get(th);
-                if (tw && !tw->destroyed) return th;
-            }
-        }
+    HWND th = thread_active_load_raw(tid);
+    if (th) {
+        tt_window *tw = tt_window_get(th);
+        if (tw && !tw->destroyed && tw->thread && same_input_queue(tid, (DWORD)tw->thread->tid)) return th;
     }
     return NULL;
 }
 static void thread_active_set(DWORD tid, HWND h)
 {
-    if (tt_thread *t = find_thread_by_tid(tid)) {
-        struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-        if (q && q != &dead_queue) __atomic_store_n(&q->active_hwnd, h, __ATOMIC_RELEASE);
+    if (!tid) return;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+            struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);
+            if (q && q != &dead_queue) __atomic_store_n(&q->active_hwnd, h, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+            break;
+        }
     }
+    pthread_mutex_unlock(&tt_threads_lock);
 }
 extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach)
 {
     if (attach) {
-        /* On Win11, AttachThreadInput(from, to, TRUE) adopts `to`'s active and focus windows. */
+        /* On Win11, AttachThreadInput(from, to, TRUE) adopts `to`'s active and focus windows.
+         * Never steal global foreground/focus from an unrelated foreground queue. */
         HWND to_act = thread_active_get(to);
         HWND to_foc = NULL;
         HWND gf = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-        if (gf) {
-            tt_window *fw = tt_window_get(gf);
-            if (fw && !fw->destroyed && fw->thread && (DWORD)fw->thread->tid == to) to_foc = gf;
-        }
+        tt_window *gfw = gf ? tt_window_get(gf) : nullptr;
+        DWORD gfw_tid = (gfw && !gfw->destroyed && gfw->thread) ? (DWORD)gfw->thread->tid : 0;
+        if (gfw_tid == to) to_foc = gf;
         if (!to_foc) to_foc = bg_focus_get_queue(to);
+        HWND ga = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *gaw = ga ? tt_window_get(ga) : nullptr;
+        DWORD gaw_tid = (gaw && !gaw->destroyed && gaw->thread) ? (DWORD)gaw->thread->tid : 0;
+        bool ga_mine = !gaw_tid || same_input_queue(from, gaw_tid) || same_input_queue(to, gaw_tid);
+        bool gf_mine = !gfw_tid || same_input_queue(from, gfw_tid) || same_input_queue(to, gfw_tid);
         if (to_act) {
             tt_window *aw = tt_window_get(to_act);
-            if (aw && !aw->destroyed) set_active(aw);
+            if (ga_mine && aw && !aw->destroyed) set_active(aw);
             thread_active_set(from, to_act);
             thread_active_set(to, to_act);
         }
         if (to_foc) {
-            __atomic_store_n(&focus_hwnd, to_foc, __ATOMIC_RELEASE);
+            if (gf_mine) __atomic_store_n(&focus_hwnd, to_foc, __ATOMIC_RELEASE);
             bg_focus_swap_queue(from, to_foc);
         }
     } else {
@@ -1089,15 +1109,12 @@ extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach)
         tt_window *aw = ga ? tt_window_get(ga) : nullptr;
         DWORD aw_tid = (aw && !aw->destroyed && aw->thread) ? (DWORD)aw->thread->tid : 0;
         for (DWORD tid : { from, to }) {
-            HWND ta = thread_active_get(tid);
+            HWND ta = thread_active_load_raw(tid);
             tt_window *taw = ta ? tt_window_get(ta) : nullptr;
             DWORD taw_tid = (taw && !taw->destroyed && taw->thread) ? (DWORD)taw->thread->tid : 0;
             if (ta && (!taw_tid || !same_input_queue(tid, taw_tid))) thread_active_set(tid, NULL);
             if (aw_tid && same_input_queue(tid, aw_tid)) thread_active_set(tid, ga);
         }
-        HWND gf = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-        tt_window *fw = gf ? tt_window_get(gf) : nullptr;
-        DWORD fw_tid = (fw && !fw->destroyed && fw->thread) ? (DWORD)fw->thread->tid : 0;
         pthread_mutex_lock(&bg_focus_lock);
         for (DWORD tid : { from, to }) {
             auto it = bg_focus_map.find(tid);
@@ -1106,7 +1123,6 @@ extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach)
                 DWORD bw_tid = (bw && !bw->destroyed && bw->thread) ? (DWORD)bw->thread->tid : 0;
                 if (!bw_tid || !same_input_queue(tid, bw_tid)) bg_focus_map.erase(it);
             }
-            if (fw_tid && !same_input_queue(tid, fw_tid)) bg_focus_map.erase(tid);
         }
         __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&bg_focus_lock);
@@ -1118,15 +1134,10 @@ static WINAPI __attribute__((noinline, cold)) HWND get_active_window_slow(HWND h
     std::vector<DWORD> tids;
     attached_queue_tids((DWORD)tt_ensure_thread()->tid, tids);
     for (DWORD tid : tids) {
-        if (tt_thread *t = find_thread_by_tid(tid)) {
-            struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-            if (q && q != &dead_queue) {
-                HWND th = __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE);
-                if (th) {
-                    tt_window *tw = tt_window_get(th);
-                    if (tw && !tw->destroyed && own_input_queue(tw)) return th;
-                }
-            }
+        HWND th = thread_active_load_raw(tid);
+        if (th) {
+            tt_window *tw = tt_window_get(th);
+            if (tw && !tw->destroyed && own_input_queue(tw)) return th;
         }
     }
     return NULL;

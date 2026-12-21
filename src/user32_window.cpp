@@ -2352,6 +2352,10 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             insert_below_locked(w, a);
         }
     }
+    if (toplevel && shell_h && w->hwnd != shell_h) {
+        if (tt_window *sw = tt_window_get(shell_h); sw && !sw->destroyed && sibling_step(sw, true))
+            place_bottom(sw);
+    }
     tt_window *new_a = sibling_step(w, false), *new_b = sibling_step(w, true);
     HWND new_above = new_a ? new_a->hwnd : NULL, new_below = new_b ? new_b->hwnd : NULL;
     bool new_tm = (w->exstyle & 0x8u) != 0;
