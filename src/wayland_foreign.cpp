@@ -105,9 +105,9 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
     dmabuf_fb *sf = NULL;
     if (ww && wl.dmabuf_version >= 4) {
         bool need_flush = false;
-        if (!ww->content_fb && wait) {
+        if ((!ww->content_fb || !ww->content_fb->obj) && wait) {   /* (ended with a detached surface: made again) */
             ensure_vk_surface(ww);
-            ww->content_fb = new dmabuf_fb{};
+            if (!ww->content_fb) ww->content_fb = new dmabuf_fb{};
             ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl_cb_wrap(wl.dmabuf), ww->vk_surface);
             zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
             need_flush = true;
@@ -352,6 +352,7 @@ struct tt_wl_embed {
     struct wp_linux_drm_syncobj_surface_v1 *syncobj;
     RECT pos, vis;                      /* surface pixels of the host (app units); vis relative to pos */
     double sx, sy;                      /* app units -> surface coordinates of the host */
+    int ox, oy;                         /* plus the letterboxed client area's offset (aspect-fit content) */
     int px, py;                         /* the subsurface position sent last */
     struct wl_buffer *buf; int bw, bh;  /* attached now */
     bool placed, mapped;
@@ -461,6 +462,17 @@ static bool embed_restack(struct tt_wl_embed *e, struct tt_wl_embed *above, bool
     e->above_gen = above->gen;
     return true;
 }
+/* app units -> ww's surface: through the letterboxed client area (vk_x/y/w/h) when the content is scaled aspect-fit,
+ * as its own content and GL children (bug: the plain surface ratio put an embed off its place beside the bars) */
+static void embed_scale(const struct tt_wl_window *ww, double *sx, double *sy, int *ox, int *oy)
+{
+    *sx = *sy = 1.0; *ox = *oy = 0;
+    if (!ww || ww->app_w <= 0 || ww->app_h <= 0) return;
+    bool lb = (ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) && ww->vk_w > 0 && ww->vk_h > 0;
+    *sx = (double)(lb ? ww->vk_w : ww->surf_w) / ww->app_w;
+    *sy = (double)(lb ? ww->vk_h : ww->surf_h) / ww->app_h;
+    if (lb) { *ox = ww->vk_x; *oy = ww->vk_y; }
+}
 bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis, struct tt_wl_embed *above)
 {
     if (!e) return false;
@@ -469,8 +481,7 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
     bool on = ww && ww->surface && ww->shown && !ww->is_popup;
     bool want = on && vis.right > vis.left && vis.bottom > vis.top;
     e->pos = pos; e->vis = vis;
-    e->sx = ww && ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0;
-    e->sy = ww && ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+    embed_scale(ww, &e->sx, &e->sy, &e->ox, &e->oy);
     if (!want) embed_unmap(e);
     /* first placement, or the toplevel has a new surface (a kept frame gets its role back only when it
      * is to be seen: with a role on a mapped parent it would be shown) */
@@ -487,7 +498,7 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
     }
     e->placed = on;
     if (on && e->sub) {
-        int x = (int)lround((pos.left + vis.left) * e->sx), y = (int)lround((pos.top + vis.top) * e->sy);
+        int x = e->ox + (int)lround((pos.left + vis.left) * e->sx), y = e->oy + (int)lround((pos.top + vis.top) * e->sy);
         bool moved = x != e->px || y != e->py;
         moved |= embed_restack(e, above, e->above_gen == 0);
         if (moved) { wl_subsurface_set_position(e->sub, x, y); e->px = x; e->py = y; }
@@ -518,8 +529,9 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed
     struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
     bool on = ww && ww->surface && ww->shown && !ww->is_popup, stale = on != e->placed;
     if (on && !stale) {
-        double sx = ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
-        stale = !e->parent || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy;
+        double sx, sy; int ox, oy;
+        embed_scale(ww, &sx, &sy, &ox, &oy);
+        stale = !e->parent || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy || ox != e->ox || oy != e->oy;
         if (above && above->sub && above->parent == e->parent && above->gen != e->above_gen) stale = true;   /* restack */
     }
     tt_wl_unlock();

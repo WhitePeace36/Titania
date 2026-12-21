@@ -85,7 +85,14 @@ static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_of
 /* drag and drop from other clients: files (text/uri-list) dropped on a window that accepts them
  * (WS_EX_ACCEPTFILES) arrive as WM_DROPFILES; the data is read on a helper thread, since the drag
  * source may be in this process and its send event needs this thread */
-static struct { struct wl_data_offer *offer; uint32_t serial; struct tt_wl_window *ww; double x, y; HWND target; HWND ole; uint64_t id; } dnd;
+static struct { struct wl_data_offer *offer; uint32_t serial; struct tt_wl_window *ww; bool vk; double x, y; HWND target; HWND ole; uint64_t id; } dnd;   /* x, y: application units */
+void tt_wl_map_surface_point(struct tt_wl_window *ww, bool vk, double x, double y, double *ax, double *ay);   /* wayland_input.cpp */
+/* under the lock: the drag's position on dnd.ww's surface -> application units (scaled, letterboxed; bug: surface pixels) */
+static void dnd_at(wl_fixed_t x, wl_fixed_t y)
+{
+    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    if (dnd.ww) tt_wl_map_surface_point(dnd.ww, dnd.vk, dnd.x, dnd.y, &dnd.x, &dnd.y);
+}
 static uint64_t dnd_gen;
 /* dropped offers an IDropTarget is reading (oledrag.cpp), until tt_wl_dnd_finish */
 struct dropped_offer { uint64_t id; struct wl_data_offer *offer; clip_offer *rec; };
@@ -152,7 +159,8 @@ static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struc
     tt_wl_lock();
     if (dnd.offer && dnd.offer != o) dnd_forget(prev);
     dnd.offer = o; dnd.serial = serial; dnd.ww = surface_window(s); dnd.id = ++dnd_gen; dnd.ole = NULL;
-    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    dnd.vk = dnd.ww && s == dnd.ww->vk_surface;
+    dnd_at(x, y);
     dnd_update(cur);
     tt_wl_unlock();
     flush();
@@ -171,7 +179,7 @@ static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_
 {
     pending_ole po = {};
     tt_wl_lock();
-    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    dnd_at(x, y);
     HWND before = dnd.target;
     tt_window *win = dnd.ww ? dnd.ww->win : NULL;
     if (dnd.offer && (dnd.ole || (win && tt_ole_drop_target_at(win, dnd.x, dnd.y, NULL)))) dnd_update(po);

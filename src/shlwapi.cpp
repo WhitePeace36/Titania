@@ -530,6 +530,7 @@ struct Stream final : IStream_ {
                 SHL_API("advapi32", RegCloseKey, LONG, HANDLE)(reg);
             }
             free(buf);
+            pthread_mutex_destroy(&m);
         }
         size_t len() const { return hg ? hsize : size; }
         /* the stream's bytes for [0, *avail): the locked HGLOBAL (unlock() afterwards), never more than

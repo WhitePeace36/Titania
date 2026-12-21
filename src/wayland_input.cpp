@@ -621,20 +621,24 @@ void tt_wl_pointer_confine(tt_window *w, const RECT *r)
 
 static struct wl_surface *pointer_surface;
 /* surface-local pointer position -> application surface coordinates */
-static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
+/* surface-local (x, y) on ww's surface (vk: its content subsurface) -> application surface coordinates (also DnD) */
+void tt_wl_map_surface_point(struct tt_wl_window *ww, bool vk, double x, double y, double *ax, double *ay)
 {
-    double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
     if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) {
         /* 1:1 unscaled surface: (vk_x, vk_y) is (content_x, content_y) inside ww->surface.
          * Events on ww->surface are already in surface coordinates; events on vk_surface must
          * add (vk_x, vk_y) so tt_user_on_pointer_motion receives surface-origin coordinates. */
-        if (pointer_surface && pointer_surface == ww->vk_surface) { x += ww->vk_x; y += ww->vk_y; }
+        if (vk) { x += ww->vk_x; y += ww->vk_y; }
         *ax = x; *ay = y;
         return;
     }
-    if (pointer_surface != ww->vk_surface) { x -= ww->vk_x; y -= ww->vk_y; }   /* events on the parent (letterbox bars) */
+    if (!vk) { x -= ww->vk_x; y -= ww->vk_y; }   /* events on the parent (letterbox bars) */
     int w = ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
     *ax = x * ww->app_w / (w ? w : 1); *ay = y * ww->app_h / (h ? h : 1);
+}
+static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
+{
+    tt_wl_map_surface_point(ww, pointer_surface && pointer_surface == ww->vk_surface, wl_fixed_to_double(fx), wl_fixed_to_double(fy), ax, ay);
 }
 
 /* the compositor's move/resize ended: the pointer is ours again (or never left: it refused) */
@@ -1132,6 +1136,13 @@ static int u16_index(const char *s, int byte)
     std::string pre(s, (size_t)byte < strlen(s) ? (size_t)byte : strlen(s));
     return (int)u16_of(pre.c_str()).size();
 }
+/* under the lock: the caret rectangle (application units) in ww->surface's coordinates (scaled, letterboxed) */
+static void ti_send_rect(struct tt_wl_window *ww)
+{
+    double x0 = ti.cx, y0 = ti.cy, x1 = ti.cx + ti.cw, y1 = ti.cy + ti.ch;
+    if (ww) { app_to_surface(ww, x0, y0, false, &x0, &y0); app_to_surface(ww, x1, y1, false, &x1, &y1); }
+    zwp_text_input_v3_set_cursor_rectangle(wl.text_input, (int)lround(x0), (int)lround(y0), (int)lround(x1 - x0), (int)lround(y1 - y0));
+}
 static void ti_apply_state(void)
 {
     if (!wl.text_input) return;
@@ -1140,7 +1151,7 @@ static void ti_apply_state(void)
     if (on) {
         zwp_text_input_v3_enable(wl.text_input);
         zwp_text_input_v3_set_content_type(wl.text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
-        zwp_text_input_v3_set_cursor_rectangle(wl.text_input, ti.cx, ti.cy, ti.cw, ti.ch);
+        ti_send_rect(ti.want);
         zwp_text_input_v3_commit(wl.text_input);
     } else {
         zwp_text_input_v3_disable(wl.text_input);
@@ -1203,7 +1214,7 @@ void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h
     bool changed = (ti.cx != x || ti.cy != y || ti.cw != w || ti.ch != h);
     ti.cx = x; ti.cy = y; ti.cw = w; ti.ch = h;
     if (changed && ti.enabled && ti.want == ww) {
-        zwp_text_input_v3_set_cursor_rectangle(wl.text_input, x, y, w, h);
+        ti_send_rect(ww);
         zwp_text_input_v3_commit(wl.text_input);
         send = true;
     }

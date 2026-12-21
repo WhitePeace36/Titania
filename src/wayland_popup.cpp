@@ -1512,12 +1512,14 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
     struct wl_surface *s = NULL;
+    bool had_sub = false;
     if (wls) {
         for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) {
             if ((*p)->s == wls) {
                 tt_wl_window::vk_extra *x = *p;
                 *p = x->next;
                 s = x->s;
+                had_sub = x->sub != NULL;
                 if (x->ctype) wp_content_type_v1_destroy(x->ctype);
                 if (x->vp) wp_viewport_destroy(x->vp);
                 if (x->sub) wl_subsurface_destroy(x->sub);
@@ -1535,6 +1537,8 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
     }
     if (!s && ww->vk_surface && (!wls || wls == ww->vk_surface)) {
         s = ww->vk_surface;
+        had_sub = ww->vk_sub != NULL;
+        dmabuf_fb_end(ww->content_fb);   /* its feedback names this surface (the struct stays: a new surface gets a new one) */
         if (ww->tearing) { wp_tearing_control_v1_destroy(ww->tearing); ww->tearing = NULL; }
         if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
         if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
@@ -1553,6 +1557,8 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         ww->vk_opaque_state = -1;
         if (ww->local_presenters > 0) ww->local_presenters--;
     }
+    if (had_sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* the subsurface's removal is the parent's state */
+    if (s && !ww->local_presenters && !ww->remote_content) update_constraint();   /* a lock or confinement goes back to the window */
     tt_wl_unlock();
     if (s) flush();
     return s;

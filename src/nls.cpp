@@ -427,7 +427,7 @@ ustr win_pattern(const ustr &p, bool expand_year)
             size_t j = i + 1;
             if (j < p.size() && p[j] == '\'') { o += u"''"; i += 2; continue; }
             o += c;
-            for (; j < p.size(); j++) { if (p[j] == '\'') { if (j + 1 < p.size() && p[j + 1] == '\'') { o += u"''"; j++; continue; } break; } o += p[j]; }
+            for (; j < p.size(); j++) { if (p[j] == '\'') { if (j + 1 < p.size() && p[j + 1] == '\'') { o += u"''"; j++; continue; } break; } o += p[j] == 0x202F ? u' ' : p[j]; }
             o += '\''; i = j + 1;
             continue;
         }
@@ -483,7 +483,10 @@ ustr date_symbol(const char *loc, UDateFormatSymbolType type, int idx)
     if (U_FAILURE(e)) return ustr();
     UChar b[64]; int32_t n = udat_getSymbols(f, type, idx, b, 64, &e);
     udat_close(f);
-    return U_FAILURE(e) ? ustr() : ustr((const char16_t *)b, (size_t)std::min(n, 63));
+    if (U_FAILURE(e)) return ustr();
+    ustr r((const char16_t *)b, (size_t)std::min(n, 63));
+    for (char16_t &c : r) if (c == 0x202F) c = 0x00A0;   /* ICU 72+ NNBSP (es "a.\u202Fm."): Win11's NBSP, in every ANSI page */
+    return r;
 }
 int cal_attr(const char *loc, UCalendarAttribute a)
 {
@@ -1671,12 +1674,15 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
             if (U_SUCCESS(e)) r.assign((const char16_t *)c2.data(), (size_t)n);
         }
         if (base & NORM_IGNORESYMBOLS) {
-            for (char16_t c : r) {
+            /* by code point: a surrogate pair is one character (an emoji is a symbol; bug: each half was kept) */
+            for (int32_t i = 0, n = (int32_t)r.size(); i < n;) {
+                int32_t at = i; UChar32 c;
+                U16_NEXT(r.data(), i, n, c);
                 int8_t ty = u_charType(c);
                 /* controls too: Windows drops "\t\r\n" (bug: kept) */
                 bool sym = (ty >= U_DASH_PUNCTUATION && ty <= U_OTHER_SYMBOL) || ty == U_SPACE_SEPARATOR || ty == U_INITIAL_PUNCTUATION ||
                            ty == U_FINAL_PUNCTUATION || (ty == U_CONTROL_CHAR && c);
-                if (!sym) o += c;
+                if (!sym) o.append(r, (size_t)at, (size_t)(i - at));
             }
             r = o;
         }
@@ -1896,19 +1902,28 @@ static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
     if (!wn) return 0;
     std::vector<WCHAR> w((size_t)wn);
     tt_nls_info(l, type, w.data(), wn);
-    unsigned cp = locale_acp(l, type);
-    if (tt_cp_resolve(cp) != 65001)
-        for (WCHAR &c : w) if (c == 0x202F) c = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
-    char tmp[1024];
-    int an = tt_utf16_to_mb(cp, w.data(), wn, tmp, sizeof tmp);
+    std::vector<char> tmp;
+    int an;
+    if ((type & 0xFFFF) == 0x58) {   /* LOCALE_FONTSIGNATURE: the binary LOCALESIGNATURE as it is (32 bytes), no conversion */
+        an = wn * (int)sizeof(WCHAR);
+        tmp.assign((const char *)w.data(), (const char *)w.data() + an);
+    } else {
+        unsigned cp = locale_acp(l, type);
+        if (tt_cp_resolve(cp) != 65001)
+            for (WCHAR &c : w) if (c == 0x202F) c = 0x00A0;   /* Win11 ANSI narrow: U+202F (NNBSP) -> NBSP (0xA0 in CP1252) */
+        an = tt_utf16_to_mb(cp, w.data(), wn, nullptr, 0);
+        if (an <= 0) return 0;
+        tmp.resize((size_t)an);
+        an = tt_utf16_to_mb(cp, w.data(), wn, tmp.data(), an);
+    }
     if (an <= 0) return 0;
     if (!n) return an;
     if (n < an) {
-        if (b && n > 0 && tt_mem_writable(b, (size_t)n)) memcpy(b, tmp, (size_t)n);
+        if (b && n > 0 && tt_mem_writable(b, (size_t)n)) memcpy(b, tmp.data(), (size_t)n);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    memcpy(b, tmp, (size_t)an);
+    memcpy(b, tmp.data(), (size_t)an);
     return an;
 }
 /* neutral names map to their specific locale unless LOCALE_ALLOW_NEUTRAL_NAMES */

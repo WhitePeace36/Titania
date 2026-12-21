@@ -232,7 +232,7 @@ int give(const std::u16string &s, WCHAR *out, int n)
 
 struct NUMBERFMTW_ { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder; };
 struct CURRENCYFMTW_ { UINT NumDigits, LeadingZero, Grouping; WCHAR *lpDecimalSep, *lpThousandSep; UINT NegativeOrder, PositiveOrder; WCHAR *lpCurrencySymbol; };
-constexpr DWORD LOCALE_NOUSEROVERRIDE_ = 0x80000000, ERROR_INVALID_FLAGS_ = 1004;
+constexpr DWORD LOCALE_NOUSEROVERRIDE_ = 0x80000000, LOCALE_USE_CP_ACP_ = 0x40000000, ERROR_INVALID_FLAGS_ = 1004;
 
 /* the locale's NUMBERFMT/CURRENCYFMT defaults (honors SetLocaleInfo user overrides unless LOCALE_NOUSEROVERRIDE) */
 std::u16string locale_str_opt(const tt_nls_locale *l, DWORD type, DWORD flags)
@@ -1419,11 +1419,14 @@ static WINAPI int tt_GetNumberFormatA(DWORD lcid, DWORD flags, const char *v, co
               (f->lpThousandSep && !tt_safe_cstrnlen(f->lpThousandSep, 4096, nullptr)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
     }
-    if ((f && flags) || (flags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
-    tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr);
+    DWORD wflags = flags & ~LOCALE_USE_CP_ACP_;   /* the A form's own flag: the strings' code page */
+    if ((f && wflags) || (wflags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
+    unsigned cp = tt_nls_ansi_cp(loc, flags);
+    tt::A16 wv(v, -1, cp), dec(f ? f->lpDecimalSep : nullptr, -1, cp), thou(f ? f->lpThousandSep : nullptr, -1, cp);
     NUMBERFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder };
-    WCHAR w[256];
-    return narrow_result(w, number_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n, tt_nls_ansi_cp(loc, flags));
+    int wn = number_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, nullptr, 0);
+    std::vector<WCHAR> w(wn > 0 ? (size_t)wn : 1);
+    return narrow_result(w.data(), wn > 0 ? number_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, w.data(), wn) : 0, out, n, cp);
 }
 static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, const CURRENCYFMTA_ *f, char *out, int n)
 {
@@ -1438,11 +1441,14 @@ static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, 
               (f->lpCurrencySymbol && !tt_safe_cstrnlen(f->lpCurrencySymbol, 4096, nullptr)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
     }
-    if ((f && flags) || (flags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
-    tt::A16 wv(v), dec(f ? f->lpDecimalSep : nullptr), thou(f ? f->lpThousandSep : nullptr), sym(f ? f->lpCurrencySymbol : nullptr);
+    DWORD wflags = flags & ~LOCALE_USE_CP_ACP_;
+    if ((f && wflags) || (wflags & ~LOCALE_NOUSEROVERRIDE_)) { tt_set_last_error(ERROR_INVALID_FLAGS_); return 0; }
+    unsigned cp = tt_nls_ansi_cp(loc, flags);
+    tt::A16 wv(v, -1, cp), dec(f ? f->lpDecimalSep : nullptr, -1, cp), thou(f ? f->lpThousandSep : nullptr, -1, cp), sym(f ? f->lpCurrencySymbol : nullptr, -1, cp);
     CURRENCYFMTW_ wf; if (f) wf = { f->NumDigits, f->LeadingZero, f->Grouping, (WCHAR *)dec.c_str(), (WCHAR *)thou.c_str(), f->NegativeOrder, f->PositiveOrder, (WCHAR *)sym.c_str() };
-    WCHAR w[256];
-    return narrow_result(w, currency_format(loc, flags, wv.c_str(), f ? &wf : nullptr, w, 256), out, n, tt_nls_ansi_cp(loc, flags));
+    int wn = currency_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, nullptr, 0);
+    std::vector<WCHAR> w(wn > 0 ? (size_t)wn : 1);
+    return narrow_result(w.data(), wn > 0 ? currency_format(loc, wflags, wv.c_str(), f ? &wf : nullptr, w.data(), wn) : 0, out, n, cp);
 }
 
 TT_EXPORTS("ntdll", rtl,

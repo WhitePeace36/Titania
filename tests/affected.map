@@ -7644,3 +7644,20 @@ src/ntdll_rtl_ext.cpp          ^test_hunt6_sibs_perf_abi_1438\b
 src/kernelbase_win10_sec.cpp   ^test_hunt6_sibs_perf_abi_1438\b
 src/share.cpp                  ^test_hunt6_sibs_perf_abi_1438\b
 tests/test_hunt6_sibs_perf_abi_1438.c ^test_hunt6_sibs_perf_abi_1438\b
+# Wave 1439 Hunt-6 P0 siblings: modeless propsheet UAF, spool symlinks, stream forgery, ASN.1 *len, NLS A forms, thread rundown, CRT 0-XMM, Wayland monitors/letterbox, Schedule RPC order
+src/propsheet.cpp              ^hunt6_opus_p0_1439\b
+src/winspool.cpp               ^hunt6_opus_p0_1439\b
+src/shlwapi.cpp                ^hunt6_opus_p0_1439\b
+src/crypt_asn1.cpp             ^hunt6_opus_p0_1439\b
+src/process_thread.cpp         ^hunt6_opus_p0_1439\b
+src/nls.cpp                    ^hunt6_opus_p0_1439\b
+src/rtl.cpp                    ^hunt6_opus_p0_1439\b
+src/msvcrt.cpp                 ^hunt6_opus_p0_1439\b
+src/msvcrt_str.cpp             ^hunt6_opus_p0_1439\b
+src/wayland.cpp                ^hunt6_opus_p0_1439\b
+src/wayland_popup.cpp          ^hunt6_opus_p0_1439\b
+src/wayland_foreign.cpp        ^hunt6_opus_p0_1439\b
+src/wayland_clipboard.cpp      ^hunt6_opus_p0_1439\b
+src/wayland_input.cpp          ^hunt6_opus_p0_1439\b
+src/taskschd_engine.cpp        ^hunt6_opus_p0_1439\b
+tests/test_hunt6_opus_p0_1439.c ^hunt6_opus_p0_1439\b

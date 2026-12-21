@@ -988,7 +988,7 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     (void)tt_log_fd();   /* opened now: the handler only reads it */
     alarm(5);
 }
-static void terminate_other_threads(UINT code);
+static void terminate_other_threads(UINT code, bool teardown);
 /* If a terminated Windows thread was holding tt_loader_lock (e.g. via LdrLockLoaderLock), reclaim it
  * now that every other Windows thread has been stopped so the surviving caller never deadlocks. */
 static void reclaim_abandoned_loader_lock(void)
@@ -1044,7 +1044,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
     shutdown_watchdog_arm(code, true);
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
-    terminate_other_threads(code);
+    terminate_other_threads(code, false);   /* the process ends: no per-thread rundown */
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
     /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
      * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
@@ -1066,7 +1066,7 @@ void tt_terminate_other_threads(UINT code)
 {
     __atomic_store_n(&process_terminating, 1, __ATOMIC_RELEASE);
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
-    terminate_other_threads(code);
+    terminate_other_threads(code, true);   /* the caller goes on: the threads' subsystem state goes now */
     if (locked) pthread_mutex_unlock(&tt_loader_lock);
     else reclaim_abandoned_loader_lock();
     /* they no longer keep the process alive: it ends when the caller does */
@@ -1155,11 +1155,27 @@ void tt_process::freeze_gate(tt_thread *t)
     t->dbg_gate = 0;
     pthread_mutex_unlock(&suspend_lock);
 }
-static void terminate_other_threads(UINT code)
+extern void tt_io_thread_exit(tt_thread *);
+extern void tt_reg_thread_exit(tt_thread *t);     /* registry.cpp */
+extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp */
+/* what tt_thread_finished does for a thread that ends itself, for one stopped for good (off suspend_lock) */
+static void rundown_owned(tt_thread *t)
+{
+    if (t->reg_watches) tt_reg_thread_exit(t);
+    tt_timer_rundown(t);
+    tt_token_thread_exit(t);
+}
+static void rundown_terminated(tt_thread *t)
+{
+    thread_teardown_subsys(t);
+    ::tt_io_thread_exit(t);
+    rundown_owned(t);
+}
+static void terminate_other_threads(UINT code, bool teardown)
 {
     tt_thread *self = tt_current();
     struct pending_stop { tt_thread *t; uint32_t gen; };
-    struct target_ref { tt_thread *t; tt_object *obj; };
+    struct target_ref { tt_thread *t; tt_object *obj; bool rundown; };
     pending_stop stack_stops[64];
     target_ref stack_targets[64];
     pending_stop *stops = stack_stops;
@@ -1181,7 +1197,7 @@ static void terminate_other_threads(UINT code)
             tt_object *obj = t->handle_obj;
             if (obj) __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL);
             tt_thread_ref(t);
-            targets[ntargets++] = { t, obj };
+            targets[ntargets++] = { t, obj, false };
         }
         if (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
         if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
@@ -1199,15 +1215,20 @@ static void terminate_other_threads(UINT code)
     }
     /* the stopped threads are terminated as far as the program can tell: their handles are
      * signalled with the exit code, their mutexes abandoned (outside tt_threads_lock!) */
-    for (size_t i = 0; i < ntargets; i++) {
+    for (size_t i = 0; i < ntargets; i++)
         if (!__atomic_load_n(&targets[i].t->finished, __ATOMIC_ACQUIRE))
-            tt_thread_terminated_at_exit(targets[i].t, code);
+            targets[i].rundown = !tt_thread_terminated_at_exit(targets[i].t, code) && teardown;   /* (deferred: it tears down itself) */
+    pthread_mutex_unlock(&suspend_lock);
+    /* their sockets, I/O, registry watches, timer APCs and impersonation tokens: these take their own locks, so never
+     * under suspend_lock (as TerminateThread) */
+    for (size_t i = 0; i < ntargets; i++) {
+        tt_thread *t = targets[i].t;
+        if (targets[i].rundown) rundown_terminated(t);
         if (targets[i].obj) tt_object_release(targets[i].obj);
-        tt_thread_unref(targets[i].t);
+        tt_thread_unref(t);
     }
     if (stops != stack_stops) free(stops);
     if (targets != stack_targets) free(targets);
-    pthread_mutex_unlock(&suspend_lock);
 }
 void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp (TITANIA_DEBUG=1) */
 static WINAPI void tt_ExitProcess(UINT code)
@@ -1296,7 +1317,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         }
     }
     pthread_mutex_unlock(&suspend_lock);
-    if (teardown_io) ::tt_io_thread_exit(t);
+    if (teardown_io) { ::tt_io_thread_exit(t); rundown_owned(t); }
     if (killed_running) tt_dbg_thread_teardown(t);
     if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }

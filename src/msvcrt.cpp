@@ -790,8 +790,21 @@ static CDECL __attribute__((no_stack_protector)) void *tt_realloc(void *p, size_
 }
 static CDECL __attribute__((no_stack_protector)) void tt_free(void *p) { tt_heap_free_ms(p); }
 static CDECL __attribute__((no_stack_protector)) size_t tt__msize(void *p) { return tt_heap_size_ms(p); }
-static CDECL void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
-static CDECL void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size(p); return s != (size_t)-1 && n <= s ? p : NULL; }
+static CDECL __attribute__((no_stack_protector)) void *tt__recalloc(void *p, size_t a, size_t b)
+{
+    size_t n;
+    if (__builtin_expect(__builtin_mul_overflow(a, b, &n), 0)) return alloc_enomem_ms();
+    return tt_heap_realloc_ms(p, n ? n : 1, true);
+}
+static CDECL __attribute__((no_stack_protector)) void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size_ms(p); return s != (size_t)-1 && n <= s ? p : NULL; }
+/* operator new: the new handler until it gives up, then NULL (msvcrt.dll does not throw); the cold path off the fast one */
+static WINAPI __attribute__((noinline, cold)) void *new_failed_ms(size_t n)
+{
+    for (;;) {
+        if (!tt__callnewh(n)) { errno = ENOMEM; return nullptr; }
+        if (void *p = tt_heap_alloc_ms(n ? n : 1, false)) return p;
+    }
+}
 static CDECL __attribute__((no_stack_protector)) void *tt__malloc_base(size_t n) { return tt_malloc(n); }
 /* _free_base is free: the block is the Titania heap's (bug: host free() on it aborted in glibc, audit 9.2) */
 static CDECL __attribute__((no_stack_protector)) void tt__free_base(void *p) { tt_heap_free_ms(p); }
@@ -934,14 +947,12 @@ static CDECL terminate_t tt_set_terminate(terminate_t h) { return __atomic_excha
 
 /* C++ operator new/delete as msvcrt.dll exports them: new calls the _set_new_handler handler
  * until it gives up and then returns NULL (msvcrt.dll does not throw) */
-static CDECL void *tt_operator_new(size_t n)
+static CDECL __attribute__((no_stack_protector)) void *tt_operator_new(size_t n)
 {
-    for (;;) {
-        if (void *p = tt_heap_alloc(n ? n : 1, false)) return p;
-        if (!tt__callnewh(n)) { errno = ENOMEM; return nullptr; }
-    }
+    void *p = tt_heap_alloc_ms(n ? n : 1, false);
+    return __builtin_expect(p != NULL, 1) ? p : new_failed_ms(n);
 }
-static CDECL void tt_operator_delete(void *p) { if (p) tt_heap_free(p); }
+static CDECL __attribute__((no_stack_protector)) void tt_operator_delete(void *p) { if (p) tt_heap_free_ms(p); }
 /* a pure virtual call: the _set_purecall_handler handler, then R6025 */
 typedef void (CDECL *purecall_t)(void);
 static purecall_t purecall_handler;
@@ -954,7 +965,12 @@ static CDECL void __attribute__((noreturn)) tt__purecall(void)
 static CDECL purecall_t tt__set_purecall_handler(purecall_t h) { purecall_t o = purecall_handler; purecall_handler = h; return o; }
 static CDECL purecall_t tt__get_purecall_handler(void) { return purecall_handler; }
 /* msvcr100-120 internals that vcruntime-style startup code imports when the DLL is served by Titania */
-static CDECL void *tt__calloc_crt(size_t n, size_t s) { if (s && n > (size_t)-1 / s) { errno = ENOMEM; return nullptr; } size_t b = n * s; return tt_heap_alloc(b ? b : 1, true); }
+static CDECL __attribute__((no_stack_protector)) void *tt__calloc_crt(size_t n, size_t s)
+{
+    size_t b;
+    if (__builtin_expect(__builtin_mul_overflow(n, s, &b), 0)) return alloc_enomem_ms();
+    return tt_heap_alloc_ms(b ? b : 1, true);
+}
 static CDECL void *tt__encoded_null(void) { return ((void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "EncodePointer"))(nullptr); }
 static CDECL void tt___clean_type_info_names_internal(void *list) { (void)list; }
 static CDECL void tt_type_info_dtor_internal(void *self) { (void)self; }   /* thiscall on i386: 'this' arrives in ecx, no stack arguments */
@@ -1454,7 +1470,7 @@ static CDECL uint64_t tt__rotl64(uint64_t v, int s) { s &= 63; return (v << s) |
 static CDECL unsigned short tt__byteswap_ushort(unsigned short v) { return __builtin_bswap16(v); }
 static CDECL ULONG tt__byteswap_ulong(ULONG v) { return __builtin_bswap32(v); }
 static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { return __builtin_bswap64(v); }
-static CDECL int tt__getpid(void) { return getpid(); }
+static CDECL __attribute__((no_stack_protector)) int tt__getpid(void) { return (int)tt_self_pid(); }   /* the Windows PID (GetCurrentProcessId), not the host's */
 CDECL unsigned tt_crt::tt__getdrive(void)
 {
     char *w = tt_cwd_get();
@@ -1487,8 +1503,8 @@ static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
 }
 
 /* C++ operator new/delete (mingw libstdc++ is static; MSVC programs use msvcp/vcruntime) */
-static CDECL void *tt__Znwm(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
-static CDECL void tt__ZdlPv(void *p) { tt_heap_free(p); }
+static CDECL __attribute__((no_stack_protector)) void *tt__Znwm(size_t n) { return tt_heap_alloc_ms(n ? n : 1, false); }
+static CDECL __attribute__((no_stack_protector)) void tt__ZdlPv(void *p) { tt_heap_free_ms(p); }
 
 /* data exports */
 static int crt_argc_data;

@@ -89,8 +89,22 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
     for (; i < n; i++) d[i] = '\0';
     return r;
 }
-static CDECL char *tt_strcat(char *d, const char *s) { return strcat(d, s); }
-static CDECL char *tt_strncat(char *d, const char *s, size_t n) { return strncat(d, s, n); }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strcat(char *d, const char *s)
+{
+    char *e = d;
+    while (*e) e++;
+    while ((*e++ = *s++) != '\0') {}
+    return d;
+}
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strncat(char *d, const char *s, size_t n)
+{
+    char *e = d;
+    while (*e) e++;
+    size_t i = 0;
+    for (; i < n && s[i]; i++) e[i] = s[i];
+    e[i] = '\0';
+    return d;
+}
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strchr(const char *s, int c)
 {
     unsigned char ch = (unsigned char)c;
@@ -143,9 +157,16 @@ char *tt_strstr(const char *s, const char *n)
         if (++partials >= 32) return strstr_slow_ms(s + 1, n);
     }
 }
-static CDECL char *tt_strpbrk(const char *s, const char *a) { return ((char*)strpbrk(s, a)); }
-static CDECL size_t tt_strspn(const char *s, const char *a) { return strspn(s, a); }
-static CDECL size_t tt_strcspn(const char *s, const char *a) { return strcspn(s, a); }
+/* the byte set of a (inline: no SysV libc call from these ms_abi exports, so no XMM6-15 spills); nul: '\0' in it too */
+struct byteset {
+    uint32_t m[8] = {};
+    byteset(const char *a, bool nul) { for (; *a; a++) set((unsigned char)*a); if (nul) set(0); }
+    void set(unsigned char c) { m[c >> 5] |= 1u << (c & 31); }
+    bool has(unsigned char c) const { return (m[c >> 5] >> (c & 31)) & 1; }
+};
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strspn(const char *s, const char *a) { byteset b(a, false); size_t i = 0; while (b.has((unsigned char)s[i])) i++; return i; }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strcspn(const char *s, const char *a) { byteset b(a, true); size_t i = 0; while (!b.has((unsigned char)s[i])) i++; return i; }
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strpbrk(const char *s, const char *a) { size_t i = tt_strcspn(s, a); return s[i] ? (char *)s + i : nullptr; }
 static CDECL char *tt_strtok(char *s, const char *d) { static __thread char *save; return strtok_r(s, d, &save); }
 static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { return strtok_r(s, d, ctx); }
 static CDECL char *tt__strdup(const char *s)
@@ -353,7 +374,7 @@ static CDECL const WORD *tt___pwctype_func(void) { return pwctype_ptr; }
 const WORD *tt_crt_pctype(void) { return ctype_tab + 1; }
 
 /* numbers: LLP64 semantics (long = 32-bit); the parsers are below (wparse_int) */
-template <class T> static T ato_wrap(const char *s);
+template <class T> static inline __attribute__((always_inline)) T ato_wrap(const char *s);
 static CDECL int tt_abs(int x) { return abs(x); }
 static CDECL LONG tt_labs(LONG x) { return x < 0 ? -x : x; }
 static CDECL long long tt_llabs(long long x) { return llabs(x); }
@@ -466,6 +487,18 @@ template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
 template <class C> static bool env_ensure(CrtEnv<C> &t)
 {
     if (t.v) return true;
+    /* the live PEB block (GetEnvironmentStringsW: what a program wrote into it too), tt_env if it cannot be read */
+    typedef WCHAR *(WINAPI *ges_t)(void); typedef BOOL (WINAPI *fes_t)(WCHAR *);
+    static const ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
+    static const fes_t fes = (fes_t)tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+    if (WCHAR *blk = ges && fes ? ges() : nullptr) {
+        std::vector<char *> u8;
+        for (const WCHAR *p = blk; *p; p += wcslen16(p) + 1) if (char *e = tt_w2u(p, -1)) u8.push_back(e);
+        fes(blk);
+        env_fill(t, u8.data(), u8.size());
+        for (char *e : u8) free(e);
+        return t.v != nullptr;
+    }
     extern char **tt_env; extern int tt_env_n;
     extern pthread_mutex_t tt_env_lock;
     tt::ScopedLock l(tt_env_lock);
@@ -896,15 +929,17 @@ static CDECL int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
     for (size_t i = 0; i < n; i++) { WCHAR x = rd16(a + i), y = rd16(b + i); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
     return 0;
 }
+/* the "C" locale's case rule of _wcsicmp/_wcsnicmp (the host towlower's, inline: no SysV call, no XMM6-15 spills) */
+static inline WCHAR ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
 CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
 {
-    for (;; a++, b++) { WCHAR x = (WCHAR)towlower(rd16(a)), y = (WCHAR)towlower(rd16(b)); if (x != y || !x) return (int)x - (int)y; }
+    for (;; a++, b++) { WCHAR x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b)); if (x != y || !x) return (int)x - (int)y; }
 }
 CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
     if (!n) return 0;
     if (__builtin_expect(!a || !b, 0)) return stricmp_null();
-    for (size_t i = 0; i < n; i++) { WCHAR x = (WCHAR)towlower(rd16(a + i)), y = (WCHAR)towlower(rd16(b + i)); if (x != y || !x) return (int)x - (int)y; }
+    for (size_t i = 0; i < n; i++) { WCHAR x = ascii_lower(rd16(a + i)), y = ascii_lower(rd16(b + i)); if (x != y || !x) return (int)x - (int)y; }
     return 0;
 }
 static CDECL WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { WCHAR *r = d; for (;; d++, s++) { WCHAR c = rd16(s); wr16(d, c); if (!c) break; } return r; }
@@ -1137,9 +1172,10 @@ static CDECL int64_t tt__wtoll_l(const WCHAR *s, void *l) { (void)l; return wto_
 CDECL int tt_crt::ucrt__wtoi(const WCHAR *s) { return wto_signed<int32_t>(s, nullptr, 10); }
 CDECL int64_t tt_crt::ucrt__wtoi64(const WCHAR *s) { return wto_signed<int64_t>(s, nullptr, 10); }
 /* narrow atoi/atol: msvcrt.dll wraps ("4294967296" is 0), the UCRT and _atoi_l/_atol_l clamp */
-template <class T> static T ato_wrap(const char *s)
+static __attribute__((noinline, cold)) CDECL int ato_null(void) { crt_einval(); return 0; }   /* off the ms_abi fast path */
+template <class T> static inline __attribute__((always_inline)) T ato_wrap(const char *s)   /* inline: a SysV call would spill XMM6-15 in the ms_abi exports */
 {
-    if (!s) { crt_einval(); return 0; }
+    if (__builtin_expect(!s, 0)) return (T)ato_null();
     while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
     bool neg = *s == '-';
     if (*s == '-' || *s == '+') s++;

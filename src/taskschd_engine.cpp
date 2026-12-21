@@ -84,6 +84,8 @@ int64_t mono_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+/* relative delays, limits and the idle exit: a wall-clock step (NTP, suspend, the user) neither fires nor holds them */
+time_t mono_s(void) { return (time_t)(mono_ms() / 1000); }
 bool read_line(int fd, std::string *out, int timeout_ms)
 {
     out->clear();
@@ -164,7 +166,8 @@ struct Inst {
     Node *task = nullptr;      /* the definition it started with */
     size_t action = 0;
     HANDLE proc = nullptr; DWORD pid = 0;
-    time_t start = 0; int64_t limit = 0;
+    time_t start = 0; int64_t limit = 0;   /* start: the wall time shown; the limit runs on mono_start */
+    int64_t mono_start = 0;
     HRESULT result = 0;
     bool stopping = false;
     bool admin = false;        /* registered by a full administrator (TaskState::elevated) */
@@ -172,7 +175,7 @@ struct Inst {
 /* delay: per trigger, the RandomDelay drawn at its last start (-1: none yet); its repetitions follow that start.
  * xml: the definition, to keep the delays and the delayed firings of a task that reload() finds unchanged */
 struct Watch { std::string path, xml; Node *task; std::vector<time_t> next, delay; };
-struct Pending { std::string path; time_t due; bool timed; };   /* timed: a time trigger's RandomDelay */
+struct Pending { std::string path; time_t due; bool timed; };   /* due: mono_s(); timed: a time trigger's RandomDelay */
 
 int listen_fd = -1;
 volatile bool stop_requested;
@@ -346,7 +349,7 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
         if (policy == "StopExisting") for (Inst *i : mine) terminate(i, SCHED_S_TASK_TERMINATED);
     }
     Inst *in = new Inst;
-    in->guid = new_guid(); in->path = path; in->args = args; in->task = t; in->start = time(nullptr);
+    in->guid = new_guid(); in->path = path; in->args = args; in->task = t; in->start = time(nullptr); in->mono_start = mono_ms();
     int64_t lim = 72 * 3600;
     if (has(t, "Settings/ExecutionTimeLimit") && !parse_duration(text(t, "Settings/ExecutionTimeLimit"), &lim)) lim = 72 * 3600;
     in->limit = lim;   /* PT0S: no limit */
@@ -434,13 +437,14 @@ void fire_due(time_t now)
                 if (w.delay[i] < 0 || next_fire(k, x - 1, true) == x) w.delay[i] = random_delay(k);
                 if (time_t d = w.delay[i]) {
                     TT_TRACE("task %s: time trigger, random delay %llds\n", w.path.c_str(), (long long)d);
-                    pending.push_back(Pending{ w.path, x + d, true });
+                    pending.push_back(Pending{ w.path, mono_s() + (x + d - now), true });   /* x <= now: what is left of it */
                 } else due = true;
             }
         if (due) { TT_TRACE("task %s: time trigger\n", w.path.c_str()); start_task(w.path, {}, BY_TRIGGER, 0, nullptr); }
     }
+    time_t mono = mono_s();
     for (size_t i = 0; i < pending.size();) {
-        if (pending[i].due > now) { i++; continue; }
+        if (pending[i].due > mono) { i++; continue; }
         std::string p = pending[i].path;
         pending.erase(pending.begin() + (long)i);
         start_task(p, {}, BY_TRIGGER, 0, nullptr);
@@ -471,12 +475,12 @@ void add_event_triggers(int type, const std::string &only)
             if (has(k, "Delay")) parse_duration(text(k, "Delay"), &d);
             if (delay < 0 || d < delay) delay = d;
         }
-        if (delay >= 0) pending.push_back(Pending{ t.first, time(nullptr) + (time_t)delay, false });
+        if (delay >= 0) pending.push_back(Pending{ t.first, mono_s() + (time_t)delay, false });
         node_unref(t.second);
     }
 }
 
-void reap(time_t now)
+void reap(void)
 {
     typedef DWORD (WINAPI *wait_t)(HANDLE, DWORD);
     for (size_t k = 0; k < running.size();) {
@@ -502,7 +506,7 @@ void reap(time_t now)
             k = 0;
             continue;
         }
-        if (!in->stopping && in->limit > 0 && now - in->start >= in->limit) {
+        if (!in->stopping && in->limit > 0 && mono_ms() - in->mono_start >= in->limit * 1000) {
             TT_TRACE("task %s: execution time limit\n", in->path.c_str());
             if (setting(in->task, "AllowHardTerminate", true)) terminate(in, SCHED_S_TASK_TERMINATED);
             else in->limit = 0;
@@ -1755,6 +1759,16 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
     set_status(4 /* RUNNING */, 0);
     sched_rpc_start();
+    /* the engine socket answers (engine_running) only now: a tt_sched_ensure_rpc caller finds the RPC endpoints
+     * registered (bug: it raced them to EPT_S_NOT_REGISTERED) */
+    if (listen(listen_fd, 16)) {
+        close(listen_fd);
+        listen_fd = -1;
+        { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }
+        sched_rpc_stop();
+        set_status(1 /* STOPPED */, 0);
+        return;
+    }
     bool logon = false;
     for (DWORD i = 1; i < argc; i++) if (u8(argv[i]) == "logon") logon = true;
     /* records of an earlier instance: those runs are over */
@@ -1771,11 +1785,11 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     int idle = 0;
     time_t last_check = 0;
     while (!stop_requested) {
-        time_t now = time(nullptr);
+        time_t now = time(nullptr), mono = mono_s();
         /* sleep until the next trigger, a request, or (with runs going on) the next look at them */
         time_t wake = now + 2;
         for (Watch &w : watched) for (time_t x : w.next) if (x && x < wake) wake = x;
-        for (Pending &p : pending) if (p.due < wake) wake = p.due;
+        for (Pending &p : pending) if (now + (p.due - mono) < wake) wake = now + (p.due - mono);
         int ms = running.empty() ? (int)std::max<time_t>(0, wake - now) * 1000 : 100;
         int pr = tt_poll_fd_eintr(listen_fd, POLLIN, std::min(ms, 2000));
         if (pr > 0) {
@@ -1785,11 +1799,11 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
             else if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);   /* out of fds: the socket stays readable, no spin */
         }
         now = time(nullptr);
-        reap(now);
+        reap();
         fire_due(now);
         last_tick = now;
-        if (now - last_check >= 1) {
-            last_check = now;
+        if (mono_s() - last_check >= 1) {
+            last_check = mono_s();
             idle = session_alive() || !running.empty() || !pending.empty() || !queued.empty() ? 0 : idle + 1;
             if (idle >= 3) break;   /* the session is over */
         }
@@ -1850,9 +1864,8 @@ int tt_svchost_main(void)
     mode_t um = umask(077);
     bool bound = listen_fd >= 0 && !bind(listen_fd, (sockaddr *)&a, l);
     umask(um);
-    if (!bound || listen(listen_fd, 16)) {
+    if (!bound) {   /* (listen: service_main, once its RPC endpoints are registered) */
         if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
-        if (bound) unlink(a.sun_path);
         return 1;
     }
     if (start_lock >= 0) close(start_lock);   /* it serves: starters waiting for the lock find it */

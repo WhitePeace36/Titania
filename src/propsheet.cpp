@@ -470,18 +470,21 @@ bool set_cur_sel(sheet *s, int i, bool notify_kill)
     return true;
 }
 
+/* the sheet still has a current page: program code run by a notification may have destroyed it (WM_NCDESTROY) */
+bool live(sheet *s) { return !s->dead && s->active >= 0 && s->active < (int)s->pages.size(); }
 LRESULT apply(sheet *s, LPARAM lp)
 {
-    if (s->active < 0) return FALSE;
-    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0)) return FALSE;
+    if (!live(s)) return FALSE;
+    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0) || s->dead) return FALSE;
     for (size_t i = 0; i < s->pages.size(); i++) {
         if (!s->pages[i].hwnd) continue;
         LRESULT r = page_notify(s, s->pages[i].hwnd, PSN_APPLY, lp);
+        if (s->dead) return FALSE;
         if (r == PSNRET_INVALID) { set_cur_sel(s, (int)i, false); return FALSE; }
         if (r == PSNRET_INVALID_NOCHANGEPAGE) return FALSE;
     }
     if (lp) s->active_valid = false;
-    else if (s->active >= 0) {
+    else if (live(s)) {
         HWND cur = s->pages[(size_t)s->active].hwnd;
         page_notify(s, cur, PSN_SETACTIVE, 0);
         query_initial_focus(s, cur);
@@ -498,16 +501,16 @@ void finish(sheet *s)
 }
 void cancel(sheet *s, LPARAM lp)
 {
-    if (s->active < 0) { if (s->modeless) s->active_valid = false; else s->ended = true; return; }
-    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_QUERYCANCEL, 0)) return;
+    if (!live(s)) { if (s->modeless) s->active_valid = false; else s->ended = true; return; }
+    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_QUERYCANCEL, 0) || s->dead) return;
     for (size_t i = 0; i < s->pages.size(); i++) if (s->pages[i].hwnd) page_notify(s, s->pages[i].hwnd, PSN_RESET, lp);
     if (s->modeless) s->active_valid = false; else s->ended = true;
 }
 void back(sheet *s)
 {
-    if (s->active < 0) return;
+    if (!live(s)) return;
     LRESULT r = page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZBACK, 0);
-    if (r == -1) return;
+    if (r == -1 || !live(s)) return;
     int idx = s->active - 1;
     if (r) for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) idx = (int)k;
     if (idx >= 0) {
@@ -518,9 +521,9 @@ void back(sheet *s)
 }
 void next(sheet *s)
 {
-    if (s->active < 0) return;
+    if (!live(s)) return;
     LRESULT r = page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZNEXT, 0);
-    if (r == -1) return;
+    if (r == -1 || !live(s)) return;
     int idx = s->active + 1;
     if (r) for (size_t k = 0; k < s->pages.size(); k++) if ((LRESULT)(ULONG_PTR)s->pages[k].pg->p()->pszTemplate == r) idx = (int)k;
     if (idx < (int)s->pages.size()) {
@@ -531,8 +534,8 @@ void next(sheet *s)
 }
 void wiz_finish(sheet *s)
 {
-    if (s->active < 0) return;
-    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZFINISH, 0)) return;
+    if (!live(s)) return;
+    if (page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_WIZFINISH, 0) || s->dead) return;
     finish(s);
 }
 
@@ -556,6 +559,7 @@ void wizard_buttons(sheet *s, DWORD f)
 void press(sheet *s, int btn)
 {
     if (s->h.dwFlags & PSH_USECALLBACK && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(s->hwnd, PSCB_BUTTONPRESSED, btn);
+    if (s->dead) return;
     switch (btn) {
     case PSBTN_BACK: back(s); break;
     case PSBTN_NEXT: next(s); break;
@@ -563,7 +567,7 @@ void press(sheet *s, int btn)
     case PSBTN_OK: if (apply(s, 1)) finish(s); break;
     case PSBTN_APPLYNOW: apply(s, 0); break;
     case PSBTN_CANCEL: cancel(s, 0); break;
-    case PSBTN_HELP: if (s->active >= 0) page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_HELP, 0); break;
+    case PSBTN_HELP: if (live(s)) page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_HELP, 0); break;
     }
 }
 
@@ -586,6 +590,7 @@ void remove_page(sheet *s, int i)
     std::shared_ptr<page> pg_ref = s->pages[(size_t)i].pg;
     page *pg = pg_ref.get();
     if (i == s->active && s->pages.size() > 1) set_cur_sel(s, i + 1 < (int)s->pages.size() ? i + 1 : i - 1, false);
+    if (s->dead) return;   /* WM_NCDESTROY destroyed every page */
     if (i >= (int)s->pages.size() || s->pages[(size_t)i].pg.get() != pg) i = page_index(s, pg);   /* slots shifted */
     if (i < 0) return;   /* the program removed it while the sheet switched away */
     sheet_page sp = s->pages[(size_t)i];
@@ -758,12 +763,12 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         NMHDR_ *nm = (NMHDR_ *)lp;
         if (!s->tab || !nm || nm->hwndFrom != s->tab || s->initializing) return FALSE;   /* the first tab inserted selects itself */
         if ((int)nm->code == TCN_SELCHANGING_) {
-            bool refuse = s->active >= 0 && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0);
+            bool refuse = live(s) && page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_KILLACTIVE, 0);
             return result(refuse);
         }
         if ((int)nm->code == TCN_SELCHANGE_) {
             int i = (int)send(s->tab, 0x130B /* TCM_GETCURSEL */, 0, 0);
-            if (!set_cur_sel(s, i, false)) send(s->tab, 0x130C, (WPARAM)s->active, 0);
+            if (!set_cur_sel(s, i, false) && !s->dead) send(s->tab, 0x130C, (WPARAM)s->active, 0);
             return TRUE;
         }
         return FALSE;
@@ -841,7 +846,7 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
         return result(0);
     }
     case 0x0400 + 108: {   /* PSM_QUERYSIBLINGS: every page until one answers */
-        for (size_t i = 0; i < s->pages.size(); i++) if (HWND ph = s->pages[i].hwnd) { LRESULT r = send(ph, 0x040C /* PSM_QUERYSIBLINGS */, wp, lp); if (r) return result(r); }
+        for (size_t i = 0; i < s->pages.size() && !s->dead; i++) if (HWND ph = s->pages[i].hwnd) { LRESULT r = send(ph, 0x040C /* PSM_QUERYSIBLINGS */, wp, lp); if (r) return result(r); }
         return result(0);
     }
     case 0x0400 + 110: return result(apply(s, 0));   /* PSM_APPLY */
@@ -886,7 +891,7 @@ INT_PTR sheet_msg(sheet *s, HWND h, UINT m, WPARAM wp, LPARAM lp)
             }
         }
         BOOL r = msg && IsDialogMessageW_(h, msg);
-        if (!r && msg && s->active >= 0 && s->pages[(size_t)s->active].hwnd) r = IsDialogMessageW_(s->pages[(size_t)s->active].hwnd, msg);
+        if (!r && msg && live(s) && s->pages[(size_t)s->active].hwnd) r = IsDialogMessageW_(s->pages[(size_t)s->active].hwnd, msg);
         return result(r);
     }
     case 0x0400 + 118: return result(s->active_valid && s->active >= 0 ? (LRESULT)s->pages[(size_t)s->active].hwnd : 0);   /* PSM_GETCURRENTPAGEHWND */
@@ -1068,8 +1073,11 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         delete s;
         return ret;
     }
+    /* WM_SHOWWINDOW runs program code that may destroy a modeless sheet: it is freed here, not in sheet_proc */
+    s->busy++;
     show(h, true);
-    if (s->modeless) return (INT_PTR)h;
+    bool gone = !--s->busy && s->dead;
+    if (s->modeless) { if (gone) delete s; return (INT_PTR)h; }
     /* modal: the owner was disabled before WM_INITDIALOG and is re-enabled on exit */
     UI("user32", GetMessageW, BOOL (WINAPI *)(MSG *, HWND, UINT, UINT));
     UI("user32", PostQuitMessage, void (WINAPI *)(int));

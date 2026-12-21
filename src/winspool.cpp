@@ -584,8 +584,15 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         char *up = !u.empty() ? tt_win_to_unix(u.c_str()) : nullptr;
         if (!up) { delete j; tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
         j->path = up; free(up);
-        j->f = fopen(j->path.c_str(), "w+be");
-        if (!j->f) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
+        /* never block on a FIFO or truncate a device: a regular file (or the NUL: sink) only */
+        int fd = open(j->path.c_str(), O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+        struct stat st;
+        if (fd < 0) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
+        if (fstat(fd, &st) || (!S_ISREG(st.st_mode) && j->path != "/dev/null") || (S_ISREG(st.st_mode) && ftruncate(fd, 0))) {
+            close(fd); delete j; tt_set_last_error(ERROR_ACCESS_DENIED_); return nullptr;
+        }
+        j->f = fdopen(fd, "w+b");
+        if (!j->f) { close(fd); delete j; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     }
     j->pdf.f = j->f;
     j->id = next_job_id();
@@ -1458,6 +1465,22 @@ static WINAPI BOOL tt_AbortPrinter(HANDLE hp)
     return TRUE;
 }
 
+/* drive_c/windows/system32/spool/PRINTERS, opened component by component without following a symlink (a link the
+ * program planted would put the spool file, or ScheduleJob's read, outside the prefix); -1 with errno */
+static int spool_dir_fd(void)
+{
+    char root[4096];
+    if (!*tt_prefix_path(root, sizeof root, nullptr, "drive_c")) { errno = ENOENT; return -1; }
+    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (const char *c : { "windows", "system32", "spool", "PRINTERS" }) {
+        if (fd < 0) return -1;
+        mkdirat(fd, c, 0755);   /* either may exist */
+        int sub = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int e = errno; close(fd); errno = e;
+        fd = sub;
+    }
+    return fd;
+}
 /* ---- AddJob / ScheduleJob: the program writes the spool file itself */
 static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
 {
@@ -1472,13 +1495,16 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
      * exempt from WOW64 redirection), never in the host's $TMPDIR: that path named host directories to the program */
     char dir[4096];
     if (!*tt_prefix_path(dir, sizeof dir, nullptr, "drive_c/windows/system32/spool/PRINTERS")) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    std::string spl = dir;
-    mkdir(spl.substr(0, spl.rfind('/')).c_str(), 0755);   /* spool, then PRINTERS: either may exist */
-    mkdir(dir, 0755);
-    spl += "/XXXXXX.SPL";
-    int fd = mkostemps(&spl[0], 4, O_CLOEXEC);
-    if (fd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
+    int dfd = spool_dir_fd();
+    if (dfd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
+    /* the name made in the opened directory itself (/proc/self/fd: no path component is looked up again) */
+    std::string tmpl = "/proc/self/fd/" + std::to_string(dfd) + "/XXXXXX.SPL";
+    int fd = mkostemps(&tmpl[0], 4, O_CLOEXEC);
+    int e = errno;
+    close(dfd);
+    if (fd < 0) { tt_set_last_error(errno_error(e)); return FALSE; }
     close(fd);
+    std::string spl = std::string(dir) + tmpl.substr(tmpl.rfind('/'));
     char *win = tt_unix_to_win(spl.c_str());
     tt_wstr wp = from_u8(win ? win : ""); free(win);
     packer pk(buf, cb, sizeof(addjob_info_1), wide);
@@ -1516,13 +1542,25 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
         std::string spl = h->added_jobs[i].path;
         h->added_jobs.erase(h->added_jobs.begin() + i);
         tt_ext_job_remove(id);
-        FILE *in = fopen(spl.c_str(), "rbe");
-        if (!in) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        /* a regular file of bounded size only: a FIFO would hang the read, a device (Z:\dev\zero) never end, a
+         * symlink the program put in its place read a host file into the job */
+        int in = open(spl.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        if (in < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        struct stat st;
+        if (fstat(in, &st) || !S_ISREG(st.st_mode) || st.st_size > ((off_t)1 << 31)) {
+            close(in); unlink(spl.c_str()); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE;
+        }
         tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, nullptr, nullptr, true);
         bool ok = j != nullptr;
-        std::vector<char> b(65536); size_t n;
-        while (ok && (n = fread(b.data(), 1, b.size(), in)) > 0) ok = tt_print_job_write(j, b.data(), n);
-        fclose(in); unlink(spl.c_str());
+        std::vector<char> b(65536);
+        for (off_t left = st.st_size; ok && left > 0;) {
+            ssize_t n = read(in, b.data(), (size_t)std::min<off_t>(left, (off_t)b.size()));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            left -= n;
+            ok = tt_print_job_write(j, b.data(), (size_t)n);
+        }
+        close(in); unlink(spl.c_str());
         if (!j) return FALSE;
         if (!ok) { DWORD e = tt_get_last_error(); tt_print_job_abort(j); tt_set_last_error(e); return FALSE; }
         return tt_print_job_end(j);

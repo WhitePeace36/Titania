@@ -15,6 +15,7 @@
  *    Nothing here is compositor specific; see docs/arch/window.md ("KDE-specific code") for the KDE notes.
  */
 #include "wayland_internal.h"
+#include "util/rwlock.h"
 struct tt_wl_state tt_wl::wl;
 __attribute__((constructor)) static void wl_lock_region(void) { tt_mutex_region(&wl.lock); }
 void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
@@ -47,7 +48,7 @@ static void drain_deferred(void)
 
 /* ------------------------------------------------------------------ outputs */
 
-static pthread_mutex_t mon_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock for wl.monitors/wl.nmonitors (order: tt_wl_lock -> mon_lock) */
+static pthread_rwlock_t mon_lock = PTHREAD_RWLOCK_INITIALIZER;   /* leaf lock for wl.monitors/wl.nmonitors (order: tt_wl_lock -> mon_lock) */
 
 static int output_index(struct wl_output *o)
 {
@@ -149,11 +150,23 @@ static void xo_desc(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static const struct zxdg_output_v1_listener xdg_output_listener = { xo_pos, xo_size, xo_done, xo_name, xo_desc };
 
 static uint32_t next_monitor_id;   /* (wl_display thread) tt_monitor.id: not reused while its monitor is there */
+static void output_release(struct wl_output *o)
+{
+    if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
+    else wl_output_destroy(o);
+}
+/* a fixed pool, never freed: a tt_wl_monitor() pointer a caller still holds after a hot-unplug stays valid memory
+ * (bug: a removed monitor leaked at every unplug); stable across KDE primary swaps for listener user_data */
+static wl_monitor mon_pool[16];
+static bool mon_pool_used[16];   /* (tt_wl_lock) */
 static void add_output(struct wl_output *o, uint32_t name)
 {
-    if (wl.nmonitors >= 16) return;
-    /* heap-allocated so KDE primary-monitor swaps and hotplug removals keep listener user_data stable */
-    tt_monitor *m = new wl_monitor{};
+    int slot = 0;
+    while (slot < 16 && mon_pool_used[slot]) slot++;
+    if (wl.nmonitors >= 16 || slot == 16) { output_release(o); return; }   /* (bug: the bound output leaked) */
+    mon_pool_used[slot] = true;
+    wl_monitor *m = &mon_pool[slot];
+    { tt::ScopedWrLock lk(mon_lock); *m = wl_monitor{}; }
     m->output = o; m->scale = 1.0;
     for (bool used = true; used;) {
         m->id = next_monitor_id++ & 0xFFF;
@@ -182,7 +195,7 @@ static void add_output(struct wl_output *o, uint32_t name)
         zxdg_output_v1_add_listener(wl.xdg_outputs[idx], &xdg_output_listener, m);
     }
     {
-        tt::ScopedLock lk(mon_lock);
+        tt::ScopedWrLock lk(mon_lock);
         wl.monitors[idx] = m;
         wl.nmonitors = idx + 1;
     }
@@ -192,13 +205,13 @@ static void add_output(struct wl_output *o, uint32_t name)
 int tt_wl_monitor_count(void)
 {
     tt_wl_available();
-    tt::ScopedLock lk(mon_lock);
+    tt::ScopedRdLock lk(mon_lock);
     return wl.nmonitors ? wl.nmonitors : 1;
 }
 int tt_wl_monitor_by_id(uint32_t id)
 {
     tt_wl_available();
-    tt::ScopedLock lk(mon_lock);
+    tt::ScopedRdLock lk(mon_lock);
     if (!wl.nmonitors) return id == 0 ? 0 : -1;   /* the headless monitor */
     for (int i = 0; i < wl.nmonitors; i++) if (wl.monitors[i]->id == id) return i;
     return -1;
@@ -211,7 +224,7 @@ tt_monitor *tt_wl_monitor(int i)
                                    .x = 0, .y = 0, .logical_w = 1920, .logical_h = 1080, .native_w = 1920, .native_h = 1080, .refresh_mhz = 60000,
                                    .scale = 1.0, .emu_w = 0, .emu_h = 0, .emu_bpp = 0, .primary = true, .output = NULL };
     tt_wl_available();
-    tt::ScopedLock lk(mon_lock);
+    tt::ScopedRdLock lk(mon_lock);
     tt_monitor *m = &headless;
     if (wl.nmonitors) {
         if (i < 0 || i >= wl.nmonitors) i = 0;
@@ -664,7 +677,7 @@ static bool apply_primary(void)
     if (pi < 0) return false;   /* preserve current primary if order_first is not present */
     bool changed = !wl.monitors[pi]->primary || pi != 0;
     {
-        tt::ScopedLock lk(mon_lock);
+        tt::ScopedWrLock lk(mon_lock);
         if (pi > 0) {
             std::swap(wl.monitors[0], wl.monitors[pi]);
             std::swap(wl.xdg_outputs[0], wl.xdg_outputs[pi]);
@@ -789,7 +802,7 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         bool was_primary = m && m->primary;
         if (m && m->name[0] && !strcmp(m->name, wl.order_first)) wl.order_first[0] = 0;
         {
-            tt::ScopedLock lk(mon_lock);
+            tt::ScopedWrLock lk(mon_lock);
             if (m && m->output) {
                 o = (struct wl_output *)m->output;
                 __atomic_store_n(&m->output, (void *)NULL, __ATOMIC_RELEASE);
@@ -805,10 +818,10 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
             wl.output_names[wl.nmonitors] = 0;
             if (was_primary && wl.nmonitors > 0) wl.monitors[0]->primary = true;
         }
+        if (m) mon_pool_used[static_cast<wl_monitor *>(m) - mon_pool] = false;   /* the slot serves the next output */
         if (o) {
             tt_vblank_remove(o);
-            if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
-            else wl_output_destroy(o);
+            output_release(o);
         }
         if (was_primary && wl.nmonitors > 0) apply_primary();
         removed = true;
