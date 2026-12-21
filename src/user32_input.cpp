@@ -291,7 +291,8 @@ static __attribute__((noinline, cold)) void log_to_unicode(UINT vk, UINT scan, U
 static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l)
 {
     HANDLE eff = l ? l : tt_user_thread_hkl();
-    UINT r = (t == 3 /* MAPVK_VSC_TO_VK_EX */ && c == 0xE11Du) ? 0x13u /* VK_PAUSE */ : tt_kbd_map_vk(eff, c, t);
+    UINT r = (t == 3 /* MAPVK_VSC_TO_VK_EX */ && c == 0xE11Du) ? 0x13u /* VK_PAUSE */ :
+             ((t == 3 || t == 1) && c == 0xE046u) ? 0x03u /* VK_CANCEL */ : tt_kbd_map_vk(eff, c, t);
     if (!r && t == 2) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* MAPVK_VK_TO_CHAR without a character, as Windows */
     if (__builtin_expect(tt_debug >= 1, 0)) log_map_vk(c, t, eff, r);
     return r;
@@ -725,6 +726,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         memcpy(&c, r, sizeof c);
         if (c.left > c.right || c.top > c.bottom) {
             if (__builtin_expect(tt_debug, 0)) log_clip_cursor(&c, false);
+            tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;   /* an inverted rectangle fails, as on Windows */
         }
         /* Clamp clip rectangle to virtual desktop bounds, as Windows does */
@@ -814,6 +816,18 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     pthread_mutex_unlock(&input_state_lock);
     if (clamped) cursor_moved(old, cur);
     return TRUE;
+}
+void tt_user32::clip_cursor_reset(void)
+{
+    bool had = false;
+    pthread_mutex_lock(&input_state_lock);
+    if (clip_active) {
+        clip_active = false;
+        pointer_mode_cache_invalidate_locked();
+        had = true;
+    }
+    pthread_mutex_unlock(&input_state_lock);
+    if (had) update_pointer_mode();
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r)
 {
@@ -1441,9 +1455,19 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
+    if (!is_interactive_winsta()) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return -1;
+    }
     MOUSEMOVEPOINT_ snap[MMOVE_RING];
     uint32_t cnt = 0;
     pthread_mutex_lock(&mmove_lock);
+    if (mmove_count == 0) {
+        POINT cur = cursor_pos_get();
+        mmove_ring[0] = { (int)cur.x, (int)cur.y, msg_time(), 0 };
+        mmove_head = 1;
+        mmove_count = 1;
+    }
     cnt = mmove_count;
     for (uint32_t age = 0; age < cnt; age++) {
         uint32_t idx = (mmove_head + MMOVE_RING - 1u - age) % MMOVE_RING;
@@ -1486,17 +1510,22 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
         return -1;
     }
     int avail = (int)cnt - match;
-    int out_n = avail < nBufPoints ? avail : nBufPoints;
+    int ring_avail = MMOVE_RING - match;
+    int out_n = ring_avail < nBufPoints ? ring_avail : nBufPoints;
     for (int i = 0; i < out_n; i++) {
-        MOUSEMOVEPOINT_ pt = snap[match + i];
-        if (resolution == GMMP_USE_HIGH_RESOLUTION_POINTS_) {
-            pt.x = scale_hires_coord(pt.x, v.left, vw);
-            pt.y = scale_hires_coord(pt.y, v.top, vh);
+        if (i < avail) {
+            MOUSEMOVEPOINT_ pt = snap[match + i];
+            if (resolution == GMMP_USE_HIGH_RESOLUTION_POINTS_) {
+                pt.x = scale_hires_coord(pt.x, v.left, vw);
+                pt.y = scale_hires_coord(pt.y, v.top, vh);
+            } else {
+                pt.x &= 0xFFFF;
+                pt.y &= 0xFFFF;
+            }
+            lpptBuf[i] = pt;
         } else {
-            pt.x &= 0xFFFF;
-            pt.y &= 0xFFFF;
+            lpptBuf[i] = {};
         }
-        lpptBuf[i] = pt;
     }
     return out_n;
 }

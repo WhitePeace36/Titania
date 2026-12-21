@@ -1569,6 +1569,7 @@ struct ncm_state {
     int menu_check_sz = 0;
 };
 static ncm_state spi_ncm;
+static std::string spi_wallpaper;                                       /* SPI_GET/SETDESKWALLPAPER (access_lock) */
 static int spi_mm[4] = { 160, 0, 0, 8 /* ARW_HIDE */ };               /* SPI_GET/SETMINIMIZEDMETRICS (access_lock) */
 static void ncm_font_metrics(const LOGFONTW *lf, int *out_h, int *out_ext, int *out_ave)
 {
@@ -1742,7 +1743,7 @@ static int metric_for_dpi(int i, int v96, UINT dpi)
     if (dpi == 96) return v96;
     switch (i) {
     case 2: case 3: case 9: case 10: case 11: case 12: case 20: case 21: case 30: case 31:
-    case 38: case 39: case 45: case 46: case 52: case 53: case 54: case 55: case 92:
+    case 38: case 39: case 52: case 53: case 54: case 55: case 92:
         return MulDiv_(v96, (int)dpi, 96);           /* scroll bars, icons, buttons, menu buttons */
     case 32: case 33:                                /* SM_CXFRAME, SM_CYFRAME: scaled iBorderWidth + 3 */
         return MulDiv_(v96 - 3, (int)dpi, 96) + 3;
@@ -2199,16 +2200,16 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (sz >= 504) memcpy(&pad, in + 500, sizeof pad);
         if (f & 1) {
             const WCHAR *wm = (const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics";
-            spi_reg_set_twips((const WCHAR *)u"BorderWidth", std::max(1, iv[0]));
-            spi_reg_set_twips((const WCHAR *)u"ScrollWidth", std::max(8, iv[1]));
-            spi_reg_set_twips((const WCHAR *)u"ScrollHeight", std::max(8, iv[2]));
-            spi_reg_set_twips((const WCHAR *)u"CaptionWidth", std::max(8, iv[3]));
+            spi_reg_set_twips((const WCHAR *)u"BorderWidth", iv[0]);
+            spi_reg_set_twips((const WCHAR *)u"ScrollWidth", iv[1]);
+            spi_reg_set_twips((const WCHAR *)u"ScrollHeight", iv[2]);
+            spi_reg_set_twips((const WCHAR *)u"CaptionWidth", iv[3]);
             spi_reg_set_twips((const WCHAR *)u"CaptionHeight", iv[4]);
-            spi_reg_set_twips((const WCHAR *)u"SmCaptionWidth", std::max(8, sm[0]));
+            spi_reg_set_twips((const WCHAR *)u"SmCaptionWidth", sm[0]);
             spi_reg_set_twips((const WCHAR *)u"SmCaptionHeight", sm[1]);
-            spi_reg_set_twips((const WCHAR *)u"MenuWidth", std::max(8, mn[0]));
+            spi_reg_set_twips((const WCHAR *)u"MenuWidth", mn[0]);
             spi_reg_set_twips((const WCHAR *)u"MenuHeight", mn[1]);
-            if (sz >= 504) spi_reg_set_twips((const WCHAR *)u"PaddedBorderWidth", std::max(0, pad));
+            if (sz >= 504) spi_reg_set_twips((const WCHAR *)u"PaddedBorderWidth", pad);
             spi_reg_set_bin(wm, (const WCHAR *)u"CaptionFont", &lfCap, sizeof lfCap);
             spi_reg_set_bin(wm, (const WCHAR *)u"SmCaptionFont", &lfSm, sizeof lfSm);
             spi_reg_set_bin(wm, (const WCHAR *)u"MenuFont", &lfMn, sizeof lfMn);
@@ -2418,6 +2419,41 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         __atomic_store_n(&spi_client_anim, p ? TRUE : FALSE, __ATOMIC_RELAXED);
         maybe_broadcast();
         return TRUE;
+    case 0x14: { /* SPI_SETDESKWALLPAPER */
+        std::string wp;
+        if (p && p != (void *)(intptr_t)-1) {
+            if (ansi) {
+                const char *s = (const char *)p;
+                if (!tt_mem_readable(s, 1)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+                wp = s;
+            } else {
+                const WCHAR *ws = (const WCHAR *)p;
+                if (!tt_mem_readable(ws, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+                char *u = tt_w2u(ws, -1);
+                if (u) { wp = u; free(u); }
+            }
+        }
+        pthread_mutex_lock(&access_lock);
+        spi_wallpaper = wp;
+        pthread_mutex_unlock(&access_lock);
+        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"Wallpaper", wp.c_str());
+        maybe_broadcast();
+        return TRUE;
+    }
+    case 0x73: { /* SPI_GETDESKWALLPAPER */
+        if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        std::string wp;
+        pthread_mutex_lock(&access_lock);
+        wp = spi_wallpaper;
+        pthread_mutex_unlock(&access_lock);
+        if (b > 0) {
+            size_t elem = ansi ? 1 : sizeof(WCHAR);
+            if (!tt_mem_writable(p, (size_t)b * elem)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+            if (ansi) snprintf((char *)p, b, "%s", wp.c_str());
+            else tt_utf8_to_utf16(wp.c_str(), -1, (WCHAR *)p, (int)b);
+        }
+        return TRUE;
+    }
     case 0x104E:
         if (!p || !tt_mem_writable(p, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         *(BOOL *)p = FALSE;

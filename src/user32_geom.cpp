@@ -715,6 +715,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
 }
 WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
+    if (tt_window *w = tt_window_get(h); w && is_unlinked_window(w)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return set_window_pos_internal(h, after, x, y, cx, cy, flags, false);
 }
 void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); }
@@ -734,7 +738,7 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
     *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
-static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
+static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE, false); }
 /* w becomes the active window and the compositor is asked to give it the keyboard focus (tt_wl_activate: with our
  * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
  * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
@@ -746,6 +750,7 @@ static inline void set_thread_active(tt_window *w, HWND val)
     struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE);
     if (tq && tq != &dead_queue) __atomic_store_n(&tq->active_hwnd, val, __ATOMIC_RELEASE);
 }
+static HWND bg_focus_swap_queue(DWORD tid, HWND nh);
 static void embed_capture_note(HWND o);
 /* Synchronously transition active/foreground window with Win11 activation + focus messages (DD1/DD3). */
 void tt_user32::activate_change(tt_window *nw, bool click_active)
@@ -790,10 +795,12 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
     bool had_prev = (pw && !pw->destroyed);
     if (had_prev) {
         set_thread_active(pw, NULL);
-        send_notify(prev, WM_NCACTIVATE, FALSE, same_thread ? (LPARAM)nh : 0);
-        pw = tt_window_get(prev);
-        if (pw && !pw->destroyed)
-            send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE */, same_thread ? (LPARAM)nh : 0);
+        if (!pw->destroying || pw->thread != tt_current()) {
+            send_notify(prev, WM_NCACTIVATE, FALSE, same_thread ? (LPARAM)nh : 0);
+            pw = tt_window_get(prev);
+            if (pw && !pw->destroyed)
+                send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE */, same_thread ? (LPARAM)nh : 0);
+        }
     }
 
     /* If a re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already changed foreground, stop here. */
@@ -803,7 +810,11 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
         if (!nw || nw->destroyed) { nw = nullptr; nh = NULL; }
     }
     set_active(nw);
-    if (nw) set_thread_active(nw, nh);
+    if (nw) {
+        set_thread_active(nw, nh);
+        if (nw->thread) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
+    }
+    if (!same_thread && nw) clip_cursor_reset();
 
     pw = prev ? tt_window_get(prev) : nullptr;
     if (pw && !pw->destroyed && !same_thread) {
@@ -1186,10 +1197,10 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     if (tt_is_child(w)) {
         for (int d = 0; d < 64 && w && tt_is_child(w); d++) {
-            if (!w->parent) return NULL;
+            if (!w->parent) return prev;
             w = tt_window_get(w->parent);
         }
-        if (!w || w->destroyed || tt_is_child(w)) return NULL;
+        if (!w || w->destroyed || tt_is_child(w)) return prev;
         h = w->hwnd;
     }
     if (!w->enabled || (w->style & WS_DISABLED) || w->message_only) return NULL;
@@ -1219,6 +1230,10 @@ static WINAPI __attribute__((noinline, cold)) HWND get_focus_slow(HWND h, tt_win
 {
     if (w && own_input_queue(w)) return h;
     if (!w && h && tt_xembed_owns_child(h)) return h;
+    if (!h) {
+        HWND a = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        if (tt_window *aw = a ? tt_window_get(a) : nullptr; aw && own_input_queue(aw)) return NULL;
+    }
     return bg_focus_get_queue((DWORD)tt_ensure_thread()->tid);
 }
 static WINAPI TT_NOSP HWND tt_GetFocus(void)
@@ -1258,6 +1273,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             if (!mine) return NULL;
             if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
             if (__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                bg_focus_swap_queue(my_tid, NULL);
                 if (!ow) tt_xembed_take_focus(o);
                 if (HWND oe = embed_root(ow)) tt_xembed_focus(oe, NULL, false);
                 if (ow) send_notify(o, WM_KILLFOCUS, 0, 0);
@@ -1287,7 +1303,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
         for (int d = 0; d < 64; d++) {
             if (!top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
             if (!tt_is_child(top)) break;
-            if (!top->parent) return NULL;
+            if (!top->parent) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
             tt_window *p = tt_window_get(top->parent);
             if (!p) {
                 if (tt_xwin_owner(top->parent, NULL)) { foreign_parent = true; break; }
@@ -1328,8 +1344,8 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                 if (!nw || nw->destroyed) return NULL;
                 HWND now_f = bg_mode ? bg_focus_get_queue(my_tid) : __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
                 if (now_f == h) {
-                    tt_window *ow = tt_window_get(orig_cur);
-                    return ow ? (own_input_queue(ow) ? orig_cur : NULL) : (orig_cur && tt_xembed_owns_child(orig_cur) ? orig_cur : NULL);
+                    (void)orig_cur;
+                    return h;
                 }
             }
         }
@@ -1485,7 +1501,7 @@ static void update_now(tt_window *w, UINT f, int depth)
         }
     }
     if (f & RDW_NOCHILDREN_) return;
-    if (!(f & RDW_ALLCHILDREN_) && (w->style & 0x02000000 /* WS_CLIPCHILDREN */)) return;
+    if (!(f & RDW_ALLCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */)) return;
     for (tt_window *c : visible_children(w)) update_now(c, f, depth + 1);
 }
 /* GetUpdateRect/GetUpdateRgn (controls.cpp): a copy of the update region; erase: WM_ERASEBKGND now */
@@ -1493,7 +1509,7 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return false;
-    if (erase && w->erase_pending) update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+    if (erase && (w->erase_pending || w->needs_ncpaint)) update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
     pthread_mutex_lock(&upd_lock);
     if (w->update) {
         pixman_region32_t cl;
@@ -1569,7 +1585,7 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
                 }
                 if (apply) {
                     if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))
-                        redraw_locked(tw, have ? &sub : nullptr, f);
+                        redraw_locked(tw, have ? &sub : nullptr, f | ((f & RDW_INVALIDATE_) ? RDW_FRAME_ : 0u));
                     if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(tw, f);
                 }
                 pixman_region32_fini(&sub);

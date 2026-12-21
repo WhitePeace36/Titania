@@ -813,11 +813,29 @@ paint:
             if (hit) {
                 UINT tmsg = hit->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
                 *out = (MSG){ hit->hwnd, tmsg, hit->id, (LPARAM)hit->proc, msg_time(), cursor_pos_get() };
+                uint64_t old_due = hit->due;
                 if (remove) {
-                    uint64_t old_due = hit->due;
                     hit->due = now + (uint64_t)(hit->ms ? hit->ms : 1) * 10000ull;
                     heap_update(ts->heap, hit->heap_idx, old_due);
                     timers_changed_locked(q);
+                } else {
+                    /* Materialize peeked timer at ring tail so messages posted later do not preempt it (user32:msg:14777). */
+                    int next = (q->tail + 1) % QMAX;
+                    if (next != q->head) {
+                        int slot = q->tail;
+                        q->ring[slot] = *out;
+                        q->hw[slot] = false;
+                        q->qs[slot] = QS_POSTED_ | QS_TIMER_;
+                        q->xc[slot] = 0;
+                        q->pointer_frame_id[slot] = 0;
+                        q->extra[slot] = 0;
+                        q->input_src[slot] = 0;
+                        __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
+                        __atomic_or_fetch(&q->changed, qs_report(QS_TIMER_), __ATOMIC_RELEASE);
+                        hit->due = now + (uint64_t)(hit->ms ? hit->ms : 1) * 10000ull;
+                        heap_update(ts->heap, hit->heap_idx, old_due);
+                        timers_changed_locked(q);
+                    }
                 }
                 msgq_unlock(q);
                 return true;
@@ -1299,14 +1317,30 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
         /* (src: input, not a message a program posted) */
         if (flags & PM_REMOVE) sync_keys_from_input(m, src);
-        if (__builtin_expect(hooks, 0) && src && !hw && input_hook_eats(m, flags & PM_REMOVE, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
+        if (__builtin_expect(hooks, 0) && src && !hw) {
+            uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
+            cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
+            bool eaten = input_hook_eats(m, flags & PM_REMOVE, extra);
+            cur_input_src_device = pd; cur_input_src_origin = po;
+            if (eaten) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
+        }
         if (flags & PM_REMOVE) {
+            if (m->message == 0x00FF /* WM_INPUT */) {
+                static __thread HANDLE cur_raw_input;
+                if (cur_raw_input && cur_raw_input != (HANDLE)m->lParam) raw_invalidate(cur_raw_input);
+                cur_raw_input = (HANDLE)m->lParam;
+            }
             last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src);
             if (__builtin_expect(__atomic_load_n(&tt_imm_has_installed, __ATOMIC_RELAXED) != 0, 0) &&
                 (m->message == WM_KEYDOWN || m->message == WM_KEYUP || m->message == 0x0104 || m->message == 0x0105))
                 tt_imm_filter_key_msg(m);
         }
-        if (__builtin_expect(hooks, 0)) call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
+        if (__builtin_expect(hooks, 0)) {
+            uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
+            cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
+            call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
+            cur_input_src_device = pd; cur_input_src_origin = po;
+        }
         if (__builtin_expect(!dst, 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* the message is gone all the same */
         *dst = msg;
         return TRUE;
@@ -1803,6 +1837,22 @@ WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
             heap_remove(ts->heap, t->heap_idx);
             free(t);
             if (q->timer_count > 0) q->timer_count--;
+            /* Purge any materialized (PM_NOREMOVE-cached) WM_TIMER for this timer without touching PostMessage(WM_TIMER). */
+            UINT tmsg = sys ? 0x0118u : (UINT)WM_TIMER;
+            int w = q->head;
+            int new_mm = -1;
+            for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+                if ((q->qs[r] & (QS_POSTED_ | QS_TIMER_)) == (QS_POSTED_ | QS_TIMER_) && q->ring[r].message == tmsg && q->ring[r].hwnd == h && q->ring[r].wParam == id)
+                    continue;
+                if (r == q->coalesce_mm_idx) new_mm = w;
+                if (w != r) {
+                    q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r];
+                    q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; q->input_src[w] = q->input_src[r];
+                }
+                w = (w + 1) % QMAX;
+            }
+            q->coalesce_mm_idx = new_mm;
+            __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
             timers_changed_locked(q);
             removed = true;
         }

@@ -958,7 +958,8 @@ void tt_menu_window_destroyed(HWND h, HMENU menu)
 }
 static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 {
-    if (!tt_window_get(h)) {
+    tt_window *w = tt_window_get(h);
+    if (!w) {
         if (tt_xwin_owner(h, NULL)) return nullptr;
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return nullptr;
@@ -970,15 +971,18 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
             tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k);
             return nullptr;
         }
-    if (revert) return nullptr;
+    if (revert || !(w->style & 0x00080000u /* WS_SYSMENU */)) return nullptr;
+    bool noclose = w->cls && (w->cls->style & 0x0200u /* CS_NOCLOSE */);
     HMENU m = tt_CreatePopupMenu();
     tt_AppendMenuW(m, 0, 0xF120, (LPCWSTR)u"&Restore");
     tt_AppendMenuW(m, 0, 0xF010, (LPCWSTR)u"&Move");
     tt_AppendMenuW(m, 0, 0xF000, (LPCWSTR)u"&Size");
     tt_AppendMenuW(m, 0, 0xF020, (LPCWSTR)u"Mi&nimize");
     tt_AppendMenuW(m, 0, 0xF030, (LPCWSTR)u"Ma&ximize");
-    tt_AppendMenuW(m, MF_SEPARATOR_, 0, nullptr);
-    tt_AppendMenuW(m, 0, 0xF060, (LPCWSTR)u"&Close\tAlt+F4");
+    if (!noclose) {
+        tt_AppendMenuW(m, MF_SEPARATOR_, 0, nullptr);
+        tt_AppendMenuW(m, 0, 0xF060, (LPCWSTR)u"&Close\tAlt+F4");
+    }
     if (MenuRef mm = get_menu(m)) {
         tt::ScopedLock l(menu_lock);
         mm->style |= 0x04000000u /* MNS_CHECKORBMP */;
@@ -989,7 +993,7 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
             else if (it.id == 0xF060) it.bmp = (HANDLE)8;  /* HBMMENU_POPUP_CLOSE */
         }
     }
-    tt_SetMenuDefaultItem(m, 0xF060, FALSE);
+    if (!noclose) tt_SetMenuDefaultItem(m, 0xF060, FALSE);
     sys.push_back({ h, m });
     return m;
 }

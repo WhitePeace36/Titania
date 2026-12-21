@@ -462,6 +462,7 @@ struct Device {
     DWORD version;                            /* DirectInput version of the creating object (0x800, 0x700, ...) */
     std::vector<dobj> objs;
     int kbd_index[256];
+    int kbd0_ofs = -1;                        /* optional DIK 0 offset (c_dfDIKeyboard) for DI8 scancode=0 state */
     int n_axes = 0, n_buttons = 0, n_povs = 0;
     /* format and state (per-device lock; lock order: xi.lock -> di_lock -> lock) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -823,19 +824,43 @@ void ensure_joy_listener()
 } // namespace
 
 /* ---- hooks called by user32.cpp's input path (Wayland thread) ---- */
-void tt_dinput_keyboard(unsigned dik, bool down)
+void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
 {
-    if (dik >= 256) return;
+    if (raw_dik >= 256) return;
     pthread_mutex_lock(&di_lock);
-    g_keys[dik] = down ? 0x80 : 0;
-    for (Device *dv : acquired) {
-        if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
-        pthread_mutex_lock(&dv->lock);
-        if (dv->foreground_ok()) dv->put(dv->kbd_index[dik], down ? 0x80 : 0, false);
-        pthread_mutex_unlock(&dv->lock);
+    if (raw_dik > 0) {
+        g_keys[raw_dik] = down ? 0x80 : 0;
+        for (Device *dv : acquired) {
+            if (dv->d.kind != KBD || dv->kbd_index[raw_dik] < 0) continue;
+            pthread_mutex_lock(&dv->lock);
+            if (dv->foreground_ok()) dv->put(dv->kbd_index[raw_dik], down ? 0x80 : 0, false);
+            pthread_mutex_unlock(&dv->lock);
+        }
+    } else {
+        /* Scancode 0 (e.g. keybd_event(vk, 0, ...)): DI<8 falls back to VK's DIK; DI8 ignores VK,
+         * updates scancode 0 in immediate state if formatted, buffers nothing, and still signals notify. */
+        g_keys[0] = down ? 0x80 : 0;
+        for (Device *dv : acquired) {
+            if (dv->d.kind != KBD) continue;
+            pthread_mutex_lock(&dv->lock);
+            if (dv->foreground_ok()) {
+                if (dv->version < 0x800) {
+                    if (vk_dik > 0 && vk_dik < 256 && dv->kbd_index[vk_dik] >= 0)
+                        dv->put(dv->kbd_index[vk_dik], down ? 0x80 : 0, false);
+                } else {
+                    if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state.size()) {
+                        dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
+                        if (!dv->relative) dv->publish_snap_locked();
+                    }
+                    dv->signal_locked();
+                }
+            }
+            pthread_mutex_unlock(&dv->lock);
+        }
     }
     pthread_mutex_unlock(&di_lock);
 }
+void tt_dinput_keyboard(unsigned dik, bool down) { tt_dinput_keyboard_ex(dik, dik, down); }
 /* a key already held when our window got the keyboard (wl_keyboard.enter): an acquired device that has it up gets the
  * press, buffered too, as a background device sees every key on Windows (bug: only the state changed, so after the
  * buffered release of the focus loss GetDeviceData readers took a key held throughout for up until pressed again).
@@ -1579,6 +1604,7 @@ public:
         if (dv->is_acquired) { pthread_mutex_unlock(&dv->lock); return DIERR_ACQUIRED; }
         std::vector<int> map(dv->objs.size(), -1);
         std::vector<DWORD> new_unmatched_povs;
+        int new_kbd0_ofs = -1;
         HRESULT hr = DI_OK;
         for (DWORD k = 0; k < df.dwNumObjs && !hr; k++) {
             const OdfCopy &e = odfs[k];
@@ -1604,9 +1630,13 @@ public:
                 map[(size_t)found] = (int)e.dwOfs;
             } else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
             else if (e.dwType & DIDFT_POV) new_unmatched_povs.push_back(e.dwOfs);
+            else if (dv->d.kind == KBD && new_kbd0_ofs < 0 && (!e.has_guid || e.guid == GUID_Key) &&
+                     (!(e.dwType & 0x1F) || (e.dwType & DIDFT_BUTTON)) && instance_of(e.dwType) == 0)
+                new_kbd0_ofs = (int)e.dwOfs;
         }
         if (!hr) {
             for (size_t i = 0; i < dv->objs.size(); i++) { dv->objs[i].ofs = map[i]; dv->objs[i].appdata = ~(UINT_PTR)0; }
+            dv->kbd0_ofs = new_kbd0_ofs;
             dv->data_size = df.dwDataSize;
             dv->state.assign(df.dwDataSize, 0);
             for (const dobj &o : dv->objs)

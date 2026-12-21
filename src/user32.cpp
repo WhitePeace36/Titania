@@ -262,9 +262,9 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
     uint16_t qs = m == 0x00FF /* WM_INPUT */ ? QS_RAWINPUT_ : (m >= 0x0100 && m <= 0x0109) ? QS_KEY_ :
                   (m == WM_MOUSEMOVE || m == 0x00A0 /* WM_NCMOUSEMOVE */) ? QS_MOUSEMOVE_ : QS_MOUSEBUTTON_;
     if (!input_src) {
-        uint8_t dev = (qs == QS_KEY_) ? IMDT_KEYBOARD_ : IMDT_MOUSE_;
-        uint8_t org = in_send_input ? IMO_INJECTED_ :
-                      ((qs == QS_MOUSEMOVE_ && in_system_cursor_move) ? IMO_SYSTEM_ : IMO_HARDWARE_);
+        bool sys_mm = (qs == QS_MOUSEMOVE_ && in_system_cursor_move);
+        uint8_t dev = (uint8_t)((qs == QS_KEY_) ? (uint8_t)IMDT_KEYBOARD_ : sys_mm ? 0u : (uint8_t)IMDT_MOUSE_);
+        uint8_t org = (uint8_t)(in_send_input ? IMO_INJECTED_ : (sys_mm ? IMO_SYSTEM_ : IMO_HARDWARE_));
         input_src = input_src_pack(dev, org);
     }
     if (qs == QS_KEY_ && (m == WM_KEYDOWN || m == 0x0104 /* WM_SYSKEYDOWN */ || m == WM_KEYUP || m == 0x0105 /* WM_SYSKEYUP */)) {

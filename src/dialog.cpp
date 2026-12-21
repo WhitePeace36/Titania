@@ -903,7 +903,13 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
     d->owner_disabled = false;
     tt_window *tw = tt_window_get(h);
     HWND reenable = tw ? (tw->parent ? tw->parent : tw->owner) : nullptr;
-    if (reenable && is_window(reenable)) enable_window(reenable, true);   /* before hiding: focus returns to the owner */
+    if (reenable && is_window(reenable)) {
+        enable_window(reenable, true);   /* before hiding: focus returns to the owner */
+        FN("user32", HWND (WINAPI *)(void), GetActiveWindow);
+        FN("user32", HWND (WINAPI *)(HWND), SetActiveWindow);
+        if (GetActiveWindow_ && SetActiveWindow_ && GetActiveWindow_() == h)
+            SetActiveWindow_(reenable);
+    }
     if (!d->dead && is_window(h)) {
         show_window(h, 0 /* SW_HIDE */);
         if (!d->dead && is_window(h)) {

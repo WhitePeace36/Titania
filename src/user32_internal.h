@@ -452,6 +452,7 @@ bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = fals
 bool queue_sent(tt_thread *t, tt_sent *s);
 extern int queues_live;
 bool raw_get(HANDLE h, RAWINPUT *out);
+void raw_invalidate(HANDLE h);
 int raw_index_locked(uintptr_t v);
 extern pthread_mutex_t raw_lock;
 bool raw_nolegacy(const uint64_t &w);
@@ -472,6 +473,10 @@ bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT fl
 WINAPI LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
 void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool same_input_queue(DWORD a, DWORD b);
+bool is_interactive_winsta(void);
+void clip_cursor_reset(void);
+bool is_ncdestroying(HWND h);
+bool is_unlinked_window(const tt_window *w);
 void attached_queue_tids(DWORD tid, std::vector<DWORD> &out);
 void cursor_on_attach(DWORD from, DWORD to);
 void cursor_thread_exit(DWORD tid);

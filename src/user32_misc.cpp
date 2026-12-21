@@ -463,6 +463,13 @@ static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h)
     process_winsta = h;
     return TRUE;
 }
+bool tt_user32::is_interactive_winsta(void)
+{
+    ensure_user_objects_init();
+    tt::ScopedRdLock l(user_objects_lock);
+    user_object *o = user_obj_locked(process_winsta);
+    return !o || !strcasecmp(o->name, "WinSta0");
+}
 static WINAPI HANDLE tt_GetThreadDesktop(DWORD t)
 {
     ensure_user_objects_init();
@@ -1572,8 +1579,10 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
 HWND tt_user32::window_from_point(POINT pt)
 {
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
-        return c->visible && !c->minimized && on_window(c, pt) &&
-               !((c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) && (c->exstyle & 0x80000 /* WS_EX_LAYERED */));   /* click-through */
+        if (!c->visible || c->minimized || !on_window(c, pt)) return false;
+        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
+        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && c->lw_state == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0) return false;
+        return true;
     });
     if (!w) return NULL;
     for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
@@ -1928,7 +1937,30 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     for (int depth = 0;; depth++) {
         if (depth >= 64) return false;
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
-        if (ht == -1 /* HTTRANSPARENT */) { tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : NULL; if (!p) return false; w = p; continue; }
+        if (ht == -1 /* HTTRANSPARENT */) {
+            if (tt_is_child(w)) {
+                tt_window *p = tt_window_get(w->parent);
+                if (!p) return false;
+                w = p;
+                continue;
+            }
+            /* Top-level HTTRANSPARENT passes through to a visible window behind it on the same or attached input queue. */
+            tt_window *next = topmost_child(NULL, [&](tt_window *c) {
+                if (c == w || !c->visible || c->minimized || !z_above(w, c) || !on_window(c, m->pt)) return false;
+                if ((c->exstyle & 0x80000) && ((c->exstyle & 0x20) || (c->lw_state == 1 && (c->lw_flags & 2) && c->lw_alpha == 0))) return false;
+                return c->thread && w->thread && same_input_queue((DWORD)w->thread->tid, (DWORD)c->thread->tid);
+            });
+            if (!next) return false;
+            tt_window *tgt = deepest_child(next, m->pt);
+            if (tgt->thread && tgt->thread != w->thread) {
+                retarget(m, tgt);
+                queue_input(tgt->thread, tgt->hwnd, m->message, m->wParam, m->lParam, true, 0, input_src);
+                return false;
+            }
+            w = tgt;
+            retarget(m, w);
+            continue;
+        }
         break;
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
@@ -2069,15 +2101,13 @@ static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
 }
 static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
-    defer_set *dead = nullptr;
     bool found = false, bad_win = false;
     pthread_mutex_lock(&win_lock);
     defer_set *s = nullptr;
     for (defer_set *cur : dwp_live) if ((HANDLE)cur == d) { s = cur; break; }
     if (s) {
         found = true;
-        if (!tt_window_get(h)) {                                /* Windows frees the whole set on a bad window */
-            dead = dwp_take_locked(d);
+        if (!tt_window_get(h)) {                                /* Win11 leaves hdwp valid on bad hwnd */
             bad_win = true;
         } else {
             bool updated = false;
@@ -2093,7 +2123,6 @@ static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int 
         }
     }
     pthread_mutex_unlock(&win_lock);
-    delete dead;
     if (!found) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return NULL; }
     if (bad_win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     return d;

@@ -25,6 +25,8 @@ static const GUID GUID_bogus = { 0x12345678, 0x1234, 0x1234, { 1, 2, 3, 4, 5, 6,
 static void key(WORD vk, WORD scan, DWORD flags)
 {
     INPUT in = { 0 };
+    /* Win11 DInput8 reads raw scancodes and ignores wVk when wScan==0 (dinput:device8:849,3168). */
+    if (!scan && vk && !(flags & KEYEVENTF_SCANCODE)) scan = (WORD)MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
     in.type = INPUT_KEYBOARD; in.ki.wVk = vk; in.ki.wScan = scan; in.ki.dwFlags = flags;
     CHECK(SendInput(1, &in, sizeof in) == 1);
 }

@@ -748,7 +748,8 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
 static BOOL query_single_pointer(UINT32 id, DWORD query_type, void *out)
 {
     size_t esz = elem_size_for(query_type);
-    if (!id || !out || !tt_mem_writable(out, esz)) return no_pointer();
+    if (!id || !out) return no_pointer();
+    if (!tt_mem_writable(out, esz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     size_t ci = 0;
     int fi = find_latest_frame_locked(id, query_type, &ci);
@@ -1009,12 +1010,24 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags)
     POINT hi = { clamp_i32((((int64_t)pt.x - (int64_t)disp_r.left) * dev_w) / disp_w),
                  clamp_i32((((int64_t)pt.y - (int64_t)disp_r.top) * dev_h) / disp_h) };
 
-    DWORD pflags = 0x00000002u /* POINTER_FLAG_INRANGE */ | 0x00002000u /* POINTER_FLAG_PRIMARY */;
-    if (mouse_flags & 0x0002u /* MOUSEEVENTF_LEFTDOWN */) pflags |= 0x00010000u | 0x00000004u | 0x00000010u;
-    else if (mouse_flags & 0x0004u /* MOUSEEVENTF_LEFTUP */) pflags |= 0x00040000u;
-    else pflags |= 0x00020000u /* POINTER_FLAG_UPDATE */;
-
+    static DWORD mip_buttons = 0;
     pthread_mutex_lock(&pointer_lock);
+    DWORD old_btn = mip_buttons;
+    DWORD bchg = 0;
+    if (mouse_flags & 0x0002u) { mip_buttons |= 0x0010u; bchg = 1; }
+    else if (mouse_flags & 0x0004u) { mip_buttons &= ~0x0010u; bchg = 2; }
+    else if (mouse_flags & 0x0008u) { mip_buttons |= 0x0020u; bchg = 3; }
+    else if (mouse_flags & 0x0010u) { mip_buttons &= ~0x0020u; bchg = 4; }
+    else if (mouse_flags & 0x0020u) { mip_buttons |= 0x0040u; bchg = 5; }
+    else if (mouse_flags & 0x0040u) { mip_buttons &= ~0x0040u; bchg = 6; }
+    bool was_c = old_btn != 0, now_c = mip_buttons != 0;
+    UINT wm;
+    DWORD pflags = 0x00000002u /* POINTER_FLAG_INRANGE */ | mip_buttons;
+    if (!was_c && now_c) { wm = 0x0246u /* WM_POINTERDOWN */; pflags |= 0x00010000u | 0x00002000u | 0x00000004u; }
+    else if (was_c && !now_c) { wm = 0x0247u /* WM_POINTERUP */; pflags |= 0x00040000u; }
+    else if (now_c) { wm = 0x0245u /* WM_POINTERUPDATE */; pflags |= 0x00020000u | 0x00000004u; }
+    else { wm = 0x0245u /* WM_POINTERUPDATE */; pflags |= 0x00020000u | 0x00002000u; }
+
     UINT32 fid = next_frame_id++;
     if (!fid) fid = next_frame_id++;
     PointerFrame frame;
@@ -1039,12 +1052,20 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags)
     pi.dwTime = now_ms;
     pi.historyCount = 1;
     pi.PerformanceCount = now_qpc;
+    pi.ButtonChangeType = bchg;
     fc.cursorId = 0;
     fc.transform = { { {1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1} } };
     frame.contacts.push_back(fc);
+    frame_ring.erase(std::remove_if(frame_ring.begin(), frame_ring.end(),
+        [](const PointerFrame &f) { return f.pointerType == PT_MOUSE_; }), frame_ring.end());
     if (frame_ring.size() >= MAX_POINTER_FRAMES) frame_ring.erase(frame_ring.begin());
     frame_ring.push_back(std::move(frame));
     pthread_mutex_unlock(&pointer_lock);
+    if (tw && !tw->destroyed) {
+        WPARAM wp = (WPARAM)(1u | ((pflags & 0xFFFFu) << 16));
+        LPARAM lp = (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF));
+        queue_post(tw->thread, target, wm, wp, lp, false, QS_POINTER_, 0, fid);
+    }
 }
 
 /* ---- Mouse-in-Pointer ---- */

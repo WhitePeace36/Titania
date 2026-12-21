@@ -47,7 +47,7 @@ HWND tt_user32::set_capture(HWND h)
             window_event(0x0008 /* EVENT_SYSTEM_CAPTURESTART */, hw);
     }
     if (o) {
-        if (tt_window *ow = tt_window_get(o))
+        if (tt_window_get(o))
             send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
     }
     return o;
@@ -474,7 +474,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                     min_x = (w->exstyle & WS_EX_TOOLWINDOW) ? 42 : tt_GetSystemMetrics(34 /* SM_CXMINTRACK */);
                     min_y = tt_GetSystemMetrics(35 /* SM_CYMINTRACK */);
                 } else if (w->style & WS_THICKFRAME) {
-                    RECT ins; frame_insets(w->style, w->exstyle, &ins, false);
+                    RECT ins; frame_insets(w->style, w->exstyle, &ins, tt_is_child(w));
                     if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; }
                     min_x = ins.left * 2; min_y = ins.top * 2;
                 }
@@ -487,7 +487,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                     else
                         maxr = (RECT){ 0, 0, 0, 0 };
                 }
-                RECT max_ins; frame_insets(adj_st, w->exstyle, &max_ins, false);
+                RECT max_ins; frame_insets(adj_st, w->exstyle, &max_ins, tt_is_child(w));
                 if (w->exstyle & 0x200 /* WS_EX_CLIENTEDGE */) { max_ins.left += 2; max_ins.top += 2; max_ins.right += 2; max_ins.bottom += 2; }
                 maxr.left -= max_ins.left; maxr.top -= max_ins.top; maxr.right += max_ins.right; maxr.bottom += max_ins.bottom;
                 MINMAXINFO mmi = { { 0, 0 }, { maxr.right - maxr.left, maxr.bottom - maxr.top }, { maxr.left, maxr.top }, { min_x, min_y },
@@ -1024,6 +1024,14 @@ bool tt_user32::raw_get(HANDLE h, RAWINPUT *out)
     if (i >= 0) *out = raw_ring[i];
     pthread_mutex_unlock(&raw_lock);
     return i >= 0;
+}
+void tt_user32::raw_invalidate(HANDLE h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&raw_lock);
+    int i = raw_index_locked((uintptr_t)h);
+    if (i >= 0) raw_tag[i] = 0;
+    pthread_mutex_unlock(&raw_lock);
 }
 
 /* where raw mouse / keyboard input goes (from the registrations, RegisterRawInputDevices), each one

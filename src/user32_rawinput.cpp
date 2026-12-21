@@ -702,8 +702,13 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
     const TRACKMOUSEEVENT_ *t = &req;
     if (req.dwFlags & TME_QUERY) {
         if (!tt_probe_write_range(arg, sizeof *arg, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
         pthread_mutex_lock(&track_lock);
-        req.dwFlags = track.flags; req.hwndTrack = track.flags ? track.hwnd : NULL; req.dwHoverTime = track.flags & TME_HOVER ? track.hover_ms : 0;
+        tt_window *tw = track.flags ? tt_window_get(track.hwnd) : nullptr;
+        bool mine = tw && tw->thread && same_input_queue(my_tid, (DWORD)tw->thread->tid);
+        req.dwFlags = mine ? track.flags : 0;
+        req.hwndTrack = mine ? track.hwnd : NULL;
+        req.dwHoverTime = (mine && (track.flags & TME_HOVER)) ? track.hover_ms : 0;
         pthread_mutex_unlock(&track_lock);
         *arg = req;
         return TRUE;
@@ -720,17 +725,30 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
         pthread_mutex_unlock(&track_lock);
         return TRUE;
     }
-    DWORD nf = (track.hwnd == t->hwndTrack ? track.flags : 0) | (t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT));
-    track.hwnd = t->hwndTrack;
+    bool inside = cursor_inside(w, (t->dwFlags & TME_NONCLIENT) != 0);
+    DWORD want = t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
+    if ((want & TME_HOVER) && !inside) want &= ~TME_HOVER;
+    DWORD nf = (track.hwnd == t->hwndTrack ? track.flags : 0) | want;
+    if (!(nf & (TME_HOVER | TME_LEAVE))) nf = 0;
+    if (nf) track.hwnd = t->hwndTrack;
     __atomic_store_n(&track.flags, nf, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker with track_motion: flags visible before cursor_pos_get() */
-    if (t->dwFlags & TME_HOVER) {
-        track.hover_ms = t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */ ? 400 : t->dwHoverTime;
+    if (want & TME_HOVER) {
+        UINT ht = 400;
+        if (t->dwHoverTime == 0 || t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */) {
+            typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
+            static void *spi_s;
+            if (auto pSpi = (spi_t)tt_cached_builtin(&spi_s, "user32", "SystemParametersInfoW"))
+                pSpi(0x0066 /* SPI_GETMOUSEHOVERTIME */, 0, &ht, 0);
+        } else {
+            ht = t->dwHoverTime;
+        }
+        track.hover_ms = ht;
         track.pt = cursor_pos_get(); track.since = mono_ms();
         if (!track.thread) { pthread_t th; if (!pthread_create(&th, nullptr, hover_thread, nullptr)) { pthread_detach(th); track.thread = true; } }
         pthread_cond_signal(&track_cond);
     }
-    if ((t->dwFlags & TME_LEAVE) && !cursor_inside(w, t->dwFlags & TME_NONCLIENT)) post_leave_locked(w);   /* already outside */
+    if ((want & TME_LEAVE) && !inside) post_leave_locked(w);   /* already outside */
     pthread_mutex_unlock(&track_lock);
     return TRUE;
 }
@@ -747,6 +765,7 @@ struct MOUSEINPUT_ { LONG dx, dy; DWORD mouseData, dwFlags, time; ULONG_PTR dwEx
 struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWORD uMsg; WORD l, h; } hi; }; };
 static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
 void tt_dinput_keyboard(unsigned dik, bool down);
+void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down);
 static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
 {
     bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
@@ -834,13 +853,16 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
     bool msg_ext = (msg_vk == 0x10) ? false : ext;
     uint8_t scan = (uint8_t)k.wScan;
 
+    unsigned vk_dik = 0;
     int evdev = tt_kbd_evdev(hkl, state_vk, ext);
     if (evdev >= 0) {
         uint8_t psc = 0; bool pex = false;
-        if (tt_kbd_scan((uint32_t)evdev, &psc, &pex)) {
-            bool was_ev = (__atomic_load_n(&key_state[state_vk], __ATOMIC_RELAXED) & 0x80) != 0;
-            if (!down || !was_ev) tt_dinput_keyboard(psc | (pex ? 0x80u : 0u), down);
-        }
+        if (tt_kbd_scan((uint32_t)evdev, &psc, &pex)) vk_dik = psc | (pex ? 0x80u : 0u);
+    }
+    unsigned raw_dik = scan ? (unsigned)(scan | (ext ? 0x80u : 0u)) : 0u;
+    if (raw_dik || vk_dik) {
+        bool was_ev = (__atomic_load_n(&key_state[state_vk], __ATOMIC_RELAXED) & 0x80) != 0;
+        if (!down || !was_ev) tt_dinput_keyboard_ex(raw_dik, vk_dik, down);
     }
     if (raw_on(raw_kbd_rt)) post_raw_key(scan, msg_ext, msg_vk, down);
 
@@ -900,7 +922,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
 {
     DWORD f = m.dwFlags;
     tt_window *w = tt_window_get(capture_hwnd);
-    if (f & 0x1 /* MOUSEEVENTF_MOVE */) {
+    if ((f & 0x1 /* MOUSEEVENTF_MOVE */) && ((f & 0x8000 /* ABSOLUTE */) || m.dx || m.dy)) {
         POINT cur = cursor_pos_get();
         LONG nx, ny;
         if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
@@ -913,6 +935,8 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         } else { nx = cur.x + m.dx; ny = cur.y + m.dy; }
         LONG ddx = (f & 0x8000) ? nx - cur.x : m.dx, ddy = (f & 0x8000) ? ny - cur.y : m.dy;
         if (!w) { POINT np = { nx, ny }; w = tt_window_get(tt_GetAncestor(window_from_point(np), 2 /* GA_ROOT */)); }   /* the window under the cursor */
+        if (!(f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100)))
+            pointer_record_mouse(w ? w->hwnd : nullptr, { nx, ny }, 0x1u);
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
         else if (!(hooked(WH_MOUSE_LL_) && ll_mouse_eaten(WM_MOUSEMOVE, { nx, ny }, 0))) {
             pthread_mutex_lock(&input_state_lock);
@@ -932,7 +956,8 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos_get()), 2 /* GA_ROOT */));
     if (!w) { pthread_mutex_lock(&input_state_lock); w = pointer_window; pthread_mutex_unlock(&input_state_lock); }
     if (!w) w = tt_window_get(active_hwnd);
-    pointer_record_mouse(w ? w->hwnd : nullptr, cursor_pos_get(), f);
+    if (f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100))
+        pointer_record_mouse(w ? w->hwnd : nullptr, cursor_pos_get(), f);
     static const struct { DWORD flag; uint32_t button; bool down; } buttons[] = {
         { 0x2, 0x110, true }, { 0x4, 0x110, false }, { 0x8, 0x111, true }, { 0x10, 0x111, false }, { 0x20, 0x112, true }, { 0x40, 0x112, false } };
     for (auto &b : buttons) if (f & b.flag) tt_user_on_pointer_button(w, b.button, b.down);

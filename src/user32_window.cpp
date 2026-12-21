@@ -305,6 +305,15 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void 
     if ((flags & WINEVENT_INCONTEXT_) && !mod) { tt_set_last_error(1428 /* ERROR_HOOK_NEEDS_HMOD */); return NULL; }
     if (min > max) { tt_set_last_error(1426 /* ERROR_INVALID_HOOK_FILTER */); return NULL; }
     if (!fn) { tt_set_last_error(1427 /* ERROR_INVALID_FILTER_PROC */); return NULL; }
+    if (idthread && (!idproc || idproc == (DWORD)getpid())) {
+        bool live = false;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if ((DWORD)t->tid == idthread && !t->finished) { live = true; break; }
+        }
+        pthread_mutex_unlock(&tt_threads_lock);
+        if (!live) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return NULL; }
+    }
     tt_wehook *k = (tt_wehook *)calloc(1, sizeof *k);
     if (!k) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     k->refs = 1;
@@ -430,6 +439,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     if (parent && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
+    }
+    if (tt_window *ppw = tt_window_get(parent); ppw && is_unlinked_window(ppw)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     if (!cls_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     /* cls_now: what the window takes from this registration of the class. Another thread may unregister it meanwhile,
@@ -650,7 +662,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             else
                 maxr = (RECT){ 0, 0, 0, 0 };
         }
-        RECT ins; frame_insets(adj_st, norm_ex, &ins, false);
+        RECT ins; frame_insets(adj_st, norm_ex, &ins, tt_is_child(w));
         if (norm_ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
         maxr.left -= ins.left; maxr.top -= ins.top; maxr.right += ins.right; maxr.bottom += ins.bottom;
         LONG min_x = 0, min_y = 0;
@@ -1135,12 +1147,26 @@ void tt_user32::windows_thread_exit(tt_thread *t)
             destroy_window(c, DESTROY_THREAD_END);
     }
 }
+static __thread HWND ncdestroy_stack[16];
+static __thread int ncdestroy_depth;
+bool tt_user32::is_ncdestroying(HWND h)
+{
+    for (int i = 0; i < ncdestroy_depth; i++) if (ncdestroy_stack[i] == h) return true;
+    return false;
+}
+bool tt_user32::is_unlinked_window(const tt_window *w)
+{
+    if (!w) return false;
+    if (is_ncdestroying(w->hwnd)) return true;
+    return w->parent && !tt_window_get(w->parent) && !tt_xwin_owner(w->parent, NULL);
+}
 static tt_window *next_active_zorder(tt_window *skip, bool allow_other_thread, bool skip_minimized)
 {
     tt_window *next_w = nullptr, *fallback = nullptr;
     pthread_mutex_lock(&win_lock);
     for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
         if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only) continue;
+        if (c->owner == skip->hwnd) continue;
         if (!tt_can_activate_window(c) || !c->visible || tt_imm_is_ime_window(c->hwnd)) continue;
         if (skip_minimized && c->minimized) continue;
         if (c->thread == skip->thread) { next_w = c; break; }
@@ -1174,9 +1200,9 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
-    if (how == DESTROY_CALL && !w->destroy_sent) {
+    if ((how == DESTROY_CALL || how == DESTROY_THREAD_END) && !w->destroy_sent) {
         if (tt_is_child(w)) {
-            if (focus_within(h) && w->parent) {
+            if (messages && focus_within(h) && w->parent) {
                 if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
                     tt_SetFocus(w->parent);
                     if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -1185,13 +1211,13 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         } else {
             if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
                 tt_window *next_w = nullptr;
-                if (w->owner) {
+                if (messages && w->owner) {
                     tt_window *ow = tt_window_get(w->owner);
                     if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && ow->thread == w->thread)
                         next_w = ow;
                 }
-                if (!next_w) next_w = next_active_zorder(w, false, true);
-                if (!next_w) next_w = next_active_zorder(w, false, false);
+                if (!next_w) next_w = next_active_zorder(w, !messages, true);
+                if (!next_w) next_w = next_active_zorder(w, !messages, false);
                 activate_change(next_w);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
                 if (!__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
@@ -1202,7 +1228,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                     update_pointer_mode();
                 }
             }
-            if (focus_within(h)) {
+            if (messages && focus_within(h)) {
                 tt_SetFocus(NULL);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             }
@@ -1215,9 +1241,17 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     bool top_owner = !w->parent && !tt_is_child(w);
     if (messages) { if (top_owner) destroy_children(h, true, true); }   /* owned windows of top-level first */
-    else FOR_WINDOWS(c) if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->thread != w->thread &&
-                            (c->parent == h || (top_owner && c->owner == h && (!c->parent || c->parent == tt_GetDesktopWindow()))))
-        destroy_on_thread(c->thread, c->hwnd);
+    else FOR_WINDOWS(c) if (!__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE) && c->thread != w->thread) {
+        if (c->parent == h) {
+            /* Other-thread children survive parent thread exit as hidden orphaned windows until
+             * the child's thread next pumps messages (Win11 user32:win:867,990; user32_585). */
+            c->visible = false;
+            c->style &= ~WS_VISIBLE;
+            destroy_on_thread(c->thread, c->hwnd);
+        } else if (top_owner && c->owner == h && (!c->parent || c->parent == tt_GetDesktopWindow())) {
+            destroy_on_thread(c->thread, c->hwnd);
+        }
+    }
     w->in_create = false;
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
         if (was_vis) window_event(EVENT_OBJECT_HIDE_, w);
@@ -1228,7 +1262,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     if (messages) {
         destroy_children(h, false, top_owner);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
+        bool pushed = ncdestroy_depth < 16;
+        if (pushed) ncdestroy_stack[ncdestroy_depth++] = h;
         call_wndproc(w, WM_NCDESTROY, 0, 0);
+        if (pushed) ncdestroy_depth--;
     }
     bool uncover = was_vis && (tt_is_child(w));
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
@@ -1635,15 +1672,12 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
         activate_change(next_w);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    } else if (show && w->minimized && !was_min && !from_swp && tt_is_child(w) && focus_within(h) && w->parent) {
+        if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
     } else if (show && w->minimized && !was_min && !from_swp && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
         if (cmd == SW_MINIMIZE || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */) {
-            tt_window *next_w = nullptr;
-            if (w->owner) {
-                tt_window *ow = tt_window_get(w->owner);
-                if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && !ow->minimized)
-                    next_w = ow;
-            }
-            if (!next_w) next_w = next_active_zorder(w, true, true);
+            tt_window *next_w = next_active_zorder(w, true, true);
             if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
             activate_change(next_w);
             if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
@@ -1855,7 +1889,12 @@ static WINAPI BOOL tt_IsChild(HWND p, HWND c)
         return FALSE;
     }
     HWND x = c;
-    for (int d = 0; d < 1024 && x; d++) { HWND up = any_parent(x); if (up == p) return TRUE; x = up; }
+    for (int d = 0; d < 1024 && x; d++) {
+        if (tt_window *wx = tt_window_get(x); wx && !(wx->style & WS_CHILD)) break;
+        HWND up = any_parent(x);
+        if (up == p) return TRUE;
+        x = up;
+    }
     return FALSE;
 }
 static WINAPI TT_NOSP HWND tt_GetParent(HWND h)
@@ -1909,12 +1948,13 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         if (!r) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (HWND)r;
     }
-    if (p == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (p == h || is_unlinked_window(w)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     bool to_msg = (p == HWND_MESSAGE || p == message_window());
     HWND new_parent = (p == tt_GetDesktopWindow() || to_msg) ? NULL : p;
     tt_window *pw = new_parent ? tt_window_get(new_parent) : nullptr;
     tt_xwin_info xi;
     if (new_parent && !pw && !foreign(new_parent, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (pw && is_unlinked_window(pw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     /* cross-process cycle check outside win_lock (IPC) */
     if (new_parent && !pw) {
         HWND anc = new_parent;
@@ -1946,8 +1986,9 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         if (pw && !lpw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         local_parent = (lpw != nullptr);
         tt_window *anc = lpw;
-        for (int d = 0; anc && d < 1024; d++, anc = tt_window_get(anc->parent)) {
+        for (int d = 0; anc && d < 1024; d++) {
             if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+            anc = anc->parent ? tt_window_get(anc->parent) : (anc->owner ? tt_window_get(anc->owner) : nullptr);
         }
         if (anc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         o = w->parent;
