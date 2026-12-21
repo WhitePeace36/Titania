@@ -3,8 +3,10 @@
  * Wired via src/builtin_programs.cpp; run through Windows APIs only (src/cli_internal.h).
  */
 #include "cli_internal.h"
+#include "util/dos_wild.h"
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -829,21 +831,27 @@ struct ProcMemCounters {
 
 struct TlFilter {
     ws field, op, val;
+    uint64_t num_val = 0;
 };
 
-static bool wc_match_ci(const char16_t *pat, const char16_t *s)
+static bool wc_match_ci(const ws &pat, const ws &s)
 {
-    while (*pat) {
-        if (*pat == u'*') {
-            while (*pat == u'*') pat++;
-            if (!*pat) return true;
-            for (; *s; s++) if (wc_match_ci(pat, s)) return true;
-            return false;
-        }
-        if (!*s || (lc(*pat) != lc(*s) && *pat != u'?')) return false;
-        pat++; s++;
+    return tt_dos_wild_match((const WCHAR *)pat.c_str(), pat.size(),
+                             (const WCHAR *)s.c_str(), s.size(), true, false);
+}
+
+static bool parse_strict_u64(const ws &s, uint64_t &out_v)
+{
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (char16_t c : s) {
+        if (c < u'0' || c > u'9') return false;
+        uint64_t d = (uint64_t)(c - u'0');
+        if (v > (UINT64_MAX - d) / 10u) return false;
+        v = v * 10u + d;
     }
-    return !*s;
+    out_v = v;
+    return true;
 }
 
 static std::string fmt_kb(size_t kb)
@@ -921,11 +929,52 @@ static int tasklist_main()
                 err(u"ERROR: The search filter cannot be recognized.\n");
                 return 1;
             }
-            filters.push_back({ fld, op, val });
+            bool is_num = (fld == u"PID" || fld == u"MEMUSAGE" || fld == u"SESSION");
+            bool is_str = (fld == u"IMAGENAME" || fld == u"STATUS" || fld == u"SESSIONNAME" ||
+                           fld == u"USERNAME" || fld == u"WINDOWTITLE" || fld == u"SERVICES" || fld == u"MODULES");
+            if (!is_num && !is_str) {
+                err(u"ERROR: The search filter cannot be recognized.\n");
+                return 1;
+            }
+            if (is_str && op != u"EQ" && op != u"NE") {
+                err(u"ERROR: The search filter cannot be recognized.\n");
+                return 1;
+            }
+            uint64_t nv = 0;
+            if (is_num && !parse_strict_u64(val, nv)) {
+                err(u"ERROR: The search filter cannot be recognized.\n");
+                return 1;
+            }
+            filters.push_back({ fld, op, val, nv });
             continue;
         }
         err(u"ERROR: Invalid argument/option - '" + a[i] + u"'.\n");
         return 1;
+    }
+
+    std::map<DWORD, std::string> pid_services;
+    bool need_svc = show_svc;
+    for (const TlFilter &f : filters) if (f.field == u"SERVICES") need_svc = true;
+    if (need_svc) {
+        HANDLE scm = OpenSCManagerW_()(nullptr, nullptr, 0x0004 /* SC_MANAGER_ENUMERATE_SERVICE */);
+        if (scm) {
+            DWORD need = 0, cnt = 0, resume = 0;
+            EnumServicesStatusExW_()(scm, 0, 0x30, 1 /* SERVICE_ACTIVE */, nullptr, 0, &need, &cnt, &resume, nullptr);
+            if (need) {
+                std::vector<BYTE> sbuf(need + 64);
+                if (EnumServicesStatusExW_()(scm, 0, 0x30, 1, sbuf.data(), (DWORD)sbuf.size(), &need, &cnt, &resume, nullptr)) {
+                    auto *e = (const EnumSvcProcW *)sbuf.data();
+                    for (DWORD i = 0; i < cnt; i++) {
+                        if (e[i].dwProcessId && e[i].lpServiceName) {
+                            std::string &slot = pid_services[e[i].dwProcessId];
+                            if (!slot.empty()) slot += ", ";
+                            slot += to_u8(ws((const char16_t *)e[i].lpServiceName));
+                        }
+                    }
+                }
+            }
+            CloseServiceHandle_()(scm);
+        }
     }
 
     struct TaskRow {
@@ -968,7 +1017,7 @@ static int tasklist_main()
                         if (Module32FirstW_()(ms, &me)) {
                             do {
                                 ws mn((const char16_t *)me.szModule);
-                                if (mod_pat.empty() || wc_match_ci(mod_pat.c_str(), mn.c_str())) {
+                                if (mod_pat.empty() || wc_match_ci(mod_pat, mn)) {
                                     if (!mods.empty()) mods += ", ";
                                     mods += to_u8(mn);
                                 }
@@ -978,30 +1027,31 @@ static int tasklist_main()
                     }
                     if (!mod_pat.empty() && mods.empty()) continue;
                     r.extra = mods.empty() ? "N/A" : mods;
+                } else if (need_svc) {
+                    auto it = pid_services.find(r.pid);
+                    if (it != pid_services.end() && !it->second.empty()) r.extra = it->second;
                 }
                 /* Apply /FI filters */
                 bool keep = true;
                 for (const TlFilter &f : filters) {
                     if (f.field == u"IMAGENAME") {
-                        bool m = wc_match_ci(f.val.c_str(), from_u8(r.name.c_str()).c_str());
-                        if (f.op == u"EQ") keep = m;
-                        else if (f.op == u"NE") keep = !m;
-                        else keep = false;
+                        bool m = wc_match_ci(f.val, from_u8(r.name.c_str()));
+                        keep = (f.op == u"EQ") ? m : !m;
                     } else if (f.field == u"PID") {
-                        uint64_t v = strtoull(to_u8(f.val).c_str(), nullptr, 10);
-                        keep = cmp_num(r.pid, f.op, v);
+                        keep = cmp_num(r.pid, f.op, f.num_val);
                     } else if (f.field == u"MEMUSAGE") {
-                        uint64_t v = strtoull(to_u8(f.val).c_str(), nullptr, 10);
-                        keep = cmp_num(r.mem_kb, f.op, v);
+                        keep = cmp_num(r.mem_kb, f.op, f.num_val);
                     } else if (f.field == u"SESSION") {
-                        uint64_t v = strtoull(to_u8(f.val).c_str(), nullptr, 10);
-                        keep = cmp_num(r.session, f.op, v);
+                        keep = cmp_num(r.session, f.op, f.num_val);
                     } else if (f.field == u"STATUS") {
                         bool m = ieq(from_u8(r.status.c_str()), f.val);
-                        keep = (f.op == u"EQ") ? m : (f.op == u"NE") ? !m : false;
+                        keep = (f.op == u"EQ") ? m : !m;
                     } else if (f.field == u"SESSIONNAME") {
                         bool m = ieq(from_u8(r.sess_name.c_str()), f.val);
-                        keep = (f.op == u"EQ") ? m : (f.op == u"NE") ? !m : false;
+                        keep = (f.op == u"EQ") ? m : !m;
+                    } else if (f.field == u"SERVICES") {
+                        bool m = wc_match_ci(f.val, from_u8(r.extra.c_str()));
+                        keep = (f.op == u"EQ") ? m : !m;
                     }
                     if (!keep) break;
                 }
@@ -1033,19 +1083,23 @@ static int tasklist_main()
             }
         }
         for (const TaskRow &r : rows) {
-            char line[512];
+            char head[128];
+            std::string line;
             if (show_mods || show_svc) {
-                snprintf(line, sizeof line, "%-25.25s %8u %s\n", r.name.c_str(), (unsigned)r.pid, r.extra.c_str());
+                snprintf(head, sizeof head, "%-25.25s %8u ", r.name.c_str(), (unsigned)r.pid);
+                line = head + r.extra + "\n";
             } else if (verbose) {
                 std::string mk = fmt_kb(r.mem_kb);
-                snprintf(line, sizeof line, "%-25.25s %8u %-16.16s %11u %12s %-15.15s\n",
+                snprintf(head, sizeof head, "%-25.25s %8u %-16.16s %11u %12s %-15.15s\n",
                          r.name.c_str(), (unsigned)r.pid, r.sess_name.c_str(), (unsigned)r.session, mk.c_str(), r.status.c_str());
+                line = head;
             } else {
                 std::string mk = fmt_kb(r.mem_kb);
-                snprintf(line, sizeof line, "%-25.25s %8u %-16.16s %11u %12s\n",
+                snprintf(head, sizeof head, "%-25.25s %8u %-16.16s %11u %12s\n",
                          r.name.c_str(), (unsigned)r.pid, r.sess_name.c_str(), (unsigned)r.session, mk.c_str());
+                line = head;
             }
-            out(from_u8(line));
+            out(from_u8(line.c_str()));
         }
     } else if (fmt == FMT_CSV) {
         if (!no_header) {
@@ -1054,24 +1108,34 @@ static int tasklist_main()
             else out(u"\"Image Name\",\"PID\",\"Session Name\",\"Session#\",\"Mem Usage\"\n");
         }
         for (const TaskRow &r : rows) {
-            char line[512];
+            char pidb[32], sessb[32];
+            snprintf(pidb, sizeof pidb, "%u", (unsigned)r.pid);
+            snprintf(sessb, sizeof sessb, "%u", (unsigned)r.session);
+            std::string line;
             if (show_mods || show_svc) {
-                snprintf(line, sizeof line, "\"%s\",\"%u\",\"%s\"\n", r.name.c_str(), (unsigned)r.pid, r.extra.c_str());
+                line = "\"" + r.name + "\",\"" + pidb + "\",\"" + r.extra + "\"\n";
             } else {
                 std::string mk = fmt_kb(r.mem_kb);
-                snprintf(line, sizeof line, "\"%s\",\"%u\",\"%s\",\"%u\",\"%s\"\n",
-                         r.name.c_str(), (unsigned)r.pid, r.sess_name.c_str(), (unsigned)r.session, mk.c_str());
+                line = "\"" + r.name + "\",\"" + pidb + "\",\"" + r.sess_name + "\",\"" + sessb + "\",\"" + mk + "\"\n";
             }
-            out(from_u8(line));
+            out(from_u8(line.c_str()));
         }
     } else { /* FMT_LIST */
         for (const TaskRow &r : rows) {
             std::string mk = fmt_kb(r.mem_kb);
-            out(u"\nImage Name:   " + from_u8(r.name.c_str()) + u"\n"
-                u"PID:          " + num(r.pid) + u"\n"
-                u"Session Name: " + from_u8(r.sess_name.c_str()) + u"\n"
-                u"Session#:     " + num(r.session) + u"\n"
-                u"Mem Usage:    " + from_u8(mk.c_str()) + u"\n");
+            ws blk = u"\nImage Name:   " + from_u8(r.name.c_str()) + u"\n"
+                     u"PID:          " + num(r.pid) + u"\n";
+            if (show_mods) {
+                blk += u"Modules:      " + from_u8(r.extra.c_str()) + u"\n";
+            } else if (show_svc) {
+                blk += u"Services:     " + from_u8(r.extra.c_str()) + u"\n";
+            } else {
+                blk += u"Session Name: " + from_u8(r.sess_name.c_str()) + u"\n"
+                       u"Session#:     " + num(r.session) + u"\n"
+                       u"Mem Usage:    " + from_u8(mk.c_str()) + u"\n";
+                if (verbose) blk += u"Status:       " + from_u8(r.status.c_str()) + u"\n";
+            }
+            out(blk);
         }
     }
     return 0;
@@ -1083,7 +1147,7 @@ static int tasklist_main()
 
 static std::atomic<int> g_to_ctrlc{0};
 static std::atomic<bool> g_to_nobreak{false};
-static HANDLE g_to_wake = nullptr;
+static std::atomic<HANDLE> g_to_wake{nullptr};
 
 static BOOL WINAPI timeout_ctrl_handler(DWORD ev)
 {
@@ -1094,7 +1158,8 @@ static BOOL WINAPI timeout_ctrl_handler(DWORD ev)
             return TRUE;
         }
         g_to_ctrlc.store(1, std::memory_order_release);
-        if (g_to_wake) SetEvent_()(g_to_wake);
+        HANDLE w = g_to_wake.load(std::memory_order_acquire);
+        if (w) SetEvent_()(w);
         return TRUE;
     }
     return FALSE;
@@ -1170,12 +1235,14 @@ static int timeout_main()
 
     g_to_ctrlc.store(0, std::memory_order_relaxed);
     g_to_nobreak.store(nobreak, std::memory_order_release);
-    g_to_wake = CreateEventW_()(nullptr, TRUE, FALSE, nullptr);
+    HANDLE wake = CreateEventW_()(nullptr, TRUE, FALSE, nullptr);
+    g_to_wake.store(wake, std::memory_order_release);
     SetConsoleCtrlHandler_()(timeout_ctrl_handler, TRUE);
 
     if (secs == 0) {
         SetConsoleCtrlHandler_()(timeout_ctrl_handler, FALSE);
-        if (g_to_wake) { CloseHandle_()(g_to_wake); g_to_wake = nullptr; }
+        HANDLE old_w = g_to_wake.exchange(nullptr, std::memory_order_acq_rel);
+        if (old_w) CloseHandle_()(old_w);
         return 0;
     }
 
@@ -1213,25 +1280,26 @@ static int timeout_main()
             wait_ms = (DWORD)std::min<uint64_t>(rem, 250);
         }
         if (nobreak || !is_console) {
-            if (g_to_wake) {
-                HANDLE hs[1] = { g_to_wake };
+            if (wake) {
+                HANDLE hs[1] = { wake };
                 WaitForMultipleObjects_()(1, hs, FALSE, wait_ms);
             } else {
                 Sleep_()(wait_ms);
             }
         } else {
-            HANDLE hs[2] = { g_to_wake, hIn };
-            DWORD nh = g_to_wake ? 2u : 1u;
-            DWORD wr = WaitForMultipleObjects_()(nh, g_to_wake ? hs : (hs + 1), FALSE, wait_ms);
+            HANDLE hs[2] = { wake, hIn };
+            DWORD nh = wake ? 2u : 1u;
+            DWORD wr = WaitForMultipleObjects_()(nh, wake ? hs : (hs + 1), FALSE, wait_ms);
             if (g_to_ctrlc.load(std::memory_order_acquire)) { rc = 1; break; }
-            if ((g_to_wake && wr == 1) || (!g_to_wake && wr == 0)) {
+            if ((wake && wr == 1) || (!wake && wr == 0)) {
                 if (check_key_pressed()) { rc = 0; break; }
             }
         }
     }
 
     SetConsoleCtrlHandler_()(timeout_ctrl_handler, FALSE);
-    if (g_to_wake) { CloseHandle_()(g_to_wake); g_to_wake = nullptr; }
+    HANDLE old_w = g_to_wake.exchange(nullptr, std::memory_order_acq_rel);
+    if (old_w) CloseHandle_()(old_w);
     return rc;
 }
 
@@ -1289,11 +1357,17 @@ static int conhost_main()
         HANDLE hOut = GetStdHandle_()((DWORD)-11);
         DWORD m = 0;
         if (hOut && hOut != BAD_H && GetConsoleMode_()(hOut, &m)) {
-            SHORT w = (SHORT)(width > 0 ? width : 80);
-            SHORT h = (SHORT)(height > 0 ? height : 25);
+            int cw = std::clamp(width > 0 ? width : 80, 1, 32766);
+            int ch = std::clamp(height > 0 ? height : 25, 1, 32766);
+            SHORT w = (SHORT)cw;
+            SHORT h = (SHORT)ch;
+            struct SmallRect { SHORT L, T, R, B; };
+            /* Shrink window first so SetConsoleScreenBufferSize succeeds when downsizing */
+            SmallRect tiny = { 0, 0, 0, 0 };
+            SetConsoleWindowInfo_()(hOut, TRUE, &tiny);
             DWORD coord = ((DWORD)(uint16_t)h << 16) | (uint16_t)w;
             SetConsoleScreenBufferSize_()(hOut, coord);
-            struct SmallRect { SHORT L, T, R, B; } sr = { 0, 0, (SHORT)(w - 1), (SHORT)(h - 1) };
+            SmallRect sr = { 0, 0, (SHORT)(w - 1), (SHORT)(h - 1) };
             SetConsoleWindowInfo_()(hOut, TRUE, &sr);
         }
     }

@@ -162,8 +162,19 @@ struct WshTextStream : IDispatch {
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
         UINT argc = (dp && dp->rgvarg) ? dp->cArgs : 0;
+        constexpr HRESULT E_BADFILEMODE = (HRESULT)0x800A0036u;
+        auto bytes_to_bstr = [](const std::string &raw) -> BSTR {
+            if (raw.empty() || raw.size() > (size_t)0x7FFFFFFF) return tt_SysAllocStringLen(nullptr, 0);
+            UINT cp = cli::GetConsoleCP_()();
+            int n = cli::MultiByteToWideChar_()(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
+            if (n <= 0) return tt_SysAllocStringLen(nullptr, 0);
+            BSTR b = tt_SysAllocStringLen(nullptr, (UINT)n);
+            if (b) cli::MultiByteToWideChar_()(cp, 0, raw.data(), (int)raw.size(), b, n);
+            return b;
+        };
         switch (id) {
         case 1: case 2: {
+            if (is_in) return E_BADFILEMODE;
             ws s;
             if (argc >= 1) var_to_ws(dp->rgvarg[0], s);
             if (id == 2) s += u"\n";
@@ -172,6 +183,7 @@ struct WshTextStream : IDispatch {
             return S_OK;
         }
         case 3: {
+            if (is_in) return E_BADFILEMODE;
             LONG n = 1;
             if (argc >= 1) var_to_i4(dp->rgvarg[0], n);
             for (LONG i = 0; i < n; i++) cli::write_to(h, u"\n");
@@ -179,6 +191,7 @@ struct WshTextStream : IDispatch {
             return S_OK;
         }
         case 4: {
+            if (!is_in) return E_BADFILEMODE;
             std::string line;
             char c = 0; DWORD nr = 0;
             while (cli::ReadFile_()(h, &c, 1, &nr, nullptr) && nr == 1) {
@@ -186,18 +199,20 @@ struct WshTextStream : IDispatch {
                 if (c != '\r') line.push_back(c);
             }
             if (nr == 0) eof = true;
-            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(cli::from_u8(line.c_str()))); }
+            if (res) { res->vt = VT_BSTR; res->bstrVal = bytes_to_bstr(line); }
             return S_OK;
         }
         case 5: {
+            if (!is_in) return E_BADFILEMODE;
             std::string all;
             char buf[1024]; DWORD nr = 0;
             while (cli::ReadFile_()(h, buf, sizeof buf, &nr, nullptr) && nr > 0) all.append(buf, nr);
             eof = true;
-            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocString(W(cli::from_u8(all.c_str()))); }
+            if (res) { res->vt = VT_BSTR; res->bstrVal = bytes_to_bstr(all); }
             return S_OK;
         }
         case 6:
+            if (!is_in) return E_BADFILEMODE;
             if (res) { res->vt = VT_BOOL; res->boolVal = eof ? (VARIANT_BOOL)-1 : 0; }
             return S_OK;
         case 7:
@@ -261,7 +276,6 @@ struct WshHostObj : IDispatch {
     LONG timeout_sec;
     ws full_name, host_path, script_name, script_full;
     WshArguments *arguments;
-    WshActiveScript *engine = nullptr;
     bool quitted = false;
     int quit_code = 0;
 
@@ -269,7 +283,7 @@ struct WshHostObj : IDispatch {
         : is_cscript(csc), interactive(inter), timeout_sec(tmo),
           full_name(std::move(fn)), host_path(std::move(hp)),
           script_name(std::move(sn)), script_full(std::move(sf)),
-          arguments(new WshArguments(std::move(sargs))) {}
+          arguments(new (std::nothrow) WshArguments(std::move(sargs))) {}
     virtual ~WshHostObj() { if (arguments) arguments->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -322,6 +336,7 @@ struct WshHostObj : IDispatch {
             if (res) { res->vt = VT_BOOL; res->boolVal = interactive ? (VARIANT_BOOL)-1 : 0; }
             return S_OK;
         case 6: /* Arguments */
+            if (!arguments) return E_OUTOFMEMORY;
             if (res) { res->vt = VT_DISPATCH; res->pdispVal = arguments; arguments->AddRef(); }
             return S_OK;
         case 7: set_bstr(script_full); return S_OK;
@@ -346,7 +361,7 @@ struct WshHostObj : IDispatch {
             for (UINT i = argc; i > 0; i--) {
                 ws part;
                 var_to_ws(dp->rgvarg[i - 1], part);
-                if (!msg.empty()) msg += u" ";
+                if (i < argc) msg += u" ";
                 msg += part;
             }
             if (is_cscript) {
@@ -357,7 +372,7 @@ struct WshHostObj : IDispatch {
         }
         case 13: { /* Quit([code]) */
             LONG code = 0;
-            if (argc >= 1) var_to_i4(dp->rgvarg[0], code);
+            if (argc >= 1 && !var_to_i4(dp->rgvarg[0], code)) return DISP_E_TYPEMISMATCH;
             quit_code = (int)code;
             quitted = true;
             ExitProcess_()((UINT)code);
@@ -486,6 +501,7 @@ static bool read_script_file(const ws &path, ws &code)
             code[i] = (char16_t)((uint8_t)raw[2 + i * 2] | ((uint16_t)(uint8_t)raw[3 + i * 2] << 8));
     } else if (raw.size() >= 3 && (uint8_t)raw[0] == 0xEF && (uint8_t)raw[1] == 0xBB && (uint8_t)raw[2] == 0xBF) {
         /* UTF-8 with BOM */
+        if (raw.size() - 3 > (size_t)0x7FFFFFFF) return false;
         int n = cli::MultiByteToWideChar_()(65001, 0, raw.data() + 3, (int)(raw.size() - 3), nullptr, 0);
         if (n > 0) {
             code.resize((size_t)n);
@@ -498,6 +514,7 @@ static bool read_script_file(const ws &path, ws &code)
         for (size_t i = 0; i < n; i++)
             code[i] = (char16_t)((uint8_t)raw[i * 2] | ((uint16_t)(uint8_t)raw[i * 2 + 1] << 8));
     } else {
+        if (raw.size() > (size_t)0x7FFFFFFF) return false;
         int n = cli::MultiByteToWideChar_()(0 /* CP_ACP */, 0, raw.data(), (int)raw.size(), nullptr, 0);
         if (n > 0) {
             code.resize((size_t)n);
@@ -558,9 +575,14 @@ static int wsh_main(bool is_cscript)
             else if (uopt == u"?") show_help = true;
             else if (uopt == u"X" || uopt == u"D" || uopt == u"U" || uopt == u"S") {}
             else if (istarts(uopt, u"T:")) {
-                LONG v = (LONG)strtol(cli::to_u8(opt.substr(2)).c_str(), nullptr, 10);
-                if (v < 0) { bad_opt = a; break; }
-                timeout_sec = v;
+                std::string ts = cli::to_u8(opt.substr(2));
+                char *end = nullptr;
+                long long v = ts.empty() ? -1 : strtoll(ts.c_str(), &end, 10);
+                if (ts.empty() || !end || *end != '\0' || ts[0] < '0' || ts[0] > '9' || v < 0 || v > 0x7FFFFFFFll) {
+                    bad_opt = a;
+                    break;
+                }
+                timeout_sec = (LONG)v;
             } else if (istarts(uopt, u"E:")) {
                 engine_opt = upper(opt.substr(2));
             } else if (istarts(uopt, u"H:") || istarts(uopt, u"JOB:")) {
@@ -648,9 +670,8 @@ static int wsh_main(bool is_cscript)
             auto *host = new (std::nothrow) WshHostObj(is_cscript, interactive, timeout_sec,
                                                        full_name, host_path, script_name, script_full,
                                                        std::move(script_args));
-            auto *site = host ? new (std::nothrow) WshSite(host, is_cscript) : nullptr;
-            if (host && site) {
-                host->engine = as;
+            auto *site = (host && host->arguments) ? new (std::nothrow) WshSite(host, is_cscript) : nullptr;
+            if (host && host->arguments && site) {
                 hr = as->SetScriptSite(site);
                 if (hr >= 0) hr = asp->InitNew();
                 if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"WScript", 2 /* SCRIPTITEM_ISVISIBLE */);
@@ -666,8 +687,10 @@ static int wsh_main(bool is_cscript)
                     as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */);
                 }
                 if (host->quitted) exit_code = host->quit_code;
-                host->engine = nullptr;
                 as->Close();
+            } else {
+                as->Close();
+                exit_code = 1;
             }
             if (site) site->Release();
             if (host) host->Release();

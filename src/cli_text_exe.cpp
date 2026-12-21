@@ -13,7 +13,6 @@ namespace {
 
 CLI_API(kernel32, FileTimeToLocalFileTime, BOOL, (const void *, void *))
 CLI_API(kernel32, FileTimeToSystemTime, BOOL, (const void *, void *))
-CLI_API(kernel32, GetFileSizeEx, BOOL, (HANDLE, int64_t *))
 
 struct FindData {
     DWORD attr;
@@ -188,13 +187,20 @@ static bool file_passes_date(const FindData &fd, const XcopyOpt &opt, const ws &
     return true;
 }
 
-static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, const XcopyOpt &opt,
-                          int &copied, bool &self_copy)
+static bool is_cyclic_dir(const ws &src_dir, const ws &dst_dir)
+{
+    ws s = upper(full_path(src_dir.empty() ? ws(u".") : src_dir));
+    ws d = upper(full_path(dst_dir.empty() ? ws(u".") : dst_dir));
+    if (!s.empty() && s.back() != u'\\' && s.back() != u'/') s += u'\\';
+    if (!d.empty() && d.back() != u'\\' && d.back() != u'/') d += u'\\';
+    return d.size() >= s.size() && d.compare(0, s.size(), s) == 0;
+}
+
+static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, const XcopyOpt &opt, int &copied)
 {
     ws fsrc = full_path(src), fdst = full_path(dst);
     if (ieq(fsrc, fdst)) {
         out(u"File cannot be copied onto itself\n");
-        self_copy = true;
         return 4;
     }
     if (is_excluded(src, opt.excludes)) return 0;
@@ -202,7 +208,13 @@ static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, cons
     if ((opt.archive_only || opt.clear_archive) && !(fd.attr & 0x20u)) return 0;
     if (opt.update_only && GetFileAttributesW_()(W(dst)) == 0xFFFFFFFFu) return 0;
     if (!file_passes_date(fd, opt, dst)) return 0;
-    if (opt.tree_only) return 0;
+    if (opt.tree_only) {
+        if (!opt.list_only) {
+            size_t sl = dst.find_last_of(u"\\/");
+            if (sl != ws::npos) ensure_dir_recursive(dst.substr(0, sl));
+        }
+        return 0;
+    }
 
     if (!opt.quiet) {
         if (opt.full_names) out(fsrc + u" -> " + fdst + u"\n");
@@ -234,9 +246,15 @@ static int xcopy_one_file(const ws &src, const ws &dst, const FindData &fd, cons
     return 0;
 }
 
+static constexpr int MAX_WALK_DEPTH = 256;
+
 static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const XcopyOpt &opt,
-                      int &copied, bool &self_copy, bool &any_found)
+                      int &copied, bool &any_found, int depth = 0)
 {
+    if (depth > MAX_WALK_DEPTH) {
+        out(u"Insufficient memory or path too deep\n");
+        return 4;
+    }
     if (opt.empty && !opt.list_only) ensure_dir_recursive(dst_dir);
     FindData fd;
     HANDLE h = FindFirstFileW_()(W(src_dir + pat), &fd);
@@ -246,7 +264,7 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
             if (name == u"." || name == u"..") continue;
             if (fd.attr & 0x10u) continue;
             any_found = true;
-            int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied, self_copy);
+            int rc = xcopy_one_file(src_dir + name, dst_dir + name, fd, opt, copied);
             if (rc) { FindClose_()(h); return rc; }
         } while (FindNextFileW_()(h, &fd));
         FindClose_()(h);
@@ -265,13 +283,11 @@ static int xcopy_walk(const ws &src_dir, const ws &pat, const ws &dst_dir, const
     FindClose_()(h);
     for (const ws &sub : subs) {
         ws ssub = src_dir + sub + u"\\", dsub = dst_dir + sub + u"\\";
-        /* guard against copying parent into descendant */
-        ws fs = upper(full_path(ssub)), fd2 = upper(full_path(dsub));
-        if (fd2.size() >= fs.size() && fd2.compare(0, fs.size(), fs) == 0) {
+        if (is_cyclic_dir(ssub, dsub)) {
             out(u"Cannot perform a cyclic copy\n");
             return 4;
         }
-        int rc = xcopy_walk(ssub, pat, dsub, opt, copied, self_copy, any_found);
+        int rc = xcopy_walk(ssub, pat, dsub, opt, copied, any_found, depth + 1);
         if (rc) return rc;
     }
     return 0;
@@ -396,14 +412,18 @@ static int xcopy_main()
     bool src_is_dir = (!src_has_wc && sattr != 0xFFFFFFFFu && (sattr & 0x10u));
 
     int copied = 0;
-    bool self_copy = false, any_found = false;
+    bool any_found = false;
 
     if (src_is_dir) {
         ws sdir = src;
         if (sdir.back() != u'\\' && sdir.back() != u'/') sdir += u'\\';
         ws ddir = dst;
         if (ddir.back() != u'\\' && ddir.back() != u'/') ddir += u'\\';
-        int rc = xcopy_walk(sdir, u"*", ddir, opt, copied, self_copy, any_found);
+        if ((opt.sub || opt.empty) && is_cyclic_dir(sdir, ddir)) {
+            out(u"Cannot perform a cyclic copy\n");
+            return 4;
+        }
+        int rc = xcopy_walk(sdir, u"*", ddir, opt, copied, any_found);
         if (rc) return rc;
         if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
         return 0;
@@ -439,7 +459,7 @@ static int xcopy_main()
             if (!dst_ends_sep) target += u'\\';
             target += ws((const char16_t *)fd.name);
         }
-        int rc = xcopy_one_file(src, target, fd, opt, copied, self_copy);
+        int rc = xcopy_one_file(src, target, fd, opt, copied);
         if (rc) return rc;
         if (!opt.quiet) out(num((unsigned long long)copied) + u" File(s) copied\n");
         return 0;
@@ -447,7 +467,11 @@ static int xcopy_main()
 
     ws ddir = dst;
     if (!dst_ends_sep) ddir += u'\\';
-    int rc = xcopy_walk(sdir, pat, ddir, opt, copied, self_copy, any_found);
+    if ((opt.sub || opt.empty) && is_cyclic_dir(sdir, ddir)) {
+        out(u"Cannot perform a cyclic copy\n");
+        return 4;
+    }
+    int rc = xcopy_walk(sdir, pat, ddir, opt, copied, any_found);
     if (rc) return rc;
     if (!any_found && !opt.empty) {
         out(u"File not found - " + pat + u"\n0 File(s) copied\n");
@@ -474,6 +498,7 @@ static bool decode_find_input(const std::string &raw, ws &text)
         return true;
     }
     UINT cp = GetConsoleCP_()();
+    if (raw.size() > (size_t)0x7FFFFFFF) return false;
     int need = MultiByteToWideChar_()(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
     if (need <= 0) return true;
     text.resize((size_t)need);
@@ -734,55 +759,70 @@ static bool fs_atom_matches_char(const FsAtom &a, unsigned char c, bool nocase)
     return false;
 }
 
-static bool fs_match_here(const std::vector<FsAtom> &atoms, size_t ai, const char *s, size_t len,
-                          size_t pos, bool has_eol, bool nocase, bool must_end)
+struct FsCompiled {
+    std::string raw;
+    std::vector<FsAtom> atoms;
+};
+
+/* Iterative Thompson NFA over atoms[0..m-1]: O(len * m) worst-case, zero recursion */
+static bool fs_nfa_match(const std::vector<FsAtom> &atoms, const char *s, size_t len,
+                         bool has_eol, bool nocase, bool anchored, bool must_end)
 {
-    while (ai < atoms.size()) {
-        const FsAtom &a = atoms[ai];
-        if (a.kind == FsAtom::BOL) {
-            if (pos != 0) return false;
-            ai++;
-            continue;
-        }
-        if (a.kind == FsAtom::EOL) {
-            if (!has_eol || pos != len) return false;
-            ai++;
-            continue;
-        }
-        if (a.kind == FsAtom::BOW) {
-            bool prev_w = pos > 0 && fs_isword((unsigned char)s[pos - 1]);
-            bool cur_w = pos < len && fs_isword((unsigned char)s[pos]);
-            if (prev_w || !cur_w) return false;
-            ai++;
-            continue;
-        }
-        if (a.kind == FsAtom::EOW) {
-            bool prev_w = pos > 0 && fs_isword((unsigned char)s[pos - 1]);
-            bool cur_w = pos < len && fs_isword((unsigned char)s[pos]);
-            if (!prev_w || cur_w) return false;
-            ai++;
-            continue;
-        }
-        if (a.star) {
-            size_t maxp = pos;
-            while (maxp < len && fs_atom_matches_char(a, (unsigned char)s[maxp], nocase)) maxp++;
-            for (size_t p = maxp; ; p--) {
-                if (fs_match_here(atoms, ai + 1, s, len, p, has_eol, nocase, must_end)) return true;
-                if (p == pos) break;
+    const size_t m = atoms.size();
+    std::vector<uint8_t> cur(m + 1, 0), nxt(m + 1, 0);
+
+    auto eps_close = [&](size_t pos) {
+        for (size_t q = 0; q < m; q++) {
+            if (!cur[q]) continue;
+            const FsAtom &a = atoms[q];
+            if (a.star) {
+                cur[q + 1] = 1;
+            } else if (a.kind == FsAtom::BOL) {
+                if (pos == 0) cur[q + 1] = 1;
+            } else if (a.kind == FsAtom::EOL) {
+                if (has_eol && pos == len) cur[q + 1] = 1;
+            } else if (a.kind == FsAtom::BOW) {
+                bool prev_w = pos > 0 && fs_isword((unsigned char)s[pos - 1]);
+                bool cur_w = pos < len && fs_isword((unsigned char)s[pos]);
+                if (!prev_w && cur_w) cur[q + 1] = 1;
+            } else if (a.kind == FsAtom::EOW) {
+                bool prev_w = pos > 0 && fs_isword((unsigned char)s[pos - 1]);
+                bool cur_w = pos < len && fs_isword((unsigned char)s[pos]);
+                if (prev_w && !cur_w) cur[q + 1] = 1;
             }
-            return false;
         }
-        if (pos >= len || !fs_atom_matches_char(a, (unsigned char)s[pos], nocase)) return false;
-        pos++;
-        ai++;
+    };
+
+    for (size_t pos = 0; pos <= len; pos++) {
+        if (!anchored || pos == 0) cur[0] = 1;
+        eps_close(pos);
+        if (cur[m] && (!must_end || pos == len)) return true;
+        if (pos == len) break;
+        memset(nxt.data(), 0, m + 1);
+        unsigned char c = (unsigned char)s[pos];
+        bool any_active = false;
+        for (size_t q = 0; q < m; q++) {
+            if (!cur[q]) continue;
+            const FsAtom &a = atoms[q];
+            if (a.kind == FsAtom::LITERAL || a.kind == FsAtom::ANY || a.kind == FsAtom::CLASS) {
+                if (fs_atom_matches_char(a, c, nocase)) {
+                    if (a.star) nxt[q] = 1;
+                    else nxt[q + 1] = 1;
+                    any_active = true;
+                }
+            }
+        }
+        cur.swap(nxt);
+        if (anchored && !any_active) return false;
     }
-    return must_end ? (pos == len) : true;
+    return false;
 }
 
-static bool fs_match_pattern(const std::string &pat, const char *line, size_t len, bool has_eol,
-                             bool regex, bool nocase, bool opt_b, bool opt_e, bool opt_x)
+static bool fs_match_compiled(const FsCompiled &cp, const char *line, size_t len, bool has_eol,
+                              bool regex, bool nocase, bool opt_b, bool opt_e, bool opt_x)
 {
     if (!regex) {
+        const std::string &pat = cp.raw;
         size_t plen = pat.size();
         if (opt_x) {
             if (len != plen) return false;
@@ -801,14 +841,9 @@ static bool fs_match_pattern(const std::string &pat, const char *line, size_t le
         }
         return false;
     }
-    std::vector<FsAtom> atoms = fs_compile(pat, nocase);
     bool must_end = opt_e || opt_x;
-    bool anchored = opt_b || opt_x || (!atoms.empty() && atoms[0].kind == FsAtom::BOL);
-    size_t max_start = anchored ? 0 : len;
-    for (size_t i = 0; i <= max_start; i++) {
-        if (fs_match_here(atoms, 0, line, len, i, has_eol, nocase, must_end)) return true;
-    }
-    return false;
+    bool anchored = opt_b || opt_x || (!cp.atoms.empty() && cp.atoms[0].kind == FsAtom::BOL);
+    return fs_nfa_match(cp.atoms, line, len, has_eol, nocase, anchored, must_end);
 }
 
 static int findstr_main()
@@ -951,6 +986,15 @@ static int findstr_main()
     }
 
     bool use_regex = opt_r || !opt_l;
+    std::vector<FsCompiled> compiled;
+    compiled.reserve(patterns.size());
+    for (const std::string &pat : patterns) {
+        FsCompiled c;
+        c.raw = pat;
+        if (use_regex) c.atoms = fs_compile(pat, opt_i);
+        compiled.push_back(std::move(c));
+    }
+
     HANDLE hOut = GetStdHandle_()((DWORD)-11);
     bool any_match = false;
 
@@ -961,7 +1005,6 @@ static int findstr_main()
             }
         }
         size_t pos = 0, lno = 0;
-        bool file_matched = false;
         while (pos < data.size()) {
             size_t nl = data.find('\n', pos);
             bool has_nl = (nl != std::string::npos);
@@ -971,9 +1014,9 @@ static int findstr_main()
             lno++;
 
             bool matched = false;
-            for (const std::string &pat : patterns) {
-                if (fs_match_pattern(pat, data.data() + pos, content_end - pos, has_nl,
-                                     use_regex, opt_i, opt_b, opt_e, opt_x)) {
+            for (const FsCompiled &cp : compiled) {
+                if (fs_match_compiled(cp, data.data() + pos, content_end - pos, has_nl,
+                                      use_regex, opt_i, opt_b, opt_e, opt_x)) {
                     matched = true;
                     break;
                 }
@@ -981,7 +1024,6 @@ static int findstr_main()
             if (opt_v) matched = !matched;
             if (matched) {
                 any_match = true;
-                file_matched = true;
                 if (opt_m) {
                     if (fname) {
                         std::string out_s = *fname + "\r\n";
@@ -1005,7 +1047,6 @@ static int findstr_main()
             if (!has_nl) break;
             pos = nl + 1;
         }
-        (void)file_matched;
     };
 
     if (files.empty()) {
@@ -1017,7 +1058,8 @@ static int findstr_main()
 
     /* Collect target files (with wildcard & /S recursion) */
     std::vector<ws> targets;
-    auto collect_dir = [&](auto &self, const ws &dir, const ws &pat) -> void {
+    auto collect_dir = [&](auto &self, const ws &dir, const ws &pat, int depth) -> void {
+        if (depth > MAX_WALK_DEPTH) return;
         FindData fd;
         HANDLE h = FindFirstFileW_()(W(dir + pat), &fd);
         if (h != BAD_H) {
@@ -1036,7 +1078,7 @@ static int findstr_main()
             if ((fd.attr & 0x10u) && !(fd.attr & 0x400u) && n != u"." && n != u"..") subs.push_back(dir + n + u"\\");
         } while (FindNextFileW_()(h, &fd));
         FindClose_()(h);
-        for (const ws &sd : subs) self(self, sd, pat);
+        for (const ws &sd : subs) self(self, sd, pat, depth + 1);
     };
 
     auto add_spec = [&](const ws &base_dir, const ws &spec) {
@@ -1044,7 +1086,7 @@ static int findstr_main()
             size_t cut = spec.find_last_of(u"\\/");
             ws d = base_dir + (cut == ws::npos ? ws() : spec.substr(0, cut + 1));
             ws pat = (cut == ws::npos) ? spec : spec.substr(cut + 1);
-            collect_dir(collect_dir, d, pat);
+            collect_dir(collect_dir, d, pat, 0);
         } else {
             targets.push_back(base_dir + spec);
         }
@@ -1171,6 +1213,19 @@ static int fc_main()
     for (int i = 1; i < argc; i++) args.emplace_back((const char16_t *)argv[i]);
     LocalFree_()(argv);
 
+    auto parse_pos_int = [](const ws &s, int &val) -> bool {
+        if (s.empty()) return false;
+        uint64_t v = 0;
+        for (char16_t c : s) {
+            if (c < u'0' || c > u'9') return false;
+            v = v * 10 + (uint64_t)(c - u'0');
+            if (v > 0x7FFFFFFFu) return false;
+        }
+        if (v == 0) return false;
+        val = (int)v;
+        return true;
+    };
+
     FcOpt opt;
     std::vector<ws> files;
     for (const ws &a : args) {
@@ -1192,15 +1247,13 @@ static int fc_main()
             else if (u == u"W") opt.compress_ws = true;
             else if (u == u"OFF" || u == u"OFFLINE") {}
             else if (istarts(u, u"LB") && u.size() > 2) {
-                int v = atoi(to_u8(u.substr(2)).c_str());
-                if (v <= 0) { out(u"FC: Invalid switch\n"); return -1; }
+                int v = 0;
+                if (!parse_pos_int(u.substr(2), v)) { out(u"FC: Invalid switch\n"); return -1; }
                 opt.max_buf = v;
             } else {
-                bool all_dig = !u.empty();
-                for (char16_t c : u) if (c < u'0' || c > u'9') all_dig = false;
-                if (all_dig) {
-                    opt.resync = atoi(to_u8(u).c_str());
-                    if (opt.resync <= 0) opt.resync = 2;
+                int v = 0;
+                if (parse_pos_int(u, v)) {
+                    opt.resync = v;
                 } else {
                     out(u"FC: Invalid switch\n");
                     return -1;
@@ -1224,7 +1277,7 @@ static int fc_main()
         return true;
     };
 
-    ws f1_disp = upper(files[0]), f2_disp = upper(files[1]);
+    ws f2_disp = upper(files[1]);
     out(u"Comparing files " + files[0] + u" and " + f2_disp + u"\n");
 
     std::string d1, d2;
@@ -1260,15 +1313,36 @@ static int fc_main()
     for (size_t i = 0; i < L1.size(); i++) C1[i] = fc_norm_cmp(L1[i], opt);
     for (size_t i = 0; i < L2.size(); i++) C2[i] = fc_norm_cmp(L2[i], opt);
 
+    HANDLE hOut = GetStdHandle_()((DWORD)-11);
+    DWORD cmode = 0;
+    bool out_is_con = (hOut && hOut != BAD_H && GetConsoleMode_()(hOut, &cmode));
     auto emit_range = [&](const std::vector<std::string> &L, size_t lo, size_t hi) {
         auto emit_one = [&](size_t idx) {
             std::string disp = opt.no_tabs ? L[idx] : fc_expand_tabs(L[idx]);
+            std::string prefix;
             if (opt.line_num) {
                 char b[32];
                 snprintf(b, sizeof b, "%5zu:  ", idx + 1);
-                out(from_u8(b) + from_u8(disp.c_str()) + u"\n");
+                prefix = b;
+            }
+            if (opt.unicode || out_is_con) {
+                UINT cp = opt.unicode ? 65001u : GetConsoleOutputCP_()();
+                ws wline = from_u8(prefix.c_str());
+                if (!disp.empty() && disp.size() <= (size_t)0x7FFFFFFF) {
+                    int n = MultiByteToWideChar_()(cp, 0, disp.data(), (int)disp.size(), nullptr, 0);
+                    if (n > 0) {
+                        ws wpart((size_t)n, u'\0');
+                        MultiByteToWideChar_()(cp, 0, disp.data(), (int)disp.size(), (WCHAR *)&wpart[0], n);
+                        wline += wpart;
+                    }
+                }
+                wline += u"\r\n";
+                write_to(hOut, wline, true);
             } else {
-                out(from_u8(disp.c_str()) + u"\n");
+                std::string raw_out = prefix;
+                raw_out.append(disp.data(), disp.size());
+                raw_out += "\r\n";
+                write_bytes_raw(hOut, raw_out.data(), raw_out.size());
             }
         };
         if (opt.abbrev && hi > lo + 2) {
@@ -1306,15 +1380,19 @@ static int fc_main()
             break;
         }
 
-        /* Find resync (r1, r2) within max_buf lines */
+        /* Find resync (r1, r2) with max(a, b) <= max_buf, clamped to remaining lines */
         size_t r1 = n1, r2 = n2;
         bool synced = false;
-        int lim = opt.max_buf;
-        for (int dist = 1; dist <= lim && !synced; dist++) {
-            for (int a = dist; a >= 0 && !synced; a--) {
-                int b = dist - a;
-                size_t p1 = i1 + (size_t)a, p2 = i2 + (size_t)b;
-                if (p1 >= n1 || p2 >= n2) continue;
+        size_t lim = (size_t)opt.max_buf;
+        size_t max_a = std::min(lim, n1 - i1 - 1);
+        size_t max_b = std::min(lim, n2 - i2 - 1);
+        size_t max_dist = max_a + max_b;
+        for (size_t dist = 1; dist <= max_dist && !synced; dist++) {
+            size_t a_hi = std::min(dist, max_a);
+            size_t a_lo = (dist > max_b) ? (dist - max_b) : 0;
+            for (size_t a = a_hi; ; a--) {
+                size_t b = dist - a;
+                size_t p1 = i1 + a, p2 = i2 + b;
                 bool ok = true;
                 for (int k = 0; k < resync_n; k++) {
                     if (p1 + (size_t)k >= n1 || p2 + (size_t)k >= n2) {
@@ -1324,7 +1402,8 @@ static int fc_main()
                     }
                     if (C1[p1 + (size_t)k] != C2[p2 + (size_t)k]) { ok = false; break; }
                 }
-                if (ok) { r1 = p1; r2 = p2; synced = true; }
+                if (ok) { r1 = p1; r2 = p2; synced = true; break; }
+                if (a == a_lo) break;
             }
         }
 
