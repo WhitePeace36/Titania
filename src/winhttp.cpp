@@ -16,13 +16,14 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nt_io.h"
+#include "util/guest_probe.h"
+#include "util/random.h"
 #include "util/rwlock.h"
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <atomic>
 #include <unordered_map>
 #include <unistd.h>
-#include <sys/random.h>
 #include <new>
 #include <arpa/inet.h>
 
@@ -2311,18 +2312,6 @@ static bool ws_read(wsock *w, void *p, size_t n)   /* exactly n bytes of the str
 /* one frame from us, built in one buffer (malloc'd, nullptr: no memory): always masked (a client must
  * mask) with a key from the kernel's CSPRNG as RFC 6455 asks (bug: random() xor a stack address), in
  * words; FIN as given */
-static bool wh_getrandom_full(void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    while (len) {
-        ssize_t n = getrandom(p, len, 0);
-        if (n < 0) { if (errno == EINTR) continue; return false; }
-        if (n == 0) return false;
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return true;
-}
 static char *ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
 {
     char *f = (n <= MAX_WS_FRAME_LEN && n <= SIZE_MAX - 14) ? (char *)malloc(n + 14) : nullptr;   /* (i386: a 4 GB length wrapped) */
@@ -2333,7 +2322,7 @@ static char *ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *f
     else if (n < 65536) { f[at++] = (char)(0x80 | 126); f[at++] = (char)(n >> 8); f[at++] = (char)n; }
     else { f[at++] = (char)(0x80 | 127); for (int i = 7; i >= 0; i--) f[at++] = (char)((uint64_t)n >> (8 * i)); }
     BYTE key[4];
-    if (!wh_getrandom_full(key, sizeof key)) { uint64_t t = tt_qpc_100ns(); memcpy(key, &t, 4); }   /* (no getrandom: never on a supported kernel) */
+    if (!tt_getrandom_full(key, sizeof key)) { uint64_t t = tt_qpc_100ns(); memcpy(key, &t, 4); }   /* (no getrandom: never on a supported kernel) */
     memcpy(f + at, key, 4); at += 4;
     BYTE *d = (BYTE *)f + at;
     if (n) memcpy(d, p, n);
@@ -2966,20 +2955,10 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
 
 static bool read_guest_wstr_u8(const WCHAR *w, std::string &out)
 {
-    if (!w) return false;
-    std::vector<WCHAR> tmp;
-    constexpr size_t MAX_CHARS = 32768; /* 64 KiB WCHAR cap */
-    for (size_t i = 0; i < MAX_CHARS; i++) {
-        if (!tt_mem_readable(w + i, sizeof(WCHAR))) return false;
-        WCHAR ch = 0;
-        memcpy(&ch, w + i, sizeof(WCHAR));
-        if (ch == 0) {
-            out = u8(tmp.data(), (int)tmp.size());
-            return true;
-        }
-        tmp.push_back(ch);
-    }
-    return false;
+    std::u16string ws;
+    if (!tt_read_guest_wstr(w, ws, 32768)) return false;
+    out = u8((const WCHAR *)ws.data(), (int)ws.size());
+    return true;
 }
 
 static bool fetch_pac_url(const std::string &u, std::string &body_out)

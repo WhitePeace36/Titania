@@ -10,12 +10,12 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
+#include "util/random.h"
 #include "util/str_conv.h"
 #include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
@@ -434,22 +434,15 @@ static std::string key_to_upper_ascii(const std::u16string &k)
 static bool generate_session_key(WCHAR out_key[CCH_RM_SESSION_KEY_ + 1], std::string &upper_ascii)
 {
     uint8_t bytes[RM_SESSION_KEY_LEN_];
-    ssize_t got = 0;
-    while (got < (ssize_t)sizeof(bytes)) {
-        ssize_t r = getrandom(bytes + got, sizeof(bytes) - (size_t)got, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            /* Fallback: clock + pid mix if getrandom unavailable */
-            struct timespec ts = {};
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t seed = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 21) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)out_key;
-            for (size_t i = (size_t)got; i < sizeof(bytes); i++) {
-                seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-                bytes[i] = (uint8_t)(seed >> 56);
-            }
-            break;
+    if (!tt_getrandom_full(bytes, sizeof(bytes))) {
+        /* Fallback: clock + pid mix if getrandom unavailable */
+        struct timespec ts = {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t seed = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 21) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)(uintptr_t)out_key;
+        for (size_t i = 0; i < sizeof(bytes); i++) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            bytes[i] = (uint8_t)(seed >> 56);
         }
-        got += r;
     }
     static const char hex[] = "0123456789ABCDEF";
     upper_ascii.clear();

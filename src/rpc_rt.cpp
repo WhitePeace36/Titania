@@ -19,6 +19,7 @@
  */
 #include "ndr.h"
 #include "util/rwlock.h"
+#include "util/random.h"
 #include "orpc.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -26,7 +27,6 @@
 #include <pthread.h>
 #include <signal.h>
 #include <string>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unordered_set>
@@ -46,14 +46,7 @@ using namespace ndr;
 namespace {
 bool fill_random(void *p, size_t n)
 {
-    uint8_t *b = (uint8_t *)p;
-    while (n) {
-        ssize_t r = getrandom(b, n, 0);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        b += r; n -= (size_t)r;
-    }
-    return true;
+    return tt_getrandom_full(p, n);
 }
 
 typedef HANDLE (WINAPI *ct_t)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);

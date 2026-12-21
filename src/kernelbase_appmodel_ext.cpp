@@ -501,8 +501,8 @@ static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err)
     BYTE hdr[8];
     if (!tt_probe_read(sid, sizeof hdr)) { if (err) *err = ERROR_NOACCESS; return false; }
     memcpy(hdr, sid, sizeof hdr);
-    if (hdr[0] != 1 || hdr[1] > 15) { if (err) *err = ERROR_INVALID_SID_KB2; return false; }
-    size_t len = 8u + 4u * (size_t)hdr[1];
+    size_t len = tt_sid_byte_len(hdr);
+    if (!len) { if (err) *err = ERROR_INVALID_SID_KB2; return false; }
     if (!tt_probe_read(sid, len)) { if (err) *err = ERROR_NOACCESS; return false; }
     out.resize(len);
     memcpy(out.data(), sid, len);
@@ -511,11 +511,8 @@ static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err)
 
 static bool is_sid_bytes_valid(const BYTE *b, size_t max_bytes, size_t *len_out = nullptr)
 {
-    if (max_bytes < 8) return false;
-    if (b[0] != 1 || b[1] > 15) return false;
-    size_t len = 8u + 4u * (size_t)b[1];
-    if (len > max_bytes) return false;
-    if (len_out) *len_out = len;
+    if (!tt_sid_valid(b, max_bytes)) return false;
+    if (len_out) *len_out = tt_sid_byte_len(b);
     return true;
 }
 

@@ -12,6 +12,7 @@
 #include "com.h"
 #include "netlist.h"
 #include "iphlpapi_shared.h"
+#include "util/poll_eintr.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -772,16 +773,10 @@ bool nl_send_recv(int fd, const void *req, size_t req_len, uint32_t seq,
     uint64_t deadline = mono_ms() + 250;
 
     for (;;) {
-        int pr;
-        for (;;) {
-            uint64_t now = mono_ms();
-            if (now >= deadline) { free(buf); return false; }
-            int rem = (int)(deadline - now);
-            pollfd pfd = { fd, POLLIN, 0 };
-            pr = poll(&pfd, 1, rem);
-            if (pr < 0 && errno == EINTR) continue;
-            break;
-        }
+        uint64_t now = mono_ms();
+        if (now >= deadline) { free(buf); return false; }
+        uint64_t left = deadline - now;
+        int pr = tt_poll_fd_eintr(fd, POLLIN, left > (uint64_t)INT_MAX ? INT_MAX : (int)left);
         if (pr <= 0) break;
 
         ssize_t peek;

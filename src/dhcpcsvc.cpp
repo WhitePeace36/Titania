@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "iphlpapi_shared.h"
+#include "util/random.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -15,7 +16,6 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <string.h>
-#include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
@@ -497,20 +497,11 @@ std::string host_name_str()
 
 bool fill_random_bytes(BYTE *dst, size_t n)
 {
-    size_t off = 0;
-    while (off < n) {
-        ssize_t r = getrandom(dst + off, n - off, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        off += (size_t)r;
-    }
-    if (off == n) return true;
+    if (tt_getrandom_full(dst, n)) return true;
     int fd;
     do { fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
+    size_t off = 0;
     while (off < n) {
         ssize_t r;
         do { r = read(fd, dst + off, n - off); } while (r < 0 && errno == EINTR);

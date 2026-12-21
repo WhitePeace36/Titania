@@ -27,6 +27,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/random.h"
 #include "nls.h"
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -259,15 +260,7 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
 }
 bool rand_bytes(void *buf, size_t len)
 {
-    unsigned char *p = (unsigned char *)buf;
-    while (len > 0) {
-        ssize_t n = getrandom(p, len, 0);
-        if (n < 0) { if (errno == EINTR) continue; return false; }
-        if (n == 0) return false;
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return true;
+    return tt_getrandom_full(buf, len);
 }
 bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
 {

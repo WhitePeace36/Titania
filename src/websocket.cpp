@@ -8,9 +8,9 @@
  * UTF-8 verification, automatic PING->PONG replies, CLOSE handshake, abort & delete).
  */
 #include "titania.h"
+#include "util/random.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
-#include <sys/random.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -142,14 +142,7 @@ void fill_random(BYTE *dst, size_t n)
 {
     if (!n) return;
     if (RAND_bytes(dst, (int)n) == 1) return;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = getrandom(dst + got, n - got, 0);
-        if (r < 0) { if (errno == EINTR) continue; break; }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    if (got == n) return;
+    if (tt_getrandom_full(dst, n)) return;
     uint64_t seed = tt_qpc_100ns() ^ (uint64_t)(uintptr_t)dst;
     for (size_t i = 0; i < n; i++) {
         seed = seed * 6364136223846793005ull + 1442695040888963407ull;

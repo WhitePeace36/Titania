@@ -41,11 +41,11 @@
 #include "mmcss.h"
 #include "com_server.h"
 #include "util/guid.h"
+#include "util/random.h"
 #include <initializer_list>
 #include <errno.h>
 #include <limits.h>
 #include <linux/futex.h>
-#include <sys/random.h>
 #include <sys/syscall.h>
 #include <math.h>
 #include <new>
@@ -969,19 +969,8 @@ Session *session_get(Device *d, const GUID *g)
     Session *s = new Session();
     s->dev = d; s->guid = guid;
     /* a session starts in a grouping of its own (Windows: a random GUID, never GUID_NULL) */
-    {
-        uint8_t *rp = (uint8_t *)&s->grouping;
-        size_t rem = sizeof s->grouping;
-        bool ok = true;
-        while (rem) {
-            ssize_t gn = getrandom(rp, rem, 0);
-            if (gn < 0) { if (errno == EINTR) continue; ok = false; break; }
-            if (gn == 0) { ok = false; break; }
-            rp += (size_t)gn;
-            rem -= (size_t)gn;
-        }
-        if (!ok) s->grouping.d1 = (DWORD)getpid() ^ (DWORD)(uintptr_t)s;
-    }
+    if (!tt_getrandom_full(&s->grouping, sizeof s->grouping))
+        s->grouping.d1 = (DWORD)getpid() ^ (DWORD)(uintptr_t)s;
     s->grouping.d3 = (WORD)((s->grouping.d3 & 0x0FFF) | 0x4000);   /* version 4 */
     sessions.push_back(s);
     return s;

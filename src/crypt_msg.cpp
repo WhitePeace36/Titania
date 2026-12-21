@@ -5,6 +5,7 @@
 #include "crypt_int.h"
 #include "util/guid.h"
 #include "util/base64.h"
+#include "util/random.h"
 #include "msi.h"
 #include <algorithm>
 #include <errno.h>
@@ -485,13 +486,7 @@ bool write_full_fd(int fd, const unsigned char *buf, size_t n)
 }
 bool fill_random(unsigned char *buf, size_t n)
 {
-    size_t off = 0;
-    while (off < n) {
-        ssize_t r = getrandom(buf + off, n - off, 0);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        off += (size_t)r;
-    }
-    return true;
+    return tt_getrandom_full(buf, n);
 }
 bool dpapi_key(unsigned char key[32], bool reload = false)
 {

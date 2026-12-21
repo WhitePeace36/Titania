@@ -16,6 +16,7 @@
 #include "titania.h"
 #include "console_session.h"
 #include "nt_io.h"
+#include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -329,19 +330,7 @@ bool query_cursor(int fd, int *x, int *y)
     if (wr == 4) {
         std::string got;
         for (int tries = 0; tries < 20; tries++) {
-            struct pollfd pf = { 0, POLLIN, 0 };
-            struct timespec ts = {};
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 10;
-            int pr;
-            for (;;) {
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                int rem = (int)(end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
-                if (rem < 0) rem = 0;
-                pr = poll(&pf, 1, rem);
-                if (pr < 0 && errno == EINTR) continue;
-                break;
-            }
+            int pr = tt_poll_fd_eintr(0, POLLIN, 10);
             if (pr <= 0) { if (got.find('R') != std::string::npos) break; continue; }
             char buf[64];
             ssize_t n;

@@ -26,8 +26,8 @@
 #include "mf_ext.h"
 #include "istream.h"
 #include "com_server.h"
+#include "util/random.h"
 #include <pthread.h>
-#include <sys/random.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <new>
@@ -858,14 +858,7 @@ static WINAPI HRESULT tt_MFAppendCollection(IMFCollection_ *dst, IMFCollection_ 
 namespace {
 bool fill_random(void *buf, size_t n)
 {
-    uint8_t *p = (uint8_t *)buf;
-    while (n) {
-        ssize_t r = getrandom(p, n, 0);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        p += r; n -= (size_t)r;
-    }
-    return true;
+    return tt_getrandom_full(buf, n);
 }
 }   /* namespace */
 

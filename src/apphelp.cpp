@@ -1349,26 +1349,16 @@ const WCHAR *sdb_tag_to_wstr(TAG tag)
 
 DWORD detect_file_image_type_from_bytes(const std::vector<BYTE> &buf)
 {
-    /* Returns IMAGE_FILE_MACHINE_* or Windows SDB module type: 0 = unknown, 1 = DOS, 2 = NE/Win16, 3 = PE32/PE64 */
-    if (buf.size() < 64) return 0;
-    WORD mz = 0;
-    memcpy(&mz, buf.data(), 2);
-    if (mz != 0x5A4Du) return 0;
-    DWORD lfanew = 0;
-    memcpy(&lfanew, buf.data() + 60, 4);
-    size_t pe_end = 0;
-    if (!tt::checked_add((size_t)lfanew, (size_t)24, &pe_end) || pe_end > buf.size())
+    /* Returns Windows SDB module type: 0 = unknown, 1 = DOS, 2 = NE/Win16, 3 = PE32, 4 = PE64 */
+    if (buf.size() < 64 || tt_pe_rd16(buf.data()) != 0x5A4Du) return 0;
+    uint16_t machine = 0;
+    if (tt_pe_parse_coff(buf.data(), buf.size(), nullptr, &machine))
+        return (machine == 0x8664u) ? 4u : 3u;
+    DWORD lfanew = tt_pe_rd32(buf.data() + 60);
+    size_t ne_end = 0;
+    if (!tt::checked_add((size_t)lfanew, (size_t)24, &ne_end) || ne_end > buf.size())
         return 1; /* DOS stub only */
-    DWORD sig = 0;
-    memcpy(&sig, buf.data() + lfanew, 4);
-    if (sig == 0x00004550u /* PE\0\0 */) {
-        WORD machine = 0;
-        memcpy(&machine, buf.data() + lfanew + 4, 2);
-        if (machine == 0x8664u) return 4; /* PE64 */
-        return 3; /* PE32 */
-    }
-    WORD sig16 = (WORD)(sig & 0xFFFFu);
-    if (sig16 == 0x454Eu /* NE */) return 2;
+    if (tt_pe_rd16(buf.data() + lfanew) == 0x454Eu /* NE */) return 2;
     return 1;
 }
 

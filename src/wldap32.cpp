@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/poll_eintr.h"
 #include "util/str_conv.h"
 
 #include <arpa/inet.h>
@@ -1051,15 +1052,10 @@ static bool parse_host_port(const std::string &token, ULONG default_port, std::s
 
 static int poll_deadline(int fd, short events, int64_t deadline)
 {
-    for (;;) {
-        int64_t rem = deadline - now_ms();
-        if (rem <= 0) return 0;
-        if (rem > 300000) rem = 300000;
-        struct pollfd pfd = { fd, events, 0 };
-        int pr = poll(&pfd, 1, (int)rem);
-        if (pr < 0 && errno == EINTR) continue;
-        return pr;
-    }
+    int64_t rem = deadline - now_ms();
+    if (rem <= 0) return 0;
+    if (rem > 300000) rem = 300000;
+    return tt_poll_fd_eintr(fd, events, (int)rem);
 }
 
 struct LdapTlsVerifyCtx {

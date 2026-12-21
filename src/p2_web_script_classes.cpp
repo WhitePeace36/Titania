@@ -6145,7 +6145,8 @@ class RegExpObj final : public IRegExp2_ {
     ~RegExpObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT run_matches(const std::u16string &src_u16, std::vector<MatchRecord> *out_matches,
-                        std::vector<std::pair<size_t, size_t>> *out_byte_spans, std::string *out_src_utf8)
+                        std::vector<std::pair<size_t, size_t>> *out_byte_spans, std::string *out_src_utf8,
+                        bool stop_after_first = false)
     {
         std::u16string pat_u16;
         bool ic = false, gl = false, ml = false;
@@ -6156,7 +6157,6 @@ class RegExpObj final : public IRegExp2_ {
         if (pat_u16.size() > 4096 || src_u16.size() > (1u << 20)) return E_INVALIDARG;
 
         std::string src = tt_u16_to_utf8(src_u16);
-        if (out_src_utf8) *out_src_utf8 = src;
         std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat_u16));
 
         regex_t re;
@@ -6168,27 +6168,33 @@ class RegExpObj final : public IRegExp2_ {
         std::vector<regmatch_t> pmatch(nsub + 1);
 
         size_t off = 0;
-        int eflags = 0;
+        size_t u16_byte = 0, u16_pos = 0;
         size_t iter = 0;
         const size_t kMaxMatches = 65536;
         while (off <= src.size() && iter < kMaxMatches) {
-            int rc = regexec(&re, src.c_str() + off, pmatch.size(), pmatch.data(), eflags);
+            pmatch[0].rm_so = (regoff_t)off;
+            pmatch[0].rm_eo = (regoff_t)src.size();
+            int eflags = REG_STARTEND | ((off > 0 && !(ml && src[off - 1] == '\n')) ? REG_NOTBOL : 0);
+            int rc = regexec(&re, src.c_str(), pmatch.size(), pmatch.data(), eflags);
             if (rc != 0) break;
             if (pmatch[0].rm_so < 0 || pmatch[0].rm_eo < pmatch[0].rm_so) break;
-            size_t m_start = off + (size_t)pmatch[0].rm_so;
-            size_t m_end   = off + (size_t)pmatch[0].rm_eo;
+            size_t m_start = (size_t)pmatch[0].rm_so;
+            size_t m_end   = (size_t)pmatch[0].rm_eo;
+
+            u16_pos += utf8_to_u16_len(src.data() + u16_byte, m_start - u16_byte);
+            u16_byte = m_start;
 
             MatchRecord rec;
-            rec.value = tt_utf8_to_u16(src.substr(m_start, m_end - m_start));
-            rec.first_index = (LONG)utf8_to_u16_len(src.data(), m_start);
+            rec.value = tt_utf8_to_u16(src.data() + m_start, m_end - m_start);
+            rec.first_index = (LONG)u16_pos;
             rec.length = (LONG)rec.value.size();
             for (size_t g = 1; g <= nsub; g++) {
                 SubMatchItem sm;
                 if (pmatch[g].rm_so >= 0 && pmatch[g].rm_eo >= pmatch[g].rm_so) {
                     sm.matched = true;
-                    size_t gs = off + (size_t)pmatch[g].rm_so;
-                    size_t ge = off + (size_t)pmatch[g].rm_eo;
-                    sm.value = tt_utf8_to_u16(src.substr(gs, ge - gs));
+                    size_t gs = (size_t)pmatch[g].rm_so;
+                    size_t ge = (size_t)pmatch[g].rm_eo;
+                    sm.value = tt_utf8_to_u16(src.data() + gs, ge - gs);
                 }
                 rec.submatches.push_back(std::move(sm));
             }
@@ -6196,18 +6202,18 @@ class RegExpObj final : public IRegExp2_ {
             if (out_byte_spans) out_byte_spans->push_back({ m_start, m_end });
             iter++;
 
-            if (!gl) break;
-            if (m_end > off) {
+            if (!gl || stop_after_first) break;
+            if (m_end > m_start) {
                 off = m_end;
             } else {
-                if (off >= src.size()) break;
-                unsigned char b = (unsigned char)src[off];
+                if (m_end >= src.size()) break;
+                unsigned char b = (unsigned char)src[m_end];
                 size_t step = (b < 0x80) ? 1 : ((b & 0xE0) == 0xC0 ? 2 : ((b & 0xF0) == 0xE0 ? 3 : 4));
-                off = (off + step <= src.size()) ? (off + step) : src.size();
+                off = (m_end + step <= src.size()) ? (m_end + step) : src.size();
             }
-            eflags = REG_NOTBOL;
         }
         regfree(&re);
+        if (out_src_utf8) *out_src_utf8 = std::move(src);
         return S_OK;
     }
 
@@ -6414,7 +6420,7 @@ public:
         std::u16string src;
         if (!safe_read_wstr(sourceString, &src, true)) return E_INVALIDARG;
         std::vector<MatchRecord> matches;
-        HRESULT hr = run_matches(src, &matches, nullptr, nullptr);
+        HRESULT hr = run_matches(src, &matches, nullptr, nullptr, true);
         if (hr < 0) return hr;
         *pMatch = matches.empty() ? VARIANT_FALSE : VARIANT_TRUE;
         return S_OK;
@@ -11698,18 +11704,6 @@ struct JsReMatchInfo {
     std::vector<std::pair<bool, std::u16string>> groups;
 };
 
-static size_t script_utf8_off_to_u16(const std::string &u8, size_t boff)
-{
-    if (boff > u8.size()) boff = u8.size();
-    return tt_utf8_to_u16(u8.substr(0, boff)).size();
-}
-
-static size_t script_u16_off_to_utf8(const std::u16string &s, size_t uoff)
-{
-    if (uoff > s.size()) uoff = s.size();
-    return tt_u16_to_utf8(s.substr(0, uoff)).size();
-}
-
 static void script_update_regexp_statics(const std::shared_ptr<ScriptRuntimeState> &st,
                                          const std::u16string &input, const JsReMatchInfo &m)
 {
@@ -11953,69 +11947,192 @@ static double script_date_parse(const std::u16string &raw)
     return script_local_to_utc(ms);
 }
 
-static HRESULT script_js_re_exec_single(const std::u16string &pat, bool ic, bool ml,
-                                        const std::u16string &input, size_t start_u16, JsReMatchInfo &out)
-{
-    out = JsReMatchInfo{};
-    if (start_u16 > input.size()) return S_OK;
-    std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat));
-    regex_t re;
-    if (regcomp(&re, ere.c_str(), REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0)) != 0)
-        return (HRESULT)0x800A1399u;
-    size_t nsub = re.re_nsub > 32 ? 32 : re.re_nsub;
-    std::vector<regmatch_t> pm(nsub + 1);
-    std::string u8 = tt_u16_to_utf8(input);
-    size_t boff = script_u16_off_to_utf8(input, start_u16);
-    int eflags = (boff > 0 && !(ml && u8[boff - 1] == '\n')) ? REG_NOTBOL : 0;
-    if (regexec(&re, u8.c_str() + boff, nsub + 1, pm.data(), eflags) == 0 && pm[0].rm_so >= 0) {
-        out.matched = true;
-        out.start_u16 = script_utf8_off_to_u16(u8, boff + (size_t)pm[0].rm_so);
-        out.end_u16 = script_utf8_off_to_u16(u8, boff + (size_t)pm[0].rm_eo);
-        out.groups.reserve(nsub + 1);
-        for (size_t k = 0; k <= nsub; k++) {
-            if (pm[k].rm_so >= 0 && pm[k].rm_eo >= pm[k].rm_so) {
-                out.groups.push_back({ true, tt_utf8_to_u16(u8.substr(boff + (size_t)pm[k].rm_so, (size_t)(pm[k].rm_eo - pm[k].rm_so))) });
-            } else {
-                out.groups.push_back({ false, u"" });
+struct JsReCursor {
+    const std::u16string &u16;
+    std::string u8;
+    size_t cur_u16 = 0;
+    size_t cur_b = 0;
+
+    explicit JsReCursor(const std::u16string &s) : u16(s), u8(tt_u16_to_utf8(s)) {}
+
+    size_t u16_to_byte(size_t target_u16)
+    {
+        if (target_u16 > u16.size()) target_u16 = u16.size();
+        if (target_u16 < cur_u16) { cur_u16 = 0; cur_b = 0; }
+        while (cur_u16 < target_u16) {
+            char16_t c = u16[cur_u16];
+            if (c < 0x80u) { cur_u16 += 1; cur_b += 1; }
+            else if (c < 0x800u) { cur_u16 += 1; cur_b += 2; }
+            else if (c >= 0xD800u && c <= 0xDBFFu && cur_u16 + 1 < u16.size() &&
+                     u16[cur_u16 + 1] >= 0xDC00u && u16[cur_u16 + 1] <= 0xDFFFu) {
+                if (cur_u16 + 2 <= target_u16) { cur_u16 += 2; cur_b += 4; }
+                else { return cur_b + 4 <= u8.size() ? cur_b + 4 : u8.size(); }
+            } else { cur_u16 += 1; cur_b += 3; }
+        }
+        if (cur_b > u8.size()) cur_b = u8.size();
+        return cur_b;
+    }
+
+    size_t byte_to_u16(size_t target_b)
+    {
+        if (target_b > u8.size()) target_b = u8.size();
+        if (target_b < cur_b) { cur_u16 = 0; cur_b = 0; }
+        while (cur_b < target_b) {
+            unsigned char b = (unsigned char)u8[cur_b];
+            if (b < 0x80u) { cur_b += 1; cur_u16 += 1; }
+            else if ((b & 0xE0u) == 0xC0u) { cur_b += 2; cur_u16 += 1; }
+            else if ((b & 0xF0u) == 0xE0u) { cur_b += 3; cur_u16 += 1; }
+            else if ((b & 0xF8u) == 0xF0u) { cur_b += 4; cur_u16 += 2; }
+            else { cur_b += 1; cur_u16 += 1; }
+        }
+        if (cur_b > u8.size()) cur_b = u8.size();
+        if (cur_u16 > u16.size()) cur_u16 = u16.size();
+        return cur_u16;
+    }
+};
+
+struct JsCompiledRe {
+    struct BranchHit {
+        bool valid = false;
+        bool matched = false;
+        size_t searched_from = 0;
+        size_t so = 0;
+        size_t eo = 0;
+    };
+
+    std::vector<regex_t> re_;
+    std::vector<BranchHit> cache_;
+    std::vector<regmatch_t> pm_;
+    size_t nsub_ = 0;
+    bool ml_ = false;
+
+    JsCompiledRe() = default;
+    JsCompiledRe(const JsCompiledRe &) = delete;
+    JsCompiledRe &operator=(const JsCompiledRe &) = delete;
+    ~JsCompiledRe()
+    {
+        for (auto &r : re_) regfree(&r);
+    }
+
+    HRESULT compile(const std::u16string &pat, bool ic, bool ml)
+    {
+        for (auto &r : re_) regfree(&r);
+        re_.clear();
+        cache_.clear();
+        ml_ = ml;
+
+        /* Split top-level '|' branches when no capturing groups exist (JS ordered alternation beats POSIX leftmost-longest) */
+        std::vector<std::u16string> alts;
+        if (pat.find('(') == std::u16string::npos) {
+            int par = 0; bool in_cls = false; size_t seg = 0;
+            for (size_t k = 0; k < pat.size(); k++) {
+                char16_t c = pat[k];
+                if (c == '\\' && k + 1 < pat.size()) { k++; continue; }
+                if (in_cls) { if (c == ']') in_cls = false; continue; }
+                if (c == '[') { in_cls = true; continue; }
+                if (c == '(') par++;
+                else if (c == ')' && par > 0) par--;
+                else if (c == '|' && par == 0) { alts.push_back(pat.substr(seg, k - seg)); seg = k + 1; }
+            }
+            if (!alts.empty()) alts.push_back(pat.substr(seg));
+        }
+        int cflags = REG_EXTENDED | (ic ? REG_ICASE : 0) | (ml ? REG_NEWLINE : 0);
+        if (alts.size() <= 1) {
+            std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(pat));
+            regex_t r;
+            if (regcomp(&r, ere.c_str(), cflags) != 0) return (HRESULT)0x800A1399u;
+            re_.push_back(r);
+            nsub_ = r.re_nsub > 32 ? 32 : r.re_nsub;
+        } else {
+            re_.reserve(alts.size());
+            for (const auto &br : alts) {
+                std::string ere = js_regex_to_posix_ere(tt_u16_to_utf8(br));
+                regex_t r;
+                if (regcomp(&r, ere.c_str(), cflags) != 0) {
+                    for (auto &prev : re_) regfree(&prev);
+                    re_.clear();
+                    return (HRESULT)0x800A1399u;
+                }
+                re_.push_back(r);
+            }
+            nsub_ = 0;
+        }
+        pm_.resize(nsub_ + 1);
+        cache_.resize(re_.size());
+        return S_OK;
+    }
+
+    HRESULT exec_at(JsReCursor &cur, size_t start_u16, JsReMatchInfo &out)
+    {
+        out = JsReMatchInfo{};
+        if (re_.empty() || start_u16 > cur.u16.size()) return S_OK;
+        size_t boff = cur.u16_to_byte(start_u16);
+        int eflags = REG_STARTEND | ((boff > 0 && !(ml_ && cur.u8[boff - 1] == '\n')) ? REG_NOTBOL : 0);
+
+        if (re_.size() == 1) {
+            pm_[0].rm_so = (regoff_t)boff;
+            pm_[0].rm_eo = (regoff_t)cur.u8.size();
+            if (regexec(&re_[0], cur.u8.c_str(), nsub_ + 1, pm_.data(), eflags) == 0 && pm_[0].rm_so >= 0) {
+                size_t ms = (size_t)pm_[0].rm_so, me = (size_t)pm_[0].rm_eo;
+                out.matched = true;
+                out.start_u16 = cur.byte_to_u16(ms);
+                out.end_u16 = out.start_u16 + utf8_to_u16_len(cur.u8.data() + ms, me - ms);
+                out.groups.reserve(nsub_ + 1);
+                for (size_t k = 0; k <= nsub_; k++) {
+                    if (pm_[k].rm_so >= 0 && pm_[k].rm_eo >= pm_[k].rm_so) {
+                        size_t gs = (size_t)pm_[k].rm_so, ge = (size_t)pm_[k].rm_eo;
+                        out.groups.push_back({ true, tt_utf8_to_u16(cur.u8.data() + gs, ge - gs) });
+                    } else {
+                        out.groups.push_back({ false, u"" });
+                    }
+                }
+            }
+            return S_OK;
+        }
+
+        bool best_m = false;
+        size_t best_so = 0, best_eo = 0;
+        for (size_t i = 0; i < re_.size(); i++) {
+            BranchHit &h = cache_[i];
+            if (!h.valid || h.searched_from > boff || (h.matched && h.so < boff)) {
+                pm_[0].rm_so = (regoff_t)boff;
+                pm_[0].rm_eo = (regoff_t)cur.u8.size();
+                h.valid = true;
+                h.searched_from = boff;
+                if (regexec(&re_[i], cur.u8.c_str(), 1, pm_.data(), eflags) == 0 && pm_[0].rm_so >= 0) {
+                    h.matched = true;
+                    h.so = (size_t)pm_[0].rm_so;
+                    h.eo = (size_t)pm_[0].rm_eo;
+                } else {
+                    h.matched = false;
+                    h.so = h.eo = 0;
+                }
+            }
+            if (h.matched && (!best_m || h.so < best_so)) {
+                best_m = true;
+                best_so = h.so;
+                best_eo = h.eo;
+                if (best_so == boff) break;
             }
         }
+        if (best_m) {
+            out.matched = true;
+            out.start_u16 = cur.byte_to_u16(best_so);
+            out.end_u16 = out.start_u16 + utf8_to_u16_len(cur.u8.data() + best_so, best_eo - best_so);
+            out.groups.push_back({ true, tt_utf8_to_u16(cur.u8.data() + best_so, best_eo - best_so) });
+        }
+        return S_OK;
     }
-    regfree(&re);
-    return S_OK;
-}
+};
 
 static HRESULT script_js_re_exec_at(const std::u16string &pat, bool ic, bool ml,
                                     const std::u16string &input, size_t start_u16, JsReMatchInfo &out)
 {
-    /* Split top-level '|' branches so JS ordered-alternation (first branch wins at equal start) beats POSIX leftmost-longest */
-    std::vector<std::u16string> alts;
-    {
-        int par = 0; bool in_cls = false; size_t seg = 0;
-        for (size_t k = 0; k < pat.size(); k++) {
-            char16_t c = pat[k];
-            if (c == '\\' && k + 1 < pat.size()) { k++; continue; }
-            if (in_cls) { if (c == ']') in_cls = false; continue; }
-            if (c == '[') { in_cls = true; continue; }
-            if (c == '(') par++;
-            else if (c == ')' && par > 0) par--;
-            else if (c == '|' && par == 0) { alts.push_back(pat.substr(seg, k - seg)); seg = k + 1; }
-        }
-        if (!alts.empty()) alts.push_back(pat.substr(seg));
-    }
-    /* Only split when branches have no capturing groups (preserves group numbering cleanly when captures exist) */
-    bool has_cap = (pat.find('(') != std::u16string::npos);
-    if (alts.size() <= 1 || has_cap) return script_js_re_exec_single(pat, ic, ml, input, start_u16, out);
-    out = JsReMatchInfo{};
-    for (const auto &br : alts) {
-        JsReMatchInfo cand;
-        HRESULT hr = script_js_re_exec_single(br, ic, ml, input, start_u16, cand);
-        if (FAILED(hr)) return hr;
-        if (cand.matched && (!out.matched || cand.start_u16 < out.start_u16)) {
-            out = std::move(cand);
-            if (out.start_u16 == start_u16) break;
-        }
-    }
-    return S_OK;
+    JsCompiledRe re;
+    HRESULT hr = re.compile(pat, ic, ml);
+    if (FAILED(hr)) return hr;
+    JsReCursor cur(input);
+    return re.exec_at(cur, start_u16, out);
 }
 
 static bool script_uri_encode(const std::u16string &in, bool is_comp, std::u16string *res_out)
@@ -13243,11 +13360,15 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         }
                         auto *a = script_make_js_obj(st, u"Array");
                         if (!a) { rsd->Release(); return E_OUTOFMEMORY; }
+                        JsCompiledRe cre;
+                        HRESULT chr = cre.compile(rpat, ric, rml);
+                        if (FAILED(chr)) { a->Release(); rsd->Release(); return chr; }
+                        JsReCursor cur(s);
                         size_t pos = 0, cnt = 0;
                         JsReMatchInfo last_m;
                         while (pos <= s.size() && cnt < 65536) {
                             JsReMatchInfo mi;
-                            HRESULT rhr = script_js_re_exec_at(rpat, ric, rml, s, pos, mi);
+                            HRESULT rhr = cre.exec_at(cur, pos, mi);
                             if (FAILED(rhr)) { a->Release(); rsd->Release(); return rhr; }
                             if (!mi.matched) break;
                             last_m = mi;
@@ -13380,24 +13501,28 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         size_t pos = 0, search_pos = 0;
                         bool any_match = false;
                         JsReMatchInfo last_m;
-                        while (n < lim && search_pos <= s.size()) {
-                            JsReMatchInfo mi;
-                            if (FAILED(script_js_re_exec_at(rpat, ric, rml, s, search_pos, mi)) || !mi.matched) break;
-                            any_match = true;
-                            last_m = mi;
-                            if (mi.end_u16 == mi.start_u16 && mi.start_u16 == pos) {
-                                if (search_pos == s.size()) break;
-                                search_pos++;
-                                continue;
+                        JsCompiledRe cre;
+                        if (SUCCEEDED(cre.compile(rpat, ric, rml))) {
+                            JsReCursor cur(s);
+                            while (n < lim && search_pos <= s.size()) {
+                                JsReMatchInfo mi;
+                                if (FAILED(cre.exec_at(cur, search_pos, mi)) || !mi.matched) break;
+                                any_match = true;
+                                last_m = mi;
+                                if (mi.end_u16 == mi.start_u16 && mi.start_u16 == pos) {
+                                    if (search_pos == s.size()) break;
+                                    search_pos++;
+                                    continue;
+                                }
+                                if (mi.start_u16 > pos) {
+                                    char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
+                                    VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
+                                    sv.bstrVal = alloc_bstr(s.substr(pos, mi.start_u16 - pos));
+                                    arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
+                                }
+                                pos = mi.end_u16;
+                                search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
                             }
-                            if (mi.start_u16 > pos) {
-                                char dk[32]; snprintf(dk, sizeof dk, "%zu", n++);
-                                VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR;
-                                sv.bstrVal = alloc_bstr(s.substr(pos, mi.start_u16 - pos));
-                                arr->set_member(tt_ascii_to_u16(dk), sv, false); tt_VariantClear(&sv);
-                            }
-                            pos = mi.end_u16;
-                            search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
                         }
                         VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4;
                         lv.lVal = last_m.matched ? (LONG)(last_m.end_u16 == last_m.start_u16 ? last_m.end_u16 + 1 : last_m.end_u16) : 0;
@@ -13519,17 +13644,21 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                         std::u16string res_s;
                         size_t pos = 0, search_pos = 0, iters = 0;
                         JsReMatchInfo last_m;
-                        while (search_pos <= s.size() && iters++ < 65536) {
-                            JsReMatchInfo mi;
-                            if (FAILED(script_js_re_exec_at(rpat, ric, rml, s, search_pos, mi)) || !mi.matched) break;
-                            last_m = mi;
-                            res_s += s.substr(pos, mi.start_u16 - pos);
-                            res_s += eval_rep(mi);
-                            pos = mi.end_u16;
-                            if (!rg) break;
-                            search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
+                        JsCompiledRe cre;
+                        if (SUCCEEDED(cre.compile(rpat, ric, rml))) {
+                            JsReCursor cur(s);
+                            while (search_pos <= s.size() && iters++ < 65536) {
+                                JsReMatchInfo mi;
+                                if (FAILED(cre.exec_at(cur, search_pos, mi)) || !mi.matched) break;
+                                last_m = mi;
+                                res_s.append(s, pos, mi.start_u16 - pos);
+                                res_s += eval_rep(mi);
+                                pos = mi.end_u16;
+                                if (!rg) break;
+                                search_pos = (mi.end_u16 > mi.start_u16) ? mi.end_u16 : (mi.end_u16 + 1);
+                            }
                         }
-                        if (pos <= s.size()) res_s += s.substr(pos);
+                        if (pos <= s.size()) res_s.append(s, pos, s.size() - pos);
                         if (last_m.matched) script_update_regexp_statics(st, s, last_m);
                         VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4;
                         zv.lVal = last_m.matched ? (LONG)(last_m.end_u16 == last_m.start_u16 ? last_m.end_u16 + 1 : last_m.end_u16) : 0;

@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/endian.h"
+#include "util/pe_view.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 #include <algorithm>
@@ -704,50 +705,19 @@ static bool rva_to_file_offset(const std::vector<IMAGE_SECTION_HEADER_> &section
 
 /* ---- Streaming PE Checksum ---- */
 
-static uint32_t fold_pe_words(const uint8_t *buf, size_t n, uint64_t file_off, uint32_t cks_off,
-                              uint32_t sum, bool &have_odd, uint8_t &odd_byte)
-{
-    for (size_t i = 0; i < n; i++) {
-        uint64_t pos = file_off + i;
-        uint8_t b = (pos >= cks_off && pos < (uint64_t)cks_off + 4u) ? 0u : buf[i];
-        if (!have_odd) {
-            odd_byte = b;
-            have_odd = true;
-        } else {
-            uint32_t w = (uint32_t)odd_byte | ((uint32_t)b << 8);
-            sum += w;
-            sum = (sum & 0xFFFFu) + (sum >> 16);
-            have_odd = false;
-        }
-    }
-    return sum;
-}
-
-static uint32_t finalize_pe_checksum(uint32_t sum, bool have_odd, uint8_t odd_byte, uint64_t file_size)
-{
-    if (have_odd) {
-        sum += odd_byte;
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    sum = (sum & 0xFFFFu) + (sum >> 16);
-    return (sum & 0xFFFFu) + (uint32_t)file_size;
-}
-
 static bool update_pe_checksum_fd(int fd, uint64_t file_size, uint32_t cks_off)
 {
     if (file_size > UINT32_MAX || (uint64_t)cks_off + 4u > file_size) return false;
     std::vector<uint8_t> buf(STREAM_CHUNK_BYTES);
     uint32_t sum = 0;
-    bool have_odd = false;
-    uint8_t odd_byte = 0;
     uint64_t pos = 0;
     while (pos < file_size) {
         size_t chunk = (size_t)std::min<uint64_t>(file_size - pos, buf.size());
         if (!pread_exact(fd, pos, buf.data(), chunk)) return false;
-        sum = fold_pe_words(buf.data(), chunk, pos, cks_off, sum, have_odd, odd_byte);
+        sum = tt_pe_checksum_update_skip(sum, (size_t)pos, buf.data(), chunk, cks_off, 4u);
         pos += chunk;
     }
-    uint32_t cks = finalize_pe_checksum(sum, have_odd, odd_byte, file_size);
+    uint32_t cks = tt_pe_checksum_finalize(sum, (size_t)file_size);
     uint8_t raw[4];
     wr32(raw, cks);
     return pwrite_exact(fd, cks_off, raw, 4);
@@ -755,11 +725,8 @@ static bool update_pe_checksum_fd(int fd, uint64_t file_size, uint32_t cks_off)
 
 static uint32_t compute_pe_checksum_mem(const uint8_t *base, uint64_t file_size, uint32_t cks_off)
 {
-    uint32_t sum = 0;
-    bool have_odd = false;
-    uint8_t odd_byte = 0;
-    sum = fold_pe_words(base, (size_t)file_size, 0, cks_off, sum, have_odd, odd_byte);
-    return finalize_pe_checksum(sum, have_odd, odd_byte, file_size);
+    uint32_t sum = tt_pe_checksum_update_skip(0u, 0u, base, (size_t)file_size, cks_off, 4u);
+    return tt_pe_checksum_finalize(sum, (size_t)file_size);
 }
 
 /* ---- Certificate Table Walking ---- */

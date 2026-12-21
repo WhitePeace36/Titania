@@ -21,6 +21,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include "com.h"
 #include <algorithm>
@@ -2210,11 +2211,8 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
         struct pollfd pfd{};
         pfd.fd = lsock;
         pfd.events = POLLIN;
-        int pr = poll(&pfd, 1, slice);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
+        int pr = tt_poll_eintr(&pfd, 1, slice);
+        if (pr < 0) break;
         if (pr == 0) continue;
         if (!(pfd.revents & POLLIN)) break;
 
@@ -2236,12 +2234,8 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
                 __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
             int64_t rrem = rdead - dp_now_ms();
             if (rrem <= 0) break;
-            struct pollfd rpfd{};
-            rpfd.fd = csock;
-            rpfd.events = POLLIN;
-            int rpr = poll(&rpfd, 1, rrem > INT_MAX ? INT_MAX : (int)rrem);
-            if (rpr < 0) { if (errno == EINTR) continue; break; }
-            if (rpr == 0) break;
+            int rpr = tt_poll_fd_eintr(csock, POLLIN, rrem > INT_MAX ? INT_MAX : (int)rrem);
+            if (rpr <= 0) break;
             ssize_t n = recv(csock, buf + got, sizeof(buf) - got, 0);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -2650,14 +2644,8 @@ static bool dp4_send_all(int fd, const void *buf, size_t len, int timeout_ms)
     while (sent < len) {
         int64_t rem = end_ms - dp_now_ms();
         if (rem <= 0) return false;
-        struct pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = POLLOUT;
-        int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
-        if (pr <= 0) {
-            if (pr < 0 && errno == EINTR) continue;
-            return false;
-        }
+        int pr = tt_poll_fd_eintr(fd, POLLOUT, rem > INT_MAX ? INT_MAX : (int)rem);
+        if (pr <= 0) return false;
         ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -2680,14 +2668,8 @@ static bool dp4_recv_framed(int fd, std::vector<uint8_t> &out, int timeout_ms)
         while (cur < need) {
             int64_t rem = end_ms - dp_now_ms();
             if (rem <= 0) return false;
-            struct pollfd pfd{};
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
-            if (pr <= 0) {
-                if (pr < 0 && errno == EINTR) continue;
-                return false;
-            }
+            int pr = tt_poll_fd_eintr(fd, POLLIN, rem > INT_MAX ? INT_MAX : (int)rem);
+            if (pr <= 0) return false;
             ssize_t n = recv(fd, dst + cur, need - cur, 0);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -2712,17 +2694,7 @@ static bool dp4_recv_framed(int fd, std::vector<uint8_t> &out, int timeout_ms)
 
 static int dp4_poll_wait(int fd, short events, int timeout_ms)
 {
-    int64_t end_ms = dp_now_ms() + timeout_ms;
-    for (;;) {
-        int64_t rem = end_ms - dp_now_ms();
-        if (rem <= 0) return 0;
-        struct pollfd pfd{};
-        pfd.fd = fd;
-        pfd.events = events;
-        int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
-        if (pr < 0 && errno == EINTR) continue;
-        return pr;
-    }
+    return tt_poll_fd_eintr(fd, events, timeout_ms);
 }
 
 static bool dp4_send_host(DP4Obj *s, const void *buf, size_t len)
@@ -3168,8 +3140,8 @@ static void *dp4_recv_worker(void *vp)
         size_t peer_base = pfds.size();
         for (int fd : peers) pfds.push_back({ fd, POLLIN, 0 });
 
-        int pr = poll(pfds.data(), (nfds_t)pfds.size(), 50);
-        if (pr < 0) { if (errno == EINTR) continue; break; }
+        int pr = tt_poll_eintr(pfds.data(), (nfds_t)pfds.size(), 50);
+        if (pr < 0) break;
         if (pr == 0) continue;
 
         size_t idx = 0;
@@ -3231,8 +3203,8 @@ static bool dp4_recv_from_peers_or_accept(int listen_fd, std::vector<int> &peers
         if (listen_fd >= 0) pfds.push_back({ listen_fd, POLLIN, 0 });
         size_t base = pfds.size();
         for (int fd : peers) pfds.push_back({ fd, POLLIN, 0 });
-        int pr = poll(pfds.data(), (nfds_t)pfds.size(), (int)std::min<int64_t>(rem, 100));
-        if (pr < 0) { if (errno == EINTR) continue; break; }
+        int pr = tt_poll_eintr(pfds.data(), (nfds_t)pfds.size(), (int)std::min<int64_t>(rem, 100));
+        if (pr < 0) break;
         if (pr == 0) continue;
         if (listen_fd >= 0 && (pfds[0].revents & POLLIN)) {
             int nfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);

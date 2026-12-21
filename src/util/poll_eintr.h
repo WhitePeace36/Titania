@@ -27,3 +27,11 @@ static inline int tt_poll_eintr(struct pollfd *fds, nfds_t nfds, int timeout_ms)
         rem = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
     }
 }
+
+static inline int tt_poll_fd_eintr(int fd, short events, int timeout_ms, short *revents_out = nullptr)
+{
+    struct pollfd pfd = { fd, events, 0 };
+    int r = tt_poll_eintr(&pfd, 1, timeout_ms);
+    if (revents_out) *revents_out = (r > 0) ? pfd.revents : 0;
+    return r;
+}

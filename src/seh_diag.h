@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "titania.h"
+#include "util/pe_view.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <dlfcn.h>
@@ -602,21 +603,11 @@ static inline bool tt_check_resource_write(const EXCEPTION_RECORD *rec,
     tt::module_loc loc = tt::locate_module_by_addr((const void *)fault);
     if (!loc.found || !loc.base || loc.size < 0x100u) return false;
     uintptr_t base = (uintptr_t)loc.base;
-    uint16_t mz = 0, opt_sz = 0, magic = 0;
-    uint32_t lfanew = 0, sig = 0;
-    if (!safe_read(base, &mz, 2) || mz != 0x5A4Du) return false;
-    if (!safe_read(base + 0x3C, &lfanew, 4) || lfanew < 0x40u || lfanew > 0x100000u) return false;
-    if ((size_t)lfanew > loc.size || loc.size - (size_t)lfanew < 24u) return false;
-    if (!safe_read(base + lfanew, &sig, 4) || sig != 0x00004550u) return false;
-    if (!safe_read(base + lfanew + 20, &opt_sz, 2)) return false;
-    if ((size_t)opt_sz > loc.size - (size_t)lfanew - 24u) return false;
-    uintptr_t opt = base + lfanew + 24;
-    if (opt_sz < 2u || !safe_read(opt, &magic, 2)) return false;
-    size_t dir_off = (magic == 0x020Bu) ? 112u : (magic == 0x010Bu) ? 96u : 0u;
-    if (!dir_off || (size_t)opt_sz < dir_off + 24u) return false;
-    uint32_t num_rva = 0, rsrc_rva = 0, rsrc_sz = 0;
-    if (!safe_read(opt + dir_off - 4, &num_rva, 4) || num_rva <= 2u) return false;
-    if (!safe_read(opt + dir_off + 16, &rsrc_rva, 4) || !safe_read(opt + dir_off + 20, &rsrc_sz, 4))
+    uint32_t rsrc_rva = 0, rsrc_sz = 0;
+    if (!tt_pe_read_dir_at(loc.size,
+            [&](uint64_t off, void *dst, size_t n) { return safe_read(base + (uintptr_t)off, dst, n); },
+            2u /* IMAGE_DIRECTORY_ENTRY_RESOURCE */, &rsrc_rva, &rsrc_sz,
+            nullptr, nullptr, nullptr, 0x40u, 0x100000u))
         return false;
     if (!rsrc_rva || !rsrc_sz) return false;
     if ((size_t)rsrc_rva >= loc.size || (size_t)rsrc_sz > loc.size - (size_t)rsrc_rva) return false;

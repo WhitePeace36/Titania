@@ -20,6 +20,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "util/random.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
@@ -1068,9 +1069,8 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
         fd = ns_open(path, create, &fresh, &err, pns_ready);
         if (fd >= 0 && create && !fresh) { ns_release(fd, NULL); close(fd); fd = -1; err = ERROR_ALREADY_EXISTS; }   /* one creator */
         else if (fd >= 0 && fresh) {   /* this namespace's creation id, written under the exclusive hold */
-            ssize_t gr, pw = -1;
-            do { gr = getrandom(id, sizeof id, 0); } while (gr < 0 && errno == EINTR);
-            if (gr == (ssize_t)sizeof id) do { pw = pwrite(fd, id, sizeof id, 0); } while (pw < 0 && errno == EINTR);
+            ssize_t pw = -1;
+            if (tt_getrandom_full(id, sizeof id)) do { pw = pwrite(fd, id, sizeof id, 0); } while (pw < 0 && errno == EINTR);
             if (pw != (ssize_t)sizeof id) {
                 ns_discard(fd, path); close(fd); fd = -1; err = ERROR_NOT_ENOUGH_MEMORY;
             } else {

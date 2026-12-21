@@ -189,6 +189,103 @@ static inline uint32_t tt_pe_checksum(const void *data, size_t len, uint32_t ski
     return tt_pe_checksum_finalize(tt_pe_checksum_update(0u, 0u, data, len), len, skip_checksum);
 }
 
+/* Streaming PE checksum update skipping [skip_off, skip_off + skip_len) (treated as zero bytes). */
+static inline uint32_t tt_pe_checksum_update_skip(uint32_t sum, size_t off, const void *data, size_t len,
+                                                  size_t skip_off, size_t skip_len)
+{
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    size_t end = off + len;
+    size_t skip_end = skip_off + skip_len;
+    if (!skip_len || end <= skip_off || off >= skip_end)
+        return tt_pe_checksum_update(sum, off, p, len);
+    if (off < skip_off)
+        sum = tt_pe_checksum_update(sum, off, p, skip_off - off);
+    if (end > skip_end)
+        sum = tt_pe_checksum_update(sum, skip_end, p + (skip_end - off), end - skip_end);
+    return sum;
+}
+
+/* Lightweight COFF-only PE header check (does not require an optional header). */
+static inline bool tt_pe_parse_coff(const void *base, size_t max_len,
+                                    uint32_t *e_lfanew_out = nullptr, uint16_t *machine_out = nullptr,
+                                    uint16_t *num_sec_out = nullptr, uint16_t *opt_sz_out = nullptr)
+{
+    if (!base || max_len < 0x40u) return false;
+    const uint8_t *b = static_cast<const uint8_t *>(base);
+    if (tt_pe_rd16(b) != 0x5A4Du) return false;
+    uint32_t e = tt_pe_rd32(b + 0x3Cu);
+    size_t coff_end = 0;
+    if (__builtin_add_overflow(static_cast<size_t>(e), static_cast<size_t>(24u), &coff_end) || coff_end > max_len)
+        return false;
+    if (tt_pe_rd32(b + e) != 0x00004550u) return false;
+    if (e_lfanew_out) *e_lfanew_out = e;
+    if (machine_out)  *machine_out  = tt_pe_rd16(b + e + 4u);
+    if (num_sec_out)  *num_sec_out  = tt_pe_rd16(b + e + 6u);
+    if (opt_sz_out)   *opt_sz_out   = tt_pe_rd16(b + e + 20u);
+    return true;
+}
+
+/* Callback-based overflow-safe PE header + data-directory reader (for pread / safe_read callers). */
+template <class ReadFn>
+static inline bool tt_pe_read_dir_at(uint64_t max_len, ReadFn &&read_at, uint32_t dir_idx,
+                                     uint32_t *rva_out, uint32_t *sz_out,
+                                     uint32_t *e_lfanew_out = nullptr, uint16_t *num_sec_out = nullptr,
+                                     uint16_t *opt_sz_out = nullptr,
+                                     uint32_t min_lfanew = 0u, uint32_t max_lfanew = UINT32_MAX)
+{
+    if (rva_out) *rva_out = 0;
+    if (sz_out) *sz_out = 0;
+    if (max_len < 64u || dir_idx >= 16u) return false;
+    uint8_t dos[64];
+    if (!read_at(0u, dos, sizeof dos) || tt_pe_rd16(dos) != 0x5A4Du) return false;
+    uint32_t lfanew = tt_pe_rd32(dos + 0x3Cu);
+    if (lfanew < min_lfanew || lfanew > max_lfanew) return false;
+    uint64_t pe64 = lfanew;
+    if (pe64 > max_len || max_len - pe64 < 26u) return false;
+    uint8_t coff[26];
+    if (!read_at(pe64, coff, sizeof coff) || tt_pe_rd32(coff) != 0x00004550u) return false;
+    uint16_t nsec = tt_pe_rd16(coff + 6u);
+    uint16_t opt_sz = tt_pe_rd16(coff + 20u);
+    uint16_t magic = tt_pe_rd16(coff + 24u);
+    uint64_t dd_rel = (magic == 0x020Bu) ? 112u : (magic == 0x010Bu) ? 96u : 0u;
+    uint64_t need_opt = dd_rel + static_cast<uint64_t>(dir_idx + 1u) * 8u;
+    if (!dd_rel || opt_sz < need_opt || static_cast<uint64_t>(opt_sz) > max_len - pe64 - 24u)
+        return false;
+    uint64_t dd_off = pe64 + 24u + dd_rel;
+    uint8_t nrva_raw[4];
+    if (!read_at(dd_off - 4u, nrva_raw, 4u) || tt_pe_rd32(nrva_raw) <= dir_idx) return false;
+    uint8_t dir_raw[8];
+    if (!read_at(dd_off + static_cast<uint64_t>(dir_idx) * 8u, dir_raw, 8u)) return false;
+    if (rva_out) *rva_out = tt_pe_rd32(dir_raw);
+    if (sz_out)  *sz_out  = tt_pe_rd32(dir_raw + 4u);
+    if (e_lfanew_out) *e_lfanew_out = lfanew;
+    if (num_sec_out)  *num_sec_out  = nsec;
+    if (opt_sz_out)   *opt_sz_out   = opt_sz;
+    return true;
+}
+
+/* Map an RVA to a file offset over a raw 40-byte-per-entry section header table. */
+static inline bool tt_pe_rva_to_off_raw_sections(const uint8_t *sec_raw, uint16_t nsec, uint64_t fsize,
+                                                 uint32_t rva, uint64_t *off_out)
+{
+    if (!sec_raw || !off_out) return false;
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = sec_raw + static_cast<size_t>(i) * 40u;
+        uint32_t vsize   = tt_pe_rd32(s + 8u);
+        uint32_t vaddr   = tt_pe_rd32(s + 12u);
+        uint32_t rawsize = tt_pe_rd32(s + 16u);
+        uint32_t raw     = tt_pe_rd32(s + 20u);
+        uint32_t span    = vsize > rawsize ? vsize : rawsize;
+        if (rva >= vaddr && rva - vaddr < span) {
+            uint64_t o = static_cast<uint64_t>(raw) + static_cast<uint64_t>(rva - vaddr);
+            if (o > fsize) return false;
+            *off_out = o;
+            return true;
+        }
+    }
+    return false;
+}
+
 #ifdef TT_64
 /* Fault-safe guest-memory PE header probers (never probe full SizeOfImage). */
 static inline const uint8_t *tt_pe_probe_nt(const void *base)

@@ -1,6 +1,7 @@
 /* security_sd.cpp: SDDL, account lookup, security descriptors and ACLs (split from security.cpp) */
 #include "security_internal.h"
 #include "util/guid.h"
+#include "util/sid.h"
 
 /* ------------------------------------------------------------------ SDDL */
 
@@ -25,24 +26,7 @@ static bool sddl_num(const char *&p, uint64_t *v, uint64_t max, bool octal = tru
 /* "S-R-I-S..." (numbers decimal or 0x hex) into out, which has room for max_sub sub-authorities. p moves past it. */
 static bool sid_text(const char *&p, BYTE *out, int max_sub)
 {
-    if ((p[0] != 'S' && p[0] != 's') || p[1] != '-') return false;
-    const char *q = p + 2;
-    uint64_t rev, auth, v;
-    if (!sddl_num(q, &rev, 0xFFFFFFFFu, false) || rev > 0xFFu || *q != '-') return false;   /* any byte revision is stored as-is (Windows: "S-2-1-0" converts) */
-    q++;
-    if (!sddl_num(q, &auth, 0xFFFFFFFFFFFFull, false)) return false;
-    memcpy(out, make_sid(auth, {}).b, 8);
-    out[0] = (BYTE)rev;
-    int n = 0;
-    while (q[0] == '-' && isdigit((unsigned char)q[1])) {
-        if (n == max_sub) return false;
-        q++; sddl_num(q, &v, 0xFFFFFFFFu, false);
-        DWORD d = (DWORD)v; memcpy(out + 8 + 4 * n++, &d, 4);
-    }
-    if (!n) return false;   /* "S-1-5": no sub-authority */
-    out[1] = (BYTE)n;
-    p = q;
-    return true;
+    return tt_sid_parse_prefix_a(p, out, max_sub, TT_SID_PARSE_ANY_REV | TT_SID_PARSE_SATURATE);
 }
 /* one SID: "S-R-I-S..." or a two-letter alias (any case). p moves past it. */
 bool tt_sec::sddl_sid(const char *&p, sid_buf *out)

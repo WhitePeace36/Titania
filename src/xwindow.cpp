@@ -1567,29 +1567,7 @@ namespace { std::vector<int> test_conns; pthread_mutex_t test_conns_lock = PTHRE
  * (closed), -1 no connection */
 static int poll_in_eintr(int fd, int timeout_ms)
 {
-    if (timeout_ms <= 0) {
-        pollfd p = { fd, POLLIN, 0 };
-        int r;
-        do { r = poll(&p, 1, timeout_ms); } while (r < 0 && errno == EINTR);
-        return r;
-    }
-    struct timespec dl;
-    clock_gettime(CLOCK_MONOTONIC, &dl);
-    dl.tv_sec += timeout_ms / 1000;
-    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-    for (;;) {
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t rem_ns = (int64_t)(dl.tv_sec - now.tv_sec) * 1000000000LL + (dl.tv_nsec - now.tv_nsec);
-        if (rem_ns <= 0) return 0;
-        int64_t rem = (rem_ns + 999999) / 1000000;
-        if (rem > INT_MAX) rem = INT_MAX;
-        pollfd p = { fd, POLLIN, 0 };
-        int r = poll(&p, 1, (int)rem);
-        if (r < 0 && errno == EINTR) continue;
-        return r;
-    }
+    return tt_poll_fd_eintr(fd, POLLIN, timeout_ms);
 }
 int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms)
 {

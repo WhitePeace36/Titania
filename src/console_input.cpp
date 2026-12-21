@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "console_session.h"
+#include "util/poll_eintr.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -322,23 +323,11 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     bool lone_esc = pending.size() == 1 && pending[0] == 0x1B;
     if (lone_esc && poll_fd0) {                                           /* ESC: a key unless a sequence follows within 30 ms */
         pthread_mutex_unlock(&qlock);
-        struct pollfd epf = { 0, POLLIN, 0 };
-        struct timespec dl = {};
-        clock_gettime(CLOCK_MONOTONIC, &dl);
-        int64_t end_ms = (int64_t)dl.tv_sec * 1000 + dl.tv_nsec / 1000000 + 30;
-        int ep;
-        for (;;) {
-            struct timespec now = {};
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            int rem = (int)(end_ms - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000));
-            if (rem < 0) rem = 0;
-            ep = poll(&epf, 1, rem);
-            if (ep < 0 && errno == EINTR) continue;
-            break;
-        }
+        short erev = 0;
+        int ep = tt_poll_fd_eintr(0, POLLIN, 30, &erev);
         char buf[64];
         ssize_t n = 0;
-        if (ep > 0 && (epf.revents & POLLIN)) {
+        if (ep > 0 && (erev & POLLIN)) {
             do { n = read(0, buf, sizeof buf); } while (n < 0 && errno == EINTR);
         }
         pthread_mutex_lock(&qlock);

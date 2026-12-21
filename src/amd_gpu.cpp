@@ -20,6 +20,7 @@
  */
 #include "amd_gpu.h"
 #include "display.h"
+#include "util/poll_eintr.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -313,16 +314,14 @@ bool tt_vk_has_device(void)
             char buf[32] = {};
             size_t n = 0;
             bool eof = false;
-            struct pollfd p = { fd[0], POLLIN, 0 };
             struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl);
             dl.tv_sec += 10;
             while (n < sizeof buf - 1) {
                 struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                 int64_t rem = (int64_t)(dl.tv_sec - now.tv_sec) * 1000 + (dl.tv_nsec - now.tv_nsec) / 1000000;
                 if (rem <= 0) break;
-                int pr = poll(&p, 1, (int)rem);
-                if (pr < 0) { if (errno == EINTR) continue; break; }
-                if (pr == 0) break;
+                int pr = tt_poll_fd_eintr(fd[0], POLLIN, (int)rem);
+                if (pr <= 0) break;
                 ssize_t r;
                 do { r = read(fd[0], buf + n, sizeof buf - 1 - n); } while (r < 0 && errno == EINTR);
                 if (r <= 0) { eof = true; break; }

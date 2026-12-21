@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/random.h"
 #include "proclist.h"
 #include "fingerprint.h"
 #include "com.h"
@@ -13,7 +14,6 @@
 #include <errno.h>
 #include <pwd.h>
 #include <signal.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -432,21 +432,6 @@ bool align8_checked(size_t v, size_t *out)
     *out = t & ~(size_t)7u;
     return true;
 }
-bool getrandom_eintr(void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < len) {
-        ssize_t r = getrandom(p + got, len - got, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (r == 0) return false;
-        got += (size_t)r;
-    }
-    return true;
-}
 FILE *fopen_eintr(const char *path, const char *mode)
 {
     for (;;) {
@@ -590,7 +575,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             MsvChalResp *r = (MsvChalResp *)lsa_ret_alloc(sizeof *r);
             if (!r) return ST_NO_MEMORY_;
             r->MessageType = 0;
-            if (!getrandom_eintr(r->ChallengeToClient, sizeof r->ChallengeToClient)) {
+            if (!tt_getrandom_full(r->ChallengeToClient, sizeof r->ChallengeToClient)) {
                 lsa_ret_free(r);
                 return ST_NO_MEMORY_;
             }

@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "fingerprint.h"
+#include "util/pe_view.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -23,8 +24,6 @@ extern bool tt_is_builtin_dll(const char *lname);
 bool tt_builtin_image_at(const char *unix_path);   /* builtin_programs.cpp */
 namespace {
 /* ---- reading RT_VERSION from a PE file via pread (headers + resource directory + RT_VERSION block only) */
-struct pe_section { uint32_t vaddr, vsize, raw, rawsize; };
-
 bool pread_all(int fd, void *buf, size_t n, uint64_t off)
 {
     uint8_t *p = (uint8_t *)buf;
@@ -36,20 +35,6 @@ bool pread_all(int fd, void *buf, size_t n, uint64_t off)
         got += (size_t)r;
     }
     return true;
-}
-
-bool rva_to_off(const std::vector<pe_section> &secs, uint64_t fsize, uint32_t rva, uint64_t *off)
-{
-    for (const pe_section &s : secs) {
-        uint32_t size = s.vsize > s.rawsize ? s.vsize : s.rawsize;
-        if (rva >= s.vaddr && rva - s.vaddr < size) {
-            uint64_t o = (uint64_t)s.raw + (uint64_t)(rva - s.vaddr);
-            if (o > fsize) return false;
-            *off = o;
-            return true;
-        }
-    }
-    return false;
 }
 
 /* no_type: a resource directory without RT_VERSION (Windows: ERROR_RESOURCE_TYPE_NOT_FOUND, not _DATA_) */
@@ -69,51 +54,24 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     if (st.st_size < 64) { close(fd); return false; }
     uint64_t fsize = (uint64_t)st.st_size;
 
-    uint8_t dos[64];
-    if (!pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return false; }
-    uint32_t pe = 0;
-    memcpy(&pe, dos + 0x3C, 4);
-    uint64_t pe64 = pe;
-    if (pe64 > fsize || fsize - pe64 < 26) { close(fd); return false; }
-
-    uint8_t coff[26];
-    if (!pread_all(fd, coff, sizeof coff, pe64)) { close(fd); return false; }
-    if (memcmp(coff, "PE\0\0", 4) != 0) { close(fd); return false; }
-    uint16_t nsec = 0, optsize = 0, magic = 0;
-    memcpy(&nsec, coff + 6, 2);
-    memcpy(&optsize, coff + 20, 2);
-    memcpy(&magic, coff + 24, 2);
-    if (magic != 0x10B && magic != 0x20B) { close(fd); return false; }
-
-    uint64_t dd_rel = magic == 0x20B ? 112u : 96u;
-    uint64_t dd_off = 24u + dd_rel;
-    if ((uint64_t)optsize < dd_rel + 24u || fsize - pe64 < dd_off + 24u || fsize - pe64 < 24u + (uint64_t)optsize) {
+    uint32_t res_rva = 0, pe = 0;
+    uint16_t nsec = 0, optsize = 0;
+    if (!tt_pe_read_dir_at(fsize,
+            [&](uint64_t off, void *dst, size_t n) { return pread_all(fd, dst, n, off); },
+            2u /* IMAGE_DIRECTORY_ENTRY_RESOURCE */, &res_rva, nullptr, &pe, &nsec, &optsize) ||
+        !res_rva) {
         close(fd);
         return false;
     }
-    uint32_t num_rva = 0;
-    if (!pread_all(fd, &num_rva, sizeof num_rva, pe64 + dd_off - 4u) || num_rva <= 2u) { close(fd); return false; }
 
-    uint32_t res_dir[2] = {};
-    if (!pread_all(fd, res_dir, sizeof res_dir, pe64 + dd_off + 2u * 8u) || !res_dir[0]) { close(fd); return false; }
-    uint32_t res_rva = res_dir[0];
-
-    uint64_t sec_off = pe64 + 24u + (uint64_t)optsize;
+    uint64_t sec_off = (uint64_t)pe + 24u + (uint64_t)optsize;
     uint64_t sec_bytes = (uint64_t)nsec * 40u;
     if (!nsec || nsec > 4096 || sec_off > fsize || sec_bytes > fsize - sec_off) { close(fd); return false; }
     std::vector<uint8_t> sec_raw((size_t)sec_bytes);
     if (!pread_all(fd, sec_raw.data(), sec_raw.size(), sec_off)) { close(fd); return false; }
-    std::vector<pe_section> secs(nsec);
-    for (uint16_t i = 0; i < nsec; i++) {
-        const uint8_t *s = sec_raw.data() + (size_t)i * 40;
-        memcpy(&secs[i].vsize,   s + 8,  4);
-        memcpy(&secs[i].vaddr,   s + 12, 4);
-        memcpy(&secs[i].rawsize, s + 16, 4);
-        memcpy(&secs[i].raw,     s + 20, 4);
-    }
 
     uint64_t root = 0;
-    if (!rva_to_off(secs, fsize, res_rva, &root)) { close(fd); return false; }
+    if (!tt_pe_rva_to_off_raw_sections(sec_raw.data(), nsec, fsize, res_rva, &root)) { close(fd); return false; }
 
     /* type 16 (RT_VERSION) -> first name -> first language */
     auto find_entry = [&](uint64_t dir, bool by_id, uint32_t id, uint64_t *child) -> bool {
@@ -170,7 +128,7 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     uint32_t data_rva = data_hdr[0], data_size = data_hdr[1];
     uint64_t data_off = 0;
     constexpr uint32_t MAX_VERSION_RES = 16u << 20;
-    if (!data_size || data_size > MAX_VERSION_RES || !rva_to_off(secs, fsize, data_rva, &data_off) ||
+    if (!data_size || data_size > MAX_VERSION_RES || !tt_pe_rva_to_off_raw_sections(sec_raw.data(), nsec, fsize, data_rva, &data_off) ||
         data_off > fsize || data_size > fsize - data_off) {
         close(fd);
         return false;

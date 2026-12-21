@@ -274,12 +274,7 @@ const char NC_FILE_MAGIC[4] = { 'T', 'N', 'K', '2' };
 bool write_atomic(const std::string &path, const std::vector<BYTE> &f)
 {
     unsigned char rnd[8];
-    for (size_t got = 0; got < sizeof rnd;) {
-        ssize_t r = getrandom(rnd + got, sizeof rnd - got, 0);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        got += (size_t)r;
-    }
+    if (!tt_getrandom_full(rnd, sizeof rnd)) return false;
     char suffix[48];
     snprintf(suffix, sizeof suffix, ".%d.%02x%02x%02x%02x%02x%02x%02x%02x.tmp", (int)getpid(), rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
     std::string tmp = path + suffix;

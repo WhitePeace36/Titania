@@ -17,6 +17,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/sid.h"
 #include "util/str_conv.h"
 #include "security_internal.h"
 #include <pthread.h>
@@ -1730,28 +1731,10 @@ static WINAPI HRESULT tt_ConvertSidToString(const BYTE *pSid, WCHAR *szString, D
 static bool parse_sid_string_u16(const std::u16string &s, std::vector<BYTE> &sid)
 {
     sid.clear();
-    std::string a = tt_u16_to_ascii(s);
-    if (a.size() < 6 || (a[0] != 'S' && a[0] != 's') || a[1] != '-') return false;
-    const char *p = a.c_str() + 2;
-    char *endp = nullptr;
-    unsigned long rev = strtoul(p, &endp, 10);
-    if (!endp || *endp != '-' || rev > 255) return false;
-    p = endp + 1;
-    unsigned long long auth = strtoull(p, &endp, 0);
-    if (!endp || auth > 0xFFFFFFFFFFFFULL) return false;
-    std::vector<uint32_t> subs;
-    while (*endp == '-') {
-        p = endp + 1;
-        unsigned long sub = strtoul(p, &endp, 10);
-        subs.push_back((uint32_t)sub);
-        if (subs.size() > 15) return false;
-    }
-    if (*endp != 0) return false;
-    sid.resize(8 + subs.size() * 4);
-    sid[0] = (BYTE)rev;
-    sid[1] = (BYTE)subs.size();
-    for (int i = 0; i < 6; i++) sid[2 + i] = (BYTE)((auth >> (40 - i * 8)) & 0xFF);
-    for (size_t i = 0; i < subs.size(); i++) memcpy(&sid[8 + i * 4], &subs[i], 4);
+    BYTE buf[8 + 4 * 15];
+    size_t len = 0;
+    if (!tt_sid_parse_w(s, buf, &len)) return false;
+    sid.assign(buf, buf + len);
     return true;
 }
 

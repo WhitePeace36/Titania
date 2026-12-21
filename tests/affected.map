@@ -6483,3 +6483,17 @@ src/msi_patch.cpp              ^wave_1396_sib_recmutex_fl\b
 src/msi_package.cpp            ^wave_1396_sib_recmutex_fl\b
 src/file_lock.cpp              ^wave_1396_sib_recmutex_fl\b
 src/sync.cpp                   ^wave_1396_sib_recmutex_fl\b
+src/util/sid.h                 ^wave_1397_h3d_unify_bugs\b
+src/util/random.h              ^wave_1397_h3d_unify_bugs\b
+src/util/poll_eintr.h          ^wave_1397_h3d_unify_bugs\b
+src/util/pe_view.h             ^wave_1397_h3d_unify_bugs\b
+src/p3_adsldpc.cpp             ^wave_1397_h3d_unify_bugs\b
+src/security_sd.cpp            ^wave_1397_h3d_unify_bugs\b
+src/kernelbase_appmodel_ext.cpp ^wave_1397_h3d_unify_bugs\b
+src/imagehlp.cpp               ^wave_1397_h3d_unify_bugs\b
+src/version.cpp                ^wave_1397_h3d_unify_bugs\b
+src/apphelp.cpp                ^wave_1397_h3d_unify_bugs\b
+src/seh_diag.h                 ^wave_1397_h3d_unify_bugs\b
+src/winhttp.cpp                ^wave_1397_h3d_unify_bugs\b
+src/p2_web_script_classes.cpp  ^wave_1397_h3d_unify_bugs\b
+tests/wave_1397_h3d_unify_bugs.c ^wave_1397_h3d_unify_bugs\b

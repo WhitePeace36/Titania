@@ -10,6 +10,8 @@
 #include "iphlpapi_shared.h"
 #include "nls.h"
 #include "util/idn.h"
+#include "util/poll_eintr.h"
+#include "util/random.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <resolv.h>
@@ -20,7 +22,6 @@
 #include <poll.h>
 #include <string>
 #include <sys/eventfd.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -3184,18 +3185,16 @@ WINAPI DWORD mdns_pump_thread(void *)
         if (active_net && s6 >= 0) { pfds[nfds].fd = s6; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds == 0) break;
 
-        int pr = poll(pfds, nfds, timeout_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
+        int pr = tt_poll_eintr(pfds, nfds, timeout_ms);
+        if (pr < 0) break;
 
         /* Drain wakeup eventfd */
         if (wfd >= 0 && pfds[0].fd == wfd) {
             if (pfds[0].revents & POLLNVAL) break;
             if (pfds[0].revents & POLLIN) {
                 uint64_t v = 0;
-                while (read(wfd, &v, sizeof v) > 0) {}
+                ssize_t rr;
+                do { rr = read(wfd, &v, sizeof v); } while (rr > 0 || (rr < 0 && errno == EINTR));
             }
         }
 
@@ -5802,18 +5801,6 @@ static WINAPI DWORD tt_DnsDisableIdnEncoding(DWORD flags, const WCHAR *name)
     if (name && !dns26_wstr(name, s, 1024)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
-static bool dns_getrandom_full(void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    while (len) {
-        ssize_t n = getrandom(p, len, 0);
-        if (n < 0) { if (errno == EINTR) continue; return false; }
-        if (n == 0) return false;
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return true;
-}
 static WINAPI DWORD tt_DnsUnicodeToUtf8(const WCHAR *in, DWORD in_len)
 {
     size_t bytes = 0;
@@ -6054,10 +6041,8 @@ static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, con
         if (send(fd, q, qlen, MSG_NOSIGNAL) < 0) { verdict = VALSVR_UNREACHABLE_; break; }
         for (int64_t end = sd_now_ms() + 1500; verdict == VALSVR_NO_RESPONSE_;) {
             int64_t left = end - sd_now_ms();
-            pollfd p = { fd, POLLIN, 0 };
             if (left <= 0) break;
-            int pr = poll(&p, 1, (int)left);
-            if (pr < 0 && errno == EINTR) continue;   /* a signal: wait out the rest */
+            int pr = tt_poll_fd_eintr(fd, POLLIN, (int)left);
             if (pr <= 0) break;
             BYTE r[1472];
             ssize_t n = recv(fd, r, sizeof r, 0);
@@ -6109,7 +6094,7 @@ static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *quer
     BYTE q[1472];
     DWORD qlen = sizeof q;
     WORD xid = 0;
-    if (!dns_getrandom_full(&xid, sizeof xid)) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
+    if (!tt_getrandom_full(&xid, sizeof xid)) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
     if (!st) {
         DWORD keep = tt_get_last_error();   /* write_question's failures are a status here, not the caller's last error */
         std::string name = to8(query, CS_UNICODE);
@@ -6827,7 +6812,7 @@ static WINAPI WORD tt_Dns_GetRandomXid(void *arg)
 {
     (void)arg;
     WORD x = 0;
-    return dns_getrandom_full(&x, sizeof x) ? x : g_dns_xid_seq.fetch_add(0x9E37u, std::memory_order_relaxed);
+    return tt_getrandom_full(&x, sizeof x) ? x : g_dns_xid_seq.fetch_add(0x9E37u, std::memory_order_relaxed);
 }
 static WINAPI BYTE *tt_Dns_SkipPacketName(const BYTE *p, const BYTE *end)
 {

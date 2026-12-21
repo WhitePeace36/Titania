@@ -13,6 +13,7 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nls.h"
+#include "util/poll_eintr.h"
 #include "util/rwlock.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -726,28 +727,12 @@ int tcp_connect_host(const std::string &host, WORD port, long connect_ms, long r
             break;
         }
         if (errno == EINPROGRESS || errno == EINTR) {
-            struct timespec t0 = {}, now = {};
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            int pr = 0;
-            int rem = ms;
-            for (;;) {
-                struct pollfd pfds[2] = { { s, POLLOUT, 0 }, { wfd, POLLIN, 0 } };
-                nfds_t nfds = (wfd >= 0) ? 2 : 1;
-                pr = poll(pfds, nfds, rem);
-                if (pr < 0 && errno == EINTR) {
-                    if (inet_is_closing(ch)) { aborted = true; break; }
-                    clock_gettime(CLOCK_MONOTONIC, &now);
-                    int64_t elapsed = (int64_t)(now.tv_sec - t0.tv_sec) * 1000 +
-                                      (int64_t)(now.tv_nsec - t0.tv_nsec) / 1000000;
-                    if (elapsed >= ms) { pr = 0; break; }
-                    rem = (int)(ms - elapsed);
-                    continue;
-                }
-                if (pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
-                    aborted = true;
-                    break;
-                }
-                break;
+            struct pollfd pfds[2] = { { s, POLLOUT, 0 }, { wfd, POLLIN, 0 } };
+            nfds_t nfds = (wfd >= 0) ? 2 : 1;
+            int pr = tt_poll_eintr(pfds, nfds, ms);
+            if (inet_is_closing(ch) ||
+                (pr > 0 && nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))) {
+                aborted = true;
             }
             if (aborted) {
                 close(s);
@@ -974,17 +959,7 @@ int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
             } else {
                 /* Forced close mid-download: bound the control reply wait so close never hangs 300s. */
                 struct pollfd pfd = { par->ftp_ctrl, POLLIN, 0 };
-                struct timespec ts;
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 50;
-                int pr = 0;
-                for (;;) {
-                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                    int64_t rem = end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
-                    if (rem <= 0) { pr = 0; break; }
-                    pr = poll(&pfd, 1, (int)rem);
-                    if (pr >= 0 || errno != EINTR) break;
-                }
+                int pr = tt_poll_eintr(&pfd, 1, 50);
                 code = (pr > 0) ? ftp_read_reply(par, rep) : -1;
             }
             lease.release(false, true);

@@ -4,23 +4,13 @@
  * (RpcBinding* fail with RPC_S_PROTSEQ_NOT_SUPPORTED-style errors through the stub path).
  */
 #include "titania.h"
+#include "util/random.h"
 #include <vector>
 #include "com.h"
-#include <sys/random.h>
 #include <time.h>
 
 namespace {
 constexpr LONG RPC_S_OK = 0, RPC_S_INVALID_STRING_UUID = 1705, RPC_S_UUID_LOCAL_ONLY = 1824, RPC_S_OUT_OF_MEMORY = 14;
-void random_bytes(void *p, size_t n)
-{
-    uint8_t *b = (uint8_t *)p;
-    while (n) {
-        ssize_t r = getrandom(b, n, 0);
-        if (r < 0) { if (errno == EINTR) continue; break; }
-        if (r == 0) break;
-        b += r; n -= (size_t)r;
-    }
-}
 int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 /* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (36 characters, no braces) */
 template <class C> LONG parse(const C *s, GUID *g)
@@ -52,9 +42,11 @@ const GUID nil = {};
 static WINAPI LONG tt_UuidCreate(GUID *u)
 {
     if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
-    random_bytes(u, sizeof *u);
-    u->d3 = (WORD)((u->d3 & 0x0FFF) | 0x4000);
-    u->d4[0] = (uint8_t)((u->d4[0] & 0x3F) | 0x80);
+    GUID tmp;
+    if (!tt_getrandom_full(&tmp, sizeof tmp)) return RPC_S_OUT_OF_MEMORY;
+    tmp.d3 = (WORD)((tmp.d3 & 0x0FFF) | 0x4000);
+    tmp.d4[0] = (uint8_t)((tmp.d4[0] & 0x3F) | 0x80);
+    *u = tmp;
     return RPC_S_OK;
 }
 /* version 1 (time-based) UUIDs; the node is a random multicast address (no MAC is exposed), so
@@ -67,7 +59,8 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
     tt::ScopedLock l(lock);
     static LONG status = RPC_S_OK;
     if (!node[0] && !node[1] && !node[2]) {
-        random_bytes(&clock_seq, 2);
+        uint16_t seq = 0;
+        if (!tt_getrandom_full(&seq, sizeof seq)) return RPC_S_OUT_OF_MEMORY;
         /* the node is the first network adapter's MAC address, as on Windows (stable across runs;
          * programs use it as a hardware id). Bug: a random multicast node in every process.
          * Without an adapter: random, multicast bit set, RPC_S_UUID_LOCAL_ONLY. */
@@ -82,7 +75,14 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
                 for (ai_head *a = (ai_head *)b.data(); a && !ok; a = (ai_head *)a->next)
                     if (a->addrlen == 6) { memcpy(node, a->addr, 6); ok = true; }
         }
-        if (!ok) { random_bytes(node, 6); node[0] |= 1; status = RPC_S_UUID_LOCAL_ONLY; }
+        if (!ok) {
+            uint8_t rnode[6];
+            if (!tt_getrandom_full(rnode, sizeof rnode)) return RPC_S_OUT_OF_MEMORY;
+            rnode[0] |= 1;
+            memcpy(node, rnode, sizeof node);
+            status = RPC_S_UUID_LOCAL_ONLY;
+        }
+        clock_seq = seq;
     }
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
     /* 100 ns intervals since 1582-10-15 */

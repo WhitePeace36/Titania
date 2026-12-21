@@ -569,11 +569,7 @@ static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG 
         if (flags & ~0x3u) return ST_INVALID_PARAMETER;
     }
     if (!buf || (n && !tt_mem_writable(buf, n))) return ST_INVALID_PARAMETER;   /* even for 0 bytes (Wine's tests record it) */
-    for (ULONG got = 0; got < n;) {   /* getrandom returns at most 32 MiB at a time */
-        ssize_t r = getrandom(buf + got, (size_t)(n - got), 0);
-        if (r < 0) { if (errno == EINTR) continue; return ST_UNSUCCESSFUL; }
-        got += (ULONG)r;
-    }
+    if (!tt_getrandom_full(buf, n)) return ST_UNSUCCESSFUL;
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on || !tt_mem_writable(on, sizeof *on)) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }

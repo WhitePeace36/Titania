@@ -552,11 +552,7 @@ static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
     if (n && (!buf || !tt_mem_writable(buf, n))) return fail(ERROR_INVALID_PARAMETER);
-    for (DWORD o = 0; o < n;) {
-        ssize_t r = getrandom(buf + o, n - o, 0);
-        if (r < 0) { if (errno == EINTR) continue; return fail(0x80090020u /* NTE_FAIL */); }
-        o += (DWORD)r;
-    }
+    if (!tt_getrandom_full(buf, n)) return fail(0x80090020u /* NTE_FAIL */);
     return TRUE;
 }
 /* CryptEnumProviders: the standard Microsoft CSPs (CryptAcquireContext accepts them all) */
@@ -3728,15 +3724,7 @@ static WINAPI BOOLEAN tt_cryptbase_SystemFunction036(void *buf, ULONG n)
 {
     if (!n) return TRUE;
     if (!buf || !tt_mem_writable(buf, n)) return FALSE;
-    uint8_t *p = (uint8_t *)buf;
-    size_t left = n;
-    while (left > 0) {
-        ssize_t r = getrandom(p, left, 0);
-        if (r > 0) { p += (size_t)r; left -= (size_t)r; }
-        else if (r < 0 && errno == EINTR) continue;
-        else return FALSE;
-    }
-    return TRUE;
+    return tt_getrandom_full(buf, n) ? TRUE : FALSE;
 }
 TT_EXPORTS("cryptbase", cryptbase_fns,
     TT_X(SystemFunction001), TT_X(SystemFunction002), TT_X(SystemFunction003),

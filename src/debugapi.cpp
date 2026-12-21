@@ -38,6 +38,7 @@
  */
 #include "titania.h"
 #include "util/filetime.h"
+#include "util/poll_eintr.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 struct SD_;
@@ -1221,23 +1222,7 @@ DWORD query_dead_exit_code(tt_object *o)
         tt_obj_unlock(o);
         if (exited) break;
         if (o->u.process.pidfd < 0) break;
-        pollfd p = { o->u.process.pidfd, POLLIN, 0 };
-        struct timespec dl;
-        clock_gettime(CLOCK_MONOTONIC, &dl);
-        dl.tv_nsec += 10 * 1000000LL;
-        if (dl.tv_nsec >= 1000000000LL) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000LL; }
-        int pr;
-        for (;;) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            int64_t rem_ns = (int64_t)(dl.tv_sec - now.tv_sec) * 1000000000LL + (dl.tv_nsec - now.tv_nsec);
-            if (rem_ns <= 0) { pr = 0; break; }
-            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
-            if (rem_ms > INT_MAX) rem_ms = INT_MAX;
-            pr = poll(&p, 1, (int)rem_ms);
-            if (pr < 0 && errno == EINTR) continue;
-            break;
-        }
+        int pr = tt_poll_fd_eintr(o->u.process.pidfd, POLLIN, 10);
         if (pr > 0) {
             tt_spawn_sync_obj(o);
             break;
@@ -1390,8 +1375,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 timeout = rem_ms > 60000 ? 60000 : (int)rem_ms;
             }
         }
-        int n = poll(pf.data(), pf.size(), timeout);
-        if (n < 0 && errno == EINTR) continue;
+        int n = tt_poll_eintr(pf.data(), pf.size(), timeout);
         if (n <= 0) {
             if (has_timeout && tt_monotonic_100ns() >= end_100ns) return DBG_ST_TIMEOUT;
             continue;
@@ -1767,9 +1751,7 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
         uint64_t now = tt_monotonic_100ns();
         if (now >= deadline) break;
         int rem_ms = (int)((deadline - now + 9999ULL) / 10000ULL);
-        struct pollfd pfd = { sv[0], POLLIN, 0 };
-        int pr = poll(&pfd, 1, rem_ms);
-        if (pr < 0 && errno == EINTR) continue;
+        int pr = tt_poll_fd_eintr(sv[0], POLLIN, rem_ms);
         if (pr <= 0) break;
         dbg_msg m; int fd = -1;
         int k = recv_rec(sv[0], &m, &fd, MSG_DONTWAIT);
