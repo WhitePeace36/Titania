@@ -10,6 +10,7 @@
  * are never held across guest COM callbacks.
  */
 #include "winrt.h"
+#include "util/ascii.h"
 #include "util/base64.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -14282,10 +14283,1939 @@ TT_EXPORTS("hvsimanagementapi", hvsimanagementapi,
     { "DllGetActivationFactory", (void *)tt_hvsimanagementapi_DllGetActivationFactory },
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
 
+/* ============================================================================
+ * 23. Native DLL Exports for P2 WinRT DLLs (Wave 1433):
+ *     - windows.ui.xaml (12)
+ *     - windows.devices.radios (6)
+ *     - windows.perception.stub (2)
+ *     - windows.storage.applicationdata (1)
+ *     - appxdeploymentclient (77)
+ * ============================================================================ */
+
+namespace tt_winrt_ext {
+
+static constexpr HRESULT E_HANDLE_                 = (HRESULT)0x80070006;
+static constexpr HRESULT HRESULT_ERROR_NOT_FOUND_  = (HRESULT)0x80070490;
+static constexpr HRESULT HRESULT_FILE_NOT_FOUND_   = (HRESULT)0x80070002;
+static constexpr HRESULT HRESULT_PATH_NOT_FOUND_   = (HRESULT)0x80070003;
+
+static inline HRESULT hr_from_win32_ext(uint32_t err)
+{
+    return err == 0 ? S_OK : (HRESULT)((err & 0xFFFFu) | 0x80070000u);
+}
+
+static inline bool is_safe_pkg_token(const std::u16string &s)
+{
+    if (s.empty() || s.size() > 256) return false;
+    for (char16_t c : s) {
+        if (c == u'\\' || c == u'/' || c == u':' || c == u'*' || c == u'?' || c == u'"' || c == u'<' || c == u'>' || c == u'|')
+            return false;
+    }
+    if (s == u"." || s == u".." || s.find(u"..") != std::u16string::npos) return false;
+    return true;
+}
+
+/* Convert a package full name (Name_Ver_Arch_Res_PubId) to family name (Name_PubId), or keep family name. */
+static std::u16string extract_family_name(const std::u16string &name)
+{
+    size_t first_us = name.find(u'_');
+    size_t last_us = name.rfind(u'_');
+    if (first_us != std::u16string::npos && last_us != first_us) {
+        std::u16string fam = name.substr(0, first_us);
+        fam += u'_';
+        fam += name.substr(last_us + 1);
+        return fam;
+    }
+    return name;
+}
+
+/* ---- windows.ui.xaml IXamlUIPresenter ---- */
+
+TT_GUID(IID_IXamlUIPresenter_, 0xa714944a, 0x1619, 0x4fc6, 0xb3,0x1b, 0x89,0x51,0x2e,0xf0,0x22,0xa2);
+
+struct IXamlUIPresenter_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_RootElement(tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI put_RootElement(tt::IInspectable *value) = 0;
+    virtual HRESULT WINAPI get_ThemeKey(HSTRING *value) = 0;
+    virtual HRESULT WINAPI put_ThemeKey(HSTRING value) = 0;
+    virtual HRESULT WINAPI get_ThemeResourcesXaml(HSTRING *value) = 0;
+    virtual HRESULT WINAPI put_ThemeResourcesXaml(HSTRING value) = 0;
+    virtual HRESULT WINAPI SetSize(int32_t width, int32_t height) = 0;
+    virtual HRESULT WINAPI Render() = 0;
+    virtual HRESULT WINAPI Present() = 0;
+};
+
+class XamlUIPresenterImpl final : public IXamlUIPresenter_ {
+    LONG refs_ = 1;
+    AgileComPtr<tt::IUnknown> site_;
+    AgileComPtr<tt::IInspectable> root_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string theme_key_;
+    std::u16string theme_xaml_;
+    int32_t width_ = 0;
+    int32_t height_ = 0;
+    ~XamlUIPresenterImpl() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit XamlUIPresenterImpl(tt::IUnknown *site) { site_.set(site); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IXamlUIPresenter_) {
+            AddRef();
+            *ppv = static_cast<IXamlUIPresenter_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IXamlUIPresenter_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Xaml.Hosting.XamlUIPresenter", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_RootElement(tt::IInspectable **value) override
+    {
+        if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
+        *value = root_.get();
+        return S_OK;
+    }
+    HRESULT WINAPI put_RootElement(tt::IInspectable *value) override
+    {
+        if (value && !tt_probe_com_iface(value, 3)) return E_INVALIDARG;
+        root_.set(value);
+        return S_OK;
+    }
+    HRESULT WINAPI get_ThemeKey(HSTRING *value) override
+    {
+        std::u16string copy;
+        { tt::ScopedLock l(mu_); copy = theme_key_; }
+        return make_hstring_u16_out(copy, value);
+    }
+    HRESULT WINAPI put_ThemeKey(HSTRING value) override
+    {
+        std::u16string s;
+        if (!read_hstring_u16(value, s)) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        theme_key_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI get_ThemeResourcesXaml(HSTRING *value) override
+    {
+        std::u16string copy;
+        { tt::ScopedLock l(mu_); copy = theme_xaml_; }
+        return make_hstring_u16_out(copy, value);
+    }
+    HRESULT WINAPI put_ThemeResourcesXaml(HSTRING value) override
+    {
+        std::u16string s;
+        if (!read_hstring_u16(value, s)) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        theme_xaml_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSize(int32_t width, int32_t height) override
+    {
+        if (width < 0 || height < 0) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        width_ = width;
+        height_ = height;
+        return S_OK;
+    }
+    HRESULT WINAPI Render() override { return S_OK; }
+    HRESULT WINAPI Present() override { return S_OK; }
+};
+
+struct XamlGlobalModuleParams {
+    uint32_t cbSize;
+    uint32_t flags;
+    uint32_t errorContextTlsIndex;
+    uint32_t deferredInvokeDisabled;
+};
+
+static pthread_mutex_t g_xaml_override_mu = PTHREAD_MUTEX_INITIALIZER;
+static tt::IUnknown *g_xaml_metadata_provider = nullptr;
+static tt::IUnknown *g_xaml_resource_property_bag = nullptr;
+static uint32_t g_xaml_deferred_invoke_disabled = 0;
+static uint32_t g_xaml_error_context_tls = 0xFFFFFFFFu;
+static XamlGlobalModuleParams g_xaml_module_params = { sizeof(XamlGlobalModuleParams), 0u, 0xFFFFFFFFu, 0u };
+
+/* ---- windows.devices.radios state ---- */
+
+struct RadioDeviceEntry {
+    uint32_t state = 0; /* 0 = stopped, 1 = started */
+    std::u16string device_id;
+    void *callback = nullptr;
+    void *context = nullptr;
+};
+
+struct RadioMonitorEntry {
+    bool running = true;
+    void *callback = nullptr;
+    void *context = nullptr;
+};
+
+struct RadioState {
+    std::unordered_map<uintptr_t, RadioDeviceEntry> devices;
+    std::unordered_map<uintptr_t, RadioMonitorEntry> monitors;
+};
+
+static pthread_mutex_t g_radio_mu = PTHREAD_MUTEX_INITIALIZER;
+static RadioState *g_radio_state = nullptr;
+static uintptr_t g_radio_dev_seq = 0x52440000u;
+static uintptr_t g_radio_mon_seq = 0x524D0000u;
+
+static RadioState *ensure_radio_state_locked()
+{
+    if (!g_radio_state) g_radio_state = new (std::nothrow) RadioState();
+    return g_radio_state;
+}
+
+/* ---- windows.storage.applicationdata TempState cleanup helpers ---- */
+
+struct Win32FindDataW_ {
+    uint32_t dwFileAttributes;
+    uint32_t ftCreationTimeLo;
+    uint32_t ftCreationTimeHi;
+    uint32_t ftLastAccessTimeLo;
+    uint32_t ftLastAccessTimeHi;
+    uint32_t ftLastWriteTimeLo;
+    uint32_t ftLastWriteTimeHi;
+    uint32_t nFileSizeHigh;
+    uint32_t nFileSizeLow;
+    uint32_t dwReserved0;
+    uint32_t dwReserved1;
+    uint16_t cFileName[260];
+    uint16_t cAlternateFileName[14];
+};
+static_assert(sizeof(Win32FindDataW_) == 592, "WIN32_FIND_DATAW ABI size");
+
+static bool get_local_appdata_u16(std::u16string &out)
+{
+    out.clear();
+    auto fn = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
+    if (!fn) return false;
+    WCHAR buf[1024];
+    DWORD n = fn((const WCHAR *)u"LOCALAPPDATA", buf, 1024);
+    if (n == 0 || n >= 1024) return false;
+    out.assign((const char16_t *)buf, n);
+    while (!out.empty() && (out.back() == u'\\' || out.back() == u'/')) out.pop_back();
+    return !out.empty();
+}
+
+static void cleanup_dir_contents(const std::u16string &dir, int depth)
+{
+    if (depth > 16) return;
+    auto find_first = lookup_api<HANDLE (WINAPI *)(const WCHAR *, Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
+    auto find_next  = lookup_api<BOOL (WINAPI *)(HANDLE, Win32FindDataW_ *)>("kernel32", "FindNextFileW");
+    auto find_close = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+    auto set_attrs  = lookup_api<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
+    auto del_file   = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    auto rm_dir     = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
+    if (!find_first || !find_next || !find_close || !del_file || !rm_dir) return;
+
+    std::u16string pat = dir + u"\\*";
+    Win32FindDataW_ fd{};
+    HANDLE h = find_first((const WCHAR *)pat.c_str(), &fd);
+    if (h == (HANDLE)(intptr_t)-1) return;
+    do {
+        const char16_t *nm = (const char16_t *)fd.cFileName;
+        if ((nm[0] == u'.' && nm[1] == 0) || (nm[0] == u'.' && nm[1] == u'.' && nm[2] == 0)) continue;
+        if (fd.dwFileAttributes & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
+        std::u16string child = dir + u"\\" + nm;
+        if (fd.dwFileAttributes & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) {
+            cleanup_dir_contents(child, depth + 1);
+            rm_dir((const WCHAR *)child.c_str());
+        } else {
+            if ((fd.dwFileAttributes & 0x1u /* FILE_ATTRIBUTE_READONLY */) && set_attrs)
+                set_attrs((const WCHAR *)child.c_str(), 0x80u /* FILE_ATTRIBUTE_NORMAL */);
+            del_file((const WCHAR *)child.c_str());
+        }
+    } while (find_next(h, &fd));
+    find_close(h);
+}
+
+/* ---- appxdeploymentclient state ---- */
+
+struct AppxPackageRecord {
+    std::u16string full_name;
+    std::u16string family_name;
+    std::u16string install_location;
+    std::u16string metadata_root;
+    bool staged = false;
+    bool registered = false;
+    bool store_signed = false;
+    bool all_users_pbr = false;
+    bool fta_populated = false;
+    bool acls_repaired = false;
+    bool pri_generated = false;
+    uint32_t status_flags = 0;
+    std::vector<std::u16string> users;
+    std::vector<std::u16string> containers;
+    std::vector<std::u16string> content_groups;
+};
+
+struct AppxNotificationEntry {
+    uint64_t cookie = 0;
+    std::u16string user_sid;
+    std::u16string type_key;
+    void *callback = nullptr;
+    void *context = nullptr;
+};
+
+struct AppxRange {
+    uint64_t offset;
+    uint64_t length;
+};
+
+struct AppxApplicabilityInfo {
+    WCHAR *packageUri;
+    uint32_t applicability;
+    uint32_t flags;
+};
+
+struct AppxDownloadEntry {
+    std::u16string package_full_name;
+    std::u16string source_uri;
+    bool active = true;
+    std::vector<AppxRange> ranges;
+};
+
+struct AppxDataSourceEntry {
+    std::u16string source_name;
+    void *callback = nullptr;
+    void *context = nullptr;
+    bool running = false;
+    std::vector<AppxRange> ranges;
+};
+
+struct AppxDeployState {
+    std::unordered_map<std::u16string, AppxPackageRecord> packages; /* key: lower full_name */
+    std::unordered_map<std::u16string, bool> registered_families;   /* key: lower user|family */
+    std::unordered_map<std::u16string, bool> shared_local_folders;  /* key: lower family */
+    std::unordered_map<uint64_t, AppxNotificationEntry> notifications;
+    std::unordered_map<std::u16string, std::u16string> notif_payloads; /* key: lower user|type */
+    std::unordered_map<uintptr_t, AppxDownloadEntry> downloads;
+    std::unordered_map<uintptr_t, AppxDataSourceEntry> datasources;
+    uint64_t next_notif_cookie = 0;
+    uintptr_t next_dl_handle = 0x41500000u;
+    uintptr_t next_ds_handle = 0x44530000u;
+    uint32_t maintenance_runs = 0;
+    uint32_t recovery_runs = 0;
+    bool prestage_cleanup_armed = false;
+};
+
+static pthread_mutex_t g_appx_mu = PTHREAD_MUTEX_INITIALIZER;
+static AppxDeployState *g_appx_state = nullptr;
+
+static AppxDeployState *ensure_appx_state_locked()
+{
+    if (!g_appx_state) g_appx_state = new (std::nothrow) AppxDeployState();
+    return g_appx_state;
+}
+
+static bool lookup_kbase_pkg_path(const std::u16string &full, std::u16string &path_out)
+{
+    auto fn = lookup_api<LONG (WINAPI *)(const WCHAR *, uint32_t *, WCHAR *)>("kernelbase", "GetPackagePathByFullName");
+    if (!fn) return false;
+    uint32_t len = 0;
+    LONG r = fn((const WCHAR *)full.c_str(), &len, nullptr);
+    if (r != ERROR_INSUFFICIENT_BUFFER || len == 0 || len > 32768) return false;
+    std::u16string buf(len, u'\0');
+    r = fn((const WCHAR *)full.c_str(), &len, (WCHAR *)&buf[0]);
+    if (r != ERROR_SUCCESS) return false;
+    while (!buf.empty() && buf.back() == u'\0') buf.pop_back();
+    path_out = std::move(buf);
+    return true;
+}
+
+static bool lookup_kbase_family_first(const std::u16string &family, std::u16string &full_out)
+{
+    auto fn = lookup_api<LONG (WINAPI *)(const WCHAR *, uint32_t *, WCHAR **, uint32_t *, WCHAR *)>("kernelbase", "GetPackagesByPackageFamily");
+    if (!fn) return false;
+    uint32_t count = 0, buflen = 0;
+    LONG r = fn((const WCHAR *)family.c_str(), &count, nullptr, &buflen, nullptr);
+    if (r != ERROR_INSUFFICIENT_BUFFER || count == 0 || buflen == 0 || count > 4096 || buflen > 65536) return false;
+    std::vector<WCHAR *> ptrs(count);
+    std::vector<WCHAR> buf(buflen);
+    r = fn((const WCHAR *)family.c_str(), &count, ptrs.data(), &buflen, buf.data());
+    if (r != ERROR_SUCCESS || count == 0 || !ptrs[0]) return false;
+    full_out.assign((const char16_t *)ptrs[0]);
+    return true;
+}
+
+static uint32_t eval_pkg_applicability(const std::u16string &uri_or_name)
+{
+    std::u16string low = tt_u16_ascii_lower(uri_or_name);
+    if (low.find(u"_arm64_") != std::u16string::npos || low.find(u"_arm_") != std::u16string::npos)
+        return 0u; /* not applicable on x86/x64 */
+#if !TT_64
+    if (low.find(u"_x64_") != std::u16string::npos)
+        return 0u; /* 64-bit package not applicable on 32-bit process */
+#endif
+    return 1u; /* applicable */
+}
+
+static bool read_wstr_array(const WCHAR *const *arr, uint32_t count, std::vector<std::u16string> &out)
+{
+    out.clear();
+    if (count == 0) return true;
+    if (count > 1024 || !tt_probe_read_array(arr, count, sizeof(WCHAR *))) return false;
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; i++) {
+        std::u16string s;
+        if (!tt_read_guest_wstr(arr[i], s, 4096, false) || s.empty()) return false;
+        out.push_back(std::move(s));
+    }
+    return true;
+}
+
+static void add_unique_ci(std::vector<std::u16string> &vec, const std::u16string &val)
+{
+    for (const auto &e : vec) {
+        if (tt_u16_ieq(e, val)) return;
+    }
+    vec.push_back(val);
+}
+
+static bool create_shared_local_dir(const std::u16string &family, std::u16string *dir_out = nullptr)
+{
+    if (!is_safe_pkg_token(family)) return false;
+    std::u16string local_app;
+    if (!get_local_appdata_u16(local_app)) return false;
+    auto mk = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+    auto attrs = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (!mk || !attrs) return false;
+    std::u16string p1 = local_app + u"\\Packages";
+    std::u16string p2 = p1 + u"\\" + family;
+    std::u16string p3 = p2 + u"\\SharedLocal";
+    mk((const WCHAR *)p1.c_str(), nullptr);
+    mk((const WCHAR *)p2.c_str(), nullptr);
+    mk((const WCHAR *)p3.c_str(), nullptr);
+    DWORD a = attrs((const WCHAR *)p3.c_str());
+    if (a == 0xFFFFFFFFu || !(a & 0x10u)) return false;
+    if (dir_out) *dir_out = p3;
+    return true;
+}
+
+} // namespace tt_winrt_ext
+
+/* ---- windows.ui.xaml native exports (12) ---- */
+
+static WINAPI HRESULT tt_xaml_CreateString(const WCHAR *sourceString, uint32_t length, HSTRING *string)
+{
+    if (!string || !tt_mem_writable(string, sizeof(HSTRING))) return E_INVALIDARG;
+    *string = nullptr;
+    if (length > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)length, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+        if (!sourceString || !tt_mem_readable(sourceString, bytes)) return E_POINTER;
+    }
+    auto fn = tt_winrt_ext::lookup_api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString");
+    return fn ? fn(sourceString, length, string) : tt_winrt_ext::E_UNEXPECTED_;
+}
+
+static WINAPI HRESULT tt_xaml_DeleteString(HSTRING string)
+{
+    if (string && !tt_mem_readable(string, 16 + sizeof(void *))) return E_INVALIDARG;
+    auto fn = tt_winrt_ext::lookup_api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString");
+    return fn ? fn(string) : tt_winrt_ext::E_UNEXPECTED_;
+}
+
+static WINAPI uint32_t tt_xaml_GetStringLen(HSTRING string)
+{
+    if (!string || !tt_mem_readable(string, 16 + sizeof(void *))) return 0;
+    auto fn = tt_winrt_ext::lookup_api<uint32_t (WINAPI *)(HSTRING)>("combase", "WindowsGetStringLen");
+    return fn ? fn(string) : 0;
+}
+
+static WINAPI const WCHAR *tt_xaml_GetStringRawBuffer(HSTRING string, uint32_t *length)
+{
+    static const char16_t kEmptyW[] = u"";
+    if (length) {
+        if (!tt_mem_writable(length, sizeof(uint32_t))) return (const WCHAR *)kEmptyW;
+        *length = 0;
+    }
+    if (string && !tt_mem_readable(string, 16 + sizeof(void *))) return (const WCHAR *)kEmptyW;
+    auto fn = tt_winrt_ext::lookup_api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer");
+    return fn ? fn(string, length) : (const WCHAR *)kEmptyW;
+}
+
+static WINAPI HRESULT tt_xaml_InitializeXamlDiagnosticsEx(
+    const WCHAR *endPointName, DWORD pid, const WCHAR *wszDllXamlDiagnostics,
+    const WCHAR *wszTAPDllName, GUID tapClsid, const WCHAR *wszInitializationData)
+{
+    std::u16string ep, diag_dll, tap_dll, init_data;
+    if (!tt_read_guest_wstr(endPointName, ep, 4096, false) || ep.empty()) return E_INVALIDARG;
+    if (pid == 0) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszDllXamlDiagnostics, diag_dll, 4096, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszTAPDllName, tap_dll, 4096, false) || tap_dll.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszInitializationData, init_data, 32768, true)) return E_INVALIDARG;
+    static constexpr GUID kZeroGuid{};
+    if (memcmp(&tapClsid, &kZeroGuid, sizeof(GUID)) == 0) return E_INVALIDARG;
+    auto get_pid = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId");
+    if (!get_pid || pid != get_pid()) {
+        auto open_proc = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
+        auto close_h   = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        HANDLE hp = open_proc ? open_proc(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, pid) : nullptr;
+        if (!hp) return E_INVALIDARG;
+        if (close_h) close_h(hp);
+    }
+    /* Desktop Win32 process has no hosted UWP XAML visual tree diagnostics endpoint active. */
+    return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+}
+
+static WINAPI HRESULT tt_xaml_CreateXamlUIPresenter(tt::IUnknown *presentSite, tt::IInspectable **presenter)
+{
+    if (!tt_probe_out_ptr((void **)presenter)) return E_POINTER;
+    if (!presentSite || !tt_probe_com_iface(presentSite, 3)) return E_INVALIDARG;
+    auto *obj = new (std::nothrow) tt_winrt_ext::XamlUIPresenterImpl(presentSite);
+    if (!obj) return E_OUTOFMEMORY;
+    *presenter = obj;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_xaml_DisableDeferredInvoke(void)
+{
+    __atomic_store_n(&tt_winrt_ext::g_xaml_deferred_invoke_disabled, 1u, __ATOMIC_RELEASE);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_xaml_GetDependencyObjectAddress(tt::IUnknown *obj, uint64_t *address)
+{
+    if (!tt_probe_write_obj(address)) return E_POINTER;
+    *address = 0;
+    if (!obj || !tt_probe_com_iface(obj, 3)) return E_INVALIDARG;
+    void *canon = nullptr;
+    if (obj->QueryInterface(IID_IUnknown, &canon) == S_OK && canon) {
+        *address = (uint64_t)(uintptr_t)canon;
+        static_cast<tt::IUnknown *>(canon)->Release();
+        return S_OK;
+    }
+    *address = (uint64_t)(uintptr_t)obj;
+    return S_OK;
+}
+
+static WINAPI uint32_t tt_xaml_GetErrorContextIndex(void)
+{
+    uint32_t idx = __atomic_load_n(&tt_winrt_ext::g_xaml_error_context_tls, __ATOMIC_ACQUIRE);
+    if (idx != 0xFFFFFFFFu) return idx;
+    auto tls_alloc = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void)>("kernel32", "TlsAlloc");
+    auto tls_free  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(DWORD)>("kernel32", "TlsFree");
+    if (!tls_alloc) return 0xFFFFFFFFu;
+    DWORD fresh = tls_alloc();
+    if (fresh == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    uint32_t expected = 0xFFFFFFFFu;
+    if (__atomic_compare_exchange_n(&tt_winrt_ext::g_xaml_error_context_tls, &expected, (uint32_t)fresh,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return (uint32_t)fresh;
+    }
+    if (tls_free) tls_free(fresh);
+    return expected;
+}
+
+static WINAPI HRESULT tt_xaml_GetGlobalModuleParams(void **params)
+{
+    if (!tt_probe_out_ptr(params)) return E_POINTER;
+    uint32_t tls_idx = tt_xaml_GetErrorContextIndex();
+    uint32_t def_dis = __atomic_load_n(&tt_winrt_ext::g_xaml_deferred_invoke_disabled, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&tt_winrt_ext::g_xaml_module_params.errorContextTlsIndex, tls_idx, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_winrt_ext::g_xaml_module_params.deferredInvokeDisabled, def_dis, __ATOMIC_RELEASE);
+    *params = &tt_winrt_ext::g_xaml_module_params;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_xaml_OverrideXamlMetadataProvider(tt::IUnknown *provider)
+{
+    if (provider && !tt_probe_com_iface(provider, 3)) return E_INVALIDARG;
+    if (provider) provider->AddRef();
+    tt::IUnknown *old = nullptr;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_xaml_override_mu);
+        old = tt_winrt_ext::g_xaml_metadata_provider;
+        tt_winrt_ext::g_xaml_metadata_provider = provider;
+    }
+    if (old) old->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_xaml_OverrideXamlResourcePropertyBag(tt::IUnknown *bag)
+{
+    if (bag && !tt_probe_com_iface(bag, 3)) return E_INVALIDARG;
+    if (bag) bag->AddRef();
+    tt::IUnknown *old = nullptr;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_xaml_override_mu);
+        old = tt_winrt_ext::g_xaml_resource_property_bag;
+        tt_winrt_ext::g_xaml_resource_property_bag = bag;
+    }
+    if (old) old->Release();
+    return S_OK;
+}
+
+/* ---- windows.devices.radios native exports (6) ---- */
+
+static WINAPI HRESULT tt_RadioDeviceCreate(const WCHAR *deviceId, void *callback, void *context, HANDLE *radioHandle)
+{
+    if (!tt_probe_out_ptr((void **)radioHandle)) return E_POINTER;
+    std::u16string id;
+    if (!tt_read_guest_wstr(deviceId, id, 1024, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    auto *st = tt_winrt_ext::ensure_radio_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    uintptr_t h = ++tt_winrt_ext::g_radio_dev_seq;
+    st->devices.emplace(h, tt_winrt_ext::RadioDeviceEntry{ 0u, std::move(id), callback, context });
+    *radioHandle = (HANDLE)h;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_RadioDeviceStart(HANDLE radioHandle)
+{
+    if (!radioHandle) return tt_winrt_ext::E_HANDLE_;
+    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    if (!tt_winrt_ext::g_radio_state) return tt_winrt_ext::E_HANDLE_;
+    auto it = tt_winrt_ext::g_radio_state->devices.find((uintptr_t)radioHandle);
+    if (it == tt_winrt_ext::g_radio_state->devices.end()) return tt_winrt_ext::E_HANDLE_;
+    it->second.state = 1u;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_RadioDeviceStop(HANDLE radioHandle)
+{
+    if (!radioHandle) return tt_winrt_ext::E_HANDLE_;
+    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    if (!tt_winrt_ext::g_radio_state) return tt_winrt_ext::E_HANDLE_;
+    auto it = tt_winrt_ext::g_radio_state->devices.find((uintptr_t)radioHandle);
+    if (it == tt_winrt_ext::g_radio_state->devices.end()) return tt_winrt_ext::E_HANDLE_;
+    it->second.state = 0u;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_RadioDeviceDelete(HANDLE radioHandle)
+{
+    if (!radioHandle) return tt_winrt_ext::E_HANDLE_;
+    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    if (!tt_winrt_ext::g_radio_state) return tt_winrt_ext::E_HANDLE_;
+    if (tt_winrt_ext::g_radio_state->devices.erase((uintptr_t)radioHandle) == 0)
+        return tt_winrt_ext::E_HANDLE_;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_StartRadioMonitor(void *callback, void *context, HANDLE *monitorHandle)
+{
+    if (!tt_probe_out_ptr((void **)monitorHandle)) return E_POINTER;
+    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    auto *st = tt_winrt_ext::ensure_radio_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    uintptr_t h = ++tt_winrt_ext::g_radio_mon_seq;
+    st->monitors.emplace(h, tt_winrt_ext::RadioMonitorEntry{ true, callback, context });
+    *monitorHandle = (HANDLE)h;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_StopRadioMonitor(HANDLE monitorHandle)
+{
+    if (!monitorHandle) return tt_winrt_ext::E_HANDLE_;
+    tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
+    if (!tt_winrt_ext::g_radio_state) return tt_winrt_ext::E_HANDLE_;
+    if (tt_winrt_ext::g_radio_state->monitors.erase((uintptr_t)monitorHandle) == 0)
+        return tt_winrt_ext::E_HANDLE_;
+    return S_OK;
+}
+
+/* ---- windows.perception.stub native exports (2) ---- */
+
+TT_GUID(CLSID_PerceptionPSFactory_, 0x9190e275, 0x7051, 0x454e, 0x9b,0x8e, 0x8f,0xe4,0x8c,0xb2,0x81,0x49);
+static const void *const g_perception_pfi_list[] = { nullptr };
+
+static WINAPI HRESULT tt_perception_GetActivationFactory(HSTRING cls, tt::IActivationFactory **out)
+{
+    return tt_win_perception_DllGetActivationFactory(cls, out);
+}
+
+static WINAPI void tt_perception_GetProxyDllInfo(const void ***ppProxyFileInfo, const GUID **ppClsid)
+{
+    if (ppProxyFileInfo && tt_mem_writable(ppProxyFileInfo, sizeof(*ppProxyFileInfo)))
+        *ppProxyFileInfo = (const void **)g_perception_pfi_list;
+    if (ppClsid && tt_mem_writable(ppClsid, sizeof(*ppClsid)))
+        *ppClsid = &CLSID_PerceptionPSFactory_;
+}
+
+/* ---- windows.storage.applicationdata native export (1) ---- */
+
+static WINAPI HRESULT tt_appdata_CleanupTemporaryState(void)
+{
+    std::u16string local_app;
+    if (!tt_winrt_ext::get_local_appdata_u16(local_app)) return S_OK;
+    auto find_first = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(const WCHAR *, tt_winrt_ext::Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
+    auto find_next  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE, tt_winrt_ext::Win32FindDataW_ *)>("kernel32", "FindNextFileW");
+    auto find_close = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FindClose");
+    auto attrs      = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (!find_first || !find_next || !find_close || !attrs) return S_OK;
+
+    std::u16string pkgs = local_app + u"\\Packages";
+    DWORD pa = attrs((const WCHAR *)pkgs.c_str());
+    if (pa == 0xFFFFFFFFu || !(pa & 0x10u) || (pa & 0x400u)) return S_OK;
+
+    std::u16string pat = pkgs + u"\\*";
+    tt_winrt_ext::Win32FindDataW_ fd{};
+    HANDLE h = find_first((const WCHAR *)pat.c_str(), &fd);
+    if (h == (HANDLE)(intptr_t)-1) return S_OK;
+    do {
+        const char16_t *nm = (const char16_t *)fd.cFileName;
+        if ((nm[0] == u'.' && nm[1] == 0) || (nm[0] == u'.' && nm[1] == u'.' && nm[2] == 0)) continue;
+        if (!(fd.dwFileAttributes & 0x10u) || (fd.dwFileAttributes & 0x400u)) continue;
+        std::u16string ts = pkgs + u"\\" + nm + u"\\TempState";
+        DWORD ta = attrs((const WCHAR *)ts.c_str());
+        if (ta != 0xFFFFFFFFu && (ta & 0x10u) && !(ta & 0x400u))
+            tt_winrt_ext::cleanup_dir_contents(ts, 0);
+    } while (find_next(h, &fd));
+    find_close(h);
+    return S_OK;
+}
+
+/* ---- appxdeploymentclient native exports (77) ---- */
+
+static WINAPI HRESULT tt_appx_IsPackageInstalled(const WCHAR *packageFullName, BOOL *isInstalled)
+{
+    if (!tt_probe_write_obj(isInstalled)) return E_POINTER;
+    *isInstalled = FALSE;
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string key = tt_u16_ascii_lower(full);
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(key);
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.registered || it->second.staged)) {
+                *isInstalled = TRUE;
+                return S_OK;
+            }
+        }
+    }
+    std::u16string path;
+    if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) *isInstalled = TRUE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxGetPackageInstalledLocation(const WCHAR *packageFullName, WCHAR **installedLocation)
+{
+    if (!tt_probe_out_ptr((void **)installedLocation)) return E_POINTER;
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string path;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && !it->second.install_location.empty())
+                path = it->second.install_location;
+        }
+    }
+    if (path.empty() && !tt_winrt_ext::lookup_kbase_pkg_path(full, path))
+        return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)path.c_str());
+    if (!dup) return E_OUTOFMEMORY;
+    *installedLocation = dup;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxGetStagedPackageFullNameFromFamilyName(const WCHAR *packageFamilyName, WCHAR **packageFullName)
+{
+    if (!tt_probe_out_ptr((void **)packageFullName)) return E_POINTER;
+    std::u16string fam;
+    if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
+    std::u16string found;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            for (const auto &kv : tt_winrt_ext::g_appx_state->packages) {
+                if ((kv.second.staged || kv.second.registered) && tt_u16_ieq(kv.second.family_name, fam)) {
+                    found = kv.second.full_name;
+                    break;
+                }
+            }
+        }
+    }
+    if (found.empty() && !tt_winrt_ext::lookup_kbase_family_first(fam, found))
+        return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)found.c_str());
+    if (!dup) return E_OUTOFMEMORY;
+    *packageFullName = dup;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxIsStagedPackageStoreSigned(const WCHAR *packageFullName, BOOL *isStoreSigned)
+{
+    if (!tt_probe_write_obj(isStoreSigned)) return E_POINTER;
+    *isStoreSigned = FALSE;
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != tt_winrt_ext::g_appx_state->packages.end()) {
+                *isStoreSigned = it->second.store_signed ? TRUE : FALSE;
+                return S_OK;
+            }
+        }
+    }
+    std::u16string path;
+    if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) return S_OK;
+    return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+}
+
+static WINAPI HRESULT tt_appx_GetPackageRegistrationStatusForUser(const WCHAR *userSid, const WCHAR *packageFullName, uint32_t *status)
+{
+    if (!tt_probe_write_obj(status)) return E_POINTER;
+    *status = 0u;
+    std::u16string sid, full;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && it->second.registered) {
+                if (sid.empty() || it->second.users.empty()) {
+                    *status = 1u;
+                    return S_OK;
+                }
+                for (const auto &u : it->second.users) {
+                    if (tt_u16_ieq(u, sid)) { *status = 1u; return S_OK; }
+                }
+            }
+        }
+    }
+    std::u16string path;
+    if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) *status = 1u;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetPackageRegistrationStatusForUserAndDefaultAccount(
+    const WCHAR *userSid, const WCHAR *packageFullName, uint32_t *userStatus, uint32_t *defaultAccountStatus)
+{
+    if (!tt_probe_write_obj(userStatus) || !tt_probe_write_obj(defaultAccountStatus)) return E_POINTER;
+    *userStatus = 0u;
+    *defaultAccountStatus = 0u;
+    HRESULT hr = tt_appx_GetPackageRegistrationStatusForUser(userSid, packageFullName, userStatus);
+    if (hr < 0) return hr;
+    std::u16string full;
+    if (tt_read_guest_wstr(packageFullName, full, 512, false)) {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != tt_winrt_ext::g_appx_state->packages.end() && it->second.all_users_pbr)
+                *defaultAccountStatus = 1u;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_HasPackageFamilyBeenRegisteredForUser(const WCHAR *userSid, const WCHAR *packageFamilyName, BOOL *hasBeenRegistered)
+{
+    if (!tt_probe_write_obj(hasBeenRegistered)) return E_POINTER;
+    *hasBeenRegistered = FALSE;
+    std::u16string sid, fam;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
+    std::u16string lf = tt_u16_ascii_lower(fam);
+    std::u16string ls = tt_u16_ascii_lower(sid);
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            if (tt_winrt_ext::g_appx_state->registered_families.count(ls + u"|" + lf) ||
+                tt_winrt_ext::g_appx_state->registered_families.count(u"|" + lf)) {
+                *hasBeenRegistered = TRUE;
+                return S_OK;
+            }
+        }
+    }
+    std::u16string full;
+    if (tt_winrt_ext::lookup_kbase_family_first(fam, full)) *hasBeenRegistered = TRUE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetMetadataRootForPackage(const WCHAR *packageFullName, WCHAR **metadataRoot)
+{
+    if (!tt_probe_out_ptr((void **)metadataRoot)) return E_POINTER;
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string root;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != tt_winrt_ext::g_appx_state->packages.end()) {
+                root = !it->second.metadata_root.empty()
+                    ? it->second.metadata_root
+                    : (it->second.install_location + u"\\AppxMetadata");
+            }
+        }
+    }
+    if (root.empty()) {
+        std::u16string path;
+        if (!tt_winrt_ext::lookup_kbase_pkg_path(full, path))
+            return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+        root = path + u"\\AppxMetadata";
+    }
+    WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)root.c_str());
+    if (!dup) return E_OUTOFMEMORY;
+    *metadataRoot = dup;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_IsPackageMetadataUnderSystemMetadata(const WCHAR *packageFullName, BOOL *isUnderSystemMetadata)
+{
+    if (!tt_probe_write_obj(isUnderSystemMetadata)) return E_POINTER;
+    *isUnderSystemMetadata = FALSE;
+    WCHAR *root = nullptr;
+    HRESULT hr = tt_appx_GetMetadataRootForPackage(packageFullName, &root);
+    if (hr < 0) return hr;
+    std::u16string low = tt_u16_ascii_lower((const char16_t *)root);
+    tt_CoTaskMemFree(root);
+    if (low.find(u"\\windows\\systemapps") != std::u16string::npos ||
+        low.find(u"\\programdata\\microsoft\\windows\\apprepository") != std::u16string::npos)
+        *isUnderSystemMetadata = TRUE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_IsSharedAppsEnabled(BOOL *isEnabled)
+{
+    if (!tt_probe_write_obj(isEnabled)) return E_POINTER;
+    *isEnabled = FALSE;
+    auto reg_get = tt_winrt_ext::lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    if (reg_get) {
+        DWORD val = 0, cb = sizeof(val);
+        HANDLE hklm = (HANDLE)(ULONG_PTR)(LONG_PTR)(LONG)0x80000002;
+        if (reg_get(hklm, (const WCHAR *)u"Software\\Policies\\Microsoft\\Windows\\Appx",
+                    (const WCHAR *)u"SharedAppsEnabled", 0x10u /* RRF_RT_REG_DWORD */, nullptr, &val, &cb) == ERROR_SUCCESS)
+            *isEnabled = val ? TRUE : FALSE;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_CheckComCallerHasCapabilities(const WCHAR *const *capabilities, uint32_t capabilityCount, BOOL *hasCapabilities)
+{
+    if (!tt_probe_write_obj(hasCapabilities)) return E_POINTER;
+    *hasCapabilities = FALSE;
+    std::vector<std::u16string> caps;
+    if (!tt_winrt_ext::read_wstr_array(capabilities, capabilityCount, caps)) return E_INVALIDARG;
+    /* Unpackaged desktop Win32 caller holds full trust rather than a restricted AppContainer token. */
+    *hasCapabilities = TRUE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCHAR *userSid, uint32_t *packageCount, void **packages)
+{
+    if (!tt_probe_write_obj(packageCount) || !tt_probe_out_ptr(packages)) return E_POINTER;
+    *packageCount = 0u;
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    std::vector<std::u16string> pending;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            for (const auto &kv : tt_winrt_ext::g_appx_state->packages) {
+                if (kv.second.staged && !kv.second.registered)
+                    pending.push_back(kv.second.full_name);
+            }
+        }
+    }
+    if (pending.empty()) return S_OK;
+    WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(pending.size() * sizeof(WCHAR *));
+    if (!arr) return E_OUTOFMEMORY;
+    for (size_t i = 0; i < pending.size(); i++) {
+        arr[i] = tt_co_wcsdup_alloc((const WCHAR *)pending[i].c_str());
+        if (!arr[i]) {
+            for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(arr[j]);
+            tt_CoTaskMemFree(arr);
+            return E_OUTOFMEMORY;
+        }
+    }
+    *packageCount = (uint32_t)pending.size();
+    *packages = arr;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_ClientDeleteAllPackagesFromMainPackageArray(uint32_t packageCount, void *packages)
+{
+    if (packageCount == 0 || !packages) return S_OK;
+    if (packageCount > 65536u || !tt_probe_read_array(packages, packageCount, sizeof(WCHAR *))) return E_INVALIDARG;
+    WCHAR **arr = (WCHAR **)packages;
+    for (uint32_t i = 0; i < packageCount; i++) {
+        if (arr[i]) tt_CoTaskMemFree(arr[i]);
+    }
+    tt_CoTaskMemFree(packages);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_VerifyPackage(const WCHAR *packagePath, uint32_t flags)
+{
+    if (flags & 0xFFFF0000u) return E_INVALIDARG;
+    std::u16string path;
+    if (!tt_read_guest_wstr(packagePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state &&
+            tt_winrt_ext::g_appx_state->packages.count(tt_u16_ascii_lower(path)))
+            return S_OK;
+    }
+    auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu) return S_OK;
+    return tt_winrt_ext::HRESULT_FILE_NOT_FOUND_;
+}
+
+static WINAPI HRESULT tt_appx_AppxStagePackage(
+    const WCHAR *packageUri, const WCHAR *const *depUris, uint32_t depCount, uint32_t deploymentOptions, const WCHAR *volumeKey)
+{
+    (void)deploymentOptions;
+    std::u16string uri, vol;
+    std::vector<std::u16string> deps;
+    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_winrt_ext::read_wstr_array(depUris, depCount, deps)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(volumeKey, vol, 256, true)) return E_INVALIDARG;
+    std::u16string key = tt_u16_ascii_lower(uri);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto &rec = st->packages[key];
+    rec.full_name = uri;
+    rec.family_name = tt_winrt_ext::extract_family_name(uri);
+    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + uri;
+    rec.staged = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxRegisterPackage(
+    const WCHAR *manifestPath, const WCHAR *const *depPaths, uint32_t depCount, uint32_t deploymentOptions)
+{
+    (void)deploymentOptions;
+    std::u16string path;
+    std::vector<std::u16string> deps;
+    if (!tt_read_guest_wstr(manifestPath, path, 4096, false) || path.empty()) return E_INVALIDARG;
+    if (!tt_winrt_ext::read_wstr_array(depPaths, depCount, deps)) return E_INVALIDARG;
+    std::u16string key = tt_u16_ascii_lower(path);
+    std::u16string fam = tt_winrt_ext::extract_family_name(path);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto &rec = st->packages[key];
+    rec.full_name = path;
+    rec.family_name = fam;
+    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + path;
+    rec.staged = true;
+    rec.registered = true;
+    st->registered_families[u"|" + tt_u16_ascii_lower(fam)] = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxPreRegisterPackage(const WCHAR *packageFullName, const WCHAR *userSid)
+{
+    std::u16string full, sid;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    std::u16string key = tt_u16_ascii_lower(full);
+    std::u16string fam = tt_winrt_ext::extract_family_name(full);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto &rec = st->packages[key];
+    rec.full_name = full;
+    rec.family_name = fam;
+    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + full;
+    rec.staged = true;
+    rec.registered = true;
+    if (!sid.empty()) tt_winrt_ext::add_unique_ci(rec.users, sid);
+    st->registered_families[tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam)] = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxPreRegisterAllInboxPackages(const WCHAR *userSid)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxDestagePackage(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    if (tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full)) == 0)
+        return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxRemovePackageForUserSid(const WCHAR *packageFullName, const WCHAR *userSid)
+{
+    std::u16string full, sid;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+    if (it == tt_winrt_ext::g_appx_state->packages.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    if (sid.empty()) {
+        it->second.users.clear();
+        it->second.registered = false;
+    } else {
+        auto &u = it->second.users;
+        u.erase(std::remove_if(u.begin(), u.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, sid); }), u.end());
+        if (u.empty()) it->second.registered = false;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxRemovePackageForAllUsers(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    if (tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full)) == 0)
+        return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxRequestRemovePackageForUser(const WCHAR *packageFullName, const WCHAR *userSid)
+{
+    return tt_appx_AppxRemovePackageForUserSid(packageFullName, userSid);
+}
+
+static WINAPI HRESULT tt_appx_AppxRemoveAllPackagesForUserSid(const WCHAR *userSid)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, false) || sid.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (tt_winrt_ext::g_appx_state) {
+        for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
+            auto &u = kv.second.users;
+            u.erase(std::remove_if(u.begin(), u.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, sid); }), u.end());
+            if (u.empty()) kv.second.registered = false;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxAddPackageToAllUserStoreForPbr(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string key = tt_u16_ascii_lower(full);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto &rec = st->packages[key];
+    rec.full_name = full;
+    rec.family_name = tt_winrt_ext::extract_family_name(full);
+    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + full;
+    rec.staged = true;
+    rec.all_users_pbr = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxDeletePackageFiles(const WCHAR *packageFullName, const WCHAR *packagePath)
+{
+    std::u16string full, path;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packagePath, path, 4096, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxValidatePackagesWithOptions(const WCHAR *const *packageFullNames, uint32_t count, uint32_t options)
+{
+    if (options & 0xFFFF0000u) return E_INVALIDARG;
+    std::vector<std::u16string> names;
+    if (!tt_winrt_ext::read_wstr_array(packageFullNames, count, names)) return E_INVALIDARG;
+    for (const auto &full : names) {
+        BOOL inst = FALSE;
+        HRESULT hr = tt_appx_IsPackageInstalled((const WCHAR *)full.c_str(), &inst);
+        if (hr < 0) return hr;
+        if (!inst) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxValidatePackages(const WCHAR *const *packageFullNames, uint32_t count)
+{
+    return tt_appx_AppxValidatePackagesWithOptions(packageFullNames, count, 0u);
+}
+
+static WINAPI HRESULT tt_appx_EnsurePackageFamilyIsRegisteredBeforeActivation(const WCHAR *packageFamilyName, const WCHAR *userSid)
+{
+    std::u16string fam, sid;
+    if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
+                if (tt_u16_ieq(kv.second.family_name, fam)) {
+                    kv.second.registered = true;
+                    if (!sid.empty()) tt_winrt_ext::add_unique_ci(kv.second.users, sid);
+                    tt_winrt_ext::g_appx_state->registered_families[tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam)] = true;
+                    return S_OK;
+                }
+            }
+        }
+    }
+    std::u16string full;
+    if (tt_winrt_ext::lookup_kbase_family_first(fam, full)) return S_OK;
+    return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+}
+
+static WINAPI HRESULT tt_appx_PreRegisterPackagesInContainer(const WCHAR *containerId, const WCHAR *const *packageFullNames, uint32_t count)
+{
+    std::u16string cid;
+    std::vector<std::u16string> names;
+    if (!tt_read_guest_wstr(containerId, cid, 256, false) || cid.empty()) return E_INVALIDARG;
+    if (!tt_winrt_ext::read_wstr_array(packageFullNames, count, names)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    for (const auto &full : names) {
+        auto &rec = st->packages[tt_u16_ascii_lower(full)];
+        rec.full_name = full;
+        rec.family_name = tt_winrt_ext::extract_family_name(full);
+        rec.staged = true;
+        rec.registered = true;
+        tt_winrt_ext::add_unique_ci(rec.containers, cid);
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_EnsurePackageFamiliesAreRegisteredInContainer(const WCHAR *containerId, const WCHAR *const *familyNames, uint32_t count)
+{
+    std::u16string cid;
+    std::vector<std::u16string> fams;
+    if (!tt_read_guest_wstr(containerId, cid, 256, false) || cid.empty()) return E_INVALIDARG;
+    if (!tt_winrt_ext::read_wstr_array(familyNames, count, fams)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    for (const auto &fam : fams) {
+        for (auto &kv : st->packages) {
+            if (tt_u16_ieq(kv.second.family_name, fam)) {
+                kv.second.registered = true;
+                tt_winrt_ext::add_unique_ci(kv.second.containers, cid);
+            }
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RemovePackageFromContainer(const WCHAR *containerId, const WCHAR *packageFullName)
+{
+    std::u16string cid, full;
+    if (!tt_read_guest_wstr(containerId, cid, 256, false) || cid.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+    if (it == tt_winrt_ext::g_appx_state->packages.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    auto &c = it->second.containers;
+    c.erase(std::remove_if(c.begin(), c.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, cid); }), c.end());
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxCreateSharedLocalFolderForFamilyName(const WCHAR *packageFamilyName)
+{
+    std::u16string fam;
+    if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || !tt_winrt_ext::is_safe_pkg_token(fam))
+        return E_INVALIDARG;
+    tt_winrt_ext::create_shared_local_dir(fam);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->shared_local_folders[tt_u16_ascii_lower(fam)] = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxCreateSharedLocalFolder(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || !tt_winrt_ext::is_safe_pkg_token(full))
+        return E_INVALIDARG;
+    std::u16string fam = tt_winrt_ext::extract_family_name(full);
+    return tt_appx_AppxCreateSharedLocalFolderForFamilyName((const WCHAR *)fam.c_str());
+}
+
+static WINAPI HRESULT tt_appx_AppxDoesSharedLocalFolderExistForFamilyName(const WCHAR *packageFamilyName, BOOL *exists)
+{
+    if (!tt_probe_write_obj(exists)) return E_POINTER;
+    *exists = FALSE;
+    std::u16string fam;
+    if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || !tt_winrt_ext::is_safe_pkg_token(fam))
+        return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state && tt_winrt_ext::g_appx_state->shared_local_folders.count(tt_u16_ascii_lower(fam))) {
+            *exists = TRUE;
+            return S_OK;
+        }
+    }
+    std::u16string local_app;
+    if (tt_winrt_ext::get_local_appdata_u16(local_app)) {
+        auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+        std::u16string p = local_app + u"\\Packages\\" + fam + u"\\SharedLocal";
+        if (attrs) {
+            DWORD a = attrs((const WCHAR *)p.c_str());
+            if (a != 0xFFFFFFFFu && (a & 0x10u)) *exists = TRUE;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetApplicability(const WCHAR *packageUri, uint32_t *applicability)
+{
+    if (!tt_probe_write_obj(applicability)) return E_POINTER;
+    *applicability = 0u;
+    std::u16string uri;
+    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    *applicability = tt_winrt_ext::eval_pkg_applicability(uri);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetApplicability2(const WCHAR *packageUri, const WCHAR *targetPlatform, uint32_t *applicability)
+{
+    if (!tt_probe_write_obj(applicability)) return E_POINTER;
+    *applicability = 0u;
+    std::u16string uri, plat;
+    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(targetPlatform, plat, 256, true)) return E_INVALIDARG;
+    *applicability = tt_winrt_ext::eval_pkg_applicability(uri);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetApplicability4(const WCHAR *packageUri, uint32_t flags, const WCHAR *targetPlatform, uint32_t *applicability)
+{
+    if (flags & 0xFFFF0000u) return E_INVALIDARG;
+    return tt_appx_GetApplicability2(packageUri, targetPlatform, applicability);
+}
+
+static WINAPI HRESULT tt_appx_GetApplicability5(
+    const WCHAR *packageUri, uint32_t flags, const WCHAR *targetPlatform, void **applicabilityInfo, uint32_t *infoCount)
+{
+    if (!tt_probe_out_ptr(applicabilityInfo) || !tt_probe_write_obj(infoCount)) return E_POINTER;
+    *infoCount = 0u;
+    if (flags & 0xFFFF0000u) return E_INVALIDARG;
+    std::u16string uri, plat;
+    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(targetPlatform, plat, 256, true)) return E_INVALIDARG;
+    auto *info = (tt_winrt_ext::AppxApplicabilityInfo *)tt_CoTaskMemAlloc(sizeof(tt_winrt_ext::AppxApplicabilityInfo));
+    if (!info) return E_OUTOFMEMORY;
+    info->packageUri = tt_co_wcsdup_alloc((const WCHAR *)uri.c_str());
+    if (!info->packageUri) { tt_CoTaskMemFree(info); return E_OUTOFMEMORY; }
+    info->applicability = tt_winrt_ext::eval_pkg_applicability(uri);
+    info->flags = flags;
+    *applicabilityInfo = info;
+    *infoCount = 1u;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_DeleteApplicabilityInfoArray(uint32_t count, void *applicabilityInfo)
+{
+    if (count == 0 || !applicabilityInfo) return S_OK;
+    if (count > 65536u || !tt_probe_read_array(applicabilityInfo, count, sizeof(tt_winrt_ext::AppxApplicabilityInfo)))
+        return E_INVALIDARG;
+    auto *arr = (tt_winrt_ext::AppxApplicabilityInfo *)applicabilityInfo;
+    for (uint32_t i = 0; i < count; i++) {
+        if (arr[i].packageUri) tt_CoTaskMemFree(arr[i].packageUri);
+    }
+    tt_CoTaskMemFree(applicabilityInfo);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePath, uint32_t *count, WCHAR ***packageNames)
+{
+    if (!tt_probe_write_obj(count) || !tt_probe_out_ptr((void **)packageNames)) return E_POINTER;
+    *count = 0u;
+    std::u16string path;
+    if (!tt_read_guest_wstr(bundlePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
+    auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    bool exists = (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu);
+    if (!exists) {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        exists = tt_winrt_ext::g_appx_state && tt_winrt_ext::g_appx_state->packages.count(tt_u16_ascii_lower(path));
+    }
+    if (!exists) return tt_winrt_ext::HRESULT_FILE_NOT_FOUND_;
+    WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(sizeof(WCHAR *));
+    if (!arr) return E_OUTOFMEMORY;
+    arr[0] = tt_co_wcsdup_alloc((const WCHAR *)path.c_str());
+    if (!arr[0]) { tt_CoTaskMemFree(arr); return E_OUTOFMEMORY; }
+    *count = 1u;
+    *packageNames = arr;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetPackageApplicabilityForUserLogon(const WCHAR *userSid, const WCHAR *packageFullName, uint32_t *applicability)
+{
+    if (!tt_probe_write_obj(applicability)) return E_POINTER;
+    *applicability = 0u;
+    std::u16string sid, full;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    *applicability = tt_winrt_ext::eval_pkg_applicability(full);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RegisterNotificationForUser(
+    const WCHAR *userSid, const WCHAR *notificationType, void *callback, void *context, uint64_t *cookie)
+{
+    if (!tt_probe_write_obj(cookie)) return E_POINTER;
+    *cookie = 0u;
+    std::u16string sid, type;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    uint64_t c = ++st->next_notif_cookie;
+    st->notifications.emplace(c, tt_winrt_ext::AppxNotificationEntry{ c, tt_u16_ascii_lower(sid), tt_u16_ascii_lower(type), callback, context });
+    *cookie = c;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RegisterNotification(const WCHAR *notificationType, void *callback, void *context, uint64_t *cookie)
+{
+    return tt_appx_RegisterNotificationForUser(nullptr, notificationType, callback, context, cookie);
+}
+
+static WINAPI HRESULT tt_appx_UnregisterNotificationForUser(const WCHAR *userSid, uint64_t cookie)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (cookie == 0) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    auto it = tt_winrt_ext::g_appx_state->notifications.find(cookie);
+    if (it == tt_winrt_ext::g_appx_state->notifications.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    if (!sid.empty() && !tt_u16_ieq(it->second.user_sid, sid)) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    tt_winrt_ext::g_appx_state->notifications.erase(it);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UnregisterNotification(uint64_t cookie)
+{
+    return tt_appx_UnregisterNotificationForUser(nullptr, cookie);
+}
+
+static WINAPI HRESULT tt_appx_GetNotificationPayloadForUser(const WCHAR *userSid, const WCHAR *notificationType, WCHAR **payload)
+{
+    if (!tt_probe_out_ptr((void **)payload)) return E_POINTER;
+    std::u16string sid, type;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(notificationType, type, 256, false) || type.empty()) return E_INVALIDARG;
+    std::u16string found;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            std::u16string k1 = tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(type);
+            std::u16string k2 = u"|" + tt_u16_ascii_lower(type);
+            auto it = tt_winrt_ext::g_appx_state->notif_payloads.find(k1);
+            if (it == tt_winrt_ext::g_appx_state->notif_payloads.end())
+                it = tt_winrt_ext::g_appx_state->notif_payloads.find(k2);
+            if (it != tt_winrt_ext::g_appx_state->notif_payloads.end()) found = it->second;
+        }
+    }
+    if (found.empty()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+    WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)found.c_str());
+    if (!dup) return E_OUTOFMEMORY;
+    *payload = dup;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_GetNotificationPayload(const WCHAR *notificationType, WCHAR **payload)
+{
+    return tt_appx_GetNotificationPayloadForUser(nullptr, notificationType, payload);
+}
+
+static WINAPI HRESULT tt_appx_NotifyPackageStatusChanged(const WCHAR *packageFullName, uint32_t statusChange)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    char num[32];
+    snprintf(num, sizeof(num), ":status=%u", statusChange);
+    std::u16string payload = full;
+    for (const char *p = num; *p; p++) payload.push_back((char16_t)*p);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto it = st->packages.find(tt_u16_ascii_lower(full));
+    if (it != st->packages.end()) it->second.status_flags = statusChange;
+    st->notif_payloads[u"|packagestatuschanged"] = payload;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateAgentCreateDownload(const WCHAR *packageFullName, const WCHAR *sourceUri, HANDLE *downloadHandle)
+{
+    if (!tt_probe_out_ptr((void **)downloadHandle)) return E_POINTER;
+    std::u16string full, uri;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(sourceUri, uri, 4096, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    uintptr_t h = ++st->next_dl_handle;
+    st->downloads.emplace(h, tt_winrt_ext::AppxDownloadEntry{ std::move(full), std::move(uri), true, {} });
+    *downloadHandle = (HANDLE)h;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadingPackageCount(uint32_t *count)
+{
+    if (!tt_probe_write_obj(count)) return E_POINTER;
+    uint32_t active = 0;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            for (const auto &kv : tt_winrt_ext::g_appx_state->downloads) {
+                if (kv.second.active) active++;
+            }
+        }
+    }
+    *count = active;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateAgentGetDownloadRanges(HANDLE downloadHandle, uint32_t *rangeCount, void **ranges)
+{
+    if (!tt_probe_write_obj(rangeCount) || !tt_probe_out_ptr(ranges)) return E_POINTER;
+    *rangeCount = 0u;
+    if (!downloadHandle) return tt_winrt_ext::E_HANDLE_;
+    std::vector<tt_winrt_ext::AppxRange> copy;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
+        auto it = tt_winrt_ext::g_appx_state->downloads.find((uintptr_t)downloadHandle);
+        if (it == tt_winrt_ext::g_appx_state->downloads.end()) return tt_winrt_ext::E_HANDLE_;
+        copy = it->second.ranges;
+    }
+    if (copy.empty()) return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul(copy.size(), sizeof(tt_winrt_ext::AppxRange), &bytes)) return E_OUTOFMEMORY;
+    void *mem = tt_CoTaskMemAlloc(bytes);
+    if (!mem) return E_OUTOFMEMORY;
+    memcpy(mem, copy.data(), bytes);
+    *rangeCount = (uint32_t)copy.size();
+    *ranges = mem;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateAgentFreeDownloadRanges(void *ranges)
+{
+    if (ranges) tt_CoTaskMemFree(ranges);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateAgentCancelAllDownloads(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->downloads.clear();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateDataSourceRegister(const WCHAR *sourceName, void *callback, void *context, HANDLE *dataSourceHandle)
+{
+    if (!tt_probe_out_ptr((void **)dataSourceHandle)) return E_POINTER;
+    std::u16string name;
+    if (!tt_read_guest_wstr(sourceName, name, 512, false) || name.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    uintptr_t h = ++st->next_ds_handle;
+    st->datasources.emplace(h, tt_winrt_ext::AppxDataSourceEntry{ std::move(name), callback, context, false, {} });
+    *dataSourceHandle = (HANDLE)h;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateDataSourceAddRange(HANDLE handle, uint64_t offset, uint64_t length)
+{
+    uint64_t end = 0;
+    if (!handle) return tt_winrt_ext::E_HANDLE_;
+    if (length == 0 || !tt::checked_add(offset, length, &end)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
+    auto it_ds = tt_winrt_ext::g_appx_state->datasources.find((uintptr_t)handle);
+    if (it_ds != tt_winrt_ext::g_appx_state->datasources.end()) {
+        if (it_ds->second.ranges.size() >= 4096u) return E_OUTOFMEMORY;
+        it_ds->second.ranges.push_back({ offset, length });
+        return S_OK;
+    }
+    auto it_dl = tt_winrt_ext::g_appx_state->downloads.find((uintptr_t)handle);
+    if (it_dl != tt_winrt_ext::g_appx_state->downloads.end()) {
+        if (it_dl->second.ranges.size() >= 4096u) return E_OUTOFMEMORY;
+        it_dl->second.ranges.push_back({ offset, length });
+        return S_OK;
+    }
+    return tt_winrt_ext::E_HANDLE_;
+}
+
+static WINAPI HRESULT tt_appx_UpdateDataSourceRun(HANDLE dataSourceHandle)
+{
+    if (!dataSourceHandle) return tt_winrt_ext::E_HANDLE_;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
+    auto it = tt_winrt_ext::g_appx_state->datasources.find((uintptr_t)dataSourceHandle);
+    if (it == tt_winrt_ext::g_appx_state->datasources.end()) return tt_winrt_ext::E_HANDLE_;
+    it->second.running = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_UpdateDataSourceCancelRun(HANDLE dataSourceHandle)
+{
+    if (!dataSourceHandle) return tt_winrt_ext::E_HANDLE_;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
+    auto it = tt_winrt_ext::g_appx_state->datasources.find((uintptr_t)dataSourceHandle);
+    if (it == tt_winrt_ext::g_appx_state->datasources.end()) return tt_winrt_ext::E_HANDLE_;
+    it->second.running = false;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RequestContentGroups(const WCHAR *packageFullName, const WCHAR *const *groupNames, uint32_t groupCount)
+{
+    std::u16string full;
+    std::vector<std::u16string> groups;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    if (groupCount == 0 || !tt_winrt_ext::read_wstr_array(groupNames, groupCount, groups)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto &rec = st->packages[tt_u16_ascii_lower(full)];
+    if (rec.full_name.empty()) {
+        rec.full_name = full;
+        rec.family_name = tt_winrt_ext::extract_family_name(full);
+    }
+    for (const auto &g : groups) tt_winrt_ext::add_unique_ci(rec.content_groups, g);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RequestContentGroupsForFullTrust(const WCHAR *packageFullName, const WCHAR *const *groupNames, uint32_t groupCount)
+{
+    return tt_appx_RequestContentGroups(packageFullName, groupNames, groupCount);
+}
+
+static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, const WCHAR *outputPriPath)
+{
+    std::u16string root, out_path;
+    if (!tt_read_guest_wstr(packageRoot, root, 4096, false) || root.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(outputPriPath, out_path, 4096, false) || out_path.empty()) return E_INVALIDARG;
+    auto attrs   = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    auto createf = tt_winrt_ext::lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto writef  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    auto closeh  = tt_winrt_ext::lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!attrs || !createf || !writef || !closeh) return tt_winrt_ext::E_UNEXPECTED_;
+    DWORD ra = attrs((const WCHAR *)root.c_str());
+    if (ra == 0xFFFFFFFFu || !(ra & 0x10u)) return tt_winrt_ext::HRESULT_PATH_NOT_FOUND_;
+    HANDLE hf = createf((const WCHAR *)out_path.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
+                        2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (hf == (HANDLE)(intptr_t)-1) return tt_winrt_ext::hr_from_win32_ext(tt_get_last_error());
+    /* Minimal canonical MRM PRI2 header (32 bytes). */
+    static const uint8_t kPriHdr[32] = {
+        'm','r','m','_','p','r','i','2', 0,0, 1,0, 32,0,0,0,
+        0,0,0,0, 0,0,0,0, 'm','r','m','_','p','r','i','2'
+    };
+    DWORD written = 0;
+    BOOL ok = writef(hf, kPriHdr, (DWORD)sizeof(kPriHdr), &written, nullptr);
+    DWORD err = ok ? 0u : tt_get_last_error();
+    closeh(hf);
+    return ok ? S_OK : tt_winrt_ext::hr_from_win32_ext(err);
+}
+
+static WINAPI HRESULT tt_appx_GeneratePreInstalledPriFiles(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto it = st->packages.find(tt_u16_ascii_lower(full));
+    if (it != st->packages.end()) it->second.pri_generated = true;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppInstallerUpdateAllTask(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_CheckAppInstallerUpdateAvailability(const WCHAR *packageFamilyName, uint32_t *availability)
+{
+    if (!tt_probe_write_obj(availability)) return E_POINTER;
+    *availability = 0u; /* PackageUpdateAvailability_Unknown */
+    std::u16string fam;
+    if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
+    BOOL reg = FALSE;
+    if (tt_appx_HasPackageFamilyBeenRegisteredForUser(nullptr, packageFamilyName, &reg) == S_OK && reg)
+        *availability = 1u; /* PackageUpdateAvailability_NoUpdates */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_CheckForUpdatesAndWaitForInstallerIfNeeded(const WCHAR *packageFullName, uint32_t timeoutMs)
+{
+    (void)timeoutMs;
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxCleanupOrphanPackages(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    for (auto it = st->packages.begin(); it != st->packages.end(); ) {
+        if (!it->second.staged && !it->second.registered) it = st->packages.erase(it);
+        else ++it;
+    }
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxCleanupSystemAppsMigratedToFOD(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxCleanupWCIReparsePoints(const WCHAR *rootPath)
+{
+    std::u16string root;
+    if (!tt_read_guest_wstr(rootPath, root, 4096, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxPackageRepositoryRecoverStagedPackages(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->recovery_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxPackageRepositoryRecoverUserInstalls(const WCHAR *userSid)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->recovery_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxRecoverUserInstallsForUpgrade(const WCHAR *userSid)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->recovery_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_AppxPreStageCleanupRunTask(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->prestage_cleanup_armed = false;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_ReArmAppxPreStageCleanupTask(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->prestage_cleanup_armed = true;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_CleanupProfileForUser(const WCHAR *userSid)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, false) || sid.empty()) return E_INVALIDARG;
+    std::u16string ls = tt_u16_ascii_lower(sid);
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    if (tt_winrt_ext::g_appx_state) {
+        for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
+            auto &u = kv.second.users;
+            u.erase(std::remove_if(u.begin(), u.end(), [&](const std::u16string &x) { return tt_u16_ieq(x, sid); }), u.end());
+            if (u.empty()) kv.second.registered = false;
+        }
+        for (auto it = tt_winrt_ext::g_appx_state->notifications.begin(); it != tt_winrt_ext::g_appx_state->notifications.end(); ) {
+            if (it->second.user_sid == ls) it = tt_winrt_ext::g_appx_state->notifications.erase(it);
+            else ++it;
+        }
+        tt_winrt_ext::g_appx_state->maintenance_runs++;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_FixJunctionsForAppsIfNecessary(const WCHAR *userSid)
+{
+    std::u16string sid;
+    if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_PopulateProtocolAndFTA(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    auto it = st->packages.find(tt_u16_ascii_lower(full));
+    if (it != st->packages.end()) it->second.fta_populated = true;
+    st->maintenance_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RDSRecoverRequests(void)
+{
+    tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+    auto *st = tt_winrt_ext::ensure_appx_state_locked();
+    if (!st) return E_OUTOFMEMORY;
+    st->recovery_runs++;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_appx_RepairPackageFileAcls(const WCHAR *packageFullName)
+{
+    std::u16string full;
+    if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
+        if (tt_winrt_ext::g_appx_state) {
+            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            if (it != tt_winrt_ext::g_appx_state->packages.end()) {
+                it->second.acls_repaired = true;
+                return S_OK;
+            }
+        }
+    }
+    std::u16string path;
+    if (tt_winrt_ext::lookup_kbase_pkg_path(full, path)) return S_OK;
+    return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
+}
+
 TT_EXPORTS("appxdeploymentclient", appxdeploymentclient,
-    { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
-    { "DllGetActivationFactory", (void *)tt_appxdeploymentclient_DllGetActivationFactory },
-    { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
+    { "AppInstallerUpdateAllTask",                            (void *)tt_appx_AppInstallerUpdateAllTask },
+    { "AppxAddPackageToAllUserStoreForPbr",                   (void *)tt_appx_AppxAddPackageToAllUserStoreForPbr },
+    { "AppxCleanupOrphanPackages",                            (void *)tt_appx_AppxCleanupOrphanPackages },
+    { "AppxCleanupSystemAppsMigratedToFOD",                   (void *)tt_appx_AppxCleanupSystemAppsMigratedToFOD },
+    { "AppxCleanupWCIReparsePoints",                          (void *)tt_appx_AppxCleanupWCIReparsePoints },
+    { "AppxCreateSharedLocalFolder",                          (void *)tt_appx_AppxCreateSharedLocalFolder },
+    { "AppxCreateSharedLocalFolderForFamilyName",             (void *)tt_appx_AppxCreateSharedLocalFolderForFamilyName },
+    { "AppxDeletePackageFiles",                               (void *)tt_appx_AppxDeletePackageFiles },
+    { "AppxDestagePackage",                                   (void *)tt_appx_AppxDestagePackage },
+    { "AppxDoesSharedLocalFolderExistForFamilyName",          (void *)tt_appx_AppxDoesSharedLocalFolderExistForFamilyName },
+    { "AppxGetPackageInstalledLocation",                      (void *)tt_appx_AppxGetPackageInstalledLocation },
+    { "AppxGetStagedPackageFullNameFromFamilyName",           (void *)tt_appx_AppxGetStagedPackageFullNameFromFamilyName },
+    { "AppxIsStagedPackageStoreSigned",                       (void *)tt_appx_AppxIsStagedPackageStoreSigned },
+    { "AppxPackageRepositoryRecoverStagedPackages",           (void *)tt_appx_AppxPackageRepositoryRecoverStagedPackages },
+    { "AppxPackageRepositoryRecoverUserInstalls",             (void *)tt_appx_AppxPackageRepositoryRecoverUserInstalls },
+    { "AppxPreRegisterAllInboxPackages",                      (void *)tt_appx_AppxPreRegisterAllInboxPackages },
+    { "AppxPreRegisterPackage",                               (void *)tt_appx_AppxPreRegisterPackage },
+    { "AppxPreStageCleanupRunTask",                           (void *)tt_appx_AppxPreStageCleanupRunTask },
+    { "AppxRecoverUserInstallsForUpgrade",                    (void *)tt_appx_AppxRecoverUserInstallsForUpgrade },
+    { "AppxRegisterPackage",                                  (void *)tt_appx_AppxRegisterPackage },
+    { "AppxRemoveAllPackagesForUserSid",                      (void *)tt_appx_AppxRemoveAllPackagesForUserSid },
+    { "AppxRemovePackageForAllUsers",                         (void *)tt_appx_AppxRemovePackageForAllUsers },
+    { "AppxRemovePackageForUserSid",                          (void *)tt_appx_AppxRemovePackageForUserSid },
+    { "AppxRequestRemovePackageForUser",                      (void *)tt_appx_AppxRequestRemovePackageForUser },
+    { "AppxStagePackage",                                     (void *)tt_appx_AppxStagePackage },
+    { "AppxValidatePackages",                                 (void *)tt_appx_AppxValidatePackages },
+    { "AppxValidatePackagesWithOptions",                      (void *)tt_appx_AppxValidatePackagesWithOptions },
+    { "CheckAppInstallerUpdateAvailability",                  (void *)tt_appx_CheckAppInstallerUpdateAvailability },
+    { "CheckComCallerHasCapabilities",                        (void *)tt_appx_CheckComCallerHasCapabilities },
+    { "CheckForUpdatesAndWaitForInstallerIfNeeded",           (void *)tt_appx_CheckForUpdatesAndWaitForInstallerIfNeeded },
+    { "CleanupProfileForUser",                                (void *)tt_appx_CleanupProfileForUser },
+    { "ClientDeleteAllPackagesFromMainPackageArray",          (void *)tt_appx_ClientDeleteAllPackagesFromMainPackageArray },
+    { "ClientGetAllPackagesToBeInstalledForUser",             (void *)tt_appx_ClientGetAllPackagesToBeInstalledForUser },
+    { "CreateCanonicalPriFile",                               (void *)tt_appx_CreateCanonicalPriFile },
+    { "DeleteApplicabilityInfoArray",                         (void *)tt_appx_DeleteApplicabilityInfoArray },
+    { "DllCanUnloadNow",                                      (void *)tt_winrt_ext_DllCanUnloadNow },
+    { "DllGetActivationFactory",                              (void *)tt_appxdeploymentclient_DllGetActivationFactory },
+    { "DllGetClassObject",                                    (void *)tt_winrt_ext_DllGetClassObject },
+    { "EnsurePackageFamiliesAreRegisteredInContainer",        (void *)tt_appx_EnsurePackageFamiliesAreRegisteredInContainer },
+    { "EnsurePackageFamilyIsRegisteredBeforeActivation",      (void *)tt_appx_EnsurePackageFamilyIsRegisteredBeforeActivation },
+    { "FixJunctionsForAppsIfNecessary",                       (void *)tt_appx_FixJunctionsForAppsIfNecessary },
+    { "GeneratePreInstalledPriFiles",                         (void *)tt_appx_GeneratePreInstalledPriFiles },
+    { "GetApplicability",                                     (void *)tt_appx_GetApplicability },
+    { "GetApplicability2",                                    (void *)tt_appx_GetApplicability2 },
+    { "GetApplicability4",                                    (void *)tt_appx_GetApplicability4 },
+    { "GetApplicability5",                                    (void *)tt_appx_GetApplicability5 },
+    { "GetBundleApplicablePackages",                          (void *)tt_appx_GetBundleApplicablePackages },
+    { "GetMetadataRootForPackage",                            (void *)tt_appx_GetMetadataRootForPackage },
+    { "GetNotificationPayload",                               (void *)tt_appx_GetNotificationPayload },
+    { "GetNotificationPayloadForUser",                        (void *)tt_appx_GetNotificationPayloadForUser },
+    { "GetPackageApplicabilityForUserLogon",                  (void *)tt_appx_GetPackageApplicabilityForUserLogon },
+    { "GetPackageRegistrationStatusForUser",                  (void *)tt_appx_GetPackageRegistrationStatusForUser },
+    { "GetPackageRegistrationStatusForUserAndDefaultAccount", (void *)tt_appx_GetPackageRegistrationStatusForUserAndDefaultAccount },
+    { "HasPackageFamilyBeenRegisteredForUser",                (void *)tt_appx_HasPackageFamilyBeenRegisteredForUser },
+    { "IsPackageInstalled",                                   (void *)tt_appx_IsPackageInstalled },
+    { "IsPackageMetadataUnderSystemMetadata",                 (void *)tt_appx_IsPackageMetadataUnderSystemMetadata },
+    { "IsSharedAppsEnabled",                                  (void *)tt_appx_IsSharedAppsEnabled },
+    { "NotifyPackageStatusChanged",                           (void *)tt_appx_NotifyPackageStatusChanged },
+    { "PopulateProtocolAndFTA",                               (void *)tt_appx_PopulateProtocolAndFTA },
+    { "PreRegisterPackagesInContainer",                       (void *)tt_appx_PreRegisterPackagesInContainer },
+    { "RDSRecoverRequests",                                   (void *)tt_appx_RDSRecoverRequests },
+    { "ReArmAppxPreStageCleanupTask",                         (void *)tt_appx_ReArmAppxPreStageCleanupTask },
+    { "RegisterNotification",                                 (void *)tt_appx_RegisterNotification },
+    { "RegisterNotificationForUser",                          (void *)tt_appx_RegisterNotificationForUser },
+    { "RemovePackageFromContainer",                           (void *)tt_appx_RemovePackageFromContainer },
+    { "RepairPackageFileAcls",                                (void *)tt_appx_RepairPackageFileAcls },
+    { "RequestContentGroups",                                 (void *)tt_appx_RequestContentGroups },
+    { "RequestContentGroupsForFullTrust",                     (void *)tt_appx_RequestContentGroupsForFullTrust },
+    { "UnregisterNotification",                               (void *)tt_appx_UnregisterNotification },
+    { "UnregisterNotificationForUser",                        (void *)tt_appx_UnregisterNotificationForUser },
+    { "UpdateAgentCancelAllDownloads",                        (void *)tt_appx_UpdateAgentCancelAllDownloads },
+    { "UpdateAgentCreateDownload",                            (void *)tt_appx_UpdateAgentCreateDownload },
+    { "UpdateAgentFreeDownloadRanges",                        (void *)tt_appx_UpdateAgentFreeDownloadRanges },
+    { "UpdateAgentGetDownloadRanges",                         (void *)tt_appx_UpdateAgentGetDownloadRanges },
+    { "UpdateAgentGetDownloadingPackageCount",                (void *)tt_appx_UpdateAgentGetDownloadingPackageCount },
+    { "UpdateDataSourceAddRange",                             (void *)tt_appx_UpdateDataSourceAddRange },
+    { "UpdateDataSourceCancelRun",                            (void *)tt_appx_UpdateDataSourceCancelRun },
+    { "UpdateDataSourceRegister",                             (void *)tt_appx_UpdateDataSourceRegister },
+    { "UpdateDataSourceRun",                                  (void *)tt_appx_UpdateDataSourceRun },
+    { "VerifyPackage",                                        (void *)tt_appx_VerifyPackage })
 
 TT_EXPORTS("capabilityaccessmanagerclient", capabilityaccessmanagerclient,
     { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
@@ -14331,7 +16261,13 @@ TT_EXPORTS("windows.devices.radios", windows_devices_radios,
     { "DllGetActivationFactory", (void *)tt_win_dev_radios_DllGetActivationFactory },
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject },
     { "DllRegisterServer",       (void *)tt_winrt_ext_DllRegisterServer },
-    { "DllUnregisterServer",     (void *)tt_winrt_ext_DllUnregisterServer })
+    { "DllUnregisterServer",     (void *)tt_winrt_ext_DllUnregisterServer },
+    { "RadioDeviceCreate",       (void *)tt_RadioDeviceCreate },
+    { "RadioDeviceDelete",       (void *)tt_RadioDeviceDelete },
+    { "RadioDeviceStart",        (void *)tt_RadioDeviceStart },
+    { "RadioDeviceStop",         (void *)tt_RadioDeviceStop },
+    { "StartRadioMonitor",       (void *)tt_StartRadioMonitor },
+    { "StopRadioMonitor",        (void *)tt_StopRadioMonitor })
 
 TT_EXPORTS("windows.devices.usb", windows_devices_usb,
     { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
@@ -14374,9 +16310,11 @@ TT_EXPORTS("windows.media.speech", windows_media_speech,
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
 
 TT_EXPORTS("windows.perception.stub", windows_perception_stub,
-    { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
-    { "DllGetActivationFactory", (void *)tt_win_perception_DllGetActivationFactory },
-    { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
+    { "DllCanUnloadNow",                       (void *)tt_winrt_ext_DllCanUnloadNow },
+    { "DllGetActivationFactory",               (void *)tt_win_perception_DllGetActivationFactory },
+    { "DllGetActivationFactoryPerceptionStub", (void *)tt_perception_GetActivationFactory },
+    { "DllGetClassObject",                     (void *)tt_winrt_ext_DllGetClassObject },
+    { "GetProxyDllInfo",                       (void *)tt_perception_GetProxyDllInfo })
 
 TT_EXPORTS("windows.security.authentication.onlineid", windows_security_onlineid,
     { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
@@ -14389,6 +16327,7 @@ TT_EXPORTS("windows.security.credentials.ui.userconsentverifier", windows_securi
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
 
 TT_EXPORTS("windows.storage.applicationdata", windows_storage_applicationdata,
+    { "CleanupTemporaryState",   (void *)tt_appdata_CleanupTemporaryState },
     { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
     { "DllGetActivationFactory", (void *)tt_win_appdata_DllGetActivationFactory },
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
@@ -14439,8 +16378,20 @@ TT_EXPORTS("windows.ui.core.textinput", windows_ui_core_textinput,
     { "DllGetClassObject",       (void *)tt_winrt_ext_DllGetClassObject })
 
 TT_EXPORTS("windows.ui.xaml", windows_ui_xaml,
-    { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },
-    { "DllGetActivationFactory", (void *)tt_win_ui_xaml_DllGetActivationFactory })
+    { "CreateString",                    (void *)tt_xaml_CreateString },
+    { "CreateXamlUIPresenter",           (void *)tt_xaml_CreateXamlUIPresenter },
+    { "DeleteString",                    (void *)tt_xaml_DeleteString },
+    { "DisableDeferredInvoke",           (void *)tt_xaml_DisableDeferredInvoke },
+    { "DllCanUnloadNow",                 (void *)tt_winrt_ext_DllCanUnloadNow },
+    { "DllGetActivationFactory",         (void *)tt_win_ui_xaml_DllGetActivationFactory },
+    { "GetDependencyObjectAddress",      (void *)tt_xaml_GetDependencyObjectAddress },
+    { "GetErrorContextIndex",            (void *)tt_xaml_GetErrorContextIndex },
+    { "GetGlobalModuleParams",           (void *)tt_xaml_GetGlobalModuleParams },
+    { "GetStringLen",                    (void *)tt_xaml_GetStringLen },
+    { "GetStringRawBuffer",              (void *)tt_xaml_GetStringRawBuffer },
+    { "InitializeXamlDiagnosticsEx",     (void *)tt_xaml_InitializeXamlDiagnosticsEx },
+    { "OverrideXamlMetadataProvider",    (void *)tt_xaml_OverrideXamlMetadataProvider },
+    { "OverrideXamlResourcePropertyBag", (void *)tt_xaml_OverrideXamlResourcePropertyBag })
 
 TT_EXPORTS("windows.web", windows_web,
     { "DllCanUnloadNow",         (void *)tt_winrt_ext_DllCanUnloadNow },

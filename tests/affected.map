@@ -7221,3 +7221,5 @@ tests/wave_1430_conf_kernel32.c ^wave_1430_conf_kernel32\b
 src/fusion.cpp                 ^test_p1p2_misc_1433\b
 src/setupapi_inf.cpp           ^test_p1p2_misc_1433\b
 tests/test_p1p2_misc_1433.c    ^test_p1p2_misc_1433\b
+src/winrt_classes_ext.cpp      ^test_p2_winrt_1433\b
+tests/test_p2_winrt_1433.c     ^test_p2_winrt_1433\b
