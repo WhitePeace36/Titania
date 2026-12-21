@@ -24,6 +24,7 @@
 #include <richedit.h>
 #include <mfapi.h>
 #include <mftransform.h>
+#include <pdh.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,13 +82,33 @@ static HRESULT WINAPI bh_qi(void *p, REFIID r, void **o) { (void)p; (void)r; if 
 static ULONG   WINAPI bh_ar(void *p) { (void)p; return 1; }
 static ULONG   WINAPI bh_rl(void *p) { (void)p; return 1; }
 
+static const GUID MY_IID_IRichEditOle =
+    { 0x00020d00, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID MY_IID_ITextDocument =
+    { 0x8cc497c0, 0xa1df, 0x11ce, { 0x80, 0x98, 0x00, 0xaa, 0x00, 0x47, 0xbe, 0x5d } };
+
+typedef struct HostileOuterVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+} HostileOuterVtbl;
+
+typedef struct HostileOuter {
+    const HostileOuterVtbl *lpVtbl;
+    LONG refs;
+} HostileOuter;
+
+static HRESULT WINAPI ho_qi(void *p, REFIID r, void **o) { (void)p; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG   WINAPI ho_ar(void *p) { return (ULONG)InterlockedIncrement(&((HostileOuter *)p)->refs); }
+static ULONG   WINAPI ho_rl(void *p) { return (ULONG)InterlockedDecrement(&((HostileOuter *)p)->refs); }
+
 static void test_richedit_hardening(void)
 {
     HMODULE re = LoadLibraryA("riched20.dll");
     CHECK(re != NULL, "LoadLibraryA(riched20.dll) failed");
     if (!re) return;
 
-    /* 1a. CreateTextServices bad guest COM pointers */
+    /* 1a. CreateTextServices bad guest COM pointers + hostile outer aggregation */
     typedef HRESULT (WINAPI *fn_CreateTextServices)(IUnknown *, void *, IUnknown **);
     fn_CreateTextServices pCTS = (fn_CreateTextServices)GetProcAddress(re, "CreateTextServices");
     CHECK(pCTS != NULL, "GetProcAddress(CreateTextServices) failed");
@@ -116,6 +137,52 @@ static void test_richedit_hardening(void)
         hr = pCTS(NULL, &ok_host, &unk);
         CHECK(SUCCEEDED(hr) && unk != NULL, "CreateTextServices(valid host) failed hr=0x%08lx", (unsigned long)hr);
         if (unk) IUnknown_Release(unk);
+
+        /* Aggregated CreateTextServices with NULL outer AddRef: QI must fail E_UNEXPECTED and zero *out */
+        HostileOuterVtbl null_addref_vtbl = { ho_qi, NULL, ho_rl };
+        HostileOuter null_addref_outer = { &null_addref_vtbl, 1 };
+        unk = NULL;
+        hr = pCTS((IUnknown *)&null_addref_outer, &ok_host, &unk);
+        CHECK(SUCCEEDED(hr) && unk != NULL, "CreateTextServices(null-addref outer) failed hr=0x%08lx", (unsigned long)hr);
+        if (unk) {
+            void *p = (void *)(uintptr_t)0xdeadbeef;
+            hr = IUnknown_QueryInterface(unk, &MY_IID_IRichEditOle, &p);
+            CHECK(hr == E_UNEXPECTED && p == NULL, "QI(IRichEditOle, null outer AddRef) hr=0x%08lx p=%p", (unsigned long)hr, p);
+            p = (void *)(uintptr_t)0xdeadbeef;
+            hr = IUnknown_QueryInterface(unk, &MY_IID_ITextDocument, &p);
+            CHECK(hr == E_UNEXPECTED && p == NULL, "QI(ITextDocument, null outer AddRef) hr=0x%08lx p=%p", (unsigned long)hr, p);
+            IUnknown_Release(unk);
+        }
+
+        /* Aggregated IRichEditOle & ITextDocument delegating to outer whose slots become NULL */
+        HostileOuterVtbl dyn_vtbl = { ho_qi, ho_ar, ho_rl };
+        HostileOuter dyn_outer = { &dyn_vtbl, 1 };
+        unk = NULL;
+        hr = pCTS((IUnknown *)&dyn_outer, &ok_host, &unk);
+        CHECK(SUCCEEDED(hr) && unk != NULL, "CreateTextServices(dyn outer) failed hr=0x%08lx", (unsigned long)hr);
+        if (unk) {
+            IUnknown *reo = NULL, *doc = NULL;
+            CHECK(IUnknown_QueryInterface(unk, &MY_IID_IRichEditOle, (void **)&reo) == S_OK && reo != NULL, "QI(IRichEditOle) failed");
+            CHECK(IUnknown_QueryInterface(unk, &MY_IID_ITextDocument, (void **)&doc) == S_OK && doc != NULL, "QI(ITextDocument) failed");
+            CHECK(dyn_outer.refs == 3, "outer refs expected 3, got %ld", (long)dyn_outer.refs);
+
+            dyn_vtbl.QueryInterface = NULL;
+            dyn_vtbl.AddRef = NULL;
+            dyn_vtbl.Release = NULL;
+            if (reo) {
+                void *q = (void *)(uintptr_t)0xdeadbeef;
+                CHECK(IUnknown_QueryInterface(reo, &IID_IUnknown, &q) == E_UNEXPECTED && q == NULL, "ole_qi(null slot) failed");
+                CHECK(IUnknown_AddRef(reo) == 0, "ole_addref(null slot) expected 0");
+                CHECK(IUnknown_Release(reo) == 0, "ole_release(null slot) expected 0");
+            }
+            if (doc) {
+                void *q = (void *)(uintptr_t)0xdeadbeef;
+                CHECK(IUnknown_QueryInterface(doc, &IID_IUnknown, &q) == E_UNEXPECTED && q == NULL, "TomDoc QI(null slot) failed");
+                CHECK(IUnknown_AddRef(doc) == 0, "TomDoc AddRef(null slot) expected 0");
+                CHECK(IUnknown_Release(doc) == 0, "TomDoc Release(null slot) expected 0");
+            }
+            IUnknown_Release(unk);
+        }
     }
 
     /* 1b. cbSize boundary validation on CHARFORMAT/PARAFORMAT */
@@ -399,8 +466,7 @@ static void test_mft_extreme_framesize(void)
         if (in_mt) {
             IMFMediaType_SetGUID(in_mt, &MY_MF_MT_MAJOR_TYPE, &MY_MFMediaType_Video);
             IMFMediaType_SetGUID(in_mt, &MY_MF_MT_SUBTYPE, &MY_MFVideoFormat_WMV3);
-            /* Extreme frame sizes that would wrap 32-bit stride/sample size:
-             * either rejected cleanly at SetInputType or omitted (never wrapped) in GetOutputAvailableType. */
+            /* Extreme frame sizes rejected cleanly by FFmpeg without wrap/crash */
             const UINT64 extremes[] = {
                 ((UINT64)0x10000u << 32) | 0x10000u,
                 ((UINT64)0x80000001u << 32) | 2u,
@@ -409,21 +475,25 @@ static void test_mft_extreme_framesize(void)
             for (size_t ei = 0; ei < sizeof(extremes) / sizeof(extremes[0]); ei++) {
                 IMFMediaType_SetUINT64(in_mt, &MY_MF_MT_FRAME_SIZE, extremes[ei]);
                 hr = IMFTransform_SetInputType(mft, 0, in_mt, 0);
-                CHECK(SUCCEEDED(hr) || hr == (HRESULT)0xC00D36B4 /* MF_E_INVALIDMEDIATYPE */,
-                      "SetInputType(extreme[%u]) unexpected hr=0x%08lx", (unsigned)ei, (unsigned long)hr);
-                if (SUCCEEDED(hr)) {
-                    for (DWORD oi = 0; oi < 13; oi++) {
-                        IMFMediaType *out_mt = NULL;
-                        HRESULT ohr = IMFTransform_GetOutputAvailableType(mft, 0, oi, &out_mt);
-                        if (FAILED(ohr) || !out_mt) break;
-                        UINT32 sz = 0xDEADBEEFu, stride = 0xDEADBEEFu;
-                        HRESULT hsz = IMFMediaType_GetUINT32(out_mt, &MY_MF_MT_SAMPLE_SIZE, &sz);
-                        HRESULT hst = IMFMediaType_GetUINT32(out_mt, &MY_MF_MT_DEFAULT_STRIDE, &stride);
-                        CHECK(FAILED(hsz) && FAILED(hst),
-                              "extreme[%u] out[%lu] must omit wrapped stride/size, got hst=0x%08lx(%u) hsz=0x%08lx(%u)",
-                              (unsigned)ei, (unsigned long)oi, (unsigned long)hst, stride, (unsigned long)hsz, sz);
-                        IMFMediaType_Release(out_mt);
-                    }
+                CHECK(hr == (HRESULT)0xC00D36B4 /* MF_E_INVALIDMEDIATYPE */,
+                      "SetInputType(extreme[%u]) expected MF_E_INVALIDMEDIATYPE, got 0x%08lx", (unsigned)ei, (unsigned long)hr);
+            }
+            /* Large valid frame size 16000x16000: exercises uint64_t stride/sample-size calculation (RGB32 = 1024000000) */
+            IMFMediaType_SetUINT64(in_mt, &MY_MF_MT_FRAME_SIZE, ((UINT64)16000u << 32) | 16000u);
+            hr = IMFTransform_SetInputType(mft, 0, in_mt, 0);
+            CHECK(SUCCEEDED(hr), "SetInputType(16000x16000) failed hr=0x%08lx", (unsigned long)hr);
+            if (SUCCEEDED(hr)) {
+                IMFMediaType *out_mt = NULL;
+                /* index 8 in wmv_avail_out is MFVideoFormat_RGB32 */
+                hr = IMFTransform_GetOutputAvailableType(mft, 0, 8, &out_mt);
+                CHECK(SUCCEEDED(hr) && out_mt != NULL, "GetOutputAvailableType(16000x16000, RGB32) failed hr=0x%08lx", (unsigned long)hr);
+                if (out_mt) {
+                    UINT32 sz = 0, stride = 0;
+                    CHECK(SUCCEEDED(IMFMediaType_GetUINT32(out_mt, &MY_MF_MT_DEFAULT_STRIDE, &stride)) && stride == 64000u,
+                          "16000x16000 RGB32 stride expected 64000, got %u", stride);
+                    CHECK(SUCCEEDED(IMFMediaType_GetUINT32(out_mt, &MY_MF_MT_SAMPLE_SIZE, &sz)) && sz == 1024000000u,
+                          "16000x16000 RGB32 sample size expected 1024000000, got %u", sz);
+                    IMFMediaType_Release(out_mt);
                 }
             }
             /* Normal size 320x240 still populates stride & sample size */
@@ -471,6 +541,192 @@ static void test_dinput_outer_probe(void)
     FreeLibrary(di);
 }
 
+/* ---- 6. UIAnimation deferred publish + AddTransition ---- */
+static const GUID MY_CLSID_UIAnimationManager =
+    { 0x4c1fc63a, 0x695c, 0x47e8, { 0xa3, 0x39, 0x1a, 0x19, 0x4b, 0xe3, 0xd0, 0xb8 } };
+static const GUID MY_IID_IUIAnimationManager =
+    { 0x9169896c, 0xac8d, 0x4e7d, { 0x94, 0xe5, 0x67, 0xfa, 0x4d, 0xc2, 0xf2, 0xe8 } };
+static const GUID MY_CLSID_UIAnimationTransitionLibrary =
+    { 0x1d6322ad, 0xaa85, 0x4ef5, { 0xa8, 0x28, 0x86, 0xd7, 0x10, 0x67, 0xd1, 0x45 } };
+static const GUID MY_IID_IUIAnimationTransitionLibrary =
+    { 0xca5a14b1, 0xd24f, 0x48b8, { 0x8f, 0xe4, 0xc7, 0x81, 0x69, 0xba, 0x95, 0x4e } };
+
+typedef struct MyUIAnimMgrVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *CreateAnimationVariable)(void *, double, IUnknown **);
+    HRESULT (WINAPI *ScheduleTransition)(void *, IUnknown *, IUnknown *, double);
+    HRESULT (WINAPI *CreateStoryboard)(void *, void **);
+} MyUIAnimMgrVtbl;
+typedef struct MyUIAnimMgr { const MyUIAnimMgrVtbl *lpVtbl; } MyUIAnimMgr;
+
+typedef struct MyUIAnimSbVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *AddTransition)(void *, IUnknown *, IUnknown *);
+} MyUIAnimSbVtbl;
+typedef struct MyUIAnimSb { const MyUIAnimSbVtbl *lpVtbl; } MyUIAnimSb;
+
+typedef struct MyUIAnimLibVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *CreateInstantaneousTransition)(void *, double, IUnknown **);
+    HRESULT (WINAPI *CreateConstantTransition)(void *, double, IUnknown **);
+    HRESULT (WINAPI *CreateDiscreteTransition)(void *, double, double, double, IUnknown **);
+    HRESULT (WINAPI *CreateLinearTransition)(void *, double, double, IUnknown **);
+    HRESULT (WINAPI *CreateLinearTransitionFromSpeed)(void *, double, double, IUnknown **);
+    HRESULT (WINAPI *CreateSinusoidalTransitionFromVelocity)(void *, double, double, IUnknown **);
+    HRESULT (WINAPI *CreateSinusoidalTransitionFromRange)(void *, double, double, double, double, int, IUnknown **);
+} MyUIAnimLibVtbl;
+typedef struct MyUIAnimLib { const MyUIAnimLibVtbl *lpVtbl; } MyUIAnimLib;
+
+static void test_uianim_publish(void)
+{
+    MyUIAnimMgr *mgr = NULL;
+    MyUIAnimLib *lib = NULL;
+    CHECK(CoCreateInstance(&MY_CLSID_UIAnimationManager, NULL, CLSCTX_INPROC_SERVER, &MY_IID_IUIAnimationManager, (void **)&mgr) == S_OK && mgr,
+          "CoCreateInstance(UIAnimationManager) failed");
+    CHECK(CoCreateInstance(&MY_CLSID_UIAnimationTransitionLibrary, NULL, CLSCTX_INPROC_SERVER, &MY_IID_IUIAnimationTransitionLibrary, (void **)&lib) == S_OK && lib,
+          "CoCreateInstance(UIAnimationTransitionLibrary) failed");
+    if (!mgr || !lib) {
+        if (mgr) mgr->lpVtbl->Release(mgr);
+        if (lib) lib->lpVtbl->Release(lib);
+        return;
+    }
+    IUnknown *var = NULL;
+    MyUIAnimSb *sb = NULL;
+    CHECK(mgr->lpVtbl->CreateAnimationVariable(mgr, 0.0, &var) == S_OK && var, "CreateAnimationVariable failed");
+    CHECK(mgr->lpVtbl->CreateStoryboard(mgr, (void **)&sb) == S_OK && sb, "CreateStoryboard failed");
+    if (var && sb) {
+        IUnknown *t1 = NULL, *t2 = NULL, *t3 = NULL;
+        CHECK(lib->lpVtbl->CreateDiscreteTransition(lib, 0.1, 5.0, 0.2, &t1) == S_OK && t1, "CreateDiscreteTransition failed");
+        CHECK(lib->lpVtbl->CreateLinearTransitionFromSpeed(lib, 2.0, 10.0, &t2) == S_OK && t2, "CreateLinearTransitionFromSpeed failed");
+        CHECK(lib->lpVtbl->CreateSinusoidalTransitionFromRange(lib, 0.5, 0.0, 10.0, 0.25, 0, &t3) == S_OK && t3, "CreateSinusoidalTransitionFromRange failed");
+        if (t1) { CHECK(sb->lpVtbl->AddTransition(sb, var, t1) == S_OK, "AddTransition(discrete) failed"); IUnknown_Release(t1); }
+        if (t2) { CHECK(sb->lpVtbl->AddTransition(sb, var, t2) == S_OK, "AddTransition(linear_speed) failed"); IUnknown_Release(t2); }
+        if (t3) { CHECK(sb->lpVtbl->AddTransition(sb, var, t3) == S_OK, "AddTransition(sin_range) failed"); IUnknown_Release(t3); }
+    }
+    if (sb) sb->lpVtbl->Release(sb);
+    if (var) IUnknown_Release(var);
+    lib->lpVtbl->Release(lib);
+    mgr->lpVtbl->Release(mgr);
+}
+
+/* ---- 7. advpack DelNodeW depth > 32 cap ---- */
+static void test_advpack_delnode_depth(void)
+{
+    HMODULE ap = LoadLibraryA("advpack.dll");
+    CHECK(ap != NULL, "LoadLibraryA(advpack.dll) failed");
+    if (!ap) return;
+    typedef HRESULT (WINAPI *fn_DelNodeW)(LPCWSTR, DWORD);
+    fn_DelNodeW pDelNodeW = (fn_DelNodeW)GetProcAddress(ap, "DelNodeW");
+    CHECK(pDelNodeW != NULL, "GetProcAddress(DelNodeW) failed");
+    if (!pDelNodeW) { FreeLibrary(ap); return; }
+
+    WCHAR tmp[MAX_PATH] = { 0 };
+    GetTempPathW(MAX_PATH, tmp);
+    WCHAR root[2048];
+    swprintf(root, 2048, L"%ls\\wavel_dn_%lu", tmp, (unsigned long)GetCurrentProcessId());
+    CHECK(CreateDirectoryW(root, NULL), "CreateDirectoryW(root) failed");
+
+    WCHAR paths[36][2048];
+    wcscpy(paths[0], root);
+    int created = 0;
+    for (int i = 1; i <= 35; i++) {
+        swprintf(paths[i], 2048, L"%ls\\d%d", paths[i - 1], i);
+        if (!CreateDirectoryW(paths[i], NULL)) break;
+        created = i;
+    }
+    CHECK(created == 35, "expected 35 nested dirs, created %d", created);
+    if (created == 35) {
+        HRESULT hr = pDelNodeW(root, 0);
+        CHECK(hr == E_FAIL, "DelNodeW(depth=35) expected E_FAIL, got 0x%08lx", (unsigned long)hr);
+    }
+    for (int i = created; i >= 0; i--) RemoveDirectoryW(paths[i]);
+
+    /* Shallow tree still deletes cleanly */
+    CHECK(CreateDirectoryW(root, NULL), "CreateDirectoryW(shallow root) failed");
+    swprintf(paths[1], 2048, L"%ls\\sub", root);
+    CHECK(CreateDirectoryW(paths[1], NULL), "CreateDirectoryW(shallow sub) failed");
+    CHECK(pDelNodeW(root, 0) == S_OK, "DelNodeW(shallow) failed");
+    CHECK(GetFileAttributesW(root) == INVALID_FILE_ATTRIBUTES, "DelNodeW(shallow) did not remove root");
+    FreeLibrary(ap);
+}
+
+/* ---- 8. eventlog & wintrust_cat non-regular file rejection ---- */
+static void test_eventlog_and_cat_nonreg(void)
+{
+    /* EventLog normal open/report + non-regular backup rejection */
+    HANDLE hsrc = RegisterEventSourceW(NULL, L"WaveLTest1439");
+    CHECK(hsrc != NULL, "RegisterEventSourceW failed");
+    if (hsrc) {
+        LPCWSTR msg = L"wave_l_event";
+        CHECK(ReportEventW(hsrc, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, &msg, NULL), "ReportEventW failed");
+        DeregisterEventSource(hsrc);
+    }
+    HANDLE hlog = OpenEventLogW(NULL, L"Application");
+    CHECK(hlog != NULL, "OpenEventLogW(Application) failed");
+    if (hlog) CloseEventLog(hlog);
+
+    SetLastError(0);
+    HANDLE hbak = OpenBackupEventLogW(NULL, L"Z:\\dev\\null");
+    CHECK(hbak == NULL && GetLastError() == ERROR_ACCESS_DENIED,
+          "OpenBackupEventLogW(Z:\\dev\\null) expected NULL/ERROR_ACCESS_DENIED, got %p/%lu", hbak, (unsigned long)GetLastError());
+
+    /* wintrust CryptCATOpen rejects non-regular file (/dev/null) without hanging or truncating */
+    HMODULE wt = LoadLibraryA("wintrust.dll");
+    CHECK(wt != NULL, "LoadLibraryA(wintrust.dll) failed");
+    if (wt) {
+        typedef HANDLE (WINAPI *fn_CryptCATOpen)(LPWSTR, DWORD, ULONG_PTR, DWORD, DWORD);
+        fn_CryptCATOpen pCatOpen = (fn_CryptCATOpen)GetProcAddress(wt, "CryptCATOpen");
+        CHECK(pCatOpen != NULL, "GetProcAddress(CryptCATOpen) failed");
+        if (pCatOpen) {
+            WCHAR devnull[] = L"Z:\\dev\\null";
+            HANDLE hc = pCatOpen(devnull, 1 /* CRYPTCAT_OPEN_CREATENEW */, 0, 0, 0);
+            CHECK(hc == INVALID_HANDLE_VALUE, "CryptCATOpen(CREATENEW, /dev/null) should fail");
+            hc = pCatOpen(devnull, 2 /* CRYPTCAT_OPEN_ALWAYS */, 0, 0, 0);
+            CHECK(hc == INVALID_HANDLE_VALUE, "CryptCATOpen(ALWAYS, /dev/null) should fail");
+        }
+        FreeLibrary(wt);
+    }
+}
+
+/* ---- 9. pdh PdhCollectQueryDataEx interval update (bg_gen) ---- */
+static void test_pdh_collect_ex_reschedule(void)
+{
+    HMODULE pdh = LoadLibraryA("pdh.dll");
+    CHECK(pdh != NULL, "LoadLibraryA(pdh.dll) failed");
+    if (!pdh) return;
+    typedef PDH_STATUS (WINAPI *fn_OpenW)(LPCWSTR, DWORD_PTR, PDH_HQUERY *);
+    typedef PDH_STATUS (WINAPI *fn_AddW)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER *);
+    typedef PDH_STATUS (WINAPI *fn_CollectEx)(PDH_HQUERY, DWORD, HANDLE);
+    typedef PDH_STATUS (WINAPI *fn_Close)(PDH_HQUERY);
+    fn_OpenW pOpen = (fn_OpenW)GetProcAddress(pdh, "PdhOpenQueryW");
+    fn_AddW pAdd = (fn_AddW)GetProcAddress(pdh, "PdhAddCounterW");
+    fn_CollectEx pCollectEx = (fn_CollectEx)GetProcAddress(pdh, "PdhCollectQueryDataEx");
+    fn_Close pClose = (fn_Close)GetProcAddress(pdh, "PdhCloseQuery");
+    CHECK(pOpen && pAdd && pCollectEx && pClose, "pdh exports missing");
+    if (pOpen && pAdd && pCollectEx && pClose) {
+        PDH_HQUERY q = NULL;
+        PDH_HCOUNTER c = NULL;
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CHECK(pOpen(NULL, 0, &q) == ERROR_SUCCESS, "PdhOpenQueryW failed");
+        CHECK(pAdd(q, L"\\System\\System Up Time", 0, &c) == ERROR_SUCCESS, "PdhAddCounterW failed");
+        /* Start with a 10s interval, then reschedule to 1s: bg_gen must wake & apply the 1s deadline */
+        CHECK(pCollectEx(q, 10, ev) == ERROR_SUCCESS, "PdhCollectQueryDataEx(10s) failed");
+        CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "immediate PdhCollectQueryDataEx signal missing");
+        CHECK(pCollectEx(q, 1, ev) == ERROR_SUCCESS, "PdhCollectQueryDataEx(1s reschedule) failed");
+        CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "reschedule immediate signal missing");
+        CHECK(WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0, "1s periodic signal after reschedule timed out");
+        pClose(q);
+        CloseHandle(ev);
+    }
+    FreeLibrary(pdh);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -479,6 +735,10 @@ int main(void)
     test_accprop_wire_layout();
     test_mft_extreme_framesize();
     test_dinput_outer_probe();
+    test_uianim_publish();
+    test_advpack_delnode_depth();
+    test_eventlog_and_cat_nonreg();
+    test_pdh_collect_ex_reschedule();
     CoUninitialize();
 
     if (g_fail == 0) {

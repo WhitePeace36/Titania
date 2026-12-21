@@ -4005,6 +4005,63 @@ Fn ts_host_slot(re_ITextHost *h, Fn re_ITextHostVtbl::*m)
     return fn;
 }
 
+extern const re_IUnknownVtbl ts_inner_vtbl;
+extern const re_IUnknownVtbl host_unk_vtbl;
+
+HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
+{
+    void *vt = nullptr;
+    if (!u || !tt_peek_ptr(u, &vt) || !vt) {
+        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        return (HRESULT)0x8000FFFF;
+    }
+    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl)
+        return ((const re_IUnknownVtbl *)vt)->QueryInterface(u, iid, out);
+    auto fn = ts_unk_slot(u, &re_IUnknownVtbl::QueryInterface);
+    if (!fn) {
+        if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+        return (HRESULT)0x8000FFFF;
+    }
+    tt::AppCall app;
+    return fn(u, iid, out);
+}
+
+bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
+{
+    void *vt = nullptr;
+    if (!u || !tt_peek_ptr(u, &vt) || !vt) return false;
+    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl) {
+        ULONG r = ((const re_IUnknownVtbl *)vt)->AddRef(u);
+        if (ret_out) *ret_out = r;
+        return true;
+    }
+    auto fn = ts_unk_slot(u, &re_IUnknownVtbl::AddRef);
+    if (!fn) return false;
+    ULONG r;
+    { tt::AppCall app; r = fn(u); }
+    if (ret_out) *ret_out = r;
+    return true;
+}
+
+ULONG re_outer_addref(re_IUnknown *u)
+{
+    ULONG r = 0;
+    return re_outer_addref_checked(u, &r) ? r : 0;
+}
+
+ULONG re_outer_release(re_IUnknown *u)
+{
+    void *vt = nullptr;
+    if (!u || !tt_peek_ptr(u, &vt) || !vt) return 0;
+    if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl)
+        return ((const re_IUnknownVtbl *)vt)->Release(u);
+    auto fn = ts_unk_slot(u, &re_IUnknownVtbl::Release);
+    if (!fn) return 0;
+    tt::AppCall app;
+    return fn(u);
+}
+
+ULONG WINAPI ts_inner_addref(re_IUnknown *iface);
 HRESULT WINAPI ts_inner_qi(re_IUnknown *iface, const GUID *iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return (HRESULT)0x80004003; /* E_POINTER */
@@ -4017,14 +4074,11 @@ HRESULT WINAPI ts_inner_qi(re_IUnknown *iface, const GUID *iid, void **out)
     else if (guid_eq(iid, &tt_tom::IID_ITextDocument) || guid_eq(iid, &tt_tom::IID_ITextDocument2Old) || guid_eq(iid, &tt_tom::IID_IDispatch))
         *out = s->doc_iface;
     else return (HRESULT)0x80004002; /* E_NOINTERFACE */
-    if (*out == s->doc_iface) {
-        if (s->outer_unk == &s->inner_unk) s->inner_unk.lpVtbl->AddRef(&s->inner_unk);
-        else if (auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::AddRef)) { tt::AppCall app; fn(s->outer_unk); }
-    } else if (*out == &s->inner_unk) {
-        s->inner_unk.lpVtbl->AddRef(&s->inner_unk);
-    } else if (*out == &s->ts_iface || *out == &s->ole_iface) {
-        if (s->outer_unk == &s->inner_unk) s->inner_unk.lpVtbl->AddRef(&s->inner_unk);
-        else if (auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::AddRef)) { tt::AppCall app; fn(s->outer_unk); }
+    if (*out == &s->inner_unk) {
+        ts_inner_addref(&s->inner_unk);
+    } else if (!re_outer_addref_checked(s->outer_unk)) {
+        *out = nullptr;
+        return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
     }
     return 0;
 }
@@ -4056,30 +4110,15 @@ struct ts_hold {
 
 HRESULT WINAPI ts_qi(re_ITextServices *iface, const GUID *iid, void **out)
 {
-    text_services *s = ts_from_ts(iface);
-    if (s->outer_unk == &s->inner_unk) return ts_inner_qi(&s->inner_unk, iid, out);
-    auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::QueryInterface);
-    if (!fn) return (HRESULT)0x8000FFFF;
-    tt::AppCall app;
-    return fn(s->outer_unk, iid, out);
+    return re_outer_qi(ts_from_ts(iface)->outer_unk, iid, out);
 }
 ULONG WINAPI ts_addref(re_ITextServices *iface)
 {
-    text_services *s = ts_from_ts(iface);
-    if (s->outer_unk == &s->inner_unk) return ts_inner_addref(&s->inner_unk);
-    auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::AddRef);
-    if (!fn) return 0;
-    tt::AppCall app;
-    return fn(s->outer_unk);
+    return re_outer_addref(ts_from_ts(iface)->outer_unk);
 }
 ULONG WINAPI ts_release(re_ITextServices *iface)
 {
-    text_services *s = ts_from_ts(iface);
-    if (s->outer_unk == &s->inner_unk) return ts_inner_release(&s->inner_unk);
-    auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::Release);
-    if (!fn) return 0;
-    tt::AppCall app;
-    return fn(s->outer_unk);
+    return re_outer_release(ts_from_ts(iface)->outer_unk);
 }
 
 void ts_sync_host_rect(text_services *s, const RECT *prc)
@@ -6018,9 +6057,9 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     re_IUnknown *outer;
     float def_tab = 36.0f;
     TomDocAdapter(re *e, re_IUnknown *o) : ed(e), outer(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->lpVtbl->QueryInterface(outer, tt_refiid_ptr(iid), out); }
-    ULONG WINAPI AddRef() override { return outer->lpVtbl->AddRef(outer); }
-    ULONG WINAPI Release() override { return outer->lpVtbl->Release(outer); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return re_outer_qi(outer, tt_refiid_ptr(iid), out); }
+    ULONG WINAPI AddRef() override { return re_outer_addref(outer); }
+    ULONG WINAPI Release() override { return re_outer_release(outer); }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct) return E_INVALIDARG; *pct = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override { return tom_get_typeinfo(tt_tom::IID_ITextDocument, i, pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cnt, DWORD, LONG *ids) override { if (ids) for (UINT i = 0; i < cnt; i++) ids[i] = -1; return E_DISP_UNKNOWNNAME; }
@@ -6232,9 +6271,9 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
 void tom_doc_destroy(TomDocAdapter *d) { delete d; }
 
 /* Shared IRichEditOle methods (used by both windowed re_ole_host and windowless text_services) */
-HRESULT WINAPI ole_qi(re_IRichEditOle *iface, const GUID *iid, void **out) { return iface->outer->lpVtbl->QueryInterface(iface->outer, iid, out); }
-ULONG WINAPI ole_addref(re_IRichEditOle *iface) { return iface->outer->lpVtbl->AddRef(iface->outer); }
-ULONG WINAPI ole_release(re_IRichEditOle *iface) { return iface->outer->lpVtbl->Release(iface->outer); }
+HRESULT WINAPI ole_qi(re_IRichEditOle *iface, const GUID *iid, void **out) { return re_outer_qi(iface->outer, iid, out); }
+ULONG WINAPI ole_addref(re_IRichEditOle *iface) { return re_outer_addref(iface->outer); }
+ULONG WINAPI ole_release(re_IRichEditOle *iface) { return re_outer_release(iface->outer); }
 HRESULT WINAPI ole_GetClientSite(re_IRichEditOle *iface, void **pp)
 {
     if (!pp) return E_POINTER;
