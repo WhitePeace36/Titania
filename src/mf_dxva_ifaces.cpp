@@ -38,6 +38,7 @@
 #include <string.h>
 #include <map>
 #include <new>
+#include <unordered_set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -325,19 +326,55 @@ public:
 
 /* ================================================================== 1. Work Queues, Topology, RealTime, Local MFT, Remote Async */
 
-TT_GUID(IID_TtTaskIdObj_, 0x7b3e6a11, 0x90d4, 0x4f38, 0xa2, 0x19, 0x5c, 0x8e, 0x31, 0x44, 0x6f, 0x90);
+pthread_mutex_t task_id_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_task_ids;
 
 class TaskIdObj final : public tt::Com<TaskIdObj, tt::IUnknown> {
+    LONG own_refs_ = 1;
 public:
     DWORD task_id;
-    explicit TaskIdObj(DWORD id) : task_id(id) {}
+    explicit TaskIdObj(DWORD id) : task_id(id)
+    {
+        tt::ScopedLock l(task_id_live_lock);
+        live_task_ids.insert(static_cast<tt::IUnknown *>(this));
+    }
+    ~TaskIdObj()
+    {
+        tt::ScopedLock l(task_id_live_lock);
+        live_task_ids.erase(static_cast<tt::IUnknown *>(this));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
-        return qi(iid, out, { &IID_TtTaskIdObj_ });
+        return qi(iid, out, {});
     }
 };
+
+TaskIdObj *acquire_own_task_id(tt::IUnknown *obj)
+{
+    if (!obj) return nullptr;
+    tt::ScopedLock l(task_id_live_lock);
+    if (!live_task_ids.count(obj)) return nullptr;
+    TaskIdObj *tok = static_cast<TaskIdObj *>(obj);
+    return tok->try_addref() ? tok : nullptr;
+}
 
 class WorkQueueServices final : public tt::Com<WorkQueueServices, IMFWorkQueueServicesEx_> {
     struct Entry {
@@ -447,14 +484,11 @@ public:
             *taskid = 0;
             tt::IUnknown *obj = nullptr;
             if (result->GetObject(&obj) >= 0 && obj) {
-                if (probe_vtable(obj, 3)) {
-                    TaskIdObj *tok = nullptr;
-                    if (obj->QueryInterface(IID_TtTaskIdObj_, (void **)&tok) >= 0 && tok) {
-                        *taskid = tok->task_id;
-                        tok->Release();
-                    }
+                if (TaskIdObj *tok = acquire_own_task_id(obj)) {
+                    *taskid = tok->task_id;
+                    tok->Release();
                 }
-                obj->Release();
+                if (probe_vtable(obj, 3)) obj->Release();
             }
         }
         return st;

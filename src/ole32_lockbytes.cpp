@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "com.h"
 #include <new>
+#include <unordered_set>
 
 namespace {
 constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOINTER_ = (HRESULT)0x80030009,
@@ -25,16 +26,38 @@ struct ILockBytes_ : tt::IUnknown {
     virtual HRESULT WINAPI Stat(STATSTG_LB *st, DWORD flags) = 0;
 };
 namespace {
+pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_set;
+
 struct HGlobalLockBytes final : ILockBytes_ {
-    static constexpr uint32_t MAGIC = 0x4C4B4248;   /* 'HBKL': GetHGlobalFromILockBytes recognises its own objects */
-    uint32_t magic = MAGIC;
     LONG refs = 1;
     void *hg;
     bool del;
     uint64_t size;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    HGlobalLockBytes(void *h, bool d, uint64_t n);
-    ~HGlobalLockBytes() { pthread_mutex_destroy(&lock); }
+    HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n)
+    {
+        tt::ScopedLock l(live_lock);
+        live_set.insert(static_cast<ILockBytes_ *>(this));
+    }
+    ~HGlobalLockBytes()
+    {
+        {
+            tt::ScopedLock l(live_lock);
+            live_set.erase(static_cast<ILockBytes_ *>(this));
+        }
+        if (del) tt_global_free(hg);
+        pthread_mutex_destroy(&lock);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
@@ -48,11 +71,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            if (del) tt_global_free(hg);
-            tt::kill_magic(magic);
-            delete this;
-        }
+        if (!r) delete this;
         return (ULONG)r;
     }
     /* the size change; the caller holds lock */
@@ -162,8 +181,15 @@ struct HGlobalLockBytes final : ILockBytes_ {
         return S_OK;
     }
 };
-void *own_vtable;   /* the vtable of HGlobalLockBytes, as seen in an object */
-HGlobalLockBytes::HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n) { __atomic_store_n(&own_vtable, *(void **)this, __ATOMIC_RELEASE); }
+
+HGlobalLockBytes *acquire_own_lockbytes(ILockBytes_ *lb)
+{
+    if (!lb) return nullptr;
+    tt::ScopedLock l(live_lock);
+    if (!live_set.count(lb)) return nullptr;
+    HGlobalLockBytes *h = static_cast<HGlobalLockBytes *>(lb);
+    return h->try_addref() ? h : nullptr;
+}
 }
 
 /* hg NULL: a new moveable block of 0 bytes, always freed with the object when del says so */
@@ -187,27 +213,16 @@ static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (!lb) return E_INVALIDARG;
-    void *vt = NULL, *fn = NULL;
-    if (!tt_peek_ptr(lb, &vt) || !vt || !tt_peek_ptr(vt, &fn) || !fn) return E_INVALIDARG;
-    ILockBytes_ *q = NULL;
-    if (lb->QueryInterface(IID_ILockBytes_, (void **)&q) || !q) return E_INVALIDARG;
-    HRESULT hr = E_INVALIDARG;
-    /* recognise our own vtable before reading the object as ours; keep q pinned until done */
-    if (*(void **)q == __atomic_load_n(&own_vtable, __ATOMIC_ACQUIRE)) {
-        HGlobalLockBytes *h = static_cast<HGlobalLockBytes *>(q);
-        if (h->magic == HGlobalLockBytes::MAGIC) {
-            void *hg = NULL;
-            {
-                tt::ScopedLock l(h->lock);
-                hg = h->hg;
-            }
-            *out = hg;
-            hr = S_OK;
-        }
+    HGlobalLockBytes *h = acquire_own_lockbytes(lb);
+    if (!h) return E_INVALIDARG;
+    void *hg = NULL;
+    {
+        tt::ScopedLock l(h->lock);
+        hg = h->hg;
     }
-    q->Release();
-    return hr;
+    h->Release();
+    *out = hg;
+    return S_OK;
 }
 
 TT_EXPORTS("ole32", ole32_lockbytes, TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes))

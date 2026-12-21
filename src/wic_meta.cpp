@@ -13,6 +13,7 @@
 #include "util/guid.h"
 #include <algorithm>
 #include <new>
+#include <unordered_set>
 #include <wctype.h>
 
 static IWICMetadataReader_ *wic_parse_ifd_ex(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt, IStream_ *src_stream, DWORD opts);
@@ -1140,12 +1141,15 @@ static HRESULT copy_location(const std::u16string &loc, UINT cch, WCHAR *s, UINT
     return S_OK;
 }
 
-static const GUID IID_TitaniaWicQueryReader = { 0x8b6c2a11, 0x4e71, 0x4f90, { 0x91, 0x3a, 0x2c, 0x5f, 0x08, 0x77, 0x1a, 0x01 } };
-static const GUID IID_TitaniaWicQueryWriter = { 0x8b6c2a12, 0x4e71, 0x4f90, { 0x91, 0x3a, 0x2c, 0x5f, 0x08, 0x77, 0x1a, 0x02 } };
-
 static tt::IUnknown *make_nested_query_writer(IWICMetadataReader_ *r, const std::u16string &loc);
 
+static pthread_mutex_t wic_qr_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_wic_qrs;
+static pthread_mutex_t wic_qw_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_wic_qws;
+
 class QueryReader final : public tt::Com<QueryReader, IWICMetadataQueryReader_> {
+    LONG own_refs_ = 1;
 public:
     GUID container;
     IWICMetadataBlockReader_ *block_reader = nullptr;
@@ -1153,18 +1157,47 @@ public:
     bool nested = false;
     bool as_writer = false;
     std::u16string location = u"/";
+    QueryReader()
+    {
+        tt::ScopedLock l(wic_qr_live_lock);
+        live_wic_qrs.insert(static_cast<IWICMetadataQueryReader_ *>(this));
+    }
     ~QueryReader()
     {
+        {
+            tt::ScopedLock l(wic_qr_live_lock);
+            live_wic_qrs.erase(static_cast<IWICMetadataQueryReader_ *>(this));
+        }
         if (block_reader) block_reader->Release();
         for (auto *b : blocks) b->Release();
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    static QueryReader *acquire_own(IWICMetadataQueryReader_ *r)
+    {
+        if (!r) return nullptr;
+        tt::ScopedLock l(wic_qr_live_lock);
+        if (!live_wic_qrs.count(r)) return nullptr;
+        QueryReader *q = static_cast<QueryReader *>(r);
+        return q->try_addref() ? q : nullptr;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_TitaniaWicQueryReader) {
-            AddRef(); *o = this; return S_OK;
-        }
         return qi(iid, o, { &IID_IWICMetadataQueryReader });
     }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
@@ -1453,17 +1486,51 @@ public:
 };
 
 class QueryWriter final : public tt::Com<QueryWriter, IWICMetadataQueryWriter_> {
+    LONG own_refs_ = 1;
 public:
     GUID container;
     IWICMetadataBlockWriter_ *block_writer = nullptr;
     IWICMetadataReader_ *nested_reader = nullptr;
     std::u16string location = u"/";
     std::vector<std::pair<std::u16string, PROPVARIANT>> items;
+    QueryWriter()
+    {
+        tt::ScopedLock l(wic_qw_live_lock);
+        live_wic_qws.insert(static_cast<IWICMetadataQueryReader_ *>(this));
+    }
     ~QueryWriter()
     {
+        {
+            tt::ScopedLock l(wic_qw_live_lock);
+            live_wic_qws.erase(static_cast<IWICMetadataQueryReader_ *>(this));
+        }
         if (block_writer) block_writer->Release();
         if (nested_reader) nested_reader->Release();
         for (auto &i : items) wic_pv_clear(&i.second);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    static QueryWriter *acquire_own(IWICMetadataQueryReader_ *r)
+    {
+        if (!r) return nullptr;
+        tt::ScopedLock l(wic_qw_live_lock);
+        if (!live_wic_qws.count(r)) return nullptr;
+        QueryWriter *q = static_cast<QueryWriter *>(r);
+        return q->try_addref() ? q : nullptr;
     }
     static QueryWriter *make_nested(IWICMetadataReader_ *r, const std::u16string &loc)
     {
@@ -1478,10 +1545,6 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_TitaniaWicQueryWriter) {
-            AddRef(); *o = this; return S_OK;
-        }
         return qi(iid, o, { &IID_IWICMetadataQueryWriter, &IID_IWICMetadataQueryReader });
     }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
@@ -2436,12 +2499,10 @@ HRESULT wic_create_query_writer_from_reader(IWICMetadataQueryReader_ *r, const G
     if (!r || !out) return E_INVALIDARG;
     *out = nullptr;
     IWICMetadataReader_ *src_reader = nullptr;
-    QueryReader *qr = nullptr;
-    QueryWriter *qwr = nullptr;
-    if (SUCCEEDED(r->QueryInterface(IID_TitaniaWicQueryReader, (void **)&qr)) && qr) {
+    if (QueryReader *qr = QueryReader::acquire_own(r)) {
         if (qr->nested && !qr->blocks.empty()) { src_reader = qr->blocks[0]; src_reader->AddRef(); }
         qr->Release();
-    } else if (SUCCEEDED(r->QueryInterface(IID_TitaniaWicQueryWriter, (void **)&qwr)) && qwr) {
+    } else if (QueryWriter *qwr = QueryWriter::acquire_own(r)) {
         if (qwr->nested_reader) { src_reader = qwr->nested_reader; src_reader->AddRef(); }
         qwr->Release();
     }

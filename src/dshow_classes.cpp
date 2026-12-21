@@ -34,6 +34,7 @@
 #include <memory>
 #include <new>
 #include <stdio.h>
+#include <unordered_set>
 
 namespace tt_dshow_ext {
 
@@ -8726,32 +8727,31 @@ HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
     return hr;
 }
 
-/* Internal tag GUID to detect DDAllocatorSample in AMStreamPin::receive_video */
-TT_GUID(IID_DDAllocatorSample_Internal, 0x7a4e1c91, 0x3b2d, 0x4f0a, 0x9c, 0x11, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99);
-struct IDDAllocSampleInternal_ : tt::IUnknown {
-    virtual void WINAPI mark_received() = 0;
-};
+/* Live-set helpers to detect DDAllocatorSample in AMStreamPin::receive_video without calling guest QI */
+class DDAllocatorSample;
+static DDAllocatorSample *acquire_own_ddas(IMediaSample_ *ms);
+static void ddas_mark_received(DDAllocatorSample *ddas);
+static void ddas_release(DDAllocatorSample *ddas);
 
 HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
 {
     REFERENCE_TIME st = 0, en = 0;
     HRESULT thr = ms->GetTime(&st, &en);
-    IDDAllocSampleInternal_ *ddas = nullptr;
-    if (ms->QueryInterface(IID_DDAllocatorSample_Internal, (void **)&ddas) >= 0 && ddas) {
+    if (DDAllocatorSample *ddas = acquire_own_ddas(ms)) {
         pthread_mutex_lock(lock_);
         bool stopped = state_ == State_Stopped;
         bool flushing = flushing_;
         pthread_mutex_unlock(lock_);
-        if (stopped) { ddas->Release(); return S_OK; }
-        if (flushing) { ddas->Release(); return S_FALSE; }
+        if (stopped) { ddas_release(ddas); return S_OK; }
+        if (flushing) { ddas_release(ddas); return S_FALSE; }
         IMediaStreamFilter_ *f = filter();
         if (f && thr >= 0) {
             REFERENCE_TIME now = 0;
             if (f->GetCurrentStreamTime(&now) == S_OK && st - now >= 10000)
                 f->WaitUntil(st);
         }
-        ddas->mark_received();
-        ddas->Release();
+        ddas_mark_received(ddas);
+        ddas_release(ddas);
         if (f && thr >= 0) {
             std::shared_ptr<IPin_> peer_snap;
             pthread_mutex_lock(lock_);
@@ -9467,8 +9467,12 @@ public:
     }
 };
 
+static pthread_mutex_t ddas_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_ddas;
+
 /* Direct-to-surface IMediaSample returned by AMDirectDrawStreamImpl::AllocTearOff::GetBuffer */
-class DDAllocatorSample final : public tt::Com<DDAllocatorSample, IMediaSample_>, public IDDAllocSampleInternal_ {
+class DDAllocatorSample final : public IMediaSample_ {
+    LONG refs_ = 1;
 public:
     DDStreamSampleImpl *ds_;
     BYTE *ptr_ = nullptr;
@@ -9483,9 +9487,15 @@ public:
         : ds_(ds), ptr_(ptr), size_(sz), has_mt_(expose_mt)
     {
         if (mt) safe_mt_copy(&mt_, mt);
+        tt::ScopedLock l(ddas_live_lock);
+        live_ddas.insert(static_cast<IMediaSample_ *>(this));
     }
     ~DDAllocatorSample()
     {
+        {
+            tt::ScopedLock l(ddas_live_lock);
+            live_ddas.erase(static_cast<IMediaSample_ *>(this));
+        }
         ds::mt_free(&mt_);
         if (ds_) {
             if (ds_->surf_ && ptr_) ds_->surf_->Unlock(ptr_);
@@ -9507,6 +9517,15 @@ public:
             ds_->Release();
         }
     }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -9516,16 +9535,16 @@ public:
             *out = static_cast<IMediaSample_ *>(this);
             return S_OK;
         }
-        if (g == IID_DDAllocatorSample_Internal) {
-            AddRef();
-            *out = static_cast<IDDAllocSampleInternal_ *>(this);
-            return S_OK;
-        }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return tt::Com<DDAllocatorSample, IMediaSample_>::AddRef(); }
-    ULONG WINAPI Release() override { return tt::Com<DDAllocatorSample, IMediaSample_>::Release(); }
-    void WINAPI mark_received() override
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    void mark_received()
     {
         pthread_mutex_lock(ds_->qpin_->lock_);
         received_ = true;
@@ -9609,6 +9628,17 @@ public:
     HRESULT WINAPI GetMediaTime(LONGLONG *, LONGLONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI SetMediaTime(LONGLONG *, LONGLONG *) override { return E_NOTIMPL; }
 };
+
+static DDAllocatorSample *acquire_own_ddas(IMediaSample_ *ms)
+{
+    if (!ms) return nullptr;
+    tt::ScopedLock l(ddas_live_lock);
+    if (!live_ddas.count(ms)) return nullptr;
+    auto *d = static_cast<DDAllocatorSample *>(ms);
+    return d->try_addref() ? d : nullptr;
+}
+static void ddas_mark_received(DDAllocatorSample *ddas) { ddas->mark_received(); }
+static void ddas_release(DDAllocatorSample *ddas) { ddas->Release(); }
 
 HRESULT WINAPI DDMediaSampleTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI DDMediaSampleTearOff::AddRef() { return owner_->AddRef(); }

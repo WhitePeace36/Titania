@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -32,8 +33,6 @@ using namespace tt_mfattr;
 TT_GUID(IID_IMFPMediaPlayer, 0xa714590a, 0x58af, 0x430a, 0x85, 0xbf, 0x44, 0xf5, 0xec, 0x83, 0x8d, 0x85);
 TT_GUID(IID_IMFPMediaItem, 0x90eb3e6b, 0xecbf, 0x45cc, 0xb1, 0xda, 0xc6, 0xfe, 0x3e, 0xa7, 0x0d, 0x57);
 TT_GUID(IID_IMFPMediaPlayerCallback, 0x766c8ffb, 0x5fdb, 0x4fea, 0xa2, 0x8d, 0xb9, 0x12, 0x99, 0x6f, 0x51, 0xbd);
-/* Private IID for unwrapping Titania's own MediaItem */
-TT_GUID(IID_TtMFPMediaItem, 0x7d1d4b62, 0x3c6e, 0x4f0a, 0x9b, 0x51, 0x0e, 0x2f, 0x6a, 0x77, 0x42, 0x01);
 TT_GUID(MFSampleExtension_Token_mfp, 0x8294da66, 0xf328, 0x4805, 0xb5, 0x51, 0x00, 0xde, 0xb4, 0xc5, 0x7a, 0x61);
 
 enum : DWORD {
@@ -778,11 +777,11 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
 class MediaPlayer;
 class MediaItem;
 
-struct IMediaItemInternal : IMFPMediaItem_ {
-    MediaItem *self = nullptr;
-};
+static pthread_mutex_t media_item_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_media_items;
 
-class MediaItem final : public tt::Com<MediaItem, IMediaItemInternal> {
+class MediaItem final : public tt::Com<MediaItem, IMFPMediaItem_> {
+    LONG own_refs_ = 1;
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     MediaPlayer *player_ = nullptr;   /* internal ref() only, never app_refs_ */
@@ -800,25 +799,41 @@ public:
     std::vector<ComRef<tt::IUnknown>> stream_sinks_;
     ComRef<IPropertyStore_mfp> metadata_;
 
-    void grab_ref() { tt::Com<MediaItem, IMediaItemInternal>::AddRef(); }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    void grab_ref() { AddRef(); }
 
     MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, IMFMediaSource_ *src,
               IMFPresentationDescriptor_ *pd, DWORD_PTR user_data);
     ~MediaItem();
 
+    /* Returns an owning reference to our live MediaItem, or nullptr (never calls guest QI). */
     static MediaItem *unwrap(IMFPMediaItem_ *p)
     {
         if (!p) return nullptr;
-        IMediaItemInternal *i = nullptr;
-        if (p->QueryInterface(IID_TtMFPMediaItem, (void **)&i) < 0 || !i) return nullptr;
-        MediaItem *r = i->self;
-        i->Release();
-        return r;
+        tt::ScopedLock l(media_item_live_lock);
+        if (!live_media_items.count(p)) return nullptr;
+        MediaItem *m = static_cast<MediaItem *>(p);
+        return m->try_addref() ? m : nullptr;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IMFPMediaItem, &IID_TtMFPMediaItem });
+        return qi(iid, out, { &IID_IMFPMediaItem });
     }
     HRESULT WINAPI GetMediaPlayer(IMFPMediaPlayer_ **ppMediaPlayer) override;
     HRESULT WINAPI GetURL(WCHAR **ppwszURL) override;
@@ -2083,8 +2098,8 @@ public:
     {
         if (!pIMFPMediaItem) return E_POINTER;
         MediaItem *item = MediaItem::unwrap(pIMFPMediaItem);
-        if (!item || item->player_ != this) return E_INVALIDARG;
-        item->AddRef();
+        if (!item) return E_INVALIDARG;
+        if (item->player_ != this) { item->Release(); return E_INVALIDARG; }
         bool ok = false;
         {
             tt::ScopedLock l(lock_);
@@ -2529,7 +2544,10 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
                      IMFPresentationDescriptor_ *pd, DWORD_PTR user_data)
     : player_(p), user_data_(user_data)
 {
-    self = this;
+    {
+        tt::ScopedLock l(media_item_live_lock);
+        live_media_items.insert(static_cast<IMFPMediaItem_ *>(this));
+    }
     player_->ref();
     if (url) { url_.assign((const char16_t *)url); has_url_ = true; }
     ComRef<tt::IUnknown>::retain(orig_obj, orig_obj_);
@@ -2580,6 +2598,10 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
 
 MediaItem::~MediaItem()
 {
+    {
+        tt::ScopedLock l(media_item_live_lock);
+        live_media_items.erase(static_cast<IMFPMediaItem_ *>(this));
+    }
     stream_sinks_.clear();
     metadata_.reset();
     pd_.reset();

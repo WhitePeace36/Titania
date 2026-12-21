@@ -3147,6 +3147,7 @@ run "siblings_hardening_e1_1436 (Wave 1436: p2_launcher_ui_classes & p2_web_scri
 run "hostile_qi_a_1436 (Wave 1436: hostile QI / raw-vtable downcast & non-AddRef UAF hardening — dcomp, dwrite, d3d10, d3dcompiler)" "HOSTILE_QI_A_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_a_1436.exe
 run "conf_wia_sched_advapi_1436 (Wave 1436: WIA IWiaDevMgr/IWiaDevMgr2/IEnumWIA_DEV_INFO, EventLog Application startup seed, WTHelperGetKnownUsages dynamic EKU enum)" "CONF_WIA_SCHED_ADVAPI_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_wia_sched_advapi_1436.exe
 run "conf_combase_media_1436 (Wave 1436: SAPI i386 ABI & COM hardening, Audio Resampler MFT Win11 parity, VideoProcessorMFT fallback, ASF Extended Stream Properties bitrate)" "CONF_COMBASE_MEDIA_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_combase_media_1436.exe
+run "hostile_qi_b_1436 (Wave 1436: hostile QI & spoofed vtable live-set hardening — RTWorkQ/MF/TaskSchd/WIC/OLE32/WBEM)" "HOSTILE_QI_B_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_b_1436.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

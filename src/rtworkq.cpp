@@ -16,17 +16,16 @@
 #include "rtworkq.h"
 #include "mmcss.h"
 #include "com_server.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <limits.h>
 #include <deque>
+#include <unordered_set>
 #include <vector>
 
 namespace tt_rtworkq {   /* named, not anonymous: no GCC IPA devirtualisation of the COM classes the guest calls */
 
 /* ================================================================== async results */
-
-/* Answers only our own results, which store their callback in a field. */
-const GUID IID_TT_AsyncResult = { 0x2f1c9a6e, 0x5b3d, 0x4e8a, { 0x9c, 0x71, 0x0d, 0x4e, 0x6b, 0x2a, 0x13, 0xf5 } };
 
 class AsyncResult final : public IMFAsyncResult_ {
 public:
@@ -45,6 +44,15 @@ public:
     bool tracked_lock = false;
     AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
     ~AsyncResult();
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -58,7 +66,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_AsyncResult || *piid == IID_IUnknown || *piid == IID_IMFAsyncResult) {
+        if (*piid == IID_IUnknown || *piid == IID_IMFAsyncResult) {
             *out = this; AddRef(); return S_OK;
         }
         return E_NOINTERFACE;
@@ -105,15 +113,31 @@ static_assert(offsetof(AsyncResult, dwBytesTransferred) == offsetof(RTWQASYNCRES
 static_assert(offsetof(AsyncResult, hEvent) == offsetof(RTWQASYNCRESULT_, hEvent), "AsyncResult hEvent offset");
 #pragma GCC diagnostic pop
 
+pthread_mutex_t async_result_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_async_results_set;
+
+AsyncResult *acquire_own_async_result(IMFAsyncResult_ *r)
+{
+    if (!r) return nullptr;
+    tt::ScopedLock l(async_result_live_lock);
+    if (!live_async_results_set.count(r)) return nullptr;
+    AsyncResult *own = static_cast<AsyncResult *>(r);
+    return own->try_addref() ? own : nullptr;
+}
+
 IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
 {
-    AsyncResult *own = nullptr;
-    if (r->QueryInterface(IID_TT_AsyncResult, (void **)&own) >= 0 && own) {
+    if (!r) return nullptr;
+    if (AsyncResult *own = acquire_own_async_result(r)) {
         IMFAsyncCallback_ *cb = own->pCallback;
         own->Release();
         return cb;
     }
-    return ((RTWQASYNCRESULT_ *)r)->pCallback;
+    if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_))) return nullptr;
+    IMFAsyncCallback_ *cb = nullptr;
+    memcpy(&cb, &((const RTWQASYNCRESULT_ *)r)->pCallback, sizeof(cb));
+    if (!cb || !tt_probe_com_iface(cb, 5, true)) return nullptr;
+    return cb;
 }
 
 struct Work { void (*fn)(void *); void *ctx; };
@@ -149,10 +173,16 @@ AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s
     if (o) o->AddRef();
     if (s) s->AddRef();
     if (cb) cb->AddRef();
+    tt::ScopedLock l(async_result_live_lock);
+    live_async_results_set.insert(static_cast<IMFAsyncResult_ *>(this));
 }
 
 AsyncResult::~AsyncResult()
 {
+    {
+        tt::ScopedLock l(async_result_live_lock);
+        live_async_results_set.erase(static_cast<IMFAsyncResult_ *>(this));
+    }
     if (tracked_lock) {
         tt::ScopedLock l(platform_lock_m);
         if (live_async_results > 0) live_async_results--;
@@ -237,25 +267,61 @@ bool wcs_ieq(const WCHAR *a, const WCHAR *b)
     return *a == *b;
 }
 
-const GUID IID_TT_MmcssOp = { 0x6b2e91a4, 0x3c7d, 0x4f12, { 0x8e, 0x55, 0x19, 0xa2, 0x4c, 0x80, 0x7b, 0x31 } };
+pthread_mutex_t mmcss_op_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_mmcss_ops;
 
-class MmcssOp final : public tt::Com<MmcssOp, tt::IUnknown> {
+class MmcssOp final : public tt::IUnknown {
+    LONG refs_ = 1;
 public:
     DWORD task_id;
     bool is_register;
-    MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg) {}
+    MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg)
+    {
+        tt::ScopedLock l(mmcss_op_live_lock);
+        live_mmcss_ops.insert(static_cast<tt::IUnknown *>(this));
+    }
+    ~MmcssOp()
+    {
+        tt::ScopedLock l(mmcss_op_live_lock);
+        live_mmcss_ops.erase(static_cast<tt::IUnknown *>(this));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_MmcssOp) {
-            *out = this; AddRef(); return S_OK;
+        if (*piid == IID_IUnknown) {
+            *out = static_cast<tt::IUnknown *>(this); AddRef(); return S_OK;
         }
-        return qi(*piid, out, {});
+        return E_NOINTERFACE;
     }
 };
+
+MmcssOp *acquire_own_mmcss_op(tt::IUnknown *obj)
+{
+    if (!obj) return nullptr;
+    tt::ScopedLock l(mmcss_op_live_lock);
+    if (!live_mmcss_ops.count(obj)) return nullptr;
+    MmcssOp *op = static_cast<MmcssOp *>(obj);
+    return op->try_addref() ? op : nullptr;
+}
 
 /* ================================================================== work queues */
 
@@ -1064,8 +1130,7 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
 
 void tt_rtwq_set_async_object_take(IMFAsyncResult_ *r, tt::IUnknown *obj)
 {
-    AsyncResult *own = nullptr;
-    if (r && r->QueryInterface(IID_TT_AsyncResult, (void **)&own) >= 0 && own) {
+    if (AsyncResult *own = acquire_own_async_result(r)) {
         if (own->object) own->object->Release();
         own->object = obj;   /* takes ownership of caller's reference */
         own->Release();
@@ -1433,12 +1498,12 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
 HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWORD *taskid)
 {
     if (!result) return E_POINTER;
+    if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
     if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
-    MmcssOp *op = nullptr;
-    HRESULT hr = obj->QueryInterface(IID_TT_MmcssOp, (void **)&op);
-    obj->Release();
-    if (hr < 0 || !op) return E_INVALIDARG;
+    MmcssOp *op = acquire_own_mmcss_op(obj);
+    if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+    if (!op) return E_INVALIDARG;
     if (!op->is_register) { op->Release(); return E_INVALIDARG; }
     if (taskid) *taskid = op->task_id;
     op->Release();
@@ -1468,12 +1533,12 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
 HRESULT tt_rtwq_end_unregister_work_queue_with_mmcss(IMFAsyncResult_ *result)
 {
     if (!result) return E_POINTER;
+    if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
     tt::IUnknown *obj = nullptr;
     if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
-    MmcssOp *op = nullptr;
-    HRESULT hr = obj->QueryInterface(IID_TT_MmcssOp, (void **)&op);
-    obj->Release();
-    if (hr < 0 || !op) return E_INVALIDARG;
+    MmcssOp *op = acquire_own_mmcss_op(obj);
+    if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+    if (!op) return E_INVALIDARG;
     if (op->is_register) { op->Release(); return E_INVALIDARG; }
     op->Release();
     return result->GetStatus();

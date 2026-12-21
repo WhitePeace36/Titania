@@ -18,11 +18,14 @@
  */
 #include "mf_ext.h"
 #include "util/filetime.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <time.h>
 #include <deque>
 #include <map>
 #include <new>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace tt_mfattr;
@@ -188,10 +191,6 @@ TT_GUID(ASF_Audio_Media, 0xf8699e40, 0x5b4d, 0x11cf, 0xa8, 0xfd, 0x00, 0x80, 0x5
 TT_GUID(ASF_Video_Media, 0xbc19efc0, 0x5b4d, 0x11cf, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b);
 TT_GUID(ASF_Binary_Media, 0x3afb65e2, 0x47ef, 0x40f2, 0xac, 0x2c, 0x70, 0xa9, 0x0d, 0x71, 0xd3, 0x43);
 TT_GUID(ASF_No_Error_Correction, 0x20fb5700, 0x5b55, 0x11cf, 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b);
-/* Titania-private interfaces: recognise our own objects behind program-supplied pointers */
-TT_GUID(IID_TtAsfContentInfo, 0x4b1f6e20, 0x93c7, 0x4d8e, 0xa2, 0x15, 0x6c, 0x0b, 0x7e, 0x3d, 0x91, 0x5a);
-TT_GUID(IID_TtAsfStreamConfig, 0x4b1f6e21, 0x93c7, 0x4d8e, 0xa2, 0x15, 0x6c, 0x0b, 0x7e, 0x3d, 0x91, 0x5a);
-TT_GUID(IID_TtAsfReadResult, 0x4b1f6e22, 0x93c7, 0x4d8e, 0xa2, 0x15, 0x6c, 0x0b, 0x7e, 0x3d, 0x91, 0x5a);
 /* profile and descriptor attributes (wmcontainer.h) */
 TT_GUID(MF_ASFPROFILE_MAXPACKETSIZE, 0x22587627, 0x47de, 0x4168, 0x87, 0xf5, 0xb5, 0xaa, 0x9b, 0x12, 0xa8, 0xf0);
 TT_GUID(MF_PD_ASF_FILEPROPERTIES_FILE_ID, 0x3de649b4, 0xd76d, 0x4e66, 0x9e, 0xc9, 0x78, 0x12, 0x0f, 0xb4, 0xc7, 0xe3);
@@ -257,16 +256,48 @@ HRESULT clone_type(IMFMediaType_ *src, IMFMediaType_ **out)
 /* ---------------------------------------------------------------- stream configuration */
 struct PayloadExt { GUID id; WORD data_size; std::vector<BYTE> info; };
 
+pthread_mutex_t stream_cfg_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_stream_configs;
+
 class StreamConfig final : public Attributes<StreamConfig, IMFASFStreamConfig_> {
+    LONG own_refs_ = 1;
     WORD number_ = 0;
     ObjRef<IMFMediaType_> *type_ = nullptr;
     std::vector<PayloadExt> exts_;
 public:
-    void grab_ref() { tt::Com<StreamConfig, IMFASFStreamConfig_>::AddRef(); }
-    ~StreamConfig() { if (type_) type_->drop(); }
+    StreamConfig()
+    {
+        tt::ScopedLock l(stream_cfg_live_lock);
+        live_stream_configs.insert(static_cast<IMFASFStreamConfig_ *>(this));
+    }
+    ~StreamConfig()
+    {
+        {
+            tt::ScopedLock l(stream_cfg_live_lock);
+            live_stream_configs.erase(static_cast<IMFASFStreamConfig_ *>(this));
+        }
+        if (type_) type_->drop();
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    void grab_ref() { AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFASFStreamConfig, &IID_TtAsfStreamConfig });
+        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFASFStreamConfig });
     }
     HRESULT WINAPI GetStreamType(GUID *type) override
     {
@@ -422,13 +453,21 @@ public:
     void add_ext(PayloadExt e) { tt::ScopedLock l(lock_); exts_.push_back(std::move(e)); }
 };
 
+StreamConfig *acquire_own_stream_config(IMFASFStreamConfig_ *p)
+{
+    if (!p) return nullptr;
+    tt::ScopedLock l(stream_cfg_live_lock);
+    if (!live_stream_configs.count(p)) return nullptr;
+    StreamConfig *c = static_cast<StreamConfig *>(p);
+    return c->try_addref() ? c : nullptr;
+}
+
 /* our copy of any IMFASFStreamConfig (ours: Clone; a program's: read through its interface, unlocked) */
 HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
 {
     *out = nullptr;
     if (!src) return E_INVALIDARG;
-    StreamConfig *ours = nullptr;
-    if (src->QueryInterface(IID_TtAsfStreamConfig, (void **)&ours) >= 0 && ours) {
+    if (StreamConfig *ours = acquire_own_stream_config(src)) {
         *out = ours->clone();
         ours->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
@@ -1081,21 +1120,51 @@ QWORD filetime_now()
     return tt_now_ft100();
 }
 
+class ContentInfo;
+pthread_mutex_t content_info_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, ContentInfo *> live_content_infos;
+
 class ContentInfo final : public tt::Com<ContentInfo, IMFASFContentInfo_> {
+    LONG own_refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     Profile *profile_ = nullptr;
     FileProps fp_;
     QWORD header_size_ = 0;   /* the parsed or last generated header section (with the Data Object header) */
     std::map<WORD, ObjRef<IPropertyStore_mfx> *> stores_;
 public:
+    ContentInfo()
+    {
+        tt::ScopedLock l(content_info_live_lock);
+        live_content_infos[static_cast<IMFASFContentInfo_ *>(this)] = this;
+    }
     ~ContentInfo()
     {
+        {
+            tt::ScopedLock l(content_info_live_lock);
+            live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(this));
+        }
         if (profile_) profile_->Release();
         for (auto &s : stores_) s.second->drop();
     }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IMFASFContentInfo, &IID_TtAsfContentInfo });
+        return qi(iid, out, { &IID_IMFASFContentInfo });
     }
     /* ---- for the splitter, multiplexer, indexer and sinks */
     Profile *profile() { tt::ScopedLock l(lock_); if (profile_) profile_->grab_ref(); return profile_; }
@@ -1301,7 +1370,7 @@ public:
         IMFASFStreamConfig_ *existing = nullptr;
         StreamConfig *c = nullptr;
         if (prof->GetStreamByNumber(num, &existing) >= 0 && existing) {   /* declared by an extended stream properties object */
-            existing->QueryInterface(IID_TtAsfStreamConfig, (void **)&c);
+            c = acquire_own_stream_config(existing);
             existing->Release();
         }
         if (c) { c->set_type_owned(t); c->Release(); return S_OK; }
@@ -1356,7 +1425,7 @@ public:
         IMFASFStreamConfig_ *existing = nullptr;
         StreamConfig *c = nullptr;
         if (prof->GetStreamByNumber(num, &existing) >= 0 && existing) {   /* declared by its Stream Properties Object */
-            existing->QueryInterface(IID_TtAsfStreamConfig, (void **)&c);
+            c = acquire_own_stream_config(existing);
             existing->Release();
         }
         HRESULT hr = S_OK;
@@ -1553,12 +1622,14 @@ HRESULT WINAPI ContentInfo::GeneratePresentationDescriptor(IMFPresentationDescri
     return hr;
 }
 
-/* our ContentInfo behind a program-supplied IMFASFContentInfo (only ours carry the private interface) */
+/* our ContentInfo behind a program-supplied IMFASFContentInfo (direct live-set lookup, never guest QI) */
 ContentInfo *our_content_info(IMFASFContentInfo_ *ci)
 {
-    ContentInfo *c = nullptr;
-    if (!ci || ci->QueryInterface(IID_TtAsfContentInfo, (void **)&c) < 0) return nullptr;
-    return c;
+    if (!ci) return nullptr;
+    tt::ScopedLock l(content_info_live_lock);
+    auto it = live_content_infos.find(ci);
+    if (it == live_content_infos.end()) return nullptr;
+    return it->second->try_addref() ? it->second : nullptr;
 }
 }   /* namespace */
 
@@ -2613,12 +2684,51 @@ public:
 namespace {
 constexpr HRESULT E_ACCESSDENIED_ = (HRESULT)0x80070005;
 
+pthread_mutex_t read_result_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_read_results;
+
 /* the byte count of one BeginRead, carried as its async result's object */
 class ReadResult final : public tt::Com<ReadResult, tt::IUnknown> {
+    LONG own_refs_ = 1;
 public:
     ULONG got = 0;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtAsfReadResult }); }
+    ReadResult()
+    {
+        tt::ScopedLock l(read_result_live_lock);
+        live_read_results.insert(static_cast<tt::IUnknown *>(this));
+    }
+    ~ReadResult()
+    {
+        tt::ScopedLock l(read_result_live_lock);
+        live_read_results.erase(static_cast<tt::IUnknown *>(this));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
 };
+
+ReadResult *acquire_own_read_result(tt::IUnknown *obj)
+{
+    if (!obj) return nullptr;
+    tt::ScopedLock l(read_result_live_lock);
+    if (!live_read_results.count(obj)) return nullptr;
+    ReadResult *rr = static_cast<ReadResult *>(obj);
+    return rr->try_addref() ? rr : nullptr;
+}
 
 /* read-only view of a byte stream from `base` on (where the index objects of an ASF file start) */
 class IndexerByteStream final : public tt::Com<IndexerByteStream, IMFByteStream_> {
@@ -2706,8 +2816,11 @@ public:
         tt::IUnknown *obj = nullptr;
         ReadResult *rr = nullptr;
         HRESULT hr = r->GetObject(&obj);
-        if (hr >= 0 && obj) { hr = obj->QueryInterface(IID_TtAsfReadResult, (void **)&rr); obj->Release(); }
-        if (hr < 0 || !rr) return E_INVALIDARG;
+        if (hr >= 0 && obj) {
+            rr = acquire_own_read_result(obj);
+            if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+        }
+        if (!rr) return E_INVALIDARG;
         *got = rr->got;
         rr->Release();
         return r->GetStatus();
@@ -2956,9 +3069,15 @@ public:
         clock_sink_.owner = this;
         ci_tearoff_.owner = this;
         bs_->AddRef();
+        tt::ScopedLock l(content_info_live_lock);
+        live_content_infos[static_cast<IMFASFContentInfo_ *>(&ci_tearoff_)] = ci_;
     }
     ~AsfSink()
     {
+        {
+            tt::ScopedLock l(content_info_live_lock);
+            live_content_infos.erase(static_cast<IMFASFContentInfo_ *>(&ci_tearoff_));
+        }
         for (AsfStreamSink *s : streams_) delete s;
         if (clock_) clock_->drop();
         if (bs_) bs_->Release();
@@ -2973,7 +3092,6 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (*piid == IID_IMFClockStateSink) { AddRef(); *out = &clock_sink_; return S_OK; }
         if (*piid == IID_IMFASFContentInfo) { AddRef(); *out = &ci_tearoff_; return S_OK; }
-        if (*piid == IID_TtAsfContentInfo) { ci_->AddRef(); *out = ci_; return S_OK; }
         return qi(*piid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override

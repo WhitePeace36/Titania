@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <new>
+#include <unordered_map>
 
 using namespace ts;
 
@@ -397,8 +398,6 @@ TT_GUID(LIBID_TaskScheduler_, 0xe34cb9f1, 0xc7f7, 0x424c, 0xbe, 0x29, 0x02, 0x7d
 TT_GUID(CLSID_TaskScheduler_, 0x0f87369f, 0xa4e5, 0x4cfc, 0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd);
 TT_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumVARIANT_, 0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-/* Titania-private: the tree part behind one of our objects (put_Triggers etc. take another object's part) */
-TT_GUID(IID_TsPart_, 0x7e1a3c55, 0x0d2b, 0x4c1e, 0x9a, 0x51, 0x54, 0x41, 0x53, 0x4b, 0x50, 0x52);
 TT_GUID(IID_ITaskService_, 0x2faba4c7, 0x4da9, 0x4013, 0x96, 0x97, 0x20, 0xcc, 0x3f, 0xd4, 0x0f, 0x85);
 TT_GUID(IID_IRegisteredTask_, 0x9c86f320, 0xdee3, 0x4dd1, 0xb9, 0x72, 0xa3, 0x03, 0xf2, 0x6b, 0x06, 0x1e);
 TT_GUID(IID_IRegisteredTaskCollection_, 0x86627eb4, 0x42a7, 0x41e4, 0xa4, 0xd9, 0xac, 0x33, 0xa7, 0x2f, 0x2d, 0x52);
@@ -556,14 +555,37 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
 /* the tree part an object shows: `root` and the path of its element below it ("Settings/") */
 struct PartRef { Node *root; std::string pre; };
 
+struct PartSlot { tt::IUnknown *unk; LONG *refs; PartRef *part; };
+pthread_mutex_t part_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, PartSlot> live_parts;
+
 /* an object over a part of the tree, with typed accessors for its leaves */
 template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
+    LONG own_refs_ = 1;
     PartRef p;
-    Part(Node *root, const std::string &pre) { p.root = root; p.pre = pre; node_ref(root); }
-    ~Part() { node_unref(p.root); }
+    Part(Node *root, const std::string &pre)
+    {
+        p.root = root; p.pre = pre; node_ref(root);
+        tt::ScopedLock l(part_live_lock);
+        live_parts[static_cast<tt::IUnknown *>(this)] = { static_cast<tt::IUnknown *>(this), &own_refs_, &p };
+    }
+    ~Part()
+    {
+        {
+            tt::ScopedLock l(part_live_lock);
+            live_parts.erase(static_cast<tt::IUnknown *>(this));
+        }
+        node_unref(p.root);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete static_cast<Self *>(this);
+        return (ULONG)r;
+    }
     HRESULT part_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (out && iid == IID_TsPart_) { this->AddRef(); *out = &p; return S_OK; }
         return this->qi(iid, out, iids);
     }
     std::string path(const char *leaf) const { return p.pre + leaf; }
@@ -711,31 +733,51 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     }
 };
 
-/* a part another of our objects shows (put_Triggers, put_Settings, ...) */
-bool part_of(tt::IUnknown *u, PartRef **out)
+/* owning guard for a verified live PartRef (direct live-set lookup + CAS try_addref, never guest QI) */
+struct PartGuard {
+    tt::IUnknown *unk = nullptr;
+    PartRef *part = nullptr;
+    PartGuard() = default;
+    PartGuard(tt::IUnknown *u, PartRef *p) : unk(u), part(p) {}
+    PartGuard(const PartGuard &) = delete;
+    PartGuard &operator=(const PartGuard &) = delete;
+    PartGuard(PartGuard &&o) noexcept : unk(o.unk), part(o.part) { o.unk = nullptr; o.part = nullptr; }
+    ~PartGuard() { if (unk) unk->Release(); }
+    explicit operator bool() const { return part != nullptr; }
+    PartRef *operator->() const { return part; }
+};
+
+PartGuard acquire_part(tt::IUnknown *u)
 {
-    if (!u) return false;
-    void *p = nullptr;
-    if (u->QueryInterface(IID_TsPart_, &p) || !p) return false;
-    *out = (PartRef *)p;
-    u->Release();   /* the caller holds its own reference */
-    return true;
+    if (!u) return {};
+    tt::ScopedLock l(part_live_lock);
+    auto it = live_parts.find(u);
+    if (it == live_parts.end()) return {};
+    LONG *rp = it->second.refs;
+    LONG cur = __atomic_load_n(rp, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(rp, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return PartGuard(it->second.unk, it->second.part);
+    }
+    return {};
 }
 /* replace the element `elem` below dst's part by a copy of src's */
 HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
 {
-    PartRef *sp;
     if (!src) return E_POINTER;
-    if (!part_of(src, &sp)) return E_INVALIDARG;
-    tt::ScopedLock l(tree_lock);
-    std::string spath = sp->pre.empty() ? "" : sp->pre.substr(0, sp->pre.size() - 1);
-    Node *from = spath.empty() ? sp->root : find(sp->root, spath);
-    if (from == find(dst_root, elem)) return S_OK;   /* already this definition's */
-    Node *copy = from ? node_clone(from) : node_new(strrchr(elem, '/') ? strrchr(elem, '/') + 1 : elem);
-    remove(dst_root, elem);
-    std::string pp = elem; size_t sl = pp.rfind('/');
-    Node *parent = sl == std::string::npos ? dst_root : find(dst_root, pp.substr(0, sl), true);
-    insert(parent, copy);
+    PartGuard sp = acquire_part(src);
+    if (!sp) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(tree_lock);
+        std::string spath = sp->pre.empty() ? "" : sp->pre.substr(0, sp->pre.size() - 1);
+        Node *from = spath.empty() ? sp->root : find(sp->root, spath);
+        if (from == find(dst_root, elem)) return S_OK;   /* already this definition's */
+        Node *copy = from ? node_clone(from) : node_new(strrchr(elem, '/') ? strrchr(elem, '/') + 1 : elem);
+        remove(dst_root, elem);
+        std::string pp = elem; size_t sl = pp.rfind('/');
+        Node *parent = sl == std::string::npos ? dst_root : find(dst_root, pp.substr(0, sl), true);
+        insert(parent, copy);
+    }
     return S_OK;
 }
 
@@ -1454,14 +1496,16 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     }
     HRESULT WINAPI put_Triggers(ITriggerCollection_ *v) override
     {
-        PartRef *sp;
         if (!v) return E_POINTER;
-        if (!part_of(v, &sp)) return E_INVALIDARG;
+        PartGuard sp = acquire_part(v);
+        if (!sp) return E_INVALIDARG;
         if (sp->root == p.root) return S_OK;
-        tt::ScopedLock l(tree_lock);
-        Node *from = find(sp->root, "Triggers");
-        remove(p.root, "Triggers");
-        insert(p.root, from ? node_clone(from) : node_new("Triggers"));
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *from = find(sp->root, "Triggers");
+            remove(p.root, "Triggers");
+            insert(p.root, from ? node_clone(from) : node_new("Triggers"));
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!out) return E_POINTER; auto *s = new (std::nothrow) TaskSettings(p.root, "Settings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
@@ -1480,14 +1524,16 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!out) return E_POINTER; auto *a = new (std::nothrow) ActionCollection(p.root, ""); if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
     HRESULT WINAPI put_Actions(IActionCollection_ *v) override
     {
-        PartRef *sp;
         if (!v) return E_POINTER;
-        if (!part_of(v, &sp)) return E_INVALIDARG;
+        PartGuard sp = acquire_part(v);
+        if (!sp) return E_INVALIDARG;
         if (sp->root == p.root) return S_OK;
-        tt::ScopedLock l(tree_lock);
-        Node *from = find(sp->root, "Actions");
-        remove(p.root, "Actions");
-        insert(p.root, from ? node_clone(from) : node_new("Actions"));
+        {
+            tt::ScopedLock l(tree_lock);
+            Node *from = find(sp->root, "Actions");
+            remove(p.root, "Actions");
+            insert(p.root, from ? node_clone(from) : node_new("Actions"));
+        }
         return S_OK;
     }
     HRESULT WINAPI get_XmlText(BSTR *v) override
@@ -1921,9 +1967,9 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     {
         (void)password;
         if (out) *out = nullptr;
-        PartRef *sp;
         if (!def) return E_INVALIDARG;
-        if (!part_of(def, &sp)) return E_INVALIDARG;
+        PartGuard sp = acquire_part(def);
+        if (!sp) return E_INVALIDARG;
         Node *t;
         {
             tt::ScopedLock l(tree_lock);

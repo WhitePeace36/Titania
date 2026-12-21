@@ -11,6 +11,7 @@
  */
 #include "ndr.h"
 #include "util/com_alloc.h"
+#include <pthread.h>
 #include <unordered_map>
 #include <vector>
 extern "C" void tt_com_safe_release(void *);
@@ -474,11 +475,37 @@ WINAPI HRESULT proxy_qi(void *This, const GUID &iid, void **out)
 }
 WINAPI ULONG proxy_addref(void *This) { return (ULONG)__atomic_add_fetch(&((StdProxy *)This)->refs, 1, __ATOMIC_ACQ_REL); }
 WINAPI void proxy_disconnect(void *This);
+pthread_mutex_t stdproxy_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, StdProxy *> live_stdproxies;
+
+bool proxy_try_addref(StdProxy *p)
+{
+    LONG cur = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&p->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+    return false;
+}
+
+StdProxy *acquire_own_proxy(void *itf)
+{
+    if (!itf) return nullptr;
+    tt::ScopedLock l(stdproxy_live_lock);
+    auto it = live_stdproxies.find(itf);
+    if (it == live_stdproxies.end()) return nullptr;
+    return proxy_try_addref(it->second) ? it->second : nullptr;
+}
+
 WINAPI ULONG proxy_release(void *This)
 {
     StdProxy *p = (StdProxy *)This;
     LONG r = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     if (!r) {
+        {
+            tt::ScopedLock l(stdproxy_live_lock);
+            live_stdproxies.erase(&p->PVtbl);
+        }
         proxy_disconnect(p);
         if (p->base_object && !p->base_weak) p->base_object->Release();
         if (p->base_proxy) ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Release(p->base_proxy);
@@ -523,12 +550,12 @@ const IRpcProxyBufferVtbl_ proxy_vtbl = { proxy_qi, proxy_addref, proxy_release,
 IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid)
 {
     if (iid) *iid = nullptr;
-    if (!itf || (uintptr_t)itf < offsetof(StdProxy, PVtbl)) return nullptr;
-    StdProxy *p = proxy_of_itf(itf);
-    if (!tt_mem_readable(p, sizeof(StdProxy))) return nullptr;
-    if (p->lpVtbl != &proxy_vtbl) return nullptr;
+    StdProxy *p = acquire_own_proxy(itf);
+    if (!p) return nullptr;
     if (iid) *iid = p->piid;
-    return (IRpcChannelBuffer_ *)__atomic_load_n(&p->channel, __ATOMIC_ACQUIRE);
+    IRpcChannelBuffer_ *ch = (IRpcChannelBuffer_ *)__atomic_load_n(&p->channel, __ATOMIC_ACQUIRE);
+    proxy_release(p);
+    return ch;
 }
 
 extern "C" {
@@ -544,8 +571,11 @@ WINAPI HRESULT tt_IUnknown_QueryInterface_Proxy(void *This, const GUID *iid, voi
 /* the outer unknown of a proxy/stub DLL's proxy interface (orpc's proxy manager when remote), else null */
 tt::IUnknown *tt_ndr_proxy_outer(void *itf)
 {
-    void *qi = ndr::through_thunk((*(void ***)itf)[0]);
-    return qi == (void *)tt_IUnknown_QueryInterface_Proxy ? proxy_of_itf(itf)->outer : nullptr;
+    StdProxy *p = acquire_own_proxy(itf);
+    if (!p) return nullptr;
+    tt::IUnknown *outer = p->outer;
+    proxy_release(p);
+    return outer;
 }
 extern "C" {
 WINAPI ULONG tt_IUnknown_AddRef_Proxy(void *This) { return proxy_of_itf(This)->outer->AddRef(); }
@@ -660,6 +690,10 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         if (hr < 0) { p->base_proxy = nullptr; p->base_object = nullptr; p->lazy_base = &base; hr = S_OK; }
     }
     This->lpVtbl->AddRef(This);
+    {
+        tt::ScopedLock l(stdproxy_live_lock);
+        live_stdproxies[&p->PVtbl] = p;
+    }
     *proxy = p;
     *itf = &p->PVtbl;
     p->outer->AddRef();

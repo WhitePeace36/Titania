@@ -26,6 +26,7 @@
 #include "mf_ext.h"
 #include "istream.h"
 #include "com_server.h"
+#include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/oleaut_decl.h"
 #include <pthread.h>
@@ -33,6 +34,7 @@
 #include <arpa/inet.h>
 #include <new>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace tt_mfattr;
@@ -1334,16 +1336,53 @@ static WINAPI HRESULT tt_MFGetSockaddrFromNumericName(const WCHAR *name, void *a
  * `name` (ws2_32 GetAddrInfoW, on a work queue thread) and hands the first address back like
  * MFGetSockaddrFromNumericName does */
 namespace {
-TT_GUID(IID_TtHostLookup, 0x2c9d4b17, 0x8e65, 0x4f3a, 0xb1, 0x0e, 0x7d, 0x52, 0x96, 0xa3, 0x48, 0xc1);
+pthread_mutex_t host_lookup_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<const void *> live_host_lookups;
+
 class HostLookup final : public tt::Com<HostLookup, tt::IUnknown> {
+    LONG own_refs_ = 1;
 public:
     std::vector<WCHAR> name;
     uint8_t addr[sizeof(SOCKADDR_IN6_mfx)] = {};
     size_t size = 0;
     HRESULT status = E_PENDING_;
     static constexpr HRESULT E_PENDING_ = (HRESULT)0x8000000A;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtHostLookup }); }
+    HostLookup()
+    {
+        tt::ScopedLock l(host_lookup_live_lock);
+        live_host_lookups.insert(static_cast<tt::IUnknown *>(this));
+    }
+    ~HostLookup()
+    {
+        tt::ScopedLock l(host_lookup_live_lock);
+        live_host_lookups.erase(static_cast<tt::IUnknown *>(this));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
 };
+HostLookup *acquire_own_host_lookup(tt::IUnknown *obj)
+{
+    if (!obj) return nullptr;
+    tt::ScopedLock l(host_lookup_live_lock);
+    if (!live_host_lookups.count(obj)) return nullptr;
+    HostLookup *hl = static_cast<HostLookup *>(obj);
+    return hl->try_addref() ? hl : nullptr;
+}
 struct LookupWork { IMFAsyncResult_ *result; HostLookup *lookup; };
 void run_lookup(void *ctx)
 {
@@ -1405,10 +1444,9 @@ static WINAPI HRESULT tt_MFEndGetHostByName(IMFAsyncResult_ *result, void *addr,
     HRESULT hr = result->GetObject(&obj);
     if (hr < 0) return hr;
     if (!obj) return E_INVALIDARG;
-    HostLookup *l = nullptr;   /* only MFBeginGetHostByName's results answer the private IID */
-    hr = obj->QueryInterface(IID_TtHostLookup, (void **)&l);
-    obj->Release();
-    if (hr < 0 || !l) return E_INVALIDARG;
+    HostLookup *l = acquire_own_host_lookup(obj);
+    if (tt_probe_com_iface(obj, 3, true)) obj->Release();
+    if (!l) return E_INVALIDARG;
     hr = __atomic_load_n(&l->status, __ATOMIC_ACQUIRE);
     if (hr >= 0) {
         if (*cb < l->size) { *cb = (DWORD)l->size; hr = E_NOT_SUFFICIENT_BUFFER; }

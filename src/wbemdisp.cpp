@@ -12,6 +12,7 @@
 #include <new>
 #include <pthread.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace ttwmi;
@@ -493,22 +494,52 @@ public:
     HRESULT WINAPI get_Name(BSTR *name) override { if (!name) return WBEM_E_INVALID_PARAMETER; *name = tt_SysAllocString(name_); return *name ? S_OK : E_OUTOFMEMORY; }
 };
 
+static pthread_mutex_t nvs_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_nvs;
+
 class SWbemNamedValueSet final : public tt::Com<SWbemNamedValueSet, ISWbemNamedValueSet> {
+    LONG own_refs_ = 1;
     IWbemContext *ctx_ = nullptr;
-    struct probe_tag {};
-    explicit SWbemNamedValueSet(probe_tag) : ctx_(nullptr) {}
 public:
     explicit SWbemNamedValueSet(IWbemContext *ctx = nullptr) : ctx_(ctx)
     {
         if (ctx_) ctx_->AddRef();
         else tt_com_create(CLSID_WbemContext, IID_IWbemContext, (void **)&ctx_);
+        tt::ScopedLock l(nvs_live_lock);
+        live_nvs.insert(static_cast<ISWbemNamedValueSet *>(this));
     }
-    ~SWbemNamedValueSet() { if (ctx_) ctx_->Release(); }
-    IWbemContext *context() const { return ctx_; }
-    static bool is_ours(ISWbemNamedValueSet *p)
+    ~SWbemNamedValueSet()
     {
-        SWbemNamedValueSet probe(probe_tag{});
-        return p && *(void **)p == *(void **)static_cast<ISWbemNamedValueSet *>(&probe);
+        {
+            tt::ScopedLock l(nvs_live_lock);
+            live_nvs.erase(static_cast<ISWbemNamedValueSet *>(this));
+        }
+        if (ctx_) ctx_->Release();
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    IWbemContext *context() const { return ctx_; }
+    static SWbemNamedValueSet *acquire_own(const void *p)
+    {
+        if (!p) return nullptr;
+        tt::ScopedLock l(nvs_live_lock);
+        if (!live_nvs.count(p)) return nullptr;
+        auto *s = static_cast<SWbemNamedValueSet *>(const_cast<void *>(p));
+        return s->try_addref() ? s : nullptr;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1114,14 +1145,55 @@ public:
 constexpr DISPID DYN_METHOD_BASE = 0x01000001;
 constexpr DISPID DYN_PROP_BASE   = 0x01800001;
 
+static pthread_mutex_t swbem_obj_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_swbem_objs;
+
 class SWbemObject final : public tt::Com<SWbemObject, ISWbemObject> {
+    LONG own_refs_ = 1;
     IWbemClassObject *obj_;
     std::vector<std::u16string> dyn_props_;
     std::vector<std::u16string> dyn_methods_;
     pthread_mutex_t dyn_lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
-    explicit SWbemObject(IWbemClassObject *obj) : obj_(obj) { obj_->AddRef(); }
-    ~SWbemObject() { obj_->Release(); pthread_mutex_destroy(&dyn_lock_); }
+    explicit SWbemObject(IWbemClassObject *obj) : obj_(obj)
+    {
+        obj_->AddRef();
+        tt::ScopedLock l(swbem_obj_live_lock);
+        live_swbem_objs.insert(static_cast<ISWbemObject *>(this));
+    }
+    ~SWbemObject()
+    {
+        {
+            tt::ScopedLock l(swbem_obj_live_lock);
+            live_swbem_objs.erase(static_cast<ISWbemObject *>(this));
+        }
+        obj_->Release();
+        pthread_mutex_destroy(&dyn_lock_);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    static SWbemObject *acquire_own(const void *p)
+    {
+        if (!p) return nullptr;
+        tt::ScopedLock l(swbem_obj_live_lock);
+        if (!live_swbem_objs.count(p)) return nullptr;
+        auto *o = static_cast<SWbemObject *>(const_cast<void *>(p));
+        return o->try_addref() ? o : nullptr;
+    }
     IWbemClassObject *inner() const { return obj_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1269,13 +1341,9 @@ public:
     {
         if (!res) return E_POINTER;
         if (!other) return E_INVALIDARG;
-        ISWbemObject *o = nullptr;
-        if (FAILED(other->QueryInterface(IID_ISWbemObject, (void **)&o)) || !o) return E_INVALIDARG;
-        if (*(void **)o != *(void **)static_cast<ISWbemObject *>(this)) {
-            o->Release();
-            return E_INVALIDARG;
-        }
-        HRESULT hr = obj_->CompareTo(flags, static_cast<SWbemObject *>(o)->inner());
+        SWbemObject *o = SWbemObject::acquire_own(other);
+        if (!o) return E_INVALIDARG;
+        HRESULT hr = obj_->CompareTo(flags, o->inner());
         o->Release();
         if (FAILED(hr)) return hr;
         *res = (hr == WBEM_S_SAME) ? VARIANT_TRUE : VARIANT_FALSE;
@@ -1576,15 +1644,11 @@ public:
 static IWbemContext *ctx_from_disp(IDispatch *nvs)
 {
     if (!nvs) return nullptr;
-    ISWbemNamedValueSet *s = nullptr;
-    if (SUCCEEDED(nvs->QueryInterface(IID_ISWbemNamedValueSet, (void **)&s)) && s) {
-        if (SWbemNamedValueSet::is_ours(s)) {
-            IWbemContext *ctx = static_cast<SWbemNamedValueSet *>(s)->context();
-            if (ctx) ctx->AddRef();
-            s->Release();
-            return ctx;
-        }
-        s->Release();
+    if (SWbemNamedValueSet *ours = SWbemNamedValueSet::acquire_own(nvs)) {
+        IWbemContext *ctx = ours->context();
+        if (ctx) ctx->AddRef();
+        ours->Release();
+        return ctx;
     }
     IWbemContext *ctx = nullptr;
     nvs->QueryInterface(IID_IWbemContext, (void **)&ctx);

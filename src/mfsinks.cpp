@@ -14,6 +14,7 @@
  */
 #include "mf_attr.h"
 #include "util/endian.h"
+#include "util/guest_probe.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
@@ -21,6 +22,7 @@
 #include <climits>
 #include <deque>
 #include <new>
+#include <unordered_set>
 
 using namespace tt_mfattr;
 
@@ -103,24 +105,59 @@ struct IMFFinalizableMediaSink_ : IMFMediaSink_ {
     virtual HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) = 0;
 };
 TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6, 0xab, 0x9b, 0xf2);
-TT_GUID(IID_TtSinkTimerState_, 0x4b18c3d0, 0x91e4, 0x4a7f, 0x8d, 0x2c, 0x71, 0x63, 0xa9, 0x52, 0xe0, 0x19);
 struct IMFTimer_ : tt::IUnknown {
     virtual HRESULT WINAPI SetTimer(DWORD flags, LONGLONG time, IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown **key) = 0;
     virtual HRESULT WINAPI CancelTimer(tt::IUnknown *key) = 0;
 };
+static pthread_mutex_t sink_timer_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> live_sink_timers;
 struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
+    LONG own_refs_ = 1;
     uint64_t gen;
     bool fired = false; /* guarded by sink->lock_ */
-    explicit SinkTimerState(uint64_t g) : gen(g) {}
+    explicit SinkTimerState(uint64_t g) : gen(g)
+    {
+        tt::ScopedLock l(sink_timer_live_lock);
+        live_sink_timers.insert(static_cast<tt::IUnknown *>(this));
+    }
+    ~SinkTimerState()
+    {
+        tt::ScopedLock l(sink_timer_live_lock);
+        live_sink_timers.erase(static_cast<tt::IUnknown *>(this));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*piid, out, { &IID_TtSinkTimerState_ });
+        return qi(*piid, out, {});
     }
 };
+static SinkTimerState *acquire_own_sink_timer_state(tt::IUnknown *st)
+{
+    if (!st) return nullptr;
+    tt::ScopedLock l(sink_timer_live_lock);
+    if (!live_sink_timers.count(st)) return nullptr;
+    SinkTimerState *s = static_cast<SinkTimerState *>(st);
+    return s->try_addref() ? s : nullptr;
+}
 
 /* Canonical WASAPI / MMDevAPI COM definitions from src/wasapi_com.h */
 using WAVEFORMATEX_ = tt_wasapi::WAVEFORMATEX;
@@ -1123,10 +1160,8 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     if (res) {
         tt::IUnknown *st = nullptr;
         if (res->GetState(&st) >= 0 && st) {
-            tt::IUnknown *raw = nullptr;
-            if (st->QueryInterface(IID_TtSinkTimerState_, (void **)&raw) >= 0 && raw)
-                st_obj = static_cast<SinkTimerState *>(raw);
-            st->Release();
+            st_obj = acquire_own_sink_timer_state(st);
+            if (tt_probe_com_iface(st, 3, true)) st->Release();
         }
     }
     ComRef<tt::IUnknown> old_key;

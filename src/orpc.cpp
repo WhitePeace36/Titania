@@ -859,7 +859,26 @@ struct ProxyKeyHash {
 };
 pthread_mutex_t prox_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<ProxyKey, ProxyMgr *, ProxyKeyHash> proxies;   /* under prox_lock */
+pthread_mutex_t proxy_ptr_lock = PTHREAD_MUTEX_INITIALIZER;       /* leaf lock: maps live ProxyMgr/ProxyItf pointers -> ProxyMgr */
+std::unordered_map<const void *, ProxyMgr *> live_proxy_ptrs;
 
+bool mgr_try_addref(ProxyMgr *m)
+{
+    LONG cur = __atomic_load_n(&m->refs, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&m->refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+    return false;
+}
+ProxyMgr *acquire_live_proxy(const void *ptr)
+{
+    if (!ptr) return nullptr;
+    tt::ScopedLock l(proxy_ptr_lock);
+    auto it = live_proxy_ptrs.find(ptr);
+    if (it == live_proxy_ptrs.end()) return nullptr;
+    return mgr_try_addref(it->second) ? it->second : nullptr;
+}
 ULONG mgr_addref(ProxyMgr *m) { return (ULONG)__atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL); }
 ULONG mgr_release(ProxyMgr *m)
 {
@@ -870,6 +889,14 @@ ULONG mgr_release(ProxyMgr *m)
         if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL)) return (ULONG)m->refs;
         auto it = proxies.find(ProxyKey{ m->pid, m->oid, m->apt });
         if (it != proxies.end() && it->second == m) proxies.erase(it);
+    }
+    {
+        tt::ScopedLock pl(proxy_ptr_lock);
+        live_proxy_ptrs.erase(m);
+        for (ProxyItf *p : m->itfs) {
+            live_proxy_ptrs.erase(p);
+            if (p->ndr_itf) live_proxy_ptrs.erase(p->ndr_itf);
+        }
     }
     {
         Wr w; msg_start(w); Hdr rh; Rd rr;
@@ -967,7 +994,12 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     tt::ScopedLock l(m->lock);
     ProxyItf *p = nullptr;
     for (ProxyItf *x : m->itfs) if (x->iid == iid) p = x;
-    if (!p) { p = new ProxyItf{ vtbl_for(d), m, d, iid }; m->itfs.push_back(p); }
+    if (!p) {
+        p = new ProxyItf{ vtbl_for(d), m, d, iid };
+        m->itfs.push_back(p);
+        tt::ScopedLock pl(proxy_ptr_lock);
+        live_proxy_ptrs[p] = m;
+    }
     mgr_addref(m);
     *out = p;
     return S_OK;
@@ -976,15 +1008,15 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
 
 bool orpc::is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid)
 {
-    void **vt = *(void ***)u;
-    ProxyMgr *m = nullptr;
-    if (vt[0] == (void *)ident_qi) m = (ProxyMgr *)u;
-    else if (vt[0] == (void *)pitf_qi) m = ((ProxyItf *)u)->mgr;
-    else if (tt::IUnknown *o = tt_ndr_proxy_outer(u)) {   /* a proxy/stub DLL's proxy (bug: it was exported as a new object) */
-        if ((*(void ***)o)[0] == (void *)ident_qi) m = (ProxyMgr *)o;
+    if (!u) return false;
+    ProxyMgr *m = acquire_live_proxy(u);
+    if (!m) {
+        if (tt::IUnknown *o = tt_ndr_proxy_outer(u))   /* a proxy/stub DLL's proxy (bug: it was exported as a new object) */
+            m = acquire_live_proxy(o);
     }
     if (!m) return false;
     *pid = m->pid; *oid = m->oid;
+    mgr_release(m);
     return true;
 }
 
@@ -1376,6 +1408,10 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
         if (!existing_itf) {
             ProxyItf *p = new ProxyItf{ nullptr, m, d, iid, itf, buf };
             m->itfs.push_back(p);
+            {
+                tt::ScopedLock pl(proxy_ptr_lock);
+                live_proxy_ptrs[itf] = m;
+            }
             mgr_addref(m);
             *out = itf;
             return S_OK;
@@ -1729,6 +1765,10 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         else if (!(ref.flags & REF_NOREF)) {
             m = new ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
             proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = m;
+            {
+                tt::ScopedLock pl(proxy_ptr_lock);
+                live_proxy_ptrs[m] = m;
+            }
             fresh = true;
         }
     }
@@ -1748,7 +1788,14 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
                     if (it != proxies.end() && it->second == m) proxies.erase(it);
                 }
             }
-            if (last) { pthread_mutex_destroy(&m->lock); delete m; }
+            if (last) {
+                {
+                    tt::ScopedLock pl(proxy_ptr_lock);
+                    live_proxy_ptrs.erase(m);
+                }
+                pthread_mutex_destroy(&m->lock);
+                delete m;
+            }
             else mgr_release(m);
             return hr;
         }

@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <new>
+#include <unordered_map>
 
 using namespace tt_stg;
 using namespace ttcom;
@@ -76,8 +77,6 @@ TT_GUID(IID_IOleCache_1, 0x0000011e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x0
 TT_GUID(IID_IViewObject_1, 0x0000010d, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDataObject_1, 0x0000010e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IFillLockBytes_, 0x99caf010, 0x415e, 0x11cf, 0x88, 0x14, 0x00, 0xaa, 0x00, 0xb5, 0x69, 0xf5);
-/* private: answered only by FillLockBytes below, with itself */
-TT_GUID(IID_FillLockBytesSelf, 0x6f1c3b52, 0x9d0e, 0x4a67, 0xb3, 0x21, 0x57, 0x3a, 0x0c, 0x1e, 0x88, 0x4d);
 
 constexpr HRESULT MK_S_HIM_ = (HRESULT)0x000401E5, E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
 constexpr HRESULT DV_E_TYMED_ = (HRESULT)0x80040069, DV_E_STGMEDIUM_ = (HRESULT)0x80040066;
@@ -630,6 +629,10 @@ struct FileLockBytes final : tt::Com<FileLockBytes, ILockBytes> {
     }
 };
 
+struct FillLockBytes;
+static pthread_mutex_t flb_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const void *, FillLockBytes *> live_flbs;
+
 /* The filling side and the reading side of a download: bytes below the high-water mark read normally; above it
  * a read answers E_PENDING while the fill runs, the array's own answer after a normal Terminate, and
  * STG_E_INCOMPLETE after a cancelled one. */
@@ -640,15 +643,40 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     enum { FILLING, DONE, CANCELED } state = FILLING;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     /* filled: bytes the array holds already and that count as arrived (FillAppend goes behind them) */
-    explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled) { lb->AddRef(); }
-    ~FillLockBytes() { pthread_mutex_destroy(&append_lock); pthread_mutex_destroy(&lock); }
+    explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled)
+    {
+        lb->AddRef();
+        tt::ScopedLock lk(flb_live_lock);
+        live_flbs[static_cast<IFillLockBytes_ *>(this)] = this;
+        live_flbs[static_cast<ILockBytes *>(this)] = this;
+    }
+    ~FillLockBytes()
+    {
+        {
+            tt::ScopedLock lk(flb_live_lock);
+            live_flbs.erase(static_cast<IFillLockBytes_ *>(this));
+            live_flbs.erase(static_cast<ILockBytes *>(this));
+        }
+        lb->Release();
+        pthread_mutex_destroy(&append_lock);
+        pthread_mutex_destroy(&lock);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IFillLockBytes_ || *piid == IID_FillLockBytesSelf) *out = static_cast<IFillLockBytes_ *>(this);
+        if (*piid == IID_IUnknown || *piid == IID_IFillLockBytes_) *out = static_cast<IFillLockBytes_ *>(this);
         else if (*piid == IID_ILockBytes) *out = static_cast<ILockBytes *>(this);
         else return E_NOINTERFACE;
         AddRef();
@@ -658,7 +686,7 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { lb->Release(); delete this; }
+        if (!r) delete this;
         return (ULONG)r;
     }
     /* The array is a program's object and may call back into this one from WriteAt: it is written without the
@@ -771,10 +799,17 @@ static WINAPI HRESULT tt_StgOpenAsyncDocfileOnIFillLockBytes(tt::IUnknown *flb, 
      * The private IID is one no foreign object has a reason to answer, so the cast is to this file's class. */
     bool short_header = hr == STG_E_FILEALREADYEXISTS_ || hr == STG_E_INVALIDHEADER_ || hr == STG_E_READFAULT_ ||
                         hr == STG_E_DOCFILECORRUPT_;
-    IFillLockBytes_ *self = nullptr;
-    if (short_header && flb->QueryInterface(IID_FillLockBytesSelf, (void **)&self) >= 0 && self) {
-        if (static_cast<FillLockBytes *>(self)->filling()) hr = E_PENDING_;
-        self->Release();
+    if (short_header) {
+        FillLockBytes *self = nullptr;
+        {
+            tt::ScopedLock lk(flb_live_lock);
+            auto it = live_flbs.find(flb);
+            if (it != live_flbs.end() && it->second->try_addref()) self = it->second;
+        }
+        if (self) {
+            if (self->filling()) hr = E_PENDING_;
+            self->Release();
+        }
     }
     return hr;
 }

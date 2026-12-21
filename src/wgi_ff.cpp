@@ -21,6 +21,7 @@
 #include "winrt.h"
 #include "joystick.h"
 #include <math.h>
+#include <unordered_map>
 #include <vector>
 #include <new>
 
@@ -112,8 +113,6 @@ TT_GUID(IID_IConditionForceEffect, 0x32D1EA68, 0x3695, 0x4E69, 0x85, 0xC0, 0xCD,
 TT_GUID(IID_IConditionForceEffectFactory, 0x91A99264, 0x1810, 0x4EB6, 0xA7, 0x73, 0xBF, 0xD3, 0xB8, 0xCD, 0xDB, 0xAB);
 TT_GUID(IID_IConstantForceEffect, 0x9BFA0140, 0xF3C7, 0x415C, 0xB0, 0x68, 0x0F, 0x06, 0x87, 0x34, 0xBC, 0xE0);
 TT_GUID(IID_IRampForceEffect, 0xF1F81259, 0x1CA6, 0x4080, 0xB5, 0x6D, 0xB4, 0x3F, 0x33, 0x54, 0xD0, 0x52);
-/* private: the effect object behind an IForceFeedbackEffect the program passes to a motor */
-TT_GUID(IID_TtWgiEffect, 0x7174A001, 0x5767, 0x4900, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02);
 
 constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF, E_ILLEGAL_METHOD_CALL = (HRESULT)0x8000000E,
                   E_ILLEGAL_DELEGATE_ASSIGNMENT = (HRESULT)0x80000018,
@@ -261,7 +260,12 @@ extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);
 }
 
+class Effect;
+pthread_mutex_t effect_live_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, Effect *> live_effects;
+
 class Effect final : public tt::Com<Effect, IForceFeedbackEffect> {
+    LONG own_refs_ = 1;
 public:
     const Type type;
     const int kind;            /* PeriodicForceEffectKind or ConditionForceEffectKind */
@@ -346,18 +350,51 @@ public:
         n.repeat = rep;
     }
 
-    Effect(Type t, int k) : type(t), kind(k) {}
+    void *typed_ptr()
+    {
+        return type == T_CONSTANT ? (void *)static_cast<IConstantForceEffect *>(&constant)
+             : type == T_RAMP ? (void *)static_cast<IRampForceEffect *>(&ramp)
+             : type == T_PERIODIC ? (void *)static_cast<IPeriodicForceEffect *>(&periodic)
+             : (void *)static_cast<IConditionForceEffect *>(&condition);
+    }
+
+    Effect(Type t, int k) : type(t), kind(k)
+    {
+        tt::ScopedLock l(effect_live_lock);
+        live_effects[static_cast<IInspectable *>(this)] = this;
+        live_effects[typed_ptr()] = this;
+    }
+    ~Effect()
+    {
+        {
+            tt::ScopedLock l(effect_live_lock);
+            live_effects.erase(static_cast<IInspectable *>(this));
+            live_effects.erase(typed_ptr());
+        }
+        pthread_mutex_destroy(&lock);
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        void *typed = type == T_CONSTANT ? (void *)static_cast<IConstantForceEffect *>(&constant)
-                    : type == T_RAMP ? (void *)static_cast<IRampForceEffect *>(&ramp)
-                    : type == T_PERIODIC ? (void *)static_cast<IPeriodicForceEffect *>(&periodic)
-                    : (void *)static_cast<IConditionForceEffect *>(&condition);
-        if (*piid == typed_iid()) { AddRef(); *out = typed; return S_OK; }
-        if (*piid == IID_TtWgiEffect) { AddRef(); *out = this; return S_OK; }
+        if (*piid == typed_iid()) { AddRef(); *out = typed_ptr(); return S_OK; }
         return qi(*piid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IForceFeedbackEffect });
     }
     const GUID &typed_iid() const
@@ -537,12 +574,21 @@ public:
     }
     HRESULT WINAPI get_IsEnabled(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = enabled; return S_OK; }
     HRESULT WINAPI get_SupportedAxes(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = axes; return S_OK; }
+    static Effect *acquire_own(IInspectable *fx)
+    {
+        if (!fx) return nullptr;
+        tt::ScopedLock l(effect_live_lock);
+        auto it = live_effects.find(fx);
+        if (it == live_effects.end()) return nullptr;
+        return it->second->try_addref() ? it->second : nullptr;
+    }
+
     HRESULT WINAPI LoadEffectAsync(IInspectable *fx, IAsyncOp **op) override
     {
         if (!op) return E_POINTER;
         *op = nullptr;
-        Effect *e = nullptr;
-        if (!fx || fx->QueryInterface(IID_TtWgiEffect, (void **)&e) != S_OK || !e) return E_INVALIDARG;
+        Effect *e = acquire_own(fx);
+        if (!e) return E_INVALIDARG;
         bool release_e = true;
         HRESULT hr = S_OK;
         bool async_result = false;
@@ -645,8 +691,8 @@ public:
     {
         if (!op) return E_POINTER;
         *op = nullptr;
-        Effect *e = nullptr;
-        if (!fx || fx->QueryInterface(IID_TtWgiEffect, (void **)&e) != S_OK || !e) return E_INVALIDARG;
+        Effect *e = acquire_own(fx);
+        if (!e) return E_INVALIDARG;
         bool found = false;
         {
             tt::ScopedLock l(lock);
