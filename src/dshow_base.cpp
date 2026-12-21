@@ -1568,14 +1568,11 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
             }
         }
     }
-    if (do_preroll) {
-        show_preroll(s);
-        tt::ScopedLock l(lock_);
-        rendering_ = false;
-        cond_broadcast();
-    }
+    if (do_preroll) show_preroll(s);
     {
         tt::UnwindLock l(lock_);
+        if (do_preroll) { rendering_ = false; cond_broadcast(); }
+        if (state_ == State_Stopped || flushing_) return S_OK;
         if (!paused_noblock) {
             for (;;) {
                 while (state_ == State_Paused && !flushing_) {
