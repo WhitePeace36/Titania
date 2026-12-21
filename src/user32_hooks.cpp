@@ -740,9 +740,9 @@ static bool have_hook(int id)
     for (tt_hook *h = hook_list; h; h = h->next) if (!h->dead && h->id == id && (!h->target || h->target == me)) return true;
     return false;
 }
-static BOOL call_msg_filter(MSG *msg, int code, bool write_back)
+#define TT_NOSP __attribute__((no_stack_protector))
+static WINAPI __attribute__((noinline, cold)) BOOL call_msg_filter_slow(MSG *msg, int code, bool write_back)
 {
-    if (!(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_SYSMSGFILTER_) | HOOK_BIT(WH_MSGFILTER_)))) return FALSE;
     if (!have_hook(WH_SYSMSGFILTER_) && !have_hook(WH_MSGFILTER_)) return FALSE;
     if (!msg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(msg, sizeof *msg) || (write_back && !tt_mem_writable(msg, sizeof *msg))) {
@@ -757,11 +757,17 @@ static BOOL call_msg_filter(MSG *msg, int code, bool write_back)
     if (write_back) memcpy(msg, &copy, sizeof copy);
     return r;
 }
-extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code) { return call_msg_filter((MSG *)msg, code, true); }
-bool tt_msg_filter(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
-static WINAPI BOOL tt_CallMsgFilterW(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
-static WINAPI BOOL tt_CallMsgFilterA(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
-static WINAPI BOOL tt_CallMsgFilter(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
+static inline BOOL call_msg_filter_fast(MSG *msg, int code, bool write_back)
+{
+    if (__builtin_expect(!(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_SYSMSGFILTER_) | HOOK_BIT(WH_MSGFILTER_))), 1))
+        return FALSE;
+    return call_msg_filter_slow(msg, code, write_back);
+}
+extern "C" WINAPI TT_NOSP BOOL tt_NtUserCallMsgFilter(void *msg, int code) { return call_msg_filter_fast((MSG *)msg, code, true); }
+bool tt_msg_filter(MSG *msg, int code) { return call_msg_filter_fast(msg, code, false); }
+static WINAPI TT_NOSP BOOL tt_CallMsgFilterW(MSG *msg, int code) { return call_msg_filter_fast(msg, code, false); }
+static WINAPI TT_NOSP BOOL tt_CallMsgFilterA(MSG *msg, int code) { return call_msg_filter_fast(msg, code, false); }
+static WINAPI TT_NOSP BOOL tt_CallMsgFilter(MSG *msg, int code) { return call_msg_filter_fast(msg, code, false); }
 
 TT_EXPORTS("user32", user32_hooks, TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExAW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx),
     TT_X(CallNextHookEx), TT_X(CallMsgFilterW), TT_X(CallMsgFilterA), TT_X(CallMsgFilter))

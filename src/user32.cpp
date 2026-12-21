@@ -1332,10 +1332,10 @@ RECT tt_user32::monitor_rect(int i)
     if (proc_dpi_aware()) {
         RECT pr = monitor_phys_rect(i);
         if (mdpi && cdpi && mdpi != cdpi) {
-            pr.left = MulDiv_(pr.left, (int)cdpi, (int)mdpi);
-            pr.top = MulDiv_(pr.top, (int)cdpi, (int)mdpi);
-            pr.right = MulDiv_(pr.right, (int)cdpi, (int)mdpi);
-            pr.bottom = MulDiv_(pr.bottom, (int)cdpi, (int)mdpi);
+            int w = MulDiv_(pr.right - pr.left, (int)cdpi, (int)mdpi);
+            int h = MulDiv_(pr.bottom - pr.top, (int)cdpi, (int)mdpi);
+            pr.right = pr.left + w;
+            pr.bottom = pr.top + h;
         }
         return pr;
     }

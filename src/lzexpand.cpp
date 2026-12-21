@@ -361,22 +361,36 @@ static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
 }
 static WINAPI LONG tt_LZCopy(int src, int dst)
 {
-    LZLock g;
     bool made = false;
-    if (!state(src)) {
-        int r = tt_LZInit(src);
-        if (r < 0) return r;
-        made = r != src;
-        src = r;
+    bool is_lz = false;
+    int time_fd = src;
+    {
+        LZLock g;
+        if (!state(src)) {
+            int r = tt_LZInit(src);
+            if (r < 0) return r;
+            made = r != src;
+            src = r;
+        }
+        lzstate *ls = state(src);
+        is_lz = ls != nullptr;
+        time_fd = ls ? ls->fd : src;
     }
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     char buf[4096];
     LONG total = 0;
-    lzstate *ls = state(src);
     for (;;) {
         int n;
-        if (ls) { n = lz_read(src, buf, sizeof buf); if (n == LZERROR_READ && (ls->at >= ls->length || ls->eof)) n = 0; }   /* the end */
-        else { DWORD got = 0; n = read_all(H(src), buf, sizeof buf, &got) ? (int)got : LZERROR_READ; }
+        if (is_lz) {
+            LZLock g;
+            lzstate *ls = state(src);
+            if (!ls) { total = LZERROR_BADINHANDLE; break; }
+            n = lz_read(src, buf, sizeof buf);
+            if (n == LZERROR_READ && (ls->at >= ls->length || ls->eof)) n = 0;   /* the end */
+        } else {
+            DWORD got = 0;
+            n = read_all(H(src), buf, sizeof buf, &got) ? (int)got : LZERROR_READ;
+        }
         if (n < 0) { total = LZERROR_READ; break; }
         if (!n) break;
         DWORD put = 0;
@@ -385,13 +399,15 @@ static WINAPI LONG tt_LZCopy(int src, int dst)
         total += n;
     }
     if (total >= 0) {                                       /* the target gets the source's write time */
-        lzstate *s = ls;
         typedef BOOL (WINAPI *gft_t)(HANDLE, FT *, FT *, FT *);
         typedef BOOL (WINAPI *sft_t)(HANDLE, const FT *, const FT *, const FT *);
         FT ft;
-        if (api<gft_t>("GetFileTime")(H(s ? s->fd : src), nullptr, nullptr, &ft)) api<sft_t>("SetFileTime")(H(dst), nullptr, nullptr, &ft);
+        if (api<gft_t>("GetFileTime")(H(time_fd), nullptr, nullptr, &ft)) api<sft_t>("SetFileTime")(H(dst), nullptr, nullptr, &ft);
     }
-    if (made) lz_free(src, false);                          /* the caller's plain handle stays open */
+    if (made) {
+        LZLock g;
+        if (state(src)) lz_free(src, false);                /* the caller's plain handle stays open */
+    }
     return total;
 }
 /* the packed name: the extension's last character becomes '_' ("x.tx" -> "x.tx_" below 3 characters), "._"

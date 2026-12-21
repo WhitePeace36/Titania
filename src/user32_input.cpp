@@ -1,5 +1,9 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 /* ------------------------------------------------------------------ input state APIs */
 
@@ -303,10 +307,22 @@ static UINT map_vk_ex_a(UINT c, UINT t, HANDLE l)
     }
     return r;
 }
-static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return map_vk_ex_w(c, t, l); }
-static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return map_vk_ex_w(c, t, NULL); }
-static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return map_vk_ex_a(c, t, NULL); }
-static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
+static WINAPI __attribute__((noinline, cold)) UINT map_vk_ex_w_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_w(c, t, l); }
+static WINAPI __attribute__((noinline, cold)) UINT map_vk_ex_a_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
+static inline UINT map_vk_fast(UINT c, UINT t, HANDLE l, bool ansi)
+{
+    if (__builtin_expect(!tt_debug, 1)) {
+        if (t == 2 && c >= 'A' && c <= 'Z') return c;
+        if (t == 3 && c == 0xE11Du) return 0x13u /* VK_PAUSE */;
+        if ((t == 3 || t == 1) && c == 0xE046u) return 0x03u /* VK_CANCEL */;
+        if (t == 4 && c == 0x03u) return 0xE046u;
+    }
+    return ansi ? map_vk_ex_a_slow(c, t, l) : map_vk_ex_w_slow(c, t, l);
+}
+static WINAPI TT_NOSP UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return map_vk_fast(c, t, l, false); }
+static WINAPI TT_NOSP UINT tt_MapVirtualKeyW(UINT c, UINT t) { return map_vk_fast(c, t, NULL, false); }
+static WINAPI TT_NOSP UINT tt_MapVirtualKeyA(UINT c, UINT t) { return map_vk_fast(c, t, NULL, true); }
+static WINAPI TT_NOSP UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l) { return map_vk_fast(c, t, l, true); }
 /* GetKeyNameText: the names Windows' keyboard layouts give the keys without a character (by scan
  * code, extended keys separately), in the layout's language (English; German for de layouts); keys
  * that type a character are named by it, upper case. lParam bit 24: extended, bit 25: "don't care"
@@ -374,9 +390,8 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
-static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
-static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(tt_user_thread_hkl(), c); }
-static SHORT vk_scan_a(char c, HANDLE l)
+static WINAPI __attribute__((noinline, cold)) SHORT vk_scan_w_slow(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
+static WINAPI __attribute__((noinline, cold)) SHORT vk_scan_a_slow(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
@@ -384,8 +399,10 @@ static SHORT vk_scan_a(char c, HANDLE l)
     if (((m2w_t)tt_cached_builtin(&m2w_s, "kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
     return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), w);
 }
-static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, tt_user_thread_hkl()); }
-static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return vk_scan_w_slow(c, l); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanW(WCHAR c) { return vk_scan_w_slow(c, NULL); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanA(char c) { return vk_scan_a_slow(c, NULL); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a_slow(c, l); }
 static pthread_mutex_t thread_hkl_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<uint64_t, HANDLE>> thread_hkls;
 static size_t thread_hkls_n;   /* thread_hkls.size(), read without the lock: no thread has its own layout (the common case) */
@@ -425,7 +442,7 @@ void tt_user_set_thread_hkl(HANDLE hkl)
 }
 void tt_user32::kbd_thread_exit(tt_thread *t)
 {
-    if (!t) return;
+    if (!t || !__atomic_load_n(&thread_hkls_n, __ATOMIC_ACQUIRE)) return;
     uint64_t ser = t->serial;
     tt::ScopedLock g(thread_hkl_lock);
     thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
@@ -581,7 +598,6 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
 }
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
-#define TT_NOSP __attribute__((no_stack_protector))
 static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
 {
     NTSTATUS pst = 0;
@@ -589,7 +605,52 @@ static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
     *p = cursor_pos_get();
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
+static int monitor_from_phys_point(int x, int y)
+{
+    int n = tt_wl_monitor_count();
+    int best = 0;
+    double best_dist = -1.0;
+    for (int i = 0; i < n; i++) {
+        RECT pr = monitor_phys_rect(i);
+        if (x >= pr.left && x < pr.right && y >= pr.top && y < pr.bottom) return i;
+        double dx = x < pr.left ? (double)(pr.left - x) : (x >= pr.right ? (double)(x - pr.right + 1) : 0.0);
+        double dy = y < pr.top ? (double)(pr.top - y) : (y >= pr.bottom ? (double)(y - pr.bottom + 1) : 0.0);
+        double d = dx * dx + dy * dy;
+        if (best_dist < 0.0 || d < best_dist) { best_dist = d; best = i; }
+    }
+    return best;
+}
+static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p)
+{
+    NTSTATUS pst = 0;
+    if (!p || !tt_probe_write_range(p, sizeof *p, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    POINT lp = cursor_pos_get();
+    RECT rc = { lp.x, lp.y, lp.x + 1, lp.y + 1 };
+    int mi = monitor_from_rect(&rc);
+    RECT lr = monitor_rect(mi), pr = monitor_phys_rect(mi);
+    if (lr.left == pr.left && lr.top == pr.top && lr.right == pr.right && lr.bottom == pr.bottom) {
+        *p = lp;
+        return TRUE;
+    }
+    int lw = lr.right - lr.left, lh = lr.bottom - lr.top;
+    int pw = pr.right - pr.left, ph = pr.bottom - pr.top;
+    p->x = lw > 0 ? pr.left + MulDiv_(lp.x - lr.left, pw, lw) : pr.left + (lp.x - lr.left);
+    p->y = lh > 0 ? pr.top + MulDiv_(lp.y - lr.top, ph, lh) : pr.top + (lp.y - lr.top);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
+{
+    int mi = monitor_from_phys_point(x, y);
+    RECT lr = monitor_rect(mi), pr = monitor_phys_rect(mi);
+    int lx = x, ly = y;
+    if (lr.left != pr.left || lr.top != pr.top || lr.right != pr.right || lr.bottom != pr.bottom) {
+        int lw = lr.right - lr.left, lh = lr.bottom - lr.top;
+        int pw = pr.right - pr.left, ph = pr.bottom - pr.top;
+        lx = pw > 0 ? lr.left + MulDiv_(x - pr.left, lw, pw) : lr.left + (x - pr.left);
+        ly = ph > 0 ? lr.top + MulDiv_(y - pr.top, lh, ph) : lr.top + (y - pr.top);
+    }
+    return tt_SetCursorPos(lx, ly);
+}
 /* Update GetCursorPos() from compositor logical desktop coordinates (e.g. StatusNotifierItem tray clicks)
  * without warping the Wayland pointer or posting synthetic WM_MOUSEMOVE. Safe from native threads (no TEB). */
 void tt_user_set_cursor_pos_hint(int x, int y)
@@ -1266,17 +1327,36 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
         extern char *tt_image_file_path(LPCWSTR name);   /* cursoricon.cpp */
         char *p = name ? tt_image_file_path(name) : NULL;
-        FILE *f = p ? fopen(p, "rbe") : NULL;
+        int fd = p ? open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
         free(p);
-        if (!f) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
-        tt_set_last_error(0);
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        BYTE *buf = n > 14 ? (BYTE *)malloc((size_t)n) : NULL;
-        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M') {
-            DWORD bf_off = 0; memcpy(&bf_off, buf + 10, 4);
-            b = dib_to_bitmap(buf + 14, (size_t)n - 14, dib_section, bf_off > 14 && bf_off < (DWORD)n ? bf_off - 14 : 0);
+        if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return NULL;
         }
-        free(buf); fclose(f);
+        tt_set_last_error(0);
+        constexpr off_t MAX_BMP_BYTES = 128 * 1024 * 1024;
+        if (st.st_size > 14 && st.st_size <= MAX_BMP_BYTES) {
+            size_t n = (size_t)st.st_size;
+            BYTE *buf = (BYTE *)malloc(n);
+            if (buf) {
+                size_t got = 0;
+                while (got < n) {
+                    ssize_t r = read(fd, buf + got, n - got);
+                    if (r < 0) { if (errno == EINTR) continue; break; }
+                    if (r == 0) break;
+                    got += (size_t)r;
+                }
+                if (got == n && buf[0] == 'B' && buf[1] == 'M') {
+                    DWORD bf_off = 0; memcpy(&bf_off, buf + 10, 4);
+                    b = dib_to_bitmap(buf + 14, n - 14, dib_section, bf_off > 14 && bf_off < (DWORD)n ? bf_off - 14 : 0);
+                }
+                free(buf);
+            }
+        }
+        close(fd);
     } else if (!inst && (uintptr_t)name == 32759 /* OBM_CHECKBOXES */) {
         b = oem_checkboxes();
     } else if (!inst && (uintptr_t)name >= 32734 && (uintptr_t)name <= 32767) {
@@ -1609,5 +1689,5 @@ TT_EXPORTS("user32", user32_input, TT_X(GetCIMSSM), TT_X(ScheduleDispatchNotific
     TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout), TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout),
     TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA), TT_X(VkKeyScanExW),
     TT_X(ToUnicode), TT_X(ToUnicodeEx), TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos),
-    { "SetPhysicalCursorPos", (void *)tt_SetCursorPos }, TT_X(ClipCursor), TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor),
+    TT_X(SetPhysicalCursorPos), TT_X(ClipCursor), TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor),
     TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA), TT_X(GetMouseMovePointsEx), TT_X(GetCurrentInputMessageSource))

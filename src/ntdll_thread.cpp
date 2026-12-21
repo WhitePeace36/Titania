@@ -24,6 +24,8 @@
 extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access);
 extern tt_object *tt_thread_object_by_id(DWORD tid);
 extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max);
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+#define TT_NOSP __attribute__((no_stack_protector))
 
 extern bool tt_process_is_terminating(void);
 namespace {
@@ -416,7 +418,8 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     if (bad_priv || bad_mask) {
         HANDLE probe_h = ot(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, (DWORD)(ULONG_PTR)c.UniqueThread);
         if (probe_h) {
-            tt_handle_close(probe_h);
+            tt::Ref pr = tt::handle(probe_h, TT_OBJ_THREAD);
+            if (pr) tt_handle_close_if(probe_h, pr.get());
             return bad_priv ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
         }
         return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status();
@@ -672,9 +675,10 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
             continue;   /* exited concurrently, or it does not grant the access: Windows goes on to the next */
         }
         if (max && exp_rights) {
+            tt::Ref pr = tt::handle(h, TT_OBJ_PROCESS);
             DWORD got = tt_handle_access(h);
             if ((got & TT_PROCESS_ACCESS_TRACKED) && (got & exp_rights) != exp_rights) {
-                tt_handle_close(h);
+                if (pr) tt_handle_close_if(h, pr.get());
                 continue;
             }
         }
@@ -847,11 +851,19 @@ static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG fl
     return queue_apc_with_reserve(h, reserve, (flags & 1u) != 0, fn, a1, a2, a3);
 }
 /* delivers the calling thread's queued APCs and consumes its user-mode alert flag */
-static WINAPI NTSTATUS tt_NtTestAlert(void)
+static WINAPI __attribute__((noinline, cold)) void nt_test_alert_run_apcs_slow(void)
+{
+    tt_run_apcs();
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtTestAlert(void)
 {
     tt_thread *me = tt_current();
-    bool alerted = __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL) != 0;
-    tt_run_apcs();
+    bool alerted = false;
+    if (__builtin_expect(__atomic_load_n(&me->user_alerted, __ATOMIC_ACQUIRE) != 0, 0))
+        alerted = __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL) != 0;
+    if (__builtin_expect(__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE) != nullptr ||
+                         __atomic_load_n(&me->special_apcs, __ATOMIC_ACQUIRE) != nullptr, 0))
+        nt_test_alert_run_apcs_slow();
     return alerted ? 0x00000101 /* STATUS_ALERTED */ : ST_SUCCESS;
 }
 static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)
@@ -917,16 +929,28 @@ static WINAPI void tt_RtlExitUserProcess(DWORD code)
     if (tt_debug) tt_trace_exit("RtlExitUserProcess", tt_sud_unwrap_caller(__builtin_return_address(0)), NULL, code);
     ep(code);
 }
-static WINAPI BOOLEAN tt_RtlIsCurrentProcess(HANDLE h) { return is_self_process(h); }
-static WINAPI BOOLEAN tt_RtlIsCurrentThread(HANDLE h)
+static WINAPI __attribute__((noinline, cold)) BOOLEAN is_current_process_slow(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-2) return TRUE;
+    return is_self_process(h);
+}
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsCurrentProcess(HANDLE h)
+{
+    if (__builtin_expect(h == (HANDLE)(LONG_PTR)-1, 1)) return TRUE;
+    return is_current_process_slow(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOLEAN is_current_thread_slow(HANDLE h)
+{
     tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
     return r && r->u.thread.t == tt_current();
 }
-static WINAPI void *tt_RtlGetCurrentPeb(void)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsCurrentThread(HANDLE h)
 {
-    return tt_thread_has_teb() ? *(void *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    if (__builtin_expect(h == (HANDLE)(LONG_PTR)-2, 1)) return TRUE;
+    return is_current_thread_slow(h);
+}
+static WINAPI TT_NOSP void *tt_RtlGetCurrentPeb(void)
+{
+    return __builtin_expect(tt_thread_has_teb_ms(), 1) ? *(void *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
 }
 static WINAPI ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number; BYTE Reserved; };

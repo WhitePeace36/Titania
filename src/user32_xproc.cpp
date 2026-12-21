@@ -940,9 +940,8 @@ static void xparents_check(void)
 {
     std::vector<std::pair<tt_thread *, HWND>> orphans;
     pthread_mutex_lock(&win_lock);
-    for (int i = 1; i < MAX_WINDOWS; i++) {
-        tt_window *w = windows[i];
-        if (!w || w->destroyed || !w->parent || w->parent == HWND_MESSAGE || tt_window_get(w->parent)) continue;
+    for (tt_window *w = win_first; w; w = w->lnext) {
+        if (w->destroyed || !w->parent || w->parent == HWND_MESSAGE || tt_window_get(w->parent)) continue;
         if (!tt_xwin_owner(w->parent, NULL)) orphans.push_back({ w->thread, w->hwnd });
     }
     pthread_mutex_unlock(&win_lock);
@@ -955,7 +954,9 @@ static void *xwatch_thread(void *)
     std::vector<pollfd> p;
     for (;;) {
         pthread_mutex_lock(&xwatch_lock); snap = *xwatches; pthread_mutex_unlock(&xwatch_lock);
-        p.assign(1, pollfd{ xwatch_efd, POLLIN, 0 });
+        p.clear();
+        p.reserve(snap.size() + 1);
+        p.push_back(pollfd{ xwatch_efd, POLLIN, 0 });
         for (const xwatch &x : snap) p.push_back(pollfd{ x.fd, POLLIN, 0 });
         int k = poll(p.data(), (nfds_t)p.size(), -1);
         if (k < 0) { if (errno == EINTR) continue; return NULL; }
@@ -965,7 +966,13 @@ static void *xwatch_thread(void *)
             if (!p[i].revents) continue;
             const xwatch &x = snap[i - 1];
             pthread_mutex_lock(&xwatch_lock);
-            for (size_t j = 0; j < xwatches->size(); j++) if ((*xwatches)[j].fd == x.fd) { xwatches->erase(xwatches->begin() + (long)j); break; }
+            for (size_t j = 0; j < xwatches->size(); j++) {
+                if ((*xwatches)[j].fd == x.fd) {
+                    (*xwatches)[j] = xwatches->back();
+                    xwatches->pop_back();
+                    break;
+                }
+            }
             pthread_mutex_unlock(&xwatch_lock);
             if (x.reply) {
                 tt_xm_hdr h; std::vector<uint8_t> in;

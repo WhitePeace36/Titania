@@ -26,7 +26,11 @@ int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
             if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&r, x, y);
         }
     }
-    return monitor_from_rect(&r, on_screen);
+    uint32_t saved_ctx = thread_dpi_ctx;
+    if (w->dpi_ctx) thread_dpi_ctx = w->dpi_ctx;
+    int mi = monitor_from_rect(&r, on_screen);
+    thread_dpi_ctx = saved_ctx;
+    return mi;
 }
 /* MonitorFromWindow/Rect/Point: monitor i, or for something on no monitor: the nearest (i) with MONITOR_DEFAULTTONEAREST,
  * the primary (always index 0) with MONITOR_DEFAULTTOPRIMARY, else NULL */
@@ -1503,27 +1507,31 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     }
     int mi = w ? window_monitor(w) : xi.monitor;
     if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
-    tt_monitor *m = tt_wl_monitor(mi), *p0 = tt_wl_monitor(0);
-    uint32_t wctx = w ? w->dpi_ctx : current_dpi_ctx();
-    UINT waware = wctx & 0xfu;
+    tt_monitor *m = tt_wl_monitor(mi);
+    uint32_t cctx = current_dpi_ctx();
+    UINT caware = cctx & 0xfu;
     UINT mdpi = monitor_dpi(mi);
-    UINT wdpi = waware == 2u ? mdpi : waware == 1u ? ((wctx >> 8) & 0x1ffu ? (wctx >> 8) & 0x1ffu : system_dpi()) : 96u;
-    double s = (waware == 2u) ? 1.0 : (wdpi && mdpi != wdpi) ? ((double)mdpi / (double)wdpi) : (m->scale > 0.0 && !proc_dpi_aware() ? m->scale : 1.0);
+    UINT cdpi = caware == 2u ? mdpi : caware == 1u ? (ctx_dpi(cctx) ? ctx_dpi(cctx) : system_dpi()) : 96u;
+    double s = (caware == 2u) ? 1.0 : (cdpi && mdpi && mdpi != cdpi) ? ((double)mdpi / (double)cdpi) : (m->scale > 0.0 && !proc_dpi_aware() ? m->scale : 1.0);
     RECT pr_mon = monitor_phys_rect(mi);
-    long lx = m->x - p0->x, ly = m->y - p0->y, px = pr_mon.left, py = pr_mon.top;
+    RECT lr_mon = monitor_rect(mi);
+    long lx = proc_dpi_aware() ? pr_mon.left : lr_mon.left;
+    long ly = proc_dpi_aware() ? pr_mon.top : lr_mon.top;
+    long px = pr_mon.left, py = pr_mon.top;
     auto fwd = [&](LONG x, LONG y, LONG *ox, LONG *oy) {
-        if (s == 1.0) { *ox = x; *oy = y; return; }
-        *ox = (LONG)(px + lround((x - lx) * s)); *oy = (LONG)(py + lround((y - ly) * s));
+        *ox = (s == 1.0) ? (LONG)(px + (x - lx)) : (LONG)(px + lround((x - lx) * s));
+        *oy = (s == 1.0) ? (LONG)(py + (y - ly)) : (LONG)(py + lround((y - ly) * s));
     };
+    RECT tr = r;
+    if (w) window_dpi_scale_rect(w, &tr, true);
     if (to_phys) {
-        RECT tr = r;
-        if (w) window_dpi_scale_rect(w, &tr, true);
         if (pt->x < tr.left || pt->y < tr.top || pt->x > tr.right || pt->y > tr.bottom) return false;
         fwd(pt->x, pt->y, &pt->x, &pt->y);
     } else {
-        RECT pr; fwd(r.left, r.top, &pr.left, &pr.top); fwd(r.right, r.bottom, &pr.right, &pr.bottom);
+        RECT pr; fwd(tr.left, tr.top, &pr.left, &pr.top); fwd(tr.right, tr.bottom, &pr.right, &pr.bottom);
         if (pt->x < pr.left || pt->y < pr.top || pt->x > pr.right || pt->y > pr.bottom) return false;
-        if (s != 1.0) { pt->x = (LONG)(lx + lround((pt->x - px) / s)); pt->y = (LONG)(ly + lround((pt->y - py) / s)); }
+        pt->x = (s == 1.0) ? (LONG)(lx + (pt->x - px)) : (LONG)(lx + lround((pt->x - px) / s));
+        pt->y = (s == 1.0) ? (LONG)(ly + (pt->y - py)) : (LONG)(ly + lround((pt->y - py) / s));
     }
     return true;
 }

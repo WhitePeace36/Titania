@@ -789,12 +789,26 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             } else {
                 st = map_err(errno);
             }
-        } else if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
-                                 : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
-        else {
-            if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
-            if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */
-            tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
+        } else {
+            int rr;
+            bool noreplace = !(flags & 1) && !same;
+            if (noreplace) {
+                rr = renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE);
+                if (rr != 0 && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP))
+                    rr = !lstat(dst, &ds) ? (errno = EEXIST, -1) : rename(src, dst);
+            } else {
+                rr = rename(src, dst);
+            }
+            if (rr != 0) {
+                st = (noreplace && errno == EEXIST) ? ST_NAME_COLLISION
+                   : errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */
+                   : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
+                   : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
+            } else {
+                if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
+                if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */
+                tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
+            }
         }
     }
     if (ed) release_no_evict(ed);

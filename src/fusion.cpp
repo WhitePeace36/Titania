@@ -541,13 +541,42 @@ static bool files_equal_fd(int fd1, int fd2)
 static bool mkdir_p_unix(const std::string &path)
 {
     if (path.empty()) return false;
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    size_t pos = path.find_last_of('/');
-    if (pos != std::string::npos && pos > 0) {
-        if (!mkdir_p_unix(path.substr(0, pos))) return false;
+    int dirfd = -1;
+    size_t pos = 0;
+    size_t dc = path.find("/drive_c/");
+    if (dc != std::string::npos) {
+        std::string anchor = path.substr(0, dc + 8);
+        dirfd = open(anchor.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) return false;
+        pos = dc + 9;
+    } else if (path[0] == '/') {
+        dirfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) return false;
+        pos = 1;
+    } else {
+        dirfd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) return false;
     }
-    return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
+    while (pos < path.size()) {
+        while (pos < path.size() && path[pos] == '/') pos++;
+        if (pos >= path.size()) break;
+        size_t slash = path.find('/', pos);
+        std::string comp = (slash == std::string::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
+        pos = (slash == std::string::npos) ? path.size() : slash + 1;
+        if (comp.empty() || comp == ".") continue;
+        if (comp == "..") { close(dirfd); return false; }
+        int next = openat(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) {
+            if (errno != ENOENT) { close(dirfd); return false; }
+            if (mkdirat(dirfd, comp.c_str(), 0755) != 0 && errno != EEXIST) { close(dirfd); return false; }
+            next = openat(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next < 0) { close(dirfd); return false; }
+        }
+        close(dirfd);
+        dirfd = next;
+    }
+    close(dirfd);
+    return true;
 }
 
 static void remove_dir_contents_fd(int dirfd, int depth = 0)
@@ -596,12 +625,6 @@ static int openat_dir_ci_nofollow(int parent_fd, const char *name)
     closedir(d);
     if (matched.empty()) return -1;
     return openat(parent_fd, matched.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-}
-
-static void remove_dir_contents(const std::string &dir)
-{
-    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd >= 0) remove_dir_contents_fd(fd);
 }
 
 /* ------------------------------------------------------------------ path helpers */
@@ -1128,8 +1151,9 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p && com_slot_readable(p, 2)) { tt::AppCall app; p->Release(); }
+                IAssemblyName_ *old = p;
                 delete this;
+                if (old && com_slot_readable(old, 2)) { tt::AppCall app; old->Release(); }
             }
         }
     };
@@ -2702,8 +2726,10 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
 
 static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssemblyMeta &meta)
 {
-    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return HR_FILE_NOT_FOUND;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return HR_FILE_NOT_FOUND; }
     HRESULT hr = parse_clr_assembly_fd(fd, meta);
     close(fd);
     return hr;
@@ -3136,19 +3162,39 @@ static bool delete_gac_entry_files(const std::u16string &gac_path_u16)
     char *unix_p = tt_win_to_unix(win_p.c_str());
     bool deleted = false;
     if (unix_p) {
-        if (unlink(unix_p) == 0) {
-            deleted = true;
-            std::string p(unix_p);
-            size_t s1 = p.find_last_of('/');
-            if (s1 != std::string::npos) {
-                std::string ver_dir = p.substr(0, s1);
-                remove_dir_contents(ver_dir);
-                rmdir(ver_dir.c_str());
-                size_t s2 = ver_dir.find_last_of('/');
-                if (s2 != std::string::npos) rmdir(ver_dir.substr(0, s2).c_str());
+        std::string p(unix_p);
+        free(unix_p);
+        size_t s1 = p.find_last_of('/');
+        if (s1 != std::string::npos && s1 > 0) {
+            std::string ver_dir = p.substr(0, s1);
+            std::string leaf = p.substr(s1 + 1);
+            size_t s2 = ver_dir.find_last_of('/');
+            size_t s3 = (s2 != std::string::npos && s2 > 0) ? ver_dir.find_last_of('/', s2 - 1) : std::string::npos;
+            if (!leaf.empty() && leaf != "." && leaf != ".." && s2 != std::string::npos && s3 != std::string::npos) {
+                std::string gac_dir = ver_dir.substr(0, s3);
+                std::string asm_name = ver_dir.substr(s3 + 1, s2 - s3 - 1);
+                std::string ver_name = ver_dir.substr(s2 + 1);
+                int gac_fd = open(gac_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (gac_fd >= 0) {
+                    int asm_fd = openat(gac_fd, asm_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    if (asm_fd >= 0) {
+                        int ver_fd = openat(asm_fd, ver_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        if (ver_fd >= 0) {
+                            if (unlinkat(ver_fd, leaf.c_str(), 0) == 0) {
+                                deleted = true;
+                                remove_dir_contents_fd(ver_fd);   /* takes ownership and closes ver_fd */
+                                unlinkat(asm_fd, ver_name.c_str(), AT_REMOVEDIR);
+                                unlinkat(gac_fd, asm_name.c_str(), AT_REMOVEDIR);
+                            } else {
+                                close(ver_fd);
+                            }
+                        }
+                        close(asm_fd);
+                    }
+                    close(gac_fd);
+                }
             }
         }
-        free(unix_p);
     }
     return deleted;
 }
@@ -3399,7 +3445,7 @@ public:
         char *unix_src = tt_win_to_unix(win_src.c_str());
         if (!unix_src) return HR_FILE_NOT_FOUND;
 
-        int main_src_fd = open(unix_src, O_RDONLY | O_CLOEXEC);
+        int main_src_fd = open(unix_src, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         struct stat main_src_st{};
         if (main_src_fd < 0 || fstat(main_src_fd, &main_src_st) != 0 || !S_ISREG(main_src_st.st_mode)) {
             if (main_src_fd >= 0) close(main_src_fd);
@@ -3547,9 +3593,10 @@ public:
                     return S_OK;
                 /* REFRESH (without FORCE_REFRESH): skip if target is byte-identical. */
                 if (dwFlags == IASSEMBLYCACHE_INSTALL_FLAG_REFRESH_) {
-                    int dst_fd = openat(ver_dir_fd, exist_ci.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    int dst_fd = openat(ver_dir_fd, exist_ci.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
                     if (dst_fd >= 0) {
-                        bool same = files_equal_fd(in_fd, dst_fd);
+                        struct stat dst_fd_st{};
+                        bool same = fstat(dst_fd, &dst_fd_st) == 0 && S_ISREG(dst_fd_st.st_mode) && files_equal_fd(in_fd, dst_fd);
                         close(dst_fd);
                         if (same) return S_OK;
                     }
@@ -3590,7 +3637,7 @@ public:
                         break;
                     }
                     /* Open strictly inside src_dir_fd with O_NOFOLLOW to prevent symlink escape. */
-                    int ext_fd = openat(src_dir_fd, actual_ext.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    int ext_fd = openat(src_dir_fd, actual_ext.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
                     if (ext_fd < 0) {
                         fail_hr = (errno == ELOOP) ? FUSION_E_INVALID_NAME_ : HR_FILE_NOT_FOUND;
                         break;

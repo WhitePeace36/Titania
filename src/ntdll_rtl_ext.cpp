@@ -2319,8 +2319,15 @@ static WINAPI NTSTATUS tt_RtlQueryPackageIdentity(HANDLE tok, WCHAR *fullname, S
 
 static WINAPI BOOLEAN tt_RtlGetNtProductType(DWORD *type)
 {
+    extern bool tt_kuser_page(void);
+    DWORD pt = 1 /* NtProductWinNt */;
+    uint8_t valid = 0;
+    uint32_t v = 0;
+    if (tt_kuser_page() && tt_peek_u8((const void *)(uintptr_t)0x7FFE0268u, &valid) && valid &&
+        tt_peek_u32((const void *)(uintptr_t)0x7FFE0264u, &v))
+        pt = v;
     NTSTATUS st = ST_SUCCESS;
-    if (type && !tt_probe_write_val(type, (DWORD)1 /* NtProductWinNt */, &st)) return FALSE;
+    if (type && !tt_probe_write_val(type, pt, &st)) return FALSE;
     return TRUE;
 }
 

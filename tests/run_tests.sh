@@ -3164,6 +3164,7 @@ run "hunt6_toctou_symlink_clocks_1438 (Wave 1438 Hunt-6: avifil32/powrprof/esent
 run "hunt6_ws2_ntio_gdi_1438 (Hunt-6: WS2/AFD/WriteWatch/NT-IO/GDI/User32 scaling, 0-XMM & HTMENU dblclk)" "HUNT6_WS2_NTIO_GDI_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_ws2_ntio_gdi_1438.exe
 run "test_hunt6_core_ntdll_perf_1438 (Hunt-6 Wave E: Core NTDLL / ABI / Probing / Perf / Clocks / ABA)" "TEST_HUNT6_CORE_NTDLL_PERF_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_core_ntdll_perf_1438.exe
 run "test_hunt6_sibs_p0_b1_1438 (Hunt-6 Sibling Scanwave P0 Batch 1: MSI/taskschd/ntdll/actctx/rasapi32/dxva2/dhcpcsvc/mscms/crypt32/httpapi hardening)" "TEST_HUNT6_SIBS_P0_B1_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_sibs_p0_b1_1438.exe
+run "test_hunt6_sibs_perf_abi_1438 (Hunt-6 Sibling Scanwave Wave I: 0-XMM hot paths, HiDPI, live PEB/KUSD, RoInitialize, comm ioctl, FS hardening, pthread_destroy)" "TEST_HUNT6_SIBS_PERF_ABI_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_sibs_perf_abi_1438.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

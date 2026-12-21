@@ -34,6 +34,7 @@ extern DWORD tt_get_process_affinity_update_mode(void);
 extern bool tt_is_wine_name(const char *n);
 extern bool tt_wine_name_allowed(const void *caller);
 extern bool tt_is_builtin_dll(const char *lname);
+extern bool tt_kuser_page(void);
 
 extern "C" void *tt_encode_pointer(void *);
 extern "C" void *tt_decode_pointer(void *);
@@ -1782,7 +1783,8 @@ static WINAPI BOOL tt_GetOsSafeBootMode(DWORD *Flags)
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    DWORD mode = 0; /* Normal boot */
+    uint32_t mode = 0; /* Normal boot */
+    if (tt_kuser_page()) tt_peek_u32((const void *)(uintptr_t)0x7FFE02ECu, &mode);
     memcpy(Flags, &mode, sizeof mode);
     return TRUE;
 }

@@ -72,11 +72,27 @@ bool slot_alive_as(uint64_t w, uint32_t tag)
     return tag ? tt_proc_alive_tag((pid_t)pid, tag) : tt_pid_alive((pid_t)pid);
 }
 bool slot_alive(int i, uint64_t w) { return slot_alive_as(w, __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE)); }
+/* Header slot 0: word = namespace cookie; tid = high-water mark (1 + max ever allocated slot, 0 = legacy unknown -> TT_XWIN_MAX). */
+int table_hi()
+{
+    uint32_t hw = __atomic_load_n(&table[0].tid, __ATOMIC_ACQUIRE);
+    return (hw > 0 && hw <= (uint32_t)TT_XWIN_MAX) ? (int)hw : TT_XWIN_MAX;
+}
+void bump_hi(int i)
+{
+    uint32_t want = (uint32_t)(i + 1);
+    if (want > (uint32_t)TT_XWIN_MAX) want = (uint32_t)TT_XWIN_MAX;
+    uint32_t cur = __atomic_load_n(&table[0].tid, __ATOMIC_ACQUIRE);
+    while (cur > 0 && cur < want) {
+        if (__atomic_compare_exchange_n(&table[0].tid, &cur, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+}
 /* every slot of a dead owner is freed at once (bug: thousands of a long-dead pid's slots were found and
  * checked one by one); the generations stay, so their old HWNDs stay invalid */
 void reclaim_owner(uint32_t pid, uint32_t tag)
 {
-    for (int i = 1; i < TT_XWIN_MAX; i++) {
+    int hi = table_hi();
+    for (int i = 1; i < hi; i++) {
         uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
         if ((uint32_t)w != pid || (w & PENDING) || __atomic_load_n(&table[i].tag, __ATOMIC_ACQUIRE) != tag) continue;
         __atomic_compare_exchange_n(&table[i].word, &w, w & 0xFFFF00000000ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -95,14 +111,23 @@ void claim_table(uint64_t cookie)
             if (!deadline) deadline = now + 1000;
             if (now < deadline) { usleep(1000); continue; }
         } else if (!__atomic_compare_exchange_n(&table[0].word, &c, INITIALIZING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-        /* slots of processes that are not this namespace's: their pids name others here, or nobody */
-        for (int i = 1; i < TT_XWIN_MAX; i++) {
-            uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
-            uint32_t pid = (uint32_t)w, tag = table[i].tag;
-            if (!pid) continue;
-            bool live = (w & PENDING) ? pid == (uint32_t)getpid() || tt_pid_alive((pid_t)pid)
-                      : tag ? (pid == (uint32_t)getpid() ? tag == my_tag : tt_proc_alive_tag((pid_t)pid, tag)) : tt_pid_alive((pid_t)pid);
-            if (!live) __atomic_compare_exchange_n(&table[i].word, &w, w & 0xFFFF00000000ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (c == 0) {   /* brand-new zeroed table: no slots to sweep */
+            uint32_t z = 0;
+            __atomic_compare_exchange_n(&table[0].tid, &z, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        } else {
+            /* slots of processes that are not this namespace's: their pids name others here, or nobody */
+            int hi = table_hi(), max_live = 0;
+            for (int i = 1; i < hi; i++) {
+                uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
+                uint32_t pid = (uint32_t)w, tag = table[i].tag;
+                if (!pid) continue;
+                bool live = (w & PENDING) ? pid == (uint32_t)getpid() || tt_pid_alive((pid_t)pid)
+                          : tag ? (pid == (uint32_t)getpid() ? tag == my_tag : tt_proc_alive_tag((pid_t)pid, tag)) : tt_pid_alive((pid_t)pid);
+                if (!live) __atomic_compare_exchange_n(&table[i].word, &w, w & 0xFFFF00000000ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                else max_live = i;
+            }
+            uint32_t z = 0;
+            __atomic_compare_exchange_n(&table[0].tid, &z, (uint32_t)(max_live + 1), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         }
         __atomic_store_n(&table[0].word, cookie, __ATOMIC_RELEASE);
         return;
@@ -261,6 +286,7 @@ HWND tt_xwin_alloc(uint32_t tid, int *index)
             gen = gen % 0x7FFF + 1;   /* 1..0x7FFF: positive 32-bit values */
             uint64_t n = me | ((uint64_t)gen << 32);
             if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;   /* raced: look again */
+            bump_hi(i);
             __atomic_store_n(&table[i].tag, my_tag, __ATOMIC_RELEASE);
             __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
             __atomic_store_n(&table[i].word, n, __ATOMIC_RELEASE);
@@ -302,6 +328,7 @@ void tt_xwin_heal(HWND h, uint32_t tid)
     uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     if (w == n && table[i].tag == my_tag) return;
     if (!__atomic_compare_exchange_n(&table[i].word, &w, n | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   /* someone else's now: left to it */
+    bump_hi(i);
     __atomic_store_n(&table[i].tag, my_tag, __ATOMIC_RELEASE);
     __atomic_store_n(&table[i].tid, tid, __ATOMIC_RELEASE);
     __atomic_store_n(&table[i].word, n, __ATOMIC_RELEASE);
@@ -323,7 +350,10 @@ bool tt_xwin_test_steal(HWND h)
 bool tt_xwin_test_slot(int i, uint64_t out[2], const uint64_t *set)
 {
     if (i < 0 || i >= TT_XWIN_MAX || !table_ready()) return false;
-    if (set) { table[i].tid = (uint32_t)set[1]; table[i].tag = (uint32_t)(set[1] >> 32); __atomic_store_n(&table[i].word, set[0], __ATOMIC_RELEASE); }
+    if (set) {
+        if (i > 0) bump_hi(i);
+        table[i].tid = (uint32_t)set[1]; table[i].tag = (uint32_t)(set[1] >> 32); __atomic_store_n(&table[i].word, set[0], __ATOMIC_RELEASE);
+    }
     out[0] = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
     out[1] = table[i].tid | ((uint64_t)table[i].tag << 32);
     return true;
@@ -435,7 +465,8 @@ void tt_xwin_pids(std::vector<pid_t> *out)
     if (!table_ready()) return;
     uint32_t me = (uint32_t)getpid();
     std::vector<std::pair<uint32_t, uint32_t>> dead;
-    for (int i = 1; i < TT_XWIN_MAX; i++) {
+    int hi = table_hi();
+    for (int i = 1; i < hi; i++) {
         uint64_t w = __atomic_load_n(&table[i].word, __ATOMIC_ACQUIRE);
         uint32_t pid = (uint32_t)w;
         if (!pid || pid == me || (w & PENDING)) continue;

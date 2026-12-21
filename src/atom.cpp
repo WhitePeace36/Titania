@@ -136,6 +136,7 @@ struct local_table {
     std::unordered_map<std::u16string, ATOM_> by_name;   /* uppercase name -> atom */
     std::vector<local_entry> slots;                      /* atom - 0xC000; refs 0 = free */
     std::vector<uint16_t> free_slots;                    /* O(1) free-slot stack */
+    ~local_table() { pthread_rwlock_destroy(&lock); }
 };
 pthread_rwlock_t g_atom_tables_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_set<local_table *> g_atom_tables;

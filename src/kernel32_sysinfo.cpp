@@ -43,8 +43,34 @@ static void system_info(SYSTEM_INFO *si, bool native)
     if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
     si->wProcessorLevel = (WORD)family; si->wProcessorRevision = (WORD)(model << 8 | (a & 0xF));
 }
-static WINAPI void tt_GetSystemInfo(SYSTEM_INFO *si) { system_info(si, false); }
-static WINAPI void tt_GetNativeSystemInfo(SYSTEM_INFO *si) { system_info(si, true); }
+static SYSTEM_INFO cached_sysinfo[2];
+static uint32_t cached_sysinfo_ready[2];
+static WINAPI __attribute__((noinline, cold)) void system_info_init_ms(SYSTEM_INFO *si, bool native)
+{
+    SYSTEM_INFO tmp;
+    system_info(&tmp, native);
+    cached_sysinfo[native ? 1 : 0] = tmp;
+    __atomic_store_n(&cached_sysinfo_ready[native ? 1 : 0], 1u, __ATOMIC_RELEASE);
+    *si = tmp;
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_GetSystemInfo(SYSTEM_INFO *si)
+{
+    if (__builtin_expect(!si, 0)) return;
+    if (__builtin_expect(__atomic_load_n(&cached_sysinfo_ready[0], __ATOMIC_ACQUIRE) != 0, 1)) {
+        *si = cached_sysinfo[0];
+        return;
+    }
+    system_info_init_ms(si, false);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_GetNativeSystemInfo(SYSTEM_INFO *si)
+{
+    if (__builtin_expect(!si, 0)) return;
+    if (__builtin_expect(__atomic_load_n(&cached_sysinfo_ready[1], __ATOMIC_ACQUIRE) != 0, 1)) {
+        *si = cached_sysinfo[1];
+        return;
+    }
+    system_info_init_ms(si, true);
+}
 /* the clock advances 15.625 ms per tick by default, reflecting any SetSystemTimeAdjustment update */
 static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
 {
@@ -153,6 +179,16 @@ static WORD live_suite_mask(void)
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D0u, &v)) return (WORD)v;
     return 0x100u;
 }
+static BYTE live_product_type(void)
+{
+    extern bool tt_kuser_page(void);
+    uint8_t valid = 0;
+    uint32_t pt = 1;
+    if (tt_kuser_page() && tt_peek_u8((const void *)(uintptr_t)0x7FFE0268u, &valid) && valid &&
+        tt_peek_u32((const void *)(uintptr_t)0x7FFE0264u, &pt))
+        return (BYTE)pt;
+    return 1; /* VER_NT_WORKSTATION */
+}
 /* the version into the OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there is room
  * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there).
  * GetVersionEx reads live PEB OS version fields (Win11 parity); RtlGetVersion reads the real OS constants. */
@@ -171,11 +207,11 @@ template <class V> static void fill_version(V *v, DWORD sz, DWORD base, bool fro
             v->wSP[0] = (WORD)(csd >> 8);
             v->wSP[1] = (WORD)(csd & 0xFFu);
             v->wSuiteMask = live_suite_mask();
-            v->wProductType = 1;
+            v->wProductType = live_product_type();
         }
     } else {
         v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-        if (sz >= sizeof *v) { v->wSuiteMask = live_suite_mask(); v->wProductType = 1; }
+        if (sz >= sizeof *v) { v->wSuiteMask = live_suite_mask(); v->wProductType = live_product_type(); }
     }
 }
 /* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
@@ -261,7 +297,7 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     const USHORT have_csd = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */) : 0u;
     const uint64_t have_sp_major = (have_csd >> 8) & 0xFFu;
     const uint64_t have_sp_minor = have_csd & 0xFFu;
-    const uint64_t have_product = 1 /* VER_NT_WORKSTATION */;
+    const uint64_t have_product = live_product_type();
     bool ok = true;
     /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR).
      * While fields match under VER_EQUAL, advance to the next named field's own condition;

@@ -1490,6 +1490,24 @@ struct snapshot {
 };
 static void snapshot_destroy(void *p) { snapshot *s = (snapshot *)p; free(s->procs); free(s->mods); free(s->threads); free(s->heaps); free(s); }
 static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src ? tt_wcslen(src) : 0; if (n >= cap) n = cap - 1; if (n) memcpy(dst, src, n * 2); dst[n] = 0; }
+static bool peek_ldr_ustr(const UNICODE_STRING *us, std::u16string &out)
+{
+    if (!us || !tt_mem_readable(us, sizeof(UNICODE_STRING))) return false;
+    UNICODE_STRING u = {};
+    memcpy(&u, us, sizeof u);
+    size_t chars = u.Length / sizeof(WCHAR);
+    if (!chars || !u.Buffer || !tt_mem_readable(u.Buffer, chars * sizeof(WCHAR))) return false;
+    out.resize(chars);
+    memcpy(out.data(), u.Buffer, chars * sizeof(WCHAR));
+    return true;
+}
+static void *live_peb_image_base(void)
+{
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    void *img = nullptr;
+    return (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img) && img) ? img : nullptr;
+}
 static const WCHAR *base_name(const WCHAR *p) { const WCHAR *b = p; for (; p && *p; p++) if (*p == '\\' || *p == '/') b = p + 1; return b; }
 static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (WCHAR)(unsigned char)src[i]; dst[i] = 0; }
 
@@ -1741,9 +1759,21 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             for (tt_module *m = s->mods ? tt_modlist_first() : nullptr; m && s->nmods < n; m = tt_modlist_next(m)) {
                 MODULEENTRY32W_ &e = s->mods[s->nmods++];
                 e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = (DWORD)getpid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
-                e.modBaseAddr = m->base; e.modBaseSize = (DWORD)m->size; e.hModule = (HMODULE)m->base;
-                if (m->win_path) { copy_wstr(e.szExePath, m->win_path, 260); copy_wstr(e.szModule, base_name(m->win_path), 256); }
-                else { wide_from_ascii(e.szModule, m->name, 256); wide_from_ascii(e.szExePath, m->name, 260); }
+                e.modBaseAddr = m->base; e.modBaseSize = tt_module_size(m); e.hModule = (HMODULE)m->base;
+                std::u16string ldr_full, ldr_base;
+                bool has_full = m->ldr && peek_ldr_ustr(&m->ldr->FullDllName, ldr_full);
+                bool has_base = m->ldr && peek_ldr_ustr(&m->ldr->BaseDllName, ldr_base);
+                if (has_full) {
+                    copy_wstr(e.szExePath, (const WCHAR *)ldr_full.c_str(), 260);
+                    copy_wstr(e.szModule, has_base ? (const WCHAR *)ldr_base.c_str() : base_name((const WCHAR *)ldr_full.c_str()), 256);
+                } else if (m->win_path) {
+                    copy_wstr(e.szExePath, m->win_path, 260);
+                    copy_wstr(e.szModule, has_base ? (const WCHAR *)ldr_base.c_str() : base_name(m->win_path), 256);
+                } else {
+                    if (has_base) copy_wstr(e.szModule, (const WCHAR *)ldr_base.c_str(), 256);
+                    else wide_from_ascii(e.szModule, m->name, 256);
+                    wide_from_ascii(e.szExePath, m->name, 260);
+                }
             }
         }
     }
@@ -2024,7 +2054,12 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
     } else {
         auto copy_base = [&](tt_module *m) -> bool {
             if (!m) return false;
-            if (m->win_path) {
+            std::u16string ldr_s;
+            if (m->ldr && peek_ldr_ustr(&m->ldr->BaseDllName, ldr_s)) {
+                name = std::move(ldr_s);
+            } else if (m->ldr && peek_ldr_ustr(&m->ldr->FullDllName, ldr_s)) {
+                name.assign((const char16_t *)base_name((const WCHAR *)ldr_s.c_str()));
+            } else if (m->win_path) {
                 name.assign((const char16_t *)base_name(m->win_path));
             } else {
                 WCHAR tmp[256];
@@ -2033,7 +2068,8 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
             }
             return true;
         };
-        found = h ? tt::with_module_by_addr(h, copy_base) : copy_base(tt_main_module);
+        void *target = h ? (void *)h : live_peb_image_base();
+        found = target ? tt::with_module_by_addr(target, copy_base) : copy_base(tt_main_module);
     }
     if (!found) return set_error_ret(ERROR_INVALID_HANDLE, 0);
     size_t l = name.size();
@@ -2253,7 +2289,8 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
             info.EntryPoint = tt_module_entry(m);
             return true;
         };
-        found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);
+        void *target = h ? (void *)h : live_peb_image_base();
+        found = target ? tt::with_module_by_addr(target, copy_info) : copy_info(tt_main_module);
     }
     if (!found || !mi) return set_error_ret(found ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_HANDLE, FALSE);
     if (!tt_mem_writable(mi, sizeof *mi)) return set_error_ret(ERROR_NOACCESS, FALSE);
@@ -3120,9 +3157,23 @@ static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, 
 
 /* ------------------------------------------------------------------ date and time formatting */
 
-struct wbuf { WCHAR s[512]; size_t n = 0; void add(const char *a) { while (*a && n < 511) s[n++] = (WCHAR)(unsigned char)*a++; }
-              void addw(WCHAR c) { if (n < 511) s[n++] = c; } void adds(const WCHAR *a, size_t max = 512) { for (size_t i = 0; a[i] && i < max; i++) addw(a[i]); }
-              void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); } };
+struct wbuf {
+    WCHAR s[512];
+    std::vector<WCHAR> dyn;
+    size_t n = 0;
+    const WCHAR *data() const { return dyn.empty() ? s : dyn.data(); }
+    void addw(WCHAR c)
+    {
+        if (dyn.empty()) {
+            if (n < 511) { s[n++] = c; return; }
+            dyn.assign(s, s + n);
+        }
+        if (dyn.size() < 65536) { dyn.push_back(c); n = dyn.size(); }
+    }
+    void add(const char *a) { while (*a) addw((WCHAR)(unsigned char)*a++); }
+    void adds(const WCHAR *a, size_t max = 512) { for (size_t i = 0; a[i] && i < max; i++) addw(a[i]); }
+    void num(int v, int width) { char b[16]; snprintf(b, sizeof b, "%0*d", width, v); add(b); }
+};
 static bool valid_date(const SYSTEMTIME_ &st)
 {
     if (st.wYear < 1601 || st.wYear > 30827 || st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1) return false;
@@ -3207,7 +3258,7 @@ static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (!fmt) fmt = tt_nls_str(loc, (flags & 0x2) ? 0x20 : (flags & 0x8) ? 0x1006 : (flags & 0x80) ? 0x78 : 0x1F);   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
     wbuf out; format_picture(loc, fmt, st, true, out);
-    return put_wide(out.s, out.n, buf, len);
+    return put_wide(out.data(), out.n, buf, len);
 }
 static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
 {
@@ -3259,7 +3310,7 @@ static int time_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ 
         trimmed[o] = 0; fmt = trimmed;
     }
     wbuf out; format_picture(loc, fmt, st, false, out);
-    return put_wide(out.s, out.n, buf, len);
+    return put_wide(out.data(), out.n, buf, len);
 }
 static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
 { return date_format(tt_nls_from_lcid(lcid), flags, date, fmt, buf, len); }
@@ -3293,14 +3344,28 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
     unsigned cp = tt_nls_ansi_cp(loc, flags);
     WCHAR wf[512], w[512];
+    std::vector<WCHAR> wf_dyn;
     const WCHAR *fp = nullptr;
     if (fmt) {
-        int fn = tt_mb_to_utf16(cp, fmt, -1, wf, 512);
-        if (fn <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-        fp = wf;
+        int need = tt_mb_to_utf16(cp, fmt, -1, nullptr, 0);
+        if (need <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+        if (need <= 512) {
+            if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+            fp = wf;
+        } else {
+            wf_dyn.resize((size_t)need);
+            if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+            fp = wf_dyn.data();
+        }
     }
     int n = date_format(loc, flags, d, fp, w, 512);
-    return n ? fmt_wide_to_cp(cp, w, n, buf, len) : 0;
+    if (n > 0) return fmt_wide_to_cp(cp, w, n, buf, len);
+    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;
+    int need = date_format(loc, flags, d, fp, nullptr, 0);
+    if (need <= 0) return 0;
+    std::vector<WCHAR> wd((size_t)need);
+    n = date_format(loc, flags, d, fp, wd.data(), need);
+    return n ? fmt_wide_to_cp(cp, wd.data(), n, buf, len) : 0;
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
 {
@@ -3311,14 +3376,28 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     extern unsigned tt_nls_ansi_cp(const tt_nls_locale *L, DWORD flags);
     unsigned cp = tt_nls_ansi_cp(loc, flags);
     WCHAR wf[512], w[512];
+    std::vector<WCHAR> wf_dyn;
     const WCHAR *fp = nullptr;
     if (fmt) {
-        int fn = tt_mb_to_utf16(cp, fmt, -1, wf, 512);
-        if (fn <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-        fp = wf;
+        int need = tt_mb_to_utf16(cp, fmt, -1, nullptr, 0);
+        if (need <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+        if (need <= 512) {
+            if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+            fp = wf;
+        } else {
+            wf_dyn.resize((size_t)need);
+            if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+            fp = wf_dyn.data();
+        }
     }
     int n = time_format(loc, flags, t, fp, w, 512);
-    return n ? fmt_wide_to_cp(cp, w, n, buf, len) : 0;
+    if (n > 0) return fmt_wide_to_cp(cp, w, n, buf, len);
+    if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return 0;
+    int need = time_format(loc, flags, t, fp, nullptr, 0);
+    if (need <= 0) return 0;
+    std::vector<WCHAR> wd((size_t)need);
+    n = time_format(loc, flags, t, fp, wd.data(), need);
+    return n ? fmt_wide_to_cp(cp, wd.data(), n, buf, len) : 0;
 }
 
 /* ------------------------------------------------------------------ time-zone conversion */

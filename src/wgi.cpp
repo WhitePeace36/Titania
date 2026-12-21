@@ -399,8 +399,9 @@ template <class T> struct WgiBox {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            T *old = p;
             delete this;
+            if (old) { tt::AppCall app; old->Release(); }
         }
     }
 };
@@ -454,7 +455,7 @@ struct Dev {
     WgiBox<HeadsetObj> *headset = nullptr;   /* null when no controller headset is attached */
     bool motor_made = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor, headset */
-    ~Dev() { if (motor) motor->release(); if (paired_user) paired_user->Release(); if (headset) headset->release(); }
+    ~Dev() { if (motor) motor->release(); if (paired_user) paired_user->Release(); if (headset) headset->release(); pthread_mutex_destroy(&lock); }
     bool is_connected() const { return __atomic_load_n(&connected, __ATOMIC_ACQUIRE); }
     void disconnect() { __atomic_store_n(&connected, false, __ATOMIC_RELEASE); }
     /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);

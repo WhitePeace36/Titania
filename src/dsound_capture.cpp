@@ -509,6 +509,9 @@ class PrivateProps final : public tt::Com<PrivateProps, IKsPropertySet> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<WCHAR>> wkeep_;
     std::vector<std::vector<char>> akeep_;
+public:
+    ~PrivateProps() { pthread_mutex_destroy(&lock_); }
+private:
     /* a string the property set keeps: the same text is handed out once, so a program that asks
      * again and again does not grow the set (lock_ held) */
     template <class C> static C *keep(std::vector<std::vector<C>> &store, std::vector<C> &&v)

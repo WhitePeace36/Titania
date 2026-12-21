@@ -39,6 +39,13 @@
 #include <new>
 #include <vector>
 
+static int comm_ioctl(int fd, unsigned long req, void *arg = nullptr)
+{
+    int r;
+    do { r = arg ? ioctl(fd, req, arg) : ioctl(fd, req); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 #ifndef BOTHER
 #define BOTHER 0010000
 #endif
@@ -151,7 +158,7 @@ void wake_engine(tt_comm *c) { uint64_t one = 1; while (write(c->wake, &one, 8) 
 int modem_bits(tt_comm *c)
 {
     int b = 0;
-    if (!c->lines || ioctl(c->fd, TIOCMGET, &b) < 0) { if (c->lines && (errno == ENOTTY || errno == EINVAL)) c->lines = false; return 0; }
+    if (!c->lines || comm_ioctl(c->fd, TIOCMGET, &b) < 0) { if (c->lines && (errno == ENOTTY || errno == EINVAL)) c->lines = false; return 0; }
     return b;
 }
 
@@ -231,7 +238,7 @@ void poll_status(tt_comm *c)
     }
     if (c->have_ic) {
         struct serial_icounter_struct ic;
-        if (ioctl(c->fd, TIOCGICOUNT, &ic) == 0) {
+        if (comm_ioctl(c->fd, TIOCGICOUNT, &ic) == 0) {
             DWORD e = 0, ev = 0;
             if (ic.frame != c->ic.frame) e |= CE_FRAME;
             if (ic.overrun != c->ic.overrun) e |= CE_OVERRUN;
@@ -245,7 +252,7 @@ void poll_status(tt_comm *c)
     }
     if (c->tx_pending && c->writes.empty()) {
         int q = 0;
-        if (ioctl(c->fd, TIOCOUTQ, &q) < 0 || q == 0) { c->tx_pending = false; record(c, EV_TXEMPTY); }
+        if (comm_ioctl(c->fd, TIOCOUTQ, &q) < 0 || q == 0) { c->tx_pending = false; record(c, EV_TXEMPTY); }
     }
 }
 
@@ -364,7 +371,7 @@ tt_comm *comm_of(HANDLE h, tt::Ref &ref)
     return ref->u.file.comm;
 }
 
-bool get_tio(tt_comm *c, k_termios2 *t) { return ioctl(c->fd, TCGETS2_, t) == 0; }
+bool get_tio(tt_comm *c, k_termios2 *t) { return comm_ioctl(c->fd, TCGETS2_, t) == 0; }
 
 /* the communications device a name stands for: "COMn", "COMn:", "\\.\COMn", "\\?\COMn" (n 1..256) */
 int com_number(const char *p)
@@ -413,8 +420,8 @@ void fill_dcb(tt_comm *c, const k_termios2 &t, DCB_ *d)
 void set_lines(tt_comm *c, int set, int clear)
 {
     if (!c->lines) return;
-    if (set && ioctl(c->fd, TIOCMBIS, &set) < 0 && (errno == ENOTTY || errno == EINVAL)) c->lines = false;
-    if (c->lines && clear && ioctl(c->fd, TIOCMBIC, &clear) < 0 && (errno == ENOTTY || errno == EINVAL)) c->lines = false;
+    if (set && comm_ioctl(c->fd, TIOCMBIS, &set) < 0 && (errno == ENOTTY || errno == EINVAL)) c->lines = false;
+    if (c->lines && clear && comm_ioctl(c->fd, TIOCMBIC, &clear) < 0 && (errno == ENOTTY || errno == EINVAL)) c->lines = false;
 }
 
 /* the queued operation: completes now, pends (overlapped handles) or waits (synchronous ones) */
@@ -522,8 +529,8 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
         return INVALID_HANDLE_VALUE;
     }
     k_termios2 t;
-    if (!isatty(fd) || ioctl(fd, TCGETS2_, &t) < 0) { close(fd); tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    if (ioctl(fd, TIOCEXCL) < 0) {}
+    if (!isatty(fd) || comm_ioctl(fd, TCGETS2_, &t) < 0) { close(fd); tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (comm_ioctl(fd, TIOCEXCL) < 0) {}
     /* raw: no input/output processing, no echo, no signals; DCD ignored */
     t.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IUCLC | IMAXBEL);
     t.c_oflag &= ~(tcflag_t)OPOST;
@@ -531,11 +538,11 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     t.c_cflag |= CREAD | CLOCAL;
     t.c_cc[K_VMIN] = 0; t.c_cc[K_VTIME] = 0;
     if ((t.c_cflag & CBAUD) != BOTHER) { t.c_cflag = (t.c_cflag & ~(tcflag_t)CBAUD) | BOTHER; t.c_ispeed = t.c_ospeed; }   /* c_ospeed is valid on Linux >= 2.6.20 */
-    ioctl(fd, TCSETS2_, &t);
+    comm_ioctl(fd, TCSETS2_, &t);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
-    if (!o) { ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!o) { comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_comm *c = new (std::nothrow) tt_comm();
-    if (!c) { tt_object_release(o); ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!c) { tt_object_release(o); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     c->fd = fd;
     pthread_cond_init(&c->c, NULL);
     c->ring.resize(DEFAULT_RXQUEUE);
@@ -544,7 +551,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     struct stat st;
     c->pty = !fstat(fd, &st) && S_ISCHR(st.st_mode) && major(st.st_rdev) >= 136 && major(st.st_rdev) <= 143;
     c->mstat = modem_bits(c);
-    c->have_ic = ioctl(fd, TIOCGICOUNT, &c->ic) == 0;
+    c->have_ic = comm_ioctl(fd, TIOCGICOUNT, &c->ic) == 0;
     c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     o->u.file.fd = fd;
     o->u.file.path = strdup(dev.c_str());
@@ -555,10 +562,10 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
     c->th_started = c->wake >= 0 && pthread_create(&c->th, &a, engine, c) == 0;
     pthread_attr_destroy(&a);
-    if (!c->th_started) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!c->th_started) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     { tt::ScopedLock lk(g_comm_list_lock); g_comm_list.push_back(c); __atomic_add_fetch(&g_comm_count, 1u, __ATOMIC_RELEASE); }
     HANDLE h = tt_handle_alloc_access(o, o->u.file.access | 0x00800000u);
-    if (!h) { ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
+    if (!h) { comm_ioctl(fd, TIOCNXCL); tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }   /* handle table full */
     tt_set_last_error(0);
     return h;
 }
@@ -589,7 +596,7 @@ void tt_comm_release(tt_object *o)
         pthread_mutex_unlock(&c->m);
     }
     if (c->wake >= 0) close(c->wake);
-    ioctl(c->fd, TIOCNXCL);   /* the flag belongs to the tty, which outlives this open when others hold it */
+    comm_ioctl(c->fd, TIOCNXCL);   /* the flag belongs to the tty, which outlives this open when others hold it */
     pthread_cond_destroy(&c->c);
     pthread_mutex_destroy(&c->m);
     delete c;
@@ -771,7 +778,7 @@ static WINAPI BOOL tt_SetCommState(HANDLE h, const DCB_ *d)
     if (dcb.fInX) t.c_iflag |= IXOFF;
     if (dcb.fOutxCtsFlow || dcb.fRtsControl == 2) t.c_cflag |= CRTSCTS;
     t.c_cc[K_VSTART] = (cc_t)dcb.XonChar; t.c_cc[K_VSTOP] = (cc_t)dcb.XoffChar;
-    if (ioctl(c->fd, TCSETS2_, &t) < 0) { tt_set_last_error(errno == EINVAL ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno)); return FALSE; }
+    if (comm_ioctl(c->fd, TCSETS2_, &t) < 0) { tt_set_last_error(errno == EINVAL ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno)); return FALSE; }
     tt::ScopedLock l(c->m);
     c->kept = dcb;
     set_lines(c, (dcb.fDtrControl ? TIOCM_DTR : 0) | (dcb.fRtsControl ? TIOCM_RTS : 0), (dcb.fDtrControl ? 0 : TIOCM_DTR) | (dcb.fRtsControl ? 0 : TIOCM_RTS));
@@ -872,8 +879,8 @@ static WINAPI BOOL tt_ClearCommError(HANDLE h, DWORD *errors, COMSTAT_ *st)
         c->errors = 0;
         if (st) {
             int inq = 0, outq = 0;
-            if (ioctl(c->fd, TIOCINQ, &inq) < 0) inq = 0;
-            if (ioctl(c->fd, TIOCOUTQ, &outq) < 0) outq = 0;
+            if (comm_ioctl(c->fd, TIOCINQ, &inq) < 0) inq = 0;
+            if (comm_ioctl(c->fd, TIOCOUTQ, &outq) < 0) outq = 0;
             DWORD pending = 0;
             for (comm_op *op : c->writes) pending += op->n - op->done;
             st_out.flags = 0;
@@ -901,8 +908,8 @@ static WINAPI BOOL tt_EscapeCommFunction(HANDLE h, DWORD fn)
     case 5: set_lines(c, TIOCM_DTR, 0); return TRUE;
     case 6: set_lines(c, 0, TIOCM_DTR); return TRUE;
     case 7: return TRUE;                            /* RESETDEV: printers only, nothing for a serial port */
-    case 8: if (ioctl(c->fd, TIOCSBRK) < 0 && errno != ENOTTY && errno != EINVAL) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; } return TRUE;
-    case 9: if (ioctl(c->fd, TIOCCBRK) < 0 && errno != ENOTTY && errno != EINVAL) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; } return TRUE;
+    case 8: if (comm_ioctl(c->fd, TIOCSBRK) < 0 && errno != ENOTTY && errno != EINVAL) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; } return TRUE;
+    case 9: if (comm_ioctl(c->fd, TIOCCBRK) < 0 && errno != ENOTTY && errno != EINVAL) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; } return TRUE;
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
@@ -941,7 +948,7 @@ static WINAPI BOOL tt_SetCommMask(HANDLE h, DWORD mask)
     if (c->wait) { comm_op *w = c->wait; c->wait = nullptr; if (w->mask_out) tt_poke(w->mask_out, (DWORD)0); w->done = sizeof(DWORD); finish(c, w, 0); }
     c->mask = mask; c->history &= mask;   /* events the new mask still asks for stay */
     c->mstat = modem_bits(c);
-    if (c->have_ic) ioctl(c->fd, TIOCGICOUNT, &c->ic);
+    if (c->have_ic) comm_ioctl(c->fd, TIOCGICOUNT, &c->ic);
     drain_overlapped(c);
     pthread_mutex_unlock(&c->m);
     wake_engine(c);

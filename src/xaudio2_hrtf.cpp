@@ -44,6 +44,9 @@ class HrtfApo final : public tt::Com<HrtfApo, IXAPO> {
     float dir_scale_ = 0, dir_order_ = 1, cone_in_ = 0, cone_out_ = 0;
     /* parameters: written under lock_ by the app, taken by Process with a trylock */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+public:
+    ~HrtfApo() { pthread_mutex_destroy(&lock_); }
+private:
     Params pending_, cur_;
     bool dirty_ = false;
     /* processing state (the engine thread only) */

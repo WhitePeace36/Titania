@@ -582,10 +582,13 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
     std::vector<uint8_t> blob = tt_lnk_build(l);
     if (blob.empty()) return;
 
-    pthread_mutex_lock(&recent_docs_lock);
     int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd >= 0) {
-        int fd = openat(dfd, lnk_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        static uint64_t tmp_seq;
+        char tmp_name[64];
+        snprintf(tmp_name, sizeof tmp_name, ".recent-%d-%llu.tmp",
+                 (int)getpid(), (unsigned long long)__atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED));
+        int fd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
             size_t off = 0;
             bool ok = true;
@@ -598,12 +601,18 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
                 }
                 off += (size_t)wr;
             }
-            close(fd);
-            if (!ok) unlinkat(dfd, lnk_name.c_str(), 0);
+            if (close(fd) != 0) ok = false;
+            if (ok) {
+                pthread_mutex_lock(&recent_docs_lock);
+                if (renameat(dfd, tmp_name, dfd, lnk_name.c_str()) != 0)
+                    unlinkat(dfd, tmp_name, 0);
+                pthread_mutex_unlock(&recent_docs_lock);
+            } else {
+                unlinkat(dfd, tmp_name, 0);
+            }
         }
         close(dfd);
     }
-    pthread_mutex_unlock(&recent_docs_lock);
 }
 static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
 {

@@ -7630,3 +7630,17 @@ src/crypt_msg.cpp              ^test_hunt6_sibs_p0_b1_1438\b
 src/crypt_chain.cpp            ^test_hunt6_sibs_p0_b1_1438\b
 src/httpapi.cpp                ^test_hunt6_sibs_p0_b1_1438\b
 tests/test_hunt6_sibs_p0_b1_1438.c ^test_hunt6_sibs_p0_b1_1438\b
+src/ntdll_thread.cpp           ^test_hunt6_sibs_perf_abi_1438\b
+src/user32_hooks.cpp           ^test_hunt6_sibs_perf_abi_1438\b
+src/kernel32_vm.cpp            ^test_hunt6_sibs_perf_abi_1438\b
+src/kernel32_sysinfo.cpp       ^test_hunt6_sibs_perf_abi_1438\b
+src/user32_input.cpp           ^test_hunt6_sibs_perf_abi_1438\b
+src/user32.cpp                 ^test_hunt6_sibs_perf_abi_1438\b
+src/user32_display.cpp         ^test_hunt6_sibs_perf_abi_1438\b
+src/kernel32_ext.cpp           ^test_hunt6_sibs_perf_abi_1438\b
+src/ntdll_nls_ext.cpp          ^test_hunt6_sibs_perf_abi_1438\b
+src/session.cpp                ^test_hunt6_sibs_perf_abi_1438\b
+src/ntdll_rtl_ext.cpp          ^test_hunt6_sibs_perf_abi_1438\b
+src/kernelbase_win10_sec.cpp   ^test_hunt6_sibs_perf_abi_1438\b
+src/share.cpp                  ^test_hunt6_sibs_perf_abi_1438\b
+tests/test_hunt6_sibs_perf_abi_1438.c ^test_hunt6_sibs_perf_abi_1438\b

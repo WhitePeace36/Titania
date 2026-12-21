@@ -2850,6 +2850,7 @@ struct IoRingObj {
     std::vector<IORING_BUFFER_INFO_W> reg_bufs;
     std::deque<IoRingSqe> sq;
     std::deque<IORING_CQE_W> cq;
+    ~IoRingObj() { pthread_mutex_destroy(&mu); }
 };
 
 static pthread_mutex_t g_ioring_lock = PTHREAD_MUTEX_INITIALIZER;

@@ -55,8 +55,9 @@ bool apply(const Op &op, const ws &path, DWORD a)
 }
 
 /* the names matching pat in dir (dir ends in a separator), and with /S in every subfolder; the count found */
-int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed)
+int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed, int depth = 0)
 {
+    if (depth > 64) return 0;
     int found = 0;
     FindData fd;
     HANDLE h = FindFirstFileW_()(W(dir + pat), &fd);
@@ -71,14 +72,14 @@ int walk(const Op &op, const ws &dir, const ws &pat, bool named, bool &failed)
         } while (FindNextFileW_()(h, &fd));
         FindClose_()(h);
     }
-    if (!op.sub || (h = FindFirstFileW_()(W(dir + u"*"), &fd)) == BAD) return found;
+    if (!op.sub || depth >= 64 || (h = FindFirstFileW_()(W(dir + u"*"), &fd)) == BAD) return found;
     std::vector<ws> subs;   /* closed before recursing: no open search per level of a deep tree */
     do {
         ws n((const char16_t *)fd.name);
         if ((fd.attr & 0x10) && !(fd.attr & 0x400u) && tt_is_safe_win_child_name(n)) subs.push_back(dir + n + u"\\");
     } while (FindNextFileW_()(h, &fd));
     FindClose_()(h);
-    for (const ws &d : subs) found += walk(op, d, pat, named, failed);
+    for (const ws &d : subs) found += walk(op, d, pat, named, failed, depth + 1);
     return found;
 }
 

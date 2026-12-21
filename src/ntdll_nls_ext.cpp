@@ -1208,6 +1208,8 @@ static WINAPI BOOLEAN tt_RtlGetIntegerAtom(const WCHAR *name, USHORT *atom)
 
 static WINAPI const WCHAR *tt_RtlGetNtSystemRoot(void)
 {
+    extern bool tt_kuser_page(void);
+    if (tt_kuser_page()) return (const WCHAR *)(uintptr_t)0x7FFE0030u;
     static const WCHAR kSysRoot[] = { 'C',':','\\','W','i','n','d','o','w','s',0 };
     return kSysRoot;
 }

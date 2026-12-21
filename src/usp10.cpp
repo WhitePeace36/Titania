@@ -28,6 +28,7 @@
 #include <math.h>
 #include <limits.h>
 #include <algorithm>
+#include <deque>
 #include <unordered_set>
 #include <vector>
 #include <unordered_map>
@@ -803,8 +804,8 @@ struct usp_cache {
 #endif
 };
 pthread_mutex_t caches_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<usp_cache *> caches;   /* every live cache, referenced or idle */
-std::vector<usp_cache *> idle;     /* caches nobody references, least recently released first */
+std::unordered_set<usp_cache *> caches;   /* every live cache, referenced or idle */
+std::deque<usp_cache *> idle;             /* caches nobody references, least recently released first */
 constexpr size_t IDLE_MAX = 16;
 
 typedef HANDLE (WINAPI *GetCurrentObject_t)(HDC, UINT);
@@ -1118,7 +1119,7 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
     if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
     if (*psc) {
         tt::ScopedLock l(caches_lock);
-        auto it = std::find(caches.begin(), caches.end(), (usp_cache *)*psc);
+        auto it = caches.find((usp_cache *)*psc);
         if (it == caches.end() || (*it)->refs <= 0) { tt_set_last_error(0); return E_FAIL_; }
         *out = *it;
         return S_OK;
@@ -1155,7 +1156,7 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
             destroy_cache(c);
             return S_OK;
         }
-    caches.push_back(c);
+    caches.insert(c);
     *psc = c; *out = c;
     return S_OK;
 }
@@ -1164,14 +1165,14 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
 void release_cache(usp_cache *c)
 {
     tt::ScopedLock l(caches_lock);
-    auto it = std::find(caches.begin(), caches.end(), c);
+    auto it = caches.find(c);
     if (it == caches.end() || c->refs <= 0) return;
     if (--c->refs) return;
     idle.push_back(c);
     if (idle.size() <= IDLE_MAX) return;
     usp_cache *victim = idle.front();
-    idle.erase(idle.begin());
-    caches.erase(std::find(caches.begin(), caches.end(), victim));
+    idle.pop_front();
+    caches.erase(victim);
     l.unlock();
     destroy_cache(victim);
 }

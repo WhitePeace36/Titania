@@ -5860,15 +5860,19 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
     return sizeof *m;
 }
 /* NtFlushInstructionCache's checks (ntdll.cpp); the current process's own code, the common call, needs none */
-static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s)
+static WINAPI __attribute__((noinline, cold)) BOOL flush_icache_slow(HANDLE p, const void *a, SIZE_T s)
 {
-    if (p == (HANDLE)(LONG_PTR)-1 && (uintptr_t)a + s >= (uintptr_t)a) return TRUE;
     static void *slot;
     LONG (WINAPI *flush)(HANDLE, const void *, SIZE_T) = (LONG (WINAPI *)(HANDLE, const void *, SIZE_T))tt_cached_builtin(&slot, "ntdll", "NtFlushInstructionCache");
     NTSTATUS st = (NTSTATUS)flush(p, a, s);
     if (!st) return TRUE;
     tt_set_last_nt_error(st);
     return FALSE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s)
+{
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1 && (uintptr_t)a + s >= (uintptr_t)a, 1)) return TRUE;
+    return flush_icache_slow(p, a, s);
 }
 /* FlushProcessWriteBuffers: every thread of the process passes a full barrier. membarrier(PRIVATE_EXPEDITED) IPIs the
  * CPUs running them, once the process registered for it. Without it (old kernel, seccomp) shrinking the protection
@@ -5894,7 +5898,13 @@ static WINAPI void tt_FlushProcessWriteBuffers(void)
     mprotect(page, 4096, PROT_NONE);
     pthread_mutex_unlock(&fpwb_lock);
 }
-static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
+static WINAPI SIZE_T tt_GetLargePageMinimum(void)
+{
+    extern bool tt_kuser_page(void);
+    uint32_t v = 2u << 20;
+    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE0244u, &v)) return (SIZE_T)v;
+    return 2u << 20;
+}
 
 /* Highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware
  * executables (and PROTON_FORCE_LARGE_ADDRESS_AWARE), else 0x7FFEFFFF.

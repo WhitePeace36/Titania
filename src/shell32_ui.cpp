@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "user.h"
 #include "util/com_alloc.h"
+#include "util/win_path.h"
 
 #include <atomic>
 #include <ctype.h>
@@ -1562,8 +1563,9 @@ struct PropSheetExtArrayImpl {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            for (auto *ext : handlers) if (ext) ext->Release();
+            std::vector<IShellPropSheetExt_u32 *> tmp = std::move(handlers);
             delete this;
+            for (auto *ext : tmp) if (ext) { tt::AppCall app; ext->Release(); }
         }
     }
 };
@@ -3848,8 +3850,9 @@ static bool progman_is_file(const std::string &path)
     return a != 0xFFFFFFFFu && !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
 }
 
-static bool progman_delete_tree(const std::string &dir)
+static bool progman_delete_tree(const std::string &dir, int depth = 0)
 {
+    if (depth > 64) return false;
     typedef DWORD (WINAPI *gfa_t)(const char *);
     typedef HANDLE (WINAPI *fff_t)(const char *, ProgmanFindDataA *);
     typedef BOOL (WINAPI *fnf_t)(HANDLE, ProgmanFindDataA *);
@@ -3874,11 +3877,12 @@ static bool progman_delete_tree(const std::string &dir)
     if (h != (HANDLE)(intptr_t)-1) {
         do {
             fd.cFileName[259] = 0;
-            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            size_t clen = strlen(fd.cFileName);
+            if (!tt_is_safe_win_child_name(fd.cFileName, clen)) continue;
             std::string child = dir + "\\" + fd.cFileName;
             if (fd.dwFileAttributes & 0x10u) {
                 if (fd.dwFileAttributes & 0x400u) rd(child.c_str());
-                else progman_delete_tree(child);
+                else if (depth < 64) progman_delete_tree(child, depth + 1);
             } else {
                 df(child.c_str());
             }

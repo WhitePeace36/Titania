@@ -1384,7 +1384,13 @@ static WINAPI BOOL tt_WTSUnRegisterSessionNotificationEx(HANDLE srv, HWND h)
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return tt_WTSUnRegisterSessionNotification(h);
 }
-static WINAPI DWORD tt_WTSGetActiveConsoleSessionId(void) { return 1; }
+static WINAPI DWORD tt_WTSGetActiveConsoleSessionId(void)
+{
+    extern bool tt_kuser_page(void);
+    uint32_t v = 1;
+    if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D8u, &v)) return v;
+    return 1;
+}
 static WINAPI void tt_WTSFreeMemory(void *p) { (void)wts_free_tracked(p, false, WtsAllocKind::Generic); }
 static WINAPI BOOL tt_WTSFreeMemoryExW(DWORD cls, void *p, ULONG count)
 {

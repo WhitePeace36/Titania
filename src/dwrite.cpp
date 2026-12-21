@@ -549,9 +549,14 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
             }
         }
         std::string path = key_to_unix(key, size);
-        int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return DWRITE_E_FILENOTFOUND;
-        struct stat st; fstat(fd, &st);
+        struct stat st{};
+        constexpr off_t MAX_FONT_BYTES = 256 * 1024 * 1024;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > MAX_FONT_BYTES) {
+            close(fd);
+            return DWRITE_E_FILENOTFOUND;
+        }
         auto *s = new (std::nothrow) MappedStream();
         if (!s) { close(fd); return E_OUTOFMEMORY; }
         s->size = (size_t)st.st_size; s->mtime = file_time(st);
@@ -2345,20 +2350,26 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
     {
         if (!b || !out || (type != 0 && type != 1)) return E_INVALIDARG;
         if (type == 1 && texture == 0) return DWRITE_E_UNSUPPORTEDOPERATION;
-        int w = b->right - b->left, h = b->bottom - b->top, bpp = type == 1 ? 3 : 1;
-        if (w <= 0 || h <= 0) return S_OK;
-        if ((UINT64)w * h * bpp > size) return E_NOT_SUFFICIENT_BUFFER_;
-        memset(out, 0, (size_t)w * h * bpp);
+        RECT_ r = *b;
+        int64_t w64 = (int64_t)r.right - (int64_t)r.left;
+        int64_t h64 = (int64_t)r.bottom - (int64_t)r.top;
+        int bpp = type == 1 ? 3 : 1;
+        if (w64 <= 0 || h64 <= 0) return S_OK;
+        if (w64 > INT_MAX || h64 > INT_MAX) return E_NOT_SUFFICIENT_BUFFER_;
+        uint64_t need = (uint64_t)w64 * (uint64_t)h64;
+        if (need > UINT64_MAX / (uint64_t)bpp || need * (uint64_t)bpp > size) return E_NOT_SUFFICIENT_BUFFER_;
+        int w = (int)w64, h = (int)h64;
+        memset(out, 0, (size_t)(need * (uint64_t)bpp));
         if (type != texture) return S_OK;
         for (const GlyphBitmap &g : glyphs)
             for (int y = 0; y < g.h; y++) {
-                int ty = g.y + y - b->top;
+                int64_t ty = (int64_t)g.y + y - r.top;
                 if (ty < 0 || ty >= h) continue;
                 for (int x = 0; x < g.w; x++) {
-                    int tx = g.x + x - b->left;
+                    int64_t tx = (int64_t)g.x + x - r.left;
                     if (tx < 0 || tx >= w) continue;
                     uint8_t v = g.a[(size_t)y * g.w + x];
-                    BYTE *p = out + ((size_t)ty * w + tx) * bpp;
+                    BYTE *p = out + ((size_t)ty * (size_t)w + (size_t)tx) * (size_t)bpp;
                     for (int k = 0; k < bpp; k++) { int s = p[k] + v; p[k] = (BYTE)(s > 255 ? 255 : s); }
                 }
             }

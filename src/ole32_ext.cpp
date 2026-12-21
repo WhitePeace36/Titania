@@ -343,8 +343,9 @@ struct UnkBox {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (ptr) { tt::AppCall app; ptr->Release(); }
+            tt::IUnknown *old = ptr;
             delete this;
+            if (old) { tt::AppCall app; old->Release(); }
         }
     }
 };
@@ -369,8 +370,9 @@ struct MedBox {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            release_med_full(med);
+            STGMEDIUM_ old = med;
             delete this;
+            release_med_full(old);
         }
     }
 };

@@ -103,8 +103,9 @@ void mkdirs(const std::string &p)
 }
 /* a directory tree Titania made inside a prefix (an unpacked installer): unlinkat without following
  * symbolic links; a file or a link in its place goes as such */
-void remove_tree_at(int dfd, const char *name)
+void remove_tree_at(int dfd, const char *name, int depth = 0)
 {
+    if (depth > 64) return;
     int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOTDIR || errno == ELOOP) unlinkat(dfd, name, 0);
@@ -113,7 +114,7 @@ void remove_tree_at(int dfd, const char *name)
     if (DIR *d = fdopendir(fd)) {
         while (struct dirent *de = readdir(d)) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            if (unlinkat(fd, de->d_name, 0)) remove_tree_at(fd, de->d_name);
+            if (unlinkat(fd, de->d_name, 0)) remove_tree_at(fd, de->d_name, depth + 1);
         }
         closedir(d);
     } else close(fd);
