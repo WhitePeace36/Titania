@@ -1492,12 +1492,13 @@ static size_t vm_view_ht_find_locked(uint8_t *base)
 {
     if (!vm_view_ht_cap) return SIZE_MAX;
     size_t mask = vm_view_ht_cap - 1, pos = vm_ptr_hash(base) & mask;
-    for (;;) {
+    for (size_t step = 0; step < vm_view_ht_cap; step++) {
         uint8_t *k = vm_view_ht[pos].key;
         if (!k) return SIZE_MAX;
         if (k == base) return vm_view_ht[pos].idx;
         pos = (pos + 1) & mask;
     }
+    return SIZE_MAX;
 }
 static void vm_view_ht_rehash_locked(size_t ncap)
 {
@@ -1521,9 +1522,9 @@ static void vm_view_ht_put_locked(uint8_t *base, size_t idx)
         size_t ncap = vm_view_ht_cap ? (vm_mapped_views_n * 2 >= vm_view_ht_cap ? vm_view_ht_cap * 2 : vm_view_ht_cap) : 128;
         vm_view_ht_rehash_locked(ncap);
     }
-    if (!vm_view_ht_cap) return;
+    if (!vm_view_ht_cap || vm_view_ht_used + 1 >= vm_view_ht_cap) return;
     size_t mask = vm_view_ht_cap - 1, pos = vm_ptr_hash(base) & mask, first_tomb = SIZE_MAX;
-    for (;;) {
+    for (size_t step = 0; step < vm_view_ht_cap; step++) {
         uint8_t *k = vm_view_ht[pos].key;
         if (!k) {
             size_t dst = (first_tomb != SIZE_MAX) ? first_tomb : pos;
@@ -1535,12 +1536,13 @@ static void vm_view_ht_put_locked(uint8_t *base, size_t idx)
         if (k == (uint8_t *)1 && first_tomb == SIZE_MAX) first_tomb = pos;
         pos = (pos + 1) & mask;
     }
+    if (first_tomb != SIZE_MAX) vm_view_ht[first_tomb] = { base, idx };
 }
 static void vm_view_ht_erase_locked(uint8_t *base)
 {
     if (!vm_view_ht_cap) return;
     size_t mask = vm_view_ht_cap - 1, pos = vm_ptr_hash(base) & mask;
-    for (;;) {
+    for (size_t step = 0; step < vm_view_ht_cap; step++) {
         uint8_t *k = vm_view_ht[pos].key;
         if (!k) return;
         if (k == base) { vm_view_ht[pos].key = (uint8_t *)1; return; }
@@ -1569,9 +1571,9 @@ static void vm_ref_ht_inc_locked(vm_ref_ht &ht, dev_t dev, ino_t ino)
         size_t ncap = ht.cap ? (ht.live * 2 >= ht.cap ? ht.cap * 2 : ht.cap) : 128;
         vm_ref_ht_rehash_locked(ht, ncap);
     }
-    if (!ht.cap) return;
+    if (!ht.cap || ht.used + 1 >= ht.cap) return;
     size_t mask = ht.cap - 1, pos = vm_devino_hash(dev, ino) & mask, first_tomb = SIZE_MAX;
-    for (;;) {
+    for (size_t step = 0; step < ht.cap; step++) {
         auto &s = ht.slots[pos];
         if (s.state == 0) {
             size_t dst = (first_tomb != SIZE_MAX) ? first_tomb : pos;
@@ -1584,12 +1586,13 @@ static void vm_ref_ht_inc_locked(vm_ref_ht &ht, dev_t dev, ino_t ino)
         if (s.state == 2 && first_tomb == SIZE_MAX) first_tomb = pos;
         pos = (pos + 1) & mask;
     }
+    if (first_tomb != SIZE_MAX) { ht.slots[first_tomb] = { dev, ino, 1, 1 }; ht.live++; }
 }
 static void vm_ref_ht_dec_locked(vm_ref_ht &ht, dev_t dev, ino_t ino)
 {
     if (!ht.cap) return;
     size_t mask = ht.cap - 1, pos = vm_devino_hash(dev, ino) & mask;
-    for (;;) {
+    for (size_t step = 0; step < ht.cap; step++) {
         auto &s = ht.slots[pos];
         if (s.state == 0) return;
         if (s.state == 1 && s.dev == dev && s.ino == ino) {
@@ -1603,12 +1606,13 @@ static bool vm_ref_ht_has_locked(const vm_ref_ht &ht, dev_t dev, ino_t ino)
 {
     if (!ht.live || !ht.cap) return false;
     size_t mask = ht.cap - 1, pos = vm_devino_hash(dev, ino) & mask;
-    for (;;) {
+    for (size_t step = 0; step < ht.cap; step++) {
         const auto &s = ht.slots[pos];
         if (s.state == 0) return false;
         if (s.state == 1 && s.dev == dev && s.ino == ino) return s.refs > 0;
         pos = (pos + 1) & mask;
     }
+    return false;
 }
 static void vm_mapped_ref_inc_locked(dev_t dev, ino_t ino, bool approx_dev = false)
 {

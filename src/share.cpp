@@ -210,17 +210,18 @@ bool ensure_guarded_locked(entry *e)
     const char *p = lock_path_in(pbuf, e->dev, e->ino);
     if (e->fd >= 0) {
         guard(e->fd);
-        bool was_idle = false;
         {
             tt::ScopedWrLock wl(share_rwlock);
             if (e->idle) {
                 for (size_t k = 0; k < idle.size(); k++)
                     if (idle[k] == e) { idle.erase(idle.begin() + (long)k); break; }
                 e->idle = false;
-                was_idle = true;
             }
         }
-        if (!was_idle) return true;
+        /* Return early only if this process already has an active open holding B_OPEN;
+         * otherwise (including when trim_idle/tt_share_exit cleared e->idle before we took e->mu)
+         * re-verify the lock file inode and clear any stale delete_pending flag. */
+        if (e->cnt[B_OPEN] > 0) return true;
         struct stat a, b;   /* nobody held it: another process may have removed the lock file */
         if (!fstat(e->fd, &a) && !stat(p, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) {
             if (!others(e->fd, B_OPEN) && pending(e)) set_pending(e, false);

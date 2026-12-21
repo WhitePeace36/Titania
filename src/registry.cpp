@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -4802,31 +4803,120 @@ Mount *mount_of(Key *k)
     return nullptr;
 }
 void mark_dirty(Key *k) { if (!mounts.empty()) if (Mount *m = mount_of(k)) m->dirty = true; }
-struct PendingMountSave { std::string path; std::vector<uint8_t> buf; };
+struct MountIoState {
+    pthread_mutex_t io_mu = PTHREAD_MUTEX_INITIALIZER;     /* serializes disk writes for this path off reg.lock */
+    pthread_mutex_t state_mu = PTHREAD_MUTEX_INITIALIZER;  /* leaf lock for gen/inflight/cv, never held across disk I/O */
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    uint64_t want_gen = 0;
+    uint64_t flushed_gen = 0;
+    int inflight = 0;
+    ~MountIoState() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&state_mu); pthread_mutex_destroy(&io_mu); }
+};
+pthread_mutex_t mount_io_map_mu = PTHREAD_MUTEX_INITIALIZER;
+std::map<std::string, std::shared_ptr<MountIoState>> mount_io_map;
+
+std::shared_ptr<MountIoState> mount_io_for(const std::string &path)
+{
+    tt::ScopedLock l(mount_io_map_mu);
+    auto &sp = mount_io_map[path];
+    if (!sp) sp = std::make_shared<MountIoState>();
+    return sp;
+}
+struct PendingMountSave {
+    std::string path;
+    std::vector<uint8_t> buf;
+    std::shared_ptr<MountIoState> io;
+    uint64_t gen = 0;
+};
+bool queue_mount_save(Key *root, const std::string &path, std::vector<PendingMountSave> &saves)
+{
+    PendingMountSave s;
+    s.path = path;
+    if (!serialize_tree(root, true, TT_REGF_FMT_LATEST, s.buf)) {
+        tt_log("registry: cannot write %s\n", path.c_str());
+        return false;
+    }
+    s.io = mount_io_for(path);
+    {
+        tt::ScopedLock sl(s.io->state_mu);
+        s.gen = ++s.io->want_gen;
+        s.io->inflight++;
+    }
+    saves.push_back(std::move(s));
+    return true;
+}
 void flush_mount_saves(const std::vector<PendingMountSave> &saves)
 {
-    for (const auto &s : saves)
-        if (!tt_write_file_atomic(s.path.c_str(), s.buf.data(), s.buf.size(), 0644, true))
-            tt_log("registry: cannot write %s\n", s.path.c_str());
+    for (const auto &s : saves) {
+        if (!s.io) continue;
+        {
+            tt::ScopedLock iol(s.io->io_mu);
+            bool skip = false;
+            {
+                tt::ScopedLock sl(s.io->state_mu);
+                skip = (s.gen <= s.io->flushed_gen);
+            }
+            if (!skip) {
+                if (tt_write_file_atomic(s.path.c_str(), s.buf.data(), s.buf.size(), 0644, true)) {
+                    tt::ScopedLock sl(s.io->state_mu);
+                    if (s.gen > s.io->flushed_gen) s.io->flushed_gen = s.gen;
+                } else {
+                    tt_log("registry: cannot write %s\n", s.path.c_str());
+                }
+            }
+        }
+        {
+            tt::ScopedLock sl(s.io->state_mu);
+            if (--s.io->inflight == 0) pthread_cond_broadcast(&s.io->cv);
+        }
+    }
+}
+bool mount_io_has_inflight(const std::string &path)
+{
+    std::shared_ptr<MountIoState> io;
+    {
+        tt::ScopedLock l(mount_io_map_mu);
+        auto it = mount_io_map.find(path);
+        if (it == mount_io_map.end()) return false;
+        io = it->second;
+    }
+    tt::ScopedLock sl(io->state_mu);
+    return io->inflight > 0;
+}
+void wait_mount_io_idle(const std::string &path)
+{
+    std::shared_ptr<MountIoState> io;
+    {
+        tt::ScopedLock l(mount_io_map_mu);
+        auto it = mount_io_map.find(path);
+        if (it == mount_io_map.end()) return;
+        io = it->second;
+    }
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&io->state_mu);
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    while (io->inflight > 0) pthread_cond_wait(&io->cv, &io->state_mu);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    pthread_mutex_unlock(&io->state_mu);
+    tt_nosuspend_leave();
 }
 void save_mounts()
 {
     std::vector<PendingMountSave> pending;
     for (auto &m : mounts) {
         if (m.dirty && !m.root->deleted) {
-            PendingMountSave s;
-            s.path = m.file;
-            if (serialize_tree(m.root, true, TT_REGF_FMT_LATEST, s.buf))
-                pending.push_back(std::move(s));
-            else
-                tt_log("registry: cannot write %s\n", m.file.c_str());
+            queue_mount_save(m.root, m.file, pending);
             m.dirty = false;
         }
     }
     if (!pending.empty()) {
+        /* Keep tt_nosuspend >= 1 while dropping reg.lock so SuspendThread never parks a thread
+         * holding h.ex_owner + flock(LOCK_EX) inside ~Txn(). */
+        tt_nosuspend_enter();
         reg_unlock();
         flush_mount_saves(pending);
         reg_wrlock();
+        tt_nosuspend_leave();
     }
 }
 void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
@@ -4850,14 +4940,7 @@ void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
         size_t i = 0;
         while (i < mounts.size() && mounts[i].root != r) i++;
         if (i < mounts.size()) {
-            if (!r->deleted) {
-                PendingMountSave s;
-                s.path = mounts[i].file;
-                if (serialize_tree(r, true, TT_REGF_FMT_LATEST, s.buf))
-                    saves.push_back(std::move(s));
-                else
-                    tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
-            }
+            if (!r->deleted) queue_mount_save(r, mounts[i].file, saves);
             mounts.erase(mounts.begin() + (long)i);
             free_tree(r);
         }
@@ -5011,6 +5094,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     for (const char16_t *c = sub; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;   /* a direct subkey */
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     std::string path = host_path(file);
+    wait_mount_io_idle(path);
     Key tree;
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
@@ -5040,9 +5124,7 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         sub = sub_copy.c_str();
     }
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
-    std::string save_file;
-    std::vector<uint8_t> save_buf;
-    bool have_save = false;
+    std::vector<PendingMountSave> saves;
     {
         RegLock l;
         Key *p = key_of(h);
@@ -5067,9 +5149,7 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
                 return ERROR_ACCESS_DENIED;
             }
         }
-        save_file = mounts[i].file;
-        have_save = serialize_tree(k, true, TT_REGF_FMT_LATEST, save_buf);
-        if (!have_save) tt_log("registry: cannot write %s\n", save_file.c_str());
+        queue_mount_save(k, mounts[i].file, saves);
         mounts.erase(mounts.begin() + (long)i);
         if (k->parent) {
             Key *parent = k->parent;
@@ -5079,8 +5159,7 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         }
         free_tree(k);
     }
-    if (have_save && !tt_write_file_atomic(save_file.c_str(), save_buf.data(), save_buf.size(), 0644, true))
-        tt_log("registry: cannot write %s\n", save_file.c_str());
+    flush_mount_saves(saves);
     return ERROR_SUCCESS;
 }
 LONG unload_key(HANDLE h, const char16_t *sub) { return unload_key_impl(h, sub, nullptr); }
@@ -5102,14 +5181,17 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     RegLock l;
     ensure_loaded();
-    {
+    for (;;) {
         std::vector<PendingMountSave> app_saves;
         drain_app_unloads_locked(app_saves);
-        if (!app_saves.empty()) {
-            reg_unlock();
-            flush_mount_saves(app_saves);
-            reg_wrlock();
-        }
+        bool wait_io = mount_io_has_inflight(path);
+        if (app_saves.empty() && !wait_io) break;
+        tt_nosuspend_enter();
+        reg_unlock();
+        if (!app_saves.empty()) flush_mount_saves(app_saves);
+        if (wait_io) wait_mount_io_idle(path);
+        reg_wrlock();
+        tt_nosuspend_leave();
     }
     int view = open_view(sam, NATIVE_VIEW);
     auto compute_grant = [&](Key *k, DWORD *g) -> LONG {
@@ -5186,6 +5268,13 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     /* the current file becomes oldfile; newfile is what the key holds when it is loaded next */
     std::string mfile = m->file;
     save_mounts();
+    if (mount_io_has_inflight(mfile)) {
+        tt_nosuspend_enter();
+        reg_unlock();
+        wait_mount_io_idle(mfile);
+        reg_wrlock();
+        tt_nosuspend_leave();
+    }
     struct stat st;
     if (!stat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
     if (rename(mfile.c_str(), op.c_str())) return ERROR_ACCESS_DENIED;

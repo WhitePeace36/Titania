@@ -933,6 +933,416 @@ static void test_dbghelp_concurrent(void)
     FreeLibrary(mod);
 }
 
+/* ================================================================== 11. review follow-up regressions (#568) */
+
+/* Review #1: share.cpp idle eviction + concurrent reopen / share-mode conflict */
+static volatile LONG g_share_r1_stop = 0;
+static volatile LONG g_share_r1_bypass = 0;
+
+static DWORD WINAPI share_r1_churn_thread(void *p)
+{
+    const WCHAR *dir = (const WCHAR *)p;
+    WCHAR fp[MAX_PATH];
+    while (!InterlockedCompareExchange(&g_share_r1_stop, 0, 0)) {
+        for (int i = 0; i < 40; i++) {
+            wsprintfW(fp, L"%s\\idle_churn_%d.dat", dir, i);
+            HANDLE h = CreateFileW(fp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+    }
+    return 0;
+}
+
+static void test_review_share_idle_evict(void)
+{
+    WCHAR dir[MAX_PATH], target[MAX_PATH];
+    wsprintfW(dir, L"%s\\share_r1", g_tmp);
+    CreateDirectoryW(dir, NULL);
+    wsprintfW(target, L"%s\\target.dat", dir);
+
+    HANDLE h0 = CreateFileW(target, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(h0 != INVALID_HANDLE_VALUE, "r1 initial create failed err=%lu", GetLastError());
+    if (h0 != INVALID_HANDLE_VALUE) CloseHandle(h0);
+
+    InterlockedExchange(&g_share_r1_stop, 0);
+    InterlockedExchange(&g_share_r1_bypass, 0);
+    HANDLE th = CreateThread(NULL, 0, share_r1_churn_thread, dir, 0, NULL);
+    CHECK(th != NULL, "r1 churn thread create failed");
+
+    int ok_opens = 0;
+    for (int i = 0; i < 80; i++) {
+        HANDLE h1 = CreateFileW(target, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h1 != INVALID_HANDLE_VALUE) {
+            ok_opens++;
+            /* Conflicting second open MUST fail with ERROR_SHARING_VIOLATION even under idle eviction churn */
+            HANDLE h2 = CreateFileW(target, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h2 != INVALID_HANDLE_VALUE) {
+                InterlockedIncrement(&g_share_r1_bypass);
+                CloseHandle(h2);
+            } else if (GetLastError() != ERROR_SHARING_VIOLATION) {
+                InterlockedIncrement(&g_share_r1_bypass);
+            }
+            CloseHandle(h1);
+        }
+    }
+    InterlockedExchange(&g_share_r1_stop, 1);
+    if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+    CHECK(ok_opens == 80, "r1 expected 80 exclusive reopens, got %d", ok_opens);
+    CHECK(g_share_r1_bypass == 0, "r1 share violation bypasses=%ld", g_share_r1_bypass);
+
+    /* Verify DELETE_ON_CLOSE clears properly and subsequent create succeeds cleanly */
+    HANDLE hd = CreateFileW(target, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL,
+                            OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(hd != INVALID_HANDLE_VALUE, "r1 delete_on_close open failed err=%lu", GetLastError());
+    if (hd != INVALID_HANDLE_VALUE) CloseHandle(hd);
+    CHECK(GetFileAttributesW(target) == INVALID_FILE_ATTRIBUTES, "r1 target should be deleted after DELETE_ON_CLOSE");
+}
+
+/* Review #2 & #3: registry.cpp mount save ordering/reload + SuspendThread during save_mounts() */
+typedef LONG (WINAPI *pfn_RegLoadAppKeyW)(LPCWSTR, PHKEY, REGSAM, DWORD, DWORD);
+
+typedef struct {
+    HKEY hroot;
+    int id;
+    volatile LONG iters;
+} reg_r3_ctx_t;
+
+static DWORD WINAPI reg_r3_writer(void *p)
+{
+    reg_r3_ctx_t *c = (reg_r3_ctx_t *)p;
+    WCHAR vname[32];
+    wsprintfW(vname, L"SuspendVal%d", c->id);
+    for (DWORD i = 1; i <= 40; i++) {
+        DWORD v = (DWORD)(c->id * 1000 + (int)i);
+        if (RegSetValueExW(c->hroot, vname, 0, REG_DWORD, (const BYTE *)&v, sizeof v) != ERROR_SUCCESS)
+            return 1;
+        RegFlushKey(c->hroot);
+        InterlockedIncrement(&c->iters);
+    }
+    return 0;
+}
+
+static void test_review_registry_mounts_and_suspend(void)
+{
+    HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+    if (!adv) adv = LoadLibraryW(L"advapi32.dll");
+    pfn_RegLoadAppKeyW pLoadApp = adv ? (pfn_RegLoadAppKeyW)GetProcAddress(adv, "RegLoadAppKeyW") : NULL;
+    CHECK(pLoadApp != NULL, "RegLoadAppKeyW not found");
+    if (!pLoadApp) return;
+
+    /* #2: Repeated write -> close (triggers off-lock flush) -> immediate reload monotonicity */
+    WCHAR hive_path[MAX_PATH];
+    wsprintfW(hive_path, L"%s\\app_hive_r2.dat", g_tmp);
+    int mono_ok = 1;
+    for (DWORD gen = 1; gen <= 15; gen++) {
+        HKEY hk = NULL;
+        LONG r = pLoadApp(hive_path, &hk, KEY_ALL_ACCESS, 0, 0);
+        if (r != ERROR_SUCCESS || !hk) { mono_ok = 0; break; }
+        if (gen > 1) {
+            DWORD prev = 0, sz = sizeof prev, ty = 0;
+            if (RegQueryValueExW(hk, L"Gen", NULL, &ty, (BYTE *)&prev, &sz) != ERROR_SUCCESS || prev != gen - 1)
+                mono_ok = 0;
+        }
+        /* Write multiple values rapidly then close immediately to stress mount save barrier */
+        for (DWORD step = 0; step < 4; step++) {
+            DWORD cur = (step == 3) ? gen : (gen * 100 + step);
+            RegSetValueExW(hk, L"Gen", 0, REG_DWORD, (const BYTE *)&cur, sizeof cur);
+        }
+        RegFlushKey(hk);
+        RegCloseKey(hk);
+    }
+    CHECK(mono_ok, "r2 RegLoadAppKeyW write/close/reload monotonic persistence failed");
+
+    /* #3: SuspendThread / ResumeThread while writers flush mounted hive (no deadlock!) */
+    WCHAR hive_r3[MAX_PATH];
+    wsprintfW(hive_r3, L"%s\\app_hive_r3.dat", g_tmp);
+    HKEY hroot = NULL;
+    LONG lr = pLoadApp(hive_r3, &hroot, KEY_ALL_ACCESS, 0, 0);
+    CHECK(lr == ERROR_SUCCESS && hroot != NULL, "r3 RegLoadAppKeyW failed r=%ld", lr);
+    if (lr == ERROR_SUCCESS && hroot) {
+        reg_r3_ctx_t c0 = { hroot, 0, 0 }, c1 = { hroot, 1, 0 };
+        HANDLE t0 = CreateThread(NULL, 0, reg_r3_writer, &c0, 0, NULL);
+        HANDLE t1 = CreateThread(NULL, 0, reg_r3_writer, &c1, 0, NULL);
+        CHECK(t0 != NULL && t1 != NULL, "r3 writer threads create failed");
+        for (int s = 0; s < 35; s++) {
+            if (t0 && SuspendThread(t0) != (DWORD)-1) {
+                Sleep(1);
+                ResumeThread(t0);
+            }
+            if (WaitForSingleObject(t0, 0) == WAIT_OBJECT_0 && WaitForSingleObject(t1, 0) == WAIT_OBJECT_0)
+                break;
+        }
+        DWORD w0 = t0 ? WaitForSingleObject(t0, 15000) : WAIT_FAILED;
+        DWORD w1 = t1 ? WaitForSingleObject(t1, 15000) : WAIT_FAILED;
+        DWORD ec0 = 99, ec1 = 99;
+        if (t0) { GetExitCodeThread(t0, &ec0); CloseHandle(t0); }
+        if (t1) { GetExitCodeThread(t1, &ec1); CloseHandle(t1); }
+        CHECK(w0 == WAIT_OBJECT_0 && ec0 == 0 && w1 == WAIT_OBJECT_0 && ec1 == 0,
+              "r3 SuspendThread during save_mounts deadlocked or failed w0=%lu ec0=%lu w1=%lu ec1=%lu", w0, ec0, w1, ec1);
+        RegCloseKey(hroot);
+    }
+}
+
+/* Review #4 & #5: esent.cpp concurrent JetCreateDatabase2W(!overwrite) + JetBackup/JetDetach/JetAttach barriers */
+typedef LONG (WINAPI *pfn_JetCreateDatabase2W)(JET_SESID_T, const WCHAR *, ULONG, JET_DBID_T *, ULONG);
+typedef LONG (WINAPI *pfn_JetAttachDatabaseW)(JET_SESID_T, const WCHAR *, ULONG);
+typedef LONG (WINAPI *pfn_JetDetachDatabaseW)(JET_SESID_T, const WCHAR *);
+typedef LONG (WINAPI *pfn_JetBackupInstanceW)(JET_INSTANCE_T, const WCHAR *, ULONG, void *);
+
+typedef struct {
+    JET_INSTANCE_T inst;
+    WCHAR dbpath[MAX_PATH];
+    JET_COLUMNID_T col_id;
+    int id;
+    volatile LONG dup_errors;
+    volatile LONG bad_creates;
+    pfn_JetBeginSessionW BeginSession;
+    pfn_JetEndSession EndSession;
+    pfn_JetCreateDatabase2W CreateDb2;
+    pfn_JetOpenDatabaseW OpenDb;
+    pfn_JetCloseDatabase CloseDb;
+    pfn_JetOpenTableW OpenTbl;
+    pfn_JetCloseTable CloseTbl;
+    pfn_JetBeginTransaction BeginTx;
+    pfn_JetCommitTransaction CommitTx;
+    pfn_JetPrepareUpdate PrepUpd;
+    pfn_JetSetColumn SetCol;
+    pfn_JetUpdate Update;
+} ese_r4_ctx_t;
+
+static DWORD WINAPI ese_r4_worker(void *p)
+{
+    ese_r4_ctx_t *c = (ese_r4_ctx_t *)p;
+    JET_SESID_T ses = 0;
+    if (c->BeginSession(c->inst, &ses, NULL, NULL) != 0) return 1;
+    if (c->id < 2) {
+        /* Writers inserting rows concurrently with !overwrite create attempts */
+        JET_DBID_T dbid = 0;
+        JET_TABLEID_T tbl = 0;
+        if (c->OpenDb(ses, c->dbpath, NULL, &dbid, 0) != 0) { c->EndSession(ses, 0); return 2; }
+        if (c->OpenTbl(ses, dbid, L"Items", NULL, 0, 0, &tbl) != 0) { c->CloseDb(ses, dbid, 0); c->EndSession(ses, 0); return 3; }
+        for (int i = 0; i < 15; i++) {
+            LONG v = (c->id + 1) * 1000 + i;
+            if (c->BeginTx(ses) != 0) return 4;
+            if (c->PrepUpd(ses, tbl, 0) != 0) return 5;
+            if (c->SetCol(ses, tbl, c->col_id, &v, sizeof v, 0, NULL) != 0) return 6;
+            if (c->Update(ses, tbl, NULL, 0, NULL) != 0) return 7;
+            if (c->CommitTx(ses, 0) != 0) return 8;
+        }
+        c->CloseTbl(ses, tbl);
+        c->CloseDb(ses, dbid, 0);
+    } else {
+        /* Contenders attempting JetCreateDatabase2W(..., grbit=0) (!overwrite) */
+        for (int i = 0; i < 15; i++) {
+            JET_DBID_T dbid = 0;
+            LONG err = c->CreateDb2(ses, c->dbpath, 0, &dbid, 0);
+            if (err == -1201 /* JET_errDatabaseDuplicate */) {
+                InterlockedIncrement(&c->dup_errors);
+            } else {
+                InterlockedIncrement(&c->bad_creates);
+                if (err == 0) c->CloseDb(ses, dbid, 0);
+            }
+        }
+    }
+    c->EndSession(ses, 0);
+    return 0;
+}
+
+static int ese_count_rows(pfn_JetOpenDatabaseW pOpenDb, pfn_JetCloseDatabase pCloseDb,
+                          pfn_JetOpenTableW pOpenTbl, pfn_JetCloseTable pCloseTbl,
+                          pfn_JetMove pMove, JET_SESID_T ses, const WCHAR *dbp)
+{
+    JET_DBID_T dbid = 0;
+    JET_TABLEID_T tbl = 0;
+    if (pOpenDb(ses, dbp, NULL, &dbid, 0) != 0) return -1;
+    if (pOpenTbl(ses, dbid, L"Items", NULL, 0, 0, &tbl) != 0) { pCloseDb(ses, dbid, 0); return -2; }
+    int count = 0;
+    if (pMove(ses, tbl, -2147483647 - 1 /* JET_MoveFirst */, 0) == 0) {
+        count = 1;
+        while (pMove(ses, tbl, 1 /* JET_MoveNext */, 0) == 0) count++;
+    }
+    pCloseTbl(ses, tbl);
+    pCloseDb(ses, dbid, 0);
+    return count;
+}
+
+static void test_review_esent_durability(void)
+{
+    HMODULE mod = LoadLibraryW(L"esent.dll");
+    CHECK(mod != NULL, "r4/r5 LoadLibrary(esent.dll) failed");
+    if (!mod) return;
+
+    pfn_JetCreateInstanceW pCreateInst = (pfn_JetCreateInstanceW)GetProcAddress(mod, "JetCreateInstanceW");
+    pfn_JetInit pInit = (pfn_JetInit)GetProcAddress(mod, "JetInit");
+    pfn_JetTerm pTerm = (pfn_JetTerm)GetProcAddress(mod, "JetTerm");
+    pfn_JetBeginSessionW pBeginSes = (pfn_JetBeginSessionW)GetProcAddress(mod, "JetBeginSessionW");
+    pfn_JetEndSession pEndSes = (pfn_JetEndSession)GetProcAddress(mod, "JetEndSession");
+    pfn_JetCreateDatabase2W pCreateDb2 = (pfn_JetCreateDatabase2W)GetProcAddress(mod, "JetCreateDatabase2W");
+    pfn_JetAttachDatabaseW pAttachDb = (pfn_JetAttachDatabaseW)GetProcAddress(mod, "JetAttachDatabaseW");
+    pfn_JetDetachDatabaseW pDetachDb = (pfn_JetDetachDatabaseW)GetProcAddress(mod, "JetDetachDatabaseW");
+    pfn_JetOpenDatabaseW pOpenDb = (pfn_JetOpenDatabaseW)GetProcAddress(mod, "JetOpenDatabaseW");
+    pfn_JetCloseDatabase pCloseDb = (pfn_JetCloseDatabase)GetProcAddress(mod, "JetCloseDatabase");
+    pfn_JetCreateTableW pCreateTbl = (pfn_JetCreateTableW)GetProcAddress(mod, "JetCreateTableW");
+    pfn_JetOpenTableW pOpenTbl = (pfn_JetOpenTableW)GetProcAddress(mod, "JetOpenTableW");
+    pfn_JetCloseTable pCloseTbl = (pfn_JetCloseTable)GetProcAddress(mod, "JetCloseTable");
+    pfn_JetAddColumnW pAddCol = (pfn_JetAddColumnW)GetProcAddress(mod, "JetAddColumnW");
+    pfn_JetBeginTransaction pBeginTx = (pfn_JetBeginTransaction)GetProcAddress(mod, "JetBeginTransaction");
+    pfn_JetCommitTransaction pCommitTx = (pfn_JetCommitTransaction)GetProcAddress(mod, "JetCommitTransaction");
+    pfn_JetPrepareUpdate pPrepUpd = (pfn_JetPrepareUpdate)GetProcAddress(mod, "JetPrepareUpdate");
+    pfn_JetSetColumn pSetCol = (pfn_JetSetColumn)GetProcAddress(mod, "JetSetColumn");
+    pfn_JetUpdate pUpdate = (pfn_JetUpdate)GetProcAddress(mod, "JetUpdate");
+    pfn_JetMove pMove = (pfn_JetMove)GetProcAddress(mod, "JetMove");
+    pfn_JetBackupInstanceW pBackup = (pfn_JetBackupInstanceW)GetProcAddress(mod, "JetBackupInstanceW");
+
+    JET_INSTANCE_T inst = 0;
+    CHECK(pCreateInst(&inst, L"Wave1403EseR4") == 0, "r4 JetCreateInstanceW failed");
+    CHECK(pInit(&inst) == 0, "r4 JetInit failed");
+    JET_SESID_T ses = 0;
+    CHECK(pBeginSes(inst, &ses, NULL, NULL) == 0, "r4 JetBeginSessionW failed");
+
+    WCHAR dbp[MAX_PATH], bdir[MAX_PATH], bdb[MAX_PATH];
+    wsprintfW(dbp, L"%s\\ese_r4.edb", g_tmp);
+    wsprintfW(bdir, L"%s\\ese_r5_bak", g_tmp);
+    CreateDirectoryW(bdir, NULL);
+    wsprintfW(bdb, L"%s\\ese_r4.edb", bdir);
+
+    JET_DBID_T dbid = 0;
+    CHECK(pCreateDb2(ses, dbp, 0, &dbid, 0x200 /* JET_bitDbOverwriteExisting */) == 0, "r4 JetCreateDatabase2W failed");
+    JET_TABLEID_T tbl = 0;
+    CHECK(pCreateTbl(ses, dbid, L"Items", 1, 100, &tbl) == 0, "r4 JetCreateTableW failed");
+    JET_COLUMNDEF_T cdef = { sizeof(JET_COLUMNDEF_T), 0, 4 /* JET_coltypLong */, 0, 0, 0, 0, 4, 0 };
+    JET_COLUMNID_T cid = 0;
+    CHECK(pAddCol(ses, tbl, L"Val", &cdef, NULL, 0, &cid) == 0, "r4 JetAddColumnW failed");
+    for (LONG v = 100; v < 110; v++) {
+        pBeginTx(ses); pPrepUpd(ses, tbl, 0); pSetCol(ses, tbl, cid, &v, sizeof v, 0, NULL); pUpdate(ses, tbl, NULL, 0, NULL); pCommitTx(ses, 0);
+    }
+    pCloseTbl(ses, tbl);
+    pCloseDb(ses, dbid, 0);
+
+    /* #4: Concurrent writers + !overwrite JetCreateDatabase2W contenders */
+    ese_r4_ctx_t ctxs[4];
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) {
+        memset(&ctxs[i], 0, sizeof ctxs[i]);
+        ctxs[i].inst = inst;
+        wcscpy(ctxs[i].dbpath, dbp);
+        ctxs[i].col_id = cid;
+        ctxs[i].id = i;
+        ctxs[i].BeginSession = pBeginSes; ctxs[i].EndSession = pEndSes;
+        ctxs[i].CreateDb2 = pCreateDb2; ctxs[i].OpenDb = pOpenDb; ctxs[i].CloseDb = pCloseDb;
+        ctxs[i].OpenTbl = pOpenTbl; ctxs[i].CloseTbl = pCloseTbl;
+        ctxs[i].BeginTx = pBeginTx; ctxs[i].CommitTx = pCommitTx;
+        ctxs[i].PrepUpd = pPrepUpd; ctxs[i].SetCol = pSetCol; ctxs[i].Update = pUpdate;
+        th[i] = CreateThread(NULL, 0, ese_r4_worker, &ctxs[i], 0, NULL);
+    }
+    for (int i = 0; i < 4; i++) {
+        DWORD w = WaitForSingleObject(th[i], 15000);
+        DWORD ec = 99;
+        GetExitCodeThread(th[i], &ec);
+        CHECK(w == WAIT_OBJECT_0 && ec == 0, "r4 worker %d w=%lu ec=%lu", i, w, ec);
+        CloseHandle(th[i]);
+    }
+    LONG total_dup = ctxs[2].dup_errors + ctxs[3].dup_errors;
+    LONG total_bad = ctxs[2].bad_creates + ctxs[3].bad_creates;
+    CHECK(total_dup == 30 && total_bad == 0, "r4 !overwrite expected 30 JET_errDatabaseDuplicate, got dup=%ld bad=%ld", total_dup, total_bad);
+    /* Also test !overwrite from a separate instance (no in-memory map hit -> exercises atomic excl create) */
+    {
+        JET_INSTANCE_T inst_x = 0;
+        JET_SESID_T ses_x = 0;
+        JET_DBID_T db_x = 0;
+        CHECK(pCreateInst(&inst_x, L"Wave1403EseR4Excl") == 0 && pInit(&inst_x) == 0 &&
+              pBeginSes(inst_x, &ses_x, NULL, NULL) == 0, "r4 excl instance setup failed");
+        LONG xerr = pCreateDb2(ses_x, dbp, 0, &db_x, 0);
+        CHECK(xerr == -1201 /* JET_errDatabaseDuplicate */,
+              "r4 cross-instance !overwrite expected JET_errDatabaseDuplicate (-1201), got %ld", xerr);
+        if (xerr == 0) pCloseDb(ses_x, db_x, 0);
+        pEndSes(ses_x, 0);
+        pTerm(inst_x);
+    }
+    int rows_after_r4 = ese_count_rows(pOpenDb, pCloseDb, pOpenTbl, pCloseTbl, pMove, ses, dbp);
+    CHECK(rows_after_r4 == 40, "r4 expected 40 intact rows (10+15+15), got %d", rows_after_r4);
+
+    /* #5: Durability barriers: JetBackupInstanceW + JetDetachDatabaseW -> JetAttachDatabaseW */
+    CHECK(pBackup(inst, bdir, 0, NULL) == 0, "r5 JetBackupInstanceW failed");
+    CHECK(GetFileAttributesW(bdb) != INVALID_FILE_ATTRIBUTES, "r5 backup db file missing");
+
+    /* Insert 10 more rows, immediately detach and reattach -> all 50 rows must survive on disk */
+    CHECK(pOpenDb(ses, dbp, NULL, &dbid, 0) == 0, "r5 reopen db failed");
+    CHECK(pOpenTbl(ses, dbid, L"Items", NULL, 0, 0, &tbl) == 0, "r5 reopen tbl failed");
+    for (LONG v = 5000; v < 5010; v++) {
+        pBeginTx(ses); pPrepUpd(ses, tbl, 0); pSetCol(ses, tbl, cid, &v, sizeof v, 0, NULL); pUpdate(ses, tbl, NULL, 0, NULL); pCommitTx(ses, 0);
+    }
+    pCloseTbl(ses, tbl);
+    pCloseDb(ses, dbid, 0);
+
+    CHECK(pDetachDb(ses, dbp) == 0, "r5 JetDetachDatabaseW failed");
+    CHECK(pAttachDb(ses, dbp, 0) == 0, "r5 JetAttachDatabaseW failed");
+    int rows_after_reattach = ese_count_rows(pOpenDb, pCloseDb, pOpenTbl, pCloseTbl, pMove, ses, dbp);
+    CHECK(rows_after_reattach == 50, "r5 expected 50 rows after detach+reattach, got %d", rows_after_reattach);
+
+    pEndSes(ses, 0);
+    CHECK(pTerm(inst) == 0, "r4/r5 JetTerm failed");
+
+    /* Open the backed-up DB in a fresh instance and verify all 40 backed-up rows are present */
+    JET_INSTANCE_T inst2 = 0;
+    CHECK(pCreateInst(&inst2, L"Wave1403EseR5Bak") == 0, "r5 bak inst create failed");
+    CHECK(pInit(&inst2) == 0, "r5 bak inst init failed");
+    JET_SESID_T ses2 = 0;
+    CHECK(pBeginSes(inst2, &ses2, NULL, NULL) == 0, "r5 bak ses failed");
+    CHECK(pAttachDb(ses2, bdb, 0) == 0, "r5 bak attach failed");
+    int bak_rows = ese_count_rows(pOpenDb, pCloseDb, pOpenTbl, pCloseTbl, pMove, ses2, bdb);
+    CHECK(bak_rows == 40, "r5 backup db expected 40 rows, got %d", bak_rows);
+    pEndSes(ses2, 0);
+    CHECK(pTerm(inst2) == 0, "r5 bak JetTerm failed");
+
+    FreeLibrary(mod);
+}
+
+/* Review #8: TEB.LastStatusValue updates in FlushViewOfFile, VirtualLock, MoveFileExW */
+static void test_review_last_nt_status_parity(void)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    pfn_RtlGetLastNtStatus pGetNt = ntdll ? (pfn_RtlGetLastNtStatus)GetProcAddress(ntdll, "RtlGetLastNtStatus") : NULL;
+    CHECK(pGetNt != NULL, "r8 RtlGetLastNtStatus missing");
+    if (!pGetNt) return;
+
+    WCHAR missing[MAX_PATH], dst[MAX_PATH];
+    wsprintfW(missing, L"%s\\no_such_r8_file.dat", g_tmp);
+    wsprintfW(dst, L"%s\\no_such_r8_dst.dat", g_tmp);
+
+    /* 1. FlushViewOfFile on unmapped address updates TEB.LastStatusValue away from sentinel */
+    CreateFileW(missing, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    LONG sentinel1 = pGetNt();
+    CHECK(sentinel1 == (LONG)0xC0000034L, "r8 sentinel1 expected STATUS_OBJECT_NAME_NOT_FOUND, got 0x%08lx", (unsigned long)sentinel1);
+    BOOL ok_flush = FlushViewOfFile((void *)(uintptr_t)0x10000, 4096);
+    DWORD e_flush = GetLastError();
+    LONG st_flush = pGetNt();
+    CHECK(!ok_flush && e_flush != 0 && st_flush != sentinel1,
+          "r8 FlushViewOfFile failed to update LastStatusValue: ok=%d err=%lu st=0x%08lx", ok_flush, e_flush, (unsigned long)st_flush);
+
+    /* 2. VirtualLock on unmapped address updates TEB.LastStatusValue away from sentinel */
+    CreateFileW(missing, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    LONG sentinel2 = pGetNt();
+    CHECK(sentinel2 == (LONG)0xC0000034L, "r8 sentinel2 expected STATUS_OBJECT_NAME_NOT_FOUND, got 0x%08lx", (unsigned long)sentinel2);
+    BOOL ok_vlock = VirtualLock((void *)(uintptr_t)0x10000, 4096);
+    DWORD e_vlock = GetLastError();
+    LONG st_vlock = pGetNt();
+    CHECK(!ok_vlock && e_vlock != 0 && st_vlock != sentinel2,
+          "r8 VirtualLock failed to update LastStatusValue: ok=%d err=%lu st=0x%08lx", ok_vlock, e_vlock, (unsigned long)st_vlock);
+
+    /* 3. MoveFileExW on nonexistent source updates TEB.LastStatusValue away from STATUS_INVALID_HANDLE */
+    CloseHandle((HANDLE)(uintptr_t)0xBAD0BEEFu);
+    LONG sentinel3 = pGetNt();
+    CHECK(sentinel3 == (LONG)0xC0000008L, "r8 sentinel3 expected STATUS_INVALID_HANDLE, got 0x%08lx", (unsigned long)sentinel3);
+    BOOL ok_mv = MoveFileExW(missing, dst, 0);
+    DWORD e_mv = GetLastError();
+    LONG st_mv = pGetNt();
+    CHECK(!ok_mv && e_mv == ERROR_FILE_NOT_FOUND && st_mv == (LONG)0xC0000034L,
+          "r8 MoveFileExW LastStatusValue mismatch: ok=%d err=%lu st=0x%08lx", ok_mv, e_mv, (unsigned long)st_mv);
+}
+
 int main(void)
 {
     init_tmp_dir();
@@ -946,6 +1356,10 @@ int main(void)
     test_esent_concurrent();
     test_actctx_concurrent();
     test_dbghelp_concurrent();
+    test_review_share_idle_evict();
+    test_review_registry_mounts_and_suspend();
+    test_review_esent_durability();
+    test_review_last_nt_status_parity();
     delete_tree_w(g_tmp);
 
     if (g_fail == 0) {

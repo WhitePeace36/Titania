@@ -859,7 +859,7 @@ static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
     struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
     void *base = (void *)p; SIZE_T size = n;
     NTSTATUS st = tt_nt_flush_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &size, &io);
-    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n)

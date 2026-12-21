@@ -1869,14 +1869,20 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         }
         xmlFreeDoc(d);
     }
-    /* Resolve eagerly while dependent manifest files still exist on disk (Windows parses at CreateActCtx time). */
+    /* Resolve eagerly while dependent manifest files still exist on disk (Windows parses at CreateActCtx time).
+     * Publish process_default_ctx under sxs_lock(wr) so readers holding sxs_lock(rd) never race with publication. */
+    bool proc_default_clash = false;
     {
         tt::ScopedWrLock wl(sxs_lock);
         ctx_sxs(c);
+        if (set_proc_default) {
+            actctx *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                proc_default_clash = true;
+        }
     }
     if (set_proc_default) {
-        actctx *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (proc_default_clash) {
             delete c->sxs; free(c->manifest); free(c->asm_dir); free(c->source); free(c);
             tt_set_last_error(ERROR_SXS_PROCESS_DEFAULT_ALREADY_SET);
             return INVALID_HANDLE_VALUE;

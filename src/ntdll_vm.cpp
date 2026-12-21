@@ -1873,16 +1873,14 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 /* ================================================================== kernel32 */
 
 bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
-namespace {
-DWORD status_error(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
-}
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     LARGE_INTEGER off; off.QuadPart = (LONGLONG)offset;
     /* a NULL process is the current one (Windows 10.0.26100), as for VirtualAlloc2 */
     NTSTATUS st = nt_map_view_of_section_ex_impl(h, process ? process : (HANDLE)(LONG_PTR)-1, &base, &off, &size, type, prot, params, count, false);
-    if (st < 0) { tt_set_last_error(status_error(st)); return NULL; }   /* STATUS_IMAGE_NOT_AT_BASE / _MACHINE_TYPE_MISMATCH: mapped */
+    if (st < 0) { tt_set_last_nt_error(st); return NULL; }   /* STATUS_IMAGE_NOT_AT_BASE / _MACHINE_TYPE_MISMATCH: mapped */
     return base;
 }
 static WINAPI void *tt_MapViewOfFile3FromApp(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
@@ -1939,7 +1937,7 @@ static WINAPI HANDLE tt_CreateFileMapping2(HANDLE file, void *sa, ULONG access, 
 static WINAPI void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     NTSTATUS st = nt_allocate_virtual_memory_ex_impl(process ? process : (HANDLE)(LONG_PTR)-1, &base, &size, type, prot, params, count, false);
-    if (st) { tt_set_last_error(status_error(st)); return NULL; }
+    if (st) { tt_set_last_nt_error(st); return NULL; }
     return base;
 }
 static WINAPI void *tt_VirtualAlloc2FromApp(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
@@ -1948,25 +1946,24 @@ static WINAPI void *tt_VirtualAlloc2FromApp(HANDLE process, void *base, SIZE_T s
     return tt_VirtualAlloc2(process, base, size, type, prot, params, count);
 }
 /* QueryWorkingSet (kernelbase) / K32QueryWorkingSet / psapi: NtQueryVirtualMemory(MemoryWorkingSetInformation) */
-extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI BOOL tt_K32QueryWorkingSet(HANDLE process, void *buf, DWORD size)
 {
     if (size < sizeof(ULONG_PTR)) { tt_set_last_nt_error((NTSTATUS)0xC0000004u /* STATUS_INFO_LENGTH_MISMATCH */); return FALSE; }
     API(nqvm, "ntdll", NtQueryVirtualMemory, NTSTATUS (WINAPI *NtQueryVirtualMemory_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *));
     NTSTATUS st = nqvm(process, NULL, 1 /* MemoryWorkingSetInformation */, buf, size, NULL);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualLock(void *addr, SIZE_T size)
 {
     NTSTATUS st = nt_lock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualUnlock(void *addr, SIZE_T size)
 {
     NTSTATUS st = nt_unlock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 

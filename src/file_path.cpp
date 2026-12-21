@@ -737,7 +737,11 @@ static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     free(ua); free(ub);
     if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir)
         return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
-    if (st) { tt_set_last_error(src_there ? name_error(b, nt_error(st)) : name_error(a, nt_error(st))); return FALSE; }
+    if (st) {
+        DWORD base_err = tt_set_last_nt_error(st);
+        tt_set_last_error(src_there ? name_error(b, base_err) : name_error(a, base_err));
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
