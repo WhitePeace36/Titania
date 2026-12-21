@@ -598,7 +598,7 @@ static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return FALSE;
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
-        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return FALSE;
+        if ((size_t)(lim - p) < sz) return FALSE;
         p += sz;
     }
     *ace = (p <= lim) ? (void *)p : nullptr;

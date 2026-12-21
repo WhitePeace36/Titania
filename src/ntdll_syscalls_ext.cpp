@@ -2694,10 +2694,14 @@ struct WOW64INFO_ {
     ULONG NativeSystemPageSize;
     ULONG CpuFlags;
     ULONG Wow64ExecuteFlags;
-    ULONG unknown[3];
-    ULONG NativeMachineType;
-    ULONG EmulatedMachineType;
+    ULONG unknown;
+    alignas(8) uint64_t SectionHandle;
+    alignas(8) uint64_t CrossProcessWorkList;
+    USHORT NativeMachineType;
+    USHORT EmulatedMachineType;
+    ULONG _pad;
 };
+static_assert(sizeof(WOW64INFO_) == 40, "WOW64INFO ABI");
 
 struct THREAD_DESC_INFO_ {
     ULONG Selector;
@@ -2797,6 +2801,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *
     if (peb32 && info) {
         WOW64INFO_ wi{};
         wi.NativeSystemPageSize = 4096;
+        wi.CpuFlags = 1 /* WOW64_CPUFLAGS_MSFT64 */;
         wi.NativeMachineType = 0x8664;
         wi.EmulatedMachineType = 0x014C;
         memcpy(info, &wi, sizeof wi);
@@ -2971,6 +2976,48 @@ static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, voi
     ULONG64 got = 0;
     st = read_mem64(h, addr, buf, n, &got);
     if (done) memcpy(done, &got, sizeof got);
+    return st;
+}
+static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, ULONG64 *written)
+{
+    if (addr <= 0x100000000ull && n <= 0x100000000ull - addr) {
+        typedef NTSTATUS (WINAPI *wvm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+        if (n == 0x100000000ull) return ST_ACCESS_VIOLATION;
+        SIZE_T d = 0;
+        NTSTATUS st = ((wvm_t)tt_builtin_lookup("ntdll", "NtWriteVirtualMemory"))(h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        *written = d;
+        return st;
+    }
+    pid_t pid;
+    if (NTSTATUS st = tt_vm_target_nt(h, 0x20 /* PROCESS_VM_WRITE */, &pid)) return st;
+    if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull) return ST_ACCESS_VIOLATION;
+    NTSTATUS st = 0;
+    if (!n) return ST_OK;
+    if (!probe_rd(buf, (size_t)n, &st)) return st;
+    if (!pid) return (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
+    char path[32];
+    snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT || errno == ESRCH ? (NTSTATUS)0xC000010Au : ST_ACCESS_DENIED;
+    ULONG64 total = 0;
+    while (total < n) {
+        ssize_t w;
+        do w = pwrite64(fd, (const char *)buf + (size_t)total, (size_t)(n - total), (off64_t)(addr + total));
+        while (w < 0 && errno == EINTR);
+        if (w <= 0) break;
+        total += (ULONG64)w;
+    }
+    close(fd);
+    *written = total;
+    return total == n ? ST_OK : (NTSTATUS)0x8000000D;
+}
+static WINAPI NTSTATUS tt_NtWow64WriteVirtualMemory64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, ULONG64 *done)
+{
+    NTSTATUS st = 0;
+    if (done && !probe_wr(done, sizeof *done, &st)) return st;
+    ULONG64 put = 0;
+    st = write_mem64(h, addr, buf, n, &put);
+    if (done) memcpy(done, &put, sizeof put);
     return st;
 }
 /* the native (64-bit) system: RtlGetNativeSystemInformation is this call in a 32-bit ntdll */
@@ -3183,5 +3230,6 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext_x64,
 TT_EXPORTS("ntdll", ntdll_syscalls_ext_wow64,
     TT_NTZW(Wow64QueryInformationProcess64),
     TT_NTZW(Wow64ReadVirtualMemory64),
+    TT_NTZW(Wow64WriteVirtualMemory64),
     TT_NTZW(Wow64GetNativeSystemInformation))
 #endif

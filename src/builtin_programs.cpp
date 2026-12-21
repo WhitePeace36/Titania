@@ -137,7 +137,7 @@ const uint32_t STUB_NT_OFF_OLD = 0x80;   /* e_lfanew of the stubs written before
 const size_t HDR = 0x400;   /* the headers' size in the file; .text (0x200) and .rsrc follow */
 const uint32_t STUB_TEXT_RVA = 0x1000;
 const uint32_t STUB_TEXT_RAW = 0x200;
-const char *const stub_dlls[] = { "mscoree", "taskschd" };
+const char *const stub_dlls[] = { "kernel32", "mscoree", "taskschd", "version" };
 /* DLLs that are nothing but resources: files as the stubs, loaded as any native DLL */
 const char *const resource_dlls[] = { "tzres" };
 bool is_dll_file(const char *file)

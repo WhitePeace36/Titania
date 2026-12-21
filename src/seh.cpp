@@ -747,9 +747,10 @@ static bool in_epilog(const uint8_t *pc, DWORD64 base, DWORD fe_beg, DWORD fe_en
         }
     }
     for (int guard = 0; guard < 64; guard++) {
-        uint8_t op = 0;
+        uint8_t op = 0, rex = 0;
         if (!tt_peek_u8(pc, &op)) return false;
         if ((op & 0xF0) == 0x40) {                                              /* REX */
+            rex = op & 0x0F;
             pc++;
             if (!tt_peek_u8(pc, &op)) return false;
         }
@@ -781,10 +782,10 @@ static bool in_epilog(const uint8_t *pc, DWORD64 base, DWORD fe_beg, DWORD fe_en
             }
             return true;                                                        /* a tail call ends the epilog */
         }
-        case 0xFF: {                                                            /* jmp [rip+disp32] or jmp r/m64 (REX.W optional in 64-bit mode) */
+        case 0xFF: {                                                            /* jmp [rip+disp32] (no REX or REX.W), or REX.W jmp r/m64 (Win11 26100 unwind.c) */
             uint8_t modrm = 0;
             if (!tt_peek_u8(pc + 1, &modrm)) return false;
-            return ((modrm >> 3) & 7) == 4;
+            return ((rex == 0 || rex == 8) && modrm == 0x25) || (rex == 8 && ((modrm >> 3) & 7) == 4);
         }
         default: return false;
         }
@@ -1454,9 +1455,8 @@ static ULONG remove_veh(veh *head, void *h)
     {
         tt::ScopedWrLock l(veh_lock);
         for (veh *v = head->flink; v != head; v = v->flink) if (v == h) {
-            if (!v->removed) {
-                v->removed = 1;
-                if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED) && __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED)) {
+                if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                     veh_unlink_locked(head, v);
                     to_free = v;
                 }
@@ -1719,10 +1719,10 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 }
 void tt_seh_thread_exit(void)
 {
-    while (veh_calls.n > 0) {
-        veh_call_frame vf = veh_calls.items[--veh_calls.n];
-        veh_drop_ref(vf.head, vf.v, vf.id);
-    }
+    /* Match Win11: ExitThread/TerminateThread from inside a VEH does not return to
+     * RtlCallVectoredExceptionHandlers, so the in-flight VEH reference stays held until
+     * RtlRemoveVectoredExceptionHandler decrements it (ntdll:exception test_single_step_address). */
+    veh_calls.n = 0;
     top_filter_frame = 0;
     top_filter_fn = nullptr;
     top_filter_depth = 0;

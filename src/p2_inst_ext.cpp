@@ -1443,6 +1443,11 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     u16str type_;
     u16str version_;
     u16str language_;
+    bool has_arch_ = false;
+    bool has_token_ = false;
+    bool has_type_ = false;
+    bool has_version_ = false;
+    bool has_language_ = false;
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1493,6 +1498,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
             language_.resize(cnt);
             memcpy(&language_[0], pv, cnt * 2);
             while (!language_.empty() && language_.back() == 0) language_.pop_back();
+            has_language_ = true;
             return S_OK;
         }
         return S_OK;
@@ -1543,14 +1549,41 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
 
     HRESULT WINAPI Finalize() override { return S_OK; }
 
+    static u16str encode_xml_value(const u16str &s)
+    {
+        u16str out;
+        out.reserve(s.size());
+        for (char16_t c : s) {
+            if ((c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') ||
+                (c >= u'0' && c <= u'9') || c == u'-' || c == u'.' || c == u'_') {
+                out.push_back(c);
+            } else if (c == u'<') {
+                out += u"&lt;";
+            } else if (c == u'>') {
+                out += u"&gt;";
+            } else if (c == u'&') {
+                out += u"&amp;";
+            } else if (c == u'"') {
+                out += u"&quot;";
+            } else if (c == u'\'') {
+                out += u"&apos;";
+            } else {
+                char buf[16];
+                snprintf(buf, sizeof buf, "&#x%x;", (unsigned)c);
+                for (const char *p = buf; *p; p++) out.push_back((char16_t)(unsigned char)*p);
+            }
+        }
+        return out;
+    }
+
     u16str build_display_name() const
     {
-        u16str out = name_;
-        if (!arch_.empty())     out += u",processorArchitecture=\"" + arch_ + u"\"";
-        if (!token_.empty())    out += u",publicKeyToken=\"" + token_ + u"\"";
-        if (!type_.empty())     out += u",type=\"" + type_ + u"\"";
-        if (!version_.empty())  out += u",version=\"" + version_ + u"\"";
-        if (!language_.empty()) out += u",language=\"" + language_ + u"\"";
+        u16str out = encode_xml_value(name_);
+        if (has_language_) out += u",language=\"" + encode_xml_value(language_) + u"\"";
+        if (has_arch_)     out += u",processorArchitecture=\"" + encode_xml_value(arch_) + u"\"";
+        if (has_token_)    out += u",publicKeyToken=\"" + encode_xml_value(token_) + u"\"";
+        if (has_type_)     out += u",type=\"" + encode_xml_value(type_) + u"\"";
+        if (has_version_)  out += u",version=\"" + encode_xml_value(version_) + u"\"";
         return out;
     }
 
@@ -1623,17 +1656,65 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         c->type_ = type_;
         c->version_ = version_;
         c->language_ = language_;
+        c->has_arch_ = has_arch_;
+        c->has_token_ = has_token_;
+        c->has_type_ = has_type_;
+        c->has_version_ = has_version_;
+        c->has_language_ = has_language_;
         *pp_out = c;
         return S_OK;
     }
 };
 
-static u16str sxs_trim(const u16str &s)
+static HRESULT sxs_decode_xml_value(const u16str &in, u16str &out)
 {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == u' ' || s[a] == u'\t')) a++;
-    while (b > a && (s[b - 1] == u' ' || s[b - 1] == u'\t')) b--;
-    return s.substr(a, b - a);
+    out.clear();
+    out.reserve(in.size());
+    size_t i = 0;
+    while (i < in.size()) {
+        if (in[i] != u'&') {
+            out.push_back(in[i++]);
+            continue;
+        }
+        size_t semi = in.find(u';', i + 1);
+        if (semi == u16str::npos) break;
+        u16str ent = in.substr(i + 1, semi - (i + 1));
+        i = semi + 1;
+        if (ent == u"amp") out.push_back(u'&');
+        else if (ent == u"lt") out.push_back(u'<');
+        else if (ent == u"gt") out.push_back(u'>');
+        else if (ent == u"quot") out.push_back(u'"');
+        else if (ent == u"apos") out.push_back(u'\'');
+        else if (!ent.empty() && ent[0] == u'#') {
+            uint32_t v = 0;
+            size_t j = 1;
+            bool hex = false;
+            if (j < ent.size() && (ent[j] == u'x' || ent[j] == u'X')) { hex = true; j++; }
+            if (j >= ent.size()) return E_INVALIDARG;
+            for (; j < ent.size(); j++) {
+                char16_t c = ent[j];
+                if (hex) {
+                    uint32_t d;
+                    if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
+                    else if (c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
+                    else if (c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
+                    else return E_INVALIDARG;
+                    v = (v << 4) | d;
+                } else {
+                    if (c < u'0' || c > u'9') return E_INVALIDARG;
+                    v = v * 10u + (uint32_t)(c - u'0');
+                }
+            }
+            char16_t ch = (char16_t)(v & 0xFFFFu);
+            if (ch == 0) return S_OK;
+            out.push_back(ch);
+        } else if (ent.size() <= 1) {
+            /* Windows sxs skips 0/1-char unknown entities like &;, &*;, &B;. */
+        } else {
+            return E_INVALIDARG;
+        }
+    }
+    return S_OK;
 }
 
 static HRESULT sxs_parse_display_name(SxsNameImpl &n, const u16str &disp)
@@ -1641,8 +1722,9 @@ static HRESULT sxs_parse_display_name(SxsNameImpl &n, const u16str &disp)
     if (disp.empty()) return E_INVALIDARG;
     size_t pos = 0;
     size_t comma = disp.find(u',');
-    n.name_ = sxs_trim(comma == u16str::npos ? disp : disp.substr(0, comma));
-    if (n.name_.empty()) return E_INVALIDARG;
+    u16str raw_name = (comma == u16str::npos ? disp : disp.substr(0, comma));
+    HRESULT hr = sxs_decode_xml_value(raw_name, n.name_);
+    if (failed_hr(hr) || n.name_.empty()) return failed_hr(hr) ? hr : E_INVALIDARG;
     if (comma == u16str::npos) return S_OK;
 
     pos = comma + 1;
@@ -1658,22 +1740,21 @@ static HRESULT sxs_parse_display_name(SxsNameImpl &n, const u16str &disp)
         pos = eq + 1;
         if (pos >= disp.size() || disp[pos] != u'"') return E_INVALIDARG;
         pos++;
+        size_t qend = disp.find(u'"', pos);
+        if (qend == u16str::npos) return E_INVALIDARG;
         u16str val;
-        while (pos < disp.size() && disp[pos] != u'"') {
-            if (disp[pos] == u'\\' && pos + 1 < disp.size()) pos++;
-            val.push_back(disp[pos++]);
-        }
-        if (pos >= disp.size() || disp[pos] != u'"') return E_INVALIDARG;
-        pos++;
+        hr = sxs_decode_xml_value(disp.substr(pos, qend - pos), val);
+        if (failed_hr(hr)) return hr;
+        pos = qend + 1;
         if (pos < disp.size()) {
             if (disp[pos] != u',') return E_INVALIDARG;
             pos++;
         }
-        if (key == u"processorArchitecture") n.arch_ = val;
-        else if (key == u"publicKeyToken")   n.token_ = val;
-        else if (key == u"type")             n.type_ = val;
-        else if (key == u"version")          n.version_ = val;
-        else if (key == u"language" || key == u"culture") n.language_ = val;
+        if (key == u"processorArchitecture") { n.arch_ = val; n.has_arch_ = true; }
+        else if (key == u"publicKeyToken")   { n.token_ = val; n.has_token_ = true; }
+        else if (key == u"type")             { n.type_ = val; n.has_type_ = true; }
+        else if (key == u"version")          { n.version_ = val; n.has_version_ = true; }
+        else if (key == u"language" || key == u"culture") { n.language_ = val; n.has_language_ = true; }
         else return E_SXS_INVALID_ATTR_NAME;
     }
     return S_OK;
@@ -1695,21 +1776,25 @@ static u16str sxs_sanitize_component(const u16str &s, size_t maxlen)
 
 static u16str sxs_build_manifest_key(const SxsNameImpl &n)
 {
-    u16str arch = n.arch_.empty() ? u16str(u"none") : n.arch_;
-    u16str tok  = n.token_.empty() ? u16str(u"none") : lower_u16(n.token_);
-    u16str lang = (n.language_.empty() || ieq_u16(n.language_, u"neutral") || n.language_ == u"*")
-                  ? u16str(u"none") : n.language_;
+    u16str arch_part = !n.has_arch_ ? u16str(u"none") : sxs_sanitize_component(n.arch_, 16);
+    u16str tok_part  = !n.has_token_ ? u16str(u"none") : n.token_;
+    u16str lang_part = !n.has_language_ ? u16str(u"none") : sxs_sanitize_component(n.language_, 8);
+
     /* Deterministic 64-bit FNV-1a hash of canonical identity for the trailing 16-hex hash */
-    std::string canon = u16_to_u8(lower_u16(arch + u"|" + n.name_ + u"|" + tok + u"|" + n.version_ + u"|" + lang));
+    std::string canon = u16_to_u8(lower_u16(arch_part + u"|" + n.name_ + u"|" + tok_part + u"|" + n.version_ + u"|" + lang_part + u"|" + n.type_));
     uint64_t h = 14695981039346656037ull;
     for (unsigned char c : canon) { h ^= c; h *= 1099511628211ull; }
     char hbuf[20];
     snprintf(hbuf, sizeof hbuf, "%016llx", (unsigned long long)h);
 
-    return sxs_sanitize_component(arch, 16) + u"_" +
-           sxs_sanitize_component(n.name_, 40) + u"_" +
-           tok + u"_" + n.version_ + u"_" +
-           sxs_sanitize_component(lang, 8) + u"_" + u8_to_u16(hbuf);
+    u16str res;
+    if (!n.has_arch_ || !n.arch_.empty()) res += arch_part + u"_";
+    res += sxs_sanitize_component(n.name_, 40) + u"_";
+    res += tok_part + u"_";
+    res += n.version_ + u"_";
+    if (!n.has_language_ || !n.language_.empty()) res += lang_part + u"_";
+    res += u8_to_u16(hbuf);
+    return res;
 }
 
 static u16str sxs_find_installed_manifest_dir(const SxsNameImpl &n)
@@ -1763,22 +1848,17 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **pp_obj, const
     (void)reserved;
     if (!pp_obj || !tt_mem_writable(pp_obj, sizeof(void *))) return E_INVALIDARG;
     *pp_obj = nullptr;
-    if (flags != 1 /* CANOF_PARSE_DISPLAY_NAME */ && flags != 2 /* CANOF_SET_DEFAULT_VALUES */)
+    /* sxs.dll only accepts CANOF_PARSE_DISPLAY_NAME (1); CANOF_SET_DEFAULT_VALUES is fusion-only. */
+    if (flags != 1 /* CANOF_PARSE_DISPLAY_NAME */)
         return E_INVALIDARG;
     u16str aw;
-    if (flags == 1) {
-        if (!probe_wstr(asm_name, aw) || aw.empty()) return E_INVALIDARG;
-    } else if (asm_name) {
-        if (!probe_wstr(asm_name, aw)) return E_INVALIDARG;
-    }
+    if (!probe_wstr(asm_name, aw) || aw.empty()) return E_INVALIDARG;
     auto *obj = new (std::nothrow) SxsNameImpl();
     if (!obj) return E_OUTOFMEMORY;
-    if (!aw.empty()) {
-        HRESULT hr = sxs_parse_display_name(*obj, aw);
-        if (failed_hr(hr)) {
-            obj->Release();
-            return hr;
-        }
+    HRESULT hr = sxs_parse_display_name(*obj, aw);
+    if (failed_hr(hr)) {
+        obj->Release();
+        return hr;
     }
     *pp_obj = obj;
     return S_OK;

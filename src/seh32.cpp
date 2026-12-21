@@ -160,9 +160,8 @@ static ULONG remove_veh(veh *head, void *h)
         tt::ScopedWrLock l(veh_lock);
         for (veh *v = head->flink; v != head; v = v->flink)
             if (v == h) {
-                if (!v->removed) {
-                    v->removed = 1;
-                    if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED) && __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (__atomic_load_n(&v->refs, __ATOMIC_RELAXED)) {
+                    if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                         veh_unlink_locked(head, v);
                         to_free = v;
                     }
@@ -464,10 +463,9 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 }
 void tt_seh_thread_exit(void)
 {
-    while (veh_calls.n > 0) {
-        veh_call_frame vf = veh_calls.items[--veh_calls.n];
-        veh_drop_ref(vf.head, vf.v, vf.id);
-    }
+    /* Match Win11: ExitThread/TerminateThread from inside a VEH leaves the in-flight
+     * VEH reference held until RtlRemoveVectoredExceptionHandler decrements it. */
+    veh_calls.n = 0;
     top_filter_frame = 0;
     top_filter_fn = nullptr;
     top_filter_depth = 0;
@@ -1597,7 +1595,9 @@ static bool de_is_overflow32(const CONTEXT *c)
     return val != 0;
 }
 
-static void fault_handler(int sig, siginfo_t *si, void *ucv)
+static uint16_t host_gs32 = 0, host_ds32 = 0, host_es32 = 0;
+
+static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
@@ -1939,8 +1939,25 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
     tt_xstate_fault(&ff->ctx, ff->xs, tt_uc_ymmh(uc, false));   /* with AVX: CONTEXT_XSTATE, the YMM upper halves */
     g[REG_EFL] &= ~(greg_t)0x40500;
+    if (host_gs32 && (g[REG_GS] & 0xFFFF) != host_gs32) g[REG_GS] = host_gs32;
+    if (host_ds32 && (g[REG_DS] & 0xFFFF) != host_ds32) g[REG_DS] = host_ds32;
+    if (host_es32 && (g[REG_ES] & 0xFFFF) != host_es32) g[REG_ES] = host_es32;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;
     g[REG_EIP] = (greg_t)(uintptr_t)kued;
+}
+
+static __attribute__((no_stack_protector)) void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
+{
+    uint16_t cur_gs = 0, cur_ds = 0, cur_es = 0;
+    __asm__ volatile("movw %%gs, %0; movw %%ds, %1; movw %%es, %2"
+                     : "=rm"(cur_gs), "=rm"(cur_ds), "=rm"(cur_es));
+    if (__builtin_expect(host_gs32 && cur_gs != host_gs32, 0))
+        __asm__ volatile("movw %0, %%gs" : : "rm"(host_gs32) : "memory");
+    if (__builtin_expect(host_ds32 && cur_ds != host_ds32, 0))
+        __asm__ volatile("movw %0, %%ds" : : "rm"(host_ds32) : "memory");
+    if (__builtin_expect(host_es32 && cur_es != host_es32, 0))
+        __asm__ volatile("movw %0, %%es" : : "rm"(host_es32) : "memory");
+    fault_handler(sig, si, ucv);
 }
 
 void tt_dump_thread_stacks(void) { }
@@ -1959,9 +1976,11 @@ void tt_seh_init(void)
     }
     (void)tt_xstate_flags();   /* known before any fault (signal handlers read it) */
     (void)tt_process::tt_log_fd();
+    __asm__ volatile("movw %%gs, %0; movw %%ds, %1; movw %%es, %2"
+                     : "=rm"(host_gs32), "=rm"(host_ds32), "=rm"(host_es32));
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_sigaction = fault_handler;
+    sa.sa_sigaction = fault_handler_entry;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaddset(&sa.sa_mask, SIG_SUSPEND);

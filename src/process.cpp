@@ -334,6 +334,9 @@ static ULONG_PTR peb_affinity_mask(int n)
     if (n >= bits) return ~(ULONG_PTR)0;
     return ((ULONG_PTR)1 << n) - 1;
 }
+#if !TT_64
+uint8_t *tt_peb64_shadow = nullptr;
+#endif
 static void peb_init(void)
 {
     tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -390,6 +393,33 @@ static void peb_init(void)
     tt_loader_publish_lock();
     tt_apiset_map_init();
     tt_nls_codepage_sync();
+#if !TT_64
+    /* WoW64 PEB64 shadow + embedded WOW64INFO at PEB32+0x480 (Win11 26100 layout). */
+    tt_peb64_shadow = (uint8_t *)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tt_peb64_shadow && tt_peb64_shadow != MAP_FAILED) {
+        *(ULONG *)(tt_peb64_shadow + 0x118) = TT_WIN_MAJOR;
+        *(ULONG *)(tt_peb64_shadow + 0x11C) = TT_WIN_MINOR;
+        *(USHORT *)(tt_peb64_shadow + 0x120) = TT_WIN_BUILD;
+        *(ULONG *)(tt_peb64_shadow + 0x124) = 2;
+        *(uint64_t *)(tt_peb64_shadow + 0x0A0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_AnsiCodePageData);
+        *(uint64_t *)(tt_peb64_shadow + 0x0A8) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_OemCodePageData);
+        *(uint64_t *)(tt_peb64_shadow + 0x0B0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_UnicodeCaseTableData);
+    } else {
+        tt_peb64_shadow = nullptr;
+    }
+    struct {
+        ULONG NativeSystemPageSize, CpuFlags, Wow64ExecuteFlags, unknown;
+        alignas(8) uint64_t SectionHandle, CrossProcessWorkList;
+        USHORT NativeMachineType, EmulatedMachineType;
+        ULONG _pad;
+    } wi{};
+    static_assert(sizeof wi == 40, "WOW64INFO in PEB32");
+    wi.NativeSystemPageSize = 4096;
+    wi.CpuFlags = 1 /* WOW64_CPUFLAGS_MSFT64 */;
+    wi.NativeMachineType = 0x8664;
+    wi.EmulatedMachineType = 0x014C;
+    memcpy(tt_peb + 0x480, &wi, sizeof wi);
+#endif
     *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();
     HANDLE proc_heap = tt_get_process_heap();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = proc_heap;
@@ -805,7 +835,12 @@ void tt_thread_enum_tids(std::vector<DWORD> &out)
 #define SYSSTACK_TOTAL 0
 #endif
 #define ALTSTACK_SIZE 0x10000
-#define THREAD_BLOCK (SYSSTACK_TOTAL + ALTSTACK_SIZE + TEB_SIZE)
+#if !TT_64
+#define WOW_TEB64_SIZE 0x2000
+#else
+#define WOW_TEB64_SIZE 0
+#endif
+#define THREAD_BLOCK (SYSSTACK_TOTAL + ALTSTACK_SIZE + WOW_TEB64_SIZE + TEB_SIZE)
 pthread_mutex_t tt_process::suspend_lock = PTHREAD_MUTEX_INITIALIZER;   /* SuspendThread/ResumeThread/TerminateThread */
 /* dead_lock: the threads that ended but whose host thread may still run, and a few mappings kept for the
  * next threads (a program that starts and ends threads all the time pays no mmap/munmap and page faults) */
@@ -824,7 +859,7 @@ static uint8_t *thread_block_alloc(void)
     dead_lock_enter();
     if (block_pool_n) blk = block_pool[--block_pool_n];
     dead_lock_leave();
-    if (blk) { memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, TEB_SIZE); return blk; }
+    if (blk) { memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, WOW_TEB64_SIZE + TEB_SIZE); return blk; }
     blk = (uint8_t *)tt_vm_mmap_user(THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (blk == MAP_FAILED) return NULL;
 #ifdef __x86_64__
@@ -854,7 +889,7 @@ static tt_thread *thread_alloc(void)
         syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); tt_heap_free(exp); return NULL;
     }
     t->serial = serial;
-    t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE;
+    t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE + WOW_TEB64_SIZE;
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
     *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
@@ -867,6 +902,20 @@ static tt_thread *thread_alloc(void)
     *(uint16_t *)(t->teb + (TT_64 ? 0x125A : 0xBFA)) = 522;
     *(void **)(t->teb + (TT_64 ? 0x1260 : 0xBFC)) = t->teb + (TT_64 ? 0x1268 : 0xC00);
     *(tt_thread **)(t->teb + 0x1FF8) = t;
+#if !TT_64
+    /* WoW64 TEB64 companion immediately below TEB32 (teb64 + 0x2000 == teb32). */
+    uint8_t *teb64 = t->teb - WOW_TEB64_SIZE;
+    *(uint32_t *)(t->teb + 0xF70 /* TEB32.GdiBatchCount */) = (uint32_t)(uintptr_t)teb64;
+    *(int32_t *)(t->teb + 0xFDC /* TEB32.WowTebOffset */) = -(int32_t)WOW_TEB64_SIZE;
+    *(uint64_t *)(teb64 + 0x00 /* TEB64.Tib.ExceptionList */) = (uint64_t)(uintptr_t)t->teb;
+    *(uint64_t *)(teb64 + 0x30 /* TEB64.Tib.Self */) = (uint64_t)(uintptr_t)teb64;
+    *(uint64_t *)(teb64 + 0x60 /* TEB64.Peb */) = (uint64_t)(uintptr_t)tt_peb64_shadow;
+    *(uint16_t *)(teb64 + 0x1258) = 0;
+    *(uint16_t *)(teb64 + 0x125A) = 522;
+    *(uint64_t *)(teb64 + 0x1260 /* TEB64.StaticUnicodeString.Buffer */) = (uint64_t)(uintptr_t)(teb64 + 0x1268);
+    *(uint32_t *)(teb64 + 0x1740 /* TEB64.GdiBatchCount */) = 0;
+    *(int32_t *)(teb64 + 0x180C /* TEB64.WowTebOffset */) = (int32_t)WOW_TEB64_SIZE;
+#endif
     t->exit_code = STILL_ACTIVE;
     t->refs = 1;   /* the host thread's */
     t->create_time = tt_now_ft100();
@@ -879,7 +928,7 @@ static void thread_free_memory(tt_thread *t)
 {
     extern void tt_actctx_thread_cancel(uint64_t serial);
     tt_actctx_thread_cancel(t->serial);
-    uint8_t *blk = t->teb - ALTSTACK_SIZE - SYSSTACK_TOTAL;
+    uint8_t *blk = t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE - SYSSTACK_TOTAL;
     tt_heap_free(*(void **)(t->teb + TEB_TlsExpansionSlots));
     *(void **)(t->teb + TEB_TlsExpansionSlots) = NULL;
     tt_heap_free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
@@ -949,7 +998,7 @@ static void thread_bind(tt_thread *t)
      * holding suspend_lock (and ExitProcess with it). tt_current() is valid once GS is set. */
     bound_thread = t;
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
-    stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
+    stack_t ss = {}; ss.ss_sp = t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
@@ -980,6 +1029,11 @@ static void thread_bind(tt_thread *t)
     memcpy(t->teb + (TT_64 ? 0x7D8 : 0x6B4) /* RealClientId: the same ids (Windows) */, t->teb + TEB_ClientId, 2 * sizeof(ULONG_PTR));
     *(DWORD *)(t->teb + (TT_64 ? 0x7F0 : 0x6C0)) = cur_pid;   /* GdiClientPID */
     *(DWORD *)(t->teb + (TT_64 ? 0x7F4 : 0x6C4)) = cur_tid;   /* GdiClientTID */
+#if !TT_64
+    uint8_t *teb64 = t->teb - WOW_TEB64_SIZE;
+    *(uint64_t *)(teb64 + 0x40 /* TEB64.ClientId.UniqueProcess */) = (uint64_t)cur_pid;
+    *(uint64_t *)(teb64 + 0x48 /* TEB64.ClientId.UniqueThread */) = (uint64_t)cur_tid;
+#endif
 #ifdef __x86_64__
     if (t->win_stack) {
         void *lo = t->win_stack;

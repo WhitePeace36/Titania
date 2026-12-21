@@ -367,7 +367,7 @@ static unload_trace_mem *unload_trace_mem_get(void)
     unload_trace_mem *cand = (unload_trace_mem *)m;
     cand->element_size = sizeof(unload_event_);
     cand->element_count = UNLOAD_EVENTS;
-    cand->events_ptr = NULL;
+    cand->events_ptr = &cand->events[0];
     unload_trace_mem *exp = NULL;
     if (__atomic_compare_exchange_n(&g_unload_trace, &exp, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return cand;

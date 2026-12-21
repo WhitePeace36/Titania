@@ -179,6 +179,7 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     ULONG maj = (ULONG)pgmajfault;
     tt_wr32_le(b + 32 + 12 * 4, maj);                                              /* PagesRead */
     tt_wr32_le(b + 32 + 13 * 4, maj);                                              /* PageReadIos */
+    tt_wr32_le(b + 32 + 20 * 4, (ULONG)(mem.paged_kb / 4));                        /* PagedPoolUsage (pages) */
     tt_wr32_le(b + 32 + 21 * 4, (ULONG)(mem.nonpaged_kb / 4));                     /* NonPagedPoolUsage (pages) */
     tt_wr32_le(b + 32 + 66 * 4, (ULONG)ctxt);                                      /* ContextSwitches (offset 296) */
     return ST_SUCCESS;

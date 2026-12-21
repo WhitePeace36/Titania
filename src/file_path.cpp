@@ -1129,24 +1129,39 @@ static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
  * 64-bit process is not a WOW64 process: as on Windows (ntdll's STATUS_NOT_IMPLEMENTED), the three
  * calls fail with ERROR_INVALID_FUNCTION and leave the old value alone; programs take that as "not
  * WOW64". */
+static inline void fp_sync_wow64_fsredir_tls64(DWORD val)
+{
+#if !TT_64
+    uint8_t *teb32 = tt_teb();
+    if (teb32) {
+        uint32_t teb64_u = *(uint32_t *)(teb32 + 0xF70 /* TEB32.GdiBatchCount */);
+        if (teb64_u) *(uint64_t *)((uintptr_t)teb64_u + 0x1480 + 8 * 8) = (uint64_t)val;
+    }
+#else
+    (void)val;
+#endif
+}
 static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
 {
     if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     NTSTATUS st;
     if (!old || !tt_probe_write_val(old, (void *)(uintptr_t)tt_wow64_fsredir_off, &st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt_wow64_fsredir_off = true;
+    fp_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return TRUE;
 }
 static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old)
 {
     if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     tt_wow64_fsredir_off = (DWORD)(uintptr_t)old;
+    fp_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return TRUE;
 }
 static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
 {
     if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     tt_wow64_fsredir_off = !on;
+    fp_sync_wow64_fsredir_tls64(tt_wow64_fsredir_off);
     return TRUE;
 }
 

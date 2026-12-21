@@ -1485,13 +1485,76 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
     K32(pRPM, rpm_t, "ReadProcessMemory");
     if (!pRPM) { *err_out = ERROR_ACCESS_DENIED; return false; }
     extern int tt_process_is_32bit(HANDLE h);
-    if (tt_process_is_32bit(hp) != (TT_64 ? 0 : 1)) { *err_out = 299 /* ERROR_PARTIAL_COPY */; return false; }
-    struct PBI_ { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
-    if (tt_nt_query_info_process_internal(hp, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) { *err_out = ERROR_PARTIAL_COPY; return false; }
+    int is32 = tt_process_is_32bit(hp);
+    if (!TT_64 && is32 == 0) { *err_out = 299 /* ERROR_PARTIAL_COPY */; return false; }
     auto rread = [&](uintptr_t addr, void *buf, size_t len) -> bool {
         SIZE_T got = 0;
         return addr && pRPM(hp, (const void *)addr, buf, len, &got) && got == len;
     };
+    if (TT_64 && is32 > 0) {
+        ULONG_PTR peb32 = 0;
+        if (tt_nt_query_info_process_internal(hp, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr) || !peb32) {
+            *err_out = ERROR_PARTIAL_COPY;
+            return false;
+        }
+        uint32_t ldr32 = 0;
+        if (!rread((uintptr_t)peb32 + 0x0Cu /* PEB32.Ldr */, &ldr32, sizeof ldr32) || !ldr32) {
+            *err_out = ERROR_PARTIAL_COPY;
+            return false;
+        }
+        struct LE32 { uint32_t Flink, Blink; };
+        struct US32 { USHORT Length, MaximumLength; uint32_t Buffer; };
+        struct LDR32 {
+            LE32 InLoad, InMem, InInit;
+            uint32_t DllBase, EntryPoint, SizeOfImage;
+            US32 FullDllName, BaseDllName;
+        };
+        static_assert(offsetof(LDR32, DllBase) == 0x18 && offsetof(LDR32, FullDllName) == 0x24 && offsetof(LDR32, BaseDllName) == 0x2C, "LDR32");
+        uintptr_t head = (uintptr_t)ldr32 + 0x0Cu /* PEB_LDR_DATA32.InLoadOrderModuleList */;
+        LE32 le = {};
+        if (!rread(head, &le, sizeof le)) { *err_out = ERROR_PARTIAL_COPY; return false; }
+        size_t steps = 0;
+        for (uintptr_t cur = (uintptr_t)le.Flink; cur && cur != head && out.size() < 4096 && steps++ < 4096;) {
+            LDR32 ent = {};
+            if (!rread(cur, &ent, sizeof ent)) break;
+            uintptr_t next = (uintptr_t)ent.InLoad.Flink;
+            if (next == cur) break;
+            cur = next;
+            if (!ent.DllBase) continue;
+            remote_mod rm = {};
+            MODULEENTRY32W_ &m = rm.me;
+            m.dwSize = sizeof m;
+            m.th32ModuleID = 1;
+            m.th32ProcessID = pid;
+            m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
+            m.modBaseAddr = (BYTE *)(uintptr_t)ent.DllBase;
+            m.modBaseSize = ent.SizeOfImage;
+            m.hModule = (HMODULE)(uintptr_t)ent.DllBase;
+            rm.entry_point = (void *)(uintptr_t)ent.EntryPoint;
+            if (ent.FullDllName.Length && ent.FullDllName.Buffer) {
+                size_t cnt = std::min<size_t>(ent.FullDllName.Length / 2, 259);
+                WCHAR tmp[260] = {};
+                if (rread((uintptr_t)ent.FullDllName.Buffer, tmp, cnt * 2)) {
+                    tmp[cnt] = 0;
+                    copy_wstr(m.szExePath, tmp, 260);
+                }
+            }
+            if (ent.BaseDllName.Length && ent.BaseDllName.Buffer) {
+                size_t cnt = std::min<size_t>(ent.BaseDllName.Length / 2, 255);
+                WCHAR tmp[256] = {};
+                if (rread((uintptr_t)ent.BaseDllName.Buffer, tmp, cnt * 2)) {
+                    tmp[cnt] = 0;
+                    copy_wstr(m.szModule, tmp, 256);
+                    if (!m.szExePath[0]) copy_wstr(m.szExePath, tmp, 260);
+                }
+            }
+            if (!m.szModule[0] && m.szExePath[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
+            out.push_back(rm);
+        }
+        return true;
+    }
+    struct PBI_ { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
+    if (tt_nt_query_info_process_internal(hp, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) { *err_out = ERROR_PARTIAL_COPY; return false; }
     ULONG_PTR ldr = 0;
     if (!rread((uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) { *err_out = ERROR_PARTIAL_COPY; return false; }
     uintptr_t head = (uintptr_t)ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
@@ -2096,8 +2159,10 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
     DWORD rpid = 0;
     if (psapi_is_remote(p, &rpid)) {
         extern int tt_process_is_32bit(HANDLE h);
-        if (tt_process_is_32bit(p) != (TT_64 ? 0 : 1)) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
-        if (!skip_64_only_32) {
+        int is32 = tt_process_is_32bit(p);
+        if (!TT_64 && is32 == 0) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
+        bool skip_list = (TT_64 && is32 == 0 && (filter & 3u) == 1u); /* LIST_MODULES_32BIT on a 64-bit process: 0 modules */
+        if (!skip_list) {
             std::vector<remote_mod> rmods;
             DWORD err = ERROR_ACCESS_DENIED;
             if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, FALSE);
@@ -2155,13 +2220,13 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
 {
     /* the processes toolhelp and NtQuerySystemInformation report (bug, topic 581: only this process was listed).
      * Windows fills what fits and says how much it filled: a caller grows the array while *needed == cb */
-    if (!pids || !needed || !tt_mem_writable(needed, sizeof *needed)) {
+    if (!needed || !tt_mem_writable(needed, sizeof *needed)) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
     std::vector<DWORD> ids = tt_visible_pids();
     DWORD n = std::min<DWORD>(cb / sizeof(DWORD), (DWORD)ids.size()), filled = n * (DWORD)sizeof(DWORD);
-    if (filled && !tt_mem_writable(pids, filled)) {
+    if (filled && (!pids || !tt_mem_writable(pids, filled))) {
         tt_set_last_nt_error((NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
@@ -2288,12 +2353,28 @@ static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p)
     BOOL (WINAPI *set)(HANDLE, SIZE_T, SIZE_T, DWORD) = (BOOL (WINAPI *)(HANDLE, SIZE_T, SIZE_T, DWORD))tt_cached_builtin(&slot, "kernel32", "SetProcessWorkingSetSizeEx");
     return set(p, (SIZE_T)-1, (SIZE_T)-1, 0);
 }
-/* NtSetInformationProcess(ProcessWorkingSetWatch) on Windows: a process handle with PROCESS_SET_INFORMATION.
- * Nothing is recorded: Titania has no GetWsChanges to read the page faults back. */
+bool tt_ws_watch_enabled = false;
+static pthread_mutex_t g_ws_watch_lk = PTHREAD_MUTEX_INITIALIZER;
+struct WsWatchEntry_ { void *pc, *va; ULONG_PTR tid; };
+static WsWatchEntry_ g_ws_watch_ring[4096];
+static size_t g_ws_watch_count = 0;
+
+void tt_ws_watch_record(void *pc, void *va)
+{
+    ULONG_PTR tid = tt_thread_has_teb() ? (ULONG_PTR)tt_thread_id(tt_current()) : 0;
+    tt::ScopedLock l(g_ws_watch_lk);
+    if (g_ws_watch_count < 4096) {
+        g_ws_watch_ring[g_ws_watch_count++] = WsWatchEntry_{ pc, va, tid };
+    }
+}
+
 static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
 {
     if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
     if (!tt_process_access_ok(p, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (p == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(tt::handle(p, TT_OBJ_PROCESS).get())) {
+        __atomic_store_n(&tt_ws_watch_enabled, true, __ATOMIC_RELEASE);
+    }
     return TRUE;
 }
 struct ENUM_PAGE_FILE_INFORMATION_ { DWORD cb, Reserved; SIZE_T TotalSize, TotalInUse, PeakUsage; };
@@ -2445,7 +2526,27 @@ static WINAPI BOOL tt_K32GetWsChanges(HANDLE p, PSAPI_WS_WATCH_INFORMATION_ *inf
     if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
     if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!info || cb < sizeof *info) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
+    if (!tt_mem_writable(info, cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    std::vector<WsWatchEntry_> drained;
+    {
+        tt::ScopedLock l(g_ws_watch_lk);
+        if (g_ws_watch_count) {
+            size_t cap = cb / sizeof *info;
+            size_t take = std::min<size_t>(g_ws_watch_count, cap > 1 ? cap - 1 : 0);
+            if (!take) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+            drained.assign(g_ws_watch_ring, g_ws_watch_ring + take);
+            memmove(g_ws_watch_ring, g_ws_watch_ring + take, (g_ws_watch_count - take) * sizeof(WsWatchEntry_));
+            g_ws_watch_count -= take;
+        }
+    }
+    if (drained.empty()) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
+    for (size_t i = 0; i < drained.size(); i++) {
+        info[i].FaultingPc = drained[i].pc;
+        info[i].FaultingVa = drained[i].va;
+    }
+    info[drained.size()].FaultingPc = nullptr;
+    info[drained.size()].FaultingVa = nullptr;
+    return TRUE;
 }
 static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_ *info, DWORD *cb)
 {
@@ -4089,7 +4190,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
     }
     if (st) { tt_set_last_nt_error(st); return 0; }
     DWORD len = (DWORD)(us->Length / sizeof(WCHAR));
-    if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
+    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (len >= size) {
         memcpy(buf, us->Buffer, (size - 1) * sizeof(WCHAR)); buf[size - 1] = 0;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -4104,7 +4205,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DW
     if (!size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     WCHAR w[2048]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 2048);
     if (!n) return 0;
-    if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
+    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u);
     if (l >= size) {
         memcpy(buf, u, size - 1); buf[size - 1] = 0;
@@ -4143,10 +4244,14 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
          * A page that is not resident: all zero. */
         struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
         bool resident = mincore(page, 4096, &vec) == 0 && (vec & 1);
-        if (resident && vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */ && !(mbi.prot & 0x101) /* no access, guard */) {
+        if (vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */) {
             extern bool tt_vm_page_is_private(const void *va);
             bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);
-            e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+            if (resident && !(mbi.prot & 0x101) /* no access, guard */) {
+                e[i].attrs = 1u | ((ULONG_PTR)(mbi.prot & 0x7FFu) << 4) | (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+            } else {
+                e[i].attrs = shared ? ((ULONG_PTR)1u << 15) : 0;
+            }
         } else e[i].attrs = 0;
     }
     tt_set_last_error(keep_err);

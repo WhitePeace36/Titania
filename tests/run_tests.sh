@@ -3101,6 +3101,7 @@ run "wave_1413_conf_net_ws2 (Wave 1413: Win11 26100 ws2_32/winhttp/http/wininet 
 run "wave_1410_h4_sibs_d2d_dshow_flush (Wave 1410: Hunt-4 sibling batches 1+2: crypt32 file_save gens, d2d1 FUnlock/atlas/cycle guard, esent compact durability, atomic key/msi saves, dshow back-pointer pins, XInput guard, LastStatusValue, LRU)" "WAVE_1410_H4_SIBS_D2D_DSHOW_FLUSH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1410_h4_sibs_d2d_dshow_flush.exe
 run "wave_1412_preexist_fixes (Wave 1412: ProcessExecuteFlags 0x9, OleCreateLinkFromData, child WM_MOUSEACTIVATE, GR_USEROBJECTS_PEAK, direct PropVariantClear/Copy, SafeArray 2D)" "WAVE_1412_PREEXIST_FIXES OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1412_preexist_fixes.exe
 run "wave_1415_conf_user32 (Wave 1415: Win11 26100 user32/win32u/comctl32 conformance burn-down)" "WAVE_1415_CONF_USER32 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1415_conf_user32.exe
+run "wave_1414_conf_nt_psapi (Wave 1414: Win11 26100 Wine conformance burn-down — ntdll, psapi, sxs, dbghelp)" "WAVE_1414_CONF_NT_PSAPI OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania wave_1414_conf_nt_psapi.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

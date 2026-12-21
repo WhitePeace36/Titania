@@ -286,6 +286,100 @@ void add_module(sym_process *p, tt_module *m)
     mi.name = base_name(m->name);
     insert_mod_sorted(p, std::move(mi));
 }
+struct remote_mod_dbg {
+    std::string path;
+    std::basic_string<WCHAR> wpath;
+    DWORD64 base = 0;
+    DWORD size = 0;
+    DWORD timestamp = 0;
+    DWORD checksum = 0;
+    WORD machine = 0;
+};
+bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out, DWORD *err_out)
+{
+    out.clear();
+    if (!process) { if (err_out) *err_out = 0xC0000008u /* STATUS_INVALID_HANDLE */; return false; }
+    auto gpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId");
+    if (!gpid || !gpid(process)) { if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */; return false; }
+    typedef BOOL (WINAPI *epm_t)(HANDLE, HMODULE *, DWORD, DWORD *, DWORD);
+    typedef DWORD (WINAPI *gmfn_t)(HANDLE, HMODULE, WCHAR *, DWORD);
+    struct MINF_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
+    typedef BOOL (WINAPI *gmi_t)(HANDLE, HMODULE, MINF_ *, DWORD);
+    typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+    auto epm = api<epm_t>("kernel32", "K32EnumProcessModulesEx");
+    auto gmfn = api<gmfn_t>("kernel32", "K32GetModuleFileNameExW");
+    auto gmi = api<gmi_t>("kernel32", "K32GetModuleInformation");
+    auto rpm = api<rpm_t>("kernel32", "ReadProcessMemory");
+    if (!epm || !gmfn || !gmi) { if (err_out) *err_out = 0xC000000Bu; return false; }
+    DWORD needed = 0;
+    std::vector<HMODULE> mods(256);
+    if (!epm(process, mods.data(), (DWORD)(mods.size() * sizeof(HMODULE)), &needed, 3 /* LIST_MODULES_ALL */)) {
+        if (err_out) *err_out = tt_get_last_error();
+        return false;
+    }
+    if (needed > mods.size() * sizeof(HMODULE)) {
+        mods.resize(std::min<size_t>(needed / sizeof(HMODULE), 4096));
+        if (!epm(process, mods.data(), (DWORD)(mods.size() * sizeof(HMODULE)), &needed, 3)) {
+            if (err_out) *err_out = tt_get_last_error();
+            return false;
+        }
+    }
+    size_t count = std::min<size_t>(needed / sizeof(HMODULE), mods.size());
+    out.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        HMODULE hm = mods[i];
+        if (!hm) continue;
+        remote_mod_dbg r;
+        r.base = (DWORD64)(uintptr_t)hm;
+        WCHAR wb[1024] = {};
+        DWORD wl = gmfn(process, hm, wb, 1024);
+        if (wl && wl < 1024) {
+            r.wpath.assign(wb, wl);
+            char *u = tt_w2u(wb, (int)wl);
+            if (u) { r.path = u; free(u); }
+        }
+        MINF_ mi = {};
+        if (gmi(process, hm, &mi, sizeof mi)) r.size = mi.SizeOfImage;
+        if (rpm) {
+            uint8_t hdr[1024];
+            SIZE_T got = 0;
+            if (rpm(process, hm, hdr, sizeof hdr, &got) && got >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
+                uint32_t pe = 0;
+                memcpy(&pe, hdr + 0x3C, 4);
+                if (pe <= got && got - pe >= 24 && memcmp(hdr + pe, "PE\0\0", 4) == 0) {
+                    memcpy(&r.machine, hdr + pe + 4, 2);
+                    memcpy(&r.timestamp, hdr + pe + 8, 4);
+                    if (got - pe >= 24 + 0x44) {
+                        uint16_t magic = 0;
+                        memcpy(&magic, hdr + pe + 24, 2);
+                        if (magic == 0x10B || magic == 0x20B) {
+                            if (!r.size) memcpy(&r.size, hdr + pe + 24 + 0x38, 4);
+                            memcpy(&r.checksum, hdr + pe + 24 + 0x40, 4);
+                        }
+                    }
+                }
+            }
+        }
+        out.push_back(std::move(r));
+    }
+    return true;
+}
+void add_remote_modules(sym_process *p, const std::vector<remote_mod_dbg> &rmods)
+{
+    for (const auto &r : rmods) {
+        if (!r.base || find_mod_by_base(p, r.base)) continue;
+        module_info mi;
+        mi.base = r.base;
+        mi.size = r.size;
+        mi.timestamp = r.timestamp;
+        mi.checksum = r.checksum;
+        mi.machine = r.machine;
+        mi.image = r.path;
+        mi.loaded_image = r.path;
+        mi.name = base_name(r.path.c_str());
+        insert_mod_sorted(p, std::move(mi));
+    }
+}
 void refresh_modules(sym_process *p)
 {
     tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the loader lock would wait for a DllMain */
@@ -446,6 +540,14 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
         tt_set_last_error(0xC000000Bu /* STATUS_INVALID_CID */);
         return FALSE;
     }
+    std::vector<remote_mod_dbg> rmods;
+    if (invade && !is_self(process)) {
+        DWORD rerr = 0;
+        if (!collect_remote_modules_dbg(process, rmods, &rerr) && rerr == 0xC000000Bu) {
+            tt_set_last_error(rerr);
+            return FALSE;
+        }
+    }
     tt::ScopedLock l(sym_lock);
     /* again: TRUE with ERROR_INVALID_HANDLE, and each call needs its own SymCleanup (Windows) */
     for (sym_process *p : procs) if (p->handle == process) { p->refs++; tt_set_last_error(ERROR_INVALID_HANDLE_); return TRUE; }
@@ -456,7 +558,10 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
     bool had_env = false;
     if (path) p->search = path;
     else p->search = default_search_path(&had_env);
-    if (invade && is_self(process)) refresh_modules(p);
+    if (invade) {
+        if (is_self(process)) refresh_modules(p);
+        else add_remote_modules(p, rmods);
+    }
     procs.push_back(p);
     tt_set_last_error((path || had_env) ? 0 : 0xCB /* ERROR_ENVVAR_NOT_FOUND */);
     return TRUE;
@@ -560,13 +665,26 @@ static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
 }
 static WINAPI BOOL tt_SymRefreshModuleList(HANDLE process)
 {
+    if (!is_self(process)) {
+        {
+            tt::ScopedLock l(sym_lock);
+            if (!find_proc(process)) return FALSE;
+        }
+        std::vector<remote_mod_dbg> rmods;
+        DWORD rerr = 0;
+        if (!collect_remote_modules_dbg(process, rmods, &rerr)) {
+            tt_set_last_error(rerr ? rerr : 0xC000000Bu);
+            return FALSE;
+        }
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        add_remote_modules(p, rmods);
+        return TRUE;
+    }
     tt::ScopedLock l(sym_lock);
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
-    if (!is_self(process)) {
-        tt_set_last_error(process ? 0xC000000Bu /* STATUS_INVALID_CID */ : 0xC0000008u /* STATUS_INVALID_HANDLE */);
-        return FALSE;
-    }
     refresh_modules(p);
     return TRUE;
 }
@@ -5251,10 +5369,9 @@ typedef BOOL (WINAPI *enum_mod32_t)(const char *, ULONG, ULONG, void *);
 static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, void *ctx)
 {
     if (!process) { tt_set_last_error(0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
-    if (!is_self(process)) { tt_set_last_error(0xC000000Bu /* STATUS_INVALID_CID */); return FALSE; }
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::vector<std::pair<std::string, std::pair<uint64_t, ULONG>>> list;
-    {
+    if (is_self(process)) {
+        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the callbacks run outside it */
         TT_FOR_EACH_MODULE(m) {
             if (!m->base) continue;
@@ -5262,6 +5379,16 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
             list.push_back({ p ? p : m->name, { (DWORD64)m->base, (ULONG)m->size } });
             free(p);
         }
+    } else {
+        std::vector<remote_mod_dbg> rmods;
+        DWORD rerr = 0;
+        if (!collect_remote_modules_dbg(process, rmods, &rerr)) {
+            tt_set_last_error(rerr ? rerr : 0xC000000Bu);
+            return FALSE;
+        }
+        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        list.reserve(rmods.size());
+        for (const auto &r : rmods) list.push_back({ r.path, { r.base, r.size } });
     }
     for (auto &e : list) if (!cb(e.first.c_str(), e.second.first, e.second.second, ctx)) break;
     return TRUE;
@@ -5271,7 +5398,19 @@ namespace { struct wctx { enum_modw64_t cb; void *ctx; }; BOOL WINAPI to_w(const
 static WINAPI BOOL tt_EnumerateLoadedModulesW64(HANDLE process, enum_modw64_t cb, void *ctx)
 {
     if (!process) { tt_set_last_error(0xC0000008u); return FALSE; }
-    if (!is_self(process)) { tt_set_last_error(0xC000000Bu); return FALSE; }
+    if (!is_self(process)) {
+        std::vector<remote_mod_dbg> rmods;
+        DWORD rerr = 0;
+        if (!collect_remote_modules_dbg(process, rmods, &rerr)) {
+            tt_set_last_error(rerr ? rerr : 0xC000000Bu);
+            return FALSE;
+        }
+        if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        for (const auto &r : rmods) {
+            if (!cb(r.wpath.c_str(), r.base, r.size, ctx)) break;
+        }
+        return TRUE;
+    }
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     wctx w = { cb, ctx };
     return tt_EnumerateLoadedModules64(process, to_w, &w);
@@ -5289,10 +5428,9 @@ namespace { struct m32ctx { enum_mod32_t cb; void *ctx; }; BOOL WINAPI to_m32(co
 static WINAPI BOOL tt_EnumerateLoadedModules(HANDLE process, enum_mod32_t cb, void *ctx)
 {
     if (!process) { tt_set_last_error(0xC0000008u); return FALSE; }
-    if (!is_self(process)) { tt_set_last_error(0xC000000Bu); return FALSE; }
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!cb && is_self(process)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     m32ctx m = { cb, ctx };
-    return tt_EnumerateLoadedModules64(process, to_m32, &m);
+    return tt_EnumerateLoadedModules64(process, cb ? to_m32 : nullptr, &m);
 }
 #endif
 static WINAPI IMAGE_NT_HEADERS *tt_ImageNtHeader(void *base)

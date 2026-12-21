@@ -2065,9 +2065,10 @@ static WINAPI BOOL tt_WaitForDebugEvent(DEBUG_EVENT_ *ev, DWORD ms) { return wai
 static WINAPI BOOL tt_WaitForDebugEventEx(DEBUG_EVENT_ *ev, DWORD ms) { return wait_event_win(ev, ms, true); }
 static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
 {
-    if (status != 0x00010002u /* DBG_CONTINUE */ &&
-        status != 0x80010001u /* DBG_EXCEPTION_NOT_HANDLED */ &&
-        status != 0x40010001u /* DBG_REPLY_LATER */) {
+    if (status != DBG_CONTINUE_ &&
+        status != DBG_EXCEPTION_HANDLED_ &&
+        status != DBG_EXCEPTION_NOT_HANDLED_ &&
+        status != DBG_REPLY_LATER_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

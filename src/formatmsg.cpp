@@ -392,7 +392,7 @@ bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bo
         if (q + 3 <= q_end && q[0] == u'I' && q[1] == u'6' && q[2] == u'4') { len = "ll"; q += 3; }
         else if (q + 3 <= q_end && q[0] == u'I' && q[1] == u'3' && q[2] == u'2') { len = ""; q += 3; }
         else if (q < q_end && q[0] == u'I') { len = sizeof(void *) == 8 ? "ll" : ""; q++; }
-        else if (q + 2 <= q_end && q[0] == u'l' && q[1] == u'l') { len = "ll"; q += 2; }
+        else if (q + 2 <= q_end && q[0] == u'l' && q[1] == u'l') { len = "l"; q += 2; }
         else if (q < q_end && (q[0] == u'h' || q[0] == u'l' || q[0] == u'w' || q[0] == u'L')) len = (char)*q++;
         if (q >= q_end) return true;
         raw_conv = *q++;

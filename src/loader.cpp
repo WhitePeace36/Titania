@@ -5442,6 +5442,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); ensure_fwd_target("windows.storage"); }
         else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
         else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
+        else if (!strcmp(lname, "wintrust")) { ensure_fwd_target("crypt32"); }
         /* user32 and gdi32 import win32u (their system calls) on Windows 10+: it is in every process that has them.
          * shlwapi too: it brings user32 in through ensure_fwd_target above, which does not come back through here.
          * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
@@ -8297,6 +8298,10 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     tt_main_module = m;
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
+#if !TT_64
+    extern uint8_t *tt_peb64_shadow;
+    if (tt_peb64_shadow) *(uint64_t *)(tt_peb64_shadow + 0x10) = (uint64_t)(uintptr_t)m->base;
+#endif
     if (m->relocated) __atomic_fetch_or((uint8_t *)(tt_peb + PEB_BitField), PEB_BF_DYNAMICALLY_RELOCATED, __ATOMIC_RELEASE);
     const auto &oh = nt_headers(m->base)->OptionalHeader;
     const ULONG subsystem[3] = { oh.Subsystem, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion };

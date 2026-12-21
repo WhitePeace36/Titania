@@ -664,14 +664,14 @@ static void test_x64_unwind_and_ctx(void)
         BYTE *mem = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         /* Case A: 48 8D 64 24 20 (lea rsp,[rsp+0x20]); C3 (ret) */
         BYTE epA[] = { 0x48, 0x8D, 0x64, 0x24, 0x20, 0xC3 };
-        /* Case B: 48 8D 23 (lea rsp,[rbx]); FF E0 (jmp rax, non-REX.W!) */
-        BYTE epB[] = { 0x48, 0x8D, 0x23, 0xFF, 0xE0 };
+        /* Case B: 48 8D 23 (lea rsp,[rbx]); 48 FF E0 (REX.W jmp rax — Win11 26100 requires REX.W for FF /4 epilog tail-jump) */
+        BYTE epB[] = { 0x48, 0x8D, 0x23, 0x48, 0xFF, 0xE0 };
         memcpy(mem + 0x100, epA, sizeof epA);
         memcpy(mem + 0x120, epB, sizeof epB);
         BYTE ui[8] = { 1, 0x04, 1, 0, 0x04, (0x03u << 4) | 2u, 0, 0 }; /* 1 dummy code so epilog check runs */
         memcpy(mem + 0x300, ui, sizeof ui);
         RUNTIME_FUNCTION rfA = { 0x0F0, 0x106, 0x300 };
-        RUNTIME_FUNCTION rfB = { 0x110, 0x125, 0x300 };
+        RUNTIME_FUNCTION rfB = { 0x110, 0x126, 0x300 };
 
         ULONG64 stk[16] = {};
         stk[4] = 0x1111222233334444ULL; /* at stk + 0x20 */

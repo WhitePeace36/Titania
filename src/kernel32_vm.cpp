@@ -941,7 +941,12 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
     uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
-    if (limit >= lo && limit <= hi && page >= limit) return 0;
+    region_node *below = region_find((void *)next);
+    bool below_guard_or_res = below && (below->r.state == MEM_RESERVE ||
+                                        (below->r.state == MEM_COMMIT && (below->r.prot & 0x100u)));
+    /* Committed stack PAGE_GUARD above StackLimit whose lower neighbor is already plain RW is a user
+     * guard fault; if the lower neighbor is guard/reserved, Win11 still shrinks StackLimit to page. */
+    if (limit >= lo && limit <= hi && page >= limit && !below_guard_or_res) return 0;
     if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) {
         *(uintptr_t *)(t->teb + TEB_StackLimit) = page;
         __atomic_store_n(&t->stack_limit, (void *)page, __ATOMIC_RELEASE);
