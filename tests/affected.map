@@ -7260,3 +7260,10 @@ src/p2_web_mshtml_classes.cpp  ^conf_web_sec_wsd_1434\b
 src/p2_web_script_classes.cpp  ^conf_web_sec_wsd_1434\b
 src/wintrust_cat.cpp           ^conf_web_sec_wsd_1434\b
 tests/test_conf_web_sec_wsd_1434.c ^conf_web_sec_wsd_1434\b
+src/ui_satellites.cpp          ^test_conf_dev_dbg_cmd_1434\b
+src/p4_satellites.cpp          ^test_conf_dev_dbg_cmd_1434\b
+src/imagehlp.cpp               ^test_conf_dev_dbg_cmd_1434\b
+src/devenum.cpp                ^test_conf_dev_dbg_cmd_1434\b
+src/hid.cpp                    ^test_conf_dev_dbg_cmd_1434\b
+src/cmd_exe.cpp                ^test_conf_dev_dbg_cmd_1434\b
+tests/test_conf_dev_dbg_cmd_1434.c ^test_conf_dev_dbg_cmd_1434\b

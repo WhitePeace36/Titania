@@ -78,6 +78,15 @@ ws self_path;
 struct ChainReq { ws path, prog, args; bool pending = false; } chain_req;
 const size_t MAX_BATCH_DEPTH = 512;   /* nested calls; Windows' 1 MB stack gives out at a few hundred to ~1000 */
 int in_call = 0;   /* inside call: a batch file returns to the caller */
+constexpr DWORD CMD_CON_OUT_MODE = 0x7u;   /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING */
+HANDLE con_out_handle = nullptr;
+DWORD con_out_orig_mode = 0;
+bool con_out_is_console = false;
+void set_con_mode(HANDLE h, DWORD mode)
+{
+    static auto fn = (BOOL (WINAPI *)(HANDLE, DWORD))tt_builtin_lookup("kernel32", "SetConsoleMode");
+    if (fn && h && h != BAD) fn(h, mode);
+}
 
 bool is_sp(char16_t c) { return c == ' ' || c == '\t'; }
 bool is_delim(char16_t c) { return c == ' ' || c == '\t' || c == ',' || c == ';' || c == '='; }
@@ -705,15 +714,22 @@ int run_batch(const ws &file, const ws &invoked, const ws &args, IO io, const ws
 
 bool label_pos(Ctx &c, const ws &label, size_t from, size_t &at)
 {
+    if (label.empty() || label[0] == ':') return false;
     ws want = lower(label);
     const std::vector<ws> &lines = *c.lines;
     for (size_t k = 0; k < lines.size(); k++) {
         size_t li = (from + k) % lines.size();
-        ws l = trim(lines[li]);
-        if (l.empty() || l[0] != ':') continue;
-        size_t e = 1;
-        while (e < l.size() && !is_delim(l[e]) && l[e] != '+' && l[e] != ':') e++;
-        if (lower(l.substr(1, e - 1)) == want) { at = li + 1; return true; }
+        const ws &l = lines[li];
+        size_t s = 0;
+        while (s < l.size() && (is_sp(l[s]) || l[s] == '@')) s++;
+        if (s >= l.size() || l[s] != ':') continue;
+        s++;
+        while (s < l.size() && is_sp(l[s])) s++;
+        if (s >= l.size() || l[s] == ':') continue;   /* :: comment, never a label */
+        size_t e = s;
+        while (e < l.size() && !is_delim(l[e]) && l[e] != '+' && l[e] != ':' &&
+               l[e] != '&' && l[e] != '|' && l[e] != '<' && l[e] != '>') e++;
+        if (lower(l.substr(s, e - s)) == want) { at = li + 1; return true; }
     }
     return false;
 }
@@ -1426,6 +1442,10 @@ int b_dir(const ws &rest, const IO &io)
     int want = 0;   /* 1 directories only, -1 files only */
     std::vector<ws> pats;
     for (const ws &w : words(rest)) {
+        if (w == u"/?") {
+            say(io, u"Displays a list of files and subdirectories in a directory.\n\nDIR [drive:][path][filename] [/A[[:]attributes]] [/B] [/S]\n");
+            return 1;
+        }
         if (sw(w, u"b")) bare = true;
         else if (sw(w, u"s")) sub = true;
         else if (w.size() > 1 && w[0] == '/' && lc(w[1]) == 'a') {
@@ -1433,8 +1453,18 @@ int b_dir(const ws &rest, const IO &io)
             if (!v.empty() && v[0] == ':') v.erase(0, 1);
             want = v == u"d" ? 1 : v == u"-d" ? -1 : 0;
             all = true;
-        } else if (w.size() > 1 && w[0] == '/' && (lc(w[1]) == 'o' || lc(w[1]) == 'w' || lc(w[1]) == 'l')) {}
-        else pats.push_back(unquote(w));
+        } else if (w.size() > 1 && w[0] == '/') {
+            size_t idx = (w.size() > 2 && w[1] == '-') ? 2 : 1;
+            char16_t opt = lc(w[idx]);
+            if (opt == 'o' || opt == 'w' || opt == 'l' || opt == 'p' || opt == 'q' ||
+                opt == 'r' || opt == 't' || opt == 'n' || opt == 'x' || opt == 'c' ||
+                opt == 'd' || opt == '4' || (idx == 2 && (opt == 'b' || opt == 's' || opt == 'a'))) {
+                /* accepted no-op / display option */
+            } else {
+                fail(io, u"Invalid switch - \"" + w.substr(1) + u"\".\n");
+                return 1;
+            }
+        } else pats.push_back(unquote(w));
     }
     if (pats.empty()) pats.push_back(u"*");
     bool any = false, header = bare;
@@ -1500,11 +1530,12 @@ int b_start(const ws &rest, const IO &io)
     std::vector<ws> a = words(rest);
     size_t k = 0;
     if (k < a.size() && !a[k].empty() && a[k][0] == '"') k++;   /* the title */
-    bool wait = false;
+    bool wait = false, same_con = false;
     ws dir;
     for (; k < a.size() && a[k].size() > 1 && a[k][0] == '/'; k++) {
         ws s = lower(a[k]);
-        if (s == u"/wait") wait = true;
+        if (s == u"/wait" || s == u"/w") wait = true;
+        else if (s == u"/b") same_con = true;
         else if (s == u"/d") { if (++k < a.size()) dir = unquote(a[k]); }
         else if (s.size() > 2 && s[1] == 'd') dir = unquote(a[k].substr(2));
         else if (s == u"/affinity" || s == u"/node") k++;
@@ -1513,6 +1544,19 @@ int b_start(const ws &rest, const IO &io)
     ws prog = unquote(a[k]), params;
     for (size_t m = k + 1; m < a.size(); m++) params += (m > k + 1 ? u" " : u"") + a[m];
     ws found = find_program(prog);
+    if (same_con) {
+        ws cl = a[k] + (params.empty() ? ws() : u" " + params);
+        HANDLE p = spawn(found.empty() ? nullptr : W(found), cl, io);
+        if (!p) {
+            fail(io, u"The system cannot find the file " + prog + u".\n");
+            return 9059;
+        }
+        int rc = 0;
+        if (wait) rc = wait_exit(p);
+        else CloseHandle_()(p);
+        if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
+        return rc;
+    }
     ShellExecInfo se = {};
     se.cb = sizeof se;
     se.mask = 0x40 | 0x400;   /* SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI */
@@ -1641,9 +1685,15 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
         }
         if (name == u"goto") {
             ws l = trim(rest);
-            if (!l.empty() && l[0] == ':') l.erase(0, 1);
+            if (!l.empty() && l[0] == ':') {
+                l.erase(0, 1);
+                size_t sp = 0;
+                while (sp < l.size() && is_sp(l[sp])) sp++;
+                if (sp) l.erase(0, sp);
+            }
             size_t e2 = 0;
-            while (e2 < l.size() && !is_delim(l[e2])) e2++;
+            while (e2 < l.size() && !is_delim(l[e2]) && l[e2] != '+' && l[e2] != ':' &&
+                   l[e2] != '&' && l[e2] != '|' && l[e2] != '<' && l[e2] != '>') e2++;
             l = l.substr(0, e2);
             if (ctxs.empty()) { fail(io, u"Invalid attempt to call batch label outside of batch script.\n"); return 1; }
             if (ieq(l, u"eof")) { ctrl = EXIT_CTX; return 0; }
@@ -1739,13 +1789,17 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
         return rc;
     }
     DWORD err_code = 0;
+    if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode);
     HANDLE p = spawn(W(path), text, io, &err_code);
     if (!p) {
+        if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
         if (err_code == 193) { fail(io, u"This version of " + prog + u" is not compatible with the version of Windows you're running.\n"); return 216; }
         fail(io, u"The system cannot execute the specified program.\n");
         return 1;
     }
-    return wait_exit(p);
+    int rc = wait_exit(p);
+    if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
+    return rc;
 }
 
 bool open_redirs(const std::vector<Redir> &rs, IO &io, std::vector<HANDLE> &opened)
@@ -2157,7 +2211,9 @@ int run_batch(const ws &file, const ws &invoked, const ws &args, IO io, const ws
             ws raw = lines[x.pos++];
             while (!raw.empty() && raw.back() == '^' && x.pos < lines.size()) { raw.pop_back(); raw += lines[x.pos++]; }
             ws lt = trim(raw);
-            if (lt.empty() || lt[0] == ':') continue;
+            size_t ls = 0;
+            while (ls < lt.size() && (is_sp(lt[ls]) || lt[ls] == '@')) ls++;
+            if (ls >= lt.size() || lt[ls] == ':') continue;
             ws text = expand_percent(raw);
             for (;;) {
                 Parser p(text);
@@ -2211,8 +2267,13 @@ int cmd_main()
         i = e;
     }
     IO io = { GetStdHandle_()((DWORD)-10), GetStdHandle_()((DWORD)-11), GetStdHandle_()((DWORD)-12) };
+    con_out_handle = io.out;
+    con_out_is_console = con_out_handle && con_out_handle != BAD && GetConsoleMode_()(con_out_handle, &con_out_orig_mode);
+    if (con_out_is_console) set_con_mode(con_out_handle, con_out_orig_mode | CMD_CON_OUT_MODE);
     if (mode) {
         ws c = s.substr(i);
+        size_t eol = c.find_first_of(u"\r\n");
+        if (eol != ws::npos) c.resize(eol);
         size_t b = 0;
         while (b < c.size() && is_sp(c[b])) b++;
         c = c.substr(b);

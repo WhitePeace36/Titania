@@ -1570,11 +1570,17 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     if (strncasecmp(path, "\\\\?\\hid#", 8) && strncasecmp(path, "\\\\.\\hid#", 8)) return NULL;
     int di, ci;
     if (!tt_hid_path_lookup(path, &di, &ci)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    bool rd = access & (GENERIC_READ | GENERIC_ALL | 1), wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);
+    if (di < 0) {
+        /* Synthetic virtual HID nodes without a hidraw backing behave like exclusive kernel-owned
+         * system HID devices on Windows: CreateFile with read/write access fails with ERROR_ACCESS_DENIED. */
+        tt_set_last_error((rd || wr) ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
     tt_hid_dev *d = tt_hid_get(di);
     char node[512];
     bool present = false;
     if (!d || !tt_hid_copy_node(di, node, sizeof node, &present) || !present || ::access(node, F_OK)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    bool rd = access & (GENERIC_READ | GENERIC_ALL | 1), wr = access & (GENERIC_WRITE | GENERIC_ALL | 2);
     int fd = -1;
     if (rd || wr) {
         fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);

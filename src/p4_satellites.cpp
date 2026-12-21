@@ -4226,29 +4226,45 @@ static WINAPI BOOL tt_EnumPropPages(void *pdi, void *pfnAdd, LPARAM lParam)
     return (pdi && pfnAdd) ? TRUE : FALSE;
 }
 
+static bool is_valid_serial_port_name(const std::string &key)
+{
+    if (key.size() < 4 || key[0] != 'c' || key[1] != 'o' || key[2] != 'm') return false;
+    if (key[3] < '1' || key[3] > '9') return false;
+    unsigned long num = 0;
+    for (size_t i = 3; i < key.size(); i++) {
+        if (key[i] < '0' || key[i] > '9') return false;
+        num = num * 10 + (unsigned long)(key[i] - '0');
+        if (num > 255) return false;
+    }
+    return num >= 1;
+}
+
+static constexpr DWORD ERROR_BADKEY_SAT = 1010;
+
 static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD *lpdwSize)
 {
-    if (!lpszDevice || !lpdwSize || !tt_mem_writable(lpdwSize, 4)) return ERROR_INVALID_PARAMETER;
+    if (!lpszDevice || !lpCC || !lpdwSize || !tt_mem_writable(lpdwSize, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD in_sz = 0;
+    memcpy(&in_sz, lpdwSize, sizeof(in_sz));
     std::string key = lower_str(w2a(lpszDevice));
-    pthread_mutex_lock(&g_misc_mu);
-    auto it = g_serial_cfg.find(key);
-    DWORD need = (it != g_serial_cfg.end()) ? (DWORD)it->second.size() : (DWORD)sizeof(COMMCONFIG_SAT);
-    if (!lpCC || *lpdwSize < need) {
-        *lpdwSize = need;
+    std::vector<uint8_t> snap;
+    bool has_saved = false;
+    {
+        pthread_mutex_lock(&g_misc_mu);
+        auto it = g_serial_cfg.find(key);
+        if (it != g_serial_cfg.end()) { snap = it->second; has_saved = true; }
         pthread_mutex_unlock(&g_misc_mu);
+    }
+    DWORD need = has_saved ? (DWORD)snap.size() : (DWORD)sizeof(COMMCONFIG_SAT);
+    if (in_sz < need) {
+        memcpy(lpdwSize, &need, sizeof(need));
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (!tt_mem_writable(lpCC, need)) {
-        pthread_mutex_unlock(&g_misc_mu);
-        return ERROR_INVALID_PARAMETER;
-    }
-    std::vector<uint8_t> snap;
-    bool has_saved = (it != g_serial_cfg.end());
-    if (has_saved) snap = it->second;
-    pthread_mutex_unlock(&g_misc_mu);
+    if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
+    if (!tt_mem_writable(lpCC, need)) return ERROR_INVALID_PARAMETER;
     if (has_saved) memcpy(lpCC, snap.data(), need);
     else fill_default_commconfig(lpCC);
-    *lpdwSize = need;
+    memcpy(lpdwSize, &need, sizeof(need));
     return ERROR_SUCCESS;
 }
 
@@ -4264,6 +4280,7 @@ static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     if (!lpszDevice || !lpCC || dwSize < sizeof(COMMCONFIG_SAT) || dwSize > 65536 || !tt_mem_readable(lpCC, dwSize))
         return ERROR_INVALID_PARAMETER;
     std::string key = lower_str(w2a(lpszDevice));
+    if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
     std::vector<uint8_t> data(dwSize);
     memcpy(data.data(), lpCC, dwSize);
     pthread_mutex_lock(&g_misc_mu);
@@ -4282,8 +4299,13 @@ static WINAPI DWORD tt_drvSetDefaultCommConfigA(LPCSTR lpszDevice, COMMCONFIG_SA
 static WINAPI DWORD tt_drvCommConfigDialogW(LPCWSTR lpszDevice, HWND hWnd, COMMCONFIG_SAT *lpCC)
 {
     (void)hWnd;
-    if (!lpszDevice || !lpCC || !tt_mem_writable(lpCC, sizeof(COMMCONFIG_SAT))) return ERROR_INVALID_PARAMETER;
-    DWORD sz = lpCC->dwSize ? lpCC->dwSize : (DWORD)sizeof(COMMCONFIG_SAT);
+    if (!lpszDevice || !lpCC || !tt_mem_readable(lpCC, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD sz = 0;
+    memcpy(&sz, &lpCC->dwSize, sizeof(sz));
+    if (sz < sizeof(COMMCONFIG_SAT)) return ERROR_INSUFFICIENT_BUFFER;
+    std::string key = lower_str(w2a(lpszDevice));
+    if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
+    if (!tt_mem_writable(lpCC, sizeof(COMMCONFIG_SAT))) return ERROR_INVALID_PARAMETER;
     return tt_drvGetDefaultCommConfigW(lpszDevice, lpCC, &sz);
 }
 

@@ -180,6 +180,7 @@ struct Node {
     bool seeded_reg = false;      /* true once built-in Enum/Class registry keys are seeded */
     int live_set_refs = 0;        /* number of live HDEVINFO sets currently referencing this node */
     std::shared_ptr<const HwInfo> hw;   /* K_DISK, K_NET */
+    DWORD devinst = 0;            /* lazy monotonic DEVINST handle (root = 1, located/created >= 2) */
 };
 struct CustomIface {
     int ni;
@@ -459,11 +460,11 @@ void sync_nodes(bool force = false)
             nodes[vhid].registered = true;
         }
         if (!has_mouse) {
-            int vm = add_node_locked("HID\\VID_045E&PID_00CB\\6&1A2B3C4D&0&0000", bus, K_HID, -1, 1);
+            int vm = add_node_locked("HID\\VID_045E&PID_00CB\\6&1a2b3c4d&0&0000", bus, K_HID, -1, 1);
             nodes[vm].registered = true;
         }
         if (!has_kbd) {
-            int vk = add_node_locked("HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000", bus, K_HID, -1, 2);
+            int vk = add_node_locked("HID\\VID_045E&PID_0750\\6&1a2b3c4d&0&0000", bus, K_HID, -1, 2);
             nodes[vk].registered = true;
         }
     }
@@ -533,11 +534,32 @@ void sync_nodes(bool force = false)
         pthread_cond_broadcast(&sync_cv);
     }
 }
+static DWORD next_devinst_handle = 2;
+static DWORD devinst_of_locked(int ni)
+{
+    if (ni < 0 || (size_t)ni >= nodes.size()) return 0;
+    if (ni == 0) { nodes[0].devinst = 1; return 1; }
+    if (!nodes[ni].devinst) nodes[ni].devinst = next_devinst_handle++;
+    return nodes[ni].devinst;
+}
+static DWORD devinst_of(int ni)
+{
+    tt::ScopedLock l(nodes_lock);
+    return devinst_of_locked(ni);
+}
+static int node_of_locked(DWORD devinst)
+{
+    if (devinst == 0) return -1;
+    if (devinst == 1) return nodes.empty() ? -1 : 0;
+    for (size_t i = 1; i < nodes.size(); i++)
+        if (nodes[i].devinst == devinst) return (int)i;
+    return -1;
+}
 /* the node of a DEVINST, or -1 */
 int node_of(DWORD devinst)
 {
     tt::ScopedLock l(nodes_lock);
-    return devinst >= 1 && devinst <= nodes.size() ? (int)devinst - 1 : -1;
+    return node_of_locked(devinst);
 }
 Node node_copy(int i) { tt::ScopedLock l(nodes_lock); return nodes[i]; }
 int node_count() { tt::ScopedLock l(nodes_lock); return (int)nodes.size(); }
@@ -1461,6 +1483,26 @@ bool class_prop(const GUID &cls, bool iface, const DEVPROPKEY &k, Prop &p)
             if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_NAME) && k.pid == 2) { prop_wstr(p, c.desc); return true; }
             if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_NAME) && k.pid == 3) { prop_wstr(p, c.name); return true; }
             if (tt_guid_eq(k.fmtid, DEVPKEY_NAME_) && k.pid == 10) { prop_wstr(p, c.desc); return true; }
+            if (tt_guid_eq(cls, GUID_HIDCLASS)) {
+                if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_NAME) && k.pid == 7 /* NoInstallClass */) {
+                    prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)0xFF);
+                    return true;
+                }
+                if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_NAME) && k.pid == 12 /* IconPath */) {
+                    prop_wstr(p, "%SystemRoot%\\System32\\setupapi.dll,-24");
+                    p.type = DEVPROP_TYPE_STRING_LIST;
+                    p.d.push_back(0); p.d.push_back(0);
+                    return true;
+                }
+                if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_NAME) && k.pid == 4 /* Icon */) {
+                    prop_wstr(p, "-24");
+                    return true;
+                }
+                if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_NAME) && k.pid == 13 /* LowerLogoVersion */) {
+                    prop_wstr(p, "5.2");
+                    return true;
+                }
+            }
             break;
         }
         if (tt_guid_eq(k.fmtid, DEVPKEY_CLASS_REG)) {
@@ -1544,8 +1586,11 @@ std::vector<DEVPROPKEY> collect_class_prop_keys(const GUID &cls, bool iface)
 {
     static const DEVPROPKEY cand[] = {
         { DEVPKEY_CLASS_NAME, 3 }, { DEVPKEY_CLASS_NAME, 2 },
-        { DEVPKEY_CLASS_REG, 25 }, { DEVPKEY_CLASS_REG, 26 },
+        { DEVPKEY_CLASS_REG, 25 },
+        { DEVPKEY_CLASS_NAME, 7 }, { DEVPKEY_CLASS_NAME, 12 },
         { DEVPKEY_NAME_, 10 },
+        { DEVPKEY_CLASS_REG, 26 },
+        { DEVPKEY_CLASS_NAME, 4 }, { DEVPKEY_CLASS_NAME, 13 },
         { DEVPKEY_CLASS_REG, 19 }, { DEVPKEY_CLASS_REG, 20 },
         { DEVPKEY_CLASS_REG, 27 }, { DEVPKEY_CLASS_REG, 28 }, { DEVPKEY_CLASS_REG, 29 },
     };
@@ -2542,7 +2587,7 @@ void fill_devinfo(SP_DEVINFO_DATA *d, int ni)
 {
     Info i; node_info(node_copy(ni), i);
     SP_DEVINFO_DATA out{};
-    out.cbSize = sizeof out; out.ClassGuid = i.cls; out.DevInst = (DWORD)ni + 1; out.Reserved = (ULONG_PTR)ni + 1;
+    out.cbSize = sizeof out; out.ClassGuid = i.cls; out.DevInst = devinst_of(ni); out.Reserved = (ULONG_PTR)ni + 1;
     memcpy(d, &out, sizeof out);
 }
 /* the node an SP_DEVINFO_DATA names inside a set; sets the error */
@@ -6172,7 +6217,7 @@ static CONFIGRET locate(DWORD *dn, const std::string &id, DWORD flags)
     Node nd = node_copy(ni);
     if (!nd.registered) return CR_NO_SUCH_DEVNODE;
     if (!(flags & 1 /* CM_LOCATE_DEVNODE_PHANTOM */) && !nd.present) return CR_NO_SUCH_DEVNODE;
-    *dn = (DWORD)ni + 1;
+    *dn = devinst_of(ni);
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Locate_DevNodeW(DWORD *dn, const WCHAR *id, ULONG f) { return locate(dn, w2s(id), f); }
@@ -6194,8 +6239,8 @@ static CONFIGRET create_devnode(DWORD *dn, const std::string &id_in, DWORD paren
     }
     sync_nodes();
     tt::ScopedLock l(nodes_lock);
-    if (parent < 1 || parent > nodes.size()) return CR_INVALID_DEVNODE;
-    int pni = (int)parent - 1;
+    int pni = node_of_locked(parent);
+    if (pni < 0) return CR_INVALID_DEVNODE;
     std::string id;
     if (flags & 4 /* CM_CREATE_DEVNODE_GENERATE_ID */) {
         for (int idx = 0; idx < 10000; idx++) {
@@ -6209,7 +6254,7 @@ static CONFIGRET create_devnode(DWORD *dn, const std::string &id_in, DWORD paren
     }
     Node nd{ id, pni, K_CUSTOM, -1, -1, !(flags & 2 /* CM_CREATE_DEVNODE_PHANTOM */), true, nullptr, nullptr, nullptr, GUID_SYSTEM, "", true };
     nodes.push_back(std::move(nd));
-    *dn = (DWORD)nodes.size();
+    *dn = devinst_of_locked((int)nodes.size() - 1);
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Create_DevNode_ExW(DWORD *dn, const WCHAR *id, DWORD p, ULONG f, HANDLE m) { if (!id) { if (dn) *dn = 0; return CR_INVALID_POINTER; } return create_devnode(dn, w2s(id), p, f, m); }
@@ -6226,7 +6271,7 @@ static WINAPI CONFIGRET tt_CM_Get_Parent(DWORD *out, DWORD dn, ULONG flags)
     if (ni < 0) return CR_INVALID_DEVNODE;
     Node n = node_copy(ni);
     if (n.parent < 0) return CR_NO_SUCH_DEVNODE;
-    *out = (DWORD)n.parent + 1;
+    *out = devinst_of(n.parent);
     return CR_SUCCESS;
 }
 static CONFIGRET related(DWORD *out, DWORD dn, ULONG flags, bool child)
@@ -6239,7 +6284,7 @@ static CONFIGRET related(DWORD *out, DWORD dn, ULONG flags, bool child)
     Node me = node_copy(ni);
     tt::ScopedLock l(nodes_lock);
     for (size_t i = child ? 0 : (size_t)ni + 1; i < nodes.size(); i++)
-        if (nodes[i].registered && nodes[i].present && (int)i != ni && nodes[i].parent == (child ? ni : me.parent)) { *out = (DWORD)i + 1; return CR_SUCCESS; }
+        if (nodes[i].registered && nodes[i].present && (int)i != ni && nodes[i].parent == (child ? ni : me.parent)) { *out = devinst_of_locked((int)i); return CR_SUCCESS; }
     return CR_NO_SUCH_DEVNODE;
 }
 static WINAPI CONFIGRET tt_CM_Get_Child(DWORD *out, DWORD dn, ULONG f) { return related(out, dn, f, true); }
@@ -6254,8 +6299,8 @@ static WINAPI CONFIGRET tt_CM_Get_Depth_Ex(ULONG *depth, DWORD dn, ULONG flags, 
     *depth = 0;
     if (flags) return CR_INVALID_FLAG;
     tt::ScopedLock l(nodes_lock);
-    if (dn < 1 || dn > nodes.size()) return CR_INVALID_DEVNODE;
-    int cur = (int)dn - 1;
+    int cur = node_of_locked(dn);
+    if (cur < 0) return CR_INVALID_DEVNODE;
     ULONG d = 0;
     while (cur >= 0 && (size_t)cur < nodes.size() && nodes[cur].parent >= 0 && d < nodes.size()) {
         cur = nodes[cur].parent;
@@ -6917,7 +6962,6 @@ static WINAPI CONFIGRET tt_CM_Open_Class_KeyA(const GUID *c, const char *n, DWOR
 
 static WINAPI CONFIGRET tt_CM_Open_DevNode_Key_Ex(DWORD dn, DWORD access, ULONG profile, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
-    (void)profile;
     if (!key) return CR_INVALID_POINTER;
     *key = NULL;
     CM_LOCAL_ONLY(machine);
@@ -6926,16 +6970,23 @@ static WINAPI CONFIGRET tt_CM_Open_DevNode_Key_Ex(DWORD dn, DWORD access, ULONG 
     if (disp > 1) return CR_INVALID_DATA;
     int ni = node_of(dn);
     if (ni < 0) return CR_INVALID_DEVNODE;
-    HANDLE root = (flags & 0x200) ? HKEY_CURRENT_CONFIG_ : (flags & 0x100) ? HKEY_CURRENT_USER_ : HKEY_LOCAL_MACHINE_;
+    bool is_cfg = (flags & 0x200) != 0;
+    bool is_user = (flags & 0x100) != 0;
+    HANDLE root = is_user ? HKEY_CURRENT_USER_ : HKEY_LOCAL_MACHINE_;
+    std::string cfg_pfx = is_cfg ? fmt("SYSTEM\\ControlSet001\\Hardware Profiles\\%04u\\System\\CurrentControlSet\\", profile ? (unsigned)profile : 1u) : "";
     std::string path;
     if (flags & 1 /* CM_REGISTRY_SOFTWARE */) {
         Info i; node_info(node_copy(ni), i);
-        std::string pfx = (root == HKEY_LOCAL_MACHINE_) ? "SYSTEM\\ControlSet001\\Control\\Class\\" : "System\\CurrentControlSet\\Control\\Class\\";
+        std::string pfx = is_cfg ? (cfg_pfx + "Control\\Class\\")
+                        : is_user ? "System\\CurrentControlSet\\Control\\Class\\"
+                        : "SYSTEM\\ControlSet001\\Control\\Class\\";
         path = pfx + guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni));
-    } else if (root == HKEY_LOCAL_MACHINE_) {
-        path = "SYSTEM\\ControlSet001\\Enum\\" + node_copy(ni).id + "\\Device Parameters";
-    } else {
+    } else if (is_cfg) {
+        path = cfg_pfx + "Enum\\" + node_copy(ni).id;
+    } else if (is_user) {
         path = "System\\CurrentControlSet\\Enum\\" + node_copy(ni).id;
+    } else {
+        path = "SYSTEM\\ControlSet001\\Enum\\" + node_copy(ni).id + "\\Device Parameters";
     }
     LONG r = reg_open_or_create(root, path, access, disp == 1, key);
     return r == 0 ? CR_SUCCESS : r == 2 ? CR_NO_SUCH_REGISTRY_KEY : r == 5 ? CR_ACCESS_DENIED : CR_REGISTRY_ERROR;

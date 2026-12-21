@@ -1175,36 +1175,76 @@ static WINAPI BOOL tt_ImageGetDigestStream(HANDLE FileHandle, DWORD DigestLevel,
 
     std::vector<uint8_t> scratch(STREAM_CHUNK_BYTES);
 
-    /* 1. Headers [0, header_end) per Authenticode PE spec:
-     *    OMIT CheckSum (4B) and DataDirectory[SECURITY] (8B) — never inject zeroes,
-     *    never alter SizeOfInitializedData or SizeOfImage, and include header padding
-     *    up to SizeOfHeaders (bounded by file size). */
+    /* 1. Headers:
+     *    - When CERT_PE_IMAGE_DIGEST_NON_PE_INFO is set (full Authenticode PE digest), stream
+     *      [0, header_end) omitting CheckSum (4B) and omitted data directories, keeping
+     *      SizeOfInitializedData/SizeOfImage and header padding up to SizeOfHeaders.
+     *    - Otherwise (standard PE image digest per Windows ImageGetDigestStream), emit 3 updates:
+     *      DOS header+stub [0, e_lfanew), NT headers [e_lfanew, sections_off) with CheckSum,
+     *      SizeOfInitializedData, SizeOfImage, and omitted directories zeroed in-place, and
+     *      section headers [sections_off, sections_end). */
     uint64_t sections_end = (uint64_t)pe.sections_off + (uint64_t)pe.num_sections * sizeof(IMAGE_SECTION_HEADER_);
     uint64_t header_end = std::min<uint64_t>(fsize, std::max<uint64_t>(pe.size_of_headers, sections_end));
 
-    std::vector<FileRange> hdr_excl;
-    hdr_excl.push_back(FileRange{ pe.checksum_off, (uint64_t)pe.checksum_off + 4u });
-    auto omit_dir = [&](unsigned idx) {
-        if (idx < pe.num_rva) {
-            uint64_t o = (uint64_t)pe.dir_off + (uint64_t)idx * 8u;
-            if (o + 8u <= header_end) hdr_excl.push_back(FileRange{ o, o + 8u });
+    if (DigestLevel & CERT_PE_IMAGE_DIGEST_NON_PE_INFO_) {
+        std::vector<FileRange> hdr_excl;
+        hdr_excl.push_back(FileRange{ pe.checksum_off, (uint64_t)pe.checksum_off + 4u });
+        auto omit_dir = [&](unsigned idx) {
+            if (idx < pe.num_rva) {
+                uint64_t o = (uint64_t)pe.dir_off + (uint64_t)idx * 8u;
+                if (o + 8u <= header_end) hdr_excl.push_back(FileRange{ o, o + 8u });
+            }
+        };
+        if (pe.has_sec_dir) omit_dir(DIR_SECURITY_);
+        if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO_)) {
+            omit_dir(DIR_BOUND_IMPORT_);
+            omit_dir(DIR_IAT_);
         }
-    };
-    if (pe.has_sec_dir) omit_dir(DIR_SECURITY_);
-    if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO_)) {
-        omit_dir(DIR_BOUND_IMPORT_);
-        omit_dir(DIR_IAT_);
-    }
-    if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_RESOURCES_)) {
-        omit_dir(DIR_RESOURCE_);
-    }
-    if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_DEBUG_INFO_)) {
-        omit_dir(DIR_DEBUG_);
-    }
-    merge_ranges(hdr_excl);
+        if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_RESOURCES_)) omit_dir(DIR_RESOURCE_);
+        if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_DEBUG_INFO_)) omit_dir(DIR_DEBUG_);
+        merge_ranges(hdr_excl);
+        if (!stream_fd_excluding(fd, 0, header_end, hdr_excl, DigestFunction, DigestHandle, scratch))
+            return FALSE;
+    } else {
+        if (pe.e_lfanew > 0 && !stream_fd_range(fd, 0, pe.e_lfanew, DigestFunction, DigestHandle, scratch))
+            return FALSE;
 
-    if (!stream_fd_excluding(fd, 0, header_end, hdr_excl, DigestFunction, DigestHandle, scratch))
-        return FALSE;
+        if (pe.sections_off < pe.e_lfanew || pe.sections_off > fsize)
+            return fail(ERROR_INVALID_DATA);
+        uint32_t nt_len = pe.sections_off - pe.e_lfanew;
+        std::vector<uint8_t> nt_buf(nt_len);
+        if (!pread_exact(fd, pe.e_lfanew, nt_buf.data(), nt_len))
+            return fail(ERROR_INVALID_DATA);
+
+        auto zero_nt_field = [&](uint32_t file_off, uint32_t len) {
+            if (file_off >= pe.e_lfanew && (uint64_t)(file_off - pe.e_lfanew) + len <= nt_len)
+                memset(nt_buf.data() + (file_off - pe.e_lfanew), 0, len);
+        };
+        zero_nt_field(pe.opt_off + 8u, 4u);   /* SizeOfInitializedData */
+        zero_nt_field(pe.opt_off + 56u, 4u);  /* SizeOfImage */
+        zero_nt_field(pe.checksum_off, 4u);   /* CheckSum */
+        auto zero_dir = [&](unsigned idx) {
+            if (idx < pe.num_rva) zero_nt_field(pe.dir_off + idx * 8u, 8u);
+        };
+        if (pe.has_sec_dir) zero_dir(DIR_SECURITY_);
+        if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_ALL_IMPORT_INFO_)) {
+            zero_dir(DIR_BOUND_IMPORT_);
+            zero_dir(DIR_IAT_);
+        }
+        if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_RESOURCES_)) {
+            zero_dir(DIR_RESOURCE_);
+        }
+        if (!(DigestLevel & CERT_PE_IMAGE_DIGEST_DEBUG_INFO_)) {
+            zero_dir(DIR_DEBUG_);
+        }
+        if (!DigestFunction(DigestHandle, nt_buf.data(), (DWORD)nt_buf.size()))
+            return FALSE;
+
+        if (sections_end > pe.sections_off && sections_end <= fsize) {
+            if (!stream_fd_range(fd, pe.sections_off, sections_end, DigestFunction, DigestHandle, scratch))
+                return FALSE;
+        }
+    }
 
     /* Build sorted exclusion ranges for sections and trailing data */
     std::vector<FileRange> excl;
@@ -1844,11 +1884,33 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                 if (!resolve_image_path(dll_name.c_str(), dll_path_c, true, resolved_dll))
                     resolved_dll = dll_name;
 
+                auto k32_gmh = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "GetModuleHandleA");
+                auto k32_ll  = (HMODULE (WINAPI *)(const char *))tt_builtin_lookup("kernel32", "LoadLibraryA");
+                auto k32_fl  = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary");
+                auto k32_gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
+                HMODULE dep_mod = k32_gmh ? k32_gmh(dll_name.c_str()) : nullptr;
+                bool dep_loaded = false;
+                if (!dep_mod && k32_ll) {
+                    dep_mod = k32_ll(dll_name.c_str());
+                    dep_loaded = (dep_mod != nullptr);
+                }
+                DWORD exp_base = 1;
+                if (dep_mod) {
+                    const uint8_t *nt_dep = (const uint8_t *)tt_pe_probe_nt((const void *)dep_mod);
+                    uint32_t exp_rva = 0, exp_sz = 0;
+                    if (nt_dep && tt_pe_probe_dir(nt_dep, 0 /* EXPORT */, &exp_rva, &exp_sz) && exp_rva && exp_sz >= 20) {
+                        const uint8_t *exp_dir = (const uint8_t *)dep_mod + exp_rva;
+                        if (tt_mem_readable(exp_dir + 16, 4))
+                            exp_base = rd32(exp_dir + 16);
+                    }
+                }
+
                 uint32_t thunk_rva = d.OriginalFirstThunk ? d.OriginalFirstThunk : d.FirstThunk;
                 uint64_t thunk_off = 0, thunk_end = 0;
                 if (thunk_rva && rva_to_file_offset(pe.sections, li.SizeOfImage, thunk_rva, thunk_off, &thunk_end)) {
                     uint64_t cur = thunk_off;
                     uint64_t limit = std::min<uint64_t>(thunk_end, thunk_off + (uint64_t)16384u * thunk_size);
+                    uint64_t idx = 0;
                     while (cur + thunk_size <= limit) {
                         uint64_t tv = pe.is_pe64 ? rd64(li.MappedAddress + cur) : (uint64_t)rd32(li.MappedAddress + cur);
                         cur += thunk_size;
@@ -1856,9 +1918,13 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                         char ord_buf[32];
                         std::string func_name;
                         const char *sym_name = nullptr;
+                        ULONG_PTR bound_va = 0;
                         if (tv & ord_flag) {
-                            snprintf(ord_buf, sizeof ord_buf, "Ordinal%u", (unsigned)(tv & 0xFFFFu));
+                            unsigned ord = (unsigned)(tv & 0xFFFFu);
+                            unsigned ord_idx = (ord >= exp_base) ? (ord - exp_base) : ord;
+                            snprintf(ord_buf, sizeof ord_buf, "Ordinal%x", ord_idx);
                             sym_name = ord_buf;
+                            if (dep_mod && k32_gpa) bound_va = (ULONG_PTR)k32_gpa(dep_mod, (const char *)(uintptr_t)ord);
                         } else {
                             uint64_t ibn_off = 0, ibn_end = 0;
                             if (tv <= UINT32_MAX &&
@@ -1866,14 +1932,18 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                                 ibn_off + 2u < ibn_end &&
                                 read_bounded_cstr(li.MappedAddress, ibn_end, ibn_off + 2u, func_name)) {
                                 sym_name = func_name.c_str();
+                                if (dep_mod && k32_gpa) bound_va = (ULONG_PTR)k32_gpa(dep_mod, sym_name);
                             }
                         }
                         if (sym_name) {
+                            if (!bound_va) bound_va = (ULONG_PTR)(pe.image_base + (d.FirstThunk ? d.FirstThunk : thunk_rva) + idx * thunk_size);
                             /* BindImportProcedure = 6 */
-                            StatusRoutine(6, li.ModuleName, resolved_dll.c_str(), 0, (ULONG_PTR)sym_name);
+                            StatusRoutine(6, li.ModuleName, resolved_dll.c_str(), bound_va, (ULONG_PTR)sym_name);
                         }
+                        idx++;
                     }
                 }
+                if (dep_loaded && dep_mod && k32_fl) k32_fl(dep_mod);
             }
         }
     }
