@@ -1778,10 +1778,13 @@ static WINAPI int tt_GetSystemDEPPolicy(void) { return 1; }       /* AlwaysOn */
  * 32 MiB returns short and a signal can interrupt a large one (bug: either failed the call). A bad buffer: FALSE */
 static bool fill_random(void *buf, size_t n)
 {
+    extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
+    bool cow_tried = false;
     for (uint8_t *p = (uint8_t *)buf; n;) {
         long r = syscall(SYS_getrandom, p, n, 0);
-        if (r > 0) { p += r; n -= (size_t)r; }
+        if (r > 0) { p += r; n -= (size_t)r; cow_tried = false; }
         else if (r < 0 && errno == EINTR) continue;
+        else if (r < 0 && errno == EFAULT && !cow_tried && tt_vm_cow_materialize(p, n)) { cow_tried = true; continue; }
         else return false;
     }
     return true;

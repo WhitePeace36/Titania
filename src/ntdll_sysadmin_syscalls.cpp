@@ -840,6 +840,8 @@ static WINAPI NTSTATUS tt_NtLoadKey3(const void *target, const void *source, ULO
     if (reserved || (flags & ~0xFFFFu)) return ST_INVALID_PARAMETER;
     HANDLE trust = nullptr, event = nullptr, token = nullptr;
     bool seen[4] = {};
+    uint8_t order[3] = {};
+    ULONG norder = 0;
     for (ULONG i = 0; i < ext_count; i++) {
         uint64_t type_word = 0;
         memcpy(&type_word, params.data() + i * 16, sizeof type_word);
@@ -849,18 +851,28 @@ static WINAPI NTSTATUS tt_NtLoadKey3(const void *target, const void *source, ULO
         memcpy(&h, params.data() + i * 16 + 8, sizeof h);
         if (type < 1 || type > 3 || seen[type]) return ST_INVALID_PARAMETER;
         seen[type] = true;
+        order[norder++] = type;
         if (type == 1) trust = h;
         else if (type == 2) event = h;
         else token = h;
     }
-    if (token) {
-        if (tt_is_pseudo_token(token)) {
-            if (token == (HANDLE)(LONG_PTR)-5 && (!tt_thread_has_teb() || !tt_current()->imp_token))
-                return ST_NO_TOKEN;
-        } else {
-            tt::Ref r;
-            if (NTSTATUS e = tt_nt_ref(token, TT_OBJ_CUSTOM, r)) return e;
-            if (r->u.custom.kind != TOKEN_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    /* Win11 26100 validates extended-parameter handles (trust key, event, token) before NtLoadKeyEx's
+     * SeRestorePrivilege check so pseudo/wrong-type handles return STATUS_OBJECT_TYPE_MISMATCH under UAC. */
+    for (ULONG i = 0; i < norder; i++) {
+        if (order[i] == 1 && trust) {
+            if (NTSTATUS e = key_handle(trust, 0)) return e;
+        } else if (order[i] == 2 && event) {
+            tt::Ref ev_ref;
+            if (NTSTATUS e = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return e;
+        } else if (order[i] == 3 && token) {
+            if (tt_is_pseudo_token(token)) {
+                if (token == (HANDLE)(LONG_PTR)-5 && (!tt_thread_has_teb() || !tt_current()->imp_token))
+                    return ST_NO_TOKEN;
+            } else {
+                tt::Ref r;
+                if (NTSTATUS e = tt_nt_ref(token, TT_OBJ_CUSTOM, r)) return e;
+                if (r->u.custom.kind != TOKEN_KIND) return ST_OBJECT_TYPE_MISMATCH;
+            }
         }
     }
     static void *slot;

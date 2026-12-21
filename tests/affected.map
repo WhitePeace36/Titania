@@ -7910,3 +7910,7 @@ tests/test_wave_x_cow_ntdll_1439.c ^test_wave_x_cow_ntdll_1439\b
 src/propsheet.cpp              ^wave_y_comctl_advapi_1439\b
 src/treeview.cpp               ^wave_y_comctl_advapi_1439\b
 tests/test_wave_y_comctl_advapi_1439.c ^wave_y_comctl_advapi_1439\b
+src/kernel32.cpp               ^test_wave_ae_k32_vm_loader_1439\b
+src/file_map.cpp               ^test_wave_ae_k32_vm_loader_1439\b
+src/ntdll_sysadmin_syscalls.cpp ^test_wave_ae_k32_vm_loader_1439\b
+tests/test_wave_ae_k32_vm_loader_1439.c ^test_wave_ae_k32_vm_loader_1439\b

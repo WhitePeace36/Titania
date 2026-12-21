@@ -31,7 +31,13 @@ void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, v
 #define MFD_EXEC 0x0010U
 #endif
 namespace {
-struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; bool pe64; };
+struct pe_layout {
+    uint32_t image_size, headers, align;
+    uint64_t image_base;
+    uint16_t file_chars, dll_chars;
+    uint32_t reloc_rva, reloc_size;
+    bool pe64, has_cor;
+};
 /* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
 bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
 {
@@ -55,6 +61,12 @@ bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
     l->image_size = pe.size_of_image;
     l->headers = pe.size_of_headers;
     l->image_base = pe.image_base;
+    l->file_chars = pe.characteristics;
+    l->dll_chars = pe.dll_characteristics;
+    tt_pe_dir(&pe, 5 /* DIR_BASERELOC */, &l->reloc_rva, &l->reloc_size);
+    uint32_t cor_rva = 0, cor_sz = 0;
+    tt_pe_dir(&pe, 14 /* DIR_COM_DESCRIPTOR */, &cor_rva, &cor_sz);
+    l->has_cor = (cor_rva != 0 && cor_sz != 0);
     if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
     return true;
 }
@@ -84,8 +96,64 @@ DWORD win_prot_of_rwx(uint8_t m)
 std::map<uintptr_t, size_t> image_views;
 size_t image_views_n;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<tt_object *, uint64_t> sec_reloc_base;
+uint32_t sec_reloc_base_count;
+pthread_rwlock_t sec_reloc_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
+/* In-kernel base relocation for DYNAMIC_BASE SEC_IMAGE sections (Win11 MiRelocateImage):
+ * two-pass so an invalid relocation block never leaves dst partially mutated. */
+bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_t ohsize, uint16_t nsec,
+                             uint32_t hdr_size, uint32_t reloc_rva, uint32_t reloc_size, int64_t delta)
+{
+    if (!delta || !reloc_rva || !reloc_size) return true;
+    if (reloc_rva > img_size || reloc_size > img_size - reloc_rva) return false;
+    uint64_t sec_end = (uint64_t)pe + 24u + ohsize + 40ull * nsec;
+    uint64_t hdr_end = std::max<uint64_t>(0x40u, hdr_size);
+    static const uint8_t width[16] = { 0, 2, 2, 4, 2, 0, 0, 0, 0, 0, 8 };
+    for (int pass = 0; pass < 2; pass++) {
+        const uint8_t *p = dst + reloc_rva, *end = p + reloc_size;
+        while ((size_t)(end - p) >= 8u) {
+            uint32_t page = 0, blk = 0;
+            memcpy(&page, p, 4); memcpy(&blk, p + 4, 4);
+            if (!blk) break;
+            if (blk < 8u || blk > (size_t)(end - p) || page >= img_size) return false;
+            uint32_t count = (blk - 8u) / 2u;
+            uint16_t sbuf[256];
+            std::vector<uint16_t> vbuf;
+            uint16_t *e = count <= 256u ? sbuf : (vbuf.resize(count), vbuf.data());
+            if (count) memcpy(e, p + 8, (size_t)count * 2u);
+            for (uint32_t k = 0; k < count; k++) {
+                uint8_t ty = (uint8_t)(e[k] >> 12);
+                uint32_t off = e[k] & 0xFFFu;
+                uint8_t w = width[ty];
+                if (ty != 0 && !w) return false;
+                if (ty == 4 && k + 1u >= count) return false;
+                if (w) {
+                    if (off + w > img_size - page) return false;
+                    uint64_t lo = (uint64_t)page + off, hi = lo + w;
+                    if (lo < hdr_end || (lo < sec_end && hi > pe)) return false;
+                    if (pass == 1) {
+                        uint8_t *at = dst + page + off;
+                        if (ty == 1) { uint16_t v; memcpy(&v, at, 2); v = (uint16_t)(v + (uint16_t)((uint64_t)delta >> 16)); memcpy(at, &v, 2); }
+                        else if (ty == 2) { uint16_t v; memcpy(&v, at, 2); v = (uint16_t)(v + (uint16_t)(delta & 0xFFFF)); memcpy(at, &v, 2); }
+                        else if (ty == 3) { uint32_t v; memcpy(&v, at, 4); v += (uint32_t)delta; memcpy(at, &v, 4); }
+                        else if (ty == 4) {
+                            uint16_t hi16; memcpy(&hi16, at, 2);
+                            uint32_t v = ((uint32_t)hi16 << 16) + (uint32_t)(int32_t)(int16_t)e[k + 1] + (uint32_t)delta + 0x8000u;
+                            hi16 = (uint16_t)(v >> 16);
+                            memcpy(at, &hi16, 2);
+                        } else if (ty == 10) { uint64_t v; memcpy(&v, at, 8); v += (uint64_t)delta; memcpy(at, &v, 8); }
+                    }
+                }
+                if (ty == 4) k++;
+            }
+            p += blk;
+        }
+    }
+    return true;
+}
+
+void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
 {
     pe_layout l; std::vector<uint8_t> hdr;
     if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
@@ -95,10 +163,21 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
     if (req_len > SIZE_MAX - 0xFFF) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     size_t view_sz = req_len ? std::min(avail, (((size_t)req_len + 0xFFF) & ~(size_t)0xFFF)) : avail;
     if (!view_sz) { *err = ERROR_INVALID_PARAMETER; return NULL; }
+    const bool dyn_reloc = !no_exec && (l.dll_chars & 0x0040u /* IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE */) &&
+                           !(l.file_chars & 0x0001u /* IMAGE_FILE_RELOCS_STRIPPED */) &&
+                           l.align >= 0x1000 && !(l.align % 0x1000) && !l.has_cor;
+    uint64_t pref_base = l.image_base;
+    bool have_sec_base = false;
+    if (dyn_reloc && sec_obj && __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedRdLock lk(sec_reloc_lock);
+        auto it = sec_reloc_base.find(sec_obj);
+        if (it != sec_reloc_base.end()) { pref_base = it->second; have_sec_base = true; }
+    }
     /* address space from the runtime's allocator (kernel32.cpp): the preferred base when it is free (and off==0),
      * else the next free place on the allocation granularity, honoring hi_limit (zero_bits) if set */
     uint8_t *base = NULL;
     uintptr_t cap = (hi_limit && hi_limit < tt_max_app_address()) ? hi_limit : tt_max_app_address();
+    bool already_loaded = false;
     if (want) {
         if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
         base = (uint8_t *)tt_vm_map(want, view_sz, PROT_READ | PROT_WRITE, 0);
@@ -107,7 +186,6 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         /* If this PE image is already loaded in the current process (e.g. ntdll.dll/kernel32.dll whose on-disk
          * ImageBase 0x180000000 differs from its live loaded base), Windows relocates the second view away from
          * its preferred ImageBase so NtMapViewOfSection reports STATUS_IMAGE_NOT_AT_BASE. */
-        bool already_loaded = false;
         if (!off) {
             std::string fpath;
             if (tt_fd_path(fd, &fpath)) {
@@ -122,8 +200,8 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
                 }
             }
         }
-        if (!off && !already_loaded && !(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base <= cap && view_sz - 1 <= cap - l.image_base)
-            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)l.image_base, view_sz, PROT_READ | PROT_WRITE, 0);
+        if (!off && !already_loaded && !(pref_base & 0xFFFF) && pref_base >= 0x10000 && pref_base <= cap && view_sz - 1 <= cap - pref_base)
+            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)pref_base, view_sz, PROT_READ | PROT_WRITE, 0);
         if (!base && hi_limit && hi_limit < tt_max_app_address()) {
             for (int tries = 0; tries < 8 && !base; tries++) {
                 uintptr_t at = tt_vm_find(view_sz, 0, cap, 0x10000, false);
@@ -151,6 +229,19 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         }
         if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     }
+    uint64_t reloc_target = pref_base;
+    const uint64_t base_u64 = (uint64_t)(uintptr_t)base;
+    if (dyn_reloc && !already_loaded && !want && !off && !have_sec_base &&
+        (l.pe64 || base_u64 <= 0xFFFFFFFFull)) {
+        if (sec_obj) {
+            tt::ScopedWrLock lk(sec_reloc_lock);
+            auto [it, ins] = sec_reloc_base.try_emplace(sec_obj, base_u64);
+            if (ins) __atomic_add_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
+            reloc_target = it->second;
+        } else {
+            reloc_target = base_u64;
+        }
+    }
     uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
     auto fill_image = [&](uint8_t *dst) -> bool {
@@ -165,9 +256,21 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
             if (n > img_size - va) n = (uint32_t)(img_size - va);
             if (tt_pread_some(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         }
-        /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
-         * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003). */
         if (tt_builtin_image_view_fill(dst, img_size) < 0) { *err = 193 /* ERROR_BAD_EXE_FORMAT */; return false; }
+        /* Win11 26100: DYNAMIC_BASE SEC_IMAGE sections relocated away from preferred ImageBase get in-kernel
+         * .reloc fixups + updated OptionalHeader.ImageBase (so NtMapViewOfSection returns STATUS_SUCCESS);
+         * non-DYNAMIC_BASE or already-loaded images stay unrelocated and return STATUS_IMAGE_NOT_AT_BASE. */
+        if (dyn_reloc && reloc_target != l.image_base && (l.pe64 || reloc_target <= 0xFFFFFFFFull)) {
+            int64_t delta = (int64_t)(reloc_target - l.image_base);
+            if (apply_image_relocations(dst, img_size, pe, ohsize, nsec, l.headers, l.reloc_rva, l.reloc_size, delta)) {
+                if (l.pe64) {
+                    if ((size_t)pe + 24u + 32u <= img_size) memcpy(dst + pe + 24u + 24u, &reloc_target, 8);
+                } else {
+                    uint32_t b32 = (uint32_t)reloc_target;
+                    if ((size_t)pe + 24u + 32u <= img_size) memcpy(dst + pe + 24u + 28u, &b32, 4);
+                }
+            }
+        }
         return true;
     };
     if (!off && view_sz == img_size) {
@@ -318,6 +421,11 @@ static void file_map_track(tt_object *o, int fd, DWORD prot)
 void tt_file_map_track(tt_object *o, int fd, DWORD prot) { file_map_track(o, fd, prot); }
 void tt_file_map_untrack(tt_object *o)
 {
+    if (__atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedWrLock rl(sec_reloc_lock);
+        if (sec_reloc_base.erase(o))
+            __atomic_sub_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
+    }
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return;
     tt::ScopedWrLock l(file_map_lock);
     auto oit = file_map_by_obj.find(o);
@@ -722,7 +830,7 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
             return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);
         DWORD err = 0;
         bool no_exec = (sec_prot & 0x11000000u) == 0x11000000u;   /* SEC_IMAGE_NO_EXECUTE */
-        void *v = map_image_view(fd, addr, off, n, hi_limit, no_exec, &err);
+        void *v = map_image_view(fd, sec_obj, addr, off, n, hi_limit, no_exec, &err);
         if (!v) return fail(err);
         if (!off) {
             size_t view_sz = (size_t)std::min<uint64_t>(limit - off, ((uint64_t)n + 0xFFF) & ~(uint64_t)0xFFF);

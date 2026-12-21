@@ -3188,6 +3188,7 @@ else
 fi
 run "test_wave_x_cow_ntdll_1439 (Wave X 1439: CoW EFAULT siblings, pipe alertable NtCreateFile, i386 PE32+ NtQuerySection, pinned global atoms, overlapped read & QVM parity)" "TEST_WAVE_X_COW_NTDLL_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_x_cow_ntdll_1439.exe
 run "wave_y_comctl_advapi_1439 (Wave Y: PropertySheet show/paint Z-order & deferred PSN_QUERYINITIALFOCUS, TreeView visible TVM_SELECTITEM sync WM_PAINT)" "TEST_WAVE_Y_COMCTL_ADVAPI_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_y_comctl_advapi_1439.exe
+run "test_wave_ae_k32_vm_loader_1439 (Wave AE: fill_random CoW EFAULT, SEC_IMAGE DYNAMIC_BASE relocation, NtLoadKey3 handle precedence under UAC, NtMakePermanentObject)" "TEST_WAVE_AE_K32_VM_LOADER_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_ae_k32_vm_loader_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
