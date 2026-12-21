@@ -3176,6 +3176,7 @@ run "wave_s_conf_media_gl_1439 (Wave S: amstream PullSplitter DDAllocatorSample 
 run "test_hunt6_sibs_p0_b2_1438 (Hunt-6 Sibling Scanwave P0 Batch 2: COM live sets, cyclic JS, RTTI, MSXML/GDI+ iterative, mmio no-clobber, dirwatch nt_busy, NtSubmitIoRing, ATL)" "TEST_HUNT6_SIBS_P0_B2_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_sibs_p0_b2_1438.exe
 run "test_hunt6_wave_r_1439 (Wave R 1439: WS2 COW .bss recv EFAULT, getsockopt len TOCTOU, esent symlink/dir, pipe Dekker wake, marshal/mfreader vtable probes, writewatch EINTR)" "TEST_HUNT6_WAVE_R_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_r_1439.exe
 run "wave_t_conf_win32u_wsd_1439 (Wave T: Phase 1 Win11 conformance ddraw exclusive focus restore, wsdapi, dmloader, inetmib1, win32u)" "TEST_WAVE_T_CONF_WIN32U_WSD_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_t_conf_win32u_wsd_1439.exe
+run "wave_p_u32_d3d9_1439 (Wave P: explorer IShellDispatch2 vtable + AppCall, user32_misc/nonclient/listbox/combobox Win11 parity)" "TEST_WAVE_P_U32_D3D9_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_p_u32_d3d9_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

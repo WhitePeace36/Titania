@@ -3,12 +3,16 @@
 #include "nls.h"
 #include "proclist.h"
 #include "security_internal.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <new>
 #include <unordered_map>
 #ifndef TT_NOSP
@@ -113,6 +117,7 @@ HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;
 HANDLE input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
 int input_desktop_obj = 1;
 std::vector<std::pair<uint64_t, HANDLE>> thread_desktops;
+uint32_t thread_desktop_count = 0;
 std::unordered_map<HWND, int> window_desktops;
 bool has_extra_window_desktops = false;
 }
@@ -483,12 +488,16 @@ static WINAPI HANDLE tt_GetThreadDesktop(DWORD t)
 }
 void tt_user32::desktop_thread_exit(tt_thread *t)
 {
-    if (!t) return;
+    if (!t || !__atomic_load_n(&thread_desktop_count, __ATOMIC_ACQUIRE)) return;
     uint64_t ser = t->serial;
     tt::ScopedWrLock l(user_objects_lock);
-    thread_desktops.erase(std::remove_if(thread_desktops.begin(), thread_desktops.end(), [&](const auto &e) {
+    auto it = std::remove_if(thread_desktops.begin(), thread_desktops.end(), [&](const auto &e) {
         return e.first == ser;
-    }), thread_desktops.end());
+    });
+    if (it != thread_desktops.end()) {
+        thread_desktops.erase(it, thread_desktops.end());
+        __atomic_store_n(&thread_desktop_count, (uint32_t)thread_desktops.size(), __ATOMIC_RELEASE);
+    }
 }
 int tt_user32::get_input_desktop_obj(void)
 {
@@ -572,6 +581,7 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
     if (uh->obj != 1) __atomic_store_n(&has_custom_desktop, true, __ATOMIC_RELEASE);
     for (auto &e : thread_desktops) if (e.first == ser) { e.second = h; return TRUE; }
     thread_desktops.push_back({ ser, h });
+    __atomic_store_n(&thread_desktop_count, (uint32_t)thread_desktops.size(), __ATOMIC_RELEASE);
     return TRUE;
 }
 static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; return user_obj_open(name, false, true, FALSE, access, sa); }
@@ -1096,14 +1106,47 @@ static WINAPI UINT tt_GetCurrentMonitorTopologyId(void)
     return id ? id : 1;
 }
 static bool process_handle_ok(HANDLE p) { return p == (HANDLE)(LONG_PTR)-1 || tt::handle(p, TT_OBJ_PROCESS); }
-/* (audit 5.5: returned 0 for any handle.) A handle that is no process fails as on Windows. A valid process counts as
- * idle at once: Titania does not track when another process's GUI thread first waits for input (open item) */
+static bool proc_is_console_image(HANDLE p)
+{
+    auto o = tt::handle(p, TT_OBJ_PROCESS);
+    if (!o || !o->u.process.image || !o->u.process.image[0]) return false;
+    char *up = tt_win_to_unix(o->u.process.image);
+    if (!up) return false;
+    int fd = open(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    free(up);
+    if (fd < 0) return false;
+    struct stat st = {};
+    bool is_cui = false;
+    uint8_t dos[64];
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 160 &&
+        tt_pread_all(fd, dos, sizeof dos, 0) && dos[0] == 'M' && dos[1] == 'Z') {
+        uint32_t lfanew = 0;
+        memcpy(&lfanew, dos + 60, 4);
+        uint8_t pe[24 + 70];
+        if (lfanew <= (uint32_t)st.st_size && (uint64_t)st.st_size - lfanew >= sizeof pe &&
+            tt_pread_all(fd, pe, sizeof pe, (uint64_t)lfanew) &&
+            pe[0] == 'P' && pe[1] == 'E' && pe[2] == 0 && pe[3] == 0) {
+            uint16_t magic = 0, subsys = 0;
+            memcpy(&magic, pe + 24, 2);
+            memcpy(&subsys, pe + 24 + 68, 2);
+            if ((magic == 0x10bu || magic == 0x20bu) && subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */)
+                is_cui = true;
+        }
+    }
+    close(fd);
+    return is_cui;
+}
+/* (audit 5.5: returned 0 for any handle.) A handle that is no process fails as on Windows. Console processes
+ * have no GUI startup event and fail with WAIT_FAILED on Win11; GUI processes count as idle at once. */
 static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
 {
     (void)ms;
     if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     extern bool tt_spawn_ended(HANDLE h);
-    if (p != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    if (p != (HANDLE)(LONG_PTR)-1 && (tt_spawn_ended(p) || proc_is_console_image(p))) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
     return 0;
 }
 /* IsImmersiveProcess: no process here is a UWP (immersive) app. Like Windows it needs a process handle with query
@@ -1658,29 +1701,37 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
         if ((flags & 1 /* CWP_SKIPINVISIBLE */) && !c->visible) return false;
         if ((flags & 2 /* CWP_SKIPDISABLED */) && !c->enabled) return false;
         if ((flags & 4 /* CWP_SKIPTRANSPARENT */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
-        if (real && is_groupbox(c)) return false;
         return on_window(c, pt);
     };
     if (p) {
-        HWND hit = NULL;
+        HWND hit = NULL, groupbox = NULL;
         pthread_mutex_lock(&win_lock);
         for (tt_window *c = p->first_child; c; c = c->next_sib) {
-            if (!c->destroyed && c->parent == parent && match(c)) { hit = c->hwnd; break; }
+            if (!c->destroyed && c->parent == parent && match(c)) {
+                if (real && is_groupbox(c)) { groupbox = c->hwnd; continue; }
+                hit = c->hwnd;
+                break;
+            }
         }
         pthread_mutex_unlock(&win_lock);
-        return hit ? hit : parent;
+        return hit ? hit : (groupbox ? groupbox : parent);
     }
     std::vector<HWND> kids;
     pthread_mutex_lock(&win_lock); sorted_children(parent, kids); pthread_mutex_unlock(&win_lock);
+    HWND groupbox = NULL;
     for (HWND k : kids) {
         tt_window *c = tt_window_get(k);
-        if (c && match(c)) return k;
+        if (c && match(c)) {
+            if (real && is_groupbox(c)) { groupbox = k; continue; }
+            return k;
+        }
     }
-    return parent;
+    return groupbox ? groupbox : parent;
 }
 HWND tt_user32::window_from_point(POINT pt)
 {
     tt_thread *me = tt_current();
+    LPARAM ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
         if (!c->visible || c->minimized || !on_window(c, pt)) return false;
         if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
@@ -1690,20 +1741,71 @@ HWND tt_user32::window_from_point(POINT pt)
         }
         return true;
     });
-    if (!w) return NULL;
-    for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
-        LONG ox, oy; client_origin(w, &ox, &oy);
-        POINT cp = { pt.x - ox, pt.y - oy };
-        tt_window *next = nullptr;
+    if (!w) {
+        /* Local children embedded under another process's top-level window */
+        std::vector<HWND> fparents;
         pthread_mutex_lock(&win_lock);
-        for (tt_window *c = w->first_child; c; c = c->next_sib) {
-            if (!c->destroyed && c->parent == w->hwnd && c->visible && on_window(c, cp)) { next = c; break; }
+        FOR_WINDOWS(c) {
+            if (!c->destroyed && c->visible && tt_is_child(c) && c->parent && c->parent != HWND_MESSAGE && !tt_window_get(c->parent)) {
+                if (std::find(fparents.begin(), fparents.end(), c->parent) == fparents.end())
+                    fparents.push_back(c->parent);
+            }
         }
         pthread_mutex_unlock(&win_lock);
-        if (!next || !next->enabled) break;
-        w = next;
+        for (HWND fp : fparents) {
+            tt_xwin_info xi;
+            if (!foreign(fp, &xi) || !xi.visible || !pt_in(xi.window, pt)) continue;
+            POINT cp = { pt.x - xi.client.left, pt.y - xi.client.top };
+            std::vector<HWND> kids;
+            pthread_mutex_lock(&win_lock);
+            sorted_children(fp, kids);
+            pthread_mutex_unlock(&win_lock);
+            for (HWND ch : kids) {
+                tt_window *c = tt_window_get(ch);
+                if (!c || c->destroyed || !c->visible || !on_window(c, cp)) continue;
+                if (me && c->thread == me) {
+                    if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
+                    c = tt_window_get(ch);
+                    if (!c || c->destroyed || !c->visible) continue;
+                }
+                if (!c->enabled) return fp;
+                w = c;
+                break;
+            }
+            if (w) break;
+            return fp;
+        }
+        if (!w) return NULL;
     }
-    return w->hwnd;
+    HWND cur_hwnd = w->hwnd;
+    for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
+        w = tt_window_get(cur_hwnd);
+        if (!w || w->destroyed) break;
+        LONG ox, oy; client_origin(w, &ox, &oy);
+        POINT cp = { pt.x - ox, pt.y - oy };
+        std::vector<HWND> cands;
+        pthread_mutex_lock(&win_lock);
+        for (tt_window *c = w->first_child; c; c = c->next_sib) {
+            if (!c->destroyed && c->parent == cur_hwnd && c->visible && on_window(c, cp))
+                cands.push_back(c->hwnd);
+        }
+        pthread_mutex_unlock(&win_lock);
+        tt_window *next = nullptr;
+        for (HWND ch : cands) {
+            tt_window *c = tt_window_get(ch);
+            if (!c || c->destroyed || !c->visible) continue;
+            if (me && c->thread == me) {
+                if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
+                c = tt_window_get(ch);
+                if (!c || c->destroyed || !c->visible) continue;
+            }
+            next = c;
+            break;
+        }
+        if (!next || !next->enabled) break;
+        cur_hwnd = next->hwnd;
+    }
+    return cur_hwnd;
 }
 static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
 /* the deepest visible, enabled descendant of w (or w) whose client area holds pt (screen coordinates) */
@@ -2503,32 +2605,32 @@ static WINAPI int tt_GetKeyboardType(int what)
     switch (what) { case 0: return 4; /* IBM enhanced 101/102-key */ case 1: return 0; case 2: return 12; /* function keys */ }
     return 0;
 }
-static pthread_mutex_t g_real_cls_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_real_cls_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_map<HWND, const char *> g_real_cls_map;
+static uint32_t g_real_cls_count = 0;
 
 extern "C" void tt_set_real_class(HWND h, const char *cls)
 {
     if (!h || !cls) return;
-    pthread_mutex_lock(&g_real_cls_lock);
-    if (g_real_cls_map.find(h) == g_real_cls_map.end()) g_real_cls_map[h] = cls;
-    pthread_mutex_unlock(&g_real_cls_lock);
+    tt::ScopedWrLock l(g_real_cls_lock);
+    if (g_real_cls_map.emplace(h, cls).second)
+        __atomic_add_fetch(&g_real_cls_count, 1, __ATOMIC_RELEASE);
 }
 
 extern "C" void tt_clear_real_class(HWND h)
 {
-    if (!h) return;
-    pthread_mutex_lock(&g_real_cls_lock);
-    g_real_cls_map.erase(h);
-    pthread_mutex_unlock(&g_real_cls_lock);
+    if (!h || !__atomic_load_n(&g_real_cls_count, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedWrLock l(g_real_cls_lock);
+    if (g_real_cls_map.erase(h))
+        __atomic_sub_fetch(&g_real_cls_count, 1, __ATOMIC_RELEASE);
 }
 
 extern "C" const char *tt_lookup_real_class(HWND h)
 {
-    pthread_mutex_lock(&g_real_cls_lock);
+    if (!h || !__atomic_load_n(&g_real_cls_count, __ATOMIC_ACQUIRE)) return nullptr;
+    tt::ScopedRdLock l(g_real_cls_lock);
     auto it = g_real_cls_map.find(h);
-    const char *r = (it != g_real_cls_map.end()) ? it->second : nullptr;
-    pthread_mutex_unlock(&g_real_cls_lock);
-    return r;
+    return (it != g_real_cls_map.end()) ? it->second : nullptr;
 }
 extern "C" bool tt_xproc_real_class(HWND h, char *out, size_t cap);
 

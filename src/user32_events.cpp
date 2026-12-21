@@ -4,7 +4,7 @@
 /* ------------------------------------------------------------------ DefWindowProc */
 
 LRESULT tt_nc_hittest(HWND h, POINT pt);                        /* nonclient.cpp */
-void tt_nc_paint(HWND h);
+void tt_nc_paint(HWND h, WPARAM wp = 1);
 LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
 bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
@@ -245,7 +245,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     switch (m) {
     case WM_NCCALCSIZE: if (w && lp) nc_calc(w, w->style, w->exstyle, (RECT *)lp); return 0;
-    case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h); return 0;
+    case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h, wp); return 0;
     case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
         return tt_nc_mouse(h, m, wp, lp);
     case WM_NCCREATE:

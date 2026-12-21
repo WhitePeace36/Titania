@@ -7823,3 +7823,10 @@ src/snmp_net_ext.cpp                     ^wave_t_conf_win32u_wsd_1439\b
 src/dmusic.cpp                           ^wave_t_conf_win32u_wsd_1439\b
 src/win32u_ext.cpp                       ^wave_t_conf_win32u_wsd_1439\b
 tests/test_wave_t_conf_win32u_wsd_1439.c ^wave_t_conf_win32u_wsd_1439\b
+src/explorer.cpp               ^wave_p_u32_d3d9_1439\b
+src/user32_misc.cpp            ^wave_p_u32_d3d9_1439\b
+src/user32_events.cpp          ^wave_p_u32_d3d9_1439\b
+src/nonclient.cpp              ^wave_p_u32_d3d9_1439\b
+src/controls.cpp               ^wave_p_u32_d3d9_1439\b
+src/combobox.cpp               ^wave_p_u32_d3d9_1439\b
+tests/test_wave_p_u32_d3d9_1439.c ^wave_p_u32_d3d9_1439\b

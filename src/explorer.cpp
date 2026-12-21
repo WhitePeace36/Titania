@@ -143,6 +143,13 @@ struct IShellDispatch2_ : IDispatch_ {
     virtual HRESULT WINAPI ControlPanelItem(WCHAR *) = 0;
     virtual HRESULT WINAPI IsRestricted(WCHAR *, WCHAR *, LONG *) = 0;
     virtual HRESULT WINAPI ShellExecute(WCHAR *, VAR, VAR, VAR, VAR) = 0;
+    virtual HRESULT WINAPI FindPrinter(WCHAR *, WCHAR *, WCHAR *) = 0;
+    virtual HRESULT WINAPI GetSystemInformation(WCHAR *, VAR *) = 0;
+    virtual HRESULT WINAPI ServiceStart(WCHAR *, VAR, VAR *) = 0;
+    virtual HRESULT WINAPI ServiceStop(WCHAR *, VAR, VAR *) = 0;
+    virtual HRESULT WINAPI IsServiceRunning(WCHAR *, VAR *) = 0;
+    virtual HRESULT WINAPI CanStartStopService(WCHAR *, VAR *) = 0;
+    virtual HRESULT WINAPI ShowBrowserBar(WCHAR *, VAR, VAR *) = 0;
 };
 struct TYPEATTR_exp {
     GUID guid; DWORD lcid, dwReserved; LONG memidConstructor, memidDestructor; WCHAR *lpstrSchema;
@@ -357,6 +364,13 @@ public:
         else if (show.vt == VT_I2 || show.vt == VT_UI2) sw = show.i2;
         return run(file, bstr_of(args), bstr_of(dir), bstr_of(verb), sw);
     }
+    HRESULT WINAPI FindPrinter(WCHAR *, WCHAR *, WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetSystemInformation(WCHAR *, VAR *r) override { if (r && tt_mem_writable(r, sizeof(*r))) memset(r, 0, sizeof(*r)); return E_NOTIMPL; }
+    HRESULT WINAPI ServiceStart(WCHAR *, VAR, VAR *r) override { if (r && tt_mem_writable(r, sizeof(*r))) memset(r, 0, sizeof(*r)); return E_NOTIMPL; }
+    HRESULT WINAPI ServiceStop(WCHAR *, VAR, VAR *r) override { if (r && tt_mem_writable(r, sizeof(*r))) memset(r, 0, sizeof(*r)); return E_NOTIMPL; }
+    HRESULT WINAPI IsServiceRunning(WCHAR *, VAR *r) override { if (r && tt_mem_writable(r, sizeof(*r))) memset(r, 0, sizeof(*r)); return E_NOTIMPL; }
+    HRESULT WINAPI CanStartStopService(WCHAR *, VAR *r) override { if (r && tt_mem_writable(r, sizeof(*r))) memset(r, 0, sizeof(*r)); return E_NOTIMPL; }
+    HRESULT WINAPI ShowBrowserBar(WCHAR *, VAR, VAR *r) override { if (r && tt_mem_writable(r, sizeof(*r))) memset(r, 0, sizeof(*r)); return E_NOTIMPL; }
 private:
     static HRESULT run(const WCHAR *file, const WCHAR *args, const WCHAR *dir, const WCHAR *verb, int show)
     {
@@ -552,7 +566,7 @@ struct ExpDispRef {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             IDispatch_ *p = ptr;
             delete this;
-            if (p) p->Release();
+            if (p) { tt::AppCall app; p->Release(); }
         }
     }
 };
@@ -621,7 +635,7 @@ public:
         }
         if (snap) {
             IDispatch_ *d = snap->ptr;
-            if (d) d->AddRef();
+            if (d) { tt::AppCall app; d->AddRef(); }
             snap->drop();
             if (d) { *o = d; return S_OK; }
         }
@@ -637,7 +651,7 @@ public:
         if (disp) {
             ref = new (std::nothrow) ExpDispRef(disp);
             if (!ref) return E_OUTOFMEMORY;
-            disp->AddRef();
+            { tt::AppCall app; disp->AddRef(); }
         }
         tt::ScopedLock l(g_sw_lock);
         LONG cookie = g_sw_next_cookie++;
@@ -727,7 +741,7 @@ public:
         if ((opts & 1 /* SWFO_NEEDDISPATCH */) && snap) {
             if (!out) { snap->drop(); return E_POINTER; }
             IDispatch_ *d = snap->ptr;
-            if (d) d->AddRef();
+            if (d) { tt::AppCall app; d->AddRef(); }
             *out = d;
         }
         if (snap) snap->drop();

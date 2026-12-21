@@ -63,7 +63,7 @@ LRESULT tt_nc_hittest(HWND h, POINT pt)
     return HTNOWHERE;   /* the client edge, or a non-client area the window made itself */
 }
 
-void tt_nc_paint(HWND h)
+void tt_nc_paint(HWND h, WPARAM wp)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !w->visible) return;
@@ -72,6 +72,27 @@ void tt_nc_paint(HWND h)
     if (!(child && n.border > 0) && rect_empty(n.caption) && rect_empty(n.menu) && rect_empty(n.edge) && rect_empty(n.vscroll) && rect_empty(n.hscroll)) return;
     window_dc d(h, true);
     if (!d.dc) return;
+    HANDLE clip = nullptr;
+    POINT orig = window_origin(w);
+    if (wp > 1) {
+        UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
+        UI("gdi32", CombineRgn, int (WINAPI *)(HANDLE, HANDLE, HANDLE, int));
+        UI("gdi32", OffsetRgn, int (WINAPI *)(HANDLE, int, int));
+        UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
+        UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+        if (CreateRectRgn_ && CombineRgn_ && OffsetRgn_ && SelectClipRgn_ && DeleteObject_) {
+            HANDLE tmp = CreateRectRgn_(0, 0, 0, 0);
+            if (tmp) {
+                if (CombineRgn_(tmp, (HANDLE)wp, nullptr, 5 /* RGN_COPY */) != 0) {
+                    OffsetRgn_(tmp, -orig.x, -orig.y);
+                    SelectClipRgn_(d.dc, tmp);
+                    clip = tmp;
+                } else {
+                    DeleteObject_(tmp);
+                }
+            }
+        }
+    }
     gdi g(d.dc);
     RECT wr = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
     if (child && n.border > 0) {
@@ -99,10 +120,35 @@ void tt_nc_paint(HWND h)
     }
     if (!rect_empty(n.menu)) tt_menu_paint_bar(h, d.dc, n.menu);
     if (!rect_empty(n.edge)) g.edge(n.edge, 0xA /* EDGE_SUNKEN */, 0xF);
+    bool unclip_scroll = false;
+    if (clip) {
+        UI("gdi32", RectInRegion, BOOL (WINAPI *)(HANDLE, const RECT *));
+        UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
+        UI("uxtheme", IsThemeActive, BOOL (WINAPI *)(void));
+        POINT cur = {};
+        if (RectInRegion_ && GetCursorPos_ && (!IsThemeActive_ || IsThemeActive_()) && GetCursorPos_(&cur)) {
+            POINT p = { cur.x - orig.x, cur.y - orig.y };
+            if ((!rect_empty(n.hscroll) && RectInRegion_(clip, &n.hscroll) && pt_in(n.hscroll, p)) ||
+                (!rect_empty(n.vscroll) && RectInRegion_(clip, &n.vscroll) && pt_in(n.vscroll, p))) {
+                UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
+                if (SelectClipRgn_) { SelectClipRgn_(d.dc, nullptr); unclip_scroll = true; }
+            }
+        }
+    }
     tt_scroll_paint_nc(h, d.dc);
+    if (unclip_scroll) {
+        UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
+        if (SelectClipRgn_) SelectClipRgn_(d.dc, clip);
+    }
     if (!rect_empty(n.sizebox)) {
         g.fill(n.sizebox, sysbrush(COLOR_BTNFACE));
         if (!child && (w->style & WS_THICKFRAME_)) g.fctl(n.sizebox, 3 /* DFC_SCROLL */, 8 /* DFCS_SCROLLSIZEGRIP */);
+    }
+    if (clip) {
+        UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
+        UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+        if (SelectClipRgn_) SelectClipRgn_(d.dc, nullptr);
+        if (DeleteObject_) DeleteObject_(clip);
     }
 }
 

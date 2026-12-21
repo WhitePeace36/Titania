@@ -554,7 +554,41 @@ static void select_only(listbox *b, int i)
     sel_set_all(b, false);
     if (i >= 0 && i < count(b)) sel_set(b, i, true);
 }
-static int set_cur(listbox *b, int i, bool by_user)
+static void draw_od_item(listbox *b, HDC dc, const RECT &c, bool disabled, int idx, UINT action, bool sel, bool foc, bool ctlcolor)
+{
+    if (idx < b->top || idx >= count(b)) return;
+    int y = 0;
+    for (int k = b->top; k < idx; k++) y += height_of(b, k);
+    if (y >= c.bottom) return;
+    if (ctlcolor) {
+        send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
+        if (b->dead) return;
+    }
+    RECT r = { c.left, y, c.right, y + height_of(b, idx) };
+    DRAWITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)idx, action,
+        (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
+        b->hwnd, dc, r, idx < (int)b->items.size() ? b->items[idx].data : 0 };
+    send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
+}
+static void draw_focus_item(listbox *b, int idx, bool foc)
+{
+    if (!b->redraw || !owner_draw(b) || !b->parent || idx < 0 || idx >= count(b)) return;
+    U32(BOOL (WINAPI *)(HWND), IsWindowVisible);
+    U32(HDC (WINAPI *)(HWND), GetDC);
+    U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
+    if (!IsWindowVisible_ || !IsWindowVisible_(b->hwnd) || !GetDC_ || !ReleaseDC_) return;
+    if (HDC dc = GetDC_(b->hwnd)) {
+        RECT c; client_rect(b->hwnd, &c);
+        typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
+        if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
+        tt_window *w = tt_window_get(b->hwnd);
+        bool disabled = w && !w->enabled;
+        bool sel = multi(b) ? sel_get(b, idx) : idx == b->cur;
+        draw_od_item(b, dc, c, disabled, idx, 4 /* ODA_FOCUS */, sel, foc, false);
+        ReleaseDC_(b->hwnd, dc);
+    }
+}
+static int set_cur(listbox *b, int i, bool by_user, bool defer_notify = false)
 {
     int prev = b->cur;
     if (i < -1 || i >= count(b)) i = -1;
@@ -568,35 +602,34 @@ static int set_cur(listbox *b, int i, bool by_user)
         U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
         if (IsWindowVisible_ && IsWindowVisible_(b->hwnd) && GetDC_ && ReleaseDC_) {
             if (HDC dc = GetDC_(b->hwnd)) {
-                send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
-                if (!b->dead && owner_draw(b) && b->parent) {
+                if (owner_draw(b) && b->parent) {
                     RECT c; client_rect(b->hwnd, &c);
                     typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
                     if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
                     tt_window *w = tt_window_get(b->hwnd);
                     bool disabled = w && !w->enabled;
-                    auto draw_od = [&](int idx, bool sel) {
-                        if (idx < b->top || idx >= count(b)) return;
-                        int y = 0;
-                        for (int k = b->top; k < idx; k++) y += height_of(b, k);
-                        if (y >= c.bottom) return;
-                        RECT r = { c.left, y, c.right, y + height_of(b, idx) };
-                        bool foc = b->focused && idx == b->caret;
-                        DRAWITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)idx, 2 /* ODA_SELECT */,
-                            (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
-                            b->hwnd, dc, r, idx < (int)b->items.size() ? b->items[idx].data : 0 };
-                        send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
-                    };
-                    if (prev >= 0 && prev != i) draw_od(prev, false);
-                    if (!b->dead && i >= 0) draw_od(i, true);
+                    if (b->focused && prev >= 0 && prev != i) draw_od_item(b, dc, c, disabled, prev, 4 /* ODA_FOCUS */, true, false, false);
+                    if (!b->dead && prev >= 0 && prev != i) draw_od_item(b, dc, c, disabled, prev, 2 /* ODA_SELECT */, false, false, true);
+                    if (!b->dead && i >= 0) draw_od_item(b, dc, c, disabled, i, 2 /* ODA_SELECT */, true, false, true);
+                    if (!b->dead && b->focused && i >= 0) draw_od_item(b, dc, c, disabled, i, 4 /* ODA_FOCUS */, true, true, false);
+                } else {
+                    send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
                 }
                 ReleaseDC_(b->hwnd, dc);
                 if (b->dead) return LB_ERR;
             }
         }
     }
+    if (i >= 0) {
+        U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
+        if (NotifyWinEvent_) {
+            NotifyWinEvent_(0x8005 /* EVENT_OBJECT_FOCUS */, b->hwnd, -4 /* OBJID_CLIENT */, i + 1);
+            if (!b->dead) NotifyWinEvent_(0x8006 /* EVENT_OBJECT_SELECTION */, b->hwnd, -4 /* OBJID_CLIENT */, i + 1);
+        }
+        if (b->dead) return LB_ERR;
+    }
     redraw(b);
-    if (by_user && !(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
+    if (by_user && !defer_notify && !(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
     return i < 0 && !by_user ? LB_ERR : i;
 }
 
@@ -708,7 +741,7 @@ static void select_range(listbox *b, int a, int z, bool on)
     }
     for (int i = a; i <= z; i++) sel_set(b, i, on);
 }
-static void click(listbox *b, int i, WPARAM keys, bool from_key = false)
+static void click(listbox *b, int i, WPARAM keys, bool from_key = false, bool defer_notify = false)
 {
     if (i < 0) return;
     if (multi(b)) {
@@ -733,7 +766,7 @@ static void click(listbox *b, int i, WPARAM keys, bool from_key = false)
     }
     ensure_visible(b, i);
     redraw(b);
-    if (!(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
+    if (!defer_notify && !(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
 }
 
 static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
@@ -1049,7 +1082,20 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0005: set_top(b, b->top); update_hscroll(b); return 0;                  /* WM_SIZE */
     case 0x0087: return 0x0001 | 0x0080 /* DLGC_WANTARROWS | DLGC_WANTCHARS */;    /* WM_GETDLGCODE */
-    case 0x0007: b->focused = true; redraw(b); notify(b, LBN_SETFOCUS); return 0;   /* WM_SETFOCUS */
+    case 0x0007: {                                                                 /* WM_SETFOCUS */
+        b->focused = true;
+        int fi = multi(b) ? b->caret : b->cur;
+        if (fi < 0 && count(b) > 0) fi = 0;
+        draw_focus_item(b, fi, true);
+        if (!lb_alive(h, b)) return 0;
+        redraw(b);
+        notify(b, LBN_SETFOCUS);
+        if (!lb_alive(h, b)) return 0;
+        U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
+        if (NotifyWinEvent_ && fi >= 0 && fi < count(b))
+            NotifyWinEvent_(0x8005 /* EVENT_OBJECT_FOCUS */, b->hwnd, -4 /* OBJID_CLIENT */, fi + 1);
+        return 0;
+    }
     case 0x0008: {                                                                 /* WM_KILLFOCUS */
         b->focused = false;
         bool was_cap = b->captured;
@@ -1071,10 +1117,19 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0201: {                                                                 /* WM_LBUTTONDOWN */
         U32(HWND (WINAPI *)(HWND), SetCapture);
         U32(HWND (WINAPI *)(HWND), SetFocus);
-        if (SetCapture_) { SetCapture_(h); b->captured = true; }
         if (SetFocus_) SetFocus_(h);
         if (!lb_alive(h, b)) return 0;
-        click(b, item_at(b, (short)HIWORD(lp)), wp);
+        int idx = item_at(b, (short)HIWORD(lp));
+        if (b->parent && !(b->style & 0x8000 /* LBS_COMBOBOX */)) {
+            LRESULT tr = send(b->parent, 0x0131 /* WM_LBTRACKPOINT */, (WPARAM)(idx >= 0 ? idx : 0), lp);
+            if (!lb_alive(h, b) || tr == 2) return 0;
+        }
+        if (SetCapture_) { SetCapture_(h); b->captured = true; }
+        bool defer = !(b->style & 0x8000 /* LBS_COMBOBOX */);
+        if (idx >= 0) {
+            if (!multi(b)) set_cur(b, idx, true, defer);
+            else click(b, idx, wp, false, defer);
+        }
         return 0;
     }
     case 0x0202:                                                                   /* WM_LBUTTONUP */
@@ -1083,6 +1138,8 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             U32(HWND (WINAPI *)(void), GetCapture);
             U32(BOOL (WINAPI *)(void), ReleaseCapture);
             if (GetCapture_ && ReleaseCapture_ && GetCapture_() == h) ReleaseCapture_();
+            if (!lb_alive(h, b)) return 0;
+            if (!(b->style & 0x8000 /* LBS_COMBOBOX */) && !(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
         }
         return 0;
     case 0x0215: b->captured = false; return 0;                                    /* WM_CAPTURECHANGED */

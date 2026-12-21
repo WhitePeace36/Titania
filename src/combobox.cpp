@@ -71,6 +71,7 @@ struct Combo : tt::ctl_base {
     HWND hwnd, parent, edit, list;
     UINT style;
     bool unicode, dropped, extended_ui, focused, pressed, resizing, v6;
+    bool redraw = true;
     bool popup;         /* the open list is an xdg_popup (else a child) */
     DWORD cancel_tick;  /* when a click outside closed the popup list */
     DWORD search_tick;  /* incremental search timestamp for sorted CBS_DROPDOWNLIST */
@@ -208,12 +209,49 @@ void layout(Combo *c)
     } else set_pos(c->list, nullptr, 0, closed_h(c), lw, list_h(c), 0x14);
 }
 
-/* the field's text from the list's selection */
-void sync_text(Combo *c)
+void paint_field_now(Combo *c, int i)
 {
-    if (!c->edit) { invalidate(c->hwnd); return; }
+    if (c->edit || !c->redraw) return;
+    FN("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+    FN("user32", GetDC, HDC (WINAPI *)(HWND));
+    FN("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+    FN("user32", IsWindowEnabled, BOOL (WINAPI *)(HWND));
+    if (!IsWindowVisible_(c->hwnd)) return;
+    HDC dc = GetDC_(c->hwnd);
+    if (!dc) return;
+    if (c->parent) send(c->parent, 0x0133 /* WM_CTLCOLOREDIT */, (WPARAM)dc, (LPARAM)c->hwnd);
+    if (!c->dead && owner_draw(c) && c->parent) {
+        bool hot = c->focused && !c->dropped;
+        bool enabled = IsWindowEnabled_(c->hwnd);
+        RECT f = field_rect(c);
+        DRAWITEMSTRUCT_ di = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)i, 1 /* ODA_DRAWENTIRE */,
+                               (UINT)(0x1000 /* ODS_COMBOBOXEDIT */ | (hot ? 0x11 /* ODS_SELECTED | ODS_FOCUS */ : 0) | (enabled ? 0 : 4 /* ODS_DISABLED */)),
+                               c->hwnd, dc, f, i >= 0 ? (ULONG_PTR)send(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0 };
+        if (!c->dead) send(c->parent, 0x002B /* WM_DRAWITEM */, (WPARAM)ctl_id(c->hwnd), (LPARAM)&di);
+    }
+    ReleaseDC_(c->hwnd, dc);
+}
+/* the field's text from the list's selection */
+void sync_text(Combo *c, bool immediate_paint = false)
+{
     int i = cur(c);
-    if (i < 0) { send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)u"" : (LPARAM)""); return; }
+    if (!c->edit) {
+        if (immediate_paint && i >= 0) {
+            int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
+            if (n >= 0) {
+                void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
+                if (buf) { send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf); free(buf); }
+            }
+            if (!c->dead) paint_field_now(c, i);
+        }
+        if (!c->dead) invalidate(c->hwnd);
+        return;
+    }
+    if (i < 0) {
+        send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)u"" : (LPARAM)"");
+        if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
+        return;
+    }
     int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
     if (n < 0) return;
     void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
@@ -221,7 +259,7 @@ void sync_text(Combo *c)
     send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
     if (!c->dead) send(c->edit, 0x000C, 0, (LPARAM)buf);
     free(buf);
-    if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, -1);
+    if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
 }
 
 void drop(Combo *c, bool on)
@@ -402,10 +440,12 @@ LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
         LRESULT r = tt_call_proc_raw(old, h, m, wp, lp);
         return (pin.alive() && c->dropped) ? r | 0x4 /* DLGC_WANTALLKEYS */ : r;
     }
-    case 0x0007:   /* WM_SETFOCUS */
-        focus_change(c, true, (HWND)wp);
-        if (!pin.alive()) return 0;
-        break;
+    case 0x0007:   /* WM_SETFOCUS: let Edit run first and send EN_SETFOCUS to combo */
+        {
+            LRESULT r = tt_call_proc_raw(old, h, m, wp, lp);
+            if (pin.alive() && !c->focused) focus_change(c, true, (HWND)wp);
+            return r;
+        }
     case 0x0008:   /* WM_KILLFOCUS */
         focus_change(c, false, (HWND)wp);
         if (!pin.alive()) return 0;
@@ -612,8 +652,8 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     }
     case 0x014E: {                                                                                      /* CB_SETCURSEL */
         LRESULT r = send(c->list, LB_SETCURSEL, wp, 0);
-        if (r >= 0 || (int)wp == -1) sync_text(c);   /* out of range changes nothing (Win11 26100) */
-        if (c->dropped && r >= 0) send(c->list, LB_SETTOPINDEX, wp, 0);
+        if (r >= 0) send(c->list, LB_SETTOPINDEX, wp, 0);
+        if (!c->dead) sync_text(c, true);
         return r;
     }
     case 0x014F:                                                                                        /* CB_SHOWDROPDOWN */
@@ -684,26 +724,32 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     LRESULT r = combo_msg(c, m, wp, lp, &handled);
     if (handled) return r;
     switch (m) {
+    case 0x000B: c->redraw = wp != 0; break;                            /* WM_SETREDRAW */
     case 0x000F: paint(c); return 0;                                    /* WM_PAINT */
     case 0x0014: return 1;                                              /* WM_ERASEBKGND */
-    case 0x0005: if (!c->resizing) layout(c); return 0;                 /* WM_SIZE */
+    case 0x0005: {                                                      /* WM_SIZE: a drop-down combo clamps back to its closed height */
+        if (!c->resizing) {
+            int cx = (short)LOWORD_(lp), cy = (short)HIWORD_(lp);
+            if (drops(c) && !c->dropped) {
+                if (!owner_draw(c)) {
+                    int min_fh = font_height(c) + 2;
+                    if (c->field_h < min_fh && cy > min_fh + 2 * BORDER) c->field_h = min_fh;
+                }
+                if (cy > closed_h(c)) c->dropped_h = cy;
+                if (cy != closed_h(c)) {
+                    c->resizing = true;
+                    set_pos(h, nullptr, 0, 0, cx, closed_h(c), 0x16 /* SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE */);
+                    c->resizing = false;
+                }
+            }
+            layout(c);
+        }
+        return 0;
+    }
     case 0x007D: /* WM_STYLECHANGED */
         { FN("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT)); if (RedrawWindow_) RedrawWindow_(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0200 /* RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW */); return 0; }
     case 0x031A: /* WM_THEMECHANGED */
         { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); if (InvalidateRect_) InvalidateRect_(h, nullptr, TRUE); return 0; }
-    case 0x0046: {                                                      /* WM_WINDOWPOSCHANGING: a drop-down combo keeps its closed height */
-        if (!lp || !tt_mem_writable((void *)lp, sizeof(WINDOWPOS_))) return 0;
-        WINDOWPOS_ *p = (WINDOWPOS_ *)lp;
-        if (!c->resizing && drops(c) && !c->dropped && !(p->flags & 1 /* SWP_NOSIZE */)) {
-            if (!owner_draw(c)) {
-                int min_fh = font_height(c) + 2;
-                if (c->field_h < min_fh && p->cy > min_fh + 2 * BORDER) c->field_h = min_fh;
-            }
-            if (p->cy > closed_h(c)) c->dropped_h = p->cy;
-            if (p->cy != closed_h(c)) p->cy = closed_h(c);
-        }
-        return 0;
-    }
     case 0x0030:                                                        /* WM_SETFONT */
         c->font = (HANDLE)wp;
         if (c->edit) send(c->edit, m, wp, 0);
@@ -822,7 +868,8 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             } else if (code == 2 /* LBN_DBLCLK */) notify(c, CBN_DBLCLK);
             else if (code == 4 /* LBN_SETFOCUS: keep the focus on the field */) set_focus(c->edit ? c->edit : h);
         } else if (from == c->edit && c->edit) {
-            if (code == 0x300 /* EN_CHANGE */) {
+            if (code == 0x100 /* EN_SETFOCUS */) focus_change(c, true, nullptr);
+            else if (code == 0x300 /* EN_CHANGE */) {
                 notify(c, CBN_EDITCHANGE);
                 if (c->dropped) {   /* the list follows what is typed */
                     int n = (int)send(c->edit, 0x000E, 0, 0);
