@@ -4063,14 +4063,20 @@ public:
             return S_OK;
         }
 
-        if (kind_ == ProtoKind::Mk) {
-            if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
-                DWORD bindf = 0;
-                uint8_t bi[128] = {};
-                ULONG cb = TT_64 ? 128 : 84;
-                memcpy(bi, &cb, sizeof cb);
-                pOIBindInfo->GetBindInfo(&bindf, bi);
+        auto query_bind_info = [](IInternetBindInfo_m *bi_iface) {
+            if (!bi_iface || !probe_com_obj(bi_iface)) return;
+            DWORD bindf = 0;
+            alignas(8) uint8_t bi[128] = {};
+            ULONG cb = TT_64 ? 128 : 84;
+            memcpy(bi, &cb, sizeof cb);
+            if (bi_iface->GetBindInfo(&bindf, bi) >= 0) {
+                if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                    rel(bi);
             }
+        };
+
+        if (kind_ == ProtoKind::Mk) {
+            query_bind_info(pOIBindInfo);
             if (!starts_with_ci(url, u"mk:")) return INET_E_INVALID_URL_m;
             if (pOIProtSink) {
                 static const WCHAR kEmpty[] = { 0 };
@@ -4100,13 +4106,7 @@ public:
         /* Network protocols (http/https/ftp/gopher): query bind info, then connect via wininet so unreachable hosts fail instead of faking S_OK */
         std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
         if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
-        if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
-            DWORD bindf = 0;
-            uint8_t bi[128] = {};
-            ULONG cb = TT_64 ? 128 : 84;
-            memcpy(bi, &cb, sizeof cb);
-            pOIBindInfo->GetBindInfo(&bindf, bi);
-        }
+        query_bind_info(pOIBindInfo);
         auto iopen = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
         auto isetopt = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD)>("wininet", "InternetSetOptionW");
         auto iopenurl = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");

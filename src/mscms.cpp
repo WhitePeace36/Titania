@@ -499,7 +499,22 @@ char *srgb_path(void)
     if (dir.empty()) return nullptr;
     std::string p = dir + "/" SRGB_NAME;
     struct stat st;
-    if (stat(p.c_str(), &st)) {
+    bool need_write = (stat(p.c_str(), &st) != 0);
+    bool upgrade_v4 = false;
+    if (!need_write && st.st_size >= 12) {
+        int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            BYTE hdr[12] = {};
+            ssize_t nr;
+            do { nr = read(fd, hdr, sizeof hdr); } while (nr < 0 && errno == EINTR);
+            if (nr == (ssize_t)sizeof hdr && memcmp(hdr + 4, "lcms", 4) == 0 && hdr[8] >= 4) {
+                need_write = true;
+                upgrade_v4 = true;
+            }
+            close(fd);
+        }
+    }
+    if (need_write) {
         /* Synthesize standard ICC v2.1 sRGB profile rather than copying variable host v4 profiles */
         std::vector<BYTE> d = build_srgb_icc_profile();
         /* atomic stage so concurrent prefix starts never read a half-written profile */
@@ -508,7 +523,10 @@ char *srgb_path(void)
         snprintf(tmp_name, sizeof tmp_name, ".srgb-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
         std::string tmp = dir + "/" + tmp_name;
         bool ok = write_file_raw(tmp.c_str(), d);
-        if (ok && link(tmp.c_str(), p.c_str()) && errno != EEXIST) ok = !rename(tmp.c_str(), p.c_str());
+        if (ok) {
+            if (upgrade_v4) ok = !rename(tmp.c_str(), p.c_str());
+            else if (link(tmp.c_str(), p.c_str()) && errno != EEXIST) ok = !rename(tmp.c_str(), p.c_str());
+        }
         unlink(tmp.c_str());
         if (!ok && stat(p.c_str(), &st)) return nullptr;
     }
@@ -1865,7 +1883,8 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR 
 
 static WINAPI BOOL tt_AssociateColorProfileWithDeviceA(LPCSTR machine, LPCSTR profile_name, LPCSTR device_name)
 {
-    if (!profile_name || !device_name || !tt_mem_readable(profile_name, 1) || !tt_mem_readable(device_name, 1)) {
+    if (!profile_name || !device_name || !tt_mem_readable(profile_name, 1) || !tt_mem_readable(device_name, 1) ||
+        !profile_name[0] || !device_name[0]) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

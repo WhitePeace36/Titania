@@ -116,6 +116,8 @@ static void test_mscms(void)
     SetLastError(0xdeadbeef);
     CHECK(!pAssocA("machine", NULL, "dev") && GetLastError() == ERROR_INVALID_PARAMETER, "Assoc(machine, NULL, dev) err=%lu", (unsigned long)GetLastError());
     SetLastError(0xdeadbeef);
+    CHECK(!pAssocA("machine", "", "dev") && GetLastError() == ERROR_INVALID_PARAMETER, "Assoc(machine, empty, dev) err=%lu", (unsigned long)GetLastError());
+    SetLastError(0xdeadbeef);
     CHECK(!pAssocA("machine", std_prof, "dev") && GetLastError() == ERROR_NOT_SUPPORTED, "Assoc(machine, prof, dev) err=%lu", (unsigned long)GetLastError());
     SetLastError(0xdeadbeef);
     CHECK(!pDisassocA("machine", std_prof, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "Disassoc(machine, prof, NULL) err=%lu", (unsigned long)GetLastError());
@@ -132,6 +134,7 @@ static int g_ofn_got_toolbar = 0;
 static int g_ofn_got_sizebox = 0;
 static int g_ofn_min_clamped = 0;
 static int g_ofn_ctrl_moved = 0;
+static int g_ofn_ro_safe = 0;
 
 static UINT_PTR CALLBACK ofn_hook(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -181,6 +184,15 @@ static UINT_PTR CALLBACK ofn_hook(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
                         g_ofn_ctrl_moved = 1;
                 }
             }
+            /* Unprobed RO guest pointer safety for WM_GETMINMAXINFO / CDM_GETFOLDERIDLIST / CDM_GETFOLDERPATH */
+            void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+            if (ro) {
+                LRESULT r_mmi = SendMessageA(parent, WM_GETMINMAXINFO, 0, (LPARAM)ro);
+                LRESULT r_idl = SendMessageA(parent, CDM_GETFOLDERIDLIST, 512, (LPARAM)ro);
+                LRESULT r_fp  = SendMessageA(parent, CDM_GETFOLDERPATH, 512, (LPARAM)ro);
+                if (r_mmi == 0 && r_idl == -1 && r_fp == -1) g_ofn_ro_safe = 1;
+                VirtualFree(ro, 0, MEM_RELEASE);
+            }
             PostMessageA(parent, WM_COMMAND, IDCANCEL, 0);
         }
     }
@@ -197,6 +209,8 @@ typedef struct {
     int allow_ctrl_qi;
     int click_btn;
     int btn_clicked;
+    int chk_toggled;
+    int chk_focus_ok;
     int fv2_ok;
     int check_custom_ctrls;
     int custom_ctrls_ok;
@@ -276,7 +290,18 @@ static HRESULT WINAPI fd_change(IFileDialogEvents *iface, IFileDialog *pfd)
         }
     }
     if (hwnd && s->click_btn) {
+        /* BN_SETFOCUS must NOT toggle CheckButton or trigger PushButton click */
+        HWND c1 = find_child_by_text(hwnd, L"short_chk");
         HWND btn = find_child_by_text(hwnd, L"clickMe");
+        if (c1) SendMessageW(GetParent(c1), WM_COMMAND, MAKEWPARAM(10, BN_SETFOCUS), (LPARAM)c1);
+        if (btn) SendMessageW(GetParent(btn), WM_COMMAND, MAKEWPARAM(777, BN_SETFOCUS), (LPARAM)btn);
+        IFileDialogCustomize *pfdc = NULL;
+        if (SUCCEEDED(IFileDialog_QueryInterface(pfd, &IID_IFileDialogCustomize, (void **)&pfdc)) && pfdc) {
+            BOOL ch = TRUE;
+            if (SUCCEEDED(IFileDialogCustomize_GetCheckButtonState(pfdc, 10, &ch)) && !ch && s->chk_toggled == 0 && s->btn_clicked == 0)
+                s->chk_focus_ok = 1;
+            IFileDialogCustomize_Release(pfdc);
+        }
         if (btn) SendMessageW(btn, BM_CLICK, 0, 0);
     }
     if (hwnd) PostMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
@@ -295,12 +320,12 @@ static HRESULT WINAPI cev_qi(IFileDialogControlEvents *c, REFIID r, void **p) { 
 static ULONG WINAPI cev_addref(IFileDialogControlEvents *c) { return fd_addref(&sink_from_cev(c)->ev); }
 static ULONG WINAPI cev_release(IFileDialogControlEvents *c) { return fd_release(&sink_from_cev(c)->ev); }
 static HRESULT WINAPI cev_sel(IFileDialogControlEvents *c, IFileDialogCustomize *p, DWORD id, DWORD item) { (void)c; (void)p; (void)id; (void)item; return E_NOTIMPL; }
-static HRESULT WINAPI cev_chk(IFileDialogControlEvents *c, IFileDialogCustomize *p, DWORD id, BOOL ch) { (void)c; (void)p; (void)id; (void)ch; return E_NOTIMPL; }
+static HRESULT WINAPI cev_chk(IFileDialogControlEvents *c, IFileDialogCustomize *p, DWORD id, BOOL ch) { (void)p; (void)id; (void)ch; sink_from_cev(c)->chk_toggled++; return S_OK; }
 static HRESULT WINAPI cev_act(IFileDialogControlEvents *c, IFileDialogCustomize *p, DWORD id) { (void)c; (void)p; (void)id; return E_NOTIMPL; }
 static HRESULT WINAPI cev_btn(IFileDialogControlEvents *c, IFileDialogCustomize *pfdc, DWORD id)
 {
     FdSink *s = sink_from_cev(c);
-    if (id == 777) s->btn_clicked = 1;
+    if (id == 777) s->btn_clicked++;
     IServiceProvider *sp = NULL;
     if (SUCCEEDED(IFileDialogCustomize_QueryInterface(pfdc, &IID_IServiceProvider, (void **)&sp)) && sp) {
         IFolderView2 *fv2 = NULL;
@@ -337,6 +362,7 @@ static void test_comdlg32(void)
     CHECK(g_ofn_got_idlist, "CDM_GETFOLDERIDLIST failed");
     CHECK(g_ofn_got_toolbar, "ToolbarWindow32 check failed");
     CHECK(g_ofn_got_sizebox && g_ofn_min_clamped && g_ofn_ctrl_moved, "OFN_ENABLESIZING resize failed");
+    CHECK(g_ofn_ro_safe, "ofn_headless_wndproc RO lParam guard failed");
 
     /* IFileOpenDialog: GetResult preserves out-ptr on E_UNEXPECTED, lazy QI, events, custom controls, IFolderView2 */
     OleInitialize(NULL);
@@ -403,7 +429,9 @@ static void test_comdlg32(void)
         CHECK(sink.on_changing == 1 && sink.on_change == 1 && sink.on_type == 2,
               "with-types events: chgng=%d chg=%d type=%d", sink.on_changing, sink.on_change, sink.on_type);
         CHECK(sink.custom_ctrls_ok, "custom controls FloatNotifySink/RadioButtonList/multiline failed");
-        CHECK(sink.btn_clicked && sink.fv2_ok, "PushButton OnButtonClicked=%d IFolderView2=%d", sink.btn_clicked, sink.fv2_ok);
+        CHECK(sink.btn_clicked == 1 && sink.chk_toggled == 0 && sink.chk_focus_ok && sink.fv2_ok,
+              "PushButton clicks=%d chk_toggled=%d focus_ok=%d IFolderView2=%d",
+              sink.btn_clicked, sink.chk_toggled, sink.chk_focus_ok, sink.fv2_ok);
         IFileDialog_Unadvise(pfd, cookie);
         IFileDialog_Release(pfd);
     }
@@ -426,6 +454,39 @@ static UINT WINAPI abort_copy_cb(PVOID ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
 {
     if (n == SPFILENOTIFY_NEEDMEDIA || n == SPFILENOTIFY_COPYERROR) return FILEOP_ABORT;
     return SetupDefaultQueueCallbackA(ctx, n, p1, p2);
+}
+
+typedef struct {
+    PVOID def_ctx;
+    int arch_co_seen;
+    int plain_co_seen;
+} CoInstTrack;
+
+static UINT WINAPI coinst_track_cb(PVOID ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
+{
+    CoInstTrack *t = (CoInstTrack *)ctx;
+    if (n == SPFILENOTIFY_STARTCOPY && p1) {
+        const FILEPATHS_A *fp = (const FILEPATHS_A *)p1;
+        if (fp->Source && strstr(fp->Source, "w1418_co_arch.dat")) t->arch_co_seen++;
+        if (fp->Source && strstr(fp->Source, "w1418_co_plain.dat")) t->plain_co_seen++;
+    }
+    return SetupDefaultQueueCallbackA(t->def_ctx, n, p1, p2);
+}
+
+typedef struct {
+    HRESULT (WINAPI *pDSAddA)(PCSTR, PVOID, PVOID, WORD, PSTR, DWORD *);
+    const char *inf_path;
+    WORD arch;
+    HRESULT hr;
+} DsStressArg;
+
+static DWORD WINAPI ds_stress_thread(LPVOID p)
+{
+    DsStressArg *a = (DsStressArg *)p;
+    char out[MAX_PATH] = "";
+    DWORD sz = sizeof(out);
+    a->hr = a->pDSAddA(a->inf_path, NULL, NULL, a->arch, out, &sz);
+    return 0;
 }
 
 static void test_setupapi(void)
@@ -499,8 +560,11 @@ static void test_setupapi(void)
     SetupDiDestroyDeviceInfoList(q2);
 
     /* 3c. SetupCopyOEMInf + DriverStore + SetupQueryInfOriginalFileInformation + locked cat abort */
-    SYSTEM_INFO si;
+    SYSTEM_INFO si, nsi;
     GetSystemInfo(&si);
+    GetNativeSystemInfo(&nsi);
+    const char *arch_tok = (nsi.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64) ? "NTamd64" :
+                           (nsi.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL) ? "NTx86" : "NT";
     SetLastError(0xdeadbeef);
     CHECK(!SetupCopyOEMInfA("", NULL, 0, SP_COPY_NOOVERWRITE, NULL, 0, NULL, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND,
           "SetupCopyOEMInfA empty err=%lu", (unsigned long)GetLastError());
@@ -511,16 +575,19 @@ static void test_setupapi(void)
     CreateDirectoryA(dir, NULL);
     snprintf(infp, sizeof(infp), "%s\\w1418.inf", dir);
     snprintf(catp, sizeof(catp), "%s\\w1418.cat", dir);
-    write_str_file(infp,
+    char inf_buf[1024];
+    snprintf(inf_buf, sizeof(inf_buf),
         "[Version]\nSignature=\"$Chicago$\"\nCatalogFile=w1418.cat\nClass=System\n"
         "ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}\n"
-        "[Manufacturer]\nmfg1=mfg_s,NTamd64\n"
-        "[mfg_s.NTamd64]\ndesc1=dev_s,w1418_hwid\n"
-        "[dev_s.NTamd64]\nCopyFiles=fsec\n"
+        "[Manufacturer]\nmfg1=mfg_s,%s\n"
+        "[mfg_s.%s]\ndesc1=dev_s,w1418_hwid\n"
+        "[dev_s.%s]\nCopyFiles=fsec\n"
         "[fsec]\nw1418.cat\n"
         "[SourceDisksFiles]\nw1418.cat=1\n"
         "[SourceDisksNames]\n1=\n"
-        "[DestinationDirs]\nDefaultDestDir=11\n");
+        "[DestinationDirs]\nDefaultDestDir=11\n",
+        arch_tok, arch_tok, arch_tok);
+    write_str_file(infp, inf_buf);
 
     /* Missing catalog -> ERROR_NO_CATALOG_FOR_OEM_INF (0xE000022F), dest untouched */
     char dest[MAX_PATH];
@@ -566,17 +633,8 @@ static void test_setupapi(void)
         CHECK(pUninstOemA(fpart, 0, NULL), "SetupUninstallOEMInfA");
     }
 
-    /* Locked catalog causes SetupDiInstallDevice to fail with ERROR_OPERATION_ABORTED */
-    write_str_file(infp,
-        "[Version]\nSignature=\"$Chicago$\"\nCatalogFile=w1418.cat\nClass=System\n"
-        "ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}\n"
-        "[Manufacturer]\nmfg1=mfg_s,NTamd64\n"
-        "[mfg_s.NTamd64]\ndesc1=dev_s,w1418_hwid\n"
-        "[dev_s.NTamd64]\nCopyFiles=fsec\n"
-        "[fsec]\nw1418.cat\n"
-        "[SourceDisksFiles]\nw1418.cat=1\n"
-        "[SourceDisksNames]\n1=\n"
-        "[DestinationDirs]\nDefaultDestDir=11\n");
+    /* Locked catalog causes SetupDiInstallDevice to fail with ERROR_OPERATION_ABORTED (arch-aware INF) */
+    write_str_file(infp, inf_buf);
     HANDLE lock = CreateFileA(catp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(lock != INVALID_HANDLE_VALUE, "lock cat");
     set = SetupDiCreateDeviceInfoList(NULL, NULL);
@@ -602,6 +660,103 @@ static void test_setupapi(void)
     SetupTermDefaultQueueCallback(dp.InstallMsgHandlerContext);
     SetupDiRemoveDevice(set, &dev);
     SetupDiDestroyDeviceInfoList(set);
+
+    /* 3d. Arch-aware .CoInstallers precedence: when both [dev_s.<arch>.CoInstallers] and [dev_s.CoInstallers] exist, run ONLY decorated */
+    char co_arch_p[MAX_PATH] = "", co_plain_p[MAX_PATH] = "", co_infp[MAX_PATH] = "", co_out_dir[MAX_PATH] = "";
+    snprintf(co_arch_p, sizeof(co_arch_p), "%s\\w1418_co_arch.dat", dir);
+    snprintf(co_plain_p, sizeof(co_plain_p), "%s\\w1418_co_plain.dat", dir);
+    snprintf(co_infp, sizeof(co_infp), "%s\\w1418_co.inf", dir);
+    snprintf(co_out_dir, sizeof(co_out_dir), "%s\\co_out", dir);
+    CreateDirectoryA(co_out_dir, NULL);
+    write_str_file(co_arch_p, "arch_co");
+    write_str_file(co_plain_p, "plain_co");
+    char co_inf[1536];
+    snprintf(co_inf, sizeof(co_inf),
+        "[Version]\nSignature=\"$Chicago$\"\nClass=System\n"
+        "ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}\n"
+        "[Manufacturer]\nmfg1=mfg_s,%s\n"
+        "[mfg_s.%s]\ndesc1=dev_s,w1418_co_hwid\n"
+        "[dev_s.%s]\nCopyFiles=main_sec\n"
+        "[dev_s.%s.CoInstallers]\nCopyFiles=co_arch_sec\n"
+        "[dev_s.CoInstallers]\nCopyFiles=co_plain_sec\n"
+        "[main_sec]\n"
+        "[co_arch_sec]\nw1418_co_arch.dat\n"
+        "[co_plain_sec]\nw1418_co_plain.dat\n"
+        "[SourceDisksFiles]\nw1418_co_arch.dat=1\nw1418_co_plain.dat=1\n"
+        "[SourceDisksNames]\n1=\n"
+        "[DestinationDirs]\nDefaultDestDir=10,Temp\n",
+        arch_tok, arch_tok, arch_tok, arch_tok);
+    write_str_file(co_infp, co_inf);
+    set = SetupDiCreateDeviceInfoList(NULL, NULL);
+    memset(&dev, 0, sizeof(dev)); dev.cbSize = sizeof(dev);
+    static const char co_hwid[] = "w1418_co_hwid\0";
+    SetupDiCreateDeviceInfoA(set, "Root\\w1418_co\\1", &sys_cls, NULL, NULL, 0, &dev);
+    SetupDiSetDeviceRegistryPropertyA(set, &dev, SPDRP_HARDWAREID, (const BYTE *)co_hwid, sizeof(co_hwid));
+    SetupDiRegisterDeviceInfo(set, &dev, 0, NULL, NULL, NULL);
+    memset(&dp, 0, sizeof(dp)); dp.cbSize = sizeof(dp);
+    SetupDiGetDeviceInstallParamsA(set, &dev, &dp);
+    CoInstTrack track = { SetupInitDefaultQueueCallback(NULL), 0, 0 };
+    dp.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
+    dp.InstallMsgHandler = coinst_track_cb;
+    dp.InstallMsgHandlerContext = &track;
+    strcpy(dp.DriverPath, co_infp);
+    SetupDiSetDeviceInstallParamsA(set, &dev, &dp);
+    SetupDiBuildDriverInfoList(set, &dev, SPDIT_COMPATDRIVER);
+    SetupDiSelectBestCompatDrv(set, &dev);
+    CHECK(SetupDiInstallDriverFiles(set, &dev) && track.arch_co_seen == 1 && track.plain_co_seen == 0,
+          "CoInstallers precedence arch=%d plain=%d", track.arch_co_seen, track.plain_co_seen);
+    SetupTermDefaultQueueCallback(track.def_ctx);
+    SetupDiRemoveDevice(set, &dev);
+    SetupDiDestroyDeviceInfoList(set);
+    {
+        char wdir[MAX_PATH] = "", copied[MAX_PATH] = "";
+        GetWindowsDirectoryA(wdir, MAX_PATH);
+        snprintf(copied, sizeof(copied), "%s\\Temp\\w1418_co_arch.dat", wdir);
+        DeleteFileA(copied);
+        snprintf(copied, sizeof(copied), "%s\\Temp\\w1418_co_plain.dat", wdir);
+        DeleteFileA(copied);
+    }
+
+    /* 3e. DriverStore delete unpublishes oem65.inf past old gap limit + concurrent DriverStoreAdd stress */
+    char gap_inf[MAX_PATH] = "", win_dir[MAX_PATH] = "", oem65[MAX_PATH] = "";
+    snprintf(gap_inf, sizeof(gap_inf), "%s\\w1418_gap.inf", dir);
+    char gap_content[512];
+    snprintf(gap_content, sizeof(gap_content),
+        "[Version]\nSignature=\"$Chicago$\"\nClass=System\n"
+        "ClassGUID={4d36e97d-e325-11ce-bfc1-08002be10318}\n"
+        "; unique_w1418_gap_%lu\n", (unsigned long)GetCurrentProcessId());
+    write_str_file(gap_inf, gap_content);
+    char staged_gap[MAX_PATH] = "";
+    dsz = sizeof(staged_gap);
+    CHECK(pDSAddA(gap_inf, NULL, NULL, si.wProcessorArchitecture, staged_gap, &dsz) == 0, "DSAdd gap pkg");
+    GetWindowsDirectoryA(win_dir, MAX_PATH);
+    snprintf(oem65, sizeof(oem65), "%s\\inf\\oem65.inf", win_dir);
+    CHECK(CopyFileA(gap_inf, oem65, FALSE), "seed oem65.inf");
+    CHECK(pDSDelA(gap_inf, NULL, NULL) == 0, "DSDel gap pkg");
+    CHECK(GetFileAttributesA(oem65) == INVALID_FILE_ATTRIBUTES, "oem65.inf past gap must be unpublished");
+    DeleteFileA(oem65);
+
+    DsStressArg sargs[4];
+    HANDLE sth[4] = {};
+    for (int i = 0; i < 4; i++) {
+        sargs[i].pDSAddA = pDSAddA;
+        sargs[i].inf_path = gap_inf;
+        sargs[i].arch = si.wProcessorArchitecture;
+        sargs[i].hr = E_FAIL;
+        sth[i] = CreateThread(NULL, 0, ds_stress_thread, &sargs[i], 0, NULL);
+    }
+    WaitForMultipleObjects(4, sth, TRUE, 5000);
+    for (int i = 0; i < 4; i++) {
+        if (sth[i]) CloseHandle(sth[i]);
+        CHECK(sargs[i].hr == 0, "concurrent DSAdd[%d] hr=0x%08lx", i, (unsigned long)sargs[i].hr);
+    }
+    CHECK(pDSDelA(gap_inf, NULL, NULL) == 0, "DSDel after concurrent stress");
+
+    DeleteFileA(gap_inf);
+    DeleteFileA(co_infp);
+    DeleteFileA(co_arch_p);
+    DeleteFileA(co_plain_p);
+    RemoveDirectoryA(co_out_dir);
     DeleteFileA(catp);
     DeleteFileA(infp);
     RemoveDirectoryA(dir);
@@ -611,9 +766,21 @@ static void test_setupapi(void)
 /* ================================================================== 4. urlmon */
 
 typedef struct {
+    IUnknown unk;
+    LONG ref;
+} MiniTrackedUnk;
+
+static HRESULT WINAPI mtu_qi(IUnknown *i, REFIID r, void **p) { *p = NULL; if (IsEqualIID(r, &IID_IUnknown)) { InterlockedIncrement(&((MiniTrackedUnk *)i)->ref); *p = i; return S_OK; } return E_NOINTERFACE; }
+static ULONG WINAPI mtu_addref(IUnknown *i) { return InterlockedIncrement(&((MiniTrackedUnk *)i)->ref); }
+static ULONG WINAPI mtu_release(IUnknown *i) { return InterlockedDecrement(&((MiniTrackedUnk *)i)->ref); }
+static IUnknownVtbl g_mtu_vtbl = { mtu_qi, mtu_addref, mtu_release };
+
+typedef struct {
     IInternetBindInfo bi;
     LONG ref;
     int get_bind_info_calls;
+    int bi_aligned;
+    MiniTrackedUnk *tracked_unk;
 } MiniBindInfo;
 
 static HRESULT WINAPI mbi_qi(IInternetBindInfo *i, REFIID r, void **p) { *p = NULL; if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IInternetBindInfo)) { *p = i; return S_OK; } return E_NOINTERFACE; }
@@ -621,9 +788,17 @@ static ULONG WINAPI mbi_addref(IInternetBindInfo *i) { return InterlockedIncreme
 static ULONG WINAPI mbi_release(IInternetBindInfo *i) { return InterlockedDecrement(&((MiniBindInfo *)i)->ref); }
 static HRESULT WINAPI mbi_getinfo(IInternetBindInfo *i, DWORD *f, BINDINFO *bi)
 {
-    ((MiniBindInfo *)i)->get_bind_info_calls++;
+    MiniBindInfo *m = (MiniBindInfo *)i;
+    m->get_bind_info_calls++;
     if (f) *f = 0;
-    if (bi) bi->dwBindVerb = BINDVERB_GET;
+    if (bi) {
+        if (((uintptr_t)bi & 7u) == 0) m->bi_aligned = 1;
+        bi->dwBindVerb = BINDVERB_GET;
+        if (m->tracked_unk && bi->cbSize >= offsetof(BINDINFO, pUnk) + sizeof(IUnknown *)) {
+            InterlockedIncrement(&m->tracked_unk->ref);
+            bi->pUnk = &m->tracked_unk->unk;
+        }
+    }
     return S_OK;
 }
 static HRESULT WINAPI mbi_getstr(IInternetBindInfo *i, ULONG t, LPOLESTR *s, ULONG el, ULONG *f) { (void)i; (void)t; (void)s; (void)el; if (f) *f = 0; return E_NOTIMPL; }
@@ -674,10 +849,32 @@ static void test_urlmon(void)
         IClassFactory_Release(cf);
         CHECK(hr == S_OK && prot, "CreateInstance(FtpProtocol)");
         if (prot) {
-            MiniBindInfo mbi = { { &g_mbi_vtbl }, 1, 0 };
+            MiniTrackedUnk tu = { { &g_mtu_vtbl }, 1 };
+            MiniBindInfo mbi = { { &g_mbi_vtbl }, 1, 0, 0, &tu };
             MiniSink ms = { { &g_ms_vtbl }, 1, 0, E_FAIL };
             IInternetProtocol_Start(prot, L"ftp://127.0.0.1:1/nope", &ms.sink, &mbi.bi, 0, 0);
-            CHECK(mbi.get_bind_info_calls == 1, "FtpProtocol::Start must call GetBindInfo (calls=%d)", mbi.get_bind_info_calls);
+            CHECK(mbi.get_bind_info_calls == 1 && mbi.bi_aligned && tu.ref == 1,
+                  "FtpProtocol::Start GetBindInfo calls=%d aligned=%d pUnk.ref=%ld",
+                  mbi.get_bind_info_calls, mbi.bi_aligned, (long)tu.ref);
+            IInternetProtocol_Release(prot);
+        }
+    }
+
+    /* 4a2. MkProtocol::Start also uses 8-byte aligned BINDINFO and calls ReleaseBindInfo */
+    cf = NULL;
+    hr = CoGetClassObject(&CLSID_MkProtocol, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf);
+    if (hr == S_OK && cf) {
+        IInternetProtocol *prot = NULL;
+        hr = IClassFactory_CreateInstance(cf, NULL, &IID_IInternetProtocol, (void **)&prot);
+        IClassFactory_Release(cf);
+        if (hr == S_OK && prot) {
+            MiniTrackedUnk tu = { { &g_mtu_vtbl }, 1 };
+            MiniBindInfo mbi = { { &g_mbi_vtbl }, 1, 0, 0, &tu };
+            MiniSink ms = { { &g_ms_vtbl }, 1, 0, E_FAIL };
+            IInternetProtocol_Start(prot, L"mk:@MSITStore:nonexistent.chm::/a.htm", &ms.sink, &mbi.bi, 0, 0);
+            CHECK(mbi.get_bind_info_calls == 1 && mbi.bi_aligned && tu.ref == 1,
+                  "MkProtocol::Start GetBindInfo calls=%d aligned=%d pUnk.ref=%ld",
+                  mbi.get_bind_info_calls, mbi.bi_aligned, (long)tu.ref);
             IInternetProtocol_Release(prot);
         }
     }
@@ -707,12 +904,13 @@ static void test_urlmon(void)
         hr = IInternetSession_CreateBinding(sess, NULL, url, NULL, NULL, &bp, 0);
         CHECK(hr == S_OK && bp, "CreateBinding(http) hr=0x%08lx", (unsigned long)hr);
         if (bp) {
-            MiniBindInfo mbi = { { &g_mbi_vtbl }, 1, 0 };
+            MiniTrackedUnk tu = { { &g_mtu_vtbl }, 1 };
+            MiniBindInfo mbi = { { &g_mbi_vtbl }, 1, 0, 0, &tu };
             MiniSink ms = { { &g_ms_vtbl }, 1, 0, E_FAIL };
             hr = IInternetProtocol_Start(bp, url, &ms.sink, &mbi.bi, 0, 0);
-            CHECK(hr == S_OK && mbi.get_bind_info_calls >= 1 && ms.got_result && ms.result_hr == S_OK,
-                  "CreateBinding(http)::Start hr=0x%08lx gbi=%d res=%d/0x%08lx",
-                  (unsigned long)hr, mbi.get_bind_info_calls, ms.got_result, (unsigned long)ms.result_hr);
+            CHECK(hr == S_OK && mbi.get_bind_info_calls >= 1 && mbi.bi_aligned && tu.ref == 1 && ms.got_result && ms.result_hr == S_OK,
+                  "CreateBinding(http)::Start hr=0x%08lx gbi=%d aligned=%d ref=%ld res=%d/0x%08lx",
+                  (unsigned long)hr, mbi.get_bind_info_calls, mbi.bi_aligned, (long)tu.ref, ms.got_result, (unsigned long)ms.result_hr);
             char body[64] = "";
             ULONG got = 0;
             IInternetProtocol_Read(bp, body, sizeof(body) - 1, &got);

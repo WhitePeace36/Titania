@@ -4718,8 +4718,17 @@ static void scan_inf_for_drivers(const std::string &inf_win_path, DWORD type, bo
             if (!strcasecmp(dev_compats[i].c_str(), id.c_str())) { is_hwid = false; return 1000 + (int)i; }
         return -1;
     };
-    /* drivers are the OS's: a 32-bit process is WoW64 here (x86-64 only), which matches .NTamd64 models (Windows) */
+    /* drivers are the OS's: use native OS arch (GetNativeSystemInfo -> .NTamd64 on WoW64, .NTx86 on 32-bit OS) */
     const char *my_arch = "ntamd64";
+    {
+        typedef void (WINAPI *gsi_t)(void *);
+        struct { WORD arch; WORD res; DWORD ps; void *min, *max; ULONG_PTR am; DWORD np, pt, ag; WORD pl, pr; } nsi{};
+        if (auto gnsi = (gsi_t)tt_builtin_lookup("kernel32", "GetNativeSystemInfo")) {
+            gnsi(&nsi);
+            if (nsi.arch == 0) my_arch = "ntx86";
+            else if (nsi.arch == 12) my_arch = "ntarm64";
+        }
+    }
     INFCONTEXT_ mc{};
     if (ffl(hinf, s_mfg, NULL, &mc)) {
         do {
@@ -5122,11 +5131,13 @@ static bool install_selected_driver_files_impl(const DriverEntry &sel, const Ins
     if (!oif || !cif || !ffl || !ifisw) return true;
 
     std::string inf_to_open = sel.inf_file;
+    struct { WORD arch; WORD res; DWORD ps; void *min, *max; ULONG_PTR am; DWORD np, pt, ag; WORD pl, pr; } si{}, nsi{};
+    if (auto gsi = (gsi_t)tt_builtin_lookup("kernel32", "GetSystemInfo")) gsi(&si);
+    if (auto gnsi = (gsi_t)tt_builtin_lookup("kernel32", "GetNativeSystemInfo")) gnsi(&nsi);
+    else nsi = si;
     std::string src_root;
     /* If the selected INF is a published C:\windows\inf\oem*.inf, resolve its DriverStore package dir for source files. */
     if (dsf) {
-        struct { WORD arch; WORD res; DWORD ps; void *min, *max; ULONG_PTR am; DWORD np, pt, ag; WORD pl, pr; } si{};
-        if (auto gsi = (gsi_t)tt_builtin_lookup("kernel32", "GetSystemInfo")) gsi(&si);
         tt::U16 winf_orig(sel.inf_file.c_str());
         WCHAR staged[520]{};
         DWORD slen = 520;
@@ -5141,10 +5152,21 @@ static bool install_selected_driver_files_impl(const DriverEntry &sel, const Ins
     HANDLE hinf = oif(winf.c_str(), NULL, 3 /* INF_STYLE_OLDNT | INF_STYLE_WIN4 */, NULL);
     if (hinf == INVALID_HANDLE_VALUE) return true;
 
-    /* Pick decorated install section (.ntamd64 -> .nt -> plain) */
+    /* Pick decorated install section (.<native_arch> -> .<proc_arch> -> .nt -> plain) */
+    auto arch_sfx_of = [](WORD a) -> const char * {
+        return (a == 9) ? ".ntamd64" : (a == 0) ? ".ntx86" : (a == 12) ? ".ntarm64" : "";
+    };
+    const char *nsfx = arch_sfx_of(nsi.arch);
+    const char *psfx = (si.arch != nsi.arch) ? arch_sfx_of(si.arch) : "";
     std::string chosen = sel.section;
-    const std::string cands[3] = { sel.section + ".ntamd64", sel.section + ".nt", sel.section };
+    const std::string cands[4] = {
+        nsfx[0] ? (sel.section + nsfx) : std::string(),
+        psfx[0] ? (sel.section + psfx) : std::string(),
+        sel.section + ".nt",
+        sel.section
+    };
     for (const auto &c : cands) {
+        if (c.empty()) continue;
         tt::U16 wc(c.c_str());
         INFCONTEXT_ ic{};
         if (ffl(hinf, wc.c_str(), NULL, &ic)) { chosen = c; break; }
@@ -5178,8 +5200,13 @@ static bool install_selected_driver_files_impl(const DriverEntry &sel, const Ins
     };
 
     bool ok = run_sec(chosen);
-    if (ok) ok = run_sec(chosen + ".CoInstallers");
-    if (ok && chosen != sel.section) ok = run_sec(sel.section + ".CoInstallers");
+    if (ok) {
+        std::string co_sec = chosen + ".CoInstallers";
+        tt::U16 wco(co_sec.c_str());
+        INFCONTEXT_ ic{};
+        if (ffl(hinf, wco.c_str(), NULL, &ic)) ok = run_sec(co_sec);
+        else if (chosen != sel.section) ok = run_sec(sel.section + ".CoInstallers");
+    }
     if (def_ctx && term_cb) term_cb(def_ctx);
     cif(hinf);
     if (!ok) {

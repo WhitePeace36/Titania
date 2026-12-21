@@ -526,7 +526,7 @@ struct OfnHeadlessState {
     int last_cw = 0, last_ch = 0;
     wstr folder;
 };
-static int g_ofn_saved_dw = 0, g_ofn_saved_dh = 0;
+static uint64_t g_ofn_saved_delta = 0;
 
 static comdlg_shell::MinShellBrowser_cd g_min_shell_browser;
 
@@ -540,6 +540,7 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     OfnHeadlessState *st = gwl ? (OfnHeadlessState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
         if (msg == 0x0024 /* WM_GETMINMAXINFO */ && lp && (st->ofn->Flags & OFN_ENABLESIZING)) {
+            if (!tt_mem_writable((void *)lp, 10 * sizeof(LONG))) return 0;
             LONG *mmi = (LONG *)lp;
             mmi[6] = st->min_w; /* ptMinTrackSize.x */
             mmi[7] = st->min_h; /* ptMinTrackSize.y */
@@ -569,19 +570,28 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         if (msg == 0x0400 + 102 /* CDM_GETFOLDERPATH */) {
             if (st->wide) {
                 size_t need = st->folder.size() + 1;
-                if (lp && wp >= need) memcpy((void *)lp, st->folder.c_str(), need * 2);
+                if (lp && wp >= need) {
+                    if (!tt_mem_writable((void *)lp, need * 2)) return -1;
+                    memcpy((void *)lp, st->folder.c_str(), need * 2);
+                }
                 return (LRESULT)need;
             }
             std::string a = to_a(st->folder.c_str());
             size_t need = a.size() + 1;
-            if (lp && wp >= need) memcpy((void *)lp, a.c_str(), need);
+            if (lp && wp >= need) {
+                if (!tt_mem_writable((void *)lp, need)) return -1;
+                memcpy((void *)lp, a.c_str(), need);
+            }
             return (LRESULT)need;
         }
         if (msg == 0x0400 + 103 /* CDM_GETFOLDERIDLIST */) {
             void *pidl = !st->folder.empty() ? pidl_for(st->folder) : nullptr;
             if (!pidl) return -1;
             UINT cb = pidl_size(pidl);
-            if (lp && wp >= cb) memcpy((void *)lp, pidl, cb);
+            if (lp && wp >= cb) {
+                if (!tt_mem_writable((void *)lp, cb)) { tt_CoTaskMemFree(pidl); return -1; }
+                memcpy((void *)lp, pidl, cb);
+            }
             tt_CoTaskMemFree(pidl);
             return (LRESULT)cb;
         }
@@ -792,8 +802,9 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
         if (!st.done) sm(child, 0x004E /* WM_NOTIFY */, 0, (LPARAM)&nm);
     }
     if (!st.done && (o->Flags & OFN_ENABLESIZING)) {
-        int sdw = __atomic_load_n(&g_ofn_saved_dw, __ATOMIC_RELAXED);
-        int sdh = __atomic_load_n(&g_ofn_saved_dh, __ATOMIC_RELAXED);
+        uint64_t packed = __atomic_load_n(&g_ofn_saved_delta, __ATOMIC_RELAXED);
+        int sdw = (int)(uint32_t)(packed >> 32);
+        int sdh = (int)(uint32_t)(packed & 0xffffffffu);
         if (sdw > 0 || sdh > 0) {
             if (auto swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))tt_builtin_lookup("user32", "SetWindowPos"))
                 swp(w, nullptr, 0, 0, st.min_w + sdw, st.min_h + sdh, 0x0016 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
@@ -831,8 +842,8 @@ BOOL file_dialog_headless(OFN *o, bool save, bool wide, const std::vector<std::p
             if (auto gwr = (BOOL (WINAPI *)(HWND, RectCd *))tt_builtin_lookup("user32", "GetWindowRect"); gwr && gwr(w, &wrc)) {
                 int dw0 = (wrc.right - wrc.left) - st.min_w;
                 int dh0 = (wrc.bottom - wrc.top) - st.min_h;
-                __atomic_store_n(&g_ofn_saved_dw, dw0 > 0 ? dw0 : 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_ofn_saved_dh, dh0 > 0 ? dh0 : 0, __ATOMIC_RELAXED);
+                uint64_t packed = ((uint64_t)(uint32_t)(dw0 > 0 ? dw0 : 0) << 32) | (uint32_t)(dh0 > 0 ? dh0 : 0);
+                __atomic_store_n(&g_ofn_saved_delta, packed, __ATOMIC_RELAXED);
             }
         }
         if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);
@@ -1487,6 +1498,8 @@ protected:
         auto cit = self->ctrls_.find(cid);
         if (cit == self->ctrls_.end()) return;
         CtrlKind kind = cit->second.kind;
+        if ((kind == CtrlKind::PushButton || kind == CtrlKind::CheckButton) && notify != 0 /* BN_CLICKED */)
+            return;
         if (kind == CtrlKind::CheckButton)
             cit->second.checked = !cit->second.checked;
         BOOL checked = cit->second.checked;
@@ -1578,59 +1591,63 @@ protected:
 
         if (!ctrls_.empty()) {
             HWND sink = cw(0, cls_sink, (const WCHAR *)u"", 0x50000000u /* WS_CHILD|WS_VISIBLE */, 10, 40, 440, 240, w, nullptr, nullptr, nullptr);
-            int cy = 4;
-            struct RectCd { LONG left, top, right, bottom; };
-            typedef HDC (WINAPI *gdc_t)(HWND);
-            typedef int (WINAPI *rdc_t)(HWND, HDC);
-            typedef int (WINAPI *dtw_t)(HDC, const WCHAR *, int, RectCd *, UINT);
-            auto gdc = (gdc_t)tt_builtin_lookup("user32", "GetDC");
-            auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
-            auto dtw = (dtw_t)tt_builtin_lookup("user32", "DrawTextW");
-            HDC hdc = (sink && gdc) ? gdc(sink) : nullptr;
-            for (auto &[cid, c] : ctrls_) {
-                if (!(c.state & CDCS_VISIBLE)) continue;
-                HANDLE hid = (HANDLE)(uintptr_t)cid;
-                if (c.kind == CtrlKind::PushButton) {
-                    cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON */,
-                       4, cy, 160, 24, sink, hid, nullptr, nullptr);
-                    cy += 28;
-                } else if (c.kind == CtrlKind::CheckButton) {
-                    int h = 20;
-                    if (hdc && dtw && !c.label.empty()) {
-                        RectCd rc = { 0, 0, 160, 0 };
-                        dtw(hdc, c.label.c_str(), -1, &rc, 0x0410 /* DT_CALCRECT|DT_WORDBREAK */);
-                        if (rc.bottom > h) h = rc.bottom + 4;
-                    } else if (c.label.size() > 28) {
-                        h = 20 * (int)((c.label.size() + 27) / 28);
+            if (sink) {
+                int cy = 4;
+                struct RectCd { LONG left, top, right, bottom; };
+                typedef HDC (WINAPI *gdc_t)(HWND);
+                typedef int (WINAPI *rdc_t)(HWND, HDC);
+                typedef int (WINAPI *dtw_t)(HDC, const WCHAR *, int, RectCd *, UINT);
+                auto gdc = (gdc_t)tt_builtin_lookup("user32", "GetDC");
+                auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
+                auto dtw = (dtw_t)tt_builtin_lookup("user32", "DrawTextW");
+                HDC hdc = gdc ? gdc(sink) : nullptr;
+                for (auto &[cid, c] : ctrls_) {
+                    if (!(c.state & CDCS_VISIBLE)) continue;
+                    HANDLE hid = (HANDLE)(uintptr_t)cid;
+                    if (c.kind == CtrlKind::PushButton) {
+                        cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON */,
+                           4, cy, 160, 24, sink, hid, nullptr, nullptr);
+                        cy += 28;
+                    } else if (c.kind == CtrlKind::CheckButton) {
+                        int h = 20;
+                        if (hdc && dtw && !c.label.empty()) {
+                            RectCd rc = { 0, 0, 160, 0 };
+                            dtw(hdc, c.label.c_str(), -1, &rc, 0x0410 /* DT_CALCRECT|DT_WORDBREAK */);
+                            if (rc.bottom > h) h = rc.bottom + 4;
+                        } else if (c.label.size() > 28) {
+                            h = 20 * (int)((c.label.size() + 27) / 28);
+                        }
+                        cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x50002003u /* WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|BS_MULTILINE */,
+                           4, cy, 180, h, sink, hid, nullptr, nullptr);
+                        cy += h + 4;
+                    } else if (c.kind == CtrlKind::Text) {
+                        const wstr &txt = !c.label.empty() ? c.label : c.text;
+                        cw(0, (const WCHAR *)u"Static", txt.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */,
+                           4, cy, 200, 20, sink, hid, nullptr, nullptr);
+                        cy += 24;
+                    } else if (c.kind == CtrlKind::EditBox) {
+                        cw(0, (const WCHAR *)u"Edit", c.text.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */,
+                           4, cy, 200, 22, sink, hid, nullptr, nullptr);
+                        cy += 26;
+                    } else if (c.kind == CtrlKind::RadioButtonList) {
+                        int rh = (int)c.items.size() * 22;
+                        if (rh < 22) rh = 22;
+                        HWND rl = cw(0, cls_radio, (const WCHAR *)u"", 0x50000000u /* WS_CHILD|WS_VISIBLE */,
+                                     4, cy, 200, rh, sink, hid, nullptr, nullptr);
+                        if (rl) {
+                            int ry = 0;
+                            for (auto &[iid, item] : c.items) {
+                                if (!(item.state & CDCS_VISIBLE)) continue;
+                                cw(0, (const WCHAR *)u"Button", item.label.c_str(), 0x50000009u /* WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON */,
+                                   0, ry, 200, 20, rl, hid, nullptr, nullptr);
+                                ry += 22;
+                            }
+                        }
+                        cy += rh + 4;
                     }
-                    cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x50002003u /* WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|BS_MULTILINE */,
-                       4, cy, 180, h, sink, hid, nullptr, nullptr);
-                    cy += h + 4;
-                } else if (c.kind == CtrlKind::Text) {
-                    const wstr &txt = !c.label.empty() ? c.label : c.text;
-                    cw(0, (const WCHAR *)u"Static", txt.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */,
-                       4, cy, 200, 20, sink, hid, nullptr, nullptr);
-                    cy += 24;
-                } else if (c.kind == CtrlKind::EditBox) {
-                    cw(0, (const WCHAR *)u"Edit", c.text.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */,
-                       4, cy, 200, 22, sink, hid, nullptr, nullptr);
-                    cy += 26;
-                } else if (c.kind == CtrlKind::RadioButtonList) {
-                    int rh = (int)c.items.size() * 22;
-                    if (rh < 22) rh = 22;
-                    HWND rl = cw(0, cls_radio, (const WCHAR *)u"", 0x50000000u /* WS_CHILD|WS_VISIBLE */,
-                                 4, cy, 200, rh, sink, hid, nullptr, nullptr);
-                    int ry = 0;
-                    for (auto &[iid, item] : c.items) {
-                        if (!(item.state & CDCS_VISIBLE)) continue;
-                        cw(0, (const WCHAR *)u"Button", item.label.c_str(), 0x50000009u /* WS_CHILD|WS_VISIBLE|BS_AUTORADIOBUTTON */,
-                           0, ry, 200, 20, rl, hid, nullptr, nullptr);
-                        ry += 22;
-                    }
-                    cy += rh + 4;
                 }
+                if (hdc && rdc) rdc(sink, hdc);
             }
-            if (hdc && rdc) rdc(sink, hdc);
         }
 
         if (folder_.empty()) {

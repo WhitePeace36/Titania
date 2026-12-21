@@ -2745,14 +2745,36 @@ WINAPI DWORD tt_SetupDecompressOrCopyFileA(const char *src, const char *dst, UIN
 
 /* ------------------------------------------------------------------ SetupCopyOEMInf */
 
+static pthread_mutex_t g_driver_store_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_oem_orig_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<std::string, ustr> g_oem_orig_inf;
 static WORD current_sys_arch();
-static LONG driver_store_add_impl(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out);
+static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out);
+
+static bool is_oem_inf_filename(const char *fn, int *num_out = nullptr)
+{
+    size_t len = strlen(fn);
+    if (len < 7 || strncasecmp(fn, "oem", 3) != 0 || strcasecmp(fn + len - 4, ".inf") != 0)
+        return false;
+    if (num_out) {
+        *num_out = -1;
+        if (len > 7) {
+            long val = 0;
+            bool all_digits = true;
+            for (size_t i = 3; i < len - 4; i++) {
+                if (fn[i] < '0' || fn[i] > '9') { all_digits = false; break; }
+                val = val * 10 + (fn[i] - '0');
+                if (val > 1000000) { all_digits = false; break; }
+            }
+            if (all_digits) *num_out = (int)val;
+        }
+    }
+    return true;
+}
 
 /* %windir%\inf\oem<n>.inf: an identical file already there is reused, else the first free number;
- * the catalog the INF names goes to catroot under the same name */
-BOOL copy_oem_inf(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest, bool stage_driver_store = true)
+ * the catalog the INF names goes to catroot under the same name (caller holds g_driver_store_mu) */
+static BOOL copy_oem_inf_locked(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest, bool stage_driver_store)
 {
     if (media_type > SPOST_URL) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (src_in.empty()) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
@@ -2786,19 +2808,35 @@ BOOL copy_oem_inf(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest,
     make_dirs(infdir);
     /* the same file in the inf directory under its own name or as an oem file: that one */
     if (ieq(dir_of(src), infdir)) { dest = src; set_error(0); return TRUE; }
-    int free_n = -1;
-    for (int n = 0; n < 10000; n++) {
-        ustr cand = infdir + u"\\oem" + msi::itos(n) + u".inf";
-        if (!exists(cand)) { if (free_n < 0) free_n = n; if (n > free_n + 32) break; continue; }
-        if (read_file(cand, other, err) && other == data) {
-            dest = cand;
-            if (style & SP_COPY_NOOVERWRITE) { set_error(ERR_FILE_EXISTS); return FALSE; }
-            if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
-            set_error(0);
-            return TRUE;
+    std::set<int> used_nums;
+    ustr existing_match;
+    if (char *uinfdir = tt_win_to_unix(u8(infdir).c_str())) {
+        if (DIR *d = opendir(uinfdir)) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                int num = -1;
+                if (!is_oem_inf_filename(de->d_name, &num)) continue;
+                if (num >= 0) used_nums.insert(num);
+                if (existing_match.empty()) {
+                    ustr cand = infdir + u"\\" + tt_utf8_to_u16(de->d_name);
+                    if (read_file(cand, other, err) && other == data)
+                        existing_match = cand;
+                }
+            }
+            closedir(d);
         }
+        free(uinfdir);
+    }
+    if (!existing_match.empty()) {
+        dest = existing_match;
+        if (style & SP_COPY_NOOVERWRITE) { set_error(ERR_FILE_EXISTS); return FALSE; }
+        if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
+        set_error(0);
+        return TRUE;
     }
     if (style & SP_COPY_REPLACEONLY) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    int free_n = 0;
+    while (used_nums.count(free_n)) free_n++;
     dest = infdir + u"\\oem" + msi::itos(free_n) + u".inf";
     if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dest), TRUE)) return FALSE;
     {
@@ -2815,11 +2853,16 @@ BOOL copy_oem_inf(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest,
     }
     if (stage_driver_store) {
         ustr staged_dummy;
-        driver_store_add_impl(src, current_sys_arch(), false, staged_dummy);
+        driver_store_add_locked(src, current_sys_arch(), false, staged_dummy);
     }
     if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
     set_error(0);
     return TRUE;
+}
+BOOL copy_oem_inf(const ustr &src_in, DWORD media_type, DWORD style, ustr &dest, bool stage_driver_store = true)
+{
+    tt::ScopedLock lk(g_driver_store_mu);
+    return copy_oem_inf_locked(src_in, media_type, style, dest, stage_driver_store);
 }
 WINAPI BOOL tt_SetupCopyOEMInfW(const WCHAR *src, const WCHAR *loc, DWORD media_type, DWORD style, WCHAR *dest, DWORD size, DWORD *req, WCHAR **comp)
 {
@@ -6621,6 +6664,7 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
+    tt::ScopedLock lk_ds(g_driver_store_mu);
     ustr infdir = windows_dir() + u"\\inf";
     ustr target = infdir + u"\\" + name;
     if (!exists(target)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
@@ -6715,7 +6759,12 @@ WINAPI LONG tt_DriverStoreFindDriverPackageW(const WCHAR *inf_path, void *unk1, 
 
     ustr staged, pdir;
     DWORD err = 0;
-    if (!driver_store_find_pkg(path, arch, staged, pdir, err)) {
+    bool found = false;
+    {
+        tt::ScopedLock lk_ds(g_driver_store_mu);
+        found = driver_store_find_pkg(path, arch, staged, pdir, err);
+    }
+    if (!found) {
         ret_path[0] = 0;
         *ret_len = 0;
         return HR_FROM_W32(err);
@@ -6766,24 +6815,32 @@ static bool extract_one_from_cab(const ustr &cab_path, const ustr &want_name, co
         ustr fn = msi::u16(cab.files[i].name.c_str());
         for (char16_t &c : fn) if (c == u'/') c = u'\\';
         if (ieq(fn, want_name) || fold(base_of(fn)) == want_base) {
-            std::vector<BYTE> out;
-            std::vector<bool> want(cab.files.size(), false);
-            want[i] = true;
-            bool got = cab.extract([&](size_t, const uint8_t *p, size_t n, bool) -> bool {
-                out.insert(out.end(), p, p + n);
-                return true;
-            }, want);
-            if (got) {
-                make_dirs(dir_of(dst_file));
-                typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-                typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-                typedef BOOL (WINAPI *ch_t)(HANDLE);
-                HANDLE hf = k32<cf_t>("CreateFileW")(wc(dst_file), 0x40000000u, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-                if (hf != (HANDLE)-1) {
-                    DWORD wr = 0;
-                    ok = out.empty() || (k32<wf_t>("WriteFile")(hf, out.data(), (DWORD)out.size(), &wr, nullptr) && wr == out.size());
-                    k32<ch_t>("CloseHandle")(hf);
-                }
+            make_dirs(dir_of(dst_file));
+            typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            auto wf = k32<wf_t>("WriteFile");
+            HANDLE hf = k32<cf_t>("CreateFileW")(wc(dst_file), 0x40000000u, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+            if (hf != (HANDLE)-1) {
+                std::vector<bool> want(cab.files.size(), false);
+                want[i] = true;
+                bool write_ok = true;
+                bool got = cab.extract([&](size_t, const uint8_t *p, size_t n, bool) -> bool {
+                    while (n > 0) {
+                        DWORD chunk = n > 0x7fffffffu ? 0x7fffffffu : (DWORD)n;
+                        DWORD wr = 0;
+                        if (!wf(hf, p, chunk, &wr, nullptr) || wr != chunk) {
+                            write_ok = false;
+                            return false;
+                        }
+                        p += chunk;
+                        n -= chunk;
+                    }
+                    return true;
+                }, want);
+                k32<ch_t>("CloseHandle")(hf);
+                ok = got && write_ok;
+                if (!ok) guarded_delete(dst_file);
             }
             break;
         }
@@ -6842,8 +6899,10 @@ static void stage_driver_store_copyfiles(void *h, const ustr &src_dir, const ust
                 if (find_first(h, isec + u"." + arch_tok, nullptr, &tc)) picked = isec + u"." + arch_tok;
                 else if (find_first(h, isec + u".nt", nullptr, &tc)) picked = isec + u".nt";
                 inst_secs.push_back(picked);
-                inst_secs.push_back(picked + u".CoInstallers");
-                if (picked != isec) inst_secs.push_back(isec + u".CoInstallers");
+                if (find_first(h, picked + u".CoInstallers", nullptr, &tc))
+                    inst_secs.push_back(picked + u".CoInstallers");
+                else if (picked != isec)
+                    inst_secs.push_back(isec + u".CoInstallers");
             } while (tt_SetupFindNextLine(&lc, &lc));
         } while (tt_SetupFindNextLine(&mc, &mc));
     }
@@ -6907,7 +6966,7 @@ static void stage_driver_store_copyfiles(void *h, const ustr &src_dir, const ust
     }
 }
 
-static LONG driver_store_add_impl(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out)
+static LONG driver_store_add_locked(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out)
 {
     ustr src = full_path(path);
     std::string data;
@@ -6948,10 +7007,16 @@ static LONG driver_store_add_impl(const ustr &path, WORD arch, bool publish_oem,
 
     if (publish_oem) {
         ustr oem_dest;
-        copy_oem_inf(src, SPOST_NONE, 0, oem_dest, false);
+        copy_oem_inf_locked(src, SPOST_NONE, 0, oem_dest, false);
     }
     dst_out = dst;
     return 0;
+}
+
+static LONG driver_store_add_impl(const ustr &path, WORD arch, bool publish_oem, ustr &dst_out)
+{
+    tt::ScopedLock lk(g_driver_store_mu);
+    return driver_store_add_locked(path, arch, publish_oem, dst_out);
 }
 
 WINAPI LONG tt_DriverStoreAddDriverPackageW(const WCHAR *inf_path, void *unk1, void *unk2, WORD arch,
@@ -7004,23 +7069,34 @@ WINAPI LONG tt_DriverStoreDeleteDriverPackageW(const WCHAR *inf_path, void *unk1
     (void)unk1; (void)unk2;
     ustr path;
     if (!inf_path || !probe_wstr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    tt::ScopedLock lk_ds(g_driver_store_mu);
     ustr staged, pdir;
     DWORD err = 0;
     if (!driver_store_find_pkg(path, current_sys_arch(), staged, pdir, err)) {
         return HR_FROM_W32(err == ERR_NOT_FOUND ? ERR_FILE_NOT_FOUND : err);
     }
-    /* Also unpublish matching %windir%\inf\oem*.inf */
+    /* Also unpublish matching %windir%\inf\oem*.inf (case-insensitive, no gap limit) */
     std::string data;
     if (read_file(staged, data, err)) {
         ustr infdir = windows_dir() + u"\\inf";
-        for (int n = 0; n < 10000; n++) {
-            ustr cand = infdir + u"\\oem" + msi::itos(n) + u".inf";
-            if (!exists(cand)) { if (n > 64) break; continue; }
-            std::string other;
-            DWORD dummy = 0;
-            if (read_file(cand, other, dummy) && other == data) {
-                ustr name = base_of(cand);
-                guarded_delete(cand);
+        if (char *uinfdir = tt_win_to_unix(u8(infdir).c_str())) {
+            std::vector<ustr> matches;
+            if (DIR *d = opendir(uinfdir)) {
+                struct dirent *de;
+                while ((de = readdir(d))) {
+                    if (!is_oem_inf_filename(de->d_name)) continue;
+                    ustr name = tt_utf8_to_u16(de->d_name);
+                    ustr cand = infdir + u"\\" + name;
+                    std::string other;
+                    DWORD dummy = 0;
+                    if (read_file(cand, other, dummy) && other == data)
+                        matches.push_back(name);
+                }
+                closedir(d);
+            }
+            free(uinfdir);
+            for (const ustr &name : matches) {
+                guarded_delete(infdir + u"\\" + name);
                 ustr stem = name.substr(0, name.size() - 4);
                 ustr pnf = infdir + u"\\" + stem + u".pnf";
                 if (exists(pnf)) guarded_delete(pnf);
