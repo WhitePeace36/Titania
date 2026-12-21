@@ -916,12 +916,15 @@ namespace {
 
 DWORD errno_status(int e) { return e == EPIPE || e == ECONNRESET ? ST_PIPE_BROKEN : e == EAGAIN ? ST_PENDING : 0xC0000185; /* STATUS_IO_DEVICE_ERROR */ }
 /* one transfer attempt on a ready fd: true when it finished (status/bytes set) */
-bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
+bool transfer(int fd, pending *p, DWORD *status, DWORD *bytes, bool *need_cow = nullptr)
 {
     ssize_t r;
     do r = p->write ? write(fd, p->buf, p->n) : read(fd, p->buf, p->n); while (r < 0 && errno == EINTR);
-    if (r < 0 && !p->write && errno == EFAULT && tt_vm_cow_materialize(p->buf, p->n)) {
-        do r = read(fd, p->buf, p->n); while (r < 0 && errno == EINTR);
+    if (r < 0 && !p->write && errno == EFAULT) {
+        if (need_cow) { *need_cow = true; return false; }
+        if (tt_vm_cow_materialize(p->buf, p->n)) {
+            do r = read(fd, p->buf, p->n); while (r < 0 && errno == EINTR);
+        }
     }
     if (r < 0 && errno == EAGAIN) return false;
     if (r < 0) { *status = errno_status(errno); *bytes = 0; return true; }
@@ -985,11 +988,25 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
             return transfer(fd, p, status, bytes);
     }
     int lfd = p->o->type == TT_OBJ_FILE && p->o->u.file.fd >= 0 ? p->o->u.file.fd : fd;
-    tt::ScopedLock l(nb_lock_for(lfd));
-    int fl = fcntl(fd, F_GETFL); bool nb = fl < 0 || (fl & O_NONBLOCK);
-    if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    bool done = transfer(fd, p, status, bytes);
-    if (!nb) fcntl(fd, F_SETFL, fl);
+    auto locked_transfer = [&](bool *need_cow) -> bool {
+        tt::ScopedLock l(nb_lock_for(lfd));
+        int fl = fcntl(fd, F_GETFL); bool nb = fl < 0 || (fl & O_NONBLOCK);
+        if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        bool done = transfer(fd, p, status, bytes, need_cow);
+        if (!nb) fcntl(fd, F_SETFL, fl);
+        return done;
+    };
+    bool need_cow = false;
+    bool done = locked_transfer(&need_cow);
+    if (need_cow) {
+        if (tt_vm_cow_materialize(p->buf, p->n)) {
+            bool retry_cow = false;
+            done = locked_transfer(&retry_cow);
+            if (retry_cow) { *status = errno_status(EFAULT); *bytes = 0; done = true; }
+        } else {
+            *status = errno_status(EFAULT); *bytes = 0; done = true;
+        }
+    }
     return done;
 }
 /* ConnectNamedPipe: wait for a client on the (non-blocking) listening socket; the end gets its socket

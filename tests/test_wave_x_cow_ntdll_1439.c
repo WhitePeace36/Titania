@@ -71,10 +71,12 @@ typedef NTSTATUS (WINAPI *pNtDeleteAtom_t)(USHORT);
 typedef NTSTATUS (WINAPI *pNtQuerySystemInformation_t)(ULONG, PVOID, ULONG, PULONG);
 typedef NTSTATUS (WINAPI *pNtQueryVirtualMemory_t)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
 typedef HRESULT  (WINAPI *pCoCreateGuid_t)(GUID *);
+typedef BOOL     (WINAPI *pProcessPrng_t)(BYTE *, SIZE_T);
 
 /* Untouched page-aligned .bss buffers: remain armed CoW (PROT_READ) until written or materialized */
 static __attribute__((aligned(4096))) unsigned char g_bss_guid_page1[4096];
 static __attribute__((aligned(4096))) unsigned char g_bss_guid_page2[4096];
+static __attribute__((aligned(4096))) unsigned char g_prng_bss[4096];
 static __attribute__((aligned(4096))) unsigned char g_rpm_self_bss[8192];
 static __attribute__((aligned(4096))) unsigned char g_rpm_partial_bss[8192];
 static __attribute__((aligned(4096))) unsigned char g_rpm_nt_bss[8192];
@@ -83,6 +85,7 @@ static __attribute__((aligned(4096))) unsigned char g_scatter_bss0[4096];
 static __attribute__((aligned(4096))) unsigned char g_scatter_bss1[4096];
 static __attribute__((aligned(4096))) unsigned char g_uring_bss[4096];
 static __attribute__((aligned(4096))) unsigned char g_pipe_bss[4096];
+static __attribute__((aligned(4096))) unsigned char g_ovl_pipe_bss[4096];
 static __attribute__((aligned(4096))) unsigned char g_child_secret[4096];
 
 static int is_all_zero(const void *p, size_t n)
@@ -110,6 +113,32 @@ static void test_cocreateguid_bss(void)
     CHECK(!is_all_zero(g1, sizeof(*g1)), "CoCreateGuid(bss1) returned all-zero GUID");
     CHECK(!is_all_zero(g2, sizeof(*g2)), "CoCreateGuid(bss2) returned all-zero GUID");
     CHECK(memcmp(g1, g2, sizeof(*g1)) != 0, "CoCreateGuid returned duplicate GUIDs");
+}
+
+static void test_processprng_bss(void)
+{
+    HMODULE bcp = LoadLibraryA("bcryptprimitives.dll");
+    CHECK(bcp != NULL, "LoadLibrary(bcryptprimitives.dll) failed: %lu", GetLastError());
+    if (!bcp) return;
+    pProcessPrng_t fn = (pProcessPrng_t)GetProcAddress(bcp, "ProcessPrng");
+    CHECK(fn != NULL, "GetProcAddress(ProcessPrng) failed");
+    if (!fn) return;
+
+    /* Untouched .bss CoW page must succeed and produce non-zero bytes */
+    BOOL ok = fn(g_prng_bss, 64);
+    CHECK(ok, "ProcessPrng(bss) failed err=%lu", GetLastError());
+    CHECK(!is_all_zero(g_prng_bss, 64), "ProcessPrng(bss) returned all-zero");
+
+    /* PAGE_READONLY and RW->RO boundary must fail cleanly without looping */
+    BYTE *two = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(two != NULL, "VirtualAlloc(8192) failed");
+    if (two) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(two + 4096, 4096, PAGE_READONLY, &oldp), "VirtualProtect(RO) failed");
+        CHECK(!fn(two + 4096, 32), "ProcessPrng(PAGE_READONLY) unexpectedly succeeded");
+        CHECK(!fn(two + 4096 - 16, 32), "ProcessPrng(RW->RO crossing) unexpectedly succeeded");
+        VirtualFree(two, 0, MEM_RELEASE);
+    }
 }
 
 static void test_rpm_bss(pNtReadVirtualMemory_t pNtReadVirtualMemory)
@@ -309,6 +338,44 @@ static void test_scatter_and_overlapped(pNtReadFile_t pNtReadFile)
         CHECK(memcmp(g_pipe_bss, pmsg, sizeof(pmsg)) == 0, "pipe bss data mismatch");
         CloseHandle(pr);
         CloseHandle(pw);
+    }
+
+    /* 4. Overlapped named pipe async ReadFile (pending -> arrival) into untouched .bss (iocp.cpp) */
+    {
+        char pname[128];
+        snprintf(pname, sizeof(pname), "\\\\.\\pipe\\tt_wave_x_ovl_bss_%lu", GetCurrentProcessId());
+        HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                      1, 4096, 4096, 0, NULL);
+        CHECK(srv != INVALID_HANDLE_VALUE, "CreateNamedPipeA(ovl bss) err=%lu", GetLastError());
+        if (srv != INVALID_HANDLE_VALUE) {
+            HANDLE cli = CreateFileA(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                     FILE_FLAG_OVERLAPPED, NULL);
+            CHECK(cli != INVALID_HANDLE_VALUE, "CreateFileA(ovl pipe) err=%lu", GetLastError());
+            if (cli != INVALID_HANDLE_VALUE) {
+                OVERLAPPED rov;
+                memset(&rov, 0, sizeof(rov));
+                rov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+                DWORD rd = 0;
+                const char payload[] = "ovl-pipe-cow-payload-1439";
+                BOOL rok = ReadFile(cli, g_ovl_pipe_bss, sizeof(payload), &rd, &rov);
+                CHECK(!rok && GetLastError() == ERROR_IO_PENDING, "ovl pipe ReadFile expected PENDING rok=%d err=%lu", rok, GetLastError());
+                OVERLAPPED wov;
+                memset(&wov, 0, sizeof(wov));
+                wov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+                DWORD wr = 0;
+                BOOL wok = WriteFile(srv, payload, sizeof(payload), &wr, &wov);
+                if (!wok && GetLastError() == ERROR_IO_PENDING) wok = GetOverlappedResult(srv, &wov, &wr, TRUE);
+                CHECK(wok && wr == sizeof(payload), "ovl pipe WriteFile failed");
+                BOOL gor = GetOverlappedResult(cli, &rov, &rd, TRUE);
+                CHECK(gor && rd == sizeof(payload), "ovl pipe ReadFile(bss) GOR failed gor=%d rd=%lu err=%lu", gor, rd, GetLastError());
+                CHECK(memcmp(g_ovl_pipe_bss, payload, sizeof(payload)) == 0, "ovl pipe bss data mismatch");
+                CloseHandle(wov.hEvent);
+                CloseHandle(rov.hEvent);
+                CloseHandle(cli);
+            }
+            CloseHandle(srv);
+        }
     }
 }
 
@@ -575,6 +642,7 @@ int main(int argc, char **argv)
           "failed to resolve ntdll exports");
 
     test_cocreateguid_bss();
+    test_processprng_bss();
     test_rpm_bss(pNtReadVirtualMemory);
     test_scatter_and_overlapped(pNtReadFile);
     test_namedpipe_alertable_ntcreate(pNtCreateFile, pNtReadFile, pNtQueryInformationFile);

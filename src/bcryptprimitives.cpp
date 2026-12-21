@@ -4,11 +4,9 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/random.h"
 
-#include <cerrno>
 #include <cstring>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out);   /* src/crypto.cpp */
@@ -23,15 +21,7 @@ static bool fill_csprng(void *buf, size_t n)
 {
     if (!n) return true;
     if (!buf || !tt_mem_writable(buf, n)) return false;
-    uint8_t *p = (uint8_t *)buf;
-    size_t left = n;
-    while (left > 0) {
-        long r = syscall(SYS_getrandom, p, left, 0);
-        if (r > 0) { p += (size_t)r; left -= (size_t)r; }
-        else if (r < 0 && errno == EINTR) continue;
-        else return false;
-    }
-    return true;
+    return tt_getrandom_full(buf, n);
 }
 
 static WINAPI BOOL tt_ProcessPrng(BYTE *pbData, SIZE_T cbData)
