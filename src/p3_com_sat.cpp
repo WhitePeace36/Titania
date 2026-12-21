@@ -2956,7 +2956,7 @@ struct ParsedMeta {
         if (!def) return 0;
         ULONG tag = raw & ((1u << def->bits) - 1u);
         ULONG rid = raw >> def->bits;
-        if (tag >= def->cnt || def->tbls[tag] >= kNumTables) return 0;
+        if (tag >= def->cnt || def->tbls[tag] >= kNumTables || rid > 0x00FFFFFFu) return 0;
         return (def->tbls[tag] << 24) | rid;
     }
 
@@ -3132,7 +3132,10 @@ struct ParsedMeta {
                 if (tpos + 4u > tbl_stream_sz) return false;
                 uint32_t rc = rd32(tbl_stream + tpos);
                 tpos += 4u;
-                if (t < kNumTables) rows[t] = rc;
+                if (t < kNumTables) {
+                    if (rc > 0x00FFFFFFu) return false;
+                    rows[t] = rc;
+                }
             }
         }
         for (ULONG t = 0; t < kNumTables; ++t) {
@@ -3332,10 +3335,12 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         }
     };
     struct CorEnum {
+        uintptr_t id = 0;
         std::vector<uint32_t> tokens;
         size_t pos = 0;
     };
     pthread_mutex_t enum_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    uintptr_t next_enum_id_ = 1;
     std::vector<CorEnum *> enums_;
 
     static HRESULT copy_utf8_to_wbuf(const char *src, WCHAR *buf, ULONG cchBuf, ULONG *pchOut)
@@ -3395,14 +3400,19 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         }
         std::vector<uint32_t> batch;
         bool valid = false;
+        uintptr_t new_id = 0;
         {
             tt::ScopedLock l(enum_lock_);
             CorEnum *e = nullptr;
             if (new_enum) {
+                if (!next_enum_id_) next_enum_id_ = 1;
+                new_id = next_enum_id_++;
+                new_enum->id = new_id;
                 enums_.push_back(new_enum);
                 e = new_enum;
             } else {
-                for (CorEnum *p : enums_) { if (p == h) { e = p; break; } }
+                uintptr_t hid = (uintptr_t)h;
+                for (CorEnum *p : enums_) { if (p->id == hid) { e = p; break; } }
             }
             if (e) {
                 valid = true;
@@ -3415,7 +3425,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             }
         }
         if (!valid) return E_INVALIDARG;
-        if (new_enum) *phEnum = new_enum;
+        if (new_enum) *phEnum = (void *)new_id;
         if (!batch.empty()) memcpy(out, batch.data(), batch.size() * sizeof(uint32_t));
         if (pcTokens) *pcTokens = (ULONG)batch.size();
         return batch.empty() ? S_FALSE : S_OK;
@@ -3471,6 +3481,30 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
+        static HRESULT fill_assembly_metadata(ASSEMBLYMETADATA_ *pMetaData, ULONG maj, ULONG min, ULONG bld, ULONG rev, const char *loc)
+        {
+            if (!pMetaData) return S_OK;
+            if (!tt_mem_writable(pMetaData, sizeof(*pMetaData))) return E_POINTER;
+            ASSEMBLYMETADATA_ snap{};
+            memcpy(&snap, pMetaData, sizeof snap);
+            snap.usMajorVersion = (uint16_t)maj;
+            snap.usMinorVersion = (uint16_t)min;
+            snap.usBuildNumber = (uint16_t)bld;
+            snap.usRevisionNumber = (uint16_t)rev;
+            HRESULT hr_loc = S_OK;
+            if (loc && loc[0]) {
+                ULONG out_cch = 0;
+                hr_loc = copy_utf8_to_wbuf(loc, snap.szLocale, snap.cbLocale, &out_cch);
+                if (hr_loc < 0) return hr_loc;
+                snap.cbLocale = out_cch;
+            } else {
+                snap.cbLocale = 0;
+            }
+            snap.ulProcessor = 0;
+            snap.ulOS = 0;
+            memcpy(pMetaData, &snap, sizeof snap);
+            return hr_loc;
+        }
         HRESULT WINAPI GetAssemblyProps(uint32_t mda, const void **ppbPublicKey, ULONG *pcbPublicKey, ULONG *pulHashAlgId,
                                         WCHAR *szName, ULONG cchName, ULONG *pchName, ASSEMBLYMETADATA_ *pMetaData, DWORD *pdwAssemblyFlags) override
         {
@@ -3493,19 +3527,10 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             if (pcbPublicKey) { if (!tt_mem_writable(pcbPublicKey, sizeof(*pcbPublicKey))) return E_POINTER; *pcbPublicKey = pklen; }
             if (pulHashAlgId) { if (!tt_mem_writable(pulHashAlgId, sizeof(*pulHashAlgId))) return E_POINTER; *pulHashAlgId = halg; }
             if (pdwAssemblyFlags) { if (!tt_mem_writable(pdwAssemblyFlags, sizeof(*pdwAssemblyFlags))) return E_POINTER; *pdwAssemblyFlags = flg; }
-            if (pMetaData) {
-                if (!tt_mem_writable(pMetaData, sizeof(*pMetaData))) return E_POINTER;
-                pMetaData->usMajorVersion = (uint16_t)maj;
-                pMetaData->usMinorVersion = (uint16_t)min;
-                pMetaData->usBuildNumber = (uint16_t)bld;
-                pMetaData->usRevisionNumber = (uint16_t)rev;
-                const char *loc = outer->meta.get_str(lix);
-                if (loc[0]) copy_utf8_to_wbuf(loc, pMetaData->szLocale, pMetaData->cbLocale, &pMetaData->cbLocale);
-                else pMetaData->cbLocale = 0;
-                pMetaData->ulProcessor = 0;
-                pMetaData->ulOS = 0;
-            }
-            return copy_utf8_to_wbuf(outer->meta.get_str(nix), szName, cchName, pchName);
+            HRESULT hr_loc = fill_assembly_metadata(pMetaData, maj, min, bld, rev, outer->meta.get_str(lix));
+            if (hr_loc < 0) return hr_loc;
+            HRESULT hr_name = copy_utf8_to_wbuf(outer->meta.get_str(nix), szName, cchName, pchName);
+            return (hr_name == S_OK && hr_loc == CLDB_S_TRUNCATION_) ? CLDB_S_TRUNCATION_ : hr_name;
         }
         HRESULT WINAPI GetAssemblyRefProps(uint32_t mdar, const void **ppbPublicKeyOrToken, ULONG *pcbPublicKeyOrToken,
                                            WCHAR *szName, ULONG cchName, ULONG *pchName, ASSEMBLYMETADATA_ *pMetaData,
@@ -3533,23 +3558,26 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             if (ppbHashValue) { if (!tt_mem_writable(ppbHashValue, sizeof(*ppbHashValue))) return E_POINTER; *ppbHashValue = hv; }
             if (pcbHashValue) { if (!tt_mem_writable(pcbHashValue, sizeof(*pcbHashValue))) return E_POINTER; *pcbHashValue = hvlen; }
             if (pdwAssemblyRefFlags) { if (!tt_mem_writable(pdwAssemblyRefFlags, sizeof(*pdwAssemblyRefFlags))) return E_POINTER; *pdwAssemblyRefFlags = flg; }
-            if (pMetaData) {
-                if (!tt_mem_writable(pMetaData, sizeof(*pMetaData))) return E_POINTER;
-                pMetaData->usMajorVersion = (uint16_t)maj;
-                pMetaData->usMinorVersion = (uint16_t)min;
-                pMetaData->usBuildNumber = (uint16_t)bld;
-                pMetaData->usRevisionNumber = (uint16_t)rev;
-                const char *loc = outer->meta.get_str(lix);
-                if (loc[0]) copy_utf8_to_wbuf(loc, pMetaData->szLocale, pMetaData->cbLocale, &pMetaData->cbLocale);
-                else pMetaData->cbLocale = 0;
-                pMetaData->ulProcessor = 0;
-                pMetaData->ulOS = 0;
-            }
-            return copy_utf8_to_wbuf(outer->meta.get_str(nix), szName, cchName, pchName);
+            HRESULT hr_loc = fill_assembly_metadata(pMetaData, maj, min, bld, rev, outer->meta.get_str(lix));
+            if (hr_loc < 0) return hr_loc;
+            HRESULT hr_name = copy_utf8_to_wbuf(outer->meta.get_str(nix), szName, cchName, pchName);
+            return (hr_name == S_OK && hr_loc == CLDB_S_TRUNCATION_) ? CLDB_S_TRUNCATION_ : hr_name;
         }
-        HRESULT WINAPI GetFileProps(uint32_t, WCHAR *, ULONG, ULONG *p, const void **, ULONG *, DWORD *) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
-        HRESULT WINAPI GetExportedTypeProps(uint32_t, WCHAR *, ULONG, ULONG *p, uint32_t *, uint32_t *, DWORD *) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
-        HRESULT WINAPI GetManifestResourceProps(uint32_t, WCHAR *, ULONG, ULONG *p, uint32_t *, DWORD *, DWORD *) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+        HRESULT WINAPI GetFileProps(uint32_t, WCHAR *, ULONG, ULONG *p, const void **, ULONG *, DWORD *) override
+        {
+            if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+            return CLDB_E_RECORD_NOTFOUND_;
+        }
+        HRESULT WINAPI GetExportedTypeProps(uint32_t, WCHAR *, ULONG, ULONG *p, uint32_t *, uint32_t *, DWORD *) override
+        {
+            if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+            return CLDB_E_RECORD_NOTFOUND_;
+        }
+        HRESULT WINAPI GetManifestResourceProps(uint32_t, WCHAR *, ULONG, ULONG *p, uint32_t *, DWORD *, DWORD *) override
+        {
+            if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+            return CLDB_E_RECORD_NOTFOUND_;
+        }
         HRESULT WINAPI EnumAssemblyRefs(void **phEnum, uint32_t *rRefs, ULONG cMax, ULONG *pc) override
         {
             return outer->enum_step(phEnum, rRefs, cMax, pc, [&](std::vector<uint32_t> &toks) {
@@ -3581,10 +3609,22 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             *ptk = (32u << 24) | 1u;
             return S_OK;
         }
-        HRESULT WINAPI FindExportedTypeByName(const WCHAR *, uint32_t, uint32_t *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
-        HRESULT WINAPI FindManifestResourceByName(const WCHAR *, uint32_t *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+        HRESULT WINAPI FindExportedTypeByName(const WCHAR *, uint32_t, uint32_t *p) override
+        {
+            if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+            return CLDB_E_RECORD_NOTFOUND_;
+        }
+        HRESULT WINAPI FindManifestResourceByName(const WCHAR *, uint32_t *p) override
+        {
+            if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+            return CLDB_E_RECORD_NOTFOUND_;
+        }
         void WINAPI CloseEnum(void *h) override { outer->CloseEnum(h); }
-        HRESULT WINAPI FindAssembliesByName(const WCHAR *, const WCHAR *, const WCHAR *, tt::IUnknown **, ULONG, ULONG *pc) override { if (pc) *pc = 0; return E_NOTIMPL; }
+        HRESULT WINAPI FindAssembliesByName(const WCHAR *, const WCHAR *, const WCHAR *, tt::IUnknown **, ULONG, ULONG *pc) override
+        {
+            if (pc) { if (!tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; }
+            return E_NOTIMPL;
+        }
     };
     AssemblyImportTearOff asm_import_;
     TablesTearOff tables_;
@@ -3627,11 +3667,12 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     void WINAPI CloseEnum(void *h) override
     {
         if (!h) return;
+        uintptr_t hid = (uintptr_t)h;
         CorEnum *del = nullptr;
         {
             tt::ScopedLock l(enum_lock_);
             for (auto it = enums_.begin(); it != enums_.end(); ++it) {
-                if (*it == h) { del = *it; enums_.erase(it); break; }
+                if ((*it)->id == hid) { del = *it; enums_.erase(it); break; }
             }
         }
         delete del;
@@ -3641,12 +3682,13 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
         *c = 0;
         if (!h) return S_OK;
+        uintptr_t hid = (uintptr_t)h;
         ULONG cnt = 0;
         bool found = false;
         {
             tt::ScopedLock l(enum_lock_);
             for (CorEnum *p : enums_) {
-                if (p == h) { cnt = (ULONG)p->tokens.size(); found = true; break; }
+                if (p->id == hid) { cnt = (ULONG)p->tokens.size(); found = true; break; }
             }
         }
         if (!found) return E_INVALIDARG;
@@ -3656,9 +3698,10 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     HRESULT WINAPI ResetEnum(void *h, ULONG pos) override
     {
         if (!h) return S_OK;
+        uintptr_t hid = (uintptr_t)h;
         tt::ScopedLock l(enum_lock_);
         for (CorEnum *p : enums_) {
-            if (p == h) { p->pos = std::min((size_t)pos, p->tokens.size()); return S_OK; }
+            if (p->id == hid) { p->pos = std::min((size_t)pos, p->tokens.size()); return S_OK; }
         }
         return E_INVALIDARG;
     }
@@ -3701,7 +3744,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
                 if (!meta.get_col_raw(41, 0, r, &nrid) || !meta.get_col_raw(41, 1, r, &erid) || erid != enc_rid) continue;
                 ULONG nix = 0;
                 if (meta.get_col_raw(2, 1, nrid, &nix) && target == meta.get_str(nix)) {
-                    *ptd = 0x02000000u | nrid;
+                    *ptd = 0x02000000u | (nrid & 0x00FFFFFFu);
                     return S_OK;
                 }
             }
@@ -3725,9 +3768,9 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             const GUID *g = nullptr;
             if (meta.rows[0] >= 1 && meta.get_col_raw(0, 2, 1, &mix) && mix > 0 &&
                 tables_.GetGuid(mix, &g) == S_OK && g)
-                *pmvid = *g;
+                memcpy(pmvid, g, sizeof(GUID));
             else
-                *pmvid = mvid;
+                memcpy(pmvid, &mvid, sizeof(GUID));
         }
         if (meta.rows[0] >= 1) {
             ULONG nix = 0;
@@ -3779,7 +3822,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         ULONG cls = 0, iface = 0;
         meta.get_col_raw(9, 0, rid, &cls);
         meta.get_col_val(9, 1, rid, &iface);
-        if (pClass) { if (!tt_mem_writable(pClass, sizeof(*pClass))) return E_POINTER; *pClass = 0x02000000u | cls; }
+        if (pClass) { if (!tt_mem_writable(pClass, sizeof(*pClass))) return E_POINTER; *pClass = 0x02000000u | (cls & 0x00FFFFFFu); }
         if (ptkIface) { if (!tt_mem_writable(ptkIface, sizeof(*ptkIface))) return E_POINTER; *ptkIface = iface; }
         return S_OK;
     }
@@ -3798,8 +3841,8 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     }
     HRESULT WINAPI ResolveTypeRef(uint32_t, const GUID &, tt::IUnknown **pp, uint32_t *ptd) override
     {
-        if (pp) *pp = nullptr;
-        if (ptd) *ptd = 0;
+        if (pp) { if (!tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; }
+        if (ptd) { if (!tt_mem_writable(ptd, sizeof(*ptd))) return E_POINTER; *ptd = 0; }
         return CLDB_E_RECORD_NOTFOUND_;
     }
     HRESULT WINAPI EnumMembers(void **phEnum, uint32_t cl, uint32_t *rMembers, ULONG cMax, ULONG *pc) override
@@ -3903,8 +3946,8 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             }
         });
     }
-    HRESULT WINAPI EnumMethodImpls(void **, uint32_t, uint32_t *, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
-    HRESULT WINAPI EnumPermissionSets(void **, uint32_t, DWORD, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
+    HRESULT WINAPI EnumMethodImpls(void **, uint32_t, uint32_t *, uint32_t *, ULONG, ULONG *c) override { if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; } return S_FALSE; }
+    HRESULT WINAPI EnumPermissionSets(void **, uint32_t, DWORD, uint32_t *, ULONG, ULONG *c) override { if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; } return S_FALSE; }
     HRESULT WINAPI FindMember(uint32_t td, const WCHAR *szName, const uint8_t *pvSig, ULONG cbSig, uint32_t *pmb) override
     {
         if (!szName || !pmb || !tt_mem_writable(pmb, sizeof(*pmb))) return E_INVALIDARG;
@@ -4040,19 +4083,43 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             for (ULONG r = ps; r < pe; ++r) toks.push_back(0x17000000u | r);
         });
     }
-    HRESULT WINAPI EnumEvents(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
+    HRESULT WINAPI EnumEvents(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override
+    {
+        if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; }
+        return S_FALSE;
+    }
     HRESULT WINAPI GetEventProps(uint32_t, uint32_t *, WCHAR *, ULONG, ULONG *p, DWORD *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, ULONG, ULONG *po) override
     {
-        if (p) *p = 0;
-        if (po) *po = 0;
+        if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+        if (po) { if (!tt_mem_writable(po, sizeof(*po))) return E_POINTER; *po = 0; }
         return CLDB_E_RECORD_NOTFOUND_;
     }
-    HRESULT WINAPI EnumMethodSemantics(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
-    HRESULT WINAPI GetMethodSemantics(uint32_t, uint32_t, DWORD *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
-    HRESULT WINAPI GetClassLayout(uint32_t, DWORD *, void *, ULONG, ULONG *pc, ULONG *) override { if (pc) *pc = 0; return CLDB_E_RECORD_NOTFOUND_; }
-    HRESULT WINAPI GetFieldMarshal(uint32_t, const uint8_t **, ULONG *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI EnumMethodSemantics(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override
+    {
+        if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; }
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetMethodSemantics(uint32_t, uint32_t, DWORD *p) override
+    {
+        if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+        return CLDB_E_RECORD_NOTFOUND_;
+    }
+    HRESULT WINAPI GetClassLayout(uint32_t, DWORD *, void *, ULONG, ULONG *pc, ULONG *) override
+    {
+        if (pc) { if (!tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; }
+        return CLDB_E_RECORD_NOTFOUND_;
+    }
+    HRESULT WINAPI GetFieldMarshal(uint32_t, const uint8_t **, ULONG *p) override
+    {
+        if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+        return CLDB_E_RECORD_NOTFOUND_;
+    }
     HRESULT WINAPI GetRVA(uint32_t, ULONG *, DWORD *) override { return CLDB_E_RECORD_NOTFOUND_; }
-    HRESULT WINAPI GetPermissionSetProps(uint32_t, DWORD *, const void **, ULONG *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI GetPermissionSetProps(uint32_t, DWORD *, const void **, ULONG *p) override
+    {
+        if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; }
+        return CLDB_E_RECORD_NOTFOUND_;
+    }
     HRESULT WINAPI GetSigFromToken(uint32_t mdSig, const uint8_t **ppvSig, ULONG *pcbSig) override
     {
         if ((mdSig >> 24) != 17u || (mdSig & 0x00FFFFFFu) == 0 || (mdSig & 0x00FFFFFFu) > meta.rows[17])
@@ -4112,18 +4179,18 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         *pszUtf8NamePtr = meta.get_str(nix);
         return S_OK;
     }
-    HRESULT WINAPI EnumUnresolvedMethods(void **, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
-    HRESULT WINAPI GetUserString(uint32_t, WCHAR *, ULONG, ULONG *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
-    HRESULT WINAPI GetPinvokeMap(uint32_t, DWORD *, WCHAR *, ULONG, ULONG *p, uint32_t *) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
-    HRESULT WINAPI EnumSignatures(void **, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
+    HRESULT WINAPI EnumUnresolvedMethods(void **, uint32_t *, ULONG, ULONG *c) override { if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; } return S_FALSE; }
+    HRESULT WINAPI GetUserString(uint32_t, WCHAR *, ULONG, ULONG *p) override { if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; } return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI GetPinvokeMap(uint32_t, DWORD *, WCHAR *, ULONG, ULONG *p, uint32_t *) override { if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; } return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI EnumSignatures(void **, uint32_t *, ULONG, ULONG *c) override { if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; } return S_FALSE; }
     HRESULT WINAPI EnumTypeSpecs(void **phEnum, uint32_t *rSpecs, ULONG cmax, ULONG *pc) override
     {
         return enum_step(phEnum, rSpecs, cmax, pc, [&](std::vector<uint32_t> &toks) {
             for (ULONG r = 1; r <= meta.rows[27]; ++r) toks.push_back((27u << 24) | r);
         });
     }
-    HRESULT WINAPI EnumUserStrings(void **, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
-    HRESULT WINAPI GetParamForMethodIndex(uint32_t, ULONG, uint32_t *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI EnumUserStrings(void **, uint32_t *, ULONG, ULONG *c) override { if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; } return S_FALSE; }
+    HRESULT WINAPI GetParamForMethodIndex(uint32_t, ULONG, uint32_t *p) override { if (p) { if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; } return CLDB_E_RECORD_NOTFOUND_; }
     HRESULT WINAPI EnumCustomAttributes(void **phEnum, uint32_t tk, uint32_t tkType, uint32_t *rAttrs, ULONG cMax, ULONG *pc) override
     {
         if (pc) { if (!tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; }
@@ -4184,15 +4251,28 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
                                   DWORD *pdwCPlusTypeFlag, const void **ppValue, ULONG *pcchValue) override
     {
         if ((mb >> 24) == 6u) {
-            if (pdwCPlusTypeFlag) *pdwCPlusTypeFlag = 1;
-            if (ppValue) *ppValue = nullptr;
-            if (pcchValue) *pcchValue = 0;
-            return GetMethodProps(mb, pClass, szMember, cchMember, pchMember, pdwAttr, ppvSigBlob, pcbSigBlob, pulCodeRVA, pdwImplFlags);
+            if ((mb & 0x00FFFFFFu) == 0 || (mb & 0x00FFFFFFu) > meta.rows[6]) return CLDB_E_RECORD_NOTFOUND_;
+            if (pdwCPlusTypeFlag && !tt_mem_writable(pdwCPlusTypeFlag, sizeof(*pdwCPlusTypeFlag))) return E_POINTER;
+            if (ppValue && !tt_mem_writable(ppValue, sizeof(*ppValue))) return E_POINTER;
+            if (pcchValue && !tt_mem_writable(pcchValue, sizeof(*pcchValue))) return E_POINTER;
+            HRESULT hr = GetMethodProps(mb, pClass, szMember, cchMember, pchMember, pdwAttr, ppvSigBlob, pcbSigBlob, pulCodeRVA, pdwImplFlags);
+            if (hr >= 0) {
+                if (pdwCPlusTypeFlag) *pdwCPlusTypeFlag = 1;
+                if (ppValue) *ppValue = nullptr;
+                if (pcchValue) *pcchValue = 0;
+            }
+            return hr;
         }
         if ((mb >> 24) == 4u) {
-            if (pulCodeRVA) *pulCodeRVA = 0;
-            if (pdwImplFlags) *pdwImplFlags = 0;
-            return GetFieldProps(mb, pClass, szMember, cchMember, pchMember, pdwAttr, ppvSigBlob, pcbSigBlob, pdwCPlusTypeFlag, ppValue, pcchValue);
+            if ((mb & 0x00FFFFFFu) == 0 || (mb & 0x00FFFFFFu) > meta.rows[4]) return CLDB_E_RECORD_NOTFOUND_;
+            if (pulCodeRVA && !tt_mem_writable(pulCodeRVA, sizeof(*pulCodeRVA))) return E_POINTER;
+            if (pdwImplFlags && !tt_mem_writable(pdwImplFlags, sizeof(*pdwImplFlags))) return E_POINTER;
+            HRESULT hr = GetFieldProps(mb, pClass, szMember, cchMember, pchMember, pdwAttr, ppvSigBlob, pcbSigBlob, pdwCPlusTypeFlag, ppValue, pcchValue);
+            if (hr >= 0) {
+                if (pulCodeRVA) *pulCodeRVA = 0;
+                if (pdwImplFlags) *pdwImplFlags = 0;
+            }
+            return hr;
         }
         return CLDB_E_RECORD_NOTFOUND_;
     }
@@ -4259,7 +4339,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
             if (!meta.get_col_val(24, 2, r, &assoc) || assoc != prop) continue;
             meta.get_col_raw(24, 0, r, &sem);
             meta.get_col_raw(24, 1, r, &mrid);
-            uint32_t mtok = 0x06000000u | mrid;
+            uint32_t mtok = 0x06000000u | (mrid & 0x00FFFFFFu);
             if (sem & 0x0001u) setter = mtok;
             else if (sem & 0x0002u) getter = mtok;
             else if (sem & 0x0004u) others.push_back(mtok);
@@ -4343,7 +4423,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         for (ULONG r = 1; r <= meta.rows[41]; ++r) {
             ULONG nr = 0, er = 0;
             if (meta.get_col_raw(41, 0, r, &nr) && nr == nrid && meta.get_col_raw(41, 1, r, &er)) {
-                *ptdEnclosing = 0x02000000u | er;
+                *ptdEnclosing = 0x02000000u | (er & 0x00FFFFFFu);
                 return S_OK;
             }
         }
@@ -4363,7 +4443,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI IsGlobal(uint32_t, int *pbGlobal) override { if (pbGlobal) *pbGlobal = 0; return S_OK; }
+    HRESULT WINAPI IsGlobal(uint32_t, int *pbGlobal) override { if (pbGlobal) { if (!tt_mem_writable(pbGlobal, sizeof(*pbGlobal))) return E_POINTER; *pbGlobal = 0; } return S_OK; }
     /* IMetaDataImport2 */
     HRESULT WINAPI EnumGenericParams(void **phEnum, uint32_t tk, uint32_t *rParams, ULONG cMax, ULONG *pc) override
     {
@@ -4429,7 +4509,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         ULONG own = 0, con = 0;
         meta.get_col_raw(44, 0, rid, &own);
         meta.get_col_val(44, 1, rid, &con);
-        if (ptParam) { if (!tt_mem_writable(ptParam, sizeof(*ptParam))) return E_POINTER; *ptParam = (42u << 24) | own; }
+        if (ptParam) { if (!tt_mem_writable(ptParam, sizeof(*ptParam))) return E_POINTER; *ptParam = (42u << 24) | (own & 0x00FFFFFFu); }
         if (ptkCons) { if (!tt_mem_writable(ptkCons, sizeof(*ptkCons))) return E_POINTER; *ptkCons = con; }
         return S_OK;
     }
@@ -4454,7 +4534,7 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI EnumMethodSpecs(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
+    HRESULT WINAPI EnumMethodSpecs(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) { if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; } return S_FALSE; }
 };
 
 struct RoOptSlot {
@@ -4628,7 +4708,8 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         *ppIUnk = nullptr;
         size_t slen = 0;
         if (!szScope || !tt_safe_wcsnlen(szScope, 4096, &slen) || slen >= 4096) return E_INVALIDARG;
-        char *u = tt_w2u(szScope, (int)slen);
+        std::basic_string<WCHAR> scope_snap(szScope, slen);
+        char *u = tt_w2u(scope_snap.c_str(), (int)slen);
         char *up = u ? tt_win_to_unix(u) : nullptr;
         free(u);
         uint8_t *buf = nullptr;
@@ -4647,7 +4728,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
             rd = fread(buf, 1, sz, fp);
             fclose(fp);
             if (rd == 0) { free(buf); return CLDB_E_FILE_CORRUPT_; }
-        } else if (is_system_foundation_winmd(szScope)) {
+        } else if (is_system_foundation_winmd(scope_snap.c_str())) {
             buf = build_windows_foundation_winmd(&rd);
             if (!buf) return E_OUTOFMEMORY;
         } else {
@@ -4657,7 +4738,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         if (!m) { free(buf); return E_OUTOFMEMORY; }
         m->image = buf;
         m->image_size = rd;
-        m->scope_name = szScope;
+        m->scope_name = std::move(scope_snap);
         if (!m->meta.parse(buf, rd)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
         HRESULT hr = m->QueryInterface(riid, (void **)ppIUnk);
         m->Release();

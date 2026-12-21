@@ -887,7 +887,7 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
     }
     if (f != AF_INET) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(dst, sizeof(sockaddr_in))) return ERR_INVALID_PARAMETER;
-    memcpy(&s, dst, sizeof(sockaddr_in));
+    memcpy(&s, dst, sizeof(sockaddr_in)); s.ss_family = AF_INET;
     if (!((sockaddr_in *)&s)->sin_port) ((sockaddr_in *)&s)->sin_port = htons(9);
     return best_interface(s, sizeof(sockaddr_in), idx);
 }
@@ -995,17 +995,24 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
         !tt_mem_writable(route, sizeof *route) ||
         !tt_mem_writable(best_src, sizeof *best_src))
         return ERR_INVALID_PARAMETER;
-    SOCKADDR_INET_ dest_snap = *dest;
-    SOCKADDR_INET_ src_snap = {};
-    if (source) src_snap = *source;
-    ULONG64 luid_snap = luid ? *luid : 0;
+    SOCKADDR_INET_ dest_snap = {}, src_snap = {};
+    memcpy(&dest_snap, dest, sizeof dest_snap);
+    if (source) memcpy(&src_snap, source, sizeof src_snap);
+    ULONG64 luid_snap = 0;
+    if (luid) memcpy(&luid_snap, luid, sizeof luid_snap);
     dest = &dest_snap;
     if (source) source = &src_snap;
     if (luid) luid = &luid_snap;
     int fam = dest->family == AF_INET ? AF_INET : dest->family == WS_AF_INET6 ? AF_INET6 : 0;
     if (!fam) return ERR_INVALID_PARAMETER;
+    IPFORWARD_ROW2 route_out = {};
+    SOCKADDR_INET_ best_out = {};
     memset(route, 0, sizeof *route);
     memset(best_src, 0, sizeof *best_src);
+    IPFORWARD_ROW2 *route_dst = route;
+    SOCKADDR_INET_ *best_dst = best_src;
+    route = &route_out;
+    best_src = &best_out;
     const uint8_t *d = fam == AF_INET ? dest->u.v4.a4 : dest->u.v6.a6;
     auto is_v6_ll = [](const uint8_t *a) { return a[0] == 0xFE && (a[1] & 0xC0) == 0x80; };
     auto is_v6_lo = [](const uint8_t *a) { static const uint8_t lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }; return !memcmp(a, lo, 16); };
@@ -1064,6 +1071,7 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
             const ifc *lif = nullptr;
             if (find_if(list, *luid, 0, &lif) && !(lif->flags & IFF_LOOPBACK)) {
                 put_inet(best_src, fam, s, 0);
+                memcpy(best_dst, best_src, sizeof *best_dst);
                 return NO_ERROR_;
             }
         }
@@ -1109,6 +1117,8 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
         if (u >= 0) close(u);
     }
     put_inet(best_src, fam, src, fam == AF_INET6 && is_v6_ll(src) ? out->index : 0);
+    memcpy(route_dst, route, sizeof *route_dst);
+    memcpy(best_dst, best_src, sizeof *best_dst);
     return NO_ERROR_;
 }
 /* the host's DHCP client owns the lease; a Windows program cannot drive it */
@@ -2129,14 +2139,16 @@ static WINAPI DWORD tt_GetUnicastIpAddressTable(ULONG family, void **table)
 static WINAPI DWORD tt_GetUnicastIpAddressEntry(UNIROW *row)
 {
     if (!row || !tt_mem_readable(row, sizeof *row) || !tt_mem_writable(row, sizeof *row)) return ERR_INVALID_PARAMETER;
-    int fam = row->Address.family == AF_INET ? AF_INET : row->Address.family == WS_AF_INET6 ? AF_INET6 : 0;
+    UNIROW snap{};
+    memcpy(&snap, row, sizeof snap);
+    int fam = snap.Address.family == AF_INET ? AF_INET : snap.Address.family == WS_AF_INET6 ? AF_INET6 : 0;
     if (!fam) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces(); const ifc *want = nullptr;
-    if (!find_if(list, row->InterfaceLuid, row->InterfaceIndex, &want)) return ERR_FILE_NOT_FOUND;
+    if (!find_if(list, snap.InterfaceLuid, snap.InterfaceIndex, &want)) return ERR_FILE_NOT_FOUND;
     for (const uaddr &u : fam == AF_INET ? want->v4 : want->v6) {
-        bool same = fam == AF_INET ? !memcmp(&((const sockaddr_in *)&u.a)->sin_addr, row->Address.u.v4.a4, 4)
-                                   : !memcmp(&((const sockaddr_in6 *)&u.a)->sin6_addr, row->Address.u.v6.a6, 16);
-        if (same) { fill_unirow(row, *want, u); return NO_ERROR_; }
+        bool same = fam == AF_INET ? !memcmp(&((const sockaddr_in *)&u.a)->sin_addr, snap.Address.u.v4.a4, 4)
+                                   : !memcmp(&((const sockaddr_in6 *)&u.a)->sin6_addr, snap.Address.u.v6.a6, 16);
+        if (same) { UNIROW out; fill_unirow(&out, *want, u); memcpy(row, &out, sizeof out); return NO_ERROR_; }
     }
     return ERR_NOT_FOUND;
 }

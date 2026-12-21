@@ -79,6 +79,10 @@ typedef struct AsmImpVtbl {
     ULONG (WINAPI *Release)(void *);
     HRESULT (WINAPI *GetAssemblyProps)(void *, uint32_t, const void **, ULONG *, ULONG *, WCHAR *, ULONG, ULONG *, ASM_META *, DWORD *);
     HRESULT (WINAPI *GetAssemblyRefProps)(void *, uint32_t, const void **, ULONG *, WCHAR *, ULONG, ULONG *, ASM_META *, const void **, ULONG *, DWORD *);
+    HRESULT (WINAPI *GetFileProps)(void *, uint32_t, WCHAR *, ULONG, ULONG *, const void **, ULONG *, DWORD *);
+    void *GetExportedTypeProps, *GetManifestResourceProps;
+    void *EnumAssemblyRefs, *EnumFiles, *EnumExportedTypes, *EnumManifestResources, *GetAssemblyFromScope;
+    HRESULT (WINAPI *FindExportedTypeByName)(void *, const WCHAR *, uint32_t, uint32_t *);
 } AsmImpVtbl;
 
 typedef struct Imp2Vtbl {
@@ -112,7 +116,9 @@ typedef struct Imp2Vtbl {
     HRESULT (WINAPI *GetMethodProps)(void *, uint32_t, uint32_t *, WCHAR *, ULONG, ULONG *, DWORD *, const BYTE **, ULONG *, ULONG *, DWORD *); /* 30 */
     void *GetMemberRefProps;                                                    /* 31 */
     HRESULT (WINAPI *EnumProperties)(void *, void **, uint32_t, uint32_t *, ULONG, ULONG *); /* 32 */
-    void *EnumEvents, *GetEventProps, *EnumMethodSemantics, *GetMethodSemantics;/* 33-36 */
+    void *EnumEvents;                                                           /* 33 */
+    HRESULT (WINAPI *GetEventProps)(void *, uint32_t, uint32_t *, WCHAR *, ULONG, ULONG *, DWORD *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, ULONG, ULONG *); /* 34 */
+    void *EnumMethodSemantics, *GetMethodSemantics;                             /* 35-36 */
     void *GetClassLayout, *GetFieldMarshal, *GetRVA, *GetPermissionSetProps;    /* 37-40 */
     void *GetSigFromToken, *GetModuleRefProps, *EnumModuleRefs;                 /* 41-43 */
     HRESULT (WINAPI *GetTypeSpecFromToken)(void *, uint32_t, const BYTE **, ULONG *); /* 44 */
@@ -122,7 +128,7 @@ typedef struct Imp2Vtbl {
     HRESULT (WINAPI *EnumCustomAttributes)(void *, void **, uint32_t, uint32_t, uint32_t *, ULONG, ULONG *); /* 53 */
     HRESULT (WINAPI *GetCustomAttributeProps)(void *, uint32_t, uint32_t *, uint32_t *, const void **, ULONG *); /* 54 */
     HRESULT (WINAPI *FindTypeRef)(void *, uint32_t, const WCHAR *, uint32_t *); /* 55 */
-    void *GetMemberProps;                                                       /* 56 */
+    HRESULT (WINAPI *GetMemberProps)(void *, uint32_t, uint32_t *, WCHAR *, ULONG, ULONG *, DWORD *, const BYTE **, ULONG *, ULONG *, DWORD *, DWORD *, const void **, ULONG *); /* 56 */
     HRESULT (WINAPI *GetFieldProps)(void *, uint32_t, uint32_t *, WCHAR *, ULONG, ULONG *, DWORD *, const BYTE **, ULONG *, DWORD *, const void **, ULONG *); /* 57 */
     HRESULT (WINAPI *GetPropertyProps)(void *, uint32_t, uint32_t *, WCHAR *, ULONG, ULONG *, DWORD *, const BYTE **, ULONG *, DWORD *, const void **, ULONG *, uint32_t *, uint32_t *, uint32_t *, ULONG, ULONG *); /* 58 */
     void *GetParamProps;                                                        /* 59 */
@@ -159,6 +165,7 @@ static size_t build_test_bsjb(BYTE *out, ULONG *exp_unpadded_str_sz)
     uint16_t s_ctor = b_str(&strs, ".ctor");
     uint16_t s_attr = b_str(&strs, "TagAttr");
     uint16_t s_asm = b_str(&strs, "mscorlib");
+    uint16_t s_loc = b_str(&strs, "en-US");
     *exp_unpadded_str_sz = (ULONG)strs.n;
     /* Add 3 explicit trailing padding NULs (rounded up to 4B + extra padding) */
     b_u8(&strs, 0); b_u8(&strs, 0); b_u8(&strs, 0);
@@ -209,9 +216,9 @@ static size_t build_test_bsjb(BYTE *out, ULONG *exp_unpadded_str_sz)
     b_u16(&tbls, 0); b_u16(&tbls, s_p1); b_u16(&tbls, b_psig);
     /* 24 MethodSemantics: Getter(2), Method=1, Association=Property|1 -> (1<<1)|1 = 3 */
     b_u16(&tbls, 2); b_u16(&tbls, 1); b_u16(&tbls, 3);
-    /* 35 AssemblyRef: row 1 with pkt, row 2 with empty blob 0 */
+    /* 35 AssemblyRef: row 1 with pkt + empty locale, row 2 with empty blob 0 + "en-US" locale */
     b_u16(&tbls, 4); b_u16(&tbls, 0); b_u16(&tbls, 0); b_u16(&tbls, 0); b_u32(&tbls, 0); b_u16(&tbls, b_pkt); b_u16(&tbls, s_asm); b_u16(&tbls, 0); b_u16(&tbls, 0);
-    b_u16(&tbls, 1); b_u16(&tbls, 2); b_u16(&tbls, 3); b_u16(&tbls, 4); b_u32(&tbls, 0); b_u16(&tbls, 0); b_u16(&tbls, s_asm); b_u16(&tbls, 0); b_u16(&tbls, 0);
+    b_u16(&tbls, 1); b_u16(&tbls, 2); b_u16(&tbls, 3); b_u16(&tbls, 4); b_u32(&tbls, 0); b_u16(&tbls, 0); b_u16(&tbls, s_asm); b_u16(&tbls, s_loc); b_u16(&tbls, 0);
     while (tbls.n & 3) b_u8(&tbls, 0);
 
     b_u32(&img, 0x424A5342u); b_u16(&img, 1); b_u16(&img, 1); b_u32(&img, 0);
@@ -283,14 +290,48 @@ static void test_rometadata(void)
     CHECK(iv->IsValidToken(imp, td) == TRUE && iv->IsValidToken(imp, 0x02000099u) == FALSE, "IsValidToken");
     iv->CloseEnum(imp, henum);
 
-    /* GetTypeDefProps truncation + nil Extends -> mdTypeRefNil (0x01000000) */
+    /* (7c) HCORENUM close + reopen ABA rejection */
+    void *h_old = henum;
+    void *h_new = NULL;
+    hr = iv->EnumTypeDefs(imp, &h_new, NULL, 0, &cnt);
+    CHECK(hr == S_FALSE && h_new != NULL && h_new != h_old, "HCORENUM ABA id unique old=%p new=%p", h_old, h_new);
+    CHECK(iv->CountEnum(imp, h_old, &total) == E_INVALIDARG, "CountEnum(closed h_old)");
+    CHECK(iv->ResetEnum(imp, h_old, 0) == E_INVALIDARG, "ResetEnum(closed h_old)");
+    CHECK(iv->EnumTypeDefs(imp, &h_old, &td, 1, &cnt) == E_INVALIDARG, "EnumTypeDefs(closed h_old)");
+    CHECK(iv->CountEnum(imp, h_new, &total) == S_OK && total == 1, "CountEnum(h_new)");
+    iv->CloseEnum(imp, h_new);
+
+    /* (7f) GetTypeDefProps cchTypeDef==0 (S_OK), cchTypeDef==1 (CLDB_S_TRUNCATION), cchTypeDef==5, nil Extends -> mdTypeRefNil */
     WCHAR wbuf[32];
     ULONG wreq = 0;
     DWORD tflags = 0;
     uint32_t ext = 0;
+    wbuf[0] = L'X';
+    hr = iv->GetTypeDefProps(imp, td, wbuf, 0, &wreq, &tflags, &ext);
+    CHECK(hr == S_OK && wreq == 12 && wbuf[0] == L'X' && ext == 0x01000000u,
+          "GetTypeDefProps(cch=0) hr=0x%lx req=%lu", (unsigned long)hr, (unsigned long)wreq);
+    hr = iv->GetTypeDefProps(imp, td, wbuf, 1, &wreq, &tflags, &ext);
+    CHECK(hr == 0x00131106 && wreq == 12 && wbuf[0] == 0,
+          "GetTypeDefProps(cch=1) hr=0x%lx req=%lu ch0=%u", (unsigned long)hr, (unsigned long)wreq, (unsigned)wbuf[0]);
     hr = iv->GetTypeDefProps(imp, td, wbuf, 5, &wreq, &tflags, &ext);
     CHECK(hr == 0x00131106 /* CLDB_S_TRUNCATION */ && wreq == 12 && wcscmp(wbuf, L"Demo") == 0 && ext == 0x01000000u,
           "GetTypeDefProps trunc hr=0x%lx req=%lu ext=0x%lx", (unsigned long)hr, (unsigned long)wreq, (unsigned long)ext);
+
+    /* (7a) GetMemberProps & GetEventProps bad out-pointer / invalid RID */
+    CHECK(iv->GetMemberProps(imp, 0x06000001u, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL,
+                             (DWORD *)(uintptr_t)0x1000, NULL, NULL) == E_POINTER, "GetMemberProps method bad outptr");
+    CHECK(iv->GetMemberProps(imp, 0x04000001u, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+                             (ULONG *)(uintptr_t)0x1000, NULL, NULL, NULL, NULL) == E_POINTER, "GetMemberProps field bad outptr");
+    CHECK(iv->GetMemberProps(imp, 0x06000099u, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL,
+                             (DWORD *)(uintptr_t)0x1000, NULL, NULL) == (HRESULT)0x80131130, "GetMemberProps invalid RID");
+    CHECK(iv->GetEventProps(imp, 0x14000001u, NULL, NULL, 0, (ULONG *)(uintptr_t)0x1000, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL) == E_POINTER,
+          "GetEventProps bad outptr");
+
+    /* (7d) Unaligned GUID out-param in GetScopeProps */
+    BYTE unal_guid[sizeof(GUID) + 4];
+    memset(unal_guid, 0, sizeof(unal_guid));
+    hr = iv->GetScopeProps(imp, wbuf, 32, &wreq, (GUID *)(unal_guid + 1));
+    CHECK(hr == S_OK && unal_guid[1] == 0xAA && unal_guid[16] == 0x55, "GetScopeProps unaligned GUID hr=0x%lx", (unsigned long)hr);
 
     /* FindTypeDefByName NULL -> E_INVALIDARG */
     uint32_t td2 = 0;
@@ -338,13 +379,99 @@ static void test_rometadata(void)
         CHECK(av->GetAssemblyRefProps(aimp, 0x23000001u, &pk, &pklen, wbuf, 32, NULL, &am, NULL, NULL, NULL) == S_OK &&
               pk != NULL && pklen == 4 && am.usMajorVersion == 4 && wcscmp(wbuf, L"mscorlib") == 0, "GetAssemblyRefProps(1)");
         pk = NULL; pklen = 99;
+        WCHAR locbuf[16];
+        memset(&am, 0, sizeof(am));
+        am.szLocale = locbuf; am.cbLocale = 16;
         CHECK(av->GetAssemblyRefProps(aimp, 0x23000002u, &pk, &pklen, wbuf, 32, NULL, &am, NULL, NULL, NULL) == S_OK &&
-              pk != NULL && pklen == 0 && am.usMajorVersion == 1 && am.usMinorVersion == 2, "GetAssemblyRefProps(2)");
+              pk != NULL && pklen == 0 && am.usMajorVersion == 1 && am.usMinorVersion == 2 &&
+              am.cbLocale == 6 && wcscmp(locbuf, L"en-US") == 0, "GetAssemblyRefProps(2) full locale");
+        /* (7b) Truncated szLocale -> CLDB_S_TRUNCATION; bad szLocale -> E_POINTER */
+        memset(&am, 0, sizeof(am));
+        am.szLocale = locbuf; am.cbLocale = 3;
+        CHECK(av->GetAssemblyRefProps(aimp, 0x23000002u, NULL, NULL, wbuf, 32, NULL, &am, NULL, NULL, NULL) == 0x00131106 &&
+              am.cbLocale == 6 && wcscmp(locbuf, L"en") == 0, "GetAssemblyRefProps(2) trunc locale");
+        memset(&am, 0, sizeof(am));
+        am.szLocale = (WCHAR *)(uintptr_t)0x1000; am.cbLocale = 8;
+        CHECK(av->GetAssemblyRefProps(aimp, 0x23000002u, NULL, NULL, wbuf, 32, NULL, &am, NULL, NULL, NULL) == E_POINTER,
+              "GetAssemblyRefProps(2) bad szLocale");
+        /* (7a) AssemblyImport stub bad out-pointer -> E_POINTER */
+        CHECK(av->GetFileProps(aimp, 0x26000001u, NULL, 0, (ULONG *)(uintptr_t)0x1000, NULL, NULL, NULL) == E_POINTER, "GetFileProps bad outptr");
+        CHECK(av->FindExportedTypeByName(aimp, L"X", 0, (uint32_t *)(uintptr_t)0x1000) == E_POINTER, "FindExportedTypeByName bad outptr");
         av->Release(aimp);
     }
 
     iv->Release(imp);
     tv->Release(tbl_obj);
+
+    /* (7d+7e) Unaligned #GUID stream offset + 4-byte coded token with rid > 0x00FFFFFF -> decodes to 0 */
+    {
+        /* StandAloneSig (tbl 17) with 2048 rows forces HasCustomAttribute (5 tag bits, limit=2048) to 4 bytes! */
+        size_t big_sz = 128 + 24 + 12 + 2048 * 2 + 8 + 4 + 20 + 4;
+        BYTE *big = (BYTE *)calloc(1, big_sz);
+        size_t p = 0;
+        uint32_t sig_bsjb = 0x424A5342u; memcpy(big + p, &sig_bsjb, 4); p += 4;
+        uint16_t one = 1, four = 4, zero16 = 0;
+        memcpy(big + p, &one, 2); p += 2; memcpy(big + p, &one, 2); p += 2; p += 4;
+        uint32_t vlen = 4; memcpy(big + p, &vlen, 4); p += 4;
+        memcpy(big + p, "v4\0\0", 4); p += 4;
+        memcpy(big + p, &zero16, 2); p += 2; memcpy(big + p, &four, 2); p += 2;
+        size_t hdr_pos = p;
+        p += (8 + 4) + (8 + 12) + (8 + 8) + (8 + 8); /* #~, #Strings, #GUID, #Blob */
+        /* #~ stream */
+        uint32_t tbl_off = (uint32_t)p;
+        p += 4; big[p++] = 2; big[p++] = 0; big[p++] = 0; big[p++] = 1;
+        uint64_t vm = (1ULL << 0) | (1ULL << 12) | (1ULL << 17);
+        memcpy(big + p, &vm, 8); p += 8; memcpy(big + p, &vm, 8); p += 8;
+        uint32_t r0 = 1, r12 = 1, r17 = 2048;
+        memcpy(big + p, &r0, 4); p += 4; memcpy(big + p, &r12, 4); p += 4; memcpy(big + p, &r17, 4); p += 4;
+        /* Module row 1: Gen=0, Name=0, Mvid=1, EncId=0, EncBaseId=0 */
+        p += 4; memcpy(big + p, &one, 2); p += 6;
+        /* CustomAttribute row 1: 4B Parent = 0xFFFFFFFF (rid = 0x07FFFFFF > 0x00FFFFFF, tag 31 invalid -> also test tag 3 valid + rid > 0x00FFFFFF: (0x01000001 << 5) | 3 = 0x20000023!) */
+        uint32_t bad_parent = (0x01000001u << 5) | 3u;
+        memcpy(big + p, &bad_parent, 4); p += 4;
+        p += 4; /* 2B Type + 2B Value */
+        /* StandAloneSig: 2048 * 2B = 4096B */
+        p += 2048 * 2;
+        uint32_t tbl_len = (uint32_t)(p - tbl_off);
+        /* #Strings (4B) */
+        uint32_t str_off = (uint32_t)p, str_len = 4; p += 4;
+        /* #GUID intentionally at odd +1 offset (unaligned!) */
+        p += 1;
+        uint32_t guid_off = (uint32_t)p, guid_len = 16;
+        big[p] = 0x77; big[p + 15] = 0x88; p += 16;
+        /* #Blob (4B) */
+        uint32_t blob_off = (uint32_t)p, blob_len = 4; p += 4;
+        /* Write stream headers */
+        const char *sn[4] = { "#~", "#Strings", "#GUID", "#Blob" };
+        uint32_t so[4] = { tbl_off, str_off, guid_off, blob_off };
+        uint32_t sl[4] = { tbl_len, str_len, guid_len, blob_len };
+        size_t hp = hdr_pos;
+        for (int i = 0; i < 4; ++i) {
+            memcpy(big + hp, &so[i], 4); hp += 4;
+            memcpy(big + hp, &sl[i], 4); hp += 4;
+            size_t nl = strlen(sn[i]) + 1;
+            memcpy(big + hp, sn[i], nl); hp += (nl + 3) & ~(size_t)3;
+        }
+        void *btbl = NULL, *bimp = NULL;
+        hr = dv->OpenScopeOnMemory(disp, big, (ULONG)p, 0, &kIID_IMetaDataTables, &btbl);
+        CHECK(hr == S_OK && btbl != NULL, "OpenScopeOnMemory(big) hr=0x%lx", (unsigned long)hr);
+        if (btbl) {
+            TblVtbl *btv = *(TblVtbl **)btbl;
+            ULONG dec = 0xdeadbeef;
+            CHECK(btv->GetColumn(btbl, 12, 0, 1, &dec) == S_OK && dec == 0,
+                  "4B coded token rid>0x00FFFFFF decoded=0x%lx exp=0", (unsigned long)dec);
+            if (btv->QI(btbl, &kIID_IMetaDataImport2, &bimp) == S_OK && bimp) {
+                Imp2Vtbl *biv = *(Imp2Vtbl **)bimp;
+                GUID g_out; memset(&g_out, 0, sizeof(g_out));
+                CHECK(biv->GetScopeProps(bimp, NULL, 0, NULL, &g_out) == S_OK &&
+                      ((const BYTE *)&g_out)[0] == 0x77 && ((const BYTE *)&g_out)[15] == 0x88,
+                      "GetScopeProps unaligned #GUID stream");
+                biv->Release(bimp);
+            }
+            btv->Release(btbl);
+        }
+        free(big);
+    }
 
     /* Built-in Windows.Foundation.winmd via OpenScope */
     void *wf = NULL;
@@ -399,8 +526,20 @@ static void test_iphlpapi(void)
     DWORD lo_idx = *(DWORD *)(fwd + 8);
     CHECK(lo_idx != 0, "GetBestRoute2(::1) lo_idx=%lu", (unsigned long)lo_idx);
 
-    /* GetUnicastIpAddressEntry: valid loopback iface + missing addr -> ERROR_NOT_FOUND; bad iface -> ERROR_FILE_NOT_FOUND */
-    BYTE uni[80];
+    /* (7d) Unaligned GetBestRoute2 & GetUnicastIpAddressEntry buffers */
+    BYTE unal_dst[sizeof(struct sockaddr_in6) + 4];
+    BYTE unal_fwd[104 + 4], unal_best[28 + 4], unal_luid[8 + 4];
+    memset(unal_dst, 0, sizeof(unal_dst));
+    memset(unal_luid, 0, sizeof(unal_luid));
+    memcpy(unal_dst + 1, &lo6, sizeof(lo6));
+    CHECK(pGbr2((const ULONG64 *)(unal_luid + 1), 0, NULL, unal_dst + 1, 0, unal_fwd + 1, unal_best + 1) == NO_ERROR,
+          "GetBestRoute2 unaligned buffers");
+    DWORD unal_lo_idx = 0;
+    memcpy(&unal_lo_idx, unal_fwd + 1 + 8, 4);
+    CHECK(unal_lo_idx == lo_idx, "GetBestRoute2 unaligned lo_idx=%lu exp=%lu", (unsigned long)unal_lo_idx, (unsigned long)lo_idx);
+
+    /* GetUnicastIpAddressEntry: valid loopback iface + missing addr -> ERROR_NOT_FOUND; bad iface -> ERROR_FILE_NOT_FOUND; unaligned valid loopback IP -> NO_ERROR */
+    BYTE uni[80 + 4];
     memset(uni, 0, sizeof(uni));
     ((struct sockaddr_in *)uni)->sin_family = AF_INET;
     ((struct sockaddr_in *)uni)->sin_addr.s_addr = 0x01020304u;
@@ -408,6 +547,12 @@ static void test_iphlpapi(void)
     CHECK(pGuie(uni) == ERROR_NOT_FOUND, "GetUnicastIpAddressEntry valid if missing ip");
     *(DWORD *)(uni + 40) = 0xdeadbeefu;
     CHECK(pGuie(uni) == ERROR_FILE_NOT_FOUND, "GetUnicastIpAddressEntry invalid if");
+    memset(uni, 0, sizeof(uni));
+    struct sockaddr_in lo4; memset(&lo4, 0, sizeof(lo4));
+    lo4.sin_family = AF_INET; lo4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    memcpy(uni + 1, &lo4, sizeof(lo4));
+    memcpy(uni + 1 + 40, &lo_idx, 4);
+    CHECK(pGuie(uni + 1) == NO_ERROR, "GetUnicastIpAddressEntry unaligned loopback");
 }
 
 /* ---- wldap32 loopback LDAP server parity (add / modify / compare) ---- */
