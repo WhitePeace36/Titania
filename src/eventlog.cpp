@@ -167,12 +167,18 @@ struct LogFile {
     }
     bool open_backup(const std::string &path)
     {
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) { err = (errno == ENOENT || errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; return false; }
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) {
+            close();
+            err = ERROR_ACCESS_DENIED;
+            return false;
+        }
         if (tt_flock_lock_ns(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
         locked = true;
-        struct stat st;
-        if (fstat(fd, &st) || st.st_size < (off_t)(sizeof(ELFHDR) + sizeof(ELFEOF)) ||
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
+            st.st_size < (off_t)(sizeof(ELFHDR) + sizeof(ELFEOF)) ||
             !pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
             close();
             err = ERROR_EVENTLOG_FILE_CORRUPT_;
@@ -187,12 +193,13 @@ struct LogFile {
         for (int tries = 0; tries < 8; tries++) {
             if (!exclusive && !writer) {
                 /* Read-only fast path: O_RDONLY + LOCK_SH allows concurrent readers without serializing on LOCK_EX. */
-                fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
                 if (fd >= 0) {
+                    struct stat st, ps;
+                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     if (tt_flock_lock_ns(fd, LOCK_SH) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     locked = true;
-                    struct stat st, ps;
-                    if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
+                    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                     if (st.st_size > 0) {
                         if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
                         return true;

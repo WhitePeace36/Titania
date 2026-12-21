@@ -858,8 +858,9 @@ bool is_protected_del_path(const ustr &canonical)
     return false;
 }
 
-LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
+LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root, int depth = 0)
 {
+    if (depth > 32) return HR_E_FAIL;
     DWORD attr = file_attrs(path);
     if (attr == 0xFFFFFFFFU) return HR_E_FAIL;
     auto set_attr = k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW");
@@ -887,7 +888,7 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
                     ustr child = join_path(path, nm);
                     bool is_dir = (fd.dwFileAttributes & 0x10) != 0;
                     if (is_dir && (flags & ADN_DONT_DEL_SUBDIRS)) continue;
-                    if (delnode_recurse(child, flags, false) != HR_S_OK) { ok = false; break; }
+                    if (delnode_recurse(child, flags, false, depth + 1) != HR_S_OK) { ok = false; break; }
                 } while (k32<BOOL (WINAPI *)(HANDLE, void *)>("FindNextFileW")(hf, &fd));
                 k32<BOOL (WINAPI *)(HANDLE)>("FindClose")(hf);
                 if (!ok) return HR_E_FAIL;
@@ -1749,6 +1750,7 @@ LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_i
         else info.working_dir = join_path(win_dir(), u"INF");
     }
     info.inf_path = join_path(info.working_dir, info.inf_filename);
+    /* Bare names with !search_wdir (RunSetupCommand) go straight to SetupOpenInfFileW (%windir%\inf then system32). */
     const ustr &open_path = (sl != ustr::npos || !search_wdir) ? inf_in : info.inf_path;
 
     info.hinf = sp<void *(WINAPI *)(const WCHAR *, const WCHAR *, UINT, UINT *)>("SetupOpenInfFileW")(

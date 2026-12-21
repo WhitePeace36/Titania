@@ -1894,7 +1894,7 @@ class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProf
         return hr;
     }
 public:
-    ~TranscodeProfile() { for (ObjRef<IMFAttributes_> *a : sets_) if (a) a->drop(); }
+    ~TranscodeProfile() { for (ObjRef<IMFAttributes_> *a : sets_) if (a) a->drop(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTranscodeProfile }); }
     HRESULT WINAPI SetAudioAttributes(IMFAttributes_ *a) override { return set(0, a); }
     HRESULT WINAPI GetAudioAttributes(IMFAttributes_ **a) override { return get(0, a); }
@@ -2013,7 +2013,7 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     }
 public:
     TranscodeSinkActivate() { info_.owner = this; }
-    ~TranscodeSinkActivate() { if (bs_activate_) bs_activate_->drop(); if (profile_) profile_->drop(); }
+    ~TranscodeSinkActivate() { if (bs_activate_) bs_activate_->drop(); if (profile_) profile_->drop(); pthread_mutex_destroy(&cfg_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -2271,7 +2271,7 @@ class Relay final : public tt::Com<Relay, IMFAsyncCallback_> {
     IMFMediaSource_ *src_;
 public:
     Relay(AggregateSource *owner, IMFMediaSource_ *src) : owner_(owner), src_(src) { src_->AddRef(); }
-    ~Relay() { src_->Release(); }
+    ~Relay() { src_->Release(); pthread_mutex_destroy(&lock_); }
     void detach() { tt::ScopedLock l(lock_); owner_ = nullptr; }
     HRESULT arm() { return src_->BeginGetEvent(this, nullptr); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
@@ -2332,6 +2332,7 @@ public:
     {
         drop_members(members_);
         if (pd_) pd_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2609,6 +2610,7 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
         return S_OK;
     }
 public:
+    ~NetCredential() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFNetCredential }); }
     HRESULT WINAPI SetUser(BYTE *data, DWORD cb, BOOL) override { return set(user_, have_user_, data, cb); }
     HRESULT WINAPI SetPassword(BYTE *data, DWORD cb, BOOL) override { return set(password_, have_password_, data, cb); }
@@ -2654,7 +2656,7 @@ class CredentialCache final : public tt::Com<CredentialCache, IMFNetCredentialCa
     }
     Entry *find(IMFNetCredential_ *c) { for (Entry &e : entries_) if (static_cast<IMFNetCredential_ *>(e.cred) == c) return &e; return nullptr; }
 public:
-    ~CredentialCache() { for (Entry &e : entries_) e.cred->Release(); }
+    ~CredentialCache() { for (Entry &e : entries_) e.cred->Release(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFNetCredentialCache }); }
     HRESULT WINAPI GetCredential(const WCHAR *url, const WCHAR *realm, DWORD flags, IMFNetCredential_ **cred, DWORD *req) override
     {
@@ -2742,6 +2744,7 @@ class ProxyLocator final : public tt::Com<ProxyLocator, IMFNetProxyLocator_> {
     }
 public:
     explicit ProxyLocator(std::u16string protocol) : protocol_(std::move(protocol)) {}
+    ~ProxyLocator() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFNetProxyLocator }); }
     HRESULT WINAPI FindFirstProxy(const WCHAR *host, const WCHAR *url, BOOL) override
     {

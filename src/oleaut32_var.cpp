@@ -11,6 +11,7 @@
  */
 #include "oaidl.h"
 #include "nls.h"
+#include "util/guest_probe.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -495,10 +496,11 @@ HRESULT disp_get_default(IDispatch *pdisp, LCID lcid, VARIANT *out)
 {
     if (!out) return E_INVALIDARG;
     tt_VariantInit(out);
-    if (!pdisp) return DISP_E_TYPEMISMATCH;
+    if (!pdisp || !tt_probe_com_iface(pdisp, 7, true)) return DISP_E_TYPEMISMATCH;
     static const GUID iid_null = {};
     DISPPARAMS dp = {};
-    HRESULT hr = pdisp->Invoke(DISPID_VALUE, iid_null, lcid, DISPATCH_PROPERTYGET, &dp, out, nullptr, nullptr);
+    HRESULT hr;
+    { tt::AppCall app; hr = pdisp->Invoke(DISPID_VALUE, iid_null, lcid, DISPATCH_PROPERTYGET, &dp, out, nullptr, nullptr); }
     if (hr < 0) return hr == DISP_E_MEMBERNOTFOUND ? DISP_E_TYPEMISMATCH : hr;
     return S_OK;
 }

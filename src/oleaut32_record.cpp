@@ -11,6 +11,7 @@
  */
 #include "oaidl.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include <algorithm>
 #include <atomic>
@@ -91,7 +92,12 @@ public:
         if (f.vt & VT_ARRAY) { sa_destroy(*(void **)p); *(void **)p = nullptr; return; }
         switch (f.vt) {
         case VT_BSTR: tt_SysFreeString(*(BSTR *)p); *(BSTR *)p = nullptr; break;
-        case VT_UNKNOWN: case VT_DISPATCH: if (*(tt::IUnknown **)p) (*(tt::IUnknown **)p)->Release(); *(void **)p = nullptr; break;
+        case VT_UNKNOWN: case VT_DISPATCH: {
+            tt::IUnknown *u = *(tt::IUnknown **)p;
+            *(void **)p = nullptr;
+            if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+            break;
+        }
         case VT_VARIANT: tt_VariantClear((VARIANT *)p); break;
         case VT_RECORD: f.sub->RecordClear(p); break;
         }
@@ -111,7 +117,15 @@ public:
         }
         switch (f.vt) {
         case VT_BSTR: if (*(BSTR const *)s && !(*(BSTR *)d = bstr_copy(*(BSTR const *)s))) return E_OUTOFMEMORY; break;
-        case VT_UNKNOWN: case VT_DISPATCH: if (*(tt::IUnknown *const *)s) (*(tt::IUnknown *const *)s)->AddRef(); break;
+        case VT_UNKNOWN: case VT_DISPATCH: {
+            tt::IUnknown *u = *(tt::IUnknown *const *)s;
+            if (u) {
+                if (!tt_probe_com_iface(u, 3, true)) { *(void **)d = nullptr; return E_INVALIDARG; }
+                tt::AppCall app;
+                u->AddRef();
+            }
+            break;
+        }
         case VT_VARIANT: tt_VariantInit((VARIANT *)d); return tt_VariantCopy((VARIANT *)d, (const VARIANT *)s);
         case VT_RECORD: memset(d, 0, f.size); return f.sub->RecordCopy(const_cast<uint8_t *>(s), d);
         }

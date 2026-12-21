@@ -785,20 +785,27 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         int max = out_n + 32;
         if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
         size_t rem = fifo_size();
-        if (rem && fifo_head_) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
-        fifo_head_ = 0;
+        if (rem == 0) {
+            fifo_.clear();
+            fifo_head_ = 0;
+        } else if (fifo_head_ >= fifo_.size() / 2) {
+            memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
+            fifo_.resize(rem);
+            fifo_head_ = 0;
+        }
+        size_t base = fifo_.size();
         size_t need = (size_t)max * (size_t)bps;
-        if (rem > SIZE_MAX - need) return E_FAIL;
-        fifo_.resize(rem + need);
-        uint8_t *outp = fifo_.data() + rem;
+        if (base > SIZE_MAX - need) return E_FAIL;
+        fifo_.resize(base + need);
+        uint8_t *outp = fifo_.data() + base;
         int got = av.swr_convert(conv_.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
-        if (got < 0) { fifo_.resize(rem); return E_FAIL; }
+        if (got < 0) { fifo_.resize(base); return E_FAIL; }
         if (is_resampler()) {
             resampler_in_frames_ += (uint64_t)f->nb_samples;
             resampler_in_rate_ = f->sample_rate;
             resampler_out_frames_ += (uint64_t)got;
         }
-        fifo_.resize(rem + (size_t)got * (size_t)bps);
+        fifo_.resize(base + (size_t)got * (size_t)bps);
         int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, TB_100NS) : conv_.next_ts >= 0 ? conv_.next_ts : 0;
         LONGLONG dur = ((LONGLONG)got * 10000000 + conv_.rate / 2) / conv_.rate;
@@ -815,17 +822,24 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         int max = out_n + 32;
         if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
         size_t rem = fifo_size();
-        if (rem && fifo_head_) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
-        fifo_head_ = 0;
+        if (rem == 0) {
+            fifo_.clear();
+            fifo_head_ = 0;
+        } else if (fifo_head_ >= fifo_.size() / 2) {
+            memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
+            fifo_.resize(rem);
+            fifo_head_ = 0;
+        }
+        size_t base = fifo_.size();
         size_t need = (size_t)max * (size_t)bps;
-        if (rem > SIZE_MAX - need) return E_FAIL;
-        fifo_.resize(rem + need);
-        uint8_t *outp = fifo_.data() + rem;
+        if (base > SIZE_MAX - need) return E_FAIL;
+        fifo_.resize(base + need);
+        uint8_t *outp = fifo_.data() + base;
         int got = av.swr_convert(conv_.swr, &outp, max, nullptr, 0);
         if (is_resampler()) av.swr_free(&conv_.swr);
         if (got <= 0) {
             if (is_resampler()) { resampler_in_frames_ = 0; resampler_out_frames_ = 0; }
-            fifo_.resize(rem);
+            fifo_.resize(base);
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
         }
         /* Windows Resampler MFT stops upsampling at the last input sample boundary rather than
@@ -839,9 +853,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             resampler_in_frames_ = 0;
             resampler_out_frames_ = 0;
         }
-        if (got <= 0) { fifo_.resize(rem); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
+        if (got <= 0) { fifo_.resize(base); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
         if (is_resampler()) resampler_flushed_sample_ = true;
-        fifo_.resize(rem + (size_t)got * (size_t)bps);
+        fifo_.resize(base + (size_t)got * (size_t)bps);
         LONGLONG ts = conv_.next_ts >= 0 ? conv_.next_ts : 0;
         LONGLONG dur = ((LONGLONG)got * 10000000 + conv_.rate / 2) / conv_.rate;
         conv_.next_ts = ts + dur;
@@ -1278,6 +1292,7 @@ public:
         attrs_->Release();
         tt_mf_ifaces::delete_videoproc_ext_state(vp_ext_);
         delete_dmo();
+        pthread_mutex_destroy(&lock_);
     }
     tt_mf_ifaces::VideoProcExtState *vp_ext_ = nullptr;
     class DmoTearOff;
@@ -1762,18 +1777,41 @@ public:
                 mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
                 mt->SetUINT32(MF_MT_INTERLACE_MODE, 2);
                 if (w && h) {
-                    UINT32 stride = w, sz = w * h * 3u / 2u;
+                    uint64_t px = (uint64_t)w * (uint64_t)h;
+                    uint64_t stride64 = (uint64_t)w, sz64 = 0;
+                    bool dims_fit = false;
                     if (tt_guid_eq(sub, MFVideoFormat_YUY2) || tt_guid_eq(sub, MFVideoFormat_UYVY_) || tt_guid_eq(sub, MFVideoFormat_YVYU_) ||
-                        tt_guid_eq(sub, MFVideoFormat_RGB565_) || tt_guid_eq(sub, MFVideoFormat_RGB555_)) { stride = w * 2u; sz = w * h * 2u; }
-                    else if (tt_guid_eq(sub, MFVideoFormat_RGB32)) { stride = w * 4u; sz = w * h * 4u; }
-                    else if (tt_guid_eq(sub, MFVideoFormat_RGB24)) { stride = w * 3u; sz = w * h * 3u; }
-                    else if (tt_guid_eq(sub, MFVideoFormat_RGB8_)) { stride = w; sz = w * h; }
+                        tt_guid_eq(sub, MFVideoFormat_RGB565_) || tt_guid_eq(sub, MFVideoFormat_RGB555_)) {
+                        stride64 = (uint64_t)w * 2u;
+                        dims_fit = stride64 <= UINT32_MAX && px <= UINT32_MAX / 2u;
+                        sz64 = px * 2u;
+                    } else if (tt_guid_eq(sub, MFVideoFormat_RGB32)) {
+                        stride64 = (uint64_t)w * 4u;
+                        dims_fit = stride64 <= UINT32_MAX && px <= UINT32_MAX / 4u;
+                        sz64 = px * 4u;
+                    } else if (tt_guid_eq(sub, MFVideoFormat_RGB24)) {
+                        stride64 = (uint64_t)w * 3u;
+                        dims_fit = stride64 <= UINT32_MAX && px <= UINT32_MAX / 3u;
+                        sz64 = px * 3u;
+                    } else if (tt_guid_eq(sub, MFVideoFormat_RGB8_)) {
+                        stride64 = (uint64_t)w;
+                        dims_fit = px <= UINT32_MAX;
+                        sz64 = px;
+                    } else {
+                        stride64 = (uint64_t)w;
+                        dims_fit = px <= ((uint64_t)UINT32_MAX * 2u) / 3u;
+                        sz64 = (px <= UINT64_MAX / 3u) ? (px * 3u / 2u) : UINT64_MAX;
+                    }
                     mt->SetUINT64(MF_MT_FRAME_SIZE, ((ULONGLONG)w << 32) | h);
-                    mt->SetUINT32(MF_MT_DEFAULT_STRIDE, stride);
-                    mt->SetUINT32(MF_MT_SAMPLE_SIZE, sz);
-                    struct { int16_t fx, ox, fy, oy; int32_t cx, cy; } area = { 0, 0, 0, 0, (int32_t)w, (int32_t)h };
-                    mt->SetBlob(MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&area, sizeof area);
-                    mt->SetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (const BYTE *)&area, sizeof area);
+                    if (dims_fit) {
+                        mt->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)stride64);
+                        mt->SetUINT32(MF_MT_SAMPLE_SIZE, (UINT32)sz64);
+                    }
+                    if (w <= (UINT32)INT32_MAX && h <= (UINT32)INT32_MAX) {
+                        struct { int16_t fx, ox, fy, oy; int32_t cx, cy; } area = { 0, 0, 0, 0, (int32_t)w, (int32_t)h };
+                        mt->SetBlob(MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&area, sizeof area);
+                        mt->SetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (const BYTE *)&area, sizeof area);
+                    }
                 }
                 *type = mt;
                 return S_OK;
@@ -3947,8 +3985,9 @@ struct MftBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            tt::IUnknown *raw = p;
             delete this;
+            if (raw) { tt::AppCall app; raw->Release(); }
         }
     }
 };

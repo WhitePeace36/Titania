@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <deque>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -57,8 +58,6 @@ TT_GUID(IID_ITypeComp, 0x00020403, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IDispatch_, 0x00020400, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(CLSID_PSDispatch, 0x00020420, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(CLSID_PSOAInterface, 0x00020424, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
-/* answers with the Titania object behind an ITypeInfo (AddRef'd), so a library can follow its own types */
-TT_GUID(IID_TitaniaTypeInfo, 0x7d1e0b50, 0x6a43, 0x4b0e, 0x9a, 0x1f, 0x3c, 0x52, 0x8e, 0x61, 0x0d, 0x11);
 
 BSTR bstr(const WCHAR *s) { return s ? tt_SysAllocString(s) : nullptr; }
 bool wieq(const WCHAR *a, const WCHAR *b)
@@ -518,7 +517,7 @@ public:
     std::vector<ITypeInfo *> held;  /* the bases disp refers to */
     int disp_state = 0;
     TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv);
-    ~TypeInfoImpl() { for (ITypeInfo *h : held) h->Release(); }
+    ~TypeInfoImpl();
     bool dual_disp() const { return kind == TKIND_DISPATCH && (t->flags & TYPEFLAG_FDUAL); }
     bool syntax2_disp() const { return kind == TKIND_DISPATCH && !(t->flags & TYPEFLAG_FDUAL) && t->funcs.empty() && !t->impls.empty(); }
     bool has_disp_funcs() const { return dual_disp() || syntax2_disp(); }
@@ -603,6 +602,8 @@ public:
 namespace {
 pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 TypeLibImpl *cache_head;
+pthread_mutex_t g_live_typeinfos_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<TypeInfoImpl *> g_live_typeinfos;
 }
 
 class TypeLibImpl final : public ITypeLib2 {
@@ -770,9 +771,21 @@ HRESULT WINAPI TypeLibImpl::GetAllCustData(CUSTDATA *c) { return cust_all(this, 
 /* ------------------------------------------------------------------ hreftypes */
 TypeInfoImpl *our_info(ITypeInfo *ti)
 {
-    void *p = nullptr;
-    if (!ti || ti->QueryInterface(IID_TitaniaTypeInfo, &p) < 0) return nullptr;
-    return (TypeInfoImpl *)p;   /* AddRef'd */
+    if (!ti) return nullptr;
+    auto *cand = static_cast<TypeInfoImpl *>(ti);
+    TypeLibImpl *tl = nullptr;
+    {
+        tt::ScopedLock l(g_live_typeinfos_lock);
+        if (g_live_typeinfos.find(cand) == g_live_typeinfos.end()) return nullptr;
+        TypeLibImpl *lib = cand->lib;
+        LONG r = __atomic_load_n(&lib->refs, __ATOMIC_ACQUIRE);
+        while (r > 0 && !__atomic_compare_exchange_n(&lib->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (r <= 0) return nullptr;
+        tl = lib;
+    }
+    cand->AddRef();
+    tl->Release();
+    return cand;   /* owning ref, released by caller */
 }
 
 /* hreftypes: an offset into the type table (a multiple of 0x64), that | 2 for the interface view of a dual
@@ -853,13 +866,23 @@ TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), i
         else if (!TT_64 && l->L.syskind == 3 /* SYS_WIN64 */) vft = (WORD)(ty->vft / 2u);
     }
     comp.owner = this; comp.lib = nullptr; comp.ti = this;
+    tt::ScopedLock lk(g_live_typeinfos_lock);
+    g_live_typeinfos.insert(this);
+}
+TypeInfoImpl::~TypeInfoImpl()
+{
+    {
+        tt::ScopedLock lk(g_live_typeinfos_lock);
+        g_live_typeinfos.erase(this);
+    }
+    for (ITypeInfo *h : held) h->Release();
 }
 HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IUnknown || *piid == IID_ITypeInfo || *piid == IID_ITypeInfo2 || *piid == IID_TitaniaTypeInfo) { AddRef(); *out = this; return S_OK; }
+    if (*piid == IID_IUnknown || *piid == IID_ITypeInfo || *piid == IID_ITypeInfo2) { AddRef(); *out = this; return S_OK; }
     if (*piid == IID_ITypeComp) { AddRef(); *out = &comp; return S_OK; }
     *out = nullptr; return E_NOINTERFACE;
 }

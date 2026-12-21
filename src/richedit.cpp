@@ -40,6 +40,7 @@
 #include "richedit.h"
 #include "controls_ref.h"
 #include "util/ascii.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include <algorithm>
@@ -1087,7 +1088,7 @@ void paint(re *e, HDC dc)
 
 void notify_selchange(re *e)
 {
-    if (!(e->event_mask & ENM_SELCHANGE) || e->in_notify) return;
+    if (e->dead || !(e->event_mask & ENM_SELCHANGE) || e->in_notify) return;
     SELCHANGE_ sc = {};
     sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
     sc.seltyp = sc.chrg.cpMin == sc.chrg.cpMax ? 0 : sc.chrg.cpMax - sc.chrg.cpMin > 1 ? (1 | 4) : 1;
@@ -1097,19 +1098,24 @@ void notify_selchange(re *e)
 }
 void notify_changed(re *e)
 {
+    if (e->dead) return;
     /* EN_UPDATE only while the control is visible; ENM_CHANGE is masked while the parent handles EN_CHANGE, so an
      * edit from the handler does not recurse (Windows) */
-    if ((e->event_mask & ENM_UPDATE) && e->hwnd && (style_of(e->hwnd) & WS_VISIBLE_)) notify_cmd(e, EN_UPDATE);
+    if ((e->event_mask & ENM_UPDATE) && e->hwnd && (style_of(e->hwnd) & WS_VISIBLE_)) {
+        notify_cmd(e, EN_UPDATE);
+        if (e->dead) return;
+    }
     if (e->event_mask & ENM_CHANGE) {
         e->event_mask &= ~(DWORD)ENM_CHANGE;
         DWORD during = e->event_mask;
         notify_cmd(e, EN_CHANGE);
+        if (e->dead) return;
         if (e->event_mask == during) e->event_mask |= ENM_CHANGE;   /* unless the parent set a new mask meanwhile */
     }
 }
 void request_resize(re *e)
 {
-    if (!(e->event_mask & ENM_REQUESTRESIZE)) return;
+    if (e->dead || !(e->event_mask & ENM_REQUESTRESIZE)) return;
     ensure_layout(e);
     REQRESIZE_ rr = {};
     RECT c; client_rect(e->hwnd, &c);
@@ -1289,7 +1295,7 @@ void doc_changed(re *e, bool notify = true)
     if (e->windowless) return;
     set_scroll_dirty(e, true);
     if (e->redraw) invalidate(e->hwnd);
-    if (notify) { notify_changed(e); request_resize(e); }
+    if (notify) { notify_changed(e); if (e->dead) return; request_resize(e); }
 }
 /* replace [lo, hi) by `ins` (a document fragment); the final mark (hi = length + 1) stays */
 void replace_range(re *e, int lo, int hi, const doc &ins, std::vector<re_ole_item> *dead_out = nullptr)
@@ -1383,6 +1389,7 @@ bool insert_text(re *e, std::u16string s, bool undoable, bool typing, bool check
     if (lo != hi || !s.empty()) e->modified = true;
     if (e->auto_url) auto_detect_range(e, lo, np);
     doc_changed(e);
+    if (e->dead) { re_ole_release_items(dead); return true; }
     if (!typing) e->typing = false;
     if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
     notify_selchange(e);
@@ -1410,6 +1417,7 @@ void delete_sel(re *e, bool undoable, bool typing = false)
     e->modified = true;
     if (e->auto_url) auto_detect_range(e, lo, lo);
     doc_changed(e);
+    if (e->dead) { re_ole_release_items(dead); return; }
     if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
     notify_selchange(e);
     re_ole_release_items(dead);
@@ -1500,6 +1508,7 @@ void set_document(re *e, doc nd, bool keep_undo)
     e->zoom_num = e->zoom_den = 0;
     if (e->auto_url) auto_detect(e);
     doc_changed(e);
+    if (e->dead) { re_ole_release_items(dead); return; }
     if (!e->dirty) caret_update(e);
     if (moved) notify_selchange(e);   /* the selection went back to 0 (Windows: EN_SELCHANGE) */
     re_ole_release_items(dead);
@@ -1665,14 +1674,15 @@ DWORD cf_diff(const CF &a, const CF &b)
 }
 LRESULT get_char_format(re *e, WPARAM flags, void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
-    UINT cb = ((CHARFORMAT_HEAD *)p)->cbSize;
-    if (!cf_size_ok(cb) || !tt_mem_writable(p, cb)) return 0;
+    uint32_t cb = 0;
+    if (!p || !tt_peek_u32(p, &cb) || !cf_size_ok(cb) || !tt_mem_writable(p, cb)) return 0;
+    alignas(8) uint8_t out_buf[sizeof(CHARFORMAT2W_)] = {};
+    ((CHARFORMAT_HEAD *)out_buf)->cbSize = cb;
     DWORD full = cf_is_2(cb) ? CFM_ALL2 : CFM_ALL;
-    if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
+    if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, out_buf, full); memcpy(p, out_buf, cb); return ((const CHARFORMAT_HEAD *)out_buf)->dwMask; }
     int raw_lo = sel_lo(e), raw_hi = sel_hi(e), n = len(e);
-    if (raw_lo == raw_hi) { cf_fill(e->ins_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
-    if (raw_lo >= n) { cf_fill(e->d.char_cf(n), p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
+    if (raw_lo == raw_hi) { cf_fill(e->ins_cf, out_buf, full); memcpy(p, out_buf, cb); return ((const CHARFORMAT_HEAD *)out_buf)->dwMask; }
+    if (raw_lo >= n) { cf_fill(e->d.char_cf(n), out_buf, full); memcpy(p, out_buf, cb); return ((const CHARFORMAT_HEAD *)out_buf)->dwMask; }
     int lo = raw_lo, hi = std::min(raw_hi, n);
     CF agg = e->d.char_cf(lo);
     DWORD mask = full;
@@ -1683,48 +1693,51 @@ LRESULT get_char_format(re *e, WPARAM flags, void *p)
             agg.effects |= cur.effects;
         }
     }
-    cf_fill(agg, p, mask);
-    return ((CHARFORMAT_HEAD *)p)->dwMask;
+    cf_fill(agg, out_buf, mask);
+    memcpy(p, out_buf, cb);
+    return ((const CHARFORMAT_HEAD *)out_buf)->dwMask;
 }
 bool is_word_char(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPHA | C1_DIGIT */; }
 int word_start(re *e, int p) { while (p > 0 && is_word_char(e->d.text[(size_t)p - 1])) p--; return p; }
 int word_end(re *e, int p) { int n = len(e); while (p < n && is_word_char(e->d.text[(size_t)p])) p++; return p; }
 LRESULT set_char_format(re *e, WPARAM flags, const void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
-    UINT cb = ((const CHARFORMAT_HEAD *)p)->cbSize;
-    if (!cf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
+    uint32_t cb = 0;
+    if (!p || !tt_peek_u32(p, &cb) || !cf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
     /* plain text has one format: only SCF_ALL and SCF_DEFAULT apply */
     if ((e->text_mode & TM_PLAINTEXT) && (flags & (SCF_SELECTION | SCF_WORD)) && !(flags & SCF_ALL)) return 0;
+    alignas(8) uint8_t snap[sizeof(CHARFORMAT2W_)] = {};
+    memcpy(snap, p, cb);
+    ((CHARFORMAT_HEAD *)snap)->cbSize = cb;
     doc &d = e->d;
     int n = d.size();
     std::vector<re_ole_item> dead;
     auto apply_range = [&](int lo, int hi) {
-        for (int i = lo; i < hi && i < n; i++) { CF c = d.cfs[d.cf[(size_t)i]]; cf_apply(c, p); d.cf[(size_t)i] = d.cf_index(c); }
+        for (int i = lo; i < hi && i < n; i++) { CF c = d.cfs[d.cf[(size_t)i]]; cf_apply(c, snap); d.cf[(size_t)i] = d.cf_index(c); }
     };
     if (flags & SCF_ALL) {
         /* undoable and a modification even on an empty control (Windows) */
         if (!e->in_notify) push_undo_range(e, 0, n, n, false, &dead);
         e->modified = true;
         apply_range(0, n);
-        CF c = d.cfs[d.end_cf]; cf_apply(c, p); d.end_cf = d.cf_index(c);
-        cf_apply(e->ins_cf, p);
-        cf_apply(e->def_cf, p);
+        CF c = d.cfs[d.end_cf]; cf_apply(c, snap); d.end_cf = d.cf_index(c);
+        cf_apply(e->ins_cf, snap);
+        cf_apply(e->def_cf, snap);
     } else if (flags & (SCF_SELECTION | SCF_WORD)) {
         int lo = sel_lo(e), hi = sel_hi(e);
         if ((flags & SCF_WORD) && lo == hi) { lo = word_start(e, lo); hi = word_end(e, hi); }
         if (lo == hi) {
             if ((flags & SCF_WORD) && !e->in_notify) push_undo_range(e, lo, lo, 0, false, &dead);
-            cf_apply(e->ins_cf, p);
+            cf_apply(e->ins_cf, snap);
         } else {
             if (!e->in_notify) push_undo_range(e, lo, std::min(hi, n), std::min(hi, n) - std::min(lo, n), false, &dead);
             apply_range(lo, hi);
-            if (hi > n) { CF c = d.cfs[d.end_cf]; cf_apply(c, p); d.end_cf = d.cf_index(c); }
+            if (hi > n) { CF c = d.cfs[d.end_cf]; cf_apply(c, snap); d.end_cf = d.cf_index(c); }
             e->modified = true;
         }
     } else {
         /* SCF_DEFAULT: the default format, and the text's if there is none yet */
-        cf_apply(e->def_cf, p);
+        cf_apply(e->def_cf, snap);
         if (!n) { e->ins_cf = e->def_cf; d.end_cf = d.cf_index(e->def_cf); }
     }
     doc_changed(e, false);
@@ -1809,22 +1822,26 @@ std::vector<int> sel_paras(re *e)
 }
 LRESULT get_para_format(re *e, PARAFORMAT2_ *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
-    UINT cb = p->cbSize;
-    if (!pf_size_ok(cb) || !tt_mem_writable(p, cb)) return 0;
-    DWORD full = p->cbSize == PARAFORMAT_SIZE ? PFM_ALL : PFM_ALL2;
+    uint32_t cb = 0;
+    if (!p || !tt_peek_u32(p, &cb) || !pf_size_ok(cb) || !tt_mem_writable(p, cb)) return 0;
+    DWORD full = cb == PARAFORMAT_SIZE ? PFM_ALL : PFM_ALL2;
     std::vector<int> ps = sel_paras(e);
     const PF &first = e->d.para_pf(ps[0]);
     DWORD mask = full;
     for (size_t i = 1; i < ps.size(); i++) mask &= ~pf_diff(first, e->d.para_pf(ps[i]));
-    pf_fill(first, p, mask);
-    return p->dwMask;
+    PARAFORMAT2_ out = {};
+    out.cbSize = cb;
+    pf_fill(first, &out, mask);
+    memcpy(p, &out, cb);
+    return out.dwMask;
 }
 LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(UINT))) return 0;
-    UINT cb = p->cbSize;
-    if (!pf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
+    uint32_t cb = 0;
+    if (!p || !tt_peek_u32(p, &cb) || !pf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
+    PARAFORMAT2_ snap = {};
+    memcpy(&snap, p, cb);
+    snap.cbSize = cb;
     doc &d = e->d;
     std::vector<re_ole_item> dead;
     auto paras = sel_paras(e);
@@ -1835,7 +1852,7 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
     }
     for (int pe : paras) {
         PF f = d.para_pf(pe);
-        pf_apply(f, p);
+        pf_apply(f, &snap);
         uint16_t i = d.pf_index(f);
         if (pe < d.size()) d.pf[(size_t)pe] = i; else d.end_pf = i;
         if (!d.size()) e->def_pf = f;   /* Win11: on an empty control it becomes the format later WM_SETTEXT text gets */
@@ -2204,6 +2221,7 @@ bool do_undo(re *e, bool redo)
     set_sel_raw(e, s.anchor, s.caret);
     e->modified = true;
     doc_changed(e);
+    if (e->dead) return true;
     if (!e->windowless && e->scroll_caret_pending < 1) e->scroll_caret_pending = 1;
     notify_selchange(e);
     if (redo) e->last_redo_status = true;
@@ -3965,9 +3983,31 @@ text_services *ts_from_ts(re_ITextServices *t) { return static_cast<text_service
 
 bool guid_eq(const GUID *a, const GUID *b) { return a && b && !memcmp(a, b, sizeof(GUID)); }
 
+template <typename Fn>
+Fn ts_unk_slot(re_IUnknown *u, Fn re_IUnknownVtbl::*m)
+{
+    void *vt = nullptr;
+    if (!u || !tt_peek_ptr(u, &vt) || !vt || !tt_mem_readable(vt, sizeof(re_IUnknownVtbl))) return nullptr;
+    Fn fn = nullptr;
+    const auto *v = (const re_IUnknownVtbl *)vt;
+    if (!tt_peek_ptr(&(v->*m), (void **)&fn) || !fn || !tt_mem_readable((const void *)fn, 1)) return nullptr;
+    return fn;
+}
+
+template <typename Fn>
+Fn ts_host_slot(re_ITextHost *h, Fn re_ITextHostVtbl::*m)
+{
+    void *vt = nullptr;
+    if (!h || !tt_peek_ptr(h, &vt) || !vt || !tt_mem_readable(vt, sizeof(re_ITextHostVtbl))) return nullptr;
+    Fn fn = nullptr;
+    const auto *v = (const re_ITextHostVtbl *)vt;
+    if (!tt_peek_ptr(&(v->*m), (void **)&fn) || !fn || !tt_mem_readable((const void *)fn, 1)) return nullptr;
+    return fn;
+}
+
 HRESULT WINAPI ts_inner_qi(re_IUnknown *iface, const GUID *iid, void **out)
 {
-    if (!out) return (HRESULT)0x80004003; /* E_POINTER */
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return (HRESULT)0x80004003; /* E_POINTER */
     *out = nullptr;
     if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return (HRESULT)0x80070057;
     text_services *s = ts_from_unk(iface);
@@ -3977,8 +4017,15 @@ HRESULT WINAPI ts_inner_qi(re_IUnknown *iface, const GUID *iid, void **out)
     else if (guid_eq(iid, &tt_tom::IID_ITextDocument) || guid_eq(iid, &tt_tom::IID_ITextDocument2Old) || guid_eq(iid, &tt_tom::IID_IDispatch))
         *out = s->doc_iface;
     else return (HRESULT)0x80004002; /* E_NOINTERFACE */
-    if (*out == s->doc_iface) s->outer_unk->lpVtbl->AddRef(s->outer_unk);
-    else ((re_IUnknown *)*out)->lpVtbl->AddRef((re_IUnknown *)*out);
+    if (*out == s->doc_iface) {
+        if (s->outer_unk == &s->inner_unk) s->inner_unk.lpVtbl->AddRef(&s->inner_unk);
+        else if (auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::AddRef)) { tt::AppCall app; fn(s->outer_unk); }
+    } else if (*out == &s->inner_unk) {
+        s->inner_unk.lpVtbl->AddRef(&s->inner_unk);
+    } else if (*out == &s->ts_iface || *out == &s->ole_iface) {
+        if (s->outer_unk == &s->inner_unk) s->inner_unk.lpVtbl->AddRef(&s->inner_unk);
+        else if (auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::AddRef)) { tt::AppCall app; fn(s->outer_unk); }
+    }
     return 0;
 }
 ULONG WINAPI ts_inner_addref(re_IUnknown *iface)
@@ -4010,26 +4057,40 @@ struct ts_hold {
 HRESULT WINAPI ts_qi(re_ITextServices *iface, const GUID *iid, void **out)
 {
     text_services *s = ts_from_ts(iface);
-    return s->outer_unk->lpVtbl->QueryInterface(s->outer_unk, iid, out);
+    if (s->outer_unk == &s->inner_unk) return ts_inner_qi(&s->inner_unk, iid, out);
+    auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::QueryInterface);
+    if (!fn) return (HRESULT)0x8000FFFF;
+    tt::AppCall app;
+    return fn(s->outer_unk, iid, out);
 }
 ULONG WINAPI ts_addref(re_ITextServices *iface)
 {
     text_services *s = ts_from_ts(iface);
-    return s->outer_unk->lpVtbl->AddRef(s->outer_unk);
+    if (s->outer_unk == &s->inner_unk) return ts_inner_addref(&s->inner_unk);
+    auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::AddRef);
+    if (!fn) return 0;
+    tt::AppCall app;
+    return fn(s->outer_unk);
 }
 ULONG WINAPI ts_release(re_ITextServices *iface)
 {
     text_services *s = ts_from_ts(iface);
-    return s->outer_unk->lpVtbl->Release(s->outer_unk);
+    if (s->outer_unk == &s->inner_unk) return ts_inner_release(&s->inner_unk);
+    auto fn = ts_unk_slot(s->outer_unk, &re_IUnknownVtbl::Release);
+    if (!fn) return 0;
+    tt::AppCall app;
+    return fn(s->outer_unk);
 }
 
 void ts_sync_host_rect(text_services *s, const RECT *prc)
 {
     RECT rc = s->editor.user_rect;
     if (prc) rc = *prc;
-    else if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxGetClientRect) {
+    else if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetClientRect)) {
         RECT hr_rc = {};
-        if (s->host->lpVtbl->TxGetClientRect(s->host, &hr_rc) == 0) rc = hr_rc;
+        HRESULT hr;
+        { tt::AppCall app; hr = fn(s->host, &hr_rc); }
+        if (hr == 0) rc = hr_rc;
     }
     s->editor.user_rect = rc;
     s->editor.use_user_rect = true;
@@ -4054,7 +4115,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
             set_document(e, text_doc(e, t), false);
         }
         e->modified = false;
-        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
         res = 1;
         break;
     }
@@ -4080,13 +4141,15 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         if (a == -1) a = b = sel_hi(e);
         else { if (a < 0) a = 0; if (b < 0) b = len(e) + 1; }
         set_sel_raw(e, a, b);
-        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
-        if ((sel_lo(e) != old_lo || sel_hi(e) != old_hi) && len(e) > 0 && (e->event_mask & ENM_SELCHANGE) &&
-            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
-            SELCHANGE_ sc = {};
-            sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
-            sc.seltyp = (WORD)re_selection_type(e);
-            s->host->lpVtbl->TxNotify(s->host, EN_SELCHANGE, &sc);
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
+        if ((sel_lo(e) != old_lo || sel_hi(e) != old_hi) && len(e) > 0 && (e->event_mask & ENM_SELCHANGE)) {
+            if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) {
+                SELCHANGE_ sc = {};
+                sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
+                sc.seltyp = (WORD)re_selection_type(e);
+                tt::AppCall app;
+                fn(s->host, EN_SELCHANGE, &sc);
+            }
         }
         res = 0;
         break;
@@ -4105,13 +4168,15 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
             else { if (a < 0) a = len(e) + 1; if (b < 0) b = len(e) + 1; }
             set_sel_raw(e, a, b);
         }
-        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
-        if ((sel_lo(e) != old_lo || sel_hi(e) != old_hi) && len(e) > 0 && (e->event_mask & ENM_SELCHANGE) &&
-            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
-            SELCHANGE_ sc = {};
-            sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
-            sc.seltyp = (WORD)re_selection_type(e);
-            s->host->lpVtbl->TxNotify(s->host, EN_SELCHANGE, &sc);
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
+        if ((sel_lo(e) != old_lo || sel_hi(e) != old_hi) && len(e) > 0 && (e->event_mask & ENM_SELCHANGE)) {
+            if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) {
+                SELCHANGE_ sc = {};
+                sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
+                sc.seltyp = (WORD)re_selection_type(e);
+                tt::AppCall app;
+                fn(s->host, EN_SELCHANGE, &sc);
+            }
         }
         res = sel_hi(e);
         break;
@@ -4134,16 +4199,20 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         set_sel_raw(e, lo + (int)norm.size(), lo + (int)norm.size());
         if (lo != hi || !norm.empty()) e->modified = true;
         e->dirty = true;
-        if (s->in_place_active && s->host && s->host->lpVtbl) {
+        if (s->in_place_active) {
             RECT rc = e->user_rect;
-            if (s->host->lpVtbl->TxGetClientRect) s->host->lpVtbl->TxGetClientRect(s->host, &rc);
+            if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetClientRect)) { tt::AppCall app; fn(s->host, &rc); }
             int prev_y = e->yscroll;
             layout(e);
             scroll_to(e, e->caret);
-            if (e->yscroll != prev_y && s->host->lpVtbl->TxScrollWindowEx)
-                s->host->lpVtbl->TxScrollWindowEx(s->host, 0, prev_y - e->yscroll, &rc, &rc, nullptr, nullptr, 0);
+            if (e->yscroll != prev_y) {
+                if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxScrollWindowEx)) {
+                    tt::AppCall app;
+                    fn(s->host, 0, prev_y - e->yscroll, &rc, &rc, nullptr, nullptr, 0);
+                }
+            }
         }
-        if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
         re_ole_release_items(dead);
         res = (LRESULT)norm.size();
         break;
@@ -4284,17 +4353,17 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         else if (code == 6 /* SB_TOP */) ny = 0;
         else if (code == 7 /* SB_BOTTOM */) ny = maxy;
         e->yscroll = std::clamp(ny, 0, maxy);
-        if (code != 4 && code != 5 && code != 8 && (e->event_mask & ENM_SCROLL) &&
-            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify)
-            s->host->lpVtbl->TxNotify(s->host, EN_VSCROLL, nullptr);
+        if (code != 4 && code != 5 && code != 8 && (e->event_mask & ENM_SCROLL)) {
+            if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) { tt::AppCall app; fn(s->host, EN_VSCROLL, nullptr); }
+        }
         res = 0;
         break;
     }
     case 0x0114: { /* WM_HSCROLL */
         WORD code = (WORD)(wp & 0xFFFFu);
-        if (code != 4 && code != 5 && code != 8 && (e->event_mask & ENM_SCROLL) &&
-            s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify)
-            s->host->lpVtbl->TxNotify(s->host, EN_HSCROLL, nullptr);
+        if (code != 4 && code != 5 && code != 8 && (e->event_mask & ENM_SCROLL)) {
+            if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) { tt::AppCall app; fn(s->host, EN_HSCROLL, nullptr); }
+        }
         res = 0;
         break;
     }
@@ -4323,8 +4392,7 @@ HRESULT RE_THISCALL ts_TxDraw(re_ITextServices *iface, DWORD aspect, LONG lindex
         if (!hdcDraw) return (HRESULT)0x80004005; /* E_FAIL */
     }
     if (lprcBounds) ts_sync_host_rect(s, lprcBounds);
-    if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify)
-        s->host->lpVtbl->TxNotify(s->host, EN_UPDATE, nullptr);
+    if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) { tt::AppCall app; fn(s->host, EN_UPDATE, nullptr); }
     if (hdcDraw) paint(&s->editor, hdcDraw);
     return 0;
 }
@@ -4374,9 +4442,13 @@ HRESULT RE_THISCALL ts_OnTxSetCursor(re_ITextServices *iface, DWORD aspect, LONG
     text_services *s = ts_from_ts(iface);
     const RECT &rc = lprcClient ? *lprcClient : s->editor.user_rect;
     bool inside = x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
-    if (inside && s->host && s->host->lpVtbl && s->host->lpVtbl->TxSetCursor) {
-        UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
-        s->host->lpVtbl->TxSetCursor(s->host, LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32513 /* IDC_IBEAM */), TRUE);
+    if (inside) {
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxSetCursor)) {
+            UI("user32", LoadCursorW, HANDLE (WINAPI *)(HINSTANCE, const WCHAR *));
+            HANDLE cur = LoadCursorW_(nullptr, (const WCHAR *)(ULONG_PTR)32513 /* IDC_IBEAM */);
+            tt::AppCall app;
+            fn(s->host, cur, TRUE);
+        }
     }
     return 0;
 }
@@ -4442,13 +4514,15 @@ HRESULT RE_THISCALL ts_TxSetText(re_ITextServices *iface, LPCWSTR pszText)
     set_document(&s->editor, text_doc(&s->editor, t), false);
     s->editor.modified = false;
     s->editor.dirty = true;
-    if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
-    if ((s->editor.event_mask & ENM_CHANGE) && s->host && s->host->lpVtbl && s->host->lpVtbl->TxNotify) {
-        struct { DWORD dwChangeType; void *pvCookieData; } cn = { 0, nullptr };
-        s->editor.event_mask &= ~(DWORD)ENM_CHANGE;   /* as notify_changed: no re-entrant EN_CHANGE from the handler */
-        DWORD during = s->editor.event_mask;
-        s->host->lpVtbl->TxNotify(s->host, EN_CHANGE, &cn);
-        if (s->editor.event_mask == during) s->editor.event_mask |= ENM_CHANGE;
+    if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(s->host, TRUE); }
+    if (s->editor.event_mask & ENM_CHANGE) {
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxNotify)) {
+            struct { DWORD dwChangeType; void *pvCookieData; } cn = { 0, nullptr };
+            s->editor.event_mask &= ~(DWORD)ENM_CHANGE;   /* as notify_changed: no re-entrant EN_CHANGE from the handler */
+            DWORD during = s->editor.event_mask;
+            { tt::AppCall app; fn(s->host, EN_CHANGE, &cn); }
+            if (s->editor.event_mask == during) s->editor.event_mask |= ENM_CHANGE;
+        }
     }
     return 0;
 }
@@ -4505,11 +4579,15 @@ HRESULT RE_THISCALL ts_OnTxPropertyBitsChange(re_ITextServices *iface, DWORD dwM
     ts_hold hold(s);
     s->editor.wl_props = (s->editor.wl_props & ~dwMask) | (dwBits & dwMask);
     if (dwMask & 0x100000 /* TXTBIT_CLIENTRECTCHANGE */) ts_sync_host_rect(s, nullptr);
-    if ((dwMask & 0x010000 /* TXTBIT_SCROLLBARCHANGE */) && s->host && s->host->lpVtbl && s->host->lpVtbl->TxGetScrollBars) {
-        DWORD sb = 0;
-        if (s->host->lpVtbl->TxGetScrollBars(s->host, &sb) == 0) {
-            s->editor.want_vscroll = (sb & (WS_VSCROLL | ES_AUTOVSCROLL)) != 0;
-            s->editor.want_hscroll = (sb & (WS_HSCROLL | ES_AUTOHSCROLL)) != 0;
+    if (dwMask & 0x010000 /* TXTBIT_SCROLLBARCHANGE */) {
+        if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetScrollBars)) {
+            DWORD sb = 0;
+            HRESULT hr;
+            { tt::AppCall app; hr = fn(s->host, &sb); }
+            if (hr == 0) {
+                s->editor.want_vscroll = (sb & (WS_VSCROLL | ES_AUTOVSCROLL)) != 0;
+                s->editor.want_hscroll = (sb & (WS_HSCROLL | ES_AUTOHSCROLL)) != 0;
+            }
         }
     }
     s->editor.dirty = true;
@@ -5448,21 +5526,23 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!f) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
-        if (!tt_mem_readable(f, sizeof(void *))) return E_INVALIDARG;
-        void *vt0 = *(void *const *)f;
-        if (!vt0 || !tt_mem_readable(vt0, sizeof(void *) * 3)) return E_INVALIDARG;
+        void *vt0 = nullptr;
+        if (!tt_peek_ptr(f, &vt0) || !vt0 || !tt_probe_com_iface(f, 3, true)) return E_INVALIDARG;
         tt_tom::ITextFont_ *tf = nullptr;
-        if (f->QueryInterface(tt_tom::IID_ITextFont, (void **)&tf) < 0 || !tf) return E_INVALIDARG;
-        if (!tt_mem_readable(tf, sizeof(void *))) return E_INVALIDARG;
-        void *vt = *(void *const *)tf;
-        if (!vt || !tt_mem_readable(vt, sizeof(void *) * 3)) return E_INVALIDARG;
-        if (!tt_mem_readable(vt, sizeof(void *) * 62)) { tf->Release(); return E_INVALIDARG; }
-        if (!ed) { tf->Release(); return E_CO_RELEASED; }
+        HRESULT qhr;
+        { tt::AppCall app; qhr = f->QueryInterface(tt_tom::IID_ITextFont, (void **)&tf); }
+        if (qhr < 0 || !tf) return E_INVALIDARG;
+        void *vt = nullptr;
+        if (!tt_peek_ptr(tf, &vt) || !vt || !tt_probe_com_iface(tf, 3, true)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(tf, 62, true)) { { tt::AppCall app; tf->Release(); } return E_INVALIDARG; }
+        if (!ed) { { tt::AppCall app; tf->Release(); } return E_CO_RELEASED; }
         CF src = ed->def_cf;
         uint32_t mask = 0;
         LONG lv = 0; float fv = 0.0f;
         auto read_eff = [&](HRESULT (WINAPI tt_tom::ITextFont_::*fn)(LONG *), uint32_t tf_bit, DWORD eff) {
-            if ((tf->*fn)(&lv) == S_OK && lv != -9999999) {
+            HRESULT hr;
+            { tt::AppCall app; hr = (tf->*fn)(&lv); }
+            if (hr == S_OK && lv != -9999999) {
                 mask |= tf_bit;
                 if (lv) src.effects |= eff; else src.effects &= ~eff;
             }
@@ -5481,26 +5561,39 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         read_eff(&tt_tom::ITextFont_::GetSubscript, TF_SUBSCRIPT, CFE_SUBSCRIPT);
         read_eff(&tt_tom::ITextFont_::GetSuperscript, TF_SUPERSCRIPT, CFE_SUPERSCRIPT);
         read_eff(&tt_tom::ITextFont_::GetUnderline, TF_UNDERLINE, CFE_UNDERLINE);
-        if (tf->GetForeColor(&lv) == S_OK && lv != -9999999) {
-            mask |= TF_FORECOLOR;
-            if (lv == -9999997) src.effects |= CFE_AUTOCOLOR; else { src.effects &= ~CFE_AUTOCOLOR; src.color = (COLORREF)lv; }
+        {
+            HRESULT hr;
+            { tt::AppCall app; hr = tf->GetForeColor(&lv); }
+            if (hr == S_OK && lv != -9999999) {
+                mask |= TF_FORECOLOR;
+                if (lv == -9999997) src.effects |= CFE_AUTOCOLOR; else { src.effects &= ~CFE_AUTOCOLOR; src.color = (COLORREF)lv; }
+            }
+            { tt::AppCall app; hr = tf->GetBackColor(&lv); }
+            if (hr == S_OK && lv != -9999999) {
+                mask |= TF_BACKCOLOR;
+                if (lv == -9999997) src.effects |= CFE_AUTOBACKCOLOR; else { src.effects &= ~CFE_AUTOBACKCOLOR; src.back = (COLORREF)lv; }
+            }
+            { tt::AppCall app; hr = tf->GetSize(&fv); }
+            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv > 0.0f) { mask |= TF_SIZE; src.height = (int)(fv * 20.0f + 0.5f); }
+            { tt::AppCall app; hr = tf->GetPosition(&fv); }
+            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_POSITION; src.offset = (int32_t)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)); }
+            { tt::AppCall app; hr = tf->GetKerning(&fv); }
+            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv >= 0.0f) { mask |= TF_KERNING; src.kerning = (uint16_t)std::clamp<int>((int)(fv * 20.0f + 0.5f), 0, 0xFFFF); }
+            { tt::AppCall app; hr = tf->GetSpacing(&fv); }
+            if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_SPACING; src.spacing = (int16_t)std::clamp<int>((int)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)), -32768, 32767); }
+            { tt::AppCall app; hr = tf->GetLanguageID(&lv); }
+            if (hr == S_OK && lv != -9999999) { mask |= TF_LANG; src.lcid = (uint32_t)lv; }
+            { tt::AppCall app; hr = tf->GetWeight(&lv); }
+            if (hr == S_OK && lv != -9999999 && lv >= 0 && lv <= 1000) { mask |= TF_WEIGHT; src.weight = (uint16_t)lv; }
+            WCHAR *nm = nullptr;
+            { tt::AppCall app; hr = tf->GetName(&nm); }
+            if (hr == S_OK && nm) {
+                std::u16string nm_s;
+                if (tt_read_guest_wstr(nm, nm_s, 256) && !nm_s.empty()) { mask |= TF_NAME; src.face = intern(nm_s); }
+                tt_SysFreeString(nm);
+            }
+            { tt::AppCall app; tf->Release(); }
         }
-        if (tf->GetBackColor(&lv) == S_OK && lv != -9999999) {
-            mask |= TF_BACKCOLOR;
-            if (lv == -9999997) src.effects |= CFE_AUTOBACKCOLOR; else { src.effects &= ~CFE_AUTOBACKCOLOR; src.back = (COLORREF)lv; }
-        }
-        if (tf->GetSize(&fv) == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv > 0.0f) { mask |= TF_SIZE; src.height = (int)(fv * 20.0f + 0.5f); }
-        if (tf->GetPosition(&fv) == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_POSITION; src.offset = (int32_t)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)); }
-        if (tf->GetKerning(&fv) == S_OK && fv != -9999999.0f && tom_valid_f(fv) && fv >= 0.0f) { mask |= TF_KERNING; src.kerning = (uint16_t)std::clamp<int>((int)(fv * 20.0f + 0.5f), 0, 0xFFFF); }
-        if (tf->GetSpacing(&fv) == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { mask |= TF_SPACING; src.spacing = (int16_t)std::clamp<int>((int)(fv >= 0.0f ? (fv * 20.0f + 0.5f) : (fv * 20.0f - 0.5f)), -32768, 32767); }
-        if (tf->GetLanguageID(&lv) == S_OK && lv != -9999999) { mask |= TF_LANG; src.lcid = (uint32_t)lv; }
-        if (tf->GetWeight(&lv) == S_OK && lv != -9999999 && lv >= 0 && lv <= 1000) { mask |= TF_WEIGHT; src.weight = (uint16_t)lv; }
-        WCHAR *nm = nullptr;
-        if (tf->GetName(&nm) == S_OK && nm) {
-            if (nm[0]) { mask |= TF_NAME; src.face = intern((const char16_t *)nm); }
-            tt_SysFreeString(nm);
-        }
-        tf->Release();
         if (!ed) return E_CO_RELEASED;
         if (mask) {
             std::vector<re_ole_item> dead;
@@ -6589,14 +6682,13 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     if (!out || !tt_mem_writable(out, sizeof(void *))) return (LONG)0x80070057; /* E_INVALIDARG */
     *out = nullptr;
     if (!host) return (LONG)0x80004003; /* E_POINTER */
-    if (!tt_mem_readable(host, sizeof(void *))) return (LONG)0x80070057; /* E_INVALIDARG */
-    re_ITextHost *th = (re_ITextHost *)host;
-    if (!th->lpVtbl || !tt_mem_readable(th->lpVtbl, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057; /* E_INVALIDARG */
+    void *hvt = nullptr;
+    if (!tt_peek_ptr(host, &hvt) || !hvt || !tt_mem_readable(hvt, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057; /* E_INVALIDARG */
     if (outer) {
-        if (!tt_mem_readable(outer, sizeof(void *))) return (LONG)0x80070057;
-        re_IUnknown *ou = (re_IUnknown *)outer;
-        if (!ou->lpVtbl || !tt_mem_readable(ou->lpVtbl, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057;
+        void *ovt = nullptr;
+        if (!tt_peek_ptr(outer, &ovt) || !ovt || !tt_mem_readable(ovt, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057;
     }
+    re_ITextHost *th = (re_ITextHost *)host;
     text_services *s = new (std::nothrow) text_services();
     if (!s) return (LONG)0x8007000E; /* E_OUTOFMEMORY */
     s->inner_unk.lpVtbl = &ts_inner_vtbl;
@@ -6617,11 +6709,16 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     s->editor.def_cf = CF();
     s->editor.def_cf.face = intern(u"System");
     s->editor.def_cf.height = 200;
-    if (tt_mem_readable(s->host->lpVtbl, sizeof(re_ITextHostVtbl)) && s->host->lpVtbl->TxGetCharFormat) {
+    if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetCharFormat)) {
         const void *hcf = nullptr;
-        if (s->host->lpVtbl->TxGetCharFormat(s->host, &hcf) == 0 && hcf && tt_mem_readable(hcf, sizeof(CHARFORMAT_HEAD))) {
-            const CHARFORMAT_HEAD *hh = (const CHARFORMAT_HEAD *)hcf;
-            if (cf_size_ok(hh->cbSize) && tt_mem_readable(hcf, hh->cbSize)) cf_apply(s->editor.def_cf, hcf);
+        HRESULT hr;
+        { tt::AppCall app; hr = fn(s->host, &hcf); }
+        uint32_t cb = 0;
+        if (hr == 0 && hcf && tt_peek_u32(hcf, &cb) && cf_size_ok(cb) && tt_mem_readable(hcf, cb)) {
+            alignas(8) uint8_t cf_snap[sizeof(CHARFORMAT2W_)] = {};
+            memcpy(cf_snap, hcf, cb);
+            ((CHARFORMAT_HEAD *)cf_snap)->cbSize = cb;
+            cf_apply(s->editor.def_cf, cf_snap);
         }
     }
     s->editor.d = doc();
@@ -6631,18 +6728,19 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     s->editor.wl_props = 0x1 | 0x2 | 0x400; /* TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP */
     s->editor.user_rect = { 0, 0, 400, 200 };
     s->editor.use_user_rect = true;
-    if (tt_mem_readable(s->host->lpVtbl, sizeof(re_ITextHostVtbl))) {
-        if (s->host->lpVtbl->TxGetPropertyBits) {
-            DWORD bits = 0;
-            if (s->host->lpVtbl->TxGetPropertyBits(s->host, 0xFFFFFFFFu, &bits) == 0)
-                s->editor.wl_props = bits;
-        }
-        if (s->host->lpVtbl->TxGetScrollBars) {
-            DWORD sb = 0;
-            if (s->host->lpVtbl->TxGetScrollBars(s->host, &sb) == 0) {
-                s->editor.want_vscroll = (sb & (WS_VSCROLL | ES_AUTOVSCROLL)) != 0;
-                s->editor.want_hscroll = (sb & (WS_HSCROLL | ES_AUTOHSCROLL)) != 0;
-            }
+    if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetPropertyBits)) {
+        DWORD bits = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = fn(s->host, 0xFFFFFFFFu, &bits); }
+        if (hr == 0) s->editor.wl_props = bits;
+    }
+    if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetScrollBars)) {
+        DWORD sb = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = fn(s->host, &sb); }
+        if (hr == 0) {
+            s->editor.want_vscroll = (sb & (WS_VSCROLL | ES_AUTOVSCROLL)) != 0;
+            s->editor.want_hscroll = (sb & (WS_HSCROLL | ES_AUTOHSCROLL)) != 0;
         }
     }
     ts_sync_host_rect(s, nullptr);

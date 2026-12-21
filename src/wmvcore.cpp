@@ -633,15 +633,16 @@ struct AllocBox {
     {
         if (!a) return nullptr;
         AllocBox *b = new (std::nothrow) AllocBox{ a, 1 };
-        if (b) a->AddRef();
+        if (b) { tt::AppCall app; a->AddRef(); }
         return b;
     }
     void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            IWMReaderAllocatorEx_ *raw = p;
             delete this;
+            if (raw) { tt::AppCall app; raw->Release(); }
         }
     }
 };

@@ -503,6 +503,7 @@ class MutualExclusion final : public tt::Com<MutualExclusion, IMFASFMutualExclus
     GUID type_ = {};
     std::vector<std::vector<WORD>> records_;
 public:
+    ~MutualExclusion() { pthread_mutex_destroy(&lock_); }
     void grab_ref() { tt::Com<MutualExclusion, IMFASFMutualExclusion_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFMutualExclusion }); }
     HRESULT WINAPI GetType(GUID *t) override
@@ -595,6 +596,7 @@ class StreamPrioritization final : public tt::Com<StreamPrioritization, IMFASFSt
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<WORD, WORD>> streams_;
 public:
+    ~StreamPrioritization() { pthread_mutex_destroy(&lock_); }
     void grab_ref() { tt::Com<StreamPrioritization, IMFASFStreamPrioritization_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFStreamPrioritization }); }
     HRESULT WINAPI GetStreamCount(DWORD *n) override
@@ -1154,6 +1156,7 @@ public:
         unreg();
         if (profile_) profile_->Release();
         for (auto &s : stores_) s.second->drop();
+        pthread_mutex_destroy(&lock_);
     }
     bool try_addref()
     {
@@ -1982,6 +1985,7 @@ class Splitter final : public tt::Com<Splitter, IMFASFSplitter_> {
         }
     }
 public:
+    ~Splitter() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFSplitter }); }
     HRESULT WINAPI Initialize(IMFASFContentInfo_ *ci) override
     {
@@ -2135,6 +2139,7 @@ class Multiplexer final : public tt::Com<Multiplexer, IMFASFMultiplexer_> {
     DWORD flags_ = 0, tolerance_ = 3000;
     MuxCore mux_;
 public:
+    ~Multiplexer() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFMultiplexer }); }
     HRESULT WINAPI Initialize(IMFASFContentInfo_ *ci) override
     {
@@ -2277,6 +2282,7 @@ class Indexer final : public tt::Com<Indexer, IMFASFIndexer_> {
         return S_OK;
     }
 public:
+    ~Indexer() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFIndexer }); }
     HRESULT WINAPI SetFlags(DWORD flags) override
     {
@@ -2586,6 +2592,7 @@ class StreamSelector final : public tt::Com<StreamSelector, IMFASFStreamSelector
     std::vector<int> overrides_;
     DWORD flags_ = 0;
 public:
+    ~StreamSelector() { pthread_mutex_destroy(&lock_); }
     HRESULT init(Profile *p)
     {
         std::vector<StreamConfig *> ss = p->streams();
@@ -2750,7 +2757,7 @@ class IndexerByteStream final : public tt::Com<IndexerByteStream, IMFByteStream_
     QWORD base_, pos_ = 0;
 public:
     IndexerByteStream(IMFByteStream_ *inner, QWORD base) : inner_(inner), base_(base) { inner_->AddRef(); }
-    ~IndexerByteStream() { inner_->Release(); }
+    ~IndexerByteStream() { inner_->Release(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { if (!caps) return E_POINTER; *caps = 1 | 2; /* readable, seekable */ return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
@@ -2893,7 +2900,7 @@ public:
             type_->ptr->GetGUID(MF_MT_SUBTYPE, &sub_);
         }
     }
-    ~AsfTypeHandler() { if (type_) type_->drop(); }
+    ~AsfTypeHandler() { if (type_) type_->drop(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
     {
@@ -3100,6 +3107,8 @@ public:
         if (clock_) clock_->drop();
         if (bs_) bs_->Release();
         ci_->Release();
+        pthread_cond_destroy(&idle_);
+        pthread_mutex_destroy(&lock_);
     }
     ContentInfo *content_info() { return ci_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

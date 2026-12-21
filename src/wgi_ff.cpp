@@ -160,7 +160,7 @@ public:
         static UINT32 next;
         id_ = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
     }
-    ~AsyncOp() { if (handler_) handler_->Release(); }
+    ~AsyncOp() { if (handler_) handler_->Release(); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
     {
         if (!out) return E_POINTER;
@@ -535,6 +535,7 @@ public:
             if (has_gain() && (paused || !enabled)) tt_joy_ff_set(joy, FF_GAIN, 0xFFFF);   /* the device gain outlives us */
         }
         for (Effect *e : drop) e->Release();
+        pthread_mutex_destroy(&lock);
     }
     void set_master(double v) { __atomic_store(&master, &v, __ATOMIC_RELAXED); }
     void set_paused(bool v) { __atomic_store_n(&paused, v, __ATOMIC_RELAXED); }

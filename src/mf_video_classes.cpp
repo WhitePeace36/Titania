@@ -254,6 +254,7 @@ public:
     ~SchemeHandler()
     {
         if (resolver_) resolver_->Release();
+        pthread_mutex_destroy(&lock_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -379,6 +380,7 @@ public:
     ~ByteStreamHandler()
     {
         if (resolver_) resolver_->Release();
+        pthread_mutex_destroy(&lock_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -661,8 +663,9 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         void unpin()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                if (p) p->Release();
+                IMFMediaType_ *raw = p;
                 delete this;
+                if (raw) { tt::AppCall app; raw->Release(); }
             }
         }
     };
@@ -699,6 +702,7 @@ public:
         if (in_type_) in_type_->unpin();
         if (out_type_) out_type_->unpin();
         if (attrs_) attrs_->Release();
+        pthread_mutex_destroy(&lock_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

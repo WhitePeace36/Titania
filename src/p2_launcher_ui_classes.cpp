@@ -771,6 +771,9 @@ public:
     UIAnimationTransitionImpl(UIAnimTransKind k, double dur, double fin, bool known = true)
         : trans2_(this), kind_(k), final_val_(fin), duration_(dur < 0.0 ? 0.0 : dur), duration_known_(known)
     {
+    }
+    void publish()
+    {
         pthread_mutex_lock(&g_uianim_live_mu);
         g_live_uianim_trans[static_cast<const void *>(static_cast<IUIAnimationTransition_ *>(this))] = this;
         g_live_uianim_trans[static_cast<const void *>(static_cast<IUIAnimationTransition2_ *>(&trans2_))] = this;
@@ -2316,6 +2319,7 @@ public:
         auto *t = new (std::nothrow) UIAnimationTransitionImpl(UIA_T_CUSTOM, 0.0, 0.0, true);
         if (!t) return E_OUTOFMEMORY;
         t->set_custom(interpolator);
+        t->publish();
         *transition = t;
         return S_OK;
     }
@@ -2330,8 +2334,12 @@ class UIAnimationTransitionLibraryImpl final : public IUIAnimationTransitionLibr
         if (std::isnan(dur) || std::isinf(dur) || dur < 0.0 || std::isnan(fin) || std::isinf(fin)) return E_INVALIDARG;
         auto *t = new (std::nothrow) UIAnimationTransitionImpl(k, dur, fin, known);
         if (!t) return E_OUTOFMEMORY;
-        if (raw) *raw = t;
-        *out = t;
+        if (raw) {
+            *raw = t;
+        } else {
+            t->publish();
+            *out = t;
+        }
         return S_OK;
     }
 public:
@@ -2368,7 +2376,7 @@ public:
             return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_DISCRETE, delay + hold, finalValue, t, true, &raw);
-        if (hr == S_OK && raw) raw->set_delay(delay);
+        if (hr == S_OK && raw) { raw->set_delay(delay); raw->publish(); *t = raw; }
         return hr;
     }
     HRESULT WINAPI CreateLinearTransition(double duration, double finalValue, IUIAnimationTransition_ **t) override
@@ -2380,7 +2388,7 @@ public:
         if (!std::isfinite(speed) || speed <= 0.0) return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_LINEAR_SPEED, 0.0, finalValue, t, false, &raw);
-        if (hr == S_OK && raw) raw->set_speed(speed);
+        if (hr == S_OK && raw) { raw->set_speed(speed); raw->publish(); *t = raw; }
         return hr;
     }
     HRESULT WINAPI CreateSinusoidalTransitionFromVelocity(double duration, double period, IUIAnimationTransition_ **t) override
@@ -2394,7 +2402,7 @@ public:
             return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_SIN_RANGE, duration, maxVal, t, true, &raw);
-        if (hr == S_OK && raw) raw->set_range(minVal, maxVal, period);
+        if (hr == S_OK && raw) { raw->set_range(minVal, maxVal, period); raw->publish(); *t = raw; }
         return hr;
     }
     HRESULT WINAPI CreateAccelerateDecelerateTransition(double duration, double finalValue, double accel, double decel, IUIAnimationTransition_ **t) override
@@ -3420,17 +3428,28 @@ struct IAccPropServices_ : tt::IUnknown {
     virtual HRESULT WINAPI DecomposeHmenuIdentityString(const BYTE *pIDString, DWORD dwIDStringLen, HANDLE *phmenu, DWORD *pidChild) = 0;
 };
 
-struct HwndIdentityWire {
-    DWORD magic; /* 1 for HWND */
+struct alignas(8) HwndIdentityWire {
+    uint32_t magic; /* 1 for HWND */
+    uint32_t pad;
     uint64_t hwnd;
-    DWORD idObject;
-    DWORD idChild;
+    uint32_t idObject;
+    uint32_t idChild;
 };
-struct HmenuIdentityWire {
-    DWORD magic; /* 2 for HMENU */
+static_assert(sizeof(HwndIdentityWire) == 24, "HwndIdentityWire cross-arch size");
+static_assert(offsetof(HwndIdentityWire, magic) == 0 && offsetof(HwndIdentityWire, hwnd) == 8 &&
+              offsetof(HwndIdentityWire, idObject) == 16 && offsetof(HwndIdentityWire, idChild) == 20,
+              "HwndIdentityWire cross-arch offsets");
+struct alignas(8) HmenuIdentityWire {
+    uint32_t magic; /* 2 for HMENU */
+    uint32_t pad;
     uint64_t hmenu;
-    DWORD idChild;
+    uint32_t idChild;
+    uint32_t pad2;
 };
+static_assert(sizeof(HmenuIdentityWire) == 24, "HmenuIdentityWire cross-arch size");
+static_assert(offsetof(HmenuIdentityWire, magic) == 0 && offsetof(HmenuIdentityWire, hmenu) == 8 &&
+              offsetof(HmenuIdentityWire, idChild) == 16,
+              "HmenuIdentityWire cross-arch offsets");
 
 class AccPropServicesImpl final : public IAccPropServices_ {
     struct PropEntry {

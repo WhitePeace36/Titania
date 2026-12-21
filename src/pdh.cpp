@@ -1582,6 +1582,7 @@ struct query {
     bool has_bg = false;
     bool stop_bg = false;
     DWORD bg_interval_sec = 0;
+    uint64_t bg_gen = 0;
     tt_object *bg_event_obj = nullptr;
     pthread_t bg_thread = 0;
     pthread_cond_t bg_cond = PTHREAD_COND_INITIALIZER;
@@ -1994,12 +1995,17 @@ void *bg_collect_thread_fn(void *arg)
             pthread_cond_wait(&q->bg_cond, &pdh_lock);
             continue;
         }
+        uint64_t gen = q->bg_gen;
         struct timespec ts = {};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         DWORD secs = std::min<DWORD>(q->bg_interval_sec, 86400u);
         ts.tv_sec += (time_t)secs;
-        int rc = pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
-        if (rc != ETIMEDOUT || q->stop_bg || q->bg_interval_sec == 0) continue;
+        int rc = 0;
+        while (!q->stop_bg && q->bg_interval_sec != 0 && q->bg_gen == gen) {
+            rc = pthread_cond_clockwait(&q->bg_cond, &pdh_lock, CLOCK_MONOTONIC, &ts);
+            if (rc == ETIMEDOUT) break;
+        }
+        if (rc != ETIMEDOUT || q->stop_bg || q->bg_interval_sec == 0 || q->bg_gen != gen) continue;
         collect_query_locked(q, nullptr);
         tt_object *ev = q->bg_event_obj;
         if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_RELAXED);
@@ -2682,6 +2688,7 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
                     imm_ev = ev_obj;
                 }
                 q->bg_interval_sec = interval_sec;
+                q->bg_gen++;
                 if (interval_sec > 0 && !q->has_bg) {
                     q->stop_bg = false;
                     if (pthread_create(&q->bg_thread, nullptr, bg_collect_thread_fn, q) == 0)
@@ -2712,7 +2719,12 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     if (type) *type = c->desc->perf_type;
-    if (c->instances.empty() || !c->instances[0].samples) {
+    if (c->instances.empty()) {
+        v->CStatus = 0xC0000BFAu;
+        v->largeValue = 0;
+        return PDH_INVALID_DATA_;
+    }
+    if (!c->instances[0].samples) {
         if (c->desc->needs_two_samples) {
             v->CStatus = 0xC0000BFAu;   /* Win11 26100 before the first PdhCollectQueryData on rate counters */
             v->largeValue = 0;

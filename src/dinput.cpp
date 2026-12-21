@@ -3085,9 +3085,12 @@ static bool di7_iid_ok(const GUID &g)
 }
 static bool valid_outer_unk(tt::IUnknown *outer)
 {
-    if (!tt_mem_readable(outer, sizeof(void *))) return false;
-    void *vtbl = *(void *const *)outer;
-    return vtbl && tt_mem_readable(vtbl, 3 * sizeof(void *));
+    void *vtbl = nullptr;
+    if (!outer || !tt_peek_ptr(outer, &vtbl) || !vtbl) return false;
+    void *slot = nullptr;
+    for (size_t i = 0; i < 3; i++)
+        if (!tt_peek_ptr((const uint8_t *)vtbl + i * sizeof(void *), &slot)) return false;
+    return true;
 }
 static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUID *iid, void **out, tt::IUnknown *outer)
 {

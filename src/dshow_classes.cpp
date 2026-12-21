@@ -268,8 +268,8 @@ template <class T>
 static std::shared_ptr<T> make_com_shared(T *p, bool addref = true)
 {
     if (!p) return {};
-    if (addref) p->AddRef();
-    return std::shared_ptr<T>(p, [](T *x) { if (x) x->Release(); });
+    if (addref) { tt::AppCall app; p->AddRef(); }
+    return std::shared_ptr<T>(p, [](T *x) { if (x) { tt::AppCall app; x->Release(); } });
 }
 
 static void *co_zalloc(size_t n)
@@ -4877,6 +4877,12 @@ public:
             }
         }
     }
+    ~TransformFilter() override
+    {
+        pthread_mutex_destroy(&vfw_mu_);
+        pthread_mutex_destroy(&acm_mu_);
+        pthread_mutex_destroy(&mpeg_mu_);
+    }
     void destroy() override
     {
         vfw_close();
@@ -8128,8 +8134,18 @@ public:
  * a writer that swapped the pointer drains *c before returning, so the old object can be freed. */
 static inline void ds_drain_inflight(uint32_t *c)
 {
-    while (__atomic_load_n(c, __ATOMIC_ACQUIRE) > 0)
-        sched_yield();
+    unsigned spins = 0;
+    while (__atomic_load_n(c, __ATOMIC_ACQUIRE) > 0) {
+        if (spins < 64) {
+            __builtin_ia32_pause();
+        } else if (spins < 128) {
+            sched_yield();
+        } else {
+            struct timespec ts = { 0, 50000 };
+            nanosleep(&ts, nullptr);
+        }
+        if (spins < 128) spins++;
+    }
 }
 
 class AMStreamPin final : public IPin_ {
@@ -10725,10 +10741,7 @@ public:
         name_[0] = 0;
         pthread_mutex_unlock(&lock_);
         ds_drain_inflight(&graph_inflight_);
-        if (had_prev_sink) {
-            while (__atomic_load_n(&sink_inflight_, __ATOMIC_ACQUIRE) > 0)
-                sched_yield();
-        }
+        if (had_prev_sink) ds_drain_inflight(&sink_inflight_);
         if (sink) sink->Release();   /* weak, like graph_ */
         return S_OK;
     }
