@@ -609,6 +609,7 @@ bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, 
 void xwatch_parent(pid_t pid);
 extern tt_window *win_first, *win_last;
 extern uint32_t win_live_count;
+extern uint32_t win_peak_count;
 extern bool has_custom_desktop;
 extern int q_lookups;
 extern double vcur_x, vcur_y;

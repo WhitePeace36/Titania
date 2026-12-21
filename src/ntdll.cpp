@@ -4071,7 +4071,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (ret) memcpy(ret, &len, sizeof len);
         return ST_SUCCESS;
     }
-    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x2u | 0x8u; return ST_SUCCESS; }   /* ProcessExecuteFlags: MEM_EXECUTE_OPTION_DISABLE | PERMANENT */
+    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1u | 0x8u; return ST_SUCCESS; }   /* ProcessExecuteFlags: MEM_EXECUTE_OPTION_DISABLE (1; ENABLE is 2) | PERMANENT */
     case 39: case 77: case 97: {   /* ProcessPagePriority, ProcessPowerThrottlingState, ProcessLeapSecondInformation: this
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;

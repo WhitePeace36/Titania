@@ -246,11 +246,11 @@ static void test_hunt2b_nt_parity(HMODULE ntdll)
     pNtCreateFile              fnCf  = (pNtCreateFile)GetProcAddress(ntdll, "NtCreateFile");
     pNtDeviceIoControlFile     fnIoc = (pNtDeviceIoControlFile)GetProcAddress(ntdll, "NtDeviceIoControlFile");
 
-    /* #4: ProcessExecuteFlags (34) == MEM_EXECUTE_OPTION_DISABLE (0x2) | PERMANENT (0x8) */
+    /* #4: ProcessExecuteFlags (34) == MEM_EXECUTE_OPTION_DISABLE (0x1) | PERMANENT (0x8) */
     {
         ULONG ef = 0, rl = 0;
         NTSTATUS st = fnQip(GetCurrentProcess(), 34, &ef, sizeof ef, &rl);
-        CHECK(st == 0 && ef == (0x2u | 0x8u), "ProcessExecuteFlags st=%#lx ef=%#lx want=0xa", (unsigned long)st, (unsigned long)ef);
+        CHECK(st == 0 && ef == (0x1u | 0x8u), "ProcessExecuteFlags st=%#lx ef=%#lx want=0x9", (unsigned long)st, (unsigned long)ef);
     }
 
     /* #5: live_handles OBJ_INHERIT (2) / OBJ_PROTECT_CLOSE (1) & real HandleCount/PointerCount */

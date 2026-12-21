@@ -689,13 +689,13 @@ struct vdl_hash {
     size_t operator()(const vdl_key &k) const { return std::hash<uint64_t>{}((uint64_t)k.dev * 1315423911ull ^ (uint64_t)k.ino); }
 };
 pthread_mutex_t vdl_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<vdl_key, LONGLONG, vdl_hash> *vdl_map;
+std::unordered_map<vdl_key, int64_t, vdl_hash> *vdl_map;
 }
 void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size)
 {
     tt::ScopedLock l(vdl_lock);
     if (!vdl_map && new_size <= prev_size) return;
-    if (!vdl_map) vdl_map = new (std::nothrow) std::unordered_map<vdl_key, LONGLONG, vdl_hash>();
+    if (!vdl_map) vdl_map = new (std::nothrow) std::unordered_map<vdl_key, int64_t, vdl_hash>();
     if (!vdl_map) return;
     vdl_key k{ dev, ino };
     auto it = vdl_map->find(k);

@@ -12,6 +12,7 @@
  * BSTRs and dictionary names. Everything read is bounds-checked; sizes come from what the stream holds.
  */
 #include "ole32_storage.h"
+#include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <string.h>
@@ -1579,11 +1580,11 @@ static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
     return name_fmtid(wz(name), fmtid);
 }
 
-static WINAPI HRESULT tt_PropVariantClear(PV *p) { return pv_clear(p); }
-static WINAPI HRESULT tt_PropVariantCopy(PV *d, const PV *s)
+extern "C" WINAPI HRESULT tt_PropVariantClear(PROPVARIANT *p) { return pv_clear((PV *)p); }
+extern "C" WINAPI HRESULT tt_PropVariantCopy(PROPVARIANT *d, const PROPVARIANT *s)
 {
     if (!d || !s) return E_INVALIDARG;
-    return pv_copy(d, s);
+    return pv_copy((PV *)d, (const PV *)s);
 }
 static WINAPI HRESULT tt_FreePropVariantArray(ULONG n, PV *v)
 {

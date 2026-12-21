@@ -1120,7 +1120,7 @@ static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags)
         if (pid(p) != pid((HANDLE)(LONG_PTR)-1)) return 0;   /* another process: its objects are not known here */
     }
     if (!(flags & 1) && !(flags & 4)) return gdi_object_count(flags == 2);
-    return __atomic_load_n(&win_live_count, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(flags == 4 ? &win_peak_count : &win_live_count, __ATOMIC_ACQUIRE);
 }
 /* LASTINPUTINFO { cbSize, dwTime }; bug: dwTime was the time of the call. A NULL pointer fails here (Windows faults) */
 static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
@@ -1965,13 +1965,14 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     if (press) {
         send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
         if (!(w = tt_window_get(w->hwnd))) return false;
+        HWND wh = w->hwnd;
         tt_window *top = w;
         for (int d = 0; d < 64 && tt_is_child(top) && tt_window_get(top->parent); d++) top = tt_window_get(top->parent);
         HWND top_h = top->hwnd;
-        if (top_h != __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) && (top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
+        if (wh != __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) && (top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
             LRESULT ma = 0;
-            if (w->thread == tt_ensure_thread()) ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top_h, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
-            else send_message_ex(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top_h, (LPARAM)(((DWORD)msg << 16) | (WORD)ht), 2, 0x0002 /* SMTO_ABORTIFHUNG */, 500, &ma);
+            if (w->thread == tt_ensure_thread()) ma = send_message(wh, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top_h, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+            else send_message_ex(wh, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top_h, (LPARAM)(((DWORD)msg << 16) | (WORD)ht), 2, 0x0002 /* SMTO_ABORTIFHUNG */, 500, &ma);
             top = tt_window_get(top_h);
             switch (ma) {
             case 4: eat = true; break;                      /* MA_NOACTIVATEANDEAT */
@@ -1980,6 +1981,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             default: eat = !mouse_activate(top); break;     /* MA_ACTIVATE, 0 */
             }
         }
+        if (!(w = tt_window_get(wh))) return false;
     }
     if (!tt_window_get(w->hwnd)) return false;
     /* the raw message, even for non-client input */

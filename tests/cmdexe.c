@@ -221,7 +221,8 @@ int main(void)
     CreateDirectoryA("tree", NULL);
     CHECK(SetFileAttributesA("outside", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
     CHECK(CreateSymbolicLinkA("tree\\lnk", "..\\outside", SYMBOLIC_LINK_FLAG_DIRECTORY));
-    CHECK(GetFileAttributesA("tree\\lnk") & FILE_ATTRIBUTE_READONLY);
+    /* GetFileAttributes gives the link's own attributes, not its target's (Win11: DIRECTORY | REPARSE_POINT) */
+    CHECK((GetFileAttributesA("tree\\lnk") & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) == FILE_ATTRIBUTE_REPARSE_POINT);
     CHECK(cmd("\"rd /s /q tree\"") == 0 && GetFileAttributesA("tree") == INVALID_FILE_ATTRIBUTES);
     CHECK(GetFileAttributesA("outside") & FILE_ATTRIBUTE_READONLY);
     SetFileAttributesA("outside", FILE_ATTRIBUTE_DIRECTORY);

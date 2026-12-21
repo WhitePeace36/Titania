@@ -1316,7 +1316,7 @@ public:
         if (!read_guid(r, &reserved1) || !r.read_u16(&reserved2) || !r.read_u32(&size) || !r.has(size)) return MF_E_ASF_INVALIDDATA_;
         tt::ByteReader objs = r.sub(size);
         while (objs.remaining() >= 24) {
-            GUID g; uint64_t osize;
+            GUID g; uint64_t osize = 0;
             read_guid(objs, &g);
             objs.read_u64(&osize);
             if (osize < 24 || osize - 24 > objs.remaining()) return MF_E_ASF_INVALIDDATA_;

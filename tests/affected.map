@@ -6800,3 +6800,15 @@ src/misc.cpp                   ^wave_1410_h4_sibs_d2d_dshow_flush\b
 src/crypt_msg.cpp              ^wave_1410_h4_sibs_d2d_dshow_flush\b
 src/advapi32_sec_audit_ext.cpp ^wave_1410_h4_sibs_d2d_dshow_flush\b
 tests/wave_1410_h4_sibs_d2d_dshow_flush.c ^wave_1410_h4_sibs_d2d_dshow_flush\b
+src/ntdll.cpp                  ^wave_1412_preexist_fixes\b
+src/ole32_ext.cpp              ^wave_1412_preexist_fixes\b
+src/ole32_propset.cpp          ^wave_1412_preexist_fixes\b
+src/util/com_alloc.h           ^wave_1412_preexist_fixes\b
+src/mf_attr.h                  ^wave_1412_preexist_fixes\b
+src/mfplat.cpp                 ^wave_1412_preexist_fixes\b
+src/mf_dxva_ifaces.cpp         ^wave_1412_preexist_fixes\b
+src/user32_misc.cpp            ^wave_1412_preexist_fixes\b
+src/user32_window.cpp          ^wave_1412_preexist_fixes\b
+src/user32_internal.h          ^wave_1412_preexist_fixes\b
+src/oleaut32.cpp               ^wave_1412_preexist_fixes\b
+tests/wave_1412_preexist_fixes.c ^wave_1412_preexist_fixes\b

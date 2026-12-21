@@ -140,22 +140,8 @@ static bool mime_is_supported(const std::u16string &mime)
     return false;
 }
 
-static HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src)
-{
-    typedef HRESULT (WINAPI *fn_t)(PROPVARIANT *, const PROPVARIANT *);
-    static fn_t fn = (fn_t)tt_builtin_lookup("ole32", "PropVariantCopy");
-    if (fn) return fn(dst, src);
-    memcpy(dst, src, sizeof(*dst));
-    return S_OK;
-}
-
-static void pv_clear(PROPVARIANT *p)
-{
-    typedef HRESULT (WINAPI *fn_t)(PROPVARIANT *);
-    static fn_t fn = (fn_t)tt_builtin_lookup("ole32", "PropVariantClear");
-    if (fn) fn(p);
-    else memset(p, 0, sizeof(*p));
-}
+static HRESULT pv_copy(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
+static void pv_clear(PROPVARIANT *p) { tt_PropVariantClear(p); }
 
 /* Validate guest PROPVARIANT payload before copying; reject COM-interface VTs (VT_UNKNOWN/VT_DISPATCH/
  * VT_STREAM/VT_STORAGE/etc.) so metadata PropVariantCopy/Clear never invoke guest COM under any lock. */

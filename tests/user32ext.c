@@ -476,10 +476,15 @@ static void test_gui_resources(void)
     CHECK(GetGuiResources(me, GR_GDIOBJECTS) == g0 + 1);   /* stock objects are not the process's */
     DeleteObject(br);
     CHECK(GetGuiResources(me, GR_GDIOBJECTS) == g0 && GetGuiResources(me, GR_GDIOBJECTS_PEAK) >= g0 + 1);
+    /* First window on a thread also creates the thread's Default IME window on Win11; a second window adds +1. */
     HWND w = CreateWindowA("static", "gr", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
-    CHECK(w && GetGuiResources(me, GR_USEROBJECTS) == u0 + 1 && GetGuiResources(me, GR_USEROBJECTS_PEAK) >= u0 + 1);
+    DWORD u1 = GetGuiResources(me, GR_USEROBJECTS);
+    CHECK(w && u1 >= u0 + 1 && GetGuiResources(me, GR_USEROBJECTS_PEAK) >= u1);
+    HWND w2 = CreateWindowA("static", "gr2", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(w2 && GetGuiResources(me, GR_USEROBJECTS) == u1 + 1 && GetGuiResources(me, GR_USEROBJECTS_PEAK) >= u1 + 1);
+    DestroyWindow(w2);
     DestroyWindow(w);
-    CHECK(GetGuiResources(me, GR_USEROBJECTS) == u0);
+    CHECK(GetGuiResources(me, GR_USEROBJECTS) == u0 && GetGuiResources(me, GR_USEROBJECTS_PEAK) >= u1 + 1);
     /* a real handle to this process counts the same */
     HANDLE self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     CHECK(self && GetGuiResources(self, GR_GDIOBJECTS) == g0);
@@ -1928,9 +1933,14 @@ static void test_topic_390_user32(void)
     SetLastError(0xdeadbeef);
     CHECK(!CloseDesktop(main_desk) && GetLastError() == ERROR_BUSY);
 
+    /* Win11 26100 (Wine user32:winstation): OpenInputDesktop allocates a fresh handle to the active input desktop */
     CHECK(SwitchDesktop(alt));
     HDESK inp2 = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    CHECK(inp2 == alt);
+    WCHAR alt_name[64] = { 0 }, inp2_name[64] = { 0 };
+    CHECK(inp2 && inp2 != alt);
+    CHECK(GetUserObjectInformationW(alt, UOI_NAME, alt_name, sizeof alt_name, &need) &&
+          GetUserObjectInformationW(inp2, UOI_NAME, inp2_name, sizeof inp2_name, &need) &&
+          wcscmp(alt_name, inp2_name) == 0);
     io = 0;
     CHECK(GetUserObjectInformationW(inp2, UOI_IO, &io, sizeof io, &need) && io == 1);
     CHECK(CloseDesktop(inp2));
@@ -2092,9 +2102,11 @@ static void test_topic_402_input(void)
         CHECK(n == 64 && GetLastError() == 0x12345678);
         CHECK(out[0].x == 76 && out[0].y == 152 && out[1].x == 75 && out[1].y == 150 && out[63].x == 13 && out[63].y == 26);
 
-        /* L4: nBufPoints == 0 fails with ERROR_INVALID_PARAMETER */
+        /* Win11 26100 (Wine user32:input:1755): nBufPoints == 0 does a lookup and returns 0 when found; <0 or >64 fails */
         SetLastError(0xdeadbeef);
-        CHECK(pGMMP(sizeof(MOUSEMOVEPOINT), &in, out, 0, GMMP_USE_DISPLAY_POINTS) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(pGMMP(sizeof(MOUSEMOVEPOINT), &in, out, 0, GMMP_USE_DISPLAY_POINTS) == 0 && GetLastError() == 0xdeadbeef);
+        SetLastError(0xdeadbeef);
+        CHECK(pGMMP(sizeof(MOUSEMOVEPOINT), &in, out, -1, GMMP_USE_DISPLAY_POINTS) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
 
         /* H4: multi-monitor negative coordinates wrap to 16-bit unsigned [0..65535] in GMMP_USE_DISPLAY_POINTS */
         SetCursorPos(10, 10);
@@ -2925,7 +2937,8 @@ static void test_topic_422_dde_and_stubs(void)
                     CHECK(wglCopyContext(c1, c2, 0xFFFFFFFFu));
                     CHECK(wglMakeCurrent(dc, c2));
                     SetLastError(0);
-                    CHECK(!wglCopyContext(c1, c2, 0xFFFFFFFFu) && GetLastError() == ERROR_BUSY);
+                    /* Win11 26100 (Wine opengl32:opengl:5090): dst current fails wglCopyContext with ERROR_INVALID_HANDLE */
+                    CHECK(!wglCopyContext(c1, c2, 0xFFFFFFFFu) && GetLastError() == ERROR_INVALID_HANDLE);
                     wglMakeCurrent(NULL, NULL);
                     wglDeleteContext(c2);
                     wglDeleteContext(c1);

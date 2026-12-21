@@ -1229,7 +1229,7 @@ static HRESULT sa_offset(SAFEARRAY *psa, const LONG *idx, ULONG64 *off,
         if (rel > (ULONG64)SIZE_MAX || !tt::checked_mul((size_t)rel, mul, &term) || !tt::checked_add(cell, term, &cell))
             return E_INVALIDARG;
         if (d + 1 < dims) {
-            if ((ULONG64)b.cElements > (ULONG64)SIZE_MAX || !tt::checked_mul(mul, (size_t)b.cElements, &mul))
+            if (!tt::checked_mul(mul, (size_t)b.cElements, &mul))
                 return E_INVALIDARG;
         }
     }

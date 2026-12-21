@@ -92,7 +92,6 @@ bool drops(const Combo *c) { return type_of(c) != CBS_SIMPLE; }
 bool owner_draw(const Combo *c) { return c->style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE); }
 
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l); }   /* untranslated: the strings are in the windows' own kind (c->unicode / w->unicode) */
-Combo *get(HWND h) { return tt::ctl_state<Combo>(h); }
 /* The live combo boxes: GetComboBoxInfo answers from any thread without a message (Wine user32:combo
  * test_combo_info: a thread that does not handle messages hung the caller), so it must find the state of a combo box,
  * not of another control, and keep it while the window goes */

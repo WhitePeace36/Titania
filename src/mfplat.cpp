@@ -107,7 +107,7 @@ public:
                     !guid_eq(k, MF_MT_USER_DATA) && !guid_eq(k, MF_MT_ALL_SAMPLES_INDEPENDENT))
                     y->CompareItem(k, pv, &eq);
                 else eq = TRUE;
-                ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
+                tt_PropVariantClear(&pv);
                 if (!eq) return false;
             }
             return true;
@@ -1402,8 +1402,6 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
 {
     if (!attr || !stm) return E_POINTER;
     if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
-    typedef HRESULT (WINAPI *pvc_t)(PROPVARIANT *);
-    static const pvc_t pv_clear = (pvc_t)tt_builtin_lookup("ole32", "PropVariantClear");
 
     HRESULT hr = attr->LockStore();
     if (hr < 0) return hr;
@@ -1481,7 +1479,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             keep = false;
             break;
         }
-        pv_clear(&pv);
+        tt_PropVariantClear(&pv);
         if (keep) items.push_back(std::move(it));
     }
     attr->UnlockStore();
@@ -1816,22 +1814,8 @@ struct IPropertyStore_ : tt::IUnknown {
     virtual HRESULT WINAPI Commit() = 0;
 };
 
-static void clear_pv(PROPVARIANT *pv)
-{
-    using fn_t = HRESULT (WINAPI *)(PROPVARIANT *);
-    static const fn_t fn = (fn_t)tt_builtin_lookup("ole32", "PropVariantClear");
-    if (fn) { fn(pv); return; }
-    memset(pv, 0, sizeof(*pv));
-}
-
-static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src)
-{
-    using fn_t = HRESULT (WINAPI *)(PROPVARIANT *, const PROPVARIANT *);
-    static const fn_t fn = (fn_t)tt_builtin_lookup("ole32", "PropVariantCopy");
-    if (fn) return fn(dst, src);
-    *dst = *src;
-    return S_OK;
-}
+static void clear_pv(PROPVARIANT *pv) { tt_PropVariantClear(pv); }
+static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
 
 class MFPropertyStore final : public tt::Com<MFPropertyStore, IPropertyStore_> {
     struct Holder {

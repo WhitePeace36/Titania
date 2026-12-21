@@ -1976,7 +1976,7 @@ bool tt_syscall_dispatch_active(void) { return false; }
 bool tt_syscall_stubs_native(void) { return false; }
 bool tt_syscall_stub_unchanged(const void *, const char *) { return false; }
 bool tt_syscall_instrument(bool) { return false; }
-extern "C" __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec"))) = 0;
+extern "C" { __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec"))) = 0; }
 const void *tt_sud_unwrap_caller(const void *ra)
 {
     uintptr_t pc = (uintptr_t)ra;

@@ -908,7 +908,23 @@ static void test_metrics(void)
     CHECK(GetSystemMetrics(SM_CYVSCROLL) == 17 && GetSystemMetrics(SM_CXHSCROLL) == 17);   /* arrow buttons */
     CHECK(GetSystemMetrics(SM_CYVTHUMB) == 17 && GetSystemMetrics(SM_CXHTHUMB) == 17);
     CHECK(GetSystemMetrics(SM_CXEDGE) == 2 && GetSystemMetrics(SM_CYEDGE) == 2);
-    CHECK(GetSystemMetrics(SM_CYMENU) == 20 && GetSystemMetrics(SM_CXMENUCHECK) == 15 && GetSystemMetrics(SM_CYMENUSIZE) == 19);
+    /* Win11 26100 (Wine user32:sysparams): SM_CXMENUCHECK is derived from lfMenuFont metrics ((tmHeight + tmExternalLeading - 1) | 1) */
+    NONCLIENTMETRICSW ncm = { sizeof ncm };
+    int want_chk = 15;
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) {
+        HDC dc = GetDC(NULL);
+        HFONT hf = CreateFontIndirectW(&ncm.lfMenuFont);
+        if (dc && hf) {
+            HGDIOBJ old = SelectObject(dc, hf);
+            TEXTMETRICW tm = { 0 };
+            if (GetTextMetricsW(dc, &tm) && tm.tmHeight > 0)
+                want_chk = ((tm.tmHeight + tm.tmExternalLeading - 1) | 1);
+            SelectObject(dc, old);
+        }
+        if (hf) DeleteObject(hf);
+        if (dc) ReleaseDC(NULL, dc);
+    }
+    CHECK(GetSystemMetrics(SM_CYMENU) == 20 && GetSystemMetrics(SM_CXMENUCHECK) == want_chk && GetSystemMetrics(SM_CYMENUSIZE) == 19);
     CHECK(GetSystemMetrics(-5) == 0 && GetSystemMetrics(100000) == 0);   /* unknown indices */
 }
 

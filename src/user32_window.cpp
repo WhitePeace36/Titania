@@ -16,6 +16,7 @@ void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 void tt_timers_window_destroyed(tt_thread *th, HWND h);
 extern "C" void tt_shell_window_destroyed(HWND h);
 uint32_t tt_user32::win_live_count = 0;
+uint32_t tt_user32::win_peak_count = 0;
 static int free_slot_hint = 1;                     /* protected by win_lock */
 static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
 struct zlist { tt_window *first = nullptr, *last = nullptr; };
@@ -573,7 +574,9 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->has_normal_rect = true;
     update_client(w);
     __atomic_store_n(&windows[idx], w, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
+    uint32_t live = __atomic_add_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
+    uint32_t peak = __atomic_load_n(&win_peak_count, __ATOMIC_RELAXED);
+    while (live > peak && !__atomic_compare_exchange_n(&win_peak_count, &peak, live, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     pthread_mutex_unlock(&win_lock);
 
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);

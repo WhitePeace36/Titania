@@ -194,6 +194,7 @@ static __attribute__((noinline)) void ww_pretouch_stack(void)
     pad[8191] = 0;
     pad[4095] = 0;
     pad[0] = 0;
+    (void)pad;
 }
 
 void tt_write_watch_on_protect(void *addr, size_t size)

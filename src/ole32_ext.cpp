@@ -3936,6 +3936,21 @@ static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknow
     return hr;
 }
 
+static HRESULT handler_from_data(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site,
+                                 IStorage *stg, void **out)
+{
+    DefaultHandler *h = DefaultHandler::create(CLSID_NULL_e, nullptr);
+    if (!h) return E_OUTOFMEMORY;
+    HRESULT hr = h->InitNew(stg);
+    if (hr >= 0 && site) h->SetClientSite(site);
+    if (hr >= 0) {
+        if (render == 2 && fmt) { DWORD c = 0; h->Cache(fmt, 0, &c); }
+        h->InitCache(src);
+        hr = h->QueryInterface(*iid, out);
+    }
+    h->Release();
+    return hr;
+}
 static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt,
                                            tt::IUnknown *site, IStorage *stg, void **out)
 {
@@ -3955,17 +3970,7 @@ static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, D
         }
     }
     if (!has_embed) return DV_E_FORMATETC_;
-    DefaultHandler *h = DefaultHandler::create(CLSID_NULL_e, nullptr);
-    if (!h) return E_OUTOFMEMORY;
-    HRESULT hr = h->InitNew(stg);
-    if (hr >= 0 && site) h->SetClientSite(site);
-    if (hr >= 0) {
-        if (render == 2 && fmt) { DWORD c = 0; h->Cache(fmt, 0, &c); }
-        h->InitCache(src);
-        hr = h->QueryInterface(*iid, out);
-    }
-    h->Release();
-    return hr;
+    return handler_from_data(src, iid, render, fmt, site, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateFromDataEx(IDataObject_ *src, const GUID *iid, DWORD flags, DWORD render, ULONG nfmts,
                                              DWORD *advf, FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns,
@@ -3999,9 +4004,14 @@ static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD rend
     h->Release();
     return hr;
 }
+/* OleCreateFromData's embed-format gate is not a link's (bug: DV_E_FORMATETC for every link source).
+ * shortcut: no "Link Source" moniker is read from src, upgrade when a program needs the link bound to it */
 static WINAPI HRESULT tt_OleCreateLinkFromData(IDataObject_ *src, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {
-    return tt_OleCreateFromData(src, iid, render, fmt, site, stg, out);
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!src || !iid || !stg) return E_INVALIDARG;
+    return handler_from_data(src, iid, render, fmt, site, stg, out);
 }
 static WINAPI HRESULT tt_OleCreateLinkToFile(const WCHAR *file, const GUID *iid, DWORD render, FORMATETC_ *fmt, tt::IUnknown *site, IStorage *stg, void **out)
 {

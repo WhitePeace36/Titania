@@ -5,6 +5,7 @@
  */
 #pragma once
 #include "mf.h"
+#include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/unwind_lock.h"
 #include <pthread.h>
@@ -244,7 +245,7 @@ public:
                 GUID k; PROPVARIANT pv; BOOL eq = FALSE;
                 if (a->GetItemByIndex(i, &k, &pv) < 0) return false;
                 b->CompareItem(k, pv, &eq);
-                ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
+                tt_PropVariantClear(&pv);
                 if (!eq) return false;
             }
             return true;
@@ -261,7 +262,7 @@ public:
                 GUID k; PROPVARIANT pv; DWORD t;
                 if (GetItemByIndex(i, &k, &pv) < 0) break;
                 if (theirs->GetItemType(k, &t) >= 0) { BOOL eq = FALSE; theirs->CompareItem(k, pv, &eq); ok = eq; }
-                ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
+                tt_PropVariantClear(&pv);
             }
             *result = ok;
             break;
@@ -436,7 +437,7 @@ public:
             PROPVARIANT pv;
             if (to_prop(i.second, &pv) < 0) return E_OUTOFMEMORY;
             dest->SetItem(i.first, pv);
-            ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv);
+            tt_PropVariantClear(&pv);
         }
         return S_OK;
     }
@@ -465,6 +466,6 @@ public:
     }
 };
 
-inline void prop_clear(PROPVARIANT *pv) { ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(pv); }
-inline HRESULT prop_copy(PROPVARIANT *dst, const PROPVARIANT *src) { return ((HRESULT (WINAPI *)(PROPVARIANT *, const PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantCopy"))(dst, src); }
+inline void prop_clear(PROPVARIANT *pv) { tt_PropVariantClear(pv); }
+inline HRESULT prop_copy(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
 } // namespace tt_mfattr
