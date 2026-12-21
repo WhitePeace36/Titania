@@ -140,13 +140,24 @@ static void test_msvcirt_strstreambuf(HMODULE h)
     CHECK(p_seekpos(sb, 6, OPENMODE_in) == 6);
     CHECK(p_sgetn(sb, out, 6) == 6);
     CHECK(memcmp(out, "World!", 6) == 0);
-    /* Seek past current write capacity (tests dynamic realloc without UAF) */
+    /* Grow past initial capacity via sputn, then seek within allocated buffer and overwrite at offset 40.
+     * (Win11 26100 msvcirt::strstreambuf::seekoff past capacity does not rebase pptr after doallocate().) */
+    char pad[32];
+    memset(pad, '.', sizeof pad);
+    CHECK(p_sputn(sb, pad, 32) == 32);
     CHECK(p_seekoff(sb, 40, SEEKDIR_beg, OPENMODE_out) == 40);
     CHECK(p_sputc(sb, 'Z') == 'Z');
     CHECK(p_seekoff(sb, -5, SEEKDIR_beg, OPENMODE_in) == -1);
     char *s = p_str(sb);
     CHECK(s != NULL && s[0] == 'h' && s[40] == 'Z');
     p_freeze(sb, 0); /* unfreeze so dtor frees buffer */
+    p_dtor(sb);
+
+    /* Seek past current write capacity returns target offset (Win11 26100 conformance) */
+    memset(sb, 0xCC, sizeof sb);
+    p_ctor(sb);
+    CHECK(p_sputn(sb, "grow", 4) == 4);
+    CHECK(p_seekoff(sb, 40, SEEKDIR_beg, OPENMODE_out) == 40);
     p_dtor(sb);
 
     /* Fixed buffer strstreambuf */

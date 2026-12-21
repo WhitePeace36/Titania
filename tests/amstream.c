@@ -185,7 +185,8 @@ static void test_setup(void)
     CHECK(type == STREAMTYPE_READ, "type %d", type);
     CHECK_HR(IAMMultiMediaStream_GetMediaStream(mm, &MSPID_PrimaryVideo, &got), MS_E_NOSTREAM);
     CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, NULL, 0, NULL), E_POINTER);
-    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, AMMSF_ADDDEFAULTRENDERER, NULL), E_INVALIDARG);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, AMMSF_ADDDEFAULTRENDERER, &vs), E_INVALIDARG);
+    CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, AMMSF_ADDDEFAULTRENDERER, NULL), MS_E_PURPOSEID);
     CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, &vs), S_OK);
     CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryVideo, 0, NULL), MS_E_PURPOSEID);
     CHECK_HR(IAMMultiMediaStream_AddMediaStream(mm, NULL, &MSPID_PrimaryAudio, 0, &as), S_OK);
@@ -231,8 +232,14 @@ static void test_setup(void)
     CHECK_HR(IMediaStream_QueryInterface(as, &IID_IAudioMediaStream, (void **)&ams), S_OK);
     if (ams) {
         CHECK_HR(IAudioMediaStream_GetFormat(ams, NULL), E_POINTER);
-        CHECK_HR(IAudioMediaStream_GetFormat(ams, &wf), S_OK);
-        CHECK(wf.wFormatTag == WAVE_FORMAT_PCM, "format tag %u", wf.wFormatTag);
+        CHECK_HR(IAudioMediaStream_GetFormat(ams, &wf), MS_E_NOSTREAM);
+        memset(&wf, 0, sizeof wf);
+        wf.wFormatTag = WAVE_FORMAT_PCM;
+        wf.nChannels = 1;
+        wf.nSamplesPerSec = 11025;
+        wf.wBitsPerSample = 16;
+        wf.nBlockAlign = 2;
+        wf.nAvgBytesPerSec = 22050;
         CHECK_HR(IAudioMediaStream_SetFormat(ams, NULL), E_POINTER);
         CHECK_HR(IAudioMediaStream_SetFormat(ams, &wf), S_OK);
         CHECK_HR(CoCreateInstance(&CLSID_AMAudioData, NULL, CLSCTX_INPROC_SERVER, &IID_IAudioData, (void **)&ad), S_OK);
@@ -386,8 +393,9 @@ static HRESULT WINAPI fake_pin_qi(IPin *t, REFIID iid, void **out)
 }
 static ULONG WINAPI fake_pin_ref(IPin *t) { (void)t; return 1; }
 static HRESULT WINAPI fake_pin_disconnect(IPin *t) { (void)t; return S_OK; }
+static HRESULT WINAPI fake_pin_query_accept(IPin *t, const AM_MEDIA_TYPE *mt) { (void)t; (void)mt; return S_OK; }
 static IPinVtbl fake_pin_vtbl = { .QueryInterface = fake_pin_qi, .AddRef = fake_pin_ref, .Release = fake_pin_ref,
-                                  .Disconnect = fake_pin_disconnect };   /* the rest is never called */
+                                  .Disconnect = fake_pin_disconnect, .QueryAccept = fake_pin_query_accept };   /* the rest is never called */
 static IPin fake_pin = { &fake_pin_vtbl };
 
 static void test_async(void)

@@ -626,18 +626,27 @@ ctx_ref get_ctx(SecHandle *h)
 ULONG btype(const SecBuffer &b) { return b.BufferType & 0x0FFFFFFF; }
 struct SecBufSnap {
     SecBuffer *guest = nullptr;
+    ULONG version = 0;
     ULONG count = 0;
     SecBuffer bufs[64];
 };
-bool snap_bufdesc(SecBufferDesc *d, SecBufSnap &s, bool need_write)
+bool snap_bufdesc(SecBufferDesc *d, SecBufSnap &s, bool need_write, bool allow_empty = false)
 {
     s = {};
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return false;
     SecBufferDesc hd = *d;
-    if (!hd.cBuffers || hd.cBuffers > 64 || !hd.pBuffers) return false;
+    if (hd.cBuffers > 64) return false;
+    if (!hd.cBuffers) {
+        if (!allow_empty) return false;
+        s.version = hd.ulVersion;
+        s.guest = hd.pBuffers;
+        return true;
+    }
+    if (!hd.pBuffers) return false;
     size_t bytes = (size_t)hd.cBuffers * sizeof(SecBuffer);
     if (need_write ? !tt_mem_writable(hd.pBuffers, bytes) : !tt_mem_readable(hd.pBuffers, bytes)) return false;
     memcpy(s.bufs, hd.pBuffers, bytes);
+    s.version = hd.ulVersion;
     s.guest = hd.pBuffers;
     s.count = hd.cBuffers;
     return true;
@@ -1350,40 +1359,45 @@ static SECURITY_STATUS nlmp_verify(sch_ctx *c, SecBufferDesc *m, bool sealed, co
 
 SECURITY_STATUS ntlm_read_in_token(SecBufferDesc *in, const uint8_t **ptr, size_t *len)
 {
-    if (!in || !tt_mem_readable(in, sizeof(SecBufferDesc)) || in->cBuffers > 64 ||
-        (in->cBuffers && (!in->pBuffers || !tt_mem_readable(in->pBuffers, (size_t)in->cBuffers * sizeof(SecBuffer)))))
+    SecBufSnap s;
+    if (!snap_bufdesc(in, s, false)) return SEC_E_INVALID_TOKEN;
+    int ti = snap_find(s, SECBUFFER_TOKEN);
+    if (ti < 0) return SEC_E_INVALID_TOKEN;
+    const SecBuffer tin = s.bufs[ti];
+    if (!tin.pvBuffer || !tin.cbBuffer || tin.cbBuffer > 65536 || !tt_mem_readable(tin.pvBuffer, tin.cbBuffer))
         return SEC_E_INVALID_TOKEN;
-    SecBuffer *tin = find(in, SECBUFFER_TOKEN);
-    if (!tin || !tin->pvBuffer || !tin->cbBuffer || tin->cbBuffer > 65536 || !tt_mem_readable(tin->pvBuffer, tin->cbBuffer))
-        return SEC_E_INVALID_TOKEN;
-    *ptr = (const uint8_t *)tin->pvBuffer;
-    *len = tin->cbBuffer;
+    *ptr = (const uint8_t *)tin.pvBuffer;
+    *len = tin.cbBuffer;
     return SEC_E_OK;
 }
 
 SECURITY_STATUS ntlm_write_out_token(SecBufferDesc *out, ULONG req, const void *data, size_t len)
 {
-    if (!out || !tt_mem_readable(out, sizeof(SecBufferDesc)) || out->cBuffers > 64 ||
-        (out->cBuffers && (!out->pBuffers || !tt_mem_readable(out->pBuffers, (size_t)out->cBuffers * sizeof(SecBuffer)))))
-        return SEC_E_BUFFER_TOO_SMALL;
-    SecBuffer *t = find(out, SECBUFFER_TOKEN);
-    if (!t && (t = find(out, SECBUFFER_EMPTY))) {
-        if (!tt_mem_writable(t, sizeof *t)) return SEC_E_BUFFER_TOO_SMALL;
-        t->BufferType = SECBUFFER_TOKEN;
+    SecBufSnap s;
+    if (!snap_bufdesc(out, s, false)) return SEC_E_BUFFER_TOO_SMALL;
+    int ti = snap_find(s, SECBUFFER_TOKEN);
+    bool was_empty = false;
+    if (ti < 0) {
+        ti = snap_find(s, SECBUFFER_EMPTY);
+        was_empty = (ti >= 0);
     }
-    if (!t || !tt_mem_writable(t, sizeof *t)) return SEC_E_BUFFER_TOO_SMALL;
+    if (ti < 0) return SEC_E_BUFFER_TOO_SMALL;
+    SecBuffer *gt = &s.guest[ti];
+    if (!tt_mem_writable(gt, sizeof *gt)) return SEC_E_BUFFER_TOO_SMALL;
+    if (was_empty) gt->BufferType = SECBUFFER_TOKEN;
+    const SecBuffer tb = s.bufs[ti];
     if (req & ISC_REQ_ALLOCATE_MEMORY) {
         void *p = out_alloc(len);
         if (!p) return SEC_E_INSUFFICIENT_MEMORY;
         memcpy(p, data, len);
-        t->pvBuffer = p;
-        t->cbBuffer = (ULONG)len;
+        gt->pvBuffer = p;
+        gt->cbBuffer = (ULONG)len;
         return SEC_E_OK;
     }
-    if (t->cbBuffer < len) return SEC_E_BUFFER_TOO_SMALL;   /* any size short of the token (Win11 26100) */
-    if (!t->pvBuffer || !tt_mem_writable(t->pvBuffer, len)) return SEC_E_INTERNAL_ERROR;
-    memcpy(t->pvBuffer, data, len);
-    t->cbBuffer = (ULONG)len;
+    if (tb.cbBuffer < len) return SEC_E_BUFFER_TOO_SMALL;   /* any size short of the token (Win11 26100) */
+    if (!tb.pvBuffer || !tt_mem_writable(tb.pvBuffer, len)) return SEC_E_INTERNAL_ERROR;
+    memcpy(tb.pvBuffer, data, len);
+    gt->cbBuffer = (ULONG)len;
     return SEC_E_OK;
 }
 
@@ -3143,18 +3157,19 @@ static __attribute__((noinline, cold)) void trace_bufs(const char *what, SecBuff
 {
     extern bool tt_trace_budget(unsigned *n, const char *what);
     static unsigned msg_n;
-    if (tt_debug < 2 || !d || !d->pBuffers || !tt_trace_budget(&msg_n, "Schannel Encrypt/DecryptMessage")) return;
+    SecBufSnap s;
+    if (tt_debug < 2 || !snap_bufdesc(d, s, false) || !tt_trace_budget(&msg_n, "Schannel Encrypt/DecryptMessage")) return;
     char b[256]; int o = 0; b[0] = '\0';
-    for (ULONG i = 0; i < d->cBuffers && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(d->pBuffers[i]), d->pBuffers[i].cbBuffer);
+    for (ULONG i = 0; i < s.count && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(s.bufs[i]), s.bufs[i].cbBuffer);
     TT_TRACE("Schannel: %s ->%#x%s\n", what, (unsigned)st, b);
 }
 static WINAPI SECURITY_STATUS tt_EncryptMessage(SecHandle *h, ULONG qop, SecBufferDesc *d, ULONG seq)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
+    SecBufSnap s;
     if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
     if (!get_ctx(h)) return SEC_E_INVALID_HANDLE;
-    if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
-        return SEC_E_INVALID_TOKEN;
+    if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
     SECURITY_STATUS st = encrypt(h, qop, d, seq);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("EncryptMessage", d, st);
     return st;
@@ -3169,8 +3184,8 @@ static WINAPI SECURITY_STATUS tt_DecryptMessage(SecHandle *h, SecBufferDesc *d, 
         if (!tt_mem_writable(qop, sizeof *qop)) return SEC_E_INVALID_PARAMETER;
         if (!c->ntlm) *qop = 0;
     }
-    if (d->cBuffers > 64 || (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))))
-        return SEC_E_INVALID_TOKEN;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false, true)) return SEC_E_INVALID_TOKEN;
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage in", d, 0);
     SECURITY_STATUS st = decrypt(h, d, seq, qop);
     if (__builtin_expect(tt_debug >= 2, 0)) trace_bufs("DecryptMessage", d, st);
@@ -3181,11 +3196,10 @@ static WINAPI SECURITY_STATUS tt_UnsealMessage(SecHandle *h, SecBufferDesc *d, U
 
 static bool validate_buf_desc(SecBufferDesc *d)
 {
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return false;
-    if (d->ulVersion != 0 /* SECBUFFER_VERSION */ || d->cBuffers > 64) return false;
-    if (d->cBuffers && (!d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))) return false;
-    for (ULONG i = 0; i < d->cBuffers; i++) {
-        const SecBuffer &b = d->pBuffers[i];
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false, true) || s.version != 0 /* SECBUFFER_VERSION */) return false;
+    for (ULONG i = 0; i < s.count; i++) {
+        const SecBuffer &b = s.bufs[i];
         if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) return false;
     }
     return true;
@@ -3241,16 +3255,18 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
 {
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
-    if (d->ulVersion != 0 || d->cBuffers == 0 || d->cBuffers > 64 ||
-        !d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))
-        return SEC_E_INVALID_TOKEN;
-    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
-    if (!tok || !tok->pvBuffer || (tok->BufferType & 0x80000000u /* SECBUFFER_READONLY */)) return SEC_E_INVALID_TOKEN;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false) || s.version != 0) return SEC_E_INVALID_TOKEN;
+    int ti = snap_find(s, SECBUFFER_TOKEN);
+    if (ti < 0) return SEC_E_INVALID_TOKEN;
+    const SecBuffer tb = s.bufs[ti];
+    if (!tb.pvBuffer || (tb.BufferType & 0x80000000u /* SECBUFFER_READONLY */)) return SEC_E_INVALID_TOKEN;
     ULONG sig_sz = c->ntlm ? NTLM_SIG_SIZE : SSPI_SIG_SIZE;
-    if (tok->cbBuffer < sig_sz) return SEC_E_BUFFER_TOO_SMALL;
-    if (!tt_mem_writable(tok, sizeof(SecBuffer)) || !tt_mem_writable(tok->pvBuffer, sig_sz))
+    if (tb.cbBuffer < sig_sz) return SEC_E_BUFFER_TOO_SMALL;
+    SecBuffer *gt = &s.guest[ti];
+    if (!tt_mem_writable(gt, sizeof(SecBuffer)) || !tt_mem_writable(tb.pvBuffer, sig_sz))
         return SEC_E_INVALID_TOKEN;
+    SecBufferDesc sd = { 0, s.count, s.bufs };
     uint8_t mac[32] = {}, nsig[NTLM_SIG_SIZE] = {};
     bool dummy_ntlm = false;
     {
@@ -3259,14 +3275,14 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         if (c->ntlm && !(c->ntlm_flags & 0x30u)) {
             dummy_ntlm = true;
         } else if (c->ntlm_remote) {
-            SECURITY_STATUS st = nlmp_sign(c.get(), d, false, nsig);
+            SECURITY_STATUS st = nlmp_sign(c.get(), &sd, false, nsig);
             if (st != SEC_E_OK) return st;
-        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? 0 : fQOP, d, mac)) {
+        } else if (!compute_sspi_mac(c->sign_key, seq, c->ntlm ? 0 : fQOP, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }
     }
-    uint8_t *dst = (uint8_t *)tok->pvBuffer;
+    uint8_t *dst = (uint8_t *)tb.pvBuffer;
     if (c->ntlm) {
         memset(dst, 0, NTLM_SIG_SIZE);
         wr_le32(dst, 1u /* NTLMSSP Version = 1 */);
@@ -3281,7 +3297,7 @@ static WINAPI SECURITY_STATUS tt_MakeSignature(SecHandle *h, ULONG fQOP, SecBuff
         memcpy(dst + 4, mac, 32);
     }
     explicit_bzero(mac, sizeof mac);
-    tok->cbBuffer = sig_sz;
+    gt->cbBuffer = sig_sz;
     return SEC_E_OK;
 }
 
@@ -3290,26 +3306,28 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
     ctx_ref c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (pfQOP && !tt_mem_writable(pfQOP, sizeof *pfQOP)) return SEC_E_INVALID_PARAMETER;
-    if (!d || !tt_mem_readable(d, sizeof(SecBufferDesc))) return SEC_E_INVALID_TOKEN;
-    if (d->ulVersion != 0 || d->cBuffers == 0 || d->cBuffers > 64 ||
-        !d->pBuffers || !tt_mem_readable(d->pBuffers, (size_t)d->cBuffers * sizeof(SecBuffer)))
-        return SEC_E_INVALID_TOKEN;
-    SecBuffer *tok = find(d, SECBUFFER_TOKEN);
-    if (!tok || !tok->pvBuffer) return SEC_E_INVALID_TOKEN;
+    SecBufSnap s;
+    if (!snap_bufdesc(d, s, false) || s.version != 0) return SEC_E_INVALID_TOKEN;
+    int ti = snap_find(s, SECBUFFER_TOKEN);
+    if (ti < 0) return SEC_E_INVALID_TOKEN;
+    const SecBuffer tb = s.bufs[ti];
+    if (!tb.pvBuffer) return SEC_E_INVALID_TOKEN;
     ULONG sig_sz = c->ntlm ? NTLM_SIG_SIZE : SSPI_SIG_SIZE;
-    if (tok->cbBuffer != sig_sz) return SEC_E_MESSAGE_ALTERED;
-    if (!tt_mem_readable(tok->pvBuffer, sig_sz)) return SEC_E_INVALID_TOKEN;
-    const uint8_t *src = (const uint8_t *)tok->pvBuffer;
+    if (tb.cbBuffer != sig_sz) return SEC_E_MESSAGE_ALTERED;
+    if (!tt_mem_readable(tb.pvBuffer, sig_sz)) return SEC_E_INVALID_TOKEN;
+    uint8_t src[SSPI_SIG_SIZE] = {};
+    memcpy(src, tb.pvBuffer, sig_sz);
+    SecBufferDesc sd = { 0, s.count, s.bufs };
     if (c->ntlm) {
         uint8_t expected[NTLM_SIG_SIZE] = {};
         wr_le32(expected, 1u);
         {
             tt::ScopedLock l(c->lock);
             if (!c->done) return SEC_E_INVALID_HANDLE;
-            if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), d, false, src);
+            if (c->ntlm_remote && (c->ntlm_flags & 0x30u)) return nlmp_verify(c.get(), &sd, false, src);
             if (c->ntlm_flags & 0x30u) {
                 uint8_t mac[32] = {};
-                if (!compute_sspi_mac(c->sign_key, seq, 0, d, mac)) {
+                if (!compute_sspi_mac(c->sign_key, seq, 0, &sd, mac)) {
                     explicit_bzero(mac, sizeof mac);
                     return SEC_E_INVALID_TOKEN;
                 }
@@ -3325,7 +3343,7 @@ static WINAPI SECURITY_STATUS tt_VerifySignature(SecHandle *h, SecBufferDesc *d,
     uint8_t mac[32] = {};
     {
         tt::ScopedLock l(c->lock);
-        if (!compute_sspi_mac(c->sign_key, seq, qop, d, mac)) {
+        if (!compute_sspi_mac(c->sign_key, seq, qop, &sd, mac)) {
             explicit_bzero(mac, sizeof mac);
             return SEC_E_INVALID_TOKEN;
         }

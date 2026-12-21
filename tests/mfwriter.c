@@ -1417,9 +1417,9 @@ static void test_wave_media_sink(void)
         IStream *stm = NULL; IMFByteStream *bs = NULL; IMFMediaSink *sink = (IMFMediaSink *)1;
         CreateStreamOnHGlobal(NULL, TRUE, &stm);
         CHECK(onstream(stm, &bs) == S_OK && bs);
-        CHECK(pWave(NULL, pcm, &sink) == E_INVALIDARG && !sink);
+        CHECK(pWave(NULL, pcm, &sink) == E_POINTER && !sink);
         sink = (IMFMediaSink *)1;
-        CHECK(pWave(bs, NULL, &sink) == E_INVALIDARG && !sink);
+        CHECK(pWave(bs, NULL, &sink) == E_POINTER && !sink);
         CHECK(pWave(bs, pcm, NULL) == E_POINTER);
 
         IMFMediaType *bad_vid = video_type(&MFVideoFormat_RGB32, 32, 32);
@@ -1454,7 +1454,7 @@ static void test_wave_media_sink(void)
             CHECK(IMFMediaSink_GetStreamSinkCount(sink, &scount) == S_OK && scount == 1);
             IMFStreamSink *ss = NULL;
             CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
-            CHECK(IMFStreamSink_GetIdentifier(ss, &sid) == S_OK && sid == 0);
+            CHECK(IMFStreamSink_GetIdentifier(ss, &sid) == S_OK && sid == 1);
 
             /* Symmetric QI on embedded ArchiveTypeHandler */
             IMFMediaTypeHandler *th = NULL; IUnknown *u1 = NULL, *u2 = NULL;

@@ -2079,11 +2079,19 @@ static cleanup_group *tp_pin_group(cleanup_group *g)
     }
     return res;
 }
+static inline void tp_spin_backoff(unsigned &spins)
+{
+    if (spins < 16) { __builtin_ia32_pause(); }
+    else if (spins < 32) { sched_yield(); }
+    else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
+    if (spins < 32) spins++;
+}
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
     if (!tp_pin_group(g)) return;
     struct batch_item { item_owner *o; int claim; void *cancel_cb; void *obj_ctx; };
     std::vector<batch_item> batch;
+    unsigned retry_spins = 0;
     for (;;) {
         batch.clear();
         bool retry = false;
@@ -2098,9 +2106,10 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         }
         pthread_mutex_unlock(&g->lock);
         if (batch.empty()) {
-            if (retry) { sched_yield(); continue; }
+            if (retry) { tp_spin_backoff(retry_spins); continue; }
             break;
         }
+        retry_spins = 0;
         /* Pass 1: when cancelling, drop & cancel ALL queued members before waiting on any running one */
         for (const batch_item &bi : batch) {
             item_owner *o = bi.o;
@@ -2132,7 +2141,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
             if (cancel && bi.cancel_cb && closed_by_group)
                 ((void (WINAPI *)(void *, void *))bi.cancel_cb)(bi.obj_ctx, ctx);
         }
-        if (retry) sched_yield();
+        if (retry) tp_spin_backoff(retry_spins);
     }
     pthread_mutex_lock(&g->lock);
     while (g->active_disassoc > self_disassoc_count(g)) pthread_cond_wait(&g->disassoc_cv, &g->lock);

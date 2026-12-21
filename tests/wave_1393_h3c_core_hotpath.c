@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <wchar.h>
+#include <setjmp.h>
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { \
@@ -198,6 +199,17 @@ static void test_winmm_timer_cache(void)
 }
 
 /* ---- 3 & 4. kernel32_heap GetProcessHeap + kernel32_ext GetCurrentProcessorNumberEx ---- */
+static jmp_buf g_cpuex_jmp;
+static volatile DWORD g_cpuex_exc_code = 0;
+static LONG CALLBACK cpuex_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+        g_cpuex_exc_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_cpuex_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_heap_and_cpuex(void)
 {
     HANDLE ph = GetProcessHeap();
@@ -222,13 +234,19 @@ static void test_heap_and_cpuex(void)
         memset(&pn, 0xAA, sizeof(pn));
         pRtl(&pn);
         CHECK(pn.Group == 0 && pn.Reserved == 0 && pn.Number < ncpus, "RtlGetCurrentProcessorNumberEx valid");
-        /* NULL and read-only pointer must not crash */
-        pRtl(NULL);
+        /* NULL and read-only pointer raise STATUS_ACCESS_VIOLATION on Win11 26100 */
+        void *veh = AddVectoredExceptionHandler(1, cpuex_av_veh);
+        g_cpuex_exc_code = 0;
+        if (setjmp(g_cpuex_jmp) == 0) pRtl(NULL);
+        CHECK(g_cpuex_exc_code == STATUS_ACCESS_VIOLATION, "RtlGetCurrentProcessorNumberEx(NULL) -> STATUS_ACCESS_VIOLATION");
         void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
         if (ro) {
-            pRtl((PROCESSOR_NUMBER *)ro);
+            g_cpuex_exc_code = 0;
+            if (setjmp(g_cpuex_jmp) == 0) pRtl((PROCESSOR_NUMBER *)ro);
+            CHECK(g_cpuex_exc_code == STATUS_ACCESS_VIOLATION, "RtlGetCurrentProcessorNumberEx(RO) -> STATUS_ACCESS_VIOLATION");
             VirtualFree(ro, 0, MEM_RELEASE);
         }
+        if (veh) RemoveVectoredExceptionHandler(veh);
     }
 }
 

@@ -1791,7 +1791,13 @@ bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 /* signal: the stop signal for another thread; false if it is gone */
 bool tt_process::suspend_signal(tt_thread *t)
 {
-    while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
+    unsigned spins = 0;
+    while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) {
+        if (spins < 16) { __builtin_ia32_pause(); }
+        else if (spins < 32) { sched_yield(); }
+        else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
+        if (spins < 32) spins++;
+    }
     return syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0;
 }
 /* wait: until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after

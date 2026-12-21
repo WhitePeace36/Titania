@@ -1731,15 +1731,16 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     HANDLE hp = tt_spawn_open(pid);
     tt_set_last_error(saved_err);
     if (!hp) return DBG_ST_ACC_DENIED;
+    tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
 
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { tt_handle_close(hp); return DBG_ST_NO_MEM; }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { if (hp_obj) tt_handle_close_if(hp, hp_obj.get()); return DBG_ST_NO_MEM; }
     uint32_t out = 0;
     /* arg=1: attach only (no auto-breakin); DbgUiDebugActiveProcess issues DbgUiIssueRemoteBreakin */
     DWORD err = tt_hbroker_debug((pid_t)pid, HD_ATTACH, 1, sv[1], &out);
     close(sv[1]);
     if (err) {
-        close(sv[0]); tt_handle_close(hp);
+        close(sv[0]); if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
         if (err == ERROR_INVALID_PARAMETER) return DBG_ST_PORT_ALREADY_SET;
         if (err == ERROR_ACCESS_DENIED) return DBG_ST_ACC_DENIED;
         if (err == ERROR_NOT_ENOUGH_MEMORY) return DBG_ST_NO_MEM;
@@ -2091,9 +2092,10 @@ static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
     if (pid == (DWORD)getpid()) { tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
     HANDLE hp = tt_spawn_open(pid);
     if (!hp) return FALSE;   /* (the last error is set: no process of that id, or one that is not a program's to change) */
-    if (!TT_64 && tt_process_is_32bit(hp) == 0) { tt_handle_close(hp); tt_set_last_nt_error(DBG_ST_NOT_SUPP); return FALSE; }
+    tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
+    if (!TT_64 && tt_process_is_32bit(hp) == 0) { if (hp_obj) tt_handle_close_if(hp, hp_obj.get()); tt_set_last_nt_error(DBG_ST_NOT_SUPP); return FALSE; }
     NTSTATUS st = tt_DbgUiDebugActiveProcess(hp);
-    tt_handle_close(hp);
+    if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
     if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
@@ -2103,7 +2105,7 @@ static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
 {
     HANDLE hp = tt_spawn_open(pid);
     if (!hp) return FALSE;   /* (the last error is set) */
-    tt_handle_close(hp);
+    if (tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS)) tt_handle_close_if(hp, hp_obj.get());
     tt::Ref dr;
     debug_object *d = nullptr;
     if (NTSTATUS st = dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_PROCESS_ASSIGN, dr, &d)) {
@@ -2169,11 +2171,11 @@ static bool dbg_created_impl(DWORD pid, HANDLE hproc, DWORD flags, HANDLE explic
         if (!own) { tt_object_release(proc_ref.get()); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     }
     int sv[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { if (own) tt_handle_close(own); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { if (own) tt_handle_close_if(own, proc_ref.get()); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     uint32_t out;
     DWORD err = tt_hbroker_debug((pid_t)pid, HD_CREATED, 0, sv[1], &out);
     close(sv[1]);
-    if (err) { close(sv[0]); if (own) tt_handle_close(own); tt_set_last_error(err); return false; }
+    if (err) { close(sv[0]); if (own) tt_handle_close_if(own, proc_ref.get()); tt_set_last_error(err); return false; }
     if (attach) {
         pthread_mutex_lock(&d->mu);
         add_target_locked(d, pid, sv[0], own, explicit_dbg ? only_this : (flags & 2) != 0);

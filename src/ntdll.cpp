@@ -7106,9 +7106,10 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
                   : tt_reg_open_top(access, &h);
     if (e == 0) {
         if (probe_out && (opts & 0x4u /* REG_OPTION_BACKUP_RESTORE */)) {
+            tt::Ref hobj = tt::handle(h, TT_OBJ_KEY);
             extern bool tt_privilege_enabled(DWORD luid);
             if (!tt_privilege_enabled(17 /* SeBackupPrivilege */) && !tt_privilege_enabled(18 /* SeRestorePrivilege */)) {
-                tt_handle_close(h);
+                if (hobj) tt_handle_close_if(h, hobj.get());
                 if (__builtin_expect(tt_debug && caller_ra, 0)) trace_open_key(root, sub, access, ST_ACCESS_DENIED, caller_ra);
                 return ST_ACCESS_DENIED;
             }
@@ -9187,16 +9188,17 @@ static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlIsProcessorFeatu
  *   0x10 <-> SEM_FAILCRITICALERRORS (0x0001)
  *   0x20 <-> SEM_NOGPFAULTERRORBOX  (0x0002)
  *   0x40 <-> SEM_NOOPENFILEERRORBOX (0x8000) */
+namespace tt_process { extern __thread tt_thread *bound_thread; }
 /* Live TEB->HardErrorMode (+0x16B0 x64 / +0x0F28 x86) is the single source of truth; kernel32 wraps these. */
 DWORD tt_rtl_get_thread_error_mode(void)
 {
-    return tt_thread_has_teb() ? *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28)) : 0u;
+    return tt_process::bound_thread ? *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28)) : 0u;
 }
 NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out)
 {
     if (mode & ~0x70u) return (NTSTATUS)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
     DWORD prev = 0;
-    if (tt_thread_has_teb()) {
+    if (tt_process::bound_thread) {
         volatile DWORD *p = (volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28));
         prev = *p;
         *p = mode;
@@ -9204,9 +9206,9 @@ NTSTATUS tt_rtl_set_thread_error_mode(DWORD mode, DWORD *old_out)
     if (old_out) *old_out = prev;
     return 0;
 }
-static WINAPI DWORD tt_RtlGetThreadErrorMode(void)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_RtlGetThreadErrorMode(void)
 {
-    return tt_rtl_get_thread_error_mode();
+    return tt_process::bound_thread ? *(volatile DWORD *)(tt_teb() + (TT_64 ? 0x16B0 : 0x0F28)) : 0u;
 }
 static WINAPI NTSTATUS_ tt_RtlSetThreadErrorMode(DWORD mode, DWORD *old)
 {
@@ -9789,11 +9791,16 @@ static WINAPI HANDLE tt_CsrGetProcessId(void)
 {
     return (HANDLE)(ULONG_PTR)400u;
 }
-/* RtlAreLongPathsEnabled (Win10 1607+): live PEB.BitField bit 7 (IsLongPathAwareProcess) */
-static WINAPI BOOLEAN tt_RtlAreLongPathsEnabled(void)
+/* RtlAreLongPathsEnabled (Win10 1607+): live PEB.BitField bit 7 (IsLongPathAwareProcess), 0-XMM leaf */
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlAreLongPathsEnabled(void)
 {
-    uint8_t *peb = tt_current_peb();
     uint8_t v = 0;
+    if (__builtin_expect(tt_process::bound_thread != nullptr, 1)) {
+        void *p = nullptr;
+        if (tt_peek_ptr(tt_teb() + TEB_Peb, &p) && p && tt_peek_u8((uint8_t *)p + PEB_BitField, &v))
+            return (BOOLEAN)((v >> 7) & 1u);
+    }
+    uint8_t *peb = tt_peb;
     return (peb && tt_peek_u8(peb + PEB_BitField, &v)) ? (BOOLEAN)((v >> 7) & 1u) : FALSE;
 }
 

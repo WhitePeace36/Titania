@@ -7737,3 +7737,14 @@ src/crypto.cpp                 ^test_hunt6_sibs_batch3_1438\b
 src/imagehlp.cpp               ^test_hunt6_sibs_batch3_1438\b
 src/dbghelp.cpp                ^test_hunt6_sibs_batch3_1438\b
 tests/test_hunt6_sibs_batch3_1438.c ^test_hunt6_sibs_batch3_1438\b
+# Hunt-6 Wave M (1439)
+src/xinput.cpp                 ^(xinput|hunt6_wave_m_1439)\b
+src/rpcrt4_ext.cpp             ^(rpcrt4|hunt6_wave_m_1439)\b
+src/process_env.cpp            ^(process|hunt6_wave_m_1439)\b
+src/debugapi.cpp               ^(debugapi|hunt6_wave_m_1439)\b
+src/ntdll.cpp                  ^(ntdll|hunt6_wave_m_1439)\b
+src/schannel.cpp               ^(schannel|Schannel|hunt6_wave_m_1439)\b
+src/threadpool.cpp             ^hunt6_wave_m_1439\b
+src/process_suspend.cpp        ^(process|hunt6_wave_m_1439)\b
+src/msvcirt.cpp                ^p3_msvcirt_462\b
+tests/test_hunt6_wave_m_1439.c ^hunt6_wave_m_1439\b

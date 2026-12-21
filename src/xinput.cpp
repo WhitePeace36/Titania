@@ -48,10 +48,19 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <bitset>
+#include <deque>
 #include <string>
 #include <vector>
 
 namespace {
+
+template <class T>
+static int evdev_ioctl(int fd, unsigned long req, T arg)
+{
+    int r;
+    do { r = ioctl(fd, req, arg); } while (r < 0 && errno == EINTR);
+    return r;
+}
 
 struct XINPUT_GAMEPAD { WORD wButtons; BYTE bLeftTrigger, bRightTrigger; SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY; };
 struct XINPUT_STATE { DWORD dwPacketNumber; XINPUT_GAMEPAD Gamepad; };
@@ -133,7 +142,7 @@ struct {
     Pad *slot[4] = {};
     bool enabled = true;
     uint32_t overlay_seen = 0;   /* tt_steam_overlay_gen the motors follow (input thread) */
-    std::vector<XINPUT_KEYSTROKE> keyq[4];
+    std::deque<XINPUT_KEYSTROKE> keyq[4];
     bool xinput_off = false;         /* TITANIA_XINPUT=0: XInput sees no pads; DirectInput still does */
     uint32_t next_id = 0;
     std::vector<std::pair<tt_joy_listener, void *>> listeners;
@@ -253,7 +262,7 @@ const WORD vk_for_bit[16] = { 0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x
 void push_key(int slot, WORD vk, bool down)
 {
     auto &q = xi.keyq[slot];
-    if (q.size() >= 64) q.erase(q.begin());
+    if (q.size() >= 64) q.pop_front();
     q.push_back({ vk, 0, (WORD)(down ? 1 : 2), (BYTE)slot, 0 });
 }
 
@@ -344,7 +353,7 @@ void run_one_rumble_job(const RumbleJob &j)
         fe.u.rumble.strong_magnitude = j.strong;
         fe.u.rumble.weak_magnitude = j.weak;
         fe.replay.length = 0xFFFF;   /* re-armed by the input thread while active: XInput vibration lasts until changed */
-        if (ioctl(j.fd, EVIOCSFF, &fe) < 0) {
+        if (evdev_ioctl(j.fd, EVIOCSFF, &fe) < 0) {
             TT_TRACE("xinput: EVIOCSFF failed on fd %d: %s\n", j.fd, strerror(errno));
             ok = false;
         } else {
@@ -401,24 +410,24 @@ void rumble_locked(Pad &p, RumbleJobs &jobs, bool xinput = true)
 bool probe_evdev(Pad &p)
 {
     uint8_t keyb[KEY_CNT / 8 + 1] = {}, absb[ABS_CNT / 8 + 1] = {}, ffb[FF_CNT / 8 + 1] = {};
-    if (ioctl(p.fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) < 0) return false;
-    ioctl(p.fd, EVIOCGBIT(EV_ABS, sizeof absb), absb);
+    if (evdev_ioctl(p.fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) < 0) return false;
+    evdev_ioctl(p.fd, EVIOCGBIT(EV_ABS, sizeof absb), absb);
     if (!(TEST_BIT(keyb, BTN_SOUTH) || TEST_BIT(keyb, BTN_JOYSTICK)) || !TEST_BIT(absb, ABS_X)) return false;
     for (int k = 0; k < KEY_CNT; k++) if (TEST_BIT(keyb, k)) p.keys.set(k);
     for (int a = 0; a < ABS_CNT; a++) {
         struct input_absinfo ai;
-        if (TEST_BIT(absb, a) && ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) { p.abs[a].min = ai.minimum; p.abs[a].max = ai.maximum; p.abs[a].present = true; }
+        if (TEST_BIT(absb, a) && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) { p.abs[a].min = ai.minimum; p.abs[a].max = ai.maximum; p.abs[a].present = true; }
     }
-    if (ioctl(p.fd, EVIOCGBIT(EV_FF, sizeof ffb), ffb) >= 0) {
+    if (evdev_ioctl(p.fd, EVIOCGBIT(EV_FF, sizeof ffb), ffb) >= 0) {
         p.ff = TEST_BIT(ffb, FF_RUMBLE);
         memcpy(p.ffbits, ffb, sizeof ffb);
         int n = 0;
-        if (ioctl(p.fd, EVIOCGEFFECTS, &n) >= 0) p.ff_max = n;
+        if (evdev_ioctl(p.fd, EVIOCGEFFECTS, &n) >= 0) p.ff_max = n;
     }
     struct input_id id;
-    if (ioctl(p.fd, EVIOCGID, &id) >= 0) { p.vendor = id.vendor; p.product = id.product; p.version = id.version; p.bus = id.bustype; }
+    if (evdev_ioctl(p.fd, EVIOCGID, &id) >= 0) { p.vendor = id.vendor; p.product = id.product; p.version = id.version; p.bus = id.bustype; }
     char name[128] = "";
-    ioctl(p.fd, EVIOCGNAME(sizeof name - 1), name);
+    evdev_ioctl(p.fd, EVIOCGNAME(sizeof name - 1), name);
     p.name = name;
     /* the input device in sysfs (its parents: the HID device, USB interface, ...), for device enumeration */
     char real[PATH_MAX];
@@ -431,11 +440,11 @@ bool probe_evdev(Pad &p)
 void sync_evdev(Pad &p)
 {
     uint8_t keys[KEY_CNT / 8 + 1] = {};
-    if (ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
+    if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
         for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0);
     for (int a = 0; a < ABS_CNT; a++) {
         struct input_absinfo ai;
-        if (p.abs[a].present && ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value);
+        if (p.abs[a].present && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value);
     }
 }
 
@@ -1063,7 +1072,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
             if (xi.enabled && !xi.keyq[s].empty()) {
                 ks = xi.keyq[s].front();
                 if (pop) {
-                    xi.keyq[s].erase(xi.keyq[s].begin());
+                    xi.keyq[s].pop_front();
                     publish_key_masks();
                 }
                 r = 0;
@@ -1214,8 +1223,7 @@ int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
         synth_log(p, "\n");
         return (int)e->id;
     }, [&](int fd) {
-        int rc;
-        do { rc = ioctl(fd, EVIOCSFF, e); } while (rc < 0 && errno == EINTR);
+        int rc = evdev_ioctl(fd, EVIOCSFF, e);
         return rc < 0 ? -errno : (int)e->id;
     });
 }
@@ -1234,8 +1242,7 @@ int tt_joy_ff_erase(uint32_t id, int effect)
         synth_log(p, "erase %d\n", effect);
         return 0;
     }, [&](int fd) {
-        int rc;
-        do { rc = ioctl(fd, EVIOCRMFF, effect); } while (rc < 0 && errno == EINTR);
+        int rc = evdev_ioctl(fd, EVIOCRMFF, effect);
         return rc < 0 ? -errno : 0;
     });
 }

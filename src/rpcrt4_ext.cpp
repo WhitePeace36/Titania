@@ -410,13 +410,15 @@ static WINAPI LONG tt_RpcBindingServerFromClient(void *client, void **server)
 /* ================================================================== Thread Cancellation */
 
 static std::unordered_set<uint64_t> g_cancelled_serials;
+static std::atomic<uint32_t> g_cancelled_serials_count{ 0 };
 
 extern "C" {
 void tt_rpcrt4_thread_exit(uint64_t serial)
 {
-    if (!serial) return;
+    if (!serial || g_cancelled_serials_count.load(std::memory_order_acquire) == 0) return;
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_cancelled_serials.erase(serial);
+    if (g_cancelled_serials.erase(serial))
+        g_cancelled_serials_count.fetch_sub(1, std::memory_order_release);
 }
 void tt_rpcrt4_ext_binding_freed(void *binding)
 {
@@ -441,7 +443,8 @@ static WINAPI LONG tt_RpcCancelThreadEx(void *thread_handle, LONG timeout)
         return ERROR_ACCESS_DENIED;
     }
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_cancelled_serials.insert(serial);
+    if (g_cancelled_serials.insert(serial).second)
+        g_cancelled_serials_count.fetch_add(1, std::memory_order_release);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcCancelThread(void *thread_handle)
@@ -1750,7 +1753,11 @@ static WINAPI LONG tt_RpcServerTestCancel(void *binding)
     uint64_t serial = tt_issuer();
     if (!serial) return RPC_S_NO_CALL_ACTIVE;
     tt::ScopedLock l(g_rpc_ext_lock);
-    return g_cancelled_serials.erase(serial) ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+    if (g_cancelled_serials.erase(serial)) {
+        g_cancelled_serials_count.fetch_sub(1, std::memory_order_release);
+        return RPC_S_OK_LOCAL;
+    }
+    return RPC_S_NO_CALL_ACTIVE;
 }
 static WINAPI LONG tt_RpcTestCancel(void) { return tt_RpcServerTestCancel(nullptr); }
 static WINAPI void tt_RpcServerYield(void) {}
