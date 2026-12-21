@@ -12,6 +12,7 @@
 #include "nls.h"
 #include "util/filetime.h"
 #include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
 #include <atomic>
 #include <math.h>
 #include <new>

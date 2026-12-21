@@ -522,16 +522,29 @@ static void test_rpcrt4_ext_bounds(void)
             pInit(dummy_sm, &dummy_pipes[i], NULL, NULL);
             BYTE b[4] = { (BYTE)i, 0x14, 0x08, 0xFF };
             pPush(&dummy_pipes[i], b, 4);
+            /* Actively touch pipe 0 periodically so true LRU keeps it alive while idle pipe 1 evicts */
+            if (i > 0 && (i % 100) == 0) {
+                BYTE keep[4] = { 0xEE, 0x14, 0x08, 0x00 };
+                pPush(&dummy_pipes[0], keep, 4);
+                BYTE tmp[4] = { 0 };
+                ULONG tg = 0;
+                pPull(&dummy_pipes[0], tmp, 4, &tg);
+            }
         }
+        /* Actively touched pipe 0 must stay alive under true LRU */
+        BYTE out0[4] = { 0 };
+        ULONG got0 = 0;
+        pPull(&dummy_pipes[0], out0, 4, &got0);
+        CHECK(got0 == 4 && out0[1] == 0x14 && out0[2] == 0x08, "actively used pipe 0 was evicted! got0=%lu", (unsigned long)got0);
         /* Latest pipe (599) must still pull data */
         BYTE outb[4] = { 0 };
         ULONG got = 0;
         pPull(&dummy_pipes[599], outb, 4, &got);
         CHECK(got == 4 && outb[1] == 0x14 && outb[2] == 0x08, "latest NDR pipe pull failed got=%lu", (unsigned long)got);
-        /* Oldest pipe (0) must be evicted (cap 512) -> pulls 0 bytes */
+        /* Oldest idle pipe (1) must be evicted (cap 512) -> pulls 0 bytes */
         got = 99;
-        pPull(&dummy_pipes[0], outb, 4, &got);
-        CHECK(got == 0, "oldest NDR pipe not evicted got=%lu", (unsigned long)got);
+        pPull(&dummy_pipes[1], outb, 4, &got);
+        CHECK(got == 0, "oldest idle NDR pipe 1 not evicted got=%lu", (unsigned long)got);
         pDone(dummy_sm);
         got = 99;
         pPull(&dummy_pipes[599], outb, 4, &got);

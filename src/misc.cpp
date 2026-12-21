@@ -17,6 +17,7 @@
 #include "nt_hook_call.h"
 #include "istream.h"
 #include "nls.h"
+#include "util/com_alloc.h"
 #include <initializer_list>
 #include <algorithm>
 #include <unistd.h>
@@ -335,7 +336,6 @@ static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c
     if (!ok) tt_set_last_error(0);
     return ok;
 }
-extern "C" WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
 static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, LPWSTR *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;

@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "istream.h"
 #include "util/k32_alloc.h"
+#include "util/com_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -155,7 +156,7 @@ struct FileStream final : IStream_ {
             size_t chars = 0, bytes = 0;
             if (!tt::checked_add(name.size(), (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
                 return E_OUTOFMEMORY;
-            WCHAR *n = (WCHAR *)SHL_API("ole32", CoTaskMemAlloc, void *, size_t)(bytes);
+            WCHAR *n = (WCHAR *)tt_CoTaskMemAlloc(bytes);
             if (!n) return E_OUTOFMEMORY;
             put(n, name.c_str(), name.size(), chars);
             st->pwcsName = n;

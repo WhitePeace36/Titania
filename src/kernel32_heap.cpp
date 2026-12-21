@@ -1,5 +1,6 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/k32_alloc.h"
 #include <unordered_map>
 
 /* ------------------------------------------------------------------ heap */

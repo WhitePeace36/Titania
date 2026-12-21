@@ -1913,8 +1913,11 @@ static WINAPI void tt_NdrIsAppDoneWithPipes(void *pipes)
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(pipes);
-        if (it != g_ndr_pipes.end() && !it->second.closed && it->second.read_pos < it->second.data.size())
-            unfinished = true;
+        if (it != g_ndr_pipes.end()) {
+            g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
+            if (!it->second.closed && it->second.read_pos < it->second.data.size())
+                unfinished = true;
+        }
     }
     if (unfinished) {
         auto fn = api<void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *)>("kernel32", "RaiseException");
@@ -1927,6 +1930,7 @@ static WINAPI void tt_NdrMarkNextActivePipe(void *pipes, unsigned int dir)
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(pipes);
     if (it == g_ndr_pipes.end()) return;
+    g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
     it->second.active_dir = dir;
     it->second.closed = false;
 }
@@ -1939,6 +1943,7 @@ static WINAPI void tt_NdrPipePull(char *state, void *buf, ULONG max_cnt, ULONG *
         tt::ScopedLock l(g_rpc_ext_lock);
         auto it = g_ndr_pipes.find(state);
         if (it == g_ndr_pipes.end()) return;
+        g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
         size_t avail = it->second.data.size() - it->second.read_pos;
         size_t take = avail < (size_t)max_cnt ? avail : (size_t)max_cnt;
         if (take) {
@@ -1959,6 +1964,7 @@ static WINAPI void tt_NdrPipePush(char *state, void *buf, ULONG cnt)
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(state);
     if (it == g_ndr_pipes.end()) return;
+    g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
     if (cnt == 0) {
         it->second.closed = true;
     } else if (it->second.data.size() + chunk.size() <= (16u << 20)) {
@@ -1980,9 +1986,12 @@ static WINAPI void tt_NdrPipeSendReceive(void *sm_v, void *pipes)
     std::vector<uint8_t> payload(sm->BufferStart, sm->Buffer);
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ndr_pipes.find(pipes);
-    if (it != g_ndr_pipes.end() && it->second.data.size() + payload.size() <= (16u << 20)) {
-        it->second.data.insert(it->second.data.end(), payload.begin(), payload.end());
-        sm->Buffer = sm->BufferStart;
+    if (it != g_ndr_pipes.end()) {
+        g_ndr_pipes_lru.splice(g_ndr_pipes_lru.begin(), g_ndr_pipes_lru, it->second.lru_it);
+        if (it->second.data.size() + payload.size() <= (16u << 20)) {
+            it->second.data.insert(it->second.data.end(), payload.begin(), payload.end());
+            sm->Buffer = sm->BufferStart;
+        }
     }
 }
 static WINAPI unsigned char *tt_NdrServerInitialize(RPC_MESSAGE_ *msg, void *sm, const void *desc)

@@ -31,6 +31,7 @@
 #include "fingerprint.h"
 #include "util/base64.h"
 #include "util/guest_probe.h"
+#include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include <atomic>
 #include <cctype>
@@ -2602,9 +2603,7 @@ static WINAPI NTSTATUS tt_QueryTransientObjectSecurityDescriptor(ULONG obj_type,
 
 static WINAPI void tt_FreeTransientObjectSecurityDescriptor(void *p_sd)
 {
-    if (!p_sd) return;
-    auto lf = SAT_API("kernel32", LocalFree, void *, void *);
-    if (lf) lf(p_sd);
+    if (p_sd) tt_LocalFree(p_sd);
 }
 
 static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, BYTE **out, ULONG *out_len)
@@ -4067,8 +4066,8 @@ static WINAPI HRESULT tt_HlinkFrameNavigate(DWORD flags, void *pbc, void *pibsc,
     if (hr < 0) return hr;
     std::u16string t, l;
     bool ok = target && read_wstr(target, 4096, t) && (!loc || read_wstr(loc, 1024, l));
-    auto free_mem = SAT_API("ole32", CoTaskMemFree, void, void *);
-    if (free_mem) { free_mem(target); free_mem(loc); }
+    tt_CoTaskMemFree(target);
+    tt_CoTaskMemFree(loc);
     return ok ? sat_open_in_browser(t, &l) : E_INVALIDARG;
 }
 
