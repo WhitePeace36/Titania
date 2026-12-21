@@ -66,6 +66,17 @@ void tp_cookie_init(void)
     if (!v) v = 0x54504d4147494321ULL;
     __atomic_store_n(&g_tp_cookie, v, __ATOMIC_RELEASE);
 }
+static WINAPI __attribute__((noinline, cold)) uint64_t tp_cookie_init_ms(void)
+{
+    pthread_once(&g_tp_cookie_once, tp_cookie_init);
+    return __atomic_load_n(&g_tp_cookie, __ATOMIC_ACQUIRE);
+}
+static inline uint64_t tp_magic_val_ms(const void *p, uint8_t kind)
+{
+    uint64_t c = __atomic_load_n(&g_tp_cookie, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!c, 0)) c = tp_cookie_init_ms();
+    return ((uint64_t)(uintptr_t)p ^ c ^ ((uint64_t)kind * 0x9e3779b97f4a7c15ULL)) | 0x0000000100000001ULL;
+}
 static inline uint64_t tp_magic_val(const void *p, uint8_t kind)
 {
     uint64_t c = __atomic_load_n(&g_tp_cookie, __ATOMIC_ACQUIRE);
@@ -816,9 +827,11 @@ void *timer_main(void *)
             __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
             fire.push_back(t->owner);
             if (t->period_ms) {
-                t->due_ns += (int64_t)t->period_ms * 1000000;
+                int64_t period_ns = (int64_t)t->period_ms * 1000000LL;
+                t->due_ns = (t->due_ns > INT64_MAX - period_ns) ? INT64_MAX : t->due_ns + period_ns;
                 t->due_ft = 0;   /* relative from now on, as Windows re-inserts it: only the first expiry follows a clock set */
-                if (t->due_ns < now) t->due_ns = now + (int64_t)t->period_ms * 1000000;
+                if (t->due_ns <= now)
+                    t->due_ns = (now > INT64_MAX - period_ns) ? INT64_MAX : now + period_ns;
                 theap_sift_down(*timers, 0);
             } else {
                 t->armed = false;
@@ -1272,12 +1285,19 @@ static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx
     apply_env(o, env);
     return o;
 }
-static WINAPI void tt_SubmitThreadpoolWork(item_owner *w)
+static WINAPI __attribute__((noinline)) void submit_work_slow_ms(item_owner *w)
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WORK);
     if (!o) return;
     submit(o, nullptr);
     owner_unref(o);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_SubmitThreadpoolWork(item_owner *w)
+{
+    if (!w || (((uintptr_t)w & 7u) != 0)) return;
+    int64_t m = 0;
+    if (!tt_peek_i64(w, &m) || (uint64_t)m != tp_magic_val_ms(w, TP_KIND_WORK)) return;
+    submit_work_slow_ms(w);
 }
 static WINAPI void tt_WaitForThreadpoolWorkCallbacks(item_owner *w, BOOL cancel)
 {

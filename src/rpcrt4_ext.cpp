@@ -2998,9 +2998,9 @@ static WINAPI LONG tt_I_RpcCompleteAndFree(RPC_MESSAGE_ *msg, void *arg2, void *
     }
     return RPC_S_OK_LOCAL;
 }
-static WINAPI LONG tt_I_RpcFilterDCOMActivation(const GUID *clsid, void *ctx, DWORD *action)
+static WINAPI LONG tt_I_RpcFilterDCOMActivation(const GUID *clsid, void *ctx, DWORD *action, void *arg4, void *arg5)
 {
-    (void)clsid; (void)ctx;
+    (void)clsid; (void)ctx; (void)arg4; (void)arg5;
     if (action && tt_mem_writable(action, sizeof(DWORD))) *action = 0;
     return RPC_S_OK_LOCAL;
 }
@@ -3044,9 +3044,9 @@ static WINAPI LONG tt_I_RpcInitFwImports(void *imports) { (void)imports; return 
 static WINAPI LONG tt_I_RpcInitHttpImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
 static WINAPI LONG tt_I_RpcInitImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
 static WINAPI LONG tt_I_RpcInitNdrImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
-static WINAPI LONG tt_I_RpcMarshalBindingHandleAndInterfaceForNDF(void *binding, ULONG flags, void *if_id, void **out_buf, ULONG *out_len)
+static WINAPI LONG tt_I_RpcMarshalBindingHandleAndInterfaceForNDF(void *binding, ULONG flags, void *if_id, void *arg4, void **out_buf, ULONG *out_len)
 {
-    (void)binding; (void)flags; (void)if_id;
+    (void)binding; (void)flags; (void)if_id; (void)arg4;
     if (out_buf && tt_mem_writable(out_buf, sizeof(void *))) *out_buf = nullptr;
     if (out_len && tt_mem_writable(out_len, sizeof(ULONG))) *out_len = 0;
     return RPC_S_CANNOT_SUPPORT;
@@ -3057,12 +3057,10 @@ static WINAPI LONG tt_I_RpcMgmtEnableDedicatedThreadPool(void)
     g_dedicated_thread_pool = true;
     return RPC_S_OK_LOCAL;
 }
-static WINAPI LONG tt_I_RpcMgmtQueryDedicatedThreadPool(BOOL *enabled)
+static WINAPI LONG tt_I_RpcMgmtQueryDedicatedThreadPool(void)
 {
-    if (!enabled || !tt_mem_writable(enabled, sizeof(BOOL))) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(g_rpc_ext_lock);
-    *enabled = g_dedicated_thread_pool ? TRUE : FALSE;
-    return RPC_S_OK_LOCAL;
+    return g_dedicated_thread_pool ? TRUE : FALSE;
 }
 static WINAPI LONG tt_I_RpcNDRCGetWireRepresentation(void *ctx, void *wire_rep)
 {
@@ -3070,9 +3068,9 @@ static WINAPI LONG tt_I_RpcNDRCGetWireRepresentation(void *ctx, void *wire_rep)
     memset(wire_rep, 0, 20);
     return RPC_S_OK_LOCAL;
 }
-static WINAPI void tt_I_RpcNDRSContextEmergencyCleanup(void *binding, void *ctx_handle, void *rundown, void *new_ctx, BOOL check)
+static WINAPI void tt_I_RpcNDRSContextEmergencyCleanup(void *binding, void *ctx_handle)
 {
-    (void)binding; (void)ctx_handle; (void)rundown; (void)new_ctx; (void)check;
+    (void)binding; (void)ctx_handle;
 }
 static WINAPI LONG tt_I_RpcOpenClientProcess(void *binding, ULONG desired_access, void **client_proc)
 {
@@ -3141,9 +3139,9 @@ static WINAPI LONG tt_I_RpcServerSubscribeForDisconnectNotification2(void *bindi
     if (notif_id && tt_mem_writable(notif_id, sizeof(GUID))) memset(notif_id, 0, sizeof(GUID));
     return tt_I_RpcServerSubscribeForDisconnectNotification(binding, event_handle);
 }
-static WINAPI LONG tt_I_RpcServerTurnOnOffKeepalives(void *binding, int turn_on, int b_idle, void *params, ULONG idle_time, ULONG interval)
+static WINAPI LONG tt_I_RpcServerTurnOnOffKeepalives(void *binding, int turn_on, int b_idle, void *params)
 {
-    (void)turn_on; (void)b_idle; (void)params; (void)idle_time; (void)interval;
+    (void)turn_on; (void)b_idle; (void)params;
     return binding ? RPC_S_OK_LOCAL : RPC_S_INVALID_BINDING;
 }
 static WINAPI LONG tt_I_RpcServerUnsubscribeForDisconnectNotification(void *binding, GUID notif_id)

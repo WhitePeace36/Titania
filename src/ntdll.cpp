@@ -869,8 +869,8 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         if (h == (HANDLE)(LONG_PTR)-1) return io->Status = win32_to_status(ofbi_err);
         tt::Ref fobj = tt::handle(h, TT_OBJ_FILE);
         if (fobj) {
-            if ((opts & 0x40u) && fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close(h); return io->Status = ST_FILE_IS_A_DIRECTORY; }
-            if ((opts & 0x1u) && !fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close(h); return io->Status = ST_NOT_A_DIRECTORY; }
+            if ((opts & 0x40u) && fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close_if(h, fobj.get()); return io->Status = ST_FILE_IS_A_DIRECTORY; }
+            if ((opts & 0x1u) && !fobj->u.file.is_dir) { fobj->u.file.delete_on_close = false; tt_handle_close_if(h, fobj.get()); return io->Status = ST_NOT_A_DIRECTORY; }
             if (opts & 0x10u) tt_file_set_mode_extra(fobj.get(), 0x10u);
             tt_handle_set_access(h, tt_file_access(access | ((opts & 0x1000u) ? 0x00010000u : 0)) | (access & 0x01000000u) | 0x00800000u);
         }
@@ -9179,7 +9179,7 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
 extern "C" WINAPI BOOL tt_processor_feature_ms(DWORD f);   /* kernel32_sysinfo.cpp: 0-spill ms_abi leaf */
 static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlIsProcessorFeaturePresent(UINT feature)
 {
-    return tt_processor_feature_ms(feature) ? 1 : 0;
+    return (BOOLEAN)tt_processor_feature_ms(feature);
 }
 
 /* RtlGetThreadErrorMode / RtlSetThreadErrorMode: share per-thread error mode with kernel32's

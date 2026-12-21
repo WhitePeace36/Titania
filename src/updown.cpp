@@ -338,11 +338,15 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(u, dc); }); return 0;
     case 0x0113: {   /* WM_TIMER */
         if (wp == TIMER_AUTOPRESS) { kill_timer(h, TIMER_AUTOPRESS); u->flags &= ~(FLAG_PRESSED | FLAG_INCR | FLAG_DECR); invalidate(h); }
+        auto accel_delay_ms = [](UINT nsec) -> UINT {
+            uint64_t ms = (uint64_t)nsec * 1000ull + 1ull;
+            return ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (UINT)ms;
+        };
         if (wp == TIMER_AUTOREPEAT) {
             kill_timer(h, TIMER_AUTOREPEAT);
             UINT delay;
             if (u->accel.empty()) { u->accel_index = -1; delay = 50; }
-            else { u->accel_index = 0; delay = u->accel[0].nSec * 1000 + 1; }
+            else { u->accel_index = 0; delay = accel_delay_ms(u->accel[0].nSec); }
             set_timer(h, TIMER_ACCEL, delay);
         }
         if (u->flags & FLAG_MOUSEIN) {
@@ -352,7 +356,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (u->accel_index != -1 && u->accel_index < (int)u->accel.size() - 1) {
                 kill_timer(h, TIMER_ACCEL);
                 u->accel_index++;
-                set_timer(h, TIMER_ACCEL, u->accel[(size_t)u->accel_index].nSec * 1000 + 1);
+                set_timer(h, TIMER_ACCEL, accel_delay_ms(u->accel[(size_t)u->accel_index].nSec));
             }
         }
         return 0;

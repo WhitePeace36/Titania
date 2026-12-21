@@ -189,10 +189,10 @@ static WINAPI NTSTATUS tt_NtCreateEnclave(HANDLE proc, void **base_addr, ULONG_P
 {
     (void)zero_bits;
     NTSTATUS st = 0;
-    if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
     if (!probe_rd(base_addr, sizeof *base_addr, &st) || !probe_wr(base_addr, sizeof *base_addr, &st)) return st;
     if (enclave_info_len && !probe_rd(enclave_info, enclave_info_len, &st)) return st;
     if (enclave_error && !probe_wr(enclave_error, sizeof *enclave_error, &st)) return st;
+    if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
 
     if (size == 0 || init_commit > size) return ST_INVALID_PARAMETER;
     if (!enclave_info || enclave_info_len == 0) return ST_INVALID_PARAMETER;
@@ -210,11 +210,11 @@ static WINAPI NTSTATUS tt_NtLoadEnclaveData(HANDLE proc, void *base_addr, void *
 {
     (void)protect;
     NTSTATUS st = 0;
-    if ((st = validate_process_handle(proc, PROCESS_VM_WRITE_))) return st;
     if (buf_size && !probe_rd(buf, buf_size, &st)) return st;
     if (page_info_len && !probe_rd(page_info, page_info_len, &st)) return st;
     if (bytes_written && !probe_wr(bytes_written, sizeof *bytes_written, &st)) return st;
     if (enclave_error && !probe_wr(enclave_error, sizeof *enclave_error, &st)) return st;
+    if ((st = validate_process_handle(proc, PROCESS_VM_WRITE_))) return st;
 
     if (!base_addr || buf_size == 0) return ST_INVALID_PARAMETER;
     if (bytes_written) { SIZE_T z = 0; memcpy(bytes_written, &z, sizeof z); }
@@ -226,9 +226,9 @@ static WINAPI NTSTATUS tt_NtInitializeEnclave(HANDLE proc, void *base_addr, void
                                               ULONG enclave_info_len, ULONG *enclave_error)
 {
     NTSTATUS st = 0;
-    if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
     if (enclave_info_len && !probe_rd(enclave_info, enclave_info_len, &st)) return st;
     if (enclave_error && !probe_wr(enclave_error, sizeof *enclave_error, &st)) return st;
+    if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
 
     if (!base_addr) return ST_INVALID_PARAMETER;
     if (enclave_error) { ULONG z = 0; memcpy(enclave_error, &z, sizeof z); }
@@ -310,7 +310,17 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
                                           ULONG length, const int64_t *src_off_p, const int64_t *dst_off_p,
                                           const ULONG *src_key, const ULONG *dst_key, ULONG flags)
 {
-    /* Validate handles first */
+    /* Probe user pointers before handle lookup (Win11 precedence) */
+    NTSTATUS st = 0;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
+    int64_t src_off = 0, dst_off = 0;
+    if (!probe_rd(src_off_p, sizeof src_off, &st)) return st;
+    memcpy(&src_off, src_off_p, sizeof src_off);
+    if (!probe_rd(dst_off_p, sizeof dst_off, &st)) return st;
+    memcpy(&dst_off, dst_off_p, sizeof dst_off);
+    if (src_key && !probe_rd(src_key, sizeof *src_key, &st)) return st;
+    if (dst_key && !probe_rd(dst_key, sizeof *dst_key, &st)) return st;
+
     if (is_pseudo_handle(src_h) || is_pseudo_handle(dst_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref sref = tt::handle(src_h, 0);
     if (!sref) return ST_INVALID_HANDLE;
@@ -337,16 +347,6 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
         DWORD erights = tt_handle_access(event_h);
         if (erights && !(erights & EVENT_MODIFY_STATE_)) return ST_ACCESS_DENIED;
     }
-
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-    int64_t src_off = 0, dst_off = 0;
-    if (!probe_rd(src_off_p, sizeof src_off, &st)) return st;
-    memcpy(&src_off, src_off_p, sizeof src_off);
-    if (!probe_rd(dst_off_p, sizeof dst_off, &st)) return st;
-    memcpy(&dst_off, dst_off_p, sizeof dst_off);
-    if (src_key && !probe_rd(src_key, sizeof *src_key, &st)) return st;
-    if (dst_key && !probe_rd(dst_key, sizeof *dst_key, &st)) return st;
 
     if (flags != 0 || src_off < 0 || dst_off < 0 ||
         src_off > INT64_MAX - (int64_t)length || dst_off > INT64_MAX - (int64_t)length)
@@ -407,6 +407,20 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
                                                      BOOLEAN restart_scan)
 {
     (void)return_single; (void)restart_scan;
+    NTSTATUS st = 0;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
+    if (len && !probe_wr(buf, len, &st)) return st;
+    if (sid_list_len && !probe_rd(sid_list, sid_list_len, &st)) return st;
+    BYTE sid_rev = 0, sid_sub_cnt = 0;
+    if (start_sid) {
+        if (!probe_rd(start_sid, 8, &st)) return st;
+        memcpy(&sid_rev, start_sid, 1);
+        memcpy(&sid_sub_cnt, (const BYTE *)start_sid + 1, 1);
+        if (sid_rev == 1 && sid_sub_cnt <= 15) {
+            if (!probe_rd(start_sid, 8u + 4u * (size_t)sid_sub_cnt, &st)) return st;
+        }
+    }
+
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(file_h, 0);
     if (!f) return ST_INVALID_HANDLE;
@@ -417,18 +431,7 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
         if (fa && !(fa & 0x0001u /* FILE_READ_DATA */)) return ST_ACCESS_DENIED;
     }
 
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-    if (len && !probe_wr(buf, len, &st)) return st;
-    if (sid_list_len && !probe_rd(sid_list, sid_list_len, &st)) return st;
-    if (start_sid) {
-        if (!probe_rd(start_sid, 8, &st)) return st;
-        BYTE rev = 0, sub_cnt = 0;
-        memcpy(&rev, start_sid, 1);
-        memcpy(&sub_cnt, (const BYTE *)start_sid + 1, 1);
-        if (rev != 1 || sub_cnt > 15) return ST_INVALID_SID;
-        if (!probe_rd(start_sid, 8u + 4u * (size_t)sub_cnt, &st)) return st;
-    }
+    if (start_sid && (sid_rev != 1 || sid_sub_cnt > 15)) return ST_INVALID_SID;
     if (!buf || len == 0) return ST_INVALID_PARAMETER;
 
     IOSB_ io = { { ST_NO_MORE_ENTRIES }, 0 };
@@ -438,6 +441,10 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
 
 static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, const void *buf, ULONG len)
 {
+    NTSTATUS st = 0;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
+    if (len && !probe_rd(buf, len, &st)) return st;
+
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(file_h, 0);
     if (!f) return ST_INVALID_HANDLE;
@@ -446,9 +453,6 @@ static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, 
     if (!rights) rights = f->u.file.access;
     if (rights && !(rights & FILE_WRITE_DATA_)) return ST_ACCESS_DENIED;
 
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-    if (len && !probe_rd(buf, len, &st)) return st;
     if (!buf || len == 0) return ST_INVALID_PARAMETER;
 
     IOSB_ io = { { ST_NOT_SUPPORTED }, 0 };

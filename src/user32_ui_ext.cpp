@@ -1713,9 +1713,8 @@ static WINAPI BOOL tt_SetDeskWallpaper(const char *filename)
     return fn ? fn(0x0014 /* SPI_SETDESKWALLPAPER */, 0, (void *)filename, 0) : TRUE;
 }
 
-static WINAPI BOOL tt_SetLogonNotifyWindow(HWND hwnd, HANDLE hEvent)
+static WINAPI BOOL tt_SetLogonNotifyWindow(HWND hwnd)
 {
-    (void)hEvent;
     tt::ScopedLock l(uext_lock);
     g_logon_notify_hwnd = hwnd;
     uext_sync_hwnd_live_locked();

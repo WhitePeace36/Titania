@@ -1434,6 +1434,7 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     extern void tt_thread_teardown(tt_thread *t);
     tt_thread_teardown(t);
     thread_teardown_subsys(t);
+    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
     { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     tt_apc_drain_free(t);
     for (;;) {
@@ -1648,7 +1649,7 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     int e = r < 0 ? errno : 0;
     __atomic_sub_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
     pthread_mutex_lock(m);
-    return e == ETIMEDOUT ? ETIMEDOUT : 0;
+    return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
 }
 void tt_cond_wake(pthread_cond_t *c, bool all)
 {

@@ -1934,7 +1934,11 @@ static WINAPI NTSTATUS tt_LdrDeleteEnclave(void *base)
 
 static WINAPI BOOLEAN tt_LdrControlFlowGuardEnforced(void) { return FALSE; }
 
-static WINAPI void tt_LdrFastFailInLoaderCallout(void) { _exit((int)0xC0000409); }
+static WINAPI void tt_LdrFastFailInLoaderCallout(void)
+{
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
+    _exit((int)0xC0000409);
+}
 
 static WINAPI NTSTATUS tt_LdrGetDllHandleByMapping(void *base_addr, HMODULE *dll_handle)
 {
@@ -2024,10 +2028,10 @@ static WINAPI NTSTATUS tt_LdrOpenImageFileOptionsKey(const UNICODE_STRING *sub_k
 static WINAPI NTSTATUS tt_LdrProcessInitializationComplete(void) { return ST_SUCCESS; }
 
 static WINAPI void *tt_LdrProcessRelocationBlockEx(ULONG machine, void *va, ULONG size_of_block,
-                                                   USHORT *next_offset, LONGLONG diff)
+                                                   USHORT *next_offset, LONG_PTR diff)
 {
     (void)machine;
-    return tt_LdrProcessRelocationBlock(va, size_of_block, next_offset, (LONG_PTR)diff);
+    return tt_LdrProcessRelocationBlock(va, size_of_block, next_offset, diff);
 }
 
 static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptionsEx(const UNICODE_STRING *sub_key, const WCHAR *val_name,

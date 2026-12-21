@@ -188,7 +188,13 @@ static constexpr size_t MAX_SESS_CACHE = 64;
  * (SSL_get_peer_cert_chain(3)); each entry keeps the chain the full handshake saw, which
  * SECPKG_ATTR_REMOTE_CERT_CONTEXT hands out again on resumption (CertGetCertificateChain needs the
  * intermediates). */
-struct SessEntry { std::string key; SSL_SESSION *sess; STACK_OF(X509) *chain; unsigned trust_gen; };
+struct SessEntry { std::string key; SSL_SESSION *sess; STACK_OF(X509) *chain; unsigned trust_gen; int64_t stored_mono_s; };
+static int64_t sch_mono_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec;
+}
 static std::list<SessEntry> sess_lru;
 static std::unordered_map<std::string, std::list<SessEntry>::iterator> sess_map;
 
@@ -208,6 +214,7 @@ static std::string sess_key(const std::string &target, int min_ver, int max_ver,
 /* takes ownership of sess and chain */
 static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain, unsigned trust_gen)
 {
+    int64_t now_m = sch_mono_sec();
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
     if (it != sess_map.end()) {
@@ -216,6 +223,7 @@ static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X
         it->second->sess = sess;
         it->second->chain = chain;
         it->second->trust_gen = trust_gen;
+        it->second->stored_mono_s = now_m;
         sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
         return;
     }
@@ -226,7 +234,7 @@ static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X
         sess_map.erase(back.key);
         sess_lru.pop_back();
     }
-    sess_lru.push_front({ key, sess, chain, trust_gen });
+    sess_lru.push_front({ key, sess, chain, trust_gen, now_m });
     sess_map[key] = sess_lru.begin();
 }
 
@@ -278,14 +286,9 @@ static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int m
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return nullptr;
     SSL_SESSION *s = it->second->sess;
-#if OPENSSL_VERSION_NUMBER >= 0x30400000L
-    int64_t t = SSL_SESSION_get_time_ex(s);
-#else
-    int64_t t = (int64_t)SSL_SESSION_get_time(s);
-#endif
     long to = SSL_SESSION_get_timeout(s);
     if ((!manual && it->second->trust_gen != trust_gen) ||
-        !SSL_SESSION_is_resumable(s) || (to > 0 && (int64_t)time(nullptr) >= t + to)) {
+        !SSL_SESSION_is_resumable(s) || (to > 0 && sch_mono_sec() - it->second->stored_mono_s >= (int64_t)to)) {
         SSL_SESSION_free(s);
         free_chain(it->second->chain);
         sess_lru.erase(it->second);

@@ -701,7 +701,7 @@ static void refresh_provider_enables_locked(const GUID &guid)
     }
 }
 
-static bool enable_matches(const ProviderEnable &e, UCHAR level, ULONGLONG keyword)
+static inline __attribute__((always_inline)) bool enable_matches(const ProviderEnable &e, UCHAR level, ULONGLONG keyword)
 {
     if (level != 0 && e.level != 0 && level > e.level) return false;
     if (keyword != 0) {
@@ -1150,14 +1150,39 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
     return ERROR_SUCCESS;
 }
 
-static bool provider_enabled_check(ULONGLONG h, UCHAR level, ULONGLONG keyword)
+static WINAPI __attribute__((noinline, cold)) ULONG write_event_slow_ms(
+    ULONGLONG h, const etw_event_descriptor *desc, const GUID *activity,
+    ULONG data_cnt, const etw_event_data_descriptor *data,
+    const WCHAR *str_only, UCHAR str_level, ULONGLONG str_kw)
+{
+    return write_event_impl(h, desc, activity, data_cnt, data, str_only, str_level, str_kw);
+}
+
+static WINAPI __attribute__((noinline, cold)) BOOLEAN provider_enabled_slow_ms(ULONGLONG h, UCHAR level, ULONGLONG keyword)
 {
     uint32_t idx = 0, tag = 0;
-    if (!reg_valid_fast(h, &idx, &tag)) return false;
+    if (!reg_valid_fast(h, &idx, &tag)) return FALSE;
+    ProviderSlot &ps = providers[idx];
+    tt::ScopedLock lock(etw_lock);
+    if (ps.tag != tag) return FALSE;
+    const GUID pguid = ps.guid;
+    for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+        if (!sessions[s].active) continue;
+        for (const auto &e : sessions[s].enables) {
+            if (e.provider_guid == pguid && enable_matches(e, level, keyword)) return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static inline __attribute__((always_inline)) BOOLEAN provider_enabled_fast(ULONGLONG h, UCHAR level, ULONGLONG keyword)
+{
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return FALSE;
     ProviderSlot &ps = providers[idx];
     uint32_t ec = __atomic_load_n(&ps.enable_count, __ATOMIC_ACQUIRE);
-    if (!ec) return false;
-    /* Lock-free seqlock fast path for single-session enabled providers (no etw_lock contention). */
+    if (!ec) return FALSE;
+    /* Lock-free seqlock fast path for single-session enabled providers (no etw_lock contention, 0 XMM spills). */
     if (ec == 1) {
         uint32_t s0 = __atomic_load_n(&ps.enable_seq, __ATOMIC_ACQUIRE);
         if (!(s0 & 1)) {
@@ -1169,22 +1194,13 @@ static bool provider_enabled_check(ULONGLONG h, UCHAR level, ULONGLONG keyword)
             snap.match_all = __atomic_load_n(&ps.enable_all, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&ps.enable_seq, __ATOMIC_RELAXED) == s0) {
-                if (t0 != tag) return false;
-                if (c0 == 0) return false;
-                if (c0 == 1) return enable_matches(snap, level, keyword);
+                if (t0 != tag) return FALSE;
+                if (c0 == 0) return FALSE;
+                if (c0 == 1) return enable_matches(snap, level, keyword) ? TRUE : FALSE;
             }
         }
     }
-    tt::ScopedLock lock(etw_lock);
-    if (ps.tag != tag) return false;
-    const GUID pguid = ps.guid;
-    for (ULONG s = 0; s < MAX_SESSIONS; s++) {
-        if (!sessions[s].active) continue;
-        for (const auto &e : sessions[s].enables) {
-            if (e.provider_guid == pguid && enable_matches(e, level, keyword)) return true;
-        }
-    }
-    return false;
+    return provider_enabled_slow_ms(h, level, keyword);
 }
 
 static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *props_ptr, bool wide)
@@ -1727,28 +1743,61 @@ static WINAPI ULONG tt_EventRegister(const GUID *provider, void *callback, void 
 }
 static WINAPI ULONG tt_EventUnregister(ULONGLONG h) { return unregister_provider(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
 
-static WINAPI ULONG tt_EventWrite(ULONGLONG h, const etw_event_descriptor *desc, ULONG n, etw_event_data_descriptor *data)
-{ return write_event_impl(h, desc, nullptr, n, data, nullptr, 0, 0); }
-static WINAPI ULONG tt_EventWriteTransfer(ULONGLONG h, const etw_event_descriptor *desc, const GUID *activity, const GUID *related, ULONG n, etw_event_data_descriptor *data)
-{ (void)related; return write_event_impl(h, desc, activity, n, data, nullptr, 0, 0); }
-static WINAPI ULONG tt_EventWriteEx(ULONGLONG h, const etw_event_descriptor *desc, ULONG64 filter, ULONG flags, const GUID *activity, const GUID *related, ULONG n, etw_event_data_descriptor *data)
-{ (void)filter; (void)flags; (void)related; return write_event_impl(h, desc, activity, n, data, nullptr, 0, 0); }
-static WINAPI ULONG tt_EventWriteString(ULONGLONG h, UCHAR level, ULONGLONG keyword, const WCHAR *s)
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_EventWrite(ULONGLONG h, const etw_event_descriptor *desc, ULONG n, etw_event_data_descriptor *data)
 {
-    if (!reg_valid_fast(h)) return ERROR_INVALID_HANDLE;
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
+    if (!desc || n > MAX_EVENT_DATA_DESCRIPTORS || (n && !data)) return ERROR_INVALID_PARAMETER;
+    if (__builtin_expect(!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE), 1))
+        return ERROR_SUCCESS;
+    return write_event_slow_ms(h, desc, nullptr, n, data, nullptr, 0, 0);
+}
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_EventWriteTransfer(ULONGLONG h, const etw_event_descriptor *desc, const GUID *activity, const GUID *related, ULONG n, etw_event_data_descriptor *data)
+{
+    (void)related;
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
+    if (!desc || n > MAX_EVENT_DATA_DESCRIPTORS || (n && !data)) return ERROR_INVALID_PARAMETER;
+    if (__builtin_expect(!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE), 1))
+        return ERROR_SUCCESS;
+    return write_event_slow_ms(h, desc, activity, n, data, nullptr, 0, 0);
+}
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_EventWriteEx(ULONGLONG h, const etw_event_descriptor *desc, ULONG64 filter, ULONG flags, const GUID *activity, const GUID *related, ULONG n, etw_event_data_descriptor *data)
+{
+    (void)filter; (void)flags; (void)related;
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
+    if (!desc || n > MAX_EVENT_DATA_DESCRIPTORS || (n && !data)) return ERROR_INVALID_PARAMETER;
+    if (__builtin_expect(!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE), 1))
+        return ERROR_SUCCESS;
+    return write_event_slow_ms(h, desc, activity, n, data, nullptr, 0, 0);
+}
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_EventWriteString(ULONGLONG h, UCHAR level, ULONGLONG keyword, const WCHAR *s)
+{
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
     if (!s) return ERROR_INVALID_PARAMETER;
-    return write_event_impl(h, nullptr, nullptr, 0, nullptr, s, level, keyword);
+    if (__builtin_expect(!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE), 1))
+        return ERROR_SUCCESS;
+    return write_event_slow_ms(h, nullptr, nullptr, 0, nullptr, s, level, keyword);
 }
-static WINAPI BOOLEAN tt_EventEnabled(ULONGLONG h, const etw_event_descriptor *desc)
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_EventEnabled(ULONGLONG h, const etw_event_descriptor *desc)
 {
-    if (!h || !desc || !tt_mem_readable(desc, sizeof *desc)) return FALSE;
-    etw_event_descriptor d;
-    memcpy(&d, desc, sizeof d);
-    return provider_enabled_check(h, d.Level, d.Keyword) ? TRUE : FALSE;
+    if (!h || !desc) return FALSE;
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return FALSE;
+    if (__builtin_expect(!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE), 1))
+        return FALSE;
+    uint8_t b0 = 0, b1 = 0, lvl = 0;
+    int64_t kw = 0;
+    if (!tt_peek_u8(desc, &b0) || !tt_peek_u8((const uint8_t *)desc + sizeof(*desc) - 1, &b1) ||
+        !tt_peek_u8(&desc->Level, &lvl) || !tt_peek_i64(&desc->Keyword, &kw))
+        return FALSE;
+    return provider_enabled_fast(h, lvl, (ULONGLONG)kw);
 }
-static WINAPI BOOLEAN tt_EventProviderEnabled(ULONGLONG h, UCHAR level, ULONGLONG keyword)
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_EventProviderEnabled(ULONGLONG h, UCHAR level, ULONGLONG keyword)
 {
-    return provider_enabled_check(h, level, keyword) ? TRUE : FALSE;
+    return provider_enabled_fast(h, level, keyword);
 }
 
 /* EVENT_INFO_CLASS: EventProviderBinaryTrackInfo 0, EventProviderSetReserved1 1, EventProviderSetTraits 2,

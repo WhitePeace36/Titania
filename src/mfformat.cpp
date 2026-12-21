@@ -316,11 +316,14 @@ static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, U
 
 static WINAPI HRESULT tt_MFGetPlaneSize(DWORD code, DWORD w, DWORD h, DWORD *size)
 {
-    if (!size) return E_POINTER;
+    if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
     const VideoFormat *f = find_code(code);
-    UINT stride = f ? stride_for(f, w) : 0;
-    if (planar_420(code) || code == fcc('N','V','1','1') || code == fcc('P','0','1','0')) *size = stride * h * 3 / 2;
-    else *size = stride * h;
+    uint64_t stride = f ? stride_for64(f, w) : 0;
+    uint64_t n = !h ? 0 : (stride > 0xFFFFFFFFull / h ? ~0ull : stride * (uint64_t)h);
+    if (n <= 0xFFFFFFFFull && (planar_420(code) || code == fcc('N','V','1','1') || code == fcc('P','0','1','0')))
+        n = n * 3ull / 2ull;
+    if (n > 0xFFFFFFFFull) { *size = 0; return (HRESULT)0x80070216; }   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
+    *size = (DWORD)n;
     return S_OK;
 }
 

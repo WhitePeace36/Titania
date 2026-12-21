@@ -165,7 +165,7 @@ int recv_rec(int fd, dbg_msg *m, int *got_fd, int flags = 0)
     }
     int saved_errno = (r < 0) ? errno : 0;
     bool ctrunc = (h.msg_flags & MSG_CTRUNC) != 0;
-    for (cmsghdr *c = r > 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
+    for (cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
         if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
         if (c->cmsg_len < CMSG_LEN(0)) continue;
         size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -871,11 +871,12 @@ static_assert(offsetof(DBGUI_WAIT_STATE_CHANGE_, AppClientId) == (TT_64 ? 8 : 4)
 static_assert(offsetof(DBGUI_WAIT_STATE_CHANGE_, StateInfo) == (TT_64 ? 24 : 12), "DBGUI StateInfo offset");
 
 struct queued_ev { dbg_msg m; int fd; };
+struct target_thread { DWORD tid; HANDLE h; tt_object *obj; };
 struct target {
-    DWORD pid; int fd; HANDLE hproc;
+    DWORD pid; int fd; HANDLE hproc; tt_object *hproc_obj = nullptr;
     bool hung, exit_reported, pending, synth, only_this;   /* only_this: DEBUG_ONLY_THIS_PROCESS (no NEWCHILD from it) */
     DWORD ptid, pcode;
-    std::vector<std::pair<DWORD, HANDLE>> threads;   /* the thread handles of its events (ours to close) */
+    std::vector<target_thread> threads;   /* the thread handles of its events (ours to close) */
     std::vector<queued_ev> attach_q;                 /* initial attach events buffered synchronously on attach */
     size_t attach_pos = 0;
     HANDLE attach_susp = NULL;                       /* thread suspended while its attach CREATE_PROCESS/THREAD is pending */
@@ -948,7 +949,14 @@ DWORD map_dbg_access(DWORD a)
     return g ? g : 0x00800000u /* TT_ACCESS_NONE */;
 }
 
-void close_handle(HANDLE h) { if (h) tt_handle_close(h); }
+void close_handle_if(HANDLE h, tt_object *expect)
+{
+    if (h) {
+        if (expect) tt_handle_close_if(h, expect);
+        else tt_handle_close(h);
+    }
+    if (expect) tt_object_release(expect);
+}
 void dbg_suspend_resume_thread(HANDLE h, bool suspend)
 {
     if (!h) return;
@@ -967,8 +975,8 @@ void drop_from_obj_locked(debug_object *d, target *t)
         if (t->attach_q[i].fd >= 0) close(t->attach_q[i].fd);
     t->attach_q.clear();
     if (t->fd >= 0) close(t->fd);
-    for (auto &p : t->threads) close_handle(p.second);
-    close_handle(t->hproc);
+    for (auto &p : t->threads) close_handle_if(p.h, p.obj);
+    close_handle_if(t->hproc, t->hproc_obj);
     delete t;
     dbg_wake(d);
 }
@@ -1011,6 +1019,10 @@ target *add_target_locked(debug_object *d, DWORD pid, int fd, HANDLE hproc, bool
 {
     target *t = new target();
     t->pid = pid; t->fd = fd; t->hproc = hproc; t->only_this = only_this;
+    if (hproc) {
+        tt::Ref pr = tt::handle(hproc, TT_OBJ_PROCESS);
+        if (pr) { t->hproc_obj = pr.get(); __atomic_add_fetch(&t->hproc_obj->refs, 1, __ATOMIC_ACQ_REL); }
+    }
     d->t.push_back(t);
     if (!d->kill_on_exit) { dbg_msg m = {}; m.op = DBGM_KILL_ON_EXIT; m.code = 0; if (!send_rec(fd, m, -1, true)) t->hung = true; }
     dbg_wake(d);
@@ -1032,11 +1044,16 @@ bool child_ok_locked(debug_object *d, target *t, DWORD pid, int fd)
 }
 HANDLE thread_handle(target *t, DWORD tid)
 {
-    for (auto &p : t->threads) if (p.first == tid) return p.second;
+    for (auto &p : t->threads) if (p.tid == tid) return p.h;
     DWORD saved = tt_get_last_error();
     HANDLE h = tt_rthread_open(t->pid, tid);
     tt_set_last_error(saved);
-    if (h) t->threads.push_back({ tid, h });
+    if (h) {
+        tt_object *obj = nullptr;
+        tt::Ref tr = tt::handle(h, TT_OBJ_THREAD);
+        if (tr) { obj = tr.get(); __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); }
+        t->threads.push_back({ tid, h, obj });
+    }
     return h;
 }
 /* hFile: the image the debuggee sent (a descriptor, never a path of its choosing: review 157 M3), a regular file or
@@ -1277,7 +1294,7 @@ void synth_exit_win(target *t, DEBUG_EVENT_ *ev, DWORD code)
 {
     memset(ev, 0, sizeof *ev);
     ev->dwDebugEventCode = 5; ev->dwProcessId = t->pid;
-    DWORD tid = t->threads.empty() ? 0 : t->threads[0].first;
+    DWORD tid = t->threads.empty() ? 0 : t->threads[0].tid;
     ev->dwThreadId = tid;
     ev->u.ExitProcess.dwExitCode = code;
     t->exit_reported = true; t->pending = true; t->synth = true; t->ptid = tid; t->pcode = 5;
@@ -1287,7 +1304,7 @@ void synth_exit_nt(target *t, DBGUI_WAIT_STATE_CHANGE_ *st, DWORD code)
 {
     memset(st, 0, sizeof *st);
     st->NewState = 5; /* DbgExitProcessStateChange */
-    DWORD tid = t->threads.empty() ? 0 : t->threads[0].first;
+    DWORD tid = t->threads.empty() ? 0 : t->threads[0].tid;
     st->AppClientId.UniqueProcess = (HANDLE)(ULONG_PTR)t->pid;
     st->AppClientId.UniqueThread = (HANDLE)(ULONG_PTR)tid;
     st->StateInfo.ExitProcess.ExitStatus = (NTSTATUS)code;
@@ -1886,8 +1903,8 @@ static NTSTATUS nt_debug_continue_impl(HANDLE dbg_handle, const DBG_CID_ *cid, N
     }
     if (st != DBG_REPLY_LATER_ || t->synth) {
         if (t->pcode == 4) {
-            for (size_t i = 0; i < t->threads.size(); i++) if (t->threads[i].first == tid) {
-                close_handle(t->threads[i].second);
+            for (size_t i = 0; i < t->threads.size(); i++) if (t->threads[i].tid == tid) {
+                close_handle_if(t->threads[i].h, t->threads[i].obj);
                 t->threads.erase(t->threads.begin() + (long)i);
                 break;
             }

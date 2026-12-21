@@ -17,6 +17,7 @@
  *  - WindowFromPhysicalPoint
  */
 #include "user32_internal.h"
+#include <deque>
 #include <stddef.h>
 #include <string.h>
 
@@ -299,7 +300,7 @@ std::vector<PointerDevice> pointer_devices;
 PointerDevice touch_inj_dev = {};
 bool touch_inj_ready = false;
 
-std::vector<PointerFrame> frame_ring;     /* chronological order, capped at MAX_POINTER_FRAMES */
+std::deque<PointerFrame> frame_ring;     /* chronological order, capped at MAX_POINTER_FRAMES */
 std::vector<TouchHandleEntry> touch_handles;   /* capped at MAX_TOUCH_HANDLES */
 std::vector<DevNotifyEntry> dev_notify_windows;
 std::vector<WndGesture> gesture_cfgs;
@@ -688,7 +689,7 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     }
 
     if (frame_ring.size() >= MAX_POINTER_FRAMES)
-        frame_ring.erase(frame_ring.begin());
+        frame_ring.pop_front();
     frame_ring.push_back(std::move(frame));
 
     /* For touch frames, group contacts by target HWND registered with RegisterTouchWindow and allocate HTOUCHINPUTs. */
@@ -1093,10 +1094,18 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags, D
     fc.transform = { { {1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1} } };
     frame.contacts.push_back(fc);
     DWORD owner_tid = frame.owner_tid;
-    frame_ring.erase(std::remove_if(frame_ring.begin(), frame_ring.end(),
-        [owner_tid](const PointerFrame &f) { return f.pointerType == PT_MOUSE_ && f.owner_tid == owner_tid; }), frame_ring.end());
-    if (frame_ring.size() >= MAX_POINTER_FRAMES) frame_ring.erase(frame_ring.begin());
-    frame_ring.push_back(std::move(frame));
+    if (!frame_ring.empty() && frame_ring.back().pointerType == PT_MOUSE_ && frame_ring.back().owner_tid == owner_tid) {
+        frame_ring.back() = std::move(frame);
+    } else {
+        for (size_t i = frame_ring.size(); i-- > 0; ) {
+            if (frame_ring[i].pointerType == PT_MOUSE_ && frame_ring[i].owner_tid == owner_tid) {
+                frame_ring.erase(frame_ring.begin() + (ptrdiff_t)i);
+                break;
+            }
+        }
+        if (frame_ring.size() >= MAX_POINTER_FRAMES) frame_ring.pop_front();
+        frame_ring.push_back(std::move(frame));
+    }
     pthread_mutex_unlock(&pointer_lock);
     if (tw && !tw->destroyed) {
         WPARAM wp = (WPARAM)(1u | ((pflags & 0xFFFFu) << 16));

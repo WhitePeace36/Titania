@@ -142,7 +142,8 @@ struct {
  * (odd while written) so a poll takes no lock: games poll all four slots every frame, and the
  * input thread holds xi.lock while it applies a batch of events (a lock per poll was ~40-50 ns
  * and could wait behind that batch) */
-struct Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
+struct alignas(64) Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
+static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded");
 Snap snap[4];
 uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke (published under xi.lock) */
 void publish_key_masks()   /* xi.lock held */

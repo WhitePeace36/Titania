@@ -6,6 +6,7 @@
 #include "winrt.h"
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
+#include <atomic>
 #include <string>
 #include <vector>
 #include <new>
@@ -83,6 +84,7 @@ typedef HRESULT (WINAPI *get_factory_t)(HSTRING, tt::IActivationFactory **);
 struct reg_factory { std::u16string name; get_factory_t get; void *cookie; long apt; };
 static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<reg_factory> *registered;
+static std::atomic<size_t> reg_count{0};
 static std::u16string hstring_u16(HSTRING h)
 {
     uint32_t len = 0;
@@ -99,7 +101,7 @@ static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **ou
     if (!cls || !iid) return E_INVALIDARG;
     if (!tt_com_ro_ensure_mta()) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
     get_factory_t own = nullptr;
-    {
+    if (reg_count.load(std::memory_order_acquire) != 0) {
         std::u16string n = hstring_u16(cls);
         tt::ScopedLock l(reg_lock);
         if (registered) for (auto &r : *registered) if (r.name == n) { own = r.get; break; }
@@ -191,19 +193,22 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
         }
         c = new_cookie();
         for (uint32_t i = 0; i < n; i++) registered->push_back({ std::move(names[i]), fn_copy[i], c, apt });
+        reg_count.store(registered->size(), std::memory_order_release);
     }
     *cookie = c;
     return S_OK;
 }
 static WINAPI void tt_RoRevokeActivationFactories(void *cookie)
 {
-    if (!cookie) return;
+    if (!cookie || reg_count.load(std::memory_order_acquire) == 0) return;
     bool found = false;
     {
         tt::ScopedLock l(reg_lock);
-        if (registered)
+        if (registered) {
             for (size_t i = 0; i < registered->size(); )
                 { if ((*registered)[i].cookie == cookie) { registered->erase(registered->begin() + (long)i); found = true; } else i++; }
+            reg_count.store(registered->size(), std::memory_order_release);
+        }
     }
     (void)found;
 }

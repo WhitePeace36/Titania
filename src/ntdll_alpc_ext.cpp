@@ -90,11 +90,11 @@ static WINAPI NTSTATUS tt_NtCreateWaitablePort(HANDLE *out, const OA_ *oa, ULONG
 static WINAPI NTSTATUS tt_NtQueryInformationPort(HANDLE port_h, ULONG info_class, void *info,
                                                  ULONG len, ULONG *ret_len)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, 0, ch)) return st;
     NTSTATUS st = 0;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     if (len && !probe_wr(info, len, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, 0, ch))) return st;
     if (info_class == 0 /* PortBasicInformation */) {
         if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
         return ST_OK;
@@ -104,6 +104,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationPort(HANDLE port_h, ULONG info_class
 
 static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
 {
+    NTSTATUS pst = 0;
+    if (!probe_rd(req_msg, sizeof *req_msg, &pst)) return pst;
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_checked(port_h, false, true, PORT_CONNECT, ch)) return st;
     PortMsg m;
@@ -135,10 +137,10 @@ static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
 
 static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     NTSTATUS pst = 0;
     if (!probe_wr(reply_msg, sizeof *reply_msg, &pst)) return pst;
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     PortMsg m;
     if (NTSTATUS st = copy_port_msg_in(reply_msg, ch->max_msg_len, m)) return st;
 
@@ -188,6 +190,11 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
         if (sst || ch->aborted_replies.count(mid) || ch->disconnected) {
             ch->stop_waiting(mid);
             pthread_mutex_unlock(&ch->mu);
+            if (!sst) {
+                pthread_mutex_lock(&target->mu);
+                target->pending_replies.erase(mid);
+                pthread_mutex_unlock(&target->mu);
+            }
             return sst ? sst : ST_PORT_DISCONNECTED;
         }
         pthread_cond_wait(&ch->cv, &ch->mu);
@@ -231,27 +238,62 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPortEx(HANDLE *out, const OA_ *conn_port_
 
 static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_CONTEXT_ATTR_ *msg_ctx)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
-    if (flags & ~0x00010000u /* ALPC_CANCELFLG_TRY_CANCEL */) return ST_INVALID_PARAMETER;
     NTSTATUS st = 0;
     if (!probe_rd(msg_ctx, sizeof *msg_ctx, &st) || !probe_wr(msg_ctx, sizeof *msg_ctx, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (flags & ~0x00010000u /* ALPC_CANCELFLG_TRY_CANCEL */) return ST_INVALID_PARAMETER;
     ALPC_CONTEXT_ATTR_ ctx{};
     memcpy(&ctx, msg_ctx, sizeof ctx);
 
-    bool cancelled = false;
-    pthread_mutex_lock(&ch->mu);
-    if (ctx.MessageId) {
-        for (auto it = ch->inbox.begin(); it != ch->inbox.end(); ++it) {
-            if (it->hdr.MessageId == ctx.MessageId) {
-                ch->inbox.erase(it);
-                cancelled = true;
+    auto cancel_on = [](const std::shared_ptr<PortChannel> &target, ULONG mid,
+                        std::shared_ptr<PortChannel> &sender_out) -> bool {
+        bool hit = false;
+        pthread_mutex_lock(&target->mu);
+        for (auto it = target->inbox.begin(); it != target->inbox.end(); ++it) {
+            if (it->hdr.MessageId == mid) {
+                if (!sender_out) sender_out = it->reply_chan.lock();
+                target->inbox.erase(it);
+                hit = true;
                 break;
             }
         }
-        if (ch->pending_replies.erase(ctx.MessageId) > 0) cancelled = true;
+        auto rit = target->pending_replies.find(mid);
+        if (rit != target->pending_replies.end()) {
+            if (!sender_out) sender_out = rit->second.lock();
+            target->pending_replies.erase(rit);
+            hit = true;
+        }
+        pthread_mutex_unlock(&target->mu);
+        return hit;
+    };
+
+    bool cancelled = false;
+    std::shared_ptr<PortChannel> sender;
+    if (ctx.MessageId) {
+        cancelled = cancel_on(ch, ctx.MessageId, sender);
+        if (!cancelled) {
+            std::shared_ptr<PortChannel> peer, srv, target;
+            pthread_mutex_lock(&ch->mu);
+            peer = ch->peer.lock();
+            pthread_mutex_unlock(&ch->mu);
+            if (peer) {
+                pthread_mutex_lock(&peer->mu);
+                srv = peer->server.lock();
+                pthread_mutex_unlock(&peer->mu);
+                target = srv ? srv : peer;
+                cancelled = cancel_on(target, ctx.MessageId, sender);
+            }
+        }
+        if (cancelled && sender) {
+            pthread_mutex_lock(&sender->mu);
+            if (sender->waiting_replies.count(ctx.MessageId)) {
+                sender->aborted_replies.insert(ctx.MessageId);
+                pthread_cond_broadcast(&sender->cv);
+            }
+            pthread_mutex_unlock(&sender->mu);
+        }
     }
-    pthread_mutex_unlock(&ch->mu);
     return cancelled ? ST_OK : ST_NOT_FOUND;
 }
 
@@ -259,11 +301,11 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
                                                   SIZE_T section_size, HANDLE *alpc_sec_out,
                                                   SIZE_T *actual_size_out)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_wr(alpc_sec_out, sizeof *alpc_sec_out, &st)) return st;
     if (!probe_wr(actual_size_out, sizeof *actual_size_out, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags & ~0x00040000u /* ALPC_SECTION_SECURE */) return ST_INVALID_PARAMETER;
 
     int sec_fd = -1;
@@ -336,11 +378,11 @@ static WINAPI NTSTATUS tt_NtAlpcDeletePortSection(HANDLE port_h, ULONG flags, HA
 
 static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, ALPC_DATA_VIEW_ATTR_ *view_attr)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
-    if (flags != 0) return ST_INVALID_PARAMETER;
     NTSTATUS st = 0;
     if (!probe_rd(view_attr, sizeof *view_attr, &st) || !probe_wr(view_attr, sizeof *view_attr, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
     ALPC_DATA_VIEW_ATTR_ attr{};
     memcpy(&attr, view_attr, sizeof attr);
     if (attr.ViewBase != nullptr) return ST_INVALID_PARAMETER;
@@ -397,10 +439,10 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteSectionView(HANDLE port_h, ULONG flags, vo
 static WINAPI NTSTATUS tt_NtAlpcCreateResourceReserve(HANDLE port_h, ULONG flags,
                                                       SIZE_T msg_size, HANDLE *res_id_out)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_wr(res_id_out, sizeof *res_id_out, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0 || msg_size == 0 || msg_size > 0x1000000u) return ST_INVALID_PARAMETER;
 
     HANDLE rh = nullptr;
@@ -431,11 +473,11 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteResourceReserve(HANDLE port_h, ULONG flags
 static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags,
                                                       ALPC_SECURITY_ATTR_ *sec_attr)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
-    if (flags != 0) return ST_INVALID_PARAMETER;
     NTSTATUS st = 0;
     if (!probe_rd(sec_attr, sizeof *sec_attr, &st) || !probe_wr(sec_attr, sizeof *sec_attr, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
     ALPC_SECURITY_ATTR_ attr{};
     memcpy(&attr, sec_attr, sizeof attr);
     if (attr.Flags & ~0x30000u /* ALPC_CREATE_SEC_CONTEXT flags */) return ST_INVALID_PARAMETER;
@@ -489,10 +531,10 @@ static WINAPI NTSTATUS tt_NtAlpcDeleteSecurityContext(HANDLE port_h, ULONG flags
 
 static WINAPI NTSTATUS tt_NtAlpcImpersonateClientContainerOfPort(HANDLE port_h, PORT_MESSAGE_ *msg, ULONG flags)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
     /* Not running inside a Windows Server Silo / container */
     return ST_NOT_SUPPORTED;
@@ -503,10 +545,10 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderProcess(HANDLE *out, HANDLE port_h, PO
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
+    if (!probe_rd(msg, sizeof *msg, &st)) return st;
     std::shared_ptr<PortChannel> ch;
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
-    if (!probe_rd(msg, sizeof *msg, &st)) return st;
     PORT_MESSAGE_ mhdr{};
     memcpy(&mhdr, msg, sizeof mhdr);
     OA_ oa_copy{};
@@ -529,10 +571,10 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderThread(HANDLE *out, HANDLE port_h, POR
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
+    if (!probe_rd(msg, sizeof *msg, &st)) return st;
     std::shared_ptr<PortChannel> ch;
     if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (flags != 0) return ST_INVALID_PARAMETER;
-    if (!probe_rd(msg, sizeof *msg, &st)) return st;
     PORT_MESSAGE_ mhdr{};
     memcpy(&mhdr, msg, sizeof mhdr);
     OA_ oa_copy{};
@@ -620,10 +662,10 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
 
 static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, void *info, ULONG len)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     NTSTATUS st = 0;
     if (len && !probe_rd(info, len, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
 
     switch (info_class) {
     case ALPC_PORT_ASSOCIATE_COMPLETION_PORT: {
@@ -685,12 +727,12 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformationMessage(HANDLE port_h, PORT_MESS
                                                         ULONG msg_info_class, void *msg_info,
                                                         ULONG len, ULONG *ret_len)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_checked(port_h, true, true, 0, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     if (len && !probe_wr(msg_info, len, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, 0, ch))) return st;
 
     switch (msg_info_class) {
     case ALPC_MSG_SID_INFO: {

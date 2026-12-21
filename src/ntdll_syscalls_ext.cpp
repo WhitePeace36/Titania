@@ -248,11 +248,15 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
             rel_ns = (int64_t)(diff * 100ull);
         }
     }
+    constexpr int64_t MAX_TIME_T = (sizeof(time_t) < 8) ? (int64_t)INT32_MAX : (int64_t)INT64_MAX;
     int64_t sec = rel_ns / 1000000000ll;
     int64_t nsec = rel_ns % 1000000000ll;
-    ts.tv_sec += sec;
-    ts.tv_nsec += nsec;
-    if (ts.tv_nsec >= 1000000000ll) { ts.tv_sec++; ts.tv_nsec -= 1000000000ll; }
+    int64_t total_nsec = (int64_t)ts.tv_nsec + nsec;
+    int64_t carry = total_nsec >= 1000000000ll ? 1 : 0;
+    if (carry) total_nsec -= 1000000000ll;
+    if (sec > MAX_TIME_T - (int64_t)ts.tv_sec - carry) return false;   /* exceeds time_t -> effectively infinite */
+    ts.tv_sec = (time_t)((int64_t)ts.tv_sec + sec + carry);
+    ts.tv_nsec = (long)total_nsec;
     return true;
 }
 
@@ -1501,14 +1505,14 @@ static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFileEx(HANDLE h, HANDLE event, 
 {
     /* DirectoryNotifyInformation (1), DirectoryNotifyExtendedInformation (2), DirectoryNotifyFullInformation (3) */
     if (notify_class < 1 || notify_class > 3) {
-        /* Validate handle and pointers first when invalid handle/pointer takes precedence, or reject invalid class */
+        /* Probe user buffers before handle lookup (Win11 precedence), then validate handle and reject invalid class */
+        NTSTATUS st = 0;
+        if (!tt_probe_write_iosb(iosb, &st)) return st;
+        if (len && !probe_wr(buf, len, &st)) return st;
         if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref r = tt::handle(h, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_FILE || r->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-        NTSTATUS st = 0;
-        if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-        if (len && !probe_wr(buf, len, &st)) return st;
         return ST_INVALID_INFO_CLASS;
     }
     return tt_dirwatch_notify_nt(h, event, apc, apc_ctx, iosb, buf, len, filter, subtree);
@@ -1516,15 +1520,16 @@ static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFileEx(HANDLE h, HANDLE event, 
 
 static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, ULONG len)
 {
+    NTSTATUS st = 0;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
+    if (len && !probe_rd(buf, len, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(h, 0);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x10 /* FILE_WRITE_EA */)) return ST_ACCESS_DENIED;
-    NTSTATUS st = 0;
-    if (!tt_probe_write_iosb(iosb, &st)) return st;
-    if (!len || !probe_rd(buf, len, &st)) return len ? st : ST_INVALID_PARAMETER;
+    if (!len) return ST_INVALID_PARAMETER;
 
     /* Parse FILE_FULL_EA_INFORMATION entries: NextEntryOffset(4), Flags(1), EaNameLength(1), EaValueLength(2), Name+NUL+Val */
     const BYTE *p = (const BYTE *)buf;
@@ -1564,12 +1569,6 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
                                         const void *ea_list, ULONG ea_list_len, const ULONG *ea_index, BOOLEAN restart)
 {
     (void)restart;
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
-    if (!f) return ST_INVALID_HANDLE;
-    if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
-    if (rights && !(rights & 0x08 /* FILE_READ_EA */)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
     if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (len && !probe_wr(buf, len, &st)) return st;
@@ -1580,6 +1579,12 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
         memcpy(&start_idx, ea_index, sizeof start_idx);
         if (start_idx > 0) start_idx--; /* 1-based in NT */
     }
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref f = tt::handle(h, 0);
+    if (!f) return ST_INVALID_HANDLE;
+    if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x08 /* FILE_READ_EA */)) return ST_ACCESS_DENIED;
 
     std::vector<EaEntry> all;
     if (!ea_load(f->u.file.fd, all) || all.empty()) {
@@ -1838,6 +1843,9 @@ static WINAPI NTSTATUS tt_NtWriteFileGather(HANDLE h, HANDLE ev, void *apc, void
 
 static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, const void *info, ULONG len, ULONG cls)
 {
+    NTSTATUS st = 0;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
+    if (len && !probe_rd(info, len, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(h, 0);
     if (!f) return ST_INVALID_HANDLE;
@@ -1847,9 +1855,6 @@ static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, cons
         if (!fa) fa = f->u.file.access;
         if (fa && !(fa & 0x0102u /* FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES */)) return ST_ACCESS_DENIED;
     }
-    NTSTATUS st = 0;
-    if (!tt_probe_write_iosb(iosb, &st)) return st;
-    if (len && !probe_rd(info, len, &st)) return st;
     if (cls == 2 /* FileFsLabelInformation */) {
         if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         IOSB_ io = { { ST_OK }, 0 };
@@ -3014,6 +3019,17 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
         extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
         uint64_t peb = tt_spawn_peb(h, b32.Pid);
         o.PebBaseAddress = peb ? peb : tt_process_peb(b32.Pid);
+    } else if (b32.Pid == (DWORD)getpid()) {
+        extern uint8_t *tt_peb64_shadow;
+        if (tt_peb64_shadow) {
+            uint64_t peb64 = 0;
+            if (tt_thread_has_teb()) {
+                uint8_t *teb64 = tt_teb() - 0x2000;   /* WOW_TEB64_SIZE */
+                if (tt_mem_readable(teb64 + 0x60 /* TEB64.Peb */, sizeof(peb64)))
+                    memcpy(&peb64, teb64 + 0x60, sizeof(peb64));
+            }
+            o.PebBaseAddress = peb64 ? peb64 : (uint64_t)(uintptr_t)tt_peb64_shadow;
+        }
     }
     memcpy(buf, &o, sizeof o);
     return ST_OK;

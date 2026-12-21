@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <atomic>
 #include <deque>
 #include <string>
 #include <unordered_map>
@@ -697,9 +698,11 @@ struct vdl_hash {
 };
 pthread_mutex_t vdl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<vdl_key, int64_t, vdl_hash> *vdl_map;
+std::atomic<size_t> vdl_count{0};
 }
 void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size)
 {
+    if (new_size <= prev_size && vdl_count.load(std::memory_order_acquire) == 0) return;
     tt::ScopedLock l(vdl_lock);
     if (!vdl_map && new_size <= prev_size) return;
     if (!vdl_map) vdl_map = new (std::nothrow) std::unordered_map<vdl_key, int64_t, vdl_hash>();
@@ -717,6 +720,7 @@ void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size
         if (new_size <= 0) vdl_map->erase(it);
         else if (new_size < it->second) it->second = new_size;
     }
+    vdl_count.store(vdl_map->size(), std::memory_order_release);
 }
 static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
 {
@@ -729,6 +733,10 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
     struct stat st;
     if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (len <= 0 || len > (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (vdl_count.load(std::memory_order_acquire) == 0) {
+        if (len < (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        return TRUE;
+    }
     tt::ScopedLock l(vdl_lock);
     vdl_key k{ st.st_dev, st.st_ino };
     if (!vdl_map) {
@@ -746,6 +754,7 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
         if (vdl_map->size() >= 4096) vdl_map->clear();
         vdl_map->emplace(k, len);
     }
+    vdl_count.store(vdl_map->size(), std::memory_order_release);
     return TRUE;
 }
 /* ------------------------------------------------------------------ files by id, hard-link names */

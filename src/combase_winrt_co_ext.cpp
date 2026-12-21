@@ -899,7 +899,7 @@ struct CapturedErrorBlock {
     HRESULT hr;
     uint32_t frame_count;
     uint32_t reserved;
-    uint64_t frames_addr;  /* guest address of frames[] */
+    alignas(8) uint64_t frames_addr;  /* guest address of frames[] */
     uintptr_t frames[32];
 };
 
@@ -909,8 +909,9 @@ struct CapturedErrorHeader {
     HRESULT hr;
     uint32_t frame_count;
     uint32_t reserved;
-    uint64_t frames_addr;
+    alignas(8) uint64_t frames_addr;
 };
+static_assert(sizeof(CapturedErrorHeader) == 32 && offsetof(CapturedErrorHeader, frames_addr) == 24, "CapturedErrorHeader cross-arch layout");
 static_assert(offsetof(CapturedErrorBlock, frames) == sizeof(CapturedErrorHeader), "CapturedErrorHeader layout");
 
 struct CancelEntry {

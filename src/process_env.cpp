@@ -682,11 +682,13 @@ char *tt_cwd_get(void)
 static pthread_mutex_t cwd_publish_lock = PTHREAD_MUTEX_INITIALIZER;   /* the whole publish: concurrent changes publish the state of the last one (tt_cwd_get takes cwd_lock itself) */
 static WCHAR *cwd_peb_buf;
 static size_t cwd_peb_chars;
+static tt_object *cwd_peb_obj;   /* guards stale CurrentDirectoryHandle against handle-slot ABA */
 static void cwd_publish_impl(bool force_reopen)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : NULL;
     if (!pp) return;
     HANDLE stale = NULL;
+    tt_object *stale_obj = NULL;
     WCHAR *w = NULL;
     for (int tries = 0; tries < 8; tries++) {
         pthread_mutex_lock(&cwd_publish_lock);
@@ -725,6 +727,7 @@ static void cwd_publish_impl(bool force_reopen)
             HANDLE h = create ? create(w, 0x00100020, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
             tt_set_last_error(keep);
             if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
+            tt::Ref hobj = h ? tt::handle(h, TT_OBJ_FILE) : tt::Ref();
             if (h) tt_handle_set_access(h, 0x00100020u | 0x00800000u /* TT_ACCESS_TRACKED */);
             memcpy(buf, w, n * sizeof(WCHAR));
             if (slash) buf[n++] = '\\';
@@ -733,12 +736,19 @@ static void cwd_publish_impl(bool force_reopen)
             pp->CurrentDirectoryPath.MaximumLength = (USHORT)(cwd_peb_chars * sizeof(WCHAR) > 0xFFFE ? 0xFFFE : cwd_peb_chars * sizeof(WCHAR));
             pp->CurrentDirectoryPath.Length = (USHORT)(n * sizeof(WCHAR));
             stale = pp->CurrentDirectoryHandle;
+            stale_obj = cwd_peb_obj;
             pp->CurrentDirectoryHandle = h;
+            cwd_peb_obj = hobj ? hobj.get() : NULL;
+            if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
         }
         pthread_mutex_unlock(&cwd_publish_lock);
         break;
     }
-    if (stale) tt_handle_close(stale);
+    if (stale) {
+        if (stale_obj) tt_handle_close_if(stale, stale_obj);
+        else tt_handle_close(stale);
+    }
+    if (stale_obj) tt_object_release(stale_obj);
     free(w);
 }
 void tt_cwd_publish(void) { cwd_publish_impl(false); }
@@ -1926,13 +1936,30 @@ void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
     return env_set_wrlocked(name, nl, value);
 }
 
-/* returns malloc'd copy or NULL */
+static bool peb_env_get_w_locked(const WCHAR *name, WCHAR **val_out);
+
+/* returns malloc'd copy or NULL; reads live PEB->ProcessParameters->Environment first */
 char *tt_env_get(const char *name)
 {
     if (!name) return NULL;
-    tt::ScopedRdLock rl(env_rwlock);
-    int i = env_find(name, strlen(name));
-    return i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;
+    WCHAR *nw = tt_u2w(name, -1);
+    WCHAR *vw = NULL;
+    bool from_peb = false;
+    {
+        tt::ScopedRdLock rl(env_rwlock);
+        if (nw) from_peb = peb_env_get_w_locked(nw, &vw);
+        if (!from_peb) {
+            int i = env_find(name, strlen(name));
+            char *r = i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;
+            free(nw);
+            return r;
+        }
+    }
+    free(nw);
+    if (!vw) return NULL;
+    char *u = tt_w2u(vw, -1);
+    free(vw);
+    return u;
 }
 
 /* one argument onto the command line so that the C runtime and CommandLineToArgvW give it back: quoted when empty
@@ -2531,11 +2558,23 @@ static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
             var = src; src += len; src_len -= len; copy = len;
         } else {
             for (len = 1; len < src_len && src[len] != '%'; len++) {}
-            char *name = len < src_len ? tt_w2u(src + 1, (int)(len - 1)) : NULL;
-            char *v = name && *name ? tt_env_get(name) : NULL;
-            free(name);
-            if (v) {
-                val = tt_u2w(v, -1); free(v);
+            if (len > 1 && len < src_len) {
+                std::vector<WCHAR> wname(len);
+                memcpy(wname.data(), src + 1, (len - 1) * sizeof(WCHAR));
+                wname[len - 1] = 0;
+                bool from_peb = false;
+                {
+                    tt::ScopedRdLock rl(env_rwlock);
+                    from_peb = peb_env_get_w_locked(wname.data(), &val);
+                }
+                if (!from_peb) {
+                    char *name = tt_w2u(src + 1, (int)(len - 1));
+                    char *v = name && *name ? tt_env_get(name) : NULL;
+                    free(name);
+                    if (v) { val = tt_u2w(v, -1); free(v); }
+                }
+            }
+            if (val) {
                 var = val; src += len + 1; src_len -= len + 1;
                 len = copy = tt_wcslen(val);
                 if (count <= copy) copy = 0;

@@ -67,7 +67,7 @@ static WINAPI BOOL tt_SetDoubleClickTime(UINT ms)
 }
 
 /* SetLastErrorEx: the type (SLE_ERROR, SLE_MINORERROR, SLE_WARNING) is ignored, as on Windows */
-static WINAPI void tt_SetLastErrorEx(DWORD err, DWORD type) { (void)type; set_error(err); }
+static WINAPI __attribute__((no_stack_protector)) void tt_SetLastErrorEx(DWORD err, DWORD type) { (void)type; tt_set_last_error(err); }
 
 static WINAPI HANDLE tt_OpenDesktopA(LPCSTR name, DWORD flags, BOOL inherit, DWORD access)
 {

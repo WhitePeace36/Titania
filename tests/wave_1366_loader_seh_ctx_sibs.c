@@ -130,9 +130,9 @@ static void test_loader_w3a(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     CHECK(nt && k32, "nt=%p k32=%p", nt, k32);
 
-    /* W3-A #2: LdrProcessRelocationBlockEx 5th param LONGLONG (@24 on i386) */
+    /* W3-A #2: LdrProcessRelocationBlockEx 5th param LONG_PTR (@20 on i386, matching Win11) */
     {
-        typedef void *(WINAPI *fn_t)(ULONG, void *, ULONG, USHORT *, LONGLONG);
+        typedef void *(WINAPI *fn_t)(ULONG, void *, ULONG, USHORT *, LONG_PTR);
         fn_t pRelocEx = (fn_t)(void *)GetProcAddress(nt, "LdrProcessRelocationBlockEx");
         CHECK(pRelocEx != NULL, "LdrProcessRelocationBlockEx missing");
         if (pRelocEx) {
@@ -149,7 +149,7 @@ static void test_loader_w3a(void)
                   "LdrProcessRelocationBlockEx x64 end=%p val64=%#llx", end, (unsigned long long)val64);
 #else
             USHORT rels[2] = { (USHORT)((3u << 12) | 16u), 0 };
-            void *end = pRelocEx(0x014C, page, 1, rels, 0x0000000100002000LL);
+            void *end = pRelocEx(0x014C, page, 1, rels, (LONG_PTR)0x2000);
             memcpy(&val32, page + 16, 4);
             CHECK(end == (void *)(rels + 1) && val32 == 0x10002000u,
                   "LdrProcessRelocationBlockEx i386 end=%p val32=%#lx", end, (unsigned long)val32);
