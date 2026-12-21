@@ -900,29 +900,44 @@ static bool u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, std::vector<uin
     return wctomb(cp, 0, src, (int)len, (char *)out.data(), need, nullptr, nullptr) > 0;
 }
 
+static bool probe_utf16_bytes_len(const char *src, size_t *out_bytes)
+{
+    static constexpr size_t MAX_BYTES = 64u * 1024u * 1024u;
+    size_t off = 0;
+    while (off < MAX_BYTES) {
+        if (!tt_mem_readable(src + off, 2)) return false;
+        uint16_t w = 0;
+        memcpy(&w, src + off, 2);
+        if (w == 0) { *out_bytes = off; return true; }
+        off += 2;
+    }
+    return false;
+}
+
 static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src, int *psrc_len,
                                      WCHAR *dst, int *pdst_len)
 {
     (void)pdwMode;
+    if (psrc_len && !tt_mem_writable(psrc_len, sizeof *psrc_len)) return E_POINTER;
+    if (pdst_len && !tt_mem_writable(pdst_len, sizeof *pdst_len)) return E_POINTER;
     if (!src) {
-        if (psrc_len && tt_mem_writable(psrc_len, sizeof *psrc_len)) *psrc_len = 0;
-        if (pdst_len && tt_mem_writable(pdst_len, sizeof *pdst_len)) *pdst_len = 0;
+        if (psrc_len) *psrc_len = 0;
+        if (pdst_len) *pdst_len = 0;
         return E_FAIL;
     }
     if (!pdst_len) return S_OK;
-    if (!tt_mem_writable(pdst_len, sizeof *pdst_len)) return E_POINTER;
-    if (psrc_len && !tt_mem_writable(psrc_len, sizeof *psrc_len)) return E_POINTER;
 
     int slen = psrc_len ? *psrc_len : -1;
     if (slen < 0) {
+        size_t n = 0;
         if (enc == CP_UNICODE_ || enc == 1201) {
-            size_t nw = 0;
-            const WCHAR *ws = (const WCHAR *)src;
-            while (ws[nw]) nw++;
-            slen = (int)(nw * 2);
+            if (!probe_utf16_bytes_len(src, &n)) return E_POINTER;
         } else {
-            slen = (int)strlen(src);
+            if (!tt_safe_cstrnlen(src, 64u * 1024u * 1024u, &n)) return E_POINTER;
         }
+        slen = (int)n;
+    } else if (slen > 0) {
+        if (!tt_mem_readable(src, (size_t)slen)) return E_POINTER;
     }
     if (slen == 0) {
         if (psrc_len) *psrc_len = 0;
@@ -940,14 +955,19 @@ static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src,
         *pdst_len = (int)tmp.size();
         return S_OK;
     }
+    if (dcap < 0) return E_INVALIDARG;
+    size_t write_n = (int)tmp.size() > dcap ? (size_t)dcap : tmp.size();
+    size_t write_bytes = 0;
+    if (!tt::checked_mul(write_n, sizeof(WCHAR), &write_bytes) || !tt_mem_writable(dst, write_bytes))
+        return E_POINTER;
     if ((int)tmp.size() > dcap) {
         /* Win11: fill partial output up to dcap, zero out counts, return E_FAIL. */
-        if (dcap > 0) memcpy(dst, tmp.data(), (size_t)dcap * sizeof(WCHAR));
+        if (write_bytes) memcpy(dst, tmp.data(), write_bytes);
         if (psrc_len) *psrc_len = 0;
         *pdst_len = 0;
         return E_FAIL;
     }
-    memcpy(dst, tmp.data(), tmp.size() * sizeof(WCHAR));
+    if (write_bytes) memcpy(dst, tmp.data(), write_bytes);
     if (psrc_len) *psrc_len = slen;
     *pdst_len = (int)tmp.size();
     return S_OK;
@@ -957,17 +977,25 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
                                      char *dst, int *pdst_len)
 {
     (void)pdwMode;
+    if (psrc_len && !tt_mem_writable(psrc_len, sizeof *psrc_len)) return E_POINTER;
+    if (pdst_len && !tt_mem_writable(pdst_len, sizeof *pdst_len)) return E_POINTER;
     if (!src) {
-        if (psrc_len && tt_mem_writable(psrc_len, sizeof *psrc_len)) *psrc_len = 0;
-        if (pdst_len && tt_mem_writable(pdst_len, sizeof *pdst_len)) *pdst_len = 0;
+        if (psrc_len) *psrc_len = 0;
+        if (pdst_len) *pdst_len = 0;
         return E_FAIL;
     }
     if (!pdst_len) return S_OK;
-    if (!tt_mem_writable(pdst_len, sizeof *pdst_len)) return E_POINTER;
-    if (psrc_len && !tt_mem_writable(psrc_len, sizeof *psrc_len)) return E_POINTER;
 
     int slen = psrc_len ? *psrc_len : -1;
-    if (slen < 0) slen = (int)tt_wcslen(src);
+    if (slen < 0) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(src, 32u * 1024u * 1024u, &n)) return E_POINTER;
+        slen = (int)n;
+    } else if (slen > 0) {
+        size_t sbytes = 0;
+        if (!tt::checked_mul((size_t)slen, sizeof(WCHAR), &sbytes) || !tt_mem_readable(src, sbytes))
+            return E_POINTER;
+    }
     if (slen == 0) {
         if (psrc_len) *psrc_len = 0;
         *pdst_len = 0;
@@ -984,13 +1012,16 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
         *pdst_len = (int)tmp.size();
         return S_OK;
     }
+    if (dcap < 0) return E_INVALIDARG;
+    size_t write_n = (int)tmp.size() > dcap ? (size_t)dcap : tmp.size();
+    if (write_n && !tt_mem_writable(dst, write_n)) return E_POINTER;
     if ((int)tmp.size() > dcap) {
-        if (dcap > 0) memcpy(dst, tmp.data(), (size_t)dcap);
+        if (write_n) memcpy(dst, tmp.data(), write_n);
         if (psrc_len) *psrc_len = 0;
         *pdst_len = 0;
         return E_FAIL;
     }
-    memcpy(dst, tmp.data(), tmp.size());
+    if (write_n) memcpy(dst, tmp.data(), write_n);
     if (psrc_len) *psrc_len = slen;
     *pdst_len = (int)tmp.size();
     return S_OK;
@@ -999,20 +1030,27 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
 static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
                                    const char *src, int *psrc_len, char *dst, int *pdst_len)
 {
-    if (dst_enc == CP_UNICODE_)
-        return convert_mb_to_unicode(pdwMode, src_enc, src, psrc_len, (WCHAR *)dst, pdst_len);
-    if (src_enc == CP_UNICODE_)
-        return convert_unicode_to_mb(pdwMode, dst_enc, (const WCHAR *)src, psrc_len, dst, pdst_len);
+    (void)pdwMode;
+    if (psrc_len && !tt_mem_writable(psrc_len, sizeof *psrc_len)) return E_POINTER;
+    if (pdst_len && !tt_mem_writable(pdst_len, sizeof *pdst_len)) return E_POINTER;
     if (!src) {
-        if (psrc_len && tt_mem_writable(psrc_len, sizeof *psrc_len)) *psrc_len = 0;
-        if (pdst_len && tt_mem_writable(pdst_len, sizeof *pdst_len)) *pdst_len = 0;
+        if (psrc_len) *psrc_len = 0;
+        if (pdst_len) *pdst_len = 0;
         return E_FAIL;
     }
     if (!pdst_len) return S_OK;
-    if (!tt_mem_writable(pdst_len, sizeof *pdst_len)) return E_POINTER;
-    if (psrc_len && !tt_mem_writable(psrc_len, sizeof *psrc_len)) return E_POINTER;
     int slen = psrc_len ? *psrc_len : -1;
-    if (slen < 0) slen = (int)strlen(src);
+    if (slen < 0) {
+        size_t n = 0;
+        if (src_enc == CP_UNICODE_ || src_enc == 1201) {
+            if (!probe_utf16_bytes_len(src, &n)) return E_POINTER;
+        } else {
+            if (!tt_safe_cstrnlen(src, 64u * 1024u * 1024u, &n)) return E_POINTER;
+        }
+        slen = (int)n;
+    } else if (slen > 0) {
+        if (!tt_mem_readable(src, (size_t)slen)) return E_POINTER;
+    }
     if (slen == 0) { if (psrc_len) *psrc_len = 0; *pdst_len = 0; return S_OK; }
     if (!cp_is_supported(src_enc) || !cp_is_supported(dst_enc)) return S_FALSE;
 
@@ -1027,13 +1065,16 @@ static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
         *pdst_len = (int)out.size();
         return S_OK;
     }
+    if (dcap < 0) return E_INVALIDARG;
+    size_t write_n = (int)out.size() > dcap ? (size_t)dcap : out.size();
+    if (write_n && !tt_mem_writable(dst, write_n)) return E_POINTER;
     if ((int)out.size() > dcap) {
-        if (dcap > 0) memcpy(dst, out.data(), (size_t)dcap);
+        if (write_n) memcpy(dst, out.data(), write_n);
         if (psrc_len) *psrc_len = 0;
         *pdst_len = 0;
         return E_FAIL;
     }
-    memcpy(dst, out.data(), out.size());
+    if (write_n) memcpy(dst, out.data(), write_n);
     if (psrc_len) *psrc_len = slen;
     *pdst_len = (int)out.size();
     return S_OK;
@@ -1084,9 +1125,14 @@ static HRESULT impl_codepages_to_codepage(DWORD dwCodePages, UINT uDefaultCodePa
 static HRESULT impl_get_str_codepages(const WCHAR *pszSrc, LONG cchSrc, DWORD dwPriorityCodePages,
                                       DWORD *pdwCodePages, LONG *pcchCodePages)
 {
-    if (pdwCodePages && tt_mem_writable(pdwCodePages, sizeof *pdwCodePages)) *pdwCodePages = 0;
-    if (pcchCodePages && tt_mem_writable(pcchCodePages, sizeof *pcchCodePages)) *pcchCodePages = 0;
+    if (pdwCodePages && !tt_mem_writable(pdwCodePages, sizeof *pdwCodePages)) return E_POINTER;
+    if (pcchCodePages && !tt_mem_writable(pcchCodePages, sizeof *pcchCodePages)) return E_POINTER;
+    if (pdwCodePages) *pdwCodePages = 0;
+    if (pcchCodePages) *pcchCodePages = 0;
     if (!pszSrc || cchSrc <= 0) return E_INVALIDARG;
+    size_t sbytes = 0;
+    if (!tt::checked_mul((size_t)cchSrc, sizeof(WCHAR), &sbytes) || !tt_mem_readable(pszSrc, sbytes))
+        return E_INVALIDARG;
 
     DWORD mask = char_codepages_mask(pszSrc[0]);
     bool prio_hit = (mask & dwPriorityCodePages) != 0;
@@ -1116,6 +1162,7 @@ struct MappedFontEntry {
 
 static pthread_mutex_t g_font_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<MappedFontEntry> g_font_cache;
+static constexpr size_t MAX_ZERO_REF_FONTS = 64;
 
 static bool is_valid_hdc(HDC hdc)
 {
@@ -1125,7 +1172,8 @@ static bool is_valid_hdc(HDC hdc)
 
 static HRESULT impl_get_font_codepages(HDC hdc, HFONT hfont, DWORD *out)
 {
-    if (out && tt_mem_writable(out, sizeof *out)) *out = 0;
+    if (out && !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    if (out) *out = 0;
     if (!hdc || !hfont || !is_valid_hdc(hdc)) return E_FAIL;
     if (gdi<DWORD (WINAPI *)(HGDIOBJ)>("GetObjectType")(hfont) != 6 /* OBJ_FONT */) return E_FAIL;
     if (!out) return S_OK;
@@ -1135,9 +1183,8 @@ static HRESULT impl_get_font_codepages(HDC hdc, HFONT hfont, DWORD *out)
     HGDIOBJ old = sel(hdc, hfont);
     if (!old) return E_FAIL;
     FONTSIGNATURE_ fs = {};
-    int cs = gtci(hdc, &fs, 0);
+    gtci(hdc, &fs, 0);
     sel(hdc, old);
-    if (cs == -1 /* DEFAULT_CHARSET error? no, GDI returns DEFAULT_CHARSET=1 on fail */) return E_FAIL;
     *out = fs.fsCsb[0];
     return S_OK;
 }
@@ -1158,20 +1205,27 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
     if (!phDestFont) return S_OK;
     if (!tt_mem_writable(phDestFont, sizeof *phDestFont)) return E_POINTER;
 
-    tt::ScopedLock l(g_font_lock);
-    for (auto &entry : g_font_cache) {
-        if (entry.codepage_bit == chosen->bit &&
-            entry.src_lf.lfHeight == lf.lfHeight &&
-            entry.src_lf.lfWeight == lf.lfWeight &&
-            entry.src_lf.lfItalic == lf.lfItalic &&
-            entry.src_lf.lfUnderline == lf.lfUnderline &&
-            entry.src_lf.lfStrikeOut == lf.lfStrikeOut &&
-            entry.src_lf.lfEscapement == lf.lfEscapement &&
-            entry.src_lf.lfOrientation == lf.lfOrientation) {
-            entry.refs++;
-            *phDestFont = entry.hfont;
-            return S_OK;
+    HFONT hit = nullptr;
+    {
+        tt::ScopedLock l(g_font_lock);
+        for (auto &entry : g_font_cache) {
+            if (entry.codepage_bit == chosen->bit &&
+                entry.src_lf.lfHeight == lf.lfHeight &&
+                entry.src_lf.lfWeight == lf.lfWeight &&
+                entry.src_lf.lfItalic == lf.lfItalic &&
+                entry.src_lf.lfUnderline == lf.lfUnderline &&
+                entry.src_lf.lfStrikeOut == lf.lfStrikeOut &&
+                entry.src_lf.lfEscapement == lf.lfEscapement &&
+                entry.src_lf.lfOrientation == lf.lfOrientation) {
+                entry.refs++;
+                hit = entry.hfont;
+                break;
+            }
         }
+    }
+    if (hit) {
+        *phDestFont = hit;
+        return S_OK;
     }
 
     LOGFONTW_ mapped = lf;
@@ -1179,8 +1233,51 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
     mapped.lfFaceName[0] = 0; /* let GDI pick an installed font whose OS/2 signature covers chosen->charset */
     HFONT nf = gdi<HFONT (WINAPI *)(const LOGFONTW_ *)>("CreateFontIndirectW")(&mapped);
     if (!nf) return E_FAIL;
-    g_font_cache.push_back({ lf, chosen->bit, nf, 1 });
-    *phDestFont = nf;
+
+    std::vector<HFONT> evict;
+    {
+        tt::ScopedLock l(g_font_lock);
+        /* Re-check in case another thread raced and cached the same mapping. */
+        for (auto &entry : g_font_cache) {
+            if (entry.codepage_bit == chosen->bit &&
+                entry.src_lf.lfHeight == lf.lfHeight &&
+                entry.src_lf.lfWeight == lf.lfWeight &&
+                entry.src_lf.lfItalic == lf.lfItalic &&
+                entry.src_lf.lfUnderline == lf.lfUnderline &&
+                entry.src_lf.lfStrikeOut == lf.lfStrikeOut &&
+                entry.src_lf.lfEscapement == lf.lfEscapement &&
+                entry.src_lf.lfOrientation == lf.lfOrientation) {
+                entry.refs++;
+                hit = entry.hfont;
+                evict.push_back(nf);
+                break;
+            }
+        }
+        if (!hit) {
+            size_t zero_refs = 0;
+            for (const auto &entry : g_font_cache) if (entry.refs == 0) zero_refs++;
+            while (zero_refs >= MAX_ZERO_REF_FONTS) {
+                bool removed = false;
+                for (size_t i = 0; i < g_font_cache.size(); i++) {
+                    if (g_font_cache[i].refs == 0) {
+                        evict.push_back(g_font_cache[i].hfont);
+                        g_font_cache.erase(g_font_cache.begin() + (ptrdiff_t)i);
+                        zero_refs--;
+                        removed = true;
+                        break;
+                    }
+                }
+                if (!removed) break;
+            }
+            g_font_cache.push_back({ lf, chosen->bit, nf, 1 });
+            hit = nf;
+        }
+    }
+    if (!evict.empty()) {
+        auto del = gdi<BOOL (WINAPI *)(HGDIOBJ)>("DeleteObject");
+        for (HFONT f : evict) del(f);
+    }
+    *phDestFont = hit;
     return S_OK;
 }
 
@@ -1236,16 +1333,20 @@ public:
         if (!rgelt) return E_FAIL;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof *pceltFetched)) return E_POINTER;
         if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_FALSE; }
-        ULONG got = 0;
-        while (got < celt && pos_ < items_.size()) rgelt[got++] = items_[pos_++];
-        if (pceltFetched) *pceltFetched = got;
-        return got > 0 ? S_OK : S_FALSE;
+        size_t avail = items_.size() - pos_;
+        size_t take = (size_t)celt < avail ? (size_t)celt : avail;
+        size_t bytes = 0;
+        if (take && (!tt::checked_mul(take, sizeof *rgelt, &bytes) || !tt_mem_writable(rgelt, bytes)))
+            return E_POINTER;
+        for (size_t i = 0; i < take; i++) rgelt[i] = items_[pos_++];
+        if (pceltFetched) *pceltFetched = (ULONG)take;
+        return take > 0 ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        if (pos_ + celt > items_.size()) { pos_ = items_.size(); return S_FALSE; }
+        if (celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
         pos_ += celt;
         return S_OK;
     }
@@ -1275,16 +1376,20 @@ public:
         if (!rgelt) return E_FAIL;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof *pceltFetched)) return E_POINTER;
         if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_FALSE; }
-        ULONG got = 0;
-        while (got < celt && pos_ < items_.size()) rgelt[got++] = items_[pos_++];
-        if (pceltFetched) *pceltFetched = got;
-        return got > 0 ? S_OK : S_FALSE;
+        size_t avail = items_.size() - pos_;
+        size_t take = (size_t)celt < avail ? (size_t)celt : avail;
+        size_t bytes = 0;
+        if (take && (!tt::checked_mul(take, sizeof *rgelt, &bytes) || !tt_mem_writable(rgelt, bytes)))
+            return E_POINTER;
+        for (size_t i = 0; i < take; i++) rgelt[i] = items_[pos_++];
+        if (pceltFetched) *pceltFetched = (ULONG)take;
+        return take > 0 ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        if (pos_ + celt > items_.size()) { pos_ = items_.size(); return S_FALSE; }
+        if (celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
         pos_ += celt;
         return S_OK;
     }
@@ -1314,16 +1419,20 @@ public:
         if (!rgelt) return E_FAIL;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof *pceltFetched)) return E_POINTER;
         if (celt == 0) { if (pceltFetched) *pceltFetched = 0; return S_FALSE; }
-        ULONG got = 0;
-        while (got < celt && pos_ < items_.size()) rgelt[got++] = items_[pos_++];
-        if (pceltFetched) *pceltFetched = got;
-        return got > 0 ? S_OK : S_FALSE;
+        size_t avail = items_.size() - pos_;
+        size_t take = (size_t)celt < avail ? (size_t)celt : avail;
+        size_t bytes = 0;
+        if (take && (!tt::checked_mul(take, sizeof *rgelt, &bytes) || !tt_mem_writable(rgelt, bytes)))
+            return E_POINTER;
+        for (size_t i = 0; i < take; i++) rgelt[i] = items_[pos_++];
+        if (pceltFetched) *pceltFetched = (ULONG)take;
+        return take > 0 ? S_OK : S_FALSE;
     }
 
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        if (pos_ + celt > items_.size()) { pos_ = items_.size(); return S_FALSE; }
+        if (celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
         pos_ += celt;
         return S_OK;
     }
@@ -1414,12 +1523,28 @@ public:
 /* ================================================================== GlobalFontLinkObj (GetGlobalFontLinkObject) */
 
 /* Win11: GetGlobalFontLinkObject returns a global singleton exposing ONLY IUnknown, IMLangCodePages,
- * and IMLangFontLink (NOT IMLangFontLink2 or IMultiLanguage*), with internal refcount 1. */
-class GlobalFontLinkObj final : public tt::Com<GlobalFontLinkObj, IMLangFontLink> {
+ * and IMLangFontLink (NOT IMLangFontLink2 or IMultiLanguage*), with internal refcount 1 (never freed). */
+class GlobalFontLinkObj final : public IMLangFontLink {
+    LONG refs_ = 1;
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IMLangCodePages, &IID_IMLangFontLink });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID id;
+        if (!tt_probe_guid_ref(iid, &id)) return E_POINTER;
+        if (id == IID_IUnknown || id == IID_IMLangCodePages || id == IID_IMLangFontLink) {
+            AddRef();
+            *out = static_cast<IMLangFontLink *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return (ULONG)(r > 1 ? r - 1 : 1);
     }
     HRESULT WINAPI GetCharCodePages(WCHAR ch, DWORD *out) override
     {
@@ -1540,6 +1665,9 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             }
             UINT cap = *puiRanges;
             UINT n = total < cap ? total : cap;
+            size_t ubytes = 0;
+            if (n && (!tt::checked_mul((size_t)n, sizeof *pUranges, &ubytes) || !tt_mem_writable(pUranges, ubytes)))
+                return E_POINTER;
             for (UINT i = 0; i < n; i++) {
                 pUranges[i].wcFrom = gs->ranges[i].wcLow;
                 pUranges[i].wcTo   = (WCHAR)(gs->ranges[i].wcLow + gs->ranges[i].cGlyphs - 1);
@@ -1573,6 +1701,9 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             }
             UINT n = (UINT)list.size();
             if (*puiFonts < n) n = *puiFonts;
+            size_t sbytes = 0;
+            if (n && (!tt::checked_mul((size_t)n, sizeof *pScriptFont, &sbytes) || !tt_mem_writable(pScriptFont, sbytes)))
+                return E_POINTER;
             for (UINT i = 0; i < n; i++) pScriptFont[i] = list[i];
             *puiFonts = n;
             return S_OK;
@@ -1609,20 +1740,28 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
         HRESULT WINAPI BreakLineML(IMLangString *, LONG, LONG, LONG, LONG, LONG *, LONG *) override { return E_NOTIMPL; }
         HRESULT WINAPI BreakLineW(DWORD, const WCHAR *src, LONG len, LONG max_cols, LONG *line_len, LONG *skip_len) override
         {
+            if (line_len && !tt_mem_writable(line_len, sizeof *line_len)) return E_POINTER;
+            if (skip_len && !tt_mem_writable(skip_len, sizeof *skip_len)) return E_POINTER;
             if (!src || len < 0 || max_cols <= 0) return E_INVALIDARG;
+            size_t bytes = 0;
+            if (len && (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(src, bytes)))
+                return E_INVALIDARG;
             LONG take = len < max_cols ? len : max_cols;
             if (take < len) {
                 LONG sp = take;
                 while (sp > 0 && src[sp - 1] != (WCHAR)u' ' && src[sp - 1] != (WCHAR)u'\t') sp--;
                 if (sp > 0) take = sp;
             }
-            if (line_len && tt_mem_writable(line_len, sizeof *line_len)) *line_len = take;
-            if (skip_len && tt_mem_writable(skip_len, sizeof *skip_len)) *skip_len = 0;
+            if (line_len) *line_len = take;
+            if (skip_len) *skip_len = 0;
             return S_OK;
         }
         HRESULT WINAPI BreakLineA(DWORD loc, UINT cp, const char *src, LONG len, LONG max_cols, LONG *line_len, LONG *skip_len) override
         {
+            if (line_len && !tt_mem_writable(line_len, sizeof *line_len)) return E_POINTER;
+            if (skip_len && !tt_mem_writable(skip_len, sizeof *skip_len)) return E_POINTER;
             if (!src || len < 0 || max_cols <= 0) return E_INVALIDARG;
+            if (len && !tt_mem_readable(src, (size_t)len)) return E_INVALIDARG;
             std::vector<WCHAR> w;
             if (!mb_to_u16_vec(cp, src, (size_t)len, w)) return E_FAIL;
             return BreakLineW(loc, w.data(), (LONG)w.size(), max_cols, line_len, skip_len);
@@ -1830,13 +1969,18 @@ public:
                                           DWORD dwDstEncoding, IStream_ *pstmIn, IStream_ *pstmOut) override
     {
         if (!pstmIn || !pstmOut) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pstmIn, 4, true) || !tt_probe_com_iface(pstmOut, 5, true)) return E_INVALIDARG;
+        static constexpr size_t MAX_STREAM_BYTES = 64u * 1024u * 1024u;
         std::vector<uint8_t> in;
         uint8_t buf[4096];
         for (;;) {
             ULONG got = 0;
-            HRESULT hr = pstmIn->Read(buf, sizeof buf, &got);
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = pstmIn->Read(buf, sizeof buf, &got); }
             if (hr < 0) return hr;
+            if (got > sizeof buf) return E_FAIL;
             if (!got) break;
+            if (got > MAX_STREAM_BYTES - in.size()) return E_OUTOFMEMORY;
             in.insert(in.end(), buf, buf + got);
         }
         if (in.empty()) return S_OK;
@@ -1847,7 +1991,8 @@ public:
         hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, (const char *)in.data(), &slen, (char *)out.data(), &dlen);
         if (hr != S_OK) return hr;
         ULONG wr = 0;
-        return pstmOut->Write(out.data(), (ULONG)dlen, &wr);
+        { tt::AppCall app; hr = pstmOut->Write(out.data(), (ULONG)dlen, &wr); }
+        return hr;
     }
 
     HRESULT WINAPI ConvertStringToUnicodeEx(DWORD *pdwMode, DWORD dwEncoding, char *pSrcStr, UINT *pcSrcSize,
@@ -1865,14 +2010,22 @@ public:
     HRESULT WINAPI DetectCodepageInIStream(DWORD dwFlag, DWORD dwPrefWinCodePage, IStream_ *pstmIn,
                                            DetectEncodingInfo_ *lpEncoding, int *pnScores) override
     {
-        if (!pstmIn || !lpEncoding || !pnScores || *pnScores <= 0) return E_INVALIDARG;
+        if (!pstmIn || !lpEncoding || !pnScores) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pstmIn, 4, true)) return E_INVALIDARG;
+        if (!tt_mem_writable(pnScores, sizeof *pnScores) || !tt_mem_writable(lpEncoding, sizeof *lpEncoding))
+            return E_POINTER;
+        if (*pnScores <= 0) return E_INVALIDARG;
         std::vector<char> buf;
         char chunk[4096];
         while (buf.size() < 65536) {
             ULONG got = 0;
-            HRESULT hr = pstmIn->Read(chunk, sizeof chunk, &got);
-            if (hr < 0 || !got) break;
-            buf.insert(buf.end(), chunk, chunk + got);
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = pstmIn->Read(chunk, sizeof chunk, &got); }
+            if (hr < 0) return hr;
+            if (got > sizeof chunk) return E_FAIL;
+            if (!got) break;
+            size_t take = got < (65536 - buf.size()) ? (size_t)got : (65536 - buf.size());
+            buf.insert(buf.end(), chunk, chunk + take);
         }
         int sz = (int)buf.size();
         return DetectInputCodepage(dwFlag, dwPrefWinCodePage, buf.data(), &sz, lpEncoding, pnScores);
@@ -1881,9 +2034,13 @@ public:
     HRESULT WINAPI DetectInputCodepage(DWORD, DWORD dwPrefWinCodePage, char *pSrcStr, int *pcSrcSize,
                                        DetectEncodingInfo_ *lpEncoding, int *pnScores) override
     {
-        if (!lpEncoding || !pnScores || *pnScores <= 0) return E_INVALIDARG;
+        if (!lpEncoding || !pnScores) return E_INVALIDARG;
+        if (!tt_mem_writable(pnScores, sizeof *pnScores) || !tt_mem_writable(lpEncoding, sizeof *lpEncoding))
+            return E_POINTER;
+        if (*pnScores <= 0) return E_INVALIDARG;
+        if (pcSrcSize && !tt_mem_readable(pcSrcSize, sizeof *pcSrcSize)) return E_POINTER;
         UINT cp = dwPrefWinCodePage ? dwPrefWinCodePage : 65001;
-        if (pSrcStr && pcSrcSize && *pcSrcSize >= 3 &&
+        if (pSrcStr && pcSrcSize && *pcSrcSize >= 3 && tt_mem_readable(pSrcStr, 3) &&
             (uint8_t)pSrcStr[0] == 0xEF && (uint8_t)pSrcStr[1] == 0xBB && (uint8_t)pSrcStr[2] == 0xBF) {
             cp = 65001;
         }
@@ -1903,6 +2060,9 @@ public:
     HRESULT WINAPI GetCodePageDescription(UINT uiCodePage, DWORD, WCHAR *lpWideCharStr, int cchWideChar) override
     {
         if (!lpWideCharStr || cchWideChar <= 0) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cchWideChar, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpWideCharStr, bytes))
+            return E_POINTER;
         const MimeCpEntry *e = find_mimecp(uiCodePage);
         if (!e) return E_FAIL;
         copy_ascii_to_wbuf(lpWideCharStr, (size_t)cchWideChar, e->desc);
@@ -1955,9 +2115,33 @@ public:
                                           UINT *puiDetectedCodePages, UINT *pnDetectedCodePages,
                                           WCHAR *) override
     {
-        if (!puiDetectedCodePages || !pnDetectedCodePages || *pnDetectedCodePages == 0)
-            return E_INVALIDARG;
+        if (!puiDetectedCodePages || !pnDetectedCodePages) return E_INVALIDARG;
+        if (!tt_mem_writable(pnDetectedCodePages, sizeof *pnDetectedCodePages)) return E_POINTER;
         UINT cap = *pnDetectedCodePages;
+        if (cap == 0) return E_INVALIDARG;
+        size_t dbytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(UINT), &dbytes) || !tt_mem_writable(puiDetectedCodePages, dbytes))
+            return E_POINTER;
+
+        size_t wlen = 0;
+        if (cchWideChar == (UINT)-1) {
+            if (!lpWideCharStr) return E_INVALIDARG;
+            if (!tt_safe_cwcsnlen(lpWideCharStr, 16u * 1024u * 1024u, &wlen)) return E_POINTER;
+        } else if (cchWideChar > 0) {
+            size_t wbytes = 0;
+            if (!lpWideCharStr || !tt::checked_mul((size_t)cchWideChar, sizeof(WCHAR), &wbytes) ||
+                !tt_mem_readable(lpWideCharStr, wbytes))
+                return E_INVALIDARG;
+            wlen = cchWideChar;
+        }
+
+        if (nPreferredCodePages > 0) {
+            size_t pbytes = 0;
+            if (!puiPreferredCodePages || !tt::checked_mul((size_t)nPreferredCodePages, sizeof(UINT), &pbytes) ||
+                !tt_mem_readable(puiPreferredCodePages, pbytes))
+                return E_INVALIDARG;
+        }
+
         std::vector<UINT> results;
         auto push_unique = [&](UINT cp) {
             if (results.size() >= cap) return;
@@ -1968,7 +2152,7 @@ public:
         if (puiPreferredCodePages && nPreferredCodePages > 0) {
             for (UINT i = 0; i < nPreferredCodePages && results.size() < cap; i++) {
                 UINT cp = puiPreferredCodePages[i];
-                if (text_fits_codepage(cp, lpWideCharStr, cchWideChar))
+                if (text_fits_codepage(cp, lpWideCharStr, wlen))
                     push_unique(cp);
             }
         }
@@ -1987,21 +2171,37 @@ public:
                                                    UINT *puiDetectedCodePages, UINT *pnDetectedCodePages,
                                                    WCHAR *lpSpecialChar) override
     {
-        if (!pStrIn || !puiDetectedCodePages || !pnDetectedCodePages || *pnDetectedCodePages == 0)
-            return E_INVALIDARG;
+        if (!pStrIn || !puiDetectedCodePages || !pnDetectedCodePages) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStrIn, 6, true)) return E_INVALIDARG;
+        if (!tt_mem_writable(pnDetectedCodePages, sizeof *pnDetectedCodePages)) return E_POINTER;
+        if (*pnDetectedCodePages == 0) return E_INVALIDARG;
         /* Only call Read/Seek on pStrIn (Win11/guest streams may not implement Stat/AddRef/Release). */
         uint64_t orig_pos = 0;
-        pStrIn->Seek(0, 1 /* STREAM_SEEK_CUR */, &orig_pos);
+        HRESULT seek_hr = E_FAIL;
+        { tt::AppCall app; seek_hr = pStrIn->Seek(0, 1 /* STREAM_SEEK_CUR */, &orig_pos); }
 
         std::vector<uint8_t> raw;
         uint8_t chunk[4096];
         while (raw.size() < 65536) {
             ULONG got = 0;
-            HRESULT hr = pStrIn->Read(chunk, sizeof chunk, &got);
-            if (hr < 0 || !got) break;
-            raw.insert(raw.end(), chunk, chunk + got);
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = pStrIn->Read(chunk, sizeof chunk, &got); }
+            if (hr < 0) {
+                if (seek_hr >= 0) { tt::AppCall app; pStrIn->Seek((int64_t)orig_pos, 0, nullptr); }
+                return hr;
+            }
+            if (got > sizeof chunk) {
+                if (seek_hr >= 0) { tt::AppCall app; pStrIn->Seek((int64_t)orig_pos, 0, nullptr); }
+                return E_FAIL;
+            }
+            if (!got) break;
+            size_t take = got < (65536 - raw.size()) ? (size_t)got : (65536 - raw.size());
+            raw.insert(raw.end(), chunk, chunk + take);
         }
-        pStrIn->Seek((int64_t)orig_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        if (seek_hr >= 0) {
+            tt::AppCall app;
+            pStrIn->Seek((int64_t)orig_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        }
 
         size_t nw = raw.size() / 2;
         std::vector<WCHAR> wide(nw);

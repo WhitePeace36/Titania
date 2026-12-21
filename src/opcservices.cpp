@@ -212,9 +212,11 @@ static HRESULT hr_from_win32(DWORD err)
 
 static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
 {
-    if (!uri) return false;
+    if (!tt_probe_com_iface(uri, 19, true)) return false;
     BSTR_ b = nullptr;
-    if (uri->GetRawUri(&b) != S_OK || !b) {
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = uri->GetRawUri(&b); }
+    if (hr != S_OK || !b) {
         if (b) tt_SysFreeString(b);
         return false;
     }
@@ -582,21 +584,24 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
 
+    static constexpr uint64_t MAX_PART_BYTES = 256u * 1024u * 1024u;
+
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
-        ULONG got = 0;
+        std::vector<uint8_t> tmp;
         {
             tt::ScopedLock l(buf_->lock);
             if (pos_ < buf_->data.size()) {
                 uint64_t avail = buf_->data.size() - pos_;
-                got = (ULONG)(cb < avail ? cb : avail);
-                if (got) memcpy(pv, buf_->data.data() + pos_, got);
+                ULONG got = (ULONG)(cb < avail ? cb : avail);
+                if (got) tmp.assign(buf_->data.begin() + (ptrdiff_t)pos_, buf_->data.begin() + (ptrdiff_t)(pos_ + got));
                 pos_ += got;
             }
         }
-        if (pcbRead) *pcbRead = got;
+        if (!tmp.empty()) memcpy(pv, tmp.data(), tmp.size());
+        if (pcbRead) *pcbRead = (ULONG)tmp.size();
         return S_OK;
     }
 
@@ -605,12 +610,15 @@ public:
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (cb) {
+            if ((uint64_t)cb > MAX_PART_BYTES) return E_OUTOFMEMORY;
+            std::vector<uint8_t> tmp(cb);
+            memcpy(tmp.data(), pv, cb);
             tt::ScopedLock l(buf_->lock);
-            if (pos_ > SIZE_MAX - cb) return E_OUTOFMEMORY;
-            size_t end = (size_t)(pos_ + cb);
-            if (end > buf_->data.size()) buf_->data.resize(end, 0);
-            memcpy(buf_->data.data() + pos_, pv, cb);
-            pos_ += cb;
+            uint64_t end = 0;
+            if (!tt::checked_add(pos_, (uint64_t)cb, &end) || end > MAX_PART_BYTES) return E_OUTOFMEMORY;
+            if (end > buf_->data.size()) buf_->data.resize((size_t)end, 0);
+            memcpy(buf_->data.data() + pos_, tmp.data(), cb);
+            pos_ = end;
         }
         if (pcbWritten) *pcbWritten = cb;
         return S_OK;
@@ -619,22 +627,31 @@ public:
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *new_pos) override
     {
         if (new_pos && !tt_mem_writable(new_pos, sizeof *new_pos)) return E_POINTER;
-        tt::ScopedLock l(buf_->lock);
-        int64_t base = 0;
-        if (origin == 0 /* STREAM_SEEK_SET */) base = 0;
-        else if (origin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos_;
-        else if (origin == 2 /* STREAM_SEEK_END */) base = (int64_t)buf_->data.size();
-        else return STG_E_INVALIDFUNCTION_;
-        int64_t np = base + move;
-        if (np < 0) return STG_E_INVALIDFUNCTION_;
-        pos_ = (uint64_t)np;
-        if (new_pos) memcpy(new_pos, &pos_, sizeof pos_);
+        uint64_t out_pos = 0;
+        {
+            tt::ScopedLock l(buf_->lock);
+            int64_t base = 0;
+            if (origin == 0 /* STREAM_SEEK_SET */) base = 0;
+            else if (origin == 1 /* STREAM_SEEK_CUR */) {
+                if (pos_ > (uint64_t)INT64_MAX) return STG_E_INVALIDFUNCTION_;
+                base = (int64_t)pos_;
+            } else if (origin == 2 /* STREAM_SEEK_END */) {
+                base = (int64_t)buf_->data.size();
+            } else {
+                return STG_E_INVALIDFUNCTION_;
+            }
+            int64_t np = 0;
+            if (!tt::checked_add(base, move, &np) || np < 0) return STG_E_INVALIDFUNCTION_;
+            pos_ = (uint64_t)np;
+            out_pos = pos_;
+        }
+        if (new_pos) memcpy(new_pos, &out_pos, sizeof out_pos);
         return S_OK;
     }
 
     HRESULT WINAPI SetSize(uint64_t sz) override
     {
-        if (sz > SIZE_MAX) return E_OUTOFMEMORY;
+        if (sz > MAX_PART_BYTES) return E_OUTOFMEMORY;
         tt::ScopedLock l(buf_->lock);
         buf_->data.resize((size_t)sz, 0);
         return S_OK;
@@ -643,6 +660,7 @@ public:
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
         if (!dst) return E_POINTER;
+        if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         std::vector<uint8_t> tmp;
         {
             tt::ScopedLock l(buf_->lock);
@@ -654,7 +672,8 @@ public:
             }
         }
         ULONG wr = 0;
-        HRESULT hr = tmp.empty() ? S_OK : dst->Write(tmp.data(), (ULONG)tmp.size(), &wr);
+        HRESULT hr = S_OK;
+        if (!tmp.empty()) { tt::AppCall app; hr = dst->Write(tmp.data(), (ULONG)tmp.size(), &wr); }
         uint64_t rd64 = tmp.size(), wr64 = wr;
         if (pcbRead && tt_mem_writable(pcbRead, sizeof *pcbRead)) memcpy(pcbRead, &rd64, sizeof rd64);
         if (pcbWritten && tt_mem_writable(pcbWritten, sizeof *pcbWritten)) memcpy(pcbWritten, &wr64, sizeof wr64);
@@ -755,6 +774,7 @@ public:
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
         if (!dst) return E_POINTER;
+        if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         if (mode_ != OPC_STREAM_IO_READ_) return hr_from_win32(5);
         uint64_t tot_r = 0, tot_w = 0;
         uint8_t buf[8192];
@@ -766,7 +786,7 @@ public:
             if (!got) break;
             tot_r += got;
             ULONG wr = 0;
-            hr = dst->Write(buf, got, &wr);
+            { tt::AppCall app; hr = dst->Write(buf, got, &wr); }
             tot_w += wr;
             if (hr < 0) return hr;
         }
@@ -847,12 +867,12 @@ public:
         : id_(std::move(id)), type_(std::move(type)), source_(src), target_(tgt), mode_(mode)
     {
         if (source_) source_->AddRef();
-        if (target_) target_->AddRef();
+        if (target_) { tt::AppCall app; target_->AddRef(); }
     }
     ~OpcRelationshipObj()
     {
         if (source_) source_->Release();
-        if (target_) target_->Release();
+        if (target_) { tt::AppCall app; target_->Release(); }
     }
 
     const std::u16string &id() const { return id_; }
@@ -981,6 +1001,7 @@ public:
             if (!probe_out(relationship)) return E_POINTER;
         }
         if (!type || !target_uri) return E_POINTER;
+        if (!tt_probe_com_iface(target_uri, 7, true)) return E_INVALIDARG;
         if (target_mode != OPC_URI_TARGET_MODE_INTERNAL_ && target_mode != OPC_URI_TARGET_MODE_EXTERNAL_)
             return E_INVALIDARG;
         std::u16string stype, sid;
@@ -997,34 +1018,47 @@ public:
         }
         if (target_mode == OPC_URI_TARGET_MODE_INTERNAL_) {
             BOOL has_scheme = FALSE;
-            if (target_uri->HasProperty(URI_PROPERTY_SCHEME_NAME_, &has_scheme) == S_OK && has_scheme)
-                return OPC_E_INVALID_REL_TARGET_;
+            HRESULT hhr = E_FAIL;
+            { tt::AppCall app; hhr = target_uri->HasProperty(URI_PROPERTY_SCHEME_NAME_, &has_scheme); }
+            if (hhr == S_OK && has_scheme) return OPC_E_INVALID_REL_TARGET_;
         }
 
-        tt::ScopedLock l(lock_);
-        if (has_id) {
-            for (auto *r : rels_) {
-                if (r->id() == sid) return OPC_E_DUPLICATE_RELATIONSHIP_;
+        /* Allocate and AddRef target_uri outside lock_ to avoid guest re-entrancy deadlocks. */
+        for (;;) {
+            std::u16string cand_id = sid;
+            if (!has_id) {
+                tt::ScopedLock l(lock_);
+                for (;;) {
+                    char buf[16];
+                    snprintf(buf, sizeof buf, "R%08X", (unsigned)next_id_++);
+                    cand_id = tt_ascii_to_u16(buf);
+                    bool dup = false;
+                    for (auto *r : rels_) if (r->id() == cand_id) { dup = true; break; }
+                    if (!dup) break;
+                }
             }
-        } else {
-            for (;;) {
-                char buf[16];
-                snprintf(buf, sizeof buf, "R%08X", (unsigned)next_id_++);
-                sid = tt_ascii_to_u16(buf);
-                bool dup = false;
-                for (auto *r : rels_) if (r->id() == sid) { dup = true; break; }
-                if (!dup) break;
+            auto *obj = new (std::nothrow) OpcRelationshipObj(cand_id, stype, source_, target_uri, target_mode);
+            if (!obj) return E_OUTOFMEMORY;
+            bool dup = false;
+            {
+                tt::ScopedLock l(lock_);
+                for (auto *r : rels_) {
+                    if (r->id() == cand_id) { dup = true; break; }
+                }
+                if (!dup) {
+                    rels_.push_back(obj);
+                    gen_++;
+                    if (relationship) obj->retain();
+                }
             }
+            if (dup) {
+                obj->Release();
+                if (has_id) return OPC_E_DUPLICATE_RELATIONSHIP_;
+                continue;
+            }
+            if (relationship) *relationship = obj;
+            return S_OK;
         }
-        auto *obj = new (std::nothrow) OpcRelationshipObj(std::move(sid), std::move(stype), source_, target_uri, target_mode);
-        if (!obj) return E_OUTOFMEMORY;
-        rels_.push_back(obj);
-        gen_++;
-        if (relationship) {
-            obj->retain();
-            *relationship = obj;
-        }
-        return S_OK;
     }
 
     HRESULT WINAPI DeleteRelationship(const WCHAR *id) override
@@ -1074,8 +1108,11 @@ public:
             snap = rels_;
             for (auto *r : snap) r->retain();
         }
-        auto *e = new (std::nothrow) OpcRelationshipEnumObj(this, g, std::move(snap));
-        if (!e) return E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) OpcRelationshipEnumObj(this, g, snap);
+        if (!e) {
+            for (auto *r : snap) r->Release();
+            return E_OUTOFMEMORY;
+        }
         *enumerator = e;
         return S_OK;
     }
@@ -1098,8 +1135,11 @@ public:
                 }
             }
         }
-        auto *e = new (std::nothrow) OpcRelationshipEnumObj(this, g, std::move(snap));
-        if (!e) return E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) OpcRelationshipEnumObj(this, g, snap);
+        if (!e) {
+            for (auto *r : snap) r->Release();
+            return E_OUTOFMEMORY;
+        }
         *enumerator = e;
         return S_OK;
     }
@@ -1423,8 +1463,11 @@ public:
             snap = parts_;
             for (auto *p : snap) p->retain();
         }
-        auto *e = new (std::nothrow) OpcPartEnumObj(this, g, std::move(snap));
-        if (!e) return E_OUTOFMEMORY;
+        auto *e = new (std::nothrow) OpcPartEnumObj(this, g, snap);
+        if (!e) {
+            for (auto *p : snap) p->Release();
+            return E_OUTOFMEMORY;
+        }
         *enumerator = e;
         return S_OK;
     }
@@ -1544,14 +1587,17 @@ struct ZipEntry {
 
 static HRESULT read_stream_all(IStream_ *st, std::vector<uint8_t> &out, size_t limit = 128u * 1024u * 1024u)
 {
+    if (!tt_probe_com_iface(st, 4, true)) return E_INVALIDARG;
     out.clear();
     uint8_t buf[16384];
     for (;;) {
         ULONG got = 0;
-        HRESULT hr = st->Read(buf, sizeof buf, &got);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = st->Read(buf, sizeof buf, &got); }
         if (hr < 0) return hr;
+        if (got > sizeof buf) return E_FAIL;
         if (!got) break;
-        if (out.size() + got > limit) return E_OUTOFMEMORY;
+        if (got > limit - out.size()) return E_OUTOFMEMORY;
         out.insert(out.end(), buf, buf + got);
     }
     return S_OK;
@@ -1559,11 +1605,13 @@ static HRESULT read_stream_all(IStream_ *st, std::vector<uint8_t> &out, size_t l
 
 static bool deflate_raw(const std::vector<uint8_t> &in, int level, std::vector<uint8_t> &out)
 {
+    if (in.size() > 0xFFFFFFFFu) return false;
     z_stream zs = {};
     if (deflateInit2(&zs, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
     uLong bound = deflateBound(&zs, (uLong)in.size());
-    out.resize(bound);
-    zs.next_in = const_cast<Bytef *>(in.data());
+    out.resize(bound ? bound : 1);
+    uint8_t dummy_in = 0;
+    zs.next_in = in.empty() ? &dummy_in : const_cast<Bytef *>(in.data());
     zs.avail_in = (uInt)in.size();
     zs.next_out = out.data();
     zs.avail_out = (uInt)out.size();
@@ -1577,13 +1625,14 @@ static bool deflate_raw(const std::vector<uint8_t> &in, int level, std::vector<u
 
 static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, std::vector<uint8_t> &out)
 {
-    if (expected_out > 128u * 1024u * 1024u) return false;
+    if (in_len > 0xFFFFFFFFu || expected_out > 128u * 1024u * 1024u) return false;
     z_stream zs = {};
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
     out.resize(expected_out);
-    zs.next_in = const_cast<Bytef *>(in);
+    uint8_t dummy = 0;
+    zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy;
     zs.avail_in = (uInt)in_len;
-    zs.next_out = out.empty() ? nullptr : out.data();
+    zs.next_out = out.empty() ? &dummy : out.data();
     zs.avail_out = (uInt)out.size();
     int r = inflate(&zs, Z_FINISH);
     size_t produced = zs.total_out;
@@ -1593,6 +1642,8 @@ static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, s
 
 static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &entries)
 {
+    if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+    if (entries.size() > 0xFFFFu) return E_FAIL;
     struct CdRec {
         std::string name;
         uint16_t flags, method;
@@ -1625,7 +1676,8 @@ static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &ent
             payload = comp.data();
             payload_sz = comp.size();
         }
-        if (archive.size() > 0xFFFFFFFFu || payload_sz > 0xFFFFFFFFu) return E_FAIL;
+        uint64_t next_sz = (uint64_t)archive.size() + 30u + e.name.size() + payload_sz;
+        if (archive.size() > 0xFFFFFFFFu || payload_sz > 0xFFFFFFFFu || next_sz > 0xFFFFFFFFu) return E_FAIL;
         uint32_t lfh_off = (uint32_t)archive.size();
         push32(0x04034B50u);
         push16(20);
@@ -1642,8 +1694,10 @@ static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &ent
         cd.push_back({ e.name, flags, method, crc, (uint32_t)payload_sz, (uint32_t)e.raw.size(), lfh_off });
     }
 
+    if (archive.size() > 0xFFFFFFFFu) return E_FAIL;
     uint32_t cd_off = (uint32_t)archive.size();
     for (const auto &c : cd) {
+        if ((uint64_t)archive.size() + 46u + c.name.size() + 22u > 0xFFFFFFFFu) return E_FAIL;
         push32(0x02014B50u);
         push16(20); push16(20);
         push16(c.flags);
@@ -1658,6 +1712,8 @@ static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &ent
         push32(c.lfh_off);
         archive.insert(archive.end(), c.name.begin(), c.name.end());
     }
+    if ((uint64_t)archive.size() - cd_off > 0xFFFFFFFFu || (uint64_t)archive.size() + 22u > 0xFFFFFFFFu)
+        return E_FAIL;
     uint32_t cd_sz = (uint32_t)(archive.size() - cd_off);
     push32(0x06054B50u);
     push16(0); push16(0);
@@ -1668,27 +1724,73 @@ static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &ent
     push16(0);
 
     ULONG wr = 0;
-    return dst->Write(archive.data(), (ULONG)archive.size(), &wr);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = dst->Write(archive.data(), (ULONG)archive.size(), &wr); }
+    return hr;
 }
 
-static bool extract_xml_attr(const std::string &tag, const char *attr_name, std::string &out)
+/* Advance sequentially through XML tags, skipping <!-- ... --> comments and quoted attribute values. */
+static bool next_xml_element(const std::string &xml, size_t &pos, std::string &elem_name,
+                             std::vector<std::pair<std::string, std::string>> &attrs)
 {
-    size_t alen = strlen(attr_name);
-    for (size_t i = 0; i + alen + 2 < tag.size(); i++) {
-        if (i > 0 && !isspace((unsigned char)tag[i - 1])) continue;
-        if (strncasecmp(tag.c_str() + i, attr_name, alen) != 0) continue;
-        size_t j = i + alen;
-        while (j < tag.size() && isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size() || tag[j] != '=') continue;
-        j++;
-        while (j < tag.size() && isspace((unsigned char)tag[j])) j++;
-        if (j >= tag.size() || (tag[j] != '"' && tag[j] != '\'')) continue;
-        char q = tag[j++];
-        size_t start = j;
-        while (j < tag.size() && tag[j] != q) j++;
-        if (j >= tag.size()) return false;
-        out = xml_unescape(tag.substr(start, j - start));
-        return true;
+    attrs.clear();
+    elem_name.clear();
+    const size_t n = xml.size();
+    while (pos < n) {
+        size_t lt = xml.find('<', pos);
+        if (lt == std::string::npos) { pos = n; return false; }
+        if (lt + 3 < n && xml.compare(lt, 4, "<!--") == 0) {
+            size_t ce = xml.find("-->", lt + 4);
+            pos = (ce == std::string::npos) ? n : ce + 3;
+            continue;
+        }
+        if (lt + 1 < n && (xml[lt + 1] == '?' || xml[lt + 1] == '!' || xml[lt + 1] == '/')) {
+            size_t gt = xml.find('>', lt + 2);
+            pos = (gt == std::string::npos) ? n : gt + 1;
+            continue;
+        }
+        size_t i = lt + 1;
+        while (i < n && !isspace((unsigned char)xml[i]) && xml[i] != '>' && xml[i] != '/') i++;
+        elem_name = xml.substr(lt + 1, i - (lt + 1));
+        while (i < n) {
+            while (i < n && isspace((unsigned char)xml[i])) i++;
+            if (i >= n) break;
+            if (xml[i] == '>') { i++; break; }
+            if (xml[i] == '/' && i + 1 < n && xml[i + 1] == '>') { i += 2; break; }
+            size_t ks = i;
+            while (i < n && !isspace((unsigned char)xml[i]) && xml[i] != '=' && xml[i] != '>' && xml[i] != '/') i++;
+            std::string key = xml.substr(ks, i - ks);
+            while (i < n && isspace((unsigned char)xml[i])) i++;
+            if (i >= n || xml[i] != '=') {
+                if (i < n && xml[i] != '>' && xml[i] != '/') i++;
+                continue;
+            }
+            i++; /* '=' */
+            while (i < n && isspace((unsigned char)xml[i])) i++;
+            if (i < n && (xml[i] == '"' || xml[i] == '\'')) {
+                char q = xml[i++];
+                size_t vs = i;
+                while (i < n && xml[i] != q) i++;
+                std::string val = xml_unescape(xml.substr(vs, i - vs));
+                if (i < n) i++; /* closing quote */
+                attrs.push_back({ std::move(key), std::move(val) });
+            } else {
+                size_t vs = i;
+                while (i < n && !isspace((unsigned char)xml[i]) && xml[i] != '>' && xml[i] != '/') i++;
+                attrs.push_back({ std::move(key), xml_unescape(xml.substr(vs, i - vs)) });
+            }
+        }
+        pos = i;
+        if (!elem_name.empty()) return true;
+    }
+    return false;
+}
+
+static bool find_xml_attr(const std::vector<std::pair<std::string, std::string>> &attrs,
+                          const char *name, std::string &out)
+{
+    for (const auto &kv : attrs) {
+        if (tt_ascii_ieq(kv.first.c_str(), name)) { out = kv.second; return true; }
     }
     return false;
 }
@@ -1696,21 +1798,15 @@ static bool extract_xml_attr(const std::string &tag, const char *attr_name, std:
 static void parse_rels_xml(const std::string &xml, IOpcRelationshipSet *relset)
 {
     size_t pos = 0;
-    while ((pos = xml.find("<Relationship", pos)) != std::string::npos) {
-        size_t after = pos + 13;
-        if (after < xml.size() && !isspace((unsigned char)xml[after]) && xml[after] != '/' && xml[after] != '>') {
-            pos = after;
-            continue;
-        }
-        size_t end = xml.find('>', after);
-        if (end == std::string::npos) break;
-        std::string tag = xml.substr(pos, end - pos + 1);
-        pos = end + 1;
+    std::string elem;
+    std::vector<std::pair<std::string, std::string>> attrs;
+    while (next_xml_element(xml, pos, elem, attrs)) {
+        if (!tt_ascii_ieq(elem.c_str(), "Relationship")) continue;
         std::string id, type, target, mode;
-        if (!extract_xml_attr(tag, "Id", id) || !extract_xml_attr(tag, "Type", type) ||
-            !extract_xml_attr(tag, "Target", target))
+        if (!find_xml_attr(attrs, "Id", id) || !find_xml_attr(attrs, "Type", type) ||
+            !find_xml_attr(attrs, "Target", target))
             continue;
-        extract_xml_attr(tag, "TargetMode", mode);
+        find_xml_attr(attrs, "TargetMode", mode);
         DWORD tmode = (tt_ascii_ieq(mode.c_str(), "External"))
                       ? OPC_URI_TARGET_MODE_EXTERNAL_ : OPC_URI_TARGET_MODE_INTERNAL_;
         std::u16string uid = tt_utf8_to_u16(id), utype = tt_utf8_to_u16(type), utgt = tt_utf8_to_u16(target);
@@ -1783,12 +1879,16 @@ public:
     HRESULT WINAPI WritePackageToStream(IOpcPackage *package, DWORD, IStream_ *stream) override
     {
         if (!package || !stream) return E_POINTER;
+        if (!tt_probe_com_iface(package, 5, true) || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
         IOpcPartSet *partset = nullptr;
-        HRESULT hr = package->GetPartSet(&partset);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = package->GetPartSet(&partset); }
         if (hr < 0) return hr;
+        if (!tt_probe_com_iface(partset, 8, true)) return E_FAIL;
         IOpcRelationshipSet *pkg_rels = nullptr;
-        hr = package->GetRelationshipSet(&pkg_rels);
-        if (hr < 0) { partset->Release(); return hr; }
+        { tt::AppCall app; hr = package->GetRelationshipSet(&pkg_rels); }
+        if (hr < 0) { tt::AppCall app; partset->Release(); return hr; }
+        if (!tt_probe_com_iface(pkg_rels, 10, true)) { tt::AppCall app; partset->Release(); return E_FAIL; }
 
         std::vector<ZipEntry> entries;
         std::string ct_xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
@@ -1796,21 +1896,23 @@ public:
         bool has_rels = false;
 
         auto collect_rels = [&](IOpcRelationshipSet *rs, const std::string &zip_path) -> HRESULT {
+            if (!tt_probe_com_iface(rs, 10, true)) return E_FAIL;
             IOpcRelationshipEnumerator *re = nullptr;
-            HRESULT rhr = rs->GetEnumerator(&re);
+            HRESULT rhr = E_FAIL;
+            { tt::AppCall app; rhr = rs->GetEnumerator(&re); }
             if (rhr < 0) return rhr;
+            if (!tt_probe_com_iface(re, 7, true)) return E_FAIL;
             BOOL any = FALSE;
-            rhr = re->MoveNext(&any);
-            re->Release();
+            { tt::AppCall app; rhr = re->MoveNext(&any); re->Release(); }
             if (rhr < 0 || !any) return rhr;
             IStream_ *rst = nullptr;
-            rhr = rs->GetRelationshipsContentStream(&rst);
+            { tt::AppCall app; rhr = rs->GetRelationshipsContentStream(&rst); }
             if (rhr < 0) return rhr;
             ZipEntry ze;
             ze.name = zip_path;
             ze.compression = OPC_COMPRESSION_NORMAL_;
             rhr = read_stream_all(rst, ze.raw);
-            rst->Release();
+            if (tt_probe_com_iface(rst, 3, true)) { tt::AppCall app; rst->Release(); }
             if (rhr < 0) return rhr;
             has_rels = true;
             entries.push_back(std::move(ze));
@@ -1818,21 +1920,22 @@ public:
         };
 
         hr = collect_rels(pkg_rels, "_rels/.rels");
-        pkg_rels->Release();
-        if (hr < 0) { partset->Release(); return hr; }
+        { tt::AppCall app; pkg_rels->Release(); }
+        if (hr < 0) { tt::AppCall app; partset->Release(); return hr; }
 
         IOpcPartEnumerator *pe = nullptr;
-        hr = partset->GetEnumerator(&pe);
-        partset->Release();
+        { tt::AppCall app; hr = partset->GetEnumerator(&pe); partset->Release(); }
         if (hr < 0) return hr;
+        if (!tt_probe_com_iface(pe, 7, true)) return E_FAIL;
 
         for (;;) {
             BOOL has_next = FALSE;
-            hr = pe->MoveNext(&has_next);
+            { tt::AppCall app; hr = pe->MoveNext(&has_next); }
             if (hr < 0 || !has_next) break;
             IOpcPart *part = nullptr;
-            hr = pe->GetCurrent(&part);
+            { tt::AppCall app; hr = pe->GetCurrent(&part); }
             if (hr < 0) break;
+            if (!tt_probe_com_iface(part, 8, true)) { hr = E_FAIL; break; }
 
             IOpcPartUri *puri = nullptr;
             WCHAR *ctype_w = nullptr;
@@ -1840,10 +1943,13 @@ public:
             IStream_ *cst = nullptr;
             IOpcRelationshipSet *prels = nullptr;
 
-            hr = part->GetName(&puri);
-            if (hr >= 0) hr = part->GetContentType(&ctype_w);
-            if (hr >= 0) hr = part->GetCompressionOptions(&comp);
-            if (hr >= 0) hr = part->GetContentStream(&cst);
+            {
+                tt::AppCall app;
+                hr = part->GetName(&puri);
+                if (hr >= 0) hr = part->GetContentType(&ctype_w);
+                if (hr >= 0) hr = part->GetCompressionOptions(&comp);
+                if (hr >= 0) hr = part->GetContentStream(&cst);
+            }
             if (hr >= 0) {
                 std::u16string raw_u16;
                 if (get_uri_raw_u16(puri, raw_u16) && !raw_u16.empty()) {
@@ -1854,35 +1960,41 @@ public:
                     ze.compression = comp;
                     hr = read_stream_all(cst, ze.raw);
                     if (hr >= 0) {
+                        std::u16string ctype_u16;
+                        if (ctype_w) tt_read_guest_wstr(ctype_w, ctype_u16);
                         entries.push_back(std::move(ze));
                         ct_xml.append("<Override PartName=\"");
                         append_xml_escaped(ct_xml, uri_u8);
                         ct_xml.append("\" ContentType=\"");
-                        append_xml_escaped(ct_xml, tt_u16_to_utf8(std::u16string((const char16_t *)ctype_w)));
+                        append_xml_escaped(ct_xml, tt_u16_to_utf8(ctype_u16));
                         ct_xml.append("\"/>");
                     }
-                    if (hr >= 0 && part->GetRelationshipSet(&prels) == S_OK && prels) {
+                    HRESULT rhr = E_FAIL;
+                    if (hr >= 0) { tt::AppCall app; rhr = part->GetRelationshipSet(&prels); }
+                    if (hr >= 0 && rhr == S_OK && prels) {
                         IOpcPartUri *ruri = nullptr;
-                        if (puri->GetRelationshipsPartUri(&ruri) == S_OK && ruri) {
+                        HRESULT uhr = E_FAIL;
+                        if (tt_probe_com_iface(puri, 29, true)) { tt::AppCall app; uhr = puri->GetRelationshipsPartUri(&ruri); }
+                        if (uhr == S_OK && ruri) {
                             std::u16string rraw;
                             if (get_uri_raw_u16(ruri, rraw) && !rraw.empty()) {
                                 std::string rname = tt_u16_to_utf8(rraw);
                                 if (!rname.empty() && rname[0] == '/') rname.erase(0, 1);
                                 hr = collect_rels(prels, rname);
                             }
-                            ruri->Release();
+                            if (tt_probe_com_iface(ruri, 3, true)) { tt::AppCall app; ruri->Release(); }
                         }
-                        prels->Release();
+                        if (tt_probe_com_iface(prels, 3, true)) { tt::AppCall app; prels->Release(); }
                     }
                 }
             }
-            if (cst) cst->Release();
+            if (cst && tt_probe_com_iface(cst, 3, true)) { tt::AppCall app; cst->Release(); }
             if (ctype_w) tt_CoTaskMemFree(ctype_w);
-            if (puri) puri->Release();
-            part->Release();
+            if (puri && tt_probe_com_iface(puri, 3, true)) { tt::AppCall app; puri->Release(); }
+            { tt::AppCall app; part->Release(); }
             if (hr < 0) break;
         }
-        pe->Release();
+        { tt::AppCall app; pe->Release(); }
         if (hr < 0) return hr;
 
         if (has_rels) {
@@ -1924,6 +2036,10 @@ public:
         uint32_t cd_size  = tt_rd32_le(data.data() + eocd + 12);
         uint32_t cd_off   = tt_rd32_le(data.data() + eocd + 16);
         if ((uint64_t)cd_off + cd_size > eocd) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+        if ((uint64_t)cd_count * 46u > cd_size) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+
+        static constexpr uint64_t MAX_ARCHIVE_UNCOMP = 256u * 1024u * 1024u;
+        uint64_t total_uncomp = 0;
 
         std::vector<ZipEntry> entries;
         entries.reserve(cd_count);
@@ -1952,6 +2068,9 @@ public:
             uint16_t lelen = tt_rd16_le(lh + 28);
             uint64_t pay_off = (uint64_t)lfh_off + 30 + lnlen + lelen;
             if (pay_off + comp_sz > data.size()) return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
+            if (!tt::checked_add(total_uncomp, (uint64_t)uncomp_sz, &total_uncomp) ||
+                total_uncomp > MAX_ARCHIVE_UNCOMP)
+                return OPC_E_ZIP_CORRUPTED_ARCHIVE_;
 
             ZipEntry ze;
             ze.name = std::move(name);
@@ -1983,18 +2102,16 @@ public:
                 found_ct = true;
                 std::string xml((const char *)e.raw.data(), e.raw.size());
                 size_t pos = 0;
-                while ((pos = xml.find('<', pos)) != std::string::npos) {
-                    size_t end = xml.find('>', pos);
-                    if (end == std::string::npos) break;
-                    std::string tag = xml.substr(pos, end - pos + 1);
-                    pos = end + 1;
-                    if (tag.size() > 8 && strncasecmp(tag.c_str(), "<Default", 8) == 0 && isspace((unsigned char)tag[8])) {
+                std::string elem;
+                std::vector<std::pair<std::string, std::string>> attrs;
+                while (next_xml_element(xml, pos, elem, attrs)) {
+                    if (tt_ascii_ieq(elem.c_str(), "Default")) {
                         std::string ext, ct;
-                        if (extract_xml_attr(tag, "Extension", ext) && extract_xml_attr(tag, "ContentType", ct))
+                        if (find_xml_attr(attrs, "Extension", ext) && find_xml_attr(attrs, "ContentType", ct))
                             defaults.push_back({ tt_ascii_lower_str(ext), ct });
-                    } else if (tag.size() > 9 && strncasecmp(tag.c_str(), "<Override", 9) == 0 && isspace((unsigned char)tag[9])) {
+                    } else if (tt_ascii_ieq(elem.c_str(), "Override")) {
                         std::string pn, ct;
-                        if (extract_xml_attr(tag, "PartName", pn) && extract_xml_attr(tag, "ContentType", ct))
+                        if (find_xml_attr(attrs, "PartName", pn) && find_xml_attr(attrs, "ContentType", ct))
                             overrides.push_back({ tt_ascii_lower_str(pn), ct });
                     }
                 }

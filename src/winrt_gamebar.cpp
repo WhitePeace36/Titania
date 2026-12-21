@@ -30,7 +30,8 @@ struct HandlerEntry {
     tt::IUnknown *handler;
 };
 
-class GameBarFactory final : public tt::Com<GameBarFactory, tt::IActivationFactory> {
+class GameBarFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
     struct StaticsTearOff final : IGameBarStatics {
         GameBarFactory *outer = nullptr;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
@@ -81,8 +82,8 @@ class GameBarFactory final : public tt::Com<GameBarFactory, tt::IActivationFacto
         EventRegistrationToken zero = { 0 };
         memcpy(token, &zero, sizeof zero);
         if (!handler) return E_INVALIDARG;
-        if (!tt_probe_com_iface(handler)) return E_INVALIDARG;
-        handler->AddRef();
+        if (!tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; handler->AddRef(); }
         int64_t id = 0;
         {
             tt::ScopedLock l(lock_);
@@ -107,7 +108,7 @@ class GameBarFactory final : public tt::Com<GameBarFactory, tt::IActivationFacto
                 }
             }
         }
-        if (victim) victim->Release();
+        if (victim) { tt::AppCall app; victim->Release(); }
         return S_OK;
     }
 
@@ -115,9 +116,17 @@ public:
     GameBarFactory() { statics_.outer = this; }
     ~GameBarFactory()
     {
-        for (auto &e : vis_handlers_) if (e.handler) e.handler->Release();
-        for (auto &e : input_handlers_) if (e.handler) e.handler->Release();
+        for (auto &e : vis_handlers_) if (e.handler) { tt::AppCall app; e.handler->Release(); }
+        for (auto &e : input_handlers_) if (e.handler) { tt::AppCall app; e.handler->Release(); }
         pthread_mutex_destroy(&lock_);
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return (ULONG)(r > 1 ? r - 1 : 1);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

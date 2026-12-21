@@ -14,7 +14,6 @@
  *  - Custom.GameControllerFactoryManager: custom controller factories registered by hardware id,
  *    XUSB type/subtype or GIP interface id, with Hid/Xusb IGameControllerProvider objects,
  *    IGameControllerInputSink notifications and TryGetFactoryControllerFromGameController.
- * Windows.Gaming.UI.GameBar answers "not visible, no input redirected" (Titania has no Game Bar).
  * Wheels and joysticks with evdev force feedback have a ForceFeedbackMotor (RacingWheel.WheelMotor,
  * RawGameController.ForceFeedbackMotors; src/wgi_ff.cpp with the effect classes).
  * Every controller object also answers IGameController (with Headset returning null when none is
@@ -1707,8 +1706,6 @@ HRESULT get_factory_mgr(const GUID &iid, void **out)
     pthread_once(&init_once, init);
     return factory_mgr.QueryInterface(iid, out);
 }
-
-/* ------------------------------------------------------------------ Windows.Gaming.UI.GameBar */
 
 } // namespace
 
