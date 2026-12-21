@@ -36,6 +36,7 @@
 #include "ntdll_alpc_internal.h"
 #include "ktm_internal.h"
 #include "etw_int.h"
+#include "codepage.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -1882,25 +1883,6 @@ void init_nls_defaults()
     });
 }
 
-void *get_ro_nls_page(size_t *sz_out)
-{
-    static void *page = []() -> void * {
-        void *p = tt_vm_mmap_user(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) return nullptr;
-        /* Minimal valid codepage/NLS table header: CP 1252 / UTF-16 identity mapping */
-        uint16_t *w = (uint16_t *)p;
-        w[0] = 13;    /* header size in words */
-        w[1] = 1252;  /* codepage */
-        w[2] = 1;     /* MaxCharSize */
-        w[3] = 0x3F;  /* DefaultChar '?' */
-        w[4] = 0x3F;  /* UniDefaultChar '?' */
-        for (int i = 0; i < 256; i++) w[16 + i] = (uint16_t)i;
-        mprotect(p, 4096, PROT_READ);
-        return p;
-    }();
-    if (sz_out) *sz_out = page ? 4096 : 0;
-    return page;
-}
 } // namespace
 
 static WINAPI NTSTATUS tt_NtQueryDefaultLocale(BOOLEAN user, DWORD *lcid)
@@ -1948,30 +1930,132 @@ static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
     return ST_OK;
 }
 
-static void *map_nls_section(size_t sz, ULONG cp_id)
+static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
 {
+    struct nls_fd_entry { int fd; size_t sz; };
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static std::unordered_map<uint64_t, void *> cache;
-    uint64_t key = ((uint64_t)sz << 32) | (uint32_t)cp_id;
-    tt::ScopedLock lk(mu);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    int fd = memfd_create("nls", MFD_CLOEXEC);
-    if (fd < 0) return nullptr;
-    uint16_t hdr[272] = {};
-    hdr[0] = 13;
-    hdr[1] = (uint16_t)(cp_id ? cp_id : 1252u);
-    hdr[2] = 1;
-    hdr[3] = 0x3F;
-    hdr[4] = 0x3F;
-    for (int i = 0; i < 256; i++) hdr[16 + i] = (uint16_t)i;
-    if (!tt_fd_fill(fd, sz)) { close(fd); return nullptr; }
-    ssize_t wr;
-    do { wr = pwrite(fd, hdr, sizeof hdr, 0); } while (wr < 0 && errno == EINTR);
-    if (wr != (ssize_t)sizeof hdr) { close(fd); return nullptr; }
+    static std::unordered_map<uint64_t, nls_fd_entry> cache;
+    uint64_t key = ((uint64_t)type << 32) | (uint32_t)id;
+    int fd = -1;
+    size_t sz = 0;
+    {
+        tt::ScopedLock lk(mu);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            fd = it->second.fd;
+            sz = it->second.sz;
+        } else {
+            std::vector<uint8_t> data;
+            if (type == 0xFFFFu) {
+                /* locale.nls (NtInitializeNlsFiles): ptr[4]=0x1000 offset to NSDS block (tail[0]=8, tail[3]='NSDS'). */
+                sz = 0x2000u;
+                data.assign(sz, 0);
+                uint32_t *hdr = (uint32_t *)data.data();
+                hdr[0] = 0x00010000u;
+                hdr[1] = 0x40u;
+                hdr[2] = 1u;
+                hdr[3] = id ? id : 0x0409u;
+                hdr[4] = 0x1000u;
+                uint32_t *tail = (uint32_t *)(data.data() + 0x1000u);
+                tail[0] = 8u;
+                tail[3] = 0x5344534Eu; /* "NSDS" */
+            } else if (type == 11) {
+                /* Real Windows .nls codepage table (RtlInitCodePageTable / RtlCustomCPToUnicodeN). */
+                const cp_table *t = tt_cp_find(id);
+                bool dbcs = t && t->maxchar == 2;
+                uint32_t nlead = 0;
+                uint16_t lead_map[256] = {};
+                if (dbcs) {
+                    for (int b = 0; b < 256; b++) {
+                        if (t->leadbits[b >> 5] & (1u << (b & 31))) {
+                            lead_map[b] = (uint16_t)(256u + nlead * 256u);
+                            nlead++;
+                        }
+                    }
+                }
+                size_t wc_off_words = dbcs ? (1u + 256u + 1u + 1u + 256u + nlead * 256u) : (1u + 256u + 1u + 1u);
+                size_t wc_bytes = dbcs ? (65536u * 2u) : 65536u;
+                size_t raw_bytes = (13u + wc_off_words) * 2u + wc_bytes;
+                sz = (raw_bytes + 0xFFFu) & ~(size_t)0xFFFu;
+                data.assign(sz, 0);
+                uint16_t *w = (uint16_t *)data.data();
+                w[0] = 13u;
+                w[1] = (uint16_t)id;
+                w[2] = dbcs ? 2u : 1u;
+                w[3] = t ? t->defmb : (uint16_t)'?';
+                w[4] = t ? t->defwc : (uint16_t)'?';
+                w[5] = t ? t->defmb : (uint16_t)'?';
+                w[6] = t ? t->trans_defwc : (uint16_t)'?';
+                if (t) memcpy(w + 7, t->lead, 12);
+                uint16_t *p = w + 13;
+                p[0] = (uint16_t)(wc_off_words - 1u);
+                for (int b = 0; b < 256; b++) {
+                    if (dbcs && lead_map[b]) p[1 + b] = 0;
+                    else p[1 + b] = t ? t->mb[b] : (uint16_t)b;
+                }
+                p[257] = 0; /* oem_flag */
+                p[258] = (uint16_t)nlead;
+                if (dbcs) {
+                    uint16_t *dbcs_off = p + 259;
+                    for (int b = 0; b < 256; b++) dbcs_off[b] = lead_map[b];
+                    for (int lb = 0; lb < 256; lb++) {
+                        if (!lead_map[lb]) continue;
+                        uint16_t *sub = dbcs_off + lead_map[lb];
+                        for (int tb = 0; tb < 256; tb++) {
+                            if (tb == 0) { sub[tb] = t->defwc; continue; }
+                            char pair[2] = { (char)lb, (char)tb };
+                            WCHAR wc = 0;
+                            int r = tt_cp_mbstowcs(t, 0, pair, 2, &wc, 1);
+                            sub[tb] = (r == 1) ? wc : t->defwc;
+                        }
+                    }
+                    uint16_t *wct = (uint16_t *)(p + wc_off_words);
+                    for (uint32_t u = 0; u < 65536u; u++) {
+                        WCHAR wu = (WCHAR)u;
+                        char mb[4] = {};
+                        int r = tt_cp_wcstombs(t, 0, &wu, 1, mb, sizeof mb, nullptr, nullptr);
+                        if (r == 2) wct[u] = (uint16_t)(((uint16_t)(uint8_t)mb[0] << 8) | (uint8_t)mb[1]);
+                        else if (r == 1) wct[u] = (uint8_t)mb[0];
+                        else wct[u] = t->defmb;
+                    }
+                } else {
+                    uint8_t *wct = (uint8_t *)(p + wc_off_words);
+                    for (uint32_t u = 0; u < 65536u; u++) {
+                        if (t) {
+                            WCHAR wu = (WCHAR)u;
+                            char mb[4] = {};
+                            int r = tt_cp_wcstombs(t, 0, &wu, 1, mb, sizeof mb, nullptr, nullptr);
+                            wct[u] = (r == 1) ? (uint8_t)mb[0] : (uint8_t)t->defmb;
+                        } else {
+                            wct[u] = u < 256u ? (uint8_t)u : (uint8_t)'?';
+                        }
+                    }
+                }
+            } else {
+                sz = (type == 12 || type == 14) ? 0x10000u : 0x4000u;
+                data.assign(sz, 0);
+                uint16_t *hdr = (uint16_t *)data.data();
+                hdr[0] = 13u;
+                hdr[1] = 1252u;
+                hdr[2] = 1u;
+                hdr[3] = '?';
+                hdr[4] = '?';
+                for (int i = 0; i < 256; i++) hdr[16 + i] = (uint16_t)i;
+            }
+            fd = memfd_create("nls", MFD_CLOEXEC);
+            if (fd < 0) return nullptr;
+            if (!tt_fd_fill(fd, sz)) { close(fd); return nullptr; }
+            for (size_t off = 0; off < data.size(); ) {
+                ssize_t w = pwrite(fd, data.data() + off, data.size() - off, (off_t)off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { close(fd); return nullptr; }
+                off += (size_t)w;
+            }
+            cache.emplace(key, nls_fd_entry{ fd, sz });
+        }
+    }
     void *ro = tt_map_view_raw(fd, sz, 2u /* PAGE_READONLY */, nullptr, nullptr, 4u /* FILE_MAP_READ */, 0, sz, nullptr, 0, nullptr);
-    close(fd);
-    if (ro) cache.emplace(key, ro);
+    if (ro && sz_out) *sz_out = sz;
     return ro;
 }
 
@@ -1992,8 +2076,8 @@ static WINAPI NTSTATUS tt_NtGetNlsSectionPtr(ULONG type, ULONG id, void *unknown
     }
     if (type == 12 && id != 1 && id != 2 && id != 5 && id != 6 && id != 13)
         return (NTSTATUS)0xC0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND */
-    size_t sz = (type == 12 || type == 14) ? 0x10000u : 0x4000u;
-    void *p = map_nls_section(sz, type == 11 ? id : 1252u);
+    size_t sz = 0;
+    void *p = map_nls_section(type, id, &sz);
     if (!p) return ST_NO_MEMORY;
     memcpy(ptr, &p, sizeof p);
     if (size) { SIZE_T s = sz; memcpy(size, &s, sizeof s); }
@@ -2007,13 +2091,13 @@ static WINAPI NTSTATUS tt_NtInitializeNlsFiles(void **ptr, DWORD *lcid, int64_t 
     if (!probe_wr(lcid, sizeof *lcid, &st)) return st;
     if (size && !probe_wr(size, sizeof *size, &st)) return st;
     init_nls_defaults();
-    size_t sz = 0;
-    void *p = get_ro_nls_page(&sz);
-    if (!p) return ST_NO_MEMORY;
     DWORD sys = __atomic_load_n(&g_sys_lcid, __ATOMIC_ACQUIRE);
+    size_t sz = 0;
+    void *p = map_nls_section(0xFFFFu, sys, &sz);
+    if (!p) return ST_NO_MEMORY;
     memcpy(ptr, &p, sizeof p);
     memcpy(lcid, &sys, sizeof sys);
-    if (size) { int64_t s = (int64_t)sz; memcpy(size, &s, sizeof s); }
+    if (size) { int64_t s = 0x1000; memcpy(size, &s, sizeof s); }
     return ST_OK;
 }
 

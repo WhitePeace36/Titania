@@ -126,6 +126,8 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
         extern void tt_share_close(tt_object *o);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
+        extern void tt_reparse_handle_close(tt_object *o);
+        if (o->u.file.link == TT_FILE_LINK) tt_reparse_handle_close(o);
         struct stat del_st{};
         bool check_reparse_del = !o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm &&
                                  (o->u.file.delete_on_close || o->u.file.posix_delete) &&
@@ -1619,6 +1621,18 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     /* a directory has no data: NTFS fails the read with STATUS_INVALID_DEVICE_REQUEST (bug: Linux EISDIR became
      * ERROR_ACCESS_DENIED; libuv fs_read_dir, fs_open_flags want ERROR_INVALID_FUNCTION, UV_EISDIR) */
     if (o->u.file.is_dir) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
+    if (o->u.file.link == TT_FILE_LINK) {
+        extern bool tt_reparse_link_read(tt_object *o, void *buf, DWORD n, int64_t off, bool has_off, DWORD *done);
+        DWORD got = 0;
+        int64_t at = ov ? (((int64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
+        if (ov) tt_overlapped_start(ov);
+        if (!tt_reparse_link_read(o.get(), buf, n, at, ov != nullptr, &got)) { set_file_win_err(ERROR_ACCESS_DENIED); if (nread) *nread = 0; return FALSE; }
+        if (nread) *nread = got;
+        bool eof = got == 0 && n;
+        if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 : 0, got, !eof);
+        if (ov && eof) { set_file_err(38 /* ERROR_HANDLE_EOF */, (NTSTATUS)0xC0000011); return FALSE; }
+        return TRUE;
+    }
     if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && seekable(o.get(), fd);
@@ -1653,8 +1667,8 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
             return FALSE;
         }
     }
-    /* an unbuffered overlapped read without io_uring: done, but reported pending with its packet, as there */
-    bool pend = ov && seek && o->u.file.overlapped && o->u.file.unbuffered;
+    /* an unbuffered overlapped read (or NtReadFile short read at EOF) without io_uring: done, reported pending */
+    bool pend = ov && seek && o->u.file.overlapped && (o->u.file.unbuffered || (tt_is_nt_req(ov) && r > 0 && (DWORD)r < n));
     if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof && !pend);
     if (pend && !eof) { if (nread) *nread = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     if (ov && eof) { tt_set_last_error((o->u.file.overlapped && seek) ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
@@ -1812,6 +1826,16 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, a); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
     if (o->u.file.is_dir) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }   /* as a read */
+    if (o->u.file.link == TT_FILE_LINK) {
+        extern bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, bool has_off, DWORD *done);
+        DWORD got = 0;
+        int64_t at = ov ? (((int64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
+        if (ov) tt_overlapped_start(ov);
+        if (!tt_reparse_link_write(o.get(), buf, n, at, ov != nullptr, &got)) { set_file_win_err(ERROR_ACCESS_DENIED); if (written) *written = 0; return FALSE; }
+        if (written) *written = got;
+        if (ov) tt_overlapped_complete(o.get(), ov, 0, got, true);
+        return TRUE;
+    }
     if (ov) tt_overlapped_start(ov);
     if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
@@ -2437,6 +2461,11 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
+        extern bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *newpos);
+        if (!tt_reparse_link_seek(o.get(), dist, method, newpos)) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
+        return TRUE;
+    }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
     if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
     if (newpos) *newpos = r;
@@ -2481,7 +2510,12 @@ static BOOL file_get_size_ex(HANDLE h, LONGLONG *sz)
     struct stat st; int r = fstat(fd, &st);
     if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
-    *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a link opened as itself: no data (fstat: the target path's length) */
+    if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
+        extern LONGLONG tt_reparse_link_size(tt_object *o);
+        *sz = tt_reparse_link_size(o.get());
+    } else {
+        *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a directory link opened as itself: no data */
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
@@ -2818,6 +2852,11 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
     if (!acc) {
         int fl = fcntl(fd, F_GETFL);
         if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
+        extern bool tt_reparse_link_truncate(tt_object *o);
+        if (!tt_reparse_link_truncate(o.get())) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        return TRUE;
     }
     off_t pos = lseek(fd, 0, SEEK_CUR);
     if (pos < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }

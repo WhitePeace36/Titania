@@ -906,6 +906,8 @@ void tt_exit_process(int code)
         if (prev == me) {
             /* re-entered on the exiting thread (e.g. fault during teardown): keep original claimed code */
             int c = __atomic_load_n(&exit_code_claimed, __ATOMIC_ACQUIRE);
+            if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared))
+                __atomic_store_n(&tt_spawn_info->finalizing, 1, __ATOMIC_RELEASE);
             exit_by_signal();
             _exit(c);
         }
@@ -935,6 +937,8 @@ static void exit_teardown(int code)
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
     tt_proclist_unregister();   /* (late: a process that is still saving its registry is a process) */
     { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file, last before _exit so peers never race a dead broker while we flush/save */
+    if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared))
+        __atomic_store_n(&tt_spawn_info->finalizing, 1, __ATOMIC_RELEASE);
     exit_by_signal();
     _exit(code);
 }

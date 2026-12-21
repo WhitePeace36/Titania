@@ -530,7 +530,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
     st.st_size = pe_mapped_length(fd, st.st_size);
-    if (st.st_size < 0x200) { close(fd); *err = 193; /* ERROR_BAD_EXE_FORMAT (an empty file too: no ERROR_MOD_NOT_FOUND) */ return NULL; }
+    if (st.st_size < (off_t)sizeof(IMAGE_DOS_HEADER)) { close(fd); *err = 193; /* ERROR_BAD_EXE_FORMAT (minimal 0-section PE is 268-328 B) */ return NULL; }
     uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
     struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
     if (file == MAP_FAILED) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -541,6 +541,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     if (dos->e_lfanew < 0 || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS_N) > (size_t)st.st_size) return bad();
     IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(file + dos->e_lfanew));
     if (nt->Signature != 0x4550 || !pe_image_ok(file, (size_t)st.st_size)) return bad();
+    if (st.st_size < 0x200 && nt->OptionalHeader.SectionAlignment < 0x1000) return bad();
 #ifdef __x86_64__
     if (nt->FileHeader.Machine == 0x14C && nt->OptionalHeader.Magic == 0x10B) {   /* .NET IL-only images run as PE32+ */
         tt_module *m = map_il_only(path, file, (size_t)st.st_size, err);
@@ -573,6 +574,16 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     std::vector<img_sec> secs;
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t raw_sz = sec[i].SizeOfRawData;
+        if (oh->SectionAlignment >= 0x1000 && raw_sz && (sec[i].PointerToRawData & 0x1FFu)) {
+            /* Windows rounds unaligned PointerToRawData down to 512 bytes when SectionAlignment >= 4 KiB
+             * and keeps the trailing bytes through the file/section alignment boundary uncleared. */
+            size_t raw_off = (size_t)sec[i].PointerToRawData & ~(size_t)0x1FFu;
+            size_t vs = sec[i].VirtualSize ? sec[i].VirtualSize : raw_sz;
+            size_t page_cap = (vs + 0xFFFu) & ~(size_t)0xFFFu;
+            size_t copy_len = std::min<size_t>((size_t)st.st_size - raw_off, std::min<size_t>(size - sec[i].VirtualAddress, page_cap));
+            if (copy_len) secs.push_back({ sec[i].VirtualAddress, (uint32_t)raw_off, copy_len });
+            continue;
+        }
         if (sec[i].VirtualSize && raw_sz > sec[i].VirtualSize) raw_sz = sec[i].VirtualSize;
         if (raw_sz && (uint64_t)sec[i].PointerToRawData + raw_sz <= (uint64_t)st.st_size) secs.push_back({ sec[i].VirtualAddress, sec[i].PointerToRawData, raw_sz });
     }
@@ -658,11 +669,11 @@ void tt_loader::protect_sections(tt_module *m)
             int lp = 0;
             DWORD wp = 0x01; /* PAGE_NOACCESS */
             if (mask & 0x04u) {
-                lp = (mask & 0x02u) ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_EXEC);
-                wp = (mask & 0x02u) ? 0x40 : ((mask & 0x01u) ? 0x20 : 0x10);
+                lp = PROT_READ | PROT_EXEC;
+                wp = (mask & 0x02u) ? 0x80 : ((mask & 0x01u) ? 0x20 : 0x10);
             } else if (mask & 0x02u) {
-                lp = PROT_READ | PROT_WRITE;
-                wp = 0x04;
+                lp = PROT_READ;
+                wp = 0x08;
             } else if (mask & 0x01u) {
                 lp = PROT_READ;
                 wp = 0x02;

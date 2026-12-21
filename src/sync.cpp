@@ -960,14 +960,18 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     if (close_src) {
         NTSTATUS cst = src_hold ? tt_handle_close_if_nt(src, src_hold.get()) : tt_handle_close_nt(src);
         if (cst == (NTSTATUS)0xC0000235) {
-            if (created_nh) {
-                if (flags & 2) tt_handle_set_flags(created_nh, 2, 0);
-                tt_handle_close(created_nh);
-                if (dst) { HANDLE z = nullptr; memcpy(dst, &z, sizeof z); }
+            /* Win11 26100: DuplicateHandle(..., DUPLICATE_CLOSE_SOURCE) with a valid target handle on a
+             * HANDLE_FLAG_PROTECT_FROM_CLOSE source succeeds (returning the new duplicate while keeping src open);
+             * close-only (!tpid || !dst) still fails with STATUS_HANDLE_NOT_CLOSABLE. */
+            if (!tpid || !dst) {
+                if (created_nh) {
+                    if (flags & 2) tt_handle_set_flags(created_nh, 2, 0);
+                    tt_handle_close(created_nh);
+                }
+                tt_dup_not_closable = true;
+                tt_set_last_error(ERROR_INVALID_HANDLE);
+                return false;
             }
-            tt_dup_not_closable = true;
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return false;
         }
     }
     return true;

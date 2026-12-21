@@ -4412,7 +4412,8 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
         /* Valid, ShareCount 1 (only when Shared), Win32Protection (11 bits from bit 4), Shared for views and images.
          * A page that is not resident: all zero. */
         struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
-        bool resident = mincore(page, 4096, &vec) == 0 && (vec & 1);
+        extern bool tt_vm_page_ws_evicted(const void *va);
+        bool resident = !tt_vm_page_ws_evicted(page) && mincore(page, 4096, &vec) == 0 && (vec & 1);
         if (vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */) {
             extern bool tt_vm_page_is_private(const void *va);
             bool shared = mbi.type != 0x20000 /* MEM_PRIVATE */ && !tt_vm_page_is_private(page);

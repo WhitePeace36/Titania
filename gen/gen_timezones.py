@@ -55,9 +55,14 @@ def changes(zone, start, end):
 def rule(utc, off_before):
     """SYSTEMTIME as a yearly rule: month, weekday, n-th week (5 = last) of the local time before the change"""
     tm = datetime.datetime.fromtimestamp(utc + off_before, datetime.timezone.utc)
+    ms = 0
+    if tm.hour == 0 and tm.minute == 0 and tm.second == 0 and (tm.month, tm.day) != (1, 1):
+        # Windows encodes midnight (24:00) transitions as 23:59:59.999 of the preceding day (e.g. Egypt 2014).
+        tm = datetime.datetime.fromtimestamp(utc + off_before - 1, datetime.timezone.utc)
+        ms = 999
     dim = calendar.monthrange(tm.year, tm.month)[1]
     week = 5 if tm.day + 7 > dim else (tm.day - 1) // 7 + 1
-    return [0, tm.month, (tm.weekday() + 1) % 7, week, tm.hour, tm.minute, tm.second, 0]
+    return [0, tm.month, (tm.weekday() + 1) % 7, week, tm.hour, tm.minute, tm.second, ms]
 
 
 def year_tzi(zone, year, utc, partial=None):
@@ -87,6 +92,12 @@ def year_tzi(zone, year, utc, partial=None):
     if not ch:       # Windows keeps a DaylightBias of -60 in the zones without DST (not in UTC's)
         return [-first // 60, 0, 0 if utc else -60], zero, zero
     jan1 = [0, 1, (datetime.date(year, 1, 1).weekday() + 1) % 7, 1, 0, 0, 0, 0]   # the year's start as a rule date
+    if len(ch) == 1:
+        # Single mid-year permanent offset shift (e.g. Altai 2016: UTC+6 -> UTC+7 on Mar 27):
+        # Windows sets Bias to the new permanent offset, StandardDate to the shift date, and
+        # DaylightDate=Jan 1 with DaylightBias = old - new (may be positive, e.g. +60).
+        t, b, a = ch[0]
+        return [-a // 60, 0, -(b - a) // 60], rule(t, b), jan1
     std = min(c[2] for c in ch + [(0, 0, first)])
     dst = max(c[2] for c in ch + [(0, 0, first)])
     to_std = [rule(t, b) for t, b, a in ch if a == std] or [jan1]   # one change (a new offset): Windows' 1 January form

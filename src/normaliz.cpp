@@ -47,7 +47,7 @@ static int estimate(int form, int n)
 }
 static bool valid_form(int form) { return form == 1 || form == 2 || form == 5 || form == 6 || form == 13; }
 /* normalize n units (terminator included when the caller gave -1); > dstlen: the length needed */
-static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, DWORD *err)
+static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, DWORD *err, bool incl_nul = false)
 {
     *err = 0;
     /* Find the first unpaired surrogate (if any). Windows streams output into dst, so if the valid
@@ -75,13 +75,23 @@ static int normalize(int form, const WCHAR *src, int n, WCHAR *dst, int dstlen, 
             int mult = (form == 1 || form == 2) ? 3 : 18;
             int lo = std::min(dstlen, bad_idx);
             if (lo > 0 && ascii(src, bad_idx)) memmove(dst, src, (size_t)lo * 2);
-            /* Windows estimates overflow on remaining units (excluding trailing NUL on C/D, or +1 on KC/KD). */
+            /* Windows estimates overflow on remaining units (excluding implicit NUL when srclen < 0). */
             int rem = n - lo;
-            int est = (form == 1 || form == 2) ? (lo + 1 + rem * mult) : (lo + (rem > 1 ? rem - 1 : rem) * mult);
+            int rem_kc = (incl_nul && rem > 1) ? rem - 1 : rem;
+            int est = (form == 1 || form == 2) ? (lo + 1 + rem * mult) : (lo + rem_kc * mult);
             return est > pfx_out ? est : pfx_out;
         }
         *err = ERROR_NO_UNICODE_TRANSLATION_;
         return bad_ret;
+    }
+    if (form == 13) {
+        /* IDNA Nameprep (form 13): embedded NULs and bidi isolates (U+2066..U+2069) fail with NO_UNICODE_TRANSLATION. */
+        for (int i = 0; i < n; i++) {
+            if ((src[i] == 0 && i + 1 < n) || (src[i] >= 0x2066 && src[i] <= 0x2069)) {
+                *err = ERROR_NO_UNICODE_TRANSLATION_;
+                return i;
+            }
+        }
     }
     if (ascii(src, n)) { if (n <= dstlen) memmove(dst, src, (size_t)n * 2); return n; }
     const UNormalizer2 *norm = form_instance(form);
@@ -120,7 +130,7 @@ static WINAPI int tt_NormalizeString(int form, const WCHAR *src, int srclen, WCH
     if (!n) { tt_set_last_error(0); return 0; }
     if (!dstlen || !dst) { tt_set_last_error(0); return estimate(form, n); }
     DWORD err;
-    int out = normalize(form, src, n, dst, dstlen, &err);
+    int out = normalize(form, src, n, dst, dstlen, &err, srclen < 0);
     if (err) { tt_set_last_error(err); return -out; }
     if (out > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return -out; }
     tt_set_last_error(0);
@@ -135,7 +145,7 @@ static WINAPI NTSTATUS tt_RtlNormalizeString(ULONG form, const WCHAR *src, int s
     if (!n) { *dstlen = 0; return 0; }
     if (!dst || !*dstlen) { *dstlen = estimate((int)form, n); return 0; }
     DWORD err;
-    int out = normalize((int)form, src, n, dst, *dstlen, &err);
+    int out = normalize((int)form, src, n, dst, *dstlen, &err, false);
     if (err == ERROR_NO_UNICODE_TRANSLATION_) { *dstlen = out; return (NTSTATUS)0xC0000717; }   /* STATUS_NO_UNICODE_TRANSLATION */
     if (err) return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
     if (out > *dstlen) { *dstlen = out; return (NTSTATUS)0xC0000023; }
@@ -229,6 +239,121 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
         uidna_close(h);
         uint32_t errs = info.errors;
         if (!(flags & 2)) errs &= ~(UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN | UIDNA_ERROR_HYPHEN_3_4);
+        if ((flags & 1 /* IDN_ALLOW_UNASSIGNED */) && (errs & (UIDNA_ERROR_DISALLOWED | UIDNA_ERROR_INVALID_ACE_LABEL | UIDNA_ERROR_PUNYCODE))) {
+            /* UTS#46 replaces unassigned code points with U+FFFD; Win11 allows them with IDN_ALLOW_UNASSIGNED via RFC 3492 Punycode. */
+            auto adapt = [](uint32_t delta, uint32_t numpoints, bool first) -> uint32_t {
+                delta = first ? delta / 700u : delta / 2u;
+                delta += delta / numpoints;
+                uint32_t k = 0;
+                for (; delta > 455u; k += 36u) delta /= 35u;
+                return k + (36u * delta) / (delta + 38u);
+            };
+            auto puny_enc = [&](const std::vector<UChar32> &cps, std::vector<WCHAR> &dst_out) -> bool {
+                size_t start = dst_out.size();
+                dst_out.push_back('x'); dst_out.push_back('n'); dst_out.push_back('-'); dst_out.push_back('-');
+                uint32_t h = 0, b = 0;
+                for (UChar32 c : cps) if (c < 0x80) { dst_out.push_back((WCHAR)c); h++; b++; }
+                if (b) dst_out.push_back('-');
+                uint32_t ncp = 128, delta = 0, bias = 72;
+                while (h < cps.size()) {
+                    uint32_t m = 0x110000u;
+                    for (UChar32 c : cps) if ((uint32_t)c >= ncp && (uint32_t)c < m) m = (uint32_t)c;
+                    if (m - ncp > (0xFFFFFFFFu - delta) / (h + 1)) return false;
+                    delta += (m - ncp) * (h + 1);
+                    ncp = m;
+                    for (UChar32 c : cps) {
+                        if ((uint32_t)c < ncp) { if (++delta == 0) return false; }
+                        else if ((uint32_t)c == ncp) {
+                            uint32_t q = delta;
+                            for (uint32_t k = 36; ; k += 36) {
+                                uint32_t t = k <= bias ? 1u : (k >= bias + 26u ? 26u : k - bias);
+                                if (q < t) break;
+                                uint32_t d = t + ((q - t) % (36u - t));
+                                dst_out.push_back((WCHAR)(d < 26 ? 'a' + d : '0' + (d - 26)));
+                                q = (q - t) / (36u - t);
+                            }
+                            dst_out.push_back((WCHAR)(q < 26 ? 'a' + q : '0' + (q - 26)));
+                            bias = adapt(delta, h + 1, h == b);
+                            delta = 0;
+                            h++;
+                        }
+                    }
+                    delta++; ncp++;
+                }
+                return (dst_out.size() - start) <= 63;
+            };
+            auto puny_dec = [&](const WCHAR *s, int slen, std::vector<WCHAR> &dst_out) -> bool {
+                std::vector<UChar32> out_cp;
+                int delim = -1;
+                for (int i = slen - 1; i >= 0; i--) if (s[i] == '-') { delim = i; break; }
+                for (int i = 0; i < delim; i++) { if (s[i] >= 0x80) return false; out_cp.push_back(s[i]); }
+                uint32_t ncp = 128, bias = 72, idx = 0;
+                for (int pos = delim + 1; pos < slen; ) {
+                    uint32_t oldi = idx, w = 1;
+                    for (uint32_t k = 36; ; k += 36) {
+                        if (pos >= slen) return false;
+                        WCHAR ch = s[pos++];
+                        uint32_t d = (ch >= 'a' && ch <= 'z') ? (uint32_t)(ch - 'a')
+                                   : (ch >= 'A' && ch <= 'Z') ? (uint32_t)(ch - 'A')
+                                   : (ch >= '0' && ch <= '9') ? (uint32_t)(ch - '0' + 26) : 36u;
+                        if (d >= 36u || d > (0xFFFFFFFFu - idx) / w) return false;
+                        idx += d * w;
+                        uint32_t t = k <= bias ? 1u : (k >= bias + 26u ? 26u : k - bias);
+                        if (d < t) break;
+                        if (w > 0xFFFFFFFFu / (36u - t)) return false;
+                        w *= (36u - t);
+                    }
+                    uint32_t sz = (uint32_t)out_cp.size() + 1;
+                    bias = adapt(idx - oldi, sz, oldi == 0);
+                    if (idx / sz > 0x10FFFFu - ncp) return false;
+                    ncp += idx / sz;
+                    idx %= sz;
+                    if (u_charType((UChar32)ncp) == U_PRIVATE_USE_CHAR || (ncp >= 0xD800 && ncp <= 0xDFFF)) return false;
+                    out_cp.insert(out_cp.begin() + idx, (UChar32)ncp);
+                    idx++;
+                }
+                for (UChar32 c : out_cp) {
+                    if (c <= 0xFFFF) dst_out.push_back((WCHAR)c);
+                    else { dst_out.push_back((WCHAR)U16_LEAD(c)); dst_out.push_back((WCHAR)U16_TRAIL(c)); }
+                }
+                return true;
+            };
+            std::vector<WCHAR> fallback;
+            bool ok = true;
+            for (int i = 0; i <= n && ok; ) {
+                int j = i;
+                while (j < n && src[j] != '.' && src[j] != 0x3002 && src[j] != 0xFF0E && src[j] != 0xFF61) j++;
+                if (i > 0) fallback.push_back('.');
+                if (j == i) { if (j < n) ok = false; break; }
+                if (to_ascii) {
+                    std::vector<UChar32> cps;
+                    bool non_ascii = false;
+                    for (int k = i; k < j; k++) {
+                        UChar32 c = src[k];
+                        if (U16_IS_LEAD(c) && k + 1 < j && U16_IS_TRAIL(src[k + 1])) c = U16_GET_SUPPLEMENTARY(c, src[++k]);
+                        else if (c >= 0xD800 && c <= 0xDFFF) { ok = false; break; }
+                        if (u_charType(c) == U_PRIVATE_USE_CHAR || (c >= 0x2066 && c <= 0x2069)) { ok = false; break; }
+                        if (c < 0x80 && c >= 'A' && c <= 'Z') c += 32;
+                        if (c >= 0x80) non_ascii = true;
+                        cps.push_back(c);
+                    }
+                    if (!ok) break;
+                    if (!non_ascii) {
+                        if (cps.size() > 63) { ok = false; break; }
+                        for (UChar32 c : cps) fallback.push_back((WCHAR)c);
+                    } else if (!puny_enc(cps, fallback)) { ok = false; break; }
+                } else {
+                    int llen = j - i;
+                    if (llen > 4 && (src[i] | 0x20) == 'x' && (src[i + 1] | 0x20) == 'n' && src[i + 2] == '-' && src[i + 3] == '-') {
+                        if (!puny_dec(src + i + 4, llen - 4, fallback)) { ok = false; break; }
+                    } else {
+                        for (int k = i; k < j; k++) fallback.push_back(src[k]);
+                    }
+                }
+                i = j + 1;
+            }
+            if (ok && !fallback.empty()) { buf.swap(fallback); out = (int)buf.size(); errs = 0; e = U_ZERO_ERROR; }
+        }
         if (U_FAILURE(e) || errs) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     }
 copy:
@@ -287,7 +412,7 @@ static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR 
         tmp.resize((size_t)out);
         out = normalize(13, s, len, tmp.data(), (int)tmp.size(), &err);
     }
-    if (err) { tt_set_last_error(err); return 0; }
+    if (err) { tt_set_last_error(err == ERROR_NO_UNICODE_TRANSLATION_ ? ERROR_INVALID_NAME_ : err); return 0; }
     if (!nameprep_labels_ok(tmp.data(), out, f)) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     if (!dn) return out;
     if (out > dn) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }

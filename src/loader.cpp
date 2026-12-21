@@ -364,6 +364,7 @@ static void module_link(tt_module *m)
     LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)tt_heap_alloc(sizeof *dag, true);
     if (dag) {
         dag->Modules.Flink = dag->Modules.Blink = &dag->Modules;
+        dag->LoadCount = (m == tt_main_module || m->pinned) ? -1 : (LONG)m->refcount;
         dag->State = (m->builtin || m->initialized) ? LdrModulesReadyToRun : LdrModulesMapped;
         list_append(&dag->Modules, &e->NodeModuleLink);
         e->DdagNode = dag;
@@ -373,7 +374,8 @@ static void module_link(tt_module *m)
     list_append(&ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
     ldr_addr_insert(e);
     m->ldr = e;
-    tt_module_sync_loadcount(m);
+    sync_loadcount(m);
+    if (dag) __atomic_store_n(&dag->LoadCount, (m == tt_main_module || m->pinned) ? -1 : (LONG)(m->refcount > 0 ? m->refcount : 1), __ATOMIC_RELEASE);
 }
 
 void tt_ldr_rehash_module(tt_module *m)
@@ -5334,7 +5336,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     } else if (!by_path) {
         m = find_live_module_by_name_locked(name);
     }
-    if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (m && !module_dying(m)) { int prev = m->refcount++; sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
     m = NULL;
     if (sxs_redirect) { name = sxs_path; by_path = true; }
 
@@ -5369,7 +5371,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                             o = tt::find_module_by_addr_locked(ib);
                     }
                     free(rp);
-                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; sync_loadcount(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -5408,7 +5410,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
                 if (!by_path) m = find_live_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (m && !module_dying(m)) { int prev = m->refcount++; sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
                 m = NULL;
                 if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
             }
@@ -5449,7 +5451,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                     o = tt::find_module_by_addr_locked(ib);
             }
             free(rp);
-            if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o && !o->builtin && !module_dying(o)) { o->refcount++; sync_loadcount(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -5589,7 +5591,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             if (!no_resolve) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if (((builtin_group(lname) && ovr != 'n') && (by_path || allow_sys_builtin)) || only_builtin) {
-        if ((m = builtin_by_lname(lname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
+        if ((m = builtin_by_lname(lname))) { int prev = m->refcount++; sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {
             m = builtin_module(lname, ags_file);
             new_builtin = true;
@@ -5720,7 +5722,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
             t->refcount++;
-            tt_module_sync_loadcount(t);
+            sync_loadcount(t);
             fwd_sink->push_back({ owner, t, false });
         }
     }
@@ -7673,6 +7675,49 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         if (!m->import_deps) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; rollback_deps(); return false; }
         memcpy(m->import_deps, loaded_deps.data(), loaded_deps.size() * sizeof *m->import_deps);
         m->nimport_deps = (int)loaded_deps.size();
+        /* Populate Win11 LDR_DDAG_NODE Dependencies / IncomingDependencies circular single-lists
+         * (skipping permanently-pinned kernel32/kernelbase/ntdll, matching Windows LdrpSnapModule). */
+        if (m->ldr && m->ldr->DdagNode) {
+            struct LDR_DEP_ {
+                struct SLE { SLE *Next; } to_entry;
+                LDR_DDAG_NODE *to;
+                SLE from_entry;
+                LDR_DDAG_NODE *from;
+            };
+            auto csl_append = [](PVOID *tail_slot, LDR_DEP_::SLE *node) {
+                LDR_DEP_::SLE *tail = (LDR_DEP_::SLE *)*tail_slot;
+                if (!tail) { node->Next = node; }
+                else { node->Next = tail->Next; tail->Next = node; }
+                *tail_slot = node;
+            };
+            LDR_DDAG_NODE *from_dag = m->ldr->DdagNode;
+            for (tt_module *dep : loaded_deps) {
+                if (!dep || !dep->ldr || !dep->ldr->DdagNode) continue;
+                if (dep->pinned ||
+                    !strcasecmp(dep->name, "ntdll.dll") || !strcasecmp(dep->name, "ntdll") ||
+                    !strcasecmp(dep->name, "kernel32.dll") || !strcasecmp(dep->name, "kernel32") ||
+                    !strcasecmp(dep->name, "kernelbase.dll") || !strcasecmp(dep->name, "kernelbase"))
+                    continue;
+                LDR_DDAG_NODE *to_dag = dep->ldr->DdagNode;
+                bool dup = false;
+                if (LDR_DEP_::SLE *t = (LDR_DEP_::SLE *)from_dag->DependenciesTail) {
+                    LDR_DEP_::SLE *cur = t;
+                    do {
+                        cur = cur->Next;
+                        LDR_DEP_ *ld = (LDR_DEP_ *)cur;
+                        if (ld->to == to_dag) { dup = true; break; }
+                    } while (cur != t);
+                }
+                if (dup) continue;
+                LDR_DEP_ *ld = (LDR_DEP_ *)tt_heap_alloc(sizeof *ld, true);
+                if (!ld) break;
+                ld->to = to_dag;
+                ld->from = from_dag;
+                csl_append(&from_dag->DependenciesTail, &ld->to_entry);
+                csl_append(&to_dag->IncomingDependenciesTail, &ld->from_entry);
+                __atomic_store_n(&to_dag->LoadCount, (dep == tt_main_module || dep->pinned) ? -1 : (LONG)(dep->refcount > 0 ? dep->refcount : 1), __ATOMIC_RELEASE);
+            }
+        }
     }
     return true;
 }

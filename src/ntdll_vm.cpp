@@ -902,7 +902,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             ssize_t got_r = tt_pread_some(f->u.file.fd, dos, sizeof dos, 0);
             size_t got = got_r > 0 ? (size_t)got_r : 0;
             if (got < 2 || dos[0] != 'M' || dos[1] != 'Z') return finish(ST_INVALID_IMAGE_NOT_MZ);
-            if (got < sizeof dos) return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
+            if (got < sizeof dos) return finish((NTSTATUS)0xC0000130 /* STATUS_INVALID_IMAGE_PROTECT */);
             uint32_t lfanew = 0;
             memcpy(&lfanew, dos + 0x3C, 4);
             uint8_t sig[0x40] = {};
@@ -913,12 +913,12 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             }
             if (sgot >= 2 && sig[0] == 'N' && sig[1] == 'E') {
                 uint8_t exetyp = sgot > 0x36 ? sig[0x36] : 0;
-                if (exetyp == 2) return finish((NTSTATUS)0xC0000130 /* STATUS_INVALID_IMAGE_WIN_16 */);
-                if (exetyp == 5) return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
+                if (exetyp == 2) return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_WIN_16 */);
+                if (exetyp == 5) return finish((NTSTATUS)0xC0000130 /* STATUS_INVALID_IMAGE_PROTECT */);
                 return finish((NTSTATUS)0xC000011B /* STATUS_INVALID_IMAGE_NE_FORMAT */);
             }
             if (sgot < 4 || memcmp(sig, "PE\0\0", 4) != 0)
-                return finish((NTSTATUS)0xC0000131 /* STATUS_INVALID_IMAGE_PROTECT */);
+                return finish((NTSTATUS)0xC0000130 /* STATUS_INVALID_IMAGE_PROTECT */);
             return finish(ST_INVALID_IMAGE_FORMAT);
         }
         bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;

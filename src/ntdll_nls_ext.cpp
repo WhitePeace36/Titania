@@ -512,39 +512,45 @@ static WINAPI NTSTATUS tt_RtlGetLocaleFileMappingAddress(void **ptr, DWORD *lcid
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ptr || !lcid) return ST_INVALID_PARAMETER;
-    /* Synthesize a valid minimal locale.nls mapping header on first call and cache it */
     static void *cached_map = nullptr;
     static DWORD cached_lcid = 0;
+    static LONGLONG cached_size = 0;
     static pthread_mutex_t map_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&map_lock);
     void *m = cached_map;
     DWORD lc = cached_lcid;
+    LONGLONG sz = cached_size;
     pthread_mutex_unlock(&map_lock);
     if (!m) {
-        void *nb = tt_heap_alloc(4096, true);
-        DWORD nlc = tt_nls_lcid(tt_nls_user());
-        if (nb) {
-            DWORD *hdr = (DWORD *)nb;
-            hdr[0] = 0x00010000u; /* FormatVersion */
-            hdr[1] = 0x00000040u; /* HeaderSize */
-            hdr[2] = 0x00000001u; /* LocaleCount */
-            hdr[3] = nlc;         /* DefaultLcid */
-        }
+        typedef NTSTATUS (WINAPI *init_nls_t)(void **, DWORD *, int64_t *);
+        static void *s_inls;
+        auto pInit = (init_nls_t)tt_cached_builtin(&s_inls, "ntdll", "NtInitializeNlsFiles");
+        void *nb = nullptr;
+        DWORD nlc = 0;
+        int64_t nsz = 0;
+        NTSTATUS ist = pInit ? pInit(&nb, &nlc, &nsz) : ST_NO_MEMORY;
+        if (ist != ST_SUCCESS || !nb) return ist ? ist : ST_NO_MEMORY;
         pthread_mutex_lock(&map_lock);
-        if (!cached_map && nb) {
+        if (!cached_map) {
             cached_map = nb;
             cached_lcid = nlc;
+            cached_size = nsz;
             nb = nullptr;
         }
         m = cached_map;
         lc = cached_lcid;
+        sz = cached_size;
         pthread_mutex_unlock(&map_lock);
-        if (nb) tt_heap_free(nb);
+        if (nb) {
+            typedef NTSTATUS (WINAPI *unmap_t)(HANDLE, void *);
+            static void *s_um;
+            if (auto pUnmap = (unmap_t)tt_cached_builtin(&s_um, "ntdll", "NtUnmapViewOfSection"))
+                pUnmap((HANDLE)(LONG_PTR)-1, nb);
+        }
     }
-    if (!m) return ST_NO_MEMORY;
     if (!tt_probe_write_val(ptr, m, &st)) return st;
     if (!tt_probe_write_val(lcid, lc, &st)) return st;
-    if (size && !tt_probe_write_val(size, (LONGLONG)4096, &st)) return st;
+    if (size && !tt_probe_write_val(size, sz, &st)) return st;
     return ST_SUCCESS;
 }
 
@@ -826,7 +832,7 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
     UNICODE_STRING d = {};
     if (!tt_probe_read_val(str, &d, &st)) return st;
     if (!tt_probe_write_range(str, sizeof(*str), &st)) return st;
-    if (lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED */) return ST_INVALID_PARAMETER_1;
+    if (lcid == 0 /* LOCALE_NEUTRAL */ || lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED */) return ST_INVALID_PARAMETER_1;
     const tt_nls_locale *loc = nullptr;
     if (lcid == 0x0C00 /* LOCALE_CUSTOM_DEFAULT */ || lcid == 0x0400 /* LOCALE_USER_DEFAULT */) loc = tt_nls_user();
     else if (lcid == 0x1400 /* LOCALE_CUSTOM_UI_DEFAULT */) loc = tt_nls_ui();
@@ -849,11 +855,11 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
         memcpy(str, &d, sizeof(d));
         return ST_SUCCESS;
     }
-    str->Length = (USHORT)bytes;
     if (d.MaximumLength < need) return ST_BUFFER_TOO_SMALL;
     if (!d.Buffer) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(d.Buffer, need, &st)) return st;
     memcpy(d.Buffer, name, need);
+    str->Length = (USHORT)bytes;
     return ST_SUCCESS;
 }
 
@@ -861,9 +867,39 @@ static WINAPI NTSTATUS tt_RtlLocaleNameToLcid(const WCHAR *name, DWORD *lcid, UL
 {
     NTSTATUS st = ST_SUCCESS;
     if (!lcid) return ST_INVALID_PARAMETER_2;
+    if (!name) return ST_INVALID_PARAMETER_1;   /* Win11: RtlLocaleNameToLcid rejects LOCALE_NAME_USER_DEFAULT (NULL) */
     size_t len = 0;
-    if (name && !tt_safe_wcsnlen(name, 256, &len)) return ST_ACCESS_VIOLATION;
+    if (!tt_safe_wcsnlen(name, 256, &len)) return ST_ACCESS_VIOLATION;
+    /* Reject LOCALE_NAME_SYSTEM_DEFAULT ("!x-sys-default-locale") */
+    if (len == 21 && name[0] == '!' && tt_nls_from_name(name) && (name[1] == 'x' || name[1] == 'X')) {
+        static const char sysdef[] = "!x-sys-default-locale";
+        bool match = true;
+        for (size_t i = 0; i < 21; i++) {
+            WCHAR c = name[i];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (WCHAR)sysdef[i]) { match = false; break; }
+        }
+        if (match) return ST_INVALID_PARAMETER_1;
+    }
     const tt_nls_locale *loc = tt_nls_from_name(name);
+    if (!loc && len > 0 && len < 128) {
+        /* Win11 accepts '_'/'-' interchangeably (e.g. "DE_de-PHONEB" -> "de-DE_phoneb"). */
+        WCHAR norm[128];
+        bool changed = false;
+        int last_sep = -1;
+        for (size_t i = 0; i < len; i++) {
+            WCHAR c = name[i];
+            if (c == '_') { c = '-'; changed = true; }
+            if (c == '-') last_sep = (int)i;
+            norm[i] = c;
+        }
+        norm[len] = 0;
+        if (changed) loc = tt_nls_from_name(norm);
+        if (!loc && last_sep > 0) {
+            norm[last_sep] = '_';
+            loc = tt_nls_from_name(norm);
+        }
+    }
     if (!loc) return ST_INVALID_PARAMETER_1;
     if (!(flags & 2u) && locale_is_neutral(loc)) return ST_INVALID_PARAMETER_1;
     DWORD id = tt_nls_lcid(loc);

@@ -1831,6 +1831,7 @@ struct tt_spawn_shared {
     /* the jobs this process is in, outer -> inner, as (holder process, the job's id there): written by our creator as it
      * assigns us (or the job holder's broker), read by our CreateProcess, which asks each holder (HB_JOB) */
     uint32_t job_n, job_owner[4], job_id[4];
+    uint32_t finalizing;                      /* set right before _exit(code) so pipe-EOF -> GetExitCodeProcess waits for exit_notify */
 };
 #define TT_SPAWN_APC_TAKEN 0x80000000u
 static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96 &&

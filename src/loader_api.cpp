@@ -91,11 +91,11 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
                 pthread_mutex_lock(&tt_loader_lock);
                 hooked_builtin_drop(m);
                 if (m->refcount > 0 && --m->refcount == 0) {
-                    tt_module_sync_loadcount(m);
+                    sync_loadcount(m);
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
                     if (m->ldr) m->ldr->EntryPoint = m->entry;
                 } else {
-                    tt_module_sync_loadcount(m);
+                    sync_loadcount(m);
                 }
                 pthread_mutex_unlock(&tt_loader_lock);
                 load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
@@ -124,7 +124,9 @@ static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1)
  * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
  * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
 #define ERROR_BAD_EXE_FORMAT 193
-namespace { struct datafile { uint8_t *base; size_t size; size_t map_size; bool imgres; datafile *next; }; }
+namespace { struct datafile { uint8_t *base; size_t size; size_t map_size; bool imgres; bool exclusive; datafile *next; }; }
+extern void tt_share_datafile_add_fd(const void *key, int fd);
+extern void tt_share_datafile_remove(const void *key);
 static datafile *datafiles;
 static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
 extern "C" { void tt_tls_unregister_module(tt_module *m); }
@@ -138,7 +140,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
-        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = NULL;
     if (bare) {
@@ -172,7 +174,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             if (b && b->builtin && b->refcount > 0 && nt_headers(b->base)->OptionalHeader.DataDirectory[2].Size) loaded = b;
         }
         free(rp);
-        if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
+        if (loaded) { loaded->refcount++; sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     free(path);
@@ -201,8 +203,10 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     }
     if (pe_ok && !imgres) {
         size_t map_size = (fsize + 0xFFFu) & ~(size_t)0xFFFu;
+        bool excl = (flags & 0x40 /* LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE */) != 0;
+        if (excl) tt_share_datafile_add_fd(file, fd);
         tt_memory_register_flags(file, map_size, 0x02 /* PAGE_READONLY */, 0x40000 /* MEM_MAPPED */, file, 32 /* file-backed */);
-        datafile *d = new datafile{ file, fsize, map_size, false, nullptr };
+        datafile *d = new datafile{ file, fsize, map_size, false, excl, nullptr };
         pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
         close(fd);
         tt_set_last_error(0);
@@ -236,7 +240,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             mprotect(img, map_size, PROT_READ);
             tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, img, 8);
             tt_image_view_meta_record_fd(fd, img, map_size);
-            datafile *d = new datafile{ img, size_image, map_size, true, nullptr };
+            datafile *d = new datafile{ img, size_image, map_size, true, false, nullptr };
             pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
             r = (HMODULE)((uintptr_t)img | 2);
             tt_set_last_error(0);
@@ -257,6 +261,7 @@ static bool free_datafile(HMODULE h)
         if ((*p)->base == base) { d = *p; *p = d->next; break; }
     pthread_mutex_unlock(&datafile_lock);
     if (!d) return false;
+    if (d->exclusive) tt_share_datafile_remove(d->base);
     if (d->imgres) tt_image_view_meta_forget(d->base);
     tt_memory_unregister_unmap(d->base, d->map_size);
     delete d;
@@ -628,10 +633,10 @@ void tt_loader::release_module(tt_module *m)
 {
     if (m->unloading) return;
     module_releases++;
-    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
+    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; sync_loadcount(m); return; }
     if (m->builtin) {
         if (m->refcount > 0 && --m->refcount == 0) {
-            tt_module_sync_loadcount(m);
+            sync_loadcount(m);
             bool was_hooked = hooked_builtin_drop(m);
             if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && was_hooked) {
                 typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
@@ -643,11 +648,11 @@ void tt_loader::release_module(tt_module *m)
             if (m->ldr) m->ldr->EntryPoint = m->entry;
             return;
         }
-        tt_module_sync_loadcount(m);
+        sync_loadcount(m);
         return;
     }
-    if (--m->refcount > 0) { tt_module_sync_loadcount(m); return; }
-    tt_module_sync_loadcount(m);
+    if (--m->refcount > 0) { sync_loadcount(m); return; }
+    sync_loadcount(m);
     unload_module(m);
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
@@ -910,7 +915,7 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
         if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
             if (flags & 1 /* PIN */) m->pinned = true;
             else m->refcount++;
-            tt_module_sync_loadcount(m);
+            sync_loadcount(m);
         } else if (!null_name) {
             h = NULL;
         }
@@ -1782,24 +1787,26 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
 {
     DWORD pid;
+    tt::Ref proc_obj;
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
-        tt::Ref o = tt::handle(process, TT_OBJ_PROCESS);
-        if (!o) { if (err) *err = ERROR_INVALID_HANDLE; return NULL; }
+        proc_obj = tt::handle(process, TT_OBJ_PROCESS);
+        if (!proc_obj) { if (err) *err = ERROR_INVALID_HANDLE; return NULL; }
         if (!tt_process_access_ok(process, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
             if (err) *err = ERROR_ACCESS_DENIED;
             return NULL;
         }
         extern bool tt_spawn_ended(HANDLE h);
         if (tt_spawn_ended(process)) {
-            if (native && o->u.process.image) return tt_u2w(o->u.process.image, -1);
+            if (native && proc_obj->u.process.image) return tt_u2w(proc_obj->u.process.image, -1);
             if (err) *err = 31 /* ERROR_GEN_FAILURE */;
             return NULL;
         }
-        pid = (DWORD)o->u.process.pid;
+        pid = (DWORD)proc_obj->u.process.pid;
     }
     WCHAR *img = tt_process_image_path(pid);
+    if (!img && proc_obj && proc_obj->u.process.image) img = tt_u2w(proc_obj->u.process.image, -1);
     if (!img && err) *err = ERROR_ACCESS_DENIED;
     return img;
 }

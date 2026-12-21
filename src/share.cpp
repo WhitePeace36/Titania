@@ -909,6 +909,39 @@ void tt_share_image_remove(const void *key)
     count(e, B_OPEN, -1); count(e, B_DENY + 1, -1); count(e, B_IMAGE, -1);
     release(e);
 }
+static std::vector<image_hold> df_excl;
+void tt_share_datafile_add_fd(const void *key, int fd)
+{
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
+    entry *e = attach(st.st_dev, st.st_ino);
+    if (!e) return;
+    count(e, B_OPEN, 1); count(e, B_DENY + 1, 1);
+    entry_ref(e);
+    {
+        tt::ScopedWrLock wl(share_rwlock);
+        df_excl.push_back({ key, e });
+    }
+    release(e);
+}
+void tt_share_datafile_remove(const void *key)
+{
+    entry *e = nullptr;
+    {
+        tt::ScopedWrLock wl(share_rwlock);
+        for (size_t i = 0; i < df_excl.size(); i++) {
+            if (df_excl[i].key != key) continue;
+            e = df_excl[i].e;
+            df_excl[i] = df_excl.back(); df_excl.pop_back();
+            break;
+        }
+    }
+    if (!e) return;
+    entry_lock(e);
+    guard(e->fd);
+    count(e, B_OPEN, -1); count(e, B_DENY + 1, -1);
+    release(e);
+}
 
 /* process exit: the cached lock files nobody else uses go (never waits: a stopped thread may hold
  * the lock, another process the guard) */

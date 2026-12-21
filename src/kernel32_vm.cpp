@@ -634,8 +634,10 @@ static region_node *region_insert(region r)
     avl_rebalance(p);
     return n;
 }
-static void region_erase(region_node *z)
+static void ws_evict_remove_locked(uintptr_t a, uintptr_t e);
+static void region_erase(region_node *z, bool merge = false)
 {
+    if (!merge) ws_evict_remove_locked((uintptr_t)z->r.base, (uintptr_t)(z->r.base + z->r.size));
     region_node *rebal = NULL;
     if (!z->left || !z->right) {
         region_node *ch = z->left ? z->left : z->right, *p = z->parent;
@@ -719,7 +721,7 @@ static region_node *region_merge_prev(region_node *n)
     region_node *p = region_prev(n);
     if (p && region_can_merge(p->r, n->r)) {
         rput(p->r.size, p->r.size + n->r.size);
-        region_erase(n);
+        region_erase(n, true);
         return p;
     }
     return n;
@@ -730,7 +732,7 @@ static void region_merge_next(region_node *n)
     region_node *nxt = region_next(n);
     if (nxt && region_can_merge(n->r, nxt->r)) {
         rput(n->r.size, n->r.size + nxt->r.size);
-        region_erase(nxt);
+        region_erase(nxt, true);
     }
 }
 
@@ -742,6 +744,7 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t
     if (!len) return;
     uint8_t *end = a + len;
     if (end < a) return;
+    if (state) ws_evict_remove_locked((uintptr_t)a, (uintptr_t)end);
     region_node *n = region_first_ending_above(a);
     region_node *last_mod = NULL;
     while (n && n->r.base < end) {
@@ -844,6 +847,51 @@ static uintptr_t hguard_lifted[4]; static unsigned hguard_nlifted;   /* pages wh
 struct host_noacc { uintptr_t lo, hi; };
 static host_noacc hnoacc[256]; static int nhnoacc;
 static int vm_host_noacc;   /* atomic: whether hnoacc has ever been used */
+/* Pages evicted from the working set by VirtualProtect(PAGE_NOACCESS) -> accessible protection: kept
+ * PROT_NONE until first touch (tt_vm_fault restores real prot) so QueryWorkingSetEx reports Valid=0. */
+static host_noacc ws_evict[256]; static int nws_evict;
+static int vm_ws_evicted;   /* atomic: count of active ws_evict ranges */
+static int ws_evict_find(uintptr_t a)
+{
+    for (int k = 0; k < nws_evict; k++) if (a >= ws_evict[k].lo && a < ws_evict[k].hi) return k;
+    return -1;
+}
+static void ws_evict_remove_locked(uintptr_t a, uintptr_t e)
+{
+    if (!nws_evict) return;
+    for (int k = 0; k < nws_evict; k++) {
+        host_noacc g = ws_evict[k];
+        if (g.hi <= a || g.lo >= e) continue;
+        if (g.lo < a && e < g.hi) {
+            ws_evict[k].hi = a;
+            if (nws_evict < (int)(sizeof ws_evict / sizeof ws_evict[0])) ws_evict[nws_evict++] = (host_noacc){ e, g.hi };
+        } else if (g.lo < a) ws_evict[k].hi = a;
+        else if (e < g.hi) ws_evict[k].lo = e;
+        else { ws_evict[k] = ws_evict[--nws_evict]; k--; }
+    }
+    __atomic_store_n(&vm_ws_evicted, nws_evict, __ATOMIC_RELEASE);
+}
+static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
+{
+    ws_evict_remove_locked(a, e);
+    for (int k = 0; k < nws_evict; k++) {
+        if (ws_evict[k].hi == a) { a = ws_evict[k].lo; ws_evict[k] = ws_evict[--nws_evict]; k--; }
+        else if (ws_evict[k].lo == e) { e = ws_evict[k].hi; ws_evict[k] = ws_evict[--nws_evict]; k--; }
+    }
+    if (nws_evict >= (int)(sizeof ws_evict / sizeof ws_evict[0])) return false;
+    ws_evict[nws_evict++] = (host_noacc){ a, e };
+    __atomic_store_n(&vm_ws_evicted, nws_evict, __ATOMIC_RELEASE);
+    return true;
+}
+bool tt_vm_page_ws_evicted(const void *va)
+{
+    if (!__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return false;
+    uintptr_t p = (uintptr_t)va & ~(uintptr_t)0xFFF;
+    bool ev = false;
+    auto look = [&] { ev = ws_evict_find(p) >= 0; return true; };
+    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
+    return ev;
+}
 static int hnoacc_find(uintptr_t a)
 {
     for (int k = 0; k < nhnoacc; k++) if (a >= hnoacc[k].lo && a < hnoacc[k].hi) return k;
@@ -1343,6 +1391,36 @@ static bool fault_now_ok(void *addr, int write)
 static bool rview_fault(void *addr, int write);
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
 {
+    if (__builtin_expect(__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE) != 0, 0) &&
+        __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+        uintptr_t pg = (uintptr_t)addr & ~(uintptr_t)0xFFF;
+        bool in_ws = false;
+        if (!vm_read([&] { in_ws = ws_evict_find(pg) >= 0; return true; })) in_ws = true;
+        if (in_ws) {
+            mem_lock_enter();
+            if (ws_evict_find(pg) >= 0) {
+                ws_evict_remove_locked(pg, pg + 4096);
+                region_node *n = region_find((void *)pg);
+                bool ok = false;
+                if (n && n->r.state == MEM_COMMIT) {
+                    bool dirty = (n->r.flags & 64) != 0;
+                    bool cow_ro = (n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && !dirty;
+                    mprotect((void *)pg, 4096, win_to_prot_cow(n->r.prot, cow_ro));
+                    if (write && cow_candidate(n->r)) {
+                        region_in_fault = true;
+                        ok = cow_fault_locked(addr);
+                        region_in_fault = false;
+                    } else {
+                        ok = fault_now_ok(addr, write);
+                    }
+                }
+                mem_lock_leave();
+                if (ok) return 3;
+            } else {
+                mem_lock_leave();
+            }
+        }
+    }
     bool guards = __atomic_load_n(&vm_guards, __ATOMIC_RELAXED), cow_on = write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED);
     if ((guards || cow_on) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
         bool g = false, cow = false, now_ok = false;
@@ -1460,7 +1538,7 @@ static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD typ
     region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
     /* images: Windows reports the protection the image section was mapped with, PAGE_EXECUTE_WRITECOPY (bug: each section's own) */
     region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT, flags });
-    if (type == 0x40000 /* MEM_MAPPED */ && ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)) {
+    if ((type == 0x40000 /* MEM_MAPPED */ || type == MEM_IMAGE) && ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)) {
         mprotect(base, size, win_to_prot_cow(prot, true));
         region_ensure_slack_locked();
     }
@@ -4680,12 +4758,20 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             if (e == ENOMEM) return (NTSTATUS)0xC0000017;
             return (NTSTATUS)0xC000000D;
         }
+        ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
+        if ((old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) && len <= 0x10000u) {
+            /* Win11: restoring access after PAGE_NOACCESS leaves pages non-resident until touched (QueryWorkingSetEx Valid=0). */
+            if (ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len)))
+                mprotect(a, len, PROT_NONE);
+        }
         region_set(a, len, sp, 0);
     } else if (int err_save = protect_range_locked(n, a, len, 0, slice_prot)) {
         mem_lock_leave();
         if (err_save == EACCES) return (NTSTATUS)0xC000004E;
         if (err_save == ENOMEM) return (NTSTATUS)0xC0000017;
         return (NTSTATUS)0xC000000D;
+    } else {
+        ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
     }
     region_ensure_slack_locked();
     mem_lock_leave();

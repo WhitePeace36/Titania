@@ -398,13 +398,25 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
         return ST_INFO_LENGTH_MISMATCH;
     }
     NTSTATUS pst = 0;
+#if TT_64
+    /* Win11 26100 x64 updates Length, MaximumLength (= Length + 2), and *ret before copying to Buffer,
+     * so even a faulting Buffer leaves them set. */
+    pi.ImageName.Length = (USHORT)(need - 2);
+    pi.ImageName.MaximumLength = need;
+    memcpy(buf, &pi, sizeof pi);
+    if (ret) memcpy(ret, &sz, sizeof sz);
+    if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
+    memcpy(pi.ImageName.Buffer, img.c_str(), need);
+    return ST_SUCCESS;
+#else
+    if (ret) memcpy(ret, &sz, sizeof sz);
     if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
     memcpy(pi.ImageName.Buffer, img.c_str(), need);
     pi.ImageName.Length = (USHORT)(need - 2);
-    /* Win11 26100 preserves caller's ImageName.MaximumLength on success */
+    pi.ImageName.MaximumLength = need;
     memcpy(buf, &pi, sizeof pi);
-    if (ret) memcpy(ret, &sz, sizeof sz);
     return ST_SUCCESS;
+#endif
 }
 
 /* SYSTEM_BOOT_ENVIRONMENT_INFORMATION { GUID BootIdentifier; FIRMWARE_TYPE FirmwareType; ULONGLONG BootFlags; } */

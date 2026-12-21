@@ -1962,6 +1962,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                     std_inherit[i] = (uint32_t)(uintptr_t)usv;
                     if (in_inh(std_inherit[i])) std_fd[i] = fd_of(usv);
                 }
+            } else if (is_cui && opt.has_pcon && !opt.detached) {
+                /* Win10/11: CUI + pseudoconsole + STARTF_USESTDHANDLES + bInheritHandles=FALSE
+                 * falls back to the pseudoconsole's default console handles (FILE_TYPE_CHAR). */
+                std_explicit = false;
             }
         } else if (!opt.detached) {
             auto export_cui_std = [&](HANDLE usv, uint32_t hv, DWORD *err_out) -> bool {
@@ -1997,10 +2001,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                     if (in_inh(hv)) std_fd[i] = fd_of(usv);
                 }
             } else if (is_cui) {
-                /* Win10/11 CUI child without STARTF_USESTDHANDLES and bInheritHandles=FALSE implicitly duplicates valid parent std handles */
+                /* Win10/11 CUI child without STARTF_USESTDHANDLES and bInheritHandles=FALSE implicitly duplicates valid
+                 * parent std handles; with a pseudoconsole, console/invalid/NULL parent std handles fall back to the
+                 * pseudoconsole's default FILE_TYPE_CHAR handles instead of inheriting parent's console or NULL. */
+                int exported = 0;
                 for (int i = 0; i < 3; i++) {
                     HANDLE sv = resolve_std(tt_std_handle(i));
                     if (!sv || sv == INVALID_HANDLE_VALUE) continue;
+                    if (opt.has_pcon && is_console_std(sv)) continue;
                     HANDLE usv = tt_handle_untag(sv);
                     if (!usv || (intptr_t)usv < 0) continue;
                     uint32_t hv = (uint32_t)(uintptr_t)usv;
@@ -2011,7 +2019,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                     }
                     std_inherit[i] = hv;
                     std_fd[i] = fd_of(usv);
+                    exported++;
                 }
+                if (opt.has_pcon && !exported) std_explicit = false;
             }
         }
     }
@@ -2762,9 +2772,19 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
     if (err) { tt_set_last_error(err == ERROR_NOT_SUPPORTED ? ERROR_INVALID_PARAMETER : rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
     return TRUE;
 }
+struct pending_rt_op { pid_t pid; DWORD tid; bool resume; bool byid; };
+static pthread_mutex_t g_pending_rt_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<pending_rt_op> g_pending_rt_ops;
+
 DWORD tt_rthread_suspend(tt_object *t, bool resume)
 {
     if (t->u.thread.byid) {
+        pid_t rpid = t->u.thread.proc ? t->u.thread.proc->u.process.pid : 0;
+        if (rpid > 0 && tt_proc_stopped(rpid)) {
+            tt::ScopedLock l(g_pending_rt_lock);
+            g_pending_rt_ops.push_back({ rpid, tt_rthread_tid(t), resume, true });
+            return 1;
+        }
         DWORD out = 0, err = byid_call(t, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, 0, 0, &out);
         if (err) { if (resume && rthread_gone(t)) return 0; tt_set_last_error(err); return (DWORD)-1; }
         return out;
@@ -2783,6 +2803,11 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         /* not started yet and not suspended: nobody else can have suspended it (the handle is ours alone, the child
          * cannot suspend it before it runs), so 0 at once (review 106 R3: it waited for the child's start) */
         if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) <= TT_MAIN_READY) return 0;
+    }
+    if (tt_proc_stopped(p->u.process.pid)) {
+        tt::ScopedLock l(g_pending_rt_lock);
+        g_pending_rt_ops.push_back({ p->u.process.pid, 0, resume, false });
+        return 1;
     }
     if (rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     DWORD local = 0;
@@ -2812,10 +2837,31 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
 void tt_spawn_resume_process(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    if (!o || !o->u.process.shared) return;
-    tt_spawn_shared *sh = o->u.process.shared;
-    if (__atomic_fetch_and(&sh->suspended, ~2u, __ATOMIC_ACQ_REL) & 2u) {
-        if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+    if (!o) return;
+    pid_t pid = o->u.process.pid;
+    if (o->u.process.shared) {
+        tt_spawn_shared *sh = o->u.process.shared;
+        if (__atomic_fetch_and(&sh->suspended, ~2u, __ATOMIC_ACQ_REL) & 2u) {
+            if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+        }
+    }
+    std::vector<pending_rt_op> replay;
+    {
+        tt::ScopedLock l(g_pending_rt_lock);
+        for (size_t i = 0; i < g_pending_rt_ops.size(); ) {
+            if (g_pending_rt_ops[i].pid == pid) {
+                replay.push_back(g_pending_rt_ops[i]);
+                g_pending_rt_ops.erase(g_pending_rt_ops.begin() + (ptrdiff_t)i);
+            } else i++;
+        }
+    }
+    if (!replay.empty()) {
+        for (int i = 0; i < 200 && tt_proc_stopped(pid); i++) usleep(500);
+        for (const pending_rt_op &op : replay) {
+            DWORD out = 0;
+            if (op.byid) tt_hbroker_tthread(op.pid, op.tid, op.resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, 0, 0, &out, NULL, NULL, NULL);
+            else tt_hbroker_thread_op(op.pid, op.resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, &out);
+        }
     }
 }
 #ifdef __x86_64__
@@ -3002,6 +3048,19 @@ DWORD tt_process_rights(DWORD a)
     if ((r & 0x28) == 0x28) r |= 0x1000;   /* PROCESS_VM_OPERATION | PROCESS_VM_WRITE implies PROCESS_QUERY_LIMITED_INFORMATION (Win10+) */
     return r | TT_PROCESS_ACCESS_TRACKED;
 }
+/* True if pidfd is already readable, or if the child has finished teardown and is inside _exit()
+ * (closing stdout in Linux exit_files() microseconds before exit_notify() marks pidfd POLLIN). */
+static bool process_pidfd_ready(tt_object *o)
+{
+    int pfd = o->u.process.pidfd;
+    if (pfd < 0) return false;
+    if (pidfd_readable(pfd, 0)) return true;
+    tt_spawn_shared *sh = o->u.process.shared;
+    if (sh && sh->size >= sizeof(tt_spawn_shared) &&
+        __atomic_load_n(&sh->finalizing, __ATOMIC_ACQUIRE) != 0)
+        return pidfd_readable(pfd, 100);
+    return false;
+}
 static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
 {
     if (!code || !tt_mem_writable(code, sizeof *code)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
@@ -3009,7 +3068,7 @@ static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
-    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && process_pidfd_ready(o.get()))
         process_finish(o.get(), false);
     tt_obj_lock(o.get());
     DWORD st = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
@@ -3041,7 +3100,7 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     if (!any) return 1;
     if (any->type != TT_OBJ_PROCESS) return 2;
     tt_object *o = any.get();
-    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && process_pidfd_ready(o))
         process_finish(o, false);
     DWORD self_ppid = tt_process_is_self(o) ? (DWORD)tt_parent_pid() : 0;   /* (takes the process list's locks: not under o's) */
     tt_obj_lock(o);
@@ -3065,8 +3124,7 @@ void tt_spawn_sync_obj(tt_object *o)
 {
     if (!o || o->type != TT_OBJ_PROCESS) return;
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
-    int pfd = o->u.process.pidfd;
-    if (pfd < 0 || !pidfd_readable(pfd, 0)) return;
+    if (!process_pidfd_ready(o)) return;
     process_finish(o, false);
 }
 /* Synchronize o->u.process.exited when the kernel has already marked pidfd readable (or, with wait_if_dying,
