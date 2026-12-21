@@ -377,7 +377,7 @@ static WCHAR *alloc_cotask_wstr(const std::u16string &w)
     if (!tt::checked_add(w.size(), (size_t)1, &n)) return nullptr;
     size_t bytes = 0;
     if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return nullptr;
     if (!w.empty()) memcpy(p, w.data(), w.size() * sizeof(WCHAR));
     p[w.size()] = 0;
@@ -1609,7 +1609,7 @@ public:
         }
         if (pValue && !vl.empty()) {
             pv = alloc_cotask_wstr(vl);
-            if (!pv) { if (pn) tt_heap_free(pn); return E_OUTOFMEMORY; }
+            if (!pv) { if (pn) tt_CoTaskMemFree(pn); return E_OUTOFMEMORY; }
         }
         if (pName) *pName = pn;
         if (pValue) *pValue = pv;
@@ -4328,7 +4328,7 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
                     rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr);
                     *obt = 1;
                     if (!*hrows) {
-                        *hrows = (ULONG_PTR *)tt_heap_alloc(sizeof(ULONG_PTR), false);
+                        *hrows = (ULONG_PTR *)tt_CoTaskMemAlloc(sizeof(ULONG_PTR));
                         if (!*hrows) { rs->ReleaseRows(1, &cur_hr, nullptr, nullptr, nullptr); ret_hr = E_OUTOFMEMORY; break; }
                     }
                     (*hrows)[0] = cur_hr;
@@ -4826,8 +4826,8 @@ class ADORecordsetObj final : public _Recordset_ {
                     f->replace_from_columns(cinfo, ncols, this);
                     f->Release();
                 }
-                tt_heap_free(cinfo);
-                if (sbuf) tt_heap_free(sbuf);
+                tt_CoTaskMemFree(cinfo);
+                if (sbuf) tt_CoTaskMemFree(sbuf);
             }
             ci->Release();
         }
@@ -5054,9 +5054,9 @@ class ADORecordsetObj final : public _Recordset_ {
                             for (ULONG j = 0; j < sets[i].cProperties; j++)
                                 tt_VariantClear(&sets[i].rgProperties[j].vValue);
                         }
-                        tt_heap_free(sets[i].rgProperties);
+                        tt_CoTaskMemFree(sets[i].rgProperties);
                     }
-                    tt_heap_free(sets);
+                    tt_CoTaskMemFree(sets);
                 }
                 ri->Release();
             }
@@ -5570,8 +5570,8 @@ public:
         ULONG_PTR *undone = nullptr;
         DWORD *ust = nullptr;
         HRESULT hr = upd->Undo(ch, 1, &hrow, &undone_cnt, &undone, &ust);
-        if (undone) tt_heap_free(undone);
-        if (ust) tt_heap_free(ust);
+        if (undone) tt_CoTaskMemFree(undone);
+        if (ust) tt_CoTaskMemFree(ust);
         upd->Release();
 
         IRowset_ *rs = nullptr;
@@ -6356,20 +6356,20 @@ public:
             for (ULONG_PTR i = 0; i < nkeys; i++) {
                 if (descs[i].pColumnID) {
                     if (descs[i].pColumnID->eKind == 2 && descs[i].pColumnID->uName.pwszName)
-                        tt_heap_free(descs[i].pColumnID->uName.pwszName);
-                    tt_heap_free(descs[i].pColumnID);
+                        tt_CoTaskMemFree(descs[i].pColumnID->uName.pwszName);
+                    tt_CoTaskMemFree(descs[i].pColumnID);
                 }
             }
-            tt_heap_free(descs);
+            tt_CoTaskMemFree(descs);
         }
         if (ps) {
             for (ULONG i = 0; i < nps; i++) {
                 if (ps[i].rgProperties) {
                     for (ULONG j = 0; j < ps[i].cProperties; j++) tt_VariantClear(&ps[i].rgProperties[j].vValue);
-                    tt_heap_free(ps[i].rgProperties);
+                    tt_CoTaskMemFree(ps[i].rgProperties);
                 }
             }
-            tt_heap_free(ps);
+            tt_CoTaskMemFree(ps);
         }
         if (hr < 0) { ci->Release(); return hr; }
 
@@ -6518,9 +6518,9 @@ public:
                     std::u16string got;
                     if (id->eKind == 2 && id->uName.pwszName) {
                         safe_read_wstr(id->uName.pwszName, &got, true);
-                        tt_heap_free(id->uName.pwszName);
+                        tt_CoTaskMemFree(id->uName.pwszName);
                     }
-                    tt_heap_free(id);
+                    tt_CoTaskMemFree(id);
                     return copy_bstr_out(got, s);
                 }
             }
@@ -6739,10 +6739,10 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
                             if (sets[i].rgProperties) {
                                 for (ULONG j = 0; j < sets[i].cProperties; j++)
                                     tt_VariantClear(&sets[i].rgProperties[j].vValue);
-                                tt_heap_free(sets[i].rgProperties);
+                                tt_CoTaskMemFree(sets[i].rgProperties);
                             }
                         }
-                        tt_heap_free(sets);
+                        tt_CoTaskMemFree(sets);
                     }
                     DBPROP_ props[2] = {};
                     props[0].dwPropertyID = 0x42 /* DBPROP_INIT_TIMEOUT */;
@@ -8328,10 +8328,10 @@ static HRESULT datainit_get_init_string(IUnknown *pDataSource, BYTE fIncludePass
                 if (valid_props) {
                     for (ULONG i = 0; i < sets[s].cProperties; i++)
                         tt_VariantClear(&sets[s].rgProperties[i].vValue);
-                    tt_heap_free(sets[s].rgProperties);
+                    tt_CoTaskMemFree(sets[s].rgProperties);
                 }
             }
-            tt_heap_free(sets);
+            tt_CoTaskMemFree(sets);
         }
         props->Release();
     }
@@ -8541,8 +8541,9 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             if (!tt::checked_mul((size_t)cInfo, sizeof(DWORD), &in_bytes) ||
                 !tt::checked_mul((size_t)cInfo, sizeof(DCINFO_), &out_bytes)) return E_INVALIDARG;
             if (!rgeInfoType || !tt_mem_readable(rgeInfoType, in_bytes)) return E_INVALIDARG;
-            DCINFO_ *arr = (DCINFO_ *)tt_heap_alloc(out_bytes, true);
+            DCINFO_ *arr = (DCINFO_ *)tt_CoTaskMemAlloc(out_bytes);
             if (!arr) return E_OUTOFMEMORY;
+            memset(arr, 0, out_bytes);
             for (ULONG i = 0; i < cInfo; i++) {
                 arr[i].eInfoType = rgeInfoType[i];
                 tt_VariantInit(&arr[i].vData);
@@ -9135,7 +9136,7 @@ public:
             if (tmp) tt_SysFreeString(tmp);
             return E_OUTOFMEMORY;
         }
-        WCHAR *out = (WCHAR *)tt_heap_alloc(bytes, false);
+        WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(bytes);
         if (!out) {
             if (tmp) tt_SysFreeString(tmp);
             return E_OUTOFMEMORY;
@@ -9166,7 +9167,7 @@ public:
             }
             size_t alloc_sz = 0;
             if (!tt::checked_add(len, (size_t)1, &alloc_sz)) return E_OUTOFMEMORY;
-            char *out = (char *)tt_heap_alloc(alloc_sz, false);
+            char *out = (char *)tt_CoTaskMemAlloc(alloc_sz);
             if (!out) return E_OUTOFMEMORY;
             if (len) memcpy(out, pSrc, len);
             out[len] = 0;
@@ -9199,7 +9200,7 @@ public:
             if (tmp) tt_SysFreeString(tmp);
             return E_OUTOFMEMORY;
         }
-        char *out = (char *)tt_heap_alloc(alloc_sz, false);
+        char *out = (char *)tt_CoTaskMemAlloc(alloc_sz);
         if (!out) {
             if (tmp) tt_SysFreeString(tmp);
             return E_OUTOFMEMORY;
@@ -9207,7 +9208,7 @@ public:
         if (alen > 0 && tmp) {
             int written = tt_utf16_to_acp(tmp, (int)slen, out, alen);
             if (written < 0) {
-                tt_heap_free(out);
+                tt_CoTaskMemFree(out);
                 tt_SysFreeString(tmp);
                 return E_INVALIDARG;
             }
@@ -9229,7 +9230,7 @@ public:
         }
         if (!pDst || !tt_mem_writable(pDst, sizeof(BYTE *))) return E_INVALIDARG;
         if (cbSrcLength && (!pSrc || !tt_mem_readable(pSrc, cbSrcLength))) return E_INVALIDARG;
-        BYTE *out = (BYTE *)tt_heap_alloc(cbSrcLength ? (size_t)cbSrcLength : 1, false);
+        BYTE *out = (BYTE *)tt_CoTaskMemAlloc(cbSrcLength ? (size_t)cbSrcLength : 1);
         if (!out) return E_OUTOFMEMORY;
         if (cbSrcLength) memcpy(out, pSrc, cbSrcLength);
         memcpy(pDst, &out, sizeof(BYTE *));
@@ -10062,26 +10063,28 @@ public:
         VARIANT *rg = nullptr;
         DISPID *nm = nullptr;
         if (!args.empty()) {
-            rg = (VARIANT *)tt_heap_alloc(args.size() * sizeof(VARIANT), true);
+            size_t rg_sz = args.size() * sizeof(VARIANT);
+            rg = (VARIANT *)tt_CoTaskMemAlloc(rg_sz);
             if (!rg) return E_OUTOFMEMORY;
+            memset(rg, 0, rg_sz);
             for (size_t i = 0; i < args.size(); i++) {
                 tt_VariantInit(&rg[i]);
                 if (args[i]) {
                     HRESULT hr = tt_VariantCopy(&rg[i], &args[i]->v);
                     if (hr < 0) {
                         for (size_t j = 0; j < i; j++) tt_VariantClear(&rg[j]);
-                        tt_heap_free(rg);
+                        tt_CoTaskMemFree(rg);
                         return hr;
                     }
                 }
             }
         }
         if (!named.empty()) {
-            nm = (DISPID *)tt_heap_alloc(named.size() * sizeof(DISPID), false);
+            nm = (DISPID *)tt_CoTaskMemAlloc(named.size() * sizeof(DISPID));
             if (!nm) {
                 if (rg) {
                     for (size_t i = 0; i < args.size(); i++) tt_VariantClear(&rg[i]);
-                    tt_heap_free(rg);
+                    tt_CoTaskMemFree(rg);
                 }
                 return E_OUTOFMEMORY;
             }
@@ -10235,13 +10238,16 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             const OleDbInitPropDef_ *tbl = dbinit_table();
 
             if (cPropIDSets == 0) {
-                DBPROPSET_ *set = (DBPROPSET_ *)tt_heap_alloc(sizeof(DBPROPSET_), true);
-                DBPROP_ *props = (DBPROP_ *)tt_heap_alloc(sizeof(DBPROP_) * kDbInitCount, true);
+                DBPROPSET_ *set = (DBPROPSET_ *)tt_CoTaskMemAlloc(sizeof(DBPROPSET_));
+                size_t props_sz = sizeof(DBPROP_) * kDbInitCount;
+                DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
                 if (!set || !props) {
-                    if (set) tt_heap_free(set);
-                    if (props) tt_heap_free(props);
+                    if (set) tt_CoTaskMemFree(set);
+                    if (props) tt_CoTaskMemFree(props);
                     return E_OUTOFMEMORY;
                 }
+                memset(set, 0, sizeof(DBPROPSET_));
+                memset(props, 0, props_sz);
                 for (ULONG i = 0; i < kDbInitCount; i++) {
                     props[i].dwPropertyID = tbl[i].id;
                     props[i].dwOptions = 0;
@@ -10260,18 +10266,20 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 !tt_mem_readable(rgPropIDSets, cPropIDSets * sizeof(DBPROPIDSET_)))
                 return E_INVALIDARG;
             const DBPROPIDSET_ *in_sets = (const DBPROPIDSET_ *)rgPropIDSets;
-            DBPROPSET_ *out_sets = (DBPROPSET_ *)tt_heap_alloc(sizeof(DBPROPSET_) * cPropIDSets, true);
+            size_t out_sets_sz = sizeof(DBPROPSET_) * cPropIDSets;
+            DBPROPSET_ *out_sets = (DBPROPSET_ *)tt_CoTaskMemAlloc(out_sets_sz);
             if (!out_sets) return E_OUTOFMEMORY;
+            memset(out_sets, 0, out_sets_sz);
 
             auto free_all = [&](ULONG up_to) {
                 for (ULONG k = 0; k < up_to; k++) {
                     if (out_sets[k].rgProperties) {
                         for (ULONG j = 0; j < out_sets[k].cProperties; j++)
                             tt_VariantClear(&out_sets[k].rgProperties[j].vValue);
-                        tt_heap_free(out_sets[k].rgProperties);
+                        tt_CoTaskMemFree(out_sets[k].rgProperties);
                     }
                 }
-                tt_heap_free(out_sets);
+                tt_CoTaskMemFree(out_sets);
             };
 
             bool any_ok = false, any_err = false;
@@ -10281,8 +10289,10 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 bool is_dbinit = (in.guidPropertySet == DBPROPSET_DBINIT_);
                 if (in.cPropertyIDs == 0) {
                     if (is_dbinit) {
-                        DBPROP_ *props = (DBPROP_ *)tt_heap_alloc(sizeof(DBPROP_) * kDbInitCount, true);
+                        size_t props_sz = sizeof(DBPROP_) * kDbInitCount;
+                        DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
                         if (!props) { free_all(s); return E_OUTOFMEMORY; }
+                        memset(props, 0, props_sz);
                         for (ULONG i = 0; i < kDbInitCount; i++) {
                             props[i].dwPropertyID = tbl[i].id;
                             props[i].dwStatus = 0;
@@ -10302,8 +10312,10 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                     free_all(s);
                     return E_INVALIDARG;
                 }
-                DBPROP_ *props = (DBPROP_ *)tt_heap_alloc(sizeof(DBPROP_) * in.cPropertyIDs, true);
+                size_t props_sz = sizeof(DBPROP_) * in.cPropertyIDs;
+                DBPROP_ *props = (DBPROP_ *)tt_CoTaskMemAlloc(props_sz);
                 if (!props) { free_all(s); return E_OUTOFMEMORY; }
+                memset(props, 0, props_sz);
                 out_sets[s].rgProperties = props;
                 out_sets[s].cProperties = in.cPropertyIDs;
                 for (ULONG i = 0; i < in.cPropertyIDs; i++) {
@@ -10337,20 +10349,26 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             if (desc) *desc = nullptr;
 
             const OleDbInitPropDef_ *kProps = dbinit_table();
-            DBPROPINFOSET_ *set = (DBPROPINFOSET_ *)tt_heap_alloc(sizeof(DBPROPINFOSET_), true);
-            DBPROPINFO_ *infos = (DBPROPINFO_ *)tt_heap_alloc(sizeof(DBPROPINFO_) * kDbInitCount, true);
+            size_t infos_sz = sizeof(DBPROPINFO_) * kDbInitCount;
+            DBPROPINFOSET_ *set = (DBPROPINFOSET_ *)tt_CoTaskMemAlloc(sizeof(DBPROPINFOSET_));
+            DBPROPINFO_ *infos = (DBPROPINFO_ *)tt_CoTaskMemAlloc(infos_sz);
             WCHAR *desc_buf = nullptr;
+            size_t desc_sz = 0;
             if (desc) {
                 size_t total_chars = 0;
                 for (ULONG i = 0; i < kDbInitCount; i++) total_chars += std::char_traits<char16_t>::length(kProps[i].name) + 1;
-                desc_buf = (WCHAR *)tt_heap_alloc(total_chars * sizeof(WCHAR), true);
+                desc_sz = total_chars * sizeof(WCHAR);
+                desc_buf = (WCHAR *)tt_CoTaskMemAlloc(desc_sz);
             }
             if (!set || !infos || (desc && !desc_buf)) {
-                if (set) tt_heap_free(set);
-                if (infos) tt_heap_free(infos);
-                if (desc_buf) tt_heap_free(desc_buf);
+                if (set) tt_CoTaskMemFree(set);
+                if (infos) tt_CoTaskMemFree(infos);
+                if (desc_buf) tt_CoTaskMemFree(desc_buf);
                 return E_OUTOFMEMORY;
             }
+            memset(set, 0, sizeof(DBPROPINFOSET_));
+            memset(infos, 0, infos_sz);
+            if (desc_buf) memset(desc_buf, 0, desc_sz);
             WCHAR *cur = desc_buf;
             for (ULONG i = 0; i < kDbInitCount; i++) {
                 infos[i].dwPropertyID = kProps[i].id;
@@ -10482,13 +10500,16 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
             size_t total_chars = 0;
             for (int i = 0; i < 6; i++)
                 if (kCols[i].name) total_chars += std::char_traits<char16_t>::length(kCols[i].name) + 1;
-            DBCOLUMNINFO_ *info = (DBCOLUMNINFO_ *)tt_heap_alloc(sizeof(DBCOLUMNINFO_) * 6, true);
-            WCHAR *sbuf = (WCHAR *)tt_heap_alloc(total_chars * sizeof(WCHAR), true);
+            size_t info_sz = sizeof(DBCOLUMNINFO_) * 6, sbuf_sz = total_chars * sizeof(WCHAR);
+            DBCOLUMNINFO_ *info = (DBCOLUMNINFO_ *)tt_CoTaskMemAlloc(info_sz);
+            WCHAR *sbuf = (WCHAR *)tt_CoTaskMemAlloc(sbuf_sz);
             if (!info || !sbuf) {
-                if (info) tt_heap_free(info);
-                if (sbuf) tt_heap_free(sbuf);
+                if (info) tt_CoTaskMemFree(info);
+                if (sbuf) tt_CoTaskMemFree(sbuf);
                 return E_OUTOFMEMORY;
             }
+            memset(info, 0, info_sz);
+            memset(sbuf, 0, sbuf_sz);
             WCHAR *cur = sbuf;
             for (int i = 0; i < 6; i++) {
                 if (kCols[i].name) {
@@ -10996,7 +11017,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
     static HRESULT make_aec_default_dmo_mt(DMO_MEDIA_TYPE_ *pmt)
     {
         if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
-        AecWfx_ *w = (AecWfx_ *)tt_heap_alloc(sizeof(AecWfx_), false);
+        AecWfx_ *w = (AecWfx_ *)tt_CoTaskMemAlloc(sizeof(AecWfx_));
         if (!w) return E_OUTOFMEMORY;
         *w = { 1, 1, 8000, 16000, 2, 16, 0 };
         memset(pmt, 0, sizeof(*pmt));
@@ -11039,21 +11060,8 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         add_bool(13, -1);      /* FEATR_NOISE_FILL */
     }
 
-    static void clear_pv(PROPVARIANT *pv)
-    {
-        using fn_t = HRESULT (WINAPI *)(PROPVARIANT *);
-        auto fn = lookup_fn<fn_t>("ole32", "PropVariantClear");
-        if (fn) { fn(pv); return; }
-        memset(pv, 0, sizeof(*pv));
-    }
-    static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src)
-    {
-        using fn_t = HRESULT (WINAPI *)(PROPVARIANT *, const PROPVARIANT *);
-        auto fn = lookup_fn<fn_t>("ole32", "PropVariantCopy");
-        if (fn) return fn(dst, src);
-        *dst = *src;
-        return S_OK;
-    }
+    static void clear_pv(PROPVARIANT *pv) { tt_PropVariantClear(pv); }
+    static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src) { return tt_PropVariantCopy(dst, src); }
 
     static HRESULT copy_mt_out(const StoredType &st, DMO_MEDIA_TYPE_ *pmt)
     {
@@ -11061,7 +11069,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         *pmt = st.mt;
         pmt->pUnk = nullptr;
         if (!st.fmt.empty()) {
-            BYTE *buf = (BYTE *)tt_heap_alloc(st.fmt.size(), false);
+            BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(st.fmt.size());
             if (!buf) { pmt->cbFormat = 0; pmt->pbFormat = nullptr; return E_OUTOFMEMORY; }
             memcpy(buf, st.fmt.data(), st.fmt.size());
             pmt->cbFormat = (ULONG)st.fmt.size();
@@ -11163,7 +11171,7 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
                     IUnknown *mt = nullptr;
                     hr = pCreate(&mt);
                     if (hr >= 0 && mt) hr = pInit(mt, &dmt);
-                    if (dmt.pbFormat) tt_heap_free(dmt.pbFormat);
+                    if (dmt.pbFormat) tt_CoTaskMemFree(dmt.pbFormat);
                     if (hr < 0) { if (mt) mt->Release(); return hr; }
                     *t = mt;
                     return S_OK;
@@ -11197,11 +11205,11 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
                 UINT sz = 0;
                 HRESULT hr = pToWfx(type, &pw, &sz, 0);
                 if (hr < 0 || !pw || sz < sizeof(AecWfx_)) {
-                    if (pw) tt_heap_free(pw);
+                    if (pw) tt_CoTaskMemFree(pw);
                     return (HRESULT)0xC00D36B4; /* MF_E_INVALIDMEDIATYPE */
                 }
                 w = *pw;
-                tt_heap_free(pw);
+                tt_CoTaskMemFree(pw);
                 if (!valid_aec_wfx(w)) return (HRESULT)0xC00D36B4; /* MF_E_INVALIDMEDIATYPE */
             }
             if (flags & 0x1u) return S_OK;
@@ -11974,7 +11982,7 @@ public:
         pthread_mutex_lock(&mu_); std::vector<GUID> snap = packet_props_; pthread_mutex_unlock(&mu_);
         *pc = (ULONG)snap.size();
         if (snap.empty()) { *pp = nullptr; return S_OK; }
-        GUID *out = (GUID *)tt_heap_alloc(snap.size() * sizeof(GUID), false);
+        GUID *out = (GUID *)tt_CoTaskMemAlloc(snap.size() * sizeof(GUID));
         if (!out) return E_OUTOFMEMORY;
         memcpy(out, snap.data(), snap.size() * sizeof(GUID));
         *pp = out;
@@ -12850,7 +12858,7 @@ static bool sp_match_one_clause(ISpDataKey_ *attrs, const std::u16string &clause
     }
     std::u16string actual;
     safe_read_wstr(raw, &actual, true);
-    tt_heap_free(raw);
+    tt_CoTaskMemFree(raw);
     if (!has_val) return true;
     auto vals = sp_split_semi(actual);
     bool found = false;
@@ -13633,7 +13641,7 @@ public:
                     if (b->ptr->GetId(&idw) >= 0 && idw) {
                         std::u16string ids;
                         safe_read_wstr(idw, &ids, true);
-                        tt_heap_free(idw);
+                        tt_CoTaskMemFree(idw);
                         r.is_first = ascii_ieq(ids, first);
                     }
                 }
@@ -13792,7 +13800,7 @@ public:
                 if (toks_key->EnumKeys(idx, &subnm) < 0 || !subnm) break;
                 std::u16string sub;
                 safe_read_wstr(subnm, &sub, true);
-                tt_heap_free(subnm);
+                tt_CoTaskMemFree(subnm);
                 if (sub.empty()) continue;
                 std::u16string full_id = cid + u"\\Tokens\\" + sub;
                 ISpObjectToken_ *iface = sp_create_token_iface(cid, full_id, false);
@@ -13815,7 +13823,7 @@ public:
         WCHAR *def_id = nullptr;
         if (GetDefaultTokenId(&def_id) >= 0 && def_id) {
             e->Sort(def_id);
-            tt_heap_free(def_id);
+            tt_CoTaskMemFree(def_id);
         } else {
             e->Sort(nullptr);
         }
@@ -13930,7 +13938,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             WCHAR *w = nullptr; HRESULT hr = p_->GetId(&w);
             if (hr < 0) return hr;
             BSTR b = tt_SysAllocString(w);
-            tt_heap_free(w);
+            tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
             *id = b;
             return S_OK;
@@ -13954,7 +13962,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             }
             if (hr < 0 || !w) return SPERR_NOT_FOUND_;
             BSTR b = tt_SysAllocString(w);
-            tt_heap_free(w);
+            tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
             *desc = b;
             return S_OK;
@@ -13975,7 +13983,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             attrs->Release();
             if (hr < 0 || !w) return SPERR_NOT_FOUND_;
             BSTR b = tt_SysAllocString(w);
-            tt_heap_free(w);
+            tt_CoTaskMemFree(w);
             if (!b) return E_OUTOFMEMORY;
             *val = b;
             return S_OK;
@@ -14149,7 +14157,7 @@ public:
             if (hr < 0 || !clsid_w) return SPERR_NOT_FOUND_;
             std::u16string cs;
             safe_read_wstr(clsid_w, &cs, true);
-            tt_heap_free(clsid_w);
+            tt_CoTaskMemFree(clsid_w);
             if (!sp_parse_guid_str(cs, &clsid)) return SPERR_NOT_FOUND_;
         }
         static void *ci_slot = nullptr;
@@ -14356,8 +14364,9 @@ static bool read_wfx_blob(const WAVEFORMATEX_ *w, std::vector<uint8_t> *out)
 static WAVEFORMATEX_ *alloc_wfx_blob(const std::vector<uint8_t> &blob)
 {
     size_t sz = std::max(blob.size(), sizeof(WAVEFORMATEX_));
-    WAVEFORMATEX_ *copy = (WAVEFORMATEX_ *)tt_heap_alloc(sz, true);
+    WAVEFORMATEX_ *copy = (WAVEFORMATEX_ *)tt_CoTaskMemAlloc(sz);
     if (!copy) return nullptr;
+    memset(copy, 0, sz);
     if (!blob.empty()) memcpy(copy, blob.data(), blob.size());
     return copy;
 }
@@ -16012,7 +16021,7 @@ public:
                     if (cat->GetDefaultTokenId(&w) >= 0 && w) {
                         std::u16string d;
                         if (safe_read_wstr(w, &d, false) && !d.empty()) def_id = std::move(d);
-                        tt_heap_free(w);
+                        tt_CoTaskMemFree(w);
                     }
                 }
                 cat->Release();
@@ -16325,7 +16334,7 @@ public:
     {
         if (!fmt || !tt_mem_writable(fmt, sizeof(GUID)) || !w || !tt_mem_writable(w, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
         *fmt = SPDFID_WaveFormatEx_;
-        WAVEFORMATEX_ *c = (WAVEFORMATEX_ *)tt_heap_alloc(sizeof(WAVEFORMATEX_), false);
+        WAVEFORMATEX_ *c = (WAVEFORMATEX_ *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX_));
         if (!c) { *w = nullptr; return E_OUTOFMEMORY; }
         *c = default_pcm_wfx();
         *w = c;
@@ -16393,7 +16402,7 @@ public:
         if (!outFmt || !tt_mem_writable(outFmt, sizeof(GUID)) || !outWfx || !tt_mem_writable(outWfx, sizeof(WAVEFORMATEX_ *)))
             return E_POINTER;
         *outFmt = SPDFID_WaveFormatEx_;
-        WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)tt_heap_alloc(sizeof(WAVEFORMATEX_), false);
+        WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX_));
         if (!w) { *outWfx = nullptr; return E_OUTOFMEMORY; }
         *w = default_pcm_wfx();
         *outWfx = w;

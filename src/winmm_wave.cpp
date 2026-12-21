@@ -23,6 +23,7 @@
  * may call waveOut/waveIn functions.
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 #include "util/endian.h"
 #include "com.h"
 #include "mmcss.h"
@@ -114,12 +115,12 @@ UINT default_id(int flow)
         WCHAR *id = nullptr;
         if (d && d->GetId(&id) == S_OK && id) {
             bool same = tt_wcslen(id) == tt_wcslen(want) && !memcmp(id, want, tt_wcslen(id) * sizeof(WCHAR));
-            tt_heap_free(id);
+            tt_CoTaskMemFree(id);
             if (same) { r = i; d->Release(); break; }
         }
         if (d) d->Release();
     }
-    tt_heap_free(want);
+    tt_CoTaskMemFree(want);
     def->Release();
     return r;
 }
@@ -135,7 +136,7 @@ void dev_name(int flow, UINT id, WCHAR out[32])
             size_t i = 0;
             for (; v.pwszVal[i] && i < 31; i++) out[i] = v.pwszVal[i];
             out[i] = 0;
-            tt_heap_free(v.pwszVal);
+            tt_CoTaskMemFree(v.pwszVal);
         }
         ps->Release();
     }
@@ -182,7 +183,7 @@ struct wave_out {
     unsigned users = 0;   /* handles_lock: in-flight API calls keeping w alive */
     bool closing = false; /* handles_lock: waveOutClose claimed this handle */
     wave_out() = default;
-    ~wave_out() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); }
+    ~wave_out() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); pthread_mutex_destroy(&ctrl_lock); }
     wave_out(const wave_out &) = delete;
     wave_out &operator=(const wave_out &) = delete;
 };
@@ -908,7 +909,7 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
         bool iface = m == DRV_QUERYDEVICEINTERFACE || m == DRV_QUERYDEVICEINTERFACESIZE;
         if (iface) s = u"\\\\?\\SWD#MMDEVAPI#";
         s += (const char16_t *)id;
-        tt_heap_free(id);
+        tt_CoTaskMemFree(id);
         if (iface) s += flow == eRender_ ? u"#{e6327cad-dcec-4949-ae8a-991e976a79d2}" : u"#{2eef81be-33fa-4800-9670-1cd474972c3f}";
         ULONG need = (ULONG)((s.size() + 1) * sizeof(WCHAR));
         if (m == DRV_QUERYDEVICEINTERFACESIZE || m == DRV_QUERYFUNCTIONINSTANCEIDSIZE) { *(ULONG *)a = need; return MMSYSERR_NOERROR; }
@@ -964,7 +965,7 @@ struct wave_in {
     unsigned users = 0;
     bool closing = false;
     wave_in() = default;
-    ~wave_in() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); }
+    ~wave_in() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&lock); pthread_mutex_destroy(&ctrl_lock); }
     wave_in(const wave_in &) = delete;
     wave_in &operator=(const wave_in &) = delete;
 };
@@ -2276,7 +2277,7 @@ void fill_line(UINT m, DWORD line, MIXERLINEW_ *l)
         if (IMMDevice_ *d = get_dev(render ? eRender_ : eCapture_, dev)) {   /* the endpoint's channel count */
             IAudioClient_ *c = nullptr;
             WAVEFORMATEX_ *f = nullptr;
-            if (d->Activate(IID_IAudioClient_, 1, nullptr, (void **)&c) == S_OK && c->GetMixFormat(&f) == S_OK && f) { l->cChannels = f->nChannels; tt_heap_free(f); }
+            if (d->Activate(IID_IAudioClient_, 1, nullptr, (void **)&c) == S_OK && c->GetMixFormat(&f) == S_OK && f) { l->cChannels = f->nChannels; tt_CoTaskMemFree(f); }
             if (c) c->Release();
             d->Release();
         }

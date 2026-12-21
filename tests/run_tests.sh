@@ -3113,6 +3113,7 @@ run "test_hunt5_hot_misc (Wave 1423: Hunt-5 hot-path 0-XMM CRT/Heap/User32/GDI/O
 run "test_hunt5_com_spy (Wave 1424: recursive-mutex UnwindLock, shifting IMallocSpy & PropVariant unification, dshow_source DIB overflow, dshow_classes AVI pin leak & FIFO)" "TEST_HUNT5_COM_SPY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_com_spy.exe
 run "test_hunt5_fd_pe_nt (Wave 1425: fd_io.h, pe_view.h, unaligned NtQueryInformationFile, 0-XMM NTDLL hot paths, pipe/wininet/comctl32/threadpool)" "TEST_HUNT5_FD_PE_NT OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_fd_pe_nt.exe
 run "test_hunt5_teardown_scale (Wave 1427: Hunt-5 empty-table teardown fast-paths, slots/FIFOs/side-tables, setupapi/devenum/dbghelp/d3d10, URL/ctype/ScopedLock)" "TEST_HUNT5_TEARDOWN_SCALE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_teardown_scale.exe
+run "test_hunt5_media_spy (Wave 1426: MF/Audio/WinRT/P1-P4 shifting IMallocSpy & PropVariant unification, DestroyWindow fast-path, Pathname deque)" "TEST_HUNT5_MEDIA_SPY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt5_media_spy.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

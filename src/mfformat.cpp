@@ -178,7 +178,7 @@ static WINAPI HRESULT tt_MFUnwrapMediaType(IMFMediaType_ *wrapper, IMFMediaType_
         hr = tt_MFInitAttributesFromBlob(t, blob, size);
         if (hr < 0) t->Release(); else *out = t;
     }
-    tt_heap_free(blob);
+    tt_CoTaskMemFree(blob);
     return hr;
 }
 
@@ -520,8 +520,9 @@ HRESULT tt_mf_video_format(IMFMediaType_ *t, void **out, UINT *out_size)
         size = PALETTE_OFFSET + ((uint64_t)palette / 4 + 1) * 4;
     if (t->GetBlobSize(MF_MT_USER_DATA, &user) >= 0) size += user;
     if (size > 0xFFFFFFFFu || size > SIZE_MAX) return E_OUTOFMEMORY;
-    MFVIDEOFORMAT_ *f = (MFVIDEOFORMAT_ *)tt_heap_alloc((size_t)size, true);
+    MFVIDEOFORMAT_ *f = (MFVIDEOFORMAT_ *)tt_CoTaskMemAlloc((size_t)size);
     if (!f) return E_OUTOFMEMORY;
+    memset(f, 0, (size_t)size);
     f->size = (DWORD)size;
     GUID sub;
     if (t->GetGUID(MF_MT_SUBTYPE, &sub) >= 0) { f->format = sub; f->surface.format = sub.d1; }
@@ -1163,11 +1164,7 @@ static HRESULT init_am_video(AM_MEDIA_TYPE_ *am, IMFMediaType_ *t)
         void *vf = nullptr; UINT sz = 0;
         HRESULT hr = tt_mf_video_format(t, &vf, &sz);
         if (hr < 0) return hr;
-        void *buf = am_co_alloc(sz);
-        if (!buf) { tt_heap_free(vf); return E_OUTOFMEMORY; }
-        memcpy(buf, vf, sz);
-        tt_heap_free(vf);
-        am->format = (BYTE *)buf;
+        am->format = (BYTE *)vf;
         am->cb_format = sz;
         return S_OK;
     }

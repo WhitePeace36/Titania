@@ -11,6 +11,7 @@
  */
 #include "winrt.h"
 #include "util/base64.h"
+#include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -2520,7 +2521,7 @@ class PropertyValueImpl final : public IPropertyValue_ {
         if (arr_count_ == 0) return S_OK;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)arr_count_, sizeof(T), &bytes)) return E_OUTOFMEMORY;
-        T *dst = (T *)tt_heap_alloc(bytes, false);
+        T *dst = (T *)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
         memcpy(dst, raw_arr_.data(), bytes);
         *out_sz = arr_count_;
@@ -2774,13 +2775,14 @@ public:
         if (hstr_arr_.empty()) return S_OK;
         size_t bytes = 0;
         if (!tt::checked_mul(hstr_arr_.size(), sizeof(HSTRING), &bytes)) return E_OUTOFMEMORY;
-        HSTRING *dst = (HSTRING *)tt_heap_alloc(bytes, true);
+        HSTRING *dst = (HSTRING *)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
+        memset(dst, 0, bytes);
         for (size_t i = 0; i < hstr_arr_.size(); ++i) {
             HRESULT hr = dup_hstring_out(hstr_arr_[i], &dst[i]);
             if (hr < 0) {
                 for (size_t j = 0; j < i; ++j) tt_hstring_delete(dst[j]);
-                tt_heap_free(dst);
+                tt_CoTaskMemFree(dst);
                 return hr;
             }
         }
@@ -2796,8 +2798,9 @@ public:
         if (obj_arr_.empty()) return S_OK;
         size_t bytes = 0;
         if (!tt::checked_mul(obj_arr_.size(), sizeof(void *), &bytes)) return E_OUTOFMEMORY;
-        auto **dst = (tt::IInspectable **)tt_heap_alloc(bytes, true);
+        auto **dst = (tt::IInspectable **)tt_CoTaskMemAlloc(bytes);
         if (!dst) return E_OUTOFMEMORY;
+        memset(dst, 0, bytes);
         for (size_t i = 0; i < obj_arr_.size(); ++i) {
             dst[i] = obj_arr_[i];
             if (dst[i]) dst[i]->AddRef();
@@ -3006,7 +3009,7 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
             if (data.empty()) return S_OK;
-            uint8_t *dst = (uint8_t *)tt_heap_alloc(data.size(), false);
+            uint8_t *dst = (uint8_t *)tt_CoTaskMemAlloc(data.size());
             if (!dst) return E_OUTOFMEMORY;
             memcpy(dst, data.data(), data.size());
             *valueSize = (uint32_t)data.size();

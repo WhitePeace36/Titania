@@ -3,6 +3,7 @@
  * with the documented distance decay, directivity, gain and room environment. Listener frame: listener at the
  * origin, +x right, +y up, facing -z. Process never allocates or blocks: parameters arrive through a trylock. */
 #include "xaudio2_internal.h"
+#include "util/com_alloc.h"
 #include <new>
 
 namespace tt_xa2 {
@@ -138,8 +139,9 @@ public:
     HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
         if (!out) return E_POINTER;
-        auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_heap_alloc(sizeof(XAPO_REGISTRATION_PROPERTIES), true);
+        auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
         if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+        memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
         p->clsid = CLSID_HrtfApo_;
         static const char name[] = "HrtfApo";
         for (int i = 0; name[i]; i++) p->FriendlyName[i] = (WCHAR)name[i];
@@ -157,8 +159,9 @@ public:
         bool rate_ok = !other || other->nSamplesPerSec == f->nSamplesPerSec;
         if (mono_float(f, ch) && rate_ok) return S_OK;
         if (supported) {
-            auto *n = (WAVEFORMATEX *)tt_heap_alloc(sizeof(WAVEFORMATEX), true);
+            auto *n = (WAVEFORMATEX *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEX));
             if (!n) return E_OUTOFMEMORY;
+            memset(n, 0, sizeof(WAVEFORMATEX));
             UINT32 rate = other ? other->nSamplesPerSec : f->nSamplesPerSec;
             if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
             n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;

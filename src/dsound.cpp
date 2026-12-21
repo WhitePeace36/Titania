@@ -48,6 +48,7 @@
  * IKsPropertySet is answered honestly: no property sets (no EAX), as on Windows since Vista.
  */
 #include "dsound_internal.h"
+#include "util/com_alloc.h"
 #include "util/guid.h"
 #include <sched.h>
 #include <new>
@@ -343,7 +344,7 @@ HRESULT Device::open(IMMDevice_ *dev)
     ch = mf && mf->nChannels ? mf->nChannels : 2;
     rate = mf && mf->nSamplesPerSec ? mf->nSamplesPerSec : 48000;
     mask = mf && mf->wFormatTag == 0xFFFE ? ((WAVEFORMATEXTENSIBLE *)mf)->dwChannelMask : 0;
-    tt_heap_free(mf);
+    tt_CoTaskMemFree(mf);
     if (ch > MAX_CH) ch = MAX_CH;
     if ((unsigned)__builtin_popcount(mask) != ch) mask = default_mask(ch);
     WAVEFORMATEXTENSIBLE f = {};

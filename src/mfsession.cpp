@@ -4368,8 +4368,8 @@ HRESULT mf_build_string_vector_pv(const std::vector<std::u16string> &items, PROP
         for (size_t i = 0; i < items.size(); i++) {
             elems[i] = tt_co_wcsdup((const WCHAR *)items[i].c_str());
             if (!elems[i]) {
-                for (size_t j = 0; j < i; j++) tt_heap_free(elems[j]);
-                tt_heap_free(elems);
+                for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(elems[j]);
+                tt_CoTaskMemFree(elems);
                 return E_OUTOFMEMORY;
             }
         }
@@ -4517,12 +4517,12 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
                 enc->Release();
             }
             for (UINT32 i = 0; i < count; i++) acts[i]->Release();
-            tt_heap_free(acts);
+            tt_CoTaskMemFree(acts);
             if (hr >= 0) { *out = col; return S_OK; }
             if (col) col->Release();
             return hr;
         }
-        if (acts) tt_heap_free(acts);
+        if (acts) tt_CoTaskMemFree(acts);
     }
 
     /* Only fall back to built-in synchronous software types when caller allows MFT_ENUM_FLAG_SYNCMFT. */

@@ -567,26 +567,35 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    LPVOID WINAPI Alloc(SIZE_T cb) override { return tt_heap_alloc(cb ? cb : 1, true); }
+    LPVOID WINAPI Alloc(SIZE_T cb) override {
+        size_t sz = cb ? cb : 1;
+        void *p = tt_CoTaskMemAlloc(sz);
+        if (p) memset(p, 0, sz);
+        return p;
+    }
     LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) override {
         if (cb == 0) {
-            if (pv) tt_heap_free(pv);
+            if (pv) tt_CoTaskMemFree(pv);
             return nullptr;
         }
-        if (!pv) return tt_heap_alloc(cb, true);
-        return tt_heap_realloc(pv, cb, true);
+        if (!pv) {
+            void *p = tt_CoTaskMemAlloc(cb);
+            if (p) memset(p, 0, cb);
+            return p;
+        }
+        return tt_CoTaskMemRealloc(pv, cb);
     }
-    void WINAPI Free(LPVOID pv) override { if (pv) tt_heap_free(pv); }
+    void WINAPI Free(LPVOID pv) override { if (pv) tt_CoTaskMemFree(pv); }
     SIZE_T WINAPI GetSize(LPVOID pv) override { return pv ? (SIZE_T)tt_heap_size(pv) : (SIZE_T)-1; }
     int WINAPI DidAlloc(LPVOID pv) override { return pv ? 1 : -1; }
     void WINAPI HeapMinimize() override {}
     HRESULT WINAPI FreeParamInfoArray(ULONG cParams, MIMEPARAMINFO_ *prgParam, BYTE fFreeArray) override {
         if (prgParam) {
             for (ULONG i = 0; i < cParams; i++) {
-                if (prgParam[i].pszName) tt_heap_free(prgParam[i].pszName);
-                if (prgParam[i].pszData) tt_heap_free(prgParam[i].pszData);
+                if (prgParam[i].pszName) tt_CoTaskMemFree(prgParam[i].pszName);
+                if (prgParam[i].pszData) tt_CoTaskMemFree(prgParam[i].pszData);
             }
-            if (fFreeArray) tt_heap_free(prgParam);
+            if (fFreeArray) tt_CoTaskMemFree(prgParam);
         }
         return S_OK;
     }
@@ -595,12 +604,12 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
     HRESULT WINAPI ReleaseObjects(ULONG cObjects, tt::IUnknown **prgpUnknown, BYTE fFreeArray) override {
         if (prgpUnknown) {
             for (ULONG i = 0; i < cObjects; i++) if (prgpUnknown[i]) prgpUnknown[i]->Release();
-            if (fFreeArray) tt_heap_free(prgpUnknown);
+            if (fFreeArray) tt_CoTaskMemFree(prgpUnknown);
         }
         return S_OK;
     }
-    HRESULT WINAPI FreeEnumHeaderRowArray(ULONG, void *p, BYTE f) override { if (p && f) tt_heap_free(p); return S_OK; }
-    HRESULT WINAPI FreeEnumPropertyArray(ULONG, void *p, BYTE f) override { if (p && f) tt_heap_free(p); return S_OK; }
+    HRESULT WINAPI FreeEnumHeaderRowArray(ULONG, void *p, BYTE f) override { if (p && f) tt_CoTaskMemFree(p); return S_OK; }
+    HRESULT WINAPI FreeEnumPropertyArray(ULONG, void *p, BYTE f) override { if (p && f) tt_CoTaskMemFree(p); return S_OK; }
     HRESULT WINAPI FreeThumbprint(void *) override { return S_OK; }
     HRESULT WINAPI PropVariantClear(void *) override { return S_OK; }
 };
@@ -678,7 +687,7 @@ static bool mime_convert_bytes(UINT cpiSrc, UINT cpiDst, const BYTE *src, size_t
 
 static char *mime_dup_str(const std::string &s)
 {
-    char *p = (char *)tt_heap_alloc(s.size() + 1, false);
+    char *p = (char *)tt_CoTaskMemAlloc(s.size() + 1);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size());
     p[s.size()] = 0;
@@ -741,7 +750,7 @@ static HRESULT mime_get_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
         if (!p) return E_OUTOFMEMORY;
         val.pv.pszVal = p;
     } else if (val.pv.vt == 31 && val.has_str) {
-        WCHAR *p = (WCHAR *)tt_heap_alloc((val.wstr.size() + 1) * sizeof(WCHAR), false);
+        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc((val.wstr.size() + 1) * sizeof(WCHAR));
         if (!p) return E_OUTOFMEMORY;
         if (!val.wstr.empty()) memcpy(p, val.wstr.data(), val.wstr.size() * sizeof(WCHAR));
         p[val.wstr.size()] = 0;
@@ -1451,7 +1460,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (in.cbSize > 0 && (!in.pBlobData || !tt_mem_readable(in.pBlobData, in.cbSize))) return E_INVALIDARG;
         std::vector<BYTE> out;
         if (!mime_convert_bytes(cpiSource, cpiDest, in.pBlobData, in.cbSize, out)) return E_FAIL;
-        BYTE *buf = (BYTE *)tt_heap_alloc(out.size() ? out.size() : 1, false);
+        BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(out.size() ? out.size() : 1);
         if (!buf) return E_OUTOFMEMORY;
         if (!out.empty()) memcpy(buf, out.data(), out.size());
         MIME_BLOB_ res{ (ULONG)out.size(), buf };
@@ -1483,13 +1492,15 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         }
         if (cpiDest == 1200 /* CP_UNICODE */) {
             size_t bytes = out.size() >= 2 ? out.size() : 2;
-            WCHAR *wp = (WCHAR *)tt_heap_alloc(bytes + 2, true);
+            WCHAR *wp = (WCHAR *)tt_CoTaskMemAlloc(bytes + 2);
             if (!wp) return E_OUTOFMEMORY;
+            memset(wp, 0, bytes + 2);
             if (!out.empty()) memcpy(wp, out.data(), out.size());
             res.vt = 31; res.pwszVal = wp;
         } else {
-            char *ap = (char *)tt_heap_alloc(out.size() + 1, true);
+            char *ap = (char *)tt_CoTaskMemAlloc(out.size() + 1);
             if (!ap) return E_OUTOFMEMORY;
+            memset(ap, 0, out.size() + 1);
             if (!out.empty()) memcpy(ap, out.data(), out.size());
             res.vt = 30; res.pszVal = ap;
         }
@@ -1863,8 +1874,9 @@ struct MimeBodyImpl final : IMimeBody_sat {
             std::vector<BYTE> wbytes;
             if (!mime_convert_bytes(tt_acp, 1200, (const BYTE *)found.data(), found.size() + 1, wbytes))
                 return E_FAIL;
-            WCHAR *wp = (WCHAR *)tt_heap_alloc(wbytes.size() + 2, true);
+            WCHAR *wp = (WCHAR *)tt_CoTaskMemAlloc(wbytes.size() + 2);
             if (!wp) return E_OUTOFMEMORY;
+            memset(wp, 0, wbytes.size() + 2);
             if (!wbytes.empty()) memcpy(wp, wbytes.data(), wbytes.size());
             pv.vt = 31;
             pv.pwszVal = wp;
@@ -1984,17 +1996,19 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         if (params.empty()) return S_OK;
         if (!pprgParam) { if (pcParams) *pcParams = (ULONG)params.size(); return S_OK; } /* count-only: no allocation */
-        MIMEPARAMINFO_ *arr = (MIMEPARAMINFO_ *)tt_heap_alloc(sizeof(MIMEPARAMINFO_) * params.size(), true);
+        size_t arr_sz = sizeof(MIMEPARAMINFO_) * params.size();
+        MIMEPARAMINFO_ *arr = (MIMEPARAMINFO_ *)tt_CoTaskMemAlloc(arr_sz);
         if (!arr) return E_OUTOFMEMORY;
+        memset(arr, 0, arr_sz);
         for (size_t i = 0; i < params.size(); i++) {
             arr[i].pszName = mime_dup_str(params[i].first);
             arr[i].pszData = mime_dup_str(params[i].second);
             if (!arr[i].pszName || !arr[i].pszData) {
                 for (size_t j = 0; j <= i; j++) {
-                    if (arr[j].pszName) tt_heap_free(arr[j].pszName);
-                    if (arr[j].pszData) tt_heap_free(arr[j].pszData);
+                    if (arr[j].pszName) tt_CoTaskMemFree(arr[j].pszName);
+                    if (arr[j].pszData) tt_CoTaskMemFree(arr[j].pszData);
                 }
-                tt_heap_free(arr);
+                tt_CoTaskMemFree(arr);
                 return E_OUTOFMEMORY;
             }
         }
@@ -2571,7 +2585,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         pthread_mutex_unlock(&mu_);
         if (att.empty()) return S_OK;
         if (!pp) { if (pc) *pc = (ULONG)att.size(); return S_OK; } /* count-only: no allocation */
-        HANDLE *arr = (HANDLE *)tt_heap_alloc(sizeof(HANDLE) * att.size(), false);
+        HANDLE *arr = (HANDLE *)tt_CoTaskMemAlloc(sizeof(HANDLE) * att.size());
         if (!arr) return E_OUTOFMEMORY;
         memcpy(arr, att.data(), sizeof(HANDLE) * att.size());
         if (pc) *pc = (ULONG)att.size();
@@ -3981,12 +3995,14 @@ static uint16_t g_twain_cc = 0; /* TWCC_SUCCESS */
 static pthread_mutex_t g_misc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::map<std::string, std::vector<uint8_t>> g_serial_cfg;
 static std::unordered_map<uintptr_t, BOOL> g_ime_state;
+static std::atomic<size_t> g_ime_state_count{0};
 
 extern "C" void tt_p4_satellites_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || g_ime_state_count.load(std::memory_order_acquire) == 0) return;
     pthread_mutex_lock(&g_misc_mu);
     g_ime_state.erase((uintptr_t)h);
+    g_ime_state_count.store(g_ime_state.size(), std::memory_order_release);
     pthread_mutex_unlock(&g_misc_mu);
 }
 static DWORD g_next_trace_id = 1;
@@ -5187,6 +5203,7 @@ static WINAPI BOOL tt_WINNLS32EnableIME(HWND hWnd, BOOL fEnable)
     pthread_mutex_lock(&g_misc_mu);
     BOOL prev = g_ime_state.count((uintptr_t)hWnd) ? g_ime_state[(uintptr_t)hWnd] : FALSE;
     g_ime_state[(uintptr_t)hWnd] = fEnable ? TRUE : FALSE;
+    g_ime_state_count.store(g_ime_state.size(), std::memory_order_release);
     pthread_mutex_unlock(&g_misc_mu);
     return prev;
 }

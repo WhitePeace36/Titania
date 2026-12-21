@@ -1,6 +1,7 @@
 /* dsound_capture.cpp: capture, full duplex, the COM classes, DirectSoundPrivate, the exports (split from dsound.cpp) */
 #include "dsound_internal.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include <new>
 
 namespace tt_ds {
@@ -45,6 +46,8 @@ public:
         if (event) k32().CloseHandle(event);
         if (quit) k32().CloseHandle(quit);
         free(mem);
+        pthread_mutex_destroy(&lock);
+        pthread_mutex_destroy(&ctrl_lock);
     }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
     void iface_down() { if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
@@ -302,7 +305,7 @@ public:
         IAudioClient_ *c = nullptr;
         WAVEFORMATEX *mf = nullptr;
         if (mm->Activate(IID_IAudioClient_, 1, nullptr, (void **)&c) == S_OK) {
-            if (c->GetMixFormat(&mf) == S_OK && mf) { channels = mf->nChannels; tt_heap_free(mf); }
+            if (c->GetMixFormat(&mf) == S_OK && mf) { channels = mf->nChannels; tt_CoTaskMemFree(mf); }
             c->Release();
         }
         return DS_OK_;
@@ -481,8 +484,8 @@ std::vector<DsDevInfo> ds_devices()
                     e.id.assign(id, id + tt_wcslen(id) + 1);
                     out.push_back(std::move(e));
                 }
-                tt_heap_free(name);
-                tt_heap_free(id);
+                tt_CoTaskMemFree(name);
+                tt_CoTaskMemFree(id);
                 d->Release();
             }
         if (c) c->Release();

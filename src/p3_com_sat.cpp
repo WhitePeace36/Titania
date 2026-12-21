@@ -1621,16 +1621,8 @@ static WINAPI HRESULT tt_iprop_FreePropVariantArray(ULONG n, void *arr)
     auto fn = sat_api<HRESULT (WINAPI *)(ULONG, void *)>("ole32", "FreePropVariantArray");
     return fn ? fn(n, arr) : E_NOTIMPL;
 }
-static WINAPI HRESULT tt_iprop_PropVariantClear(void *p)
-{
-    auto fn = sat_api<HRESULT (WINAPI *)(void *)>("ole32", "PropVariantClear");
-    return fn ? fn(p) : E_NOTIMPL;
-}
-static WINAPI HRESULT tt_iprop_PropVariantCopy(void *d, const void *s)
-{
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, const void *)>("ole32", "PropVariantCopy");
-    return fn ? fn(d, s) : E_NOTIMPL;
-}
+static WINAPI HRESULT tt_iprop_PropVariantClear(void *p) { return tt_PropVariantClear((PROPVARIANT *)p); }
+static WINAPI HRESULT tt_iprop_PropVariantCopy(void *d, const void *s) { return tt_PropVariantCopy((PROPVARIANT *)d, (const PROPVARIANT *)s); }
 static WINAPI HRESULT tt_iprop_StgCreatePropStg(void *unk, const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD reserved, void **out)
 {
     auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgCreatePropStg");

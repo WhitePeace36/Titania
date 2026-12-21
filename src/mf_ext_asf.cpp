@@ -955,9 +955,9 @@ HRESULT type_specific_from_media_type(IMFMediaType_ *t, GUID *stream_type, std::
         UINT size = 0;
         HRESULT hr = to_wfx(t, &wfx, &size, 0);
         if (hr < 0) return hr;
-        if (!wfx || size < 18 || size > 0xFFFF) { if (wfx) tt_heap_free(wfx); return MF_E_INVALIDMEDIATYPE; }
+        if (!wfx || size < 18 || size > 0xFFFF) { if (wfx) tt_CoTaskMemFree(wfx); return MF_E_INVALIDMEDIATYPE; }
         data->assign((uint8_t *)wfx, (uint8_t *)wfx + size);
-        tt_heap_free(wfx);
+        tt_CoTaskMemFree(wfx);
         *stream_type = ASF_Audio_Media;
         return S_OK;
     }

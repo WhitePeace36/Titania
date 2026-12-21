@@ -14,6 +14,7 @@
  *  11. wpc.dll         (1 + 4 plumbing + CLSID_WindowsParentalControls / IWindowsParentalControls / IWPC*Settings)
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "nls.h"
@@ -81,7 +82,7 @@ static WCHAR *alloc_co_u16(const std::u16string &s)
 {
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
@@ -3362,7 +3363,7 @@ static WINAPI void tt_WLFreeProfile(void *pProfile)
             owned = true;
         }
     }
-    if (owned) tt_heap_free(pProfile);
+    if (owned) tt_CoTaskMemFree(pProfile);
 }
 
 static WINAPI void tt_WLFreeProfileXml(WCHAR *pwszProfileXml)

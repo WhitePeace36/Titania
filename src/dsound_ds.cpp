@@ -1,5 +1,6 @@
 /* dsound_ds.cpp: IDirectSoundNotify, IDirectSound3DBuffer/3DListener, IDirectSound8, enumeration (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "util/com_alloc.h"
 #include <algorithm>
 #include <new>
 
@@ -417,7 +418,7 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         if (endpoint_guid(d, &e.guid, &e.name) && d->GetId(&e.id) == S_OK) {
             if (have_def && e.guid == defguid) list.insert(list.begin(), e);   /* the default device comes first */
             else list.push_back(e);
-        } else tt_heap_free(e.name);
+        } else tt_CoTaskMemFree(e.name);
         d->Release();
     }
     if (def) def->Release();
@@ -427,8 +428,8 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
     bool go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx);
     for (Dev &e : list) {
         if (go) go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx);
-        tt_heap_free(e.name);
-        tt_heap_free(e.id);
+        tt_CoTaskMemFree(e.name);
+        tt_CoTaskMemFree(e.id);
     }
     return DS_OK_;
 }

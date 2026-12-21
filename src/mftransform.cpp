@@ -629,11 +629,11 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             }
             if (len) {
                 c->extradata = (uint8_t *)av.av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (!c->extradata) { tt_heap_free(blob); av.avcodec_free_context(&c); return E_OUTOFMEMORY; }
+                if (!c->extradata) { tt_CoTaskMemFree(blob); av.avcodec_free_context(&c); return E_OUTOFMEMORY; }
                 memcpy(c->extradata, p, len);
                 c->extradata_size = (int)len;
             }
-            tt_heap_free(blob);
+            tt_CoTaskMemFree(blob);
         }
         if (av.avcodec_open2(c, codec, nullptr) < 0) {
             av.avcodec_free_context(&c);
@@ -4026,7 +4026,7 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
     *activates = nullptr; *count = 0;
     std::vector<Candidate> c = enumerate(category, flags, in, out);
     if (c.empty()) return S_OK;
-    *activates = (IMFActivate_ **)tt_heap_alloc(c.size() * sizeof(IMFActivate_ *), false);
+    *activates = (IMFActivate_ **)tt_CoTaskMemAlloc(c.size() * sizeof(IMFActivate_ *));
     if (!*activates) {
         for (size_t j = 0; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
         return E_OUTOFMEMORY;
@@ -4036,7 +4036,7 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
         if (!a) {
             for (size_t j = 0; j < i; j++) (*activates)[j]->Release();
             for (size_t j = i; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
-            tt_heap_free(*activates);
+            tt_CoTaskMemFree(*activates);
             *activates = nullptr;
             return E_OUTOFMEMORY;
         }
@@ -4060,7 +4060,7 @@ static WINAPI HRESULT tt_MFTEnum(GUID category, UINT32 flags, const MFT_REGISTER
     *clsids = nullptr; *count = 0;
     std::vector<Candidate> c = enumerate(category, 1 /* SYNCMFT: MFTEnum lists registered synchronous MFTs */, in, out);
     if (c.empty()) return S_OK;
-    *clsids = (GUID *)tt_heap_alloc(c.size() * sizeof(GUID), false);
+    *clsids = (GUID *)tt_CoTaskMemAlloc(c.size() * sizeof(GUID));
     if (!*clsids) return E_OUTOFMEMORY;
     for (size_t i = 0; i < c.size(); i++) (*clsids)[i] = c[i].clsid;
     *count = (UINT32)c.size();
@@ -4138,7 +4138,7 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
         WCHAR *w = tt_u2w(found.name.c_str(), -1);
         if (!w) return E_OUTOFMEMORY;
         size_t n = (tt_wcslen(w) + 1) * 2;
-        name_out = (WCHAR *)tt_heap_alloc(n, false);
+        name_out = (WCHAR *)tt_CoTaskMemAlloc(n);
         if (!name_out) { free(w); return E_OUTOFMEMORY; }
         memcpy(name_out, w, n);
         free(w);
@@ -4147,7 +4147,7 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
         if (!p) { if (n) *n = 0; return true; }
         if (n) *n = (UINT32)v.size();
         if (v.empty()) return true;
-        *p = (MFT_REGISTER_TYPE_INFO_ *)tt_heap_alloc(v.size() * sizeof v[0], false);
+        *p = (MFT_REGISTER_TYPE_INFO_ *)tt_CoTaskMemAlloc(v.size() * sizeof v[0]);
         if (!*p) return false;
         memcpy(*p, v.data(), v.size() * sizeof v[0]);
         return true;
@@ -4155,9 +4155,9 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
     bool ok = copy(found.in, in ? &in_out : nullptr, nin) && copy(found.out, out ? &out_out : nullptr, nout);
     if (ok && attrs) ok = tt_mf_create_attributes(&attr_out) >= 0 && attr_out != nullptr;
     if (!ok) {
-        if (name_out) tt_heap_free(name_out);
-        if (in_out) tt_heap_free(in_out);
-        if (out_out) tt_heap_free(out_out);
+        if (name_out) tt_CoTaskMemFree(name_out);
+        if (in_out) tt_CoTaskMemFree(in_out);
+        if (out_out) tt_CoTaskMemFree(out_out);
         if (attr_out) attr_out->Release();
         if (nin) *nin = 0;
         if (nout) *nout = 0;

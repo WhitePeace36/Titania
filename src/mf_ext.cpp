@@ -45,7 +45,6 @@ inline HRESULT hresult_from_win32(DWORD e) { return e ? (HRESULT)((e & 0xFFFF) |
 constexpr HRESULT E_INVALIDDATA_ = (HRESULT)0x8007000D, DISP_E_BADVARTYPE_ = (HRESULT)0x80020008,
     E_NO_MORE_ITEMS_ = (HRESULT)0x80070103, E_FILE_NOT_FOUND_ = (HRESULT)0x80070002;
 
-void co_free(void *p) { if (p) tt_heap_free(p); }
 
 typedef HRESULT (WINAPI *ser_attr_t)(IMFAttributes_ *, DWORD, IStream_ *);
 ser_attr_t ser_attrs() { static const ser_attr_t f = (ser_attr_t)tt_mfx_fn("mfplat", "MFSerializeAttributesToStream"); return f; }
@@ -331,8 +330,10 @@ template <class Src> HRESULT pv_read(Src &s, PROPVARIANT *out, int depth)
     if (!es || (base == VT_VARIANT && depth >= PV_MAX_DEPTH)) return E_INVALIDDATA_;
     size_t total = (size_t)n * es;   /* n <= 2^20, es <= 24 */
     if (!take_budget(s, total)) return E_INVALIDDATA_;
-    uint8_t *elems = (uint8_t *)tt_heap_alloc(total ? total : 1, true);
+    size_t alloc_sz = total ? total : 1;
+    uint8_t *elems = (uint8_t *)tt_CoTaskMemAlloc(alloc_sz);
     if (!elems) return E_OUTOFMEMORY;
+    memset(elems, 0, alloc_sz);
     v.blob.pBlobData = elems;
     if (!pv_is_string(base) && base != VT_VARIANT) {
         if (!s.read(elems, total)) { co_free(elems); return E_INVALIDDATA_; }
@@ -422,8 +423,9 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
         size_t unit = vt == VT_LPWSTR ? sizeof(WCHAR) : 1;
         if (cb % unit) return E_INVALIDARG;
         size_t alloc = cb + unit;
-        uint8_t *p = (uint8_t *)tt_heap_alloc(alloc, true);
+        uint8_t *p = (uint8_t *)tt_CoTaskMemAlloc(alloc);
         if (!p) return E_OUTOFMEMORY;
+        memset(p, 0, alloc);
         if (cb) memcpy(p, data, cb);
         v.pwszVal = (WCHAR *)p;
         memcpy(out, &v, sizeof v);
@@ -1527,12 +1529,13 @@ static WINAPI HRESULT tt_MFGetAdaptersAddresses(ULONG family, void **out)
     if (!gaa) return E_FAIL;
     ULONG size = 16384;
     for (int tries = 0; tries < 4; tries++) {
-        void *buf = tt_heap_alloc(size, true);
+        void *buf = tt_CoTaskMemAlloc(size);
         if (!buf) return E_OUTOFMEMORY;
+        memset(buf, 0, size);
         ULONG want = size;
         ULONG r = gaa(family, 0, nullptr, buf, &want);
         if (!r) { *out = buf; return S_OK; }
-        tt_heap_free(buf);
+        tt_CoTaskMemFree(buf);
         if (r != 111 /* ERROR_BUFFER_OVERFLOW */ || want <= size || want > (64u << 20)) return hresult_from_win32(r);
         size = want;
     }
@@ -1640,8 +1643,10 @@ static WINAPI HRESULT tt_AppendPropVariant(PROPVARIANT *dst, const PROPVARIANT *
         return E_INVALIDARG;
     if (old_bytes && !tt_mem_readable(d.blob.pBlobData, old_bytes)) return E_INVALIDARG;
     if (add_bytes && from_guest && !tt_mem_readable(from, add_bytes)) return E_INVALIDARG;
-    uint8_t *elems = (uint8_t *)tt_heap_alloc(total ? total : 1, true);
+    size_t alloc_sz = total ? total : 1;
+    uint8_t *elems = (uint8_t *)tt_CoTaskMemAlloc(alloc_sz);
     if (!elems) return E_OUTOFMEMORY;
+    memset(elems, 0, alloc_sz);
     for (ULONG i = 0; i < m; i++) {
         HRESULT hr = copy_element(base, elems + old_bytes + (size_t)i * es, from + (size_t)i * es);
         if (hr < 0) {   /* drop what was copied so far */

@@ -40,6 +40,7 @@
 #include "audio_be.h"
 #include "mmcss.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/random.h"
 #include <initializer_list>
@@ -187,8 +188,9 @@ HRESULT validate_format(const WAVEFORMATEX *wf)
 /* float32 WAVEFORMATEXTENSIBLE, CoTaskMemAlloc'd */
 WAVEFORMATEXTENSIBLE *make_float_format(unsigned rate, unsigned ch, DWORD mask)
 {
-    auto *x = (WAVEFORMATEXTENSIBLE *)tt_heap_alloc(sizeof(WAVEFORMATEXTENSIBLE), true);
+    auto *x = (WAVEFORMATEXTENSIBLE *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE));
     if (!x) return nullptr;
+    memset(x, 0, sizeof(WAVEFORMATEXTENSIBLE));
     x->Format.wFormatTag = 0xFFFE; x->Format.nChannels = (WORD)ch; x->Format.nSamplesPerSec = rate;
     x->Format.wBitsPerSample = 32; x->Format.nBlockAlign = (WORD)(ch * 4); x->Format.nAvgBytesPerSec = rate * ch * 4;
     x->Format.cbSize = 22; x->wValidBitsPerSample = 32; x->dwChannelMask = mask; x->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -197,8 +199,9 @@ WAVEFORMATEXTENSIBLE *make_float_format(unsigned rate, unsigned ch, DWORD mask)
 /* 16-bit integer PCM WAVEFORMATEXTENSIBLE for PKEY_AudioEngine_DeviceFormat/OEMFormat */
 WAVEFORMATEXTENSIBLE *make_pcm16_format(unsigned rate, unsigned ch, DWORD mask)
 {
-    auto *x = (WAVEFORMATEXTENSIBLE *)tt_heap_alloc(sizeof(WAVEFORMATEXTENSIBLE), true);
+    auto *x = (WAVEFORMATEXTENSIBLE *)tt_CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE));
     if (!x) return nullptr;
+    memset(x, 0, sizeof(WAVEFORMATEXTENSIBLE));
     x->Format.wFormatTag = 0xFFFE; x->Format.nChannels = (WORD)ch; x->Format.nSamplesPerSec = rate;
     x->Format.wBitsPerSample = 16; x->Format.nBlockAlign = (WORD)(ch * 2); x->Format.nAvgBytesPerSec = rate * ch * 2;
     x->Format.cbSize = 22; x->wValidBitsPerSample = 16; x->dwChannelMask = mask; x->SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
@@ -3311,7 +3314,7 @@ public:
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_Device_ContainerId) {
-            GUID *g = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+            GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID));
             if (!g) return E_OUTOFMEMORY;
             *g = d.container_guid;
             v->vt = VT_CLSID; v->puuid = g;

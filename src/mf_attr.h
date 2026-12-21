@@ -15,7 +15,8 @@ extern "C" WINAPI HRESULT tt_mf_attr_lock(pthread_mutex_t *m);
 extern "C" WINAPI HRESULT tt_mf_attr_unlock(pthread_mutex_t *m);
 
 namespace tt_mfattr {
-inline void *co_alloc(size_t n) { return tt_heap_alloc(n, false); }
+inline void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
+inline void co_free(void *p) { if (p) tt_CoTaskMemFree(p); }
 inline bool guid_eq(const GUID &a, const GUID &b) { return tt_guid_eq(a, b); }
 
 enum : DWORD { T_UINT32 = VT_UI4, T_UINT64 = VT_UI8, T_DOUBLE = VT_R8, T_GUID = VT_CLSID, T_STRING = VT_LPWSTR,

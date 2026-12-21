@@ -1926,7 +1926,7 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
     if (!(g == tt_mf_video::ASF_Header_Object_GUID) || sz < 30 || sz > (64u * 1024u * 1024u))
         return ASF_E_INVALIDHEADER_v;
 
-    BYTE *buf = (BYTE *)tt_heap_alloc((size_t)sz, false);
+    BYTE *buf = (BYTE *)tt_CoTaskMemAlloc((size_t)sz);
     if (!buf) return E_OUTOFMEMORY;
     memcpy(buf, prefix, 30);
     DWORD rem = (DWORD)(sz - 30);
@@ -1934,7 +1934,7 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
     while (read_done < rem) {
         DWORD got2 = 0;
         if (!rf(hFile, buf + 30 + read_done, rem - read_done, &got2, nullptr) || got2 == 0) {
-            tt_heap_free(buf);
+            tt_CoTaskMemFree(buf);
             return ASF_E_INVALIDHEADER_v;
         }
         read_done += got2;

@@ -1448,7 +1448,7 @@ public:
         WCHAR *id = nullptr; UINT len = 0;
         if (attrs && attrs->GetAllocatedString(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID, &id, &len) >= 0) {
             tt_wasapi::resolve_render_device(en, id, (int)role, &dev);
-            tt_heap_free(id);
+            tt_CoTaskMemFree(id);
             if (!dev) { en->Release(); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         } else {
             en->GetDefaultAudioEndpoint(0 /* eRender */, (int)role, &dev);
@@ -1464,7 +1464,7 @@ public:
             rate_ = mf->nSamplesPerSec ? mf->nSamplesPerSec : 48000;
             channels_ = mf->nChannels ? mf->nChannels : 2;
             if (mf->wFormatTag == 0xFFFE) mask_ = ((WAVEFORMATEXTENSIBLE_ *)mf)->dwChannelMask;
-            tt_heap_free(mf);
+            tt_CoTaskMemFree(mf);
         }
         if (channels_ > 32) channels_ = 32;
         WAVEFORMATEXTENSIBLE_ f = {};
@@ -1955,12 +1955,12 @@ public:
                 }
             }
             if (no_sample) {
-                if (buf) tt_heap_free(buf);
+                if (buf) tt_CoTaskMemFree(buf);
                 return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
             }
             if (copied) break;
-            if (buf) { tt_heap_free(buf); buf = nullptr; }
-            buf = (BYTE *)tt_heap_alloc(need, false);
+            if (buf) { tt_CoTaskMemFree(buf); buf = nullptr; }
+            buf = (BYTE *)tt_CoTaskMemAlloc(need);
             if (!buf) return E_OUTOFMEMORY;
             img_size = need;
         }

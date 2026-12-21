@@ -1,5 +1,6 @@
 /* xaudio2_fx.cpp: the builtin XAPOs, xapofx, X3DAudio and the exports (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
+#include "util/com_alloc.h"
 #include <new>
 
 namespace tt_xa2 {
@@ -30,8 +31,9 @@ public:
     HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
         if (!out) return E_POINTER;
-        auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_heap_alloc(sizeof(XAPO_REGISTRATION_PROPERTIES), true);
+        auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
         if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+        memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
         p->clsid = clsid_;
         for (int i = 0; name_[i] && i < 255; i++) p->FriendlyName[i] = (WCHAR)name_[i];
         p->MajorVersion = 1; p->Flags = flags_;

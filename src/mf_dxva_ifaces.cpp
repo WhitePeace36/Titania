@@ -90,7 +90,7 @@ static HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
-    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return E_OUTOFMEMORY;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
@@ -207,13 +207,14 @@ static HRESULT pv_alloc_wstr_vector(const std::vector<std::u16string> &items, PR
     }
     size_t arr_bytes = 0;
     if (__builtin_mul_overflow(items.size(), sizeof(WCHAR *), &arr_bytes)) return E_OUTOFMEMORY;
-    WCHAR **arr = (WCHAR **)tt_heap_alloc(arr_bytes, true);
+    WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(arr_bytes);
     if (!arr) return E_OUTOFMEMORY;
+    memset(arr, 0, arr_bytes);
     for (size_t i = 0; i < items.size(); i++) {
         HRESULT hr = co_dup_u16(items[i], &arr[i]);
         if (hr < 0) {
-            for (size_t j = 0; j < i; j++) tt_heap_free(arr[j]);
-            tt_heap_free(arr);
+            for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(arr[j]);
+            tt_CoTaskMemFree(arr);
             memset(out, 0, sizeof(*out));
             return hr;
         }

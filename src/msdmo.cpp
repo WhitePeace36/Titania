@@ -17,6 +17,7 @@
  * XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX (matching Windows msdmo.dll).
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "com.h"
@@ -323,7 +324,7 @@ public:
                     if (!copy) {
                         for (DWORD j = 0; j < i; j++) {
                             if (Names[j]) {
-                                tt_heap_free(Names[j]);
+                                tt_CoTaskMemFree(Names[j]);
                                 Names[j] = nullptr;
                             }
                         }
@@ -392,7 +393,7 @@ static WINAPI HRESULT tt_MoInitMediaType(DMO_MEDIA_TYPE_ *pmt, DWORD cbFormat)
 #endif
     memset(pmt, 0, sizeof(*pmt));
     if (cbFormat > 0) {
-        BYTE *buf = (BYTE *)tt_heap_alloc(cbFormat, true);
+        BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(cbFormat);
         if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return E_OUTOFMEMORY; }
         pmt->pbFormat = buf;
         pmt->cbFormat = cbFormat;
@@ -404,11 +405,11 @@ static WINAPI HRESULT tt_MoCreateMediaType(DMO_MEDIA_TYPE_ **ppmt, DWORD cbForma
 {
     if (!ppmt || !tt_mem_writable(ppmt, sizeof(*ppmt))) return E_POINTER;
     *ppmt = nullptr;
-    DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_heap_alloc(sizeof(DMO_MEDIA_TYPE_), true);
+    DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_CoTaskMemAlloc(sizeof(DMO_MEDIA_TYPE_));
     if (!mt) return E_OUTOFMEMORY;
     HRESULT hr = tt_MoInitMediaType(mt, cbFormat);
     if (hr < 0) {
-        tt_heap_free(mt);
+        tt_CoTaskMemFree(mt);
         return hr;
     }
     *ppmt = mt;
@@ -421,7 +422,7 @@ static WINAPI HRESULT tt_MoFreeMediaType(DMO_MEDIA_TYPE_ *pmt)
     if (pmt->pbFormat) {
         BYTE *pb = pmt->pbFormat;
         pmt->pbFormat = nullptr;
-        if (tt_heap_size(pb) != (size_t)-1) tt_heap_free(pb);
+        tt_CoTaskMemFree(pb);
     }
     if (pmt->pUnk) {
         tt::IUnknown *u = pmt->pUnk;
@@ -435,7 +436,7 @@ static WINAPI HRESULT tt_MoDeleteMediaType(DMO_MEDIA_TYPE_ *pmt)
 {
     if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
     tt_MoFreeMediaType(pmt);
-    if (tt_heap_size(pmt) != (size_t)-1) tt_heap_free(pmt);
+    tt_CoTaskMemFree(pmt);
     return S_OK;
 }
 
@@ -454,7 +455,7 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
     ULONG fmt_size = 0;
     if (src.cbFormat > 0 && src.pbFormat) {
         if (!tt_mem_readable(src.pbFormat, src.cbFormat)) return E_POINTER;
-        fmt = (BYTE *)tt_heap_alloc(src.cbFormat, false);
+        fmt = (BYTE *)tt_CoTaskMemAlloc(src.cbFormat);
         if (!fmt) return E_OUTOFMEMORY;
         memcpy(fmt, src.pbFormat, src.cbFormat);
         fmt_size = src.cbFormat;
@@ -474,11 +475,12 @@ static WINAPI HRESULT tt_MoDuplicateMediaType(DMO_MEDIA_TYPE_ **ppmtDest, const 
     if (!ppmtDest || !tt_mem_writable(ppmtDest, sizeof(*ppmtDest))) return E_POINTER;
     *ppmtDest = nullptr;
     if (!pmtSrc || !tt_mem_readable(pmtSrc, sizeof(*pmtSrc))) return E_POINTER;
-    DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_heap_alloc(sizeof(DMO_MEDIA_TYPE_), true);
+    DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_CoTaskMemAlloc(sizeof(DMO_MEDIA_TYPE_));
     if (!mt) return E_OUTOFMEMORY;
+    memset(mt, 0, sizeof(DMO_MEDIA_TYPE_));
     HRESULT hr = tt_MoCopyMediaType(mt, pmtSrc);
     if (hr < 0) {
-        tt_heap_free(mt);
+        tt_CoTaskMemFree(mt);
         return hr;
     }
     *ppmtDest = mt;

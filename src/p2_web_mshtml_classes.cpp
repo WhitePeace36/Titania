@@ -1825,7 +1825,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             std::u16string new_url;
             if (ok_hr(pimkName->GetDisplayName(pibc, nullptr, &disp)) && disp) {
                 read_wstr(disp, new_url);
-                tt_heap_free(disp);
+                tt_CoTaskMemFree(disp);
             }
             auto next = make_com_ref(pimkName, true);
             std::shared_ptr<ttcom::IMoniker> old;

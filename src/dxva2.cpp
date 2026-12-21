@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_alloc.h"
 #include "mf_d3d.h"
 #include "video_device_handles.h"
 #include <new>
@@ -329,7 +330,7 @@ public:
         UINT n = (UINT)rts_.size();
         if (pDecoderRenderTargets) {
             if (n > 0) {
-                arr = (void **)tt_heap_alloc(n * sizeof(void *), false);
+                arr = (void **)tt_CoTaskMemAlloc(n * sizeof(void *));
                 if (!arr) return E_OUTOFMEMORY;
                 for (UINT i = 0; i < n; i++) {
                     tt_d3d::unk(rts_[i])->AddRef();
@@ -639,7 +640,7 @@ public:
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
         memcpy(&vd, desc, sizeof(vd));
         if (!sw_vp_input_ok(vd.Format)) return S_OK;
-        GUID *out = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+        GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID));
         if (!out) return E_OUTOFMEMORY;
         *out = DXVA2_VideoProcSoftwareDevice_;
         *count = 1;
@@ -659,7 +660,7 @@ public:
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
         memcpy(&vd, desc, sizeof(vd));
         if (!sw_vp_input_ok(vd.Format)) return E_FAIL;
-        UINT *out = (UINT *)tt_heap_alloc(2 * sizeof(UINT), false);
+        UINT *out = (UINT *)tt_CoTaskMemAlloc(2 * sizeof(UINT));
         if (!out) return E_OUTOFMEMORY;
         out[0] = 22u; /* D3DFMT_X8R8G8B8 */
         out[1] = 21u; /* D3DFMT_A8R8G8B8 */

@@ -17,6 +17,7 @@
 #include "titania.h"
 #include "com.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
 #include "winrt.h"
 #include "winmm_int.h"
 #include <string>
@@ -508,7 +509,7 @@ HRESULT default_id(int flow, int role, HSTRING *out)
     if (en->GetDefaultAudioEndpoint(flow, role ? 2 /* eCommunications */ : 0 /* eConsole */, &d) == S_OK) { d->GetId(&id); d->Release(); }
     en->Release();
     std::u16string s = interface_path(flow, id);
-    tt_heap_free(id);
+    tt_CoTaskMemFree(id);
     return s.empty() ? S_OK : tt_hstring_create(s.c_str(), out);
 }
 

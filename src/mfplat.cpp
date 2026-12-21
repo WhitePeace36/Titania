@@ -55,7 +55,7 @@ class MediaType final : public Attributes<MediaType, IMFFormatMediaType_> {
        while the type lives; an unchanged format returns the same block */
     std::vector<std::pair<void *, UINT>> formats_;
 public:
-    ~MediaType() { for (auto &f : formats_) tt_heap_free(f.first); }
+    ~MediaType() { for (auto &f : formats_) tt_CoTaskMemFree(f.first); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1177,7 +1177,7 @@ const void *WINAPI MediaType::GetFormat()
             formats_.emplace_back(f, size);
         }
     }
-    if (drop) tt_heap_free(drop);
+    if (drop) tt_CoTaskMemFree(drop);
     return res;
 }
 

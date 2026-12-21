@@ -1,5 +1,6 @@
 /* dsound_fx.cpp: the standard effects and the effect DMOs (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "util/com_alloc.h"
 #include <atomic>
 #include <new>
 
@@ -558,7 +559,7 @@ struct DmoState {
     }
     static HRESULT fill(DMO_MEDIA_TYPE *mt, const WAVEFORMATEX &f)
     {
-        BYTE *fmt = (BYTE *)tt_heap_alloc(sizeof f, true);   /* CoTaskMemAlloc: MoFreeMediaType frees it */
+        BYTE *fmt = (BYTE *)tt_CoTaskMemAlloc(sizeof f);   /* CoTaskMemAlloc: MoFreeMediaType frees it */
         if (!fmt) return E_OUTOFMEMORY;
         memcpy(fmt, &f, sizeof f);
         memset(mt, 0, sizeof *mt);
@@ -948,7 +949,7 @@ public:
             if (DmoState::fill(&mt, in_fmt) == S_OK) {
                 mo->SetInputType(0, &mt, 0);
                 if (out_set) mo->SetOutputType(0, &mt, 0);
-                tt_heap_free(mt.pbFormat);
+                tt_CoTaskMemFree(mt.pbFormat);
             }
         }
         if (mo) mo->Release();
@@ -1030,8 +1031,10 @@ public:
         if (i >= st->nparams) return E_INVALIDARG;
         const ParamDesc &d = st->params[i];
         size_t ll = strlen(d.label), ul = strlen(d.unit);
-        WCHAR *t = (WCHAR *)tt_heap_alloc((ll + ul + 3) * sizeof(WCHAR), true);
+        size_t sz = (ll + ul + 3) * sizeof(WCHAR);
+        WCHAR *t = (WCHAR *)tt_CoTaskMemAlloc(sz);
         if (!t) return E_OUTOFMEMORY;
+        memset(t, 0, sz);
         for (size_t k = 0; k < ll; k++) t[k] = (WCHAR)d.label[k];
         for (size_t k = 0; k < ul; k++) t[ll + 1 + k] = (WCHAR)d.unit[k];
         *text = t;

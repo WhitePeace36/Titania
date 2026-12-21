@@ -4,6 +4,7 @@
  * fail with REGDB_E_CLASSNOTREG, as on a Windows without them.
  */
 #include "winrt.h"
+#include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
 #include <string>
 #include <vector>
@@ -39,7 +40,7 @@ void tt_hstring_delete(HSTRING h) { if (h) api<HRESULT (WINAPI *)(HSTRING)>("com
 HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID *> iids)
 {
     if (!count || !out) return E_POINTER;
-    GUID *g = (GUID *)tt_heap_alloc(sizeof(GUID) * (iids.size() ? iids.size() : 1), false);
+    GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * (iids.size() ? iids.size() : 1));
     if (!g) return E_OUTOFMEMORY;
     ULONG n = 0;
     for (const GUID *i : iids) g[n++] = *i;

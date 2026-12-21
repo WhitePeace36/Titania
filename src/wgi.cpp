@@ -1182,7 +1182,7 @@ public:
             }
             tt_CoTaskMemFree(ng);
         }
-        GUID *out = (GUID *)tt_heap_alloc(sizeof(GUID) * list.size(), false);
+        GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * list.size());
         if (!out) return E_OUTOFMEMORY;
         memcpy(out, list.data(), sizeof(GUID) * list.size());
         *c = (ULONG)list.size();

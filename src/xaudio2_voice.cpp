@@ -1,5 +1,6 @@
 /* xaudio2_voice.cpp: the voice interfaces and IXAudio2 (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
+#include "util/com_alloc.h"
 #include <new>
 
 namespace tt_xa2 {
@@ -57,7 +58,7 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
             d.pEffect->QueryInterface(IID_IXAPO, (void **)&f.xapo) != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
         XAPO_REGISTRATION_PROPERTIES *rp = nullptr;
         UINT32 fl = 0;
-        if (f.xapo->GetRegistrationProperties(&rp) == S_OK && rp) { fl = rp->Flags; tt_heap_free(rp); }
+        if (f.xapo->GetRegistrationProperties(&rp) == S_OK && rp) { fl = rp->Flags; tt_CoTaskMemFree(rp); }
         if ((fl & XAPO_FLAG_CHANNELS_MUST_MATCH) && d.OutputChannels != ch) { f.xapo->Release(); hr = XAUDIO2_E_INVALID_CALL; break; }
         f.inplace = fl & (XAPO_FLAG_INPLACE_SUPPORTED | XAPO_FLAG_INPLACE_REQUIRED);
         f.enabled = d.InitialState;

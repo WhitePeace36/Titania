@@ -97,7 +97,7 @@ inline WCHAR *co_alloc_wstr(const std::u16string &s)
 {
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
-    WCHAR *p = (WCHAR *)tt_heap_alloc(bytes, false);
+    WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return nullptr;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
@@ -3032,6 +3032,7 @@ struct IActiveIMMMessagePumpOwner_ : tt::IUnknown {
 class ActiveIMMAppImpl;
 static pthread_mutex_t g_aimm_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<ActiveIMMAppImpl *> g_live_aimms;
+static std::atomic<size_t> g_live_aimms_count{0};
 
 class ActiveIMMAppImpl final : public IActiveIMMApp_ {
     struct PumpTearOff final : public IActiveIMMMessagePumpOwner_ {
@@ -3075,6 +3076,7 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
     {
         pthread_mutex_lock(&g_aimm_lock);
         g_live_aimms.erase(this);
+        g_live_aimms_count.store(g_live_aimms.size(), std::memory_order_release);
         pthread_mutex_unlock(&g_aimm_lock);
         pthread_mutex_destroy(&mu_);
     }
@@ -3084,6 +3086,7 @@ public:
     {
         pthread_mutex_lock(&g_aimm_lock);
         g_live_aimms.insert(this);
+        g_live_aimms_count.store(g_live_aimms.size(), std::memory_order_release);
         pthread_mutex_unlock(&g_aimm_lock);
     }
 
@@ -3511,7 +3514,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)ppIDString) || !tt_probe_write_obj(pdwIDStringLen)) return E_POINTER;
         *pdwIDStringLen = 0;
-        HwndIdentityWire *w = (HwndIdentityWire *)tt_heap_alloc(sizeof(HwndIdentityWire), false);
+        HwndIdentityWire *w = (HwndIdentityWire *)tt_CoTaskMemAlloc(sizeof(HwndIdentityWire));
         if (!w) return E_OUTOFMEMORY;
         w->magic = 1u;
         w->hwnd = (uint64_t)(uintptr_t)hwnd;
@@ -3563,7 +3566,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)ppIDString) || !tt_probe_write_obj(pdwIDStringLen)) return E_POINTER;
         *pdwIDStringLen = 0;
-        HmenuIdentityWire *w = (HmenuIdentityWire *)tt_heap_alloc(sizeof(HmenuIdentityWire), false);
+        HmenuIdentityWire *w = (HmenuIdentityWire *)tt_CoTaskMemAlloc(sizeof(HmenuIdentityWire));
         if (!w) return E_OUTOFMEMORY;
         w->magic = 2u;
         w->hmenu = (uint64_t)(uintptr_t)hmenu;
@@ -4027,7 +4030,7 @@ class ACLMultiImpl final : public IACList_ {
                     if (pceltFetched) *pceltFetched = 1;
                     return S_OK;
                 }
-                if (item) tt_heap_free(item);
+                if (item) tt_CoTaskMemFree(item);
 
                 pthread_mutex_lock(&owner_->mu_);
                 if (owner_->cur_idx_ == idx) owner_->cur_idx_++;
@@ -6054,7 +6057,7 @@ public:
         WCHAR *raw = nullptr;
         if (pShellItem->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &raw) == S_OK && raw) {
             tt_read_guest_wstr(raw, path);
-            tt_heap_free(raw);
+            tt_CoTaskMemFree(raw);
         }
         WTS_THUMBNAILID_ tid = hash_key(path, cxyRequestedThumbSize);
         UINT dim = cxyRequestedThumbSize ? (cxyRequestedThumbSize > 1024u ? 1024u : cxyRequestedThumbSize) : 32u;
@@ -7371,7 +7374,7 @@ public:
         HRESULT hr = QueryCurrentDefault(pszQuery, atQueryType, alQueryLevel, &cur);
         if (hr == S_OK && cur) {
             std::u16string cs((const char16_t *)cur);
-            tt_heap_free(cur);
+            tt_CoTaskMemFree(cur);
             if (to_lower_u16(cs) == to_lower_u16(app)) *pfDefault = TRUE;
         }
         return S_OK;
@@ -9368,7 +9371,7 @@ class FileOperationImpl final : public IFileOperation_ {
         WCHAR *p = nullptr;
         if (item->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p) != S_OK || !p) return false;
         bool ok = tt_read_guest_wstr(p, out) && !out.empty();
-        tt_heap_free(p);
+        tt_CoTaskMemFree(p);
         while (ok && out.size() > 3 && (out.back() == u'\\' || out.back() == u'/')) out.pop_back();
         return ok;
     }
@@ -10050,7 +10053,7 @@ public:
                 if (it->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p) == S_OK && p) {
                     std::u16string fp;
                     if (tt_read_guest_wstr(p, fp)) arg = u"\"" + fp + u"\"";
-                    tt_heap_free(p);
+                    tt_CoTaskMemFree(p);
                 }
                 it->Release();
             }
@@ -10072,7 +10075,7 @@ public:
                 WCHAR *p = nullptr;
                 if (it->GetDisplayName(0x80068000u /* SIGDN_URL */, &p) == S_OK && p) {
                     tt_read_guest_wstr(p, arg);
-                    tt_heap_free(p);
+                    tt_CoTaskMemFree(p);
                 }
                 it->Release();
             }
@@ -10592,7 +10595,7 @@ static HRESULT kf_resolve_path_locked(const GUID &id, DWORD flags, std::u16strin
         auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
         WCHAR *p = nullptr;
         HRESULT hr = fn ? fn(&id, flags, nullptr, &p) : E_FAIL;
-        if (hr >= 0 && p) { out = (const char16_t *)p; tt_heap_free(p); }
+        if (hr >= 0 && p) { out = (const char16_t *)p; tt_CoTaskMemFree(p); }
         pthread_mutex_lock(&g_kf_mu);
         return hr;
     }
@@ -10765,7 +10768,7 @@ public:
         if (hr < 0 || !path) return hr < 0 ? hr : E_FAIL;
         auto fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, void *, const GUID *, void **)>("shell32", "SHCreateItemFromParsingName");
         hr = fn ? fn(path, nullptr, &id, ppv) : E_NOTIMPL;
-        tt_heap_free(path);
+        tt_CoTaskMemFree(path);
         return hr;
     }
     HRESULT WINAPI GetIDList(DWORD dwFlags, void **ppidl) override
@@ -10793,7 +10796,7 @@ public:
         WCHAR *nm = co_alloc_wstr(name_);
         if (!nm) return E_OUTOFMEMORY;
         WCHAR *desc = co_alloc_wstr(name_);
-        if (!desc) { tt_heap_free(nm); return E_OUTOFMEMORY; }
+        if (!desc) { tt_CoTaskMemFree(nm); return E_OUTOFMEMORY; }
         pKFD->category = category_;
         pKFD->pszName = nm;
         pKFD->pszDescription = desc;
@@ -10878,7 +10881,7 @@ public:
         pthread_mutex_unlock(&g_kf_mu);
         size_t bytes = 0;
         if (!tt::checked_mul(ids.size(), sizeof(GUID), &bytes)) return E_OUTOFMEMORY;
-        GUID *arr = (GUID *)tt_heap_alloc(bytes ? bytes : sizeof(GUID), false);
+        GUID *arr = (GUID *)tt_CoTaskMemAlloc(bytes ? bytes : sizeof(GUID));
         if (!arr) return E_OUTOFMEMORY;
         if (bytes) memcpy(arr, ids.data(), bytes);
         *ppKFId = arr;
@@ -10999,7 +11002,7 @@ public:
                 WCHAR *p = nullptr;
                 if (fn(&kf.id, 0, nullptr, &p) == S_OK && p) {
                     std::u16string kp((const char16_t *)p);
-                    tt_heap_free(p);
+                    tt_CoTaskMemFree(p);
                     std::u16string lkp = normalize_kf_path(std::move(kp));
                     if (lkp == ltarget) {
                         auto *obj = make_builtin(kf);
@@ -13948,18 +13951,24 @@ static pthread_mutex_t g_tiptsf_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<HWND> g_tiptsf_hooks;
 static uint32_t g_tiptsf_caret_tracking = 0;
 static HWND g_tiptsf_last_caret_hwnd = nullptr;
+static std::atomic<bool> g_tiptsf_has_hwnd_state{false};
 
 extern "C" void tt_p2_launcher_ui_window_destroyed(HWND h)
 {
     if (!h) return;
-    pthread_mutex_lock(&g_aimm_lock);
-    for (ActiveIMMAppImpl *a : g_live_aimms) a->erase_hwnd(h);
-    pthread_mutex_unlock(&g_aimm_lock);
+    if (g_live_aimms_count.load(std::memory_order_acquire) != 0) {
+        pthread_mutex_lock(&g_aimm_lock);
+        for (ActiveIMMAppImpl *a : g_live_aimms) a->erase_hwnd(h);
+        pthread_mutex_unlock(&g_aimm_lock);
+    }
 
-    pthread_mutex_lock(&g_tiptsf_lock);
-    g_tiptsf_hooks.erase(h);
-    if (g_tiptsf_last_caret_hwnd == h) g_tiptsf_last_caret_hwnd = nullptr;
-    pthread_mutex_unlock(&g_tiptsf_lock);
+    if (g_tiptsf_has_hwnd_state.load(std::memory_order_acquire)) {
+        pthread_mutex_lock(&g_tiptsf_lock);
+        g_tiptsf_hooks.erase(h);
+        if (g_tiptsf_last_caret_hwnd == h) g_tiptsf_last_caret_hwnd = nullptr;
+        g_tiptsf_has_hwnd_state.store(!g_tiptsf_hooks.empty() || g_tiptsf_last_caret_hwnd != nullptr, std::memory_order_release);
+        pthread_mutex_unlock(&g_tiptsf_lock);
+    }
 }
 
 static WINAPI HRESULT tt_tiptsf_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
@@ -13979,6 +13988,7 @@ static WINAPI HRESULT tt_AdviseHook(HWND hwnd, DWORD dwFlags)
     if (is_win && !is_win(hwnd)) return E_INVALIDARG;
     pthread_mutex_lock(&g_tiptsf_lock);
     if (g_tiptsf_hooks.size() < 256) g_tiptsf_hooks.insert(hwnd);
+    g_tiptsf_has_hwnd_state.store(!g_tiptsf_hooks.empty() || g_tiptsf_last_caret_hwnd != nullptr, std::memory_order_release);
     pthread_mutex_unlock(&g_tiptsf_lock);
     return S_OK;
 }
@@ -13988,6 +13998,7 @@ static WINAPI HRESULT tt_UnadviseHook(HWND hwnd)
     if (!hwnd) return E_INVALIDARG;
     pthread_mutex_lock(&g_tiptsf_lock);
     g_tiptsf_hooks.erase(hwnd);
+    g_tiptsf_has_hwnd_state.store(!g_tiptsf_hooks.empty() || g_tiptsf_last_caret_hwnd != nullptr, std::memory_order_release);
     pthread_mutex_unlock(&g_tiptsf_lock);
     return S_OK;
 }
@@ -14014,7 +14025,10 @@ static WINAPI void tt_ProcessCaretEvents(HANDLE hWinEventHook, DWORD event, HWND
     (void)hWinEventHook; (void)idObject; (void)idChild; (void)idEventThread; (void)dwmsEventTime;
     if (!hwnd || event == 0) return;
     pthread_mutex_lock(&g_tiptsf_lock);
-    if (g_tiptsf_caret_tracking > 0) g_tiptsf_last_caret_hwnd = hwnd;
+    if (g_tiptsf_caret_tracking > 0) {
+        g_tiptsf_last_caret_hwnd = hwnd;
+        g_tiptsf_has_hwnd_state.store(true, std::memory_order_release);
+    }
     pthread_mutex_unlock(&g_tiptsf_lock);
 }
 
@@ -14023,7 +14037,10 @@ static WINAPI HRESULT tt_ProcessCiceroCaretEvent(HWND hwnd, DWORD dwEvent, LONG 
     (void)idObject; (void)idChild;
     if (!hwnd || dwEvent == 0) return E_INVALIDARG;
     pthread_mutex_lock(&g_tiptsf_lock);
-    if (g_tiptsf_caret_tracking > 0) g_tiptsf_last_caret_hwnd = hwnd;
+    if (g_tiptsf_caret_tracking > 0) {
+        g_tiptsf_last_caret_hwnd = hwnd;
+        g_tiptsf_has_hwnd_state.store(true, std::memory_order_release);
+    }
     pthread_mutex_unlock(&g_tiptsf_lock);
     return S_OK;
 }
