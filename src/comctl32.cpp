@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <memory>
 #include <algorithm>
 #include <climits>
@@ -2815,6 +2816,7 @@ constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
 constexpr UINT ILC_MASK = 1;
 struct com_IImageList;
 com_IImageList *iml_from_handle(void *h);
+com_IImageList *iml_retain_handle(void *h);
 com_IImageList *iml_alloc(imagelist *state);
 ULONG WINAPI iml_Release(com_IImageList *self);
 imagelist *il(void *h);
@@ -2995,9 +2997,10 @@ static void destroy_icon(HANDLE icon)
 }
 static WINAPI BOOL tt_ImageList_Destroy(void *h)
 {
-    com_IImageList *c = iml_from_handle(h);
+    com_IImageList *c = iml_retain_handle(h);
     if (!c) return FALSE;
-    iml_Release(c);
+    iml_Release(c); /* drop retain ref */
+    iml_Release(c); /* drop caller's owning ref */
     return TRUE;
 }
 static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); return p ? (int)p->images.size() : 0; }
@@ -5020,17 +5023,53 @@ struct com_IImageList {
 
 extern const com_IImageListVtbl iml_vtbl;
 
+pthread_mutex_t g_iml_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<com_IImageList *> &iml_live_set()
+{
+    static auto *s = new std::unordered_set<com_IImageList *>();
+    return *s;
+}
+
+bool iml_try_addref(com_IImageList *c)
+{
+    LONG cur = __atomic_load_n(&c->ref, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&c->ref, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    }
+    return false;
+}
+
+/* Direct live-set lookup under lock (never dereferences forged/unmapped guest pointers). */
 com_IImageList *iml_from_handle(void *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(com_IImageList))) return nullptr;
-    com_IImageList *c = (com_IImageList *)h;
-    if (c->lpVtbl != &iml_vtbl || c->magic != IL_MAGIC) return nullptr;
-    return c;
+    if (!h) return nullptr;
+    auto *c = static_cast<com_IImageList *>(h);
+    tt::ScopedLock l(g_iml_mu);
+    auto &live = iml_live_set();
+    auto it = live.find(c);
+    if (it == live.end()) return nullptr;
+    return __atomic_load_n(&(*it)->ref, __ATOMIC_ACQUIRE) > 0 ? *it : nullptr;
+}
+
+com_IImageList *iml_retain_handle(void *h)
+{
+    if (!h) return nullptr;
+    auto *c = static_cast<com_IImageList *>(h);
+    tt::ScopedLock l(g_iml_mu);
+    auto &live = iml_live_set();
+    auto it = live.find(c);
+    return (it != live.end() && iml_try_addref(*it)) ? *it : nullptr;
 }
 
 com_IImageList *iml_alloc(imagelist *state)
 {
-    return new (std::nothrow) com_IImageList{ &iml_vtbl, IL_MAGIC, 1, state, nullptr };
+    com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, IL_MAGIC, 1, state, nullptr };
+    if (obj) {
+        tt::ScopedLock l(g_iml_mu);
+        iml_live_set().insert(obj);
+    }
+    return obj;
 }
 
 imagelist *il(void *h)
@@ -5077,8 +5116,14 @@ ULONG WINAPI iml_Release(com_IImageList *self)
 {
     LONG r = __atomic_sub_fetch(&self->ref, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
-        if (self->callback && self->callback->lpVtbl && self->callback->lpVtbl->Release)
+        {
+            tt::ScopedLock l(g_iml_mu);
+            iml_live_set().erase(self);
+        }
+        if (self->callback && tt_probe_com_iface(self->callback, 3, true)) {
+            tt::AppCall app;
             self->callback->lpVtbl->Release(self->callback);
+        }
         imagelist *p = __atomic_exchange_n(&self->state, (imagelist *)nullptr, __ATOMIC_ACQ_REL);
         if (p) {
             il_free_atlas(p);
@@ -5143,19 +5188,25 @@ HRESULT WINAPI iml_GetImageInfo(com_IImageList *s, int i, IMAGEINFO_ *inf)
 }
 HRESULT WINAPI iml_Copy(com_IImageList *s, int dst, void *src, int isrc, UINT f)
 {
-    com_IImageList *sh = src ? iml_from_handle(src) : s;
+    com_IImageList *sh = src ? iml_retain_handle(src) : s;
     if (!sh) return E_INVALIDARG;
-    return tt_ImageList_Copy(s, dst, sh, isrc, f) ? S_OK : E_FAIL;
+    BOOL ok = tt_ImageList_Copy(s, dst, sh, isrc, f);
+    if (src) iml_Release(sh);
+    return ok ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_Merge(com_IImageList *s, int i1, void *u2, int i2, int dx, int dy, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    com_IImageList *h2 = u2 ? iml_from_handle(u2) : s;
+    com_IImageList *h2 = u2 ? iml_retain_handle(u2) : s;
     if (!h2) return E_INVALIDARG;
-    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    if (!iml_iid_supported(riid)) {
+        if (u2) iml_Release(h2);
+        return E_NOINTERFACE;
+    }
     void *m = tt_ImageList_Merge(s, i1, h2, i2, dx, dy);
+    if (u2) iml_Release(h2);
     if (!m) return E_FAIL;
     *ppv = m;
     return S_OK;
@@ -5205,9 +5256,11 @@ HRESULT WINAPI iml_DragLeave(com_IImageList *, HWND w) { return tt_ImageList_Dra
 HRESULT WINAPI iml_DragMove(com_IImageList *, int x, int y) { return tt_ImageList_DragMove(x, y) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_SetDragCursorImage(com_IImageList *, void *u, int i, int x, int y)
 {
-    com_IImageList *uh = iml_from_handle(u);
+    com_IImageList *uh = iml_retain_handle(u);
     if (!uh) return E_INVALIDARG;
-    return tt_ImageList_SetDragCursorImage(uh, i, x, y) ? S_OK : E_FAIL;
+    BOOL ok = tt_ImageList_SetDragCursorImage(uh, i, x, y);
+    iml_Release(uh);
+    return ok ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_DragShowNolock(com_IImageList *, BOOL show) { return tt_ImageList_DragShowNolock(show) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const GUID *riid, void **ppv)
@@ -5278,13 +5331,16 @@ HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
 {
     com_IUnknown_il *cb = (com_IUnknown_il *)cb_ptr;
     if (cb) {
-        if (!tt_mem_readable(cb, sizeof(void *)) || !cb->lpVtbl || !tt_mem_readable(cb->lpVtbl, sizeof(com_IUnknownVtbl_il)))
+        if (!tt_probe_com_iface(cb, 3, true))
             return E_INVALIDARG;
-        if (cb->lpVtbl->AddRef) cb->lpVtbl->AddRef(cb);
+        { tt::AppCall app; cb->lpVtbl->AddRef(cb); }
     }
-    if (s->callback && s->callback->lpVtbl && s->callback->lpVtbl->Release)
-        s->callback->lpVtbl->Release(s->callback);
+    com_IUnknown_il *old = s->callback;
     s->callback = cb;
+    if (old && tt_probe_com_iface(old, 3, true)) {
+        tt::AppCall app;
+        old->lpVtbl->Release(old);
+    }
     return S_OK;
 }
 HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
@@ -5292,7 +5348,8 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!s->callback || !s->callback->lpVtbl || !s->callback->lpVtbl->QueryInterface) return E_NOINTERFACE;
+    if (!s->callback || !tt_probe_com_iface(s->callback, 3, true)) return E_NOINTERFACE;
+    tt::AppCall app;
     return s->callback->lpVtbl->QueryInterface(s->callback, riid, ppv);
 }
 HRESULT WINAPI iml_ForceImagePresent(com_IImageList *s, int image, DWORD flags)
@@ -5369,9 +5426,11 @@ HRESULT WINAPI iml_Replace2(com_IImageList *s, int i, HANDLE img, HANDLE mask, v
 HRESULT WINAPI iml_ReplaceFromImageList(com_IImageList *s, int i, void *src_iml, int src, void *unk, DWORD flags)
 {
     (void)unk; (void)flags;
-    com_IImageList *sh = iml_from_handle(src_iml);
+    com_IImageList *sh = iml_retain_handle(src_iml);
     if (!sh) return E_INVALIDARG;
-    return tt_ImageList_Copy(s, i, sh, src, 0) ? S_OK : E_FAIL;
+    BOOL ok = tt_ImageList_Copy(s, i, sh, src, 0);
+    iml_Release(sh);
+    return ok ? S_OK : E_FAIL;
 }
 const com_IImageListVtbl iml_vtbl = {
     iml_QI, iml_AddRef, iml_Release, iml_Add, iml_ReplaceIcon, iml_SetOverlayImage, iml_Replace, iml_AddMasked,
@@ -5407,9 +5466,11 @@ static WINAPI HRESULT tt_HIMAGELIST_QueryInterface(void *himl, const GUID *riid,
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    com_IImageList *c = iml_from_handle(himl);
+    com_IImageList *c = iml_retain_handle(himl);
     if (!c) return E_INVALIDARG;
-    return iml_QI(c, riid, ppv);
+    HRESULT hr = iml_QI(c, riid, ppv);
+    iml_Release(c);
+    return hr;
 }
 
 namespace {

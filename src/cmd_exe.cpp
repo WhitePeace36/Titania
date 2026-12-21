@@ -63,12 +63,12 @@ using NodeP = std::unique_ptr<Node>;
 /* ---------------------------------------------------------------- state */
 
 struct Ctx { ws file; std::shared_ptr<const std::vector<ws>> lines; size_t pos = 0; std::vector<ws> args; ws all_args; int locals = 0; };
-struct Local { std::vector<ws> env; ws cwd; bool delayed; };
+struct Local { std::vector<ws> env; ws cwd; bool delayed; bool ext_on; };
 
 enum Ctrl { NONE, GOTO, EXIT_CTX, EXIT_PROC };
 Ctrl ctrl = NONE;
 int errorlevel = 0, exit_code = 0;
-bool echo_on = true, delayed = false;
+bool echo_on = true, delayed = false, ext_on = true;
 std::vector<Ctx> ctxs;
 std::vector<Local> locals;
 std::vector<ws> dirstack;
@@ -78,6 +78,7 @@ ws self_path;
 struct ChainReq { ws path, prog, args; bool pending = false; } chain_req;
 const size_t MAX_BATCH_DEPTH = 512;   /* nested calls; Windows' 1 MB stack gives out at a few hundred to ~1000 */
 int in_call = 0;   /* inside call: a batch file returns to the caller */
+bool call_direct = false;   /* true only for the immediate command invoked by b_call */
 constexpr DWORD CMD_CON_OUT_MODE = 0x7u;   /* ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING */
 HANDLE con_out_handle = nullptr;
 DWORD con_out_orig_mode = 0;
@@ -90,6 +91,12 @@ void set_con_mode(HANDLE h, DWORD mode)
 
 bool is_sp(char16_t c) { return c == ' ' || c == '\t'; }
 bool is_delim(char16_t c) { return c == ' ' || c == '\t' || c == ',' || c == ';' || c == '='; }
+ws ltrim(const ws &s)
+{
+    size_t b = 0;
+    while (b < s.size() && is_sp(s[b])) b++;
+    return s.substr(b);
+}
 ws trim(const ws &s)
 {
     size_t b = 0, e = s.size();
@@ -197,6 +204,7 @@ ws prompt_text()
         case '$': r += u'$'; break;
         case 's': r += u' '; break;
         case 'q': r += u'='; break;
+        case 'h': r += u"\x08 \x08"; break;
         default: break;
         }
     }
@@ -315,7 +323,7 @@ bool var_value(const ws &spec, ws &out)
     if (name.empty()) return false;
     bool f;
     ws v = env(name, &f);
-    if (!f) v = dynamic_var(name, f);
+    if (!f && ext_on) v = dynamic_var(name, f);
     if (!f) return false;
     if (c == ws::npos) { out = v; return true; }
     ws op = spec.substr(c + 1);
@@ -759,6 +767,7 @@ void endlocal()
     env_restore(locals.back().env);
     SetCurrentDirectoryW_()(W(locals.back().cwd));
     delayed = locals.back().delayed;
+    ext_on = locals.back().ext_on;
     locals.pop_back();
 }
 
@@ -1136,6 +1145,20 @@ int b_rd(const ws &rest, const IO &io)
     bool s = false, q = false;
     std::vector<ws> dirs;
     for (const ws &w : words(rest)) {
+        if (!w.empty() && w[0] == '/') {
+            bool all_sw = true;
+            bool ns = s, nq = q;
+            for (size_t p = 0; p < w.size(); ) {
+                size_t nx = w.find(u'/', p + 1);
+                if (nx == ws::npos) nx = w.size();
+                ws tok = w.substr(p, nx - p);
+                if (sw(tok, u"s")) ns = true;
+                else if (sw(tok, u"q")) nq = true;
+                else { all_sw = false; break; }
+                p = nx;
+            }
+            if (all_sw) { s = ns; q = nq; continue; }
+        }
         if (sw(w, u"s")) s = true;
         else if (sw(w, u"q")) q = true;
         else dirs.push_back(unquote(w));
@@ -1438,8 +1461,8 @@ ws dir_line(const FindData &f)
 
 int b_dir(const ws &rest, const IO &io)
 {
-    bool bare = false, sub = false, all = false;
-    int want = 0;   /* 1 directories only, -1 files only */
+    bool bare = false, sub = false;
+    DWORD req_attr = 0, forbid_attr = 0x06u;   /* default: hide H (0x02) and S (0x04) */
     std::vector<ws> pats;
     for (const ws &w : words(rest)) {
         if (w == u"/?") {
@@ -1451,8 +1474,14 @@ int b_dir(const ws &rest, const IO &io)
         else if (w.size() > 1 && w[0] == '/' && lc(w[1]) == 'a') {
             ws v = lower(w.substr(2));
             if (!v.empty() && v[0] == ':') v.erase(0, 1);
-            want = v == u"d" ? 1 : v == u"-d" ? -1 : 0;
-            all = true;
+            req_attr = 0; forbid_attr = 0;
+            bool neg = false;
+            for (char16_t ch : v) {
+                if (ch == '-') { neg = true; continue; }
+                DWORD bit = ch == 'd' ? 0x10u : ch == 'r' ? 0x01u : ch == 'h' ? 0x02u : ch == 's' ? 0x04u : ch == 'a' ? 0x20u : 0u;
+                if (bit) { if (neg) forbid_attr |= bit; else req_attr |= bit; }
+                neg = false;
+            }
         } else if (w.size() > 1 && w[0] == '/') {
             size_t idx = (w.size() > 2 && w[1] == '-') ? 2 : 1;
             char16_t opt = lc(w[idx]);
@@ -1495,7 +1524,7 @@ int b_dir(const ws &rest, const IO &io)
             for (bool more = h != BAD; more; more = FindNextFileW_()(h, &f)) {
                 ws n((const char16_t *)f.name);
                 bool isd = f.attr & 0x10, dots = n == u"." || n == u"..";
-                if ((want == 1 && !isd) || (want == -1 && isd) || ((f.attr & 0x06) && !all) || n.find('\\') != ws::npos) continue;
+                if (((f.attr & req_attr) != req_attr) || (f.attr & forbid_attr) || n.find('\\') != ws::npos) continue;
                 if (!dots && (n.back() == '.' || n.back() == ' ')) continue;   /* a host name no Win32 path reaches (find) */
                 if (bare && dots) continue;
                 any = true;
@@ -1589,8 +1618,8 @@ int b_chcp(const ws &rest, const IO &io)
 
 int b_call(const ws &rest, IO io)
 {
-    ws a = trim(rest);
-    if (a.empty()) return 0;
+    ws a = ltrim(rest);
+    if (trim(a).empty()) return 0;
     if (a[0] == ':') {
         if (ctxs.empty()) { fail(io, u"Invalid attempt to call batch label outside of batch script.\n"); return 1; }
         size_t e = 1;
@@ -1599,9 +1628,26 @@ int b_call(const ws &rest, IO io)
         int rc = run_batch(ctxs.back().file, u":" + label, args, io, &label);
         return rc;
     }
+    /* Windows cmd: call cannot invoke control-flow keywords (if, for) or open a block '(' */
+    size_t k = 0;
+    while (k < a.size() && (is_sp(a[k]) || a[k] == '@')) k++;
+    if (k < a.size() && a[k] == '(') return 0;
+    {
+        size_t ke = k;
+        while (ke < a.size() && !is_delim(a[ke]) && a[ke] != '(') ke++;
+        ws kw = lower(a.substr(k, ke - k));
+        if (kw == u"if" || kw == u"for") {
+            fail(io, u"'" + a.substr(k, ke - k) + u"' is not recognized as an internal or external command,\noperable program or batch file.\n");
+            errorlevel = 1;
+            return 1;
+        }
+    }
     /* call runs the command with a second %-expansion; a batch file returns here */
     in_call++;
+    bool prev_dc = call_direct;
+    call_direct = true;
     int rc = run_text(expand_percent(a), io, false);
+    call_direct = prev_dc;
     in_call--;
     return rc;
 }
@@ -1629,13 +1675,24 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
     size_t b = 0;
     while (b < text.size() && (is_sp(text[b]) || text[b] == '@')) b++;
     text = text.substr(b);
-    while (!text.empty() && is_sp(text.back()) && !istarts(text, u"echo") && !istarts(text, u"set")) text.pop_back();
+    while (!text.empty() && is_sp(text.back()) && !istarts(text, u"echo") && !istarts(text, u"set") && !istarts(text, u"path") && !istarts(text, u"call")) text.pop_back();
     if (text.empty()) return 0;
-    if (text.size() == 2 && text[1] == ':' && ((text[0] | 0x20) >= 'a' && (text[0] | 0x20) <= 'z')) {
-        if (!SetCurrentDirectoryW_()(W(text + u"\\"))) { fail(io, u"The system cannot find the drive specified.\n"); return 1; }
+    if (text.size() >= 2 && text[1] == ':' && ((text[0] | 0x20) >= 'a' && (text[0] | 0x20) <= 'z') &&
+        (text.size() == 2 || is_sp(text[2]))) {
+        if (!SetCurrentDirectoryW_()(W(text.substr(0, 2) + u"\\"))) { fail(io, u"The system cannot find the drive specified.\n"); return 1; }
         return 0;
     }
+    bool from_call = call_direct;
+    call_direct = false;
+    bool prefer_ext = false;
     if (text[0] != '"') {
+        size_t te = 0;
+        while (te < text.size() && !is_sp(text[te])) te++;
+        ws tok = text.substr(0, te);
+        if ((from_call || tok.find(u'.') != ws::npos) && !find_program(tok).empty())
+            prefer_ext = true;
+    }
+    if (text[0] != '"' && !prefer_ext) {
         size_t e = 0;
         while (e < text.size() && !is_sp(text[e]) && text[e] != '/' && text[e] != '.' && text[e] != '\\' && text[e] != '(' &&
                text[e] != '=' && text[e] != ',' && text[e] != ';' && text[e] != '+' && text[e] != ':' && text[e] != '[' && text[e] != ']') e++;
@@ -1669,11 +1726,36 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
             return 0;
         }
         if (name == u"path") {
-            ws a = trim(rest);
-            if (a.empty()) { bool f; ws p = env(u"PATH", &f); say(io, f ? u"PATH=" + p + u"\n" : ws(u"PATH=(null)\n")); return 0; }
-            if (a == u";") { setenv_w(u"PATH", nullptr); return 0; }
+            ws a = ltrim(rest);
+            if (trim(a).empty()) { bool f; ws p = env(u"PATH", &f); say(io, f ? u"PATH=" + p + u"\n" : ws(u"PATH=(null)\n")); return 0; }
+            if (trim(a) == u";") { setenv_w(u"PATH", nullptr); return 0; }
             if (a[0] == '=') a.erase(0, 1);
             setenv_w(u"PATH", &a);
+            return 0;
+        }
+        if (name == u"more" && find_program(u"more").empty()) {
+            /* Windows more.com: copies stdin to stdout (+ trailing blank line when redirected);
+             * with file args writes to console (CONOUT$), not redirected stdout. */
+            std::vector<ws> files;
+            for (const ws &w : words(rest)) {
+                if (!w.empty() && (w[0] == '/' || w[0] == '+')) continue;
+                files.push_back(unquote(w));
+            }
+            if (files.empty()) {
+                char buf[4096];
+                DWORD got = 0;
+                bool any = false;
+                while (io.in && io.in != BAD && ReadFile_()(io.in, buf, sizeof buf, &got, nullptr) && got) {
+                    DWORD wr = 0;
+                    WriteFile_()(io.out, buf, got, &wr, nullptr);
+                    any = true;
+                }
+                if (any) {
+                    const char nl[] = "\r\n";
+                    DWORD wr = 0;
+                    WriteFile_()(io.out, nl, 2, &wr, nullptr);
+                }
+            }
             return 0;
         }
         if (name == u"prompt") { ws a = trim(rest); setenv_w(u"PROMPT", a.empty() ? nullptr : &a); return 0; }
@@ -1730,11 +1812,13 @@ int run_simple(ws text, IO io, bool &calls_batch_flag)
         if (name == u"setlocal") {
             if (ctxs.empty()) return 0;
             if (ctxs.back().locals >= 32) { fail(io, u"Maximum setlocal recursion level reached.\n"); return 1; }   /* Windows' limit per batch */
-            locals.push_back({ env_snapshot(), cwd(), delayed });
+            locals.push_back({ env_snapshot(), cwd(), delayed, ext_on });
             ctxs.back().locals++;
             for (const ws &w : words(rest)) {
                 if (ieq(w, u"enabledelayedexpansion")) delayed = true;
                 else if (ieq(w, u"disabledelayedexpansion")) delayed = false;
+                else if (ieq(w, u"enableextensions")) ext_on = true;
+                else if (ieq(w, u"disableextensions")) ext_on = false;
             }
             return 0;
         }
@@ -1938,7 +2022,7 @@ int for_f(Node *n, IO io)
         if (!CreatePipe_()(&rd, &wr, &sa, 0)) return 1;
         SetHandleInformation_()(rd, 1, 0);
         IO cio = { io.in, wr, io.err };
-        HANDLE p = spawn_cmd(set.substr(1, set.size() - 2), cio);
+        HANDLE p = spawn(W(self_path), u"\"" + self_path + u"\" /c " + set.substr(1, set.size() - 2), cio);
         CloseHandle_()(wr);
         std::string data;
         char buf[65536]; DWORD got;
@@ -2075,6 +2159,62 @@ int exec_for(Node *n, IO io)
 
 ws src_of(Node *n, const ws &src) { return src.substr(n->sb, n->se - n->sb); }
 
+/* Deparse AST for a spawned pipe side (matches Windows cmd.exe pipe reconstruction). */
+ws pipe_cmd_text(Node *n, const ws &src, bool in_block)
+{
+    if (!n) return ws();
+    ws q = n->quiet ? ws(u"@") : ws();
+    switch (n->kind) {
+    case Node::CMD: {
+        ws s = src_of(n, src);
+        if (!in_block) s = expand_delayed(s);
+        if (in_block && !s.empty() && !is_sp(s.back())) s += u" ";
+        return q + s;
+    }
+    case Node::BLOCK:
+        return q + u"(" + pipe_cmd_text(n->l.get(), src, true) + u")";
+    case Node::PIPE: {
+        ws l = pipe_cmd_text(n->l.get(), src, in_block);
+        return l + (!l.empty() && is_sp(l.back()) ? u"| " : u" | ") + pipe_cmd_text(n->r.get(), src, in_block);
+    }
+    case Node::SEQ:
+        return pipe_cmd_text(n->l.get(), src, in_block) + u" & " + pipe_cmd_text(n->r.get(), src, in_block);
+    case Node::AND:
+        return pipe_cmd_text(n->l.get(), src, in_block) + u" && " + pipe_cmd_text(n->r.get(), src, in_block);
+    case Node::OR:
+        return pipe_cmd_text(n->l.get(), src, in_block) + u" || " + pipe_cmd_text(n->r.get(), src, in_block);
+    case Node::IF: {
+        ws s = q + u"if ";
+        if (n->icase) s += u"/I ";
+        if (n->neg) s += u"not ";
+        if (n->cond == 'e') s += u"errorlevel " + n->a + u" ";
+        else if (n->cond == 'x') s += u"exist " + n->a + u" ";
+        else if (n->cond == 'd') s += u"defined " + n->a + u" ";
+        else s += n->a + u" " + n->op + u" " + n->b + u" ";
+        s += pipe_cmd_text(n->l.get(), src, true);
+        if (n->r) s += u" else " + pipe_cmd_text(n->r.get(), src, true);
+        return s;
+    }
+    case Node::FOR: {
+        ws s = q + u"for ";
+        if (!n->sw.empty()) s += n->sw + u" ";
+        if (!n->opts.empty()) s += u"\"" + n->opts + u"\" ";
+        if (!n->root.empty()) s += n->root + u" ";
+        s += u"%" + ws(1, n->var) + u" in (" + n->set + u") do ";
+        Parser bp(n->body);
+        NodeP bn = bp.seq();
+        if (bn && !bp.bad) {
+            ws bs = pipe_cmd_text(bn.get(), n->body, true);
+            if (bn->kind == Node::CMD) bs += u" ";
+            return s + bs;
+        }
+        return s + n->body;
+    }
+    default:
+        return q + src_of(n, src);
+    }
+}
+
 int exec(Node *n, const ws &src, IO io)
 {
     if (!n || ctrl != NONE) return 0;
@@ -2091,9 +2231,12 @@ int exec(Node *n, const ws &src, IO io)
         /* Both ends start non-inheritable; spawn_cmd() enables inheritance only on the passed end
          * (wr for the left child, rd for the right child after closing wr), so early right-side
          * exit delivers ERROR_BROKEN_PIPE instead of deadlocking. */
-        HANDLE a = spawn_cmd(src_of(n->l.get(), src), lio);
+        /* Top-level simple pipe commands inherit current delayed expansion; parenthesized blocks run in child defaults. */
+        ws ls = pipe_cmd_text(n->l.get(), src, false);
+        ws rs = pipe_cmd_text(n->r.get(), src, false);
+        HANDLE a = spawn_cmd(ls, lio);
         CloseHandle_()(wr);
-        HANDLE b = spawn_cmd(src_of(n->r.get(), src), rio);
+        HANDLE b = spawn_cmd(rs, rio);
         CloseHandle_()(rd);
         if (a) wait_exit(a);
         int rc = b ? wait_exit(b) : 1;
@@ -2136,6 +2279,10 @@ int run_body(const ws &body, IO io)
     Parser p(body);
     NodeP n = p.seq();
     if (p.bad || p.incomplete) { fail(io, u"The syntax of the command is incorrect.\n"); errorlevel = 1; return 1; }
+    if (echo_on && n && !n->quiet) {
+        ws lt = ltrim(body);
+        say(io, u"\n" + prompt_text() + lt + (lt.find_first_of(u" \t") != ws::npos ? u" \n" : u"\n"));
+    }
     return exec(n.get(), body, io);
 }
 
@@ -2150,7 +2297,10 @@ int run_text(const ws &text, IO io, bool batch_line)
         errorlevel = 255;
         return 255;
     }
-    if (batch_line && echo_on && n && !n->quiet) say(io, u"\n" + prompt_text() + trim(text) + u"\n");
+    if (batch_line && echo_on && n && !n->quiet) {
+        ws lt = ltrim(text);
+        say(io, u"\n" + prompt_text() + lt + (lt.find_first_of(u" \t") != ws::npos ? u" \n" : u"\n"));
+    }
     return exec(n.get(), text, io);
 }
 
@@ -2208,9 +2358,21 @@ int run_batch(const ws &file, const ws &invoked, const ws &args, IO io, const ws
             Ctx &x = ctxs.back();
             const std::vector<ws> &lines = *x.lines;
             if (x.pos >= lines.size()) break;
-            /* a logical line: ^ at the end joins the next line; an open block takes lines until it closes */
+            /* a logical line: odd trailing ^ joins the next line (escaping its first char, or embedding \n if blank) */
             ws raw = lines[x.pos++];
-            while (!raw.empty() && raw.back() == '^' && x.pos < lines.size()) { raw.pop_back(); raw += lines[x.pos++]; }
+            while (x.pos < lines.size()) {
+                size_t carets = 0;
+                while (carets < raw.size() && raw[raw.size() - 1 - carets] == '^') carets++;
+                if ((carets & 1u) == 0) break;
+                raw.pop_back();
+                ws next = lines[x.pos++];
+                if (next.empty()) {
+                    raw += u"^\n";
+                    if (x.pos < lines.size()) raw += lines[x.pos++];
+                } else {
+                    raw += next;
+                }
+            }
             ws lt = trim(raw);
             size_t ls = 0;
             while (ls < lt.size() && (is_sp(lt[ls]) || lt[ls] == '@')) ls++;
@@ -2265,6 +2427,7 @@ int cmd_main()
         if (o == 's') strip_s = true;
         else if (o == 'q') echo_on = false;
         else if (o == 'v') delayed = arg == u":on";
+        else if (o == 'e') ext_on = arg != u":off";
         i = e;
     }
     IO io = { GetStdHandle_()((DWORD)-10), GetStdHandle_()((DWORD)-11), GetStdHandle_()((DWORD)-12) };

@@ -90,7 +90,7 @@ int main(void)
 
     /* a batch file: echo on by default, @echo off, arguments, %~dp0, labels, goto, call, if, set, for */
     put("echoon.bat", "echo hi\r\n");
-    snprintf(exp, sizeof exp, "\r\n%s>echo hi\r\nhi\r\n", dir);
+    snprintf(exp, sizeof exp, "\r\n%s>echo hi \r\nhi\r\n", dir);
     CHECK(batch("echoon.bat", "") == 0 && !strcmp(out, exp));
     put("t.bat",
         "@echo off\r\n"

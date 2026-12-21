@@ -467,11 +467,12 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
         } else {
             w = monitor_w(m); hh = monitor_h(m);
         }
-        /* the colour depth (DirectDraw's 8/16-bit modes): reported to this process (GetDeviceCaps, ENUM_CURRENT_SETTINGS,
-         * WM_DISPLAYCHANGE); drawing stays 32-bit, the compositor's mode is untouched */
+        /* Windows 8+/11 DWM desktop is always 32-bit: non-32-bit modes fail with DISP_CHANGE_BADMODE unless
+         * CDS_FULLSCREEN is passed (DirectDraw 8/16-bit fullscreen emulation). */
         if ((dm->dmFields & DM_BITSPERPEL) && dm->dmBitsPerPel) {
             bpp = (int)dm->dmBitsPerPel;
-            if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return -2;   /* DISP_CHANGE_BADMODE */
+            if (bpp != 32 && (!(flags & CDS_FULLSCREEN_) || (bpp != 8 && bpp != 16 && bpp != 24)))
+                return -2;   /* DISP_CHANGE_BADMODE */
             if (bpp == 32) bpp = 0;
         } else {
             bpp = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);

@@ -14,6 +14,7 @@
 #include "istream.h"
 #include "winrt.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <atomic>
@@ -40,8 +41,6 @@ TT_GUID(IID_IAsyncInfo, 0x00000036, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00
 TT_GUID(IID_IAsyncOpBool, 0xcdb5efb3, 0x5788, 0x509d, 0x9b, 0xe1, 0x71, 0xcc, 0xb8, 0xa3, 0x36, 0x2a);
 TT_GUID(IID_IAsyncOpProgBuf, 0xd26b2819, 0x897f, 0x5c7d, 0x84, 0xd6, 0x56, 0xd7, 0x96, 0x56, 0x14, 0x31);
 TT_GUID(IID_IAsyncOpProgU32, 0xeccb574a, 0xc684, 0x5572, 0xa6, 0x79, 0x6b, 0x08, 0x42, 0xcf, 0xb5, 0x7f);
-/* Private internal IID for zero-overhead unwrapping in CreateStreamOverRandomAccessStream */
-TT_GUID(IID_IRasUnwrapInternal, 0x7a443001, 0x1a2b, 0x4c3d, 0x8e, 0x9f, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65);
 TT_GUID(IID_ISequentialStream, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 
 struct IClosable_ : tt::IInspectable {
@@ -111,10 +110,6 @@ struct IRandomAccessStream_ : tt::IInspectable {
     virtual HRESULT WINAPI CloneStream(IRandomAccessStream_ **stream) = 0;
     virtual HRESULT WINAPI get_CanRead(BYTE *value) = 0;
     virtual HRESULT WINAPI get_CanWrite(BYTE *value) = 0;
-};
-
-struct IRasUnwrap_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetUnderlyingStream(IStream_ **out) = 0;
 };
 
 } // namespace shcore_ext
@@ -631,6 +626,12 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
 
 /* ------------------------------------------------------------------ RandomAccessStreamOverStream */
 struct RandomAccessStreamObj;
+pthread_mutex_t g_ras_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, RandomAccessStreamObj *> &ras_live_map()
+{
+    static auto *m = new std::unordered_map<const void *, RandomAccessStreamObj *>();
+    return *m;
+}
 
 struct SharedMutex {
     pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -961,23 +962,6 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         }
     } closable{this};
 
-    struct UnwrapTearOff final : IRasUnwrap_ {
-        RandomAccessStreamObj *p;
-        explicit UnwrapTearOff(RandomAccessStreamObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetUnderlyingStream(IStream_ **out) override
-        {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
-            IStream_ *s = p->acquire_stream();
-            if (!s) return RO_E_CLOSED_;
-            *out = s;
-            return S_OK;
-        }
-    } unwrap{this};
-
     explicit RandomAccessStreamObj(IStream_ *s) : stm(wrap_com_addref(s))
     {
         if (stm) {
@@ -990,7 +974,40 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             }
         }
     }
-    ~RandomAccessStreamObj() { stm.reset(); pthread_mutex_destroy(&mu); }
+    ~RandomAccessStreamObj()
+    {
+        unpublish();
+        stm.reset();
+        pthread_mutex_destroy(&mu);
+    }
+
+    void publish()
+    {
+        tt::ScopedLock g(g_ras_mu);
+        auto &m = ras_live_map();
+        m.emplace(static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)), this);
+        m.emplace(static_cast<const void *>(static_cast<IInputStream_ *>(&input)), this);
+        m.emplace(static_cast<const void *>(static_cast<IOutputStream_ *>(&output)), this);
+        m.emplace(static_cast<const void *>(static_cast<IClosable_ *>(&closable)), this);
+    }
+    void unpublish()
+    {
+        tt::ScopedLock g(g_ras_mu);
+        auto &m = ras_live_map();
+        m.erase(static_cast<const void *>(static_cast<IRandomAccessStream_ *>(this)));
+        m.erase(static_cast<const void *>(static_cast<IInputStream_ *>(&input)));
+        m.erase(static_cast<const void *>(static_cast<IOutputStream_ *>(&output)));
+        m.erase(static_cast<const void *>(static_cast<IClosable_ *>(&closable)));
+    }
+    bool try_addref()
+    {
+        LONG cur = refs.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (refs.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
+        return false;
+    }
 
     IStream_ *acquire_stream()
     {
@@ -1000,7 +1017,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             if (closed || !stm) return nullptr;
             sh = stm;
         }
-        sh->ptr->AddRef();
+        { tt::AppCall app; sh->ptr->AddRef(); }
         return sh->ptr;
     }
 
@@ -1017,14 +1034,16 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (g == IID_IInputStream) { AddRef(); *out = static_cast<IInputStream_ *>(&input); return S_OK; }
         if (g == IID_IOutputStream) { AddRef(); *out = static_cast<IOutputStream_ *>(&output); return S_OK; }
         if (g == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&closable); return S_OK; }
-        if (g == IID_IRasUnwrapInternal) { AddRef(); *out = static_cast<IRasUnwrap_ *>(&unwrap); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
     {
         LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) {
+            unpublish();
+            delete this;
+        }
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
@@ -1138,6 +1157,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!obj) return E_OUTOFMEMORY;
         obj->can_read = can_read;
         obj->can_write = can_write;
+        obj->publish();
         *stream = obj;
         return S_OK;
     }
@@ -1377,8 +1397,8 @@ struct StreamOverRas final : IStream_ {
     std::atomic<LONG> refs{1};
     IRandomAccessStream_ *ras;
 
-    explicit StreamOverRas(IRandomAccessStream_ *r) : ras(r) { if (ras) ras->AddRef(); }
-    ~StreamOverRas() { if (ras) ras->Release(); }
+    explicit StreamOverRas(IRandomAccessStream_ *r) : ras(r) { if (ras) { tt::AppCall app; ras->AddRef(); } }
+    ~StreamOverRas() { if (ras && tt_probe_com_iface(ras, 3, true)) { tt::AppCall app; ras->Release(); } }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1724,12 +1744,13 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, in
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!stream || !tt_mem_readable(stream, sizeof(void *))) return E_INVALIDARG;
+    if (!stream || !tt_probe_com_iface(stream, 14, true)) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     if (options != 0 /* BSOS_DEFAULT */ && options != 1 /* BSOS_PREFERDESTINATIONSTREAM */) return E_INVALIDARG;
 
     auto *obj = new (std::nothrow) RandomAccessStreamObj(stream);
     if (!obj) return E_OUTOFMEMORY;
+    obj->publish();
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;
@@ -1756,6 +1777,7 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (!obj) return E_OUTOFMEMORY;
     obj->can_read = true;
     obj->can_write = (accessMode == 1u);
+    obj->publish();
     hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;
@@ -1765,25 +1787,40 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!ras || !tt_mem_readable(ras, sizeof(void *))) return E_INVALIDARG;
+    if (!ras) return E_INVALIDARG;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
 
-    void *unwrap_p = nullptr;
-    if (ras->QueryInterface(IID_IRasUnwrapInternal, &unwrap_p) >= 0 && unwrap_p) {
-        IStream_ *stm = nullptr;
-        HRESULT hr = static_cast<IRasUnwrap_ *>(unwrap_p)->GetUnderlyingStream(&stm);
-        static_cast<tt::IUnknown *>(unwrap_p)->Release();
-        if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-        hr = stm->QueryInterface(*riid, ppv);
-        stm->Release();
+    /* Direct live-set lookup + CAS try_addref (no private-IID guest QI round-trip). */
+    RandomAccessStreamObj *own = nullptr;
+    {
+        tt::ScopedLock g(g_ras_mu);
+        auto &m = ras_live_map();
+        auto it = m.find(static_cast<const void *>(ras));
+        if (it != m.end() && it->second->try_addref())
+            own = it->second;
+    }
+    if (own) {
+        IStream_ *stm = own->acquire_stream();
+        own->Release();
+        if (!stm) return RO_E_CLOSED_;
+        if (!tt_probe_com_iface(stm, 3, true)) return (HRESULT)0x8000FFFF;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = stm->QueryInterface(*riid, ppv); }
+        { tt::AppCall app; stm->Release(); }
         return hr;
     }
     /* Wrap any external/guest IRandomAccessStream in a real IStream adapter */
+    if (!tt_probe_com_iface(ras, 3, true)) return E_INVALIDARG;
     void *ras_p = nullptr;
-    HRESULT hr = ras->QueryInterface(IID_IRandomAccessStream, &ras_p);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = ras->QueryInterface(IID_IRandomAccessStream, &ras_p); }
     if (hr < 0 || !ras_p) return E_NOINTERFACE;
+    if (!tt_probe_com_iface(ras_p, 15, true)) {
+        if (tt_probe_com_iface(ras_p, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(ras_p)->Release(); }
+        return (HRESULT)0x8000FFFF;
+    }
     auto *adapter = new (std::nothrow) StreamOverRas(static_cast<IRandomAccessStream_ *>(ras_p));
-    static_cast<tt::IUnknown *>(ras_p)->Release();
+    { tt::AppCall app; static_cast<tt::IUnknown *>(ras_p)->Release(); }
     if (!adapter) return E_OUTOFMEMORY;
     hr = adapter->QueryInterface(*riid, ppv);
     adapter->Release();
