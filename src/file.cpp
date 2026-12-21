@@ -1621,10 +1621,11 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     /* a directory has no data: NTFS fails the read with STATUS_INVALID_DEVICE_REQUEST (bug: Linux EISDIR became
      * ERROR_ACCESS_DENIED; libuv fs_read_dir, fs_open_flags want ERROR_INVALID_FUNCTION, UV_EISDIR) */
     if (o->u.file.is_dir) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
-    if (o->u.file.link == TT_FILE_LINK) {
+    if (!o->u.file.is_dir && o->u.file.link == TT_FILE_LINK) {
+        if (__builtin_expect(!ov && o->u.file.overlapped, 0)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_link_read(tt_object *o, void *buf, DWORD n, int64_t off, bool has_off, DWORD *done);
         DWORD got = 0;
-        int64_t at = ov ? (((int64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
+        int64_t at = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
         if (ov) tt_overlapped_start(ov);
         if (!tt_reparse_link_read(o.get(), buf, n, at, ov != nullptr, &got)) { set_file_win_err(ERROR_ACCESS_DENIED); if (nread) *nread = 0; return FALSE; }
         if (nread) *nread = got;
@@ -1826,10 +1827,11 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, a); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
     if (o->u.file.is_dir) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }   /* as a read */
-    if (o->u.file.link == TT_FILE_LINK) {
+    if (!o->u.file.is_dir && o->u.file.link == TT_FILE_LINK) {
+        if (__builtin_expect(!ov && o->u.file.overlapped, 0)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, bool has_off, DWORD *done);
         DWORD got = 0;
-        int64_t at = ov ? (((int64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
+        int64_t at = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
         if (ov) tt_overlapped_start(ov);
         if (!tt_reparse_link_write(o.get(), buf, n, at, ov != nullptr, &got)) { set_file_win_err(ERROR_ACCESS_DENIED); if (written) *written = 0; return FALSE; }
         if (written) *written = got;

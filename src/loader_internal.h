@@ -187,14 +187,14 @@ void drop_refs_to(tt_module *m);   /* m unlinked, about to be freed: remove it f
 void release_and_collect(tt_module *m);   /* release_module, then unload a cycle the reference alone kept */
 extern unsigned module_releases;   /* release_module calls (loader lock): did a callback give a reference back? */
 void release_snapshot(const std::vector<tt_module *> &snap, unsigned rel0);
-static inline void sync_loadcount(tt_module *m)
-{
-    tt_module_sync_loadcount(m);
-    if (m && m->ldr && m->ldr->DdagNode) {
-        LONG dlc = (m == tt_main_module || m->pinned) ? -1 : (LONG)(m->refcount <= 0 ? 0 : m->refcount);
-        __atomic_store_n(&m->ldr->DdagNode->LoadCount, dlc, __ATOMIC_RELEASE);
-    }
-}
+struct ldr_dep_sle { ldr_dep_sle *Next; };
+struct ldr_dep_edge {
+    ldr_dep_sle to_entry;
+    LDR_DDAG_NODE *to;
+    ldr_dep_sle from_entry;
+    LDR_DDAG_NODE *from;
+};
+void ddag_unlink_and_free(LDR_DDAG_NODE *dag);
 void reverse_init_order(std::vector<tt_module *> &v);
 bool resolve_imports(tt_module *m, DWORD *err = nullptr);
 bool search_dll(const char *name, char *out, size_t outsz, bool system = false, bool skip_stub = true);

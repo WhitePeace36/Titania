@@ -910,12 +910,16 @@ void tt_share_image_remove(const void *key)
     release(e);
 }
 static std::vector<image_hold> df_excl;
-void tt_share_datafile_add_fd(const void *key, int fd)
+bool tt_share_datafile_add_fd(const void *key, int fd)
 {
     struct stat st;
-    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return true;
     entry *e = attach(st.st_dev, st.st_ino);
-    if (!e) return;
+    if (!e) return true;
+    if (conflict(e, 1 /* read */, 2 /* deny write */)) {
+        release(e);
+        return false;
+    }
     count(e, B_OPEN, 1); count(e, B_DENY + 1, 1);
     entry_ref(e);
     {
@@ -923,6 +927,7 @@ void tt_share_datafile_add_fd(const void *key, int fd)
         df_excl.push_back({ key, e });
     }
     release(e);
+    return true;
 }
 void tt_share_datafile_remove(const void *key)
 {

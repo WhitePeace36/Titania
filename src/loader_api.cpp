@@ -91,11 +91,11 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
                 pthread_mutex_lock(&tt_loader_lock);
                 hooked_builtin_drop(m);
                 if (m->refcount > 0 && --m->refcount == 0) {
-                    sync_loadcount(m);
+                    tt_module_sync_loadcount(m);
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
                     if (m->ldr) m->ldr->EntryPoint = m->entry;
                 } else {
-                    sync_loadcount(m);
+                    tt_module_sync_loadcount(m);
                 }
                 pthread_mutex_unlock(&tt_loader_lock);
                 load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
@@ -125,7 +125,7 @@ static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1)
  * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
 #define ERROR_BAD_EXE_FORMAT 193
 namespace { struct datafile { uint8_t *base; size_t size; size_t map_size; bool imgres; bool exclusive; datafile *next; }; }
-extern void tt_share_datafile_add_fd(const void *key, int fd);
+extern bool tt_share_datafile_add_fd(const void *key, int fd);
 extern void tt_share_datafile_remove(const void *key);
 static datafile *datafiles;
 static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -140,7 +140,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
-        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = NULL;
     if (bare) {
@@ -174,7 +174,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             if (b && b->builtin && b->refcount > 0 && nt_headers(b->base)->OptionalHeader.DataDirectory[2].Size) loaded = b;
         }
         free(rp);
-        if (loaded) { loaded->refcount++; sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
+        if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     free(path);
@@ -204,7 +204,12 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (pe_ok && !imgres) {
         size_t map_size = (fsize + 0xFFFu) & ~(size_t)0xFFFu;
         bool excl = (flags & 0x40 /* LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE */) != 0;
-        if (excl) tt_share_datafile_add_fd(file, fd);
+        if (excl && !tt_share_datafile_add_fd(file, fd)) {
+            close(fd);
+            munmap(file, fsize);
+            tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
+            return NULL;
+        }
         tt_memory_register_flags(file, map_size, 0x02 /* PAGE_READONLY */, 0x40000 /* MEM_MAPPED */, file, 32 /* file-backed */);
         datafile *d = new datafile{ file, fsize, map_size, false, excl, nullptr };
         pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
@@ -237,13 +242,19 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
              * resource lookups read back (review 116 F1) */
             memcpy(img, file, size_headers);
             size_t map_size = ((size_t)size_image + 0xFFFu) & ~(size_t)0xFFFu;
-            mprotect(img, map_size, PROT_READ);
-            tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, img, 8);
-            tt_image_view_meta_record_fd(fd, img, map_size);
-            datafile *d = new datafile{ img, size_image, map_size, true, false, nullptr };
-            pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
-            r = (HMODULE)((uintptr_t)img | 2);
-            tt_set_last_error(0);
+            bool excl = (flags & 0x40 /* LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE */) != 0;
+            if (excl && !tt_share_datafile_add_fd(img, fd)) {
+                tt_vm_unmap(img, map_size);
+                tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
+            } else {
+                mprotect(img, map_size, PROT_READ);
+                tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, img, 8);
+                tt_image_view_meta_record_fd(fd, img, map_size);
+                datafile *d = new datafile{ img, size_image, map_size, true, excl, nullptr };
+                pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
+                r = (HMODULE)((uintptr_t)img | 2);
+                tt_set_last_error(0);
+            }
         } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
     } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
     close(fd);
@@ -539,7 +550,7 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
     tt_unmap_view_local(c.base, true);
-    if (c.ldr) tt_heap_free(c.ldr->DdagNode);
+    if (c.ldr) ddag_unlink_and_free(c.ldr->DdagNode);
     tt_heap_free(c.ldr);
     free(c.unix_path);
     tt_heap_free(c.win_path);
@@ -633,10 +644,10 @@ void tt_loader::release_module(tt_module *m)
 {
     if (m->unloading) return;
     module_releases++;
-    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; sync_loadcount(m); return; }
+    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
     if (m->builtin) {
         if (m->refcount > 0 && --m->refcount == 0) {
-            sync_loadcount(m);
+            tt_module_sync_loadcount(m);
             bool was_hooked = hooked_builtin_drop(m);
             if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && was_hooked) {
                 typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
@@ -648,11 +659,11 @@ void tt_loader::release_module(tt_module *m)
             if (m->ldr) m->ldr->EntryPoint = m->entry;
             return;
         }
-        sync_loadcount(m);
+        tt_module_sync_loadcount(m);
         return;
     }
-    if (--m->refcount > 0) { sync_loadcount(m); return; }
-    sync_loadcount(m);
+    if (--m->refcount > 0) { tt_module_sync_loadcount(m); return; }
+    tt_module_sync_loadcount(m);
     unload_module(m);
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
@@ -915,7 +926,7 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
         if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
             if (flags & 1 /* PIN */) m->pinned = true;
             else m->refcount++;
-            sync_loadcount(m);
+            tt_module_sync_loadcount(m);
         } else if (!null_name) {
             h = NULL;
         }

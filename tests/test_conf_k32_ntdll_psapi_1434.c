@@ -273,6 +273,27 @@ static void test_suspended_child_info_and_resume(const char *self)
     CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "resumed child did not exit");
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+
+    /* Review #4: NtSuspendProcess + SuspendThread + TerminateProcess cleans up pending remote ops cleanly */
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE r = NULL, w = NULL;
+    CHECK(CreatePipe(&r, &w, &sa, 0), "CreatePipe term failed");
+    SetHandleInformation(w, HANDLE_FLAG_INHERIT, 0);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = r;
+    memset(&pi, 0, sizeof(pi));
+    snprintf(cmd, sizeof(cmd), "\"%s\" --child-live", self);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi), "CreateProcess term child failed");
+    CloseHandle(r);
+    CHECK(pNtSuspendProcess(pi.hProcess) == 0, "NtSuspendProcess term child failed");
+    CHECK(SuspendThread(pi.hThread) != (DWORD)-1, "SuspendThread while stopped failed");
+    CHECK(TerminateProcess(pi.hProcess, 9), "TerminateProcess stopped child failed");
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "terminated stopped child wait failed");
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(w);
 }
 
 /* 4. Reparse symlink FILE_FLAG_OPEN_REPARSE_POINT I/O + NtReadFile short EOF pending */
@@ -314,6 +335,12 @@ static void test_file_reparse_and_short_eof(void)
             CHECK(ReadFile(hl, rbuf, sizeof(rbuf), &rd, NULL) && rd == sizeof(msg) - 1 && memcmp(rbuf, msg, rd) == 0,
                   "ReadFile on symlink failed rd=%lu data='%s'", (unsigned long)rd, rbuf);
 
+            /* Review #3: SetEndOfFile > 64 MiB cap must fail cleanly */
+            LARGE_INTEGER huge, outpos = {};
+            huge.QuadPart = 65LL * 1024LL * 1024LL;
+            CHECK(SetFilePointerEx(hl, huge, &outpos, FILE_BEGIN) && outpos.QuadPart == huge.QuadPart, "seek >64MiB failed");
+            CHECK(!SetEndOfFile(hl), "SetEndOfFile >64MiB should fail");
+
             /* Delete reparse point preserves written file data */
             struct { DWORD tag; WORD len; WORD res; } del_rp = { IO_REPARSE_TAG_SYMLINK, 0, 0 };
             DWORD br = 0;
@@ -328,6 +355,21 @@ static void test_file_reparse_and_short_eof(void)
             CHECK(SetFilePointer(hl, 0, NULL, FILE_BEGIN) == 0 && SetEndOfFile(hl), "SetEndOfFile failed");
             CHECK(GetFileSize(hl, NULL) == 0, "size after truncate not 0");
             CloseHandle(hl);
+        }
+        /* Review #3: closed symlink handle position must not leak/ABA-reuse onto a freshly opened handle */
+        DeleteFileW(lnk);
+        if (CreateSymbolicLinkW(lnk, tgt, 0)) {
+            for (int iter = 0; iter < 16; iter++) {
+                HANDLE h1 = CreateFileW(lnk, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+                CHECK(h1 != INVALID_HANDLE_VALUE, "reopen symlink iter %d failed", iter);
+                if (h1 != INVALID_HANDLE_VALUE) {
+                    DWORD cur = SetFilePointer(h1, 0, NULL, FILE_CURRENT);
+                    CHECK(cur == 0, "iter %d: fresh symlink handle pos=%lu exp 0 (ABA leak)", iter, (unsigned long)cur);
+                    CHECK(SetFilePointer(h1, 1234, NULL, FILE_BEGIN) == 1234, "seek 1234 failed");
+                    CloseHandle(h1);
+                }
+            }
         }
     }
     DeleteFileW(lnk); DeleteFileW(tgt);
@@ -390,7 +432,40 @@ static void test_working_set_evict(void)
     CHECK(QueryWorkingSetEx(GetCurrentProcess(), &ws, sizeof(ws)), "QueryWorkingSetEx(3) failed");
     CHECK(ws.VirtualAttributes.Valid == 1 && ws.VirtualAttributes.Win32Protection != 0,
           "re-touched page Valid=%u prot=%u", (unsigned)ws.VirtualAttributes.Valid, (unsigned)ws.VirtualAttributes.Win32Protection);
+
+    /* Review #2: ReadProcessMemory & WriteProcessMemory materialize ws_evict pages cleanly */
+    CHECK(VirtualProtect(p, 4096, PAGE_NOACCESS, &old) && VirtualProtect(p, 4096, PAGE_READWRITE, &old), "VP evict RPM failed");
+    BYTE rb = 0; SIZE_T got = 0;
+    CHECK(ReadProcessMemory(GetCurrentProcess(), p, &rb, 1, &got) && got == 1 && rb == 0x5A,
+          "ReadProcessMemory on ws_evict page failed rb=0x%x got=%lu", rb, (unsigned long)got);
+    CHECK(VirtualProtect(p, 4096, PAGE_NOACCESS, &old) && VirtualProtect(p, 4096, PAGE_READWRITE, &old), "VP evict WPM failed");
+    BYTE wb = 0xA5; SIZE_T put = 0;
+    CHECK(WriteProcessMemory(GetCurrentProcess(), p, &wb, 1, &put) && put == 1 && p[0] == 0xA5,
+          "WriteProcessMemory on ws_evict page failed p0=0x%x put=%lu", p[0], (unsigned long)put);
     VirtualFree(p, 0, MEM_RELEASE);
+
+    /* Review #2: middle split when all 256 ws_evict slots are full restores tail [e, g.hi) cleanly */
+    BYTE *big = (BYTE *)VirtualAlloc(NULL, 3 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(big != NULL, "VirtualAlloc big failed");
+    BYTE *fillers[260] = {};
+    if (big) {
+        big[0] = 0x11; big[4096] = 0x22; big[8192] = 0x33;
+        CHECK(VirtualProtect(big, 3 * 4096, PAGE_NOACCESS, &old) && VirtualProtect(big, 3 * 4096, PAGE_READWRITE, &old), "evict big failed");
+        for (int i = 0; i < 260; i++) {
+            fillers[i] = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (fillers[i]) {
+                fillers[i][0] = (BYTE)i;
+                VirtualProtect(fillers[i], 4096, PAGE_NOACCESS, &old);
+                VirtualProtect(fillers[i], 4096, PAGE_READWRITE, &old);
+            }
+        }
+        /* Touch middle page -> forces middle split while ws_evict is full; tail big[8192] must stay accessible */
+        CHECK(big[4096] == 0x22, "big middle page value mismatch");
+        CHECK(big[8192] == 0x33, "big tail page after full-table split inaccessible/wrong");
+        CHECK(big[0] == 0x11, "big head page wrong");
+        for (int i = 0; i < 260; i++) if (fillers[i]) VirtualFree(fillers[i], 0, MEM_RELEASE);
+        VirtualFree(big, 0, MEM_RELEASE);
+    }
 }
 
 /* 6. Loader: SEC_IMAGE status parity, minimal <512B PE load, DATAFILE_EXCLUSIVE sharing, WRITECOPY->READWRITE */
@@ -519,6 +594,18 @@ static void test_loader_parity(void)
 }
 
 /* 7. LDR_DDAG_NODE Dependencies / IncomingDependencies / LoadCount */
+static int ddag_has_incoming(LDR_DDAG_NODE_ *target, LDR_DDAG_NODE_ *from)
+{
+    if (!target->IncomingDependenciesTail) return 0;
+    int found = 0, guard = 0;
+    LDR_SLE_ *t = target->IncomingDependenciesTail, *c = t;
+    do {
+        c = c->Next;
+        LDR_DEP_ *e = (LDR_DEP_ *)((BYTE *)c - offsetof(LDR_DEP_, from_entry));
+        if (e->from == from) found = 1;
+    } while (c != t && ++guard < 128);
+    return found;
+}
 static void test_ldr_ddag_deps(void)
 {
     BYTE *peb = NULL;
@@ -561,6 +648,83 @@ static void test_ldr_ddag_deps(void)
         count++;
     } while (cur != tail && count < 64);
     CHECK(count >= 1, "expected at least 1 non-pinned static dependency");
+
+    /* Review #1: FreeLibrary unlinks DdagNode edges from live dependency's IncomingDependenciesTail */
+    char tmpdir[MAX_PATH], dpath[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmpdir);
+    snprintf(dpath, sizeof(dpath), "%sconf1434_ddag_%lu.dll", tmpdir, (unsigned long)GetCurrentProcessId());
+    BYTE impbuf[0x400];
+    memset(impbuf, 0, sizeof(impbuf));
+    IMAGE_DOS_HEADER *idos = (IMAGE_DOS_HEADER *)impbuf;
+    IMAGE_NT_HEADERS *intp = (IMAGE_NT_HEADERS *)(impbuf + sizeof(IMAGE_DOS_HEADER));
+    IMAGE_SECTION_HEADER *isec = (IMAGE_SECTION_HEADER *)((BYTE *)intp + sizeof(IMAGE_NT_HEADERS));
+    BYTE *irdata = impbuf + 0x200;
+    idos->e_magic = IMAGE_DOS_SIGNATURE;
+    idos->e_lfanew = sizeof(IMAGE_DOS_HEADER);
+    intp->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    intp->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    intp->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    intp->OptionalHeader.ImageBase = 0x181000000ULL;
+#else
+    intp->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+    intp->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    intp->OptionalHeader.ImageBase = 0x11000000UL;
+#endif
+    intp->FileHeader.NumberOfSections = 1;
+    intp->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER);
+    intp->FileHeader.Characteristics = IMAGE_FILE_DLL | IMAGE_FILE_EXECUTABLE_IMAGE;
+    intp->OptionalHeader.SectionAlignment = 0x1000;
+    intp->OptionalHeader.FileAlignment = 0x200;
+    intp->OptionalHeader.SizeOfImage = 0x2000;
+    intp->OptionalHeader.SizeOfHeaders = 0x200;
+    intp->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    intp->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    intp->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0x1000;
+    intp->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = sizeof(IMAGE_IMPORT_DESCRIPTOR) * 2;
+    memcpy(isec->Name, ".rdata", 6);
+    isec->Misc.VirtualSize = 0x200;
+    isec->VirtualAddress = 0x1000;
+    isec->SizeOfRawData = 0x200;
+    isec->PointerToRawData = 0x200;
+    isec->Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    /* Layout in .rdata (RVA 0x1000): [0x00] IMAGE_IMPORT_DESCRIPTOR[2], [0x40] ILT/IAT, [0x80] "msvcrt.dll", [0xA0] Hint/Name "strlen" */
+    IMAGE_IMPORT_DESCRIPTOR *iid = (IMAGE_IMPORT_DESCRIPTOR *)(irdata + 0x00);
+    iid->OriginalFirstThunk = 0x1040;
+    iid->Name = 0x1080;
+    iid->FirstThunk = 0x1060;
+    *(ULONG_PTR *)(irdata + 0x40) = 0x10A0;
+    *(ULONG_PTR *)(irdata + 0x60) = 0x10A0;
+    strcpy((char *)(irdata + 0x80), "msvcrt.dll");
+    *(WORD *)(irdata + 0xA0) = 0;
+    strcpy((char *)(irdata + 0xA2), "strlen");
+    {
+        HANDLE hf = CreateFileA(dpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, "create imppe failed");
+        DWORD wr = 0; WriteFile(hf, impbuf, sizeof(impbuf), &wr, NULL);
+        CloseHandle(hf);
+    }
+    HMODULE hms = GetModuleHandleA("msvcrt.dll");
+    HMODULE himp = LoadLibraryA(dpath);
+    CHECK(hms != NULL && himp != NULL, "LoadLibrary imppe failed err=%lu", (unsigned long)GetLastError());
+    if (hms && himp) {
+        LDR_DDAG_NODE_ *ms_dag = NULL, *imp_dag = NULL;
+        for (LIST_ENTRY *le = head->Flink; le != head; le = le->Flink) {
+            BYTE *ent = (BYTE *)le;
+            void *db = *(void **)(ent + (sizeof(void *) == 8 ? 0x30 : 0x18));
+            if (db == (void *)hms) ms_dag = *(LDR_DDAG_NODE_ **)(ent + ddag_off);
+            if (db == (void *)himp) imp_dag = *(LDR_DDAG_NODE_ **)(ent + ddag_off);
+        }
+        CHECK(ms_dag != NULL && imp_dag != NULL, "could not locate msvcrt/imppe DdagNode");
+        if (ms_dag && imp_dag) {
+            CHECK(ddag_has_incoming(ms_dag, imp_dag) == 1, "imppe not linked into msvcrt IncomingDependencies");
+            CHECK(FreeLibrary(himp), "FreeLibrary imppe failed");
+            CHECK(ddag_has_incoming(ms_dag, imp_dag) == 0, "unloaded imppe DdagNode still dangling in msvcrt IncomingDependencies");
+        } else {
+            FreeLibrary(himp);
+        }
+    }
+    DeleteFileA(dpath);
 }
 
 /* 8. Locale / NLS / IDN / Normalization */
@@ -623,6 +787,28 @@ static void test_locale_nls_idn(void)
     CHECK(alen > 4 && abuf[0] == 'x' && abuf[1] == 'n' && abuf[2] == '-' && abuf[3] == '-', "IdnToAscii(ALLOW_UNASSIGNED) failed len=%d", alen);
     int ulen = IdnToUnicode(IDN_ALLOW_UNASSIGNED, abuf, -1, ubuf, 64);
     CHECK(ulen == 2 && ubuf[0] == 0x0378 && ubuf[1] == 0, "IdnToUnicode(ALLOW_UNASSIGNED) round-trip failed len=%d ch=0x%x", ulen, ubuf[0]);
+
+    /* Review #5: STD3 rules + oversized non-ASCII label + malformed Punycode delim rejection */
+    WCHAR std3_bad1[5] = { 'a', '_', 'b', 0x0378, 0 };
+    WCHAR std3_bad2[4] = { '-', 'a', 0x0378, 0 };
+    SetLastError(0);
+    CHECK(IdnToAscii(IDN_ALLOW_UNASSIGNED | IDN_USE_STD3_ASCII_RULES, std3_bad1, -1, abuf, 64) == 0 && GetLastError() == ERROR_INVALID_NAME,
+          "IDN STD3 failed to reject '_' with unassigned");
+    SetLastError(0);
+    CHECK(IdnToAscii(IDN_ALLOW_UNASSIGNED | IDN_USE_STD3_ASCII_RULES, std3_bad2, -1, abuf, 64) == 0 && GetLastError() == ERROR_INVALID_NAME,
+          "IDN STD3 failed to reject leading '-' with unassigned");
+    WCHAR too_long[64];
+    for (int i = 0; i < 62; i++) too_long[i] = 0x0378;
+    too_long[62] = 0;
+    SetLastError(0);
+    CHECK(IdnToAscii(IDN_ALLOW_UNASSIGNED, too_long, -1, abuf, 64) == 0 && GetLastError() == ERROR_INVALID_NAME,
+          "IDN failed to reject oversized (>59) unassigned label");
+    SetLastError(0);
+    CHECK(IdnToUnicode(IDN_ALLOW_UNASSIGNED, L"xn---2da", -1, ubuf, 64) == 0 && GetLastError() == ERROR_INVALID_NAME,
+          "IDN Punycode failed to reject leading delim");
+    SetLastError(0);
+    CHECK(IdnToUnicode(IDN_ALLOW_UNASSIGNED, L"xn--abc-", -1, ubuf, 64) == 0 && GetLastError() == ERROR_INVALID_NAME,
+          "IDN Punycode failed to reject trailing delim");
 
     WCHAR bidi_bad[4] = { 'a', 0x2066, 'b', 0 };
     SetLastError(0);

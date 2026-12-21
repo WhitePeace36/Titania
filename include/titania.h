@@ -1147,7 +1147,8 @@ static inline void tt_module_sync_loadcount(tt_module *m)
     ULONG rc = pinned ? 1u : (ULONG)(m->refcount <= 0 ? 0 : m->refcount);
     __atomic_store_n(&m->ldr->ReferenceCount, rc, __ATOMIC_RELEASE);
     if (m->ldr->DdagNode) {
-        LONG dlc = pinned ? -1 : (LONG)(m->refcount <= 0 ? 0 : m->refcount);
+        bool dag_pinned = (m == tt_main_module || m->pinned);
+        LONG dlc = dag_pinned ? -1 : (LONG)(m->refcount <= 0 ? 0 : m->refcount);
         __atomic_store_n(&m->ldr->DdagNode->LoadCount, dlc, __ATOMIC_RELEASE);
     }
 }

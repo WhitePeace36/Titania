@@ -2712,7 +2712,13 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     } else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got != (ssize_t)n && self && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+    if (got != (ssize_t)n && self) {
+        extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
+        bool retry = tt_lazy_export_dir(addr, n);
+        if (tt_vm_ws_materialize(addr, n)) retry = true;
+        if (tt_vm_ws_materialize(buf, n)) retry = true;
+        if (retry) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+    }
     if (got < 0 && errno == EPERM) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     /* still there after the read: the pid was that process's all along (a pid is not reused before its process has
@@ -2807,9 +2813,12 @@ static DWORD set_protect(pid_t pid, uintptr_t a, size_t n, DWORD prot, DWORD *ol
  * source before it writes: Wine's kernel32 virtual tests; bug, review 179 L1: the bytes before the fault were reported) */
 static bool buf_readable(const void *buf, size_t w, size_t n)
 {
+    extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
     for (uintptr_t p = (uintptr_t)buf + w, end = (uintptr_t)buf + n; p < end && p >= (uintptr_t)buf; p = (p | 0xFFF) + 1) {
         char one; struct iovec l = { &one, 1 }, r = { (void *)p, 1 };
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
+        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) {
+            if (!tt_vm_ws_materialize((void *)p, 1) || process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
+        }
     }
     return true;
 }
@@ -2828,8 +2837,11 @@ static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
         if (!buf_readable(buf, (size_t)w, n)) {
             w = 0;
         } else {
-            extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
-            if (tt_vm_cow_materialize((char *)addr + w, n - (size_t)w)) {
+            extern bool tt_vm_ws_materialize(const void *addr, size_t len);    /* kernel32_vm.cpp */
+            extern bool tt_vm_cow_materialize(void *addr, size_t len);         /* kernel32_vm.cpp */
+            bool mat = tt_vm_ws_materialize((char *)addr + w, n - (size_t)w);
+            if (tt_vm_cow_materialize((char *)addr + w, n - (size_t)w)) mat = true;
+            if (mat) {
                 struct iovec l2 = { (char *)buf + w, n - (size_t)w }, r2 = { (char *)addr + w, n - (size_t)w };
                 ssize_t w2 = process_vm_writev(getpid(), &l2, 1, &r2, 1, 0);
                 if (w2 > 0) w += w2;

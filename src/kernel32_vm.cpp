@@ -848,39 +848,93 @@ struct host_noacc { uintptr_t lo, hi; };
 static host_noacc hnoacc[256]; static int nhnoacc;
 static int vm_host_noacc;   /* atomic: whether hnoacc has ever been used */
 /* Pages evicted from the working set by VirtualProtect(PAGE_NOACCESS) -> accessible protection: kept
- * PROT_NONE until first touch (tt_vm_fault restores real prot) so QueryWorkingSetEx reports Valid=0. */
+ * PROT_NONE until first touch (tt_vm_fault / tt_vm_ws_materialize restores real prot) so QueryWorkingSetEx reports Valid=0. */
 static host_noacc ws_evict[256]; static int nws_evict;
 static int vm_ws_evicted;   /* atomic: count of active ws_evict ranges */
+static int win_to_prot_cow(DWORD p, bool cow_ro);
+static void ws_evict_restore_range_locked(uintptr_t a, uintptr_t e)
+{
+    for (uintptr_t p = a; p < e; ) {
+        region_node *n = region_find((void *)p);
+        if (!n) { p += 4096; continue; }
+        uintptr_t re = (uintptr_t)(n->r.base + n->r.size);
+        uintptr_t seg_end = re < e ? re : e;
+        if (seg_end <= p) break;
+        if (n->r.state == MEM_COMMIT) {
+            bool dirty = (n->r.flags & 64) != 0;
+            bool cow_ro = (n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && !dirty;
+            mprotect((void *)p, seg_end - p, win_to_prot_cow(n->r.prot, cow_ro));
+        }
+        p = seg_end;
+    }
+}
 static int ws_evict_find(uintptr_t a)
 {
-    for (int k = 0; k < nws_evict; k++) if (a >= ws_evict[k].lo && a < ws_evict[k].hi) return k;
+    int n = rget(nws_evict);
+    for (int k = 0; k < n; k++) {
+        uintptr_t lo = rget(ws_evict[k].lo), hi = rget(ws_evict[k].hi);
+        if (a >= lo && a < hi) return k;
+    }
     return -1;
 }
 static void ws_evict_remove_locked(uintptr_t a, uintptr_t e)
 {
-    if (!nws_evict) return;
-    for (int k = 0; k < nws_evict; k++) {
-        host_noacc g = ws_evict[k];
-        if (g.hi <= a || g.lo >= e) continue;
-        if (g.lo < a && e < g.hi) {
-            ws_evict[k].hi = a;
-            if (nws_evict < (int)(sizeof ws_evict / sizeof ws_evict[0])) ws_evict[nws_evict++] = (host_noacc){ e, g.hi };
-        } else if (g.lo < a) ws_evict[k].hi = a;
-        else if (e < g.hi) ws_evict[k].lo = e;
-        else { ws_evict[k] = ws_evict[--nws_evict]; k--; }
+    int n = rget(nws_evict);
+    if (!n) return;
+    for (int k = 0; k < n; k++) {
+        uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
+        if (ghi <= a || glo >= e) continue;
+        if (glo < a && e < ghi) {
+            rput(ws_evict[k].hi, a);
+            if (n < (int)(sizeof ws_evict / sizeof ws_evict[0])) {
+                rput(ws_evict[n].lo, e);
+                rput(ws_evict[n].hi, ghi);
+                n++;
+                rput(nws_evict, n);
+            } else {
+                /* Table full on middle split: immediately restore real mprotect on tail [e, ghi) so it never stays PROT_NONE untracked. */
+                ws_evict_restore_range_locked(e, ghi);
+            }
+        } else if (glo < a) rput(ws_evict[k].hi, a);
+        else if (e < ghi) rput(ws_evict[k].lo, e);
+        else {
+            n--;
+            if (k < n) {
+                rput(ws_evict[k].lo, rget(ws_evict[n].lo));
+                rput(ws_evict[k].hi, rget(ws_evict[n].hi));
+            }
+            rput(nws_evict, n);
+            k--;
+        }
     }
-    __atomic_store_n(&vm_ws_evicted, nws_evict, __ATOMIC_RELEASE);
+    __atomic_store_n(&vm_ws_evicted, n, __ATOMIC_RELEASE);
 }
 static bool ws_evict_add_locked(uintptr_t a, uintptr_t e)
 {
     ws_evict_remove_locked(a, e);
-    for (int k = 0; k < nws_evict; k++) {
-        if (ws_evict[k].hi == a) { a = ws_evict[k].lo; ws_evict[k] = ws_evict[--nws_evict]; k--; }
-        else if (ws_evict[k].lo == e) { e = ws_evict[k].hi; ws_evict[k] = ws_evict[--nws_evict]; k--; }
+    int n = rget(nws_evict);
+    for (int k = 0; k < n; k++) {
+        uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
+        if (ghi == a) {
+            a = glo;
+            n--;
+            if (k < n) { rput(ws_evict[k].lo, rget(ws_evict[n].lo)); rput(ws_evict[k].hi, rget(ws_evict[n].hi)); }
+            rput(nws_evict, n);
+            k--;
+        } else if (glo == e) {
+            e = ghi;
+            n--;
+            if (k < n) { rput(ws_evict[k].lo, rget(ws_evict[n].lo)); rput(ws_evict[k].hi, rget(ws_evict[n].hi)); }
+            rput(nws_evict, n);
+            k--;
+        }
     }
-    if (nws_evict >= (int)(sizeof ws_evict / sizeof ws_evict[0])) return false;
-    ws_evict[nws_evict++] = (host_noacc){ a, e };
-    __atomic_store_n(&vm_ws_evicted, nws_evict, __ATOMIC_RELEASE);
+    if (n >= (int)(sizeof ws_evict / sizeof ws_evict[0])) return false;
+    rput(ws_evict[n].lo, a);
+    rput(ws_evict[n].hi, e);
+    n++;
+    rput(nws_evict, n);
+    __atomic_store_n(&vm_ws_evicted, n, __ATOMIC_RELEASE);
     return true;
 }
 bool tt_vm_page_ws_evicted(const void *va)
@@ -891,6 +945,33 @@ bool tt_vm_page_ws_evicted(const void *va)
     auto look = [&] { ev = ws_evict_find(p) >= 0; return true; };
     if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return ev;
+}
+bool tt_vm_ws_materialize(const void *addr, size_t len)
+{
+    if (!len || !__atomic_load_n(&vm_ws_evicted, __ATOMIC_ACQUIRE)) return false;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return false;
+    uintptr_t lo = a & ~(uintptr_t)0xFFF, hi = (end + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (hi < lo) return false;
+    bool any = false;
+    mem_lock_enter();
+    for (;;) {
+        uintptr_t s = 0, t = 0;
+        int n = rget(nws_evict);
+        for (int k = 0; k < n; k++) {
+            uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
+            if (ghi <= lo || glo >= hi) continue;
+            s = glo > lo ? glo : lo;
+            t = ghi < hi ? ghi : hi;
+            break;
+        }
+        if (s >= t) break;
+        ws_evict_remove_locked(s, t);
+        ws_evict_restore_range_locked(s, t);
+        any = true;
+    }
+    mem_lock_leave();
+    return any;
 }
 static int hnoacc_find(uintptr_t a)
 {
@@ -1512,6 +1593,7 @@ static void region_carve(uint8_t *a, size_t len)
     if (!len) return;
     uint8_t *end = a + len;
     if (end < a) return;
+    ws_evict_remove_locked((uintptr_t)a, (uintptr_t)end);
     for (region_node *n = region_first_ending_above(a); n && n->r.base < end; ) {
         region_node *nxt = region_next(n);
         region r = n->r;

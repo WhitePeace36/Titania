@@ -119,6 +119,7 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 static void monitor_start(void);
 static void monitor_add(tt_object *o);
 static void monitor_add_thread(tt_object *t);
+static void pending_rt_ops_clear(pid_t pid);
 static void process_finish(tt_object *o, bool from_monitor);
 bool tt_rthread_ended(tt_object *t, DWORD *code);
 DWORD tt_rthread_tid(tt_object *t);
@@ -1380,6 +1381,7 @@ static void process_finish(tt_object *o, bool from_monitor)
     if (woke_reap) syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
     if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
+    pending_rt_ops_clear(o->u.process.pid);
     jobs_process_exited(o, code);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }
@@ -1472,6 +1474,7 @@ void tt_process_object_destroy(tt_object *o)
         tt::ScopedLock lk(proc_times_lock);
         proc_times_map.erase(o);
     }
+    pending_rt_ops_clear(o->u.process.pid);
     proc_shared_fd_drop(o);
     free(o->u.process.image);
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
@@ -2775,6 +2778,19 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
 struct pending_rt_op { pid_t pid; DWORD tid; bool resume; bool byid; };
 static pthread_mutex_t g_pending_rt_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<pending_rt_op> g_pending_rt_ops;
+static std::atomic<uint32_t> g_pending_rt_cnt{ 0 };
+
+static void pending_rt_ops_clear(pid_t pid)
+{
+    if (pid <= 0 || !g_pending_rt_cnt.load(std::memory_order_acquire)) return;
+    tt::ScopedLock l(g_pending_rt_lock);
+    for (size_t i = 0; i < g_pending_rt_ops.size(); ) {
+        if (g_pending_rt_ops[i].pid == pid) {
+            g_pending_rt_ops.erase(g_pending_rt_ops.begin() + (ptrdiff_t)i);
+            g_pending_rt_cnt.fetch_sub(1, std::memory_order_release);
+        } else i++;
+    }
+}
 
 DWORD tt_rthread_suspend(tt_object *t, bool resume)
 {
@@ -2782,8 +2798,11 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         pid_t rpid = t->u.thread.proc ? t->u.thread.proc->u.process.pid : 0;
         if (rpid > 0 && tt_proc_stopped(rpid)) {
             tt::ScopedLock l(g_pending_rt_lock);
-            g_pending_rt_ops.push_back({ rpid, tt_rthread_tid(t), resume, true });
-            return 1;
+            if (tt_proc_stopped(rpid)) {
+                g_pending_rt_ops.push_back({ rpid, tt_rthread_tid(t), resume, true });
+                g_pending_rt_cnt.fetch_add(1, std::memory_order_release);
+                return 1;
+            }
         }
         DWORD out = 0, err = byid_call(t, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, 0, 0, &out);
         if (err) { if (resume && rthread_gone(t)) return 0; tt_set_last_error(err); return (DWORD)-1; }
@@ -2806,8 +2825,11 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
     }
     if (tt_proc_stopped(p->u.process.pid)) {
         tt::ScopedLock l(g_pending_rt_lock);
-        g_pending_rt_ops.push_back({ p->u.process.pid, 0, resume, false });
-        return 1;
+        if (tt_proc_stopped(p->u.process.pid)) {
+            g_pending_rt_ops.push_back({ p->u.process.pid, 0, resume, false });
+            g_pending_rt_cnt.fetch_add(1, std::memory_order_release);
+            return 1;
+        }
     }
     if (rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     DWORD local = 0;
@@ -2846,12 +2868,13 @@ void tt_spawn_resume_process(HANDLE h)
         }
     }
     std::vector<pending_rt_op> replay;
-    {
+    if (g_pending_rt_cnt.load(std::memory_order_acquire)) {
         tt::ScopedLock l(g_pending_rt_lock);
         for (size_t i = 0; i < g_pending_rt_ops.size(); ) {
             if (g_pending_rt_ops[i].pid == pid) {
                 replay.push_back(g_pending_rt_ops[i]);
                 g_pending_rt_ops.erase(g_pending_rt_ops.begin() + (ptrdiff_t)i);
+                g_pending_rt_cnt.fetch_sub(1, std::memory_order_release);
             } else i++;
         }
     }

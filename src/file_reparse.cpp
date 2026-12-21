@@ -37,6 +37,24 @@ std::unordered_map<tt_object *, uint64_t> reparse_pos_map;
 std::atomic<uint32_t> custom_reparse_cnt{ 0 };
 std::atomic<uint32_t> raw_reparse_cnt{ 0 };
 std::atomic<uint32_t> reparse_data_cnt{ 0 };
+std::atomic<uint32_t> reparse_pos_cnt{ 0 };
+
+static uint64_t reparse_pos_get_locked(tt_object *o)
+{
+    auto it = reparse_pos_map.find(o);
+    return it == reparse_pos_map.end() ? 0u : it->second;
+}
+static void reparse_pos_set_locked(tt_object *o, uint64_t pos)
+{
+    auto [it, ins] = reparse_pos_map.emplace(o, pos);
+    if (!ins) it->second = pos;
+    else reparse_pos_cnt.fetch_add(1, std::memory_order_release);
+}
+static void reparse_pos_erase_locked(tt_object *o)
+{
+    if (reparse_pos_map.erase(o))
+        reparse_pos_cnt.fetch_sub(1, std::memory_order_release);
+}
 
 void raw_reparse_set(dev_t dev, ino_t ino, const uint8_t *buf, size_t len)
 {
@@ -464,11 +482,11 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
         }
     }
     if (rename(tmp.c_str(), path.c_str())) { int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e); }
-    if (reparse_data_cnt.load(std::memory_order_acquire)) {
+    if (reparse_data_cnt.load(std::memory_order_acquire) || reparse_pos_cnt.load(std::memory_order_acquire)) {
         tt::ScopedLock l(raw_reparse_lock);
         if (reparse_data_map.erase({ ls.st_dev, ls.st_ino }))
             reparse_data_cnt.fetch_sub(1, std::memory_order_release);
-        reparse_pos_map.erase(o);
+        reparse_pos_erase_locked(o);
     }
     raw_reparse_del(ls.st_dev, ls.st_ino);
     tt_link_mark_drop(path.c_str(), &ls);
@@ -480,16 +498,21 @@ bool tt_reparse_link_read(tt_object *o, void *buf, DWORD n, int64_t off, bool ha
 {
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
-    tt::ScopedLock l(raw_reparse_lock);
-    uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_map[o];
-    auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
+    if (n && (!buf || !tt_mem_writable(buf, n))) return false;
+    std::vector<uint8_t> local;
     DWORD got = 0;
-    if (it != reparse_data_map.end() && pos < it->second.size() && n) {
-        size_t avail = it->second.size() - (size_t)pos;
-        got = (DWORD)(avail < n ? avail : n);
-        memcpy(buf, it->second.data() + pos, got);
+    {
+        tt::ScopedLock l(raw_reparse_lock);
+        uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
+        auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
+        if (it != reparse_data_map.end() && pos < it->second.size() && n) {
+            size_t avail = it->second.size() - (size_t)pos;
+            got = (DWORD)(avail < n ? avail : n);
+            local.assign(it->second.data() + pos, it->second.data() + pos + got);
+        }
+        if (!has_off && got) reparse_pos_set_locked(o, pos + got);
     }
-    if (!has_off) reparse_pos_map[o] = pos + got;
+    if (got) memcpy(buf, local.data(), got);
     if (done) *done = got;
     return true;
 }
@@ -498,20 +521,29 @@ bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, 
 {
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
-    tt::ScopedLock l(raw_reparse_lock);
-    uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_map[o];
-    auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-    if (it == reparse_data_map.end()) {
-        it = reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::vector<uint8_t>{}).first;
-        reparse_data_cnt.fetch_add(1, std::memory_order_release);
-    }
+    if (n > 64u * 1024u * 1024u) return false;
+    std::vector<uint8_t> local;
     if (n) {
+        if (!buf || !tt_mem_readable(buf, n)) return false;
+        local.resize(n);
+        memcpy(local.data(), buf, n);
+    }
+    {
+        tt::ScopedLock l(raw_reparse_lock);
+        uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
         uint64_t end = pos + n;
         if (end < pos || end > 64u * 1024u * 1024u) return false;
-        if (it->second.size() < (size_t)end) it->second.resize((size_t)end, 0);
-        memcpy(it->second.data() + pos, buf, n);
+        if (n) {
+            auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
+            if (it == reparse_data_map.end()) {
+                it = reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::vector<uint8_t>{}).first;
+                reparse_data_cnt.fetch_add(1, std::memory_order_release);
+            }
+            if (it->second.size() < (size_t)end) it->second.resize((size_t)end, 0);
+            memcpy(it->second.data() + pos, local.data(), n);
+        }
+        if (!has_off && n) reparse_pos_set_locked(o, pos + n);
     }
-    if (!has_off) reparse_pos_map[o] = pos + n;
     if (done) *done = n;
     return true;
 }
@@ -530,13 +562,18 @@ bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *n
 {
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
-    tt::ScopedLock l(raw_reparse_lock);
-    auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-    LONGLONG cur = (LONGLONG)reparse_pos_map[o];
-    LONGLONG sz = it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.size();
-    LONGLONG target = method == 0 ? dist : method == 1 ? cur + dist : sz + dist;
-    if (target < 0) return false;
-    reparse_pos_map[o] = (uint64_t)target;
+    LONGLONG target = 0;
+    {
+        tt::ScopedLock l(raw_reparse_lock);
+        auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
+        LONGLONG cur = (LONGLONG)reparse_pos_get_locked(o);
+        LONGLONG sz = it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.size();
+        LONGLONG base = method == 0 ? 0 : method == 1 ? cur : sz;
+        if ((dist > 0 && base > INT64_MAX - dist) || (dist < 0 && base < INT64_MIN - dist)) return false;
+        target = base + dist;
+        if (target < 0) return false;
+        reparse_pos_set_locked(o, (uint64_t)target);
+    }
     if (newpos) *newpos = target;
     return true;
 }
@@ -546,7 +583,8 @@ bool tt_reparse_link_truncate(tt_object *o)
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
     tt::ScopedLock l(raw_reparse_lock);
-    uint64_t pos = reparse_pos_map[o];
+    uint64_t pos = reparse_pos_get_locked(o);
+    if (pos > 64u * 1024u * 1024u) return false;
     auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
     if (it != reparse_data_map.end()) {
         if (pos == 0) {
@@ -555,7 +593,7 @@ bool tt_reparse_link_truncate(tt_object *o)
         } else {
             it->second.resize((size_t)pos, 0);
         }
-    } else if (pos > 0 && pos <= 64u * 1024u * 1024u) {
+    } else if (pos > 0) {
         reparse_data_map[{ ls.st_dev, ls.st_ino }].resize((size_t)pos, 0);
         reparse_data_cnt.fetch_add(1, std::memory_order_release);
     }
@@ -564,9 +602,9 @@ bool tt_reparse_link_truncate(tt_object *o)
 
 void tt_reparse_handle_close(tt_object *o)
 {
-    if (!o || !reparse_data_cnt.load(std::memory_order_acquire)) return;
+    if (!o || !reparse_pos_cnt.load(std::memory_order_acquire)) return;
     tt::ScopedLock l(raw_reparse_lock);
-    reparse_pos_map.erase(o);
+    reparse_pos_erase_locked(o);
 }
 
 bool tt_reparse_custom_any(void)

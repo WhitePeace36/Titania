@@ -373,12 +373,20 @@ static time_t offset_change(time_t a, time_t b)
 static void rule_date(time_t utc, long off_before, SYSTEMTIME *st)
 {
     time_t l = utc + off_before; struct tm tm; gmtime_r(&l, &tm);
+    WORD ms = 0;
+    if (tm.tm_hour == 0 && tm.tm_min == 0 && tm.tm_sec == 0 && !(tm.tm_mon == 0 && tm.tm_mday == 1)) {
+        /* Win11: midnight transitions on non-Jan-1 days are encoded as 23:59:59.999 of the prior day. */
+        l -= 1;
+        gmtime_r(&l, &tm);
+        ms = 999;
+    }
     static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     int y = tm.tm_year + 1900, dim = mdays[tm.tm_mon] + (tm.tm_mon == 1 && ((y % 4 == 0 && y % 100) || y % 400 == 0));
     memset(st, 0, sizeof *st);
     st->wMonth = (WORD)(tm.tm_mon + 1); st->wDayOfWeek = (WORD)tm.tm_wday;
     st->wDay = (WORD)(tm.tm_mday + 7 > dim ? 5 : (tm.tm_mday - 1) / 7 + 1);
     st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec;
+    st->wMilliseconds = ms;
 }
 static void copy_name(WCHAR *dst, const WCHAR *src) { size_t n = tt_wcslen(src); if (n > 31) n = 31; memcpy(dst, src, n * 2); dst[n] = 0; }
 /* fills tz for a year; returns TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) for now, TIME_ZONE_ID_UNKNOWN (0) without DST.
@@ -443,11 +451,20 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
         tz->DaylightBias = wcs_eq(k, utc) ? 0 : -60;                   /* as Windows' Time Zones keys */
         return 0;
     }
+    SYSTEMTIME jan1 = {}; jan1.wMonth = 1; jan1.wDay = 1;                /* one change (a new offset): Windows' 1 January form */
+    struct tm j1; gmtime_r(&start, &j1); jan1.wDayOfWeek = (WORD)j1.tm_wday;
+    if (bj - bi == 1) {
+        /* Single transition in the year (e.g. permanent offset change): new offset is Bias,
+         * transition is StandardDate, DaylightDate is Jan 1, DaylightBias = -(old - new). */
+        tz->Bias = (LONG)(-off[bj] / 60);
+        tz->DaylightBias = (LONG)(-(off[bi] - off[bj]) / 60);
+        rule_date(beg[bj], off[bi], &tz->StandardDate);
+        tz->DaylightDate = jan1;
+        return gmtoff_at(time(NULL)) == off[bi] ? 2 : 1;
+    }
     tz->DaylightBias = (LONG)(-(dst_off - std_off) / 60);
     /* more than two changes (Ramadan breaks): the other offset's period from its first start to its last end */
     int to_std = first == std_off ? std_last : std_first, to_dst = first == std_off ? dst_first : dst_last;
-    SYSTEMTIME jan1 = {}; jan1.wMonth = 1; jan1.wDay = 1;                /* one change (a new offset): Windows' 1 January form */
-    struct tm j1; gmtime_r(&start, &j1); jan1.wDayOfWeek = (WORD)j1.tm_wday;
     if (to_std) rule_date(beg[to_std], off[to_std - 1], &tz->StandardDate); else tz->StandardDate = jan1;
     if (to_dst) rule_date(beg[to_dst], off[to_dst - 1], &tz->DaylightDate); else tz->DaylightDate = jan1;
     return gmtoff_at(time(NULL)) == dst_off ? 2 : 1;

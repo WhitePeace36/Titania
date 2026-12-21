@@ -248,12 +248,17 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
                 for (; delta > 455u; k += 36u) delta /= 35u;
                 return k + (36u * delta) / (delta + 38u);
             };
+            auto std3_char_ok = [](UChar32 c) -> bool {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+            };
             auto puny_enc = [&](const std::vector<UChar32> &cps, std::vector<WCHAR> &dst_out) -> bool {
+                if (cps.size() > 59u) return false;
                 size_t start = dst_out.size();
                 dst_out.push_back('x'); dst_out.push_back('n'); dst_out.push_back('-'); dst_out.push_back('-');
                 uint32_t h = 0, b = 0;
                 for (UChar32 c : cps) if (c < 0x80) { dst_out.push_back((WCHAR)c); h++; b++; }
                 if (b) dst_out.push_back('-');
+                if (dst_out.size() - start > 63u) return false;
                 uint32_t ncp = 128, delta = 0, bias = 72;
                 while (h < cps.size()) {
                     uint32_t m = 0x110000u;
@@ -270,23 +275,31 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
                                 if (q < t) break;
                                 uint32_t d = t + ((q - t) % (36u - t));
                                 dst_out.push_back((WCHAR)(d < 26 ? 'a' + d : '0' + (d - 26)));
+                                if (dst_out.size() - start > 63u) return false;
                                 q = (q - t) / (36u - t);
                             }
                             dst_out.push_back((WCHAR)(q < 26 ? 'a' + q : '0' + (q - 26)));
+                            if (dst_out.size() - start > 63u) return false;
                             bias = adapt(delta, h + 1, h == b);
                             delta = 0;
                             h++;
                         }
                     }
-                    delta++; ncp++;
+                    if (++delta == 0) return false;
+                    ncp++;
                 }
-                return (dst_out.size() - start) <= 63;
+                return (dst_out.size() - start) <= 63u;
             };
             auto puny_dec = [&](const WCHAR *s, int slen, std::vector<WCHAR> &dst_out) -> bool {
                 std::vector<UChar32> out_cp;
                 int delim = -1;
                 for (int i = slen - 1; i >= 0; i--) if (s[i] == '-') { delim = i; break; }
-                for (int i = 0; i < delim; i++) { if (s[i] >= 0x80) return false; out_cp.push_back(s[i]); }
+                if (delim == 0 || delim == slen - 1) return false;
+                for (int i = 0; i < delim; i++) {
+                    if (s[i] >= 0x80) return false;
+                    if ((flags & 2) && !std3_char_ok(s[i])) return false;
+                    out_cp.push_back(s[i]);
+                }
                 uint32_t ncp = 128, bias = 72, idx = 0;
                 for (int pos = delim + 1; pos < slen; ) {
                     uint32_t oldi = idx, w = 1;
@@ -312,6 +325,7 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
                     out_cp.insert(out_cp.begin() + idx, (UChar32)ncp);
                     idx++;
                 }
+                if ((flags & 2) && !out_cp.empty() && (out_cp.front() == '-' || out_cp.back() == '-')) return false;
                 for (UChar32 c : out_cp) {
                     if (c <= 0xFFFF) dst_out.push_back((WCHAR)c);
                     else { dst_out.push_back((WCHAR)U16_LEAD(c)); dst_out.push_back((WCHAR)U16_TRAIL(c)); }
@@ -333,21 +347,32 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
                         if (U16_IS_LEAD(c) && k + 1 < j && U16_IS_TRAIL(src[k + 1])) c = U16_GET_SUPPLEMENTARY(c, src[++k]);
                         else if (c >= 0xD800 && c <= 0xDFFF) { ok = false; break; }
                         if (u_charType(c) == U_PRIVATE_USE_CHAR || (c >= 0x2066 && c <= 0x2069)) { ok = false; break; }
-                        if (c < 0x80 && c >= 'A' && c <= 'Z') c += 32;
-                        if (c >= 0x80) non_ascii = true;
+                        if (c < 0x80) {
+                            if ((flags & 2) && !std3_char_ok(c)) { ok = false; break; }
+                            if (c >= 'A' && c <= 'Z') c += 32;
+                        } else {
+                            non_ascii = true;
+                        }
                         cps.push_back(c);
                     }
                     if (!ok) break;
+                    if ((flags & 2) && !cps.empty() && (cps.front() == '-' || cps.back() == '-')) { ok = false; break; }
                     if (!non_ascii) {
-                        if (cps.size() > 63) { ok = false; break; }
+                        if (cps.size() > 63u) { ok = false; break; }
                         for (UChar32 c : cps) fallback.push_back((WCHAR)c);
                     } else if (!puny_enc(cps, fallback)) { ok = false; break; }
                 } else {
                     int llen = j - i;
+                    if (llen > 63) { ok = false; break; }
                     if (llen > 4 && (src[i] | 0x20) == 'x' && (src[i + 1] | 0x20) == 'n' && src[i + 2] == '-' && src[i + 3] == '-') {
                         if (!puny_dec(src + i + 4, llen - 4, fallback)) { ok = false; break; }
                     } else {
-                        for (int k = i; k < j; k++) fallback.push_back(src[k]);
+                        if ((flags & 2) && (src[i] == '-' || src[j - 1] == '-')) { ok = false; break; }
+                        for (int k = i; k < j; k++) {
+                            if ((flags & 2) && src[k] < 0x80 && !std3_char_ok(src[k])) { ok = false; break; }
+                            fallback.push_back(src[k]);
+                        }
+                        if (!ok) break;
                     }
                 }
                 i = j + 1;

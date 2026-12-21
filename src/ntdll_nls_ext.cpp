@@ -871,7 +871,7 @@ static WINAPI NTSTATUS tt_RtlLocaleNameToLcid(const WCHAR *name, DWORD *lcid, UL
     size_t len = 0;
     if (!tt_safe_wcsnlen(name, 256, &len)) return ST_ACCESS_VIOLATION;
     /* Reject LOCALE_NAME_SYSTEM_DEFAULT ("!x-sys-default-locale") */
-    if (len == 21 && name[0] == '!' && tt_nls_from_name(name) && (name[1] == 'x' || name[1] == 'X')) {
+    if (len == 21 && name[0] == '!' && (name[1] == 'x' || name[1] == 'X')) {
         static const char sysdef[] = "!x-sys-default-locale";
         bool match = true;
         for (size_t i = 0; i < 21; i++) {
