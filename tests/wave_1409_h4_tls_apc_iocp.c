@@ -199,6 +199,18 @@ static DWORD WINAPI reserve_target_alert(void *p)
     return 0;
 }
 
+static DWORD WINAPI reserve_target_busy_churn(void *p)
+{
+    HANDLE ready_ev = (HANDLE)p;
+    SetEvent(ready_ev);
+    /* Tight handle-table/mutex churn inside no-suspend regions to exercise TerminateThread + term_deferred_entry */
+    for (;;) {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (ev) CloseHandle(ev);
+    }
+    return 0;
+}
+
 static void test_apc_drop_and_delivery(void)
 {
     WCHAR tmp[MAX_PATH];
@@ -330,6 +342,129 @@ static void test_apc_drop_and_delivery(void)
             }
             CloseHandle(c1.ready_ev);
             CloseHandle(c1.go_ev);
+
+            /* 1f. Tight-loop immediate reserve reuse right after WaitForSingleObject(hThread)
+             * with pre-created t_next so reuse happens nanoseconds after handle wake (zero CreateThread delay):
+             * (a) normal exit, (b) TerminateThread on CREATE_SUSPENDED, (c) TerminateThread on running thread */
+            {
+                struct res_target_ctx cur_c = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+                HANDLE cur_t = CreateThread(NULL, 0, reserve_target_no_alert, &cur_c, 0, NULL);
+                CHECK(cur_t != NULL && WaitForSingleObject(cur_c.ready_ev, 5000) == WAIT_OBJECT_0);
+                CHECK(pNtQueueApcEx(cur_t, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                for (int iter = 0; iter < 24; iter++) {
+                    struct res_target_ctx nxt_c = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+                    HANDLE nxt_t = CreateThread(NULL, 0, reserve_target_no_alert, &nxt_c, 0, NULL);
+                    CHECK(nxt_t != NULL && WaitForSingleObject(nxt_c.ready_ev, 5000) == WAIT_OBJECT_0);
+                    SetEvent(cur_c.go_ev);
+                    CHECK(WaitForSingleObject(cur_t, 5000) == WAIT_OBJECT_0);
+                    /* Immediate reuse onto live pre-created nxt_t: reserve->nt_busy MUST already be 0! */
+                    CHECK(pNtQueueApcEx(nxt_t, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                    CloseHandle(cur_t);
+                    CloseHandle(cur_c.ready_ev);
+                    CloseHandle(cur_c.go_ev);
+                    cur_t = nxt_t;
+                    cur_c = nxt_c;
+                }
+                SetEvent(cur_c.go_ev);
+                CHECK(WaitForSingleObject(cur_t, 5000) == WAIT_OBJECT_0);
+                CloseHandle(cur_t);
+                CloseHandle(cur_c.ready_ev);
+                CloseHandle(cur_c.go_ev);
+            }
+            {
+                HANDLE cur_s = CreateThread(NULL, 0, reserve_target_no_alert, NULL, CREATE_SUSPENDED, NULL);
+                CHECK(cur_s != NULL && pNtQueueApcEx(cur_s, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                for (int iter = 0; iter < 24; iter++) {
+                    HANDLE nxt_s = CreateThread(NULL, 0, reserve_target_no_alert, NULL, CREATE_SUSPENDED, NULL);
+                    CHECK(nxt_s != NULL);
+                    CHECK(TerminateThread(cur_s, 77));
+                    CHECK(WaitForSingleObject(cur_s, 5000) == WAIT_OBJECT_0);
+                    /* Immediate reuse right after WaitForSingleObject on killed-before-start thread */
+                    CHECK(pNtQueueApcEx(nxt_s, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                    CloseHandle(cur_s);
+                    cur_s = nxt_s;
+                }
+                CHECK(TerminateThread(cur_s, 77));
+                CHECK(WaitForSingleObject(cur_s, 5000) == WAIT_OBJECT_0);
+                CloseHandle(cur_s);
+            }
+            {
+                struct res_target_ctx cur_c = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+                HANDLE cur_r = CreateThread(NULL, 0, reserve_target_no_alert, &cur_c, 0, NULL);
+                CHECK(cur_r != NULL && WaitForSingleObject(cur_c.ready_ev, 5000) == WAIT_OBJECT_0);
+                CHECK(pNtQueueApcEx(cur_r, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                for (int iter = 0; iter < 16; iter++) {
+                    struct res_target_ctx nxt_c = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+                    HANDLE nxt_r = CreateThread(NULL, 0, reserve_target_no_alert, &nxt_c, 0, NULL);
+                    CHECK(nxt_r != NULL && WaitForSingleObject(nxt_c.ready_ev, 5000) == WAIT_OBJECT_0);
+                    CHECK(TerminateThread(cur_r, 88));
+                    CHECK(WaitForSingleObject(cur_r, 5000) == WAIT_OBJECT_0);
+                    /* Immediate reuse right after WaitForSingleObject on terminated running thread */
+                    CHECK(pNtQueueApcEx(nxt_r, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                    CloseHandle(cur_r);
+                    CloseHandle(cur_c.ready_ev);
+                    CloseHandle(cur_c.go_ev);
+                    cur_r = nxt_r;
+                    cur_c = nxt_c;
+                }
+                CHECK(TerminateThread(cur_r, 88));
+                CHECK(WaitForSingleObject(cur_r, 5000) == WAIT_OBJECT_0);
+                CloseHandle(cur_r);
+                CloseHandle(cur_c.ready_ev);
+                CloseHandle(cur_c.go_ev);
+            }
+            /* Busy no-suspend-region churn thread terminated with queued reserve APC (exercises term_deferred_entry) */
+            for (int iter = 0; iter < 8; iter++) {
+                HANDLE rdy = CreateEventW(NULL, TRUE, FALSE, NULL);
+                HANDLE tb = CreateThread(NULL, 0, reserve_target_busy_churn, rdy, 0, NULL);
+                CHECK(tb != NULL);
+                if (tb) {
+                    CHECK(WaitForSingleObject(rdy, 5000) == WAIT_OBJECT_0);
+                    CHECK(pNtQueueApcEx(tb, res, (void *)res_apc_cb, 1, 0, 0) == 0);
+                    CHECK(TerminateThread(tb, 99));
+                    CHECK(WaitForSingleObject(tb, 5000) == WAIT_OBJECT_0);
+                    CloseHandle(tb);
+                    /* Verify reserve is usable again (give deferred trampoline a tiny window if term_deferred hit) */
+                    struct res_target_ctx cv = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+                    HANDLE tv = CreateThread(NULL, 0, reserve_target_alert, &cv, 0, NULL);
+                    CHECK(tv != NULL);
+                    if (tv) {
+                        CHECK(WaitForSingleObject(cv.ready_ev, 5000) == WAIT_OBJECT_0);
+                        g_res_apc_hits = 0;
+                        LONG qst = 0;
+                        for (int retry = 0; retry < 100; retry++) {
+                            qst = pNtQueueApcEx(tv, res, (void *)res_apc_cb, 5, 0, 0);
+                            if ((ULONG)qst != 0xC00000F0u) break;
+                            Sleep(5);
+                        }
+                        CHECK(qst == 0);
+                        SetEvent(cv.go_ev);
+                        CHECK(WaitForSingleObject(tv, 5000) == WAIT_OBJECT_0);
+                        CloseHandle(tv);
+                        CHECK(g_res_apc_hits == 5);
+                    }
+                    CloseHandle(cv.ready_ev);
+                    CloseHandle(cv.go_ev);
+                }
+                CloseHandle(rdy);
+            }
+            /* Final verification: reserve object still delivers cleanly after all 72 tight-loop teardown cycles */
+            {
+                struct res_target_ctx cf = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+                HANDLE tf = CreateThread(NULL, 0, reserve_target_alert, &cf, 0, NULL);
+                CHECK(tf != NULL);
+                if (tf) {
+                    CHECK(WaitForSingleObject(cf.ready_ev, 5000) == WAIT_OBJECT_0);
+                    g_res_apc_hits = 0;
+                    CHECK(pNtQueueApcEx(tf, res, (void *)res_apc_cb, 99, 0, 0) == 0);
+                    SetEvent(cf.go_ev);
+                    CHECK(WaitForSingleObject(tf, 5000) == WAIT_OBJECT_0);
+                    CloseHandle(tf);
+                    CHECK(g_res_apc_hits == 99);
+                }
+                CloseHandle(cf.ready_ev);
+                CloseHandle(cf.go_ev);
+            }
             CloseHandle(res);
         }
     }

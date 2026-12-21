@@ -659,6 +659,7 @@ typedef struct tt_thread {
     uint32_t apc_lock;              /* tt_lock word: the APC queue (native threads queue APCs too) */
     uint32_t wake_sleeping;         /* 1 while blocked on wake_seq in a wait: wakers skip the futex call otherwise */
     uint32_t msg_waiting;           /* > 0 while waiting on the message queue (GetMessage/MsgWait/move_size/send_message_ex) */
+    uint8_t apc_closed;             /* 1 once tt_apc_drain_free closed the APC queues (apc_lock); rejects late APCs */
     struct tt_object *owned_mutexes;   /* mutexes this thread owns: abandoned when it exits (sync.cpp) */
     int in_alertable;
     uint32_t sock_wait;             /* 1 while in a blocking Winsock wait (ws2_32.cpp): an APC kicks it with a signal */
@@ -1533,6 +1534,7 @@ void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or 
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 void tt_apc_drop_free(ULONG_PTR p);                                             /* drop callback for malloc'd APC payloads */
+static inline bool tt_apc_closed(const tt_thread *t) { return !t || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&t->apc_closed, __ATOMIC_ACQUIRE); }
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);   /* native threads too; false: out of memory or thread finished */
 bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr);
 void tt_apc_drain_free(tt_thread *t);

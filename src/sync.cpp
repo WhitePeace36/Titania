@@ -1751,7 +1751,7 @@ void tt_apc_drop_free(ULONG_PTR p) { free((void *)p); }
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
 static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg, void (*drop)(ULONG_PTR) = nullptr)
 {
-    if (!t || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+    if (tt_apc_closed(t)) {
         if (drop) drop(arg);
         return false;
     }
@@ -1762,7 +1762,7 @@ static bool queue_apc_link(tt_thread *t, struct tt_apc **slot, void (WINAPI *fn)
     }
     a->fn = fn; a->arg = arg; a->drop = drop; a->tail = a;
     apc_lock(t);
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+    if (tt_apc_closed(t)) {
         apc_unlock(t);
         free(a);
         if (drop) drop(arg);
@@ -1815,6 +1815,7 @@ void tt_apc_drain_free(tt_thread *t)
 {
     if (!t) return;
     apc_lock(t);
+    __atomic_store_n(&t->apc_closed, 1, __ATOMIC_RELEASE);
     struct tt_apc *a1 = __atomic_exchange_n(&t->apcs, (struct tt_apc *)NULL, __ATOMIC_ACQ_REL);
     struct tt_apc *a2 = __atomic_exchange_n(&t->special_apcs, (struct tt_apc *)NULL, __ATOMIC_ACQ_REL);
     apc_unlock(t);
@@ -2574,9 +2575,9 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
         if (DWORD e = tt_spawn_queue_start_apc(o.get(), (void *)fn, arg, 0, 0, true)) { tt_set_last_error(e); return 0; }
         return 1;
     }
-    if (__atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
+    if (tt_apc_closed(o->u.thread.t)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
     if (!tt_queue_apc(o->u.thread.t, fn, arg)) {
-        tt_set_last_error(__atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
+        tt_set_last_error(tt_apc_closed(o->u.thread.t) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     return 1;
@@ -2864,15 +2865,15 @@ void tt_thread_finished(tt_thread *t)
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     if (t->reg_watches) tt_reg_thread_exit(t);
     tt_afd_thread_exit(t->serial);
+    tt_apc_drain_free(t);
     tt_object *o = t->handle_obj;
-    if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); tt_timer_rundown(t); tt_apc_drain_free(t); return; }
+    if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); tt_timer_rundown(t); return; }
     olock(o);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
     tt_token_thread_exit(t);
     tt_timer_rundown(t);
-    tt_apc_drain_free(t);
     tt_object_release(o);
 }
 /* ExitProcess stopped t for good (Windows terminates the other threads there): it ends with the
@@ -2896,7 +2897,7 @@ bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
         if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST) != 1 ||
             !__atomic_compare_exchange_n(&t->term_deferred, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) own = true;
     }
-    if (!own) tt_thread_teardown(t);
+    if (!own) { tt_thread_teardown(t); tt_apc_drain_free(t); }
     tt_proclist_thread_remove((DWORD)t->tid);
     extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     tt_afd_thread_exit(t->serial);

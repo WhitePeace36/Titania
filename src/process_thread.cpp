@@ -1260,7 +1260,8 @@ static void terminate_thread(tt_thread *t, DWORD code)
     bool killed_running = false, teardown_io = false;
     if (killed) {
         /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
-         * only the handle is signalled here */
+         * close and drain its APC queues before signalling the handle so waiters see reserve objects released */
+        tt_apc_drain_free(t);
         tt_object *o = t->handle_obj;
         tt_obj_lock(o);
         t->exit_code = code;
@@ -1283,7 +1284,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         }
     }
     pthread_mutex_unlock(&suspend_lock);
-    if (teardown_io) { ::tt_io_thread_exit(t); tt_apc_drain_free(t); }
+    if (teardown_io) ::tt_io_thread_exit(t);
     if (killed_running) tt_dbg_thread_teardown(t);
     if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }

@@ -799,7 +799,7 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
             !res->u.custom.data || *(const ULONG *)res->u.custom.data != 0 /* MemoryReserveObjectTypeUserApc */)
             return ST_OBJECT_TYPE_MISMATCH;
     }
-    if (r->u.thread.t && __atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE))
+    if (r->u.thread.t && tt_apc_closed(r->u.thread.t))
         return (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */;
     if (!fn) {
         if (!r->u.thread.t) return ST_NOT_SUPPORTED;
@@ -828,7 +828,7 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, bool special, v
     bool ok = special ? tt_queue_special_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop)
                       : tt_queue_apc(r->u.thread.t, apc3_thunk, (ULONG_PTR)a, apc3_drop);
     if (!ok)
-        return __atomic_load_n(&r->u.thread.t->finished, __ATOMIC_ACQUIRE) ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : ST_NO_MEMORY;
+        return tt_apc_closed(r->u.thread.t) ? (NTSTATUS)0xC0000001u /* STATUS_UNSUCCESSFUL */ : ST_NO_MEMORY;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
@@ -869,9 +869,9 @@ static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int
             return FALSE;
         }
         if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-        if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+        if (tt_apc_closed(o->u.thread.t)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
         if (!tt_queue_special_apc(o->u.thread.t, (void (WINAPI *)(ULONG_PTR))fn, data)) {
-            tt_set_last_error(__atomic_load_n(&o->u.thread.t->finished, __ATOMIC_ACQUIRE) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
+            tt_set_last_error(tt_apc_closed(o->u.thread.t) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         return TRUE;
