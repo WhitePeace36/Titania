@@ -7460,3 +7460,8 @@ src/p4_satellites.cpp          ^conf_wia_sched_advapi_1436\b
 src/eventlog.cpp               ^conf_wia_sched_advapi_1436\b
 src/wintrust_cat.cpp           ^conf_wia_sched_advapi_1436\b
 tests/test_conf_wia_sched_advapi_1436.c ^conf_wia_sched_advapi_1436\b
+src/p4_com_classes.cpp         ^conf_combase_media_1436\b
+src/mftransform.cpp            ^conf_combase_media_1436\b
+src/wmvcore.cpp                ^conf_combase_media_1436\b
+src/dshow_classes.cpp          ^conf_combase_media_1436\b
+tests/test_conf_combase_media_1436.c ^conf_combase_media_1436\b

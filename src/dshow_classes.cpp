@@ -13914,6 +13914,8 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
     static const GUID kAsfHeader     = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
     static const GUID kAsfStreamProp = { 0xb7dc0791, 0xa9b7, 0x11cf, { 0x8e, 0xe6, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
     static const GUID kAsfBitrateProp= { 0x7bf875ce, 0x468d, 0x11d1, { 0x8d, 0x82, 0x00, 0x60, 0x97, 0xc9, 0xa2, 0xb2 } };
+    static const GUID kAsfHdrExt     = { 0x5fbf03b5, 0xa92e, 0x11cf, { 0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
+    static const GUID kAsfExtStream  = { 0x14e6a5cb, 0xc672, 0x4332, { 0x83, 0x99, 0xa9, 0x69, 0x52, 0x06, 0x5b, 0x5a } };
     static const GUID kAsfAudioMedia = { 0xf8699e40, 0x5b4d, 0x11cf, { 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b } };
     static const GUID kAsfVideoMedia = { 0xbc19efc0, 0x5b4d, 0x11cf, { 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b } };
     if (buf.size() < 30) return;
@@ -13926,7 +13928,7 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
     size_t hdr_end = (hdr_sz < buf.size()) ? (size_t)hdr_sz : buf.size();
 
     DWORD bitrates[128] = {};
-    /* Pass 1: collect per-stream bitrates. */
+    /* Pass 1: collect per-stream bitrates from Stream Bitrate Properties and Extended Stream Properties. */
     for (size_t pos = 30; pos + 24 <= hdr_end; ) {
         GUID g{};
         uint64_t osz = 0;
@@ -13943,6 +13945,23 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
                 memcpy(&fl, buf.data() + rec_off, 2);
                 memcpy(&br, buf.data() + rec_off + 2, 4);
                 bitrates[fl & 0x7Fu] = br;
+            }
+        } else if (g == kAsfHdrExt && osz >= 46) {
+            DWORD ext_sz = 0;
+            memcpy(&ext_sz, buf.data() + pos + 42, 4);
+            size_t ext_end = pos + 46 + (ext_sz <= (size_t)osz - 46 ? (size_t)ext_sz : (size_t)osz - 46);
+            for (size_t ep = pos + 46; ep + 24 <= ext_end; ) {
+                GUID eg{}; uint64_t eosz = 0;
+                memcpy(&eg, buf.data() + ep, 16);
+                memcpy(&eosz, buf.data() + ep + 16, 8);
+                if (eosz < 24 || eosz > ext_end - ep) break;
+                if (eg == kAsfExtStream && eosz >= 88) {
+                    DWORD br = 0; WORD snum = 0;
+                    memcpy(&br, buf.data() + ep + 40, 4);
+                    memcpy(&snum, buf.data() + ep + 72, 2);
+                    if (br && !bitrates[snum & 0x7Fu]) bitrates[snum & 0x7Fu] = br;
+                }
+                ep += (size_t)eosz;
             }
         }
         pos += (size_t)osz;

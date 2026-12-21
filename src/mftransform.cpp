@@ -525,6 +525,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     LONG resizer_sx_ = 0, resizer_sy_ = 0, resizer_sw_ = 0, resizer_sh_ = 0;
     LONG resizer_dx_ = 0, resizer_dy_ = 0, resizer_dw_ = 0, resizer_dh_ = 0;
     LONG resizer_quality_ = 0, resizer_interlace_ = 0;
+    uint64_t resampler_in_frames_ = 0, resampler_out_frames_ = 0;
+    int resampler_in_rate_ = 0;
+    bool resampler_flushed_sample_ = false;
 
     size_t fifo_size() const { return fifo_.size() - fifo_head_; }
     AVFrame *ensure_frame() { if (!frame_ && tt_av_load()) frame_ = av.av_frame_alloc(); return frame_; }
@@ -558,6 +561,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         conv_.reset();
         draining_ = false;
         swr_flushed_ = false;
+        resampler_in_frames_ = 0;
+        resampler_out_frames_ = 0;
+        resampler_in_rate_ = 0;
+        resampler_flushed_sample_ = false;
         h264_decoded_ = false;
         h264_has_output_frame_ = false;
         h264_out_change_pending_ = false;
@@ -767,6 +774,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             int r = av.swr_alloc_set_opts2(&conv_.swr, &out_layout, conv_.sfmt, conv_.rate,
                                            &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
             av.av_channel_layout_uninit(&out_layout);
+            /* Windows Audio Resampler MFT defaults to half-filter length 30..32 (64-tap sinc FIR). */
+            if (r >= 0 && conv_.swr && is_resampler() && av.av_opt_set)
+                av.av_opt_set(conv_.swr, "filter_size", "64", 0);
             if (r < 0 || av.swr_init(conv_.swr) < 0) { if (conv_.swr) av.swr_free(&conv_.swr); return E_FAIL; }
         }
         int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
@@ -783,10 +793,15 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         uint8_t *outp = fifo_.data() + rem;
         int got = av.swr_convert(conv_.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
         if (got < 0) { fifo_.resize(rem); return E_FAIL; }
+        if (is_resampler()) {
+            resampler_in_frames_ += (uint64_t)f->nb_samples;
+            resampler_in_rate_ = f->sample_rate;
+            resampler_out_frames_ += (uint64_t)got;
+        }
         fifo_.resize(rem + (size_t)got * (size_t)bps);
         int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, TB_100NS) : conv_.next_ts >= 0 ? conv_.next_ts : 0;
-        LONGLONG dur = (LONGLONG)((double)got * 1e7 / conv_.rate);
+        LONGLONG dur = ((LONGLONG)got * 10000000 + conv_.rate / 2) / conv_.rate;
         conv_.next_ts = ts + dur;
         if (rem == 0) fifo_ts_ = ts;
         return S_OK;
@@ -808,9 +823,21 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         uint8_t *outp = fifo_.data() + rem;
         int got = av.swr_convert(conv_.swr, &outp, max, nullptr, 0);
         if (got <= 0) { fifo_.resize(rem); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
+        /* Windows Resampler MFT stops upsampling at the last input sample boundary rather than
+         * extrapolating fractional frames past EOF. */
+        if (is_resampler() && resampler_in_frames_ > 0 && resampler_in_rate_ > 0 && conv_.rate > resampler_in_rate_) {
+            uint64_t max_out = ((resampler_in_frames_ - 1) * (uint64_t)conv_.rate) / (uint64_t)resampler_in_rate_ + 1;
+            if (resampler_out_frames_ + (uint64_t)got > max_out)
+                got = max_out > resampler_out_frames_ ? (int)(max_out - resampler_out_frames_) : 0;
+            if (got <= 0) { fifo_.resize(rem); return MF_E_TRANSFORM_NEED_MORE_INPUT; }
+        }
+        if (is_resampler()) {
+            resampler_out_frames_ += (uint64_t)got;
+            resampler_flushed_sample_ = true;
+        }
         fifo_.resize(rem + (size_t)got * (size_t)bps);
         LONGLONG ts = conv_.next_ts >= 0 ? conv_.next_ts : 0;
-        LONGLONG dur = (LONGLONG)((double)got * 1e7 / conv_.rate);
+        LONGLONG dur = ((LONGLONG)got * 10000000 + conv_.rate / 2) / conv_.rate;
         conv_.next_ts = ts + dur;
         if (rem == 0) fifo_ts_ = ts;
         return S_OK;
@@ -956,6 +983,52 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (raw_->GetSampleTime(&ts) < 0) return MF_E_NO_SAMPLE_TIMESTAMP;
                 DWORD bc = 0;
                 if (raw_->GetBufferCount(&bc) < 0 || bc == 0) return E_INVALIDARG;
+                if (!tt_av_load() && in_ && out_ && conv_.w > 0 && conv_.h > 0) {
+                    /* Fallback for uncompressed same-format VideoProcessorMFT copy when FFmpeg is absent (e.g. i386). */
+                    GUID isub{}, osub{};
+                    ULONGLONG ifs = 0, ofs = 0;
+                    int bpp = (conv_.pix == AV_PIX_FMT_BGRA || conv_.pix == AV_PIX_FMT_RGBA || conv_.pix == AV_PIX_FMT_0RGB || conv_.pix == AV_PIX_FMT_BGR0) ? 4
+                            : (conv_.pix == AV_PIX_FMT_BGR24 || conv_.pix == AV_PIX_FMT_RGB24) ? 3
+                            : (conv_.pix == AV_PIX_FMT_RGB565LE || conv_.pix == AV_PIX_FMT_RGB555LE || conv_.pix == AV_PIX_FMT_YUYV422 || conv_.pix == AV_PIX_FMT_UYVY422) ? 2 : 0;
+                    if (bpp > 0 && in_->GetGUID(MF_MT_SUBTYPE, &isub) >= 0 && out_->GetGUID(MF_MT_SUBTYPE, &osub) >= 0 &&
+                        tt_guid_eq(isub, osub) && in_->GetUINT64(MF_MT_FRAME_SIZE, &ifs) >= 0 &&
+                        out_->GetUINT64(MF_MT_FRAME_SIZE, &ofs) >= 0 && ifs == ofs &&
+                        (uint64_t)conv_.w * (uint64_t)bpp <= 0x10000000ull &&
+                        (uint64_t)conv_.w * (uint64_t)bpp * (uint64_t)conv_.h <= 0x40000000ull) {
+                        DWORD need = (DWORD)(conv_.w * bpp) * (DWORD)conv_.h;
+                        IMFMediaBuffer_ *ib = nullptr, *ob = nullptr;
+                        IMFSample_ *ns = nullptr;
+                        HRESULT hr = raw_->ConvertToContiguousBuffer(&ib);
+                        if (hr >= 0 && ib) {
+                            BYTE *sp = nullptr; DWORD slen = 0, smax = 0;
+                            if (ib->Lock(&sp, &smax, &slen) >= 0 && sp) {
+                                DWORD avail = slen ? slen : smax;
+                                if (avail < need) hr = E_INVALIDARG;
+                                else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
+                                    BYTE *dp = nullptr;
+                                    if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
+                                        memcpy(dp, sp, need);
+                                        ob->Unlock();
+                                        ob->SetCurrentLength(need);
+                                        ns->AddBuffer(ob);
+                                        ns->SetSampleTime(ts);
+                                        LONGLONG dur = 0;
+                                        if (raw_->GetSampleDuration(&dur) >= 0) ns->SetSampleDuration(dur);
+                                        *out = ns;
+                                        ns = nullptr;
+                                    } else hr = E_FAIL;
+                                }
+                                ib->Unlock();
+                            } else hr = E_FAIL;
+                            ib->Release();
+                        }
+                        if (ob) ob->Release();
+                        if (ns) ns->Release();
+                        raw_->Release(); raw_ = nullptr;
+                        draining_ = false;
+                        return hr;
+                    }
+                }
             }
             AVFrame *f = ensure_frame();
             if (!f) return E_OUTOFMEMORY;
@@ -2337,8 +2410,18 @@ public:
                         BYTE *sp = nullptr; DWORD slen = 0;
                         if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
                         else {
-                            uint8_t *splanes[4]; int slines[4];
-                            av.av_image_fill_arrays(splanes, slines, sp, conv_pix, conv_w, conv_h, 1);
+                            uint8_t *splanes[4] = {}; int slines[4] = {};
+                            if (tt_av_load()) {
+                                av.av_image_fill_arrays(splanes, slines, sp, conv_pix, conv_w, conv_h, 1);
+                            } else {
+                                int bpp = (conv_pix == AV_PIX_FMT_BGRA || conv_pix == AV_PIX_FMT_RGBA || conv_pix == AV_PIX_FMT_0RGB || conv_pix == AV_PIX_FMT_BGR0) ? 4
+                                        : (conv_pix == AV_PIX_FMT_BGR24 || conv_pix == AV_PIX_FMT_RGB24) ? 3
+                                        : (conv_pix == AV_PIX_FMT_RGB565LE || conv_pix == AV_PIX_FMT_RGB555LE || conv_pix == AV_PIX_FMT_YUYV422 || conv_pix == AV_PIX_FMT_UYVY422) ? 2 : 0;
+                                if (bpp > 0 && conv_w > 0 && conv_h > 0 && (uint64_t)conv_w * (uint64_t)bpp * (uint64_t)conv_h <= slen) {
+                                    splanes[0] = sp;
+                                    slines[0] = conv_w * bpp;
+                                }
+                            }
                             if (conv_swap_uv) { uint8_t *x = splanes[1]; splanes[1] = splanes[2]; splanes[2] = x; }
                             DWORD dst_cap = 0;
                             if (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap) dst_2d->GetContiguousLength(&dst_cap);
@@ -2515,7 +2598,7 @@ public:
                         if (take) {
                             out_bytes.assign(fifo_.data() + fifo_head_, fifo_.data() + fifo_head_ + take);
                             sample_ts = fifo_ts_;
-                            dur = (LONGLONG)take / align * 10000000 / rate;
+                            dur = ((LONGLONG)(take / align) * 10000000 + (LONGLONG)(rate / 2)) / (LONGLONG)rate;
                             had_discont = discontinuity_;
                             discontinuity_ = false;
                             fifo_head_ += take;
@@ -2530,8 +2613,9 @@ public:
                             }
                             fifo_ts_ += dur;
                             if (fifo_size() == 0) conv_.next_ts = fifo_ts_;
-                            incomplete = fifo_size() || ((is_mp3dec() || is_wmadec()) && (raw_ || output_ready())) ||
-                                (is_resampler() && draining_ && !swr_flushed_ && conv_.swr && av.swr_get_out_samples(conv_.swr, 0) > 0);
+                            bool flushed_tail = is_resampler() && resampler_flushed_sample_;
+                            if (flushed_tail && fifo_size() == 0) resampler_flushed_sample_ = false;
+                            incomplete = fifo_size() || ((is_mp3dec() || is_wmadec()) && (raw_ || output_ready())) || flushed_tail;
                         }
                     }
                     if (take) memcpy(dp, out_bytes.data(), take);
