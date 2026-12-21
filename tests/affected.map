@@ -7488,3 +7488,5 @@ src/wmi.cpp                    ^(wmi|marshal_sxs_wmi_sibs_1436)\b
 src/xmllite.cpp                ^(xmllite|marshal_sxs_wmi_sibs_1436)\b
 src/shlwapi.cpp                ^(shlwapi|ole32|marshal_sxs_wmi_sibs_1436)\b
 tests/test_marshal_sxs_wmi_sibs_1436.c ^marshal_sxs_wmi_sibs_1436\b
+src/menu.cpp                   ^conf_menu_input_gdifont_1437\b
+tests/test_conf_menu_input_gdifont_1437.c ^conf_menu_input_gdifont_1437\b

@@ -1605,12 +1605,13 @@ void close_from(tracker *t, size_t lv)
  * xdg_popups the compositor keeps them on screen) */
 RECT bounds_of(HWND owner)
 {
-    if (tt_window_popups_free(owner)) { RECT r; window_rect(nullptr, &r); return r; }
+    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    if (tt_window_popups_free(owner)) { RECT r = {}; window_rect(GetDesktopWindow_(), &r); return r; }
     tt_window *w = tt_window_get(owner);
     while (w && (w->style & 0x40000000) && w->parent) w = tt_window_get(w->parent);
-    RECT r;
+    RECT r = {};
     if (w && w->visible) { tt_window_surface_rect(w, &r); return r; }
-    window_rect(nullptr, &r);
+    window_rect(GetDesktopWindow_(), &r);
     return r;
 }
 /* open popup m at (x, y), or beside `anchor` (a submenu: right of the item, else left) */

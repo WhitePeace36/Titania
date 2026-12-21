@@ -3149,6 +3149,7 @@ run "conf_wia_sched_advapi_1436 (Wave 1436: WIA IWiaDevMgr/IWiaDevMgr2/IEnumWIA_
 run "conf_combase_media_1436 (Wave 1436: SAPI i386 ABI & COM hardening, Audio Resampler MFT Win11 parity, VideoProcessorMFT fallback, ASF Extended Stream Properties bitrate)" "CONF_COMBASE_MEDIA_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_combase_media_1436.exe
 run "hostile_qi_b_1436 (Wave 1436: hostile QI & spoofed vtable live-set hardening — RTWorkQ/MF/TaskSchd/WIC/OLE32/WBEM)" "HOSTILE_QI_B_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_b_1436.exe
 run "marshal_sxs_wmi_sibs_1436 (Wave 1436: WinSxS 4-lane manifest hash, IExternalConnection parity, oleacc Win11 parity, WMI COM hardening, xmllite/shlwapi live-set CAS)" "TEST_MARSHAL_SXS_WMI_SIBS_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_marshal_sxs_wmi_sibs_1436.exe
+run "conf_menu_input_gdifont_1437 (Wave 1437: menu bounds_of GetDesktopWindow desktop rect + multi-level mouse menu tracking + hidden-owner TrackPopupMenuEx)" "CONF_MENU_INPUT_GDIFONT_1437 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_menu_input_gdifont_1437.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
