@@ -4135,14 +4135,10 @@ class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQ
     static void unwind_clock_sync(void *p)
     {
         auto *self = (StandardQualityManager *)p;
-        std::vector<IMFPresentationClock_ *> rel;
-        {
-            tt::ScopedLock l(self->lock_);
-            self->clock_syncing_ = false;
-            rel.swap(self->deferred_releases_);
-            pthread_cond_broadcast(&self->clock_sync_cv_);
-        }
-        for (auto *c : rel) if (c) c->Release();
+        tt::ScopedLock l(self->lock_);
+        if (!self->clock_syncing_ || !pthread_equal(self->clock_sync_owner_, pthread_self())) return;
+        self->clock_syncing_ = false;
+        pthread_cond_broadcast(&self->clock_sync_cv_);
     }
     void sync_clock_sink()
     {
@@ -4167,27 +4163,29 @@ class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQ
             for (auto *c : rel) if (c) c->Release();
             return;
         }
-        tt_unwind_entry on_unwind(this, unwind_clock_sync);
-        for (;;) {
-            IMFPresentationClock_ *detach = nullptr, *attach = nullptr;
-            {
-                tt::ScopedLock l(lock_);
-                if (sink_clock_ == clock_) {
-                    clock_syncing_ = false;
-                    rel.swap(deferred_releases_);
-                    pthread_cond_broadcast(&clock_sync_cv_);
-                    break;
+        {
+            tt_unwind_entry on_unwind(this, unwind_clock_sync);
+            for (;;) {
+                IMFPresentationClock_ *detach = nullptr, *attach = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (sink_clock_ == clock_) {
+                        clock_syncing_ = false;
+                        rel.swap(deferred_releases_);
+                        pthread_cond_broadcast(&clock_sync_cv_);
+                        break;
+                    }
+                    if (sink_clock_) {
+                        detach = sink_clock_;
+                        sink_clock_ = nullptr;
+                    } else {
+                        attach = clock_;
+                        sink_clock_ = attach;
+                    }
                 }
-                if (sink_clock_) {
-                    detach = sink_clock_;
-                    sink_clock_ = nullptr;
-                } else {
-                    attach = clock_;
-                    sink_clock_ = attach;
-                }
+                if (detach) detach->RemoveClockStateSink(&sink_);
+                else if (attach) attach->AddClockStateSink(&sink_);
             }
-            if (detach) detach->RemoveClockStateSink(&sink_);
-            else if (attach) attach->AddClockStateSink(&sink_);
         }
         for (auto *c : rel) if (c) c->Release();
     }

@@ -164,13 +164,15 @@ template <class I> struct FormatImpl : I {
     {
         if (!t || !sign) return E_INVALIDARG;
         DWRITE_TRIMMING_ tv;
-        IDWriteInlineObject *s = nullptr;
+        tt::ComPtr<IDWriteInlineObject> s;
         {
             LockGuard g(mu);
-            tv = fd.trim; s = fd.sign.get();
+            tv = fd.trim; s = fd.sign;
         }
-        if (s) s->AddRef();
-        *t = tv; *sign = s;
+        *t = tv;
+        IDWriteInlineObject *raw = s.get();
+        if (raw) raw->AddRef();
+        *sign = raw;
         return S_OK;
     }
     HRESULT WINAPI GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) override
@@ -210,13 +212,14 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
     {
         if (!c) return E_INVALIDARG;
-        IDWriteFontCollection *fc = nullptr;
+        tt::ComPtr<IDWriteFontCollection> fc;
         {
             LockGuard g(mu);
-            fc = fd.coll ? fd.coll.get() : dwrite_system_collection();
+            fc = fd.coll ? fd.coll : ref(dwrite_system_collection());
         }
-        fc->AddRef();
-        *c = fc;
+        IDWriteFontCollection *raw = fc.get();
+        if (raw) raw->AddRef();
+        *c = raw;
         return S_OK;
     }
     UINT32 WINAPI GetFontFamilyNameLength() override { LockGuard g(mu); return (UINT32)fd.family.size(); }

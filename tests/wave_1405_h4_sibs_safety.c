@@ -392,6 +392,9 @@ struct ReentrantClock {
     volatile LONG refs;
     IMFQualityManager_T *qm;
     int reenter_shutdown;
+    int fault_in_add;
+    int fault_in_release;
+    volatile int *bad_ptr;
     LONG add_calls;
     LONG rem_calls;
 };
@@ -410,8 +413,13 @@ static HRESULT WINAPI rc_QI(IMFPresentationClock *self, REFIID riid, void **out)
 static ULONG WINAPI rc_AddRef(IMFPresentationClock *self) { return (ULONG)InterlockedIncrement(&((ReentrantClock *)self)->refs); }
 static ULONG WINAPI rc_Release(IMFPresentationClock *self)
 {
-    LONG r = InterlockedDecrement(&((ReentrantClock *)self)->refs);
-    if (r == 0) free(self);
+    ReentrantClock *c = (ReentrantClock *)self;
+    if (c->fault_in_release && c->bad_ptr) {
+        c->fault_in_release = 0;
+        (void)*c->bad_ptr;
+    }
+    LONG r = InterlockedDecrement(&c->refs);
+    if (r == 0) free(c);
     return (ULONG)r;
 }
 static HRESULT WINAPI rc_GetChars(IMFPresentationClock *s, DWORD *c) { (void)s; if (c) *c = 0; return S_OK; }
@@ -427,6 +435,10 @@ static HRESULT WINAPI rc_AddSink(IMFPresentationClock *self, IMFClockStateSink *
     (void)sink;
     ReentrantClock *c = (ReentrantClock *)self;
     InterlockedIncrement(&c->add_calls);
+    if (c->fault_in_add && c->bad_ptr) {
+        c->fault_in_add = 0;
+        (void)*c->bad_ptr;
+    }
     if (c->reenter_shutdown && c->qm) {
         c->reenter_shutdown = 0;
         /* Re-entering Shutdown() from inside AddClockStateSink previously deadlocked non-recursive clock_op_lock_! */
@@ -450,6 +462,15 @@ static const IMFPresentationClockVtbl g_rc_vtbl = {
     rc_GetChars, rc_GetCorr, rc_GetCont, rc_GetState, rc_GetProps,
     rc_SetTS, rc_GetTS, rc_GetTime, rc_AddSink, rc_RemSink, rc_Start, rc_Stop, rc_Pause
 };
+
+typedef struct { IMFQualityManager_T *qm; IMFPresentationClock *clk; HRESULT hr; } qm_arg;
+static DWORD WINAPI qm_worker(LPVOID p)
+{
+    qm_arg *a = (qm_arg *)p;
+    if (a->clk) a->hr = a->qm->lpVtbl->NotifyPresentationClock(a->qm, a->clk);
+    else a->hr = a->qm->lpVtbl->Shutdown(a->qm);
+    return 0;
+}
 
 typedef struct { IMFAttributes *attrs; HRESULT hr; UINT32 val; } mf_attr_arg;
 static DWORD WINAPI mf_attr_worker(LPVOID p)
@@ -504,6 +525,56 @@ static void test_mf(void *ro, void *noacc)
             CHECK(SUCCEEDED(hr), "re-entrant NotifyPresentationClock hr=0x%08lx", (unsigned long)hr);
             CHECK(clk->add_calls == 1 && clk->rem_calls == 1, "re-entrant clock add=%ld rem=%ld", (long)clk->add_calls, (long)clk->rem_calls);
             rc_Release((IMFPresentationClock *)clk);
+            qm->lpVtbl->Release(qm);
+        }
+
+        /* 5c. Unwinding AddClockStateSink & unwinding Release() racing concurrent Shutdown */
+        qm = NULL;
+        if (SUCCEEDED(pQM(&qm)) && qm) {
+            ReentrantClock *c1 = (ReentrantClock *)calloc(1, sizeof(ReentrantClock));
+            ReentrantClock *c2 = (ReentrantClock *)calloc(1, sizeof(ReentrantClock));
+            c1->lpVtbl = &g_rc_vtbl; c1->refs = 1; c1->fault_in_add = 1; c1->bad_ptr = (volatile int *)noacc;
+            c2->lpVtbl = &g_rc_vtbl; c2->refs = 1;
+            g_veh_tid = GetCurrentThreadId();
+            g_veh_armed = 1;
+            int faulted = 0;
+            if (setjmp(g_veh_jmp) == 0) {
+                (void)qm->lpVtbl->NotifyPresentationClock(qm, (IMFPresentationClock *)c1);
+                g_veh_armed = 0;
+            } else {
+                faulted = 1;
+            }
+            CHECK(faulted == 1, "AddClockStateSink unwind should fault cleanly");
+
+            /* Second thread must NOT deadlock on clock_sync_cv_ after unwind_clock_sync */
+            qm_arg qa = { qm, (IMFPresentationClock *)c2, E_FAIL };
+            HANDLE th = CreateThread(NULL, 0, qm_worker, &qa, 0, NULL);
+            CHECK(th && WaitForSingleObject(th, 3000) == WAIT_OBJECT_0, "QM 2nd thread timed out after AddClockStateSink unwind!");
+            if (th) CloseHandle(th);
+            CHECK(SUCCEEDED(qa.hr), "QM 2nd thread NotifyPresentationClock hr=0x%08lx", (unsigned long)qa.hr);
+
+            /* Now make c2 fault in Release() during Shutdown while 2nd thread races NotifyPresentationClock */
+            c2->fault_in_release = 1;
+            c2->bad_ptr = (volatile int *)noacc;
+            g_veh_tid = GetCurrentThreadId();
+            g_veh_armed = 1;
+            faulted = 0;
+            if (setjmp(g_veh_jmp) == 0) {
+                (void)qm->lpVtbl->Shutdown(qm);
+                g_veh_armed = 0;
+            } else {
+                faulted = 1;
+            }
+            CHECK(faulted == 1, "Release() unwind during Shutdown should fault cleanly off-unwind");
+            /* Verify QM lock & clock_sync_cv_ remain healthy from 2nd thread */
+            qm_arg qa2 = { qm, NULL, E_FAIL };
+            HANDLE th2 = CreateThread(NULL, 0, qm_worker, &qa2, 0, NULL);
+            CHECK(th2 && WaitForSingleObject(th2, 3000) == WAIT_OBJECT_0 && SUCCEEDED(qa2.hr), "QM Shutdown 2nd thread after Release unwind");
+            if (th2) CloseHandle(th2);
+            rc_Release((IMFPresentationClock *)c1);
+            /* c2 already had its QM ref unwound before dec; release test ref safely */
+            c2->fault_in_release = 0;
+            rc_Release((IMFPresentationClock *)c2);
             qm->lpVtbl->Release(qm);
         }
     }
@@ -601,6 +672,54 @@ static void test_mf(void *ro, void *noacc)
 typedef HRESULT (WINAPI *pDWriteCreateFactory_t)(DWRITE_FACTORY_TYPE, REFIID, IUnknown **);
 static const GUID kIID_IDWriteFactory = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
 
+typedef struct TestInlineObj TestInlineObj;
+struct TestInlineObj {
+    const IDWriteInlineObjectVtbl *lpVtbl;
+    volatile LONG refs;
+    volatile LONG freed;
+};
+static volatile LONG g_inline_uaf = 0;
+static HRESULT WINAPI tio_QI(IDWriteInlineObject *s, REFIID r, void **o)
+{
+    (void)r; if (!o) return E_POINTER; *o = s; IUnknown_AddRef(s); return S_OK;
+}
+static ULONG WINAPI tio_AddRef(IDWriteInlineObject *s)
+{
+    TestInlineObj *o = (TestInlineObj *)s;
+    if (InterlockedCompareExchange(&o->freed, 0, 0) != 0) InterlockedIncrement(&g_inline_uaf);
+    return (ULONG)InterlockedIncrement(&o->refs);
+}
+static ULONG WINAPI tio_Release(IDWriteInlineObject *s)
+{
+    TestInlineObj *o = (TestInlineObj *)s;
+    LONG r = InterlockedDecrement(&o->refs);
+    if (r == 0) InterlockedExchange(&o->freed, 1);
+    return (ULONG)r;
+}
+static HRESULT WINAPI tio_Draw(IDWriteInlineObject *s, void *c, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sw, BOOL rtl, IUnknown *eff)
+{ (void)s; (void)c; (void)r; (void)x; (void)y; (void)sw; (void)rtl; (void)eff; return S_OK; }
+static HRESULT WINAPI tio_GetMetrics(IDWriteInlineObject *s, DWRITE_INLINE_OBJECT_METRICS *m)
+{ (void)s; if (m) memset(m, 0, sizeof(*m)); return S_OK; }
+static HRESULT WINAPI tio_GetOverhang(IDWriteInlineObject *s, DWRITE_OVERHANG_METRICS *m)
+{ (void)s; if (m) memset(m, 0, sizeof(*m)); return S_OK; }
+static HRESULT WINAPI tio_GetBreak(IDWriteInlineObject *s, DWRITE_BREAK_CONDITION *b, DWRITE_BREAK_CONDITION *a)
+{ (void)s; if (b) *b = 0; if (a) *a = 0; return S_OK; }
+static const IDWriteInlineObjectVtbl g_tio_vtbl = { tio_QI, tio_AddRef, tio_Release, tio_Draw, tio_GetMetrics, tio_GetOverhang, tio_GetBreak };
+
+typedef struct { IDWriteTextLayout *layout; volatile LONG *stop; } dw_trim_arg;
+static DWORD WINAPI dw_trim_getter(LPVOID p)
+{
+    dw_trim_arg *a = (dw_trim_arg *)p;
+    while (!InterlockedCompareExchange(a->stop, 0, 0)) {
+        DWRITE_TRIMMING tr;
+        IDWriteInlineObject *s = NULL;
+        if (SUCCEEDED(IDWriteTextLayout_GetTrimming(a->layout, &tr, &s)) && s) {
+            IUnknown_Release(s);
+        }
+    }
+    return 0;
+}
+
 typedef struct { IDWriteTextLayout *layout; HRESULT hr; DWRITE_FONT_WEIGHT weight; } dw_arg;
 static DWORD WINAPI dw_worker(LPVOID p)
 {
@@ -672,6 +791,25 @@ static void test_dwrite(void *ro, void *noacc)
         CHECK(SUCCEEDED(IDWriteTextLayout_SetFontWeight(layout, DWRITE_FONT_WEIGHT_NORMAL, r1)), "SetFontWeight normal");
         CHECK(SUCCEEDED(IDWriteTextLayout_GetFontWeight(layout, 3, &w, &got)) && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 0,
               "GetFontWeight coalesce mismatch start=%u", got.startPosition);
+
+        /* Race SetTrimming (dropping last ref on inline sign) vs GetTrimming (must pin under LockGuard, zero UAF) */
+        volatile LONG trim_stop = 0;
+        InterlockedExchange(&g_inline_uaf, 0);
+        dw_trim_arg ta = { layout, &trim_stop };
+        HANDLE th_trim = CreateThread(NULL, 0, dw_trim_getter, &ta, 0, NULL);
+        DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        TestInlineObj objs[128];
+        for (int i = 0; i < 128; i++) {
+            objs[i].lpVtbl = &g_tio_vtbl;
+            objs[i].refs = 1;
+            objs[i].freed = 0;
+            IDWriteTextLayout_SetTrimming(layout, &tr, (IDWriteInlineObject *)&objs[i]);
+            tio_Release((IDWriteInlineObject *)&objs[i]); /* layout now holds the sole ref */
+            IDWriteTextLayout_SetTrimming(layout, &tr, NULL); /* drops last ref while getter races */
+        }
+        InterlockedExchange(&trim_stop, 1);
+        if (th_trim) { WaitForSingleObject(th_trim, 3000); CloseHandle(th_trim); }
+        CHECK(InterlockedCompareExchange(&g_inline_uaf, 0, 0) == 0, "DWrite GetTrimming UAF detected count=%ld", (long)g_inline_uaf);
 
         IDWriteTextLayout_Release(layout);
     }
@@ -801,6 +939,15 @@ typedef void (__cdecl *pAlignedFree_t)(void *);
 static int g_oe_seq = 0;
 static int __cdecl oe_fn1(void) { g_oe_seq = g_oe_seq * 10 + 1; return 0; }
 static int __cdecl oe_fn2(void) { g_oe_seq = g_oe_seq * 10 + 2; return 0; }
+static void *g_oe_prot_page = NULL;
+static int g_oe_after_prot = 0;
+static int __cdecl oe_fn_after_prot(void) { g_oe_after_prot++; return 0; }
+static int __cdecl oe_fn_protect_table(void)
+{
+    DWORD old = 0;
+    if (g_oe_prot_page) VirtualProtect(g_oe_prot_page, 4096, PAGE_NOACCESS, &old);
+    return 0;
+}
 
 typedef struct { pCrtLock_t lock, unlock; int ok; } crt_lock_arg;
 static DWORD WINAPI crt_lock_worker(LPVOID p)
@@ -847,6 +994,27 @@ static void test_msvcrt(void *ro, void *noacc)
             tab.last = saved_last;
             g_oe_seq = 0;
             CHECK(pExec(&tab) == 0 && g_oe_seq == 21, "_execute_onexit_table LIFO seq=%d", g_oe_seq);
+
+            /* Callback VirtualProtects the table page to PAGE_NOACCESS mid-execution: iteration 2 must return -1 cleanly */
+            ONEXIT_TAB_ *ptab = (ONEXIT_TAB_ *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(ptab != NULL, "VirtualAlloc onexit page failed");
+            if (ptab) {
+                memset(ptab, 0, sizeof(*ptab));
+                CHECK(pInit(ptab) == 0, "init prot table");
+                CHECK(pReg(ptab, oe_fn_after_prot) == 0, "reg fn_after_prot");
+                CHECK(pReg(ptab, oe_fn_protect_table) == 0, "reg fn_protect_table");
+                g_oe_prot_page = ptab;
+                g_oe_after_prot = 0;
+                CHECK(pExec(ptab) == -1, "_execute_onexit_table after callback PAGE_NOACCESS should return -1");
+                CHECK(g_oe_after_prot == 0, "subsequent callback should not run after table became NOACCESS");
+                g_oe_prot_page = NULL;
+                /* Confirm onexit_table_lock is not wedged */
+                ONEXIT_TAB_ tab2 = { NULL, NULL, NULL };
+                g_oe_seq = 0;
+                CHECK(pInit(&tab2) == 0 && pReg(&tab2, oe_fn1) == 0 && pExec(&tab2) == 0 && g_oe_seq == 1,
+                      "onexit_table_lock usable after PAGE_NOACCESS abort");
+                VirtualFree(ptab, 0, MEM_RELEASE);
+            }
         }
     }
     if (crt) {

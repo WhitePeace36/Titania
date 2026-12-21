@@ -538,8 +538,9 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 }
 static CDECL int tt__execute_onexit_table(onexit_table *t)
 {
-    if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
+    if (!t) return -1;
     for (;;) {
+        if (!tt_mem_writable(t, sizeof *t)) return -1;
         pthread_mutex_lock(&onexit_table_lock);
         onexit_table tab = *t;
         size_t alloc_cap = 0;

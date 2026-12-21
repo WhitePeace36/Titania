@@ -932,9 +932,10 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     if (!(hdr.fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
     if (hdr.fdwStatus & STATUS_INQUEUE) return ACMERR_BUSY;
     if (hdr.cbSrcLength > hdr.dwReservedDriver[0] || hdr.cbDstLength > hdr.dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
-    Converting busy(st);
-    if ((hdr.cbSrcLength && (!hdr.pbSrc || !tt_mem_readable(hdr.pbSrc, hdr.cbSrcLength))) ||
-        (hdr.cbDstLength && (!hdr.pbDst || !tt_mem_writable(hdr.pbDst, hdr.cbDstLength))))
+    Converting busy(st);   /* before buffer probes: faulting large demand-zero buffers must report ACMERR_BUSY to concurrent Close */
+    NTSTATUS pst = 0;
+    if ((hdr.cbSrcLength && (!hdr.pbSrc || !tt_probe_read_range(hdr.pbSrc, hdr.cbSrcLength, &pst))) ||
+        (hdr.cbDstLength && (!hdr.pbDst || !tt_probe_write_range(hdr.pbDst, hdr.cbDstLength, &pst))))
         return MMSYSERR_INVALPARAM;
     h->fdwStatus &= ~STATUS_DONE;
     {
