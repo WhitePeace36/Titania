@@ -1601,18 +1601,30 @@ void close_from(tracker *t, size_t lv)
     }
     if (any && !menu_aborted) repaint_under(t->owner);
 }
-/* where popups may go: the owner's surface when they are drawn into it, else the desktop (as
- * xdg_popups the compositor keeps them on screen) */
-RECT bounds_of(HWND owner)
+/* where popups may go: the owner's surface when they are drawn into it, else the nearest monitor's
+ * work area (as xdg_popups the compositor keeps them on screen) */
+RECT bounds_of(HWND owner, POINT pt)
 {
-    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
-    if (tt_window_popups_free(owner)) { RECT r = {}; window_rect(GetDesktopWindow_(), &r); return r; }
-    tt_window *w = tt_window_get(owner);
-    while (w && (w->style & 0x40000000) && w->parent) w = tt_window_get(w->parent);
     RECT r = {};
-    if (w && w->visible) { tt_window_surface_rect(w, &r); return r; }
-    window_rect(GetDesktopWindow_(), &r);
-    return r;
+    if (!tt_window_popups_free(owner)) {
+        tt_window *w = tt_window_get(owner);
+        while (w && (w->style & 0x40000000) && w->parent) w = tt_window_get(w->parent);
+        if (w && w->visible) {
+            tt_window_surface_rect(w, &r);
+            if (!rect_empty(r)) return r;
+        }
+    }
+    UI("user32", MonitorFromRect, HANDLE (WINAPI *)(const RECT *, DWORD));
+    UI("user32", GetMonitorInfoW, BOOL (WINAPI *)(HANDLE, void *));
+    if (MonitorFromRect_ && GetMonitorInfoW_) {
+        RECT at = { pt.x, pt.y, pt.x < INT32_MAX ? pt.x + 1 : pt.x, pt.y < INT32_MAX ? pt.y + 1 : pt.y };
+        struct { DWORD cb; RECT mon, work; DWORD flags; } mi = { sizeof mi, {}, {}, 0 };
+        if (HANDLE mon = MonitorFromRect_(&at, 2 /* MONITOR_DEFAULTTONEAREST */); mon && GetMonitorInfoW_(mon, &mi) && !rect_empty(mi.work))
+            return mi.work;
+    }
+    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    if (GetDesktopWindow_ && window_rect(GetDesktopWindow_(), &r) && !rect_empty(r)) return r;
+    return { 0, 0, metric(0), metric(1) };
 }
 /* open popup m at (x, y), or beside `anchor` (a submenu: right of the item, else left) */
 bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int parent_index)
@@ -1622,7 +1634,7 @@ bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int par
     if (menu_aborted || !menu_alive(m.get()) || !item_count(m.get())) return false;   /* destroyed or empty after WM_INITMENUPOPUP */
     layout_popup(m.get(), t->owner);
     if (menu_aborted) return false;
-    RECT b = bounds_of(t->owner);
+    RECT b = bounds_of(t->owner, anchor ? POINT{ anchor->left, anchor->top } : POINT{ x, y });
     int w, h;
     { tt::ScopedLock l(menu_lock); w = m->width; h = m->height; }
     if (anchor) {   /* a submenu */

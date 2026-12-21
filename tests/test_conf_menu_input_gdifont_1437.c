@@ -92,9 +92,13 @@ static DWORD WINAPI multilevel_input_thread(LPVOID param)
     send_click_screen(rbar.left + 5, rbar.top + 5, c->sw, c->sh);
 
     for (int t = 0; t < 100 && (!g_in_menu || g_init_popup_count < 1); t++) Sleep(10);
-    if (GetMenuItemRect(NULL, g_hPopup2, 0, &r2)) {
-        g_open_rect2 = r2;
-        g_got_open_rect2 = TRUE;
+    for (int t = 0; t < 100; t++) {
+        if (GetMenuItemRect(NULL, g_hPopup2, 0, &r2)) {
+            g_open_rect2 = r2;
+            g_got_open_rect2 = TRUE;
+            break;
+        }
+        Sleep(10);
     }
 
     /* 2. Click item 0 of 2nd-level popup to open 3rd-level submenu */
@@ -217,7 +221,7 @@ int main(void)
 
     DestroyWindow(hwnd);
 
-    /* Test 3: TrackPopupMenuEx on a hidden owner window (exercises bounds_of desktop fallback) */
+    /* Test 3: TrackPopupMenuEx on a hidden owner window (exercises bounds_of monitor/desktop fallback) */
     g_hidden_hwnd = CreateWindowA(wc.lpszClassName, "HiddenOwner1437",
                                   WS_OVERLAPPEDWINDOW, 0, 0, 200, 100,
                                   NULL, NULL, wc.hInstance, NULL);
@@ -225,6 +229,8 @@ int main(void)
     g_hidden_menu = CreatePopupMenu();
     AppendMenuA(g_hidden_menu, MF_STRING, 888, "HiddenPopupItem");
 
+    g_got_hidden_rect = FALSE;
+    ZeroMemory(&g_hidden_popup_rect, sizeof(g_hidden_popup_rect));
     HANDLE th2 = CreateThread(NULL, 0, hidden_popup_closer_thread, NULL, 0, NULL);
     CHECK(th2 != NULL, "CreateThread hidden closer failed");
     TrackPopupMenuEx(g_hidden_menu, TPM_LEFTALIGN | TPM_TOPALIGN, 40, 40, g_hidden_hwnd, NULL);
@@ -239,6 +245,47 @@ int main(void)
     CHECK(g_hidden_popup_rect.left >= 40 && g_hidden_popup_rect.left <= 60 &&
           g_hidden_popup_rect.top >= 40 && g_hidden_popup_rect.top <= 60,
           "hidden-owner popup rect not near (40,40): (%ld,%ld,%ld,%ld)",
+          g_hidden_popup_rect.left, g_hidden_popup_rect.top,
+          g_hidden_popup_rect.right, g_hidden_popup_rect.bottom);
+
+    /* Test 4: Hidden-owner right/bottom edge clamping near (sw - 5, sh - 5) */
+    g_got_hidden_rect = FALSE;
+    ZeroMemory(&g_hidden_popup_rect, sizeof(g_hidden_popup_rect));
+    HANDLE th3 = CreateThread(NULL, 0, hidden_popup_closer_thread, NULL, 0, NULL);
+    CHECK(th3 != NULL, "CreateThread edge closer failed");
+    TrackPopupMenuEx(g_hidden_menu, TPM_LEFTALIGN | TPM_TOPALIGN, sw - 5, sh - 5, g_hidden_hwnd, NULL);
+    WaitForSingleObject(th3, 2000);
+    CloseHandle(th3);
+
+    CHECK(g_got_hidden_rect, "did not observe edge-clamped hidden-owner popup rect");
+    CHECK(rect_on_screen(&g_hidden_popup_rect, sw, sh),
+          "edge-clamped popup rect out of desktop bounds: (%ld,%ld,%ld,%ld) screen=%dx%d",
+          g_hidden_popup_rect.left, g_hidden_popup_rect.top,
+          g_hidden_popup_rect.right, g_hidden_popup_rect.bottom, sw, sh);
+
+    DestroyWindow(g_hidden_hwnd);
+
+    /* Test 5: 0x0 visible owner window must fall back from empty surface rect to monitor/desktop bounds */
+    g_hidden_hwnd = CreateWindowA(wc.lpszClassName, "ZeroSizeOwner1437",
+                                  WS_POPUP | WS_VISIBLE, 100, 100, 0, 0,
+                                  NULL, NULL, wc.hInstance, NULL);
+    CHECK(g_hidden_hwnd != NULL, "CreateWindowA 0x0 owner failed");
+    g_got_hidden_rect = FALSE;
+    ZeroMemory(&g_hidden_popup_rect, sizeof(g_hidden_popup_rect));
+    HANDLE th4 = CreateThread(NULL, 0, hidden_popup_closer_thread, NULL, 0, NULL);
+    CHECK(th4 != NULL, "CreateThread 0x0 closer failed");
+    TrackPopupMenuEx(g_hidden_menu, TPM_LEFTALIGN | TPM_TOPALIGN, 80, 80, g_hidden_hwnd, NULL);
+    WaitForSingleObject(th4, 2000);
+    CloseHandle(th4);
+
+    CHECK(g_got_hidden_rect, "did not observe 0x0-owner popup rect while open");
+    CHECK(rect_on_screen(&g_hidden_popup_rect, sw, sh),
+          "0x0-owner popup rect out of desktop bounds: (%ld,%ld,%ld,%ld) screen=%dx%d",
+          g_hidden_popup_rect.left, g_hidden_popup_rect.top,
+          g_hidden_popup_rect.right, g_hidden_popup_rect.bottom, sw, sh);
+    CHECK(g_hidden_popup_rect.left >= 80 && g_hidden_popup_rect.left <= 100 &&
+          g_hidden_popup_rect.top >= 80 && g_hidden_popup_rect.top <= 100,
+          "0x0-owner popup rect not near (80,80): (%ld,%ld,%ld,%ld)",
           g_hidden_popup_rect.left, g_hidden_popup_rect.top,
           g_hidden_popup_rect.right, g_hidden_popup_rect.bottom);
 
