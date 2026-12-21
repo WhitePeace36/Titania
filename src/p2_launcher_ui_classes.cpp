@@ -3352,12 +3352,21 @@ class AccPropServicesImpl final : public IAccPropServices_ {
 
     static std::string make_hwnd_id(HWND hwnd, DWORD idObject, DWORD idChild)
     {
-        HwndIdentityWire w = { 1u, (uint64_t)(uintptr_t)hwnd, idObject, idChild };
+        HwndIdentityWire w;
+        memset(&w, 0, sizeof(w));
+        w.magic = 1u;
+        w.hwnd = (uint64_t)(uintptr_t)hwnd;
+        w.idObject = idObject;
+        w.idChild = idChild;
         return std::string((const char *)&w, sizeof(w));
     }
     static std::string make_hmenu_id(HANDLE hmenu, DWORD idChild)
     {
-        HmenuIdentityWire w = { 2u, (uint64_t)(uintptr_t)hmenu, idChild };
+        HmenuIdentityWire w;
+        memset(&w, 0, sizeof(w));
+        w.magic = 2u;
+        w.hmenu = (uint64_t)(uintptr_t)hmenu;
+        w.idChild = idChild;
         return std::string((const char *)&w, sizeof(w));
     }
 
@@ -3516,6 +3525,7 @@ public:
         *pdwIDStringLen = 0;
         HwndIdentityWire *w = (HwndIdentityWire *)tt_CoTaskMemAlloc(sizeof(HwndIdentityWire));
         if (!w) return E_OUTOFMEMORY;
+        memset(w, 0, sizeof(*w));
         w->magic = 1u;
         w->hwnd = (uint64_t)(uintptr_t)hwnd;
         w->idObject = idObject;
@@ -3568,6 +3578,7 @@ public:
         *pdwIDStringLen = 0;
         HmenuIdentityWire *w = (HmenuIdentityWire *)tt_CoTaskMemAlloc(sizeof(HmenuIdentityWire));
         if (!w) return E_OUTOFMEMORY;
+        memset(w, 0, sizeof(*w));
         w->magic = 2u;
         w->hmenu = (uint64_t)(uintptr_t)hmenu;
         w->idChild = idChild;

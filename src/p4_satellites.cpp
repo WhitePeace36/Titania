@@ -535,14 +535,26 @@ static const CharsetEntry *find_charset_by_cp(UINT cp)
     return nullptr;
 }
 
-/* Complete-vtable COM interfaces for inetcomm services */
-struct IMimeAllocator_sat : tt::IUnknown {
+struct IMalloc_sat : tt::IUnknown {
     virtual LPVOID WINAPI Alloc(SIZE_T cb) = 0;
     virtual LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) = 0;
     virtual void WINAPI Free(LPVOID pv) = 0;
     virtual SIZE_T WINAPI GetSize(LPVOID pv) = 0;
     virtual int WINAPI DidAlloc(LPVOID pv) = 0;
     virtual void WINAPI HeapMinimize() = 0;
+};
+
+static IMalloc_sat *mime_task_malloc()
+{
+    typedef HRESULT (WINAPI *fn_t)(DWORD, void **);
+    static const fn_t pCoGetMalloc = (fn_t)tt_builtin_lookup("ole32", "CoGetMalloc");
+    IMalloc_sat *m = nullptr;
+    if (pCoGetMalloc && pCoGetMalloc(1 /* MEMCTX_TASK */, (void **)&m) == S_OK) return m;
+    return nullptr;
+}
+
+/* Complete-vtable COM interfaces for inetcomm services */
+struct IMimeAllocator_sat : IMalloc_sat {
     /* IMimeAllocator */
     virtual HRESULT WINAPI FreeParamInfoArray(ULONG cParams, MIMEPARAMINFO_ *prgParam, BYTE fFreeArray) = 0;
     virtual HRESULT WINAPI FreeAddressList(void *pList) = 0;
@@ -586,8 +598,20 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
         return tt_CoTaskMemRealloc(pv, cb);
     }
     void WINAPI Free(LPVOID pv) override { if (pv) tt_CoTaskMemFree(pv); }
-    SIZE_T WINAPI GetSize(LPVOID pv) override { return pv ? (SIZE_T)tt_heap_size(pv) : (SIZE_T)-1; }
-    int WINAPI DidAlloc(LPVOID pv) override { return pv ? 1 : -1; }
+    SIZE_T WINAPI GetSize(LPVOID pv) override {
+        IMalloc_sat *m = mime_task_malloc();
+        if (!m) return (SIZE_T)-1;
+        SIZE_T sz = m->GetSize(pv);
+        m->Release();
+        return sz;
+    }
+    int WINAPI DidAlloc(LPVOID pv) override {
+        IMalloc_sat *m = mime_task_malloc();
+        if (!m) return -1;
+        int r = m->DidAlloc(pv);
+        m->Release();
+        return r;
+    }
     void WINAPI HeapMinimize() override {}
     HRESULT WINAPI FreeParamInfoArray(ULONG cParams, MIMEPARAMINFO_ *prgParam, BYTE fFreeArray) override {
         if (prgParam) {
@@ -611,7 +635,7 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
     HRESULT WINAPI FreeEnumHeaderRowArray(ULONG, void *p, BYTE f) override { if (p && f) tt_CoTaskMemFree(p); return S_OK; }
     HRESULT WINAPI FreeEnumPropertyArray(ULONG, void *p, BYTE f) override { if (p && f) tt_CoTaskMemFree(p); return S_OK; }
     HRESULT WINAPI FreeThumbprint(void *) override { return S_OK; }
-    HRESULT WINAPI PropVariantClear(void *) override { return S_OK; }
+    HRESULT WINAPI PropVariantClear(void *p) override { return p ? tt_PropVariantClear((PROPVARIANT *)p) : S_OK; }
 };
 
 struct MIME_BLOB_ {

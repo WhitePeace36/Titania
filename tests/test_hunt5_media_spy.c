@@ -694,8 +694,33 @@ typedef struct {
     int     (WINAPI *DidAlloc)(IMimeAlloc_t *, LPVOID);
     void    (WINAPI *HeapMinimize)(IMimeAlloc_t *);
     HRESULT (WINAPI *FreeParamInfoArray)(IMimeAlloc_t *, ULONG, TEST_MIMEPARAMINFO *, BYTE);
+    HRESULT (WINAPI *FreeAddressList)(IMimeAlloc_t *, void *);
+    HRESULT (WINAPI *FreeAddressProps)(IMimeAlloc_t *, void *);
+    HRESULT (WINAPI *ReleaseObjects)(IMimeAlloc_t *, ULONG, IUnknown **, BYTE);
+    HRESULT (WINAPI *FreeEnumHeaderRowArray)(IMimeAlloc_t *, ULONG, void *, BYTE);
+    HRESULT (WINAPI *FreeEnumPropertyArray)(IMimeAlloc_t *, ULONG, void *, BYTE);
+    HRESULT (WINAPI *FreeThumbprint)(IMimeAlloc_t *, void *);
+    HRESULT (WINAPI *PropVariantClear)(IMimeAlloc_t *, PROPVARIANT *);
 } IMimeAllocVtbl_t;
 struct IMimeAlloc_t { const IMimeAllocVtbl_t *lpVtbl; };
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+} DummyRefUnk;
+static HRESULT WINAPI dref_qi(IUnknown *This, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        InterlockedIncrement(&((DummyRefUnk *)This)->refs);
+        *ppv = This;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dref_addref(IUnknown *This) { return InterlockedIncrement(&((DummyRefUnk *)This)->refs); }
+static ULONG WINAPI dref_release(IUnknown *This) { return InterlockedDecrement(&((DummyRefUnk *)This)->refs); }
+static IUnknownVtbl g_dref_vtbl = { dref_qi, dref_addref, dref_release };
 
 typedef struct ISpReco_t ISpReco_t;
 typedef struct {
@@ -725,9 +750,15 @@ typedef struct {
     HRESULT (WINAPI *QI)(IAccProp_t *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(IAccProp_t *);
     ULONG   (WINAPI *Release)(IAccProp_t *);
-    void *pad[7]; /* SetPropValue..ClearHwndProps (slots 3..9) */
+    HRESULT (WINAPI *SetPropValue)(IAccProp_t *, const BYTE *, DWORD, GUID, VARIANT);
+    void *pad1[5]; /* SetPropServer, ClearProps, SetHwndProp, SetHwndPropStr, SetHwndPropServer */
+    HRESULT (WINAPI *ClearHwndProps)(IAccProp_t *, HWND, DWORD, DWORD, const GUID *, int);
     HRESULT (WINAPI *ComposeHwndIdentityString)(IAccProp_t *, HWND, DWORD, DWORD, BYTE **, DWORD *);
     HRESULT (WINAPI *DecomposeHwndIdentityString)(IAccProp_t *, const BYTE *, DWORD, HWND *, DWORD *, DWORD *);
+    void *pad2[3]; /* SetHmenuProp, SetHmenuPropStr, SetHmenuPropServer */
+    HRESULT (WINAPI *ClearHmenuProps)(IAccProp_t *, HANDLE, DWORD, const GUID *, int);
+    HRESULT (WINAPI *ComposeHmenuIdentityString)(IAccProp_t *, HANDLE, DWORD, BYTE **, DWORD *);
+    HRESULT (WINAPI *DecomposeHmenuIdentityString)(IAccProp_t *, const BYTE *, DWORD, HANDLE *, DWORD *);
 } IAccPropVtbl_t;
 struct IAccProp_t { const IAccPropVtbl_t *lpVtbl; };
 
@@ -772,6 +803,29 @@ static void test_p1234_satellites_spy(void)
             arr[0].pszName = (char *)ma->lpVtbl->Alloc(ma, 8);
             arr[0].pszData = (char *)ma->lpVtbl->Alloc(ma, 8);
             CHECK(ma->lpVtbl->FreeParamInfoArray(ma, 1, arr, 1) == S_OK, "IMimeAllocator::FreeParamInfoArray");
+        }
+        /* GetSize / DidAlloc delegated through CoGetMalloc */
+        CHECK(ma->lpVtbl->GetSize(ma, NULL) == (SIZE_T)-1, "IMimeAllocator::GetSize(NULL) == -1");
+        CHECK(ma->lpVtbl->DidAlloc(ma, NULL) == -1, "IMimeAllocator::DidAlloc(NULL) == -1");
+        /* PropVariantClear delegates to tt_PropVariantClear (VT_LPWSTR + VT_UNKNOWN refcount drop) */
+        CHECK(ma->lpVtbl->PropVariantClear(ma, NULL) == S_OK, "IMimeAllocator::PropVariantClear(NULL)");
+        {
+            PROPVARIANT src, dst;
+            PropVariantInit(&src); PropVariantInit(&dst);
+            src.vt = VT_LPWSTR;
+            src.pwszVal = (LPWSTR)L"mime_pv_clear";
+            CHECK(PropVariantCopy(&dst, &src) == S_OK && dst.vt == VT_LPWSTR && dst.pwszVal != NULL,
+                  "PropVariantCopy for IMimeAllocator::PropVariantClear");
+            CHECK(ma->lpVtbl->PropVariantClear(ma, &dst) == S_OK && dst.vt == VT_EMPTY && dst.pwszVal == NULL,
+                  "IMimeAllocator::PropVariantClear(VT_LPWSTR) clears vt and frees buffer");
+
+            DummyRefUnk du = { { &g_dref_vtbl }, 2 };
+            PROPVARIANT upv;
+            PropVariantInit(&upv);
+            upv.vt = VT_UNKNOWN;
+            upv.punkVal = &du.iface;
+            CHECK(ma->lpVtbl->PropVariantClear(ma, &upv) == S_OK && upv.vt == VT_EMPTY && du.refs == 1,
+                  "IMimeAllocator::PropVariantClear(VT_UNKNOWN) releases payload (refs=%ld)", (long)du.refs);
         }
         ma->lpVtbl->Release(ma);
     }
@@ -847,20 +901,54 @@ static void test_p1234_satellites_spy(void)
         }
     }
 
-    /* 5f. p2_launcher_ui_classes CAccPropServices::ComposeHwndIdentityString */
+    /* 5f. p2_launcher_ui_classes CAccPropServices::Compose{Hwnd,Hmenu}IdentityString (zeroed padding + SetPropValue -> Clear*Props key match under 0xAA spy!) */
     IAccProp_t *aps = NULL;
     hr = CoCreateInstance(&CLSID_CAccPropServices_t, NULL, CLSCTX_INPROC_SERVER, &IID_IAccPropServices_t, (void **)&aps);
     CHECK(hr == S_OK && aps != NULL, "CoCreateInstance(CAccPropServices) hr=%#lx", (unsigned long)hr);
     if (aps) {
+        static const GUID kAccProp = { 0x608d3df8, 0x8128, 0x4aa7, { 0xa4, 0x28, 0xf5, 0x5e, 0x49, 0x26, 0x72, 0x91 } };
         BYTE *idbuf = NULL; DWORD idlen = 0;
         CHECK(aps->lpVtbl->ComposeHwndIdentityString(aps, (HWND)(uintptr_t)0x1234, 1, 2, &idbuf, &idlen) == S_OK && idbuf && idlen > 0,
               "ComposeHwndIdentityString");
         HWND out_h = NULL; DWORD o1 = 0, o2 = 0;
         if (idbuf) {
+            /* Padding bytes [4..7] must be zero (not 0xAA spy poison) on 8B-aligned uint64_t structs */
+            if (idlen >= 24) {
+                CHECK(idbuf[4] == 0 && idbuf[5] == 0 && idbuf[6] == 0 && idbuf[7] == 0,
+                      "ComposeHwndIdentityString padding bytes zeroed (%02x %02x %02x %02x)",
+                      idbuf[4], idbuf[5], idbuf[6], idbuf[7]);
+            }
             CHECK(aps->lpVtbl->DecomposeHwndIdentityString(aps, idbuf, idlen, &out_h, &o1, &o2) == S_OK &&
                   out_h == (HWND)(uintptr_t)0x1234 && o1 == 1 && o2 == 2,
                   "DecomposeHwndIdentityString");
+            DummyRefUnk du = { { &g_dref_vtbl }, 1 };
+            VARIANT v; VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = &du.iface;
+            CHECK(aps->lpVtbl->SetPropValue(aps, idbuf, idlen, kAccProp, v) == S_OK && du.refs == 2,
+                  "AccPropServices::SetPropValue(composed hwnd id) refs=%ld", (long)du.refs);
+            CHECK(aps->lpVtbl->ClearHwndProps(aps, (HWND)(uintptr_t)0x1234, 1, 2, &kAccProp, 1) == S_OK && du.refs == 1,
+                  "AccPropServices::ClearHwndProps matches composed key (refs=%ld)", (long)du.refs);
             CoTaskMemFree(idbuf);
+        }
+
+        BYTE *midbuf = NULL; DWORD midlen = 0;
+        CHECK(aps->lpVtbl->ComposeHmenuIdentityString(aps, (HANDLE)(uintptr_t)0x5678, 3, &midbuf, &midlen) == S_OK && midbuf && midlen > 0,
+              "ComposeHmenuIdentityString");
+        if (midbuf) {
+            if (midlen >= 24) {
+                CHECK(midbuf[4] == 0 && midbuf[5] == 0 && midbuf[6] == 0 && midbuf[7] == 0,
+                      "ComposeHmenuIdentityString padding bytes zeroed");
+            }
+            HANDLE out_m = NULL; DWORD mc = 0;
+            CHECK(aps->lpVtbl->DecomposeHmenuIdentityString(aps, midbuf, midlen, &out_m, &mc) == S_OK &&
+                  out_m == (HANDLE)(uintptr_t)0x5678 && mc == 3,
+                  "DecomposeHmenuIdentityString");
+            DummyRefUnk du = { { &g_dref_vtbl }, 1 };
+            VARIANT v; VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = &du.iface;
+            CHECK(aps->lpVtbl->SetPropValue(aps, midbuf, midlen, kAccProp, v) == S_OK && du.refs == 2,
+                  "AccPropServices::SetPropValue(composed hmenu id) refs=%ld", (long)du.refs);
+            CHECK(aps->lpVtbl->ClearHmenuProps(aps, (HANDLE)(uintptr_t)0x5678, 3, &kAccProp, 1) == S_OK && du.refs == 1,
+                  "AccPropServices::ClearHmenuProps matches composed key (refs=%ld)", (long)du.refs);
+            CoTaskMemFree(midbuf);
         }
         aps->lpVtbl->Release(aps);
     }
