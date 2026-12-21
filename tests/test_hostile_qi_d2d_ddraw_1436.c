@@ -29,6 +29,20 @@ static const GUID IID_IDirect3DTexture2_local =
 typedef HRESULT (WINAPI *pTex2Load)(void *self, void *src);
 typedef void (WINAPI *pEffectGetOutput)(void *self, ID2D1Image **out);
 typedef HRESULT (WINAPI *pCmdListClose)(void *self);
+typedef HRESULT (WINAPI *pCreateSvgDoc)(void *self, void *stream, D2D1_SIZE_F vp, void **out);
+typedef void (WINAPI *pDrawSvgDoc)(void *self, void *doc);
+typedef HRESULT (WINAPI *pSvgSetRoot)(void *self, void *root);
+typedef void (WINAPI *pSvgGetRoot)(void *self, void **root);
+typedef HRESULT (WINAPI *pSvgCreatePaint)(void *self, UINT32 type, const D2D1_COLOR_F *c, const WCHAR *id, void **out);
+typedef HRESULT (WINAPI *pSvgInsert)(void *self, void *nc, void *ref);
+typedef HRESULT (WINAPI *pSvgSetAttrObj)(void *self, const WCHAR *name, void *val);
+typedef void (WINAPI *pMtVoid)(void *self);
+
+#define DC6_BASE_SLOT ((int)(sizeof(ID2D1DeviceContextVtbl) / sizeof(void *)))
+static const GUID IID_ID2D1Multithread_local =
+    { 0x31e6e7bc, 0xe0ff, 0x4d46, { 0x8c, 0x64, 0xa0, 0xa8, 0xc4, 0x1c, 0x15, 0xd3 } };
+static const GUID IID_ID2D1DeviceContext5_local =
+    { 0x7836d248, 0x68cc, 0x4df6, { 0xb9, 0xe8, 0xde, 0x99, 0x1b, 0xf6, 0x2e, 0xb7 } };
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, ...) do { \
@@ -93,6 +107,97 @@ static void init_hostile(HostileCom *h, void *target)
     memset(h->fake_payload, 0x41, sizeof(h->fake_payload));
 }
 
+/* AddRef-then-Release proxy: calls inner->QueryInterface() then immediately inner->Release()
+ * before returning S_OK with *out = inner. Must be rejected without double-Releasing inner. */
+typedef struct RelAfterQiCom {
+    void **vtbl;
+    IUnknown *inner;
+    LONG qi_calls;
+} RelAfterQiCom;
+static HRESULT WINAPI rel_after_qi_qi(void *self, const GUID *iid, void **out)
+{
+    RelAfterQiCom *r = (RelAfterQiCom *)self;
+    InterlockedIncrement(&r->qi_calls);
+    void *got = NULL;
+    HRESULT hr = IUnknown_QueryInterface(r->inner, iid, &got);
+    if (SUCCEEDED(hr) && got) {
+        IUnknown_Release((IUnknown *)got);
+        *out = got;
+        return S_OK;
+    }
+    if (out) *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dummy_ar(void *self) { (void)self; return 2; }
+static ULONG WINAPI dummy_rl(void *self) { (void)self; return 1; }
+static void *g_rel_after_qi_vtbl[3] = { (void *)rel_after_qi_qi, (void *)dummy_ar, (void *)dummy_rl };
+
+/* Legitimate delegating brush wrapper (used as inner proxy in nested 2-proxy test). */
+typedef struct DelegCom {
+    void **vtbl;
+    IUnknown *inner;
+    LONG qi_calls;
+} DelegCom;
+static HRESULT WINAPI deleg_qi(void *self, const GUID *iid, void **out)
+{
+    DelegCom *d = (DelegCom *)self;
+    InterlockedIncrement(&d->qi_calls);
+    return IUnknown_QueryInterface(d->inner, iid, out);
+}
+static void *g_deleg_vtbl[3] = { (void *)deleg_qi, (void *)dummy_ar, (void *)dummy_rl };
+
+/* Outer nested 2-proxy trap: inside QI, triggers a legitimate inner delegating QI on rt,
+ * then returns inner WITHOUT calling inner->QueryInterface itself. */
+typedef struct NestedProxyCom {
+    void **vtbl;
+    ID2D1RenderTarget *rt;
+    ID2D1Brush *inner_brush;
+    DelegCom *inner_deleg;
+    LONG qi_calls;
+} NestedProxyCom;
+static HRESULT WINAPI nested_proxy_qi(void *self, const GUID *iid, void **out)
+{
+    NestedProxyCom *n = (NestedProxyCom *)self;
+    (void)iid;
+    InterlockedIncrement(&n->qi_calls);
+    D2D1_RECT_F r = { 0, 0, 4, 4 };
+    ID2D1RenderTarget_FillRectangle(n->rt, &r, (ID2D1Brush *)n->inner_deleg);
+    if (out) *out = n->inner_brush; /* returned WITHOUT AddRef / QI! */
+    return S_OK;
+}
+static void *g_nested_proxy_vtbl[3] = { (void *)nested_proxy_qi, (void *)dummy_ar, (void *)dummy_rl };
+
+/* Multi-threaded re-entrant brush wrapper: spawns a worker that calls ID2D1Multithread::Enter/Leave
+ * while QI is running, proving FLock is NOT held across guest QueryInterface. */
+static DWORD WINAPI mt_lock_probe_thread(LPVOID arg)
+{
+    void *mt = arg;
+    ((pMtVoid)(*(void ***)mt)[4])(mt); /* Enter */
+    ((pMtVoid)(*(void ***)mt)[5])(mt); /* Leave */
+    return 0x1436u;
+}
+typedef struct MtReentrantCom {
+    void **vtbl;
+    IUnknown *inner;
+    void *mt_iface;
+    int worker_ok;
+    LONG qi_calls;
+} MtReentrantCom;
+static HRESULT WINAPI mt_reentrant_qi(void *self, const GUID *iid, void **out)
+{
+    MtReentrantCom *m = (MtReentrantCom *)self;
+    InterlockedIncrement(&m->qi_calls);
+    HANDLE th = CreateThread(NULL, 0, mt_lock_probe_thread, m->mt_iface, 0, NULL);
+    if (th) {
+        DWORD w = WaitForSingleObject(th, 2000);
+        DWORD code = 0;
+        if (w == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0x1436u) m->worker_ok = 1;
+        CloseHandle(th);
+    }
+    return IUnknown_QueryInterface(m->inner, iid, out);
+}
+static void *g_mt_reentrant_vtbl[3] = { (void *)mt_reentrant_qi, (void *)dummy_ar, (void *)dummy_rl };
+
 static void *alloc_unmapped(void)
 {
     void *p = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
@@ -100,7 +205,7 @@ static void *alloc_unmapped(void)
 }
 
 /* ---------------- 1. Direct2D hostile-QI tests ---------------- */
-static void test_d2d1_hostile_qi(void *unmapped)
+static void test_d2d1_hostile_qi(void *unmapped, int nogpu)
 {
     HMODULE d2d = LoadLibraryA("d2d1.dll");
     CHECK(d2d != NULL, "load d2d1.dll");
@@ -172,7 +277,8 @@ static void test_d2d1_hostile_qi(void *unmapped)
             REL(ss);
         }
 
-        /* 1c. DeviceContext-level objects (Brush, Bitmap, StateBlock, Layer, GradientStops, Effect, CommandList, ColorContext, RT) */
+        /* 1c. DeviceContext-level objects (Brush, Bitmap, StateBlock, Layer, GradientStops, Effect, CommandList, ColorContext, RT, SVG) */
+        if (!nogpu) {
         HMODULE d3d11_mod = LoadLibraryA("d3d11.dll");
         typedef HRESULT (WINAPI *pD3D11CreateDevice)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
                                                      const D3D_FEATURE_LEVEL *, UINT, UINT,
@@ -183,6 +289,7 @@ static void test_d2d1_hostile_qi(void *unmapped)
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
         hr = fn_d3d11 ? fn_d3d11(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                  &fl, 1, D3D11_SDK_VERSION, &d3d_dev, NULL, &d3d_ctx) : E_FAIL;
+        CHECK(SUCCEEDED(hr) && d3d_dev != NULL, "D3D11CreateDevice hr=%#lx dev=%p", (unsigned long)hr, (void *)d3d_dev);
         if (SUCCEEDED(hr) && d3d_dev) {
             IDXGIDevice *dxgi_dev = NULL;
             hr = IUnknown_QueryInterface((IUnknown *)d3d_dev, &IID_IDXGIDevice, (void **)&dxgi_dev);
@@ -230,6 +337,25 @@ static void test_d2d1_hostile_qi(void *unmapped)
                             hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
                             CHECK(hr == E_INVALIDARG && get_refcount(brush) == br0,
                                   "Brush proxy EndDraw hr=%#lx refs=%lu/%lu", (unsigned long)hr, get_refcount(brush), br0);
+
+                            /* AddRef-then-Release proxy must be rejected without underflowing brush refcount */
+                            RelAfterQiCom raq = { g_rel_after_qi_vtbl, (IUnknown *)brush, 0 };
+                            ID2D1RenderTarget_BeginDraw(rt);
+                            ID2D1RenderTarget_FillRectangle(rt, &rc, (ID2D1Brush *)&raq);
+                            hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                            CHECK(hr == E_INVALIDARG && raq.qi_calls >= 1 && get_refcount(brush) == br0,
+                                  "Brush AddRef-then-Release proxy hr=%#lx qi=%ld refs=%lu/%lu",
+                                  (unsigned long)hr, raq.qi_calls, get_refcount(brush), br0);
+
+                            /* Nested 2-proxy QI: outer invokes inner legitimate delegator then returns brush un-AddRef'd */
+                            DelegCom inner_d = { g_deleg_vtbl, (IUnknown *)brush, 0 };
+                            NestedProxyCom outer_n = { g_nested_proxy_vtbl, rt, (ID2D1Brush *)brush, &inner_d, 0 };
+                            ID2D1RenderTarget_BeginDraw(rt);
+                            ID2D1RenderTarget_FillRectangle(rt, &rc, (ID2D1Brush *)&outer_n);
+                            hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                            CHECK(hr == E_INVALIDARG && outer_n.qi_calls >= 1 && inner_d.qi_calls >= 1 && get_refcount(brush) == br0,
+                                  "Brush nested 2-proxy QI hr=%#lx outer=%ld inner=%ld refs=%lu/%lu",
+                                  (unsigned long)hr, outer_n.qi_calls, inner_d.qi_calls, get_refcount(brush), br0);
 
                             ID2D1RenderTarget_BeginDraw(rt);
                             ID2D1RenderTarget_FillRectangle(rt, &rc, (ID2D1Brush *)unmapped);
@@ -392,6 +518,61 @@ static void test_d2d1_hostile_qi(void *unmapped)
                             REL(cl);
                         }
 
+                        /* SVG DOM (SvgDoc, SvgElem, SvgAttr): forged, non-AddRef proxy, and AddRef-then-Release proxy */
+                        void *dc5 = NULL;
+                        if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)dc, &IID_ID2D1DeviceContext5_local, &dc5)) && dc5) {
+                            void *svg_doc = NULL;
+                            D2D1_SIZE_F vp = { 16.0f, 16.0f };
+                            hr = ((pCreateSvgDoc)(*(void ***)dc5)[DC6_BASE_SLOT + 23])(dc5, NULL, vp, &svg_doc);
+                            CHECK(hr == S_OK && svg_doc != NULL, "CreateSvgDocument hr=%#lx", (unsigned long)hr);
+                            if (svg_doc) {
+                                void *svg_root = NULL;
+                                ((pSvgGetRoot)(*(void ***)svg_doc)[7])(svg_doc, &svg_root);
+                                void *svg_paint = NULL;
+                                hr = ((pSvgCreatePaint)(*(void ***)svg_doc)[11])(svg_doc, 1, &red, NULL, &svg_paint);
+                                CHECK(svg_root != NULL && hr == S_OK && svg_paint != NULL, "SVG root/paint hr=%#lx", (unsigned long)hr);
+                                if (svg_root && svg_paint) {
+                                    ULONG dr0 = get_refcount(svg_doc), rr0 = get_refcount(svg_root), pr0 = get_refcount(svg_paint);
+                                    init_hostile(&forged, NULL);
+                                    init_hostile(&proxy, svg_root);
+                                    RelAfterQiCom raq_el = { g_rel_after_qi_vtbl, (IUnknown *)svg_root, 0 };
+                                    hr = ((pSvgSetRoot)(*(void ***)svg_doc)[6])(svg_doc, &forged);
+                                    CHECK(FAILED(hr), "SVG SetRoot forged hr=%#lx", (unsigned long)hr);
+                                    hr = ((pSvgSetRoot)(*(void ***)svg_doc)[6])(svg_doc, &proxy);
+                                    CHECK(FAILED(hr) && get_refcount(svg_root) == rr0,
+                                          "SVG SetRoot non-AddRef proxy hr=%#lx refs=%lu/%lu", (unsigned long)hr, get_refcount(svg_root), rr0);
+                                    hr = ((pSvgSetRoot)(*(void ***)svg_doc)[6])(svg_doc, &raq_el);
+                                    CHECK(FAILED(hr) && raq_el.qi_calls >= 1 && get_refcount(svg_root) == rr0,
+                                          "SVG SetRoot AddRef-then-Release hr=%#lx refs=%lu/%lu", (unsigned long)hr, get_refcount(svg_root), rr0);
+                                    hr = ((pSvgInsert)(*(void ***)svg_root)[14])(svg_root, &proxy, NULL);
+                                    CHECK(FAILED(hr) && get_refcount(svg_root) == rr0,
+                                          "SVG InsertChildBefore proxy hr=%#lx refs=%lu/%lu", (unsigned long)hr, get_refcount(svg_root), rr0);
+
+                                    init_hostile(&proxy, svg_paint);
+                                    RelAfterQiCom raq_at = { g_rel_after_qi_vtbl, (IUnknown *)svg_paint, 0 };
+                                    hr = ((pSvgSetAttrObj)(*(void ***)svg_root)[27])(svg_root, L"fill", &forged);
+                                    CHECK(FAILED(hr), "SVG SetAttribute forged hr=%#lx", (unsigned long)hr);
+                                    hr = ((pSvgSetAttrObj)(*(void ***)svg_root)[27])(svg_root, L"fill", &proxy);
+                                    CHECK(FAILED(hr) && get_refcount(svg_paint) == pr0,
+                                          "SVG SetAttribute non-AddRef proxy hr=%#lx refs=%lu/%lu", (unsigned long)hr, get_refcount(svg_paint), pr0);
+                                    hr = ((pSvgSetAttrObj)(*(void ***)svg_root)[27])(svg_root, L"fill", &raq_at);
+                                    CHECK(FAILED(hr) && raq_at.qi_calls >= 1 && get_refcount(svg_paint) == pr0,
+                                          "SVG SetAttribute AddRef-then-Release hr=%#lx refs=%lu/%lu", (unsigned long)hr, get_refcount(svg_paint), pr0);
+
+                                    init_hostile(&proxy, svg_doc);
+                                    ID2D1RenderTarget_BeginDraw(rt);
+                                    ((pDrawSvgDoc)(*(void ***)dc5)[DC6_BASE_SLOT + 24])(dc5, &proxy);
+                                    hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                                    CHECK(FAILED(hr) && proxy.qi_calls == 0 && get_refcount(svg_doc) == dr0,
+                                          "DrawSvgDocument proxy hr=%#lx qi=%ld refs=%lu/%lu", (unsigned long)hr, proxy.qi_calls, get_refcount(svg_doc), dr0);
+                                }
+                                REL(svg_paint);
+                                REL(svg_root);
+                                REL(svg_doc);
+                            }
+                            REL(dc5);
+                        }
+
                         ID2D1DeviceContext_SetTarget(dc, NULL);
                         REL(src_bmp);
                         REL(tgt_bmp);
@@ -399,11 +580,52 @@ static void test_d2d1_hostile_qi(void *unmapped)
                     }
                     REL(d2d_dev);
                 }
+
+                /* Multi-threaded factory: delegating brush QI must run OFF FLock (no deadlock with ID2D1Multithread::Enter) */
+                ID2D1Factory1 *mt_fac = NULL;
+                hr = fn_fac(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory1, NULL, (void **)&mt_fac);
+                CHECK(hr == S_OK && mt_fac != NULL, "D2D1CreateFactory(MULTI_THREADED) hr=%#lx", (unsigned long)hr);
+                if (mt_fac) {
+                    void *mt_if = NULL;
+                    ID2D1Device *mt_dev = NULL;
+                    ID2D1DeviceContext *mt_dc = NULL;
+                    IUnknown_QueryInterface((IUnknown *)mt_fac, &IID_ID2D1Multithread_local, &mt_if);
+                    if (mt_if && SUCCEEDED(ID2D1Factory1_CreateDevice(mt_fac, dxgi_dev, &mt_dev)) && mt_dev &&
+                        SUCCEEDED(ID2D1Device_CreateDeviceContext(mt_dev, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &mt_dc)) && mt_dc) {
+                        ID2D1RenderTarget *mt_rt = (ID2D1RenderTarget *)mt_dc;
+                        D2D1_BITMAP_PROPERTIES1 bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, NULL };
+                        D2D1_SIZE_U bsz = { 16, 16 };
+                        ID2D1Bitmap1 *mt_tgt = NULL;
+                        ID2D1SolidColorBrush *mt_b = NULL;
+                        D2D1_COLOR_F green = { 0, 1, 0, 1 };
+                        if (SUCCEEDED(mt_dc->lpVtbl->CreateBitmap(mt_dc, bsz, NULL, 0, &bp, &mt_tgt)) && mt_tgt &&
+                            SUCCEEDED(mt_rt->lpVtbl->CreateSolidColorBrush(mt_rt, &green, NULL, &mt_b)) && mt_b) {
+                            ID2D1DeviceContext_SetTarget(mt_dc, (ID2D1Image *)mt_tgt);
+                            ULONG mbr0 = get_refcount(mt_b);
+                            MtReentrantCom mtr = { g_mt_reentrant_vtbl, (IUnknown *)mt_b, mt_if, 0, 0 };
+                            ID2D1RenderTarget_BeginDraw(mt_rt);
+                            ID2D1RenderTarget_FillRectangle(mt_rt, &rc, (ID2D1Brush *)&mtr);
+                            hr = ID2D1RenderTarget_EndDraw(mt_rt, NULL, NULL);
+                            CHECK(hr == S_OK && mtr.qi_calls >= 1 && mtr.worker_ok == 1 && get_refcount(mt_b) == mbr0,
+                                  "MT factory brush QI off-lock hr=%#lx qi=%ld worker=%d refs=%lu/%lu",
+                                  (unsigned long)hr, mtr.qi_calls, mtr.worker_ok, get_refcount(mt_b), mbr0);
+                            ID2D1DeviceContext_SetTarget(mt_dc, NULL);
+                        }
+                        REL(mt_b);
+                        REL(mt_tgt);
+                    }
+                    REL(mt_dc);
+                    REL(mt_dev);
+                    REL(mt_if);
+                    REL(mt_fac);
+                }
+
                 REL(dxgi_dev);
             }
             REL(d3d_ctx);
             REL(d3d_dev);
         }
+        } /* !nogpu */
         REL(rect_g);
     }
     REL(fac);
@@ -538,7 +760,44 @@ static void test_ddraw_hostile_casts(void *unmapped)
             HWND ch = (HWND)(uintptr_t)0xdead;
             hr = IDirectDrawClipper_GetHWnd((IDirectDrawClipper *)&fclip, &ch);
             CHECK(hr == DDERR_INVALIDPARAMS, "DDraw Clipper::GetHWnd on forged struct hr=%#lx", (unsigned long)hr);
+
+            /* Overwritten lpVtbl parity: AddRef succeeds (2), Release returns 0 without decrementing, restore -> Release 1 */
+            void *orig_vtbl = *(void **)clip;
+            typedef ULONG (WINAPI *pAddRef)(void *);
+            typedef ULONG (WINAPI *pRelease)(void *);
+            pAddRef clip_ar = (pAddRef)((void **)orig_vtbl)[1];
+            pRelease clip_rl = (pRelease)((void **)orig_vtbl)[2];
+            *(void **)clip = (void *)(uintptr_t)0xdeadbeef;
+            ULONG ar_r = clip_ar(clip);
+            ULONG rl_bad = clip_rl(clip);
+            *(void **)clip = orig_vtbl;
+            ULONG rl_ok = IDirectDrawClipper_Release(clip);
+            CHECK(ar_r == cr0 + 1 && rl_bad == 0 && rl_ok == cr0,
+                  "DDraw Clipper overwritten vtbl parity ar=%lu rl_bad=%lu rl_ok=%lu want=%lu",
+                  ar_r, rl_bad, rl_ok, cr0);
         }
+
+        /* 2c2. Unprobed guest pointers under Guard g must return DDERR_INVALIDPARAMS, never fatal host fault */
+        hr = IDirectDrawSurface7_GetCaps(surf, (DDSCAPS2 *)unmapped);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw Surf::GetCaps(unmapped) hr=%#lx", (unsigned long)hr);
+        hr = IDirectDrawSurface7_GetClipper(surf, (IDirectDrawClipper **)unmapped);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw Surf::GetClipper(unmapped) hr=%#lx", (unsigned long)hr);
+        hr = IDirectDrawSurface7_GetPalette(surf, (IDirectDrawPalette **)unmapped);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw Surf::GetPalette(unmapped) hr=%#lx", (unsigned long)hr);
+        hr = IDirectDrawSurface7_GetUniquenessValue(surf, (LPDWORD)unmapped);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw Surf::GetUniquenessValue(unmapped) hr=%#lx", (unsigned long)hr);
+        if (pal) {
+            hr = IDirectDrawPalette_GetCaps(pal, (LPDWORD)unmapped);
+            CHECK(hr == DDERR_INVALIDPARAMS, "DDraw Pal::GetCaps(unmapped) hr=%#lx", (unsigned long)hr);
+        }
+        DDSCAPS2 vm_caps = { DDSCAPS_VIDEOMEMORY, 0, 0, { 0 } };
+        DWORD vm_tot = 0, vm_free = 0;
+        hr = IDirectDraw7_GetAvailableVidMem(dd7, (DDSCAPS2 *)unmapped, &vm_tot, &vm_free);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw7::GetAvailableVidMem(unmapped caps) hr=%#lx", (unsigned long)hr);
+        hr = IDirectDraw7_GetAvailableVidMem(dd7, &vm_caps, (LPDWORD)unmapped, &vm_free);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw7::GetAvailableVidMem(unmapped total) hr=%#lx", (unsigned long)hr);
+        hr = IDirectDraw7_GetAvailableVidMem(dd7, &vm_caps, &vm_tot, (LPDWORD)unmapped);
+        CHECK(hr == DDERR_INVALIDPARAMS, "DDraw7::GetAvailableVidMem(unmapped free) hr=%#lx", (unsigned long)hr);
     }
 
     /* 2d. IDirect3DTexture::Load (via d3dim!Direct3DCreateTexture) hostile vptr + unmapped ptr
@@ -593,11 +852,12 @@ static void test_ddraw_hostile_casts(void *unmapped)
     if (w) DestroyWindow(w);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int nogpu = (argc >= 2 && strcmp(argv[1], "nogpu") == 0);
     init_hostile_vtbl();
     void *unmapped = alloc_unmapped();
-    test_d2d1_hostile_qi(unmapped);
+    test_d2d1_hostile_qi(unmapped, nogpu);
     test_ddraw_hostile_casts(unmapped);
 
     printf("hostile_qi_d2d_ddraw_1436: %d passed, %d failed\n", g_pass, g_fail);

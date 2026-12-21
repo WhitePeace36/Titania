@@ -3152,7 +3152,11 @@ run "marshal_sxs_wmi_sibs_1436 (Wave 1436: WinSxS 4-lane manifest hash, IExterna
 run "conf_menu_input_gdifont_1437 (Wave 1437: menu bounds_of GetDesktopWindow desktop rect + multi-level mouse menu tracking + hidden-owner TrackPopupMenuEx)" "CONF_MENU_INPUT_GDIFONT_1437 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_menu_input_gdifont_1437.exe
 run "services_schedsvc_asn1_1437 (Wave 1437: stisvc/WIA LocalService activation, schedsvc atsvc+ITaskSchedulerService RPC + demand-start + traversal/NDR hardening, Win11 builtin EKU OIDs)" "SERVICES_SCHEDSVC_ASN1_1437 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_services_schedsvc_asn1_1437.exe
 run "conf_nls_comctl_gl_1437 (Wave 1437: fr-FR U+202F vs CP1252 0xA0, Win11 collation NORM_IGNORESYMBOLS/fr-FR/tr-TR/AE/kana/Hangul, propsheet DM_REPOSITION/WM_CHILDACTIVATE/wizard caption, treeview WM_KILLFOCUS paint)" "TEST_CONF_NLS_COMCTL_GL_1437 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_nls_comctl_gl_1437.exe
-run "hostile_qi_d2d_ddraw_1436 (Wave 1436: D2D1 live-map pinning + DDraw live-set pinning against hostile QI/vptr downcasts)" "HOSTILE_QI_D2D_DDRAW_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_d2d_ddraw_1436.exe
+if have_dll d3d11.dll && have_dll dxgi.dll; then
+    run "hostile_qi_d2d_ddraw_1436 (Wave 1436: D2D1 live-map pinning + DDraw live-set pinning against hostile QI/vptr downcasts)" "HOSTILE_QI_D2D_DDRAW_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_d2d_ddraw_1436.exe
+else
+    run "hostile_qi_d2d_ddraw_1436 (Wave 1436: D2D1 live-map pinning + DDraw live-set pinning without a GPU)" "HOSTILE_QI_D2D_DDRAW_1436 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hostile_qi_d2d_ddraw_1436.exe nogpu
+fi
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

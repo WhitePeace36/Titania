@@ -710,27 +710,32 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 /* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 so single-threaded WINAPI callers suffer 0 XMM spills */
-static void WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f)
+static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f)
 {
+    Factory *prev = t_flock_factory;
     pthread_mutex_lock(&f->lock);
     f->flock_depth++;
+    t_flock_factory = f;
+    return prev;
 }
-static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f)
+static void WINAPI __attribute__((noinline, cold)) flock_leave_ms(Factory *f, Factory *prev)
 {
+    t_flock_factory = prev;
     if (!--f->flock_depth && !f->dropped_faces.empty()) f->unlock_release_faces();
     else pthread_mutex_unlock(&f->lock);
 }
 /* the factory lock (multi-threaded factories) around everything that touches shared state */
 struct FLockHold {
     Factory *f;
+    Factory *prev_f = nullptr;
     __attribute__((always_inline)) explicit FLockHold(Factory *f_)
         : f(__builtin_expect(f_ && f_->mt, 0) ? f_ : nullptr)
     {
-        if (__builtin_expect(f != nullptr, 0)) flock_enter_ms(f);
+        if (__builtin_expect(f != nullptr, 0)) prev_f = flock_enter_ms(f);
     }
     __attribute__((always_inline)) ~FLockHold()
     {
-        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f);
+        if (__builtin_expect(f != nullptr, 0)) flock_leave_ms(f, prev_f);
     }
 };
 struct FLock {
@@ -743,7 +748,13 @@ struct FLock {
             at = n;
             if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
                 tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), hold.f,
-                    [](void *p) { if (p) { ((Factory *)p)->flock_depth--; pthread_mutex_unlock(&((Factory *)p)->lock); } } };
+                    [](void *p) {
+                        if (p) {
+                            Factory *f = (Factory *)p;
+                            if (!--f->flock_depth && t_flock_factory == f) t_flock_factory = nullptr;
+                            pthread_mutex_unlock(&f->lock);
+                        }
+                    } };
                 tt_unwind_locks.n = n + 1;
             }
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -763,6 +774,7 @@ struct FLock {
  * fault unwinding out of here does not unlock (the caller's ID2D1Multithread::Enter) a second time */
 struct FUnlock {
     Factory *f;
+    Factory *prev_f = nullptr;
     int at = -1;
     explicit FUnlock(Factory *f_) : f(f_ && f_->mt ? f_ : nullptr)
     {
@@ -770,14 +782,18 @@ struct FUnlock {
         for (unsigned i = std::min(tt_unwind_locks.n, (unsigned)(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)); i--;)
             if (tt_unwind_locks.e[i].obj == f) { tt_unwind_locks.e[i].obj = nullptr; at = (int)i; break; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        f->flock_depth--;
-        pthread_mutex_unlock(&f->lock);
+        prev_f = t_flock_factory;
+        bool zero = --f->flock_depth == 0;
+        t_flock_factory = zero ? nullptr : f;
+        if (zero && !f->dropped_faces.empty()) f->unlock_release_faces();
+        else pthread_mutex_unlock(&f->lock);
     }
     ~FUnlock()
     {
         if (!f) return;
         pthread_mutex_lock(&f->lock);
         f->flock_depth++;
+        t_flock_factory = prev_f;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (at >= 0) tt_unwind_locks.e[at].obj = f;
     }
@@ -1121,7 +1137,7 @@ static Pin<Bitmap> bitmap_of(ID2D1Image *b, Factory *f = nullptr)
     if (auto p = live_pin<Bitmap>(b, ObjKind::Bitmap)) return p;
     Bitmap *r = nullptr;
     if (f && SUCCEEDED(image_source_bitmap(b, f, &r)) && r)
-        return Pin<Bitmap>(r, r, [](void *p) { static_cast<Bitmap *>(p)->Release(); });
+        return Pin<Bitmap>(r, r);
     return {};
 }
 /* why img cannot be drawn by f's targets when bitmap_of, list_of and effect_of did not find it */
@@ -1240,7 +1256,7 @@ template <class D, class I> struct BrushT : Com<D, I> {
         if (*piid == IID_ID2D1Resource_ || *piid == IID_ID2D1Brush) {
             this->AddRef();
             *out = static_cast<I *>(this);
-            if (*piid == IID_ID2D1Brush) t_qi_token = *out;
+            if (*piid == IID_ID2D1Brush && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
             return S_OK;
         }
         return this->qi(*piid, out, extra);

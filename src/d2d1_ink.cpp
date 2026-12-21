@@ -189,10 +189,10 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     bool stream_dot(ID2D1InkStyle *style, const Mat &m, ID2D1SimplifiedGeometrySink *sink)
     {
         D2D1_INK_POINT p; UINT32 shape; Mat nib;
+        auto st = style ? live_pin<InkStyle>(style, ObjKind::InkStyle) : Pin<InkStyle>{};   /* checked by the caller */
         {
             FLock l(factory);
             if (!segs.empty()) return false;
-            auto st = style ? live_pin<InkStyle>(style, ObjKind::InkStyle) : Pin<InkStyle>{};   /* checked by the caller */
             p = start; shape = st ? st->shape : NIB_ROUND; nib = st ? st->xf : IDENTITY;
         }
         auto at = [&](float ux, float uy) { Pt q = apply(nib, { ux * p.radius, uy * p.radius }); Pt r = apply(m, { p.x + q.x, p.y + q.y }); return D2D1_POINT_2F{ r.x, r.y }; };

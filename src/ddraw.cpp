@@ -3060,44 +3060,72 @@ HRESULT SurfIface::EnumAttachedSurfaces(void *ctx, ENUMSURF cb)
 }
 HRESULT SurfIface::GetAttachedSurface(DDSCAPS2 *caps, void **out)
 {
-    Guard g;
     if (!caps || !out) return DDERR_INVALIDPARAMS;
+    size_t csz = ver >= 4 ? sizeof(DDSCAPS2) : sizeof(DWORD);
+    if (!tt_mem_readable(caps, csz) || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
     *out = nullptr;
     DWORD want = caps->dwCaps, want2 = ver >= 4 ? caps->dwCaps2 : 0;
-    Surface *hit = nullptr;
-    for (Surface *a : s->attached)
-        if ((a->desc.caps.dwCaps & want) == want && (a->desc.caps.dwCaps2 & want2) == want2) {
-            if (hit) return DDERR_INVALIDPARAMS;   /* more than one matches */
-            hit = a;
-        }
-    if (Surface *wrap = manual_flip_head(s))
-        if ((wrap->desc.caps.dwCaps & want) == want && (wrap->desc.caps.dwCaps2 & want2) == want2) {
-            if (hit && hit != wrap) return DDERR_INVALIDPARAMS;
-            hit = wrap;
-        }
-    if (!hit) return DDERR_NOTFOUND;
-    sync_display_mode_locked();
-    if (s->lost || hit->lost) return DDERR_SURFACELOST;
-    *out = surf_iface(hit, ver);
-    surf_iface_addref(hit, ver);
+    void *res = nullptr;
+    {
+        Guard g;
+        Surface *hit = nullptr;
+        for (Surface *a : s->attached)
+            if ((a->desc.caps.dwCaps & want) == want && (a->desc.caps.dwCaps2 & want2) == want2) {
+                if (hit) return DDERR_INVALIDPARAMS;   /* more than one matches */
+                hit = a;
+            }
+        if (Surface *wrap = manual_flip_head(s))
+            if ((wrap->desc.caps.dwCaps & want) == want && (wrap->desc.caps.dwCaps2 & want2) == want2) {
+                if (hit && hit != wrap) return DDERR_INVALIDPARAMS;
+                hit = wrap;
+            }
+        if (!hit) return DDERR_NOTFOUND;
+        sync_display_mode_locked();
+        if (s->lost || hit->lost) return DDERR_SURFACELOST;
+        res = surf_iface(hit, ver);
+        surf_iface_addref(hit, ver);
+    }
+    *out = res;
     return DD_OK;
 }
 
 HRESULT SurfIface::Blt(RECT *dr, void *srcp, RECT *sr, DWORD flags, DDBLTFX *fx)
 {
+    RECT dr_v = {}, sr_v = {};
+    DDBLTFX fx_v = {};
+    if (dr) {
+        if (!tt_mem_readable(dr, sizeof(RECT))) return DDERR_INVALIDPARAMS;
+        dr_v = *dr;
+    }
+    if (sr) {
+        if (!tt_mem_readable(sr, sizeof(RECT))) return DDERR_INVALIDPARAMS;
+        sr_v = *sr;
+    }
+    const DWORD fx_flags = DDBLT_DDFX | DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_KEYDESTOVERRIDE | DDBLT_KEYSRCOVERRIDE;
+    bool use_fx = false;
+    if (flags & fx_flags) {
+        if (!fx || !tt_mem_readable(fx, sizeof(DDBLTFX))) return DDERR_INVALIDPARAMS;
+        fx_v = *fx;
+        use_fx = true;
+    }
     PresentJob pj;
     HRESULT hr;
     auto sp = srcp ? to_surface(srcp) : SurfPin{};
     if (srcp && !sp) return DDERR_INVALIDPARAMS;
     {
         Guard g;
-        hr = do_blt(s, dr, sp.get(), sr, flags, fx, ver, &pj);
+        hr = do_blt(s, dr ? &dr_v : nullptr, sp.get(), sr ? &sr_v : nullptr, flags, use_fx ? &fx_v : nullptr, ver, &pj);
     }
     pj.run();
     return hr;
 }
 HRESULT SurfIface::BltFast(DWORD x, DWORD y, void *srcp, RECT *psr, DWORD flags)
 {
+    RECT sr_in = {};
+    if (psr) {
+        if (!tt_mem_readable(psr, sizeof(RECT))) return DDERR_INVALIDPARAMS;
+        sr_in = *psr;
+    }
     PresentJob pj;
     HRESULT hr;
     auto sp = to_surface(srcp);
@@ -3108,7 +3136,7 @@ HRESULT SurfIface::BltFast(DWORD x, DWORD y, void *srcp, RECT *psr, DWORD flags)
         if (flags & ~(DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY | DDBLTFAST_WAIT | DDBLTFAST_DONOTWAIT)) return DDERR_INVALIDPARAMS;
         if ((flags & (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) == (DDBLTFAST_SRCCOLORKEY | DDBLTFAST_DESTCOLORKEY)) return DDERR_INVALIDPARAMS;
         if (s->clip) return DDERR_BLTFASTCANTCLIP;
-        RECT sr = psr ? *psr : full_rect(src);
+        RECT sr = psr ? sr_in : full_rect(src);
         if (sr.left < 0 || sr.top < 0 || sr.left >= sr.right || sr.top >= sr.bottom || sr.right > (LONG)src->desc.dwWidth || sr.bottom > (LONG)src->desc.dwHeight)
             return DDERR_INVALIDRECT;
         if ((int64_t)x + (sr.right - sr.left) > s->desc.dwWidth || (int64_t)y + (sr.bottom - sr.top) > s->desc.dwHeight) return DDERR_INVALIDRECT;
@@ -3229,20 +3257,26 @@ HRESULT SurfIface::GetFlipStatus(DWORD flags)
 }
 HRESULT SurfIface::GetCaps(DDSCAPS2 *caps)
 {
-    if (!caps) return DDERR_INVALIDPARAMS;
-    Guard g;
-    if (ver >= 4) *caps = s->desc.caps;
-    else caps->dwCaps = s->desc.caps.dwCaps;
+    size_t csz = ver >= 4 ? sizeof(DDSCAPS2) : sizeof(DWORD);
+    if (!caps || !tt_mem_writable(caps, csz)) return DDERR_INVALIDPARAMS;
+    DDSCAPS2 out_c;
+    { Guard g; out_c = s->desc.caps; }
+    if (ver >= 4) *caps = out_c;
+    else caps->dwCaps = out_c.dwCaps;
     return DD_OK;
 }
 HRESULT SurfIface::GetClipper(void **out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
-    Guard g;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
     *out = nullptr;
-    if (!s->clip) return DDERR_NOCLIPPERATTACHED;
-    s->clip->AddRef();
-    *out = static_cast<IClip *>(s->clip);
+    void *res = nullptr;
+    {
+        Guard g;
+        if (!s->clip) return DDERR_NOCLIPPERATTACHED;
+        s->clip->AddRef();
+        res = static_cast<IClip *>(s->clip);
+    }
+    *out = res;
     return DD_OK;
 }
 HRESULT SurfIface::SetClipper(void *p)
@@ -3260,17 +3294,26 @@ HRESULT SurfIface::SetClipper(void *p)
 }
 HRESULT SurfIface::GetColorKey(DWORD flags, DDCOLORKEY *key)
 {
-    if (!key) return DDERR_INVALIDPARAMS;
-    Guard g;
-    DWORD f = flags == DDCKEY_SRCBLT ? DDSD_CKSRCBLT : flags == DDCKEY_DESTBLT ? DDSD_CKDESTBLT :
-              flags == DDCKEY_SRCOVERLAY ? DDSD_CKSRCOVERLAY : flags == DDCKEY_DESTOVERLAY ? (DWORD)DDSD_CKDESTOVERLAY : 0u;
-    if (!f) return DDERR_INVALIDPARAMS;
-    if (!(s->desc.dwFlags & f)) return DDERR_NOCOLORKEY;
-    *key = f == DDSD_CKSRCBLT ? s->desc.ckSrcBlt : f == DDSD_CKDESTBLT ? s->desc.ckDestBlt : f == DDSD_CKSRCOVERLAY ? s->desc.ckSrcOverlay : s->desc.ckDestOverlay;
+    if (!key || !tt_mem_writable(key, sizeof(*key))) return DDERR_INVALIDPARAMS;
+    DDCOLORKEY out_k;
+    {
+        Guard g;
+        DWORD f = flags == DDCKEY_SRCBLT ? DDSD_CKSRCBLT : flags == DDCKEY_DESTBLT ? DDSD_CKDESTBLT :
+                  flags == DDCKEY_SRCOVERLAY ? DDSD_CKSRCOVERLAY : flags == DDCKEY_DESTOVERLAY ? (DWORD)DDSD_CKDESTOVERLAY : 0u;
+        if (!f) return DDERR_INVALIDPARAMS;
+        if (!(s->desc.dwFlags & f)) return DDERR_NOCOLORKEY;
+        out_k = f == DDSD_CKSRCBLT ? s->desc.ckSrcBlt : f == DDSD_CKDESTBLT ? s->desc.ckDestBlt : f == DDSD_CKSRCOVERLAY ? s->desc.ckSrcOverlay : s->desc.ckDestOverlay;
+    }
+    *key = out_k;
     return DD_OK;
 }
 HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
 {
+    DDCOLORKEY k = {};
+    if (key) {
+        if (!tt_mem_readable(key, sizeof(DDCOLORKEY))) return DDERR_INVALIDPARAMS;
+        memcpy(&k, key, sizeof(DDCOLORKEY));
+    }
     Guard g;
     DWORD which = flags & ~DDCKEY_COLORSPACE;
     DWORD f = which == DDCKEY_SRCBLT ? DDSD_CKSRCBLT : which == DDCKEY_DESTBLT ? DDSD_CKDESTBLT :
@@ -3283,9 +3326,6 @@ HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
         if (f == DDSD_CKSRCBLT) s->desc.ckSrcBlt = {};
         return DD_OK;
     }
-    if (!tt_mem_readable(key, sizeof(DDCOLORKEY))) return DDERR_INVALIDPARAMS;
-    DDCOLORKEY k;
-    memcpy(&k, key, sizeof(DDCOLORKEY));
     if (!(flags & DDCKEY_COLORSPACE)) k.hi = k.lo;   /* one colour: the high value is the low one */
     else if (k.lo != k.hi) return DDERR_NOCOLORKEYHW;
     if (f == DDSD_CKSRCBLT) s->desc.ckSrcBlt = k; else s->desc.ckDestBlt = k;
@@ -3340,14 +3380,18 @@ HRESULT SurfIface::ReleaseDC(HDC dc)
 }
 HRESULT SurfIface::GetPalette(void **out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
-    Guard g;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
     *out = nullptr;
-    /* a back buffer reports its chain's palette; a mipmap sublevel has none (Windows) */
-    Palette *p = s->pal ? s->pal : (s->root != s && !(s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) ? s->root->pal : nullptr);
-    if (!p) return DDERR_NOPALETTEATTACHED;
-    p->AddRef();
-    *out = static_cast<IPal *>(p);
+    void *res = nullptr;
+    {
+        Guard g;
+        /* a back buffer reports its chain's palette; a mipmap sublevel has none (Windows) */
+        Palette *p = s->pal ? s->pal : (s->root != s && !(s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) ? s->root->pal : nullptr);
+        if (!p) return DDERR_NOPALETTEATTACHED;
+        p->AddRef();
+        res = static_cast<IPal *>(p);
+    }
+    *out = res;
     return DD_OK;
 }
 HRESULT SurfIface::SetPalette(void *pp)
@@ -3487,11 +3531,15 @@ HRESULT SurfIface::Unlock(void *)
 }
 HRESULT SurfIface::GetDDInterface(void **out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
-    Guard g;
-    int v = s->creator_ver ? s->creator_ver : (ver == 7 ? 7 : ver == 4 ? 4 : 1);
-    *out = dd_iface(s->dd, v);
-    ((tt::IUnknown *)*out)->AddRef();
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
+    void *res = nullptr;
+    {
+        Guard g;
+        int v = s->creator_ver ? s->creator_ver : (ver == 7 ? 7 : ver == 4 ? 4 : 1);
+        res = dd_iface(s->dd, v);
+        ((tt::IUnknown *)res)->AddRef();
+    }
+    *out = res;
     return DD_OK;
 }
 HRESULT SurfIface::SetSurfaceDesc(DDSD2 *d, DWORD flags)
@@ -3620,7 +3668,14 @@ HRESULT SurfIface::FreePrivateData(const GUID &tag)
     if (old_unk) old_unk->Release();
     return found ? DD_OK : DDERR_NOTFOUND;
 }
-HRESULT SurfIface::GetUniquenessValue(DWORD *v) { if (!v) return DDERR_INVALIDPARAMS; Guard g; *v = s->uniq; return DD_OK; }
+HRESULT SurfIface::GetUniquenessValue(DWORD *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return DDERR_INVALIDPARAMS;
+    DWORD u;
+    { Guard g; u = s->uniq; }
+    *v = u;
+    return DD_OK;
+}
 HRESULT SurfIface::ChangeUniquenessValue() { Guard g; if (!++s->uniq) s->uniq = 1; return DD_OK; }
 bool managed(Surface *s) { return s->desc.caps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE); }
 static HRESULT surf_priority_check(Surface *s)
@@ -4034,10 +4089,13 @@ ULONG Palette::Release()
 }
 HRESULT Palette::GetCaps(DWORD *caps)
 {
-    if (!caps) return DDERR_INVALIDPARAMS;
-    Guard g;
-    DWORD c = flags & ~DDPCAPS_INITIALIZE;
-    if (dd && dd->primary && dd->primary->pal == this) c |= DDPCAPS_PRIMARYSURFACE;
+    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return DDERR_INVALIDPARAMS;
+    DWORD c;
+    {
+        Guard g;
+        c = flags & ~DDPCAPS_INITIALIZE;
+        if (dd && dd->primary && dd->primary->pal == this) c |= DDPCAPS_PRIMARYSURFACE;
+    }
     *caps = c;
     return DD_OK;
 }
@@ -4102,21 +4160,23 @@ ULONG Clipper::AddRef()
 ULONG Clipper::Release()
 {
     LONG r = 0;
+    bool should_delete = false;
     {
         tt::ScopedLock l(g_dd_live_lock);
         auto &clips = live_clips();
-        if (!clips.count(static_cast<const IClip *>(this)) || *(void *const *)this != orig_vptr) return 0;
+        void *cur_vptr = nullptr;
+        if (!clips.count(static_cast<const IClip *>(this)) || !tt_peek_ptr(this, &cur_vptr) || cur_vptr != orig_vptr) return 0;
         r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
         while (r > 0) {
             if (__atomic_compare_exchange_n(&refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 r -= 1;
-                if (!r) clips.erase(static_cast<const IClip *>(this));
+                if (!r) { clips.erase(static_cast<const IClip *>(this)); should_delete = true; }
                 break;
             }
         }
         if (r < 0) return 0;
     }
-    if (!r) delete this;
+    if (should_delete) delete this;
     return (ULONG)r;
 }
 bool Clipper::clip_rects(std::vector<RECT> &out) const
@@ -4818,13 +4878,19 @@ template <class B> HRESULT DDImpl<B>::WaitForVerticalBlank(DWORD flags, HANDLE e
 }
 HRESULT DD7Iface::GetAvailableVidMem(DDSCAPS2 *caps, DWORD *total, DWORD *freem)
 {
-    if (!caps || (!total && !freem)) return DDERR_INVALIDPARAMS;
-    Guard g;
-    size_t used = 0;
-    for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) used += s->st->size;
-    DWORD t = 256u << 20;
+    size_t csz = ver >= 4 ? sizeof(DDSCAPS2) : sizeof(DWORD);
+    if (!caps || (!total && !freem) || !tt_mem_readable(caps, csz)) return DDERR_INVALIDPARAMS;
+    if (total && !tt_mem_writable(total, sizeof(*total))) return DDERR_INVALIDPARAMS;
+    if (freem && !tt_mem_writable(freem, sizeof(*freem))) return DDERR_INVALIDPARAMS;
+    DWORD t = 256u << 20, fr = 0;
+    {
+        Guard g;
+        size_t used = 0;
+        for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) used += s->st->size;
+        fr = used >= t ? 0 : t - (DWORD)used;
+    }
     if (total) *total = t;
-    if (freem) *freem = used >= t ? 0 : t - (DWORD)used;
+    if (freem) *freem = fr;
     return DD_OK;
 }
 HRESULT DD7Iface::GetSurfaceFromDC(HDC dc, void **out)

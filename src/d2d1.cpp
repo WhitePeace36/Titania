@@ -45,6 +45,17 @@ void live_unreg(const void *iface)
     tt::ScopedLock l(g_live_lock);
     live_map().erase(iface);
 }
+thread_local Factory *t_flock_factory = nullptr;
+thread_local QiScope *t_qi_top = nullptr;
+void pin_release(tt::IUnknown *u)
+{
+    if (!u) return;
+    if (__builtin_expect(t_flock_factory != nullptr, 0)) {
+        t_flock_factory->dropped_faces.push_back(u);
+        return;
+    }
+    u->Release();
+}
 bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
 {
     tt::ScopedLock l(g_live_lock);
@@ -52,6 +63,7 @@ bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
     auto it = m.find(iface);
     if (it == m.end() || it->second.kind != kind) return false;
     if (!it->second.try_ref(it->second.ref_obj)) return false;
+    if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(const_cast<void *>(iface));
     *out = it->second;
     return true;
 }
@@ -464,9 +476,9 @@ HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp
     if (src && !tt_mem_readable(src, sizeof(*src))) return E_INVALIDARG;
     D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
     D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
-    FLock l(dev->factory);
     auto s = bitmap_of(bmp);
     if (!s) return E_INVALIDARG;
+    FLock l(dev->factory);
     if (s->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (s->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     D2D1_RECT_U r = src ? sr : D2D1_RECT_U{ 0, 0, s->w, s->h };
@@ -537,30 +549,27 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
 }
 
 /* ---- brushes ---- */
-thread_local void *t_qi_token = nullptr;
-thread_local void *t_qi_released = nullptr;
 bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, LiveEntry *out)
 {
     if (live_pin_raw(u, kind, out)) return true;
-    /* Standard COM delegating-wrapper fallback via public IID + thread-local provenance token. */
+    /* Never invoke untrusted guest QI/Release while holding any Factory FLock. */
+    if (t_flock_factory) return false;
+    /* Standard COM delegating-wrapper fallback via public IID + intrusive TLS provenance stack. */
     if (!u || !tt_probe_com_iface(u, 3, true)) return false;
-    void *prev_tok = t_qi_token, *prev_rel = t_qi_released;
-    t_qi_token = nullptr;
-    t_qi_released = nullptr;
+    QiScope scope{ t_qi_top, nullptr, nullptr, 0 };
+    t_qi_top = &scope;
     void *raw = nullptr;
     HRESULT qhr;
     { tt::AppCall ac; qhr = u->QueryInterface(public_iid, &raw); }
-    void *tok = t_qi_token, *rel = t_qi_released;
-    t_qi_token = prev_tok;
-    t_qi_released = prev_rel;
+    t_qi_top = scope.prev;
     if (FAILED(qhr) || !raw) return false;
-    if (raw == tok) {
+    if (raw == scope.token) {
         bool ok = live_pin_raw(raw, kind, out);
         static_cast<tt::IUnknown *>(raw)->Release();
         return ok;
     }
     /* Never Release() a rejected live host pointer (non-AddRef proxy) or a host pointer already released in QI. */
-    if (raw != rel && !live_contains(raw) && tt_probe_com_iface(raw, 3, true)) {
+    if (raw != scope.released && !live_contains(raw) && tt_probe_com_iface(raw, 3, true)) {
         tt::AppCall ac;
         static_cast<tt::IUnknown *>(raw)->Release();
     }

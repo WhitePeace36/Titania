@@ -718,7 +718,7 @@ GeometryImpl *geometry_impl(ID2D1Geometry *g)
 const Path &geometry_path(GeometryImpl *g) { return g->path; }
 uint64_t geometry_id(GeometryImpl *g) { return g->ready ? g->id : 0; }
 Factory *geometry_factory(GeometryImpl *g) { return g->factory; }
-void geometry_release(GeometryImpl *g) { g->self->Release(); }
+void geometry_release(GeometryImpl *g) { pin_release(g->self); }
 
 namespace {
 struct StrokeStyle final : Com<StrokeStyle, ID2D1StrokeStyle1> {

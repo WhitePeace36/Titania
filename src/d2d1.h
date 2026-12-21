@@ -377,20 +377,43 @@ void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r);
 bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol);
 
 /* Reference-counted COM base with lock-free CAS try_addref() for safe live-map pinning. */
-extern thread_local void *t_qi_token;
-extern thread_local void *t_qi_released;
+struct Factory;
+extern thread_local Factory *t_flock_factory;
+void pin_release(tt::IUnknown *u);
+
+struct QiScope {
+    QiScope *prev;
+    void *token = nullptr;
+    void *released = nullptr;
+    int net_refs = 0;
+};
+extern thread_local QiScope *t_qi_top;
+inline void qi_note_addref(void *iface)
+{
+    for (QiScope *s = t_qi_top; s; s = s->prev)
+        if (s->token == iface) s->net_refs++;
+}
+inline void qi_note_release(void *iface)
+{
+    for (QiScope *s = t_qi_top; s; s = s->prev)
+        if (s->token == iface && --s->net_refs <= 0) {
+            s->token = nullptr;
+            s->released = iface;
+        }
+}
 
 template <class Derived, class I> class Com : public I {
     LONG refs_ = 1;
 public:
     void unpublish() {}
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<I *>(this)));
+        return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+    }
     ULONG WINAPI Release() override
     {
-        if (t_qi_token == static_cast<void *>(static_cast<I *>(this))) {
-            t_qi_token = nullptr;
-            t_qi_released = static_cast<void *>(static_cast<I *>(this));
-        }
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<I *>(this)));
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             static_cast<Derived *>(this)->unpublish();
@@ -432,9 +455,8 @@ enum class ObjKind : uint8_t {
 };
 struct LiveEntry {
     void *obj;
-    void *ref_obj;
+    tt::IUnknown *ref_obj;
     bool (*try_ref)(void *);
-    void (*unref)(void *);
     ObjKind kind;
 };
 void live_reg(const void *iface, LiveEntry e);
@@ -447,45 +469,43 @@ template <class RefT>
 inline void live_reg_obj(const void *iface, void *obj, RefT *ref_obj, ObjKind kind)
 {
     live_reg(iface, {
-        obj, ref_obj,
+        obj, static_cast<tt::IUnknown *>(ref_obj),
         [](void *p) -> bool { return static_cast<RefT *>(p)->try_addref(); },
-        [](void *p) { static_cast<RefT *>(p)->Release(); },
         kind,
     });
 }
 template <class T> struct Pin {
     T *p = nullptr;
-    void *ref_obj = nullptr;
-    void (*unref)(void *) = nullptr;
+    tt::IUnknown *ref_obj = nullptr;
     Pin() = default;
-    Pin(T *ptr, void *ro, void (*ur)(void *)) : p(ptr), ref_obj(ro), unref(ur) {}
+    Pin(T *ptr, tt::IUnknown *ro) : p(ptr), ref_obj(ro) {}
     Pin(const Pin &) = delete;
     Pin &operator=(const Pin &) = delete;
-    Pin(Pin &&o) noexcept : p(o.p), ref_obj(o.ref_obj), unref(o.unref) { o.p = nullptr; o.ref_obj = nullptr; o.unref = nullptr; }
+    Pin(Pin &&o) noexcept : p(o.p), ref_obj(o.ref_obj) { o.p = nullptr; o.ref_obj = nullptr; }
     Pin &operator=(Pin &&o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; ref_obj = o.ref_obj; unref = o.unref; o.p = nullptr; o.ref_obj = nullptr; o.unref = nullptr; }
+        if (this != &o) { reset(); p = o.p; ref_obj = o.ref_obj; o.p = nullptr; o.ref_obj = nullptr; }
         return *this;
     }
     ~Pin() { reset(); }
-    void reset() { if (ref_obj && unref) unref(ref_obj); p = nullptr; ref_obj = nullptr; unref = nullptr; }
+    void reset() { if (ref_obj) pin_release(ref_obj); p = nullptr; ref_obj = nullptr; }
     T *get() const { return p; }
     T *operator->() const { return p; }
     T &operator*() const { return *p; }
     explicit operator bool() const { return p != nullptr; }
-    T *detach() { T *r = p; p = nullptr; ref_obj = nullptr; unref = nullptr; return r; }
+    T *detach() { T *r = p; p = nullptr; ref_obj = nullptr; return r; }
 };
 template <class T> inline Pin<T> live_pin(const void *iface, ObjKind kind)
 {
     LiveEntry e{};
     if (!iface || !live_pin_raw(iface, kind, &e)) return {};
-    return Pin<T>(static_cast<T *>(e.obj), e.ref_obj, e.unref);
+    return Pin<T>(static_cast<T *>(e.obj), e.ref_obj);
 }
 template <class T> inline Pin<T> live_pin_or_qi(tt::IUnknown *u, const GUID &public_iid, ObjKind kind)
 {
     LiveEntry e{};
     if (!u || !live_pin_or_qi_raw(u, public_iid, kind, &e)) return {};
-    return Pin<T>(static_cast<T *>(e.obj), e.ref_obj, e.unref);
+    return Pin<T>(static_cast<T *>(e.obj), e.ref_obj);
 }
 
 /* geometry objects: pinned via live_pin(..., ObjKind::Geometry) */

@@ -1188,22 +1188,22 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
         return S_OK;
     }
     HRESULT WINAPI GetPixelsPerDip(void *, FLOAT *ppd) override { if (!ppd) return E_INVALIDARG; *ppd = rt->unit == D2D1_UNIT_MODE_PIXELS ? 1.f : rt->dpix / 96; return S_OK; }
-    ID2D1Brush *brush_of(tt::IUnknown *effect)
+    Pin<BrushCore> brush_of(tt::IUnknown *effect, ID2D1Brush **out)
     {
-        ID2D1Brush *b = nullptr;
-        if (safe_com_vtable(effect) && SUCCEEDED(effect->QueryInterface(IID_ID2D1Brush, (void **)&b)) && b) { b->Release(); return b; }
-        return brush;
+        auto c = live_pin<BrushCore>(effect, ObjKind::Brush);
+        *out = c ? static_cast<ID2D1Brush *>(c->self) : brush;
+        return c;
     }
     HRESULT WINAPI DrawGlyphRun(void *, FLOAT x, FLOAT y, UINT32 measuring, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, tt::IUnknown *effect) override
-    { rt->draw_glyphs({ x, y }, run, desc, brush_of(effect), measuring); return S_OK; }
+    { ID2D1Brush *b; auto pin = brush_of(effect, &b); rt->draw_glyphs({ x, y }, run, desc, b, measuring); return S_OK; }
     HRESULT WINAPI DrawUnderline(void *, FLOAT x, FLOAT y, const DWRITE_UNDERLINE *u, tt::IUnknown *effect) override
     {
-        if (u) rt->fill_rect({ x, y + u->offset, x + u->width, y + u->offset + u->thickness }, brush_of(effect));
+        if (u) { ID2D1Brush *b; auto pin = brush_of(effect, &b); rt->fill_rect({ x, y + u->offset, x + u->width, y + u->offset + u->thickness }, b); }
         return S_OK;
     }
     HRESULT WINAPI DrawStrikethrough(void *, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH *s, tt::IUnknown *effect) override
     {
-        if (s) rt->fill_rect({ x, y + s->offset, x + s->width, y + s->offset + s->thickness }, brush_of(effect));
+        if (s) { ID2D1Brush *b; auto pin = brush_of(effect, &b); rt->fill_rect({ x, y + s->offset, x + s->width, y + s->offset + s->thickness }, b); }
         return S_OK;
     }
     HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
@@ -1366,9 +1366,9 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     if (src && !tt_mem_readable(src, sizeof(*src))) return E_INVALIDARG;
     D2D1_POINT_2U p = dst ? *dst : D2D1_POINT_2U{ 0, 0 };
     D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
-    FLock l(dev->factory);
     auto r = rt_of(rto);
     if (!r) return E_INVALIDARG;
+    FLock l(dev->factory);
     if (!r->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
     if (!r->target->tex) return D2DERR_WRONG_STATE;
     if (r->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
@@ -1395,6 +1395,7 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
 #define RECORD(call) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return r->list->call; }); return; } } while (0)
 template <class I> struct RTFront : I {
     RT *r = nullptr;
+    static Pin<BrushCore> pin_brush(ID2D1Brush *&b) { auto p = b ? brush_core(b) : Pin<BrushCore>{}; if (p) b = static_cast<ID2D1Brush *>(p->self); return p; }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = r->factory; r->factory->AddRef(); }
     HRESULT WINAPI CreateBitmap(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out) override
     {
@@ -1449,12 +1450,12 @@ template <class I> struct RTFront : I {
         float dx = 96, dy = 96;
         if (props && !dpi_pair(p.dpiX, p.dpiY, &dx, &dy, 96)) return E_INVALIDARG;
         if (g == IID_ID2D1Bitmap || g == IID_ID2D1Bitmap1) {
+            auto b = bitmap_of((ID2D1Bitmap *)data);
+            if (!b) return E_INVALIDARG;
             Bitmap *bm = nullptr;
             HRESULT hr;
             {
                 RTL;
-                auto b = bitmap_of((ID2D1Bitmap *)data);
-                if (!b) return E_INVALIDARG;
                 if (b->dev->factory != r->factory) return D2DERR_WRONG_FACTORY;
                 if (b->dev->dev != r->dev->dev) return D2DERR_UNSUPPORTED_OPERATION;
                 if (!props) { pf = b->pf; dx = b->dpix; dy = b->dpiy; }
@@ -1590,6 +1591,7 @@ template <class I> struct RTFront : I {
     HRESULT WINAPI CreateMesh(tt::IUnknown **out) override { return create_mesh(r->factory, out); }
     void WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         RECORD(line(p0, p1, b, w, s));
         Path p;
@@ -1601,6 +1603,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI DrawRectangle(const D2D1_RECT_F *rc, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (!rc) { r->set_error(E_INVALIDARG); return; }
         RECORD(rectangle(*rc, b, w, s));
@@ -1617,6 +1620,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI FillRectangle(const D2D1_RECT_F *rc, ID2D1Brush *b) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (!rc) { r->set_error(E_INVALIDARG); return; }
         r->fill_rect(*rc, b);
@@ -1634,6 +1638,7 @@ template <class I> struct RTFront : I {
 #define RECORD_SHAPE(...) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return record_shape(__VA_ARGS__); }); return; } } while (0)
     void WINAPI DrawRoundedRectangle(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (!rr) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(rr, nullptr, false, b, w, s);
@@ -1667,6 +1672,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI FillRoundedRectangle(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (!rr) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(rr, nullptr, true, b, 0, nullptr);
@@ -1678,6 +1684,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI DrawEllipse(const D2D1_ELLIPSE *e, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (!e) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(nullptr, e, false, b, w, s);
@@ -1704,6 +1711,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI FillEllipse(const D2D1_ELLIPSE *e, ID2D1Brush *b) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (!e) { r->set_error(E_INVALIDARG); return; }
         RECORD_SHAPE(nullptr, e, true, b, 0, nullptr);
@@ -1715,6 +1723,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         RECORD(geometry(g, b, w, s));
         GeometryImpl *gi = geometry_impl(g);
@@ -1729,22 +1738,25 @@ template <class I> struct RTFront : I {
     }
     void WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity) override
     {
+        auto bp_ = pin_brush(b);
+        auto op_ = pin_brush(opacity);
         RTL;
         RECORD(fill_geometry(g, b, opacity));
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) { r->set_error(E_INVALIDARG); return; }
-        auto bc = opacity ? brush_core(b) : Pin<BrushCore>{};
         ID2D1Factory *gf = nullptr;
         g->GetFactory(&gf);
         if (gf != r->factory) r->set_error(D2DERR_WRONG_FACTORY);
         else if (!r->can_draw()) {}
-        else if (bc && bc->kind != BR_BITMAP) r->set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
+        else if (opacity && bp_ && bp_->kind != BR_BITMAP) r->set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
         else if (!r->draw_cached(gi, b, false, 0, nullptr, opacity)) r->fill_path(geometry_path(gi), b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
         if (gf) gf->Release();
         geometry_release(gi);
     }
     void WINAPI FillMesh(tt::IUnknown *mesh, ID2D1Brush *b) override
     {
+        auto mp_ = live_pin<tt::IUnknown>(mesh, ObjKind::Mesh);
+        auto bp_ = pin_brush(b);
         RTL;
         RECORD(mesh(mesh, b));
         MeshTriangles t;
@@ -1763,6 +1775,7 @@ template <class I> struct RTFront : I {
     }
     void WINAPI FillOpacityMask(ID2D1Bitmap *mask, ID2D1Brush *b, UINT32 content, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
     {
+        auto bp_ = pin_brush(b);
         RTL;
         if (content > 2) { r->set_error(E_INVALIDARG); return; }
         RECORD(opacity_mask(mask, b, dst, src));
@@ -1776,11 +1789,11 @@ template <class I> struct RTFront : I {
         r->draw_bitmap(bmp, dst, opacity, interp == 1, src);
     }
     void WINAPI DrawText(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options, UINT32) override
-    { RTL; r->draw_text(s, n, fmt, rect, b, options); }
+    { auto bp_ = pin_brush(b); RTL; r->draw_text(s, n, fmt, rect, b, options); }
     void WINAPI DrawTextLayout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options) override
-    { RTL; r->draw_text_layout(origin, layout, b, options); }
+    { auto bp_ = pin_brush(b); RTL; r->draw_text_layout(origin, layout, b, options); }
     void WINAPI DrawGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32 measuring) override
-    { RTL; r->draw_glyphs(origin, run, nullptr, b, measuring); }
+    { auto bp_ = pin_brush(b); RTL; r->draw_glyphs(origin, run, nullptr, b, measuring); }
     void WINAPI TT_NOSP SetTransform(const D2D1_MATRIX_3X2_F *m) override { RTL; if (m) r->xf = *m; }
     void WINAPI TT_NOSP GetTransform(D2D1_MATRIX_3X2_F *m) override { RTL; if (m) *m = r->xf; }
     void WINAPI TT_NOSP SetAntialiasMode(UINT32 m) override { RTL; if (m <= 1) r->aa = m; }
@@ -1795,27 +1808,28 @@ template <class I> struct RTFront : I {
     void WINAPI TT_NOSP GetTags(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; if (t1) *t1 = r->tag1; if (t2) *t2 = r->tag2; }
     void WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override
     {
-        RTL;
-        if (!p) { r->set_error(E_INVALIDARG); return; }
+        if (!p || !tt_mem_readable(p, sizeof(*p))) { RTL; r->set_error(E_INVALIDARG); return; }
         D2D1_LAYER_PARAMETERS q = *p;
         q.layerOptions = 0;   /* D2D1_LAYER_OPTIONS (ClearType) is not D2D1_LAYER_OPTIONS1 */
+        auto op_ = pin_brush(q.opacityBrush);
+        RTL;
         r->push_layer(&q, layer);
     }
     void WINAPI PopLayer() override { RTL; r->pop_layer(); }
     HRESULT WINAPI Flush(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; return r->flush(t1, t2); }
     void WINAPI SaveDrawingState(ID2D1DrawingStateBlock *b) override
     {
-        RTL;
         auto s = state_block_of(b);
         if (!s) return;
+        RTL;
         s->d = { r->aa, r->text_aa, r->tag1, r->tag2, r->xf, r->blend, r->unit };
         s->SetTextRenderingParams(r->params);
     }
     void WINAPI RestoreDrawingState(ID2D1DrawingStateBlock *b) override
     {
-        RTL;
         auto s = state_block_of(b);
         if (!s) return;
+        RTL;
         r->aa = s->d.antialiasMode; r->text_aa = s->d.textAntialiasMode; r->tag1 = s->d.tag1; r->tag2 = s->d.tag2;
         r->xf = s->d.transform; r->blend = s->d.primitiveBlend <= 4 ? s->d.primitiveBlend : 0; r->unit = s->d.unitMode;
         SetTextRenderingParams(s->params);
@@ -2036,11 +2050,14 @@ template <class I> struct DCFront : RTFront<I> {
         }
         D2D1_RECT_F res{};
         HRESULT hr;
+        auto l = list_of(img);
+        auto e = l ? Pin<Effect>{} : effect_of(img);
+        auto b = (l || e) ? Pin<Bitmap>{} : bitmap_of(img, r->factory);
         {
             RTL;
-            if (auto l = list_of(img)) hr = image_bounds(l.get(), IDENTITY, &res);
-            else if (auto e = effect_of(img)) hr = effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e.get(), &res);
-            else if (auto b = bitmap_of(img, r->factory)) {
+            if (l) hr = image_bounds(l.get(), IDENTITY, &res);
+            else if (e) hr = effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e.get(), &res);
+            else if (b) {
                 res = r->unit == D2D1_UNIT_MODE_PIXELS ? D2D1_RECT_F{ 0, 0, (float)b->w, (float)b->h }
                                                        : D2D1_RECT_F{ 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
                 hr = S_OK;
@@ -2061,14 +2078,25 @@ template <class I> struct DCFront : RTFront<I> {
             *out = bounds_of(xf, l);
             return S_OK;
         }
-        RTL;
-        if (auto cl = list_of(img)) return image_bounds(cl.get(), r->xf, out);
-        D2D1_RECT_F l;
-        HRESULT hr = GetImageLocalBounds(img, &l);
-        if (FAILED(hr)) return hr;
-        *out = bounds_of(r->xf, l);
-        if (effect_of(img)) for (float *v : { &out->left, &out->top, &out->right, &out->bottom }) *v = std::clamp(*v, -2147483648.f, 2147483648.f);
-        return S_OK;
+        auto cl = list_of(img);
+        auto ef = cl ? Pin<Effect>{} : effect_of(img);
+        D2D1_RECT_F res{};
+        HRESULT hr;
+        if (cl) {
+            RTL;
+            hr = image_bounds(cl.get(), r->xf, &res);
+        } else {
+            D2D1_RECT_F l{};
+            hr = GetImageLocalBounds(img, &l);
+            if (SUCCEEDED(hr)) {
+                Mat xf;
+                { RTL; xf = r->xf; }
+                res = bounds_of(xf, l);
+                if (ef) for (float *v : { &res.left, &res.top, &res.right, &res.bottom }) *v = std::clamp(*v, -2147483648.f, 2147483648.f);
+            }
+        }
+        if (SUCCEEDED(hr)) *out = res;
+        return hr;
     }
     HRESULT WINAPI GetGlyphRunWorldBounds(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32, D2D1_RECT_F *out) override
     {
@@ -2097,19 +2125,20 @@ template <class I> struct DCFront : RTFront<I> {
     {
         Bitmap *old_target = nullptr;
         CommandList *old_list = nullptr;
+        auto l = img ? list_of(img) : Pin<CommandList>{};
+        auto b = (img && !l) ? bitmap_of(img) : Pin<Bitmap>{};
         {
             RTL;
             if (!img) {
                 old_target = r->swap_target(nullptr);
                 old_list = r->swap_list(nullptr);
-            } else if (auto l = list_of(img)) {
+            } else if (l) {
                 bool usable = l->owner == r && !l->closed;   /* only its context records into a list, until it is closed */
                 old_target = r->swap_target(nullptr);
                 old_list = r->swap_list(usable ? l.get() : nullptr);
                 r->pf = { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN };
                 if (!usable) r->set_error(D2DERR_INVALID_TARGET);
             } else {
-                auto b = bitmap_of(img);
                 if (!b) { r->set_error(E_INVALIDARG); return; }
                 if (b->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
                 if (!b->rtv) { r->set_error(D2DERR_INVALID_TARGET); return; }
@@ -2136,7 +2165,7 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI TT_NOSP SetUnitMode(UINT32 m) override { RTL; if (m <= 1) r->unit = m; }
     UINT32 WINAPI TT_NOSP GetUnitMode() override { return r->unit; }
     void WINAPI DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring) override
-    { RTL; r->draw_glyphs(origin, run, desc, b, measuring); }
+    { auto bp_ = this->pin_brush(b); RTL; r->draw_glyphs(origin, run, desc, b, measuring); }
     void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) override
     {
         D2D1_POINT_2F off_v = { 0, 0 };
@@ -2164,20 +2193,21 @@ template <class I> struct DCFront : RTFront<I> {
             if (FAILED(hr)) { RTL; r->set_error(hr); }
             return;
         }
+        auto b = bitmap_of(img, r->factory);
+        auto l = b ? Pin<CommandList>{} : list_of(img);
+        auto e = (b || l) ? Pin<Effect>{} : effect_of(img);
         RTL;
         if (interp > 5 || composite > D2D1_COMPOSITE_MODE_MASK_INVERT) { r->set_error(E_INVALIDARG); return; }
         RECORD(image(img, poff, prect, interp, composite));
-        auto b = bitmap_of(img, r->factory);
-        auto l = b ? Pin<CommandList>{} : list_of(img);
         if (!b && !l) {
-            if (auto e = effect_of(img)) draw_effect(e.get(), off_v, prect, interp, composite);
+            if (e) draw_effect(e.get(), off_v, prect, interp, composite);
             else r->set_error(not_image(img, r->factory));
             return;
         }
         D2D1_POINT_2F o = off_v;
         if (b) {
             float W = b->w * 96.f / b->dpix, H = b->h * 96.f / b->dpiy;
-            D2D1_RECT_F s = rect ? *rect : D2D1_RECT_F{ 0, 0, W, H };
+            D2D1_RECT_F s = prect ? *prect : D2D1_RECT_F{ 0, 0, W, H };
             if (s.left > s.right) std::swap(s.left, s.right);
             if (s.top > s.bottom) std::swap(s.top, s.bottom);
             D2D1_RECT_F cs = { fmaxf(s.left, 0.f), fmaxf(s.top, 0.f), fminf(s.right, W), fminf(s.bottom, H) };
@@ -2332,6 +2362,7 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b) override
     {
         auto z = live_pin<Realization>(gr, ObjKind::Realization);
+        auto bp_ = this->pin_brush(b);
         {
             RTL;
             if (!z) { r->set_error(E_INVALIDARG); }
@@ -2361,7 +2392,14 @@ template <class I> struct DCFront : RTFront<I> {
         if (persp) TT_FIXME("d2d1: DrawBitmap perspective transforms are not implemented\n");
         r->draw_bitmap(bmp, dst, opacity, interp != 0, src);
     }
-    void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override { RTL; r->push_layer(p, layer); }
+    void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override
+    {
+        if (!p || !tt_mem_readable(p, sizeof(*p))) { RTL; r->set_error(E_INVALIDARG); return; }
+        D2D1_LAYER_PARAMETERS q = *p;
+        auto op_ = this->pin_brush(q.opacityBrush);
+        RTL;
+        r->push_layer(&q, layer);
+    }
     HRESULT WINAPI InvalidateEffectInputRectangle(tt::IUnknown *o, UINT32 i, const D2D1_RECT_F *rect) override
     {
         if (!rect || !tt_mem_readable(rect, sizeof(*rect))) return E_INVALIDARG;
@@ -2371,9 +2409,10 @@ template <class I> struct DCFront : RTFront<I> {
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             return custom_effect_invalidate(EffectHost(r->dev, dx, dy, px), o, i, rv);
         }
+        auto e = effect_of(o);
+        if (!e) return E_INVALIDARG;
         RTL;
-        if (auto e = effect_of(o)) return effect_invalidate(ContextHost(r), e.get(), i, rv);
-        return E_INVALIDARG;
+        return effect_invalidate(ContextHost(r), e.get(), i, rv);
     }
     HRESULT WINAPI GetEffectInvalidRectangleCount(tt::IUnknown *o, UINT32 *n) override
     {
@@ -2386,9 +2425,10 @@ template <class I> struct DCFront : RTFront<I> {
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             hr = custom_effect_dirty(EffectHost(r->dev, dx, dy, px), o, &v);
         } else {
+            auto e = effect_of(o);
+            if (!e) return E_INVALIDARG;
             RTL;
-            if (auto e = effect_of(o)) hr = effect_dirty(ContextHost(r), e.get(), &v);
-            else return E_INVALIDARG;
+            hr = effect_dirty(ContextHost(r), e.get(), &v);
         }
         *n = (UINT32)v.size();
         return hr;
@@ -2404,9 +2444,10 @@ template <class I> struct DCFront : RTFront<I> {
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             hr = custom_effect_dirty(EffectHost(r->dev, dx, dy, px), o, &v);
         } else {
+            auto e = effect_of(o);
+            if (!e) return E_INVALIDARG;
             RTL;
-            if (auto e = effect_of(o)) hr = effect_dirty(ContextHost(r), e.get(), &v);
-            else return E_INVALIDARG;
+            hr = effect_dirty(ContextHost(r), e.get(), &v);
         }
         if (FAILED(hr)) return hr;
         if (n < v.size()) return D2DERR_INSUFFICIENT_BUFFER;
@@ -2436,12 +2477,13 @@ template <class I> struct DCFront : RTFront<I> {
             if (SUCCEEDED(hr) && n) memcpy(out, out_copy.data(), obytes);
             return hr;
         }
+        auto e = effect_of(o);
+        if (!e) return E_INVALIDARG;
         RTL;
-        if (auto e = effect_of(o)) return effect_required(ContextHost(r), e.get(), rv, (const EffectInput *)in, out, n);
-        return E_INVALIDARG;
+        return effect_required(ContextHost(r), e.get(), rv, (const EffectInput *)in, out, n);
     }
     void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
-    { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
+    { auto bp_ = this->pin_brush(b); RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 
     /* ---- ID2D1DeviceContext2..6 ---- */
     /* objects Titania does not make yet: gradient meshes, 3D lookup tables, SVG glyph styles */
@@ -2474,6 +2516,7 @@ template <class I> struct DCFront : RTFront<I> {
     /* the nib swept along the Beziers, filled like a geometry */
     void WINAPI DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *style) override
     {
+        auto bp_ = this->pin_brush(b);
         RTL;
         RECORD(ink(ink, b, style));
         if (!r->can_draw()) return;
@@ -2485,12 +2528,12 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawGradientMesh(tt::IUnknown *mesh) override
     {
+        tt::ComPtr<tt::IUnknown> pin;
         RTL;
         RECORD(gradient_mesh(mesh));
         if (!r->can_draw()) return;
         const D2D1_GRADIENT_MESH_PATCH *ps = nullptr;
         UINT32 n = 0;
-        tt::ComPtr<tt::IUnknown> pin;
         HRESULT hr = gradient_mesh_patches(mesh, r->dev, &ps, &n, &pin);
         if (FAILED(hr)) { r->set_error(hr); return; }
         Mat m = r->dev_xf();
@@ -2551,6 +2594,8 @@ template <class I> struct DCFront : RTFront<I> {
      * its source rectangle); a clamp in the bitmap shader would do it */
     void WINAPI DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options) override
     {
+        tt::ComPtr<tt::IUnknown> sb_pin;
+        auto bm = bitmap_of(bmp);
         RTL;
         if (interp > 1 /* D2D1_BITMAP_INTERPOLATION_MODE_LINEAR */ || options > 1 /* D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE */) {
             r->set_error(E_INVALIDARG);
@@ -2560,9 +2605,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (!r->can_draw()) return;
         if (r->aa != D2D1_ANTIALIAS_MODE_ALIASED) { r->set_error(D2DERR_WRONG_STATE); return; }   /* as documented, like FillMesh */
         const Sprite *s;
-        tt::ComPtr<tt::IUnknown> sb_pin;
         HRESULT hr = sprites_of(batch, r->dev, start, n, &s, &sb_pin);
-        auto bm = bitmap_of(bmp);
         if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
         if (FAILED(hr)) { r->set_error(hr); return; }
         float kx = 96.f / bm->dpix, ky = 96.f / bm->dpiy;   /* source pixels to the bitmap's DIPs */

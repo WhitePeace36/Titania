@@ -661,9 +661,9 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = this->qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgAttribute, &D::iid });
-        if (SUCCEEDED(hr) && out && *out) {
+        if (SUCCEEDED(hr) && out && *out && t_qi_top) {
             const GUID *piid = tt_refiid_ptr(iid);
-            if (piid && *piid == IID_ID2D1SvgAttribute) t_qi_token = *out;
+            if (piid && *piid == IID_ID2D1SvgAttribute) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
         }
         return hr;
     }
@@ -951,13 +951,14 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         }
         return false;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
+        return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    }
     ULONG WINAPI Release() override
     {
-        if (t_qi_token == static_cast<void *>(static_cast<ID2D1SvgElement *>(this))) {
-            t_qi_token = nullptr;
-            t_qi_released = static_cast<void *>(static_cast<ID2D1SvgElement *>(this));
-        }
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
         LONG r;
         {
             FLock l(life->f);
@@ -975,9 +976,9 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1SvgElement });
-        if (SUCCEEDED(hr) && out && *out) {
+        if (SUCCEEDED(hr) && out && *out && t_qi_top) {
             const GUID *piid = tt_refiid_ptr(iid);
-            if (piid && *piid == IID_ID2D1SvgElement) t_qi_token = *out;
+            if (piid && *piid == IID_ID2D1SvgElement) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
         }
         return hr;
     }
