@@ -2961,10 +2961,7 @@ public:
 /* Helper: extract a string property from any IUri */
 static bool com_vtbl_ok(const void *obj, size_t nslots)
 {
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *const *vtbl = *(void *const *const *)obj;
-    if (!vtbl || !tt_mem_readable(vtbl, nslots * sizeof(void *))) return false;
-    return vtbl[nslots - 1] && tt_mem_readable(vtbl[nslots - 1], 1);
+    return tt_probe_com_iface(obj, nslots, true);
 }
 
 bool iuri_get_str(IUri_ *uri, DWORD prop, std::u16string &out)
@@ -8506,11 +8503,15 @@ public:
         if (!ppmkComposite) return E_INVALIDARG_;
         if (!tt_mem_writable(ppmkComposite, sizeof(ttcom::IMoniker *))) return E_POINTER;
         *ppmkComposite = nullptr;
-        if (!pmkRight) return E_INVALIDARG_;
+        if (!pmkRight || !tt_probe_com_iface(pmkRight, 23, true)) return E_INVALIDARG_;
         DWORD sys = 0;
-        if (SUCCEEDED(pmkRight->IsSystemMoniker(&sys)) && sys == MKSYS_URLMONIKER_) {
+        HRESULT shr = E_FAIL;
+        { tt::AppCall app; shr = pmkRight->IsSystemMoniker(&sys); }
+        if (SUCCEEDED(shr) && sys == MKSYS_URLMONIKER_) {
             WCHAR *right_url = nullptr;
-            if (SUCCEEDED(pmkRight->GetDisplayName(nullptr, nullptr, &right_url)) && right_url) {
+            HRESULT dhr = E_FAIL;
+            { tt::AppCall app; dhr = pmkRight->GetDisplayName(nullptr, nullptr, &right_url); }
+            if (SUCCEEDED(dhr) && right_url) {
                 HRESULT hr = tt_CreateURLMonikerEx(this, right_url, ppmkComposite, URL_MK_UNIFORM_);
                 tt_CoTaskMemFree(right_url);
                 return hr;
@@ -8538,25 +8539,36 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
 
     HRESULT WINAPI IsEqual(ttcom::IMoniker *pmkOther) override
     {
-        if (!pmkOther) return E_INVALIDARG_;
+        if (!pmkOther || !tt_probe_com_iface(pmkOther, 23, true)) return E_INVALIDARG_;
         if (pmkOther == static_cast<ttcom::IMoniker *>(this)) return S_OK;
         DWORD sys = 0;
-        if (FAILED(pmkOther->IsSystemMoniker(&sys)) || sys != MKSYS_URLMONIKER_) return S_FALSE;
+        HRESULT shr = E_FAIL;
+        { tt::AppCall app; shr = pmkOther->IsSystemMoniker(&sys); }
+        if (FAILED(shr) || sys != MKSYS_URLMONIKER_) return S_FALSE;
         IUriContainer_ *uc = nullptr;
-        if (SUCCEEDED(pmkOther->QueryInterface(IID_IUriContainer_, (void **)&uc)) && uc) {
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = pmkOther->QueryInterface(IID_IUriContainer_, (void **)&uc); }
+        if (SUCCEEDED(qhr) && uc) {
+            if (!tt_probe_com_iface(uc, 4, true)) {
+                if (tt_probe_com_iface(uc, 3, true)) { tt::AppCall app; uc->Release(); }
+                return E_INVALIDARG_;
+            }
             IUri_ *other_uri = nullptr;
-            HRESULT hr = uc->GetIUri(&other_uri);
-            uc->Release();
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = uc->GetIUri(&other_uri); uc->Release(); }
             if (SUCCEEDED(hr) && other_uri) {
+                if (!tt_probe_com_iface(other_uri, 3, true)) return E_INVALIDARG_;
                 IUri_ *my_uri = get_uri_ref();
                 BOOL eq = FALSE;
                 if (my_uri) { my_uri->IsEqual(other_uri, &eq); my_uri->Release(); }
-                other_uri->Release();
+                { tt::AppCall app; other_uri->Release(); }
                 return eq ? S_OK : S_FALSE;
             }
         }
         WCHAR *other_name = nullptr;
-        if (SUCCEEDED(pmkOther->GetDisplayName(nullptr, nullptr, &other_name)) && other_name) {
+        HRESULT dhr = E_FAIL;
+        { tt::AppCall app; dhr = pmkOther->GetDisplayName(nullptr, nullptr, &other_name); }
+        if (SUCCEEDED(dhr) && other_name) {
             std::u16string mine = get_url_string();
             std::u16string other_s;
             bool eq = read_guest_wstr(other_name, other_s) && mine == other_s;
@@ -8612,9 +8624,9 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
         if (!ppmkRelPath) return E_INVALIDARG_;
         if (!tt_mem_writable(ppmkRelPath, sizeof(ttcom::IMoniker *))) return E_POINTER;
         *ppmkRelPath = nullptr;
-        if (!pmkOther) return E_INVALIDARG_;
+        if (!pmkOther || !tt_probe_com_iface(pmkOther, 3, true)) return E_INVALIDARG_;
+        { tt::AppCall app; pmkOther->AddRef(); }
         *ppmkRelPath = pmkOther;
-        pmkOther->AddRef();
         return MK_S_HIM_;
     }
 
@@ -10689,10 +10701,12 @@ static WINAPI HRESULT tt_CreateURLMonikerEx2(ttcom::IMoniker *pMkCtx, IUri_ *pUr
 
 static WINAPI HRESULT tt_IsAsyncMoniker(ttcom::IMoniker *pmk)
 {
-    if (!pmk) return E_INVALIDARG_;
+    if (!pmk || !tt_probe_com_iface(pmk, 3, true)) return E_INVALIDARG_;
     tt::IUnknown *unk = nullptr;
-    if (SUCCEEDED(pmk->QueryInterface(IID_IAsyncMoniker_, (void **)&unk)) && unk) {
-        unk->Release();
+    HRESULT hr = E_NOINTERFACE;
+    { tt::AppCall app; hr = pmk->QueryInterface(IID_IAsyncMoniker_, (void **)&unk); }
+    if (SUCCEEDED(hr) && unk) {
+        if (tt_probe_com_iface(unk, 3, true)) { tt::AppCall app; unk->Release(); }
         return S_OK;
     }
     return S_FALSE;
@@ -11199,11 +11213,17 @@ static WINAPI HRESULT tt_HlinkSimpleNavigateToMoniker(ttcom::IMoniker *pmkTarget
     if (dwReserved != 0) return E_INVALIDARG_;
     if (!pmkTarget && !szLocation) return E_INVALIDARG_;
     if (pUnk) {
-        if (!com_vtbl_ok(pUnk, 1)) return E_INVALIDARG_;
+        if (!tt_probe_com_iface(pUnk, 3, true)) return E_INVALIDARG_;
         IHlinkFrame_ *frame = nullptr;
-        if (SUCCEEDED(pUnk->QueryInterface(IID_IHlinkFrame_, (void **)&frame)) && frame) {
-            HRESULT hr = frame->Navigate(grfHLNF, pbc, pbsc, nullptr);
-            frame->Release();
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = pUnk->QueryInterface(IID_IHlinkFrame_, (void **)&frame); }
+        if (SUCCEEDED(qhr) && frame) {
+            if (!tt_probe_com_iface(frame, 6, true)) {
+                if (tt_probe_com_iface(frame, 3, true)) { tt::AppCall app; frame->Release(); }
+                return E_INVALIDARG_;
+            }
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = frame->Navigate(grfHLNF, pbc, pbsc, nullptr); frame->Release(); }
             return hr;
         }
     }
@@ -11445,7 +11465,8 @@ static WINAPI HRESULT tt_GetIUriPriv(IUri_ *pIUri, void **ppIUriPriv)
 {
     if (!ppIUriPriv || !tt_mem_writable(ppIUriPriv, sizeof(void *))) return E_POINTER;
     *ppIUriPriv = nullptr;
-    if (!pIUri) return E_INVALIDARG_;
+    if (!pIUri || !tt_probe_com_iface(pIUri, 3, true)) return E_INVALIDARG_;
+    tt::AppCall app;
     return pIUri->QueryInterface(IID_IUriPriv_, ppIUriPriv);
 }
 
@@ -11458,14 +11479,14 @@ class ProxyUrlBsc final : public tt::Com<ProxyUrlBsc, IBindStatusCallback_> {
     bool download_file_;
 public:
     ProxyUrlBsc(IBindStatusCallback_ *inner, DWORD bindf, bool blocking, bool download_file = false)
-        : inner_(inner), bindf_(bindf), blocking_(blocking), download_file_(download_file)
+        : inner_(inner && tt_probe_com_iface(inner, 11, true) ? inner : nullptr), bindf_(bindf), blocking_(blocking), download_file_(download_file)
     {
-        if (inner_) inner_->AddRef();
+        if (inner_) { tt::AppCall app; inner_->AddRef(); }
     }
     ~ProxyUrlBsc()
     {
-        if (binding_) binding_->Release();
-        if (inner_) inner_->Release();
+        if (binding_) { tt::AppCall app; binding_->Release(); }
+        if (inner_) { tt::AppCall app; inner_->Release(); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -11479,50 +11500,65 @@ public:
         }
         if (*piid == IID_IBindStatusCallbackEx_) {
             if (download_file_) return E_NOINTERFACE;
-            return inner_ ? inner_->QueryInterface(iid, out) : E_NOINTERFACE;
+            if (!inner_) return E_NOINTERFACE;
+            tt::AppCall app;
+            return inner_->QueryInterface(iid, out);
         }
         if (*piid == IID_IServiceProvider_um ||
             *piid == IID_IInternetProtocol_um || *piid == IID_IHttpNegotiate_um ||
             *piid == IID_IHttpNegotiate2_um || *piid == IID_IAuthenticate_um) {
-            return inner_ ? inner_->QueryInterface(iid, out) : E_NOINTERFACE;
+            if (!inner_) return E_NOINTERFACE;
+            tt::AppCall app;
+            return inner_->QueryInterface(iid, out);
         }
         return tt_p2_web_bsc_qi(this, bindf_, nullptr, iid, out);
     }
     HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override
     {
-        if (binding_) { binding_->Release(); binding_ = nullptr; }
-        if (pib) { pib->AddRef(); binding_ = pib; }
+        if (pib && !tt_probe_com_iface(pib, 4, true)) return E_INVALIDARG_;
+        if (binding_) { { tt::AppCall app; binding_->Release(); } binding_ = nullptr; }
+        if (pib) { { tt::AppCall app; pib->AddRef(); } binding_ = pib; }
         if (!inner_) return S_OK;
-        HRESULT hr = inner_->OnStartBinding(dwReserved, pib);
+        HRESULT hr = S_OK;
+        { tt::AppCall app; hr = inner_->OnStartBinding(dwReserved, pib); }
         if (download_file_ && hr == E_NOTIMPL) return S_OK;
         return hr;
     }
     HRESULT WINAPI GetPriority(LONG *pnPriority) override
     {
-        return inner_ ? inner_->GetPriority(pnPriority) : S_OK;
+        if (!inner_) return S_OK;
+        tt::AppCall app;
+        return inner_->GetPriority(pnPriority);
     }
     HRESULT WINAPI OnLowResource(DWORD reserved) override
     {
-        return inner_ ? inner_->OnLowResource(reserved) : S_OK;
+        if (!inner_) return S_OK;
+        tt::AppCall app;
+        return inner_->OnLowResource(reserved);
     }
     HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
         if (!inner_) return S_OK;
-        HRESULT hr = inner_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText);
-        if (download_file_ && hr == (HRESULT)0x80004004 /* E_ABORT */ && binding_)
+        HRESULT hr = S_OK;
+        { tt::AppCall app; hr = inner_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText); }
+        if (download_file_ && hr == (HRESULT)0x80004004 /* E_ABORT */ && binding_) {
+            tt::AppCall app;
             binding_->Abort();
+        }
         return hr;
     }
     HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override
     {
-        HRESULT hr = inner_ ? inner_->OnStopBinding(hresult, szError) : S_OK;
-        if (binding_) { binding_->Release(); binding_ = nullptr; }
+        HRESULT hr = S_OK;
+        if (inner_) { tt::AppCall app; hr = inner_->OnStopBinding(hresult, szError); }
+        if (binding_) { { tt::AppCall app; binding_->Release(); } binding_ = nullptr; }
         return hr;
     }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
     {
         if (inner_) {
-            HRESULT hr = inner_->GetBindInfo(grfBINDF, pbindinfo);
+            HRESULT hr = S_OK;
+            { tt::AppCall app; hr = inner_->GetBindInfo(grfBINDF, pbindinfo); }
             if (grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
                 DWORD f = 0;
                 memcpy(&f, grfBINDF, sizeof f);
@@ -11551,11 +11587,15 @@ public:
     HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
     {
         if (blocking_ || download_file_) return S_OK;
-        return inner_ ? inner_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
+        if (!inner_) return S_OK;
+        tt::AppCall app;
+        return inner_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed);
     }
     HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
     {
-        return inner_ ? inner_->OnObjectAvailable(riid, punk) : S_OK;
+        if (!inner_) return S_OK;
+        tt::AppCall app;
+        return inner_->OnObjectAvailable(riid, punk);
     }
 };
 
@@ -12147,8 +12187,8 @@ static WINAPI HRESULT tt_CoInternetCanonicalizeIUri(IUri_ *uri, DWORD flags, IUr
     (void)flags;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!uri) return E_INVALIDARG_;
-    uri->AddRef();
+    if (!uri || !tt_probe_com_iface(uri, 3, true)) return E_INVALIDARG_;
+    { tt::AppCall app; uri->AddRef(); }
     *out = uri;
     return S_OK;
 }
@@ -12237,13 +12277,13 @@ static WINAPI DWORD tt_IECompatLogCSSFix(const WCHAR *url, DWORD code, DWORD fla
 static WINAPI BOOL tt_IsIntranetAvailable(void) { return TRUE; }
 static WINAPI HRESULT tt_RegisterWebPlatformPermanentSecurityManager(IInternetSecurityManager_ *mgr)
 {
-    if (!mgr) return E_INVALIDARG_;
-    mgr->AddRef();
+    if (!mgr || !tt_probe_com_iface(mgr, 3, true)) return E_INVALIDARG_;
+    { tt::AppCall app; mgr->AddRef(); }
     pthread_mutex_lock(&g_um_perm_sm_mu);
     IInternetSecurityManager_ *old = g_um_perm_sm;
     g_um_perm_sm = mgr;
     pthread_mutex_unlock(&g_um_perm_sm_mu);
-    if (old) old->Release();
+    if (old) { tt::AppCall app; old->Release(); }
     return S_OK;
 }
 static WINAPI HRESULT tt_UnregisterWebPlatformPermanentSecurityManager(void)
@@ -12252,7 +12292,7 @@ static WINAPI HRESULT tt_UnregisterWebPlatformPermanentSecurityManager(void)
     IInternetSecurityManager_ *old = g_um_perm_sm;
     g_um_perm_sm = nullptr;
     pthread_mutex_unlock(&g_um_perm_sm_mu);
-    if (old) old->Release();
+    if (old) { tt::AppCall app; old->Release(); }
     return S_OK;
 }
 static WINAPI HRESULT tt_RestrictHTTP2(BOOL restrict_h2)

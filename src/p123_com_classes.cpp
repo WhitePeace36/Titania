@@ -226,29 +226,33 @@ struct ISequentialStream_ : IUnknown {
 static HRESULT read_stream_capped(IUnknown *pStm, std::string *out, size_t max_bytes)
 {
     out->clear();
-    if (!tt_probe_com_iface(pStm, 3)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
     ISequentialStream_ *ss = nullptr;
-    HRESULT hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
-    if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
+    HRESULT hr = E_NOINTERFACE;
+    {
+        tt::AppCall app;
+        hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
+        if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
+    }
     if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(ss, 5)) { if (tt_probe_com_iface(ss, 3)) ss->Release(); return E_INVALIDARG; }
+    if (!tt_probe_com_iface(ss, 5, true)) { if (tt_probe_com_iface(ss, 3, true)) { tt::AppCall app; ss->Release(); } return E_INVALIDARG; }
 
     uint8_t chunk[16384];
     for (;;) {
         ULONG got = 0;
-        hr = ss->Read(chunk, (ULONG)sizeof(chunk), &got);
-        if (hr < 0) { ss->Release(); out->clear(); return hr; }
+        { tt::AppCall app; hr = ss->Read(chunk, (ULONG)sizeof(chunk), &got); }
+        if (hr < 0) { { tt::AppCall app; ss->Release(); } out->clear(); return hr; }
         if (got > (ULONG)sizeof(chunk)) got = (ULONG)sizeof(chunk);
         if (got == 0) break;
         if (got > max_bytes || out->size() > max_bytes - got) {
-            ss->Release();
+            { tt::AppCall app; ss->Release(); }
             out->clear();
             return E_OUTOFMEMORY;
         }
         out->append((const char *)chunk, got);
         if (hr == S_FALSE) break;
     }
-    ss->Release();
+    { tt::AppCall app; ss->Release(); }
     return S_OK;
 }
 
@@ -287,7 +291,7 @@ struct GuestRef {
         if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr_;
             delete this;
-            if (p) p->Release();
+            if (p) { tt::AppCall app; p->Release(); }
         }
     }
 };
@@ -427,8 +431,8 @@ static HRESULT safe_variant_copy_ind(VARIANT *dst, const VARIANT &src)
         return S_OK;
     }
     if (val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) {
-        if (val.punkVal && !tt_probe_com_iface(val.punkVal, 3)) return E_INVALIDARG;
-        if (val.punkVal) val.punkVal->AddRef();
+        if (val.punkVal && !tt_probe_com_iface(val.punkVal, 3, true)) return E_INVALIDARG;
+        if (val.punkVal) { tt::AppCall app; val.punkVal->AddRef(); }
         dst->vt = val.vt;
         dst->punkVal = val.punkVal;
         return S_OK;
@@ -438,7 +442,7 @@ static HRESULT safe_variant_copy_ind(VARIANT *dst, const VARIANT &src)
         return tt_VariantCopy(dst, &val);
     }
     if (val.vt == VT_RECORD) {
-        if (val.rec.pRecInfo && !tt_probe_com_iface(val.rec.pRecInfo, 3)) return E_INVALIDARG;
+        if (val.rec.pRecInfo && !tt_probe_com_iface(val.rec.pRecInfo, 3, true)) return E_INVALIDARG;
         return tt_VariantCopy(dst, &val);
     }
     return tt_VariantCopy(dst, &val);
@@ -453,7 +457,7 @@ static HRESULT variant_to_bstr(const VARIANT &v, std::u16string *out)
         if (!safe_read_wstr(val.bstrVal, out)) return E_INVALIDARG;
         return S_OK;
     }
-    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3))
+    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3, true))
         return E_INVALIDARG;
     if ((val.vt & VT_ARRAY) && val.parray && !probe_safearray(val.parray, false))
         return E_INVALIDARG;
@@ -476,7 +480,7 @@ static HRESULT variant_to_long(const VARIANT &v, LONG *out)
     if (val.vt == VT_INT) { *out = val.intVal; return S_OK; }
     if (val.vt == VT_UI4) { *out = (LONG)val.ulVal; return S_OK; }
     if (val.vt == VT_BOOL) { *out = val.boolVal ? -1 : 0; return S_OK; }
-    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3))
+    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3, true))
         return E_INVALIDARG;
     VARIANT tmp;
     tt_VariantInit(&tmp);
@@ -492,7 +496,7 @@ static HRESULT variant_to_bool(const VARIANT &v, bool *out)
     HRESULT hr = unwrap_variant_value(v, &val);
     if (hr < 0) return hr;
     if (val.vt == VT_BOOL) { *out = val.boolVal != 0; return S_OK; }
-    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3))
+    if ((val.vt == VT_UNKNOWN || val.vt == VT_DISPATCH) && val.punkVal && !tt_probe_com_iface(val.punkVal, 3, true))
         return E_INVALIDARG;
     VARIANT tmp;
     tt_VariantInit(&tmp);
@@ -2624,20 +2628,24 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI put_text(BSTR p) override { return o_->put_text(p); }
         HRESULT WINAPI addChild(IXMLElement2_ *c, LONG idx, LONG res) override
         {
-            if (!tt_probe_com_iface(c, 3)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
             IXMLElement_ *c1 = nullptr;
-            if (c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)) < 0 || !c1) return E_INVALIDARG;
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)); }
+            if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
             HRESULT hr = o_->addChild(c1, idx, res);
-            c1->Release();
+            { tt::AppCall app; c1->Release(); }
             return hr;
         }
         HRESULT WINAPI removeChild(IXMLElement2_ *c) override
         {
-            if (!tt_probe_com_iface(c, 3)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
             IXMLElement_ *c1 = nullptr;
-            if (c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)) < 0 || !c1) return E_INVALIDARG;
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = c->QueryInterface(IID_IXMLElement_, reinterpret_cast<void **>(&c1)); }
+            if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
             HRESULT hr = o_->removeChild(c1);
-            c1->Release();
+            { tt::AppCall app; c1->Release(); }
             return hr;
         }
         HRESULT WINAPI get_attributes(IXMLElementCollection_ **pp) override;
@@ -2880,9 +2888,11 @@ public:
     }
     HRESULT WINAPI addChild(IXMLElement_ *pChildElem, LONG lIndex, LONG) override
     {
-        if (!tt_probe_com_iface(pChildElem, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pChildElem, 3, true)) return E_INVALIDARG;
         void *priv = nullptr;
-        if (pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv) < 0 || !priv) return E_INVALIDARG;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv); }
+        if (qhr < 0 || !priv) return E_INVALIDARG;
         XmlElemObj *c = static_cast<XmlElemObj *>(priv);
         std::shared_ptr<XmlNode> cn = c->node();
         c->Release();
@@ -2900,9 +2910,11 @@ public:
     }
     HRESULT WINAPI removeChild(IXMLElement_ *pChildElem) override
     {
-        if (!tt_probe_com_iface(pChildElem, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pChildElem, 3, true)) return E_INVALIDARG;
         void *priv = nullptr;
-        if (pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv) < 0 || !priv) return E_INVALIDARG;
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall app; qhr = pChildElem->QueryInterface(IID_XmlElemObj_Private_, &priv); }
+        if (qhr < 0 || !priv) return E_INVALIDARG;
         XmlElemObj *c = static_cast<XmlElemObj *>(priv);
         std::shared_ptr<XmlNode> cn = c->node();
         c->Release();
@@ -3422,7 +3434,7 @@ public:
 
     HRESULT load_from_stream(IUnknown *pStm)
     {
-        if (!tt_probe_com_iface(pStm, 3)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
         std::string xml;
         HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
         if (hr < 0) return hr;
@@ -3431,19 +3443,23 @@ public:
 
     HRESULT save_to_stream(IUnknown *pStm)
     {
-        if (!pStm || !tt_probe_com_iface(pStm, 3)) return E_INVALIDARG;
+        if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
         ISequentialStream_ *ss = nullptr;
-        HRESULT hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
-        if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
+        HRESULT hr = E_NOINTERFACE;
+        {
+            tt::AppCall app;
+            hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
+            if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
+        }
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(ss, 5)) { if (tt_probe_com_iface(ss, 3)) ss->Release(); return E_INVALIDARG; }
+        if (!tt_probe_com_iface(ss, 5, true)) { if (tt_probe_com_iface(ss, 3, true)) { tt::AppCall app; ss->Release(); } return E_INVALIDARG; }
         std::shared_ptr<XmlNode> r;
         { tt::ScopedLock lk(mu_); r = root_; }
         std::string out = "<?xml version=\"1.0\"?>\r\n";
         if (r) serialize_xml_node(r, &out);
         ULONG written = 0;
-        hr = ss->Write(out.data(), (ULONG)out.size(), &written);
-        ss->Release();
+        { tt::AppCall app; hr = ss->Write(out.data(), (ULONG)out.size(), &written); }
+        { tt::AppCall app; ss->Release(); }
         return hr;
     }
 
@@ -4009,9 +4025,11 @@ static bool msi_extract_record_handle(const VARIANT &v, DWORD *out_h)
     if (u.vt != VT_DISPATCH && u.vt != VT_UNKNOWN) return false;
     IUnknown *unk = (u.vt == VT_DISPATCH) ? static_cast<IUnknown *>(u.pdispVal) : u.punkVal;
     if (!unk) return true;
-    if (!tt_probe_com_iface(unk, 3)) return false;
+    if (!tt_probe_com_iface(unk, 3, true)) return false;
     void *priv = nullptr;
-    if (unk->QueryInterface(IID_MsiRecordObj_Private_, &priv) < 0 || !priv) return false;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = unk->QueryInterface(IID_MsiRecordObj_Private_, &priv); }
+    if (qhr < 0 || !priv) return false;
     auto *rec = static_cast<MsiRecordObj *>(priv);
     *out_h = rec->handle();
     rec->Release();
@@ -6325,9 +6343,11 @@ public:
     }
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
-        if (!tt_probe_com_iface(pmkOther, 4)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
         GUID g = {};
-        if (pmkOther->GetClassID(&g) < 0) return S_FALSE;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = pmkOther->GetClassID(&g); }
+        if (hr < 0) return S_FALSE;
         return (g == CLSID_PackagerMoniker_) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *pdwHash) override
@@ -6413,26 +6433,29 @@ class StdOleLinkObj final : public IOleObject_ {
         HRESULT WINAPI GetUpdateOptions(DWORD *pdwUpdateOpt) override
         {
             if (!pdwUpdateOpt || !tt_mem_writable(pdwUpdateOpt, sizeof(DWORD))) return E_POINTER;
-            tt::ScopedLock lk(owner_->mu_);
-            *pdwUpdateOpt = owner_->update_opt_;
+            DWORD opt = 0;
+            { tt::ScopedLock lk(owner_->mu_); opt = owner_->update_opt_; }
+            *pdwUpdateOpt = opt;
             return S_OK;
         }
         HRESULT WINAPI SetSourceMoniker(IUnknown *pmk, const GUID &rclsid) override
         {
-            if (pmk && !tt_probe_com_iface(pmk, 3)) return E_INVALIDARG;
+            if (pmk && !tt_probe_com_iface(pmk, 3, true)) return E_INVALIDARG;
             if (!tt_mem_readable(&rclsid, sizeof(GUID))) return E_INVALIDARG;
+            GUID clsid = {};
+            memcpy(&clsid, &rclsid, sizeof(GUID));
             GuestRef<IUnknown> *nb = nullptr;
             if (pmk) {
-                pmk->AddRef();
+                { tt::AppCall app; pmk->AddRef(); }
                 nb = new (std::nothrow) GuestRef<IUnknown>(pmk);
-                if (!nb) { pmk->Release(); return E_OUTOFMEMORY; }
+                if (!nb) { { tt::AppCall app; pmk->Release(); } return E_OUTOFMEMORY; }
             }
             GuestRef<IUnknown> *old = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
                 old = owner_->src_moniker_;
                 owner_->src_moniker_ = nb;
-                owner_->src_clsid_ = rclsid;
+                owner_->src_clsid_ = clsid;
             }
             if (old) old->drop();
             return S_OK;
@@ -6448,7 +6471,7 @@ class StdOleLinkObj final : public IOleObject_ {
                 if (b) b->grab();
             }
             if (!b) return MK_E_UNAVAILABLE_;
-            b->ptr_->AddRef();
+            { tt::AppCall app; b->ptr_->AddRef(); }
             *ppmk = b->ptr_;
             b->drop();
             return S_OK;
@@ -6546,12 +6569,12 @@ public:
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
-        if (s && !tt_probe_com_iface(s, 3)) return E_INVALIDARG;
+        if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
-            s->AddRef();
+            { tt::AppCall app; s->AddRef(); }
             nb = new (std::nothrow) GuestRef<IUnknown>(s);
-            if (!nb) { s->Release(); return E_OUTOFMEMORY; }
+            if (!nb) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }
         }
         GuestRef<IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = site_; site_ = nb; }
@@ -6565,7 +6588,7 @@ public:
         GuestRef<IUnknown> *b = nullptr;
         { tt::ScopedLock lk(mu_); b = site_; if (b) b->grab(); }
         if (b) {
-            b->ptr_->AddRef();
+            { tt::AppCall app; b->ptr_->AddRef(); }
             *pp = b->ptr_;
             b->drop();
         }
@@ -6753,19 +6776,30 @@ public:
         DWORD_PTR best_res = 0;
         for (DWORD_PTR cand : cands) {
             DWORD rating = 0;
-            if (drv->ptr_->RateResource(typeid_, cand, FALSE, &rating) >= 0 && rating > best_rating) {
+            HRESULT rhr = E_FAIL;
+            { tt::AppCall app; rhr = drv->ptr_->RateResource(typeid_, cand, FALSE, &rating); }
+            if (rhr >= 0 && rating > best_rating) {
                 best_rating = rating;
                 best_res = cand;
                 if (best_rating >= 100) break;
             }
         }
         if (best_rating > 0) {
-            tt::ScopedLock lk(mu_);
-            if (closed_) { drv->drop(); return (HRESULT)0x8000FFFFu; }
-            auto it = std::find(res_pool_.begin(), res_pool_.end(), best_res);
-            if (it != res_pool_.end()) {
-                res_pool_.erase(it);
-                active_.push_back(best_res);
+            bool was_closed = false, hit = false;
+            {
+                tt::ScopedLock lk(mu_);
+                if (closed_) was_closed = true;
+                else {
+                    auto it = std::find(res_pool_.begin(), res_pool_.end(), best_res);
+                    if (it != res_pool_.end()) {
+                        res_pool_.erase(it);
+                        active_.push_back(best_res);
+                        hit = true;
+                    }
+                }
+            }
+            if (was_closed) { drv->drop(); return (HRESULT)0x8000FFFFu; }
+            if (hit) {
                 *resid = best_res;
                 drv->drop();
                 return S_OK;
@@ -6773,19 +6807,25 @@ public:
         }
         LONG destroy_sec = 0;
         DWORD_PTR created = 0;
-        drv->ptr_->AddRef();
-        HRESULT hr = drv->ptr_->CreateResource(typeid_, &created, &destroy_sec);
-        drv->ptr_->Release();
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            drv->ptr_->AddRef();
+            hr = drv->ptr_->CreateResource(typeid_, &created, &destroy_sec);
+            drv->ptr_->Release();
+        }
         if (hr >= 0) {
             bool destroy_now = false;
             {
                 tt::ScopedLock lk(mu_);
                 if (closed_) destroy_now = true;
-                else { active_.push_back(created); *resid = created; }
+                else active_.push_back(created);
             }
             if (destroy_now) {
-                drv->ptr_->DestroyResource(created);
+                { tt::AppCall app; drv->ptr_->DestroyResource(created); }
                 hr = (HRESULT)0x8000FFFFu;
+            } else {
+                *resid = created;
             }
         }
         drv->drop();
@@ -6804,7 +6844,8 @@ public:
             if (drv) drv->grab();
         }
         if (!drv) return S_OK;
-        HRESULT hr = drv->ptr_->ResetResource(resid);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = drv->ptr_->ResetResource(resid); }
         if (hr >= 0) {
             bool destroy_now = false;
             {
@@ -6812,9 +6853,9 @@ public:
                 if (closed_) destroy_now = true;
                 else res_pool_.push_back(resid);
             }
-            if (destroy_now) drv->ptr_->DestroyResource(resid);
+            if (destroy_now) { tt::AppCall app; drv->ptr_->DestroyResource(resid); }
         } else {
-            drv->ptr_->DestroyResource(resid);
+            { tt::AppCall app; drv->ptr_->DestroyResource(resid); }
         }
         drv->drop();
         return S_OK;
@@ -6842,7 +6883,7 @@ public:
             if (it != tracked_.end()) tracked_.erase(it);
             if (value && driver_) { drv = driver_; drv->grab(); }
         }
-        if (drv) { drv->ptr_->DestroyResource(resid); drv->drop(); }
+        if (drv) { { tt::AppCall app; drv->ptr_->DestroyResource(resid); } drv->drop(); }
         return S_OK;
     }
     HRESULT WINAPI UntrackResourceS(WCHAR *resid, BOOL value) override
@@ -6856,7 +6897,7 @@ public:
             if (it != tracked_s_.end()) tracked_s_.erase(it);
             if (value && driver_) { drv = driver_; drv->grab(); }
         }
-        if (drv) { drv->ptr_->DestroyResourceS(resid); drv->drop(); }
+        if (drv) { { tt::AppCall app; drv->ptr_->DestroyResourceS(resid); } drv->drop(); }
         return S_OK;
     }
     HRESULT WINAPI Close() override
@@ -6874,7 +6915,7 @@ public:
             driver_ = nullptr;
         }
         if (drv) {
-            for (DWORD_PTR r : pool) drv->ptr_->DestroyResource(r);
+            for (DWORD_PTR r : pool) { tt::AppCall app; drv->ptr_->DestroyResource(r); }
             drv->drop();
         }
         return S_OK;
@@ -6888,7 +6929,8 @@ public:
             if (drv) drv->grab();
         }
         if (!drv) return S_OK;
-        HRESULT hr = drv->ptr_->DestroyResource(resid);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = drv->ptr_->DestroyResource(resid); }
         drv->drop();
         return hr;
     }
@@ -6935,7 +6977,7 @@ public:
     {
         if (!dispenser || !tt_mem_writable(dispenser, sizeof(void *))) return E_POINTER;
         *dispenser = nullptr;
-        if (!tt_probe_com_iface(driver, 9)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(driver, 9, true)) return E_INVALIDARG;
         if (name) { std::u16string tmp; if (!safe_read_wstr(name, &tmp)) return E_INVALIDARG; }
         {
             tt::ScopedLock lk(g_dm_singleton_mu);
@@ -6944,9 +6986,9 @@ public:
                 if (auto inc = (inc_t)tt_builtin_lookup("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie_);
             }
         }
-        driver->AddRef();
+        { tt::AppCall app; driver->AddRef(); }
         auto *drv_box = new (std::nothrow) GuestRef<IDispenserDriver_>(driver);
-        if (!drv_box) { driver->Release(); return E_OUTOFMEMORY; }
+        if (!drv_box) { { tt::AppCall app; driver->Release(); } return E_OUTOFMEMORY; }
         auto *h = new (std::nothrow) HolderObj(drv_box);
         if (!h) { drv_box->drop(); return E_OUTOFMEMORY; }
         *dispenser = h;
@@ -7068,21 +7110,26 @@ public:
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
     HRESULT WINAPI Load(IUnknown *pStm) override
     {
-        if (!tt_probe_com_iface(pStm, 5)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG;
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         ULONG got = 0;
-        if (ss->Read(&g, sizeof(g), &got) < 0 || got != sizeof(g)) return E_FAIL;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = ss->Read(&g, sizeof(g), &got); }
+        if (hr < 0 || got != sizeof(g)) return E_FAIL;
         DWORD plen = 0;
-        if (ss->Read(&plen, sizeof(plen), &got) < 0 || got != sizeof(plen)) return E_FAIL;
+        { tt::AppCall app; hr = ss->Read(&plen, sizeof(plen), &got); }
+        if (hr < 0 || got != sizeof(plen)) return E_FAIL;
         if (plen > 8192 || (plen & 1u)) return E_FAIL;
         std::u16string p;
         if (plen) {
             p.resize(plen / 2);
-            if (ss->Read(&p[0], plen, &got) < 0 || got != plen) return E_FAIL;
+            { tt::AppCall app; hr = ss->Read(&p[0], plen, &got); }
+            if (hr < 0 || got != plen) return E_FAIL;
         }
         DWORD term = 0;
-        if (ss->Read(&term, sizeof(term), &got) < 0 || got != sizeof(term)) return E_FAIL;
+        { tt::AppCall app; hr = ss->Read(&term, sizeof(term), &got); }
+        if (hr < 0 || got != sizeof(term)) return E_FAIL;
         tt::ScopedLock lk(mu_);
         target_clsid_ = g;
         progid_ = std::move(p);
@@ -7090,7 +7137,7 @@ public:
     }
     HRESULT WINAPI Save(IUnknown *pStm, BOOL) override
     {
-        if (!tt_probe_com_iface(pStm, 5)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 5, true)) return E_INVALIDARG;
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         std::u16string p;
@@ -7098,15 +7145,15 @@ public:
         DWORD plen = (DWORD)(p.size() * sizeof(WCHAR));
         DWORD term = 0;
         ULONG wr = 0;
-        HRESULT hr = ss->Write(&g, sizeof(g), &wr);
-        if (hr < 0) return hr;
-        hr = ss->Write(&plen, sizeof(plen), &wr);
-        if (hr < 0) return hr;
-        if (plen) {
-            hr = ss->Write(p.data(), plen, &wr);
-            if (hr < 0) return hr;
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = ss->Write(&g, sizeof(g), &wr);
+            if (hr >= 0) hr = ss->Write(&plen, sizeof(plen), &wr);
+            if (hr >= 0 && plen) hr = ss->Write(p.data(), plen, &wr);
+            if (hr >= 0) hr = ss->Write(&term, sizeof(term), &wr);
         }
-        return ss->Write(&term, sizeof(term), &wr);
+        return hr;
     }
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
     {
@@ -7155,11 +7202,14 @@ public:
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
         if (!pmkOther) return S_FALSE;
-        if (!tt_probe_com_iface(pmkOther, 4)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
         GUID g = {};
-        if (pmkOther->GetClassID(&g) < 0 || !(g == CLSID_NewMoniker_)) return S_FALSE;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = pmkOther->GetClassID(&g); }
+        if (hr < 0 || !(g == CLSID_NewMoniker_)) return S_FALSE;
         void *priv = nullptr;
-        if (pmkOther->QueryInterface(IID_NewMonikerObj_Private_, &priv) >= 0 && priv) {
+        { tt::AppCall app; hr = pmkOther->QueryInterface(IID_NewMonikerObj_Private_, &priv); }
+        if (hr >= 0 && priv) {
             auto *other = static_cast<NewMonikerObj *>(priv);
             GUID a = CLSID_NULL_, b = CLSID_NULL_;
             { tt::ScopedLock lk(mu_); a = target_clsid_; }
@@ -7172,8 +7222,9 @@ public:
     HRESULT WINAPI Hash(DWORD *pdwHash) override
     {
         if (!pdwHash || !tt_mem_writable(pdwHash, sizeof(DWORD))) return E_POINTER;
-        tt::ScopedLock lk(mu_);
-        *pdwHash = target_clsid_.d1;
+        DWORD h = 0;
+        { tt::ScopedLock lk(mu_); h = target_clsid_.d1; }
+        *pdwHash = h;
         return S_OK;
     }
     HRESULT WINAPI IsRunning(IUnknown *, IMoniker_ *, IMoniker_ *) override { return S_FALSE; }
@@ -7794,28 +7845,29 @@ class PackageObj final : public IOleObject_ {
         HRESULT WINAPI Load(IUnknown *pStg) override
         {
             if (!pStg) return E_INVALIDARG;
-            if (!tt_probe_com_iface(pStg, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(pStg, 5, true)) return E_INVALIDARG;
             auto *stg = reinterpret_cast<IStorage_Pkg_ *>(pStg);
             void *stm_raw = nullptr;
             static const WCHAR kStreamName[] = { 1, 'O','l','e','1','0','N','a','t','i','v','e', 0 };
-            HRESULT hr = stg->OpenStream(kStreamName, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm_raw);
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = stg->OpenStream(kStreamName, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm_raw); }
             if (hr < 0 || !stm_raw) return S_OK;
-            if (!tt_probe_com_iface(stm_raw, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(stm_raw, 5, true)) { if (tt_probe_com_iface(stm_raw, 3, true)) { tt::AppCall app; reinterpret_cast<IUnknown *>(stm_raw)->Release(); } return E_INVALIDARG; }
             auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
             std::vector<uint8_t> buf;
             uint8_t chunk[4096];
             constexpr size_t kMaxPkg = 16u * 1024u * 1024u;
             for (;;) {
                 ULONG got = 0;
-                hr = stm->Read(chunk, (ULONG)sizeof(chunk), &got);
-                if (hr < 0) { stm->Release(); return hr; }
+                { tt::AppCall app; hr = stm->Read(chunk, (ULONG)sizeof(chunk), &got); }
+                if (hr < 0) { { tt::AppCall app; stm->Release(); } return hr; }
                 if (got > (ULONG)sizeof(chunk)) got = (ULONG)sizeof(chunk);
                 if (got == 0) break;
-                if (got > kMaxPkg - buf.size()) { stm->Release(); return E_OUTOFMEMORY; }
+                if (got > kMaxPkg - buf.size()) { { tt::AppCall app; stm->Release(); } return E_OUTOFMEMORY; }
                 buf.insert(buf.end(), chunk, chunk + got);
                 if (hr == S_FALSE) break;
             }
-            stm->Release();
+            { tt::AppCall app; stm->Release(); }
 
             /* Parse OLE 1.0 Native embedded file header with explicit bounds checks */
             size_t pos = 0;
@@ -8007,12 +8059,12 @@ public:
     }
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
-        if (s && !tt_probe_com_iface(s, 3)) return E_INVALIDARG;
+        if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
-            s->AddRef();
+            { tt::AppCall app; s->AddRef(); }
             nb = new (std::nothrow) GuestRef<IUnknown>(s);
-            if (!nb) { s->Release(); return E_OUTOFMEMORY; }
+            if (!nb) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }
         }
         GuestRef<IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = site_; site_ = nb; }
@@ -8026,7 +8078,7 @@ public:
         GuestRef<IUnknown> *b = nullptr;
         { tt::ScopedLock lk(mu_); b = site_; if (b) b->grab(); }
         if (b) {
-            b->ptr_->AddRef();
+            { tt::AppCall app; b->ptr_->AddRef(); }
             *pp = b->ptr_;
             b->drop();
         }

@@ -3138,6 +3138,7 @@ run "siblings_hardening_a_1435 (Wave 1435: Batch A systemic sibling hardening â€
 run "wow64_dbghelp_1435 (Wave 1435: self-suspend ntdll leaf frame StackWalk64 + SetThreadContext, x64 WoW64 SYMOPT_INCLUDE_32BIT_MODULES)" "TEST_WOW64_DBGHELP_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wow64_dbghelp_1435.exe
 run "siblings_hardening_d_1435 (Wave 1435 Batch D: fusion QI/symlink/off-lock, p2_inst_ext/p3_adsldpc off-lock, combase/mf COM probes + AppCall)" "SIBLINGS_HARDENING_D_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_siblings_hardening_d_1435.exe
 run "siblings_hardening_c_1435 (Wave 1435: guest COM vtable validation + off-lock AppCall across shell32_pidl/uiautomation/wic/avifil32/atl/msxml + LogonUserA VIRTUAL)" "SIBLINGS_HARDENING_C_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_siblings_hardening_c_1435.exe
+run "u32_gdi_xproc_sibs_1435 (Wave 1435: display DC OBJ_BITMAP/GetDeviceCaps, xproc WM_DDE_EXECUTE HGLOBAL identity, GetKeyNameTextA, COM vtable/AppCall hardening)" "U32_GDI_XPROC_SIBS_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_u32_gdi_xproc_sibs_1435.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

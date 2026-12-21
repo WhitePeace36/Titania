@@ -168,11 +168,68 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
     if (mq) __atomic_store_n(&mq->xwaiting, prev, __ATOMIC_SEQ_CST);
     return ok;
 }
+/* Cross-process WM_DDE_EXECUTE allocates a receiver-local HGLOBAL copy (g); map g -> sender's
+ * original HGLOBAL so WM_DDE_ACK restores the exact handle the client expects (bounded FIFO). */
+static constexpr size_t DDE_EXEC_MAX = 256;
+struct dde_exec_entry { uint64_t local, orig; };
+static pthread_mutex_t dde_exec_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<dde_exec_entry> *dde_exec_map;
+
+static void dde_exec_put(void *local, uint64_t orig)
+{
+    if (!local || !orig) return;
+    uint64_t key = (uint64_t)(uintptr_t)local;
+    pthread_mutex_lock(&dde_exec_lock);
+    if (!dde_exec_map) dde_exec_map = new std::vector<dde_exec_entry>();
+    for (auto &e : *dde_exec_map) {
+        if (e.local == key) { e.orig = orig; pthread_mutex_unlock(&dde_exec_lock); return; }
+    }
+    if (dde_exec_map->size() >= DDE_EXEC_MAX) dde_exec_map->erase(dde_exec_map->begin());
+    dde_exec_map->push_back({ key, orig });
+    pthread_mutex_unlock(&dde_exec_lock);
+}
+static bool dde_exec_lookup(uint64_t local, uint64_t *orig_out)
+{
+    if (!local) return false;
+    bool found = false;
+    pthread_mutex_lock(&dde_exec_lock);
+    if (dde_exec_map) {
+        for (const auto &e : *dde_exec_map) {
+            if (e.local == local) { *orig_out = e.orig; found = true; break; }
+        }
+    }
+    pthread_mutex_unlock(&dde_exec_lock);
+    return found;
+}
+static void dde_exec_erase(void *local)
+{
+    if (!local) return;
+    uint64_t key = (uint64_t)(uintptr_t)local;
+    pthread_mutex_lock(&dde_exec_lock);
+    if (dde_exec_map) {
+        for (auto it = dde_exec_map->begin(); it != dde_exec_map->end(); ++it) {
+            if (it->local == key) { dde_exec_map->erase(it); break; }
+        }
+    }
+    pthread_mutex_unlock(&dde_exec_lock);
+}
+
 /* one request to the owner of h and its reply; false with the error set */
 bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags, UINT timeout)
 {
     pid_t pid = tt_xwin_owner(h, NULL);
     if (!pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    uint64_t dde_ack_pair[2];
+    void *dde_exec_local = nullptr;
+    if (req->op == XM_POST && req->msg == 0x03E4 /* WM_DDE_ACK */ && data && n == 16) {
+        memcpy(dde_ack_pair, data, 16);
+        uint64_t orig = 0;
+        if (dde_exec_lookup(dde_ack_pair[1], &orig)) {
+            dde_exec_local = (void *)(uintptr_t)dde_ack_pair[1];
+            dde_ack_pair[1] = orig;
+            data = dde_ack_pair;
+        }
+    }
     req->hwnd = (uint32_t)(uintptr_t)h;
     req->flags = flags & ~(XMF_MEMFD | XMF_TEXTLEN);
     req->timeout = timeout;
@@ -197,6 +254,10 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
     bool ok = xm_wait_reply(fd, flags, timeout, rep, out);
     tt_xm_release(fd, ok);   /* after a timeout the reply would come late: the connection goes */
     if (ok && rep->status) { tt_set_last_error(rep->status); return false; }
+    if (ok && dde_exec_local) {
+        dde_exec_erase(dde_exec_local);
+        tt_GlobalFree(dde_exec_local);
+    }
     return ok;
 }
 /* SendMessage(Timeout) to another process's window */
@@ -744,7 +805,10 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 typedef BOOL (WINAPI *flp_t)(UINT, LPARAM);
                 if (auto flp = (flp_t)tt_builtin_lookup("user32", "FreeDDElParam")) flp(q->msg, post_lp);
             }
-            if (alloc_g) tt_GlobalFree(alloc_g);
+            if (alloc_g) {
+                if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */) dde_exec_erase(alloc_g);
+                tt_GlobalFree(alloc_g);
+            }
         };
         if (n) {
             typedef LPARAM (WINAPI *pack_t)(UINT, UINT_PTR, UINT_PTR);
@@ -769,12 +833,15 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 if (!post_lp) { cleanup_dde(); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                 alloc_packed = true;
             } else if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */ && n >= 8 && n <= 8u + (16u << 20)) {
+                uint64_t orig = 0;
+                memcpy(&orig, d, 8);
                 size_t sz = n - 8;
                 void *g = tt_GlobalAlloc(0 /* GMEM_FIXED: safe on host xm_thread without TEB */, sz);
                 if (!g) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                 if (sz > 0) memcpy(g, d + 8, sz);
                 alloc_g = g;
                 post_lp = (LPARAM)g;
+                dde_exec_put(g, orig);
             } else break;
         }
         /* Titania's internal messages carry function pointers: never from another process */

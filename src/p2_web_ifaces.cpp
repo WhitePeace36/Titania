@@ -97,18 +97,7 @@ static bool probe_qi(const GUID *iid_ptr, void **out, GUID *gid, HRESULT *err)
 
 static bool probe_vtable(const void *obj, size_t min_slots)
 {
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, obj, sizeof(void *));
-    if (!vt) return false;
-    size_t vt_bytes = 0;
-    if (!tt::checked_mul(min_slots, sizeof(void *), &vt_bytes)) return false;
-    if (!tt_mem_readable(vt, vt_bytes)) return false;
-    const void *const *slots = static_cast<const void *const *>(vt);
-    for (size_t i = 0; i < min_slots; i++) {
-        if (!slots[i]) return false;
-    }
-    return true;
+    return tt_probe_com_iface(obj, min_slots, true);
 }
 
 static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null = true)
@@ -187,7 +176,7 @@ template <class T>
 struct ComHolder {
     T *ptr;
     explicit ComHolder(T *p) : ptr(p) {}
-    ~ComHolder() { if (ptr) ptr->Release(); }
+    ~ComHolder() { if (ptr) { tt::AppCall app; ptr->Release(); } }
 };
 
 template <class T>
@@ -197,7 +186,7 @@ template <class T>
 static SharedCom<T> make_shared_com(T *p, bool addref = false)
 {
     if (!p) return {};
-    if (addref) p->AddRef();
+    if (addref) { tt::AppCall app; p->AddRef(); }
     return std::make_shared<ComHolder<T>>(p);
 }
 
@@ -1004,7 +993,8 @@ public:
     HRESULT WINAPI GetPriority(LONG *pnPriority) override
     {
         if (!pnPriority || !tt_mem_writable(pnPriority, sizeof(LONG))) return E_POINTER_;
-        pthread_mutex_lock(&mu_); *pnPriority = prio_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); LONG p = prio_; pthread_mutex_unlock(&mu_);
+        *pnPriority = p;
         return S_OK;
     }
     HRESULT WINAPI GetBindResult(GUID *pclsidProtocol, DWORD *pdwResult, WCHAR **pszResult, DWORD *pdwReserved) override
@@ -1016,8 +1006,9 @@ public:
         if (pdwResult) {
             if (!tt_mem_writable(pdwResult, sizeof(DWORD))) return E_POINTER_;
             pthread_mutex_lock(&mu_);
-            *pdwResult = aborted_ ? (DWORD)0x80004004u : 0u;
+            bool ab = aborted_;
             pthread_mutex_unlock(&mu_);
+            *pdwResult = ab ? (DWORD)0x80004004u : 0u;
         }
         if (pszResult) {
             if (!tt_mem_writable(pszResult, sizeof(WCHAR *))) return E_POINTER_;
@@ -1872,29 +1863,33 @@ public:
     HRESULT WINAPI getColumnNumber(int32_t *nColumn) override
     {
         if (!nColumn || !tt_mem_writable(nColumn, sizeof(int32_t))) return E_POINTER_;
-        pthread_mutex_lock(&mu_); *nColumn = col_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); int32_t c = col_; pthread_mutex_unlock(&mu_);
+        *nColumn = c;
         return S_OK;
     }
     HRESULT WINAPI getLineNumber(int32_t *nLine) override
     {
         if (!nLine || !tt_mem_writable(nLine, sizeof(int32_t))) return E_POINTER_;
-        pthread_mutex_lock(&mu_); *nLine = line_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); int32_t l = line_; pthread_mutex_unlock(&mu_);
+        *nLine = l;
         return S_OK;
     }
     HRESULT WINAPI getPublicId(const WCHAR **publicId) override
     {
         if (!publicId || !tt_mem_writable(publicId, sizeof(void *))) return E_POINTER_;
         pthread_mutex_lock(&mu_);
-        *publicId = pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pub_id_.c_str());
+        const WCHAR *p = pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pub_id_.c_str());
         pthread_mutex_unlock(&mu_);
+        *publicId = p;
         return S_OK;
     }
     HRESULT WINAPI getSystemId(const WCHAR **systemId) override
     {
         if (!systemId || !tt_mem_writable(systemId, sizeof(void *))) return E_POINTER_;
         pthread_mutex_lock(&mu_);
-        *systemId = sys_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id_.c_str());
+        const WCHAR *p = sys_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id_.c_str());
         pthread_mutex_unlock(&mu_);
+        *systemId = p;
         return S_OK;
     }
 };
@@ -2381,8 +2376,9 @@ public:
         }
         pthread_mutex_lock(&mu_);
         auto it = feats_.find(n);
-        *fValue = (it != feats_.end() && it->second) ? VARIANT_TRUE : VARIANT_FALSE;
+        VARIANT_BOOL fv = (it != feats_.end() && it->second) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
+        *fValue = fv;
         return S_OK;
     }
     HRESULT WINAPI putFeature(BSTR strName, VARIANT_BOOL fValue) override
@@ -2428,7 +2424,7 @@ public:
         }
         SharedCom<IUnknown> keep;
         pthread_mutex_lock(&mu_); keep = resolver_; pthread_mutex_unlock(&mu_);
-        if (keep) keep->ptr->AddRef();
+        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
         *o = keep ? keep->ptr : nullptr;
         return S_OK;
     }
@@ -2443,24 +2439,27 @@ public:
                 return S_OK;
             }
             ISAXEntityResolver *ser = nullptr;
-            if (o->QueryInterface(IID_ISAXEntityResolver, reinterpret_cast<void **>(&ser)) >= 0 && ser) {
+            HRESULT qhr = E_NOINTERFACE_;
+            { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXEntityResolver, reinterpret_cast<void **>(&ser)); }
+            if (qhr >= 0 && ser) {
                 if (!probe_vtable(ser, 4)) {
-                    if (probe_vtable(ser, 3)) ser->Release();
+                    if (probe_vtable(ser, 3)) { tt::AppCall app; ser->Release(); }
                     return E_INVALIDARG_;
                 }
                 HRESULT hr = r->putEntityResolver(ser);
-                ser->Release();
+                { tt::AppCall app; ser->Release(); }
                 return hr;
             }
             IVBSAXEntityResolver *vber = nullptr;
-            if (o->QueryInterface(IID_IVBSAXEntityResolver, reinterpret_cast<void **>(&vber)) >= 0 && vber) {
+            { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXEntityResolver, reinterpret_cast<void **>(&vber)); }
+            if (qhr >= 0 && vber) {
                 if (!probe_vtable(vber, 8)) {
-                    if (probe_vtable(vber, 3)) vber->Release();
+                    if (probe_vtable(vber, 3)) { tt::AppCall app; vber->Release(); }
                     return E_INVALIDARG_;
                 }
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vber;
                 HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_entity_resolver"), v);
-                vber->Release();
+                { tt::AppCall app; vber->Release(); }
                 return hr;
             }
             return E_NOINTERFACE_;
@@ -2480,7 +2479,7 @@ public:
         }
         SharedCom<IUnknown> keep;
         pthread_mutex_lock(&mu_); keep = content_; pthread_mutex_unlock(&mu_);
-        if (keep) keep->ptr->AddRef();
+        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
         *o = keep ? keep->ptr : nullptr;
         return S_OK;
     }
@@ -2495,24 +2494,27 @@ public:
                 return S_OK;
             }
             ISAXContentHandler *sch = nullptr;
-            if (o->QueryInterface(IID_ISAXContentHandler, reinterpret_cast<void **>(&sch)) >= 0 && sch) {
+            HRESULT qhr = E_NOINTERFACE_;
+            { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXContentHandler, reinterpret_cast<void **>(&sch)); }
+            if (qhr >= 0 && sch) {
                 if (!probe_vtable(sch, 14)) {
-                    if (probe_vtable(sch, 3)) sch->Release();
+                    if (probe_vtable(sch, 3)) { tt::AppCall app; sch->Release(); }
                     return E_INVALIDARG_;
                 }
                 HRESULT hr = r->putContentHandler(sch);
-                sch->Release();
+                { tt::AppCall app; sch->Release(); }
                 return hr;
             }
             IVBSAXContentHandler *vbch = nullptr;
-            if (o->QueryInterface(IID_IVBSAXContentHandler, reinterpret_cast<void **>(&vbch)) >= 0 && vbch) {
+            { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXContentHandler, reinterpret_cast<void **>(&vbch)); }
+            if (qhr >= 0 && vbch) {
                 if (!probe_vtable(vbch, 18)) {
-                    if (probe_vtable(vbch, 3)) vbch->Release();
+                    if (probe_vtable(vbch, 3)) { tt::AppCall app; vbch->Release(); }
                     return E_INVALIDARG_;
                 }
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbch;
                 HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_content_handler"), v);
-                vbch->Release();
+                { tt::AppCall app; vbch->Release(); }
                 return hr;
             }
             return E_NOINTERFACE_;
@@ -2532,7 +2534,7 @@ public:
         }
         SharedCom<IUnknown> keep;
         pthread_mutex_lock(&mu_); keep = dtd_; pthread_mutex_unlock(&mu_);
-        if (keep) keep->ptr->AddRef();
+        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
         *o = keep ? keep->ptr : nullptr;
         return S_OK;
     }
@@ -2547,24 +2549,27 @@ public:
                 return S_OK;
             }
             ISAXDTDHandler *sdh = nullptr;
-            if (o->QueryInterface(IID_ISAXDTDHandler, reinterpret_cast<void **>(&sdh)) >= 0 && sdh) {
+            HRESULT qhr = E_NOINTERFACE_;
+            { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXDTDHandler, reinterpret_cast<void **>(&sdh)); }
+            if (qhr >= 0 && sdh) {
                 if (!probe_vtable(sdh, 5)) {
-                    if (probe_vtable(sdh, 3)) sdh->Release();
+                    if (probe_vtable(sdh, 3)) { tt::AppCall app; sdh->Release(); }
                     return E_INVALIDARG_;
                 }
                 HRESULT hr = r->putDTDHandler(sdh);
-                sdh->Release();
+                { tt::AppCall app; sdh->Release(); }
                 return hr;
             }
             IVBSAXDTDHandler *vbdh = nullptr;
-            if (o->QueryInterface(IID_IVBSAXDTDHandler, reinterpret_cast<void **>(&vbdh)) >= 0 && vbdh) {
+            { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXDTDHandler, reinterpret_cast<void **>(&vbdh)); }
+            if (qhr >= 0 && vbdh) {
                 if (!probe_vtable(vbdh, 9)) {
-                    if (probe_vtable(vbdh, 3)) vbdh->Release();
+                    if (probe_vtable(vbdh, 3)) { tt::AppCall app; vbdh->Release(); }
                     return E_INVALIDARG_;
                 }
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbdh;
                 HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_dtd_handler"), v);
-                vbdh->Release();
+                { tt::AppCall app; vbdh->Release(); }
                 return hr;
             }
             return E_NOINTERFACE_;
@@ -2584,7 +2589,7 @@ public:
         }
         SharedCom<IUnknown> keep;
         pthread_mutex_lock(&mu_); keep = error_; pthread_mutex_unlock(&mu_);
-        if (keep) keep->ptr->AddRef();
+        if (keep) { tt::AppCall app; keep->ptr->AddRef(); }
         *o = keep ? keep->ptr : nullptr;
         return S_OK;
     }
@@ -2599,24 +2604,27 @@ public:
                 return S_OK;
             }
             ISAXErrorHandler *seh = nullptr;
-            if (o->QueryInterface(IID_ISAXErrorHandler, reinterpret_cast<void **>(&seh)) >= 0 && seh) {
+            HRESULT qhr = E_NOINTERFACE_;
+            { tt::AppCall app; qhr = o->QueryInterface(IID_ISAXErrorHandler, reinterpret_cast<void **>(&seh)); }
+            if (qhr >= 0 && seh) {
                 if (!probe_vtable(seh, 6)) {
-                    if (probe_vtable(seh, 3)) seh->Release();
+                    if (probe_vtable(seh, 3)) { tt::AppCall app; seh->Release(); }
                     return E_INVALIDARG_;
                 }
                 HRESULT hr = r->putErrorHandler(seh);
-                seh->Release();
+                { tt::AppCall app; seh->Release(); }
                 return hr;
             }
             IVBSAXErrorHandler *vbeh = nullptr;
-            if (o->QueryInterface(IID_IVBSAXErrorHandler, reinterpret_cast<void **>(&vbeh)) >= 0 && vbeh) {
+            { tt::AppCall app; qhr = o->QueryInterface(IID_IVBSAXErrorHandler, reinterpret_cast<void **>(&vbeh)); }
+            if (qhr >= 0 && vbeh) {
                 if (!probe_vtable(vbeh, 10)) {
-                    if (probe_vtable(vbeh, 3)) vbeh->Release();
+                    if (probe_vtable(vbeh, 3)) { tt::AppCall app; vbeh->Release(); }
                     return E_INVALIDARG_;
                 }
                 VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbeh;
                 HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_error_handler"), v);
-                vbeh->Release();
+                { tt::AppCall app; vbeh->Release(); }
                 return hr;
             }
             return E_NOINTERFACE_;
@@ -4627,7 +4635,8 @@ public:
     HRESULT WINAPI get_length(LONG *length) override
     {
         if (!length || !tt_mem_writable(length, sizeof(LONG))) return E_POINTER_;
-        pthread_mutex_lock(&mu_); *length = (LONG)items_.size(); pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); LONG n = (LONG)items_.size(); pthread_mutex_unlock(&mu_);
+        *length = n;
         return S_OK;
     }
     HRESULT WINAPI get_next(IUnknown **error) override
@@ -4715,6 +4724,7 @@ public:
         SharedCom<IUnknown> keep;
         pthread_mutex_lock(&mu_); keep = doc_; pthread_mutex_unlock(&mu_);
         if (keep) {
+            tt::AppCall app;
             return keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc));
         }
         auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(
@@ -4728,6 +4738,7 @@ public:
         if (!doc_) { doc_ = next; keep = doc_; }
         else { old.swap(next); keep = doc_; }
         pthread_mutex_unlock(&mu_);
+        tt::AppCall app;
         return keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc));
     }
     HRESULT WINAPI put_XMLDocument(IUnknown *ppDoc) override
@@ -4736,7 +4747,9 @@ public:
         SharedCom<IUnknown> next, old;
         if (ppDoc) {
             IUnknown *dom = nullptr;
-            if (ppDoc->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&dom)) < 0 || !dom)
+            HRESULT qhr = E_NOINTERFACE_;
+            { tt::AppCall app; qhr = ppDoc->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&dom)); }
+            if (qhr < 0 || !dom)
                 return E_INVALIDARG_;
             if (!probe_vtable(dom, 3)) return E_INVALIDARG_;
             next = make_shared_com(dom, false);
@@ -4750,7 +4763,8 @@ public:
     HRESULT WINAPI get_JavaDSOCompatible(BOOL *f) override
     {
         if (!f || !tt_mem_writable(f, sizeof(BOOL))) return E_POINTER_;
-        pthread_mutex_lock(&mu_); *f = java_compat_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); BOOL jc = java_compat_; pthread_mutex_unlock(&mu_);
+        *f = jc;
         return S_OK;
     }
     HRESULT WINAPI put_JavaDSOCompatible(BOOL f) override

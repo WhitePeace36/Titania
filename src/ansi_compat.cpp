@@ -55,13 +55,20 @@ static int to_ansi(const WCHAR *w, int wl, LPSTR out, int n)
 }
 static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
 {
-    if (!buf || n <= 0) return 0;
+    if (!buf || n < 0) return 0;
     NTSTATUS pst = 0;
-    size_t probe_len = (size_t)n < 129 ? (size_t)n : 129;
+    size_t probe_len = n == 0 ? 1 : ((size_t)n < 129 ? (size_t)n : 129);
     if (!tt_probe_write_range(buf, probe_len, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (n == 0) { buf[0] = 0; return 0; }
     WCHAR w[64];
     int k = api<int (WINAPI *)(LONG, LPWSTR, int)>("user32", "GetKeyNameTextW")(lp, w, 64);
-    return to_ansi(w, k, buf, n);
+    char tmp[256];
+    int alen = k > 0 ? tt_utf16_to_acp(w, k, tmp, (int)sizeof(tmp)) : 0;
+    if (alen < 0) alen = 0;
+    int copy = alen < n - 1 ? alen : n - 1;
+    if (copy > 0) memcpy(buf, tmp, (size_t)copy);
+    buf[copy] = 0;
+    return copy;
 }
 
 /* ------------------------------------------------------------------ classes, messages */

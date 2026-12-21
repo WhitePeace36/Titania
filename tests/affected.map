@@ -7363,3 +7363,13 @@ src/atl.cpp                    ^siblings_hardening_c_1435\b
 src/msxml.cpp                  ^(msxml|siblings_hardening_c_1435)\b
 src/security_access.cpp        ^(security|siblings_hardening_c_1435)\b
 tests/test_siblings_hardening_c_1435.c ^siblings_hardening_c_1435\b
+src/gdi_dc.cpp                 ^u32_gdi_xproc_sibs_1435\b
+src/user32_xproc.cpp           ^u32_gdi_xproc_sibs_1435\b
+src/ansi_compat.cpp            ^u32_gdi_xproc_sibs_1435\b
+src/ole32_ext.cpp              ^u32_gdi_xproc_sibs_1435\b
+src/ole32_ole.cpp              ^u32_gdi_xproc_sibs_1435\b
+src/ole32_moniker.cpp          ^u32_gdi_xproc_sibs_1435\b
+src/urlmon.cpp                 ^u32_gdi_xproc_sibs_1435\b
+src/p2_web_ifaces.cpp          ^u32_gdi_xproc_sibs_1435\b
+src/p123_com_classes.cpp       ^u32_gdi_xproc_sibs_1435\b
+tests/test_u32_gdi_xproc_sibs_1435.c ^u32_gdi_xproc_sibs_1435\b

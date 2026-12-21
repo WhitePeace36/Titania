@@ -10,6 +10,7 @@ static std::unordered_map<HDC, tt_page_metrics> dc_ref_print_metrics;
 static std::unordered_map<const gdi_dc *, std::vector<gdi_path>> dc_saved_paths;
 gdi_dc *tt_gdi::win_dc_head = nullptr;
 extern "C" bool tt_gdi_is_own_dc(HDC h);
+RECT tt_user_monitor_rect(int i);   /* user32.cpp */
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -917,11 +918,15 @@ static int caps(gdi_dc *dc, int idx)
         auto it = dc_ref_print_metrics.find((HDC)dc->handle);
         if (it != dc_ref_print_metrics.end()) return print_caps(it->second, idx);
     }
-    tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
+    int mon = dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0;
+    tt_monitor *m = tt_wl_monitor(mon);
     if (dc && dc->type == G_METADC) return idx == 2 ? 5 : 0;
     int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
     int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
-    int w = ew ? ew : m->logical_w, h = eh ? eh : m->logical_h;
+    RECT mr = tt_user_monitor_rect(mon);
+    int w = (mr.right > mr.left) ? (mr.right - mr.left) : (ew ? ew : m->logical_w);
+    int h = (mr.bottom > mr.top) ? (mr.bottom - mr.top) : (eh ? eh : m->logical_h);
+    int dw = ew ? ew : m->native_w, dh = eh ? eh : m->native_h;
     int bpp = eb ? eb : 32;   /* the emulated mode's depth (DirectDraw), this process only */
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
@@ -938,7 +943,7 @@ static int caps(gdi_dc *dc, int idx)
     case 88: case 90: return 96;                           /* LOGPIXELSX/Y */
     case 104: return bpp == 8 ? 256 : 0; case 106: return 20; case 108: return bpp == 8 ? 18 : 24;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
     case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
-    case 117: return m->native_h; case 118: return m->native_w;   /* DESKTOPVERTRES/HORZRES */
+    case 117: return dh; case 118: return dw;              /* DESKTOPVERTRES/HORZRES */
     case 119: return 1;                                    /* BLTALIGNMENT */
     case 120: return 0;                                    /* SHADEBLENDCAPS (Win11 screen DC) */
     case 121: return 0;                                    /* COLORMGMTCAPS (Win11 screen DC) */
@@ -1260,6 +1265,42 @@ static WINAPI TT_NOSP HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
     }
     return select_object_slow(h, obj);
 }
+/* Shared display DC bitmap (32-bpp virtual screen DDB): regenerated on resolution changes,
+ * replacing and invalidating the previous handle as Windows does (Wine user32:monitor). */
+static HGDIOBJ display_bmp;
+static int display_bmp_w, display_bmp_h;
+static HGDIOBJ get_display_bitmap_locked()
+{
+    int n = tt_wl_monitor_count();
+    if (n <= 0) n = 1;
+    RECT v = tt_user_monitor_rect(0);
+    for (int k = 1; k < n; k++) {
+        RECT r = tt_user_monitor_rect(k);
+        if (r.left < v.left) v.left = r.left;
+        if (r.top < v.top) v.top = r.top;
+        if (r.right > v.right) v.right = r.right;
+        if (r.bottom > v.bottom) v.bottom = r.bottom;
+    }
+    int vw = v.right > v.left ? (v.right - v.left) : 1;
+    int vh = v.bottom > v.top ? (v.bottom - v.top) : 1;
+    gdi_obj *cur = display_bmp ? gdi_get_locked(display_bmp, G_BITMAP) : nullptr;
+    if (cur && display_bmp_w == vw && display_bmp_h == vh) return display_bmp;
+    if (cur) {
+        cur->stock = false;
+        cur->selected = 0;
+        destroy(cur);
+    }
+    display_bmp = nullptr;
+    gdi_bitmap *b = new_bitmap(vw, vh, 32);
+    if (!b) return nullptr;
+    b->window_surface = true;
+    HGDIOBJ h = gdi_add(b);
+    if (!h) return nullptr;
+    display_bmp = h;
+    display_bmp_w = vw;
+    display_bmp_h = vh;
+    return h;
+}
 static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_current_object_slow(HDC h, UINT type)
 {
     if (type != G_PEN && type != G_EXTPEN && type != G_BRUSH && type != G_FONT &&
@@ -1276,7 +1317,10 @@ static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_current_object_slow(HD
     case G_BRUSH: return dc->s.brush;
     case G_FONT: return dc->s.font;
     case G_PAL: return dc->s.palette;
-    case G_BITMAP: return dc->kind == 0 ? dc->s.bitmap : nullptr;
+    case G_BITMAP:
+        if (dc->kind == 0) return dc->s.bitmap;
+        if ((dc->kind == 1 || dc->kind == 2 || dc->kind == 3) && !dc->print) return get_display_bitmap_locked();
+        return nullptr;
     case 14: return tt_gdi_get_colorspace(dc->handle); /* OBJ_COLORSPACE */
     }
     return nullptr;
@@ -1302,7 +1346,7 @@ static WINAPI TT_NOSP HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1, 1)) {
             if (dtype == G_METADC) return nullptr;
-            if (slot == DC_OBJ_BITMAP && dtype != G_MEMDC) return nullptr;
+            if (slot == DC_OBJ_BITMAP && dtype != G_MEMDC) return get_current_object_slow(h, type);
             return val;
         }
     }
