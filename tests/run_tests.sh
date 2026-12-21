@@ -3130,6 +3130,7 @@ run "conf_d3d_vk_1434 (Wave 1434: Vulkan WSI supportedUsageFlags parity, Destroy
 run "conf_web_sec_wsd_1434 (Wave 1434: Win11 26100 Wine conformance burn-down — wsdapi, inetmib1, itss/mk, httpapi, nsi, webservices, wintrust, vbscript)" "CONF_WEB_SEC_WSD_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_web_sec_wsd_1434.exe
 run "test_conf_dev_dbg_cmd_1434 (Wave 1434: compstui PSPINFO/child UI, serialui port validation, imagehlp digest/bind, cfgmgr32 DEVINST/profile/class keys, hid virtual access, cmd dir/console/goto)" "TEST_CONF_DEV_DBG_CMD_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_dev_dbg_cmd_1434.exe
 run "conf_media_sapi_1434 (Wave 1434: Win11 26100 Media/DirectShow/SAPI conformance burn-down — SAPI stream/MMAudioOut, MFPlay, WAVE sink, MFMediaEngine, VMR-7/9, VideoProcessorMFT)" "CONF_MEDIA_SAPI_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_media_sapi_1434.exe
+run "test_conf_gfx_d3dkmt_gl_1434 (Wave 1434: Win11 26100 Wine conformance burn-down — win32u:d3dkmt, opengl32, ddraw, d2d1)" "TEST_CONF_GFX_D3DKMT_GL_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_gfx_d3dkmt_gl_1434.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

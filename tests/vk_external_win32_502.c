@@ -292,9 +292,13 @@ int main(void)
         CHECK(vkGetPhysicalDeviceImageFormatProperties2(chosen, &ifi, &ifp) == VK_SUCCESS);
         CHECK((eifp.externalMemoryProperties.compatibleHandleTypes & linux_mem_bits) == 0);
         CHECK((eifp.externalMemoryProperties.exportFromImportedHandleTypes & linux_mem_bits) == 0);
-        CHECK((eifp.externalMemoryProperties.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT) != 0);
-        CHECK((eifp.externalMemoryProperties.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT) != 0);
+        CHECK(eifp.externalMemoryProperties.compatibleHandleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT);
         CHECK(eifi.handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT); /* caller struct untouched */
+
+        eifi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        memset(&eifp.externalMemoryProperties, 0, sizeof eifp.externalMemoryProperties);
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(chosen, &ifi, &ifp) == VK_SUCCESS);
+        CHECK(eifp.externalMemoryProperties.compatibleHandleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT);
 
         eifi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
         memset(&eifp.externalMemoryProperties, 0, sizeof eifp.externalMemoryProperties);
@@ -315,8 +319,12 @@ int main(void)
         if ((sp.externalSemaphoreFeatures & (VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT)) ==
             (VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT)) {
             can_sem_opaque = 1;
-            CHECK((sp.compatibleHandleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT) != 0);
-            CHECK((sp.compatibleHandleTypes & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT) != 0);
+            CHECK(sp.compatibleHandleTypes == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT);
+            si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
+            memset(&sp, 0, sizeof sp);
+            sp.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+            vkGetPhysicalDeviceExternalSemaphoreProperties(chosen, &si, &sp);
+            CHECK(sp.compatibleHandleTypes == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT);
         }
 
         si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;

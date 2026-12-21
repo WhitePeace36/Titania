@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -874,6 +875,7 @@ struct kmt_sync_obj {
     UINT sem_max = 0;
     UINT sem_initial = 0;
     int sem_fd = -1;
+    bool sw_sem = false;
     std::string global_file;
 
     UINT64 *fence() { return shm ? &shm->p->fence_value : &fence_value; }
@@ -5112,9 +5114,10 @@ bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD ac
 }
 
 int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
-                            std::shared_ptr<kmt_mutex_obj> *out_km)
+                            std::shared_ptr<kmt_mutex_obj> *out_km, tt_object **out_nt_obj)
 {
     if (out_km) out_km->reset();
+    if (out_nt_obj) *out_nt_obj = nullptr;
     if ((handle != nullptr) == (name != nullptr)) return -1;
     if (!nt_handle) {
         if (!handle) return -1;
@@ -5139,7 +5142,13 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         kmt_nt_bundle *bundle = nullptr;
         if (kmt_resolve_nt_bundle(handle, ref, &bundle) != KMT_STATUS_SUCCESS || !bundle->resource) return -1;
         int fd = kmt_dup_cloexec(bundle->resource->opaque_fd);
-        if (fd >= 0 && out_km) *out_km = kmt_resource_get_km(bundle->resource, bundle->mutex);
+        if (fd >= 0) {
+            if (out_km) *out_km = kmt_resource_get_km(bundle->resource, bundle->mutex);
+            if (out_nt_obj && ref.get()) {
+                __atomic_add_fetch(&ref.get()->refs, 1, __ATOMIC_ACQ_REL);
+                *out_nt_obj = ref.get();
+            }
+        }
         return fd;
     }
     std::string canon;
@@ -5151,10 +5160,13 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
         if (b->resource) {
             fd = kmt_dup_cloexec(b->resource->opaque_fd);
-            if (fd >= 0 && out_km) *out_km = kmt_resource_get_km(b->resource, b->mutex);
+            if (fd >= 0) {
+                if (out_km) *out_km = kmt_resource_get_km(b->resource, b->mutex);
+                if (out_nt_obj) { *out_nt_obj = o; o = nullptr; }
+            }
         }
     }
-    tt_object_release(o);
+    if (o) tt_object_release(o);
     return fd;
 }
 
@@ -5639,7 +5651,8 @@ void tt_kmt_release_vk_memory_kmt(UINT global_kmt)
 }
 
 bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
-                                   const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt)
+                                   const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt,
+                                   bool sw_sem = false, uint64_t initial_value = 0)
 {
     if (out_global_kmt) *out_global_kmt = 0;
     if (fd < 0 || !out_handle) {
@@ -5651,6 +5664,9 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
     sync->shared = true;
     sync->nt_shared = nt_handle;
     sync->sem_fd = fd; /* owned by sync; closed automatically by ~kmt_sync_obj on any error */
+    sync->sw_sem = sw_sem;
+    sync->fence_value = initial_value;
+    if (sw_sem && nt_handle) sync->shm = kmt_fence_map_create(initial_value);
 
     if (nt_handle) {
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
@@ -5678,8 +5694,24 @@ bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD
     return tt_kmt_export_vk_semaphore_sd(fd, nt_handle, name, access, inherit, nullptr, 0, out_handle, out_global_kmt);
 }
 
-int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
+static int kmt_dup_sync_sem_fd(const std::shared_ptr<kmt_sync_obj> &sync, bool *out_sw_sem)
 {
+    if (!sync) return -1;
+    if (sync->sem_fd >= 0) {
+        int fd = kmt_dup_cloexec(sync->sem_fd);
+        if (fd >= 0 && out_sw_sem) *out_sw_sem = sync->sw_sem;
+        return fd;
+    }
+    /* Native D3DKMT sync object (e.g. D3DKMTCreateSynchronizationObject2(D3DDDI_FENCE)):
+     * back with a fresh eventfd and flag sw_sem so GL/Vulkan Win32 semaphore import succeeds. */
+    int fd = eventfd(0, EFD_CLOEXEC);
+    if (fd >= 0 && out_sw_sem) *out_sw_sem = true;
+    return fd;
+}
+
+int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle, bool *out_sw_sem)
+{
+    if (out_sw_sem) *out_sw_sem = false;
     if ((handle != nullptr) == (name != nullptr)) return -1;
     if (!nt_handle) {
         if (!handle) return -1;
@@ -5695,13 +5727,13 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
             sync = git->second.lock();
             if (!sync) { st->global_syncs.erase(git); return -1; }
         }
-        return kmt_dup_cloexec(sync->sem_fd);
+        return kmt_dup_sync_sem_fd(sync, out_sw_sem);
     }
     if (handle) {
         tt::Ref ref;
         kmt_nt_bundle *bundle = nullptr;
         if (kmt_resolve_nt_bundle(handle, ref, &bundle) != KMT_STATUS_SUCCESS || !bundle->sync) return -1;
-        return kmt_dup_cloexec(bundle->sync->sem_fd);
+        return kmt_dup_sync_sem_fd(bundle->sync, out_sw_sem);
     }
     std::string canon;
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
@@ -5710,7 +5742,7 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
     int fd = -1;
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == KMT_NT_KIND && o->u.custom.data) {
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
-        if (b->sync) fd = kmt_dup_cloexec(b->sync->sem_fd);
+        if (b->sync) fd = kmt_dup_sync_sem_fd(b->sync, out_sw_sem);
     }
     tt_object_release(o);
     return fd;

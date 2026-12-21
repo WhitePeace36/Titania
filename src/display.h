@@ -97,11 +97,12 @@ void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uin
 bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
                              const std::shared_ptr<kmt_mutex_obj> &km, HANDLE *out_handle, UINT *out_global_kmt);
 int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
-                            std::shared_ptr<kmt_mutex_obj> *out_km = nullptr);
+                            std::shared_ptr<kmt_mutex_obj> *out_km = nullptr,
+                            tt_object **out_nt_obj = nullptr);
 void tt_kmt_release_vk_memory_kmt(UINT global_kmt);
 
 bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt);
-int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle);
+int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle, bool *out_sw_sem = nullptr);
 void tt_kmt_release_vk_semaphore_kmt(UINT global_kmt);
 
 bool tt_kmt_export_vk_fence(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt);

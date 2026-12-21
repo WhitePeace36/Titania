@@ -983,6 +983,15 @@ static void fix_device_luid(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p,
         if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) id = (VkPhysicalDeviceIDProperties *)x;
         else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) v11 = (VkPhysicalDeviceVulkan11Properties *)x;
         else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT) pci_in = (const VkPhysicalDevicePCIBusInfoPropertiesEXT *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES) {
+            auto *tl = (VkPhysicalDeviceTimelineSemaphoreProperties *)x;
+            if (tl->maxTimelineSemaphoreValueDifference > 0xffffffffull)
+                tl->maxTimelineSemaphoreValueDifference = 0xffffffffull;
+        } else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
+            auto *v12 = (VkPhysicalDeviceVulkan12Properties *)x;
+            if (v12->maxTimelineSemaphoreValueDifference > 0xffffffffull)
+                v12->maxTimelineSemaphoreValueDifference = 0xffffffffull;
+        }
     }
     if (!id && !v11) return;
     std::vector<tt_display_adapter> adapters;
@@ -1747,7 +1756,8 @@ extern bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name
                                        const std::shared_ptr<kmt_mutex_obj> &km, const BYTE *sd_raw, size_t sd_len,
                                        HANDLE *out_handle, UINT *out_global_kmt);
 extern bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
-                                          const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt);
+                                          const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt,
+                                          bool sw_sem = false, uint64_t initial_value = 0);
 extern bool tt_kmt_export_vk_fence_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
                                       const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt);
 
@@ -1758,9 +1768,12 @@ struct ext_export_meta {
     std::vector<BYTE> sd_raw;
     UINT kmt_handle = 0;
     tt_object *nt_obj = nullptr;
+    HANDLE imp_nt_handle = NULL;
     DWORD nt_access = 0;
     uint32_t export_types = 0;
     uint32_t nv_export_types = 0;
+    bool sw_sem = false;
+    uint64_t initial_value = 0;
     std::shared_ptr<kmt_mutex_obj> keyed_mutex;
 };
 static HANDLE ext_alloc_dup_nt(tt_object *obj, DWORD access, bool inherit)
@@ -1870,6 +1883,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
     if (!dev) return;
     std::vector<UINT> mem_kmts, sem_kmts, fence_kmts;
     std::vector<tt_object *> drop_nt_objs;
+    std::vector<HANDLE> drop_imp_hs;
     std::vector<std::shared_ptr<kmt_mutex_obj>> drop_kms;
     {
         tt::ScopedLock l(vk_lock);
@@ -1882,6 +1896,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
             if (it->first.dev == dev) {
                 if (it->second.kmt_handle) mem_kmts.push_back(it->second.kmt_handle);
                 if (it->second.nt_obj) drop_nt_objs.push_back(it->second.nt_obj);
+                if (it->second.imp_nt_handle) drop_imp_hs.push_back(it->second.imp_nt_handle);
                 if (it->second.keyed_mutex) drop_kms.push_back(std::move(it->second.keyed_mutex));
                 it = mm->erase(it);
             } else ++it;
@@ -1907,6 +1922,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         __atomic_store_n(&ext_fence_count, (uint32_t)fm->size(), __ATOMIC_RELEASE);
     }
     for (tt_object *o : drop_nt_objs) tt_object_release(o);
+    for (HANDLE h : drop_imp_hs) tt_handle_close(h);
     drop_kms.clear();
     for (UINT h : mem_kmts) tt_kmt_release_vk_memory_kmt(h);
     for (UINT h : sem_kmts) tt_kmt_release_vk_semaphore_kmt(h);
@@ -1994,11 +2010,12 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
     if (!info || !props) return real_fn(pd, info, props);
     int last_mod = -1, idx = 0;
     bool reject_linux = false;
+    VkExternalMemoryHandleTypeFlags req_win32_ht = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)info->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) {
             const auto *ext = (const VkPhysicalDeviceExternalImageFormatInfo *)s;
             if (ext->handleType & LINUX_MEM_HIDE_BITS) reject_linux = true;
-            else if (ext->handleType & WIN32_MEM_ALL_BITS) last_mod = idx;
+            else if (ext->handleType & WIN32_MEM_ALL_BITS) { last_mod = idx; req_win32_ht = ext->handleType; }
         }
     }
     if (reject_linux) {
@@ -2040,8 +2057,19 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
         for (VkBaseOutStructure *x = (VkBaseOutStructure *)props->pNext; x && cnt < 1024; x = x->pNext, cnt++) {
             if (x->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
                 auto &ep = ((VkExternalImageFormatProperties *)x)->externalMemoryProperties;
-                ep.exportFromImportedHandleTypes = mem_types_to_win32(ep.exportFromImportedHandleTypes);
-                ep.compatibleHandleTypes = mem_types_to_win32(ep.compatibleHandleTypes);
+                if (req_win32_ht) {
+                    auto map_one = [&](VkExternalMemoryHandleTypeFlags f) {
+                        bool had_fd = (f & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
+                        f &= ~LINUX_MEM_HIDE_BITS;
+                        if (had_fd) f |= req_win32_ht;
+                        return f;
+                    };
+                    ep.exportFromImportedHandleTypes = map_one(ep.exportFromImportedHandleTypes);
+                    ep.compatibleHandleTypes = map_one(ep.compatibleHandleTypes);
+                } else {
+                    ep.exportFromImportedHandleTypes = mem_types_to_win32(ep.exportFromImportedHandleTypes);
+                    ep.compatibleHandleTypes = mem_types_to_win32(ep.compatibleHandleTypes);
+                }
             }
         }
     }
@@ -2097,10 +2125,31 @@ static void ext_semaphore_props_impl(PFN_vkGetPhysicalDeviceExternalSemaphorePro
         return;
     }
     VkPhysicalDeviceExternalSemaphoreInfo c = *info;
-    if (c.handleType & WIN32_SEM_ALL_BITS) c.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkExternalSemaphoreHandleTypeFlags req_win32_ht = (info->handleType & WIN32_SEM_ALL_BITS);
+    if (req_win32_ht) c.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
     real_fn(pd, &c, props);
-    props->exportFromImportedHandleTypes = sem_types_to_win32(props->exportFromImportedHandleTypes);
-    props->compatibleHandleTypes = sem_types_to_win32(props->compatibleHandleTypes);
+    if (req_win32_ht) {
+        if (props->externalSemaphoreFeatures == 0) {
+            /* Software ICDs (e.g. lavapipe) expose VK_KHR_external_semaphore_fd without OPAQUE_FD_BIT;
+             * Titania backs those Win32 semaphore handles via KMT sync objects so DXVK/D3D11/Vulkan work. */
+            props->externalSemaphoreFeatures = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+                                               VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+            props->exportFromImportedHandleTypes = req_win32_ht;
+            props->compatibleHandleTypes = req_win32_ht;
+        } else {
+            auto map_one = [&](VkExternalSemaphoreHandleTypeFlags f) {
+                bool had_fd = (f & VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
+                f &= ~LINUX_SEM_HIDE_BITS;
+                if (had_fd) f |= req_win32_ht;
+                return f;
+            };
+            props->exportFromImportedHandleTypes = map_one(props->exportFromImportedHandleTypes);
+            props->compatibleHandleTypes = map_one(props->compatibleHandleTypes);
+        }
+    } else {
+        props->exportFromImportedHandleTypes = sem_types_to_win32(props->exportFromImportedHandleTypes);
+        props->compatibleHandleTypes = sem_types_to_win32(props->compatibleHandleTypes);
+    }
 }
 static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceExternalSemaphoreProperties(
     VkPhysicalDevice pd, const VkPhysicalDeviceExternalSemaphoreInfo *info, VkExternalSemaphoreProperties *props)
@@ -2376,10 +2425,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
             if ((!is_nt && !is_kmt) || import_fd >= 0) {
                 if (import_fd >= 0) close(import_fd);
+                if (meta.nt_obj) { tt_object_release(meta.nt_obj); meta.nt_obj = nullptr; }
                 if (out) *out = VK_NULL_HANDLE;
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
-            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, iw->name, is_nt, &imported_km);
+            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, iw->name, is_nt, &imported_km, is_nt ? &meta.nt_obj : nullptr);
             if (import_fd < 0) { if (out) *out = VK_NULL_HANDLE; return VK_ERROR_INVALID_EXTERNAL_HANDLE; }
             track_mem = true;
             imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
@@ -2392,10 +2442,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             bool is_kmt = ext_single_bit_in(ht, NV_MEM_KMT_BITS);
             if ((!is_nt && !is_kmt) || !iw->handle || import_fd >= 0) {
                 if (import_fd >= 0) close(import_fd);
+                if (meta.nt_obj) { tt_object_release(meta.nt_obj); meta.nt_obj = nullptr; }
                 if (out) *out = VK_NULL_HANDLE;
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
-            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, NULL, is_nt, &imported_km);
+            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, NULL, is_nt, &imported_km, is_nt ? &meta.nt_obj : nullptr);
             if (import_fd < 0) { if (out) *out = VK_NULL_HANDLE; return VK_ERROR_INVALID_EXTERNAL_HANDLE; }
             track_mem = true;
             imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
@@ -2409,11 +2460,21 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     VkResult r = real_fn(dev, &c, NULL, out);
     if (r != VK_SUCCESS) {
         if (import_fd >= 0) close(import_fd);
+        if (meta.nt_obj) { tt_object_release(meta.nt_obj); meta.nt_obj = nullptr; }
         if (out) *out = VK_NULL_HANDLE;
         return r;
     }
     /* On VK_SUCCESS, Vulkan takes ownership of import_fd. */
     if (track_mem && out && *out != VK_NULL_HANDLE) {
+        if (meta.nt_obj) {
+            /* Keep the named NT shared resource alive in the NT namespace until vkFreeMemory
+             * (matching Windows ICD handle-hold lifetime semantics). */
+            tt_object *imp_obj = meta.nt_obj;
+            meta.nt_obj = nullptr;
+            HANDLE ih = tt_handle_alloc_access(imp_obj, 0);
+            if (ih) meta.imp_nt_handle = ih;
+            else tt_object_release(imp_obj);
+        }
         if (imported_km) {
             meta.keyed_mutex = std::move(imported_km);
         } else {
@@ -2428,6 +2489,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
         auto *m = ext_mem_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);
         __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+    } else if (meta.nt_obj) {
+        tt_object_release(meta.nt_obj);
+        meta.nt_obj = nullptr;
     }
     return r;
 }
@@ -2437,6 +2501,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
     (void)a;
     UINT kmt_h = 0;
     tt_object *drop_nt = nullptr;
+    HANDLE drop_imp_h = NULL;
     std::shared_ptr<kmt_mutex_obj> drop_km;
     if (mem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_mem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         tt::ScopedLock l(vk_lock);
@@ -2445,6 +2510,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
         if (it != m->end()) {
             kmt_h = it->second.kmt_handle;
             drop_nt = it->second.nt_obj;
+            drop_imp_h = it->second.imp_nt_handle;
             drop_km = std::move(it->second.keyed_mutex);
             m->erase(it);
             __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
@@ -2452,6 +2518,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
     }
     __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
     if (drop_nt) tt_object_release(drop_nt);
+    if (drop_imp_h) tt_handle_close(drop_imp_h);
     drop_km.reset();
     if (kmt_h) tt_kmt_release_vk_memory_kmt(kmt_h);
 }
@@ -2506,12 +2573,38 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             meta.access = ew->dwAccess;
             ext_copy_sa(ew->pAttributes, &meta.inherit, &meta.sd_raw);
         } else {
+            if (s->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+                meta.initial_value = ((const VkSemaphoreTypeCreateInfo *)s)->initialValue;
             ext_append_cloned_pnext(s, bufs, &tail);
         }
     }
     *tail = after_last;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)after_last; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+            meta.initial_value = ((const VkSemaphoreTypeCreateInfo *)s)->initialValue;
+            break;
+        }
+    }
 
     VkResult r = real_fn(dev, &c, NULL, out);
+    if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE && meta.export_types != 0) {
+        /* Host ICD lacks OPAQUE_FD_BIT for this semaphore type (e.g. lavapipe): create a local host
+         * semaphore and synthesize the Win32/KMT sync handle in Titania. */
+        VkSemaphoreCreateInfo c2 = *ci;
+        c2.pNext = NULL;
+        const void **t2 = &c2.pNext;
+        std::deque<std::vector<char>> bufs2;
+        int j = 0;
+        for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && j <= last_mod; s = s->pNext, j++) {
+            if (s->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO ||
+                s->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR)
+                continue;
+            ext_append_cloned_pnext(s, bufs2, &t2);
+        }
+        *t2 = after_last;
+        r = real_fn(dev, &c2, NULL, out);
+        if (r == VK_SUCCESS) meta.sw_sem = true;
+    }
     if (r != VK_SUCCESS) { if (out) *out = VK_NULL_HANDLE; return r; }
     if ((has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
         tt::ScopedLock l(vk_lock);
@@ -2829,6 +2922,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
     tt_object *dup_nt = nullptr;
     DWORD dup_acc = 0;
     UINT cached_kmt = 0;
+    bool sw_sem = false;
+    uint64_t init_val = 0;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
@@ -2836,6 +2931,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         /* Do not forward non-exportable semaphores to host vkGetSemaphoreFdKHR (Mesa/lavapipe jumps to NULL
          * when export_opaque_fd is absent on a non-exportable timeline semaphore). */
         if (it == m->end() || !(it->second.export_types & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        sw_sem = it->second.sw_sem;
+        init_val = it->second.initial_value;
         if (!is_nt && it->second.kmt_handle) {
             cached_kmt = it->second.kmt_handle;
         } else if (is_nt && it->second.nt_obj) {
@@ -2861,15 +2958,21 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         return VK_SUCCESS;
     }
 
-    VkSemaphoreGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, NULL, info->semaphore, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT };
     int fd = -1;
-    VkResult r = d.get_semaphore_fd(dev, &fi, &fd);
-    if (r != VK_SUCCESS) return r;
+    if (sw_sem) {
+        fd = eventfd(0, EFD_CLOEXEC);
+        if (fd < 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    } else {
+        VkSemaphoreGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, NULL, info->semaphore, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT };
+        VkResult r = d.get_semaphore_fd(dev, &fi, &fd);
+        if (r != VK_SUCCESS) return r;
+    }
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
     if (!tt_kmt_export_vk_semaphore_sd(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit,
-                                       sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h)) {
+                                       sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h,
+                                       sw_sem, init_val)) {
         if (is_nt && !name.empty()) {
             tt::ScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
@@ -2941,8 +3044,13 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
     ext_win32_dev d = {};
     if (!ext_win32_dev_lookup(dev, &d) || !d.ext_sem_win32 || !d.import_semaphore_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
 
-    int fd = tt_kmt_dup_vk_semaphore_fd(info->handle, info->name, is_nt);
+    bool is_sw_sem = false;
+    int fd = tt_kmt_dup_vk_semaphore_fd(info->handle, info->name, is_nt, &is_sw_sem);
     if (fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    if (is_sw_sem) {
+        close(fd);
+        return VK_SUCCESS;
+    }
 
     VkImportSemaphoreFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, info->semaphore, info->flags,
                                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT, fd };

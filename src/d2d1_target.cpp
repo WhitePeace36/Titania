@@ -408,7 +408,8 @@ struct RT {
                 float g = fabsf(width_) * reach;
                 vis = { vis.left - g, vis.top - g, vis.right + g, vis.bottom + g };
             } else has_vis = false;
-            flatten(path, IDENTITY, tol, lines, true);
+            /* Measure Bezier flatness in device space so non-uniform DPI/transforms do not over-subdivide or under-subdivide axes. */
+            flatten(path, IDENTITY, 0.1f, lines, true, SIZE_MAX, false, &m);
             stroke(lines, width_, sp, tol, polys, has_vis ? &vis : nullptr);
             for (Poly &q : polys) for (Pt &pt : q.p) pt = apply(m, pt);
         } else {

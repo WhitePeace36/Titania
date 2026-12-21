@@ -7279,3 +7279,14 @@ src/mfengine.cpp               ^conf_media_sapi_1434\b
 src/mftransform.cpp            ^conf_media_sapi_1434\b
 src/wmvcore.cpp                ^conf_media_sapi_1434\b
 tests/test_conf_media_sapi_1434.c ^conf_media_sapi_1434\b
+src/d2d1.h                     ^test_conf_gfx_d3dkmt_gl_1434\b
+src/d2d1_effect.cpp            ^test_conf_gfx_d3dkmt_gl_1434\b
+src/d2d1_geom.cpp              ^test_conf_gfx_d3dkmt_gl_1434\b
+src/d2d1_target.cpp            ^test_conf_gfx_d3dkmt_gl_1434\b
+src/ddraw.cpp                  ^test_conf_gfx_d3dkmt_gl_1434\b
+src/devenum.cpp                ^test_conf_gfx_d3dkmt_gl_1434\b
+src/gdi_region.cpp             ^test_conf_gfx_d3dkmt_gl_1434\b
+src/opengl.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
+src/vulkan.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
+src/d3dkmt.cpp                 ^test_conf_gfx_d3dkmt_gl_1434\b
+tests/test_conf_gfx_d3dkmt_gl_1434.c ^test_conf_gfx_d3dkmt_gl_1434\b

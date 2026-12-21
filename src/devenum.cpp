@@ -1421,6 +1421,7 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 3: return read_drv_str("DriverVersion", drv.version);
         case 4: return read_drv_str("DriverDesc", i.desc.empty() ? "Generic Device" : i.desc);
         case 5: return read_drv_str("InfPath", drv.inf);
+        case 8: return read_drv_str("MatchingDeviceId", !i.hwids.empty() ? i.hwids[0] : (n.kind == K_ADAPTER ? "root\\basicdisplay" : n.id));
         case 9: return read_drv_str("ProviderName", drv.provider);
         }
         return false;

@@ -58,13 +58,13 @@ void path_rounded_rect(Path &p, const D2D1_ROUNDED_RECT &rr)
     float kx = rx * (1 - KAPPA), ky = ry * (1 - KAPPA);
     Figure f;
     f.pts.push_back({ l + rx, t });
-    fig_line(f, { R - rx, t });
+    if (R - rx > l + rx) fig_line(f, { R - rx, t });
     fig_bezier(f, { R - kx, t }, { R, t + ky }, { R, t + ry });
-    fig_line(f, { R, B - ry });
+    if (B - ry > t + ry) fig_line(f, { R, B - ry });
     fig_bezier(f, { R, B - ky }, { R - kx, B }, { R - rx, B });
-    fig_line(f, { l + rx, B });
+    if (R - rx > l + rx) fig_line(f, { l + rx, B });
     fig_bezier(f, { l + kx, B }, { l, B - ky }, { l, B - ry });
-    fig_line(f, { l, t + ry });
+    if (B - ry > t + ry) fig_line(f, { l, t + ry });
     fig_bezier(f, { l, t + ky }, { l + kx, t }, { l + rx, t });
     f.closed = true;
     p.figs.push_back(std::move(f));
@@ -105,9 +105,13 @@ void path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a)
 }
 
 /* ---- flattening ---- */
-static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
+static void flatten_bezier(std::vector<Pt> &out, std::vector<uint8_t> *smooth, Pt p0, Pt p1, Pt p2, Pt p3, float tol, const Mat *metric = nullptr)
 {
     Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
+    if (metric) {
+        d1 = { metric->_11 * d1.x + metric->_21 * d1.y, metric->_12 * d1.x + metric->_22 * d1.y };
+        d2 = { metric->_11 * d2.x + metric->_21 * d2.y, metric->_12 * d2.x + metric->_22 * d2.y };
+    }
     float dd = fmaxf(len(d1), len(d2));
     float nf = ceilf(sqrtf(dd * 0.75f / tol));   /* NaN/huge clamp in float: the int cast of either is undefined */
     /* at least two pieces: a tiny quarter ellipse as one chord loses a third of its area (a
@@ -141,7 +145,14 @@ static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, fl
 {
     simplify_bezier_rec(out, p0, p1, p2, p3, tol, 0);
 }
-void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points, bool pow2)
+static bool unit_dir(Pt d, Pt &out)
+{
+    float l = len(d);
+    if (!(l > 1e-7f) || !isfinite(l)) return false;
+    out = { d.x / l, d.y / l };
+    return true;
+}
+void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points, bool pow2, const Mat *metric)
 {
     if (!(tol > 0)) tol = 0.25f;
     size_t total = 0;   /* in the figures before */
@@ -154,23 +165,47 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
         cur.closed = f.closed;
         cur.p.push_back(start);
         bool split = false;
+        bool prev_has_tan = false, prev_curve = false;
+        bool first_has_tan = false, first_curve = false;
+        Pt prev_tout = { 0, 0 }, first_tin = { 0, 0 };
         size_t i = 1;
         for (uint8_t s : f.segs) {
             bool unstroked = for_stroke && (s & SEG_UNSTROKED);
             Pt end;
+            Pt cur_tin = { 0, 0 }, cur_tout = { 0, 0 };
+            bool cur_has_tin = false, cur_has_tout = false, cur_curve = false;
+            size_t jidx = cur.p.size() - 1;
             if ((s & 0x7f) == SEG_BEZIER) {
                 if (i + 2 >= f.pts.size()) break;
                 Pt a = apply(m, f.pts[i]), b = apply(m, f.pts[i + 1]);
                 end = apply(m, f.pts[i + 2]);
+                cur_curve = true;
+                if (!unstroked) {
+                    cur_has_tin = unit_dir(a - last, cur_tin) || unit_dir(b - last, cur_tin) || unit_dir(end - last, cur_tin);
+                    cur_has_tout = unit_dir(end - b, cur_tout) || unit_dir(end - a, cur_tout) || unit_dir(end - last, cur_tout);
+                }
                 if (unstroked) {}
                 else if (pow2) simplify_bezier(cur.p, last, a, b, end, tol);
-                else flatten_bezier(cur.p, for_stroke ? &cur.smooth : nullptr, last, a, b, end, tol);
+                else flatten_bezier(cur.p, for_stroke ? &cur.smooth : nullptr, last, a, b, end, tol, metric);
                 i += 3;
             } else {
                 if (i >= f.pts.size()) break;
                 end = apply(m, f.pts[i]);
-                if (!unstroked) { cur.p.push_back(end); if (!cur.smooth.empty()) cur.smooth.push_back(0); }
+                if (!unstroked) {
+                    cur_has_tin = cur_has_tout = unit_dir(end - last, cur_tin);
+                    cur_tout = cur_tin;
+                    cur.p.push_back(end);
+                    if (!cur.smooth.empty()) cur.smooth.push_back(0);
+                }
                 i++;
+            }
+            if (!unstroked) {
+                if (for_stroke && !pow2 && prev_has_tan && cur_has_tin && (prev_curve || cur_curve) && dot(prev_tout, cur_tin) > 0.9999f) {
+                    if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                    cur.smooth[jidx] = 1;
+                }
+                if (!first_has_tan && cur_has_tin) { first_has_tan = true; first_tin = cur_tin; first_curve = cur_curve; }
+                if (cur_has_tout) { prev_has_tan = true; prev_tout = cur_tout; prev_curve = cur_curve; }
             }
             if (unstroked) {
                 /* the stroke breaks here: what came before is an open piece */
@@ -179,6 +214,7 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 cur.smooth.clear();
                 cur.p.push_back(end);
                 split = true;
+                prev_has_tan = false; prev_curve = false;
             }
             last = end;
             if (total + cur.p.size() > max_points) { out.push_back(std::move(cur)); return; }
@@ -186,6 +222,23 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
         if (split) {
             cur.closed = false;
             if (f.closed) cur.p.push_back(start);   /* the implicit closing line */
+        } else if (for_stroke && !pow2 && f.closed && cur.p.size() > 1) {
+            /* closing segment from last to start if not already closed at start */
+            Pt close_tan = { 0, 0 };
+            bool has_close = unit_dir(start - last, close_tan);
+            if (has_close) {
+                if (prev_has_tan && prev_curve && dot(prev_tout, close_tan) > 0.9999f) {
+                    if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                    cur.smooth.back() = 1;
+                }
+                if (first_has_tan && first_curve && dot(close_tan, first_tin) > 0.9999f) {
+                    if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                    cur.smooth[0] = 1;
+                }
+            } else if (prev_has_tan && first_has_tan && (prev_curve || first_curve) && dot(prev_tout, first_tin) > 0.9999f) {
+                if (cur.smooth.size() < cur.p.size()) cur.smooth.resize(cur.p.size(), 0);
+                cur.smooth[0] = 1;
+            }
         }
         total += cur.p.size();
         out.push_back(std::move(cur));
@@ -223,18 +276,19 @@ static void add_cap(std::vector<Pt> &out, Pt p, Pt d, float hw, UINT32 cap, floa
     out.push_back(p + n);
 }
 /* the outer side of a bend at v, from the end of one segment's edge to the start of the next one's */
-static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, float tol, bool allow_180_miter = true)
+static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, float tol, bool smooth = false)
 {
     float cr = cross(d0, d1), dt = dot(d0, d1), sg = cr > 0 ? -1.f : 1.f;
     Pt a = v + perp(d0) * (hw * sg), b = v + perp(d1) * (hw * sg);
     out.push_back(a);
-    if (s.join == D2D1_LINE_JOIN_ROUND) add_arc(out, v, a - v, -sg * atan2f(fabsf(cr), dt), tol);   /* straight back, cr is 0 of either sign: the side decides */
+    if (smooth) {
+        /* G1-smooth curve vertex: never miter past R+hw; round arc stays within radius hw */
+        if (dt > -0.9999f) add_arc(out, v, a - v, -sg * atan2f(fabsf(cr), dt), tol);
+    } else if (s.join == D2D1_LINE_JOIN_ROUND) add_arc(out, v, a - v, -sg * atan2f(fabsf(cr), dt), tol);   /* straight back, cr is 0 of either sign: the side decides */
     else if (s.join == D2D1_LINE_JOIN_MITER && dt < -0.9999f) {
-        if (allow_180_miter) {
-            float limit = fmaxf(s.miter_limit, 1) * hw;
-            out.push_back(a + d0 * limit);
-            out.push_back(b + d0 * limit);
-        }
+        float limit = fmaxf(s.miter_limit, 1) * hw;
+        out.push_back(a + d0 * limit);
+        out.push_back(b + d0 * limit);
     } else if (s.join != D2D1_LINE_JOIN_BEVEL && dt >= -0.9999f) {
         Pt mo = (perp(d0) + perp(d1)) * (hw * sg / (1 + dt)), m = v + mo;
         float ml = len(mo), limit = fmaxf(s.miter_limit, 1) * hw, da = dot(a - v, mo) / ml;
@@ -307,13 +361,16 @@ static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool
         float cr = cross(a.d, b.d), dt = dot(a.d, b.d);
         if (fabsf(cr) < 1e-6f && dt > 0) { side[0].push_back(v - o); side[1].push_back(v + o); continue; }   /* straight on */
         int in = cr > 0;
-        add_join(side[!in], v, a.d, b.d, hw, s, tol, !sm[i]);
+        add_join(side[!in], v, a.d, b.d, hw, s, tol, sm[i] != 0);
         /* inner side: where the two edges meet, if both are long enough (also for the corner that is cut off).
          * Otherwise through v: that covers the same area, only with an overlap */
         float cut = hw * fabsf(cr) / (1 + dt), need = fmaxf(cut, hw * fabsf(cr));
         Pt o0 = perp(a.d) * hw;
         if (!in) { o = o * -1; o0 = o0 * -1; }
-        if (dt >= -0.9999f && need <= a.len && need <= b.len && a.used[in] + cut <= a.len * 1.0001f && b.used[in] + cut <= b.len * 1.0001f) {
+        if (sm[i]) {
+            side[in].push_back(v + o0);
+            side[in].push_back(v + o);
+        } else if (dt >= -0.9999f && need <= a.len && need <= b.len && a.used[in] + cut <= a.len * 1.0001f && b.used[in] + cut <= b.len * 1.0001f) {
             a.used[in] += cut; b.used[in] += cut;
             side[in].push_back(v + (o0 + o) * (1 / (1 + dt)));
         } else { side[in].push_back(v + o0); side[in].push_back(v); side[in].push_back(v + o); }

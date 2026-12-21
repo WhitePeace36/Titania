@@ -1566,15 +1566,25 @@ public:
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
         if (!buf || !size || size > (64u << 20) || !tt_mem_readable(buf, size)) return E_INVALIDARG;
         GUID g = *pid;
+        {
+            FLock l(dev_->factory);
+            for (const auto &s : dev_->loaded_shaders) if (s.id == g) return S_OK;
+        }
         std::vector<BYTE> copy(buf, buf + size);
         if (!dxbc_is_stage(copy.data(), size, stage)) return E_INVALIDARG;
-        FLock l(dev_->factory);
-        for (const auto &s : dev_->loaded_shaders) if (s.id == g) return S_OK;
         void *ps = nullptr;
         if (stage == 0 && dev_->dev) {
             if (FAILED(d3d::create_ps(dev_->dev, copy.data(), size, &ps))) ps = nullptr;
         }
-        dev_->loaded_shaders.push_back({ g, stage, ps });
+        bool dup = false;
+        {
+            FLock l(dev_->factory);
+            for (const auto &s : dev_->loaded_shaders) {
+                if (s.id == g) { dup = true; break; }
+            }
+            if (!dup) dev_->loaded_shaders.push_back({ g, stage, ps });
+        }
+        if (dup && ps) static_cast<tt::IUnknown *>(ps)->Release();
         return S_OK;
     }
     HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 0); }

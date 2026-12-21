@@ -2033,15 +2033,17 @@ ULONG surf_addref(Surface *s) { return (ULONG)__atomic_add_fetch(&s->root->refs,
 ULONG surf_iface_addref(Surface *s, int ver)
 {
     Surface *r = s->root;
+    Surface *cnt = (ver == 7) ? r : s;
     LONG tr = __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
-    LONG ir = __atomic_add_fetch(&r->iface_refs[ver_index(ver)], 1, __ATOMIC_ACQ_REL);
+    LONG ir = __atomic_add_fetch(&cnt->iface_refs[ver_index(ver)], 1, __ATOMIC_ACQ_REL);
     return (ULONG)(r->dd->ex ? tr : ir);
 }
 ULONG surf_release_impl(Surface *s, int iface_ver)
 {
     Surface *r = s->root;
+    Surface *cnt = (iface_ver == 7) ? r : s;
     bool ex = r->dd->ex;
-    LONG ir = iface_ver ? __atomic_sub_fetch(&r->iface_refs[ver_index(iface_ver)], 1, __ATOMIC_ACQ_REL) : 0;
+    LONG ir = iface_ver ? __atomic_sub_fetch(&cnt->iface_refs[ver_index(iface_ver)], 1, __ATOMIC_ACQ_REL) : 0;
     LONG n = __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
     if (!n) {
         DirectDraw *d = nullptr;
@@ -2066,7 +2068,7 @@ ULONG surf_release_impl(Surface *s, int iface_ver)
         for (tt::IUnknown *u : out_unks) u->Release();
         if (d && rv) dd_iface_release(d, rv);
     }
-    LONG ret = (!iface_ver || ex) ? n : ir;
+    LONG ret = !n ? 0 : (!iface_ver || ex) ? n : ir;
     return (ULONG)(ret < 0 ? 0 : ret);
 }
 ULONG surf_release(Surface *s) { return surf_release_impl(s, 0); }

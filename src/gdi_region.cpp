@@ -1,5 +1,6 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include "xwindow.h"
 #include <memory>
 #include <new>
 
@@ -910,7 +911,16 @@ static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
         return h;
     }
     tt_window *w = tt_window_get(hwnd);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
+    if (!w) {
+        if (tt_xwin_owner(hwnd, nullptr)) {
+            gdi_dc *dc = new_dc(1);
+            dc->hwnd = hwnd; dc->whole_window = whole;
+            dc->owner_thread = pthread_self();
+            return (HDC)gdi_add(dc);
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
     bool is_own = !whole && w->cls && (w->cls->style & 0x20);   /* CS_OWNDC */
     bool is_cls = !whole && !is_own && w->cls && (w->cls->style & 0x40);   /* CS_CLASSDC */
     bool rtl = (w->exstyle & 0x400000u /* WS_EX_LAYOUTRTL */) != 0;

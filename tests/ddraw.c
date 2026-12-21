@@ -282,10 +282,12 @@ static void test_fullscreen(DWORD hold, int popup)
     hr_is(IDirectDrawSurface_GetAttachedSurface(back, &caps, &s), DD_OK);
     ok(s == front, "back's attached surface is the front");
     if (s) IDirectDrawSurface_Release(s);
-    /* the back buffer counts its references on the front (one complex surface) */
-    ULONG r0 = refs((IUnknown *)front);
+    /* Win11 IDirectDrawSurface (v1): each surface in a complex chain tracks its own interface refcount
+     * (ddraw1.c:6378/6421/6441/6444); only IDirectDrawSurface7 counts all chain refs on the root. */
+    ULONG r0 = refs((IUnknown *)front), b0 = refs((IUnknown *)back);
     IDirectDrawSurface_AddRef(back);
-    ok(refs((IUnknown *)front) == r0 + 1, "back buffer references count on the front");
+    ok(refs((IUnknown *)front) == r0 && refs((IUnknown *)back) == b0 + 1,
+       "v1 back buffer AddRef counts on back (%lu->%lu) without changing front (%lu)", b0, refs((IUnknown *)back), r0);
     IDirectDrawSurface_Release(back);
     DDSURFACEDESC d = { sizeof d };
     hr_is(IDirectDrawSurface_GetSurfaceDesc(front, &d), DD_OK);
