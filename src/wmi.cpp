@@ -3329,7 +3329,7 @@ public:
     HRESULT WINAPI CompareTo(LONG flags, IWbemClassObject *other) override
     {
         (void)flags;
-        if (!other) return WBEM_E_INVALID_PARAMETER;
+        if (!other || !tt_probe_com_iface(other, 5, true)) return WBEM_E_INVALID_PARAMETER;
         if (other == static_cast<IWbemClassObject *>(this)) return WBEM_S_SAME;
         struct prop_snap { std::string name; int cim; std::string s; long long n; bool null; double d; };
         std::string my_cls;
@@ -3343,19 +3343,23 @@ public:
         unlock_obj();
 
         VARIANT vc; tt_VariantInit(&vc);
-        if (FAILED(other->Get((LPCWSTR)u"__CLASS", 0, &vc, nullptr, nullptr))) return WBEM_S_DIFFERENT;
+        HRESULT ghr;
+        { tt::AppCall app; ghr = other->Get((LPCWSTR)u"__CLASS", 0, &vc, nullptr, nullptr); }
+        if (FAILED(ghr)) return WBEM_S_DIFFERENT;
         std::string ocls = vc.vt == VT_BSTR ? u8(vc.bstrVal) : "";
         tt_VariantClear(&vc);
         if (!ieq(my_cls, ocls)) return WBEM_S_DIFFERENT;
 
         VARIANT vg; tt_VariantInit(&vg);
-        if (SUCCEEDED(other->Get((LPCWSTR)u"__GENUS", 0, &vg, nullptr, nullptr))) {
+        { tt::AppCall app; ghr = other->Get((LPCWSTR)u"__GENUS", 0, &vg, nullptr, nullptr); }
+        if (SUCCEEDED(ghr)) {
             bool match_g = (vg.vt != VT_I4) || (vg.lVal == my_genus);
             tt_VariantClear(&vg);
             if (!match_g) return WBEM_S_DIFFERENT;
         }
         VARIANT vp; tt_VariantInit(&vp);
-        if (SUCCEEDED(other->Get((LPCWSTR)u"__PROPERTY_COUNT", 0, &vp, nullptr, nullptr))) {
+        { tt::AppCall app; ghr = other->Get((LPCWSTR)u"__PROPERTY_COUNT", 0, &vp, nullptr, nullptr); }
+        if (SUCCEEDED(ghr)) {
             bool match_c = (vp.vt != VT_I4) || ((size_t)vp.lVal == my_props.size());
             tt_VariantClear(&vp);
             if (!match_c) return WBEM_S_DIFFERENT;
@@ -3365,7 +3369,8 @@ public:
             prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {} };
             VARIANT ov; tt_VariantInit(&ov);
             std::u16string pn = u16(ps.name);
-            if (FAILED(other->Get((LPCWSTR)pn.c_str(), 0, &ov, nullptr, nullptr))) return WBEM_S_DIFFERENT;
+            { tt::AppCall app; ghr = other->Get((LPCWSTR)pn.c_str(), 0, &ov, nullptr, nullptr); }
+            if (FAILED(ghr)) return WBEM_S_DIFFERENT;
             VARIANT mv; fill_variant(tmp, &mv);
             bool same = (mv.vt == ov.vt);
             if (same) {
@@ -3905,10 +3910,11 @@ public:
     }
     HRESULT WINAPI CopyProxy(tt::IUnknown *proxy, tt::IUnknown **copy) override
     {
-        if (copy) *copy = nullptr;
-        if (!proxy || !copy) return E_INVALIDARG;
+        if (!copy || !tt_mem_writable(copy, sizeof(*copy))) return E_INVALIDARG;
+        *copy = nullptr;
+        if (!proxy || !tt_probe_com_iface(proxy, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; proxy->AddRef(); }
         *copy = proxy;
-        proxy->AddRef();
         return S_OK;
     }
 };
@@ -3970,12 +3976,12 @@ public:
     }
     HRESULT WINAPI NextAsync(ULONG count, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
         com_hold<Enumerator> self(this);
-        sink->AddRef();
+        { tt::AppCall app; sink->AddRef(); }
         if (err_ != S_OK) {
-            sink->SetStatus(WBEM_STATUS_COMPLETE, err_, nullptr, nullptr);
-            sink->Release();
+            { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, err_, nullptr, nullptr); }
+            { tt::AppCall app; sink->Release(); }
             return S_OK;
         }
         size_t start = 0, take = 0;
@@ -3998,20 +4004,20 @@ public:
                     pthread_mutex_lock(&lock_);
                     if (pos_ == start + take) pos_ = start;
                     pthread_mutex_unlock(&lock_);
-                    sink->Release();
+                    { tt::AppCall app; sink->Release(); }
                     return WBEM_E_OUT_OF_MEMORY;
                 }
                 batch.push_back(co);
                 n++;
             }
             if (!batch.empty()) {
-                sink->Indicate((LONG)batch.size(), batch.data());
+                { tt::AppCall app; sink->Indicate((LONG)batch.size(), batch.data()); }
                 for (IWbemClassObject *o : batch) o->Release();
             }
         }
         HRESULT done_hr = (n == count) ? S_OK : WBEM_S_FALSE;
-        sink->SetStatus(WBEM_STATUS_COMPLETE, done_hr, nullptr, nullptr);
-        sink->Release();
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, done_hr, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
     HRESULT WINAPI Clone(IEnumWbemClassObject **e) override
@@ -4360,8 +4366,9 @@ class Services final : public tt::Com<Services, IWbemServices> {
     }
     void deliver_async(IWbemObjectSink *sink, LONG flags, HRESULT query_hr, std::vector<object> &&objs)
     {
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return;
         com_hold<Services> self(this);
-        sink->AddRef();
+        { tt::AppCall app; sink->AddRef(); }
         auto op = std::make_shared<async_op>(async_op{ sink, false });
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
@@ -4381,8 +4388,10 @@ class Services final : public tt::Com<Services, IWbemServices> {
         bool ok = tt_seh_guard([](void *arg) {
             DeliverCtx *c = (DeliverCtx *)arg;
             if (SUCCEEDED(c->query_hr)) {
-                if (c->flags & WBEM_FLAG_SEND_STATUS)
+                if (c->flags & WBEM_FLAG_SEND_STATUS) {
+                    tt::AppCall app;
                     c->sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
+                }
                 for (size_t i = 0; i < c->objs->size(); i++) {
                     pthread_mutex_lock(&c->svc->async_lock_);
                     bool cancelled = (*c->op)->cancelled;
@@ -4390,7 +4399,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     if (cancelled) { c->final_hr = WBEM_E_CALL_CANCELLED; break; }
                     c->cur = new ClassObject(std::move((*c->objs)[i]));
                     IWbemClassObject *o = c->cur;
-                    c->sink->Indicate(1, &o);
+                    { tt::AppCall app; c->sink->Indicate(1, &o); }
                     c->cur->Release();
                     c->cur = nullptr;
                 }
@@ -4406,10 +4415,12 @@ class Services final : public tt::Com<Services, IWbemServices> {
             struct StatusCtx { IWbemObjectSink *sink; HRESULT hr; } sctx{ sink, ctx.final_hr };
             tt_seh_guard([](void *arg) {
                 StatusCtx *s = (StatusCtx *)arg;
+                tt::AppCall app;
                 s->sink->SetStatus(WBEM_STATUS_COMPLETE, s->hr, nullptr, nullptr);
             }, &sctx, nullptr, nullptr, &ex);
         }
         tt_seh_guard([](void *arg) {
+            tt::AppCall app;
             ((IWbemObjectSink *)arg)->Release();
         }, sink, nullptr, nullptr, &ex);
     }
@@ -4514,7 +4525,7 @@ public:
     }
     HRESULT WINAPI GetObjectAsync(BSTR path, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
         com_hold<Services> self(this);
         ClassObject *co = nullptr;
         HRESULT hr;
@@ -4526,7 +4537,7 @@ public:
         } else {
             hr = resolve_object_path(path, &co);
         }
-        sink->AddRef();
+        { tt::AppCall app; sink->AddRef(); }
         auto op = std::make_shared<async_op>(async_op{ sink, false });
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
@@ -4544,8 +4555,10 @@ public:
         bool ok = tt_seh_guard([](void *arg) {
             ObjCtx *c = (ObjCtx *)arg;
             if (SUCCEEDED(c->hr)) {
-                if (c->flags & WBEM_FLAG_SEND_STATUS)
+                if (c->flags & WBEM_FLAG_SEND_STATUS) {
+                    tt::AppCall app;
                     c->sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
+                }
                 pthread_mutex_lock(&c->svc->async_lock_);
                 bool cancelled = (*c->op)->cancelled;
                 pthread_mutex_unlock(&c->svc->async_lock_);
@@ -4553,7 +4566,7 @@ public:
                     c->final_hr = WBEM_E_CALL_CANCELLED;
                 } else if (c->co) {
                     IWbemClassObject *o = c->co;
-                    c->sink->Indicate(1, &o);
+                    { tt::AppCall app; c->sink->Indicate(1, &o); }
                     pthread_mutex_lock(&c->svc->async_lock_);
                     if ((*c->op)->cancelled) c->final_hr = WBEM_E_CALL_CANCELLED;
                     pthread_mutex_unlock(&c->svc->async_lock_);
@@ -4566,10 +4579,12 @@ public:
             struct StatusCtx { IWbemObjectSink *sink; HRESULT hr; } sctx{ sink, ctx.final_hr };
             tt_seh_guard([](void *arg) {
                 StatusCtx *s = (StatusCtx *)arg;
+                tt::AppCall app;
                 s->sink->SetStatus(WBEM_STATUS_COMPLETE, s->hr, nullptr, nullptr);
             }, &sctx, nullptr, nullptr, &ex);
         }
         tt_seh_guard([](void *arg) {
+            tt::AppCall app;
             ((IWbemObjectSink *)arg)->Release();
         }, sink, nullptr, nullptr, &ex);
         return S_OK;
@@ -4585,8 +4600,10 @@ public:
     }
     HRESULT WINAPI PutClassAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
-        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        { tt::AppCall app; sink->AddRef(); }
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
     HRESULT WINAPI DeleteClass(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
@@ -4600,8 +4617,10 @@ public:
     }
     HRESULT WINAPI DeleteClassAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
-        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        { tt::AppCall app; sink->AddRef(); }
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
     HRESULT WINAPI CreateClassEnum(BSTR, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
@@ -4616,8 +4635,10 @@ public:
     }
     HRESULT WINAPI CreateClassEnumAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
-        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_NOT_SUPPORTED, nullptr, nullptr); sink->Release();
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        { tt::AppCall app; sink->AddRef(); }
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_NOT_SUPPORTED, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
     HRESULT WINAPI PutInstance(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
@@ -4631,8 +4652,10 @@ public:
     }
     HRESULT WINAPI PutInstanceAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
-        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        { tt::AppCall app; sink->AddRef(); }
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
     HRESULT WINAPI DeleteInstance(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
@@ -4646,8 +4669,10 @@ public:
     }
     HRESULT WINAPI DeleteInstanceAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink) return WBEM_E_INVALID_PARAMETER;
-        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        if (!sink || !tt_probe_com_iface(sink, 5, true)) return WBEM_E_INVALID_PARAMETER;
+        { tt::AppCall app; sink->AddRef(); }
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
     HRESULT WINAPI CreateInstanceEnum(BSTR cls, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
@@ -4660,7 +4685,7 @@ public:
     }
     HRESULT WINAPI CreateInstanceEnumAsync(BSTR cls, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !cls) return WBEM_E_INVALID_PARAMETER;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) || !cls) return WBEM_E_INVALID_PARAMETER;
         query q; q.cls = u8(cls);
         TT_TRACE("wmi: instances async of %s\n", q.cls.c_str());
         std::vector<object> objs;
@@ -4689,7 +4714,7 @@ public:
     }
     HRESULT WINAPI ExecQueryAsync(BSTR lang, BSTR text, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
-        if (!sink || !text) return WBEM_E_INVALID_PARAMETER;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) || !text) return WBEM_E_INVALID_PARAMETER;
         if (lang && !ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         std::string t = u8(text);
         TT_TRACE("wmi: async %s\n", t.c_str());
@@ -4735,6 +4760,7 @@ public:
     HRESULT exec_method_impl(BSTR path, BSTR method, IWbemClassObject *in_params, ClassObject **out_co)
     {
         *out_co = nullptr;
+        if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
         ClassObject *target = nullptr;
         HRESULT hr = resolve_object_path(path, &target);
         if (FAILED(hr) || !target) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
@@ -4818,7 +4844,9 @@ public:
                 if (in_params) {
                     VARIANT sv;
                     tt_VariantInit(&sv);
-                    if (SUCCEEDED(in_params->Get((const WCHAR *)u"StartMode", 0, &sv, nullptr, nullptr)) && sv.vt == VT_BSTR && sv.bstrVal)
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"StartMode", 0, &sv, nullptr, nullptr); }
+                    if (SUCCEEDED(ghr) && sv.vt == VT_BSTR && sv.bstrVal)
                         smode = u8(sv.bstrVal);
                     tt_VariantClear(&sv);
                 }
@@ -4854,17 +4882,21 @@ public:
             std::u16string subkey, valname;
             if (in_params) {
                 VARIANT v;
+                HRESULT ghr;
                 tt_VariantInit(&v);
-                if (SUCCEEDED(in_params->Get((const WCHAR *)u"hDefKey", 0, &v, nullptr, nullptr))) {
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"hDefKey", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr)) {
                     if (v.vt == VT_I4 || v.vt == VT_UI4) hdef = (uint32_t)v.ulVal;
                 }
                 tt_VariantClear(&v);
                 tt_VariantInit(&v);
-                if (SUCCEEDED(in_params->Get((const WCHAR *)u"sSubKeyName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal)
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"sSubKeyName", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal)
                     subkey.assign((const char16_t *)v.bstrVal);
                 tt_VariantClear(&v);
                 tt_VariantInit(&v);
-                if (SUCCEEDED(in_params->Get((const WCHAR *)u"sValueName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal)
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"sValueName", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal)
                     valname.assign((const char16_t *)v.bstrVal);
                 tt_VariantClear(&v);
             }
@@ -5041,14 +5073,17 @@ public:
             bool has_cmd = false, has_dir = false;
             if (in_params) {
                 VARIANT v;
+                HRESULT ghr;
                 tt_VariantInit(&v);
-                if (SUCCEEDED(in_params->Get((const WCHAR *)u"CommandLine", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"CommandLine", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
                     cmd.assign((const char16_t *)v.bstrVal);
                     has_cmd = true;
                 }
                 tt_VariantClear(&v);
                 tt_VariantInit(&v);
-                if (SUCCEEDED(in_params->Get((const WCHAR *)u"CurrentDirectory", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"CurrentDirectory", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
                     dir.assign((const char16_t *)v.bstrVal);
                     has_dir = true;
                 }
@@ -5159,7 +5194,9 @@ public:
             VARIANT v;
             if (in_params) {
                 tt_VariantInit(&v);
-                if (SUCCEEDED(in_params->Get((const WCHAR *)u"Reason", 0, &v, nullptr, nullptr))) {
+                HRESULT ghr;
+                { tt::AppCall app; ghr = in_params->Get((const WCHAR *)u"Reason", 0, &v, nullptr, nullptr); }
+                if (SUCCEEDED(ghr)) {
                     if (v.vt == VT_I4 || v.vt == VT_UI4) reason = (DWORD)v.ulVal;
                 }
                 tt_VariantClear(&v);
@@ -5208,18 +5245,20 @@ public:
     HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *, IWbemClassObject *in_params, IWbemObjectSink *sink) override
     {
         size_t plen = 0, mlen = 0;
-        if (!sink || !path || !method || !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
+        if (!sink || !tt_probe_com_iface(sink, 5, true) || !path || !method ||
+            !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
             return WBEM_E_INVALID_PARAMETER;
+        if (in_params && !tt_probe_com_iface(in_params, 5, true)) return WBEM_E_INVALID_PARAMETER;
         ClassObject *co = nullptr;
         HRESULT hr = exec_method_impl(path, method, in_params, &co);
-        sink->AddRef();
+        { tt::AppCall app; sink->AddRef(); }
         if (SUCCEEDED(hr) && co) {
             IWbemClassObject *obj = co;
-            sink->Indicate(1, &obj);
+            { tt::AppCall app; sink->Indicate(1, &obj); }
         }
         if (co) co->Release();
-        sink->SetStatus(WBEM_STATUS_COMPLETE, hr, nullptr, nullptr);
-        sink->Release();
+        { tt::AppCall app; sink->SetStatus(WBEM_STATUS_COMPLETE, hr, nullptr, nullptr); }
+        { tt::AppCall app; sink->Release(); }
         return S_OK;
     }
 };
@@ -5229,11 +5268,21 @@ public:
 class SinkStub final : public tt::Com<SinkStub, IWbemObjectSink> {
     IWbemObjectSink *inner_;
 public:
-    explicit SinkStub(IWbemObjectSink *s) : inner_(s) { inner_->AddRef(); }
-    ~SinkStub() { inner_->Release(); }
+    explicit SinkStub(IWbemObjectSink *s) : inner_(s) { { tt::AppCall app; inner_->AddRef(); } }
+    ~SinkStub() { if (tt_probe_com_iface(inner_, 3, true)) { tt::AppCall app; inner_->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
-    HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override { return inner_->Indicate(count, objs); }
-    HRESULT WINAPI SetStatus(LONG flags, HRESULT hr, BSTR param, IWbemClassObject *obj) override { return inner_->SetStatus(flags, hr, param, obj); }
+    HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override
+    {
+        if (!tt_probe_com_iface(inner_, 5, true)) return WBEM_E_FAILED;
+        tt::AppCall app;
+        return inner_->Indicate(count, objs);
+    }
+    HRESULT WINAPI SetStatus(LONG flags, HRESULT hr, BSTR param, IWbemClassObject *obj) override
+    {
+        if (!tt_probe_com_iface(inner_, 5, true)) return WBEM_E_FAILED;
+        tt::AppCall app;
+        return inner_->SetStatus(flags, hr, param, obj);
+    }
 };
 
 class UnsecuredApartment final : public tt::Com<UnsecuredApartment, IWbemUnsecuredApartment> {
@@ -5244,22 +5293,31 @@ public:
     }
     HRESULT WINAPI CreateObjectStub(tt::IUnknown *object, tt::IUnknown **stub) override
     {
-        if (!object || !stub) return WBEM_E_INVALID_PARAMETER;
+        if (!stub || !tt_mem_writable(stub, sizeof(*stub))) return WBEM_E_INVALID_PARAMETER;
         *stub = nullptr;
+        if (!object || !tt_probe_com_iface(object, 3, true)) return WBEM_E_INVALID_PARAMETER;
         IWbemObjectSink *sink = nullptr;
-        if (SUCCEEDED(object->QueryInterface(IID_IWbemObjectSink, (void **)&sink)) && sink) {
+        HRESULT qhr;
+        { tt::AppCall app; qhr = object->QueryInterface(IID_IWbemObjectSink, (void **)&sink); }
+        if (SUCCEEDED(qhr) && sink) {
+            if (!tt_probe_com_iface(sink, 5, true)) {
+                if (tt_probe_com_iface(sink, 3, true)) { tt::AppCall app; sink->Release(); }
+                return WBEM_E_INVALID_PARAMETER;
+            }
             *stub = new (std::nothrow) SinkStub(sink);
-            sink->Release();
+            { tt::AppCall app; sink->Release(); }
             return *stub ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
-        object->AddRef();
+        { tt::AppCall app; object->AddRef(); }
         *stub = object;
         return S_OK;
     }
     HRESULT WINAPI CreateSinkStub(IWbemObjectSink *sink, DWORD flags, LPCWSTR reserved, IWbemObjectSink **stub) override
     {
         (void)flags;
-        if (!sink || !stub || reserved != nullptr) return WBEM_E_INVALID_PARAMETER;
+        if (!stub || !tt_mem_writable(stub, sizeof(*stub))) return WBEM_E_INVALID_PARAMETER;
+        *stub = nullptr;
+        if (!sink || !tt_probe_com_iface(sink, 5, true) || reserved != nullptr) return WBEM_E_INVALID_PARAMETER;
         *stub = new (std::nothrow) SinkStub(sink);
         return *stub ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
@@ -5274,14 +5332,14 @@ template <class T> struct WmiBox {
     {
         if (!obj) return nullptr;
         WmiBox *b = new (std::nothrow) WmiBox{ obj, 1 };
-        if (b) obj->AddRef();
+        if (b) { tt::AppCall app; obj->AddRef(); }
         return b;
     }
     void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
             delete this;
         }
     }
@@ -5313,7 +5371,7 @@ public:
             local_objs.assign(objs, objs + count);
         }
         for (ULONG i = 0; i < count; i++) {
-            if (!local_objs[i]) return WBEM_E_INVALID_PARAMETER;
+            if (!local_objs[i] || !tt_probe_com_iface(local_objs[i], 3, true)) return WBEM_E_INVALID_PARAMETER;
         }
         std::vector<WmiBox<IWbemObjectAccess> *> boxes;
         boxes.reserve(count);
@@ -5377,7 +5435,7 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         }
         for (ULONG i = 0; i < n; i++) {
-            snap[i]->p->AddRef();
+            if (tt_probe_com_iface(snap[i]->p, 3, true)) { tt::AppCall app; snap[i]->p->AddRef(); }
             objs[i] = snap[i]->p;
             snap[i]->release();
         }
@@ -5429,27 +5487,39 @@ class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
 
     static HRESULT populate_hiperf(IWbemServices *ns, const std::u16string &cls, HiPerfEnum *he)
     {
+        if (!ns || !tt_probe_com_iface(ns, 19, true)) return WBEM_E_INVALID_PARAMETER;
         IEnumWbemClassObject *e = nullptr;
         BSTR bcls = bstr(cls);
-        HRESULT hr = ns->CreateInstanceEnum(bcls, 0, nullptr, &e);
+        HRESULT hr;
+        { tt::AppCall app; hr = ns->CreateInstanceEnum(bcls, 0, nullptr, &e); }
         tt_SysFreeString(bcls);
         if (FAILED(hr) || !e) return FAILED(hr) ? hr : WBEM_E_FAILED;
+        if (!tt_probe_com_iface(e, 5, true)) {
+            if (tt_probe_com_iface(e, 3, true)) { tt::AppCall app; e->Release(); }
+            return WBEM_E_FAILED;
+        }
         he->RemoveAll(0);
         LONG idx = 1;
         for (;;) {
             IWbemClassObject *co = nullptr; ULONG got = 0;
-            HRESULT nhr = e->Next(0, 1, &co, &got);
+            HRESULT nhr;
+            { tt::AppCall app; nhr = e->Next(0, 1, &co, &got); }
             if (FAILED(nhr) || got == 0 || !co) break;
+            if (!tt_probe_com_iface(co, 3, true)) break;
             IWbemObjectAccess *acc = nullptr;
-            if (SUCCEEDED(co->QueryInterface(IID_IWbemObjectAccess, (void **)&acc)) && acc) {
-                LONG id = idx++;
-                he->AddObjects(0, 1, &id, &acc);
-                acc->Release();
+            HRESULT qhr;
+            { tt::AppCall app; qhr = co->QueryInterface(IID_IWbemObjectAccess, (void **)&acc); }
+            if (SUCCEEDED(qhr) && acc) {
+                if (tt_probe_com_iface(acc, 3, true)) {
+                    LONG id = idx++;
+                    he->AddObjects(0, 1, &id, &acc);
+                    { tt::AppCall app; acc->Release(); }
+                }
             }
-            co->Release();
+            { tt::AppCall app; co->Release(); }
             if (nhr == WBEM_S_FALSE) break;
         }
-        e->Release();
+        { tt::AppCall app; e->Release(); }
         return S_OK;
     }
 
@@ -5480,24 +5550,34 @@ public:
     HRESULT add_object_by_path(IWbemServices *ns, LPCWSTR path, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)
     {
         (void)flags;
-        if (!ns || !path || !*path || !out) return WBEM_E_INVALID_PARAMETER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
-        BSTR bp = tt_SysAllocString(path);
+        if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
+        std::u16string spath;
+        if (!ns || !tt_probe_com_iface(ns, 7, true) || !path || !tt_read_guest_wstr(path, spath) || spath.empty())
+            return WBEM_E_INVALID_PARAMETER;
+        if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
+        BSTR bp = bstr(spath);
         IWbemClassObject *co = nullptr;
-        HRESULT hr = ns->GetObject(bp, 0, ctx, &co, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = ns->GetObject(bp, 0, ctx, &co, nullptr); }
         tt_SysFreeString(bp);
         if (FAILED(hr) || !co) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
+        if (!tt_probe_com_iface(co, 6, true)) {
+            if (tt_probe_com_iface(co, 3, true)) { tt::AppCall app; co->Release(); }
+            return WBEM_E_FAILED;
+        }
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
         auto *co_box = WmiBox<IWbemClassObject>::make(co);
         if (!ns_box || !co_box) {
             if (ns_box) ns_box->release();
             if (co_box) co_box->release();
-            co->Release();
+            { tt::AppCall app; co->Release(); }
             return E_OUTOFMEMORY;
         }
         pthread_mutex_lock(&lock_);
         LONG new_id = next_id_++;
-        objs_.push_back({ new_id, ns_box, std::u16string((const char16_t *)path), co_box });
+        objs_.push_back({ new_id, ns_box, std::move(spath), co_box });
         pthread_mutex_unlock(&lock_);
         *out = co;
         if (id) *id = new_id;
@@ -5506,10 +5586,15 @@ public:
 
     HRESULT add_object_by_template(IWbemServices *ns, IWbemClassObject *tmpl, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)
     {
-        if (!ns || !tmpl || !out) return WBEM_E_INVALID_PARAMETER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
+        if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
+        if (!ns || !tt_probe_com_iface(ns, 7, true) || !tmpl || !tt_probe_com_iface(tmpl, 13, true))
+            return WBEM_E_INVALID_PARAMETER;
+        if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
         VARIANT rp; tt_VariantInit(&rp);
-        HRESULT hr = tmpl->Get((LPCWSTR)u"__RELPATH", 0, &rp, nullptr, nullptr);
+        HRESULT hr;
+        { tt::AppCall app; hr = tmpl->Get((LPCWSTR)u"__RELPATH", 0, &rp, nullptr, nullptr); }
         if (SUCCEEDED(hr) && rp.vt == VT_BSTR && rp.bstrVal && *rp.bstrVal) {
             hr = add_object_by_path(ns, rp.bstrVal, flags, ctx, out, id);
             tt_VariantClear(&rp);
@@ -5518,14 +5603,18 @@ public:
         tt_VariantClear(&rp);
         /* fallback: clone template directly */
         IWbemClassObject *clone = nullptr;
-        hr = tmpl->Clone(&clone);
+        { tt::AppCall app; hr = tmpl->Clone(&clone); }
         if (FAILED(hr) || !clone) return FAILED(hr) ? hr : WBEM_E_FAILED;
+        if (!tt_probe_com_iface(clone, 6, true)) {
+            if (tt_probe_com_iface(clone, 3, true)) { tt::AppCall app; clone->Release(); }
+            return WBEM_E_FAILED;
+        }
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
         auto *cl_box = WmiBox<IWbemClassObject>::make(clone);
         if (!ns_box || !cl_box) {
             if (ns_box) ns_box->release();
             if (cl_box) cl_box->release();
-            clone->Release();
+            { tt::AppCall app; clone->Release(); }
             return E_OUTOFMEMORY;
         }
         pthread_mutex_lock(&lock_);
@@ -5540,7 +5629,9 @@ public:
     HRESULT add_refresher(IWbemRefresher *child, LONG flags, LONG *id)
     {
         (void)flags;
-        if (!child || child == static_cast<IWbemRefresher *>(this)) return WBEM_E_INVALID_PARAMETER;
+        if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
+        if (!child || child == static_cast<IWbemRefresher *>(this) || !tt_probe_com_iface(child, 4, true))
+            return WBEM_E_INVALID_PARAMETER;
         auto *ch_box = WmiBox<IWbemRefresher>::make(child);
         if (!ch_box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
@@ -5553,12 +5644,16 @@ public:
 
     HRESULT add_enum(IWbemServices *ns, LPCWSTR cls, LONG flags, IWbemContext *ctx, IWbemHiPerfEnum **out, LONG *id)
     {
-        (void)flags; (void)ctx;
-        if (!ns || !cls || !*cls || !out) return WBEM_E_INVALID_PARAMETER;
+        (void)flags;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
+        if (id && !tt_mem_writable(id, sizeof(*id))) return WBEM_E_INVALID_PARAMETER;
+        std::u16string scls;
+        if (!ns || !tt_probe_com_iface(ns, 19, true) || !cls || !tt_read_guest_wstr(cls, scls) || scls.empty())
+            return WBEM_E_INVALID_PARAMETER;
+        if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
         HiPerfEnum *he = new (std::nothrow) HiPerfEnum();
         if (!he) return E_OUTOFMEMORY;
-        std::u16string scls((const char16_t *)cls);
         HRESULT hr = populate_hiperf(ns, scls, he);
         if (FAILED(hr)) { he->Release(); return hr; }
         auto *ns_box = WmiBox<IWbemServices>::make(ns);
@@ -5631,22 +5726,37 @@ public:
         pthread_mutex_unlock(&lock_);
 
         for (auto &e : snap_objs) {
-            if (!e.path.empty()) {
+            if (!e.path.empty() && tt_probe_com_iface(e.ns->p, 7, true)) {
                 BSTR bp = bstr(e.path);
                 IWbemClassObject *fresh = nullptr;
-                HRESULT hr = e.ns->p->GetObject(bp, 0, nullptr, &fresh, nullptr);
+                HRESULT hr;
+                { tt::AppCall app; hr = e.ns->p->GetObject(bp, 0, nullptr, &fresh, nullptr); }
                 tt_SysFreeString(bp);
                 if (SUCCEEDED(hr) && fresh) {
                     /* update every property on e.obj in-place so caller's existing pointer + handles stay valid */
-                    if (SUCCEEDED(fresh->BeginEnumeration(0))) {
-                        BSTR pn = nullptr; VARIANT v; LONG cim = 0;
-                        while (fresh->Next(0, &pn, &v, &cim, nullptr) == S_OK) {
-                            if (pn) { e.obj->p->Put(pn, 0, &v, cim); tt_SysFreeString(pn); pn = nullptr; }
-                            tt_VariantClear(&v);
+                    if (tt_probe_com_iface(fresh, 11, true)) {
+                        HRESULT bhr;
+                        { tt::AppCall app; bhr = fresh->BeginEnumeration(0); }
+                        if (SUCCEEDED(bhr)) {
+                            BSTR pn = nullptr; VARIANT v; LONG cim = 0;
+                            for (;;) {
+                                HRESULT nhr;
+                                { tt::AppCall app; nhr = fresh->Next(0, &pn, &v, &cim, nullptr); }
+                                if (nhr != S_OK) break;
+                                if (pn) {
+                                    if (tt_probe_com_iface(e.obj->p, 6, true)) {
+                                        tt::AppCall app;
+                                        e.obj->p->Put(pn, 0, &v, cim);
+                                    }
+                                    tt_SysFreeString(pn);
+                                    pn = nullptr;
+                                }
+                                tt_VariantClear(&v);
+                            }
+                            { tt::AppCall app; fresh->EndEnumeration(); }
                         }
-                        fresh->EndEnumeration();
                     }
-                    fresh->Release();
+                    if (tt_probe_com_iface(fresh, 3, true)) { tt::AppCall app; fresh->Release(); }
                 }
             }
             e.ns->release();
@@ -5658,7 +5768,7 @@ public:
             e.en->release();
         }
         for (auto &e : snap_children) {
-            e.child->p->Refresh(flags);
+            if (tt_probe_com_iface(e.child->p, 4, true)) { tt::AppCall app; e.child->p->Refresh(flags); }
             e.child->release();
         }
         return S_OK;

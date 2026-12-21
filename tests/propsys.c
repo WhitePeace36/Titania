@@ -1094,11 +1094,13 @@ static void test_oleacc(void)
     IAccessible_Release(unm);
     CHECK(mock.refs == 1);
 
-    /* M5: AccessibleChildren (cChildren == 0 -> S_OK, fallback & IEnumVARIANT) */
+    /* M5: AccessibleChildren (Win11 26100: NULL rgvarChildren -> E_INVALIDARG leaving pcObtained untouched; valid array + cChildren == 0 -> S_OK, fallback & IEnumVARIANT) */
     {
         VARIANT kids[3];
-        LONG obtained = 99;
-        CHECK(pAccChildren((IAccessible *)&mock, 0, 0, NULL, &obtained) == S_OK && obtained == 0);
+        LONG obtained = -1;
+        CHECK(pAccChildren((IAccessible *)&mock, 0, 0, NULL, &obtained) == E_INVALIDARG && obtained == -1);
+        obtained = 99;
+        CHECK(pAccChildren((IAccessible *)&mock, 0, 0, kids, &obtained) == S_OK && obtained == 0);
         CHECK(pAccChildren((IAccessible *)&mock, 0, 2, kids, &obtained) == S_FALSE && obtained == 1 && kids[0].vt == VT_I4 && kids[0].lVal == 1);
 
         MockEnumVar mev = { &k_mev_vtbl, 1, 0 };
@@ -1167,8 +1169,24 @@ static void test_oleacc(void)
         IAccessible *ev_acc = NULL;
         VARIANT ev_v;
         VariantInit(&ev_v);
-        CHECK(pAccFromEvent(hcust, OBJID_CLIENT, 1, &ev_acc, &ev_v) == S_OK && ev_acc == (IAccessible *)&g_wm_acc && ev_v.vt == VT_I4 && ev_v.lVal == 1);
-        if (ev_acc) IAccessible_Release(ev_acc);
+        /* Win11 26100 wraps non-CHILDID_SELF AccessibleObjectFromEvent results in the Dynamic Annotation wrapper,
+         * unwrappable via IServiceProvider::QueryService(SID_AccFromDAWrapper, &IID_IAccessible). */
+        CHECK(pAccFromEvent(hcust, OBJID_CLIENT, 1, &ev_acc, &ev_v) == S_OK && ev_acc != NULL &&
+              ev_acc != (IAccessible *)&g_wm_acc && ev_v.vt == VT_I4 && ev_v.lVal == 1);
+        if (ev_acc) {
+            static const GUID k_IID_ISvcProv = { 0x6D5140C1, 0x7436, 0x11CE, { 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA } };
+            static const GUID k_SID_AccDA    = { 0x33F139EE, 0xE509, 0x47F7, { 0xBF, 0x39, 0x83, 0x76, 0x44, 0xF7, 0x45, 0x76 } };
+            IServiceProvider *sp = NULL;
+            CHECK(IAccessible_QueryInterface(ev_acc, &k_IID_ISvcProv, (void **)&sp) == S_OK && sp != NULL);
+            if (sp) {
+                IAccessible *inner = NULL;
+                CHECK(IServiceProvider_QueryService(sp, &k_SID_AccDA, &IID_IAccessible, (void **)&inner) == S_OK &&
+                      inner == (IAccessible *)&g_wm_acc);
+                if (inner) IAccessible_Release(inner);
+                IServiceProvider_Release(sp);
+            }
+            IAccessible_Release(ev_acc);
+        }
         CHECK(g_wm_acc.refs == 1);
 
         /* AccessibleObjectFromPoint arg validation */

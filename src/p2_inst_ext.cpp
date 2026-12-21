@@ -1778,16 +1778,39 @@ static u16str sxs_sanitize_component(const u16str &s, size_t maxlen)
     return clean;
 }
 
+/* Windows WinSxS 64-bit assembly identity hash (wcp/sxs 4-lane 0x1003F + 0x1FFFFFFF7). */
+static uint64_t sxs_hash_str(const u16str &s)
+{
+    static constexpr uint64_t M = 0x1FFFFFFF7ull;
+    static constexpr uint64_t M2 = M * M;
+    static constexpr uint64_t M3 = M2 * M;
+    uint32_t h[4] = { 0, 0, 0, 0 };
+    for (size_t i = 0; i < s.size(); i++) {
+        char16_t c = s[i];
+        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+        h[i & 3] = h[i & 3] * 0x1003Fu + (uint32_t)c;
+    }
+    return (uint64_t)h[0] * M3 + (uint64_t)h[1] * M2 + (uint64_t)h[2] * M + (uint64_t)h[3];
+}
+
 static u16str sxs_build_manifest_key(const SxsNameImpl &n)
 {
     u16str arch_part = !n.has_arch_ ? u16str(u"none") : sxs_sanitize_component(n.arch_, 16);
     u16str tok_part  = !n.has_token_ ? u16str(u"none") : n.token_;
     u16str lang_part = !n.has_language_ ? u16str(u"none") : sxs_sanitize_component(n.language_, 8);
 
-    /* Deterministic 64-bit FNV-1a hash of canonical identity for the trailing 16-hex hash */
-    std::string canon = u16_to_u8(lower_u16(arch_part + u"|" + n.name_ + u"|" + tok_part + u"|" + n.version_ + u"|" + lang_part + u"|" + n.type_));
-    uint64_t h = 14695981039346656037ull;
-    for (unsigned char c : canon) { h ^= c; h *= 1099511628211ull; }
+    static constexpr uint64_t M = 0x1FFFFFFF7ull;
+    uint64_t h = 0;
+    auto mix_attr = [&](const char16_t *key, const u16str &val) {
+        uint64_t pair = sxs_hash_str(u16str(key)) * M + sxs_hash_str(val);
+        h = h * M + pair;
+    };
+    mix_attr(u"name", n.name_);
+    if (n.has_language_) mix_attr(u"culture", n.language_);
+    if (n.has_type_)     mix_attr(u"type", n.type_);
+    if (n.has_version_)  mix_attr(u"version", n.version_);
+    if (n.has_token_)    mix_attr(u"publicKeyToken", n.token_);
+    if (n.has_arch_)     mix_attr(u"processorArchitecture", n.arch_);
     char hbuf[20];
     snprintf(hbuf, sizeof hbuf, "%016llx", (unsigned long long)h);
 

@@ -7482,3 +7482,9 @@ src/rpcproxy.cpp               ^hostile_qi_b_1436\b
 src/orpc.cpp                   ^hostile_qi_b_1436\b
 src/dshow_classes.cpp          ^hostile_qi_b_1436\b
 tests/test_hostile_qi_b_1436.c ^hostile_qi_b_1436\b
+# Wave 1436: sxs WinSxS 4-lane hash, WMI COM hardening, xmllite/shlwapi live-set CAS, propsys Win11 alignment
+src/p2_inst_ext.cpp            ^(p2_inst_440|marshal_sxs_wmi_sibs_1436)\b
+src/wmi.cpp                    ^(wmi|marshal_sxs_wmi_sibs_1436)\b
+src/xmllite.cpp                ^(xmllite|marshal_sxs_wmi_sibs_1436)\b
+src/shlwapi.cpp                ^(shlwapi|ole32|marshal_sxs_wmi_sibs_1436)\b
+tests/test_marshal_sxs_wmi_sibs_1436.c ^marshal_sxs_wmi_sibs_1436\b

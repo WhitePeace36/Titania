@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <stdarg.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -578,9 +579,46 @@ struct Stream final : IStream_ {
             return true;
         }
     };
-    static constexpr uint32_t MAGIC = 0x4D535452;   /* 'MSTR': GetHGlobalFromStream recognises its own streams */
-    uint32_t magic = MAGIC; LONG refs = 1; membuf *mb; uint64_t pos = 0; std::u16string name;
+    static pthread_mutex_t &live_lock()
+    {
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        return m;
+    }
+    static std::unordered_set<const void *> &live_set()
+    {
+        static auto *s = new std::unordered_set<const void *>();
+        return *s;
+    }
+    LONG refs = 1; membuf *mb; uint64_t pos = 0; std::u16string name;
     explicit Stream(membuf *m) : mb(m) {}
+    ~Stream() { unpublish(); }
+    void publish()
+    {
+        tt::ScopedLock l(live_lock());
+        live_set().insert(static_cast<const IStream_ *>(this));
+    }
+    void unpublish()
+    {
+        tt::ScopedLock l(live_lock());
+        live_set().erase(static_cast<const IStream_ *>(this));
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    static Stream *try_acquire(IStream_ *st)
+    {
+        if (!st) return nullptr;
+        tt::ScopedLock l(live_lock());
+        if (!live_set().count(static_cast<const void *>(st))) return nullptr;
+        Stream *s = static_cast<Stream *>(st);
+        return s->try_addref() ? s : nullptr;
+    }
     static Stream *create()
     {
         membuf *m = new (std::nothrow) membuf();
@@ -605,7 +643,7 @@ struct Stream final : IStream_ {
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            tt::kill_magic(magic);
+            unpublish();
             if (!__atomic_sub_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL)) { if (mb->hg && mb->hg_delete) tt_global_free(mb->hg); delete mb; }
             delete this;
         }
@@ -775,6 +813,7 @@ struct Stream final : IStream_ {
         { tt::ScopedLock l(mb->m); c->pos = pos; }
         c->name = name;
         __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
+        c->publish();
         *out = c;
         return S_OK;
     }
@@ -794,6 +833,7 @@ static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
         if (!s->mb->resize(n)) { s->Release(); return NULL; }
         memcpy(s->mb->buf, init, n);
     }
+    s->publish();
     return s;
 }
 
@@ -826,6 +866,7 @@ static WINAPI IStream_ *tt_SHOpenRegStream2W(HANDLE key, const WCHAR *sub, const
     s->mb->reg = k;
     s->mb->regval = W(value);
     s->mb->reg_write = access != 0;
+    s->publish();
     return s;
 }
 static WINAPI IStream_ *tt_SHOpenRegStream2A(HANDLE key, const char *sub, const char *value, DWORD mode)
@@ -887,6 +928,7 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
     if (!s) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
     s->mb->hg = hg; s->mb->hg_delete = del;
     tt_global_size(hg, &s->mb->hsize);
+    s->publish();
     *out = s;
     tt_set_last_error(0);
     return S_OK;
@@ -894,17 +936,15 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
 static WINAPI LONG tt_GetHGlobalFromStream(IStream_ *st, void **out)
 {
     if (!st || !out) return E_INVALIDARG;
-    /* only HGLOBAL streams (bug: a file stream or an application's IStream was taken for one) */
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Winvalid-offsetof"
-    if (!tt_mem_readable((const char *)st + offsetof(Stream, magic), 4) || static_cast<Stream *>(st)->magic != Stream::MAGIC) return E_INVALIDARG;
-#pragma GCC diagnostic pop
-    Stream *s = static_cast<Stream *>(st);
+    /* only live HGLOBAL streams (live-set + atomic CAS owning ref; immune to spoofed magic/UAF) */
+    Stream *s = Stream::try_acquire(st);
+    if (!s) return E_INVALIDARG;
     void *hg = nullptr;
     {
         tt::ScopedLock l(s->mb->m);
         hg = s->mb->hg;
     }
+    s->Release();
     if (!hg) return E_INVALIDARG;   /* SHCreateMemStream: not an HGLOBAL stream */
     if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = hg;
