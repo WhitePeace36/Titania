@@ -50,6 +50,7 @@ static ITextStoreACPSink *g_acp_sink = NULL;
 static DWORD g_doc_status = 0;
 static int g_advise_cnt = 0, g_unadvise_cnt = 0, g_reqlock_cnt = 0;
 static int g_getend_cnt = 0, g_getsel_cnt = 0, g_setsel_cnt = 0, g_insert_cnt = 0;
+static ULONG g_last_insert_len = 0;
 static int g_do_edit_cnt = 0, g_key_focus_cnt = 0;
 
 typedef struct {
@@ -143,8 +144,9 @@ static HRESULT WINAPI ms_GetEmbedded(ITextStoreACP *s, LONG a, REFGUID b, REFIID
 static HRESULT WINAPI ms_QueryInsertEmbedded(ITextStoreACP *s, const GUID *a, const FORMATETC *b, BOOL *c) { (void)s;(void)a;(void)b;(void)c; return E_NOTIMPL; }
 static HRESULT WINAPI ms_InsertEmbedded(ITextStoreACP *s, DWORD a, LONG b, LONG c, IDataObject *d, TS_TEXTCHANGE *e) { (void)s;(void)a;(void)b;(void)c;(void)d;(void)e; return E_NOTIMPL; }
 static HRESULT WINAPI ms_InsertTextAtSelection(ITextStoreACP *s, DWORD f, const WCHAR *t, ULONG l, LONG *a, LONG *b, TS_TEXTCHANGE *tc) {
-    (void)s; (void)f; (void)t; (void)l; (void)tc;
+    (void)s; (void)f; (void)t; (void)tc;
     g_insert_cnt++;
+    g_last_insert_len = l;
     if (a) *a = 0;
     if (b) *b = (LONG)l;
     return S_OK;
@@ -236,9 +238,36 @@ static HRESULT WINAPI es_DoEditSession(ITfEditSession *self, TfEditCookie ec) {
     if (ins) {
         rng = NULL;
         hr = ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"Hi", 2, &rng);
-        CHECK(hr == S_OK && rng != NULL, "InsertTextAtSelection hr=%#lx", hr);
+        CHECK(hr == S_OK && rng != NULL && g_last_insert_len == 2, "InsertTextAtSelection hr=%#lx len=%lu", hr, g_last_insert_len);
         if (rng) ITfRange_Release(rng);
+
+        /* cch == -1 computes NUL-terminated length; other negative cch rejected */
+        rng = NULL;
+        hr = ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"Hello", -1, &rng);
+        CHECK(hr == S_OK && rng != NULL && g_last_insert_len == 5, "InsertTextAtSelection(-1) hr=%#lx len=%lu", hr, g_last_insert_len);
+        if (rng) {
+            ITfRangeACP *ra = NULL;
+            if (ITfRange_QueryInterface(rng, &IID_ITfRangeACP, (void **)&ra) == S_OK && ra) {
+                CHECK(ITfRangeACP_SetExtent(ra, 0x7fffffff, 1) == E_INVALIDARG, "SetExtent overflow should fail");
+                ITfRangeACP_Release(ra);
+            }
+            ITfRange_Release(rng);
+        }
+        hr = ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"Hi", -2, &rng);
+        CHECK(hr == E_INVALIDARG, "InsertTextAtSelection(-2) got %#lx", hr);
         ITfInsertAtSelection_Release(ins);
+    }
+
+    /* Hostile range pointers in SetSelection */
+    {
+        static void *null_slots[32] = { NULL };
+        struct { void **vtbl; } bad_obj = { null_slots };
+        TF_SELECTION bad_sel;
+        memset(&bad_sel, 0, sizeof(bad_sel));
+        bad_sel.range = (ITfRange *)(uintptr_t)0x1000;
+        CHECK(ITfContext_SetSelection(ms->ctx, ec, 1, &bad_sel) == E_INVALIDARG, "SetSelection bogus ptr");
+        bad_sel.range = (ITfRange *)&bad_obj;
+        CHECK(ITfContext_SetSelection(ms->ctx, ec, 1, &bad_sel) == E_INVALIDARG, "SetSelection null-slot ptr");
     }
     return 0x12345678;
 }
@@ -274,6 +303,85 @@ static HRESULT WINAPI ui_Begin(ITfUIElementSink *s, DWORD id, BOOL *show) { (voi
 static HRESULT WINAPI ui_Upd(ITfUIElementSink *s, DWORD id) { (void)s;(void)id; return S_OK; }
 static const ITfUIElementSinkVtbl g_ui_vtbl = { ui_QI, ui_AddRef, ui_Release, ui_Begin, ui_Upd, ui_Upd };
 static MiniUISink g_ui_sink = { { &g_ui_vtbl } };
+
+typedef struct {
+    ITfEditSession iface;
+    LONG ref;
+    ITfContext *ctx;
+    TfClientId tid;
+    int depth;
+    int inner_called;
+    int outer_cookie_survived;
+    int outer_write_survived;
+} NestSession;
+
+static HRESULT WINAPI ns_QI(ITfEditSession *s, REFIID riid, void **out) {
+    *out = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ITfEditSession)) {
+        *out = s; ITfEditSession_AddRef(s); return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ns_AddRef(ITfEditSession *s) { return InterlockedIncrement(&((NestSession *)s)->ref); }
+static ULONG WINAPI ns_Release(ITfEditSession *s) { return InterlockedDecrement(&((NestSession *)s)->ref); }
+static HRESULT WINAPI ns_DoEditSession(ITfEditSession *self, TfEditCookie ec) {
+    NestSession *ns = (NestSession *)self;
+    if (ns->depth == 0) {
+        ns->depth = 1;
+        HRESULT hr_in = E_FAIL;
+        ITfContext_RequestEditSession(ns->ctx, ns->tid, self, TF_ES_SYNC | TF_ES_READ, &hr_in);
+        CHECK(hr_in == S_OK, "nested inner RequestEditSession hr=%#lx", hr_in);
+        ITfRange *r = NULL;
+        if (ITfContext_GetStart(ns->ctx, ec, &r) == S_OK && r) {
+            ns->outer_cookie_survived = 1;
+            ITfRange_Release(r);
+        }
+        BOOL inw = FALSE;
+        if (ITfContext_InWriteSession(ns->ctx, ns->tid, &inw) == S_OK && inw)
+            ns->outer_write_survived = 1;
+    } else {
+        ITfRange *r = NULL;
+        if (ITfContext_GetStart(ns->ctx, ec, &r) == S_OK && r) {
+            ns->inner_called = 1;
+            ITfRange_Release(r);
+        }
+    }
+    return S_OK;
+}
+static const ITfEditSessionVtbl g_ns_vtbl = { ns_QI, ns_AddRef, ns_Release, ns_DoEditSession };
+
+typedef struct {
+    ITfThreadMgrEventSink iface;
+    LONG ref;
+    ITfDocumentMgr *dm;
+    ITfContext *push_ctx;
+    int pop_calls;
+} ReentPopSink;
+
+static HRESULT WINAPI rps_QI(ITfThreadMgrEventSink *s, REFIID riid, void **out) {
+    *out = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ITfThreadMgrEventSink)) {
+        *out = s; ITfThreadMgrEventSink_AddRef(s); return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rps_AddRef(ITfThreadMgrEventSink *s) { return InterlockedIncrement(&((ReentPopSink *)s)->ref); }
+static ULONG WINAPI rps_Release(ITfThreadMgrEventSink *s) { return InterlockedDecrement(&((ReentPopSink *)s)->ref); }
+static HRESULT WINAPI rps_OnInit(ITfThreadMgrEventSink *s, ITfDocumentMgr *d) { (void)s;(void)d; return S_OK; }
+static HRESULT WINAPI rps_OnUninit(ITfThreadMgrEventSink *s, ITfDocumentMgr *d) { (void)s;(void)d; return S_OK; }
+static HRESULT WINAPI rps_OnFocus(ITfThreadMgrEventSink *s, ITfDocumentMgr *a, ITfDocumentMgr *b) { (void)s;(void)a;(void)b; return S_OK; }
+static HRESULT WINAPI rps_OnPush(ITfThreadMgrEventSink *s, ITfContext *c) { (void)s;(void)c; return S_OK; }
+static HRESULT WINAPI rps_OnPop(ITfThreadMgrEventSink *s, ITfContext *c) {
+    ReentPopSink *r = (ReentPopSink *)s;
+    (void)c;
+    r->pop_calls++;
+    if (r->pop_calls == 1 && r->dm && r->push_ctx)
+        ITfDocumentMgr_Push(r->dm, r->push_ctx);
+    return S_OK;
+}
+static const ITfThreadMgrEventSinkVtbl g_rps_vtbl = {
+    rps_QI, rps_AddRef, rps_Release, rps_OnInit, rps_OnUninit, rps_OnFocus, rps_OnPush, rps_OnPop
+};
 
 static DWORD WINAPI mta_thread_proc(void *arg) {
     ITfThreadMgrEx *tm = NULL;
@@ -460,7 +568,7 @@ static void test_msctf_bails(void) {
         hr = ITfContext_RequestEditSession(c1, tip_id, &sess->iface, TF_ES_SYNC | TF_ES_READWRITE, &hr_sess);
         CHECK(hr == S_OK && hr_sess == 0x12345678, "RW RequestEditSession hr=%#lx sess=%#lx", hr, hr_sess);
         CHECK(g_do_edit_cnt == 1 && g_reqlock_cnt == 1 && g_getend_cnt == 1 &&
-              g_getsel_cnt == 1 && g_setsel_cnt == 1 && g_insert_cnt == 1,
+              g_getsel_cnt == 1 && g_setsel_cnt == 1 && g_insert_cnt == 2,
               "callback counts: edit=%d lock=%d end=%d gsel=%d ssel=%d ins=%d",
               g_do_edit_cnt, g_reqlock_cnt, g_getend_cnt, g_getsel_cnt, g_setsel_cnt, g_insert_cnt);
 
@@ -499,6 +607,65 @@ static void test_msctf_bails(void) {
                 if (ptop) ITfContext_Release(ptop);
                 if (pbase) ITfContext_Release(pbase);
                 ITfContext_Release(pc);
+            }
+
+            /* Hostile COM pointers (bogus/unmapped & NULL-slot vtables) fail cleanly */
+            {
+                static void *null_slots[16] = { NULL };
+                struct { void **vtbl; } bad_obj = { null_slots };
+                ITfKeystrokeMgr *km2 = NULL;
+                if (ITfThreadMgr_QueryInterface(tm, &IID_ITfKeystrokeMgr, (void **)&km2) == S_OK && km2) {
+                    CHECK(ITfKeystrokeMgr_AdviseKeyEventSink(km2, tip_id, (ITfKeyEventSink *)(uintptr_t)0x1000, TRUE) == E_INVALIDARG,
+                          "AdviseKeyEventSink bogus ptr");
+                    CHECK(ITfKeystrokeMgr_AdviseKeyEventSink(km2, tip_id, (ITfKeyEventSink *)&bad_obj, TRUE) == E_INVALIDARG,
+                          "AdviseKeyEventSink null-slot ptr");
+                    ITfKeystrokeMgr_Release(km2);
+                }
+                CHECK(ITfDocumentMgr_Push(dm_pop, (ITfContext *)(uintptr_t)0x1000) == E_INVALIDARG, "Push bogus ptr");
+                CHECK(ITfDocumentMgr_Push(dm_pop, (ITfContext *)&bad_obj) == E_INVALIDARG, "Push null-slot ptr");
+
+                ITfContext *nc = NULL;
+                TfEditCookie nec = 0;
+                if (ITfDocumentMgr_CreateContext(dm_pop, cid, 0, NULL, &nc, &nec) == S_OK && nc) {
+                    HRESULT h_bad = S_OK;
+                    CHECK(ITfContext_RequestEditSession(nc, tip_id, (ITfEditSession *)(uintptr_t)0x1000,
+                          TF_ES_SYNC | TF_ES_READ, &h_bad) == E_INVALIDARG && h_bad == E_FAIL, "RequestEditSession bogus ptr");
+                    h_bad = S_OK;
+                    CHECK(ITfContext_RequestEditSession(nc, tip_id, (ITfEditSession *)&bad_obj,
+                          TF_ES_SYNC | TF_ES_READ, &h_bad) == E_INVALIDARG && h_bad == E_FAIL, "RequestEditSession null-slot ptr");
+
+                    /* Nested RequestEditSession preserves outer TfEditCookie & InWriteSession */
+                    NestSession ns = { { &g_ns_vtbl }, 1, nc, tip_id, 0, 0, 0, 0 };
+                    HRESULT h_nest = E_FAIL;
+                    CHECK(ITfContext_RequestEditSession(nc, tip_id, &ns.iface, TF_ES_SYNC | TF_ES_READWRITE, &h_nest) == S_OK,
+                          "nested outer RequestEditSession");
+                    CHECK(h_nest == S_OK && ns.inner_called && ns.outer_cookie_survived && ns.outer_write_survived,
+                          "nested edit session state: hr=%#lx in=%d cook=%d wr=%d",
+                          h_nest, ns.inner_called, ns.outer_cookie_survived, ns.outer_write_survived);
+                    ITfContext_Release(nc);
+                }
+            }
+
+            /* Re-entrant OnPopContext calling Push during Pop(TF_POPF_ALL) terminates cleanly */
+            {
+                ITfContext *rc1 = NULL, *rc2 = NULL;
+                TfEditCookie rec1 = 0, rec2 = 0;
+                ITfSource *tsrc = NULL;
+                DWORD sck = TF_INVALID_COOKIE;
+                if (ITfDocumentMgr_CreateContext(dm_pop, cid, 0, NULL, &rc1, &rec1) == S_OK &&
+                    ITfDocumentMgr_CreateContext(dm_pop, cid, 0, NULL, &rc2, &rec2) == S_OK &&
+                    ITfThreadMgr_QueryInterface(tm, &IID_ITfSource, (void **)&tsrc) == S_OK) {
+                    ReentPopSink rps = { { &g_rps_vtbl }, 1, dm_pop, rc2, 0 };
+                    if (ITfSource_AdviseSink(tsrc, &IID_ITfThreadMgrEventSink, (IUnknown *)&rps.iface, &sck) == S_OK) {
+                        CHECK(ITfDocumentMgr_Push(dm_pop, rc1) == S_OK, "reent Push rc1");
+                        CHECK(ITfDocumentMgr_Pop(dm_pop, TF_POPF_ALL) == S_OK, "reent Pop(ALL) should terminate");
+                        CHECK(rps.pop_calls == 1, "reent Pop calls=%d", rps.pop_calls);
+                        ITfSource_UnadviseSink(tsrc, sck);
+                    }
+                }
+                if (tsrc) ITfSource_Release(tsrc);
+                if (rc1) ITfContext_Release(rc1);
+                if (rc2) ITfContext_Release(rc2);
             }
             ITfDocumentMgr_Release(dm_pop);
         }
@@ -675,6 +842,46 @@ static void test_progman_dde_server(void) {
     CHECK(GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES, "sanitized .lnk not created");
     CHECK(progman_exec(inst, conv, "[DeleteItem(\"It:em\")]") == DMLERR_NOTPROCESSED, "unsanitized DeleteItem should fail");
     CHECK(progman_exec(inst, conv, "[DeleteGroup(\"San:1435\")]") == DMLERR_NO_ERROR, "sanitized DeleteGroup failed");
+
+    /* Path traversal & symlink recursion protection */
+    {
+        char victim[MAX_PATH] = {0}, ext_dir[MAX_PATH] = {0}, ext_file[MAX_PATH] = {0}, link_dir[MAX_PATH] = {0};
+        snprintf(victim, sizeof(victim), "%s\\victim1435.lnk", progs);
+        snprintf(ext_dir, sizeof(ext_dir), "%s\\ext1435", progs);
+        snprintf(ext_file, sizeof(ext_file), "%s\\keep.txt", ext_dir);
+
+        HANDLE hf = CreateFileA(victim, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        CreateDirectoryA(ext_dir, NULL);
+        hf = CreateFileA(ext_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+
+        CHECK(progman_exec(inst, conv, "[DeleteGroup(..)]") == DMLERR_NOTPROCESSED, "DeleteGroup(..) should fail");
+        CHECK(progman_exec(inst, conv, "[DeleteGroup(.)]") == DMLERR_NOTPROCESSED, "DeleteGroup(.) should fail");
+        CHECK(progman_exec(inst, conv, "[CreateGroup(..)]") == DMLERR_NOTPROCESSED, "CreateGroup(..) should fail");
+        CHECK(progman_exec(inst, conv, "[CreateGroup(\"...\")]") == DMLERR_NOTPROCESSED, "CreateGroup(...) should fail");
+        CHECK(GetFileAttributesA(progs) != INVALID_FILE_ATTRIBUTES, "CSIDL_PROGRAMS wiped by traversal!");
+        CHECK(GetFileAttributesA(victim) != INVALID_FILE_ATTRIBUTES, "sibling victim deleted by DeleteGroup(..)");
+
+        CHECK(progman_exec(inst, conv, "[CreateGroup(Trav1435)]") == DMLERR_NO_ERROR, "CreateGroup(Trav1435) failed");
+        CHECK(progman_exec(inst, conv, "[DeleteItem(\"..\\victim1435\")]") == DMLERR_NOTPROCESSED, "DeleteItem(..\\) should fail");
+        CHECK(progman_exec(inst, conv, "[ReplaceItem(\"../victim1435\")]") == DMLERR_NOTPROCESSED, "ReplaceItem(../) should fail");
+        CHECK(GetFileAttributesA(victim) != INVALID_FILE_ATTRIBUTES, "sibling victim deleted by DeleteItem traversal");
+
+        /* Directory symlink inside group must not delete external target */
+        snprintf(link_dir, sizeof(link_dir), "%s\\Trav1435\\sym_ext", progs);
+        typedef BOOLEAN (WINAPI *csl_t)(LPCSTR, LPCSTR, DWORD);
+        csl_t pCreateSymbolicLinkA = (csl_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "CreateSymbolicLinkA");
+        if (pCreateSymbolicLinkA) {
+            pCreateSymbolicLinkA(link_dir, ext_dir, 0x1 /* SYMBOLIC_LINK_FLAG_DIRECTORY */ | 0x2 /* ALLOW_UNPRIVILEGED */);
+        }
+        CHECK(progman_exec(inst, conv, "[DeleteGroup(Trav1435)]") == DMLERR_NO_ERROR, "DeleteGroup(Trav1435) failed");
+        CHECK(GetFileAttributesA(ext_file) != INVALID_FILE_ATTRIBUTES, "symlink external target file was deleted!");
+
+        DeleteFileA(victim);
+        DeleteFileA(ext_file);
+        RemoveDirectoryA(ext_dir);
+    }
 
     DdeDisconnect(conv);
     DdeUninitialize(inst);

@@ -202,8 +202,8 @@ typedef struct {
 static DWORD WINAPI enum_stress_proc(void *arg)
 {
     EnumStressArgs *a = (EnumStressArgs *)arg;
-    if (a->ready) SetEvent(a->ready);
-    while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
+    int signaled = 0;
+    do {
         IEnumTfContexts *ec = NULL;
         if (ITfDocumentMgr_EnumContexts(a->dm, &ec) == S_OK && ec) {
             ITfContext *ctxs[2] = { NULL, NULL };
@@ -215,7 +215,11 @@ static DWORD WINAPI enum_stress_proc(void *arg)
             }
             IEnumTfContexts_Release(ec);
         }
-    }
+        if (!signaled && a->ready) {
+            signaled = 1;
+            SetEvent(a->ready);
+        }
+    } while (!InterlockedCompareExchange(&a->stop, 0, 0));
     return 0;
 }
 

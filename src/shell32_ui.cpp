@@ -3810,6 +3810,26 @@ static std::string progman_sanitize(const std::string &in)
     return out;
 }
 
+static bool progman_valid_leaf(const std::string &name)
+{
+    if (name.empty() || name == "." || name == "..") return false;
+    bool only_dots_spaces = true;
+    for (char ch : name) {
+        unsigned char c = (unsigned char)ch;
+        if (c < 0x20 || ch == '\\' || ch == '/' || ch == ':') return false;
+        if (ch != '.' && ch != ' ') only_dots_spaces = false;
+    }
+    return !only_dots_spaces;
+}
+
+static bool progman_group_leaf(const std::string &raw, std::string &leaf)
+{
+    leaf = progman_sanitize(raw);
+    while (!leaf.empty() && (leaf.back() == '.' || leaf.back() == ' '))
+        leaf.pop_back();
+    return progman_valid_leaf(leaf);
+}
+
 static bool progman_is_dir(const std::string &path)
 {
     typedef DWORD (WINAPI *gfa_t)(const char *);
@@ -3830,18 +3850,23 @@ static bool progman_is_file(const std::string &path)
 
 static bool progman_delete_tree(const std::string &dir)
 {
+    typedef DWORD (WINAPI *gfa_t)(const char *);
     typedef HANDLE (WINAPI *fff_t)(const char *, ProgmanFindDataA *);
     typedef BOOL (WINAPI *fnf_t)(HANDLE, ProgmanFindDataA *);
     typedef BOOL (WINAPI *fc_t)(HANDLE);
     typedef BOOL (WINAPI *df_t)(const char *);
     typedef BOOL (WINAPI *rd_t)(const char *);
+    auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
     auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileA");
     auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileA");
     auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
     auto df = (df_t)tt_builtin_lookup("kernel32", "DeleteFileA");
     auto rd = (rd_t)tt_builtin_lookup("kernel32", "RemoveDirectoryA");
-    if (!fff || !fnf || !fc || !df || !rd) return false;
-    if (!progman_is_dir(dir)) return false;
+    if (!gfa || !fff || !fnf || !fc || !df || !rd || dir.empty()) return false;
+    DWORD attr = gfa(dir.c_str());
+    if (attr == 0xFFFFFFFFu || !(attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) return false;
+    /* Never recurse into symlinks/junctions (FILE_ATTRIBUTE_REPARSE_POINT) */
+    if (attr & 0x400u) return rd(dir.c_str()) != FALSE;
 
     ProgmanFindDataA fd{};
     std::string pat = dir + "\\*";
@@ -3851,8 +3876,12 @@ static bool progman_delete_tree(const std::string &dir)
             fd.cFileName[259] = 0;
             if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
             std::string child = dir + "\\" + fd.cFileName;
-            if (fd.dwFileAttributes & 0x10u) progman_delete_tree(child);
-            else df(child.c_str());
+            if (fd.dwFileAttributes & 0x10u) {
+                if (fd.dwFileAttributes & 0x400u) rd(child.c_str());
+                else progman_delete_tree(child);
+            } else {
+                df(child.c_str());
+            }
         } while (fnf(h, &fd));
         fc(h);
     }
@@ -3931,8 +3960,9 @@ static bool progman_exec_one(const std::string &name, bool has_parens, const std
     if (!strcasecmp(name.c_str(), "CreateGroup")) {
         if (args.empty() || args[0].empty()) return false;
         std::string base = progman_programs_dir();
-        if (base.empty()) return false;
-        std::string gdir = base + "\\" + progman_sanitize(args[0]);
+        std::string leaf;
+        if (base.empty() || !progman_group_leaf(args[0], leaf)) return false;
+        std::string gdir = base + "\\" + leaf;
         typedef BOOL (WINAPI *cd_t)(const char *, void *);
         auto cd = (cd_t)tt_builtin_lookup("kernel32", "CreateDirectoryA");
         if (!cd) return false;
@@ -3945,8 +3975,9 @@ static bool progman_exec_one(const std::string &name, bool has_parens, const std
     if (!strcasecmp(name.c_str(), "ShowGroup")) {
         if (args.size() < 2 || args[0].empty()) return false;
         std::string base = progman_programs_dir();
-        if (base.empty()) return false;
-        std::string gdir = base + "\\" + progman_sanitize(args[0]);
+        std::string leaf;
+        if (base.empty() || !progman_group_leaf(args[0], leaf)) return false;
+        std::string gdir = base + "\\" + leaf;
         if (!progman_is_dir(gdir)) return false;
         pthread_mutex_lock(&g_progman_lock);
         g_progman_cur_group = gdir;
@@ -3956,8 +3987,9 @@ static bool progman_exec_one(const std::string &name, bool has_parens, const std
     if (!strcasecmp(name.c_str(), "DeleteGroup")) {
         if (args.empty() || args[0].empty()) return false;
         std::string base = progman_programs_dir();
-        if (base.empty()) return false;
-        std::string gdir = base + "\\" + progman_sanitize(args[0]);
+        std::string leaf;
+        if (base.empty() || !progman_group_leaf(args[0], leaf)) return false;
+        std::string gdir = base + "\\" + leaf;
         if (!progman_delete_tree(gdir)) return false;
         pthread_mutex_lock(&g_progman_lock);
         if (!strcasecmp(g_progman_cur_group.c_str(), gdir.c_str())) g_progman_cur_group.clear();
@@ -4027,17 +4059,17 @@ static bool progman_exec_one(const std::string &name, bool has_parens, const std
             if (dot != std::string::npos && dot > 0) base.resize(dot);
             title = progman_sanitize(base);
         }
-        if (title.empty()) return false;
+        if (!progman_valid_leaf(title)) return false;
         return progman_write_lnk(gdir + "\\" + title + ".lnk", exe, cmd_args);
     }
     if (!strcasecmp(name.c_str(), "DeleteItem") || !strcasecmp(name.c_str(), "ReplaceItem")) {
-        if (args.empty() || args[0].empty()) return false;
+        if (args.empty() || !progman_valid_leaf(args[0])) return false;
         std::string gdir;
         pthread_mutex_lock(&g_progman_lock);
         gdir = g_progman_cur_group;
         pthread_mutex_unlock(&g_progman_lock);
         if (gdir.empty()) return false;
-        /* Windows does not sanitize DeleteItem/ReplaceItem names */
+        /* Windows does not sanitize DeleteItem/ReplaceItem names; valid_leaf blocks traversal */
         std::string lnk = gdir + "\\" + args[0] + ".lnk";
         typedef BOOL (WINAPI *df_t)(const char *);
         auto df = (df_t)tt_builtin_lookup("kernel32", "DeleteFileA");
@@ -4185,34 +4217,49 @@ static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, H
 extern "C" {
 void tt_progman_dde_ensure(void)
 {
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&g_progman_dde_init, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&g_progman_dde_init, __ATOMIC_ACQUIRE) == 2)
         return;
+    pthread_mutex_lock(&g_progman_lock);
+    if (__atomic_load_n(&g_progman_dde_init, __ATOMIC_RELAXED) == 2) {
+        pthread_mutex_unlock(&g_progman_lock);
+        return;
+    }
     typedef UINT (WINAPI *di_t)(DWORD *, void *, DWORD, DWORD);
+    typedef BOOL (WINAPI *du_t)(DWORD);
     typedef HANDLE (WINAPI *dcs_t)(DWORD, const char *, int);
     typedef BOOL (WINAPI *dfs_t)(DWORD, HANDLE);
     typedef HANDLE (WINAPI *dns_t)(DWORD, HANDLE, HANDLE, UINT);
     auto di = (di_t)tt_builtin_lookup("user32", "DdeInitializeA");
+    auto du = (du_t)tt_builtin_lookup("user32", "DdeUninitialize");
     auto dcs = (dcs_t)tt_builtin_lookup("user32", "DdeCreateStringHandleA");
     auto dfs = (dfs_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
     auto dns = (dns_t)tt_builtin_lookup("user32", "DdeNameService");
     if (!di || !dcs || !dfs || !dns) {
-        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_progman_lock);
         return;
     }
     DWORD inst = 0;
     DWORD flags = 0x00000020u /* APPCMD_FILTERINITS */ | 0x00004000u /* CBF_FAIL_ADVISES */ |
                   0x00010000u /* CBF_FAIL_POKES */ | 0x003C0000u /* CBF_SKIP_ALLNOTIFICATIONS */;
     if (di(&inst, (void *)progman_dde_callback, flags, 0) != 0 || !inst) {
-        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_progman_lock);
         return;
     }
     __atomic_store_n(&g_progman_dde_inst, inst, __ATOMIC_RELEASE);
     HANDLE hsz = dcs(inst, "PROGMAN", 1004 /* CP_WINANSI */);
+    bool ok = false;
     if (hsz) {
-        dns(inst, hsz, nullptr, 1 /* DNS_REGISTER */);
+        ok = (dns(inst, hsz, nullptr, 1 /* DNS_REGISTER */) != nullptr);
         dfs(inst, hsz);
     }
+    if (!ok) {
+        __atomic_store_n(&g_progman_dde_inst, 0u, __ATOMIC_RELEASE);
+        if (du) du(inst);
+        pthread_mutex_unlock(&g_progman_lock);
+        return;
+    }
+    __atomic_store_n(&g_progman_dde_init, 2, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_progman_lock);
 }
 }
 

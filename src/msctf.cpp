@@ -23,6 +23,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 
 #include <pthread.h>
 
@@ -769,12 +770,21 @@ static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
     return S_OK;
 }
 
-static bool com_vtable_readable(const void *obj, size_t slots)
+template <typename T>
+static inline void com_safe_addref(T *p)
 {
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    return vtbl && tt_mem_readable(vtbl, slots * sizeof(void *));
+    if (p && tt_probe_com_iface(p, 3, true)) {
+        tt::AppCall app;
+        p->AddRef();
+    }
+}
+template <typename T>
+static inline void com_safe_release(T *p)
+{
+    if (p && tt_probe_com_iface(p, 3, true)) {
+        tt::AppCall app;
+        p->Release();
+    }
 }
 
 template <typename T>
@@ -813,7 +823,7 @@ public:
         ComHolder<T> *old = h_;
         h_ = nullptr;
         if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (old->ptr) old->ptr->Release();
+            com_safe_release(old->ptr);
             delete old;
         }
     }
@@ -827,15 +837,18 @@ template <typename T> static ComBox<T> adopt_com(T *p)
 {
     if (!p) return {};
     auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) { p->Release(); return {}; }
+    if (!h) { com_safe_release(p); return {}; }
     return ComBox<T>(h);
 }
-template <typename T> static ComBox<T> retain_com(T *p)
+template <typename T> static ComBox<T> retain_com(T *p, size_t min_slots = 3)
 {
-    if (!p) return {};
+    if (!p || !tt_probe_com_iface(p, min_slots, true)) return {};
     auto *h = new (std::nothrow) ComHolder<T>(p);
     if (!h) return {};
-    p->AddRef();
+    {
+        tt::AppCall app;
+        p->AddRef();
+    }
     return ComBox<T>(h);
 }
 
@@ -873,13 +886,17 @@ public:
     {
         if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_INVALIDARG;
         *pdwCookie = TF_INVALID_COOKIE_;
-        if (!punk) return E_INVALIDARG;
+        if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
         GUID iid;
         if (!read_refguid(riid, &iid)) return E_INVALIDARG;
 
         void *queried = nullptr;
-        HRESULT hr = punk->QueryInterface(iid, &queried);
-        if (hr != S_OK || !queried) return CONNECT_E_NOCONNECTION_;
+        HRESULT hr = E_NOINTERFACE;
+        {
+            tt::AppCall app;
+            hr = punk->QueryInterface(iid, &queried);
+        }
+        if (hr != S_OK || !queried || !tt_probe_com_iface(queried, 3, true)) return CONNECT_E_NOCONNECTION_;
 
         ComBox<IUnknown> box = adopt_com((IUnknown *)queried);
         if (!box) return E_OUTOFMEMORY;
@@ -923,8 +940,10 @@ public:
         std::vector<IUnknown *> out;
         out.reserve(boxes.size());
         for (auto &b : boxes) {
-            b->ptr->AddRef();
-            out.push_back(b->ptr);
+            if (b->ptr && tt_probe_com_iface(b->ptr, 3, true)) {
+                com_safe_addref(b->ptr);
+                out.push_back(b->ptr);
+            }
         }
         return out;
     }
@@ -1000,11 +1019,11 @@ public:
     TfObjEnum(std::vector<ElemIface *> items, size_t pos = 0) : items_(std::move(items)), pos_(pos)
     {
         obj_inc();
-        for (auto *p : items_) if (p) p->AddRef();
+        for (auto *p : items_) com_safe_addref(p);
     }
     ~TfObjEnum()
     {
-        for (auto *p : items_) if (p) p->Release();
+        for (auto *p : items_) com_safe_release(p);
         obj_dec();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1031,7 +1050,7 @@ public:
         ULONG fetched = 0;
         while (fetched < ulCount && pos_ < items_.size()) {
             ElemIface *p = items_[pos_++];
-            if (p) p->AddRef();
+            com_safe_addref(p);
             rgOut[fetched++] = p;
         }
         if (pcFetched) *pcFetched = fetched;
@@ -1489,8 +1508,10 @@ public:
     HRESULT WINAPI SetExtent(LONG acpAnchor, LONG cch) override
     {
         if (acpAnchor < 0 || cch < 0) return E_INVALIDARG;
+        LONG new_end = 0;
+        if (__builtin_add_overflow(acpAnchor, cch, &new_end)) return E_INVALIDARG;
         start_ = acpAnchor;
-        end_ = acpAnchor + cch;
+        end_ = new_end;
         return S_OK;
     }
 };
@@ -1586,11 +1607,11 @@ class ContextImpl final : public ITfContext_ {
     TfClientId write_tid_ = 0;
     TfEditCookie active_cookie_ = 0;
     TfEditCookie next_cookie_ = 1;
-    ITfEditSession_ *pending_session_ = nullptr; /* guarded by lock_; AddRef'd */
+    ComBox<ITfEditSession_> pending_session_; /* guarded by lock_ */
     TfClientId pending_tid_ = 0;
-    ITextStoreACP_ *text_store_ = nullptr; /* guarded by lock_; detached before guest calls */
-    bool store_advised_ = false;           /* guarded by lock_ */
-    AcpSinkImpl *acp_sink_ = nullptr;      /* guarded by lock_; detached before release */
+    ComBox<ITextStoreACP_> text_store_;       /* guarded by lock_; retained off-lock via ComBox */
+    bool store_advised_ = false;              /* guarded by lock_ */
+    AcpSinkImpl *acp_sink_ = nullptr;         /* guarded by lock_; detached before release */
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
     SourceTearOff<ContextImpl> source_tearoff_;
@@ -1678,19 +1699,26 @@ class ContextImpl final : public ITfContext_ {
                 *ppRange = nullptr;
             }
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
-            ITextStoreACP_ *acp = o_->retain_text_store();
+            ULONG ucch = 0;
+            if (cch == -1) {
+                if (!pchText) return E_INVALIDARG;
+                size_t slen = 0;
+                if (!tt_safe_cwcsnlen(pchText, 1u << 20, &slen)) return E_INVALIDARG;
+                ucch = (ULONG)slen;
+            } else if (cch < 0) {
+                return E_INVALIDARG;
+            } else {
+                if (cch > 0 && (!pchText || !tt_probe_read_array(pchText, (size_t)cch, sizeof(WCHAR))))
+                    return E_INVALIDARG;
+                ucch = (ULONG)cch;
+            }
+            ComBox<ITextStoreACP_> acp = o_->retain_text_store();
             LONG acp_start = 0, acp_end = 0;
             TS_TEXTCHANGE_ tc{};
             HRESULT hr = S_OK;
-            if (acp) {
-                if (com_vtable_readable(acp, 17)) {
-                    tt::AppCall app;
-                    hr = acp->InsertTextAtSelection(dwFlags, pchText, cch >= 0 ? (ULONG)cch : 0u, &acp_start, &acp_end, &tc);
-                }
-                if (com_vtable_readable(acp, 3)) {
-                    tt::AppCall app;
-                    acp->Release();
-                }
+            if (acp && tt_probe_com_iface(acp->ptr, 17, true)) {
+                tt::AppCall app;
+                hr = acp->ptr->InsertTextAtSelection(dwFlags, pchText, ucch, &acp_start, &acp_end, &tc);
             }
             if (hr < 0) return hr;
             if (ppRange) {
@@ -1712,7 +1740,7 @@ class ContextImpl final : public ITfContext_ {
 
 public:
     ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
-                ITextStoreACP_ *text_store = nullptr, AcpSinkImpl *acp_sink = nullptr);
+                ComBox<ITextStoreACP_> text_store = {}, AcpSinkImpl *acp_sink = nullptr);
     ~ContextImpl();
 
     bool try_addref()
@@ -1744,17 +1772,13 @@ public:
         return ok;
     }
 
-    ITextStoreACP_ *retain_text_store()
+    ComBox<ITextStoreACP_> retain_text_store()
     {
+        ComBox<ITextStoreACP_> acp;
         pthread_mutex_lock(&lock_);
-        ITextStoreACP_ *acp = text_store_;
+        acp = text_store_;
         pthread_mutex_unlock(&lock_);
-        if (acp && com_vtable_readable(acp, 3)) {
-            tt::AppCall app;
-            acp->AddRef();
-            return acp;
-        }
-        return nullptr;
+        return acp;
     }
 
     HRESULT advise_text_store()
@@ -1768,7 +1792,7 @@ public:
         if (!cand) return E_OUTOFMEMORY;
         cand->AddRef(); /* extra ref for local use during AdviseSink outside lock */
 
-        ITextStoreACP_ *acp = nullptr;
+        ComBox<ITextStoreACP_> acp;
         bool installed = false;
         pthread_mutex_lock(&lock_);
         if (text_store_ && !store_advised_) {
@@ -1786,19 +1810,12 @@ public:
         }
         AcpSinkImpl *sink = cand;
 
-        if (com_vtable_readable(acp, 3)) {
-            tt::AppCall app;
-            acp->AddRef();
-        }
         HRESULT ahr = E_FAIL;
-        if (com_vtable_readable(acp, 5)) {
+        if (acp && tt_probe_com_iface(acp->ptr, 5, true)) {
             tt::AppCall app;
-            ahr = acp->AdviseSink(IID_ITextStoreACPSink_, sink, TS_AS_ALL_SINKS_);
+            ahr = acp->ptr->AdviseSink(IID_ITextStoreACPSink_, sink, TS_AS_ALL_SINKS_);
         }
-        if (com_vtable_readable(acp, 3)) {
-            tt::AppCall app;
-            acp->Release();
-        }
+        acp.reset();
         sink->Release();
         if (ahr < 0) {
             AcpSinkImpl *drop = nullptr;
@@ -1819,29 +1836,23 @@ public:
 
     void unadvise_text_store(bool call_unadvise = true)
     {
-        ITextStoreACP_ *acp = nullptr;
+        ComBox<ITextStoreACP_> acp;
         AcpSinkImpl *sink = nullptr;
         bool was_advised = false;
         pthread_mutex_lock(&lock_);
-        acp = text_store_;
+        acp = std::move(text_store_);
         sink = acp_sink_;
         was_advised = store_advised_;
-        text_store_ = nullptr;
         acp_sink_ = nullptr;
         store_advised_ = false;
         pthread_mutex_unlock(&lock_);
 
         if (sink) sink->detach_ctx();
-        if (acp) {
-            if (call_unadvise && was_advised && sink && com_vtable_readable(acp, 5)) {
-                tt::AppCall app;
-                acp->UnadviseSink(sink);
-                acp->Release();
-            } else if (com_vtable_readable(acp, 3)) {
-                tt::AppCall app;
-                acp->Release();
-            }
+        if (acp && call_unadvise && was_advised && sink && tt_probe_com_iface(acp->ptr, 5, true)) {
+            tt::AppCall app;
+            acp->ptr->UnadviseSink(sink);
         }
+        acp.reset();
         if (sink) sink->Release();
     }
 
@@ -1851,29 +1862,31 @@ public:
         if (list.empty()) return;
         EditRecordImpl *rec = new (std::nothrow) EditRecordImpl(FALSE);
         for (IUnknown *u : list) {
-            if (com_vtable_readable(u, 4)) {
+            if (tt_probe_com_iface(u, 4, true)) {
                 tt::AppCall app;
                 ((ITfTextEditSink_ *)u)->OnEndEdit(this, cookie, rec);
             }
-            if (com_vtable_readable(u, 3)) {
-                tt::AppCall app;
-                u->Release();
-            }
+            com_safe_release(u);
         }
         if (rec) rec->Release();
     }
 
     HRESULT on_lock_granted(DWORD dwLockFlags)
     {
-        ITfEditSession_ *pes = nullptr;
+        ComBox<ITfEditSession_> pes;
         TfClientId tid = 0;
         TfEditCookie cookie = 0;
+        TfEditCookie prev_cookie = 0;
+        bool prev_in_write = false;
+        TfClientId prev_write_tid = 0;
         bool write = (dwLockFlags & TS_LF_READWRITE_) == TS_LF_READWRITE_;
         pthread_mutex_lock(&lock_);
-        pes = pending_session_;
-        pending_session_ = nullptr;
+        pes = std::move(pending_session_);
         tid = pending_tid_;
         pending_tid_ = 0;
+        prev_cookie = active_cookie_;
+        prev_in_write = in_write_session_;
+        prev_write_tid = write_tid_;
         cookie = next_cookie_++;
         if (cookie == 0) cookie = next_cookie_++;
         active_cookie_ = cookie;
@@ -1885,39 +1898,30 @@ public:
 
         HRESULT hr = S_OK;
         if (pes) {
-            if (com_vtable_readable(pes, 4)) {
+            if (tt_probe_com_iface(pes->ptr, 4, true)) {
                 tt::AppCall app;
-                hr = pes->DoEditSession(cookie);
+                hr = pes->ptr->DoEditSession(cookie);
             }
             if (write) notify_end_edit(cookie);
-            if (com_vtable_readable(pes, 3)) {
-                tt::AppCall app;
-                pes->Release();
-            }
+            pes.reset();
         }
 
         pthread_mutex_lock(&lock_);
-        active_cookie_ = 0;
-        if (write) {
-            in_write_session_ = false;
-            write_tid_ = 0;
-        }
+        active_cookie_ = prev_cookie;
+        in_write_session_ = prev_in_write;
+        write_tid_ = prev_write_tid;
         pthread_mutex_unlock(&lock_);
         return hr;
     }
 
     HRESULT on_status_change(DWORD)
     {
-        ITextStoreACP_ *acp = retain_text_store();
+        ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         HRESULT lock_hr = S_OK;
-        if (com_vtable_readable(acp, 6)) {
+        if (tt_probe_com_iface(acp->ptr, 6, true)) {
             tt::AppCall app;
-            acp->RequestLock(TS_LF_READ_, &lock_hr);
-        }
-        if (com_vtable_readable(acp, 3)) {
-            tt::AppCall app;
-            acp->Release();
+            acp->ptr->RequestLock(TS_LF_READ_, &lock_hr);
         }
         return S_OK;
     }
@@ -1963,72 +1967,65 @@ public:
     HRESULT WINAPI RequestEditSession(TfClientId tid, ITfEditSession_ *pes, DWORD dwFlags, HRESULT *phrSession) override
     {
         if (!phrSession || !tt_mem_writable(phrSession, sizeof(HRESULT))) return E_INVALIDARG;
-        if (!pes || !com_vtable_readable(pes, 4) || (dwFlags & 0x6u) == 0) {
+        if (!pes || !tt_probe_com_iface(pes, 4, true) || (dwFlags & 0x6u) == 0) {
             *phrSession = E_FAIL;
             return E_INVALIDARG;
         }
         bool write = (dwFlags & 0x6u) == 0x6u;
-        ITextStoreACP_ *acp = retain_text_store();
+        ComBox<ITextStoreACP_> acp = retain_text_store();
         if (acp) {
-            if (write && com_vtable_readable(acp, 7)) {
+            if (write && tt_probe_com_iface(acp->ptr, 7, true)) {
                 TS_STATUS_ st{};
                 HRESULT shr = S_OK;
                 {
                     tt::AppCall app;
-                    shr = acp->GetStatus(&st);
+                    shr = acp->ptr->GetStatus(&st);
                 }
                 if (shr == S_OK && (st.dwDynamicFlags & TS_SD_READONLY_)) {
-                    if (com_vtable_readable(acp, 3)) {
-                        tt::AppCall app;
-                        acp->Release();
-                    }
                     *phrSession = TS_E_READONLY_;
                     return S_OK;
                 }
             }
-            {
-                tt::AppCall app;
-                pes->AddRef();
+            ComBox<ITfEditSession_> pes_box = retain_com(pes, 4);
+            if (!pes_box) {
+                *phrSession = E_FAIL;
+                return E_OUTOFMEMORY;
             }
-            ITfEditSession_ *old_pending = nullptr;
+            ComBox<ITfEditSession_> old_pending;
             pthread_mutex_lock(&lock_);
-            old_pending = pending_session_;
-            pending_session_ = pes;
+            old_pending = std::move(pending_session_);
+            pending_session_ = pes_box;
             pending_tid_ = tid;
             pthread_mutex_unlock(&lock_);
-            if (old_pending && com_vtable_readable(old_pending, 3)) {
-                tt::AppCall app;
-                old_pending->Release();
-            }
+            old_pending.reset();
 
             DWORD lock_flags = (dwFlags & 0x6u) | ((dwFlags & 0x1u) ? TS_LF_SYNC_ : 0u);
             HRESULT lock_hr = E_FAIL;
-            if (com_vtable_readable(acp, 6)) {
+            if (tt_probe_com_iface(acp->ptr, 6, true)) {
                 tt::AppCall app;
-                acp->RequestLock(lock_flags, &lock_hr);
+                acp->ptr->RequestLock(lock_flags, &lock_hr);
             }
-            ITfEditSession_ *leftover = nullptr;
+            ComBox<ITfEditSession_> leftover;
             pthread_mutex_lock(&lock_);
-            if (pending_session_ == pes) {
-                leftover = pending_session_;
-                pending_session_ = nullptr;
+            if (pending_session_ && pending_session_->ptr == pes) {
+                leftover = std::move(pending_session_);
                 pending_tid_ = 0;
             }
             pthread_mutex_unlock(&lock_);
-            if (leftover && com_vtable_readable(leftover, 3)) {
-                tt::AppCall app;
-                leftover->Release();
-            }
-            if (com_vtable_readable(acp, 3)) {
-                tt::AppCall app;
-                acp->Release();
-            }
+            leftover.reset();
+            pes_box.reset();
             *phrSession = lock_hr;
             return S_OK;
         }
 
         TfEditCookie cookie = 0;
+        TfEditCookie prev_cookie = 0;
+        bool prev_in_write = false;
+        TfClientId prev_write_tid = 0;
         pthread_mutex_lock(&lock_);
+        prev_cookie = active_cookie_;
+        prev_in_write = in_write_session_;
+        prev_write_tid = write_tid_;
         cookie = next_cookie_++;
         if (cookie == 0) cookie = next_cookie_++;
         active_cookie_ = cookie;
@@ -2047,11 +2044,9 @@ public:
         if (write) notify_end_edit(cookie);
 
         pthread_mutex_lock(&lock_);
-        active_cookie_ = 0;
-        if (write) {
-            in_write_session_ = false;
-            write_tid_ = 0;
-        }
+        active_cookie_ = prev_cookie;
+        in_write_session_ = prev_in_write;
+        write_tid_ = prev_write_tid;
         pthread_mutex_unlock(&lock_);
         *phrSession = sess_hr;
         return S_OK;
@@ -2061,8 +2056,9 @@ public:
     {
         if (!pfWriteSession || !tt_mem_writable(pfWriteSession, sizeof(BOOL))) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
-        *pfWriteSession = (in_write_session_ && write_tid_ == tid) ? TRUE : FALSE;
+        BOOL res = (in_write_session_ && write_tid_ == tid) ? TRUE : FALSE;
         pthread_mutex_unlock(&lock_);
+        *pfWriteSession = res;
         return S_OK;
     }
 
@@ -2076,19 +2072,15 @@ public:
         if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
             !tt_mem_writable(pSelection, bytes))
             return E_INVALIDARG;
-        ITextStoreACP_ *acp = retain_text_store();
+        ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         ULONG cap = ulCount > 64 ? 64 : ulCount;
         std::vector<TS_SELECTION_ACP_> tmp(cap);
         ULONG fetched = 0;
         HRESULT hr = S_OK;
-        if (com_vtable_readable(acp, 9)) {
+        if (tt_probe_com_iface(acp->ptr, 9, true)) {
             tt::AppCall app;
-            hr = acp->GetSelection(ulIndex, cap, tmp.data(), &fetched);
-        }
-        if (com_vtable_readable(acp, 3)) {
-            tt::AppCall app;
-            acp->Release();
+            hr = acp->ptr->GetSelection(ulIndex, cap, tmp.data(), &fetched);
         }
         if (hr < 0) return hr;
         if (fetched > cap) fetched = cap;
@@ -2116,33 +2108,41 @@ public:
         if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
             !tt_mem_readable(pSelection, bytes))
             return E_INVALIDARG;
-        ITextStoreACP_ *acp = retain_text_store();
+        ComBox<ITextStoreACP_> acp = retain_text_store();
         if (!acp) return S_OK;
         ULONG cap = ulCount > 64 ? 64 : ulCount;
         std::vector<TS_SELECTION_ACP_> tmp(cap);
         for (ULONG i = 0; i < cap; i++) {
             LONG start = 0, len = 0;
             if (pSelection[i].range) {
+                if (!tt_probe_com_iface(pSelection[i].range, 3, true)) return E_INVALIDARG;
                 void *q = nullptr;
-                if (pSelection[i].range->QueryInterface(IID_ITfRangeACP_, &q) == S_OK && q) {
+                HRESULT qhr = E_NOINTERFACE;
+                {
+                    tt::AppCall app;
+                    qhr = pSelection[i].range->QueryInterface(IID_ITfRangeACP_, &q);
+                }
+                if (qhr == S_OK && q) {
                     auto *ra = (ITfRangeACP_ *)q;
-                    ra->GetExtent(&start, &len);
-                    ra->Release();
+                    if (tt_probe_com_iface(ra, 26, true)) {
+                        tt::AppCall app;
+                        ra->GetExtent(&start, &len);
+                    }
+                    com_safe_release(ra);
                 }
             }
+            LONG acp_end = 0;
+            if (start < 0 || len < 0 || __builtin_add_overflow(start, len, &acp_end))
+                return E_INVALIDARG;
             tmp[i].acpStart = start;
-            tmp[i].acpEnd = start + len;
+            tmp[i].acpEnd = acp_end;
             tmp[i].style.ase = pSelection[i].style.ase;
             tmp[i].style.fInterimChar = pSelection[i].style.fInterimChar;
         }
         HRESULT hr = S_OK;
-        if (com_vtable_readable(acp, 10)) {
+        if (tt_probe_com_iface(acp->ptr, 10, true)) {
             tt::AppCall app;
-            hr = acp->SetSelection(cap, tmp.data());
-        }
-        if (com_vtable_readable(acp, 3)) {
-            tt::AppCall app;
-            acp->Release();
+            hr = acp->ptr->SetSelection(cap, tmp.data());
         }
         return hr;
     }
@@ -2162,16 +2162,10 @@ public:
         *ppEnd = nullptr;
         if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
         LONG end_pos = 0;
-        ITextStoreACP_ *acp = retain_text_store();
-        if (acp) {
-            if (com_vtable_readable(acp, 24)) {
-                tt::AppCall app;
-                acp->GetEndACP(&end_pos);
-            }
-            if (com_vtable_readable(acp, 3)) {
-                tt::AppCall app;
-                acp->Release();
-            }
+        ComBox<ITextStoreACP_> acp = retain_text_store();
+        if (acp && tt_probe_com_iface(acp->ptr, 24, true)) {
+            tt::AppCall app;
+            acp->ptr->GetEndACP(&end_pos);
         }
         auto *r = new (std::nothrow) RangeImpl(this, end_pos, end_pos);
         if (!r) return E_OUTOFMEMORY;
@@ -2322,9 +2316,9 @@ public:
         if (!pecTextStore || !tt_mem_writable(pecTextStore, sizeof(TfEditCookie))) return E_INVALIDARG;
         *pecTextStore = 0;
 
-        ITextStoreACP_ *acp = nullptr;
+        ComBox<ITextStoreACP_> acp_box;
         if (punk) {
-            if (!com_vtable_readable(punk, 3)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
             void *q = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             {
@@ -2337,25 +2331,18 @@ public:
                 qhr = punk->QueryInterface(IID_ITextStoreACP2_, &q);
             }
             if (qhr == S_OK && q) {
-                acp = (ITextStoreACP_ *)q;
-                if (!com_vtable_readable(acp, 5)) {
-                    if (com_vtable_readable(acp, 3)) {
-                        tt::AppCall app;
-                        acp->Release();
-                    }
+                auto *acp = (ITextStoreACP_ *)q;
+                if (!tt_probe_com_iface(acp, 5, true)) {
+                    com_safe_release(acp);
                     return E_INVALIDARG;
                 }
+                acp_box = adopt_com(acp);
+                if (!acp_box) return E_OUTOFMEMORY;
             }
         }
 
-        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, acp, nullptr);
-        if (!ctx) {
-            if (acp && com_vtable_readable(acp, 3)) {
-                tt::AppCall app;
-                acp->Release();
-            }
-            return E_OUTOFMEMORY;
-        }
+        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, std::move(acp_box), nullptr);
+        if (!ctx) return E_OUTOFMEMORY;
         *ppic = ctx;
         *pecTextStore = punk ? 1 : 0;
         return S_OK;
@@ -2372,7 +2359,7 @@ public:
         pthread_mutex_lock(&lock_);
         c = stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{});
         pthread_mutex_unlock(&lock_);
-        if (c) { c->ptr->AddRef(); *ppic = c->ptr; }
+        if (c) { com_safe_addref(c->ptr); *ppic = c->ptr; }
         return S_OK;
     }
 
@@ -2384,7 +2371,7 @@ public:
         pthread_mutex_lock(&lock_);
         c = stack_[1] ? stack_[1] : (stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{}));
         pthread_mutex_unlock(&lock_);
-        if (c) { c->ptr->AddRef(); *ppic = c->ptr; }
+        if (c) { com_safe_addref(c->ptr); *ppic = c->ptr; }
         return S_OK;
     }
 
@@ -2545,11 +2532,16 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI AdviseSingleSink(TfClientId tid, const GUID &riid, IUnknown *punk) override
         {
-            if (!punk) return E_INVALIDARG;
+            if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
             GUID iid;
             if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
             void *q = nullptr;
-            if (punk->QueryInterface(iid, &q) != S_OK || !q) return CONNECT_E_NOCONNECTION_;
+            HRESULT qhr = E_NOINTERFACE;
+            {
+                tt::AppCall app;
+                qhr = punk->QueryInterface(iid, &q);
+            }
+            if (qhr != S_OK || !q || !tt_probe_com_iface(q, 3, true)) return CONNECT_E_NOCONNECTION_;
             IUnknown *old = nullptr;
             pthread_mutex_lock(&o_->lock_);
             for (auto &e : o_->single_sinks_) {
@@ -2557,7 +2549,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                     old = e.second;
                     e.second = (IUnknown *)q;
                     pthread_mutex_unlock(&o_->lock_);
-                    if (old) old->Release();
+                    com_safe_release(old);
                     return S_OK;
                 }
             }
@@ -2580,7 +2572,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             }
             pthread_mutex_unlock(&o_->lock_);
             if (!old) return CONNECT_E_NOCONNECTION_;
-            old->Release();
+            com_safe_release(old);
             return S_OK;
         }
     } source_single_tearoff_;
@@ -2606,15 +2598,19 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             focus = o_->focus_;
             pthread_mutex_unlock(&o_->lock_);
 
-            if (focus) focus->ptr->GetTop(&top);
+            if (focus && tt_probe_com_iface(focus->ptr, 7, true)) {
+                tt::AppCall app;
+                focus->ptr->GetTop(&top);
+            }
             HRESULT hr = S_OK;
-            if (sink) {
+            if (sink && tt_probe_com_iface(sink->ptr, 8, true)) {
+                tt::AppCall app;
                 if (is_test)
                     hr = is_down ? sink->ptr->OnTestKeyDown(top, wp, lp, pfEaten) : sink->ptr->OnTestKeyUp(top, wp, lp, pfEaten);
                 else
                     hr = is_down ? sink->ptr->OnKeyDown(top, wp, lp, pfEaten) : sink->ptr->OnKeyUp(top, wp, lp, pfEaten);
             }
-            if (top) top->Release();
+            com_safe_release(top);
             return hr;
         }
     public:
@@ -2624,8 +2620,8 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI AdviseKeyEventSink(TfClientId tid, ITfKeyEventSink_ *pSink, BOOL fForeground) override
         {
-            if (!pSink || tid == 0) return E_INVALIDARG;
-            ComBox<ITfKeyEventSink_> box = retain_com(pSink);
+            if (!pSink || tid == 0 || !tt_probe_com_iface(pSink, 4, true)) return E_INVALIDARG;
+            ComBox<ITfKeyEventSink_> box = retain_com(pSink, 4);
             if (!box) return E_OUTOFMEMORY;
             bool fire_fg = false;
             pthread_mutex_lock(&o_->lock_);
@@ -2645,7 +2641,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                 fire_fg = true;
             }
             pthread_mutex_unlock(&o_->lock_);
-            if (fire_fg && com_vtable_readable(box->ptr, 4)) {
+            if (fire_fg && tt_probe_com_iface(box->ptr, 4, true)) {
                 tt::AppCall app;
                 box->ptr->OnSetFocus(TRUE);
             }
@@ -2950,7 +2946,7 @@ public:
         old_focus.reset();
         old_hwnds.clear();
         old_ksinks.clear();
-        for (auto *ss : old_ssinks) ss->Release();
+        for (auto *ss : old_ssinks) com_safe_release(ss);
     }
 
     void ensure_cbt_hook()
@@ -2993,7 +2989,7 @@ public:
         }
         pthread_mutex_unlock(&g_dm_ctx_lock);
         if (ext) {
-            ext->ptr->AddRef();
+            com_safe_addref(ext->ptr);
             *out_dm = ext->ptr;
         } else {
             *out_dm = owned;
@@ -3030,15 +3026,12 @@ public:
     {
         auto list = sinks_.snapshot(IID_ITfInputProcessorProfileActivationSink_);
         for (IUnknown *u : list) {
-            if (com_vtable_readable(u, 4)) {
+            if (tt_probe_com_iface(u, 4, true)) {
                 tt::AppCall app;
                 ((ITfInputProcessorProfileActivationSink_ *)u)->OnActivated(
                     prof_type, langid, clsid, catid, guidProfile, hkl, flags);
             }
-            if (com_vtable_readable(u, 3)) {
-                tt::AppCall app;
-                u->Release();
-            }
+            com_safe_release(u);
         }
     }
 
@@ -3088,40 +3081,55 @@ public:
     {
         auto list = sinks_.snapshot(IID_ITfThreadMgrEventSink_);
         for (IUnknown *u : list) {
-            ((ITfThreadMgrEventSink_ *)u)->OnInitDocumentMgr(dm);
-            u->Release();
+            if (tt_probe_com_iface(u, 8, true)) {
+                tt::AppCall app;
+                ((ITfThreadMgrEventSink_ *)u)->OnInitDocumentMgr(dm);
+            }
+            com_safe_release(u);
         }
     }
     void notify_uninit_dm(ITfDocumentMgr_ *dm)
     {
         auto list = sinks_.snapshot(IID_ITfThreadMgrEventSink_);
         for (IUnknown *u : list) {
-            ((ITfThreadMgrEventSink_ *)u)->OnUninitDocumentMgr(dm);
-            u->Release();
+            if (tt_probe_com_iface(u, 8, true)) {
+                tt::AppCall app;
+                ((ITfThreadMgrEventSink_ *)u)->OnUninitDocumentMgr(dm);
+            }
+            com_safe_release(u);
         }
     }
     void notify_push_ctx(ITfContext_ *ctx)
     {
         auto list = sinks_.snapshot(IID_ITfThreadMgrEventSink_);
         for (IUnknown *u : list) {
-            ((ITfThreadMgrEventSink_ *)u)->OnPushContext(ctx);
-            u->Release();
+            if (tt_probe_com_iface(u, 8, true)) {
+                tt::AppCall app;
+                ((ITfThreadMgrEventSink_ *)u)->OnPushContext(ctx);
+            }
+            com_safe_release(u);
         }
     }
     void notify_pop_ctx(ITfContext_ *ctx)
     {
         auto list = sinks_.snapshot(IID_ITfThreadMgrEventSink_);
         for (IUnknown *u : list) {
-            ((ITfThreadMgrEventSink_ *)u)->OnPopContext(ctx);
-            u->Release();
+            if (tt_probe_com_iface(u, 8, true)) {
+                tt::AppCall app;
+                ((ITfThreadMgrEventSink_ *)u)->OnPopContext(ctx);
+            }
+            com_safe_release(u);
         }
     }
     void notify_set_focus(ITfDocumentMgr_ *new_f, ITfDocumentMgr_ *prev_f)
     {
         auto list = sinks_.snapshot(IID_ITfThreadMgrEventSink_);
         for (IUnknown *u : list) {
-            ((ITfThreadMgrEventSink_ *)u)->OnSetFocus(new_f, prev_f);
-            u->Release();
+            if (tt_probe_com_iface(u, 8, true)) {
+                tt::AppCall app;
+                ((ITfThreadMgrEventSink_ *)u)->OnSetFocus(new_f, prev_f);
+            }
+            com_safe_release(u);
         }
     }
 
@@ -3203,7 +3211,7 @@ public:
         if (deactivated) {
             if (prev_focus) notify_set_focus(nullptr, prev_focus->ptr);
             for (auto &p : tips) {
-                if (p.second && com_vtable_readable(p.second->ptr, 5)) {
+                if (p.second && tt_probe_com_iface(p.second->ptr, 5, true)) {
                     tt::AppCall app;
                     p.second->ptr->Deactivate();
                 }
@@ -3226,13 +3234,14 @@ public:
         f = focus_;
         pthread_mutex_unlock(&lock_);
         if (!f) return S_FALSE;
-        f->ptr->AddRef();
+        com_safe_addref(f->ptr);
         *ppdimFocus = f->ptr;
         return S_OK;
     }
 
     HRESULT WINAPI SetFocus(ITfDocumentMgr_ *pdimFocus) override
     {
+        if (pdimFocus && !tt_probe_com_iface(pdimFocus, 3, true)) return E_INVALIDARG;
         ComBox<ITfDocumentMgr_> next = retain_com(pdimFocus);
         if (pdimFocus && !next) return E_OUTOFMEMORY;
         ComBox<ITfDocumentMgr_> prev;
@@ -3249,6 +3258,7 @@ public:
     {
         if (!ppdimPrev || !tt_mem_writable(ppdimPrev, sizeof(void *))) return E_INVALIDARG;
         *ppdimPrev = nullptr;
+        if (pdimNew && !tt_probe_com_iface(pdimNew, 3, true)) return E_INVALIDARG;
         ComBox<ITfDocumentMgr_> new_box = retain_com(pdimNew);
         if (pdimNew && !new_box) return E_OUTOFMEMORY;
 
@@ -3277,7 +3287,7 @@ public:
         pthread_mutex_unlock(&g_dm_ctx_lock);
         new_box.reset(); /* drop extra ref if owned */
         if (prev_ext) {
-            prev_ext->ptr->AddRef();
+            com_safe_addref(prev_ext->ptr);
             *ppdimPrev = prev_ext->ptr;
             prev_ext.reset();
         } else {
@@ -3298,8 +3308,9 @@ public:
     {
         if (!pfThreadFocus || !tt_mem_writable(pfThreadFocus, sizeof(BOOL))) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
-        *pfThreadFocus = (focus_ != nullptr) ? TRUE : FALSE;
+        BOOL res = (focus_ != nullptr) ? TRUE : FALSE;
         pthread_mutex_unlock(&lock_);
+        *pfThreadFocus = res;
         return S_OK;
     }
 
@@ -3361,8 +3372,9 @@ public:
             first = true;
         }
         activate_count_++;
-        *id = client_id_;
+        TfClientId cid = client_id_;
         pthread_mutex_unlock(&lock_);
+        *id = cid;
         if (first) activate_tips_for_thread(this);
         return S_OK;
     }
@@ -3397,7 +3409,7 @@ static LRESULT WINAPI msctf_cbt_hook(int code, WPARAM wp, LPARAM lp)
             ITfDocumentMgr_ *target = nullptr;
             if (h_gain) tm->lookup_hwnd_focus(h_gain, &target);
             if (tm->current_focus_raw() != target) tm->SetFocus(target);
-            if (target) target->Release();
+            com_safe_release(target);
             tm->Release();
         }
     }
@@ -3541,9 +3553,9 @@ HRESULT WINAPI ThreadMgrImpl::EnumDocumentMgrs(IEnumTfDocumentMgrs_ **ppEnum)
 }
 
 ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
-                         ITextStoreACP_ *text_store, AcpSinkImpl *acp_sink)
+                         ComBox<ITextStoreACP_> text_store, AcpSinkImpl *acp_sink)
     : owner_tid_(tidOwner), dm_(dm),
-      text_store_(text_store), acp_sink_(acp_sink),
+      text_store_(std::move(text_store)), acp_sink_(acp_sink),
       comp_mgr_(new (std::nothrow) CompartmentMgrImpl(false)),
       source_tearoff_(this, &sinks_),
       comp_tearoff_(this, comp_mgr_),
@@ -3561,6 +3573,13 @@ ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
 
 ContextImpl::~ContextImpl()
 {
+    ComBox<ITfEditSession_> drop_pending;
+    pthread_mutex_lock(&lock_);
+    drop_pending = std::move(pending_session_);
+    pending_tid_ = 0;
+    pthread_mutex_unlock(&lock_);
+    drop_pending.reset();
+
     unadvise_text_store(false);
     pthread_mutex_lock(&g_dm_ctx_lock);
     if (dm_) {
@@ -3706,9 +3725,14 @@ DocumentMgrImpl::~DocumentMgrImpl()
 
 HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
 {
-    if (!pic) return E_INVALIDARG;
+    if (!pic || !tt_probe_com_iface(pic, 3, true)) return E_INVALIDARG;
     void *q = nullptr;
-    if (pic->QueryInterface(IID_ITfContext_, &q) != S_OK || !q) return E_INVALIDARG;
+    HRESULT qhr = E_NOINTERFACE;
+    {
+        tt::AppCall app;
+        qhr = pic->QueryInterface(IID_ITfContext_, &q);
+    }
+    if (qhr != S_OK || !q || !tt_probe_com_iface(q, 3, true)) return E_INVALIDARG;
     ComBox<ITfContext_> box = adopt_com((ITfContext_ *)q);
     if (!box) return E_OUTOFMEMORY;
 
@@ -3742,7 +3766,8 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     if (dwFlags == TF_POPF_ALL_) {
         bool had_any = false;
         ThreadMgrImpl *tm = lock_tm();
-        for (;;) {
+        /* Stack depth is at most 2; cap iterations to prevent re-entrant Push() from looping forever */
+        for (int iter = 0; iter < 4; ++iter) {
             ComBox<ITfContext_> top;
             pthread_mutex_lock(&lock_);
             top = stack_[0];
@@ -3750,12 +3775,15 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
             if (!top) break;
             had_any = true;
             if (tm) tm->notify_pop_ctx(top->ptr);
+            ComBox<ITfContext_> popped;
             pthread_mutex_lock(&lock_);
             if (stack_[0] && stack_[0]->ptr == top->ptr) {
+                popped = std::move(stack_[0]);
                 stack_[0] = std::move(stack_[1]);
             }
             pthread_mutex_unlock(&lock_);
-            if (ContextImpl *ci = find_owned_ctx(top->ptr)) {
+            if (!popped) break;
+            if (ContextImpl *ci = find_owned_ctx(popped->ptr)) {
                 ci->clear_dm();
                 ci->unadvise_text_store();
             }
@@ -3764,10 +3792,11 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
             if (tm) tm->Release();
             return E_FAIL;
         }
-        if (tm) {
-            tm->notify_uninit_dm(this);
-            tm->Release();
-        }
+        pthread_mutex_lock(&lock_);
+        bool now_empty = (stack_[0] == nullptr && stack_[1] == nullptr);
+        pthread_mutex_unlock(&lock_);
+        if (now_empty && tm) tm->notify_uninit_dm(this);
+        if (tm) tm->Release();
         return S_OK;
     }
 
@@ -3794,9 +3823,11 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     }
     pthread_mutex_unlock(&lock_);
 
-    if (ContextImpl *ci = find_owned_ctx(top->ptr)) {
-        ci->clear_dm();
-        ci->unadvise_text_store();
+    if (popped) {
+        if (ContextImpl *ci = find_owned_ctx(popped->ptr)) {
+            ci->clear_dm();
+            ci->unadvise_text_store();
+        }
     }
     return S_OK;
 }
@@ -3848,7 +3879,7 @@ static void activate_tips_for_thread(ThreadMgrImpl *tm)
         auto *tip = (ITfTextInputProcessor_ *)pv;
         TfClientId tip_tid = tf_register_guid_atom(p.clsid);
         HRESULT ahr = E_FAIL;
-        if (com_vtable_readable(tip, 5)) {
+        if (tt_probe_com_iface(tip, 5, true)) {
             tt::AppCall app;
             ahr = tip->Activate(tm, tip_tid);
         }
@@ -3857,9 +3888,8 @@ static void activate_tips_for_thread(ThreadMgrImpl *tm)
             if (box) tm->add_active_tip(p.clsid, std::move(box));
             tm->notify_profile_activated(TF_PROFILETYPE_INPUTPROCESSOR_, p.langid, p.clsid,
                                          p.catid, p.guidProfile, p.hkl_sub, TF_IPSINK_FLAG_ACTIVE_);
-        } else if (com_vtable_readable(tip, 3)) {
-            tt::AppCall app;
-            tip->Release();
+        } else {
+            com_safe_release(tip);
         }
     }
 }
