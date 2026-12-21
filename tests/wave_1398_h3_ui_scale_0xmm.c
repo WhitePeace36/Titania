@@ -520,6 +520,38 @@ static void re_get_text(HWND h, WCHAR *buf, int cap)
     SendMessageW(h, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)buf);
 }
 
+typedef struct {
+    HWND hwnd;
+    HANDLE go_ev;
+    HANDLE done_ev;
+} ReXThreadQuery;
+
+static DWORD WINAPI re_xthread_query_worker(LPVOID arg)
+{
+    ReXThreadQuery *q = (ReXThreadQuery *)arg;
+    WaitForSingleObject(q->go_ev, 5000);
+    RECT rc = {0};
+    GetClientRect(q->hwnd, &rc);
+    (void)GetWindowLongW(q->hwnd, GWL_STYLE);
+    SCROLLINFO si = { sizeof(si), SIF_ALL };
+    GetScrollInfo(q->hwnd, SB_VERT, &si);
+    SetEvent(q->done_ev);
+    return 0;
+}
+
+static DWORD WINAPI re_leak_exit_worker(LPVOID arg)
+{
+    (void)arg;
+    HWND p = CreateWindowExW(0, L"STATIC", L"LP", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                             0, 0, 200, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    HWND r = CreateWindowExW(0, L"RichEdit20W", L"",
+                             WS_CHILD | WS_VISIBLE | ES_MULTILINE | WS_VSCROLL | ES_AUTOVSCROLL,
+                             0, 0, 180, 80, p, (HMENU)1, GetModuleHandleW(NULL), NULL);
+    if (r) SendMessageW(r, WM_SETTEXT, 0, (LPARAM)L"Line1\r\nLine2\r\nLine3\r\nLine4\r\nLine5\r\nLine6\r\nLine7\r\nLine8");
+    /* Intentionally exit WITHOUT DestroyWindow to exercise DESTROY_THREAD_END cleanup */
+    return 0;
+}
+
 static void test_richedit_scale_and_delta_undo(void)
 {
     HMODULE re_mod = LoadLibraryW(L"riched20.dll");
@@ -729,6 +761,39 @@ static void test_richedit_scale_and_delta_undo(void)
             }
             ole_unk->lpVtbl->Release(ole_unk);
         }
+        /* Review #558-1: Cross-thread GetClientRect/GetWindowLong/GetScrollInfo on dirty RichEdit must NOT deadlock */
+        {
+            ReXThreadQuery xq = { re_sb, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+            HANDLE xth = CreateThread(NULL, 0, re_xthread_query_worker, &xq, 0, NULL);
+            SendMessageW(re_sb, WM_SETTEXT, 0, (LPARAM)big);
+            SetEvent(xq.go_ev);
+            /* Owner thread is blocked (NOT pumping messages): worker must not SendMessage synchronously */
+            DWORD wr = WaitForSingleObject(xq.done_ev, 5000);
+            CHECK(wr == WAIT_OBJECT_0, "cross-thread dirty RichEdit query deadlocked (wr=%lu)", (unsigned long)wr);
+            if (xth) { WaitForSingleObject(xth, 5000); CloseHandle(xth); }
+            CloseHandle(xq.go_ev); CloseHandle(xq.done_ev);
+        }
+
+        /* Review #558-2: Worker creates + dirties RichEdit and exits without DestroyWindow (DESTROY_THREAD_END) */
+        {
+            HANDLE lth = CreateThread(NULL, 0, re_leak_exit_worker, NULL, 0, NULL);
+            CHECK(lth != NULL && WaitForSingleObject(lth, 5000) == WAIT_OBJECT_0, "re_leak_exit_worker exited");
+            if (lth) CloseHandle(lth);
+            /* Reuse HWND slots with non-RichEdit controls and query style/rect/scroll (no type confusion) */
+            for (int i = 0; i < 16; i++) {
+                HWND s = CreateWindowExW(0, L"STATIC", L"reuse", WS_OVERLAPPEDWINDOW,
+                                         0, 0, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL);
+                if (s) {
+                    RECT rc = {0};
+                    GetClientRect(s, &rc);
+                    (void)GetWindowLongW(s, GWL_STYLE);
+                    SCROLLINFO si_r = { sizeof(si_r), SIF_ALL };
+                    GetScrollInfo(s, SB_VERT, &si_r);
+                    DestroyWindow(s);
+                }
+            }
+        }
+
         DestroyWindow(re_sb);
         DestroyWindow(re_sb2);
     }

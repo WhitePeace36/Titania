@@ -230,7 +230,8 @@ struct re {
     /* layout */
     bool dirty = true;
     uint32_t layout_gen = 0;
-    bool redraw = true, scroll_dirty = false, scroll_dirty_counted = false;
+    bool redraw = true, scroll_dirty = false;
+    tt_window *scroll_dirty_win = nullptr;
     uint8_t scroll_caret_pending = 0;   /* 0: none, 1: auto-scroll if focused, 2: unconditional explicit scroll (EM_SETSEL) */
     std::vector<line> lines;
     std::vector<int> xs, cw;       /* per character: left edge (document x) and width */
@@ -745,7 +746,7 @@ void layout(re *e)
 }
 
 static pthread_mutex_t g_dirty_scroll_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<HWND> g_dirty_scroll_hwnds;
+static std::unordered_set<tt_window *> g_dirty_scroll_wins;
 void ensure_layout(re *e);
 void set_scroll_dirty(re *e, bool dirty);
 
@@ -962,6 +963,7 @@ void ensure_layout(re *e)
             update_scrollbars(e);
             RECT fr = format_rect(e);
             if (fr.right - fr.left != w) { e->dirty = true; layout(e); update_scrollbars(e); }
+            set_scroll_dirty(e, false);
             e->in_relayout = false;
         }
     }
@@ -3343,51 +3345,48 @@ void set_scroll_dirty(re *e, bool dirty)
 {
     e->scroll_dirty = dirty;
     bool want = dirty && !e->windowless && e->hwnd != nullptr && e->redraw;
-    if (want == e->scroll_dirty_counted) return;
-    e->scroll_dirty_counted = want;
-    tt::ScopedLock lk(g_dirty_scroll_mu);
     if (want) {
-        if (g_dirty_scroll_hwnds.insert(e->hwnd).second)
+        if (e->scroll_dirty_win) return;
+        tt_window *w = tt_window_get(e->hwnd);
+        if (!w) return;
+        e->scroll_dirty_win = w;
+        tt::ScopedLock lk(g_dirty_scroll_mu);
+        if (g_dirty_scroll_wins.insert(w).second)
             __atomic_add_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
-    } else {
-        if (g_dirty_scroll_hwnds.erase(e->hwnd))
+    } else if (tt_window *w = e->scroll_dirty_win) {
+        e->scroll_dirty_win = nullptr;
+        tt::ScopedLock lk(g_dirty_scroll_mu);
+        if (g_dirty_scroll_wins.erase(w))
             __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
     }
 }
 }   // namespace
 
 uint32_t tt_richedit_dirty_scroll_count = 0;
+void tt_richedit_window_destroyed(tt_window *w)
+{
+    if (!w) return;
+    tt::ScopedLock lk(g_dirty_scroll_mu);
+    if (g_dirty_scroll_wins.erase(w))
+        __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
+}
 WINAPI __attribute__((noinline, cold)) void tt_richedit_flush_scroll_if_dirty(HWND h)
 {
     if (!h) return;
+    tt_window *w = tt_window_get(h);
+    if (!w || !tt_thread_has_teb() || w->thread != tt_current()) return;
     {
         tt::ScopedLock lk(g_dirty_scroll_mu);
-        if (!g_dirty_scroll_hwnds.count(h)) return;
+        if (!g_dirty_scroll_wins.count(w)) return;
     }
     DWORD saved_err = tt_get_last_error();
-    tt_window *w = tt_window_get(h);
-    if (!w) {
-        tt::ScopedLock lk(g_dirty_scroll_mu);
-        if (g_dirty_scroll_hwnds.erase(h))
-            __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
-        tt_set_last_error(saved_err);
-        return;
-    }
-    if (tt_thread_has_teb() && w->thread == tt_current()) {
-        tt::CtlRef<re> pin = tt::ctl_pin<re>(h);
-        if (pin.alive() && (pin->dirty || pin->scroll_dirty) && !pin->in_relayout && pin->redraw)
-            ensure_layout(pin.get());
-        else if (pin.alive() && !pin->redraw)
-            set_scroll_dirty(pin.get(), pin->scroll_dirty);
-        else if (!pin.alive()) {
-            tt::ScopedLock lk(g_dirty_scroll_mu);
-            if (g_dirty_scroll_hwnds.erase(h))
-                __atomic_sub_fetch(&tt_richedit_dirty_scroll_count, 1u, __ATOMIC_RELEASE);
-        }
-    } else {
-        UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
-        SendMessageW_(h, EM_GETLINECOUNT_, 0, 0);
-    }
+    tt::CtlRef<re> pin = tt::ctl_pin<re>(h);
+    if (pin.alive() && (pin->dirty || pin->scroll_dirty) && !pin->in_relayout && pin->redraw)
+        ensure_layout(pin.get());
+    else if (pin.alive() && !pin->redraw)
+        set_scroll_dirty(pin.get(), pin->scroll_dirty);
+    else if (!pin.alive())
+        tt_richedit_window_destroyed(w);
     tt_set_last_error(saved_err);
 }
 

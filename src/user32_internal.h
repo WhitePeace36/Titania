@@ -627,6 +627,7 @@ using namespace tt_user32;
 void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n);   /* keys held at wl_keyboard.enter (user32_events.cpp) */
 extern uint32_t tt_richedit_dirty_scroll_count;   /* richedit.cpp: RichEdits with deferred scrollbar/style layout */
 WINAPI __attribute__((noinline, cold)) void tt_richedit_flush_scroll_if_dirty(HWND h);
+void tt_richedit_window_destroyed(tt_window *w);
 
 /* hot helpers, inline in every file */
 static_assert(sizeof(POINT) == sizeof(uint64_t) && offsetof(POINT, x) == 0 && offsetof(POINT, y) == 4, "POINT packed layout");

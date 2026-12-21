@@ -1177,6 +1177,8 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
     tt_clear_real_class(h);
     tt_dialog_forget(h);
+    if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
+        tt_richedit_window_destroyed(w);
     if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); }   /* no WM_NCDESTROY told them */
     if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
