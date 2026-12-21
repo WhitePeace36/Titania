@@ -2287,11 +2287,14 @@ HRESULT WINAPI WsSetInput(WS_XML_READER *reader, const WS_XML_READER_ENCODING *e
     if (input->inputType == WS_XML_READER_INPUT_TYPE_BUFFER) {
         const auto *bi = (const WS_XML_READER_BUFFER_INPUT *)input;
         if (!probe_read_t(bi)) return E_INVALIDARG;
-        if (bi->encodedDataSize > 0) {
-            if (bi->encodedDataSize > kMaxXmlInputBytes || !probe_read(bi->encodedData, bi->encodedDataSize))
+        WS_XML_READER_BUFFER_INPUT bi_snap{};
+        memcpy(&bi_snap, bi, sizeof(bi_snap));
+        if (bi_snap.encodedDataSize > 0) {
+            if (bi_snap.encodedDataSize > kMaxXmlInputBytes || !bi_snap.encodedData ||
+                !probe_read(bi_snap.encodedData, bi_snap.encodedDataSize))
                 return E_INVALIDARG;
-            reader->rawInputBytes.assign((const uint8_t *)bi->encodedData,
-                                         (const uint8_t *)bi->encodedData + bi->encodedDataSize);
+            reader->rawInputBytes.assign((const uint8_t *)bi_snap.encodedData,
+                                         (const uint8_t *)bi_snap.encodedData + bi_snap.encodedDataSize);
         }
         reader->streamEof = true;
         hr = reader_parse_raw_bytes(reader);

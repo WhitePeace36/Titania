@@ -1237,14 +1237,39 @@ HRESULT WINAPI WsFillBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CON
  * Socket & MC-NMF / HTTP Transport Helpers
  * ========================================================================= */
 
+static inline int ws_clamp_timeout(ULONG v) {
+    if (v == 0xFFFFFFFFu) return -1;
+    return v > (ULONG)INT_MAX ? INT_MAX : (int)v;
+}
+
+static inline int64_t ws_mono_now_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static inline int64_t ws_deadline_ns(int timeoutMs) {
+    if (timeoutMs < 0) return -1;
+    return ws_mono_now_ns() + (int64_t)timeoutMs * 1000000LL;
+}
+
+static inline int ws_remaining_ms(int64_t deadlineNs) {
+    if (deadlineNs < 0) return -1;
+    int64_t rem = deadlineNs - ws_mono_now_ns();
+    if (rem <= 0) return 0;
+    int64_t ms = (rem + 999999LL) / 1000000LL;
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
 static bool sock_wait_io(int fd, short events, int timeoutMs) {
     return tt_poll_fd_eintr(fd, events, timeoutMs) > 0;
 }
 
 static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int timeoutMs) {
+    int64_t deadline = ws_deadline_ns(timeoutMs);
     size_t sent = 0;
     while (sent < len) {
-        if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return false;
+        if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return false;
         if (ssl) {
             ERR_clear_error();
             errno = 0;
@@ -1254,7 +1279,7 @@ static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int t
             int err = SSL_get_error(ssl, n);
             ERR_clear_error();
             if (err == SSL_ERROR_WANT_READ) {
-                if (!sock_wait_io(fd, POLLIN, timeoutMs)) return false;
+                if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return false;
                 continue;
             }
             if (err == SSL_ERROR_WANT_WRITE) continue;
@@ -1271,10 +1296,11 @@ static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int t
 }
 
 static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int timeoutMs) {
+    int64_t deadline = ws_deadline_ns(timeoutMs);
     if (ssl) {
         while (true) {
             if (SSL_pending(ssl) <= 0) {
-                if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2; /* timeout */
+                if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2; /* timeout */
             }
             ERR_clear_error();
             errno = 0;
@@ -1284,11 +1310,11 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
             int err = SSL_get_error(ssl, n);
             ERR_clear_error();
             if (err == SSL_ERROR_WANT_READ) {
-                if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2;
+                if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2;
                 continue;
             }
             if (err == SSL_ERROR_WANT_WRITE) {
-                if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return -2;
+                if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return -2;
                 continue;
             }
             if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
@@ -1296,12 +1322,12 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
             return -1;
         }
     }
-    if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2; /* timeout */
+    if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2; /* timeout */
     while (true) {
         ssize_t n = recv(fd, buf, maxLen, 0);
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {   /* (non-blocking: a wakeup without data) */
-            if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2;
+            if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2;
             continue;
         }
         return n;
@@ -1311,6 +1337,7 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
 /* the TLS handshake on a non-blocking socket, each wait bounded by the timeout (bug: a blocking SSL_connect hung on a
  * silent server, and nothing could end it) */
 static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
+    int64_t deadline = ws_deadline_ns(timeoutMs);
     for (;;) {
         ERR_clear_error();
         errno = 0;
@@ -1319,8 +1346,8 @@ static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
         if (r == 1) return true;
         int err = SSL_get_error(ssl, r);
         ERR_clear_error();
-        if (err == SSL_ERROR_WANT_READ) { if (!sock_wait_io(fd, POLLIN, timeoutMs)) return false; }
-        else if (err == SSL_ERROR_WANT_WRITE) { if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return false; }
+        if (err == SSL_ERROR_WANT_READ) { if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return false; }
+        else if (err == SSL_ERROR_WANT_WRITE) { if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return false; }
         else if (err == SSL_ERROR_SYSCALL && r < 0 && saved_errno == EINTR) continue;
         else return false;
     }
@@ -2022,7 +2049,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
     ++ch->activeIo;
     connecting.ch = ch; connecting.active = true;
     pthread_mutex_unlock(&ch->lock);
-    int timeout = ch->enableTimeouts ? (int)ch->connectTimeout : -1;
+    int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : -1;
     int fd = tcp_connect_host(ch, ch->host, ch->port, timeout, ch->ipVersion);
     if (fd < 0) {
         pthread_mutex_lock(&ch->lock);
@@ -2264,7 +2291,7 @@ HRESULT WINAPI WsWriteMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
 
 static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool isResponse,
                                          bool *closeAfterOut, WS_ERROR *error) {
-    int timeout = ch->enableTimeouts ? (int)(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
+    int timeout = ch->enableTimeouts ? ws_clamp_timeout(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
     size_t maxMsg = channel_max_msg_bytes(ch);
     std::string raw;
     BYTE buf[4096];
@@ -2429,7 +2456,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     ChannelIoScope io;
     if (!io.begin(channel)) return WS_E_OPERATION_ABORTED;
 
-    int timeout = channel->enableTimeouts ? (int)channel->sendTimeout : -1;
+    int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->sendTimeout) : -1;
 
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (!channel->isServerSide) {
@@ -2520,7 +2547,7 @@ HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
         if (!io.begin(channel)) return WS_E_OPERATION_ABORTED;
 
         channel->recvPayload.clear();
-        int timeout = channel->enableTimeouts ? (int)channel->recvTimeout : -1;
+        int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->recvTimeout) : -1;
 
         if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
             if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
@@ -3049,7 +3076,7 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
 }
 
 static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
-    int timeout = ch->enableTimeouts ? (int)ch->connectTimeout : 10000;
+    int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : 10000;
     while (true) {
         BYTE rec = 0;
         if (!sock_read_exact(ch->sockFd, ch->ssl, &rec, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
@@ -3520,19 +3547,23 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
             void *outBodyPtr = nullptr;
             ULONG outBodySz = 0;
             const auto *bed = operation->outputMessageDescription->bodyElementDescription;
-            const WS_STRUCT_DESCRIPTION *outSd = nullptr;
+            WS_STRUCT_DESCRIPTION outSdSnap{};
+            bool hasOutSd = false;
             if (bed && !probe_read_t(bed)) {
                 hr = E_INVALIDARG;
             } else if (bed && bed->type == WS_STRUCT_TYPE) {
                 if (!bed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
                     hr = E_INVALIDARG;
                 } else {
-                    outSd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
-                    if (outSd->fieldCount > 0 && (!outSd->fields || !probe_read_t(outSd->fields, outSd->fieldCount)))
+                    memcpy(&outSdSnap, bed->typeDescription, sizeof(outSdSnap));
+                    hasOutSd = true;
+                    if (outSdSnap.fieldCount > 0 && (!outSdSnap.fields || !probe_read_t(outSdSnap.fields, outSdSnap.fieldCount)))
                         hr = E_INVALIDARG;
+                    if (SUCCEEDED(hr) && outSdSnap.size > 64u * 1024u * 1024u)
+                        hr = E_OUTOFMEMORY;
                     if (SUCCEEDED(hr)) {
-                        outBodyBuf.resize(outSd->size, 0);
-                        outBodyPtr = outSd->size > 0 ? (void *)outBodyBuf.data() : (void *)&zeroBodyDummy;
+                        outBodyBuf.resize(outSdSnap.size, 0);
+                        outBodyPtr = outSdSnap.size > 0 ? (void *)outBodyBuf.data() : (void *)&zeroBodyDummy;
                         outBodySz = (ULONG)outBodyBuf.size();
                     }
                 }
@@ -3554,12 +3585,12 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
             if (SUCCEEDED(hr) && recvCb.callback) {
                 hr = recvCb.callback(repMsg, heap ? heap : repMsg->heap, recvCb.state, error);
             }
-            if (SUCCEEDED(hr) && outSd && operation->parameterDescription &&
+            if (SUCCEEDED(hr) && hasOutSd && operation->parameterDescription &&
                 probe_read_t(operation->parameterDescription, operation->parameterCount)) {
                 for (USHORT i = 0; i < operation->parameterCount; ++i) {
                     const auto &pd = operation->parameterDescription[i];
-                    if (pd.outputMessageIndex != 0xFFFF && pd.outputMessageIndex < outSd->fieldCount && arguments[i]) {
-                        const auto *f = outSd->fields[pd.outputMessageIndex];
+                    if (pd.outputMessageIndex != 0xFFFF && pd.outputMessageIndex < outSdSnap.fieldCount && arguments[i]) {
+                        const auto *f = outSdSnap.fields[pd.outputMessageIndex];
                         if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
                         if (!probe_read(arguments[i], sizeof(void *))) { hr = E_INVALIDARG; break; }
                         void *argDst = nullptr;
@@ -3582,7 +3613,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                         }
                     }
                 }
-            } else if (SUCCEEDED(hr) && !outSd && !outBodyBuf.empty() && operation->parameterCount >= 2 &&
+            } else if (SUCCEEDED(hr) && !hasOutSd && !outBodyBuf.empty() && operation->parameterCount >= 2 &&
                        arguments[1] && probe_write((void *)arguments[1], outBodyBuf.size())) {
                 memcpy((void *)arguments[1], outBodyBuf.data(), outBodyBuf.size());
             }

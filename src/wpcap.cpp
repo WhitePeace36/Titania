@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <algorithm>
@@ -901,10 +902,21 @@ static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
     if (!fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) { set_err(errbuf, "invalid filename"); return nullptr; }
     std::string fcopy(fname, flen);
     char *upath = tt_win_to_unix(fcopy.c_str());
-    const char *path = upath ? upath : fcopy.c_str();
-    FILE *fp = fopen(path, "rbe");
+    if (!upath) { set_err(errbuf, "invalid path"); return nullptr; }
+    int fd = ::open(upath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int e = fd < 0 ? errno : 0;
     free(upath);
-    if (!fp) { set_err(errbuf, strerror(errno)); return nullptr; }
+    if (fd < 0) { set_err(errbuf, strerror(e)); return nullptr; }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        set_err(errbuf, "not a regular file");
+        return nullptr;
+    }
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) { e = errno; ::close(fd); set_err(errbuf, strerror(e)); return nullptr; }
     uint32_t hdr[6];
     if (fread(hdr, 4, 6, fp) != 6) {
         fclose(fp);
@@ -1379,16 +1391,21 @@ static CDECL void tt_pcap_freecode(win_bpf_program *fp)
 static CDECL int tt_pcap_setfilter(PcapHandle *p, win_bpf_program *fp)
 {
     if (!p || !fp || !tt_mem_readable(fp, sizeof(win_bpf_program))) return PCAP_ERROR;
-    if (fp->bf_len > MAX_BPF_INSNS) return PCAP_ERROR;
-    if (fp->bf_len) {
-        size_t bytes = (size_t)fp->bf_len * sizeof(win_bpf_insn);
-        if (!fp->bf_insns || !tt_mem_readable(fp->bf_insns, bytes)) return PCAP_ERROR;
-        p->filter.assign(fp->bf_insns, fp->bf_insns + fp->bf_len);
+    win_bpf_program fp_snap{};
+    memcpy(&fp_snap, fp, sizeof(fp_snap));
+    if (fp_snap.bf_len > MAX_BPF_INSNS) return PCAP_ERROR;
+    if (fp_snap.bf_len) {
+        size_t bytes = (size_t)fp_snap.bf_len * sizeof(win_bpf_insn);
+        if (!fp_snap.bf_insns || !tt_mem_readable(fp_snap.bf_insns, bytes)) return PCAP_ERROR;
+        p->filter.assign(fp_snap.bf_insns, fp_snap.bf_insns + fp_snap.bf_len);
     } else {
         p->filter.clear();
     }
     HostPcapApi &h = host_pcap();
-    if (p->host && h.setfilter) return h.setfilter(p->host, fp);
+    if (p->host && h.setfilter) {
+        win_bpf_program host_fp = { (uint32_t)p->filter.size(), p->filter.empty() ? nullptr : p->filter.data() };
+        return h.setfilter(p->host, &host_fp);
+    }
     return 0;
 }
 
@@ -1396,12 +1413,16 @@ static CDECL int tt_pcap_offline_filter(const win_bpf_program *fp, const win_pca
 {
     if (!fp || !h || !tt_mem_readable(fp, sizeof(win_bpf_program)) || !tt_mem_readable(h, sizeof(win_pcap_pkthdr)))
         return 0;
-    if (fp->bf_len > MAX_BPF_INSNS) return 0;
-    if (fp->bf_len && (!fp->bf_insns || !tt_mem_readable(fp->bf_insns, (size_t)fp->bf_len * sizeof(win_bpf_insn))))
+    win_bpf_program fp_snap{};
+    win_pcap_pkthdr h_snap{};
+    memcpy(&fp_snap, fp, sizeof(fp_snap));
+    memcpy(&h_snap, h, sizeof(h_snap));
+    if (fp_snap.bf_len > MAX_BPF_INSNS) return 0;
+    if (fp_snap.bf_len && (!fp_snap.bf_insns || !tt_mem_readable(fp_snap.bf_insns, (size_t)fp_snap.bf_len * sizeof(win_bpf_insn))))
         return 0;
-    if (h->caplen > 0 && (!pkt || !tt_mem_readable(pkt, h->caplen)))
+    if (h_snap.caplen > 0 && (!pkt || !tt_mem_readable(pkt, h_snap.caplen)))
         return 0;
-    return (int)bpf_exec(fp->bf_insns, fp->bf_len, pkt, h->len, h->caplen);
+    return (int)bpf_exec(fp_snap.bf_insns, fp_snap.bf_len, pkt, h_snap.len, h_snap.caplen);
 }
 
 static CDECL int tt_pcap_next_ex(PcapHandle *p, win_pcap_pkthdr **pkt_header, const uint8_t **pkt_data)
@@ -1498,11 +1519,29 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     size_t flen = 0;
     if (!p || !fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) return nullptr;
     std::string fcopy(fname, flen);
-    char *upath = (fcopy != "-") ? tt_win_to_unix(fcopy.c_str()) : nullptr;
-    const char *path = upath ? upath : fcopy.c_str();
-    FILE *fp = (strcmp(path, "-") == 0) ? stdout : fopen(path, "wbe");
-    int e = fp ? 0 : errno;
-    free(upath);
+    FILE *fp = nullptr;
+    int e = 0;
+    if (fcopy == "-") {
+        fp = stdout;
+    } else {
+        char *upath = tt_win_to_unix(fcopy.c_str());
+        if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
+        int fd = ::open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0666);
+        e = fd < 0 ? errno : 0;
+        free(upath);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                ::close(fd);
+                snprintf(p->errbuf, sizeof(p->errbuf), "not a regular file");
+                return nullptr;
+            }
+            int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+            fp = fdopen(fd, "wb");
+            if (!fp) { e = errno; ::close(fd); }
+        }
+    }
     if (!fp) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
     uint32_t hdr[6] = {
         0xA1B2C3D4u,

@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -1059,7 +1060,7 @@ static UINT rename_u8(const char *from, const char *to, const MMIOINFO_ *info, D
     (void)info; (void)flags;
     if (!from || !to) return MMIOERR_FILENOTFOUND;
     char *a = tt_win_to_unix(from), *b = tt_win_to_unix(to);
-    int r = a && b ? rename(a, b) : -1;
+    int r = a && b ? renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_NOREPLACE) : -1;
     free(a); free(b);
     return r ? MMIOERR_FILENOTFOUND : 0;
 }

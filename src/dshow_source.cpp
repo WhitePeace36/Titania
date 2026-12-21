@@ -203,66 +203,83 @@ public:
             if (dup_path) tt_CoTaskMemFree(dup_path);
             return E_OUTOFMEMORY;
         }
+        {
+            tt::ScopedLock l(lock_);
+            if (file_) {
+                if (dup_path) tt_CoTaskMemFree(dup_path);
+                mt_free(&tmp_mt);
+                return E_UNEXPECTED;   /* loaded once */
+            }
+        }
+        std::u16string dec, raw;
+        bool is_file = false;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (tt_file_url_to_win_path(std::u16string(reinterpret_cast<const char16_t *>(file)), &dec, &raw, &is_file)) {
+            const std::u16string &first = is_file ? dec : raw;
+            const std::u16string &second = is_file ? raw : dec;
+            if (!first.empty())
+                h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(first.c_str()), 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
+                                    3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+            if ((h == INVALID_HANDLE_VALUE || !h) && !second.empty() && second != first)
+                h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(second.c_str()), 0x80000000, 1 | 2 | 4, nullptr,
+                                    3, 0x80, nullptr);
+        } else {
+            h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
+                                3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        }
+        if (h == INVALID_HANDLE_VALUE || !h) {
+            DWORD e = w32.GetLastError();
+            if (dup_path) tt_CoTaskMemFree(dup_path);
+            mt_free(&tmp_mt);
+            return (HRESULT)(0x80070000 | (e ? e : 2));
+        }
+        AM_MEDIA_TYPE detected{};
+        if (!mt) {
+            detected.majortype = MEDIATYPE_Stream;
+            BYTE head[16] = {};
+            DWORD nread = 0;
+            w32.ReadFile(h, head, 16, &nread, nullptr);
+            LONG got = (LONG)nread;
+            static const BYTE asf[16] = { 0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c };
+            static const GUID MEDIASUBTYPE_MPEG1Video_   = { 0xe436eb86, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID MEDIASUBTYPE_MPEG1Audio_   = { 0xe436eb87, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID MEDIASUBTYPE_MPEG2_PROGRAM_ = { 0xe06d8022, 0xdb46, 0x11cf, { 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea } };
+            if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "AVI ", 4)) detected.subtype = MEDIASUBTYPE_Avi;
+            else if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4)) detected.subtype = MEDIASUBTYPE_WAVE;
+            else if (got >= 16 && !memcmp(head, asf, 16)) detected.subtype = MEDIASUBTYPE_Asf;
+            else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xba)
+                detected.subtype = (got >= 5 && (head[4] & 0xc0) == 0x40) ? MEDIASUBTYPE_MPEG2_PROGRAM_ : MEDIASUBTYPE_MPEG1System;
+            else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xb3)
+                detected.subtype = MEDIASUBTYPE_MPEG1Video_;
+            else if (got >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0)
+                detected.subtype = MEDIASUBTYPE_MPEG1Audio_;
+            detected.bFixedSizeSamples = TRUE;
+            detected.lSampleSize = 1;
+        }
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
-            if (file_) { hr = E_UNEXPECTED; }   /* loaded once */
-            else {
-                std::u16string dec, raw;
-                bool is_file = false;
-                HANDLE h = INVALID_HANDLE_VALUE;
-                if (tt_file_url_to_win_path(std::u16string(reinterpret_cast<const char16_t *>(file)), &dec, &raw, &is_file)) {
-                    const std::u16string &first = is_file ? dec : raw;
-                    const std::u16string &second = is_file ? raw : dec;
-                    if (!first.empty())
-                        h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(first.c_str()), 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
-                                            3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-                    if ((h == INVALID_HANDLE_VALUE || !h) && !second.empty() && second != first)
-                        h = w32.CreateFileW(reinterpret_cast<const WCHAR *>(second.c_str()), 0x80000000, 1 | 2 | 4, nullptr,
-                                            3, 0x80, nullptr);
-                } else {
-                    h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
-                                        3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+            if (file_) {
+                hr = E_UNEXPECTED;
+            } else {
+                file_ = h;
+                h = INVALID_HANDLE_VALUE;
+                path_ = dup_path;
+                dup_path = nullptr;
+                if (!out_) {
+                    out_ = new (std::nothrow) AsyncPin(this);
+                    if (out_) pins_.push_back(out_);
                 }
-                if (h == INVALID_HANDLE_VALUE || !h) {
-                    DWORD e = w32.GetLastError();
-                    hr = (HRESULT)(0x80070000 | (e ? e : 2));
+                memset(&type_, 0, sizeof type_);
+                if (mt) {
+                    type_ = tmp_mt;
+                    memset(&tmp_mt, 0, sizeof tmp_mt);
                 } else {
-                    file_ = h;
-                    path_ = dup_path;
-                    dup_path = nullptr;
-                    if (!out_) {
-                        out_ = new (std::nothrow) AsyncPin(this);
-                        if (out_) pins_.push_back(out_);
-                    }
-                    memset(&type_, 0, sizeof type_);
-                    if (mt) {
-                        type_ = tmp_mt;
-                        memset(&tmp_mt, 0, sizeof tmp_mt);
-                    } else {
-                        type_.majortype = MEDIATYPE_Stream;
-                        BYTE head[16] = {};
-                        LONG got = 0;
-                        read(0, 16, head, &got);
-                        static const BYTE asf[16] = { 0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c };
-                        static const GUID MEDIASUBTYPE_MPEG1Video_   = { 0xe436eb86, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
-                        static const GUID MEDIASUBTYPE_MPEG1Audio_   = { 0xe436eb87, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
-                        static const GUID MEDIASUBTYPE_MPEG2_PROGRAM_ = { 0xe06d8022, 0xdb46, 0x11cf, { 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea } };
-                        if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "AVI ", 4)) type_.subtype = MEDIASUBTYPE_Avi;
-                        else if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4)) type_.subtype = MEDIASUBTYPE_WAVE;
-                        else if (got >= 16 && !memcmp(head, asf, 16)) type_.subtype = MEDIASUBTYPE_Asf;
-                        else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xba)
-                            type_.subtype = (got >= 5 && (head[4] & 0xc0) == 0x40) ? MEDIASUBTYPE_MPEG2_PROGRAM_ : MEDIASUBTYPE_MPEG1System;
-                        else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xb3)
-                            type_.subtype = MEDIASUBTYPE_MPEG1Video_;
-                        else if (got >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0)
-                            type_.subtype = MEDIASUBTYPE_MPEG1Audio_;
-                        type_.bFixedSizeSamples = TRUE;
-                        type_.lSampleSize = 1;
-                    }
+                    type_ = detected;
                 }
             }
         }
+        if (h != INVALID_HANDLE_VALUE) w32.CloseHandle(h);
         if (dup_path) tt_CoTaskMemFree(dup_path);
         mt_free(&tmp_mt);
         return hr;

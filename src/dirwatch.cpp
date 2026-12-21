@@ -222,7 +222,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         dw_req &r = w->reqs.front();
         /* If completing an overlapped or event-less NT request on the watcher thread, pin owner before
          * dropping dw_lock. If owner's refcount already reached 0, tt_dirwatch_destroy is about to cancel. */
-        bool want_sig = (r.nt_iosb && !r.nt_event && w->owner != nullptr);
+        bool want_sig = (((r.nt_iosb && !r.nt_event) || (r.nt_gen && !r.nt_iosb)) && w->owner != nullptr);
         bool want_port = (r.nt_iosb && !r.nt_apc && r.nt_apc_ctx && w->owner != nullptr);
         bool pinned = false;
         if (take_owner_ref && !r.sync_done && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig || want_port)) {
@@ -343,6 +343,8 @@ static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS sta
         comp.has = true;
         comp.owner = owner;
         comp.owner_ref = owner_pinned;
+        comp.signal_owner = signal_owner;
+        comp.nt_gen = r.nt_gen;
         comp.ov = r.ov;
         comp.cb = r.cb;
         comp.thread = r.thread;
@@ -416,6 +418,14 @@ static void complete_unlocked(dw_completion &c)
     } else if (c.ov) {
         if (tt_mem_writable(c.ov, sizeof(OVERLAPPED_)))
             tt_overlapped_complete(c.owner, c.ov, (DWORD)c.status, c.bytes, false);
+        if (c.nt_gen && c.signal_owner && c.owner) {
+            tt_obj_lock(c.owner);
+            if (__atomic_load_n(&c.owner->nt_busy, __ATOMIC_RELAXED) == c.nt_gen) {
+                __atomic_store_n(&c.owner->nt_busy, 0u, __ATOMIC_RELEASE);
+                tt_obj_wake_locked(c.owner);
+            }
+            tt_obj_unlock(c.owner);
+        }
     }
 }
 static void complete_all_unlocked(std::vector<dw_completion> &comps)
@@ -663,7 +673,7 @@ template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw
             pinned = true;
         }
         hit = true;
-        bool sig = (it->nt_iosb && !it->nt_event && w->owner != nullptr);
+        bool sig = (((it->nt_iosb && !it->nt_event) || (it->nt_gen && !it->nt_iosb)) && w->owner != nullptr);
         dw_completion c = finish_req_locked(w->owner, *it, ST_CANCELLED, 0, pinned, sig);
         if (c.has) comps->push_back(c);
         it = w->reqs.erase(it);
@@ -771,7 +781,16 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.ov = ov; r.issuer = tt_issuer();
     if (!ov) { r.sync_done = &done; r.sync_bytes = &sbytes; r.sync_status = &sstatus; }
     else {
-        if (!cb) tt_overlapped_start(ov);
+        if (!cb) {
+            tt_overlapped_start(ov);
+            if (!ov->hEvent) {
+                if (++w->nt_gen == 0) w->nt_gen = 1;
+                r.nt_gen = w->nt_gen;
+                tt_obj_lock(o.get());
+                __atomic_store_n(&o->nt_busy, r.nt_gen, __ATOMIC_RELEASE);
+                tt_obj_unlock(o.get());
+            }
+        }
         __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING_, __ATOMIC_RELEASE);
         tt_object *th = tt_current()->handle_obj;
         if (cb && th) { r.cb = cb; r.thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }

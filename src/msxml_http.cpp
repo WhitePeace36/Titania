@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <limits>
 #include <new>
 #include <iconv.h>
 #include <errno.h>
@@ -210,7 +211,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         LONG refs;
         IUnknown *p;
         void add() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        void drop() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { if (p) p->Release(); delete this; } }
+        void drop()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                IUnknown *u = p;
+                delete this;
+                if (u) { tt::AppCall app; u->Release(); }
+            }
+        }
     };
     SiteBox *site = NULL;
 
@@ -434,7 +442,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { if (sink) sink->Release(); delete this; }
+        if (!r) {
+            IDispatch *s = sink;
+            sink = NULL;
+            delete this;
+            if (s) { tt::AppCall app; s->Release(); }
+        }
         return (ULONG)r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; }
@@ -1045,9 +1058,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (state == LOADING && xfer_done && !completed) { pthread_mutex_unlock(&mu); return S_OK; }   /* not sent */
         struct timespec until;
         clock_gettime(CLOCK_MONOTONIC, &until);
-        if (secs >= 0) until.tv_sec += secs;
+        bool unbounded = (secs < 0) ||
+            ((int64_t)secs > (int64_t)std::numeric_limits<time_t>::max() - (int64_t)until.tv_sec);
+        if (!unbounded) until.tv_sec += (time_t)secs;
         while (!xfer_done) {
-            if (secs < 0) pthread_cond_wait(&done_cv, &mu);
+            if (unbounded) pthread_cond_wait(&done_cv, &mu);
             else if (pthread_cond_clockwait(&done_cv, &mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) break;
         }
         bool done = xfer_done;

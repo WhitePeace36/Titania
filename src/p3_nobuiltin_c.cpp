@@ -652,9 +652,10 @@ static double js_to_number_internal(JsValueObj *v)
     }
 }
 
-static std::u16string js_to_string_internal(JsValueObj *v)
+static std::u16string js_to_string_rec(JsValueObj *v, std::vector<JsValueObj *> &visiting, int depth)
 {
     if (!v) return u"undefined";
+    if (depth > 64) return u"";
     switch (v->type) {
     case JsUndefined: return u"undefined";
     case JsNull:      return u"null";
@@ -676,26 +677,40 @@ static std::u16string js_to_string_internal(JsValueObj *v)
     case JsSymbol: return u"Symbol()";
     case JsFunction: return u"function () { [native code] }";
     case JsArray: {
+        for (JsValueObj *p : visiting)
+            if (p == v) return u"";
+        visiting.push_back(v);
         std::u16string r;
         for (size_t i = 0; i < v->array_elems.size(); i++) {
             if (i) r.push_back(u',');
             if (v->array_elems[i] && v->array_elems[i]->type != JsUndefined && v->array_elems[i]->type != JsNull)
-                r += js_to_string_internal(v->array_elems[i]);
+                r += js_to_string_rec(v->array_elems[i], visiting, depth + 1);
         }
+        visiting.pop_back();
         return r;
     }
     case JsError: {
+        for (JsValueObj *p : visiting)
+            if (p == v) return u"";
+        visiting.push_back(v);
         JsPropIdObj *nm_id = js_intern_prop_name(v->rt, u"name");
         JsPropIdObj *msg_id = js_intern_prop_name(v->rt, u"message");
         std::u16string nm = u"Error", msg;
         auto it1 = v->props.find(nm_id);
-        if (it1 != v->props.end() && it1->second.value) nm = js_to_string_internal(it1->second.value);
+        if (it1 != v->props.end() && it1->second.value) nm = js_to_string_rec(it1->second.value, visiting, depth + 1);
         auto it2 = v->props.find(msg_id);
-        if (it2 != v->props.end() && it2->second.value) msg = js_to_string_internal(it2->second.value);
+        if (it2 != v->props.end() && it2->second.value) msg = js_to_string_rec(it2->second.value, visiting, depth + 1);
+        visiting.pop_back();
         return msg.empty() ? nm : (nm + u": " + msg);
     }
     default: return u"[object Object]";
     }
+}
+
+static std::u16string js_to_string_internal(JsValueObj *v)
+{
+    std::vector<JsValueObj *> visiting;
+    return js_to_string_rec(v, visiting, 0);
 }
 
 static bool js_parse_array_index(const std::u16string &s, uint32_t *out)

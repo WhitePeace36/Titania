@@ -7,8 +7,9 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/guest_probe.h"
 #include <new>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace {
 constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOINTER_ = (HRESULT)0x80030009,
@@ -26,8 +27,10 @@ struct ILockBytes_ : tt::IUnknown {
     virtual HRESULT WINAPI Stat(STATSTG_LB *st, DWORD flags) = 0;
 };
 namespace {
-pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<const void *> live_set;
+struct HGlobalLockBytes;
+pthread_mutex_t live_lb_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, HGlobalLockBytes *> live_lb_map;
+void *own_vtable;   /* negative guard: never invoke virtual methods on a non-live forged vtable */
 
 struct HGlobalLockBytes final : ILockBytes_ {
     LONG refs = 1;
@@ -37,18 +40,21 @@ struct HGlobalLockBytes final : ILockBytes_ {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d), size(n)
     {
-        tt::ScopedLock l(live_lock);
-        live_set.insert(static_cast<ILockBytes_ *>(this));
+        __atomic_store_n(&own_vtable, *(void **)static_cast<ILockBytes_ *>(this), __ATOMIC_RELEASE);
     }
-    void unreg()
+    void publish()
     {
-        tt::ScopedLock l(live_lock);
-        live_set.erase(static_cast<ILockBytes_ *>(this));
+        tt::ScopedLock l(live_lb_lock);
+        live_lb_map[static_cast<const void *>(static_cast<ILockBytes_ *>(this))] = this;
+    }
+    void unpublish()
+    {
+        tt::ScopedLock l(live_lb_lock);
+        live_lb_map.erase(static_cast<const void *>(static_cast<ILockBytes_ *>(this)));
     }
     ~HGlobalLockBytes()
     {
-        unreg();
-        if (del) tt_global_free(hg);
+        unpublish();
         pthread_mutex_destroy(&lock);
     }
     bool try_addref()
@@ -73,7 +79,11 @@ struct HGlobalLockBytes final : ILockBytes_ {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; }
+        if (!r) {
+            unpublish();
+            if (del) tt_global_free(hg);
+            delete this;
+        }
         return (ULONG)r;
     }
     /* the size change; the caller holds lock */
@@ -183,14 +193,13 @@ struct HGlobalLockBytes final : ILockBytes_ {
         return S_OK;
     }
 };
-
-HGlobalLockBytes *acquire_own_lockbytes(ILockBytes_ *lb)
+tt::ComPtr<HGlobalLockBytes> acquire_live_lb(const void *p)
 {
-    if (!lb) return nullptr;
-    tt::ScopedLock l(live_lock);
-    if (!live_set.count(lb)) return nullptr;
-    HGlobalLockBytes *h = static_cast<HGlobalLockBytes *>(lb);
-    return h->try_addref() ? h : nullptr;
+    if (!p) return {};
+    tt::ScopedLock l(live_lb_lock);
+    auto it = live_lb_map.find(p);
+    if (it == live_lb_map.end()) return {};
+    return it->second->try_addref() ? tt::ComPtr<HGlobalLockBytes>(it->second) : tt::ComPtr<HGlobalLockBytes>();
 }
 }
 
@@ -206,25 +215,54 @@ static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockByte
         if (!hg) return E_OUTOFMEMORY;
     }
     else if (!tt_global_size(hg, &n)) return E_INVALIDARG;
-    *out = new (std::nothrow) HGlobalLockBytes(hg, del != FALSE, n);
-    if (!*out) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
+    HGlobalLockBytes *obj = new (std::nothrow) HGlobalLockBytes(hg, del != FALSE, n);
+    if (!obj) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
+    obj->publish();
+    *out = obj;
     return S_OK;
 }
 /* only Titania's own HGLOBAL ILockBytes have a handle (another implementation: E_INVALIDARG) */
 static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
-    HGlobalLockBytes *h = acquire_own_lockbytes(lb);
-    if (!h) return E_INVALIDARG;
-    void *hg = NULL;
-    {
-        tt::ScopedLock l(h->lock);
-        hg = h->hg;
+    if (!lb) return E_INVALIDARG;
+    if (auto h = acquire_live_lb(lb)) {
+        void *hg = NULL;
+        {
+            tt::ScopedLock l(h->lock);
+            hg = h->hg;
+        }
+        *out = hg;
+        return S_OK;
     }
-    h->Release();
-    *out = hg;
-    return S_OK;
+    if (!tt_probe_com_iface(lb, 3, true)) return E_INVALIDARG;
+    void *vt = NULL;
+    void *own = __atomic_load_n(&own_vtable, __ATOMIC_ACQUIRE);
+    if (!tt_peek_ptr(lb, &vt) || (own && vt == own)) return E_INVALIDARG;
+    ILockBytes_ *q = NULL;
+    HRESULT qhr = E_FAIL;
+    { tt::AppCall app; qhr = lb->QueryInterface(IID_ILockBytes_, (void **)&q); }
+    if (qhr < 0 || !q) return E_INVALIDARG;
+    HRESULT hr = E_INVALIDARG;
+    if (auto h = acquire_live_lb(q)) {
+        void *hg = NULL;
+        {
+            tt::ScopedLock l(h->lock);
+            hg = h->hg;
+        }
+        *out = hg;
+        hr = S_OK;
+        h = tt::ComPtr<HGlobalLockBytes>();
+        q->Release();
+        return hr;
+    }
+    void *qvt = NULL;
+    if (tt_probe_com_iface(q, 3, true) && tt_peek_ptr(q, &qvt) && (!own || qvt != own)) {
+        tt::AppCall app;
+        q->Release();
+    }
+    return hr;
 }
 
 TT_EXPORTS("ole32", ole32_lockbytes, TT_X(CreateILockBytesOnHGlobal), TT_X(GetHGlobalFromILockBytes))

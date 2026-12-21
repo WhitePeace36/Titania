@@ -109,15 +109,17 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     std::shared_ptr<AclRef> dacl_;
     std::shared_ptr<AclRef> sacl_;
 
-    ADsSecurityDescriptorObj() {
+    ADsSecurityDescriptorObj() = default;
+    void publish() {
         tt::ScopedLock lk(g_ads_sd_mu);
         g_ads_sd_live.insert(static_cast<IADsSecurityDescriptor_ *>(this));
     }
+    void unpublish() {
+        tt::ScopedLock lk(g_ads_sd_mu);
+        g_ads_sd_live.erase(static_cast<IADsSecurityDescriptor_ *>(this));
+    }
     ~ADsSecurityDescriptorObj() {
-        {
-            tt::ScopedLock lk(g_ads_sd_mu);
-            g_ads_sd_live.erase(static_cast<IADsSecurityDescriptor_ *>(this));
-        }
+        unpublish();
         std::shared_ptr<AclRef> d, s;
         {
             tt::ScopedLock lk(mu_);
@@ -189,7 +191,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) { unpublish(); delete this; } return r; }
 
     HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override {
         if (!pctinfo || !tt_mem_writable(pctinfo, sizeof(UINT))) return E_POINTER;
@@ -391,6 +393,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         }
         c->dacl_ = std::move(d);
         c->sacl_ = std::move(s);
+        c->publish();
         *pp = static_cast<IDispatch_ads *>(c);
         return S_OK;
     }
@@ -854,6 +857,7 @@ static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void
         obj->Release();
         return E_ADS_BAD_PARAMETER;
     }
+    obj->publish();
     out_var->vt = 9 /* VT_DISPATCH */;
     out_var->byref = static_cast<tt_activeds::IDispatch_ads *>(obj);
     return S_OK;

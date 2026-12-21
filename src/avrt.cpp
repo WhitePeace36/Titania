@@ -18,6 +18,7 @@
 #include "com.h"
 #include "mmcss.h"
 #include <errno.h>
+#include <limits>
 #include <map>
 #include <pthread.h>
 #include <string>
@@ -555,7 +556,12 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
         if (g->k == next && g->phase >= c->role) { c->in_turn = true; c->turn = next; ok = TRUE; break; }
         if (when == INT64_MAX) pthread_cond_wait(&to_cond, &to_lock);
         else {
-            timespec ts = { (time_t)(when / 1000000000), (long)(when % 1000000000) };
+            int64_t sec = when / 1000000000;
+            long nsec = (long)(when % 1000000000);
+            constexpr int64_t kMaxSec = (int64_t)std::numeric_limits<time_t>::max();
+            if (sec > kMaxSec) { sec = kMaxSec; nsec = 999999999L; }
+            else if (sec < 0) { sec = 0; nsec = 0; }
+            timespec ts = { (time_t)sec, nsec };
             pthread_cond_clockwait(&to_cond, &to_lock, CLOCK_MONOTONIC, &ts);   /* (bug: a timedwait, on CLOCK_REALTIME: spun) */
         }
     }

@@ -29,8 +29,9 @@ struct DShowBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            tt::IUnknown *u = p;
             delete this;
+            if (u) { tt::AppCall app; u->Release(); }
         }
     }
 };
@@ -1298,14 +1299,26 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
         pthread_mutex_unlock(&sink_lock_);
         wcopy(name_, 128, name);
     }
+    auto wait_inflight = [](auto *counter) {
+        unsigned spins = 0;
+        while (__atomic_load_n(counter, __ATOMIC_ACQUIRE) > 0) {
+            if (spins < 64) {
+                __builtin_ia32_pause();
+            } else if (spins < 128) {
+                sched_yield();
+            } else {
+                struct timespec ts = { 0, 50000 }; /* 50 us */
+                nanosleep(&ts, nullptr);
+            }
+            ++spins;
+        }
+    };
     if (had_prev) {
         size_t stripe = ((uintptr_t)this >> 6) & 63u;
-        while (__atomic_load_n(&g_graph_qfi_inflight[stripe].count, __ATOMIC_ACQUIRE) > 0)
-            sched_yield();
+        wait_inflight(&g_graph_qfi_inflight[stripe].count);
     }
     if (had_prev_sink) {
-        while (__atomic_load_n(&sink_inflight_, __ATOMIC_ACQUIRE) > 0)
-            sched_yield();
+        wait_inflight(&sink_inflight_);
     }
     if (sink) sink->Release();   /* weak, like graph_ */
     return S_OK;
@@ -1727,16 +1740,26 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
         }
         return (now_100ns() / 10000) * 10000;
     }
+    static inline REFERENCE_TIME sat_add_rt(REFERENCE_TIME a, REFERENCE_TIME b)
+    {
+        if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+        if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+        return a + b;
+    }
     static void timer(void *p)
     {
         SystemClock *c = (SystemClock *)p;
         pthread_mutex_lock(&c->lock_);
         while (!c->quit_) {
-            REFERENCE_TIME now = c->clock_now_locked(), next = now + 10000000;
+            REFERENCE_TIME now = c->clock_now_locked(), next = sat_add_rt(now, 10000000);
             for (size_t i = 0; i < c->advises_.size();) {
                 Advise &a = c->advises_[i];
                 if (a.due <= now) {
-                    if (a.period) { w32.ReleaseSemaphore(a.h, 1, nullptr); a.due += a.period; if (a.due <= now) a.due = now + a.period; }
+                    if (a.period) {
+                        w32.ReleaseSemaphore(a.h, 1, nullptr);
+                        a.due = sat_add_rt(a.due, a.period);
+                        if (a.due <= now) a.due = sat_add_rt(now, a.period);
+                    }
                     else { w32.SetEvent(a.h); c->advises_.erase(c->advises_.begin() + (long)i); continue; }
                 }
                 if (a.due < next) next = a.due;
@@ -1804,8 +1827,10 @@ public:
     {
         if (!cookie) return E_POINTER;
         if (!ev) return E_OUTOFMEMORY;   /* Win11 26100 quartz's answer to a NULL event */
-        if (base + offset <= 0 || offset < 0) return E_INVALIDARG;
-        return add(base + offset, 0, ev, cookie);
+        if (offset < 0) return E_INVALIDARG;
+        REFERENCE_TIME due = sat_add_rt(base, offset);
+        if (due <= 0) return E_INVALIDARG;
+        return add(due, 0, ev, cookie);
     }
     HRESULT WINAPI AdvisePeriodic(REFERENCE_TIME start, REFERENCE_TIME period, HANDLE sem, DWORD_PTR *cookie) override
     {

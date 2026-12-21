@@ -1,4 +1,5 @@
 /* HarfBuzz, loaded once for DirectWrite and Uniscribe (src/harfbuzz.h) */
+#include "titania.h"
 #include "harfbuzz.h"
 #ifdef TT_HAVE_HARFBUZZ
 #include <dlfcn.h>

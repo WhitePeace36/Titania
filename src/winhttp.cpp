@@ -747,33 +747,37 @@ static WINAPI DWORD tt_WinHttpGetProxyResultEx(void *resolver, PROXY_RESULT_EX *
 static WINAPI void tt_WinHttpFreeProxyResult(PROXY_RESULT *result)
 {
     if (!result || !tt_mem_writable(result, sizeof *result)) return;
-    if (result->pEntries) {
-        size_t bytes = 0;
-        if (result->cEntries &&
-            !__builtin_mul_overflow((size_t)result->cEntries, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
-            tt_mem_readable(result->pEntries, bytes)) {
-            for (DWORD i = 0; i < result->cEntries; i++) tt_LocalFree(result->pEntries[i].pwszProxy);
-        }
-        tt_LocalFree(result->pEntries);
-    }
+    DWORD count = result->cEntries;
+    PROXY_RESULT_ENTRY *entries = result->pEntries;
     result->cEntries = 0; result->pEntries = nullptr;
+    if (entries) {
+        size_t bytes = 0;
+        if (count &&
+            !__builtin_mul_overflow((size_t)count, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
+            tt_mem_readable(entries, bytes)) {
+            for (DWORD i = 0; i < count; i++) tt_LocalFree(entries[i].pwszProxy);
+        }
+        tt_LocalFree(entries);
+    }
 }
 static WINAPI void tt_WinHttpFreeProxyResultEx(PROXY_RESULT_EX *result)
 {
     if (!result || !tt_mem_writable(result, sizeof *result)) return;
-    if (result->pEntries) {
-        size_t bytes = 0;
-        if (result->cEntries &&
-            !__builtin_mul_overflow((size_t)result->cEntries, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
-            tt_mem_readable(result->pEntries, bytes)) {
-            for (DWORD i = 0; i < result->cEntries; i++) tt_LocalFree(result->pEntries[i].pwszProxy);
-        }
-        tt_LocalFree(result->pEntries);
-    }
+    DWORD count = result->cEntries;
+    PROXY_RESULT_ENTRY *entries = result->pEntries;
     result->cEntries = 0;
     result->pEntries = nullptr;
     result->hProxyDetectionHandle = nullptr;
     result->dwProxyInterfaceAffinity = 0;
+    if (entries) {
+        size_t bytes = 0;
+        if (count &&
+            !__builtin_mul_overflow((size_t)count, sizeof(PROXY_RESULT_ENTRY), &bytes) &&
+            tt_mem_readable(entries, bytes)) {
+            for (DWORD i = 0; i < count; i++) tt_LocalFree(entries[i].pwszProxy);
+        }
+        tt_LocalFree(entries);
+    }
 }
 static WINAPI DWORD tt_WinHttpGetProxySettingsVersion(void *session, DWORD *version)
 {

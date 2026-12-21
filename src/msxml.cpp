@@ -21,7 +21,10 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/rwlock.h"
+#include <algorithm>
 #include <cmath>
+#include <fcntl.h>
+#include <unistd.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/hash.h>
@@ -581,9 +584,18 @@ void link_after(xmlNodePtr ref, xmlNodePtr child)
  * files: a FIFO or a device behind a mapped drive would block or never end. */
 static FILE *open_regular(const char *path)
 {
-    FILE *f = path ? fopen(path, "rbe") : NULL;
+    if (!path) return NULL;
+    int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
     struct stat st;
-    if (f && (fstat(fileno(f), &st) || !S_ISREG(st.st_mode))) { fclose(f); f = NULL; }
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return NULL;
+    }
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *f = fdopen(fd, "rb");
+    if (!f) ::close(fd);
     return f;
 }
 FILE *open_url(std::string u)
@@ -608,8 +620,15 @@ FILE *open_url(std::string u)
 }
 static std::string read_all(FILE *f)
 {
+    constexpr size_t kMaxXmlFileBytes = 128u * 1024u * 1024u;
     std::string bytes; std::vector<char> buf(65536); size_t n;
-    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) bytes.append(buf.data(), n);
+    while ((n = fread(buf.data(), 1, buf.size(), f)) > 0) {
+        if (n > kMaxXmlFileBytes - bytes.size()) {
+            bytes.clear();
+            break;
+        }
+        bytes.append(buf.data(), n);
+    }
     fclose(f);
     return bytes;
 }
@@ -865,8 +884,9 @@ struct SiteBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) { tt::AppCall app; p->Release(); }
+            IUnknown *u = p;
             delete this;
+            if (u) { tt::AppCall app; u->Release(); }
         }
     }
 };
@@ -2511,32 +2531,41 @@ template <class I> void NodeImpl<I>::set_content_locked(xmlNodePtr n, const xmlC
     }
 }
 
-static void rebind_subtree(xmlNodePtr n, Document *new_doc, std::vector<Document *> &old_docs)
+static void rebind_subtree(xmlNodePtr root, Document *new_doc, std::vector<Document *> &old_docs)
 {
-    if (!n) return;
-    if (n->_private && n->type != XML_DOCUMENT_NODE) {
-        NodeUnk *u = (NodeUnk *)n->_private;
-        if (u->doc != new_doc) {
-            if (__atomic_load_n(&u->ext_refs, __ATOMIC_ACQUIRE) == 0) {
-                /* NodeUnk::Release already hit 0 and is waiting for msx_lock to drop u->doc:
-                 * unlink n->_private without mutating u->doc so Release drops the original doc. */
-                n->_private = NULL;
-            } else {
-                Document *old = u->doc;
-                new_doc->AddRef();
-                if (old) old_docs.push_back(old);
-                {
-                    tt::ScopedWrLock wl(wrappers_lock);
-                    __atomic_store_n(&u->doc, new_doc, __ATOMIC_RELEASE);
+    if (!root) return;
+    std::vector<xmlNodePtr> stk;
+    stk.push_back(root);
+    while (!stk.empty()) {
+        xmlNodePtr n = stk.back();
+        stk.pop_back();
+        if (!n) continue;
+        if (n->_private && n->type != XML_DOCUMENT_NODE) {
+            NodeUnk *u = (NodeUnk *)n->_private;
+            if (u->doc != new_doc) {
+                if (__atomic_load_n(&u->ext_refs, __ATOMIC_ACQUIRE) == 0) {
+                    /* NodeUnk::Release already hit 0 and is waiting for msx_lock to drop u->doc:
+                     * unlink n->_private without mutating u->doc so Release drops the original doc. */
+                    n->_private = NULL;
+                } else {
+                    Document *old = u->doc;
+                    new_doc->AddRef();
+                    if (old) old_docs.push_back(old);
+                    {
+                        tt::ScopedWrLock wl(wrappers_lock);
+                        __atomic_store_n(&u->doc, new_doc, __ATOMIC_RELEASE);
+                    }
                 }
             }
         }
+        size_t start = stk.size();
+        for (xmlNodePtr ch = n->children; ch; ch = ch->next)
+            stk.push_back(ch);
+        if (n->type == XML_ELEMENT_NODE)
+            for (xmlAttrPtr a = n->properties; a; a = a->next)
+                stk.push_back((xmlNodePtr)a);
+        std::reverse(stk.begin() + (ptrdiff_t)start, stk.end());
     }
-    if (n->type == XML_ELEMENT_NODE)
-        for (xmlAttrPtr a = n->properties; a; a = a->next)
-            rebind_subtree((xmlNodePtr)a, new_doc, old_docs);
-    for (xmlNodePtr ch = n->children; ch; ch = ch->next)
-        rebind_subtree(ch, new_doc, old_docs);
 }
 
 /* ---- concrete node classes ---- */
@@ -2664,17 +2693,31 @@ xmlAttrPtr find_attr(xmlNodePtr e, const std::string &qn)
 }
 void elements_by_tag(xmlNodePtr root, const std::string &name, std::vector<xmlNodePtr> &out)
 {
+    if (!root) return;
+    std::vector<xmlNodePtr> stk;
+    auto push_children = [&](xmlNodePtr parent) {
+        size_t start = stk.size();
+        for (xmlNodePtr c = parent->children; c; c = c->next)
+            stk.push_back(c);
+        std::reverse(stk.begin() + (ptrdiff_t)start, stk.end());
+    };
+    push_children(root);
     if (name.empty()) {
-        for (xmlNodePtr c = root->children; c; c = c->next) {
+        while (!stk.empty()) {
+            xmlNodePtr c = stk.back();
+            stk.pop_back();
             out.push_back(c);
-            if (c->type == XML_ELEMENT_NODE) elements_by_tag(c, name, out);
+            if (c->type == XML_ELEMENT_NODE && c->children) push_children(c);
         }
         return;
     }
-    for (xmlNodePtr c = root->children; c; c = c->next) {
+    const bool wild = (name == "*");
+    while (!stk.empty()) {
+        xmlNodePtr c = stk.back();
+        stk.pop_back();
         if (c->type != XML_ELEMENT_NODE) continue;
-        if (name == "*" || qname(c) == name) out.push_back(c);
-        elements_by_tag(c, name, out);
+        if (wild || qname(c) == name) out.push_back(c);
+        if (c->children) push_children(c);
     }
 }
 IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc, bool is_selection = false);
@@ -7508,9 +7551,18 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
             if (!save_bytes(&crlf)) return E_OUTOFMEMORY;
         }
         char *u = tt_win_to_unix(utf8(dst.bstrVal).c_str());
-        FILE *f = u ? fopen(u, "wbe") : NULL;
+        int fd = u ? ::open(u, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_CLOEXEC, 0666) : -1;
         free(u);
-        if (!f) return E_ACCESSDENIED_;
+        if (fd < 0) return E_ACCESSDENIED_;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return E_ACCESSDENIED_;
+        }
+        int fl = ::fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        FILE *f = fdopen(fd, "wb");
+        if (!f) { ::close(fd); return E_ACCESSDENIED_; }
         bool ok = fwrite(crlf.data(), 1, crlf.size(), f) == crlf.size();
         fclose(f);
         return ok ? S_OK : E_FAIL;
@@ -7789,12 +7841,18 @@ struct XslProcessor final : IXSLProcessor {
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
-            if (input) { tt::AppCall app; input->Release(); }
-            if (output_extra) { tt::AppCall app; output_extra->Release(); }
-            if (output) { tt::AppCall app; output->Release(); }
-            tt_SysFreeString(outstr);
-            tpl->Release();
+            IXMLDOMNode *in = input;
+            IUnknown *oe = output_extra;
+            IUnknown *o = output;
+            BSTR os = outstr;
+            XslTemplate *t = tpl;
+            input = NULL; output_extra = NULL; output = NULL; outstr = NULL; tpl = NULL;
             delete this;
+            if (in) { tt::AppCall app; in->Release(); }
+            if (oe) { tt::AppCall app; oe->Release(); }
+            if (o) { tt::AppCall app; o->Release(); }
+            tt_SysFreeString(os);
+            if (t) t->Release();
         }
         return (ULONG)r;
     }

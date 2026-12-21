@@ -253,7 +253,8 @@ template <class D> class MonikerBase : public IMoniker {
     ROTData rot_{ this };
     Marshal marshal_{ this };
 public:
-    MonikerBase()
+    MonikerBase() = default;
+    void publish()
     {
         auto &lm = MonikerLiveMap<D>::instance();
         D *self = static_cast<D *>(this);
@@ -261,12 +262,16 @@ public:
         lm.add(static_cast<IROTData_m *>(&rot_), self);
         lm.add(static_cast<IMarshal_m *>(&marshal_), self);
     }
-    ~MonikerBase()
+    void unpublish()
     {
         auto &lm = MonikerLiveMap<D>::instance();
         lm.remove(static_cast<IMoniker *>(this));
         lm.remove(static_cast<IROTData_m *>(&rot_));
         lm.remove(static_cast<IMarshal_m *>(&marshal_));
+    }
+    ~MonikerBase()
+    {
+        unpublish();
     }
     bool try_addref()
     {
@@ -281,7 +286,10 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<D *>(this);
+        if (!r) {
+            unpublish();
+            delete static_cast<D *>(this);
+        }
         return (ULONG)r;
     }
     HRESULT marshal_size_max(DWORD, void *, DWORD, DWORD *sz)
@@ -370,7 +378,11 @@ public:
         (void)left;
         if (!bc || !t) return E_INVALIDARG;
         IRunningObjectTable *r = rot();
-        HRESULT hr = r ? r->GetTimeOfLastChange(static_cast<IMoniker *>(this), (FILETIME *)t) : MK_E_UNAVAILABLE;
+        HRESULT hr = MK_E_UNAVAILABLE;
+        if (r && tt_probe_com_iface(r, 9, true)) {
+            tt::AppCall app;
+            hr = r->GetTimeOfLastChange(static_cast<IMoniker *>(this), (FILETIME *)t);
+        }
         return hr < 0 ? MK_E_UNAVAILABLE : hr;
     }
     HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
@@ -379,7 +391,10 @@ public:
         if (!bc) return E_INVALIDARG;
         if (newly && this->IsEqual(newly) == S_OK) return S_OK;
         IRunningObjectTable *r = rot();
-        return r ? r->IsRunning(static_cast<IMoniker *>(this)) : S_FALSE;
+        if (!r || !tt_probe_com_iface(r, 6, true)) return S_FALSE;
+        HRESULT hr = S_FALSE;
+        { tt::AppCall app; hr = r->IsRunning(static_cast<IMoniker *>(this)); }
+        return hr;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *n) override { if (!n) return E_POINTER; *n = 0x10000; return S_OK; }
 };
@@ -610,6 +625,7 @@ public:
             if (!m->path.empty()) m->path += u'\\';
             m->path += b[i];
         }
+        m->publish();
         *out = m;
         return S_OK;
     }
@@ -655,6 +671,7 @@ public:
             m->anti = anti;
             /* C:\dir\ + a: one separator; an empty right path adds none (Win11 26100: ..\rel\a.txt + "" is ..\rel\a.txt) */
             m->path = base.empty() || r->path.empty() ? base + r->path : base.back() == u'\\' ? base + r->path : base + u"\\" + r->path;
+            m->publish();
             *out = m;
             return S_OK;
         }
@@ -1005,8 +1022,10 @@ public:
 DWORD anti_count(IMoniker *m) { auto a = ours<AntiMoniker>(m); return a ? a->count : 1; }
 HRESULT anti_create(DWORD n, IMoniker **out)
 {
-    AntiMoniker *a = new AntiMoniker();
+    AntiMoniker *a = new (std::nothrow) AntiMoniker();
+    if (!a) return E_OUTOFMEMORY;
     a->count = n;
+    a->publish();
     *out = a;
     return S_OK;
 }
@@ -1158,11 +1177,13 @@ public:
     {
         if (parts.size() < 2) return nullptr;
         if (parts.size() == 2) { if (tt_probe_com_iface(parts[0], 3, true)) { tt::AppCall app; parts[0]->AddRef(); } return parts[0]; }
-        CompositeMoniker *c = new CompositeMoniker();
+        CompositeMoniker *c = new (std::nothrow) CompositeMoniker();
+        if (!c) return nullptr;
         for (size_t i = 0; i + 1 < parts.size(); i++) {
             if (tt_probe_com_iface(parts[i], 3, true)) { tt::AppCall app; parts[i]->AddRef(); }
             c->parts.push_back(parts[i]);
         }
+        c->publish();
         return c;
     }
     HRESULT WINAPI Reduce(IBindCtx *bc, DWORD how, IMoniker **left, IMoniker **out) override
@@ -1348,6 +1369,7 @@ public:
             CompositeMoniker *cm = new (std::nothrow) CompositeMoniker();
             if (!cm) { for (IMoniker *m : prefix) if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); } return E_OUTOFMEMORY; }
             cm->parts = std::move(prefix);
+            cm->publish();
             *out = cm;
         }
         if (all_a && all_b) return MK_S_US;
@@ -1554,8 +1576,10 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
     l.insert(l.end(), r.begin(), r.end());
     if (l.empty()) { *out = nullptr; return S_OK; }
     if (l.size() == 1) { *out = l[0]; return S_OK; }
-    CompositeMoniker *m = new CompositeMoniker();
+    CompositeMoniker *m = new (std::nothrow) CompositeMoniker();
+    if (!m) { for (IMoniker *p : l) if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); } return E_OUTOFMEMORY; }
     m->parts = l;
+    m->publish();
     *out = m;
     return S_OK;
 }
@@ -1570,8 +1594,10 @@ HRESULT FileMoniker::ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name,
     if (name[0] == '!') {
         ustr s = wz(name + 1);
         size_t k = s.find(u'!');
-        ItemMoniker *m = new ItemMoniker();
+        ItemMoniker *m = new (std::nothrow) ItemMoniker();
+        if (!m) return E_OUTOFMEMORY;
         m->delim = u"!"; m->item = s.substr(0, k);
+        m->publish();
         *out = m;
         *eaten = (ULONG)(1 + m->item.size());
         return S_OK;
@@ -1583,7 +1609,9 @@ HRESULT FileMoniker::ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name,
 
 template <class M> HRESULT make_moniker(const GUID &iid, void **out)
 {
-    M *m = new M();
+    M *m = new (std::nothrow) M();
+    if (!m) return E_OUTOFMEMORY;
+    m->publish();
     HRESULT hr = m->QueryInterface(iid, out);
     m->Release();
     return hr;
@@ -1636,6 +1664,7 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     /* leading "..\" become the anti count */
     while (p.size() >= 3 && p[0] == u'.' && p[1] == u'.' && (p[2] == u'\\' || p[2] == u'/')) { m->anti++; p.erase(0, 3); }
     m->path = collapse_dotdot(p);
+    m->publish();
     *out = m;
     return S_OK;
 }
@@ -1653,6 +1682,7 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     if (!m) return E_OUTOFMEMORY;
     m->delim = wz(delim); m->item = wz(item);
     m->has_delim = (delim != nullptr); m->has_item = (item != nullptr);
+    m->publish();
     *out = m;
     return S_OK;
 }
@@ -2017,9 +2047,11 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
         ItemMoniker *it = new (std::nothrow) ItemMoniker();
         if (!it) { comp->Release(); return E_OUTOFMEMORY; }
         it->delim = u"!"; it->item = s.substr(at + 1, e - at - 1);
+        it->publish();
         comp->parts.push_back(it);
         at = e;
     }
+    comp->publish();
     *eaten = (ULONG)at;
     *out = comp;
     return S_OK;

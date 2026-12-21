@@ -48,6 +48,13 @@ struct undecorator {
     const char *p;
     std::vector<std::string> names;                /* back references 0-9 */
     bool ok = true;
+    int depth = 0;
+    struct DepthGuard {
+        int &d;
+        bool exceeded;
+        explicit DepthGuard(int &x) : d(x), exceeded(x >= 64) { if (!exceeded) ++d; }
+        ~DepthGuard() { if (!exceeded) --d; }
+    };
     std::string fail() { ok = false; return ""; }
     std::string number()
     {
@@ -60,10 +67,12 @@ struct undecorator {
     }
     std::string fragment()
     {
+        DepthGuard dg(depth);
+        if (dg.exceeded) return fail();
         if (*p >= '0' && *p <= '9') { size_t i = (size_t)(*p++ - '0'); return i < names.size() ? names[i] : fail(); }
         if (p[0] == '?' && p[1] == '$') {          /* template: ?$name@args@ */
             p += 2;
-            undecorator sub{ p };
+            undecorator sub{ p, {}, true, depth };
             std::string name = sub.identifier();
             if (!sub.ok) return fail();
             std::string args;
@@ -89,6 +98,8 @@ struct undecorator {
     }
     std::string qualified()                        /* fragments innermost first, ended by '@' */
     {
+        DepthGuard dg(depth);
+        if (dg.exceeded) return fail();
         std::vector<std::string> parts;
         while (*p && *p != '@') { parts.push_back(fragment()); if (!ok) return ""; }
         if (*p != '@') return fail();
@@ -99,6 +110,9 @@ struct undecorator {
     }
     std::string type()
     {
+        DepthGuard dg(depth);
+        if (dg.exceeded) return fail();
+        if (!*p) return fail();
         char c = *p++;
         switch (c) {
         case 'C': return "signed char"; case 'D': return "char"; case 'E': return "unsigned char"; case 'F': return "short";
@@ -106,6 +120,7 @@ struct undecorator {
         case 'K': return "unsigned long"; case 'M': return "float"; case 'N': return "double"; case 'O': return "long double";
         case 'X': return "void";
         case '_': {
+            if (!*p) return fail();
             char d = *p++;
             switch (d) { case 'J': return "__int64"; case 'K': return "unsigned __int64"; case 'N': return "bool"; case 'W': return "wchar_t";
                          case 'S': return "char16_t"; case 'U': return "char32_t"; case 'Q': return "char8_t"; }
@@ -117,6 +132,7 @@ struct undecorator {
         case 'W': if (*p >= '0' && *p <= '7') p++; return "enum " + qualified();
         case 'P': case 'Q': case 'A': {                        /* pointer / const pointer / reference */
             if (*p == 'E') p++;                                 /* __ptr64 */
+            if (!*p) return fail();
             char q = *p++;
             std::string base = type();
             std::string cv = q == 'B' ? " const" : q == 'C' ? " volatile" : q == 'D' ? " const volatile" : "";

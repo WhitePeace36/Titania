@@ -583,20 +583,37 @@ bool deser_pen(Rd &r, GpPen &pen)
 
 UINT count_rgn_combines(const RTree &t)
 {
-    if (!t || t->kind != RN_COMBINE) return 0;
-    return 1u + count_rgn_combines(t->a) + count_rgn_combines(t->b);
+    if (!t) return 0;
+    UINT total = 0;
+    std::vector<const RNode *> stk;
+    stk.push_back(t.get());
+    while (!stk.empty()) {
+        const RNode *n = stk.back();
+        stk.pop_back();
+        if (!n || n->kind != RN_COMBINE) continue;
+        total++;
+        if (n->b) stk.push_back(n->b.get());
+        if (n->a) stk.push_back(n->a.get());
+    }
+    return total;
 }
 void ser_rgn_node(Buf &b, const RTree &t)
 {
-    if (!t || t->kind == RN_EMPTY) { b.u32(0x10000002u); return; }
-    if (t->kind == RN_INFINITE) { b.u32(0x10000003u); return; }
-    if (t->kind == RN_RECT) { b.u32(0x10000000u); b.f32(t->rc.X); b.f32(t->rc.Y); b.f32(t->rc.Width); b.f32(t->rc.Height); return; }
-    if (t->kind == RN_PATH) { Buf pb; ser_path(pb, t->path); b.u32(0x10000001u); b.u32((uint32_t)pb.v.size()); b.bytes(pb.v.data(), pb.v.size()); return; }
-    if (t->kind == RN_COMBINE) {
-        uint32_t op = (uint32_t)t->op;   /* CombineModeIntersect=1..Complement=5 */
-        b.u32(op);
-        if (t->swapped) { ser_rgn_node(b, t->b); ser_rgn_node(b, t->a); }
-        else { ser_rgn_node(b, t->a); ser_rgn_node(b, t->b); }
+    std::vector<const RNode *> stk;
+    stk.push_back(t.get());
+    while (!stk.empty()) {
+        const RNode *n = stk.back();
+        stk.pop_back();
+        if (!n || n->kind == RN_EMPTY) { b.u32(0x10000002u); continue; }
+        if (n->kind == RN_INFINITE) { b.u32(0x10000003u); continue; }
+        if (n->kind == RN_RECT) { b.u32(0x10000000u); b.f32(n->rc.X); b.f32(n->rc.Y); b.f32(n->rc.Width); b.f32(n->rc.Height); continue; }
+        if (n->kind == RN_PATH) { Buf pb; ser_path(pb, n->path); b.u32(0x10000001u); b.u32((uint32_t)pb.v.size()); b.bytes(pb.v.data(), pb.v.size()); continue; }
+        if (n->kind == RN_COMBINE) {
+            uint32_t op = (uint32_t)n->op;   /* CombineModeIntersect=1..Complement=5 */
+            b.u32(op);
+            if (n->swapped) { stk.push_back(n->a.get()); stk.push_back(n->b.get()); }
+            else { stk.push_back(n->b.get()); stk.push_back(n->a.get()); }
+        }
     }
 }
 RTree deser_rgn_node(Rd &r, int depth)

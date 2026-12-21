@@ -19,13 +19,14 @@
  */
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include <pthread.h>
 #include <string.h>
 #include <algorithm>
 #include <memory>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 using namespace tt_stg;
@@ -362,7 +363,9 @@ constexpr DWORD KNOWN = 0x3 | 0x70 | STGM_PRIORITY | STGM_CREATE | STGM_CONVERT 
 /* ------------------------------------------------------------------ IStream */
 
 class Storage;
-Storage *as_ours(IStorage *s);
+tt::ComPtr<Storage> as_ours(IStorage *s);
+/* our own objects answer this private interface with themselves (CopyTo/MoveElementTo between them work on the trees) */
+TT_GUID(IID_TitaniaSelf, 0x7469746e, 0x6961, 0x5354, 0x47, 0x00, 0x53, 0x45, 0x4c, 0x46, 0x00, 0x01);
 }   /* namespace */
 namespace tt_stg_dwl {
 TT_GUID(IID_IDirectWriterLock_, 0x0E6D4D92, 0x6738, 0x11CF, 0x96, 0x08, 0x00, 0xAA, 0x00, 0x68, 0x0D, 0xB4);
@@ -570,12 +573,13 @@ IEnumSTATSTG *make_stat_enum(Storage *s);
 
 /* ------------------------------------------------------------------ IStorage */
 
-/* our storages are told apart by their vtable: reading a field of a program's object could over-read it */
-pthread_mutex_t storage_live_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<const void *> live_storages;
+/* negative guard: never invoke foreign COM calls on an unregistered pointer carrying our own vtable */
+void *storage_vtbl;
+pthread_mutex_t live_storage_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const void *, Storage *> live_storages;
 
-class Storage final : public tt::Com<Storage, IStorage> {
-    LONG own_refs_ = 1;
+class Storage final : public IStorage {
+    LONG refs_ = 1;
 public:
     Doc *doc;
     ElemRef e;                          /* where it is in the parent's view (a root: the file, node 0) */
@@ -588,45 +592,57 @@ public:
 
     Storage(Doc *d, const ElemRef &r, DWORD m, bool is_root) : doc(d), e(r), mode(m), root(is_root)
     {
+        __atomic_store_n(&storage_vtbl, *(void **)static_cast<IStorage *>(this), __ATOMIC_RELEASE);
         doc->ref();
         me->up = e.in;
         me->at_tree = e.tree; me->at_node = e.node;
         if (mode & STGM_TRANSACTED) { me->ov.reset(new cfb::Overlay(e.tree, e.node)); vt = me->ov.get(); vn = 0; }
         else { vt = e.tree; vn = e.node; }
         if (!root) doc->open.push_back(&e);
-        tt::ScopedLock l(storage_live_lock);
-        live_storages.insert(static_cast<IStorage *>(this));
+    }
+    void publish()
+    {
+        tt::ScopedLock l(live_storage_lock);
+        live_storages[static_cast<const void *>(static_cast<IStorage *>(this))] = this;
+    }
+    void unpublish()
+    {
+        tt::ScopedLock l(live_storage_lock);
+        live_storages.erase(static_cast<const void *>(static_cast<IStorage *>(this)));
     }
     bool try_addref()
     {
-        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
         while (cur > 0) {
-            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 return true;
         }
         return false;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     /* references of its enumerators: they keep it open, but programs do not see them in the count */
     LONG held = 0;
-    void hold() { __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED); AddRef(); }
-    void unhold() { __atomic_sub_fetch(&held, 1, __ATOMIC_RELAXED); Release(); }
-    void unreg()
+    ULONG drop_ref()
     {
-        tt::ScopedLock l(storage_live_lock);
-        live_storages.erase(static_cast<IStorage *>(this));
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            unpublish();
+            delete this;
+        }
+        return (ULONG)r;
     }
+    void hold() { __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    void unhold() { __atomic_sub_fetch(&held, 1, __ATOMIC_RELAXED); drop_ref(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG h = __atomic_load_n(&held, __ATOMIC_RELAXED);
-        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { unreg(); delete this; return 0; }
-        return (ULONG)r > (ULONG)h ? (ULONG)r - (ULONG)h : 0;
+        ULONG r = drop_ref();
+        return r > (ULONG)h ? r - (ULONG)h : 0;
     }
     void *propset_ = nullptr;
     ~Storage()
     {
-        unreg();
+        unpublish();
         if (propset_) { propset_destroy(propset_); propset_ = nullptr; }
         {
             Lock l(doc);
@@ -692,7 +708,12 @@ public:
             *out = static_cast<tt_stg_dwl::IDirectWriterLock_ *>(&dw_lock_);
             return S_OK;
         }
-        return qi(*piid, out, { &IID_IStorage });
+        if (*piid == IID_TitaniaSelf || *piid == IID_IUnknown || *piid == IID_IStorage) {
+            AddRef();
+            *out = static_cast<IStorage *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
 
     /* checks shared by Create/Open of children */
@@ -780,8 +801,10 @@ public:
         if (hr < 0) return hr;
         uint32_t n;
         if ((hr = create_elem(name, m, cfb::T_STORAGE, &n)) < 0) return hr;
-        *out = new (std::nothrow) Storage(doc, child(n), m & ~STGM_CREATE, false);
-        if (!*out) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
+        Storage *s = new (std::nothrow) Storage(doc, child(n), m & ~STGM_CREATE, false);
+        if (!s) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
+        s->publish();
+        *out = s;
         return S_OK;
     }
     HRESULT WINAPI OpenStorage(const WCHAR *name, IStorage *priority, DWORD m, SNB exclude, DWORD r, IStorage **out) override
@@ -807,6 +830,7 @@ public:
         Storage *s = new (std::nothrow) Storage(doc, child(n), m, false);
         if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
         if (exclude) s->apply_exclude(exclude);
+        s->publish();
         *out = s;
         return S_OK;
     }
@@ -866,10 +890,14 @@ public:
         bool no_stg = false, no_stm = false;
         for (DWORD i = 0; i < niid; i++) { if (iids[i] == IID_IStorage) no_stg = true; if (iids[i] == IID_IStream) no_stm = true; }
         if (dst == static_cast<IStorage *>(this)) return cfb::STG_E_ACCESSDENIED;
-        tt::ComPtr<Storage> d(as_ours(dst));
+        tt::ComPtr<Storage> d = as_ours(dst);
         std::vector<ustr> skip;
         if (exclude) for (WCHAR **p = exclude; *p; p++) skip.push_back(wstr(*p));
         if (!d) {
+            void *dvt = nullptr;
+            void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
+            if (!tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
+                return cfb::STG_E_INVALIDPOINTER;
             Pin pin(this);
             std::shared_ptr<Scope> sc;
             cfb::Tree *t = nullptr;
@@ -894,8 +922,12 @@ public:
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
         ustr nm = wstr(name), nn = wstr(newname);
         if (!cfb::name_valid(nn)) return cfb::STG_E_INVALIDNAME;
-        tt::ComPtr<Storage> d(as_ours(dst));
+        tt::ComPtr<Storage> d = as_ours(dst);
         if (!d) {
+            void *dvt = nullptr;
+            void *own = __atomic_load_n(&storage_vtbl, __ATOMIC_ACQUIRE);
+            if (!tt_probe_com_iface(dst, 18, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
+                return cfb::STG_E_INVALIDPOINTER;
             /* another implementation: copy through its interface without holding Doc::lock */
             Pin pin(this);
             std::shared_ptr<Scope> sc;
@@ -1253,13 +1285,13 @@ public:
 };
 IEnumSTATSTG *make_stat_enum(Storage *s) { return new StatEnum(s); }
 
-Storage *as_ours(IStorage *s)
+tt::ComPtr<Storage> as_ours(IStorage *s)
 {
-    if (!s) return nullptr;
-    tt::ScopedLock l(storage_live_lock);
-    if (!live_storages.count(s)) return nullptr;
-    Storage *st = static_cast<Storage *>(s);
-    return st->try_addref() ? st : nullptr;
+    if (!s) return {};
+    tt::ScopedLock l(live_storage_lock);
+    auto it = live_storages.find(static_cast<const void *>(s));
+    if (it == live_storages.end()) return {};
+    return it->second->try_addref() ? tt::ComPtr<Storage>(it->second) : tt::ComPtr<Storage>();
 }
 
 
@@ -1322,8 +1354,9 @@ IStorage *make_root(Doc *doc, DWORD mode)
     ElemRef r;
     r.tree = &doc->file; r.node = 0; r.gen = doc->file.gen(0);
     doc->simple = (mode & STGM_SIMPLE) != 0;
-    Storage *s = new Storage(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
+    Storage *s = new (std::nothrow) Storage(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
     doc->unref();   /* the root holds it now */
+    if (s) s->publish();
     return s;
 }
 

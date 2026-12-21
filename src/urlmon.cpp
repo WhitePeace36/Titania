@@ -10444,7 +10444,6 @@ class BindStatusCallbackHolder final : public IBindStatusCallbackHolder_um {
 public:
     explicit BindStatusCallbackHolder(IBindStatusCallback_ *cb) : cb_(make_com_ref(cb))
     {
-        register_live();
         if (cb_) {
             IServiceProvider_um *sp = nullptr;
             HRESULT qhr = E_NOINTERFACE;
@@ -10452,6 +10451,7 @@ public:
             if (SUCCEEDED(qhr) && sp)
                 sp_ = make_com_ref(sp, false);
         }
+        register_live();
     }
     BindStatusCallbackHolder(std::shared_ptr<IBindStatusCallback_> cb, std::shared_ptr<IServiceProvider_um> sp)
         : cb_(std::move(cb)), sp_(std::move(sp)) { register_live(); }
@@ -10475,7 +10475,10 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) {
+            unregister_live();
+            delete this;
+        }
         return (ULONG)r;
     }
     std::shared_ptr<IBindStatusCallback_> get_cb()

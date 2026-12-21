@@ -25,6 +25,7 @@
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
 #include "com.h"
+#include <unordered_set>
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -229,18 +230,64 @@ struct DP8AddressObj {
     pthread_mutex_t         mtx = PTHREAD_MUTEX_INITIALIZER;
     std::vector<DP8AddrComp> comps;
     std::vector<BYTE>  user_data;
+    ~DP8AddressObj();
 };
 
-static DP8AddressObj *dp8addr_create_obj();
-static const void *const *dp8addr_canonical_vtbl();
+static pthread_mutex_t g_dp8addr_live_mtx = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<const void *> g_dp8addr_live;
 
-static bool is_our_dp8addr(const void *p)
+static void dp8addr_publish(DP8AddressObj *o)
 {
-    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
-    const void *const *v = nullptr;
-    memcpy(&v, p, sizeof(v));
-    return v == dp8addr_canonical_vtbl();
+    tt::ScopedLock l(g_dp8addr_live_mtx);
+    g_dp8addr_live.insert(static_cast<const void *>(o));
 }
+
+static void dp8addr_unpublish(DP8AddressObj *o)
+{
+    tt::ScopedLock l(g_dp8addr_live_mtx);
+    g_dp8addr_live.erase(static_cast<const void *>(o));
+}
+
+DP8AddressObj::~DP8AddressObj()
+{
+    dp8addr_unpublish(this);
+    pthread_mutex_destroy(&mtx);
+}
+
+static ULONG WINAPI dp8addr_Release(DP8AddressObj *self);
+
+struct DP8AddrRef {
+    DP8AddressObj *p = nullptr;
+    explicit DP8AddrRef(DP8AddressObj *o = nullptr) : p(o) {}
+    ~DP8AddrRef() { if (p) dp8addr_Release(p); }
+    DP8AddrRef(const DP8AddrRef &) = delete;
+    DP8AddrRef &operator=(const DP8AddrRef &) = delete;
+    DP8AddressObj *operator->() const { return p; }
+    DP8AddressObj *get() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+
+static bool dp8addr_try_addref(DP8AddressObj *o)
+{
+    LONG cur = o->ref.load(std::memory_order_acquire);
+    while (cur > 0) {
+        if (o->ref.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+            return true;
+    }
+    return false;
+}
+
+static DP8AddrRef dp8addr_acquire(const void *p)
+{
+    if (!p) return DP8AddrRef(nullptr);
+    tt::ScopedLock l(g_dp8addr_live_mtx);
+    auto it = g_dp8addr_live.find(p);
+    if (it == g_dp8addr_live.end()) return DP8AddrRef(nullptr);
+    DP8AddressObj *o = static_cast<DP8AddressObj *>(const_cast<void *>(*it));
+    return dp8addr_try_addref(o) ? DP8AddrRef(o) : DP8AddrRef(nullptr);
+}
+
+static DP8AddressObj *dp8addr_create_obj();
 
 static DP8AddressObj *dp8addr_from_ip(void *ip_iface)
 {
@@ -409,7 +456,10 @@ static ULONG WINAPI dp8addr_AddRef(DP8AddressObj *self) { return (ULONG)self->re
 static ULONG WINAPI dp8addr_Release(DP8AddressObj *self)
 {
     LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (r == 0) delete self;
+    if (r == 0) {
+        dp8addr_unpublish(self);
+        delete self;
+    }
     return (ULONG)r;
 }
 static HRESULT WINAPI dp8addr_BuildFromURLW(DP8AddressObj *self, WCHAR *url)
@@ -441,28 +491,32 @@ static HRESULT WINAPI dp8addr_Duplicate(DP8AddressObj *self, void **ppNew)
 static HRESULT WINAPI dp8addr_SetEqual(DP8AddressObj *self, DP8AddressObj *other)
 {
     if (!other) return E_POINTER;
-    if (!is_our_dp8addr(other)) return E_INVALIDARG;
     if (other == self) return DPN_OK_;
+    DP8AddrRef oref = dp8addr_acquire(other);
+    if (!oref) return E_INVALIDARG;
     std::vector<DP8AddrComp> c;
     std::vector<BYTE> ud;
     {
-        tt::ScopedLock l(other->mtx);
-        c = other->comps;
-        ud = other->user_data;
+        tt::ScopedLock l(oref->mtx);
+        c = oref->comps;
+        ud = oref->user_data;
     }
-    tt::ScopedLock l(self->mtx);
-    self->comps = std::move(c);
-    self->user_data = std::move(ud);
+    {
+        tt::ScopedLock l(self->mtx);
+        self->comps = std::move(c);
+        self->user_data = std::move(ud);
+    }
     return DPN_OK_;
 }
 static HRESULT WINAPI dp8addr_IsEqual(DP8AddressObj *self, DP8AddressObj *other)
 {
     if (!other) return E_POINTER;
-    if (!is_our_dp8addr(other)) return E_INVALIDARG;
     if (other == self) return DPNSUCCESS_EQUAL_;
+    DP8AddrRef oref = dp8addr_acquire(other);
+    if (!oref) return E_INVALIDARG;
     std::string u1, u2;
     { tt::ScopedLock l(self->mtx); u1 = dp8addr_build_url_locked(self); }
-    { tt::ScopedLock l(other->mtx); u2 = dp8addr_build_url_locked(other); }
+    { tt::ScopedLock l(oref->mtx); u2 = dp8addr_build_url_locked(oref.get()); }
     return (u1 == u2) ? DPNSUCCESS_EQUAL_ : DPNSUCCESS_NOTEQUAL_;
 }
 static HRESULT WINAPI dp8addr_Clear(DP8AddressObj *self)
@@ -760,14 +814,13 @@ static const void *const k_dp8addrip_vtbl[] = {
     (const void *)dp8addrip_GetLocalAddress, (const void *)dp8addrip_GetAddress,
 };
 
-static const void *const *dp8addr_canonical_vtbl() { return k_dp8addr_vtbl; }
-
 static DP8AddressObj *dp8addr_create_obj()
 {
     auto *o = new (std::nothrow) DP8AddressObj();
     if (!o) return nullptr;
     o->vtbl = k_dp8addr_vtbl;
     o->iface_ip = { k_dp8addrip_vtbl, o };
+    dp8addr_publish(o);
     return o;
 }
 
@@ -931,10 +984,10 @@ static void dp8_host_unregister(DP8NetObj *owner)
 
 static DWORD dp8addr_extract_port(const void *addr_iface)
 {
-    if (!is_our_dp8addr(addr_iface)) return 0;
-    auto *o = (DP8AddressObj *)addr_iface;
+    DP8AddrRef o = dp8addr_acquire(addr_iface);
+    if (!o) return 0;
     tt::ScopedLock l(o->mtx);
-    int idx = dp8addr_find_locked(o, "port");
+    int idx = dp8addr_find_locked(o.get(), "port");
     if (idx >= 0 && o->comps[(size_t)idx].data.size() >= sizeof(DWORD)) {
         DWORD port = 0;
         memcpy(&port, o->comps[(size_t)idx].data.data(), sizeof(DWORD));

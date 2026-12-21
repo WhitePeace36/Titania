@@ -245,18 +245,20 @@ void open_subkeys(const std::string &root, HANDLE self, std::vector<OpenSubKey> 
 typedef NTSTATUS (WINAPI *NtLoadKeyEx_t)(const void *, const void *, ULONG, HANDLE, HANDLE, DWORD, HANDLE *, void *);
 
 /* open the target key of NtQueryOpenSubKeys[Ex] (KEY_READ, as Windows) and find its path; it must be a hive root */
-NTSTATUS open_hive_root(const void *oa, HANDLE *h, std::string &path)
+NTSTATUS open_hive_root(const void *oa, HANDLE *h, tt::Ref &ref_out, std::string &path)
 {
     *h = nullptr;
+    ref_out = tt::Ref();
     if (NTSTATUS st = tt_nt_open_key_ex_internal(h, KEY_READ_, oa, 0, true)) return st;
     tt::Ref r = tt::handle(*h, TT_OBJ_KEY);
     NTSTATUS st = !r || !key_path(r, path) ? ST_INVALID_PARAMETER : is_hive_root_path(path) ? ST_OK : ST_INVALID_PARAMETER;
     if (st) {
         if (r) tt_handle_close_if(*h, r.get());
-        else tt_handle_close(*h);
         *h = nullptr;
+        return st;
     }
-    return st;
+    ref_out = std::move(r);
+    return ST_OK;
 }
 
 /* "M..." / "U..." -> "\REGISTRY\MACHINE\..." / "\REGISTRY\USER\..." */
@@ -637,6 +639,7 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
     if (!cf || !rf || !wf) return ST_UNSUCCESSFUL;
     HANDLE h = cf((const WCHAR *)tmp.c_str(), 0x80000000u /* GENERIC_READ */, 1, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return ST_UNSUCCESSFUL;
+    tt::Ref h_ref = tt::handle(h, 0);
     std::vector<char> b(65536);
     DWORD got = 0, put = 0;
     NTSTATUS st = ST_OK;
@@ -646,7 +649,7 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
             st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
             break;
         }
-    tt_handle_close(h);
+    if (h_ref) tt_handle_close_if(h, h_ref.get());
     return st;
 }
 
@@ -738,11 +741,12 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeys(const void *target, ULONG *count)
     if (!rd(target, IS64 ? 48 : 24, sizeof(ULONG), &st)) return st;
     if (!wr(count, sizeof(ULONG), sizeof(ULONG), &st)) return st;
     HANDLE h = nullptr;
+    tt::Ref href;
     std::string root;
-    if (NTSTATUS e = open_hive_root(target, &h, root)) return e;
+    if (NTSTATUS e = open_hive_root(target, &h, href, root)) return e;
     std::vector<OpenSubKey> subs;
     open_subkeys(root, h, subs);
-    tt_handle_close(h);
+    if (href) tt_handle_close_if(h, href.get());
     put_ulong(count, (ULONG)subs.size());
     return ST_OK;
 }
@@ -757,11 +761,12 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeysEx(const void *target, ULONG buf_len
     if (buf_len && !wr(buf, buf_len, sizeof(ULONG), &st)) return st;
     if (reg_priv_missing(SE_RESTORE)) return ST_PRIVILEGE_NOT_HELD;
     HANDLE h = nullptr;
+    tt::Ref href;
     std::string root;
-    if (NTSTATUS e = open_hive_root(target, &h, root)) return e;
+    if (NTSTATUS e = open_hive_root(target, &h, href, root)) return e;
     std::vector<OpenSubKey> subs;
     open_subkeys(root, h, subs);
-    tt_handle_close(h);
+    if (href) tt_handle_close_if(h, href.get());
 
     const size_t entry = sizeof(HANDLE) + sizeof(US_);
     const size_t hdr = sizeof(HANDLE);   /* ULONG Count, padded to KEY_PID_ARRAY's alignment */
@@ -1650,6 +1655,8 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
 static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, const int64_t *timeout)
 {
     (void)wait_ops;
+    NTSTATUS st = 0;
+    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
@@ -1659,8 +1666,6 @@ static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, 
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 0x0002u /* IORING_WRITE */)) return ST_ACCESS_DENIED;
     }
-    NTSTATUS st = 0;
-    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (flags & ~1u) return ST_INVALID_PARAMETER;
     auto *io = (IoRingObj *)r->u.custom.data;
     pthread_mutex_lock(&io->mu);

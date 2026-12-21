@@ -23,14 +23,18 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
+#include "util/fd_io.h"
 #include "util/oleaut_decl.h"
 #include "com.h"
 #include "com_server.h"
 #include <algorithm>
 #include <ctype.h>
+#include <fcntl.h>
 #include <map>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 #include <new>
 
@@ -696,34 +700,51 @@ public:
     { return run_resource(resFileName, szID, szType, true); }
     HRESULT WINAPI ResourceUnregisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) override
     { return run_resource(resFileName, szID, szType, false); }
-    HRESULT WINAPI FileRegister(const WCHAR *fileName) override
+    static HRESULT read_rgs_file(const WCHAR *fileName, std::string &out)
     {
-        if (!fileName) return E_INVALIDARG;
+        constexpr size_t kMaxRgsBytes = 16u * 1024u * 1024u;
         tt::U8 u(fileName);
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
-        FILE *f = fopen(up, "rbe");
+        int fd = ::open(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         free(up);
-        if (!f) return (HRESULT)0x80070002u;
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        if (fd < 0) return (HRESULT)0x80070002u;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            return (HRESULT)0x80070005u;
+        }
+        if (st.st_size < 0 || (uint64_t)st.st_size > kMaxRgsBytes) {
+            ::close(fd);
+            return E_OUTOFMEMORY;
+        }
+        out.clear();
+        if (st.st_size > 0) out.reserve((size_t)st.st_size);
+        char buf[8192];
+        for (;;) {
+            ssize_t r = tt_read_some_fd(fd, buf, sizeof(buf));
+            if (r < 0) { ::close(fd); return E_FAIL; }
+            if (r == 0) break;
+            if ((size_t)r > kMaxRgsBytes - out.size()) { ::close(fd); return E_OUTOFMEMORY; }
+            out.append(buf, (size_t)r);
+        }
+        ::close(fd);
+        return S_OK;
+    }
+    HRESULT WINAPI FileRegister(const WCHAR *fileName) override
+    {
+        if (!fileName) return E_INVALIDARG;
         std::string s;
-        if (n > 0) { s.resize((size_t)n); size_t r = fread(s.data(), 1, (size_t)n, f); s.resize(r); }
-        fclose(f);
+        HRESULT hr = read_rgs_file(fileName, s);
+        if (hr < 0) return hr;
         return run_script(s, true);
     }
     HRESULT WINAPI FileUnregister(const WCHAR *fileName) override
     {
         if (!fileName) return E_INVALIDARG;
-        tt::U8 u(fileName);
-        char *up = tt_win_to_unix(u.c_str());
-        if (!up) return (HRESULT)0x80070002u;
-        FILE *f = fopen(up, "rbe");
-        free(up);
-        if (!f) return (HRESULT)0x80070002u;
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         std::string s;
-        if (n > 0) { s.resize((size_t)n); size_t r = fread(s.data(), 1, (size_t)n, f); s.resize(r); }
-        fclose(f);
+        HRESULT hr = read_rgs_file(fileName, s);
+        if (hr < 0) return hr;
         return run_script(s, false);
     }
     HRESULT WINAPI StringRegister(const WCHAR *data) override
@@ -1186,11 +1207,12 @@ static WINAPI HRESULT tt_AtlFreeMarshalStream(IStream_ *pStream)
 static WINAPI HRESULT tt_AtlMarshalPtrInProc(tt::IUnknown *pUnk, const GUID *iid, IStream_ **ppStream)
 {
     if (!ppStream) return E_POINTER;
-    if (!tt_probe_com_iface(pUnk, 3, true) || !iid) return E_INVALIDARG;
+    if (!pUnk || !iid) return E_INVALIDARG;
     if (tt_com_apartment() < 0) {
         tt_set_last_error(0);
         return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     }
+    if (!tt_probe_com_iface(pUnk, 3, true)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *cm_t)(const GUID *, tt::IUnknown *, IStream_ **);
     static void *slot_;
     auto cm = (cm_t)tt_cached_builtin(&slot_, "ole32", "CoMarshalInterThreadInterfaceInStream");
@@ -2093,8 +2115,8 @@ static WINAPI HRESULT tt_AtlAxAttachControl(tt::IUnknown *pControl, HWND hWnd, t
         tt_set_last_error(1411 /* ERROR_CLASS_ALREADY_EXISTS */);
         return E_INVALIDARG;
     }
-    if (!tt_probe_com_iface(pControl, 3, true)) return E_INVALIDARG;
     if (hWnd && !atl_is_window(hWnd)) return S_FALSE;
+    if (!tt_probe_com_iface(pControl, 3, true)) return E_INVALIDARG;
     auto *host = new (std::nothrow) AxHostWindow(hWnd);
     if (!host) return E_OUTOFMEMORY;
     HRESULT hr = host->AttachControl(pControl, hWnd);
