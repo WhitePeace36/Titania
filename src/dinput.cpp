@@ -24,6 +24,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "joystick.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <math.h>
 #include <string>
@@ -213,6 +214,23 @@ DWORD now_ms()
 }   /* dwTimeStamp matches GetTickCount */
 void copy_name(WCHAR *d, const char *s, size_t n) { tt_utf8_to_utf16(s, -1, d, (int)n); }
 void copy_name(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); }
+template <class C>
+bool probe_user_str(const C *u, std::string &out)
+{
+    out.clear();
+    if (!u) return true;
+    if constexpr (sizeof(C) == 2) {
+        std::u16string ws;
+        if (!tt_probe_copy_wstr((const WCHAR *)u, ws)) return false;
+        if (!ws.empty()) {
+            char *s = tt_w2u((const WCHAR *)ws.c_str(), (int)ws.size());
+            if (s) { out = s; free(s); }
+        }
+        return true;
+    } else {
+        return tt_probe_copy_astr((const char *)u, out);
+    }
+}
 } // namespace
 
 /* ------------------------------------------------------------------ interfaces (named namespace: see CLAUDE.md) */
@@ -1782,69 +1800,98 @@ public:
     HRESULT WINAPI WriteEffectToFile(const C *, DWORD, void *, DWORD) override { return DIERR_UNSUPPORTED; }
     HRESULT WINAPI BuildActionMap(void *m, const C *u, DWORD f) override
     {
-        (void)u;
-        auto *af = (DIACTIONFORMAT_T<C> *)m;
-        if (!af) return E_POINTER_;
+        if (!m) return E_POINTER_;
         if ((f & ~(DIDBAM_HWDEFAULTS | DIDBAM_INITIALIZE | DIDBAM_PRESERVE)) || (f & (f - 1)))
             return DIERR_INVALIDPARAM;
-        if (af->dwSize != sizeof(*af) || af->dwActionSize != sizeof(DIACTION_T<C>)) return DIERR_INVALIDPARAM;
-        if (af->dwNumActions && !af->rgoAction) return E_POINTER_;
-        if (af->dwDataSize != af->dwNumActions * 4) return DIERR_INVALIDPARAM;
-        for (DWORD i = 0; i < af->dwNumActions; i++)
-            if (!af->rgoAction[i].dwSemantic) return DIERR_INVALIDPARAM;
+        NTSTATUS pst = 0;
+        DIACTIONFORMAT_T<C> af_snap;
+        if (!tt_probe_read_val((const DIACTIONFORMAT_T<C> *)m, &af_snap, &pst)) return E_POINTER_;
+        if (af_snap.dwSize != sizeof(af_snap) || af_snap.dwActionSize != sizeof(DIACTION_T<C>))
+            return DIERR_INVALIDPARAM;
+        if (af_snap.dwNumActions && !af_snap.rgoAction) return E_POINTER_;
+        if ((uint64_t)af_snap.dwNumActions * 4u != af_snap.dwDataSize) return DIERR_INVALIDPARAM;
+        std::string uname;
+        if (u && !probe_user_str(u, uname)) return E_POINTER_;
+        size_t act_bytes = 0;
+        if (af_snap.dwNumActions) {
+            if (!tt::checked_mul<size_t>(af_snap.dwNumActions, sizeof(DIACTION_T<C>), &act_bytes) ||
+                !tt_probe_write_range(af_snap.rgoAction, act_bytes, &pst))
+                return E_POINTER_;
+        }
+        for (DWORD i = 0; i < af_snap.dwNumActions; i++) {
+            DIACTION_T<C> a;
+            memcpy(&a, (const uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a), sizeof(a));
+            if (!a.dwSemantic) return DIERR_INVALIDPARAM;
+        }
         Device *dv = v_;
         bool mapped = false;
-        for (DWORD i = 0; i < af->dwNumActions; i++) {
-            DIACTION_T<C> &a = af->rgoAction[i];
+        for (DWORD i = 0; i < af_snap.dwNumActions; i++) {
+            DIACTION_T<C> a;
+            uint8_t *slot = (uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a);
+            memcpy(&a, slot, sizeof(a));
+            bool dirty = false;
             if (f & DIDBAM_INITIALIZE) {
                 a.dwFlags &= ~DIA_APPNOMAP;
                 a.dwHow = DIAH_UNMAPPED;
+                dirty = true;
             }
-            if (a.dwFlags & DIA_APPNOMAP) continue;
-            DWORD dev_cls = a.dwSemantic & 0xFF000000u;
-            if (dv->d.kind == KBD && dev_cls == 0x81000000u) {
-                BYTE dik = (BYTE)(a.dwSemantic & 0xFFu);
-                if (dv->kbd_index[dik] >= 0) {
-                    a.guidInstance = dv->d.instance;
-                    a.dwObjID = DIDFT_PSHBUTTON | ((DWORD)dik << 8);
-                    a.dwHow = DIAH_DEFAULT;
-                    mapped = true;
-                }
-            } else if (dv->d.kind == MOUSE && dev_cls == 0x82000000u) {
-                DWORD sub = a.dwSemantic & 0x00FFFFFFu;
-                DWORD obj_id = 0;
-                if (sub == 0x00000201u || sub == 0x00008201u) obj_id = DIDFT_RELAXIS | (0 << 8);
-                else if (sub == 0x00000202u || sub == 0x00008202u) obj_id = DIDFT_RELAXIS | (1 << 8);
-                else if (sub == 0x00000203u || sub == 0x00008203u) obj_id = DIDFT_RELAXIS | (2 << 8);
-                else if ((sub & 0xFFFF00u) == 0x000400u) {
-                    DWORD btn = sub & 0xFFu;
-                    if (btn >= 0x0C && btn < 0x11) obj_id = DIDFT_PSHBUTTON | ((3 + (btn - 0x0C)) << 8);
-                }
-                if (obj_id) {
-                    a.guidInstance = dv->d.instance;
-                    a.dwObjID = obj_id;
-                    a.dwHow = DIAH_DEFAULT;
-                    mapped = true;
+            if (!(a.dwFlags & DIA_APPNOMAP)) {
+                DWORD dev_cls = a.dwSemantic & 0xFF000000u;
+                if (dv->d.kind == KBD && dev_cls == 0x81000000u) {
+                    BYTE dik = (BYTE)(a.dwSemantic & 0xFFu);
+                    if (dv->kbd_index[dik] >= 0) {
+                        a.guidInstance = dv->d.instance;
+                        a.dwObjID = DIDFT_PSHBUTTON | ((DWORD)dik << 8);
+                        a.dwHow = DIAH_DEFAULT;
+                        mapped = true;
+                        dirty = true;
+                    }
+                } else if (dv->d.kind == MOUSE && dev_cls == 0x82000000u) {
+                    DWORD sub = a.dwSemantic & 0x00FFFFFFu;
+                    DWORD obj_id = 0;
+                    if (sub == 0x00000201u || sub == 0x00008201u) obj_id = DIDFT_RELAXIS | (0 << 8);
+                    else if (sub == 0x00000202u || sub == 0x00008202u) obj_id = DIDFT_RELAXIS | (1 << 8);
+                    else if (sub == 0x00000203u || sub == 0x00008203u) obj_id = DIDFT_RELAXIS | (2 << 8);
+                    else if ((sub & 0xFFFF00u) == 0x000400u) {
+                        DWORD btn = sub & 0xFFu;
+                        if (btn >= 0x0C && btn < 0x11) obj_id = DIDFT_PSHBUTTON | ((3 + (btn - 0x0C)) << 8);
+                    }
+                    if (obj_id) {
+                        a.guidInstance = dv->d.instance;
+                        a.dwObjID = obj_id;
+                        a.dwHow = DIAH_DEFAULT;
+                        mapped = true;
+                        dirty = true;
+                    }
                 }
             }
+            if (dirty) memcpy(slot, &a, sizeof(a));
         }
         return mapped ? DI_OK : DI_NOEFFECT;
     }
     HRESULT WINAPI SetActionMap(void *m, const C *u, DWORD f) override
     {
-        auto *af = (DIACTIONFORMAT_T<C> *)m;
-        if (!af) return E_POINTER_;
+        if (!m) return E_POINTER_;
         if ((f & ~(DIDSAM_NOUSER | DIDSAM_FORCESAVE)) ||
             (f & (DIDSAM_NOUSER | DIDSAM_FORCESAVE)) == (DIDSAM_NOUSER | DIDSAM_FORCESAVE))
             return DIERR_INVALIDPARAM;
-        if (af->dwSize != sizeof(*af) || af->dwActionSize != sizeof(DIACTION_T<C>)) return DIERR_INVALIDPARAM;
-        if (__atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE)) return DIERR_ACQUIRED;
+        NTSTATUS pst = 0;
+        DIACTIONFORMAT_T<C> af_snap;
+        if (!tt_probe_read_val((const DIACTIONFORMAT_T<C> *)m, &af_snap, &pst)) return E_POINTER_;
+        if (af_snap.dwSize != sizeof(af_snap) || af_snap.dwActionSize != sizeof(DIACTION_T<C>))
+            return DIERR_INVALIDPARAM;
         std::string uname;
-        if (f & DIDSAM_NOUSER) uname = "";
-        else if (!u || !u[0]) uname = "<default>";
-        else if (sizeof(C) == 2) { char *s = tt_w2u((const WCHAR *)u, -1); uname = s ? s : ""; free(s); }
-        else uname = (const char *)u;
+        if (f & DIDSAM_NOUSER) {
+            uname = "";
+        } else {
+            if (u && !probe_user_str(u, uname)) return E_POINTER_;
+            if (uname.empty()) uname = "<default>";
+        }
         pthread_mutex_lock(&di_lock);
+        if (__atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&di_lock);
+            return DIERR_ACQUIRED;
+        }
         owner_set_locked(v_->d.instance, uname);
         pthread_mutex_unlock(&di_lock);
         return (f & DIDSAM_FORCESAVE) ? DI_SETTINGSNOTSAVED : DI_OK;
@@ -2557,20 +2604,19 @@ public:
     HRESULT WINAPI EnumDevicesBySemantics(const C *user, void *af_void, void *cb_void, void *ctx, DWORD flags) override
     {
         using cb_t = BOOL (WINAPI *)(const DIDEVICEINSTANCE_T<C> *, IDirectInputDevice8T<C> *, DWORD, DWORD, void *);
-        auto *af = (DIACTIONFORMAT_T<C> *)af_void;
         auto cb = (cb_t)cb_void;
-        if (!af || !cb) return DIERR_INVALIDPARAM;
+        if (!af_void || !cb) return DIERR_INVALIDPARAM;
         if (flags & ~DIEDBSFL_VALID) return DIERR_INVALIDPARAM;
-        if (af->dwSize != sizeof(*af) || af->dwActionSize != sizeof(DIACTION_T<C>)) return DIERR_INVALIDPARAM;
+        NTSTATUS pst = 0;
+        DIACTIONFORMAT_T<C> af_snap;
+        if (!tt_probe_read_val((const DIACTIONFORMAT_T<C> *)af_void, &af_snap, &pst)) return E_POINTER_;
+        if (af_snap.dwSize != sizeof(af_snap) || af_snap.dwActionSize != sizeof(DIACTION_T<C>)) return DIERR_INVALIDPARAM;
         GUID zero_g{};
-        if (af->guidActionMap == zero_g) return DIERR_INVALIDPARAM;
+        if (af_snap.guidActionMap == zero_g) return DIERR_INVALIDPARAM;
         if (!this->s_->version) return DIERR_NOTINITIALIZED;
-        ensure_joy_listener();
         std::string uname;
-        if (user && user[0]) {
-            if (sizeof(C) == 2) { char *s = tt_w2u((const WCHAR *)user, -1); uname = s ? s : ""; free(s); }
-            else uname = (const char *)user;
-        }
+        if (user && !probe_user_str(user, uname)) return E_POINTER_;
+        ensure_joy_listener();
         std::vector<dev_desc> matched;
         for (const dev_desc &d : all_devices()) {
             if ((flags & DIEDBSFL_FORCEFEEDBACK) && !d.ff) continue;

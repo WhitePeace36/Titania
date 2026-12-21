@@ -223,6 +223,132 @@ static void test_action_map_validation(HWND hwnd, IDirectInput8A *di8)
     IDirectInputDevice8_Release(kb);
 }
 
+static BOOL CALLBACK dummy_sem_cb_a(const DIDEVICEINSTANCEA *inst, IDirectInputDevice8A *dev, DWORD fl, DWORD rem, void *ctx)
+{
+    (void)inst; (void)dev; (void)fl; (void)rem; (void)ctx;
+    return DIENUM_STOP;
+}
+
+static BOOL CALLBACK dummy_sem_cb_w(const DIDEVICEINSTANCEW *inst, IDirectInputDevice8W *dev, DWORD fl, DWORD rem, void *ctx)
+{
+    (void)inst; (void)dev; (void)fl; (void)rem; (void)ctx;
+    return DIENUM_STOP;
+}
+
+static void test_action_map_probes(IDirectInput8A *di8)
+{
+    IDirectInputDevice8A *kb = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di8, &GUID_SysKeyboard, &kb, NULL), DI_OK);
+    if (!kb) return;
+
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(noacc != NULL && ro != NULL);
+    if (!noacc || !ro) {
+        if (noacc) VirtualFree(noacc, 0, MEM_RELEASE);
+        if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+        IDirectInputDevice8_Release(kb);
+        return;
+    }
+    DIACTIONA ro_act = { 1, 0x81000448, 0, { 0 }, { 0 }, 0, 0 };
+    memcpy(ro, &ro_act, sizeof ro_act);
+    DWORD oldp = 0;
+    CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
+
+    DIACTIONA acts[2] = {
+        { 1, 0x810004c8, 0, { 0 }, { 0 }, 0, 0 },
+        { 2, 0x81000448, 0, { 0 }, { 0 }, 0, 0 },
+    };
+    DIACTIONFORMATA af = { 0 };
+    af.dwSize = sizeof af;
+    af.dwActionSize = sizeof acts[0];
+    af.dwNumActions = 2;
+    af.dwDataSize = 8;
+    af.rgoAction = acts;
+    af.dwGenre = 0x01000000;
+    af.guidActionMap = GUID_SysKeyboard;
+
+    /* PAGE_NOACCESS af / rgoAction / user and PAGE_READONLY rgoAction */
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, (DIACTIONFORMATA *)noacc, NULL, DIDBAM_DEFAULT), E_POINTER);
+    af.rgoAction = (DIACTIONA *)noacc;
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, &af, NULL, DIDBAM_DEFAULT), E_POINTER);
+    af.rgoAction = (DIACTIONA *)ro;
+    af.dwNumActions = 1;
+    af.dwDataSize = 4;
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, &af, NULL, DIDBAM_DEFAULT), E_POINTER);
+    af.rgoAction = acts;
+    af.dwNumActions = 2;
+    af.dwDataSize = 8;
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, &af, (LPCSTR)noacc, DIDBAM_DEFAULT), E_POINTER);
+
+    /* Integer overflow guards: dwNumActions * 4 wrap (0x40000001) and dwNumActions * sizeof(DIACTION) wrap (0x06666667) */
+    af.dwNumActions = 0x40000001u;
+    af.dwDataSize = 4;
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, &af, NULL, DIDBAM_DEFAULT), DIERR_INVALIDPARAM);
+    af.dwNumActions = 0x06666667u;
+    af.dwDataSize = 0x1999999cu;
+    CHECK_HR(IDirectInputDevice8_BuildActionMap(kb, &af, NULL, DIDBAM_DEFAULT), E_POINTER);
+    af.dwNumActions = 2;
+    af.dwDataSize = 8;
+
+    /* SetActionMapA probes */
+    CHECK_HR(IDirectInputDevice8_SetActionMap(kb, (DIACTIONFORMATA *)noacc, NULL, DIDSAM_DEFAULT), E_POINTER);
+    CHECK_HR(IDirectInputDevice8_SetActionMap(kb, &af, (LPCSTR)noacc, DIDSAM_DEFAULT), E_POINTER);
+    CHECK_HR(IDirectInputDevice8_SetActionMap(kb, &af, (LPCSTR)noacc, DIDSAM_NOUSER), DI_OK);
+
+    /* EnumDevicesBySemanticsA probes */
+    CHECK_HR(IDirectInput8_EnumDevicesBySemantics(di8, NULL, (DIACTIONFORMATA *)noacc, dummy_sem_cb_a, NULL, 0), E_POINTER);
+    CHECK_HR(IDirectInput8_EnumDevicesBySemantics(di8, (LPCSTR)noacc, &af, dummy_sem_cb_a, NULL, 0), E_POINTER);
+
+    /* IDirectInput8W / IDirectInputDevice8W Wide username + probe checks */
+    IDirectInput8W *di8w = NULL;
+    CHECK_HR(IDirectInput8_QueryInterface(di8, &IID_IDirectInput8W, (void **)&di8w), S_OK);
+    if (di8w) {
+        IDirectInputDevice8W *kbw = NULL;
+        CHECK_HR(IDirectInput8_CreateDevice(di8w, &GUID_SysKeyboard, &kbw, NULL), DI_OK);
+        if (kbw) {
+            DIACTIONW actsw[2] = {
+                { 1, 0x810004c8, 0, { 0 }, { 0 }, 0, 0 },
+                { 2, 0x81000448, 0, { 0 }, { 0 }, 0, 0 },
+            };
+            DIACTIONFORMATW afw = { 0 };
+            afw.dwSize = sizeof afw;
+            afw.dwActionSize = sizeof actsw[0];
+            afw.dwNumActions = 2;
+            afw.dwDataSize = 8;
+            afw.rgoAction = actsw;
+            afw.dwGenre = 0x01000000;
+            afw.guidActionMap = GUID_SysKeyboard;
+
+            CHECK_HR(IDirectInputDevice8_BuildActionMap(kbw, &afw, (LPCWSTR)noacc, DIDBAM_DEFAULT), E_POINTER);
+            CHECK_HR(IDirectInputDevice8_BuildActionMap(kbw, &afw, L"WaveAJUser", DIDBAM_DEFAULT), DI_OK);
+            CHECK_HR(IDirectInputDevice8_SetActionMap(kbw, &afw, (LPCWSTR)noacc, DIDSAM_DEFAULT), E_POINTER);
+            CHECK_HR(IDirectInputDevice8_SetActionMap(kbw, &afw, L"WaveAJUser", DIDSAM_DEFAULT), DI_OK);
+
+            DIPROPSTRING ps;
+            memset(&ps, 0, sizeof ps);
+            ps.diph.dwSize = sizeof ps;
+            ps.diph.dwHeaderSize = sizeof ps.diph;
+            ps.diph.dwHow = DIPH_DEVICE;
+            CHECK_HR(IDirectInputDevice8_GetProperty(kbw, DIPROP_USERNAME, &ps.diph), DI_OK);
+            CHECK(wcscmp(ps.wsz, L"WaveAJUser") == 0);
+
+            /* EnumDevicesBySemanticsW probes */
+            CHECK_HR(IDirectInput8_EnumDevicesBySemantics(di8w, NULL, (DIACTIONFORMATW *)noacc, dummy_sem_cb_w, NULL, 0), E_POINTER);
+            CHECK_HR(IDirectInput8_EnumDevicesBySemantics(di8w, (LPCWSTR)noacc, &afw, dummy_sem_cb_w, NULL, 0), E_POINTER);
+
+            /* Clear user owner so we leave global state tidy */
+            CHECK_HR(IDirectInputDevice8_SetActionMap(kbw, &afw, NULL, DIDSAM_NOUSER), DI_OK);
+            IDirectInputDevice8_Release(kbw);
+        }
+        IDirectInput8_Release(di8w);
+    }
+
+    VirtualFree(ro, 0, MEM_RELEASE);
+    VirtualFree(noacc, 0, MEM_RELEASE);
+    IDirectInputDevice8_Release(kb);
+}
+
 int main(void)
 {
     WNDCLASSW wc = { 0, wproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"wave_aj_dinput" };
@@ -246,6 +372,7 @@ int main(void)
         test_sendinput_and_unacquire_reset(hwnd, di8);
         test_focus_held_acquire(hwnd, di8);
         test_action_map_validation(hwnd, di8);
+        test_action_map_probes(di8);
         IDirectInput8_Release(di8);
     }
 
