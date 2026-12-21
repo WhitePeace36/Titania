@@ -369,6 +369,7 @@ const std_svc builtins[] = {
     { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
       "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule", nullptr, 0x12C5 /* Win11 26100 */ },   /* src/taskschd_engine.cpp */
     { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "stisvc", "Windows Image Acquisition (WIA)", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k imgsvc" },
     { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
     { "Dnscache", "DNS Client", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
@@ -405,7 +406,7 @@ bool builtin_started[NBUILTIN];
 const char *builtin_account(const std_svc &b)
 {
     const char *k = strstr(b.binary, " -k ");
-    if (k && !strncasecmp(k + 4, "LocalService", 12)) return "NT AUTHORITY\\LocalService";
+    if (k && (!strncasecmp(k + 4, "LocalService", 12) || !strcasecmp(k + 4, "imgsvc"))) return "NT AUTHORITY\\LocalService";
     if (k && (!strncasecmp(k + 4, "NetworkService", 14) || !strncasecmp(k + 4, "rpcss", 5))) return "NT AUTHORITY\\NetworkService";
     return "LocalSystem";
 }
@@ -1460,7 +1461,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
  * Host -1 is services.exe (services.lock, services.pid), the hosts' parent as on Windows and Proton, started before
  * them; its own parent is System (Windows: wininit.exe, which Titania has not). Bug: every svchost.exe listed with
  * ParentProcessId 0 and no services.exe in any process list (AION 2 NCGuard's Win32_Process sweep). */
-struct host_groups { const char *cmd[NBUILTIN]; int n; };
+struct host_groups { const char *cmd[NBUILTIN]; bool autostart[NBUILTIN]; int n; };
 static const host_groups &shared_hosts()
 {
     static const host_groups g = [] {
@@ -1469,7 +1470,8 @@ static const host_groups &shared_hosts()
             if (b.type != 0x20) continue;
             int i = 0;
             while (i < r.n && strcmp(r.cmd[i], b.binary)) i++;
-            if (i == r.n) r.cmd[r.n++] = b.binary;
+            if (i == r.n) { r.cmd[r.n] = b.binary; r.autostart[r.n] = b.running; r.n++; }
+            else if (b.running) r.autostart[i] = true;
         }
         return r;
     }();
@@ -1722,7 +1724,8 @@ void tt_services_process_start(void)
 {
     if (tt_service_name || tt_session0) return;
     host_pid(-1, false);
-    for (int g = 0; g < shared_hosts().n; g++) host_pid(g, false);   /* (no wait for pids it does not need) */
+    const host_groups &hg = shared_hosts();
+    for (int g = 0; g < hg.n; g++) if (hg.autostart[g]) host_pid(g, false);   /* (no wait for pids it does not need) */
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }

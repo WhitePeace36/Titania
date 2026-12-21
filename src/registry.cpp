@@ -2575,6 +2575,27 @@ void seed_defaults()
         if (!has(mydoc, u"Attributes")) set_dword(mydoc, u"Attributes", 0xf080017du);
         if (!has(mydoc, u"CallForAttributes")) set_dword(mydoc, u"CallForAttributes", 0x00000040u);
     }
+    /* WIA Device Manager (CLSID_WiaDevMgr / CLSID_WiaDevMgr2) -> AppID LocalService=stisvc (Win11 26100) */
+    {
+        static const char kWiaAppId[] = "{A1F4E726-8CF1-11D1-BF92-0060081ED811}";
+        static const struct { const char *clsid, *name; } wia_cls[] = {
+            { "{A1F4E726-8CF1-11D1-BF92-0060081ED811}", "WIA Device Manager" },
+            { "{B6C292BC-7C88-41EE-8B54-8EC92617E599}", "WIA Device Manager 2" },
+        };
+        for (const char *view : { "Software\\Classes\\CLSID\\", "Software\\Classes\\Wow6432Node\\CLSID\\" }) {
+            for (const auto &c : wia_cls) {
+                Key *k = walk(m, utf16((std::string(view) + c.clsid).c_str()).c_str(), true);
+                if (!has(k, u"")) set_sz(k, u"", c.name);
+                if (!has(k, u"AppID")) set_sz(k, u"AppID", kWiaAppId);
+            }
+        }
+        Key *aid = walk(m, u"Software\\Classes\\AppID\\{A1F4E726-8CF1-11D1-BF92-0060081ED811}", true);
+        if (!has(aid, u"")) set_sz(aid, u"", "WIA Device Manager");
+        if (!has(aid, u"LocalService")) set_sz(aid, u"LocalService", "stisvc");
+        Key *sti_p = walk(cs001, u"Services\\stisvc\\Parameters", true);
+        if (!has(sti_p, u"ServiceDll")) set_sz(sti_p, u"ServiceDll", "%SystemRoot%\\System32\\wiaservc.dll", REG_EXPAND_SZ);
+        if (!has(sti_p, u"ServiceMain")) set_sz(sti_p, u"ServiceMain", "ServiceMain");
+    }
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", true);

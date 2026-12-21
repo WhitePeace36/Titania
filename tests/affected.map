@@ -7490,3 +7490,10 @@ src/shlwapi.cpp                ^(shlwapi|ole32|marshal_sxs_wmi_sibs_1436)\b
 tests/test_marshal_sxs_wmi_sibs_1436.c ^marshal_sxs_wmi_sibs_1436\b
 src/menu.cpp                   ^conf_menu_input_gdifont_1437\b
 tests/test_conf_menu_input_gdifont_1437.c ^conf_menu_input_gdifont_1437\b
+src/registry.cpp               ^services_schedsvc_asn1_1437\b
+src/services.cpp               ^services_schedsvc_asn1_1437\b
+src/com_runtime.cpp            ^services_schedsvc_asn1_1437\b
+src/taskschd_engine.cpp        ^services_schedsvc_asn1_1437\b
+src/rpc_rt.cpp                 ^services_schedsvc_asn1_1437\b
+src/crypt_asn1.cpp             ^services_schedsvc_asn1_1437\b
+tests/test_services_schedsvc_asn1_1437.c ^services_schedsvc_asn1_1437\b

@@ -41,6 +41,7 @@
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
 ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
+extern bool tt_sched_ensure_rpc(void) __attribute__((weak));   /* src/taskschd_engine.cpp */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 using namespace ndr;
@@ -679,8 +680,15 @@ std::string ep_prefix(const GUID &itf, uint16_t vmaj, Protseq ps)
     return "ep-" + guid_text(itf) + "-" + std::to_string(vmaj) + "-" + PROTSEQ_FILE[ps] + "-";
 }
 bool pid_alive(DWORD pid) { return pid && (!kill((pid_t)pid, 0) || errno == EPERM); }
+bool is_schedsvc_itf(const GUID &g, uint16_t vmaj)
+{
+    if (vmaj != 1) return false;
+    static const GUID kAtsvc = { 0x1ff70682, 0x0a51, 0x30e8, { 0x07, 0x6d, 0x74, 0x0b, 0xe8, 0xce, 0xe9, 0x8b } };
+    static const GUID kSchRpc = { 0x86d35949, 0x83c9, 0x4044, { 0xb4, 0x24, 0xdb, 0x36, 0x32, 0x31, 0xfd, 0x0c } };
+    return g == kAtsvc || g == kSchRpc;
+}
 /* a live registrant's endpoint for the interface */
-bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
+bool ep_lookup_once(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
 {
     std::string dir = rpc_dir();
     if (dir.empty()) return false;
@@ -725,23 +733,50 @@ bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
     closedir(d);
     return found;
 }
-DWORD resolve(Binding *b, const RPC_INTERFACE_ *itf)
+/* demand-start the Schedule service when a client resolves atsvc / ITaskSchedulerService on ncalrpc */
+bool ep_lookup_demand_start(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
 {
-    if (!b->endpoint.empty()) return 0;
-    DWORD st;
-    Protseq ps = protseq_of(b->protseq, &st);
-    if (!itf) return EPT_S_NOT_REGISTERED;
-    /* the interface's well-known endpoints first ([endpoint] in the IDL) */
-    for (unsigned i = 0; i < itf->RpcProtseqEndpointCount && itf->RpcProtseqEndpoint; i++) {
-        const RPC_PROTSEQ_ENDPOINT_ &pe = itf->RpcProtseqEndpoint[i];
-        if (pe.RpcProtocolSequence && pe.Endpoint && lower((const char *)pe.RpcProtocolSequence) == lower(b->protseq)) {
-            b->endpoint = (const char *)pe.Endpoint;
+    if (ps != PS_LRPC || !is_schedsvc_itf(itf, vmaj) || !tt_sched_ensure_rpc) return false;
+    if (!tt_sched_ensure_rpc()) return false;
+    for (int i = 0; i < 300; i++) {
+        if (ep_lookup_once(itf, vmaj, ps, ep)) return true;
+        usleep(10000);
+    }
+    return false;
+}
+bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
+{
+    if (ep_lookup_once(itf, vmaj, ps, ep)) return true;
+    return ep_lookup_demand_start(itf, vmaj, ps, ep);
+}
+/* resolve b->endpoint under b->lock, dropping b->lock before any service demand-start */
+DWORD resolve_binding(Binding *b, const RPC_INTERFACE_ *itf)
+{
+    Protseq ps = PS_NONE;
+    {
+        tt::ScopedLock l(b->lock);
+        if (!b->endpoint.empty()) return 0;
+        DWORD st = 0;
+        ps = protseq_of(b->protseq, &st);
+        if (!itf) return EPT_S_NOT_REGISTERED;
+        for (unsigned i = 0; i < itf->RpcProtseqEndpointCount && itf->RpcProtseqEndpoint; i++) {
+            const RPC_PROTSEQ_ENDPOINT_ &pe = itf->RpcProtseqEndpoint[i];
+            if (pe.RpcProtocolSequence && pe.Endpoint && lower((const char *)pe.RpcProtocolSequence) == lower(b->protseq)) {
+                b->endpoint = (const char *)pe.Endpoint;
+                return 0;
+            }
+        }
+        std::string ep;
+        if (ep_lookup_once(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) {
+            b->endpoint = ep;
             return 0;
         }
     }
     std::string ep;
-    if (!ep_lookup(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep)) return EPT_S_NOT_REGISTERED;
-    b->endpoint = ep;
+    if (!ep_lookup_demand_start(itf->InterfaceId.guid, itf->InterfaceId.ver.major, ps, &ep))
+        return EPT_S_NOT_REGISTERED;
+    tt::ScopedLock l(b->lock);
+    if (b->endpoint.empty()) b->endpoint = ep;
     return 0;
 }
 
@@ -776,10 +811,9 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, 
     uint64_t assoc;
     *fd = -1;
     if (reused) *reused = false;
+    if (DWORD st = resolve_binding(b, itf)) return st;
     {
         tt::ScopedLock l(b->lock);
-        DWORD st = resolve(b, itf);
-        if (st) return st;
         if (!b->idle.empty()) { *fd = b->idle.back(); b->idle.pop_back(); if (reused) *reused = true; }
         protseq = b->protseq;
         addr = b->addr;
@@ -1253,8 +1287,7 @@ static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
 {
     BindingRef b = binding_acquire(h);
     if (!b || b->server) return RPC_S_INVALID_BINDING;
-    tt::ScopedLock l(b->lock);
-    return (LONG)resolve(b.p, itf);
+    return (LONG)resolve_binding(b.p, itf);
 }
 
 /* ------------------------------------------------------------------ exports: the server */

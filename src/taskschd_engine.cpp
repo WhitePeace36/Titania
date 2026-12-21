@@ -18,6 +18,7 @@
  * only while the prefix has a session, never through host cron or systemd.
  */
 #include "taskschd.h"
+#include "ndr.h"
 #include "proclist.h"
 #include "util/fd_io.h"
 #include "util/poll_eintr.h"
@@ -115,6 +116,11 @@ constexpr const char *PROTO_TAG = "tts2";
 } // namespace
 
 bool tt_sched_running(void) { return engine_running(); }   /* services.cpp: StartService("Schedule") */
+bool tt_sched_ensure_rpc(void)                             /* rpc_rt.cpp: demand-start Schedule on RPC lookup */
+{
+    if (engine_running()) return true;
+    return tt_service_demand_start("Schedule", {}, engine_running, true);
+}
 
 std::string ts::request(const std::string &line, bool start)
 {
@@ -613,10 +619,1090 @@ WINAPI DWORD control(DWORD code, DWORD, void *, void *)
     return code == 4 ? 0 : 120;   /* INTERROGATE; ERROR_CALL_NOT_IMPLEMENTED */
 }
 
+/* ================================================================== schedsvc RPC (atsvc & ITaskSchedulerService) */
+struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
+
+static constexpr DWORD APE_AT_ID_NOT_FOUND_ = 0x00000ede;
+static constexpr DWORD SCH_FLAG_STATE_      = 0x10000000;
+static constexpr DWORD TASK_STATE_UNKNOWN_  = 0;
+static constexpr DWORD TASK_STATE_DISABLED_ = 1;
+static constexpr DWORD TASK_STATE_READY_    = 3;
+static constexpr DWORD TASK_STATE_RUNNING_  = 4;
+static constexpr HRESULT E_ACCESSDENIED_HR  = (HRESULT)0x80070005;
+
+struct NdrReader {
+    const uint8_t *buf;
+    size_t len, pos = 0;
+    bool ok = true;
+    NdrReader(const void *p, size_t n) : buf((const uint8_t *)p), len(n) { if (!p && n) ok = false; }
+    bool align(size_t a) {
+        if (!ok) return false;
+        size_t n = (pos + a - 1) & ~(a - 1);
+        if (n < pos || n > len) { ok = false; return false; }
+        pos = n;
+        return true;
+    }
+    bool bytes(void *dst, size_t n) {
+        if (!ok || n > len - pos) { ok = false; return false; }
+        if (n) memcpy(dst, buf + pos, n);
+        pos += n;
+        return true;
+    }
+    uint8_t u8() { uint8_t v = 0; bytes(&v, 1); return v; }
+    uint16_t u16() { uint16_t v = 0; align(2); bytes(&v, 2); return v; }
+    uint32_t u32() { uint32_t v = 0; align(4); bytes(&v, 4); return v; }
+    GUID guid() { GUID g = {}; align(4); bytes(&g, sizeof g); return g; }
+    SYSTEMTIME_ systime() { SYSTEMTIME_ st = {}; align(2); bytes(&st, sizeof st); return st; }
+    bool wstring(std::string *out) {
+        out->clear();
+        uint32_t mx = u32(), off = u32(), act = u32();
+        if (!ok || act > mx || off > mx - act || act > 0x100000u) { ok = false; return false; }
+        size_t byte_len = (size_t)act * 2;
+        if (byte_len > len - pos) { ok = false; return false; }
+        std::vector<WCHAR> w(act + 1, 0);
+        if (byte_len) memcpy(w.data(), buf + pos, byte_len);
+        pos += byte_len;
+        char *s = tt_w2u(w.data(), -1);
+        if (s) { *out = s; free(s); }
+        return true;
+    }
+    bool unique_wstring(bool *present, std::string *out) {
+        uint32_t ref = u32();
+        if (!ok) return false;
+        if (!ref) { if (present) *present = false; out->clear(); return true; }
+        if (present) *present = true;
+        return wstring(out);
+    }
+};
+
+struct NdrWriter {
+    std::vector<uint8_t> buf;
+    uint32_t next_ref = 0x00020000u;
+    uint32_t new_ref() { uint32_t r = next_ref; next_ref += 4; return r; }
+    void align(size_t a) { while (buf.size() & (a - 1)) buf.push_back(0); }
+    void bytes(const void *src, size_t n) {
+        if (!n) return;
+        const uint8_t *p = (const uint8_t *)src;
+        buf.insert(buf.end(), p, p + n);
+    }
+    void u8(uint8_t v) { buf.push_back(v); }
+    void u16(uint16_t v) { align(2); bytes(&v, 2); }
+    void u32(uint32_t v) { align(4); bytes(&v, 4); }
+    void guid(const GUID &g) { align(4); bytes(&g, sizeof g); }
+    void systime(const SYSTEMTIME_ &st) { align(2); bytes(&st, sizeof st); }
+    void wstring(const std::string &s) {
+        WCHAR *w = tt_u2w(s.c_str(), -1);
+        size_t n = w ? tt_wcslen(w) : 0;
+        uint32_t cnt = (uint32_t)(n + 1);
+        u32(cnt); u32(0); u32(cnt);
+        if (w) { bytes(w, (size_t)cnt * 2); free(w); }
+        else { WCHAR nul = 0; bytes(&nul, 2); }
+    }
+    void unique_wstring(const std::string *s) {
+        if (!s) { u32(0); return; }
+        u32(new_ref());
+        wstring(*s);
+    }
+};
+
+void rpc_raise(DWORD code)
+{
+    fn<void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *)>("kernel32", "RaiseException")(code, 0, 0, nullptr);
+}
+void rpc_send_reply(RPC_MESSAGE_ *msg, const NdrWriter &w)
+{
+    msg->BufferLength = (unsigned)w.buf.size();
+    if (fn<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcGetBuffer")(msg) != 0) {
+        rpc_raise(ndr::RPC_S_OUT_OF_MEMORY);
+        return;
+    }
+    if (!w.buf.empty()) memcpy(msg->Buffer, w.buf.data(), w.buf.size());
+}
+bool rpc_valid_sddl(const std::string &sd)
+{
+    if (sd.empty()) return true;
+    if (sd.size() > 65536) return false;
+    for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
+    if (sd.find(':') == std::string::npos) return false;
+    void *raw = nullptr; ULONG len = 0;
+    auto cvt = fn<BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *)>("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+    if (!cvt || !cvt(sd.c_str(), 1, &raw, &len)) return false;
+    if (raw) fn<void *(WINAPI *)(void *)>("kernel32", "LocalFree")(raw);
+    return true;
+}
+void time_to_systime(time_t t, SYSTEMTIME_ *out)
+{
+    memset(out, 0, sizeof *out);
+    if (t <= 0) return;
+    struct tm tm = {};
+    if (!localtime_r(&t, &tm)) return;
+    out->wYear = (WORD)(tm.tm_year + 1900);
+    out->wMonth = (WORD)(tm.tm_mon + 1);
+    out->wDayOfWeek = (WORD)tm.tm_wday;
+    out->wDay = (WORD)tm.tm_mday;
+    out->wHour = (WORD)tm.tm_hour;
+    out->wMinute = (WORD)tm.tm_min;
+    out->wSecond = (WORD)tm.tm_sec;
+}
+time_t systime_to_time(const SYSTEMTIME_ &st)
+{
+    if (st.wYear < 1970 || st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1 || st.wDay > 31) return 0;
+    struct tm tm = {};
+    tm.tm_year = (int)st.wYear - 1900;
+    tm.tm_mon = (int)st.wMonth - 1;
+    tm.tm_mday = (int)st.wDay;
+    tm.tm_hour = (int)st.wHour;
+    tm.tm_min = (int)st.wMinute;
+    tm.tm_sec = (int)st.wSecond;
+    tm.tm_isdst = -1;
+    time_t t = mktime(&tm);
+    return t > 0 ? t : 0;
+}
+bool parse_guid_str(const std::string &s, GUID *g)
+{
+    std::string t = s;
+    if (t.size() >= 2 && t.front() == '{' && t.back() == '}') t = t.substr(1, t.size() - 2);
+    return fn<LONG (WINAPI *)(const char *, GUID *)>("rpcrt4", "UuidFromStringA")(t.c_str(), g) == 0;
+}
+std::string format_guid_braced(const GUID &g)
+{
+    char b[48];
+    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3,
+             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    return b;
+}
+
+/* ---- atsvc (1ff70682-0a51-30e8-076d-740be8cee98b v1.0) ---- */
+struct AtJob {
+    DWORD id = 0;
+    DWORD job_time = 0;
+    DWORD days_of_month = 0;
+    uint8_t days_of_week = 0;
+    uint8_t flags = 0;
+    std::string command;
+};
+pthread_mutex_t g_at_lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<DWORD, AtJob> *g_at_jobs;
+DWORD g_at_next_id = 1;
+
+void ensure_at_jobs_locked() { if (!g_at_jobs) g_at_jobs = new std::map<DWORD, AtJob>; }
+
+WINAPI void rpc_NetrJobAdd(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string server, cmd;
+    bool has_srv = false;
+    if (!r.unique_wstring(&has_srv, &server)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t jtime = r.u32(), dom = r.u32();
+    uint8_t dow = r.u8(), fl = r.u8();
+    uint32_t cmd_ref = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    if (cmd_ref && !r.wstring(&cmd)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    DWORD job_id = 0, err = 0;
+    if (!cmd_ref || cmd.empty()) {
+        err = 87 /* ERROR_INVALID_PARAMETER */;
+    } else {
+        tt::ScopedLock lk(g_at_lock);
+        ensure_at_jobs_locked();
+        if (g_at_jobs->size() >= 4096) {
+            err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+        } else {
+            if (!g_at_next_id) g_at_next_id = 1;
+            while (g_at_jobs->count(g_at_next_id)) { if (!++g_at_next_id) g_at_next_id = 1; }
+            job_id = g_at_next_id++;
+            (*g_at_jobs)[job_id] = AtJob{ job_id, jtime, dom, dow, fl, cmd };
+        }
+    }
+    NdrWriter w;
+    w.u32(job_id);
+    w.u32(err);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_NetrJobDel(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string server;
+    if (!r.unique_wstring(nullptr, &server)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t min_id = r.u32(), max_id = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    DWORD err = APE_AT_ID_NOT_FOUND_;
+    if (min_id <= max_id) {
+        tt::ScopedLock lk(g_at_lock);
+        ensure_at_jobs_locked();
+        bool deleted = false;
+        for (auto it = g_at_jobs->lower_bound(min_id); it != g_at_jobs->end() && it->first <= max_id; ) {
+            it = g_at_jobs->erase(it);
+            deleted = true;
+        }
+        if (deleted) err = 0;
+    }
+    NdrWriter w;
+    w.u32(err);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_NetrJobEnum(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string server;
+    if (!r.unique_wstring(nullptr, &server)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t in_cnt = r.u32(), in_buf_ref = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    if (in_buf_ref) {
+        uint32_t mx = r.u32();
+        if (!r.ok || mx != in_cnt || mx > 65536u) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        std::vector<uint32_t> refs(mx);
+        for (uint32_t i = 0; i < mx; i++) {
+            r.u32(); r.u32(); r.u32(); r.u8(); r.u8(); refs[i] = r.u32();
+            if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        }
+        std::string tmp;
+        for (uint32_t i = 0; i < mx; i++) if (refs[i] && !r.wstring(&tmp)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    }
+    uint32_t pref_max = r.u32();
+    uint32_t resume_ref = r.u32(), resume = 0;
+    if (resume_ref) resume = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::vector<AtJob> all;
+    {
+        tt::ScopedLock lk(g_at_lock);
+        ensure_at_jobs_locked();
+        for (const auto &kv : *g_at_jobs) all.push_back(kv.second);
+    }
+    uint32_t total = (uint32_t)all.size();
+    std::vector<AtJob> out;
+    size_t used = 0;
+    bool more = false;
+    for (uint32_t i = resume; i < total; i++) {
+        size_t est = 32 + (all[i].command.size() + 1) * 2;
+        if (pref_max != 0xFFFFFFFFu && !out.empty() && used + est > pref_max) { more = true; break; }
+        out.push_back(all[i]);
+        used += est;
+    }
+    uint32_t next_resume = more ? (resume + (uint32_t)out.size()) : 0;
+    DWORD err = more ? 234u /* ERROR_MORE_DATA */ : 0u;
+
+    NdrWriter w;
+    w.u32((uint32_t)out.size());
+    if (out.empty()) {
+        w.u32(0);
+    } else {
+        w.u32(w.new_ref());
+        w.u32((uint32_t)out.size());
+        for (const auto &j : out) {
+            w.u32(j.id);
+            w.u32(j.job_time);
+            w.u32(j.days_of_month);
+            w.u8(j.days_of_week);
+            w.u8(j.flags);
+            w.u32(w.new_ref());
+        }
+        for (const auto &j : out) w.wstring(j.command);
+    }
+    w.u32(total);
+    if (resume_ref) { w.u32(w.new_ref()); w.u32(next_resume); }
+    else w.u32(0);
+    w.u32(err);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_NetrJobGetInfo(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string server;
+    if (!r.unique_wstring(nullptr, &server)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t job_id = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    AtJob job;
+    bool found = false;
+    {
+        tt::ScopedLock lk(g_at_lock);
+        ensure_at_jobs_locked();
+        auto it = g_at_jobs->find(job_id);
+        if (it != g_at_jobs->end()) { job = it->second; found = true; }
+    }
+    NdrWriter w;
+    if (!found) {
+        w.u32(0);
+        w.u32(APE_AT_ID_NOT_FOUND_);
+    } else {
+        w.u32(w.new_ref());
+        w.u32(job.job_time);
+        w.u32(job.days_of_month);
+        w.u8(job.days_of_week);
+        w.u8(job.flags);
+        w.u32(w.new_ref());
+        w.wstring(job.command);
+        w.u32(0);
+    }
+    rpc_send_reply(msg, w);
+}
+
+/* ---- ITaskSchedulerService (86d35949-83c9-4044-b424-db363231fd0c v1.0) ---- */
+void write_task_names(NdrWriter &w, const std::vector<std::string> &names)
+{
+    w.u32((uint32_t)names.size());
+    if (names.empty()) { w.u32(0); return; }
+    w.u32(w.new_ref());
+    w.u32((uint32_t)names.size());
+    for (size_t i = 0; i < names.size(); i++) w.u32(w.new_ref());
+    for (const auto &s : names) w.wstring(s);
+}
+
+WINAPI void rpc_SchRpcHighestVersion(RPC_MESSAGE_ *msg)
+{
+    NdrWriter w;
+    w.u32(0x00010006u); /* Win10 1709+ / Win11 */
+    w.u32((uint32_t)S_OK);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcRegisterTask(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    bool has_path = false, has_sddl = false;
+    std::string path, xml, sddl, usr;
+    if (!r.unique_wstring(&has_path, &path) || !r.wstring(&xml)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32();
+    if (!r.unique_wstring(&has_sddl, &sddl)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t logon_type = r.u32(), n_creds = r.u32(), creds_ref = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    if (creds_ref) {
+        uint32_t mx = r.u32();
+        if (!r.ok || mx != n_creds || mx > 256u) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        std::vector<std::pair<uint32_t, uint32_t>> crefs(mx);
+        for (uint32_t i = 0; i < mx; i++) {
+            crefs[i].first = r.u32();
+            crefs[i].second = r.u32();
+            r.u32(); /* flags */
+            if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        }
+        for (uint32_t i = 0; i < mx; i++) {
+            std::string u, pw;
+            if (crefs[i].first && !r.wstring(&u)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+            if (crefs[i].second && !r.wstring(&pw)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+            if (i == 0 && !u.empty()) usr = u;
+        }
+    }
+
+    std::string actual;
+    Node *task = nullptr;
+    HRESULT hr = parse_task(xml, &task);
+    if (hr == S_OK) {
+        hr = register_task("\\", has_path ? path : "", task, (LONG)flags, usr, (int)logon_type, has_sddl ? sddl : "", &actual);
+        node_unref(task);
+    }
+    NdrWriter w;
+    if (hr == S_OK && !(flags & 1u /* TASK_VALIDATE_ONLY */) && !actual.empty())
+        w.unique_wstring(&actual);
+    else
+        w.unique_wstring(nullptr);
+    w.u32(0); /* xml_error_info = NULL */
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcRetrieveTask(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path, langs;
+    if (!r.wstring(&path) || !r.wstring(&langs)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    (void)r.u32(); /* *n_languages */
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    std::string xml;
+    if (hr == S_OK) {
+        if (parts.empty()) hr = TS_HR_WIN32(2);
+        else {
+            bool is_dir = false;
+            std::string h = host_path(parts, &is_dir);
+            if (h.empty() || is_dir) hr = TS_HR_WIN32(2);
+            else {
+                Node *t = nullptr;
+                hr = load_task(h, &t);
+                if (hr == S_OK) { xml = write_xml(t); node_unref(t); }
+            }
+        }
+    }
+    NdrWriter w;
+    w.unique_wstring(hr == S_OK ? &xml : nullptr);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcCreateFolder(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path, sddl;
+    bool has_sddl = false;
+    if (!r.wstring(&path) || !r.unique_wstring(&has_sddl, &sddl)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    HRESULT hr = S_OK;
+    if (flags != 0 || (has_sddl && !rpc_valid_sddl(sddl))) {
+        hr = E_INVALIDARG;
+    } else {
+        std::vector<std::string> parts;
+        hr = split_path("\\", path, &parts);
+        if (hr == S_OK) {
+            if (parts.empty()) {
+                hr = TS_HR_WIN32(183 /* ERROR_ALREADY_EXISTS */);
+            } else {
+                bool is_dir = false;
+                std::string existing = host_path(parts, &is_dir);
+                if (!existing.empty()) {
+                    hr = TS_HR_WIN32(183 /* ERROR_ALREADY_EXISTS */);
+                } else {
+                    std::string at = tasks_dir();
+                    if (at.empty()) hr = TS_HR_WIN32(206);
+                    for (size_t i = 0; hr == S_OK && i < parts.size(); i++) {
+                        std::vector<std::string> sub(parts.begin(), parts.begin() + (long)i + 1);
+                        std::string x = host_path(sub, &is_dir);
+                        if (!x.empty() && !is_dir) { hr = TS_HR_WIN32(3 /* ERROR_PATH_NOT_FOUND */); break; }
+                        if (x.empty()) {
+                            x = at + "/" + parts[i];
+                            if (mkdir(x.c_str(), 0755) && errno != EEXIST) { hr = TS_HR_WIN32(5); break; }
+                        } else {
+                            parts[i] = sub[i];
+                        }
+                        at = x;
+                    }
+                    if (hr == S_OK && has_sddl && !sddl.empty()) set_folder_sd(join_path(parts), sddl);
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcSetSecurity(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path, sddl;
+    if (!r.wstring(&path) || !r.wstring(&sddl)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32();
+    (void)flags;
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    HRESULT hr = S_OK;
+    if (!rpc_valid_sddl(sddl)) {
+        hr = E_INVALIDARG;
+    } else {
+        std::vector<std::string> parts;
+        hr = split_path("\\", path, &parts);
+        if (hr == S_OK) {
+            bool is_dir = false;
+            std::string h = host_path(parts, &is_dir);
+            if (h.empty()) hr = TS_HR_WIN32(2);
+            else if (is_dir) { if (!set_folder_sd(join_path(parts), sddl)) hr = TS_HR_WIN32(5); }
+            else {
+                std::string tp = join_path(parts);
+                hr = may_change(tp);
+                if (hr == S_OK) {
+                    StateLock lk;
+                    TaskState st = load_state(tp);
+                    st.sd = sddl;
+                    if (!save_state(tp, st)) hr = TS_HR_WIN32(5);
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcGetSecurity(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    (void)r.u32(); /* flags */
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    std::string sd;
+    if (hr == S_OK) {
+        bool is_dir = false;
+        std::string h = host_path(parts, &is_dir);
+        if (h.empty()) hr = TS_HR_WIN32(2);
+        else {
+            std::string tp = join_path(parts);
+            sd = is_dir ? folder_sd(tp) : load_state(tp).sd;
+            if (sd.empty()) sd = "D:AI(A;;FA;;;BA)(A;;FA;;;SY)";
+        }
+    }
+    NdrWriter w;
+    w.unique_wstring(hr == S_OK ? &sd : nullptr);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+void schrpc_enum_common(RPC_MESSAGE_ *msg, bool want_dirs)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32(), start_index = r.u32(), n_req = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::vector<std::string> out;
+    HRESULT hr = S_OK;
+    if (flags & ~1u /* TASK_ENUM_HIDDEN */) {
+        hr = E_INVALIDARG;
+    } else {
+        std::vector<std::string> parts;
+        hr = split_path("\\", path, &parts);
+        if (hr == S_OK) {
+            bool is_dir = false;
+            std::string h = host_path(parts, &is_dir);
+            if (h.empty() || !is_dir) {
+                hr = TS_HR_WIN32(2 /* ERROR_FILE_NOT_FOUND */);
+            } else {
+                std::vector<std::string> items;
+                if (want_dirs) {
+                    list_dir(h, &items, nullptr);
+                } else {
+                    std::vector<std::string> files;
+                    list_dir(h, nullptr, &files);
+                    for (const auto &fn_name : files) {
+                        if (!(flags & 1u)) {
+                            Node *t = nullptr;
+                            if (load_task(h + "/" + fn_name, &t) == S_OK) {
+                                bool hidden = setting(t, "Hidden", false);
+                                node_unref(t);
+                                if (hidden) continue;
+                            }
+                        }
+                        items.push_back(fn_name);
+                    }
+                }
+                std::sort(items.begin(), items.end());
+                uint32_t total = (uint32_t)items.size();
+                if (start_index >= total) {
+                    hr = (start_index == 0) ? S_OK : S_FALSE;
+                } else {
+                    uint32_t avail = total - start_index;
+                    uint32_t take = (n_req == 0 || avail < n_req) ? avail : n_req;
+                    out.assign(items.begin() + start_index, items.begin() + start_index + take);
+                    start_index += take;
+                    hr = (n_req == 0 || avail < n_req) ? S_OK : S_FALSE;
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32(start_index);
+    write_task_names(w, out);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+WINAPI void rpc_SchRpcEnumFolders(RPC_MESSAGE_ *msg) { schrpc_enum_common(msg, true); }
+WINAPI void rpc_SchRpcEnumTasks(RPC_MESSAGE_ *msg) { schrpc_enum_common(msg, false); }
+
+WINAPI void rpc_SchRpcEnumInstances(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    bool has_path = false;
+    std::string path;
+    if (!r.unique_wstring(&has_path, &path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    (void)r.u32(); /* flags */
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::string filter;
+    HRESULT hr = S_OK;
+    if (has_path && !path.empty()) {
+        std::vector<std::string> parts;
+        hr = split_path("\\", path, &parts);
+        if (hr == S_OK) filter = join_path(parts);
+    }
+    std::vector<GUID> guids;
+    if (hr == S_OK) {
+        for (const auto &in : instances(filter)) {
+            GUID g = {};
+            if (parse_guid_str(in.guid, &g)) guids.push_back(g);
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)guids.size());
+    if (guids.empty()) { w.u32(0); }
+    else {
+        w.u32(w.new_ref());
+        w.u32((uint32_t)guids.size());
+        for (const auto &g : guids) w.guid(g);
+    }
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcGetInstanceInfo(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    GUID want = r.guid();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::string want_s = format_guid_braced(want);
+    bool found = false;
+    Instance inst;
+    for (const auto &in : instances("")) {
+        if (!strcasecmp(in.guid.c_str(), want_s.c_str())) { inst = in; found = true; break; }
+    }
+    NdrWriter w;
+    if (!found) {
+        w.unique_wstring(nullptr); /* path */
+        w.u32(TASK_STATE_UNKNOWN_);
+        w.unique_wstring(nullptr); /* action */
+        w.unique_wstring(nullptr); /* info */
+        w.u32(0); w.u32(0);        /* n_instances, instances */
+        w.u32(0);                  /* pid */
+        w.u32((uint32_t)SCHED_E_TASK_NOT_RUNNING);
+    } else {
+        std::string empty;
+        w.unique_wstring(&inst.path);
+        w.u32(TASK_STATE_RUNNING_);
+        w.unique_wstring(&inst.action);
+        w.unique_wstring(&empty);
+        w.u32(1); w.u32(w.new_ref()); w.u32(1); w.guid(want);
+        w.u32(inst.pid);
+        w.u32((uint32_t)S_OK);
+    }
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcStopInstance(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    GUID g = r.guid();
+    (void)r.u32(); /* flags */
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::string rep = request("stopi\t" + format_guid_braced(g), false);
+    HRESULT hr = S_OK;
+    if (rep.empty()) hr = SCHED_E_SERVICE_NOT_RUNNING;
+    else if (!rep.compare(0, 4, "err\t")) hr = (HRESULT)strtoul(rep.c_str() + 4, nullptr, 16);
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcStop(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    bool has_path = false;
+    std::string path;
+    if (!r.unique_wstring(&has_path, &path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    (void)r.u32(); /* flags */
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    HRESULT hr = S_OK;
+    if (has_path && !path.empty()) {
+        std::vector<std::string> parts;
+        hr = split_path("\\", path, &parts);
+        if (hr == S_OK) hr = stop_task(join_path(parts));
+    } else {
+        for (const auto &in : instances("")) stop_task(in.path);
+    }
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcRun(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path, user;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t n_args = r.u32(), args_ref = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    std::vector<std::string> args;
+    if (args_ref) {
+        uint32_t mx = r.u32();
+        if (!r.ok || mx != n_args || mx > 256u) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        std::vector<uint32_t> refs(mx);
+        for (uint32_t i = 0; i < mx; i++) refs[i] = r.u32();
+        if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        for (uint32_t i = 0; i < mx; i++) {
+            std::string a;
+            if (refs[i] && !r.wstring(&a)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+            args.push_back(a);
+        }
+    }
+    uint32_t flags = r.u32();
+    (void)r.u32(); /* session_id */
+    if (!r.unique_wstring(nullptr, &user) || !r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    GUID g = {};
+    std::string gs;
+    HRESULT hr = run_task(path, (LONG)flags, args, &gs);
+    if (hr == S_OK && !gs.empty()) parse_guid_str(gs, &g);
+    NdrWriter w;
+    w.guid(g);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcDelete(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    HRESULT hr = S_OK;
+    if (flags != 0) {
+        hr = E_INVALIDARG;
+    } else if (path.empty() || path == "\\") {
+        hr = E_ACCESSDENIED_HR;
+    } else {
+        std::vector<std::string> parts;
+        hr = split_path("\\", path, &parts);
+        if (hr == S_OK) {
+            if (parts.empty()) {
+                hr = E_ACCESSDENIED_HR;
+            } else {
+                bool is_dir = false;
+                std::string h = host_path(parts, &is_dir);
+                if (h.empty()) {
+                    hr = TS_HR_WIN32(2 /* ERROR_FILE_NOT_FOUND */);
+                } else if (is_dir) {
+                    std::vector<std::string> d, f;
+                    list_dir(h, &d, &f);
+                    if (!d.empty() || !f.empty()) hr = TS_HR_WIN32(145 /* ERROR_DIR_NOT_EMPTY */);
+                    else if (rmdir(h.c_str())) hr = TS_HR_WIN32(5);
+                    else set_folder_sd(join_path(parts), "");
+                } else {
+                    hr = delete_task("\\", join_path(parts));
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcRename(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path, new_name;
+    if (!r.wstring(&path) || !r.wstring(&new_name)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    HRESULT hr = S_OK;
+    if (flags != 0) {
+        hr = E_INVALIDARG;
+    } else {
+        std::vector<std::string> src_p, dst_p;
+        hr = split_path("\\", path, &src_p);
+        if (hr == S_OK && src_p.empty()) hr = E_ACCESSDENIED_HR;
+        if (hr == S_OK) {
+            std::vector<std::string> parent(src_p.begin(), src_p.end() - 1);
+            hr = split_path(join_path(parent), new_name, &dst_p);
+            if (hr == S_OK && dst_p.empty()) hr = E_INVALIDARG;
+        }
+        if (hr == S_OK) {
+            bool sdir = false, ddir = false;
+            std::string sh = host_path(src_p, &sdir);
+            if (sh.empty()) hr = TS_HR_WIN32(2);
+            else if (!host_path(dst_p, &ddir).empty()) hr = TS_HR_WIN32(183);
+            else {
+                std::vector<std::string> dparent(dst_p.begin(), dst_p.end() - 1);
+                bool dpdir = false;
+                std::string dph = host_path(dparent, &dpdir);
+                if (dph.empty() || !dpdir) hr = TS_HR_WIN32(3);
+                else {
+                    std::string dh = dph + "/" + dst_p.back();
+                    std::string old_tp = join_path(src_p), new_tp = join_path(dst_p);
+                    if (!sdir && (hr = may_change(old_tp)) != S_OK) {}
+                    else if (rename(sh.c_str(), dh.c_str())) hr = TS_HR_WIN32(5);
+                    else if (!sdir) {
+                        StateLock lk;
+                        TaskState st = load_state(old_tp);
+                        save_state(new_tp, st);
+                        drop_state(old_tp);
+                        update_armed();
+                        request("reload", false);
+                    }
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcScheduledRuntimes(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t start_ref = r.u32();
+    SYSTEMTIME_ st_start = {};
+    if (start_ref) st_start = r.systime();
+    uint32_t end_ref = r.u32();
+    SYSTEMTIME_ st_end = {};
+    if (end_ref) st_end = r.systime();
+    (void)r.u32(); /* flags */
+    uint32_t n_req = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::vector<SYSTEMTIME_> times;
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    if (hr == S_OK) {
+        bool is_dir = false;
+        std::string h = host_path(parts, &is_dir);
+        if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
+        else {
+            Node *t = nullptr;
+            hr = load_task(h, &t);
+            if (hr == S_OK) {
+                time_t cur = start_ref ? systime_to_time(st_start) : time(nullptr);
+                time_t lim = end_ref ? systime_to_time(st_end) : 0;
+                uint32_t cap = std::min(n_req ? n_req : 64u, 256u);
+                if (Node *tr = find(t, "Triggers")) {
+                    while (times.size() < cap) {
+                        time_t best = 0;
+                        for (Node *k : tr->kids) {
+                            time_t nx = next_fire(k, cur);
+                            if (nx && (!lim || nx <= lim) && (!best || nx < best)) best = nx;
+                        }
+                        if (!best) break;
+                        SYSTEMTIME_ out_st;
+                        time_to_systime(best, &out_st);
+                        times.push_back(out_st);
+                        cur = best + 1;
+                    }
+                }
+                node_unref(t);
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)times.size());
+    if (times.empty()) { w.u32(0); }
+    else {
+        w.u32(w.new_ref());
+        w.u32((uint32_t)times.size());
+        for (const auto &st : times) w.systime(st);
+    }
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcGetLastRunInfo(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path) || !r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    SYSTEMTIME_ last_st = {};
+    DWORD last_rc = 0;
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    if (hr == S_OK) {
+        bool is_dir = false;
+        std::string h = host_path(parts, &is_dir);
+        if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
+        else {
+            TaskState st = load_state(join_path(parts));
+            time_to_systime(st.last_run, &last_st);
+            last_rc = (DWORD)st.result;
+        }
+    }
+    NdrWriter w;
+    w.systime(last_st);
+    w.u32(last_rc);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcGetTaskInfo(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t flags = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    DWORD enabled = 0, state = TASK_STATE_UNKNOWN_;
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    if (hr == S_OK) {
+        bool is_dir = false;
+        std::string h = host_path(parts, &is_dir);
+        if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2 /* ERROR_FILE_NOT_FOUND */);
+        else {
+            Node *t = nullptr;
+            hr = load_task(h, &t);
+            if (hr == S_OK) {
+                bool on = setting(t, "Enabled", true);
+                node_unref(t);
+                enabled = on ? 1u : 0u;
+                if (flags & SCH_FLAG_STATE_) {
+                    if (!instances(join_path(parts)).empty()) state = TASK_STATE_RUNNING_;
+                    else state = on ? TASK_STATE_READY_ : TASK_STATE_DISABLED_;
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32(enabled);
+    w.u32(state);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcGetNumberOfMissedRuns(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path) || !r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    DWORD runs = 0;
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    if (hr == S_OK) {
+        bool is_dir = false;
+        std::string h = host_path(parts, &is_dir);
+        if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
+        else runs = (DWORD)load_state(join_path(parts)).missed;
+    }
+    NdrWriter w;
+    w.u32(runs);
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+WINAPI void rpc_SchRpcEnableTask(RPC_MESSAGE_ *msg)
+{
+    NdrReader r(msg->Buffer, msg->BufferLength);
+    std::string path;
+    if (!r.wstring(&path)) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+    uint32_t enabled = r.u32();
+    if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+
+    std::vector<std::string> parts;
+    HRESULT hr = split_path("\\", path, &parts);
+    if (hr == S_OK) {
+        bool is_dir = false;
+        std::string h = host_path(parts, &is_dir);
+        if (parts.empty() || h.empty() || is_dir) hr = TS_HR_WIN32(2);
+        else {
+            std::string tp = join_path(parts);
+            hr = may_change(tp);
+            if (hr == S_OK) {
+                Node *t = nullptr;
+                hr = load_task(h, &t);
+                if (hr == S_OK) {
+                    set_text(t, "Settings/Enabled", enabled ? "true" : "false");
+                    if (!save_task(h, t)) hr = TS_HR_WIN32(5);
+                    else { update_armed(); request("reload", false); }
+                    node_unref(t);
+                }
+            }
+        }
+    }
+    NdrWriter w;
+    w.u32((uint32_t)hr);
+    rpc_send_reply(msg, w);
+}
+
+RPC_DISPATCH_FUNCTION_ atsvc_procs[] = {
+    rpc_NetrJobAdd, rpc_NetrJobDel, rpc_NetrJobEnum, rpc_NetrJobGetInfo,
+};
+RPC_DISPATCH_TABLE_ atsvc_dispatch = { 4, atsvc_procs, 0 };
+RPC_INTERFACE_ atsvc_ifspec = {
+    sizeof(RPC_INTERFACE_),
+    { { 0x1ff70682, 0x0a51, 0x30e8, { 0x07, 0x6d, 0x74, 0x0b, 0xe8, 0xce, 0xe9, 0x8b } }, { 1, 0 } },
+    { { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } }, { 2, 0 } },
+    &atsvc_dispatch, 0, nullptr, nullptr, nullptr, 0
+};
+
+RPC_DISPATCH_FUNCTION_ schrpc_procs[] = {
+    rpc_SchRpcHighestVersion, rpc_SchRpcRegisterTask, rpc_SchRpcRetrieveTask, rpc_SchRpcCreateFolder,
+    rpc_SchRpcSetSecurity, rpc_SchRpcGetSecurity, rpc_SchRpcEnumFolders, rpc_SchRpcEnumTasks,
+    rpc_SchRpcEnumInstances, rpc_SchRpcGetInstanceInfo, rpc_SchRpcStopInstance, rpc_SchRpcStop,
+    rpc_SchRpcRun, rpc_SchRpcDelete, rpc_SchRpcRename, rpc_SchRpcScheduledRuntimes,
+    rpc_SchRpcGetLastRunInfo, rpc_SchRpcGetTaskInfo, rpc_SchRpcGetNumberOfMissedRuns, rpc_SchRpcEnableTask,
+};
+RPC_DISPATCH_TABLE_ schrpc_dispatch = { 20, schrpc_procs, 0 };
+RPC_INTERFACE_ schrpc_ifspec = {
+    sizeof(RPC_INTERFACE_),
+    { { 0x86d35949, 0x83c9, 0x4044, { 0xb4, 0x24, 0xdb, 0x36, 0x32, 0x31, 0xfd, 0x0c } }, { 1, 0 } },
+    { { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } }, { 2, 0 } },
+    &schrpc_dispatch, 0, nullptr, nullptr, nullptr, 0
+};
+
+void *g_rpc_bindings = nullptr;
+bool g_rpc_started = false;
+
+void sched_rpc_start()
+{
+    auto use_ep = fn<LONG (WINAPI *)(const char *, unsigned, const char *, void *)>("rpcrt4", "RpcServerUseProtseqEpA");
+    auto use_ps = fn<LONG (WINAPI *)(const char *, unsigned, void *)>("rpcrt4", "RpcServerUseProtseqA");
+    auto reg_if = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, const GUID *, void *)>("rpcrt4", "RpcServerRegisterIf");
+    auto inq_b  = fn<LONG (WINAPI *)(void **)>("rpcrt4", "RpcServerInqBindings");
+    auto ep_reg = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, void *, void *, const char *)>("rpcrt4", "RpcEpRegisterA");
+    auto listen_fn = fn<LONG (WINAPI *)(unsigned, unsigned, unsigned)>("rpcrt4", "RpcServerListen");
+    if (!use_ep || !reg_if || !inq_b || !ep_reg || !listen_fn) return;
+    LONG st = use_ep("ncalrpc", 20, "schedsvc", nullptr);
+    if (st && use_ps) st = use_ps("ncalrpc", 20, nullptr);
+    if (st) return;
+    if (reg_if(&atsvc_ifspec, nullptr, nullptr)) return;
+    if (reg_if(&schrpc_ifspec, nullptr, nullptr)) return;
+    if (inq_b(&g_rpc_bindings) == 0 && g_rpc_bindings) {
+        ep_reg(&atsvc_ifspec, g_rpc_bindings, nullptr, "AT Service");
+        ep_reg(&schrpc_ifspec, g_rpc_bindings, nullptr, "Task Scheduler Service");
+    }
+    listen_fn(1, 20, 1);
+    g_rpc_started = true;
+}
+
+void sched_rpc_stop()
+{
+    if (!g_rpc_started) return;
+    g_rpc_started = false;
+    auto ep_unreg = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, void *, void *)>("rpcrt4", "RpcEpUnregister");
+    auto free_bv  = fn<LONG (WINAPI *)(void **)>("rpcrt4", "RpcBindingVectorFree");
+    auto unreg_if = fn<LONG (WINAPI *)(const RPC_INTERFACE_ *, const GUID *, unsigned)>("rpcrt4", "RpcServerUnregisterIf");
+    auto stop_fn  = fn<LONG (WINAPI *)(void *)>("rpcrt4", "RpcMgmtStopServerListening");
+    auto wait_fn  = fn<LONG (WINAPI *)(void)>("rpcrt4", "RpcMgmtWaitServerListen");
+    if (g_rpc_bindings) {
+        if (ep_unreg) {
+            ep_unreg(&atsvc_ifspec, g_rpc_bindings, nullptr);
+            ep_unreg(&schrpc_ifspec, g_rpc_bindings, nullptr);
+        }
+        if (free_bv) free_bv(&g_rpc_bindings);
+        g_rpc_bindings = nullptr;
+    }
+    if (stop_fn) stop_fn(nullptr);
+    if (wait_fn) wait_fn();
+    if (unreg_if) {
+        unreg_if(&atsvc_ifspec, nullptr, 1);
+        unreg_if(&schrpc_ifspec, nullptr, 1);
+    }
+}
+
 WINAPI void service_main(DWORD argc, WCHAR **argv)
 {
     status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
     set_status(4 /* RUNNING */, 0);
+    sched_rpc_start();
     bool logon = false;
     for (DWORD i = 1; i < argc; i++) if (u8(argv[i]) == "logon") logon = true;
     /* records of an earlier instance: those runs are over */
@@ -659,7 +1745,9 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     for (Inst *i : running) terminate(i, SCHED_S_TASK_TERMINATED);
     while (!running.empty()) finish(running.back());
     close(listen_fd);
+    listen_fd = -1;
     { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }   /* (still ours: the engine lock is held until exit) */
+    sched_rpc_stop();
     TT_TRACE("Schedule: stopped\n");
     set_status(1 /* STOPPED */, 0);
 }

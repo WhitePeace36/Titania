@@ -677,19 +677,52 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
         HRESULT hr = builtin_or_dll_class_object(clsid, iid, out);
         if (hr != REGDB_E_CLASSNOTREG) return hr;
     }
-    HRESULT hr = inproc_from_registry(clsid, ctx, iid, out);
-    if (hr == REGDB_E_CLASSNOTREG && (ctx & CLSCTX_LOCAL_SERVER)) {
-        /* Windows BITS (BackgroundCopyManager 1.0/1.5/2.0) is activated with CLSCTX_LOCAL_SERVER. */
+    if (ctx & CLSCTX_LOCAL_SERVER) {
+        /* Builtin LocalService classes (BITS, WIA): activate via Titania's builtin class object rather than blocking
+         * on out-of-process ORPC marshaling (IWiaDevMgr/IBackgroundCopyManager have no custom ORPC proxy/stub). */
         static const GUID kBitsClsids[] = {
             { 0x4991D34B, 0x80A1, 0x4291, { 0x83, 0xB6, 0x33, 0x28, 0x36, 0x6B, 0x90, 0x97 } },
             { 0xF087771F, 0xD74F, 0x4C1A, { 0xBB, 0x8A, 0xE1, 0x6A, 0xCA, 0x91, 0x24, 0xEA } },
             { 0x6D18AD12, 0xBDE3, 0x4393, { 0xB3, 0x11, 0x09, 0x9C, 0x34, 0x6E, 0x6D, 0xF9 } },
         };
-        for (const GUID &bg : kBitsClsids) {
-            if (clsid == bg) return tt_com_builtin_class_object(clsid, iid, out);
+        static const GUID kWiaClsids[] = {
+            { 0xa1f4e726, 0x8cf1, 0x11d1, { 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11 } }, /* CLSID_WiaDevMgr */
+            { 0xb6c292bc, 0x7c88, 0x41ee, { 0x8b, 0x54, 0x8e, 0xc9, 0x26, 0x17, 0xe5, 0x99 } }, /* CLSID_WiaDevMgr2 */
+        };
+        for (const GUID &wg : kWiaClsids) {
+            if (clsid == wg) {
+                extern __thread bool tt_scm_system;
+                typedef HANDLE (WINAPI *open_scm_t)(const WCHAR *, const WCHAR *, DWORD);
+                typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
+                typedef BOOL (WINAPI *start_svc_t)(HANDLE, DWORD, const WCHAR **);
+                typedef BOOL (WINAPI *close_svc_t)(HANDLE);
+                HANDLE scm = api<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
+                if (scm) {
+                    bool prev = tt_scm_system;
+                    tt_scm_system = true;
+                    HANDLE svc = api<open_svc_t>("advapi32", "OpenServiceW")(scm, (const WCHAR *)u"stisvc", 0x10 /* SERVICE_START */);
+                    tt_scm_system = prev;
+                    api<close_svc_t>("advapi32", "CloseServiceHandle")(scm);
+                    if (svc) {
+                        BOOL started = api<start_svc_t>("advapi32", "StartServiceW")(svc, 0, nullptr);
+                        DWORD err = started ? 0 : tt_get_last_error();
+                        api<close_svc_t>("advapi32", "CloseServiceHandle")(svc);
+                        if (!started && err == 1058 /* ERROR_SERVICE_DISABLED */)
+                            return hresult_from_win32(err);
+                    }
+                }
+                return tt_com_builtin_class_object(clsid, iid, out);
+            }
         }
+        HRESULT hr = inproc_from_registry(clsid, ctx, iid, out);
+        if (hr == REGDB_E_CLASSNOTREG) {
+            for (const GUID &bg : kBitsClsids) {
+                if (clsid == bg) return tt_com_builtin_class_object(clsid, iid, out);
+            }
+        }
+        return hr;
     }
-    return hr;
+    return inproc_from_registry(clsid, ctx, iid, out);
 }
 
 static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kind, const GUID &clsid, HRESULT hr, const void *caller)
