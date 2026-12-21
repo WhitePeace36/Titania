@@ -65,20 +65,6 @@ extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t *
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask);
 bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop);
 bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage);
-/* SetDIBitsToDevice draws in device pixels, so it sets the DC's mapping aside around blit(). A fault in the program's
- * bits unwinds to its __try past the restore: a tt_unwind_entry puts the mapping back (per thread, never on the stack) */
-struct dibdev_saved { HDC h; POINT wnd_org, vp_org; SIZE wnd_ext, vp_ext; gdi_xform world; DWORD layout; };
-static thread_local constinit dibdev_saved t_dibdev{};
-static void dibdev_restore(void *p)
-{
-    dibdev_saved *sv = (dibdev_saved *)p;
-    gdi_dc *dc = sv->h ? gdi_get_dc(sv->h) : nullptr;
-    sv->h = nullptr;
-    if (!dc) return;
-    dc->s.wnd_org = sv->wnd_org; dc->s.vp_org = sv->vp_org;
-    dc->s.wnd_ext = sv->wnd_ext; dc->s.vp_ext = sv->vp_ext;
-    dc->s.world = sv->world; dc->s.layout = sv->layout;
-}
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
@@ -100,6 +86,13 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     }
     gdi_bitmap view; dib_to_view(d, bits, &view);
     src_info si = dib_source(dc, &view);
+    if (rle_buf) si.probed = true;
+    else {
+        size_t bytes = 0;
+        uint64_t ah = d.h < 0 ? (uint64_t)-(int64_t)d.h : (uint64_t)d.h;
+        if (ah <= SIZE_MAX && tt::checked_mul((size_t)ah, (size_t)d.stride, &bytes) && tt_mem_readable(bits, bytes))
+            si.probed = true;
+    }
     /* Top-down DIBs use sy from top on 1:1 unflipped copies (SetDIBitsToDevice fast path), and
      * view.h - sy - sh when stretching or flipping (Win11 StretchDIBits parity). */
     bool same_size = (w == sw && h == sh && w > 0 && h > 0);
@@ -147,26 +140,34 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
             int64_t top_y = (int64_t)d.h - (int64_t)sy - (int64_t)h;
             int nboxes = 0;
             pixman_box32_t *boxes = pixman_region32_rectangles(&clip, &nboxes);
-            for (int bi_i = 0; bi_i < nboxes; bi_i++) {
-                int64_t bx0 = std::max<int64_t>(ox, boxes[bi_i].x1), by0 = std::max<int64_t>(oy, boxes[bi_i].y1);
-                int64_t bx1 = std::min<int64_t>(ox1, boxes[bi_i].x2), by1 = std::min<int64_t>(oy1, boxes[bi_i].y2);
-                for (int64_t dy = by0; dy < by1; dy++) {
-                    int64_t s_top = top_y + (dy - oy);
-                    if (s_top < 0 || s_top >= d.h) continue;
-                    int py = d.h - 1 - (int)s_top;
-                    const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
-                    const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
-                    uint32_t *drow = dv.px + (long)dy * dv.pitch;
-                    for (int64_t dx = bx0; dx < bx1; dx++) {
-                        int64_t px = (int64_t)sx + (dx - ox);
-                        if (px < 0 || px >= d.w || !mrow[px]) continue;
-                        uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
-                        drow[dx] = d.pal[idx] & 0xFFFFFFu;
+            gdi_bitmap *db = dc->surface;
+            bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 && mem_bitmap_pinnable(db);
+            blit_pin pin;
+            if (can_unlock) pin.pin(db, nullptr, nullptr);
+            {
+                gdi_unlock_scope unlock(can_unlock);
+                for (int bi_i = 0; bi_i < nboxes; bi_i++) {
+                    int64_t bx0 = std::max<int64_t>(ox, boxes[bi_i].x1), by0 = std::max<int64_t>(oy, boxes[bi_i].y1);
+                    int64_t bx1 = std::min<int64_t>(ox1, boxes[bi_i].x2), by1 = std::min<int64_t>(oy1, boxes[bi_i].y2);
+                    for (int64_t dy = by0; dy < by1; dy++) {
+                        int64_t s_top = top_y + (dy - oy);
+                        if (s_top < 0 || s_top >= d.h) continue;
+                        int py = d.h - 1 - (int)s_top;
+                        const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
+                        const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
+                        uint32_t *drow = dv.px + (long)dy * dv.pitch;
+                        for (int64_t dx = bx0; dx < bx1; dx++) {
+                            int64_t px = (int64_t)sx + (dx - ox);
+                            if (px < 0 || px >= d.w || !mrow[px]) continue;
+                            uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
+                            drow[dx] = d.pal[idx] & 0xFFFFFFu;
+                        }
                     }
                 }
             }
             pixman_region32_fini(&clip);
-            gdi_end(dc, &need);
+            if (can_unlock) gdi_end_pinned(db, hd, &need);
+            else gdi_end(dc, &need);
         }
         free(rle_buf); free(rle_mask);
         return d.h;
@@ -190,18 +191,17 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     gdi_bitmap view; dib_to_view(part, bits, &view);
     src_info si = dib_source(dc, &view);
     if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
+    {
+        size_t bytes = 0;
+        uint64_t ah = part.h < 0 ? (uint64_t)-(int64_t)part.h : (uint64_t)part.h;
+        if (ah <= SIZE_MAX && tt::checked_mul((size_t)ah, (size_t)part.stride, &bytes) && tt_mem_readable(bits, bytes))
+            si.probed = true;
+    }
     /* SetDIBitsToDevice transforms only destination (x,y); (w,h) are device pixels without mirroring. */
     double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);
     int ox = (int)rnd(dx0), oy = (int)rnd(dy0);
     if (dc->s.layout & 1 /* LAYOUT_RTL */) ox = ox + 1 - (int)w;
-    dibdev_saved *sv = &t_dibdev;
-    *sv = { (HDC)dc->handle, dc->s.wnd_org, dc->s.vp_org, dc->s.wnd_ext, dc->s.vp_ext, dc->s.world, dc->s.layout };
-    tt_unwind_entry restore(sv, dibdev_restore);
-    dc->s.wnd_ext = { 1, 1 }; dc->s.vp_ext = { 1, 1 };
-    dc->s.wnd_org = { 0, 0 }; dc->s.vp_org = { 0, 0 };
-    dc->s.world = {}; dc->s.layout = 0;
-    blit(dc, ox, oy, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
-    dibdev_restore(sv);
+    blit(dc, ox, oy, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1, false, true);
     view.top = nullptr;
     return (int)lines;
 }

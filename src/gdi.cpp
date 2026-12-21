@@ -1273,26 +1273,36 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     if (bits) {
         if (h > 0) { lines = std::min<long long>(lines, H - start); off = 0; }
         else { off = H - lines - start; if (off < 0) { off = 0; lines = H - start; } }
-        if (lines > 0 && !tt_mem_writable(bits, (size_t)lines * (size_t)stride)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        size_t bits_bytes = 0;
+        if (lines > 0 && (!tt::checked_mul((size_t)lines, (size_t)stride, &bits_bytes) || !tt_mem_writable(bits, bits_bytes))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     }
     if (!core) { hdr.biClrUsed = 0; hdr.biClrImportant = 0; if (comp == 0 || comp == 3 || comp == 6) hdr.biSizeImage = (DWORD)(stride64 * H); memcpy(bi, &hdr, sizeof hdr); }
     if (!bits) return 1;
     /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
-    std::vector<uint32_t> row((size_t)std::max(b->w, 1));
-    int cw = (int)std::min<long long>(b->w, w);
+    gdi_bitmap b_snap;
+    snapshot_bitmap(b, &b_snap);
+    bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
+    blit_pin pin;
+    if (can_unlock) pin.pin(b, nullptr, nullptr);
     long long copied = 0;
-    for (long long j = 0; j < lines; j++) {
-        long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
-        uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
-        if (src_y < 0 || src_y >= b->h) { memset(dst, 0, (size_t)stride); continue; }
-        copied++;
-        out.top = dst; out.pitch = stride;
-        if (cw < w || bpp < 32) memset(dst, 0, (size_t)stride);
-        if (bpp == 32 && b->bpp == 32 && (!b->bitfields || std_bgra_masks(b->masks)) && (!out.bitfields || std_bgra_masks(out.masks)))
-            memcpy(dst, b->top + src_y * b->pitch, (size_t)cw * 4);   /* keep alpha */
-        else { bitmap_to32(b, 0, (int)src_y, cw, 1, row.data(), cw); bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw); }
+    {
+        gdi_unlock_scope unlock(can_unlock);
+        std::vector<uint32_t> row((size_t)std::max(b_snap.w, 1));
+        int cw = (int)std::min<long long>(b_snap.w, w);
+        for (long long j = 0; j < lines; j++) {
+            long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
+            uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
+            if (src_y < 0 || src_y >= b_snap.h) { memset(dst, 0, (size_t)stride); continue; }
+            copied++;
+            out.top = dst; out.pitch = stride;
+            if (cw < w || bpp < 32) memset(dst, 0, (size_t)stride);
+            if (bpp == 32 && b_snap.bpp == 32 && (!b_snap.bitfields || std_bgra_masks(b_snap.masks)) && (!out.bitfields || std_bgra_masks(out.masks)))
+                memcpy(dst, b_snap.top + src_y * b_snap.pitch, (size_t)cw * 4);   /* keep alpha */
+            else { bitmap_to32(&b_snap, 0, (int)src_y, cw, 1, row.data(), cw); bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw); }
+        }
+        out.top = nullptr;
     }
-    out.top = nullptr;
+    b_snap.top = nullptr;
     return (int)copied;
 }
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask)
@@ -1370,22 +1380,31 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
         uint8_t *rle_buf = nullptr, *rle_mask = nullptr;
         if (!tt_gdi_rle_decode_mask(&d, bits, &rle_buf, &rle_mask)) return 0;
         long long H = d.h < 0 ? -(long long)d.h : d.h;
-        int cw = std::min(d.w, b->w);
-        std::vector<uint32_t> row((size_t)std::max(cw, 1));
-        for (long long py = 0; py < H; py++) {
-            long long y = H - 1 - py;
-            if (y < 0 || y >= b->h) continue;
-            bitmap_to32(b, 0, (int)y, cw, 1, row.data(), cw);
-            const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
-            const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
-            for (int px = 0; px < cw; px++) {
-                if (!mrow[px]) continue;
-                uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
-                row[px] = d.pal[idx] & 0xFFFFFFu;
+        gdi_bitmap b_snap;
+        snapshot_bitmap(b, &b_snap);
+        bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
+        blit_pin pin;
+        if (can_unlock) pin.pin(b, nullptr, nullptr);
+        {
+            gdi_unlock_scope unlock(can_unlock);
+            int cw = std::min(d.w, b_snap.w);
+            std::vector<uint32_t> row((size_t)std::max(cw, 1));
+            for (long long py = 0; py < H; py++) {
+                long long y = H - 1 - py;
+                if (y < 0 || y >= b_snap.h) continue;
+                bitmap_to32(&b_snap, 0, (int)y, cw, 1, row.data(), cw);
+                const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
+                const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
+                for (int px = 0; px < cw; px++) {
+                    if (!mrow[px]) continue;
+                    uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
+                    row[px] = d.pal[idx] & 0xFFFFFFu;
+                }
+                bitmap_from32(&b_snap, 0, (int)y, cw, 1, row.data(), cw);
             }
-            bitmap_from32(b, 0, (int)y, cw, 1, row.data(), cw);
+            free(rle_buf); free(rle_mask);
         }
-        free(rle_buf); free(rle_mask);
+        b_snap.top = nullptr;
         return (int)H;
     }
     long long H = d.h < 0 ? -(long long)d.h : d.h, lines = n, off;
@@ -1398,7 +1417,6 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
      * x64), and only the buffer rows that land on the bitmap are visited (a top-down DIB with
      * n = 0xFFFFFFFF walked 4 billion rows under the GDI lock) */
     int cw = std::min(view.w, b->w);
-    std::vector<uint32_t> row((size_t)std::max(cw, 1));
     /* buffer row j (memory order): bottom-up it is scan line start + j, y = H - 1 - start - j */
     long long jlo = d.h > 0 ? H - start - b->h : -off, jhi = d.h > 0 ? H - start : b->h - off;   /* [jlo, jhi) */
     jlo = std::max(jlo, 0LL); jhi = std::min(jhi, lines);
@@ -1413,14 +1431,24 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
             return 0;
         }
     }
-    for (long long j = jlo; j < jhi; j++) {
-        long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
-        if (y < 0 || y >= b->h) continue;
-        view.top = (uint8_t *)bits + j * (long long)d.stride;
-        bitmap_to32(&view, 0, 0, cw, 1, row.data(), cw);
-        bitmap_from32(b, 0, (int)y, cw, 1, row.data(), cw);
+    gdi_bitmap b_snap;
+    snapshot_bitmap(b, &b_snap);
+    bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
+    blit_pin pin;
+    if (can_unlock) pin.pin(b, nullptr, nullptr);
+    {
+        gdi_unlock_scope unlock(can_unlock);
+        std::vector<uint32_t> row((size_t)std::max(cw, 1));
+        for (long long j = jlo; j < jhi; j++) {
+            long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
+            if (y < 0 || y >= b_snap.h) continue;
+            view.top = (uint8_t *)bits + j * (long long)d.stride;
+            bitmap_to32(&view, 0, 0, cw, 1, row.data(), cw);
+            bitmap_from32(&b_snap, 0, (int)y, cw, 1, row.data(), cw);
+        }
+        view.top = nullptr;
     }
-    view.top = nullptr;
+    b_snap.top = nullptr;
     return (int)lines;
 }
 extern "C" void tt_gdi_brush_resolve_pal(gdi_dc *dc, gdi_brush *b)
@@ -1502,7 +1530,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
 
 typedef struct { BITMAP_ dsBm; BIH dsBmih; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset; } DIBSECTION_;
 typedef struct { DWORD elpPenStyle, elpWidth; UINT elpBrushStyle; COLORREF elpColor; ULONG_PTR elpHatch; DWORD elpNumEntries; DWORD elpStyleEntry[1]; } EXTLOGPEN_;
-static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
+static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *out, bool ansi)
 {
     if (!h) return 0;
     gdi_guard g;
@@ -1632,8 +1660,8 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
     }
     return 0;
 }
-static WINAPI int tt_GetObjectW(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, false); }
-static WINAPI int tt_GetObjectA(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, true); }
+static WINAPI TT_NOSP int tt_GetObjectW(HGDIOBJ h, int n, void *out) { if (__builtin_expect(!h, 0)) return 0; return get_object(h, n, out, false); }
+static WINAPI TT_NOSP int tt_GetObjectA(HGDIOBJ h, int n, void *out) { if (__builtin_expect(!h, 0)) return 0; return get_object(h, n, out, true); }
 static WINAPI __attribute__((noinline, cold)) DWORD get_object_type_slow(HGDIOBJ h)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }

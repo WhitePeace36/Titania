@@ -896,7 +896,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     tt_object *o = sock_create(fd, r.s->family, r.s->type, r.s->proto);
     if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
     tt_sock *ns = o->u.file.sock;
-    ns->state = ST_CONNECTED; ns->connected_at = time(nullptr);
+    mark_connected_at(ns); ns->state = ST_CONNECTED;
     ns->peer = ss; ns->peer_len = n;
     if (r.s->family == AF_UNIX) un_name_inherit(ns, r.s);   /* its local name: the listener's */
     ns->sync_io = r.s->sync_io;   /* the listening socket's attributes */
@@ -1913,7 +1913,11 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_val(!l.l_onoff); }
     case 0x2003: return put_val(r.s->type == SOCK_STREAM ? -1 : r.s->family == AF_INET6 ? 65527 : 65507);   /* SO_MAX_MSG_SIZE: 65535 - UDP (- IPv4) header */
     case 0x7009: case 0x700A: return put_val(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */
-    case 0x700C: return put_val(r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED ? (int)(time(nullptr) - r.s->connected_at) : -1);   /* SO_CONNECT_TIME */
+    case 0x700C: {   /* SO_CONNECT_TIME */
+        if (r.s->type != SOCK_STREAM || __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) != ST_CONNECTED) return put_val(-1);
+        uint64_t sec = connected_elapsed_ms(r.s) / 1000u;
+        return put_val(sec > (uint64_t)INT_MAX ? INT_MAX : (int)sec);
+    }
     case 0x2005: {   /* SO_PROTOCOL_INFOW: does not overwrite *len on short buffer */
         WSAPROTOCOL_INFOW_ p; protocol_info(&p, r.s->family, r.s->type, r.s->proto);
         if (*len < (int)sizeof p) return ufail(WSAEFAULT);

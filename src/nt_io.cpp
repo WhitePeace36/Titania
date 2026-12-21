@@ -9,17 +9,37 @@ extern void tt_pipe_transfer_done(tt_object *o);
 
 tt_nt_req tt_nt_reqs[TT_NT_REQS];   /* .bss: only the slots in use cost memory */
 LONG tt_nt_req_live;                /* requests begun and not done (atomic) */
-static pthread_mutex_t req_lock = PTHREAD_MUTEX_INITIALIZER;
-static tt_nt_req *req_free;
-static size_t req_used;             /* slots handed out at least once */
-static constexpr size_t REQ_BUCKETS = 256;
-static tt_nt_req *req_buckets[REQ_BUCKETS];
+static constexpr size_t REQ_SHARDS = 64;
+static constexpr size_t REQ_BUCKETS_PER_SHARD = 4;
+static constexpr size_t REQ_SLOTS_PER_SHARD = TT_NT_REQS / REQ_SHARDS;
+static_assert(TT_NT_REQS % REQ_SHARDS == 0, "TT_NT_REQS must divide evenly into REQ_SHARDS");
 
-static inline size_t iosb_bucket(const void *p)
+struct alignas(64) req_shard {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    tt_nt_req *free_list = nullptr;
+    size_t used = 0;                /* slots handed out at least once from this shard's slice */
+    tt_nt_req *buckets[REQ_BUCKETS_PER_SHARD] = {};
+};
+static req_shard req_shards[REQ_SHARDS];
+
+static inline size_t iosb_hash(const void *p)
 {
     uintptr_t h = (uintptr_t)p >> 4;
     h ^= h >> 8;
-    return h & (REQ_BUCKETS - 1);
+    h ^= h >> 16;
+    return (size_t)h;
+}
+static inline tt_nt_req *req_pop_locked(size_t si)
+{
+    req_shard &sh = req_shards[si];
+    if (sh.free_list) {
+        tt_nt_req *r = sh.free_list;
+        sh.free_list = r->next;
+        return r;
+    }
+    if (sh.used < REQ_SLOTS_PER_SHARD)
+        return &tt_nt_reqs[si * REQ_SLOTS_PER_SHARD + sh.used++];
+    return nullptr;
 }
 
 static void req_clear_busy(tt_nt_req *r)
@@ -34,26 +54,38 @@ static void req_clear_busy(tt_nt_req *r)
 
 tt_nt_req *tt_nt_req_begin(tt_object *o, void *iosb, tt_object *ev, void *apc, void *ctx, int64_t off)
 {
-    tt_nt_req *r;
-    {
-        tt::ScopedLock l(req_lock);
-        if (req_free) { r = req_free; req_free = r->next; }
-        else if (req_used < TT_NT_REQS) r = &tt_nt_reqs[req_used++];
-        else return nullptr;
-        r->iosb = iosb;             /* under the lock, as tt_nt_req_find_pin reads it */
-        r->refs = 2;
-        r->completed = false;
-        if (iosb) {
-            tt_nt_req **hd = &req_buckets[iosb_bucket(iosb)];
-            r->hnext = *hd;
-            if (*hd) (*hd)->hpprev = &r->hnext;
-            r->hpprev = hd;
-            *hd = r;
-        } else {
-            r->hnext = nullptr;
-            r->hpprev = nullptr;
+    size_t h = iosb ? iosb_hash(iosb) : ((uintptr_t)o >> 6);
+    size_t si = h & (REQ_SHARDS - 1);
+    size_t bi = (h >> 6) & (REQ_BUCKETS_PER_SHARD - 1);
+    tt_nt_req *r = nullptr;
+    pthread_mutex_lock(&req_shards[si].lock);
+    r = req_pop_locked(si);
+    if (!r) {
+        pthread_mutex_unlock(&req_shards[si].lock);
+        for (size_t k = 1; k < REQ_SHARDS && !r; k++) {
+            size_t di = (si + k) & (REQ_SHARDS - 1);
+            pthread_mutex_lock(&req_shards[di].lock);
+            r = req_pop_locked(di);
+            pthread_mutex_unlock(&req_shards[di].lock);
         }
+        if (!r) return nullptr;
+        pthread_mutex_lock(&req_shards[si].lock);
     }
+    r->shard = (uint8_t)si;
+    r->iosb = iosb;                 /* under the shard lock, as tt_nt_req_find_pin reads it */
+    r->refs = 2;
+    r->completed = false;
+    if (iosb) {
+        tt_nt_req **hd = &req_shards[si].buckets[bi];
+        r->hnext = *hd;
+        if (*hd) (*hd)->hpprev = &r->hnext;
+        r->hpprev = hd;
+        *hd = r;
+    } else {
+        r->hnext = nullptr;
+        r->hpprev = nullptr;
+    }
+    pthread_mutex_unlock(&req_shards[si].lock);
     r->ov.Internal = r->ov.InternalHigh = 0;
     r->ov.Offset = (DWORD)off; r->ov.OffsetHigh = (DWORD)((uint64_t)off >> 32);
     r->ov.hEvent = nullptr;         /* the event and the packet are tt_nt_req_complete's */
@@ -78,14 +110,15 @@ static void req_unref(tt_nt_req *r, LONG n)
     req_clear_busy(r);
     if (r->ev) tt_object_release(r->ev);
     __atomic_sub_fetch(&tt_nt_req_live, 1, __ATOMIC_RELAXED);
-    tt::ScopedLock l(req_lock);
+    req_shard &sh = req_shards[r->shard];
+    tt::ScopedLock l(sh.lock);
     if (r->hpprev) {
         *r->hpprev = r->hnext;
         if (r->hnext) r->hnext->hpprev = r->hpprev;
         r->hpprev = nullptr;
         r->hnext = nullptr;
     }
-    r->iosb = nullptr; r->next = req_free; req_free = r;
+    r->iosb = nullptr; r->next = sh.free_list; sh.free_list = r;
 }
 NTSTATUS tt_nt_req_end(tt_nt_req *r, bool ok, DWORD error, NTSTATUS failed)
 {
@@ -163,8 +196,10 @@ void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin)
 {
     *pin = nullptr;
     if (!iosb || !__atomic_load_n(&tt_nt_req_live, __ATOMIC_RELAXED)) return iosb;
-    tt::ScopedLock l(req_lock);
-    for (tt_nt_req *r = req_buckets[iosb_bucket(iosb)]; r; r = r->hnext) {
+    size_t h = iosb_hash(iosb);
+    req_shard &sh = req_shards[h & (REQ_SHARDS - 1)];
+    tt::ScopedLock l(sh.lock);
+    for (tt_nt_req *r = sh.buckets[(h >> 6) & (REQ_BUCKETS_PER_SHARD - 1)]; r; r = r->hnext) {
         if (r->iosb != iosb || __atomic_load_n(&r->completed, __ATOMIC_ACQUIRE)) continue;
         LONG rc = __atomic_load_n(&r->refs, __ATOMIC_RELAXED);
         while (rc > 0 && !__atomic_compare_exchange_n(&r->refs, &rc, rc + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
@@ -176,8 +211,10 @@ size_t tt_nt_req_find_pin_all(void *iosb, tt_nt_req **out, size_t max)
 {
     if (!iosb || !out || !max || !__atomic_load_n(&tt_nt_req_live, __ATOMIC_RELAXED)) return 0;
     size_t n = 0;
-    tt::ScopedLock l(req_lock);
-    for (tt_nt_req *r = req_buckets[iosb_bucket(iosb)]; r && n < max; r = r->hnext) {
+    size_t h = iosb_hash(iosb);
+    req_shard &sh = req_shards[h & (REQ_SHARDS - 1)];
+    tt::ScopedLock l(sh.lock);
+    for (tt_nt_req *r = sh.buckets[(h >> 6) & (REQ_BUCKETS_PER_SHARD - 1)]; r && n < max; r = r->hnext) {
         if (r->iosb != iosb || __atomic_load_n(&r->completed, __ATOMIC_ACQUIRE)) continue;
         LONG rc = __atomic_load_n(&r->refs, __ATOMIC_RELAXED);
         while (rc > 0 && !__atomic_compare_exchange_n(&r->refs, &rc, rc + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}

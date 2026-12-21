@@ -7,7 +7,7 @@
 #pragma once
 #include "titania.h"
 
-struct tt_nt_req {
+struct alignas(64) tt_nt_req {
     struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } ov;   /* first: what the engine sees */
     void *iosb;
     tt_object *ev;             /* a reference; the program may close its handle meanwhile */
@@ -16,9 +16,12 @@ struct tt_nt_req {
     tt_thread *thread;         /* the APC's target (pinned) */
     LONG refs;                 /* the issuing call and the completion (+ temporary cancel pin) */
     bool completed;
-    tt_nt_req *next;           /* free list (req_lock) */
-    tt_nt_req *hnext, **hpprev;/* live iosb hash chain (req_lock) */
+    uint8_t shard;             /* owning req_shards[] index (nt_io.cpp) */
+    tt_nt_req *next;           /* free list (shard lock) */
+    tt_nt_req *hnext, **hpprev;/* live iosb hash chain (shard lock) */
 };
+static_assert(offsetof(tt_nt_req, ov) == 0 && alignof(tt_nt_req) == 64 && (sizeof(tt_nt_req) % 64) == 0,
+              "tt_nt_req must be cache-line aligned with ov at offset 0");
 #ifdef __x86_64__
 constexpr size_t TT_NT_REQS = 65536;
 #else

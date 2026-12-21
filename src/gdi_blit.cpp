@@ -381,45 +381,6 @@ static RECT blit_rect(int x, int y, int w, int h)
 }
 static thread_local std::vector<uint32_t> blit_row, blit_srow, blit_surf;
 static thread_local std::vector<int> blit_cols;
-extern "C" int tt_gdi_lock_depth(void);
-static inline bool mem_bitmap_pinnable(const gdi_bitmap *b)
-{
-    return b && b->handle && !b->window_surface && !b->kmt;
-}
-struct blit_pin {
-    gdi_bitmap *db = nullptr;
-    gdi_bitmap *sb = nullptr;
-    gdi_brush *br = nullptr;
-    bool active = false;
-    void pin(gdi_bitmap *d, const gdi_bitmap *s, const gdi_brush *b)
-    {
-        db = d && !d->stock ? d : nullptr;
-        sb = s && !s->stock ? const_cast<gdi_bitmap *>(s) : nullptr;
-        br = b && !b->stock ? const_cast<gdi_brush *>(b) : nullptr;
-        if (db) db->selected++;
-        if (sb) sb->selected++;
-        if (br) br->selected++;
-        active = true;
-    }
-    void unpin()   /* caller must hold gdi_lock */
-    {
-        if (!active) return;
-        active = false;
-        if (br) deselect(br);
-        if (sb) deselect(sb);
-        if (db) deselect(db);
-    }
-    ~blit_pin() { unpin(); }
-};
-static void snapshot_bitmap(const gdi_bitmap *b, gdi_bitmap *out)
-{
-    out->w = b->w; out->h = b->h; out->bpp = b->bpp; out->stride = b->stride;
-    out->top = b->top; out->pitch = b->pitch; out->dib = b->dib;
-    out->ncolors = b->ncolors;
-    if (b->bpp <= 8) memcpy(out->pal, b->pal, sizeof out->pal);
-    out->bitfields = b->bitfields;
-    memcpy(out->masks, b->masks, sizeof out->masks);
-}
 /* finish an unlocked mem-DC view writeback & dirty/bounds tracking after gdi_lock is re-acquired */
 static void blit_finish_unlocked(HDC dst_h, gdi_bitmap *db, bool dst_argb, const gdi_view &v,
                                  const RECT &vrect, const RECT &area, bool overwrite)
@@ -429,14 +390,21 @@ static void blit_finish_unlocked(HDC dst_h, gdi_bitmap *db, bool dst_argb, const
                       v.px + (size_t)vrect.top * (size_t)v.pitch + vrect.left, v.pitch, !overwrite);
     if (gdi_dc *dc_now = gdi_get_dc(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area);
 }
-/* the common blit: destination rectangle in logical units of dc, source in surface pixels of src */
-BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode, bool stretch_blt_exc)
+/* the common blit: destination rectangle in logical units of dc (or device pixels when device_coords), source in surface pixels of src */
+BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode, bool stretch_blt_exc, bool device_coords)
 {
-    RECT lr = blit_rect(x, y, w, h);
-    RECT d = gdi_rect_to_dev(dc, &lr);
-    double dx0, dy0, dx1, dy1;
-    gdi_lp_to_dp(dc, lr.left, lr.top, &dx0, &dy0); gdi_lp_to_dp(dc, lr.right, lr.bottom, &dx1, &dy1);
-    bool flip_x = (dx1 < dx0) != (sw < 0), flip_y = (dy1 < dy0) != (sh < 0);
+    RECT d;
+    bool flip_x, flip_y;
+    if (device_coords) {
+        d = blit_rect(x, y, w, h);
+        flip_x = sw < 0; flip_y = sh < 0;
+    } else {
+        RECT lr = blit_rect(x, y, w, h);
+        d = gdi_rect_to_dev(dc, &lr);
+        double dx0, dy0, dx1, dy1;
+        gdi_lp_to_dp(dc, lr.left, lr.top, &dx0, &dy0); gdi_lp_to_dp(dc, lr.right, lr.bottom, &dx1, &dy1);
+        flip_x = (dx1 < dx0) != (sw < 0); flip_y = (dy1 < dy0) != (sh < 0);
+    }
     long long dwl = (long long)d.right - d.left, dhl = (long long)d.bottom - d.top;
     if (dwl <= 0 || dhl <= 0 || !dc->surface || dc_no_draw(dc) || !dc->surface->top || dc->surface->w <= 0 || dc->surface->h <= 0) return TRUE;
     int dw = (int)std::min<long long>(dwl, INT_MAX), dh = (int)std::min<long long>(dhl, INT_MAX);
@@ -479,7 +447,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     bool same = src && src->b == db;
     gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
     bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 && mem_bitmap_pinnable(db) &&
-                      (!src || mem_bitmap_pinnable(src->b)) &&
+                      (!src || mem_bitmap_pinnable(src->b) || (!src->b->handle && src->probed)) &&
                       (!has_pat || pat.solid || (pat.brush && pat.brush->style != 5));
     int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
     /* BLACKNESS / WHITENESS write raw all-0s / all-1s bits (including unused X/A bits in 16/32bpp and raw indices in <=8bpp) */

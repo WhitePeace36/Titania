@@ -3161,6 +3161,7 @@ run "winrt_cmd_comctl_1437 (Wave 1437: winrt_classes_ext lock/COM hardening, com
 run "hunt6_p0_io_boundary_1438 (Wave 1438: Hunt-6 P0/P1/P2 I/O & boundary hardening — xpw ReadFileEx, mailslot/flocks thread_gone, NtCreateNamedPipeFile INT64_MIN, HID/shobj/MprInfo/ICMP/FatalExit)" "TEST_HUNT6_P0_IO_BOUNDARY_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_p0_io_boundary_1438.exe
 run "hunt6_wsi_crt_1438 (Hunt-6: Vulkan acquire timeout/surface-lost, Wayland DPI/scale/vblank/DRM, CRT lock contention, _sleep, 0-XMM locale getters)" "HUNT6_WSI_CRT_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wsi_crt_1438.exe
 run "hunt6_toctou_symlink_clocks_1438 (Wave 1438 Hunt-6: avifil32/powrprof/esent off-lock probes, DPA/winmm/crypt32/msacm/ws TOCTOU, dir_rm/cabinet/cli symlink hardening, audio/winspool/http clocks)" "HUNT6_TOCTOU_SYMLINK_CLOCKS_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_toctou_symlink_clocks_1438.exe
+run "hunt6_ws2_ntio_gdi_1438 (Hunt-6: WS2/AFD/WriteWatch/NT-IO/GDI/User32 scaling, 0-XMM & HTMENU dblclk)" "HUNT6_WS2_NTIO_GDI_1438 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_ws2_ntio_gdi_1438.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

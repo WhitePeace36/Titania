@@ -7569,3 +7569,22 @@ src/audio.cpp                  ^hunt6_toctou_symlink_clocks_1438\b
 src/winspool.cpp               ^hunt6_toctou_symlink_clocks_1438\b
 src/http.cpp                   ^hunt6_toctou_symlink_clocks_1438\b
 tests/test_hunt6_toctou_symlink_clocks_1438.c ^hunt6_toctou_symlink_clocks_1438\b
+# Wave 1438 Hunt-6: WS2/AFD/WriteWatch/NT-IO/GDI/User32 scaling, 0-XMM & HTMENU dblclk
+src/ws2_32.cpp                 ^hunt6_ws2_ntio_gdi_1438\b
+src/ws2_32_ext.cpp             ^hunt6_ws2_ntio_gdi_1438\b
+src/ws2_32_sock.cpp            ^hunt6_ws2_ntio_gdi_1438\b
+src/ws2_32_afd.cpp             ^hunt6_ws2_ntio_gdi_1438\b
+src/ws2_32_internal.h          ^hunt6_ws2_ntio_gdi_1438\b
+src/writewatch.cpp             ^hunt6_ws2_ntio_gdi_1438\b
+src/nt_io.cpp                  ^hunt6_ws2_ntio_gdi_1438\b
+src/nt_io.h                    ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi.h                      ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi_internal.h             ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi.cpp                    ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi_blit.cpp               ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi_misc.cpp               ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi_region.cpp             ^hunt6_ws2_ntio_gdi_1438\b
+src/gdi_dc.cpp                 ^hunt6_ws2_ntio_gdi_1438\b
+src/nonclient.cpp              ^hunt6_ws2_ntio_gdi_1438\b
+src/user32_misc.cpp            ^hunt6_ws2_ntio_gdi_1438\b
+tests/test_hunt6_ws2_ntio_gdi_1438.c ^hunt6_ws2_ntio_gdi_1438\b

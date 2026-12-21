@@ -601,7 +601,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         WS_TCP_INFO_v0 &w = w1.v0;
         w.State = ti.tcpi_state < 12 ? states[ti.tcpi_state] : 0;
         w.Mss = ti.tcpi_snd_mss;
-        w.ConnectionTimeMs = r.s->connected_at ? (uint64_t)(time(nullptr) - r.s->connected_at) * 1000 : 0;
+        w.ConnectionTimeMs = connected_elapsed_ms(r.s);
         w.TimestampsEnabled = (ti.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0;
         w.RttUs = ti.tcpi_rtt; w.MinRttUs = ti.tcpi_min_rtt ? ti.tcpi_min_rtt : ti.tcpi_rtt;
         w.BytesInFlight = ti.tcpi_unacked * ti.tcpi_snd_mss;
@@ -1056,27 +1056,36 @@ constexpr uint32_t SN_IN = 0x01, SN_OUT = 0x02, SN_HANGUP = 0x04, SN_ERR = 0x40,
 /* Registrations are packets the reactor posts to the port (nt_fd: one epoll entry per registered socket),
  * so the wait is the port's: PostQueuedCompletionStatus wakes it and closing a socket posts its
  * SOCK_NOTIFY_EVENT_REMOVE (bug: a raw poll(-1) on pinned fds woke for neither). All are edge-triggered;
- * a one-shot leaves nt_fd once it notifies (no EPOLLONESHOT re-MOD: the kernel re-reports on every MOD,
- * so an unconnected socket's constant OUT|HUP spun the reactor).
+ * one-shot registrations set EPOLLONESHOT and stay in nt_fd (re-armed via a single EPOLL_CTL_MOD; DEL only
+ * on SN_REMOVE, socket close, or fd swap).
  * shortcut: persistent level registrations run edge-triggered too (level would re-post for as long as
  * the state holds); re-post after each dequeue if a program needs level semantics. */
 static uint32_t notify_events(const sock_notify *n)
 {
     return (n->filter & SN_IN ? (uint32_t)EPOLLIN : 0u) | (n->filter & SN_OUT ? (uint32_t)EPOLLOUT : 0u) |
-           (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (uint32_t)EPOLLET;
+           (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (uint32_t)EPOLLET |
+           (n->trigger & SN_ONESHOT ? (uint32_t)EPOLLONESHOT : 0u);
 }
 /* s->m held: put the enabled registration on fd in nt_fd; 0 or the host error */
 int tt_ws2::notify_arm_locked(tt_sock *s, int fd)
 {
-    epoll_event e = {}; e.data.ptr = s; e.events = notify_events(s->notify);
-    if (!epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e) || (errno == ENOENT && !epoll_ctl(nt_fd, EPOLL_CTL_ADD, fd, &e))) return 0;
-    return errno;
+    sock_notify *n = s->notify;
+    epoll_event e = {}; e.data.ptr = s; e.events = notify_events(n);
+    bool ok = n->in_nt_epoll
+        ? !epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e) || (errno == ENOENT && !epoll_ctl(nt_fd, EPOLL_CTL_ADD, fd, &e))
+        : !epoll_ctl(nt_fd, EPOLL_CTL_ADD, fd, &e) || (errno == EEXIST && !epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e));
+    if (!ok) return errno;
+    n->in_nt_epoll = true;
+    return 0;
 }
 /* s->m held: the socket changed its fd (TF_REUSE_SOCKET, AcceptEx) */
 void tt_ws2::notify_refd_locked(tt_sock *s, int old_fd, int new_fd)
 {
-    epoll_event e = {};
-    epoll_ctl(nt_fd, EPOLL_CTL_DEL, old_fd, &e);
+    if (s->notify->in_nt_epoll) {
+        epoll_event e = {};
+        epoll_ctl(nt_fd, EPOLL_CTL_DEL, old_fd, &e);
+        s->notify->in_nt_epoll = false;
+    }
     if (s->notify->enabled) notify_arm_locked(s, new_fd);
 }
 /* s->m held: the registration leaves the socket; notify_removed after unlocking */
@@ -1084,8 +1093,11 @@ sock_notify *tt_ws2::notify_take_locked(tt_sock *s, int fd)
 {
     sock_notify *n = s->notify;
     if (!n) return nullptr;
-    epoll_event e = {};
-    if (fd >= 0) epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e);
+    if (n->in_nt_epoll && fd >= 0) {
+        epoll_event e = {};
+        epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e);
+        n->in_nt_epoll = false;
+    }
     s->notify = nullptr;
     return n;
 }
@@ -1121,10 +1133,7 @@ void tt_ws2::notify_drain()
             if (ev) {
                 port = n->port; key = n->key;
                 __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
-                if (n->trigger & SN_ONESHOT) {
-                    n->enabled = false;
-                    epoll_event a = {}; epoll_ctl(nt_fd, EPOLL_CTL_DEL, s->o->u.file.fd, &a);
-                }
+                if (n->trigger & SN_ONESHOT) n->enabled = false;   /* EPOLLONESHOT already disarmed it in nt_fd */
             }
         }
         pthread_mutex_unlock(&s->m);
@@ -1155,7 +1164,13 @@ static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
         }
     } else if (n && n->port == port) {
         if (r.operation == 0x04u) gone = notify_take_locked(s, fd);
-        else if (n->enabled) { n->enabled = false; epoll_event e = {}; epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e); }
+        else if (n->enabled) {
+            n->enabled = false;
+            if (n->in_nt_epoll && !(n->trigger & SN_ONESHOT)) {
+                epoll_event e = {}; e.data.ptr = s; e.events = EPOLLONESHOT;
+                epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e);
+            }
+        }
     }
     pthread_mutex_unlock(&s->m);
     if (old_port) tt_object_release(old_port);

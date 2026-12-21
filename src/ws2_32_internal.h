@@ -143,7 +143,7 @@ struct sock_op {
 struct done_op { sock_op *op; DWORD status; };
 struct afd_ent; struct afd_poll;
 /* ProcessSocketNotifications: the socket's registration (one port), in nt_fd while enabled */
-struct sock_notify { tt_object *port; ULONG_PTR key; uint16_t filter; uint8_t trigger; bool enabled; };
+struct sock_notify { tt_object *port; ULONG_PTR key; uint16_t filter; uint8_t trigger; bool enabled; bool in_nt_epoll; };
 }
 using namespace tt_ws2;
 struct alignas(64) tt_sock {
@@ -221,7 +221,8 @@ struct alignas(64) tt_sock {
     std::deque<sock_op *> rq, wq;
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
-    time_t connected_at = 0;
+    uint64_t connected_at_ms = 0;
+    bool has_connected_at = false;
     struct tt_ws2::sock_notify *notify = nullptr;   /* ProcessSocketNotifications registration (m; holds a reference to o) */
     struct tt_ws2::afd_ent *afd_polls = nullptr; struct tt_ws2::afd_poll *afd_main = nullptr;   /* IOCTL_AFD_POLL requests watching it (ws2_32_afd.cpp, afd_lock) */
     int deferred_fd = -1;                      /* atomic: the connection a WSAAccept condition deferred (CF_DEFER), for the next accept */
@@ -346,6 +347,23 @@ int host_rflags(int f);
 bool is_udp(const tt_sock *s);
 uint64_t mono_ms();
 int64_t mono_ns();
+inline void mark_connected_at(tt_sock *s)
+{
+    __atomic_store_n(&s->connected_at_ms, mono_ms(), __ATOMIC_RELEASE);
+    __atomic_store_n(&s->has_connected_at, true, __ATOMIC_RELEASE);
+}
+inline void clear_connected_at(tt_sock *s)
+{
+    __atomic_store_n(&s->has_connected_at, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->connected_at_ms, (uint64_t)0, __ATOMIC_RELEASE);
+}
+inline uint64_t connected_elapsed_ms(const tt_sock *s)
+{
+    if (!__atomic_load_n(&s->has_connected_at, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t start = __atomic_load_n(&s->connected_at_ms, __ATOMIC_ACQUIRE);
+    uint64_t now = mono_ms();
+    return now >= start ? (now - start) : 0;
+}
 sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex = false);
 bool not_started();
 bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */

@@ -34,10 +34,53 @@ struct watch { uintptr_t base; size_t size; uint64_t *latched; size_t latched_by
 watch *watches; size_t capwatches;
 } // namespace
 
-/* Exported atomic count so hot I/O paths skip write-watch handling with a single load when unused. */
+/* Exported atomic count + [min, max) bounds so hot I/O/VM paths fast-reject in O(1) lock-free. */
 size_t tt_write_watch_count = 0;
+uintptr_t tt_write_watch_min = ~(uintptr_t)0;
+uintptr_t tt_write_watch_max = 0;
 
 namespace {
+static inline bool ww_bounds_may_overlap(uintptr_t lo, uintptr_t hi)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    uintptr_t wmin = __atomic_load_n(&tt_write_watch_min, __ATOMIC_ACQUIRE);
+    uintptr_t wmax = __atomic_load_n(&tt_write_watch_max, __ATOMIC_ACQUIRE);
+    return hi > wmin && lo < wmax;
+}
+static inline void ww_publish_locked(size_t n)
+{
+    if (n) {
+        __atomic_store_n(&tt_write_watch_min, watches[0].base, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_write_watch_max, watches[n - 1].base + watches[n - 1].size, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_write_watch_count, n, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&tt_write_watch_count, (size_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_write_watch_min, ~(uintptr_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_write_watch_max, (uintptr_t)0, __ATOMIC_RELEASE);
+    }
+}
+/* First index i with watches[i].base + watches[i].size > addr (watches[] is sorted by base and disjoint). */
+size_t lower_bound_end_locked(uintptr_t addr)
+{
+    size_t lo = 0, hi = tt_write_watch_count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (watches[mid].base + watches[mid].size <= addr) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+/* First index i with watches[i].base >= base. */
+size_t lower_bound_base_locked(uintptr_t base)
+{
+    size_t lo = 0, hi = tt_write_watch_count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (watches[mid].base < base) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
 
 bool ww_init_locked()
 {
@@ -72,8 +115,11 @@ bool register_range(uintptr_t base, size_t size)
 /* the watch holding [a, a+n), or null */
 watch *find_locked(uintptr_t a, size_t n)
 {
-    for (size_t i = 0; i < tt_write_watch_count; i++)
-        if (watch &w = watches[i]; a >= w.base && a - w.base < w.size && n <= w.size - (a - w.base)) return &w;
+    size_t i = lower_bound_end_locked(a);
+    if (i < tt_write_watch_count) {
+        watch &w = watches[i];
+        if (a >= w.base && a - w.base < w.size && n <= w.size - (a - w.base)) return &w;
+    }
     return nullptr;
 }
 bool ensure_latched_locked(watch *w)
@@ -127,84 +173,90 @@ bool tt_write_watch_add(void *base, size_t size)
         watches = (watch *)p; capwatches = cap;
     }
     if (!register_range((uintptr_t)base, size)) return false;
-    watches[tt_write_watch_count] = { (uintptr_t)base, size, nullptr, 0 };
-    __atomic_store_n(&tt_write_watch_count, tt_write_watch_count + 1, __ATOMIC_RELEASE);
+    size_t pos = lower_bound_base_locked((uintptr_t)base);
+    if (pos < tt_write_watch_count)
+        memmove(&watches[pos + 1], &watches[pos], (tt_write_watch_count - pos) * sizeof(watch));
+    watches[pos] = { (uintptr_t)base, size, nullptr, 0 };
+    ww_publish_locked(tt_write_watch_count + 1);
     return true;
 }
 void tt_write_watch_remove(void *base)
 {
-    if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE)) return;
+    uintptr_t b = (uintptr_t)base;
+    if (!ww_bounds_may_overlap(b, b < ~(uintptr_t)0 ? b + 1 : b)) return;
     tt::ScopedLock l(ww_lock);
-    for (size_t i = 0; i < tt_write_watch_count; i++)
-        if (watches[i].base == (uintptr_t)base) {
-            if (watches[i].latched) {
-                tt_vm_unhide_range(watches[i].latched, watches[i].latched_bytes);
-                munmap(watches[i].latched, watches[i].latched_bytes);
-            }
-            size_t nn = tt_write_watch_count - 1;
-            memmove(&watches[i], &watches[i + 1], (nn - i) * sizeof(watch));
-            __atomic_store_n(&tt_write_watch_count, nn, __ATOMIC_RELEASE);
-            return;
+    size_t i = lower_bound_base_locked(b);
+    if (i < tt_write_watch_count && watches[i].base == b) {
+        if (watches[i].latched) {
+            tt_vm_unhide_range(watches[i].latched, watches[i].latched_bytes);
+            munmap(watches[i].latched, watches[i].latched_bytes);
         }
+        size_t nn = tt_write_watch_count - 1;
+        memmove(&watches[i], &watches[i + 1], (nn - i) * sizeof(watch));
+        ww_publish_locked(nn);
+    }
 }
 void tt_write_watch_on_partial_release(void *alloc_base, void *rel_base, size_t rel_size)
 {
-    if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE)) return;
     uintptr_t rb = (uintptr_t)rel_base, re = rb + rel_size;
-    if (re <= rb) return;
+    if (re <= rb || !ww_bounds_may_overlap(rb, re)) return;
     tt::ScopedLock l(ww_lock);
-    for (size_t i = 0; i < tt_write_watch_count; i++) {
-        if (watches[i].base != (uintptr_t)alloc_base) continue;
-        watch orig = watches[i];
-        uintptr_t wb = orig.base, we = wb + orig.size;
-        if (re <= wb || rb >= we) return;
-        bool have_lo = rb > wb, have_hi = re < we;
-        auto fill_sub = [&](watch &dst, uintptr_t sb, uintptr_t se) {
-            dst = { sb, se - sb, nullptr, 0 };
-            if (orig.latched) {
-                for (uintptr_t p = sb; p < se; p += 0x1000) {
-                    if (latched_test(&orig, p)) {
-                        if (!ensure_latched_locked(&dst)) break;
-                        latched_set(&dst, p);
-                    }
-                }
-            }
-        };
-        if (!have_lo && !have_hi) {
-            size_t nn = tt_write_watch_count - 1;
-            memmove(&watches[i], &watches[i + 1], (nn - i) * sizeof(watch));
-            __atomic_store_n(&tt_write_watch_count, nn, __ATOMIC_RELEASE);
-        } else if (have_lo && have_hi) {
-            if (tt_write_watch_count == capwatches) {
-                size_t nc = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
-                watch *nw = (watch *)mmap(NULL, nc * sizeof *nw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (nw != MAP_FAILED) {
-                    tt_vm_hide_range(nw, nc * sizeof *nw);
-                    if (watches) { memcpy(nw, watches, tt_write_watch_count * sizeof *nw); tt_vm_unhide_range(watches, capwatches * sizeof *watches); munmap(watches, capwatches * sizeof *watches); }
-                    watches = nw; capwatches = nc;
-                }
-            }
-            fill_sub(watches[i], wb, rb);
-            if (tt_write_watch_count < capwatches) {
-                fill_sub(watches[tt_write_watch_count], re, we);
-                __atomic_store_n(&tt_write_watch_count, tt_write_watch_count + 1, __ATOMIC_RELEASE);
-            }
-        } else {
-            fill_sub(watches[i], have_lo ? wb : re, have_lo ? rb : we);
-        }
+    size_t i = lower_bound_base_locked((uintptr_t)alloc_base);
+    if (i >= tt_write_watch_count || watches[i].base != (uintptr_t)alloc_base) return;
+    watch orig = watches[i];
+    uintptr_t wb = orig.base, we = wb + orig.size;
+    if (re <= wb || rb >= we) return;
+    bool have_lo = rb > wb, have_hi = re < we;
+    auto fill_sub = [&](watch &dst, uintptr_t sb, uintptr_t se) {
+        dst = { sb, se - sb, nullptr, 0 };
         if (orig.latched) {
-            tt_vm_unhide_range(orig.latched, orig.latched_bytes);
-            munmap(orig.latched, orig.latched_bytes);
+            for (uintptr_t p = sb; p < se; p += 0x1000) {
+                if (latched_test(&orig, p)) {
+                    if (!ensure_latched_locked(&dst)) break;
+                    latched_set(&dst, p);
+                }
+            }
         }
-        return;
+    };
+    if (!have_lo && !have_hi) {
+        size_t nn = tt_write_watch_count - 1;
+        memmove(&watches[i], &watches[i + 1], (nn - i) * sizeof(watch));
+        ww_publish_locked(nn);
+    } else if (have_lo && have_hi) {
+        if (tt_write_watch_count == capwatches) {
+            size_t nc = capwatches ? capwatches * 2 : 4096 / sizeof(watch);
+            watch *nw = (watch *)mmap(NULL, nc * sizeof *nw, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (nw != MAP_FAILED) {
+                tt_vm_hide_range(nw, nc * sizeof *nw);
+                if (watches) { memcpy(nw, watches, tt_write_watch_count * sizeof *nw); tt_vm_unhide_range(watches, capwatches * sizeof *watches); munmap(watches, capwatches * sizeof *watches); }
+                watches = nw; capwatches = nc;
+            }
+        }
+        fill_sub(watches[i], wb, rb);
+        if (tt_write_watch_count < capwatches) {
+            if (i + 1 < tt_write_watch_count)
+                memmove(&watches[i + 2], &watches[i + 1], (tt_write_watch_count - i - 1) * sizeof(watch));
+            fill_sub(watches[i + 1], re, we);
+            ww_publish_locked(tt_write_watch_count + 1);
+        } else {
+            ww_publish_locked(tt_write_watch_count);
+        }
+    } else {
+        fill_sub(watches[i], have_lo ? wb : re, have_lo ? rb : we);
+        ww_publish_locked(tt_write_watch_count);
+    }
+    if (orig.latched) {
+        tt_vm_unhide_range(orig.latched, orig.latched_bytes);
+        munmap(orig.latched, orig.latched_bytes);
     }
 }
 /* pages of a watched range were replaced (decommitted): watch the new mapping, its pages not written */
 void tt_write_watch_rearm(void *addr, size_t size)
 {
-    if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE)) return;
+    uintptr_t a = (uintptr_t)addr, e = a + size;
+    if (!size || (e > a && !ww_bounds_may_overlap(a, e))) return;
     tt::ScopedLock l(ww_lock);
-    if (uffd >= 0 && find_locked((uintptr_t)addr, size)) register_range((uintptr_t)addr, size);
+    if (uffd >= 0 && find_locked(a, size)) register_range(a, size);
 }
 /* Win11 latches write-watch dirty pages when VirtualProtect touches a watched range so a later
  * MEM_DECOMMIT preserves those dirty pages until ResetWriteWatch / WRITE_WATCH_FLAG_RESET. */
@@ -224,7 +276,7 @@ void tt_write_watch_on_protect(void *addr, size_t size)
     if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE)) return;
     uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
     uintptr_t e = ((uintptr_t)addr + size + 0xFFF) & ~(uintptr_t)0xFFF;
-    if (e <= a) return;
+    if (e <= a || !ww_bounds_may_overlap(a, e)) return;
     struct page_region out[64];
     ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
@@ -281,6 +333,17 @@ static bool ww_page_bounds(void *base, SIZE_T size, uintptr_t *lo, uintptr_t *hi
 bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n)
 {
     if (!__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) || !iov || !n) return false;
+    uintptr_t wmin = __atomic_load_n(&tt_write_watch_min, __ATOMIC_ACQUIRE);
+    uintptr_t wmax = __atomic_load_n(&tt_write_watch_max, __ATOMIC_ACQUIRE);
+    bool maybe = false;
+    for (size_t k = 0; k < n; k++) {
+        if (!iov[k].iov_len || !iov[k].iov_base) continue;
+        uintptr_t lo = (uintptr_t)iov[k].iov_base;
+        uintptr_t hi = lo + iov[k].iov_len;
+        if (hi < lo) hi = ~(uintptr_t)0;
+        if (hi > wmin && lo < wmax) { maybe = true; break; }
+    }
+    if (!maybe) return false;
     ww_pretouch_stack();
     tt::ScopedLock l(ww_lock);
     if (uffd < 0 || !tt_write_watch_count) return false;
@@ -289,8 +352,8 @@ bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n)
         uintptr_t lo = (uintptr_t)iov[k].iov_base;
         uintptr_t hi = lo + iov[k].iov_len;
         if (hi < lo) hi = ~(uintptr_t)0;
-        for (size_t i = 0; i < tt_write_watch_count; i++)
-            if (lo < watches[i].base + watches[i].size && hi > watches[i].base) return true;
+        size_t i = lower_bound_end_locked(lo);
+        if (i < tt_write_watch_count && watches[i].base < hi) return true;
     }
     return false;
 }
@@ -317,7 +380,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     tt::ScopedLock l(ww_lock);
     bool watched = false, scan_ok = true;
     if (uffd >= 0) {
-        for (size_t i = 0; i < tt_write_watch_count && scan_ok; i++) {
+        for (size_t i = lower_bound_end_locked(a); i < tt_write_watch_count && watches[i].base < e && scan_ok; i++) {
             uintptr_t wb = watches[i].base, we = wb + watches[i].size;
             uintptr_t lo = a > wb ? a : wb, hi = e < we ? e : we;
             if (lo >= hi) continue;
@@ -358,7 +421,7 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     if (watched && scan_ok && uffd >= 0 && off > 0) {
         uintptr_t wrote_end = ((uintptr_t)dst + off + 0xFFF) & ~(uintptr_t)0xFFF;
         if (wrote_end > e || wrote_end < a) wrote_end = e;
-        for (size_t i = 0; i < tt_write_watch_count; i++) {
+        for (size_t i = lower_bound_end_locked(a); i < tt_write_watch_count && watches[i].base < wrote_end; i++) {
             uintptr_t wb = watches[i].base, we = wb + watches[i].size;
             uintptr_t lo = a > wb ? a : wb, hi = wrote_end < we ? wrote_end : we;
             if (lo >= hi) continue;

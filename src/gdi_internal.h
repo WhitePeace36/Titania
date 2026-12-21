@@ -43,7 +43,7 @@ typedef struct { float eM11, eM12, eM21, eM22, eDx, eDy; } XFORM_;
 /* mono_ddb: a 1 bpp DDB source (no colour table) into a colour destination: 0 is the destination's
  * text colour, 1 its background. to_mono: a source of another format into a 1 bpp DDB: what has the
  * source DC's background colour (src_bk, as the source can hold it) becomes 1, the rest 0. */
-struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; bool to_mono; };
+struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; bool to_mono; bool probed = false; };
 static const uint8_t hatches[6][8] = {
     { 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00 },   /* HS_HORIZONTAL */
     { 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08 },   /* HS_VERTICAL */
@@ -93,7 +93,7 @@ bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *
 void dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out);
 uint32_t gdi_new_pal_id();
 void default_color_table(int bpp, uint32_t *pal);
-BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode, bool stretch_blt_exc = false);
+BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode, bool stretch_blt_exc = false, bool device_coords = false);
 HGDIOBJ create_dib_pattern_brush_hglobal(void *g, UINT usage);
 WINAPI HGDIOBJ tt_CreateDIBPatternBrushPt(const void *packed, UINT usage);
 WINAPI HGDIOBJ tt_CreateSolidBrush(COLORREF c);
@@ -112,5 +112,46 @@ bool display_bitmap_stale_invalidate_locked();
 void dc_fast_publish(const gdi_dc *dc);
 gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0);
 static inline gdi_dc *gdi_get_dc_locked(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC)); }
+} // namespace tt_gdi
+extern "C" int tt_gdi_lock_depth(void);
+namespace tt_gdi {
+static inline bool mem_bitmap_pinnable(const gdi_bitmap *b)
+{
+    return b && b->handle && !b->window_surface && !b->kmt;
+}
+struct blit_pin {
+    gdi_bitmap *db = nullptr;
+    gdi_bitmap *sb = nullptr;
+    gdi_brush *br = nullptr;
+    bool active = false;
+    void pin(gdi_bitmap *d, const gdi_bitmap *s, const gdi_brush *b)
+    {
+        db = d && d->handle && !d->stock ? d : nullptr;
+        sb = s && s->handle && !s->stock ? const_cast<gdi_bitmap *>(s) : nullptr;
+        br = b && b->handle && !b->stock ? const_cast<gdi_brush *>(b) : nullptr;
+        if (db) db->selected++;
+        if (sb) sb->selected++;
+        if (br) br->selected++;
+        active = true;
+    }
+    void unpin()   /* caller must hold gdi_lock */
+    {
+        if (!active) return;
+        active = false;
+        if (br) deselect(br);
+        if (sb) deselect(sb);
+        if (db) deselect(db);
+    }
+    ~blit_pin() { unpin(); }
+};
+static inline void snapshot_bitmap(const gdi_bitmap *b, gdi_bitmap *out)
+{
+    out->w = b->w; out->h = b->h; out->bpp = b->bpp; out->stride = b->stride;
+    out->top = b->top; out->pitch = b->pitch; out->dib = b->dib;
+    out->ncolors = b->ncolors;
+    if (b->bpp <= 8) memcpy(out->pal, b->pal, sizeof out->pal);
+    out->bitfields = b->bitfields;
+    memcpy(out->masks, b->masks, sizeof out->masks);
+}
 } // namespace tt_gdi
 using namespace tt_gdi;

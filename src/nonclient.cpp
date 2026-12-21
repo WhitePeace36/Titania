@@ -113,7 +113,7 @@ LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (wp) {
     case HTVSCROLL: send(h, 0x0112 /* WM_SYSCOMMAND */, 0xF070 /* SC_VSCROLL */ + HTVSCROLL, lp); break;
     case HTHSCROLL: send(h, 0x0112, 0xF080 /* SC_HSCROLL */ + HTHSCROLL, lp); break;
-    case HTMENU: if (m == 0x00A1) send(h, 0x0112, 0xF090 /* SC_MOUSEMENU */ + HTMENU, lp); break;
+    case HTMENU: send(h, 0x0112, 0xF090 /* SC_MOUSEMENU */ + HTMENU, lp); break;
     case HTCAPTION: if (m == 0x00A1) send(h, 0x0112, 0xF010 /* SC_MOVE */ + HTCAPTION, lp); break;   /* the compositor moves it */
     case HTLEFT: case HTRIGHT: case HTTOP: case HTTOPLEFT: case HTTOPRIGHT: case HTBOTTOM: case HTBOTTOMLEFT: case HTBOTTOMRIGHT:
         if (m == 0x00A1) send(h, 0x0112, 0xF000 /* SC_SIZE */ + (wp - HTLEFT + 1) /* WMSZ_LEFT ... WMSZ_BOTTOMRIGHT */, lp);

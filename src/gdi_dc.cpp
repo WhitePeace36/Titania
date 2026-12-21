@@ -1,5 +1,6 @@
 /* gdi_dc.cpp: device contexts, attributes, coordinates, device capabilities, drawing views and the span painter, SelectObject (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include "nt_io.h"
 #include "util/dib.h"
 #include <cmath>
 #include <cstddef>
@@ -124,6 +125,7 @@ void tt_gdi::print_set_vis(gdi_dc *dc)
 {
     dc->origin = { dc->print->m.off_x, dc->print->m.off_y };
     dc->vis = { 0, 0, dc->print->m.res_w, dc->print->m.res_h };
+    if (dc->handle) dc_fast_publish(dc);
 }
 static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide, bool ic = false)
 {
@@ -183,6 +185,7 @@ void tt_mf_discard(gdi_dc *dc);
 enum {
     DC_FAST_TEXT = 0, DC_FAST_BK, DC_FAST_BKMODE, DC_FAST_ROP2, DC_FAST_POLYFILL,
     DC_FAST_STRETCH, DC_FAST_TEXTALIGN, DC_FAST_GRAPHICS, DC_FAST_MAPMODE,
+    DC_FAST_DC_BRUSH, DC_FAST_DC_PEN, DC_FAST_ORG_X, DC_FAST_ORG_Y,
     DC_FAST_COUNT, DC_FAST_LAYOUT = DC_FAST_COUNT,
 };
 enum { DC_OBJ_PEN = 0, DC_OBJ_BRUSH, DC_OBJ_FONT, DC_OBJ_PAL, DC_OBJ_BITMAP, DC_OBJ_COUNT };
@@ -191,6 +194,7 @@ struct alignas(64) dc_fast_slot {
     uint32_t seq;
     uint32_t handle;
     int type;
+    uint8_t fast_caps_ok;
     uint32_t vals[DC_FAST_COUNT];
     HGDIOBJ objs[DC_OBJ_COUNT];
 };
@@ -201,11 +205,13 @@ void tt_gdi::dc_fast_publish(const gdi_dc *dc)
     if (!dc || !dc->handle) return;
     uint32_t v = (uint32_t)(uintptr_t)dc->handle;
     dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
+    uint8_t caps_ok = (!dc->print && dc->type != G_METADC && dc_ref_print_metrics.find((HDC)dc->handle) == dc_ref_print_metrics.end()) ? 1u : 0u;
     uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&s.seq, seq + 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&s.handle, v, __ATOMIC_RELAXED);
     __atomic_store_n(&s.type, dc->type, __ATOMIC_RELAXED);
+    __atomic_store_n(&s.fast_caps_ok, caps_ok, __ATOMIC_RELAXED);
     __atomic_store_n(&s.vals[DC_FAST_TEXT], (uint32_t)dc->s.text, __ATOMIC_RELAXED);
     __atomic_store_n(&s.vals[DC_FAST_BK], (uint32_t)dc->s.bk, __ATOMIC_RELAXED);
     __atomic_store_n(&s.vals[DC_FAST_BKMODE], (uint32_t)dc->s.bkmode, __ATOMIC_RELAXED);
@@ -215,6 +221,10 @@ void tt_gdi::dc_fast_publish(const gdi_dc *dc)
     __atomic_store_n(&s.vals[DC_FAST_TEXTALIGN], (uint32_t)dc->s.textalign, __ATOMIC_RELAXED);
     __atomic_store_n(&s.vals[DC_FAST_GRAPHICS], (uint32_t)dc->s.graphics, __ATOMIC_RELAXED);
     __atomic_store_n(&s.vals[DC_FAST_MAPMODE], (uint32_t)dc->s.mapmode, __ATOMIC_RELAXED);
+    __atomic_store_n(&s.vals[DC_FAST_DC_BRUSH], (uint32_t)dc->s.dc_brush, __ATOMIC_RELAXED);
+    __atomic_store_n(&s.vals[DC_FAST_DC_PEN], (uint32_t)dc->s.dc_pen, __ATOMIC_RELAXED);
+    __atomic_store_n(&s.vals[DC_FAST_ORG_X], (uint32_t)dc->origin.x, __ATOMIC_RELAXED);
+    __atomic_store_n(&s.vals[DC_FAST_ORG_Y], (uint32_t)dc->origin.y, __ATOMIC_RELAXED);
     __atomic_store_n(&s.objs[DC_OBJ_PEN], dc->s.pen, __ATOMIC_RELAXED);
     __atomic_store_n(&s.objs[DC_OBJ_BRUSH], dc->s.brush, __ATOMIC_RELAXED);
     __atomic_store_n(&s.objs[DC_OBJ_FONT], dc->s.font, __ATOMIC_RELAXED);
@@ -255,6 +265,8 @@ static WINAPI __attribute__((noinline, cold)) uint32_t dc_get_state_slow(HDC h, 
     case DC_FAST_TEXTALIGN: return (uint32_t)dc->s.textalign;
     case DC_FAST_GRAPHICS:  return (uint32_t)dc->s.graphics;
     case DC_FAST_MAPMODE:   return (uint32_t)dc->s.mapmode;
+    case DC_FAST_DC_BRUSH:  return (uint32_t)dc->s.dc_brush;
+    case DC_FAST_DC_PEN:    return (uint32_t)dc->s.dc_pen;
     default:                return def;
     }
 }
@@ -330,11 +342,13 @@ extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref)
     if (rdc->print) {
         dc_ref_print_metrics[dst] = rdc->print->m;
         ddc->vis = { 0, 0, rdc->print->m.res_w, rdc->print->m.res_h };
+        dc_fast_publish(ddc);
     } else {
         auto it = dc_ref_print_metrics.find(ref);
         if (it != dc_ref_print_metrics.end()) {
             dc_ref_print_metrics[dst] = it->second;
             ddc->vis = { 0, 0, it->second.res_w, it->second.res_h };
+            dc_fast_publish(ddc);
         } else {
             tt_monitor *m = tt_wl_monitor(rdc->monitor < tt_wl_monitor_count() ? rdc->monitor : 0);
             int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
@@ -465,21 +479,23 @@ static inline __attribute__((always_inline)) bool dc_fast_noop_val(HDC h, int fa
     static WINAPI TT_NOSP T tt_Set##name(HDC h, T v) { if (__builtin_expect(dc_fast_noop_val(h, fast_id, (uint32_t)v), 0)) return v; return set_##field##_slow(h, v); }
 DC_GETSET(TextColor, text, DC_FAST_TEXT, COLORREF, 0xFFFFFFFF)
 DC_GETSET(BkColor, bk, DC_FAST_BK, COLORREF, 0xFFFFFFFF)
-static WINAPI COLORREF tt_GetDCBrushColor(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? (COLORREF)dc->s.dc_brush : 0xFFFFFFFFu; }
+static WINAPI TT_NOSP COLORREF tt_GetDCBrushColor(HDC h) { return (COLORREF)dc_get_state_fast(h, DC_FAST_DC_BRUSH, 0xFFFFFFFFu, false); }
 static WINAPI COLORREF tt_SetDCBrushColor(HDC h, COLORREF v)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0xFFFFFFFFu;
     COLORREF o = dc->s.dc_brush; dc->s.dc_brush = v;
+    dc_fast_publish(dc);
     if (dc->mf && dc->type == G_ENHMETADC) tt_mf_dc_color(dc, false, v);
     return o;
 }
-static WINAPI COLORREF tt_GetDCPenColor(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? (COLORREF)dc->s.dc_pen : 0xFFFFFFFFu; }
+static WINAPI TT_NOSP COLORREF tt_GetDCPenColor(HDC h) { return (COLORREF)dc_get_state_fast(h, DC_FAST_DC_PEN, 0xFFFFFFFFu, false); }
 static WINAPI COLORREF tt_SetDCPenColor(HDC h, COLORREF v)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0xFFFFFFFFu;
     COLORREF o = dc->s.dc_pen; dc->s.dc_pen = v;
+    dc_fast_publish(dc);
     if (dc->mf && dc->type == G_ENHMETADC) tt_mf_dc_color(dc, true, v);
     return o;
 }
@@ -522,7 +538,19 @@ static WINAPI TT_NOSP int tt_SetBkMode(HDC h, int m)
     return set_bkmode_slow(h, m);
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetROP2(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_ROP2, 0u, true); }
-static WINAPI int tt_SetROP2(HDC h, int r) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; if (dc->mf) tt_mf_int(dc, MF_ROP2, r); if (dc->type == G_METADC) return 1; int o = dc->s.rop2; dc->s.rop2 = r; dc_fast_publish(dc); return o; }
+static WINAPI __attribute__((noinline)) int set_rop2_slow(HDC h, int r)
+{
+    gdi_lock_hold g; gdi_dc *dc = gdi_get_dc_locked(h);
+    if (!dc) return 0;
+    if (__builtin_expect(dc->mf != nullptr, 0)) mf_int_cold(dc, MF_ROP2, r);
+    if (dc->type == G_METADC) return 1;
+    int o = dc->s.rop2; dc->s.rop2 = r; dc_fast_publish(dc); return o;
+}
+static WINAPI TT_NOSP int tt_SetROP2(HDC h, int r)
+{
+    if (__builtin_expect(dc_fast_noop_val(h, DC_FAST_ROP2, (uint32_t)r), 0)) return r;
+    return set_rop2_slow(h, r);
+}
 static WINAPI __attribute__((no_stack_protector)) int tt_GetPolyFillMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_POLYFILL, 0u, true); }
 /* Win11 takes any mode, 0 included (7 returns the previous mode); fills treat all but WINDING (2) as ALTERNATE */
 static WINAPI int tt_SetPolyFillMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || m < 0) return 0; if (dc->mf) tt_mf_int(dc, MF_POLYFILL, m); if (dc->type == G_METADC) return 1; int o = dc->s.polyfill; dc->s.polyfill = m; dc_fast_publish(dc); return o; }
@@ -572,7 +600,34 @@ static WINAPI BOOL tt_GetBrushOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writabl
 static WINAPI BOOL tt_SetBrushOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) *old = dc->s.brush_org; dc->s.brush_org = { x, y }; return TRUE; }
 static WINAPI BOOL tt_SetTextJustification(HDC h, int extra, int count) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; dc->s.break_extra = extra; dc->s.break_count = count; return TRUE; }
 static WINAPI BOOL tt_GetCurrentPositionEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; p->x = lround(dc->s.cur_x); p->y = lround(dc->s.cur_y); return TRUE; }
-static WINAPI BOOL tt_GetDCOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; *p = dc->origin; return TRUE; }
+static WINAPI __attribute__((noinline, cold)) BOOL get_dc_org_ex_slow(HDC h, POINT *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    dc_fast_publish(dc);
+    *p = dc->origin;
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetDCOrgEx(HDC h, POINT *p)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h;
+    if (__builtin_expect(!v || !p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
+        return get_dc_org_ex_slow(h, p);
+    const dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
+    uint32_t seq1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(seq1 & 1u) && __atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v, 1)) {
+        LONG ox = (LONG)__atomic_load_n(&s.vals[DC_FAST_ORG_X], __ATOMIC_RELAXED);
+        LONG oy = (LONG)__atomic_load_n(&s.vals[DC_FAST_ORG_Y], __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1, 1)) {
+            if (__builtin_expect(!tt_poke(&p->x, ox), 0)) return FALSE;
+            p->y = oy;
+            return TRUE;
+        }
+    }
+    return get_dc_org_ex_slow(h, p);
+}
 
 /* ---- coordinates */
 static void mapping(const gdi_dc *dc, double *sx, double *sy, double *ox, double *oy)
@@ -951,11 +1006,34 @@ static int caps(gdi_dc *dc, int idx)
     return 0;
 }
 /* an invalid or NULL DC answers 0, as on Windows */
-static WINAPI int tt_GetDeviceCaps(HDC h, int idx)
+static WINAPI __attribute__((noinline)) int get_device_caps_slow(HDC h, int idx)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    dc_fast_publish(dc);
     return caps(dc, idx);
+}
+static WINAPI TT_NOSP int tt_GetDeviceCaps(HDC h, int idx)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h;
+    if (__builtin_expect(v != 0u, 1)) {
+        const dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
+        uint32_t seq1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!(seq1 & 1u) && __atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v, 1)) {
+            uint8_t ok = __atomic_load_n(&s.fast_caps_ok, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&s.seq, __ATOMIC_RELAXED) == seq1 && ok, 1)) {
+                switch (idx) {
+                case 0: return 0x4000;
+                case 2: case 14: case 119: return 1;
+                case 88: case 90: return 96;
+                case 120: case 121: return 0;
+                default: break;
+                }
+            }
+        }
+    }
+    return get_device_caps_slow(h, idx);
 }
 
 /* ------------------------------------------------------------------ drawing views and the span painter */

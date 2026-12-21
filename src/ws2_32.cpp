@@ -19,8 +19,20 @@
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
 extern size_t tt_write_watch_count;                    /* writewatch.cpp */
+extern uintptr_t tt_write_watch_min, tt_write_watch_max;
 extern bool tt_write_watch_overlaps_iov(const struct iovec *iov, size_t n);
 extern bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len);
+
+static inline bool ww_may_overlap(const void *p, size_t len)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    if (!len) return false;
+    uintptr_t lo = (uintptr_t)p, hi = lo + len;
+    if (__builtin_expect(hi < lo, 0)) return true;
+    uintptr_t wmin = __atomic_load_n(&tt_write_watch_min, __ATOMIC_ACQUIRE);
+    uintptr_t wmax = __atomic_load_n(&tt_write_watch_max, __ATOMIC_ACQUIRE);
+    return hi > wmin && lo < wmax;
+}
 
 /* Verify writability page-by-page without touching MEM_WRITE_WATCH pages so we never consume
  * queued socket bytes into a bounce buffer before discovering a PAGE_READONLY/unmapped guest page. */
@@ -44,7 +56,7 @@ static bool ww_range_writable(const void *p, size_t len)
 }
 bool tt_ws2::user_writable_noww(const void *p, size_t n)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) == 0, 1))
+    if (__builtin_expect(!ww_may_overlap(p, n), 1))
         return user_writable((void *)p, n);
     return ww_range_writable(p, n);
 }
@@ -114,15 +126,21 @@ static __attribute__((noinline)) ssize_t recvmsg_no_ww_slow(int fd, msghdr *m, i
 }
 static inline ssize_t recvmsg_no_ww(int fd, msghdr *m, int flags)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0))
+    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        if (!m || !m->msg_iov || !m->msg_iovlen || (m->msg_iovlen == 1 && !ww_may_overlap(m->msg_iov[0].iov_base, m->msg_iov[0].iov_len))) {
+            ssize_t r;
+            do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
+            return r;
+        }
         return recvmsg_no_ww_slow(fd, m, flags);
+    }
     ssize_t r;
     do r = recvmsg(fd, m, flags); while (r < 0 && errno == EINTR);
     return r;
 }
 static inline ssize_t recv_no_ww(int fd, void *buf, size_t len, int flags)
 {
-    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+    if (__builtin_expect(ww_may_overlap(buf, len), 0)) {
         iovec iv = { buf, len };
         msghdr m = {}; m.msg_iov = &iv; m.msg_iovlen = 1;
         return recvmsg_no_ww_slow(fd, &m, flags);
@@ -892,7 +910,7 @@ int tt_ws2::update_interest(tt_sock *s)
 static void put_addr_block(char *p, DWORD space, const sockaddr_storage *a, socklen_t l, const std::string *un_own = nullptr)
 {
     if (space < 4) return;
-    if (__builtin_expect(__atomic_load_n(&tt_write_watch_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+    if (__builtin_expect(ww_may_overlap(p, space), 0)) {
         int cap = (int)std::min<DWORD>(space - 4, (DWORD)sizeof(sockaddr_storage));
         char tmp[4 + sizeof(sockaddr_storage)];
         int wl = cap;
@@ -1138,7 +1156,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     if (s->notify) notify_refd_locked(s, old, nfd);
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
     retire_fd_locked(s, old);
-    s->rd_eof = s->eof_empty = s->dead = false; s->connected_at = 0;
+    s->rd_eof = s->eof_empty = s->dead = false; clear_connected_at(s);
     s->afd_mute = 0; s->peek_err = 0; s->connect_err = 0;
     __atomic_store_n(&s->so_broadcast, false, __ATOMIC_RELAXED); __atomic_store_n(&s->connected_bcast, false, __ATOMIC_RELAXED);   /* the new fd has it off */
     __atomic_store_n(&s->errs[4], 0, __ATOMIC_RELEASE);
@@ -1359,8 +1377,8 @@ static void post_connected(tt_sock *s);
 static bool complete_connecting_locked(tt_sock *s, std::vector<afd_poll *> *afd_done = nullptr)
 {
     if (s->type != SOCK_STREAM || s->state != ST_CONNECTING) return false;
+    mark_connected_at(s);
     __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE);
-    s->connected_at = time(nullptr);
     save_peer_locked(s);
     s->afd_mute = 0;
     post_connected(s);
@@ -1730,7 +1748,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         if (as->notify) notify_refd_locked(as, old, nfd);
         abort_waiters_locked(as);
         retire_fd_locked(as, old);
-        __atomic_store_n(&as->state, ST_CONNECTED, __ATOMIC_RELEASE); as->connected_at = time(nullptr);
+        mark_connected_at(as); __atomic_store_n(&as->state, ST_CONNECTED, __ATOMIC_RELEASE);
         as->peer = peer; as->peer_len = pl;
         __atomic_store_n(&as->ctx_stale, true, __ATOMIC_RELAXED); as->ex_connector = false;
         as->afd_mute = 0;
@@ -3134,7 +3152,7 @@ int tt_ws2::connect_result_locked(tt_sock *s)
     __atomic_store_n(&s->errs[4], err ? errno_to_wsa(err) : 0, __ATOMIC_RELEASE);
     s->afd_mute = 0;
     if (err) { __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE); s->peer_len = 0; }   /* (connect() kept the target for getpeername) */
-    else { __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE); s->connected_at = time(nullptr); save_peer_locked(s); }
+    else { mark_connected_at(s); __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE); save_peer_locked(s); }
     return err;
 }
 int tt_ws2::finish_connecting(tt_sock *s, uint32_t revents)
@@ -3163,10 +3181,10 @@ void tt_ws2::set_state(tt_sock *s, int state)
 {
     pthread_mutex_lock(&s->m);
     if (state != ST_FRESH) notify_leave_fresh_locked(s);
+    if (state == ST_CONNECTED) mark_connected_at(s);
+    else if (state == ST_FRESH) { clear_connected_at(s); s->peer_len = 0; }   /* (a connect() given up or disconnected: no target for getpeername) */
     __atomic_store_n(&s->state, state, __ATOMIC_RELEASE);
     s->afd_mute = 0;
-    if (state == ST_CONNECTED) s->connected_at = time(nullptr);
-    else if (state == ST_FRESH) s->peer_len = 0;   /* (a connect() given up or disconnected: no target for getpeername) */
     update_interest(s);
     pthread_mutex_unlock(&s->m);
 }
@@ -3176,7 +3194,7 @@ void tt_ws2::set_connected(tt_sock *s)
     std::vector<afd_poll *> afd_done;
     pthread_mutex_lock(&s->m);
     notify_leave_fresh_locked(s);
-    __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE); s->connected_at = time(nullptr);
+    mark_connected_at(s); __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE);
     save_peer_locked(s);
     s->afd_mute = 0;
     post_connected(s);
@@ -3190,7 +3208,7 @@ void tt_ws2::complete_connecting(tt_sock *s)
     std::vector<afd_poll *> afd_done;
     pthread_mutex_lock(&s->m);
     if (s->state == ST_CONNECTING) {
-        __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE); s->connected_at = time(nullptr);
+        mark_connected_at(s); __atomic_store_n(&s->state, ST_CONNECTED, __ATOMIC_RELEASE);
         save_peer_locked(s);
         s->afd_mute = 0;
         post_connected(s);

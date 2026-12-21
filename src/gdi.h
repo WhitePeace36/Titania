@@ -54,6 +54,7 @@ struct gdi_bitmap : gdi_obj {
     SIZE dim = {};             /* SetBitmapDimensionEx */
     struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
     bool window_surface = false;
+    struct gdi_surface_entry *surface_entry = nullptr;   /* O(1) back-pointer into gdi_region.cpp surfaces map */
     std::vector<uint32_t> inv_key; std::vector<uint8_t> inv_idx;   /* gdi_pal_index's cache */
     uint32_t pal_id = 0;                    /* changes with the colour table; 0 for temporary views */
     uint32_t map_src = 0, map_dst = 0; uint8_t idx_map[256] = {};   /* paletted blits: the last index map into this bitmap */
@@ -142,6 +143,7 @@ struct gdi_dc : gdi_obj {
     int16_t color_adj[12] = { 24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0 };   /* COLORADJUSTMENT, Windows' default */
     gdi_dc *win_dc_prev = nullptr, *win_dc_next = nullptr;   /* intrusive list of live kind==1 window DCs under gdi_lock */
     bool in_win_dcs = false;
+    uint8_t owner_kind = 0;    /* 0 = cache DC, 1 = CS_OWNDC, 2 = CS_CLASSDC */
 };
 
 /* ---- handles */
