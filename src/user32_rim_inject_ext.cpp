@@ -385,19 +385,25 @@ static inline bool window_dead(const tt_window *w)
 
 static void prune_dead_windows_locked(void)
 {
-    auto prune_map = [](auto &m) {
-        if (m.size() <= 64u) return;
+    if (g_mit_last_recipient && window_dead(g_mit_last_recipient))
+        g_mit_last_recipient = nullptr;
+    /* amortized (each insert calls this): a sweep costs the maps' size, so it runs once per that many calls */
+    static size_t prune_calls, prune_every = 64;
+    if (++prune_calls < prune_every) return;
+    prune_calls = 0;
+    size_t left = 0;
+    auto prune_map = [&left](auto &m) {
         for (auto it = m.begin(); it != m.end(); ) {
             if (window_dead(it->first)) it = m.erase(it);
             else ++it;
         }
+        left += m.size();
     };
     prune_map(g_delegated_windows);
     prune_map(g_window_inertia);
     prune_map(g_handwriting_delegations);
     prune_map(g_window_input_sink_hints);
-    if (g_mit_last_recipient && window_dead(g_mit_last_recipient))
-        g_mit_last_recipient = nullptr;
+    prune_every = left > 64 ? left : 64;
 }
 
 static uint64_t find_live_thread_serial(DWORD tid)

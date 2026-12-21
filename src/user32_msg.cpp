@@ -1,6 +1,154 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#include <list>
+#include <new>
+#include <unordered_map>
 #define TT_NOSP __attribute__((no_stack_protector))
+
+struct tt_paint_dirty {
+    std::list<tt_window *> list;
+    std::unordered_map<tt_window *, std::list<tt_window *>::iterator> idx;
+};
+
+struct timer_key {
+    HWND hwnd;
+    UINT_PTR id;
+    bool sys;
+    bool operator==(const timer_key &o) const { return hwnd == o.hwnd && id == o.id && sys == o.sys; }
+};
+struct timer_key_hash {
+    size_t operator()(const timer_key &k) const noexcept
+    {
+        uint64_t h = (uint64_t)(uintptr_t)k.hwnd * 0x9E3779B97F4A7C15ull;
+        h ^= (uint64_t)k.id + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        return (size_t)(h ^ (k.sys ? 1ull : 0ull));
+    }
+};
+struct tt_timer_store {
+    std::vector<tt_timer *> heap;
+    std::unordered_map<timer_key, tt_timer *, timer_key_hash> by_key;
+    std::unordered_map<HWND, tt_timer *> by_hwnd;
+    std::unordered_map<void *, uint32_t> proc_refs;
+};
+
+static void heap_sift_up(std::vector<tt_timer *> &h, uint32_t i)
+{
+    tt_timer *t = h[i];
+    while (i > 0) {
+        uint32_t p = (i - 1u) >> 1;
+        if (h[p]->due <= t->due) break;
+        h[i] = h[p];
+        h[i]->heap_idx = i;
+        i = p;
+    }
+    h[i] = t;
+    t->heap_idx = i;
+}
+static void heap_sift_down(std::vector<tt_timer *> &h, uint32_t i)
+{
+    uint32_t n = (uint32_t)h.size();
+    tt_timer *t = h[i];
+    for (;;) {
+        uint32_t l = (i << 1) + 1u;
+        if (l >= n) break;
+        uint32_t r = l + 1u;
+        uint32_t best = (r < n && h[r]->due < h[l]->due) ? r : l;
+        if (t->due <= h[best]->due) break;
+        h[i] = h[best];
+        h[i]->heap_idx = i;
+        i = best;
+    }
+    h[i] = t;
+    t->heap_idx = i;
+}
+static inline void heap_update(std::vector<tt_timer *> &h, uint32_t i, uint64_t old_due)
+{
+    if (h[i]->due < old_due) heap_sift_up(h, i);
+    else if (h[i]->due > old_due) heap_sift_down(h, i);
+}
+static void heap_remove(std::vector<tt_timer *> &h, uint32_t i)
+{
+    uint32_t last = (uint32_t)h.size() - 1u;
+    if (i != last) {
+        uint64_t old_due = h[i]->due;
+        tt_timer *moved = h[last];
+        h[i] = moved;
+        moved->heap_idx = i;
+        h.pop_back();
+        heap_update(h, i, old_due);
+    } else {
+        h.pop_back();
+    }
+}
+static void timer_hwnd_link(tt_timer_store *ts, tt_timer *t)
+{
+    if (!t->hwnd) return;
+    tt_timer *&head = ts->by_hwnd[t->hwnd];
+    t->hwnd_prev = nullptr;
+    t->hwnd_next = head;
+    if (head) head->hwnd_prev = t;
+    head = t;
+}
+static void timer_hwnd_unlink(tt_timer_store *ts, tt_timer *t)
+{
+    if (!t->hwnd) return;
+    if (t->hwnd_prev) t->hwnd_prev->hwnd_next = t->hwnd_next;
+    else {
+        auto it = ts->by_hwnd.find(t->hwnd);
+        if (it != ts->by_hwnd.end()) {
+            if (t->hwnd_next) it->second = t->hwnd_next;
+            else ts->by_hwnd.erase(it);
+        }
+    }
+    if (t->hwnd_next) t->hwnd_next->hwnd_prev = t->hwnd_prev;
+    t->hwnd_prev = t->hwnd_next = nullptr;
+}
+static void timer_proc_inc(tt_timer_store *ts, void *proc)
+{
+    if (proc) ts->proc_refs[proc]++;
+}
+static void timer_proc_dec(tt_timer_store *ts, void *proc)
+{
+    if (!proc) return;
+    auto it = ts->proc_refs.find(proc);
+    if (it != ts->proc_refs.end() && --it->second == 0) ts->proc_refs.erase(it);
+}
+void tt_user32::paint_dirty_set(struct tt_msgq *q, tt_window *w, bool dirty)
+{
+    msgq_lock(q);
+    tt_paint_dirty *pd = q->paint_dirty;
+    if (dirty) {
+        if (!pd) {
+            pd = new (std::nothrow) tt_paint_dirty();
+            if (!pd) { msgq_unlock(q); return; }
+            __atomic_store_n(&q->paint_dirty, pd, __ATOMIC_RELEASE);
+        }
+        auto it = pd->idx.find(w);
+        if (it == pd->idx.end()) {
+            pd->list.push_back(w);
+            pd->idx.emplace(w, std::prev(pd->list.end()));
+        }
+    } else if (pd) {
+        auto it = pd->idx.find(w);
+        if (it != pd->idx.end()) {
+            pd->list.erase(it->second);
+            pd->idx.erase(it);
+        }
+    }
+    msgq_unlock(q);
+}
+void tt_user32::msgq_aux_free(struct tt_msgq *q)
+{
+    if (q->timer_store) {
+        for (tt_timer *t : q->timer_store->heap) free(t);
+        delete q->timer_store;
+        q->timer_store = nullptr;
+    }
+    if (q->paint_dirty) {
+        delete q->paint_dirty;
+        q->paint_dirty = nullptr;
+    }
+}
 
 /* ------------------------------------------------------------------ messages */
 
@@ -280,25 +428,90 @@ static WINAPI __attribute__((noinline, cold)) BOOL post_message_slow(HWND h, UIN
     if (tt_xwin_owner(h, NULL)) return xproc_post(h, m, wp, lp);
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
 }
+static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *t, HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    tt_thread *me = tt_current();
+    struct tt_msgq *q;
+    bool ref_held = false;
+    if (__builtin_expect(t == me, 1)) {
+        q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!q, 0)) return queue_post_slow_ms(t, h, m, wp, lp);
+        if (__builtin_expect(q == &dead_queue, 0)) return FALSE;
+    } else {
+        __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+        q = __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(!q, 0)) {
+            __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+            return queue_post_slow_ms(t, h, m, wp, lp);
+        }
+        if (__builtin_expect(q == &dead_queue, 0)) {
+            __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+            return FALSE;
+        }
+        __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+        ref_held = true;
+    }
+    uint16_t qs = __builtin_expect(m == TT_WM_CONFIGURE || m == TT_WM_CALL, 0) ? (uint16_t)QS_INTERNAL_
+                : __builtin_expect(m == 0x0312u /* WM_HOTKEY */, 0) ? (uint16_t)(QS_POSTED_ | QS_HOTKEY_)
+                : (uint16_t)QS_POSTED_;
+    DWORD ts = (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000);
+    POINT pt = cursor_pos_get();
+    msgq_lock(q);
+    int slot = q->tail;
+    int next = (slot + 1) & (QMAX - 1);
+    if (__builtin_expect(next == q->head, 0)) {
+        msgq_unlock(q);
+        if (ref_held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+        return queue_post_slow_ms(t, h, m, wp, lp);
+    }
+    MSG *dst = &q->ring[slot];
+    dst->hwnd = h; dst->message = m; dst->wParam = wp; dst->lParam = lp; dst->time = ts; dst->pt = pt;
+    q->hw[slot] = 0;
+    q->qs[slot] = qs;
+    if (__builtin_expect((qs & QS_INTERNAL_) != 0, 0)) __atomic_add_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
+    q->xc[slot] = 0;
+    q->pointer_frame_id[slot] = 0;
+    q->extra[slot] = 0;
+    q->input_src[slot] = 0;
+    __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
+    __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
+    msgq_unlock(q);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&t->msg_waiting, __ATOMIC_ACQUIRE) != 0 ||
+                         __atomic_load_n(&t->msg_wake_fd1, __ATOMIC_ACQUIRE) != 0, 0))
+        thread_wake_ms(t);
+    if (__builtin_expect(ref_held, 0)) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
+    return TRUE;
+}
 WINAPI TT_NOSP BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     /* a posted pointer would outlive what it points at: Windows refuses these even for the own thread */
     if (__builtin_expect(m < 0x0400u && pointer_message_winapi(m, wp, lp), 0)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     if (!h) {
         tt_thread *me = tt_current();
-        if (__builtin_expect(me != NULL, 1)) return queue_post(me, NULL, m, wp, lp);
+        if (__builtin_expect(me != NULL, 1)) return queue_post_fast_ms(me, NULL, m, wp, lp);
         return post_message_slow(NULL, m, wp, lp);
     }
     tt_window *w = tt_window_get(h);
-    if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
+    if (__builtin_expect(w != NULL && w->thread != NULL, 1)) return queue_post_fast_ms(w->thread, h, m, wp, lp);
     return post_message_slow(h, m, wp, lp);
 }
 /* PostMessageA / PostThreadMessageA: characters are queued in UTF-16 (GetMessageA gives them back in the
  * ANSI code page); a WM_CHAR lead byte waits for its trail byte and posts nothing (Windows, Wine) */
 static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp);
-WINAPI BOOL tt_user32::tt_PostMessageA(HWND h, UINT m, WPARAM wp, LPARAM lp)
+static WINAPI __attribute__((noinline, cold)) BOOL post_message_a_char_slow(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (value_char_msg(m) && !char_atow(m, &wp, MAP_POST)) return TRUE;
+    if (!char_atow(m, &wp, MAP_POST)) return TRUE;
+    return tt_PostMessageW(h, m, wp, lp);
+}
+WINAPI TT_NOSP BOOL tt_user32::tt_PostMessageA(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (__builtin_expect(is_value_char_msg(m), 0) && tt_acp_table) {
+        bool dbcs = tt_acp == 932u || tt_acp == 936u || tt_acp == 949u || tt_acp == 950u || tt_acp == 1361u;
+        if (!(tt_acp_ascii && ((m != WM_CHAR && (wp & 0xFFFFu) < 0x80u) || (!dbcs && wp < 0x80u))))
+            return post_message_a_char_slow(h, m, wp, lp);
+    }
     return tt_PostMessageW(h, m, wp, lp);
 }
 static WINAPI BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
@@ -323,10 +536,10 @@ static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp
 WINAPI void tt_user32::tt_PostQuitMessage(int code)
 {
     struct tt_msgq *q = my_queue();
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     q->quit_code = code;
     __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_POSTED_, __ATOMIC_RELEASE);
     tt_thread_wake_msg(q->owner);
 }
@@ -334,10 +547,9 @@ WINAPI void tt_user32::tt_PostQuitMessage(int code)
 /* Shared invariant-TSC/CLOCK_BOOTTIME 100ns clock (avoids 64-bit __udivdi3 on i386 hot loops). */
 static inline uint64_t now_100ns(void) { return tt_qpc_fast_100ns(); }
 
-static void timers_changed_locked(struct tt_msgq *q)
+static inline void timers_changed_locked(struct tt_msgq *q)
 {
-    uint64_t e = ~0ull;
-    for (tt_timer *t = q->timers; t; t = t->next) if (t->due < e) e = t->due;
+    uint64_t e = (q->timer_store && !q->timer_store->heap.empty()) ? q->timer_store->heap[0]->due : ~0ull;
     __atomic_store_n(&q->earliest_due, e, __ATOMIC_RELEASE);
 }
 /* A key-down's characters travel with it (Titania works them out from the layout when the key comes,
@@ -464,7 +676,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
      * a timer set that is not due) */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_100ns() : 0;
     bool timer_due = due != ~0ull && tnow >= due;
-    if ((mask & QS_TIMER_) && timer_due) { pthread_mutex_lock(&q->lock); q->timers_seen = tnow + 1; pthread_mutex_unlock(&q->lock); }   /* timers due now were looked at */
+    if ((mask & QS_TIMER_) && timer_due) { msgq_lock(q); q->timers_seen = tnow + 1; msgq_unlock(q); }   /* timers due now were looked at */
     int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
     /* Empty-queue fast path: nothing posted, no quit -> skip the lock. A message posted
      * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
@@ -472,7 +684,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE))
         goto paint;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     /* an input-ordered internal message passes any filter, but never a key the filter left in the
      * queue before it (bug: PeekMessage(WM_MOUSEFIRST..WM_MOUSELAST) skipped a queued key and ran the
      * input method's commit behind it: the text came before the key's character) */
@@ -503,50 +715,105 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
                 remove_entry(q, i);
                 if (c & QS_INTERNAL_) internal_left_locked(q, c);
             }
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             return true;
         }
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
             if (remove) __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             return true;
         }
     }
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
 paint:
-    /* WM_PAINT for invalid windows of this thread. The hint is cleared before the scan and set again
-     * on a hit, so a window invalidated meanwhile is never missed. Guard the lock xchg with a read-only
-     * load so empty polls never dirty q's cache line. */
+    /* WM_PAINT for invalid windows of this thread (per-queue dirty list: O(1) per paint, parent-before-child).
+     * The hint is cleared before the scan and set again on a hit, so a window invalidated meanwhile is never missed. */
     if ((mask & QS_PAINT_) && !thread_filter(filter) && range_matches(fmin, fmax, WM_PAINT) &&
         __atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
-        bool hit = false;
-        FOR_WINDOWS(w) {
-            if (!__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
-                hit = true;   /* the hint stays set while any window still needs painting */
-                if (!hwnd_matches(filter, w->hwnd)) continue;
-                for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
-                    if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
-                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
+        if (filter) {
+            tt_window *fw = tt_window_get(filter);
+            if (fw && !__atomic_load_n(&fw->destroyed, __ATOMIC_ACQUIRE) && fw->needs_paint &&
+                fw->visible && fw->thread == q->owner && shown_on_screen(fw)) {
+                *out = (MSG){ fw->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
         }
+        tt_window *chosen = nullptr;
+        bool hit = false;
+        msgq_lock(q);
+        if (tt_paint_dirty *pd = q->paint_dirty) {
+            size_t n = pd->list.size();
+            for (auto it = pd->list.begin(); n-- > 0 && it != pd->list.end(); ) {
+                tt_window *w = *it;
+                if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !w->needs_paint || w->thread != q->owner) {
+                    pd->idx.erase(w);
+                    it = pd->list.erase(it);
+                    continue;
+                }
+                if (!w->visible || !shown_on_screen(w)) {
+                    auto cur = it++;
+                    pd->list.splice(pd->list.end(), pd->list, cur);
+                    continue;
+                }
+                hit = true;
+                if (!hwnd_matches(filter, w->hwnd)) { ++it; continue; }
+                for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
+                    if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
+                chosen = w;
+                break;
+            }
+        }
+        msgq_unlock(q);
         if (hit) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
-    }
-    /* timers last */
-    if ((mask & QS_TIMER_) && timer_due && (range_matches(fmin, fmax, WM_TIMER) || range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */))) {
-        pthread_mutex_lock(&q->lock);
-        uint64_t now = now_100ns();
-        for (tt_timer *t = q->timers; t; t = t->next) {
-            UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
-            if (t->due > now || !hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
-            *out = (MSG){ t->hwnd, tmsg, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
-            if (remove) { t->due = now + (uint64_t)(t->ms ? t->ms : 1) * 10000ull; timers_changed_locked(q); }
-            pthread_mutex_unlock(&q->lock);
+        if (chosen) {
+            *out = (MSG){ chosen->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
             return true;
         }
-        pthread_mutex_unlock(&q->lock);
+    }
+    /* timers last (min-heap: O(log M) unfiltered, due-prefix DFS when filtered) */
+    if ((mask & QS_TIMER_) && timer_due && (range_matches(fmin, fmax, WM_TIMER) || range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */))) {
+        msgq_lock(q);
+        tt_timer_store *ts = q->timer_store;
+        if (ts && !ts->heap.empty()) {
+            uint64_t now = now_100ns();
+            tt_timer *hit = nullptr;
+            bool both_msgs = range_matches(fmin, fmax, WM_TIMER) && range_matches(fmin, fmax, 0x0118u);
+            if (!filter && both_msgs) {
+                if (ts->heap[0]->due <= now) hit = ts->heap[0];
+            } else if (ts->heap[0]->due <= now) {
+                uint32_t stack[64];
+                std::vector<uint32_t> overflow;
+                uint32_t sp = 0, n = (uint32_t)ts->heap.size();
+                stack[sp++] = 0;
+                while (sp > 0 || !overflow.empty()) {
+                    uint32_t idx;
+                    if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
+                    else idx = stack[--sp];
+                    tt_timer *t = ts->heap[idx];
+                    if (t->due > now) continue;
+                    UINT tmsg = t->sys ? 0x0118u : (UINT)WM_TIMER;
+                    if (hwnd_matches(filter, t->hwnd) && range_matches(fmin, fmax, tmsg)) { hit = t; break; }
+                    uint32_t l = (idx << 1) + 1u, r = l + 1u;
+                    if (r < n && ts->heap[r]->due <= now) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
+                    if (l < n && ts->heap[l]->due <= now) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
+                }
+            }
+            if (hit) {
+                UINT tmsg = hit->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
+                *out = (MSG){ hit->hwnd, tmsg, hit->id, (LPARAM)hit->proc, msg_time(), cursor_pos_get() };
+                if (remove) {
+                    uint64_t old_due = hit->due;
+                    hit->due = now + (uint64_t)(hit->ms ? hit->ms : 1) * 10000ull;
+                    heap_update(ts->heap, hit->heap_idx, old_due);
+                    timers_changed_locked(q);
+                }
+                msgq_unlock(q);
+                return true;
+            }
+        }
+        msgq_unlock(q);
     }
     return false;
 }
@@ -555,11 +822,29 @@ paint:
  * painting any more (or the queue is empty), window DCs released meanwhile present together (gdi.cpp,
  * tt_gdi_defer). One WM_PAINT with nothing after it presents at the next retrieval, without delay. */
 static __thread bool paint_batch;
+static bool paint_pending_locked(struct tt_msgq *q)
+{
+    tt_paint_dirty *pd = q->paint_dirty;
+    if (!pd || pd->list.empty()) return false;
+    for (auto it = pd->list.begin(); it != pd->list.end(); ) {
+        tt_window *w = *it;
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !w->needs_paint || w->thread != q->owner) {
+            pd->idx.erase(w);
+            it = pd->list.erase(it);
+            continue;
+        }
+        if (w->visible && shown_on_screen(w)) return true;
+        ++it;
+    }
+    return false;
+}
 static bool paint_pending(struct tt_msgq *q)
 {
     if (!__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) return false;
-    FOR_WINDOWS(w) if (!__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
-    return false;
+    msgq_lock(q);
+    bool r = paint_pending_locked(q);
+    msgq_unlock(q);
+    return r;
 }
 static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0, LPARAM *extra = nullptr, uint16_t *in_src = nullptr)
 {
@@ -575,18 +860,46 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool 
 static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
 {
     struct tt_msgq *q = my_queue();
-    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
-    if (!range_matches(fmin, fmax, WM_TIMER) && !range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */)) return -1;
-    int64_t best = -1; uint64_t now = now_100ns();
-    pthread_mutex_lock(&q->lock);
-    for (tt_timer *t = q->timers; t; t = t->next) {
-        UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
-        if (!hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
-        int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
-        if (best < 0 || d < best) best = d;
+    uint64_t earliest = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
+    if (earliest == ~0ull) return -1;
+    bool want_t = range_matches(fmin, fmax, WM_TIMER), want_s = range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */);
+    if (!want_t && !want_s) return -1;
+    uint64_t now = now_100ns();
+    if (!filter && want_t && want_s)
+        return earliest > now ? (int64_t)((earliest - now + 9999ull) / 10000ull) : 0;
+    int64_t best = -1;
+    msgq_lock(q);
+    if (q->timer_store) {
+        for (tt_timer *t : q->timer_store->heap) {
+            UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
+            if (!hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
+            int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
+            if (best < 0 || d < best) best = d;
+        }
     }
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     return best;
+}
+
+static bool timers_any_fresh_due_locked(const std::vector<tt_timer *> &heap, uint64_t seen, uint64_t now)
+{
+    if (heap[0]->due >= seen) return true;
+    uint32_t stack[64];
+    std::vector<uint32_t> overflow;
+    uint32_t sp = 0, n = (uint32_t)heap.size();
+    stack[sp++] = 0;
+    while (sp > 0 || !overflow.empty()) {
+        uint32_t idx;
+        if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
+        else idx = stack[--sp];
+        uint64_t d = heap[idx]->due;
+        if (d > now) continue;
+        if (d >= seen) return true;
+        uint32_t l = (idx << 1) + 1u, r = l + 1u;
+        if (r < n && heap[r]->due <= now) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
+        if (l < n && heap[l]->due <= now) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
+    }
+    return false;
 }
 
 /* the QS bits of what is in the queue now (GetQueueStatus' low word); a timer that came due since
@@ -594,7 +907,7 @@ static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
 static uint32_t queue_wake_bits(struct tt_msgq *q)
 {
     uint32_t b = 0;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     bool key_before = false;
     for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
         uint32_t r = qs_report(q->qs[i]);
@@ -605,31 +918,53 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
     }
     if (q->quit) b |= QS_POSTED_;
     if (q->sent) b |= QS_SENDMESSAGE_;
-    if (q->timers) {
+    if (q->timer_store && !q->timer_store->heap.empty()) {
         uint64_t now = now_100ns();
-        bool fresh = false;
-        for (tt_timer *t = q->timers; t; t = t->next)
-            if (t->due <= now) { b |= QS_TIMER_; if (t->due >= q->timers_seen) fresh = true; }
-        if (fresh) __atomic_or_fetch(&q->changed, (uint32_t)QS_TIMER_, __ATOMIC_RELEASE);
+        if (q->timer_store->heap[0]->due <= now) {
+            b |= QS_TIMER_;
+            if (timers_any_fresh_due_locked(q->timer_store->heap, q->timers_seen, now))
+                __atomic_or_fetch(&q->changed, (uint32_t)QS_TIMER_, __ATOMIC_RELEASE);
+        }
         q->timers_seen = now + 1;
     }
-    pthread_mutex_unlock(&q->lock);
-    if (paint_pending(q)) b |= QS_PAINT_;
+    if (__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && paint_pending_locked(q)) b |= QS_PAINT_;
+    msgq_unlock(q);
     return b;
 }
 /* ms until the next timer comes due that was not seen due yet (-1: none) */
 static int64_t next_unseen_timer_ms(struct tt_msgq *q)
 {
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
-    int64_t best = -1; uint64_t now = now_100ns();
-    pthread_mutex_lock(&q->lock);
-    for (tt_timer *t = q->timers; t; t = t->next) {
-        if (t->due < q->timers_seen) continue;
-        int64_t d = t->due > now ? (int64_t)((t->due - now + 9999ull) / 10000ull) : 0;
-        if (best < 0 || d < best) best = d;
+    uint64_t best_due = ~0ull, now = now_100ns();
+    msgq_lock(q);
+    if (q->timer_store && !q->timer_store->heap.empty()) {
+        const auto &heap = q->timer_store->heap;
+        uint64_t seen = q->timers_seen;
+        if (heap[0]->due >= seen) {
+            best_due = heap[0]->due;
+        } else {
+            uint32_t stack[64];
+            std::vector<uint32_t> overflow;
+            uint32_t sp = 0, n = (uint32_t)heap.size();
+            stack[sp++] = 0;
+            while (sp > 0 || !overflow.empty()) {
+                uint32_t idx;
+                if (!overflow.empty()) { idx = overflow.back(); overflow.pop_back(); }
+                else idx = stack[--sp];
+                uint64_t d = heap[idx]->due;
+                if (d >= seen) {
+                    if (d < best_due) best_due = d;
+                    continue;   /* min-heap: descendants all have due >= d >= best_due */
+                }
+                uint32_t l = (idx << 1) + 1u, r = l + 1u;
+                if (r < n) { if (sp < 64) stack[sp++] = r; else overflow.push_back(r); }
+                if (l < n) { if (sp < 64) stack[sp++] = l; else overflow.push_back(l); }
+            }
+        }
     }
-    pthread_mutex_unlock(&q->lock);
-    return best;
+    msgq_unlock(q);
+    if (best_due == ~0ull) return -1;
+    return best_due > now ? (int64_t)((best_due - now + 9999ull) / 10000ull) : 0;
 }
 
 __thread DWORD tt_user32::last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
@@ -845,7 +1180,7 @@ static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
 static void drop_input(const MSG *m)
 {
     struct tt_msgq *q = my_queue();
-    tt::ScopedLock l(q->lock);
+    msgq_guard l(q);
     for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
         const MSG &e = q->ring[i];
         if ((q->qs[i] & (QS_POSTED_ | QS_INTERNAL_)) || e.hwnd != m->hwnd || e.message != m->message || e.wParam != m->wParam || e.lParam != m->lParam || e.time != m->time) continue;
@@ -1085,14 +1420,14 @@ static void drain_internal(struct tt_msgq *q)
 {
     for (;;) {
         MSG m; bool found = false, key_before = false;
-        pthread_mutex_lock(&q->lock);
+        msgq_lock(q);
         for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
             uint16_t c = q->qs[i];
             if (!(c & QS_INTERNAL_)) { if (key_class(c, q->ring[i].message)) key_before = true; continue; }
             if ((c & QS_KEY_) && key_before) continue;
             m = q->ring[i]; remove_entry(q, i); internal_left_locked(q, c); found = true; break;
         }
-        pthread_mutex_unlock(&q->lock);
+        msgq_unlock(q);
         if (!found) return;
         if (m.message == TT_WM_CONFIGURE) handle_internal(&m);
         else ((void (*)(void *))m.wParam)((void *)m.lParam);
@@ -1144,9 +1479,8 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL
 /* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)) */
 static WINAPI BOOL tt_WaitMessage(void) { tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0); return TRUE; }
 /* MAKELONG(new since the last look, in the queue now) for the classes asked; the new ones are reported once */
-static WINAPI DWORD tt_GetQueueStatus(UINT f)
+static WINAPI __attribute__((noinline, cold)) DWORD get_queue_status_slow(UINT f)
 {
-    if (f & ~(0x1CFFu /* QS_ALLINPUT */ | QS_ALLPOSTMESSAGE_ | 0x8000 /* QS_SMRESULT */)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }
     struct tt_msgq *q = my_queue();
     __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     /* nothing runs here (Windows calls no window procedure from it); Titania's internal messages
@@ -1156,6 +1490,28 @@ static WINAPI DWORD tt_GetQueueStatus(UINT f)
     uint32_t wake = queue_wake_bits(q) & f;
     uint32_t ch = __atomic_fetch_and(&q->changed, ~(uint32_t)f, __ATOMIC_ACQ_REL) & f;
     return (wake << 16) | ch;   /* high word: in the queue; low word: new since the last look */
+}
+static WINAPI TT_NOSP DWORD tt_GetQueueStatus(UINT f)
+{
+    if (__builtin_expect((f & ~(0x1CFFu /* QS_ALLINPUT */ | QS_ALLPOSTMESSAGE_ | 0x8000 /* QS_SMRESULT */)) != 0, 0)) {
+        tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */);
+        return 0;
+    }
+    tt_thread *me = tt_current();
+    struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
+    if (__builtin_expect(q && q != &dead_queue, 1)) {
+        uint64_t now = tt_qpc_fast_100ns();
+        __atomic_store_n(&q->last_pump_100ns, now, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) &&
+            (__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & f) == 0) {
+            uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
+            if (due == ~0ull || now < due) return 0;
+        }
+    }
+    return get_queue_status_slow(f);
 }
 /* keyboard or mouse-button input waiting (the input method's events count as keys; nothing runs here) */
 static WINAPI BOOL tt_GetInputState(void) { return (queue_wake_bits(my_queue()) & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0; }
@@ -1214,12 +1570,12 @@ WINAPI TT_NOSP BOOL tt_user32::tt_TranslateMessage(const MSG *m)
 }
 static bool timer_proc_known(void *proc)
 {
+    if (!proc) return false;
     struct tt_msgq *q = queue_of(tt_ensure_thread());
     if (q == &dead_queue) return false;
-    pthread_mutex_lock(&q->lock);
-    bool k = false;
-    for (tt_timer *t = q->timers; t && !k; t = t->next) k = t->proc == proc;
-    pthread_mutex_unlock(&q->lock);
+    msgq_lock(q);
+    bool k = q->timer_store && q->timer_store->proc_refs.find(proc) != q->timer_store->proc_refs.end();
+    msgq_unlock(q);
     return k;
 }
 static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_timer_slow(const MSG *m)
@@ -1353,39 +1709,54 @@ WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG 
     queue_ref ref(tw ? tw->thread : tt_ensure_thread());
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     if (tw && __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) {
-        pthread_mutex_unlock(&q->lock);
+        msgq_unlock(q);
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
+    tt_timer_store *ts = q->timer_store;
     tt_timer *t = nullptr;
-    if (h || id) {
-        for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id && t->sys == sys) break;
+    if (ts && (h || id)) {
+        auto it = ts->by_key.find(timer_key{ h, id, sys });
+        if (it != ts->by_key.end()) t = it->second;
     }
-    bool added = false;
-    uint64_t prev_due = ~0ull;
+    uint64_t due = now_100ns() + (uint64_t)ms * 10000ull;
     if (!t) {
         if (q->timer_count >= MAX_QUEUE_TIMERS) {
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             tt_set_last_error(1158 /* ERROR_NO_MORE_USER_HANDLES */);
             return 0;
         }
         t = (tt_timer *)calloc(1, sizeof *t);
-        if (!t) { pthread_mutex_unlock(&q->lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        t->next = q->timers; q->timers = t;
-        q->timer_count++;
-        added = true;
+        if (!t) { msgq_unlock(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (!ts) {
+            ts = new (std::nothrow) tt_timer_store();
+            if (!ts) { free(t); msgq_unlock(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            q->timer_store = ts;
+        }
         if (!h) { static UINT_PTR next = 0x7000; id = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); }
+        t->hwnd = h; t->id = id; t->ms = ms; t->due = due; t->proc = proc; t->sys = sys;
+        t->heap_idx = (uint32_t)ts->heap.size();
+        ts->heap.push_back(t);
+        heap_sift_up(ts->heap, t->heap_idx);
+        ts->by_key.emplace(timer_key{ h, id, sys }, t);
+        timer_hwnd_link(ts, t);
+        timer_proc_inc(ts, proc);
+        q->timer_count++;
     } else {
-        prev_due = t->due;
+        uint64_t prev_due = t->due;
+        if (t->proc != proc) {
+            timer_proc_dec(ts, t->proc);
+            timer_proc_inc(ts, proc);
+            t->proc = proc;
+        }
+        t->ms = ms;
+        t->due = due;
+        heap_update(ts->heap, t->heap_idx, prev_due);
     }
-    uint64_t due = now_100ns() + (uint64_t)ms * 10000ull;
-    t->hwnd = h; t->id = id; t->ms = ms; t->due = due; t->proc = proc; t->sys = sys;
-    uint64_t cur_earliest = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED);
-    if (due < cur_earliest) __atomic_store_n(&q->earliest_due, due, __ATOMIC_RELEASE);
-    else if (!added && prev_due == cur_earliest) timers_changed_locked(q);
-    pthread_mutex_unlock(&q->lock);
+    timers_changed_locked(q);
+    msgq_unlock(q);
     tt_thread_wake_msg(q->owner);
     return id ? id : 1;
 }
@@ -1402,25 +1773,23 @@ WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
     queue_ref ref(tw ? tw->thread : tt_ensure_thread());
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return FALSE;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     bool removed = false;
-    uint64_t removed_due = ~0ull;
-    for (tt_timer **pp = &q->timers; *pp; pp = &(*pp)->next) {
-        if ((*pp)->hwnd == h && (*pp)->id == id && (*pp)->sys == sys) {
-            tt_timer *t = *pp;
-            removed_due = t->due;
-            *pp = t->next;
+    if (tt_timer_store *ts = q->timer_store) {
+        auto it = ts->by_key.find(timer_key{ h, id, sys });
+        if (it != ts->by_key.end()) {
+            tt_timer *t = it->second;
+            ts->by_key.erase(it);
+            timer_hwnd_unlink(ts, t);
+            timer_proc_dec(ts, t->proc);
+            heap_remove(ts->heap, t->heap_idx);
             free(t);
             if (q->timer_count > 0) q->timer_count--;
+            timers_changed_locked(q);
             removed = true;
-            break;
         }
     }
-    if (removed) {
-        if (!q->timers) __atomic_store_n(&q->earliest_due, ~0ull, __ATOMIC_RELEASE);
-        else if (removed_due <= __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED)) timers_changed_locked(q);
-    }
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     return removed ? TRUE : FALSE;
 }
 void tt_timers_window_destroyed(tt_thread *th, HWND h)
@@ -1429,21 +1798,25 @@ void tt_timers_window_destroyed(tt_thread *th, HWND h)
     queue_ref ref(th);
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return;
-    pthread_mutex_lock(&q->lock);
-    bool removed = false;
-    for (tt_timer **pp = &q->timers; *pp; ) {
-        if ((*pp)->hwnd == h) {
-            tt_timer *t = *pp;
-            *pp = t->next;
-            free(t);
-            if (q->timer_count > 0) q->timer_count--;
-            removed = true;
-        } else {
-            pp = &(*pp)->next;
+    msgq_lock(q);
+    if (tt_timer_store *ts = q->timer_store) {
+        auto it = ts->by_hwnd.find(h);
+        if (it != ts->by_hwnd.end()) {
+            tt_timer *t = it->second;
+            ts->by_hwnd.erase(it);
+            while (t) {
+                tt_timer *next = t->hwnd_next;
+                ts->by_key.erase(timer_key{ t->hwnd, t->id, t->sys });
+                timer_proc_dec(ts, t->proc);
+                heap_remove(ts->heap, t->heap_idx);
+                free(t);
+                if (q->timer_count > 0) q->timer_count--;
+                t = next;
+            }
+            timers_changed_locked(q);
         }
     }
-    if (removed) timers_changed_locked(q);
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
 }
 static WINAPI TT_NOSP UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
 {

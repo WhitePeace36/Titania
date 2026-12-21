@@ -18,7 +18,6 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
     if (!__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE)) {
         struct tt_msgq *q = ((tt_msgq*)calloc(1, sizeof *q));
         if (!q) return &dead_queue;
-        pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
         q->coalesce_mm_idx = -1;
         q->earliest_due = ~0ull;
@@ -35,6 +34,37 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
         else __atomic_add_fetch(&queues_live, 1, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);   /* after queue_ref's q_lookups count */
+}
+WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *lk)
+{
+    for (int spin = 0; spin < 40; spin++) {
+        uint32_t v = __atomic_load_n(lk, __ATOMIC_RELAXED);
+        if (v == 0u && __atomic_compare_exchange_n(lk, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+        __builtin_ia32_pause();
+    }
+    for (;;) {
+        if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_futex_wait(lk, 2u, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    }
+}
+WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_unlock_wake(uint32_t *lk)
+{
+    tt_futex_wake(lk, 1);
+}
+WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_nosuspend_leave_slow(void)
+{
+    tt_nosuspend_leave_slow();
+}
+WINAPI __attribute__((noinline, cold)) void tt_user32::thread_wake_ms(tt_thread *t)
+{
+    tt_thread_wake(t);
+}
+WINAPI __attribute__((noinline, cold)) BOOL tt_user32::queue_post_slow_ms(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    return queue_post(t, h, m, w, l) ? TRUE : FALSE;
 }
 /* Another thread's queue, held while in use: the thread may end meanwhile and retire its queue
  * (tt_user_thread_exit), which is freed only once no lookup is in progress and nobody holds it, a
@@ -90,11 +120,6 @@ pthread_mutex_t tt_user32::input_state_lock = PTHREAD_MUTEX_INITIALIZER;
  * messages are reported as the class they are retrieved with (input-ordered ones as keys, the others
  * as posted messages), so a loop gated on those functions retrieves them with PeekMessage, where
  * they run. QS_INTERNAL_ stays set: MsgWaitForMultipleObjects runs them itself. */
-uint32_t tt_user32::qs_report(uint16_t qs)
-{
-    if (!(qs & QS_INTERNAL_)) return qs;
-    return QS_INTERNAL_ | ((qs & QS_KEY_) ? (uint32_t)QS_KEY_ : (uint32_t)QS_POSTED_);
-}
 /* key input an input-ordered internal message must not overtake: queued key input, and the key
  * messages posted for the input method (tt_post_ime_keys_then_call) */
 bool tt_user32::key_class(uint16_t qs, UINT msg)
@@ -112,7 +137,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     /* `changed` is set only once the entry is in: a PeekMessage that clears it afterwards finds the
      * entry (bug: set first, a PeekMessage in between cleared it, missed the entry, and a following
      * MsgWaitForMultipleObjects slept through the message) */
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     /* Coalesce hardware WM_MOUSEMOVE in O(1) via cached q->coalesce_mm_idx (updating in place
      * without scanning or shifting queued QS_RAWINPUT_ entries), and coalesce WM_MOUSEWHEEL /
      * WM_MOUSEHWHEEL in place across skippable entries (QS_RAWINPUT_, QS_INTERNAL_, non-input
@@ -131,7 +156,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
                 q->input_src[idx] = input_src;
                 uint32_t bit = qs_report(qs);
                 uint32_t prev_changed = __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
-                pthread_mutex_unlock(&q->lock);
+                msgq_unlock(q);
                 if (!(prev_changed & bit))
                     tt_thread_wake_msg(t);
                 return true;
@@ -170,7 +195,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             q->coalesce_mm_idx = -1;
             uint32_t bit = qs_report(qs);
             __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             tt_thread_wake_msg(t);
             return true;
         }
@@ -183,7 +208,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             if (q->ring[i].message == WM_MOUSEMOVE && q->qs[i] == QS_MOUSEMOVE_) { drop_idx = i; break; }
         }
         if (drop_idx < 0) {
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             TT_FIXME("message queue overflow\n");
             return false;
         }
@@ -226,7 +251,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     }
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     tt_thread_wake_msg(t);
     return true;
 }

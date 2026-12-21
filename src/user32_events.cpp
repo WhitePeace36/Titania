@@ -686,9 +686,9 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
      * behind the event, another IME event or a key, overtook the commit): the posted keys come out
      * first, the call is then the first input-ordered entry and stays behind the keys */
     unsigned n = nback * 3 + ndel * 2 + 1;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     unsigned used = (unsigned)((q->tail - q->head + QMAX) % QMAX);
-    if (used + n >= QMAX) { pthread_mutex_unlock(&q->lock); return false; }   /* no room: the caller runs the rest now */
+    if (used + n >= QMAX) { msgq_unlock(q); return false; }   /* no room: the caller runs the rest now */
     int start = (q->head - (int)n + QMAX) % QMAX;
     int i = start;
     DWORD t = msg_time();
@@ -713,7 +713,7 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
     uint32_t ch_bits = qs_report(QS_INTERNAL_ | QS_KEY_);
     if (nback || ndel) ch_bits |= QS_POSTED_;
     __atomic_or_fetch(&q->changed, ch_bits, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     tt_thread_wake_msg(w->thread);
     return true;
 }
@@ -1043,7 +1043,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     if (q == &dead_queue) return false;   /* the thread ended (review 99 L1: no check) */
     const uint16_t qs = QS_RAWINPUT_;
     const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_);
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     int used = (q->tail - q->head + QMAX) % QMAX;
     int next = (q->tail + 1) % QMAX;
     /* Coalesce consecutive matching relative-mouse WM_INPUT once depth reaches QMAX - 256 so high-polling
@@ -1071,13 +1071,13 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
         }
         if (merged) {
             __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             wake_raw_target(t);
             return true;
         }
     }
     if (next == q->head) {
-        pthread_mutex_unlock(&q->lock);
+        msgq_unlock(q);
         TT_FIXME("message queue overflow: raw input dropped\n");
         return false;
     }
@@ -1093,7 +1093,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     q->input_src[q->tail] = raw_src;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     wake_raw_target(t);
     return true;
 }

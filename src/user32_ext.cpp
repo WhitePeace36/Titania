@@ -391,9 +391,13 @@ static WINAPI int tt_GetWindowRgn(HWND h, HANDLE rgn)
     if (!rgn) return 0;
     tt_window *w = tt_window_get(h);
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    /* a copy, set into rgn after tt_wrgn_lock is dropped: tt_gdi_region_set takes the GDI lock (lock order, as region_in_buffer) */
+    pixman_region32_t copy; pixman_region32_init(&copy);
     pthread_mutex_lock(&tt_wrgn_lock);
-    int k = !w->wrgn ? 0 /* ERROR: no window region */ : tt_gdi_region_set(rgn, w->wrgn) ? region_kind(w->wrgn) : 0;
+    bool has = w->wrgn && pixman_region32_copy(&copy, w->wrgn);
     pthread_mutex_unlock(&tt_wrgn_lock);
+    int k = has && tt_gdi_region_set(rgn, &copy) ? region_kind(&copy) : 0;   /* 0: ERROR (no window region) */
+    pixman_region32_fini(&copy);
     return k;
 }
 static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)

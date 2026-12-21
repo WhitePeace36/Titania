@@ -129,7 +129,19 @@ void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, mini
 #define SWP_NOREDRAW 0x8
 
 #define QMAX 4096
-typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *proc; struct tt_timer *next; bool sys; } tt_timer;
+static_assert((QMAX & (QMAX - 1)) == 0, "QMAX power of two");
+typedef struct tt_timer {
+    HWND hwnd;
+    UINT_PTR id;
+    UINT ms;
+    uint64_t due;
+    void *proc;
+    uint32_t heap_idx;
+    struct tt_timer *hwnd_prev, *hwnd_next;
+    bool sys;
+} tt_timer;
+struct tt_timer_store;
+struct tt_paint_dirty;
 /* a message sent to another thread's window. kind: SENT_WAIT (SendMessage: the sender waits for done),
  * SENT_NOTIFY (SendNotifyMessage: nobody waits), SENT_CALLBACK (SendMessageCallback: the result goes
  * back to the sender as a SENT_REPLY, whose callback runs when the sender next retrieves messages),
@@ -171,7 +183,7 @@ static inline uint16_t input_src_pack(uint8_t dev, uint8_t org)
     return (uint16_t)dev | ((uint16_t)org << 8);
 }
 struct tt_msgq {
-    pthread_mutex_t lock;
+    uint32_t qlock;            /* 3-state futex mutex (0=free, 1=held, 2=contended; msgq_lock/unlock) */
     MSG ring[QMAX];
     uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
     uint16_t qs[QMAX];         /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
@@ -186,7 +198,8 @@ struct tt_msgq {
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (100ns ticks, ~0: none), kept under lock, read without it */
     alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval timestamp (tt_qpc_fast_100ns, 100 ns ticks) */
     bool quit; int quit_code;
-    tt_timer *timers;
+    struct tt_timer_store *timer_store;
+    struct tt_paint_dirty *paint_dirty;
     int timer_count;
     HWND active_hwnd;          /* per-thread active window (GetActiveWindow / SetActiveWindow, distinct from global foreground) */
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
@@ -421,9 +434,20 @@ bool proc_from_handle(const void *h, WNDPROC *p, bool *unicode);
 void props_free(tt_window *w);
 bool pt_in(const RECT &r, POINT p);
 void put(std::vector<uint8_t> &v, const void *p, size_t n);
-uint32_t qs_report(uint16_t qs);
+static inline uint32_t qs_report(uint16_t qs)
+{
+    if (!(qs & QS_INTERNAL_)) return qs;
+    return QS_INTERNAL_ | ((qs & QS_KEY_) ? (uint32_t)QS_KEY_ : (uint32_t)QS_POSTED_);
+}
 bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0, uint16_t input_src = 0);
 struct tt_msgq *queue_of(tt_thread *t);
+WINAPI __attribute__((noinline, cold)) void msgq_lock_slow(uint32_t *lk);
+WINAPI __attribute__((noinline, cold)) void msgq_unlock_wake(uint32_t *lk);
+WINAPI __attribute__((noinline, cold)) void msgq_nosuspend_leave_slow(void);
+WINAPI __attribute__((noinline, cold)) void thread_wake_ms(tt_thread *t);
+WINAPI __attribute__((noinline, cold)) BOOL queue_post_slow_ms(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l);
+void paint_dirty_set(struct tt_msgq *q, tt_window *w, bool dirty);
+void msgq_aux_free(struct tt_msgq *q);
 bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0, uint32_t pointer_frame_id = 0, uint16_t input_src = 0);
 bool queue_sent(tt_thread *t, tt_sent *s);
 extern int queues_live;
@@ -466,6 +490,23 @@ WINAPI LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsig
 #define ERROR_INVALID_INDEX 1413u
 #endif
 bool extra_ok(const tt_window *w, int idx, size_t size);   /* a program may touch these window extra bytes */
+/* w->extra goes with its window: destroy_window, which runs on the window's own thread, frees it under win_lock.
+ * That thread copies the bytes (extra_ok checked) directly, another one under win_lock: false once it went */
+WINAPI __attribute__((noinline, cold)) bool extra_copy_xthread(tt_window *w, int idx, void *get, const void *set, size_t n);
+WINAPI __attribute__((noinline, cold)) LONG_PTR extra_read_xthread(tt_window *w, int idx, size_t n);
+static inline bool extra_copy(tt_window *w, int idx, void *get, const void *set, size_t n)
+{
+    if (__builtin_expect(w->thread != tt_current(), 0)) return extra_copy_xthread(w, idx, get, set, n);
+    if (get) memcpy(get, w->extra + idx, n);
+    if (set) memcpy(w->extra + idx, set, n);
+    return true;
+}
+static inline LONG_PTR extra_read(tt_window *w, int idx, size_t n)
+{
+    if (__builtin_expect(w->thread != tt_current(), 0)) return extra_read_xthread(w, idx, n);
+    if (n == sizeof(LONG)) { LONG lv; memcpy(&lv, w->extra + idx, sizeof lv); return lv; }
+    LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v); return v;
+}
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
 void activate_change(tt_window *nw, bool click_active = false);
 WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move);
@@ -624,6 +665,28 @@ static inline void sent_xunref(tt_sent *s)
         free(s);
     }
 }
+static inline __attribute__((always_inline)) void msgq_lock(struct tt_msgq *q)
+{
+    tt_nosuspend_enter();
+    uint32_t c = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&q->qlock, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        msgq_lock_slow(&q->qlock);
+}
+static inline __attribute__((always_inline)) void msgq_unlock(struct tt_msgq *q)
+{
+    if (__builtin_expect(__atomic_exchange_n(&q->qlock, 0u, __ATOMIC_RELEASE) != 1u, 0))
+        msgq_unlock_wake(&q->qlock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+        msgq_nosuspend_leave_slow();
+}
+struct msgq_guard {
+    struct tt_msgq *q;
+    explicit msgq_guard(struct tt_msgq *q_) : q(q_) { msgq_lock(q); }
+    ~msgq_guard() { msgq_unlock(q); }
+    msgq_guard(const msgq_guard &) = delete;
+    msgq_guard &operator=(const msgq_guard &) = delete;
+};
 static inline struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 static inline int hwnd_index(HWND h) { return tt_xwin_index(h); }
 /* tt_window_get: inline in the user32 group (PeekMessage, hit-testing and paint call it per window); user32.cpp
@@ -653,6 +716,7 @@ static inline bool is_builtin_proc(const void *p, const void *target)
     return tt_builtin_thunk_target(p) == target;
 }
 static inline bool is_char_msg(UINT m) { return m == WM_CHAR || m == 0x0103 /* WM_DEADCHAR */ || m == WM_SYSCHAR || m == 0x0107 /* WM_SYSDEADCHAR */; }
+static inline bool is_value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 || m == 0x002F || m == 0x0120 || m == 0x00CC; }
 static constexpr bool xlate_msg_c(UINT m)
 {
     switch (m) {

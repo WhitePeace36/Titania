@@ -176,19 +176,24 @@ static inline bool window_dead(const tt_window *w)
 
 static void prune_dead_windows_locked(void)
 {
-    auto prune_map = [](auto &m) {
-        if (m.size() <= 64) return;
+    /* amortized (each insert calls this): a sweep costs the maps' size, so it runs once per that many calls */
+    static size_t prune_calls, prune_every = 64;
+    if (++prune_calls < prune_every) return;
+    prune_calls = 0;
+    size_t left = 0;
+    auto prune_map = [&left](auto &m) {
         for (auto it = m.begin(); it != m.end(); ) {
             if (window_dead(it->first)) it = m.erase(it);
             else ++it;
         }
+        left += m.size();
     };
-    auto prune_set = [](auto &s) {
-        if (s.size() <= 64) return;
+    auto prune_set = [&left](auto &s) {
         for (auto it = s.begin(); it != s.end(); ) {
             if (window_dead(*it)) it = s.erase(it);
             else ++it;
         }
+        left += s.size();
     };
     prune_map(g_window_bands);
     prune_map(g_window_band_flags);
@@ -204,12 +209,12 @@ static void prune_dead_windows_locked(void)
     prune_set(g_cloaked_notify);
     prune_set(g_custom_dock_targets);
     prune_set(g_core_windows);
-    if (g_dcomp_targets.size() > 64) {
-        for (auto it = g_dcomp_targets.begin(); it != g_dcomp_targets.end(); ) {
-            if (window_dead(it->first.w)) it = g_dcomp_targets.erase(it);
-            else ++it;
-        }
+    for (auto it = g_dcomp_targets.begin(); it != g_dcomp_targets.end(); ) {
+        if (window_dead(it->first.w)) it = g_dcomp_targets.erase(it);
+        else ++it;
     }
+    left += g_dcomp_targets.size();
+    prune_every = left > 64 ? left : 64;
 }
 
 static bool probe_window_strings(const WCHAR *lpClassName, const WCHAR *lpWindowName)

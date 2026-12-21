@@ -328,12 +328,26 @@ static bool is_valid_dc(HDC hdc)
 
 static void prune_dead_windows_locked(void)
 {
-    auto prune_map = [](auto &m) {
-        if (m.size() <= 32) return;
+    if (g_shell_change_notify_w && window_dead(g_shell_change_notify_w)) {
+        g_shell_change_notify_w = nullptr;
+        g_shell_change_notify_hwnd = nullptr;
+    }
+    if (g_bsdr_w && window_dead(g_bsdr_w)) {
+        g_bsdr_w = nullptr;
+        g_bsdr_hwnd = nullptr;
+        g_bsdr_lparam = 0;
+    }
+    /* amortized (each insert calls this): a sweep costs the maps' size, so it runs once per that many calls */
+    static size_t prune_calls, prune_every = 64;
+    if (++prune_calls < prune_every) return;
+    prune_calls = 0;
+    size_t left = 0;
+    auto prune_map = [&left](auto &m) {
         for (auto it = m.begin(); it != m.end(); ) {
             if (window_dead(it->first)) it = m.erase(it);
             else ++it;
         }
+        left += m.size();
     };
     prune_map(g_wnd_obj_caps);
     prune_map(g_wnd_msg_caps);
@@ -342,8 +356,7 @@ static void prune_dead_windows_locked(void)
     prune_map(g_wer_dialogs);
     prune_map(g_console_wnd_owners);
 
-    auto prune_bijection = [](auto &fwd, auto &rev) {
-        if (fwd.size() <= 32 && rev.size() <= 32) return;
+    auto prune_bijection = [&left](auto &fwd, auto &rev) {
         for (auto it = fwd.begin(); it != fwd.end(); ) {
             if (window_dead(it->first) || window_dead(it->second)) {
                 auto rit = rev.find(it->second);
@@ -357,25 +370,17 @@ static void prune_dead_windows_locked(void)
             if (window_dead(it->first) || window_dead(it->second)) it = rev.erase(it);
             else ++it;
         }
+        left += fwd.size() + rev.size();
     };
     prune_bijection(g_hung_to_ghost, g_ghost_to_hung);
     prune_bijection(g_crashed_to_frost, g_frost_to_crashed);
 
-    if (g_shell_hotkeys.size() > 32) {
-        g_shell_hotkeys.erase(
-            std::remove_if(g_shell_hotkeys.begin(), g_shell_hotkeys.end(),
-                           [](const ShellHotKeyEntry &e) { return e.w && window_dead(e.w); }),
-            g_shell_hotkeys.end());
-    }
-    if (g_shell_change_notify_w && window_dead(g_shell_change_notify_w)) {
-        g_shell_change_notify_w = nullptr;
-        g_shell_change_notify_hwnd = nullptr;
-    }
-    if (g_bsdr_w && window_dead(g_bsdr_w)) {
-        g_bsdr_w = nullptr;
-        g_bsdr_hwnd = nullptr;
-        g_bsdr_lparam = 0;
-    }
+    g_shell_hotkeys.erase(
+        std::remove_if(g_shell_hotkeys.begin(), g_shell_hotkeys.end(),
+                       [](const ShellHotKeyEntry &e) { return e.w && window_dead(e.w); }),
+        g_shell_hotkeys.end());
+    left += g_shell_hotkeys.size();
+    prune_every = left > 64 ? left : 64;
 }
 
 static void evict_bijection_window_locked(std::unordered_map<tt_window *, tt_window *> &fwd,
@@ -1384,7 +1389,7 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
         if (!raw || raw == &dead_queue) continue;
         queue_ref qr(t);
         if (!qr.q || qr.q == &dead_queue) continue;
-        pthread_mutex_lock(&qr.q->lock);
+        msgq_lock(qr.q);
         for (tt_sent *s = qr.q->sent; s; s = s->next) {
             if (s->sender == target && s->kind == SENT_WAIT &&
                 __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 0) {
@@ -1392,7 +1397,7 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
                 break;
             }
         }
-        pthread_mutex_unlock(&qr.q->lock);
+        msgq_unlock(qr.q);
     }
 
     for (tt_thread *t : live_threads) tt_thread_unref(t);

@@ -806,11 +806,20 @@ void tt_user32::upd_changed(tt_window *w)
     bool was = w->needs_paint;
     w->needs_paint = need;
     if (!need) w->erase_pending = false;
-    if (need && w->thread) {
-        queue_ref ref(w->thread);
-        struct tt_msgq *q = ref.q;
-        __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
-        if (!was || w->visible) __atomic_or_fetch(&q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);
+    if (w->thread) {
+        if (need) {
+            queue_ref ref(w->thread);
+            struct tt_msgq *q = ref.q;
+            if (q != &dead_queue) {
+                paint_dirty_set(q, w, true);
+                __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
+                if (!was || w->visible) __atomic_or_fetch(&q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);
+            }
+        } else if (was) {
+            queue_ref ref(w->thread);
+            struct tt_msgq *q = ref.q;
+            if (q != &dead_queue) paint_dirty_set(q, w, false);
+        }
     }
 }
 /* add a region (client coordinates, NULL: the whole client area) to the update region */
@@ -1172,7 +1181,12 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }
+    bool had_paint = w->needs_paint;
     w->needs_paint = false;
+    if (had_paint && w->thread) {
+        queue_ref ref(w->thread);
+        if (ref.q != &dead_queue) paint_dirty_set(ref.q, w, false);
+    }
     pthread_mutex_unlock(&upd_lock);
     { tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
     placement_forget(h);
@@ -1225,7 +1239,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
-    /* the slot is reused later; keep the struct for in-flight backend events */
+    /* the slot is reused later; the struct stays (type-stable: backend events, maps keyed by it), what it owns goes */
     pthread_mutex_lock(&win_lock);
     int i = hwnd_index(h);
     if (i >= 0 && windows[i] == w) {
@@ -1238,7 +1252,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     promoted_owners.erase(h);
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
     w->title = NULL;
+    uint8_t *extra = w->extra;   /* other threads copy it under win_lock (extra_copy), this one is its own */
+    __atomic_store_n(&w->extra, (uint8_t *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
+    free(extra);
     tt_xwin_free(h);
     tt_imm_window_destroyed(how == DESTROY_THREAD_END);
     if (how == DESTROY_CALL && !tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as its creation (oracle p6.ui.comctl32.TreeView/TabControl.get_count): a top-level window's DestroyWindow clears the error, a child's leaves it */

@@ -65,11 +65,16 @@ struct CtlRef {
     T *get() const { return p; }
 };
 
+bool tt_ctl_extra_xthread(tt_window *w, void **out);   /* user32_geom.cpp: w->extra under win_lock (its thread frees it) */
 template <class T>
 inline T *ctl_state(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    return w && w->extra && w->ctl_attached ? *(T **)w->extra : nullptr;
+    if (!w || !w->extra || !w->ctl_attached) return nullptr;
+    void *s = nullptr;
+    if (__builtin_expect(tt_thread_has_teb() && w->thread == tt_current(), 1)) s = *(void **)w->extra;
+    else tt_ctl_extra_xthread(w, &s);
+    return (T *)s;
 }
 
 template <class T>

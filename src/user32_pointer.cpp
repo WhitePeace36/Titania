@@ -1508,7 +1508,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
 
     /* Remove only unretrieved WM_POINTER* messages tagged with this exact frameId from the calling thread's queue. */
     struct tt_msgq *q = queue_of(tt_ensure_thread());
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     int w = q->head;
     int new_mm_idx = -1;
     bool any_ptr = false;
@@ -1533,7 +1533,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
     q->coalesce_mm_idx = new_mm_idx;
     __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (!any_ptr) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_POINTER_, __ATOMIC_ACQ_REL);
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     return TRUE;
 }
 

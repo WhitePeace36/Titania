@@ -910,10 +910,9 @@ static WINAPI TT_NOSP HWND tt_GetForegroundWindow(void)
         return get_foreground_window_cold();
     return __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
 }
-static WINAPI HWND tt_GetActiveWindow(void)
+static WINAPI __attribute__((noinline, cold)) HWND get_active_window_slow(HWND h, tt_window *w)
 {
-    HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-    if (own_input_queue(tt_window_get(h))) return h;
+    if (own_input_queue(w)) return h;
     struct tt_msgq *q = my_queue();
     HWND th = q ? __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE) : NULL;
     if (th) {
@@ -921,6 +920,23 @@ static WINAPI HWND tt_GetActiveWindow(void)
         if (tw && !tw->destroyed && own_input_queue(tw)) return th;
     }
     return NULL;
+}
+static WINAPI TT_NOSP HWND tt_GetActiveWindow(void)
+{
+    HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    tt_thread *me = tt_current();
+    tt_window *w = h ? tt_window_get(h) : NULL;
+    if (__builtin_expect(w != NULL && me != NULL && w->thread == me, 1)) return h;
+    if (__builtin_expect(w == NULL && me != NULL, 1)) {
+        struct tt_msgq *q = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
+        if (q && q != &dead_queue) {
+            HWND th = __atomic_load_n(&q->active_hwnd, __ATOMIC_ACQUIRE);
+            if (!th) return NULL;
+            tt_window *tw = tt_window_get(th);
+            if (tw && tw->thread == me) return th;
+        }
+    }
+    return get_active_window_slow(h, w);
 }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
@@ -978,13 +994,19 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     activate_change(w);
     return prev;
 }
-static WINAPI HWND tt_GetFocus(void)
+static WINAPI __attribute__((noinline, cold)) HWND get_focus_slow(HWND h, tt_window *w)
+{
+    if (w) return own_input_queue(w) ? h : NULL;
+    return tt_xembed_owns_child(h) ? h : NULL;
+}
+static WINAPI TT_NOSP HWND tt_GetFocus(void)
 {
     HWND h = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
     if (!h) return NULL;
     tt_window *w = tt_window_get(h);
-    if (w) return own_input_queue(w) ? h : NULL;
-    return tt_xembed_owns_child(h) ? h : NULL;
+    tt_thread *me = tt_current();
+    if (__builtin_expect(w != NULL && me != NULL && w->thread == me, 1)) return h;
+    return get_focus_slow(h, w);
 }
 WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
@@ -1141,10 +1163,18 @@ static WINAPI BOOL tt_ReleaseCapture(void)
     release_own_capture();
     return TRUE;
 }
-static WINAPI HWND tt_GetCapture(void)
+static WINAPI __attribute__((noinline, cold)) HWND get_capture_slow(HWND h, tt_window *w)
+{
+    return own_input_queue(w) ? h : NULL;
+}
+static WINAPI TT_NOSP HWND tt_GetCapture(void)
 {
     HWND h = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
-    return own_input_queue(tt_window_get(h)) ? h : NULL;
+    if (!h) return NULL;
+    tt_window *w = tt_window_get(h);
+    tt_thread *me = tt_current();
+    if (__builtin_expect(w != NULL && me != NULL && w->thread == me, 1)) return h;
+    return get_capture_slow(h, w);
 }
 /* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
  * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the
@@ -1411,12 +1441,37 @@ static inline bool is_dlgproc_idx(const tt_window *w, int idx, size_t size)
 {
     return w && w->is_dialog && idx == (int)sizeof(LRESULT) && size == sizeof(LONG_PTR) && w->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
 }
+WINAPI bool tt_user32::extra_copy_xthread(tt_window *w, int idx, void *get, const void *set, size_t n)
+{
+    pthread_mutex_lock(&win_lock);
+    uint8_t *x = w->extra;   /* NULL once destroy_window freed it */
+    if (x && get) memcpy(get, x + idx, n);
+    if (x && set) memcpy(x + idx, set, n);
+    pthread_mutex_unlock(&win_lock);
+    if (!x) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return x != nullptr;
+}
+WINAPI LONG_PTR tt_user32::extra_read_xthread(tt_window *w, int idx, size_t n)
+{
+    pthread_mutex_lock(&win_lock);
+    uint8_t *x = w->extra;
+    LONG_PTR r = 0;
+    if (x) {
+        if (n == sizeof(LONG)) { LONG lv; memcpy(&lv, x + idx, sizeof lv); r = lv; }
+        else memcpy(&r, x + idx, sizeof r);
+    }
+    pthread_mutex_unlock(&win_lock);
+    if (!x) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return r;
+}
+/* controls_ref.h ctl_state: another thread's control */
+namespace tt { bool tt_ctl_extra_xthread(tt_window *w, void **out) { return extra_copy_xthread(w, 0, out, nullptr, sizeof *out); } }
 void *tt_dlgproc_raw(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !extra_ok(w, (int)sizeof(LRESULT), sizeof(LONG_PTR))) return nullptr;
     void *p = nullptr;
-    memcpy(&p, w->extra + sizeof(LRESULT), sizeof p);
+    extra_copy(w, (int)sizeof(LRESULT), &p, nullptr, sizeof p);
     return p;
 }
 static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_missing(HWND h, int idx, size_t size)
@@ -1454,7 +1509,7 @@ static WINAPI __attribute__((noinline, cold)) LONG_PTR get_window_long_proc(tt_w
     if (idx == GWL_STYLE)
         return (DWORD)(w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"ComboLBox") ? ((w->style & ~WS_POPUP) | WS_CHILD) : w->style);
     if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
-    LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
+    LONG_PTR v = 0; extra_copy(w, idx, &v, nullptr, sizeof v);
     return v ? (LONG_PTR)proc_for((WNDPROC)v, w->dlgproc_unicode, unicode) : 0;
 }
 static WINAPI LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = true)
@@ -1476,14 +1531,11 @@ static WINAPI LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicod
     case -2: return (LONG_PTR)(w->cls && w->cls->atom ? w->cls->atom : 1);   /* internal Win11 win32k window header slots */
     case -1: return (LONG_PTR)(w->style | 1u);
     default:
-        if (idx == 0 && size == sizeof(LONG_PTR) && w->extra && w->ctl_attached && w->cls && !w->cls->system && w->wnd_extra >= (int)sizeof(LONG_PTR)) {
-            LONG_PTR v; memcpy(&v, w->extra, sizeof v); return v;
-        }
+        if (idx == 0 && size == sizeof(LONG_PTR) && w->extra && w->ctl_attached && w->cls && !w->cls->system && w->wnd_extra >= (int)sizeof(LONG_PTR))
+            return extra_read(w, 0, sizeof(LONG_PTR));
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
         if (__builtin_expect(is_dlgproc_idx(w, idx, size), 0)) return get_window_long_proc(w, idx, size, unicode);
-        if (size == sizeof(LONG)) { LONG v; memcpy(&v, w->extra + idx, sizeof v); return v; }
-        LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
-        return v;
+        return extra_read(w, idx, size);
     }
 }
 static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx) { return get_window_long(h, idx, sizeof(LONG_PTR)); }
@@ -1585,6 +1637,11 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         if (vis_changed) {
             /* Windows invalidates nothing here (comctl32:syslink:281); only a surface of our own needs a first frame */
             if (w->visible && !prev_vis && w->wl && !w->wl_parked) redraw_tree(w);
+            else if (w->visible && !prev_vis && w->thread) {
+                /* re-arm paint_hint if this window or a descendant was already invalidated while hidden */
+                struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE);
+                if (tq && tq != &dead_queue && __atomic_load_n(&tq->paint_dirty, __ATOMIC_ACQUIRE)) __atomic_store_n(&tq->paint_hint, 1, __ATOMIC_RELEASE);
+            }
             else if (!w->visible && prev_vis && tt_is_child(w)) redraw_parent_area(w, w->rect);
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         }
@@ -1652,12 +1709,12 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
             if (p && proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
             }
-            memcpy(w->extra + idx, &p, sizeof p);
+            if (!extra_copy(w, idx, nullptr, &p, sizeof p)) return 0;
             w->dlgproc_unicode = k;
             break;
         }
-        if (size == sizeof(LONG)) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof lv); }
-        else memcpy(w->extra + idx, &v, sizeof v);
+        LONG lv = (LONG)v;
+        if (!extra_copy(w, idx, nullptr, size == sizeof(LONG) ? (const void *)&lv : (const void *)&v, size)) return 0;
         break;
     }
     return old;

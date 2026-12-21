@@ -278,7 +278,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     }
     DWORD time = 0;
     bool found = false;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
     int w = q->head;
     int new_mm_idx = -1;
@@ -317,7 +317,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     pthread_mutex_unlock(&raw_lock);
     __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
     if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     if (!data) { *size = found ? next : 0; return 0; }
     if (total) memcpy(data, rib_buf, total);
     /* Win11 26100: GetRawInputBuffer does not advance GetMessageTime() (user32:input 2612/2673) */
@@ -354,7 +354,7 @@ static struct retired_q { struct tt_msgq *q; struct retired_q *next; } *retired;
 static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
 static void free_queue(struct tt_msgq *q)
 {
-    for (tt_timer *tm = q->timers; tm; ) { tt_timer *n = tm->next; free(tm); tm = n; }
+    msgq_aux_free(q);
     /* sent messages nobody will handle: the queue owns notifications, callbacks and replies; a waiting
      * sender owns its SENT_WAIT and sees the thread finished (review 99 L1: the list leaked) */
     for (tt_sent *x = q->sent; x; ) {
@@ -374,7 +374,6 @@ static void free_queue(struct tt_msgq *q)
         } else tt_thread_wake(snd);
         x = n;
     }
-    pthread_mutex_destroy(&q->lock);
     if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
     free(q);
     __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
@@ -423,9 +422,9 @@ void tt_user_thread_exit(tt_thread *t)
         FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
         struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
         if (!r) return;
-        pthread_mutex_lock(&q->lock);   /* a poster inside queue_post finishes first */
+        msgq_lock(q);   /* a poster inside queue_post finishes first */
         __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_SEQ_CST);
-        pthread_mutex_unlock(&q->lock);
+        msgq_unlock(q);
         r->q = q;
         pthread_mutex_lock(&retired_lock);
         r->next = retired; retired = r;

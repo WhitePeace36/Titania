@@ -305,7 +305,8 @@ static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
     if (t == 2 && (r & 0xFFFF) >= 0x80) {   /* MAPVK_VK_TO_CHAR: the character in the ANSI code page */
         WCHAR w = (WCHAR)r; char a[8]; BOOL lossy = FALSE;
         typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-        int k = ((w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte"))(0 /* CP_ACP */, 0, &w, 1, a, sizeof a, NULL, &lossy);
+        static void *w2m_s;
+        int k = ((w2m_t)tt_cached_builtin(&w2m_s, "kernel32", "WideCharToMultiByte"))(0 /* CP_ACP */, 0, &w, 1, a, sizeof a, NULL, &lossy);
         r = (r & 0x80000000u) | (k == 1 && !lossy ? (BYTE)a[0] : 0u);
     }
     return r;
@@ -383,13 +384,15 @@ static SHORT vk_scan_a(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    if (((m2w_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
+    static void *m2w_s;
+    if (((m2w_t)tt_cached_builtin(&m2w_s, "kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
     return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), w);
 }
 static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, tt_user_thread_hkl()); }
 static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
 static pthread_mutex_t thread_hkl_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<uint64_t, HANDLE>> thread_hkls;
+static size_t thread_hkls_n;   /* thread_hkls.size(), read without the lock: no thread has its own layout (the common case) */
 
 static uint64_t find_live_thread_serial_kbd(DWORD tid)
 {
@@ -405,7 +408,7 @@ static uint64_t find_live_thread_serial_kbd(DWORD tid)
 static HANDLE thread_hkl_get(uint64_t ser)
 {
     HANDLE found = nullptr;
-    {
+    if (__atomic_load_n(&thread_hkls_n, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock g(thread_hkl_lock);
         for (const auto &e : thread_hkls) if (e.first == ser) { found = e.second; break; }
     }
@@ -432,16 +435,19 @@ void tt_user32::kbd_thread_exit(tt_thread *t)
     thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
         return e.first == ser;
     }), thread_hkls.end());
+    __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
 static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
 {
     tt::ScopedLock g(thread_hkl_lock);
     if (for_process) {
         thread_hkls.clear();
+        __atomic_store_n(&thread_hkls_n, (size_t)0, __ATOMIC_RELEASE);
         return;
     }
     for (auto &e : thread_hkls) if (e.first == ser) { e.second = hkl; return; }
     thread_hkls.push_back({ ser, hkl });
+    __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
 static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
 {
@@ -516,6 +522,7 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
     thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
         return e.second == l;
     }), thread_hkls.end());
+    __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
     return TRUE;
 }
 /* ToUnicode keeps its own dead key state (Windows: the thread's, shared with TranslateMessage; here

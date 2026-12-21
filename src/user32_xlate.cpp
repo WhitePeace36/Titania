@@ -300,7 +300,7 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
     s->next = NULL;
     s->queued_ms = tt_tick_ms();
     tt_sent *drop = NULL;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     if (s->kind == SENT_WINEVENT) {
         /* a window's LOCATIONCHANGEs for one hook while the hooking thread does not pump: the newest replaces the
          * one still waiting, if nothing was queued after it. A thread with WEV_QUEUE_MAX events waiting loses the
@@ -309,7 +309,7 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
         tt_sent *l = q->wev_loc;
         if (s->msg == 0x800B && l && l == q->sent_tail && l->hwnd == s->hwnd && l->w == s->w && l->l == s->l && l->cb_data == s->cb_data) {
             l->arg[1] = s->arg[1];
-            pthread_mutex_unlock(&q->lock);
+            msgq_unlock(q);
             sent_free_unwaited(s);
             return true;
         }
@@ -330,7 +330,7 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
     } else q->wev_loc = NULL;
     if (q->sent_tail) q->sent_tail->next = s; else __atomic_store_n(&q->sent, s, __ATOMIC_RELEASE);
     q->sent_tail = s;
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     if (drop) sent_free_unwaited(drop);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_SENDMESSAGE_, __ATOMIC_RELEASE);
     tt_thread_wake_msg(t);
@@ -347,9 +347,9 @@ bool tt_user32::thread_hung(tt_thread *t)
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return false;
-    pthread_mutex_lock(&q->lock);
+    msgq_lock(q);
     bool hung = q->sent && tt_tick_ms() - q->sent->queued_ms >= 5000;
-    pthread_mutex_unlock(&q->lock);
+    msgq_unlock(q);
     return hung;
 }
 /* a SENT_WAIT handled (receiver) or given up (sender): the second one frees it. Another process's
@@ -560,7 +560,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
     __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
     for (;;) {
-        pthread_mutex_lock(&q->lock);
+        msgq_lock(q);
         tt_sent *s = q->sent;
         if (s) {
             __atomic_store_n(&q->sent, s->next, __ATOMIC_RELEASE);
@@ -568,7 +568,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
             if (q->wev_loc == s) q->wev_loc = NULL;
             if (s->kind == SENT_WINEVENT) q->wev_n--;
         }
-        pthread_mutex_unlock(&q->lock);
+        msgq_unlock(q);
         if (!s) return;
         if (s->kind == SENT_REPLY) { if (s->cb) s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
         if (s->kind == SENT_WINEVENT) { wev_run(s); sent_free_unwaited(s); continue; }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */

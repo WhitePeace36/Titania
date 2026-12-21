@@ -1047,7 +1047,7 @@ static WINAPI WORD tt_GetWindowWord(HWND hWnd, int nIndex)
             return 0;
         }
         WORD val = 0;
-        memcpy(&val, w->extra + nIndex, sizeof(WORD));
+        extra_copy(w, nIndex, &val, nullptr, sizeof(WORD));
         return val;
     }
     if (nIndex == -21 /* GWLP_USERDATA */) return (WORD)(uintptr_t)w->userdata;
@@ -1065,8 +1065,7 @@ static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
             return 0;
         }
         WORD old = 0;
-        memcpy(&old, w->extra + nIndex, sizeof(WORD));
-        memcpy(w->extra + nIndex, &wNewWord, sizeof(WORD));
+        extra_copy(w, nIndex, &old, &wNewWord, sizeof(WORD));
         return old;
     }
     if (nIndex == -21 /* GWLP_USERDATA */) {

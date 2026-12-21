@@ -27,6 +27,8 @@
 #include "merge_sort.h"
 #include <algorithm>
 #include <mutex>
+#include <new>
+#include <set>
 #include <unordered_set>
 #include <vector>
 
@@ -80,6 +82,16 @@ struct TVSORTCB_ { void *hParent; compare_t lpfnCompare; LPARAM lParam; };
 
 /* Layout prefix matches Windows HTREEITEM (_ITEM_DATA / _ITEM_DATA_V6):
  * parent, next_sib, first_child at offsets 0, ptr, 2*ptr; width at 5*ptr+6 (v5) and 6*ptr+10 (v6). */
+struct node;
+struct sort_probe { const std::u16string *text; };
+struct node_sort_cmp {
+    using is_transparent = void;
+    bool operator()(const node *a, const node *b) const;
+    bool operator()(const node *a, const sort_probe &p) const;
+    bool operator()(const sort_probe &p, const node *b) const;
+};
+using sort_set_t = std::set<node *, node_sort_cmp>;
+
 struct node {
     node *parent = nullptr, *next_sib = nullptr, *first_child = nullptr;
     node *prev_sib = nullptr;
@@ -92,7 +104,11 @@ struct node {
     DWORD pad_dw_v6_ = 0;
 #endif
     WORD pad_w_v6_ = 0, width_v6_ = 0;
-    std::vector<node *> kids;
+    node *last_child = nullptr;
+    size_t kid_count = 0;
+    sort_set_t *sort_idx = nullptr;
+    uint64_t sort_seq = 0;
+    bool sorted_ci = true;
     std::u16string text; bool cb = false;
     int image = 0, selimage = 0, children = 0;   /* children: 0/1 as set, -1 I_CHILDRENCALLBACK, -2 from the kids */
     LPARAM lparam = 0;
@@ -103,7 +119,78 @@ struct node {
     int cached_w = -1;
     DWORD owner_tid = 0;
     bool deleting = false;
+    ~node() { delete sort_idx; }
 };
+inline bool node_sort_cmp::operator()(const node *a, const node *b) const
+{
+    int c = ci_compare(a->text, b->text);
+    return c != 0 ? c < 0 : a->sort_seq < b->sort_seq;
+}
+inline bool node_sort_cmp::operator()(const node *a, const sort_probe &p) const
+{
+    return ci_compare(a->text, *p.text) <= 0;
+}
+inline bool node_sort_cmp::operator()(const sort_probe &p, const node *b) const
+{
+    return ci_compare(*p.text, b->text) < 0;
+}
+static inline void invalidate_sort_idx(node *p)
+{
+    if (!p) return;
+    if (p->sort_idx) { delete p->sort_idx; p->sort_idx = nullptr; }
+    p->sorted_ci = false;
+}
+static inline void kids_snapshot(const node *p, std::vector<node *> &out)
+{
+    out.clear();
+    out.reserve(p->kid_count);
+    for (node *k = p->first_child; k; k = k->next_sib) out.push_back(k);
+}
+static inline void link_child_first(node *p, node *n)
+{
+    n->prev_sib = nullptr;
+    n->next_sib = p->first_child;
+    if (p->first_child) p->first_child->prev_sib = n;
+    else p->last_child = n;
+    p->first_child = n;
+    p->kid_count++;
+}
+static inline void link_child_last(node *p, node *n)
+{
+    n->prev_sib = p->last_child;
+    n->next_sib = nullptr;
+    if (p->last_child) p->last_child->next_sib = n;
+    else p->first_child = n;
+    p->last_child = n;
+    p->kid_count++;
+}
+static inline void link_child_after(node *p, node *after, node *n)
+{
+    n->prev_sib = after;
+    n->next_sib = after->next_sib;
+    if (after->next_sib) after->next_sib->prev_sib = n;
+    else p->last_child = n;
+    after->next_sib = n;
+    p->kid_count++;
+}
+static inline void link_child_before(node *p, node *before, node *n)
+{
+    n->prev_sib = before->prev_sib;
+    n->next_sib = before;
+    if (before->prev_sib) before->prev_sib->next_sib = n;
+    else p->first_child = n;
+    before->prev_sib = n;
+    p->kid_count++;
+}
+static inline void unlink_child(node *p, node *n)
+{
+    if (n->prev_sib) n->prev_sib->next_sib = n->next_sib;
+    else if (p->first_child == n) p->first_child = n->next_sib;
+    if (n->next_sib) n->next_sib->prev_sib = n->prev_sib;
+    else if (p->last_child == n) p->last_child = n->prev_sib;
+    n->prev_sib = n->next_sib = nullptr;
+    if (p->kid_count > 0) p->kid_count--;
+}
 static_assert(offsetof(node, parent) == 0 && offsetof(node, next_sib) == sizeof(void *) &&
               offsetof(node, first_child) == 2 * sizeof(void *) &&
               offsetof(node, width_v5_) == 5 * sizeof(void *) + 6 &&
@@ -128,6 +215,7 @@ struct treeview : tt::ctl_base {
     HWND edit = nullptr, tips = nullptr; node *edit_item = nullptr, *click_item = nullptr;   /* label editing & tooltips */
     node *mark = nullptr; bool mark_after = false; COLORREF mark_color = 0;   /* the insert mark */
     UINT scroll_time = 100;
+    uint64_t next_sort_seq = 0;
 };
 DWORD tv_style(treeview *t) { return style_of(t->hwnd); }
 node *item_of(treeview *t, void *h) { node *n = (node *)h; return n && t->live.count(n) ? n : nullptr; }
@@ -141,7 +229,6 @@ node *any_live_item(treeview *t, void *h)
     tt::ScopedLock lk(g_tv_nodes_mu);
     return (g_tv_live_nodes.count(n) && n->owner_tid == cur_tid) ? n : nullptr;
 }
-void sync_first_child(node *p) { if (p) p->first_child = p->kids.empty() ? nullptr : p->kids[0]; }
 void set_cached_w(node *n, int w)
 {
     n->cached_w = w;
@@ -210,20 +297,22 @@ int image_of(treeview *t, node *n, bool sel)
 }
 bool has_children(treeview *t, node *n)
 {
-    if (n->children == -2) return !n->kids.empty();
+    if (n->children == -2) return n->first_child != nullptr;
     if (n->children == -1) { int c = 0; dispinfo(t, n, TVIF_CHILDREN, nullptr, nullptr, nullptr, &c); return c != 0; }
-    return n->children != 0 || !n->kids.empty();
+    return n->children != 0 || n->first_child != nullptr;
 }
 
 /* the rows on screen: every item whose ancestors are expanded */
 void visible(treeview *t, std::vector<node *> &out)
 {
     out.clear();
-    std::vector<node *> stack(t->root.kids.rbegin(), t->root.kids.rend());
+    std::vector<node *> stack;
+    stack.reserve(t->root.kid_count);
+    for (node *k = t->root.last_child; k; k = k->prev_sib) stack.push_back(k);
     while (!stack.empty()) {
         node *n = stack.back(); stack.pop_back();
         out.push_back(n);
-        if (expanded(n)) for (auto it = n->kids.rbegin(); it != n->kids.rend(); ++it) stack.push_back(*it);
+        if (expanded(n)) for (node *k = n->last_child; k; k = k->prev_sib) stack.push_back(k);
     }
 }
 int row_of(treeview *t, node *n) { std::vector<node *> v; visible(t, v); auto it = std::find(v.begin(), v.end(), n); return it == v.end() ? -1 : (int)(it - v.begin()); }
@@ -352,21 +441,6 @@ void flush_scroll(treeview *t)
     if (!t->scroll_dirty || !t->redraw) return;
     update_scroll(t);
 }
-void link_sibs_at(std::vector<node *> &k, size_t pos)
-{
-    node *n = k[pos];
-    node *pv = pos > 0 ? k[pos - 1] : nullptr;
-    node *nx = pos + 1 < k.size() ? k[pos + 1] : nullptr;
-    n->prev_sib = pv; n->next_sib = nx;
-    if (pv) pv->next_sib = n;
-    if (nx) nx->prev_sib = n;
-}
-void unlink_sib(node *n)
-{
-    if (n->prev_sib) n->prev_sib->next_sib = n->next_sib;
-    if (n->next_sib) n->next_sib->prev_sib = n->prev_sib;
-    n->prev_sib = n->next_sib = nullptr;
-}
 bool is_visible(const treeview *t, const node *n)
 {
     for (const node *p = n->parent; p && p != &t->root; p = p->parent)
@@ -426,12 +500,12 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
     if (tell && tv_notify(t, &nm.hdr, (int)code(t, TVN_ITEMEXPANDING))) return false;
     if (t->dead || !item_of(t, n)) return false;
     if (op == 2) {
-        if (n->kids.empty()) return false;   /* dynamic children not added -> no expansion or TVN_ITEMEXPANDED */
+        if (!n->first_child) return false;   /* dynamic children not added -> no expansion or TVN_ITEMEXPANDED */
         t->vis_count = -1;
         n->state |= TVIS_EXPANDED;
         if (how & 0x4000) n->state |= TVIS_EXPANDPARTIAL;
         if ((tv_style(t) & TVS_SINGLEEXPAND) && user && close_sibs && n->parent) {   /* the siblings close */
-            std::vector<node *> sibs = n->parent->kids;
+            std::vector<node *> sibs; kids_snapshot(n->parent, sibs);
             for (node *s : sibs) {
                 if (s != n && item_of(t, s) && expanded(s)) expand(t, s, 1, true, false, false);
                 if (t->dead || !item_of(t, n)) return true;
@@ -446,7 +520,7 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
             if (t->dead || !item_of(t, n)) return true;
         }
         if (how & 0x8000) {   /* TVE_COLLAPSERESET: the children go */
-            std::vector<node *> kids = n->kids;
+            std::vector<node *> kids; kids_snapshot(n, kids);
             for (node *k : kids) {
                 if (item_of(t, k)) delete_node(t, k);
                 if (t->dead || !item_of(t, n)) return true;
@@ -529,10 +603,10 @@ void delete_node(treeview *t, node *n)
 {
     if (!item_of(t, n) || n->deleting) return;
     n->deleting = true;
-    while (item_of(t, n) && !n->kids.empty()) {
+    while (item_of(t, n) && n->last_child) {
         node *child = nullptr;
-        for (size_t i = n->kids.size(); i-- > 0;) {
-            if (!n->kids[i]->deleting) { child = n->kids[i]; break; }
+        for (node *k = n->last_child; k; k = k->prev_sib) {
+            if (!k->deleting) { child = k; break; }
         }
         if (!child) break;
         delete_node(t, child);
@@ -558,12 +632,14 @@ void delete_node(treeview *t, node *n)
     if (t->click_item == n) t->click_item = nullptr;
     if (t->mark == n) t->mark = nullptr;
     if (node *p = n->parent) {
-        unlink_sib(n);
-        if (!p->kids.empty() && p->kids.back() == n) p->kids.pop_back();
-        else { auto it = std::find(p->kids.begin(), p->kids.end(), n); if (it != p->kids.end()) p->kids.erase(it); }
-        sync_first_child(p);
+        if (p->sort_idx) p->sort_idx->erase(n);
+        unlink_child(p, n);
+        if (!p->first_child) { delete p->sort_idx; p->sort_idx = nullptr; p->sorted_ci = true; }
     }
-    for (node *k : n->kids) { k->parent = nullptr; k->prev_sib = k->next_sib = nullptr; }   /* any child still pinned by an outer delete_node frame */
+    for (node *k = n->first_child; k; ) { node *nx = k->next_sib; k->parent = nullptr; k->prev_sib = k->next_sib = nullptr; k = nx; }
+    n->first_child = n->last_child = nullptr;
+    n->kid_count = 0;
+    invalidate_sort_idx(n);
     t->live.erase(n);
     { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.erase(n); }
     t->vis_count = -1;
@@ -572,6 +648,7 @@ void delete_node(treeview *t, node *n)
 void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
 {
     if (it->mask & TVIF_TEXT) {
+        if (n->parent) invalidate_sort_idx(n->parent);
         n->cb = !it->pszText || it->pszText == LPSTR_TEXTCALLBACK_;
         n->text = n->cb ? std::u16string() : text_in(it->pszText, ansi);
         set_cached_w(n, -1);
@@ -604,34 +681,64 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
     apply(t, n, &is->item, ansi);
     if (is->item.mask & TVIF_STATE) n->state &= ~(UINT)TVIS_SELECTED;
     n->parent = parent;
-    size_t pos;
-    if (is->hInsertAfter == TVI_FIRST_) { parent->kids.insert(parent->kids.begin(), n); pos = 0; }
-    else if (is->hInsertAfter == TVI_SORT_) {
-        std::u16string s = text_of(t, n);
-        if (t->dead || (parent != &t->root && (!item_of(t, parent) || parent->deleting))) { delete n; return nullptr; }
-        std::vector<node *> snap = parent->kids;
-        node *before = nullptr;
-        for (node *cand : snap) {
-            if (!item_of(t, cand) || cand->parent != parent) continue;
-            std::u16string cs = text_of(t, cand);
+    if (is->hInsertAfter == TVI_FIRST_) {
+        if (parent->kid_count > 0 || n->cb) invalidate_sort_idx(parent);
+        link_child_first(parent, n);
+    } else if (is->hInsertAfter == TVI_SORT_) {
+        if (parent->sorted_ci && !n->cb) {
+            if (parent->kid_count == 0) {
+                link_child_last(parent, n);
+            } else {
+                if (!parent->sort_idx) {
+                    parent->sort_idx = new (std::nothrow) sort_set_t();
+                    if (parent->sort_idx) {
+                        for (node *k = parent->first_child; k; k = k->next_sib) {
+                            k->sort_seq = ++t->next_sort_seq;
+                            parent->sort_idx->insert(k);
+                        }
+                    }
+                }
+                if (parent->sort_idx) {
+                    auto it = parent->sort_idx->lower_bound(sort_probe{ &n->text });
+                    node *before = (it != parent->sort_idx->end()) ? *it : nullptr;
+                    n->sort_seq = ++t->next_sort_seq;
+                    parent->sort_idx->insert(it, n);
+                    if (before) link_child_before(parent, before, n);
+                    else link_child_last(parent, n);
+                } else {
+                    parent->sorted_ci = false;
+                    node *before = nullptr;
+                    for (node *cand = parent->first_child; cand; cand = cand->next_sib) {
+                        if (ci_compare(cand->text, n->text) > 0) { before = cand; break; }
+                    }
+                    if (before) link_child_before(parent, before, n);
+                    else link_child_last(parent, n);
+                }
+            }
+        } else {
+            if (n->cb) invalidate_sort_idx(parent);
+            std::u16string s = text_of(t, n);
             if (t->dead || (parent != &t->root && (!item_of(t, parent) || parent->deleting))) { delete n; return nullptr; }
-            if (ci_compare(cs, s) > 0 && item_of(t, cand) && cand->parent == parent) { before = cand; break; }
+            std::vector<node *> snap; kids_snapshot(parent, snap);
+            node *before = nullptr;
+            for (node *cand : snap) {
+                if (!item_of(t, cand) || cand->parent != parent) continue;
+                std::u16string cs = text_of(t, cand);
+                if (t->dead || (parent != &t->root && (!item_of(t, parent) || parent->deleting))) { delete n; return nullptr; }
+                if (ci_compare(cs, s) > 0 && item_of(t, cand) && cand->parent == parent) { before = cand; break; }
+            }
+            if (before && item_of(t, before) && before->parent == parent) link_child_before(parent, before, n);
+            else link_child_last(parent, n);
         }
-        auto &k = parent->kids;
-        auto it = before ? std::find(k.begin(), k.end(), before) : k.end();
-        pos = (size_t)(it - k.begin());
-        k.insert(it, n);
     } else if (is->hInsertAfter == TVI_LAST_) {
-        pos = parent->kids.size();
-        parent->kids.push_back(n);
+        if (parent->kid_count > 0 || n->cb) invalidate_sort_idx(parent);
+        link_child_last(parent, n);
     } else {
-        auto &k = parent->kids;
-        auto it = std::find(k.begin(), k.end(), (node *)is->hInsertAfter);
-        if (it != k.end()) { pos = (size_t)(it - k.begin()) + 1; k.insert(it + 1, n); }
-        else { pos = k.size(); k.push_back(n); }
+        if (parent->kid_count > 0 || n->cb) invalidate_sort_idx(parent);
+        node *after = item_of(t, is->hInsertAfter);
+        if (after && after->parent == parent) link_child_after(parent, after, n);
+        else link_child_last(parent, n);
     }
-    link_sibs_at(parent->kids, pos);
-    sync_first_child(parent);
     t->live.insert(n);
     { tt::ScopedLock lk(g_tv_nodes_mu); g_tv_live_nodes.insert(n); }
     if (is_visible(t, n)) {
@@ -653,7 +760,7 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
         } else {
             changed(t);
         }
-    } else if (parent->kids.size() == 1) redraw(t);
+    } else if (parent->kid_count == 1) redraw(t);
     return n;
 }
 bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
@@ -681,7 +788,7 @@ bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
         text_out((cb_mask & TVIF_TEXT) ? cb_text : n->text, it->pszText, it->cchTextMax, ansi);
     if (it->mask & TVIF_IMAGE) it->iImage = (cb_mask & TVIF_IMAGE) ? cb_img : n->image;
     if (it->mask & TVIF_SELECTEDIMAGE) it->iSelectedImage = (cb_mask & TVIF_SELECTEDIMAGE) ? cb_sel : n->selimage;
-    if (it->mask & TVIF_CHILDREN) it->cChildren = (cb_mask & TVIF_CHILDREN) ? cb_kids : (n->children == -2 ? (n->kids.empty() ? 0 : 1) : n->children);
+    if (it->mask & TVIF_CHILDREN) it->cChildren = (cb_mask & TVIF_CHILDREN) ? cb_kids : (n->children == -2 ? (n->first_child ? 1 : 0) : n->children);
     if (it->mask & TVIF_PARAM) it->lParam = n->lparam;
     if (it->mask & TVIF_INTEGRAL) ((TVITEMEXW_ *)it)->iIntegral = n->integral;
     if (it->mask & TVIF_STATEEX) ((TVITEMEXW_ *)it)->uStateEx = n->state_ex;
@@ -691,11 +798,11 @@ bool get_item(treeview *t, TVITEMW_ *it, bool ansi)
 node *next_item(treeview *t, UINT flag, node *n)
 {
     switch (flag) {
-    case 0: return t->root.kids.empty() ? nullptr : t->root.kids[0];                     /* TVGN_ROOT */
+    case 0: return t->root.first_child;                                                  /* TVGN_ROOT */
     case 1: return n ? n->next_sib : nullptr;                                            /* TVGN_NEXT */
     case 2: return n ? n->prev_sib : nullptr;                                            /* TVGN_PREVIOUS */
     case 3: return n && n->parent != &t->root ? n->parent : nullptr;                     /* TVGN_PARENT */
-    case 4: { node *p = n ? n : &t->root; return p->kids.empty() ? nullptr : p->kids[0]; }   /* TVGN_CHILD */
+    case 4: { node *p = n ? n : &t->root; return p->first_child; }                       /* TVGN_CHILD */
     case 5: {                                                                            /* TVGN_FIRSTVISIBLE */
         flush_scroll(t);
         std::vector<node *> v; visible(t, v);
@@ -703,7 +810,7 @@ node *next_item(treeview *t, UINT flag, node *n)
     }
     case 6: {                                                                            /* TVGN_NEXTVISIBLE */
         if (!n || !is_visible(t, n)) return nullptr;
-        if (expanded(n) && !n->kids.empty()) return n->kids.front();
+        if (expanded(n) && n->first_child) return n->first_child;
         for (node *cur = n; cur && cur != &t->root; cur = cur->parent)
             if (cur->next_sib) return cur->next_sib;
         return nullptr;
@@ -712,15 +819,15 @@ node *next_item(treeview *t, UINT flag, node *n)
         if (!n || !is_visible(t, n)) return nullptr;
         if (!n->prev_sib) return n->parent != &t->root ? n->parent : nullptr;
         node *cur = n->prev_sib;
-        while (expanded(cur) && !cur->kids.empty()) cur = cur->kids.back();
+        while (expanded(cur) && cur->last_child) cur = cur->last_child;
         return cur;
     }
     case 8: return t->drop;                                                              /* TVGN_DROPHILITE */
     case 9: return t->sel;                                                               /* TVGN_CARET */
     case 0xA: {                                                                          /* TVGN_LASTVISIBLE */
-        if (t->root.kids.empty()) return nullptr;
-        node *cur = t->root.kids.back();
-        while (expanded(cur) && !cur->kids.empty()) cur = cur->kids.back();
+        if (!t->root.last_child) return nullptr;
+        node *cur = t->root.last_child;
+        while (expanded(cur) && cur->last_child) cur = cur->last_child;
         return cur;
     }
     case 0xB: return t->sel;                                                             /* TVGN_NEXTSELECTED */
@@ -730,7 +837,7 @@ node *next_item(treeview *t, UINT flag, node *n)
 void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
 {
     if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
-    std::vector<node *> snap = p->kids;
+    std::vector<node *> snap; kids_snapshot(p, snap);
     if (snap.size() > 1) {
         std::vector<node *> ordered;
         if (cmp) {
@@ -760,28 +867,37 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
             ordered.reserve(keys.size());
             for (const auto &kv : keys) ordered.push_back(kv.first);
         }
-        std::unordered_set<node *> cur(p->kids.begin(), p->kids.end());
+        std::vector<node *> cur_list; kids_snapshot(p, cur_list);
+        std::unordered_set<node *> cur(cur_list.begin(), cur_list.end());
         std::unordered_set<node *> seen;
-        seen.reserve(p->kids.size());
+        seen.reserve(cur_list.size());
         std::vector<node *> merged;
-        merged.reserve(p->kids.size());
+        merged.reserve(cur_list.size());
         for (node *k : ordered) {
             if (cur.count(k) && seen.insert(k).second)
                 merged.push_back(k);
         }
-        for (node *k : p->kids) {
-            if (seen.insert(k).second)
+        bool had_late = false;
+        for (node *k : cur_list) {
+            if (seen.insert(k).second) {
                 merged.push_back(k);
+                had_late = true;
+            }
         }
-        p->kids.swap(merged);
-        sync_first_child(p);
-        for (size_t i = 0; i < p->kids.size(); i++) {
-            p->kids[i]->prev_sib = i ? p->kids[i - 1] : nullptr;
-            p->kids[i]->next_sib = i + 1 < p->kids.size() ? p->kids[i + 1] : nullptr;
+        p->first_child = merged.empty() ? nullptr : merged.front();
+        p->last_child = merged.empty() ? nullptr : merged.back();
+        p->kid_count = merged.size();
+        bool all_static = !cmp && !had_late;
+        for (size_t i = 0; i < merged.size(); i++) {
+            merged[i]->prev_sib = i ? merged[i - 1] : nullptr;
+            merged[i]->next_sib = i + 1 < merged.size() ? merged[i + 1] : nullptr;
+            if (merged[i]->cb) all_static = false;
         }
+        delete p->sort_idx; p->sort_idx = nullptr;
+        p->sorted_ci = all_static;
     }
     if (recurse) {
-        std::vector<node *> rec = p->kids;
+        std::vector<node *> rec; kids_snapshot(p, rec);
         for (node *k : rec) {
             if (t->dead) return;
             if (item_of(t, k) && !k->deleting) sort_kids(t, k, cmp, data, true);
@@ -870,12 +986,11 @@ void paint(treeview *t, HDC dc)
             if (!top_level || root_lines(t)) {
                 int lx = x - t->indent / 2;
                 dotted(g, lx, mid, x, mid, lc);
-                auto &k = n->parent->kids;
-                bool last = k.back() == n, first = k.front() == n;
+                bool last = n->next_sib == nullptr, first = n->prev_sib == nullptr;
                 dotted(g, lx, first && top_level ? mid : y, lx, last ? mid : y + h, lc);
             }
             for (node *a = n->parent; a && a->parent && (a->parent != &t->root || root_lines(t)); a = a->parent)
-                if (a->parent->kids.back() != a) { int ax = item_x(t, a) - t->indent / 2; dotted(g, ax, y, ax, y + h, lc); }
+                if (a->next_sib != nullptr) { int ax = item_x(t, a) - t->indent / 2; dotted(g, ax, y, ax, y + h, lc); }
         }
         bool kids = (st & TVS_HASBUTTONS) && (!top_level || root_lines(t)) && has_children(t, n);
         if (t->dead) break;
@@ -975,6 +1090,7 @@ void end_edit(treeview *t, bool cancel)
     }
     LRESULT r = tv_notify(t, &di.hdr, (int)code(t, TVN_ENDLABELEDIT));
     if (!t->dead && !cancel && r && item_of(t, n) && !n->cb) {
+        if (n->parent) invalidate_sort_idx(n->parent);
         if (di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_) n->text = text_in(di.item.pszText, !t->unicode_notify);
         else n->text = s;
         set_cached_w(n, -1); changed(t);
@@ -1058,14 +1174,14 @@ void key(treeview *t, WPARAM vk)
     case 0x27:                                                                                       /* VK_RIGHT */
         if (!n) return;
         if (!expanded(n)) { expand(t, n, 2, true); return; }
-        to = n->kids.empty() ? nullptr : n->kids[0];
+        to = n->first_child;
         break;
     case 0x6B: if (n) expand(t, n, 2, true, true); return;                                           /* VK_ADD */
     case 0x6D: if (n) expand(t, n, 1, true, true); return;                                           /* VK_SUBTRACT */
     case 0x6A: {                                                                                     /* VK_MULTIPLY: everything below */
         if (!n) return;
         std::vector<node *> todo = { n };
-        while (!todo.empty()) { node *x = todo.back(); todo.pop_back(); if (!item_of(t, x)) continue; expand(t, x, 2, true); if (t->dead) return; if (item_of(t, x)) for (node *k : x->kids) todo.push_back(k); }
+        while (!todo.empty()) { node *x = todo.back(); todo.pop_back(); if (!item_of(t, x)) continue; expand(t, x, 2, true); if (t->dead) return; if (item_of(t, x)) for (node *k = x->first_child; k; k = k->next_sib) todo.push_back(k); }
         return;
     }
     case 0x20: if (n && (tv_style(t) & TVS_CHECKBOXES)) toggle_check(t, n); return;                 /* VK_SPACE */
@@ -1130,8 +1246,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->deleting = true;
         for (;;) {
             node *child = nullptr;
-            for (size_t i = t->root.kids.size(); i-- > 0;) {
-                if (!t->root.kids[i]->deleting) { child = t->root.kids[i]; break; }
+            for (node *k = t->root.last_child; k; k = k->prev_sib) {
+                if (!k->deleting) { child = k; break; }
             }
             if (!child) break;
             delete_node(t, child);
@@ -1294,8 +1410,8 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             t->deleting = true;
             for (;;) {
                 node *child = nullptr;
-                for (size_t i = t->root.kids.size(); i-- > 0;) {
-                    if (!t->root.kids[i]->deleting) { child = t->root.kids[i]; break; }
+                for (node *k = t->root.last_child; k; k = k->prev_sib) {
+                    if (!k->deleting) { child = k; break; }
                 }
                 if (!child) break;
                 delete_node(t, child);
@@ -1381,7 +1497,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1112: return 0;                                                                           /* TVM_CREATEDRAGIMAGE */
     case 0x1113: {                                                                                    /* TVM_SORTCHILDREN */
         node *p = !lp || (void *)lp == TVI_ROOT_ ? &t->root : item_of(t, (void *)lp);
-        if (!p || p->kids.empty()) return FALSE;
+        if (!p || !p->first_child) return FALSE;
         sort_kids(t, p, nullptr, 0, false);
         if (!t->dead) changed(t);
         return TRUE;
@@ -1391,7 +1507,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         const TVSORTCB_ *s = (const TVSORTCB_ *)lp;
         if (!s || !s->lpfnCompare) return FALSE;
         node *p = !s->hParent || s->hParent == TVI_ROOT_ ? &t->root : item_of(t, s->hParent);
-        if (!p || p->kids.empty()) return FALSE;
+        if (!p || !p->first_child) return FALSE;
         sort_kids(t, p, s->lpfnCompare, s->lParam, wp != 0);
         if (!t->dead) changed(t);
         return TRUE;

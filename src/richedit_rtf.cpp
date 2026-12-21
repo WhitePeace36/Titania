@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <unordered_map>
 
 namespace tt_re {
 
@@ -27,16 +28,24 @@ namespace tt_re {
 
 static pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::u16string> *intern_tab;
+static std::unordered_map<std::u16string, uint16_t> *intern_idx;
 
 uint16_t intern(const std::u16string &s)
 {
     if (s.empty()) return 0;
     tt::ScopedLock l(intern_lock);
-    if (!intern_tab) { intern_tab = new std::vector<std::u16string>(); intern_tab->push_back(u""); }
-    for (size_t i = 1; i < intern_tab->size(); i++) if ((*intern_tab)[i] == s) return (uint16_t)i;
+    if (!intern_tab) {
+        intern_tab = new std::vector<std::u16string>();
+        intern_tab->push_back(u"");
+        intern_idx = new std::unordered_map<std::u16string, uint16_t>();
+    }
+    auto it = intern_idx->find(s);
+    if (it != intern_idx->end()) return it->second;
     if (intern_tab->size() >= 0xFFFF) return 0;
+    uint16_t id = (uint16_t)intern_tab->size();
     intern_tab->push_back(s);
-    return (uint16_t)(intern_tab->size() - 1);
+    intern_idx->emplace(intern_tab->back(), id);
+    return id;
 }
 std::u16string interned(uint16_t i)
 {
