@@ -292,7 +292,12 @@ static void test_userenv_size_query(void)
         if (tok) {
             DWORD sz = 0;
             SetLastError(0);
-            CHECK(!pUser(tok, NULL, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz > 3);
+            /* Win11 26100: NULL buffer -> ERROR_INVALID_PARAMETER (does not modify *size) */
+            CHECK(!pUser(tok, NULL, &sz) && GetLastError() == ERROR_INVALID_PARAMETER && sz == 0);
+            char small_u[1] = { 0 };
+            sz = 1;
+            SetLastError(0);
+            CHECK(!pUser(tok, small_u, &sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz > 3);
             char buf[MAX_PATH] = { 0 };
             DWORD cap = sizeof(buf);
             CHECK(pUser(tok, buf, &cap) == TRUE && cap == sz && strlen(buf) + 1 == cap);
@@ -300,11 +305,16 @@ static void test_userenv_size_query(void)
         }
         DWORD psz = 0;
         SetLastError(0);
-        CHECK(!pProfs(NULL, &psz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && psz > 3);
+        CHECK(!pProfs(NULL, &psz) && GetLastError() == ERROR_INVALID_PARAMETER && psz == 0);
+        char small_p[1] = { 0 };
+        psz = 1;
+        SetLastError(0);
+        CHECK(!pProfs(small_p, &psz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && psz > 3);
         char pbuf[MAX_PATH] = { 0 };
         DWORD pcap = sizeof(pbuf);
         BOOL r = pProfs(pbuf, &pcap);
-        CHECK(r == TRUE && pcap == psz && strlen(pbuf) + 1 == pcap);
+        /* Win11 26100: GetProfilesDirectoryA returns the stored character count incl. NUL */
+        CHECK(r == (BOOL)pcap && pcap == psz && strlen(pbuf) + 1 == pcap);
     }
     FreeLibrary(uenv);
 }

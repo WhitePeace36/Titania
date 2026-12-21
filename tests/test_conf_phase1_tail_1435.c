@@ -33,9 +33,13 @@ typedef struct { ULONG Length; HANDLE RootDirectory; USTR *ObjectName; ULONG Att
 typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
 typedef struct { USTR TypeName; ULONG pad[24]; } OTI;
 
+typedef struct { USTR Name; USTR TypeName; } ODI;
+
 typedef LONG (WINAPI *pNtQueryObject_t)(HANDLE, int, void *, ULONG, ULONG *);
 typedef LONG (WINAPI *pNtOpenFile_t)(HANDLE *, ACCESS_MASK, OA *, IOSB *, ULONG, ULONG);
 typedef LONG (WINAPI *pNtDeviceIoControlFile_t)(HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+typedef LONG (WINAPI *pNtOpenDirectoryObject_t)(HANDLE *, ACCESS_MASK, OA *);
+typedef LONG (WINAPI *pNtQueryDirectoryObject_t)(HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
 
 /* 1. D3DKMT NT object type names */
 static void test_d3dkmt_obj_types(void)
@@ -134,7 +138,11 @@ static void test_d3dkmt_obj_types(void)
         CHECK(st == 0 && cs.hSync != 0, "D3DKMTCreateSynchronizationObject2 st=%#lx", (unsigned long)st);
         if (st == 0) {
             HANDLE h = NULL;
-            OA oa = { sizeof(OA), NULL, NULL, 0, NULL, NULL };
+            WCHAR sname[64], full_sname[96];
+            swprintf(sname, 64, L"tt1435_sync_%lu", (unsigned long)GetCurrentProcessId());
+            swprintf(full_sname, 96, L"\\BaseNamedObjects\\%ls", sname);
+            USTR us = { (USHORT)(wcslen(full_sname) * 2), (USHORT)((wcslen(full_sname) + 1) * 2), full_sname };
+            OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
             st = pShare(1, &cs.hSync, &oa, STANDARD_RIGHTS_ALL, &h);
             CHECK(st == 0 && h != NULL, "D3DKMTShareObjects(sync) st=%#lx", (unsigned long)st);
             if (st == 0 && h) {
@@ -144,6 +152,40 @@ static void test_d3dkmt_obj_types(void)
                 OTI *oti = (OTI *)buf;
                 CHECK(st == 0 && oti->TypeName.Buffer && wcscmp(oti->TypeName.Buffer, L"DxgkSharedSyncObject") == 0,
                       "shared sync type got st=%#lx name=%ls", (unsigned long)st, oti->TypeName.Buffer ? oti->TypeName.Buffer : L"(null)");
+
+                /* NtQueryDirectoryObject on \BaseNamedObjects must also report DxgkSharedSyncObject */
+                pNtOpenDirectoryObject_t pOpenDir = (pNtOpenDirectoryObject_t)GetProcAddress(nt, "NtOpenDirectoryObject");
+                pNtQueryDirectoryObject_t pQDir = (pNtQueryDirectoryObject_t)GetProcAddress(nt, "NtQueryDirectoryObject");
+                CHECK(pOpenDir && pQDir, "NtOpen/QueryDirectoryObject missing");
+                if (pOpenDir && pQDir) {
+                    WCHAR bno[] = L"\\BaseNamedObjects";
+                    USTR bno_us = { (USHORT)(wcslen(bno) * 2), (USHORT)((wcslen(bno) + 1) * 2), bno };
+                    OA bno_oa = { sizeof(OA), NULL, &bno_us, 0, NULL, NULL };
+                    HANDLE hdir = NULL;
+                    st = pOpenDir(&hdir, 1 /* DIRECTORY_QUERY */, &bno_oa);
+                    CHECK(st == 0 && hdir != NULL, "NtOpenDirectoryObject st=%#lx", (unsigned long)st);
+                    if (st == 0 && hdir) {
+                        char dbuf[4096];
+                        ULONG ctx = 0, dret = 0;
+                        BOOLEAN first = TRUE;
+                        int found_sync = 0;
+                        while (pQDir(hdir, dbuf, sizeof(dbuf), TRUE, first, &ctx, &dret) == 0) {
+                            first = FALSE;
+                            ODI *e = (ODI *)dbuf;
+                            if (e->Name.Buffer && e->Name.Length == wcslen(sname) * 2 &&
+                                _wcsnicmp(e->Name.Buffer, sname, wcslen(sname)) == 0) {
+                                found_sync = 1;
+                                CHECK(e->TypeName.Buffer && e->TypeName.Length == wcslen(L"DxgkSharedSyncObject") * 2 &&
+                                      wcsncmp(e->TypeName.Buffer, L"DxgkSharedSyncObject", wcslen(L"DxgkSharedSyncObject")) == 0,
+                                      "NtQueryDirectoryObject sync type got %.*ls",
+                                      (int)(e->TypeName.Length / 2), e->TypeName.Buffer ? e->TypeName.Buffer : L"(null)");
+                                break;
+                            }
+                        }
+                        CHECK(found_sync == 1, "named D3DKMT sync %ls not found in NtQueryDirectoryObject", sname);
+                        CloseHandle(hdir);
+                    }
+                }
                 CloseHandle(h);
             }
             DESTROY_SYNC ds = { cs.hSync };
@@ -547,25 +589,46 @@ static void test_winrt_storage_and_appmodel(void)
         typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *p[4]; HRESULT (WINAPI *GetResults)(void *, void **); } IDeployOpVtbl;
         typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *errTxt; void *actId; HRESULT (WINAPI *get_ExtErr)(void *, HRESULT *); } IDeployResVtbl;
         typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; HRESULT (WINAPI *First)(void *, void **); } IIterableVtbl;
-        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; HRESULT (WINAPI *get_Current)(void *, void **); } IIteratorVtbl;
+        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; HRESULT (WINAPI *get_Current)(void *, void **); HRESULT (WINAPI *get_HasCurrent)(void *, BYTE *); } IIteratorVtbl;
         typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; HRESULT (WINAPI *get_Id)(void *, void **); HRESULT (WINAPI *get_InstalledLocation)(void *, void **); } IPkgVtbl;
+        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *get_Status; void *get_InstalledDate; HRESULT (WINAPI *GetAppListEntriesAsync)(void *, void **); } IPkg3Vtbl;
+        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *get_Completed; void *put_Completed; HRESULT (WINAPI *GetResults)(void *, void **); } IAsyncOpVtbl;
+        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; HRESULT (WINAPI *GetAt)(void *, UINT32, void **); HRESULT (WINAPI *get_Size)(void *, UINT32 *); } IVecViewVtbl;
+        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *get_DisplayInfo; HRESULT (WINAPI *LaunchAsync)(void *, void **); } IAppEntryVtbl;
+        typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *get_Id; void *get_Status; HRESULT (WINAPI *get_ErrorCode)(void *, HRESULT *); } IAsyncInfoVtbl;
         typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *m[6]; HRESULT (WINAPI *get_FullName)(void *, HSTRING_t *); } IPkgIdVtbl;
         typedef struct { HRESULT (WINAPI *QI)(void *, REFIID, void **); ULONG (WINAPI *AddRef)(void *); ULONG (WINAPI *Release)(void *); void *i[3]; void *m[5]; HRESULT (WINAPI *get_Name)(void *, HSTRING_t *); HRESULT (WINAPI *get_Path)(void *, HSTRING_t *); } IItemVtbl;
+        static const GUID IID_IAsyncInfo = { 0x00000036, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 
-        WCHAR tmp[MAX_PATH], dir[MAX_PATH], mpath[MAX_PATH], uriw[MAX_PATH + 16];
+        WCHAR tmp[MAX_PATH], dir[MAX_PATH], mpath[MAX_PATH], uriw[MAX_PATH + 32];
         GetTempPathW(MAX_PATH, tmp);
-        swprintf(dir, MAX_PATH, L"%ls\\tt1435pkg_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        swprintf(dir, MAX_PATH, L"%ls\\tt1435 pkg_%lu", tmp, (unsigned long)GetCurrentProcessId());
         CreateDirectoryW(dir, NULL);
         swprintf(mpath, MAX_PATH, L"%ls\\appxmanifest.xml", dir);
         HANDLE mf = CreateFileW(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(mf != INVALID_HANDLE_VALUE, "create appxmanifest failed");
         if (mf != INVALID_HANDLE_VALUE) {
-            const char *xml = "<Package><Identity Name=\"T1435Pkg\" Publisher=\"CN=Titania\" Version=\"1.0.0.0\"/><Applications><Application Id=\"App\" Executable=\"app.exe\"/></Applications></Package>";
+            const char *xml =
+                "<!-- <Identity Name=\"Commented\" Publisher=\"CN=Bad\"/> -->"
+                "<Package><IdentityFoo Name=\"BadPrefix\" Publisher=\"CN=Bad\"/>"
+                "<Identity FullName=\"Ignored\" Name=\"T1435Pkg\" Publisher=\"CN=Titania\" Version=\"1.0.0.0\"/>"
+                "<Applications><Application Id=\"App\" Executable=\"app.exe\"/></Applications></Package>";
             DWORD wr = 0;
             WriteFile(mf, xml, (DWORD)strlen(xml), &wr, NULL);
             CloseHandle(mf);
         }
-        swprintf(uriw, MAX_PATH + 16, L"file://%ls", mpath);
+        /* Encode space as %20 in file:/// URI to verify percent-decoding */
+        {
+            WCHAR *dst = uriw;
+            wcscpy(dst, L"file:///");
+            dst += 8;
+            for (const WCHAR *s = mpath; *s && (size_t)(dst - uriw) < MAX_PATH + 26; s++) {
+                if (*s == L' ') { *dst++ = L'%'; *dst++ = L'2'; *dst++ = L'0'; }
+                else if (*s == L'\\') *dst++ = L'/';
+                else *dst++ = *s;
+            }
+            *dst = 0;
+        }
 
         HSTRING_t ucls = NULL, uris = NULL, pmcls = NULL;
         pWcs(L"Windows.Foundation.Uri", 22, &ucls);
@@ -622,7 +685,39 @@ static void test_winrt_storage_and_appmodel(void)
                 }
                 hr = ((IPkgVtbl *)pkg->v)->QI(pkg, &IID_IPkg3, (void **)&pkg3);
                 CHECK(hr == S_OK && pkg3, "QI(IPackage3) hr=%#lx", (unsigned long)hr);
-                if (pkg3) ((IPkgVtbl *)pkg3->v)->Release(pkg3);
+                if (pkg3) {
+                    Obj_t *aop = NULL, *view = NULL, *entry = NULL, *lop = NULL, *linfo = NULL;
+                    hr = ((IPkg3Vtbl *)pkg3->v)->GetAppListEntriesAsync(pkg3, (void **)&aop);
+                    CHECK(hr == S_OK && aop, "GetAppListEntriesAsync hr=%#lx", (unsigned long)hr);
+                    if (aop) {
+                        hr = ((IAsyncOpVtbl *)aop->v)->GetResults(aop, (void **)&view);
+                        CHECK(hr == S_OK && view, "GetAppListEntriesAsync.GetResults hr=%#lx", (unsigned long)hr);
+                        if (view) {
+                            UINT32 cnt = 0;
+                            ((IVecViewVtbl *)view->v)->get_Size(view, &cnt);
+                            CHECK(cnt == 1, "AppListEntries.Size=%u", cnt);
+                            hr = ((IVecViewVtbl *)view->v)->GetAt(view, 0, (void **)&entry);
+                            CHECK(hr == S_OK && entry, "AppListEntries.GetAt(0) hr=%#lx", (unsigned long)hr);
+                            if (entry) {
+                                hr = ((IAppEntryVtbl *)entry->v)->LaunchAsync(entry, (void **)&lop);
+                                CHECK(hr == S_OK && lop, "LaunchAsync hr=%#lx", (unsigned long)hr);
+                                if (lop) {
+                                    if (((IAsyncOpVtbl *)lop->v)->QI(lop, &IID_IAsyncInfo, (void **)&linfo) == S_OK && linfo) {
+                                        HRESULT ec = S_OK;
+                                        ((IAsyncInfoVtbl *)linfo->v)->get_ErrorCode(linfo, &ec);
+                                        CHECK(ec == E_ACCESSDENIED, "LaunchAsync ErrorCode=%#lx", (unsigned long)ec);
+                                        ((IAsyncInfoVtbl *)linfo->v)->Release(linfo);
+                                    }
+                                    ((IAsyncOpVtbl *)lop->v)->Release(lop);
+                                }
+                                ((IAppEntryVtbl *)entry->v)->Release(entry);
+                            }
+                            ((IVecViewVtbl *)view->v)->Release(view);
+                        }
+                        ((IAsyncOpVtbl *)aop->v)->Release(aop);
+                    }
+                    ((IPkg3Vtbl *)pkg3->v)->Release(pkg3);
+                }
 
                 ((IPkgVtbl *)pkg->v)->get_Id(pkg, (void **)&pid);
                 if (pid) {
@@ -635,6 +730,21 @@ static void test_winrt_storage_and_appmodel(void)
                         CHECK(hr == S_OK && rop, "RemovePackageAsync hr=%#lx", (unsigned long)hr);
                         if (rop) ((IDeployOpVtbl *)rop->v)->Release(rop);
                         pWds(fn);
+
+                        /* Verify FindPackagesByNamePublisher is empty after RemovePackageAsync */
+                        Obj_t *pkgs2 = NULL, *iter2 = NULL;
+                        hr = ((IPMVtbl *)pm->v)->FindByNP(pm, hn, hp, (void **)&pkgs2);
+                        CHECK(hr == S_OK && pkgs2, "FindByNP after remove hr=%#lx", (unsigned long)hr);
+                        if (pkgs2) {
+                            ((IIterableVtbl *)pkgs2->v)->First(pkgs2, (void **)&iter2);
+                            if (iter2) {
+                                BYTE has = 1;
+                                ((IIteratorVtbl *)iter2->v)->get_HasCurrent(iter2, &has);
+                                CHECK(has == 0, "expected empty package list after RemovePackageAsync, HasCurrent=%u", has);
+                                ((IIteratorVtbl *)iter2->v)->Release(iter2);
+                            }
+                            ((IIterableVtbl *)pkgs2->v)->Release(pkgs2);
+                        }
                     }
                     ((IPkgIdVtbl *)pid->v)->Release(pid);
                 }
@@ -683,6 +793,11 @@ static void test_ndis_tail(void)
             USTR us = { (USHORT)(wcslen(devp) * 2), (USHORT)((wcslen(devp) + 1) * 2), devp };
             OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
             IOSB iosb = {0};
+            HANDLE hsec = NULL;
+            LONG sec_st = pOpen(&hsec, 0x01000000u /* ACCESS_SYSTEM_SECURITY */, &oa, &iosb, FILE_SHARE_READ, 0);
+            CHECK(sec_st == (LONG)0xC0000061 && hsec == NULL, "ACCESS_SYSTEM_SECURITY without privilege st=%#lx", (unsigned long)sec_st);
+            if (hsec) CloseHandle(hsec);
+
             HANDLE h = NULL;
             LONG st = pOpen(&h, GENERIC_READ, &oa, &iosb, FILE_SHARE_READ, 0);
             CHECK(st == 0 && h != NULL, "NtOpenFile(%ls) st=%#lx", devp, (unsigned long)st);
@@ -697,6 +812,14 @@ static void test_ndis_tail(void)
                 DWORD oid = 0x00010103u /* OID_GEN_MEDIA_SUPPORTED */, sz = 0;
                 BOOL ok = DeviceIoControl(h, 0x00170002u, &oid, sizeof(oid), &media, sizeof(media), &sz, NULL);
                 CHECK(ok && sz == sizeof(DWORD), "OID_GEN_MEDIA_SUPPORTED ok=%d sz=%lu", ok, (unsigned long)sz);
+
+                /* Invalid guest in/out buffers must fail with ERROR_NOACCESS without crashing */
+                SetLastError(0);
+                ok = DeviceIoControl(h, 0x00170002u, (void *)(uintptr_t)0x1, sizeof(oid), &media, sizeof(media), &sz, NULL);
+                CHECK(!ok && GetLastError() == ERROR_NOACCESS, "bad in buf ok=%d err=%lu", ok, (unsigned long)GetLastError());
+                SetLastError(0);
+                ok = DeviceIoControl(h, 0x00170002u, &oid, sizeof(oid), (void *)(uintptr_t)0x1, sizeof(media), &sz, NULL);
+                CHECK(!ok && GetLastError() == ERROR_NOACCESS, "bad out buf ok=%d err=%lu", ok, (unsigned long)GetLastError());
 
                 BYTE mac[32] = {0};
                 oid = 0x01010101u /* OID_802_3_PERMANENT_ADDRESS */;

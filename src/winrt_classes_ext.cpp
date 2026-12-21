@@ -13,6 +13,8 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/com_alloc.h"
+#include "util/fd_io.h"
+#include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -24,6 +26,7 @@
 #include <cmath>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <locale.h>
 #include <map>
 #include <new>
@@ -32,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -9041,7 +9045,7 @@ TT_GUID(IID_IPackage3_pm_,                0x5f738b61, 0xf86a, 0x4917, 0x93,0xd1,
 TT_GUID(IID_IAppListEntry_pm_,            0xef00f07f, 0x2108, 0x490a, 0x87,0x7a, 0x8a,0x9f,0x17,0xc2,0x5f,0xad);
 TT_GUID(IID_IVectorView_AppListEntry_pm_, 0x920c8b92, 0xd5ef, 0x5899, 0x87,0x76, 0x2a,0xd9,0x7a,0xca,0x6e,0x1d);
 TT_GUID(IID_IAsyncOp_AppListEntries_pm_,  0xd3bcf8a0, 0x3538, 0x5dae, 0x98,0xd7, 0x1f,0x2a,0xb8,0x8c,0x3f,0x01);
-TT_GUID(IID_IUriRuntimeClass_pm_,         0x9e365e57, 0x48b2, 0x4160, 0x95,0x6f, 0xc7,0x38,0x51,0x20,0xbb,0xfc);
+TT_GUID(IID_IUriRuntimeClass_,            0x9e365e57, 0x48b2, 0x4160, 0x95,0x6f, 0xc7,0x38,0x51,0x20,0xbb,0xfc);
 
 struct PackageVersion_pm_ { uint16_t major, minor, build, revision; };
 
@@ -9067,7 +9071,7 @@ struct IAppListEntry_pm_ : tt::IInspectable {
     virtual HRESULT WINAPI LaunchAsync(IAsyncOperation_<uint8_t> **op) = 0;
 };
 
-struct IUriRuntimeClass_pm_ : tt::IInspectable {
+struct IUriRuntimeClass_ : tt::IInspectable {
     virtual HRESULT WINAPI get_AbsoluteUri(HSTRING *v) = 0;
     virtual HRESULT WINAPI get_DisplayUri(HSTRING *v) = 0;
     virtual HRESULT WINAPI get_Domain(HSTRING *v) = 0;
@@ -9079,6 +9083,12 @@ struct IUriRuntimeClass_pm_ : tt::IInspectable {
     virtual HRESULT WINAPI get_Query(HSTRING *v) = 0;
     virtual HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) = 0;
     virtual HRESULT WINAPI get_RawUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_SchemeName(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_UserName(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Port(int32_t *v) = 0;
+    virtual HRESULT WINAPI get_Suspicious(uint8_t *v) = 0;
+    virtual HRESULT WINAPI Equals(IUriRuntimeClass_ *other, uint8_t *v) = 0;
+    virtual HRESULT WINAPI CombineUri(HSTRING rel, IUriRuntimeClass_ **out) = 0;
 };
 
 struct RegisteredPkgInfo {
@@ -9088,7 +9098,6 @@ struct RegisteredPkgInfo {
     std::u16string family_name;
     std::u16string dir_path;
     std::u16string dir_name;
-    std::u16string exe_path;
     PackageVersion_pm_ version{ 1, 0, 0, 0 };
 };
 
@@ -9099,79 +9108,86 @@ static std::vector<RegisteredPkgInfo> &reg_pkgs()
     return v;
 }
 
-static bool u16_ieq_ascii(const std::u16string &a, const std::u16string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t ca = a[i], cb = b[i];
-        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
-        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
-        if (ca != cb) return false;
-    }
-    return true;
-}
-
 static std::string xml_attr_val(const std::string &xml, const char *tag, const char *attr)
 {
-    size_t tp = xml.find(tag);
-    if (tp == std::string::npos) return {};
-    size_t te = xml.find('>', tp);
-    if (te == std::string::npos) return {};
-    std::string needle = std::string(attr) + "=\"";
-    size_t ap = xml.find(needle, tp);
-    if (ap == std::string::npos || ap >= te) return {};
-    ap += needle.size();
-    size_t ae = xml.find('"', ap);
-    if (ae == std::string::npos || ae >= te) return {};
-    return xml.substr(ap, ae - ap);
+    size_t tlen = strlen(tag), alen = strlen(attr), pos = 0;
+    auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (pos < xml.size()) {
+        size_t lt = xml.find('<', pos);
+        if (lt == std::string::npos) return {};
+        if (lt + 4 <= xml.size() && xml.compare(lt, 4, "<!--") == 0) {
+            size_t end = xml.find("-->", lt + 4);
+            if (end == std::string::npos) return {};
+            pos = end + 3;
+            continue;
+        }
+        if (lt + tlen <= xml.size() && xml.compare(lt, tlen, tag) == 0 &&
+            (lt + tlen == xml.size() || is_ws(xml[lt + tlen]) || xml[lt + tlen] == '/' || xml[lt + tlen] == '>')) {
+            size_t te = xml.find('>', lt + tlen);
+            if (te == std::string::npos) return {};
+            size_t cur = lt + tlen;
+            while (cur < te) {
+                while (cur < te && !is_ws(xml[cur])) cur++;
+                while (cur < te && is_ws(xml[cur])) cur++;
+                if (cur + alen + 2 <= te && xml.compare(cur, alen, attr) == 0 &&
+                    xml[cur + alen] == '=' && xml[cur + alen + 1] == '"') {
+                    size_t vs = cur + alen + 2, ve = xml.find('"', vs);
+                    if (ve != std::string::npos && ve < te) return xml.substr(vs, ve - vs);
+                    return {};
+                }
+                while (cur < te && !is_ws(xml[cur]) && xml[cur] != '"') cur++;
+                if (cur < te && xml[cur] == '"') {
+                    size_t q = xml.find('"', cur + 1);
+                    cur = (q != std::string::npos && q < te) ? q + 1 : te;
+                }
+            }
+            pos = te + 1;
+            continue;
+        }
+        pos = lt + 1;
+    }
+    return {};
 }
 
 static bool parse_dev_manifest(const std::u16string &uri_raw, RegisteredPkgInfo *out)
 {
-    std::u16string p = uri_raw;
-    if (p.size() >= 7 && u16_ieq_ascii(p.substr(0, 7), u"file://")) p.erase(0, 7);
-    if (p.size() >= 3 && p[0] == u'/' && p[2] == u':') p.erase(0, 1);
-    for (char16_t &c : p) if (c == u'/') c = u'\\';
-    std::string u8p;
-    u8p.reserve(p.size());
-    for (char16_t c : p) {
-        if (c < 0x80) u8p.push_back((char)c);
-        else if (c < 0x800) { u8p.push_back((char)(0xC0 | (c >> 6))); u8p.push_back((char)(0x80 | (c & 0x3F))); }
-        else { u8p.push_back((char)(0xE0 | (c >> 12))); u8p.push_back((char)(0x80 | ((c >> 6) & 0x3F))); u8p.push_back((char)(0x80 | (c & 0x3F))); }
-    }
+    std::u16string p;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path(uri_raw, &p, nullptr, &is_file) || !is_file || p.empty()) return false;
+    std::string u8p = tt_u16_to_utf8(p);
+    if (u8p.empty()) return false;
     char *unix_path = tt_win_to_unix(u8p.c_str());
     if (!unix_path) return false;
-    FILE *fp = fopen(unix_path, "rbe");
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     free(unix_path);
-    if (!fp) return false;
+    if (fd < 0) return false;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     std::string xml;
     char buf[4096];
-    size_t n;
-    while (xml.size() < (1u << 20) && (n = fread(buf, 1, sizeof buf, fp)) > 0) xml.append(buf, n);
-    fclose(fp);
+    while (xml.size() < (1u << 20)) {
+        ssize_t n = tt_read_some_fd(fd, buf, std::min(sizeof buf, (size_t)((1u << 20) - xml.size())));
+        if (n < 0) { close(fd); return false; }
+        if (n == 0) break;
+        xml.append(buf, (size_t)n);
+    }
+    close(fd);
     std::string name = xml_attr_val(xml, "<Identity", "Name");
     std::string pub = xml_attr_val(xml, "<Identity", "Publisher");
     std::string ver = xml_attr_val(xml, "<Identity", "Version");
-    std::string exe = xml_attr_val(xml, "<Application", "Executable");
     if (name.empty() || pub.empty()) return false;
-    auto to_u16 = [](const std::string &s) {
-        std::u16string r; r.reserve(s.size());
-        for (unsigned char c : s) r.push_back((char16_t)c);
-        return r;
-    };
-    out->name = to_u16(name);
-    out->publisher = to_u16(pub);
+    out->name = tt_utf8_to_u16(name);
+    out->publisher = tt_utf8_to_u16(pub);
     unsigned v0 = 1, v1 = 0, v2 = 0, v3 = 0;
     sscanf(ver.c_str(), "%u.%u.%u.%u", &v0, &v1, &v2, &v3);
     out->version = { (uint16_t)v0, (uint16_t)v1, (uint16_t)v2, (uint16_t)v3 };
     if (ver.empty()) ver = "1.0.0.0";
     out->family_name = out->name + u"_devmode";
-    out->full_name = out->name + u"_" + to_u16(ver) + u"_neutral__devmode";
+    out->full_name = out->name + u"_" + tt_utf8_to_u16(ver) + u"_neutral__devmode";
     size_t sl = p.find_last_of(u'\\');
     out->dir_path = (sl != std::u16string::npos) ? p.substr(0, sl) : p;
     size_t dsl = out->dir_path.find_last_of(u'\\');
     out->dir_name = (dsl != std::u16string::npos) ? out->dir_path.substr(dsl + 1) : out->dir_path;
-    out->exe_path = exe.empty() ? std::u16string() : (out->dir_path + u"\\" + to_u16(exe));
     return true;
 }
 
@@ -9207,10 +9223,9 @@ public:
 
 class AppListEntryImpl final : public IAppListEntry_pm_ {
     LONG refs_ = 1;
-    std::u16string exe_path_;
     ~AppListEntryImpl() = default;
 public:
-    explicit AppListEntryImpl(std::u16string exe) : exe_path_(std::move(exe)) {}
+    AppListEntryImpl() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -9299,7 +9314,7 @@ class PackageObjImpl final : public IPackage_pm_ {
         HRESULT WINAPI GetAppListEntriesAsync(IAsyncOperation_<tt::IInspectable *> **op) override
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            auto *entry = new (std::nothrow) AppListEntryImpl(outer->info_.exe_path);
+            auto *entry = new (std::nothrow) AppListEntryImpl();
             if (!entry) return E_OUTOFMEMORY;
             auto *view = new (std::nothrow) SingleAppListEntryView(entry);
             entry->Release();
@@ -9538,7 +9553,7 @@ public:
             tt::ScopedLock l(g_reg_pkgs_mu);
             auto &v = reg_pkgs();
             for (auto it = v.begin(); it != v.end(); ++it) {
-                if (u16_ieq_ascii(it->full_name, fn)) { v.erase(it); break; }
+                if (tt_u16_ieq(it->full_name, fn)) { v.erase(it); break; }
             }
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(S_OK);
@@ -9550,35 +9565,40 @@ public:
     HRESULT WINAPI RegisterPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t, tt::IInspectable **op) override
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-        if (!uri || !tt_probe_com_iface(uri, 1)) return E_INVALIDARG;
-        IUriRuntimeClass_pm_ *u = nullptr;
-        HRESULT qhr = uri->QueryInterface(IID_IUriRuntimeClass_pm_, (void **)&u);
+        if (!uri || !tt_probe_com_iface(uri, 1, true)) return E_INVALIDARG;
+        IUriRuntimeClass_ *u = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriRuntimeClass_, (void **)&u); }
         HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
-        if (qhr >= 0 && u && tt_probe_com_iface(u, 17)) {
-            HSTRING raw = nullptr;
-            if (u->get_RawUri(&raw) >= 0 && raw) {
-                std::u16string rs;
-                bool ok = read_hstring_u16(raw, rs);
-                tt_hstring_delete(raw);
-                RegisteredPkgInfo info;
-                if (ok && parse_dev_manifest(rs, &info)) {
-                    {
-                        tt::ScopedLock l(g_reg_pkgs_mu);
-                        auto &v = reg_pkgs();
-                        bool replaced = false;
-                        for (auto &e : v) {
-                            if (u16_ieq_ascii(e.name, info.name) && u16_ieq_ascii(e.publisher, info.publisher)) {
-                                e = info;
-                                replaced = true;
-                                break;
+        if (qhr >= 0 && u) {
+            if (tt_probe_com_iface(u, 17, true)) {
+                HSTRING raw = nullptr;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = u->get_RawUri(&raw); }
+                if (rhr >= 0 && raw) {
+                    std::u16string rs;
+                    bool ok = read_hstring_u16(raw, rs);
+                    tt_hstring_delete(raw);
+                    RegisteredPkgInfo info;
+                    if (ok && parse_dev_manifest(rs, &info)) {
+                        {
+                            tt::ScopedLock l(g_reg_pkgs_mu);
+                            auto &v = reg_pkgs();
+                            bool replaced = false;
+                            for (auto &e : v) {
+                                if (tt_u16_ieq(e.name, info.name) && tt_u16_ieq(e.publisher, info.publisher)) {
+                                    e = info;
+                                    replaced = true;
+                                    break;
+                                }
                             }
+                            if (!replaced) v.push_back(std::move(info));
                         }
-                        if (!replaced) v.push_back(std::move(info));
+                        ext_hr = S_OK;
                     }
-                    ext_hr = S_OK;
                 }
             }
-            u->Release();
+            if (tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
@@ -9597,7 +9617,7 @@ public:
         {
             tt::ScopedLock l(g_reg_pkgs_mu);
             for (const auto &e : reg_pkgs()) {
-                if (u16_ieq_ascii(e.name, n) && u16_ieq_ascii(e.publisher, p)) {
+                if (tt_u16_ieq(e.name, n) && tt_u16_ieq(e.publisher, p)) {
                     found = e;
                     has_found = true;
                     break;
@@ -12575,30 +12595,9 @@ public:
  * 20b. Windows.Foundation.Uri
  * ============================================================================ */
 
-TT_GUID(IID_IUriRuntimeClass_,                       0x9e365e57, 0x48b2, 0x4160, 0x95,0x6f, 0xc7,0x38,0x51,0x20,0xbb,0xfc);
 TT_GUID(IID_IUriRuntimeClassFactory_,                0x44a9796f, 0x723e, 0x4fdf, 0xa2,0x18, 0x03,0x3e,0x75,0xb0,0xc0,0x84);
 TT_GUID(IID_IUriRuntimeClassWithAbsoluteCanonical_,  0x758d9661, 0x221c, 0x480f, 0xa3,0x39, 0x50,0x65,0x66,0x73,0xf4,0x6f);
 TT_GUID(IID_IStringable_uri_,                        0x96369f54, 0x8eb6, 0x48f0, 0xab,0xce, 0xc1,0xb2,0x11,0xe6,0x27,0xc3);
-
-struct IUriRuntimeClass_ : tt::IInspectable {
-    virtual HRESULT WINAPI get_AbsoluteUri(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_DisplayUri(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Domain(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Extension(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Fragment(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Host(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Password(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Path(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Query(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) = 0;
-    virtual HRESULT WINAPI get_RawUri(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_SchemeName(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_UserName(HSTRING *v) = 0;
-    virtual HRESULT WINAPI get_Port(int32_t *v) = 0;
-    virtual HRESULT WINAPI get_Suspicious(uint8_t *v) = 0;
-    virtual HRESULT WINAPI Equals(IUriRuntimeClass_ *other, uint8_t *v) = 0;
-    virtual HRESULT WINAPI CombineUri(HSTRING rel, IUriRuntimeClass_ **out) = 0;
-};
 
 struct IUriRuntimeClassFactory_ : tt::IInspectable {
     virtual HRESULT WINAPI CreateUri(HSTRING uri, IUriRuntimeClass_ **out) = 0;

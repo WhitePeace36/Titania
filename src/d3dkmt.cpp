@@ -5211,6 +5211,12 @@ struct kmt_wire_hdr {
 };
 static_assert(sizeof(kmt_wire_hdr) == 80);
 
+bool tt_kmt_nt_bundle_is_resource(const tt_object *o)
+{
+    return o && o->type == TT_OBJ_CUSTOM && o->u.custom.kind == KMT_NT_KIND &&
+           o->u.custom.data && static_cast<const kmt_nt_bundle *>(o->u.custom.data)->resource != nullptr;
+}
+
 bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
 {
     if (!fd_out || !flags_out) return false;

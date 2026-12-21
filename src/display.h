@@ -81,6 +81,7 @@ void tt_pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dnam
 
 /* d3dkmt.cpp <-> spawn.cpp: cross-process NT handle bundle export/import for TT_OBJ_CUSTOM (TT_KMT_NT_KIND). */
 inline constexpr int TT_KMT_NT_KIND = 0x4B4D5453; /* "KMTS" */
+bool tt_kmt_nt_bundle_is_resource(const tt_object *o);
 bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out);
 tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
 

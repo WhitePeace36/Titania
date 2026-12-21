@@ -20,6 +20,7 @@
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "nt_internal.h"
+#include "display.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "proclist.h"
@@ -787,7 +788,7 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == 'R') return u"TmRm";
         if (custom_kind == 'E') return u"TmEn";
         if (custom_kind == 0x52545831) return u"RegistryTransaction";
-        if (custom_kind == 0x4B4D5453 /* TT_KMT_NT_KIND */) return u"DxgkSharedResource";
+        if (custom_kind == TT_KMT_NT_KIND) return u"DxgkSharedResource";
         return u"Object";
     default: return u"Object";
     }
@@ -1055,11 +1056,10 @@ static std::vector<ns_entry> dir_entries(int dir)
             std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
             if (!nm.empty() && nm.find(DIR_SEP) == nm.npos) {
                 const char16_t *tname = obj_type_u16(std::get<1>(ent), std::get<2>(ent));
-                if (std::get<1>(ent) == TT_OBJ_CUSTOM && std::get<2>(ent) == 0x4B4D5453) {
+                if (std::get<1>(ent) == TT_OBJ_CUSTOM && std::get<2>(ent) == TT_KMT_NT_KIND) {
                     if (tt_object *ko = tt_named_lookup(name.c_str())) {
-                        void *res = nullptr;
-                        if (ko->u.custom.data) memcpy(&res, ko->u.custom.data, sizeof res);
-                        tname = res ? u"DxgkSharedResource" : u"DxgkSharedSyncObject";
+                        if (ko->type == TT_OBJ_CUSTOM && ko->u.custom.kind == TT_KMT_NT_KIND)
+                            tname = tt_kmt_nt_bundle_is_resource(ko) ? u"DxgkSharedResource" : u"DxgkSharedSyncObject";
                         tt_object_release(ko);
                     }
                 }
@@ -1080,11 +1080,10 @@ static std::vector<ns_entry> dir_entries(int dir)
             std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
             if (nm.size() > path.size() && !nm.compare(0, path.size(), path) && nm.find(DIR_SEP, path.size()) == nm.npos) {
                 const char16_t *tname = obj_type_u16(std::get<1>(ent), std::get<2>(ent));
-                if (std::get<1>(ent) == TT_OBJ_CUSTOM && std::get<2>(ent) == 0x4B4D5453) {
+                if (std::get<1>(ent) == TT_OBJ_CUSTOM && std::get<2>(ent) == TT_KMT_NT_KIND) {
                     if (tt_object *ko = tt_named_lookup(name.c_str())) {
-                        void *res = nullptr;
-                        if (ko->u.custom.data) memcpy(&res, ko->u.custom.data, sizeof res);
-                        tname = res ? u"DxgkSharedResource" : u"DxgkSharedSyncObject";
+                        if (ko->type == TT_OBJ_CUSTOM && ko->u.custom.kind == TT_KMT_NT_KIND)
+                            tname = tt_kmt_nt_bundle_is_resource(ko) ? u"DxgkSharedResource" : u"DxgkSharedSyncObject";
                         tt_object_release(ko);
                     }
                 }
