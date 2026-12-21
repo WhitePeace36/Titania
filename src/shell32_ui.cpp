@@ -3767,6 +3767,455 @@ static WINAPI int tt_SHELL32_GetDPIAdjustedLogicalSize(HWND hwnd, int logical, i
     return (int)(num >= 0 ? (num + 48) / 96 : (num - 48) / 96);
 }
 
+/* ------------------------------------------------------------------ PROGMAN DDE Server */
+
+namespace {
+
+struct ProgmanFindDataA {
+    DWORD dwFileAttributes;
+    DWORD ftCreateLo, ftCreateHi;
+    DWORD ftAccessLo, ftAccessHi;
+    DWORD ftWriteLo, ftWriteHi;
+    DWORD nFileSizeHigh, nFileSizeLow;
+    DWORD dwReserved0, dwReserved1;
+    char cFileName[260];
+    char cAlternateFileName[14];
+};
+static_assert(sizeof(ProgmanFindDataA) == 320, "WIN32_FIND_DATAA layout");
+
+static pthread_mutex_t g_progman_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_progman_dde_init = 0;
+static DWORD g_progman_dde_inst = 0;
+static std::string g_progman_cur_group;
+
+static std::string progman_programs_dir()
+{
+    typedef BOOL (WINAPI *sfp_t)(HWND, char *, int, BOOL);
+    auto sfp = (sfp_t)tt_builtin_lookup("shell32", "SHGetSpecialFolderPathA");
+    char buf[MAX_PATH] = {};
+    if (sfp && sfp(nullptr, buf, 2 /* CSIDL_PROGRAMS */, TRUE) && buf[0])
+        return std::string(buf);
+    return {};
+}
+
+static std::string progman_sanitize(const std::string &in)
+{
+    std::string out = in;
+    for (char &ch : out) {
+        unsigned char c = (unsigned char)ch;
+        if (c < 0x20 || ch == '*' || ch == '/' || ch == ':' || ch == '<' ||
+            ch == '>' || ch == '?' || ch == '\\' || ch == '|' || ch == '"')
+            ch = '_';
+    }
+    return out;
+}
+
+static bool progman_is_dir(const std::string &path)
+{
+    typedef DWORD (WINAPI *gfa_t)(const char *);
+    auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
+    if (!gfa || path.empty()) return false;
+    DWORD a = gfa(path.c_str());
+    return a != 0xFFFFFFFFu && (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
+}
+
+static bool progman_is_file(const std::string &path)
+{
+    typedef DWORD (WINAPI *gfa_t)(const char *);
+    auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
+    if (!gfa || path.empty()) return false;
+    DWORD a = gfa(path.c_str());
+    return a != 0xFFFFFFFFu && !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
+}
+
+static bool progman_delete_tree(const std::string &dir)
+{
+    typedef HANDLE (WINAPI *fff_t)(const char *, ProgmanFindDataA *);
+    typedef BOOL (WINAPI *fnf_t)(HANDLE, ProgmanFindDataA *);
+    typedef BOOL (WINAPI *fc_t)(HANDLE);
+    typedef BOOL (WINAPI *df_t)(const char *);
+    typedef BOOL (WINAPI *rd_t)(const char *);
+    auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileA");
+    auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileA");
+    auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
+    auto df = (df_t)tt_builtin_lookup("kernel32", "DeleteFileA");
+    auto rd = (rd_t)tt_builtin_lookup("kernel32", "RemoveDirectoryA");
+    if (!fff || !fnf || !fc || !df || !rd) return false;
+    if (!progman_is_dir(dir)) return false;
+
+    ProgmanFindDataA fd{};
+    std::string pat = dir + "\\*";
+    HANDLE h = fff(pat.c_str(), &fd);
+    if (h != (HANDLE)(intptr_t)-1) {
+        do {
+            fd.cFileName[259] = 0;
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            std::string child = dir + "\\" + fd.cFileName;
+            if (fd.dwFileAttributes & 0x10u) progman_delete_tree(child);
+            else df(child.c_str());
+        } while (fnf(h, &fd));
+        fc(h);
+    }
+    return rd(dir.c_str()) != FALSE;
+}
+
+static bool progman_resolve_exe(const std::string &cand, std::string &resolved)
+{
+    if (cand.empty()) return false;
+    if (progman_is_file(cand)) { resolved = cand; return true; }
+    typedef DWORD (WINAPI *sp_t)(const char *, const char *, const char *, DWORD, char *, char **);
+    auto sp = (sp_t)tt_builtin_lookup("kernel32", "SearchPathA");
+    if (!sp) return false;
+    char out[MAX_PATH] = {};
+    if (sp(nullptr, cand.c_str(), ".exe", MAX_PATH, out, nullptr) > 0 && progman_is_file(out)) {
+        resolved = out;
+        return true;
+    }
+    return false;
+}
+
+static bool progman_has_exe_ext(const std::string &s)
+{
+    if (s.size() < 4) return false;
+    const char *e = s.c_str() + s.size() - 4;
+    return !strcasecmp(e, ".exe") || !strcasecmp(e, ".com") || !strcasecmp(e, ".bat") || !strcasecmp(e, ".cmd");
+}
+
+static bool progman_write_lnk(const std::string &lnk_path, const std::string &target, const std::string &args)
+{
+    typedef HANDLE (WINAPI *cf_t)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileA");
+    auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
+    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!cf || !wf || !ch) return false;
+
+    std::vector<uint8_t> buf(76, 0);
+    uint32_t hdr_sz = 0x4Cu;
+    memcpy(buf.data(), &hdr_sz, 4);
+    static const uint8_t clsid[16] = {
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+    };
+    memcpy(buf.data() + 4, clsid, 16);
+    uint32_t flags = 0x08u /* HasRelativePath */ | (!args.empty() ? 0x20u /* HasArguments */ : 0u);
+    memcpy(buf.data() + 20, &flags, 4);
+    uint32_t show_cmd = 1u /* SW_SHOWNORMAL */;
+    memcpy(buf.data() + 60, &show_cmd, 4);
+    auto append_str = [&](const std::string &s) {
+        uint16_t n = (uint16_t)std::min<size_t>(s.size(), 4096);
+        buf.push_back((uint8_t)(n & 0xFF));
+        buf.push_back((uint8_t)((n >> 8) & 0xFF));
+        buf.insert(buf.end(), s.begin(), s.begin() + n);
+    };
+    append_str(target);
+    if (!args.empty()) append_str(args);
+
+    HANDLE hf = cf(lnk_path.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
+                   2 /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (hf == (HANDLE)(intptr_t)-1) return false;
+    DWORD written = 0;
+    BOOL ok = wf(hf, buf.data(), (DWORD)buf.size(), &written, nullptr);
+    ch(hf);
+    return ok && written == buf.size();
+}
+
+static bool progman_exec_one(const std::string &name, bool has_parens, const std::vector<std::string> &args)
+{
+    if (!strcasecmp(name.c_str(), "ExitProgman")) {
+        return args.size() <= 1;
+    }
+    if (!has_parens) return false;
+
+    if (!strcasecmp(name.c_str(), "CreateGroup")) {
+        if (args.empty() || args[0].empty()) return false;
+        std::string base = progman_programs_dir();
+        if (base.empty()) return false;
+        std::string gdir = base + "\\" + progman_sanitize(args[0]);
+        typedef BOOL (WINAPI *cd_t)(const char *, void *);
+        auto cd = (cd_t)tt_builtin_lookup("kernel32", "CreateDirectoryA");
+        if (!cd) return false;
+        if (!progman_is_dir(gdir) && !cd(gdir.c_str(), nullptr)) return false;
+        pthread_mutex_lock(&g_progman_lock);
+        g_progman_cur_group = gdir;
+        pthread_mutex_unlock(&g_progman_lock);
+        return true;
+    }
+    if (!strcasecmp(name.c_str(), "ShowGroup")) {
+        if (args.size() < 2 || args[0].empty()) return false;
+        std::string base = progman_programs_dir();
+        if (base.empty()) return false;
+        std::string gdir = base + "\\" + progman_sanitize(args[0]);
+        if (!progman_is_dir(gdir)) return false;
+        pthread_mutex_lock(&g_progman_lock);
+        g_progman_cur_group = gdir;
+        pthread_mutex_unlock(&g_progman_lock);
+        return true;
+    }
+    if (!strcasecmp(name.c_str(), "DeleteGroup")) {
+        if (args.empty() || args[0].empty()) return false;
+        std::string base = progman_programs_dir();
+        if (base.empty()) return false;
+        std::string gdir = base + "\\" + progman_sanitize(args[0]);
+        if (!progman_delete_tree(gdir)) return false;
+        pthread_mutex_lock(&g_progman_lock);
+        if (!strcasecmp(g_progman_cur_group.c_str(), gdir.c_str())) g_progman_cur_group.clear();
+        pthread_mutex_unlock(&g_progman_lock);
+        return true;
+    }
+    if (!strcasecmp(name.c_str(), "AddItem")) {
+        if (args.empty() || args[0].empty()) return false;
+        std::string gdir;
+        pthread_mutex_lock(&g_progman_lock);
+        gdir = g_progman_cur_group;
+        pthread_mutex_unlock(&g_progman_lock);
+        if (gdir.empty() || !progman_is_dir(gdir)) return false;
+
+        std::string cmdline = args[0];
+        bool has_explicit_name = (args.size() >= 2 && !args[1].empty());
+        std::string exe, cmd_args;
+        bool resolved = false;
+        if (!cmdline.empty() && cmdline[0] == '"') {
+            size_t q = cmdline.find('"', 1);
+            if (q == std::string::npos) return false;
+            std::string cand = cmdline.substr(1, q - 1);
+            cmd_args = cmdline.substr(q + 1);
+            while (!cmd_args.empty() && cmd_args[0] == ' ') cmd_args.erase(0, 1);
+            resolved = progman_resolve_exe(cand, exe);
+            if (!resolved && has_explicit_name && progman_has_exe_ext(cand)) { exe = cand; resolved = true; }
+        } else {
+            size_t cut = cmdline.size();
+            for (;;) {
+                std::string cand = cmdline.substr(0, cut);
+                while (!cand.empty() && cand.back() == ' ') cand.pop_back();
+                if (progman_resolve_exe(cand, exe)) {
+                    cmd_args = cut < cmdline.size() ? cmdline.substr(cut + 1) : std::string();
+                    resolved = true;
+                    break;
+                }
+                size_t sp = cmdline.rfind(' ', cut == 0 ? 0 : cut - 1);
+                if (sp == std::string::npos || sp == 0) break;
+                cut = sp;
+            }
+            if (!resolved && has_explicit_name) {
+                size_t cut2 = cmdline.size();
+                for (;;) {
+                    std::string cand = cmdline.substr(0, cut2);
+                    while (!cand.empty() && cand.back() == ' ') cand.pop_back();
+                    if (progman_has_exe_ext(cand)) {
+                        exe = cand;
+                        cmd_args = cut2 < cmdline.size() ? cmdline.substr(cut2 + 1) : std::string();
+                        resolved = true;
+                        break;
+                    }
+                    size_t sp = cmdline.rfind(' ', cut2 == 0 ? 0 : cut2 - 1);
+                    if (sp == std::string::npos || sp == 0) break;
+                    cut2 = sp;
+                }
+            }
+        }
+        if (!resolved) return false;
+
+        std::string title;
+        if (has_explicit_name) {
+            title = progman_sanitize(args[1]);
+        } else {
+            size_t slash = exe.find_last_of("\\/");
+            std::string base = (slash == std::string::npos) ? exe : exe.substr(slash + 1);
+            size_t dot = base.rfind('.');
+            if (dot != std::string::npos && dot > 0) base.resize(dot);
+            title = progman_sanitize(base);
+        }
+        if (title.empty()) return false;
+        return progman_write_lnk(gdir + "\\" + title + ".lnk", exe, cmd_args);
+    }
+    if (!strcasecmp(name.c_str(), "DeleteItem") || !strcasecmp(name.c_str(), "ReplaceItem")) {
+        if (args.empty() || args[0].empty()) return false;
+        std::string gdir;
+        pthread_mutex_lock(&g_progman_lock);
+        gdir = g_progman_cur_group;
+        pthread_mutex_unlock(&g_progman_lock);
+        if (gdir.empty()) return false;
+        /* Windows does not sanitize DeleteItem/ReplaceItem names */
+        std::string lnk = gdir + "\\" + args[0] + ".lnk";
+        typedef BOOL (WINAPI *df_t)(const char *);
+        auto df = (df_t)tt_builtin_lookup("kernel32", "DeleteFileA");
+        return df && df(lnk.c_str()) != FALSE;
+    }
+    return false;
+}
+
+static bool progman_parse_and_exec(const std::string &cmd)
+{
+    size_t pos = 0, n = cmd.size();
+    auto skip_sp = [&]() { while (pos < n && cmd[pos] == ' ') pos++; };
+    auto is_ident = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    skip_sp();
+    if (pos >= n) return false;
+    bool executed_any = false;
+    while (pos < n) {
+        skip_sp();
+        if (pos >= n) break;
+        if (cmd[pos] != '[') return false;
+        pos++;
+        skip_sp();
+        size_t name_start = pos;
+        while (pos < n && is_ident(cmd[pos])) pos++;
+        if (pos == name_start) return false;
+        std::string name = cmd.substr(name_start, pos - name_start);
+        skip_sp();
+        bool has_parens = false;
+        std::vector<std::string> args;
+        if (pos < n && cmd[pos] == '(') {
+            has_parens = true;
+            pos++;
+            for (;;) {
+                skip_sp();
+                if (pos >= n) return false;
+                if (cmd[pos] == ')' && args.empty()) break;
+                std::string arg;
+                if (cmd[pos] == '"') {
+                    pos++;
+                    size_t q_start = pos;
+                    while (pos < n && cmd[pos] != '"') pos++;
+                    if (pos >= n) return false;
+                    arg = cmd.substr(q_start, pos - q_start);
+                    pos++;
+                    skip_sp();
+                } else {
+                    size_t a_start = pos;
+                    while (pos < n && cmd[pos] != ',' && cmd[pos] != ')') {
+                        unsigned char ch = (unsigned char)cmd[pos];
+                        if (ch < 0x20 || cmd[pos] == '[' || cmd[pos] == ']' || cmd[pos] == '"')
+                            return false;
+                        pos++;
+                    }
+                    arg = cmd.substr(a_start, pos - a_start);
+                    while (!arg.empty() && arg.back() == ' ') arg.pop_back();
+                }
+                args.push_back(std::move(arg));
+                if (pos < n && cmd[pos] == ',') { pos++; continue; }
+                if (pos < n && cmd[pos] == ')') break;
+                return false;
+            }
+            if (pos >= n || cmd[pos] != ')') return false;
+            pos++;
+        }
+        skip_sp();
+        if (pos >= n || cmd[pos] != ']') return false;
+        pos++;
+        if (!progman_exec_one(name, has_parens, args)) return false;
+        executed_any = true;
+    }
+    return executed_any;
+}
+
+static HANDLE WINAPI progman_dde_callback(UINT wType, UINT wFmt, HANDLE hConv, HANDLE hsz1, HANDLE hsz2,
+                                          HANDLE hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
+{
+    (void)hConv; (void)dwData1; (void)dwData2;
+    DWORD inst = __atomic_load_n(&g_progman_dde_inst, __ATOMIC_ACQUIRE);
+    typedef DWORD (WINAPI *dqs_t)(DWORD, HANDLE, char *, DWORD, int);
+    auto dqs = (dqs_t)tt_builtin_lookup("user32", "DdeQueryStringA");
+
+    switch (wType) {
+    case 0x1062 /* XTYP_CONNECT */: {
+        char topic[64] = {}, svc[64] = {};
+        if (dqs && hsz1 && hsz2) {
+            dqs(inst, hsz1, topic, sizeof(topic), 1004 /* CP_WINANSI */);
+            dqs(inst, hsz2, svc, sizeof(svc), 1004 /* CP_WINANSI */);
+        }
+        if (!strcasecmp(svc, "PROGMAN") && !strcasecmp(topic, "PROGMAN"))
+            return (HANDLE)(uintptr_t)1;
+        return nullptr;
+    }
+    case 0x4050 /* XTYP_EXECUTE */: {
+        typedef DWORD (WINAPI *dgd_t)(HANDLE, BYTE *, DWORD, DWORD);
+        auto dgd = (dgd_t)tt_builtin_lookup("user32", "DdeGetData");
+        if (!dgd || !hData) return (HANDLE)(uintptr_t)0;
+        DWORD len = dgd(hData, nullptr, 0, 0);
+        if (len == 0 || len > 65536) return (HANDLE)(uintptr_t)0;
+        std::string buf(len, '\0');
+        DWORD got = dgd(hData, (BYTE *)buf.data(), len, 0);
+        buf.resize(got);
+        while (!buf.empty() && buf.back() == '\0') buf.pop_back();
+        return (HANDLE)(uintptr_t)(progman_parse_and_exec(buf) ? 0x8000u /* DDE_FACK */ : 0u /* DDE_FNOTPROCESSED */);
+    }
+    case 0x20B0 /* XTYP_REQUEST */: {
+        if (wFmt != 1 /* CF_TEXT */ || !dqs || !hsz2) return nullptr;
+        char item[64] = {};
+        dqs(inst, hsz2, item, sizeof(item), 1004 /* CP_WINANSI */);
+        if (strcasecmp(item, "Groups") != 0) return nullptr;
+        std::string base = progman_programs_dir();
+        if (base.empty()) return nullptr;
+        typedef HANDLE (WINAPI *fff_t)(const char *, ProgmanFindDataA *);
+        typedef BOOL (WINAPI *fnf_t)(HANDLE, ProgmanFindDataA *);
+        typedef BOOL (WINAPI *fc_t)(HANDLE);
+        typedef HANDLE (WINAPI *dcdh_t)(DWORD, BYTE *, DWORD, DWORD, HANDLE, UINT, UINT);
+        auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileA");
+        auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileA");
+        auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
+        auto dcdh = (dcdh_t)tt_builtin_lookup("user32", "DdeCreateDataHandle");
+        if (!fff || !fnf || !fc || !dcdh) return nullptr;
+        std::string list;
+        ProgmanFindDataA fd{};
+        HANDLE h = fff((base + "\\*").c_str(), &fd);
+        if (h != (HANDLE)(intptr_t)-1) {
+            do {
+                fd.cFileName[259] = 0;
+                if ((fd.dwFileAttributes & 0x10u) && fd.cFileName[0] != '.') {
+                    list += fd.cFileName;
+                    list += "\r\n";
+                }
+            } while (fnf(h, &fd));
+            fc(h);
+        }
+        return dcdh(inst, (BYTE *)list.c_str(), (DWORD)list.size() + 1, 0, hsz2, 1 /* CF_TEXT */, 0);
+    }
+    default:
+        return nullptr;
+    }
+}
+
+} /* anonymous namespace */
+
+extern "C" {
+void tt_progman_dde_ensure(void)
+{
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_progman_dde_init, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    typedef UINT (WINAPI *di_t)(DWORD *, void *, DWORD, DWORD);
+    typedef HANDLE (WINAPI *dcs_t)(DWORD, const char *, int);
+    typedef BOOL (WINAPI *dfs_t)(DWORD, HANDLE);
+    typedef HANDLE (WINAPI *dns_t)(DWORD, HANDLE, HANDLE, UINT);
+    auto di = (di_t)tt_builtin_lookup("user32", "DdeInitializeA");
+    auto dcs = (dcs_t)tt_builtin_lookup("user32", "DdeCreateStringHandleA");
+    auto dfs = (dfs_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
+    auto dns = (dns_t)tt_builtin_lookup("user32", "DdeNameService");
+    if (!di || !dcs || !dfs || !dns) {
+        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    DWORD inst = 0;
+    DWORD flags = 0x00000020u /* APPCMD_FILTERINITS */ | 0x00004000u /* CBF_FAIL_ADVISES */ |
+                  0x00010000u /* CBF_FAIL_POKES */ | 0x003C0000u /* CBF_SKIP_ALLNOTIFICATIONS */;
+    if (di(&inst, (void *)progman_dde_callback, flags, 0) != 0 || !inst) {
+        __atomic_store_n(&g_progman_dde_init, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&g_progman_dde_inst, inst, __ATOMIC_RELEASE);
+    HANDLE hsz = dcs(inst, "PROGMAN", 1004 /* CP_WINANSI */);
+    if (hsz) {
+        dns(inst, hsz, nullptr, 1 /* DNS_REGISTER */);
+        dfs(inst, hsz);
+    }
+}
+}
+
 TT_EXPORTS("shell32", shell32_ui,
     TT_X(DuplicateIcon), TT_X(FreeIconList),
     TT_X(ExtractAssociatedIconA), TT_X(ExtractAssociatedIconW),

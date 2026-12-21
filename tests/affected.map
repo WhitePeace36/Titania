@@ -7391,3 +7391,9 @@ src/registry.cpp               ^conf_phase1_tail_1435\b
 src/misc.cpp                   ^conf_phase1_tail_1435\b
 src/cmd_exe.cpp                ^conf_phase1_tail_1435\b
 tests/test_conf_phase1_tail_1435.c ^conf_phase1_tail_1435\b
+src/registry.cpp               ^conf_phase1_bails_1435\b
+src/msctf.cpp                  ^conf_phase1_bails_1435\b
+src/shell32_folder.cpp         ^conf_phase1_bails_1435\b
+src/shell32_ui.cpp             ^conf_phase1_bails_1435\b
+src/misc.cpp                   ^conf_phase1_bails_1435\b
+tests/test_conf_phase1_bails_1435.c ^conf_phase1_bails_1435\b

@@ -482,7 +482,10 @@ static void step(Loc &l, const Item &it)
         return;
     case Item::File: {
         wstr d;
-        if (!l.fs_path(d)) break;
+        if (!l.fs_path(d)) {
+            if (l.kind == Ns::Virtual && l.guid == CLSID_ControlPanel_) d = csidl_path(0x25 /* CSIDL_SYSTEM */);
+            if (d.empty()) break;
+        }
         l.kind = Ns::Fs; l.path = join(d, it.name); l.dir = it.dir;
         return;
     }
@@ -752,10 +755,27 @@ static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &o
             wstr rest = drive_root(name.substr(pos)), dir;
             bool drive = l.kind == Ns::Computer;
             if (!plain_path(rest) || (drive && !is_drive(rest))) return E_INVALIDARG;
-            if (!drive && !l.fs_path(dir))
+            if (!drive && !l.fs_path(dir)) {
+                if (l.kind == Ns::Virtual && l.guid == CLSID_ControlPanel_) {
+                    wstr sys = csidl_path(0x25 /* CSIDL_SYSTEM */);
+                    wstr target = is_drive(rest) ? full_path(rest) : join(sys, rest);
+                    wstr leaf = base_name(target);
+                    if (!sys.empty() && windows_name(leaf) && leaf.size() > 4 &&
+                        !icmp(leaf.substr(leaf.size() - 4), W(u".cpl")) &&
+                        !icmp(target, join(sys, leaf))) {
+                        DWORD fa = file_attrs(target);
+                        if (fa != NO_ATTRS && !(fa & A_DIR)) {
+                            Pidl p = file_item(leaf, false, 0, 0);
+                            out = pidl_concat(out, p.data());
+                            return S_OK;
+                        }
+                    }
+                    return HR_FILE_NOT_FOUND;
+                }
                 return (l.kind == Ns::Virtual && l.guid == CLSID_Network_)
                     ? (HRESULT)0x80070043 /* HRESULT_FROM_WIN32(ERROR_BAD_NET_NAME) */
                     : HR_FILE_NOT_FOUND;
+            }
             Pidl p;
             HRESULT hr = parse_path(full_path(drive ? rest : join(dir, rest)), pbc, p);
             if (hr >= 0 && (p = below(p, dir)).size() <= 2) hr = E_INVALIDARG;
@@ -1050,7 +1070,10 @@ public:
         (void)eaten;   /* Windows leaves it alone */
         if (attrs && can_write(attrs, sizeof(*attrs)) && *attrs) {
             Loc l = child(rel.data());
-            *attrs = answer(l, *attrs) | (l.kind == Ns::Virtual ? attributes(l, 0) & SFGAO_CANLINK : 0);
+            if (loc().kind == Ns::Virtual && loc().guid == CLSID_ControlPanel_ && l.kind == Ns::Fs)
+                *attrs = SFGAO_CANLINK;
+            else
+                *attrs = answer(l, *attrs) | (l.kind == Ns::Virtual ? attributes(l, 0) & SFGAO_CANLINK : 0);
         }
         *ppidl = pidl_dup(rel);
         return *ppidl ? S_OK : E_OUTOFMEMORY;
@@ -1078,6 +1101,16 @@ public:
                 const WCHAR r[] = { (WCHAR)(u'A' + i), u':', u'\\' };
                 dirs.push_back(below(pidl_for_path(wstr(r, 3), 1), wstr()));
             }
+        }
+        if (loc().kind == Ns::Virtual && loc().guid == CLSID_ControlPanel_ && want_files) {
+            wstr sys = csidl_path(0x25 /* CSIDL_SYSTEM */);
+            if (!sys.empty())
+                each_file(sys, [&](const wstr &n, const WIN32_FIND_DATAW_s32 &fd) {
+                    if (!(fd.dwFileAttributes & A_DIR) && n.size() > 4 &&
+                        !icmp(n.substr(n.size() - 4), W(u".cpl")))
+                        files.push_back(file_item(fd));
+                    return true;
+                });
         }
         if (loc().fs_path(d) && !each_file(d, add) && loc().kind == Ns::Fs) return last_hr();
         dirs.insert(dirs.end(), files.begin(), files.end());
@@ -1175,8 +1208,8 @@ public:
             Loc l = child(pidls[i]);
             if (l.kind == Ns::Invalid || (loc().kind == Ns::Computer && pidl_size(pidls[i]) <= 2)) return E_INVALIDARG;
             if ((want & SFGAO_VALIDATE) && l.kind == Ns::Fs && file_attrs(l.path) == NO_ATTRS) return HR_FILE_NOT_FOUND;
-            if (loc().kind == Ns::Virtual && loc().guid == CLSID_ControlPanel_ && l.kind == Ns::Fs) {   /* no list of its own */
-                all &= (want & SFGAO_VALIDATE) ? SFGAO_VALIDATE : want & SFGAO_CANLINK;
+            if (loc().kind == Ns::Virtual && loc().guid == CLSID_ControlPanel_ && l.kind == Ns::Fs) {
+                all &= (!l.file && (want & SFGAO_VALIDATE)) ? SFGAO_VALIDATE : want & SFGAO_CANLINK;
                 continue;
             }
             /* Multi-level PIDL: IShellFolder::GetAttributesOf inspects the first child item on Windows */

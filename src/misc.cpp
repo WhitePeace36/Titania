@@ -325,14 +325,22 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, D
     }
     return hr;
 }
+extern "C" { void tt_progman_dde_ensure(void); }
+
 static WINAPI BOOL tt_SHGetSpecialFolderPathW(HWND h, LPWSTR p, int csidl, BOOL c)
 {
+    int base_csidl = csidl & 0xFF;
+    if (base_csidl == 2 /* CSIDL_PROGRAMS */ || base_csidl == 0x17 /* CSIDL_COMMON_PROGRAMS */)
+        tt_progman_dde_ensure();
     BOOL ok = tt_SHGetFolderPathW(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK;
     if (!ok) tt_set_last_error(0);
     return ok;
 }
 static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c)
 {
+    int base_csidl = csidl & 0xFF;
+    if (base_csidl == 2 /* CSIDL_PROGRAMS */ || base_csidl == 0x17 /* CSIDL_COMMON_PROGRAMS */)
+        tt_progman_dde_ensure();
     BOOL ok = tt_SHGetFolderPathA(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK;
     if (!ok) tt_set_last_error(0);
     return ok;

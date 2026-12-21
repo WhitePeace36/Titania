@@ -194,6 +194,7 @@ static const ITfEditSessionVtbl g_es_vtbl = {
 
 typedef struct {
     ITfDocumentMgr *dm;
+    HANDLE ready;
     volatile LONG stop;
     int enum_ok;
 } EnumStressArgs;
@@ -201,6 +202,7 @@ typedef struct {
 static DWORD WINAPI enum_stress_proc(void *arg)
 {
     EnumStressArgs *a = (EnumStressArgs *)arg;
+    if (a->ready) SetEvent(a->ready);
     while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
         IEnumTfContexts *ec = NULL;
         if (ITfDocumentMgr_EnumContexts(a->dm, &ec) == S_OK && ec) {
@@ -373,9 +375,10 @@ static void test_msctf(void)
 
     /* Concurrent Push/Pop vs EnumContexts UAF regression */
     {
-        EnumStressArgs esa = { dm, 0, 0 };
+        EnumStressArgs esa = { dm, CreateEventA(NULL, TRUE, FALSE, NULL), 0, 0 };
         HANDLE eth = CreateThread(NULL, 0, enum_stress_proc, &esa, 0, NULL);
         CHECK(eth != NULL);
+        if (esa.ready && eth) WaitForSingleObject(esa.ready, 5000);
         for (int i = 0; i < 400; i++) {
             ITfContext *sc = NULL;
             TfEditCookie sec = 0;
@@ -387,6 +390,7 @@ static void test_msctf(void)
         }
         InterlockedExchange(&esa.stop, 1);
         if (eth) { WaitForSingleObject(eth, 5000); CloseHandle(eth); }
+        if (esa.ready) CloseHandle(esa.ready);
         CHECK(esa.enum_ok > 0);
     }
 

@@ -212,7 +212,65 @@ struct IEnumTfDocumentMgrs_ : IUnknown {
     virtual HRESULT WINAPI Skip(ULONG ulCount) = 0;
 };
 
-struct ITfFunctionProvider_ : IUnknown {};
+struct ITfFunctionProvider_ : IUnknown {
+    virtual HRESULT WINAPI GetType(GUID *pguid) = 0;
+    virtual HRESULT WINAPI GetDescription(BSTR *pbstrDesc) = 0;
+    virtual HRESULT WINAPI GetFunction(const GUID &rguid, const GUID &riid, IUnknown **ppunk) = 0;
+};
+struct ITfFunction_ : IUnknown {
+    virtual HRESULT WINAPI GetDisplayName(BSTR *pbstrName) = 0;
+};
+struct ITfCandidateList_;
+struct ITfFnReconversion_ : ITfFunction_ {
+    virtual HRESULT WINAPI QueryRange(ITfRange_ *pRange, ITfRange_ **ppNewRange, BOOL *pfConvertable) = 0;
+    virtual HRESULT WINAPI GetReconversion(ITfRange_ *pRange, ITfCandidateList_ **ppCandList) = 0;
+    virtual HRESULT WINAPI Reconvert(ITfRange_ *pRange) = 0;
+};
+struct IEnumTfRanges_;
+struct ITfEditRecord_ : IUnknown {
+    virtual HRESULT WINAPI GetSelectionStatus(BOOL *pfChanged) = 0;
+    virtual HRESULT WINAPI GetTextAndPropertyUpdates(DWORD dwFlags, const GUID **prgProperties, ULONG cProperties, IEnumTfRanges_ **ppEnum) = 0;
+};
+struct ITfTextEditSink_ : IUnknown {
+    virtual HRESULT WINAPI OnEndEdit(ITfContext_ *pic, TfEditCookie ecReadOnly, ITfEditRecord_ *pEditRecord) = 0;
+};
+struct ITfThreadMgr_;
+struct ITfTextInputProcessor_ : IUnknown {
+    virtual HRESULT WINAPI Activate(ITfThreadMgr_ *ptim, TfClientId tid) = 0;
+    virtual HRESULT WINAPI Deactivate() = 0;
+};
+struct ITfInputProcessorProfileActivationSink_ : IUnknown {
+    virtual HRESULT WINAPI OnActivated(DWORD dwProfileType, LANGID langid, const GUID &clsid, const GUID &catid,
+                                       const GUID &guidProfile, HKL_ hkl, DWORD dwFlags) = 0;
+};
+struct ITfRange_ : IUnknown {
+    virtual HRESULT WINAPI GetText(TfEditCookie ec, DWORD dwFlags, WCHAR *pchText, ULONG cchMax, ULONG *pcch) = 0;
+    virtual HRESULT WINAPI SetText(TfEditCookie ec, DWORD dwFlags, const WCHAR *pchText, LONG cch) = 0;
+    virtual HRESULT WINAPI GetFormattedText(TfEditCookie ec, void **ppDataObject) = 0;
+    virtual HRESULT WINAPI GetEmbedded(TfEditCookie ec, const GUID &rguidService, const GUID &riid, IUnknown **ppunk) = 0;
+    virtual HRESULT WINAPI InsertEmbedded(TfEditCookie ec, DWORD dwFlags, void *pDataObject) = 0;
+    virtual HRESULT WINAPI ShiftStart(TfEditCookie ec, LONG cchReq, LONG *pcch, const void *pHalt) = 0;
+    virtual HRESULT WINAPI ShiftEnd(TfEditCookie ec, LONG cchReq, LONG *pcch, const void *pHalt) = 0;
+    virtual HRESULT WINAPI ShiftStartToRange(TfEditCookie ec, ITfRange_ *pRange, int aPos) = 0;
+    virtual HRESULT WINAPI ShiftEndToRange(TfEditCookie ec, ITfRange_ *pRange, int aPos) = 0;
+    virtual HRESULT WINAPI ShiftStartRegion(TfEditCookie ec, int dir, BOOL *pfNoRegion) = 0;
+    virtual HRESULT WINAPI ShiftEndRegion(TfEditCookie ec, int dir, BOOL *pfNoRegion) = 0;
+    virtual HRESULT WINAPI IsEmpty(TfEditCookie ec, BOOL *pfEmpty) = 0;
+    virtual HRESULT WINAPI Collapse(TfEditCookie ec, int aPos) = 0;
+    virtual HRESULT WINAPI IsEqualStart(TfEditCookie ec, ITfRange_ *pWith, int aPos, BOOL *pfEqual) = 0;
+    virtual HRESULT WINAPI IsEqualEnd(TfEditCookie ec, ITfRange_ *pWith, int aPos, BOOL *pfEqual) = 0;
+    virtual HRESULT WINAPI CompareStart(TfEditCookie ec, ITfRange_ *pWith, int aPos, LONG *plResult) = 0;
+    virtual HRESULT WINAPI CompareEnd(TfEditCookie ec, ITfRange_ *pWith, int aPos, LONG *plResult) = 0;
+    virtual HRESULT WINAPI AdjustForInsert(TfEditCookie ec, ULONG cchInsert, BOOL *pfInsertOk) = 0;
+    virtual HRESULT WINAPI GetGravity(int *pgStart, int *pgEnd) = 0;
+    virtual HRESULT WINAPI SetGravity(TfEditCookie ec, int gStart, int gEnd) = 0;
+    virtual HRESULT WINAPI Clone(ITfRange_ **ppClone) = 0;
+    virtual HRESULT WINAPI GetContext(ITfContext_ **ppContext) = 0;
+};
+struct ITfRangeACP_ : ITfRange_ {
+    virtual HRESULT WINAPI GetExtent(LONG *pacpAnchor, LONG *pcch) = 0;
+    virtual HRESULT WINAPI SetExtent(LONG acpAnchor, LONG cch) = 0;
+};
 struct IEnumTfFunctionProviders_ : IUnknown {
     virtual HRESULT WINAPI Clone(IEnumTfFunctionProviders_ **ret) = 0;
     virtual HRESULT WINAPI Next(ULONG count, ITfFunctionProvider_ **prov, ULONG *fetched) = 0;
@@ -484,11 +542,33 @@ struct ITfInsertAtSelection_ : IUnknown {
     virtual HRESULT WINAPI InsertEmbeddedAtSelection(TfEditCookie ec, DWORD dwFlags, void *pDataObject, ITfRange_ **ppRange) = 0;
 };
 
-struct TS_STATUS_;
-struct TS_TEXTCHANGE_;
-struct TS_SELECTION_ACP_;
+struct TS_STATUS_ {
+    DWORD dwDynamicFlags;
+    DWORD dwStaticFlags;
+};
+struct TS_TEXTCHANGE_ {
+    LONG acpStart;
+    LONG acpOldEnd;
+    LONG acpNewEnd;
+};
+struct TS_SELECTIONSTYLE_ {
+    int  ase;
+    BOOL fInterimChar;
+};
+struct TS_SELECTION_ACP_ {
+    LONG acpStart;
+    LONG acpEnd;
+    TS_SELECTIONSTYLE_ style;
+};
 struct TS_RUNINFO_;
 struct TS_ATTRVAL_;
+
+struct ITextStoreACPServices_ : IUnknown {
+    virtual HRESULT WINAPI Serialize(ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream) = 0;
+    virtual HRESULT WINAPI Unserialize(ITfProperty_ *pProp, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader) = 0;
+    virtual HRESULT WINAPI ForceLoadProperty(ITfProperty_ *pProp) = 0;
+    virtual HRESULT WINAPI CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange) = 0;
+};
 
 struct ITextStoreACPSink_ : IUnknown {
     virtual HRESULT WINAPI OnTextChange(DWORD dwFlags, const TS_TEXTCHANGE_ *pChange) = 0;
@@ -540,10 +620,14 @@ namespace {
 
 constexpr HRESULT TF_E_STACKFULL_    = (HRESULT)0x80040501UL;
 constexpr HRESULT TF_E_NOPROVIDER_   = (HRESULT)0x80040503UL;
+constexpr HRESULT TF_E_ALREADY_EXISTS_ = (HRESULT)0x80040506UL;
 constexpr HRESULT TF_E_EMPTYCONTEXT_ = (HRESULT)0x80040509UL;
+constexpr HRESULT TF_E_NOLOCK_       = (HRESULT)0x80040201UL;
 constexpr HRESULT TF_E_NOOBJECT_     = (HRESULT)0x80040202UL;
 constexpr HRESULT TF_E_NOINTERFACE_  = (HRESULT)0x80040204UL;
 constexpr HRESULT TF_E_NOLAYOUT_     = (HRESULT)0x80040206UL;
+constexpr HRESULT TS_E_READONLY_     = (HRESULT)0x80040209UL;
+constexpr HRESULT REGDB_E_IIDNOTREG_ = (HRESULT)0x80040155UL;
 constexpr HRESULT E_UNEXPECTED_      = (HRESULT)0x8000FFFFUL;
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111UL;
 constexpr HRESULT CONNECT_E_NOCONNECTION_    = (HRESULT)0x80040200UL;
@@ -556,7 +640,12 @@ constexpr DWORD TF_PROFILETYPE_INPUTPROCESSOR_ = 0x0001u;
 constexpr DWORD TF_PROFILETYPE_KEYBOARDLAYOUT_ = 0x0002u;
 constexpr DWORD TF_IPP_FLAG_ACTIVE_            = 0x0001u;
 constexpr DWORD TF_IPP_FLAG_ENABLED_           = 0x0002u;
+constexpr DWORD TF_IPSINK_FLAG_ACTIVE_         = 0x0001u;
 constexpr DWORD TS_AS_ALL_SINKS_               = 0x001Fu;
+constexpr DWORD TS_SD_READONLY_                = 0x0001u;
+constexpr DWORD TS_LF_SYNC_                    = 0x0001u;
+constexpr DWORD TS_LF_READ_                    = 0x0002u;
+constexpr DWORD TS_LF_READWRITE_               = 0x0006u;
 
 /* CLSIDs */
 TT_GUID(CLSID_TF_ThreadMgr_,               0x529a9e6b, 0x6587, 0x4f23, 0xab, 0x9e, 0x9c, 0x7d, 0x68, 0x3e, 0x3c, 0x50);
@@ -606,7 +695,19 @@ TT_GUID(IID_ITfContextOwnerCompositionServices_, 0x86462810, 0x593b, 0x4916, 0x9
 TT_GUID(IID_ITfContextOwnerServices_,          0xb23eb630, 0x3e1c, 0x11d3, 0xa7, 0x45, 0x00, 0x50, 0x04, 0x0a, 0xb4, 0x07);
 TT_GUID(IID_ITfInsertAtSelection_,             0x55ce16ba, 0x3014, 0x41c1, 0x9c, 0xeb, 0xfa, 0xde, 0x14, 0x46, 0xac, 0x6c);
 TT_GUID(IID_ITextStoreACP_,                    0x28888fe3, 0xc2a0, 0x483a, 0xa3, 0xea, 0x8c, 0xb1, 0xce, 0x51, 0xff, 0x3d);
+TT_GUID(IID_ITextStoreACP2_,                   0xf86ad89f, 0x5fe4, 0x4b8d, 0xbb, 0x9f, 0xef, 0x37, 0x97, 0xa8, 0x4f, 0x1f);
 TT_GUID(IID_ITextStoreACPSink_,                0x22d44c94, 0xa419, 0x4542, 0xa2, 0x72, 0xae, 0x26, 0x09, 0x3e, 0xce, 0xcf);
+TT_GUID(IID_ITextStoreACPServices_,            0xaa80e901, 0x2021, 0x11d2, 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
+TT_GUID(IID_ITfRange_,                         0xaa80e7ff, 0x2021, 0x11d2, 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
+TT_GUID(IID_ITfRangeACP_,                      0x057a6296, 0x029b, 0x4154, 0xb7, 0x9a, 0x0d, 0x46, 0x1d, 0x4e, 0xa9, 0x4c);
+TT_GUID(IID_ITfEditRecord_,                    0x42d4d099, 0x7c1a, 0x4a89, 0xb8, 0x36, 0x6c, 0x6f, 0x22, 0x16, 0x0d, 0xf0);
+TT_GUID(IID_ITfTextEditSink_,                  0x8127d409, 0xccd3, 0x4683, 0x96, 0x7a, 0xb4, 0x3d, 0x5b, 0x48, 0x2b, 0xf7);
+TT_GUID(IID_ITfTextInputProcessor_,            0xaa80e7f7, 0x2021, 0x11d2, 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
+TT_GUID(IID_ITfInputProcessorProfileActivationSink_, 0x71c6e74e, 0x0f28, 0x11d8, 0xa8, 0x2a, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c);
+TT_GUID(IID_ITfUIElementSink_,                 0xea1ea136, 0x19df, 0x11d7, 0xa6, 0xd2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c);
+TT_GUID(IID_ITfFunctionProvider_,              0x101d6610, 0x0990, 0x11d3, 0x8d, 0xf0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
+TT_GUID(IID_ITfFnReconversion_,                0x4cea93c0, 0x0a58, 0x11d3, 0x8d, 0xf0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
+TT_GUID(GUID_SYSTEM_FUNCTIONPROVIDER_,         0x9a698bb0, 0x0f21, 0x11d3, 0x8d, 0xf1, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
 TT_GUID(GUID_TFCAT_TIP_KEYBOARD_,              0x34745c63, 0xb2f0, 0x4784, 0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31);
 TT_GUID(GUID_NULL_,                            0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 
@@ -1157,7 +1258,10 @@ public:
         ComBox<CompartmentImpl> box;
         pthread_mutex_lock(&lock_);
         auto it = comps_.find(g);
-        if (it != comps_.end()) box = it->second;
+        if (it != comps_.end()) {
+            box = std::move(it->second);
+            comps_.erase(it);
+        }
         pthread_mutex_unlock(&lock_);
         if (!box) return S_OK;
         box->ptr->clear_value();
@@ -1217,13 +1321,233 @@ static CompartmentMgrImpl *get_global_comp_mgr(void)
 
 class ThreadMgrImpl;
 class DocumentMgrImpl;
+class ContextImpl;
 static pthread_mutex_t g_dm_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* Standalone ITextStoreACPSink (no back-ref to ContextImpl -> zero COM ref cycles). */
-class AcpSinkImpl final : public tt::Com<AcpSinkImpl, ITextStoreACPSink_> {
+/* Shared TfGuidAtom / TfClientId registry (CategoryMgr + ITfClientId + ThreadMgr::Activate). */
+static pthread_mutex_t g_cat_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::map<GUID, TfGuidAtom, GuidLess> g_guid_to_atom;
+static std::unordered_map<TfGuidAtom, GUID> g_atom_to_guid;
+static TfGuidAtom g_next_guid_atom = 1;
+
+static TfGuidAtom tf_register_guid_atom(const GUID &g)
+{
+    pthread_mutex_lock(&g_cat_lock);
+    auto it = g_guid_to_atom.find(g);
+    TfGuidAtom a;
+    if (it != g_guid_to_atom.end()) {
+        a = it->second;
+    } else {
+        a = g_next_guid_atom++;
+        g_guid_to_atom[g] = a;
+        g_atom_to_guid[a] = g;
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    return a;
+}
+
+/* Range implementing ITfRange + ITfRangeACP. */
+class RangeImpl final : public tt::Com<RangeImpl, ITfRangeACP_> {
+    ContextImpl *ctx_;
+    LONG start_;
+    LONG end_;
+    int gstart_ = 0;
+    int gend_ = 1;
 public:
-    AcpSinkImpl() { obj_inc(); }
-    ~AcpSinkImpl() { obj_dec(); }
+    RangeImpl(ContextImpl *ctx, LONG start, LONG end);
+    ~RangeImpl();
+
+    LONG acp_start() const { return start_; }
+    LONG acp_end() const { return end_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
+        if (hr < 0) return hr;
+        if (g == IID_IUnknown || g == IID_ITfRange_ || g == IID_ITfRangeACP_) {
+            AddRef();
+            *out = static_cast<ITfRangeACP_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetText(TfEditCookie, DWORD, WCHAR *pchText, ULONG cchMax, ULONG *pcch) override
+    {
+        if (pcch && tt_mem_writable(pcch, sizeof(ULONG))) *pcch = 0;
+        if (pchText && cchMax > 0 && tt_mem_writable(pchText, sizeof(WCHAR))) pchText[0] = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetText(TfEditCookie, DWORD, const WCHAR *, LONG) override { return S_OK; }
+    HRESULT WINAPI GetFormattedText(TfEditCookie, void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetEmbedded(TfEditCookie, const GUID &, const GUID &, IUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI InsertEmbedded(TfEditCookie, DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ShiftStart(TfEditCookie, LONG, LONG *pcch, const void *) override
+    {
+        if (pcch && tt_mem_writable(pcch, sizeof(LONG))) *pcch = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI ShiftEnd(TfEditCookie, LONG, LONG *pcch, const void *) override
+    {
+        if (pcch && tt_mem_writable(pcch, sizeof(LONG))) *pcch = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI ShiftStartToRange(TfEditCookie, ITfRange_ *, int) override { return S_OK; }
+    HRESULT WINAPI ShiftEndToRange(TfEditCookie, ITfRange_ *, int) override { return S_OK; }
+    HRESULT WINAPI ShiftStartRegion(TfEditCookie, int, BOOL *pf) override
+    {
+        if (pf && tt_mem_writable(pf, sizeof(BOOL))) *pf = TRUE;
+        return S_OK;
+    }
+    HRESULT WINAPI ShiftEndRegion(TfEditCookie, int, BOOL *pf) override
+    {
+        if (pf && tt_mem_writable(pf, sizeof(BOOL))) *pf = TRUE;
+        return S_OK;
+    }
+    HRESULT WINAPI IsEmpty(TfEditCookie, BOOL *pfEmpty) override
+    {
+        if (!pfEmpty || !tt_mem_writable(pfEmpty, sizeof(BOOL))) return E_INVALIDARG;
+        *pfEmpty = (start_ == end_) ? TRUE : FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI Collapse(TfEditCookie, int aPos) override
+    {
+        if (aPos == 0) end_ = start_;
+        else start_ = end_;
+        return S_OK;
+    }
+    HRESULT WINAPI IsEqualStart(TfEditCookie, ITfRange_ *, int, BOOL *pf) override
+    {
+        if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_INVALIDARG;
+        *pf = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI IsEqualEnd(TfEditCookie, ITfRange_ *, int, BOOL *pf) override
+    {
+        if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_INVALIDARG;
+        *pf = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI CompareStart(TfEditCookie, ITfRange_ *, int, LONG *pl) override
+    {
+        if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
+        *pl = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI CompareEnd(TfEditCookie, ITfRange_ *, int, LONG *pl) override
+    {
+        if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
+        *pl = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI AdjustForInsert(TfEditCookie, ULONG, BOOL *pf) override
+    {
+        if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_INVALIDARG;
+        *pf = TRUE;
+        return S_OK;
+    }
+    HRESULT WINAPI GetGravity(int *pgStart, int *pgEnd) override
+    {
+        if (pgStart && tt_mem_writable(pgStart, sizeof(int))) *pgStart = gstart_;
+        if (pgEnd && tt_mem_writable(pgEnd, sizeof(int))) *pgEnd = gend_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetGravity(TfEditCookie, int gStart, int gEnd) override
+    {
+        gstart_ = gStart;
+        gend_ = gEnd;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(ITfRange_ **ppClone) override
+    {
+        if (!ppClone || !tt_mem_writable(ppClone, sizeof(void *))) return E_INVALIDARG;
+        auto *r = new (std::nothrow) RangeImpl(ctx_, start_, end_);
+        if (!r) { *ppClone = nullptr; return E_OUTOFMEMORY; }
+        *ppClone = r;
+        return S_OK;
+    }
+    HRESULT WINAPI GetContext(ITfContext_ **ppContext) override;
+    HRESULT WINAPI GetExtent(LONG *pacpAnchor, LONG *pcch) override
+    {
+        if (!pacpAnchor || !tt_mem_writable(pacpAnchor, sizeof(LONG)) ||
+            !pcch || !tt_mem_writable(pcch, sizeof(LONG)))
+            return E_INVALIDARG;
+        *pacpAnchor = start_;
+        *pcch = end_ >= start_ ? (end_ - start_) : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetExtent(LONG acpAnchor, LONG cch) override
+    {
+        if (acpAnchor < 0 || cch < 0) return E_INVALIDARG;
+        start_ = acpAnchor;
+        end_ = acpAnchor + cch;
+        return S_OK;
+    }
+};
+
+class EditRecordImpl final : public tt::Com<EditRecordImpl, ITfEditRecord_> {
+    BOOL sel_changed_;
+public:
+    explicit EditRecordImpl(BOOL sel_changed = FALSE) : sel_changed_(sel_changed) { obj_inc(); }
+    ~EditRecordImpl() { obj_dec(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfEditRecord_ });
+    }
+    HRESULT WINAPI GetSelectionStatus(BOOL *pfChanged) override
+    {
+        if (!pfChanged || !tt_mem_writable(pfChanged, sizeof(BOOL))) return E_INVALIDARG;
+        *pfChanged = sel_changed_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTextAndPropertyUpdates(DWORD, const GUID **, ULONG, IEnumTfRanges_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
+/* Standalone ITextStoreACPSink + ITextStoreACPServices (weak back-ptr to ContextImpl -> zero COM ref cycles). */
+class AcpSinkImpl final : public tt::Com<AcpSinkImpl, ITextStoreACPSink_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    ContextImpl *ctx_; /* cleared by ContextImpl before release */
+
+    class ServicesTearOff final : public ITextStoreACPServices_ {
+        AcpSinkImpl *o_;
+    public:
+        explicit ServicesTearOff(AcpSinkImpl *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI Serialize(ITfProperty_ *, ITfRange_ *, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Unserialize(ITfProperty_ *, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *, ITfPersistentPropertyLoaderACP_ *) override { return E_NOTIMPL; }
+        HRESULT WINAPI ForceLoadProperty(ITfProperty_ *) override { return S_OK; }
+        HRESULT WINAPI CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange) override;
+    } services_tearoff_;
+
+public:
+    explicit AcpSinkImpl(ContextImpl *ctx = nullptr) : ctx_(ctx), services_tearoff_(this) { obj_inc(); }
+    ~AcpSinkImpl() { pthread_mutex_destroy(&lock_); obj_dec(); }
+
+    void detach_ctx()
+    {
+        pthread_mutex_lock(&lock_);
+        ctx_ = nullptr;
+        pthread_mutex_unlock(&lock_);
+    }
+
+    ContextImpl *lock_ctx();
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1235,26 +1559,37 @@ public:
             *out = static_cast<ITextStoreACPSink_ *>(this);
             return S_OK;
         }
+        if (g == IID_ITextStoreACPServices_) {
+            AddRef();
+            *out = static_cast<ITextStoreACPServices_ *>(&services_tearoff_);
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
 
     HRESULT WINAPI OnTextChange(DWORD, const TS_TEXTCHANGE_ *) override { return S_OK; }
     HRESULT WINAPI OnSelectionChange() override { return S_OK; }
     HRESULT WINAPI OnLayoutChange(DWORD, DWORD) override { return S_OK; }
-    HRESULT WINAPI OnStatusChange(DWORD) override { return S_OK; }
+    HRESULT WINAPI OnStatusChange(DWORD dwFlags) override;
     HRESULT WINAPI OnAttrsChange(LONG, LONG, ULONG, const GUID *) override { return S_OK; }
-    HRESULT WINAPI OnLockGranted(DWORD) override { return S_OK; }
+    HRESULT WINAPI OnLockGranted(DWORD dwLockFlags) override;
     HRESULT WINAPI OnStartEditTransaction() override { return S_OK; }
     HRESULT WINAPI OnEndEditTransaction() override { return S_OK; }
 };
 
-class ContextImpl final : public tt::Com<ContextImpl, ITfContext_> {
+class ContextImpl final : public ITfContext_ {
+    LONG refs_ = 1;
     TfClientId owner_tid_;
     DocumentMgrImpl *dm_ = nullptr; /* guarded by g_dm_ctx_lock */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool in_write_session_ = false;
     TfClientId write_tid_ = 0;
+    TfEditCookie active_cookie_ = 0;
+    TfEditCookie next_cookie_ = 1;
+    ITfEditSession_ *pending_session_ = nullptr; /* guarded by lock_; AddRef'd */
+    TfClientId pending_tid_ = 0;
     ITextStoreACP_ *text_store_ = nullptr; /* guarded by lock_; detached before guest calls */
+    bool store_advised_ = false;           /* guarded by lock_ */
     AcpSinkImpl *acp_sink_ = nullptr;      /* guarded by lock_; detached before release */
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
@@ -1336,13 +1671,34 @@ class ContextImpl final : public tt::Com<ContextImpl, ITfContext_> {
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
 
-        HRESULT WINAPI InsertTextAtSelection(TfEditCookie, DWORD, const WCHAR *, LONG, ITfRange_ **ppRange) override
+        HRESULT WINAPI InsertTextAtSelection(TfEditCookie ec, DWORD dwFlags, const WCHAR *pchText, LONG cch, ITfRange_ **ppRange) override
         {
             if (ppRange) {
                 if (!tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
                 *ppRange = nullptr;
             }
-            return E_NOTIMPL;
+            if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+            ITextStoreACP_ *acp = o_->retain_text_store();
+            LONG acp_start = 0, acp_end = 0;
+            TS_TEXTCHANGE_ tc{};
+            HRESULT hr = S_OK;
+            if (acp) {
+                if (com_vtable_readable(acp, 17)) {
+                    tt::AppCall app;
+                    hr = acp->InsertTextAtSelection(dwFlags, pchText, cch >= 0 ? (ULONG)cch : 0u, &acp_start, &acp_end, &tc);
+                }
+                if (com_vtable_readable(acp, 3)) {
+                    tt::AppCall app;
+                    acp->Release();
+                }
+            }
+            if (hr < 0) return hr;
+            if (ppRange) {
+                auto *r = new (std::nothrow) RangeImpl(o_, acp_start, acp_end);
+                if (!r) return E_OUTOFMEMORY;
+                *ppRange = r;
+            }
+            return S_OK;
         }
         HRESULT WINAPI InsertEmbeddedAtSelection(TfEditCookie, DWORD, void *, ITfRange_ **ppRange) override
         {
@@ -1359,21 +1715,125 @@ public:
                 ITextStoreACP_ *text_store = nullptr, AcpSinkImpl *acp_sink = nullptr);
     ~ContextImpl();
 
-    void clear_dm_locked() { dm_ = nullptr; }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
 
-    void unadvise_text_store()
+    void clear_dm_locked() { dm_ = nullptr; }
+    void clear_dm();
+
+    bool is_valid_cookie(TfEditCookie ec)
+    {
+        if (!ec) return false;
+        pthread_mutex_lock(&lock_);
+        bool ok = (active_cookie_ != 0 && ec == active_cookie_);
+        pthread_mutex_unlock(&lock_);
+        return ok;
+    }
+
+    ITextStoreACP_ *retain_text_store()
+    {
+        pthread_mutex_lock(&lock_);
+        ITextStoreACP_ *acp = text_store_;
+        pthread_mutex_unlock(&lock_);
+        if (acp && com_vtable_readable(acp, 3)) {
+            tt::AppCall app;
+            acp->AddRef();
+            return acp;
+        }
+        return nullptr;
+    }
+
+    HRESULT advise_text_store()
+    {
+        pthread_mutex_lock(&lock_);
+        bool need = (text_store_ != nullptr && !store_advised_);
+        pthread_mutex_unlock(&lock_);
+        if (!need) return S_OK;
+
+        AcpSinkImpl *cand = new (std::nothrow) AcpSinkImpl(this);
+        if (!cand) return E_OUTOFMEMORY;
+        cand->AddRef(); /* extra ref for local use during AdviseSink outside lock */
+
+        ITextStoreACP_ *acp = nullptr;
+        bool installed = false;
+        pthread_mutex_lock(&lock_);
+        if (text_store_ && !store_advised_) {
+            acp = text_store_;
+            acp_sink_ = cand;
+            store_advised_ = true;
+            installed = true;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (!installed) {
+            cand->detach_ctx();
+            cand->Release();
+            cand->Release();
+            return S_OK;
+        }
+        AcpSinkImpl *sink = cand;
+
+        if (com_vtable_readable(acp, 3)) {
+            tt::AppCall app;
+            acp->AddRef();
+        }
+        HRESULT ahr = E_FAIL;
+        if (com_vtable_readable(acp, 5)) {
+            tt::AppCall app;
+            ahr = acp->AdviseSink(IID_ITextStoreACPSink_, sink, TS_AS_ALL_SINKS_);
+        }
+        if (com_vtable_readable(acp, 3)) {
+            tt::AppCall app;
+            acp->Release();
+        }
+        sink->Release();
+        if (ahr < 0) {
+            AcpSinkImpl *drop = nullptr;
+            pthread_mutex_lock(&lock_);
+            if (acp_sink_ == sink) {
+                drop = acp_sink_;
+                acp_sink_ = nullptr;
+                store_advised_ = false;
+            }
+            pthread_mutex_unlock(&lock_);
+            if (drop) {
+                drop->detach_ctx();
+                drop->Release();
+            }
+        }
+        return ahr;
+    }
+
+    void unadvise_text_store(bool call_unadvise = true)
     {
         ITextStoreACP_ *acp = nullptr;
         AcpSinkImpl *sink = nullptr;
+        bool was_advised = false;
         pthread_mutex_lock(&lock_);
         acp = text_store_;
         sink = acp_sink_;
+        was_advised = store_advised_;
         text_store_ = nullptr;
         acp_sink_ = nullptr;
+        store_advised_ = false;
         pthread_mutex_unlock(&lock_);
 
+        if (sink) sink->detach_ctx();
         if (acp) {
-            if (sink && com_vtable_readable(acp, 5)) {
+            if (call_unadvise && was_advised && sink && com_vtable_readable(acp, 5)) {
                 tt::AppCall app;
                 acp->UnadviseSink(sink);
                 acp->Release();
@@ -1383,6 +1843,83 @@ public:
             }
         }
         if (sink) sink->Release();
+    }
+
+    void notify_end_edit(TfEditCookie cookie)
+    {
+        auto list = sinks_.snapshot(IID_ITfTextEditSink_);
+        if (list.empty()) return;
+        EditRecordImpl *rec = new (std::nothrow) EditRecordImpl(FALSE);
+        for (IUnknown *u : list) {
+            if (com_vtable_readable(u, 4)) {
+                tt::AppCall app;
+                ((ITfTextEditSink_ *)u)->OnEndEdit(this, cookie, rec);
+            }
+            if (com_vtable_readable(u, 3)) {
+                tt::AppCall app;
+                u->Release();
+            }
+        }
+        if (rec) rec->Release();
+    }
+
+    HRESULT on_lock_granted(DWORD dwLockFlags)
+    {
+        ITfEditSession_ *pes = nullptr;
+        TfClientId tid = 0;
+        TfEditCookie cookie = 0;
+        bool write = (dwLockFlags & TS_LF_READWRITE_) == TS_LF_READWRITE_;
+        pthread_mutex_lock(&lock_);
+        pes = pending_session_;
+        pending_session_ = nullptr;
+        tid = pending_tid_;
+        pending_tid_ = 0;
+        cookie = next_cookie_++;
+        if (cookie == 0) cookie = next_cookie_++;
+        active_cookie_ = cookie;
+        if (write) {
+            in_write_session_ = true;
+            write_tid_ = tid;
+        }
+        pthread_mutex_unlock(&lock_);
+
+        HRESULT hr = S_OK;
+        if (pes) {
+            if (com_vtable_readable(pes, 4)) {
+                tt::AppCall app;
+                hr = pes->DoEditSession(cookie);
+            }
+            if (write) notify_end_edit(cookie);
+            if (com_vtable_readable(pes, 3)) {
+                tt::AppCall app;
+                pes->Release();
+            }
+        }
+
+        pthread_mutex_lock(&lock_);
+        active_cookie_ = 0;
+        if (write) {
+            in_write_session_ = false;
+            write_tid_ = 0;
+        }
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+
+    HRESULT on_status_change(DWORD)
+    {
+        ITextStoreACP_ *acp = retain_text_store();
+        if (!acp) return S_OK;
+        HRESULT lock_hr = S_OK;
+        if (com_vtable_readable(acp, 6)) {
+            tt::AppCall app;
+            acp->RequestLock(TS_LF_READ_, &lock_hr);
+        }
+        if (com_vtable_readable(acp, 3)) {
+            tt::AppCall app;
+            acp->Release();
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1425,9 +1962,76 @@ public:
 
     HRESULT WINAPI RequestEditSession(TfClientId tid, ITfEditSession_ *pes, DWORD dwFlags, HRESULT *phrSession) override
     {
-        if (!pes || !phrSession || !tt_mem_writable(phrSession, sizeof(HRESULT))) return E_INVALIDARG;
+        if (!phrSession || !tt_mem_writable(phrSession, sizeof(HRESULT))) return E_INVALIDARG;
+        if (!pes || !com_vtable_readable(pes, 4) || (dwFlags & 0x6u) == 0) {
+            *phrSession = E_FAIL;
+            return E_INVALIDARG;
+        }
         bool write = (dwFlags & 0x6u) == 0x6u;
+        ITextStoreACP_ *acp = retain_text_store();
+        if (acp) {
+            if (write && com_vtable_readable(acp, 7)) {
+                TS_STATUS_ st{};
+                HRESULT shr = S_OK;
+                {
+                    tt::AppCall app;
+                    shr = acp->GetStatus(&st);
+                }
+                if (shr == S_OK && (st.dwDynamicFlags & TS_SD_READONLY_)) {
+                    if (com_vtable_readable(acp, 3)) {
+                        tt::AppCall app;
+                        acp->Release();
+                    }
+                    *phrSession = TS_E_READONLY_;
+                    return S_OK;
+                }
+            }
+            {
+                tt::AppCall app;
+                pes->AddRef();
+            }
+            ITfEditSession_ *old_pending = nullptr;
+            pthread_mutex_lock(&lock_);
+            old_pending = pending_session_;
+            pending_session_ = pes;
+            pending_tid_ = tid;
+            pthread_mutex_unlock(&lock_);
+            if (old_pending && com_vtable_readable(old_pending, 3)) {
+                tt::AppCall app;
+                old_pending->Release();
+            }
+
+            DWORD lock_flags = (dwFlags & 0x6u) | ((dwFlags & 0x1u) ? TS_LF_SYNC_ : 0u);
+            HRESULT lock_hr = E_FAIL;
+            if (com_vtable_readable(acp, 6)) {
+                tt::AppCall app;
+                acp->RequestLock(lock_flags, &lock_hr);
+            }
+            ITfEditSession_ *leftover = nullptr;
+            pthread_mutex_lock(&lock_);
+            if (pending_session_ == pes) {
+                leftover = pending_session_;
+                pending_session_ = nullptr;
+                pending_tid_ = 0;
+            }
+            pthread_mutex_unlock(&lock_);
+            if (leftover && com_vtable_readable(leftover, 3)) {
+                tt::AppCall app;
+                leftover->Release();
+            }
+            if (com_vtable_readable(acp, 3)) {
+                tt::AppCall app;
+                acp->Release();
+            }
+            *phrSession = lock_hr;
+            return S_OK;
+        }
+
+        TfEditCookie cookie = 0;
         pthread_mutex_lock(&lock_);
+        cookie = next_cookie_++;
+        if (cookie == 0) cookie = next_cookie_++;
+        active_cookie_ = cookie;
         if (write) {
             in_write_session_ = true;
             write_tid_ = tid;
@@ -1435,14 +2039,20 @@ public:
         pthread_mutex_unlock(&lock_);
 
         /* Invoke guest COM callback outside lock. */
-        HRESULT sess_hr = pes->DoEditSession(1);
+        HRESULT sess_hr = S_OK;
+        {
+            tt::AppCall app;
+            sess_hr = pes->DoEditSession(cookie);
+        }
+        if (write) notify_end_edit(cookie);
 
+        pthread_mutex_lock(&lock_);
+        active_cookie_ = 0;
         if (write) {
-            pthread_mutex_lock(&lock_);
             in_write_session_ = false;
             write_tid_ = 0;
-            pthread_mutex_unlock(&lock_);
         }
+        pthread_mutex_unlock(&lock_);
         *phrSession = sess_hr;
         return S_OK;
     }
@@ -1458,28 +2068,115 @@ public:
 
     HRESULT WINAPI GetSelection(TfEditCookie ec, ULONG ulIndex, ULONG ulCount, TF_SELECTION_ *pSelection, ULONG *pcFetched) override
     {
-        (void)ec; (void)ulIndex; (void)ulCount; (void)pSelection;
-        if (pcFetched && tt_mem_writable(pcFetched, sizeof(ULONG))) *pcFetched = 0;
+        if (!pcFetched || !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
+        *pcFetched = 0;
+        if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        if (ulCount == 0) return S_OK;
+        size_t bytes = 0;
+        if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
+            !tt_mem_writable(pSelection, bytes))
+            return E_INVALIDARG;
+        ITextStoreACP_ *acp = retain_text_store();
+        if (!acp) return S_OK;
+        ULONG cap = ulCount > 64 ? 64 : ulCount;
+        std::vector<TS_SELECTION_ACP_> tmp(cap);
+        ULONG fetched = 0;
+        HRESULT hr = S_OK;
+        if (com_vtable_readable(acp, 9)) {
+            tt::AppCall app;
+            hr = acp->GetSelection(ulIndex, cap, tmp.data(), &fetched);
+        }
+        if (com_vtable_readable(acp, 3)) {
+            tt::AppCall app;
+            acp->Release();
+        }
+        if (hr < 0) return hr;
+        if (fetched > cap) fetched = cap;
+        for (ULONG i = 0; i < fetched; i++) {
+            auto *r = new (std::nothrow) RangeImpl(this, tmp[i].acpStart, tmp[i].acpEnd);
+            if (!r) {
+                for (ULONG j = 0; j < i; j++) {
+                    if (pSelection[j].range) pSelection[j].range->Release();
+                    pSelection[j].range = nullptr;
+                }
+                return E_OUTOFMEMORY;
+            }
+            pSelection[i].range = r;
+            pSelection[i].style.ase = tmp[i].style.ase;
+            pSelection[i].style.fInterimChar = tmp[i].style.fInterimChar;
+        }
+        *pcFetched = fetched;
         return S_OK;
     }
     HRESULT WINAPI SetSelection(TfEditCookie ec, ULONG ulCount, const TF_SELECTION_ *pSelection) override
     {
-        (void)ec; (void)ulCount; (void)pSelection;
-        return S_OK;
+        if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        if (ulCount == 0) return S_OK;
+        size_t bytes = 0;
+        if (!pSelection || __builtin_mul_overflow((size_t)ulCount, sizeof(TF_SELECTION_), &bytes) ||
+            !tt_mem_readable(pSelection, bytes))
+            return E_INVALIDARG;
+        ITextStoreACP_ *acp = retain_text_store();
+        if (!acp) return S_OK;
+        ULONG cap = ulCount > 64 ? 64 : ulCount;
+        std::vector<TS_SELECTION_ACP_> tmp(cap);
+        for (ULONG i = 0; i < cap; i++) {
+            LONG start = 0, len = 0;
+            if (pSelection[i].range) {
+                void *q = nullptr;
+                if (pSelection[i].range->QueryInterface(IID_ITfRangeACP_, &q) == S_OK && q) {
+                    auto *ra = (ITfRangeACP_ *)q;
+                    ra->GetExtent(&start, &len);
+                    ra->Release();
+                }
+            }
+            tmp[i].acpStart = start;
+            tmp[i].acpEnd = start + len;
+            tmp[i].style.ase = pSelection[i].style.ase;
+            tmp[i].style.fInterimChar = pSelection[i].style.fInterimChar;
+        }
+        HRESULT hr = S_OK;
+        if (com_vtable_readable(acp, 10)) {
+            tt::AppCall app;
+            hr = acp->SetSelection(cap, tmp.data());
+        }
+        if (com_vtable_readable(acp, 3)) {
+            tt::AppCall app;
+            acp->Release();
+        }
+        return hr;
     }
     HRESULT WINAPI GetStart(TfEditCookie ec, ITfRange_ **ppStart) override
     {
-        (void)ec;
         if (!ppStart || !tt_mem_writable(ppStart, sizeof(void *))) return E_INVALIDARG;
         *ppStart = nullptr;
-        return E_NOTIMPL;
+        if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        auto *r = new (std::nothrow) RangeImpl(this, 0, 0);
+        if (!r) return E_OUTOFMEMORY;
+        *ppStart = r;
+        return S_OK;
     }
     HRESULT WINAPI GetEnd(TfEditCookie ec, ITfRange_ **ppEnd) override
     {
-        (void)ec;
         if (!ppEnd || !tt_mem_writable(ppEnd, sizeof(void *))) return E_INVALIDARG;
         *ppEnd = nullptr;
-        return E_NOTIMPL;
+        if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        LONG end_pos = 0;
+        ITextStoreACP_ *acp = retain_text_store();
+        if (acp) {
+            if (com_vtable_readable(acp, 24)) {
+                tt::AppCall app;
+                acp->GetEndACP(&end_pos);
+            }
+            if (com_vtable_readable(acp, 3)) {
+                tt::AppCall app;
+                acp->Release();
+            }
+        }
+        auto *r = new (std::nothrow) RangeImpl(this, end_pos, end_pos);
+        if (!r) return E_OUTOFMEMORY;
+        *ppEnd = r;
+        return S_OK;
     }
     HRESULT WINAPI GetActiveView(ITfContextView_ **ppView) override
     {
@@ -1546,6 +2243,8 @@ class DocumentMgrImpl final : public ITfDocumentMgr_ {
     ThreadMgrImpl *tm_ = nullptr; /* weak back-pointer guarded by g_dm_ctx_lock (breaks tm <-> dm cycle) */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<ITfContext_> stack_[2]; /* [0] = top, [1] = base when 2 pushed */
+    ComBox<ITfContext_> initial_ctx_; /* default context returned by GetTop/GetBase before first Push */
+    bool initialized_ = false; /* true after first Push; Pop(TF_POPF_ALL) leaves GetTop/GetBase == NULL */
     std::vector<ContextImpl *> owned_ctxs_; /* guarded by g_dm_ctx_lock */
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
@@ -1624,7 +2323,6 @@ public:
         *pecTextStore = 0;
 
         ITextStoreACP_ *acp = nullptr;
-        AcpSinkImpl *acp_sink = nullptr;
         if (punk) {
             if (!com_vtable_readable(punk, 3)) return E_INVALIDARG;
             void *q = nullptr;
@@ -1632,6 +2330,11 @@ public:
             {
                 tt::AppCall app;
                 qhr = punk->QueryInterface(IID_ITextStoreACP_, &q);
+            }
+            if (qhr != S_OK || !q) {
+                q = nullptr;
+                tt::AppCall app;
+                qhr = punk->QueryInterface(IID_ITextStoreACP2_, &q);
             }
             if (qhr == S_OK && q) {
                 acp = (ITextStoreACP_ *)q;
@@ -1642,41 +2345,15 @@ public:
                     }
                     return E_INVALIDARG;
                 }
-                acp_sink = new (std::nothrow) AcpSinkImpl();
-                if (!acp_sink) {
-                    tt::AppCall app;
-                    acp->Release();
-                    return E_OUTOFMEMORY;
-                }
-                HRESULT ahr = E_FAIL;
-                {
-                    tt::AppCall app;
-                    ahr = acp->AdviseSink(IID_ITextStoreACPSink_, acp_sink, TS_AS_ALL_SINKS_);
-                }
-                if (ahr < 0) {
-                    acp_sink->Release();
-                    {
-                        tt::AppCall app;
-                        acp->Release();
-                    }
-                    return ahr;
-                }
             }
         }
 
-        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, acp, acp_sink);
+        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, acp, nullptr);
         if (!ctx) {
-            if (acp) {
-                if (acp_sink && com_vtable_readable(acp, 5)) {
-                    tt::AppCall app;
-                    acp->UnadviseSink(acp_sink);
-                    acp->Release();
-                } else if (com_vtable_readable(acp, 3)) {
-                    tt::AppCall app;
-                    acp->Release();
-                }
+            if (acp && com_vtable_readable(acp, 3)) {
+                tt::AppCall app;
+                acp->Release();
             }
-            if (acp_sink) acp_sink->Release();
             return E_OUTOFMEMORY;
         }
         *ppic = ctx;
@@ -1693,7 +2370,7 @@ public:
         *ppic = nullptr;
         ComBox<ITfContext_> c;
         pthread_mutex_lock(&lock_);
-        c = stack_[0];
+        c = stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{});
         pthread_mutex_unlock(&lock_);
         if (c) { c->ptr->AddRef(); *ppic = c->ptr; }
         return S_OK;
@@ -1705,7 +2382,7 @@ public:
         *ppic = nullptr;
         ComBox<ITfContext_> c;
         pthread_mutex_lock(&lock_);
-        c = stack_[1] ? stack_[1] : stack_[0];
+        c = stack_[1] ? stack_[1] : (stack_[0] ? stack_[0] : (!initialized_ ? initial_ctx_ : ComBox<ITfContext_>{}));
         pthread_mutex_unlock(&lock_);
         if (c) { c->ptr->AddRef(); *ppic = c->ptr; }
         return S_OK;
@@ -1742,6 +2419,73 @@ struct KeyEventSinkEntry {
     ComBox<ITfKeyEventSink_> sink;
 };
 
+class FnReconversionImpl final : public tt::Com<FnReconversionImpl, ITfFnReconversion_> {
+public:
+    FnReconversionImpl() { obj_inc(); }
+    ~FnReconversionImpl() { obj_dec(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfFnReconversion_ });
+    }
+    HRESULT WINAPI GetDisplayName(BSTR *pbstrName) override
+    {
+        if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_INVALIDARG;
+        *pbstrName = tt_SysAllocString((const WCHAR *)u"Reconversion");
+        return *pbstrName ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI QueryRange(ITfRange_ *, ITfRange_ **ppNewRange, BOOL *pfConvertable) override
+    {
+        if (ppNewRange && tt_mem_writable(ppNewRange, sizeof(void *))) *ppNewRange = nullptr;
+        if (pfConvertable && tt_mem_writable(pfConvertable, sizeof(BOOL))) *pfConvertable = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI GetReconversion(ITfRange_ *, ITfCandidateList_ **ppCandList) override
+    {
+        if (ppCandList && tt_mem_writable(ppCandList, sizeof(void *))) *ppCandList = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Reconvert(ITfRange_ *) override { return E_NOTIMPL; }
+};
+
+class SystemFunctionProviderImpl final : public tt::Com<SystemFunctionProviderImpl, ITfFunctionProvider_> {
+public:
+    SystemFunctionProviderImpl() { obj_inc(); }
+    ~SystemFunctionProviderImpl() { obj_dec(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfFunctionProvider_ });
+    }
+    HRESULT WINAPI GetType(GUID *pguid) override
+    {
+        if (!pguid || !tt_mem_writable(pguid, sizeof(GUID))) return E_INVALIDARG;
+        *pguid = GUID_SYSTEM_FUNCTIONPROVIDER_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDescription(BSTR *pbstrDesc) override
+    {
+        if (!pbstrDesc || !tt_mem_writable(pbstrDesc, sizeof(BSTR))) return E_INVALIDARG;
+        *pbstrDesc = tt_SysAllocString((const WCHAR *)u"System Function Provider");
+        return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetFunction(const GUID &rguid, const GUID &riid, IUnknown **ppunk) override
+    {
+        if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_INVALIDARG;
+        *ppunk = nullptr;
+        GUID g{}, iid{};
+        if (!SinkTable::read_refguid(rguid, &g) || !SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
+        if ((g == GUID_NULL_ || g == GUID_SYSTEM_FUNCTIONPROVIDER_) && iid == IID_ITfFnReconversion_) {
+            auto *fn = new (std::nothrow) FnReconversionImpl();
+            if (!fn) return E_OUTOFMEMORY;
+            *ppunk = fn;
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+};
+
+static void activate_tips_for_thread(ThreadMgrImpl *tm);
+static LRESULT WINAPI msctf_cbt_hook(int code, WPARAM wp, LPARAM lp);
+
 class ThreadMgrImpl final : public ITfThreadMgrEx_ {
     LONG refs_ = 1;
     DWORD thread_id_;
@@ -1751,7 +2495,9 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
     DWORD active_flags_ = 0;
     ComBox<ITfDocumentMgr_> focus_;
     std::vector<DocumentMgrImpl *> docs_;
-    std::unordered_map<HWND, std::pair<ITfDocumentMgr_ *, bool>> hwnd_focus_; /* guarded by g_dm_ctx_lock; second = weak owned DocumentMgrImpl */
+    std::unordered_map<HWND, std::pair<ITfDocumentMgr_ *, ComBox<ITfDocumentMgr_>>> hwnd_focus_; /* guarded by g_dm_ctx_lock; second empty = weak owned DocumentMgrImpl */
+    HANDLE cbt_hook_ = nullptr;
+    std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> active_tips_;
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
 
@@ -1764,7 +2510,30 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
     std::vector<std::pair<std::pair<TfClientId, GUID>, IUnknown *>> single_sinks_;
 
     /* Tear-offs */
-    SourceTearOff<ThreadMgrImpl> source_tearoff_;
+    class ThreadMgrSourceTearOff final : public ITfSource_ {
+        ThreadMgrImpl *owner_;
+        SinkTable *table_;
+    public:
+        ThreadMgrSourceTearOff(ThreadMgrImpl *o, SinkTable *t) : owner_(o), table_(t) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
+        {
+            GUID iid{};
+            if (SinkTable::read_refguid(riid, &iid) && iid == IID_ITfUIElementSink_) {
+                typedef HRESULT (WINAPI *cgat_t)(int *, int *);
+                auto cgat = (cgat_t)tt_builtin_lookup("ole32", "CoGetApartmentType");
+                int apt = -1, qual = 0;
+                if (cgat && cgat(&apt, &qual) == S_OK && apt == 1 /* APTTYPE_MTA */) {
+                    if (pdwCookie && tt_mem_writable(pdwCookie, sizeof(DWORD))) *pdwCookie = TF_INVALID_COOKIE_;
+                    return REGDB_E_IIDNOTREG_;
+                }
+            }
+            return table_->advise(riid, punk, pdwCookie);
+        }
+        HRESULT WINAPI UnadviseSink(DWORD dwCookie) override { return table_->unadvise(dwCookie); }
+    } source_tearoff_;
     CompartmentMgrTearOff<ThreadMgrImpl> comp_tearoff_;
 
     class SourceSingleTearOff final : public ITfSourceSingle_ {
@@ -1855,19 +2624,31 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI AdviseKeyEventSink(TfClientId tid, ITfKeyEventSink_ *pSink, BOOL fForeground) override
         {
-            if (!pSink) return E_INVALIDARG;
+            if (!pSink || tid == 0) return E_INVALIDARG;
             ComBox<ITfKeyEventSink_> box = retain_com(pSink);
             if (!box) return E_OUTOFMEMORY;
+            bool fire_fg = false;
             pthread_mutex_lock(&o_->lock_);
+            if (tid == o_->client_id_) {
+                pthread_mutex_unlock(&o_->lock_);
+                return E_INVALIDARG;
+            }
             for (auto &e : o_->key_sinks_) {
                 if (e.tid == tid) {
                     pthread_mutex_unlock(&o_->lock_);
                     return CONNECT_E_ADVISELIMIT_;
                 }
             }
-            o_->key_sinks_.push_back({ tid, std::move(box) });
-            if (fForeground || o_->fg_key_tid_ == 0) o_->fg_key_tid_ = tid;
+            o_->key_sinks_.push_back({ tid, box });
+            if (fForeground || o_->fg_key_tid_ == 0) {
+                o_->fg_key_tid_ = tid;
+                fire_fg = true;
+            }
             pthread_mutex_unlock(&o_->lock_);
+            if (fire_fg && com_vtable_readable(box->ptr, 4)) {
+                tt::AppCall app;
+                box->ptr->OnSetFocus(TRUE);
+            }
             return S_OK;
         }
         HRESULT WINAPI UnadviseKeyEventSink(TfClientId tid) override
@@ -1940,7 +2721,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         HRESULT WINAPI PreserveKey(TfClientId tid, const GUID &rguid, const TF_PRESERVEDKEY_ *prekey,
                                    const WCHAR *pchDesc, ULONG cchDesc) override
         {
-            if (!prekey || !tt_mem_readable(prekey, sizeof(TF_PRESERVEDKEY_))) return E_INVALIDARG;
+            if (tid == 0 || !prekey || !tt_mem_readable(prekey, sizeof(TF_PRESERVEDKEY_))) return E_INVALIDARG;
             GUID g;
             if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
             TF_PRESERVEDKEY_ pk = *prekey;
@@ -1950,6 +2731,12 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             std::u16string desc;
             if (pchDesc && cchDesc > 0) desc.assign((const char16_t *)pchDesc, cchDesc);
             pthread_mutex_lock(&o_->lock_);
+            for (const auto &k : o_->preserved_keys_) {
+                if (k.guid == g && k.key.uVKey == pk.uVKey && k.key.uModifiers == pk.uModifiers) {
+                    pthread_mutex_unlock(&o_->lock_);
+                    return TF_E_ALREADY_EXISTS_;
+                }
+            }
             o_->preserved_keys_.push_back({ tid, g, pk, std::move(desc) });
             pthread_mutex_unlock(&o_->lock_);
             return S_OK;
@@ -2134,26 +2921,125 @@ public:
     void detach_thread_state()
     {
         ComBox<ITfDocumentMgr_> old_focus;
-        std::vector<ITfDocumentMgr_ *> old_hwnds;
+        std::vector<ComBox<ITfDocumentMgr_>> old_hwnds;
         std::vector<KeyEventSinkEntry> old_ksinks;
         std::vector<IUnknown *> old_ssinks;
+        std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> old_tips;
+        HANDLE old_hook = nullptr;
         pthread_mutex_lock(&lock_);
         old_focus.swap(focus_);
         old_ksinks.swap(key_sinks_);
+        old_tips.swap(active_tips_);
+        old_hook = cbt_hook_;
+        cbt_hook_ = nullptr;
         fg_key_tid_ = 0;
         for (auto &e : single_sinks_) if (e.second) old_ssinks.push_back(e.second);
         single_sinks_.clear();
         pthread_mutex_unlock(&lock_);
 
         pthread_mutex_lock(&g_dm_ctx_lock);
-        for (auto &kv : hwnd_focus_) if (kv.second.first && !kv.second.second) old_hwnds.push_back(kv.second.first);
+        for (auto &kv : hwnd_focus_) if (kv.second.second) old_hwnds.push_back(std::move(kv.second.second));
         hwnd_focus_.clear();
         pthread_mutex_unlock(&g_dm_ctx_lock);
 
+        if (old_hook) {
+            typedef BOOL (WINAPI *uh_t)(HANDLE);
+            if (auto uh = (uh_t)tt_builtin_lookup("user32", "UnhookWindowsHookEx")) uh(old_hook);
+        }
+        old_tips.clear();
         old_focus.reset();
-        for (auto *dm : old_hwnds) dm->Release();
+        old_hwnds.clear();
         old_ksinks.clear();
         for (auto *ss : old_ssinks) ss->Release();
+    }
+
+    void ensure_cbt_hook()
+    {
+        pthread_mutex_lock(&lock_);
+        bool have = (cbt_hook_ != nullptr);
+        DWORD tid = thread_id_;
+        pthread_mutex_unlock(&lock_);
+        if (have) return;
+        typedef HANDLE (WINAPI *swh_t)(int, LRESULT (WINAPI *)(int, WPARAM, LPARAM), HINSTANCE, DWORD);
+        auto swh = (swh_t)tt_builtin_lookup("user32", "SetWindowsHookExW");
+        if (!swh) return;
+        HANDLE h = swh(5 /* WH_CBT */, msctf_cbt_hook, nullptr, tid);
+        if (!h) return;
+        pthread_mutex_lock(&lock_);
+        if (!cbt_hook_) { cbt_hook_ = h; h = nullptr; }
+        pthread_mutex_unlock(&lock_);
+        if (h) {
+            typedef BOOL (WINAPI *uh_t)(HANDLE);
+            if (auto uh = (uh_t)tt_builtin_lookup("user32", "UnhookWindowsHookEx")) uh(h);
+        }
+    }
+
+    bool lookup_hwnd_focus(HWND h, ITfDocumentMgr_ **out_dm)
+    {
+        *out_dm = nullptr;
+        bool found = false;
+        ITfDocumentMgr_ *owned = nullptr;
+        ComBox<ITfDocumentMgr_> ext;
+        pthread_mutex_lock(&g_dm_ctx_lock);
+        auto it = hwnd_focus_.find(h);
+        if (it != hwnd_focus_.end()) {
+            found = true;
+            if (it->second.second) {
+                ext = it->second.second;
+            } else if (it->second.first) {
+                auto *dm = static_cast<DocumentMgrImpl *>(it->second.first);
+                if (dm->try_addref()) owned = it->second.first;
+            }
+        }
+        pthread_mutex_unlock(&g_dm_ctx_lock);
+        if (ext) {
+            ext->ptr->AddRef();
+            *out_dm = ext->ptr;
+        } else {
+            *out_dm = owned;
+        }
+        return found;
+    }
+
+    ITfDocumentMgr_ *current_focus_raw()
+    {
+        pthread_mutex_lock(&lock_);
+        ITfDocumentMgr_ *p = focus_ ? focus_->ptr : nullptr;
+        pthread_mutex_unlock(&lock_);
+        return p;
+    }
+
+    bool has_active_tip(const GUID &clsid)
+    {
+        pthread_mutex_lock(&lock_);
+        bool found = false;
+        for (const auto &p : active_tips_) if (p.first == clsid) { found = true; break; }
+        pthread_mutex_unlock(&lock_);
+        return found;
+    }
+
+    void add_active_tip(const GUID &clsid, ComBox<ITfTextInputProcessor_> tip)
+    {
+        pthread_mutex_lock(&lock_);
+        active_tips_.push_back({ clsid, std::move(tip) });
+        pthread_mutex_unlock(&lock_);
+    }
+
+    void notify_profile_activated(DWORD prof_type, LANGID langid, const GUID &clsid,
+                                  const GUID &catid, const GUID &guidProfile, HKL_ hkl, DWORD flags)
+    {
+        auto list = sinks_.snapshot(IID_ITfInputProcessorProfileActivationSink_);
+        for (IUnknown *u : list) {
+            if (com_vtable_readable(u, 4)) {
+                tt::AppCall app;
+                ((ITfInputProcessorProfileActivationSink_ *)u)->OnActivated(
+                    prof_type, langid, clsid, catid, guidProfile, hkl, flags);
+            }
+            if (com_vtable_readable(u, 3)) {
+                tt::AppCall app;
+                u->Release();
+            }
+        }
     }
 
     bool try_addref()
@@ -2185,13 +3071,13 @@ public:
         }
     }
 
-    ITfDocumentMgr_ *erase_hwnd_focus(HWND h)
+    ComBox<ITfDocumentMgr_> erase_hwnd_focus(HWND h)
     {
-        ITfDocumentMgr_ *ext = nullptr;
+        ComBox<ITfDocumentMgr_> ext;
         pthread_mutex_lock(&g_dm_ctx_lock);
         auto it = hwnd_focus_.find(h);
         if (it != hwnd_focus_.end()) {
-            if (it->second.first && !it->second.second) ext = it->second.first;
+            ext = std::move(it->second.second);
             hwnd_focus_.erase(it);
         }
         pthread_mutex_unlock(&g_dm_ctx_lock);
@@ -2298,14 +3184,33 @@ public:
 
     HRESULT WINAPI Deactivate() override
     {
+        bool deactivated = false;
+        std::vector<std::pair<GUID, ComBox<ITfTextInputProcessor_>>> tips;
+        ComBox<ITfDocumentMgr_> prev_focus;
         pthread_mutex_lock(&lock_);
         if (activate_count_ <= 0) {
             pthread_mutex_unlock(&lock_);
             return E_UNEXPECTED_;
         }
         activate_count_--;
-        if (activate_count_ == 0) active_flags_ = 0;
+        if (activate_count_ == 0) {
+            active_flags_ = 0;
+            deactivated = true;
+            tips.swap(active_tips_);
+            prev_focus = std::move(focus_);
+        }
         pthread_mutex_unlock(&lock_);
+        if (deactivated) {
+            if (prev_focus) notify_set_focus(nullptr, prev_focus->ptr);
+            for (auto &p : tips) {
+                if (p.second && com_vtable_readable(p.second->ptr, 5)) {
+                    tt::AppCall app;
+                    p.second->ptr->Deactivate();
+                }
+            }
+            tips.clear();
+            prev_focus.reset();
+        }
         return S_OK;
     }
 
@@ -2344,36 +3249,48 @@ public:
     {
         if (!ppdimPrev || !tt_mem_writable(ppdimPrev, sizeof(void *))) return E_INVALIDARG;
         *ppdimPrev = nullptr;
-        if (pdimNew) pdimNew->AddRef();
+        ComBox<ITfDocumentMgr_> new_box = retain_com(pdimNew);
+        if (pdimNew && !new_box) return E_OUTOFMEMORY;
 
-        ITfDocumentMgr_ *prev = nullptr;
-        bool release_new_ref = false;
+        ITfDocumentMgr_ *prev_owned = nullptr;
+        ComBox<ITfDocumentMgr_> prev_ext;
         pthread_mutex_lock(&g_dm_ctx_lock);
         bool new_is_own = false;
         if (pdimNew) {
             for (DocumentMgrImpl *d : docs_) {
                 if (static_cast<ITfDocumentMgr_ *>(d) == pdimNew) { new_is_own = true; break; }
             }
-            release_new_ref = new_is_own;
         }
         auto it = hwnd_focus_.find(hwnd);
         if (it != hwnd_focus_.end()) {
-            if (it->second.first) {
-                if (it->second.second) {
-                    auto *dm = static_cast<DocumentMgrImpl *>(it->second.first);
-                    if (dm->try_addref()) prev = it->second.first;
-                } else {
-                    prev = it->second.first;
-                }
+            if (it->second.second) {
+                prev_ext = std::move(it->second.second);
+            } else if (it->second.first) {
+                auto *dm = static_cast<DocumentMgrImpl *>(it->second.first);
+                if (dm->try_addref()) prev_owned = it->second.first;
             }
-            if (pdimNew) it->second = { pdimNew, new_is_own };
+            if (pdimNew) it->second = { pdimNew, new_is_own ? ComBox<ITfDocumentMgr_>{} : std::move(new_box) };
             else hwnd_focus_.erase(it);
         } else if (pdimNew) {
-            hwnd_focus_[hwnd] = { pdimNew, new_is_own };
+            hwnd_focus_[hwnd] = { pdimNew, new_is_own ? ComBox<ITfDocumentMgr_>{} : std::move(new_box) };
         }
         pthread_mutex_unlock(&g_dm_ctx_lock);
-        if (release_new_ref) pdimNew->Release();
-        *ppdimPrev = prev; /* transfer ownership to caller */
+        new_box.reset(); /* drop extra ref if owned */
+        if (prev_ext) {
+            prev_ext->ptr->AddRef();
+            *ppdimPrev = prev_ext->ptr;
+            prev_ext.reset();
+        } else {
+            *ppdimPrev = prev_owned;
+        }
+        ensure_cbt_hook();
+        if (hwnd) {
+            typedef HWND (WINAPI *gf_t)(void);
+            auto gf = (gf_t)tt_builtin_lookup("user32", "GetFocus");
+            if (gf && gf() == hwnd) {
+                if (current_focus_raw() != pdimNew) SetFocus(pdimNew);
+            }
+        }
         return S_OK;
     }
 
@@ -2388,9 +3305,16 @@ public:
 
     HRESULT WINAPI GetFunctionProvider(const GUID &clsid, ITfFunctionProvider_ **ppFuncProv) override
     {
-        (void)clsid;
         if (!ppFuncProv || !tt_mem_writable(ppFuncProv, sizeof(void *))) return E_INVALIDARG;
         *ppFuncProv = nullptr;
+        GUID g{};
+        if (!SinkTable::read_refguid(clsid, &g)) return E_INVALIDARG;
+        if (g == GUID_SYSTEM_FUNCTIONPROVIDER_) {
+            auto *fp = new (std::nothrow) SystemFunctionProviderImpl();
+            if (!fp) return E_OUTOFMEMORY;
+            *ppFuncProv = fp;
+            return S_OK;
+        }
         return TF_E_NOPROVIDER_;
     }
 
@@ -2415,15 +3339,31 @@ public:
     HRESULT WINAPI ActivateEx(TfClientId *id, DWORD flags) override
     {
         if (!id || !tt_mem_writable(id, sizeof(TfClientId))) return E_INVALIDARG;
-        static DWORD g_next_client_id = 1;
+        bool first = false;
         pthread_mutex_lock(&lock_);
         if (activate_count_ == 0) {
-            if (!client_id_) client_id_ = __atomic_fetch_add(&g_next_client_id, 1, __ATOMIC_RELAXED);
+            if (!client_id_) {
+                GUID g{};
+                typedef HRESULT (WINAPI *ccg_t)(GUID *);
+                auto ccg = (ccg_t)tt_builtin_lookup("ole32", "CoCreateGuid");
+                if (!ccg || ccg(&g) != S_OK) {
+                    static uint32_t seq = 1;
+                    g.d1 = 0x54464349u;
+                    g.d2 = (WORD)thread_id_;
+                    g.d3 = (WORD)__atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+                }
+                pthread_mutex_unlock(&lock_);
+                TfClientId cid_atom = tf_register_guid_atom(g);
+                pthread_mutex_lock(&lock_);
+                if (!client_id_) client_id_ = cid_atom;
+            }
             active_flags_ = flags | TF_TMF_ACTIVATED_;
+            first = true;
         }
         activate_count_++;
         *id = client_id_;
         pthread_mutex_unlock(&lock_);
+        if (first) activate_tips_for_thread(this);
         return S_OK;
     }
 
@@ -2440,9 +3380,31 @@ static std::unordered_map<DWORD, ThreadMgrImpl *> g_thread_mgrs;
 static size_t g_thread_mgrs_count = 0;
 static pthread_once_t g_tm_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_tm_tls_key;
-static pthread_mutex_t g_client_id_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::map<GUID, TfClientId, GuidLess> g_client_ids;
-static TfClientId g_next_clsid_tid = 0x1000u;
+
+static DWORD current_tid(void);
+
+static LRESULT WINAPI msctf_cbt_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == 9 /* HCBT_SETFOCUS */) {
+        DWORD tid = current_tid();
+        ThreadMgrImpl *tm = nullptr;
+        pthread_mutex_lock(&g_tm_lock);
+        auto it = g_thread_mgrs.find(tid);
+        if (it != g_thread_mgrs.end() && it->second->try_addref()) tm = it->second;
+        pthread_mutex_unlock(&g_tm_lock);
+        if (tm) {
+            HWND h_gain = (HWND)wp;
+            ITfDocumentMgr_ *target = nullptr;
+            if (h_gain) tm->lookup_hwnd_focus(h_gain, &target);
+            if (tm->current_focus_raw() != target) tm->SetFocus(target);
+            if (target) target->Release();
+            tm->Release();
+        }
+    }
+    typedef LRESULT (WINAPI *cnh_t)(HANDLE, int, WPARAM, LPARAM);
+    auto cnh = (cnh_t)tt_builtin_lookup("user32", "CallNextHookEx");
+    return cnh ? cnh(nullptr, code, wp, lp) : 0;
+}
 
 static void tm_thread_exit_cleanup(void *arg)
 {
@@ -2473,17 +3435,7 @@ HRESULT WINAPI ThreadMgrImpl::ClientIdTearOff::GetClientId(const GUID &rclsid, T
     if (!ptid || !tt_mem_writable(ptid, sizeof(TfClientId))) return E_INVALIDARG;
     GUID g;
     if (!SinkTable::read_refguid(rclsid, &g)) return E_INVALIDARG;
-    TfClientId id;
-    pthread_mutex_lock(&g_client_id_lock);
-    auto it = g_client_ids.find(g);
-    if (it != g_client_ids.end()) {
-        id = it->second;
-    } else {
-        id = g_next_clsid_tid++;
-        g_client_ids[g] = id;
-    }
-    pthread_mutex_unlock(&g_client_id_lock);
-    *ptid = id;
+    *ptid = tf_register_guid_atom(g);
     return S_OK;
 }
 
@@ -2609,7 +3561,7 @@ ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
 
 ContextImpl::~ContextImpl()
 {
-    unadvise_text_store();
+    unadvise_text_store(false);
     pthread_mutex_lock(&g_dm_ctx_lock);
     if (dm_) {
         dm_->unregister_ctx_locked(this);
@@ -2621,7 +3573,74 @@ ContextImpl::~ContextImpl()
     obj_dec();
 }
 
-/* Deferred ContextImpl / DocumentMgrImpl methods that interact with ThreadMgrImpl */
+/* Deferred RangeImpl / AcpSinkImpl / ContextImpl / DocumentMgrImpl methods */
+RangeImpl::RangeImpl(ContextImpl *ctx, LONG start, LONG end)
+    : ctx_(ctx), start_(start), end_(end)
+{
+    obj_inc();
+    if (ctx_) ctx_->AddRef();
+}
+RangeImpl::~RangeImpl()
+{
+    if (ctx_) ctx_->Release();
+    obj_dec();
+}
+HRESULT WINAPI RangeImpl::GetContext(ITfContext_ **ppContext)
+{
+    if (!ppContext || !tt_mem_writable(ppContext, sizeof(void *))) return E_INVALIDARG;
+    *ppContext = nullptr;
+    if (!ctx_) return E_FAIL;
+    ctx_->AddRef();
+    *ppContext = ctx_;
+    return S_OK;
+}
+
+ContextImpl *AcpSinkImpl::lock_ctx()
+{
+    pthread_mutex_lock(&lock_);
+    ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
+    pthread_mutex_unlock(&lock_);
+    return c;
+}
+HRESULT WINAPI AcpSinkImpl::ServicesTearOff::CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange)
+{
+    if (!ppRange || !tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
+    *ppRange = nullptr;
+    ContextImpl *c = o_->lock_ctx();
+    if (!c) return E_FAIL;
+    auto *r = new (std::nothrow) RangeImpl(c, acpStart, acpEnd);
+    c->Release();
+    if (!r) return E_OUTOFMEMORY;
+    *ppRange = r;
+    return S_OK;
+}
+HRESULT WINAPI AcpSinkImpl::OnStatusChange(DWORD dwFlags)
+{
+    ContextImpl *c = lock_ctx();
+    if (!c) return S_OK;
+    HRESULT hr = c->on_status_change(dwFlags);
+    c->Release();
+    return hr;
+}
+HRESULT WINAPI AcpSinkImpl::OnLockGranted(DWORD dwLockFlags)
+{
+    ContextImpl *c = lock_ctx();
+    if (!c) return S_OK;
+    HRESULT hr = c->on_lock_granted(dwLockFlags);
+    c->Release();
+    return hr;
+}
+
+void ContextImpl::clear_dm()
+{
+    pthread_mutex_lock(&g_dm_ctx_lock);
+    if (dm_) {
+        dm_->unregister_ctx_locked(this);
+        dm_ = nullptr;
+    }
+    pthread_mutex_unlock(&g_dm_ctx_lock);
+}
+
 HRESULT WINAPI ContextImpl::GetDocumentMgr(ITfDocumentMgr_ **ppDm)
 {
     if (!ppDm || !tt_mem_writable(ppDm, sizeof(void *))) return E_INVALIDARG;
@@ -2630,7 +3649,7 @@ HRESULT WINAPI ContextImpl::GetDocumentMgr(ITfDocumentMgr_ **ppDm)
     if (dm_ && dm_->try_addref()) d = dm_;
     pthread_mutex_unlock(&g_dm_ctx_lock);
     *ppDm = d;
-    return S_OK;
+    return d ? S_OK : S_FALSE;
 }
 
 ULONG WINAPI DocumentMgrImpl::Release()
@@ -2664,6 +3683,8 @@ DocumentMgrImpl::DocumentMgrImpl(ThreadMgrImpl *tm)
         tm_->add_doc_locked(this);
         pthread_mutex_unlock(&g_dm_ctx_lock);
     }
+    if (ContextImpl *ic = new (std::nothrow) ContextImpl(0, this))
+        initial_ctx_ = adopt_com(static_cast<ITfContext_ *>(ic));
 }
 
 DocumentMgrImpl::~DocumentMgrImpl()
@@ -2677,6 +3698,7 @@ DocumentMgrImpl::~DocumentMgrImpl()
     }
     pthread_mutex_unlock(&g_dm_ctx_lock);
     for (int i = 0; i < 2; i++) stack_[i].reset();
+    initial_ctx_.reset();
     if (comp_mgr_) comp_mgr_->Release();
     pthread_mutex_destroy(&lock_);
     obj_dec();
@@ -2697,9 +3719,13 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
         return TF_E_STACKFULL_;
     }
     was_empty = (stack_[0] == nullptr);
+    initialized_ = true;
     stack_[1] = std::move(stack_[0]);
     stack_[0] = box; /* local `box` keeps ctx alive across post-unlock notifications */
     pthread_mutex_unlock(&lock_);
+
+    if (ContextImpl *ci = find_owned_ctx(box->ptr))
+        ci->advise_text_store();
 
     if (ThreadMgrImpl *tm = lock_tm()) {
         if (was_empty) tm->notify_init_dm(this);
@@ -2714,26 +3740,29 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
     if (dwFlags != 0 && dwFlags != TF_POPF_ALL_) return E_INVALIDARG;
 
     if (dwFlags == TF_POPF_ALL_) {
-        ComBox<ITfContext_> c0, c1;
-        pthread_mutex_lock(&lock_);
-        if (!stack_[0] && !stack_[1]) {
-            pthread_mutex_unlock(&lock_);
-            return E_FAIL;
-        }
-        c0 = std::move(stack_[0]);
-        c1 = std::move(stack_[1]);
-        pthread_mutex_unlock(&lock_);
-
+        bool had_any = false;
         ThreadMgrImpl *tm = lock_tm();
-        if (c0) {
-            if (tm) tm->notify_pop_ctx(c0->ptr);
-            if (ContextImpl *ci = find_owned_ctx(c0->ptr)) ci->unadvise_text_store();
-            c0.reset();
+        for (;;) {
+            ComBox<ITfContext_> top;
+            pthread_mutex_lock(&lock_);
+            top = stack_[0];
+            pthread_mutex_unlock(&lock_);
+            if (!top) break;
+            had_any = true;
+            if (tm) tm->notify_pop_ctx(top->ptr);
+            pthread_mutex_lock(&lock_);
+            if (stack_[0] && stack_[0]->ptr == top->ptr) {
+                stack_[0] = std::move(stack_[1]);
+            }
+            pthread_mutex_unlock(&lock_);
+            if (ContextImpl *ci = find_owned_ctx(top->ptr)) {
+                ci->clear_dm();
+                ci->unadvise_text_store();
+            }
         }
-        if (c1) {
-            if (tm) tm->notify_pop_ctx(c1->ptr);
-            if (ContextImpl *ci = find_owned_ctx(c1->ptr)) ci->unadvise_text_store();
-            c1.reset();
+        if (!had_any) {
+            if (tm) tm->Release();
+            return E_FAIL;
         }
         if (tm) {
             tm->notify_uninit_dm(this);
@@ -2742,21 +3771,33 @@ HRESULT WINAPI DocumentMgrImpl::Pop(DWORD dwFlags)
         return S_OK;
     }
 
-    ComBox<ITfContext_> popped;
+    ComBox<ITfContext_> top;
     pthread_mutex_lock(&lock_);
     if (stack_[1] == nullptr) {
         pthread_mutex_unlock(&lock_);
         return E_FAIL;
     }
-    popped = std::move(stack_[0]);
-    stack_[0] = std::move(stack_[1]);
+    top = stack_[0];
     pthread_mutex_unlock(&lock_);
 
+    /* Fire OnPopContext while context is still on top and GetDocumentMgr still returns this */
     if (ThreadMgrImpl *tm = lock_tm()) {
-        tm->notify_pop_ctx(popped->ptr);
+        tm->notify_pop_ctx(top->ptr);
         tm->Release();
     }
-    if (ContextImpl *ci = find_owned_ctx(popped->ptr)) ci->unadvise_text_store();
+
+    ComBox<ITfContext_> popped;
+    pthread_mutex_lock(&lock_);
+    if (stack_[0] && stack_[0]->ptr == top->ptr) {
+        popped = std::move(stack_[0]);
+        stack_[0] = std::move(stack_[1]);
+    }
+    pthread_mutex_unlock(&lock_);
+
+    if (ContextImpl *ci = find_owned_ctx(top->ptr)) {
+        ci->clear_dm();
+        ci->unadvise_text_store();
+    }
     return S_OK;
 }
 
@@ -2779,6 +3820,51 @@ static pthread_mutex_t g_ipp_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<GUID> g_registered_tips;
 static std::vector<StoredProfile> g_profiles;
 static LANGID g_override_lang = 0;
+
+static void activate_tips_for_thread(ThreadMgrImpl *tm)
+{
+    if (!tm) return;
+    std::vector<StoredProfile> active;
+    pthread_mutex_lock(&g_ipp_lock);
+    for (const auto &p : g_profiles) {
+        if (p.active && p.enabled) active.push_back(p);
+    }
+    pthread_mutex_unlock(&g_ipp_lock);
+    if (active.empty()) return;
+
+    typedef HRESULT (WINAPI *cci_t)(const GUID *, IUnknown *, DWORD, const GUID *, void **);
+    auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+    if (!cci) return;
+
+    for (const auto &p : active) {
+        if (tm->has_active_tip(p.clsid)) continue;
+        void *pv = nullptr;
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = cci(&p.clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_ITfTextInputProcessor_, &pv);
+        }
+        if (hr != S_OK || !pv) continue;
+        auto *tip = (ITfTextInputProcessor_ *)pv;
+        TfClientId tip_tid = tf_register_guid_atom(p.clsid);
+        HRESULT ahr = E_FAIL;
+        if (com_vtable_readable(tip, 5)) {
+            tt::AppCall app;
+            ahr = tip->Activate(tm, tip_tid);
+        }
+        if (ahr >= 0) {
+            ComBox<ITfTextInputProcessor_> box = adopt_com(tip);
+            if (box) tm->add_active_tip(p.clsid, std::move(box));
+            tm->notify_profile_activated(TF_PROFILETYPE_INPUTPROCESSOR_, p.langid, p.clsid,
+                                         p.catid, p.guidProfile, p.hkl_sub, TF_IPSINK_FLAG_ACTIVE_);
+        } else if (com_vtable_readable(tip, 3)) {
+            tt::AppCall app;
+            tip->Release();
+        }
+    }
+}
+
+static GUID lookup_tip_category(const GUID &clsid, const GUID &fallback);
 
 class InputProcessorProfilesImpl final : public tt::Com<InputProcessorProfilesImpl, ITfInputProcessorProfiles_> {
     SinkTable sinks_;
@@ -3208,6 +4294,7 @@ public:
             items.push_back(lp);
         }
         pthread_mutex_unlock(&g_ipp_lock);
+        for (auto &lp : items) lp.catid = lookup_tip_category(lp.clsid, lp.catid);
         auto *e = new (std::nothrow) TfValEnum<IEnumTfLanguageProfiles_, TF_LANGUAGEPROFILE_, &IID_IEnumTfLanguageProfiles_>(std::move(items));
         if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
         *ppEnum = e;
@@ -3278,13 +4365,34 @@ struct CatTriple {
     GUID item;
 };
 
-static pthread_mutex_t g_cat_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<CatTriple> g_cat_triples;
 static std::map<GUID, std::u16string, GuidLess> g_guid_descs;
 static std::map<GUID, DWORD, GuidLess> g_guid_dwords;
-static std::map<GUID, TfGuidAtom, GuidLess> g_guid_to_atom;
-static std::unordered_map<TfGuidAtom, GUID> g_atom_to_guid;
-static TfGuidAtom g_next_guid_atom = 1;
+
+static bool guid_key_less(const GUID &a, const GUID &b)
+{
+    if (a.d1 != b.d1) return a.d1 < b.d1;
+    if (a.d2 != b.d2) return a.d2 < b.d2;
+    if (a.d3 != b.d3) return a.d3 < b.d3;
+    return memcmp(a.d4, b.d4, 8) < 0;
+}
+
+static GUID lookup_tip_category(const GUID &clsid, const GUID &fallback)
+{
+    GUID best = fallback;
+    bool matched = false;
+    pthread_mutex_lock(&g_cat_lock);
+    for (const auto &t : g_cat_triples) {
+        if (t.item == clsid) {
+            if (!matched || guid_key_less(t.catid, best)) {
+                best = t.catid;
+                matched = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_cat_lock);
+    return best;
+}
 
 class CategoryMgrImpl final : public tt::Com<CategoryMgrImpl, ITfCategoryMgr_> {
 public:
@@ -3386,9 +4494,11 @@ public:
         for (const auto &t : g_cat_triples) {
             if (!(t.item == g)) continue;
             if (ulCount == 0) {
-                found = t.catid;
-                matched = true;
-                break;
+                if (!matched || guid_key_less(t.catid, found)) {
+                    found = t.catid;
+                    matched = true;
+                }
+                continue;
             }
             for (const GUID &cand : list) {
                 if (t.catid == cand) {
@@ -3489,18 +4599,7 @@ public:
         if (!pguidatom || !tt_mem_writable(pguidatom, sizeof(TfGuidAtom))) return E_INVALIDARG;
         GUID g;
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
-        TfGuidAtom a = 0;
-        pthread_mutex_lock(&g_cat_lock);
-        auto it = g_guid_to_atom.find(g);
-        if (it != g_guid_to_atom.end()) {
-            a = it->second;
-        } else {
-            a = g_next_guid_atom++;
-            g_guid_to_atom[g] = a;
-            g_atom_to_guid[a] = g;
-        }
-        pthread_mutex_unlock(&g_cat_lock);
-        *pguidatom = a;
+        *pguidatom = tf_register_guid_atom(g);
         return S_OK;
     }
 
@@ -3986,8 +5085,8 @@ extern "C" void tt_msctf_window_destroyed(HWND h)
     pthread_mutex_unlock(&g_tm_lock);
 
     for (ThreadMgrImpl *tm : tms) {
-        ITfDocumentMgr_ *ext = tm->erase_hwnd_focus(h);
-        if (ext) ext->Release();
+        ComBox<ITfDocumentMgr_> ext = tm->erase_hwnd_focus(h);
+        ext.reset();
         tm->Release();
     }
 }
