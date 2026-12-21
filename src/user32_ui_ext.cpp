@@ -1753,9 +1753,9 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
 
 static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
 {
-    tt::ScopedLock l(uext_lock);
-    g_fg_boost_policy[pid] = policy;
-    return TRUE;
+    (void)pid; (void)policy;
+    tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
+    return FALSE;
 }
 
 static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pBrushes, ULONG_PTR n)

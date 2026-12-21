@@ -1542,7 +1542,13 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
             send_message(w->hwnd, WM_NCCALCSIZE, TRUE, (LPARAM)&p);
             r = p.rgrc[0];
         } else {
-            send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&r);
+            LONG ox = 0, oy = 0;
+            if (tt_is_child(w) && w->parent) {
+                if (tt_window *pw = tt_window_get(w->parent)) client_origin(pw, &ox, &oy);
+            }
+            RECT sr = { r.left + ox, r.top + oy, r.right + ox, r.bottom + oy };
+            send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&sr);
+            r = { sr.left - ox, sr.top - oy, sr.right - ox, sr.bottom - oy };
         }
     } else nc_calc(w, w->style, w->exstyle, &r);
     if (w->destroyed) return;

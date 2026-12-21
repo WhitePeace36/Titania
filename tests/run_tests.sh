@@ -3141,6 +3141,7 @@ run "siblings_hardening_c_1435 (Wave 1435: guest COM vtable validation + off-loc
 run "u32_gdi_xproc_sibs_1435 (Wave 1435: display DC OBJ_BITMAP/GetDeviceCaps, xproc WM_DDE_EXECUTE HGLOBAL identity, GetKeyNameTextA, COM vtable/AppCall hardening)" "U32_GDI_XPROC_SIBS_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_u32_gdi_xproc_sibs_1435.exe
 run "conf_phase1_tail_1435 (Wave 1435: Phase 1 Win11 26100 conformance tail — D3DKMT NT obj types, Segoe UI/GetWindowDC, rebar/toolbar/propsheet, userenv/kbase, netcfgx, schtasks, storage/appmodel, ndis, cmd)" "CONF_PHASE1_TAIL_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_phase1_tail_1435.exe
 run "conf_phase1_bails_1435 (Wave 1435: Phase 1 Win11 BAILs — HKLM CTF\\TIP seed, msctf full inputprocessor/TextStore/MTA, Control Panel .cpl enum, PROGMAN DDE server)" "CONF_PHASE1_BAILS_1435 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_phase1_bails_1435.exe
+run "test_user32_win_msg_1434 (Wave 1434: Win11 26100 user32:win and user32:msg conformance burn-down)" "TEST_USER32_WIN_MSG_1434 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_user32_win_msg_1434.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

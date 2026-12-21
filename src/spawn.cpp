@@ -1731,6 +1731,7 @@ constexpr uint32_t SPAWN_STARTUP_MAGIC = 0x54545349u;
 constexpr uint32_t SPAWN_STARTUP_FOOTER = 0x49535454u;
 } // namespace
 
+extern "C" { void tt_user32_set_startup_show(DWORD flags, WORD show); }
 void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
 {
     if (!pp || !tt_spawn_info) return;
@@ -1766,6 +1767,7 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
     pp->FillAttribute = ext.dwFillAttribute;
     pp->WindowFlags = ext.dwFlags;
     pp->ShowWindowFlags = ext.wShowWindow;
+    tt_user32_set_startup_show(ext.dwFlags, ext.wShowWindow);
     auto apply_str = [&](UNICODE_STRING &dst, uint32_t off, uint32_t chars, bool free_old) {
         if (chars > 32766u) chars = 32766u;
         uint64_t bytes = ((uint64_t)chars + 1u) * 2u;

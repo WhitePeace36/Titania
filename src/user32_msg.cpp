@@ -291,14 +291,14 @@ bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0
 
 /* SendNotifyMessage / SendMessageCallback: the own thread's window runs the message at once; another
  * thread's gets it as a sent message without the sender waiting */
-static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from)
+static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from, bool broadcast = false)
 {
     if (is_broadcast_hwnd(h)) {                   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window */
         if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
         broadcast_local_targets(list);
         foreign_toplevels(list);
-        for (HWND t : list) send_async(t, m, w, l, cb, data, kind, from);
+        for (HWND t : list) send_async(t, m, w, l, cb, data, kind, from, true);
         return TRUE;
     }
     tt_window *win = tt_window_get(h);
@@ -314,7 +314,7 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
     if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
     if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
-    if (win->thread == me) {
+    if (win->thread == me && !(broadcast && kind == SENT_CALLBACK)) {
         LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
         if (cb) cb(h, m, data, r);
         return TRUE;
@@ -763,7 +763,8 @@ paint:
         if (filter) {
             tt_window *fw = tt_window_get(filter);
             if (fw && !__atomic_load_n(&fw->destroyed, __ATOMIC_ACQUIRE) && fw->needs_paint &&
-                fw->visible && fw->thread == q->owner && shown_on_screen(fw)) {
+                !fw->dispatching_paint && fw->visible && fw->thread == q->owner && shown_on_screen(fw) &&
+                !ancestor_needs_paint(fw)) {
                 *out = (MSG){ fw->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
@@ -781,15 +782,21 @@ paint:
                     it = pd->list.erase(it);
                     continue;
                 }
-                if (!w->visible || !shown_on_screen(w)) {
+                if (!w->visible || !shown_on_screen(w) || w->dispatching_paint) {
                     auto cur = it++;
                     pd->list.splice(pd->list.end(), pd->list, cur);
                     continue;
                 }
                 hit = true;
                 if (!hwnd_matches(filter, w->hwnd)) { ++it; continue; }
-                for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
-                    if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
+                bool blocked_by_anc = false;
+                for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)); ) {
+                    if (p->needs_paint) {
+                        if (p->thread == q->owner && !p->dispatching_paint && hwnd_matches(filter, p->hwnd)) w = p;
+                        else { blocked_by_anc = true; break; }
+                    }
+                }
+                if (blocked_by_anc) { ++it; continue; }
                 chosen = w;
                 break;
             }
@@ -1259,7 +1266,7 @@ static int msg_button(UINT msg, WPARAM wp)
 }
 /* the thread's key state (GetKeyState) follows input as it is removed, before the WH_KEYBOARD hook sees it
  * (Win11: a hook's GetKeyState(VK_MENU) has Alt down for its key-down, up for its key-up) */
-static __attribute__((noinline)) void sync_keys_from_input(const MSG *m, uint16_t src)
+static __attribute__((noinline)) void sync_keys_from_input(MSG *m, uint16_t src, bool update)
 {
     struct tt_msgq *dq = my_queue();
     if (src && dq != &dead_queue) {
@@ -1267,6 +1274,10 @@ static __attribute__((noinline)) void sync_keys_from_input(const MSG *m, uint16_
             m->message == WM_KEYUP || m->message == 0x0105 /* WM_SYSKEYUP */) {
             bool down = (m->message == WM_KEYDOWN || m->message == 0x0104);
             uint8_t vk = (uint8_t)(m->wParam & 0xFF);
+            bool prev_down = (dq->sync_keys[vk] & 0x80) != 0;
+            if (prev_down) m->lParam |= (LPARAM)0x40000000L;
+            else m->lParam &= ~(LPARAM)0x40000000L;
+            if (!update) return;
             auto upd = [&](uint8_t k) {
                 if (down) {
                     bool was = (dq->sync_keys[k] & 0x80) != 0;
@@ -1334,7 +1345,7 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
         uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
         /* (src: input, not a message a program posted) */
-        if (flags & PM_REMOVE) sync_keys_from_input(m, src);
+        if (src) sync_keys_from_input(m, src, (flags & PM_REMOVE) != 0);
         if (__builtin_expect(hooks, 0) && src && !hw) {
             uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
             cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
@@ -1676,7 +1687,7 @@ static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_xlate_slow(tt_win
 static WINAPI __attribute__((noinline, cold)) void dispatch_paint_validate_slow(HWND hwnd)
 {
     tt_window *w = tt_window_get(hwnd);
-    if (w) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
+    if (w && (w->needs_ncpaint || w->erase_pending)) erase_now(hwnd);   /* no BeginPaint: send pending NC/erase, keep client invalid */
 }
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
@@ -1724,7 +1735,9 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
     if (WNDPROC p = w->proc) {
         uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
         thread_dpi_ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
+        w->dispatching_paint++;
         r = p(w->hwnd, msg, wp, lp);
+        if (tt_window *w2 = tt_window_get(hwnd); w2 && w2->dispatching_paint) w2->dispatching_paint--;
         thread_dpi_ctx = saved;
     }
     if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);

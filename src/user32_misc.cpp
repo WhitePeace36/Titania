@@ -1587,17 +1587,34 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
 }
 HWND tt_user32::window_from_point(POINT pt)
 {
-    tt_window *w = topmost_child(NULL, [&](tt_window *c) {
-        if (!c->visible || c->minimized || !on_window(c, pt)) return false;
-        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
-        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && c->lw_state == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0) return false;
-        return true;
-    });
+    tt_thread *me = tt_current();
+    std::vector<HWND> tops;
+    pthread_mutex_lock(&win_lock); sorted_children(NULL, tops); pthread_mutex_unlock(&win_lock);
+    tt_window *w = nullptr;
+    for (HWND th : tops) {
+        tt_window *c = tt_window_get(th);
+        if (!c || !c->visible || c->minimized || !on_window(c, pt)) continue;
+        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) continue;
+        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && c->lw_state == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0) continue;
+        if (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) {
+            if (!me || c->thread != me) continue;
+        }
+        w = c;
+        break;
+    }
     if (!w) return NULL;
     for (int depth = 0; depth < 64; depth++) {             /* the deepest visible, enabled child under the point */
         LONG ox, oy; client_origin(w, &ox, &oy);
         POINT cp = { pt.x - ox, pt.y - oy };
-        tt_window *next = topmost_child(w->hwnd, [&](tt_window *c) { return c->visible && on_window(c, cp); });
+        std::vector<HWND> kids;
+        pthread_mutex_lock(&win_lock); sorted_children(w->hwnd, kids); pthread_mutex_unlock(&win_lock);
+        tt_window *next = nullptr;
+        for (HWND kh : kids) {
+            tt_window *c = tt_window_get(kh);
+            if (!c || !c->visible || !on_window(c, cp)) continue;
+            next = c;
+            break;
+        }
         if (!next || !next->enabled) break;
         w = next;
     }
@@ -2373,7 +2390,7 @@ static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase)
 static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn)
 {
     if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    return tt_RedrawWindow(h, NULL, rgn, RDW_VALIDATE_ | RDW_NOCHILDREN_);
+    return tt_RedrawWindow(h, NULL, rgn, RDW_VALIDATE_);
 }
 /* SubtractRect: a minus b when the rest is still a rectangle, else a itself */
 static WINAPI BOOL tt_SubtractRect(RECT *d, const RECT *a, const RECT *b)

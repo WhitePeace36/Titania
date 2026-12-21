@@ -67,6 +67,8 @@ typedef struct tt_window {
     bool message_only;         /* created with HWND_MESSAGE: hidden from EnumWindows, FindWindow and hit-testing */
     bool no_redraw;            /* WM_SETREDRAW FALSE: shown, but nothing is painted until WM_SETREDRAW TRUE */
     bool needs_ncpaint;        /* the non-client area needs WM_NCPAINT (sent by BeginPaint) */
+    bool ncpaint_dirty;        /* RDW_INVALIDATE|RDW_FRAME: needs_paint even if client update is empty */
+    uint8_t dispatching_paint; /* inside DispatchMessage(WM_PAINT): suppresses recursive PeekMessage WM_PAINT */
     bool wl_parked;            /* wl kept unmapped: a Vulkan surface's, while the window is a child of another process's (topic 107) */
     bool overlay;              /* a popup drawn into its owner's surface (menus): no Wayland surface of its own */
     bool wl_popup;             /* a menu or tooltip shown as an xdg_popup of its owner's surface */
@@ -115,6 +117,7 @@ typedef struct tt_window {
     struct tt_window *first_child, *last_child, *next_sib, *prev_sib, *zparent;   /* z-order child/sibling links (win_lock) */
     HWND zparent_hwnd;
     uint8_t zlist_kind;   /* 0: unlinked, 1: top-level, 2: message-only, 3: local parent, 4: foreign parent */
+    uint8_t flash_state;  /* 0: follow active, 1: forced inactive, 2: forced active */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup
  * embedded at run time does (SetWindowLong(GWL_STYLE, style | WS_CHILD) + SetParent with WS_POPUP left set;

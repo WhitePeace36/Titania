@@ -723,8 +723,9 @@ void gdi_window_destroyed(tt_window *w)
 /* point a window DC at the window's place in its toplevel's surface, clipped as Windows clips it:
  * inside the ancestors' client areas, without the children (DCX_CLIPCHILDREN) and the siblings above
  * (DCX_CLIPSIBLINGS) */
+extern "C" bool tt_is_window_update_locked(HWND h);
 enum { DCX_WINDOW_ = 0x1, DCX_CLIPCHILDREN_ = 0x8, DCX_CLIPSIBLINGS_ = 0x10, DCX_EXCLUDERGN_ = 0x40, DCX_INTERSECTRGN_ = 0x80,
-       DCX_INTERSECTUPDATE_ = 0x200, DCX_USESTYLE_ = 0x10000 };
+       DCX_INTERSECTUPDATE_ = 0x200, DCX_LOCKWINDOWUPDATE_ = 0x400, DCX_USESTYLE_ = 0x10000 };
 static bool place_window_dc(gdi_dc *dc, DWORD flags)
 {
     tt_window *w = tt_window_get(dc->hwnd);
@@ -734,9 +735,17 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     RECT sr; tt_window_surface_rect(top, &sr);
     LONG cx, cy; tt_window_client_origin(w, &cx, &cy);   /* screen coordinates, through every ancestor */
     int cw, ch; client_size(w, &cw, &ch);
-    tt_window *pw_win = (!dc->whole_window && w->parent && (w->style & 0x40000000 /* WS_CHILD */) &&
-                         w->cls && (w->cls->style & 0x80 /* CS_PARENTDC */) && (flags & DCX_USESTYLE_))
-                        ? tt_window_get(w->parent) : nullptr;
+    tt_window *pw_win = nullptr;
+    if (!dc->whole_window && w->parent && (w->style & 0x40000000 /* WS_CHILD */) &&
+        ((flags & 0x20 /* DCX_PARENTCLIP */) || ((flags & DCX_USESTYLE_) && w->cls && (w->cls->style & 0x80 /* CS_PARENTDC */)))) {
+        pw_win = tt_window_get(w->parent);
+        for (int d = 0; d < 64 && pw_win && pw_win->parent && (pw_win->style & 0x40000000 /* WS_CHILD */) &&
+             pw_win->cls && (pw_win->cls->style & 0x80 /* CS_PARENTDC */); d++) {
+            tt_window *up = tt_window_get(pw_win->parent);
+            if (!up) break;
+            pw_win = up;
+        }
+    }
     if (dc->whole_window) {
         dc->origin = { cx - w->client.left - sr.left, cy - w->client.top - sr.top };
         dc->vis = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
@@ -764,6 +773,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     /* a window UpdateLayeredWindow shows has no surface to paint on: drawing into it (WM_PAINT, GetDC) does
      * not show, as on Windows (bug, topic 99: a WM_PAINT painted over the picture it had been handed) */
     if (top->lw_state == 2 && (top->exstyle & 0x80000 /* WS_EX_LAYERED */) && !top->ulw_drawing) pixman_region32_clear(dc->visrgn);
+    if (!(flags & DCX_LOCKWINDOWUPDATE_) && tt_is_window_update_locked(w->hwnd)) pixman_region32_clear(dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
         pixman_region32_t u; pixman_region32_init(&u);
         tt_window_copy_update(w, &u);   /* not w->update itself: user32 changes and frees it under its lock */
@@ -959,26 +969,45 @@ extern "C" void tt_gdi_window_resized(HWND hwnd)
     /* Re-place active window DCs on resize: keeps the surface valid, preserves explicit BeginPaint
      * update clip (dce.c:417), and lets full-client BeginPaint expand to the new client rect (dce.c:428). */
     for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
-        if (dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_);
+        if (dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_));
+}
+extern "C" void tt_gdi_lock_update_changed(HWND hwnd)
+{
+    gdi_guard g;
+    for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) {
+        if (!dc->hwnd) continue;
+        HWND cur = dc->hwnd;
+        bool match = false;
+        for (int d = 0; cur && d < 64; d++) {
+            if (cur == hwnd) { match = true; break; }
+            tt_window *tw = tt_window_get(cur);
+            if (!tw) break;
+            cur = tw->parent;
+        }
+        if (match) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_));
+    }
 }
 static WINAPI HDC tt_GetDC(HWND h) { return window_dc(h, false); }
 static WINAPI HDC tt_GetWindowDC(HWND h) { return window_dc(h, true); }
 static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 {
     HDC h_dc = window_dc(h, flags & DCX_WINDOW_, flags);
-    if (h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_))) {
+    if (h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_ | DCX_LOCKWINDOWUPDATE_))) {
         gdi_guard g;
         if (gdi_dc *dc = gdi_get_dc(h_dc)) {
-            if (dc->dcex_rgn && dc->dcex_rgn != clip) {
-                if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o);
+            if (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_)) {
+                if (dc->dcex_rgn && dc->dcex_rgn != clip) {
+                    if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o);
+                }
+                if (clip && clip != (HGDIOBJ)(uintptr_t)1 && get_region(clip)) {
+                    dc->dcex_rgn = clip;
+                    dc->dcex_flags = (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_) | (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_));
+                } else {
+                    dc->dcex_rgn = nullptr;
+                    dc->dcex_flags &= DCX_LOCKWINDOWUPDATE_;
+                }
             }
-            if (clip && clip != (HGDIOBJ)(uintptr_t)1 && get_region(clip)) {
-                dc->dcex_rgn = clip;
-                dc->dcex_flags = flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_);
-            } else {
-                dc->dcex_rgn = nullptr;
-                dc->dcex_flags = 0;
-            }
+            if (flags & DCX_LOCKWINDOWUPDATE_) dc->dcex_flags |= DCX_LOCKWINDOWUPDATE_;
             if (dc->hwnd) place_window_dc(dc, flags);
         }
     }
@@ -1031,11 +1060,25 @@ void tt_window_painted(void);   /* user32.cpp */
 static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !ps) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
-    memset(ps, 0, sizeof *ps);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static sm_t sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
-    if (w->needs_ncpaint) { w->needs_ncpaint = false; sm(h, 0x0085 /* WM_NCPAINT */, 1, 0); }   /* the frame first, as Windows does */
+    if (w->needs_ncpaint) { w->needs_ncpaint = false; w->ncpaint_dirty = false; sm(h, 0x0085 /* WM_NCPAINT */, 1, 0); }   /* the frame first, as Windows does */
+    if (!ps) {
+        pixman_region32_t upd; pixman_region32_init(&upd);
+        bool erase = false, full_upd = false;
+        tt_window_take_update(w, &upd, &erase, &full_upd);
+        pixman_region32_fini(&upd);
+        if (erase) {
+            if (HDC tmp = window_dc(h, false)) {
+                sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)tmp, 0);
+                tt_ReleaseDC(h, tmp);
+            }
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    memset(ps, 0, sizeof *ps);
     tt_window_painted();
     HDC dc = window_dc(h, false);
     ps->hdc = dc;
@@ -1060,7 +1103,23 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
         if (gdi_dc *d = gdi_get_dc(dc); d && d->visrgn) {
             d->in_paint = true;
             if (d->paint_rgn) { pixman_region32_fini(d->paint_rgn); delete d->paint_rgn; d->paint_rgn = nullptr; }
-            if (!is_parent_dc) {
+            bool parent_dc_full = false;
+            if (is_parent_dc) {
+                if (full_upd) parent_dc_full = true;
+                else if (cw > 0 && ch > 0) {
+                    pixman_region32_t vis_c, rem;
+                    pixman_region32_init(&vis_c);
+                    pixman_region32_copy(&vis_c, d->visrgn);
+                    pixman_region32_translate(&vis_c, -d->origin.x, -d->origin.y);
+                    pixman_region32_init_rect(&rem, 0, 0, (unsigned)cw, (unsigned)ch);
+                    pixman_region32_intersect(&rem, &rem, &vis_c);
+                    pixman_region32_subtract(&rem, &rem, &upd);
+                    parent_dc_full = !pixman_region32_not_empty(&rem);
+                    pixman_region32_fini(&rem);
+                    pixman_region32_fini(&vis_c);
+                }
+            }
+            if (!is_parent_dc || !parent_dc_full) {
                 if (!full_upd && !is_own_or_cls) {
                     d->paint_rgn = new (std::nothrow) pixman_region32_t;
                     if (d->paint_rgn) { pixman_region32_init(d->paint_rgn); pixman_region32_copy(d->paint_rgn, &upd); }

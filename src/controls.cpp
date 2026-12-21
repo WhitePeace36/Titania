@@ -556,11 +556,45 @@ static void select_only(listbox *b, int i)
 }
 static int set_cur(listbox *b, int i, bool by_user)
 {
+    int prev = b->cur;
     if (i < -1 || i >= count(b)) i = -1;
     if (!multi(b)) { b->cur = i; select_only(b, i); }
     b->caret = i;
     if (by_user && i >= 0) b->anchor = i;
     ensure_visible(b, i);
+    if (b->redraw) {
+        U32(BOOL (WINAPI *)(HWND), IsWindowVisible);
+        U32(HDC (WINAPI *)(HWND), GetDC);
+        U32(int (WINAPI *)(HWND, HDC), ReleaseDC);
+        if (IsWindowVisible_ && IsWindowVisible_(b->hwnd) && GetDC_ && ReleaseDC_) {
+            if (HDC dc = GetDC_(b->hwnd)) {
+                send(b->parent ? b->parent : b->hwnd, 0x0134 /* WM_CTLCOLORLISTBOX */, (WPARAM)dc, (LPARAM)b->hwnd);
+                if (!b->dead && owner_draw(b) && b->parent) {
+                    RECT c; client_rect(b->hwnd, &c);
+                    typedef int (WINAPI *icr_t)(HDC, int, int, int, int);
+                    if (icr_t IntersectClipRect_ = api<icr_t>("gdi32", "IntersectClipRect")) IntersectClipRect_(dc, c.left, c.top, c.right, c.bottom);
+                    tt_window *w = tt_window_get(b->hwnd);
+                    bool disabled = w && !w->enabled;
+                    auto draw_od = [&](int idx, bool sel) {
+                        if (idx < b->top || idx >= count(b)) return;
+                        int y = 0;
+                        for (int k = b->top; k < idx; k++) y += height_of(b, k);
+                        if (y >= c.bottom) return;
+                        RECT r = { c.left, y, c.right, y + height_of(b, idx) };
+                        bool foc = b->focused && idx == b->caret;
+                        DRAWITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)idx, 2 /* ODA_SELECT */,
+                            (UINT)((sel ? ODS_SELECTED : 0) | (foc ? ODS_FOCUS : 0) | (disabled ? ODS_DISABLED : 0)),
+                            b->hwnd, dc, r, idx < (int)b->items.size() ? b->items[idx].data : 0 };
+                        send(b->parent, 0x002B /* WM_DRAWITEM */, b->id, (LPARAM)&di);
+                    };
+                    if (prev >= 0 && prev != i) draw_od(prev, false);
+                    if (!b->dead && i >= 0) draw_od(i, true);
+                }
+                ReleaseDC_(b->hwnd, dc);
+                if (b->dead) return LB_ERR;
+            }
+        }
+    }
     redraw(b);
     if (by_user && !(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
     return i < 0 && !by_user ? LB_ERR : i;
@@ -726,16 +760,17 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (b->cur == idx) b->cur = -1; else if (b->cur > idx) b->cur--;
         if (b->caret >= idx && b->caret > 0) b->caret--;
         if (b->anchor >= rem) b->anchor = rem - 1;
-        delete_notify_item(hw, par, id, od, idx, data);
-        if (!lb_alive(hw, b)) return LB_ERR;
         U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
         if (NotifyWinEvent_) {
             NotifyWinEvent_(0x8001 /* EVENT_OBJECT_DESTROY */, hw, -4 /* OBJID_CLIENT */, idx + 1);
             if (!lb_alive(hw, b)) return LB_ERR;
         }
+        delete_notify_item(hw, par, id, od, idx, data);
+        if (!lb_alive(hw, b)) return LB_ERR;
         if (rem == 0) {
-            send(hw, 0x0184 /* LB_RESETCONTENT */, 0, 0);
-            if (!lb_alive(hw, b)) return LB_ERR;
+            b->top = 0; b->cur = b->caret = b->anchor = -1;
+            update_scroll(b);
+            redraw(b);
             return 0;
         }
         set_top(b, b->top);
@@ -1051,7 +1086,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case 0x0215: b->captured = false; return 0;                                    /* WM_CAPTURECHANGED */
-    case 0x0203: notify(b, LBN_DBLCLK); return 0;                                  /* WM_LBUTTONDBLCLK */
+    case 0x0203: if (item_at(b, (short)HIWORD(lp)) >= 0) notify(b, LBN_DBLCLK); return 0; /* WM_LBUTTONDBLCLK */
     case 0x0102: {                                                                 /* WM_CHAR */
         if (wp < 0x20 || !has_strings(b) || !count(b)) return 0;
         int nn = count(b), idx = LB_ERR;
@@ -1185,6 +1220,7 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase);   /* u
 /* the update region's bounding box (client coordinates); erase: WM_ERASEBKGND first if one is due */
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
 {
+    tt_window *w = tt_window_get(h);
     pixman_region32_t u; pixman_region32_init(&u);
     if (!tt_window_update_region(h, &u, erase)) {
         pixman_region32_fini(&u);
@@ -1193,9 +1229,10 @@ static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
         return FALSE;
     }
     bool any = pixman_region32_not_empty(&u);
+    bool nc_or_int = w && !w->destroyed && (w->ncpaint_dirty || w->internal_paint);
     if (r) { pixman_box32_t *e = pixman_region32_extents(&u); *r = any ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}; }
     pixman_region32_fini(&u);
-    return any;
+    return (any || nc_or_int) ? TRUE : FALSE;
 }
 /* ------------------------------------------------------------------ MDI: MDICLIENT, DefFrameProc, DefMDIChildProc
  * A client's state lives in mdi_map, copied out under mdi_lock and never held across a message. Its children are
@@ -1526,6 +1563,11 @@ static bool mdi_created(const mdi_user32 *u, HWND client, HWND child)
      * its activation just maximized it */
     if (u->IsZoomed(child) && mdi_get(u, client, &ci) && ci.maxed == child) mdi_augment(u, u->GetParent(client), child);
     return true;
+}
+extern "C" void tt_mdi_child_created(HWND client, HWND child)
+{
+    const mdi_user32 *u = mdi_api();
+    if (u && client && child) mdi_created(u, client, child);
 }
 /* child is no longer maximized (restored, minimized, destroyed): the frame's menu bar and caption lose it */
 static void mdi_unmaximized(const mdi_user32 *u, HWND client, HWND child)
@@ -1860,7 +1902,7 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
         return def();
     case WM_SIZE_:   /* where the maximized state changes hands */
         if (ci.maxed == h && wp != SIZE_MAXIMIZED_) mdi_unmaximized(u, client, h);
-        if (wp == SIZE_MAXIMIZED_ && ci.maxed != h && (u->GetWindowLongW(h, GWL_STYLE_) & WS_VISIBLE_)) {
+        if (wp == SIZE_MAXIMIZED_ && ci.maxed != h && (ci.pending == h || (u->GetWindowLongW(h, GWL_STYLE_) & WS_VISIBLE_))) {
             HWND frame = u->GetParent(client);
             if (ci.maxed) {   /* one maximized child at a time */
                 u->SendMessageW(ci.maxed, WM_SETREDRAW_, FALSE, 0);

@@ -198,8 +198,8 @@ static void test_enable(void)
     HWND w = CreateWindowExA(0, "WinHierEnable", "e", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     CHECK(IsWindowEnabled(w));
     CHECK(EnableWindow(w, FALSE) == FALSE && !IsWindowEnabled(w) && n_enable == 1 && last_enable == FALSE && n_cancel == 1);
-    CHECK(EnableWindow(w, FALSE) != FALSE && n_enable == 1);   /* no change: no message, "was disabled" */
-    CHECK(EnableWindow(w, TRUE) != FALSE && IsWindowEnabled(w) && n_enable == 2 && last_enable == TRUE && n_cancel == 1);
+    CHECK(EnableWindow(w, FALSE) != FALSE && n_enable == 1 && n_cancel == 2);   /* Win11 26100: WM_CANCELMODE still sent when already disabled (user32:msg WmEnableWindowSeq_2) */
+    CHECK(EnableWindow(w, TRUE) != FALSE && IsWindowEnabled(w) && n_enable == 2 && last_enable == TRUE && n_cancel == 2);
     CHECK(EnableWindow(w, TRUE) == FALSE && n_enable == 2);
     DestroyWindow(w);
     SetLastError(0xdeadbeef);

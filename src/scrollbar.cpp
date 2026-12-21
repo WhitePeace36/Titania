@@ -266,6 +266,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
     memcpy(&copy, arg, in_bytes);
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) return 0;
     int ret, action = 0;   /* 1 refresh, 2 hide, 4 show */
+    bool pos_changed = false;
     UINT new_flags;
     /* SIF_DISABLENOSCROLL sets a SCROLLBAR control's arrows only when redrawn while really visible, and never
      * its window's enabled state: only EnableScrollBar changes that (Wine user32:scroll 658/680/684, Win11 26100) */
@@ -301,11 +302,16 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
             }
             if (ctl_arrows && s->flags != new_flags) { s->flags = new_flags; action |= 1; }
         }
+        if (s->pos != prev) pos_changed = true;
         ret = (si->fMask & SIF_RETURNPREV) ? prev : s->pos;
     }
     if (action & 2) show_bar(h, bar, false);
     else if ((action & 4) && show_bar(h, bar, true)) {}
     else if (redraw_now || (action & 1)) redraw(h, bar);
+    if (pos_changed && bar != SB_CTL) {
+        UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+        if (NotifyWinEvent_) NotifyWinEvent_(0x800Eu /* EVENT_OBJECT_VALUECHANGE */, h, bar == SB_HORZ ? -6 /* OBJID_HSCROLL */ : -5 /* OBJID_VSCROLL */, 0);
+    }
     return ret;
 }
 LRESULT scroll_msg(HWND h, int bar, int code, int pos)
@@ -365,6 +371,7 @@ void track_bar(HWND h, int bar, POINT pt)
             if (m.message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)m.wParam); break; }
             if (tt_msg_filter(&m, 5 /* MSGF_SCROLLBAR */)) continue;
             if (m.message == 0x0200 /* WM_MOUSEMOVE */ || m.message == 0x0202 /* WM_LBUTTONUP */) {
+                if (m.message == 0x0200 && !(m.wParam & 1 /* MK_LBUTTON */)) continue;
                 cur = { (short)UI_LOWORD(m.lParam) + cl, (short)UI_HIWORD(m.lParam) + ct };
                 if (m.hwnd != h) { POINT sp = { (short)UI_LOWORD(m.lParam), (short)UI_HIWORD(m.lParam) }; client_to_screen(m.hwnd, &sp); screen_to_client(h, &sp); cur = { sp.x + cl, sp.y + ct }; }
                 if (!current(h, bar, &s, &g)) break;
@@ -537,10 +544,15 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
     if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (bar < 0 || bar > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (w) flush_deferred_scroll(h);
-    int min = 0, max = 0;   /* no state yet: 0..0 */
+    int min = 0, max = 0;   /* no state yet: ERROR_NO_SCROLLBARS */
     {
         tt::ScopedLock l(sb_lock);
-        if (sb_info *s = info_of(h, bar, false)) { min = s->min; max = s->max; }
+        sb_info *s = info_of(h, bar, false);
+        if (!s) {
+            if (bar != SB_CTL) tt_set_last_error(1447 /* ERROR_NO_SCROLLBARS */);
+        } else {
+            min = s->min; max = s->max;
+        }
     }
     if (lo) *lo = min;
     if (hi) *hi = max;
@@ -618,7 +630,7 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     RECT r; bool vert;
     bool has = bar_rect(h, bar, &r, &vert);
     sb_info s; geom g;
-    { tt::ScopedLock l(sb_lock); sb_info *i = info_of(h, bar, true); s = *i; }
+    { tt::ScopedLock l(sb_lock); sb_info *i = info_of(h, bar, false); s = i ? *i : sb_info(); }
     if (!has) { r = {}; vert = bar == SB_VERT; }
     g = layout(s, r, vert, bar_enabled(h, bar));
     RECT wr; window_rect(h, &wr);
@@ -756,48 +768,53 @@ extern "C" LRESULT tt_scrollbar_xcall(HWND h, uint32_t op, uint32_t wp, uint32_t
     return 0;
 }
 
+extern "C" { int tt_scroll_window_update(HWND h, int dx, int dy, const RECT *moved, const RECT *clip, void *out_hrgn, RECT *out_rect, bool invalidate, bool erase); }
 /* ScrollWindowEx: moves the pixels of the client area (or of `scroll`) by dx, dy inside `clip`;
  * what the move uncovers is the update region (returned, and invalidated with SW_INVALIDATE). */
 static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, const RECT *clip, HANDLE rgn, RECT *upd, UINT flags)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
-    UI("gdi32", CombineRgn, int (WINAPI *)(HANDLE, HANDLE, HANDLE, int));
-    UI("gdi32", GetRgnBox, int (WINAPI *)(HANDLE, RECT *));
-    UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
     UI("user32", IntersectRect, BOOL (WINAPI *)(RECT *, const RECT *, const RECT *));
+    UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+    UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT));
+    UI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
     RECT cr; client_rect(h, &cr);
     RECT src = scroll ? *scroll : cr, cl = cr;
     if (clip) IntersectRect_(&cl, &cr, clip);
     RECT moved = src; IntersectRect_(&moved, &src, &cl);
     RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };
     IntersectRect_(&dst, &dst, &cl);
-    if (w->visible && !rect_empty(dst)) {   /* pixels move inside the window surface */
+    bool visible = IsWindowVisible_(h) != FALSE;
+    if (visible && !rect_empty(dst)) {   /* pixels move inside the window surface */
         window_dc d(h, false);
         if (d.dc) gdi(d.dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, d.dc, dst.left - dx, dst.top - dy);
     }
-    HANDLE all = CreateRectRgn_(moved.left, moved.top, moved.right, moved.bottom), got = CreateRectRgn_(dst.left, dst.top, dst.right, dst.bottom);
-    int type = CombineRgn_(all, all, got, 4 /* RGN_DIFF */);
-    if (rgn) CombineRgn_(rgn, all, nullptr, 5 /* RGN_COPY */);
-    if (upd) GetRgnBox_(all, upd);
     if (flags & 0x1 /* SW_SCROLLCHILDREN */) {
-        UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT));
-        UI("user32", SetWindowPos, BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT));
         for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
             tt_window *cw = tt_window_get(c);
             if (!cw) continue;
             RECT x;
             if (scroll && !IntersectRect_(&x, &cw->rect, &src)) continue;
-            SetWindowPos_(c, nullptr, cw->rect.left + dx, cw->rect.top + dy, 0, 0, 0x1 | 0x4 | 0x10 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+            cw->rect.left += dx; cw->rect.right += dx;
+            cw->rect.top += dy; cw->rect.bottom += dy;
+            if (!scroll) {
+                LPARAM mv = (LPARAM)(((cw->rect.top + cw->client.top) << 16) | ((cw->rect.left + cw->client.left) & 0xFFFF));
+                SendMessageW_(c, 0x0003 /* WM_MOVE */, 0, mv);
+            }
         }
     }
-    if (flags & (0x2 /* SW_INVALIDATE */ | 0x4 /* SW_ERASE */)) {
-        UI("user32", InvalidateRgn, BOOL (WINAPI *)(HWND, HANDLE, BOOL));
-        InvalidateRgn_(h, all, (flags & 0x4) != 0);
+    if (!visible) {
+        if (rgn) {
+            UI("gdi32", SetRectRgn, BOOL (WINAPI *)(HANDLE, int, int, int, int));
+            SetRectRgn_(rgn, 0, 0, 0, 0);
+        }
+        if (upd) *upd = {};
+        return 1 /* NULLREGION */;
     }
-    DeleteObject_(all); DeleteObject_(got);
-    return type;
+    return tt_scroll_window_update(h, dx, dy, &moved, &cl, rgn, upd,
+                                   (flags & (0x2 /* SW_INVALIDATE */ | 0x4 /* SW_ERASE */)) != 0,
+                                   (flags & 0x4 /* SW_ERASE */) != 0);
 }
 /* ScrollDC: the same on a device context, in its (MM_TEXT) coordinates; without a scroll rectangle
  * the DC's clip box is scrolled */

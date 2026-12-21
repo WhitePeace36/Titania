@@ -572,7 +572,7 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
             || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
         overlay_uncover(w);   /* the old place shows the owner again */
     if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
-    if (w->minimized && !tt_is_child(w)) flags |= SWP_NOSIZE;   /* minimized top-level windows cannot be resized */
+    if (w->minimized && !(flags & 0x8000u /* SWP_STATECHANGED */)) flags |= SWP_NOSIZE;   /* minimized windows cannot be resized */
     tt_window *rtl_pw = (tt_is_child(w) && w->parent) ? tt_window_get(w->parent) : nullptr;
     bool parent_rtl = rtl_pw && (rtl_pw->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
     if (parent_rtl) {
@@ -623,8 +623,9 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         tt_gdi_window_resized(h);
     bool show_size = false, was_visible = w->visible;
     if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
-    else if (flags & SWP_HIDEWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? -1 /* SW_HIDE + no_activate */ : SW_HIDE, true, nullptr);
+    else if (flags & SWP_HIDEWINDOW) show_window(h, -1 /* SW_HIDE + no_activate */, true, nullptr);
     if (w->destroyed) return TRUE;
+    if (check_unlinked && w->visible && !was_visible) w->need_size = false;
     if (show_size || w->frame_dirty || memcmp(&old_client, &w->client, sizeof old_client) != 0) changed = true;
     bool child_activate = w->parent && tt_is_child(w) && !(flags & SWP_NOACTIVATE);
     if (child_activate) {
@@ -676,17 +677,28 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         bool client_resized = (old_client.right - old_client.left != w->client.right - w->client.left) ||
                               (old_client.bottom - old_client.top != w->client.bottom - w->client.top);
         /* a top-level window this call showed gets its frame and background drawn now, before WM_WINDOWPOSCHANGED (Windows; a
-         * child paints later) */
-        if (w->visible && !was_visible && !tt_is_child(w) && !(orig_flags & (0x2000 /* SWP_DEFERERASE */ | 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */ | SWP_NOREDRAW))) {
-            erase_now(h);
-            if (!tt_window_get(h) || w->destroyed) return TRUE;
+         * child paints later); SWP_FRAMECHANGED on a visible window also erases before WM_WINDOWPOSCHANGED */
+        if (w->visible && !(orig_flags & (0x2000 /* SWP_DEFERERASE */ | SWP_NOREDRAW))) {
+            if (!was_visible && !tt_is_child(w) && !(orig_flags & 0x1800)) {
+                erase_now(h);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            } else if ((flags & SWP_FRAMECHANGED) && !resized && was_visible && shown_on_screen(w)) {
+                w->needs_ncpaint = true;
+                update_now(w, RDW_ERASENOW_);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            } else if (was_visible && !tt_is_child(w) && (w->style & 0x02000000u /* WS_CLIPCHILDREN */) && (flags & SWP_SHOWWINDOW) && resized) {
+                for (tt_window *c : visible_children(w)) update_now(c, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+                if (!tt_window_get(h) || w->destroyed) return TRUE;
+            }
         }
         /* SWP_NOMOVE/SWP_NOSIZE: the window's rectangle; SWP_NOCLIENTMOVE/SWP_NOCLIENTSIZE: its client area, which
          * DefWindowProc's WM_MOVE and WM_SIZE follow (Windows) */
+        bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
         UINT wp_flags = flags & ~(UINT)(SWP_NOMOVE | SWP_NOSIZE | 0x1800);
         if (!moved) wp_flags |= SWP_NOMOVE;
         if (!resized) wp_flags |= SWP_NOSIZE;
         if (!z_changed) wp_flags |= SWP_NOZORDER;
+        if (!parent_vis || (!was_visible && !w->visible)) wp_flags |= SWP_NOREDRAW;
         if (!moved && !client_pending && old_client.left == w->client.left && old_client.top == w->client.top) wp_flags |= 0x1000 /* SWP_NOCLIENTMOVE */;
         if (!client_resized && !show_size && !client_pending) wp_flags |= 0x0800 /* SWP_NOCLIENTSIZE */;
         tt_user32_send_windowposchanged(w, wp_flags);
@@ -701,17 +713,32 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         (!(flags & SWP_NOSIZE) || (!w->cfg_maximized && !(flags & SWP_NOMOVE)))) {
         w->normal_rect = w->rect;
         w->has_normal_rect = true;
-    } else if (w->maximized && !w->minimized && !tt_is_child(w) && (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))) {
+    } else if (w->maximized && !w->minimized && !tt_is_child(w) && !(flags & 0x8000u /* SWP_STATECHANGED */) &&
+               (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))) {
         placement_note_max_pos(h, w->rect, monitor_rect(window_monitor(w)));
     }
-    if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
-    if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
-        redraw_parent_area(w, old);                                    /* its old place */
-        if (moved || resized) redraw_tree(w);                          /* no bits are copied: it paints at the new place */
+    if (memcmp(&old, &w->rect, sizeof old) || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) || force_move)
+        window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
+    if (changed && tt_is_child(w) && w->visible && !(flags & SWP_NOREDRAW)) {
+        if (resized) {
+            redraw_parent_area(w, old);                                /* its old place */
+            redraw_tree(w);                                            /* resized child paints anew */
+        } else if (moved) {
+            propagate_child_move_update(w, old);
+        }
+    } else if (moved && !resized && w->visible) {
+        clip_update_tree(w);
     }
-    if (resized || frame_changed || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
+    if (resized || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
         w->needs_ncpaint = true;
-        if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
+        if (!(flags & SWP_NOREDRAW) && !((w->exstyle & 0x80000u /* WS_EX_LAYERED */) && w->lw_state == 2))
+            mark_needs_paint(w);
+    } else if (frame_changed && !(flags & SWP_NOREDRAW) && (flags & 0x2000 /* SWP_DEFERERASE */)) {
+        w->needs_ncpaint = true;
+        w->ncpaint_dirty = true;
+        pthread_mutex_lock(&upd_lock);
+        upd_changed(w);
+        pthread_mutex_unlock(&upd_lock);
     }
     embed_sync(w);
     tt_xembed_relayout();   /* children of other processes embedded under it move along */
@@ -719,7 +746,38 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
 }
 WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
+    if (__builtin_expect((flags & 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */) != 0, 0)) {
+        tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */);
+        return FALSE;
+    }
     return set_window_pos_internal(h, after, x, y, cx, cy, flags, false, true);
+}
+extern "C" {
+void tt_set_window_pos_rgn(HWND h, bool redraw)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || w->destroyed) return;
+    UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | 0x1800u | (redraw ? 0u : (UINT)SWP_NOREDRAW);
+    WINDOWPOS wp = { h, NULL, 0, 0, 0, 0, flags };
+    if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    if (!(w = tt_window_get(h)) || w->destroyed) return;
+    RECT old_rect = w->rect, old_client = w->client;
+    WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, w->rect.left, w->rect.top,
+                         w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, wp.flags };
+    update_client(w, true, true, &old_rect, &old_client, &ncp_wp);
+    if (!(w = tt_window_get(h)) || w->destroyed) return;
+    UINT wp_flags = wp.flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */;
+    if (w->visible && redraw && !(wp.flags & (0x2000u | SWP_NOREDRAW)) && shown_on_screen(w)) {
+        w->needs_ncpaint = true;
+        w->erase_pending = true;
+        erase_now(h);
+        if (!(w = tt_window_get(h)) || w->destroyed) return;
+    }
+    tt_user32_send_windowposchanged(w, wp_flags);
+    if ((w = tt_window_get(h)) && !w->destroyed)
+        window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
+}
 }
 void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); }
 void tt_window_redraw_frame(HWND h)
@@ -738,7 +796,7 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
     *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
-static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE, false, false); }
+static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | (repaint ? 0u : (UINT)SWP_NOREDRAW), false, false); }
 /* w becomes the active window and the compositor is asked to give it the keyboard focus (tt_wl_activate: with our
  * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
  * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
@@ -794,6 +852,7 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
      * is still prev, then updates foreground to nw before WM_ACTIVATEAPP(FALSE) + WM_KILLFOCUS. */
     bool had_prev = (pw && !pw->destroyed);
     if (had_prev) {
+        pw->flash_state = 0;
         set_thread_active(pw, NULL);
         if (!pw->destroying || pw->thread != tt_current()) {
             send_notify(prev, WM_NCACTIVATE, FALSE, same_thread ? (LPARAM)nh : 0);
@@ -846,6 +905,7 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
     }
+    nw->flash_state = 0;
     send_notify(nh, WM_NCACTIVATE, TRUE, same_thread ? (LPARAM)prev : 0);
     nw = tt_window_get(nh);
     if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
@@ -1170,6 +1230,7 @@ static WINAPI TT_NOSP HWND tt_GetActiveWindow(void)
     }
     return get_active_window_slow(h, w);
 }
+HWND tt_user32::get_active_window(void) { return tt_GetActiveWindow(); }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
@@ -1223,6 +1284,7 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
         }
         return prev;
     }
+    if (!w->minimized && !w->message_only && !tt_is_child(w)) set_zorder(w, (HWND)0 /* HWND_TOP */, false, nullptr);
     activate_change(w);
     return prev;
 }
@@ -1291,13 +1353,9 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     bool fg_mine0 = !act_w0 || act_w0->destroyed || own_input_queue(act_w0);
     HWND cur = fg_mine0 ? __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) : bg_focus_get_queue(my_tid);
     if (cur == h) return h;
-    if (hooked(WH_CBT_) && nw && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
     bool bg_mode = false;
     if (nw) {
-        nw = tt_window_get(h);
-        if (!nw || nw->destroyed) return NULL;
-        /* Walk child ancestors: reject disabled, message-only, or parentless WS_CHILD chains per Win11.
-         * A WS_CHILD whose parent belongs to another live process (xembed) stops at the embed root. */
+        /* Walk child ancestors: reject disabled, message-only, or parentless WS_CHILD chains BEFORE HCBT_SETFOCUS (Win11). */
         tt_window *top = nw;
         bool foreign_parent = false;
         for (int d = 0; d < 64; d++) {
@@ -1313,6 +1371,15 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             top = p;
         }
         if ((!foreign_parent && tt_is_child(top)) || !top->enabled || (top->style & WS_DISABLED) || top->message_only) return NULL;
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
+        nw = tt_window_get(h);
+        if (!nw || nw->destroyed) return NULL;
+        top = nw;
+        for (int d = 0; d < 64 && tt_is_child(top) && top->parent; d++) {
+            tt_window *p = tt_window_get(top->parent);
+            if (!p || p->destroyed) break;
+            top = p;
+        }
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
         bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
@@ -1402,7 +1469,8 @@ static HWND release_own_capture(void)
         if (!o || !own_input_queue(tt_window_get(o))) return NULL;
         if (__atomic_compare_exchange_n(&capture_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             if (tt_window *ow = tt_window_get(o)) {
-                window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, ow);
+                if (!ow->destroying && !ow->ncdestroying)
+                    window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, ow);
                 send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
             }
             embed_capture_note(o);
@@ -1426,7 +1494,19 @@ static WINAPI BOOL tt_ReleaseCapture(void)
 {
     extern bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return FALSE;
-    release_own_capture();
+    HWND prev = release_own_capture();
+    if (prev) {
+        POINT pt = {};
+        typedef BOOL (WINAPI *gcp_t)(POINT *);
+        static gcp_t gcp = (gcp_t)tt_builtin_lookup("user32", "GetCursorPos");
+        if (gcp) gcp(&pt);
+        HWND target = window_from_point(pt);
+        if (tt_window *tw = target ? tt_window_get(target) : nullptr; tw && !tw->destroyed && tw->thread) {
+            tt_ScreenToClient(target, &pt);
+            LPARAM lp = (LPARAM)(((uint32_t)(uint16_t)pt.y << 16) | (uint16_t)pt.x);
+            tt_PostMessageW(target, 0x0200 /* WM_MOUSEMOVE */, 0, lp);
+        }
+    }
     return TRUE;
 }
 static WINAPI __attribute__((noinline, cold)) HWND get_capture_slow(HWND h, tt_window *w)
@@ -1448,21 +1528,27 @@ static WINAPI TT_NOSP HWND tt_GetCapture(void)
  * rate are the compositor's. Nothing is asked for the active window. Returns whether the window was
  * drawn active before the call (Windows: the caption state). */
 struct FLASHWINFO_ { UINT cbSize; HWND hwnd; DWORD dwFlags; UINT uCount; DWORD dwTimeout; };
-static BOOL flash(HWND h, bool on)
+static BOOL flash(HWND h, bool on, bool toggle)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt_window *top = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
     bool active = top && active_hwnd == top->hwnd;
-    if (on && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
-    return active;
+    bool prev = w->flash_state ? (w->flash_state == 2) : active;
+    if (on) {
+        w->flash_state = toggle ? (prev ? 1 : 2) : 2;
+        if (top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
+    } else {
+        w->flash_state = 0;
+    }
+    return prev;
 }
-static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert != FALSE); }
+static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert != FALSE, true); }
 static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
 {
     if (!f || !tt_mem_readable(f, sizeof *f)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (f->cbSize != sizeof *f) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return flash(f->hwnd, (f->dwFlags & 3 /* FLASHW_ALL */) != 0);
+    return flash(f->hwnd, f->dwFlags != 0, true);
 }
 /* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
  * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released
@@ -1475,13 +1561,39 @@ static void update_now(tt_window *w, UINT f, int depth)
     if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
     HWND hwnd = w->hwnd;
     if (f & RDW_UPDATENOW_) {
-        if (w->needs_paint) send_notify(hwnd, WM_PAINT, 0, 0);
-        w = tt_window_get(hwnd);
-        if (!w) return;
-    }
-    if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) {
-        if (w->needs_ncpaint) {
+        if (w->needs_paint) {
+            /* RDW_UPDATENOW on a child whose parent lacks WS_CLIPCHILDREN validates the child's rect in parent. */
+            if (depth == 0 && tt_is_child(w) && w->parent) {
+                if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !(pw->style & 0x02000000u /* WS_CLIPCHILDREN */)) {
+                    RECT cr = w->rect;
+                    if (cr.right > cr.left && cr.bottom > cr.top) {
+                        pixman_region32_t g;
+                        pixman_region32_init_rect(&g, cr.left, cr.top, (unsigned)(cr.right - cr.left), (unsigned)(cr.bottom - cr.top));
+                        redraw_locked(pw, &g, RDW_VALIDATE_ | RDW_NOCHILDREN_);
+                        pixman_region32_fini(&g);
+                    }
+                }
+            }
+            send_notify(hwnd, WM_PAINT, 0, 0);
+            w = tt_window_get(hwnd);
+            if (!w) return;
+        } else if (w->needs_ncpaint) {
             w->needs_ncpaint = false;
+            send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
+            w = tt_window_get(hwnd);
+            if (!w) return;
+        }
+    } else if (f & RDW_ERASENOW_) {
+        if (depth == 0 && !(f & RDW_NOCHILDREN_) && ancestor_needs_paint(w)) return;
+        if (w->needs_ncpaint) {
+            bool was_ncd = w->ncpaint_dirty;
+            w->needs_ncpaint = false;
+            w->ncpaint_dirty = false;
+            if (was_ncd) {
+                pthread_mutex_lock(&upd_lock);
+                upd_changed(w);
+                pthread_mutex_unlock(&upd_lock);
+            }
             send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
             w = tt_window_get(hwnd);
             if (!w) return;
@@ -1609,7 +1721,7 @@ static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
 static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r)
 {
     if (!h) return TRUE;
-    return tt_RedrawWindow(h, r, NULL, RDW_VALIDATE_ | RDW_NOCHILDREN_);
+    return tt_RedrawWindow(h, r, NULL, RDW_VALIDATE_);
 }
 struct WINDOWPLACEMENT_ { UINT length, flags, showCmd; POINT ptMinPosition, ptMaxPosition; RECT rcNormalPosition; };
 static_assert(sizeof(WINDOWPLACEMENT_) == 44);
@@ -1649,17 +1761,27 @@ static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr)
     }
     pthread_mutex_unlock(&placement_lock);
 }
-void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max)
+bool tt_user32::placement_restore_to_max(HWND h)
+{
+    pthread_mutex_lock(&placement_lock);
+    auto it = placement_map.find(h);
+    bool r = it != placement_map.end() && (it->second.flags & 2u /* WPF_RESTORETOMAXIMIZED */) != 0;
+    pthread_mutex_unlock(&placement_lock);
+    return r;
+}
+void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int cmd)
 {
     if (!w) return;
-    (void)was_min; (void)was_max;
     pthread_mutex_lock(&placement_lock);
     auto it = placement_map.find(w->hwnd);
-    if (w->minimized && !tt_is_child(w)) {
+    if (w->minimized) {
         placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
-        st.min_pos = (POINT){ -32000, -32000 };
-        st.has_min_pos = true;
-    } else if (w->maximized && !w->minimized) {
+        if (!tt_is_child(w)) {
+            st.min_pos = (POINT){ -32000, -32000 };
+            st.has_min_pos = true;
+        }
+        if (!was_min && !was_max) st.flags &= ~2u;   /* minimizing from normal clears WPF_RESTORETOMAXIMIZED */
+    } else if (w->maximized) {
         placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
         st.flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
         if (tt_is_child(w)) {
@@ -1667,11 +1789,9 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max)
             st.max_pos = (POINT){ -ins.left, -ins.left };
             st.has_max_pos = true;
         }
-    } else if (!w->maximized && !w->minimized) {
-        if (it != placement_map.end()) {
-            it->second.flags &= ~2u;
-            it->second.has_max_pos = false;
-        }
+    } else if (it != placement_map.end()) {
+        if (cmd == 4 /* SW_SHOWNOACTIVATE */) it->second.flags &= ~2u;
+        it->second.has_max_pos = false;
     }
     pthread_mutex_unlock(&placement_lock);
 }
@@ -1706,9 +1826,11 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!p || !tt_mem_readable(p, sizeof *p)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (p->length != sizeof *p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool had_min_pos = false;
     {
         pthread_mutex_lock(&placement_lock);
         placement_extra &st = placement_map[h];
+        had_min_pos = st.has_min_pos;
         if (p->flags & 1u /* WPF_SETMINPOSITION */) {
             st.min_pos = p->ptMinPosition;
             st.has_min_pos = true;
@@ -1716,6 +1838,7 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
             else st.flags &= ~1u;
         } else {
             st.flags &= ~1u;
+            st.has_min_pos = false;
         }
         pthread_mutex_unlock(&placement_lock);
     }
@@ -1726,7 +1849,12 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
         w->normal_rect = r;
         w->has_normal_rect = true;
     }
+    bool stay_min = w->minimized && (p->showCmd == 2 /* SW_SHOWMINIMIZED */ || p->showCmd == 6 /* SW_MINIMIZE */ || p->showCmd == 7 /* SW_SHOWMINNOACTIVE */);
     tt_ShowWindow(h, (int)p->showCmd);
+    if (stay_min && (w = tt_window_get(h)) && !w->destroyed && w->minimized && ((p->flags & 1u) || had_min_pos)) {
+        RECT mr = compute_min_rect(w);
+        tt_SetWindowPos(h, NULL, mr.left, mr.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     return TRUE;
 }
 
@@ -1867,7 +1995,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
     LONG_PTR old = get_window_long(h, idx, size, unicode);
     switch (idx) {
     case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
-        if (!v) break;    /* Windows ignores NULL WNDPROC (comctl32:animate) */
+        if (!v) { w->proc_unicode = unicode; break; }   /* Win11: NULL WNDPROC keeps proc but updates Unicode/ANSI kind */
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         WNDPROC in = proc_in(p);
@@ -1901,10 +2029,12 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w = tt_window_get(h);
         if (!w) return old;
         if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
+        if (w->style & WS_MINIMIZE) ss.styleNew |= WS_MINIMIZE;
         DWORD changed = w->style ^ ss.styleNew; RECT old_client = w->client;
         bool old_custom = w->custom_frame;
         bool prev_vis = w->visible && !w->no_redraw;
         w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED);
+        if (changed) w->needs_ncpaint = true;
         if (w->no_redraw) {
             if (w->style & WS_VISIBLE) {
                 w->no_redraw = false;
@@ -1916,7 +2046,8 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w->exstyle = fix_exstyle(w->style, w->exstyle);
         /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
          * SWP_FRAMECHANGED); scroll-bar and control style bits send no WM_NCCALCSIZE until SWP_FRAMECHANGED */
-        if (changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) {
+        if ((changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) &&
+            !((w->exstyle & 0x80000u /* WS_EX_LAYERED */) && w->lw_state == 2)) {
             WINDOWPOS ncp_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
             update_client(w, true, true, &w->rect, &old_client, &ncp_wp);

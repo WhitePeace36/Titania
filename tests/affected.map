@@ -7397,3 +7397,25 @@ src/shell32_folder.cpp         ^conf_phase1_bails_1435\b
 src/shell32_ui.cpp             ^conf_phase1_bails_1435\b
 src/misc.cpp                   ^conf_phase1_bails_1435\b
 tests/test_conf_phase1_bails_1435.c ^conf_phase1_bails_1435\b
+# Wave 1434: Win11 26100 user32:win and user32:msg conformance burn-down
+include/user.h                 ^test_user32_win_msg_1434\b
+src/user32_internal.h          ^test_user32_win_msg_1434\b
+src/user32.cpp                 ^test_user32_win_msg_1434\b
+src/user32_window.cpp          ^test_user32_win_msg_1434\b
+src/user32_geom.cpp            ^test_user32_win_msg_1434\b
+src/user32_events.cpp          ^test_user32_win_msg_1434\b
+src/user32_msg.cpp             ^test_user32_win_msg_1434\b
+src/user32_misc.cpp            ^test_user32_win_msg_1434\b
+src/user32_ext.cpp             ^test_user32_win_msg_1434\b
+src/user32_ui_ext.cpp          ^test_user32_win_msg_1434\b
+src/win32u_ext.cpp             ^test_user32_win_msg_1434\b
+src/spawn.cpp                  ^test_user32_win_msg_1434\b
+src/gdi_region.cpp             ^test_user32_win_msg_1434\b
+src/clipboard.cpp              ^test_user32_win_msg_1434\b
+src/scrollbar.cpp              ^test_user32_win_msg_1434\b
+src/stdctrls.cpp               ^test_user32_win_msg_1434\b
+src/controls.cpp               ^test_user32_win_msg_1434\b
+src/dialog.cpp                 ^test_user32_win_msg_1434\b
+src/msgbox.cpp                 ^test_user32_win_msg_1434\b
+src/user32_rawinput.cpp        ^test_user32_win_msg_1434\b
+tests/test_user32_win_msg_1434.c ^test_user32_win_msg_1434\b

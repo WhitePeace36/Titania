@@ -3450,11 +3450,13 @@ static WINAPI LRESULT tt_NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, L
     }
 }
 
+extern "C" { void tt_user32_modify_startup_flags(DWORD mask, DWORD flags); }
 static WINAPI BOOL tt_NtUserModifyUserStartupInfoFlags(DWORD mask, DWORD flags)
 {
     pthread_mutex_lock(&w32_state_lock);
     w32_startup_flags = (w32_startup_flags & ~mask) | (flags & mask);
     pthread_mutex_unlock(&w32_state_lock);
+    tt_user32_modify_startup_flags(mask, flags);
     if (uint8_t *peb = tt_current_peb()) {
         void *pp_raw = nullptr;
         if (tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) && pp_raw) {

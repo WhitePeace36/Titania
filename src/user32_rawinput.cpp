@@ -983,7 +983,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             ny = r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536);
         } else { nx = cur.x + m.dx; ny = cur.y + m.dy; }
         LONG ddx = (f & 0x8000) ? nx - cur.x : m.dx, ddy = (f & 0x8000) ? ny - cur.y : m.dy;
-        if (!w) { POINT np = { nx, ny }; w = tt_window_get(tt_GetAncestor(window_from_point(np), 2 /* GA_ROOT */)); }   /* the window under the cursor */
+        if (!w) { POINT np = { nx, ny }; if (HWND under = window_from_point(np)) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)); }   /* the window under the cursor */
         if (!(f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100)))
             pointer_record_mouse(w ? w->hwnd : nullptr, { nx, ny }, 0x1u);
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
@@ -1002,7 +1002,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             post_raw(&ri);
         }
     }
-    if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos_get()), 2 /* GA_ROOT */));
+    if (!w) { if (HWND under = window_from_point(cursor_pos_get())) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)); }
     if (!w) { pthread_mutex_lock(&input_state_lock); w = pointer_window; pthread_mutex_unlock(&input_state_lock); }
     if (!w) w = tt_window_get(active_hwnd);
     if (f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100))

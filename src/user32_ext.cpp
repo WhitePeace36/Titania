@@ -310,6 +310,7 @@ static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha
 /* UpdateLayeredWindow(Indirect): move/resize as asked, then the source bitmap becomes the window's content
  * (GTK 3 paints every window this way): ULW_ALPHA with AC_SRC_ALPHA premultiplied per-pixel alpha times the
  * constant alpha, ULW_COLORKEY a transparent colour, ULW_OPAQUE neither; dirty: only that part of the source */
+extern "C" { void tt_gdi_window_resized(HWND hwnd); void tt_set_window_pos_rgn(HWND h, bool redraw); }
 static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWORD key, const BYTE *bf, DWORD flags, const RECT *dirty, bool indirect)
 {
     tt_window *w = tt_window_get(h);
@@ -318,15 +319,25 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         ((flags & ULW_EX_NORESIZE_) && !indirect)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_ALPHA_) && !bf) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
     int cur_w = (int)(w->rect.right - w->rect.left), cur_h = (int)(w->rect.bottom - w->rect.top);
+    if (sz && (sz->cx <= 0 || sz->cy <= 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_EX_NORESIZE_) && sz && (sz->cx != cur_w || sz->cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
-    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
     typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
     bool resize = sz && !(flags & ULW_EX_NORESIZE_);
     if (pt || resize) {
-        UINT f = 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */ | (pt ? 0 : 0x0002 /* SWP_NOMOVE */) | (resize ? 0 : 0x0001 /* SWP_NOSIZE */);
-        u32<swp_t>("SetWindowPos")(h, NULL, pt ? pt->x : 0, pt ? pt->y : 0, resize ? sz->cx : 0, resize ? sz->cy : 0, f);
+        /* UpdateLayeredWindow moves/resizes silently without WM_WINDOWPOSCHANGING/CHANGED or invalidation (Win11). */
+        int nx = pt ? pt->x : (int)w->rect.left;
+        int ny = pt ? pt->y : (int)w->rect.top;
+        int ncx = resize ? sz->cx : cur_w;
+        int ncy = resize ? sz->cy : cur_h;
+        int dw = ncx - cur_w, dh = ncy - cur_h;
+        w->rect = { nx, ny, nx + ncx, ny + ncy };
+        if (dw || dh) {
+            w->client.right = std::max(w->client.left, w->client.right + dw);
+            w->client.bottom = std::max(w->client.top, w->client.bottom + dh);
+            tt_gdi_window_resized(h);
+        }
     }
     w->lw_state = 2;
     w->ulw_flags = (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_));
@@ -385,7 +396,7 @@ static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
         tt_wl_set_input_region(w->wl, has ? &in : nullptr);
         if (has) pixman_region32_fini(&in);
     }
-    if (redraw) redraw_all(h);
+    tt_set_window_pos_rgn(h, redraw != FALSE);
     return 1;
 }
 static int region_kind(const pixman_region32_t *r)
@@ -502,7 +513,7 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
         return TRUE;
     }
     if (!vis) {
-        u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0400 /* RDW_INVALIDATE | RDW_FRAME */);
+        u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0020 | 0x0400 /* RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME */);
         u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
         auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");
         if (rw > 0 && rh > 0 && pPb) pPb(dc, 0, 0, rw, rh, 0x00000042 /* BLACKNESS */);
@@ -542,22 +553,37 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
  * is locked: Titania's windows are double-buffered, the final state is what shows) */
 static pthread_mutex_t lock_update_lock = PTHREAD_MUTEX_INITIALIZER;
 static HWND locked_window;
+extern "C" void tt_gdi_lock_update_changed(HWND h);
+extern "C" bool tt_is_window_update_locked(HWND h)
+{
+    HWND lw = __atomic_load_n(&locked_window, __ATOMIC_ACQUIRE);
+    if (!lw || !h) return false;
+    for (int d = 0; h && d < 64; d++) {
+        if (h == lw) return true;
+        tt_window *w = tt_window_get(h);
+        if (!w) break;
+        h = w->parent;
+    }
+    return false;
+}
 static WINAPI BOOL tt_LockWindowUpdate(HWND h)
 {
     auto set_error = k32<void (WINAPI *)(DWORD)>("SetLastError");
     pthread_mutex_lock(&lock_update_lock);
     if (!h) {
         HWND was = locked_window;
-        locked_window = nullptr;
+        __atomic_store_n(&locked_window, nullptr, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&lock_update_lock);
+        if (was) tt_gdi_lock_update_changed(was);
         if (was && tt_window_get(was))
             u32<BOOL (WINAPI *)(HWND, const RECT *, void *, UINT)>("RedrawWindow")(was, nullptr, nullptr, 0x0001 | 0x0004 | 0x0080 | 0x0400);   /* INVALIDATE|ERASE|ALLCHILDREN|FRAME */
         return TRUE;
     }
     if (!tt_window_get(h)) { pthread_mutex_unlock(&lock_update_lock); set_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     if (locked_window && tt_window_get(locked_window)) { pthread_mutex_unlock(&lock_update_lock); return FALSE; }   /* another window is locked */
-    locked_window = h;
+    __atomic_store_n(&locked_window, h, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&lock_update_lock);
+    tt_gdi_lock_update_changed(h);
     return TRUE;
 }
 /* Windows replaces a hung window with a "not responding" ghost unless the process opts out; Titania

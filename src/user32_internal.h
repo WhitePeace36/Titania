@@ -463,6 +463,10 @@ uint64_t raw_route_word(const raw_route &r);
 extern uint32_t raw_tag[RAW_RING];
 void redraw_locked(tt_window *w, const pixman_region32_t *rgn, UINT f);
 void redraw_parent_area(tt_window *child, RECT r);
+void clip_update_tree(tt_window *w);
+void propagate_child_move_update(tt_window *w, const RECT &old_rect);
+void scroll_window_update(tt_window *w, int dx, int dy, const RECT &moved, const RECT &clip, pixman_region32_t *out_rgn);
+bool ancestor_needs_paint(const tt_window *w);
 void redraw_tree(tt_window *root);
 void erase_now(HWND h);
 bool focus_within(HWND top);
@@ -515,7 +519,9 @@ bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vec
 void activate_change(tt_window *nw, bool click_active = false);
 WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked = true);
 void placement_forget(HWND h);
-void placement_on_show(tt_window *w, bool was_min, bool was_max);
+void placement_on_show(tt_window *w, bool was_min, bool was_max, int cmd = 0);
+bool placement_restore_to_max(HWND h);
+RECT compute_min_rect(tt_window *w);
 bool placement_get_min_pos(HWND h, POINT *pt);
 extern int show_cursor_count;
 bool shown_on_screen(const tt_window *w);
@@ -562,6 +568,7 @@ WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f);
 WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l);
 WINAPI BOOL tt_SetCursorPos(int x, int y);
 WINAPI HWND tt_SetFocus(HWND h);
+HWND get_active_window(void);
 WINAPI HWND tt_SetParent(HWND h, HWND p);
 WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags);
 WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
@@ -808,7 +815,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         }
         return call(m, char_wtoa(wp), lp);
     case 0x0087: {   /* WM_GETDLGCODE: the character in lParam's MSG in the receiver's kind (Windows, Wine; review 99 L5) */
-        if (!lp || !value_char_msg(((const MSG *)lp)->message)) return call(m, wp, lp);
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(MSG)) || !value_char_msg(((const MSG *)lp)->message)) return call(m, wp, lp);
         MSG c = *(const MSG *)lp;
         if (to_uni) { WPARAM x = c.wParam; if (char_atow(c.message == WM_CHAR ? 0x0103 : c.message, &x, slot)) c.wParam = x; }   /* no lead byte kept */
         else if (!tt_cp_is_utf8(tt_acp)) {

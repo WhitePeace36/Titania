@@ -426,7 +426,7 @@ void focus_control(HWND dlg, HWND ctl)
         if (def_btn && (dlgcode(def_btn, nullptr) & DLGC_UNDEFPUSHBUTTON))
             send(def_btn, 0x00F4, 1 /* BS_DEFPUSHBUTTON */, TRUE);
     }
-    if (tcode & DLGC_HASSETSEL) send(ctl, 0x00B1 /* EM_SETSEL */, 0, -1);
+    if (tcode & DLGC_HASSETSEL) send(ctl, 0x00B1 /* EM_SETSEL */, 0, 0x7fffffff);
     set_focus(ctl);
 }
 UINT find_default(HWND dlg)
@@ -505,7 +505,10 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         HWND f = (d && d->focus && is_window(d->focus) && is_child(h, d->focus) && enabled(d->focus))
                      ? d->focus : next_tab(h, nullptr, false);
         if (!f) f = first_child_control(h);
-        if (f) focus_control(h, f);
+        if (f) {
+            if (dlgcode(f, nullptr) & DLGC_HASSETSEL) send(f, 0x00B1 /* EM_SETSEL */, 0, 0x7fffffff);
+            set_focus(f);
+        }
         return 0;
     }
     case DM_SETDEFID:
@@ -595,6 +598,33 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         FN("user32", HMENU (WINAPI *)(HINSTANCE, LPCWSTR), LoadMenuW);
         menu = LoadMenuW_(inst, t.menu ? t.menu : (LPCWSTR)(ULONG_PTR)t.menu_ord);
     }
+    /* For modal dialogs, resolve the owner by walking up while WS_CHILD (stopping at the first
+     * non-WS_CHILD ancestor, matching Windows) and disable it BEFORE CreateWindowEx
+     * (Win11: WM_CANCELMODE precedes HCBT_CREATEWND). */
+    if (modal && owner) {
+        FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
+        HWND modal_owner = owner;
+        for (int depth = 0; modal_owner && depth < 64 && (style_of(modal_owner) & (WS_CHILD_ | WS_POPUP_)) == WS_CHILD_; depth++) {
+            HWND up = GetAncestor_(modal_owner, 1 /* GA_PARENT */);
+            if (!up || up == modal_owner || !is_window(up)) break;
+            modal_owner = up;
+        }
+        if (modal_owner && enabled(modal_owner)) {
+            enable_window(modal_owner, false);
+            d->owner_disabled = true;
+            d->owner = modal_owner;
+        }
+    }
+    auto bail = [&]() -> HWND {
+        if (d->owner_disabled) {
+            HWND re = d->owner;
+            d->owner_disabled = false;
+            if (re && is_window(re)) enable_window(re, true);
+        }
+        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
+        return nullptr;
+    };
+
     /* the dialog and its controls are of the creating API's kind (DialogBox*A: ANSI, as on Windows) */
     auto CreateWindowExW_ = [d](DWORD e, LPCWSTR c, LPCWSTR t, DWORD s, int x, int y, int cx, int cy, HWND p, HMENU mn, HINSTANCE i, void *pr) {
         return tt_create_window_kind(e, c, t, s, x, y, cx, cy, p, mn, i, pr, !d->ansi);
@@ -602,7 +632,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     LPCWSTR cls = t.cls ? t.cls : t.cls_ord ? (LPCWSTR)(ULONG_PTR)t.cls_ord : (LPCWSTR)u"#32770";
     static const WCHAR empty[1] = { 0 };
     HWND h = CreateWindowExW_(ex, cls, t.title ? t.title : empty, style, x, y, w, hgt, owner, menu, inst, nullptr);
-    if (!h) return nullptr;
+    if (!h) return bail();
     if (tt_window *tw = tt_window_get(h)) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     {
         dlg_ref old_dr;
@@ -627,40 +657,8 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     }
     if (d->font) {
         send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
-        if (d->dead || !is_window(h)) return nullptr;
+        if (d->dead || !is_window(h)) return bail();
     }
-
-    /* For modal dialogs, resolve the owner by walking up while WS_CHILD (stopping at the first
-     * non-WS_CHILD ancestor, matching Windows) and disable it BEFORE WM_INITDIALOG. */
-    if (modal && owner) {
-        FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
-        HWND modal_owner = owner;
-        for (int depth = 0; modal_owner && depth < 64 && (style_of(modal_owner) & (WS_CHILD_ | WS_POPUP_)) == WS_CHILD_; depth++) {
-            HWND up = GetAncestor_(modal_owner, 1 /* GA_PARENT */);
-            if (!up || up == modal_owner || !is_window(up)) break;
-            modal_owner = up;
-        }
-        if (modal_owner && enabled(modal_owner) && modal_owner != h) {
-            enable_window(modal_owner, false);
-            if (d->dead || !is_window(h)) {
-                if (is_window(modal_owner)) enable_window(modal_owner, true);
-                if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
-                return nullptr;
-            }
-            d->owner_disabled = true;
-            d->owner = modal_owner;
-        }
-    }
-
-    auto bail = [&]() -> HWND {
-        if (d->owner_disabled) {
-            HWND re = d->owner;
-            d->owner_disabled = false;
-            if (re && is_window(re)) enable_window(re, true);
-        }
-        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
-        return nullptr;
-    };
 
     /* the controls */
     bool made_child = false;
@@ -903,13 +901,8 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
     d->owner_disabled = false;
     tt_window *tw = tt_window_get(h);
     HWND reenable = tw ? (tw->parent ? tw->parent : tw->owner) : nullptr;
-    if (reenable && is_window(reenable)) {
-        enable_window(reenable, true);   /* before hiding: focus returns to the owner */
-        FN("user32", HWND (WINAPI *)(void), GetActiveWindow);
-        FN("user32", HWND (WINAPI *)(HWND), SetActiveWindow);
-        if (GetActiveWindow_ && SetActiveWindow_ && GetActiveWindow_() == h)
-            SetActiveWindow_(reenable);
-    }
+    if (reenable && is_window(reenable))
+        enable_window(reenable, true);   /* before hiding: ShowWindow(SW_HIDE) returns activation to the owner */
     if (!d->dead && is_window(h)) {
         show_window(h, 0 /* SW_HIDE */);
         if (!d->dead && is_window(h)) {
@@ -944,7 +937,7 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
             HWND n = next_group(dlg, focus, m->wParam == 0x25 || m->wParam == 0x26);
             if (n && n != focus) {
                 focus_control(dlg, n);
-                if ((dlgcode(n, nullptr) & DLGC_RADIOBUTTON) && (style_of(n) & 0xF) == 9 /* BS_AUTORADIOBUTTON */) send(n, 0x00F5 /* BM_CLICK */, 0, 0);
+                if ((dlgcode(n, m) & DLGC_RADIOBUTTON) && (style_of(n) & 0xF) == 9 /* BS_AUTORADIOBUTTON */) send(n, 0x00F5 /* BM_CLICK */, 0, 0);
             }
             return TRUE;
         }
