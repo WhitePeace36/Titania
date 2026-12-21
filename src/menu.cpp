@@ -82,6 +82,7 @@ __attribute__((constructor)) static void menu_lock_region(void) { tt_mutex_regio
 int menu_trackers;                   /* open menu loops and other menu_holds; destroyed menus wait in menu_graveyard until none is left */
 std::vector<menu *> menu_graveyard;
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */
+std::vector<uint32_t> menu_free_slots;
 }
 #define MF_BYPOSITION_ 0x400
 #define MF_POPUP_ 0x10
@@ -190,10 +191,15 @@ static bool menu_alive(menu *m)
 static MenuRef new_menu(bool popup)
 {
     tt::ScopedLock l(menu_lock);
-    size_t idx = 0;
-    while (idx < menu_slots.size() && menu_slots[idx].m) idx++;
-    if (idx >= MAX_MENU_HANDLES) return {};
-    if (idx == menu_slots.size()) menu_slots.push_back({});
+    size_t idx;
+    if (!menu_free_slots.empty()) {
+        idx = menu_free_slots.back();
+        menu_free_slots.pop_back();
+    } else {
+        idx = menu_slots.size();
+        if (idx >= MAX_MENU_HANDLES) return {};
+        menu_slots.push_back({});
+    }
     uint8_t gen = (uint8_t)((menu_slots[idx].gen + 1u) & 0x7Fu);
     if (!gen) gen = 1;
     menu *m = new menu();
@@ -216,6 +222,7 @@ static menu *claim_menu(HMENU h)
     menu *m = menu_slots[idx].m;
     if (!m || m->handle != h) return nullptr;
     menu_slots[idx].m = nullptr;
+    menu_free_slots.push_back((uint32_t)idx);
     return m;
 }
 /* the submenu an item opens; stays locked by the parent item even after DestroyMenu(sub) (caller holds menu_lock) */

@@ -1201,15 +1201,48 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
     }
     return o;
 }
-static WINAPI ULONG_PTR tt_GetClassLongPtrW(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR)); }
-static WINAPI ULONG_PTR tt_GetClassLongPtrA(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR), false); }
-static WINAPI DWORD tt_GetClassLongA(HWND h, int idx) { return (DWORD)get_class_long(h, idx, 4, false); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI __attribute__((noinline, cold)) ULONG_PTR get_class_long_slow(HWND h, int idx, int size, bool unicode)
+{
+    return get_class_long(h, idx, size, unicode);
+}
+static inline __attribute__((always_inline)) ULONG_PTR get_class_long_fast(HWND h, int idx, int size, bool unicode)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return get_class_long_slow(h, idx, size, unicode);
+    tt_class *c = w->cls;
+    if (idx >= 0) {
+        if (__builtin_expect((int64_t)idx + (int64_t)size > (int64_t)c->cls_extra, 0))
+            return get_class_long_slow(h, idx, size, unicode);
+        ULONG_PTR v = 0;
+        memcpy(&v, c->extra + idx, (size_t)size);
+        return v;
+    }
+    switch (idx) {
+    case -12: return (ULONG_PTR)c->cursor;
+    case -14: return (ULONG_PTR)c->icon;
+    case -34: return (ULONG_PTR)(c->icon_sm ? c->icon_sm : c->icon_sm_intern);
+    case -10: return (ULONG_PTR)c->background;
+    case -26: return c->style;
+    case -18: return (ULONG_PTR)c->wnd_extra;
+    case -20: return (ULONG_PTR)c->cls_extra;
+    case -32: return c->atom;
+    case -8: { ULONG_PTR mn = unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a; return (mn >> 16) ? mn : 0; }
+    case -16: if (c->inst) return (ULONG_PTR)c->inst; if (!c->system) return 0; return get_class_long_slow(h, idx, size, unicode);
+    default: return get_class_long_slow(h, idx, size, unicode);
+    }
+}
+static WINAPI TT_NOSP ULONG_PTR tt_GetClassLongPtrW(HWND h, int idx) { return get_class_long_fast(h, idx, sizeof(ULONG_PTR), true); }
+static WINAPI TT_NOSP ULONG_PTR tt_GetClassLongPtrA(HWND h, int idx) { return get_class_long_fast(h, idx, sizeof(ULONG_PTR), false); }
+static WINAPI TT_NOSP DWORD tt_GetClassLongA(HWND h, int idx) { return (DWORD)get_class_long_fast(h, idx, 4, false); }
 static WINAPI ULONG_PTR tt_SetClassLongPtrA(HWND h, int idx, LONG_PTR v) { return set_class_long(h, idx, v, sizeof(ULONG_PTR), false); }
 static WINAPI DWORD tt_SetClassLongA(HWND h, int idx, LONG v) { return (DWORD)set_class_long(h, idx, v, 4, false); }
 static WINAPI ULONG_PTR tt_SetClassLongPtrW(HWND h, int idx, LONG_PTR v) { return set_class_long(h, idx, v, sizeof(ULONG_PTR)); }
-static WINAPI DWORD tt_GetClassLongW(HWND h, int idx) { return (DWORD)get_class_long(h, idx, 4); }
+static WINAPI TT_NOSP DWORD tt_GetClassLongW(HWND h, int idx) { return (DWORD)get_class_long_fast(h, idx, 4, true); }
 static WINAPI DWORD tt_SetClassLongW(HWND h, int idx, LONG v) { return (DWORD)set_class_long(h, idx, v, 4); }
-static WINAPI WORD tt_GetClassWord(HWND h, int idx) { return (WORD)get_class_long(h, idx, 2); }
+static WINAPI TT_NOSP WORD tt_GetClassWord(HWND h, int idx) { return (WORD)get_class_long_fast(h, idx, 2, true); }
 static WINAPI WORD tt_SetClassWord(HWND h, int idx, WORD v) { if (idx < 0) { tt_set_last_error(1413); return 0; } return (WORD)set_class_long(h, idx, v, 2); }
 
 /* ------------------------------------------------------------------ monitors */

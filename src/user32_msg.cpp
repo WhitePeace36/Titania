@@ -1326,7 +1326,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
     }
     return peek_message_w_slow(m, h, a, b, flags);
 }
-static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
+static WINAPI __attribute__((noinline)) BOOL get_message_w_wait(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
     if (!m) { tt_set_last_error(998 /* ERROR_NOACCESS */); return -1; }
@@ -1352,6 +1352,14 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
 }
+static WINAPI TT_NOSP BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
+{
+    if (__builtin_expect(!m || h != NULL, 0))
+        return get_message_w_wait(m, h, a, b);
+    if (__builtin_expect(tt_PeekMessageW(m, NULL, a, b, PM_REMOVE), 1))
+        return m->message != WM_QUIT;
+    return get_message_w_wait(m, NULL, a, b);
+}
 /* the A forms: characters in the ANSI code page, a double-byte one as two WM_CHARs (bug: aliases of the
  * W functions; the queue held whatever post_chars had guessed for the window) */
 static WINAPI __attribute__((noinline, cold)) BOOL ms_get_trail_take(MSG *m, HWND h, UINT a, UINT b, bool remove)
@@ -1374,7 +1382,7 @@ static WINAPI TT_NOSP BOOL tt_PeekMessageA(MSG *m, HWND h, UINT a, UINT b, UINT 
         ms_msg_wtoa(m, (flags & PM_REMOVE) != 0);
     return TRUE;
 }
-static WINAPI BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
+static WINAPI TT_NOSP BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
 {
     if (__builtin_expect(get_trail.message != 0, 0) && ms_get_trail_take(m, h, a, b, true)) return TRUE;
     BOOL r = tt_GetMessageW(m, h, a, b);

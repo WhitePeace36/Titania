@@ -19,7 +19,9 @@
  *    descriptions and palettes complete the API.
  */
 #include "gdi.h"
+#include <queue>
 #include <string>
+#include <unordered_map>
 #include <math.h>
 #include <string.h>
 
@@ -53,6 +55,8 @@ struct gdi_mf {
     bytes d;                     /* the records (EMF: after the header written at close) */
     DWORD nrec = 0, maxrec = 0;  /* maxrec: the longest WMF record in words */
     std::vector<HGDIOBJ> objs;   /* the object table (WMF index / EMF index - 1); nullptr = free */
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> free_slots;
+    std::unordered_map<HGDIOBJ, size_t> obj_map;
     size_t maxobjs = 0;
     RECT bounds = { 0x7FFFFFFF, 0x7FFFFFFF, (LONG)0x80000000, (LONG)0x80000000 };
     RECT frame = {}; bool have_frame = false;
@@ -100,16 +104,38 @@ int stock_index(HGDIOBJ h)
     for (int i = 0; i <= 19; i++) if (GetStockObject_(i) == h) return i;
     return -1;
 }
+size_t mf_alloc_slot(gdi_mf *m)
+{
+    while (!m->free_slots.empty()) {
+        size_t s = m->free_slots.top();
+        m->free_slots.pop();
+        if (s < m->objs.size() && !m->objs[s]) return s;
+    }
+    size_t s = m->objs.size();
+    m->objs.push_back(nullptr);
+    if (m->objs.size() > m->maxobjs) m->maxobjs = m->objs.size();
+    return s;
+}
+void mf_free_slot(gdi_mf *m, size_t s)
+{
+    if (s >= m->objs.size()) return;
+    HGDIOBJ prev = m->objs[s];
+    if (prev) {
+        auto it = m->obj_map.find(prev);
+        if (it != m->obj_map.end() && it->second == s) m->obj_map.erase(it);
+        m->objs[s] = nullptr;
+    }
+    m->free_slots.push(s);
+}
 /* the object's slot in the table, creating it in the metafile first */
 int object_slot(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
 {
     gdi_mf *m = dc->mf;
-    for (size_t i = 0; i < m->objs.size(); i++) if (m->objs[i] == h) return (int)i;
-    size_t slot = 0;
-    while (slot < m->objs.size() && m->objs[slot]) slot++;
-    if (slot == m->objs.size()) m->objs.push_back(nullptr);
+    auto it = m->obj_map.find(h);
+    if (it != m->obj_map.end() && it->second < m->objs.size() && m->objs[it->second] == h) return (int)it->second;
+    size_t slot = mf_alloc_slot(m);
     m->objs[slot] = h;
-    if (m->objs.size() > m->maxobjs) m->maxobjs = m->objs.size();
+    m->obj_map[h] = slot;
     size_t s;
     uint32_t ei = (uint32_t)slot + 1;
     switch (o->type) {
@@ -193,7 +219,7 @@ int object_slot(gdi_dc *dc, HGDIOBJ h, gdi_obj *o)
         }
         break;
     }
-    default: m->objs[slot] = nullptr; return -1;
+    default: mf_free_slot(m, slot); return -1;
     }
     end(m, s);
     return (int)slot;
@@ -454,10 +480,7 @@ void tt_mf_clip_rgn(gdi_dc *dc, const pixman_region32_t *rgn, int mode)
     int n = 0;
     const pixman_box32_t *boxes = pixman_region32_rectangles(const_cast<pixman_region32_t *>(rgn), &n);
     const pixman_box32_t *ext = pixman_region32_extents(const_cast<pixman_region32_t *>(rgn));
-    size_t slot = 0;
-    while (slot < m->objs.size() && m->objs[slot]) slot++;
-    if (slot == m->objs.size()) m->objs.push_back(nullptr);
-    if (m->objs.size() > m->maxobjs) m->maxobjs = m->objs.size();
+    size_t slot = mf_alloc_slot(m);
     /* group sorted boxes into horizontal scans */
     struct scan_t { int y1, y2; std::vector<std::pair<int, int>> xs; };
     std::vector<scan_t> scans;
@@ -486,6 +509,7 @@ void tt_mf_clip_rgn(gdi_dc *dc, const pixman_region32_t *rgn, int mode)
     end(m, s);
     begin(m, 0, 0x012D /* META_SELECTOBJECT */, &s); put16(m->d, (int)slot); end(m, s);
     begin(m, 0, 0x01F0 /* META_DELETEOBJECT */, &s); put16(m->d, (int)slot); end(m, s);
+    mf_free_slot(m, slot);
 }
 void tt_mf_pixel(gdi_dc *dc, int x, int y, COLORREF c)
 {
@@ -1071,14 +1095,11 @@ void tt_mf_dc_color(gdi_dc *dc, bool pen, COLORREF c)
     size_t s;
     if (slot_ref >= 0) {
         begin(m, 40 /* EMR_DELETEOBJECT */, 0, &s); put32(m->d, (uint32_t)slot_ref + 1); end(m, s);
-        if ((size_t)slot_ref < m->objs.size()) m->objs[(size_t)slot_ref] = nullptr;
+        mf_free_slot(m, (size_t)slot_ref);
         slot_ref = -1;
     }
-    size_t slot = 0;
-    while (slot < m->objs.size() && m->objs[slot]) slot++;
-    if (slot == m->objs.size()) m->objs.push_back(nullptr);
+    size_t slot = mf_alloc_slot(m);
     m->objs[slot] = (HGDIOBJ)(uintptr_t)(pen ? 2 : 1);   /* sentinel reserving slot for DC_PEN/DC_BRUSH */
-    if (m->objs.size() > m->maxobjs) m->maxobjs = m->objs.size();
     slot_ref = (int)slot;
     uint32_t ei = (uint32_t)slot + 1;
     if (pen) {
@@ -1116,12 +1137,14 @@ void tt_mf_object_deleted(HGDIOBJ h)
     for (gdi_mf *m : live) {
         gdi_dc *mdc = m->hdc ? gdi_get_dc(m->hdc) : nullptr;
         if (!m->emf && mdc && (mdc->s.pen == h || mdc->s.brush == h || mdc->s.font == h || mdc->s.palette == h)) continue;
-        for (size_t i = 0; i < m->objs.size(); i++) if (m->objs[i] == h) {
+        auto it = m->obj_map.find(h);
+        if (it != m->obj_map.end() && it->second < m->objs.size() && m->objs[it->second] == h) {
+            size_t i = it->second;
             size_t s;
             if (m->emf) { begin(m, 40, 0, &s); put32(m->d, (uint32_t)i + 1); }
             else { begin(m, 0, 0x01F0, &s); put16(m->d, (int)i); }
             end(m, s);
-            m->objs[i] = nullptr;
+            mf_free_slot(m, i);
         }
     }
 }

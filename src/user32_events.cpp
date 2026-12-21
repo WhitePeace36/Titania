@@ -206,7 +206,38 @@ static LRESULT class_name_index(const tt_window *w)
     for (const auto &e : table) if (!wcscmp_ci(w->cls->name, (const WCHAR *)e.name)) return 0x10000 + e.idx;
     return 0;
 }
-LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static constexpr bool def_wndproc_is_handled(UINT m)
+{
+    switch (m) {
+    case WM_ACTIVATE: case 0x000B: case WM_SETTEXT: case WM_GETTEXT: case WM_GETTEXTLENGTH:
+    case WM_PAINT: case WM_CLOSE: case 0x0011: case WM_ERASEBKGND: case WM_SHOWWINDOW:
+    case 0x0019: case 0x001F: case WM_SETCURSOR: case WM_MOUSEACTIVATE_: case 0x003D:
+    case WM_WINDOWPOSCHANGING: case WM_WINDOWPOSCHANGED: case 0x0055: case 0x007B:
+    case 0x007F: case 0x0080: case WM_NCCREATE: case WM_NCCALCSIZE: case WM_NCHITTEST:
+    case 0x0085: case WM_NCACTIVATE:
+    case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A5: case 0x00A6:
+    case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_SYSCHAR:
+    case 0x010D: case 0x010E: case 0x010F: case WM_SYSCOMMAND:
+    case 0x0132: case 0x0133: case 0x0134: case 0x0135: case 0x0136: case 0x0137: case 0x0138:
+    case WM_RBUTTONUP: case 0x0240: case 0x024B:
+    case 0x0281: case 0x0282: case 0x0283: case 0x0285: case 0x0286: case 0x0290: case 0x0291:
+    case 0x0317:
+        return true;
+    default:
+        return false;
+    }
+}
+struct def_msg_mask_t { uint64_t bits[13]; };
+static constexpr def_msg_mask_t def_msg_mask = []() {
+    def_msg_mask_t t = {};
+    for (UINT m = 0; m <= 0x0317u; m++)
+        if (def_wndproc_is_handled(m)) t.bits[m >> 6] |= 1ull << (m & 63u);
+    return t;
+}();
+static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
@@ -481,7 +512,15 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     }
     return 0;
 }
-LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
+LRESULT WINAPI TT_NOSP tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return def_wndproc_w_slow(h, m, wp, lp);
+    if (__builtin_expect(m <= 0x0317u && ((def_msg_mask.bits[m >> 6] >> (m & 63u)) & 1ull), 0))
+        return def_wndproc_w_slow(h, m, wp, lp);
+    return 0;
+}
+static WINAPI __attribute__((noinline)) LRESULT def_wndproc_a_slow(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (m == WM_GETTEXT) return title_text_a(h, (LPSTR)lp, (int)wp);
@@ -518,7 +557,15 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp
         tt_PostMessageA(h, WM_CHAR, wp & 0xFF, lp);
         return 0;
     }
-    return tt_DefWindowProcW(h, m, wp, lp);
+    return def_wndproc_w_slow(h, m, wp, lp);
+}
+LRESULT WINAPI TT_NOSP tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) return def_wndproc_w_slow(h, m, wp, lp);
+    if (__builtin_expect(m <= 0x0317u && ((def_msg_mask.bits[m >> 6] >> (m & 63u)) & 1ull), 0))
+        return def_wndproc_a_slow(h, m, wp, lp);
+    return 0;
 }
 /* CallWindowProcA/W: a procedure handle (GetWindowLongPtr of a procedure of the other kind) names the
  * procedure and its kind; a plain pointer is taken to be of the caller's kind. The message is translated

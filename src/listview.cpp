@@ -27,6 +27,7 @@
 #include "merge_sort.h"
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace tt_ui;
@@ -547,6 +548,7 @@ struct listview : tt::ctl_base {
     LVINSERTMARK_ mark_im = { sizeof(LVINSERTMARK_), 0, -1, 0 };
     COLORREF mark_color = 0;
     std::vector<lv_group> groups;      /* LVM_INSERTGROUP order */
+    std::unordered_map<int, int> group_idx;   /* group id -> first index in groups */
     bool group_view = false, gl_dirty = true;
     bool group_list = false;           /* Windows makes its group list at the first insert and frees it in LVM_REMOVEALLGROUPS */
     lv_layout gl;
@@ -718,7 +720,16 @@ int rows_per_column(listview *v) { RECT c; client_rect(v->hwnd, &c); int n = (c.
 int cells_per_row(listview *v, int cw) { RECT c; client_rect(v->hwnd, &c); int n = (c.right - c.left) / (cw > 0 ? cw : 1); return n > 0 ? n : 1; }
 /* ---- group view: groups in their order, each a header band and its items; list views show no groups */
 bool grouped(listview *v) { return v->group_view && !owner_data(v) && view(v) != LV_LIST; }
-int group_index(listview *v, int id) { for (size_t k = 0; k < v->groups.size(); k++) if (v->groups[k].id == id) return (int)k; return -1; }
+void rebuild_group_idx(listview *v)
+{
+    v->group_idx.clear();
+    for (size_t k = 0; k < v->groups.size(); k++) v->group_idx.try_emplace(v->groups[k].id, (int)k);
+}
+int group_index(listview *v, int id)
+{
+    auto it = v->group_idx.find(id);
+    return it != v->group_idx.end() ? it->second : -1;
+}
 int group_header_h(listview *v) { return lv_font_height(v) + 10; }
 int group_w(listview *v) { RECT c; client_rect(v->hwnd, &c); int t = view(v) == LV_REPORT ? total_width(v) : 0; return t > c.right ? t : (int)c.right; }
 const lv_layout &glayout(listview *v)
@@ -1285,8 +1296,12 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     DWORD s = lv_style(v);
     if ((s & (LVS_SORTASCENDING | LVS_SORTDESCENDING)) && !it.cb) {   /* sorted lists place by text */
         bool desc = s & LVS_SORTDESCENDING;
-        at = 0;
-        while (at < n) { int c = ci_compare(it.text, v->items[(size_t)at].text); if (desc ? c > 0 : c < 0) break; at++; }
+        auto pos = std::upper_bound(v->items.begin(), v->items.end(), it.text,
+            [&](const std::u16string &val, const lv_item &elem) {
+                int c = ci_compare(val, elem.text);
+                return desc ? c > 0 : c < 0;
+            });
+        at = (int)(pos - v->items.begin());
     }
     it.id = v->next_item_id++;
     v->items.insert(v->items.begin() + at, it);
@@ -2190,7 +2205,11 @@ int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullp
         at = found ? group_index(v, before) : -1;
     }
     if (at < 0 || at > (int)v->groups.size()) at = (int)v->groups.size();
+    bool at_end = (at == (int)v->groups.size());
+    int new_id = gr.id;
     v->groups.insert(v->groups.begin() + at, std::move(gr));
+    if (at_end) v->group_idx.try_emplace(new_id, at);
+    else rebuild_group_idx(v);
     v->group_list = true;
     groups_changed(v);
     return at;
@@ -2206,7 +2225,9 @@ int set_group(listview *v, int id, const void *p)
     if ((g.mask & LVGF_GROUPID) && g.iGroupId != id) {   /* a new id: its items go with it */
         if (group_index(v, g.iGroupId) >= 0) return -1;
         for (lv_item &it : v->items) if (it.group == id) it.group = g.iGroupId;
-        v->groups[(size_t)gi].id = id = g.iGroupId;
+        v->groups[(size_t)gi].id = g.iGroupId;
+        rebuild_group_idx(v);
+        id = g.iGroupId;
     }
     apply_group(v->groups[(size_t)gi], g, n == sizeof g);
     groups_changed(v);
@@ -2247,6 +2268,7 @@ int remove_group(listview *v, int id)
     int gi = group_index(v, id);
     if (gi < 0) return -1;
     v->groups.erase(v->groups.begin() + gi);
+    rebuild_group_idx(v);
     for (lv_item &it : v->items) if (it.group == id) it.group = I_GROUPIDNONE;
     groups_changed(v);
     return gi;
@@ -2261,9 +2283,21 @@ bool sort_groups(listview *v, group_compare_t cmp, void *data)
     /* the callbacks may have added or removed groups: the survivors in sorted order, new ones after them */
     std::vector<lv_group> out;
     out.reserve(v->groups.size());
-    for (int id : ids) { int gi = group_index(v, id); if (gi >= 0) { out.push_back(std::move(v->groups[(size_t)gi])); v->groups.erase(v->groups.begin() + gi); } }
-    for (lv_group &g : v->groups) out.push_back(std::move(g));
+    std::vector<uint8_t> taken(v->groups.size(), 0);
+    for (int id : ids) {
+        int gi = group_index(v, id);
+        if (gi >= 0 && !taken[(size_t)gi]) {
+            taken[(size_t)gi] = 1;
+            out.push_back(std::move(v->groups[(size_t)gi]));
+        } else if (gi >= 0) {
+            for (size_t k = (size_t)gi + 1; k < v->groups.size(); k++) {
+                if (!taken[k] && v->groups[k].id == id) { taken[k] = 1; out.push_back(std::move(v->groups[k])); break; }
+            }
+        }
+    }
+    for (size_t k = 0; k < v->groups.size(); k++) if (!taken[k]) out.push_back(std::move(v->groups[k]));
     v->groups.swap(out);
+    rebuild_group_idx(v);
     groups_changed(v);
     return true;
 }
@@ -3038,7 +3072,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1099: return get_group(v, (int)wp, (void *)lp);                                    /* LVM_GETGROUPINFOBYINDEX */
     case 0x1096: return remove_group(v, (int)wp);                                             /* LVM_REMOVEGROUP */
     case 0x10A0:                                                                               /* LVM_REMOVEALLGROUPS: the items stay, without groups */
-        v->groups.clear(); v->group_list = false;
+        v->groups.clear(); v->group_idx.clear(); v->group_list = false;
         for (lv_item &it : v->items) if (it.group != I_GROUPIDCALLBACK) it.group = I_GROUPIDNONE;
         groups_changed(v);
         return 1;

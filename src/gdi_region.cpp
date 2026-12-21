@@ -700,24 +700,22 @@ void gdi_window_destroyed(tt_window *w)
      * detach cross-thread racing DCs so concurrent GetClipBox sees NULLREGION instead of ERROR */
     pthread_t cur_thr = pthread_self();
     std::vector<gdi_dc *> dead_cache;
-    for (gdi_obj *o : table)
-        if (o && o->type == G_DC) {
-            gdi_dc *dc = static_cast<gdi_dc *>(o);
-            if (dc->kind == 1 && dc->hwnd == w->hwnd) {
-                if (pthread_equal(dc->owner_thread, cur_thr)) dead_cache.push_back(dc);
-                else {
-                    dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
-                    if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
-                    if (dc->visrgn) pixman_region32_clear(dc->visrgn);
-                }
+    for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) {
+        if (dc->hwnd == w->hwnd) {
+            if (pthread_equal(dc->owner_thread, cur_thr)) dead_cache.push_back(dc);
+            else {
+                dc->hwnd = nullptr; dc->surface = default_bitmap; dc->in_paint = false;
+                if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
+                if (dc->visrgn) pixman_region32_clear(dc->visrgn);
             }
         }
+    }
     for (gdi_dc *dc : dead_cache) dc_free(dc);
     for (size_t i = 0; i < surfaces.size(); i++) if (surfaces[i].top == w->hwnd) {
         /* a DC another thread got before the window went (GetDCEx, not yet released) draws into nothing from now
          * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
-        for (gdi_obj *o : table)
-            if (o && o->type == G_DC && static_cast<gdi_dc *>(o)->surface == surfaces[i].bmp) static_cast<gdi_dc *>(o)->surface = default_bitmap;
+        for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
+            if (dc->surface == surfaces[i].bmp) dc->surface = default_bitmap;
         delete surfaces[i].bmp; surfaces.erase(surfaces.begin() + (long)i); break;
     }
 }
@@ -950,11 +948,8 @@ extern "C" void tt_gdi_window_resized(HWND hwnd)
     gdi_guard g;
     /* Re-place active window DCs on resize: keeps the surface valid, preserves explicit BeginPaint
      * update clip (dce.c:417), and lets full-client BeginPaint expand to the new client rect (dce.c:428). */
-    for (gdi_obj *o : table)
-        if (o && o->type == G_DC) {
-            gdi_dc *dc = static_cast<gdi_dc *>(o);
-            if (dc->kind == 1 && dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_);
-        }
+    for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
+        if (dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_);
 }
 static WINAPI HDC tt_GetDC(HWND h) { return window_dc(h, false); }
 static WINAPI HDC tt_GetWindowDC(HWND h) { return window_dc(h, true); }
@@ -1088,7 +1083,7 @@ static WINAPI BOOL tt_GdiFlush(void)
     std::vector<pending_present> jobs;
     {
         gdi_guard g;
-        for (gdi_obj *o : table) if (o && o->type == G_DC) { gdi_dc *dc = static_cast<gdi_dc *>(o); if (dc->kind == 1) collect_present_locked(dc, jobs); }
+        for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) collect_present_locked(dc, jobs);
     }
     dispatch_presents(jobs);
     return TRUE;

@@ -72,6 +72,7 @@ struct icon_obj {
 };
 pthread_mutex_t icons_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<icon_obj *> icons;                /* handle = my_icon_base + 4 * index */
+std::vector<uint32_t> icon_free_slots;        /* O(1) free-list under icons_lock */
 uint64_t icon_next_gen = 0;                   /* under icons_lock: monotonic generation across slot reuse */
 std::atomic<uint64_t> icon_epoch{ 1 };        /* bumped on add/destroy so SetCursor skips locking when unchanged */
 constexpr uintptr_t ICON_BASE = 0x00E00000;
@@ -236,20 +237,38 @@ static bool shm_read_foreign(HICON h, shm_cursor_slot *out)
     return false;
 }
 
+static bool icon_alloc_slot_locked(icon_obj *o, size_t *out_idx)
+{
+    size_t i;
+    if (!icon_free_slots.empty()) {
+        i = icon_free_slots.back();
+        icon_free_slots.pop_back();
+    } else {
+        i = icons.size();
+        if (i >= ICON_STRIDE / 4u) return false;
+        icons.push_back(nullptr);
+    }
+    o->gen = ++icon_next_gen;
+    icons[i] = o;
+    *out_idx = i;
+    return true;
+}
+static inline void icon_clear_slot_locked(size_t i)
+{
+    icons[i] = nullptr;
+    icon_free_slots.push_back((uint32_t)i);
+}
 HICON add_icon(icon_obj *o)
 {
     shm_cur_get();
     pthread_mutex_lock(&icons_lock);
     size_t i = 0;
-    while (i < icons.size() && icons[i]) i++;
-    if (i >= ICON_STRIDE / 4u) {
+    if (!icon_alloc_slot_locked(o, &i)) {
         pthread_mutex_unlock(&icons_lock);
         delete o;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    o->gen = ++icon_next_gen;
-    if (i == icons.size()) icons.push_back(o); else icons[i] = o;
     HICON h = icon_handle(i);
     o->shm_slot = shm_publish(h, o);
     icon_epoch.fetch_add(1, std::memory_order_release);
@@ -267,7 +286,7 @@ static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frame
             if (fi < icons.size() && icons[fi]) {
                 icon_obj *fo = icons[fi];
                 inval.push_back({ (uintptr_t)fh, fo->gen });
-                icons[fi] = nullptr;
+                icon_clear_slot_locked(fi);
                 cleared = true;
                 if (--fo->refs == 0) del_frames.push_back(fo);
             }
@@ -682,7 +701,7 @@ void drop_temp(HICON h)
     if (o) {
         shm_unpublish(o->shm_slot);
         o->shm_slot = -1;
-        icons[i] = nullptr;
+        icon_clear_slot_locked(i);
         if (--o->refs == 0) del = o;
     }
     pthread_mutex_unlock(&icons_lock);
@@ -1069,7 +1088,7 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
                 gone_gen = o->gen;
                 shm_unpublish(o->shm_slot);
                 o->shm_slot = -1;
-                icons[idx] = nullptr;
+                icon_clear_slot_locked(idx);
                 detach_frames_locked(o, del_frames, inval);
                 icon_epoch.fetch_add(1, std::memory_order_release);
                 if (--o->refs == 0) del = o;
@@ -1115,7 +1134,7 @@ static WINAPI BOOL destroy(HICON h)
         gone_gen = o->gen;
         shm_unpublish(o->shm_slot);
         o->shm_slot = -1;
-        icons[idx] = nullptr;
+        icon_clear_slot_locked(idx);
         detach_frames_locked(o, del_frames, inval);
         icon_epoch.fetch_add(1, std::memory_order_release);
         if (--o->refs == 0) del = o;
@@ -1513,15 +1532,12 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
                 fo->alpha = src.alpha;
                 fo->shared = true;
                 size_t slot = 0;
-                while (slot < icons.size() && icons[slot]) slot++;
-                if (slot >= ICON_STRIDE / 4u) {
+                if (!icon_alloc_slot_locked(fo, &slot)) {
                     pthread_mutex_unlock(&icons_lock);
                     delete fo;
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                     return nullptr;
                 }
-                fo->gen = ++icon_next_gen;
-                if (slot == icons.size()) icons.push_back(fo); else icons[slot] = fo;
                 icon_epoch.fetch_add(1, std::memory_order_release);
                 fh = icon_handle(slot);
                 o->frame_handles[fi] = fh;

@@ -4,6 +4,7 @@
 #include "proclist.h"
 #include "security_internal.h"
 #include "util/guest_probe.h"
+#include "util/rwlock.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -103,7 +104,7 @@ user_handle user_handles[64] = {
     { true, 0, 0, 0x000F037Fu },
     { true, 1, 0, 0x000F01FFu },
 };
-pthread_mutex_t user_objects_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t user_objects_lock = PTHREAD_RWLOCK_INITIALIZER;
 pthread_once_t user_objects_once = PTHREAD_ONCE_INIT;
 HANDLE process_winsta = (HANDLE)(uintptr_t)0x4E00;
 HANDLE input_desktop_handle = (HANDLE)(uintptr_t)0x4E01;
@@ -128,7 +129,7 @@ void user_objects_init_once(void)
         gsi(&si);
         if (si.desktop && si.desktop[0]) {
             if (char *u = tt_w2u(si.desktop, -1)) {
-                tt::ScopedLock l(user_objects_lock);
+                tt::ScopedWrLock l(user_objects_lock);
                 if (char *bs = strchr(u, '\\')) {
                     *bs = 0;
                     if (u[0]) {
@@ -397,7 +398,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             return NULL;
         }
     }
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *pws = user_handle_locked(process_winsta);
     int cur_ws = (pws && !user_objects[pws->obj].desktop) ? pws->obj : 0;
     int free_obj = -1;
@@ -439,7 +440,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
 bool tt_user_object_name(HANDLE h, bool *desktop, char *name, size_t n, DWORD *access, int *refs)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) return false;
     user_object *o = &user_objects[uh->obj];
@@ -450,13 +451,13 @@ bool tt_user_object_name(HANDLE h, bool *desktop, char *name, size_t n, DWORD *a
 static WINAPI HANDLE tt_GetProcessWindowStation(void)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     return process_winsta;
 }
 static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_object *o = user_obj_locked(h);
     if (!o || o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     process_winsta = h;
@@ -467,14 +468,14 @@ static WINAPI HANDLE tt_GetThreadDesktop(DWORD t)
     ensure_user_objects_init();
     uint64_t ser = find_live_thread_serial_desk(t);
     if (!ser) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     return thread_desktop_locked(ser);
 }
 void tt_user32::desktop_thread_exit(tt_thread *t)
 {
     if (!t) return;
     uint64_t ser = t->serial;
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     thread_desktops.erase(std::remove_if(thread_desktops.begin(), thread_desktops.end(), [&](const auto &e) {
         return e.first == ser;
     }), thread_desktops.end());
@@ -483,9 +484,9 @@ int tt_user32::get_input_desktop_obj(void)
 {
     if (__builtin_expect(!__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 1)) return 1;
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     if (input_desktop_obj < 0 || input_desktop_obj >= 128 || !user_objects[input_desktop_obj].used || !user_objects[input_desktop_obj].desktop)
-        input_desktop_obj = 1;
+        return 1;
     return input_desktop_obj;
 }
 int tt_user32::get_thread_desktop_obj(tt_thread *t)
@@ -494,7 +495,7 @@ int tt_user32::get_thread_desktop_obj(tt_thread *t)
     ensure_user_objects_init();
     if (!t) return 1;
     uint64_t ser = t->serial;
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     HANDLE h = thread_desktop_locked(ser);
     user_handle *uh = user_handle_locked(h);
     return uh ? uh->obj : 1;
@@ -504,20 +505,19 @@ bool tt_user32::thread_on_input_desktop(void)
     if (__builtin_expect(!__atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE), 1)) return true;
     ensure_user_objects_init();
     uint64_t ser = tt_ensure_thread()->serial;
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     HANDLE h = thread_desktop_locked(ser);
     user_handle *uh = user_handle_locked(h);
     int cur = uh ? uh->obj : 1;
-    if (input_desktop_obj < 0 || input_desktop_obj >= 128 || !user_objects[input_desktop_obj].used || !user_objects[input_desktop_obj].desktop)
-        input_desktop_obj = 1;
-    return cur == input_desktop_obj;
+    int inp = (input_desktop_obj < 0 || input_desktop_obj >= 128 || !user_objects[input_desktop_obj].used || !user_objects[input_desktop_obj].desktop) ? 1 : input_desktop_obj;
+    return cur == inp;
 }
 void tt_user32::desktop_window_created(HWND h, tt_thread *t)
 {
     if (!h || !t) return;
     int obj = get_thread_desktop_obj(t);
     if (obj == 1 && !__atomic_load_n(&has_extra_window_desktops, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     if (obj != 1) {
         window_desktops[h] = obj;
         __atomic_store_n(&has_extra_window_desktops, true, __ATOMIC_RELEASE);
@@ -528,13 +528,13 @@ void tt_user32::desktop_window_created(HWND h, tt_thread *t)
 void tt_user32::desktop_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&has_extra_window_desktops, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     window_desktops.erase(h);
 }
 int tt_user32::desktop_window_obj(HWND h)
 {
     if (!h || !__atomic_load_n(&has_extra_window_desktops, __ATOMIC_ACQUIRE)) return 1;
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     auto it = window_desktops.find(h);
     return it != window_desktops.end() ? it->second : 1;
 }
@@ -549,7 +549,7 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
         if (!w->destroyed && w->thread == me) { has_wnd = true; break; }
     }
     pthread_mutex_unlock(&win_lock);
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     user_object *o = uh ? &user_objects[uh->obj] : NULL;
     if (!o || !o->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -624,7 +624,7 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
     DWORD mapped = map_desktop_access(access);
     if (access != 0 && !mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_object *pws = user_obj_locked(process_winsta);
     if (!pws || pws->desktop || !pws->interactive) { tt_set_last_error(ERROR_INVALID_FUNCTION); return NULL; }
     if (input_desktop_obj < 0 || input_desktop_obj >= 128 || !user_objects[input_desktop_obj].used || !user_objects[input_desktop_obj].desktop)
@@ -642,7 +642,7 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
 static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh || !user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!(uh->access & 0x0100u /* DESKTOP_SWITCHDESKTOP */)) {
@@ -662,7 +662,7 @@ static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
 HANDLE tt_user32::get_input_desktop(void)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(input_desktop_handle);
     if (uh && uh->obj == input_desktop_obj) return input_desktop_handle;
     return (HANDLE)(uintptr_t)0x4E01;
@@ -711,7 +711,7 @@ int release_user_handle_locked(HANDLE h, user_handle *uh, bool honor_protect)
 static WINAPI BOOL tt_CloseWindowStation(HANDLE h)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh || user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (release_user_handle_locked(h, uh, false) == 1) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
@@ -720,7 +720,7 @@ static WINAPI BOOL tt_CloseWindowStation(HANDLE h)
 static WINAPI BOOL tt_CloseDesktop(HANDLE h)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh || !user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (release_user_handle_locked(h, uh, false) == 1) { tt_set_last_error(170 /* ERROR_BUSY */); return FALSE; }
@@ -733,7 +733,7 @@ static BOOL enum_user_objects(bool desktop, int winsta_obj, name_enum_w cb, LPAR
     BOOL ret = TRUE;
     for (int i = 0; i < 128; i++) {
         user_object o;
-        { tt::ScopedLock l(user_objects_lock); o = user_objects[i]; }
+        { tt::ScopedRdLock l(user_objects_lock); o = user_objects[i]; }
         if (!o.used || o.desktop != desktop) continue;
         if (!desktop && o.refs == 0 && !o.builtin) continue;
         if (desktop && winsta_obj >= 0 && o.winsta_id != winsta_obj) continue;
@@ -748,7 +748,7 @@ static WINAPI BOOL tt_EnumDesktopsW(HANDLE ws, name_enum_w cb, LPARAM lp)
     ensure_user_objects_init();
     int ws_obj = -1;
     {
-        tt::ScopedLock l(user_objects_lock);
+        tt::ScopedRdLock l(user_objects_lock);
         HANDLE target = ws ? ws : process_winsta;
         user_handle *uh = user_handle_locked(target);
         if (!uh || user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -764,7 +764,7 @@ static BOOL enum_user_objects_a(bool desktop, int winsta_obj, name_enum_a cb, LP
     BOOL ret = TRUE;
     for (int i = 0; i < 128; i++) {
         user_object o;
-        { tt::ScopedLock l(user_objects_lock); o = user_objects[i]; }
+        { tt::ScopedRdLock l(user_objects_lock); o = user_objects[i]; }
         if (!o.used || o.desktop != desktop) continue;
         if (!desktop && o.refs == 0 && !o.builtin) continue;
         if (desktop && winsta_obj >= 0 && o.winsta_id != winsta_obj) continue;
@@ -788,7 +788,7 @@ static WINAPI BOOL tt_EnumDesktopsA(HANDLE ws, name_enum_a cb, LPARAM lp)
     ensure_user_objects_init();
     int ws_obj = -1;
     {
-        tt::ScopedLock l(user_objects_lock);
+        tt::ScopedRdLock l(user_objects_lock);
         HANDLE target = ws ? ws : process_winsta;
         user_handle *uh = user_handle_locked(target);
         if (!uh || user_objects[uh->obj].desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -805,7 +805,7 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
     BOOL h_inherit = FALSE;
     int obj_idx = -1, cur_input = 1;
     {
-        tt::ScopedLock l(user_objects_lock);
+        tt::ScopedRdLock l(user_objects_lock);
         user_handle *uh = user_handle_locked(h);
         if (!uh) return FALSE;   /* Windows 11: last error and *needed untouched */
         obj_idx = uh->obj;
@@ -861,7 +861,7 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
 static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (index == 1 /* UOI_FLAGS */ && buf && len >= 12 && tt_mem_readable(buf, 12)) {
@@ -875,7 +875,7 @@ static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, 
 bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedRdLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) return false;
     *flags_out = uh->flags & 3u;
@@ -884,7 +884,7 @@ bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out)
 bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) return false;
     mask &= 3u;
@@ -894,7 +894,7 @@ bool tt_user_object_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 NTSTATUS tt_user_object_close_handle(HANDLE h)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) return (NTSTATUS)0xC0000008;
     int r = release_user_handle_locked(h, uh, true);
@@ -904,7 +904,7 @@ NTSTATUS tt_user_object_close_handle(HANDLE h)
 bool tt_user_object_dup_handle(HANDLE src, bool same_proc, bool has_target, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
     ensure_user_objects_init();
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(src);
     if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     bool close_src = (opts & 1 /* DUPLICATE_CLOSE_SOURCE */) != 0;
@@ -999,7 +999,7 @@ static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWO
     bool desktop = false;
     DWORD granted = 0;
     {
-        tt::ScopedLock l(user_objects_lock);
+        tt::ScopedRdLock l(user_objects_lock);
         user_handle *uh = user_handle_locked(h);
         if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         granted = uh->access;
@@ -1037,7 +1037,7 @@ static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd)
         else
             in_blob = build_sd(in, 0xF);
     }
-    tt::ScopedLock l(user_objects_lock);
+    tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD granted = uh->access;
@@ -1147,7 +1147,7 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
  * atom from MAKEINTATOM (a "pointer" below 0x10000). UI toolkits keep per-window state here:
  * AccessKit (Godot's accessibility layer) finds its subclass data with GetPropW. */
 struct tt_prop { tt_prop *next; uintptr_t atom; WCHAR *name; HANDLE data; uint32_t atom_refs; };
-static pthread_mutex_t prop_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t prop_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_map<tt_window *, std::vector<ATOM>> prop_deferred_atoms;
 static void prop_delete_atom(ATOM a)
 {
@@ -1193,7 +1193,7 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
     bool oom = false, dead = false;
     ATOM extra_del = 0;
     {
-        tt::ScopedLock l(prop_lock);
+        tt::ScopedWrLock l(prop_lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
             dead = true;
         } else {
@@ -1264,7 +1264,7 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
     HANDLE d = NULL;
     bool miss;
     {
-        tt::ScopedLock l(prop_lock);
+        tt::ScopedRdLock l(prop_lock);
         tt_prop *p = *prop_find(w, n);
         miss = !p;
         if (p) d = p->data;
@@ -1287,7 +1287,7 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
     ATOM del_atom = 0;
     uint32_t del_count = 0;
     {
-        tt::ScopedLock l(prop_lock);
+        tt::ScopedWrLock l(prop_lock);
         tt_prop **pp = prop_find(w, n), *p = *pp;
         if (p) {
             d = p->data;
@@ -1313,7 +1313,7 @@ void tt_user32::props_free(tt_window *w)
 {
     std::vector<ATOM> to_del;
     {
-        tt::ScopedLock l(prop_lock);
+        tt::ScopedWrLock l(prop_lock);
         for (tt_prop *p = w->props, *n; p; p = n) {
             n = p->next;
             if (p->name && p->atom && p->atom_refs) to_del.insert(to_del.end(), p->atom_refs, (ATOM)p->atom);
@@ -1328,20 +1328,43 @@ void tt_user32::props_free(tt_window *w)
     }
     for (ATOM a : to_del) prop_delete_atom(a);
 }
+struct prop_wname {
+    WCHAR buf[128];
+    WCHAR *heap = nullptr;
+    LPCWSTR ptr = nullptr;
+    explicit prop_wname(LPCSTR n)
+    {
+        if (!n || (uintptr_t)n < 0x10000) { ptr = (LPCWSTR)n; return; }
+        if (__builtin_expect(tt_acp_ascii, 1)) {
+            for (size_t i = 0; i < 127; i++) {
+                unsigned char c = (unsigned char)n[i];
+                if (c >= 0x80) goto convert;
+                buf[i] = c;
+                if (!c) { ptr = buf; return; }
+            }
+            if (!n[127]) { buf[127] = 0; ptr = buf; return; }
+        }
+    convert:
+        int len = tt_acp_to_utf16(n, -1, buf, 128);
+        if (len > 0) ptr = buf;
+        else { heap = tt_acp2w(n, -1); ptr = heap; }
+    }
+    ~prop_wname() { free(heap); }
+};
 static WINAPI BOOL tt_SetPropA(HWND h, LPCSTR n, HANDLE d)
 {
-    if (!n || (uintptr_t)n < 0x10000) return tt_SetPropW(h, (LPCWSTR)n, d);
-    WCHAR *w = tt_acp2w(n, -1); BOOL r = tt_SetPropW(h, w, d); free(w); return r;
+    prop_wname w(n);
+    return tt_SetPropW(h, w.ptr, d);
 }
 static WINAPI HANDLE tt_GetPropA(HWND h, LPCSTR n)
 {
-    if (!n || (uintptr_t)n < 0x10000) return tt_GetPropW(h, (LPCWSTR)n);
-    WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_GetPropW(h, w); free(w); return r;
+    prop_wname w(n);
+    return tt_GetPropW(h, w.ptr);
 }
 static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
 {
-    if (!n || (uintptr_t)n < 0x10000) return tt_RemovePropW(h, (LPCWSTR)n);
-    WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
+    prop_wname w(n);
+    return tt_RemovePropW(h, w.ptr);
 }
 struct prop_snap { uintptr_t atom; std::u16string name; HANDLE data; };
 static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
@@ -1352,7 +1375,7 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    tt::ScopedLock l(prop_lock);
+    tt::ScopedRdLock l(prop_lock);
     for (tt_prop *p = w->props; p; p = p->next) {
         prop_snap s = { p->name ? 0 : p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
         out.push_back(std::move(s));

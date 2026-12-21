@@ -140,6 +140,8 @@ struct gdi_dc : gdi_obj {
     struct gdi_print *print = nullptr;         /* printer DCs and ICs: the printer, its page and job (gdi.cpp) */
     int playing = 0;                           /* metafiles being played into it (GdiIsPlayMetafileDC) */
     int16_t color_adj[12] = { 24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0 };   /* COLORADJUSTMENT, Windows' default */
+    gdi_dc *win_dc_prev = nullptr, *win_dc_next = nullptr;   /* intrusive list of live kind==1 window DCs under gdi_lock */
+    bool in_win_dcs = false;
 };
 
 /* ---- handles */
@@ -220,6 +222,8 @@ struct gdi_view { uint32_t *px; long pitch; int w, h; };   /* pitch in pixels, s
  * converted: draw and report changes only inside it */
 bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need = nullptr, bool overwrite = false);   /* overwrite: every pixel of 'need' gets drawn, skip reading it */
 void gdi_end(gdi_dc *dc, const RECT *changed_dev);   /* changed area in surface pixels (NULL: all) */
+void gdi_end_pinned(gdi_bitmap *b, HDC dst_h, const RECT *changed_dev);   /* writeback + dirty after off-lock mem-DC draw */
+void gdi_unpin_obj(gdi_obj *o);                      /* release a temporary selected++ pin under gdi_lock */
 void gdi_touched(gdi_dc *dc, const RECT *changed);   /* surface pixels changed directly, without a view */
 int gdi_pal_index(gdi_bitmap *b, uint32_t px);       /* the nearest colour table index of a 0x00RRGGBB pixel */
 uint32_t gdi_pixel(COLORREF c);              /* COLORREF -> 0x00RRGGBB */

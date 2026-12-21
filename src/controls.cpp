@@ -437,8 +437,11 @@ static int insert(listbox *b, int at, LPARAM lp, bool sorted)
     int n = (int)b->items.size();
     if (sorted && (b->style & LBS_SORT)) {
         if (has_strings(b)) {
-            at = 0;
-            while (at < n && lb_compare(b, b->items[at].text, it.text, true) <= 0) at++;
+            auto pos = std::upper_bound(b->items.begin(), b->items.end(), it.text,
+                [&](const std::u16string &val, const lb_item &elem) {
+                    return lb_compare(b, elem.text, val, true) > 0;
+                });
+            at = (int)(pos - b->items.begin());
         } else if (b->parent) {
             int lo = 0, hi = n - 1;
             while (lo <= hi) {

@@ -106,5 +106,9 @@ WINAPI UINT tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in);
 WINAPI int tt_SelectClipRgn(HDC h, HGDIOBJ rgn);
 uint8_t ntgdi_ext_type(int type);
 extern std::vector<gdi_obj *> table;
+extern gdi_dc *win_dc_head;
+void dc_fast_publish(const gdi_dc *dc);
+gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0);
+static inline gdi_dc *gdi_get_dc_locked(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC)); }
 } // namespace tt_gdi
 using namespace tt_gdi;

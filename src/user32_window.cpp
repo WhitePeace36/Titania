@@ -854,14 +854,14 @@ static void upd_sub(tt_window *w, const pixman_region32_t *r)
     w->update_full = false;
     upd_changed(w);
 }
-/* the visible child windows of w */
+/* the visible child windows of w (first_child -> next_sib is already Z-ordered top-to-bottom) */
 std::vector<tt_window *> tt_user32::visible_children(tt_window *w)
 {
     std::vector<tt_window *> kids;
     pthread_mutex_lock(&win_lock);
-    FOR_WINDOWS(c) if (!c->destroyed && c->visible && (tt_is_child(c)) && c->parent == w->hwnd) kids.push_back(c);
+    for (tt_window *c = w->first_child; c; c = c->next_sib)
+        if (!c->destroyed && c->visible && tt_is_child(c) && c->parent == w->hwnd) kids.push_back(c);
     pthread_mutex_unlock(&win_lock);
-    std::sort(kids.begin(), kids.end(), [](tt_window *a, tt_window *b) { return a->zorder < b->zorder; });
     return kids;
 }
 /* RedrawWindow's invalidation and validation for one window and, as the flags and WS_CLIPCHILDREN say,
@@ -1045,7 +1045,10 @@ static void send_destroy(tt_window *w)
     tt_clip_owner_destroying(h);   /* the clipboard owner renders its delayed formats (WM_RENDERALLFORMATS) */
     call_wndproc(w, WM_DESTROY, 0, 0);
     std::vector<HWND> kids;        /* (the walk does not survive program code) */
-    FOR_WINDOWS(c) if (!c->destroyed && c->parent == h && (!c->thread || c->thread == w->thread)) kids.push_back(c->hwnd);
+    pthread_mutex_lock(&win_lock);
+    for (tt_window *c = w->first_child; c; c = c->next_sib)
+        if (!c->destroyed && c->parent == h && (!c->thread || c->thread == w->thread)) kids.push_back(c->hwnd);
+    pthread_mutex_unlock(&win_lock);
     for (HWND k : kids) if (tt_window *c = tt_window_get(k); c && c->parent == h) send_destroy(c);
 }
 /* Destroys h's children (unless owned_only) and owned windows. The walk runs without the lock while each destroy runs program
@@ -1055,20 +1058,43 @@ static void send_destroy(tt_window *w)
 static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true)
 {
     tt_thread *me = tt_ensure_thread();
-    std::vector<HWND> cross_queued;
+    HWND desk = tt_GetDesktopWindow();
+    std::unordered_set<HWND> cross_queued;
+    std::vector<HWND> todo;
     for (bool again = true; again; ) {
         again = false;
-        /* an owned window that has a parent of its own now (SetParent) outlives its owner (user32:win:360) */
-        FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && ((destroy_owned && c->owner == h && (!c->parent || c->parent == tt_GetDesktopWindow())) ||
-                                                              (!owned_only && c->parent == h))) {
+        todo.clear();
+        pthread_mutex_lock(&win_lock);
+        if (!owned_only) {
+            tt_window *pw = tt_window_get(h);
+            tt_window *first = pw ? pw->first_child : nullptr;
+            if (!first) {
+                auto fit = foreign_zlists.find(h);
+                if (fit != foreign_zlists.end()) first = fit->second.first;
+            }
+            for (tt_window *c = first; c; c = c->next_sib)
+                if (!c->destroyed && !c->destroying && c->parent == h && !cross_queued.count(c->hwnd))
+                    todo.push_back(c->hwnd);
+        }
+        if (destroy_owned) {
+            /* an owned window that has a parent of its own now (SetParent) outlives its owner (user32:win:360) */
+            for (tt_window *list : { top_zlist.first, msg_zlist.first }) {
+                for (tt_window *c = list; c; c = c->next_sib)
+                    if (!c->destroyed && !c->destroying && c->owner == h && (!c->parent || c->parent == desk) &&
+                        !cross_queued.count(c->hwnd))
+                        todo.push_back(c->hwnd);
+            }
+        }
+        pthread_mutex_unlock(&win_lock);
+        for (HWND ch : todo) {
+            tt_window *c = tt_window_get(ch);
+            if (!c || c->destroyed || c->destroying) continue;
             if (c->thread && c->thread != me) {
-                bool seen = false;
-                for (HWND q : cross_queued) if (q == c->hwnd) { seen = true; break; }
-                if (!seen) { cross_queued.push_back(c->hwnd); destroy_on_thread(c->thread, c->hwnd); }
+                if (cross_queued.insert(ch).second) destroy_on_thread(c->thread, ch);
                 continue;
             }
-            tt_DestroyWindow(c->hwnd);
-            if (c->destroyed) again = true;
+            tt_DestroyWindow(ch);
+            if (!tt_window_get(ch) || c->destroyed) again = true;
         }
     }
 }
@@ -1077,9 +1103,13 @@ static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true)
 void tt_user32::windows_thread_exit(tt_thread *t)
 {
     if (!t->msgq || t->msgq == &dead_queue) return;   /* never made a window */
-    for (bool again = true; again; ) {   /* (a walk ends at a window that was unlinked behind its back) */
-        again = false;
-        FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE)) { destroy_window(c, DESTROY_THREAD_END); again = true; }
+    std::vector<HWND> mine;
+    pthread_mutex_lock(&win_lock);
+    FOR_WINDOWS(c) if (c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE)) mine.push_back(c->hwnd);
+    pthread_mutex_unlock(&win_lock);
+    for (HWND h : mine) {
+        if (tt_window *c = tt_window_get(h); c && c->thread == t && !__atomic_load_n(&c->destroyed, __ATOMIC_ACQUIRE))
+            destroy_window(c, DESTROY_THREAD_END);
     }
 }
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
@@ -2072,7 +2102,7 @@ static HWND owner_root_locked(tt_window *c)
 static void set_owned_topmost_flags_locked(HWND owner, bool on, int depth = 0)
 {
     if (depth >= 32) return;
-    FOR_WINDOWS(c) {
+    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
         if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c->hwnd == owner || owner_root_locked(c) != owner) continue;
         if (on) c->exstyle |= 0x8u /* WS_EX_TOPMOST */;
         else c->exstyle &= ~0x8u;
@@ -2083,11 +2113,10 @@ static void collect_owned_locked(tt_window *owner, std::vector<HWND> &out, int d
 {
     if (depth >= 32) return;
     std::vector<tt_window *> owned;
-    FOR_WINDOWS(c) {
+    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
         if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
         owned.push_back(c);
     }
-    std::sort(owned.begin(), owned.end(), z_above);   /* top to bottom */
     for (tt_window *c : owned) {
         out.push_back(c->hwnd);
         collect_owned_locked(c, out, depth + 1);
@@ -2109,7 +2138,7 @@ bool promote_topmost_owner(tt_window *ow, tt_window *topmost)
         !topmost->parent && !tt_is_child(topmost) && !topmost->message_only) {
         bool already_below = ow->zorder > topmost->zorder;
         if (already_below) {
-            FOR_WINDOWS(c) {
+            for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
                 if (c != ow && c != topmost && !c->destroyed && !c->parent && !tt_is_child(c) && !c->message_only &&
                     c->zorder > topmost->zorder && c->zorder < ow->zorder) { already_below = false; break; }
             }
@@ -2125,11 +2154,10 @@ static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notifi
 {
     if (depth >= 32) return;
     std::vector<tt_window *> owned;
-    FOR_WINDOWS(c) {
+    for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
         if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c == owner || owner_root_locked(c) != owner->hwnd) continue;
         owned.push_back(c);
     }
-    std::sort(owned.begin(), owned.end(), z_above);   /* top to bottom */
     if (notified) {
         for (tt_window *c : owned) notified->push_back(c->hwnd);
     }

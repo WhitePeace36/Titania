@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <new>
 
+extern "C" int tt_gdi_lock_depth(void);
 #define ERROR_CAN_NOT_COMPLETE 1003
 
 namespace {
@@ -24,9 +25,22 @@ typedef std::vector<figure> figures;
 
 struct painter {
     gdi_dc *dc; gdi_view v; pixman_region32_t clip; bool ok = false;
+    int ox = 0, oy = 0;
     int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -(1 << 30), by1 = -(1 << 30);
     /* need: the surface pixels the drawing can reach (an 8/16/24 bpp bitmap converts only those, not all of it) */
-    explicit painter(gdi_dc *d, const RECT *need = nullptr) : dc(d) { ok = gdi_begin(dc, &v, need); if (ok) gdi_clip_region(dc, &clip); }
+    explicit painter(gdi_dc *d, const RECT *need = nullptr) : dc(d), ox(d->origin.x), oy(d->origin.y)
+    {
+        ok = gdi_begin(dc, &v, need);
+        if (ok) gdi_clip_region(dc, &clip);
+    }
+    void finish_pinned(gdi_bitmap *b, HDC dst_h)
+    {
+        if (!ok) return;
+        ok = false;
+        pixman_region32_fini(&clip);
+        RECT r = bx1 > bx0 ? RECT{ bx0, by0, bx1, by1 } : RECT{ 0, 0, 0, 0 };
+        gdi_end_pinned(b, dst_h, &r);
+    }
     ~painter()
     {
         if (!ok) return;
@@ -40,7 +54,7 @@ struct span_ctx { painter *p; const gdi_paint *paint; };
 void paint_span_cb(void *c, int y, int x0, int x1)
 {
     span_ctx *s = (span_ctx *)c;
-    int ox = s->p->dc->origin.x, oy = s->p->dc->origin.y;
+    int ox = s->p->ox, oy = s->p->oy;
     gdi_paint_box(&s->p->v, &s->p->clip, s->paint, x0 + ox, y + oy, x1 + ox, y + oy + 1);
     s->p->touch(x0 + ox, y + oy, x1 + ox, y + oy + 1);
 }
@@ -97,7 +111,7 @@ RECT figs_need(gdi_dc *dc, const figures &figs)
 struct dash_state { size_t i = 0; int left = 0; bool on = true; };
 void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, const pen_info &pi, dash_state &ds, long long x0, long long y0, long long x1, long long y1)
 {
-    int ox = pt.dc->origin.x, oy = pt.dc->origin.y;
+    int ox = pt.ox, oy = pt.oy;
     long long adx = x1 > x0 ? x1 - x0 : x0 - x1, ady = y1 > y0 ? y1 - y0 : y0 - y1;
     int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
     auto plot = [&](long long x, long long y) {
@@ -215,7 +229,7 @@ void wide_stroke(painter &pt, const gdi_paint &pen, const pen_info &pi, const fi
     for (double &v : Y) v += 0.5;
     span_ctx c = { &pt, &pen };
     pixman_box32_t *e = pixman_region32_extents(&pt.clip);
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, paint_span_cb, &c, e->y1 - pt.oy, e->y2 - pt.oy);
 }
 void acc_bounds(gdi_dc *dc, const RECT &in)
 {
@@ -237,65 +251,13 @@ void acc_bounds(gdi_dc *dc, const RECT &in)
         dc->bounds.bottom = std::max(dc->bounds.bottom, d.bottom);
     }
 }
-void stroke(gdi_dc *dc, painter &pt, const figures &figs)
+void stroke_unlocked(painter &pt, const gdi_paint &pen, const gdi_paint *gp, const pen_info &pi, const figures &figs)
 {
-    pen_info pi = pen_of(dc);
-    if (dc->track_bounds && pi.null) {
-        int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
-        bool any = false;
-        for (const figure &f : figs) for (size_t i = 0; i < f.x.size(); i++) {
-            int64_t vx = llrnd(f.x[i]), vy = llrnd(f.y[i]);
-            min_x = std::min(min_x, vx); min_y = std::min(min_y, vy);
-            max_x = std::max(max_x, vx); max_y = std::max(max_y, vy);
-            any = true;
-        }
-        if (any) acc_bounds(dc, { (LONG)std::clamp<int64_t>(min_x, INT_MIN / 2, INT_MAX / 2),
-                                  (LONG)std::clamp<int64_t>(min_y, INT_MIN / 2, INT_MAX / 2),
-                                  (LONG)std::clamp<int64_t>(max_x + 1, INT_MIN / 2, INT_MAX / 2),
-                                  (LONG)std::clamp<int64_t>(max_y + 1, INT_MIN / 2, INT_MAX / 2) });
-        return;
-    }
-    gdi_paint pen;
-    if (pi.null || !gdi_pen_paint(dc, &pen)) return;
-    if (dc->track_bounds) {
-        gdi_pen *gp_obj = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
-        if (gp_obj && (!pi.cosmetic || (gp_obj->ext && (gp_obj->style & 0x10000 /* PS_GEOMETRIC */)))) {
-            bool any = false;
-            int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
-            for (const figure &f : figs) {
-                for (size_t i = 0; i < f.x.size(); i++) {
-                    int64_t vx = llrnd(f.x[i]), vy = llrnd(f.y[i]);
-                    min_x = std::min(min_x, vx); min_y = std::min(min_y, vy);
-                    max_x = std::max(max_x, vx); max_y = std::max(max_y, vy);
-                    any = true;
-                }
-            }
-            if (any) {
-                int64_t w = llrnd((double)gp_obj->width * std::max(gdi_scale_x(dc), 0.0));
-                if (w < 1) w = 1;
-                if (w > (1 << 24)) w = (1 << 24);
-                int64_t inflate = w + 2;
-                if (pi.join == 2 /* PS_JOIN_MITER */) {
-                    inflate *= 5;
-                    inflate = (pi.endcap == 1 /* PS_ENDCAP_SQUARE */) ? (inflate * 3 + 1) / 2 : inflate;
-                } else {
-                    inflate = (pi.endcap == 1 /* PS_ENDCAP_SQUARE */) ? (inflate - inflate / 4) : (inflate + 1) / 2;
-                }
-                auto clamp_i = [](int64_t v) { return (int)std::clamp<int64_t>(v, INT_MIN / 2, INT_MAX / 2); };
-                int64_t ox = dc->origin.x, oy = dc->origin.y;
-                pt.touch(clamp_i(ox + min_x - inflate), clamp_i(oy + min_y - inflate),
-                         clamp_i(ox + max_x + 1 + inflate), clamp_i(oy + max_y + 1 + inflate));
-            }
-        }
-    }
     if (!pi.cosmetic) { wide_stroke(pt, pen, pi, figs); return; }
-    gdi_paint gap; gap.color = gdi_dc_pixel(dc, dc->s.bk, false); gap.rop2 = dc->s.rop2;
-    const gdi_paint *gp = dc->s.bkmode == 2 && !pi.dashes.empty() ? &gap : nullptr;
     for (const figure &f : figs) {
         size_t n = f.x.size();
-        if (n == 0) continue;
+        if (n < 2) continue;
         dash_state ds;
-        if (n == 1) continue;
         size_t segs = f.closed ? n : n - 1;
         for (size_t i = 0; i < segs; i++) {
             size_t j = (i + 1) % n;
@@ -303,19 +265,103 @@ void stroke(gdi_dc *dc, painter &pt, const figures &figs)
         }
     }
 }
-void fill(gdi_dc *dc, painter &pt, const figures &figs, bool winding, bool lattice = false)
+void fill_unlocked(painter &pt, const gdi_paint &br, const figures &figs, bool winding, bool lattice = false)
 {
-    gdi_paint br;
-    if (!gdi_brush_paint(dc, &br)) return;
     std::vector<double> X, Y; std::vector<int> counts;
     for (const figure &f : figs) {
         if (f.x.size() < 3) continue;
         X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end());
         counts.push_back((int)f.x.size());
     }
+    if (counts.empty()) return;
     span_ctx c = { &pt, &br };
     pixman_box32_t *e = pixman_region32_extents(&pt.clip);
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y, lattice);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), winding, paint_span_cb, &c, e->y1 - pt.oy, e->y2 - pt.oy, lattice);
+}
+void draw_figures(gdi_dc *dc, const figures *fill_figs, bool winding, bool lattice, const figures *stroke_figs, const RECT &need)
+{
+    painter pt(dc, &need);
+    if (!pt.ok) return;
+    gdi_paint br;
+    bool do_fill = fill_figs && !fill_figs->empty() && gdi_brush_paint(dc, &br);
+    pen_info pi;
+    gdi_paint pen, gap;
+    bool do_stroke = false, has_gap = false;
+    if (stroke_figs && !stroke_figs->empty()) {
+        pi = pen_of(dc);
+        if (dc->track_bounds && pi.null) {
+            int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
+            bool any = false;
+            for (const figure &f : *stroke_figs) for (size_t i = 0; i < f.x.size(); i++) {
+                int64_t vx = llrnd(f.x[i]), vy = llrnd(f.y[i]);
+                min_x = std::min(min_x, vx); min_y = std::min(min_y, vy);
+                max_x = std::max(max_x, vx); max_y = std::max(max_y, vy);
+                any = true;
+            }
+            if (any) acc_bounds(dc, { (LONG)std::clamp<int64_t>(min_x, INT_MIN / 2, INT_MAX / 2),
+                                      (LONG)std::clamp<int64_t>(min_y, INT_MIN / 2, INT_MAX / 2),
+                                      (LONG)std::clamp<int64_t>(max_x + 1, INT_MIN / 2, INT_MAX / 2),
+                                      (LONG)std::clamp<int64_t>(max_y + 1, INT_MIN / 2, INT_MAX / 2) });
+        } else if (!pi.null && gdi_pen_paint(dc, &pen)) {
+            do_stroke = true;
+            if (dc->track_bounds) {
+                gdi_pen *gp_obj = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
+                if (gp_obj && (!pi.cosmetic || (gp_obj->ext && (gp_obj->style & 0x10000 /* PS_GEOMETRIC */)))) {
+                    bool any = false;
+                    int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
+                    for (const figure &f : *stroke_figs) {
+                        for (size_t i = 0; i < f.x.size(); i++) {
+                            int64_t vx = llrnd(f.x[i]), vy = llrnd(f.y[i]);
+                            min_x = std::min(min_x, vx); min_y = std::min(min_y, vy);
+                            max_x = std::max(max_x, vx); max_y = std::max(max_y, vy);
+                            any = true;
+                        }
+                    }
+                    if (any) {
+                        int64_t w = llrnd((double)gp_obj->width * std::max(gdi_scale_x(dc), 0.0));
+                        if (w < 1) w = 1;
+                        if (w > (1 << 24)) w = (1 << 24);
+                        int64_t inflate = w + 2;
+                        if (pi.join == 2 /* PS_JOIN_MITER */) {
+                            inflate *= 5;
+                            inflate = (pi.endcap == 1 /* PS_ENDCAP_SQUARE */) ? (inflate * 3 + 1) / 2 : inflate;
+                        } else {
+                            inflate = (pi.endcap == 1 /* PS_ENDCAP_SQUARE */) ? (inflate - inflate / 4) : (inflate + 1) / 2;
+                        }
+                        auto clamp_i = [](int64_t v) { return (int)std::clamp<int64_t>(v, INT_MIN / 2, INT_MAX / 2); };
+                        int64_t ox = dc->origin.x, oy = dc->origin.y;
+                        pt.touch(clamp_i(ox + min_x - inflate), clamp_i(oy + min_y - inflate),
+                                 clamp_i(ox + max_x + 1 + inflate), clamp_i(oy + max_y + 1 + inflate));
+                    }
+                }
+            }
+            if (pi.cosmetic && dc->s.bkmode == 2 && !pi.dashes.empty()) {
+                gap.color = gdi_dc_pixel(dc, dc->s.bk, false);
+                gap.rop2 = dc->s.rop2;
+                has_gap = true;
+            }
+        }
+    }
+    if (!do_fill && !do_stroke) return;
+    gdi_bitmap *db = dc->surface;
+    HDC dst_h = (HDC)dc->handle;
+    bool can_unlock = (tt_gdi_lock_depth() == 1) && dc->kind == 0 &&
+                      db && db->handle && !db->window_surface && !db->kmt &&
+                      (!do_fill || br.solid || (br.brush && br.brush->style != 5));
+    gdi_bitmap *pdb = (can_unlock && !db->stock) ? db : nullptr;
+    gdi_brush *pbr = (can_unlock && do_fill && !br.solid && br.brush && !br.brush->stock) ? const_cast<gdi_brush *>(br.brush) : nullptr;
+    if (pdb) pdb->selected++;
+    if (pbr) pbr->selected++;
+    {
+        gdi_unlock_scope unlock(can_unlock);
+        if (do_fill) fill_unlocked(pt, br, *fill_figs, winding, lattice);
+        if (do_stroke) stroke_unlocked(pt, pen, has_gap ? &gap : nullptr, pi, *stroke_figs);
+    }
+    if (can_unlock) {
+        pt.finish_pinned(db, dst_h);
+        if (pbr) gdi_unpin_obj(pbr);
+        if (pdb) gdi_unpin_obj(pdb);
+    }
 }
 
 /* ---- geometry */
@@ -486,10 +532,7 @@ BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false, bo
 {
     if (recording(dc)) { path_add(dc, figs); return TRUE; }
     RECT need = figs_need(dc, figs);
-    painter pt(dc, &need);
-    if (!pt.ok) return TRUE;
-    if (filled) fill(dc, pt, figs, winding, lattice);
-    stroke(dc, pt, figs);
+    draw_figures(dc, filled ? &figs : nullptr, winding, lattice, &figs, need);
     return TRUE;
 }
 figure rect_figure(gdi_dc *dc, double l, double t, double r, double b)
@@ -886,11 +929,11 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
             for (double &y : in.y) if (y == y0) y += 1;
         }
     }
-    RECT need = figs_need(dc, { f });
-    painter pt(dc, &need);
-    if (!pt.ok) return TRUE;
-    fill(dc, pt, { in }, false);
-    stroke(dc, pt, { f });
+    figures stroke_f = { f };
+    figures fill_f;
+    if (!in.x.empty()) fill_f.push_back(std::move(in));
+    RECT need = figs_need(dc, stroke_f);
+    draw_figures(dc, fill_f.empty() ? nullptr : &fill_f, false, false, &stroke_f, need);
     return TRUE;
 }
 static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
@@ -973,12 +1016,9 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
     double rx = (double)std::min<int64_t>(aew, (int64_t)r - l) / 2.0;
     double ry = (double)std::min<int64_t>(aeh, (int64_t)b - t) / 2.0;
     if (rx < 1 || ry < 1) {
-        figure f = rect_figure(dc, l, t, r, b);
-        RECT need = figs_need(dc, { f });
-        painter pt(dc, &need);
-        if (!pt.ok) return TRUE;
-        fill(dc, pt, { f }, false);
-        stroke(dc, pt, { f });
+        figures fs = { rect_figure(dc, l, t, r, b) };
+        RECT need = figs_need(dc, fs);
+        draw_figures(dc, &fs, false, false, &fs, need);
         return TRUE;
     }
     figure f; f.closed = true;
@@ -1145,10 +1185,8 @@ static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
         return TRUE;
     }
     RECT need = figs_need(dc, figs);
-    painter pt(dc, &need);
-    if (!pt.ok) return TRUE;
-    if (do_fill) { for (figure &f : figs) f.closed = true; fill(dc, pt, figs, dc->s.polyfill == 2); }
-    if (do_stroke) stroke(dc, pt, figs);
+    if (do_fill) for (figure &f : figs) f.closed = true;
+    draw_figures(dc, do_fill ? &figs : nullptr, dc->s.polyfill == 2, false, do_stroke ? &figs : nullptr, need);
     return TRUE;
 }
 static WINAPI BOOL tt_FillPath(HDC h) { return path_op(h, true, false); }

@@ -93,6 +93,7 @@ uint8_t tt_gdi::ntgdi_ext_type(int type)
 std::vector<gdi_obj *> tt_gdi::table(1);   /* slot 0 unused */
 static std::vector<uint8_t> gens(1);
 static std::vector<uint32_t> free_slots;
+static uint32_t gdi_fast_meta[GDI_MAX_HANDLES];   /* (unique << 16) | type for lock-free GetObjectType; 0 = free */
 
 static DWORD gdi_peak;   /* most objects at once (GetGuiResources GR_GDIOBJECTS_PEAK) */
 static DWORD stock_count;
@@ -134,6 +135,7 @@ HGDIOBJ gdi_add(gdi_obj *o)
         uint8_t ext = ntgdi_ext_type(o->type);
         uint16_t unique = (uint16_t)(((uint16_t)gens[i] << 8) | (o->stock ? 0x80u : 0u) | ext);
         o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
+        __atomic_store_n(&gdi_fast_meta[i], ((uint32_t)unique << 16) | (uint32_t)(uint8_t)o->type, __ATOMIC_RELEASE);
         if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
             static uint32_t cached_pid = 0;
             uint32_t pid = __atomic_load_n(&cached_pid, __ATOMIC_RELAXED);
@@ -164,13 +166,17 @@ static bool type_matches(int want, int have)
     if (want == G_PEN) return have == G_EXTPEN;
     return false;
 }
-gdi_obj *gdi_get(HGDIOBJ h, int type)
+gdi_obj *tt_gdi::gdi_get_locked(HGDIOBJ h, int type)
 {
     /* Windows GDI handles are 32-bit values; upper 32 bits on x64 are ignored (Wine gdi32:gdiobj). */
     uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
-    gdi_guard g;
     if (!i || i >= table.size() || !table[i] || table[i]->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
     return type_matches(type, table[i]->type) ? table[i] : nullptr;
+}
+gdi_obj *gdi_get(HGDIOBJ h, int type)
+{
+    gdi_guard g;
+    return gdi_get_locked(h, type);
 }
 gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
 static std::unordered_map<HGDIOBJ, std::vector<uint16_t>> dib_pal_brush_idx;
@@ -193,6 +199,7 @@ void tt_gdi::destroy(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
     if (i < table.size() && table[i] == o) {
+        __atomic_store_n(&gdi_fast_meta[i], 0u, __ATOMIC_RELEASE);
         table[i] = nullptr;
         free_slots.push_back(i);
         /* Win11 batches DeleteObject(HRGN) (Wine gdi32:gdiobj & user_gdi_610 expect its entry kept
@@ -1626,17 +1633,23 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
 }
 static WINAPI int tt_GetObjectW(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, false); }
 static WINAPI int tt_GetObjectA(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, true); }
-static WINAPI DWORD tt_GetObjectType(HGDIOBJ h)
+static WINAPI __attribute__((noinline, cold)) DWORD get_object_type_slow(HGDIOBJ h)
 {
-    gdi_guard g;
-    gdi_obj *o = gdi_get(h);
-    if (!o) {
-        if (!h) tt_set_last_error(ERROR_INVALID_HANDLE);
-        /* Win10 1607+ / Win11 26100: GetObjectType decodes client-side WMF METADC handles even after CloseMetaFile */
-        else if ((((uintptr_t)h >> 16) & 0x7Fu) == 0x66u && ((uintptr_t)h & 0xFFFFu)) return (DWORD)G_METADC;
-        return 0;
+    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    /* Win10 1607+ / Win11 26100: GetObjectType decodes client-side WMF METADC handles even after CloseMetaFile */
+    if ((((uintptr_t)h >> 16) & 0x7Fu) == 0x66u && ((uintptr_t)h & 0xFFFFu)) return (DWORD)G_METADC;
+    return 0;
+}
+static WINAPI TT_NOSP DWORD tt_GetObjectType(HGDIOBJ h)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h;
+    uint32_t i = v & 0xFFFFu;
+    if (__builtin_expect(i != 0u, 1)) {
+        uint32_t meta = __atomic_load_n(&gdi_fast_meta[i], __ATOMIC_ACQUIRE);
+        if (__builtin_expect((meta >> 16) == (v >> 16) && (meta & 0xFFu) != 0u, 1))
+            return meta & 0xFFu;
     }
-    return (DWORD)o->type;
+    return get_object_type_slow(h);
 }
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
@@ -1665,6 +1678,7 @@ void tt_gdi::deselect(gdi_obj *o)
     if (!o) return;
     if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o); }
 }
+void gdi_unpin_obj(gdi_obj *o) { deselect(o); }
 void tt_gdi::select_ref(HGDIOBJ h) { if (gdi_obj *o = gdi_get(h)) o->selected++; }
 static WINAPI BOOL tt_UnrealizeObject(HGDIOBJ h) { gdi_guard g; return gdi_get(h) != nullptr; }
 

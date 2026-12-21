@@ -1066,7 +1066,8 @@ constexpr DWORD ES_CENTER = 1, ES_RIGHT = 2, ES_MULTILINE = 4, ES_UPPERCASE = 8,
 enum { EN_SETFOCUS = 0x100, EN_KILLFOCUS = 0x200, EN_CHANGE = 0x300, EN_UPDATE = 0x400, EN_MAXTEXT = 0x501 };
 
 struct edit : ctl_base {
-    std::u16string text, undo_text;
+    std::u16string text, undo_del;
+    size_t undo_pos = 0, undo_ins_len = 0;
     int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
     UINT limit = 30000;                 /* Windows' initial limit */
     bool modified = false, can_undo = false, focused = false, mouse = false;
@@ -1166,6 +1167,7 @@ void edit_sync_from_hloc(HWND h, edit *e)
         e->text = std::move(cur);
         e->anchor = std::min(e->anchor, (int)e->text.size());
         e->caret = std::min(e->caret, (int)e->text.size());
+        e->can_undo = false; e->undo_del.clear(); e->undo_pos = 0; e->undo_ins_len = 0;
         e->lines_dirty = true;
     }
 }
@@ -1326,11 +1328,20 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
         if (cr.bottom > cr.top) {
             int vis = visible_lines(h, e);
             int cur_lines = (int)ensure_lines(e).size();
-            std::u16string cand = e->text;
-            cand.replace(lo, hi - lo, ins);
-            int cand_lines = 1;
-            for (size_t i = 0; i + 1 < cand.size(); i++)
-                if (cand[i] == u'\r' && cand[i + 1] == u'\n') { cand_lines++; i++; }
+            /* Local \r\n delta across the affected splice [left, right) — no pairs cross left or right. */
+            size_t left = (lo > 0 && e->text[(size_t)lo - 1] == u'\r') ? (size_t)lo - 1 : (size_t)lo;
+            size_t right = ((size_t)hi < e->text.size() && e->text[(size_t)hi] == u'\n') ? (size_t)hi + 1 : (size_t)hi;
+            int old_crlf = 0;
+            for (size_t i = left; i + 1 < right; i++)
+                if (e->text[i] == u'\r' && e->text[i + 1] == u'\n') { old_crlf++; i++; }
+            int new_crlf = 0;
+            bool prev_cr = (left < (size_t)lo);
+            for (size_t i = 0; i < ins.size(); i++) {
+                if (prev_cr && ins[i] == u'\n') { new_crlf++; prev_cr = false; }
+                else prev_cr = (ins[i] == u'\r');
+            }
+            if (prev_cr && right > (size_t)hi) new_crlf++;
+            int cand_lines = cur_lines + (new_crlf - old_crlf);
             if (cand_lines > vis && cand_lines > cur_lines) {
                 if (notify_change) { notify(h, EN_UPDATE); if (e->dead) return false; }
                 notify(h, EN_MAXTEXT);
@@ -1341,7 +1352,14 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
         }
     }
     if (truncated && ins.empty() && hi == lo) { notify(h, EN_MAXTEXT); return false; }
-    if (undoable) { e->undo_text = e->text; e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true; }
+    if (undoable) {
+        e->undo_pos = (size_t)lo;
+        e->undo_del.assign(e->text, (size_t)lo, (size_t)(hi - lo));
+        e->undo_ins_len = ins.size();
+        e->undo_anchor = e->anchor; e->undo_caret = e->caret; e->can_undo = true;
+    } else {
+        e->can_undo = false; e->undo_del.clear(); e->undo_pos = 0; e->undo_ins_len = 0;
+    }
     size_t old_sz = e->text.size();
     bool pure_append = (lo == hi && (size_t)lo == old_sz && !e->lines_dirty);
     e->text.replace(lo, hi - lo, ins);
@@ -1687,7 +1705,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         e->lines_dirty = true;
         e->anchor = e->caret = 0;
         e->scroll_x = 0; e->top_line = 0;
-        e->can_undo = false;
+        e->can_undo = false; e->undo_del.clear(); e->undo_pos = 0; e->undo_ins_len = 0;
         edit_sync_to_hloc(e);
         e->modified = false;
         vscroll_update(h, e);
@@ -1824,7 +1842,13 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;
     case WM_UNDO_: case 0x00C7:                                                              /* EM_UNDO */
         if (!e->can_undo) return !multiline(h);   /* a single-line edit answers TRUE all the same (Win11 26100) */
-        std::swap(e->text, e->undo_text); std::swap(e->anchor, e->undo_anchor); std::swap(e->caret, e->undo_caret);
+        if (e->undo_pos <= e->text.size() && e->undo_ins_len <= e->text.size() - e->undo_pos) {
+            std::u16string cur_ins = e->text.substr(e->undo_pos, e->undo_ins_len);
+            e->text.replace(e->undo_pos, e->undo_ins_len, e->undo_del);
+            e->undo_ins_len = e->undo_del.size();
+            e->undo_del = std::move(cur_ins);
+        }
+        std::swap(e->anchor, e->undo_anchor); std::swap(e->caret, e->undo_caret);
         e->lines_dirty = true;
         changed(h, e, true);
         return TRUE;
@@ -1901,7 +1925,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         edit_sync_from_hloc(h, e);
         e->anchor = e->caret = 0;
         e->scroll_x = 0; e->top_line = 0;
-        e->modified = false; e->can_undo = false; e->undo_text.clear();
+        e->modified = false; e->can_undo = false; e->undo_del.clear(); e->undo_pos = 0; e->undo_ins_len = 0;
         vscroll_update(h, e);
         caret_update(h, e);
         invalidate(h);
@@ -1947,7 +1971,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x00D5: return (LRESULT)e->limit;                                                    /* EM_GETLIMITTEXT */
     case 0x00C6: return e->can_undo;                                                         /* EM_CANUNDO */
-    case 0x00CD: e->can_undo = false; e->undo_text.clear(); return 0;                         /* EM_EMPTYUNDOBUFFER */
+    case 0x00CD: e->can_undo = false; e->undo_del.clear(); e->undo_pos = 0; e->undo_ins_len = 0; return 0; /* EM_EMPTYUNDOBUFFER */
     case 0x00CE: return multiline(h) ? e->top_line : 0;                                      /* EM_GETFIRSTVISIBLELINE */
     case 0x00CF: set_style(h, wp ? style_of(h) | ES_READONLY : style_of(h) & ~ES_READONLY); invalidate(h); return TRUE;   /* EM_SETREADONLY */
     case 0x00CC:                                                                             /* EM_SETPASSWORDCHAR */

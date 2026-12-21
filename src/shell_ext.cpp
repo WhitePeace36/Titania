@@ -967,6 +967,7 @@ struct AppBarEntry_ {
 };
 static pthread_mutex_t appbar_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<AppBarEntry_> appbar_list;
+static uint32_t appbar_count = 0;
 static void appbar_notify_list(const std::vector<std::pair<HWND, UINT>> &notify)
 {
     if (notify.empty()) return;
@@ -1051,6 +1052,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         tt::ScopedLock l(appbar_lock);
         for (const auto &e : appbar_list) if (e.hWnd == d->hWnd) return 0;
         appbar_list.push_back({ d->hWnd, d->uCallbackMessage, 0, { 0, 0, 0, 0 }, false });
+        __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
         return 1;
     }
     case 1 /* ABM_REMOVE */: {
@@ -1062,6 +1064,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
                 if (it->hWnd == d->hWnd) {
                     bool was_pos = it->positioned;
                     appbar_list.erase(it);
+                    __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
                     if (was_pos) {
                         for (const auto &e : appbar_list)
                             if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
@@ -1149,7 +1152,9 @@ struct shcn_async_pkt {
     /* inline PIDL bytes follow immediately after items[2] */
 };
 static pthread_mutex_t shcn_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<shcn_reg> shcn_regs;
+static std::unordered_map<HWND, std::vector<shcn_reg>> shcn_by_hwnd;
+static std::unordered_map<ULONG, HWND> shcn_id_hwnd;
+static uint32_t shcn_count = 0;
 static ULONG shcn_next_id = 1;
 static constexpr size_t SHCN_RING_SIZE = 8192;   /* > 2 * QMAX (4096): live queued messages cannot be evicted */
 static shcn_async_pkt *shcn_ring[SHCN_RING_SIZE];
@@ -1315,28 +1320,35 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
     if (!shcn_next_id) shcn_next_id = 1;
     reg.id = shcn_next_id++;
     ULONG id = reg.id;
-    shcn_regs.push_back(std::move(reg));
+    HWND rh = reg.hwnd;
+    shcn_by_hwnd[rh].push_back(std::move(reg));
+    shcn_id_hwnd[id] = rh;
+    __atomic_store_n(&shcn_count, (uint32_t)shcn_id_hwnd.size(), __ATOMIC_RELEASE);
     return id;
 }
 static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id)
 {
     if (!id) return FALSE;
     tt::ScopedLock l(shcn_lock);
-    for (size_t i = 0; i < shcn_regs.size(); i++) {
-        if (shcn_regs[i].id == id) {
-            shcn_regs.erase(shcn_regs.begin() + (long)i);
-            return TRUE;
+    auto iit = shcn_id_hwnd.find(id);
+    if (iit == shcn_id_hwnd.end()) return FALSE;
+    HWND rh = iit->second;
+    shcn_id_hwnd.erase(iit);
+    auto hit = shcn_by_hwnd.find(rh);
+    if (hit != shcn_by_hwnd.end()) {
+        auto &vec = hit->second;
+        for (size_t i = 0; i < vec.size(); i++) {
+            if (vec[i].id == id) { vec.erase(vec.begin() + (long)i); break; }
         }
+        if (vec.empty()) shcn_by_hwnd.erase(hit);
     }
-    return FALSE;
+    __atomic_store_n(&shcn_count, (uint32_t)shcn_id_hwnd.size(), __ATOMIC_RELEASE);
+    return TRUE;
 }
 static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const void *b)
 {
     if (!ev) return;
-    {
-        tt::ScopedLock l(shcn_lock);
-        if (shcn_regs.empty()) return;
-    }
+    if (__atomic_load_n(&shcn_count, __ATOMIC_ACQUIRE) == 0) return;
     UINT type = flags & 0x00FFu;
     bool sync = (flags & 0x1000u /* SHCNF_FLUSH */) && !(flags & 0x2000u /* SHCNF_FLUSHNOWAIT */);
     bool is_dword = (type == 3 /* SHCNF_DWORD */);
@@ -1352,25 +1364,28 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
     std::vector<target_t> targets;
     {
         tt::ScopedLock l(shcn_lock);
-        for (size_t i = 0; i < shcn_regs.size();) {
-            if (!tt_window_get(shcn_regs[i].hwnd)) {
-                shcn_regs.erase(shcn_regs.begin() + (long)i);
+        for (auto it = shcn_by_hwnd.begin(); it != shcn_by_hwnd.end();) {
+            if (!tt_window_get(it->first)) {
+                for (const shcn_reg &r : it->second) shcn_id_hwnd.erase(r.id);
+                it = shcn_by_hwnd.erase(it);
                 continue;
             }
-            const shcn_reg &r = shcn_regs[i];
-            if ((r.events & ev) != 0) {
-                bool match = r.entries.empty();
-                for (const shcn_watch &w : r.entries) {
-                    if (shcn_watch_matches(w, pidl1, path1, item1_null) ||
-                        (item2_has && shcn_watch_matches(w, pidl2, path2, false))) {
-                        match = true;
-                        break;
+            for (const shcn_reg &r : it->second) {
+                if ((r.events & ev) != 0) {
+                    bool match = r.entries.empty();
+                    for (const shcn_watch &w : r.entries) {
+                        if (shcn_watch_matches(w, pidl1, path1, item1_null) ||
+                            (item2_has && shcn_watch_matches(w, pidl2, path2, false))) {
+                            match = true;
+                            break;
+                        }
                     }
+                    if (match) targets.push_back({ r.hwnd, r.msg, (r.sources & 0x8000 /* SHCNRF_NewDelivery */) != 0 });
                 }
-                if (match) targets.push_back({ r.hwnd, r.msg, (r.sources & 0x8000 /* SHCNRF_NewDelivery */) != 0 });
             }
-            i++;
+            ++it;
         }
+        __atomic_store_n(&shcn_count, (uint32_t)shcn_id_hwnd.size(), __ATOMIC_RELEASE);
     }
     if (targets.empty()) return;
 
@@ -1515,26 +1530,31 @@ static DWORD win_prop_thread(HWND h)   /* 0 = there is no such window */
 }
 static pthread_mutex_t win_prop_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Raw PropStoreBox* entries so process exit never runs COM Release() from a global destructor. */
-static std::vector<win_prop_entry> win_prop_stores;
+static std::unordered_map<HWND, win_prop_entry> win_prop_stores;
+static uint32_t win_prop_count = 0;
 /* drops the stores of other processes' windows that are gone: nobody tells us when they go */
 static void win_prop_drop_gone()
 {
+    if (__atomic_load_n(&win_prop_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<win_prop_entry> foreign, gone;
     {
         tt::ScopedLock l(win_prop_lock);
-        for (const win_prop_entry &e : win_prop_stores) if (!e.win) foreign.push_back(e);
+        for (const auto &kv : win_prop_stores) if (!kv.second.win) foreign.push_back(kv.second);
     }
+    if (foreign.empty()) return;
     for (const win_prop_entry &e : foreign) if (win_prop_thread(e.hwnd) != e.thread) gone.push_back(e);
+    if (gone.empty()) return;
     std::vector<PropStoreBox *> dead;
     {
         tt::ScopedLock l(win_prop_lock);
-        for (const win_prop_entry &g : gone)
-            for (size_t i = 0; i < win_prop_stores.size(); i++)
-                if (!win_prop_stores[i].win && win_prop_stores[i].hwnd == g.hwnd && win_prop_stores[i].thread == g.thread) {
-                    dead.push_back(win_prop_stores[i].store);
-                    win_prop_stores.erase(win_prop_stores.begin() + (long)i);
-                    break;
-                }
+        for (const win_prop_entry &g : gone) {
+            auto it = win_prop_stores.find(g.hwnd);
+            if (it != win_prop_stores.end() && !it->second.win && it->second.thread == g.thread) {
+                dead.push_back(it->second.store);
+                win_prop_stores.erase(it);
+            }
+        }
+        __atomic_store_n(&win_prop_count, (uint32_t)win_prop_stores.size(), __ATOMIC_RELEASE);
     }
     for (PropStoreBox *d : dead) d->unpin();
 }
@@ -1553,23 +1573,22 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     win_prop_drop_gone();
 
     PropStoreBox *store = nullptr;
-    std::vector<PropStoreBox *> dead;
+    PropStoreBox *stale = nullptr;
     {
         tt::ScopedLock l(win_prop_lock);
-        for (size_t i = 0; i < win_prop_stores.size();) {
-            if (tt_window_get(win_prop_stores[i].hwnd) != win_prop_stores[i].win) {
-                dead.push_back(win_prop_stores[i].store);
-                win_prop_stores.erase(win_prop_stores.begin() + (long)i);
-                continue;
-            }
-            if (win_prop_stores[i].hwnd == h && win_prop_stores[i].win == w) {
-                store = win_prop_stores[i].store;
+        auto it = win_prop_stores.find(h);
+        if (it != win_prop_stores.end()) {
+            if (it->second.win != w) {
+                stale = it->second.store;
+                win_prop_stores.erase(it);
+                __atomic_store_n(&win_prop_count, (uint32_t)win_prop_stores.size(), __ATOMIC_RELEASE);
+            } else {
+                store = it->second.store;
                 store->pin();
             }
-            i++;
         }
     }
-    for (PropStoreBox *d : dead) d->unpin();
+    if (stale) stale->unpin();
 
     if (store) {
         PropStoreRef ref(store);
@@ -1600,23 +1619,29 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     }
 
     bool alive = false;
+    PropStoreBox *stale2 = nullptr;
     {
         tt::ScopedLock l(win_prop_lock);
         alive = (tt_window_get(h) == w);
         if (alive) {
-            for (const win_prop_entry &e : win_prop_stores) {
-                if (e.hwnd == h && e.win == w) {
-                    store = e.store;
+            auto it = win_prop_stores.find(h);
+            if (it != win_prop_stores.end()) {
+                if (it->second.win == w) {
+                    store = it->second.store;
                     store->pin();
-                    break;
+                } else {
+                    stale2 = it->second.store;
+                    it->second = { h, w, thread, new_box };
+                    new_box = nullptr;
                 }
-            }
-            if (!store) {
-                win_prop_stores.push_back({ h, w, thread, new_box });
+            } else {
+                win_prop_stores.emplace(h, win_prop_entry{ h, w, thread, new_box });
                 new_box = nullptr;   /* ownership transferred to table */
+                __atomic_store_n(&win_prop_count, (uint32_t)win_prop_stores.size(), __ATOMIC_RELEASE);
             }
         }
     }
+    if (stale2) stale2->unpin();
     if (!alive) {
         ((tt::IUnknown *)iface)->Release();
         if (new_box) new_box->unpin();
@@ -2119,9 +2144,14 @@ struct ux_dlg_tex {
 pthread_mutex_t ux_theme_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ux_theme *> ux_live_themes;
 std::vector<void *> ux_closed_themes;
-std::vector<ux_win_theme> ux_win_themes;
-std::vector<ux_win_subapp> ux_subapp_wins;
-std::vector<ux_dlg_tex> ux_dlg_textures;
+std::unordered_map<HWND, ux_win_theme> ux_win_themes;
+std::unordered_map<HWND, ux_win_subapp> ux_subapp_wins;
+std::unordered_map<HWND, ux_dlg_tex> ux_dlg_textures;
+uint32_t ux_hwnd_count = 0;
+static inline void ux_sync_hwnd_count_locked()
+{
+    __atomic_store_n(&ux_hwnd_count, (uint32_t)(ux_win_themes.size() + ux_subapp_wins.size() + ux_dlg_textures.size()), __ATOMIC_RELEASE);
+}
 
 void ux_theme_unref(ux_theme *t)
 {
@@ -2237,18 +2267,15 @@ void ux_window_subapp_state(HWND h, tt_window *w, bool *disabled, bool *has_suba
     *disabled = false;
     *has_subapp = false;
     if (!h || !w) return;
-    for (size_t i = 0; i < ux_subapp_wins.size();) {
-        if (tt_window_get(ux_subapp_wins[i].hwnd) != ux_subapp_wins[i].win) {
-            ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i);
-            continue;
-        }
-        if (ux_subapp_wins[i].hwnd == h && ux_subapp_wins[i].win == w) {
-            *disabled = ux_subapp_wins[i].disabled;
-            *has_subapp = ux_subapp_wins[i].has_subapp;
-            return;
-        }
-        i++;
+    auto it = ux_subapp_wins.find(h);
+    if (it == ux_subapp_wins.end()) return;
+    if (it->second.win != w) {
+        ux_subapp_wins.erase(it);
+        ux_sync_hwnd_count_locked();
+        return;
     }
+    *disabled = it->second.disabled;
+    *has_subapp = it->second.has_subapp;
 }
 
 HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
@@ -2287,19 +2314,8 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
     if (cit != ux_closed_themes.end()) ux_closed_themes.erase(cit);
     ux_live_themes.push_back(t);
     if (w) {
-        bool updated = false;
-        for (size_t i = 0; i < ux_win_themes.size();) {
-            if (tt_window_get(ux_win_themes[i].hwnd) != ux_win_themes[i].win) {
-                ux_win_themes.erase(ux_win_themes.begin() + (long)i);
-                continue;
-            }
-            if (ux_win_themes[i].hwnd == h && ux_win_themes[i].win == w) {
-                ux_win_themes[i].theme = t;
-                updated = true;
-            }
-            i++;
-        }
-        if (!updated) ux_win_themes.push_back({ h, w, t });
+        ux_win_themes[h] = { h, w, t };
+        ux_sync_hwnd_count_locked();
     }
     return (HANDLE)t;
 }
@@ -3038,21 +3054,9 @@ static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
         bool disable = app && !app[0] && id && !id[0];
         bool has_subapp = app && app[0] != 0;
         tt::ScopedLock l(ux_theme_lock);
-        bool found = false;
-        for (size_t i = 0; i < ux_subapp_wins.size();) {
-            if (tt_window_get(ux_subapp_wins[i].hwnd) != ux_subapp_wins[i].win) {
-                ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i);
-                continue;
-            }
-            if (ux_subapp_wins[i].hwnd == h && ux_subapp_wins[i].win == w) {
-                if (!disable && !has_subapp) { ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i); continue; }
-                ux_subapp_wins[i].disabled = disable;
-                ux_subapp_wins[i].has_subapp = has_subapp;
-                found = true;
-            }
-            i++;
-        }
-        if ((disable || has_subapp) && !found) ux_subapp_wins.push_back({ h, w, disable, has_subapp });
+        if (!disable && !has_subapp) ux_subapp_wins.erase(h);
+        else ux_subapp_wins[h] = { h, w, disable, has_subapp };
+        ux_sync_hwnd_count_locked();
     }
     /* Windows sends WM_THEMECHANGED only to the target window, not its children */
     ux_theme_changed(h, 0);
@@ -3398,7 +3402,9 @@ struct paint_anim {
     UXBLEND bf;
 };
 static pthread_mutex_t anim_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<paint_anim *> anim_live;
+static std::unordered_map<HWND, std::vector<paint_anim *>> anim_by_hwnd;
+static std::unordered_map<paint_anim *, HWND> anim_to_hwnd;
+static uint32_t anim_live_count = 0;
 static void paint_anim_unref(paint_anim *a)
 {
     if (!a) return;
@@ -3408,20 +3414,43 @@ static void paint_anim_unref(paint_anim *a)
         delete a;
     }
 }
+static bool anim_erase_locked(paint_anim *a)
+{
+    auto it = anim_to_hwnd.find(a);
+    if (it == anim_to_hwnd.end()) return false;
+    HWND hw = it->second;
+    anim_to_hwnd.erase(it);
+    auto hit = anim_by_hwnd.find(hw);
+    if (hit != anim_by_hwnd.end()) {
+        auto &v = hit->second;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i] == a) { v.erase(v.begin() + (long)i); break; }
+        }
+        if (v.empty()) anim_by_hwnd.erase(hit);
+    }
+    __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
+    return true;
+}
 static void paint_anim_sweep_dead(void)
 {
+    if (__atomic_load_n(&anim_live_count, __ATOMIC_ACQUIRE) == 0) return;
     std::vector<paint_anim *> dead;
     {
         tt::ScopedLock l(anim_lock);
-        for (size_t i = 0; i < anim_live.size();) {
-            paint_anim *a = anim_live[i];
-            if (tt_window_get(a->hwnd) != a->win) {
-                dead.push_back(a);
-                anim_live.erase(anim_live.begin() + (long)i);
-            } else {
-                i++;
+        for (auto it = anim_by_hwnd.begin(); it != anim_by_hwnd.end();) {
+            auto &v = it->second;
+            for (size_t i = 0; i < v.size();) {
+                paint_anim *a = v[i];
+                if (tt_window_get(a->hwnd) != a->win) {
+                    dead.push_back(a);
+                    anim_to_hwnd.erase(a);
+                    v.erase(v.begin() + (long)i);
+                } else i++;
             }
+            if (v.empty()) it = anim_by_hwnd.erase(it);
+            else ++it;
         }
+        __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
     }
     for (paint_anim *d : dead) paint_anim_unref(d);
 }
@@ -3480,7 +3509,9 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     if (bpp && bpp->pBlendFunction) { a->has_blend = true; a->bf = *bpp->pBlendFunction; }
     {
         tt::ScopedLock l(anim_lock);
-        anim_live.push_back(a);
+        anim_by_hwnd[w].push_back(a);
+        anim_to_hwnd[a] = w;
+        __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
     }
     if (from) *from = fdc;
     if (to) *to = tdc;
@@ -3501,24 +3532,30 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
     bool keep_running = false;
     {
         tt::ScopedLock l(anim_lock);
-        auto it = std::find(anim_live.begin(), anim_live.end(), (paint_anim *)h);
-        if (it == anim_live.end() || (*it)->ended) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
-        a = *it;
+        auto it = anim_to_hwnd.find((paint_anim *)h);
+        if (it == anim_to_hwnd.end() || it->first->ended) { tt_set_last_error(0); return (HRESULT)0x80004005u /* E_FAIL */; }
+        a = it->first;
+        HWND aw = a->hwnd;
         if (!update || a->duration_ms == 0) {
-            anim_live.erase(it);
+            anim_erase_locked(a);
         } else {
             keep_running = true;
             a->start_ms = ux_now_ms();
             a->ended = true;
             __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);   /* local ref for initial blit */
-        }
-        for (size_t i = 0; i < anim_live.size();) {
-            paint_anim *o = anim_live[i];
-            if (o != a && (tt_window_get(o->hwnd) != o->win || (keep_running && o->ended && o->hwnd == a->hwnd))) {
-                dead.push_back(o);
-                anim_live.erase(anim_live.begin() + (long)i);
-            } else {
-                i++;
+            auto hit = anim_by_hwnd.find(aw);
+            if (hit != anim_by_hwnd.end()) {
+                auto &v = hit->second;
+                for (size_t i = 0; i < v.size();) {
+                    paint_anim *o = v[i];
+                    if (o != a && (tt_window_get(o->hwnd) != o->win || o->ended)) {
+                        dead.push_back(o);
+                        anim_to_hwnd.erase(o);
+                        v.erase(v.begin() + (long)i);
+                    } else i++;
+                }
+                if (v.empty()) anim_by_hwnd.erase(hit);
+                __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
             }
         }
     }
@@ -3559,11 +3596,14 @@ static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
     paint_anim *a = nullptr;
     {
         tt::ScopedLock l(anim_lock);
-        for (paint_anim *cand : anim_live) {
-            if (cand->ended && cand->hwnd == w && cand->win == win) {
-                a = cand;
-                __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
-                break;
+        auto hit = anim_by_hwnd.find(w);
+        if (hit != anim_by_hwnd.end()) {
+            for (paint_anim *cand : hit->second) {
+                if (cand->ended && cand->win == win) {
+                    a = cand;
+                    __atomic_add_fetch(&a->refs, 1, __ATOMIC_ACQ_REL);
+                    break;
+                }
             }
         }
     }
@@ -3584,8 +3624,7 @@ static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc)
         bool removed = false;
         {
             tt::ScopedLock l(anim_lock);
-            auto it = std::find(anim_live.begin(), anim_live.end(), a);
-            if (it != anim_live.end()) { anim_live.erase(it); removed = true; }
+            removed = anim_erase_locked(a);
         }
         if (removed) paint_anim_unref(a);
     }
@@ -3596,17 +3635,23 @@ static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w)
 {
     tt_set_last_error(0);
     if (!ux_is_window(w)) return 0;
+    if (__atomic_load_n(&anim_live_count, __ATOMIC_ACQUIRE) == 0) return 0;
     std::vector<paint_anim *> dead;
     {
         tt::ScopedLock l(anim_lock);
-        for (size_t i = 0; i < anim_live.size();) {
-            paint_anim *a = anim_live[i];
-            if ((a->ended && a->hwnd == w) || tt_window_get(a->hwnd) != a->win) {
-                dead.push_back(a);
-                anim_live.erase(anim_live.begin() + (long)i);
-            } else {
-                i++;
+        auto hit = anim_by_hwnd.find(w);
+        if (hit != anim_by_hwnd.end()) {
+            auto &v = hit->second;
+            for (size_t i = 0; i < v.size();) {
+                paint_anim *a = v[i];
+                if (a->ended || tt_window_get(a->hwnd) != a->win) {
+                    dead.push_back(a);
+                    anim_to_hwnd.erase(a);
+                    v.erase(v.begin() + (long)i);
+                } else i++;
             }
+            if (v.empty()) anim_by_hwnd.erase(hit);
+            __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
         }
     }
     for (paint_anim *d : dead) paint_anim_unref(d);
@@ -3841,21 +3886,17 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
     DWORD need_mode = 0;
     {
         tt::ScopedLock l(ux_theme_lock);
-        ux_dlg_tex *e = nullptr;
-        for (size_t i = 0; i < ux_dlg_textures.size();) {
-            if (tt_window_get(ux_dlg_textures[i].hwnd) != ux_dlg_textures[i].win) {
-                if (ux_dlg_textures[i].brush || ux_dlg_textures[i].bmp)
-                    stale.push_back({ ux_dlg_textures[i].brush, ux_dlg_textures[i].bmp });
-                ux_dlg_textures.erase(ux_dlg_textures.begin() + (long)i);
-                continue;
-            }
-            if (ux_dlg_textures[i].hwnd == w && ux_dlg_textures[i].win == win) { e = &ux_dlg_textures[i]; break; }
-            i++;
+        auto it = ux_dlg_textures.find(w);
+        if (it != ux_dlg_textures.end() && it->second.win != win) {
+            if (it->second.brush || it->second.bmp) stale.push_back({ it->second.brush, it->second.bmp });
+            ux_dlg_textures.erase(it);
+            it = ux_dlg_textures.end();
         }
-        if (!e) {
-            ux_dlg_textures.push_back({ w, win, 0, false, 0, nullptr, nullptr });
-            e = &ux_dlg_textures.back();
+        if (it == ux_dlg_textures.end()) {
+            it = ux_dlg_textures.emplace(w, ux_dlg_tex{ w, win, 0, false, 0, nullptr, nullptr }).first;
+            ux_sync_hwnd_count_locked();
         }
+        ux_dlg_tex *e = &it->second;
         if (f & 1u /* ETDT_DISABLE */) e->flags = 1u;
         else e->flags = (e->flags & ~1u) | f;
         if (e->active) {
@@ -3874,12 +3915,11 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
         bool stored = false;
         {
             tt::ScopedLock l(ux_theme_lock);
-            for (auto &e : ux_dlg_textures) {
-                if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode && !e.brush) {
-                    e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
-                    stored = true;
-                    break;
-                }
+            auto it = ux_dlg_textures.find(w);
+            if (it != ux_dlg_textures.end() && it->second.win == win && it->second.active &&
+                ux_dlg_brush_mode(it->second.flags) == need_mode && !it->second.brush) {
+                it->second.brush = new_br; it->second.bmp = new_bmp; it->second.brush_mode = need_mode;
+                stored = true;
             }
         }
         if (!stored) ux_free_dlg_brush(new_br, new_bmp);
@@ -3890,20 +3930,24 @@ BOOL tt_ux_is_dialog_texture_enabled(HWND w)
 {
     tt_window *win = w ? tt_window_get(w) : nullptr;
     if (!win) return FALSE;
+    if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return FALSE;
     tt::ScopedLock l(ux_theme_lock);
-    for (const auto &e : ux_dlg_textures)
-        if (e.hwnd == w && e.win == win) return (e.flags && !(e.flags & 1u)) ? TRUE : FALSE;
+    auto it = ux_dlg_textures.find(w);
+    if (it != ux_dlg_textures.end() && it->second.win == win)
+        return (it->second.flags && !(it->second.flags & 1u)) ? TRUE : FALSE;
     return FALSE;
 }
 static void ux_refresh_dlg_brush(HWND w, bool activate)
 {
     tt_window *win = w ? tt_window_get(w) : nullptr;
     if (!win || !win->is_dialog) return;
+    if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return;
     DWORD need_mode = 0;
     {
         tt::ScopedLock l(ux_theme_lock);
-        for (auto &e : ux_dlg_textures) {
-            if (e.hwnd != w || e.win != win) continue;
+        auto it = ux_dlg_textures.find(w);
+        if (it != ux_dlg_textures.end() && it->second.win == win) {
+            ux_dlg_tex &e = it->second;
             if (activate) {
                 DWORD m = ux_dlg_brush_mode(e.flags);
                 if (m) {
@@ -3913,7 +3957,6 @@ static void ux_refresh_dlg_brush(HWND w, bool activate)
             } else if (e.active) {
                 need_mode = ux_dlg_brush_mode(e.flags);
             }
-            break;
         }
     }
     if (!need_mode) return;
@@ -3922,13 +3965,12 @@ static void ux_refresh_dlg_brush(HWND w, bool activate)
     {
         tt::ScopedLock l(ux_theme_lock);
         bool stored = false;
-        for (auto &e : ux_dlg_textures) {
-            if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode) {
-                old_br = e.brush; old_bmp = e.bmp;
-                e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
-                stored = true;
-                break;
-            }
+        auto it = ux_dlg_textures.find(w);
+        if (it != ux_dlg_textures.end() && it->second.win == win && it->second.active &&
+            ux_dlg_brush_mode(it->second.flags) == need_mode) {
+            old_br = it->second.brush; old_bmp = it->second.bmp;
+            it->second.brush = new_br; it->second.bmp = new_bmp; it->second.brush_mode = need_mode;
+            stored = true;
         }
         if (!stored) { old_br = new_br; old_bmp = new_bmp; }
     }
@@ -3941,14 +3983,13 @@ HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child)
     (void)msg;
     tt_window *win = dlg ? tt_window_get(dlg) : nullptr;
     if (!win || !win->is_dialog) return nullptr;
+    if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
     HANDLE br = nullptr;
     {
         tt::ScopedLock l(ux_theme_lock);
-        for (const auto &e : ux_dlg_textures) {
-            if (e.hwnd == dlg && e.win == win) {
-                if (e.active && ux_dlg_brush_mode(e.flags)) br = e.brush;
-                break;
-            }
+        auto it = ux_dlg_textures.find(dlg);
+        if (it != ux_dlg_textures.end() && it->second.win == win) {
+            if (it->second.active && ux_dlg_brush_mode(it->second.flags)) br = it->second.brush;
         }
     }
     if (!br) return nullptr;
@@ -3987,76 +4028,77 @@ void tt_imm_hwnd_destroyed(HWND);
 extern "C" void tt_shell_window_destroyed(HWND h)
 {
     if (!h) return;
-    std::vector<std::pair<HWND, UINT>> appbar_notify;
-    {
-        tt::ScopedLock l(appbar_lock);
-        for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
-            if (it->hWnd == h) {
-                bool was_pos = it->positioned;
-                appbar_list.erase(it);
-                if (was_pos) {
-                    for (const auto &e : appbar_list)
-                        if (e.positioned) appbar_notify.push_back({ e.hWnd, e.cb_msg });
+    if (__builtin_expect(__atomic_load_n(&appbar_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        std::vector<std::pair<HWND, UINT>> appbar_notify;
+        {
+            tt::ScopedLock l(appbar_lock);
+            for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
+                if (it->hWnd == h) {
+                    bool was_pos = it->positioned;
+                    appbar_list.erase(it);
+                    __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
+                    if (was_pos) {
+                        for (const auto &e : appbar_list)
+                            if (e.positioned) appbar_notify.push_back({ e.hWnd, e.cb_msg });
+                    }
+                    break;
                 }
-                break;
             }
         }
+        appbar_notify_list(appbar_notify);
     }
-    appbar_notify_list(appbar_notify);
-    {
+    if (__builtin_expect(__atomic_load_n(&shcn_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         tt::ScopedLock l(shcn_lock);
-        for (size_t i = 0; i < shcn_regs.size();) {
-            if (shcn_regs[i].hwnd == h) shcn_regs.erase(shcn_regs.begin() + (long)i);
-            else i++;
+        auto it = shcn_by_hwnd.find(h);
+        if (it != shcn_by_hwnd.end()) {
+            for (const shcn_reg &r : it->second) shcn_id_hwnd.erase(r.id);
+            shcn_by_hwnd.erase(it);
+            __atomic_store_n(&shcn_count, (uint32_t)shcn_id_hwnd.size(), __ATOMIC_RELEASE);
         }
     }
-    std::vector<std::pair<HANDLE, HANDLE>> dead_brushes;
-    {
-        tt::ScopedLock l(ux_theme_lock);
-        for (size_t i = 0; i < ux_win_themes.size();) {
-            if (ux_win_themes[i].hwnd == h) ux_win_themes.erase(ux_win_themes.begin() + (long)i);
-            else i++;
+    if (__builtin_expect(__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        HANDLE dead_br = nullptr, dead_bmp = nullptr;
+        {
+            tt::ScopedLock l(ux_theme_lock);
+            ux_win_themes.erase(h);
+            ux_subapp_wins.erase(h);
+            auto it = ux_dlg_textures.find(h);
+            if (it != ux_dlg_textures.end()) {
+                dead_br = it->second.brush;
+                dead_bmp = it->second.bmp;
+                ux_dlg_textures.erase(it);
+            }
+            ux_sync_hwnd_count_locked();
         }
-        for (size_t i = 0; i < ux_subapp_wins.size();) {
-            if (ux_subapp_wins[i].hwnd == h) ux_subapp_wins.erase(ux_subapp_wins.begin() + (long)i);
-            else i++;
-        }
-        for (size_t i = 0; i < ux_dlg_textures.size();) {
-            if (ux_dlg_textures[i].hwnd == h) {
-                dead_brushes.push_back({ ux_dlg_textures[i].brush, ux_dlg_textures[i].bmp });
-                ux_dlg_textures.erase(ux_dlg_textures.begin() + (long)i);
-            } else i++;
-        }
+        if (dead_br || dead_bmp) ux_free_dlg_brush(dead_br, dead_bmp);
     }
-    for (auto &db : dead_brushes)
-        if (db.first || db.second) ux_free_dlg_brush(db.first, db.second);
-    std::vector<PropStoreBox *> dead_stores;
-    {
-        tt::ScopedLock l(win_prop_lock);
-        for (size_t i = 0; i < win_prop_stores.size();) {
-            if (win_prop_stores[i].hwnd == h) {
-                dead_stores.push_back(win_prop_stores[i].store);
-                win_prop_stores.erase(win_prop_stores.begin() + (long)i);
-            } else {
-                i++;
+    if (__builtin_expect(__atomic_load_n(&win_prop_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        PropStoreBox *dead_store = nullptr;
+        {
+            tt::ScopedLock l(win_prop_lock);
+            auto it = win_prop_stores.find(h);
+            if (it != win_prop_stores.end()) {
+                dead_store = it->second.store;
+                win_prop_stores.erase(it);
+                __atomic_store_n(&win_prop_count, (uint32_t)win_prop_stores.size(), __ATOMIC_RELEASE);
             }
         }
+        if (dead_store) dead_store->unpin();
     }
-    for (PropStoreBox *s : dead_stores) s->unpin();
-
-    std::vector<paint_anim *> dead_anims;
-    {
-        tt::ScopedLock l(anim_lock);
-        for (size_t i = 0; i < anim_live.size();) {
-            if (anim_live[i]->hwnd == h) {
-                dead_anims.push_back(anim_live[i]);
-                anim_live.erase(anim_live.begin() + (long)i);
-            } else {
-                i++;
+    if (__builtin_expect(__atomic_load_n(&anim_live_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        std::vector<paint_anim *> dead_anims;
+        {
+            tt::ScopedLock l(anim_lock);
+            auto it = anim_by_hwnd.find(h);
+            if (it != anim_by_hwnd.end()) {
+                dead_anims.swap(it->second);
+                for (paint_anim *a : dead_anims) anim_to_hwnd.erase(a);
+                anim_by_hwnd.erase(it);
+                __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
             }
         }
+        for (paint_anim *a : dead_anims) paint_anim_unref(a);
     }
-    for (paint_anim *a : dead_anims) paint_anim_unref(a);
 
     /* Wave 1344: purge recycled-HWND side maps across all UI/COM modules. */
     tt_user32_ui_ext_window_destroyed(h);
@@ -4083,16 +4125,16 @@ static WINAPI HANDLE tt_GetWindowTheme(HWND w)
         tt_set_last_error(0x80070006u /* E_HANDLE */);
         return nullptr;
     }
+    if (__atomic_load_n(&ux_hwnd_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
     tt::ScopedLock l(ux_theme_lock);
-    for (size_t i = 0; i < ux_win_themes.size();) {
-        if (tt_window_get(ux_win_themes[i].hwnd) != ux_win_themes[i].win) {
-            ux_win_themes.erase(ux_win_themes.begin() + (long)i);
-            continue;
-        }
-        if (ux_win_themes[i].hwnd == w && ux_win_themes[i].win == win) return (HANDLE)ux_win_themes[i].theme;
-        i++;
+    auto it = ux_win_themes.find(w);
+    if (it == ux_win_themes.end()) return nullptr;
+    if (it->second.win != win) {
+        ux_win_themes.erase(it);
+        ux_sync_hwnd_count_locked();
+        return nullptr;
     }
-    return nullptr;
+    return (HANDLE)it->second.theme;
 }
 static WINAPI BOOL tt_IsCompositionActive(void) { return TRUE; }
 static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, int nc, LPWSTR size, int ns)
