@@ -245,10 +245,15 @@ static void test_d2d1_nonuniform_stroke(int nogpu)
                 hr = IWICBitmap_CopyPixels(wb, NULL, 160 * 4, 160 * 160 * 4, (BYTE *)px);
                 CHECK(hr == S_OK, "CopyPixels tight wide stroke hr=%#lx", (unsigned long)hr);
                 /* 45-degree outer arc points at dist ~19.8 from corner centers (62,62),(98,62),(62,98),(98,98) */
-                CHECK(is_fg(px[48 * 160 + 48]),   "tight wide (48,48) expected FG (round arc, not chamfer)");
-                CHECK(is_fg(px[48 * 160 + 111]),  "tight wide (48,111) expected FG (round arc, not chamfer)");
-                CHECK(is_fg(px[111 * 160 + 48]),  "tight wide (111,48) expected FG (round arc, not chamfer)");
-                CHECK(is_fg(px[111 * 160 + 111]), "tight wide (111,111) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[48 * 160 + 48]),   "tight wide (48,48) expected FG");
+                CHECK(is_fg(px[48 * 160 + 111]),  "tight wide (48,111) expected FG");
+                CHECK(is_fg(px[111 * 160 + 48]),  "tight wide (111,48) expected FG");
+                CHECK(is_fg(px[111 * 160 + 111]), "tight wide (111,111) expected FG");
+                /* 22.5-degree chord-midpoint pixels (0.73 px inside true r=22 arc -> FG; 0.94 px outside 2-chord chamfer -> BG) */
+                CHECK(is_fg(px[42 * 160 + 53]),   "tight wide 22.5deg (42,53) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[42 * 160 + 106]),  "tight wide 22.5deg (42,106) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[117 * 160 + 53]),  "tight wide 22.5deg (117,53) expected FG (round arc, not chamfer)");
+                CHECK(is_fg(px[117 * 160 + 106]), "tight wide 22.5deg (117,106) expected FG (round arc, not chamfer)");
                 /* Just outside radius 22 (dist ~24.7 > 22) must be BG */
                 CHECK(!is_fg(px[44 * 160 + 44]),  "tight wide (44,44) expected BG");
                 CHECK(!is_fg(px[44 * 160 + 115]), "tight wide (44,115) expected BG");
