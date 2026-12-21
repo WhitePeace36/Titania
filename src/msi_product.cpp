@@ -1360,8 +1360,6 @@ static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
         else {
-            int fl = fcntl(fd, F_GETFL);
-            if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
             close(fd);
             fd = 0;
         }

@@ -36,8 +36,25 @@ typedef UINT (WINAPI *pfn_MsiViewExecute)(DWORD, DWORD);
 typedef UINT (WINAPI *pfn_MsiDatabaseCommit)(DWORD);
 typedef UINT (WINAPI *pfn_MsiCloseHandle)(DWORD);
 typedef UINT (WINAPI *pfn_MsiInstallProductW)(LPCWSTR, LPCWSTR);
+typedef UINT (WINAPI *pfn_MsiOpenPackageW)(LPCWSTR, DWORD *);
+typedef UINT (WINAPI *pfn_MsiDoActionW)(DWORD, LPCWSTR);
 typedef UINT (WINAPI *pfn_MsiEnumPatchesExA)(LPCSTR, LPCSTR, DWORD, DWORD, DWORD, LPSTR, LPSTR, int *, LPSTR, DWORD *);
 typedef UINT (WINAPI *pfn_MsiEnableLogW)(DWORD, LPCWSTR, DWORD);
+
+typedef struct {
+    pfn_MsiDoActionW pDoAction;
+    DWORD pkg;
+    volatile LONG stop;
+} msi_log_worker_ctx_t;
+
+static DWORD WINAPI msi_log_worker(void *arg)
+{
+    msi_log_worker_ctx_t *c = (msi_log_worker_ctx_t *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        c->pDoAction(c->pkg, L"Hunt6ConcurrentLog");
+    }
+    return 0;
+}
 
 static UINT msi_exec(pfn_MsiDatabaseOpenViewW pOpenView, pfn_MsiViewExecute pExec, pfn_MsiCloseHandle pClose, DWORD db, LPCWSTR sql)
 {
@@ -60,10 +77,12 @@ static void test_msi_hardening(void)
     pfn_MsiDatabaseCommit pCommit = (pfn_MsiDatabaseCommit)(void *)GetProcAddress(msi, "MsiDatabaseCommit");
     pfn_MsiCloseHandle pClose = (pfn_MsiCloseHandle)(void *)GetProcAddress(msi, "MsiCloseHandle");
     pfn_MsiInstallProductW pInstall = (pfn_MsiInstallProductW)(void *)GetProcAddress(msi, "MsiInstallProductW");
+    pfn_MsiOpenPackageW pOpenPkg = (pfn_MsiOpenPackageW)(void *)GetProcAddress(msi, "MsiOpenPackageW");
+    pfn_MsiDoActionW pDoAction = (pfn_MsiDoActionW)(void *)GetProcAddress(msi, "MsiDoActionW");
     pfn_MsiEnumPatchesExA pEnumPatches = (pfn_MsiEnumPatchesExA)(void *)GetProcAddress(msi, "MsiEnumPatchesExA");
     pfn_MsiEnableLogW pEnableLog = (pfn_MsiEnableLogW)(void *)GetProcAddress(msi, "MsiEnableLogW");
-    CHECK(pOpenDb && pOpenView && pExec && pCommit && pClose && pInstall && pEnumPatches && pEnableLog);
-    if (!pOpenDb || !pOpenView || !pExec || !pCommit || !pClose || !pInstall || !pEnumPatches || !pEnableLog) return;
+    CHECK(pOpenDb && pOpenView && pExec && pCommit && pClose && pInstall && pOpenPkg && pDoAction && pEnumPatches && pEnableLog);
+    if (!pOpenDb || !pOpenView || !pExec || !pCommit || !pClose || !pInstall || !pOpenPkg || !pDoAction || !pEnumPatches || !pEnableLog) return;
 
     DWORD pid = GetCurrentProcessId();
     WCHAR tmp_dir[MAX_PATH], msi_path[MAX_PATH], log_path[MAX_PATH], esc_dir[MAX_PATH], esc_sxs[MAX_PATH];
@@ -131,6 +150,58 @@ static void test_msi_hardening(void)
     sidlen = 0;
     UINT er = pEnumPatches(NULL, NULL, 7, 0xF, 0, NULL, NULL, NULL, NULL, &sidlen);
     CHECK(er == ERROR_NO_MORE_ITEMS || er == ERROR_SUCCESS || er == ERROR_MORE_DATA);
+
+    /* Concurrent MsiEnableLogW toggle/switch while Package::log() runs on worker threads:
+     * stale ui.log_gen snapshots (disabled / failed-open / old path) must never overwrite or wipe newer log_file.fp */
+    {
+        WCHAR log_a[MAX_PATH], log_b[MAX_PATH], log_bad[MAX_PATH], log_final[MAX_PATH];
+        swprintf(log_a, MAX_PATH, L"%shunt6_msilog_a_%lu.log", tmp_dir, (unsigned long)pid);
+        swprintf(log_b, MAX_PATH, L"%shunt6_msilog_b_%lu.log", tmp_dir, (unsigned long)pid);
+        swprintf(log_bad, MAX_PATH, L"%shunt6_no_such_dir_%lu\\bad.log", tmp_dir, (unsigned long)pid);
+        swprintf(log_final, MAX_PATH, L"%shunt6_msilog_final_%lu.log", tmp_dir, (unsigned long)pid);
+        DeleteFileW(log_a); DeleteFileW(log_b); DeleteFileW(log_final);
+
+        DWORD pkg = 0;
+        CHECK(pOpenPkg(msi_path, &pkg) == ERROR_SUCCESS && pkg != 0);
+        if (pkg) {
+            msi_log_worker_ctx_t lctx = { pDoAction, pkg, 0 };
+            HANDLE th[2];
+            th[0] = CreateThread(NULL, 0, msi_log_worker, &lctx, 0, NULL);
+            th[1] = CreateThread(NULL, 0, msi_log_worker, &lctx, 0, NULL);
+            CHECK(th[0] && th[1]);
+            for (int iter = 0; iter < 40; iter++) {
+                CHECK(pEnableLog(0x1 | 0x2, log_a, 0) == ERROR_SUCCESS);
+                CHECK(pEnableLog(0, NULL, 0) == ERROR_SUCCESS);
+                CHECK(pEnableLog(0x1 | 0x2, log_bad, 0) == ERROR_SUCCESS);
+                CHECK(pEnableLog(0x1 | 0x2, log_b, 0) == ERROR_SUCCESS);
+            }
+            /* Settle on log_final while workers are still logging, then stop workers and emit a final marker */
+            CHECK(pEnableLog(0x1 | 0x2, log_final, 0) == ERROR_SUCCESS);
+            Sleep(20);
+            InterlockedExchange(&lctx.stop, 1);
+            if (th[0]) { WaitForSingleObject(th[0], 5000); CloseHandle(th[0]); }
+            if (th[1]) { WaitForSingleObject(th[1], 5000); CloseHandle(th[1]); }
+            pDoAction(pkg, L"Hunt6FinalMarker");
+            pClose(pkg);
+
+            /* Verify log_final received Hunt6FinalMarker (not wiped by an earlier disabled/failed-open gen) */
+            HANDLE hf = CreateFileW(log_final, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE);
+            if (hf != INVALID_HANDLE_VALUE) {
+                char buf[8192];
+                DWORD rd = 0;
+                BOOL found = FALSE;
+                while (ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL) && rd > 0) {
+                    buf[rd] = '\0';
+                    if (strstr(buf, "Hunt6FinalMarker")) { found = TRUE; break; }
+                }
+                CloseHandle(hf);
+                CHECK(found);
+            }
+        }
+        pEnableLog(0, NULL, 0);
+        DeleteFileW(log_a); DeleteFileW(log_b); DeleteFileW(log_final);
+    }
 
     pEnableLog(0, NULL, 0);
     DeleteFileW(msi_path);
@@ -299,9 +370,97 @@ static void test_taskschd_hardening(void)
     svc->lpVtbl->Release(svc);
 }
 
-/* ================================================================== 3. RtlCreateSystemVolumeInformationFolder */
+/* ================================================================== 3. RtlCreateSystemVolumeInformationFolder & BootStatus concurrency */
 typedef struct { USHORT Length; USHORT MaximumLength; PWSTR Buffer; } USTR_t;
 typedef LONG (WINAPI *pfn_RtlCreateSVI)(const USTR_t *);
+typedef LONG (WINAPI *pfn_RtlCreateBSD)(const USTR_t *);
+typedef LONG (WINAPI *pfn_RtlLockBSD)(HANDLE *);
+typedef LONG (WINAPI *pfn_RtlGetSetBSD)(HANDLE, BOOLEAN, ULONG, void *, ULONG, ULONG *);
+typedef LONG (WINAPI *pfn_RtlUnlockBSD)(HANDLE);
+
+typedef struct {
+    pfn_RtlLockBSD pLock;
+    pfn_RtlGetSetBSD pGetSet;
+    pfn_RtlUnlockBSD pUnlock;
+    volatile LONG stop;
+    volatile LONG errors;
+} bsd_race_ctx_t;
+
+static DWORD WINAPI bsd_locker_thread(void *arg)
+{
+    bsd_race_ctx_t *c = (bsd_race_ctx_t *)arg;
+    BYTE prev = 0;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        HANDLE h = NULL;
+        if (c->pLock(&h) != 0 || !h) { InterlockedIncrement(&c->errors); break; }
+        BYTE val = 0;
+        ULONG rlen = 0;
+        if (c->pGetSet(h, TRUE, 2 /* AabTimeout */, &val, 1, &rlen) != 0 || rlen != 1)
+            InterlockedIncrement(&c->errors);
+        else if (val < prev)
+            InterlockedIncrement(&c->errors);
+        else
+            prev = val;
+        if (c->pUnlock(h) != 0) InterlockedIncrement(&c->errors);
+    }
+    return 0;
+}
+
+static void test_bsd_concurrent(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    pfn_RtlCreateBSD pCreate = nt ? (pfn_RtlCreateBSD)(void *)GetProcAddress(nt, "RtlCreateBootStatusDataFile") : NULL;
+    pfn_RtlLockBSD pLock = nt ? (pfn_RtlLockBSD)(void *)GetProcAddress(nt, "RtlLockBootStatusData") : NULL;
+    pfn_RtlGetSetBSD pGetSet = nt ? (pfn_RtlGetSetBSD)(void *)GetProcAddress(nt, "RtlGetSetBootStatusData") : NULL;
+    pfn_RtlUnlockBSD pUnlock = nt ? (pfn_RtlUnlockBSD)(void *)GetProcAddress(nt, "RtlUnlockBootStatusData") : NULL;
+    CHECK(pCreate && pLock && pGetSet && pUnlock);
+    if (!pCreate || !pLock || !pGetSet || !pUnlock) return;
+
+    CHECK(pCreate(NULL) == 0);
+    HANDLE h0 = NULL;
+    CHECK(pLock(&h0) == 0 && h0 != NULL);
+    BYTE init_v = 10;
+    ULONG rl = 0;
+    CHECK(pGetSet(h0, FALSE, 2 /* AabTimeout */, &init_v, 1, &rl) == 0);
+    CHECK(pUnlock(h0) == 0);
+
+    bsd_race_ctx_t ctx = { pLock, pGetSet, pUnlock, 0, 0 };
+    HANDLE th = CreateThread(NULL, 0, bsd_locker_thread, &ctx, 0, NULL);
+    CHECK(th != NULL);
+
+    /* Monotonically increment AabTimeout while bsd_locker_thread hammers RtlLockBootStatusData/Unlock:
+     * stale disk reads must never clobber g_bsd_data backward and concurrent flushes must not corrupt bootstat.dat */
+    BYTE last_written = init_v;
+    for (int i = 1; i <= 80; i++) {
+        HANDLE h = NULL;
+        CHECK(pLock(&h) == 0 && h != NULL);
+        if (h) {
+            BYTE v = (BYTE)(10 + i);
+            ULONG outl = 0;
+            CHECK(pGetSet(h, FALSE, 2, &v, 1, &outl) == 0);
+            BYTE rd = 0;
+            CHECK(pGetSet(h, TRUE, 2, &rd, 1, &outl) == 0 && rd == v);
+            last_written = v;
+            CHECK(pUnlock(h) == 0);
+        }
+    }
+    InterlockedExchange(&ctx.stop, 1);
+    if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    CHECK(ctx.errors == 0);
+
+    /* Final value survives reload and bootstat.dat is intact (2048 bytes, not truncated) */
+    HANDLE hf_bsd = NULL;
+    CHECK(pLock(&hf_bsd) == 0 && hf_bsd != NULL);
+    if (hf_bsd) {
+        BYTE final_v = 0;
+        ULONG outl = 0;
+        CHECK(pGetSet(hf_bsd, TRUE, 2, &final_v, 1, &outl) == 0 && final_v == last_written);
+        CHECK(pUnlock(hf_bsd) == 0);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    CHECK(GetFileAttributesExW(L"C:\\Windows\\bootstat.dat", GetFileExInfoStandard, &fad));
+    CHECK(fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 2048);
+}
 
 static void test_rtl_svi(void)
 {
@@ -727,6 +886,7 @@ int main(void)
 {
     test_msi_hardening();
     test_taskschd_hardening();
+    test_bsd_concurrent();
     test_rtl_svi();
     test_rasapi32_hardening();
     test_dxva2_hardening();

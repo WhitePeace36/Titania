@@ -336,11 +336,24 @@ void Package::log(const char *fmt, ...)
     bool need_open = false;
     {
         tt::ScopedLock fl(log_file.lock);
+        int32_t dgen = (int32_t)(gen - log_file.gen);
+        if (dgen < 0) {
+            /* Stale ui.log_gen snapshot: keep newer log_file state intact */
+            if (log_file.fp) {
+                time_t t = time(nullptr);
+                struct tm tm;
+                localtime_r(&t, &tm);
+                fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
+                fflush(log_file.fp);
+            }
+            return;
+        }
         if (path.empty()) {
             old_fp = log_file.fp;
             log_file.fp = nullptr;
             log_file.path.clear();
-        } else if (!log_file.fp || log_file.path != path || log_file.gen != gen) {
+            log_file.gen = gen;
+        } else if (dgen > 0 || !log_file.fp || log_file.path != path) {
             need_open = true;
         }
     }
@@ -356,9 +369,12 @@ void Package::log(const char *fmt, ...)
         }
         if (!new_fp) {
             tt::ScopedLock fl(log_file.lock);
-            old_fp = log_file.fp;
-            log_file.fp = nullptr;
-            log_file.path.clear();
+            if ((int32_t)(gen - log_file.gen) >= 0) {
+                old_fp = log_file.fp;
+                log_file.fp = nullptr;
+                log_file.path.clear();
+                log_file.gen = gen;
+            }
             fl.unlock();
             if (old_fp) fclose(old_fp);
             return;
@@ -368,7 +384,8 @@ void Package::log(const char *fmt, ...)
     {
         tt::ScopedLock fl(log_file.lock);
         if (new_fp) {
-            if (!log_file.fp || log_file.path != path || log_file.gen != gen) {
+            int32_t dgen = (int32_t)(gen - log_file.gen);
+            if (dgen > 0 || (!log_file.fp && dgen == 0)) {
                 drop_fp = log_file.fp;
                 log_file.fp = new_fp;
                 log_file.path = path;
@@ -2933,6 +2950,7 @@ static UINT act_ini(Package *p, bool remove)
         if (fd < 0) return;
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
+        { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
         if (st.st_size == 0) { close(fd); unlink(up.c_str()); return; }
         if (st.st_size > 4096) { close(fd); return; }
         std::string data;
@@ -2940,7 +2958,8 @@ static UINT act_ini(Package *p, bool remove)
         for (;;) {
             ssize_t r;
             do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
-            if (r <= 0) break;
+            if (r < 0) { close(fd); return; }
+            if (r == 0) break;
             if (data.size() + (size_t)r > 4096) { close(fd); return; }
             data.append(buf, (size_t)r);
         }

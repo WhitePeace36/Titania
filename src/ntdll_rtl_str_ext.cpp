@@ -145,8 +145,11 @@ struct bsd_handle_state {
 };
 
 static pthread_mutex_t g_bsd_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_bsd_io_lock = PTHREAD_MUTEX_INITIALIZER; /* acquired BEFORE g_bsd_lock */
 static BYTE g_bsd_data[BSD_FILE_SIZE];
 static bool g_bsd_inited = false;
+static uint64_t g_bsd_gen = 0;         /* protected by g_bsd_lock; bumped on mutations */
+static uint64_t g_bsd_written_gen = 0; /* protected by g_bsd_io_lock; last gen flushed to default path */
 static void *g_unicode_callouts = nullptr;
 static ULONG g_atom_pkg_tag = 0;
 
@@ -175,7 +178,7 @@ static std::string bsd_default_unix_path()
     return s;
 }
 
-static size_t bsd_read_file_offlock(const std::string &path, BYTE *out, size_t max_len)
+static size_t bsd_read_file_io_locked(const std::string &path, BYTE *out, size_t max_len)
 {
     if (path.empty()) return 0;
     int fd;
@@ -195,7 +198,7 @@ static size_t bsd_read_file_offlock(const std::string &path, BYTE *out, size_t m
     return got;
 }
 
-static void bsd_write_file_offlock(const std::string &path, const BYTE *data, size_t len)
+static void bsd_write_file_io_locked(const std::string &path, const BYTE *data, size_t len)
 {
     if (path.empty()) return;
     int fd;
@@ -212,6 +215,25 @@ static void bsd_write_file_offlock(const std::string &path, const BYTE *data, si
         written += (size_t)r;
     }
     close(fd);
+}
+
+/* Serialize bootstat.dat writes via g_bsd_io_lock (acquired BEFORE g_bsd_lock), skipping superseded flushes. */
+static void bsd_flush_file(const std::string &path, uint64_t target_gen, bool is_default)
+{
+    if (path.empty()) return;
+    tt::ScopedLock iolk(g_bsd_io_lock);
+    if (is_default && target_gen != 0 && target_gen < g_bsd_written_gen) return;
+    BYTE snap[BSD_FILE_SIZE];
+    uint64_t cur_gen = 0;
+    {
+        tt::ScopedLock lk(g_bsd_lock);
+        bsd_init_defaults_locked();
+        memcpy(snap, g_bsd_data, sizeof(snap));
+        cur_gen = g_bsd_gen;
+    }
+    if (is_default && target_gen != 0 && cur_gen < g_bsd_written_gen) return;
+    bsd_write_file_io_locked(path, snap, sizeof(snap));
+    if (is_default && cur_gen > g_bsd_written_gen) g_bsd_written_gen = cur_gen;
 }
 
 static void bsd_destroy(void *p)
@@ -1000,14 +1022,9 @@ static WINAPI NTSTATUS tt_RtlCreateBootStatusDataFile(const UNICODE_STRING *file
             free(p);
         }
     }
-    if (upath.empty()) upath = bsd_default_unix_path();
-    BYTE snap[BSD_FILE_SIZE];
-    {
-        tt::ScopedLock lk(g_bsd_lock);
-        bsd_init_defaults_locked();
-        memcpy(snap, g_bsd_data, sizeof(snap));
-    }
-    bsd_write_file_offlock(upath, snap, sizeof(snap));
+    bool is_default = upath.empty();
+    if (is_default) upath = bsd_default_unix_path();
+    bsd_flush_file(upath, 0, is_default);
     return ST_SUCCESS;
 }
 
@@ -1017,14 +1034,26 @@ static WINAPI NTSTATUS tt_RtlLockBootStatusData(HANDLE *file_handle)
     if (!file_handle) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_val(file_handle, (HANDLE)nullptr, &st)) return st;
     std::string upath = bsd_default_unix_path();
-    BYTE tmp[BSD_FILE_SIZE];
-    size_t got = bsd_read_file_offlock(upath, tmp, sizeof(tmp));
     {
-        tt::ScopedLock lk(g_bsd_lock);
-        bsd_init_defaults_locked();
-        if (got >= 16) {
-            memset(g_bsd_data, 0, sizeof(g_bsd_data));
-            memcpy(g_bsd_data, tmp, got);
+        tt::ScopedLock iolk(g_bsd_io_lock);
+        uint64_t gen0 = 0;
+        {
+            tt::ScopedLock lk(g_bsd_lock);
+            bsd_init_defaults_locked();
+            gen0 = g_bsd_gen;
+        }
+        /* Skip loading disk if an unflushed in-memory mutation (gen0 > g_bsd_written_gen) is ahead of disk. */
+        if (gen0 == g_bsd_written_gen) {
+            BYTE tmp[BSD_FILE_SIZE];
+            size_t got = bsd_read_file_io_locked(upath, tmp, sizeof(tmp));
+            if (got >= 16) {
+                tt::ScopedLock lk(g_bsd_lock);
+                /* Only install disk snapshot if no in-memory mutation raced while reading. */
+                if (g_bsd_gen == gen0) {
+                    memset(g_bsd_data, 0, sizeof(g_bsd_data));
+                    memcpy(g_bsd_data, tmp, got);
+                }
+            }
         }
     }
     bsd_handle_state *bs = new (std::nothrow) bsd_handle_state{ upath };
@@ -1082,14 +1111,14 @@ static WINAPI NTSTATUS tt_RtlGetSetBootStatusData(HANDLE file_handle, BOOLEAN re
         BYTE tmp[64];
         memcpy(tmp, buffer, desc.size);
         bsd_handle_state *bs = static_cast<bsd_handle_state *>(o->u.custom.data);
-        BYTE snap[BSD_FILE_SIZE];
+        uint64_t my_gen = 0;
         {
             tt::ScopedLock lk(g_bsd_lock);
             bsd_init_defaults_locked();
             memcpy(g_bsd_data + desc.offset, tmp, desc.size);
-            memcpy(snap, g_bsd_data, sizeof(snap));
+            my_gen = ++g_bsd_gen;
         }
-        bsd_write_file_offlock(bs->unix_path, snap, sizeof(snap));
+        bsd_flush_file(bs->unix_path, my_gen, true);
     }
     tt_object_release(o);
     return ST_SUCCESS;
@@ -1104,13 +1133,7 @@ static WINAPI NTSTATUS tt_RtlUnlockBootStatusData(HANDLE file_handle)
         return ST_INVALID_HANDLE;
     }
     bsd_handle_state *bs = static_cast<bsd_handle_state *>(o->u.custom.data);
-    BYTE snap[BSD_FILE_SIZE];
-    {
-        tt::ScopedLock lk(g_bsd_lock);
-        bsd_init_defaults_locked();
-        memcpy(snap, g_bsd_data, sizeof(snap));
-    }
-    bsd_write_file_offlock(bs->unix_path, snap, sizeof(snap));
+    bsd_flush_file(bs->unix_path, 0, true);
     bool closed = tt_handle_close_if(file_handle, o);
     tt_object_release(o);
     return closed ? ST_SUCCESS : ST_INVALID_HANDLE;
