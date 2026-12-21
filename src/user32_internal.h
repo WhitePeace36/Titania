@@ -827,9 +827,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x0001: case 0x0081: {   /* WM_CREATE, WM_NCCREATE */
         if (!lp) return call(m, wp, lp);
         xl_cs cs = *(const xl_cs *)lp;
-        bool static_ord = !to_uni || (w && w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"static") &&
-            (((DWORD)cs.style & 0x1Fu) == 0x03u /* SS_ICON */ || ((DWORD)cs.style & 0x1Fu) == 0x0Eu /* SS_BITMAP */));
-        void *name = static_ord ? xl_ansi_ordinal(cs.name, to_uni) : nullptr;
+        void *name = xl_ansi_ordinal(cs.name, to_uni);
         if (!name) name = xl_str(cs.name, to_uni);
         void *cls = xl_str(cs.cls, to_uni);
         if (name) cs.name = name;
@@ -843,7 +841,9 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     case 0x0220: {   /* WM_MDICREATE */
         if (!lp) return call(m, wp, lp);
         xl_mdics mdi = *(const xl_mdics *)lp;
-        void *title = xl_str(mdi.title, to_uni), *cls = xl_str(mdi.cls, to_uni);
+        void *title = xl_ansi_ordinal(mdi.title, to_uni);
+        if (!title) title = xl_str(mdi.title, to_uni);
+        void *cls = xl_str(mdi.cls, to_uni);
         if (title) mdi.title = title;
         if (cls) mdi.cls = cls;
         LRESULT r = call(m, wp, (LPARAM)&mdi);

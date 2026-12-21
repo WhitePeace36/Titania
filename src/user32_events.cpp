@@ -159,8 +159,12 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     tt_thread *me = tt_ensure_thread();
     bool quit = false; int quit_code = 0;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
+    auto wl_grab_live = [&]() -> bool {
+        tt_window *cur = tt_window_get(h);
+        return cur && !cur->destroyed && cur->wl && tt_wl_grab_active(cur->wl);
+    };
     if (wl_grab) {
-        while (tt_wl_grab_active(top->wl) && tt_window_get(h)) {
+        while (wl_grab_live()) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
             MSG m;
             if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
@@ -171,10 +175,10 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
                 tt_DispatchMessageW(&m);
                 continue;
             }
-            if (!tt_wl_grab_active(top->wl)) break;
+            if (!wl_grab_live()) break;
             struct timespec ts = { 0, 100000000 };
             __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-            if (tt_wl_grab_active(top->wl) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+            if (wl_grab_live() && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
                 tt_futex_wait(&me->wake_seq, seq, &ts);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         }

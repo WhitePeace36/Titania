@@ -147,13 +147,25 @@ static unsigned kbd_char_cp(void)
     static __thread unsigned cached_cp;
     if (lang == cached_lang && cached_cp) return cached_cp;
     auto gli = (gli_t)tt_cached_builtin(&s_gli, "kernel32", "GetLocaleInfoW");
+    DWORD saved_err = tt_get_last_error();
     DWORD cp = 0;
-    if (gli && gli((DWORD)lang, 0x20001004u /* LOCALE_RETURN_NUMBER | LOCALE_IDEFAULTANSICODEPAGE */, (WCHAR *)&cp, 2) > 0 && cp) {
-        cached_lang = lang;
-        cached_cp = (unsigned)cp;
-        return cached_cp;
-    }
-    return tt_acp;
+    if (gli) gli((DWORD)lang, 0x20001004u /* LOCALE_RETURN_NUMBER | LOCALE_IDEFAULTANSICODEPAGE */, (WCHAR *)&cp, 2);
+    tt_set_last_error(saved_err);
+    cached_lang = lang;
+    cached_cp = cp ? (unsigned)cp : tt_acp;
+    return cached_cp;
+}
+static bool kbd_cp_lead(unsigned cp, unsigned char b)
+{
+    if (cp == tt_acp) return tt_acp_lead(b);
+    typedef BOOL (WINAPI *idlb_t)(UINT, BYTE);
+    static void *s_idlb;
+    auto idlb = (idlb_t)tt_cached_builtin(&s_idlb, "kernel32", "IsDBCSLeadByteEx");
+    if (!idlb) return tt_acp_lead(b);
+    DWORD saved_err = tt_get_last_error();
+    BOOL r = idlb(cp, b);
+    tt_set_last_error(saved_err);
+    return r != 0;
 }
 static WCHAR acp_char(const char *b, int n)
 {
@@ -176,20 +188,21 @@ int tt_user32::char_acp(WCHAR c, unsigned char out[2])   /* 1 or 2 bytes */
 bool tt_user32::char_atow(UINT m, WPARAM *wp, int slot)
 {
     if (tt_cp_is_utf8(tt_acp)) return true;
+    unsigned cp = kbd_char_cp();
     char ch[2];
     unsigned char lo = (unsigned char)*wp, hi = (unsigned char)(*wp >> 8);
     WCHAR c;
     if (m == WM_CHAR) {
         if (hi) { ch[0] = (char)lo; ch[1] = (char)hi; c = acp_char(ch, 2); map_lead[slot] = 0; }   /* both bytes at once: lead in the low byte */
         else if (map_lead[slot]) { ch[0] = (char)map_lead[slot]; ch[1] = (char)lo; c = acp_char(ch, 2); map_lead[slot] = 0; }
-        else if (!tt_acp_lead(lo)) { ch[0] = (char)lo; c = acp_char(ch, 1); }
+        else if (!kbd_cp_lead(cp, lo)) { ch[0] = (char)lo; c = acp_char(ch, 1); }
         else { map_lead[slot] = lo; return false; }
         *wp = c;
         return true;
     }
     if (m == 0x0286) {   /* WM_IME_CHAR: lead byte in the high byte */
         if (hi) { ch[0] = (char)hi; ch[1] = (char)lo; c = acp_char(ch, 2); } else { ch[0] = (char)lo; c = acp_char(ch, 1); }
-    } else if (hi && tt_acp_lead(lo)) { ch[0] = (char)lo; ch[1] = (char)hi; c = acp_char(ch, 2); }
+    } else if (hi && kbd_cp_lead(cp, lo)) { ch[0] = (char)lo; ch[1] = (char)hi; c = acp_char(ch, 2); }
     else { ch[0] = (char)lo; c = acp_char(ch, 1); }
     *wp = (*wp & ~(WPARAM)0xFFFF) | c;
     return true;
@@ -257,23 +270,12 @@ int tt_user32::a2w_cut(const char *s, int n, WCHAR *out, int cap)
     memcpy(out, w, (size_t)k * 2); free(w);
     return k;
 }
-/* one string of a create structure in the other kind (an atom or NULL stays); 0xFFFF + id (a resource
- * name) becomes 0xFF + id in ANSI */
+/* one string of a create structure in the other kind (an atom or NULL stays); resource ordinals
+ * ({0xFF, lo, hi} <-> {0xFFFF, id, 0}) are handled by xl_ansi_ordinal on lpszName/mdi.title only */
 void *tt_user32::xl_str(const void *s, bool to_uni)
 {
     if ((uintptr_t)s < 0x10000) return nullptr;
-    if (to_uni) {
-        const unsigned char *a = (const unsigned char *)s;
-        if (tt_mem_readable(a, 3) && a[0] == 0xFF) {
-            WCHAR *w = (WCHAR *)calloc(3, sizeof(WCHAR));
-            if (w) { w[0] = 0xFFFF; w[1] = (WCHAR)((unsigned)a[1] | ((unsigned)a[2] << 8)); }
-            return w;
-        }
-        return tt_acp2w((const char *)s, -1);
-    }
-    const WCHAR *w = (const WCHAR *)s;
-    if (w[0] == 0xFFFF) { char *a = (char *)calloc(4, 1); if (a) { a[0] = (char)0xFF; a[1] = (char)w[1]; a[2] = (char)(w[1] >> 8); } return a; }
-    return tt_w2acp(w, -1);
+    return to_uni ? (void *)tt_acp2w((const char *)s, -1) : (void *)tt_w2acp((const WCHAR *)s, -1);
 }
 /* window procedure handles: GetWindowLongPtrA/W(GWLP_WNDPROC) of a procedure of the other kind gives
  * 0xFFFF0000 | index instead of the procedure (Windows and Wine do the same), and CallWindowProcA/W

@@ -362,17 +362,34 @@ static void test_window_geom_and_redraw(void)
 
 /* ---- 5. Message queue: SendMessageCallback(NULL,1), WM_QUIT GetQueueStatus, kbd layout WM_CHAR, 0xFF ordinal, VK_F1/VK_APPS/Shift+F10 ---- */
 static int g_user_seen = 0, g_help_seen = 0, g_ctx_posted = 0, g_ctx_sent = 0;
+static int g_char_cnt = 0;
 static WPARAM g_last_char_wp = 0;
 static WCHAR g_ord_name[3] = { 0 };
+static WCHAR g_ord_cls[8] = { 0 };
+static WCHAR g_mdi_title[3] = { 0 };
+static WCHAR g_mdi_cls[8] = { 0 };
 
 static LRESULT CALLBACK msg_test_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_NCCREATE) {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
         if (cs->lpszName) memcpy(g_ord_name, cs->lpszName, 2 * sizeof(WCHAR));
+        if (cs->lpszClass && ((ULONG_PTR)cs->lpszClass >> 16)) {
+            memset(g_ord_cls, 0, sizeof(g_ord_cls));
+            wcsncpy(g_ord_cls, cs->lpszClass, 7);
+        }
+    }
+    if (m == WM_MDICREATE) {
+        MDICREATESTRUCTW *mcs = (MDICREATESTRUCTW *)lp;
+        if (mcs && mcs->szTitle && ((ULONG_PTR)mcs->szTitle >> 16)) memcpy(g_mdi_title, mcs->szTitle, 2 * sizeof(WCHAR));
+        if (mcs && mcs->szClass && ((ULONG_PTR)mcs->szClass >> 16)) {
+            memset(g_mdi_cls, 0, sizeof(g_mdi_cls));
+            wcsncpy(g_mdi_cls, mcs->szClass, 7);
+        }
+        return 0;
     }
     if (m == WM_USER) g_user_seen++;
-    if (m == WM_CHAR) g_last_char_wp = wp;
+    if (m == WM_CHAR) { g_char_cnt++; g_last_char_wp = wp; }
     if (m == WM_HELP) g_help_seen++;
     if (m == WM_CONTEXTMENU) {
         if (InSendMessage()) g_ctx_sent++;
@@ -509,6 +526,163 @@ static void test_xproc_children(const char *argv0)
     DestroyWindow(parent);
 }
 
+/* ---- 7. Review follow-up findings (1-7) ---- */
+static int g_rev_ncpaint = 0, g_rev_bg_actapp = 0, g_rev_wpc_cnt = 0;
+
+static LRESULT CALLBACK rev_destroy_sm_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ENTERSIZEMOVE) {
+        DestroyWindow(h);
+        return 0;
+    }
+    if (m == WM_NCPAINT) g_rev_ncpaint++;
+    if (m == WM_ACTIVATEAPP && wp) g_rev_bg_actapp++;
+    if (m == WM_WINDOWPOSCHANGING) g_rev_wpc_cnt++;
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static DWORD WINAPI bg_focus_thread(void *arg)
+{
+    HANDLE ev = (HANDLE)arg;
+    HWND bg = CreateWindowExW(0, L"WaveADRev", L"bg", WS_POPUP | WS_VISIBLE, 20, 20, 80, 80, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (bg) {
+        g_rev_bg_actapp = 0;
+        SetFocus(bg);
+        DestroyWindow(bg);
+    }
+    SetEvent(ev);
+    return 0;
+}
+
+static void test_review_findings(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = rev_destroy_sm_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"WaveADRev";
+    RegisterClassW(&wc);
+
+    HWND w = CreateWindowExW(0, L"WaveADMsgW", L"rev", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 120, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(w != NULL, "rev window created");
+
+    /* Finding 1: quit_qs_sticky visible in MsgWaitForMultipleObjectsEx(MWMO_INPUTAVAILABLE) & cleared on retrieving posted/input msg */
+    flush_msgs();
+    PostQuitMessage(0x43);
+    MSG qm = { 0 };
+    CHECK(PeekMessageA(&qm, NULL, 0, 0, PM_REMOVE) && qm.message == WM_QUIT, "F1: removed WM_QUIT");
+    DWORD mw = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
+    CHECK(mw == WAIT_OBJECT_0, "F1: MsgWait(MWMO_INPUTAVAILABLE) sees sticky QS_POSTMESSAGE (got %lu)", mw);
+    PostMessageW(w, WM_USER + 50, 0, 0);
+    CHECK(PeekMessageW(&qm, NULL, 0, 0, PM_REMOVE) && qm.message == WM_USER + 50, "F1: removed posted msg");
+    DWORD qs = GetQueueStatus(QS_ALLINPUT);
+    CHECK(qs == 0, "F1: GetQueueStatus cleared after removing posted msg (got 0x%08lx)", qs);
+
+    PostQuitMessage(0x44);
+    CHECK(PeekMessageA(&qm, NULL, 0, 0, PM_REMOVE) && qm.message == WM_QUIT, "F1: removed second WM_QUIT");
+    INPUT in = { INPUT_KEYBOARD };
+    in.ki.wVk = 'Z';
+    SendInput(1, &in, sizeof(in));
+    in.ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(1, &in, sizeof(in));
+    CHECK(PeekMessageW(&qm, NULL, 0, 0, PM_REMOVE) && qm.message == WM_KEYDOWN, "F1: retrieved hw key after pass 0");
+    qs = GetQueueStatus(QS_POSTMESSAGE);
+    CHECK((HIWORD(qs) & QS_POSTMESSAGE) == 0, "F1: quit_qs_sticky cleared after pass 0 finished without WM_QUIT (got 0x%08lx)", qs);
+    flush_msgs();
+
+    /* Finding 2: kbd_char_cp() preserves LastError + char_atow checks DBCS lead bytes against active keyboard CP (CP932) */
+    HKL orig_hkl = GetKeyboardLayout(0);
+    HKL jp = LoadKeyboardLayoutA("00000411", KLF_ACTIVATE);
+    if (jp) {
+        ActivateKeyboardLayout(jp, 0);
+        PostMessageW(w, WM_CHAR, 0x3042 /* Hiragana A -> CP932 0x82 0xA0 */, 0);
+        MSG cm1 = { 0 }, cm2 = { 0 };
+        SetLastError(0x12345678);
+        CHECK(GetMessageA(&cm1, w, 0, 0) && cm1.message == WM_CHAR && cm1.wParam == 0x82,
+              "F2: JP HKL GetMessageA lead byte got 0x%Ix expected 0x82", cm1.wParam);
+        CHECK(GetLastError() == 0x12345678, "F2: GetMessageA preserved LastError (got 0x%lx)", GetLastError());
+        CHECK(GetMessageA(&cm2, w, 0, 0) && cm2.message == WM_CHAR && cm2.wParam == 0xa0,
+              "F2: JP HKL GetMessageA trail byte got 0x%Ix expected 0xa0", cm2.wParam);
+        g_char_cnt = 0; g_last_char_wp = 0;
+        SetLastError(0x23456789);
+        DispatchMessageA(&cm1);
+        CHECK(g_char_cnt == 0, "F2: CP932 lead byte 0x82 buffered (char_cnt=%d)", g_char_cnt);
+        CHECK(GetLastError() == 0x23456789, "F2: DispatchMessageA(lead) preserved LastError (got 0x%lx)", GetLastError());
+        DispatchMessageA(&cm2);
+        CHECK(g_char_cnt == 1 && g_last_char_wp == 0x3042, "F2: CP932 trail byte delivered U+3042 (cnt=%d wp=0x%Ix)", g_char_cnt, g_last_char_wp);
+        ActivateKeyboardLayout(orig_hkl, 0);
+    }
+
+    /* Finding 6: 0xFF ordinal decoded ONLY on lpszName/szTitle, NEVER on lpszClass/szClass */
+    CREATESTRUCTA csa = { 0 };
+    csa.lpszName = "\xff\x34\x12";
+    csa.lpszClass = "\xff" "ClsW";
+    memset(g_ord_name, 0, sizeof(g_ord_name));
+    memset(g_ord_cls, 0, sizeof(g_ord_cls));
+    SendMessageA(w, WM_NCCREATE, 0, (LPARAM)&csa);
+    CHECK(g_ord_name[0] == 0xFFFF && g_ord_name[1] == 0x1234, "F6: WM_NCCREATE lpszName decoded 0xFF ordinal (0x%04x,0x%04x)", g_ord_name[0], g_ord_name[1]);
+    CHECK(g_ord_cls[0] == 0x00FF && g_ord_cls[1] == L'C' && g_ord_cls[2] == L'l',
+          "F6: WM_NCCREATE lpszClass NOT decoded as ordinal (got 0x%04x,0x%04x,0x%04x)", g_ord_cls[0], g_ord_cls[1], g_ord_cls[2]);
+
+    MDICREATESTRUCTA mcsa = { 0 };
+    mcsa.szClass = "\xff" "ClsW";
+    mcsa.szTitle = "\xff\x78\x56";
+    memset(g_mdi_title, 0, sizeof(g_mdi_title));
+    memset(g_mdi_cls, 0, sizeof(g_mdi_cls));
+    SendMessageA(w, WM_MDICREATE, 0, (LPARAM)&mcsa);
+    CHECK(g_mdi_title[0] == 0xFFFF && g_mdi_title[1] == 0x5678, "F6: WM_MDICREATE szTitle decoded 0xFF ordinal (0x%04x,0x%04x)", g_mdi_title[0], g_mdi_title[1]);
+    CHECK(g_mdi_cls[0] == 0x00FF && g_mdi_cls[1] == L'C' && g_mdi_cls[2] == L'l',
+          "F6: WM_MDICREATE szClass NOT decoded as ordinal (got 0x%04x,0x%04x,0x%04x)", g_mdi_cls[0], g_mdi_cls[1], g_mdi_cls[2]);
+
+    DestroyWindow(w);
+
+    /* Finding 3: move_size_loop safely exits when WM_ENTERSIZEMOVE destroys the window */
+    HWND sm = CreateWindowExW(0, L"WaveADRev", L"sm", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(sm != NULL, "F3: sm window created");
+    SendMessageW(sm, WM_SYSCOMMAND, SC_SIZE | 9, 0);
+    CHECK(!IsWindow(sm), "F3: WM_ENTERSIZEMOVE DestroyWindow returned cleanly without UAF");
+
+    /* Finding 4: background thread SetFocus does NOT send WM_ACTIVATEAPP(TRUE) */
+    HWND fg = CreateWindowExW(0, L"WaveADMsgW", L"fg", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 120, 100, NULL, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(fg);
+    SetActiveWindow(fg);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, bg_focus_thread, ev, 0, NULL);
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0, "F4: bg focus thread finished");
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th);
+    CloseHandle(ev);
+    CHECK(g_rev_bg_actapp == 0, "F4: background thread SetFocus did not send WM_ACTIVATEAPP(TRUE) (cnt=%d)", g_rev_bg_actapp);
+    DestroyWindow(fg);
+
+    /* Finding 5: partial client RDW_VALIDATE (non-NULL rect) preserves ncpaint_dirty; full NULL RDW_VALIDATE clears it */
+    HWND nv = CreateWindowExW(0, L"WaveADRev", L"nv", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 150, 120, NULL, NULL, wc.hInstance, NULL);
+    UpdateWindow(nv);
+    RECT sub = { 0, 0, 10, 10 };
+    g_rev_ncpaint = 0;
+    SetWindowPos(nv, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_DEFERERASE);
+    InvalidateRect(nv, &sub, FALSE);
+    RedrawWindow(nv, &sub, NULL, RDW_VALIDATE);
+    RedrawWindow(nv, NULL, NULL, RDW_ERASENOW);
+    CHECK(g_rev_ncpaint >= 1, "F5: partial client RDW_VALIDATE preserved ncpaint_dirty (ncpaint=%d)", g_rev_ncpaint);
+    g_rev_ncpaint = 0;
+    SetWindowPos(nv, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_DEFERERASE);
+    RedrawWindow(nv, NULL, NULL, RDW_VALIDATE);
+    RedrawWindow(nv, NULL, NULL, RDW_ERASENOW);
+    CHECK(g_rev_ncpaint == 0, "F5: full NULL RDW_VALIDATE cleared ncpaint_dirty (ncpaint=%d)", g_rev_ncpaint);
+    DestroyWindow(nv);
+
+    /* Finding 7: HWND_NOTOPMOST on owned window does not double-notify its own owned child */
+    HWND o = CreateWindowExW(WS_EX_TOPMOST, L"WaveADMsgW", L"o", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, wc.hInstance, NULL);
+    HWND c1 = CreateWindowExW(0, L"WaveADMsgW", L"c1", WS_POPUP | WS_VISIBLE, 10, 10, 50, 50, o, NULL, wc.hInstance, NULL);
+    HWND c2 = CreateWindowExW(0, L"WaveADRev", L"c2", WS_POPUP | WS_VISIBLE, 20, 20, 50, 50, c1, NULL, wc.hInstance, NULL);
+    g_rev_wpc_cnt = 0;
+    SetWindowPos(c1, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(g_rev_wpc_cnt <= 1, "F7: HWND_NOTOPMOST did not double-notify owned child c2 (wpc=%d)", g_rev_wpc_cnt);
+    DestroyWindow(c2);
+    DestroyWindow(c1);
+    DestroyWindow(o);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "child") == 0) {
@@ -524,6 +698,7 @@ int main(int argc, char **argv)
     test_window_geom_and_redraw();
     test_messages_and_xlate();
     test_xproc_children(argv[0]);
+    test_review_findings();
 
     if (g_fails == 0) {
         printf("TEST_WAVE_AD_U32_WIN_MSG_1439 OK\n");

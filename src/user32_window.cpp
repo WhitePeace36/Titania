@@ -975,7 +975,7 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
         if (f & RDW_NOERASE_) w->erase_pending = false;
         upd_sub(w, rgn);
-        if (!upd_has_client_dirty(w)) { w->ncpaint_dirty = false; upd_changed(w); }
+        if (!upd_has_client_dirty(w)) { if (!rgn) w->ncpaint_dirty = false; upd_changed(w); }
     } else {
         if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
         if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
@@ -2621,7 +2621,7 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
                 if (root != w) {
                     if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
                     else place_top(w);
-                    if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
+                    if (!no_owner_zorder) place_owned_above_locked(w, nullptr);
                 }
             }
         } else {

@@ -752,6 +752,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
                     pointer_note_retrieved(q->pointer_frame_id[i], (uint16_t)(out->wParam & 0xFFFFu));
                 remove_entry(q, i);
                 if (c & QS_INTERNAL_) internal_left_locked(q, c);
+                else if (pass == 0 && (mask & QS_POSTMESSAGE_)) quit_qs_sticky = false;
             }
             msgq_unlock(q);
             return true;
@@ -765,8 +766,8 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             msgq_unlock(q);
             return true;
         }
+        if (pass == 0 && (mask & QS_POSTMESSAGE_)) quit_qs_sticky = false;
     }
-    if (mask & QS_POSTMESSAGE_) quit_qs_sticky = false;
     msgq_unlock(q);
 paint:
     /* WM_PAINT for invalid windows of this thread (per-queue dirty list: O(1) per paint, parent-before-child).
@@ -1500,6 +1501,7 @@ static bool msgwait_ready_ex(bool internal)
             if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+                !quit_qs_sticky &&
                 (!(mw_mask & QS_PAINT_) || !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)))
                 return false;
         }

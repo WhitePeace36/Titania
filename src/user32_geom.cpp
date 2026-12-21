@@ -1453,7 +1453,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                 if (!top || top->destroyed) return NULL;
                 if (can_fg) set_active(top);
                 set_thread_active(top, top_h);
-                if (!prev_act) {
+                if (can_fg && !prev_act) {
                     send_notify(top_h, WM_ACTIVATEAPP, TRUE, 0);
                     top = tt_window_get(top_h);
                     if (!top || top->destroyed) return NULL;
