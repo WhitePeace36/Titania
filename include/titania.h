@@ -1753,6 +1753,8 @@ void tt_key_created(HANDLE k, const void *sa);
 tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
 void tt_object_release(tt_object *o);
 bool tt_object_try_ref(tt_object *o);   /* false: already being destroyed */
+bool tt_object_handle_pin(tt_object *o);   /* internal handle-count pin without allocating a guest handle slot */
+void tt_object_handle_unpin(tt_object *o);
 tt_object *tt_object_new(int type);
 bool tt_handle_close(HANDLE h);
 bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still refers to expect */

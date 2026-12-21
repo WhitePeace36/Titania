@@ -296,6 +296,24 @@ static void handle_count_drop(tt_object *o)
     }
     if ((o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) && !tt_object_is_permanent(o)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
 }
+bool tt_object_handle_pin(tt_object *o)
+{
+    if (!o) return false;
+    int h = __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
+    while (h > 0) {
+        if (__atomic_compare_exchange_n(&o->handles, &h, h + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            return true;
+        }
+    }
+    return false;
+}
+void tt_object_handle_unpin(tt_object *o)
+{
+    if (!o) return;
+    handle_count_drop(o);
+    tt_object_release(o);
+}
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
 bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }

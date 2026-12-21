@@ -490,6 +490,8 @@ static void test_opengl_and_foreign_dc(const char *exe_path)
                     cs.Info.Type = 3; /* D3DDDI_FENCE */
                     cs.Info.Flags = 1; /* Shared */
                     if (fn_cs2(&cs) == ST_SUCCESS) {
+                        fn_impsem(0, GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT, (void *)(uintptr_t)cs.Info.SharedHandle);
+                        CHECK(glGetError() == GL_INVALID_VALUE, "glImportSemaphoreWin32HandleEXT(0) -> GL_INVALID_VALUE");
                         GLuint imp_id = 42;
                         fn_impsem(imp_id, GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT, (void *)(uintptr_t)cs.Info.SharedHandle);
                         CHECK(glGetError() == GL_NO_ERROR, "glImportSemaphoreWin32HandleEXT(D3DDDI_FENCE) err");
@@ -516,29 +518,99 @@ static void test_opengl_and_foreign_dc(const char *exe_path)
             HGLRC crc = fn_cca(hdc, NULL, attrs);
             CHECK(crc && wglMakeCurrent(hdc, crc), "3.3 Core Profile context");
             if (crc) {
+                typedef void (WINAPI *pGenFB)(GLsizei, GLuint *);
                 typedef void (WINAPI *pBindFB)(GLenum, GLuint);
                 typedef void (WINAPI *pDelFB)(GLsizei, const GLuint *);
+                typedef GLboolean (WINAPI *pIsFB)(GLuint);
                 typedef void (WINAPI *pBindRB)(GLenum, GLuint);
                 typedef void (WINAPI *pDelRB)(GLsizei, const GLuint *);
+                typedef void (WINAPI *pGenProgARB)(GLsizei, GLuint *);
+                typedef void (WINAPI *pBindProgARB)(GLenum, GLuint);
+                typedef void (WINAPI *pProgStrARB)(GLenum, GLenum, GLsizei, const void *);
+                typedef void (WINAPI *pDelProgARB)(GLsizei, const GLuint *);
+                typedef GLuint (WINAPI *pGenFSATI)(GLuint);
+                typedef void (WINAPI *pBindFSATI)(GLuint);
+                typedef void (WINAPI *pDelFSATI)(GLuint);
+                pGenFB fn_gfb = (pGenFB)(void *)wglGetProcAddress("glGenFramebuffers");
+                pBindFB fn_bfb_core = (pBindFB)(void *)wglGetProcAddress("glBindFramebuffer");
+                pDelFB fn_dfb_core = (pDelFB)(void *)wglGetProcAddress("glDeleteFramebuffers");
+                pIsFB fn_isfb = (pIsFB)(void *)wglGetProcAddress("glIsFramebuffer");
                 pBindFB fn_bfb = (pBindFB)(void *)wglGetProcAddress("glBindFramebufferEXT");
                 pDelFB fn_dfb = (pDelFB)(void *)wglGetProcAddress("glDeleteFramebuffersEXT");
                 pBindRB fn_brb = (pBindRB)(void *)wglGetProcAddress("glBindRenderbufferEXT");
                 pDelRB fn_drb = (pDelRB)(void *)wglGetProcAddress("glDeleteRenderbuffersEXT");
-                if (fn_bfb && fn_dfb) {
-                    GLuint fid = 7;
+                pGenProgARB fn_gparb = (pGenProgARB)(void *)wglGetProcAddress("glGenProgramsARB");
+                pBindProgARB fn_bparb = (pBindProgARB)(void *)wglGetProcAddress("glBindProgramARB");
+                pProgStrARB fn_psarb = (pProgStrARB)(void *)wglGetProcAddress("glProgramStringARB");
+                pDelProgARB fn_dparb = (pDelProgARB)(void *)wglGetProcAddress("glDeleteProgramsARB");
+                pGenFSATI fn_gfsati = (pGenFSATI)(void *)wglGetProcAddress("glGenFragmentShadersATI");
+                pBindFSATI fn_bfsati = (pBindFSATI)(void *)wglGetProcAddress("glBindFragmentShaderATI");
+                pDelFSATI fn_dfsati = (pDelFSATI)(void *)wglGetProcAddress("glDeleteFragmentShaderATI");
+                if (fn_bfb && fn_dfb && fn_gfb && fn_bfb_core && fn_dfb_core && fn_isfb) {
+                    GLuint fid = 2;
                     fn_bfb(GL_FRAMEBUFFER_EXT, fid);
-                    CHECK(glGetError() == GL_NO_ERROR, "Core glBindFramebufferEXT(7) implicit");
+                    CHECK(glGetError() == GL_NO_ERROR, "Core glBindFramebufferEXT(2) implicit 1st bind");
                     fn_bfb(GL_FRAMEBUFFER_EXT, 0);
+                    fn_bfb(GL_FRAMEBUFFER_EXT, fid);
+                    CHECK(glGetError() == GL_NO_ERROR, "Core glBindFramebufferEXT(2) implicit 2nd bind");
+                    fn_bfb(GL_FRAMEBUFFER_EXT, 0);
+
+                    /* Generate real host FBOs (typically {2,3,4,5}); deleting implicit guest ID 2 must
+                     * delete only its mapped host ID (1) and NOT clobber real host FBO 2. */
+                    GLuint gen_fbs[4] = { 0 };
+                    fn_gfb(4, gen_fbs);
+                    CHECK(glGetError() == GL_NO_ERROR && gen_fbs[3] != 0, "Core glGenFramebuffers(4)");
+                    fn_bfb_core(GL_FRAMEBUFFER_EXT, gen_fbs[3]);
+                    CHECK(glGetError() == GL_NO_ERROR && fn_isfb(gen_fbs[3]) == GL_TRUE, "Core bind generated FBO");
+                    fn_bfb_core(GL_FRAMEBUFFER_EXT, 0);
+
                     fn_dfb(1, &fid);
-                    CHECK(glGetError() == GL_NO_ERROR, "Core glDeleteFramebuffersEXT(7)");
+                    CHECK(glGetError() == GL_NO_ERROR, "Core glDeleteFramebuffersEXT(2)");
+                    CHECK(fn_isfb(gen_fbs[3]) == GL_TRUE, "generated FBO still live after implicit delete");
+
+                    GLuint gen_fbs2[4] = { 0 };
+                    fn_gfb(4, gen_fbs2);
+                    int clobbered = 0;
+                    for (int i = 0; i < 4; i++) {
+                        for (int j = 0; j < 4; j++) {
+                            if (gen_fbs2[i] && gen_fbs2[i] == gen_fbs[j]) clobbered = 1;
+                        }
+                    }
+                    CHECK(!clobbered, "deleting implicit FBO must not free/clobber glGenFramebuffers ID");
+                    fn_dfb_core(4, gen_fbs);
+                    fn_dfb_core(4, gen_fbs2);
                 }
                 if (fn_brb && fn_drb) {
                     GLuint rid = 9;
                     fn_brb(GL_RENDERBUFFER_EXT, rid);
-                    CHECK(glGetError() == GL_NO_ERROR, "Core glBindRenderbufferEXT(9) implicit");
+                    CHECK(glGetError() == GL_NO_ERROR, "Core glBindRenderbufferEXT(9) implicit 1st bind");
+                    fn_brb(GL_RENDERBUFFER_EXT, 0);
+                    fn_brb(GL_RENDERBUFFER_EXT, rid);
+                    CHECK(glGetError() == GL_NO_ERROR, "Core glBindRenderbufferEXT(9) implicit 2nd bind");
                     fn_brb(GL_RENDERBUFFER_EXT, 0);
                     fn_drb(1, &rid);
                     CHECK(glGetError() == GL_NO_ERROR, "Core glDeleteRenderbuffersEXT(9)");
+                }
+                CHECK(fn_gparb && fn_bparb && fn_psarb && fn_dparb && fn_gfsati && fn_bfsati && fn_dfsati,
+                      "Core Profile legacy ARB/ATI program entry points exported");
+                if (fn_gparb && fn_bparb && fn_psarb && fn_dparb) {
+                    GLuint progs[2] = { 0, 0 };
+                    fn_gparb(2, progs);
+                    CHECK(glGetError() == GL_NO_ERROR && progs[0] != 0 && progs[1] != 0 && progs[0] != progs[1],
+                          "Core glGenProgramsARB -> %u, %u", progs[0], progs[1]);
+                    fn_bparb(GL_VERTEX_PROGRAM_ARB, progs[0]);
+                    fn_psarb(GL_VERTEX_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, 0, "");
+                    fn_bparb(GL_VERTEX_PROGRAM_ARB, 0);
+                    fn_dparb(2, progs);
+                    CHECK(glGetError() == GL_NO_ERROR, "Core ARB program bind/string/delete");
+                }
+                if (fn_gfsati && fn_bfsati && fn_dfsati) {
+                    GLuint ati = fn_gfsati(2);
+                    CHECK(glGetError() == GL_NO_ERROR && ati != 0, "Core glGenFragmentShadersATI -> %u", ati);
+                    fn_bfsati(ati);
+                    fn_bfsati(0);
+                    fn_dfsati(ati);
+                    CHECK(glGetError() == GL_NO_ERROR, "Core ATI fragment shader bind/delete");
                 }
                 wglMakeCurrent(NULL, NULL);
                 wglDeleteContext(crc);
@@ -556,7 +628,57 @@ typedef struct { USHORT Length; USHORT MaximumLength; WCHAR *Buffer; } UNICODE_S
 typedef struct { ULONG Length; HANDLE RootDirectory; UNICODE_STRING_ *ObjectName; ULONG Attributes; void *SecurityDescriptor; void *SecurityQualityOfService; } OBJECT_ATTRIBUTES_;
 typedef struct { DWORD dwDesiredAccess; OBJECT_ATTRIBUTES_ *pObjAttrib; HANDLE hNtHandle; } KMT_OPENNTHANDLEFROMNAME_;
 
-static void test_vulkan_d3dkmt_fixes(void)
+static int child_import_timeline_sem(HANDLE sh)
+{
+    HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    if (!vk) return 2;
+    PFN_vkGetInstanceProcAddr fn_gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
+    PFN_vkCreateInstance fn_ci = fn_gipa ? (PFN_vkCreateInstance)fn_gipa(NULL, "vkCreateInstance") : NULL;
+    if (!fn_gipa || !fn_ci) return 3;
+    const char *inst_exts[] = { "VK_KHR_get_physical_device_properties2", "VK_KHR_external_semaphore_capabilities" };
+    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "t1434c", 1, "t1434c", 1, VK_API_VERSION_1_2 };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, inst_exts };
+    VkInstance inst = VK_NULL_HANDLE;
+    if (fn_ci(&ici, NULL, &inst) != VK_SUCCESS || !inst) return 4;
+    PFN_vkDestroyInstance fn_di = (PFN_vkDestroyInstance)fn_gipa(inst, "vkDestroyInstance");
+    PFN_vkEnumeratePhysicalDevices fn_epd = (PFN_vkEnumeratePhysicalDevices)fn_gipa(inst, "vkEnumeratePhysicalDevices");
+    PFN_vkCreateDevice fn_cdev = (PFN_vkCreateDevice)fn_gipa(inst, "vkCreateDevice");
+    PFN_vkGetDeviceProcAddr fn_gdpa = (PFN_vkGetDeviceProcAddr)fn_gipa(inst, "vkGetDeviceProcAddr");
+    uint32_t pd_cnt = 1;
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    int rc = 5;
+    if (fn_epd && fn_epd(inst, &pd_cnt, &pd) == VK_SUCCESS && pd) {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+        VkPhysicalDeviceTimelineSemaphoreFeatures tlf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, NULL, VK_TRUE };
+        const char *dev_exts[] = { "VK_KHR_external_semaphore", "VK_KHR_external_semaphore_win32" };
+        VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &tlf, 0, 1, &qci, 0, NULL, 2, dev_exts, NULL };
+        VkDevice dev = VK_NULL_HANDLE;
+        if (fn_cdev && fn_gdpa && fn_cdev(pd, &dci, NULL, &dev) == VK_SUCCESS && dev) {
+            typedef VkResult (VKAPI_PTR *pImpSemH)(VkDevice, const void *);
+            PFN_vkDestroyDevice fn_ddev = (PFN_vkDestroyDevice)fn_gdpa(dev, "vkDestroyDevice");
+            PFN_vkCreateSemaphore fn_csem = (PFN_vkCreateSemaphore)fn_gdpa(dev, "vkCreateSemaphore");
+            PFN_vkDestroySemaphore fn_dsem = (PFN_vkDestroySemaphore)fn_gdpa(dev, "vkDestroySemaphore");
+            pImpSemH fn_ish = (pImpSemH)fn_gdpa(dev, "vkImportSemaphoreWin32HandleKHR");
+            VkSemaphoreTypeCreateInfo stci = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, NULL, VK_SEMAPHORE_TYPE_TIMELINE, 0 };
+            VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &stci, 0 };
+            VkSemaphore sem = VK_NULL_HANDLE;
+            if (fn_csem && fn_dsem && fn_ish && fn_csem(dev, &sci, NULL, &sem) == VK_SUCCESS && sem) {
+                struct { VkStructureType sType; const void *pNext; VkSemaphore sem; VkSemaphoreImportFlags flags; VkExternalSemaphoreHandleTypeFlagBits ht; HANDLE h; LPCWSTR name; } ihi =
+                    { (VkStructureType)1000078000, NULL, sem, 0, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT, sh, NULL };
+                if (fn_ish(dev, &ihi) == VK_SUCCESS) rc = 0;
+                else rc = 6;
+                fn_dsem(dev, sem, NULL);
+            }
+            if (fn_ddev) fn_ddev(dev, NULL);
+        }
+    }
+    if (fn_di) fn_di(inst, NULL);
+    CloseHandle(sh);
+    return rc;
+}
+
+static void test_vulkan_d3dkmt_fixes(const char *exe_path)
 {
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
     if (!vk) {
@@ -682,6 +804,24 @@ static void test_vulkan_d3dkmt_fixes(void)
                         CHECK(vr == VK_SUCCESS, "vkImportSemaphoreWin32HandleKHR timeline NT vr=%d", vr);
                         fn_dsem(dev, sem_imp, NULL);
                     }
+                    /* Cross-process NT handle transfer must preserve sw_sem flag across bundle export/import */
+                    if (SetHandleInformation(sh, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+                        char cmd[MAX_PATH + 64];
+                        snprintf(cmd, sizeof(cmd), "\"%s\" --child-sem %llu", exe_path, (unsigned long long)(uintptr_t)sh);
+                        STARTUPINFOA si = { sizeof(si) };
+                        PROCESS_INFORMATION pi = { 0 };
+                        BOOL sp = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+                        CHECK(sp, "spawn child for cross-process timeline NT semaphore import");
+                        if (sp) {
+                            DWORD wr = WaitForSingleObject(pi.hProcess, 10000);
+                            DWORD ec = 99;
+                            GetExitCodeProcess(pi.hProcess, &ec);
+                            CHECK(wr == WAIT_OBJECT_0 && ec == 0, "child timeline NT sem import wr=%lu ec=%lu",
+                                  (unsigned long)wr, (unsigned long)ec);
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                        }
+                    }
                     CloseHandle(sh);
                 }
                 fn_dsem(dev, sem_exp, NULL);
@@ -710,8 +850,14 @@ static void test_vulkan_d3dkmt_fixes(void)
                     struct { VkStructureType sType; const void *pNext; VkExternalMemoryHandleTypeFlagBits ht; HANDLE h; LPCWSTR name; } imwh =
                         { (VkStructureType)1000073000, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, NULL, obj_name };
                     VkMemoryAllocateInfo mai2 = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imwh, 4096, 0 };
+                    DWORD hc_before = 0, hc_after = 0;
+                    BOOL hc_ok1 = GetProcessHandleCount(GetCurrentProcess(), &hc_before);
                     VkResult vr = fn_amem(dev, &mai2, NULL, &mem_imp);
+                    BOOL hc_ok2 = GetProcessHandleCount(GetCurrentProcess(), &hc_after);
                     CHECK(vr == VK_SUCCESS && mem_imp, "import named VkDeviceMemory vr=%d", vr);
+                    CHECK(hc_ok1 && hc_ok2 && hc_after == hc_before,
+                          "vkAllocateMemory NT import must not leak/add guest handle slot (%lu -> %lu)",
+                          (unsigned long)hc_before, (unsigned long)hc_after);
                     CloseHandle(mh);
 
                     typedef NTSTATUS (WINAPI *pOpenName)(void *);
@@ -753,11 +899,16 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (argc >= 3 && !strcmp(argv[1], "--child-sem")) {
+        HANDLE sh = (HANDLE)(uintptr_t)_strtoui64(argv[2], NULL, 10);
+        return child_import_timeline_sem(sh);
+    }
+
     test_devenum_matching_id();
     test_ddraw_parity();
     test_d2d1_fixes();
     test_opengl_and_foreign_dc(argv[0]);
-    test_vulkan_d3dkmt_fixes();
+    test_vulkan_d3dkmt_fixes(argv[0]);
 
     if (fails) {
         printf("TEST_CONF_GFX_D3DKMT_GL_1434 FAILED (%d/%d)\n", fails, checks);

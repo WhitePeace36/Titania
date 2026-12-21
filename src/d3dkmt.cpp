@@ -5144,10 +5144,7 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
         int fd = kmt_dup_cloexec(bundle->resource->opaque_fd);
         if (fd >= 0) {
             if (out_km) *out_km = kmt_resource_get_km(bundle->resource, bundle->mutex);
-            if (out_nt_obj && ref.get()) {
-                __atomic_add_fetch(&ref.get()->refs, 1, __ATOMIC_ACQ_REL);
-                *out_nt_obj = ref.get();
-            }
+            if (out_nt_obj && tt_object_handle_pin(ref.get())) *out_nt_obj = ref.get();
         }
         return fd;
     }
@@ -5162,11 +5159,11 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
             fd = kmt_dup_cloexec(b->resource->opaque_fd);
             if (fd >= 0) {
                 if (out_km) *out_km = kmt_resource_get_km(b->resource, b->mutex);
-                if (out_nt_obj) { *out_nt_obj = o; o = nullptr; }
+                if (out_nt_obj && tt_object_handle_pin(o)) *out_nt_obj = o;
             }
         }
     }
-    if (o) tt_object_release(o);
+    tt_object_release(o);
     return fd;
 }
 
@@ -5191,6 +5188,7 @@ enum : uint32_t {
     KMT_BF_FD_RES_KM_SHM = 1u << 13,
     KMT_BF_RES_KM_SAME   = 1u << 14,
     KMT_BF_FD_FENCE_SHM  = 1u << 15, /* the sync object's fence page (kmt_fence_shm) */
+    KMT_BF_SYNC_SW_SEM   = 1u << 16, /* software-emulated Vulkan/GL semaphore (no host opaque syncobj fd) */
 };
 
 struct kmt_wire_hdr {
@@ -5276,6 +5274,7 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
     if (b->sync) {
         hdr.flags |= KMT_BF_HAS_SYNC;
         if (b->sync->shared) hdr.flags |= KMT_BF_SYNC_SHARED;
+        if (b->sync->sw_sem) hdr.flags |= KMT_BF_SYNC_SW_SEM;
         hdr.sync_type = b->sync->type;
         hdr.sync_mutex_initial = (uint32_t)(b->sync->mutex_initial ? 1u : 0u);
         hdr.sync_sem_max = b->sync->sem_max;
@@ -5475,7 +5474,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         KMT_BF_HAS_RES | KMT_BF_HAS_MUTEX | KMT_BF_HAS_SYNC | KMT_BF_HAS_FENCE |
         KMT_BF_FD_OPAQUE | KMT_BF_FD_SEM | KMT_BF_FD_FENCE | KMT_BF_FD_BLOB |
         KMT_BF_RES_SHARED | KMT_BF_SYNC_SHARED | KMT_BF_RES_HAS_KM |
-        KMT_BF_FD_MUTEX_SHM | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME | KMT_BF_FD_FENCE_SHM;
+        KMT_BF_FD_MUTEX_SHM | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME | KMT_BF_FD_FENCE_SHM |
+        KMT_BF_SYNC_SW_SEM;
     bool has_res      = (hdr.flags & KMT_BF_HAS_RES) != 0;
     bool has_mutex    = (hdr.flags & KMT_BF_HAS_MUTEX) != 0;
     bool has_sync     = (hdr.flags & KMT_BF_HAS_SYNC) != 0;
@@ -5496,7 +5496,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         (!res_has_km && (fd_res_km || res_km_same)) ||
         (!has_sync &&
          (hdr.sync_type || hdr.sync_mutex_initial || hdr.sync_sem_max || hdr.sync_sem_initial ||
-          hdr.sync_fence_value || (hdr.flags & (KMT_BF_FD_SEM | KMT_BF_SYNC_SHARED)))) ||
+          hdr.sync_fence_value || (hdr.flags & (KMT_BF_FD_SEM | KMT_BF_SYNC_SHARED | KMT_BF_SYNC_SW_SEM)))) ||
         (!has_fence && (hdr.flags & KMT_BF_FD_FENCE)) ||
         ((hdr.flags & KMT_BF_FD_FENCE_SHM) && (!has_sync || !kmt_sync_is_fence(hdr.sync_type)))) {
         close_rx();
@@ -5596,6 +5596,7 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         sync = std::make_shared<kmt_sync_obj>();
         sync->type = hdr.sync_type;
         sync->shared = (hdr.flags & KMT_BF_SYNC_SHARED) != 0;
+        sync->sw_sem = (hdr.flags & KMT_BF_SYNC_SW_SEM) != 0;
         sync->nt_shared = true;
         sync->mutex_initial = hdr.sync_mutex_initial ? TRUE : FALSE;
         sync->sem_max = hdr.sync_sem_max;
