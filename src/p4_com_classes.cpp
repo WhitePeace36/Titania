@@ -14460,7 +14460,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->Read(pv, cb, pcbRead);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Read(pv, cb, pcbRead); }
         ULONG got = 0;
         std::vector<uint8_t> tmp;
         pthread_mutex_lock(&mu_);
@@ -14483,7 +14483,8 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->Write(pv, cb, pcbWritten);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Write(pv, cb, pcbWritten); }
+        if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
         std::vector<uint8_t> tmp;
         if (cb > 0) tmp.assign((const uint8_t *)pv, (const uint8_t *)pv + cb);
         pthread_mutex_lock(&mu_);
@@ -14506,7 +14507,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->Seek(move, origin, new_pos);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Seek(move, origin, new_pos); }
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         int64_t base = 0;
@@ -14529,7 +14530,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->SetSize(sz);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->SetSize(sz); }
         if (sz > kMaxStreamBytes) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
@@ -14544,7 +14545,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->CopyTo(dst, cb, r, w);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->CopyTo(dst, cb, r, w); }
         if (r) *r = 0;
         if (w) *w = 0;
         return E_NOTIMPL;
@@ -14554,7 +14555,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->Commit(fl);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Commit(fl); }
         return S_OK;
     }
     HRESULT WINAPI Revert() override
@@ -14562,7 +14563,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->Revert();
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Revert(); }
         return E_NOTIMPL;
     }
     HRESULT WINAPI LockRegion(ULONGLONG off, ULONGLONG cb, DWORD lt) override
@@ -14570,7 +14571,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->LockRegion(off, cb, lt);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->LockRegion(off, cb, lt); }
         return E_NOTIMPL;
     }
     HRESULT WINAPI UnlockRegion(ULONGLONG off, ULONGLONG cb, DWORD lt) override
@@ -14578,7 +14579,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
-        if (bs && bs->ptr) return bs->ptr->UnlockRegion(off, cb, lt);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->UnlockRegion(off, cb, lt); }
         return E_NOTIMPL;
     }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD fl) override
@@ -14587,7 +14588,7 @@ public:
         ComBox<IStream_> bs;
         HRESULT shr = snap_open_stream(&bs);
         if (shr < 0) return shr;
-        if (bs && bs->ptr) return bs->ptr->Stat(st, fl);
+        if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->Stat(st, fl); }
         ULONGLONG sz = 0;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
@@ -14636,11 +14637,11 @@ public:
         pthread_mutex_lock(&mu_);
         if (state_ != State::Uninitialized) { pthread_mutex_unlock(&mu_); return SPERR_ALREADY_INITIALIZED_; }
         pthread_mutex_unlock(&mu_);
-        if (!s || !tt_probe_com_iface(s)) return E_INVALIDARG;
+        if (!s || !tt_probe_com_iface(s, 14, true)) return E_INVALIDARG;
         if (fid == SPDFID_WaveFormatEx_ && !w) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
-        s->AddRef();
+        { tt::AppCall app; s->AddRef(); }
         ComBox<IStream_> nb = adopt_com(s), drop;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Uninitialized) {
@@ -14661,7 +14662,7 @@ public:
         ComBox<IStream_> b;
         HRESULT st = snap_open_stream(&b);
         if (st < 0) return st;
-        if (b && b->ptr) b->ptr->AddRef();
+        if (b && b->ptr) { tt::AppCall app; b->ptr->AddRef(); }
         *s = b ? b->ptr : nullptr;
         return S_OK;
     }

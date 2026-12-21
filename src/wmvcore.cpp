@@ -749,6 +749,7 @@ public:
     {
         ULONG g = 0;
         HRESULT hr = s_->Read(buf, n, &g);
+        if (g > n) g = n;
         if (hr >= 0 && g > 0 && pos_ < 65536) {
             size_t end = (size_t)std::min<QWORD>(pos_ + g, 65536);
             if (head.size() < end) head.resize(end);
@@ -767,6 +768,7 @@ public:
     {
         uint64_t p = 0;
         HRESULT hr = s_->Seek(off, origin ? 1 : 0, &p);
+        if (hr >= 0) pos_ = p;
         if (pos) *pos = p;
         return hr;
     }

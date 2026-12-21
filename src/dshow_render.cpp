@@ -2372,10 +2372,21 @@ public:
     }
     static bool host_is_lavapipe()
     {
+        static int cached = 0; /* 0 = unknown, 1 = lavapipe, -1 = non-lavapipe Vulkan */
+        int c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+        if (c != 0) return c > 0;
         void *h = dlopen("libvulkan_lvp.so", RTLD_NOLOAD | RTLD_LAZY);
-        if (!h) return false;
-        dlclose(h);
-        return true;
+        if (h) {
+            dlclose(h);
+            __atomic_store_n(&cached, 1, __ATOMIC_RELAXED);
+            return true;
+        }
+        void *vk = dlopen("libvulkan.so.1", RTLD_NOLOAD | RTLD_LAZY);
+        if (vk) {
+            dlclose(vk);
+            __atomic_store_n(&cached, -1, __ATOMIC_RELAXED);
+        }
+        return false;
     }
     IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf, const std::vector<uint8_t> &pixels,
                                const std::vector<uint8_t> &raw, const GUID &raw_sub,

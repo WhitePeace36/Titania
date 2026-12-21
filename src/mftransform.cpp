@@ -2353,12 +2353,14 @@ public:
                                     int bpp = conv_w > 0 ? row_bytes / conv_w : 0;
                                     int x0 = 0, y0 = 0, copy_w = conv_w, copy_h = conv_h;
                                     if (conv_dw > 0 && conv_dh > 0 && conv_dx >= 0 && conv_dy >= 0 &&
-                                        conv_dx + conv_dw <= conv_w && conv_dy + conv_dh <= conv_h && bpp > 0) {
+                                        conv_dw <= conv_w && conv_dx <= conv_w - conv_dw &&
+                                        conv_dh <= conv_h && conv_dy <= conv_h - conv_dh && bpp > 0) {
                                         x0 = conv_dx; y0 = conv_dy; copy_w = conv_dw; copy_h = conv_dh;
                                     }
-                                    int x_off = x0 * bpp;
-                                    int cp = (x0 == 0 && copy_w == conv_w) ? row_bytes : copy_w * bpp;
-                                    if (x_off + cp > abs_pitch) cp = (int)abs_pitch - x_off;
+                                    int64_t x_off = (int64_t)x0 * (int64_t)bpp;
+                                    int64_t cp = (x0 == 0 && copy_w == conv_w) ? (int64_t)row_bytes : (int64_t)copy_w * (int64_t)bpp;
+                                    if (x_off >= abs_pitch) cp = 0;
+                                    else if (cp > abs_pitch - x_off) cp = abs_pitch - x_off;
                                     if (cp > 0) {
                                         for (int y = y0; y < y0 + copy_h; y++)
                                             memcpy(dst_scan0 + (ptrdiff_t)y * dst_pitch + x_off,

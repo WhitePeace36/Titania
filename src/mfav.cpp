@@ -190,17 +190,21 @@ static int io_read(void *opaque, uint8_t *buf, int n)
             }
             ULONG req = (ULONG)kAvIoBlock;
             if (io->len != ~0ull && io->len > b_off && io->len - b_off < req) req = (ULONG)(io->len - b_off);
-            ULONG got = 0;
-            HRESULT hr = io->bs->Read(io->blk.data(), req, &got);
-            if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
-            if (got > req) got = req;
-            io->stream_pos = b_off + got;
-            io->blk_off = b_off;
-            io->blk_len = got;
-            if (in_blk >= got) {
-                if (io->len != ~0ull && !got) io->len = b_off;
-                return AVERROR_EOF;
+            ULONG total = 0;
+            bool hit_eof = false;
+            while (total < req) {
+                ULONG got = 0;
+                HRESULT hr = io->bs->Read(io->blk.data() + total, req - total, &got);
+                if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
+                if (got > req - total) got = req - total;
+                total += got;
+                if (got == 0) { hit_eof = true; break; }
             }
+            io->stream_pos = b_off + total;
+            io->blk_off = b_off;
+            io->blk_len = total;
+            if (hit_eof && io->len != ~0ull && b_off + total < io->len) io->len = b_off + total;
+            if (in_blk >= total) return AVERROR_EOF;
         }
         ULONG avail = io->blk_len - (ULONG)in_blk;
         ULONG take = want < avail ? want : avail;

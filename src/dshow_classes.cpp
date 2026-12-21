@@ -12966,8 +12966,7 @@ public:
     bool eos_ = false;
     bool stopping_ = false;
     uint32_t snap_inflight_ = 0;
-    uint32_t receive_inflight_ = 0;
-    pthread_t receive_tid_{};
+    std::vector<pthread_t> receive_tids_;
     pthread_mutex_t state_lock_;
 
     DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter)
@@ -13092,12 +13091,18 @@ public:
         for (auto &s : outs) if (s.alloc) s.alloc->Decommit();
         release_snaps(outs);
 
-        /* Wait for any in-flight Receive() (including downstream Receive()) on another thread to finish. */
+        /* Wait for any in-flight Receive() (including downstream Receive()) on other threads to finish. */
         pthread_t cur_tid = pthread_self();
         {
             tt::ScopedLock l(lock_);
-            while (receive_inflight_ > 0 && !pthread_equal(receive_tid_, cur_tid))
+            for (;;) {
+                bool other = false;
+                for (pthread_t t : receive_tids_) {
+                    if (!pthread_equal(t, cur_tid)) { other = true; break; }
+                }
+                if (!other) break;
                 cond_wait();
+            }
         }
 
         {
@@ -13262,15 +13267,20 @@ public:
         DWORD nout = 0;
         struct RecvGuard {
             DmoWrapperFilter *f;
+            pthread_t tid;
             ~RecvGuard()
             {
                 tt::ScopedLock l(f->lock_);
-                if (--f->receive_inflight_ == 0) {
-                    f->receive_tid_ = {};
-                    f->cond_broadcast();
+                for (auto it = f->receive_tids_.begin(); it != f->receive_tids_.end(); ++it) {
+                    if (pthread_equal(*it, tid)) {
+                        f->receive_tids_.erase(it);
+                        break;
+                    }
                 }
+                f->cond_broadcast();
             }
         };
+        pthread_t self_tid = pthread_self();
         {
             tt::ScopedLock l(lock_);
             if (state_ == State_Stopped || stopping_) return VFW_E_WRONG_STATE;
@@ -13280,10 +13290,9 @@ public:
                 if (p == pin) break;
                 if (p->dir_ == PINDIR_INPUT) in_idx++;
             }
-            receive_inflight_++;
-            receive_tid_ = pthread_self();
+            receive_tids_.push_back(self_tid);
         }
-        RecvGuard rguard{ this };
+        RecvGuard rguard{ this, self_tid };
         std::vector<OutPinSnap> outs = snap_outputs(&nout);
 
         HRESULT hr = S_OK;

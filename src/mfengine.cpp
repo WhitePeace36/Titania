@@ -329,7 +329,7 @@ public:
     DWORD flags_ = 0;
     IMFMediaEngineNotify_ *notify_ = nullptr;
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;
-    tt_mf_ifaces::IMFMediaEngineExtension_ *ext_ = nullptr;
+    tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *ext_ = nullptr;
     GUID session_id_ = {};
     tt_wasapi::IAudioSessionControl *audio_sess_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -422,7 +422,7 @@ public:
         delete held_;
         for (FrameBuf *b : spare_) delete b;
         if (audio_sess_) audio_sess_->Release();
-        if (ext_) ext_->Release();
+        if (ext_) ext_->drop();
         if (notify_) notify_->Release();
         if (dxgi_) dxgi_->Release();
         if (bytes_) bytes_->drop();
@@ -499,7 +499,12 @@ public:
     double current_time_locked()
     {
         if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
-        if (!paused_ && playing_ && clock_) { LONGLONG t = 0; if (clock_->ptr->GetTime(&t) >= 0) return (double)t / 1e7; }
+        if (!paused_ && playing_ && !seeking_ && clock_) {
+            DWORD cs = MFCLOCK_STATE_INVALID;
+            LONGLONG t = 0;
+            if (clock_->ptr->GetState(0, &cs) >= 0 && cs == MFCLOCK_STATE_RUNNING && clock_->ptr->GetTime(&t) >= 0)
+                return (double)t / 1e7;
+        }
         return (double)pos_ / 1e7;
     }
 
@@ -887,7 +892,7 @@ public:
                     IMFTopologyNode_ *tn = nullptr;
                     if (node(MF_TOPOLOGY_TRANSFORM_NODE, &tn) >= 0 && tn) {
                         tn->SetObject(e.obj->ptr);
-                        if (e.optional) tn->SetUINT32(MF_TOPONODE_CONNECT_METHOD, 0x20003u /* MF_CONNECT_AS_OPTIONAL | ALLOW_DECODER */);
+                        if (e.optional) tn->SetUINT32(MF_TOPONODE_CONNECT_METHOD, 0x10003u /* MF_CONNECT_AS_OPTIONAL | ALLOW_DECODER */);
                         topo->AddNode(tn);
                         prev->ConnectOutput(0, tn, 0);
                         prev = tn;
@@ -1033,27 +1038,31 @@ public:
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_I8; pv.hVal = pos;
-        bool need_vol = false;
+        bool need_vol = false, emit_seeked = false;
         {
             tt::ScopedLock l(lock_);
-            if (!session_) return;
-            resume_at_pos_ = false;
-            if (playing_ || !paused_) {
-                seeking_ = true;
-                pending_starts_++;
-                ss_ = SS_RUNNING;
-                s = session_;
-                s->grab();
-            } else {
-                /* paused: run the session just long enough to present the frame at the new position (muted) */
-                scrub_ = true;
-                scrub_starts_++;
-                scrub_target_ = pos; scrub_seq_++;
-                scrub_started_ = scrub_done_ = false;
-                ss_ = SS_RUNNING;
-                need_vol = true;
+            if (!session_) { emit_seeked = seeking_; seeking_ = false; }
+            else {
+                resume_at_pos_ = false;
+                if (playing_ || !paused_) {
+                    seeking_ = true;
+                    pending_starts_++;
+                    ss_ = SS_RUNNING;
+                    s = session_;
+                    s->grab();
+                } else {
+                    /* paused: run the session just long enough to present the frame at the new position (muted) */
+                    emit_seeked = seeking_; seeking_ = false;
+                    scrub_ = true;
+                    scrub_starts_++;
+                    scrub_target_ = pos; scrub_seq_++;
+                    scrub_started_ = scrub_done_ = false;
+                    ss_ = SS_RUNNING;
+                    need_vol = true;
+                }
             }
         }
+        if (emit_seeked) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
         if (need_vol) {
             apply_volume();
             tt::ScopedLock l2(lock_);
@@ -1391,22 +1400,32 @@ public:
     }
     HRESULT WINAPI CanPlayType(BSTR type, DWORD *answer) override
     {
-        tt_mf_ifaces::IMFMediaEngineExtension_ *ext = nullptr;
+        if (!answer || !tt_mem_writable(answer, sizeof(*answer))) return E_POINTER;
+        tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *ext_ref = nullptr;
         BOOL audio_only = FALSE;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            ext = ext_;
+            ext_ref = ext_;
+            if (ext_ref) ext_ref->grab();
             audio_only = (flags_ & CREATE_AUDIOONLY) != 0;
         }
-        if (!answer) return E_POINTER;
         *answer = 0;
         static thread_local bool in_ext = false;
-        if (ext && !in_ext && tt_probe_com_iface(ext)) {
-            in_ext = true;
-            HRESULT ehr = ext->CanPlayType(audio_only, type, answer);
-            in_ext = false;
-            return ehr;
+        if (ext_ref) {
+            if (!in_ext) {
+                if (!tt_probe_com_iface(ext_ref->ptr, 4, true)) {
+                    ext_ref->drop();
+                    return E_INVALIDARG;
+                }
+                in_ext = true;
+                HRESULT ehr;
+                { tt::AppCall app; ehr = ext_ref->ptr->CanPlayType(audio_only, type, answer); }
+                in_ext = false;
+                ext_ref->drop();
+                return ehr;
+            }
+            ext_ref->drop();
         }
         if (!type || !*type) return S_OK;
         tt::U8 m(type);
@@ -1440,6 +1459,7 @@ public:
             tt::ScopedLock l(lock_);
             paused = paused_;
             if (!loaded_) { l.unlock(); notify(EV_SEEKED); notify(EV_TIMEUPDATE); return S_OK; }
+            if (!paused && !step) seeking_ = true;
             cmds_.push_back({ step ? C_FRAMESTEP : C_SEEK, gen_, pos_, nullptr });
             pthread_cond_broadcast(&cond_);
         }
@@ -2395,7 +2415,14 @@ public:
         ULONGLONG hwnd = 0;
         UINT fmt = 0;
         attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
-        attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&e->ext_);
+        tt_mf_ifaces::IMFMediaEngineExtension_ *ext_raw = nullptr;
+        if (attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw) >= 0 && ext_raw) {
+            if (tt_probe_com_iface(ext_raw, 3, true)) {
+                auto *er = new (std::nothrow) tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_>(ext_raw, false);
+                if (er) e->ext_ = er;
+                else { tt::AppCall app; ext_raw->Release(); }
+            }
+        }
         attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, &e->category_);
         attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, &e->role_);
         static pthread_mutex_t sid_lock = PTHREAD_MUTEX_INITIALIZER;

@@ -1325,9 +1325,12 @@ public:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     enum State { STOPPED, STARTED, PAUSED, SHUTDOWN } state_ = STOPPED;
     std::string url_;
-    IMFByteStream_ *bytes_ = nullptr;
+    ComRef<IMFByteStream_> bytes_;
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
+    int io_busy_ = 0;
+    pthread_t io_tid_{};
+    bool pending_close_ = false;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
     ComRef<IMFAttributes_> src_attrs_;
@@ -1362,13 +1365,13 @@ public:
         if (d3d_mgr_) d3d_mgr_->Release();
         tt_mf_ifaces::delete_source_ext_state(ext_);
         tt_av_close(&fmt_, &io_);
-        if (bytes_) bytes_->Release();
+        bytes_.reset();
     }
     HRESULT open(const char *url, IMFByteStream_ *bs)
     {
         if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         if (url) url_ = url;
-        if (bs) { bytes_ = bs; bs->AddRef(); }
+        if (bs && !ComRef<IMFByteStream_>::retain(bs, bytes_)) return E_OUTOFMEMORY;
         /* Probe up to 64 KiB at offset 0 BEFORE tt_av_open so byte-stream reads stay 0x40000-aligned and AvIo position stays in sync. */
         std::vector<uint8_t> hdr_buf;
         {
@@ -1699,9 +1702,30 @@ public:
         for (auto *s : streams_) { DWORD x; s->sd->GetStreamIdentifier(&x); if (x == id) return s; }
         return nullptr;
     }
+    void drain_pending_close()
+    {
+        AVFormatContext *drop_fmt = nullptr;
+        AVIOContext *drop_io = nullptr;
+        ComRef<IMFByteStream_> drop_bs;
+        {
+            tt::ScopedLock l(lock_);
+            if (!pending_close_ || io_busy_ > 0) return;
+            pending_close_ = false;
+            drop_fmt = fmt_; fmt_ = nullptr;
+            drop_io = io_; io_ = nullptr;
+            drop_bs = std::move(bytes_);
+        }
+        tt_av_close(&drop_fmt, &drop_io);
+    }
     void seek(LONGLONG t)
     {
+        if (!fmt_ || state_ == SHUTDOWN) return;
+        pthread_t prev_tid = io_tid_;
+        io_tid_ = pthread_self();
+        io_busy_++;
         av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD);
+        if (--io_busy_ > 0) io_tid_ = prev_tid;
+        if (state_ == SHUTDOWN) return;
         for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
         demux_eof_ = false; ended_ = false;
     }
@@ -1723,6 +1747,7 @@ public:
             if (pos_snap.vt != VT_EMPTY && pos_snap.vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
             if (pos_snap.vt == VT_I8) { has_pos = true; start = pos_snap.hVal; }
         }
+        HRESULT start_hr = S_OK;
         std::vector<IMFStreamDescriptor_ *> sds;
         {
             UnwindLock l(lock_);
@@ -1731,36 +1756,41 @@ public:
             State was = state_;
             bool seeked = has_pos && was != STOPPED;
             if (has_pos || (was == STOPPED && rewind_)) seek(start);
-            rewind_ = false;
-            DWORD n = 0;
-            pd->GetStreamDescriptorCount(&n);
-            for (auto *s : streams_) s->was_active = s->active, s->active = false;
-            for (DWORD i = 0; i < n; i++) {
-                BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
-                if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
-                DWORD id = 0; sd->GetStreamIdentifier(&id); sds.push_back(sd);
-                SourceStream *s = by_id(id);
-                if (s && sel) s->active = true;
-            }
-            for (size_t si = 0; si < streams_.size(); ++si) {
-                SourceStream *s = streams_[si];
-                if (pd_) {
-                    if (s->active) pd_->SelectStream((DWORD)si);
-                    else pd_->DeselectStream((DWORD)si);
+            if (state_ == SHUTDOWN) {
+                start_hr = MF_E_SHUTDOWN;
+            } else {
+                rewind_ = false;
+                DWORD n = 0;
+                pd->GetStreamDescriptorCount(&n);
+                for (auto *s : streams_) s->was_active = s->active, s->active = false;
+                for (DWORD i = 0; i < n; i++) {
+                    BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
+                    if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
+                    DWORD id = 0; sd->GetStreamIdentifier(&id); sds.push_back(sd);
+                    SourceStream *s = by_id(id);
+                    if (s && sel) s->active = true;
                 }
-                if (!s->active) { s->clear(); continue; }
-                if (was == STOPPED) s->eos = false;
-                event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
+                for (size_t si = 0; si < streams_.size(); ++si) {
+                    SourceStream *s = streams_[si];
+                    if (pd_) {
+                        if (s->active) pd_->SelectStream((DWORD)si);
+                        else pd_->DeselectStream((DWORD)si);
+                    }
+                    if (!s->active) { s->clear(); continue; }
+                    if (was == STOPPED) s->eos = false;
+                    event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
+                }
+                state_ = STARTED;
+                PROPVARIANT v; memset(&v, 0, sizeof v);
+                if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
+                event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
+                for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
+                kick();
             }
-            state_ = STARTED;
-            PROPVARIANT v; memset(&v, 0, sizeof v);
-            if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
-            event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
-            for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
-            kick();
         }
         for (auto *sd : sds) sd->Release();
-        return S_OK;
+        drain_pending_close();
+        return start_hr;
     }
     HRESULT WINAPI Stop() override
     {
@@ -1786,7 +1816,7 @@ public:
     {
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
-        IMFByteStream_ *drop_bs = nullptr;
+        ComRef<IMFByteStream_> drop_bs;
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -1798,12 +1828,15 @@ public:
                 s->detach_source();
                 s->st = nullptr;
             }
-            drop_fmt = fmt_; fmt_ = nullptr;
-            drop_io = io_; io_ = nullptr;
-            drop_bs = bytes_; bytes_ = nullptr;
+            if (io_busy_ > 0 && pthread_equal(io_tid_, pthread_self())) {
+                pending_close_ = true;
+            } else {
+                drop_fmt = fmt_; fmt_ = nullptr;
+                drop_io = io_; io_ = nullptr;
+                drop_bs = std::move(bytes_);
+            }
         }
         tt_av_close(&drop_fmt, &drop_io);
-        if (drop_bs) drop_bs->Release();
         return S_OK;
     }
 
@@ -1815,9 +1848,15 @@ public:
     }
     void demux()
     {
-        if (!fmt_) { demux_eof_ = true; return; }
+        if (!fmt_ || state_ == SHUTDOWN) { demux_eof_ = true; return; }
         AVPacket *p = av.av_packet_alloc();
-        if (!p || av.av_read_frame(fmt_, p) < 0) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM ends it too */
+        if (!p) { demux_eof_ = true; return; }
+        pthread_t prev_tid = io_tid_;
+        io_tid_ = pthread_self();
+        io_busy_++;
+        int r = av.av_read_frame(fmt_, p);
+        if (--io_busy_ > 0) io_tid_ = prev_tid;
+        if (r < 0 || state_ == SHUTDOWN) { av.av_packet_free(&p); demux_eof_ = true; return; }   /* OOM/shutdown ends it too */
         for (auto *s : streams_)
             if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
         av.av_packet_free(&p);
@@ -1831,6 +1870,10 @@ public:
         bool skipped = false;
         for (;;) {
             while (s->packets.empty() && !demux_eof_) demux();
+            if (state_ == SHUTDOWN) {
+                if (req.token) drop.push_back(req.token);
+                return;
+            }
             if (s->packets.empty()) break;
             p = s->pop_packet();
             if ((req.thin || s->active_thin) && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
@@ -1896,6 +1939,7 @@ public:
                 else src->deliver(s, drop);
             }
             for (auto *u : drop) u->Release();
+            src->drain_pending_close();
             if (done) break;
         }
         src->unref();
@@ -2126,10 +2170,23 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     IOrigin *o = nullptr;
     if (source->QueryInterface(IID_TtMediaSource, (void **)&o) < 0) return false;
     MediaSource *src = o->self;
-    if (src->bytes_) { *bs = src->bytes_; src->bytes_->AddRef(); }
-    else *url = strdup(src->url_.c_str());
+    ComRef<IMFByteStream_> snap_bs;
+    std::string snap_url;
+    bool ok = false;
+    {
+        tt::ScopedLock l(src->lock_);
+        if (src->state_ != MediaSource::SHUTDOWN) {
+            ok = true;
+            if (src->bytes_) snap_bs = src->bytes_;
+            else snap_url = src->url_;
+        }
+    }
+    if (ok) {
+        if (snap_bs) *bs = snap_bs.export_ref();
+        else *url = strdup(snap_url.c_str());
+    }
     o->Release();
-    return true;
+    return ok;
 }
 #else
 static HRESULT create_source(const char *, IMFByteStream_ *, IMFMediaSource_ **) { return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
