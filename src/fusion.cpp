@@ -438,6 +438,7 @@ static bool write_all_fd(int fd, const uint8_t *src, size_t len)
             if (errno == EINTR) continue;
             return false;
         }
+        if (w == 0) return false;
         off += (size_t)w;
     }
     return true;

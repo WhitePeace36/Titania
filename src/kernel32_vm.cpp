@@ -1459,54 +1459,183 @@ static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD typ
 }
 /* Active file-backed view tracking for tt_vm_file_is_mapped (O(1) fast path, zero /proc/self/maps scan
  * when no unresolved file-backed views exist; strict lock order: mem_lock -> mapped_files_lock).
- * Backed by vm_table_grow() mmap arrays so adding views under mem_lock never calls malloc/new. */
+ * Backed by vm_table_grow() mmap arrays and open-addressing mmap hash tables so adding/removing views
+ * under mem_lock is O(1) and never calls malloc/new. */
 struct vm_mapped_view { uint8_t *base; size_t size; dev_t dev; ino_t ino; uint64_t gen; bool resolved; bool approx_dev; };
-struct vm_mapped_file_ref { dev_t dev; ino_t ino; uint32_t refs; bool approx_dev; };
+struct vm_view_ht_slot { uint8_t *key; size_t idx; };   /* key==0: empty, key==(uint8_t*)1: tombstone */
+struct vm_ref_ht_slot { dev_t dev; ino_t ino; uint32_t refs; uint8_t state; };   /* 0=empty, 1=live, 2=tomb */
+struct vm_ref_ht {
+    vm_ref_ht_slot *slots = nullptr;
+    size_t cap = 0, live = 0, used = 0;
+};
 static void *vm_table_grow(void *old, size_t old_n, size_t n, size_t sz);
 static pthread_mutex_t mapped_files_lock = PTHREAD_MUTEX_INITIALIZER;
 static vm_mapped_view *vm_mapped_views;
 static size_t vm_mapped_views_n, vm_mapped_views_cap;
-static vm_mapped_file_ref *vm_mapped_refs;
-static size_t vm_mapped_refs_n, vm_mapped_refs_cap;
+static vm_view_ht_slot *vm_view_ht;
+static size_t vm_view_ht_cap, vm_view_ht_used;
+static vm_ref_ht vm_exact_refs, vm_approx_refs;
 static size_t vm_mapped_unresolved;
 static uint64_t vm_mapped_next_gen;
 
+static inline size_t vm_ptr_hash(uint8_t *p)
+{
+    uint64_t h = (uint64_t)(uintptr_t)p * 0x9e3779b97f4a7c15ULL;
+    return (size_t)(h ^ (h >> 32));
+}
+static inline size_t vm_devino_hash(dev_t dev, ino_t ino)
+{
+    uint64_t h = (uint64_t)ino * 0x9e3779b97f4a7c15ULL ^ ((uint64_t)dev * 0xbf58476d1ce4e5b9ULL);
+    return (size_t)(h ^ (h >> 32));
+}
+static size_t vm_view_ht_find_locked(uint8_t *base)
+{
+    if (!vm_view_ht_cap) return SIZE_MAX;
+    size_t mask = vm_view_ht_cap - 1, pos = vm_ptr_hash(base) & mask;
+    for (;;) {
+        uint8_t *k = vm_view_ht[pos].key;
+        if (!k) return SIZE_MAX;
+        if (k == base) return vm_view_ht[pos].idx;
+        pos = (pos + 1) & mask;
+    }
+}
+static void vm_view_ht_rehash_locked(size_t ncap)
+{
+    auto *ns = (vm_view_ht_slot *)vm_table_grow(nullptr, 0, ncap, sizeof(vm_view_ht_slot));
+    if (!ns) return;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < vm_mapped_views_n; i++) {
+        uint8_t *k = vm_mapped_views[i].base;
+        size_t pos = vm_ptr_hash(k) & mask;
+        while (ns[pos].key) pos = (pos + 1) & mask;
+        ns[pos] = { k, i };
+    }
+    if (vm_view_ht) { tt_vm_unhide_range(vm_view_ht, vm_view_ht_cap * sizeof(vm_view_ht_slot)); munmap(vm_view_ht, vm_view_ht_cap * sizeof(vm_view_ht_slot)); }
+    vm_view_ht = ns;
+    vm_view_ht_cap = ncap;
+    vm_view_ht_used = vm_mapped_views_n;
+}
+static void vm_view_ht_put_locked(uint8_t *base, size_t idx)
+{
+    if (!vm_view_ht_cap || (vm_view_ht_used + 1) * 10 >= vm_view_ht_cap * 7) {
+        size_t ncap = vm_view_ht_cap ? (vm_mapped_views_n * 2 >= vm_view_ht_cap ? vm_view_ht_cap * 2 : vm_view_ht_cap) : 128;
+        vm_view_ht_rehash_locked(ncap);
+    }
+    if (!vm_view_ht_cap) return;
+    size_t mask = vm_view_ht_cap - 1, pos = vm_ptr_hash(base) & mask, first_tomb = SIZE_MAX;
+    for (;;) {
+        uint8_t *k = vm_view_ht[pos].key;
+        if (!k) {
+            size_t dst = (first_tomb != SIZE_MAX) ? first_tomb : pos;
+            if (first_tomb == SIZE_MAX) vm_view_ht_used++;
+            vm_view_ht[dst] = { base, idx };
+            return;
+        }
+        if (k == base) { vm_view_ht[pos].idx = idx; return; }
+        if (k == (uint8_t *)1 && first_tomb == SIZE_MAX) first_tomb = pos;
+        pos = (pos + 1) & mask;
+    }
+}
+static void vm_view_ht_erase_locked(uint8_t *base)
+{
+    if (!vm_view_ht_cap) return;
+    size_t mask = vm_view_ht_cap - 1, pos = vm_ptr_hash(base) & mask;
+    for (;;) {
+        uint8_t *k = vm_view_ht[pos].key;
+        if (!k) return;
+        if (k == base) { vm_view_ht[pos].key = (uint8_t *)1; return; }
+        pos = (pos + 1) & mask;
+    }
+}
+static void vm_ref_ht_rehash_locked(vm_ref_ht &ht, size_t ncap)
+{
+    auto *ns = (vm_ref_ht_slot *)vm_table_grow(nullptr, 0, ncap, sizeof(vm_ref_ht_slot));
+    if (!ns) return;
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < ht.cap; i++) {
+        if (ht.slots[i].state != 1) continue;
+        size_t pos = vm_devino_hash(ht.slots[i].dev, ht.slots[i].ino) & mask;
+        while (ns[pos].state == 1) pos = (pos + 1) & mask;
+        ns[pos] = ht.slots[i];
+    }
+    if (ht.slots) { tt_vm_unhide_range(ht.slots, ht.cap * sizeof(vm_ref_ht_slot)); munmap(ht.slots, ht.cap * sizeof(vm_ref_ht_slot)); }
+    ht.slots = ns;
+    ht.cap = ncap;
+    ht.used = ht.live;
+}
+static void vm_ref_ht_inc_locked(vm_ref_ht &ht, dev_t dev, ino_t ino)
+{
+    if (!ht.cap || (ht.used + 1) * 10 >= ht.cap * 7) {
+        size_t ncap = ht.cap ? (ht.live * 2 >= ht.cap ? ht.cap * 2 : ht.cap) : 128;
+        vm_ref_ht_rehash_locked(ht, ncap);
+    }
+    if (!ht.cap) return;
+    size_t mask = ht.cap - 1, pos = vm_devino_hash(dev, ino) & mask, first_tomb = SIZE_MAX;
+    for (;;) {
+        auto &s = ht.slots[pos];
+        if (s.state == 0) {
+            size_t dst = (first_tomb != SIZE_MAX) ? first_tomb : pos;
+            if (first_tomb == SIZE_MAX) ht.used++;
+            ht.slots[dst] = { dev, ino, 1, 1 };
+            ht.live++;
+            return;
+        }
+        if (s.state == 1 && s.dev == dev && s.ino == ino) { s.refs++; return; }
+        if (s.state == 2 && first_tomb == SIZE_MAX) first_tomb = pos;
+        pos = (pos + 1) & mask;
+    }
+}
+static void vm_ref_ht_dec_locked(vm_ref_ht &ht, dev_t dev, ino_t ino)
+{
+    if (!ht.cap) return;
+    size_t mask = ht.cap - 1, pos = vm_devino_hash(dev, ino) & mask;
+    for (;;) {
+        auto &s = ht.slots[pos];
+        if (s.state == 0) return;
+        if (s.state == 1 && s.dev == dev && s.ino == ino) {
+            if (--s.refs == 0) { s.state = 2; ht.live--; }
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+static bool vm_ref_ht_has_locked(const vm_ref_ht &ht, dev_t dev, ino_t ino)
+{
+    if (!ht.live || !ht.cap) return false;
+    size_t mask = ht.cap - 1, pos = vm_devino_hash(dev, ino) & mask;
+    for (;;) {
+        const auto &s = ht.slots[pos];
+        if (s.state == 0) return false;
+        if (s.state == 1 && s.dev == dev && s.ino == ino) return s.refs > 0;
+        pos = (pos + 1) & mask;
+    }
+}
 static void vm_mapped_ref_inc_locked(dev_t dev, ino_t ino, bool approx_dev = false)
 {
     if (!ino) return;
-    for (size_t i = 0; i < vm_mapped_refs_n; i++) {
-        auto &r = vm_mapped_refs[i];
-        if (r.dev == dev && r.ino == ino && r.approx_dev == approx_dev) { r.refs++; return; }
-    }
-    if (vm_mapped_refs_n == vm_mapped_refs_cap) {
-        size_t ncap = vm_mapped_refs_cap ? vm_mapped_refs_cap * 2 : 64;
-        void *nv = vm_table_grow(vm_mapped_refs, vm_mapped_refs_cap, ncap, sizeof(vm_mapped_file_ref));
-        if (!nv) return;
-        vm_mapped_refs = (vm_mapped_file_ref *)nv;
-        vm_mapped_refs_cap = ncap;
-    }
-    vm_mapped_refs[vm_mapped_refs_n++] = { dev, ino, 1, approx_dev };
+    if (approx_dev) vm_ref_ht_inc_locked(vm_approx_refs, 0, ino);
+    else vm_ref_ht_inc_locked(vm_exact_refs, dev, ino);
 }
 static void vm_mapped_ref_dec_locked(dev_t dev, ino_t ino, bool approx_dev = false)
 {
     if (!ino) return;
-    for (size_t i = 0; i < vm_mapped_refs_n; i++) {
-        if (vm_mapped_refs[i].dev == dev && vm_mapped_refs[i].ino == ino && vm_mapped_refs[i].approx_dev == approx_dev) {
-            if (--vm_mapped_refs[i].refs == 0)
-                vm_mapped_refs[i] = vm_mapped_refs[--vm_mapped_refs_n];
-            return;
-        }
-    }
+    if (approx_dev) vm_ref_ht_dec_locked(vm_approx_refs, 0, ino);
+    else vm_ref_ht_dec_locked(vm_exact_refs, dev, ino);
+}
+static bool vm_mapped_has_ref_locked(dev_t dev, ino_t ino)
+{
+    if (vm_ref_ht_has_locked(vm_exact_refs, dev, ino)) return true;
+    return major(dev) == 0 && vm_ref_ht_has_locked(vm_approx_refs, 0, ino);
 }
 static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev, ino_t ino)
 {
     if (!alloc_base || !ino) return;
+    uint8_t *base = (uint8_t *)alloc_base;
     tt::ScopedLock l(mapped_files_lock);
-    for (size_t i = 0; i < vm_mapped_views_n; i++) {
-        if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
-            if (size > vm_mapped_views[i].size) vm_mapped_views[i].size = size;
-            return;
-        }
+    size_t idx = vm_view_ht_find_locked(base);
+    if (idx != SIZE_MAX) {
+        if (size > vm_mapped_views[idx].size) vm_mapped_views[idx].size = size;
+        return;
     }
     if (vm_mapped_views_n == vm_mapped_views_cap) {
         size_t ncap = vm_mapped_views_cap ? vm_mapped_views_cap * 2 : 64;
@@ -1515,18 +1644,20 @@ static void vm_mapped_view_add_resolved(void *alloc_base, size_t size, dev_t dev
         vm_mapped_views = (vm_mapped_view *)nv;
         vm_mapped_views_cap = ncap;
     }
-    vm_mapped_views[vm_mapped_views_n++] = { (uint8_t *)alloc_base, size, dev, ino, ++vm_mapped_next_gen, true, false };
+    size_t nidx = vm_mapped_views_n++;
+    vm_mapped_views[nidx] = { base, size, dev, ino, ++vm_mapped_next_gen, true, false };
+    vm_view_ht_put_locked(base, nidx);
     vm_mapped_ref_inc_locked(dev, ino, false);
 }
 static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
 {
     if (!alloc_base || !size) return;
+    uint8_t *base = (uint8_t *)alloc_base;
     tt::ScopedLock l(mapped_files_lock);
-    for (size_t i = 0; i < vm_mapped_views_n; i++) {
-        if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
-            if (size > vm_mapped_views[i].size) vm_mapped_views[i].size = size;
-            return;
-        }
+    size_t idx = vm_view_ht_find_locked(base);
+    if (idx != SIZE_MAX) {
+        if (size > vm_mapped_views[idx].size) vm_mapped_views[idx].size = size;
+        return;
     }
     if (vm_mapped_views_n == vm_mapped_views_cap) {
         size_t ncap = vm_mapped_views_cap ? vm_mapped_views_cap * 2 : 64;
@@ -1535,20 +1666,25 @@ static void vm_mapped_view_add_lazy(void *alloc_base, size_t size)
         vm_mapped_views = (vm_mapped_view *)nv;
         vm_mapped_views_cap = ncap;
     }
-    vm_mapped_views[vm_mapped_views_n++] = { (uint8_t *)alloc_base, size, 0, 0, ++vm_mapped_next_gen, false, false };
+    size_t nidx = vm_mapped_views_n++;
+    vm_mapped_views[nidx] = { base, size, 0, 0, ++vm_mapped_next_gen, false, false };
+    vm_view_ht_put_locked(base, nidx);
     vm_mapped_unresolved++;
 }
 static void vm_mapped_view_remove(void *alloc_base)
 {
     if (!alloc_base) return;
+    uint8_t *base = (uint8_t *)alloc_base;
     tt::ScopedLock l(mapped_files_lock);
-    for (size_t i = 0; i < vm_mapped_views_n; i++) {
-        if (vm_mapped_views[i].base == (uint8_t *)alloc_base) {
-            if (vm_mapped_views[i].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[i].dev, vm_mapped_views[i].ino, vm_mapped_views[i].approx_dev);
-            else if (vm_mapped_unresolved) vm_mapped_unresolved--;
-            vm_mapped_views[i] = vm_mapped_views[--vm_mapped_views_n];
-            return;
-        }
+    size_t idx = vm_view_ht_find_locked(base);
+    if (idx == SIZE_MAX) return;
+    if (vm_mapped_views[idx].resolved) vm_mapped_ref_dec_locked(vm_mapped_views[idx].dev, vm_mapped_views[idx].ino, vm_mapped_views[idx].approx_dev);
+    else if (vm_mapped_unresolved) vm_mapped_unresolved--;
+    vm_view_ht_erase_locked(base);
+    size_t last = --vm_mapped_views_n;
+    if (idx != last) {
+        vm_mapped_views[idx] = vm_mapped_views[last];
+        vm_view_ht_put_locked(vm_mapped_views[idx].base, idx);
     }
 }
 
@@ -2563,6 +2699,14 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
         }
     }
     if (!pending.empty()) {
+        std::sort(pending.begin(), pending.end(), [](const pending_view &a, const pending_view &b) { return a.base < b.base; });
+        std::vector<uintptr_t> max_end(pending.size());
+        uintptr_t cur_max = 0;
+        for (size_t i = 0; i < pending.size(); i++) {
+            uintptr_t pe = (uintptr_t)pending[i].base + pending[i].size;
+            if (pe > cur_max) cur_max = pe;
+            max_end[i] = cur_max;
+        }
         size_t rem = pending.size();
         if (FILE *f = fopen("/proc/self/maps", "re")) {
             char line[512];
@@ -2572,10 +2716,14 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
                 char perms[8];
                 int npos = 0;
                 if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu%n", &s, &e, perms, &off, &maj, &min, &mino, &npos) == 7 && mino) {
+                    auto it = std::upper_bound(max_end.begin(), max_end.end(), (uintptr_t)s);
+                    size_t k = (size_t)(it - max_end.begin());
+                    if (k >= pending.size() || (uintptr_t)pending[k].base >= (uintptr_t)e) continue;
                     bool stat_done = false;
                     dev_t mdev = makedev(maj, min);
                     bool approx = (maj == 0);   /* btrfs/overlayfs /proc/self/maps reports superblock s_dev instead of subvol st_dev */
-                    for (auto &p : pending) {
+                    for (; k < pending.size() && (uintptr_t)pending[k].base < (uintptr_t)e; k++) {
+                        auto &p = pending[k];
                         if (p.found) continue;
                         uintptr_t lo = (uintptr_t)p.base, hi = lo + p.size;
                         if ((uintptr_t)s < hi && (uintptr_t)e > lo) {
@@ -2607,8 +2755,9 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
             fclose(f);
             tt::ScopedLock l(mapped_files_lock);
             for (const auto &p : pending) {
-                for (size_t i = 0; i < vm_mapped_views_n; i++) {
-                    auto &v = vm_mapped_views[i];
+                size_t idx = vm_view_ht_find_locked(p.base);
+                if (idx != SIZE_MAX) {
+                    auto &v = vm_mapped_views[idx];
                     if (v.gen == p.gen && !v.resolved) {
                         v.resolved = true;
                         if (vm_mapped_unresolved) vm_mapped_unresolved--;
@@ -2618,23 +2767,14 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
                             v.approx_dev = p.approx;
                             vm_mapped_ref_inc_locked(v.dev, v.ino, v.approx_dev);
                         }
-                        break;
                     }
                 }
             }
-            for (size_t i = 0; i < vm_mapped_refs_n; i++) {
-                const auto &r = vm_mapped_refs[i];
-                if (r.refs > 0 && r.ino == ino && (r.dev == dev || (r.approx_dev && major(dev) == 0))) return true;
-            }
-            return false;
+            return vm_mapped_has_ref_locked(dev, ino);
         }
     }
     tt::ScopedLock l(mapped_files_lock);
-    for (size_t i = 0; i < vm_mapped_refs_n; i++) {
-        const auto &r = vm_mapped_refs[i];
-        if (r.refs > 0 && r.ino == ino && (r.dev == dev || (r.approx_dev && major(dev) == 0))) return true;
-    }
-    return false;
+    return vm_mapped_has_ref_locked(dev, ino);
 }
 /* MEM_RESET / MEM_RESET_UNDO (under mem_lock) on the committed private writable pages of [a, a + size): only those can
  * be dropped and kept again; views, images and other pages keep their data (MEM_RESET is a hint). */

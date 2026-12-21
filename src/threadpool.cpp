@@ -191,6 +191,8 @@ struct item_owner {
     void (*free_arg)(void *) = nullptr;   /* frees a dropped job's argument (thread-pool I/O: its completion) */
     struct cleanup_group *group = nullptr;
     struct cleanup_group *owner_group = nullptr;   /* refcounted group for disassociated-callback wait */
+    item_owner *grp_prev = nullptr, *grp_next = nullptr;   /* intrusive list under group->lock */
+    bool in_group_list = false;
     HMODULE race_dll = nullptr;
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
     void *cb = nullptr, *ctx = nullptr, *cancel_cb = nullptr, *finalization_cb = nullptr;
@@ -637,10 +639,29 @@ struct cleanup_group {
     alignas(8) uint64_t magic = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t disassoc_cv = PTHREAD_COND_INITIALIZER;
-    std::deque<item_owner *> members;
+    item_owner *members_head = nullptr, *members_tail = nullptr;
     int active_disassoc = 0;
     int refs = 1;
 };
+static inline void group_list_push_back(cleanup_group *g, item_owner *o)
+{
+    o->grp_prev = g->members_tail;
+    o->grp_next = nullptr;
+    if (g->members_tail) g->members_tail->grp_next = o;
+    else g->members_head = o;
+    g->members_tail = o;
+    o->in_group_list = true;
+}
+static inline void group_list_unlink(cleanup_group *g, item_owner *o)
+{
+    if (!o->in_group_list) return;
+    if (o->grp_prev) o->grp_prev->grp_next = o->grp_next;
+    else g->members_head = o->grp_next;
+    if (o->grp_next) o->grp_next->grp_prev = o->grp_prev;
+    else g->members_tail = o->grp_prev;
+    o->grp_prev = o->grp_next = nullptr;
+    o->in_group_list = false;
+}
 static inline void group_ref(cleanup_group *g) { if (g) __atomic_add_fetch(&g->refs, 1, __ATOMIC_ACQ_REL); }
 static inline void group_unref(cleanup_group *g)
 {
@@ -663,13 +684,13 @@ void group_add(item_owner *o)
     if (!o->group) return;
     o->owner_group = o->group;
     group_ref(o->owner_group);
-    pthread_mutex_lock(&o->group->lock); o->group->members.push_back(o); pthread_mutex_unlock(&o->group->lock);
+    pthread_mutex_lock(&o->group->lock); group_list_push_back(o->group, o); pthread_mutex_unlock(&o->group->lock);
 }
 void group_remove(item_owner *o)
 {
     if (o->group) {
         pthread_mutex_lock(&o->group->lock);
-        for (auto it = o->group->members.begin(); it != o->group->members.end(); ++it) if (*it == o) { o->group->members.erase(it); break; }
+        group_list_unlink(o->group, o);
         pthread_mutex_unlock(&o->group->lock);
         o->group = nullptr;
     }
@@ -2030,11 +2051,11 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         batch.clear();
         bool retry = false;
         pthread_mutex_lock(&g->lock);
-        while (!g->members.empty()) {
-            item_owner *o = g->members.front();
+        while (g->members_head) {
+            item_owner *o = g->members_head;
             int claim = group_claim(o);
             if (claim == CLAIM_RETRY) { retry = true; break; }
-            g->members.pop_front();
+            group_list_unlink(g, o);
             o->group = nullptr;
             batch.push_back({ o, claim, o->cancel_cb, o->ctx });
         }
@@ -2202,7 +2223,8 @@ typedef void (WINAPI *WAITORTIMER)(void *, BOOLEAN);
 struct timer_queue {
     alignas(8) uint64_t magic = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::deque<struct legacy_timer *> timers;
+    struct legacy_timer *timers_head = nullptr, *timers_tail = nullptr;
+    size_t timers_count = 0;
     bool deleting = false;
     HANDLE done = nullptr;   /* DeleteTimerQueueEx's event: set when the last timer is gone */
     struct legacy_timer *keep = nullptr;   /* a blocking DeleteTimerQueueEx from this timer's callback: */
@@ -2211,7 +2233,40 @@ struct timer_queue {
 };
 /* deleted (q->lock): claimed by a delete; only the claimer closes it (review 246 M1: DeleteTimerQueueEx closed a timer a
  * DeleteTimerQueueTimer had closed already, freed meanwhile: a use-after-free, or a double free) */
-struct legacy_timer { alignas(8) uint64_t magic; tp_timer *tp; WAITORTIMER cb; void *ctx; timer_queue *q; bool deleted; uint8_t one_shot; ULONG flags; int refs; };
+struct legacy_timer {
+    alignas(8) uint64_t magic;
+    tp_timer *tp;
+    WAITORTIMER cb;
+    void *ctx;
+    timer_queue *q;
+    bool deleted;
+    uint8_t one_shot;
+    ULONG flags;
+    int refs;
+    legacy_timer *q_prev = nullptr, *q_next = nullptr;
+    bool in_q_list = false;
+};
+static inline void tq_list_push_back(timer_queue *q, legacy_timer *l)
+{
+    l->q_prev = q->timers_tail;
+    l->q_next = nullptr;
+    if (q->timers_tail) q->timers_tail->q_next = l;
+    else q->timers_head = l;
+    q->timers_tail = l;
+    l->in_q_list = true;
+    q->timers_count++;
+}
+static inline void tq_list_unlink(timer_queue *q, legacy_timer *l)
+{
+    if (!l->in_q_list) return;
+    if (l->q_prev) l->q_prev->q_next = l->q_next;
+    else q->timers_head = l->q_next;
+    if (l->q_next) l->q_next->q_prev = l->q_prev;
+    else q->timers_tail = l->q_prev;
+    l->q_prev = l->q_next = nullptr;
+    l->in_q_list = false;
+    q->timers_count--;
+}
 static timer_queue default_queue;
 static inline void tq_ref(timer_queue *q) { if (q && q != &default_queue) __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL); }
 static inline void tq_unref(timer_queue *q) { if (q && q != &default_queue && __atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL) == 0) delete q; }
@@ -2258,10 +2313,10 @@ static void legacy_timer_free(void *p)
     tp_unreg(l, TP_KIND_LTIMER);
     timer_queue *q = l->q;
     pthread_mutex_lock(&q->lock);
-    for (auto it = q->timers.begin(); it != q->timers.end(); ++it) if (*it == l) { q->timers.erase(it); break; }
-    bool last = q->deleting && q->timers.empty();
+    tq_list_unlink(q, l);
+    bool last = q->deleting && q->timers_count == 0;
     HANDLE done = q->done;
-    HANDLE od = q->others_done && q->timers.size() == 1 && q->timers.front() == q->keep ? q->others_done : nullptr;
+    HANDLE od = q->others_done && q->timers_count == 1 && q->timers_head == q->keep ? q->others_done : nullptr;
     if (od) q->others_done = nullptr;
     pthread_mutex_unlock(&q->lock);
     lt_unref(l);
@@ -2294,7 +2349,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
         tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
     }
     l->tp->owner.legacy = l; l->tp->owner.free_legacy = legacy_timer_free;
-    q->timers.push_back(l);
+    tq_list_push_back(q, l);
     tp_reg(l, TP_KIND_LTIMER);
     /* the handle first: a due time of 0 runs the callback at once, and one that deletes its timer through the
      * caller's variable must find it there (bug: it read the previous timer's freed handle, a use-after-free).
@@ -2303,7 +2358,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
     HANDLE h = (HANDLE)l;
     if (!tt_poke_copy(out, &h, sizeof h)) {
         tp_unreg(l, TP_KIND_LTIMER);
-        q->timers.pop_back();
+        tq_list_unlink(q, l);
         l->tp->owner.legacy = nullptr;
         l->tp->owner.free_legacy = nullptr;
         pthread_mutex_unlock(&q->lock);
@@ -2411,7 +2466,7 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
      * returns, so the call waits for the others only and deletes this one as its own blocking delete does; the queue
      * goes when the callback returns (bug: it waited for the queue's last timer, its own: a hang) */
     legacy_timer *self = nullptr;
-    if (wait) for (legacy_timer *l : q->timers) if (tp_current == &l->tp->owner) self = l;
+    if (wait) for (legacy_timer *l = q->timers_head; l; l = l->q_next) if (tp_current == &l->tp->owner) self = l;
     bool self_dropping = false;   /* another callback of self is in its blocking self-delete, waiting for this one */
     if (self) self_dropping = (__atomic_load_n(&self->tp->owner.state, __ATOMIC_ACQUIRE) & ST_DROP) != 0;
     /* a queue being deleted already (a second DeleteTimerQueueEx; review 246 L2: it replaced the first one's event,
@@ -2424,8 +2479,8 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     /* the timers this call deletes: those no DeleteTimerQueueTimer claimed (review 246 M1); the others are already
      * going and only waited for (they stay in q->timers until freed) */
     std::deque<legacy_timer *> ts;
-    for (legacy_timer *l : q->timers) if (l != self && !l->deleted) { l->deleted = true; ts.push_back(l); }
-    size_t live = q->timers.size();
+    for (legacy_timer *l = q->timers_head; l; l = l->q_next) if (l != self && !l->deleted) { l->deleted = true; ts.push_back(l); }
+    size_t live = q->timers_count;
     bool going = live > ts.size() + (self ? 1 : 0);   /* claimed by others, not gone yet */
     q->deleting = true; q->done = wait ? (self ? nullptr : ev) : completion;
     if (self) { q->keep = self; q->others_done = live > 1 ? ev : nullptr; }

@@ -1634,12 +1634,6 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         return tt_async_io(h, o.get(), ov, buf, n, false, nread) == 1;
     }
     if (ov && seek && o->u.file.overlapped) { int u = tt_uring_file_io(h, o.get(), ov, buf, n, false, nread, NULL); if (u != -2) return u == 1; }
-    extern int tt_console_kind(HANDLE h);
-    if (n && tt_console_kind(h) == 'i' && (!buf || !tt_mem_writable(buf, n))) {
-        if (nread) *nread = 0;
-        set_file_win_err(ERROR_NOACCESS);
-        return FALSE;
-    }
     int64_t r;
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
@@ -3280,9 +3274,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
 }
 DWORD tt_file::nt_error(NTSTATUS st)
 {
-    typedef DWORD (WINAPI *conv_t)(NTSTATUS);
-    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-    return conv(st);
+    return tt_ntstatus_to_dos_error(st);
 }
 /* SetFileInformationByHandle: NtSetInformationFile with the matching class (ntdll.cpp). The rename
  * classes take a DOS path, made absolute here; a bare name renames within the file's directory. */

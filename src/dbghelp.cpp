@@ -570,7 +570,11 @@ static WINAPI BOOL tt_SymRefreshModuleList(HANDLE process)
 }
 /* an image file: as named, else its file name in each directory of the search path (as Windows; the last error is
  * the last attempt's); its preferred base and size from the PE headers */
-static void resolve_module_debug_info(sym_process *p, module_info &mi);
+static void resolve_module_debug_info_unlocked(const std::basic_string<WCHAR> &search, DWORD options, module_info &mi);
+static void resolve_module_debug_info(sym_process *p, module_info &mi)
+{
+    resolve_module_debug_info_unlocked(p->search, p->options, mi);
+}
 static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHAR *image, DWORD64 *base, DWORD *size,
                               DWORD *tstamp = nullptr, DWORD *csum = nullptr, WORD *machine = nullptr,
                               std::string *resolved_path = nullptr)
@@ -621,19 +625,28 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
     size_t ilen = 0, mlen = 0;
     if (image && (!tt_safe_wcsnlen(image, 32768, &ilen) || ilen >= 32768)) { tt_set_last_error(0xC0000005u); return 0; }
     if (modname && (!tt_safe_wcsnlen(modname, 32768, &mlen) || mlen >= 32768)) { tt_set_last_error(0xC0000005u); return 0; }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return 0;
-    if (flags & ~0x1Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    if (!base && (!image || !*image)) { tt_set_last_error(0); return 0; }
-    /* already loaded at exact caller-supplied base: ERROR_SUCCESS, 0 for image, base for virtual */
-    if (base && find_mod_by_base(p, base)) { tt_set_last_error(0); return flags & 1 ? base : 0; }
+    std::basic_string<WCHAR> search_snap;
+    DWORD options_snap = 0;
+    const DWORD64 orig_base = base;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return 0;
+        if (flags & ~0x1Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!base && (!image || !*image)) { tt_set_last_error(0); return 0; }
+        /* already loaded at exact caller-supplied base: ERROR_SUCCESS, 0 for image, base for virtual */
+        if (base && find_mod_by_base(p, base)) { tt_set_last_error(0); return flags & 1 ? base : 0; }
+        search_snap = p->search;
+        options_snap = p->options;
+    }
+    /* Parse PE/PDB files off sym_lock so concurrent symbol queries and loads never serialize on disk I/O. */
     DWORD fsize = 0, ftstamp = 0, fcsum = 0;
     WORD fmach = 0;
     std::string resolved_img;
     bool have_file_layout = false;
-    bool is_deferred = (p->options & 0x00000004u /* SYMOPT_DEFERRED_LOADS */) != 0;
-    if (!base && image && is_self(process)) {                       /* a module already loaded in this process */
+    bool is_deferred = (options_snap & 0x00000004u /* SYMOPT_DEFERRED_LOADS */) != 0;
+    bool self_proc = is_self(process);
+    if (!base && image && self_proc) {                               /* a module already loaded in this process */
         char *u = tt_w2u(image, -1);
         base = tt::with_module_by_name(u, [](tt_module *m) -> uintptr_t { return m ? (uintptr_t)m->base : 0; });
         free(u);
@@ -641,7 +654,7 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
     if (image && *image && !(flags & 1 /* SLMFLAG_VIRTUAL */)) {
         if (!base || !size || !is_deferred) {
             DWORD64 fbase = 0;
-            have_file_layout = image_file_layout(p->search, image, &fbase, &fsize, &ftstamp, &fcsum, &fmach, &resolved_img);
+            have_file_layout = image_file_layout(search_snap, image, &fbase, &fsize, &ftstamp, &fcsum, &fmach, &resolved_img);
             if (!base) {
                 if (!have_file_layout) return 0;
                 base = fbase;
@@ -650,32 +663,29 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
         }
     }
     if (!base) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return 0; }
-    /* if caller passed base==0 and preferred base is already loaded, Win11 returns ERROR_INVALID_ADDRESS */
-    if (find_mod_by_base(p, base)) {
-        tt_set_last_error(ERROR_INVALID_ADDRESS_);
-        return 0;
-    }
-    /* overlap: if new base falls strictly inside an existing module, unload that existing module */
-    for (size_t i = 0; i < p->mods.size(); ) {
-        if (base > p->mods[i].base && p->mods[i].size && base < p->mods[i].base + p->mods[i].size)
-            p->mods.erase(p->mods.begin() + (long)i);
-        else
-            i++;
-    }
-    bool added = is_self(process) && tt::with_module_by_addr((void *)base, [&](tt_module *t) {
+    module_info mi;
+    bool is_live = self_proc && tt::with_module_by_addr((void *)base, [&](tt_module *t) {
         if (!t) return false;
-        add_module(p, t);
+        mi.base = (DWORD64)t->base; mi.size = (DWORD)t->size; mi.builtin = t->builtin;
+        mi.timestamp = mi.checksum = 0;
+        if (const IMAGE_NT_HEADERS *nt = nt_of(t->base)) {
+            mi.timestamp = nt->FileHeader.TimeDateStamp;
+            mi.checksum = nt->OptionalHeader.CheckSum;
+            if (!mi.size) mi.size = nt->OptionalHeader.SizeOfImage;
+        }
+        char *path = t->win_path ? tt_w2u(t->win_path, -1) : nullptr;
+        mi.image = path ? path : t->name;
+        mi.loaded_image = mi.image;
+        free(path);
+        mi.name = base_name(t->name);
+        if (modname && *modname) {
+            char *mn = tt_w2u(modname, -1);
+            if (mn) { mi.alias = mn; free(mn); }
+        }
         return true;
     });
-    if (added) {
-        if (modname && *modname) {
-            if (module_info *am = find_mod_by_base(p, base)) {
-                char *mn = tt_w2u(modname, -1);
-                if (mn) { am->alias = mn; free(mn); }
-            }
-        }
-    } else {
-        module_info mi; mi.base = base; mi.size = size; mi.builtin = false;
+    if (!is_live) {
+        mi.base = base; mi.size = size; mi.builtin = false;
         mi.slm_flags = flags;
         mi.deferred = is_deferred;
         /* Win11 26100 populates PE TimeDateStamp on non-deferred loads even with SLMFLAG_NO_SYMBOLS (dbghelp:path:1897) */
@@ -694,8 +704,31 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
             mi.loaded_image = mi.image;
         } else {
             mi.loaded_image = !resolved_img.empty() ? resolved_img : mi.image;
-            resolve_module_debug_info(p, mi);
+            resolve_module_debug_info_unlocked(search_snap, options_snap, mi);
         }
+    }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return 0;
+    /* Handle duplicate-load race after re-acquiring sym_lock */
+    if (find_mod_by_base(p, base)) {
+        if (orig_base) { tt_set_last_error(0); return flags & 1 ? base : 0; }
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return 0;
+    }
+    /* overlap: if new base falls strictly inside an existing module, unload that existing module */
+    for (size_t i = 0; i < p->mods.size(); ) {
+        if (base > p->mods[i].base && p->mods[i].size && base < p->mods[i].base + p->mods[i].size)
+            p->mods.erase(p->mods.begin() + (long)i);
+        else
+            i++;
+    }
+    if (is_live) {
+        if (!find_mod_by_base(p, mi.base)) insert_mod_sorted(p, std::move(mi));
+        else if (modname && *modname && mi.base == base) {
+            if (module_info *am = find_mod_by_base(p, base)) am->alias = std::move(mi.alias);
+        }
+    } else {
         insert_mod_sorted(p, std::move(mi));
     }
     return base;
@@ -4561,11 +4594,11 @@ static bool read_pe_index_details(const char *unix_path, DWORD &ts, DWORD &imgsz
     return true;
 }
 
-static void resolve_module_debug_info(sym_process *p, module_info &mi)
+static void resolve_module_debug_info_unlocked(const std::basic_string<WCHAR> &search, DWORD options, module_info &mi)
 {
     if (mi.loaded_image.empty() && !mi.image.empty()) {
         std::string sp;
-        char *su = tt_w2u(p->search.c_str(), -1);
+        char *su = tt_w2u(search.c_str(), -1);
         if (su) { sp = su; free(su); }
         auto exists_win = [](const std::string &w) -> bool {
             char *u = tt_win_to_unix(w.c_str());
@@ -4641,7 +4674,7 @@ static void resolve_module_debug_info(sym_process *p, module_info &mi)
             cands.push_back(d + target_pdb + "\\" + format_pdb_symstore_key(guid, pdb_age) + "\\" + target_pdb);
     };
     {
-        char *su = tt_w2u(p->search.c_str(), -1);
+        char *su = tt_w2u(search.c_str(), -1);
         std::string sp = su ? su : "";
         free(su);
         size_t pos = 0;
@@ -4660,7 +4693,7 @@ static void resolve_module_debug_info(sym_process *p, module_info &mi)
         cands.push_back(d + target_pdb);
     }
     /* the CodeView record's own path last: a PDB left at its build path (Windows; not under SYMOPT_IGNORE_CVREC) */
-    if (has_rsds && !(p->options & 0x00000080u) && pdb_name.find_first_of("\\/") != std::string::npos) cands.push_back(pdb_name);
+    if (has_rsds && !(options & 0x00000080u) && pdb_name.find_first_of("\\/") != std::string::npos) cands.push_back(pdb_name);
     bool first_any = false;
     std::string any_path;
     uint8_t any_guid[16] = {};
@@ -4688,7 +4721,7 @@ static void resolve_module_debug_info(sym_process *p, module_info &mi)
         }
     }
     /* Win11 loads basename-matched PDB as unmatched when PE has no RSDS record (path.c:1722 module_test 6) or SYMOPT_LOAD_ANYTHING */
-    if (first_any && (!has_rsds || (p->options & 0x00000040u /* SYMOPT_LOAD_ANYTHING */))) {
+    if (first_any && (!has_rsds || (options & 0x00000040u /* SYMOPT_LOAD_ANYTHING */))) {
         mi.sym_type = 3 /* SymPdb */;
         mi.loaded_pdb = any_path;
         mi.pdb_path = any_path;

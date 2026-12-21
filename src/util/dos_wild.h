@@ -107,3 +107,28 @@ static inline bool tt_dos_wild_match(const WCHAR *expr, size_t elen,
     }
     return cur[nlen] != 0;
 }
+
+static inline bool tt_dos_wild_match_u8(const char *expr, const char *name,
+                                        bool ignore_case = true, bool dir_dots = true)
+{
+    if (!expr || !name) return false;
+    if (expr[0] == '*' && expr[1] == '\0') return true;
+    WCHAR ebuf[260], nbuf[260];
+    WCHAR *we = ebuf, *wn = nbuf;
+    int en = tt_utf8_to_utf16(expr, -1, ebuf, 260);
+    if (en <= 0) {
+        we = tt_u2w(expr, -1);
+        if (!we) return false;
+        en = (int)tt_wcslen(we) + 1;
+    }
+    int nn = tt_utf8_to_utf16(name, -1, nbuf, 260);
+    if (nn <= 0) {
+        wn = tt_u2w(name, -1);
+        if (!wn) { if (we != ebuf) free(we); return false; }
+        nn = (int)tt_wcslen(wn) + 1;
+    }
+    bool res = tt_dos_wild_match(we, (size_t)(en - 1), wn, (size_t)(nn - 1), ignore_case, dir_dots);
+    if (we != ebuf) free(we);
+    if (wn != nbuf) free(wn);
+    return res;
+}

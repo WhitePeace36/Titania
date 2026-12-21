@@ -28,6 +28,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <algorithm>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -535,7 +536,7 @@ struct known_sec_meta { dev_t dev; ino_t ino; std::u16string win_path; };
 struct image_view_meta { void *base; size_t size; std::u16string win_path; dev_t dev; ino_t ino; bool has_file; };
 pthread_mutex_t image_view_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<tt_object *, known_sec_meta> *known_secs_map;
-std::vector<image_view_meta> *image_views_meta;
+std::map<uintptr_t, image_view_meta> *image_views_meta;
 
 std::u16string known_dll_win_path(const std::string &dll, bool wow64)
 {
@@ -618,14 +619,15 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     if (wp.empty() && !has_file) return;
     uintptr_t lo = (uintptr_t)base, hi = lo + size;
     tt::ScopedLock lk(image_view_meta_lock);
-    if (!image_views_meta) image_views_meta = new std::vector<image_view_meta>();
-    for (size_t i = 0; i < image_views_meta->size();) {
-        const auto &e = (*image_views_meta)[i];
-        uintptr_t elo = (uintptr_t)e.base, ehi = elo + e.size;
-        if (elo < hi && lo < ehi) image_views_meta->erase(image_views_meta->begin() + i);
-        else i++;
+    if (!image_views_meta) image_views_meta = new std::map<uintptr_t, image_view_meta>();
+    /* Erase any existing entries overlapping [lo, hi) in O(log N + overlaps); entries stay disjoint. */
+    auto it = image_views_meta->lower_bound(lo);
+    if (it != image_views_meta->begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.size > lo) image_views_meta->erase(prev);
     }
-    image_views_meta->push_back({ base, size, std::move(wp), dev, ino, has_file });
+    while (it != image_views_meta->end() && it->first < hi) it = image_views_meta->erase(it);
+    (*image_views_meta)[lo] = { base, size, std::move(wp), dev, ino, has_file };
 }
 void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
 {
@@ -636,12 +638,7 @@ void forget_image_view_meta(const void *base)
 {
     tt::ScopedLock lk(image_view_meta_lock);
     if (!image_views_meta) return;
-    for (size_t i = 0; i < image_views_meta->size(); i++) {
-        if ((*image_views_meta)[i].base == base) {
-            image_views_meta->erase(image_views_meta->begin() + i);
-            return;
-        }
-    }
+    image_views_meta->erase((uintptr_t)base);
 }
 
 NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot, uintptr_t hi_limit = 0, SIZE_T commit = 0, const void *caller = nullptr)
@@ -806,13 +803,13 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
     {
         tt::ScopedLock lk(image_view_meta_lock);
         if (image_views_meta) {
-            for (const auto &e : *image_views_meta) {
-                if (e.base == mbi.AllocationBase && (uintptr_t)addr >= (uintptr_t)e.base &&
-                    (uintptr_t)addr < (uintptr_t)e.base + e.size) {
+            auto it = image_views_meta->find((uintptr_t)mbi.AllocationBase);
+            if (it != image_views_meta->end()) {
+                const auto &e = it->second;
+                if ((uintptr_t)addr >= (uintptr_t)e.base && (uintptr_t)addr < (uintptr_t)e.base + e.size) {
                     id->win_path = e.win_path;
                     id->dev = e.dev; id->ino = e.ino; id->has_file = e.has_file;
                     found = true;
-                    break;
                 }
             }
         }
@@ -1346,10 +1343,12 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
     {
         tt::ScopedLock lk(image_view_meta_lock);
         if (!image_views_meta) return false;
-        for (const auto &e : *image_views_meta) {
+        auto it = image_views_meta->upper_bound((uintptr_t)addr);
+        if (it != image_views_meta->begin()) {
+            --it;
+            const auto &e = it->second;
             if ((uintptr_t)addr >= (uintptr_t)e.base && (uintptr_t)addr < (uintptr_t)e.base + e.size) {
                 ebase = e.base; wp = e.win_path;
-                break;
             }
         }
     }
@@ -1361,12 +1360,9 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
     }
     tt::ScopedLock lk(image_view_meta_lock);
     if (image_views_meta) {
-        for (size_t i = 0; i < image_views_meta->size(); i++) {
-            if ((*image_views_meta)[i].base == ebase && (*image_views_meta)[i].win_path == wp) {
-                image_views_meta->erase(image_views_meta->begin() + i);
-                break;
-            }
-        }
+        auto it = image_views_meta->find((uintptr_t)ebase);
+        if (it != image_views_meta->end() && it->second.win_path == wp)
+            image_views_meta->erase(it);
     }
     return false;
 }
@@ -1878,7 +1874,7 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 
 bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
 namespace {
-DWORD status_error(NTSTATUS st) { API(conv, "ntdll", RtlNtStatusToDosError, ULONG (WINAPI *RtlNtStatusToDosError_t)(NTSTATUS)); return conv(st); }
+DWORD status_error(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
 }
 
 static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)

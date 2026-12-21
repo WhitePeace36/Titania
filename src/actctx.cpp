@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/guid.h"
+#include "util/rwlock.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
@@ -498,7 +499,7 @@ static char *manifest_setting(const char *xml, size_t len, const char *ns, const
 /* ------------------------------------------------------------------ side-by-side binding */
 
 static const char *const SXS_ARCH = TT_64 ? "amd64" : "x86";
-static pthread_mutex_t sxs_lock = PTHREAD_MUTEX_INITIALIZER;   /* resolving, the caches below */
+static pthread_rwlock_t sxs_lock = PTHREAD_RWLOCK_INITIALIZER;   /* resolving (wr), the caches below (rd/wr) */
 
 static std::string lower(std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32); return s; }
 /* the entry of dir called name in any case: its real path, "" when there is none */
@@ -1622,6 +1623,34 @@ static const sxs_set &ctx_sxs(actctx *c)
     return *c->sxs;
 }
 
+static inline bool ctx_sxs_ready(const actctx *c)
+{
+    return c->sxs && c->sxs->resolved && c->sxs->generation == sxs_generation;
+}
+static inline bool process_sxs_ready()
+{
+    if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE))
+        return ctx_sxs_ready(pd);
+    return process_set.resolved && process_set.generation == sxs_generation;
+}
+static inline const sxs_set &ctx_sxs_rd(const actctx *c) { return *c->sxs; }
+static inline const sxs_set &process_sxs_rd()
+{
+    if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE))
+        return ctx_sxs_rd(pd);
+    return process_set;
+}
+template <class F> static bool with_sxs_sets(actctx *c, bool want_proc, F &&fn)
+{
+    {
+        tt::ScopedRdLock rl(sxs_lock);
+        if ((!c || ctx_sxs_ready(c)) && (!want_proc || !tt_main_module || process_sxs_ready()))
+            return fn(c ? &ctx_sxs_rd(c) : nullptr, (want_proc && tt_main_module) ? &process_sxs_rd() : nullptr);
+    }
+    tt::ScopedWrLock wl(sxs_lock);
+    return fn(c ? &ctx_sxs(c) : nullptr, (want_proc && tt_main_module) ? &process_sxs() : nullptr);
+}
+
 /* The loader, before its ordinary search: the file an activation context redirects `name` (a bare
  * DLL name) to. Looked up in the importing module's own manifest (a DLL's resource 2), the calling
  * thread's active context, then the program's. Called with the loader lock held. */
@@ -1631,63 +1660,85 @@ extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out
     if (lname.find('.') == std::string::npos) lname += ".dll";
     std::string path;
     bool found = false;
-    pthread_mutex_lock(&sxs_lock);
-    if (importer && importer != tt_main_module && !importer->builtin && importer->unix_path) {
-        module_set &ms = module_sets()[importer->base];
-        if (!ms.set.resolved || ms.set.generation != sxs_generation || ms.path != importer->unix_path) {
-            ms.path = importer->unix_path;
-            size_t len = 0;
-            char *xml = module_manifest((HMODULE)importer->base, (LPCWSTR)(uintptr_t)2, &len);
-            resolve_set(ms.set, xml, len, dir_of(importer->unix_path));
-            ms.set.generation = sxs_generation;
-            free(xml);
+    bool want_imp = importer && importer != tt_main_module && !importer->builtin && importer->unix_path;
+    actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
+    bool resolved_rd = false;
+    {
+        tt::ScopedRdLock rl(sxs_lock);
+        const sxs_set *imp_set = nullptr;
+        bool ok = (!c || ctx_sxs_ready(c)) && (!tt_main_module || process_sxs_ready());
+        if (ok && want_imp) {
+            auto it = module_sets().find(importer->base);
+            if (it != module_sets().end() && it->second.set.resolved &&
+                it->second.set.generation == sxs_generation && it->second.path == importer->unix_path)
+                imp_set = &it->second.set;
+            else
+                ok = false;
         }
-        found = set_find(ms.set, lname, &path);
+        if (ok) {
+            if (imp_set) found = set_find(*imp_set, lname, &path);
+            if (!found && c) found = set_find(ctx_sxs_rd(c), lname, &path);
+            if (!found && tt_main_module) found = set_find(process_sxs_rd(), lname, &path);
+            resolved_rd = true;
+        }
     }
-    if (!found && act_depth && act_stack[act_depth - 1].ctx) found = set_find(ctx_sxs(act_stack[act_depth - 1].ctx), lname, &path);
-    if (!found && tt_main_module) found = set_find(process_sxs(), lname, &path);
-    pthread_mutex_unlock(&sxs_lock);
+    if (!resolved_rd) {
+        tt::ScopedWrLock wl(sxs_lock);
+        if (want_imp) {
+            module_set &ms = module_sets()[importer->base];
+            if (!ms.set.resolved || ms.set.generation != sxs_generation || ms.path != importer->unix_path) {
+                ms.path = importer->unix_path;
+                size_t len = 0;
+                char *xml = module_manifest((HMODULE)importer->base, (LPCWSTR)(uintptr_t)2, &len);
+                resolve_set(ms.set, xml, len, dir_of(importer->unix_path));
+                ms.set.generation = sxs_generation;
+                free(xml);
+            }
+            found = set_find(ms.set, lname, &path);
+        }
+        if (!found && c) found = set_find(ctx_sxs(c), lname, &path);
+        if (!found && tt_main_module) found = set_find(process_sxs(), lname, &path);
+    }
     if (found) { snprintf(out, outsz, "%s", path.c_str()); TT_TRACE("sxs: %s -> %s\n", name, out); }
     return found;
 }
 extern "C" void tt_sxs_module_unloaded(const void *base)
 {
     if (!base) return;
-    pthread_mutex_lock(&sxs_lock);
+    tt::ScopedWrLock wl(sxs_lock);
     module_sets().erase(base);
-    pthread_mutex_unlock(&sxs_lock);
 }
 /* the loader's import scan (src/loader.cpp, redist_scan) for a DLL file not mapped yet: `xml` is its manifest (resource 2),
- * `unix_path` the file; what tt_sxs_find_dll would find through that DLL's own manifest once it is loaded */
+ * `unix_path` the file; what tt_sxs_find_dll would find through that DLL's own manifest once it is loaded.
+ * Stack-local sxs_set touches no shared caches or retired_sxs_records, so no sxs_lock is needed. */
 extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz)
 {
     std::string lname = lower(name);
     if (lname.find('.') == std::string::npos) lname += ".dll";
     sxs_set set;
     std::string path;
-    pthread_mutex_lock(&sxs_lock);
     resolve_set(set, xml, len, dir_of(unix_path));
     bool found = set_find(set, lname, &path);
-    pthread_mutex_unlock(&sxs_lock);
     if (found) snprintf(out, outsz, "%s", path.c_str());
     return found;
 }
 /* assemblies were installed (src/redist.cpp): everything resolves again at its next use */
 extern "C" void tt_sxs_flush(void)
 {
-    pthread_mutex_lock(&sxs_lock);
+    tt::ScopedWrLock wl(sxs_lock);
     process_set.resolved = false;
     module_sets().clear();
     sxs_generation++;
-    pthread_mutex_unlock(&sxs_lock);
 }
 
-/* the first match in the calling thread's context, then in the program's manifest; under sxs_lock. owner: the context */
-template <class F> static bool sxs_search(F match, actctx **owner = nullptr)
+/* the first match in the calling thread's context, then in the program's manifest (read-first under sxs_lock). owner: the context */
+template <class F> static bool sxs_search_locked(F match, actctx **owner = nullptr)
 {
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
-    if (c && match(ctx_sxs(c))) { if (owner) *owner = c; return true; }
-    return tt_main_module && match(process_sxs());
+    return with_sxs_sets(c, true, [&](const sxs_set *cs, const sxs_set *ps) {
+        if (cs && match(*cs)) { if (owner) *owner = c; return true; }
+        return ps && match(*ps);
+    });
 }
 static const sxs_class *find_class(const sxs_set &set, const GUID &clsid)
 {
@@ -1711,13 +1762,11 @@ static const sxs_typelib *find_typelib(const sxs_set &set, const GUID &tlbid)
 }
 bool tt_sxs_com_class(const GUID &clsid, tt_sxs_class *out)
 {
-    tt::ScopedLock l(sxs_lock);
-    return sxs_search([&](const sxs_set &set) { const sxs_class *c = find_class(set, clsid); if (c) *out = c->info; return c != nullptr; });
+    return sxs_search_locked([&](const sxs_set &set) { const sxs_class *c = find_class(set, clsid); if (c) *out = c->info; return c != nullptr; });
 }
 bool tt_sxs_com_progid(const char *progid, GUID *clsid)
 {
-    tt::ScopedLock l(sxs_lock);
-    return sxs_search([&](const sxs_set &set) {
+    return sxs_search_locked([&](const sxs_set &set) {
         for (const sxs_class &c : set.classes)
             for (const std::string &p : c.progids) if (!strcasecmp(p.c_str(), progid)) { *clsid = c.alias; return true; }
         return false;
@@ -1725,8 +1774,7 @@ bool tt_sxs_com_progid(const char *progid, GUID *clsid)
 }
 bool tt_sxs_com_proxy(const GUID &iid, GUID *proxy)
 {
-    tt::ScopedLock l(sxs_lock);
-    return sxs_search([&](const sxs_set &set) { const sxs_proxy *p = find_proxy(set, iid); if (p) *proxy = p->proxy; return p != nullptr; });
+    return sxs_search_locked([&](const sxs_set &set) { const sxs_proxy *p = find_proxy(set, iid); if (p) *proxy = p->proxy; return p != nullptr; });
 }
 
 typedef struct { ULONG cbSize; DWORD dwFlags; LPCWSTR lpSource; USHORT wProcessorArchitecture; WORD wLangId; LPCWSTR lpAssemblyDirectory;
@@ -1822,9 +1870,10 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         xmlFreeDoc(d);
     }
     /* Resolve eagerly while dependent manifest files still exist on disk (Windows parses at CreateActCtx time). */
-    pthread_mutex_lock(&sxs_lock);
-    ctx_sxs(c);
-    pthread_mutex_unlock(&sxs_lock);
+    {
+        tt::ScopedWrLock wl(sxs_lock);
+        ctx_sxs(c);
+    }
     if (set_proc_default) {
         actctx *expected = nullptr;
         if (!__atomic_compare_exchange_n(&process_default_ctx, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -2145,14 +2194,15 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     if (cls == 2) {
         std::string rm, ad;
         ULONG asm_count = 0;
-        pthread_mutex_lock(&sxs_lock);
-        const sxs_set *set = c ? &ctx_sxs(c) : (tt_main_module ? &process_sxs() : nullptr);
-        if (set && (c || !set->asm_infos.empty() || !set->root_manifest_win.empty())) {
-            rm = set->root_manifest_win;
-            ad = set->app_dir_win;
-            asm_count = (ULONG)set->asm_infos.size();
-        }
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, !c, [&](const sxs_set *cs, const sxs_set *ps) {
+            const sxs_set *set = cs ? cs : ps;
+            if (set && (c || !set->asm_infos.empty() || !set->root_manifest_win.empty())) {
+                rm = set->root_manifest_win;
+                ad = set->app_dir_win;
+                asm_count = (ULONG)set->asm_infos.size();
+            }
+            return true;
+        });
         std::vector<WCHAR> w_rm = to_u16(rm), w_ad = to_u16(ad);
         SIZE_T need = sizeof(ACTCTX_DETAILED_INFO_) + w_rm.size() * sizeof(WCHAR) + w_ad.size() * sizeof(WCHAR);
         bool any = c || asm_count || !w_rm.empty() || !w_ad.empty();
@@ -2194,13 +2244,14 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         memcpy(&idx, sub, sizeof idx);
         sxs_asm_info ai;
         bool ok = false;
-        pthread_mutex_lock(&sxs_lock);
-        const sxs_set *set = c ? &ctx_sxs(c) : (tt_main_module ? &process_sxs() : nullptr);
-        if (set && idx >= 1 && idx <= set->asm_infos.size()) {
-            ai = set->asm_infos[idx - 1];
-            ok = true;
-        }
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, !c, [&](const sxs_set *cs, const sxs_set *ps) {
+            const sxs_set *set = cs ? cs : ps;
+            if (set && idx >= 1 && idx <= set->asm_infos.size()) {
+                ai = set->asm_infos[idx - 1];
+                ok = true;
+            }
+            return ok;
+        });
         if (!ok) { ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::vector<WCHAR> w_id = to_u16(ai.encoded_id), w_mp = to_u16(ai.manifest_win), w_ad = to_u16(ai.dir_win);
         SIZE_T need = sizeof(ACTCTX_ASM_DETAILED_INFO_) +
@@ -2246,13 +2297,14 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         memcpy(&q, sub, sizeof q);
         std::string fname;
         bool ok = false;
-        pthread_mutex_lock(&sxs_lock);
-        const sxs_set *set = c ? &ctx_sxs(c) : (tt_main_module ? &process_sxs() : nullptr);
-        if (set && q.asm_idx < set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx].files.size()) {
-            fname = set->asm_infos[q.asm_idx].files[q.file_idx];
-            ok = true;
-        }
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, !c, [&](const sxs_set *cs, const sxs_set *ps) {
+            const sxs_set *set = cs ? cs : ps;
+            if (set && q.asm_idx < set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx].files.size()) {
+                fname = set->asm_infos[q.asm_idx].files[q.file_idx];
+                ok = true;
+            }
+            return ok;
+        });
         if (!ok) { ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::vector<WCHAR> w_fn = to_u16(fname);
         SIZE_T need = sizeof(FILE_DETAILED_INFO_) + w_fn.size() * sizeof(WCHAR);
@@ -2524,7 +2576,6 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     KEYED_DATA_ASM_META asm_meta = {};
 
     if (id == 1) {
-        pthread_mutex_lock(&sxs_lock);
         auto in_asm = [&](const sxs_set &set) -> bool {
             if (set.asm_info_sec.size() < sizeof(sxs_strsection_hdr)) return false;
             for (size_t i = 0; i < set.asm_infos.size(); i++) {
@@ -2544,12 +2595,13 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
             }
             return false;
         };
-        if (c && in_asm(ctx_sxs(c))) { found = true; owner = c; }
-        if (!found && tt_main_module && in_asm(process_sxs())) found = true;
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, true, [&](const sxs_set *cs, const sxs_set *ps) {
+            if (cs && in_asm(*cs)) { found = true; owner = c; return true; }
+            if (ps && in_asm(*ps)) { found = true; return true; }
+            return false;
+        });
         if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     } else if (id == 7) {
-        pthread_mutex_lock(&sxs_lock);
         auto in_progid = [&](const sxs_set &set) -> bool {
             auto it = set.progid_map.find(lname);
             if (it == set.progid_map.end() || set.progid_sec.size() < sizeof(sxs_strsection_hdr)) return false;
@@ -2565,12 +2617,13 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
             fill_asm_meta(asm_meta, flags, size, set, roster);
             return true;
         };
-        if (c && in_progid(ctx_sxs(c))) { found = true; owner = c; }
-        if (!found && tt_main_module && in_progid(process_sxs())) found = true;
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, true, [&](const sxs_set *cs, const sxs_set *ps) {
+            if (cs && in_progid(*cs)) { found = true; owner = c; return true; }
+            if (ps && in_progid(*ps)) { found = true; return true; }
+            return false;
+        });
         if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     } else if (id == 3) {
-        pthread_mutex_lock(&sxs_lock);
         auto in_wc = [&](const sxs_set &set) -> bool {
             auto it = set.wndclass_map.find(lname);
             if (it != set.wndclass_map.end() && set.wndclass_sec.size() >= sizeof(sxs_strsection_hdr)) {
@@ -2599,12 +2652,13 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
             }
             return false;
         };
-        if (c && in_wc(ctx_sxs(c))) { found = true; owner = c; }
-        if (!found && tt_main_module && in_wc(process_sxs())) found = true;
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, true, [&](const sxs_set *cs, const sxs_set *ps) {
+            if (cs && in_wc(*cs)) { found = true; owner = c; return true; }
+            if (ps && in_wc(*ps)) { found = true; return true; }
+            return false;
+        });
         if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     } else {
-        pthread_mutex_lock(&sxs_lock);
         auto in_dll = [&](const sxs_set &set) -> bool {
             auto it = set.dll_map.find(lname);
             if (it != set.dll_map.end() && set.dll_sec.size() >= sizeof(sxs_strsection_hdr)) {
@@ -2618,9 +2672,11 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
             }
             return false;
         };
-        if (c && in_dll(ctx_sxs(c))) { found = true; owner = c; }
-        if (!found && tt_main_module && in_dll(process_sxs())) found = true;
-        pthread_mutex_unlock(&sxs_lock);
+        with_sxs_sets(c, true, [&](const sxs_set *cs, const sxs_set *ps) {
+            if (cs && in_dll(*cs)) { found = true; owner = c; return true; }
+            if (ps && in_dll(*ps)) { found = true; return true; }
+            return false;
+        });
         if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     }
     KEYED_DATA out = {};
@@ -2668,8 +2724,7 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
     actctx *owner = nullptr;
     bool want_hactctx = size >= offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX);
     if (!ext && (id == 4 || id == 5 || id == 6 || id == 9)) {
-        tt::ScopedLock l(sxs_lock);
-        sxs_search([&](const sxs_set &set) {
+        sxs_search_locked([&](const sxs_set &set) {
             if (id == 4) {
                 if (const sxs_class *c = find_class(set, g); c && !set.class_sec.empty()) {
                     sec_base = (void *)set.class_sec.data();

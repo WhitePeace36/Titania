@@ -2,6 +2,7 @@
 #include "file_internal.h"
 #include "module_lookup.h"
 #include "util/pe_view.h"
+#include "util/rwlock.h"
 #include "nt_internal.h"
 #include <unordered_map>
 extern bool tt_fd_path(int fd, std::string *out);
@@ -273,7 +274,7 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
 }
 /* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
  * CreateFileMapping handle stays open (even after the original file handle is closed). */
-static pthread_mutex_t file_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t file_map_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; };
 struct fm_dev_ino {
     dev_t dev; ino_t ino;
@@ -294,7 +295,7 @@ static void file_map_track(tt_object *o, int fd, DWORD prot)
     struct stat st;
     if (!o || fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
     fm_dev_ino key{ st.st_dev, st.st_ino };
-    tt::ScopedLock l(file_map_lock);
+    tt::ScopedWrLock l(file_map_lock);
     if (file_map_by_obj.count(o)) return;
     file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
     file_map_by_obj[o] = key;
@@ -304,7 +305,7 @@ void tt_file_map_track(tt_object *o, int fd, DWORD prot) { file_map_track(o, fd,
 void tt_file_map_untrack(tt_object *o)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(file_map_lock);
+    tt::ScopedWrLock l(file_map_lock);
     auto oit = file_map_by_obj.find(o);
     if (oit == file_map_by_obj.end()) return;
     auto bit = file_map_by_ino.find(oit->second);
@@ -322,7 +323,7 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 {
     (void)disp;
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return 0;
-    tt::ScopedLock l(file_map_lock);
+    tt::ScopedRdLock l(file_map_lock);
     auto it = file_map_by_ino.find({ dev, ino });
     if (it == file_map_by_ino.end()) return 0;
     for (const auto &m : it->second) {
@@ -343,7 +344,7 @@ DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DW
 bool tt_file_map_has_section(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(file_map_lock);
+    tt::ScopedRdLock l(file_map_lock);
     auto it = file_map_by_ino.find({ dev, ino });
     if (it == file_map_by_ino.end()) return false;
     for (const auto &m : it->second) {
@@ -354,7 +355,7 @@ bool tt_file_map_has_section(dev_t dev, ino_t ino)
 bool tt_file_map_has_image_section(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(file_map_lock);
+    tt::ScopedRdLock l(file_map_lock);
     auto it = file_map_by_ino.find({ dev, ino });
     if (it == file_map_by_ino.end()) return false;
     for (const auto &m : it->second) {

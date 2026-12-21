@@ -28,6 +28,7 @@
 #include "util/display_guid.h"
 #include "util/filetime.h"
 #include "util/regf.h"
+#include "util/rwlock.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
 #include "display.h"
@@ -265,17 +266,8 @@ struct Registry {
 } reg;
 uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so caches invalidate immediately */
 bool have_links;   /* some key is a link: lookups have to watch for them */
-/* Suspend-safe rwlock wrappers for reg.lock: readers take rdlock concurrently when hive gen[] is
- * current and upgrade to wrlock only on writes or cross-process log catch-up. */
-static inline void reg_rdlock()
-{
-    tt_nosuspend_enter();
-    if (__builtin_expect(pthread_rwlock_tryrdlock(&reg.lock) != 0, 0)) {
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_rwlock_rdlock(&reg.lock);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    }
-}
+/* Suspend-safe rwlock guards for reg.lock (via util/rwlock.h): readers take rdlock concurrently
+ * when hive gen[] is current and upgrade to wrlock only on writes or cross-process log catch-up. */
 static inline void reg_wrlock()
 {
     tt_nosuspend_enter();
@@ -293,19 +285,27 @@ static inline void reg_unlock()
 void drain_app_unloads(bool try_only);
 uint32_t pending_app_n = 0;
 struct RegLock {
-    RegLock() { reg_wrlock(); }
-    ~RegLock() { reg_unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
+    tt::ScopedWrLock wl_;
+    RegLock() : wl_(reg.lock) {}
+    void unlock() { wl_.unlock(); }
+    ~RegLock() { wl_.unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
     RegLock(const RegLock &) = delete;
     RegLock &operator=(const RegLock &) = delete;
 };
 struct RegRdLock {
+    tt::ScopedRdLock rl_;
     bool wr = false;
-    RegRdLock() { reg_rdlock(); }
-    ~RegRdLock() { reg_unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
+    RegRdLock() : rl_(reg.lock) {}
+    ~RegRdLock()
+    {
+        if (wr) reg_unlock();
+        else rl_.unlock();
+        if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true);
+    }
     void upgrade()
     {
         if (wr) return;
-        reg_unlock();
+        rl_.unlock();
         reg_wrlock();
         wr = true;
     }
@@ -1301,12 +1301,25 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
 void compact(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
-    Key fresh; fresh.name = hive_root(hive)->name; fresh.hive = hive;
+    u16 root_name = hive_root(hive)->name;
+    std::string path = hive_path(hive);
+    std::string lpath = log_path(hive);
+    std::string boot_id = reg.boot_id;
+    /* Drop reg.lock across load_hive + serialization + blocking write+fsync+rename so concurrent readers
+     * (and writers to the other hive) never stall; h.compacting + h.ex_owner serialize in-process writers
+     * while flock(LOCK_EX) holds cross-process exclusion. Extra tt_nosuspend_enter prevents SuspendThread
+     * from parking while h.compacting is true. */
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&h.compact_mu);
+    h.compacting = true;
+    pthread_mutex_unlock(&h.compact_mu);
+    reg_unlock();
+
+    Key fresh; fresh.name = root_name; fresh.hive = hive;
     int fd; dev_t dev; ino_t ino; off_t off;
     load_hive(&fresh, hive, &fd, &dev, &ino, &off);
     if (fd >= 0) close(fd);
     uint64_t epoch = file_epoch(hive) + 1;
-    std::string path = hive_path(hive);
     char *sbuf = nullptr;
     size_t slen = 0;
     FILE *f = open_memstream(&sbuf, &slen);
@@ -1319,32 +1332,28 @@ void compact(int hive)
         ok = !ferror(f) && !fflush(f);
         ok = !fclose(f) && ok;
     }
-    /* the new log: this epoch, and the volatile keys (serialized before dropping reg.lock for fsync) */
+    /* the new log: this epoch, and the volatile keys */
     std::string body;
     if (ok) {
-        body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + reg.boot_id + "\n";
+        body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + boot_id + "\n";
         volatile_records(&fresh, u16(), body);
         body += "#\n";   /* changes start after this line */
     }
     destroy_children(&fresh);
-    std::string lpath = log_path(hive);
     bool log_ok = false;
     if (ok) {
-        /* Drop reg.lock across the blocking write+fsync+rename so concurrent readers never stall;
-         * h.compacting serializes any in-process writer while flock(LOCK_EX) holds cross-process exclusion. */
-        pthread_mutex_lock(&h.compact_mu);
-        h.compacting = true;
-        pthread_mutex_unlock(&h.compact_mu);
-        reg_unlock();
         ok = tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
         if (ok) log_ok = tt_write_file_atomic(lpath.c_str(), body.data(), body.size(), 0644, false);
-        reg_wrlock();
-        pthread_mutex_lock(&h.compact_mu);
-        h.compacting = false;
-        pthread_cond_broadcast(&h.compact_cv);
-        pthread_mutex_unlock(&h.compact_mu);
     }
     free(sbuf);
+
+    reg_wrlock();
+    pthread_mutex_lock(&h.compact_mu);
+    h.compacting = false;
+    pthread_cond_broadcast(&h.compact_cv);
+    pthread_mutex_unlock(&h.compact_mu);
+    tt_nosuspend_leave();
+
     if (!ok) { tt_log("registry: cannot write %s\n", path.c_str()); return; }
     if (log_ok) {
         if (h.log_fd >= 0) close(h.log_fd);
@@ -3315,13 +3324,71 @@ struct Str {
 #define TT_REG_CALL_ARGS(ok) if (!(ok)) return ERROR_NOACCESS; TT_REG_CALL
 
 /* A-version helpers */
+/* an A export's string, probed and widened once before the lock with stack SBO (zero heap alloc for <= 259 chars) */
+struct StrA {
+    char16_t buf[260];
+    u16 big;
+    const char16_t *s = nullptr;         /* nullptr: no string was given */
+    bool ok = true;
+    explicit StrA(LPCSTR p)
+    {
+        if (!p) return;
+        char abuf[512];
+        std::string abig;
+        size_t len = 0;
+        bool ascii = true;
+        uint8_t b = 0;
+        for (; len < sizeof abuf - 1; len++) {
+            if (!tt_peek_u8(p + len, &b)) { ok = false; return; }
+            abuf[len] = (char)b;
+            if (!b) break;
+            if (b >= 0x80) ascii = false;
+        }
+        const char *src = abuf;
+        if (len == sizeof abuf - 1) {
+            abig.assign(abuf, len);
+            for (;;) {
+                if (!tt_peek_u8(p + len, &b)) { ok = false; return; }
+                if (!b) break;
+                if (b >= 0x80) ascii = false;
+                abig.push_back((char)b);
+                len++;
+            }
+            src = abig.c_str();
+        }
+        if (ascii) {
+            if (len < sizeof buf / sizeof *buf) {
+                for (size_t i = 0; i <= len; i++) buf[i] = (char16_t)(unsigned char)src[i];
+                s = buf;
+                return;
+            }
+            big.resize(len);
+            for (size_t i = 0; i < len; i++) big[i] = (char16_t)(unsigned char)src[i];
+            s = big.c_str();
+            return;
+        }
+        int n = tt_acp_to_utf16(src, (int)len + 1, (WCHAR *)buf, (int)(sizeof buf / sizeof *buf));
+        if (n > 0) { s = buf; return; }
+        int need = tt_acp_to_utf16(src, (int)len, nullptr, 0);
+        if (need > 0) {
+            big.resize((size_t)need);
+            tt_acp_to_utf16(src, (int)len, (WCHAR *)&big[0], need);
+        }
+        s = big.c_str();
+    }
+    StrA(const StrA &) = delete;
+};
 /* the A functions: names and string data in the ANSI code page */
 u16 from_a(const char *s)
 {
-    if (!s) return u16();
-    WCHAR *w = tt_acp2w(s, -1);
-    u16 r(w ? (const char16_t *)w : u"");
-    free(w);
+    if (!s || !*s) return u16();
+    WCHAR wbuf[260];
+    int n = tt_acp_to_utf16(s, -1, wbuf, (int)(sizeof wbuf / sizeof *wbuf));
+    if (n > 0) return u16((const char16_t *)wbuf, (size_t)(n - 1));
+    int need = tt_acp_to_utf16(s, -1, nullptr, 0);
+    if (need <= 1) return u16();
+    u16 r((size_t)(need - 1), u'\0');
+    tt_acp_to_utf16(s, (int)strlen(s), (WCHAR *)&r[0], need - 1);
     return r;
 }
 std::string ansi_of(const u16 &s)
@@ -4635,11 +4702,17 @@ struct RegfAdapter {
         for (const Value *v : in_order(x->values)) fn(v->name, v->type, v->data.data(), v->data.size());
     }
 };
-/* a subtree as a Windows binary regf hive file (RegSaveKey[Ex], loaded hives): written whole via tt_write_file_atomic */
+/* a subtree as a Windows binary regf hive file (RegSaveKey[Ex], loaded hives): serialized under reg.lock,
+ * written whole off-lock via tt_write_file_atomic */
+bool serialize_tree(Key *k, bool keep_vol, DWORD format, std::vector<uint8_t> &buf)
+{
+    if (!tt_regf_write(k, RegfAdapter{}, format, keep_vol, buf)) { errno = EINVAL; return false; }
+    return true;
+}
 bool save_tree(Key *k, const std::string &path, bool keep_vol, DWORD format = TT_REGF_FMT_LATEST)
 {
     std::vector<uint8_t> buf;
-    if (!tt_regf_write(k, RegfAdapter{}, format, keep_vol, buf)) { errno = EINVAL; return false; }
+    if (!serialize_tree(k, keep_vol, format, buf)) return false;
     return tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true);
 }
 /* a hive file (Windows binary regf or legacy TITANIA REGISTRY 1 text) into a private tree (safe outside reg.lock) */
@@ -4729,12 +4802,34 @@ Mount *mount_of(Key *k)
     return nullptr;
 }
 void mark_dirty(Key *k) { if (!mounts.empty()) if (Mount *m = mount_of(k)) m->dirty = true; }
+struct PendingMountSave { std::string path; std::vector<uint8_t> buf; };
+void flush_mount_saves(const std::vector<PendingMountSave> &saves)
+{
+    for (const auto &s : saves)
+        if (!tt_write_file_atomic(s.path.c_str(), s.buf.data(), s.buf.size(), 0644, true))
+            tt_log("registry: cannot write %s\n", s.path.c_str());
+}
 void save_mounts()
 {
-    for (auto &m : mounts)
-        if (m.dirty && !m.root->deleted) { if (!save_tree(m.root, m.file, true)) tt_log("registry: cannot write %s\n", m.file.c_str()); m.dirty = false; }
+    std::vector<PendingMountSave> pending;
+    for (auto &m : mounts) {
+        if (m.dirty && !m.root->deleted) {
+            PendingMountSave s;
+            s.path = m.file;
+            if (serialize_tree(m.root, true, TT_REGF_FMT_LATEST, s.buf))
+                pending.push_back(std::move(s));
+            else
+                tt_log("registry: cannot write %s\n", m.file.c_str());
+            m.dirty = false;
+        }
+    }
+    if (!pending.empty()) {
+        reg_unlock();
+        flush_mount_saves(pending);
+        reg_wrlock();
+    }
 }
-void drain_app_unloads_locked()
+void drain_app_unloads_locked(std::vector<PendingMountSave> &saves)
 {
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
     std::vector<Key *> todo;
@@ -4756,7 +4851,12 @@ void drain_app_unloads_locked()
         while (i < mounts.size() && mounts[i].root != r) i++;
         if (i < mounts.size()) {
             if (!r->deleted) {
-                if (!save_tree(r, mounts[i].file, true)) tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
+                PendingMountSave s;
+                s.path = mounts[i].file;
+                if (serialize_tree(r, true, TT_REGF_FMT_LATEST, s.buf))
+                    saves.push_back(std::move(s));
+                else
+                    tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
             }
             mounts.erase(mounts.begin() + (long)i);
             free_tree(r);
@@ -4766,15 +4866,18 @@ void drain_app_unloads_locked()
 void drain_app_unloads(bool try_only)
 {
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
+    std::vector<PendingMountSave> saves;
     if (try_only) {
         tt_nosuspend_enter();
         if (pthread_rwlock_trywrlock(&reg.lock) != 0) { tt_nosuspend_leave(); return; }
+        drain_app_unloads_locked(saves);
+        pthread_rwlock_unlock(&reg.lock);
+        tt_nosuspend_leave();
     } else {
-        reg_wrlock();
+        tt::ScopedWrLock wl(reg.lock);
+        drain_app_unloads_locked(saves);
     }
-    drain_app_unloads_locked();
-    pthread_rwlock_unlock(&reg.lock);
-    tt_nosuspend_leave();
+    if (!saves.empty()) flush_mount_saves(saves);
 }
 
 LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
@@ -4845,19 +4948,25 @@ LONG save_key(HANDLE h, const char16_t *file, DWORD format = TT_REGF_FMT_LATEST)
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
-    RegLock l;
-    Key *k = key_of(h);
-    if (!k) return ERROR_INVALID_HANDLE;
-    if (LONG e = need_privilege(17 /* SeBackupPrivilege */)) return e;
-    struct stat st;
-    if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    /* HKLM as a whole: without its closed subkeys (set aside for the write; reg.lock keeps everyone else out) */
-    std::vector<std::pair<u16, Key *>> aside;
-    for (auto it = k->children.begin(); it != k->children.end();)
-        if (closed_child(k, it->second)) { aside.push_back(*it); it = k->children.erase(it); } else ++it;
-    bool ok = save_tree(k, path, false, format);
+    std::vector<uint8_t> buf;
+    bool ser_ok = false;
+    {
+        RegLock l;
+        Key *k = key_of(h);
+        if (!k) return ERROR_INVALID_HANDLE;
+        if (LONG e = need_privilege(17 /* SeBackupPrivilege */)) return e;
+        struct stat st;
+        if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
+        /* HKLM as a whole: without its closed subkeys (set aside for serialization under reg.lock) */
+        std::vector<std::pair<u16, Key *>> aside;
+        for (auto it = k->children.begin(); it != k->children.end();)
+            if (closed_child(k, it->second)) { aside.push_back(*it); it = k->children.erase(it); } else ++it;
+        ser_ok = serialize_tree(k, false, format, buf);
+        for (auto &c : aside) k->children.set(c.first, c.second);
+    }
+    if (!ser_ok) return ERROR_ACCESS_DENIED;
+    bool ok = tt_write_file_atomic(path.c_str(), buf.data(), buf.size(), 0644, true);
     int e = errno;
-    for (auto &c : aside) k->children.set(c.first, c.second);
     return ok ? ERROR_SUCCESS : e == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
 }
 
@@ -4931,38 +5040,47 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         sub = sub_copy.c_str();
     }
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
-    RegLock l;
-    Key *p = key_of(h);
-    if (!p) return ERROR_INVALID_HANDLE;
-    Txn t(p->hive);
-    if (closed(p, sub)) return ERROR_ACCESS_DENIED;
-    Key *k = sub && *sub ? walk(p, sub, false) : p;
-    if (!k) return ERROR_FILE_NOT_FOUND;
-    size_t i = 0;
-    while (i < mounts.size() && mounts[i].root != k) i++;
-    if (i == mounts.size()) return is_builtin_user_hive(k) || k == &reg.machine || k == &reg.users ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER;
-    /* refuse to unload while any live handle references k or its subtree */
-    int cap = std::max(64, tt_handle_enum(nullptr, 0, false) + 64);
-    std::vector<HANDLE> open_hs((size_t)cap);
-    int nh = tt_handle_enum(open_hs.data(), cap, false);
-    for (int hi = 0; hi < nh; hi++) {
-        tt::Ref o = tt::handle(open_hs[hi], TT_OBJ_KEY);
-        if (!o) continue;
-        auto in_sub = [&](Key *x) { for (; x; x = x->parent) if (x == k) return true; return false; };
-        if (in_sub((Key *)o->u.key.node) || (o->u.key.cr && in_sub((Key *)o->u.key.mnode))) {
-            if (live_handle) *live_handle = true;
-            return ERROR_ACCESS_DENIED;
+    std::string save_file;
+    std::vector<uint8_t> save_buf;
+    bool have_save = false;
+    {
+        RegLock l;
+        Key *p = key_of(h);
+        if (!p) return ERROR_INVALID_HANDLE;
+        Txn t(p->hive);
+        if (closed(p, sub)) return ERROR_ACCESS_DENIED;
+        Key *k = sub && *sub ? walk(p, sub, false) : p;
+        if (!k) return ERROR_FILE_NOT_FOUND;
+        size_t i = 0;
+        while (i < mounts.size() && mounts[i].root != k) i++;
+        if (i == mounts.size()) return is_builtin_user_hive(k) || k == &reg.machine || k == &reg.users ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER;
+        /* refuse to unload while any live handle references k or its subtree */
+        int cap = std::max(64, tt_handle_enum(nullptr, 0, false) + 64);
+        std::vector<HANDLE> open_hs((size_t)cap);
+        int nh = tt_handle_enum(open_hs.data(), cap, false);
+        for (int hi = 0; hi < nh; hi++) {
+            tt::Ref o = tt::handle(open_hs[hi], TT_OBJ_KEY);
+            if (!o) continue;
+            auto in_sub = [&](Key *x) { for (; x; x = x->parent) if (x == k) return true; return false; };
+            if (in_sub((Key *)o->u.key.node) || (o->u.key.cr && in_sub((Key *)o->u.key.mnode))) {
+                if (live_handle) *live_handle = true;
+                return ERROR_ACCESS_DENIED;
+            }
         }
+        save_file = mounts[i].file;
+        have_save = serialize_tree(k, true, TT_REGF_FMT_LATEST, save_buf);
+        if (!have_save) tt_log("registry: cannot write %s\n", save_file.c_str());
+        mounts.erase(mounts.begin() + (long)i);
+        if (k->parent) {
+            Key *parent = k->parent;
+            record(OP_DELKEY, k);
+            parent->children.erase(lower(k->name));
+            notify(parent, NOTIFY_NAME);
+        }
+        free_tree(k);
     }
-    if (!save_tree(k, mounts[i].file, true)) tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
-    mounts.erase(mounts.begin() + (long)i);
-    if (k->parent) {
-        Key *parent = k->parent;
-        record(OP_DELKEY, k);
-        parent->children.erase(lower(k->name));
-        notify(parent, NOTIFY_NAME);
-    }
-    free_tree(k);
+    if (have_save && !tt_write_file_atomic(save_file.c_str(), save_buf.data(), save_buf.size(), 0644, true))
+        tt_log("registry: cannot write %s\n", save_file.c_str());
     return ERROR_SUCCESS;
 }
 LONG unload_key(HANDLE h, const char16_t *sub) { return unload_key_impl(h, sub, nullptr); }
@@ -4984,7 +5102,15 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     RegLock l;
     ensure_loaded();
-    drain_app_unloads_locked();
+    {
+        std::vector<PendingMountSave> app_saves;
+        drain_app_unloads_locked(app_saves);
+        if (!app_saves.empty()) {
+            reg_unlock();
+            flush_mount_saves(app_saves);
+            reg_wrlock();
+        }
+    }
     int view = open_view(sam, NATIVE_VIEW);
     auto compute_grant = [&](Key *k, DWORD *g) -> LONG {
         if (!app_checks()) {
@@ -5058,12 +5184,13 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     for (auto &x : mounts) if (x.root == k) m = &x;
     if (!m) return ERROR_INVALID_PARAMETER;   /* only loaded hives are backed by a file of their own */
     /* the current file becomes oldfile; newfile is what the key holds when it is loaded next */
+    std::string mfile = m->file;
     save_mounts();
     struct stat st;
     if (!stat(op.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    if (rename(m->file.c_str(), op.c_str())) return ERROR_ACCESS_DENIED;
-    if (rename(np.c_str(), m->file.c_str())) {
-        rename(op.c_str(), m->file.c_str());   /* restore original hive on rollback */
+    if (rename(mfile.c_str(), op.c_str())) return ERROR_ACCESS_DENIED;
+    if (rename(np.c_str(), mfile.c_str())) {
+        rename(op.c_str(), mfile.c_str());   /* restore original hive on rollback */
         return ERROR_ACCESS_DENIED;
     }
     return ERROR_SUCCESS;
@@ -5474,6 +5601,7 @@ LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
     if (hk->vol && lk->vol) merged->vol = true;
     overlay_persistent(merged, hk);
     if (lk == &reg.machine || hk == &reg.machine) drop_closed(merged);
+    l.unlock();
     bool ok = save_tree(merged, path, false);
     int e = errno;
     destroy(merged);
@@ -5746,7 +5874,7 @@ static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam,
 }
 static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out)
 {
-    TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out));
+    StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out));
     if (!out) return ERROR_INVALID_PARAMETER;
     if (!k) return ERROR_INVALID_HANDLE;
     if (opt & ~0x1Fu) {
@@ -5754,10 +5882,9 @@ static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, 
         *out = nullptr;
         return ERROR_INVALID_PARAMETER;
     }
-    u16 s = from_a(sub);
-    LONG r = open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+    LONG r = open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
     LONG res = r == 1314 && (sam & 0x01000000u) ? ERROR_ACCESS_DENIED : r;
-    if (__builtin_expect(tt_debug && res != ERROR_SUCCESS, 0)) diag_reg_fail_w("reg-open", sub ? s.c_str() : nullptr, res, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug && res != ERROR_SUCCESS, 0)) diag_reg_fail_w("reg-open", ssub.s, res, __builtin_return_address(0));
     return res;
 }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
@@ -5819,9 +5946,9 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 { Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(cls) && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), from_a(cls), opt, sam, sa, out, disp); }
+{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (!sub || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
-static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr, false, 0x02000000); }
+static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
 {
     TT_REG_CALL;
@@ -5887,11 +6014,10 @@ static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t
 static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l)
 {
     if (res) return ERROR_INVALID_PARAMETER;
-    TT_REG_CALL_ARGS(str_ok(n));
-    u16 s = from_a(n);
-    LONG r = query_value(k, n ? s.c_str() : nullptr, t, d, l, true);
+    StrA sn(n); TT_REG_CALL_ARGS(sn.ok);
+    LONG r = query_value(k, sn.s, t, d, l, true);
     if (__builtin_expect(tt_debug && r != ERROR_SUCCESS && r != ERROR_MORE_DATA, 0))
-        diag_reg_fail_w("reg-val", n ? s.c_str() : nullptr, r, __builtin_return_address(0));
+        diag_reg_fail_w("reg-val", sn.s, r, __builtin_return_address(0));
     return r;
 }
 static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l, bool ansi)
@@ -5922,17 +6048,17 @@ static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l,
 static WINAPI LONG tt_RegQueryValueW(HANDLE k, LPCWSTR sub, LPWSTR d, LONG *l)
 { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); return query_default_value(k, ssub.s, d, l, false); }
 static WINAPI LONG tt_RegQueryValueA(HANDLE k, LPCSTR sub, LPSTR d, LONG *l)
-{ TT_REG_CALL_ARGS(str_ok(sub) && out_ok(l)); u16 s = from_a(sub); return query_default_value(k, s.c_str(), d, l, true); }
+{ StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); return query_default_value(k, ssub.s, d, l, true); }
 static WINAPI LONG tt_RegGetValueW(HANDLE k, LPCWSTR sub, LPCWSTR v, DWORD f, DWORD *t, void *d, DWORD *l) { Str ssub(sub); Str sv(v); TT_REG_CALL_ARGS(ssub.ok && sv.ok && out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, false); }
 static WINAPI LONG tt_RegGetValueA(HANDLE k, LPCSTR sub, LPCSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
-{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(v) && out_ok(t) && out_ok(l)); u16 s = from_a(sub), n = from_a(v); return get_value(k, sub ? s.c_str() : nullptr, v ? n.c_str() : nullptr, f, t, d, l, true); }
+{ StrA ssub(sub), sv(v); TT_REG_CALL_ARGS(ssub.ok && sv.ok && out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, true); }
 LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *data, DWORD len)   /* NtSetValueKey */
 {
     TT_REG_CALL;
     return set_value(k, (const char16_t *)name, type, (const BYTE *)data, len, false);
 }
 static WINAPI LONG tt_RegSetValueExW(HANDLE k, LPCWSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { if (r) return ERROR_INVALID_PARAMETER; Str sn(n); TT_REG_CALL_ARGS(sn.ok); return set_value_sz(k, sn.s, t, d, l, false); }
-static WINAPI LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(str_ok(n)); u16 s = from_a(n); return set_value_sz(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static WINAPI LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { if (r) return ERROR_INVALID_PARAMETER; StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return set_value_sz(k, sn.s, t, d, l, true); }
 /* RegSetValue: the default value of a subkey (created if needed), REG_SZ only; the length is the string's */
 static WINAPI LONG tt_RegSetValueW(HANDLE k, LPCWSTR sub, DWORD t, LPCWSTR d, DWORD l)
 {
@@ -5975,26 +6101,25 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     record(OP_DELVAL, key, &gone);
     touch(key); notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { TT_REG_CALL_ARGS(str_ok(n)); u16 s = from_a(n); return tt_RegDeleteValueW(k, (LPCWSTR)s.c_str()); }
+static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return tt_RegDeleteValueW(k, (LPCWSTR)sn.s); }
 static WINAPI LONG tt_RegSetKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n, DWORD t, const void *d, DWORD l)
 {
-    TT_REG_CALL_ARGS(str_ok(sub) && str_ok(n));
+    StrA ssub(sub), sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok);
     HANDLE h = k; bool opened = false;
-    u16 s = from_a(sub), nn = from_a(n);
-    if (sub && *sub) { LONG r = open_key(k, s.c_str(), true, &h, nullptr, false, KEY_SET); if (r) return r; opened = true; }
-    LONG r = set_value_sz(h, n ? nn.c_str() : nullptr, t, (const BYTE *)d, l, true);
+    if (ssub.s && *ssub.s) { LONG r = open_key(k, ssub.s, true, &h, nullptr, false, KEY_SET); if (r) return r; opened = true; }
+    LONG r = set_value_sz(h, sn.s, t, (const BYTE *)d, l, true);
     if (opened) tt_handle_close(h);
     return r;
 }
 static WINAPI LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n)
 { Str ssub(sub), sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok); HANDLE h; LONG r = open_key(k, ssub.s, false, &h, nullptr, false, KEY_SET); if (r) return r; r = tt_RegDeleteValueW(h, n); tt_handle_close(h); return r; }
-static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { TT_REG_CALL_ARGS(str_ok(sub) && str_ok(n)); u16 s = from_a(sub), nn = from_a(n); return tt_RegDeleteKeyValueW(k, sub ? (LPCWSTR)s.c_str() : nullptr, n ? (LPCWSTR)nn.c_str() : nullptr); }
+static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { StrA ssub(sub), sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok); return tt_RegDeleteKeyValueW(k, (LPCWSTR)ssub.s, (LPCWSTR)sn.s); }
 static WINAPI LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false); }
-static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); if (!sub) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
+static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false); }
 static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { if (r) return ERROR_INVALID_PARAMETER; Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false, sam); }
-static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(str_ok(sub)); if (!sub) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return delete_key(k, s.c_str(), false, sam); }
+static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { if (r) return ERROR_INVALID_PARAMETER; StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); if (!sub) return ERROR_INVALID_PARAMETER; return delete_key(k, ssub.s, false, sam); }
 static WINAPI LONG tt_RegDeleteTreeW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return delete_key(k, ssub.s, true); }
-static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); u16 s = from_a(sub); return delete_key(k, sub ? s.c_str() : nullptr, true); }
+static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return delete_key(k, ssub.s, true); }
 
 static WINAPI LONG tt_RegEnumKeyExW(HANDLE k, DWORD i, LPWSTR n, DWORD *nl, DWORD *r, LPWSTR c, DWORD *cl, void *ft)
 { if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(out_ok(nl) && out_ok(cl) && out_ok((uint64_t *)ft)); return enum_key(k, i, (char16_t *)n, nl, (uint64_t *)ft, false, nullptr, c, cl); }
@@ -6304,27 +6429,27 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 
 /* whole trees and hive files */
 static WINAPI LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
-static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { TT_REG_CALL_ARGS(str_ok(sub)); u16 w = from_a(sub); return copy_tree(s, sub ? w.c_str() : nullptr, d); }
+static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
 static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); TT_REG_CALL_ARGS(ssub.ok && sto.ok); LONG e = rename_key(k, ssub.s, sto.s); return e == ERROR_ALREADY_EXISTS ? ERROR_ACCESS_DENIED : e; }
 static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
-static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { TT_REG_CALL_ARGS(str_ok(file)); (void)sa; u16 w = from_a(file); return save_key(k, file ? w.c_str() : nullptr); }
+static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
 static WINAPI LONG tt_RegSaveKeyExW(HANDLE k, LPCWSTR file, void *sa, DWORD flags)
 { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegSaveKeyExA(HANDLE k, LPCSTR file, void *sa, DWORD flags)
-{ TT_REG_CALL_ARGS(str_ok(file)); u16 w = from_a(file); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, file ? w.c_str() : nullptr, flags); }
+{ StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
-static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { TT_REG_CALL_ARGS(str_ok(file)); u16 w = from_a(file); return restore_key(k, file ? w.c_str() : nullptr, flags); }
+static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
 static WINAPI LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { Str ssub(sub); Str sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }
 static WINAPI LONG tt_RegLoadKeyA(HANDLE k, LPCSTR sub, LPCSTR file)
-{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(file)); u16 s = from_a(sub), f = from_a(file); return load_key(k, sub ? s.c_str() : nullptr, file ? f.c_str() : nullptr); }
+{ StrA ssub(sub), sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }
 static WINAPI LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
-static WINAPI LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); u16 s = from_a(sub); return unload_key(k, sub ? s.c_str() : nullptr); }
+static WINAPI LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
 static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); *out = h; return r; }
-static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { TT_REG_CALL_ARGS(str_ok(file) && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; u16 f = from_a(file); HANDLE h = nullptr; LONG r = load_app_key(file ? f.c_str() : nullptr, &h, sam, opt, res); *out = h; return r; }
+static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; HANDLE h = nullptr; LONG r = load_app_key(sfile.s, &h, sam, opt, res); *out = h; return r; }
 static WINAPI LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { Str ssub(sub); Str snf(nf); Str sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
 static WINAPI LONG tt_RegReplaceKeyA(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of)
-{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(nf) && str_ok(of)); u16 s = from_a(sub), n = from_a(nf), o = from_a(of); return replace_key(k, sub ? s.c_str() : nullptr, nf ? n.c_str() : nullptr, of ? o.c_str() : nullptr); }
+{ StrA ssub(sub), snf(nf), sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
 
 /* RegQueryMultipleValues: the values one after the other in the buffer; ERROR_MORE_DATA and the
  * total size when it is too small */

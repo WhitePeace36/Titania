@@ -2,6 +2,7 @@
  * FindFirstFile, the A functions (split from file.cpp) */
 #include "file_internal.h"
 #include "nls.h"
+#include "util/dos_wild.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <unordered_map>
@@ -511,7 +512,15 @@ static int device_attrs(const char *wpath)
     return kind;
 }
 extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp */
-static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
+static inline const char *w2u_sbo(const WCHAR *p, char (&ubuf)[512], char **heap_out)
+{
+    *heap_out = nullptr;
+    int n = tt_utf16_to_utf8(p, -1, ubuf, (int)sizeof ubuf);
+    if (n > 0) return ubuf;
+    *heap_out = tt_w2u(p, -1);
+    return *heap_out;
+}
+static DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     if (is_pipe_root_path(p)) return FILE_ATTRIBUTE_DIRECTORY;
@@ -534,12 +543,15 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 DWORD tt_file_get_attrs_w(const WCHAR *p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
-    char *a = tt_w2u(p, -1); DWORD r = u8_GetFileAttributes(a); free(a); return r;
+    char ubuf[512], *heap = nullptr;
+    DWORD r = u8_GetFileAttributes(w2u_sbo(p, ubuf, &heap));
+    free(heap);
+    return r;
 }
 static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_w(p); }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
-static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
+static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
@@ -582,11 +594,14 @@ static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 BOOL tt_set_file_attrs_w(const WCHAR *p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
-    char *s = tt_w2u(p, -1); BOOL r = u8_SetFileAttributes(s, a); free(s); return r;
+    char ubuf[512], *heap = nullptr;
+    BOOL r = u8_SetFileAttributes(w2u_sbo(p, ubuf, &heap), a);
+    free(heap);
+    return r;
 }
 static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a) { return tt_set_file_attrs_w(p, a); }
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
-static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
+static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
     if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -623,7 +638,10 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
 {
     if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    char *a = tt_w2u(p, -1); BOOL r = u8_GetFileAttributesEx(a, lvl, d); free(a); return r;
+    char ubuf[512], *heap = nullptr;
+    BOOL r = u8_GetFileAttributesEx(w2u_sbo(p, ubuf, &heap), lvl, d);
+    free(heap);
+    return r;
 }
 
 /* MoveFileEx: an open of the source for DELETE sharing everything, then FileRenameInformation
@@ -2057,67 +2075,21 @@ static std::string win32_find_mask(const char *pat)
     }
     return out;
 }
-static bool fsrtl_match_u8(const char *expr, const char *name)
-{
-    WCHAR *we = tt_u2w(expr, -1), *wn = tt_u2w(name, -1);
-    if (!we || !wn) { free(we); free(wn); return false; }
-    size_t en = tt_wcslen(we), nn = tt_wcslen(wn);
-    size_t last_dot = nn;
-    for (size_t i = nn; i > 0; i--) if (wn[i - 1] == u'.') { last_dot = i - 1; break; }
-    std::vector<uint8_t> cur(nn + 1, 0), nxt(nn + 1, 0);
-    cur[0] = 1;
-    for (size_t ei = 0; ei < en; ei++) {
-        WCHAR ec = tt_downcase16_hot(we[ei]);
-        std::fill(nxt.begin(), nxt.end(), (uint8_t)0);
-        if (ec == u'*') {
-            bool seen = false;
-            for (size_t ni = 0; ni <= nn; ni++) { if (cur[ni]) seen = true; if (seen) nxt[ni] = 1; }
-        } else if (ec == u'<') {
-            bool can_cross_last = (ei + 1 < en && we[ei + 1] == u'<');
-            bool active = false;
-            for (size_t ni = 0; ni <= nn; ni++) {
-                if (cur[ni]) active = true;
-                if (active) nxt[ni] = 1;
-                if (ni < nn && wn[ni] == u'.' && ni == last_dot && !can_cross_last) active = false;
-            }
-        } else if (ec == u'?') {
-            for (size_t ni = 0; ni < nn; ni++) if (cur[ni]) nxt[ni + 1] = 1;
-        } else if (ec == u'>') {
-            for (size_t ni = 0; ni <= nn; ni++) {
-                if (!cur[ni]) continue;
-                if (ni == nn || wn[ni] == u'.') nxt[ni] = 1;
-                else nxt[ni + 1] = 1;
-            }
-        } else if (ec == u'"') {
-            for (size_t ni = 0; ni <= nn; ni++) {
-                if (!cur[ni]) continue;
-                if (ni < nn && wn[ni] == u'.') nxt[ni + 1] = 1;
-                else if (ni == nn) nxt[ni] = 1;
-            }
-        } else {
-            for (size_t ni = 0; ni < nn; ni++)
-                if (cur[ni] && tt_downcase16_hot(wn[ni]) == ec) nxt[ni + 1] = 1;
-        }
-        cur.swap(nxt);
-    }
-    bool res = cur[nn] != 0;
-    free(we); free(wn);
-    return res;
-}
 static bool find_match_dos(const char *dir_path, const char *mask, const char *name)
 {
     if (!strcmp(name, ".") || !strcmp(name, "..")) {
         bool wild = strpbrk(mask, "*?<>\"") != nullptr;
-        return wild ? (fsrtl_match_u8(mask, "") || fsrtl_match_u8(mask, ".")) : fsrtl_match_u8(mask, name);
+        return wild ? (tt_dos_wild_match_u8(mask, "", true, true) || tt_dos_wild_match_u8(mask, ".", true, true))
+                    : tt_dos_wild_match_u8(mask, name, true, false);
     }
-    if (fsrtl_match_u8(mask, name)) return true;
+    if (tt_dos_wild_match_u8(mask, name, true, true)) return true;
     char sh[16];
     if (!tt_dos_short_approx(name, sh)) return false;
-    if (!dir_path || !*dir_path || !strchr(mask, '~')) return fsrtl_match_u8(mask, sh);
+    if (!dir_path || !*dir_path || !strchr(mask, '~')) return tt_dos_wild_match_u8(mask, sh, true, true);
     if (mask[0] != '*' && mask[0] != '?' && mask[0] != '<' && mask[0] != '>' &&
         toupper((unsigned char)mask[0]) != (unsigned char)sh[0])
         return false;
-    return tt_dir_short_name(dir_path, name, sh) && fsrtl_match_u8(mask, sh);
+    return tt_dir_short_name(dir_path, name, sh) && tt_dos_wild_match_u8(mask, sh, true, true);
 }
 /* an entry found: its name, stat and the find_meta details fill_find_meta reads */
 static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, char *name, size_t n, struct stat *st, find_meta &m)
