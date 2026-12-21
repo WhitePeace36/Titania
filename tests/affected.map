@@ -7940,3 +7940,9 @@ src/user32_xlate.cpp           ^test_wave_ad_u32_win_msg_1439\b
 tests/test_wave_ad_u32_win_msg_1439.c ^test_wave_ad_u32_win_msg_1439\b
 src/dinput.cpp                 ^(dinput|wave_1052_bdo_focus_input|wave_1105_bdo_clipboard_input|wave_aj_dinput_1439)\b
 tests/test_wave_aj_dinput_1439.c ^wave_aj_dinput_1439\b
+src/kernel32_heap.cpp          ^test_wave_af_k32_ws2_1439\b
+src/pipe.cpp                   ^test_wave_af_k32_ws2_1439\b
+src/debugapi.cpp               ^test_wave_af_k32_ws2_1439\b
+src/spawn.cpp                  ^test_wave_af_k32_ws2_1439\b
+src/nls.cpp                    ^test_wave_af_k32_ws2_1439\b
+tests/test_wave_af_k32_ws2_1439.c ^test_wave_af_k32_ws2_1439\b

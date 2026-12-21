@@ -262,6 +262,7 @@ void detach(void)
     __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE);
     set_being_debugged(false);
     pthread_mutex_unlock(&state_lock);
+    tt_futex_wake(&ev_exc_waiting, INT32_MAX);
     if (fd >= 0) close(fd);
     if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
 }
@@ -491,16 +492,21 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
     if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE) && m->code != 3) return none;
     for (;;) {
         if (m->code == 4 /* EXIT_THREAD_DEBUG_EVENT */) {
-            for (int tries = 0; tries < 5; tries++) {
+            for (;;) {
                 uint32_t w = __atomic_load_n(&ev_exc_waiting, __ATOMIC_ACQUIRE);
-                if (!w) break;
-                struct timespec ts = { 0, 10 * 1000000 };
+                if (!w || __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0) break;
+                struct timespec ts = { 0, 5 * 1000000 };
                 tt_futex_wait(&ev_exc_waiting, w, &ts);
             }
         }
         bool counted_exc = (m->code == 1 /* EXCEPTION_DEBUG_EVENT */);
         if (counted_exc) __atomic_add_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL);
         ev_lock();
+        if (m->code == 4 && __atomic_load_n(&ev_exc_waiting, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0) {
+            ev_unlock();
+            continue;
+        }
         if (counted_exc) {
             if (__atomic_sub_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL) == 0)
                 tt_futex_wake(&ev_exc_waiting, INT32_MAX);
@@ -702,9 +708,15 @@ void tt_dbg_process_exit(DWORD code)
     static int once;
     if (!tt_dbg_on || __atomic_exchange_n(&once, 1, __ATOMIC_ACQ_REL)) return;
     __atomic_store_n(&exiting, 1, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE)) return;
     dbg_msg m = {};
     m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 5; m.a[0] = code;   /* EXIT_PROCESS_DEBUG_EVENT */
-    send_event(&m, NULL);
+    /* Win11 DbgkExitProcess queues EXIT_PROCESS_DEBUG_EVENT with DEBUG_EVENT_NOWAIT so the process
+     * finishes exiting even if the debugger waits on hProcess before calling ContinueDebugEvent. */
+    ev_lock();
+    int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) send_rec(fd, m, -1);
+    ev_unlock();
 }
 void tt_dbg_dll(const tt_module *mod, bool load)
 {

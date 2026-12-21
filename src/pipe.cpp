@@ -622,7 +622,10 @@ struct tt_pipe {
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
-    ~tt_pipe() { pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
+    int remote_iocp_fd = -1;                         /* cross-process SOCK_SEQPACKET relay to owning process's IOCP */
+    pthread_mutex_t rioc_lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<OVERLAPPED_ *> rioc_armed;           /* pending overlapped ops tracked for remote_iocp_fd */
+    ~tt_pipe() { pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); pthread_mutex_destroy(&rioc_lock); }
 };
 
 namespace {
@@ -1321,6 +1324,162 @@ WINAPI bool tt_pipe_busy(tt_object *o)   /* WINAPI: called from the wait functio
     return __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE) || client_dropped(p);
 }
+/* Cross-process IOCP relay for duplicated/inherited pipe handles bound to an IOCP in the sender:
+ * child sends ARM/DONE/CANCEL_ARM over AF_UNIX SOCK_SEQPACKET; if the child exits with I/O pending,
+ * kernel EOF on the socket posts STATUS_CANCELLED (ERROR_OPERATION_ABORTED) to the parent's IOCP. */
+struct rioc_msg {
+    uint32_t op;       /* 1 = ARM, 2 = DONE, 3 = CANCEL_ARM */
+    uint32_t status;
+    uint64_t ov;
+    uint32_t bytes;
+    uint32_t pad;
+};
+struct rioc_ep {
+    int fd;
+    tt_object *port;
+    ULONG_PTR key;
+    std::vector<uint64_t> armed;
+};
+static pthread_mutex_t g_rioc_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<rioc_ep> g_rioc_eps;
+static int g_rioc_efd = -1;
+static bool g_rioc_started = false;
+
+static void pipe_rioc_send(int fd, uint32_t op, uint64_t ov, uint32_t status, uint32_t bytes)
+{
+    if (fd < 0) return;
+    rioc_msg m = { op, status, ov, bytes, 0 };
+    ssize_t r;
+    do { r = send(fd, &m, sizeof m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+}
+static void *rioc_watcher_thread(void *)
+{
+    std::vector<struct pollfd> pfds;
+    std::vector<int> snap_fds;
+    for (;;) {
+        pfds.clear();
+        snap_fds.clear();
+        {
+            tt::ScopedLock l(g_rioc_mu);
+            pfds.push_back({ g_rioc_efd, POLLIN, 0 });
+            for (const auto &ep : g_rioc_eps) {
+                pfds.push_back({ ep.fd, POLLIN, 0 });
+                snap_fds.push_back(ep.fd);
+            }
+        }
+        int pr;
+        do { pr = poll(pfds.data(), (nfds_t)pfds.size(), -1); } while (pr < 0 && errno == EINTR);
+        if (pr <= 0) continue;
+        if (pfds[0].revents & POLLIN) {
+            uint64_t v;
+            ssize_t rr;
+            do { rr = read(g_rioc_efd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
+        }
+        struct PostItem { tt_object *port; ULONG_PTR key; uint64_t ov; DWORD status; ULONG_PTR bytes; };
+        std::vector<PostItem> posts;
+        std::vector<tt_object *> drops;
+        std::vector<int> closes;
+        {
+            tt::ScopedLock l(g_rioc_mu);
+            for (size_t i = 0; i < snap_fds.size(); i++) {
+                short rev = pfds[i + 1].revents;
+                if (!rev) continue;
+                int fd = snap_fds[i];
+                auto it = std::find_if(g_rioc_eps.begin(), g_rioc_eps.end(), [fd](const rioc_ep &e) { return e.fd == fd; });
+                if (it == g_rioc_eps.end()) continue;
+                bool eof = false;
+                if (rev & POLLIN) {
+                    for (;;) {
+                        rioc_msg m = {};
+                        ssize_t r;
+                        do { r = recv(fd, &m, sizeof m, MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+                        if (r == (ssize_t)sizeof m) {
+                            if (m.op == 1u) {
+                                it->armed.push_back(m.ov);
+                            } else if (m.op == 3u) {
+                                auto ait = std::find(it->armed.begin(), it->armed.end(), m.ov);
+                                if (ait != it->armed.end()) it->armed.erase(ait);
+                            } else if (m.op == 2u) {
+                                auto ait = std::find(it->armed.begin(), it->armed.end(), m.ov);
+                                if (ait != it->armed.end()) it->armed.erase(ait);
+                                __atomic_add_fetch(&it->port->refs, 1, __ATOMIC_ACQ_REL);
+                                posts.push_back({ it->port, it->key, m.ov, m.status, m.bytes });
+                            }
+                        } else if (r == 0) {
+                            eof = true;
+                            break;
+                        } else {
+                            if (errno != EAGAIN && errno != EWOULDBLOCK) eof = true;
+                            break;
+                        }
+                    }
+                }
+                if (!eof && (rev & (POLLHUP | POLLERR | POLLNVAL))) eof = true;
+                if (eof) {
+                    for (uint64_t ov : it->armed) {
+                        __atomic_add_fetch(&it->port->refs, 1, __ATOMIC_ACQ_REL);
+                        posts.push_back({ it->port, it->key, ov, (DWORD)ST_CANCELLED, 0 });
+                    }
+                    closes.push_back(it->fd);
+                    drops.push_back(it->port);
+                    g_rioc_eps.erase(it);
+                }
+            }
+        }
+        for (const auto &p : posts) {
+            tt_iocp_post(p.port, p.key, (void *)(uintptr_t)p.ov, p.status, p.bytes);
+            tt_object_release(p.port);
+        }
+        for (int cfd : closes) close(cfd);
+        for (tt_object *po : drops) tt_object_release(po);
+    }
+    return nullptr;
+}
+static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
+{
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+    tt::ScopedLock l(g_rioc_mu);
+    if (!g_rioc_started) {
+        g_rioc_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (g_rioc_efd < 0) { close(sv[0]); close(sv[1]); return -1; }
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t th;
+        int rc = pthread_create(&th, &attr, rioc_watcher_thread, nullptr);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) { close(g_rioc_efd); g_rioc_efd = -1; close(sv[0]); close(sv[1]); return -1; }
+        g_rioc_started = true;
+    }
+    __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
+    g_rioc_eps.push_back({ sv[0], port, key, {} });
+    uint64_t one = 1;
+    ssize_t wr;
+    do { wr = write(g_rioc_efd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
+    return sv[1];
+}
+static void pipe_rioc_flush_done(tt_pipe *p)
+{
+    if (!p || p->remote_iocp_fd < 0) return;
+    struct DoneEntry { uint64_t ov; uint32_t st; uint32_t bytes; };
+    std::vector<DoneEntry> done;
+    {
+        tt::ScopedLock rl(p->rioc_lock);
+        for (auto it = p->rioc_armed.begin(); it != p->rioc_armed.end(); ) {
+            OVERLAPPED_ *ov = *it;
+            ULONG_PTR st = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+            if (st != (ULONG_PTR)ST_PENDING) {
+                done.push_back({ (uint64_t)(uintptr_t)ov, (uint32_t)st, (uint32_t)ov->InternalHigh });
+                it = p->rioc_armed.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto &d : done) pipe_rioc_send(p->remote_iocp_fd, 2u, d.ov, d.st, d.bytes);
+}
+
 /* iocp.cpp: an overlapped transfer on a pipe end is about to pend; one has completed (at once or later) */
 void tt_pipe_transfer_pends(tt_object *o)
 {
@@ -1329,8 +1488,9 @@ void tt_pipe_transfer_pends(tt_object *o)
 }
 void tt_pipe_transfer_done(tt_object *o)
 {
-    if (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) return;
     tt_pipe *p = o->u.file.pipe;
+    pipe_rioc_flush_done(p);
+    if (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) return;
     bool wake = false;
     if (__atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE) || __atomic_load_n(&o->nt_busy, __ATOMIC_ACQUIRE)) {
         tt_obj_lock(o);
@@ -3362,6 +3522,7 @@ void tt_pipe_release(tt_object *o)
     p->fd_retired.clear();
     if (p->inst_fd >= 0) { close(p->inst_fd); p->inst_fd = -1; }
     if (p->listen_fd >= 0) close(p->listen_fd);
+    if (p->remote_iocp_fd >= 0) { close(p->remote_iocp_fd); p->remote_iocp_fd = -1; }
     if (p->n) ns_release(p->n);
     delete p;
 }
@@ -4185,7 +4346,30 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
         if (!write) { tt::ScopedLock l(p->rl); leftover = p->left_size() != 0 && (n == 0 || n <= p->left_size()); }
         if (!leftover) {
             if (!write && buf && n) tt_vm_cow_materialize(buf, n);
+            bool track_rioc = (p->remote_iocp_fd >= 0 && !((uintptr_t)ov->hEvent & 1u));
+            if (track_rioc) {
+                { tt::ScopedLock rl(p->rioc_lock); p->rioc_armed.push_back(ov); }
+                pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);
+            }
             int r = tt_async_io(h, o, ov, buf, n, write, done, nullptr);
+            if (track_rioc) {
+                DWORD le = r == 1 ? 0 : tt_get_last_error();
+                if (r == 1 || le != ERROR_IO_PENDING) {
+                    bool found = false;
+                    {
+                        tt::ScopedLock rl(p->rioc_lock);
+                        auto it = std::find(p->rioc_armed.begin(), p->rioc_armed.end(), ov);
+                        if (it != p->rioc_armed.end()) { p->rioc_armed.erase(it); found = true; }
+                    }
+                    if (found) {
+                        if (r == 1 && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1u))
+                            pipe_rioc_send(p->remote_iocp_fd, 2u, (uint64_t)(uintptr_t)ov, (uint32_t)ov->Internal, (uint32_t)ov->InternalHigh);
+                        else
+                            pipe_rioc_send(p->remote_iocp_fd, 3u, (uint64_t)(uintptr_t)ov, 0, 0);
+                    }
+                    if (r != 1) tt_set_last_error(le);
+                }
+            }
             return r == 1;
         }
     }
@@ -5007,34 +5191,43 @@ bool tt_pipe_is_dir_dev(const tt_object *o)
 {
     return o && o->type == TT_OBJ_FILE && o->u.file.pipe && o->u.file.pipe->dir && o->u.file.pipe->dir_dev;
 }
-/* Bundle {connected socket fd, fresh inst_fd holding F_OFD_SETLK F_RDLCK on slot} into a DGRAM socketpair
- * so the kernel automatically releases the slot lock on spawn failure, close, or child crash (shobj.cpp pattern). */
-static int pipe_inh_bundle(int conn_fd, const std::string &ns_path, int slot)
+/* Bundle {conn_fd, optional fresh inst_fd holding F_OFD_SETLK F_RDLCK on slot, optional remote_iocp_fd}
+ * into a DGRAM socketpair so the kernel automatically releases locks/FDs on spawn failure, close, or child crash. */
+static int pipe_inh_bundle(int conn_fd, const std::string *ns_path, int slot, int rioc_fd)
 {
-    int h = open(ns_path.c_str(), O_RDWR | O_CLOEXEC);
-    if (h < 0) return -1;
-    if (!lk(h, F_OFD_SETLK, F_RDLCK, 1 + slot)) { close(h); return -1; }
+    int h = -1;
+    if (ns_path) {
+        h = open(ns_path->c_str(), O_RDWR | O_CLOEXEC);
+        if (h < 0) return -1;
+        if (!lk(h, F_OFD_SETLK, F_RDLCK, 1 + slot)) { close(h); return -1; }
+    }
     int sv[2] = { -1, -1 };
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) { close(h); return -1; }
-    int fds[2] = { conn_fd, h };
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) { if (h >= 0) close(h); return -1; }
+    int fds[3];
+    int nfds = 0;
+    fds[nfds++] = conn_fd;
+    if (h >= 0) fds[nfds++] = h;
+    if (rioc_fd >= 0) fds[nfds++] = rioc_fd;
     alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
     char b = 'P';
     struct iovec iov = { &b, 1 };
     struct msghdr m = {};
-    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = CMSG_SPACE((size_t)nfds * sizeof(int));
     struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof fds);
-    memcpy(CMSG_DATA(c), fds, sizeof fds);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int));
+    memcpy(CMSG_DATA(c), fds, (size_t)nfds * sizeof(int));
     ssize_t r;
     do { r = sendmsg(sv[0], &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
-    close(sv[0]); close(h);
+    close(sv[0]);
+    if (h >= 0) close(h);
     if (r != 1) { close(sv[1]); return -1; }
     return sv[1];
 }
-/* Unbundle {conn_fd, inst_fd} from sock; closes sock ONLY on success (caller/tt_object_import closes on failure). */
-static bool pipe_inh_unbundle(int sock, int *conn_fd, int *inst_fd)
+/* Unbundle {conn_fd, optional inst_fd, optional rioc_fd} from sock; closes sock ONLY on success. */
+static bool pipe_inh_unbundle(int sock, int *conn_fd, int *inst_fd, int *rioc_fd, bool want_inst, bool want_rioc)
 {
-    int fds[2] = { -1, -1 };
+    int want = 1 + (want_inst ? 1 : 0) + (want_rioc ? 1 : 0);
+    int fds[3] = { -1, -1, -1 };
     alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
     char b = 0;
     struct iovec iov = { &b, 1 };
@@ -5049,18 +5242,19 @@ static bool pipe_inh_unbundle(int sock, int *conn_fd, int *inst_fd)
         size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         for (size_t i = 0; i < n; i++) {
             int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x);
-            if (!bad && got < 2) fds[got++] = x;
+            if (!bad && got < want) fds[got++] = x;
             else { bad = true; close(x); }
         }
     }
-    if (bad || got != 2) {
-        if (fds[0] >= 0) close(fds[0]);
-        if (fds[1] >= 0) close(fds[1]);
+    if (bad || got != want) {
+        for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
         return false;
     }
     close(sock);
-    *conn_fd = fds[0];
-    *inst_fd = fds[1];
+    int idx = 0;
+    *conn_fd = fds[idx++];
+    *inst_fd = want_inst ? fds[idx++] : -1;
+    *rioc_fd = want_rioc ? fds[idx++] : -1;
     return true;
 }
 bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags)
@@ -5070,25 +5264,57 @@ bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *fl
     *flags = 16 | (p->message ? 8 : 0) | (p->server ? 32 : 0) | (p->nowait ? 128 : 0) | (p->alertable ? 256 : 0);
     tt_pipe_shared(o);
     if (p->server && o->u.file.fd < 0) server_fd(o, p);   /* accept an already-connected client before passing to child (Go TestStdinOverlappedPipe) */
+    int rioc_fd = -1;
+    bool close_rioc_fd = false;
+    if (p->remote_iocp_fd >= 0) {
+        rioc_fd = p->remote_iocp_fd;
+    } else {
+        tt_object *port = nullptr;
+        ULONG_PTR pkey = 0;
+        tt_obj_lock(o);
+        if (o->port) {
+            port = o->port;
+            pkey = o->port_key;
+            __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
+        }
+        tt_obj_unlock(o);
+        if (port) {
+            rioc_fd = pipe_rioc_create_relay(port, pkey);
+            close_rioc_fd = (rioc_fd >= 0);
+            tt_object_release(port);
+        }
+    }
+    int base_fd = -1;
+    bool need_inst = false;
+    std::string ns_path;
     if (p->server && o->u.file.fd < 0) {
         *flags |= 4;
         if (p->listen_fd >= 0 && p->n && p->slot >= 0) {
-            int b = pipe_inh_bundle(p->listen_fd, p->n->base + ".ns", p->slot);
-            if (b >= 0) { *fd = b; *flags |= 64; }
-            else *fd = p->inst_fd;
+            base_fd = p->listen_fd;
+            need_inst = true;
+            ns_path = p->n->base + ".ns";
         } else {
-            *fd = p->inst_fd;
+            base_fd = p->inst_fd;
         }
     } else {
-        int cfd = o->u.file.fd;
-        if (p->server && cfd >= 0 && p->n && p->slot >= 0) {
-            int b = pipe_inh_bundle(cfd, p->n->base + ".ns", p->slot);
-            if (b >= 0) { *fd = b; *flags |= 64; }
-            else *fd = cfd;
-        } else {
-            *fd = cfd;
+        base_fd = o->u.file.fd;
+        if (p->server && base_fd >= 0 && p->n && p->slot >= 0) {
+            need_inst = true;
+            ns_path = p->n->base + ".ns";
         }
     }
+    if (base_fd >= 0 && (need_inst || rioc_fd >= 0)) {
+        int b = pipe_inh_bundle(base_fd, need_inst ? &ns_path : nullptr, p->slot, rioc_fd);
+        if (b >= 0) {
+            *fd = b;
+            *flags |= 64u | (need_inst ? 512u : 0u) | (rioc_fd >= 0 ? 1024u : 0u);
+        } else {
+            *fd = (p->server && o->u.file.fd < 0) ? p->inst_fd : base_fd;
+        }
+    } else {
+        *fd = base_fd;
+    }
+    if (close_rioc_fd && rioc_fd >= 0) close(rioc_fd);
     uint64_t rgen = __atomic_load_n(&p->read_gen, __ATOMIC_ACQUIRE);
     *path = (p->n ? p->n->base : std::string()) + "\n" + std::to_string(p->slot) + "\n" + std::to_string(p->gen) + "\n" +
             std::to_string(p->read_mode) + "\n" + p->name + "\n" + std::to_string(p->sock_id) + "\n" + std::to_string(rgen);
@@ -5107,12 +5333,15 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     f[6] = s;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) return NULL;   /* (tt_object_import closes fd) */
-    int conn_fd = fd, bundled_inst_fd = -1;
+    int conn_fd = fd, bundled_inst_fd = -1, bundled_rioc_fd = -1;
     if (flags & 64) {
-        if (!pipe_inh_unbundle(fd, &conn_fd, &bundled_inst_fd)) { tt_object_release(o); return NULL; }
+        bool want_inst = (flags & 512) != 0 || !(flags & 1024);
+        bool want_rioc = (flags & 1024) != 0;
+        if (!pipe_inh_unbundle(fd, &conn_fd, &bundled_inst_fd, &bundled_rioc_fd, want_inst, want_rioc)) { tt_object_release(o); return NULL; }
     }
     o->u.file.overlapped = overlapped;
     tt_pipe *p = new tt_pipe();
+    p->remote_iocp_fd = bundled_rioc_fd;
     p->message = (flags & 8) != 0; p->server = (flags & 32) != 0; p->name = f[4];
     p->nowait = (flags & 128) != 0; p->alertable = (flags & 256) != 0;
     p->shared = true;   /* (the sender holds it too) */
@@ -5131,7 +5360,7 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     }
     if (flags & 4) {   /* a waiting instance: share the parent's listen_fd/sock_id instead of clobbering slots[slot].sock_id */
         o->u.file.fd = -1;
-        if (flags & 64) {
+        if (bundled_inst_fd >= 0) {
             p->listen_fd = conn_fd;
             p->inst_fd = bundled_inst_fd;
             if (!p->sock_id && p->n && p->slot >= 0) p->sock_id = p->n->pg->slots[p->slot].sock_id;

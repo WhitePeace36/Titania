@@ -1030,7 +1030,7 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic)
     };
     put(u"&[before 1]\\ ", u"'-");
     put(u"&\\ ", u"!\"#$%&()*,./:;?@[\\]^_`{|}~");
-    r += u"&ss=\u00DF";
+    r += u"&ss=\u00DF&\u05D5\u05D5=\u05F0";
     if (expand_ae) r += u"&AE=\u00C6&ae=\u00E6";
     if (word) r += ignored;
     /* Win11 keeps Turkish Ö/Ü tailoring without NORM_LINGUISTIC_CASING, but orders Latin i/I normally before ı << İ. */
@@ -1101,9 +1101,32 @@ inline WCHAR fold_hw_kana(WCHAR c)
     };
     return hwk[c - 0xFF66];
 }
+inline bool is_unsortable(WCHAR c)
+{
+    return c == 0xFFFD || (c >= 0x80 && u_charType(c) == U_UNASSIGNED);
+}
+inline WCHAR fold_small_kana(WCHAR c)
+{
+    if (c >= 0x31F0 && c <= 0x31FF) {
+        static const WCHAR ext[16] = {
+            0x30AF, 0x30B7, 0x30B9, 0x30C8, 0x30CC, 0x30CF, 0x30D2, 0x30D5,
+            0x30D8, 0x30DB, 0x30E0, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED
+        };
+        return ext[c - 0x31F0];
+    }
+    switch (c) {
+    case 0x30A1: case 0x30A3: case 0x30A5: case 0x30A7: case 0x30A9:
+    case 0x30C3: case 0x30E3: case 0x30E5: case 0x30E7: case 0x30EE:
+        return (WCHAR)(c + 1);
+    case 0x30F5: return 0x30AB;
+    case 0x30F6: return 0x30B1;
+    default: return c;
+    }
+}
 inline bool is_kana_or_hw_cjk(WCHAR c)
 {
-    return (c >= 0x3041 && c <= 0x3096) || (c >= 0xFF66 && c <= 0xFF9D) || (c >= 0xFFA0 && c <= 0xFFDC);
+    return (c >= 0x3041 && c <= 0x3096) || (c >= 0x31F0 && c <= 0x31FF) ||
+           (c >= 0xFF66 && c <= 0xFF9D) || (c >= 0xFFA0 && c <= 0xFFDC);
 }
 /* NORM_IGNOREWIDTH / NORM_IGNOREKANATYPE folding where ICU's strength keeps them apart */
 bool needs_fold(DWORD flags) { return (flags & (NORM_IGNOREWIDTH | NORM_IGNOREKANATYPE)) && !(coll_key(flags) & 3); }
@@ -1125,6 +1148,7 @@ WCHAR fold_char(DWORD flags, WCHAR c)
     }
     /* Map hiragana -> katakana (keeping small katakana 0x31F0..0x31FF < full katakana in ICU). */
     if (c >= 0x3041 && c <= 0x3096) c = (WCHAR)(c + 0x60);
+    if (flags & NORM_IGNORENONSPACE) c = fold_small_kana(c);
     return c;
 }
 
@@ -1144,8 +1168,8 @@ struct specials {
                                            : (c == 0xFF07 && !ign_w ? 3 : 2);
         add(k);
     }
-    /* control char tie-breaker (C0/C1 ignored by ICU primary/secondary/tertiary): non-zero bytes ordered by codepoint */
-    void add_ctrl(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add(6); add((BYTE)((c >> 4) + 1)); add((BYTE)((c & 0xF) + 1)); }
+    /* control char tie-breaker (C0/C1 ignored by ICU primary/secondary/tertiary): ordered by codepoint before ' and - */
+    void add_ctrl(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add(1); add((BYTE)((c >> 4) + 1)); add((BYTE)((c & 0xF) + 1)); }
     /* a kept character's extra weight (2: the usual one, left out at the end) */
     void add_width(int pos, BYTE w) { if (w == 2) return; while (n < pos) add(2); add(w); }
     int cmp(const specials &o) const { int m = std::min(n, o.n), d = memcmp(data(), o.data(), (size_t)m); return d ? d : n - o.n; }
@@ -1161,6 +1185,7 @@ BYTE width_of(DWORD flags, WCHAR c)
     if (c < 0x3000 || (flags & NORM_IGNOREWIDTH)) return 2;
     bool wide = (c <= 0x3002) || c == 0x300C || c == 0x300D || (c >= 0x3041 && c <= 0x3096) ||
                 (c >= 0x30A1 && c <= 0x30FC) || (c >= 0x3131 && c <= 0x3164) ||
+                (c >= 0x31F0 && c <= 0x31FF) ||
                 (c >= 0xFF01 && c <= 0xFF5E) || (c >= 0xFFE0 && c <= 0xFFE6);
     return wide ? 3 : 2;
 }
@@ -1178,6 +1203,7 @@ void collect_specials(DWORD flags, const WCHAR *s, int n, specials &kana, specia
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
         WCHAR orig = s[i];
+        if (is_unsortable(orig)) continue;
         WCHAR c = fold ? fold_char(flags, orig) : orig;
         if (word && is_special(c)) { sp.add_char(kept, c, (flags & NORM_IGNOREWIDTH) != 0); continue; }
         if (is_ctrl_tie(orig)) { if (!ign_sym) sp.add_ctrl(kept, orig); continue; }
@@ -1190,7 +1216,7 @@ void collect_specials(DWORD flags, const WCHAR *s, int n, specials &kana, specia
 /* nothing for collect_specials in it, as in nearly every string */
 bool plain(const WCHAR *s, int n)
 {
-    for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (s[i] >= 0x3000 || is_special(s[i]) || is_ctrl_tie(s[i])) return false;
+    for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (s[i] >= 0x3000 || is_special(s[i]) || is_ctrl_tie(s[i]) || is_unsortable(s[i])) return false;
     return true;
 }
 /* the string the collator sees when it cannot take the original: folded, word-sort characters removed */
@@ -1201,9 +1227,11 @@ struct prepared {
 void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
 {
     bool fold = needs_fold(flags), strip = word_sort(flags) && !native_ws, any = fold;
+    bool ign_ns = (flags & NORM_IGNORENONSPACE) != 0;
     if (!any) {
         for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
-            if ((strip && is_special(s[i])) || is_kana_or_hw_cjk(s[i])) { any = true; break; }
+            if ((strip && is_special(s[i])) || is_kana_or_hw_cjk(s[i]) || is_unsortable(s[i]) ||
+                (ign_ns && fold_small_kana(s[i]) != s[i])) { any = true; break; }
         }
     }
     if (!any) { p.s = s; p.n = n; return; }
@@ -1213,7 +1241,8 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
     int o = 0;
     for (int i = 0; i < n; i++) {
         WCHAR orig = s[i];
-        WCHAR c = fold_char(fold ? flags : 0, orig);
+        if (is_unsortable(orig)) continue;
+        WCHAR c = fold_char((fold ? flags : 0) | (flags & NORM_IGNORENONSPACE), orig);
         if (strip && is_special(c)) continue;
         if (fold) {
             if (const char16_t *lig = width_ligature(flags, orig)) {
