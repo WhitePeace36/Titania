@@ -966,7 +966,8 @@ struct Session {
     void vol_publish_locked()
     {
         uint32_t g = __atomic_load_n(&vol_gen, __ATOMIC_RELAXED);
-        __atomic_store_n(&vol_gen, g + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&vol_gen, g + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         uint32_t mb = 0; memcpy(&mb, &master, sizeof mb);
         __atomic_store_n(&master_bits, mb, __ATOMIC_RELAXED);
         __atomic_store_n(&mute_a, mute ? 1u : 0u, __ATOMIC_RELAXED);

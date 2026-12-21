@@ -1051,7 +1051,7 @@ template <class I> struct NodeImpl : I {
         if (out) *out = NULL;
         NodeProbe cp(child);
         {
-            LOCK;
+            DocMultiLock lock_(unk, doc_self_, cp.ptr);
             xmlNodePtr c = unwrap_locked(cp.ptr);
             if (!c || c->parent != node || c->type == XML_ATTRIBUTE_NODE) return E_INVALIDARG;
             if (node->type == XML_DTD_NODE || c->type == XML_DTD_NODE) return E_FAIL;
@@ -2239,15 +2239,15 @@ static void doc_lock_pin(Document *d)
 {
     d->AddRef();
     tt_nosuspend_enter();
-    if (__builtin_expect(pthread_mutex_trylock(&d->mu) != 0, 0)) {
+    if (__builtin_expect(tt_mutex_trylock_plain(&d->mu) != 0, 0)) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_mutex_lock(&d->mu);
+        tt_mutex_lock_plain(&d->mu);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     }
 }
 static void doc_unlock_unpin(Document *d)
 {
-    pthread_mutex_unlock(&d->mu);
+    tt_mutex_unlock_plain(&d->mu);
     tt_nosuspend_leave();
     d->Release();
 }
@@ -6341,7 +6341,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::selectSingleNode(BSTR expr, IXMLD
  * libxslt is opened at run time (like FFmpeg): the 32-bit runtime still builds and runs on hosts without
  * lib32 libxslt, where transforms return E_NOTIMPL. Everything below runs under msx_lock. */
 struct XsltLib {
-    bool tried = false, ok = false;
+    bool ok = false;
     decltype(&xsltParseStylesheetDoc) parse_doc; decltype(&xsltFreeStylesheet) free_style;
     decltype(&xsltNewTransformContext) new_ctxt; decltype(&xsltFreeTransformContext) free_ctxt;
     decltype(&xsltApplyStylesheetUser) apply; decltype(&xsltEvalUserParams) eval_params;
@@ -6353,9 +6353,10 @@ struct XsltLib {
     xsltSecurityPrefsPtr sec_doc_on = NULL, sec_doc_off = NULL;
 };
 XsltLib xslt;
-/* the transform in progress (loader and error callbacks have no context of ours) */
+static pthread_once_t xslt_once = PTHREAD_ONCE_INIT;
+/* the transform in progress on this thread (loader and error callbacks have no context of ours) */
 struct XsltRun { LoadPolicy pol; bool allow_doc_fn, imports; std::string error; };
-XsltRun *xslt_run;
+static __thread XsltRun *xslt_run;
 
 static void xslt_error(void *, const char *fmt, ...)
 {
@@ -6379,22 +6380,20 @@ static xmlDocPtr xslt_loader(const xmlChar *uri, xmlDictPtr dict, int options, v
 }
 enum { XSLT_MIN_VERSION = 10134 };   /* 1.1.34 */
 static_assert(LIBXSLT_VERSION >= XSLT_MIN_VERSION, "libxslt headers older than the minimum");
-static bool xslt_load()
+static void xslt_load_once(void)
 {
-    if (xslt.tried) return xslt.ok;
-    xslt.tried = true;
 #ifdef TT_BUNDLED_XML
     void *h = tt_bundled_dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
 #else
     /* host libxml2 build: the host's libxslt, linked against the same libxml2 soname as hostlibs' (one libxml2 per process) */
     void *h = dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
 #endif
-    if (!h) return false;
+    if (!h) return;
     /* the structure fields read below (maxTemplateDepth, state, errors, the xsl:output fields) are laid out
      * as in the build host's headers since 1.1.34; an older library is not used (transforms: E_NOTIMPL) */
     const int *ver = (const int *)dlsym(h, "xsltLibxsltVersion");
-    if (!ver || *ver < XSLT_MIN_VERSION) { tt_log("msxml: libxslt %d is older than %d, XSLT is not available\n", ver ? *ver : 0, XSLT_MIN_VERSION); dlclose(h); return false; }
-#define XS(f, n) if (!(*(void **)&xslt.f = dlsym(h, #n))) return false;
+    if (!ver || *ver < XSLT_MIN_VERSION) { tt_log("msxml: libxslt %d is older than %d, XSLT is not available\n", ver ? *ver : 0, XSLT_MIN_VERSION); dlclose(h); return; }
+#define XS(f, n) if (!(*(void **)&xslt.f = dlsym(h, #n))) return;
     XS(parse_doc, xsltParseStylesheetDoc) XS(free_style, xsltFreeStylesheet) XS(new_ctxt, xsltNewTransformContext)
     XS(free_ctxt, xsltFreeTransformContext) XS(apply, xsltApplyStylesheetUser) XS(eval_params, xsltEvalUserParams)
     XS(next_import, xsltNextImport) XS(set_loader, xsltSetLoaderFunc) XS(reg_ext_fn, xsltRegisterExtModuleFunction)
@@ -6410,14 +6409,18 @@ static bool xslt_load()
      * local files only when AllowDocumentFunction is on */
     for (int on = 0; on < 2; on++) {
         xsltSecurityPrefsPtr p = xslt.new_sec();
-        if (!p) return false;
+        if (!p) return;
         xslt.set_sec(p, XSLT_SECPREF_WRITE_FILE, xslt.forbid); xslt.set_sec(p, XSLT_SECPREF_CREATE_DIRECTORY, xslt.forbid);
         xslt.set_sec(p, XSLT_SECPREF_WRITE_NETWORK, xslt.forbid); xslt.set_sec(p, XSLT_SECPREF_READ_NETWORK, xslt.forbid);
         if (!on) xslt.set_sec(p, XSLT_SECPREF_READ_FILE, xslt.forbid);
         (on ? xslt.sec_doc_on : xslt.sec_doc_off) = p;
     }
     xslt.ok = true;
-    return true;
+}
+static bool xslt_load()
+{
+    pthread_once(&xslt_once, xslt_load_once);
+    return xslt.ok;
 }
 
 /* what a stylesheet may load: the switches of the document it comes from. xsl:import/include: MSXML 6
@@ -7212,7 +7215,7 @@ HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool al
 {
     if (out && !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     NodeProbe np(n && n != this ? n : NULL);
-    LOCK;
+    DocMultiLock lock_(nullptr, this, np.ptr);
     if (out) *out = NULL;
     LONG code = 0; std::string why;
     HRESULT hr = S_OK;

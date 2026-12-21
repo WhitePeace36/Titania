@@ -484,7 +484,7 @@ void tt_ws2::finishing_end()
 {
     finishing_self--;
     __atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&finishing_waiters, __ATOMIC_ACQUIRE) != 0, 0))
+    if (__builtin_expect(__atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST) != 0, 0))
         syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     tt_nosuspend_leave();
 }

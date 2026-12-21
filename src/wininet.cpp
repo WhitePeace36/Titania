@@ -5366,7 +5366,8 @@ bool read_str(const std::vector<BYTE> &b, size_t &off, std::string &s)
 
 pthread_mutex_t g_cache_io_mu = PTHREAD_MUTEX_INITIALIZER;
 uint64_t g_cache_index_gen = 0;      /* monotonic generation under g_cache_mu */
-uint64_t g_cache_flushed_gen = 0;    /* highest generation flushed under g_cache_io_mu */
+uint64_t g_cache_flushed_gen = 0;    /* highest generation persisted (full or delta) under g_cache_io_mu */
+uint64_t g_cache_full_flushed_gen = 0; /* highest full TTIC snapshot generation persisted under g_cache_io_mu */
 uint32_t g_cache_delta_count = 0;    /* appended TTID delta records since last full TTIC rewrite */
 constexpr size_t MAX_CACHE_ENTRIES = 8192;
 constexpr uint32_t MAX_CACHE_DELTAS = 128;
@@ -5432,10 +5433,10 @@ void flush_index_unlocked(const CacheIndexSnap &s)
 {
     if (!s.gen || s.dir.empty()) return;
     tt::ScopedLock io(g_cache_io_mu);
-    if (s.gen <= g_cache_flushed_gen) return;   /* newer generation already persisted */
+    if (s.gen <= g_cache_full_flushed_gen) return;   /* newer or equal full TTIC snapshot already persisted */
     ensure_dir_p(s.dir);
     std::string idx = s.dir + "/index.dat";
-    if (s.is_delta) {
+    if (s.is_delta && s.gen == g_cache_flushed_gen + 1) {
         int fd = open(idx.c_str(), O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
         if (fd >= 0) {
             size_t off = 0;
@@ -5448,15 +5449,21 @@ void flush_index_unlocked(const CacheIndexSnap &s)
             close(fd);
             if (ok) { g_cache_flushed_gen = s.gen; return; }
         }
-        /* index.dat does not exist yet or append failed: rebuild full snapshot cleanly */
-        CacheIndexSnap full;
-        { pthread_mutex_lock(&g_cache_mu); full = snap_index_locked(); pthread_mutex_unlock(&g_cache_mu); }
-        if (full.gen && tt_write_file_atomic(idx.c_str(), full.buf.data(), full.buf.size(), 0644, true))
-            g_cache_flushed_gen = full.gen;
+    }
+    if (!s.is_delta && s.gen >= g_cache_flushed_gen) {
+        if (tt_write_file_atomic(idx.c_str(), s.buf.data(), s.buf.size(), 0644, true)) {
+            g_cache_flushed_gen = s.gen;
+            g_cache_full_flushed_gen = s.gen;
+        }
         return;
     }
-    if (tt_write_file_atomic(idx.c_str(), s.buf.data(), s.buf.size(), 0644, true))
-        g_cache_flushed_gen = s.gen;
+    /* Out-of-order delta/full snapshot or append failure: rebuild authoritative full TTIC snapshot */
+    CacheIndexSnap full;
+    { tt::ScopedLock g(g_cache_mu); full = snap_index_locked(); }
+    if (full.gen && tt_write_file_atomic(idx.c_str(), full.buf.data(), full.buf.size(), 0644, true)) {
+        g_cache_flushed_gen = full.gen;
+        g_cache_full_flushed_gen = full.gen;
+    }
 }
 
 void ensure_cache_init_locked()

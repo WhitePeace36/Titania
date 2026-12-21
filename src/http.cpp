@@ -526,7 +526,7 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     if (!s || !cu_ready()) return 0;
     if (strpbrk(cookie, "\r\n")) return ERROR_INVALID_PARAMETER;   /* a long cookie goes into a header line raw */
     std::string path, host = url_host(url, &path, nullptr), c = cookie, name, val, domain, cpath;
-    bool has_path = false, httponly = false, secure = false, has_dom = false;
+    bool has_path = false, httponly = false, secure = false, has_dom = false, has_expiry = false;
     for (size_t a = 0, i = 0; a <= c.size(); i++) {   /* "name=value; attr=x; flag" */
         size_t e = c.find(';', a); if (e == std::string::npos) e = c.size();
         std::string part = c.substr(a, e - a);
@@ -543,6 +543,7 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
             cpath = part.substr(eq + 1);
         } else if (key == "httponly") httponly = true;
         else if (key == "secure") secure = true;
+        else if ((key == "expires" || key == "max-age") && eq != std::string::npos) has_expiry = true;
         else if (key == "domain" && part.size() > 7) {
             has_dom = true;
             domain = part.substr(7);
@@ -556,16 +557,18 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     std::string eff_dom = domain.empty() ? host : domain;
     std::string eff_path = has_path && !cpath.empty() ? cpath : path_dir(path);
     if (!httponly_ok) {
-        if (s->httponly_dirty.load(std::memory_order_acquire)) {
-            std::vector<jar_cookie> snap = jar_list(s);
-            pthread_mutex_lock(&s->jar_mu);
-            s->httponly_by_name.clear();
-            for (const jar_cookie &j : snap)
-                if (j.httponly) s->httponly_by_name[j.name].push_back(j.domain);
-            s->httponly_dirty.store(false, std::memory_order_release);
-            pthread_mutex_unlock(&s->jar_mu);
-        }
         pthread_mutex_lock(&s->jar_mu);
+        if (s->httponly_dirty.load(std::memory_order_acquire)) {
+            curl_slist *list = nullptr;
+            if (CURL *j = jar_handle(s)) cu.easy_getinfo(j, CURLINFO_COOKIELIST, &list);
+            s->httponly_by_name.clear();
+            jar_cookie jc;
+            for (curl_slist *l = list; l; l = l->next)
+                if (parse_jar_line(l->data, jc) && jc.httponly)
+                    s->httponly_by_name[jc.name].push_back(jc.domain);
+            if (list) cu.slist_free_all(list);
+            s->httponly_dirty.store(false, std::memory_order_release);
+        }
         bool blocked = false;
         auto hit = s->httponly_by_name.find(name);
         if (hit != s->httponly_by_name.end()) {
@@ -584,14 +587,14 @@ DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, 
     std::string line = "Set-Cookie: " + c;
     pthread_mutex_lock(&s->jar_mu);
     if (httponly) {
-        /* If caller sets an expiry/max-age on an HttpOnly cookie, it might expire/delete it: resync lazily on next check */
-        if (c.find("expires=") != std::string::npos || c.find("Expires=") != std::string::npos ||
-            c.find("max-age=") != std::string::npos || c.find("Max-Age=") != std::string::npos) {
+        if (has_expiry) {
             s->httponly_dirty.store(true, std::memory_order_release);
         } else {
             auto &doms = s->httponly_by_name[name];
             if (std::find(doms.begin(), doms.end(), eff_dom) == doms.end()) doms.push_back(eff_dom);
         }
+    } else if (httponly_ok && (has_expiry || s->httponly_by_name.count(name))) {
+        s->httponly_dirty.store(true, std::memory_order_release);
     }
     if (eff_path.size() > 1 && eff_path.back() == '/')
         s->exact_paths[cookie_path_key(eff_dom, name, eff_path)] = eff_path;
@@ -1288,10 +1291,7 @@ void transfer_one(tt_http_req *r)
             cu.easy_setopt(h, CURLOPT_PROXYUSERNAME, r->proxy_user.c_str()); cu.easy_setopt(h, CURLOPT_PROXYPASSWORD, r->proxy_pass.c_str());
         } else TT_TRACE("HTTP: libcurl lacks proxy auth scheme 0x%x, credentials not sent\n", r->proxy_auth);
     }
-    if (box && box->sh) {
-        cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
-        if (r->cookies && r->share) r->share->httponly_dirty.store(true, std::memory_order_release);
-    }
+    if (box && box->sh) cu.easy_setopt(h, CURLOPT_SHARE, box->sh);
     if (lax) {
         cu.easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L); cu.easy_setopt(h, CURLOPT_FORBID_REUSE, 1L);
         cu.easy_setopt(h, CURLOPT_SSL_SESSIONID_CACHE, 0L);
@@ -1321,7 +1321,14 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLcode c = perform(r, h);
+    CURLcode c;
+    {
+        struct HttpOnlyDirtyGuard {
+            tt_http_share *sh;
+            ~HttpOnlyDirtyGuard() { if (sh) sh->httponly_dirty.store(true, std::memory_order_release); }
+        } dirty_guard{ (box && box->sh && r->cookies) ? r->share : nullptr };
+        c = perform(r, h);
+    }
     char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;

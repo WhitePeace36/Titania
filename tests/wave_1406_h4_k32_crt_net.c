@@ -560,7 +560,8 @@ typedef struct {
     ULONG (WINAPI *AddRef)(IXmlNode *);                                   /* 1 */
     ULONG (WINAPI *Release)(IXmlNode *);                                  /* 2 */
     void *s3, *s4, *s5, *s6;                                              /* IDispatch 3..6 */
-    void *s7, *s8, *s9, *s10, *s11, *s12, *s13, *s14, *s15, *s16, *s17, *s18, *s19, *s20;
+    void *s7, *s8, *s9, *s10, *s11, *s12, *s13, *s14, *s15, *s16, *s17, *s18, *s19;
+    HRESULT (WINAPI *removeChild)(IXmlNode *, IXmlNode *, IXmlNode **);   /* 20 */
     HRESULT (WINAPI *appendChild)(IXmlNode *, IXmlNode *, IXmlNode **);   /* 21 */
     void *s22, *s23;
     HRESULT (WINAPI *cloneNode)(IXmlNode *, VARIANT_BOOL, IXmlNode **);   /* 24 */
@@ -578,11 +579,13 @@ typedef struct {
     IXmlNodeVtbl base;                                                    /* 0..42 */
     void *s43, *s44;                                                      /* doctype, implementation */
     HRESULT (WINAPI *get_documentElement)(IXmlDoc3 *, IXmlNode **);       /* 45 */
-    void *s46, *s47, *s48, *s49, *s50, *s51, *s52, *s53, *s54, *s55, *s56, *s57, *s58, *s59, *s60, *s61, *s62, *s63, *s64;
+    void *s46;
+    HRESULT (WINAPI *createElement)(IXmlDoc3 *, BSTR, IXmlNode **);       /* 47 */
+    void *s48, *s49, *s50, *s51, *s52, *s53, *s54, *s55, *s56, *s57, *s58, *s59, *s60, *s61, *s62, *s63, *s64;
     HRESULT (WINAPI *loadXML)(IXmlDoc3 *, BSTR, VARIANT_BOOL *);          /* 65 */
     void *s66, *s67, *s68, *s69, *s70, *s71, *s72, *s73, *s74, *s75;      /* 66..75 */
     void *s76, *s77, *s78, *s79, *s80, *s81;                              /* IXMLDOMDocument2 76..81 */
-    void *s82;                                                            /* validateNode */
+    HRESULT (WINAPI *validateNode)(IXmlDoc3 *, IXmlNode *, IUnknown **);  /* 82 */
     HRESULT (WINAPI *importNode)(IXmlDoc3 *, IXmlNode *, VARIANT_BOOL, IXmlNode **); /* 83 */
 } IXmlDoc3Vtbl;
 struct IXmlDoc3 { IXmlDoc3Vtbl *lpVtbl; };
@@ -636,17 +639,80 @@ static DWORD WINAPI msxml_cross_worker(void *arg)
     struct xdoc_pair *p = (struct xdoc_pair *)arg;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     for (int i = 0; i < 40; i++) {
-        IXmlNode *root_b = NULL;
+        IXmlNode *root_a = NULL, *root_b = NULL;
+        p->a->lpVtbl->get_documentElement(p->a, &root_a);
         if (p->b->lpVtbl->get_documentElement(p->b, &root_b) == S_OK && root_b) {
             IXmlNode *imp = NULL;
             if (SUCCEEDED(p->a->lpVtbl->importNode(p->a, root_b, VARIANT_TRUE, &imp)) && imp)
                 imp->lpVtbl->Release(imp);
+            /* Cross-doc removeChild & validateNode must acquire DocMultiLock cleanly against concurrent mutations on p->b */
+            IXmlNode *rem = NULL;
+            if (root_a) {
+                HRESULT rhr = root_a->lpVtbl->removeChild(root_a, root_b, &rem);
+                if (rhr != E_INVALIDARG || rem != NULL) InterlockedIncrement((volatile LONG *)&g_fails);
+            }
+            IUnknown *perr = NULL;
+            HRESULT vhr = p->a->lpVtbl->validateNode(p->a, root_b, &perr);
+            if (vhr != E_FAIL) InterlockedIncrement((volatile LONG *)&g_fails);
+            if (perr) perr->lpVtbl->Release(perr);
             root_b->lpVtbl->Release(root_b);
+        }
+        /* Mutate p->a's DOM concurrently while peer calls cross-doc removeChild/validateNode on p->a's root */
+        if (root_a) {
+            BSTR tag = SysAllocString(L"n");
+            IXmlNode *el = NULL;
+            if (SUCCEEDED(p->a->lpVtbl->createElement(p->a, tag, &el)) && el) {
+                IXmlNode *app = NULL, *rm = NULL;
+                if (SUCCEEDED(root_a->lpVtbl->appendChild(root_a, el, &app)) && app) {
+                    app->lpVtbl->Release(app);
+                    if (SUCCEEDED(root_a->lpVtbl->removeChild(root_a, el, &rm)) && rm)
+                        rm->lpVtbl->Release(rm);
+                }
+                el->lpVtbl->Release(el);
+            }
+            SysFreeString(tag);
+            root_a->lpVtbl->Release(root_a);
         }
         BSTR out = NULL;
         if (SUCCEEDED(p->a->lpVtbl->base.transformNode((IXmlNode *)p->a, (IXmlNode *)p->xsl, &out)) && out)
             SysFreeString(out);
     }
+    CoUninitialize();
+    return 0;
+}
+
+static DWORD WINAPI msxml_xslt_worker(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IXmlDoc3 *doc = NULL, *xsl = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FTDOM60_, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument3_, (void **)&doc)) &&
+        SUCCEEDED(CoCreateInstance(&CLSID_FTDOM60_, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMDocument3_, (void **)&xsl)) &&
+        doc && xsl) {
+        WCHAR xml_buf[128], expect_buf[64];
+        swprintf(xml_buf, 128, L"<r><v>thr_%d</v></r>", id);
+        swprintf(expect_buf, 64, L"thr_%d", id);
+        BSTR bx = SysAllocString(xml_buf);
+        BSTR bs = SysAllocString(L"<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><o><xsl:value-of select='//v'/></o></xsl:template></xsl:stylesheet>");
+        VARIANT_BOOL ok1 = VARIANT_FALSE, ok2 = VARIANT_FALSE;
+        if (SUCCEEDED(doc->lpVtbl->loadXML(doc, bx, &ok1)) && ok1 == VARIANT_TRUE &&
+            SUCCEEDED(xsl->lpVtbl->loadXML(xsl, bs, &ok2)) && ok2 == VARIANT_TRUE) {
+            for (int i = 0; i < 40; i++) {
+                BSTR out = NULL;
+                HRESULT hr = doc->lpVtbl->base.transformNode((IXmlNode *)doc, (IXmlNode *)xsl, &out);
+                if (FAILED(hr) || !out || !wcsstr(out, expect_buf))
+                    InterlockedIncrement((volatile LONG *)&g_fails);
+                if (out) SysFreeString(out);
+            }
+        } else {
+            InterlockedIncrement((volatile LONG *)&g_fails);
+        }
+        SysFreeString(bx); SysFreeString(bs);
+    } else {
+        InterlockedIncrement((volatile LONG *)&g_fails);
+    }
+    if (doc) doc->lpVtbl->base.Release((IXmlNode *)doc);
+    if (xsl) xsl->lpVtbl->base.Release((IXmlNode *)xsl);
     CoUninitialize();
     return 0;
 }
@@ -682,6 +748,12 @@ static void test_msxml(void)
     if (d1) d1->lpVtbl->base.Release((IXmlNode *)d1);
     if (d2) d2->lpVtbl->base.Release((IXmlNode *)d2);
     if (xsl) xsl->lpVtbl->base.Release((IXmlNode *)xsl);
+
+    /* Concurrent XSLT transforms on separate Documents (pins xslt_load pthread_once + __thread xslt_run) */
+    HANDLE xth[4];
+    for (int i = 0; i < 4; i++) xth[i] = CreateThread(NULL, 0, msxml_xslt_worker, (void *)(intptr_t)i, 0, NULL);
+    CHECK(WaitForMultipleObjects(4, xth, TRUE, 30000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 4; i++) CloseHandle(xth[i]);
 
     /* Churn >256 Document lifetimes (pins no tt_mutex_region table leak on dynamic Document::mu) */
     for (int i = 0; i < 300; i++) {
@@ -745,6 +817,67 @@ static void test_crypto(void)
 }
 
 /* ---- 8. WinINet cache commits/retrieve + HTTP cookies + url_pct ---- */
+static DWORD WINAPI wininet_cache_worker(void *arg)
+{
+    int tid = (int)(intptr_t)arg;
+    FILETIME ft0 = { 0 };
+    for (int i = 0; i < 24; i++) {
+        WCHAR url[128], fname[MAX_PATH] = { 0 };
+        swprintf(url, 128, L"http://w1406c.test/t%d_i%d", tid, i);
+        if (!CreateUrlCacheEntryW(url, 8, L"txt", fname, 0)) {
+            InterlockedIncrement((volatile LONG *)&g_fails); continue;
+        }
+        HANDLE fh = CreateFileW(fname, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(fh, "w1406ok!", 8, &wr, NULL);
+            CloseHandle(fh);
+        }
+        if (!CommitUrlCacheEntryW(url, fname, ft0, ft0, NORMAL_CACHE_ENTRY, NULL, 0, L"txt", NULL))
+            InterlockedIncrement((volatile LONG *)&g_fails);
+        if ((i & 1) == 0) {
+            if (!DeleteUrlCacheEntryW(url))
+                InterlockedIncrement((volatile LONG *)&g_fails);
+        }
+    }
+    return 0;
+}
+
+static int verify_wininet_cache_reload(void)
+{
+    int errs = 0;
+    BYTE buf[4096];
+    for (int t = 0; t < 4; t++) {
+        for (int i = 0; i < 24; i++) {
+            WCHAR url[128];
+            swprintf(url, 128, L"http://w1406c.test/t%d_i%d", t, i);
+            DWORD cb = sizeof buf;
+            BOOL ok = GetUrlCacheEntryInfoW(url, (LPINTERNET_CACHE_ENTRY_INFOW)buf, &cb);
+            if (i & 1) {
+                if (!ok) { fprintf(stderr, "reload missing t%d_i%d err=%lu\n", t, i, (unsigned long)GetLastError()); errs++; }
+            } else {
+                if (ok) { fprintf(stderr, "reload resurrected deleted t%d_i%d\n", t, i); errs++; }
+            }
+        }
+    }
+    return errs ? 1 : 0;
+}
+
+static DWORD WINAPI cookie_resync_worker(void *arg)
+{
+    int id = (int)(intptr_t)arg;
+    for (int i = 0; i < 40; i++) {
+        if ((id & 1) == 0) {
+            InternetSetCookieExA("http://cookie1406.example.com/race", "rc", "1; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0);
+            InternetSetCookieExA("http://cookie1406.example.com/race", "rc", "0; EXPIRES=Thu, 01 Jan 1970 00:00:01 GMT; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0);
+        } else {
+            DWORD st = InternetSetCookieExA("http://cookie1406.example.com/race", "rc", "plain", 0, 0);
+            if (st != 1 && st != 5) InterlockedIncrement((volatile LONG *)&g_fails);
+        }
+    }
+    return 0;
+}
+
 static void test_wininet_http(void)
 {
     /* URL crack/create exercising url_pct.h */
@@ -791,11 +924,62 @@ static void test_wininet_http(void)
         DeleteUrlCacheEntryW(url);
     }
 
-    /* HTTP cookies: 200 cookies + HttpOnly protection without O(N^2) jar dump */
+    /* Concurrent CommitUrlCacheEntry + DeleteUrlCacheEntry + fresh-process index.dat reload (pins out-of-order TTID/TTIC flush) */
+    {
+        HANDLE cth[4];
+        for (int t = 0; t < 4; t++) cth[t] = CreateThread(NULL, 0, wininet_cache_worker, (void *)(intptr_t)t, 0, NULL);
+        CHECK(WaitForMultipleObjects(4, cth, TRUE, 30000) == WAIT_OBJECT_0);
+        for (int t = 0; t < 4; t++) CloseHandle(cth[t]);
+
+        char exe[MAX_PATH] = { 0 }, cmd[MAX_PATH + 64];
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        snprintf(cmd, sizeof cmd, "\"%s\" --verify-wininet-cache", exe);
+        STARTUPINFOA si = { 0 }; si.cb = sizeof si;
+        PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+            DWORD rc = 99;
+            GetExitCodeProcess(pi.hProcess, &rc);
+            CHECK(rc == 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        for (int t = 0; t < 4; t++)
+            for (int i = 1; i < 24; i += 2) {
+                WCHAR url[128];
+                swprintf(url, 128, L"http://w1406c.test/t%d_i%d", t, i);
+                DeleteUrlCacheEntryW(url);
+            }
+    }
+
+    /* HTTP cookies: 200 cookies + HttpOnly protection, uppercase EXPIRES/MAX-AGE & non-HttpOnly overwrite via httponly_ok */
     CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "secret", "val; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0) == 1 /* COOKIE_STATE_ACCEPT */);
     SetLastError(0);
     CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "secret", "hack", 0, 0) == 5 /* COOKIE_STATE_REJECT */ &&
           GetLastError() == 4317 /* ERROR_INVALID_OPERATION */);
+    /* Uppercase EXPIRES= deletes HttpOnly cookie -> subsequent non-HttpOnly write must succeed */
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_exp", "v1; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0) == 1);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_exp", "x", 0, 0) == 5);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_exp", "; EXPIRES=Thu, 01 Jan 1970 00:00:01 GMT; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0) == 1);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_exp", "plain1", 0, 0) == 1);
+    /* Uppercase MAX-AGE=0 deletes HttpOnly cookie -> subsequent non-HttpOnly write must succeed */
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_max", "v2; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0) == 1);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_max", "x", 0, 0) == 5);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_max", "; MAX-AGE=0; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0) == 1);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_max", "plain2", 0, 0) == 1);
+    /* Overwriting HttpOnly cookie with non-HttpOnly value via INTERNET_COOKIE_HTTPONLY clears HttpOnly flag */
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_ow", "v3; HttpOnly", INTERNET_COOKIE_HTTPONLY, 0) == 1);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_ow", "x", 0, 0) == 5);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_ow", "nowplain", INTERNET_COOKIE_HTTPONLY, 0) == 1);
+    CHECK(InternetSetCookieExA("http://cookie1406.example.com/app", "sec_ow", "plain3", 0, 0) == 1);
+    /* Concurrent HttpOnly set/expire + non-HttpOnly probe (single-lock jar_mu resync) */
+    {
+        HANDLE rth[4];
+        for (int i = 0; i < 4; i++) rth[i] = CreateThread(NULL, 0, cookie_resync_worker, (void *)(intptr_t)i, 0, NULL);
+        CHECK(WaitForMultipleObjects(4, rth, TRUE, 30000) == WAIT_OBJECT_0);
+        for (int i = 0; i < 4; i++) CloseHandle(rth[i]);
+    }
     for (int i = 0; i < 200; i++) {
         char url[64], name[32], val[32];
         snprintf(url, sizeof url, "http://dom%d.com/app", i / 20);
@@ -996,8 +1180,10 @@ static void test_ole32_git(void)
     git->lpVtbl->Release(git);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "--verify-wininet-cache") == 0)
+        return verify_wininet_cache_reload();
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
     test_k32_ntdll();
     test_crt();
