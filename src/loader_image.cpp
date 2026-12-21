@@ -127,7 +127,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
         return NULL;
     };
     const IMAGE_DATA_DIRECTORY &clr = oh->DataDirectory[14];
-    const uint8_t *cor = oh->NumberOfRvaAndSizes > 14 && clr.VirtualAddress ? rva_to_file(clr.VirtualAddress) : NULL;
+    const uint8_t *cor = oh->NumberOfRvaAndSizes > 14 && clr.VirtualAddress && clr.Size >= 72 ? rva_to_file(clr.VirtualAddress) : NULL;
     DWORD cor_flags = cor ? tt_pe_rd32(cor + 16) : 0;
     if ((cor_flags & 1) ? (cor_flags & 2) : code) {            /* ILONLY without 32BITREQUIRED, or no code at all */
         tt_log("%s: 32-bit image with native code or x86 requirement (COR flags %#x)\n", path, cor_flags);
@@ -544,6 +544,7 @@ __thread NTSTATUS tt_loader::image_status;
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
+    image_status = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
     if (!::tt_share_image_can_map(path)) { close(fd); *err = 32 /* ERROR_SHARING_VIOLATION */; return NULL; }

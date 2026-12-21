@@ -28,6 +28,8 @@ typedef LONG NTSTATUS_;
 typedef struct { USHORT Length, MaximumLength; PWSTR Buffer; } UNICODE_STRING_;
 static NTSTATUS_ (WINAPI *pLdrLoadDll)(const WCHAR *, ULONG *, const UNICODE_STRING_ *, HMODULE *);
 static NTSTATUS_ (WINAPI *pLdrUnloadDll)(HMODULE);
+static NTSTATUS_ (WINAPI *pLdrRegisterDllNotification)(ULONG, void (WINAPI *)(ULONG, const void *, void *), void *, void **);
+static NTSTATUS_ (WINAPI *pLdrUnregisterDllNotification)(void *);
 static NTSTATUS_ (WINAPI *pNtCreateSection)(HANDLE *, ACCESS_MASK, void *, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
 static NTSTATUS_ (WINAPI *pRtlGetLastNtStatus)(void);
 
@@ -151,6 +153,91 @@ static void check_bad_image(const char *what, const void *data, DWORD n, NTSTATU
     CHECK(pRtlGetLastNtStatus() == want, "%s: last NT status 0x%lx", what, (unsigned long)pRtlGetLastNtStatus());
     DeleteFileA(path);
 }
+static int g_nested_notif_fired = 0;
+static char g_nested_not_mz_path[MAX_PATH];
+static void WINAPI nested_dll_notif(ULONG reason, const void *data, void *ctx)
+{
+    (void)data; (void)ctx;
+    if (reason == 1 && !g_nested_notif_fired) {
+        g_nested_notif_fired = 1;
+        HMODULE bad = LoadLibraryA(g_nested_not_mz_path);
+        CHECK(!bad && GetLastError() == ERROR_BAD_EXE_FORMAT, "nested not_mz LoadLibrary: %p err %lu", bad, GetLastError());
+    }
+}
+
+static void test_ldr_status_isolation(void)
+{
+    char not_mz[MAX_PATH], dep_path[MAX_PATH], outer_path[MAX_PATH];
+    WCHAR wpath[MAX_PATH];
+    BYTE f[0x100];
+    memset(f, 0, sizeof f); f[0] = 'X'; f[1] = 'Y';
+    snprintf(not_mz, sizeof not_mz, "%sconf1439o_notmz_iso.dll", tmpdir);
+    CHECK(put_file(not_mz, f, sizeof f), "write %s", not_mz);
+
+    /* Sequential: not_mz sets load_init_status, then LdrLoadDll(L"") must return STATUS_INVALID_PARAMETER (0xC000000D) */
+    MultiByteToWideChar(CP_ACP, 0, not_mz, -1, wpath, MAX_PATH);
+    UNICODE_STRING_ us_bad = { (USHORT)(wcslen(wpath) * 2), (USHORT)(wcslen(wpath) * 2 + 2), wpath };
+    HMODULE m = NULL;
+    NTSTATUS_ st = pLdrLoadDll(NULL, NULL, &us_bad, &m);
+    CHECK(st == (NTSTATUS_)0xC000012F && !m, "seq not_mz: 0x%lx", (unsigned long)st);
+    WCHAR empty[] = L"";
+    UNICODE_STRING_ us_empty = { 0, 2, empty };
+    m = NULL;
+    st = pLdrLoadDll(NULL, NULL, &us_empty, &m);
+    CHECK(st == (NTSTATUS_)0xC000000D && !m, "seq LdrLoadDll(L\"\") after not_mz: 0x%lx (want 0xC000000D)", (unsigned long)st);
+
+    /* Nested: outer DLL imports valid dep (fires LdrRegisterDllNotification -> nested LoadLibrary(not_mz))
+     * then imports a missing DLL -> outer LdrLoadDll must return STATUS_DLL_NOT_FOUND (0xC0000135), not 0xC000012F. */
+    BYTE dep[0x400], outer[0x400];
+    DWORD dep_n = build_pe(dep, NATIVE_PE64, NATIVE_MACHINE, 0, 0, IMAGE_SCN_MEM_READ, 0);
+    snprintf(dep_path, sizeof dep_path, "%sconf1439o_dep.dll", tmpdir);
+    CHECK(put_file(dep_path, dep, dep_n), "write %s", dep_path);
+
+    DWORD outer_n = build_pe(outer, NATIVE_PE64, NATIVE_MACHINE, 0, 0, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE, 0);
+    /* Build 2 import descriptors in .text (RVA 0x1000 -> file offset 0x200) */
+    memset(outer + 0x200, 0, 0x200);
+    IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR *)(outer + 0x200);
+    /* Descriptor 0: conf1439o_dep.dll (no thunks needed to trigger DLL load + notification; empty ILT/IAT at +0x80) */
+    strcpy((char *)outer + 0x290, "conf1439o_dep.dll");
+    imp[0].OriginalFirstThunk = 0x1080;
+    imp[0].FirstThunk = 0x1080;
+    imp[0].Name = 0x1090;
+    /* Descriptor 1: missing DLL */
+    strcpy((char *)outer + 0x2C0, "conf1439o_missing_xyz.dll");
+    imp[1].OriginalFirstThunk = 0x1080;
+    imp[1].FirstThunk = 0x1080;
+    imp[1].Name = 0x10C0;
+    if (NATIVE_PE64) {
+        opt64(outer)->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0x1000;
+        opt64(outer)->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    } else {
+        opt32(outer)->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = 0x1000;
+        opt32(outer)->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = 3 * sizeof(IMAGE_IMPORT_DESCRIPTOR);
+    }
+    snprintf(outer_path, sizeof outer_path, "%sconf1439o_outer.dll", tmpdir);
+    CHECK(put_file(outer_path, outer, outer_n), "write %s", outer_path);
+
+    CHECK(pLdrRegisterDllNotification && pLdrUnregisterDllNotification, "LdrRegisterDllNotification missing");
+    if (pLdrRegisterDllNotification && pLdrUnregisterDllNotification) {
+        void *cookie = NULL;
+        g_nested_notif_fired = 0;
+        snprintf(g_nested_not_mz_path, sizeof g_nested_not_mz_path, "%s", not_mz);
+        CHECK(pLdrRegisterDllNotification(0, nested_dll_notif, NULL, &cookie) == 0 && cookie, "LdrRegisterDllNotification failed");
+        WCHAR wouter[MAX_PATH], wdir[MAX_PATH];
+        MultiByteToWideChar(CP_ACP, 0, outer_path, -1, wouter, MAX_PATH);
+        MultiByteToWideChar(CP_ACP, 0, tmpdir, -1, wdir, MAX_PATH);
+        UNICODE_STRING_ us_outer = { (USHORT)(wcslen(wouter) * 2), (USHORT)(wcslen(wouter) * 2 + 2), wouter };
+        m = NULL;
+        st = pLdrLoadDll(wdir, NULL, &us_outer, &m);
+        pLdrUnregisterDllNotification(cookie);
+        CHECK(g_nested_notif_fired == 1, "nested LdrRegisterDllNotification callback did not fire");
+        CHECK(st == (NTSTATUS_)0xC0000135 && !m, "outer LdrLoadDll clobbered by nested not_mz: 0x%lx (want 0xC0000135)", (unsigned long)st);
+    }
+    DeleteFileA(outer_path);
+    DeleteFileA(dep_path);
+    DeleteFileA(not_mz);
+}
+
 static void test_ldr_status(void)
 {
     BYTE f[0x100];
@@ -222,6 +309,12 @@ static void test_pe32_in_64bit(void)
     n = build_pe(pe, FALSE, IMAGE_FILE_MACHINE_I386, 0x1000, 0, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ, 3);
     m = load32(pe, n, &err);
     CHECK(!m && err == ERROR_BAD_EXE_FORMAT, "IL-only 32BITREQUIRED: %p err %lu", m, err);
+    if (m) FreeLibrary(m);
+    /* COM descriptor smaller than 72 bytes must be ignored (not treated as IL-only) */
+    n = build_pe(pe, FALSE, IMAGE_FILE_MACHINE_I386, 0x1000, 0x1000, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE, 1);
+    opt32(pe)->DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size = 32;
+    m = load32(pe, n, &err);
+    CHECK(!m && err == ERROR_BAD_EXE_FORMAT, "PE32 with truncated COM dir Size=32: %p err %lu", m, err);
     if (m) FreeLibrary(m);
     /* native code: refused (SizeOfCode, entry point, executable section) */
     n = build_pe(pe, FALSE, IMAGE_FILE_MACHINE_I386, 0x1000, 0, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ, 0);
@@ -321,12 +414,15 @@ int main(void)
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     pLdrLoadDll = (void *)GetProcAddress(nt, "LdrLoadDll");
     pLdrUnloadDll = (void *)GetProcAddress(nt, "LdrUnloadDll");
+    pLdrRegisterDllNotification = (void *)GetProcAddress(nt, "LdrRegisterDllNotification");
+    pLdrUnregisterDllNotification = (void *)GetProcAddress(nt, "LdrUnregisterDllNotification");
     pNtCreateSection = (void *)GetProcAddress(nt, "NtCreateSection");
     pRtlGetLastNtStatus = (void *)GetProcAddress(nt, "RtlGetLastNtStatus");
     GetTempPathA(MAX_PATH, tmpdir);
     SetErrorMode(SEM_FAILCRITICALERRORS);
     test_headers_past_eof();
     test_ldr_status();
+    test_ldr_status_isolation();
 #ifdef _WIN64
     test_pe32_in_64bit();
 #else

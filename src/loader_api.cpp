@@ -51,21 +51,24 @@ static bool hooked_builtin_drop(tt_module *m)
 }
 static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
 {
+    load_init_status = 0;
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     DWORD err = 0;
-    load_init_status = 0;
+    NTSTATUS prev_img = image_status;
     image_status = 0;
     const char *prev_dir = load_dir;
     DWORD prev_flags = load_flags;
     load_dir = dir; load_flags = flags;
     tt_module *m = tt_load_library_impl(name, &err, true);
     load_dir = prev_dir; load_flags = prev_flags;
+    NTSTATUS cur_img = image_status;
+    image_status = prev_img;
     free(dir);
     if (!m) {
         TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
         tt_diag_note_fail("dll", name, err, caller ? caller : __builtin_return_address(0));
-        if (err == 193 && image_status) { load_init_status = (DWORD)image_status; tt_set_last_nt_error(image_status); }
-        else ldr_set_last_err(err);
+        if (err == 193 && cur_img) { load_init_status = (DWORD)cur_img; tt_set_last_nt_error(cur_img); }
+        else { load_init_status = 0; ldr_set_last_err(err); }
         return NULL;
     }
     /* For native DLLs, load_library_impl kept tt_loader_lock held across notify_dll(LOADED) -> DllMain so
@@ -282,6 +285,7 @@ static bool free_datafile(HMODULE h)
     return true;
 }
 static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *caller = nullptr) {
+    load_init_status = 0;
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
     /* Windows 26100 (oracle p10.ldr.loadex.*): no name, a file handle (reserved), a flag above 0x8000, or AS_DATAFILE
      * with AS_DATAFILE_EXCLUSIVE are ERROR_INVALID_PARAMETER; LOAD_PACKAGED_LIBRARY needs a package identity */
