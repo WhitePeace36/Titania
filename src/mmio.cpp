@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -1060,7 +1061,29 @@ static UINT rename_u8(const char *from, const char *to, const MMIOINFO_ *info, D
     (void)info; (void)flags;
     if (!from || !to) return MMIOERR_FILENOTFOUND;
     char *a = tt_win_to_unix(from), *b = tt_win_to_unix(to);
-    int r = a && b ? renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_NOREPLACE) : -1;
+    int r = -1;
+    if (a && b) {
+        r = renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_NOREPLACE);
+        if (r != 0 && (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP)) {
+            if (linkat(AT_FDCWD, a, AT_FDCWD, b, 0) == 0) {
+                if (unlink(a) == 0) {
+                    r = 0;
+                } else {
+                    int saved = errno;
+                    unlink(b);
+                    errno = saved;
+                    r = -1;
+                }
+            } else {
+                int le = errno;
+                if (le != EEXIST && le != ENOENT && le != ENOSPC && le != EROFS && le != EDQUOT) {
+                    struct stat st;
+                    if (lstat(b, &st) != 0 && errno == ENOENT)
+                        r = rename(a, b);
+                }
+            }
+        }
+    }
     free(a); free(b);
     return r ? MMIOERR_FILENOTFOUND : 0;
 }

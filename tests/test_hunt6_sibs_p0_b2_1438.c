@@ -360,24 +360,35 @@ static void test_combase_internal_spoof(void)
     typedef HRESULT (WINAPI *fn_create_aggid)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
     typedef HRESULT (WINAPI *fn_std_upd)(IUnknown *, DWORD);
     typedef HRESULT (WINAPI *fn_std_getpm)(IUnknown *, void **);
+    typedef HRESULT (WINAPI *fn_std_getiu)(IUnknown *, IUnknown **);
     typedef HRESULT (WINAPI *fn_agg_seth)(IUnknown *, IUnknown *);
+    typedef ULONG   (WINAPI *fn_agg_rel)(IUnknown *);
 
     fn_create_stdid pCreateStd = (fn_create_stdid)GetProcAddress(h, "InternalCreateIdentityHandler");
     fn_create_aggid pCreateAgg = (fn_create_aggid)GetProcAddress(h, "InternalCreateCAggId");
     fn_std_upd pStdUpd = (fn_std_upd)GetProcAddress(h, "InternalCStdIdentityUpdateFlags");
     fn_std_getpm pStdGetPM = (fn_std_getpm)GetProcAddress(h, "InternalCStdIdentityGetIProxyManager");
+    fn_std_getiu pStdGetIU = (fn_std_getiu)GetProcAddress(h, "InternalCStdIdentityGetInternalUnk");
     fn_agg_seth pAggSetH = (fn_agg_seth)GetProcAddress(h, "InternalCAggIdSetHandler");
+    fn_agg_rel pAggRel = (fn_agg_rel)GetProcAddress(h, "InternalCAggIdRelease");
 
-    if (pCreateStd && pStdUpd && pStdGetPM) {
+    void *vt_std = NULL, *vt_std_to = NULL, *vt_agg = NULL, *vt_agg_to = NULL;
+
+    if (pCreateStd && pStdUpd && pStdGetPM && pStdGetIU) {
         IUnknown *std_unk = NULL;
         CHECK_HR(pCreateStd(NULL, 0, NULL, 0, &IID_IUnknown, (void **)&std_unk), S_OK, "InternalCreateIdentityHandler");
         if (std_unk) {
+            vt_std = *(void **)std_unk;
             /* Real inner IUnknown and real IMarshal tear-off both accepted */
             CHECK_HR(pStdUpd(std_unk, 1), S_OK, "InternalCStdIdentityUpdateFlags(real inner)");
             IUnknown *pm = NULL;
             CHECK_HR(pStdGetPM(std_unk, (void **)&pm), S_OK, "InternalCStdIdentityGetIProxyManager");
             if (pm) {
+                vt_std_to = *(void **)pm;
                 CHECK_HR(pStdUpd(pm, 2), S_OK, "InternalCStdIdentityUpdateFlags(real tear-off)");
+                IUnknown *iu = NULL;
+                CHECK_HR(pStdGetIU(pm, &iu), S_OK, "InternalCStdIdentityGetInternalUnk(real tear-off)");
+                if (iu) IUnknown_Release(iu);
                 IUnknown_Release(pm);
             }
             /* Hostile QI spoof proxy must be rejected without touching std_unk's refcount */
@@ -387,20 +398,48 @@ static void test_combase_internal_spoof(void)
             IUnknown_Release(std_unk);
         }
     }
-    if (pCreateAgg && pAggSetH) {
+    if (pCreateAgg && pAggSetH && pAggRel) {
         IUnknown *agg_unk = NULL;
         CHECK_HR(pCreateAgg(&kCLSID_Dummy, 0, NULL, &IID_IUnknown, (void **)&agg_unk), S_OK, "InternalCreateCAggId");
         if (agg_unk) {
+            vt_agg = *(void **)agg_unk;
             IUnknown *agg_m = NULL;
             CHECK_HR(IUnknown_QueryInterface(agg_unk, &kIID_IMarshal_L, (void **)&agg_m), S_OK, "AggId QI IMarshal");
             if (agg_m) {
+                vt_agg_to = *(void **)agg_m;
                 CHECK_HR(pAggSetH(agg_m, NULL), S_OK, "InternalCAggIdSetHandler(real tear-off)");
                 IUnknown_Release(agg_m);
             }
             SpoofProxy sp = { &g_spoof_vtbl, 1, agg_unk };
             CHECK_HR(pAggSetH((IUnknown *)&sp, NULL), E_INVALIDARG, "InternalCAggIdSetHandler rejects spoof proxy");
             CHECK(refcount_of(agg_unk) == 1, "AggIdHandler refcount intact (1) after spoof attempt");
-            IUnknown_Release(agg_unk);
+            CHECK(pAggRel(agg_unk) == 0, "InternalCAggIdRelease(real agg_unk) drops last ref -> 0");
+        }
+    }
+
+    /* Forged vtable buffers for all 4 host classes must be rejected without invoking host vtable slots */
+    void *vtbls[4] = { vt_std, vt_std_to, vt_agg, vt_agg_to };
+    for (int i = 0; i < 4; i++) {
+        if (!vtbls[i]) continue;
+        struct { void *vtbl; BYTE pad[128]; } forged;
+        memset(&forged, 0xCC, sizeof(forged));
+        forged.vtbl = vtbls[i];
+        void *out_pm = (void *)(uintptr_t)0x1234;
+        IUnknown *out_iu = (IUnknown *)(uintptr_t)0x1234;
+        if (pStdGetPM) {
+            CHECK_HR(pStdGetPM((IUnknown *)&forged, &out_pm), E_INVALIDARG,
+                     "InternalCStdIdentityGetIProxyManager rejects forged host vtable");
+            CHECK(out_pm == NULL, "InternalCStdIdentityGetIProxyManager nulls out on forged vtable");
+        }
+        if (pStdGetIU) {
+            CHECK_HR(pStdGetIU((IUnknown *)&forged, &out_iu), E_INVALIDARG,
+                     "InternalCStdIdentityGetInternalUnk rejects forged host vtable");
+            CHECK(out_iu == NULL, "InternalCStdIdentityGetInternalUnk nulls out on forged vtable");
+        }
+        if (pAggRel) {
+            CHECK(pAggRel((IUnknown *)&forged) == 0,
+                  "InternalCAggIdRelease rejects forged host vtable -> 0 without invoking Release");
+            CHECK(forged.pad[0] == 0xCC, "InternalCAggIdRelease did not mutate forged buffer");
         }
     }
     FreeLibrary(h);

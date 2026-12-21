@@ -320,6 +320,20 @@ struct AggIdHandler;
 static pthread_mutex_t g_live_id_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, StdIdentityHandler *> g_live_std_ids;
 static std::unordered_map<const void *, AggIdHandler *> g_live_agg_ids;
+static void *g_std_id_vtbl = nullptr;
+static void *g_std_id_tearoff_vtbl = nullptr;
+static void *g_agg_id_vtbl = nullptr;
+static void *g_agg_id_tearoff_vtbl = nullptr;
+
+static bool is_own_id_vtbl(const void *p)
+{
+    void *vt = nullptr;
+    if (!p || !tt_peek_ptr(p, &vt) || !vt) return false;
+    return vt == __atomic_load_n(&g_std_id_vtbl, __ATOMIC_ACQUIRE) ||
+           vt == __atomic_load_n(&g_std_id_tearoff_vtbl, __ATOMIC_ACQUIRE) ||
+           vt == __atomic_load_n(&g_agg_id_vtbl, __ATOMIC_ACQUIRE) ||
+           vt == __atomic_load_n(&g_agg_id_tearoff_vtbl, __ATOMIC_ACQUIRE);
+}
 
 struct StdIdentityHandler final : tt::IUnknown {
     LONG refs = 1;
@@ -334,6 +348,8 @@ struct StdIdentityHandler final : tt::IUnknown {
         : outer(pUnkOuter), flags(fl), server_ctx(pCtx), apt_id(dwApt)
     {
         marshal_tearoff.owner = this;
+        __atomic_store_n(&g_std_id_vtbl, *(void **)static_cast<tt::IUnknown *>(this), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_std_id_tearoff_vtbl, *(void **)static_cast<IMarshal_ *>(&marshal_tearoff), __ATOMIC_RELEASE);
     }
 
     void publish()
@@ -540,6 +556,8 @@ struct AggIdHandler final : tt::IUnknown {
         : clsid(c), flags(fl), outer(pUnkOuter)
     {
         marshal_tearoff.owner = this;
+        __atomic_store_n(&g_agg_id_vtbl, *(void **)static_cast<tt::IUnknown *>(this), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_agg_id_tearoff_vtbl, *(void **)static_cast<IMarshal_ *>(&marshal_tearoff), __ATOMIC_RELEASE);
     }
 
     void publish()
@@ -1934,6 +1952,14 @@ static WINAPI void tt_InternalSetOleThunkWowPtr(void *pOleThunkWow)
 static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
 {
     if (!pAggId || !probe_com_obj(pAggId, 3)) return 0;
+    if (AggIdHandler *agg = acquire_agg_id(pAggId)) {
+        bool is_primary = (static_cast<const void *>(pAggId) == static_cast<const void *>(static_cast<tt::IUnknown *>(agg)));
+        agg->Release(); /* drop temporary pin before releasing caller's ref */
+        if (is_primary) return agg->Release();
+        tt::AppCall app;
+        return pAggId->Release();
+    }
+    if (is_own_id_vtbl(pAggId)) return 0;
     tt::AppCall app;
     return pAggId->Release();
 }
@@ -1967,6 +1993,7 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetIProxyManager(tt::IUnknown *pStd
         h->Release();
         return hr;
     }
+    if (is_own_id_vtbl(pStdId)) return E_INVALIDARG;
     tt::AppCall app;
     return pStdId->QueryInterface(IID_IMarshal_, ppProxyMgr);
 }
@@ -1981,6 +2008,7 @@ static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId
         *ppUnk = static_cast<tt::IUnknown *>(h);
         return S_OK;
     }
+    if (is_own_id_vtbl(pStdId)) return E_INVALIDARG;
     tt::AppCall app;
     return pStdId->QueryInterface(IID_IUnknown, (void **)ppUnk);
 }
