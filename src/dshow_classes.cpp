@@ -6423,17 +6423,97 @@ public:
         for (auto *op : act)
             op->deliver_new_segment(op->cur_pos_100ns_, op->stop_pos_100ns_, op->rate_);
         for (auto *op : act) {
+            LONG src_w = 0, src_h = 0, src_bpp = 0;
+            bool src_top_down = false, has_rgb_src = false;
+            uint64_t src_stride = 0;
+            if (op->is_video_) {
+                const BITMAPINFOHEADER_ *bih = ds::mt_bih(&op->mt_);
+                if (bih && bih->biCompression == 0 /* BI_RGB */ &&
+                    bih->biWidth > 0 && bih->biHeight != 0 && bih->biHeight != INT32_MIN &&
+                    (bih->biBitCount == 8 || bih->biBitCount == 16 || bih->biBitCount == 24 || bih->biBitCount == 32) &&
+                    tt_dib_stride((uint64_t)bih->biWidth, (uint32_t)bih->biBitCount, &src_stride) && src_stride > 0) {
+                    src_w = bih->biWidth;
+                    src_top_down = bih->biHeight < 0;
+                    src_h = src_top_down ? -bih->biHeight : bih->biHeight;
+                    src_bpp = bih->biBitCount;
+                    has_rgb_src = true;
+                }
+            }
+            bool has_dyn_fmt = false, dst_top_down = src_top_down;
+            LONG dst_w = src_w, dst_h = src_h;
+            uint64_t dst_stride = src_stride;
+            RECT dst_rc = { 0, 0, src_w, src_h };
             for (const auto &pkt : op->packets_) {
                 if (__atomic_load_n(&self->stop_worker_, __ATOMIC_ACQUIRE)) break;
                 if (!op->alloc_) break;
                 IMediaSample_ *s = nullptr;
                 if (op->alloc_->GetBuffer(&s, nullptr, nullptr, 0) < 0 || !s) break;
+                /* Downstream allocators (e.g. DirectDrawMediaStream's direct-surface allocator) attach
+                 * a top-down / pitched VIDEOINFO via GetMediaType on the first sample of a surface. */
+                if (has_rgb_src) {
+                    AM_MEDIA_TYPE *dmt = nullptr;
+                    if (s->GetMediaType(&dmt) == S_OK && dmt && tt_mem_readable(dmt, sizeof(*dmt))) {
+                        const BITMAPINFOHEADER_ *dbih = ds::mt_bih(dmt);
+                        uint64_t dstride = 0;
+                        if (dbih && dbih->biWidth > 0 && dbih->biHeight != 0 && dbih->biHeight != INT32_MIN &&
+                            dbih->biBitCount == src_bpp &&
+                            tt_dib_stride((uint64_t)dbih->biWidth, (uint32_t)dbih->biBitCount, &dstride) && dstride > 0) {
+                            dst_top_down = dbih->biHeight < 0;
+                            dst_w = dbih->biWidth;
+                            dst_h = dst_top_down ? -dbih->biHeight : dbih->biHeight;
+                            dst_stride = dstride;
+                            if (dmt->formattype == FORMAT_VideoInfo && dmt->pbFormat &&
+                                dmt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+                                tt_mem_readable(dmt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
+                                const auto *dvih = (const VIDEOINFOHEADER_ *)dmt->pbFormat;
+                                if (dvih->rcTarget.right > dvih->rcTarget.left && dvih->rcTarget.bottom > dvih->rcTarget.top)
+                                    dst_rc = dvih->rcTarget;
+                                else
+                                    dst_rc = { 0, 0, dst_w, dst_h };
+                            } else {
+                                dst_rc = { 0, 0, dst_w, dst_h };
+                            }
+                            has_dyn_fmt = true;
+                        }
+                        ds::mt_free(dmt);
+                        tt_CoTaskMemFree(dmt);
+                    }
+                }
                 BYTE *dst = nullptr;
                 LONG cap = s->GetSize();
                 LONG len = (LONG)pkt.data.size();
                 if (len > cap) len = cap;
-                if (len > 0 && s->GetPointer(&dst) >= 0 && dst) memcpy(dst, pkt.data.data(), (size_t)len);
-                s->SetActualDataLength(len);
+                if (has_dyn_fmt && (dst_top_down != src_top_down || dst_stride != src_stride || dst_rc.left > 0 || dst_rc.top > 0) &&
+                    cap > 0 && s->GetPointer(&dst) >= 0 && dst) {
+                    LONG off_x = dst_rc.left > 0 ? dst_rc.left : 0;
+                    LONG off_y = dst_rc.top > 0 ? dst_rc.top : 0;
+                    LONG rc_w = (dst_rc.right > off_x) ? (dst_rc.right - off_x) : dst_w;
+                    LONG rc_h = (dst_rc.bottom > off_y) ? (dst_rc.bottom - off_y) : dst_h;
+                    LONG avail_w = dst_w > off_x ? (dst_w - off_x) : 0;
+                    LONG avail_h = dst_h > off_y ? (dst_h - off_y) : 0;
+                    LONG copy_w = src_w < rc_w ? src_w : rc_w;
+                    if (copy_w > avail_w) copy_w = avail_w;
+                    LONG copy_h = src_h < rc_h ? src_h : rc_h;
+                    if (copy_h > avail_h) copy_h = avail_h;
+                    uint64_t bpp_bytes = (uint64_t)(src_bpp / 8);
+                    uint64_t row_bytes = (copy_w > 0) ? (uint64_t)copy_w * bpp_bytes : 0;
+                    uint64_t dst_x_off = (uint64_t)off_x * bpp_bytes;
+                    if (row_bytes > 0 && row_bytes <= src_stride && dst_x_off <= dst_stride && row_bytes <= dst_stride - dst_x_off) {
+                        bool flip = (dst_top_down != src_top_down);
+                        for (LONG y = 0; y < copy_h; ++y) {
+                            LONG sy = flip ? (src_h - 1 - y) : y;
+                            uint64_t soff = (uint64_t)sy * src_stride;
+                            uint64_t doff = (uint64_t)(off_y + y) * dst_stride + dst_x_off;
+                            if (soff <= pkt.data.size() && row_bytes <= pkt.data.size() - soff &&
+                                doff <= (uint64_t)cap && row_bytes <= (uint64_t)cap - doff)
+                                memcpy(dst + (size_t)doff, pkt.data.data() + (size_t)soff, (size_t)row_bytes);
+                        }
+                    }
+                    s->SetActualDataLength(cap);
+                } else {
+                    if (len > 0 && s->GetPointer(&dst) >= 0 && dst) memcpy(dst, pkt.data.data(), (size_t)len);
+                    s->SetActualDataLength(len);
+                }
                 if (pkt.has_time) {
                     REFERENCE_TIME st = pkt.start, en = pkt.stop;
                     s->SetTime(&st, &en);
@@ -8175,7 +8255,7 @@ public:
     /* the sample path, under *lock_: Update queues stream samples, Receive fills them */
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     FILTER_STATE state_ = State_Stopped;
-    bool eos_ = false, flushing_ = false;
+    bool eos_ = false, eos_notified_ = false, flushing_ = false;
     REFERENCE_TIME seg_start_ = 0;
     std::vector<AMQueuedSample *> updates_;   /* not referenced: a released sample unqueues itself */
     struct Recv { IMediaSample_ *s; const BYTE *p; DWORD len, pos; REFERENCE_TIME start; };
@@ -8347,8 +8427,14 @@ public:
     {
         std::vector<IMediaSample_ *> rel;
         pthread_mutex_lock(lock_);
-        if (st == State_Stopped) flush_recvs_locked(rel);
-        if (state_ == State_Stopped) eos_ = false;
+        if (st == State_Stopped) {
+            flush_recvs_locked(rel);
+            eos_notified_ = false;
+        }
+        if (state_ == State_Stopped) {
+            eos_ = false;
+            eos_notified_ = false;
+        }
         state_ = st;
         pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(lock_);
@@ -8669,6 +8755,8 @@ public:
             return E_FAIL;
         }
         eos_ = true;
+        bool notify_filter = (state_ != State_Stopped);
+        if (notify_filter) eos_notified_ = true;
         if (is_audio()) {
             process_audio_locked(rel);
         } else {
@@ -8677,9 +8765,11 @@ public:
         pthread_mutex_unlock(lock_);
         release_all(rel);
         /* outside lock_: the filter takes its lock and then the streams' (SetState) */
-        if (IMediaStreamFilter_ *f = filter()) {
-            f->EndOfStream();
-            f->Release();
+        if (notify_filter) {
+            if (IMediaStreamFilter_ *f = filter()) {
+                f->EndOfStream();
+                f->Release();
+            }
         }
         return S_OK;
     }
@@ -8687,9 +8777,10 @@ public:
     {
         std::vector<IMediaSample_ *> rel;
         pthread_mutex_lock(lock_);
-        bool cancel_eos = eos_;
+        bool cancel_eos = eos_notified_;
         flushing_ = true;
         eos_ = false;
+        eos_notified_ = false;
         flush_recvs_locked(rel);
         pthread_cond_broadcast(&cv_);
         pthread_mutex_unlock(lock_);

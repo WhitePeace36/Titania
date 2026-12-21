@@ -3172,6 +3172,7 @@ run "test_hunt6_sibs_batch3_1438 (Wave 1438: Hunt-6 Siblings Batch 3 — BM_CLIC
 run "hunt6_wave_m_1439 (Hunt-6 Wave M: PEB CWD, 0-XMM ntdll leaves, schannel SecBufferDesc snapshot, xinput/rpcrt4/debugapi/threadpool/suspend siblings, normaliz)" "TEST_HUNT6_WAVE_M_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_m_1439.exe
 run "hunt6_wave_n_1439 (Hunt-6 Wave N: PEB StdHandles, CopyFileExW ABA, TreeView vis cache, ORPC run_in UAF/deadlock, ole32 FillLockBytes, COM AppCall)" "TEST_HUNT6_WAVE_N_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_hunt6_wave_n_1439.exe
 run "test_conf_phase1_wave_o_1439 (Wave O 1439: Win11 26100 kernel32:loader + wintypes conformance burn-down)" "TEST_CONF_PHASE1_WAVE_O_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_conf_phase1_wave_o_1439.exe
+run "wave_s_conf_media_gl_1439 (Wave S: amstream PullSplitter DDAllocatorSample dynamic GetMediaType upright flip + subrect/pitch + stopped EOS/flush eos_count_ isolation + Receive stopped parity)" "WAVE_S_CONF_MEDIA_GL_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_s_conf_media_gl_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
