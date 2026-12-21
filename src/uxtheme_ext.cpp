@@ -46,6 +46,7 @@ static int32_t g_theme_enabled = 1;
 static DWORD g_theme_app_props = 0x3u; /* STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS */
 static pthread_mutex_t g_ux_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, DWORD> g_wta_nc_flags;
+static uint32_t g_wta_nc_live = 0;
 
 template <class F> F ux_fn(void **slot, const char *dll, const char *name)
 {
@@ -804,6 +805,7 @@ static WINAPI HRESULT tt_SetWindowThemeAttribute(HWND hwnd, DWORD eAttribute, vo
     tt::ScopedLock l(g_ux_ext_lock);
     DWORD &cur = g_wta_nc_flags[hwnd];
     cur = (cur & ~opt->dwMask) | (opt->dwFlags & opt->dwMask);
+    __atomic_store_n(&g_wta_nc_live, 1u, __ATOMIC_RELEASE);
     return UX_S_OK;
 }
 
@@ -851,6 +853,8 @@ static WINAPI DWORD tt_GetImmersiveUserColorSetPreference(BOOL bForceCheckRegist
 static int32_t g_preferred_app_mode = 0;   /* PreferredAppMode: 0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight */
 static pthread_mutex_t g_dark_hwnd_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, bool> g_dark_hwnds;
+static uint32_t g_dark_hwnds_live = 0;
+static uint32_t g_pan_hwnds_live = 0;
 
 static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
 {
@@ -865,6 +869,7 @@ static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
     } else {
         g_dark_hwnds.erase(hWnd);
     }
+    __atomic_store_n(&g_dark_hwnds_live, g_dark_hwnds.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_dark_hwnd_mu);
     return TRUE;
 }
@@ -1004,9 +1009,21 @@ static std::unordered_map<HWND, PanState_> g_pan_hwnds;
 extern "C" void tt_uxtheme_ext_window_destroyed(HWND h)
 {
     if (!h) return;
-    { tt::ScopedLock l(g_ux_ext_lock); g_wta_nc_flags.erase(h); }
-    { tt::ScopedLock l(g_dark_hwnd_mu); g_dark_hwnds.erase(h); }
-    { tt::ScopedLock l(g_pan_mu); g_pan_hwnds.erase(h); }
+    if (__atomic_load_n(&g_wta_nc_live, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(g_ux_ext_lock);
+        g_wta_nc_flags.erase(h);
+        __atomic_store_n(&g_wta_nc_live, g_wta_nc_flags.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&g_dark_hwnds_live, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(g_dark_hwnd_mu);
+        g_dark_hwnds.erase(h);
+        __atomic_store_n(&g_dark_hwnds_live, g_dark_hwnds.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&g_pan_hwnds_live, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(g_pan_mu);
+        g_pan_hwnds.erase(h);
+        __atomic_store_n(&g_pan_hwnds_live, g_pan_hwnds.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+    }
 }
 
 static WINAPI BOOL tt_BeginPanningFeedback(HWND hwnd)
@@ -1018,6 +1035,7 @@ static WINAPI BOOL tt_BeginPanningFeedback(HWND hwnd)
             it = tt_window_get(it->first) ? std::next(it) : g_pan_hwnds.erase(it);
     }
     g_pan_hwnds[hwnd] = { 0, 0, FALSE };
+    __atomic_store_n(&g_pan_hwnds_live, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pan_mu);
     return TRUE;
 }
@@ -1042,6 +1060,7 @@ static WINAPI BOOL tt_EndPanningFeedback(HWND hwnd, BOOL fAnimateBack)
     if (!hwnd) return FALSE;
     pthread_mutex_lock(&g_pan_mu);
     size_t erased = g_pan_hwnds.erase(hwnd);
+    __atomic_store_n(&g_pan_hwnds_live, g_pan_hwnds.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pan_mu);
     return erased ? TRUE : FALSE;
 }

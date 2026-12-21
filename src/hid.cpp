@@ -30,6 +30,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <linux/hidraw.h>
+#include <deque>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -1451,7 +1452,7 @@ struct tt_hidh {
     uint32_t nbuf, head, count;
     using apc_t = void (WINAPI *)(DWORD, DWORD, void *);
     struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; apc_t apc; tt_thread *apc_th; };
-    std::vector<pend> pending;
+    std::deque<pend> pending;
     struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
     std::vector<sync *> syncs;
     bool dead, stop;
@@ -1512,7 +1513,7 @@ static void *reader(void *arg)
         pthread_mutex_lock(&h->m);
         if (!h->pending.empty()) {
             tt_hidh::pend p = h->pending.front();
-            h->pending.erase(h->pending.begin());
+            h->pending.pop_front();
             h->in_flight++;
             pthread_mutex_unlock(&h->m);
             if (tt_poke_copy(p.buf, buf.data(), L))
@@ -1532,7 +1533,7 @@ static void *reader(void *arg)
     }
     pthread_mutex_lock(&h->m);
     h->dead = true;
-    std::vector<tt_hidh::pend> left;
+    std::deque<tt_hidh::pend> left;
     left.swap(h->pending);
     bool stopping = h->stop;
     if (!left.empty()) h->in_flight++;

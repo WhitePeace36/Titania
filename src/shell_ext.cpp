@@ -25,6 +25,7 @@
 #include <time.h>
 #include <wctype.h>
 #include <new>
+#include <deque>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -4416,11 +4417,13 @@ const AccTextEntry *state_entry_for_bit(DWORD bit)
 /* LresultFromObject / ObjectFromLresult: marshalled OBJREF bytes (cross-process via per-user dir,
  * with in-process fallback when runtime dir is unavailable). */
 struct AccLresEntry {
-    LRESULT token;
     std::vector<uint8_t> data;
+    uint64_t seq;
 };
 pthread_mutex_t acc_lres_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<AccLresEntry> acc_lres_table;
+std::unordered_map<LRESULT, AccLresEntry> acc_lres_table;
+std::deque<std::pair<LRESULT, uint64_t>> acc_lres_fifo;
+uint64_t acc_lres_seq = 0;
 uint32_t acc_lres_next = 0;
 
 std::string acc_lres_dir()
@@ -5105,11 +5108,23 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
             }
         }
         if (dir.empty()) {
-            bool used = false;
-            for (const auto &e : acc_lres_table) if (e.token == (LRESULT)cand) { used = true; break; }
-            if (!used) {
-                if (acc_lres_table.size() >= 4096) acc_lres_table.erase(acc_lres_table.begin());
-                acc_lres_table.push_back({ (LRESULT)cand, std::move(bytes) });
+            if (!acc_lres_table.count((LRESULT)cand)) {
+                while (acc_lres_table.size() >= 4096 && !acc_lres_fifo.empty()) {
+                    auto front = acc_lres_fifo.front();
+                    acc_lres_fifo.pop_front();
+                    auto eit = acc_lres_table.find(front.first);
+                    if (eit != acc_lres_table.end() && eit->second.seq == front.second)
+                        acc_lres_table.erase(eit);
+                }
+                while (acc_lres_fifo.size() >= 8192) {
+                    auto front = acc_lres_fifo.front();
+                    auto eit = acc_lres_table.find(front.first);
+                    if (eit != acc_lres_table.end() && eit->second.seq == front.second) break;
+                    acc_lres_fifo.pop_front();
+                }
+                uint64_t seq = ++acc_lres_seq;
+                acc_lres_table.emplace((LRESULT)cand, AccLresEntry{ std::move(bytes), seq });
+                acc_lres_fifo.push_back({ (LRESULT)cand, seq });
                 tok = cand;
                 break;
             }
@@ -5131,13 +5146,11 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     std::vector<uint8_t> bytes;
     bool found = false;
     pthread_mutex_lock(&acc_lres_lock);
-    for (auto it = acc_lres_table.begin(); it != acc_lres_table.end(); ++it) {
-        if (it->token == lResult) {
-            bytes = std::move(it->data);
-            acc_lres_table.erase(it);
-            found = true;
-            break;
-        }
+    auto it = acc_lres_table.find(lResult);
+    if (it != acc_lres_table.end()) {
+        bytes = std::move(it->second.data);
+        acc_lres_table.erase(it);
+        found = true;
     }
     pthread_mutex_unlock(&acc_lres_lock);
 

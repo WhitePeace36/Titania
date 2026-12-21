@@ -489,7 +489,7 @@ enum { DXGI_FORMAT_B8G8R8A8_UNORM = 87 };
 /* ------------------------------------------------------------------ state: one non-recursive lock for all of it
  * (COM releases of dcomp objects stay outside the lock so destructors can take it cleanly and idle_cv waits never hold depth > 1) */
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-struct Lock { Lock() { pthread_mutex_lock(&lock); } ~Lock() { pthread_mutex_unlock(&lock); } };
+struct Lock : tt::ScopedLock { Lock() : tt::ScopedLock(lock) {} };
 pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;   /* a target's present is over (Target::presenting) */
 struct timespec in_ms(int ms) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); t.tv_nsec += ms * 1000000L; t.tv_sec += t.tv_nsec / 1000000000; t.tv_nsec %= 1000000000; return t; }
 

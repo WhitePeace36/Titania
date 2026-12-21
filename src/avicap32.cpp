@@ -353,16 +353,18 @@ struct CapWindowState {
 
 static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, CapWindowState *> g_cap_windows;
+static uint32_t g_cap_windows_live = 0;
 
 extern "C" void tt_avicap32_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&g_cap_windows_live, __ATOMIC_ACQUIRE)) return;
     CapWindowState *st = nullptr;
     pthread_mutex_lock(&g_cap_lock);
     auto it = g_cap_windows.find(h);
     if (it != g_cap_windows.end()) {
         st = it->second;
         g_cap_windows.erase(it);
+        __atomic_store_n(&g_cap_windows_live, g_cap_windows.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_cap_lock);
     delete st;
@@ -377,6 +379,7 @@ static CapWindowState *get_or_create_state_locked(HWND hwnd)
     CapWindowState *st = new (std::nothrow) CapWindowState();
     if (!st) return nullptr;
     g_cap_windows[hwnd] = st;
+    __atomic_store_n(&g_cap_windows_live, 1u, __ATOMIC_RELEASE);
     return st;
 }
 
@@ -403,6 +406,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (it != g_cap_windows.end()) {
             st = it->second;
             g_cap_windows.erase(it);
+            __atomic_store_n(&g_cap_windows_live, g_cap_windows.empty() ? 0u : 1u, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&g_cap_lock);
         delete st;

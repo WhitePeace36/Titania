@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/guid.h"
 #include "netlist.h"
+#include <deque>
 
 /* ------------------------------------------------------------------ Winsock 1.1 leftovers, A variants, wsock32 */
 
@@ -50,7 +51,7 @@ struct post_item { ws_post_fn fn; HWND h; UINT msg; WPARAM wp; LPARAM lp; };
 ws_post_fn post_routine;   /* atomic */
 pthread_mutex_t post_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t post_cv = PTHREAD_COND_INITIALIZER;
-std::vector<post_item> post_queue;
+std::deque<post_item> post_queue;
 bool post_thread_up;
 }
 static WINAPI DWORD post_thread_main(void *)
@@ -59,7 +60,7 @@ static WINAPI DWORD post_thread_main(void *)
         pthread_mutex_lock(&post_lock);
         while (post_queue.empty()) pthread_cond_wait(&post_cv, &post_lock);
         post_item it = post_queue.front();
-        post_queue.erase(post_queue.begin());
+        post_queue.pop_front();
         pthread_mutex_unlock(&post_lock);
         it.fn(it.h, it.msg, it.wp, it.lp);
     }

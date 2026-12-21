@@ -26,19 +26,6 @@ static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
 struct zlist { tt_window *first = nullptr, *last = nullptr; };
 static zlist top_zlist, msg_zlist;                 /* protected by win_lock */
 static std::unordered_map<HWND, zlist> foreign_zlists; /* protected by win_lock */
-static DWORD g_cached_pid = 0;
-
-static WINAPI __attribute__((noinline, cold)) DWORD get_cached_pid_slow(void)
-{
-    DWORD p = (DWORD)getpid();
-    __atomic_store_n(&g_cached_pid, p, __ATOMIC_RELEASE);
-    return p;
-}
-static inline DWORD cached_pid(void)
-{
-    DWORD p = __atomic_load_n(&g_cached_pid, __ATOMIC_RELAXED);
-    return __builtin_expect(p != 0, 1) ? p : get_cached_pid_slow();
-}
 
 static bool zlist_endpoints_locked(HWND parent, bool msg_only, tt_window **zp_out, uint8_t *kind_out,
                                    tt_window ***first_out, tt_window ***last_out, bool create)
@@ -279,7 +266,7 @@ static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = N
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     if (!src) src = me;
     DWORD tid = src ? (DWORD)src->tid : 0, time = msg_time();
-    wev_local(ev, h, obj, child, tid, time, false, (uint32_t)getpid(), me);
+    wev_local(ev, h, obj, child, tid, time, false, (uint32_t)tt_self_pid(), me);
     std::vector<pid_t> pids;
     tt_wev_targets(ev, tid, &pids);
     if (pids.empty()) return;
@@ -305,7 +292,7 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void 
     if ((flags & WINEVENT_INCONTEXT_) && !mod) { tt_set_last_error(1428 /* ERROR_HOOK_NEEDS_HMOD */); return NULL; }
     if (min > max) { tt_set_last_error(1426 /* ERROR_INVALID_HOOK_FILTER */); return NULL; }
     if (!fn) { tt_set_last_error(1427 /* ERROR_INVALID_FILTER_PROC */); return NULL; }
-    if (idthread && (!idproc || idproc == (DWORD)getpid())) {
+    if (idthread && (!idproc || idproc == tt_self_pid())) {
         bool live = false;
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {
@@ -321,7 +308,7 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void 
     k->owner = tt_ensure_thread(); k->owner_tid = (DWORD)k->owner->tid;
     tt_thread_pin(k->owner);   /* (its callbacks are queued to it) */
     /* other processes' events: only a hook that can hear them is in the session's table */
-    k->slot = idproc != (DWORD)getpid() ? tt_wev_register(min, max, idproc, idthread, flags) : -1;
+    k->slot = idproc != tt_self_pid() ? tt_wev_register(min, max, idproc, idthread, flags) : -1;
     pthread_mutex_lock(&wehook_lock);
     k->next = wehooks; wehooks = k;
     __atomic_add_fetch(&wehooks_live, 1, __ATOMIC_RELEASE);
@@ -366,7 +353,7 @@ static WINAPI BOOL tt_IsWinEventHookInstalled(DWORD ev)
     if (__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&wehook_lock);
         for (tt_wehook *k = wehooks; k; k = k->next)
-            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == (DWORD)getpid())
+            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == tt_self_pid())
                 && (!k->idthread || k->idthread == tid)) { pthread_mutex_unlock(&wehook_lock); return TRUE; }
         pthread_mutex_unlock(&wehook_lock);
     }
@@ -2422,7 +2409,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id
 {
     if (h == tt_GetDesktopWindow() || h == message_window()) {
         if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
-            DWORD p = cached_pid();
+            DWORD p = tt_self_pid();
             memcpy(pid, &p, sizeof p);
         }
         return (DWORD)tt_ensure_thread()->tid;
@@ -2436,7 +2423,7 @@ static WINAPI TT_NOSP DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
 {
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return get_window_thread_process_id_cold(h, pid);
-    if (pid) *pid = cached_pid();
+    if (pid) *pid = tt_self_pid();
     return (DWORD)w->thread->tid;
 }
 

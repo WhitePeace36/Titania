@@ -21,6 +21,7 @@
 #include <cfloat>
 #include <cmath>
 #include <algorithm>
+#include <unordered_map>
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
@@ -3582,18 +3583,26 @@ struct CB10 { virtual HRESULT WINAPI GetDesc(void *); virtual Var10 *WINAPI GetV
               Refl10 *owner; Refl11CB *in; };
 struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     Refl11 *in;
-    std::vector<void *> wrappers;   /* CB10 / Var10 / Type10, freed with this object */
-    std::vector<void *> inner;      /* the D3D11 object each wraps */
-    explicit Refl10(Refl11 *r) : in(r) {}
-    ~Refl10() { for (void *w : wrappers) ::operator delete(w); in->Release(); }
+    std::unordered_map<void *, void *> wrappers;   /* inner D3D11 object -> CB10 / Var10 / Type10 wrapper */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    explicit Refl10(Refl11 *r) : in(r) {}
+    ~Refl10() {
+        for (auto &kv : wrappers) ::operator delete(kv.second);
+        wrappers.clear();
+        pthread_mutex_destroy(&lock);
+        in->Release();
+    }
     template <class W, class I> W *wrap(I *i)
     {
         if (!i) return nullptr;
         pthread_mutex_lock(&lock);
-        W *w = nullptr;
-        for (size_t k = 0; k < inner.size() && !w; k++) if (inner[k] == i) w = (W *)wrappers[k];
-        if (!w && (w = new (std::nothrow) W())) { w->owner = this; w->in = i; wrappers.push_back(w); inner.push_back(i); }
+        auto it = wrappers.find((void *)i);
+        W *w = (it != wrappers.end()) ? (W *)it->second : nullptr;
+        if (!w && (w = new (std::nothrow) W())) {
+            w->owner = this;
+            w->in = i;
+            wrappers.emplace((void *)i, (void *)w);
+        }
         pthread_mutex_unlock(&lock);
         return w;
     }

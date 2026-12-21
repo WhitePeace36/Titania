@@ -8,6 +8,7 @@
  * entry point, 5 the entry point failed. Without /s the result is a message box (headless Titania logs it).
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/k32_alloc.h"
 #include <string>
 #include <vector>
@@ -19,7 +20,8 @@ typedef std::basic_string<char16_t> ustr;
 
 bool opt_eq(const WCHAR *a, const char *b)
 {
-    for (; *a && *b; a++, b++) if (tolower(*a < 128 ? (int)*a : 0) != tolower((unsigned char)*b)) return false;
+    for (; *a && *b; a++, b++)
+        if ((*a < 128 ? tt_ascii_tolower((uint32_t)*a) : 0u) != tt_ascii_tolower((unsigned char)*b)) return false;
     return !*a && !*b;
 }
 void message(bool silent, UINT icon, const char *fmt, const char *dll, DWORD code = 0)

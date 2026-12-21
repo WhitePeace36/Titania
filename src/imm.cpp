@@ -23,6 +23,7 @@
 #include "user.h"
 #include "util/k32_alloc.h"
 #include "xwindow.h"
+#include <list>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -167,10 +168,58 @@ std::unordered_set<DWORD> registered_ime_hkls;  /* explicitly registered IME HKL
 std::unordered_map<DWORD, installed_ime> installed_imes;
 std::vector<reg_word> registered_words;
 std::unordered_map<DWORD, ime_wnd_state> ime_windows;   /* ImmGetDefaultIMEWnd + UI child per thread */
-std::unordered_map<DWORD, void *> active_ime_layouts; /* ImmActivateLayout per thread */
+std::list<DWORD> active_ime_layouts_lru;
+std::unordered_map<DWORD, std::pair<void *, std::list<DWORD>::iterator>> active_ime_layouts; /* ImmActivateLayout per thread */
 DWORD g_ctf_toolbar_state = 0;
 HWND ti_wanted_top = nullptr;   /* toplevel HWND currently requesting Wayland text-input-v3 (under imm_lock) */
 std::unordered_set<DWORD> creating_ime_tids;   /* threads currently creating an IME / IME UI window (under imm_lock) */
+std::unordered_map<HWND, BOOL> g_winnls_enabled;
+std::list<HWND> g_console_ime_lru;
+std::unordered_map<HWND, std::pair<BOOL, std::list<HWND>::iterator>> g_console_ime_active;
+uint32_t g_ime_windows_live = 0;      /* atomic non-empty flag for ime_windows (under imm_lock) */
+uint32_t g_imm_hwnd_state_live = 0;   /* atomic flag for assoc|g_winnls_enabled|g_console_ime_active|ti_wanted_top */
+
+static inline void imm_sync_ime_windows_locked()
+{
+    __atomic_store_n(&g_ime_windows_live, ime_windows.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+}
+static inline void imm_sync_hwnd_state_locked()
+{
+    uint32_t live = (!assoc.empty() || !g_winnls_enabled.empty() ||
+                     !g_console_ime_active.empty() || ti_wanted_top != nullptr) ? 1u : 0u;
+    __atomic_store_n(&g_imm_hwnd_state_live, live, __ATOMIC_RELEASE);
+}
+static inline void active_ime_layout_put_locked(DWORD tid, void *hkl)
+{
+    auto it = active_ime_layouts.find(tid);
+    if (it != active_ime_layouts.end()) {
+        it->second.first = hkl;
+        active_ime_layouts_lru.splice(active_ime_layouts_lru.end(), active_ime_layouts_lru, it->second.second);
+        return;
+    }
+    if (active_ime_layouts.size() >= 4096 && !active_ime_layouts_lru.empty()) {
+        active_ime_layouts.erase(active_ime_layouts_lru.front());
+        active_ime_layouts_lru.pop_front();
+    }
+    active_ime_layouts_lru.push_back(tid);
+    active_ime_layouts.emplace(tid, std::make_pair(hkl, std::prev(active_ime_layouts_lru.end())));
+}
+static inline void active_ime_layout_erase_locked(DWORD tid)
+{
+    auto it = active_ime_layouts.find(tid);
+    if (it != active_ime_layouts.end()) {
+        active_ime_layouts_lru.erase(it->second.second);
+        active_ime_layouts.erase(it);
+    }
+}
+static inline void console_ime_erase_locked(HWND h)
+{
+    auto it = g_console_ime_active.find(h);
+    if (it != g_console_ime_active.end()) {
+        g_console_ime_lru.erase(it->second.second);
+        g_console_ime_active.erase(it);
+    }
+}
 
 void delete_imc(imc *del);
 void ensure_imc_imccs_locked(imc *p);
@@ -383,7 +432,7 @@ void sync_text_input(HWND h)
                 enable = true;
         }
     }
-    { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? top_hwnd : nullptr; }
+    { tt::ScopedLock l(imm_lock); ti_wanted_top = enable ? top_hwnd : nullptr; imm_sync_hwnd_state_locked(); }
     tt_wl_text_input_enable(top ? top->wl : nullptr, enable);
     tt_set_last_error(saved_err);
 }
@@ -549,6 +598,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
             st.def_wnd = ime;
             def_h = default_imc_for_locked(tid);
             st.ui_himc = def_h;
+            imm_sync_ime_windows_locked();
         }
         sync_ime_ui_window(tid, cur_hkl);
     }
@@ -565,6 +615,7 @@ static void destroy_thread_ime_wnd(DWORD tid)
             def = it->second.def_wnd;
             ui = it->second.ui_wnd;
             ime_windows.erase(it);
+            imm_sync_ime_windows_locked();
         }
     }
     DWORD saved_err = tt_get_last_error();
@@ -598,7 +649,11 @@ bool tt_imm_thread_has_window(void)
     DWORD tid = current_tid();
     if (thread_disabled(tid)) return false;   /* (no IME there) */
     HWND ime = nullptr;
-    { tt::ScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ime = it->second.def_wnd; }
+    if (__atomic_load_n(&g_ime_windows_live, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(imm_lock);
+        auto it = ime_windows.find(tid);
+        if (it != ime_windows.end()) ime = it->second.def_wnd;
+    }
     return tt_thread_has_window(ime);
 }
 /* user32: w is activated, on its own thread: IMM initialises COM there (misc.cpp) */
@@ -614,11 +669,16 @@ void tt_imm_window_destroyed(bool on_thread_exit)
 {
     DWORD tid = current_tid();
     HWND ime = nullptr;
-    { tt::ScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ime = it->second.def_wnd; }
+    if (__atomic_load_n(&g_ime_windows_live, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(imm_lock);
+        auto it = ime_windows.find(tid);
+        if (it != ime_windows.end()) ime = it->second.def_wnd;
+    }
     if (ime && !tt_thread_has_window(ime)) {
         if (on_thread_exit) {
             tt::ScopedLock l(imm_lock);
             ime_windows.erase(tid);
+            imm_sync_ime_windows_locked();
         } else {
             destroy_thread_ime_wnd(tid);
         }
@@ -836,6 +896,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
             }
         }
         if (focus_changed) update_ui_himc_locked(hwnd_tid(f), focus_new);
+        imm_sync_hwnd_state_locked();
     }
     if (focus_changed && notify) {
         if (focus_old) tt_ImmSetActiveContext(f, focus_old, FALSE);
@@ -871,6 +932,7 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
         auto it = assoc.find(h);
         old = (it != assoc.end()) ? it->second : def;
         assoc[h] = c;
+        imm_sync_hwnd_state_locked();
     }
     if (h == focus_window() && old != c) {
         {
@@ -3076,9 +3138,7 @@ static WINAPI BOOL tt_ImmActivateLayout(void *hkl)
     if (prev == hkl) return TRUE;
     {
         tt::ScopedLock l(imm_lock);
-        if (active_ime_layouts.size() >= 4096 && !active_ime_layouts.count(tid))
-            active_ime_layouts.erase(active_ime_layouts.begin());
-        active_ime_layouts[tid] = hkl;
+        active_ime_layout_put_locked(tid, hkl);
     }
     bool has_wnd = false;
     {
@@ -3095,7 +3155,7 @@ static WINAPI BOOL tt_ImmFreeLayout(void *hkl)
     HINSTANCE to_free = nullptr;
     {
         tt::ScopedLock l(imm_lock);
-        active_ime_layouts.erase(current_tid());
+        active_ime_layout_erase_locked(current_tid());
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) {
             it->second.pinned = false;
@@ -3364,7 +3424,6 @@ std::unordered_map<DWORD, hotkey_rec> g_hotkeys;
 DWORD g_ctf_compat_flags = 0;
 thread_local BOOL g_ctf_cicero_started = FALSE;
 thread_local int g_ctf_coinit_skip = 0;
-std::unordered_map<HWND, BOOL> g_winnls_enabled;
 } /* anonymous namespace */
 
 static WINAPI BOOL tt_ImmGetHotKey(DWORD dwHotKeyID, UINT *lpuModifiers, UINT *lpuVKey, void **lphKL)
@@ -3589,6 +3648,7 @@ static WINAPI BOOL tt_ImmWINNLSEnableIME(HWND hWnd, BOOL bEnable)
     auto it = g_winnls_enabled.find(hWnd);
     if (it != g_winnls_enabled.end()) prev = it->second;
     g_winnls_enabled[hWnd] = bEnable ? TRUE : FALSE;
+    imm_sync_hwnd_state_locked();
     return prev;
 }
 
@@ -3652,18 +3712,18 @@ struct IMEDPI_ {
 static_assert(sizeof(IMEDPI_) >= 160, "IMEDPI_ full layout size");
 static std::unordered_map<void *, IMEDPI_ *> g_ime_dpis;
 static std::unordered_set<HINSTANCE> g_imm_clients;
-static std::unordered_map<HWND, BOOL> g_console_ime_active;
 static void *g_ctf_remote_hkl = nullptr;
 
 extern "C" {
 void tt_imm_hwnd_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&g_imm_hwnd_state_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(imm_lock);
     assoc.erase(h);
     g_winnls_enabled.erase(h);
-    g_console_ime_active.erase(h);
+    console_ime_erase_locked(h);
     if (ti_wanted_top == h) ti_wanted_top = nullptr;
+    imm_sync_hwnd_state_locked();
 }
 void tt_imm_thread_exit(DWORD tid)
 {
@@ -3696,8 +3756,10 @@ void tt_imm_thread_exit(DWORD tid)
         }
         tsf_disabled_threads.erase(tid);
         ime_windows.erase(tid);
-        active_ime_layouts.erase(tid);
+        imm_sync_ime_windows_locked();
+        active_ime_layout_erase_locked(tid);
         creating_ime_tids.erase(tid);
+        imm_sync_hwnd_state_locked();
         for (size_t i = 0; i < disabled_threads.size(); ) {
             if (disabled_threads[i] == tid) disabled_threads.erase(disabled_threads.begin() + (long)i);
             else i++;
@@ -3854,9 +3916,19 @@ static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
         return FALSE;
     }
     tt::ScopedLock l(imm_lock);
-    if (g_console_ime_active.size() >= 128 && !g_console_ime_active.count(hWnd))
-        g_console_ime_active.erase(g_console_ime_active.begin());
-    g_console_ime_active[hWnd] = fFlag ? TRUE : FALSE;
+    auto it = g_console_ime_active.find(hWnd);
+    if (it != g_console_ime_active.end()) {
+        it->second.first = fFlag ? TRUE : FALSE;
+        g_console_ime_lru.splice(g_console_ime_lru.end(), g_console_ime_lru, it->second.second);
+    } else {
+        if (g_console_ime_active.size() >= 128 && !g_console_ime_lru.empty()) {
+            g_console_ime_active.erase(g_console_ime_lru.front());
+            g_console_ime_lru.pop_front();
+        }
+        g_console_ime_lru.push_back(hWnd);
+        g_console_ime_active.emplace(hWnd, std::make_pair(fFlag ? TRUE : FALSE, std::prev(g_console_ime_lru.end())));
+    }
+    imm_sync_hwnd_state_locked();
     return TRUE;
 }
 static WINAPI LRESULT tt_ImmSystemHandler(void *himc, WPARAM wParam, LPARAM lParam)
@@ -3925,7 +3997,8 @@ static WINAPI LONG tt_CtfImmLastEnabledWndDestroy(LPARAM lParam)
     if (hwnd) {
         tt::ScopedLock l(imm_lock);
         assoc.erase(hwnd);
-        g_console_ime_active.erase(hwnd);
+        console_ime_erase_locked(hwnd);
+        imm_sync_hwnd_state_locked();
     }
     return 0;
 }
@@ -3988,7 +4061,7 @@ static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
     if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
     tt::ScopedLock l(imm_lock);
     if (tsf_disabled_process || tsf_disabled_threads.count(current_tid())) return (LONG)0x80004005u; /* E_FAIL */
-    if (hkl) active_ime_layouts[current_tid()] = hkl;
+    if (hkl) active_ime_layout_put_locked(current_tid(), hkl);
     g_ctf_cicero_started = TRUE;
     return 0;
 }

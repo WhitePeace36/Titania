@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "user.h"
 #include "util/k32_alloc.h"
+#include "util/url_pct.h"
 #include <dirent.h>
 #include <unistd.h>
 #include <fnmatch.h>
@@ -723,11 +724,10 @@ static DWORD trash_item(op_state &o, const ws &p)
     }
     if (fd < 0) return (DWORD)-1;
     std::string body = "[Trash Info]\nPath=", path = top.empty() ? r : r.substr(top == "/" ? 1 : top.size() + 1);
-    static const char hex[] = "0123456789ABCDEF";
-    for (unsigned char c : path) {
-        if (isalnum(c) || strchr("/-_.~", c)) body += (char)c;
-        else { body += '%'; body += hex[c >> 4]; body += hex[c & 15]; }
-    }
+    body += tt_pct_encode_pred(path, [](char ch) {
+        unsigned char uc = (unsigned char)ch;
+        return !tt_pct_is_unreserved(uc) && uc != '/';
+    });
     time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
     char date[64]; strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &tm);
     body += "\nDeletionDate="; body += date; body += "\n";

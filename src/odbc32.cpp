@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -826,7 +827,7 @@ struct OdbcHandle {
     SQLHANDLE drv_handle = nullptr;
 
     /* Diagnostics */
-    std::vector<DiagRec> diags;
+    std::deque<DiagRec> diags;
     SQLRETURN last_rc = SQL_SUCCESS_;
 
     /* ENV fields */
@@ -1951,7 +1952,7 @@ static WINAPI SQLRETURN tt_SQLErrorW(
     if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
         tt::ScopedLock lk(g_odbc_mutex);
         if (OdbcHandle *h = find_handle_locked(type, target)) {
-            if (!h->diags.empty()) h->diags.erase(h->diags.begin());
+            if (!h->diags.empty()) h->diags.pop_front();
         }
     }
     return rc;
@@ -1973,7 +1974,7 @@ static WINAPI SQLRETURN tt_SQLError(
     if (rc == SQL_SUCCESS_ || rc == SQL_SUCCESS_WITH_INFO_) {
         tt::ScopedLock lk(g_odbc_mutex);
         if (OdbcHandle *h = find_handle_locked(type, target)) {
-            if (!h->diags.empty()) h->diags.erase(h->diags.begin());
+            if (!h->diags.empty()) h->diags.pop_front();
         }
     }
     return rc;

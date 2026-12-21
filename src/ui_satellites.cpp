@@ -88,14 +88,16 @@ struct WinWatchObj {
 
 pthread_mutex_t dci_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<HDC> dci_providers;
+uint32_t dci_providers_live = 0;
 std::set<WinWatchObj *> dci_watches;
 } /* anonymous namespace */
 
 extern "C" void tt_dci_dc_erase(HDC hdc)
 {
-    if (!hdc) return;
+    if (!hdc || !__atomic_load_n(&dci_providers_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock g(dci_mu);
     dci_providers.erase(hdc);
+    __atomic_store_n(&dci_providers_live, dci_providers.empty() ? 0u : 1u, __ATOMIC_RELEASE);
 }
 
 static HINSTANCE g_dci_hinst = nullptr;
@@ -122,6 +124,7 @@ static WINAPI HDC tt_DCIOpenProvider(void)
     if (hdc) {
         tt::ScopedLock g(dci_mu);
         dci_providers.insert(hdc);
+        __atomic_store_n(&dci_providers_live, 1u, __ATOMIC_RELEASE);
     }
     return hdc;
 }
@@ -133,6 +136,7 @@ static WINAPI void tt_DCICloseProvider(HDC hdc)
     {
         tt::ScopedLock g(dci_mu);
         owned = dci_providers.erase(hdc) > 0;
+        __atomic_store_n(&dci_providers_live, dci_providers.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     }
     if (owned) {
         UI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
@@ -608,12 +612,14 @@ const WCHAR MAG_CLASS[] = { 'M','a','g','n','i','f','i','e','r', 0 };
 pthread_mutex_t mag_mu = PTHREAD_MUTEX_INITIALIZER;
 int mag_refcount = 0;
 std::map<HWND, MagWindowState> mag_windows;
+uint32_t mag_windows_live = 0;
 
 extern "C" void tt_ui_satellites_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&mag_windows_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock g(mag_mu);
     mag_windows.erase(h);
+    __atomic_store_n(&mag_windows_live, mag_windows.empty() ? 0u : 1u, __ATOMIC_RELEASE);
 }
 float mag_fs_level = 1.0f;
 int mag_fs_xoff = 0, mag_fs_yoff = 0;
@@ -672,6 +678,7 @@ static WINAPI BOOL tt_MagUninitialize(void)
     mag_refcount--;
     if (mag_refcount == 0) {
         mag_windows.clear();
+        __atomic_store_n(&mag_windows_live, 0u, __ATOMIC_RELEASE);
         UI("user32", UnregisterClassW, BOOL (WINAPI *)(const WCHAR *, HINSTANCE));
         if (UnregisterClassW_) UnregisterClassW_(MAG_CLASS, nullptr);
     }
@@ -683,6 +690,7 @@ static WINAPI BOOL tt_MagSetWindowSource(HWND hwnd, RECT rect)
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].source = rect;
+    __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -710,6 +718,7 @@ static WINAPI BOOL tt_MagSetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
     }
     tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].xform = *pTransform;
+    __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -744,6 +753,7 @@ static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int 
     ws.filter_mode = dwFilterMode;
     if (count > 0) ws.filter_hwnds.assign(pHWND, pHWND + count);
     else ws.filter_hwnds.clear();
+    __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -794,6 +804,7 @@ static WINAPI BOOL tt_MagSetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
     }
     tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].color = eff;
+    __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -816,6 +827,7 @@ static WINAPI BOOL tt_MagSetImageScalingCallback(HWND hwnd, void *callback)
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].scaling_cb = callback;
+    __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -942,6 +954,7 @@ static WINAPI BOOL tt_MagSetLensUseBitmapSmoothing(HWND hwnd, BOOL useSmoothing)
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock g(mag_mu);
     mag_windows[hwnd].bitmap_smoothing = useSmoothing != FALSE;
+    __atomic_store_n(&mag_windows_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 

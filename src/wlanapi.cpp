@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -1109,7 +1110,7 @@ struct wlan_state {
     bool listening = false;
     std::vector<wlan_if_snap> last_ifs;
     bool scan_worker_started = false;
-    std::vector<GUID> scan_queue;
+    std::deque<GUID> scan_queue;
 
     /* Global AutoConfig parameters */
     BOOL show_denied = FALSE;
@@ -1327,7 +1328,7 @@ DWORD WINAPI scan_worker_proc(void *)
             tt::ScopedLock l(st.lock);
             while (st.scan_queue.empty()) pthread_cond_wait(&st.scan_cond, &st.lock);
             guid = st.scan_queue.front();
-            st.scan_queue.erase(st.scan_queue.begin());
+            st.scan_queue.pop_front();
         }
         dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, WLAN_NOTIF_ACM_SCAN_COMPLETE, guid);
     }

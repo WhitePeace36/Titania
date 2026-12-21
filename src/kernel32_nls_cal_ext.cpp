@@ -884,6 +884,7 @@ struct SortHandleSlot {
 
 pthread_mutex_t g_sort_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<SortHandleSlot> g_sort_slots;
+std::vector<size_t> g_sort_free_slots;
 
 struct ConsoleNlsEntry {
     DWORD mode = 0;
@@ -1935,12 +1936,17 @@ static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, 
 
     tt::ScopedLock l(g_sort_lock);
     size_t idx = 0;
-    while (idx < g_sort_slots.size() && g_sort_slots[idx].in_use) idx++;
-    if (idx >= MAX_SORT_HANDLES) {
-        tt_set_last_error(ERR_OUTOFMEMORY_K2);
-        return nullptr;
+    if (!g_sort_free_slots.empty()) {
+        idx = g_sort_free_slots.back();
+        g_sort_free_slots.pop_back();
+    } else {
+        idx = g_sort_slots.size();
+        if (idx >= MAX_SORT_HANDLES) {
+            tt_set_last_error(ERR_OUTOFMEMORY_K2);
+            return nullptr;
+        }
+        g_sort_slots.push_back({});
     }
-    if (idx == g_sort_slots.size()) g_sort_slots.push_back({});
     SortHandleSlot &s = g_sort_slots[idx];
     s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
     if (s.gen == 0) s.gen = 1;
@@ -1973,6 +1979,7 @@ static WINAPI BOOL tt_SortCloseHandle(HANDLE hSortHandle)
     g_sort_slots[idx].in_use = false;
     g_sort_slots[idx].handle = nullptr;
     g_sort_slots[idx].loc = nullptr;
+    g_sort_free_slots.push_back(idx);
     return TRUE;
 }
 

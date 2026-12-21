@@ -6,6 +6,14 @@ typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } 
 /* the process's registrations, sorted by usage page and usage as GetRegisteredRawInputDevices reports them;
  * app_raw_regs tracks non-DInput registrations so DInput Acquire/Unacquire never starves app WM_INPUT delivery */
 static std::vector<RAWINPUTDEVICE> raw_regs, app_raw_regs;
+static uint32_t raw_targeted_live = 0;   /* atomic flag: any raw_regs/app_raw_regs entry has non-null hwndTarget */
+static void raw_sync_targeted_locked(void)
+{
+    uint32_t live = 0;
+    for (const RAWINPUTDEVICE &r : raw_regs) if (r.hwndTarget) { live = 1; break; }
+    if (!live) for (const RAWINPUTDEVICE &r : app_raw_regs) if (r.hwndTarget) { live = 1; break; }
+    __atomic_store_n(&raw_targeted_live, live, __ATOMIC_RELEASE);
+}
 /* the route of the generic desktop usage u (2 mouse, 6 keyboard): its own registration, else a
  * RIDEV_PAGEONLY registration of the page unless the usage has RIDEV_EXCLUDE (under raw_lock) */
 static raw_route raw_route_of(const std::vector<RAWINPUTDEVICE> &regs, USHORT u)
@@ -142,6 +150,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_joy_rt[1], raw_route_word(pad), __ATOMIC_RELEASE);
+    raw_sync_targeted_locked();
     joy_notify = (joy.on && (joy.flags & RIDEV_DEVNOTIFY)) || (pad.on && (pad.flags & RIDEV_DEVNOTIFY));
     pthread_mutex_unlock(&raw_lock);
     if (joy_notify) raw_joy_listen();
@@ -160,11 +169,12 @@ extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target)
     raw_route mouse = raw_effective_route(2), kbd = raw_effective_route(6);
     __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
     __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    raw_sync_targeted_locked();
     pthread_mutex_unlock(&raw_lock);
 }
 void tt_user32::rawinput_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&raw_targeted_live, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&raw_lock);
     bool erased = false;
     for (size_t i = 0; i < raw_regs.size(); ) {
@@ -181,6 +191,7 @@ void tt_user32::rawinput_window_destroyed(HWND h)
         __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
         __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
         __atomic_store_n(&raw_joy_rt[1], raw_route_word(pad), __ATOMIC_RELEASE);
+        raw_sync_targeted_locked();
     }
     pthread_mutex_unlock(&raw_lock);
 }

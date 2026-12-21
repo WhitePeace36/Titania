@@ -104,12 +104,16 @@ static WINAPI BOOL tt_EnumDesktopWindows(HANDLE desk, wndenum_t fn, LPARAM lp)
  * when the session ends while the program blocks it (Titania gets no such request; the reasons are kept) */
 static pthread_mutex_t sbr_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<HWND, std::u16string> *sbr;
+static uint32_t sbr_live = 0;
 
 extern "C" void tt_user32_more_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&sbr_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(sbr_lock);
-    if (sbr) sbr->erase(h);
+    if (sbr) {
+        sbr->erase(h);
+        __atomic_store_n(&sbr_live, sbr->empty() ? 0u : 1u, __ATOMIC_RELEASE);
+    }
 }
 static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
 {
@@ -124,6 +128,7 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
     }
     for (auto it = sbr->begin(); it != sbr->end(); ) it = tt_window_get(it->first) ? std::next(it) : sbr->erase(it);   /* destroyed windows */
     (*sbr)[h] = text;
+    __atomic_store_n(&sbr_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
 static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
@@ -131,7 +136,9 @@ static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
     if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
     tt::ScopedLock l(sbr_lock);
-    return sbr && sbr->erase(h) ? TRUE : FALSE;
+    BOOL ok = sbr && sbr->erase(h) ? TRUE : FALSE;
+    __atomic_store_n(&sbr_live, (sbr && !sbr->empty()) ? 1u : 0u, __ATOMIC_RELEASE);
+    return ok;
 }
 /* buf NULL: *len gets the length with the terminator; too small: ERROR_INSUFFICIENT_BUFFER and the length */
 static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)

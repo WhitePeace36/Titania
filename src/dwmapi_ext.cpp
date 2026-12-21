@@ -7,6 +7,7 @@
 #include "user.h"
 #include "xwindow.h"
 #include "com.h"
+#include <list>
 #include <pthread.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -60,6 +61,8 @@ std::unordered_set<HWND> mil_attached;
 std::unordered_map<DWORD, DWORD> contact_modes;
 std::unordered_set<void *> g_dwm_sds;
 DWORD g_dwm_assessment_usage = 0;
+uint32_t g_dwm_hwnd_live = 0;
+void dwm_sync_hwnd_live_locked();
 
 bool is_valid_bitmap(HANDLE hbmp)
 {
@@ -80,6 +83,7 @@ static WINAPI LONG tt_DwmAttachMilContent(HWND hwnd)
     if (!tt_window_get(hwnd)) return DWM_E_COMPOSITIONDISABLED;
     tt::ScopedLock l(dwm_lock);
     mil_attached.insert(hwnd);
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 
@@ -88,6 +92,7 @@ static WINAPI LONG tt_DwmDetachMilContent(HWND hwnd)
     if (!tt_window_get(hwnd)) return DWM_E_COMPOSITIONDISABLED;
     tt::ScopedLock l(dwm_lock);
     mil_attached.erase(hwnd);
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 
@@ -136,6 +141,7 @@ static WINAPI LONG tt_DwmInvalidateIconicBitmaps(HWND hwnd)
     if (!tt_window_get(hwnd)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
     tt::ScopedLock l(dwm_lock);
     iconics.erase(hwnd);
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 
@@ -206,6 +212,7 @@ static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, cons
     ie.preview_pt = pt;
     ie.has_preview_pt = pptClient != nullptr;
     ie.preview_flags = dwSITFlags;
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 
@@ -221,6 +228,7 @@ static WINAPI LONG tt_DwmSetIconicThumbnail(HWND hwnd, HANDLE hbmp, DWORD dwSITF
     iconic_entry &ie = iconics[hwnd];
     ie.thumb_bmp = hbmp;
     ie.thumb_flags = dwSITFlags;
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 
@@ -296,19 +304,38 @@ struct dwm_tether_entry {
     POINT pt;
     int   state;
 };
-std::unordered_map<DWORD, dwm_tether_entry> g_dwm_tethers;
-std::unordered_map<HWND, void *> g_dwm_swapchains;
-std::unordered_map<HWND, uint64_t> g_dwm_surface_updates;
+std::list<DWORD> g_dwm_tethers_lru;
+std::unordered_map<DWORD, std::pair<dwm_tether_entry, std::list<DWORD>::iterator>> g_dwm_tethers;
+std::list<HWND> g_dwm_swapchains_lru;
+std::unordered_map<HWND, std::pair<void *, std::list<HWND>::iterator>> g_dwm_swapchains;
+std::list<HWND> g_dwm_surface_updates_lru;
+std::unordered_map<HWND, std::pair<uint64_t, std::list<HWND>::iterator>> g_dwm_surface_updates;
 DWORD g_dwm_last_flick_action = 0;
+
+namespace {
+void dwm_sync_hwnd_live_locked()
+{
+    uint32_t live = (!iconics.empty() || !mil_attached.empty() ||
+                     !g_dwm_swapchains.empty() || !g_dwm_surface_updates.empty()) ? 1u : 0u;
+    __atomic_store_n(&g_dwm_hwnd_live, live, __ATOMIC_RELEASE);
+}
+} // namespace
 
 extern "C" void tt_dwmapi_ext_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&g_dwm_hwnd_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(dwm_lock);
     iconics.erase(h);
     mil_attached.erase(h);
-    g_dwm_swapchains.erase(h);
-    g_dwm_surface_updates.erase(h);
+    if (auto it = g_dwm_swapchains.find(h); it != g_dwm_swapchains.end()) {
+        g_dwm_swapchains_lru.erase(it->second.second);
+        g_dwm_swapchains.erase(it);
+    }
+    if (auto it = g_dwm_surface_updates.find(h); it != g_dwm_surface_updates.end()) {
+        g_dwm_surface_updates_lru.erase(it->second.second);
+        g_dwm_surface_updates.erase(it);
+    }
+    dwm_sync_hwnd_live_locked();
 }
 
 bool dwm_is_window(HWND h)
@@ -319,17 +346,32 @@ bool dwm_is_window(HWND h)
     return fn ? fn(h) != FALSE : true;
 }
 
+static void dwm_tether_set_locked(DWORD dwPointerID, BOOL fEnable, POINT ptTether, int state)
+{
+    auto it = g_dwm_tethers.find(dwPointerID);
+    if (fEnable) {
+        if (it != g_dwm_tethers.end()) {
+            it->second.first = { ptTether, state };
+            g_dwm_tethers_lru.splice(g_dwm_tethers_lru.end(), g_dwm_tethers_lru, it->second.second);
+            return;
+        }
+        if (g_dwm_tethers.size() >= 64 && !g_dwm_tethers_lru.empty()) {
+            g_dwm_tethers.erase(g_dwm_tethers_lru.front());
+            g_dwm_tethers_lru.pop_front();
+        }
+        g_dwm_tethers_lru.push_back(dwPointerID);
+        g_dwm_tethers.emplace(dwPointerID, std::make_pair(dwm_tether_entry{ ptTether, state }, std::prev(g_dwm_tethers_lru.end())));
+    } else if (it != g_dwm_tethers.end()) {
+        g_dwm_tethers_lru.erase(it->second.second);
+        g_dwm_tethers.erase(it);
+    }
+}
+
 static WINAPI LONG tt_DwmTetherContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether)
 {
     if (dwPointerID == 0) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
-    if (fEnable) {
-        if (g_dwm_tethers.size() >= 64 && !g_dwm_tethers.count(dwPointerID))
-            g_dwm_tethers.erase(g_dwm_tethers.begin());
-        g_dwm_tethers[dwPointerID] = { ptTether, 0 };
-    } else {
-        g_dwm_tethers.erase(dwPointerID);
-    }
+    dwm_tether_set_locked(dwPointerID, fEnable, ptTether, 0);
     return DWM_S_OK;
 }
 
@@ -337,13 +379,7 @@ static WINAPI LONG tt_DwmTetherTextContact(DWORD dwPointerID, BOOL fEnable, POIN
 {
     if (dwPointerID == 0) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
-    if (fEnable) {
-        if (g_dwm_tethers.size() >= 64 && !g_dwm_tethers.count(dwPointerID))
-            g_dwm_tethers.erase(g_dwm_tethers.begin());
-        g_dwm_tethers[dwPointerID] = { ptTether, state };
-    } else {
-        g_dwm_tethers.erase(dwPointerID);
-    }
+    dwm_tether_set_locked(dwPointerID, fEnable, ptTether, state);
     return DWM_S_OK;
 }
 
@@ -400,9 +436,19 @@ static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updat
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
     if (pDirtyRect && !tt_mem_readable(pDirtyRect, sizeof(RECT))) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
-    if (g_dwm_surface_updates.size() >= 256 && !g_dwm_surface_updates.count(hwnd))
-        g_dwm_surface_updates.erase(g_dwm_surface_updates.begin());
-    g_dwm_surface_updates[hwnd] = updateId;
+    auto it = g_dwm_surface_updates.find(hwnd);
+    if (it != g_dwm_surface_updates.end()) {
+        it->second.first = updateId;
+        g_dwm_surface_updates_lru.splice(g_dwm_surface_updates_lru.end(), g_dwm_surface_updates_lru, it->second.second);
+    } else {
+        if (g_dwm_surface_updates.size() >= 256 && !g_dwm_surface_updates_lru.empty()) {
+            g_dwm_surface_updates.erase(g_dwm_surface_updates_lru.front());
+            g_dwm_surface_updates_lru.pop_front();
+        }
+        g_dwm_surface_updates_lru.push_back(hwnd);
+        g_dwm_surface_updates.emplace(hwnd, std::make_pair(updateId, std::prev(g_dwm_surface_updates_lru.end())));
+    }
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpDxBindSwapChain(HWND hwnd, void *swapChain, void *pUnk)
@@ -411,9 +457,19 @@ static WINAPI LONG tt_DwmpDxBindSwapChain(HWND hwnd, void *swapChain, void *pUnk
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
     if (!swapChain || !tt_mem_readable(swapChain, sizeof(void *))) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
-    if (g_dwm_swapchains.size() >= 256 && !g_dwm_swapchains.count(hwnd))
-        g_dwm_swapchains.erase(g_dwm_swapchains.begin());
-    g_dwm_swapchains[hwnd] = swapChain;
+    auto it = g_dwm_swapchains.find(hwnd);
+    if (it != g_dwm_swapchains.end()) {
+        it->second.first = swapChain;
+        g_dwm_swapchains_lru.splice(g_dwm_swapchains_lru.end(), g_dwm_swapchains_lru, it->second.second);
+    } else {
+        if (g_dwm_swapchains.size() >= 256 && !g_dwm_swapchains_lru.empty()) {
+            g_dwm_swapchains.erase(g_dwm_swapchains_lru.front());
+            g_dwm_swapchains_lru.pop_front();
+        }
+        g_dwm_swapchains_lru.push_back(hwnd);
+        g_dwm_swapchains.emplace(hwnd, std::make_pair(swapChain, std::prev(g_dwm_swapchains_lru.end())));
+    }
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpDxUnbindSwapChain(HWND hwnd, void *swapChain)
@@ -421,8 +477,11 @@ static WINAPI LONG tt_DwmpDxUnbindSwapChain(HWND hwnd, void *swapChain)
     if (!hwnd) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
     auto it = g_dwm_swapchains.find(hwnd);
-    if (it != g_dwm_swapchains.end() && (!swapChain || it->second == swapChain))
+    if (it != g_dwm_swapchains.end() && (!swapChain || it->second.first == swapChain)) {
+        g_dwm_swapchains_lru.erase(it->second.second);
         g_dwm_swapchains.erase(it);
+        dwm_sync_hwnd_live_locked();
+    }
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9)

@@ -1420,10 +1420,6 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
     ctx->KeyCount = 0;
     ctx->KeyHandles = nullptr;
 
-    {
-        tt::ScopedLock l(g_rxact_lock);
-        g_rxacts[ctx] = RxactState{ ctx, false, nullptr, {} };
-    }
     memcpy(OutContext, &ctx, sizeof(ctx));
     return (disp == 1 /* REG_CREATED_NEW_KEY */) ? ST_RXACT_STATE_CREATED : ST_SUCCESS;
 }
@@ -1433,11 +1429,13 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
+    RTL_RXACT_CONTEXT_ snap = {};
+    memcpy(&snap, Context, sizeof(snap));
+    if (!snap.HandlesValid || !snap.RXactKey) return ST_INVALID_PARAMETER;
     {
         tt::ScopedLock l(g_rxact_lock);
-        auto it = g_rxacts.find(Context);
-        if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
-        if (it->second.in_tx) return ST_RXACT_INVALID_STATE;
+        if (g_rxacts.count(Context)) return ST_RXACT_INVALID_STATE;
+        if (g_rxacts.size() >= 4096) return ST_NO_MEMORY;
     }
     RTL_RXACT_LOG_ *log = static_cast<RTL_RXACT_LOG_ *>(tt_heap_alloc(sizeof(RTL_RXACT_LOG_), true));
     if (!log) return ST_NO_MEMORY;
@@ -1447,14 +1445,9 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     NTSTATUS st = ST_SUCCESS;
     {
         tt::ScopedLock l(g_rxact_lock);
-        auto it = g_rxacts.find(Context);
-        if (it == g_rxacts.end()) st = ST_INVALID_PARAMETER;
-        else if (it->second.in_tx) st = ST_RXACT_INVALID_STATE;
-        else {
-            it->second.owned_log = log;
-            it->second.in_tx = true;
-            it->second.actions.clear();
-        }
+        if (g_rxacts.count(Context)) st = ST_RXACT_INVALID_STATE;
+        else if (g_rxacts.size() >= 4096) st = ST_NO_MEMORY;
+        else g_rxacts.emplace(Context, RxactState{ Context, true, log, {} });
     }
     if (st != ST_SUCCESS) {
         tt_heap_free(log);
@@ -1499,9 +1492,14 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
         }
     }
 
+    RTL_RXACT_CONTEXT_ snap = {};
+    if (!tt_probe_read_range(Context, sizeof(snap), &pst)) return pst;
+    memcpy(&snap, Context, sizeof(snap));
+
     tt::ScopedLock l(g_rxact_lock);
     auto it = g_rxacts.find(Context);
-    if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
+    if (it == g_rxacts.end())
+        return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
     if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
 
     RxactAction act;
@@ -1548,18 +1546,20 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
     if (!Context) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
 
-    HANDLE root_key = Context->RootRegistryKey;
+    RTL_RXACT_CONTEXT_ snap = {};
+    memcpy(&snap, Context, sizeof(snap));
+    HANDLE root_key = snap.RootRegistryKey;
     std::vector<RxactAction> ops;
     RTL_RXACT_LOG_ *old_log = nullptr;
     {
         tt::ScopedLock l(g_rxact_lock);
         auto it = g_rxacts.find(Context);
-        if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
+        if (it == g_rxacts.end())
+            return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
         if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
         ops.swap(it->second.actions);
-        it->second.in_tx = false;
         old_log = it->second.owned_log;
-        it->second.owned_log = nullptr;
+        g_rxacts.erase(it);
     }
     if (old_log) tt_heap_free(old_log);
     Context->RXactLog = nullptr;
@@ -1649,16 +1649,17 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
     NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(Context, sizeof(*Context), &pst)) return pst;
+    RTL_RXACT_CONTEXT_ snap = {};
+    memcpy(&snap, Context, sizeof(snap));
     RTL_RXACT_LOG_ *old_log = nullptr;
     {
         tt::ScopedLock l(g_rxact_lock);
         auto it = g_rxacts.find(Context);
-        if (it == g_rxacts.end()) return ST_INVALID_PARAMETER;
+        if (it == g_rxacts.end())
+            return (snap.HandlesValid && snap.RXactKey) ? ST_RXACT_INVALID_STATE : ST_INVALID_PARAMETER;
         if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
-        it->second.actions.clear();
-        it->second.in_tx = false;
         old_log = it->second.owned_log;
-        it->second.owned_log = nullptr;
+        g_rxacts.erase(it);
     }
     if (old_log) tt_heap_free(old_log);
     Context->RXactLog = nullptr;

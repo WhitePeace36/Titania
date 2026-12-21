@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <linux/serial.h>
+#include <deque>
 #include <string>
 #include <new>
 #include <vector>
@@ -138,7 +139,7 @@ struct tt_comm {
     bool pty = false;        /* a pseudo terminal: Linux forces CS8 and no parity on it */
     int mstat = 0;           /* last TIOCMGET */
     bool have_ic = false; struct serial_icounter_struct ic = {};
-    std::vector<comm_op *> reads, writes;
+    std::deque<comm_op *> reads, writes;
     comm_op *wait = nullptr;
     std::vector<comm_op *> done_ovl;   /* finished overlapped operations to complete outside the lock */
     uint32_t completing = 0;           /* in-flight complete_overlapped() calls (barrier for cancel/purge/close) */
@@ -258,10 +259,10 @@ uint64_t service(tt_comm *c)
     bool abort = c->kept.fAbortOnError && c->errors;
     while (!c->reads.empty()) {
         comm_op *op = c->reads.front();
-        if (abort) { c->reads.erase(c->reads.begin()); finish(c, op, 0xC0000120); continue; }
+        if (abort) { c->reads.pop_front(); finish(c, op, 0xC0000120); continue; }
         bool fault = false;
         size_t got = ring_take(c, op->buf + op->done, op->n - op->done, &fault);
-        if (fault) { op->done = 0; c->reads.erase(c->reads.begin()); finish(c, op, 0xC0000005u /* STATUS_ACCESS_VIOLATION */); continue; }
+        if (fault) { op->done = 0; c->reads.pop_front(); finish(c, op, 0xC0000005u /* STATUS_ACCESS_VIOLATION */); continue; }
         if (got) { op->done += (DWORD)got; op->last_byte = now; pull(c); }
         bool end = op->done == op->n;
         DWORD st = 0;
@@ -275,13 +276,13 @@ uint64_t service(tt_comm *c)
             if (op->interval && op->done) later(op->last_byte + op->interval);
             break;
         }
-        c->reads.erase(c->reads.begin());
+        c->reads.pop_front();
         finish(c, op, st);
     }
     bool had_writes = !c->writes.empty();
     while (!c->writes.empty()) {
         comm_op *op = c->writes.front();
-        if (abort) { c->writes.erase(c->writes.begin()); finish(c, op, 0xC0000120); continue; }
+        if (abort) { c->writes.pop_front(); finish(c, op, 0xC0000120); continue; }
         while (op->done < op->n) {
             ssize_t r = write(c->fd, op->buf + op->done, op->n - op->done);
             if (r < 0 && errno == EINTR) continue;
@@ -292,7 +293,7 @@ uint64_t service(tt_comm *c)
         DWORD st = 0;
         if (!end && op->deadline && now >= op->deadline) { end = true; st = ST_TIMEOUT; }
         if (!end) { later(op->deadline); break; }
-        c->writes.erase(c->writes.begin());
+        c->writes.pop_front();
         finish(c, op, st);
     }
     if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
@@ -444,7 +445,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
             for (size_t i = 0; i < c->done_ovl.size(); i++) if (c->done_ovl[i] == op) { c->done_ovl.erase(c->done_ovl.begin() + i); break; }
         } else {
             if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
-                auto erase_op = [&](std::vector<comm_op *> &v) {
+                auto erase_op = [&](std::deque<comm_op *> &v) {
                     for (size_t i = 0; i < v.size(); i++) if (v[i] == op) { v.erase(v.begin() + (long)i); break; }
                 };
                 if (op->kind == OP_READ) erase_op(c->reads);

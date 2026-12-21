@@ -4,9 +4,11 @@
 #include "titania.h"
 #include <stdio.h>
 #include <string.h>
+#include <list>
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -37,7 +39,8 @@ struct SYSTEMTIME_ {
 };
 
 pthread_mutex_t g_util_lock = PTHREAD_MUTEX_INITIALIZER;
-std::map<std::string, std::u16string> g_sid_user_cache;
+std::list<std::string> g_sid_user_lru;
+std::unordered_map<std::string, std::pair<std::u16string, std::list<std::string>::iterator>> g_sid_user_cache;
 std::set<void *> g_anon_compare_lists;
 uintptr_t g_anon_next_id = 0x55540001u;
 
@@ -442,14 +445,26 @@ static WINAPI void tt_CachedGetUserFromSid(const void *pSid, WCHAR *pUserName, U
         tt::ScopedLock lk(g_util_lock);
         auto it = g_sid_user_cache.find(key);
         if (it != g_sid_user_cache.end()) {
-            user = it->second;
+            user = it->second.first;
+            g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
             found = true;
         }
     }
     if (!found) {
         if (lookup_user_from_sid_uncached(pSid, &user)) {
             tt::ScopedLock lk(g_util_lock);
-            g_sid_user_cache[key] = user;
+            auto it = g_sid_user_cache.find(key);
+            if (it != g_sid_user_cache.end()) {
+                it->second.first = user;
+                g_sid_user_lru.splice(g_sid_user_lru.end(), g_sid_user_lru, it->second.second);
+            } else {
+                if (g_sid_user_cache.size() >= 512 && !g_sid_user_lru.empty()) {
+                    g_sid_user_cache.erase(g_sid_user_lru.front());
+                    g_sid_user_lru.pop_front();
+                }
+                g_sid_user_lru.push_back(key);
+                g_sid_user_cache.emplace(key, std::make_pair(user, std::prev(g_sid_user_lru.end())));
+            }
         } else {
             user = u"Unknown";
         }

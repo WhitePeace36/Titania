@@ -11,6 +11,7 @@
  * Also: PlaySoundA, sndPlaySoundA/W (on top of PlaySoundW) and the GetClassLong(Ptr)A/W family.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include <stdio.h>
 #include <sys/stat.h>
 #include <wctype.h>
@@ -206,7 +207,7 @@ static FOURCC name_proc(const WCHAR *name)
     }
     if (!dot) return 0;
     char c[4] = { ' ', ' ', ' ', ' ' };
-    for (int i = 0; i < 4 && dot + 1 + i < plus; i++) { WCHAR ch = dot[1 + i]; c[i] = (char)(ch < 128 ? toupper(ch) : '?'); }
+    for (int i = 0; i < 4 && dot + 1 + i < plus; i++) { WCHAR ch = dot[1 + i]; c[i] = (char)(ch < 128 ? tt_ascii_toupper(ch) : '?'); }
     return FCC(c[0], c[1], c[2], c[3]);
 }
 static LRESULT send(mmio *m, UINT msg, LPARAM a, LPARAM b) { return m->proc((char *)&m->info, msg, a, b); }

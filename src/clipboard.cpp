@@ -32,6 +32,7 @@
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
+#include "util/url_pct.h"
 #include <fcntl.h>
 #include <png.h>
 #include <string>
@@ -353,11 +354,10 @@ std::string urilist_from_hdrop(const std::string &d)
         char *u = tt_win_to_unix(path.c_str());
         if (!u) continue;
         out += "file://";
-        for (const char *c = u; *c; c++) {
-            unsigned char ch = (unsigned char)*c;
-            if (isalnum(ch) || strchr("/-._~", ch)) out += (char)ch;
-            else { char hex[4]; snprintf(hex, sizeof hex, "%%%02X", ch); out += hex; }
-        }
+        out += tt_pct_encode_pred(u, strlen(u), [](char ch) {
+            unsigned char uc = (unsigned char)ch;
+            return !tt_pct_is_unreserved(uc) && uc != '/';
+        });
         out += "\r\n";
         free(u);
     }

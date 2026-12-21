@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <new>
@@ -2927,6 +2928,7 @@ std::unordered_set<void *> g_fe_unlock_ctxs;
 std::map<EdpCredKey, std::u16string> g_edp_creds;
 std::map<std::string, std::u16string> g_edp_containers;
 std::map<std::pair<std::string, DWORD>, std::u16string> g_edp_grants;
+std::deque<std::pair<std::string, DWORD>> g_edp_grants_fifo;
 std::map<DWORD, std::vector<BYTE>> g_edp_cred_info;
 std::vector<std::u16string> g_edp_enforced_owners;
 std::vector<std::u16string> g_edp_revoked_owners;
@@ -3423,7 +3425,18 @@ static WINAPI HRESULT tt_EdpAllowFileAccessForProcess(const WCHAR *pwszFile, DWO
     DWORD exists = check_win_path_exists(path, &upath);
     if (exists != kErrSuccess) return hr_from_win32(exists);
     tt::ScopedLock lk(g_fe_lock);
-    g_edp_grants[{ std::move(upath), dwPid }] = std::move(id);
+    std::pair<std::string, DWORD> gkey{ std::move(upath), dwPid };
+    auto it = g_edp_grants.find(gkey);
+    if (it != g_edp_grants.end()) {
+        it->second = std::move(id);
+    } else {
+        while (g_edp_grants.size() >= 4096 && !g_edp_grants_fifo.empty()) {
+            g_edp_grants.erase(g_edp_grants_fifo.front());
+            g_edp_grants_fifo.pop_front();
+        }
+        g_edp_grants_fifo.push_back(gkey);
+        g_edp_grants.emplace(std::move(gkey), std::move(id));
+    }
     return S_OK;
 }
 
@@ -3718,7 +3731,23 @@ DWORD g_drm_app_sec = 1000;
 std::u16string g_drm_store_path = u"drmv2.lic";
 std::vector<BYTE> g_drm_app_cert;
 std::map<std::string, DrmLicenseRec> g_drm_licenses;
+std::deque<std::string> g_drm_licenses_fifo;
 std::unordered_map<void *, DrmCryptoObj> g_drm_cryptos;
+
+static void drm_put_license_locked(std::string kid, DrmLicenseRec rec)
+{
+    auto it = g_drm_licenses.find(kid);
+    if (it != g_drm_licenses.end()) {
+        it->second = std::move(rec);
+        return;
+    }
+    while (g_drm_licenses.size() >= 4096 && !g_drm_licenses_fifo.empty()) {
+        g_drm_licenses.erase(g_drm_licenses_fifo.front());
+        g_drm_licenses_fifo.pop_front();
+    }
+    g_drm_licenses_fifo.push_back(kid);
+    g_drm_licenses.emplace(std::move(kid), std::move(rec));
+}
 
 constexpr int kDrmBindKind = 0x44524D42; /* 'DRMB' */
 static void drm_bind_destroy(void *p) { delete static_cast<DrmBindSession *>(p); }
@@ -3819,7 +3848,7 @@ static WINAPI HRESULT tt_CreatePMLicense(const char *pszKeyId, const BYTE *pbDat
     rec.key_id = kid;
     rec.data.assign(pbData, pbData + cbData);
     tt::ScopedLock lk(g_drm_lock);
-    g_drm_licenses[std::move(kid)] = std::move(rec);
+    drm_put_license_locked(std::move(kid), std::move(rec));
     return S_OK;
 }
 
@@ -3840,7 +3869,7 @@ static WINAPI HRESULT tt_GenerateNewLicense(const char *pszKeyId, const BYTE *pb
     rec.data.assign(xml.begin(), xml.end());
     {
         tt::ScopedLock lk(g_drm_lock);
-        g_drm_licenses[kid] = rec;
+        drm_put_license_locked(kid, std::move(rec));
     }
     DWORD cap = *pcbLicOut;
     *pcbLicOut = (DWORD)xml.size();
@@ -3879,7 +3908,7 @@ static WINAPI HRESULT tt_ProcessResponse(const BYTE *pbResponse, DWORD cbRespons
     rec.data.assign(pbResponse, pbResponse + cbResponse);
     {
         tt::ScopedLock lk(g_drm_lock);
-        g_drm_licenses[std::move(kid)] = std::move(rec);
+        drm_put_license_locked(std::move(kid), std::move(rec));
     }
     if (pdwResult) *pdwResult = 0;
     return S_OK;
@@ -4098,7 +4127,7 @@ static DRM_THISCALL HRESULT drm_crypto_generate_new_license_ex(void *self, DWORD
         DrmLicenseRec rec;
         rec.key_id = kid;
         rec.data.assign(kid.begin(), kid.end());
-        g_drm_licenses[kid] = std::move(rec);
+        drm_put_license_locked(kid, std::move(rec));
     }
     return S_OK;
 }

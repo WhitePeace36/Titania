@@ -272,13 +272,15 @@ static std::unordered_map<uintptr_t, std::unique_ptr<DdeData>> data_handles;
 static std::unordered_map<uintptr_t, std::unique_ptr<DdeConv>> convs;
 static std::unordered_map<uintptr_t, std::unique_ptr<DdeConvList>> conv_lists;
 static std::unordered_map<HWND, SQOS_> hwnd_qos;
+static uint32_t hwnd_qos_live = 0;
 static uint8_t empty_data_sentinel[1] = { 0 };
 
 extern "C" void tt_dde_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&hwnd_qos_live, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&dde_lock);
     hwnd_qos.erase(h);
+    __atomic_store_n(&hwnd_qos_live, hwnd_qos.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&dde_lock);
 }
 
@@ -2747,6 +2749,7 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
     auto it = hwnd_qos.find(hwndClient);
     if (it != hwnd_qos.end()) prev = it->second;
     hwnd_qos[hwndClient] = next;
+    __atomic_store_n(&hwnd_qos_live, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&dde_lock);
 
     if (pqosPrev) memcpy(pqosPrev, &prev, sizeof prev);

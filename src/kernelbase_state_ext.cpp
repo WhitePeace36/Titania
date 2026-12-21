@@ -384,11 +384,17 @@ static std::unordered_map<std::u16string, std::shared_ptr<StateRepo>> g_state_re
 static std::deque<std::u16string> g_state_repo_order;
 
 static std::vector<StateHandleSlot>     g_state_handles;
+static std::vector<uint16_t>            g_state_free;
 static std::vector<ContainerHandleSlot> g_ctr_handles;
+static std::vector<uint16_t>            g_ctr_free;
 static std::vector<AtomHandleSlot>      g_atom_handles;
+static std::vector<uint16_t>            g_atom_free;
 static std::vector<LockHandleSlot>      g_lock_handles;
+static std::vector<uint16_t>            g_lock_free;
 static std::vector<NotifyHandleSlot>    g_notify_handles;
+static std::vector<uint16_t>            g_notify_free;
 static std::vector<SubHandleSlot>       g_sub_handles;
+static std::vector<uint16_t>            g_sub_free;
 
 static std::u16string get_default_packages_base()
 {
@@ -468,16 +474,16 @@ static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string
 }
 
 template <typename SlotT>
-static bool alloc_slot_locked(std::vector<SlotT> &vec, size_t max_cap, uint16_t &slot_out, uint16_t &gen_out)
+static bool alloc_slot_locked(std::vector<SlotT> &vec, std::vector<uint16_t> &free_slots, size_t max_cap, uint16_t &slot_out, uint16_t &gen_out)
 {
-    for (size_t i = 0; i < vec.size(); i++) {
-        if (!vec[i].active) {
-            vec[i].gen = next_gen(vec[i].gen);
-            vec[i].active = true;
-            slot_out = (uint16_t)i;
-            gen_out = vec[i].gen;
-            return true;
-        }
+    if (!free_slots.empty()) {
+        uint16_t i = free_slots.back();
+        free_slots.pop_back();
+        vec[i].gen = next_gen(vec[i].gen);
+        vec[i].active = true;
+        slot_out = i;
+        gen_out = vec[i].gen;
+        return true;
     }
     if (vec.size() >= max_cap) return false;
     SlotT s{};
@@ -487,6 +493,13 @@ static bool alloc_slot_locked(std::vector<SlotT> &vec, size_t max_cap, uint16_t 
     gen_out = s.gen;
     vec.push_back(std::move(s));
     return true;
+}
+
+template <typename SlotT>
+static void free_slot_locked(std::vector<SlotT> &vec, std::vector<uint16_t> &free_slots, SlotT *slot)
+{
+    slot->active = false;
+    free_slots.push_back((uint16_t)(slot - vec.data()));
 }
 
 template <typename SlotT>
@@ -509,7 +522,7 @@ static HANDLE open_state_impl(const std::u16string &user_sid, const std::u16stri
         return nullptr;
     }
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_state_handles, MAX_STATE_HANDLES_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_state_handles, g_state_free, MAX_STATE_HANDLES_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -713,7 +726,7 @@ static WINAPI BOOL tt_CloseState(HANDLE state)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    slot->active = false;
+    free_slot_locked(g_state_handles, g_state_free, slot);
     slot->repo.reset();
     return TRUE;
 }
@@ -1063,7 +1076,7 @@ static HANDLE open_or_create_subpath_locked(std::shared_ptr<StateRepo> repo,
         return nullptr;
     }
     uint16_t hslot = 0, hgen = 0;
-    if (!alloc_slot_locked(g_ctr_handles, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
+    if (!alloc_slot_locked(g_ctr_handles, g_ctr_free, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
         *err_out = ERR_OUTOFMEMORY_KB3;
         return nullptr;
     }
@@ -1151,7 +1164,7 @@ static WINAPI BOOL tt_CloseStateContainer(HANDLE container)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    slot->active = false;
+    free_slot_locked(g_ctr_handles, g_ctr_free, slot);
     slot->repo.reset();
     slot->node.reset();
     return TRUE;
@@ -1229,7 +1242,7 @@ static WINAPI HANDLE tt_DuplicateStateContainerHandle(HANDLE container)
     DWORD loc = src->location;
     bool cnew = src->created_new;
     uint16_t hslot = 0, hgen = 0;
-    if (!alloc_slot_locked(g_ctr_handles, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
+    if (!alloc_slot_locked(g_ctr_handles, g_ctr_free, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -1539,7 +1552,7 @@ static WINAPI HANDLE tt_CreateStateAtom(HANDLE container, const WCHAR *name)
     auto repo = cslot->repo;
     auto parent = cslot->node;
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_atom_handles, MAX_ATOM_HANDLES_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_atom_handles, g_atom_free, MAX_ATOM_HANDLES_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -1574,7 +1587,7 @@ static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
     auto orig_name = ait->second.orig_name;
     auto vals = ait->second.values;
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_atom_handles, MAX_ATOM_HANDLES_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_atom_handles, g_atom_free, MAX_ATOM_HANDLES_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -1593,7 +1606,7 @@ static WINAPI BOOL tt_CloseStateAtom(HANDLE atom)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    slot->active = false;
+    free_slot_locked(g_atom_handles, g_atom_free, slot);
     slot->repo.reset();
     slot->parent.reset();
     slot->staged.clear();
@@ -1897,7 +1910,7 @@ static WINAPI HANDLE tt_CreateStateLock(HANDLE state, const WCHAR *name)
         return nullptr;
     }
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_lock_handles, MAX_LOCK_HANDLES_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_lock_handles, g_lock_free, MAX_LOCK_HANDLES_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -2012,7 +2025,7 @@ static WINAPI BOOL tt_CloseStateLock(HANDLE lock)
                 }
             }
         }
-        slot->active = false;
+        free_slot_locked(g_lock_handles, g_lock_free, slot);
         slot->repo.reset();
         slot->name_key.clear();
         slot->handle_holds = 0;
@@ -2124,7 +2137,7 @@ static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state, const WCHAR 
         sslot->repo->notifications.emplace(key, 0ULL);
     }
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_notify_handles, MAX_NOTIFY_HANDLES_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_notify_handles, g_notify_free, MAX_NOTIFY_HANDLES_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -2141,7 +2154,7 @@ static WINAPI BOOL tt_CloseStateChangeNotification(HANDLE notify)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    slot->active = false;
+    free_slot_locked(g_notify_handles, g_notify_free, slot);
     slot->repo.reset();
     slot->name_key.clear();
     return TRUE;
@@ -2171,7 +2184,7 @@ static WINAPI BOOL tt_SubscribeStateChangeNotification(HANDLE notify, void *call
     auto repo = nslot->repo;
     auto nkey = nslot->name_key;
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_sub_handles, MAX_SUB_HANDLES_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_sub_handles, g_sub_free, MAX_SUB_HANDLES_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return FALSE;
     }
@@ -2193,7 +2206,7 @@ static WINAPI BOOL tt_UnsubscribeStateChangeNotification(HANDLE subscription)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    slot->active = false;
+    free_slot_locked(g_sub_handles, g_sub_free, slot);
     slot->repo.reset();
     slot->name_key.clear();
     slot->callback = nullptr;
@@ -2259,7 +2272,9 @@ struct BemContractSlot {
 
 static pthread_mutex_t g_bem_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<BemRefSlot>      g_bem_refs;
+static std::vector<uint16_t>        g_bem_refs_free;
 static std::vector<BemContractSlot> g_bem_contracts;
+static std::vector<uint16_t>        g_bem_contracts_free;
 
 static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_instance,
                                             BEM_FREE_CB_KB3 free_callback, void **reference)
@@ -2276,7 +2291,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
 
     tt::ScopedLock lk(g_bem_mu);
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_refs, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
     auto target = std::make_shared<BemRefTarget>();
     target->iid = gid;
     target->iface = interface_instance;
@@ -2303,7 +2318,7 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     if (!src || !src->target) return HR_E_INVALID_KB3;
     auto target = src->target;
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_refs, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    if (!alloc_slot_locked(g_bem_refs, g_bem_refs_free, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
     target->refs++;
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
@@ -2323,7 +2338,7 @@ static WINAPI void tt_BemFreeReference(void *reference)
         auto *slot = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
         if (!slot) return;
         auto target = std::move(slot->target);
-        slot->active = false;
+        free_slot_locked(g_bem_refs, g_bem_refs_free, slot);
         if (target && target->refs > 0) {
             target->refs--;
             if (target->refs == 0 && target->free_cb) {
@@ -2357,7 +2372,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
 
     tt::ScopedLock lk(g_bem_mu);
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_bem_contracts, MAX_BEM_CONTRACTS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    if (!alloc_slot_locked(g_bem_contracts, g_bem_contracts_free, MAX_BEM_CONTRACTS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
     g_bem_contracts[slot].dll_path = std::move(path);
     g_bem_contracts[slot].extension_id = eid;
     g_bem_contracts[slot].contract_desc = contract_desc;
@@ -2375,7 +2390,7 @@ static WINAPI void tt_BemFreeContract(void *contract)
     tt::ScopedLock lk(g_bem_mu);
     auto *slot = lookup_slot_locked(g_bem_contracts, (HANDLE)contract, TAG_BEM_CTR_KB3);
     if (!slot) return;
-    slot->active = false;
+    free_slot_locked(g_bem_contracts, g_bem_contracts_free, slot);
     slot->dll_path.clear();
     slot->contract_desc = nullptr;
     slot->host_contract = nullptr;
@@ -3011,6 +3026,7 @@ static pthread_cond_t g_gp_cs_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_gp_owner[2] = { 0, 0 }; /* [0] = user, [1] = machine */
 static uint32_t g_gp_depth[2] = { 0, 0 };
 static std::vector<GpCritSecSlot> g_gp_critsecs;
+static std::vector<uint16_t> g_gp_critsecs_free;
 static std::vector<GpNotifyEntry> g_gp_notifies;
 static std::unordered_map<std::u16string, bool> g_gp_force_sync;
 static std::deque<std::u16string> g_gp_force_sync_order;
@@ -3075,7 +3091,7 @@ static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
     while (!(g_gp_depth[idx] == 0 || g_gp_owner[idx] == me))
         pthread_cond_wait(&g_gp_cs_cv, &g_gp_mu);
     uint16_t slot = 0, gen = 0;
-    if (!alloc_slot_locked(g_gp_critsecs, MAX_GP_CRITSECS_KB3, slot, gen)) {
+    if (!alloc_slot_locked(g_gp_critsecs, g_gp_critsecs_free, MAX_GP_CRITSECS_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
         return nullptr;
     }
@@ -3108,7 +3124,7 @@ static WINAPI BOOL tt_LeaveCriticalPolicySectionInternal(HANDLE section)
             g_gp_owner[idx] = 0;
             notify = true;
         }
-        slot->active = false;
+        free_slot_locked(g_gp_critsecs, g_gp_critsecs_free, slot);
         slot->owner_serial = 0;
     }
     if (notify) pthread_cond_broadcast(&g_gp_cs_cv);

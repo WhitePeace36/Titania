@@ -4855,6 +4855,7 @@ struct DSoundHelperEntry {
     DWORD pid;
 };
 std::unordered_map<HWND, DSoundHelperEntry> g_dsound_helpers;
+uint32_t g_dsound_helpers_live = 0;
 pthread_mutex_t g_d3dim_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, size_t> g_d3dim_allocs;
 
@@ -4871,9 +4872,10 @@ DirectDraw *to_ddraw_locked(void *p)
 
 extern "C" void tt_ddraw_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&g_dsound_helpers_live, __ATOMIC_ACQUIRE)) return;
     Guard g;
     g_dsound_helpers.erase(h);
+    __atomic_store_n(&g_dsound_helpers_live, g_dsound_helpers.empty() ? 0u : 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -4926,6 +4928,7 @@ static HRESULT WINAPI tt_DSoundHelp(HWND hwnd, void *wndproc, DWORD pid)
     if (!wndproc || !dd_code_ptr_ok(wndproc)) return DDERR_INVALIDPARAMS;
     Guard g;
     g_dsound_helpers[hwnd] = { wndproc, pid };
+    __atomic_store_n(&g_dsound_helpers_live, 1u, __ATOMIC_RELEASE);
     return DD_OK;
 }
 

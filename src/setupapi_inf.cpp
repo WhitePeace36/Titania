@@ -6023,13 +6023,24 @@ DWORD st_lookup_locked(SetupStringTable *t, const WCHAR *str, DWORD flags, void 
 WINAPI DWORD tt_StringTableLookUpStringEx(void *h, const WCHAR *str, DWORD flags, void *extra, DWORD extra_size)
 {
     if (!h || !str) return (DWORD)-1;
-    size_t slen = 0;
-    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen) || slen >= MAX_SETUP_STR) return (DWORD)-1;
+    ustr snap_str;
+    if (!tt_read_guest_wstr(str, snap_str, MAX_SETUP_STR) || snap_str.size() >= MAX_SETUP_STR) return (DWORD)-1;
     if (extra && extra_size && !tt_mem_writable(extra, extra_size)) return (DWORD)-1;
-    tt::ScopedLock l(g_st_lock);
-    SetupStringTable *t = (SetupStringTable *)h;
-    if (!g_st_tables.count(t)) return (DWORD)-1;
-    return st_lookup_locked(t, str, flags, extra, extra_size);
+    std::vector<uint8_t> out_extra;
+    DWORD out_copy = 0;
+    DWORD id = (DWORD)-1;
+    {
+        tt::ScopedLock l(g_st_lock);
+        SetupStringTable *t = (SetupStringTable *)h;
+        if (!g_st_tables.count(t)) return (DWORD)-1;
+        if (extra && extra_size && t->max_extra_size) {
+            out_copy = extra_size < t->max_extra_size ? extra_size : t->max_extra_size;
+            out_extra.resize(out_copy);
+        }
+        id = st_lookup_locked(t, wc(snap_str), flags, out_copy ? out_extra.data() : nullptr, out_copy);
+    }
+    if (id != (DWORD)-1 && out_copy) memcpy(extra, out_extra.data(), out_copy);
+    return id;
 }
 
 WINAPI DWORD tt_StringTableLookUpString(void *h, const WCHAR *str, DWORD flags)
@@ -6040,22 +6051,31 @@ WINAPI DWORD tt_StringTableLookUpString(void *h, const WCHAR *str, DWORD flags)
 WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, const void *extra, DWORD extra_size)
 {
     if (!h || !str) return (DWORD)-1;
-    size_t slen = 0;
-    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen) || slen >= MAX_SETUP_STR) return (DWORD)-1;
-    if (extra && extra_size && !tt_mem_readable(extra, extra_size)) return (DWORD)-1;
+    ustr snap_str;
+    if (!tt_read_guest_wstr(str, snap_str, MAX_SETUP_STR) || snap_str.size() >= MAX_SETUP_STR) return (DWORD)-1;
+    size_t slen = snap_str.size();
+    std::vector<uint8_t> snap_extra;
+    if (extra && extra_size) {
+        if (extra_size > ST_MAX_EXTRA) return (DWORD)-1;
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(extra, extra_size, &pst)) return (DWORD)-1;
+        snap_extra.resize(extra_size);
+        memcpy(snap_extra.data(), extra, extra_size);
+    }
+    const WCHAR *sptr = wc(snap_str);
     tt::ScopedLock l(g_st_lock);
     SetupStringTable *t = (SetupStringTable *)h;
     if (!g_st_tables.count(t)) return (DWORD)-1;
     if (extra && extra_size > t->max_extra_size) return (DWORD)-1;
 
-    DWORD existing = st_lookup_locked(t, str, flags, nullptr, 0);
+    DWORD existing = st_lookup_locked(t, sptr, flags, nullptr, 0);
     if (existing != (DWORD)-1) {
         if ((flags & ST_NEW_EXTRADATA) && extra && extra_size <= t->max_extra_size) {
             size_t wlen = 0;
             if (st_valid_id(t, existing, &wlen)) {
                 char *ep = t->data + existing + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
                 memset(ep, 0, t->max_extra_size);
-                if (extra_size) memcpy(ep, extra, extra_size);
+                if (extra_size) memcpy(ep, snap_extra.data(), extra_size);
             }
         }
         return existing;
@@ -6090,7 +6110,7 @@ WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, c
 
     bool cs = (flags & ST_CASE_SENSITIVE) != 0;
     uint32_t id = t->nextoffset;
-    uint32_t bucket = st_hash(str, cs);
+    uint32_t bucket = st_hash(sptr, cs);
     uint32_t head = 0xffffffffu;
     memcpy(&head, t->data + bucket * sizeof(uint32_t), sizeof(uint32_t));
     if (head == 0xffffffffu) {
@@ -6114,14 +6134,14 @@ WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, c
     memcpy(t->data + id, &sentinel, sizeof(uint32_t));
     WCHAR *dst_w = (WCHAR *)(t->data + id + sizeof(uint32_t));
     for (size_t i = 0; i < slen; i++) {
-        uint16_t ch = (uint16_t)str[i];
+        uint16_t ch = (uint16_t)snap_str[i];
         if (!cs && ch < 128 && ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + ('a' - 'A'));
         dst_w[i] = (WCHAR)ch;
     }
     dst_w[slen] = 0;
     char *ep = t->data + id + sizeof(uint32_t) + str_bytes;
     if (t->max_extra_size) memset(ep, 0, t->max_extra_size);
-    if (extra && extra_size) memcpy(ep, extra, extra_size);
+    if (extra && extra_size) memcpy(ep, snap_extra.data(), extra_size);
     t->nextoffset = (uint32_t)needed;
     return id;
 }
@@ -6664,19 +6684,18 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk_ds(g_driver_store_mu);
+    /* Scan DriverStore\FileRepository off g_driver_store_mu so directory I/O never blocks other callers. */
     ustr infdir = windows_dir() + u"\\inf";
     ustr target = infdir + u"\\" + name;
     if (!exists(target)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
 
-    /* Remove matching DriverStore package if present */
     std::string data;
     DWORD err = 0;
+    std::vector<std::pair<ustr, ustr>> to_rm;
     if (read_file(target, data, err)) {
         ustr repo = system_dir() + u"\\DriverStore\\FileRepository";
         char *urepo = tt_win_to_unix(u8(repo).c_str());
         if (urepo) {
-            std::vector<ustr> to_rm;
             if (DIR *d = opendir(urepo)) {
                 struct dirent *de;
                 while ((de = readdir(d))) {
@@ -6689,10 +6708,11 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
                             while ((sde = readdir(sd))) {
                                 std::string fn(sde->d_name);
                                 if (fn.size() > 4 && !strcasecmp(fn.c_str() + fn.size() - 4, ".inf")) {
+                                    ustr cand_inf = sub + u"\\" + tt_utf8_to_u16(sde->d_name);
                                     std::string other;
                                     DWORD dummy = 0;
-                                    if (read_file(sub + u"\\" + tt_utf8_to_u16(sde->d_name), other, dummy) && other == data) {
-                                        to_rm.push_back(sub);
+                                    if (read_file(cand_inf, other, dummy) && other == data) {
+                                        to_rm.push_back({ sub, cand_inf });
                                         break;
                                     }
                                 }
@@ -6705,8 +6725,15 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
                 closedir(d);
             }
             free(urepo);
-            for (const ustr &d_rm : to_rm) remove_tree_under_repo(d_rm);
         }
+    }
+
+    tt::ScopedLock lk_ds(g_driver_store_mu);
+    if (!exists(target)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    for (const auto &rm : to_rm) {
+        std::string cur;
+        DWORD dummy = 0;
+        if (read_file(rm.second, cur, dummy) && cur == data) remove_tree_under_repo(rm.first);
     }
 
     /* Delete companion .pnf and catalog if present */
@@ -6759,10 +6786,10 @@ WINAPI LONG tt_DriverStoreFindDriverPackageW(const WCHAR *inf_path, void *unk1, 
 
     ustr staged, pdir;
     DWORD err = 0;
-    bool found = false;
-    {
+    bool found = driver_store_find_pkg(path, arch, staged, pdir, err);
+    if (found) {
         tt::ScopedLock lk_ds(g_driver_store_mu);
-        found = driver_store_find_pkg(path, arch, staged, pdir, err);
+        if (!exists(staged)) { found = false; err = ERR_NOT_FOUND; }
     }
     if (!found) {
         ret_path[0] = 0;
@@ -7069,18 +7096,17 @@ WINAPI LONG tt_DriverStoreDeleteDriverPackageW(const WCHAR *inf_path, void *unk1
     (void)unk1; (void)unk2;
     ustr path;
     if (!inf_path || !probe_wstr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
-    tt::ScopedLock lk_ds(g_driver_store_mu);
+    /* Scan DriverStore and %windir%\inf off g_driver_store_mu; re-verify and delete under lock. */
     ustr staged, pdir;
     DWORD err = 0;
     if (!driver_store_find_pkg(path, current_sys_arch(), staged, pdir, err)) {
         return HR_FROM_W32(err == ERR_NOT_FOUND ? ERR_FILE_NOT_FOUND : err);
     }
-    /* Also unpublish matching %windir%\inf\oem*.inf (case-insensitive, no gap limit) */
+    ustr infdir = windows_dir() + u"\\inf";
     std::string data;
+    std::vector<ustr> matches;
     if (read_file(staged, data, err)) {
-        ustr infdir = windows_dir() + u"\\inf";
         if (char *uinfdir = tt_win_to_unix(u8(infdir).c_str())) {
-            std::vector<ustr> matches;
             if (DIR *d = opendir(uinfdir)) {
                 struct dirent *de;
                 while ((de = readdir(d))) {
@@ -7095,17 +7121,23 @@ WINAPI LONG tt_DriverStoreDeleteDriverPackageW(const WCHAR *inf_path, void *unk1
                 closedir(d);
             }
             free(uinfdir);
-            for (const ustr &name : matches) {
-                guarded_delete(infdir + u"\\" + name);
-                ustr stem = name.substr(0, name.size() - 4);
-                ustr pnf = infdir + u"\\" + stem + u".pnf";
-                if (exists(pnf)) guarded_delete(pnf);
-                ustr cat = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\" + stem + u".cat";
-                if (exists(cat)) guarded_delete(cat);
-                tt::ScopedLock lk(g_oem_orig_mu);
-                g_oem_orig_inf.erase(u8(fold(name)));
-            }
         }
+    }
+    tt::ScopedLock lk_ds(g_driver_store_mu);
+    if (!exists(staged)) return HR_FROM_W32(ERR_FILE_NOT_FOUND);
+    for (const ustr &name : matches) {
+        ustr cand = infdir + u"\\" + name;
+        std::string cur;
+        DWORD dummy = 0;
+        if (!read_file(cand, cur, dummy) || cur != data) continue;
+        guarded_delete(cand);
+        ustr stem = name.substr(0, name.size() - 4);
+        ustr pnf = infdir + u"\\" + stem + u".pnf";
+        if (exists(pnf)) guarded_delete(pnf);
+        ustr cat = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\" + stem + u".cat";
+        if (exists(cat)) guarded_delete(cat);
+        tt::ScopedLock lk(g_oem_orig_mu);
+        g_oem_orig_inf.erase(u8(fold(name)));
     }
     remove_tree_under_repo(pdir);
     return 0;

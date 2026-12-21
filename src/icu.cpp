@@ -996,7 +996,9 @@ struct IcuGroupSlot {
 
 pthread_mutex_t g_icu_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<IcuSortSlot> g_icu_sort_slots;
+std::vector<size_t> g_icu_sort_free_slots;
 std::vector<IcuGroupSlot> g_icu_group_slots;
+std::vector<size_t> g_icu_group_free_slots;
 
 static bool read_icu_locale_arg(const WCHAR *wloc, std::string &out_ascii, DWORD *err_out)
 {
@@ -1051,14 +1053,19 @@ static WINAPI HANDLE icu_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags,
 
     pthread_mutex_lock(&g_icu_ext_lock);
     size_t idx = 0;
-    while (idx < g_icu_sort_slots.size() && g_icu_sort_slots[idx].in_use) idx++;
-    if (idx >= ICU_MAX_HANDLES_) {
-        pthread_mutex_unlock(&g_icu_ext_lock);
-        ucol_close(coll);
-        tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
-        return nullptr;
+    if (!g_icu_sort_free_slots.empty()) {
+        idx = g_icu_sort_free_slots.back();
+        g_icu_sort_free_slots.pop_back();
+    } else {
+        idx = g_icu_sort_slots.size();
+        if (idx >= ICU_MAX_HANDLES_) {
+            pthread_mutex_unlock(&g_icu_ext_lock);
+            ucol_close(coll);
+            tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
+            return nullptr;
+        }
+        g_icu_sort_slots.push_back({});
     }
-    if (idx == g_icu_sort_slots.size()) g_icu_sort_slots.push_back({});
     IcuSortSlot &s = g_icu_sort_slots[idx];
     s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
     if (s.gen == 0) s.gen = 1;
@@ -1092,6 +1099,7 @@ static WINAPI BOOL icu_SortCloseHandle(HANDLE hSortHandle)
     g_icu_sort_slots[idx].in_use = false;
     g_icu_sort_slots[idx].handle = nullptr;
     g_icu_sort_slots[idx].coll = nullptr;
+    g_icu_sort_free_slots.push_back(idx);
     pthread_mutex_unlock(&g_icu_ext_lock);
     if (coll) ucol_close(coll);
     return TRUE;
@@ -1193,13 +1201,18 @@ static WINAPI HANDLE icu_GetDefaultICUGroupingLetters(const WCHAR *lpLocaleName)
 
     pthread_mutex_lock(&g_icu_ext_lock);
     size_t idx = 0;
-    while (idx < g_icu_group_slots.size() && g_icu_group_slots[idx].in_use) idx++;
-    if (idx >= ICU_MAX_HANDLES_) {
-        pthread_mutex_unlock(&g_icu_ext_lock);
-        tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
-        return nullptr;
+    if (!g_icu_group_free_slots.empty()) {
+        idx = g_icu_group_free_slots.back();
+        g_icu_group_free_slots.pop_back();
+    } else {
+        idx = g_icu_group_slots.size();
+        if (idx >= ICU_MAX_HANDLES_) {
+            pthread_mutex_unlock(&g_icu_ext_lock);
+            tt_set_last_error(ICU_ERR_OUTOFMEMORY_);
+            return nullptr;
+        }
+        g_icu_group_slots.push_back({});
     }
-    if (idx == g_icu_group_slots.size()) g_icu_group_slots.push_back({});
     IcuGroupSlot &s = g_icu_group_slots[idx];
     s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
     if (s.gen == 0) s.gen = 1;
@@ -1230,6 +1243,7 @@ static WINAPI BOOL icu_CloseDefaultICUGroupingLetters(HANDLE hGrouping)
     g_icu_group_slots[idx].in_use = false;
     g_icu_group_slots[idx].handle = nullptr;
     g_icu_group_slots[idx].locale.clear();
+    g_icu_group_free_slots.push_back(idx);
     pthread_mutex_unlock(&g_icu_ext_lock);
     return TRUE;
 }

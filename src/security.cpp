@@ -9,6 +9,7 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "security_internal.h"
+#include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/sid.h"
 #include "proclist.h"
@@ -119,7 +120,7 @@ void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len
         const WCHAR *b = win_path;
         for (const WCHAR *p = win_path; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
         std::string n;
-        for (const WCHAR *p = b; *p; p++) n += (char)tolower(*p < 128 ? (int)*p : '_');
+        for (const WCHAR *p = b; *p; p++) n += (char)(*p < 128 ? tt_ascii_tolower((uint32_t)*p) : '_');
         elevate = elevate || n.find("setup") != std::string::npos || n.find("install") != std::string::npos || n.find("update") != std::string::npos;
     }
     if (!elevate) return;

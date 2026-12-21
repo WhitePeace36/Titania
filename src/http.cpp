@@ -9,6 +9,7 @@
  * buffered up to BODY_MAX; beyond that the transfer pauses until the program reads.
  */
 #include "http.h"
+#include "util/ascii.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
@@ -1891,16 +1892,20 @@ static const char *const mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Ju
  * Fewer than two fields or an unknown name: false, st untouched (the callers decide about a lone word). Otherwise the
  * fields are stored first, missing ones as 0 and, with fewer than four fields, the time of day as now; a field out of
  * range then fails with st written (Win11 26100: "06 Nov 1994" is asctime with day 1994, year 2000, now's time). */
+static inline constexpr bool http_ascii_alpha(uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+static inline constexpr bool http_ascii_digit(uint32_t c) { return c >= '0' && c <= '9'; }
+static inline constexpr bool http_ascii_alnum(uint32_t c) { return http_ascii_alpha(c) || http_ascii_digit(c); }
+
 bool tt_http_parse_date(const char *s, tt_systemtime *st)
 {
     struct tok { const char *word; long num; } t[7] = {};
     int n = 0;
     for (const char *p = s; *p && n < 7;) {
         unsigned char c = (unsigned char)*p;
-        if (isalpha(c)) { t[n++] = { p, -1 }; while (isalpha((unsigned char)*p)) p++; }
-        else if (isdigit(c)) {
+        if (http_ascii_alpha(c)) { t[n++] = { p, -1 }; while (http_ascii_alpha((unsigned char)*p)) p++; }
+        else if (http_ascii_digit(c)) {
             long x = 0;
-            for (; isdigit((unsigned char)*p); p++) if (x < 1000000) x = x * 10 + (*p - '0');
+            for (; http_ascii_digit((unsigned char)*p); p++) if (x < 1000000) x = x * 10 + (*p - '0');
             t[n++] = { nullptr, x };
         } else p++;
     }
@@ -1937,7 +1942,7 @@ bool tt_http_lone_word(const char *s, size_t *len)
 {
     while (*s == ' ' || *s == '\t') s++;
     const char *w = s;
-    while (isalpha((unsigned char)*s)) s++;
+    while (http_ascii_alpha((unsigned char)*s)) s++;
     size_t wl = (size_t)(s - w);
     while (*s == ' ' || *s == '\t' || *s == ',') s++;
     if (len) *len = wl;
@@ -1999,7 +2004,7 @@ template <class C> bool tt_url_split(const C *u, size_t n, tt_url_parts &p)
 {
     memset(&p, 0, sizeof p);
     size_t i = 0;
-    while (i < n && (((unsigned)u[i] < 128u && isalnum((int)(unsigned)u[i])) || u[i] == '+' || u[i] == '-' || u[i] == '.')) i++;
+    while (i < n && (http_ascii_alnum((uint32_t)u[i]) || u[i] == '+' || u[i] == '-' || u[i] == '.')) i++;
     if (!i || i >= n || u[i] != ':') return false;
     p.scheme[0] = 0; p.scheme[1] = i;
     i++;

@@ -965,6 +965,14 @@ pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, CapturedErrorBlock *> g_thread_err_ctx;
 std::unordered_map<uint64_t, ThreadCancelState> g_cancel_threads;
 std::unordered_map<uint64_t, std::vector<tt::IUnknown *>> g_service_domains;
+uint32_t g_thread_state_live = 0;
+
+void sync_thread_state_live_locked()
+{
+    uint32_t live = (!g_thread_err_ctx.empty() || !g_cancel_threads.empty() ||
+                     !g_service_domains.empty()) ? 1u : 0u;
+    __atomic_store_n(&g_thread_state_live, live, __ATOMIC_RELEASE);
+}
 std::unordered_set<void *> g_live_vrf_states;
 std::vector<GUID> g_allowed_unmarshalers;
 std::vector<std::u16string> g_remote_bindings;
@@ -1012,6 +1020,7 @@ void maybe_prune_cancel_thread_locked(uint64_t serial)
     if (it != g_cancel_threads.end() && it->second.stack.empty() && it->second.dcom_hr == S_OK) {
         g_cancel_threads.erase(it);
     }
+    sync_thread_state_live_locked();
 }
 
 void maybe_prune_service_domain_locked(uint64_t serial)
@@ -1020,6 +1029,7 @@ void maybe_prune_service_domain_locked(uint64_t serial)
     if (it != g_service_domains.end() && it->second.empty()) {
         g_service_domains.erase(it);
     }
+    sync_thread_state_live_locked();
 }
 
 void unpin_cancel_entry(uint64_t serial, uint64_t id)
@@ -1380,6 +1390,7 @@ static WINAPI HRESULT tt_RoCaptureErrorContext(HRESULT hr)
         auto it = g_thread_err_ctx.find(serial);
         if (it != g_thread_err_ctx.end()) old_blk = it->second;
         g_thread_err_ctx[serial] = blk;
+        sync_thread_state_live_locked();
     }
     if (old_blk) tt_heap_free(old_blk);
     return S_OK;
@@ -1397,6 +1408,7 @@ static WINAPI void tt_RoClearError(void)
         if (it != g_thread_err_ctx.end()) {
             old_blk = it->second;
             g_thread_err_ctx.erase(it);
+            sync_thread_state_live_locked();
         }
     }
     if (old_blk) tt_heap_free(old_blk);
@@ -1847,6 +1859,7 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
         uint64_t id = __atomic_fetch_add(&g_next_cancel_id, 1, __ATOMIC_RELAXED);
         tt::ScopedLock l(g_state_lock);
         g_cancel_threads[serial].stack.push_back({ pUnk, id, 0, false, false, 0 });
+        sync_thread_state_live_locked();
         return S_OK;
     }
     tt::IUnknown *popped = nullptr;
@@ -2057,6 +2070,7 @@ static WINAPI HRESULT tt_CoPushServiceDomain(tt::IUnknown *pObjContext)
     uint64_t serial = tt_issuer();
     tt::ScopedLock l(g_state_lock);
     g_service_domains[serial].push_back(pObjContext);
+    sync_thread_state_live_locked();
     return S_OK;
 }
 
@@ -2508,6 +2522,7 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
             for (tt::IUnknown *u : kv.second) release_list.push_back(u);
         }
         g_service_domains.clear();
+        sync_thread_state_live_locked();
     }
     for (CapturedErrorBlock *b : err_blks) tt_heap_free(b);
     for (tt::IUnknown *u : release_list) tt_com_safe_release(u);
@@ -2516,7 +2531,7 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
 
 extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
 {
-    if (!serial) return;
+    if (!serial || !__atomic_load_n(&g_thread_state_live, __ATOMIC_ACQUIRE)) return;
     CapturedErrorBlock *err_blk = nullptr;
     std::vector<tt::IUnknown *> release_list;
     {
@@ -2546,6 +2561,7 @@ extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
             release_list.insert(release_list.end(), its->second.begin(), its->second.end());
             g_service_domains.erase(its);
         }
+        sync_thread_state_live_locked();
     }
     if (err_blk) tt_heap_free(err_blk);
     for (tt::IUnknown *u : release_list) tt_com_safe_release(u);

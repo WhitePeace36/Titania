@@ -305,6 +305,7 @@ struct asn1_mod_slot {
 };
 pthread_mutex_t asn1_mod_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<asn1_mod_slot> g_asn1_mods;
+std::vector<size_t> g_asn1_mod_free_slots;
 
 } // namespace
 
@@ -1404,11 +1405,11 @@ static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void
     (void)flags; (void)reserved;
     if (!pModule) return 0;
     tt::ScopedLock lk(asn1_mod_lock);
-    for (size_t i = 0; i < g_asn1_mods.size(); i++) {
-        if (!g_asn1_mods[i].active) {
-            g_asn1_mods[i] = { true, pModule, nullptr, nullptr };
-            return (DWORD)(i + 1);
-        }
+    if (!g_asn1_mod_free_slots.empty()) {
+        size_t i = g_asn1_mod_free_slots.back();
+        g_asn1_mod_free_slots.pop_back();
+        g_asn1_mods[i] = { true, pModule, nullptr, nullptr };
+        return (DWORD)(i + 1);
     }
     g_asn1_mods.push_back({ true, pModule, nullptr, nullptr });
     return (DWORD)g_asn1_mods.size();
@@ -1423,6 +1424,7 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
         enc = g_asn1_mods[h - 1].encoder;
         dec = g_asn1_mods[h - 1].decoder;
         g_asn1_mods[h - 1] = {};
+        g_asn1_mod_free_slots.push_back((size_t)(h - 1));
     }
     if (enc) {
         auto fn = api<void (WINAPI *)(void *)>("msasn1", "ASN1_CloseEncoder");

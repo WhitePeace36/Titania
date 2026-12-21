@@ -780,6 +780,7 @@ struct AxHostRecord {
     std::shared_ptr<tt::IUnknown> control;
 };
 std::map<HWND, AxHostRecord> g_ax_hosts;
+uint32_t g_ax_hosts_live = 0;
 bool g_ax_win_inited = false;
 
 std::shared_ptr<tt::IUnknown> make_ax_com_ref(tt::IUnknown *u)
@@ -900,6 +901,7 @@ public:
             old_ctrl = std::move(rec.control);
             rec.host = std::move(new_host);
             rec.control = std::move(new_ctrl);
+            __atomic_store_n(&g_ax_hosts_live, 1u, __ATOMIC_RELEASE);
         }
         /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
         if (old_ctrl && old_ctrl.get() != pUnkControl) {
@@ -1015,6 +1017,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ctrl = std::move(it->second.control);
                 host = std::move(it->second.host);
                 g_ax_hosts.erase(it);
+                __atomic_store_n(&g_ax_hosts_live, g_ax_hosts.empty() ? 0u : 1u, __ATOMIC_RELEASE);
             }
         }
         if (ctrl) {
@@ -1037,7 +1040,7 @@ TT_IMAGE_PROCS("atl", wndproc_atlax, (void *)atl_ax_wndproc)
 
 extern "C" void tt_atl_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&g_ax_hosts_live, __ATOMIC_ACQUIRE)) return;
     AxHostRecord drop;
     {
         tt::ScopedLock lk(g_ax_lock);
@@ -1045,6 +1048,7 @@ extern "C" void tt_atl_window_destroyed(HWND h)
         if (it != g_ax_hosts.end()) {
             drop = std::move(it->second);
             g_ax_hosts.erase(it);
+            __atomic_store_n(&g_ax_hosts_live, g_ax_hosts.empty() ? 0u : 1u, __ATOMIC_RELEASE);
         }
     }
 }

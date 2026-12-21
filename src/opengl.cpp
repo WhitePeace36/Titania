@@ -120,10 +120,13 @@ static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
 static std::unordered_map<HWND, int> win_format;
 static pthread_mutex_t dc_fmt_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: never nests with gl_lock or gdi_lock */
 static std::unordered_map<HDC, int> dc_format;
+static uint32_t dc_format_live = 0;
 extern "C" void tt_gl_dc_erase(HDC h)
 {
+    if (!h || !__atomic_load_n(&dc_format_live, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&dc_fmt_lock);
     dc_format.erase(h);
+    __atomic_store_n(&dc_format_live, dc_format.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&dc_fmt_lock);
 }
 
@@ -876,6 +879,7 @@ static void glsurf_unref_locked(glsurf *s)
     }
     free(s->front_px); s->front_px = nullptr; s->front_bytes = 0;
     free(s->peer_px); s->peer_px = nullptr; s->peer_bytes = 0;
+    pthread_mutex_destroy(&s->swap_bind_lock);
     /* keep s itself allocated so any late Wayland frame callback can safely increment frame_seq */
 }
 
@@ -2486,7 +2490,7 @@ static WINAPI BOOL tt_wglSetPixelFormat(HDC dc, int i, const PFD *p)
         pthread_mutex_lock(&dc_fmt_lock);
         auto it = dc_format.find(dc);
         BOOL ok = it == dc_format.end() || it->second == i;
-        if (ok) dc_format[dc] = i;
+        if (ok) { dc_format[dc] = i; __atomic_store_n(&dc_format_live, 1u, __ATOMIC_RELEASE); }
         pthread_mutex_unlock(&dc_fmt_lock);
         if (!ok) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
         return ok;

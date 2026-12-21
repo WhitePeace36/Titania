@@ -8,6 +8,8 @@
  * and undocumented shell/desktop/hook/compat helpers.
  */
 #include "user32_internal.h"
+#include <list>
+#include <map>
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
@@ -51,10 +53,13 @@ struct legacy_hook_rec { int id; void *fn; HANDLE hhook; };
 std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
 std::vector<uint8_t> g_user_api_hook_bytes;
-std::unordered_map<HWND, HWND> g_delegated_input;
-std::unordered_map<DWORD, DWORD> g_sys_thread_flags;
-std::unordered_map<DWORD, int> g_msg_queue_size;
-std::unordered_map<ULONG_PTR, std::vector<DWORD>> g_saved_sys_colors;
+std::list<HWND> g_delegated_input_lru;
+std::unordered_map<HWND, std::pair<HWND, std::list<HWND>::iterator>> g_delegated_input;
+std::list<DWORD> g_sys_thread_flags_lru;
+std::unordered_map<DWORD, std::pair<DWORD, std::list<DWORD>::iterator>> g_sys_thread_flags;
+std::list<DWORD> g_msg_queue_size_lru;
+std::unordered_map<DWORD, std::pair<int, std::list<DWORD>::iterator>> g_msg_queue_size;
+std::map<ULONG_PTR, std::vector<DWORD>> g_saved_sys_colors;
 ULONG_PTR g_next_syscolor_handle = 1;
 DWORD g_app_compat_flags = 0;
 DWORD g_app_compat_flags2 = 0;
@@ -62,17 +67,47 @@ std::unordered_set<HWND> g_print_redirected;
 std::unordered_set<HWND> g_intercept_windows;
 std::unordered_set<DWORD> g_touchpad_threads;
 std::unordered_set<HWND> g_touchpad_windows;
+uint32_t g_uext_hwnd_live = 0;
+uint32_t g_uext_tid_live = 0;
+
+void uext_sync_hwnd_live_locked()
+{
+    uint32_t live = (!g_shell_hooks.empty() || !g_sys_menus.empty() || !g_winnls_enabled.empty() ||
+                     !g_delegated_input.empty() || !g_print_redirected.empty() ||
+                     !g_intercept_windows.empty() || !g_touchpad_windows.empty() ||
+                     !g_comp_attrs.empty() || g_progman_hwnd || g_taskman_hwnd ||
+                     g_shell_hwnd || !g_shell_hwnds.empty() || g_shell_lv_hwnd ||
+                     g_logon_notify_hwnd) ? 1u : 0u;
+    __atomic_store_n(&g_uext_hwnd_live, live, __ATOMIC_RELEASE);
+}
+
+void uext_sync_tid_live_locked()
+{
+    uint32_t live = (!g_sys_thread_flags.empty() || !g_msg_queue_size.empty() ||
+                     !g_touchpad_threads.empty()) ? 1u : 0u;
+    __atomic_store_n(&g_uext_tid_live, live, __ATOMIC_RELEASE);
+}
 
 extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
 {
-    if (!h) return;
+    if (!h || !__atomic_load_n(&g_uext_hwnd_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(uext_lock);
     g_shell_hooks.erase(h);
     g_sys_menus.erase(h);
     g_winnls_enabled.erase(h);
-    g_delegated_input.erase(h);
-    for (auto it = g_delegated_input.begin(); it != g_delegated_input.end(); )
-        it = (it->second == h) ? g_delegated_input.erase(it) : std::next(it);
+    auto dit = g_delegated_input.find(h);
+    if (dit != g_delegated_input.end()) {
+        g_delegated_input_lru.erase(dit->second.second);
+        g_delegated_input.erase(dit);
+    }
+    for (auto it = g_delegated_input.begin(); it != g_delegated_input.end(); ) {
+        if (it->second.first == h) {
+            g_delegated_input_lru.erase(it->second.second);
+            it = g_delegated_input.erase(it);
+        } else {
+            ++it;
+        }
+    }
     g_print_redirected.erase(h);
     g_intercept_windows.erase(h);
     g_touchpad_windows.erase(h);
@@ -84,14 +119,22 @@ extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
         it = (it->second == h) ? g_shell_hwnds.erase(it) : std::next(it);
     if (g_shell_lv_hwnd == h) g_shell_lv_hwnd = nullptr;
     if (g_logon_notify_hwnd == h) g_logon_notify_hwnd = nullptr;
+    uext_sync_hwnd_live_locked();
 }
 extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
 {
-    if (!tid) return;
+    if (!tid || !__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(uext_lock);
-    g_sys_thread_flags.erase(tid);
-    g_msg_queue_size.erase(tid);
+    if (auto it = g_sys_thread_flags.find(tid); it != g_sys_thread_flags.end()) {
+        g_sys_thread_flags_lru.erase(it->second.second);
+        g_sys_thread_flags.erase(it);
+    }
+    if (auto it = g_msg_queue_size.find(tid); it != g_msg_queue_size.end()) {
+        g_msg_queue_size_lru.erase(it->second.second);
+        g_msg_queue_size.erase(it);
+    }
     g_touchpad_threads.erase(tid);
+    uext_sync_tid_live_locked();
 }
 DWORD g_max_touchpad_sensitivity = 0;
 int32_t g_imm_entry_table_init = 0;
@@ -472,6 +515,7 @@ static WINAPI BOOL tt_RegisterShellHookWindow(HWND hwnd)
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
     g_shell_hooks.insert(hwnd);
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 
@@ -479,7 +523,9 @@ static WINAPI BOOL tt_DeregisterShellHookWindow(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
-    return g_shell_hooks.erase(hwnd) ? TRUE : FALSE;
+    BOOL ok = g_shell_hooks.erase(hwnd) ? TRUE : FALSE;
+    uext_sync_hwnd_live_locked();
+    return ok;
 }
 
 /* ---- DlgDirList* and DlgDirSelect* ---- */
@@ -1219,6 +1265,7 @@ static WINAPI BOOL tt_WINNLSEnableIME(HWND hwnd, BOOL bFlag)
     auto it = g_winnls_enabled.find(hwnd);
     if (it != g_winnls_enabled.end()) prev = it->second;
     g_winnls_enabled[hwnd] = (bFlag != FALSE);
+    uext_sync_hwnd_live_locked();
     return prev ? TRUE : FALSE;
 }
 
@@ -1389,15 +1436,29 @@ static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e,
         return FALSE;
     }
     tt::ScopedLock l(uext_lock);
+    auto existing = g_delegated_input.find(src);
+    if (existing != g_delegated_input.end()) {
+        existing->second.first = dst;
+        g_delegated_input_lru.splice(g_delegated_input_lru.end(), g_delegated_input_lru, existing->second.second);
+        return TRUE;
+    }
     if (g_delegated_input.size() >= 4096) {
         for (auto it = g_delegated_input.begin(); it != g_delegated_input.end();) {
-            if (!tt_window_get(it->first) || !tt_window_get(it->second)) it = g_delegated_input.erase(it);
-            else ++it;
+            if (!tt_window_get(it->first) || !tt_window_get(it->second.first)) {
+                g_delegated_input_lru.erase(it->second.second);
+                it = g_delegated_input.erase(it);
+            } else {
+                ++it;
+            }
         }
-        if (g_delegated_input.size() >= 4096 && !g_delegated_input.count(src))
-            g_delegated_input.erase(g_delegated_input.begin());
+        if (g_delegated_input.size() >= 4096 && !g_delegated_input_lru.empty()) {
+            g_delegated_input.erase(g_delegated_input_lru.front());
+            g_delegated_input_lru.pop_front();
+        }
     }
-    g_delegated_input[src] = dst;
+    g_delegated_input_lru.push_back(src);
+    g_delegated_input.emplace(src, std::make_pair(dst, std::prev(g_delegated_input_lru.end())));
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 static WINAPI BOOL tt_UndelegateInput(void *a, void *b)
@@ -1410,8 +1471,10 @@ static WINAPI BOOL tt_UndelegateInput(void *a, void *b)
     tt::ScopedLock l(uext_lock);
     auto it = g_delegated_input.find(src);
     if (it != g_delegated_input.end()) {
-        if (!b || it->second == (HWND)b) {
+        if (!b || it->second.first == (HWND)b) {
+            g_delegated_input_lru.erase(it->second.second);
             g_delegated_input.erase(it);
+            uext_sync_hwnd_live_locked();
             return TRUE;
         }
     }
@@ -1510,16 +1573,16 @@ static WINAPI void tt_SetInternalWindowPos(HWND hwnd, UINT showCmd, RECT *rect, 
 }
 
 static WINAPI HWND tt_GetProgmanWindow(void) { tt::ScopedLock l(uext_lock); return g_progman_hwnd; }
-static WINAPI HWND tt_SetProgmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_progman_hwnd = hwnd; return hwnd; }
+static WINAPI HWND tt_SetProgmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_progman_hwnd = hwnd; uext_sync_hwnd_live_locked(); return hwnd; }
 static WINAPI HWND tt_GetTaskmanWindow(void) { tt::ScopedLock l(uext_lock); return g_taskman_hwnd; }
-static WINAPI HWND tt_SetTaskmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_taskman_hwnd = hwnd; return hwnd; }
+static WINAPI HWND tt_SetTaskmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_taskman_hwnd = hwnd; uext_sync_hwnd_live_locked(); return hwnd; }
 extern "C" HWND tt_get_shell_window_for_desk(int desk)
 {
     tt::ScopedLock l(uext_lock);
     auto it = g_shell_hwnds.find(desk);
     if (it == g_shell_hwnds.end()) return nullptr;
     HWND h = it->second;
-    if (!h || !tt_window_get(h)) { g_shell_hwnds.erase(it); return nullptr; }
+    if (!h || !tt_window_get(h)) { g_shell_hwnds.erase(it); uext_sync_hwnd_live_locked(); return nullptr; }
     return h;
 }
 static BOOL set_shell_window_common(HWND hwnd, HWND hwndListView, bool set_lv)
@@ -1535,6 +1598,7 @@ static BOOL set_shell_window_common(HWND hwnd, HWND hwndListView, bool set_lv)
         g_shell_hwnds[desk] = hwnd;
         g_shell_hwnd = hwnd;
         if (set_lv) g_shell_lv_hwnd = hwndListView;
+        uext_sync_hwnd_live_locked();
     }
     tt_SetWindowPos(hwnd, (HWND)1 /* HWND_BOTTOM */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     return TRUE;
@@ -1602,9 +1666,20 @@ static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
-    if (g_sys_thread_flags.size() >= 4096 && !g_sys_thread_flags.count(tid))
-        g_sys_thread_flags.erase(g_sys_thread_flags.begin());
-    g_sys_thread_flags[tid] = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
+    DWORD masked = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
+    auto it = g_sys_thread_flags.find(tid);
+    if (it != g_sys_thread_flags.end()) {
+        it->second.first = masked;
+        g_sys_thread_flags_lru.splice(g_sys_thread_flags_lru.end(), g_sys_thread_flags_lru, it->second.second);
+    } else {
+        if (g_sys_thread_flags.size() >= 4096 && !g_sys_thread_flags_lru.empty()) {
+            g_sys_thread_flags.erase(g_sys_thread_flags_lru.front());
+            g_sys_thread_flags_lru.pop_front();
+        }
+        g_sys_thread_flags_lru.push_back(tid);
+        g_sys_thread_flags.emplace(tid, std::make_pair(masked, std::prev(g_sys_thread_flags_lru.end())));
+    }
+    uext_sync_tid_live_locked();
 }
 static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); return TRUE; }
 
@@ -1644,6 +1719,7 @@ static WINAPI BOOL tt_SetLogonNotifyWindow(HWND hwnd, HANDLE hEvent)
     (void)hEvent;
     tt::ScopedLock l(uext_lock);
     g_logon_notify_hwnd = hwnd;
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 
@@ -1658,9 +1734,20 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGtid ? pGtid() : 0;
     tt::ScopedLock l(uext_lock);
-    if (g_msg_queue_size.size() >= 4096 && !g_msg_queue_size.count(tid))
-        g_msg_queue_size.erase(g_msg_queue_size.begin());
-    g_msg_queue_size[tid] = cMessagesMax ? cMessagesMax : 8;
+    int val = cMessagesMax ? cMessagesMax : 8;
+    auto it = g_msg_queue_size.find(tid);
+    if (it != g_msg_queue_size.end()) {
+        it->second.first = val;
+        g_msg_queue_size_lru.splice(g_msg_queue_size_lru.end(), g_msg_queue_size_lru, it->second.second);
+    } else {
+        if (g_msg_queue_size.size() >= 4096 && !g_msg_queue_size_lru.empty()) {
+            g_msg_queue_size.erase(g_msg_queue_size_lru.front());
+            g_msg_queue_size_lru.pop_front();
+        }
+        g_msg_queue_size_lru.push_back(tid);
+        g_msg_queue_size.emplace(tid, std::make_pair(val, std::prev(g_msg_queue_size_lru.end())));
+    }
+    uext_sync_tid_live_locked();
     return TRUE;
 }
 
@@ -1735,6 +1822,7 @@ static WINAPI BOOL tt_SetSystemMenu(HWND hwnd, HMENU hMenu)
     if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
     g_sys_menus[hwnd] = hMenu;
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 
@@ -1782,6 +1870,7 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
     }
     tt::ScopedLock l(uext_lock);
     g_comp_attrs[w->hwnd][d.Attrib] = std::move(payload);
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 
@@ -1861,8 +1950,15 @@ static WINAPI BOOL tt_UserClientDllInitialize(HINSTANCE hinst, DWORD reason, voi
         auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
         DWORD tid = pGtid ? pGtid() : 0;
         tt::ScopedLock l(uext_lock);
-        g_sys_thread_flags.erase(tid);
-        g_msg_queue_size.erase(tid);
+        if (auto it = g_sys_thread_flags.find(tid); it != g_sys_thread_flags.end()) {
+            g_sys_thread_flags_lru.erase(it->second.second);
+            g_sys_thread_flags.erase(it);
+        }
+        if (auto it = g_msg_queue_size.find(tid); it != g_msg_queue_size.end()) {
+            g_msg_queue_size_lru.erase(it->second.second);
+            g_msg_queue_size.erase(it);
+        }
+        uext_sync_tid_live_locked();
     }
     return TRUE;
 }
@@ -1908,6 +2004,7 @@ static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
     tt::ScopedLock l(uext_lock);
     if (fConvert) g_intercept_windows.insert(hwnd);
     else g_intercept_windows.erase(hwnd);
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 
@@ -1946,6 +2043,7 @@ static WINAPI BOOL tt_RegisterTouchpadCapableThread(BOOL fCapable)
     tt::ScopedLock l(uext_lock);
     if (fCapable) g_touchpad_threads.insert(tid);
     else g_touchpad_threads.erase(tid);
+    uext_sync_tid_live_locked();
     return TRUE;
 }
 
@@ -1958,6 +2056,7 @@ static WINAPI BOOL tt_RegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapable)
     tt::ScopedLock l(uext_lock);
     if (fCapable) g_touchpad_windows.insert(hwnd);
     else g_touchpad_windows.erase(hwnd);
+    uext_sync_hwnd_live_locked();
     return TRUE;
 }
 

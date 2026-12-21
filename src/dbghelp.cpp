@@ -146,6 +146,8 @@ struct module_info {
     bool pdb_x86 = false;              /* the PDB is i386 (DBI machine 0x14C): its publics carry C decoration */
     std::string pdb_path;
     std::vector<sym> syms;             /* sorted by address */
+    ULONG max_sym_size = 0;
+    bool max_sym_size_valid = false;
     bool name_map_valid = false;
     DWORD name_map_options = 0;
     std::unordered_map<std::string, size_t> syms_by_name;   /* lazy display-name -> first index in syms */
@@ -154,6 +156,9 @@ struct module_info {
     std::vector<srcsrv_entry> srcsrv;
     std::unordered_map<std::string, std::string> srcsrv_vars;
     std::vector<line_entry> lines;     /* sorted by (addr, line_num) */
+    bool line_file_map_valid = false;
+    std::unordered_map<std::string, std::vector<size_t>> lines_by_path;
+    std::unordered_map<std::string, std::vector<size_t>> lines_by_base;
 };
 struct IMAGEHLP_STACK_FRAME_ {
     DWORD64 InstructionOffset;
@@ -238,6 +243,41 @@ void invalidate_sym_name_map(module_info &m)
 {
     m.name_map_valid = false;
     m.syms_by_name.clear();
+    m.max_sym_size_valid = false;
+    m.max_sym_size = 0;
+}
+std::string norm_line_path(const char *s)
+{
+    std::string r;
+    if (!s) return r;
+    r.reserve(strlen(s));
+    for (const char *p = s; *p; p++) {
+        unsigned char uc = (unsigned char)*p;
+        if (uc == '/') r.push_back('\\');
+        else if (uc >= 'A' && uc <= 'Z') r.push_back((char)(uc + 32));
+        else r.push_back((char)uc);
+    }
+    return r;
+}
+void ensure_line_file_map(module_info &m)
+{
+    if (m.line_file_map_valid) return;
+    m.lines_by_path.clear();
+    m.lines_by_base.clear();
+    for (size_t i = 0; i < m.lines.size(); i++) {
+        std::string np = norm_line_path(m.lines[i].file.c_str());
+        size_t pos = np.rfind('\\');
+        std::string base = (pos == std::string::npos) ? np : np.substr(pos + 1);
+        m.lines_by_path[np].push_back(i);
+        m.lines_by_base[base].push_back(i);
+    }
+    auto by_line = [&](size_t a, size_t b) {
+        if (m.lines[a].line_num != m.lines[b].line_num) return m.lines[a].line_num < m.lines[b].line_num;
+        return a < b;
+    };
+    for (auto &kv : m.lines_by_path) std::sort(kv.second.begin(), kv.second.end(), by_line);
+    for (auto &kv : m.lines_by_base) std::sort(kv.second.begin(), kv.second.end(), by_line);
+    m.line_file_map_valid = true;
 }
 module_info *find_mod_by_base(sym_process *p, DWORD64 base)
 {
@@ -1413,17 +1453,25 @@ BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_nam
         const line_entry *best = nullptr;
         size_t best_idx = 0;
         DWORD best_delta = UINT32_MAX;
+        std::string nq = norm_line_path(file_name);
+        bool query_has_sep = nq.find('\\') != std::string::npos;
         for (auto &m : p->mods) {
             if (mod_name && *mod_name && strcasecmp(m.name.c_str(), mod_name) != 0) continue;
             mod_matched = true;
             load_pdb(p, m);
-            for (size_t i = 0; i < m.lines.size(); i++) {
+            if (m.lines.empty()) continue;
+            ensure_line_file_map(m);
+            const auto &idx_map = query_has_sep ? m.lines_by_path : m.lines_by_base;
+            auto fit = idx_map.find(nq);
+            if (fit == idx_map.end()) continue;
+            const auto &idxs = fit->second;
+            auto lit = std::lower_bound(idxs.begin(), idxs.end(), line_num,
+                                        [&](size_t idx, DWORD ln) { return m.lines[idx].line_num < ln; });
+            if (lit != idxs.end()) {
+                size_t i = *lit;
                 const line_entry &e = m.lines[i];
-                if (!paths_match_srcsrv(e.file, file_name)) continue;
-                if (e.line_num >= line_num) {
-                    DWORD d = e.line_num - line_num;
-                    if (d < best_delta) { best_delta = d; best = &e; best_idx = i; if (!d) break; }
-                }
+                DWORD d = e.line_num - line_num;
+                if (d < best_delta) { best_delta = d; best = &e; best_idx = i; }
             }
             if (best && best_delta == 0) break;
         }
@@ -2454,6 +2502,9 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                         std::sort(mi.lines.begin(), mi.lines.end(), [](const line_entry &a, const line_entry &b) {
                             return a.addr != b.addr ? a.addr < b.addr : a.line_num < b.line_num;
                         });
+                        mi.line_file_map_valid = false;
+                        mi.lines_by_path.clear();
+                        mi.lines_by_base.clear();
                     }
                     /* a function hides the public at its address (Windows names the function) */
                     std::sort(psyms.begin(), psyms.end(), [](const sym &a, const sym &b) { return a.addr != b.addr ? a.addr < b.addr : a.tag < b.tag; });
@@ -6394,22 +6445,40 @@ static BOOL delete_symbol_impl(HANDLE process, ULONG64 base, const std::string *
     sym_process *p = find_proc(process);
     if (!p) return FALSE;
     bool removed = false;
-    for (auto &m : p->mods) {
-        if (base && m.base != base) continue;
+    bool has_name = (name && !name->empty());
+    auto delete_in_mod = [&](module_info &m) {
         load_symbols(p, m);
-        bool mod_removed = false;
-        for (auto it = m.syms.begin(); it != m.syms.end();) {
-            bool match_addr = (addr != 0 && it->addr == addr);
-            bool match_name = (name && !name->empty() && strcasecmp(sym_display_name(*it, m, p->options).c_str(), name->c_str()) == 0);
-            if ((addr && name && !name->empty()) ? (match_addr && match_name) : (match_addr || match_name)) {
-                it = m.syms.erase(it);
-                removed = true;
-                mod_removed = true;
-            } else {
-                ++it;
+        size_t before = m.syms.size();
+        if (addr != 0) {
+            auto lo = std::lower_bound(m.syms.begin(), m.syms.end(), addr,
+                                       [](const sym &s, DWORD64 a) { return s.addr < a; });
+            auto hi = std::upper_bound(lo, m.syms.end(), addr,
+                                       [](DWORD64 a, const sym &s) { return a < s.addr; });
+            if (lo != hi) {
+                if (!has_name) {
+                    m.syms.erase(lo, hi);
+                } else {
+                    auto keep = std::remove_if(lo, hi, [&](const sym &s) {
+                        return strcasecmp(sym_display_name(s, m, p->options).c_str(), name->c_str()) == 0;
+                    });
+                    if (keep != hi) m.syms.erase(keep, hi);
+                }
             }
+        } else if (has_name) {
+            auto keep = std::remove_if(m.syms.begin(), m.syms.end(), [&](const sym &s) {
+                return strcasecmp(sym_display_name(s, m, p->options).c_str(), name->c_str()) == 0;
+            });
+            if (keep != m.syms.end()) m.syms.erase(keep, m.syms.end());
         }
-        if (mod_removed) invalidate_sym_name_map(m);
+        if (m.syms.size() != before) {
+            removed = true;
+            invalidate_sym_name_map(m);
+        }
+    };
+    if (base) {
+        if (module_info *m = find_mod_by_base(p, base)) delete_in_mod(*m);
+    } else {
+        for (auto &m : p->mods) delete_in_mod(m);
     }
     if (!removed) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     return TRUE;
@@ -6479,7 +6548,18 @@ static BOOL enum_symbols_for_addr_t(HANDLE process, DWORD64 addr, enum_sym_cb<C>
         module_info *m = module_at(p, addr);
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_symbols(p, *m);
-        for (size_t i = 0; i < m->syms.size(); i++) {
+        if (!m->max_sym_size_valid) {
+            ULONG mx = 0;
+            for (const sym &s : m->syms) if (s.size > mx) mx = s.size;
+            m->max_sym_size = mx;
+            m->max_sym_size_valid = true;
+        }
+        auto hi = std::upper_bound(m->syms.begin(), m->syms.end(), addr,
+                                   [](DWORD64 a, const sym &s) { return a < s.addr; });
+        DWORD64 lo_addr = (addr > m->max_sym_size) ? (addr - m->max_sym_size) : 0;
+        auto lo = std::lower_bound(m->syms.begin(), hi, lo_addr,
+                                   [](const sym &s, DWORD64 a) { return s.addr < a; });
+        for (size_t i = (size_t)(lo - m->syms.begin()), end = (size_t)(hi - m->syms.begin()); i < end; i++) {
             const sym &s = m->syms[i];
             if (s.addr == addr || (s.addr <= addr && s.size > 0 && addr < s.addr + s.size))
                 hits.push_back({ m->base, s.addr, (ULONG)(i + 1), s.size, s.flags, s.tag, sym_display_name(s, *m, p->options) });

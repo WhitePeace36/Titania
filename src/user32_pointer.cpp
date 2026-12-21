@@ -306,6 +306,12 @@ std::vector<WndGesture> gesture_cfgs;
 std::vector<GestureHandleEntry> gesture_handles;
 struct PtpWindowEntry { HWND hwnd; DWORD flags; };
 std::vector<PtpWindowEntry> ptp_windows;
+uint32_t g_gesture_cfgs_live = 0;   /* atomic non-empty flag for gesture_cfgs (under gesture_lock) */
+uint32_t g_ptr_win_live = 0;        /* atomic non-empty flag for dev_notify_windows|ptp_windows (under pointer_lock) */
+static inline void ptr_sync_win_live_locked()
+{
+    __atomic_store_n(&g_ptr_win_live, (!dev_notify_windows.empty() || !ptp_windows.empty()) ? 1u : 0u, __ATOMIC_RELEASE);
+}
 struct RimMonitorMapEntry { HANDLE hRim; HANDLE hDevice; HMONITOR hMonitor; };
 std::vector<RimMonitorMapEntry> rim_monitor_maps;
 __thread DWORD tls_ptp_thread_flags = 0;
@@ -481,12 +487,14 @@ static void notify_device_change(HANDLE dev, DWORD flag)
     pthread_mutex_lock(&pointer_lock);
     for (size_t i = 0; i < dev_notify_windows.size(); ) {
         if (!tt_window_get(dev_notify_windows[i].hwnd)) {
-            dev_notify_windows.erase(dev_notify_windows.begin() + (ptrdiff_t)i);
+            dev_notify_windows[i] = dev_notify_windows.back();
+            dev_notify_windows.pop_back();
         } else {
             targets.push_back(dev_notify_windows[i].hwnd);
             i++;
         }
     }
+    ptr_sync_win_live_locked();
     pthread_mutex_unlock(&pointer_lock);
     for (HWND h : targets) {
         if (tt_window *w = tt_window_get(h))
@@ -956,23 +964,36 @@ static void build_device_properties(const PointerDevice &d, std::vector<POINTER_
 /* ---- Internal hooks for user32_window.cpp / user32_events.cpp ---- */
 void tt_user32::pointer_window_destroyed(HWND h)
 {
-    pthread_mutex_lock(&gesture_lock);
-    for (size_t i = 0; i < gesture_cfgs.size(); ) {
-        if (gesture_cfgs[i].hwnd == h) gesture_cfgs.erase(gesture_cfgs.begin() + (ptrdiff_t)i);
-        else i++;
+    if (!h) return;
+    if (__atomic_load_n(&g_gesture_cfgs_live, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&gesture_lock);
+        for (size_t i = 0; i < gesture_cfgs.size(); ) {
+            if (gesture_cfgs[i].hwnd == h) {
+                gesture_cfgs[i] = std::move(gesture_cfgs.back());
+                gesture_cfgs.pop_back();
+            } else i++;
+        }
+        __atomic_store_n(&g_gesture_cfgs_live, gesture_cfgs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gesture_lock);
     }
-    pthread_mutex_unlock(&gesture_lock);
 
-    pthread_mutex_lock(&pointer_lock);
-    for (size_t i = 0; i < dev_notify_windows.size(); ) {
-        if (dev_notify_windows[i].hwnd == h) dev_notify_windows.erase(dev_notify_windows.begin() + (ptrdiff_t)i);
-        else i++;
+    if (__atomic_load_n(&g_ptr_win_live, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&pointer_lock);
+        for (size_t i = 0; i < dev_notify_windows.size(); ) {
+            if (dev_notify_windows[i].hwnd == h) {
+                dev_notify_windows[i] = dev_notify_windows.back();
+                dev_notify_windows.pop_back();
+            } else i++;
+        }
+        for (size_t i = 0; i < ptp_windows.size(); ) {
+            if (ptp_windows[i].hwnd == h) {
+                ptp_windows[i] = ptp_windows.back();
+                ptp_windows.pop_back();
+            } else i++;
+        }
+        ptr_sync_win_live_locked();
+        pthread_mutex_unlock(&pointer_lock);
     }
-    for (size_t i = 0; i < ptp_windows.size(); ) {
-        if (ptp_windows[i].hwnd == h) ptp_windows.erase(ptp_windows.begin() + (ptrdiff_t)i);
-        else i++;
-    }
-    pthread_mutex_unlock(&pointer_lock);
 }
 
 void tt_user32::pointer_defwndproc_touch(LPARAM lp)
@@ -1260,19 +1281,22 @@ static WINAPI BOOL tt_RegisterPointerDeviceNotifications(HWND h, BOOL notifyRang
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     for (size_t i = 0; i < dev_notify_windows.size(); ) {
-        if (!tt_window_get(dev_notify_windows[i].hwnd))
-            dev_notify_windows.erase(dev_notify_windows.begin() + (ptrdiff_t)i);
-        else i++;
+        if (!tt_window_get(dev_notify_windows[i].hwnd)) {
+            dev_notify_windows[i] = dev_notify_windows.back();
+            dev_notify_windows.pop_back();
+        } else i++;
     }
     for (auto &e : dev_notify_windows) {
-        if (e.hwnd == h) { e.notifyRange = notifyRange != 0; pthread_mutex_unlock(&pointer_lock); return TRUE; }
+        if (e.hwnd == h) { e.notifyRange = notifyRange != 0; ptr_sync_win_live_locked(); pthread_mutex_unlock(&pointer_lock); return TRUE; }
     }
     if (dev_notify_windows.size() >= MAX_NOTIFY_WINDOWS) {
+        ptr_sync_win_live_locked();
         pthread_mutex_unlock(&pointer_lock);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     dev_notify_windows.push_back({ h, notifyRange != 0 });
+    ptr_sync_win_live_locked();
     pthread_mutex_unlock(&pointer_lock);
     return TRUE;
 }
@@ -1413,19 +1437,22 @@ static WINAPI BOOL tt_RegisterPrecisionTouchpadWindow(HWND hwnd, DWORD flags)
     if (flags & ~0xFFFFu) return no_pointer();
     pthread_mutex_lock(&pointer_lock);
     for (size_t i = 0; i < ptp_windows.size(); ) {
-        if (!tt_window_get(ptp_windows[i].hwnd))
-            ptp_windows.erase(ptp_windows.begin() + (ptrdiff_t)i);
-        else i++;
+        if (!tt_window_get(ptp_windows[i].hwnd)) {
+            ptp_windows[i] = ptp_windows.back();
+            ptp_windows.pop_back();
+        } else i++;
     }
     for (auto &e : ptp_windows) {
-        if (e.hwnd == hwnd) { e.flags = flags; pthread_mutex_unlock(&pointer_lock); return TRUE; }
+        if (e.hwnd == hwnd) { e.flags = flags; ptr_sync_win_live_locked(); pthread_mutex_unlock(&pointer_lock); return TRUE; }
     }
     if (ptp_windows.size() >= MAX_NOTIFY_WINDOWS) {
+        ptr_sync_win_live_locked();
         pthread_mutex_unlock(&pointer_lock);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     ptp_windows.push_back({ hwnd, flags });
+    ptr_sync_win_live_locked();
     pthread_mutex_unlock(&pointer_lock);
     return TRUE;
 }
@@ -1940,8 +1967,10 @@ static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const
     if (has_zero && has_specific) return no_pointer();
     pthread_mutex_lock(&gesture_lock);
     for (size_t i = 0; i < gesture_cfgs.size(); ) {
-        if (!tt_window_get(gesture_cfgs[i].hwnd)) gesture_cfgs.erase(gesture_cfgs.begin() + (ptrdiff_t)i);
-        else i++;
+        if (!tt_window_get(gesture_cfgs[i].hwnd)) {
+            gesture_cfgs[i] = std::move(gesture_cfgs.back());
+            gesture_cfgs.pop_back();
+        } else i++;
     }
     WndGesture *wg = nullptr;
     for (auto &e : gesture_cfgs) if (e.hwnd == h) { wg = &e; break; }
@@ -1951,6 +1980,7 @@ static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const
         for (auto &dst : wg->items) if (dst.dwID == c.dwID) { dst = c; updated = true; break; }
         if (!updated) wg->items.push_back(c);
     }
+    __atomic_store_n(&g_gesture_cfgs_live, gesture_cfgs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&gesture_lock);
     return TRUE;
 }

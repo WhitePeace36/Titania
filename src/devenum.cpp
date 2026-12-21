@@ -202,6 +202,8 @@ uint32_t sync_dirty_gen = 1, sync_clean_gen = 0;   /* atomic: bumped on inotify 
 uint64_t sync_last_ms = 0;                         /* atomic: monotonic ms of last completed sync */
 int watcher_active = 0;                            /* atomic: 1 once inotify watch on dev dir is armed */
 pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t sync_cv = PTHREAD_COND_INITIALIZER;
+bool sync_in_progress = false;
 uint64_t sync_now_ms()
 {
     struct timespec ts;
@@ -364,13 +366,19 @@ void sync_nodes(bool force = false)
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
         }
     }
-    tt::ScopedLock sl(sync_lock);
-    uint32_t target = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
-    if (!force && __atomic_load_n(&sync_clean_gen, __ATOMIC_RELAXED) == target) {
-        if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
-        uint64_t last = __atomic_load_n(&sync_last_ms, __ATOMIC_RELAXED);
-        if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
+    uint32_t target = 0;
+    {
+        tt::ScopedLock sl(sync_lock);
+        while (sync_in_progress) pthread_cond_wait(&sync_cv, &sync_lock);
+        target = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
+        if (!force && __atomic_load_n(&sync_clean_gen, __ATOMIC_RELAXED) == target) {
+            if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
+            uint64_t last = __atomic_load_n(&sync_last_ms, __ATOMIC_RELAXED);
+            if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
+        }
+        sync_in_progress = true;
     }
+    /* Collect hardware/sysfs/HID/display snapshots off sync_lock so I/O never blocks lock waiters. */
     int n = tt_hid_refresh();
     /* the pads: for XUSB nodes, and to name the game collection of an XInput pad's HID device */
     bool want_pads = __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE);
@@ -517,8 +525,13 @@ void sync_nodes(bool force = false)
     }
     if (need_seed) seed_builtin_nodes();
     uint64_t now = sync_now_ms();
-    __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
+    {
+        tt::ScopedLock sl(sync_lock);
+        __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
+        sync_in_progress = false;
+        pthread_cond_broadcast(&sync_cv);
+    }
 }
 /* the node of a DEVINST, or -1 */
 int node_of(DWORD devinst)
