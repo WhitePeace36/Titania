@@ -67,7 +67,7 @@ void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
 bool tt_get_tz_override(void *tzi_out);
 extern void tt_clear_dtz_override(void);
 extern bool tt_systemtime_to_ticks(const WORD *f, int64_t *t);
-extern bool tt_ticks_to_systemtime(int64_t t, WORD *f);
+extern bool tt_tz_utc_ticks_to_local_for_year(const void *tz_in, int64_t u, int year, WORD *local_out);
 
 namespace {
 
@@ -520,39 +520,6 @@ static WINAPI BOOL tt_SetTimeZoneInformation(const TIME_ZONE_INFORMATION_K32 *tz
     return TRUE;
 }
 
-static bool is_special_dst_date_k32(const SYSTEMTIME_K32 *st)
-{
-    return st->wMonth == 1 && st->wDay == 1 && !st->wHour && !st->wSecond;
-}
-
-static bool daylight_lt_std_k32(const TIME_ZONE_INFORMATION_K32 *info)
-{
-    if (info->DaylightDate.wMonth != info->StandardDate.wMonth)
-        return info->DaylightDate.wMonth < info->StandardDate.wMonth;
-    if (info->DaylightDate.wDay != info->StandardDate.wDay)
-        return info->DaylightDate.wDay < info->StandardDate.wDay;
-    return info->DaylightDate.wHour < info->StandardDate.wHour;
-}
-
-static int compare_tzdate_k32(const SYSTEMTIME_K32 *st, const SYSTEMTIME_K32 *cmp)
-{
-    static const int ml[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    if (st->wMonth < cmp->wMonth) return -1;
-    if (st->wMonth > cmp->wMonth) return 1;
-    int limit;
-    if (!cmp->wYear) {
-        int first = (6 + (int)cmp->wDayOfWeek - (int)st->wDayOfWeek + (int)st->wDay) % 7 + 1;
-        int last = ml[st->wMonth - 1] + (st->wMonth == 2 && (!(st->wYear % 4) && (st->wYear % 100 || !(st->wYear % 400))));
-        limit = first + 7 * ((int)cmp->wDay - 1);
-        if (limit > last) limit -= 7;
-    } else {
-        limit = cmp->wDay;
-    }
-    int lim_s = ((limit * 24 + (int)cmp->wHour) * 60 + (int)cmp->wMinute) * 60;
-    int cur_s = (((int)st->wDay * 24 + (int)st->wHour) * 60 + (int)st->wMinute) * 60 + (int)st->wSecond;
-    return cur_s - lim_s;
-}
-
 static bool resolve_dtzi_for_year(const DYNAMIC_TIME_ZONE_INFORMATION_K32 *dtz, WORD year, TIME_ZONE_INFORMATION_K32 *out)
 {
     static void *s_gtzi_y, *s_gtzi;
@@ -577,19 +544,7 @@ static bool utc_ticks_to_local_for_year(const DYNAMIC_TIME_ZONE_INFORMATION_K32 
 {
     TIME_ZONE_INFORMATION_K32 tz{};
     if (!resolve_dtzi_for_year(dtz, year, &tz)) return false;
-    if (!tz.DaylightDate.wMonth)
-        return ::tt_ticks_to_systemtime(ticks - (int64_t)tz.Bias * 600000000LL, &out->wYear);
-    if (is_special_dst_date_k32(&tz.StandardDate)) tz.StandardDate.wYear = year;
-    if (is_special_dst_date_k32(&tz.DaylightDate)) tz.DaylightDate.wYear = year;
-    SYSTEMTIME_K32 dlt_st{}, std_st{};
-    if (!::tt_ticks_to_systemtime(ticks - (int64_t)(tz.Bias + tz.DaylightBias) * 600000000LL, &dlt_st.wYear)) return false;
-    if (!::tt_ticks_to_systemtime(ticks - (int64_t)(tz.Bias + tz.StandardBias) * 600000000LL, &std_st.wYear)) return false;
-    bool before_std = (dlt_st.wYear == year) ? (compare_tzdate_k32(&dlt_st, &tz.StandardDate) < 0) : (dlt_st.wYear < year);
-    bool after_dlt = (std_st.wYear == year) ? (compare_tzdate_k32(&std_st, &tz.DaylightDate) >= 0)
-                                            : (std_st.wYear > year || is_special_dst_date_k32(&tz.DaylightDate));
-    bool in_dst = daylight_lt_std_k32(&tz) ? (before_std && after_dlt) : (before_std || after_dlt);
-    *out = in_dst ? dlt_st : std_st;
-    return true;
+    return ::tt_tz_utc_ticks_to_local_for_year(&tz, ticks, (int)year, &out->wYear);
 }
 
 static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTimeEx(const DYNAMIC_TIME_ZONE_INFORMATION_K32 *dtz,
@@ -635,16 +590,15 @@ static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTimeEx(const DYNAMIC_TIME_ZONE_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    SYSTEMTIME_K32 local_snap = *local;
     TIME_ZONE_INFORMATION_K32 tz{};
-    if (!resolve_dtzi_for_year(dtz, local->wYear, &tz)) {
+    if (!resolve_dtzi_for_year(dtz, local_snap.wYear, &tz)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (is_special_dst_date_k32(&tz.StandardDate)) tz.StandardDate.wYear = local->wYear;
-    if (is_special_dst_date_k32(&tz.DaylightDate)) tz.DaylightDate.wYear = local->wYear;
     static void *s_conv;
     auto pConv = k32_fn<BOOL (WINAPI *)(const TIME_ZONE_INFORMATION_K32 *, const SYSTEMTIME_K32 *, SYSTEMTIME_K32 *)>(&s_conv, "TzSpecificLocalTimeToSystemTime");
-    return pConv ? pConv(&tz, local, utc) : FALSE;
+    return pConv ? pConv(&tz, &local_snap, utc) : FALSE;
 }
 
 static WINAPI BOOL tt_GetDaylightFlag(void)

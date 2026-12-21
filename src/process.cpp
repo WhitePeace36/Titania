@@ -1634,6 +1634,10 @@ static void *thread_trampoline(void *p)
     t->init_sp = ((i386_sb - 0x80u) & ~(uintptr_t)15u) - sizeof(void *);
 #endif
     thread_bind(t);
+#ifndef __x86_64__
+    if (i386_sb && (void *)i386_sb == __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE))
+        memset((void *)(i386_sb - 64), 0, 64);
+#endif
     reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
@@ -1738,7 +1742,6 @@ static void *thread_trampoline(void *p)
                     struct i386_entry_arg { const void *start; unsigned kind; void *arg; } iea = {
                         (const void *)start, t->crt_kind ? (unsigned)TT_ENTRY_BEGINTHREAD : (unsigned)TT_ENTRY_THREAD, arg
                     };
-                    memset((void *)(i386_sb - 64), 0, 64);
                     start_ymm(t);
                     tt_call_at_sp([](void *p) {
                         auto *a = (i386_entry_arg *)p;

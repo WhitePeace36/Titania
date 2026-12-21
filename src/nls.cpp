@@ -1357,17 +1357,27 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     std::vector<WCHAR> lc_buf;
     DWORD eff_flags = flags;
     if ((flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE)) && !(flags & (NORM_IGNORENONSPACE | LINGUISTIC_IGNOREDIACRITIC))) {
-        lc_buf.assign(s, s + len);
-        for (int i = 0; i < len; i++) {
-            WCHAR ch = lc_buf[i];
-            if (l && turkic(l) && (flags & NORM_LINGUISTIC_CASING)) {
-                if (ch == 'I') { lc_buf[i] = 0x131; continue; }
-                if (ch == 0x130) { lc_buf[i] = 'i'; continue; }
+        lc_buf.reserve((size_t)len);
+        const bool tr = l && turkic(l) && (flags & NORM_LINGUISTIC_CASING);
+        for (int i = 0; i < len; ) {
+            UChar32 cp;
+            U16_NEXT(s, i, len, cp);
+            if (tr && cp == 'I') cp = 0x131;
+            else if (tr && cp == 0x130) cp = 'i';
+            else {
+                UChar32 lo = u_tolower(cp);
+                if (lo != cp && (u_toupper(lo) == cp || u_totitle(lo) == cp)) cp = lo;
             }
-            UChar32 lo = u_tolower(ch);
-            if (lo <= 0xFFFF && u_toupper(lo) == ch) lc_buf[i] = (WCHAR)lo;
+            if (cp <= 0xFFFF) {
+                lc_buf.push_back((WCHAR)cp);
+            } else {
+                UChar pair[2]; int32_t pn = 0; UBool err = false;
+                U16_APPEND(pair, pn, 2, cp, err);
+                if (!err) for (int32_t j = 0; j < pn; j++) lc_buf.push_back((WCHAR)pair[j]);
+            }
         }
         s = lc_buf.data();
+        len = (int)lc_buf.size();
         eff_flags &= ~(NORM_IGNORECASE | LINGUISTIC_IGNORECASE);
     }
     bool native;

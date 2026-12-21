@@ -792,41 +792,50 @@ static const int pe_gr[] = { 3, 5, 6, 7 };                      /* DWARF: ebx eb
  * the return. Its code, as its unwind table bounds it, is searched for a "ret imm16" behind an epilogue (pop,
  * leave, add/lea to esp); none: a cdecl function, 0. (A wrong guess costs only the stack pointer shown: one set is
  * applied relative to the real one.) */
-static unsigned ret_pop_in(const pc_range &r)
+static bool epilogue_before(const uint8_t *s, uint32_t i)
+{
+    uint8_t p = s[i - 1];
+    /* pop r, leave, add imm8/imm32 to esp, lea disp8/disp32(r) to esp (realigned stacks: "lea -4(%ecx),%esp"),
+     * a tail without epilogue: "call rel32; ret N" (review 178 L4: most of the 1.2% the epilogue rule missed. The
+     * exact source, Wine's argument sizes for every stdcall export looked up by address, is not worth a table
+     * in the stop handler for the stack pointer shown alone) */
+    return (p >= 0x58 && p <= 0x5F) || p == 0xC9 || (i >= 5 && s[i - 5] == 0xE8) ||
+           (i >= 3 && ((s[i - 3] == 0x83 && s[i - 2] == 0xC4) || (s[i - 3] == 0x8D && (s[i - 2] & 0xF8) == 0x60))) ||
+           (i >= 6 && ((s[i - 6] == 0x81 && s[i - 5] == 0xC4) || (s[i - 6] == 0x8D && (s[i - 5] & 0xF8) == 0xA0)));
+}
+/* Returns stdcall pop bytes (>0), 0 if a cdecl ret (0xC3) follows an epilogue, or -1 if no ret is in r. */
+static int ret_pop_in(const pc_range &r)
 {
     const uint8_t *s = (const uint8_t *)r.lo;
     uint32_t range = (uint32_t)(r.hi - r.lo);
-    for (uint32_t i = 1; i + 3 <= range; i++) {
-        if (s[i] != 0xC2 || (s[i + 1] & 3) || s[i + 2] > 1) continue;
-        uint8_t p = s[i - 1];
-        /* pop r, leave, add imm8/imm32 to esp, lea disp8/disp32(r) to esp (realigned stacks: "lea -4(%ecx),%esp"),
-         * a tail without epilogue: "call rel32; ret N" (review 178 L4: most of the 1.2% the epilogue rule missed. The
-         * exact source, Wine's argument sizes for every stdcall export looked up by address, is not worth a table
-         * in the stop handler for the stack pointer shown alone) */
-        if ((p >= 0x58 && p <= 0x5F) || p == 0xC9 || (i >= 5 && s[i - 5] == 0xE8) || (i >= 3 && ((s[i - 3] == 0x83 && s[i - 2] == 0xC4) || (s[i - 3] == 0x8D && (s[i - 2] & 0xF8) == 0x60)))
-            || (i >= 6 && ((s[i - 6] == 0x81 && s[i - 5] == 0xC4) || (s[i - 6] == 0x8D && (s[i - 5] & 0xF8) == 0xA0))))
-            return s[i + 1] | s[i + 2] << 8;
+    bool has_cdecl = false;
+    for (uint32_t i = 1; i < range; i++) {
+        if (s[i] == 0xC2 && i + 3 <= range && !(s[i + 1] & 3) && s[i + 2] <= 1 && epilogue_before(s, i))
+            return (int)(s[i + 1] | s[i + 2] << 8);
+        if (s[i] == 0xC3 && epilogue_before(s, i))
+            has_cdecl = true;
     }
-    return 0;
+    return has_cdecl ? 0 : -1;
 }
 static unsigned ret_pop(uintptr_t ip)
 {
     pc_range r;
     if (!fde_range(ip, &r) || r.hi - r.lo > (1u << 20)) return 0;
-    if (unsigned pop = ret_pop_in(r)) return pop;
-    /* GCC hot/cold split (.cold sub-FDE in .text.unlikely) ends in jmp rel32 back to the hot epilogue. */
+    int pop = ret_pop_in(r);
+    if (pop >= 0) return (unsigned)pop;
+    /* GCC hot/cold split (.cold sub-FDE in .text.unlikely) has no ret and jumps into its hot parent's interior (tgt > r2.lo). */
     const uint8_t *s = (const uint8_t *)r.lo;
     uint32_t range = (uint32_t)(r.hi - r.lo);
-    uint32_t start = (ip >= r.lo && ip < r.hi) ? (uint32_t)(ip - r.lo) : 0;
-    for (uint32_t i = start; i + 5 <= range; i++) {
+    for (uint32_t i = 0; i + 5 <= range; i++) {
         if (s[i] != 0xE9) continue;
         int32_t disp = 0;
         memcpy(&disp, s + i + 1, 4);
         uintptr_t tgt = (uintptr_t)(r.lo + i + 5) + (intptr_t)disp;
         if (tgt >= r.lo && tgt < r.hi) continue;
         pc_range r2;
-        if (fde_range(tgt, &r2) && r2.hi - r2.lo <= (1u << 20)) {
-            if (unsigned pop = ret_pop_in(r2)) return pop;
+        if (fde_range(tgt, &r2) && tgt > r2.lo && r2.hi - r2.lo <= (1u << 20)) {
+            int p2 = ret_pop_in(r2);
+            if (p2 > 0) return (unsigned)p2;
         }
     }
     return 0;
@@ -1353,10 +1362,8 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
     if (!tab) return false;
     uintptr_t sp = UC_SP(uc);
-#ifndef __x86_64__
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
-    uintptr_t lo = t && t->stack_limit ? (uintptr_t)t->stack_limit : sp - 4;
-#endif
+    uintptr_t lo = t && t->stack_limit ? (uintptr_t)t->stack_limit : sp - sizeof(void *);
     int best = -1;
     uint32_t bv = 0;
     for (int i = 0; i < PE_RECS; i++) {
@@ -1386,9 +1393,9 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     bool ymm = r->ymm;
     if (ymm) memcpy(ymmh, r->ymmh, 256);
     __atomic_store_n(&r->state, bv & ~3u, __ATOMIC_RELEASE);
-    /* If SetThreadContext moved SP down to or below slot (e.g. pushing a synthetic call frame on i386),
-     * restore the word that lived at *slot before pe_arm planted tt_pe_ret_tramp. */
-    if (orig_slot_ptr && CTX_SP(&live) <= (uintptr_t)orig_slot_ptr && (uintptr_t)orig_slot_ptr < sp)
+    /* If SetThreadContext moved SP down within the same stack to or below slot (e.g. pushing a synthetic call
+     * frame on i386), restore the word that lived at *slot before pe_arm planted tt_pe_ret_tramp. */
+    if (orig_slot_ptr && CTX_SP(&live) >= lo && CTX_SP(&live) <= (uintptr_t)orig_slot_ptr && (uintptr_t)orig_slot_ptr < sp)
         *orig_slot_ptr = orig_slot_val;
     tt_context_to_ucontext(&live, uc);
     if (uint8_t *y = ymm ? tt_uc_ymmh(uc, true) : NULL) memcpy(y, ymmh, 256);

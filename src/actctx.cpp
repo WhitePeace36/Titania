@@ -30,6 +30,8 @@
 #include "fingerprint.h"
 #include "util/guid.h"
 #include "util/rwlock.h"
+#include "util/pe_view.h"
+#include "util/fd_io.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
@@ -623,22 +625,38 @@ static bool validate_manifest_doc(xmlDocPtr d)
             }
         } else if (!strcmp(nm, "compatibility")) {
             continue;
+        } else if (!strcmp(nm, "Signature") && ns_is(ch, "http://www.w3.org/2000/09/xmldsig#")) {
+            continue;
         } else {
             return false;
         }
     }
     return true;
 }
+/* Parse XML as-is (UTF-16 too), else after trimming leading/trailing NULs and ASCII whitespace that resource tools leave. */
+static xmlDocPtr parse_xml_trimmed(const char *xml, size_t len, size_t *out_a = nullptr, size_t *out_len = nullptr)
+{
+    xmlDocPtr d = parse_xml(xml, len);
+    if (d || !xml) {
+        if (out_a) *out_a = 0;
+        if (out_len) *out_len = len;
+        return d;
+    }
+    size_t a = 0, e = len;
+    while (a < e && (!xml[a] || strchr(" \t\r\n", xml[a]))) a++;
+    while (e > a && (!xml[e - 1] || strchr(" \t\r\n", xml[e - 1]))) e--;
+    d = parse_xml(xml + a, e - a);
+    if (out_a) *out_a = a;
+    if (out_len) *out_len = e - a;
+    return d;
+}
 /* a manifest's document: as it is (UTF-16 too), else without the NUL or blank padding resource tools leave, which is
  * then kept in m (ctx_sxs/manifest_deps/manifest_com parse it again later); NULL when malformed */
 static xmlDocPtr parse_manifest(char *m, size_t *len)
 {
-    xmlDocPtr d = parse_xml(m, *len);
-    if (d || !m) return d;
-    size_t a = 0, e = *len;
-    while (a < e && m[a] && strchr(" \t\r\n", m[a])) a++;
-    while (e > a && (!m[e - 1] || strchr(" \t\r\n", m[e - 1]))) e--;
-    if ((d = parse_xml(m + a, e - a))) { memmove(m, m + a, e - a); *len = e - a; }
+    size_t a = 0, nlen = *len;
+    xmlDocPtr d = parse_xml_trimmed(m, *len, &a, &nlen);
+    if (d && m && (a || nlen != *len)) { memmove(m, m + a, nlen); *len = nlen; }
     return d;
 }
 /* a name, version, token or architecture that can stand in a path component (review 73b L2: a private
@@ -670,9 +688,11 @@ static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len)
     return deps;
 }
 /* an assembly manifest's file names (lowercase); false when invalid or its identity is another assembly's */
-static bool manifest_files_xml(const std::string &xml, const sxs_identity &want, bool check_version, std::vector<std::string> &files)
+static bool manifest_files_xml(std::string &xml, const sxs_identity &want, bool check_version, std::vector<std::string> &files)
 {
-    xmlDocPtr d = parse_xml(xml.data(), xml.size());
+    size_t a = 0, nlen = xml.size();
+    xmlDocPtr d = parse_xml_trimmed(xml.data(), xml.size(), &a, &nlen);
+    if (d && (a || nlen != xml.size())) xml.assign(xml.data() + a, nlen);
     bool ok = false;
     if (d && validate_manifest_doc(d)) {
         const xmlNode *root = xmlDocGetRootElement(d);
@@ -694,76 +714,110 @@ static bool manifest_files(const std::string &path, const sxs_identity &want, bo
     if (!read_file(path, xml)) return false;
     return manifest_files_xml(xml, want, check_version, files);
 }
-struct dll_res_pick { bool found_id = false; WORD min_id = 0xFFFF; bool found_lang = false; WORD best_lang = 0; int best_rank = 999; WORD ui_lang = 0x0409; };
-static WINAPI BOOL enum_rt_manifest_name_cb(HMODULE, LPCWSTR, LPWSTR name, LONG_PTR lp)
-{
-    dll_res_pick *p = (dll_res_pick *)(uintptr_t)lp;
-    if (((uintptr_t)name >> 16) == 0) {
-        WORD id = (WORD)(uintptr_t)name;
-        if (!p->found_id || id < p->min_id) { p->found_id = true; p->min_id = id; }
-    }
-    return TRUE;
-}
-static WINAPI BOOL enum_rt_manifest_lang_cb(HMODULE, LPCWSTR, LPCWSTR, WORD lang, LONG_PTR lp)
-{
-    dll_res_pick *p = (dll_res_pick *)(uintptr_t)lp;
-    int rank = 5;
-    if (lang == 0) rank = 0;
-    else if (lang == p->ui_lang) rank = 1;
-    else if ((lang & 0x3FF) == (p->ui_lang & 0x3FF) && (lang >> 10) == 0) rank = 2;
-    else if (lang == 0x0409) rank = 3;
-    if (!p->found_lang || rank < p->best_rank || (rank == p->best_rank && lang < p->best_lang)) {
-        p->found_lang = true; p->best_rank = rank; p->best_lang = lang;
-    }
-    return TRUE;
-}
+/* Lock-free PE .rsrc reader for private assembly DLLs (avoids LoadLibraryExW/tt_loader_lock under sxs_lock). */
 static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &xml_out)
 {
-    typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
-    typedef BOOL (WINAPI *free_t)(HMODULE);
-    typedef BOOL (WINAPI *en_t)(HMODULE, LPCWSTR, void *, LONG_PTR);
-    typedef BOOL (WINAPI *el_t)(HMODULE, LPCWSTR, LPCWSTR, void *, LONG_PTR);
-    typedef HANDLE (WINAPI *fre_t)(HMODULE, LPCWSTR, LPCWSTR, WORD);
-    typedef void *(WINAPI *load_t)(HMODULE, HANDLE);
-    typedef DWORD (WINAPI *sz_t)(HMODULE, HANDLE);
+    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x40) { close(fd); return false; }
+    uint64_t fsize = (uint64_t)st.st_size;
+    size_t hdr_len = fsize < 65536u ? (size_t)fsize : 65536u;
+    std::vector<uint8_t> hdr(hdr_len);
+    if (!tt_pread_all(fd, hdr.data(), hdr_len, 0)) { close(fd); return false; }
+    tt_pe_view pv{};
+    if (!tt_pe_parse(hdr.data(), hdr_len, &pv, false)) { close(fd); return false; }
+    if (!pv.sections_in_buf) {
+        size_t need_hdr = 0;
+        if (__builtin_add_overflow(pv.sections_off, (size_t)pv.num_sections * 40u, &need_hdr) ||
+            need_hdr > fsize || need_hdr > (1u << 20)) { close(fd); return false; }
+        hdr.resize(need_hdr);
+        if (!tt_pread_all(fd, hdr.data(), need_hdr, 0) || !tt_pe_parse(hdr.data(), need_hdr, &pv, true)) {
+            close(fd); return false;
+        }
+    }
+    pv.len = (size_t)fsize;
+    uint32_t rsrc_rva = 0, rsrc_sz = 0;
+    if (!tt_pe_dir(&pv, 2u /* IMAGE_DIRECTORY_ENTRY_RESOURCE */, &rsrc_rva, &rsrc_sz) ||
+        !rsrc_rva || rsrc_sz < 16u || rsrc_sz > 64u * 1024u * 1024u) { close(fd); return false; }
+    size_t rsrc_off = tt_pe_rva_to_off(&pv, rsrc_rva, 16u);
+    if (rsrc_off == TT_PE_NO_OFF) { close(fd); return false; }
+    uint32_t rsrc_len = (rsrc_off <= fsize && rsrc_sz <= fsize - rsrc_off) ? rsrc_sz : (uint32_t)(fsize - rsrc_off);
+    if (rsrc_len < 16u) { close(fd); return false; }
+    std::vector<uint8_t> rsrc(rsrc_len);
+    if (!tt_pread_all(fd, rsrc.data(), rsrc_len, (uint64_t)rsrc_off)) { close(fd); return false; }
+
+    auto dir_counts = [&](uint32_t off, uint32_t &n_named, uint32_t &n_id) -> bool {
+        if (off > rsrc_len || rsrc_len - off < 16u) return false;
+        n_named = tt_pe_rd16(rsrc.data() + off + 12u);
+        n_id    = tt_pe_rd16(rsrc.data() + off + 14u);
+        return (uint64_t)n_named + n_id <= (uint64_t)(rsrc_len - off - 16u) / 8u;
+    };
+
+    /* Level 1: Type == 24 (RT_MANIFEST) */
+    uint32_t n_named = 0, n_id = 0, type_off = 0;
+    bool found_type = false;
+    if (!dir_counts(0, n_named, n_id)) { close(fd); return false; }
+    for (uint32_t i = n_named; i < n_named + n_id; i++) {
+        uint32_t eoff = 16u + i * 8u;
+        uint32_t eid = tt_pe_rd32(rsrc.data() + eoff);
+        uint32_t sub = tt_pe_rd32(rsrc.data() + eoff + 4u);
+        if (eid == 24u && (sub & 0x80000000u)) { found_type = true; type_off = sub & 0x7FFFFFFFu; break; }
+    }
+    if (!found_type) { close(fd); return false; }
+
+    /* Level 2: smallest numeric RT_MANIFEST ID */
+    if (!dir_counts(type_off, n_named, n_id)) { close(fd); return false; }
+    bool found_id = false;
+    WORD min_id = 0xFFFFu;
+    uint32_t id_off = 0;
+    for (uint32_t i = n_named; i < n_named + n_id; i++) {
+        uint32_t eoff = type_off + 16u + i * 8u;
+        uint32_t eid = tt_pe_rd32(rsrc.data() + eoff);
+        uint32_t sub = tt_pe_rd32(rsrc.data() + eoff + 4u);
+        if (eid <= 0xFFFFu && (sub & 0x80000000u)) {
+            WORD wid = (WORD)eid;
+            if (!found_id || wid < min_id) { found_id = true; min_id = wid; id_off = sub & 0x7FFFFFFFu; }
+        }
+    }
+    if (!found_id) { close(fd); return false; }
+
+    /* Level 3: best language match */
+    if (!dir_counts(id_off, n_named, n_id)) { close(fd); return false; }
     typedef WORD (WINAPI *uil_t)(void);
-    auto lle = (lle_t)tt_builtin_lookup("kernel32", "LoadLibraryExW");
-    auto fl = (free_t)tt_builtin_lookup("kernel32", "FreeLibrary");
-    auto en = (en_t)tt_builtin_lookup("kernel32", "EnumResourceNamesW");
-    auto el = (el_t)tt_builtin_lookup("kernel32", "EnumResourceLanguagesW");
-    auto fre = (fre_t)tt_builtin_lookup("kernel32", "FindResourceExW");
-    auto load = (load_t)tt_builtin_lookup("kernel32", "LoadResource");
-    auto sz = (sz_t)tt_builtin_lookup("kernel32", "SizeofResource");
     auto uil = (uil_t)tt_builtin_lookup("kernel32", "GetUserDefaultUILanguage");
-    if (!lle || !fl || !en || !el || !fre || !load || !sz) return false;
-    char *wtmp = tt_unix_to_win(unix_path.c_str());
-    if (!wtmp) return false;
-    WCHAR *wpath = tt_u2w(wtmp, -1);
-    free(wtmp);
-    if (!wpath) return false;
-    DWORD saved_err = tt_get_last_error();
-    HMODULE m = lle(wpath, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
-    free(wpath);
-    if (!m) { tt_set_last_error(saved_err); return false; }
-    dll_res_pick pick;
-    if (uil) pick.ui_lang = uil();
-    en(m, (LPCWSTR)(uintptr_t)24 /* RT_MANIFEST */, (void *)enum_rt_manifest_name_cb, (LONG_PTR)(uintptr_t)&pick);
-    bool ok = false;
-    if (pick.found_id) {
-        LPCWSTR rid = (LPCWSTR)(uintptr_t)pick.min_id;
-        el(m, (LPCWSTR)(uintptr_t)24, rid, (void *)enum_rt_manifest_lang_cb, (LONG_PTR)(uintptr_t)&pick);
-        if (pick.found_lang) {
-            HANDLE r = fre(m, (LPCWSTR)(uintptr_t)24, rid, pick.best_lang);
-            const void *data = r ? load(m, r) : nullptr;
-            DWORD n = data ? sz(m, r) : 0;
-            if (n > 0 && n <= 16u * 1024u * 1024u) {
-                xml_out.assign((const char *)data, n);
-                ok = true;
+    WORD ui_lang = uil ? uil() : 0x0409u;
+    bool found_lang = false;
+    WORD best_lang = 0;
+    int best_rank = 999;
+    uint32_t data_ent_off = 0;
+    for (uint32_t i = n_named; i < n_named + n_id; i++) {
+        uint32_t eoff = id_off + 16u + i * 8u;
+        uint32_t eid = tt_pe_rd32(rsrc.data() + eoff);
+        uint32_t sub = tt_pe_rd32(rsrc.data() + eoff + 4u);
+        if (eid <= 0xFFFFu && !(sub & 0x80000000u)) {
+            WORD lang = (WORD)eid;
+            int rank = 5;
+            if (lang == 0) rank = 0;
+            else if (lang == ui_lang) rank = 1;
+            else if ((lang & 0x3FFu) == (ui_lang & 0x3FFu) && (lang >> 10) == 0) rank = 2;
+            else if (lang == 0x0409u) rank = 3;
+            if (!found_lang || rank < best_rank || (rank == best_rank && lang < best_lang)) {
+                found_lang = true; best_rank = rank; best_lang = lang; data_ent_off = sub;
             }
         }
     }
-    fl(m);
-    tt_set_last_error(saved_err);
+    if (!found_lang || data_ent_off > rsrc_len || rsrc_len - data_ent_off < 16u) { close(fd); return false; }
+
+    uint32_t data_rva = tt_pe_rd32(rsrc.data() + data_ent_off);
+    uint32_t data_sz  = tt_pe_rd32(rsrc.data() + data_ent_off + 4u);
+    if (!data_sz || data_sz > 16u * 1024u * 1024u) { close(fd); return false; }
+    size_t data_foff = tt_pe_rva_to_off(&pv, data_rva, data_sz);
+    if (data_foff == TT_PE_NO_OFF) { close(fd); return false; }
+    xml_out.resize(data_sz);
+    bool ok = tt_pread_all(fd, &xml_out[0], data_sz, (uint64_t)data_foff);
+    close(fd);
+    if (!ok) xml_out.clear();
     return ok;
 }
 static std::string winsxs_dir()
@@ -1726,6 +1780,7 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     if (!set.wndclass_sec.empty()) retired_sxs_records().push_back(std::move(set.wndclass_sec));
     if (!set.asm_info_sec.empty()) retired_sxs_records().push_back(std::move(set.asm_info_sec));
     if (!set.tlib_sec.empty()) retired_sxs_records().push_back(std::move(set.tlib_sec));
+    if (!set.activatable_sec.empty()) retired_sxs_records().push_back(std::move(set.activatable_sec));
     set.own_files.clear();
     set.asms.clear();
     set.asm_infos.clear();
