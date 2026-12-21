@@ -20,6 +20,7 @@
 #include "xwindow.h"
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 using namespace tt_ui;
 extern uint32_t tt_richedit_dirty_scroll_count;
@@ -775,6 +776,8 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if ((scroll && !tt_mem_readable(scroll, sizeof(RECT))) || (clip && !tt_mem_readable(clip, sizeof(RECT))) ||
+        (upd && !tt_mem_writable(upd, sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     UI("user32", IntersectRect, BOOL (WINAPI *)(RECT *, const RECT *, const RECT *));
     UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
     UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT));
@@ -791,18 +794,23 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
         if (d.dc) gdi(d.dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, d.dc, dst.left - dx, dst.top - dy);
     }
     if (flags & 0x1 /* SW_SCROLLCHILDREN */) {
-        for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
+        std::vector<HWND> children;
+        for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */))
+            children.push_back(c);
+        for (HWND c : children) {
             tt_window *cw = tt_window_get(c);
-            if (!cw) continue;
+            if (!cw || cw->destroyed) continue;
             RECT x;
             if (scroll && !IntersectRect_(&x, &cw->rect, &src)) continue;
             cw->rect.left += dx; cw->rect.right += dx;
             cw->rect.top += dy; cw->rect.bottom += dy;
             if (!scroll) {
-                LPARAM mv = (LPARAM)(((cw->rect.top + cw->client.top) << 16) | ((cw->rect.left + cw->client.left) & 0xFFFF));
+                LPARAM mv = (LPARAM)(((uint32_t)(uint16_t)(cw->rect.top + cw->client.top) << 16) |
+                                     (uint32_t)(uint16_t)(cw->rect.left + cw->client.left));
                 SendMessageW_(c, 0x0003 /* WM_MOVE */, 0, mv);
             }
         }
+        if (!tt_window_get(h)) return 0;
     }
     if (!visible) {
         if (rgn) {

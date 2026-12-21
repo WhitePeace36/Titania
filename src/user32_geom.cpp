@@ -717,8 +717,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
                (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))) {
         placement_note_max_pos(h, w->rect, monitor_rect(window_monitor(w)));
     }
-    if (memcmp(&old, &w->rect, sizeof old) || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) || force_move)
+    if (memcmp(&old, &w->rect, sizeof old) || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) || force_move) {
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
+    }
     if (changed && tt_is_child(w) && w->visible && !(flags & SWP_NOREDRAW)) {
         if (resized) {
             redraw_parent_area(w, old);                                /* its old place */
@@ -1558,7 +1560,7 @@ __thread uint32_t tt_user32::paint_seq;   /* BeginPaint calls of this thread (Di
 void tt_window_painted(void) { paint_seq++; }
 static void update_now(tt_window *w, UINT f, int depth)
 {
-    if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
+    if (!w || w->destroyed || !tt_window_get(w->hwnd) || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
     HWND hwnd = w->hwnd;
     if (f & RDW_UPDATENOW_) {
         if (w->needs_paint) {
@@ -1825,14 +1827,15 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!p || !tt_mem_readable(p, sizeof *p)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (p->length != sizeof *p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WINDOWPLACEMENT_ wp = *p;
+    if (wp.length != sizeof wp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool had_min_pos = false;
     {
         pthread_mutex_lock(&placement_lock);
         placement_extra &st = placement_map[h];
         had_min_pos = st.has_min_pos;
-        if (p->flags & 1u /* WPF_SETMINPOSITION */) {
-            st.min_pos = p->ptMinPosition;
+        if (wp.flags & 1u /* WPF_SETMINPOSITION */) {
+            st.min_pos = wp.ptMinPosition;
             st.has_min_pos = true;
             if (tt_is_child(w)) st.flags |= 1u;
             else st.flags &= ~1u;
@@ -1842,16 +1845,17 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
         }
         pthread_mutex_unlock(&placement_lock);
     }
-    const RECT &r = p->rcNormalPosition;
+    const RECT &r = wp.rcNormalPosition;
     if (!w->maximized && !w->minimized)
         tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);
     else {
         w->normal_rect = r;
         w->has_normal_rect = true;
     }
-    bool stay_min = w->minimized && (p->showCmd == 2 /* SW_SHOWMINIMIZED */ || p->showCmd == 6 /* SW_MINIMIZE */ || p->showCmd == 7 /* SW_SHOWMINNOACTIVE */);
-    tt_ShowWindow(h, (int)p->showCmd);
-    if (stay_min && (w = tt_window_get(h)) && !w->destroyed && w->minimized && ((p->flags & 1u) || had_min_pos)) {
+    if (!(w = tt_window_get(h)) || w->destroyed) return TRUE;
+    bool stay_min = w->minimized && (wp.showCmd == 2 /* SW_SHOWMINIMIZED */ || wp.showCmd == 6 /* SW_MINIMIZE */ || wp.showCmd == 7 /* SW_SHOWMINNOACTIVE */);
+    tt_ShowWindow(h, (int)wp.showCmd);
+    if (stay_min && (w = tt_window_get(h)) && !w->destroyed && w->minimized && ((wp.flags & 1u) || had_min_pos)) {
         RECT mr = compute_min_rect(w);
         tt_SetWindowPos(h, NULL, mr.left, mr.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }

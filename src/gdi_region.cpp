@@ -936,6 +936,7 @@ static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
     bool rtl = (w->exstyle & 0x400000u /* WS_EX_LAYOUTRTL */) != 0;
     if (is_own) for (auto &e : own_dcs) if (e.first == hwnd) {
         if (gdi_dc *dc = gdi_get_dc(e.second)) {
+            if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
             if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
             if (!dc->in_paint) place_window_dc(dc, flags);
             return e.second;
@@ -947,6 +948,7 @@ static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
                 dc->dcex_rgn = nullptr; dc->dcex_flags = 0; dc->in_paint = false;
                 if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
             }
+            if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
             dc->hwnd = hwnd; dc->whole_window = false;
             if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
             if (!dc->in_paint) place_window_dc(dc, flags);
@@ -1008,6 +1010,7 @@ static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
                 }
             }
             if (flags & DCX_LOCKWINDOWUPDATE_) dc->dcex_flags |= DCX_LOCKWINDOWUPDATE_;
+            else dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
             if (dc->hwnd) place_window_dc(dc, flags);
         }
     }
@@ -1025,8 +1028,8 @@ static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
         collect_present_locked(dc, jobs);
         if (dc->kind == 1 || dc->kind == 2) {   /* memory DCs are deleted with DeleteDC */
             bool is_own = false;
-            for (auto &e : own_dcs) if (e.second == h) { if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
-            if (!is_own) for (auto &e : class_dcs) if (e.second == h) { if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
+            for (auto &e : own_dcs) if (e.second == h) { dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_; if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
+            if (!is_own) for (auto &e : class_dcs) if (e.second == h) { dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_; if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
             if (dc->kind == 1 && !dc->hwnd) {
                 if (!is_own) dc_free(dc);   /* reclaim detached cross-thread cache DC */
                 return 0;                   /* window destroyed */
@@ -1063,7 +1066,12 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static sm_t sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
-    if (w->needs_ncpaint) { w->needs_ncpaint = false; w->ncpaint_dirty = false; sm(h, 0x0085 /* WM_NCPAINT */, 1, 0); }   /* the frame first, as Windows does */
+    if (w->needs_ncpaint) {
+        w->needs_ncpaint = false; w->ncpaint_dirty = false;
+        sm(h, 0x0085 /* WM_NCPAINT */, 1, 0);
+        w = tt_window_get(h);
+        if (!w || w->destroyed) return nullptr;
+    }   /* the frame first, as Windows does */
     if (!ps) {
         pixman_region32_t upd; pixman_region32_init(&upd);
         bool erase = false, full_upd = false;

@@ -1318,8 +1318,10 @@ static __attribute__((noinline)) void sync_keys_from_input(MSG *m, uint16_t src,
             } else {
                 upd(vk);
             }
-        } else if (int b = msg_button(m->message, m->wParam)) {
-            if (b > 0) dq->sync_keys[b] |= 0x80; else dq->sync_keys[-b] &= (uint8_t)~0x80;
+        } else if (update) {
+            if (int b = msg_button(m->message, m->wParam)) {
+                if (b > 0) dq->sync_keys[b] |= 0x80; else dq->sync_keys[-b] &= (uint8_t)~0x80;
+            }
         }
     }
 }
@@ -1737,7 +1739,12 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
         thread_dpi_ctx = w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx;
         w->dispatching_paint++;
         r = p(w->hwnd, msg, wp, lp);
-        if (tt_window *w2 = tt_window_get(hwnd); w2 && w2->dispatching_paint) w2->dispatching_paint--;
+        if (tt_window *w2 = tt_window_get(hwnd); w2 && w2->dispatching_paint) {
+            if (--w2->dispatching_paint == 0 && w2->needs_paint && w2->thread) {
+                if (struct tt_msgq *q = __atomic_load_n(&w2->thread->msgq, __ATOMIC_ACQUIRE); q && q != &dead_queue)
+                    __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
+            }
+        }
         thread_dpi_ctx = saved;
     }
     if (seq == paint_seq) dispatch_paint_validate_slow(hwnd);

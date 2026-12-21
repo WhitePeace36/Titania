@@ -47,7 +47,6 @@ std::unordered_set<HWND> g_shell_hooks;
 std::unordered_map<HWND, HMENU> g_sys_menus;
 std::unordered_map<DWORD, HCURSOR> g_sys_cursors;
 std::unordered_map<HWND, bool> g_winnls_enabled;
-std::unordered_map<DWORD, DWORD> g_fg_boost_policy;
 std::unordered_map<HWND, std::unordered_map<DWORD, std::vector<uint8_t>>> g_comp_attrs;
 struct legacy_hook_rec { int id; void *fn; HANDLE hhook; };
 std::vector<legacy_hook_rec> g_legacy_hooks;

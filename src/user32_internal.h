@@ -530,7 +530,7 @@ RECT surface_of(tt_window *w);
 void surface_origin(tt_window *w, LONG *x, LONG *y);
 bool sync_backend(tt_window *w);
 void sync_toplevel(tt_window *w);
-BOOL show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out);
+BOOL show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api = false);
 bool test_hooks_on(void);
 int text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi, bool term);
 extern __thread uint32_t thread_dpi_ctx;

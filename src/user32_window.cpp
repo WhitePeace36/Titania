@@ -1669,8 +1669,7 @@ void tt_user32_modify_startup_flags(DWORD mask, DWORD flags)
     while (!__atomic_compare_exchange_n(&g_startup_flags, &cur, (cur & ~mask) | (flags & mask), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
 }
 }
-static __thread bool g_in_show_window_api = false;
-BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out)
+BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out, bool from_api)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: its thread shows it (bug: FALSE without an error) */
@@ -1678,7 +1677,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) ? (BOOL)r : FALSE;
     }
-    if (!from_swp && g_in_show_window_api && !tt_is_child(w)) {
+    if (!from_swp && from_api && !tt_is_child(w)) {
         if (!__atomic_load_n(&g_startup_inited, __ATOMIC_ACQUIRE)) {
             uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
             if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) peb = tt_peb;
@@ -1720,6 +1719,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
         if (show != was) {
             window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
+            if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
             tt_dcomp_window_changed();
         }
         if (show && w->wl_popup && !w->wl && !w->wl_parked && tt_wl_available()) {
@@ -1918,11 +1918,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
 {
-    bool prev = g_in_show_window_api;
-    g_in_show_window_api = true;
-    BOOL r = show_window(h, cmd, false, nullptr);
-    g_in_show_window_api = prev;
-    return r;
+    return show_window(h, cmd, false, nullptr, true);
 }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 {

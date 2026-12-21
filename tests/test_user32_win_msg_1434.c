@@ -468,7 +468,9 @@ static void test_msg_clip_scroll_paint_lock(HINSTANCE inst)
     inp.type = INPUT_KEYBOARD;
     inp.ki.wVk = 'A';
     SendInput(1, &inp, sizeof inp);
-    if (PeekMessageW(&msg, w, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE)) {
+    BOOL got_kd = PeekMessageW(&msg, w, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+    CHECK(got_kd, "expected WM_KEYDOWN from SendInput");
+    if (got_kd) {
         CHECK((msg.lParam & 0x40000000) != 0, "WM_KEYDOWN missing KF_REPEAT bit 30: lParam=0x%lx", (unsigned long)msg.lParam);
     }
     ks['A'] = 0;
@@ -660,6 +662,216 @@ static void test_stale_activate_no_steal(HINSTANCE inst)
     DestroyWindow(w2);
 }
 
+static int g_peek_paint_calls = 0;
+static LRESULT CALLBACK peek_paint_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_PAINT) {
+        g_peek_paint_calls++;
+        if (g_peek_paint_calls == 1) {
+            MSG dummy;
+            PeekMessageW(&dummy, NULL, 0, 0, PM_NOREMOVE);
+            return 0;   /* leave client invalid; paint_hint must be restored on return */
+        }
+        PAINTSTRUCT ps;
+        BeginPaint(h, &ps);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK destroy_ncpaint_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NCPAINT) {
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static HWND g_we_destroy_target = NULL;
+static void CALLBACK loc_destroy_winevent(HWINEVENTHOOK hk, DWORD ev, HWND hwnd, LONG idObj, LONG idChild, DWORD tid, DWORD t)
+{
+    (void)hk; (void)idChild; (void)tid; (void)t;
+    if (ev == EVENT_OBJECT_LOCATIONCHANGE && idObj == OBJID_WINDOW && hwnd && hwnd == g_we_destroy_target) {
+        g_we_destroy_target = NULL;
+        DestroyWindow(hwnd);
+    }
+}
+
+static HWND g_scroll_sib_to_kill = NULL;
+static int g_scroll_armed = 0;
+static int g_scroll_move_seen = 0;
+static LRESULT CALLBACK scroll_kill_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_MOVE && g_scroll_armed) {
+        g_scroll_move_seen++;
+        if (g_scroll_sib_to_kill) {
+            HWND s = g_scroll_sib_to_kill;
+            g_scroll_sib_to_kill = NULL;
+            DestroyWindow(s);
+        }
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static HWND g_reent_inner = NULL;
+static LRESULT CALLBACK reent_show_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_SHOWWINDOW && wp && !g_reent_inner) {
+        g_reent_inner = CreateWindowExW(0, L"W1434Probe", L"inner", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                        60, 60, 120, 90, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void test_review_fixes(HINSTANCE inst)
+{
+    /* 1. PM_NOREMOVE must not mutate sync mouse button state; PM_REMOVE does */
+    HWND w = CreateWindowExW(0, L"W1434Probe", L"rev", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                             40, 40, 200, 160, NULL, NULL, inst, NULL);
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    RECT wr;
+    GetClientRect(w, &wr);
+    POINT pt = { wr.right / 2, wr.bottom / 2 };
+    ClientToScreen(w, &pt);
+    SetCursorPos(pt.x, pt.y);
+    BYTE ks[256];
+    memset(ks, 0, sizeof ks);
+    SetKeyboardState(ks);
+    INPUT mi[2];
+    memset(mi, 0, sizeof mi);
+    mi[0].type = INPUT_MOUSE;
+    mi[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    mi[1].type = INPUT_MOUSE;
+    mi[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &mi[0], sizeof mi[0]);
+    /* Clear sync key state after SendInput so we isolate PM_NOREMOVE vs PM_REMOVE in sync_keys_from_input. */
+    SetKeyboardState(ks);
+    BOOL got_dn = PeekMessageW(&msg, w, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_NOREMOVE);
+    CHECK(got_dn, "expected WM_LBUTTONDOWN on PM_NOREMOVE");
+    CHECK((GetKeyState(VK_LBUTTON) & 0x8000) == 0, "PM_NOREMOVE mutated VK_LBUTTON key state");
+    got_dn = PeekMessageW(&msg, w, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE);
+    CHECK(got_dn && (GetKeyState(VK_LBUTTON) & 0x8000) != 0, "PM_REMOVE should set VK_LBUTTON key state");
+    SendInput(1, &mi[1], sizeof mi[1]);
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    DestroyWindow(w);
+
+    /* 2. PeekMessage inside DispatchMessage(WM_PAINT) must not permanently drop paint_hint */
+    WNDCLASSW ppc = { 0 };
+    ppc.lpfnWndProc = peek_paint_proc;
+    ppc.hInstance = inst;
+    ppc.lpszClassName = L"W1434PeekPaint";
+    RegisterClassW(&ppc);
+    HWND ppw = CreateWindowExW(0, L"W1434PeekPaint", L"pp", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               30, 30, 120, 100, NULL, NULL, inst, NULL);
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    g_peek_paint_calls = 0;
+    InvalidateRect(ppw, NULL, FALSE);
+    BOOL p1 = PeekMessageW(&msg, ppw, WM_PAINT, WM_PAINT, PM_REMOVE);
+    CHECK(p1, "first WM_PAINT not peeked");
+    if (p1) DispatchMessageW(&msg);
+    CHECK(g_peek_paint_calls == 1, "first WM_PAINT handler did not run (%d)", g_peek_paint_calls);
+    BOOL p2 = PeekMessageW(&msg, ppw, WM_PAINT, WM_PAINT, PM_REMOVE);
+    CHECK(p2, "paint_hint lost after PeekMessage inside DispatchMessage(WM_PAINT)");
+    if (p2) DispatchMessageW(&msg);
+    CHECK(g_peek_paint_calls == 2, "second WM_PAINT handler did not run (%d)", g_peek_paint_calls);
+    DestroyWindow(ppw);
+
+    /* 3. SetWindowPlacement rejects unreadable pointer with ERROR_NOACCESS */
+    HWND pw = CreateWindowExW(0, L"W1434Probe", L"pl", WS_OVERLAPPEDWINDOW, 10, 10, 120, 100, NULL, NULL, inst, NULL);
+    SetLastError(0);
+    CHECK(!SetWindowPlacement(pw, (const WINDOWPLACEMENT *)(ULONG_PTR)1) && GetLastError() == ERROR_NOACCESS,
+          "SetWindowPlacement bad ptr err=%lu", GetLastError());
+    DestroyWindow(pw);
+
+    /* 4. CS_OWNDC must not retain sticky DCX_LOCKWINDOWUPDATE after ReleaseDC / GetDC */
+    WNDCLASSW odc = { 0 };
+    odc.style = CS_OWNDC;
+    odc.lpfnWndProc = DefWindowProcW;
+    odc.hInstance = inst;
+    odc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    odc.lpszClassName = L"W1434OwnDC";
+    RegisterClassW(&odc);
+    HWND ow = CreateWindowExW(0, L"W1434OwnDC", L"odc", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              20, 20, 120, 100, NULL, NULL, inst, NULL);
+    UpdateWindow(ow);
+    CHECK(LockWindowUpdate(ow), "LockWindowUpdate(ow) failed");
+    HDC dlwu = GetDCEx(ow, NULL, DCX_LOCKWINDOWUPDATE);
+    SetPixel(dlwu, 4, 4, RGB(0x22, 0x33, 0x44));
+    ReleaseDC(ow, dlwu);
+    HDC dnorm = GetDC(ow);
+    CHECK(GetPixel(dnorm, 4, 4) == CLR_INVALID, "CS_OWNDC retained sticky DCX_LOCKWINDOWUPDATE (pixel=0x%08lx)", (unsigned long)GetPixel(dnorm, 4, 4));
+    ReleaseDC(ow, dnorm);
+    LockWindowUpdate(NULL);
+    DestroyWindow(ow);
+
+    /* 5. Post-callback liveness: DestroyWindow inside WM_NCPAINT and EVENT_OBJECT_LOCATIONCHANGE */
+    WNDCLASSW dnc = { 0 };
+    dnc.lpfnWndProc = destroy_ncpaint_proc;
+    dnc.hInstance = inst;
+    dnc.lpszClassName = L"W1434DestroyNCPaint";
+    RegisterClassW(&dnc);
+    HWND dnw = CreateWindowExW(0, L"W1434DestroyNCPaint", L"dn", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                               10, 10, 100, 80, NULL, NULL, inst, NULL);
+    InvalidateRect(dnw, NULL, TRUE);
+    PAINTSTRUCT ps;
+    HDC bp = BeginPaint(dnw, &ps);
+    CHECK(bp == NULL && !IsWindow(dnw), "BeginPaint after WM_NCPAINT self-destroy should return NULL");
+
+    HWND lw = CreateWindowExW(0, L"W1434Probe", L"lw", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              10, 10, 100, 80, NULL, NULL, inst, NULL);
+    g_we_destroy_target = lw;
+    HWINEVENTHOOK weh = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                                        NULL, loc_destroy_winevent, GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+    SetWindowPos(lw, NULL, 25, 25, 110, 90, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (weh) UnhookWinEvent(weh);
+    CHECK(!IsWindow(lw), "EVENT_OBJECT_LOCATIONCHANGE self-destroy did not destroy lw cleanly");
+
+    /* 6. ScrollWindowEx invalid pointers (ERROR_NOACCESS) + safe SW_SCROLLCHILDREN across WM_MOVE destroy + negative coords */
+    WNDCLASSW skc = { 0 };
+    skc.lpfnWndProc = scroll_kill_proc;
+    skc.hInstance = inst;
+    skc.lpszClassName = L"W1434ScrollKill";
+    RegisterClassW(&skc);
+    HWND sw = CreateWindowExW(0, L"W1434Probe", L"sw", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              10, 10, 180, 140, NULL, NULL, inst, NULL);
+    SetLastError(0);
+    CHECK(ScrollWindowEx(sw, 5, 5, (const RECT *)(ULONG_PTR)1, NULL, NULL, NULL, SW_INVALIDATE) == 0 &&
+          GetLastError() == ERROR_NOACCESS, "ScrollWindowEx bad scroll ptr err=%lu", GetLastError());
+    SetLastError(0);
+    CHECK(ScrollWindowEx(sw, 5, 5, NULL, NULL, NULL, (RECT *)(ULONG_PTR)1, SW_INVALIDATE) == 0 &&
+          GetLastError() == ERROR_NOACCESS, "ScrollWindowEx bad upd ptr err=%lu", GetLastError());
+    g_scroll_armed = 0;
+    HWND sc1 = CreateWindowExW(0, L"W1434ScrollKill", L"c1", WS_CHILD | WS_VISIBLE, 2, 2, 30, 30, sw, NULL, inst, NULL);
+    HWND sc2 = CreateWindowExW(0, L"W1434ScrollKill", L"c2", WS_CHILD | WS_VISIBLE, 40, 40, 30, 30, sw, NULL, inst, NULL);
+    g_scroll_sib_to_kill = sc2;
+    g_scroll_move_seen = 0;
+    g_scroll_armed = 1;
+    ScrollWindowEx(sw, -20, -20, NULL, NULL, NULL, NULL, SW_SCROLLCHILDREN | SW_INVALIDATE);
+    g_scroll_armed = 0;
+    CHECK(g_scroll_move_seen == 1 && !IsWindow(sc1) && !IsWindow(sc2),
+          "SW_SCROLLCHILDREN destroy-in-WM_MOVE unexpected state (seen=%d)", g_scroll_move_seen);
+    DestroyWindow(sw);
+
+    /* 7. Re-entrant CreateWindowEx(WS_VISIBLE) inside ShowWindow(WM_SHOWWINDOW) */
+    WNDCLASSW rsc = { 0 };
+    rsc.lpfnWndProc = reent_show_proc;
+    rsc.hInstance = inst;
+    rsc.lpszClassName = L"W1434ReentShow";
+    RegisterClassW(&rsc);
+    g_reent_inner = NULL;
+    HWND rw = CreateWindowExW(0, L"W1434ReentShow", L"rw", WS_OVERLAPPEDWINDOW, 10, 10, 120, 100, NULL, NULL, inst, NULL);
+    ShowWindow(rw, SW_SHOW);
+    CHECK(IsWindowVisible(rw) && g_reent_inner != NULL && IsWindowVisible(g_reent_inner),
+          "re-entrant CreateWindowEx(WS_VISIBLE) in ShowWindow failed");
+    if (g_reent_inner) DestroyWindow(g_reent_inner);
+    DestroyWindow(rw);
+}
+
 int main(void)
 {
     HINSTANCE inst = GetModuleHandleW(NULL);
@@ -688,6 +900,7 @@ int main(void)
     test_msg_clip_scroll_paint_lock(inst);
     test_controls_and_dialog(inst);
     test_stale_activate_no_steal(inst);
+    test_review_fixes(inst);
 
     if (g_fails) {
         fprintf(stderr, "TEST_USER32_WIN_MSG_1434 FAILED (%d)\n", g_fails);
