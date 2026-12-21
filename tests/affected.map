@@ -7958,3 +7958,7 @@ src/instrcb.cpp                ^test_wave_ai_ntdll_exc64_1439\b
 tests/test_wave_ai_ntdll_exc64_1439.c ^test_wave_ai_ntdll_exc64_1439\b
 src/mftransform.cpp            ^(mfplat|mfsession|mfwriter|mfengine|test_wave_ah_p1_tail_1439)\b
 tests/test_wave_ah_p1_tail_1439.c ^test_wave_ah_p1_tail_1439\b
+src/kernel32_ext.cpp           ^test_wave_al_psapi_mon_seh32_1439\b
+src/user32_display.cpp         ^test_wave_al_psapi_mon_seh32_1439\b
+src/seh32.cpp                  ^(seh_noaccess_unwind_509|test_wave_al_psapi_mon_seh32_1439)\b
+tests/test_wave_al_psapi_mon_seh32_1439.c ^test_wave_al_psapi_mon_seh32_1439\b

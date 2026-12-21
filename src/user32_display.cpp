@@ -1508,11 +1508,11 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     int mi = w ? window_monitor(w) : xi.monitor;
     if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
     tt_monitor *m = tt_wl_monitor(mi);
-    uint32_t cctx = current_dpi_ctx();
-    UINT caware = cctx & 0xfu;
+    uint32_t wctx = w ? w->dpi_ctx : current_dpi_ctx();
+    UINT waware = wctx & 0xfu;
     UINT mdpi = monitor_dpi(mi);
-    UINT cdpi = caware == 2u ? mdpi : caware == 1u ? (ctx_dpi(cctx) ? ctx_dpi(cctx) : system_dpi()) : 96u;
-    double s = (caware == 2u) ? 1.0 : (cdpi && mdpi && mdpi != cdpi) ? ((double)mdpi / (double)cdpi) : (m->scale > 0.0 && !proc_dpi_aware() ? m->scale : 1.0);
+    UINT wdpi = waware == 2u ? mdpi : waware == 1u ? (ctx_dpi(wctx) ? ctx_dpi(wctx) : system_dpi()) : 96u;
+    double s = (waware == 2u) ? 1.0 : (wdpi && mdpi && mdpi != wdpi) ? ((double)mdpi / (double)wdpi) : (m->scale > 0.0 && !proc_dpi_aware() ? m->scale : 1.0);
     RECT pr_mon = monitor_phys_rect(mi);
     RECT lr_mon = monitor_rect(mi);
     long lx = proc_dpi_aware() ? pr_mon.left : lr_mon.left;
@@ -1522,13 +1522,13 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
         *ox = (s == 1.0) ? (LONG)(px + (x - lx)) : (LONG)(px + lround((x - lx) * s));
         *oy = (s == 1.0) ? (LONG)(py + (y - ly)) : (LONG)(py + lround((y - ly) * s));
     };
-    RECT tr = r;
-    if (w) window_dpi_scale_rect(w, &tr, true);
     if (to_phys) {
+        RECT tr = r;
+        if (w) window_dpi_scale_rect(w, &tr, true);
         if (pt->x < tr.left || pt->y < tr.top || pt->x > tr.right || pt->y > tr.bottom) return false;
         fwd(pt->x, pt->y, &pt->x, &pt->y);
     } else {
-        RECT pr; fwd(tr.left, tr.top, &pr.left, &pr.top); fwd(tr.right, tr.bottom, &pr.right, &pr.bottom);
+        RECT pr; fwd(r.left, r.top, &pr.left, &pr.top); fwd(r.right, r.bottom, &pr.right, &pr.bottom);
         if (pt->x < pr.left || pt->y < pr.top || pt->x > pr.right || pt->y > pr.bottom) return false;
         pt->x = (s == 1.0) ? (LONG)(lx + (pt->x - px)) : (LONG)(lx + lround((pt->x - px) / s));
         pt->y = (s == 1.0) ? (LONG)(ly + (pt->y - py)) : (LONG)(ly + lround((pt->y - py) / s));

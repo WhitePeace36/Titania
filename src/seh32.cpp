@@ -966,10 +966,8 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
             rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
             break;
         }
-        if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f) {
-            rec->ExceptionFlags |= EXCEPTION_STACK_INVALID;
-            break;
-        }
+        /* Match Win11 RtlDispatchException & tt_rtl_unwind_impl32: invoke valid frame f first;
+         * validate f->Next monotonicity only when advancing past f. */
         void *dispatcher = nullptr;
         dispatch_held = region.count;
         EXCEPTION_DISPOSITION r = call_handler(f, handler_raw, rec, ctx, &dispatcher);

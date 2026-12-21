@@ -1595,6 +1595,41 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
             if (!m.szModule[0] && m.szExePath[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
             out.push_back(rm);
         }
+        /* Preserve caller-supplied path casing on the main module (Win11 GetFullPathName keeps input case). */
+        uint32_t pp32 = 0;
+        if (!out.empty() && out[0].me.szExePath[0] &&
+            rread((uintptr_t)peb32 + 0x10u /* PEB32.ProcessParameters */, &pp32, sizeof pp32) && pp32) {
+            uint32_t pp_flags = 0;
+            US32 cmd32 = {};
+            if (rread((uintptr_t)pp32 + 0x08u, &pp_flags, sizeof pp_flags) &&
+                rread((uintptr_t)pp32 + 0x40u /* RTL_USER_PROCESS_PARAMETERS32.CommandLine */, &cmd32, sizeof cmd32) &&
+                cmd32.Length >= 2 && cmd32.Buffer) {
+                uintptr_t caddr = (pp_flags & 1u) ? (uintptr_t)cmd32.Buffer : (uintptr_t)pp32 + (uintptr_t)cmd32.Buffer;
+                size_t cnt = std::min<size_t>(cmd32.Length / 2, 511);
+                WCHAR cbuf[512] = {};
+                if (rread(caddr, cbuf, cnt * 2)) {
+                    cbuf[cnt] = 0;
+                    const WCHAR *p = cbuf;
+                    while (*p == ' ' || *p == '\t') p++;
+                    bool quoted = (*p == '"');
+                    if (quoted) p++;
+                    const WCHAR *e = p;
+                    while (*e && (quoted ? (*e != '"') : (*e != ' ' && *e != '\t'))) e++;
+                    size_t tlen = (size_t)(e - p);
+                    size_t elen = tt_wcslen(out[0].me.szExePath);
+                    if (tlen == elen && tlen < 260) {
+                        bool same = true;
+                        for (size_t k = 0; k < tlen; k++) {
+                            WCHAR a = p[k], b = out[0].me.szExePath[k];
+                            if (a >= 'A' && a <= 'Z') a = (WCHAR)(a + 32);
+                            if (b >= 'A' && b <= 'Z') b = (WCHAR)(b + 32);
+                            if (a != b) { same = false; break; }
+                        }
+                        if (same) { memcpy(out[0].me.szExePath, p, tlen * 2); out[0].me.szExePath[tlen] = 0; }
+                    }
+                }
+            }
+        }
         return true;
     }
     struct PBI_ { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
@@ -2043,6 +2078,62 @@ static const remote_mod *psapi_find_remote_mod(const std::vector<remote_mod> &rm
     for (const auto &rm : rmods) if (rm.me.hModule == h) return &rm;
     return nullptr;
 }
+#ifdef __x86_64__
+/* Win11 26100 64-bit WoW64 host layer modules visible to 64-bit PSAPI callers inspecting a 32-bit process. */
+static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out)
+{
+    static const char *const names[] = {
+        "ntdll.dll", "wow64.dll", "wow64base.dll", "wow64win.dll", "wow64con.dll", "wow64cpu.dll"
+    };
+    uintptr_t nt_base = 0;
+    DWORD nt_size = 0;
+    void *nt_entry = nullptr;
+    {
+        tt::ModListRead rd;
+        TT_FOR_EACH_MODULE(m) {
+            if (!strcasecmp(m->name, "ntdll.dll") && (uintptr_t)m->base >= UINT64_C(0x100000000)) {
+                nt_base = (uintptr_t)m->base;
+                nt_size = (DWORD)m->size;
+                nt_entry = m->entry;
+                break;
+            }
+        }
+    }
+    const uintptr_t synth_base = UINT64_C(0x7FF000100000);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        remote_mod rm = {};
+        MODULEENTRY32W_ &m = rm.me;
+        m.dwSize = sizeof m;
+        m.th32ModuleID = 1;
+        m.th32ProcessID = pid;
+        m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
+        uintptr_t base = (i == 0 && nt_base) ? nt_base : (synth_base + i * UINT64_C(0x100000));
+        if (i > 0 && base == nt_base) base += UINT64_C(0x1000000);
+        m.modBaseAddr = (BYTE *)base;
+        m.modBaseSize = (i == 0 && nt_size) ? nt_size : 0x60000u;
+        m.hModule = (HMODULE)base;
+        rm.entry_point = (i == 0 && nt_entry) ? nt_entry : (void *)(base + 0x1000u);
+        wide_from_ascii(m.szModule, names[i], 256);
+        char full[260];
+        snprintf(full, sizeof full, "C:\\windows\\system32\\%s", names[i]);
+        wide_from_ascii(m.szExePath, full, 260);
+        out.push_back(rm);
+    }
+}
+static void psapi_normalize_wow64_dll_path(WCHAR *path)
+{
+    /* In a Win11 WoW64 process, 32-bit DLLs loaded via FS redirection appear under system32, not SysWOW64. */
+    static const char pfx[] = "c:\\windows\\syswow64\\";
+    static const char16_t rep[] = u"C:\\windows\\system32\\";
+    for (size_t i = 0; i < 20; i++) {
+        WCHAR c = path[i];
+        if (!c) return;
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+        if (c != (WCHAR)(unsigned char)pfx[i]) return;
+    }
+    memcpy(path, rep, 20 * sizeof(WCHAR));
+}
+#endif
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     if (!psapi_check_proc(p)) return 0;
@@ -2053,7 +2144,18 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
         std::vector<remote_mod> rmods;
         DWORD err = ERROR_ACCESS_DENIED;
         if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, 0);
-        if (const remote_mod *rm = psapi_find_remote_mod(rmods, h)) {
+        const remote_mod *rm = psapi_find_remote_mod(rmods, h);
+#ifdef __x86_64__
+        std::vector<remote_mod> w64;
+        if (!rm && h) {
+            extern int tt_process_is_32bit(HANDLE h);
+            if (tt_process_is_32bit(p) > 0) {
+                psapi_wow64_host_mods(rpid, w64);
+                rm = psapi_find_remote_mod(w64, h);
+            }
+        }
+#endif
+        if (rm) {
             const WCHAR *bn = rm->me.szModule[0] ? rm->me.szModule : base_name(rm->me.szExePath);
             name.assign((const char16_t *)bn);
             found = true;
@@ -2127,12 +2229,30 @@ static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
         DWORD err = ERROR_ACCESS_DENIED;
         if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, 0);
         const remote_mod *rm = psapi_find_remote_mod(rmods, h);
+        bool is_non_main_32 = false;
+#ifdef __x86_64__
+        extern int tt_process_is_32bit(HANDLE h);
+        int is32 = tt_process_is_32bit(p);
+        std::vector<remote_mod> w64;
+        if (rm && is32 > 0 && !rmods.empty() && rm != &rmods[0]) is_non_main_32 = true;
+        if (!rm && h && is32 > 0) {
+            psapi_wow64_host_mods(rpid, w64);
+            rm = psapi_find_remote_mod(w64, h);
+        }
+#endif
         if (!rm || !rm->me.szExePath[0]) return set_error_ret(ERROR_INVALID_HANDLE, 0);
-        size_t n = tt_wcslen(rm->me.szExePath);
+        WCHAR pbuf[260];
+        copy_wstr(pbuf, rm->me.szExePath, 260);
+#ifdef __x86_64__
+        if (is_non_main_32) psapi_normalize_wow64_dll_path(pbuf);
+#else
+        (void)is_non_main_32;
+#endif
+        size_t n = tt_wcslen(pbuf);
         if (!len) return 0;
         if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
         if (n >= len) n = len - 1;
-        memcpy(buf, rm->me.szExePath, n * 2); buf[n] = 0;
+        memcpy(buf, pbuf, n * 2); buf[n] = 0;
         return (DWORD)n;
     }
     typedef DWORD (WINAPI *gmfn_fn)(HMODULE, WCHAR *, DWORD);
@@ -2253,8 +2373,37 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
             std::vector<remote_mod> rmods;
             DWORD err = ERROR_ACCESS_DENIED;
             if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, FALSE);
-            list.reserve(rmods.size());
-            for (const auto &rm : rmods) list.push_back(rm.me.hModule);
+#ifdef __x86_64__
+            if (is32 > 0) {
+                DWORD f2 = filter & 3u;
+                std::vector<remote_mod> w64;
+                if (f2 != 1u) psapi_wow64_host_mods(rpid, w64);
+                if (f2 == 1u) {
+                    /* LIST_MODULES_32BIT: 32-bit modules from PEB32.Ldr */
+                    list.reserve(rmods.size());
+                    for (const auto &rm : rmods) list.push_back(rm.me.hModule);
+                } else if (f2 == 2u) {
+                    /* LIST_MODULES_64BIT: 64-bit WoW64 host modules only (excludes 32-bit main exe) */
+                    list.reserve(w64.size());
+                    for (const auto &rm : w64) list.push_back(rm.me.hModule);
+                } else if (f2 == 0u) {
+                    /* LIST_MODULES_DEFAULT (and EnumProcessModules): 32-bit main exe + 64-bit WoW64 host modules */
+                    list.reserve((rmods.empty() ? 0 : 1) + w64.size());
+                    if (!rmods.empty()) list.push_back(rmods[0].me.hModule);
+                    for (const auto &rm : w64) list.push_back(rm.me.hModule);
+                } else {
+                    /* LIST_MODULES_ALL: main exe + 64-bit WoW64 host modules + remaining 32-bit modules */
+                    list.reserve(rmods.size() + w64.size());
+                    if (!rmods.empty()) list.push_back(rmods[0].me.hModule);
+                    for (const auto &rm : w64) list.push_back(rm.me.hModule);
+                    for (size_t i = 1; i < rmods.size(); i++) list.push_back(rmods[i].me.hModule);
+                }
+            } else
+#endif
+            {
+                list.reserve(rmods.size());
+                for (const auto &rm : rmods) list.push_back(rm.me.hModule);
+            }
         }
     } else if (!skip_64_only_32) {
         tt::ModListRead rd;   /* not the loader lock: that would wait for a DllMain on another thread */
@@ -2269,7 +2418,7 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
     *needed = (DWORD)(list.size() * sizeof(HMODULE));
     return TRUE;
 }
-static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed) { return tt_K32EnumProcessModulesEx(p, mods, cb, needed, 3); }
+static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed) { return tt_K32EnumProcessModulesEx(p, mods, cb, needed, 0); }
 struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
 static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
 {
@@ -2282,7 +2431,18 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
         std::vector<remote_mod> rmods;
         DWORD err = ERROR_ACCESS_DENIED;
         if (!collect_remote_modules_h(p, rpid, rmods, &err)) return set_error_ret(err, FALSE);
-        if (const remote_mod *rm = psapi_find_remote_mod(rmods, h)) {
+        const remote_mod *rm = psapi_find_remote_mod(rmods, h);
+#ifdef __x86_64__
+        std::vector<remote_mod> w64;
+        if (!rm && h) {
+            extern int tt_process_is_32bit(HANDLE h);
+            if (tt_process_is_32bit(p) > 0) {
+                psapi_wow64_host_mods(rpid, w64);
+                rm = psapi_find_remote_mod(w64, h);
+            }
+        }
+#endif
+        if (rm) {
             info.lpBaseOfDll = rm->me.modBaseAddr;
             info.SizeOfImage = rm->me.modBaseSize;
             info.EntryPoint = rm->entry_point;
