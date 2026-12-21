@@ -8,6 +8,7 @@
 #include "user.h"
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
 #include "xwindow.h"
@@ -964,12 +965,12 @@ static inline uint32_t kmt_my_tid(void)
 
 static inline uint32_t kmt_my_pid(void)
 {
-    return (uint32_t)getpid();
+    return tt_self_pid();
 }
 
 static inline uint64_t kmt_my_start(void)
 {
-    return tt_proc_start(getpid());
+    return tt_proc_start((pid_t)tt_self_pid());
 }
 
 static inline bool kmt_owner_is_dead(uint32_t pid, uint64_t start)
@@ -5498,23 +5499,12 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         int bfd = rx_fds[idx_blob];
         rx_fds[idx_blob] = -1;
         std::vector<BYTE> blob(hdr.blob_size);
-        size_t off = 0;
-        while (off < blob.size()) {
-            ssize_t rd = pread(bfd, blob.data() + off, blob.size() - off, (off_t)off);
-            if (rd < 0) {
-                if (errno == EINTR) continue;
-                close(bfd);
-                close_rx();
-                return nullptr;
-            }
-            if (rd == 0) {
-                close(bfd);
-                close_rx();
-                return nullptr;
-            }
-            off += (size_t)rd;
-        }
+        bool ok = tt_pread_all(bfd, blob.data(), blob.size(), 0);
         close(bfd);
+        if (!ok) {
+            close_rx();
+            return nullptr;
+        }
 
         size_t pos = 0;
         auto take = [&](size_t n, std::vector<BYTE> *dst) -> bool {

@@ -6,6 +6,7 @@
  */
 #include "cab.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include <errno.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -14,14 +15,9 @@
 void tt_cab_from_fd(tt_cab &c, int fd, uint64_t base)
 {
     c.read = [fd, base](uint64_t off, void *buf, size_t n) {
-        uint8_t *p = (uint8_t *)buf;
-        while (n) {
-            ssize_t r = pread(fd, p, n, (off_t)(base + off));
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) return false;
-            p += r; n -= (size_t)r; off += (uint64_t)r;
-        }
-        return true;
+        uint64_t pos = 0;
+        if (__builtin_add_overflow(base, off, &pos)) return false;
+        return tt_pread_all(fd, buf, n, pos);
     };
 }
 

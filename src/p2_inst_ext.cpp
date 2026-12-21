@@ -20,7 +20,9 @@
  *                  NormalizeFileForPatchSignature
  */
 #include "titania.h"
+#include "util/com_alloc.h"
 #include "util/crc32.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "com.h"
@@ -964,9 +966,7 @@ static WINAPI BOOL tt_WIMGetImageInformation(HANDLE wim, void **pp_info, DWORD *
             if (xsz > 0 && xsz <= 16u * 1024u * 1024u &&
                 h.rhXmlData.Offset >= sizeof(WIM_HEADER_) && h.rhXmlData.Offset <= (uint64_t)INT64_MAX - xsz) {
                 xml.resize((size_t)xsz);
-                ssize_t rn;
-                do { rn = pread(it->second->fd, xml.data(), xml.size(), (off_t)h.rhXmlData.Offset); } while (rn < 0 && errno == EINTR);
-                if (rn != (ssize_t)xml.size()) xml.clear();
+                if (!tt_pread_all(it->second->fd, xml.data(), xml.size(), h.rhXmlData.Offset)) xml.clear();
             }
         }
     }
@@ -2692,13 +2692,14 @@ struct MsEnumWorkItemsImpl final : tt::Com<MsEnumWorkItemsImpl, IEnumWorkItems_>
         if (take == 0) return S_FALSE;
         size_t arr_bytes = 0;
         if (!tt::checked_mul(take, sizeof(WCHAR *), &arr_bytes)) return E_OUTOFMEMORY;
-        WCHAR **arr = (WCHAR **)tt_heap_alloc(arr_bytes, true);
+        WCHAR **arr = (WCHAR **)tt_CoTaskMemAlloc(arr_bytes);
         if (!arr) return E_OUTOFMEMORY;
+        memset(arr, 0, arr_bytes);
         for (size_t i = 0; i < take; i++) {
             arr[i] = co_dup_u16(names_[pos_ + i] + u".job");
             if (!arr[i]) {
-                for (size_t j = 0; j < i; j++) tt_heap_free(arr[j]);
-                tt_heap_free(arr);
+                for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(arr[j]);
+                tt_CoTaskMemFree(arr);
                 return E_OUTOFMEMORY;
             }
         }
@@ -3012,7 +3013,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         }
         *pcb = (WORD)data.size();
         if (data.empty()) { *pp = nullptr; return S_OK; }
-        BYTE *b = (BYTE *)tt_heap_alloc(data.size(), false);
+        BYTE *b = (BYTE *)tt_CoTaskMemAlloc(data.size());
         if (!b) return E_OUTOFMEMORY;
         memcpy(b, data.data(), data.size());
         *pp = b;

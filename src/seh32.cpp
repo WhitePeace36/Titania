@@ -20,6 +20,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
@@ -1128,7 +1129,7 @@ void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
     if (uc->uc_mcontext.fpregs) {
         const uint8_t *fp = (const uint8_t *)uc->uc_mcontext.fpregs;
         memcpy(&c->FloatSave, fp, 108);                       /* the FSAVE part */
-        if (*(const uint16_t *)(fp + 110) != 0xffff) {         /* magic: an FXSAVE image follows */
+        if (tt_rd16_le(fp + 110) != 0xffffu) {         /* magic: an FXSAVE image follows */
             /* Copy only 464 bytes (0..463) so Linux's _fpx_sw_bytes ("FPXS") never leaks into ExtendedRegisters[464..511]. */
             memcpy(c->ExtendedRegisters, fp + 112, 464);
             c->ContextFlags |= CONTEXT_EXTENDED_REGISTERS;
@@ -1141,7 +1142,7 @@ uint8_t *tt_uc_ymmh(void *ucv, bool write)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
     uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
-    if (!fp || fp == (uint8_t *)&uc->__fpregs_mem || *(const uint16_t *)(fp + 110) == 0xffff) return NULL;
+    if (!fp || fp == (uint8_t *)&uc->__fpregs_mem || tt_rd16_le(fp + 110) == 0xffffu) return NULL;
     return tt_fx_ymmh(fp + 112, write);
 }
 /* SetThreadContext on a suspended thread: the parts named by ContextFlags go back into the signal frame */
@@ -1158,7 +1159,7 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
         uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
         const bool has_fp = (f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
         const bool has_ext = (f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
-        const bool have_fx = *(uint16_t *)(fp + 110) != 0xffff;
+        const bool have_fx = tt_rd16_le(fp + 110) != 0xffffu;
         if (has_fp) memcpy(fp, &c->FloatSave, 108);
         /* Copy only 464 bytes (0..463) to preserve Linux's _fpx_sw_bytes ("FPXS") in 464..511. */
         if (has_ext && have_fx) memcpy(fp + 112, c->ExtendedRegisters, 464);

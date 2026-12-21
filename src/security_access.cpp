@@ -1,6 +1,7 @@
 /* security_access.cpp: access checks, restricted tokens, LSA, the ntdll token calls, ETW, the exports (split from security.cpp) */
 #include "security_internal.h"
 #include "nls.h"
+#include "util/fd_io.h"
 #include <errno.h>
 #include <sys/mman.h>
 #include <new>
@@ -922,16 +923,10 @@ int tt_token_export_fd(void *tok_ptr, uint32_t *size_out, tt_object *obj = nullp
     }
     int fd = memfd_create("titania-tok", MFD_CLOEXEC);
     if (fd < 0) return (errno == EMFILE || errno == ENFILE || errno == ENOMEM) ? -2 : -1;
-    size_t off = 0;
-    while (off < n) {
-        ssize_t w = write(fd, buf.data() + off, n - off);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            int e = w < 0 ? errno : EIO;
-            close(fd);
-            return (e == ENOMEM || e == ENOSPC) ? -2 : -1;
-        }
-        off += (size_t)w;
+    if (!tt_write_all_fd(fd, buf.data(), n)) {
+        int e = errno;
+        close(fd);
+        return (e == ENOMEM || e == ENOSPC) ? -2 : -1;
     }
     *size_out = n;
     return fd;
@@ -941,14 +936,9 @@ tt_object *tt_token_import_fd(int fd, uint32_t size)
     if (fd < 0) return NULL;
     if (size < sizeof(tok_blob) || size > 256u * 1024u) { close(fd); return NULL; }
     std::vector<uint8_t> buf(size);
-    size_t off = 0;
-    while (off < size) {
-        ssize_t r = pread(fd, buf.data() + off, size - off, (off_t)off);
-        if (r < 0) { if (errno == EINTR) continue; close(fd); return NULL; }
-        if (r == 0) { close(fd); return NULL; }
-        off += (size_t)r;
-    }
+    bool ok = tt_pread_all(fd, buf.data(), size, 0);
     close(fd);
+    if (!ok) return NULL;
     tok_blob hdr;
     memcpy(&hdr, buf.data(), sizeof hdr);
     if (hdr.magic != TOK_BLOB_MAGIC || hdr.size != size) return NULL;

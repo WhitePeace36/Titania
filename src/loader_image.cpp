@@ -1,5 +1,7 @@
 /* loader_image.cpp: PE headers, mapping images, the image cache, relocations, section protections (split from loader.cpp) */
 #include "loader_internal.h"
+#include "util/fd_io.h"
+#include "util/pe_view.h"
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 
@@ -117,7 +119,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     const IMAGE_DATA_DIRECTORY &clr = oh->DataDirectory[14];
     const uint8_t *cor = clr.VirtualAddress ? rva_to_file(clr.VirtualAddress) : NULL;
     if (!cor) return NULL;                                      /* not a .NET image */
-    DWORD cor_flags = *(const DWORD *)(cor + 16);
+    DWORD cor_flags = tt_pe_rd32(cor + 16);
     if (!(cor_flags & 1) || (cor_flags & 2)) {                  /* ILONLY required, 32BITREQUIRED refused */
         tt_log("%s: 32-bit .NET image with native code or x86 requirement (flags %#x)\n", path, cor_flags);
         return NULL;
@@ -296,22 +298,14 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
         size_t fsize = (size_t)st->st_size;
         if (ok && hdr) {
             size_t hlen = hdr < fsize ? hdr : fsize;
-            for (size_t done = 0; ok && done < hlen; ) {
-                ssize_t w = pwrite(t, file + done, hlen - done, (off_t)done);
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) ok = false; else done += (size_t)w;
-            }
+            ok = tt_pwrite_all(t, file, hlen, 0);
         }
         for (int i = 0; ok && i < nsec; i++) {
             size_t len = secs[i].len;
             if (!len || secs[i].off >= fsize || secs[i].va >= size) continue;
             if (len > fsize - secs[i].off) len = fsize - secs[i].off;
             if (len > size - secs[i].va) len = size - secs[i].va;
-            for (size_t done = 0; ok && done < len; ) {
-                ssize_t w = pwrite(t, file + secs[i].off + done, len - done, (off_t)(secs[i].va + done));
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) ok = false; else done += (size_t)w;
-            }
+            ok = tt_pwrite_all(t, file + secs[i].off, len, secs[i].va);
         }
         if (ok) {
             if (tmpname[0]) ok = rename(tmpname, name) == 0;
@@ -340,26 +334,17 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
 static off_t pe_mapped_length(int fd, off_t size)
 {
     uint8_t h[4096];
-    size_t n = 0;
-    while (n < sizeof h) {
-        ssize_t r = pread(fd, h + n, sizeof h - n, (off_t)n);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return size;
-        }
-        if (r == 0) break;
-        n += (size_t)r;
-    }
-    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return size;
-    uint32_t pe; memcpy(&pe, h + 0x3c, 4);
-    if ((uint64_t)pe + 24 > (uint64_t)n || memcmp(h + pe, "PE\0\0", 4)) return size;
-    uint16_t nsec, optsz; memcpy(&nsec, h + pe + 6, 2); memcpy(&optsz, h + pe + 20, 2);
+    ssize_t rn = tt_pread_some(fd, h, sizeof h, 0);
+    if (rn < 0x40) return size;
+    size_t n = (size_t)rn;
+    uint32_t pe = 0; uint16_t nsec = 0, optsz = 0;
+    if (!tt_pe_parse_coff(h, n, &pe, nullptr, &nsec, &optsz)) return size;
     uint64_t sec = (uint64_t)pe + 24 + optsz;
     if (sec + 40ull * nsec > (uint64_t)n || (uint64_t)pe + 24 + 64 > (uint64_t)n) return size;
-    uint32_t hdrs; memcpy(&hdrs, h + pe + 24 + 60, 4);   /* SizeOfHeaders: the same offset in PE32 and PE32+ */
+    uint32_t hdrs = tt_pe_rd32(h + pe + 24 + 60);   /* SizeOfHeaders: the same offset in PE32 and PE32+ */
     uint64_t end = hdrs > sec + 40ull * nsec ? hdrs : sec + 40ull * nsec;
     for (unsigned i = 0; i < nsec; i++) {
-        uint32_t raw, ptr; memcpy(&raw, h + sec + 40 * i + 16, 4); memcpy(&ptr, h + sec + 40 * i + 20, 4);
+        uint32_t raw = tt_pe_rd32(h + sec + 40 * i + 16), ptr = tt_pe_rd32(h + sec + 40 * i + 20);
         if (raw && (uint64_t)ptr + raw > end) end = (uint64_t)ptr + raw;
     }
     end = (end + 0xFFF) & ~0xFFFull;

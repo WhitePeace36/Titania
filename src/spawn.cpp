@@ -23,6 +23,7 @@
 #include "display.h"
 #include "fingerprint.h"
 #include "util/clock_sync.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);
@@ -42,6 +43,7 @@ extern uint64_t tt_proclist_create_time_ft(DWORD pid);
 #include <sys/wait.h>
 #include <linux/futex.h>
 #include <unistd.h>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -942,8 +944,9 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
  * and this one, so a sandboxed child (Chromium's renderer) cannot claim more than it was started with. Keyed by pid
  * and start time (a reused pid is not the child). Not a boundary beyond our own children (see hbroker.cpp). */
 namespace {
-struct child_il_entry { pid_t pid; uint64_t start; DWORD il; };
-std::vector<child_il_entry> child_ils;
+struct child_il_entry { uint64_t start; DWORD il; };
+std::unordered_map<pid_t, child_il_entry> child_ils;
+std::deque<pid_t> child_il_order;
 pthread_mutex_t child_il_lock = PTHREAD_MUTEX_INITIALIZER;
 }
 /* (called with child_il_lock held since before posix_spawn: the broker's lookup of a child that asks at once waits for
@@ -952,9 +955,14 @@ static void child_il_record_locked(pid_t pid, DWORD il)
 {
     extern uint64_t tt_proc_start(pid_t pid);
     uint64_t start = tt_proc_start(pid);
-    for (auto &c : child_ils) if (c.pid == pid) { c = { pid, start, il }; return; }
-    if (child_ils.size() >= 4096) child_ils.erase(child_ils.begin());
-    child_ils.push_back({ pid, start, il });
+    auto it = child_ils.find(pid);
+    if (it != child_ils.end()) { it->second = { start, il }; return; }
+    while (child_ils.size() >= 4096 && !child_il_order.empty()) {
+        child_ils.erase(child_il_order.front());
+        child_il_order.pop_front();
+    }
+    child_ils.emplace(pid, child_il_entry{ start, il });
+    child_il_order.push_back(pid);
 }
 /* the level recorded for pid when it is a child of ours (still the same process); false: not one */
 bool tt_spawn_child_il(pid_t pid, DWORD *il)
@@ -963,7 +971,8 @@ bool tt_spawn_child_il(pid_t pid, DWORD *il)
     uint64_t start = 0; bool have = false;
     {
         tt::ScopedLock l(child_il_lock);
-        for (auto &c : child_ils) if (c.pid == pid) { *il = c.il; start = c.start; have = true; break; }
+        auto it = child_ils.find(pid);
+        if (it != child_ils.end()) { *il = it->second.il; start = it->second.start; have = true; }
     }
     return have && start && tt_proc_start(pid) == start;
 }
@@ -1497,20 +1506,10 @@ bool is_pe(const std::string &unix_path, int *subsys = nullptr)
     if (subsys) *subsys = 0;
     int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    auto pread_eq = [&](void *buf, size_t len, off_t off) -> bool {
-        size_t got = 0;
-        while (got < len) {
-            ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
-            if (r < 0) { if (errno == EINTR) continue; return false; }
-            if (r == 0) return false;
-            got += (size_t)r;
-        }
-        return true;
-    };
-    char mz[2] = {}; bool ok = pread_eq(mz, 2, 0) && mz[0] == 'M' && mz[1] == 'Z';
+    char mz[2] = {}; bool ok = tt_pread_all(fd, mz, 2, 0) && mz[0] == 'M' && mz[1] == 'Z';
     uint32_t lfanew = 0, sig = 0; uint16_t ss = 0;
-    if (ok && subsys && pread_eq(&lfanew, 4, 0x3C) && lfanew < 0x10000000u && pread_eq(&sig, 4, (off_t)lfanew) && sig == 0x4550
-        && pread_eq(&ss, 2, (off_t)lfanew + 4 + 20 + 68 /* Subsystem: the same place in PE32 and PE32+ */))
+    if (ok && subsys && tt_pread_all(fd, &lfanew, 4, 0x3C) && lfanew < 0x10000000u && tt_pread_all(fd, &sig, 4, lfanew) && sig == 0x4550
+        && tt_pread_all(fd, &ss, 2, (uint64_t)lfanew + 4 + 20 + 68 /* Subsystem: the same place in PE32 and PE32+ */))
         *subsys = ss;
     close(fd);
     return ok;
@@ -4842,18 +4841,8 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     if (S_ISDIR(st.st_mode)) { close(fd); return UP_FILE_IS_A_DIRECTORY; }
     if (!S_ISREG(st.st_mode)) { close(fd); return UP_ACCESS_DENIED; }
 
-    auto pread_eq = [&](void *buf, size_t len, off_t off) -> bool {
-        size_t got = 0;
-        while (got < len) {
-            ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
-            if (r < 0) { if (errno == EINTR) continue; return false; }
-            if (r == 0) return false;
-            got += (size_t)r;
-        }
-        return true;
-    };
     uint8_t dos[64];
-    if (!pread_eq(dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') {
+    if (!tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') {
         close(fd);
         fail_state = PsCreateFailOnSectionCreate;
         return UP_INVALID_IMAGE_NOT_MZ;
@@ -4866,7 +4855,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
         return UP_INVALID_IMAGE_FORMAT;
     }
     uint8_t nt[24];
-    if (!pread_eq(nt, sizeof nt, (off_t)lfanew)) {
+    if (!tt_pread_all(fd, nt, sizeof nt, lfanew)) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
@@ -4889,7 +4878,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     }
     uint8_t opt[112];
     size_t want_opt = opt_size < sizeof opt ? opt_size : sizeof opt;
-    if (!pread_eq(opt, want_opt, (off_t)lfanew + 24)) {
+    if (!tt_pread_all(fd, opt, want_opt, (uint64_t)lfanew + 24)) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;

@@ -24,7 +24,9 @@
  * Not done: messages larger than the socket buffer (about 200 KiB) on message pipes.
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
 #include "nt_io.h"
@@ -363,7 +365,7 @@ std::string pipe_dir(void)
 std::string pipe_base(const char *name)
 {
     uint64_t h = 1469598103934665603ull;
-    for (const char *p = name; *p; p++) { h ^= (unsigned char)tolower((unsigned char)*p); h *= 1099511628211ull; }
+    for (const char *p = name; *p; p++) { h ^= (unsigned char)tt_ascii_tolower((unsigned char)*p); h *= 1099511628211ull; }
     char b[32]; snprintf(b, sizeof b, "/%016llx", (unsigned long long)h);
     return pipe_dir() + b;
 }
@@ -612,6 +614,7 @@ struct tt_pipe {
     std::deque<xpw_deferred *> xpw_q;                /* FIFO deferred writes behind active xpw / migrated pipe_pw (guarded by fd_lock) */
     uint32_t xpw_busy = 0;                           /* atomic: non-zero while xpw or xpw_q is active */
     size_t live_idx = SIZE_MAX;                      /* slot index in g_live_pipes (g_live_pipes_lock) */
+    ~tt_pipe() { pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
 };
 
 namespace {
@@ -1120,7 +1123,7 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
         int poll_ms = -1;
         if (__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE) || ::conn_is_shared_pipe(owner, p)) poll_ms = 5;
         else if (ns_slot *sl = slot_of(p)) {
-            uint32_t me = (uint32_t)getpid();
+            uint32_t me = (uint32_t)tt_self_pid();
             if (__atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != me ||
                 __atomic_load_n(&sl->client_pid, __ATOMIC_ACQUIRE) != me) poll_ms = 5;
         }
@@ -1627,7 +1630,7 @@ static pipe_conn *conn_acquire(tt_object *o, tt_pipe *p, bool allow_shared = fal
         }
     }
     if (!allow_shared && sl) {
-        uint32_t me = (uint32_t)getpid();
+        uint32_t me = (uint32_t)tt_self_pid();
         if (__atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != me ||
             __atomic_load_n(&sl->client_pid, __ATOMIC_ACQUIRE) != me) return nullptr;
     }
@@ -2177,16 +2180,15 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
     if (want > 0) {
         char *tmp = (char *)malloc(want);
         if (!tmp) { close(fd); unguard(p->n); *st_out = (NTSTATUS)0xC000009A; *got = 0; return true; }
-        ssize_t r;
-        do { r = pread(fd, tmp, want, (off_t)off); } while (r < 0 && errno == EINTR);
+        bool rd_ok = tt_pread_all(fd, tmp, want, off);
         close(fd);
-        if (r <= 0) { free(tmp); unguard(p->n); return false; }
-        bool ok = tt_poke_copy(buf, tmp, (size_t)r);
+        if (!rd_ok) { free(tmp); unguard(p->n); return false; }
+        bool ok = tt_poke_copy(buf, tmp, want);
         free(tmp);
         if (!ok) { unguard(p->n); *st_out = (NTSTATUS)0xC0000005; *got = 0; return true; }
-        off += (uint32_t)r;
+        off += want;
         __atomic_store_n(&sl->pw_off, off, __ATOMIC_RELEASE);
-        *got = (DWORD)r;
+        *got = want;
     } else {
         close(fd);
         *got = 0;
@@ -2237,9 +2239,7 @@ static void xpw_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, D
                     DWORD k = n < rem ? n : rem;
                     char *tmp = (char *)malloc(k);
                     if (tmp) {
-                        ssize_t r;
-                        do { r = pread(fd, tmp, k, (off_t)off); } while (r < 0 && errno == EINTR);
-                        if (r > 0) { if (tt_poke_copy(buf, tmp, (size_t)r)) got = (DWORD)r; else bad = true; }
+                        if (tt_pread_all(fd, tmp, k, off)) { if (tt_poke_copy(buf, tmp, k)) got = k; else bad = true; }
                         free(tmp);
                     }
                 }
@@ -2250,9 +2250,7 @@ static void xpw_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, D
                 DWORD k = (n - got) < rem ? (n - got) : rem;
                 char *tmp = (char *)malloc(k);
                 if (tmp) {
-                    ssize_t r;
-                    do { r = pread(fd, tmp, k, (off_t)off); } while (r < 0 && errno == EINTR);
-                    if (r > 0) { if (tt_poke_copy((char *)buf + got, tmp, (size_t)r)) got += (DWORD)r; else bad = true; }
+                    if (tt_pread_all(fd, tmp, k, off)) { if (tt_poke_copy((char *)buf + got, tmp, k)) got += k; else bad = true; }
                     free(tmp);
                 }
             }
@@ -2357,13 +2355,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
             tt_set_last_error(ERROR_NOACCESS);
             return -1;
         }
-        size_t off_c = 0;
-        while (off_c < take) {
-            ssize_t w = pwrite(fd, chunk + off_c, take - off_c, (off_t)(wtot + off_c));
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { close(fd); unlink(sp.c_str()); return 0; }
-            off_c += (size_t)w;
-        }
+        if (!tt_pwrite_all(fd, chunk, take, wtot)) { close(fd); unlink(sp.c_str()); return 0; }
         wtot += take;
     }
     int cfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -2387,7 +2379,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
         return 0;
     }
-    __atomic_store_n(&sl->pw_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&sl->pw_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
     __atomic_store_n(&sl->pw_total, n, __ATOMIC_RELEASE);
     __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sl->pw_flags, (uint32_t)((p->message ? 1u : 0u) | 2u | (p->server ? 0u : 4u)), __ATOMIC_SEQ_CST);
@@ -3464,7 +3456,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     std::string bound_sp;
     if (!err) {
         inst = open((n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
-        std::string sp = sock_path(n, slot, (uint32_t)getpid());
+        std::string sp = sock_path(n, slot, (uint32_t)tt_self_pid());
         unlink(sp.c_str());
         ls = socket(AF_UNIX, (pg->pipe_mode & 4 ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         sockaddr_un a;
@@ -3499,12 +3491,12 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     message = pg->pipe_mode & 4;
     ns_slot *s = &pg->slots[slot];
     if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
-    __atomic_store_n(&s->server_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+    __atomic_store_n(&s->server_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
     __atomic_store_n(&s->client_pid, (uint32_t)0, __ATOMIC_RELEASE);
     s->open_mode = access;
     s->listen_seq = __atomic_add_fetch(&pg->seq, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->gen, (uint64_t)0, __ATOMIC_RELEASE);
-    s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
+    s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)tt_self_pid(); s->accepting = 0;
     __atomic_store_n(&s->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_rd, (uint64_t)0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_wr, (uint64_t)0, __ATOMIC_RELEASE);
@@ -3523,7 +3515,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     o->u.file.fd = -1;
     o->u.file.overlapped = (open_mode & 0x40000000) != 0;
     if (o->u.file.overlapped) p->transfer_busy = 1u;   /* Win11 26100 (ntdll:pipe:1117,1754; kernel32:pipe:3206): overlapped server pipe starts non-signaled */
-    p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = (uint32_t)getpid(); p->server = true; p->message = message;
+    p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = (uint32_t)tt_self_pid(); p->server = true; p->message = message;
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;
     live_pipe_add(o);
@@ -3595,7 +3587,7 @@ static bool server_bind_listen_locked(tt_pipe *p)
 {
     if (!p || !p->n || p->slot < 0) return false;
     if (p->listen_fd >= 0) return true;
-    uint32_t id = (uint32_t)getpid();
+    uint32_t id = (uint32_t)tt_self_pid();
     std::string sp = sock_path(p->n, p->slot, id);
     unlink(sp.c_str());
     int ls = socket(AF_UNIX, (p->message ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -3907,7 +3899,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
                | (flags & 0x00080000u /* SECURITY_EFFECTIVE_ONLY */ ? SQOS_EFFECTIVE_ONLY : 0u))
             : (2u /* SecurityImpersonation */ | SQOS_EFFECTIVE_ONLY);
         sl->c_sqos = new_sqos;
-        __atomic_store_n(&sl->client_pid, (uint32_t)getpid(), __ATOMIC_RELEASE);
+        __atomic_store_n(&sl->client_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
         __atomic_store_n(&sl->gen, gen, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->c_rd, (uint64_t)0, __ATOMIC_RELEASE);
@@ -3941,7 +3933,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
             break;
         }
         pg->next_gen = gen;
-        if (__atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) == (uint32_t)getpid()) {
+        if (__atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) == (uint32_t)tt_self_pid()) {
             pipe_conn *new_conn = new (std::nothrow) pipe_conn();
             if (new_conn) {
                 new_conn->gen = gen;
@@ -4388,13 +4380,13 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
     if (!p || !pid) { tt_set_last_error(!p ? not_pipe_error(ref) : ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     ns_slot *s = slot_of(p);
     if (p->server) {
-        if (!want_client) { *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : (ULONG)getpid(); return TRUE; }
+        if (!want_client) { *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : (ULONG)tt_self_pid(); return TRUE; }
         if (!s || __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != S_CONNECTED) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
         *pid = __atomic_load_n(&s->client_pid, __ATOMIC_ACQUIRE);
         return TRUE;
     }
     if (client_dropped(p) || ref->u.file.fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
-    if (want_client) { *pid = (ULONG)getpid(); return TRUE; }
+    if (want_client) { *pid = (ULONG)tt_self_pid(); return TRUE; }
     *pid = s ? __atomic_load_n(&s->server_pid, __ATOMIC_ACQUIRE) : 0;
     if (!*pid) {   /* an inherited end without the namespace: the peer of the socket */
         struct ucred cr = {}; socklen_t l = sizeof cr;
@@ -5225,7 +5217,7 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
     std::string n = name;
     if (n.empty()) {   /* an unnamed pipe: a name nobody else can guess */
         char b[96]; uint64_t r = tt_monotonic_100ns();
-        snprintf(b, sizeof b, "<unnamed>\\%u.%u.%llx", (unsigned)getpid(), __atomic_add_fetch(&unnamed, 1, __ATOMIC_RELAXED), (unsigned long long)r);
+        snprintf(b, sizeof b, "<unnamed>\\%u.%u.%llx", (unsigned)tt_self_pid(), __atomic_add_fetch(&unnamed, 1, __ATOMIC_RELAXED), (unsigned long long)r);
         n = b;
     }
     /* what the client may do with it says which way it goes: FILE_SHARE_WRITE inbound, FILE_SHARE_READ outbound */

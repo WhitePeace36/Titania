@@ -1603,9 +1603,9 @@ std::string log_activity(const std::string &path, bool burn)
     struct stat st;
     std::string t;
     if (!fstat(fd, &st) && st.st_size > 0) {
-        off_t from = st.st_size > 32768 ? st.st_size - 32768 : 0;
-        t.resize((size_t)(st.st_size - from));
-        ssize_t n = pread(fd, &t[0], t.size(), from);
+        uint64_t from = st.st_size > 32768 ? (uint64_t)(st.st_size - 32768) : 0;
+        t.resize((size_t)((uint64_t)st.st_size - from));
+        ssize_t n = tt_pread_some(fd, &t[0], t.size(), from);
         t.resize(n > 0 ? (size_t)n : 0);
     }
     close(fd);
@@ -1877,7 +1877,7 @@ int wait_lock(int lk, const Entry &e, const std::string &prefix, bool fg)
     }
     std::string path = job_progress_path(e, prefix), part;
     int fd = -1;
-    off_t off = 0;
+    uint64_t off = 0;
     while ((lr = flock(lk, LOCK_EX | LOCK_NB))) {
         if (errno != EWOULDBLOCK && errno != EINTR) break;
         if (fd < 0 && (fd = open(path.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) {
@@ -1886,11 +1886,11 @@ int wait_lock(int lk, const Entry &e, const std::string &prefix, bool fg)
         }
         struct stat st, now;
         /* removed (the job ended) or replaced by a new job's file: read the new one from its start next time */
-        if (fd >= 0 && (fstat(fd, &st) || stat(path.c_str(), &now) || st.st_ino != now.st_ino || st.st_size < off)) { close(fd); fd = -1; }
+        if (fd >= 0 && (fstat(fd, &st) || stat(path.c_str(), &now) || st.st_ino != now.st_ino || st.st_size < 0 || (uint64_t)st.st_size < off)) { close(fd); fd = -1; }
         char b[4096];
         ssize_t n;
-        while (fd >= 0 && (n = pread(fd, b, sizeof b, off)) > 0) {
-            off += n;
+        while (fd >= 0 && (n = tt_pread_some(fd, b, sizeof b, off)) > 0) {
+            off += (uint64_t)n;
             part.append(b, (size_t)n);
             for (size_t nl; (nl = part.find('\n')) != std::string::npos; part.erase(0, nl + 1)) forward_job_event(e, part.substr(0, nl));
             if (part.size() > 8192) part.clear();   /* no line is that long (event() cuts them at 4000) */

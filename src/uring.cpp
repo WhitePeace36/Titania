@@ -193,7 +193,7 @@ bool readable_now(int fd, uint64_t off, DWORD n)
         if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
         return false;
     }
-    uint64_t pg = (uint64_t)sysconf(_SC_PAGESIZE);
+    static const uint64_t pg = [] { long v = sysconf(_SC_PAGESIZE); return v > 0 ? (uint64_t)v : 4096ull; }();
     return cs.nr_cache >= (end + pg - 1) / pg - off / pg;
 }
 

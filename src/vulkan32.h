@@ -538,13 +538,19 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth
                     if (!(gfx_mask & (1u << bit))) break;
                 }
             }
-            uint32_t cnt = m->count_woff >= 0 ? *(const uint32_t *)(w + m->count_woff) : 1;
-            *(void **)(h + m->hoff) = vk32_in_d(a, m->aux, *(void *const *)(w + m->woff), cnt, depth + 1);
+            uint32_t cnt = 1;
+            if (m->count_woff >= 0) memcpy(&cnt, w + m->count_woff, sizeof cnt);
+            void *wptr = NULL;
+            memcpy(&wptr, w + m->woff, sizeof wptr);
+            void *hptr = vk32_in_d(a, m->aux, wptr, cnt, depth + 1);
+            memcpy(h + m->hoff, &hptr, sizeof hptr);
             break;
         }
         case VK32_PPTR: {
-            void *const *pp = *(void *const *const *)(w + m->woff);
-            uint32_t cnt = m->count_woff >= 0 ? *(const uint32_t *)(w + m->count_woff) : 1;
+            void *const *pp = NULL;
+            memcpy(&pp, w + m->woff, sizeof pp);
+            uint32_t cnt = 1;
+            if (m->count_woff >= 0) memcpy(&cnt, w + m->count_woff, sizeof cnt);
             void **hp = NULL;
             if (pp && cnt) {
                 size_t bytes = 0;
@@ -555,7 +561,8 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth
                 else a->oom = true;
                 if (hp) for (uint32_t k = 0; k < cnt && !a->oom; k++) hp[k] = vk32_in_d(a, m->aux, pp[k], 1, depth + 1);
             }
-            *(void **)(h + m->hoff) = pp ? (void *)hp : NULL;
+            void *outp = pp ? (void *)hp : NULL;
+            memcpy(h + m->hoff, &outp, sizeof outp);
             break;
         }
         case VK32_PNEXT: *(void **)(h + m->hoff) = walk_pnext ? vk32_chain_in(a, *(void *const *)(w + m->woff), depth) : NULL; break;
@@ -613,13 +620,16 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         if (m->kind != VK32_OUTPTR) continue;
-        void *wp = *(void **)(w + m->woff);
-        const void *hp = *(const void *const *)(h + m->hoff);
+        void *wp = NULL;
+        const void *hp = NULL;
+        memcpy(&wp, w + m->woff, sizeof wp);
+        memcpy(&hp, h + m->hoff, sizeof hp);
         if (!wp || !hp) continue;
         uint32_t cnt = 1;
         if (m->count_woff >= 0 && m->count_hoff >= 0) {
-            uint32_t wcap = *(const uint32_t *)(w + m->count_woff);
-            uint32_t hcnt = *(const uint32_t *)(h + m->count_hoff);
+            uint32_t wcap = 0, hcnt = 0;
+            memcpy(&wcap, w + m->count_woff, sizeof wcap);
+            memcpy(&hcnt, h + m->count_hoff, sizeof hcnt);
             cnt = hcnt < wcap ? hcnt : wcap;
         }
         if (cnt) vk32_out_d(m->aux, wp, hp, cnt, depth + 1);
@@ -721,13 +731,19 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
         }
         case VK32_PTR:
         case VK32_OUTPTR: {
-            uint32_t cnt = m->count_hoff >= 0 ? *(const uint32_t *)(h + m->count_hoff) : 1;
-            *(void **)(w + m->woff) = vk32_to_win_d(a, m->aux, *(void *const *)(h + m->hoff), cnt, depth + 1);
+            uint32_t cnt = 1;
+            if (m->count_hoff >= 0) memcpy(&cnt, h + m->count_hoff, sizeof cnt);
+            void *hptr = NULL;
+            memcpy(&hptr, h + m->hoff, sizeof hptr);
+            void *wptr = vk32_to_win_d(a, m->aux, hptr, cnt, depth + 1);
+            memcpy(w + m->woff, &wptr, sizeof wptr);
             break;
         }
         case VK32_PPTR: {
-            void *const *pp = *(void *const *const *)(h + m->hoff);
-            uint32_t cnt = m->count_hoff >= 0 ? *(const uint32_t *)(h + m->count_hoff) : 1;
+            void *const *pp = NULL;
+            memcpy(&pp, h + m->hoff, sizeof pp);
+            uint32_t cnt = 1;
+            if (m->count_hoff >= 0) memcpy(&cnt, h + m->count_hoff, sizeof cnt);
             void **wp = NULL;
             if (pp && cnt) {
                 size_t bytes = 0;
@@ -736,7 +752,8 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
                 else a->oom = true;
                 if (wp) for (uint32_t k = 0; k < cnt; k++) wp[k] = vk32_to_win_d(a, m->aux, pp[k], 1, depth + 1);
             }
-            *(void **)(w + m->woff) = pp ? (void *)wp : NULL;
+            void *outp = pp ? (void *)wp : NULL;
+            memcpy(w + m->woff, &outp, sizeof outp);
             break;
         }
         case VK32_PNEXT: *(void **)(w + m->woff) = walk_pnext ? vk32_chain_to_win(a, *(void *const *)(h + m->hoff), depth) : NULL; break;

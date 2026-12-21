@@ -513,10 +513,10 @@ EVP_PKEY *pkey_load_file(const std::string &path, DWORD *flags)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return nullptr;
-    std::vector<BYTE> f; BYTE buf[4096]; ssize_t r;
-    while ((r = read(fd, buf, sizeof buf)) > 0) f.insert(f.end(), buf, buf + r);
+    std::vector<BYTE> f; BYTE buf[4096]; ssize_t r = 0;
+    while ((r = tt_read_some_fd(fd, buf, sizeof buf)) > 0) f.insert(f.end(), buf, buf + r);
     close(fd);
-    if (f.size() < 4) return nullptr;
+    if (r < 0 || f.size() < 4) return nullptr;
     if (flags) memcpy(flags, f.data(), 4);
     std::vector<BYTE> der;
     if (!dpapi_open(f.data() + 4, f.size() - 4, der)) return nullptr;

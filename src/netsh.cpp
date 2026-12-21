@@ -15,6 +15,7 @@
  * Output and exit codes follow Windows: "Ok." and 0 on success, Windows' messages and 1 otherwise.
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -32,8 +33,7 @@ void flush_out()
 {
     str o;   /* console programs write CRLF */
     for (char c : out_buf) { if (c == '\n') o += '\r'; o += c; }
-    size_t at = 0;
-    while (at < o.size()) { ssize_t n = write(1, o.data() + at, o.size() - at); if (n <= 0) break; at += (size_t)n; }
+    (void)tt_write_all_fd(1, o.data(), o.size());
     out_buf.clear();
 }
 

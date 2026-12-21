@@ -13,6 +13,8 @@
 #include "http.h"
 #include "crypt_int.h"
 #include "nls.h"
+#include "util/ascii.h"
+#include "util/fd_io.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
@@ -2669,8 +2671,10 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     tt_url_parts p;
     if (!tt_url_split(url, n, p)) return winhttp ? 12006 : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
     std::string scheme;
-    for (size_t i = p.scheme[0]; i < p.scheme[1]; i++)
-        scheme += (unsigned)url[i] < 128u ? (char)tolower((int)(unsigned)url[i]) : (char)url[i];
+    for (size_t i = p.scheme[0]; i < p.scheme[1]; i++) {
+        uint32_t uc = (uint32_t)(typename std::make_unsigned<C>::type)url[i];
+        scheme += uc < 128u ? (char)tt_ascii_tolower(uc) : (char)url[i];
+    }
     int sid = scheme_id(scheme, winhttp);
     if (winhttp && !sid) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
     /* a scheme that names a server, without one ("http://", "http:///x"): a failure that writes nothing */
@@ -2682,8 +2686,10 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
     /* WinINet "file://...": no host; the path is all after "file://" (pointers), or a DOS/UNC path in a buffer */
     size_t fstart = p.scheme[1] + 3, fdrive = fstart + (fstart < n && url[fstart] == '/');
     bool is_file_sl = !winhttp && scheme == "file" && fstart <= n && !url_cmp_ascii(url + p.scheme[1], "://");
+    uint32_t fdrive_c = (is_file_sl && fdrive + 1 < n) ? (uint32_t)(typename std::make_unsigned<C>::type)url[fdrive] : 0u;
     bool file_drive = is_file_sl && fdrive + 1 < n &&
-                      (unsigned)url[fdrive] < 128 && isalpha((int)url[fdrive]) && (url[fdrive + 1] == ':' || url[fdrive + 1] == '|');
+                      ((fdrive_c >= 'A' && fdrive_c <= 'Z') || (fdrive_c >= 'a' && fdrive_c <= 'z')) &&
+                      (url[fdrive + 1] == ':' || url[fdrive + 1] == '|');
     unsigned port_val = 0;
     bool has_port = !is_file_sl && p.port[1] > p.port[0];
     if (has_port) {
@@ -2702,9 +2708,9 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
         if (file_drive) {
             bool dec = url[fstart] == '/';
             for (size_t i = fdrive; i < p.path[1]; i++) {
-                if (dec && url[i] == '%' && i + 2 < p.path[1] && (unsigned)url[i + 1] < 128 && (unsigned)url[i + 2] < 128 &&
-                    isxdigit((int)url[i + 1]) && isxdigit((int)url[i + 2])) {
-                    char hx[3] = { (char)url[i + 1], (char)url[i + 2], 0 }; file_buf.push_back((C)strtol(hx, nullptr, 16)); i += 2;
+                uint8_t dec_b = 0;
+                if (dec && tt_pct_decode_byte(url, p.path[1], i, &dec_b)) {
+                    file_buf.push_back((C)dec_b); i += 2;
                 } else file_buf.push_back(url[i] == '/' ? (C)'\\' : url[i]);
             }
             size_t k = file_buf.size();   /* a final "." or ".." segment names a directory: "C:\a\..\" */
@@ -6579,20 +6585,13 @@ static WINAPI BOOL tt_ReadUrlCacheEntryStream(HANDLE h, DWORD loc, void *buf, DW
         return FALSE;
     }
     DWORD want = *len;
-    DWORD got = 0;
-    while (got < want) {
-        ssize_t r = pread(fd, (BYTE *)buf + got, want - got, (off_t)loc + (off_t)got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            tt_set_last_error(ERROR_INVALID_DATA);
-            return FALSE;
-        }
-        if (r == 0) break;
-        got += (DWORD)r;
-    }
+    ssize_t got = want ? tt_pread_some(fd, buf, want, loc) : 0;
     close(fd);
-    *len = got;
+    if (got < 0) {
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    *len = (DWORD)got;
     tt_set_last_error(0);
     return TRUE;
 }
@@ -8394,15 +8393,10 @@ static WINAPI BOOL tt_ReadUrlCacheEntryStreamEx(HANDLE h, ULONGLONG loc, void *b
     int fd = fcntl(it->second->fd, F_DUPFD_CLOEXEC, 0);
     pthread_mutex_unlock(&g_cache_mu);
     if (fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD got = 0;
-    while (got < want) {
-        ssize_t r = pread(fd, (BYTE *)buf + got, want - got, (off_t)(loc + got));
-        if (r < 0) { if (errno == EINTR) continue; close(fd); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-        if (r == 0) break;
-        got += (DWORD)r;
-    }
+    ssize_t got = want ? tt_pread_some(fd, buf, want, loc) : 0;
     close(fd);
-    *len = got;
+    if (got < 0) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    *len = (DWORD)got;
     return TRUE;
 }
 static WINAPI DWORD tt_UrlCacheCheckEntriesExist(const WCHAR **urls, DWORD count, BOOL *exist)
@@ -8550,17 +8544,10 @@ static WINAPI DWORD tt_UrlCacheReadEntryStream(HANDLE h, ULONGLONG loc, void *bu
     }
     pthread_mutex_unlock(&g_uc2_mu);
     if (!obj) return ERROR_INVALID_HANDLE;
-    DWORD got = 0;
-    DWORD err = 0;
-    while (got < len) {
-        ssize_t r = pread(obj->fd, (BYTE *)buf + got, len - got, (off_t)(loc + got));
-        if (r < 0) { if (errno == EINTR) continue; err = ERROR_INVALID_DATA; break; }
-        if (r == 0) break;
-        got += (DWORD)r;
-    }
+    ssize_t got = len ? tt_pread_some(obj->fd, buf, len, loc) : 0;
     uc2_handle_release(obj);
-    if (err) return err;
-    *got_out = got;
+    if (got < 0) return ERROR_INVALID_DATA;
+    *got_out = (DWORD)got;
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheFindFirstEntry(const WCHAR *prefix, DWORD flags, DWORD filter, CacheGroupId gid,

@@ -18,6 +18,31 @@ static inline bool tt_fd_off_add(uint64_t base, size_t add, off_t *out)
     return true;
 }
 
+static inline ssize_t tt_read_some_fd(int fd, void *buf, size_t n)
+{
+    ssize_t r;
+    do { r = ::read(fd, buf, n); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static inline bool tt_read_all_fd(int fd, void *buf, size_t n, size_t *got = nullptr)
+{
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = ::read(fd, p + done, n - done);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (got) *got = done;
+            return false;
+        }
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    if (got) { *got = done; return true; }
+    return done == n;
+}
+
 static inline bool tt_write_all_fd(int fd, const void *buf, size_t n)
 {
     const uint8_t *p = (const uint8_t *)buf;

@@ -584,14 +584,17 @@ bool first_logon(void)
     {
         char b[64] = "";
         int fd = open(idf.c_str(), O_RDONLY | O_CLOEXEC);
-        ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
-        if (fd >= 0) close(fd);
-        if (n > 0) id.assign(b, (size_t)n);
+        size_t n = 0;
+        if (fd >= 0) {
+            if (!tt_read_all_fd(fd, b, sizeof b - 1, &n)) n = 0;
+            close(fd);
+        }
+        if (n > 0) id.assign(b, n);
     }
     if (id.empty()) {
         id = new_guid();
         int fd = open(idf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd >= 0) { if (write(fd, id.data(), id.size()) != (ssize_t)id.size()) id.clear(); close(fd); }
+        if (fd >= 0) { if (!tt_write_all_fd(fd, id.data(), id.size())) id.clear(); close(fd); }
     }
     return first_in(std::string(a.sun_path) + ".logon", id);
 }
@@ -944,9 +947,10 @@ int sch_create(std::map<std::string, std::string> &o)
         struct stat st;
         if (fd < 0) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE) { close(fd); return fail_hr(SCHED_E_MALFORMEDXML); }   /* H4 */
-        std::vector<uint8_t> b; uint8_t buf[8192]; ssize_t n;
-        while ((n = read(fd, buf, sizeof buf)) > 0 && b.size() <= MAX_TASK_FILE) b.insert(b.end(), buf, buf + n);
+        std::vector<uint8_t> b; uint8_t buf[8192]; ssize_t n = 0;
+        while (b.size() <= MAX_TASK_FILE && (n = tt_read_some_fd(fd, buf, sizeof buf)) > 0) b.insert(b.end(), buf, buf + n);
         close(fd);
+        if (n < 0) return fail_hr(SCHED_E_MALFORMEDXML);
         if (HRESULT hr = parse_task(utf16_file_to_utf8(b), &t)) return fail_hr(hr);
     } else {
         if (!o.count("/tr")) return fail("Invalid syntax. Mandatory option '/tr' is missing.");

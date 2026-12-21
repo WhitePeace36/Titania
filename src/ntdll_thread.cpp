@@ -214,7 +214,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     }
     if (inherit) tt_handle_set_flags(h, 1, 1);
     if (track_access) tt_handle_set_access(h, tt_thread_rights(access));
-    if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)getpid(); cid_out->UniqueThread = (HANDLE)(ULONG_PTR)tid; }
+    if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)tt_self_pid(); cid_out->UniqueThread = (HANDLE)(ULONG_PTR)tid; }
     *out = h;
     return ST_SUCCESS;
 }
@@ -403,7 +403,7 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     if (c.UniqueProcess) {   /* both ids (as SystemProcessInformation gives them): the thread must be that process's (bug: another process's never was) */
         tt_object *own = tt_thread_object_by_id((DWORD)(ULONG_PTR)c.UniqueThread);   /* (also one of ours that has ended) */
         if (own) tt_object_release(own);
-        pid_t owner = getpid();
+        pid_t owner = (pid_t)tt_self_pid();
         if (!own) tt_thread_scope((DWORD)(ULONG_PTR)c.UniqueThread, &owner);
         if ((ULONG_PTR)c.UniqueProcess != (ULONG_PTR)owner || (ULONG_PTR)c.UniqueThread > 0xFFFFFFFFu) return ST_INVALID_CID;
     }
@@ -516,7 +516,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     if (NTSTATUS st = process_ref(process, pr, &self)) return st;
     if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0400 /* PROCESS_QUERY_INFORMATION */))
         return ST_ACCESS_DENIED;
-    pid_t pid = self ? getpid() : pr->u.process.pid;
+    pid_t pid = self ? (pid_t)tt_self_pid() : pr->u.process.pid;
     if (!self) {
         extern bool tt_spawn_ended(HANDLE h);
         if (tt_spawn_ended(process)) return ST_NO_MORE_ENTRIES;
@@ -527,7 +527,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     if (thread) {
         tt::Ref tr;
         if (NTSTATUS st = thread_ref(thread, tr)) return st;
-        if (pid == getpid()) {
+        if (pid == (pid_t)tt_self_pid()) {
             if (!tr->u.thread.t) return ST_INVALID_PARAMETER;   /* remote thread handle for self process */
             prev_tid = (DWORD)tr->u.thread.t->tid;
         } else {
@@ -545,7 +545,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 
     std::vector<DWORD> tids;
-    if (pid == getpid()) {
+    if (pid == (pid_t)tt_self_pid()) {
         extern void tt_thread_enum_tids(std::vector<DWORD> &out);
         tt_thread_enum_tids(tids);
     } else {
@@ -576,7 +576,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     for (DWORD tid : tids) {
         if (have_prev && tid <= prev_tid) continue;
         HANDLE h = NULL;
-        if (pid == getpid()) {
+        if (pid == (pid_t)tt_self_pid()) {
             tt_object *obj = tt_thread_object_by_id(tid);
             if (!obj) continue;   /* exited concurrently (avoid OpenThread cross-process TID reuse) */
             DWORD granted_sd = 0;
@@ -627,7 +627,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     if (process) {
         tt::Ref pr; bool self = false;
         if (NTSTATUS st = process_ref(process, pr, &self)) return st;
-        prev_pid = self ? (DWORD)getpid() : (DWORD)pr->u.process.pid;
+        prev_pid = self ? tt_self_pid() : (DWORD)pr->u.process.pid;
         have_prev = true;
     }
     extern bool tt_privilege_enabled(DWORD luid);

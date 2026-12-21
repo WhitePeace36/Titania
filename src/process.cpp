@@ -6,7 +6,9 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
+#include "util/pe_view.h"
 #include "proclist.h"
 #include "module_lookup.h"
 #include <link.h>
@@ -2021,14 +2023,20 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
      * Bug: the image's reservation was never read; the 8 MiB floor hid that, the 2 MiB one did not (a 32-bit
      * program linked with an 8 MiB stack overflowed it at 2 MiB). */
     size_t image = 0, image_commit = 0;
-    if (tt_main_module && tt_main_module->base) {
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base, *oh = mb + *(const uint32_t *)(mb + 0x3C) + 24;
-        if (*(const uint16_t *)oh == 0x20B) {
-            image = (size_t)*(const uint64_t *)(oh + 72);
-            image_commit = (size_t)*(const uint64_t *)(oh + 80);
-        } else {
-            image = *(const uint32_t *)(oh + 72);
-            image_commit = *(const uint32_t *)(oh + 76);
+    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {
+        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
+        uint32_t pe = tt_pe_rd32(mb + 0x3C);
+        size_t oh_off = 0;
+        if (pe && !__builtin_add_overflow((size_t)pe, (size_t)24u, &oh_off) && oh_off < tt_main_module->size) {
+            const uint8_t *oh = mb + oh_off;
+            size_t rem = tt_main_module->size - oh_off;
+            if (rem >= 88u && tt_pe_rd16(oh) == 0x20Bu) {
+                image = (size_t)tt_pe_rd64(oh + 72);
+                image_commit = (size_t)tt_pe_rd64(oh + 80);
+            } else if (rem >= 80u && tt_pe_rd16(oh) == 0x10Bu) {
+                image = tt_pe_rd32(oh + 72);
+                image_commit = tt_pe_rd32(oh + 76);
+            }
         }
     }
     size_t floor = TT_64 ? (8u << 20) : (2u << 20);
@@ -2195,11 +2203,11 @@ static const char *clr_metadata_version(const uint8_t *base, size_t size, uint32
     out[0] = 0;
     if ((uint64_t)cor_rva + 16 > size) return out;
     const uint8_t *cor = base + cor_rva;
-    uint32_t md = *(const uint32_t *)(cor + 8);   /* IMAGE_COR20_HEADER.MetaData.VirtualAddress */
+    uint32_t md = tt_pe_rd32(cor + 8);   /* IMAGE_COR20_HEADER.MetaData.VirtualAddress */
     if (!md || (uint64_t)md + 16 > size) return out;   /* a header pointing outside the image: no version to name */
     const uint8_t *root = base + md;
-    if (*(const uint32_t *)root != 0x424A5342 /* BSJB */) return out;
-    uint32_t len = *(const uint32_t *)(root + 12);
+    if (tt_pe_rd32(root) != 0x424A5342u /* BSJB */) return out;
+    uint32_t len = tt_pe_rd32(root + 12);
     if (len > 255 || (uint64_t)md + 16 + len > size) return out;
     snprintf(out, n, "%.*s", (int)len, (const char *)root + 16);
     return out;
@@ -2439,13 +2447,11 @@ static void *win_main_thread(void *p)
     void *main_ep = tt_module_entry(m);
     if (!main_ep) {
         const uint8_t *b = (const uint8_t *)m->base;
-        const uint8_t *nt = b + *(const uint32_t *)(b + 0x3C);
-        bool pe64 = *(const uint16_t *)(nt + 24) == 0x20B;
-        const uint32_t *clr = (const uint32_t *)(nt + 24 + (pe64 ? 112 : 96) + 14 * 8);
-        static const uint32_t none[2] = {};
-        if (*(const uint32_t *)(nt + 24 + (pe64 ? 108 : 92)) <= 14) clr = none;   /* NumberOfRvaAndSizes: no CLR directory (review 121) */
-        if (!clr[0]) { tt_log("%s has no entry point\n", exe_path); tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */); }
-        tt_exit_process((UINT)clr_exe_main(b, m->size, clr[0]));
+        tt_pe_view pv{};
+        uint32_t clr_rva = 0;
+        if (tt_pe_parse(b, m->size, &pv, false)) tt_pe_dir(&pv, 14u, &clr_rva, nullptr);
+        if (!clr_rva) { tt_log("%s has no entry point\n", exe_path); tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */); }
+        tt_exit_process((UINT)clr_exe_main(b, m->size, clr_rva));
     }
     TT_TRACE("calling entry point %p\n", main_ep);
     reset_win_fpu();
@@ -2526,12 +2532,10 @@ static bool same_bytes(int fd, const struct stat &st, const struct stat &me)
     if (sf < 0) return false;
     static char a[1 << 16], b[1 << 16];   /* (once, before any other thread) */
     bool same = true;
-    for (off_t off = 0; same && off < st.st_size;) {
-        ssize_t x, y;
-        do { x = pread(fd, a, sizeof a, off); } while (x < 0 && errno == EINTR);
-        do { y = pread(sf, b, sizeof b, off); } while (y < 0 && errno == EINTR);
-        same = x > 0 && x == y && !memcmp(a, b, (size_t)x);
-        off += x > 0 ? x : 0;
+    for (uint64_t off = 0; same && off < (uint64_t)st.st_size;) {
+        size_t chunk = (uint64_t)st.st_size - off < sizeof a ? (size_t)((uint64_t)st.st_size - off) : sizeof a;
+        same = tt_pread_all(fd, a, chunk, off) && tt_pread_all(sf, b, chunk, off) && !memcmp(a, b, chunk);
+        off += chunk;
     }
     close(sf);
     return same;
@@ -2621,33 +2625,27 @@ static void run_in_other_runtime(char **argv, const char *exe)
 {
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    uint8_t h[1024]; ssize_t n;
-    do { n = read(fd, h, sizeof h); } while (n < 0 && errno == EINTR);
-    close(fd);
-    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return;
-    uint32_t pe = *(uint32_t *)(h + 0x3C);
-    if (pe > (uint32_t)n || (uint32_t)n - pe < 24 + 0xE0 || memcmp(h + pe, "PE\0\0", 4)) return;   /* no uint32 wrap */
-    uint16_t machine = *(uint16_t *)(h + pe + 4);
-    const uint8_t *oh = h + pe + 24;
+    uint8_t h[4096];
+    ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
+    tt_pe_view pv{};
+    if (n < 0x40 || !tt_pe_parse(h, (size_t)n, &pv, false)) { close(fd); return; }
+    uint16_t machine = pv.machine;
     /* an IL-only PE32 image (AnyCPU) runs as 64-bit; one that requires 32 bits (COMIMAGE_FLAGS_32BITREQUIRED,
      * also set for "prefer 32-bit") or has native code (no COMIMAGE_FLAGS_ILONLY) runs in the 32-bit runtime */
     bool managed = false;
-    uint32_t cor_rva = machine == 0x14C && *(uint16_t *)oh == 0x10B ? *(uint32_t *)(oh + 96 + 14 * 8) : 0;
-    if (cor_rva) {
-        uint16_t nsec = *(uint16_t *)(h + pe + 6), opt = *(uint16_t *)(h + pe + 20);
+    uint32_t cor_rva = 0;
+    if (machine == 0x14Cu && !pv.is_pe64 && tt_pe_dir(&pv, 14u, &cor_rva, nullptr) && cor_rva && pv.sections_in_buf) {
+        struct stat st{};
+        uint64_t fsize = (!fstat(fd, &st) && st.st_size > 0) ? (uint64_t)st.st_size : UINT64_MAX;
+        uint64_t foff = 0;
         uint32_t flags = 0;
-        for (uint32_t i = 0, sec = pe + 24 + opt; i < nsec && sec + 40 * (i + 1) <= (uint32_t)n; i++) {
-            const uint8_t *sh = h + sec + 40 * i;
-            uint32_t va = *(uint32_t *)(sh + 12), vs = *(uint32_t *)(sh + 8), raw = *(uint32_t *)(sh + 20);
-            if (!vs) vs = *(uint32_t *)(sh + 16);
-            if (cor_rva < va || cor_rva - va >= vs) continue;
-            int f = open(exe, O_RDONLY | O_CLOEXEC);
-            if (f >= 0 && pread(f, &flags, 4, (off_t)raw + (cor_rva - va) + 16) != 4) flags = 0;
-            if (f >= 0) close(f);
-            break;
+        if (tt_pe_rva_to_off_raw_sections(h + pv.sections_off, pv.num_sections, fsize, cor_rva, &foff)) {
+            uint8_t fl[4];
+            if (tt_pread_all(fd, fl, 4, foff + 16u)) flags = tt_pe_rd32(fl);
         }
-        managed = (flags & 1) && !(flags & 2);
+        managed = (flags & 1u) && !(flags & 2u);
     }
+    close(fd);
     /* in the 32-bit runtime an AnyCPU program goes to the 64-bit one, as on 64-bit Windows; without a 64-bit
      * runtime it stays (as on 32-bit Windows) */
     bool other = TT_64 ? (machine == 0x14C && !managed) : (machine == 0x8664 || managed);

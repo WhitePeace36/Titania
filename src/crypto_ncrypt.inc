@@ -321,10 +321,11 @@ bool read_file(const std::string &path, std::vector<BYTE> &f)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    BYTE buf[4096]; ssize_t r;
-    while ((r = read(fd, buf, sizeof buf)) > 0 && f.size() < (1u << 24)) f.insert(f.end(), buf, buf + r);
+    BYTE buf[4096]; ssize_t r = 0;
+    while (f.size() < (1u << 24) && (r = tt_read_some_fd(fd, buf, sizeof buf)) > 0)
+        f.insert(f.end(), buf, buf + r);
     close(fd);
-    return true;
+    return r >= 0;
 }
 /* whether a loaded key is what the file says it is: the algorithm (kind, and the curve of a named
  * one) must fit the key material (bug: a DSA key labelled ECDSA_P256 opened and signed) */

@@ -10,6 +10,7 @@
  * crypt_msg.cpp (see crypt_int.h).
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/rwlock.h"
 #include "com.h"
 #include "crypt_int.h"
@@ -2824,18 +2825,8 @@ static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
             close(fd);
             return false;
         }
-        auto pread_full = [](int fd, uint8_t *dst, size_t n, off_t off) -> ssize_t {
-            size_t total = 0;
-            while (total < n) {
-                ssize_t r = pread(fd, dst + total, n - total, off + (off_t)total);
-                if (r < 0) { if (errno == EINTR) continue; return -1; }
-                if (r == 0) break;
-                total += (size_t)r;
-            }
-            return (ssize_t)total;
-        };
         uint8_t hdr[64] = {};
-        ssize_t got = pread_full(fd, hdr, sizeof(hdr), 0);
+        ssize_t got = tt_pread_some(fd, hdr, sizeof(hdr), 0);
         if (got < 2) {
             close(fd);
             return false;
@@ -2846,7 +2837,7 @@ static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
             memcpy(&lfanew, hdr + 60, sizeof(lfanew));
             if (lfanew >= 64 && (uint64_t)lfanew + 4 <= (uint64_t)st.st_size) {
                 uint8_t sig[4] = {};
-                if (pread_full(fd, sig, 4, (off_t)lfanew) == 4 &&
+                if (tt_pread_all(fd, sig, 4, lfanew) &&
                     sig[0] == 'P' && sig[1] == 'E' && sig[2] == 0 && sig[3] == 0) {
                     close(fd);
                     return true;
@@ -2944,6 +2935,7 @@ struct cng_multihash {
     std::vector<void *> hashes;
     ~cng_multihash() {
         for (void *h : hashes) if (h) tt_BCryptDestroyHash(h);
+        pthread_mutex_destroy(&op_mu);
     }
 };
 struct MultiHashTable {

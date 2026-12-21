@@ -2157,13 +2157,13 @@ static void main_image_stack_defaults(SIZE_T *def_reserve, SIZE_T *def_commit)
     const uint8_t *nt = tt_pe_probe_nt(img);
     if (!nt || !tt_mem_readable(nt, 24u + 88u)) return;
     const uint8_t *opt = nt + 24;
-    uint16_t magic = *(const uint16_t *)opt;
+    uint16_t magic = tt_pe_rd16(opt);
     if (magic == 0x20Bu) {
-        uint64_t r = *(const uint64_t *)(opt + 72), c = *(const uint64_t *)(opt + 80);
+        uint64_t r = tt_pe_rd64(opt + 72), c = tt_pe_rd64(opt + 80);
         if (r && r <= (uint64_t)SIZE_MAX) *def_reserve = (SIZE_T)r;
         if (c && c <= (uint64_t)SIZE_MAX) *def_commit  = (SIZE_T)c;
     } else if (magic == 0x10Bu) {
-        uint32_t r = *(const uint32_t *)(opt + 72), c = *(const uint32_t *)(opt + 76);
+        uint32_t r = tt_pe_rd32(opt + 72), c = tt_pe_rd32(opt + 76);
         if (r) *def_reserve = r;
         if (c) *def_commit  = c;
     }

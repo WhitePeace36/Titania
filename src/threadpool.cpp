@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "util/pe_view.h"
 #include "util/random.h"
 #include "util/rwlock.h"
 #include <sys/sysinfo.h>
@@ -205,6 +206,7 @@ struct item_owner {
     int refs = 1;                                             /* owning refcount (1 = live; pinned under tp_reg_lock) */
     void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
     HANDLE done_event = nullptr;                              /* signalled when a deferred close frees it */
+    ~item_owner() { pthread_mutex_destroy(&lock); pthread_cond_destroy(&idle); }
 };
 inline void owner_ref(item_owner *o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
 inline void owner_unref(item_owner *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem) o->free_mem(o); }
@@ -1877,11 +1879,21 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
     if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
     tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (tt_main_module && tt_main_module->base) {   /* a new pool's workers get the program's stack sizes, as threads do */
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base, *oh = mb + *(const uint32_t *)(mb + 0x3C) + 24;
-        bool pe64 = *(const uint16_t *)oh == 0x20B;
-        p->stack_reserve = pe64 ? (SIZE_T)*(const uint64_t *)(oh + 72) : *(const uint32_t *)(oh + 72);
-        p->stack_commit = pe64 ? (SIZE_T)*(const uint64_t *)(oh + 80) : *(const uint32_t *)(oh + 76);
+    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {   /* a new pool's workers get the program's stack sizes, as threads do */
+        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
+        uint32_t pe = tt_pe_rd32(mb + 0x3C);
+        size_t oh_off = 0;
+        if (pe && !__builtin_add_overflow((size_t)pe, (size_t)24u, &oh_off) && oh_off < tt_main_module->size) {
+            const uint8_t *oh = mb + oh_off;
+            size_t rem = tt_main_module->size - oh_off;
+            if (rem >= 88u && tt_pe_rd16(oh) == 0x20Bu) {
+                p->stack_reserve = (SIZE_T)tt_pe_rd64(oh + 72);
+                p->stack_commit = (SIZE_T)tt_pe_rd64(oh + 80);
+            } else if (rem >= 80u && tt_pe_rd16(oh) == 0x10Bu) {
+                p->stack_reserve = tt_pe_rd32(oh + 72);
+                p->stack_commit = tt_pe_rd32(oh + 76);
+            }
+        }
     }
     pthread_mutex_lock(&pools_lock);
     if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();

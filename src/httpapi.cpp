@@ -19,6 +19,7 @@
  *     ports before returning.
  */
 #include "titania.h"
+#include "util/fd_io.h"
 extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
 
 #include <arpa/inet.h>
@@ -2810,19 +2811,12 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, std::string &out_
             }
             if (len > MAX_FILE_CHUNK_LEN || out_body.size() > MAX_FILE_CHUNK_LEN - len)
                 return ERR_NOT_ENOUGH_MEMORY;
-            size_t prev = out_body.size();
-            out_body.resize(prev + (size_t)len);
-            size_t got = 0;
-            while (got < (size_t)len) {
-                ssize_t r;
-                do r = pread(fd, &out_body[prev + got], (size_t)len - got, (off_t)(off + got));
-                while (r < 0 && errno == EINTR);
-                if (r < 0) return tt_errno_to_win(errno);
-                if (r == 0) {
-                    out_body.resize(prev + got);
-                    break;
-                }
-                got += (size_t)r;
+            if (len) {
+                size_t prev = out_body.size();
+                out_body.resize(prev + (size_t)len);
+                ssize_t got = tt_pread_some(fd, &out_body[prev], (size_t)len, off);
+                if (got < 0) return tt_errno_to_win(errno);
+                if ((size_t)got < (size_t)len) out_body.resize(prev + (size_t)got);
             }
         } else {
             return ERR_NOT_SUPPORTED;

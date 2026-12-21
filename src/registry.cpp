@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -269,20 +270,8 @@ uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so c
 bool have_links;   /* some key is a link: lookups have to watch for them */
 /* Suspend-safe rwlock guards for reg.lock (via util/rwlock.h): readers take rdlock concurrently
  * when hive gen[] is current and upgrade to wrlock only on writes or cross-process log catch-up. */
-static inline void reg_wrlock()
-{
-    tt_nosuspend_enter();
-    if (__builtin_expect(pthread_rwlock_trywrlock(&reg.lock) != 0, 0)) {
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        pthread_rwlock_wrlock(&reg.lock);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    }
-}
-static inline void reg_unlock()
-{
-    pthread_rwlock_unlock(&reg.lock);
-    tt_nosuspend_leave();
-}
+static inline void reg_wrlock() { tt::tt_rwlock_wrlock_ns(&reg.lock); }
+static inline void reg_unlock() { tt::tt_rwlock_unlock_ns(&reg.lock); }
 void drain_app_unloads(bool try_only);
 uint32_t pending_app_n = 0;
 struct RegLock {
@@ -295,19 +284,20 @@ struct RegLock {
 };
 struct RegRdLock {
     tt::ScopedRdLock rl_;
+    std::optional<tt::ScopedWrLock> wl_;
     bool wr = false;
     RegRdLock() : rl_(reg.lock) {}
     ~RegRdLock()
     {
-        if (wr) reg_unlock();
-        else rl_.unlock();
+        wl_.reset();
+        rl_.unlock();
         if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true);
     }
     void upgrade()
     {
         if (wr) return;
         rl_.unlock();
-        reg_wrlock();
+        wl_.emplace(reg.lock);
         wr = true;
     }
     RegRdLock(const RegRdLock &) = delete;
@@ -1770,8 +1760,8 @@ void seed_volatile(Key *m)
         std::string brand; uint32_t v = 0;
         if (get_sz(ck, u"Brand", &brand) && brand == tt_fp::cpu_brand() && get_dword(ck, u"MHz", &v) && v) mhz = v;
     }
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    for (long i = 0; i < (ncpu > 0 ? ncpu : 1) && i < 256; i++) {
+    static const long ncpu = [] { long v = sysconf(_SC_NPROCESSORS_ONLN); return v > 0 ? v : 1L; }();
+    for (long i = 0; i < ncpu && i < 256; i++) {
         char p[96]; snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%ld", i);
         Key *c = walk(m, utf16(p).c_str(), true, nullptr, true, false);
         set_sz(c, u"ProcessorNameString", cv.model);
@@ -2578,8 +2568,8 @@ void seed_defaults()
     if (!has(ctrl, u"SystemStartOptions")) set_sz(ctrl, u"SystemStartOptions", " NOEXECUTE=OPTIN");
     {   /* NUMBER_OF_PROCESSORS + PROCESSOR_*: host CPU identity matching process_env.cpp cpu_environment() */
         Key *env = walk(cs001, u"Control\\Session Manager\\Environment", true);
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        std::string want = std::to_string(n > 0 ? n : 1), have;
+        static const long n = [] { long v = sysconf(_SC_NPROCESSORS_ONLN); return v > 0 ? v : 1L; }();
+        std::string want = std::to_string(n), have;
         if (!get_sz(env, u"NUMBER_OF_PROCESSORS", &have) || have != want) set_sz(env, u"NUMBER_OF_PROCESSORS", want);
         if (!has(env, u"PROCESSOR_IDENTIFIER") || !has(env, u"PROCESSOR_LEVEL") || !has(env, u"PROCESSOR_REVISION")) {
             unsigned a = 0, b = 0, c = 0, d = 0;

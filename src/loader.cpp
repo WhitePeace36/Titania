@@ -5051,21 +5051,18 @@ static void file_scan(const char *path, std::vector<std::string> &imports, std::
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    auto rd = [&](uint64_t off, void *b, size_t n) { return pread_eintr(fd, b, n, (off_t)off) == (ssize_t)n; };
+    auto rd = [&](uint64_t off, void *b, size_t n) { return tt_pread_all(fd, b, n, off); };
     uint8_t h[4096];
-    ssize_t hn = pread_eintr(fd, h, sizeof h, 0);
-    uint32_t pe = hn >= 0x40 ? *(uint32_t *)(h + 0x3C) : 0;
-    if (hn < 0x40 || h[0] != 'M' || h[1] != 'Z' || pe > (uint32_t)hn - 26 || memcmp(h + pe, "PE\0\0", 4)) { close(fd); return; }
-    uint16_t nsec = *(uint16_t *)(h + pe + 6), optsz = *(uint16_t *)(h + pe + 20);
-    bool pe64 = *(uint16_t *)(h + pe + 24) == 0x20B;
-    uint32_t dirs = pe + 24 + (pe64 ? 112 : 96), sec_at = pe + 24 + optsz;
-    if (dirs + 8 * 3 > (uint32_t)hn || sec_at + 40u * nsec > (uint32_t)hn) { close(fd); return; }
-    uint32_t ndirs = *(uint32_t *)(h + dirs - 4);   /* NumberOfRvaAndSizes: a directory past it is absent, as pe_dir */
-    uint32_t imp = ndirs > DIR_IMPORT ? *(uint32_t *)(h + dirs + 8 * DIR_IMPORT) : 0, rsrc = ndirs > 2 ? *(uint32_t *)(h + dirs + 8 * 2) : 0;
+    ssize_t hn = tt_pread_some(fd, h, sizeof h, 0);
+    tt_pe_view pv{};
+    if (hn < 0x40 || !tt_pe_parse(h, (size_t)hn, &pv, true)) { close(fd); return; }
+    uint32_t imp = 0, rsrc = 0;
+    tt_pe_dir(&pv, DIR_IMPORT, &imp, nullptr);
+    tt_pe_dir(&pv, 2u, &rsrc, nullptr);
     auto file_off = [&](uint32_t r, uint64_t &off) {
-        for (uint16_t i = 0; i < nsec; i++) {
-            const uint8_t *sh = h + sec_at + 40u * i;
-            uint32_t va = *(uint32_t *)(sh + 12), raw = *(uint32_t *)(sh + 20), rs = *(uint32_t *)(sh + 16);
+        for (uint16_t i = 0; i < pv.num_sections; i++) {
+            const uint8_t *sh = h + pv.sections_off + 40u * i;
+            uint32_t va = tt_pe_rd32(sh + 12u), raw = tt_pe_rd32(sh + 20u), rs = tt_pe_rd32(sh + 16u);
             if (r >= va && r - va < rs) { off = (uint64_t)raw + (r - va); return true; }
         }
         return false;
@@ -5243,7 +5240,7 @@ static bool coreclr_il_image(tt_module *m)
     if (TT_64) return false;   /* 64-bit: map_il_only already, or a PE32+ image whose imports are real */
     const IMAGE_DATA_DIRECTORY *clr = pe_dir(m->base, 14);
     if (!clr->Size || !rva_in(m->size, clr->VirtualAddress, 72)) return false;
-    DWORD flags = *(const DWORD *)(m->base + clr->VirtualAddress + 16);
+    DWORD flags = tt_pe_rd32(m->base + clr->VirtualAddress + 16);
     if (!(flags & 1 /* ILONLY */)) return false;
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }

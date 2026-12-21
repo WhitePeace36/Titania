@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "cfb.h"
+#include "util/fd_io.h"
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -102,13 +103,9 @@ bool read_file_by_wname(const WCHAR *wname, std::vector<uint8_t> &out)
     size_t sz = (size_t)st.st_size;
     out.resize(sz);
     size_t pos = 0;
-    while (pos < sz) {
-        ssize_t n = read(fd, out.data() + pos, sz - pos);
-        if (n < 0) { if (errno == EINTR) continue; close(fd); return false; }
-        if (n == 0) break;
-        pos += (size_t)n;
-    }
+    bool ok = tt_read_all_fd(fd, out.data(), sz, &pos);
     close(fd);
+    if (!ok) return false;
     out.resize(pos);
     return pos >= 512;
 }
@@ -124,15 +121,10 @@ bool read_file_by_handle(HANDLE hFile, std::vector<uint8_t> &out)
         return false;
     size_t sz = (size_t)st.st_size;
     out.resize(sz);
-    size_t pos = 0;
-    while (pos < sz) {
-        ssize_t n = pread(fd, out.data() + pos, sz - pos, (off_t)pos);
-        if (n < 0) { if (errno == EINTR) continue; return false; }
-        if (n == 0) break;
-        pos += (size_t)n;
-    }
-    out.resize(pos);
-    return pos >= 512;
+    ssize_t pos = tt_pread_some(fd, out.data(), sz, 0);
+    if (pos < 0) return false;
+    out.resize((size_t)pos);
+    return (size_t)pos >= 512;
 }
 
 } // namespace

@@ -296,8 +296,8 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
     const uint8_t *at = nullptr;
     const uint8_t *sec = base + pe.sections_off;
     for (uint16_t k = 0; k < pe.num_sections && !at; k++, sec += 40) {
-        uint32_t vsize = *(const uint32_t *)(sec + 8), va = *(const uint32_t *)(sec + 12), raw = *(const uint32_t *)(sec + 16);
-        uint32_t ch = *(const uint32_t *)(sec + 36);
+        uint32_t vsize = tt_pe_rd32(sec + 8), va = tt_pe_rd32(sec + 12), raw = tt_pe_rd32(sec + 16);
+        uint32_t ch = tt_pe_rd32(sec + 36);
         uint32_t n = vsize ? vsize : raw;
         if (!(ch & 0x40000000 /* MEM_READ */) || va >= image_size) continue;
         n = std::min(n, image_size - va);   /* bug (found by tests/fuzz/dotnet_fuzz.cpp): the size check came before this */

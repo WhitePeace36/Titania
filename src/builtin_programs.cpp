@@ -25,6 +25,8 @@
  */
 #include "titania.h"
 #include "builtin_image.h"
+#include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
 #include <errno.h>
 #include <stdio.h>
@@ -582,10 +584,10 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
         *(uint32_t *)(oh + 20) = STUB_TEXT_RVA;                    /* BaseOfCode */
     }
     *(uint32_t *)(oh + 8) = raw;                                   /* SizeOfInitializedData */
-    if (pe64) *(uint64_t *)(oh + 24) = dll ? 0x180000000ull : 0x140000000ull;   /* ImageBase */
+    if (pe64) tt_wr64_le(oh + 24, dll ? 0x180000000ull : 0x140000000ull);   /* ImageBase */
     else {
-        if (with_text) *(uint32_t *)(oh + 24) = rsrc_rva;          /* BaseOfData */
-        *(uint32_t *)(oh + 28) = dll ? 0x10000000 : 0x400000;
+        if (with_text) tt_wr32_le(oh + 24, rsrc_rva);          /* BaseOfData */
+        tt_wr32_le(oh + 28, dll ? 0x10000000u : 0x400000u);
     }
     *(uint32_t *)(oh + 32) = 0x1000;                               /* SectionAlignment */
     *(uint32_t *)(oh + 36) = 0x200;                                /* FileAlignment */
@@ -894,13 +896,7 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
     for (size_t at = 0; ok && at < want.size(); at += 0x1000) {
         size_t n = std::min<size_t>(0x1000, want.size() - at);
         if (memcmp(want.data() + at, zero, n)) {
-            size_t off = 0;
-            while (off < n) {
-                ssize_t w = pwrite(fd, want.data() + at + off, n - off, (off_t)(at + off));
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) { ok = false; break; }
-                off += (size_t)w;
-            }
+            if (!tt_pwrite_all(fd, want.data() + at, n, at)) ok = false;
         }
     }
     /* Avoid sequential per-file fsync() across ~125 generated prefix stubs: atomic temp+rename
@@ -1001,7 +997,7 @@ void tt_builtin_programs_install(const char *prefix)
     temp_path(p, sizeof p, stamp);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    bool ok = write(fd, key, strlen(key)) == (ssize_t)strlen(key);
+    bool ok = tt_write_all_fd(fd, key, strlen(key));
     close(fd);
     if (!ok || rename(p, stamp)) unlink(p);
 }
@@ -1075,7 +1071,7 @@ void tt_builtin_images_install(const char *prefix)
     temp_path(p, sizeof p, stamp);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    bool ok = write(fd, key, strlen(key)) == (ssize_t)strlen(key);
+    bool ok = tt_write_all_fd(fd, key, strlen(key));
     close(fd);
     if (!ok || rename(p, stamp)) unlink(p);
 }

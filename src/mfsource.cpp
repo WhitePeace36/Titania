@@ -14,6 +14,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/fd_io.h"
 #include <deque>
 #include <new>
 #include "istream.h"
@@ -404,16 +405,10 @@ public:
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return MF_E_INVALIDREQUEST;
         if (!(access_ & 1)) return (HRESULT)0x80070005;
-        ULONG total = 0;
-        while (total < n) {
-            ssize_t r = pread(fd_, buf + total, n - total, (off_t)(pos_ + total));
-            if (r < 0 && errno == EINTR) continue;
-            if (r < 0) return E_FAIL;
-            if (!r) break;
-            total += (ULONG)r;
-        }
-        pos_ += total;
-        if (got) *got = total;
+        ssize_t total = tt_pread_some(fd_, buf, n, pos_);
+        if (total < 0) return E_FAIL;
+        pos_ += (QWORD)total;
+        if (got) *got = (ULONG)total;
         return S_OK;
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -435,15 +430,9 @@ public:
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return MF_E_INVALIDREQUEST;
         if (!(access_ & 2)) return (HRESULT)0x80070005;
-        ULONG total = 0;
-        while (total < n) {
-            ssize_t r = pwrite(fd_, buf + total, n - total, (off_t)(pos_ + total));
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) return E_FAIL;
-            total += (ULONG)r;
-        }
-        pos_ += total;
-        if (written) *written = total;
+        if (!tt_pwrite_all(fd_, buf, n, pos_)) return E_FAIL;
+        pos_ += n;
+        if (written) *written = n;
         return S_OK;
     }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override

@@ -44,6 +44,7 @@
  * at the user's own risk (docs/ANTICHEAT.md).
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/prctl.h>
@@ -445,7 +446,7 @@ void tt_anticheat_process_start(void)
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
     if (fd < 0) { tt_log("anticheat: cannot create %s (%s)\n", path, strerror(errno)); return; }
     DWORD pid = (DWORD)getpid();
-    bool ok = write(fd, &pid, sizeof pid) == (ssize_t)sizeof pid;
+    bool ok = tt_write_all_fd(fd, &pid, sizeof pid);
     close(fd);
     if (!ok) { unlink(path); return; }
     memcpy(eac_pid_file, path, sizeof path);

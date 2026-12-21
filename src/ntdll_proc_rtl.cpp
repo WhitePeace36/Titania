@@ -29,6 +29,9 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 extern bool tt_privilege_enabled(DWORD luid);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -905,8 +908,8 @@ static LIST_ENTRY_FT_ g_func_table_list = { &g_func_table_list, &g_func_table_li
 
 ULONG online_cpu_count()
 {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return (n > 0 && n <= 1024) ? (ULONG)n : 1u;
+    static const ULONG n = [] { long v = sysconf(_SC_NPROCESSORS_ONLN); return (v > 0 && v <= 1024) ? (ULONG)v : 1u; }();
+    return n;
 }
 
 } // namespace
@@ -919,15 +922,19 @@ static WINAPI SIZE_T tt_RtlSizeOfAffinityEx(USHORT max_groups)
     return offsetof(KAFFINITY_EX_, Bitmap) + (SIZE_T)g * sizeof(ULONG_PTR);
 }
 
-static WINAPI void tt_RtlInitializeAffinityEx(KAFFINITY_EX_ *aff, USHORT max_groups, BOOLEAN zero_init)
+static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns")))
+void tt_RtlInitializeAffinityEx(KAFFINITY_EX_ *aff, USHORT max_groups, BOOLEAN zero_init)
 {
     if (!aff) return;
     USHORT g = max_groups ? max_groups : 1u;
     aff->Count = 1;
     aff->Size = g;
     aff->Reserved = 0;
-    if (zero_init) memset(aff->Bitmap, 0, (size_t)g * sizeof(ULONG_PTR));
-    else aff->Bitmap[0] = 0;
+    if (zero_init) {
+        for (USHORT i = 0; i < g; i++) aff->Bitmap[i] = 0;
+    } else {
+        aff->Bitmap[0] = 0;
+    }
 }
 
 static WINAPI void tt_RtlAddGroupAffinityEx(KAFFINITY_EX_ *aff, USHORT group, ULONG_PTR mask)
@@ -1685,13 +1692,13 @@ static WINAPI ULONG tt_RtlGetActiveConsoleId(void)
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE02D8u, &v)) return v;
     return 1u;
 }
-static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return (ULONG)getpid(); }
+static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return tt_self_pid(); }
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);
 static WINAPI TT_NOSP ULONG tt_RtlGetCurrentProcessorNumber(void) { return tt_current_cpu_rdtscp_ms(); }
 static WINAPI ULONG tt_RtlGetCurrentServiceSessionId(void) { return 0u; }
-static WINAPI USHORT tt_RtlGetCurrentThreadPrimaryGroup(void)
+static WINAPI TT_NOSP USHORT tt_RtlGetCurrentThreadPrimaryGroup(void)
 {
-    if (!tt_thread_has_teb()) return 0u;
+    if (!tt_thread_has_teb_ms()) return 0u;
     uint16_t grp = 0u;
     return tt_peek_u16(tt_teb() + (TT_64 ? 0x1744u : 0x0F74u), &grp) ? grp : 0u;
 }
@@ -2197,9 +2204,8 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(ExpInterlockedPopEntrySListEnd), TT_X(ExpInterlockedPopEntrySListFault),
     TT_X(ExpInterlockedPopEntrySListResume), TT_X(__misaligned_access))
 
-static CDECL int *ntdll_errno(void)
+static CDECL TT_NOSP int *ntdll_errno(void)
 {
-    extern int *tt_tls_ntdll_errno_ptr(void);
-    return tt_tls_ntdll_errno_ptr();
+    return (int *)&((void **)(tt_teb() + TEB_TlsSlots))[16];
 }
 TT_EXPORTS("ntdll", ntdll_proc_rtl_errno, { "_errno", (void *)ntdll_errno })
