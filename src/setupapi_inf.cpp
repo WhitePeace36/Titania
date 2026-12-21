@@ -8344,7 +8344,17 @@ WINAPI BOOL tt_pSetupSetSystemSourceFlags(DWORD flags)
     return TRUE;
 }
 
-/* ---- updspapi.dll: UpdSpSetDynamicStringA + 73 setupapi forwarders ---- */
+/* ---- updspapi.dll: UpdSpSetDynamicString* + 74 setupapi forwarders ---- */
+
+static DWORD updsp_set_dynamic_string_u16(const std::shared_ptr<Inf> &f, const ustr &k, const ustr &v)
+{
+    ustr fk = fold(k);
+    /* not into [Strings]: growing sections/lines would free what concurrent readers point at */
+    tt::ScopedLock d(g_dyn_strings_lock);
+    f->dyn_strings[fk] = v;
+    set_error(0);
+    return 1;
+}
 
 WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *val)
 {
@@ -8352,13 +8362,30 @@ WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *
     if (!f) { set_error(ERR_INVALID_HANDLE); return 0; }
     ustr k, v;
     if (!key || !probe_astr_in(key, k) || k.empty()) { set_error(ERR_INVALID_PARAMETER); return 0; }
-    if (val && !probe_astr_in(val, v)) return 0;
-    ustr fk = fold(k);
-    /* not into [Strings]: growing sections/lines would free what concurrent readers point at */
-    tt::ScopedLock d(g_dyn_strings_lock);
-    f->dyn_strings[fk] = v;
-    set_error(0);
-    return 1;
+    if (val && !probe_astr_in(val, v)) { set_error(ERR_INVALID_PARAMETER); return 0; }
+    return updsp_set_dynamic_string_u16(f, k, v);
+}
+
+WINAPI DWORD tt_UpdSpSetDynamicStringW(void *hinf, const WCHAR *key, const WCHAR *val)
+{
+    auto f = inf_of(hinf);
+    if (!f) { set_error(ERR_INVALID_HANDLE); return 0; }
+    ustr k, v;
+    if (!key || !probe_wstr_in(key, k) || k.empty()) { set_error(ERR_INVALID_PARAMETER); return 0; }
+    if (val && !probe_wstr_in(val, v)) { set_error(ERR_INVALID_PARAMETER); return 0; }
+    return updsp_set_dynamic_string_u16(f, k, v);
+}
+
+WINAPI DWORD tt_UpdSpSetDynamicStringExA(void *hinf, const char *key, const char *val, DWORD flags)
+{
+    (void)flags;
+    return tt_UpdSpSetDynamicStringA(hinf, key, val);
+}
+
+WINAPI DWORD tt_UpdSpSetDynamicStringExW(void *hinf, const WCHAR *key, const WCHAR *val, DWORD flags)
+{
+    (void)flags;
+    return tt_UpdSpSetDynamicStringW(hinf, key, val);
 }
 
 /* ---- Win10/11/26100 setupapi.dll 100% completion (91 remaining non-CM exports) ---- */
@@ -9073,9 +9100,13 @@ TT_EXPORTS("updspapi", updspapi,
     { "UpdSpSetDirectoryIdA", (void *)tt_SetupSetDirectoryIdA },
     { "UpdSpSetDirectoryIdW", (void *)tt_SetupSetDirectoryIdW },
     TT_X(UpdSpSetDynamicStringA),
+    TT_X(UpdSpSetDynamicStringExA),
+    TT_X(UpdSpSetDynamicStringExW),
+    TT_X(UpdSpSetDynamicStringW),
     { "UpdSpStringTableAddString", (void *)tt_StringTableAddString },
     { "UpdSpStringTableAddStringEx", (void *)tt_StringTableAddStringEx },
     { "UpdSpStringTableDestroy", (void *)tt_StringTableDestroy },
+    { "UpdSpStringTableEnum", (void *)tt_StringTableEnum },
     { "UpdSpStringTableInitialize", (void *)tt_StringTableInitialize },
     { "UpdSpStringTableInitializeEx", (void *)tt_StringTableInitializeEx },
     { "UpdSpStringTableLookUpString", (void *)tt_StringTableLookUpString },

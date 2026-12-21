@@ -3745,6 +3745,44 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
     return S_OK;
 }
 
+static AssemblyNameImpl *make_assembly_name_from_meta(const ParsedAssemblyMeta &meta)
+{
+    auto *obj = new (std::nothrow) AssemblyNameImpl();
+    if (!obj) return nullptr;
+    obj->has_name_ = true;
+    obj->name_ = tt_utf8_to_u16(meta.name);
+    memcpy(obj->version_, meta.version, sizeof obj->version_);
+    obj->ver_mask_ = 0x0F;
+    obj->has_culture_ = true;
+    obj->culture_ = tt_utf8_to_u16(meta.culture);
+    if (meta.has_pubkey) {
+        memcpy(obj->pubkey_token_, meta.pubkey_token, 8);
+        obj->has_pubkey_token_ = true;
+    } else {
+        obj->null_pubkey_token_ = true;
+    }
+    obj->pekind_ = meta.arch;
+    if (const char16_t *cn = pekind_canonical_name(meta.arch)) obj->procarch_ = cn;
+    obj->finalized_ = true;
+    return obj;
+}
+
+static bool matches_private_filter(const AssemblyNameImpl *cand, const AssemblyNameImpl::Snapshot &flt)
+{
+    if (flt.has_name && u16_icmp(cand->name_, flt.name) != 0) return false;
+    for (int i = 0; i < 4; i++) {
+        if ((flt.ver_mask & (1u << i)) && cand->version_[i] != flt.version[i]) return false;
+    }
+    if (flt.has_culture && u16_icmp(cand->culture_, flt.culture) != 0) return false;
+    if (flt.has_pubkey_token) {
+        if (!cand->has_pubkey_token_ || memcmp(cand->pubkey_token_, flt.pubkey_token, 8) != 0) return false;
+    } else if (flt.null_pubkey_token && cand->has_pubkey_token_) {
+        return false;
+    }
+    if (flt.pekind != peNone_ && cand->pekind_ != flt.pekind) return false;
+    return true;
+}
+
 static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, const GUID *riid,
                                                      tt::IUnknown **ppIdentity)
 {
@@ -3771,26 +3809,118 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
     free(unix_p);
     if (hr_failed(hr)) return hr;
 
-    auto *obj = new (std::nothrow) AssemblyNameImpl();
+    auto *obj = make_assembly_name_from_meta(meta);
     if (!obj) return E_OUTOFMEMORY;
-    obj->has_name_ = true;
-    obj->name_ = tt_utf8_to_u16(meta.name);
-    memcpy(obj->version_, meta.version, sizeof obj->version_);
-    obj->ver_mask_ = 0x0F;
-    obj->has_culture_ = true;
-    obj->culture_ = tt_utf8_to_u16(meta.culture);
-    if (meta.has_pubkey) {
-        memcpy(obj->pubkey_token_, meta.pubkey_token, 8);
-        obj->has_pubkey_token_ = true;
-    } else {
-        obj->null_pubkey_token_ = true;
-    }
-    obj->pekind_ = meta.arch;
-    if (const char16_t *cn = pekind_canonical_name(meta.arch)) obj->procarch_ = cn;
-    obj->finalized_ = true;
 
     wr_ptr(ppIdentity, static_cast<tt::IUnknown *>(obj));
     return S_OK;
+}
+
+static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssemblyName_ *pName,
+                                           void *pAsmParent, const WCHAR *pwzRuntimeVersion,
+                                           IAssemblyName_ **ppNamePostPolicy, void *pvReserved)
+{
+    (void)pAsmParent;
+    TT_TRACE("fusion: PreBindAssemblyEx(%p, %p, %p, %p, %p, %p)\n",
+             pAppCtx, pName, pAsmParent, pwzRuntimeVersion, ppNamePostPolicy, pvReserved);
+    if (!ppNamePostPolicy || !tt_mem_writable(ppNamePostPolicy, sizeof(void *))) return E_INVALIDARG;
+    wr_ptr(ppNamePostPolicy, nullptr);
+    if (!pAppCtx || !tt_mem_readable(pAppCtx, sizeof(void *))) return E_INVALIDARG;
+    if (!pName || !tt_mem_readable(pName, sizeof(void *))) return E_INVALIDARG;
+    if (pvReserved != nullptr) return E_INVALIDARG;
+
+    std::u16string rt_ver;
+    if (pwzRuntimeVersion && !tt_read_guest_wstr(pwzRuntimeVersion, rt_ver)) return E_INVALIDARG;
+
+    AssemblyNameImpl::Snapshot flt;
+    if (!AssemblyNameImpl::snapshot_from_com(pName, flt) || !flt.has_name || flt.name.empty())
+        return E_INVALIDARG;
+
+    if (!flt.null_pubkey_token) {
+        std::vector<AssemblyNameImpl *> matches;
+        pthread_mutex_lock(&g_fusion_lock);
+        collect_gac_assemblies(&flt, matches);
+        pthread_mutex_unlock(&g_fusion_lock);
+        AssemblyNameImpl *best = nullptr;
+        if (!matches.empty()) {
+            bool prefer_legacy = rt_ver.size() >= 2 && (rt_ver[0] == u'v' || rt_ver[0] == u'V') &&
+                                 (rt_ver[1] == u'1' || rt_ver[1] == u'2' || rt_ver[1] == u'3');
+            best = matches[0];
+            for (size_t i = 1; i < matches.size(); i++) {
+                if (prefer_legacy) {
+                    bool la = matches[i]->gac_path_.find(u"\\Microsoft.NET\\assembly\\") == std::u16string::npos;
+                    bool lb = best->gac_path_.find(u"\\Microsoft.NET\\assembly\\") == std::u16string::npos;
+                    if (la != lb) { if (la) best = matches[i]; continue; }
+                }
+                if (query_match_better(matches[i], best)) best = matches[i];
+            }
+        }
+        for (auto *m : matches) {
+            if (m != best) m->Release();
+        }
+        if (best) {
+            wr_ptr(ppNamePostPolicy, static_cast<IAssemblyName_ *>(best));
+            return S_OK;
+        }
+    }
+
+    /* Fall back to private assembly probing under APPBASE when the simple name is a safe file stem. */
+    bool safe_stem = flt.name != u"." && flt.name != u".." &&
+                     flt.name.find(u'\\') == std::u16string::npos &&
+                     flt.name.find(u'/') == std::u16string::npos &&
+                     flt.name.find(u':') == std::u16string::npos;
+    if (safe_stem) {
+        static const char16_t kAppBase[] = u"APPBASE";
+        DWORD cb_base = 0;
+        HRESULT hr_base = pAppCtx->Get((const WCHAR *)kAppBase, nullptr, &cb_base, 0);
+        if ((hr_base == S_OK || hr_base == HR_INSUFFICIENT_BUFFER) &&
+            cb_base >= sizeof(WCHAR) && cb_base <= 65536) {
+            std::vector<WCHAR> wbuf((cb_base + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1, 0);
+            DWORD cb_read = (DWORD)(wbuf.size() * sizeof(WCHAR));
+            if (pAppCtx->Get((const WCHAR *)kAppBase, wbuf.data(), &cb_read, 0) == S_OK &&
+                cb_read >= sizeof(WCHAR)) {
+                size_t wchars = std::min<size_t>(wbuf.size() - 1, cb_read / sizeof(WCHAR));
+                size_t len = 0;
+                while (len < wchars && wbuf[len] != 0) len++;
+                std::u16string base((const char16_t *)wbuf.data(), len);
+                while (!base.empty() && (base.back() == u'\\' || base.back() == u'/')) base.pop_back();
+                if (!base.empty()) {
+                    const std::u16string cands[4] = {
+                        base + u"\\" + flt.name + u".dll",
+                        base + u"\\" + flt.name + u".exe",
+                        base + u"\\" + flt.name + u"\\" + flt.name + u".dll",
+                        base + u"\\" + flt.name + u"\\" + flt.name + u".exe",
+                    };
+                    for (const auto &c : cands) {
+                        std::string wp = tt_u16_to_utf8(c);
+                        char *up = tt_win_to_unix(wp.c_str());
+                        if (!up) continue;
+                        ParsedAssemblyMeta meta;
+                        HRESULT phr = parse_clr_assembly_file(up, meta);
+                        free(up);
+                        if (hr_ok(phr)) {
+                            auto *cand = make_assembly_name_from_meta(meta);
+                            if (!cand) return E_OUTOFMEMORY;
+                            if (matches_private_filter(cand, flt)) {
+                                wr_ptr(ppNamePostPolicy, static_cast<IAssemblyName_ *>(cand));
+                                return S_OK;
+                            }
+                            cand->Release();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return HR_FILE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_PreBindAssembly(IApplicationContext_ *pAppCtx, IAssemblyName_ *pName,
+                                         void *pAsmParent, IAssemblyName_ **ppNamePostPolicy,
+                                         void *pvReserved)
+{
+    return tt_PreBindAssemblyEx(pAppCtx, pName, pAsmParent, nullptr, ppNamePostPolicy, pvReserved);
 }
 
 } // namespace
@@ -3813,4 +3943,6 @@ TT_EXPORTS("fusion", fusion,
     TT_X(LookupHistoryAssembly),
     /* the same function as ClearDownloadCache in Windows' clr.dll */
     { "NukeDownloadedCache", (void *)tt_ClearDownloadCache },
+    TT_X(PreBindAssembly),
+    TT_X(PreBindAssemblyEx),
 )

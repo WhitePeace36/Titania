@@ -7218,3 +7218,6 @@ src/nls.cpp                    ^wave_1430_conf_kernel32\b
 src/process.cpp                ^wave_1430_conf_kernel32\b
 src/process_suspend.cpp        ^wave_1430_conf_kernel32\b
 tests/wave_1430_conf_kernel32.c ^wave_1430_conf_kernel32\b
+src/fusion.cpp                 ^test_p1p2_misc_1433\b
+src/setupapi_inf.cpp           ^test_p1p2_misc_1433\b
+tests/test_p1p2_misc_1433.c    ^test_p1p2_misc_1433\b
