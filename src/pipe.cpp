@@ -541,9 +541,7 @@ const char *strip_prefix(const char *n)
 }
 DWORD status_error(NTSTATUS st)
 {
-    typedef DWORD (WINAPI *conv_t)(NTSTATUS);
-    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-    return conv(st);
+    return tt_ntstatus_to_dos_error(st);
 }
 static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_apc_fn apc, tt_thread *th, bool write)
 {

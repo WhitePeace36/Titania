@@ -33,9 +33,10 @@ static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
     return (ssize_t)got;
 }
 tt_module *tt_modules, *tt_main_module;
-unsigned tt_modlist_epoch, tt_modlist_readers[2];
-tt_modtab *tt_modtab_cur;
-unsigned tt_modtab_seq;
+tt_modlist_ro_line tt_modlist_ro;
+tt_modlist_stripe tt_modlist_readers[2][TT_MODLIST_STRIPES];
+static_assert(sizeof(tt_modlist_ro_line) == 64, "tt_modlist_ro_line cache line");
+static_assert(sizeof(tt_modlist_stripe) == 64, "tt_modlist_stripe cache line");
 static bool modtab_off;   /* a table could not be allocated: lookups walk the list for good */
 static void modtab_fill_names(tt_modtab *t)
 {
@@ -330,9 +331,11 @@ void tt_ldr_rehash_module(tt_module *m)
  * unlinked before it can be freed after it (include/titania.h; loader lock held) */
 void tt_loader::modlist_synchronize(void)
 {
-    unsigned e = __atomic_fetch_add(&tt_modlist_epoch, 1, __ATOMIC_SEQ_CST) & 1;
-    for (int spins = 0; __atomic_load_n(&tt_modlist_readers[e], __ATOMIC_SEQ_CST); spins++)
-        if (spins > 100) sched_yield(); else __builtin_ia32_pause();
+    unsigned e = __atomic_fetch_add(&tt_modlist_epoch, 1, __ATOMIC_SEQ_CST) & 1u;
+    for (unsigned s = 0; s < TT_MODLIST_STRIPES; s++) {
+        for (int spins = 0; __atomic_load_n(&tt_modlist_readers[e][s].n, __ATOMIC_SEQ_CST); spins++)
+            if (spins > 100) sched_yield(); else __builtin_ia32_pause();
+    }
 }
 
 /* takes a module out of the lists (also a module whose imports could not be resolved: never found

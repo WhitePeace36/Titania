@@ -13,9 +13,11 @@
 #include "dshow.h"
 #include "mf_ffmpeg.h"
 #include "util/ascii.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/mpeg_audio.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
@@ -3240,33 +3242,6 @@ static bool ds_av_decoder_available(uint8_t in_fk)
 #endif
 }
 
-static size_t ds_mpeg_audio_frame_bytes(const BYTE *h, size_t avail)
-{
-    if (avail < 4 || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) return 0;
-    int ver = (h[1] >> 3) & 3;
-    int layer = (h[1] >> 1) & 3;
-    int br_idx = (h[2] >> 4) & 0xF;
-    int sr_idx = (h[2] >> 2) & 3;
-    int pad = (h[2] >> 1) & 1;
-    if (ver == 1 || layer == 0 || br_idx == 0 || br_idx == 15 || sr_idx == 3) return 0;
-    static const int br_v1_l1[16] = { 0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0 };
-    static const int br_v1_l2[16] = { 0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0 };
-    static const int br_v1_l3[16] = { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0 };
-    static const int br_v2_l1[16] = { 0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0 };
-    static const int br_v2_l23[16] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0 };
-    static const int sr_v1[4] = { 44100, 48000, 32000, 0 };
-    static const int sr_v2[4] = { 22050, 24000, 16000, 0 };
-    static const int sr_v25[4] = { 11025, 12000, 8000, 0 };
-    int br = 0;
-    if (ver == 3) br = (layer == 3 ? br_v1_l1[br_idx] : layer == 2 ? br_v1_l2[br_idx] : br_v1_l3[br_idx]) * 1000;
-    else br = (layer == 3 ? br_v2_l1[br_idx] : br_v2_l23[br_idx]) * 1000;
-    int sr = (ver == 3 ? sr_v1[sr_idx] : ver == 2 ? sr_v2[sr_idx] : sr_v25[sr_idx]);
-    if (!br || !sr) return 0;
-    if (layer == 3) return (size_t)((12 * br / sr + pad) * 4);
-    if (layer == 2) return (size_t)(144 * br / sr + pad);
-    return (size_t)((ver == 3 ? 144 : 72) * br / sr + pad);
-}
-
 #pragma pack(push, 1)
 struct ACMSTREAMHEADER_DS {
     DWORD cbStruct, fdwStatus;
@@ -3879,9 +3854,14 @@ public:
             auto *vih = (VIDEOINFOHEADER_ *)pb;
             LONG w = vih->bmiHeader.biWidth > 0 ? vih->bmiHeader.biWidth : 320;
             LONG h = vih->bmiHeader.biHeight != 0 ? vih->bmiHeader.biHeight : 240;
-            LONG ah = h < 0 ? -h : h;
-            uint64_t row_stride = ((uint64_t)(uint32_t)w * (t.bitcount / 8u) + 3ull) & ~3ull;
-            DWORD img_sz = (DWORD)(row_stride * (uint64_t)(uint32_t)ah);
+            LONG ah = h == INT32_MIN ? 240 : (h < 0 ? -h : h);
+            uint64_t row_stride = 0, img_sz64 = 0;
+            if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bitcount, &row_stride, &img_sz64, UINT32_MAX)) {
+                tt_heap_free(pb);
+                ds::mt_free(&in_mt);
+                return E_FAIL;
+            }
+            DWORD img_sz = (DWORD)img_sz64;
             vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
             vih->bmiHeader.biWidth = w;
             vih->bmiHeader.biHeight = h;
@@ -3958,8 +3938,12 @@ public:
             if (!pb) return E_OUTOFMEMORY;
             auto *vih = (VIDEOINFOHEADER_ *)pb;
             LONG ah = h < 0 ? -h : h;
-            DWORD stride = (((DWORD)w * t.bpp + 31u) / 8u) & ~3u;
-            DWORD img_sz = (DWORD)((uint64_t)(uint32_t)ah * stride);
+            uint64_t stride = 0, img_sz64 = 0;
+            if (!tt_dib_size((uint64_t)(uint32_t)w, (uint64_t)(uint32_t)ah, t.bpp, &stride, &img_sz64, UINT32_MAX)) {
+                tt_heap_free(pb);
+                return E_FAIL;
+            }
+            DWORD img_sz = (DWORD)img_sz64;
             vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
             vih->bmiHeader.biWidth = w;
             vih->bmiHeader.biHeight = h;
@@ -4688,8 +4672,12 @@ public:
         }
         uint8_t *pl[4] = {}; int ln[4] = {};
         if (is_rgb) {
-            size_t stride = ((size_t)dw * (size_t)bpp + 3u) & ~3u;
-            out->assign(stride * (size_t)dh, 0);
+            uint64_t stride64 = 0, total64 = 0;
+            if (!tt_dib_size((uint64_t)dw, (uint64_t)dh, (uint32_t)bpp * 8u, &stride64, &total64, INT32_MAX) ||
+                stride64 > INT32_MAX)
+                return false;
+            size_t stride = (size_t)stride64;
+            out->assign((size_t)total64, 0);
             bool bottom_up = !ob || ob->biHeight > 0;
             pl[0] = bottom_up ? (out->data() + stride * (size_t)(dh - 1)) : out->data();
             ln[0] = bottom_up ? -(int)stride : (int)stride;
@@ -5024,8 +5012,10 @@ public:
         if (isub < 0 || osub < 0) return;
         uint64_t ibpp = (isub == 0 || isub == 1) ? 4 : (isub == 2) ? 3 : (isub == 3 || isub == 4) ? 2 : 1;
         uint64_t obpp = (osub == 0 || osub == 1) ? 4 : (osub == 2) ? 3 : (osub == 3 || osub == 4) ? 2 : 1;
-        uint64_t istride = ((uint64_t)(uint32_t)iw * ibpp + 3ull) & ~3ull;
-        uint64_t ostride = ((uint64_t)(uint32_t)ow * obpp + 3ull) & ~3ull;
+        uint64_t istride = 0, ostride = 0;
+        if (!tt_dib_stride((uint64_t)(uint32_t)iw, (uint32_t)(ibpp * 8u), &istride) ||
+            !tt_dib_stride((uint64_t)(uint32_t)ow, (uint32_t)(obpp * 8u), &ostride))
+            return;
         uint64_t src_sz = (uint64_t)src_len;
         uint64_t dst_sz = (uint64_t)dst_len;
         bool in_bu = (ib->biHeight > 0);
@@ -5139,9 +5129,9 @@ public:
                 LONG oh = (ob->biHeight != INT32_MIN && ob->biHeight < 0) ? -ob->biHeight : ob->biHeight;
                 int osub = colorconv_sub_idx(op->mt_.subtype);
                 uint64_t obpp = (osub == 0 || osub == 1) ? 4 : (osub == 2) ? 3 : (osub == 3 || osub == 4) ? 2 : 1;
-                if (ow > 0 && ow <= 16384 && oh > 0 && oh <= 16384 && osub >= 0) {
-                    uint64_t ostride = ((uint64_t)(uint32_t)ow * obpp + 3ull) & ~3ull;
-                    uint64_t need = ostride * (uint64_t)(uint32_t)oh;
+                uint64_t ostride = 0, need = 0;
+                if (ow > 0 && ow <= 16384 && oh > 0 && oh <= 16384 && osub >= 0 &&
+                    tt_dib_size((uint64_t)(uint32_t)ow, (uint64_t)(uint32_t)oh, (uint32_t)(obpp * 8u), &ostride, &need, SIZE_MAX)) {
                     out_len = (dst_cap > 0 && need < (uint64_t)dst_cap) ? (LONG)need : (dst_cap > 0 ? dst_cap : 0);
                 }
             }
@@ -5342,8 +5332,8 @@ public:
                 size_t pos = 0;
                 while (pos < (size_t)src_len) {
                     size_t scan = pos;
-                    while (scan + 4 <= (size_t)src_len && ds_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) == 0) scan++;
-                    size_t flen = (scan + 4 <= (size_t)src_len) ? ds_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) : 0;
+                    while (scan + 4 <= (size_t)src_len && tt_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) == 0) scan++;
+                    size_t flen = (scan + 4 <= (size_t)src_len) ? tt_mpeg_audio_frame_bytes(src_p + scan, (size_t)src_len - scan) : 0;
                     size_t chunk = (flen > 0 && flen <= (size_t)src_len - scan) ? flen : ((size_t)src_len - pos);
                     if (flen > 0 && flen <= (size_t)src_len - scan) pos = scan;
                     mpeg_pad_.assign(src_p + pos, src_p + pos + chunk);
@@ -5733,59 +5723,32 @@ struct MPEG1VIDEOINFO_HDR_DS {
 
 static bool parse_mpeg1_audio_hdr(const BYTE *d, size_t n, MPEG1WAVEFORMAT_DS *mwf, MPEGLAYER3WAVEFORMAT_DS *mp3, bool *is_l3, DWORD *bitrate_out)
 {
-    static const DWORD br_l1[16] = { 0,32000,64000,96000,128000,160000,192000,224000,256000,288000,320000,352000,384000,416000,448000,0 };
-    static const DWORD br_l2[16] = { 0,32000,48000,56000,64000,80000,96000,112000,128000,160000,192000,224000,256000,320000,384000,0 };
-    static const DWORD br_l3[16] = { 0,32000,40000,48000,56000,64000,80000,96000,112000,128000,160000,192000,224000,256000,320000,0 };
-    static const DWORD br_v2_l3[16] = { 0,8000,16000,24000,32000,40000,48000,56000,64000,80000,96000,112000,128000,144000,160000,0 };
-    static const DWORD sr_v1[4] = { 44100, 48000, 32000, 0 };
-    static const DWORD sr_v2[4] = { 22050, 24000, 16000, 0 };
-    static const DWORD sr_v25[4] = { 11025, 12000, 8000, 0 };
     for (size_t i = 0; i + 4 <= n; ++i) {
-        if (d[i] != 0xFF || (d[i + 1] & 0xE0) != 0xE0) continue;
-        uint32_t h = ((uint32_t)d[i] << 24) | ((uint32_t)d[i + 1] << 16) | ((uint32_t)d[i + 2] << 8) | d[i + 3];
-        int ver = (h >> 19) & 3;     /* 3=MPEG1, 2=MPEG2, 0=MPEG2.5 */
-        int lay = (h >> 17) & 3;     /* 3=L1, 2=L2, 1=L3 */
-        int prot = (h >> 16) & 1;
-        int bri = (h >> 12) & 15;
-        int sri = (h >> 10) & 3;
-        int priv = (h >> 8) & 1;
-        int mode = (h >> 6) & 3;
-        int mext = (h >> 4) & 3;
-        int copy = (h >> 3) & 1;
-        int orig = (h >> 2) & 1;
-        int emph = h & 3;
-        if (ver == 1 || lay == 0 || bri == 0 || bri == 15 || sri == 3) continue;
-        DWORD sr = (ver == 3) ? sr_v1[sri] : (ver == 2) ? sr_v2[sri] : sr_v25[sri];
-        DWORD br = 0;
-        if (ver == 3) br = (lay == 3) ? br_l1[bri] : (lay == 2) ? br_l2[bri] : br_l3[bri];
-        else br = (lay == 3) ? br_l1[bri] : br_v2_l3[bri];
-        if (!sr || !br) continue;
-        WORD ch = (mode == 3) ? 1 : 2;
-        WORD fsz = 0;
-        if (lay == 3) fsz = (WORD)((12u * br / sr) * 4u);
-        else if (lay == 1 && ver != 3) fsz = (WORD)(72u * br / sr);
-        else fsz = (WORD)(144u * br / sr);
+        tt_mpeg_audio_hdr hdr;
+        if (!tt_mpeg_audio_parse_hdr(d + i, n - i, &hdr)) continue;
+        WORD fsz = (WORD)hdr.frame_bytes;
         memset(mwf, 0, sizeof(*mwf));
         mwf->wfx.wFormatTag = 0x0050;
-        mwf->wfx.nChannels = ch;
-        mwf->wfx.nSamplesPerSec = sr;
-        mwf->wfx.nAvgBytesPerSec = br / 8;
+        mwf->wfx.nChannels = hdr.channels;
+        mwf->wfx.nSamplesPerSec = hdr.sample_rate;
+        mwf->wfx.nAvgBytesPerSec = hdr.bitrate / 8u;
         mwf->wfx.nBlockAlign = fsz ? fsz : 1;
         mwf->wfx.wBitsPerSample = 0;
         mwf->wfx.cbSize = sizeof(*mwf) - sizeof(WAVEFORMATEX_DS);
-        mwf->fwHeadLayer = (WORD)(lay == 3 ? 1 : lay == 2 ? 2 : 4);
-        mwf->dwHeadBitrate = br;
-        mwf->fwHeadMode = (WORD)(1u << mode);
-        mwf->fwHeadModeExt = (WORD)(1u << mext);
-        mwf->wHeadEmphasis = (WORD)(emph + 1);
-        mwf->fwHeadFlags = (WORD)((priv ? 1 : 0) | (copy ? 2 : 0) | (orig ? 4 : 0) | (prot ? 8 : 0) | (ver == 3 ? 0x10 : 0));
-        *is_l3 = (lay == 1);
+        mwf->fwHeadLayer = (WORD)(hdr.layer == 3 ? 1 : hdr.layer == 2 ? 2 : 4);
+        mwf->dwHeadBitrate = hdr.bitrate;
+        mwf->fwHeadMode = (WORD)(1u << hdr.mode);
+        mwf->fwHeadModeExt = (WORD)(1u << hdr.mode_ext);
+        mwf->wHeadEmphasis = (WORD)(hdr.emphasis + 1);
+        mwf->fwHeadFlags = (WORD)((hdr.private_bit ? 1 : 0) | (hdr.copyright ? 2 : 0) | (hdr.original ? 4 : 0) |
+                                  (hdr.protection ? 8 : 0) | (hdr.version == 3 ? 0x10 : 0));
+        *is_l3 = (hdr.layer == 1);
         if (mp3) {
             memset(mp3, 0, sizeof(*mp3));
             mp3->wfx.wFormatTag = 0x0055;
-            mp3->wfx.nChannels = ch;
-            mp3->wfx.nSamplesPerSec = sr;
-            mp3->wfx.nAvgBytesPerSec = br / 8;
+            mp3->wfx.nChannels = hdr.channels;
+            mp3->wfx.nSamplesPerSec = hdr.sample_rate;
+            mp3->wfx.nAvgBytesPerSec = hdr.bitrate / 8u;
             mp3->wfx.nBlockAlign = 1;
             mp3->wfx.wBitsPerSample = 0;
             mp3->wfx.cbSize = sizeof(*mp3) - sizeof(WAVEFORMATEX_DS);
@@ -5795,7 +5758,7 @@ static bool parse_mpeg1_audio_hdr(const BYTE *d, size_t n, MPEG1WAVEFORMAT_DS *m
             mp3->nFramesPerBlock = 1;
             mp3->nCodecDelay = 0;
         }
-        if (bitrate_out) *bitrate_out = br;
+        if (bitrate_out) *bitrate_out = hdr.bitrate;
         return true;
     }
     return false;
@@ -8817,8 +8780,12 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     LONG w = bih ? bih->biWidth : 0, h = bih ? bih->biHeight : 0, bpp = bih ? bih->biBitCount : 0;
     bool top_down = h < 0;
     if (h < 0) h = h == INT32_MIN ? 0 : -h;
-    int64_t stride = (((int64_t)w * bpp + 31) & ~31) / 8;
-    if (stride > 0 && (int64_t)h * stride > avail) h = (LONG)(avail / stride);   /* never read past the buffer */
+    uint64_t stride64 = 0;
+    int64_t stride = (w > 0 && bpp > 0 && tt_dib_stride((uint64_t)w, (uint32_t)bpp, &stride64) && stride64 <= INT64_MAX)
+                         ? (int64_t)stride64 : 0;
+    if (avail <= 0) h = 0;
+    else if (stride > 0 && (uint64_t)h > (uint64_t)avail / (uint64_t)stride)
+        h = (LONG)((uint64_t)avail / (uint64_t)stride);   /* never read past the buffer */
     AMQueuedSample *release_s = nullptr;
     for (;;) {
         if (state_ == State_Stopped) { hr = S_OK; break; }

@@ -455,10 +455,7 @@ int tt_ws2::status_wsa(DWORD st)
     if (!st) return 0;
     for (const auto &m : map) if (m.st == st) return m.err;
     if ((LONG)st < 0) return WSAEINVAL;
-    typedef DWORD (WINAPI *conv_t)(LONG);
-    static conv_t conv;   /* racing first calls store the same pointer */
-    if (!conv) conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-    return conv ? (int)conv((LONG)st) : WSAEINVAL;
+    return (int)tt_ntstatus_to_dos_error((NTSTATUS)st);
 }
 
 /* ---- the reactor */

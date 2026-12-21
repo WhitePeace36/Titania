@@ -28,6 +28,7 @@
  */
 #include "user.h"
 #include "xwindow.h"
+#include "util/dib.h"
 #include "util/file_url.h"
 #include <fcntl.h>
 #include <png.h>
@@ -280,8 +281,10 @@ bool dib_pixels(const std::string &dib, int *w, int *h, std::vector<uint32_t> &p
     if (*w <= 0 || *h <= 0) return false;
     /* 64-bit: in a 32-bit process the row size and the image size wrapped, the check passed and the pixel loop
      * ran past both buffers (review R2) */
-    uint64_t stride = (((uint64_t)*w * bh->bpp + 31) / 32) * 4, off = dib_header_bytes(dib);
-    if (!off || dib.size() < off || (dib.size() - off) / stride < (uint64_t)*h) return false;   /* the pixels lie in the data */
+    uint64_t stride = 0, img_bytes = 0, off = dib_header_bytes(dib);
+    if (!off || dib.size() < off ||
+        !tt_dib_size((uint64_t)*w, (uint64_t)*h, bh->bpp, &stride, &img_bytes, dib.size() - off))
+        return false;   /* the pixels lie in the data */
     px.resize((size_t)*w * *h);
     for (int y = 0; y < *h; y++) {
         const BYTE *row = (const BYTE *)dib.data() + off + (size_t)stride * (size_t)(bh->h < 0 ? y : *h - 1 - y);
@@ -320,15 +323,17 @@ std::string dib_from_png(const std::string &f)
     /* a few bytes may claim a huge image: its rows (at least a filter byte and 1 bit per pixel) must fit what
      * deflate can expand the file to (at most 1032:1), or the claim is a lie and nothing is allocated */
     uint64_t raw_min = (uint64_t)img.height * (1 + ((uint64_t)img.width + 7) / 8);
-    if (!img.width || !img.height || img.width > INT32_MAX / 4 || img.height > INT32_MAX || (uint64_t)img.width * img.height > max_px ||
+    uint64_t stride = 0, img_bytes = 0;
+    if (!img.width || !img.height || img.width > INT32_MAX / 4 || img.height > INT32_MAX ||
+        !tt_dib_size(img.width, img.height, 32, &stride, &img_bytes, max_px * 4u) ||
         raw_min > (uint64_t)f.size() * 1032 + 4096) {
         png_image_free(&img); return std::string();
     }
     /* straight into the DIB (bottom-up: a negative row stride) */
-    BIH bh = { 40, (LONG)img.width, (LONG)img.height, 1, 32, 0, (DWORD)((uint64_t)img.width * img.height * 4), 0, 0, 0, 0 };
+    BIH bh = { 40, (LONG)img.width, (LONG)img.height, 1, 32, 0, (DWORD)img_bytes, 0, 0, 0, 0 };
     std::string d((const char *)&bh, sizeof bh);
-    d.resize(sizeof bh + (size_t)img.width * img.height * 4);
-    if (!png_image_finish_read(&img, nullptr, &d[sizeof bh], -(png_int_32)(img.width * 4), nullptr)) { png_image_free(&img); return std::string(); }
+    d.resize(sizeof bh + (size_t)img_bytes);
+    if (!png_image_finish_read(&img, nullptr, &d[sizeof bh], -(png_int_32)stride, nullptr)) { png_image_free(&img); return std::string(); }
     return d;
 }
 /* CF_HDROP: DROPFILES { pFiles, pt, fNC, fWide } and the double-NUL list */

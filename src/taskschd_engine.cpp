@@ -19,11 +19,11 @@
  */
 #include "taskschd.h"
 #include "proclist.h"
+#include "util/random.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <time.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -414,19 +414,8 @@ time_t random_delay(Node *k)
     const char *h = getenv("TITANIA_TEST_HOOKS");
     if (h && !strcmp(h, "1")) return (time_t)d;
     uint64_t r = 0;
-    {
-        uint8_t *rp = (uint8_t *)&r;
-        size_t rem = sizeof r;
-        bool ok = true;
-        while (rem) {
-            ssize_t gn = getrandom(rp, rem, 0);
-            if (gn < 0) { if (errno == EINTR) continue; ok = false; break; }
-            if (gn == 0) { ok = false; break; }
-            rp += (size_t)gn;
-            rem -= (size_t)gn;
-        }
-        if (!ok) r = (uint64_t)time(nullptr) * 2654435761u;
-    }
+    if (!tt_getrandom_full(&r, sizeof r))
+        r = (uint64_t)time(nullptr) * 2654435761u;
     return (time_t)(r % (uint64_t)(d + 1));
 }
 void fire_due(time_t now)

@@ -813,7 +813,7 @@ static inline __attribute__((always_inline)) bool tt_peek_ptr(const void *a, voi
 fault:
     return false;
 }
-extern __thread int tt_peek_fault_vm;   /* kernel32_heap.cpp / seh*.cpp: 1 if tt_peek_* consumed a PAGE_GUARD */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_peek_fault_vm;   /* kernel32_heap.cpp / seh*.cpp: 1 if tt_peek_* consumed a PAGE_GUARD */
 uintptr_t tt_max_app_address(void);     /* kernel32_vm.cpp */
 void tt_vm_seal_above_user_limit(void); /* kernel32_vm.cpp: reserve unmapped gaps above user_limit (32-bit non-LAA) */
 void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off); /* kernel32_vm.cpp: mmap guaranteed <= tt_max_app_address() */
@@ -1160,22 +1160,51 @@ extern pthread_mutex_t tt_loader_lock;
  * blocks, nests and is async-signal-safe, and costs two atomic increments: no SysV call (no ms_abi
  * xmm spills). Walk tt_modules and use the modules found inside one; do not run code that may raise
  * an exception or block on the loader lock there (copy what is needed and leave first). */
-extern unsigned tt_modlist_epoch, tt_modlist_readers[2];
+/* Read-mostly module table / epoch state on its own exclusive 64-byte cache line,
+ * isolated from the striped reader counters below to eliminate false sharing. */
+struct tt_modtab;
+struct alignas(64) tt_modlist_ro_line {
+    unsigned epoch;
+    unsigned tab_seq;
+    struct tt_modtab *tab_cur;
+};
+#define TT_MODLIST_STRIPES 16u
+struct alignas(64) tt_modlist_stripe { uint32_t n; };
+extern tt_modlist_ro_line tt_modlist_ro;
+extern tt_modlist_stripe tt_modlist_readers[2][TT_MODLIST_STRIPES];
+#define tt_modlist_epoch (tt_modlist_ro.epoch)
+#define tt_modtab_cur    (tt_modlist_ro.tab_cur)
+#define tt_modtab_seq    (tt_modlist_ro.tab_seq)
 /* no-suspend regions (described further down, with the lock wrappers) */
-extern __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_nosuspend;
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_suspend_pending;
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread int tt_ns_blocked;
 void tt_nosuspend_leave_slow(void) __attribute__((noinline, cold));
 static inline __attribute__((always_inline)) void tt_nosuspend_enter(void) { tt_nosuspend++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
 static inline void tt_nosuspend_leave(void) { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && tt_suspend_pending) tt_nosuspend_leave_slow(); }
+static inline __attribute__((always_inline)) unsigned tt_modlist_stripe_idx(void)
+{
+    /* Hash the thread's static TLS page address (glibc stacks step by 0x801000, so bits [9:6] are constant across threads). */
+    uintptr_t p = (uintptr_t)&tt_nosuspend;
+    uint32_t v = (uint32_t)(p >> 12);
+    v = (v ^ (v >> 11)) * 0x9E3779B1u;
+    return (v >> 28) & (TT_MODLIST_STRIPES - 1u);
+}
 static inline unsigned tt_modlist_read_begin(void)
 {
+    unsigned s = tt_modlist_stripe_idx();
     for (;;) {
-        unsigned e = __atomic_load_n(&tt_modlist_epoch, __ATOMIC_SEQ_CST) & 1;
-        __atomic_fetch_add(&tt_modlist_readers[e], 1, __ATOMIC_SEQ_CST);
-        if ((__atomic_load_n(&tt_modlist_epoch, __ATOMIC_SEQ_CST) & 1) == e) return e;
-        __atomic_fetch_sub(&tt_modlist_readers[e], 1, __ATOMIC_RELEASE);   /* a writer flipped: retry */
+        unsigned ep = __atomic_load_n(&tt_modlist_epoch, __ATOMIC_SEQ_CST);
+        unsigned e = ep & 1u;
+        __atomic_fetch_add(&tt_modlist_readers[e][s].n, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&tt_modlist_epoch, __ATOMIC_SEQ_CST) == ep) return (e << 4) | s;
+        __atomic_fetch_sub(&tt_modlist_readers[e][s].n, 1, __ATOMIC_RELEASE);   /* a writer flipped: retry */
     }
 }
-static inline void tt_modlist_read_end(unsigned e) { __atomic_fetch_sub(&tt_modlist_readers[e], 1, __ATOMIC_RELEASE); }
+static inline void tt_modlist_read_end(unsigned tok)
+{
+    __atomic_fetch_sub(&tt_modlist_readers[(tok >> 4) & 1u][tok & (TT_MODLIST_STRIPES - 1u)].n, 1, __ATOMIC_RELEASE);
+}
 static inline tt_module *tt_modlist_first(void) { return __atomic_load_n(&tt_modules, __ATOMIC_ACQUIRE); }
 static inline tt_module *tt_modlist_next(const tt_module *m) { return __atomic_load_n(&m->next, __ATOMIC_ACQUIRE); }
 #define TT_FOR_EACH_MODULE(m) for (tt_module *m = tt_modlist_first(); m; m = tt_modlist_next(m))
@@ -1186,8 +1215,6 @@ static inline tt_module *tt_modlist_next(const tt_module *m) { return __atomic_l
  * (out of memory), walk the list. */
 struct tt_modrange { uintptr_t base, end; tt_module *mod; };
 struct tt_modtab { unsigned cap, n; tt_modrange r[]; };
-extern tt_modtab *tt_modtab_cur;
-extern unsigned tt_modtab_seq;
 #ifdef __cplusplus
 /* (a no-suspend region: FreeLibrary waits for the readers, and a reader stopped for good held it up for good) */
 namespace tt { struct ModListRead { unsigned e; ModListRead() : e((tt_nosuspend_enter(), tt_modlist_read_begin())) {} ~ModListRead() { tt_modlist_read_end(e); tt_nosuspend_leave(); }
@@ -1615,7 +1642,7 @@ struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); }; 
  * invalid-parameter handler) an entry outlives its frame. obj therefore is nothing on the stack and is never freed.
  * shortcut: locks nested deeper than the array stay held after a jump, more entries when a program nests so deep. */
 struct tt_unwind_list { unsigned n; tt_unwind_lock e[8]; };
-extern __thread tt_unwind_list tt_unwind_locks;   /* msvcrt_io.cpp; outermost first */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_unwind_list tt_unwind_locks;   /* msvcrt_io.cpp; outermost first */
 class tt_unwind_entry {
     unsigned at;
 public:
@@ -2399,7 +2426,7 @@ int  tt_user_atom_lookup(UINT atom, WCHAR *buf, int n); /* the same without the 
 #define SIG_SUSPEND (SIGRTMIN + 4)  /* SuspendThread / TerminateThread stop signal (process_suspend.cpp) */
 #define SIG_IOWAKE (SIGRTMIN + 7)   /* kicks a thread out of a blocking Winsock or synchronous I/O wait (no-op handler) */
 void tt_iowake_prepare(void);       /* installs its handler (idempotent) */
-extern __thread void *tt_sio_io;    /* the IO_STATUS_BLOCK of the NT I/O call in progress (tt::SyncIoBlock) */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread void *tt_sio_io;    /* the IO_STATUS_BLOCK of the NT I/O call in progress (tt::SyncIoBlock) */
 void tt_sio_drop(struct tt_thread *t);   /* a SyncIo mark whose owner is gone (unwound, the thread exits): cleared */
 namespace tt {
 
@@ -2799,6 +2826,7 @@ struct GuestScratch {
 
 } /* namespace tt */
 
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 DWORD tt_set_last_nt_error(NTSTATUS s);
 
 /* Hook-detected ntdll forwarding (loader.cpp): zero overhead when ntdll is unpatched; routes Win32 file/handle APIs

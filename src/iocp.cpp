@@ -207,9 +207,7 @@ struct port {
 TT_AI port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
 WINAPI __attribute__((noinline, cold)) DWORD status_to_error(DWORD st)
 {
-    typedef DWORD (WINAPI *conv_t)(LONG);
-    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-    return conv ? conv((LONG)st) : 31;
+    return tt_ntstatus_to_dos_error((NTSTATUS)st);
 }
 WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
 WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
@@ -1507,7 +1505,7 @@ void tt_iowake_prepare(void)
     sigaction(SIG_IOWAKE, &sa, nullptr);
     __atomic_store_n(&iowake_ready, 1, __ATOMIC_RELEASE);
 }
-__thread void *tt_sio_io;
+__attribute__((visibility("hidden"), tls_model("local-exec"))) __thread void *tt_sio_io;
 /* the pending kick of a cancel that ended the mark (blocked meanwhile): taken, so it does not interrupt a later wait */
 static void sio_drain()
 {

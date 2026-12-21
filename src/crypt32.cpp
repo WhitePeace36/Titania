@@ -19,6 +19,7 @@
  */
 #include "crypt_int.h"
 #include "ms_roots.h"
+#include "util/rwlock.h"
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -108,38 +109,6 @@ struct context {
 enum skind { SK_MEMORY, SK_COLLECTION, SK_REG, SK_FILE };
 struct sibling { struct store *s; DWORD flags, prio; };
 pthread_rwlock_t store_table_lock = PTHREAD_RWLOCK_INITIALIZER;
-struct StoreRdLock {
-    pthread_rwlock_t &l;
-    explicit StoreRdLock(pthread_rwlock_t &m) : l(m)
-    {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_tryrdlock(&l) != 0, 0)) {
-            tt_ns_blocked++;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_rdlock(&l);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_ns_blocked--;
-        }
-    }
-    ~StoreRdLock() { pthread_rwlock_unlock(&l); tt_nosuspend_leave(); }
-    StoreRdLock(const StoreRdLock &) = delete; StoreRdLock &operator=(const StoreRdLock &) = delete;
-};
-struct StoreWrLock {
-    pthread_rwlock_t &l;
-    explicit StoreWrLock(pthread_rwlock_t &m) : l(m)
-    {
-        tt_nosuspend_enter();
-        if (__builtin_expect(pthread_rwlock_trywrlock(&l) != 0, 0)) {
-            tt_ns_blocked++;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pthread_rwlock_wrlock(&l);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_ns_blocked--;
-        }
-    }
-    ~StoreWrLock() { pthread_rwlock_unlock(&l); tt_nosuspend_leave(); }
-    StoreWrLock(const StoreWrLock &) = delete; StoreWrLock &operator=(const StoreWrLock &) = delete;
-};
 std::unordered_set<void *> *live_stores;
 struct store {
     DWORD magic = STORE_MAGIC;
@@ -159,7 +128,7 @@ struct store {
     std::vector<prop> props;               /* CertSetStoreProperty */
     store()
     {
-        StoreWrLock l(store_table_lock);
+        tt::ScopedWrLock l(store_table_lock);
         if (!live_stores) live_stores = new std::unordered_set<void *>();
         live_stores->insert(this);
     }
@@ -177,7 +146,7 @@ void store_release(store *s)
     }
     bool drop = false;
     {
-        StoreWrLock l(store_table_lock);
+        tt::ScopedWrLock l(store_table_lock);
         if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0) {
             if (live_stores) live_stores->erase(s);
             drop = true;
@@ -188,7 +157,7 @@ void store_release(store *s)
 store *store_grant_handle(store *s)
 {
     if (s && !s->permanent) {
-        StoreRdLock l(store_table_lock);
+        tt::ScopedRdLock l(store_table_lock);
         __atomic_add_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
     }
     return s;
@@ -207,7 +176,7 @@ struct store_ref {
 store_ref as_store(const void *h)
 {
     if (!h) return store_ref{};
-    StoreRdLock l(store_table_lock);
+    tt::ScopedRdLock l(store_table_lock);
     if (!live_stores || !live_stores->count((void *)h)) return store_ref{};
     store *s = (store *)h;
     if (!s->permanent) __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
@@ -1551,7 +1520,7 @@ static WINAPI void *tt_CertOpenSystemStoreA(ULONG_PTR prov, const char *name)
 static WINAPI void *tt_CertDuplicateStore(void *h)
 {
     if (!h) return nullptr;
-    StoreRdLock l(store_table_lock);
+    tt::ScopedRdLock l(store_table_lock);
     if (!live_stores || !live_stores->count(h)) return h;
     store *s = (store *)h;
     if (!s->permanent) {
@@ -1567,7 +1536,7 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
     store *s = nullptr;
     LONG left = 0;
     {
-        StoreWrLock l(store_table_lock);
+        tt::ScopedWrLock l(store_table_lock);
         if (!live_stores || !live_stores->count(h)) return fail(E_INVALIDARG_);
         s = (store *)h;
         if (s == w) return fail(0x8000FFFFu /* E_UNEXPECTED */);

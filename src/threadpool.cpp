@@ -1576,9 +1576,7 @@ static tt_object *io_port;
 static DWORD io_error(DWORD status)   /* the Win32 error of an NTSTATUS (0 / STATUS_PENDING: 0) */
 {
     if (!status || status == 0x103 /* STATUS_PENDING */) return 0;
-    typedef DWORD (WINAPI *conv_t)(LONG);
-    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-    return conv ? conv((LONG)status) : 31 /* ERROR_GEN_FAILURE */;
+    return tt_ntstatus_to_dos_error((NTSTATUS)status);
 }
 static void io_free_packet(void *arg) { delete (io_packet *)arg; }
 static void run_io(item_owner *o, instance *in, void *arg)

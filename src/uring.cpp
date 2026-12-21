@@ -227,9 +227,7 @@ submit_res submit_locked(uint8_t opcode, int fd, uint64_t addr, unsigned len, ui
 
 DWORD status_to_error(DWORD st)
 {
-    typedef DWORD (WINAPI *conv_t)(LONG);
-    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-    return conv ? conv((LONG)st) : 31;
+    return tt_ntstatus_to_dos_error((NTSTATUS)st);
 }
 
 tt_thread *tt_current_or_null(void) { return tt_thread_has_teb() ? tt_current() : NULL; }

@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "orpc.h"
 #include "ndr.h"
+#include "util/random.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -35,7 +36,6 @@
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1634,19 +1634,8 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     if (!exports) {
         exports = new std::unordered_map<uint64_t, Export *>; by_identity = new std::unordered_map<tt::IUnknown *, uint64_t>;
         uint64_t r = 0;
-        {
-            uint8_t *rp = (uint8_t *)&r;
-            size_t rem = sizeof r;
-            bool ok = true;
-            while (rem) {
-                ssize_t gn = getrandom(rp, rem, 0);
-                if (gn < 0) { if (errno == EINTR) continue; ok = false; break; }
-                if (gn == 0) { ok = false; break; }
-                rp += (size_t)gn;
-                rem -= (size_t)gn;
-            }
-            if (!ok) r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
-        }
+        if (!tt_getrandom_full(&r, sizeof r))
+            r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
         next_oid = (r & ~(1ull << 63)) | 1;   /* bug (review 103 F11): 1 in every process */
     }
     Export *e = nullptr;
@@ -1926,30 +1915,40 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     const char *arg = " -Embedding";
     for (int i = 0; arg[i]; i++) cmd[n++] = (WCHAR)arg[i];
     cmd[n] = 0;
-    struct STARTUPINFOW_ { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, cb2; void *r2; HANDLE in, out, err; } si = {};
-    si.cb = sizeof si;
-    struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-    tt_spawn_deelevate = explorer;   /* Explorer runs with the user's filtered token, whoever starts it */
-    BOOL ok = fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr,
-                                                     (const WCHAR *)u"C:\\windows\\system32" /* as RPCSS, not the client's directory */, &si, &pi);
-    tt_spawn_deelevate = false;
-    if (!ok) {
-        TT_TRACE("COM: cannot start the server of {%08x-...}\n", clsid.d1);
-        if (lfd >= 0) close(lfd);
-        return CO_E_SERVER_EXEC_FAILURE_;
-    }
     typedef DWORD (WINAPI *wait_t)(HANDLE, DWORD);
+    cp_t create_proc = fn<cp_t>("kernel32", "CreateProcessW");
     wait_t wait = fn<wait_t>("kernel32", "WaitForSingleObject");
+    auto close_h = fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     hr = CO_E_SERVER_EXEC_FAILURE_;
-    std::string mine = cp + "." + std::to_string(pi.pid);
-    for (int ms = 0; ms < 120000;) {   /* Windows waits two minutes for CoRegisterClassObject */
-        if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
-        if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); break; }
-        ms += ms < 100 ? 1 : 10;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt == 1) {
+            if (!explorer || TT_64) break;
+            /* 32-bit process without a runnable 64-bit companion: fall back to the 32-bit SysWOW64 explorer stub */
+            const char *e32 = "C:\\windows\\SysWOW64\\explorer.exe -Embedding";
+            tt_utf8_to_utf16(e32, -1, cmd, sizeof cmd / sizeof *cmd);
+        }
+        struct STARTUPINFOW_ { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, cb2; void *r2; HANDLE in, out, err; } si = {};
+        si.cb = sizeof si;
+        struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
+        tt_spawn_deelevate = explorer;   /* Explorer runs with the user's filtered token, whoever starts it */
+        BOOL ok = create_proc(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr,
+                              (const WCHAR *)u"C:\\windows\\system32" /* as RPCSS, not the client's directory */, &si, &pi);
+        tt_spawn_deelevate = false;
+        if (!ok) {
+            TT_TRACE("COM: cannot start the server of {%08x-...}\n", clsid.d1);
+            continue;
+        }
+        std::string mine = cp + "." + std::to_string(pi.pid);
+        for (int ms = 0; ms < 120000;) {   /* Windows waits two minutes for CoRegisterClassObject */
+            if (!access(mine.c_str(), F_OK)) { hr = ask_class(pi.pid, clsid, iid, out); break; }
+            if (!wait(pi.process, ms < 100 ? 1 : 10)) { TT_TRACE("COM: the server of {%08x-...} exited before registering\n", clsid.d1); break; }
+            ms += ms < 100 ? 1 : 10;
+        }
+        close_h(pi.process);
+        close_h(pi.thread);
+        if (hr != CO_E_SERVER_EXEC_FAILURE_) break;
     }
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(pi.process);
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(pi.thread);
     if (lfd >= 0) close(lfd);
     return hr;
 }
