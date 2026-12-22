@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/fd_io.h"
@@ -3222,25 +3223,26 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             else if (tt_argv && tt_argv[0])
                 self_p.name = base_u16(wide(tt_argv[0]));
             uint64_t min_ct = 0;
-            pthread_mutex_lock(&tt_threads_lock);
-            extern bool tt_is_main_thread(const tt_thread *t);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (t->finished) continue;
-                uint64_t ct = t->create_time ? t->create_time : now_ft;
-                if (!min_ct || ct < min_ct) min_ct = ct;
-                void *w32 = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
-                if (!w32) w32 = (void *)t->start;
-                if (w32 && tt_code_is_titania(w32)) w32 = tt_ntdll_svc_thread_start() ?: fallback_start;
-                if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
-                void *sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
-                void *sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
-                if ((!sb || !sl) && t->teb && tt_mem_readable(t->teb + TEB_StackBase, 2 * sizeof(void *))) {
-                    if (!sb) sb = *(void **)(t->teb + TEB_StackBase);
-                    if (!sl) sl = *(void **)(t->teb + TEB_StackLimit);
+            {
+                tt::ScopedRdLock rlk(tt_threads_lock);
+                extern bool tt_is_main_thread(const tt_thread *t);
+                for (tt_thread *t = tt_threads; t; t = t->next) {
+                    if (t->finished) continue;
+                    uint64_t ct = t->create_time ? t->create_time : now_ft;
+                    if (!min_ct || ct < min_ct) min_ct = ct;
+                    void *w32 = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+                    if (!w32) w32 = (void *)t->start;
+                    if (w32 && tt_code_is_titania(w32)) w32 = tt_ntdll_svc_thread_start() ?: fallback_start;
+                    if (!w32 && tt_is_main_thread(t)) w32 = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
+                    void *sb = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+                    void *sl = __atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+                    if ((!sb || !sl) && t->teb && tt_mem_readable(t->teb + TEB_StackBase, 2 * sizeof(void *))) {
+                        if (!sb) sb = *(void **)(t->teb + TEB_StackBase);
+                        if (!sl) sl = *(void **)(t->teb + TEB_StackLimit);
+                    }
+                    self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, sb, sl, ct });
                 }
-                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, sb, sl, ct });
             }
-            pthread_mutex_unlock(&tt_threads_lock);
             /* tt_threads is LIFO: creation order (main thread first), as Windows' thread list and toolhelp's */
             std::reverse(self_p.threads.begin(), self_p.threads.end());
             if (min_ct) self_p.create_time = min_ct;
@@ -5167,11 +5169,12 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         if (probe_guest && len) { NTSTATUS pst = 0; if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst; }
         else if (!buf) return ST_ACCESS_VIOLATION;
         int active = 0;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *th = tt_threads; th; th = th->next) {
-            if (!__atomic_load_n(&th->finished, __ATOMIC_ACQUIRE) && ++active >= 2) break;
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *th = tt_threads; th; th = th->next) {
+                if (!__atomic_load_n(&th->finished, __ATOMIC_ACQUIRE) && ++active >= 2) break;
+            }
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         ULONG v = (active <= 1) ? 1u : 0u;
         memcpy(buf, &v, 4); set_rl(4u);
         return ST_SUCCESS;
@@ -5740,25 +5743,26 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (idx >= TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS) return ST_SUCCESS;
         void *zero_val = nullptr;
         pid_t me_pid = getpid();
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *th = tt_threads; th; th = th->next) {
-            uint8_t *teb = __atomic_load_n(&th->teb, __ATOMIC_ACQUIRE);
-            if (!teb) continue;
-            void *slot_addr = nullptr;
-            if (idx < TLS_MINIMUM_AVAILABLE) {
-                slot_addr = teb + TEB_TlsSlots + idx * sizeof(void *);
-            } else {
-                void *exp = nullptr;
-                if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
-                    slot_addr = (void **)exp + (idx - TLS_MINIMUM_AVAILABLE);
-            }
-            if (slot_addr) {
-                struct iovec lv = { &zero_val, sizeof zero_val };
-                struct iovec rv = { slot_addr, sizeof zero_val };
-                (void)process_vm_writev(me_pid, &lv, 1, &rv, 1, 0);
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *th = tt_threads; th; th = th->next) {
+                uint8_t *teb = __atomic_load_n(&th->teb, __ATOMIC_ACQUIRE);
+                if (!teb) continue;
+                void *slot_addr = nullptr;
+                if (idx < TLS_MINIMUM_AVAILABLE) {
+                    slot_addr = teb + TEB_TlsSlots + idx * sizeof(void *);
+                } else {
+                    void *exp = nullptr;
+                    if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
+                        slot_addr = (void **)exp + (idx - TLS_MINIMUM_AVAILABLE);
+                }
+                if (slot_addr) {
+                    struct iovec lv = { &zero_val, sizeof zero_val };
+                    struct iovec rv = { slot_addr, sizeof zero_val };
+                    (void)process_vm_writev(me_pid, &lv, 1, &rv, 1, 0);
+                }
             }
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         return ST_SUCCESS;
     }
     case 4: {   /* ThreadAffinityMask */
@@ -6148,9 +6152,10 @@ static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[N
     int tidx = find_obj_type_index("Thread");
     if (tidx >= 0 && (only_idx < 0 || only_idx == tidx)) {
         ULONG lt = 0;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) lt++;
-        pthread_mutex_unlock(&tt_threads_lock);
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) lt++;
+        }
         if (lt < 1) lt = 1;
         obj_cnt[tidx] = std::max(obj_cnt[tidx], lt);
     }

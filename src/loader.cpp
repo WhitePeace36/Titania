@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "util/rwlock.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "builtin_image.h"
@@ -8256,20 +8257,21 @@ bool tt_loader::tls_register(tt_module *m)
         size_t need_arr = 0;
         std::vector<size_t> need_slot((size_t)nmods, 0);
         size_t total_need = 0;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (!t->tls_blocks || t->tls_count < want_cap) {
-                need_arr++;
-                total_need++;
-            }
-            for (int i = 0; i < nmods; i++) {
-                if (dyn_tls_modules[i] && (!t->tls_blocks || i >= t->tls_count || !t->tls_blocks[i])) {
-                    need_slot[i]++;
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if (!t->tls_blocks || t->tls_count < want_cap) {
+                    need_arr++;
                     total_need++;
+                }
+                for (int i = 0; i < nmods; i++) {
+                    if (dyn_tls_modules[i] && (!t->tls_blocks || i >= t->tls_count || !t->tls_blocks[i])) {
+                        need_slot[i]++;
+                        total_need++;
+                    }
                 }
             }
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         if (!total_need) break;
         std::vector<void **> spare_arrs;
         std::vector<std::vector<void *>> spare_blks((size_t)nmods);
@@ -8293,7 +8295,7 @@ bool tt_loader::tls_register(tt_module *m)
         retired_batch.reserve(spare_arrs.size());
         bool more = false;
         if (!oom) {
-            pthread_mutex_lock(&tt_threads_lock);
+            tt::ScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (!t->tls_blocks || t->tls_count < want_cap) {
                     if (spare_arrs.empty()) { more = true; continue; }
@@ -8324,7 +8326,6 @@ bool tt_loader::tls_register(tt_module *m)
                     if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), t->tls_blocks, __ATOMIC_RELEASE);
                 }
             }
-            pthread_mutex_unlock(&tt_threads_lock);
         }
         for (const auto &rp : retired_batch) tls_retired_map()[rp.first].push_back(rp.second);
         for (void **a : spare_arrs) tt_heap_free(a);
@@ -8335,14 +8336,15 @@ bool tt_loader::tls_register(tt_module *m)
     if (backfill_oom) {
         std::vector<void *> rollback_blks;
         dyn_tls_modules[slot] = NULL;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (t->tls_blocks && slot < t->tls_count && t->tls_blocks[slot]) {
-                rollback_blks.push_back(t->tls_blocks[slot]);
-                t->tls_blocks[slot] = NULL;
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if (t->tls_blocks && slot < t->tls_count && t->tls_blocks[slot]) {
+                    rollback_blks.push_back(t->tls_blocks[slot]);
+                    t->tls_blocks[slot] = NULL;
+                }
             }
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         m->tls_index = -1;
         m->tls_dir = NULL;
         if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0, __ATOMIC_RELEASE);
@@ -8401,14 +8403,15 @@ void tt_tls_unregister_module(tt_module *m)
         for (;;) {
             void *batch[64];
             size_t nb = 0;
-            pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
-                if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
-                    batch[nb++] = t->tls_blocks[idx];
-                    t->tls_blocks[idx] = NULL;
+            {
+                tt::ScopedRdLock rlk(tt_threads_lock);
+                for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
+                    if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
+                        batch[nb++] = t->tls_blocks[idx];
+                        t->tls_blocks[idx] = NULL;
+                    }
                 }
             }
-            pthread_mutex_unlock(&tt_threads_lock);
             if (!nb) break;
             freed_tls.insert(freed_tls.end(), batch, batch + nb);
             if (nb < 64) break;

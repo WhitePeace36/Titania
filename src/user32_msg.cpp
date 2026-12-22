@@ -1,5 +1,6 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include "util/k32_alloc.h"
 #include <list>
 #include <new>
@@ -524,11 +525,13 @@ static WINAPI TT_NOSP BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, L
 }
 static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
-    pthread_mutex_lock(&tt_threads_lock);
-    tt_thread *t = tt_threads;
-    while (t && (DWORD)t->tid != tid) t = t->next;
-    if (t) tt_thread_ref(t);   /* it may end and go once the list lock is let go */
-    pthread_mutex_unlock(&tt_threads_lock);
+    tt_thread *t;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        t = tt_threads;
+        while (t && (DWORD)t->tid != tid) t = t->next;
+        if (t) tt_thread_ref(t);   /* it may end and go once the list lock is let go */
+    }
     if (!t) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return FALSE; }
     BOOL r = queue_post(t, NULL, m, wp, lp);
     if (!r && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) == &dead_queue) tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID: it ended */);

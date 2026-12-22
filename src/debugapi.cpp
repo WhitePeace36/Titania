@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "nt_internal.h"
@@ -425,15 +426,16 @@ void attach_events(void)
     std::vector<th> threads;
     DWORD main_tid = tt_main_thread_id();
     bool have_main = false;
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {   /* LIFO: each older thread goes before the newer ones, after main */
-        if (t->finished || !t->tid || !t->teb || t->dbg_hidden) continue;
-        void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
-        th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start) };
-        if (e.tid == main_tid) { threads.insert(threads.begin(), e); have_main = true; }
-        else threads.insert(threads.begin() + have_main, e);
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {   /* LIFO: each older thread goes before the newer ones, after main */
+            if (t->finished || !t->tid || !t->teb || t->dbg_hidden) continue;
+            void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+            th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start) };
+            if (e.tid == main_tid) { threads.insert(threads.begin(), e); have_main = true; }
+            else threads.insert(threads.begin() + have_main, e);
+        }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     std::vector<mod_info> mods = modules_now(true, true);
     pthread_mutex_unlock(&tt_loader_lock);
     /* Win11 DbgkpPostFakeThreadMessages suspends every existing thread during NtDebugActiveProcess

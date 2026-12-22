@@ -4977,29 +4977,30 @@ static void host_private(const void *a, uintptr_t lo, uintptr_t hi, uintptr_t li
     uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;
     uintptr_t abase = lo, stack_lo = 0, stack_hi = 0, stack_lim = 0;
     bool in_stack = false, guard_armed = false;
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-        void *sbase = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !teb || !sbase) continue;
-        uintptr_t slo = *(uintptr_t *)(teb + TEB_DeallocationStack) & ~(uintptr_t)0xFFF;
-        uintptr_t raw_hi = (uintptr_t)sbase;
-        uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
-        if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
-        if (page >= slo && page < shi) {
-            if (lo < slo) lo = slo;
-            if (hi > shi) hi = shi;
-            abase = slo; stack_lo = slo; stack_hi = shi;
-            stack_lim = *(uintptr_t *)(teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
-            guard_armed = (__atomic_load_n(&t->stack_guard, __ATOMIC_ACQUIRE) != nullptr &&
-                           (uintptr_t)__atomic_load_n(&t->stack_guard_end, __ATOMIC_ACQUIRE) >= stack_lim);
-            in_stack = true;
-            break;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+            void *sbase = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !teb || !sbase) continue;
+            uintptr_t slo = *(uintptr_t *)(teb + TEB_DeallocationStack) & ~(uintptr_t)0xFFF;
+            uintptr_t raw_hi = (uintptr_t)sbase;
+            uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
+            if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
+            if (page >= slo && page < shi) {
+                if (lo < slo) lo = slo;
+                if (hi > shi) hi = shi;
+                abase = slo; stack_lo = slo; stack_hi = shi;
+                stack_lim = *(uintptr_t *)(teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
+                guard_armed = (__atomic_load_n(&t->stack_guard, __ATOMIC_ACQUIRE) != nullptr &&
+                               (uintptr_t)__atomic_load_n(&t->stack_guard_end, __ATOMIC_ACQUIRE) >= stack_lim);
+                in_stack = true;
+                break;
+            }
+            if (page >= shi) { if (lo < shi) lo = abase = shi; }
+            else if (hi > slo) hi = slo;
         }
-        if (page >= shi) { if (lo < shi) lo = abase = shi; }
-        else if (hi > slo) hi = slo;
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     if (in_stack && guard_armed && stack_lim > stack_lo && stack_lim <= stack_hi) {
         /* Report Win11 thread stack layout: [DeallocationStack, StackLimit - 0x1000) MEM_RESERVE,
          * [StackLimit - 0x1000, StackLimit) MEM_COMMIT | PAGE_READWRITE | PAGE_GUARD,
@@ -5053,7 +5054,7 @@ static inline bool is_kuser_ro(uintptr_t lo, uintptr_t hi)
 static bool overlaps_guest_stack(uintptr_t lo, uintptr_t hi)
 {
     bool hit = false;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
         void *sbase = __atomic_load_n(&t->stack_base, __ATOMIC_ACQUIRE);
@@ -5063,7 +5064,6 @@ static bool overlaps_guest_stack(uintptr_t lo, uintptr_t hi)
         uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
         if (slo && slo < shi && shi > lo && slo < hi) { hit = true; break; }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return hit;
 }
 /* the parse of /proc/self/maps, for kernels without PROCMAP_QUERY (query_maps).

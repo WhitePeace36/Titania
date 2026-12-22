@@ -2822,16 +2822,17 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
         }
     }
     tt_thread *target = nullptr;
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-            tt_thread_ref(t);
-            tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
-            target = t;
-            break;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+                tt_thread_ref(t);
+                tt_nosuspend_enter();   /* stay non-suspendable across unlock + alert_word exchange + wake + unref */
+                target = t;
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     if (!target) {
         /* A thread that has ended but still has its object (an open handle) takes the alert: success. The ID of
          * another process's thread that can be seen (proclist.h) is STATUS_ACCESS_DENIED. Every other ID is

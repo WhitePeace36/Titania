@@ -20,6 +20,7 @@
  *                              RtlAssert, RtlCopyMemoryNonTemporal, RtlNtStatusToDosErrorNoTeb, RtlIsEcCode, WinSqm*
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "nt_internal.h"
 #include "nls.h"
@@ -2081,19 +2082,15 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     /* Validate all thread IDs first before alerting any (atomic validation like Windows/Wine) */
     std::vector<HANDLE> copy(tids, tids + count);
     {
-        pthread_mutex_lock(&tt_threads_lock);
+        tt::ScopedRdLock rlk(tt_threads_lock);
         for (ULONG i = 0; i < count; i++) {
             pid_t want = (pid_t)(ULONG_PTR)copy[i];
             bool found = false;
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->tid == want && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { found = true; break; }
             }
-            if (!found) {
-                pthread_mutex_unlock(&tt_threads_lock);
-                return ST_INVALID_CID;
-            }
+            if (!found) return ST_INVALID_CID;
         }
-        pthread_mutex_unlock(&tt_threads_lock);
     }
     LOOKUP_API(alert1, "ntdll", NtAlertThreadByThreadId, NTSTATUS (WINAPI *)(HANDLE));
     if (!alert1) return ST_NOT_IMPLEMENTED;

@@ -24,6 +24,7 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "builtin_image.h"
 #include "proclist.h"
 #include "fingerprint.h"
@@ -1071,10 +1072,11 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
     tt::ScopedLock l(cpuset_lock);
     process_sets = std::move(local);
     __atomic_store_n(&tt_proc_cpu_sets, mask, __ATOMIC_RELAXED);
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next)
-        if (!t->finished && !t->cpu_sets) tt_thread_apply_affinity(t);
-    pthread_mutex_unlock(&tt_threads_lock);
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (!t->finished && !t->cpu_sets) tt_thread_apply_affinity(t);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetProcessDefaultCpuSets(HANDLE process, ULONG *ids, ULONG count, ULONG *required)
@@ -1101,10 +1103,11 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     if (count) {
         if (thread_sets.size() > 64) {
             std::unordered_set<uint64_t> live;
-            pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *lt = tt_threads; lt; lt = lt->next)
-                if (!lt->finished) live.insert(lt->serial);
-            pthread_mutex_unlock(&tt_threads_lock);
+            {
+                tt::ScopedRdLock rlk(tt_threads_lock);
+                for (tt_thread *lt = tt_threads; lt; lt = lt->next)
+                    if (!lt->finished) live.insert(lt->serial);
+            }
             for (auto it = thread_sets.begin(); it != thread_sets.end(); )
                 if (live.find(it->first) == live.end()) it = thread_sets.erase(it);
                 else ++it;

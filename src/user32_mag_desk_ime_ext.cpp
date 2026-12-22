@@ -7,6 +7,7 @@
  * = 55 exports total.
  */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include "util/guest_probe.h"
 #include "proclist.h"
 #include "util/k32_alloc.h"
@@ -333,28 +334,26 @@ static uint64_t find_live_thread_serial(DWORD tid)
 {
     if (tid == 0) return tt_ensure_thread()->serial;
     uint64_t ser = 0;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)t->tid == tid && !t->finished) {
             ser = t->serial;
             break;
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return ser;
 }
 
 static bool is_thread_serial_live(uint64_t ser)
 {
     bool live = false;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->serial == ser && !t->finished) {
             live = true;
             break;
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return live;
 }
 

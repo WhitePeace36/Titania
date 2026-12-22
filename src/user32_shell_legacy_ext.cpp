@@ -5,6 +5,7 @@
  * and OneCore Transform/ICS/SET/SoftModalMessageBox/Diagnostics (8).
  */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include "util/guest_probe.h"
 #include "proclist.h"
 #include "nls.h"
@@ -1334,15 +1335,16 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
     tt_thread *target = nullptr;
     std::vector<tt_thread *> live_threads;
 
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        if (!t->finished) {
-            tt_thread_ref(t);
-            live_threads.push_back(t);
-            if ((DWORD)t->tid == tid) target = t;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (!t->finished) {
+                tt_thread_ref(t);
+                live_threads.push_back(t);
+                if ((DWORD)t->tid == tid) target = t;
+            }
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
 
     HWND found = nullptr;
     if (!target) {
@@ -1379,15 +1381,16 @@ static WINAPI BOOL tt_IsThreadMessageQueueAttached(DWORD dwThreadId)
     bool found = false;
     struct tt_msgq *q = nullptr;
 
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        if (!t->finished && (DWORD)t->tid == tid) {
-            found = true;
-            q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-            break;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (!t->finished && (DWORD)t->tid == tid) {
+                found = true;
+                q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
 
     if (!found) {
         tt_set_last_error(U32_ERR_INVALID_THREAD_ID);

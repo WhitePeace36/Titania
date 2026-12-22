@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
@@ -22,7 +23,11 @@ WCHAR *tt_cmdline_w;
 int tt_argc;
 char **tt_argv;                 /* Windows-style argv (argv[0] = C:\... or Z:\... path) */
 tt_thread *tt_threads;
-pthread_mutex_t tt_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP
+pthread_rwlock_t tt_threads_lock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;
+#else
+pthread_rwlock_t tt_threads_lock = PTHREAD_RWLOCK_INITIALIZER;
+#endif
 
 /* With TITANIA_DEBUG every log line starts with the monotonic clock, "SSSSSSSS.mmm " (13 bytes, fixed width), so a
  * hang shows as a gap and a quick exit does not. CLOCK_MONOTONIC itself, not a per-process zero: the processes of a
@@ -855,7 +860,7 @@ static size_t live_teb_hwm;
 void tt_thread_list_add(tt_thread *t)
 {
     uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedWrLock wlk(tt_threads_lock);
     t->next = tt_threads; tt_threads = t;
     if (teb) {
         for (size_t i = 0; i < LIVE_TEB_MAX; i++) {
@@ -867,7 +872,6 @@ void tt_thread_list_add(tt_thread *t)
             }
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 
 /* Threads that have ended and whose thread object still exists (open handles, waits): OpenThread finds them by
@@ -879,7 +883,7 @@ void tt_process::thread_list_remove(tt_thread *t)
     DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
     dead_tid_record(tid, t->exit_code);
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedWrLock wlk(tt_threads_lock);
     for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
         *pp = t->next;
         t->next = NULL;
@@ -896,7 +900,6 @@ void tt_process::thread_list_remove(tt_thread *t)
         while (live_teb_hwm > 0 && !live_tebs[live_teb_hwm - 1].teb)
             __atomic_store_n(&live_teb_hwm, live_teb_hwm - 1, __ATOMIC_RELEASE);
     }
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 
 bool tt_process::tt_thread_dead_exit_code(DWORD tid, DWORD *code)
@@ -952,10 +955,11 @@ void tt_thread_object_destroy(tt_object *o)
         o->u.thread.proc = NULL;
         return;
     }
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->next = NULL; break; }
-    if (t->handle_obj == o) t->handle_obj = NULL;
-    pthread_mutex_unlock(&tt_threads_lock);
+    {
+        tt::ScopedWrLock wlk(tt_threads_lock);
+        for (tt_thread **pp = &ended_threads; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->next = NULL; break; }
+        if (t->handle_obj == o) t->handle_obj = NULL;
+    }
     o->u.thread.t = NULL;
     tt_thread_unref(t);   /* the object's */
 }
@@ -964,30 +968,30 @@ tt_object *tt_thread_object_by_id(DWORD tid)
 {
     tt_object *obj = NULL;
     if (!tid) return NULL;
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t && !obj; t = t->next)
-        if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); }
-    /* an ended one (a running thread may have its ID again: that one was found above). Its object may be on its
-     * way out: a reference only while one is left (the object is not reused before tt_thread_object_destroy
-     * has taken this lock). */
-    for (tt_thread *t = ended_threads; t && !obj; t = t->next) {
-        if ((DWORD)t->tid != tid || !t->handle_obj) continue;
-        int n = __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE);
-        while (n > 0 && !__atomic_compare_exchange_n(&t->handle_obj->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
-        if (n > 0) obj = t->handle_obj;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t && !obj; t = t->next)
+            if ((DWORD)t->tid == tid && t->handle_obj) { obj = t->handle_obj; __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL); }
+        /* an ended one (a running thread may have its ID again: that one was found above). Its object may be on its
+         * way out: a reference only while one is left (the object is not reused before tt_thread_object_destroy
+         * has taken this lock). */
+        for (tt_thread *t = ended_threads; t && !obj; t = t->next) {
+            if ((DWORD)t->tid != tid || !t->handle_obj) continue;
+            int n = __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE);
+            while (n > 0 && !__atomic_compare_exchange_n(&t->handle_obj->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+            if (n > 0) obj = t->handle_obj;
+        }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return obj;
 }
 void tt_thread_enum_tids(std::vector<DWORD> &out)
 {
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t->tid) out.push_back((DWORD)t->tid);
     for (tt_thread *t = ended_threads; t; t = t->next)
         if (t->tid && t->handle_obj && __atomic_load_n(&t->handle_obj->refs, __ATOMIC_ACQUIRE) > 0)
             out.push_back((DWORD)t->tid);
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 
 /* A thread's memory is one mapping, [guard][host syscall stack (x64)][signal alt stack][TEB]
@@ -1276,10 +1280,9 @@ tt_thread *tt_thread_setup(void *sb, void *sl)
 void tt_process_update_wow64_transition(void *fn)
 {
     if (!fn) return;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t->teb) __atomic_store_n((void **)(t->teb + 0xC0), fn, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 #endif
 

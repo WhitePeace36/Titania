@@ -3235,6 +3235,7 @@ if have_dll d3d11.dll && have_dll dxgi.dll; then
     run "wave_bu_dev_gfx_sys_1439 (Wave BU 1439: Direct2D cross-factory D2DERR_WRONG_FACTORY isolation on shared ID3D11Device across CopyFromBitmap/CopyFromRenderTarget/DrawBitmap/SetTarget/CommandList/DrawGeometryRealization/PushLayer)" "TEST_WAVE_BU_DEV_GFX_SYS_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_bu_dev_gfx_sys_1439.exe
 else skip wave_bu_dev_gfx_sys_1439 "set TITANIA_DLL_PATH to a DXVK build"; fi
 run "wave_bv_reg_stdctrls_1439 (Wave BV 1439: ComboBox/Edit WM_SETFOCUS/EN_SETFOCUS/EM_SETSEL/WM_CTLCOLOREDIT ordering, 0x0167 CBEC_KILLCOMBOFOCUS + WM_LBUTTONUP/CBN_SELENDCANCEL, WM_SETREDRAW forwarding & WM_SETTEXT EN_UPDATE/EN_CHANGE suppression)" "TEST_WAVE_BV_REG_STDCTRLS_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_bv_reg_stdctrls_1439.exe
+run "wave_bs_threads_rwlock_1439 (Wave BS 1439: tt_threads_lock pthread_rwlock_t concurrent readers/writers/affinity/toolhelp/sysinfo/tls/user32/suspend stress)" "TEST_WAVE_BS_THREADS_RWLOCK_1439 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_wave_bs_threads_rwlock_1439.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

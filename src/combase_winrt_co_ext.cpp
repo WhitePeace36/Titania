@@ -26,6 +26,7 @@
  *      ReleaseFuncDescs, SetCleanupFlag
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "winrt.h"
 #include "com.h"
 #include "util/guest_probe.h"
@@ -1022,11 +1023,10 @@ static uint64_t serial_for_tid(DWORD tid)
 {
     if (!tid || tid == current_tid()) return tt_issuer();
     uint64_t s = 0;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)t->tid == tid) { s = t->serial; break; }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return s;
 }
 
@@ -1035,11 +1035,10 @@ static uint64_t serial_for_teb(uintptr_t teb_addr)
     if (!teb_addr) return 0;
     if (tt_thread_has_teb() && (uintptr_t)tt_teb() == teb_addr) return tt_issuer();
     uint64_t s = 0;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((uintptr_t)t->teb == teb_addr) { s = t->serial; break; }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return s;
 }
 

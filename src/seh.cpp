@@ -4911,10 +4911,9 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
 }
 void tt_dump_thread_stacks(void)
 {
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (!t->finished) syscall(SYS_tgkill, getpid(), t->tid, SIG_STACKDUMP);
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 
 void tt_seh_init(void)

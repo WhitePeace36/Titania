@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/com_alloc.h"
@@ -1100,15 +1101,16 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
         if (is_self) {
             struct th_snap { DWORD tid; void *teb, *start; ULONG_PTR aff; int prio; WORD susp; };
             std::vector<th_snap> list;
-            pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) continue;
-                int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
-                WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
-                void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
-                list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
+            {
+                tt::ScopedRdLock rlk(tt_threads_lock);
+                for (tt_thread *t = tt_threads; t; t = t->next) {
+                    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) continue;
+                    int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
+                    WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
+                    void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+                    list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
+                }
             }
-            pthread_mutex_unlock(&tt_threads_lock);
             std::reverse(list.begin(), list.end());   /* tt_threads is LIFO: creation order, as PssWalkSnapshot's */
 
             DWORD my_tid = tt_thread_has_teb() ? tt_thread_id(tt_current()) : 0;
@@ -1798,9 +1800,10 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             if (o.pid == self_pid) {
                 q.th32ParentProcessID = (DWORD)tt_parent_pid();
                 if (tt_main_module && tt_main_module->win_path) copy_wstr(q.szExeFile, base_name(tt_main_module->win_path), 260);
-                pthread_mutex_lock(&tt_threads_lock);
-                for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) q.cntThreads++;
-                pthread_mutex_unlock(&tt_threads_lock);
+                {
+                    tt::ScopedRdLock rlk(tt_threads_lock);
+                    for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) q.cntThreads++;
+                }
                 continue;
             }
             DWORD handles; q.cntThreads = (DWORD)tt_process_threads(o, &handles).size();
@@ -1848,21 +1851,22 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             DWORD handles;
             for (DWORD tid : tt_process_threads(o, &handles)) theirs.push_back({ tid, o.pid });
         }
-        pthread_mutex_lock(&tt_threads_lock);
-        size_t n = theirs.size(); for (tt_thread *t = tt_threads; t; t = t->next) n++;
-        s->threads = (THREADENTRY32_ *)calloc(n ? n : 1, sizeof *s->threads);
-        if (!s->threads) {
-            pthread_mutex_unlock(&tt_threads_lock);
-            snapshot_destroy(s);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return (HANDLE)(LONG_PTR)-1;
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            size_t n = theirs.size(); for (tt_thread *t = tt_threads; t; t = t->next) n++;
+            s->threads = (THREADENTRY32_ *)calloc(n ? n : 1, sizeof *s->threads);
+            if (!s->threads) {
+                rlk.unlock();
+                snapshot_destroy(s);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return (HANDLE)(LONG_PTR)-1;
+            }
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if (t->finished) continue;
+                THREADENTRY32_ &e = s->threads[s->nthreads++];
+                e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
+            }
         }
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (t->finished) continue;
-            THREADENTRY32_ &e = s->threads[s->nthreads++];
-            e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
-        }
-        pthread_mutex_unlock(&tt_threads_lock);
         std::reverse(s->threads, s->threads + s->nthreads);   /* tt_threads is LIFO; expose in creation order (main thread first) */
         for (auto &x : theirs) {
             THREADENTRY32_ &e = s->threads[s->nthreads++];

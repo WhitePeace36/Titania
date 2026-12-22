@@ -1,5 +1,6 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -414,11 +415,10 @@ static uint64_t find_live_thread_serial_kbd(DWORD tid)
 {
     if (tid == 0) return tt_ensure_thread()->serial;
     uint64_t ser = 0;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)t->tid == tid && !t->finished) { ser = t->serial; break; }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return ser;
 }
 static HANDLE thread_hkl_get(uint64_t ser)

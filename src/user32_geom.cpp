@@ -1,5 +1,6 @@
 /* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include <unordered_map>
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
@@ -1441,7 +1442,7 @@ static HWND thread_active_load_raw(DWORD tid)
 {
     if (!tid) return NULL;
     HWND res = NULL;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
@@ -1451,7 +1452,6 @@ static HWND thread_active_load_raw(DWORD tid)
             break;
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return res;
 }
 static HWND thread_active_get(DWORD tid)
@@ -1471,7 +1471,7 @@ static HWND thread_active_get(DWORD tid)
 static void thread_active_set(DWORD tid, HWND h)
 {
     if (!tid) return;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
@@ -1481,7 +1481,6 @@ static void thread_active_set(DWORD tid, HWND h)
             break;
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach)
 {

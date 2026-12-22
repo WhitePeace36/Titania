@@ -8155,3 +8155,12 @@ src/d2d1_target.cpp            ^(wave_bu_dev_gfx_sys_1439|d2d1)\b
 tests/test_wave_bu_dev_gfx_sys_1439.c ^wave_bu_dev_gfx_sys_1439\b
 src/stdctrls.cpp               ^(wave_bv_reg_stdctrls_1439|combobox|comctl32|wave_1305_edit_gdi_conformance)\b
 tests/test_wave_bv_reg_stdctrls_1439.c ^wave_bv_reg_stdctrls_1439\b
+include/titania.h              ^wave_bs_threads_rwlock_1439\b
+src/process.cpp                ^(wave_bs_threads_rwlock_1439|threads|process)\b
+src/process_thread.cpp         ^(wave_bs_threads_rwlock_1439|threads|process)\b
+src/kernel32_ext.cpp           ^(wave_bs_threads_rwlock_1439|kernelext)\b
+src/ntdll.cpp                  ^(wave_bs_threads_rwlock_1439|ntdll)\b
+src/sync.cpp                   ^(wave_bs_threads_rwlock_1439|threads|sync)\b
+src/user32_msg.cpp             ^(wave_bs_threads_rwlock_1439|msgqueue)\b
+src/user32_window.cpp          ^(wave_bs_threads_rwlock_1439|window)\b
+tests/test_wave_bs_threads_rwlock_1439.c ^wave_bs_threads_rwlock_1439\b

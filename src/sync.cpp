@@ -5757,20 +5757,21 @@ static WINAPI DWORD tt_TlsAlloc(void)
             tls_bit_set(i, true);
             pthread_mutex_unlock(&tls_lock);
             /* new slots start out zero in every thread */
-            pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
-                if (!teb) continue;
-                void *zero = NULL;
-                if (i < TLS_MINIMUM_AVAILABLE) {
-                    tt_poke_copy((void **)(teb + TEB_TlsSlots) + i, &zero, sizeof zero);
-                } else {
-                    void *exp = NULL;
-                    if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
-                        tt_poke_copy((void **)exp + (i - TLS_MINIMUM_AVAILABLE), &zero, sizeof zero);
+            {
+                tt::ScopedRdLock rlk(tt_threads_lock);
+                for (tt_thread *t = tt_threads; t; t = t->next) {
+                    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+                    if (!teb) continue;
+                    void *zero = NULL;
+                    if (i < TLS_MINIMUM_AVAILABLE) {
+                        tt_poke_copy((void **)(teb + TEB_TlsSlots) + i, &zero, sizeof zero);
+                    } else {
+                        void *exp = NULL;
+                        if (tt_peek_ptr(teb + TEB_TlsExpansionSlots, &exp) && exp)
+                            tt_poke_copy((void **)exp + (i - TLS_MINIMUM_AVAILABLE), &zero, sizeof zero);
+                    }
                 }
             }
-            pthread_mutex_unlock(&tt_threads_lock);
             return i;
         }
     pthread_mutex_unlock(&tls_lock);

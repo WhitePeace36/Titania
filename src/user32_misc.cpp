@@ -230,11 +230,10 @@ uint64_t find_live_thread_serial_desk(DWORD tid)
 {
     if (tid == 0) return 0;
     uint64_t ser = 0;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((DWORD)t->tid == tid && !t->finished) { ser = t->serial; break; }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return ser;
 }
 HANDLE thread_desktop_locked(uint64_t ser)
@@ -2502,14 +2501,13 @@ struct GUITHREADINFO_ { DWORD cbSize, flags; HWND hwndActive, hwndFocus, hwndCap
 static bool thread_exists(DWORD tid)
 {
     if (!tid) return false;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     bool found = false;
     for (tt_thread *t = tt_threads; t && !found; t = t->next) {
         found = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid
                 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)
                 && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) != &dead_queue;
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return found;
 }
 static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
@@ -2660,7 +2658,7 @@ void tt_user_attach_thread_exit(DWORD tid) { tt_user32::attach_thread_exit(tid);
 static bool thread_has_queue(DWORD tid)
 {
     if (!tid) return false;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     bool found = false;
     for (tt_thread *t = tt_threads; t && !found; t = t->next) {
         if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid &&
@@ -2669,7 +2667,6 @@ static bool thread_has_queue(DWORD tid)
             found = (q != nullptr && q != &dead_queue);
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return found;
 }
 extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach);

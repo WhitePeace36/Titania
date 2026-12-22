@@ -1,6 +1,7 @@
 /* process_thread.cpp: priorities and affinity, thread descriptions, ExitProcess/TerminateProcess/TerminateThread,
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
+#include "util/rwlock.h"
 #include "util/str_conv.h"
 #include "proclist.h"
 #include "nt_hook_call.h"
@@ -219,28 +220,29 @@ static void set_affinity(DWORD_PTR m)
     std::vector<pid_t> win_tids;
     win_tids.reserve(64);
     pthread_mutex_lock(&host_affinity_lock);
-    pthread_mutex_lock(&tt_threads_lock);
-    proc_affinity = m;
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        t->affinity = m;
-        apply_thread(t);   /* Windows: every thread gets the mask */
-        pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-        if (tid > 0) win_tids.push_back(tid);
+    {
+        tt::ScopedWrLock wlk(tt_threads_lock);
+        proc_affinity = m;
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            t->affinity = m;
+            apply_thread(t);   /* Windows: every thread gets the mask */
+            pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+            if (tid > 0) win_tids.push_back(tid);
+        }
+        uint64_t pm = process_mask();
+        had = host_affinity_applied;
+        last = host_set;
+        if (pm != system_mask()) {
+            CPU_ZERO(&use);
+            for (unsigned i = 0; i < 64; i++)
+                if (pm >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &use); }
+            if (CPU_COUNT(&use)) { host_affinity_applied = true; host_set = use; do_host = true; }
+        } else if (had && startup) {
+            use = *startup;
+            host_affinity_applied = false;
+            do_host = true;
+        }
     }
-    uint64_t pm = process_mask();
-    had = host_affinity_applied;
-    last = host_set;
-    if (pm != system_mask()) {
-        CPU_ZERO(&use);
-        for (unsigned i = 0; i < 64; i++)
-            if (pm >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &use); }
-        if (CPU_COUNT(&use)) { host_affinity_applied = true; host_set = use; do_host = true; }
-    } else if (had && startup) {
-        use = *startup;
-        host_affinity_applied = false;
-        do_host = true;
-    }
-    pthread_mutex_unlock(&tt_threads_lock);
     if (do_host) apply_host_threads_unlocked(startup, had, last, use, win_tids);
     pthread_mutex_unlock(&host_affinity_lock);
 }
@@ -464,11 +466,12 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
     }
     DWORD_PTR mask = ga->Mask;
     if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = tt_thread_get_affinity(t); }
-    pthread_mutex_lock(&tt_threads_lock);
-    if (mask & ~process_mask()) proc_affinity = 0;   /* every CPU of the group */
-    t->affinity = mask ? mask : process_mask();
-    apply_thread(t);
-    pthread_mutex_unlock(&tt_threads_lock);
+    {
+        tt::ScopedWrLock wlk(tt_threads_lock);
+        if (mask & ~process_mask()) proc_affinity = 0;   /* every CPU of the group */
+        t->affinity = mask ? mask : process_mask();
+        apply_thread(t);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
@@ -860,13 +863,14 @@ bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
 {
     if (tid <= 0) return false;
     bool stopped = true;   /* no such thread any more: it ended holding the lock */
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next)
-        if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid) {
-            stopped = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || (suspended_too && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0);
-            break;
-        }
-    pthread_mutex_unlock(&tt_threads_lock);
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid) {
+                stopped = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || (suspended_too && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0);
+                break;
+            }
+    }
     return stopped;
 }
 /* The end of the process for every way out: ExitProcess after the DLLs were detached, TerminateProcess on the
@@ -1001,15 +1005,16 @@ static void reclaim_abandoned_loader_lock(void)
     pid_t me = (pid_t)syscall(SYS_gettid);
     if (owner <= 0 || owner == me) return;
     bool dead_win_thread = false;
-    pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) {
-            dead_win_thread = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
-                              !__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST);
-            break;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) {
+                dead_win_thread = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                                  !__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST);
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     if (dead_win_thread) {
         extern void tt_loader_reset_abandoned_lock(void);
         tt_loader_reset_abandoned_lock();
@@ -1070,11 +1075,10 @@ void tt_terminate_other_threads(UINT code)
     if (locked) pthread_mutex_unlock(&tt_loader_lock);
     else reclaim_abandoned_loader_lock();
     /* they no longer keep the process alive: it ends when the caller does */
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     tt_thread *self = tt_current();
     for (tt_thread *t = tt_threads; t; t = t->next)
         if (t != self && t->finished && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL)) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
-    pthread_mutex_unlock(&tt_threads_lock);
 }
 /* A debug event: every other program thread stops while the debugger looks at it (Windows freezes the process), all
  * signalled first and waited for afterwards (as terminate_other_threads). Callable without a TEB (the debug port's
@@ -1092,26 +1096,28 @@ void tt_freeze_others(void)
     pending_stop *stops = stack_stops;
     size_t cap = 64, k = 0;
     pthread_mutex_lock(&suspend_lock);
-    pthread_mutex_lock(&tt_threads_lock);
-    __atomic_store_n(&dbg_freeze, 1, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (store before the tids are read; freeze_gate: the other way round) */
-    size_t n = 0;
-    for (tt_thread *t = tt_threads; t; t = t->next) n++;
-    if (n > cap) {
-        pending_stop *heap_stops = (pending_stop *)malloc(n * sizeof *heap_stops);
-        if (heap_stops) { stops = heap_stops; cap = n; }
+    uint64_t signalled;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        __atomic_store_n(&dbg_freeze, 1, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (store before the tids are read; freeze_gate: the other way round) */
+        size_t n = 0;
+        for (tt_thread *t = tt_threads; t; t = t->next) n++;
+        if (n > cap) {
+            pending_stop *heap_stops = (pending_stop *)malloc(n * sizeof *heap_stops);
+            if (heap_stops) { stops = heap_stops; cap = n; }
+        }
+        signalled = tt_monotonic_100ns();
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            /* (not started: freeze_gate stops it when it does) */
+            if (t == self || t->finished || t->dbg_frozen || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;
+            uint32_t gen;
+            bool stop = suspend_begin(t, &gen);
+            if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
+            t->dbg_frozen = 1;
+            if (stop && k < cap) { tt_thread_ref(t); stops[k].t = t; stops[k++].gen = gen; }
+        }
     }
-    uint64_t signalled = tt_monotonic_100ns();
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        /* (not started: freeze_gate stops it when it does) */
-        if (t == self || t->finished || t->dbg_frozen || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;
-        uint32_t gen;
-        bool stop = suspend_begin(t, &gen);
-        if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
-        t->dbg_frozen = 1;
-        if (stop && k < cap) { tt_thread_ref(t); stops[k].t = t; stops[k++].gen = gen; }
-    }
-    pthread_mutex_unlock(&tt_threads_lock);
     for (size_t i = 0; i < k; i++) {
         suspend_wait(stops[i].t, stops[i].gen, signalled, 0);
         tt_thread_unref(stops[i].t);
@@ -1122,14 +1128,15 @@ void tt_freeze_others(void)
 void tt_unfreeze(void)
 {
     pthread_mutex_lock(&suspend_lock);
-    pthread_mutex_lock(&tt_threads_lock);
-    __atomic_store_n(&dbg_freeze, 0, __ATOMIC_SEQ_CST);
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        if (!t->dbg_frozen) continue;
-        t->dbg_frozen = 0;
-        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 && __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        __atomic_store_n(&dbg_freeze, 0, __ATOMIC_SEQ_CST);
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (!t->dbg_frozen) continue;
+            t->dbg_frozen = 0;
+            if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 && __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+        }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     pthread_mutex_unlock(&suspend_lock);
 }
 /* a thread on its way to its start routine while the process is frozen: it waits here, before anything of the program
@@ -1182,33 +1189,35 @@ static void terminate_other_threads(UINT code, bool teardown)
     target_ref *targets = stack_targets;
     size_t scap = 64, tcap = 64, nstops = 0, ntargets = 0;
     pthread_mutex_lock(&suspend_lock);
-    pthread_mutex_lock(&tt_threads_lock);
-    /* All of them are signalled first and waited for afterwards outside tt_threads_lock. */
-    size_t total = 0;
-    for (tt_thread *t = tt_threads; t; t = t->next) total++;
-    if (total > scap) {
-        if (pending_stop *hs = (pending_stop *)malloc(total * sizeof *hs)) { stops = hs; scap = total; }
-        if (target_ref *ht = (target_ref *)malloc(total * sizeof *ht)) { targets = ht; tcap = total; }
-    }
-    uint64_t signalled = tt_monotonic_100ns();
-    for (tt_thread *t = tt_threads; t; t = t->next) {
-        if (t == self || t->finished) continue;
-        if (ntargets < tcap) {
-            tt_object *obj = t->handle_obj;
-            if (obj) __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL);
-            tt_thread_ref(t);
-            targets[ntargets++] = { t, obj, false };
+    uint64_t signalled;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        /* All of them are signalled first and waited for afterwards outside tt_threads_lock. */
+        size_t total = 0;
+        for (tt_thread *t = tt_threads; t; t = t->next) total++;
+        if (total > scap) {
+            if (pending_stop *hs = (pending_stop *)malloc(total * sizeof *hs)) { stops = hs; scap = total; }
+            if (target_ref *ht = (target_ref *)malloc(total * sizeof *ht)) { targets = ht; tcap = total; }
         }
-        if (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
-        if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
-        uint32_t gen;
-        if (nstops < scap && suspend_begin(t, &gen) && suspend_signal(t)) {
-            tt_thread_ref(t);
-            stops[nstops].t = t;
-            stops[nstops++].gen = gen;
+        signalled = tt_monotonic_100ns();
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t == self || t->finished) continue;
+            if (ntargets < tcap) {
+                tt_object *obj = t->handle_obj;
+                if (obj) __atomic_add_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL);
+                tt_thread_ref(t);
+                targets[ntargets++] = { t, obj, false };
+            }
+            if (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
+            if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
+            uint32_t gen;
+            if (nstops < scap && suspend_begin(t, &gen) && suspend_signal(t)) {
+                tt_thread_ref(t);
+                stops[nstops].t = t;
+                stops[nstops++].gen = gen;
+            }
         }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     for (size_t i = 0; i < nstops; i++) {
         suspend_wait(stops[i].t, stops[i].gen, signalled, signalled);
         tt_thread_unref(stops[i].t);
@@ -1429,13 +1438,12 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
 uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
 {
     uint32_t n = 0, i = 0;
-    pthread_mutex_lock(&tt_threads_lock);
+    tt::ScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t && n < max; t = t->next) {
         if (t->finished || !t->tid || !t->teb) continue;
         if (i++ < skip) continue;
         e[n].tid = (uint32_t)t->tid; e[n].pad = 0; e[n].teb = (uint64_t)(uintptr_t)t->teb; n++;
     }
-    pthread_mutex_unlock(&tt_threads_lock);
     return n;
 }
 /* The ideal processor: a scheduling hint Linux has no equivalent of, kept per thread so the calls report it back.

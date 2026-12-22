@@ -1353,7 +1353,7 @@ tt_thread *tt_ensure_thread(void);
 bool tt_thread_has_teb(void);   /* async-signal-safe */                                /* for foreign host threads calling into PE code */
 void tt_thread_list_add(tt_thread *t);
 extern tt_thread *tt_threads;
-extern pthread_mutex_t tt_threads_lock;
+extern pthread_rwlock_t tt_threads_lock;
 void __attribute__((noreturn)) tt_exit_process(int code);
 /* libc's siglongjmp, never the executable's own (syscall.cpp: that one is for host libraries; inside Titania's signal
  * handlers it would give up a resume slot still in use). Async-signal-safe. */

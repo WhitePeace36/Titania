@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include <unordered_map>
 #include <unordered_set>
 extern "C" void tt_clear_real_class(HWND);
@@ -339,11 +340,12 @@ static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void 
     if (!fn) { tt_set_last_error(1427 /* ERROR_INVALID_FILTER_PROC */); return NULL; }
     if (idthread && (!idproc || idproc == tt_self_pid())) {
         bool live = false;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if ((DWORD)t->tid == idthread && !t->finished) { live = true; break; }
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if ((DWORD)t->tid == idthread && !t->finished) { live = true; break; }
+            }
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         if (!live) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return NULL; }
     }
     tt_wehook *k = (tt_wehook *)calloc(1, sizeof *k);
@@ -3115,14 +3117,15 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
     if (list.empty()) foreign_thread_toplevels(tid, list);   /* a thread of another process */
     if (list.empty()) {
         bool valid = false;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-                struct tt_msgq *mq = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
-                if (mq && mq != &dead_queue) { valid = true; break; }
+        {
+            tt::ScopedRdLock rlk(tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next) {
+                if ((DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+                    struct tt_msgq *mq = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+                    if (mq && mq != &dead_queue) { valid = true; break; }
+                }
             }
         }
-        pthread_mutex_unlock(&tt_threads_lock);
         return valid ? TRUE : FALSE;
     }
     for (size_t i = 0; i < list.size(); i++) if ((i < local ? tt_window_get(list[i]) != NULL : tt_xwin_owner(list[i], NULL) != 0) && !fn(list[i], lp)) return FALSE;

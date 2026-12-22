@@ -12,6 +12,7 @@
  *
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
 #include "user32_internal.h"
+#include "util/rwlock.h"
 #include "proclist.h"
 #include <deque>
 
@@ -331,11 +332,13 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
 /* the thread of this process with that id, pinned (hooks keep the pointer); NULL: none */
 static tt_thread *thread_by_id(DWORD tid, bool pin = true)
 {
-    pthread_mutex_lock(&tt_threads_lock);
-    tt_thread *t = tt_threads;
-    while (t && ((DWORD)t->tid != tid || t->finished)) t = t->next;
-    if (t && pin) tt_thread_ref(t);
-    pthread_mutex_unlock(&tt_threads_lock);
+    tt_thread *t;
+    {
+        tt::ScopedRdLock rlk(tt_threads_lock);
+        t = tt_threads;
+        while (t && ((DWORD)t->tid != tid || t->finished)) t = t->next;
+        if (t && pin) tt_thread_ref(t);
+    }
     if (t && pin) { tt_thread_pin(t); tt_thread_unref(t); }
     return t;
 }
