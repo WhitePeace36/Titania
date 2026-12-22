@@ -60,7 +60,7 @@ struct pt_provider {
     tt_wstr printer_name;
     DWORD version = 1;
 #if !TT_64
-    pthread_t owner_thread = 0;
+    uint64_t owner_serial = 0;
 #endif
 };
 
@@ -536,7 +536,7 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
     p->printer_name = d.name;
     p->version = 1;
 #if !TT_64
-    p->owner_thread = pthread_self();
+    p->owner_serial = tt_issuer();
 #endif
     { tt::ScopedLock g(pt_mu); pt_providers.insert(p); }
     *provider = p;
@@ -562,8 +562,9 @@ static WINAPI HRESULT tt_PTCloseProvider(void *provider)
     if (it == pt_providers.end()) return HR_E_HANDLE;
 #if !TT_64
     /* Win11 26100 WoW64 (32-bit prntvpt -> splwow64) rejects cross-thread PTCloseProvider with E_HANDLE;
-     * native x86_64 prntvpt allows cross-thread close (S_OK). */
-    if (!pthread_equal((*it)->owner_thread, pthread_self())) return HR_E_HANDLE;
+     * native x86_64 prntvpt allows cross-thread close (S_OK). Use monotonic tt_issuer() to avoid pthread_t ABA. */
+    uint64_t cur = tt_issuer();
+    if (!(*it)->owner_serial || (*it)->owner_serial != cur) return HR_E_HANDLE;
 #endif
     delete *it;
     pt_providers.erase(it);

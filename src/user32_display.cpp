@@ -372,15 +372,19 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
         if (orient == 1 || orient == 3) { int t = w; w = h; h = t; }
     }
     constexpr size_t disp_sz = offsetof(DEVMODEW, dmICMMethod);
-    WORD orig_sz = dm->dmSize;
+    NTSTATUS pst = 0;
+    WORD orig_sz = 0;
+    size_t write_sz = disp_sz;
+    if (clamp_dm_size) {
+        if (!tt_probe_read_range(&dm->dmSize, sizeof(WORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        orig_sz = dm->dmSize;
+        if (orig_sz > 0 && orig_sz < disp_sz) write_sz = orig_sz;
+    }
+    if (!tt_probe_write_range(dm, write_sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DEVMODEW tmp = {};
     fill_devmode(&tmp, mon, w, h, bpp, orient);
-    if (clamp_dm_size && orig_sz > 0 && orig_sz < disp_sz) {
-        tmp.dmSize = orig_sz;
-        memcpy(dm, &tmp, orig_sz);
-    } else {
-        memcpy(dm, &tmp, disp_sz);
-    }
+    if (write_sz < disp_sz) tmp.dmSize = orig_sz;
+    memcpy(dm, &tmp, write_sz);
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags) { return enum_display_settings_w(dev, idx, dm, flags, true); }
@@ -393,18 +397,22 @@ static BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD f
     BOOL ok = enum_display_settings_w(w, idx, &d, flags, false); free(w);
     if (!ok) return FALSE;
     constexpr size_t disp_sz = offsetof(DEVMODEA, dmICMMethod);
-    WORD orig_sz = dm->dmSize;
+    NTSTATUS pst = 0;
+    WORD orig_sz = 0;
+    size_t write_sz = disp_sz;
+    if (clamp_dm_size) {
+        if (!tt_probe_read_range(&dm->dmSize, sizeof(WORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        orig_sz = dm->dmSize;
+        if (orig_sz > 0 && orig_sz < disp_sz) write_sz = orig_sz;
+    }
+    if (!tt_probe_write_range(dm, write_sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DEVMODEA tmp = {};
     tmp.dmSpecVersion = d.dmSpecVersion; tmp.dmDriverVersion = d.dmDriverVersion; tmp.dmSize = (WORD)disp_sz;
     tt_utf16_to_acp(d.dmDeviceName, -1, tmp.dmDeviceName, 32);
     tmp.dmDisplayOrientation = d.dmDisplayOrientation;
     tmp.dmFields = d.dmFields; tmp.dmPosition = d.dmPosition; tmp.dmBitsPerPel = d.dmBitsPerPel; tmp.dmPelsWidth = d.dmPelsWidth; tmp.dmPelsHeight = d.dmPelsHeight; tmp.dmDisplayFrequency = d.dmDisplayFrequency;
-    if (clamp_dm_size && orig_sz > 0 && orig_sz < disp_sz) {
-        tmp.dmSize = orig_sz;
-        memcpy(dm, &tmp, orig_sz);
-    } else {
-        memcpy(dm, &tmp, disp_sz);
-    }
+    if (write_sz < disp_sz) tmp.dmSize = orig_sz;
+    memcpy(dm, &tmp, write_sz);
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags) { return enum_display_settings_a(dev, idx, dm, flags, true); }
