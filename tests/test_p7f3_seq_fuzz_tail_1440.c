@@ -44,6 +44,7 @@ static int g_fails = 0;
 static int g_checks = 0;
 static int g_diff_log = 0;
 static int g_heavy = 0;
+static int g_is_wine_or_titania = 0;
 static uint64_t g_total_steps = 0;
 static WCHAR g_tmp_root[MAX_PATH];
 static char  g_tmp_root_a[MAX_PATH];
@@ -658,6 +659,8 @@ static DynApis g_api;
 
 static void init_dyn_apis(void)
 {
+    HMODULE hnt = GetModuleHandleA("ntdll.dll");
+    g_is_wine_or_titania = (hnt && GetProcAddress(hnt, "wine_get_version") != NULL) ? 1 : 0;
     HMODULE m;
     m = LoadLibraryA("xmllite.dll");
     LOAD_FN(m, CreateXmlReader, "CreateXmlReader");
@@ -1936,7 +1939,7 @@ static void run_pool_ent_seed(uint64_t seed, int fixed_steps,
                         IWbemClassObject *obj = NULL; ULONG got = 0;
                         HRESULT nhr = IEnumWbemClassObject_Next(wmi_en, WBEM_INFINITE, 1, &obj, &got);
                         CHECK((SUCCEEDED(nhr) && got == 1 && obj != NULL) ||
-                              (nhr == (HRESULT)0x80041003 /* WBEM_E_ACCESS_DENIED */ && got == 0 && obj == NULL),
+                              (!g_is_wine_or_titania && nhr == (HRESULT)0x80041003 /* WBEM_E_ACCESS_DENIED */ && got == 0 && obj == NULL),
                               "ent seed=%llu step=%d WMI Next[%d] hr=0x%08lx got=%lu",
                               (unsigned long long)seed, step, qi, (unsigned long)nhr, (unsigned long)got);
                         if (obj) IWbemClassObject_Release(obj);
