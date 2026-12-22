@@ -1,7 +1,7 @@
 # Titania Master Execution Roadmap
 
 > **Source of truth** for Titania's phased roadmap toward complete Windows 11 (`10.0.26100`) user-mode compatibility on Linux (pure Wayland + PipeWire).  
-> Updated **2026-12-22** (HEAD `1c242d02d`, Phases 1–6 & 7.1/7.4/7.5 Done — Phase 7.2 Win11 CI Diff/TSan & 7.3 Hunt-7 Active).
+> Updated **2026-12-22** (HEAD `9c14151bd`, Phases 1–6 & 7.1/7.2/7.4/7.5 Done — Phase 7.3 Hunt-7 Ready & Holding for Go-Ahead).
 
 ---
 
@@ -87,17 +87,18 @@
    - Hybrid GPU (`PRIME` / `IDXGIFactory6::EnumAdapterByGpuPreference`), NVAPI Reflex / DLSS (`nvngx`) / AMD AGS parity.
    - GPU compute passthrough (`nvcuda.dll`, `OpenCL.dll`, `DirectML.dll`) to host Linux CUDA/ROCm/OpenCL/Vulkan-compute libraries.
    - Native-Wayland `gamescope --expose-wayland` interop verification (fullscreen, HDR, VRR, pointer-lock, multi-window launchers).
-2. **Differential Multi-Stage Stateful Sequence Fuzzers (Top Priority — Full Codebase Coverage in 3 Tiers):**
-   - Seeded 15–50-step random API-sequence state machines over live handle/object pools, logging `(step, return, GLE, inline-vs-async callback, tid, object-state)`, runnable both **differentially against live Win11 `10.0.26100`** and **under `ASan`/`UBSan`/`TSan`** (complementing our 56 existing single-input parser fuzzers in `tests/fuzz/fuzz.mk` and `tests/comlocal_fuzz.py`):
-     - **Part 1 — Core Runtime:** `ntdll`, `kernel32`/`kernelbase` (files/pipes/share-modes/`DELETE_ON_CLOSE`/IOCP/overlapped cancel/handle dup+close/VM/loader/SEH-VEH/`NtContinue`/threads/processes/jobs/debugger), `ws2_32` (`ConnectEx`/overlapped/IOCP/shutdown), `user32`/`win32u` (multi-thread window create/parent/focus/capture/modal-menu/hooks/destroy), `combase`/`ole32`/`oleaut32` (STA/MTA reentrancy, aggregation, marshaling).
-     - **Part 2 — Secondary High-Impact:** `winhttp`/`wininet` (async callbacks + close-inside-callback), `advapi32`/registry/SCM/security/crypto (`crypt32`/`bcrypt`/`ncrypt`/`schannel`/`wintrust`), `gdi32`/`d2d1`/`dwrite`/`comctl32`/`shell32`, media/audio/input (`mf*`/`dshow`/`wasapi`/`dinput`/`xinput`/`hid`).
-     - **Part 3 — Full Codebase Tail:** Remaining subsystems (`msxml`/`xmllite`/`mshtml`/`ieframe`/`winrt`, `msi`/`setupapi`/`cfgmgr32`, `rpcrt4`/`wmi`/`taskschd`/`wldap32`/`iphlpapi`/`netapi32`/`winspool`/`dstorage`/`winusb`, CLI tools).
-   - Fix and pin every divergence, crash, deadlock, or sanitizer finding with dual-arch regression tests.
+2. **Differential Multi-Stage Stateful Sequence Fuzzers (Full 100% Win11 User-Mode Coverage — 6 Tiers / 22 Pools):** *(DONE — Closed @ `23170cf80`, Win11 CI `999b1e0d5` 12/12 `rc=0`, ASan/UBSan/TSan clean @ `1ed62e982`)*
+   - Seeded multi-step random API-sequence state machines over live handle/object pools, logging `(step, return, GLE, inline-vs-async callback, tid, object-state)`, verified both **differentially against live Win11 `10.0.26100.34034` on GitHub Actions (`x64` + `x86`, 12/12 jobs `rc=0`, `err_lines=0`, 41,308 steps total, 0 crashes/timeouts)** and **under `ASan`/`UBSan`/`TSan`** (`make asan`/`ubsan`/`tsan`, 0 reports) — complementing our 56 existing single-input parser fuzzers in `tests/fuzz/fuzz.mk` and `tests/comlocal_fuzz.py`:
+     - **Part 1 — Core Runtime (`test_p7f1_seq_fuzz_core_1440`):** `ntdll`, `kernel32`/`kernelbase` (files/pipes/share-modes/`DELETE_ON_CLOSE`/IOCP/overlapped cancel/handle dup+close/VM/loader/SEH-VEH/`NtContinue`/threads/processes/jobs/debugger), `ws2_32` (`ConnectEx`/overlapped/IOCP/shutdown), `user32`/`win32u` (multi-thread window create/parent/focus/capture/modal-menu/hooks/destroy), `combase`/`ole32`/`oleaut32` (STA/MTA reentrancy, aggregation, marshaling).
+     - **Part 2 — Secondary High-Impact (`test_p7f2_seq_fuzz_sec_1440`):** `winhttp`/`wininet` (async callbacks + close-inside-callback), `advapi32`/registry/SCM/security/crypto (`crypt32`/`bcrypt`/`ncrypt`/`schannel`/`wintrust`), `gdi32`/`d2d1`/`dwrite`/`comctl32`/`shell32`, media/audio/input (`mf*`/`dshow`/`wasapi`/`dinput`/`xinput`/`hid`).
+     - **Part 3 — Tail Subsystems (`test_p7f3_seq_fuzz_tail_1440`):** `msxml`/`xmllite`/`mshtml`/`ieframe`/`winrt`, `msi`/`setupapi`/`cfgmgr32`, `rpcrt4`/`wmi`/`taskschd`/`wldap32`/`iphlpapi`/`netapi32`/`winspool`/`dstorage`/`winusb`, CLI tools.
+     - **Parts 4–6 — Complete Remaining Coverage (`test_p7f4_seq_fuzz_gaps_1440`, `test_p7f5_seq_fuzz_ui_img_1440`, `test_p7f6_seq_fuzz_kern_data_1440`):** DX/Vulkan/DComp/DirectML/OpenCL (`gfx`), XAudio2/DirectSound/MIDI/MM (`audio`), DWM/UxTheme/TrayIcon/AppBar (`sysui`), Bluetooth/UPnP/Cabinet/Firewall/WNet (`netp6`), GDI+/WIC/Direct2D/PrintTicket (`img2d`), Accessibility/Shell/Controls/IMM (`desk`), DirectDraw/D3D9/Video (`vidleg`), Kernel/Sync/Atom/Job/IPC/EventPair (`kern`), ODBC/JET/ESENT/SCard/WLAN/CryptoXML (`data`).
+   - All Win11 CI parity divergences (`WinHttp*`, `WinINet`, `ComCtl32`, `BCrypt`, `MSI` `STGM_SHARE_EXCLUSIVE`, `prntvpt!PTOpenProvider`, `cabinet!FCICreate`) and sanitizer findings (`msvcrt_str` SWAR, cross-thread `user32`/`gdi`/`controls` atomics) fixed, reviewed, and pinned dual-arch.
 3. **Deep Systematic Audit ("Hunt-7") + Dedicated Sibling Scan Phase (Directly After Multi-Stage Fuzzers):**
    - **Hunt-7 Deep Audit (1 dedicated read-only specialist scanner per topic across the entire codebase, covering all Phases 1–7.2):**
+     - **Hot-path bottlenecks** (high-frequency exception/VEH/SEH/syscall/message-pump/loader/WSI/render-loop bottlenecks: extra kernel syscalls like `arch_prctl`, redundant binary searches/table walks/copies, debug-logging hot-path overhead, 0-XMM spills, heap/string allocation churn, cache-line bouncing).
      - Deadlocks, lock-order inversions, suspend/signal safety, UAF/reentrancy.
-     - Lock contention & multi-thread scaling bottlenecks (global mutexes, O(N²) hot paths, false sharing, thundering herds).
-     - General hot-path performance (0-XMM spills, unnecessary syscalls/allocations, cacheline/atomic layout).
+     - Lock contention & multi-thread scaling bottlenecks (global mutexes/rwlocks, O(N²) hot paths, false sharing, thundering herds).
      - Time shifts & clock inversions (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`, 32-bit timeout wraps, `EINTR` loops).
      - Code unification & deduplication (shared helpers, eliminating copy-paste divergence).
      - Logic bugs, guest-pointer probing, TOCTOU, CoW `EFAULT`, handle ABA, COM `AppCall`, live `PEB`/`TEB`/`KUSER_SHARED_DATA` & `BOOL`/`BOOLEAN` Win11 ABI parity.
