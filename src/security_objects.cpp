@@ -827,14 +827,21 @@ static std::vector<BYTE> key_sd_of(const std::vector<std::vector<BYTE>> &chain, 
     }
     return finish_sd(v, what, nullptr);
 }
-std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
+static std::vector<BYTE> key_sd_handle(HANDLE k, DWORD what, DWORD *err, bool sacl_by_priv)
 {
     *err = 0;
     std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
     if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) { *err = ERROR_INVALID_HANDLE; return {}; }
-    DWORD need = tt_sec_info_rights(what, false);
+    if (sacl_by_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
+        *err = ERROR_PRIVILEGE_NOT_HELD; return {};
+    }
+    DWORD need = tt_sec_info_rights(sacl_by_priv ? (what & ~8u) : what, false);
     if (DWORD e = tt_key_need(k, need)) { *err = e; return {}; }
     return key_sd_of(chain, dyn, kind, what, err);
+}
+std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
+{
+    return key_sd_handle(k, what, err, false);
 }
 /* the access check of a key (registry.cpp, its chain as tt_key_sd_chain): 0 with the granted rights, or the error */
 DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted)
@@ -845,7 +852,7 @@ DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vect
     return object_access((const SD_ *)sd.data(), desired, &key_mapping, granted);
 }
 /* merges the parts in `what` into what the key has stored; autoinh as store_sd */
-DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
+static DWORD key_store_handle(HANDLE k, DWORD what, const void *sdp, bool autoinh, bool sacl_by_priv)
 {
     const SD_ *sd = (const SD_ *)sdp;
     sd_view in;
@@ -854,7 +861,8 @@ DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
     std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
     if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) return ERROR_INVALID_HANDLE;
     if (!what) return 0;
-    if (DWORD e = tt_key_need(k, tt_sec_info_rights(what, true))) return e;
+    if (sacl_by_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
+    if (DWORD e = tt_key_need(k, tt_sec_info_rights(sacl_by_priv ? (what & ~8u) : what, true))) return e;
     set_parts sp; prepare_parts(in, what & 0xF, &key_mapping, autoinh, sp);
     sd_view v = {};
     bool d = !dyn.empty() && dyn[0];
@@ -871,6 +879,10 @@ DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
     if (what & 4) d = sp.dyn;
     tt_key_sd_put(k, build_sd(v, 0xF), d);
     return 0;
+}
+DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
+{
+    return key_store_handle(k, what, sdp, autoinh, false);
 }
 /* initial SD for a new key created with SECURITY_ATTRIBUTES (registry.cpp commits it atomically with OP_CREATE) */
 bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn)
@@ -960,9 +972,10 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     *err = 0;
     if (is_registry_type(type)) {
         if (((ULONG_PTR)h & 0xFFFFFFFFu) == 0x80000006u /* HKEY_DYN_DATA */) { *err = 120 /* ERROR_CALL_NOT_IMPLEMENTED */; return {}; }
-        return tt_key_sd(h, what, err);
+        /* Win11 GetSecurityInfo(SE_REGISTRY_KEY, SACL) enforces SeSecurityPrivilege rather than handle ACCESS_SYSTEM_SECURITY */
+        return key_sd_handle(h, what, err, true);
     }
-    if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ &&
+    if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ && type != 11 /* SE_WMIGUID_OBJECT */ &&
         (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || tt_is_pseudo_token(h))) {
         *err = ERROR_INVALID_HANDLE; return {};
     }
@@ -1091,8 +1104,8 @@ static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
 static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool autoinh)
 {
     if (!h) return ERROR_INVALID_HANDLE;
-    if (is_registry_type(type)) return tt_key_store(h, what, sd, autoinh);
-    if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ &&
+    if (is_registry_type(type)) return key_store_handle(h, what, sd, autoinh, autoinh);
+    if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ && type != 11 /* SE_WMIGUID_OBJECT */ &&
         (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || tt_is_pseudo_token(h)))
         return ERROR_INVALID_HANDLE;
     tt::Ref r = tt::handle(h);

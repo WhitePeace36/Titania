@@ -2395,6 +2395,49 @@ void seed_defaults()
                              g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
         set_sz(crypt, u"MachineGuid", s);
     }
+    /* Standard Windows CryptoAPI CSPs & Provider Types (matches crypto.cpp CryptEnumProviders/ProviderTypes/GetDefaultProvider). */
+    for (const char16_t *cpath : { u"Software\\Microsoft\\Cryptography", u"Software\\Wow6432Node\\Microsoft\\Cryptography" }) {
+        Key *ck = walk(m, cpath, true);
+        Key *provs = walk(ck, u"Defaults\\Provider", true);
+        if (provs->children.empty()) {
+            static const struct { const char16_t *name; uint32_t type; const char *dll; } csps[] = {
+                { u"Microsoft Base Cryptographic Provider v1.0", 1, "rsaenh.dll" },
+                { u"Microsoft Enhanced Cryptographic Provider v1.0", 1, "rsaenh.dll" },
+                { u"Microsoft Strong Cryptographic Provider", 1, "rsaenh.dll" },
+                { u"Microsoft RSA Signature Cryptographic Provider", 2, "rsaenh.dll" },
+                { u"Microsoft Base DSS Cryptographic Provider", 3, "dssenh.dll" },
+                { u"Microsoft RSA SChannel Cryptographic Provider", 12, "rsaenh.dll" },
+                { u"Microsoft Base DSS and Diffie-Hellman Cryptographic Provider", 13, "dssenh.dll" },
+                { u"Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider", 13, "dssenh.dll" },
+                { u"Microsoft DH SChannel Cryptographic Provider", 18, "dssenh.dll" },
+                { u"Microsoft Enhanced RSA and AES Cryptographic Provider", 24, "rsaenh.dll" },
+                { u"Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24, "rsaenh.dll" },
+            };
+            for (const auto &p : csps) {
+                Key *pk = child(provs, p.name, true);
+                set_sz(pk, u"Image Path", p.dll);
+                set_dword(pk, u"Type", p.type);
+            }
+        }
+        Key *ptypes = walk(ck, u"Defaults\\Provider Types", true);
+        Key *t001 = child(ptypes, u"Type 001", false);
+        if (!t001 || !has(t001, u"TypeName")) {
+            static const struct { const char16_t *key; const char *tname; const char *dprov; } pts[] = {
+                { u"Type 001", "RSA Full (Signature and Key Exchange)", "Microsoft Strong Cryptographic Provider" },
+                { u"Type 002", "RSA Signature", "Microsoft RSA Signature Cryptographic Provider" },
+                { u"Type 003", "DSS Signature", "Microsoft Base DSS Cryptographic Provider" },
+                { u"Type 012", "RSA SChannel", "Microsoft RSA SChannel Cryptographic Provider" },
+                { u"Type 013", "DSS Signature with Diffie-Hellman Key Exchange", "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider" },
+                { u"Type 018", "Diffie-Hellman SChannel", "Microsoft DH SChannel Cryptographic Provider" },
+                { u"Type 024", "RSA Full and AES", "Microsoft Enhanced RSA and AES Cryptographic Provider" },
+            };
+            for (const auto &pt : pts) {
+                Key *tk = child(ptypes, pt.key, true);
+                if (!has(tk, u"Name")) set_sz(tk, u"Name", pt.dprov);
+                if (!has(tk, u"TypeName")) set_sz(tk, u"TypeName", pt.tname);
+            }
+        }
+    }
     /* MMCSS (avrt.cpp reads the tasks): Windows 10's defaults, once, so tasks removed later stay removed */
     for (const char16_t *path : { u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
                                   u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile" }) {

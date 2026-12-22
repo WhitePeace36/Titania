@@ -1657,6 +1657,7 @@ static WINAPI BOOL tt_IsWellKnownSid(const void *s, int type)
 {
     if (!sid_readable_valid(s)) return FALSE;
     if (type == 21 /* WinLogonIdsSid: S-1-5-5-X-Y */) { const BYTE *b = (const BYTE *)s; DWORD r0; return b[1] == 3 && !memcmp(b + 2, "\0\0\0\0\0\5", 6) && (memcpy(&r0, b + 8, 4), r0 == 5); }
+    if (type == 82 /* WinThisOrganizationCertificateSid: S-1-5-65-1 */) { sid_buf b = make_sid(5, { 65, 1 }); return sid_eq(s, b.b); }
     for (const wk &w : known) if (w.type == type) { sid_buf b = wk_sid(w); return sid_eq(s, b.b); }
     return FALSE;
 }
@@ -1668,7 +1669,10 @@ static DWORD account_rid(int type)
     static const DWORD rids[] = { 500, 501, 502, 512, 513, 514, 515, 516, 517, 518, 519, 520, 553 };   /* types 38..50 */
     if (type >= 38 && type <= 50) return rids[type - 38];
     switch (type) {
+    case 72: return 571;    /* WinAccountAllowedToAuthenticateSid */
+    case 73: return 572;    /* WinAccountDeniedToAuthenticateSid */
     case 75: return 521;    /* WinAccountReadonlyControllersSid */
+    case 77: return 498;    /* WinEnterpriseReadonlyControllersSid */
     case 100: return 522;   /* WinAccountCloneableControllersSid */
     case 110: return 503;   /* WinAccountDefaultSystemManagedSid */
     case 107: return 525;   /* WinAccountProtectedUsersSid */
@@ -1704,6 +1708,7 @@ static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid
         memcpy(b.b + 8u + 4u * dcnt, &rid, 4); b.b[1] = (BYTE)(dcnt + 1);
         found = true;
     }
+    else if (type == 82 /* WinThisOrganizationCertificateSid */) { b = make_sid(5, { 65, 1 }); found = true; }
     else for (const wk &w : known) if (w.type == type) { b = wk_sid(w); found = true; break; }
     if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD l = sid_len(b.b);
