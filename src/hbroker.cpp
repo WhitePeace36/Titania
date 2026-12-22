@@ -718,7 +718,7 @@ bool serve(int c, bool need_pidfd)
             }
             tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
             if ((q.prot & 1u /* HIDE_FROM_DEBUGGER */) && tr && tr->u.thread.t)
-                tr->u.thread.t->dbg_hidden = true;
+                __atomic_store_n(&tr->u.thread.t->dbg_hidden, true, __ATOMIC_RELEASE);
             if (tr) tt_handle_close_if(th, tr.get());
             a.addr = (uint64_t)tid;
             break;

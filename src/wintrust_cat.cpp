@@ -1466,7 +1466,9 @@ static WINAPI BOOL tt_WintrustAddActionID(GUID_ *pgActionID, DWORD fdwFlags, CRY
         !tt_mem_readable(psProvInfo, sizeof *psProvInfo) || psProvInfo->cbStruct != sizeof *psProvInfo)
         return fail(ERROR_INVALID_PARAMETER);
     (void)fdwFlags;
-    std::string g = guid_to_braced_upper(*pgActionID);
+    GUID_ action_guid{};
+    memcpy(&action_guid, pgActionID, sizeof action_guid);
+    std::string g = guid_to_braced_upper(action_guid);
     bool ok = true;
     ok = ok && write_provider_reg(g, "Initialization", psProvInfo->sInitProvider);
     ok = ok && write_provider_reg(g, "Message", psProvInfo->sObjectProvider);
@@ -1476,7 +1478,7 @@ static WINAPI BOOL tt_WintrustAddActionID(GUID_ *pgActionID, DWORD fdwFlags, CRY
     ok = ok && write_provider_reg(g, "FinalPolicy", psProvInfo->sFinalPolicyProvider);
     ok = ok && write_provider_reg(g, "DiagnosticPolicy", psProvInfo->sTestPolicyProvider);
     ok = ok && write_provider_reg(g, "Cleanup", psProvInfo->sCleanupProvider);
-    invalidate_action_cache(*pgActionID);
+    invalidate_action_cache(action_guid);
     return ok ? TRUE : fail(ERROR_ACCESS_DENIED);
 }
 
@@ -1487,10 +1489,12 @@ static WINAPI BOOL tt_WintrustRemoveActionID(GUID_ *pgActionID)
         return TRUE;
     }
     if (!tt_mem_readable(pgActionID, sizeof *pgActionID)) return fail(ERROR_INVALID_PARAMETER);
-    std::string g = guid_to_braced_upper(*pgActionID);
+    GUID_ action_guid{};
+    memcpy(&action_guid, pgActionID, sizeof action_guid);
+    std::string g = guid_to_braced_upper(action_guid);
     static const char *const stages[] = { "Initialization", "Message", "Signature", "Certificate", "CertCheck", "FinalPolicy", "DiagnosticPolicy", "Cleanup" };
     for (const char *s : stages) delete_provider_reg(g, s);
-    invalidate_action_cache(*pgActionID);
+    invalidate_action_cache(action_guid);
     return TRUE;
 }
 
@@ -1684,7 +1688,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
     f.pfnAddCert2Chain = wt_add_cert;
     f.pfnAddPrivData2Chain = wt_add_privdata;
 
-    std::string g = guid_to_braced_upper(*pgActionID);
+    std::string g = guid_to_braced_upper(action_guid);
     std::vector<std::pair<std::string, HANDLE>> loaded_mods;
     f.pfnInitialize       = (LONG (WINAPI *)(PROV_DATA *))load_provider_from_reg(g, "Initialization", loaded_mods);
     f.pfnObjectTrust      = (LONG (WINAPI *)(PROV_DATA *))load_provider_from_reg(g, "Message", loaded_mods);
@@ -1698,7 +1702,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
     bool any_reg = f.pfnInitialize || f.pfnObjectTrust || f.pfnSignatureTrust || f.pfnCertificateTrust ||
                    f.pfnCertCheckPolicy || f.pfnFinalPolicy || f.pfnTestFinalPolicy || f.pfnCleanupPolicy;
     if (!any_reg) {
-        if (guid_eq(*pgActionID, GUID_GENERIC_VERIFY_V2)) {
+        if (guid_eq(action_guid, GUID_GENERIC_VERIFY_V2)) {
             f.pfnInitialize = tt_SoftpubInitialize;
             f.pfnObjectTrust = tt_SoftpubLoadMessage;
             f.pfnSignatureTrust = tt_SoftpubLoadSignature;
@@ -1706,7 +1710,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
             f.pfnCertCheckPolicy = tt_SoftpubCheckCert;
             f.pfnFinalPolicy = tt_SoftpubAuthenticode;
             f.pfnCleanupPolicy = tt_SoftpubCleanup;
-        } else if (guid_eq(*pgActionID, GUID_TRUSTPROVIDER_TEST)) {
+        } else if (guid_eq(action_guid, GUID_TRUSTPROVIDER_TEST)) {
             f.pfnInitialize = tt_SoftpubInitialize;
             f.pfnObjectTrust = tt_SoftpubLoadMessage;
             f.pfnSignatureTrust = tt_SoftpubLoadSignature;
@@ -1715,13 +1719,13 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
             f.pfnFinalPolicy = tt_SoftpubAuthenticode;
             f.pfnTestFinalPolicy = tt_SoftpubDumpStructure;
             f.pfnCleanupPolicy = tt_SoftpubCleanup;
-        } else if (guid_eq(*pgActionID, GUID_GENERIC_CERT_VERIFY)) {
+        } else if (guid_eq(action_guid, GUID_GENERIC_CERT_VERIFY)) {
             f.pfnInitialize = tt_SoftpubDefCertInit;
             f.pfnCertificateTrust = tt_WintrustCertificateTrust;
             f.pfnCertCheckPolicy = tt_SoftpubCheckCert;
             f.pfnFinalPolicy = tt_SoftpubAuthenticode;
             f.pfnCleanupPolicy = tt_SoftpubCleanup;
-        } else if (guid_eq(*pgActionID, GUID_HTTPSPROV_ACTION)) {
+        } else if (guid_eq(action_guid, GUID_HTTPSPROV_ACTION)) {
             f.pfnInitialize = tt_SoftpubInitialize;
             f.pfnObjectTrust = tt_SoftpubLoadMessage;
             f.pfnSignatureTrust = tt_SoftpubLoadSignature;
@@ -1729,7 +1733,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
             f.pfnCertCheckPolicy = tt_SoftpubCheckCert;
             f.pfnFinalPolicy = tt_HTTPSFinalProv;
             f.pfnCleanupPolicy = tt_SoftpubCleanup;
-        } else if (guid_eq(*pgActionID, GUID_GENERIC_CHAIN_VERIFY)) {
+        } else if (guid_eq(action_guid, GUID_GENERIC_CHAIN_VERIFY)) {
             f.pfnInitialize = tt_SoftpubInitialize;
             f.pfnObjectTrust = tt_SoftpubLoadMessage;
             f.pfnSignatureTrust = tt_SoftpubLoadSignature;
@@ -1737,7 +1741,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
             f.pfnCertCheckPolicy = tt_SoftpubCheckCert;
             f.pfnFinalPolicy = tt_GenericChainFinalProv;
             f.pfnCleanupPolicy = tt_SoftpubCleanup;
-        } else if (guid_eq(*pgActionID, GUID_DRIVER_ACTION_VERIFY)) {
+        } else if (guid_eq(action_guid, GUID_DRIVER_ACTION_VERIFY)) {
             f.pfnInitialize = tt_DriverInitializePolicy;
             f.pfnObjectTrust = tt_SoftpubLoadMessage;
             f.pfnSignatureTrust = tt_SoftpubLoadSignature;
@@ -1745,7 +1749,7 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
             f.pfnCertCheckPolicy = tt_SoftpubCheckCert;
             f.pfnFinalPolicy = tt_DriverFinalPolicy;
             f.pfnCleanupPolicy = tt_DriverCleanupPolicy;
-        } else if (guid_eq(*pgActionID, GUID_OFFICESIGN_ACTION_VERIFY)) {
+        } else if (guid_eq(action_guid, GUID_OFFICESIGN_ACTION_VERIFY)) {
             f.pfnInitialize = tt_OfficeInitializePolicy;
             f.pfnObjectTrust = tt_SoftpubLoadMessage;
             f.pfnSignatureTrust = tt_SoftpubLoadSignature;
@@ -1765,8 +1769,8 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
         if (!g_action_cache) g_action_cache = new (std::nothrow) std::vector<ActionCacheEntry>();
         if (g_action_cache) {
             bool exists = false;
-            for (auto &e : *g_action_cache) if (guid_eq(e.guid, *pgActionID)) { e.pfns = f; exists = true; break; }
-            if (!exists) g_action_cache->push_back(ActionCacheEntry{ *pgActionID, f });
+            for (auto &e : *g_action_cache) if (guid_eq(e.guid, action_guid)) { e.pfns = f; exists = true; break; }
+            if (!exists) g_action_cache->push_back(ActionCacheEntry{ action_guid, f });
         }
     }
     return TRUE;
@@ -2662,7 +2666,7 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
     }
 
     if (matches.empty()) {
-        if (prev) *prev = nullptr;
+        if (prev) { void *z = nullptr; memcpy(prev, &z, sizeof z); }
         TT_TRACE("CryptCATAdminEnumCatalogFromHash(%u-byte hash): not found\n", len);
         tt_set_last_error(ERROR_NOT_FOUND_);
         return nullptr;
@@ -2670,7 +2674,7 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
 
     cat_info *ci = new (std::nothrow) cat_info();
     if (!ci) {
-        if (prev) *prev = nullptr;
+        if (prev) { void *z = nullptr; memcpy(prev, &z, sizeof z); }
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2680,15 +2684,28 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
         ci->matches = std::move(matches);
         ci->next_idx = 1;
     }
+    DWORD insert_err = 0;
     {
         tt::ScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
-        if (!c || c->id != admin_id) { delete ci; return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER); }
-        if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
-        if (!g_cat_infos) { delete ci; if (prev) *prev = nullptr; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        g_cat_infos->push_back(ci);
+        if (!c || c->id != admin_id) {
+            insert_err = ERROR_INVALID_PARAMETER;
+        } else {
+            if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
+            if (!g_cat_infos) insert_err = ERROR_NOT_ENOUGH_MEMORY;
+            else g_cat_infos->push_back(ci);
+        }
     }
-    if (prev) *prev = ci;
+    if (insert_err) {
+        delete ci;
+        if (insert_err == ERROR_NOT_ENOUGH_MEMORY && prev) {
+            void *z = nullptr;
+            memcpy(prev, &z, sizeof z);
+        }
+        tt_set_last_error(insert_err);
+        return nullptr;
+    }
+    if (prev) { void *v = ci; memcpy(prev, &v, sizeof v); }
     return ci;
 }
 

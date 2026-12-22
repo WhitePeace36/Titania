@@ -1108,7 +1108,7 @@ static void test_wintrust(void)
     wtd.dwStateAction = WTD_STATEACTION_VERIFY;
     wtd.hWVTStateData = NULL;
     r = WinVerifyTrustEx(NULL, (GUID *)(uintptr_t)0x10, &wtd);
-    CHECK(r == (LONG)CRYPT_E_FILE_ERROR, "wintrust: M1 bad action ptr does not crash r=%#lx", r);
+    CHECK(r == (LONG)TRUST_E_PROVIDER_UNKNOWN, "wintrust: M1 bad action ptr does not crash r=%#lx", r);
     wtd.dwStateAction = WTD_STATEACTION_CLOSE;
     CHECK(WinVerifyTrust(NULL, &action, &wtd) == 0 && wtd.hWVTStateData == NULL, "wintrust: M1 CLOSE after bad action");
 }

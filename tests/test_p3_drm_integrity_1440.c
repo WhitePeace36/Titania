@@ -530,6 +530,22 @@ static void test_pillar2_debug_mitigation_peb(void)
             SetLastError(0);
             CHECK(!GetProcessMitigationPolicy(h_sync, ProcessDEPPolicy, &dep, sizeof dep) && GetLastError() == ERROR_ACCESS_DENIED,
                   "GetProcessMitigationPolicy(DEP, SYNCHRONIZE) err=%lu", (unsigned long)GetLastError());
+            typedef BOOL (WINAPI *gpi_t)(HANDLE, int, void *, DWORD);
+            gpi_t pGPI = (gpi_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessInformation");
+            if (pGPI) {
+                BYTE inp = 0x55; DWORD prot = 0; ULONGLONG mach = 0;
+                SetLastError(0);
+                CHECK(!pGPI(h_sync, 3 /* ProcessInPrivateInfo */, &inp, sizeof inp) && GetLastError() == ERROR_ACCESS_DENIED,
+                      "GetProcessInformation(cls=3, SYNCHRONIZE) err=%lu", (unsigned long)GetLastError());
+                SetLastError(0);
+                CHECK(!pGPI(h_sync, 7 /* ProcessProtectionLevelInfo */, &prot, sizeof prot) && GetLastError() == ERROR_ACCESS_DENIED,
+                      "GetProcessInformation(cls=7, SYNCHRONIZE) err=%lu", (unsigned long)GetLastError());
+                SetLastError(0);
+                CHECK(!pGPI(h_sync, 9 /* ProcessMachineTypeInfo */, &mach, sizeof mach) && GetLastError() == ERROR_ACCESS_DENIED,
+                      "GetProcessInformation(cls=9, SYNCHRONIZE) err=%lu", (unsigned long)GetLastError());
+                CHECK(pGPI(self, 3, &inp, sizeof inp) && pGPI(self, 7, &prot, sizeof prot) && pGPI(self, 9, &mach, sizeof mach),
+                      "GetProcessInformation(cls=3/7/9, self)");
+            }
             CloseHandle(h_sync);
         }
     }
@@ -755,6 +771,38 @@ static void test_pillar3_exceptions_dr_continue_timing(void)
         CHECK(cget.Dr0 == (ULONG_PTR)&g_dr_target_var && cget.Dr1 == (ULONG_PTR)&g_data_sentinel && (cget.Dr7 & 5u) == 5u,
               "DR0/DR1/DR7 preserved after CONTEXT_CONTROL|DEBUG_REGISTERS: Dr0=%#zx Dr1=%#zx Dr7=%#zx",
               (size_t)cget.Dr0, (size_t)cget.Dr1, (size_t)cget.Dr7);
+
+#ifdef __i386__
+        /* Direct regression for src/process_suspend.cpp:2528 via Wow64SetThreadContext(self)
+         * which routes into tt_thread_context(self, set=true) with CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS! */
+        {
+            typedef BOOL (WINAPI *w64_stc_t)(HANDLE, const CONTEXT *);
+            w64_stc_t pW64STC = (w64_stc_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "Wow64SetThreadContext");
+            CHECK(pW64STC != NULL, "Wow64SetThreadContext lookup");
+            if (pW64STC) {
+                CONTEXT wfull;
+                memset(&wfull, 0, sizeof wfull);
+                wfull.ContextFlags = CONTEXT_FULL | CONTEXT_DEBUG_REGISTERS;
+                volatile int wresumed = 0;
+                RtlCaptureContext(&wfull);
+                if (!wresumed) {
+                    wresumed = 1;
+                    wfull.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_DEBUG_REGISTERS;
+                    wfull.Dr0 = (DWORD)(ULONG_PTR)&g_data_sentinel;
+                    wfull.Dr1 = (DWORD)(ULONG_PTR)&g_dr_target_var;
+                    wfull.Dr7 = 0x00000005u;
+                    pW64STC(GetCurrentThread(), &wfull);
+                }
+                memset(&cget, 0, sizeof cget);
+                cget.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                CHECK(GetThreadContext(GetCurrentThread(), &cget), "GetThreadContext after Wow64SetThreadContext");
+                CHECK(cget.Dr0 == (DWORD)(ULONG_PTR)&g_data_sentinel &&
+                      cget.Dr1 == (DWORD)(ULONG_PTR)&g_dr_target_var && (cget.Dr7 & 5u) == 5u,
+                      "Wow64SetThreadContext(self) preserved DR0/DR1/DR7: Dr0=%#lx Dr1=%#lx Dr7=%#lx",
+                      (unsigned long)cget.Dr0, (unsigned long)cget.Dr1, (unsigned long)cget.Dr7);
+            }
+        }
+#endif
 
         /* Disarm DR0-DR7 cleanly */
         memset(&cset, 0, sizeof cset);

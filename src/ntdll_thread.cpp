@@ -209,7 +209,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (need_pre_resume || teb_out) {
         tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
         if (r && r->u.thread.t) {
-            if (hide_dbg) r->u.thread.t->dbg_hidden = true;
+            if (hide_dbg) __atomic_store_n(&r->u.thread.t->dbg_hidden, true, __ATOMIC_RELEASE);
             if (teb_bits && r->u.thread.t->teb) {
                 uint16_t *sf = (uint16_t *)(r->u.thread.t->teb + TEB_SameTebFlags);
                 __atomic_fetch_or(sf, teb_bits, __ATOMIC_RELEASE);

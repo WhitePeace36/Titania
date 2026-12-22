@@ -8426,4 +8426,9 @@ src/wintrust_cat.cpp           ^test_p3_drm_integrity_1440\b
 src/crypt_msg.cpp              ^test_p3_drm_integrity_1440\b
 src/debugapi.cpp               ^test_p3_drm_integrity_1440\b
 src/process_suspend.cpp        ^test_p3_drm_integrity_1440\b
+src/kernel32.cpp               ^test_p3_drm_integrity_1440\b
+src/kernel32_ext.cpp           ^test_p3_drm_integrity_1440\b
+src/ntdll.cpp                  ^test_p3_drm_integrity_1440\b
+src/ntdll_thread.cpp           ^test_p3_drm_integrity_1440\b
+src/hbroker.cpp                ^test_p3_drm_integrity_1440\b
 tests/test_p3_drm_integrity_1440.c ^test_p3_drm_integrity_1440\b
