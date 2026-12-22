@@ -761,7 +761,8 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
-    if ((moved || resized) && w->visible && was_visible && !__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE)) {
+    if ((moved || resized) && w->visible && was_visible && !w->message_only && !w->minimized && shown_on_screen(w) &&
+        !__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE)) {
         POINT pt = cursor_pos_get();
         RECT old_s = old, new_s = w->rect;
         if (tt_is_child(w) && w->parent) {

@@ -910,7 +910,7 @@ static tt_window *cursor_root(POINT pt)
     if (locked) t = holds(pw ? pw : tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED)));
     if (!t) t = holds(pw);
     if (!t && capture_hwnd) t = holds(tt_window_get(tt_GetAncestor(capture_hwnd, 2 /* GA_ROOT */)));
-    if (!t) t = tt_window_get(tt_GetAncestor(window_from_point(pt), 2 /* GA_ROOT */));
+    if (!t) if (HWND under = window_from_point(pt)) t = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */));   /* (GetAncestor(NULL) sets LastError) */
     return t;
 }
 /* the cursor was moved by the application (SetCursorPos) or for it (ClipCursor) from `old`: the

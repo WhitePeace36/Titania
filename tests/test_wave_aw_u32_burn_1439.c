@@ -20,6 +20,9 @@
  * 10. AttachThreadInput cross-thread SetActiveWindow/SetFocus propagation + detach cleanup; parentless
  *     WS_CHILD SetFocus fires HCBT_SETFOCUS before ERROR_INVALID_PARAMETER; active minimized SW_RESTORE
  *     sends WM_NCACTIVATE + SWP 0x8120 without duplicate HCBT_ACTIVATE; SS_ETCHEDHORZ NC-only paint count.
+ * 11. Review: hover timer of a destroyed window keeps LastError, TME_CANCEL leaves no hover; eaten input dropped
+ *     once; hidden-window click forwarded cross-thread on PM_NOREMOVE; #32768 destroyed in WM_INITMENU;
+ *     a moved message-only window queues no WM_MOUSEMOVE.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -629,6 +632,160 @@ static void test_attach_focus_and_etched_static(void)
     DestroyWindow(ep);
 }
 
+/* ---- 11. Review fixes: hover timer without LastError clobber, eaten input dropped once, hidden-window
+ *      cross-thread forward on PM_NOREMOVE, #32768 destroyed in WM_INITMENU, message-only SWP ---- */
+static int g_eat_left;
+static LRESULT CALLBACK eat_first_kbd(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= 0 && wp == VK_F7 && g_eat_left > 0) { g_eat_left--; return 1; }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+static LRESULT CALLBACK eat_first_mouse(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= 0 && wp == WM_LBUTTONDOWN && g_eat_left > 0) { g_eat_left--; return 1; }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+static int count_removed(HWND h, UINT msg)
+{
+    int n = 0;
+    MSG m;
+    while (PeekMessageA(&m, h, msg, msg, PM_REMOVE)) n++;
+    return n;
+}
+static HWND g_fwd_wnd;
+static volatile LONG g_fwd_clicks;
+static HANDLE g_fwd_ready, g_fwd_quit;
+static LRESULT CALLBACK fwd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_LBUTTONDOWN) InterlockedIncrement(&g_fwd_clicks);
+    return DefWindowProcA(h, m, wp, lp);
+}
+static DWORD WINAPI fwd_thread(void *arg)
+{
+    (void)arg;
+    g_fwd_wnd = CreateWindowExA(0, "WawFwd", "b", WS_POPUP | WS_VISIBLE, 300, 300, 100, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    SetEvent(g_fwd_ready);
+    while (MsgWaitForMultipleObjects(1, &g_fwd_quit, FALSE, 5000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+        MSG m;
+        while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m);
+    }
+    DestroyWindow(g_fwd_wnd);
+    return 0;
+}
+static int g_im_exit;
+static LRESULT CALLBACK initmenu_destroy_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_INITMENU) { HWND pw = FindWindowA("#32768", NULL); if (pw) DestroyWindow(pw); }
+    if (m == WM_ENTERIDLE) PostMessageA(h, WM_CANCELMODE, 0, 0);
+    if (m == WM_EXITMENULOOP) g_im_exit++;
+    return DefWindowProcA(h, m, wp, lp);
+}
+static void test_review_fixes(void)
+{
+    HINSTANCE inst = GetModuleHandleA(NULL);
+    WNDCLASSA wc = { 0 };
+    wc.lpfnWndProc = DefWindowProcA; wc.hInstance = inst; wc.lpszClassName = "WawPlain";
+    RegisterClassA(&wc);
+    wc.lpfnWndProc = fwd_proc; wc.lpszClassName = "WawFwd";
+    RegisterClassA(&wc);
+    wc.lpfnWndProc = initmenu_destroy_proc; wc.lpszClassName = "WawInitMenu";
+    RegisterClassA(&wc);
+
+    /* #1: the hover timer of a destroyed window: a cursor move keeps the caller's LastError; a cancel leaves no hover */
+    HWND w = CreateWindowExA(0, "WawPlain", "t", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, NULL, NULL, inst, NULL);
+    SetCursorPos(150, 150);
+    pump_all();
+    TRACKMOUSEEVENT tme = { sizeof(tme), TME_HOVER, w, 5000 };
+    CHECK(TrackMouseEvent(&tme), "TrackMouseEvent(TME_HOVER) failed");
+    DestroyWindow(w);
+    SetLastError(0x12345);
+    SetCursorPos(160, 160);
+    CHECK(GetLastError() == 0x12345, "cursor move after destroying a hover-tracked window clobbered LastError (%lu)", GetLastError());
+    w = CreateWindowExA(0, "WawPlain", "t", WS_POPUP | WS_VISIBLE, 100, 100, 100, 100, NULL, NULL, inst, NULL);
+    pump_all();
+    tme.hwndTrack = w; tme.dwHoverTime = 20;
+    CHECK(TrackMouseEvent(&tme), "TrackMouseEvent(TME_HOVER) failed");
+    tme.dwFlags = TME_HOVER | TME_CANCEL;
+    CHECK(TrackMouseEvent(&tme), "TrackMouseEvent(TME_CANCEL) failed");
+    Sleep(80);
+    MSG m;
+    int hov = 0, systimer = 0;
+    while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { hov += m.message == WM_MOUSEHOVER; systimer += m.message == 0x0118; DispatchMessageA(&m); }
+    CHECK(hov == 0 && systimer == 0, "TME_CANCEL left a hover timer (WM_MOUSEHOVER %d, WM_SYSTIMER %d)", hov, systimer);
+
+    /* #2: eaten input is dropped once: of two identical events the hook eats the first, the second arrives */
+    SetForegroundWindow(w); SetFocus(w);
+    pump_all();
+    HHOOK hk = SetWindowsHookExA(WH_KEYBOARD, eat_first_kbd, NULL, GetCurrentThreadId());
+    INPUT in[2] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
+    in[0].ki.wVk = in[1].ki.wVk = VK_F7;
+    in[0].ki.dwFlags = in[1].ki.dwFlags = KEYEVENTF_KEYUP;   /* identical messages (a second key down has the previous-state bit) */
+    for (int noremove = 0; noremove < 2; noremove++) {
+        g_eat_left = 1;
+        SendInput(2, in, sizeof(INPUT));
+        if (noremove) PeekMessageA(&m, w, WM_KEYUP, WM_KEYUP, PM_NOREMOVE);
+        int n = count_removed(w, WM_KEYUP);
+        CHECK(g_eat_left == 0 && n == 1, "WH_KEYBOARD ate one of two identical WM_KEYUPs (%s): %d delivered", noremove ? "PM_NOREMOVE" : "PM_REMOVE", n);
+    }
+    UnhookWindowsHookEx(hk);
+    hk = SetWindowsHookExA(WH_MOUSE, eat_first_mouse, NULL, GetCurrentThreadId());
+    INPUT mi[2] = { { INPUT_MOUSE }, { INPUT_MOUSE } };
+    mi[0].mi.dwFlags = mi[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    for (int noremove = 0; noremove < 2; noremove++) {
+        g_eat_left = 1;
+        SendInput(2, mi, sizeof(INPUT));
+        if (noremove) PeekMessageA(&m, w, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_NOREMOVE);
+        int n = count_removed(w, WM_LBUTTONDOWN);
+        CHECK(g_eat_left == 0 && n == 1, "WH_MOUSE ate one of two identical clicks (%s): %d delivered", noremove ? "PM_NOREMOVE" : "PM_REMOVE", n);
+        mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+        pump_all();
+    }
+    UnhookWindowsHookEx(hk);
+    DestroyWindow(w);
+
+    /* #3: input queued for a window hidden before PM_NOREMOVE goes to another thread's window under it */
+    g_fwd_ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    g_fwd_quit = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, fwd_thread, NULL, 0, NULL);
+    WaitForSingleObject(g_fwd_ready, 5000);
+    HWND a = CreateWindowExA(0, "WawPlain", "a", WS_POPUP | WS_VISIBLE, 300, 300, 100, 100, NULL, NULL, inst, NULL);
+    SetCursorPos(350, 350);
+    pump_all();
+    g_fwd_clicks = 0;
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    ShowWindow(a, SW_HIDE);
+    CHECK(!PeekMessageA(&m, NULL, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_NOREMOVE), "hidden window still got the click");
+    for (int i = 0; i < 100 && !g_fwd_clicks; i++) Sleep(10);
+    CHECK(g_fwd_clicks == 1, "click for a hidden window not forwarded to the other thread's window under it (PM_NOREMOVE): %ld", g_fwd_clicks);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    SetEvent(g_fwd_quit);
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th); CloseHandle(g_fwd_ready); CloseHandle(g_fwd_quit);
+    DestroyWindow(a);
+    pump_all();
+
+    /* #4: the #32768 window destroyed in WM_INITMENU: TrackPopupMenu ends cleanly */
+    HWND o = CreateWindowExA(0, "WawInitMenu", "o", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 200, 150, NULL, NULL, inst, NULL);
+    HMENU pm = CreatePopupMenu();
+    AppendMenuA(pm, MF_STRING, 601, "Item");
+    g_im_exit = 0;
+    CHECK(!TrackPopupMenu(pm, 0, 50, 50, 0, o, NULL), "TrackPopupMenu with its window destroyed must fail");
+    CHECK(IsWindow(o) && GetCapture() == NULL && !FindWindowA("#32768", NULL) && g_im_exit == 1,
+          "TrackPopupMenu did not end cleanly (capture %p, #32768 %p, WM_EXITMENULOOP %d)", (void *)GetCapture(), (void *)FindWindowA("#32768", NULL), g_im_exit);
+    DestroyMenu(pm);
+    DestroyWindow(o);
+
+    /* #5: moving a WS_VISIBLE message-only window over the cursor queues no WM_MOUSEMOVE */
+    HWND under = CreateWindowExA(0, "WawPlain", "u", WS_POPUP | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, inst, NULL);
+    HWND mo = CreateWindowExA(0, "WawPlain", "mo", WS_VISIBLE, 0, 0, 100, 100, HWND_MESSAGE, NULL, inst, NULL);
+    SetCursorPos(50, 50);
+    pump_all();
+    MoveWindow(mo, 10, 10, 100, 100, FALSE);
+    CHECK(!PeekMessageA(&m, NULL, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE), "moving a message-only window queued WM_MOUSEMOVE to %p", (void *)m.hwnd);
+    DestroyWindow(mo);
+    DestroyWindow(under);
+}
+
 int main(void)
 {
     test_imm_disable_focus();
@@ -640,6 +797,7 @@ int main(void)
     test_mouse_capture_move_coalesce_drag();
     test_winevents_and_recursive_hooks();
     test_attach_focus_and_etched_static();
+    test_review_fixes();
 
     if (g_fails) {
         fprintf(stderr, "TEST_WAVE_AW_U32_BURN_1439 FAILED (%d failures)\n", g_fails);

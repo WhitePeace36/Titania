@@ -299,8 +299,9 @@ LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode = true);
 LRESULT call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t from, int slot, bool same_thread);
 bool cbt_refuses_activation(HWND h, bool mouse);   /* HCBT_ACTIVATE; callers test hooked(WH_CBT_) */
 void hooks_thread_exit(tt_thread *t);
-bool input_hook_eats(const MSG *m, bool remove, LPARAM extra);
-bool mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra, const MSG *orig = nullptr);
+/* orig: the queue entry as peeked; *queued: still in the queue (dropped here when eaten, then false) */
+bool input_hook_eats(const MSG *m, bool remove, LPARAM extra, const MSG *orig, bool *queued);
+bool mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra, const MSG *orig, bool *queued);
 bool ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt);
 bool ll_mouse_eaten(UINT msg, POINT pt, WORD data);
 /* (w may be destroyed when it runs; its struct stays) */
@@ -360,7 +361,7 @@ int toplevel_border(DWORD style, DWORD exstyle, int border, int pad);
 extern __thread MSG get_trail;
 bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
 void handle_internal(MSG *m);
-bool hit_test_input(MSG *m, bool remove, uint16_t input_src = 0, LPARAM extra = 0, const MSG *orig = nullptr);
+bool hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig, bool *queued);
 void drop_input(const MSG *m);
 void hotkeys_window_destroyed(HWND h);
 void pointer_window_destroyed(HWND h);
@@ -553,6 +554,7 @@ int title_text_a(HWND h, LPSTR buf, int n);
 int title_text_w(HWND h, LPWSTR buf, int n);
 void track_motion(void);
 void track_hover_timer(HWND h);
+bool window_timer(HWND h, UINT_PTR id, UINT ms, void *proc, bool sys, bool arm);
 void track_pointer_left(void);
 LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp);
 LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);

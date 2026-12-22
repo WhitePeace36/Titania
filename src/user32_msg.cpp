@@ -685,9 +685,10 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
  * until the next PeekMessage finds no posted/quit message (user32:msg:14493). */
 static __thread bool quit_qs_sticky;
 
-static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src)
+static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     if (hw) *hw = false;
+    *queued = false;
     if (extra) *extra = 0;
     if (in_src) *in_src = 0;
     struct tt_msgq *q = my_queue();
@@ -741,7 +742,9 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             if (extra) *extra = q->extra[i];
             if (in_src) *in_src = q->input_src[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
-            bool defer_rm = q->hw[i] || ((c & (QS_MOUSEMOVE_ | QS_MOUSEBUTTON_)) && (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_)));
+            /* mouse input stays queued until hit-tested and past WH_MOUSE (dropped before HCBT_CLICKSKIPPED); queued: the caller drops it */
+            bool defer_rm = (c & (QS_MOUSEMOVE_ | QS_MOUSEBUTTON_)) && (q->hw[i] || (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_)));
+            *queued = !(c & QS_INTERNAL_) && (!remove || defer_rm);
             if ((remove && !defer_rm) || (c & QS_INTERNAL_)) {
                 if ((c & QS_POINTER_) && q->pointer_frame_id[i])
                     pointer_note_retrieved(q->pointer_frame_id[i], (uint16_t)(out->wParam & 0xFFFFu));
@@ -908,10 +911,10 @@ static bool paint_pending(struct tt_msgq *q)
     msgq_unlock(q);
     return r;
 }
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0, LPARAM *extra = nullptr, uint16_t *in_src = nullptr)
+static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra, uint16_t *in_src, bool *queued)
 {
     bool hwl = false;
-    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src);
+    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra, in_src, queued);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
         if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
@@ -1344,21 +1347,17 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
      * of leaving the lock taken for good (Wine user32:msg peeks with NULL) */
     MSG msg, *m = &msg;
     for (;;) {
-        bool hw;
+        bool hw, queued;   /* queued: the entry is still in the queue (dropped at most once, from `seen`) */
         LPARAM extra = 0;
         uint16_t src = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
-        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src)) return FALSE;
+        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src, &queued)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { handle_internal(m); continue; }
         if (m->message == TT_WM_CALL) { ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
-        bool defer_mouse = !hw && src && (m->message >= WM_MOUSEMOVE && m->message <= 0x020E) &&
-                           (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_));
-        MSG seen;
-        if (hw || defer_mouse || !(flags & PM_REMOVE)) seen = *m;
-        if (hw) {
-            bool keep = hit_test_input(m, flags & PM_REMOVE, src, extra, &seen);
-            if (!keep) { drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
-            if (flags & PM_REMOVE) drop_input(&seen);
+        MSG seen = *m;
+        if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra, &seen, &queued)) {   /* nowhere to go, or a WH_MOUSE hook: dropped */
+            if (queued) drop_input(&seen);
+            continue;
         }
         uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
         /* (src: input, not a message a program posted) */
@@ -1366,11 +1365,11 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         if (__builtin_expect(hooks, 0) && src && !hw) {
             uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
             cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
-            bool eaten = input_hook_eats(m, flags & PM_REMOVE, extra);
+            bool eaten = input_hook_eats(m, flags & PM_REMOVE, extra, &seen, &queued);
             cur_input_src_device = pd; cur_input_src_origin = po;
-            if (eaten) { if (defer_mouse || !(flags & PM_REMOVE)) drop_input(&seen); continue; }
+            if (eaten) { if (queued) drop_input(&seen); continue; }
         }
-        if (defer_mouse && (flags & PM_REMOVE)) drop_input(&seen);
+        if (queued && (flags & PM_REMOVE)) drop_input(&seen);
         if (flags & PM_REMOVE) {
             if (m->message == 0x00FF /* WM_INPUT */) {
                 static __thread HANDLE cur_raw_input;
@@ -1815,37 +1814,13 @@ static void purge_materialized_timer_locked(struct tt_msgq *q, HWND h, UINT_PTR 
         internal_left_locked(q, QS_TIMER_);
     }
 }
-WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
+/* the queue-lock work of SetTimer / KillTimer: no TEB, no LastError (err), so that window_timer can run on the Wayland thread */
+static UINT_PTR timer_set_q(struct tt_msgq *q, tt_window *tw, HWND h, UINT_PTR id, UINT ms, void *proc, bool sys, DWORD *err)
 {
-    if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if (ms < 10) ms = 10;
-    else if (ms > 0x7FFFFFFFu) ms = 0x7FFFFFFFu;
-    if (tol && tol != 0xFFFFFFFFu && (uint64_t)ms + tol > 0x7FFFFFFFu) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if (sys && !h) {
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
-    }
-    tt_window *tw = nullptr;
-    if (h) {
-        tw = tt_window_get(h);
-        if (!tw || !tw->thread) {
-            tt_set_last_error((tw || tt_xwin_owner(h, NULL)) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
-            return 0;
-        }
-    }
-    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
-    struct tt_msgq *q = ref.q;
-    if (q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
     msgq_lock(q);
     if (tw && __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) {
         msgq_unlock(q);
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        *err = ERROR_INVALID_WINDOW_HANDLE;
         return 0;
     }
     tt_timer_store *ts = q->timer_store;
@@ -1858,14 +1833,14 @@ WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG 
     if (!t) {
         if (q->timer_count >= MAX_QUEUE_TIMERS) {
             msgq_unlock(q);
-            tt_set_last_error(1158 /* ERROR_NO_MORE_USER_HANDLES */);
+            *err = 1158 /* ERROR_NO_MORE_USER_HANDLES */;
             return 0;
         }
         t = (tt_timer *)calloc(1, sizeof *t);
-        if (!t) { msgq_unlock(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (!t) { msgq_unlock(q); *err = ERROR_NOT_ENOUGH_MEMORY; return 0; }
         if (!ts) {
             ts = new (std::nothrow) tt_timer_store();
-            if (!ts) { free(t); msgq_unlock(q); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            if (!ts) { free(t); msgq_unlock(q); *err = ERROR_NOT_ENOUGH_MEMORY; return 0; }
             q->timer_store = ts;
         }
         if (!h) { static UINT_PTR next = 0x7000; id = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); }
@@ -1894,19 +1869,39 @@ WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG 
     tt_thread_wake_msg(q->owner);
     return id ? id : 1;
 }
-WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
+WINAPI UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
 {
+    if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (ms < 10) ms = 10;
+    else if (ms > 0x7FFFFFFFu) ms = 0x7FFFFFFFu;
+    if (tol && tol != 0xFFFFFFFFu && (uint64_t)ms + tol > 0x7FFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (sys && !h) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     tt_window *tw = nullptr;
     if (h) {
         tw = tt_window_get(h);
         if (!tw || !tw->thread) {
             tt_set_last_error((tw || tt_xwin_owner(h, NULL)) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
-            return FALSE;
+            return 0;
         }
     }
     queue_ref ref(tw ? tw->thread : tt_ensure_thread());
-    struct tt_msgq *q = ref.q;
-    if (q == &dead_queue) return FALSE;
+    if (ref.q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
+    DWORD err = 0;
+    UINT_PTR r = timer_set_q(ref.q, tw, h, id, ms, proc, sys, &err);
+    if (!r) tt_set_last_error(err);
+    return r;
+}
+static bool timer_kill_q(struct tt_msgq *q, HWND h, UINT_PTR id, bool sys)
+{
     msgq_lock(q);
     bool removed = false;
     if (tt_timer_store *ts = q->timer_store) {
@@ -1925,7 +1920,32 @@ WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
         }
     }
     msgq_unlock(q);
-    return removed ? TRUE : FALSE;
+    return removed;
+}
+/* a window's timer from any thread, TEB or not, LastError untouched (arm false: kill); false: no such window or timer */
+bool tt_user32::window_timer(HWND h, UINT_PTR id, UINT ms, void *proc, bool sys, bool arm)
+{
+    tt_window *tw = tt_window_get(h);
+    if (!tw || !tw->thread) return false;
+    queue_ref ref(tw->thread);
+    if (ref.q == &dead_queue) return false;
+    if (!arm) return timer_kill_q(ref.q, h, id, sys);
+    DWORD err;
+    return timer_set_q(ref.q, tw, h, id, ms < 10 ? 10 : ms > 0x7FFFFFFFu ? 0x7FFFFFFFu : ms, proc, sys, &err) != 0;
+}
+WINAPI BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
+{
+    tt_window *tw = nullptr;
+    if (h) {
+        tw = tt_window_get(h);
+        if (!tw || !tw->thread) {
+            tt_set_last_error((tw || tt_xwin_owner(h, NULL)) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
+    }
+    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
+    if (ref.q == &dead_queue) return FALSE;
+    return timer_kill_q(ref.q, h, id, sys) ? TRUE : FALSE;
 }
 void tt_timers_window_destroyed(tt_thread *th, HWND h)
 {

@@ -2135,7 +2135,7 @@ static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } 
  * and WM_MOUSEACTIVATE (MA_* decides about activation and whether the click is eaten), and every
  * message is preceded by WM_SETCURSOR(hwnd, MAKELONG(hit, message)). HTNOWHERE and HTERROR only get
  * WM_SETCURSOR. False: the input is dropped. */
-bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig)
+bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig, bool *queued)
 {
     UINT msg = m->message;
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
@@ -2152,7 +2152,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     };
     auto mouse_hook_eats_src = [&](MSG *mm, LRESULT htr) -> bool {
         src_guard sg(input_src);
-        return mouse_hook_eats(mm, htr, remove, extra, orig);
+        return mouse_hook_eats(mm, htr, remove, extra, orig, queued);
     };
     bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
     if (tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
@@ -2186,7 +2186,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
                 w = tw;
                 retarget(m, w);
             } else if (w_gone) {
-                if (remove && tw->thread) {
+                if (tw->thread) {
                     retarget(m, tw);
                     queue_input(tw->thread, tw->hwnd, msg, m->wParam, m->lParam, true, 0, input_src);
                 }

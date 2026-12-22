@@ -1673,7 +1673,7 @@ bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int par
     if (y + h > b.bottom) y = b.bottom - h;
     if (x < b.left) x = b.left;
     if (y < b.top) y = b.top;
-    HWND wnd = pre_wnd ? pre_wnd : guarded_create_popup(0, 0, 0, 0, t->owner);
+    HWND wnd = pre_wnd ? (tt_window_get(pre_wnd) ? pre_wnd : nullptr) : guarded_create_popup(0, 0, 0, 0, t->owner);   /* (a callback may have destroyed it) */
     if (!wnd || menu_aborted) { if (wnd && !pre_wnd) guarded_destroy_window(wnd); return false; }
     {
         tt::ScopedLock l(menu_lock);
@@ -2215,7 +2215,7 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
         begin(&t, h);
         bool opened = !menu_aborted && open_popup(&t, m, x, y, nullptr, 0, pre_wnd);
         if (menu_aborted) {
-            if (!opened && pre_wnd && tt_window_get(pre_wnd)) guarded_destroy_window(pre_wnd);
+            if (t.pops.empty() && tt_window_get(pre_wnd)) guarded_destroy_window(pre_wnd);   /* (else cleanup_aborted destroys it) */
             cleanup_aborted(&t);
             menu_aborted = prev_aborted;
             return FALSE;
