@@ -8483,3 +8483,9 @@ tests/test_p6c_dstorage_1440.c ^test_p6c_dstorage_1440\b
 src/dstorage.cpp               ^(test_p6c_dstorage_1440(_pread)?|redist dstorage)\b
 src/util/gdeflate.h            ^test_p6c_dstorage_1440(_pread)?\b
 tests/test_p6c_dstorage_1440.c ^test_p6c_dstorage_1440(_pread)?\b
+src/process_env.cpp            ^(test_p6b_pfr_rm_fs_1440|files|shared)\b
+src/file_path.cpp              ^(test_p6b_pfr_rm_fs_1440|files|shared|wave_1032_reparse_symlink_junction)\b
+src/file_reparse.cpp           ^(test_p6b_pfr_rm_fs_1440|wave_1032_reparse_symlink_junction|wave_1114_win11_wineisms_w2_reparse)\b
+src/share.cpp                  ^(test_p6b_pfr_rm_fs_1440|files|shared)\b
+src/rstrtmgr.cpp               ^(test_p6b_pfr_rm_fs_1440|msi|wave_1257_unify_probe_utf)\b
+tests/test_p6b_pfr_rm_fs_1440.c ^test_p6b_pfr_rm_fs_1440\b

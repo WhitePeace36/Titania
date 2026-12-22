@@ -354,6 +354,7 @@ extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
+extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);   /* process_env.cpp */
 static bool w_has_trailing_sep(const WCHAR *w) { size_t n = tt_wcslen(w); return n > 0 && (w[n - 1] == '\\' || w[n - 1] == '/'); }
 static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, void *sa)
 {
@@ -377,6 +378,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (t_dir) { free(l); free(t); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
     if (w_has_trailing_sep(target)) { free(l); free(t); return set_error_ret(123 /* ERROR_INVALID_NAME */, FALSE); }
     int r = ::link(t, l), e = errno;
+    if (!r) tt_ci_cache_invalidate_dir(l, false);
     free(l); free(t);
     if (r) return set_error_ret(e == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(e), FALSE);
     return TRUE;
@@ -392,7 +394,12 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
      * on its directory: POSIX symlinks are untyped); SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: links need no
      * privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
     if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
-    if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t link_n = 0, target_n = 0;
+    if (!tt_safe_cwcsnlen(link, 32768, &link_n) || !tt_safe_cwcsnlen(target, 32768, &target_n)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (!target_n || !link_n) { tt_set_last_error(!link_n ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     bool is_dir_link = (flags & 1u) != 0;
     if (w_has_trailing_sep(link) && !is_dir_link) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     std::u16string link_clean((const char16_t *)link);
@@ -473,6 +480,7 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     if (!t) { free(l); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     int r = symlink(t, l), e = errno;
     if (!r) {
+        tt_ci_cache_invalidate_dir(l, false);
         tt_link_mark_set(l, TT_REPARSE_TAG_SYMLINK, flags & 1);
         if (save_rt) tt_link_rtarget_set(l, rt_flags, rt_sub, rt_print);
         tt_set_last_error(0);
@@ -483,6 +491,12 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
 }
 static WINAPI BOOLEAN tt_CreateSymbolicLinkA(const char *link, const char *target, DWORD flags)
 {
+    if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t ln = 0, tn = 0;
+    if (!tt_safe_cstrnlen(link, 32768, &ln) || !tt_safe_cstrnlen(target, 32768, &tn)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOLEAN r = tt_CreateSymbolicLinkW(l, t, flags); free(l); free(t); return r;
 }
 /* "C:\\\0Z:\\\0\0" from the GetLogicalDrives mask */

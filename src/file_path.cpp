@@ -279,6 +279,8 @@ bool tt_dir_is_empty(const char *path)
     closedir(d);
     return empty;
 }
+extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
+extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);
 /* DeleteFile and RemoveDirectory (share.cpp): a read-only file or a directory cannot be deleted
  * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
  * that does not share delete blocks it (ERROR_SHARING_VIOLATION), the name goes at once */
@@ -356,7 +358,7 @@ static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_lin
         bool dir_mark = false;
         if (allow_dir_link && tt_link_mark_get(u, &ls, &dir_mark) && dir_mark) return 0;
         struct stat ts;
-        if (stat(u, &ts)) return ERROR_PATH_NOT_FOUND;
+        if (stat(u, &ts)) return errno == ELOOP ? 1921 /* ERROR_CANT_RESOLVE_FILENAME */ : ERROR_PATH_NOT_FOUND;
         return S_ISDIR(ts.st_mode) ? 0 : 123 /* ERROR_INVALID_NAME */;
     }
     return 123 /* ERROR_INVALID_NAME */;
@@ -495,6 +497,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     else {
         struct stat nst{};
         if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
+        tt_ci_cache_invalidate_dir(u, false);
         tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
         if (sd_denies_dir_write(sa)) chmod(u, 0555);
         tt_dirwatch_flush();
@@ -689,21 +692,44 @@ static NTSTATUS case_rename(const char *ua, const char *ub, ULONG flags)
     t += leaf;
     NTSTATUS r = tt_share_rename(ua, NULL, t.c_str(), 0);   /* the share checks of the source */
     if (r) return r;
-    if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_shortcuts_changed_unix(ub); return 0; }
+    if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_ci_cache_invalidate_dir(ub, false); tt_shortcuts_changed_unix(ub); return 0; }
     int e = errno;
     if (renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ua, RENAME_NOREPLACE)) tt_log("MoveFile: %s left as %s (%s)\n", ua, t.c_str(), strerror(errno));
     return e == EEXIST ? (NTSTATUS)0xC0000035 /* OBJECT_NAME_COLLISION */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
+}
+static std::string full_path_str(const char *in);
+static std::string pfr_make_nt_path(const char *p)
+{
+    if (!p || !*p) return {};
+    if (!strncmp(p, "\\??\\", 4)) return std::string(p);
+    if (!strncmp(p, "\\\\?\\", 4)) return std::string("\\??\\") + (p + 4);
+    std::string fp = full_path_str(p);
+    if (fp.empty()) return {};
+    return "\\??\\" + fp;
 }
 static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
-    if (!b) {
-        if (!(flags & 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-        char *ua = nullptr;
-        if (DWORD ea = tt_ads_resolve_unix(a, &ua, nullptr, nullptr)) { tt_set_last_error(ea); return FALSE; }
-        BOOL ok = delete_path(a, ua, false); free(ua); return ok;
+    if (flags & 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */) {
+        if (flags & 2 /* MOVEFILE_COPY_ALLOWED */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!*a || (b && !*b)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        std::string nt_src = pfr_make_nt_path(a);
+        if (nt_src.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        std::string nt_dst;
+        if (b) {
+            nt_dst = pfr_make_nt_path(b);
+            if (nt_dst.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+            if (flags & 1 /* MOVEFILE_REPLACE_EXISTING */) nt_dst.insert(0, 1, '!');
+        }
+        if (!tt_pfr_record_rename(nt_src.c_str(), b ? nt_dst.c_str() : nullptr)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        tt_set_last_error(0);
+        return TRUE;
     }
+    if (!b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *ua = nullptr, *ub = nullptr;
     if (DWORD ea = tt_ads_resolve_unix(a, &ua, nullptr, nullptr)) { tt_set_last_error(ea); return FALSE; }
     if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) {
@@ -771,7 +797,7 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else if (rename(us, ud) != 0) tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else ok = TRUE;
+    else { tt_ci_cache_invalidate_dir(us, false); tt_ci_cache_invalidate_dir(ud, false); if (ub) tt_ci_cache_invalidate_dir(ub, false); ok = TRUE; }
     if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
     if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
     free(ud); free(us); free(ub);

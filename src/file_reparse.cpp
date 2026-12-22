@@ -16,6 +16,7 @@
 void tt_share_close(tt_object *o);                     /* share.cpp */
 bool tt_dir_is_empty(const char *path);                /* file_path.cpp */
 bool tt_drive_root_path(const char *u);                /* file_path.cpp */
+extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
 namespace {
 constexpr NTSTATUS ST_OK = 0, ST_OVERFLOW = (NTSTATUS)0x80000005, ST_TOO_SMALL = (NTSTATUS)0xC0000023,
     ST_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D, ST_ACCESS_DENIED_ = (NTSTATUS)0xC0000022, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB,
@@ -127,6 +128,7 @@ NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool 
         tt_file_path_set(o, strdup(path.c_str()));
         if (!link) tt_share_open(o, o->u.file.access, 7, false);   /* a new file: no other open of it */
     }
+    tt_ci_cache_invalidate_dir(path.c_str(), false);
     tt_shortcuts_changed_unix(path.c_str());
     return ST_OK;
 }

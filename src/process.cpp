@@ -2739,6 +2739,7 @@ static void *win_main_thread(void *p)
         tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
         tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
     }
+    { extern void tt_prefix_boot_pending_renames(void); tt_prefix_boot_pending_renames(); }
     tt_module *m = tt_load_exe(exe_path);
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
         extern DWORD tt_exe_load_status;

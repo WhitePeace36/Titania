@@ -65,13 +65,25 @@ static int test_locks_attrs_times(void)
     RCHECK(CreateFileA("locktest.bin", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);   /* read-only for real */
     RCHECK(SetFileAttributesA("locktest.bin", FILE_ATTRIBUTE_NORMAL) && GetFileAttributesA("locktest.bin") == FILE_ATTRIBUTE_NORMAL);
     RCHECK(DeleteFileA("locktest.bin"));
-    /* MoveFileEx with NULL new name fails with ERROR_PATH_NOT_FOUND unless MOVEFILE_DELAY_UNTIL_REBOOT is set */
+    /* MoveFileEx with NULL new name fails with ERROR_PATH_NOT_FOUND unless MOVEFILE_DELAY_UNTIL_REBOOT is set;
+     * with MOVEFILE_DELAY_UNTIL_REBOOT it queues into PendingFileRenameOperations and keeps the file until reboot. */
     HANDLE mf = CreateFileA("mvdel.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CloseHandle(mf);
     RCHECK(!MoveFileExA("mvdel.bin", NULL, 0) && GetLastError() == ERROR_PATH_NOT_FOUND && GetFileAttributesA("mvdel.bin") != INVALID_FILE_ATTRIBUTES);
-    RCHECK(MoveFileExA("mvdel.bin", NULL, MOVEFILE_DELAY_UNTIL_REBOOT) && GetFileAttributesA("mvdel.bin") == INVALID_FILE_ATTRIBUTES);
-    SetLastError(0);
-    RCHECK(!MoveFileExA("mvdel.bin", NULL, MOVEFILE_DELAY_UNTIL_REBOOT) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    RCHECK(MoveFileExA("mvdel.bin", NULL, MOVEFILE_DELAY_UNTIL_REBOOT) && GetFileAttributesA("mvdel.bin") != INVALID_FILE_ATTRIBUTES);
+    RCHECK(!MoveFileExA("mvdel.bin", "mvdel2.bin", MOVEFILE_DELAY_UNTIL_REBOOT | MOVEFILE_COPY_ALLOWED) && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        HKEY hsm = NULL;
+        RCHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager", 0, KEY_READ | KEY_WRITE, &hsm) == ERROR_SUCCESS);
+        if (hsm) {
+            WCHAR pfr[1024] = { 0 };
+            DWORD typ = 0, cb = sizeof(pfr);
+            RCHECK(RegQueryValueExW(hsm, L"PendingFileRenameOperations", NULL, &typ, (BYTE *)pfr, &cb) == ERROR_SUCCESS && typ == REG_MULTI_SZ && wcsstr(pfr, L"mvdel.bin") != NULL);
+            RegDeleteValueW(hsm, L"PendingFileRenameOperations");
+            RegCloseKey(hsm);
+        }
+    }
+    RCHECK(DeleteFileA("mvdel.bin"));
     return rfails;
 }
 /* ReadFile/WriteFile with an OVERLAPPED on a handle opened without FILE_FLAG_OVERLAPPED transfer at

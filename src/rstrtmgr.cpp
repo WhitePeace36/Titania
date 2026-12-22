@@ -40,6 +40,7 @@ constexpr DWORD RM_ERR_NOT_ENOUGH_MEMORY    = 8;
 constexpr DWORD RM_ERR_INVALID_PARAMETER    = 87;
 constexpr DWORD RM_ERR_BAD_ARGUMENTS        = 160;
 constexpr DWORD RM_ERR_MORE_DATA            = 234;
+constexpr DWORD RM_ERR_FAIL_NOACTION_REBOOT = 350;
 constexpr DWORD RM_ERR_MAX_SESSIONS_REACHED = 353;
 constexpr DWORD RM_ERR_NOACCESS             = 998;
 constexpr DWORD RM_ERR_CANCELLED            = 1223;
@@ -328,11 +329,14 @@ static bool pid_holds_any_target(pid_t pid, const std::unordered_set<DevIno, Dev
         closedir(d);
     }
 
-    /* 2. Check /proc/<pid>/exe */
+    /* 2. Check /proc/<pid>/exe and Titania's Windows image path (loaded into anonymous mmap after closing the PE fd) */
     char exep[64];
     snprintf(exep, sizeof(exep), "/proc/%u/exe", (unsigned)pid);
     struct stat est = {};
     if (stat(exep, &est) == 0 && targets.count({ est.st_dev, est.st_ino }))
+        return true;
+    std::string win_exe_u = proc_exe_unix_path(pid);
+    if (!win_exe_u.empty() && stat(win_exe_u.c_str(), &est) == 0 && targets.count({ est.st_dev, est.st_ino }))
         return true;
 
     /* 3. Stream /proc/<pid>/maps line-by-line (no truncation cap for large processes) */
@@ -680,7 +684,7 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
         rm_sessions_by_key[key_ascii] = sess;
     }
 
-    *pSessionHandle = handle;
+    memcpy(pSessionHandle, &handle, sizeof(handle));
     memcpy(strSessionKey, key_w, (CCH_RM_SESSION_KEY_ + 1) * sizeof(WCHAR));
     return RM_ERR_SUCCESS;
 }
@@ -709,7 +713,7 @@ static WINAPI DWORD tt_RmJoinSession(DWORD *pSessionHandle, const WCHAR *strSess
         rm_handles[handle] = { it->second, false };
     }
 
-    *pSessionHandle = handle;
+    memcpy(pSessionHandle, &handle, sizeof(handle));
     return RM_ERR_SUCCESS;
 }
 
@@ -759,9 +763,11 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         if (!tt_mem_readable(rgsFileNames, arr_bytes)) return RM_ERR_NOACCESS;
         new_files.reserve(nFiles);
         for (UINT i = 0; i < nFiles; i++) {
+            const WCHAR *elem = nullptr;
+            memcpy(&elem, rgsFileNames + i, sizeof(elem));
             std::u16string wp;
             DWORD err = RM_ERR_SUCCESS;
-            if (!read_guest_wstr(rgsFileNames[i], wp, &err)) return err;
+            if (!read_guest_wstr(elem, wp, &err)) return err;
             if (wp.empty()) return RM_ERR_BAD_ARGUMENTS;
             RmRegFile rf;
             rf.win_path = std::move(wp);
@@ -776,7 +782,8 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         if (__builtin_mul_overflow((size_t)nApplications, sizeof(RM_UNIQUE_PROCESS_), &arr_bytes))
             return RM_ERR_BAD_ARGUMENTS;
         if (!tt_mem_readable(rgApplications, arr_bytes)) return RM_ERR_NOACCESS;
-        new_procs.assign(rgApplications, rgApplications + nApplications);
+        new_procs.resize(nApplications);
+        memcpy(new_procs.data(), rgApplications, arr_bytes);
     }
 
     std::vector<std::u16string> new_svcs;
@@ -785,9 +792,11 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
         if (!tt_mem_readable(rgsServiceNames, arr_bytes)) return RM_ERR_NOACCESS;
         new_svcs.reserve(nServices);
         for (UINT i = 0; i < nServices; i++) {
+            const WCHAR *elem = nullptr;
+            memcpy(&elem, rgsServiceNames + i, sizeof(elem));
             std::u16string sn;
             DWORD err = RM_ERR_SUCCESS;
-            if (!read_guest_wstr(rgsServiceNames[i], sn, &err)) return err;
+            if (!read_guest_wstr(elem, sn, &err)) return err;
             if (sn.empty()) return RM_ERR_BAD_ARGUMENTS;
             new_svcs.push_back(std::move(sn));
         }
@@ -835,7 +844,8 @@ static WINAPI DWORD tt_RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, 
         !tt_mem_writable(lpdwRebootReasons, sizeof(DWORD)))
         return RM_ERR_NOACCESS;
 
-    UINT cap = *pnProcInfo;
+    UINT cap = 0;
+    memcpy(&cap, pnProcInfo, sizeof(cap));
     if (cap > 0) {
         if (!rgAffectedApps) return RM_ERR_BAD_ARGUMENTS;
         size_t out_bytes = 0;
@@ -860,31 +870,86 @@ static WINAPI DWORD tt_RmGetList(DWORD dwSessionHandle, UINT *pnProcInfoNeeded, 
     DWORD reboot_reasons = RM_REBOOT_NONE;
     discover_affected_apps(snap, apps, reboot_reasons);
 
-    *pnProcInfoNeeded = (UINT)apps.size();
-    *lpdwRebootReasons = reboot_reasons;
+    UINT needed = (UINT)apps.size();
+    memcpy(pnProcInfoNeeded, &needed, sizeof(needed));
+    memcpy(lpdwRebootReasons, &reboot_reasons, sizeof(reboot_reasons));
 
     if (apps.empty()) {
-        *pnProcInfo = 0;
+        UINT zero = 0;
+        memcpy(pnProcInfo, &zero, sizeof(zero));
         return RM_ERR_SUCCESS;
     }
 
     if (cap < apps.size()) {
         for (UINT i = 0; i < cap; i++)
-            rgAffectedApps[i] = apps[i].info;
-        *pnProcInfo = cap;
+            memcpy(rgAffectedApps + i, &apps[i].info, sizeof(RM_PROCESS_INFO_));
+        memcpy(pnProcInfo, &cap, sizeof(cap));
         return RM_ERR_MORE_DATA;
     }
 
     for (size_t i = 0; i < apps.size(); i++)
-        rgAffectedApps[i] = apps[i].info;
-    *pnProcInfo = (UINT)apps.size();
+        memcpy(rgAffectedApps + i, &apps[i].info, sizeof(RM_PROCESS_INFO_));
+    memcpy(pnProcInfo, &needed, sizeof(needed));
     return RM_ERR_SUCCESS;
+}
+
+struct RmEnumWinCtx {
+    DWORD pid;
+    DWORD (WINAPI *get_pid)(HWND, DWORD *);
+    std::vector<HWND> hwnds;
+};
+
+static WINAPI BOOL rm_enum_windows_cb(HWND hwnd, LPARAM lp)
+{
+    auto *c = (RmEnumWinCtx *)(intptr_t)lp;
+    DWORD wp = 0;
+    c->get_pid(hwnd, &wp);
+    if (wp == c->pid) c->hwnds.push_back(hwnd);
+    return TRUE;
+}
+
+static bool rm_post_graceful_close(DWORD target_pid)
+{
+    typedef BOOL (WINAPI *enum_cb_t)(HWND, LPARAM);
+    typedef BOOL (WINAPI *enum_fn_t)(enum_cb_t, LPARAM);
+    typedef DWORD (WINAPI *gwtpid_fn_t)(HWND, DWORD *);
+    typedef BOOL (WINAPI *post_fn_t)(HWND, UINT, WPARAM, LPARAM);
+    auto pEnum = (enum_fn_t)tt_builtin_lookup("user32", "EnumWindows");
+    auto pPid = (gwtpid_fn_t)tt_builtin_lookup("user32", "GetWindowThreadProcessId");
+    auto pPost = (post_fn_t)tt_builtin_lookup("user32", "PostMessageW");
+    if (!pEnum || !pPid || !pPost) return false;
+    RmEnumWinCtx ctx{ target_pid, pPid, {} };
+    pEnum(rm_enum_windows_cb, (LPARAM)(intptr_t)&ctx);
+    for (HWND h : ctx.hwnds) {
+        pPost(h, 0x0011 /* WM_QUERYENDSESSION */, 0, 1 /* ENDSESSION_CLOSEAPP */);
+        pPost(h, 0x0016 /* WM_ENDSESSION */, 1 /* TRUE */, 1 /* ENDSESSION_CLOSEAPP */);
+        pPost(h, 0x0010 /* WM_CLOSE */, 0, 0);
+    }
+    return !ctx.hwnds.empty();
+}
+
+static void rm_wait_pid_exit(pid_t pid, uint64_t max_ms)
+{
+    struct timespec start_ts = {}, now_ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    uint64_t deadline_ns = (uint64_t)start_ts.tv_sec * 1000000000ull + (uint64_t)start_ts.tv_nsec + max_ms * 1000000ull;
+    for (;;) {
+        ProcStatInfo psi;
+        if (!read_proc_stat(pid, psi)) return;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ull + (uint64_t)now_ts.tv_nsec;
+        if (now_ns >= deadline_ns) return;
+        struct timespec sl = { 0, 10000000 }; /* 10 ms */
+        nanosleep(&sl, nullptr);
+    }
 }
 
 static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_WRITE_STATUS_CALLBACK_ fnStatus)
 {
     if (lActionFlags & ~(RM_FORCE_SHUTDOWN | RM_SHUTDOWN_ONLY_REGISTERED))
         return RM_ERR_BAD_ARGUMENTS;
+    if (fnStatus && !tt_mem_readable((const void *)fnStatus, 1))
+        return RM_ERR_NOACCESS;
 
     std::shared_ptr<RmSession> sess;
     SessionSnapshot snap;
@@ -907,6 +972,13 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
     DWORD reboot_reasons = RM_REBOOT_NONE;
     discover_affected_apps(snap, apps, reboot_reasons);
 
+    if ((lActionFlags & RM_SHUTDOWN_ONLY_REGISTERED) && !(lActionFlags & RM_FORCE_SHUTDOWN)) {
+        for (const auto &da : apps) {
+            if (!da.no_shutdown && !da.is_self && (da.info.AppStatus & RM_STATUS_RUNNING) && !da.info.bRestartable)
+                return RM_ERR_FAIL_NOACTION_REBOOT;
+        }
+    }
+
     std::vector<StoppedProcInfo> newly_stopped;
     auto commit_stopped = [&]() {
         if (newly_stopped.empty()) return;
@@ -928,9 +1000,23 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         DWORD pid = da.info.Process.dwProcessId;
         if (!da.no_shutdown && !da.is_self && (da.info.AppStatus & RM_STATUS_RUNNING) &&
             pid > 1 && pid <= (DWORD)INT_MAX) {
-            /* Safety: only our own CreateProcess children, through their pidfds (bug: kill(pid), another process's by then) */
-            int sig = (lActionFlags & RM_FORCE_SHUTDOWN) ? SIGKILL : SIGTERM;
-            if (tt_spawn_signal_child(pid, sig)) newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
+            bool stopped = false;
+            if (!(lActionFlags & RM_FORCE_SHUTDOWN)) {
+                if (rm_post_graceful_close(pid)) {
+                    rm_wait_pid_exit((pid_t)pid, 150);
+                    ProcStatInfo check_psi;
+                    if (!read_proc_stat((pid_t)pid, check_psi)) stopped = true;
+                }
+            }
+            if (!stopped) {
+                /* Safety: only our own CreateProcess children, through their pidfds (bug: kill(pid), another process's by then) */
+                int sig = (lActionFlags & RM_FORCE_SHUTDOWN) ? SIGKILL : SIGTERM;
+                if (tt_spawn_signal_child(pid, sig)) {
+                    rm_wait_pid_exit((pid_t)pid, 300);
+                    stopped = true;
+                }
+            }
+            if (stopped) newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
         }
         if (fnStatus && total > 0) {
             UINT pct = (UINT)(((i + 1) * 90) / total);
@@ -949,6 +1035,8 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
 static WINAPI DWORD tt_RmRestart(DWORD dwSessionHandle, DWORD dwRestartFlags, RM_WRITE_STATUS_CALLBACK_ fnStatus)
 {
     if (dwRestartFlags != 0) return RM_ERR_BAD_ARGUMENTS;
+    if (fnStatus && !tt_mem_readable((const void *)fnStatus, 1))
+        return RM_ERR_NOACCESS;
 
     std::shared_ptr<RmSession> sess;
     {
@@ -994,7 +1082,7 @@ static WINAPI DWORD tt_RmAddFilter(DWORD dwSessionHandle, const WCHAR *strModule
     } else if (pProcess) {
         if (!tt_mem_readable(pProcess, sizeof(RM_UNIQUE_PROCESS_))) return RM_ERR_NOACCESS;
         entry.trigger = RM_FILTER_TRIGGER_PROCESS;
-        entry.proc = *pProcess;
+        memcpy(&entry.proc, pProcess, sizeof(RM_UNIQUE_PROCESS_));
     } else {
         DWORD err = RM_ERR_SUCCESS;
         if (!read_guest_wstr(strServiceShortName, entry.str, &err)) return err;
@@ -1039,7 +1127,7 @@ static WINAPI DWORD tt_RmRemoveFilter(DWORD dwSessionHandle, const WCHAR *strMod
         trigger = RM_FILTER_TRIGGER_FILE;
     } else if (pProcess) {
         if (!tt_mem_readable(pProcess, sizeof(RM_UNIQUE_PROCESS_))) return RM_ERR_NOACCESS;
-        target_proc = *pProcess;
+        memcpy(&target_proc, pProcess, sizeof(RM_UNIQUE_PROCESS_));
         trigger = RM_FILTER_TRIGGER_PROCESS;
     } else {
         DWORD err = RM_ERR_SUCCESS;
@@ -1082,7 +1170,8 @@ static WINAPI DWORD tt_RmGetFilterList(DWORD dwSessionHandle, BYTE *pbFilterBuf,
     }
 
     if (filters.empty()) {
-        *cbFilterBufNeeded = 0;
+        DWORD zero = 0;
+        memcpy(cbFilterBufNeeded, &zero, sizeof(zero));
         return RM_ERR_SUCCESS;
     }
 
@@ -1106,8 +1195,9 @@ static WINAPI DWORD tt_RmGetFilterList(DWORD dwSessionHandle, BYTE *pbFilterBuf,
         entry_sizes.push_back(sz);
     }
 
-    *cbFilterBufNeeded = (DWORD)total;
-    if (!pbFilterBuf || cbFilterBuf < (DWORD)total)
+    DWORD total_dw = (DWORD)total;
+    memcpy(cbFilterBufNeeded, &total_dw, sizeof(total_dw));
+    if (!pbFilterBuf || cbFilterBuf < total_dw)
         return RM_ERR_MORE_DATA;
 
     memset(pbFilterBuf, 0, total);
@@ -1115,21 +1205,22 @@ static WINAPI DWORD tt_RmGetFilterList(DWORD dwSessionHandle, BYTE *pbFilterBuf,
     for (size_t i = 0; i < filters.size(); i++) {
         const auto &f = filters[i];
         size_t esz = entry_sizes[i];
-        auto *info = (RM_FILTER_INFO_ *)(pbFilterBuf + off);
-        info->FilterAction = f.action;
-        info->FilterTrigger = f.trigger;
-        info->cbNextOffset = (i + 1 < filters.size()) ? (DWORD)esz : 0;
+        RM_FILTER_INFO_ info = {};
+        info.FilterAction = f.action;
+        info.FilterTrigger = f.trigger;
+        info.cbNextOffset = (i + 1 < filters.size()) ? (DWORD)esz : 0;
 
         if (f.trigger == RM_FILTER_TRIGGER_PROCESS) {
-            info->Process = f.proc;
+            info.Process = f.proc;
         } else {
             WCHAR *str_dst = (WCHAR *)(pbFilterBuf + off + sizeof(RM_FILTER_INFO_));
             copy_u16_to_wbuf(f.str, str_dst, f.str.size() + 1);
             if (f.trigger == RM_FILTER_TRIGGER_FILE)
-                info->strFilename = str_dst;
+                info.strFilename = str_dst;
             else
-                info->strServiceShortName = str_dst;
+                info.strServiceShortName = str_dst;
         }
+        memcpy(pbFilterBuf + off, &info, sizeof(info));
         off += esz;
     }
     return RM_ERR_SUCCESS;
@@ -1146,7 +1237,7 @@ static WINAPI DWORD tt_RmReserveHeap(DWORD *pSize)
     if (pSize) {
         if (!tt_mem_readable(pSize, sizeof(DWORD)))
             return RM_ERR_INVALID_PARAMETER;
-        req = *pSize;
+        memcpy(&req, pSize, sizeof(req));
     }
     if (req > kMaxReserve)
         return RM_ERR_NOT_ENOUGH_MEMORY;

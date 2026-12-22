@@ -35,9 +35,11 @@ DWORD tt_errno_to_win(int e)
 }
 
 /* Bounded per-directory case-folding LRU cache for resolve_ci(), keyed by (st_dev, st_ino)
- * and validated by (st_mtim, st_ctim, st_nlink, st_size). Snapshots whose ctime is too recent
- * (within coarse kernel clock / 1-second FS granularity) are scanned without caching so newly
- * created, deleted, or renamed entries are always seen immediately. */
+ * and validated by (st_mtim, st_ctim, st_nlink, st_size). In-process mutations invalidate the
+ * parent directory immediately via tt_ci_cache_invalidate_dir(). Unsettled snapshots (ctime
+ * within the coarse kernel clock / 1-second FS granularity) are still cached so freshly
+ * populated 10k–100k+ file directories resolve in O(1), with O(1) lstat verification on
+ * positive hits and refresh on negative misses until ctime settles. */
 namespace {
 struct CiDirKey {
     dev_t dev;
@@ -58,17 +60,19 @@ struct CiDirEntry {
     struct timespec mtim, ctim;
     nlink_t nlink;
     off_t size;
-    std::unordered_map<std::string, std::string> names;   /* ASCII-lowercase -> on-disk d_name */
+    std::unordered_map<std::string, std::string> names;   /* case-folded -> on-disk d_name */
     uint8_t referenced = 0;                               /* atomic CLOCK bit set under ScopedRdLock */
+    bool settled = false;                                 /* true once ctime predates coarse clock tick */
 };
 struct CiDirCache {
-    static constexpr size_t MAX_DIRS = 128;
-    static constexpr size_t MAX_DIR_ENTRIES = 16384;
-    static constexpr size_t MAX_TOTAL_ENTRIES = 65536;
+    static constexpr size_t MAX_DIRS = 512;
+    static constexpr size_t MAX_DIR_ENTRIES = 131072;
+    static constexpr size_t MAX_TOTAL_ENTRIES = 262144;
     pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
     std::list<CiDirEntry> lru;
     std::unordered_map<CiDirKey, std::list<CiDirEntry>::iterator, CiDirKeyHash> map;
     size_t total_entries = 0;
+    std::atomic<size_t> cached_dirs{ 0 };
 };
 CiDirCache &ci_cache()
 {
@@ -206,6 +210,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     CiDirCache &c = ci_cache();
     bool cache_short_hit = false;
     bool stale_entry = false;
+    bool verify_pos = false;
     std::vector<std::pair<std::string, std::string>> cached_entries;
     {
         tt::ScopedRdLock l(c.mu);
@@ -223,27 +228,41 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                     if (rl > NAME_MAX) rl = NAME_MAX;
                     memcpy(out_comp, ni->second.data(), rl);
                     out_comp[rl] = '\0';
-                    return true;
+                    if (e.settled) return true;
+                    verify_pos = true;
+                } else if (e.settled) {
+                    if (!try_short) return false;
+                    cached_entries.assign(e.names.begin(), e.names.end());
+                    cache_short_hit = true;
+                } else {
+                    stale_entry = true;
                 }
-                if (!try_short) return false;
-                cached_entries.assign(e.names.begin(), e.names.end());
-                cache_short_hit = true;
             } else {
                 stale_entry = true;
             }
         }
+    }
+    if (verify_pos) {
+        std::string full(dir_path);
+        if (!full.empty() && full.back() != '/') full.push_back('/');
+        full += out_comp;
+        struct stat cst;
+        if (lstat(full.c_str(), &cst) == 0) return true;
+        stale_entry = true;
     }
     if (stale_entry) {
         tt::ScopedWrLock l(c.mu);
         auto it = c.map.find(key);
         if (it != c.map.end()) {
             const CiDirEntry &e = *it->second;
-            if (e.mtim.tv_sec != dst.st_mtim.tv_sec || e.mtim.tv_nsec != dst.st_mtim.tv_nsec ||
+            if (!e.settled ||
+                e.mtim.tv_sec != dst.st_mtim.tv_sec || e.mtim.tv_nsec != dst.st_mtim.tv_nsec ||
                 e.ctim.tv_sec != dst.st_ctim.tv_sec || e.ctim.tv_nsec != dst.st_ctim.tv_nsec ||
                 e.nlink != dst.st_nlink || e.size != dst.st_size) {
                 c.total_entries -= e.names.size();
                 c.lru.erase(it->second);
                 c.map.erase(it);
+                c.cached_dirs.store(c.map.size(), std::memory_order_release);
             }
         }
     }
@@ -255,20 +274,21 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (!d) return false;
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
-    /* Overflow-safe age comparison: only cache when ctime is older than the kernel coarse-clock
+    /* Overflow-safe age comparison: settled once ctime is older than the kernel coarse-clock
      * margin (50 ms) or 3 s for coarse 1-2 s filesystems (e.g. FAT32) where tv_nsec == 0. */
-    bool cacheable = false;
+    bool settled = false;
     if (have_fstat) {
         time_t dsec = now_ts.tv_sec - fdst.st_ctim.tv_sec;
         long dnsec = now_ts.tv_nsec - fdst.st_ctim.tv_nsec;
         if (fdst.st_ctim.tv_nsec == 0) {
-            cacheable = (now_ts.tv_sec > fdst.st_ctim.tv_sec) &&
-                        (dsec > 3 || (dsec == 3 && dnsec >= 0));
+            settled = (now_ts.tv_sec > fdst.st_ctim.tv_sec) &&
+                      (dsec > 3 || (dsec == 3 && dnsec >= 0));
         } else {
-            cacheable = (now_ts.tv_sec >= fdst.st_ctim.tv_sec) &&
-                        (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
+            settled = (now_ts.tv_sec >= fdst.st_ctim.tv_sec) &&
+                      (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
         }
     }
+    bool cacheable = have_fstat;
 
     bool matched = false;
     std::unordered_map<std::string, std::string> names;
@@ -341,13 +361,47 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             c.map.erase(back.key);
             c.lru.pop_back();
         }
-        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0 });
+        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled });
         c.map[fkey] = c.lru.begin();
         c.total_entries += add;
+        c.cached_dirs.store(c.map.size(), std::memory_order_release);
     }
     return matched;
 }
 } // namespace
+
+/* Invalidate the parent directory of unix_path (or unix_path itself when is_dir_itself) in CiDirCache.
+ * Zero syscalls / zero locks when no directories are cached. */
+void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself)
+{
+    if (!unix_path || !*unix_path) return;
+    CiDirCache &c = ci_cache();
+    if (c.cached_dirs.load(std::memory_order_acquire) == 0) return;
+    std::string dir;
+    if (is_dir_itself) {
+        dir = unix_path;
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    } else {
+        size_t len = strlen(unix_path);
+        while (len > 1 && unix_path[len - 1] == '/') len--;
+        const char *sl = nullptr;
+        for (size_t i = len; i > 0; i--) {
+            if (unix_path[i - 1] == '/') { sl = unix_path + (i - 1); break; }
+        }
+        dir = sl ? (sl == unix_path ? std::string("/") : std::string(unix_path, (size_t)(sl - unix_path))) : std::string(".");
+    }
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    CiDirKey key{ st.st_dev, st.st_ino };
+    tt::ScopedWrLock l(c.mu);
+    auto it = c.map.find(key);
+    if (it != c.map.end()) {
+        c.total_entries -= it->second->names.size();
+        c.lru.erase(it->second);
+        c.map.erase(it);
+        c.cached_dirs.store(c.map.size(), std::memory_order_release);
+    }
+}
 
 /* Pure-string 8.3 short-name (~1, zero syscalls) for FindFirstFile fast-path matching. */
 bool tt_dos_short_approx(const char *name, char out[16])
@@ -2819,6 +2873,291 @@ static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
     if (si && tt_mem_writable(si, sizeof *si)) memcpy(si, &cached, sizeof cached);
 }
 static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { fill_startup_info(si, true); }
+
+extern bool tt_drive_root_path(const char *u);
+
+namespace {
+
+static pthread_mutex_t pfr_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static int prefix_live_fd = -1;
+
+/* Parse REG_MULTI_SZ PendingFileRenameOperations into (src, dst) pairs.
+ * An empty dst means DELETE src (and does NOT terminate the list); an empty src terminates. */
+static std::vector<std::pair<std::u16string, std::u16string>> pfr_parse_pairs(const WCHAR *w, size_t nchars)
+{
+    std::vector<std::pair<std::u16string, std::u16string>> pairs;
+    size_t pos = 0;
+    while (pos < nchars && w[pos] != 0) {
+        size_t s0 = pos;
+        while (pos < nchars && w[pos] != 0) pos++;
+        std::u16string src((const char16_t *)(w + s0), pos - s0);
+        if (pos < nchars) pos++;
+        std::u16string dst;
+        if (pos < nchars) {
+            size_t d0 = pos;
+            while (pos < nchars && w[pos] != 0) pos++;
+            dst.assign((const char16_t *)(w + d0), pos - d0);
+            if (pos < nchars) pos++;
+        }
+        pairs.emplace_back(std::move(src), std::move(dst));
+    }
+    return pairs;
+}
+
+static std::vector<WCHAR> pfr_serialize_pairs(const std::vector<std::pair<std::u16string, std::u16string>> &pairs)
+{
+    std::vector<WCHAR> out;
+    for (const auto &pr : pairs) {
+        out.insert(out.end(), pr.first.begin(), pr.first.end());
+        out.push_back(0);
+        out.insert(out.end(), pr.second.begin(), pr.second.end());
+        out.push_back(0);
+    }
+    out.push_back(0);
+    return out;
+}
+
+static char *pfr_nt_path_to_unix(const std::u16string &s_in)
+{
+    std::u16string s = s_in;
+    if (s.size() >= 2 && s[0] == u'*' && s[1] == u'1') s.erase(0, 2);   /* Win11 prefix */
+    if (s.size() >= 4 && ((s[0] == u'\\' && s[1] == u'?' && s[2] == u'?' && s[3] == u'\\') ||
+                          (s[0] == u'\\' && s[1] == u'\\' && s[2] == u'?' && s[3] == u'\\'))) {
+        s.erase(0, 4);
+    }
+    if (s.empty()) return nullptr;
+    char *u8 = tt_w2u((const WCHAR *)s.c_str(), (int)s.size());
+    if (!u8) return nullptr;
+    char *u = tt_win_to_unix(u8);
+    free(u8);
+    if (!u || !*u || !strcmp(u, "/")) { free(u); return nullptr; }
+    if (tt_drive_root_path(u)) { free(u); return nullptr; }
+    return u;
+}
+
+static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bool replace)
+{
+    int sfd;
+    do sfd = open(usrc, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); while (sfd < 0 && errno == EINTR);
+    if (sfd < 0) return false;
+    const char *sl = strrchr(udst, '/');
+    std::string tmp(udst, sl ? (size_t)(sl - udst) + 1 : 0);
+    static unsigned pfr_seq;
+    char leaf[64];
+    snprintf(leaf, sizeof leaf, ".tt-pfr-%x-%x.tmp", (unsigned)getpid(),
+             __atomic_fetch_add(&pfr_seq, 1, __ATOMIC_RELAXED));
+    tmp += leaf;
+    int dfd;
+    do dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) { close(sfd); return false; }
+    char buf[65536];
+    bool ok = true;
+    for (;;) {
+        ssize_t r;
+        do r = read(sfd, buf, sizeof buf); while (r < 0 && errno == EINTR);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w;
+            do w = write(dfd, buf + off, (size_t)(r - off)); while (w < 0 && errno == EINTR);
+            if (w <= 0) { ok = false; break; }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    close(sfd);
+    if (close(dfd) != 0) ok = false;
+    if (!ok) { unlink(tmp.c_str()); return false; }
+    int rr = replace ? rename(tmp.c_str(), udst) : renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst, RENAME_NOREPLACE);
+    if (rr != 0 && !replace && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP)) {
+        struct stat ds;
+        rr = !lstat(udst, &ds) ? (errno = EEXIST, -1) : rename(tmp.c_str(), udst);
+    }
+    if (rr != 0) { unlink(tmp.c_str()); return false; }
+    unlink(usrc);
+    return true;
+}
+
+static void pfr_execute_all_locked(void)
+{
+    tt_reg_system reg_sys_;
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *delv_t)(HANDLE, const WCHAR *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto reg_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto reg_delv = (delv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
+    auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!reg_open || !reg_query || !reg_delv || !reg_close) return;
+
+    DWORD saved_gle = tt_get_last_error();
+    static const char16_t sm_key[] = u"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+    static const char16_t val_names[2][32] = { u"PendingFileRenameOperations", u"PendingFileRenameOperations2" };
+    HANDLE hk = nullptr;
+    if (reg_open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0,
+                 0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */, &hk) != 0 || !hk) {
+        tt_set_last_error(saved_gle);
+        return;
+    }
+
+    for (int vi = 0; vi < 2; vi++) {
+        DWORD type = 0, cb = 0;
+        if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb) != 0 ||
+            type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR) || cb > (16u << 20))
+            continue;
+        std::vector<BYTE> raw(cb + sizeof(WCHAR), 0);
+        DWORD got = cb;
+        if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 ||
+            type != 7 || got < sizeof(WCHAR))
+            continue;
+        auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+        for (const auto &pr : pairs) {
+            char *usrc = pfr_nt_path_to_unix(pr.first);
+            if (!usrc) continue;
+            struct stat ss;
+            if (lstat(usrc, &ss) != 0) { free(usrc); continue; }
+            if (pr.second.empty()) {
+                int r = S_ISDIR(ss.st_mode) ? rmdir(usrc) : unlink(usrc);
+                if (r == 0) {
+                    tt_ci_cache_invalidate_dir(usrc, false);
+                    tt_shortcuts_changed_unix(usrc);
+                }
+                free(usrc);
+                continue;
+            }
+            std::u16string dst_str = pr.second;
+            bool replace = (!dst_str.empty() && dst_str[0] == u'!');
+            if (replace) dst_str.erase(0, 1);
+            char *udst = pfr_nt_path_to_unix(dst_str);
+            if (!udst) { free(usrc); continue; }
+            struct stat ds;
+            bool dst_exists = (lstat(udst, &ds) == 0);
+            bool moved = false;
+            if (dst_exists && ss.st_dev == ds.st_dev && ss.st_ino == ds.st_ino && strcmp(usrc, udst) == 0) {
+                moved = false;
+            } else if (dst_exists && !replace) {
+                moved = false;   /* without '!' prefix, reject overwrite */
+            } else if (dst_exists && S_ISDIR(ds.st_mode) && !S_ISDIR(ss.st_mode)) {
+                moved = false;   /* never replace a directory with a file */
+            } else {
+                int rr = replace ? rename(usrc, udst)
+                                 : renameat2(AT_FDCWD, usrc, AT_FDCWD, udst, RENAME_NOREPLACE);
+                if (rr != 0 && !replace && (errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP))
+                    rr = !lstat(udst, &ds) ? (errno = EEXIST, -1) : rename(usrc, udst);
+                if (rr == 0) {
+                    moved = true;
+                } else if (errno == EXDEV && S_ISREG(ss.st_mode)) {
+                    moved = pfr_copy_replace(usrc, udst, ss.st_mode, replace);
+                }
+            }
+            if (moved) {
+                tt_ci_cache_invalidate_dir(usrc, false);
+                tt_ci_cache_invalidate_dir(udst, false);
+                tt_shortcuts_changed_unix(usrc);
+                tt_shortcuts_changed_unix(udst);
+            }
+            free(udst);
+            free(usrc);
+        }
+        reg_delv(hk, (const WCHAR *)val_names[vi]);
+    }
+    reg_close(hk);
+    tt_set_last_error(saved_gle);
+}
+
+} // namespace
+
+/* Record a (src, dst) pair in HKLM\...\Session Manager\PendingFileRenameOperations (REG_MULTI_SZ).
+ * dst_nt == nullptr or "" records a delete pair (src, ""). Thread- and cross-process-safe. */
+bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
+{
+    if (!src_nt_u8 || !*src_nt_u8) return false;
+    WCHAR *ws = tt_u2w(src_nt_u8, -1);
+    if (!ws) return false;
+    std::u16string src_u16((const char16_t *)ws);
+    free(ws);
+    std::u16string dst_u16;
+    if (dst_nt_u8 && *dst_nt_u8) {
+        WCHAR *wd = tt_u2w(dst_nt_u8, -1);
+        if (!wd) return false;
+        dst_u16.assign((const char16_t *)wd);
+        free(wd);
+    }
+
+    tt_reg_system reg_sys_;
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto reg_create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto reg_setv = (setv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!reg_create || !reg_query || !reg_setv || !reg_close) return false;
+
+    tt::ScopedLock sl(pfr_reg_mu);
+    tt::ScopedFlockFd fl;
+    const char *rdir = tt_prefix_run_dir();
+    if (rdir && *rdir) {
+        char lp[PATH_MAX];
+        if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
+            int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0) { fl.reset(fd); fl.lock(LOCK_EX); }
+        }
+    }
+
+    static const char16_t sm_key[] = u"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
+    static const char16_t val_name[] = u"PendingFileRenameOperations";
+    HANDLE hk = nullptr;
+    DWORD disp = 0;
+    if (reg_create((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0, nullptr, 0,
+                   0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */,
+                   nullptr, &hk, &disp) != 0 || !hk)
+        return false;
+
+    std::vector<std::pair<std::u16string, std::u16string>> pairs;
+    DWORD type = 0, cb = 0;
+    if (reg_query(hk, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb) == 0 &&
+        type == 7 /* REG_MULTI_SZ */ && cb >= sizeof(WCHAR) && cb <= (16u << 20)) {
+        std::vector<BYTE> raw(cb + sizeof(WCHAR), 0);
+        DWORD got = cb;
+        if (reg_query(hk, (const WCHAR *)val_name, nullptr, &type, raw.data(), &got) == 0 && type == 7)
+            pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+    }
+    pairs.emplace_back(std::move(src_u16), std::move(dst_u16));
+    std::vector<WCHAR> out = pfr_serialize_pairs(pairs);
+    LONG r = reg_setv(hk, (const WCHAR *)val_name, 0, 7 /* REG_MULTI_SZ */,
+                      (const BYTE *)out.data(), (DWORD)(out.size() * sizeof(WCHAR)));
+    reg_close(hk);
+    return r == 0;
+}
+
+/* Prefix cold-boot gate: every user-session process holds a shared flock on <run_dir>/prefix-live.lock
+ * for its lifetime (auto-released by kernel on exit/crash). The first process booting a cold prefix wins
+ * LOCK_EX|LOCK_NB, executes PendingFileRenameOperations(2) before loading the EXE, and downgrades to LOCK_SH.
+ * Concurrent cold-boot processes block on LOCK_SH until PFR finishes; internal service hosts skip this lock. */
+void tt_prefix_boot_pending_renames(void)
+{
+    if (tt_service_name || getenv("TITANIA_SERVICE_LOCKFD")) return;
+    if (prefix_live_fd >= 0) return;
+    const char *rdir = tt_prefix_run_dir();
+    if (!rdir || !*rdir) return;
+    char lp[PATH_MAX];
+    if ((size_t)snprintf(lp, sizeof lp, "%s/prefix-live.lock", rdir) >= sizeof lp) return;
+    int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    prefix_live_fd = fd;
+    if (tt_flock_lock_ns(fd, LOCK_EX | LOCK_NB) == 0) {
+        pfr_execute_all_locked();
+        tt_flock_eintr_blocked(fd, LOCK_SH);
+        tt_nosuspend_leave();
+    } else {
+        tt_flock_eintr_blocked(fd, LOCK_SH);
+    }
+}
 
 TT_EXPORTS("kernel32", process_env, TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA),
     TT_X(SetEnvironmentVariableW), TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW),
