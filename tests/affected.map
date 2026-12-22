@@ -8227,3 +8227,6 @@ src/pipe.cpp                   ^(wave_ch_ns_blocked_sibs_1439|pipe)\b
 src/shobj.cpp                  ^(wave_ch_ns_blocked_sibs_1439|shared|sync)\b
 src/iocp.cpp                   ^(wave_ch_ns_blocked_sibs_1439|iocp)\b
 tests/test_wave_ch_ns_blocked_sibs_1439.c ^wave_ch_ns_blocked_sibs_1439\b
+src/mfbuffer.cpp               ^(wave_cg_mfplat_1439|mfplat)\b
+src/mfdxgi.cpp                 ^(wave_cg_mfplat_1439|mfplat)\b
+tests/test_wave_cg_mfplat_1439.c ^wave_cg_mfplat_1439\b

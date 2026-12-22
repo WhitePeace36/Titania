@@ -310,6 +310,7 @@ public:
     UINT sub_;
     UINT row_bytes_ = 0, rows_ = 0;
     bool planar_ = false;
+    bool d3d12_ = false;
     DWORD cur_ = 0;
     TtTexturePool *pool_ = nullptr;
     void *staging_ = nullptr;
@@ -337,6 +338,7 @@ public:
     DWORD size() const { return row_bytes_ * rows_; }
     HRESULT map(DWORD flags)
     {
+        if (d3d12_) return E_NOTIMPL;
         void *dev = tt_d3d::device_of(tex_);
         HRESULT hr = S_OK;
         D3D11_TEXTURE2D_DESC_ d;
@@ -624,7 +626,9 @@ ULONG WINAPI DxgiIface::Release() { return b->Release(); }
 HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    return tt_d3d::unk(b->tex_)->QueryInterface(iid, out);
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    return tt_d3d::unk(b->tex_)->QueryInterface(*piid, out);
 }
 HRESULT WINAPI DxgiIface::GetSubresourceIndex(UINT *index) { if (!index) return E_POINTER; *index = b->sub_; return S_OK; }
 HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **out)
@@ -689,6 +693,27 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
+    *out = b;
+    return S_OK;
+}
+
+HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT h, UINT format, IMFMediaBuffer_ **out)
+{
+    static constexpr GUID IID_ID3D12Resource_ = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!resource) return E_POINTER;
+    UINT row_bytes = 0, rows = 0;
+    if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
+    void *res = nullptr;
+    HRESULT hr = resource->QueryInterface(IID_ID3D12Resource_, &res);
+    if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
+    DxgiBuffer *b = new (std::nothrow) DxgiBuffer(res, sub);
+    if (!b) { tt_d3d::unk(res)->Release(); return E_OUTOFMEMORY; }
+    b->d3d12_ = true;
+    b->row_bytes_ = row_bytes;
+    b->rows_ = rows;
+    b->planar_ = (format == DXGI_NV12_ || format == DXGI_P010_);
     *out = b;
     return S_OK;
 }
